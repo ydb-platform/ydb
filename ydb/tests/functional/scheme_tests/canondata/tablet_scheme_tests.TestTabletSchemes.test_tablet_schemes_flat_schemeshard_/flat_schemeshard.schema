@@ -10990,6 +10990,11 @@
                 "ColumnId": 5,
                 "ColumnName": "Overflowed",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 6,
+                "ColumnName": "ResyncRequired",
+                "ColumnType": "Bool"
             }
         ],
         "ColumnsDropped": [],
@@ -11000,7 +11005,8 @@
                     2,
                     3,
                     4,
-                    5
+                    5,
+                    6
                 ],
                 "RoomID": 0,
                 "Codec": 0,

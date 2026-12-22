@@ -22,7 +22,8 @@ TLoadEventLogResult TTxEventLogRepository::LoadEventLogHeader(NIceDb::TNiceDb& d
         TTxEventLog(
             row.GetValueOrDefault<Schema::TxEventLog::StartSeqNo>(1),
             row.GetValueOrDefault<Schema::TxEventLog::EndSeqNo>(1),
-            row.GetValueOrDefault<Schema::TxEventLog::Overflowed>(false)),
+            row.GetValueOrDefault<Schema::TxEventLog::Overflowed>(false),
+            row.GetValueOrDefault<Schema::TxEventLog::ResyncRequired>(false)),
     };
 }
 
@@ -79,7 +80,8 @@ void TTxEventLogRepository::SaveLogChanges(NIceDb::TNiceDb& db, TTxEventLog& log
         db.Table<Schema::TxEventLog>().Key(HeaderRowKey).Update(
             NIceDb::TUpdate<Schema::TxEventLog::StartSeqNo>(log.StartSeqNo),
             NIceDb::TUpdate<Schema::TxEventLog::EndSeqNo>(log.EndSeqNo),
-            NIceDb::TUpdate<Schema::TxEventLog::Overflowed>(log.Overflowed));
+            NIceDb::TUpdate<Schema::TxEventLog::Overflowed>(log.Overflowed),
+            NIceDb::TUpdate<Schema::TxEventLog::ResyncRequired>(log.ResyncRequired));
     }
 
     changes = {};

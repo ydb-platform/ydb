@@ -2810,9 +2810,10 @@ struct Schema : NIceDb::Schema {
         struct StartSeqNo : Column<3, NScheme::NTypeIds::Uint64> {};
         struct EndSeqNo : Column<4, NScheme::NTypeIds::Uint64> {};
         struct Overflowed : Column<5, NScheme::NTypeIds::Bool> {};
+        struct ResyncRequired : Column<6, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<SeqNo>;
-        using TColumns = TableColumns<SeqNo, Record, StartSeqNo, EndSeqNo, Overflowed>;
+        using TColumns = TableColumns<SeqNo, Record, StartSeqNo, EndSeqNo, Overflowed, ResyncRequired>;
     };
 
     using TTables = SchemaTables<

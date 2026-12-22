@@ -120,10 +120,14 @@ struct TTxEventLogService::TTxReadEventBatch : public NTabletFlatExecutor::TTran
 
     bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) override {
         const auto& request = Event->Get()->Record;
-        const ui64 fromSeqNo = std::max<ui64>(1, request.GetFromSeqNo());
+        const bool fromFirstUnconfirmed = request.GetFromSeqNo() == 0;
+        const ui64 fromSeqNo = fromFirstUnconfirmed
+            ? Service.Log.GetStartSeqNo()
+            : request.GetFromSeqNo();
         const ui64 confirmedSeqNo = request.GetConfirmedSeqNo();
 
         NeedsResync = Service.Log.IsOverflowed()
+            || (fromFirstUnconfirmed && Service.Log.IsResyncRequired())
             || fromSeqNo < Service.Log.GetStartSeqNo()
             || fromSeqNo > Service.Log.GetEndSeqNo()
             || fromSeqNo <= confirmedSeqNo;
@@ -144,6 +148,9 @@ struct TTxEventLogService::TTxReadEventBatch : public NTabletFlatExecutor::TTran
             Service.Log = TTxEventLog::OpenFromSeqNo(Service.Log.GetEndSeqNo());
             Service.Repository.SaveLogChanges(db, Service.Log);
         } else {
+            if (!NeedsResync && !fromFirstUnconfirmed) {
+                Service.Log.CompleteResync();
+            }
             const ui64 prevStart = Service.Log.GetStartSeqNo();
             Service.Log.ConfirmSentUpTo(confirmedSeqNo, settings);
             if (Service.Log.GetStartSeqNo() - prevStart > settings.MaxBatchSize) {

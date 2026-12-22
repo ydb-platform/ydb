@@ -337,6 +337,80 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxEventLogTest) {
         UNIT_ASSERT_VALUES_EQUAL(afterResumeItem->GetSeqNo(), resumeSeqNo);
     }
 
+    Y_UNIT_TEST(ShouldContinueFromFirstUnconfirmedWhenCursorIsEmpty) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+        TestMkDir(runtime, ++txId, "/MyRoot", "Confirmed");
+        env.TestWaitNotification(runtime, txId);
+        TestMkDir(runtime, ++txId, "/MyRoot", "Unconfirmed");
+        env.TestWaitNotification(runtime, txId);
+        const auto reader = runtime.AllocateEdgeActor();
+        ReadTxEvents(runtime, reader, 2, 1);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, reader);
+
+        // when
+        const auto batch = ReadTxEvents(runtime, reader, 0);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetStatus(), NKikimrScheme::TEvTxEventsBatch::STATUS_OK);
+        UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetSeqNo(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTarget().GetPath(), "/MyRoot/Unconfirmed");
+    }
+
+    Y_UNIT_TEST(ShouldRequireResyncAgainWhenReaderRestartsBeforeFinishingIt) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->SchemeShardControls.TxEventLogMaxEntries);
+        ui64 txId = 100;
+        TestMkDir(runtime, ++txId, "/MyRoot", "Recorded");
+        env.TestWaitNotification(runtime, txId);
+        TestMkDir(runtime, ++txId, "/MyRoot", "Lost");
+        env.TestWaitNotification(runtime, txId);
+        const auto reader = runtime.AllocateEdgeActor();
+        const auto firstReply = ReadTxEvents(runtime, reader, 0);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, reader);
+
+        // when
+        const auto replyAfterRestart = ReadTxEvents(runtime, reader, 0);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(firstReply.GetStatus(), NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
+        UNIT_ASSERT_VALUES_EQUAL(replyAfterRestart.GetStatus(), NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
+        UNIT_ASSERT_VALUES_EQUAL(replyAfterRestart.GetEndSeqNo(), firstReply.GetEndSeqNo());
+    }
+
+    Y_UNIT_TEST(ShouldContinueFromFirstUnconfirmedWhenResyncIsFinished) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->SchemeShardControls.TxEventLogMaxEntries);
+        ui64 txId = 100;
+        TestMkDir(runtime, ++txId, "/MyRoot", "Recorded");
+        env.TestWaitNotification(runtime, txId);
+        TestMkDir(runtime, ++txId, "/MyRoot", "Lost");
+        env.TestWaitNotification(runtime, txId);
+        const auto reader = runtime.AllocateEdgeActor();
+        const ui64 resumeSeqNo = ReadTxEvents(runtime, reader, 0).GetEndSeqNo();
+        TestMkDir(runtime, ++txId, "/MyRoot", "DuringResync");
+        env.TestWaitNotification(runtime, txId);
+        ReadTxEvents(runtime, reader, resumeSeqNo, resumeSeqNo - 1);
+
+        // when
+        const auto batch = ReadTxEvents(runtime, reader, 0);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetStatus(), NKikimrScheme::TEvTxEventsBatch::STATUS_OK);
+        UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTarget().GetPath(), "/MyRoot/DuringResync");
+    }
+
     Y_UNIT_TEST(ShouldThrottleAndPauseReadsViaIcbControls) {
         // given
         TTestBasicRuntime runtime;

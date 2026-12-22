@@ -6,10 +6,11 @@
 
 namespace NKikimr::NSchemeShard {
 
-TTxEventLog::TTxEventLog(ui64 startSeqNo, ui64 endSeqNo, bool overflowed)
+TTxEventLog::TTxEventLog(ui64 startSeqNo, ui64 endSeqNo, bool overflowed, bool resyncRequired)
     : StartSeqNo(std::max<ui64>(1, startSeqNo))
     , EndSeqNo(std::max(StartSeqNo, endSeqNo))
     , Overflowed(overflowed)
+    , ResyncRequired(overflowed || resyncRequired)
 {
     if (Overflowed) {
         StartSeqNo = EndSeqNo;
@@ -17,7 +18,7 @@ TTxEventLog::TTxEventLog(ui64 startSeqNo, ui64 endSeqNo, bool overflowed)
 }
 
 TTxEventLog TTxEventLog::OpenFromSeqNo(ui64 startSeqNo) {
-    TTxEventLog log(startSeqNo, startSeqNo, false);
+    TTxEventLog log(startSeqNo, startSeqNo, false, true);
     log.PendingChanges.HeaderDirty = true;
     return log;
 }
@@ -34,6 +35,7 @@ std::optional<NKikimrScheme::TTxEvent> TTxEventLog::RegisterTxEvent(
     if (EndSeqNo - StartSeqNo >= effectiveLimit) {
         StartSeqNo = EndSeqNo;
         Overflowed = true;
+        ResyncRequired = true;
         PendingChanges.HeaderDirty = true;
         return std::nullopt;
     }
@@ -70,6 +72,14 @@ void TTxEventLog::ConfirmSentUpTo(ui64 seqNo, const TTxEventLogSettings& setting
     PendingChanges.HeaderDirty = true;
 }
 
+void TTxEventLog::CompleteResync() {
+    if (Overflowed || !ResyncRequired) {
+        return;
+    }
+    ResyncRequired = false;
+    PendingChanges.HeaderDirty = true;
+}
+
 ui64 TTxEventLog::GetStartSeqNo() const {
     return StartSeqNo;
 }
@@ -80,6 +90,10 @@ ui64 TTxEventLog::GetEndSeqNo() const {
 
 bool TTxEventLog::IsOverflowed() const {
     return Overflowed;
+}
+
+bool TTxEventLog::IsResyncRequired() const {
+    return ResyncRequired;
 }
 
 }

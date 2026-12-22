@@ -37,7 +37,7 @@ namespace NKikimr::NDataShard {
             }
             void Send(THnswIndexBuildResult&& result) {
                 std::lock_guard guard(Mutex);
-                if (Alive) { System->Send(new IEventHandle(Actor, TActorId(), new TEvBuildDone(std::move(result)))); }
+                if (Alive) { System->Send(IEventHandle::Create(Actor, TActorId(), NActors::NewEvent<TEvBuildDone>(std::move(result)))); }
             }
         };
     }
@@ -170,7 +170,7 @@ namespace NKikimr::NDataShard {
             return CreateHnswIndexBuildWorker(settings, std::move(keysAndVectors),
                                               std::move(memoryReservation), maxMemoryBytes,
                                               [replyTo, localTid, indexId, memoryOwner, vectorColumnTag, rowCountAtBuild, settings, baseVersion, buildToken](THnswIndexBuildResult&& buildResult, const TActorContext& ctx) mutable {
-                                                  auto result = MakeHolder<TDataShard::TEvPrivate::TEvHnswIndexBuildResult>();
+                                                  auto result = THolder<TDataShard::TEvPrivate::TEvHnswIndexBuildResult>(NActors::NewEvent<TDataShard::TEvPrivate::TEvHnswIndexBuildResult>());
                                                   result->LocalTid = localTid;
                                                   result->IndexId = indexId;
                                                   result->VectorColumnTag = vectorColumnTag;
@@ -217,7 +217,7 @@ namespace NKikimr::NDataShard {
         }
         if (!current || IsFollower() || IsStopping() || State != TShardState::Ready
                 || !AppData()->FeatureFlags.GetEnableHnswIndex() || !scanned.Result.Success) {
-            auto result = MakeHolder<TEvPrivate::TEvHnswIndexBuildResult>();
+            auto result = THolder<TEvPrivate::TEvHnswIndexBuildResult>(NActors::NewEvent<TEvPrivate::TEvHnswIndexBuildResult>());
             result->LocalTid = scanned.LocalTid;
             result->IndexId = scanned.IndexId;
             result->BuildToken = scanned.BuildToken;

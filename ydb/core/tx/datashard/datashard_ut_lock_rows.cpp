@@ -114,7 +114,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         auto GetOpenTxs(const TTableId& tableId) {
             TActorId sender = Runtime.AllocateEdgeActor(GetNodeIndex());
-            Runtime.SendToPipe(PipeActor, sender, new TEvDataShard::TEvGetOpenTxs(tableId.PathId));
+            Runtime.SendToPipe(PipeActor, sender, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(tableId.PathId));
             auto ev = Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(sender);
             return std::move(ev->Get()->OpenTxs);
         }
@@ -243,10 +243,10 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
                 if (pr.second.LockId == lockId && pr.second.OtherLockId == otherLockId) {
                     ui32 nodeIndex = pr.first.Sender.NodeId() - Runtime.GetNodeId(0);
                     Runtime.Send(
-                        new IEventHandle(
+                        IEventHandle::Create(
                             pr.first.Sender,
                             TActorId(),
-                            new TEvLongTxService::TEvWaitingLockDeadlock(pr.first.Id)),
+                            NActors::NewEvent<TEvLongTxService::TEvWaitingLockDeadlock>(pr.first.Id)),
                         nodeIndex, /* viaActorSystem */ true);
                 }
             }
@@ -280,7 +280,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         auto sender = runtime.AllocateEdgeActor(nodeIdx);
         runtime.Send(
             MakeLongTxServiceID(nodeId), sender,
-            new TEvLongTxService::TEvGetLockWaitGraph, nodeIdx, true);
+            NActors::NewEvent<TEvLongTxService::TEvGetLockWaitGraph>(), nodeIdx, true);
         auto result = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvGetLockWaitGraphResult>(sender);
 
         TVector<std::pair<ui64, ui64>> edges;
@@ -2206,7 +2206,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
                 runtime.Send(
                     MakePipePerNodeCacheID(EPipePerNodeCache::Leader),
                     tx.EdgeActor,
-                    new TEvPipeCache::TEvForward(req.release(), shardId, true),
+                    NActors::NewEvent<TEvPipeCache::TEvForward>(req.release(), shardId, true),
                     tx.NodeIdx);
                 tx.ReqIdToShardId[requestId] = shardId;
             };
@@ -2295,7 +2295,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
                         runtime.Send(
                             MakePipePerNodeCacheID(EPipePerNodeCache::Leader),
                             tx.EdgeActor,
-                            new TEvPipeCache::TEvForward(cancelEv.release(), shardId, true),
+                            NActors::NewEvent<TEvPipeCache::TEvForward>(cancelEv.release(), shardId, true),
                             tx.NodeIdx);
                     }
                     actorToTxState.erase(txIt);

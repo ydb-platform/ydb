@@ -213,7 +213,7 @@ void EraseRows(
         }
 
         IEventBase* MakeRequest() const override {
-            auto request = MakeHolder<TEvRequest>();
+            auto request = THolder<TEvRequest>(NActors::NewEvent<TEvRequest>());
             request->Record = MakeEraseRowsRequest(TableId, KeyTags, Keys);
             return request.Release();
         }
@@ -282,7 +282,7 @@ void ConditionalEraseRows(
         }
 
         IEventBase* MakeRequest() const override {
-            auto request = MakeHolder<TEvRequest>();
+            auto request = THolder<TEvRequest>(NActors::NewEvent<TEvRequest>());
             request->Record.SetTableId(TableId.PathId.LocalPathId);
             request->Record.SetSchemaVersion(TableId.SchemaVersion);
             request->Record.MutableExpiration()->SetColumnId(ColumnId);
@@ -346,7 +346,7 @@ void DistributedEraseTx(
         }
 
         IEventBase* MakeRequest() const override {
-            return new TEvRequest(
+            return NActors::NewEvent<TEvRequest>(
                 NKikimrTxDataShard::TX_KIND_DISTRIBUTED_ERASE, SelfId(), TxId, Tx.SerializeAsString()
             );
         }
@@ -1087,7 +1087,7 @@ Y_UNIT_TEST_SUITE(DistributedEraseTests) {
         FillPath(entry, path);
         entry.Operation = op;
         entry.ShowPrivatePath = true;
-        runtime.Send(MakeSchemeCacheID(), sender, new TEvRequest(request.Release()));
+        runtime.Send(MakeSchemeCacheID(), sender, NActors::NewEvent<TEvRequest>(request.Release()));
 
         auto ev = runtime.GrabEdgeEventRethrow<TEvResponse>(sender);
         UNIT_ASSERT(ev);
@@ -1574,7 +1574,7 @@ tkey = 100, key = 4
             auto ev = runtime.GrabEdgeEventRethrow<TEvResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetStatus(), status);
             UNIT_ASSERT_STRING_CONTAINS(ev->Get()->Record.GetErrorDescription(), error);
-            runtime.Send(new IEventHandle(eraser, sender, new TEvents::TEvPoisonPill()));
+            runtime.Send(IEventHandle::Create(eraser, sender, new TEvents::TEvPoisonPill()));
 
             runtime.SetObserverFunc(prevObserver);
         };
@@ -1687,27 +1687,27 @@ tkey = 100, key = 4
         auto badRequest = [&](TEvResponse::ProtoRecordType::EStatus status, const TString& error, TRequestMaker maker) {
             const auto eraser = runtime.Register(NDataShard::CreateDistributedEraser(sender, "/Root", tableId, indexes));
 
-            runtime.Send(new IEventHandle(eraser, sender, maker()), 0, true);
+            runtime.Send(IEventHandle::Create(eraser, sender, maker()), 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetStatus(), status);
             UNIT_ASSERT_STRING_CONTAINS(ev->Get()->Record.GetErrorDescription(), error);
 
-            runtime.Send(new IEventHandle(eraser, sender, new TEvents::TEvPoisonPill()));
+            runtime.Send(IEventHandle::Create(eraser, sender, new TEvents::TEvPoisonPill()));
         };
 
         badRequest(TEvResponse::ProtoRecordType::BAD_REQUEST, "Unknown condition", []() -> IEventBase* {
-            return new TEvRequest();
+            return NActors::NewEvent<TEvRequest>();
         });
 
         badRequest(TEvResponse::ProtoRecordType::BAD_REQUEST, "Cannot parse key", []() -> IEventBase* {
-            auto request = MakeHolder<TEvRequest>();
+            auto request = THolder<TEvRequest>(NActors::NewEvent<TEvRequest>());
             request->Record.MutableExpiration();
             request->Record.AddKeyColumns("trash");
             return request.Release();
         });
 
         badRequest(TEvResponse::ProtoRecordType::BAD_REQUEST, "Key column is absent", []() -> IEventBase* {
-            auto request = MakeHolder<TEvRequest>();
+            auto request = THolder<TEvRequest>(NActors::NewEvent<TEvRequest>());
             request->Record.MutableExpiration();
             for (const auto& key : SerializeKeys({1, 2})) {
                 request->Record.AddKeyColumns(key);
@@ -2129,7 +2129,7 @@ tkey = 100, key = 4
         for (const auto& event : enqueued) {
             const auto& records = event->Get()->Records;
             UNIT_ASSERT_VALUES_EQUAL(records.size(), 1);
-            runtime.Send(event->Sender, sender, new TEvChangeExchange::TEvRequestRecords({{records.front().Order}}));
+            runtime.Send(event->Sender, sender, NActors::NewEvent<TEvChangeExchange::TEvRequestRecords>(TVector<TEvChangeExchange::TEvRequestRecords::TRecordInfo>{{records.front().Order}}));
             const auto reply = runtime.GrabEdgeEventRethrow<TEvChangeExchange::TEvRecords>(sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Records.size(), 1);
             const auto& record = static_cast<const NDataShard::TChangeRecord&>(*reply->Get()->Records.front());
@@ -2210,7 +2210,7 @@ tkey = 100, key = 4
         size_t writeChanges = 0;
         for (const auto& event : enqueued) {
             for (const auto& info : event->Get()->Records) {
-                runtime.Send(event->Sender, sender, new TEvChangeExchange::TEvRequestRecords({{info.Order}}));
+                runtime.Send(event->Sender, sender, NActors::NewEvent<TEvChangeExchange::TEvRequestRecords>(TVector<TEvChangeExchange::TEvRequestRecords::TRecordInfo>{{info.Order}}));
                 const auto reply = runtime.GrabEdgeEventRethrow<TEvChangeExchange::TEvRecords>(sender);
                 UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Records.size(), 1);
                 const auto& record = static_cast<const NDataShard::TChangeRecord&>(*reply->Get()->Records.front());
@@ -2451,7 +2451,7 @@ tkey = 100, key = 4
         size_t writeChanges = 0;
         for (const auto& event : enqueued) {
             for (const auto& info : event->Get()->Records) {
-                runtime.Send(event->Sender, sender, new TEvChangeExchange::TEvRequestRecords({{info.Order}}));
+                runtime.Send(event->Sender, sender, NActors::NewEvent<TEvChangeExchange::TEvRequestRecords>(TVector<TEvChangeExchange::TEvRequestRecords::TRecordInfo>{{info.Order}}));
                 const auto reply = runtime.GrabEdgeEventRethrow<TEvChangeExchange::TEvRecords>(sender);
                 UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Records.size(), 1);
                 const auto& record = static_cast<const NDataShard::TChangeRecord&>(*reply->Get()->Records.front());

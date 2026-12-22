@@ -1088,8 +1088,8 @@ Y_UNIT_TEST(BlobAcknowledgementDuringChecksumRetry) {
             Aws::Utils::Outcome<Aws::S3::Model::GetObjectResult, Aws::S3::S3Error> outcome(
                 Aws::S3::S3Error(Aws::Client::AWSError<Aws::S3::S3Errors>(
                     Aws::S3::S3Errors::INTERNAL_FAILURE, "InternalError", "injected failure", true)));
-            ev.Reset(new IEventHandle(ev->Recipient, ev->Sender,
-                new NWrappers::NExternalStorage::TEvGetObjectResponse(msg->Key, msg->GetReadInterval(), outcome),
+            ev.Reset(IEventHandle::Create(ev->Recipient, ev->Sender,
+                NActors::NewEvent<NWrappers::NExternalStorage::TEvGetObjectResponse>(msg->Key, msg->GetReadInterval(), outcome),
                 ev->Flags, ev->Cookie));
         });
     // Storage replies may have a synthetic sender without a runtime mailbox;
@@ -1146,8 +1146,8 @@ Y_UNIT_TEST_TWIN(RejectDiskQuotaExceeded, beforeBegin) {
         record.MutablePathDescription()->MutableDomainDescription()->MutableDomainState()
             ->SetDiskQuotaExceeded(beforeBegin);
         msg->Result = NSchemeCache::TDescribeResult::Create(record);
-        notification.Reset(new IEventHandle(ev->Recipient, ev->Sender,
-            new TUpdated(msg->Key, msg->Path, msg->PathId, msg->Result)));
+        notification.Reset(IEventHandle::Create(ev->Recipient, ev->Sender,
+            NActors::NewEvent<TUpdated>(msg->Key, msg->Path, msg->PathId, msg->Result)));
     });
     auto [shards, tableId] = env.CreateUtf8Table();
     const auto desc = env.TableDescription(shards[0], tableId);
@@ -1262,7 +1262,7 @@ Y_UNIT_TEST(YellowStopFromUnrelatedCommitAbortsDirectImport) {
     info.DataETag = "unrelated";
     const auto sender = env.Runtime.AllocateEdgeActor();
     env.Runtime.SendToPipe(shards[0], sender,
-        new TEvDataShard::TEvStoreS3DownloadInfo(env.AllocateTxId(), info), 0, GetPipeConfigWithRetries());
+        NActors::NewEvent<TEvDataShard::TEvStoreS3DownloadInfo>(env.AllocateTxId(), info), 0, GetPipeConfigWithRetries());
     env.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvS3DownloadInfo>(sender);
     UNIT_ASSERT(injected);
     yellow.Remove();

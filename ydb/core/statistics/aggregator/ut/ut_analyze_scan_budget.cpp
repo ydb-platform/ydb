@@ -28,16 +28,16 @@ public:
 
     void Bootstrap(const TActorId& owner) {
         Budget = owner;
-        Send(Edge, new TEvents::TEvWakeup(Label));
+        Send(Edge, NActors::NewEvent<TEvents::TEvWakeup>(Label));
         Become(&TThis::StateWork);
     }
 
     void OnPoison() {
-        Send(Edge, new TEvents::TEvGone());
+        Send(Edge, NActors::NewEvent<TEvents::TEvGone>());
     }
 
     void Finish() {
-        Send(Budget, new TEvBudget::TEvStopped());
+        Send(Budget, NActors::NewEvent<TEvBudget::TEvStopped>());
         PassAway();
     }
 
@@ -60,12 +60,12 @@ struct TFixture {
 
     TActorId Open(bool userRequested) {
         auto table = Runtime.AllocateEdgeActor();
-        Runtime.Send(Budget, table, new TEvBudget::TEvOpen(userRequested), 0, true);
+        Runtime.Send(Budget, table, NActors::NewEvent<TEvBudget::TEvOpen>(userRequested), 0, true);
         return table;
     }
 
     void Submit(TActorId table, ui32 node, ui64 label) {
-        Runtime.Send(Budget, table, new TEvBudget::TEvSubmit(node, std::make_unique<THeldScan>(Edge, label)), 0, true);
+        Runtime.Send(Budget, table, NActors::NewEvent<TEvBudget::TEvSubmit>(node, std::make_unique<THeldScan>(Edge, label)), 0, true);
     }
 
     TActorId ExpectStart(ui64 label) {
@@ -77,12 +77,12 @@ struct TFixture {
 
     void ExpectWaiting() {
         // The test runtime advances simulated time after draining runnable mailboxes.
-        Runtime.Schedule(new IEventHandle(Edge, {}, new TEvents::TEvWakeup(0)), TDuration::MilliSeconds(1));
+        Runtime.Schedule(IEventHandle::Create(Edge, {}, NActors::NewEvent<TEvents::TEvWakeup>(0)), TDuration::MilliSeconds(1));
         ExpectStart(0);
     }
 
     void Finish(TActorId worker) {
-        Runtime.Send(worker, Edge, new TEvents::TEvWakeup(), 0, true);
+        Runtime.Send(worker, Edge, NActors::NewEvent<TEvents::TEvWakeup>(), 0, true);
     }
 };
 
@@ -118,8 +118,8 @@ Y_UNIT_TEST_SUITE(AnalyzeScanBudget) {
 
         // The request may queue while the background actor is still locating its shards.
         const auto blocking = env.Runtime.AllocateEdgeActor();
-        env.Runtime.Send(env.Budget, env.Edge, new TEvBudget::TEvSetUserDependencies({blocking}), 0, true);
-        env.Runtime.Send(env.Budget, blocking, new TEvBudget::TEvOpen(false), 0, true);
+        env.Runtime.Send(env.Budget, env.Edge, NActors::NewEvent<TEvBudget::TEvSetUserDependencies>(THashSet<TActorId>{blocking}), 0, true);
+        env.Runtime.Send(env.Budget, blocking, NActors::NewEvent<TEvBudget::TEvOpen>(false), 0, true);
         env.Submit(blocking, 1, 20);
         env.Submit(blocking, 1, 21);
         env.Submit(user, 1, 2);
@@ -130,7 +130,7 @@ Y_UNIT_TEST_SUITE(AnalyzeScanBudget) {
         env.Finish(env.ExpectStart(2));
         const auto promoted = env.ExpectStart(20);
         // The waiter cancels. Ordinary user work should again precede both backgrounds.
-        env.Runtime.Send(env.Budget, env.Edge, new TEvBudget::TEvSetUserDependencies({}), 0, true);
+        env.Runtime.Send(env.Budget, env.Edge, NActors::NewEvent<TEvBudget::TEvSetUserDependencies>(THashSet<TActorId>{}), 0, true);
         env.Finish(promoted);
         env.Finish(env.ExpectStart(4));
         env.Finish(env.ExpectStart(3));
@@ -197,7 +197,7 @@ Y_UNIT_TEST_SUITE(AnalyzeScanBudget) {
         const auto first = env.ExpectStart(1);
         env.Submit(tableA, 1, 2);
         env.Submit(tableB, 2, 3);
-        env.Runtime.Send(env.Budget, tableA, new TEvBudget::TEvClose(), 0, true);
+        env.Runtime.Send(env.Budget, tableA, NActors::NewEvent<TEvBudget::TEvClose>(), 0, true);
         env.Submit(tableA, 1, 4); // Late submission from the cancelled attempt.
         auto cancelled = env.Runtime.GrabEdgeEvent<TEvents::TEvGone>(env.Edge, TDuration::Seconds(1));
         UNIT_ASSERT(cancelled);
@@ -205,7 +205,7 @@ Y_UNIT_TEST_SUITE(AnalyzeScanBudget) {
         env.ExpectWaiting();
         env.Finish(first);
         const auto second = env.ExpectStart(3);
-        env.Runtime.Send(env.Budget, first, new TEvBudget::TEvStopped(), 0, true);
+        env.Runtime.Send(env.Budget, first, NActors::NewEvent<TEvBudget::TEvStopped>(), 0, true);
         env.Submit(tableB, 2, 5);
         env.ExpectWaiting();
         env.Finish(second);
@@ -221,7 +221,7 @@ Y_UNIT_TEST_SUITE(AnalyzeScanBudget) {
         env.Submit(table, 1, 2);
         const auto second = env.ExpectStart(2);
         env.Submit(table, 1, 3);
-        env.Runtime.Send(env.Budget, env.Edge, new TEvBudget::TEvConfigure(0, 0), 0, true);
+        env.Runtime.Send(env.Budget, env.Edge, NActors::NewEvent<TEvBudget::TEvConfigure>(0, 0), 0, true);
         env.ExpectWaiting();
         env.Finish(first);
         env.ExpectWaiting();

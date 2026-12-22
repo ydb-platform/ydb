@@ -125,7 +125,7 @@ TWriteOperation Increment(i32 key, i32 delta) {
 
 void CheckNoOpenTxs(TTestEnv& env, ui64 shard) {
     auto& runtime = env.GetRuntime();
-    runtime.SendToPipe(shard, env.Sender, new TEvDataShard::TEvGetOpenTxs(env.TableId.PathId));
+    runtime.SendToPipe(shard, env.Sender, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(env.TableId.PathId));
     auto result = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(env.Sender);
     UNIT_ASSERT(result->Get()->OpenTxs.empty());
 }
@@ -273,7 +273,7 @@ Y_UNIT_TEST_TWIN(RestartAfterLastSnapshotCommit, WithLocks) {
     snapshots.Unblock(1);
     runtime.WaitFor("first snapshot committed", [&] { return acknowledgements == 1; });
     // Drain the first LoanTable before blocking executor activations for the last snapshot.
-    runtime.SendToPipe(destination, env.Sender, new TEvDataShard::TEvGetOpenTxs(env.TableId.PathId));
+    runtime.SendToPipe(destination, env.Sender, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(env.TableId.PathId));
     const auto open = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(env.Sender);
     UNIT_ASSERT_VALUES_EQUAL(open->Get()->OpenTxs.contains(tx.LockTxId), WithLocks);
     auto* tablet = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ResolveTablet(runtime, destination)));
@@ -497,7 +497,7 @@ Y_UNIT_TEST_QUAD(BorrowedTransactionOutsideSliceAllowsCurrentLock, Resplit, Larg
     env.Split(0, 10);
     const ui64 left = env.Shards[0];
     auto checkBorrowedReference = [&](ui64 shard) {
-        runtime.SendToPipe(shard, env.Sender, new TEvDataShard::TEvGetOpenTxs(env.TableId.PathId));
+        runtime.SendToPipe(shard, env.Sender, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(env.TableId.PathId));
         auto result = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(env.Sender);
         UNIT_ASSERT(result->Get()->OpenTxs.contains(tx.LockTxId));
     };
@@ -726,7 +726,7 @@ Y_UNIT_TEST_TWIN(AncestorPathLimitBreaksLockUntilRemoval, SplitInsteadOfRollback
         RebootTablet(runtime, shard, env.Sender);
     }
     WriteAt(env, tx, shard, {owner, firstPath}, 2, TWriteOperation::Upsert(1, 999), broken);
-    runtime.SendToPipe(shard, env.Sender, new TEvDataShard::TEvGetOpenTxs(env.TableId.PathId));
+    runtime.SendToPipe(shard, env.Sender, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(env.TableId.PathId));
     auto open = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(env.Sender);
     UNIT_ASSERT(open->Get()->OpenTxs.contains(tx.LockTxId));
 
@@ -855,7 +855,7 @@ Y_UNIT_TEST(AncestorGcBatchesSmallLocksAndReservesIdsUntilCommit) {
     auto retry = first.CreateWrite(env.TableId, TVector<ui64>{owner}, shard, TWriteOperation::Upsert({}));
     retry->Record.MutableOperations(0)->MutableWriteSeqNum()->SetWriteSeqNum(1);
     const auto retrySender = runtime.AllocateEdgeActor();
-    runtime.Send(new IEventHandle(shardActor, retrySender, retry.release()), 0, true);
+    runtime.Send(IEventHandle::Create(shardActor, retrySender, retry.release()), 0, true);
     runtime.WaitFor("LockId reuse executed before GC confirmation", [&] { return finished() > beforeRetry; });
     UNIT_ASSERT_VALUES_EQUAL(gcCommit.size(), 1);
     gcCommit.Stop().Unblock();
@@ -1173,7 +1173,7 @@ Y_UNIT_TEST(LargeRejectedLockFollowsOwnerLifetime) {
     WaitTxNotification(env.Server, env.Sender, mergeTx);
     env.Shards = GetTableShards(env.Server, env.Sender, "/Root/table");
     RebootTablet(runtime, env.Shards[0], env.Sender);
-    runtime.SendToPipe(env.Shards[0], env.Sender, new TEvDataShard::TEvGetOpenTxs(env.TableId.PathId));
+    runtime.SendToPipe(env.Shards[0], env.Sender, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(env.TableId.PathId));
     auto open = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(env.Sender);
     UNIT_ASSERT(open->Get()->OpenTxs.contains(tx.LockTxId));
     tx.MapAncestorShard(env.Shards[0], owner);
@@ -2161,7 +2161,7 @@ Y_UNIT_TEST(RollbackSimple) {
         )"),
         "");
 
-    runtime.SendToPipe(shards.at(0), sender, new TEvDataShard::TEvGetOpenTxs(tableId.PathId));
+    runtime.SendToPipe(shards.at(0), sender, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(tableId.PathId));
     auto ev = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(sender);
     UNIT_ASSERT(ev->Get()->OpenTxs.empty());
 }

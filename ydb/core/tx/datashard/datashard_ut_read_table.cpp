@@ -726,7 +726,7 @@ Y_UNIT_TEST_SUITE(DataShardReadTableSnapshots) {
         TStringBuilder result;
         while (true) {
             runtime.Send(
-                new IEventHandle(driver, TActorId(), new TReadTableDriver::TEvNext()),
+                IEventHandle::Create(driver, TActorId(), NActors::NewEvent<TReadTableDriver::TEvNext>()),
                 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TReadTableDriver::TEvResult>(edge);
             isError = ev->Get()->IsError;
@@ -1082,7 +1082,7 @@ public:
                 UNIT_ASSERT_C(init != nullptr, (error ? error->Record.DebugString() : "Missing scan init"));
                 const auto actor = ActorIdFromProto(init->Record.GetScanActorId());
                 for (;;) {
-                    runtime.Send(new IEventHandle(actor, sender, new NKqp::TEvKqpCompute::TEvScanDataAck(1_MB)), 0, true);
+                    runtime.Send(IEventHandle::Create(actor, sender, NActors::NewEvent<NKqp::TEvKqpCompute::TEvScanDataAck>(1_MB)), 0, true);
                     auto response = runtime.GrabEdgeEventRethrow<NKqp::TEvKqpCompute::TEvScanData>(sender);
                     for (const auto& row : response->Get()->Rows) { AppendCells(rows, row, projection.size()); }
                     if (response->Get()->Finished) { break; }
@@ -1138,7 +1138,7 @@ public:
             auto cleared = MakeHolder<TEvTxProcessing::TEvStreamClearanceResponse>();
             cleared->Record.SetTxId(ReadId);
             cleared->Record.SetCleared(true);
-            runtime.Send(new IEventHandle(handle->Sender, sender, cleared.Release(), 0, handle->Cookie), 0, true);
+            runtime.Send(IEventHandle::Create(handle->Sender, sender, cleared.Release(), 0, handle->Cookie), 0, true);
             ui64 sequence = 1;
             for (;;) {
                 const auto [data, quota, release] = runtime.GrabEdgeEventsRethrow<
@@ -1152,7 +1152,7 @@ public:
                     response->Record.SetMessageSizeLimit(1_MB);
                     response->Record.SetMessageRowsLimit(1);
                     response->Record.SetReservedMessages(1);
-                    runtime.Send(new IEventHandle(handle->Sender, sender, response.Release(), 0, handle->Cookie), 0, true);
+                    runtime.Send(IEventHandle::Create(handle->Sender, sender, response.Release(), 0, handle->Cookie), 0, true);
                     continue;
                 }
                 UNIT_ASSERT(data != nullptr);
@@ -1171,7 +1171,7 @@ public:
                 UNIT_ASSERT_VALUES_EQUAL(part.size(), 1);
                 rows.insert(rows.end(), part.begin(), part.end());
                 auto ack = MakeHolder<TEvTxProcessing::TEvStreamDataAck>();
-                runtime.Send(new IEventHandle(handle->Sender, sender, ack.Release()), 0, true);
+                runtime.Send(IEventHandle::Create(handle->Sender, sender, ack.Release()), 0, true);
             }
             break;
         }

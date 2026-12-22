@@ -106,7 +106,7 @@ namespace NKqpHelpers {
             THolder<NKqp::TEvKqp::TEvQueryRequest> request)
     {
         runtime.Send(
-            new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()),
+            IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()),
             0, /* via actor system */ true);
     }
 
@@ -132,7 +132,7 @@ namespace NKqpHelpers {
         const bool collectStats = false)
     {
         Y_UNUSED(collectStats);
-        auto request = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+        auto request = THolder<NKqp::TEvKqp::TEvQueryRequest>(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
         request->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         request->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_SCAN);
         request->Record.MutableRequest()->SetKeepSession(false);

@@ -127,18 +127,18 @@ namespace NKikimr::NFlatTxCoordinator {
                 return it->second;
             }
             auto& session = Sessions[sessionId];
-            Send(sessionId, new TEvents::TEvSubscribe, IEventHandle::FlagTrackDelivery);
+            Send(sessionId, NActors::NewEvent<TEvents::TEvSubscribe>(), IEventHandle::FlagTrackDelivery);
             return session;
         }
 
         void SendViaSession(const TActorId& sessionId, const TActorId& target, IEventBase* event, ui32 flags, ui64 cookie) {
-            THolder<IEventHandle> ev = MakeHolder<IEventHandle>(target, SelfId(), event, flags, cookie);
+            TAutoPtr<IEventHandle> ev = IEventHandle::Create(target, SelfId(), event, flags, cookie);
 
             if (sessionId) {
                 ev->Rewrite(TEvInterconnect::EvForward, sessionId);
             }
 
-            TActivationContext::Send(ev.Release());
+            TActivationContext::Send(ev);
         }
 
         void Handle(TEvPrivate::TEvPipeServerDisconnected::TPtr& ev) {
@@ -243,7 +243,7 @@ namespace NKikimr::NFlatTxCoordinator {
             }
             const ui64 lastStep = LastAcquiredStep;
             const ui64 nextStep = Max(Self->VolatileState.LastSentStep, Self->VolatileState.LastAcquired);
-            ctx.Send(Self->EnsureReadStepSubscriptionManager(ctx), new TEvPrivate::TEvReadStepSubscribed(PipeServer, Ev, lastStep, nextStep));
+            ctx.Send(Self->EnsureReadStepSubscriptionManager(ctx), NActors::NewEvent<TEvPrivate::TEvReadStepSubscribed>(PipeServer, Ev, lastStep, nextStep));
         }
     };
 
@@ -262,7 +262,7 @@ namespace NKikimr::NFlatTxCoordinator {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(Self->ReadStepSubscriptionManager, new TEvPrivate::TEvReadStepUnsubscribed(Ev));
+            ctx.Send(Self->ReadStepSubscriptionManager, NActors::NewEvent<TEvPrivate::TEvReadStepUnsubscribed>(Ev));
         }
     };
 

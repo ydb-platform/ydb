@@ -9,7 +9,7 @@ namespace NKikimr::NDataShard::NTxHelpers {
 ui64 AllocateTxId(TTestActorRuntime& runtime, const TActorId& sender) {
     ui32 nodeId = sender.NodeId();
     ui32 nodeIndex = nodeId - runtime.GetNodeId(0);
-    runtime.Send(new IEventHandle(MakeTxProxyID(), sender, new TEvTxUserProxy::TEvAllocateTxId), nodeIndex, true);
+    runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>()), nodeIndex, true);
     auto ev = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvAllocateTxIdResult>(sender);
     auto* msg = ev->Get();
     return msg->TxId;
@@ -18,8 +18,8 @@ ui64 AllocateTxId(TTestActorRuntime& runtime, const TActorId& sender) {
 TRowVersion AcquireSnapshot(TTestActorRuntime& runtime, const TActorId& sender, const TString& databaseName) {
     ui32 nodeId = sender.NodeId();
     ui32 nodeIndex = nodeId - runtime.GetNodeId(0);
-    auto* req = new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(databaseName);
-    runtime.Send(new IEventHandle(NLongTxService::MakeLongTxServiceID(nodeId), sender, req), nodeIndex, true);
+    auto* req = NActors::NewEvent<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(databaseName);
+    runtime.Send(IEventHandle::Create(NLongTxService::MakeLongTxServiceID(nodeId), sender, req), nodeIndex, true);
     auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
     auto* msg = ev->Get();
     UNIT_ASSERT_VALUES_EQUAL(msg->Status, Ydb::StatusIds::SUCCESS);
@@ -86,7 +86,7 @@ void TTransactionState::TReadPromise::SendAck(ui64 maxRows, ui64 maxBytes) {
     msg->Record.SetMaxRows(maxRows);
     msg->Record.SetMaxBytes(maxBytes);
     ui32 nodeIndex = Sender.NodeId() - State.Runtime.GetNodeId(0);
-    State.Runtime.Send(new IEventHandle(LastSender, Sender, msg), nodeIndex, true);
+    State.Runtime.Send(IEventHandle::Create(LastSender, Sender, msg), nodeIndex, true);
 }
 
 std::unique_ptr<TEvDataShard::TEvReadResult> TTransactionState::TReadPromise::NextResult(TDuration simTimeout) {

@@ -274,7 +274,7 @@ void TDataShard::OnStopGuardStarting(const TActorContext &ctx) {
 
 void TDataShard::OnStopGuardComplete(const TActorContext &ctx) {
     // We have cleanly completed the last commit
-    ctx.Send(Tablet(), new TEvTablet::TEvTabletStopped());
+    ctx.Send(Tablet(), NActors::NewEvent<TEvTablet::TEvTabletStopped>());
 }
 
 void TDataShard::OnTabletDead(TEvTablet::TEvTabletDead::TPtr &ev, const TActorContext &ctx) {
@@ -287,8 +287,8 @@ void TDataShard::OnTabletDead(TEvTablet::TEvTabletDead::TPtr &ev, const TActorCo
 
 void TDataShard::Cleanup(const TActorContext& ctx) {
     if (RegistrationSended) {
-        ctx.Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvUnsubscribeReadStep());
-        ctx.Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvUnregisterTablet(TabletID()));
+        ctx.Send(MakeMediatorTimecastProxyID(), NActors::NewEvent<TEvMediatorTimecast::TEvUnsubscribeReadStep>());
+        ctx.Send(MakeMediatorTimecastProxyID(), NActors::NewEvent<TEvMediatorTimecast::TEvUnregisterTablet>(TabletID()));
     }
 
     if (Pipeline.HasRestore()) {
@@ -304,7 +304,7 @@ void TDataShard::Cleanup(const TActorContext& ctx) {
 void TDataShard::Die(const TActorContext& ctx) {
     InvalidateHnswIndexes();
     if (HnswCacheMemoryTracker) {
-        Send(MakeHnswCacheId(), new TEvHnswCache::TEvUnregister());
+        Send(MakeHnswCacheId(), NActors::NewEvent<TEvHnswCache::TEvUnregister>());
     }
     if (InMemoryRestoreActor) {
         InMemoryRestoreActor->OnTabletDead();
@@ -340,7 +340,7 @@ void TDataShard::Die(const TActorContext& ctx) {
     Y_ENSURE(LoanReturnTracker.Empty());
     SplitSrcSnapshotSender.Shutdown(ctx);
 
-    Send(PersistentPipeCache, new TEvPipeCache::TEvUnlink(0));
+    Send(PersistentPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
     return IActor::Die(ctx);
 }
 
@@ -527,7 +527,7 @@ void TDataShard::SendRegistrationRequestTimeCast(const TActorContext &ctx) {
         {"timeCastBucketsPerMediator", ProcessingParams->GetTimeCastBucketsPerMediator()});
 
     RegistrationSended = true;
-    ctx.Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvRegisterTablet(TabletID(), *ProcessingParams));
+    ctx.Send(MakeMediatorTimecastProxyID(), NActors::NewEvent<TEvMediatorTimecast::TEvRegisterTablet>(TabletID(), *ProcessingParams));
 
     // Subscribe to all known coordinators
     for (ui64 coordinatorId : ProcessingParams->GetCoordinators()) {
@@ -536,7 +536,7 @@ void TDataShard::SendRegistrationRequestTimeCast(const TActorContext &ctx) {
         if (res.second) {
             auto& subscription = CoordinatorSubscriptions.emplace_back();
             subscription.CoordinatorId = coordinatorId;
-            ctx.Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvSubscribeReadStep(coordinatorId));
+            ctx.Send(MakeMediatorTimecastProxyID(), NActors::NewEvent<TEvMediatorTimecast::TEvSubscribeReadStep>(coordinatorId));
             ++CoordinatorSubscriptionsPending;
         }
     }
@@ -1312,7 +1312,7 @@ void TDataShard::EnqueueChangeRecords(TVector<IDataShardChangeCollector::TChange
     SetCounter(COUNTER_CHANGE_QUEUE_BYTES, ChangesQueueBytes);
 
     Y_ENSURE(OutChangeSender);
-    Send(OutChangeSender, new NChangeExchange::TEvChangeExchange::TEvEnqueueRecords(std::move(forward)));
+    Send(OutChangeSender, NActors::NewEvent<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords>(std::move(forward)));
 }
 
 ui32 TDataShard::GetFreeChangeQueueCapacity(ui64 cookie) const {
@@ -1604,7 +1604,7 @@ void TDataShard::ScheduleRemoveLockChanges(ui64 lockId) {
         bool wasEmpty = PendingLockChangeRecordsToRemove.empty();
         PendingLockChangeRecordsToRemove.push_back(lockId);
         if (wasEmpty) {
-            Send(SelfId(), new TEvPrivate::TEvRemoveLockChangeRecords);
+            Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvRemoveLockChangeRecords>());
         }
     }
 }
@@ -1646,7 +1646,7 @@ void TDataShard::ScheduleRemoveAbandonedLockChanges(const NTable::TDatabase& db)
     }
 
     if (wasEmpty && !PendingLockChangeRecordsToRemove.empty()) {
-        Send(SelfId(), new TEvPrivate::TEvRemoveLockChangeRecords);
+        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvRemoveLockChangeRecords>());
     }
 }
 
@@ -1666,7 +1666,7 @@ void TDataShard::ScheduleRemoveSchemaSnapshot(const TSchemaSnapshotKey& key) {
         bool wasEmpty = PendingSchemaSnapshotsToGc.empty();
         PendingSchemaSnapshotsToGc.push_back(key);
         if (wasEmpty) {
-            Send(SelfId(), new TEvPrivate::TEvRemoveSchemaSnapshots);
+            Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvRemoveSchemaSnapshots>());
         }
     }
 }
@@ -1691,7 +1691,7 @@ void TDataShard::ScheduleRemoveAbandonedSchemaSnapshots() {
     }
 
     if (wasEmpty && !PendingSchemaSnapshotsToGc.empty()) {
-        Send(SelfId(), new TEvPrivate::TEvRemoveSchemaSnapshots);
+        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvRemoveSchemaSnapshots>());
     }
 }
 
@@ -2751,7 +2751,7 @@ void TDataShard::SendImmediateWriteResult(
     // Try to subscribe to the next step, when needed
     if (MediatorTimeCastEntry && (MediatorTimeCastWaitingSteps.empty() || step < *MediatorTimeCastWaitingSteps.begin())) {
         MediatorTimeCastWaitingSteps.insert(step);
-        Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvWaitPlanStep(TabletID(), step));
+        Send(MakeMediatorTimecastProxyID(), NActors::NewEvent<TEvMediatorTimecast::TEvWaitPlanStep>(TabletID(), step));
         YDB_LOG_DEBUG("Waiting for plan step from mediator time cast",
             {"planStep", step});
     }
@@ -2806,7 +2806,7 @@ void TDataShard::SendWithConfirmedReadOnlyLease(
             : Span(std::move(span))
         {
             const ui32 flags = 0;
-            Ev = MakeHolder<IEventHandle>(target, src, event, flags, cookie, nullptr, Span.GetTraceId());
+            Ev = THolder<IEventHandle>(IEventHandle::Create(target, src, event, flags, cookie, nullptr, Span.GetTraceId()));
 
             if (sessionId) {
                 Ev->Rewrite(TEvInterconnect::EvForward, sessionId);
@@ -2836,7 +2836,7 @@ void TDataShard::SendWithConfirmedReadOnlyLease(
 }
 
 void TDataShard::Handle(TEvPrivate::TEvConfirmReadonlyLease::TPtr& ev, const TActorContext&) {
-    SendWithConfirmedReadOnlyLease(ev->Get()->Timestamp, ev->Sender, new TEvPrivate::TEvReadonlyLeaseConfirmation, ev->Cookie);
+    SendWithConfirmedReadOnlyLease(ev->Get()->Timestamp, ev->Sender, NActors::NewEvent<TEvPrivate::TEvReadonlyLeaseConfirmation>(), ev->Cookie);
 }
 
 void TDataShard::SendImmediateReadResult(
@@ -2899,7 +2899,7 @@ void TDataShard::SendAfterMediatorStepActivate(ui64 mediatorStep, const TActorCo
         // Try to subscribe to the next step, when needed
         if (MediatorTimeCastEntry && (MediatorTimeCastWaitingSteps.empty() || step < *MediatorTimeCastWaitingSteps.begin())) {
             MediatorTimeCastWaitingSteps.insert(step);
-            Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvWaitPlanStep(TabletID(), step));
+            Send(MakeMediatorTimecastProxyID(), NActors::NewEvent<TEvMediatorTimecast::TEvWaitPlanStep>(TabletID(), step));
             YDB_LOG_DEBUG_CTX(ctx, "Waiting for plan step from mediator time cast",
                 {"planStep", step});
         }
@@ -3022,7 +3022,7 @@ void TDataShard::CheckMediatorStateRestored() {
         // We need to wait until we observe mediator step that is at least
         // as large as the step we found.
         if (MediatorTimeCastWaitingSteps.insert(waitStep).second) {
-            Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvWaitPlanStep(TabletID(), waitStep));
+            Send(MakeMediatorTimecastProxyID(), NActors::NewEvent<TEvMediatorTimecast::TEvWaitPlanStep>(TabletID(), waitStep));
             YDB_LOG_DEBUG("Waiting for plan step from mediator time cast",
                 {"planStep", waitStep});
         }
@@ -3066,7 +3066,7 @@ void TDataShard::FinishMediatorStateRestore(TTransactionContext& txc, ui64 readS
         // Try to ensure writes become visible sooner rather than later
         if (edge.Step < writeStep) {
             if (MediatorTimeCastWaitingSteps.insert(writeStep).second) {
-                Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvWaitPlanStep(TabletID(), writeStep));
+                Send(MakeMediatorTimecastProxyID(), NActors::NewEvent<TEvMediatorTimecast::TEvWaitPlanStep>(TabletID(), writeStep));
                 YDB_LOG_DEBUG("Waiting for plan step from mediator time cast",
                     {"planStep", writeStep});
             }
@@ -3888,7 +3888,7 @@ bool TDataShard::TPersistentTablet::IsEmpty() const {
 TDataShard::TPersistentTablet& TDataShard::SendPersistent(ui64 tabletId, IEventBase* event, ui64 cookie) {
     auto& state = PersistentTablets[tabletId];
     Send(PersistentPipeCache,
-        new TEvPipeCache::TEvForward(event, tabletId, {
+        NActors::NewEvent<TEvPipeCache::TEvForward>(event, tabletId, TEvPipeCache::TEvForwardOptions{
                 .AutoConnect = !state.Subscribed,
                 .Subscribe = !state.Subscribed,
             }),
@@ -4054,7 +4054,7 @@ void TDataShard::Handle(TEvMediatorTimecast::TEvSubscribeReadStepResult::TPtr& e
     --CoordinatorSubscriptionsPending;
 
     // Note: we don't use the subscription and unsubscribe immediately
-    ctx.Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvUnsubscribeReadStep(msg->CoordinatorId));
+    ctx.Send(MakeMediatorTimecastProxyID(), NActors::NewEvent<TEvMediatorTimecast::TEvUnsubscribeReadStep>(msg->CoordinatorId));
 
     CheckMediatorStateRestored();
 }
@@ -4098,7 +4098,7 @@ bool TDataShard::WaitPlanStep(ui64 step) {
 
     if (MediatorTimeCastWaitingSteps.empty() || step < *MediatorTimeCastWaitingSteps.begin()) {
         MediatorTimeCastWaitingSteps.insert(step);
-        Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvWaitPlanStep(TabletID(), step));
+        Send(MakeMediatorTimecastProxyID(), NActors::NewEvent<TEvMediatorTimecast::TEvWaitPlanStep>(TabletID(), step));
         YDB_LOG_DEBUG("Waiting for plan step from mediator time cast",
             {"planStep", step});
         return true;
@@ -4120,7 +4120,7 @@ void TDataShard::WaitPredictedPlanStep(ui64 step) {
 
     if (MediatorTimeCastWaitingSteps.empty() || step < *MediatorTimeCastWaitingSteps.begin()) {
         MediatorTimeCastWaitingSteps.insert(step);
-        Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvWaitPlanStep(TabletID(), step));
+        Send(MakeMediatorTimecastProxyID(), NActors::NewEvent<TEvMediatorTimecast::TEvWaitPlanStep>(TabletID(), step));
         YDB_LOG_DEBUG("Waiting for plan step from mediator time cast",
             {"planStep", step});
     }
@@ -4231,7 +4231,7 @@ void TDataShard::SendTableInfoToCountersAggregator(const TActorContext &ctx) {
     // Read straight from TableInfos on every tick: a rename or a schema bump is picked up
     // on the next tick with no cache to invalidate.
     ctx.Send(MakeTabletCountersAggregatorID(ctx.SelfID.NodeId(), IsFollower()),
-        new TEvTabletCounters::TEvTabletSetTableInfo(
+        NActors::NewEvent<TEvTabletCounters::TEvTabletSetTableInfo>(
             TabletID(),
             Info()->TenantPathId,
             FollowerId(),
@@ -4282,7 +4282,7 @@ void TDataShard::DoPeriodicTasks(const TActorContext &ctx) {
 
     if (!PeriodicWakeupPending) {
         PeriodicWakeupPending = true;
-        ctx.Schedule(TDuration::Seconds(5), new TEvPrivate::TEvPeriodicWakeup());
+        ctx.Schedule(TDuration::Seconds(5), NActors::NewEvent<TEvPrivate::TEvPeriodicWakeup>());
     }
 }
 
@@ -4405,7 +4405,7 @@ std::unique_ptr<IEventHandle> TDataShard::GenerateReadSetNoData(const TActorId& 
         FillSplitTrajectory(source, *msg->Record.MutableBalanceTrackList());
     }
 
-    return std::make_unique<IEventHandle>(recipient, SelfId(), msg.release());
+    return IEventHandle::CreateUnique(recipient, SelfId(), msg.release());
 }
 
 void TDataShard::SendReadSetNoData(const TActorContext& ctx, const TActorId& recipient, ui64 step, ui64 txId, ui64 source, ui64 target)
@@ -4982,7 +4982,7 @@ public:
         auto it = pathId ? Self->GetUserTables().find(pathId.LocalPathId) : Self->GetUserTables().begin();
         Y_ENSURE(it != Self->GetUserTables().end());
 
-        Reply = MakeHolder<TEvDataShard::TEvGetRemovedRowVersionsResult>(txc.DB.GetRemovedRowVersions(it->second->LocalTid));
+        Reply = THolder<TEvDataShard::TEvGetRemovedRowVersionsResult>(NActors::NewEvent<TEvDataShard::TEvGetRemovedRowVersionsResult>(txc.DB.GetRemovedRowVersions(it->second->LocalTid)));
         return true;
     }
 
@@ -5007,13 +5007,13 @@ void SendViaSession(const TActorId& sessionId,
                     ui64 cookie,
                     NWilson::TTraceId traceId)
 {
-    THolder<IEventHandle> ev = MakeHolder<IEventHandle>(target, src, event, flags, cookie, nullptr, std::move(traceId));
+    TAutoPtr<IEventHandle> ev = IEventHandle::Create(target, src, event, flags, cookie, nullptr, std::move(traceId));
 
     if (sessionId) {
         ev->Rewrite(TEvInterconnect::EvForward, sessionId);
     }
 
-    TActivationContext::Send(ev.Release());
+    TActivationContext::Send(ev);
 }
 
 class TBreakWriteConflictsTxObserver : public NTable::ITransactionObserver {
@@ -5136,7 +5136,7 @@ public:
 
         auto openTxs = txc.DB.GetOpenTxs(it->second->LocalTid);
 
-        Reply = MakeHolder<TEvDataShard::TEvGetOpenTxsResult>(pathId, std::move(openTxs));
+        Reply = THolder<TEvDataShard::TEvGetOpenTxsResult>(NActors::NewEvent<TEvDataShard::TEvGetOpenTxsResult>(pathId, std::move(openTxs)));
         return true;
     }
 
@@ -5176,7 +5176,7 @@ async<ui64> TDataShard::AllocateGlobalTxId() {
     }
 
     // Note: this request is not tied to any operation, ev->Cookie == 0
-    Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId());
+    Send(MakeTxProxyID(), NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>());
 
     // Add ourselves to the queue, we will wake up as soon as some txId is
     // available, and there will be at least one we requested above.

@@ -123,7 +123,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                     auto resp = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(record.GetSeqNo(), record.GetChannelId());
                     resp->Record.SetEnough(false);
                     resp->Record.SetFreeSpace(100);
-                    runtime.Send(new IEventHandle(ev->Sender, sender, resp.Release()));
+                    runtime.Send(IEventHandle::Create(ev->Sender, sender, resp.Release()));
                     return TTestActorRuntime::EEventAction::DROP;
                 }
 
@@ -131,7 +131,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                 case NKqp::TKqpComputeEvents::EvScanData: {
                     if (scans.contains(ev->Sender)) {
                         if (killedTablets.empty()) { // do only 1 kill per test
-                            runtime.Send(new IEventHandle(ev->Sender, ev->Sender, new NKqp::TEvKqpCompute::TEvKillScanTablet));
+                            runtime.Send(IEventHandle::Create(ev->Sender, ev->Sender, new NKqp::TEvKqpCompute::TEvKillScanTablet));
                             Cerr << (TStringBuilder() << "-- EvScanData from " << ev->Sender << ": hijack event, kill tablet " << ev->Sender << Endl);
                             Cerr.Flush();
                         }
@@ -240,7 +240,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                         record.GetSeqNo(), record.GetChannelId());
                     resp->Record.SetEnough(false);
                     resp->Record.SetFreeSpace(8 << 20);
-                    runtime.Send(new IEventHandle(ev->Sender, sender, resp.Release()));
+                    runtime.Send(IEventHandle::Create(ev->Sender, sender, resp.Release()));
                     return TTestActorRuntime::EEventAction::DROP;
                 }
 
@@ -261,9 +261,9 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                         // it and trigger the disconnect on the first drop.
                         if (!deliveryProblemSent) {
                             deliveryProblemSent = true;
-                            runtime.Send(new IEventHandle(
+                            runtime.Send(IEventHandle::Create(
                                 fetcherActorId, sender,
-                                new TEvPipeCache::TEvDeliveryProblem(
+                                NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(
                                     tabletId, /* notDelivered = */ true)));
                         }
                         return TTestActorRuntime::EEventAction::DROP;
@@ -359,7 +359,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                     auto resp = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(record.GetSeqNo(), record.GetChannelId());
                     resp->Record.SetEnough(false);
                     resp->Record.SetFreeSpace(100);
-                    runtime.Send(new IEventHandle(ev->Sender, sender, resp.Release()));
+                    runtime.Send(IEventHandle::Create(ev->Sender, sender, resp.Release()));
                     return TTestActorRuntime::EEventAction::DROP;
                 }
 
@@ -462,7 +462,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                     resp->Record.SetEnough(false);
                     resp->Record.SetFreeSpace(100);
 
-                    runtime.Send(new IEventHandle(ev->Sender, sender, resp.Release()));
+                    runtime.Send(IEventHandle::Create(ev->Sender, sender, resp.Release()));
 
                     return TTestActorRuntime::EEventAction::DROP;
                 }
@@ -579,7 +579,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                     resp->Record.SetEnough(false);
                     resp->Record.SetFreeSpace(100);
 
-                    runtime.Send(new IEventHandle(ev->Sender, sender, resp.Release()));
+                    runtime.Send(IEventHandle::Create(ev->Sender, sender, resp.Release()));
 
                     return TTestActorRuntime::EEventAction::DROP;
                 }
@@ -708,7 +708,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                     resp->Record.SetEnough(false);
                     resp->Record.SetFreeSpace(100);
 
-                    runtime.Send(new IEventHandle(ev->Sender, sender, resp.Release()));
+                    runtime.Send(IEventHandle::Create(ev->Sender, sender, resp.Release()));
 
                     return TTestActorRuntime::EEventAction::DROP;
                 }
@@ -834,7 +834,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                     auto resp = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(record.GetSeqNo(), record.GetChannelId());
                     resp->Record.SetEnough(false);
                     resp->Record.SetFreeSpace(100);
-                    runtime.Send(new IEventHandle(ev->Sender, sender, resp.Release()));
+                    runtime.Send(IEventHandle::Create(ev->Sender, sender, resp.Release()));
                     return TTestActorRuntime::EEventAction::DROP;
                 }
 
@@ -842,7 +842,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                 case NKqp::TKqpComputeEvents::EvScanData: {
                     if (scans.contains(ev->Sender)) {
                         if (killedTablets.empty()) { // do only 1 kill per test
-                            runtime.Send(new IEventHandle(ev->Sender, ev->Sender, new NKqp::TEvKqpCompute::TEvKillScanTablet));
+                            runtime.Send(IEventHandle::Create(ev->Sender, ev->Sender, new NKqp::TEvKqpCompute::TEvKillScanTablet));
                             Cerr << (TStringBuilder() << "-- EvScanData from " << ev->Sender << ": hijack event, kill tablet " << ev->Sender << Endl);
                             Cerr.Flush();
                         }
@@ -1145,7 +1145,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                     auto resp = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(record.GetSeqNo(), record.GetChannelId());
                     resp->Record.SetEnough(false);
                     resp->Record.SetFreeSpace(100);
-                    runtime.Send(new IEventHandle(ev->Sender, sender, resp.Release()));
+                    runtime.Send(IEventHandle::Create(ev->Sender, sender, resp.Release()));
                     return TTestActorRuntime::EEventAction::DROP;
                 }
                 default:

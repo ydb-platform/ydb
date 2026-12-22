@@ -53,7 +53,7 @@ public:
 
         PagesSize += location.Size;
         host.Send(MakeSharedPageCacheId(),
-            new NSharedCache::TEvRequest(NSharedCache::EPriority::Bkgr, info->PageCollection, { location }));
+            NActors::NewEvent<NSharedCache::TEvRequest>(NSharedCache::EPriority::Bkgr, info->PageCollection, TVector<NKikimr::NTable::NPage::TPageLocation>{ location }));
 
         host.Interrupt();
         auto ev = host.WaitForPageResult();
@@ -83,7 +83,7 @@ public:
 
     template <class THost>
     void Unregister(THost& host) {
-        host.Send(MakeSharedPageCacheId(), new NSharedCache::TEvUnregister);
+        host.Send(MakeSharedPageCacheId(), NActors::NewEvent<NSharedCache::TEvUnregister>());
     }
 
 private:
@@ -127,12 +127,12 @@ public:
         } catch (const TDtorException&) {
             return; // coroutine terminated
         } catch (const TExTableStatsError& ex) {
-            Send(ReplyTo, new TDataShard::TEvPrivate::TEvBuildTableStatsError(TableId, ex.Code, ex.Message));
+            Send(ReplyTo, NActors::NewEvent<TDataShard::TEvPrivate::TEvBuildTableStatsError>(TableId, ex.Code, ex.Message));
         } catch (const std::exception& exc) {
-            Send(ReplyTo, new TDataShard::TEvPrivate::TEvBuildTableStatsError(TableId, std::current_exception(), exc.what()));
+            Send(ReplyTo, NActors::NewEvent<TDataShard::TEvPrivate::TEvBuildTableStatsError>(TableId, std::current_exception(), exc.what()));
         }
 
-        Send(MakeResourceBrokerID(), new TEvResourceBroker::TEvNotifyActorDied);
+        Send(MakeResourceBrokerID(), NActors::NewEvent<TEvResourceBroker::TEvNotifyActorDied>());
         PageCache.Unregister(*this);
     }
 
@@ -168,7 +168,7 @@ private:
     void RunImpl() {
         ObtainResources();
 
-        auto ev = MakeHolder<TDataShard::TEvPrivate::TEvBuildTableStatsResult>();
+        auto ev = THolder<TDataShard::TEvPrivate::TEvBuildTableStatsResult>(NActors::NewEvent<TDataShard::TEvPrivate::TEvBuildTableStatsResult>());
         ev->TableId = TableId;
         ev->StatsUpdateTime = StatsUpdateTime;
         ev->PartCount = Subset->Flatten.size() + Subset->ColdParts.size();
@@ -187,7 +187,7 @@ private:
             const auto now = GetCycleCountFast();
 
             if (now > CoroutineDeadline) {
-                Send(new IEventHandle(EvResume, 0, SelfActorId, {}, nullptr, 0));
+                Send(IEventHandle::Create(EvResume, 0, SelfActorId, {}, nullptr, 0));
 
                 Interrupt();
                 WaitForSpecificEvent([](IEventHandle& ev) {
@@ -242,13 +242,13 @@ private:
     }
 
     void ObtainResources() {
-        auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(
+        auto submit = THolder<TEvResourceBroker::TEvSubmitTask>(NActors::NewEvent<TEvResourceBroker::TEvSubmitTask>(
             /* task id */ 1,
             /* task name */ TStringBuilder() << "build-stats-table-" << TableId << "-tablet-" << TabletId,
             /* cpu & memory */ TResourceValues{{ 1, 0 }},
             /* task type */ "datashard_build_stats",
             /* priority */ 5,
-            /* cookie */ nullptr);
+            /* cookie */ nullptr));
         submit->SetOwner(TabletId);
         Send(MakeResourceBrokerID(), submit.Release());
 

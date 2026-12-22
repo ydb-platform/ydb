@@ -235,7 +235,7 @@ public:
     template<typename TResponse>
     void Finish(TResponse& response, NTable::EStatus status) {
         if (UploaderId) {
-            TlsActivationContext->Send(new IEventHandle(UploaderId, TActorId(), new TEvents::TEvPoison));
+            TlsActivationContext->Send(IEventHandle::Create(UploaderId, TActorId(), new TEvents::TEvPoison));
             UploaderId = {};
         }
 
@@ -523,7 +523,7 @@ inline void FailScan(ui64 scanId, ui64 tabletId, TActorId sender, TScanRecord::T
     issue->set_severity(NYql::TSeverityIds::S_ERROR);
     issue->set_message(TStringBuilder() << "Scan failed " << exc.what());
 
-    TlsActivationContext->Send(new IEventHandle(sender, TActorId(), response.Release()));
+    TlsActivationContext->Send(IEventHandle::Create(sender, TActorId(), response.Release()));
 }
 
 }

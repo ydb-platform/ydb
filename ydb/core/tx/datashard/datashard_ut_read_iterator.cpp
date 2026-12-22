@@ -1102,12 +1102,12 @@ Y_UNIT_TEST_SUITE(DataShardReadIterator) {
             return ev->GetTypeName().Contains("TEvActivateLowExecution");
         });
         for (ui64 readId : {2, 3}) {
-            runtime.Send(new IEventHandle(shardActor, sender, makeRead(readId).release()), 0, true);
+            runtime.Send(IEventHandle::Create(shardActor, sender, makeRead(readId).release()), 0, true);
         }
         runtime.WaitFor("blocked low-priority activation", [&] { return !blockedActivations.empty(); }, TDuration::Seconds(5));
         UNIT_ASSERT_VALUES_EQUAL(helper.GetSimpleCounter("table-1", "DataShard/ReadIteratorsCount"), 2);
 
-        runtime.Send(new IEventHandle(shardActor, sender, makeRead(4).release()), 0, true);
+        runtime.Send(IEventHandle::Create(shardActor, sender, makeRead(4).release()), 0, true);
         std::map<ui64, TEvDataShard::TEvReadResult::TPtr> results;
         for (size_t i = 0; i < 2; ++i) {
             auto ev = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvReadResult>(sender, TDuration::Seconds(5));
@@ -4338,7 +4338,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorPageFaults) {
         auto& runtime = *server->GetRuntime();
         auto sender = runtime.AllocateEdgeActor();
         const auto schedulerId = NKqp::MakeKqpSchedulerServiceId(runtime.GetFirstNodeId());
-        runtime.Send(schedulerId, sender, new TEvAddDatabase("/Root"));
+        runtime.Send(schedulerId, sender, NActors::NewEvent<TEvAddDatabase>("/Root"));
         InitRoot(server, sender);
 
         // Create the pool before registering it so the workload manager can resolve the subscription.
@@ -4348,7 +4348,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorPageFaults) {
         const auto createPoolResult = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(sender);
         const auto& createPoolRecord = createPoolResult->Get()->Record;
         UNIT_ASSERT_VALUES_EQUAL_C(createPoolRecord.GetYdbStatus(), Ydb::StatusIds::SUCCESS, createPoolRecord.DebugString());
-        runtime.Send(schedulerId, sender, new TEvAddPool("/Root", "read_pool"));
+        runtime.Send(schedulerId, sender, NActors::NewEvent<TEvAddPool>("/Root", "read_pool"));
 
         TDisableDataShardLogBatching disableDataShardLogBatching;
         auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1",
@@ -5341,7 +5341,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
         // It's too difficult to make TEvRead across the network
         // Fake disconnect by closing all known pipes instead
         for (auto pipe : shardPipes[shards.at(0)]) {
-            runtime.Send(new IEventHandle(pipe, sender, new TEvents::TEvPoison), 0, true);
+            runtime.Send(IEventHandle::Create(pipe, sender, new TEvents::TEvPoison), 0, true);
         }
         shardPipes[shards.at(0)].clear();
 
@@ -5355,7 +5355,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
             auto proxy = ev->Recipient;
             ui32 groupId = GroupIDFromBlobStorageProxyID(proxy);
             auto response = ev->Get()->MakeErrorResponse(NKikimrProto::ERROR, "Something went wrong", TGroupId::FromValue(groupId));
-            runtime.Send(new IEventHandle(ev->Sender, proxy, response.release()), 0, true);
+            runtime.Send(IEventHandle::Create(ev->Sender, proxy, response.release()), 0, true);
         }
         blockedCommit.clear();
 
@@ -5446,7 +5446,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
             auto proxy = ev->Recipient;
             ui32 groupId = GroupIDFromBlobStorageProxyID(proxy);
             auto response = ev->Get()->MakeErrorResponse(NKikimrProto::ERROR, "Something went wrong", TGroupId::FromValue(groupId));
-            runtime.Send(new IEventHandle(ev->Sender, proxy, response.release()), 0, true);
+            runtime.Send(IEventHandle::Create(ev->Sender, proxy, response.release()), 0, true);
         }
         blockedCommit.clear();
 
@@ -5472,7 +5472,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
 
         for (auto& ev : blockedStateRequest) {
             Cerr << "... killing state actor " << ev->GetRecipientRewrite() << Endl;
-            runtime.Send(new IEventHandle(ev->GetRecipientRewrite(), sender, new TEvents::TEvPoison), 0, true);
+            runtime.Send(IEventHandle::Create(ev->GetRecipientRewrite(), sender, new TEvents::TEvPoison), 0, true);
         }
         blockedStateRequest.Stop().Unblock();
 
@@ -5589,7 +5589,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
             auto proxy = ev->Recipient;
             ui32 groupId = GroupIDFromBlobStorageProxyID(proxy);
             auto response = ev->Get()->MakeErrorResponse(NKikimrProto::ERROR, "Something went wrong", TGroupId::FromValue(groupId));
-            runtime.Send(new IEventHandle(ev->Sender, proxy, response.release()), 0, true);
+            runtime.Send(IEventHandle::Create(ev->Sender, proxy, response.release()), 0, true);
         }
         runtime.SimulateSleep(TDuration::Seconds(1));
 
@@ -5708,7 +5708,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
             return false;
         });
         runtime.Send(
-            new IEventHandle(shard1actor, {},
+            IEventHandle::Create(shard1actor, {},
                 new TEvLongTxService::TEvLockStatus(tx1lockId, tx1lockNode, NKikimrLongTxService::TEvLockStatus::STATUS_UNAVAILABLE)),
             0, true);
         runtime.WaitFor("blocked commits", [&]{ return blockedCommits.size() >= 1; });
@@ -5719,7 +5719,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
             auto proxy = ev->Recipient;
             ui32 groupId = GroupIDFromBlobStorageProxyID(proxy);
             auto response = ev->Get()->MakeErrorResponse(NKikimrProto::ERROR, "Something went wrong", TGroupId::FromValue(groupId));
-            runtime.Send(new IEventHandle(ev->Sender, proxy, response.release()), 0, true);
+            runtime.Send(IEventHandle::Create(ev->Sender, proxy, response.release()), 0, true);
         }
         runtime.SimulateSleep(TDuration::Seconds(1));
 
@@ -5839,7 +5839,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
             auto proxy = ev->Recipient;
             ui32 groupId = GroupIDFromBlobStorageProxyID(proxy);
             auto response = ev->Get()->MakeErrorResponse(NKikimrProto::ERROR, "Something went wrong", TGroupId::FromValue(groupId));
-            runtime.Send(new IEventHandle(ev->Sender, proxy, response.release()), 0, true);
+            runtime.Send(IEventHandle::Create(ev->Sender, proxy, response.release()), 0, true);
         }
         runtime.SimulateSleep(TDuration::Seconds(1));
 
@@ -5960,7 +5960,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
             return false;
         });
         runtime.Send(
-            new IEventHandle(shard1actor, {},
+            IEventHandle::Create(shard1actor, {},
                 new TEvLongTxService::TEvLockStatus(tx1lockId, tx1lockNode, NKikimrLongTxService::TEvLockStatus::STATUS_UNAVAILABLE)),
             0, true);
         runtime.WaitFor("blocked commits", [&]{ return blockedCommits.size() >= 1; });
@@ -5978,7 +5978,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
             auto proxy = ev->Recipient;
             ui32 groupId = GroupIDFromBlobStorageProxyID(proxy);
             auto response = ev->Get()->MakeErrorResponse(NKikimrProto::ERROR, "Something went wrong", TGroupId::FromValue(groupId));
-            runtime.Send(new IEventHandle(ev->Sender, proxy, response.release()), 0, true);
+            runtime.Send(IEventHandle::Create(ev->Sender, proxy, response.release()), 0, true);
         }
         runtime.SimulateSleep(TDuration::Seconds(1));
 
@@ -6116,7 +6116,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
             auto proxy = ev->Recipient;
             ui32 groupId = GroupIDFromBlobStorageProxyID(proxy);
             auto response = ev->Get()->MakeErrorResponse(NKikimrProto::ERROR, "Something went wrong", TGroupId::FromValue(groupId));
-            runtime.Send(new IEventHandle(ev->Sender, proxy, response.release()), 0, true);
+            runtime.Send(IEventHandle::Create(ev->Sender, proxy, response.release()), 0, true);
         }
         runtime.SimulateSleep(TDuration::Seconds(1));
 
@@ -6410,10 +6410,10 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorFastCancel) {
         auto cancel3 = std::make_unique<TEvDataShard::TEvReadCancel>();
         cancel3->Record.SetReadId(3);
 
-        runtime.Send(new IEventHandle(shardActor, sender, request2.release()), 0, true);
-        runtime.Send(new IEventHandle(shardActor, sender, request3.release()), 0, true);
-        runtime.Send(new IEventHandle(shardActor, sender, cancel2.release()), 0, true);
-        runtime.Send(new IEventHandle(shardActor, sender, cancel3.release()), 0, true);
+        runtime.Send(IEventHandle::Create(shardActor, sender, request2.release()), 0, true);
+        runtime.Send(IEventHandle::Create(shardActor, sender, request3.release()), 0, true);
+        runtime.Send(IEventHandle::Create(shardActor, sender, cancel2.release()), 0, true);
+        runtime.Send(IEventHandle::Create(shardActor, sender, cancel3.release()), 0, true);
 
         auto ev = runtime.GrabEdgeEvent<TEvDataShard::TEvReadResult>(sender, TDuration::Seconds(1));
         UNIT_ASSERT_C(!ev, "Unexpected response received (should have been cancelled)");
@@ -7224,7 +7224,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         )");
         const ui64 pinnedBytes = consumer->GetReport().Used;
         limitOverride = 0;
-        runtime.Send(new IEventHandle(cacheActor, helper.Sender, new NMemory::TEvConsumerLimit(0)));
+        runtime.Send(IEventHandle::Create(cacheActor, helper.Sender, NActors::NewEvent<NMemory::TEvConsumerLimit>(0)));
         runtime.WaitFor("HNSW cache eviction", [&] { return !cached(); });
         UNIT_ASSERT_GT(consumer->GetReport().Used, 0);
         UNIT_ASSERT_LE(consumer->GetReport().Used, pinnedBytes);
@@ -8001,7 +8001,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         auto& runtime = *fixture.Helper.Server->GetRuntime();
         const auto client = runtime.AllocateEdgeActor();
         const auto service = MakeHnswCacheId();
-        runtime.Send(new IEventHandle(service, client, new TEvHnswCache::TEvRegister()));
+        runtime.Send(IEventHandle::Create(service, client, NActors::NewEvent<TEvHnswCache::TEvRegister>()));
         auto tracker = runtime.GrabEdgeEvent<TEvHnswCache::TEvRegistered>(client)->Get()->Tracker;
         UNIT_ASSERT(tracker);
 
@@ -8059,7 +8059,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         const auto original = fixture.Graph(0);
 
         const auto client = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(service, client, new TEvHnswCache::TEvRegister()));
+        runtime.Send(IEventHandle::Create(service, client, NActors::NewEvent<TEvHnswCache::TEvRegister>()));
         const auto tracker = runtime.GrabEdgeEvent<TEvHnswCache::TEvRegistered>(client)->Get()->Tracker;
         UNIT_ASSERT(tracker);
         UNIT_ASSERT(memoryOwner);
@@ -8097,7 +8097,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         UNIT_ASSERT_LE(demand, originalGrant);
 
         limit = demand;
-        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(*limit)));
+        runtime.Send(IEventHandle::Create(cache, fixture.Helper.Sender, NActors::NewEvent<NMemory::TEvConsumerLimit>(*limit)));
         runtime.WaitFor("HNSW rebuilt after a larger grant", [&] {
             const auto graph = fixture.Graph(0);
             return graph && graph->GetBaseVersion() > original->GetBaseVersion();
@@ -8252,7 +8252,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             return count;
         };
         auto setLimit = [&] {
-            runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(*limit)));
+            runtime.Send(IEventHandle::Create(cache, fixture.Helper.Sender, NActors::NewEvent<NMemory::TEvConsumerLimit>(*limit)));
         };
         setLimit();
         runtime.WaitFor("one HNSW graph evicted", [&] { return ready() != fixture.Count; });
@@ -8300,7 +8300,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         const auto used = consumer->GetReport().Used;
         UNIT_ASSERT_GT(used, 0u);
         limit = ZeroLimit ? 0 : used - 1;
-        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(*limit)));
+        runtime.Send(IEventHandle::Create(cache, fixture.Helper.Sender, NActors::NewEvent<NMemory::TEvConsumerLimit>(*limit)));
         runtime.WaitFor("HNSW graph evicted", [&] { return !fixture.Index(); });
         const auto before = rebuildRequests;
         fixture.Read();
@@ -8318,7 +8318,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         UNIT_ASSERT_VALUES_EQUAL(rebuildRequests, exhausted);
 
         limit = 64_MB;
-        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(*limit)));
+        runtime.Send(IEventHandle::Create(cache, fixture.Helper.Sender, NActors::NewEvent<NMemory::TEvConsumerLimit>(*limit)));
         fixture.Warm(); // A real grant increase may start a fresh bounded attempt.
     }
 
@@ -8688,10 +8688,10 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         const auto tablet = fixture.Helper.Tables.at("hnsw-lifecycle").TabletId;
         const auto actor = ResolveTablet(runtime, tablet);
         if (TabletDead) {
-            runtime.Send(new IEventHandle(actor, fixture.Helper.Sender,
-                new TEvTablet::TEvTabletDead(tablet, TEvTablet::TEvTabletDead::ReasonPill, 0)));
+            runtime.Send(IEventHandle::Create(actor, fixture.Helper.Sender,
+                NActors::NewEvent<TEvTablet::TEvTabletDead>(tablet, TEvTablet::TEvTabletDead::ReasonPill, 0)));
         } else {
-            runtime.Send(new IEventHandle(actor, fixture.Helper.Sender, new TEvents::TEvPoison()));
+            runtime.Send(IEventHandle::Create(actor, fixture.Helper.Sender, new TEvents::TEvPoison()));
         }
         runtime.WaitFor("DataShard shutdown with a registered scan", [&] { return !runtime.FindActor(actor); });
     }
@@ -8870,7 +8870,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
                 delayed = ev.Release();
             }
         });
-        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(64_MB)));
+        runtime.Send(IEventHandle::Create(cache, fixture.Helper.Sender, NActors::NewEvent<NMemory::TEvConsumerLimit>(64_MB)));
         runtime.WaitFor("HNSW memory grant", [&] { return shard->GetHnswCacheMemoryLimit() == 64_MB; });
         UNIT_ASSERT_VALUES_EQUAL(KqpSchemeExec(runtime,
             "ALTER TABLE `/Root/hnsw-lifecycle` ADD COLUMN extra String;"), "SUCCESS");
@@ -8903,7 +8903,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
 
         std::shared_ptr<THnswCacheMemoryTracker> RegisterClient(TActorId client) {
             auto& runtime = *Helper.Server->GetRuntime();
-            runtime.Send(new IEventHandle(Cache, client, new TEvHnswCache::TEvRegister()));
+            runtime.Send(IEventHandle::Create(Cache, client, NActors::NewEvent<TEvHnswCache::TEvRegister>()));
             auto event = runtime.GrabEdgeEvent<TEvHnswCache::TEvRegistered>(client);
             auto tracker = event->Get()->Tracker;
             const bool enabled = runtime.GetAppData(0).FeatureFlags.GetEnableHnswIndex();
@@ -8932,15 +8932,15 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         }
 
         void Publish(TString key, std::shared_ptr<THnswIndex> graph) {
-            auto event = MakeHolder<TEvHnswCache::TEvPublish>();
+            auto event = THolder<TEvHnswCache::TEvPublish>(NActors::NewEvent<TEvHnswCache::TEvPublish>());
             event->Key = std::move(key);
             event->Graph = std::move(graph);
             event->Settings = Settings();
-            Helper.Server->GetRuntime()->Send(new IEventHandle(Cache, Client, event.Release()));
+            Helper.Server->GetRuntime()->Send(IEventHandle::Create(Cache, Client, event.Release()));
         }
 
         auto Acquire(TString key, TActorId client, bool journal = false, bool incompatible = false) {
-            auto request = MakeHolder<TEvHnswCache::TEvAcquire>();
+            auto request = THolder<TEvHnswCache::TEvAcquire>(NActors::NewEvent<TEvHnswCache::TEvAcquire>());
             request->Key = std::move(key);
             request->RequestId = 123;
             request->Journal = journal;
@@ -8949,7 +8949,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
                 request->Settings.set_m(24);
             }
             auto& runtime = *Helper.Server->GetRuntime();
-            runtime.Send(new IEventHandle(Cache, client, request.Release()));
+            runtime.Send(IEventHandle::Create(Cache, client, request.Release()));
             return runtime.GrabEdgeEvent<TEvHnswCache::TEvAcquired>(client);
         }
     };
@@ -8993,7 +8993,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         auto second = borrowed->CreateView({20, 0}, std::make_shared<THnswIndexChanges>());
         UNIT_ASSERT(first->SharesGraphWith(*second));
         UNIT_ASSERT_VALUES_EQUAL(fixture.Tracker->GetUsed(), charged);
-        runtime.Send(new IEventHandle(fixture.Cache, fixture.Client, new TEvHnswCache::TEvUnregister()));
+        runtime.Send(IEventHandle::Create(fixture.Cache, fixture.Client, NActors::NewEvent<TEvHnswCache::TEvUnregister>()));
         UNIT_ASSERT(!fixture.Acquire("incarnation:1:graph:1", other)->Get()->Error.empty());
         original.reset();
         borrowed.reset();
@@ -9029,11 +9029,11 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         auto pinned = fixture.Acquire("generation", fixture.Client)->Get()->Graph->CreateView(
             {10, 0}, std::make_shared<THnswIndexChanges>());
         graph.reset();
-        runtime.Send(new IEventHandle(fixture.Cache, fixture.Client, new NMemory::TEvConsumerLimit(0)));
+        runtime.Send(IEventHandle::Create(fixture.Cache, fixture.Client, NActors::NewEvent<NMemory::TEvConsumerLimit>(0)));
         // The owner's still-live generation remains discoverable until it
         // handles the pressure notification and invalidates its publication.
         UNIT_ASSERT(fixture.Acquire("generation", fixture.Client)->Get()->Error.empty());
-        runtime.Send(new IEventHandle(fixture.Cache, fixture.Client, new TEvHnswCache::TEvForget("generation")));
+        runtime.Send(IEventHandle::Create(fixture.Cache, fixture.Client, NActors::NewEvent<TEvHnswCache::TEvForget>("generation")));
         UNIT_ASSERT(!fixture.Acquire("generation", fixture.Client)->Get()->Error.empty());
         UNIT_ASSERT_VALUES_EQUAL(fixture.Tracker->GetUsed(), graphBytes);
         UNIT_ASSERT(!TryReserveHnswMemory(fixture.Tracker, 1));
@@ -9062,16 +9062,16 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         auto journal = std::make_shared<THnswJournalSnapshot>();
         journal->Changes.push_back({"key", {10, 1}, std::nullopt});
         journal->Reservation = TryReserveHnswMemory(fixture.Tracker, 4096);
-        auto event = MakeHolder<TEvHnswCache::TEvPublish>();
+        auto event = THolder<TEvHnswCache::TEvPublish>(NActors::NewEvent<TEvHnswCache::TEvPublish>());
         event->Key = "journal";
         event->Journal = journal;
-        runtime.Send(new IEventHandle(fixture.Cache, fixture.Client, event.Release()));
+        runtime.Send(IEventHandle::Create(fixture.Cache, fixture.Client, event.Release()));
         auto result = fixture.Acquire("journal", fixture.Client, true);
         UNIT_ASSERT_C(result->Get()->Error.empty(), result->Get()->Error);
         UNIT_ASSERT(result->Get()->Journal == journal);
         UNIT_ASSERT(!result->Get()->Graph);
         UNIT_ASSERT(!fixture.Acquire("journal", fixture.Client)->Get()->Error.empty());
-        runtime.Send(new IEventHandle(fixture.Cache, fixture.Client, new TEvHnswCache::TEvForget("journal")));
+        runtime.Send(IEventHandle::Create(fixture.Cache, fixture.Client, NActors::NewEvent<TEvHnswCache::TEvForget>("journal")));
         UNIT_ASSERT(!fixture.Acquire("journal", fixture.Client, true)->Get()->Error.empty());
     }
 
@@ -9188,7 +9188,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         UNIT_ASSERT_GT(consumer->GetReport().Used, 0u);
 
         forceZeroLimit = true;
-        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(0)));
+        runtime.Send(IEventHandle::Create(cache, fixture.Helper.Sender, NActors::NewEvent<NMemory::TEvConsumerLimit>(0)));
         runtime.WaitFor("HNSW graph memory released after retirement", [&] {
             return !fixture.Graph(0) && consumer->GetReport().Used == 0;
         }, TDuration::Seconds(30));
@@ -9201,7 +9201,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         auto& runtime = *fixture.Helper.Server->GetRuntime();
         const auto client = runtime.AllocateEdgeActor();
         const auto service = MakeHnswCacheId();
-        runtime.Send(new IEventHandle(service, client, new TEvHnswCache::TEvRegister()));
+        runtime.Send(IEventHandle::Create(service, client, NActors::NewEvent<TEvHnswCache::TEvRegister>()));
         auto tracker = runtime.GrabEdgeEvent<TEvHnswCache::TEvRegistered>(client)->Get()->Tracker;
         UNIT_ASSERT(tracker);
         const auto actor = runtime.GetLocalServiceId(service);

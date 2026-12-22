@@ -82,7 +82,7 @@ Y_UNIT_TEST_SUITE(TTxDataShardBuildIndexScan) {
                 [&](TEvDataShard::TEvBuildIndexProgressResponse::TPtr& event) {
                     auto copy = MakeHolder<TEvDataShard::TEvBuildIndexProgressResponse>();
                     copy->Record = event->Get()->Record;
-                    runtime.Send(new IEventHandle(sender, event->Sender, copy.Release()));
+                    runtime.Send(IEventHandle::Create(sender, event->Sender, copy.Release()));
                 });
 
             runtime.SendToPipe(tid, sender, ev, 0, GetPipeConfigWithRetries());

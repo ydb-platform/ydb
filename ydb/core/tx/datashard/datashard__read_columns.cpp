@@ -160,8 +160,8 @@ public:
             Result->Record.SetErrorDescription(TStringBuilder() << "Scan finished unsuccessfully with status " << status);
         }
 
-        TlsActivationContext->Send(new IEventHandle(ReplyTo, TActorId(), Result.Release()));
-        TlsActivationContext->Send(new IEventHandle(DatashardActorId, TActorId(), new TDataShard::TEvPrivate::TEvScanStats(Rows, Bytes)));
+        TlsActivationContext->Send(IEventHandle::Create(ReplyTo, TActorId(), Result.Release()));
+        TlsActivationContext->Send(IEventHandle::Create(DatashardActorId, TActorId(), NActors::NewEvent<TDataShard::TEvPrivate::TEvScanStats>(Rows, Bytes)));
 
         return this;
     }

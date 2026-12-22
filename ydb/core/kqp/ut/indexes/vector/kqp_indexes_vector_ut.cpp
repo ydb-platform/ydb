@@ -58,8 +58,8 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
 
     TEvKqp::IVectorIndexLevelsCachePtr GetVectorIndexLevelsCache(TTestActorRuntime& runtime) {
         auto edge = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId(0)), edge,
-            new TEvKqp::TEvGetVectorIndexLevelsCacheRequest()));
+        runtime.Send(IEventHandle::Create(MakeKqpProxyID(runtime.GetNodeId(0)), edge,
+            NActors::NewEvent<TEvKqp::TEvGetVectorIndexLevelsCacheRequest>()));
         auto response = runtime.GrabEdgeEventRethrow<TEvKqp::TEvGetVectorIndexLevelsCacheResponse>(edge);
         return response->Get()->CachePtr;
     }
@@ -2011,9 +2011,9 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
                 capturedCount++;
                 if (capturedCount == 3) {
                     // Add a duplicate event (checking issue #27095)
-                    auto dup = new NYql::NDq::IDqComputeActorAsyncInput::TEvNewAsyncInputDataArrived(
+                    auto dup = NActors::NewEvent<NYql::NDq::IDqComputeActorAsyncInput::TEvNewAsyncInputDataArrived>(
                         ev->Get<NYql::NDq::IDqComputeActorAsyncInput::TEvNewAsyncInputDataArrived>()->InputIndex);
-                    runtime->Send(new IEventHandle(ev->Recipient, ev->Sender, dup));
+                    runtime->Send(IEventHandle::Create(ev->Recipient, ev->Sender, dup));
                 }
             }
             return false;
@@ -2040,8 +2040,8 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
 
     TVector<TEvStateStorage::TEvInfo::TFollowerInfo> ResolveFollowers(TTestActorRuntime & runtime, ui64 tabletId, ui32 nodeIndex) {
         auto sender = runtime.AllocateEdgeActor(nodeIndex);
-        runtime.Send(new IEventHandle(MakeStateStorageProxyID(), sender,
-            new TEvStateStorage::TEvLookup(tabletId, 0)),
+        runtime.Send(IEventHandle::Create(MakeStateStorageProxyID(), sender,
+            NActors::NewEvent<TEvStateStorage::TEvLookup>(tabletId, 0)),
             nodeIndex, true);
         auto ev = runtime.GrabEdgeEventRethrow<TEvStateStorage::TEvInfo>(sender);
         Y_ABORT_UNLESS(ev->Get()->Status == NKikimrProto::OK, "Failed to resolve tablet %" PRIu64, tabletId);

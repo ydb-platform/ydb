@@ -397,7 +397,7 @@ public:
             KeyedOperation = true;
         }
 
-        Response = MakeHolder<TDataShard::TEvPrivate::TEvCdcStreamScanContinue>();
+        Response = THolder<TDataShard::TEvPrivate::TEvCdcStreamScanContinue>(NActors::NewEvent<TDataShard::TEvPrivate::TEvCdcStreamScanContinue>());
         return true;
     }
 
@@ -438,7 +438,7 @@ class TCdcStreamScan: public NActors::TActorWithExceptionHandler<IActorCallback>
         Stats.RowsProcessed += Buffer.Rows();
         Stats.BytesProcessed += Buffer.Bytes();
 
-        Send(DataShardActorId, new TDataShard::TEvPrivate::TEvCdcStreamScanProgress(
+        Send(DataShardActorId, NActors::NewEvent<TDataShard::TEvPrivate::TEvCdcStreamScanProgress>(
             TablePathId, StreamPathId, ReadVersion, ValueTags, std::move(Buffer.Flush()), Stats
         ));
     }
@@ -483,7 +483,7 @@ public:
     }
 
     void Registered(TActorSystem* sys, const TActorId&) override {
-        sys->Send(DataShardActorId, new TDataShard::TEvPrivate::TEvCdcStreamScanRegistered(TxId, SelfId()));
+        sys->Send(DataShardActorId, NActors::NewEvent<TDataShard::TEvPrivate::TEvCdcStreamScanRegistered>(TxId, SelfId()));
     }
 
     EScan Seek(TLead& lead, ui64) override {
@@ -559,9 +559,9 @@ class TDataShard::TTxCdcStreamScanRun: public TTransactionBase<TDataShard> {
 
     template <typename... Args>
     THolder<IEventHandle> MakeResponse(const TActorContext& ctx, Args&&... args) const {
-        return MakeHolder<IEventHandle>(Request->Sender, ctx.SelfID, new TEvDataShard::TEvCdcStreamScanResponse(
+        return THolder<IEventHandle>(IEventHandle::Create(Request->Sender, ctx.SelfID, new TEvDataShard::TEvCdcStreamScanResponse(
             Request->Get()->Record, Self->TabletID(), std::forward<Args>(args)...
-        ));
+        )));
     }
 
     ui64 TabletID() const {

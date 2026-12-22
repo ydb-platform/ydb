@@ -268,7 +268,7 @@ private:
             {"tablePath", path},
             {"syncVersion", syncVersion});
 
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()), IEventHandle::FlagTrackDelivery);
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request.Release()), IEventHandle::FlagTrackDelivery);
     }
 
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
@@ -381,7 +381,7 @@ private:
             {"tablePath", path},
             {"syncVersion", scheme.Refresh});
 
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvResolveKeySet(request.Release()), IEventHandle::FlagTrackDelivery);
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request.Release()), IEventHandle::FlagTrackDelivery);
     }
 
     void Handle(TEvTxProxySchemeCache::TEvResolveKeySetResult::TPtr& ev) {
@@ -600,7 +600,7 @@ private:
             {"retries", shard.Retries});
 
         SubscribedTablets.insert(shard.TabletId);
-        Send(PipeCacheId, new TEvPipeCache::TEvForward(request.Release(), shard.TabletId,
+        Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvForward>(request.Release(), shard.TabletId,
             TEvPipeCache::TEvForwardOptions{.AutoConnect = true, .Subscribe = true}),
             IEventHandle::FlagTrackDelivery);
     }
@@ -676,7 +676,7 @@ private:
         ack->Record.SetSeqNo(shard.LastSeqNo);
         ack->Record.SetMaxRows(gTableRangeReaderMaxRows);
         ack->Record.SetMaxBytes(UINT32_MAX);
-        Send(PipeCacheId, new TEvPipeCache::TEvForward(ack.Release(), shard.TabletId,
+        Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvForward>(ack.Release(), shard.TabletId,
             TEvPipeCache::TEvForwardOptions{.AutoConnect = true, .Subscribe = true}),
             IEventHandle::FlagTrackDelivery);
     }
@@ -722,7 +722,7 @@ private:
             {"retries", shard.Retries},
             {"delay", delay});
 
-        Schedule(delay, new TEvPrivate::TEvRetryShard(internalId, shardIndex, shard.ReadId));
+        Schedule(delay, NActors::NewEvent<TEvPrivate::TEvRetryShard>(internalId, shardIndex, shard.ReadId));
     }
 
     void Handle(TEvPrivate::TEvRetryShard::TPtr& ev) {
@@ -798,7 +798,7 @@ private:
             {"retries", state.Retries},
             {"delay", delay});
 
-        Schedule(delay, new TEvPrivate::TEvRestartRequest(internalId));
+        Schedule(delay, NActors::NewEvent<TEvPrivate::TEvRestartRequest>(internalId));
     }
 
     void Handle(TEvPrivate::TEvRestartRequest::TPtr& ev) {
@@ -935,7 +935,7 @@ private:
     void SendReadCancel(ui64 tabletId, ui64 readId) {
         auto cancel = MakeHolder<TEvDataShard::TEvReadCancel>();
         cancel->Record.SetReadId(readId);
-        Send(PipeCacheId, new TEvPipeCache::TEvForward(cancel.Release(), tabletId, false /* subscribe */));
+        Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvForward>(cancel.Release(), tabletId, false /* subscribe */));
     }
 
     void CancelShardRead(const TShardRead& shard) {
@@ -957,7 +957,7 @@ private:
         THolder<TRequestState> state = std::move(it->second);
         Requests.erase(it);
 
-        auto response = MakeHolder<TEvReadTableRangeResponse>(state->RequestId);
+        auto response = THolder<TEvReadTableRangeResponse>(NActors::NewEvent<TEvReadTableRangeResponse>(state->RequestId));
         response->Success = true;
         response->PathId = Tables.at(state->TablePath).TableId.PathId;
         size_t rows = 0;
@@ -993,7 +993,7 @@ private:
         }
         RemoveRoutes(*state);
 
-        auto response = MakeHolder<TEvReadTableRangeResponse>(state->RequestId);
+        auto response = THolder<TEvReadTableRangeResponse>(NActors::NewEvent<TEvReadTableRangeResponse>(state->RequestId));
         response->Success = false;
         response->Issues = issues;
         response->Issues.AddIssue(message);
@@ -1008,10 +1008,10 @@ private:
     }
 
     static void ReplyFailure(const TActorId& sender, ui64 requestId, const TString& message) {
-        auto response = MakeHolder<TEvReadTableRangeResponse>(requestId);
+        auto response = THolder<TEvReadTableRangeResponse>(NActors::NewEvent<TEvReadTableRangeResponse>(requestId));
         response->Success = false;
         response->Issues.AddIssue(message);
-        TActivationContext::Send(new IEventHandle(sender, TActorId(), response.Release()));
+        TActivationContext::Send(IEventHandle::Create(sender, TActorId(), response.Release()));
     }
 
     void HandleStop() {
@@ -1026,7 +1026,7 @@ private:
         ReadIdRoutes.clear();
 
         for (ui64 tabletId : SubscribedTablets) {
-            Send(PipeCacheId, new TEvPipeCache::TEvUnlink(tabletId));
+            Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(tabletId));
         }
         SubscribedTablets.clear();
 

@@ -68,7 +68,7 @@ struct TResolveTestEnv {
         sequence->SetStartValue(static_cast<i64>(SetPostingParentFlag(1)));
         sequence->SetRestart(true);
 
-        Runtime.Send(new IEventHandle(MakeTxProxyID(), Sender, request.Release()));
+        Runtime.Send(IEventHandle::Create(MakeTxProxyID(), Sender, request.Release()));
         auto response = Runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(Sender);
         const auto status = static_cast<TEvTxUserProxy::TResultStatus::EStatus>(response->Get()->Record.GetStatus());
         UNIT_ASSERT_VALUES_EQUAL(status, TEvTxUserProxy::TResultStatus::ExecInProgress);
@@ -84,8 +84,8 @@ struct TResolveTestEnv {
     }
 
     NKqp::TEvKqp::IVectorIndexLevelsCachePtr GetLevelsCache() {
-        Runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(Runtime.GetNodeId(0)), Sender,
-            new NKqp::TEvKqp::TEvGetVectorIndexLevelsCacheRequest()));
+        Runtime.Send(IEventHandle::Create(NKqp::MakeKqpProxyID(Runtime.GetNodeId(0)), Sender,
+            NActors::NewEvent<NKqp::TEvKqp::TEvGetVectorIndexLevelsCacheRequest>()));
         auto response = Runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvGetVectorIndexLevelsCacheResponse>(Sender);
         return std::move(response->Get()->CachePtr);
     }
@@ -93,12 +93,12 @@ struct TResolveTestEnv {
     THolder<TEvVectorResolveResponse> Resolve(const TActorId& resolver, ui64 requestId,
         TVector<TString> vectors, TVector<TSerializedCellVec> prefixes = {}, bool noNewPrefixes = false)
     {
-        auto request = MakeHolder<TEvVectorResolveRequest>();
+        auto request = THolder<TEvVectorResolveRequest>(NActors::NewEvent<TEvVectorResolveRequest>());
         request->RequestId = requestId;
         request->Vectors = std::move(vectors);
         request->Prefixes = std::move(prefixes);
         request->NoNewPrefixes = noNewPrefixes;
-        Runtime.Send(new IEventHandle(resolver, Sender, request.Release()));
+        Runtime.Send(IEventHandle::Create(resolver, Sender, request.Release()));
 
         auto response = Runtime.GrabEdgeEventRethrow<TEvVectorResolveResponse>(Sender);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->RequestId, requestId);

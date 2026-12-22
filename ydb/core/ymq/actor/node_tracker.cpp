@@ -89,7 +89,7 @@ namespace NKikimr::NSQS {
             IEventHandle::CreateUnique(
                 SchemeCacheActor,
                 SelfId(),
-                NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(navigateRequest.release())
+                NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(navigateRequest.release()))
             )
         );
     }

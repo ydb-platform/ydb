@@ -675,7 +675,7 @@ void TQueueLeader::OnMessageSent(const TString& requestId, size_t index, const T
 
     ++reqInfo.AnswersGot;
     if (reqInfo.AnswersGot == reqInfo.Statuses.size()) {
-        auto answer = THolder<TSqsEvents::TEvSendMessageBatchResponse>(NActors::NewEvent<TSqsEvents::TEvSendMessageBatchResponse>());
+        auto answer = THolder(NActors::NewEvent<TSqsEvents::TEvSendMessageBatchResponse>());
         answer->Statuses.swap(reqInfo.Statuses);
         ui64 bytesWritten = 0;
         for (auto& message : reqInfo.Event->Get()->Messages) {
@@ -1550,7 +1550,7 @@ void TQueueLeader::OnVisibilityChanged(const TString& requestId, ui64 shard, con
 }
 
 void TQueueLeader::AnswerGetConfiguration(TSqsEvents::TEvGetConfiguration::TPtr& req) {
-    auto resp = THolder<TSqsEvents::TEvConfiguration>(NActors::NewEvent<TSqsEvents::TEvConfiguration>());
+    auto resp = THolder(NActors::NewEvent<TSqsEvents::TEvConfiguration>());
 
     resp->RootUrl = RootUrl_;
     resp->SqsCoreCounters = Counters_->RootCounters.SqsCounters;
@@ -1582,7 +1582,7 @@ void TQueueLeader::AnswerGetConfiguration(TSqsEvents::TEvGetConfiguration::TPtr&
 }
 
 void TQueueLeader::AnswerFailed(TSqsEvents::TEvGetConfiguration::TPtr& ev, bool queueRemoved) {
-    auto answer = THolder<TSqsEvents::TEvConfiguration>(NActors::NewEvent<TSqsEvents::TEvConfiguration>());
+    auto answer = THolder(NActors::NewEvent<TSqsEvents::TEvConfiguration>());
     answer->RootUrl = RootUrl_;
     answer->SqsCoreCounters = Counters_->RootCounters.SqsCounters;
     answer->QueueCounters = Counters_;
@@ -1679,7 +1679,7 @@ void TQueueLeader::OnQueueConfiguration(const TSqsEvents::TEvExecuted::TRecord& 
 
             for (auto& req : GetConfigurationRequests_) {
                 RLOG_SQS_REQ_DEBUG(req->Get()->RequestId, "Queue [" << req->Get()->QueueName << "] was not found in Queues table for user [" << req->Get()->UserName << "]");
-                auto answer = THolder<TSqsEvents::TEvConfiguration>(NActors::NewEvent<TSqsEvents::TEvConfiguration>());
+                auto answer = NActors::MakeEventUnique<TSqsEvents::TEvConfiguration>();
                 answer->UserExists = true;
                 answer->QueueExists = false;
                 answer->RootUrl = RootUrl_;
@@ -1689,7 +1689,7 @@ void TQueueLeader::OnQueueConfiguration(const TSqsEvents::TEvExecuted::TRecord& 
                 answer->Fail = false;
                 answer->SchemeCache = SchemeCache_;
                 answer->QuoterResources = QuoterResources_;
-                Send(req->Sender, answer.Release());
+                Send(req->Sender, answer.release());
             }
             GetConfigurationRequests_.clear();
 
@@ -2371,7 +2371,7 @@ void TQueueLeader::FailMessageRequestsAfterInflyLoadFailure(ui64 shard) {
             const TString& requestId = reqId;
             requestsToDelete.emplace_back(requestId);
             RLOG_SQS_REQ_ERROR(requestId, "Failed to load infly for shard " << shard);
-            auto answer = THolder<TSqsEvents::TEvSendMessageBatchResponse>(NActors::NewEvent<TSqsEvents::TEvSendMessageBatchResponse>());
+            auto answer = THolder(NActors::NewEvent<TSqsEvents::TEvSendMessageBatchResponse>());
             answer->Statuses.resize(req.Event->Get()->Messages.size());
             for (auto& s : answer->Statuses) {
                 s.Status = TSqsEvents::TEvSendMessageBatchResponse::ESendMessageStatus::Failed;
@@ -2392,7 +2392,7 @@ void TQueueLeader::FailMessageRequestsAfterInflyLoadFailure(ui64 shard) {
                 failedDeleteRequests.emplace_back(reqIdAndShard);
                 const TString& requestId = reqIdAndShard.first;
                 RLOG_SQS_REQ_ERROR(requestId, "Failed to load infly for shard " << shard);
-                auto answer = THolder<TSqsEvents::TEvDeleteMessageBatchResponse>(NActors::NewEvent<TSqsEvents::TEvDeleteMessageBatchResponse>());
+                auto answer = THolder(NActors::NewEvent<TSqsEvents::TEvDeleteMessageBatchResponse>());
                 answer->Shard = shard;
                 answer->Statuses.resize(reqInfo.Event->Get()->Messages.size());
                 for (auto& status : answer->Statuses) {
@@ -2694,7 +2694,7 @@ void TQueueLeader::TSendMessageBatchRequestProcessing::Init(ui64 shardsCount) {
 
 TQueueLeader::TReceiveMessageBatchRequestProcessing::TReceiveMessageBatchRequestProcessing(TSqsEvents::TEvReceiveMessageBatch::TPtr&& ev)
     : Event(std::move(ev))
-    , Answer(THolder<TSqsEvents::TEvReceiveMessageBatchResponse>(NActors::NewEvent<TSqsEvents::TEvReceiveMessageBatchResponse>()))
+    , Answer(THolder(NActors::NewEvent<TSqsEvents::TEvReceiveMessageBatchResponse>()))
 {
     Answer->Messages.reserve(Event->Get()->MaxMessagesCount);
 }
@@ -2714,7 +2714,7 @@ void TQueueLeader::TReceiveMessageBatchRequestProcessing::Init(ui64 shardsCount)
 
 TQueueLeader::TDeleteMessageBatchRequestProcessing::TDeleteMessageBatchRequestProcessing(TSqsEvents::TEvDeleteMessageBatch::TPtr&& ev)
     : Event(std::move(ev))
-    , Answer(THolder<TSqsEvents::TEvDeleteMessageBatchResponse>(NActors::NewEvent<TSqsEvents::TEvDeleteMessageBatchResponse>()))
+    , Answer(THolder(NActors::NewEvent<TSqsEvents::TEvDeleteMessageBatchResponse>()))
 {
     Answer->Shard = Event->Get()->Shard;
     Answer->Statuses.resize(Event->Get()->Messages.size());
@@ -2723,7 +2723,7 @@ TQueueLeader::TDeleteMessageBatchRequestProcessing::TDeleteMessageBatchRequestPr
 
 TQueueLeader::TChangeMessageVisibilityBatchRequestProcessing::TChangeMessageVisibilityBatchRequestProcessing(TSqsEvents::TEvChangeMessageVisibilityBatch::TPtr&& ev)
     : Event(std::move(ev))
-    , Answer(THolder<TSqsEvents::TEvChangeMessageVisibilityBatchResponse>(NActors::NewEvent<TSqsEvents::TEvChangeMessageVisibilityBatchResponse>()))
+    , Answer(THolder(NActors::NewEvent<TSqsEvents::TEvChangeMessageVisibilityBatchResponse>()))
 {
     Answer->Statuses.resize(Event->Get()->Messages.size());
     Answer->Shard = Event->Get()->Shard;
@@ -2731,7 +2731,7 @@ TQueueLeader::TChangeMessageVisibilityBatchRequestProcessing::TChangeMessageVisi
 
 TQueueLeader::TGetRuntimeQueueAttributesRequestProcessing::TGetRuntimeQueueAttributesRequestProcessing(TSqsEvents::TEvGetRuntimeQueueAttributes::TPtr&& ev)
     : Event(std::move(ev))
-    , Answer(THolder<TSqsEvents::TEvGetRuntimeQueueAttributesResponse>(NActors::NewEvent<TSqsEvents::TEvGetRuntimeQueueAttributesResponse>()))
+    , Answer(THolder(NActors::NewEvent<TSqsEvents::TEvGetRuntimeQueueAttributesResponse>()))
 {
     Answer->CreatedTimestamp = TInstant::Max(); // for proper min operation
 }

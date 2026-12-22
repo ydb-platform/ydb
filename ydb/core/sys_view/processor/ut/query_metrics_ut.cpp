@@ -136,7 +136,7 @@ public:
     void Fail(ui32 node, const TRequest& request, bool disconnect = false) {
         THolder<IEventBase> failure;
         if (disconnect) {
-            failure = THolder<TEvInterconnect::TEvNodeDisconnected>(NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Runtime.GetNodeId(node)));
+            failure = THolder(NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Runtime.GetNodeId(node)));
         } else {
             failure = MakeHolder<TEvents::TEvUndelivered>(
                 TEvSysView::TEvGetIntervalMetricsRequest::EventType,

@@ -10,7 +10,7 @@ namespace NKikimr::NSQS {
         TDuration sendAfter,
         const TActorContext& ctx
     ) {
-        auto ev = THolder<NKqp::TEvKqp::TEvQueryRequest>(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
+        auto ev = THolder(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
         auto* request = ev->Record.MutableRequest();
 
         request->SetIsInternalCall(true);

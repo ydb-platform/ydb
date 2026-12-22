@@ -105,7 +105,7 @@ void TExecutorBuilder::StartExecutorActor() {
 void TExecutorBuilder::SendToQueueLeader() {
     Y_ABORT_UNLESS(QueueLeaderActor_);
 
-    auto ev = THolder<TSqsEvents::TEvExecute>(NActors::NewEvent<TSqsEvents::TEvExecute>(Parent_, RequestId_, TQueuePath(Cfg().GetRoot(), UserName_, QueueName_, QueueVersion_), QueryId_, Shard_));
+    auto ev = NActors::MakeEventUnique<TSqsEvents::TEvExecute>(Parent_, RequestId_, TQueuePath(Cfg().GetRoot(), UserName_, QueueName_, QueueVersion_), QueryId_, Shard_);
     ev->RetryOnTimeout = RetryOnTimeout_;
     ev->Cb = std::move(Callback_);
     Params(); // create params if not yet exist
@@ -113,7 +113,7 @@ void TExecutorBuilder::SendToQueueLeader() {
 
     RLOG_SQS_DEBUG("Sending execute request for query(idx=" << QueryId_ << ") to queue leader");
 
-    TActivationContext::Send(IEventHandle::Create(QueueLeaderActor_, Parent_, ev.Release()));
+    TActivationContext::Send(IEventHandle::Create(QueueLeaderActor_, Parent_, ev.release()));
 }
 
 TMiniKqlExecutionActor::TMiniKqlExecutionActor(
@@ -184,7 +184,7 @@ void TMiniKqlExecutionActor::Bootstrap() {
 }
 
 void TMiniKqlExecutionActor::CompileProgram(bool forceRefresh) {
-    auto compileEv = THolder<TMiniKQLCompileServiceEvents::TEvCompile>(NActors::NewEvent<TMiniKQLCompileServiceEvents::TEvCompile>(MkqlProgramText_));
+    auto compileEv = THolder(NActors::NewEvent<TMiniKQLCompileServiceEvents::TEvCompile>(MkqlProgramText_));
     compileEv->ForceRefresh = forceRefresh;
     if (!CompileResolveCookies_.empty()) {
         compileEv->CompileResolveCookies = std::move(CompileResolveCookies_);

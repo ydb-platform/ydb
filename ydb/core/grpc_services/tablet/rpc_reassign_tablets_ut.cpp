@@ -70,7 +70,7 @@ Y_UNIT_TEST_SUITE(TabletService_ReassignTablets) {
         entry.Path = {"Root", "reassign"};
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
         runtime.Send(IEventHandle::Create(MakeSchemeCacheID(), sender,
-            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(navigate.release())));
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(navigate.release()))));
         TAutoPtr<IEventHandle> handle;
         const auto* reply = runtime.GrabEdgeEventRethrow<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(handle);
         const auto& domain = reply->Request->ResultSet.front();

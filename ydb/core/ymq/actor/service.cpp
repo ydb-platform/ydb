@@ -643,7 +643,7 @@ void TSqsService::AnswerNotExists(TSqsEvents::TEvGetConfiguration::TPtr& ev, con
     if (ev->Get()->UserName && ev->Get()->QueueName) {
         RLOG_SQS_REQ_DEBUG(ev->Get()->RequestId, "No queue [" << ev->Get()->QueueName << "] found in user [" << ev->Get()->UserName << "] record");
     }
-    auto answer = THolder<TSqsEvents::TEvConfiguration>(NActors::NewEvent<TSqsEvents::TEvConfiguration>());
+    auto answer = THolder(NActors::NewEvent<TSqsEvents::TEvConfiguration>());
     answer->UserExists = userInfo != nullptr;
     answer->QueueExists = false;
     if (userInfo) {
@@ -700,14 +700,14 @@ void TSqsService::AnswerFailed(TSqsEvents::TEvGetLeaderNodeForQueueRequest::TPtr
 }
 
 void TSqsService::AnswerFailed(TSqsEvents::TEvGetConfiguration::TPtr& ev, const TUserInfoPtr& userInfo) {
-    auto answer = THolder<TSqsEvents::TEvConfiguration>(NActors::NewEvent<TSqsEvents::TEvConfiguration>());
+    auto answer = NActors::MakeEventUnique<TSqsEvents::TEvConfiguration>();
     answer->RootUrl = RootUrl_;
     answer->SqsCoreCounters = SqsCoreCounters_;
     answer->UserCounters = userInfo ? userInfo->Counters_ : nullptr;
     answer->Fail = true;
     answer->SchemeCache = SchemeCache_;
     answer->QuoterResources = userInfo ? userInfo->QuoterResources_ : nullptr;
-    Send(ev->Sender, answer.Release());
+    Send(ev->Sender, answer.release());
 }
 
 void TSqsService::AnswerFailed(TSqsEvents::TEvGetQueueId::TPtr& ev, const TUserInfoPtr&) {
@@ -732,10 +732,10 @@ void TSqsService::AnswerThrottled(TSqsEvents::TEvGetLeaderNodeForQueueRequest::T
 
 void TSqsService::AnswerThrottled(TSqsEvents::TEvGetConfiguration::TPtr& ev) {
     RLOG_SQS_REQ_DEBUG(ev->Get()->RequestId, "Throttled because of too many requests for nonexistent queue [" << ev->Get()->QueueName << "] for user [" << ev->Get()->UserName << "] while getting configuration");
-    auto answer = THolder<TSqsEvents::TEvConfiguration>(NActors::NewEvent<TSqsEvents::TEvConfiguration>());
+    auto answer = NActors::MakeEventUnique<TSqsEvents::TEvConfiguration>();
     answer->Throttled = true;
     answer->SchemeCache = SchemeCache_;
-    Send(ev->Sender, answer.Release());
+    Send(ev->Sender, answer.release());
 }
 
 void TSqsService::AnswerThrottled(TSqsEvents::TEvGetQueueId::TPtr& ev) {
@@ -753,7 +753,7 @@ void TSqsService::Answer(TSqsEvents::TEvGetQueueFolderIdAndCustomName::TPtr& ev,
 }
 
 void TSqsService::AnswerLeaderlessConfiguration(TSqsEvents::TEvGetConfiguration::TPtr& ev, const TUserInfoPtr& userInfo, const TQueueInfoPtr& queueInfo) {
-    auto answer = THolder<TSqsEvents::TEvConfiguration>(NActors::NewEvent<TSqsEvents::TEvConfiguration>());
+    auto answer = NActors::MakeEventUnique<TSqsEvents::TEvConfiguration>();
     answer->UserExists = true;
     answer->QueueExists = true;
     answer->Settings = userInfo->Settings_;
@@ -770,7 +770,7 @@ void TSqsService::AnswerLeaderlessConfiguration(TSqsEvents::TEvGetConfiguration:
     answer->QuoterResources = queueInfo ? queueInfo->QuoterResourcesForUser_ : nullptr;
     answer->Fifo = queueInfo->IsFifo_;
     answer->TopicCreated = queueInfo->TopicCreated_;
-    Send(ev->Sender, answer.Release());
+    Send(ev->Sender, answer.release());
 }
 
 void TSqsService::ProcessConfigurationRequestForQueue(TSqsEvents::TEvGetConfiguration::TPtr& ev, const TUserInfoPtr& userInfo, const TQueueInfoPtr& queueInfo) {

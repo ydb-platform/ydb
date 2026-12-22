@@ -104,7 +104,7 @@ namespace NKikimr {
                         entry.DomainInfo = domainInfo;
                     }
 
-                    Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(request.Release()));
+                    Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(TAutoPtr(request.Release())));
                 }
             };
 

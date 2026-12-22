@@ -58,10 +58,10 @@ Y_UNIT_TEST_SUITE(TOperationServiceTest) {
         settings.RequestTimeoutMs = TDuration::Minutes(2).MilliSeconds();
         const auto client = f.Runtime->Register(NCloud::CreateOperationService(settings));
         auto get = [&](TMonotonic deadline) {
-            auto request = THolder<NCloud::TEvOperationService::TEvGetOperationRequest>(NActors::NewEvent<NCloud::TEvOperationService::TEvGetOperationRequest>());
+            auto request = NActors::MakeEventUnique<NCloud::TEvOperationService::TEvGetOperationRequest>();
             request->Request.set_operation_id("pending");
             request->Deadline = deadline;
-            f.Runtime->Send(IEventHandle::Create(client, f.Sender, request.Release(), 0, 42));
+            f.Runtime->Send(IEventHandle::Create(client, f.Sender, request.release(), 0, 42));
             auto result = f.Runtime->GrabEdgeEvent<NCloud::TEvOperationService::TEvGetOperationResponse>(f.Sender);
             UNIT_ASSERT(result);
             UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 42u);
@@ -258,10 +258,10 @@ Y_UNIT_TEST_SUITE(TOperationServiceTest) {
         std::unique_ptr<grpc::Server> server(builder.BuildAndStart());
 
         for (ui32 i = 1; i <= 2; ++i) {
-            auto request = THolder<NCloud::TEvOperationService::TEvGetOperationRequest>(NActors::NewEvent<NCloud::TEvOperationService::TEvGetOperationRequest>());
+            auto request = NActors::MakeEventUnique<NCloud::TEvOperationService::TEvGetOperationRequest>();
             request->Token = "ssa-token";
             request->Request.set_operation_id("op-1");
-            f.Runtime->Send(IEventHandle::Create(operationServiceId, f.Sender, request.Release()));
+            f.Runtime->Send(IEventHandle::Create(operationServiceId, f.Sender, request.release()));
             auto result = f.Runtime->GrabEdgeEvent<NCloud::TEvOperationService::TEvGetOperationResponse>(handle);
             UNIT_ASSERT(result);
             UNIT_ASSERT_C(result->Status.Ok(), result->Status.Msg);

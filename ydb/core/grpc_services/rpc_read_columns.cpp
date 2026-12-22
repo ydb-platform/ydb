@@ -150,7 +150,7 @@ private:
             }
 
             std::unique_ptr<TEvTablet::TEvLocalSchemeTx> ev(new TEvTablet::TEvLocalSchemeTx());
-            ctx.Send(MakePipePerNodeCacheID(true), NActors::NewEvent<TEvPipeCache::TEvForward>(ev.release(), *tabletId, true), IEventHandle::FlagTrackDelivery);
+            ctx.Send(MakePipePerNodeCacheID(true), new TEvPipeCache::TEvForward(ev.release(), *tabletId, true), IEventHandle::FlagTrackDelivery);
 
             TBase::Become(&TThis::StateWaitResolveTable);
             WaitingResolveReply = true;
@@ -383,7 +383,7 @@ private:
         YDB_LOG_DEBUG_CTX(ctx, "Sending request to tablet",
             {"tabletId", tabletId});
 
-        ctx.Send(LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(ev.release(), tabletId, true), IEventHandle::FlagTrackDelivery);
+        ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvForward(ev.release(), tabletId, true), IEventHandle::FlagTrackDelivery);
 
         ++ShardRequestCount;
 
@@ -674,7 +674,7 @@ private:
         YDB_LOG_DEBUG_CTX(ctx, "Sending request to shards",
             {"shardId", shardId});
 
-        ctx.Send(LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(ev.release(), shardId, true), IEventHandle::FlagTrackDelivery);
+        ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvForward(ev.release(), shardId, true), IEventHandle::FlagTrackDelivery);
 
         ++ShardRequestCount;
 

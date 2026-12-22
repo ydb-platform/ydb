@@ -164,7 +164,7 @@ private:
     NActors::TTestActorRuntimeBase::EEventAction Observe(TAutoPtr<IEventHandle>& ev) {
         switch (ev->GetTypeRewrite()) {
             case TSqsEvents::EvGetConfiguration: {
-                auto configuration = THolder<TSqsEvents::TEvConfiguration>(NActors::NewEvent<TSqsEvents::TEvConfiguration>());
+                auto configuration = NActors::MakeEventUnique<TSqsEvents::TEvConfiguration>();
                 configuration->UserExists = true;
                 configuration->QueueExists = true;
                 configuration->RootUrl = "http://localhost:8771";
@@ -174,7 +174,7 @@ private:
                 configuration->QueueVersion = 1;
                 configuration->Shards = 1;
 
-                Runtime_.Send(IEventHandle::Create(ev->Sender, ev->Recipient, configuration.Release()));
+                Runtime_.Send(IEventHandle::Create(ev->Sender, ev->Recipient, configuration.release()));
                 return NActors::TTestActorRuntimeBase::EEventAction::DROP;
             }
             case TEvTicketParser::EvAuthorizeTicket: {

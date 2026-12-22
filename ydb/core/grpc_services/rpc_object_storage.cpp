@@ -620,7 +620,7 @@ private:
         YDB_LOG_DEBUG_CTX(ctx, "Sending request to shards",
             {"shardId", shardId});
 
-        ctx.Send(LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(ev.Release(), shardId, true), IEventHandle::FlagTrackDelivery, 0, Span.GetTraceId());
+        ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvForward(ev.Release(), shardId, true), IEventHandle::FlagTrackDelivery, 0, Span.GetTraceId());
 
         TBase::Become(&TThis::StateWaitResults);
     }

@@ -176,7 +176,7 @@ private:
             .SetUseCancelAfter(false)
             .SetSyntax(req->syntax());
 
-        auto ev = THolder<NKqp::TEvKqp::TEvQueryRequest>(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>(
+        auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>(
             NKikimrKqp::QUERY_ACTION_EXECUTE,
             NKikimrKqp::QUERY_TYPE_SQL_SCRIPT_STREAMING,
             SelfId(),
@@ -190,9 +190,9 @@ private:
             nullptr, // query_cache_policy
             req->has_operation_params() ? &req->operation_params() : nullptr,
             settings
-        ));
+        );
 
-        if (!ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release(), 0, 0, Request_->GetWilsonTraceId())) {
+        if (!ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.release(), 0, 0, Request_->GetWilsonTraceId())) {
             return ReplyFinishStream("Couldn't send request to KqpProxy");
         }
     }

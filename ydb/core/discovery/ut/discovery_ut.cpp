@@ -45,7 +45,7 @@ Y_UNIT_TEST_SUITE(DatabaseNodeDiscovery) {
             if (mode != TMode::EServerlessComputeResourcesModeUnspecified) {
                 entry.DomainInfo->ServerlessComputeResourcesMode = mode;
             }
-            runtime.Send(ev->Sender, scheme, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(request.Release()));
+            runtime.Send(ev->Sender, scheme, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request.Release()));
         };
 
         enum class ELocalTenant { Skip, Available, Unknown };
@@ -103,7 +103,7 @@ Y_UNIT_TEST_SUITE(DatabaseNodeDiscovery) {
             }
 
             const auto resolve = runtime.GrabEdgeEvent<TEvStateStorage::TEvResolveBoard>(board);
-            auto resolved = THolder<TEvStateStorage::TEvResolveReplicasList>(NActors::NewEvent<TEvStateStorage::TEvResolveReplicasList>());
+            auto resolved = MakeHolder<TEvStateStorage::TEvResolveReplicasList>();
             resolved->ClusterStateGeneration = 1;
             resolved->ClusterStateGuid = 1;
             resolved->ReplicaGroups.push_back({{replica}, false, ERingGroupState::PRIMARY});
@@ -149,9 +149,9 @@ Y_UNIT_TEST_SUITE(DiscoveryCache) {
         runtime.EnableScheduleForActor(cache);
         runtime.GrabEdgeEvent<TEvInterconnect::TEvGetNode>(edge);
 
-        auto node = THolder<TEvInterconnect::TEvNodeInfo>(NActors::NewEvent<TEvInterconnect::TEvNodeInfo>(runtime.GetNodeId(0)));
+        auto node = THolder(NActors::NewEvent<TEvInterconnect::TEvNodeInfo>(runtime.GetNodeId(0)));
         using TBoard = TEvStateStorage::TEvBoardInfo;
-        auto board = THolder<TBoard>(NActors::NewEvent<TBoard>(TBoard::EStatus::Ok, MakeEndpointsBoardPath("/Root")));
+        auto board = MakeHolder<TBoard>(TBoard::EStatus::Ok, MakeEndpointsBoardPath("/Root"));
         NKikimrStateStorage::TEndpointBoardEntry endpoint;
         endpoint.SetAddress("localhost");
         endpoint.SetPort(2135);
@@ -165,17 +165,17 @@ Y_UNIT_TEST_SUITE(DiscoveryCache) {
         for (const auto& hash : {TString("stale"), snapshot.SnapshotHash}) {
             runtime.Register(CreateDiscoverer(&MakeEndpointsBoardPath, "/Root", true, edge, cache, {hash}));
             auto navigate = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(scheme);
-            runtime.Send(cache, edge, NActors::NewEvent<TEvDiscovery::TEvTriggerRediscovery>(id));
+            runtime.Send(cache, edge, new TEvDiscovery::TEvTriggerRediscovery(id));
             runtime.GrabEdgeEvent<TEvDiscovery::TEvRediscoveryComplete>(edge);
 
             auto& request = navigate->Get()->Request;
             auto& entry = request->ResultSet.front();
             entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
             entry.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(id, id);
-            runtime.Send(navigate->Sender, scheme, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(request.Release()));
+            runtime.Send(navigate->Sender, scheme, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request.Release()));
             if (hash == snapshot.SnapshotHash) {
                 UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvDiscovery::TEvError>(edge, TDuration::MilliSeconds(100)));
-                runtime.Send(cache, edge, NActors::NewEvent<TEvDiscovery::TEvTriggerRediscovery>(id));
+                runtime.Send(cache, edge, new TEvDiscovery::TEvTriggerRediscovery(id));
                 runtime.GrabEdgeEvent<TEvDiscovery::TEvRediscoveryComplete>(edge);
                 const auto error = runtime.GrabEdgeEvent<TEvDiscovery::TEvError>(edge, TDuration::Seconds(5));
                 UNIT_ASSERT(error && error->Get()->Status == TEvDiscovery::TEvError::REDISCOVERY_REQUESTED);

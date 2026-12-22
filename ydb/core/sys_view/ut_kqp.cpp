@@ -68,7 +68,7 @@ void CreateRootColumnTable(TTestEnv& env, ui64 partitionCount = 1, bool fillTabl
 }
 
 THolder<NKqp::TEvKqp::TEvQueryRequest> MakeStreamQueryRequest(const NActors::TActorId& sender, const TString& query) {
-    auto request = THolder<NKqp::TEvKqp::TEvQueryRequest>(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
+    auto request = THolder(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
     request->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
     request->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_SCAN);
     request->Record.MutableRequest()->SetQuery(query);
@@ -645,7 +645,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
         ui32 staticNode = 0;
 
         auto makeQueryEvent = [&runtime] (ui32 nodeIdx, ui64 endTimeUs, const TString& queryText, ui64 readBytes) {
-            auto stats = THolder<NSysView::TEvSysView::TEvCollectQueryStats>(NActors::NewEvent<NSysView::TEvSysView::TEvCollectQueryStats>());
+            auto stats = NActors::MakeEventUnique<NSysView::TEvSysView::TEvCollectQueryStats>();
             stats->QueryStats.MutableStats()->SetReadBytes(readBytes);
             stats->QueryStats.SetQueryText(queryText);
             stats->QueryStats.SetQueryTextHash(MurmurHash<ui64>(queryText.data(), queryText.size()));
@@ -653,7 +653,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
             stats->QueryStats.SetEndTimeMs(endTimeUs / 1000);
 
             auto serviceId = MakeSysViewServiceID(runtime->GetNodeId(nodeIdx));
-            runtime->Send(IEventHandle::Create(serviceId, TActorId(), stats.Release()), nodeIdx);
+            runtime->Send(IEventHandle::Create(serviceId, TActorId(), stats.release()), nodeIdx);
         };
 
         makeQueryEvent(tenant1Node0, buckets[0], "a", 100);

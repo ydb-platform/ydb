@@ -383,7 +383,7 @@ public:
         auto request = std::make_unique<NSchemeCache::TSchemeCacheNavigate>();
         request->DatabaseName = GetDatabase();
         request->ResultSet.emplace_back(entry);
-        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request.release()), 0, 0, Span.GetTraceId());
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(request.release())), 0, 0, Span.GetTraceId());
         return true;
     }
 
@@ -470,7 +470,7 @@ public:
         auto request = std::make_unique<NSchemeCache::TSchemeCacheRequest>();
         request->DatabaseName = GetDatabase();
         request->ResultSet.emplace_back(std::move(keyRange));
-        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request.release()), 0, 0, Span.GetTraceId());
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(TAutoPtr(request.release())), 0, 0, Span.GetTraceId());
     }
 
     void CreateShardToKeysMapping(TKeyDesc* keyRange) {
@@ -530,7 +530,7 @@ public:
         YDB_LOG_DEBUG("TReadRowsRPC send TEvRead shardId",
             {"shardId", shardId},
             {"keysSize", keys.size()});
-        Send(PipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(request.release(), shardId, true), IEventHandle::FlagTrackDelivery, 0, Span.GetTraceId());
+        Send(PipeCache, new TEvPipeCache::TEvForward(request.release(), shardId, true), IEventHandle::FlagTrackDelivery, 0, Span.GetTraceId());
         ++ReadsInFlight;
     }
 
@@ -757,7 +757,7 @@ public:
             auto request = std::make_unique<TEvDataShard::TEvReadCancel>();
             auto& record = request->Record;
             record.SetReadId(shardId); // shardId is also a readId
-            Send(PipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(request.release(), shardId, true), IEventHandle::FlagTrackDelivery, 0, Span.GetTraceId());
+            Send(PipeCache, new TEvPipeCache::TEvForward(request.release(), shardId, true), IEventHandle::FlagTrackDelivery, 0, Span.GetTraceId());
             ss << shardId << ", ";
             hasActiveReads = true;
         }

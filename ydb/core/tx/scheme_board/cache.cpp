@@ -15,6 +15,7 @@
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/sys_view/common/path.h>
@@ -816,6 +817,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
                     const auto& generated = columnDesc.GetDefaultFromExpression();
                     column.DefaultExpression.ConstructInPlace();
                     column.DefaultExpression->ExprText = generated.GetExprText();
+                    column.DefaultExpression->ExprTextVersion = generated.GetExprTextVersion();
                     column.DefaultExpression->Stored = generated.GetStored();
                     column.DefaultExpression->Dependencies.assign(
                         generated.GetDependencyColumnNames().begin(),

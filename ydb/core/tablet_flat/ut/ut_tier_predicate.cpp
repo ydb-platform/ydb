@@ -4,6 +4,8 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <yql/essentials/types/dynumber/dynumber.h>
 
+#include <algorithm>
+
 namespace NKikimr {
 namespace NTable {
 
@@ -175,6 +177,10 @@ namespace {
 
     TTierRange Year(i64 year) {
         return TTierRange{ .From = Date(year), .To = Date(year + 1) };
+    }
+
+    TTierRange AbsoluteRange(i64 from, i64 to, bool inclusive = false) {
+        return TTierRange{ .From = TTierAbsoluteBound{from}, .To = TTierAbsoluteBound{to}, .ToInclusive = inclusive };
     }
 
     TTieringPolicy MakeRangePolicy(std::initializer_list<std::pair<TVector<TTierRange>, ui32>> rules,
@@ -739,6 +745,79 @@ Y_UNIT_TEST_SUITE(TTierPredicate) {
         UNIT_ASSERT(decide(inserted, 2024) == Tier(10));
         UNIT_ASSERT(decide(inserted, 2025) == Tier(20));
         UNIT_ASSERT(decide(inserted, 2026) == Tier(30));
+    }
+
+    Y_UNIT_TEST(AbsoluteValidationKeepsFarthestUpperBound) {
+        for (const auto& ranges : {
+                TVector<TTierRange>{AbsoluteRange(1, 2), AbsoluteRange(0, 100), AbsoluteRange(3, 4)},
+                TVector<TTierRange>{AbsoluteRange(60, 100), AbsoluteRange(0, 40), AbsoluteRange(30, 70)}}) {
+            auto policy = MakeRangePolicy({{ranges, 1}, {{AbsoluteRange(100, 110)}, 2}});
+            TTierPredicate::Validate(policy);
+
+            // A nested range must not hide an earlier, longer range. Chains
+            // of overlapping ranges of the same rule must extend that bound.
+            policy.Rules[1].Ranges = {AbsoluteRange(80, 81)};
+            for (bool reverse : {false, true}) {
+                if (reverse) {
+                    std::reverse(policy.Rules.begin(), policy.Rules.end());
+                }
+                UNIT_ASSERT_EXCEPTION_CONTAINS(TTierPredicate::Validate(policy), yexception, "overlap");
+            }
+        }
+    }
+
+    Y_UNIT_TEST(AbsoluteValidationUsesRuleIdentity) {
+        const auto range = AbsoluteRange(0, 10);
+        TTierPredicate::Validate(MakeRangePolicy({{{range, range}, 42}}));
+        // Distinct rules must not overlap even when their target tier is equal.
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TTierPredicate::Validate(MakeRangePolicy({{{range}, 42}, {{range}, 42}})),
+            yexception, "overlap");
+    }
+
+    Y_UNIT_TEST(AbsoluteValidationHandlesOpenAndInclusiveBounds) {
+        const TTierRange belowZero{ .To = TTierAbsoluteBound{0} };
+        const TTierRange fromZero{ .From = TTierAbsoluteBound{0} };
+        auto policy = MakeRangePolicy({{{AbsoluteRange(-8, -4), belowZero}, 1},
+            {{AbsoluteRange(4, 8), fromZero}, 2}});
+        TTierPredicate::Validate(policy);
+
+        policy.Rules[0].Ranges.back().ToInclusive = true;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TTierPredicate::Validate(policy), yexception, "overlap");
+
+        // An open upper bound must keep covering keys after shorter nested ranges.
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TTierPredicate::Validate(MakeRangePolicy({
+            {{fromZero, AbsoluteRange(4, 8)}, 1}, {{AbsoluteRange(20, 21)}, 2}})), yexception, "overlap");
+    }
+
+    Y_UNIT_TEST(AbsoluteValidationHandlesExtremeBounds) {
+        const auto minPoint = AbsoluteRange(Min<i64>(), Min<i64>(), true);
+        const auto maxPoint = AbsoluteRange(Max<i64>(), Max<i64>(), true);
+        const auto policy = MakeRangePolicy({{{maxPoint, minPoint}, 1},
+            {{AbsoluteRange(Min<i64>() + 1, Max<i64>())}, 2}});
+        TTierPredicate::Validate(policy);
+
+        auto atMin = policy;
+        atMin.Rules[1].Ranges[0].From = TTierAbsoluteBound{Min<i64>()};
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TTierPredicate::Validate(atMin), yexception, "overlap");
+
+        auto atMax = policy;
+        atMax.Rules[1].Ranges[0].ToInclusive = true;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TTierPredicate::Validate(atMax), yexception, "overlap");
+    }
+
+    Y_UNIT_TEST(AbsoluteValidationManyInterleavedRanges) {
+        TVector<TTierRange> even;
+        TVector<TTierRange> odd;
+        for (i64 i = 2048; i > 0; --i) {
+            even.push_back(AbsoluteRange(4 * i, 4 * i + 2));
+            odd.push_back(AbsoluteRange(4 * i + 2, 4 * i + 4));
+        }
+        auto policy = MakeRangePolicy({{even, 1}, {odd, 2}});
+        TTierPredicate::Validate(policy);
+
+        // Make the last pair in sorted order share an endpoint.
+        policy.Rules[0].Ranges[0].ToInclusive = true;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TTierPredicate::Validate(policy), yexception, "overlap");
     }
 
     Y_UNIT_TEST(InvalidRangePolicy) {

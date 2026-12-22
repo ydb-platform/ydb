@@ -192,7 +192,9 @@ void TCommandImportBase::FillCommonImportSettings(TSettings& settings) {
 bool IsSupportedObject(TStringBuf& key) {
     return key.ChopSuffix(NDump::NFiles::TableScheme().FileName)
         || key.ChopSuffix(NDump::NFiles::CreateView().FileName)
-        || key.ChopSuffix(NDump::NFiles::CreateTopic().FileName);
+        || key.ChopSuffix(NDump::NFiles::CreateTopic().FileName)
+        || key.ChopSuffix(NDump::NFiles::CreateCoordinationNode().FileName)
+        || key.ChopSuffix(NDump::NFiles::CreateExternalDataSource().FileName);
 }
 
 template <typename TSettings>
@@ -236,7 +238,7 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
             if (!item.Source.empty() && item.Source.back() != '/') {
                 item.Source += "/";
             }
-            if (item.Destination.StartsWith('/') && item.Destination.back() == '.') {
+            if (item.Destination.StartsWith('/') && item.Destination.EndsWith("/.")) {
                 item.Destination.pop_back();
             }
             if (item.Destination.empty() || item.Destination.back() != '/') {

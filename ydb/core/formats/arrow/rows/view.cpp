@@ -5,10 +5,10 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/formats/arrow/arrow_helpers.h>
 #include <ydb/library/formats/arrow/switch/switch_type.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 
-#ifndef NDEBUG
 namespace {
 
 // SET NOT NULL changes the field metadata of existing keys. The row encoding
@@ -25,20 +25,19 @@ bool HaveSameKeyFields(const arrow::Schema& lhs, const arrow::Schema& rhs, const
     return true;
 }
 
-bool HaveSameKeyFields(const arrow::Schema& lhs, const arrow::Schema& rhs) {
+[[maybe_unused]] bool HaveSameKeyFields(const arrow::Schema& lhs, const arrow::Schema& rhs) {
     return &lhs == &rhs || (lhs.num_fields() == rhs.num_fields() && HaveSameKeyFields(lhs, rhs, lhs.num_fields()));
 }
 
 } // namespace
-#endif
 
 std::partial_ordering TSimpleRowRef::operator<=>(const TSimpleRowRef& item) const {
-    AFL_VERIFY_DEBUG(HaveSameKeyFields(Schema, item.Schema));
+    YDB_LOG_VERIFY_DEBUG(HaveSameKeyFields(Schema, item.Schema));
     return Row.Compare(item.Row, Schema).GetResult();
 }
 
 std::partial_ordering TSimpleRow::operator<=>(const TSimpleRow& item) const {
-    AFL_VERIFY_DEBUG(HaveSameKeyFields(*Schema, *item.Schema));
+    YDB_LOG_VERIFY_DEBUG(HaveSameKeyFields(*Schema, *item.Schema));
     return TSimpleRowViewV0(Data).Compare(TSimpleRowViewV0(item.Data), *Schema).GetResult();
 }
 
@@ -53,15 +52,21 @@ std::shared_ptr<arrow::RecordBatch> TSimpleRow::ToBatch() const {
 }
 
 std::partial_ordering TSimpleRow::ComparePartNotNull(const TSimpleRow& item, const ui32 columnsCount) const {
-    YDB_LOG_VERIFY(columnsCount <= GetColumnsCount());
-    YDB_LOG_VERIFY(columnsCount <= item.GetColumnsCount());
-    AFL_VERIFY_DEBUG(HaveSameKeyFields(*Schema, *item.Schema, columnsCount))("rowSchema", Schema->ToString(true))("itemSchema", item.Schema->ToString(true));
+    YDB_LOG_VERIFY_OR_THROW(columnsCount <= GetColumnsCount());
+    YDB_LOG_VERIFY_OR_THROW(columnsCount <= item.GetColumnsCount());
+#ifndef NDEBUG
+    YDB_LOG_VERIFY_OR_THROW(HaveSameKeyFields(*Schema, *item.Schema, columnsCount),
+        {"rowSchema", Schema->ToString(true)},
+        {"itemSchema", item.Schema->ToString(true)});
+#endif
     return TSimpleRowViewV0(Data).Compare(TSimpleRowViewV0(item.Data), *Schema, columnsCount).GetResult();
 }
 
 std::partial_ordering TSimpleRow::CompareNotNull(const TSimpleRow& item) const {
-    AFL_VERIFY_DEBUG(HaveSameKeyFields(*Schema, *item.Schema))("rowSchema", Schema->ToString(true))("itemSchema", item.Schema->ToString(true));
-    YDB_LOG_VERIFY(GetColumnsCount() <= item.GetColumnsCount());
+    YDB_LOG_VERIFY_DEBUG(HaveSameKeyFields(*Schema, *item.Schema),
+        {"rowSchema", Schema->ToString(true)},
+        {"itemSchema", item.Schema->ToString(true)});
+    YDB_LOG_VERIFY_OR_THROW(GetColumnsCount() <= item.GetColumnsCount());
     return TSimpleRowViewV0(Data).Compare(TSimpleRowViewV0(item.Data), *Schema).GetResult();
 }
 

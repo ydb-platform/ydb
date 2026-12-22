@@ -1,0 +1,5 @@
+SELECT
+    Just(AsDict(AsTuple('field', '2024-05-17T12:34:56Z'))) AS _other
+FROM
+    Input
+;

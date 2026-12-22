@@ -129,8 +129,8 @@ public:
     std::set<TActorId> PDiskServiceIds;
     std::unique_ptr<TEventHandle<NPDisk::TEvChunkReserve>> HeldBootstrapRefill;
 
-    explicit TTestContext(bool memoryMetrics = false, TString metricPrefix = "ddisk.")
-        : Runtime(1)
+    explicit TTestContext(bool memoryMetrics = false, TString metricPrefix = "ddisk.", ui32 numNodes = 1)
+        : Runtime(numNodes)
         , Counters(MakeIntrusive<::NMonitoring::TDynamicCounters>())
     {
         if (memoryMetrics) {
@@ -429,6 +429,11 @@ public:
     template<typename TRequestEvent>
     void SendPDiskResponse(const TDiskHandle& disk, const TEventHandle<TRequestEvent>& request, IEventBase* response) {
         SendFromPDisk(Runtime, disk.PDiskEdge, request.Sender, response, request.Cookie);
+    }
+
+    template<typename TRequestEvent>
+    void SendPDiskResponse(const TEventHandle<TRequestEvent>& request, IEventBase* response) {
+        SendFromPDisk(Runtime, request.GetRecipientRewrite(), request.Sender, response, request.Cookie);
     }
 
     void BootstrapDDisk(const TDiskHandle& disk, ui32 chunkSize = ChunkSize,
@@ -1150,6 +1155,10 @@ TIntrusivePtr<NMonitoring::TDynamicCounters> GetPersistentBufferCounters(TTestCo
     return disk.DiskCounters->GetSubgroup("subsystem", "persistent_buffer");
 }
 
+TIntrusivePtr<NMonitoring::TDynamicCounters> GetPersistentBufferEraseCounters(const TDiskHandle& disk) {
+    return disk.DiskCounters->GetSubgroup("subsystem", "interface")->GetSubgroup("operation", "ErasePersistentBuffer");
+}
+
 bool IsIntegrityUringWrite(NPDisk::TUringOperationBase* op) {
     UNIT_ASSERT(op->GetOperationType() == NPDisk::TUringOperationBase::EWRITE);
     UNIT_ASSERT(op->GetOperationBytes() >= sizeof(ui64));
@@ -1743,7 +1752,7 @@ struct TControlledFrameCache {
     ~TControlledFrameCache() {
         // The simulated node retains its context even after the DDisk actor stops.
         // Restore its cache pointers before releasing the cache itself.
-        auto* previousContext = NActors::TlsThreadContext;
+        NActors::TThreadContext* previousContext = NActors::TlsThreadContext;
         NActors::TlsThreadContext = Context;
         Y_DEFER { NActors::TlsThreadContext = previousContext; };
         Scope.reset();
@@ -1849,6 +1858,49 @@ void AssertTabletSyncStats(TTestContext& ctx, const TDiskHandle& disk, ui64 tabl
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TDDiskActorTest) {
+    Y_UNIT_TEST(PersistentBufferLatencyOpenBucket) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(1, 1);
+        const auto interfaceCounters = disk.DiskCounters->GetSubgroup("subsystem", "interface");
+
+        auto recordLatencies = [&](const TString& operation, ui64 finite, ui64 overflow) {
+            auto histogram = interfaceCounters->GetSubgroup("operation", operation)->FindHistogram("ResponseTime");
+            UNIT_ASSERT(histogram);
+            auto snapshot = histogram->Snapshot();
+            const double bound = snapshot->UpperBound(snapshot->Count() - 2);
+            histogram->Collect(bound, finite);
+            histogram->Collect(bound + 1, overflow);
+            return bound;
+        };
+        const double writeBound = recordLatencies("WritePersistentBuffer", 100, 0);
+        const double readBound = recordLatencies("ReadPersistentBuffer", 99, 1);
+        const double eraseBound = recordLatencies("ErasePersistentBuffer", 0, 1);
+        AdvanceDDiskTestTime(ctx, TDuration::Seconds(2));
+
+        const auto info = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(
+            ctx, disk.PBServiceId, new NDDisk::TEvGetPersistentBufferInfo(false, false));
+        const auto& stats = info->Get()->OpStats;
+        UNIT_ASSERT_VALUES_EQUAL(stats.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(stats[0].Name, "WritePersistentBuffer");
+        UNIT_ASSERT(!stats[0].LatencyP50.IsLowerBound);
+        UNIT_ASSERT(!stats[0].LatencyP99.IsLowerBound);
+        UNIT_ASSERT(!stats[0].LatencyMax.IsLowerBound);
+        UNIT_ASSERT_VALUES_EQUAL(stats[0].LatencyMax.Milliseconds, writeBound);
+
+        UNIT_ASSERT_VALUES_EQUAL(stats[1].Name, "ReadPersistentBuffer");
+        UNIT_ASSERT(!stats[1].LatencyP50.IsLowerBound);
+        UNIT_ASSERT(!stats[1].LatencyP99.IsLowerBound);
+        UNIT_ASSERT_VALUES_EQUAL(stats[1].LatencyP99.Milliseconds, readBound);
+        UNIT_ASSERT(stats[1].LatencyMax.IsLowerBound);
+        UNIT_ASSERT_VALUES_EQUAL(stats[1].LatencyMax.Milliseconds, readBound);
+
+        UNIT_ASSERT_VALUES_EQUAL(stats[2].Name, "ErasePersistentBuffer");
+        for (const auto& latency : {stats[2].LatencyP50, stats[2].LatencyP99, stats[2].LatencyMax}) {
+            UNIT_ASSERT(latency.IsLowerBound);
+            UNIT_ASSERT_VALUES_EQUAL(latency.Milliseconds, eraseBound);
+        }
+    }
+
     Y_UNIT_TEST(TabletStatsShutdownWithPendingBatch) {
         TTestContext ctx;
         const auto disk = ctx.CreateDDisk(125, 1);
@@ -2022,10 +2074,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 UNIT_ASSERT(ctx.ConsumeUnsolicitedPDiskEvent(event));
             }
         }
-        auto disconnect = std::make_unique<NDDisk::TEvDisconnect>();
-        creds.SerializeForRequest(disconnect->Record.MutableCredentials());
-        AssertStatus(SendToDDiskAndWait<NDDisk::TEvDisconnectResult>(ctx, disk.ServiceId,
-            disconnect.release()), TReplyStatus::OK);
+        // The successful deletion has already dropped the tablet's connection and its session.
         advance(TDuration::Seconds(4));
         UNIT_ASSERT(query()->Get()->Tablets.empty());
     }
@@ -3239,6 +3288,10 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         const auto eraseResult = WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx);
         AssertStatus(eraseResult, TReplyStatus::OK);
         UNIT_ASSERT_VALUES_EQUAL(eraseResult->Cookie, 101);
+        const auto eraseCounters = GetPersistentBufferEraseCounters(disk);
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("Requests", true)->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("ReplyOk", true)->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("RequestsInFlight", false)->Val(), 0);
 
         const auto actorId = ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk.PBServiceId);
         UNIT_ASSERT(ctx.Runtime.WrapInActorContext(actorId, [](IActor* actor) {
@@ -3588,36 +3641,309 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         }
     }
 
-    Y_UNIT_TEST(StoppingPersistentBufferCoordinatorDoesNotRepeatReportedResults) {
+    struct TPersistentBufferFanOut {
+        TActorId Coordinator;
+        ui64 RequestCookie;
+        TInstant ReplyDeadline;
+    };
+
+    // Sends a write to PBs {firstNodeId, 6, 1} and {secondNodeId, 7, 1}.
+    TPersistentBufferFanOut SendPersistentBufferFanOut(
+        TTestContext& ctx,
+        TActorId coordinator,
+        ui32 firstNodeId,
+        ui32 secondNodeId,
+        ui64 requestCookie,
+        TDuration replyTimeout = TDuration::Seconds(1))
+    {
+        const TPersistentBufferFanOut fanOut{
+            .Coordinator = coordinator,
+            .RequestCookie = requestCookie,
+            .ReplyDeadline = ctx.Runtime.GetClock() + replyTimeout,
+        };
+        const auto creds = NDDisk::TQueryCredentials::ForInternal(100, 1, std::nullopt, 0);
+        const std::vector<std::tuple<ui32, ui32, ui32>> destinations{{firstNodeId, 6, 1}, {secondNodeId, 7, 1}};
+        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffers>(creds,
+            NDDisk::TBlockSelector(0, 0, BlockSize), 10, NDDisk::TWriteInstruction(0), destinations,
+            replyTimeout.MicroSeconds());
+        write->AddPayloadThenChecksum(MakeAlignedRope(MakeData('P', BlockSize)));
+        SendToDDisk(ctx, fanOut.Coordinator, write.release(), requestCookie);
+        return fanOut;
+    }
+
+    TPersistentBufferFanOut StartPersistentBufferFanOut(
+        TTestContext& ctx,
+        ui32 firstNodeId,
+        ui32 secondNodeId,
+        TDuration replyTimeout = TDuration::Seconds(1))
+    {
+        const auto coordinator = ctx.Runtime.Register(new NDDisk::TWritePersistentBuffersRequestActor(ctx.Edge), NodeId);
+        return SendPersistentBufferFanOut(ctx, coordinator, firstNodeId, secondNodeId, 123, replyTimeout);
+    }
+
+    void ReplyToPersistentBufferFanOutPart(
+        TTestContext& ctx,
+        const TPersistentBufferFanOut& fanOut,
+        const TActorId& destination,
+        ui64 partCookie)
+    {
+        ctx.Runtime.Send(new IEventHandle(fanOut.Coordinator, destination,
+            new NDDisk::TEvWritePersistentBufferResult(TReplyStatus::OK), 0, partCookie), destination.NodeId());
+    }
+
+    // Waits for the fan-out reply, which must come as soon as every part is accounted for, before
+    // the reply timeout, and returns its statuses by destination PDisk id.
+    std::map<ui32, TReplyStatus::E> WaitPersistentBufferFanOutStatuses(
+        TTestContext& ctx,
+        const TPersistentBufferFanOut& fanOut)
+    {
+        const auto result = WaitFromDDisk<NDDisk::TEvWritePersistentBuffersResult>(ctx);
+        UNIT_ASSERT_LT(ctx.Runtime.GetClock(), fanOut.ReplyDeadline);
+        UNIT_ASSERT_VALUES_EQUAL(result->Cookie, fanOut.RequestCookie);
+        std::map<ui32, TReplyStatus::E> statuses;
+        for (const auto& r : result->Get()->Record.GetResult()) {
+            const bool inserted = statuses.emplace(r.GetPersistentBufferId().GetPDiskId(), r.GetResult().GetStatus()).second;
+            UNIT_ASSERT(inserted);
+        }
+        return statuses;
+    }
+
+    // Neither the reply timeout nor poison produce another reply: AdvanceDDiskTestTime fails on any
+    // event other than its wakeup.
+    void AssertPersistentBufferFanOutFinished(TTestContext& ctx, const TPersistentBufferFanOut& fanOut) {
+        AdvanceDDiskTestTime(ctx, (fanOut.ReplyDeadline - ctx.Runtime.GetClock()) + TDuration::MicroSeconds(1));
+        SendToDDisk(ctx, fanOut.Coordinator, new TEvents::TEvPoison());
+        AdvanceDDiskTestTime(ctx, TDuration::Seconds(1));
+    }
+
+    // The PB {firstNodeId, 6, 1} answers OK. There is no PB service for {secondNodeId, 7, 1}, so that
+    // part is undelivered and must be reported with ERROR in the reply for the whole request.
+    void TestPersistentBufferFanOutCompletesUndeliveredPart(ui32 numNodes, ui32 firstNodeId, ui32 secondNodeId) {
+        TTestContext ctx(false, "ddisk.", numNodes);
+        const auto destination = ctx.Runtime.AllocateEdgeActor(firstNodeId, __FILE__, __LINE__);
+        ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(firstNodeId, 6, 1), destination);
+        const auto fanOut = StartPersistentBufferFanOut(ctx, firstNodeId, secondNodeId);
+        const auto part = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(destination, false);
+        ReplyToPersistentBufferFanOutPart(ctx, fanOut, destination, part->Cookie);
+
+        const std::map<ui32, TReplyStatus::E> expected{{6, TReplyStatus::OK}, {7, TReplyStatus::ERROR}};
+        UNIT_ASSERT(WaitPersistentBufferFanOutStatuses(ctx, fanOut) == expected);
+        AssertPersistentBufferFanOutFinished(ctx, fanOut);
+    }
+
+    Y_UNIT_TEST(PersistentBufferFanOutCompletesPartUndeliveredOnLocalNode) {
+        // https://github.com/ydb-platform/ydb/issues/60302
+        // The local actor system has no PB service for the part.
+        TestPersistentBufferFanOutCompletesUndeliveredPart(1, NodeId, NodeId);
+    }
+
+    Y_UNIT_TEST(PersistentBufferFanOutCompletesPartUndeliveredOnConnectedNode) {
+        // https://github.com/ydb-platform/ydb/issues/60302
+        // The remote node returns the part through the established Interconnect session.
+        TestPersistentBufferFanOutCompletesUndeliveredPart(2, NodeId + 1, NodeId + 1);
+    }
+
+    void AssertCoordinatorUnsubscribesOnStop(
+        TTestContext& ctx,
+        const TPersistentBufferFanOut& fanOut,
+        TActorId proxy)
+    {
+        ui32 unsubscribes = 0;
+        ctx.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvents::TEvUnsubscribe::EventType && ev->Sender == fanOut.Coordinator
+                    && ev->GetRecipientRewrite() == proxy) {
+                ++unsubscribes;
+            }
+            return true;
+        };
+        AssertPersistentBufferFanOutFinished(ctx, fanOut);
+        ctx.Runtime.FilterFunction = {};
+        UNIT_ASSERT_VALUES_EQUAL(unsubscribes, 1);
+    }
+
+    Y_UNIT_TEST(StoppingPersistentBufferCoordinatorUnsubscribesAfterUndeliveredWrites) {
+        constexpr ui32 remoteNode = NodeId + 1;
+        TTestContext ctx(false, "ddisk.", 2);
+        const auto fanOut = StartPersistentBufferFanOut(ctx, remoteNode, remoteNode);
+        const std::map<ui32, TReplyStatus::E> expected{{6, TReplyStatus::ERROR}, {7, TReplyStatus::ERROR}};
+        UNIT_ASSERT(WaitPersistentBufferFanOutStatuses(ctx, fanOut) == expected);
+        const auto proxy = ctx.Runtime.GetNode(NodeId)->ActorSystem->InterconnectProxy(remoteNode);
+        AssertCoordinatorUnsubscribesOnStop(ctx, fanOut, proxy);
+    }
+
+    Y_UNIT_TEST(StoppingPersistentBufferCoordinatorUnsubscribesAfterStaleDisconnect) {
+        constexpr ui32 remoteNode = NodeId + 1;
+        TTestContext ctx(false, "ddisk.", 2);
+        const auto proxy = ctx.Runtime.GetNode(NodeId)->ActorSystem->InterconnectProxy(remoteNode);
+        const auto destination = ctx.Runtime.AllocateEdgeActor(remoteNode, __FILE__, __LINE__);
+        ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(remoteNode, 6, 1), destination);
+        const auto first = StartPersistentBufferFanOut(ctx, remoteNode, remoteNode);
+        ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(destination, false);
+
+        // Hold the old session's disconnect until the same coordinator has used its replacement.
+        std::unique_ptr<IEventHandle> disconnect;
+        ctx.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvInterconnect::EvNodeDisconnected && ev->Recipient == first.Coordinator) {
+                disconnect = std::move(ev);
+                return false;
+            }
+            return true;
+        };
+        ctx.Runtime.Send(new IEventHandle(TEvInterconnect::EvDisconnect, 0, proxy, ctx.Edge, nullptr, 0), NodeId);
+        AdvanceDDiskTestTime(ctx, TDuration::MicroSeconds(1));
+        ctx.Runtime.FilterFunction = {};
+        UNIT_ASSERT(disconnect);
+
+        ctx.Runtime.ReconnectNodes(NodeId, remoteNode);
+        const auto second = SendPersistentBufferFanOut(ctx, first.Coordinator, remoteNode, remoteNode, 124);
+        const auto part = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(destination, false);
+        ctx.Runtime.Send(std::move(disconnect), NodeId);
+        // The disconnect fails the old write while the replacement session's PB still owes its reply.
+        const std::map<ui32, TReplyStatus::E> disconnectedExpected{{6, TReplyStatus::ERROR}, {7, TReplyStatus::ERROR}};
+        UNIT_ASSERT(WaitPersistentBufferFanOutStatuses(ctx, first) == disconnectedExpected);
+        ReplyToPersistentBufferFanOutPart(ctx, second, destination, part->Cookie);
+        const std::map<ui32, TReplyStatus::E> replacementExpected{{6, TReplyStatus::OK}, {7, TReplyStatus::ERROR}};
+        UNIT_ASSERT(WaitPersistentBufferFanOutStatuses(ctx, second) == replacementExpected);
+        AssertCoordinatorUnsubscribesOnStop(ctx, second, proxy);
+    }
+
+    Y_UNIT_TEST(PersistentBufferFanOutRejectsUnrepresentableNodeId) {
         TTestContext ctx;
-        const auto coordinator = ctx.Runtime.Register(
-            new NDDisk::TWritePersistentBuffersRequestActor(ctx.Edge), NodeId);
+        const auto destination = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(NodeId, 6, 1), destination);
+        constexpr ui32 invalidNodeId = TActorId::MaxNodeId + 1;
+        const auto fanOut = StartPersistentBufferFanOut(ctx, NodeId, invalidNodeId);
+        const auto part = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(destination, false);
+        ReplyToPersistentBufferFanOutPart(ctx, fanOut, destination, part->Cookie);
+
+        const auto reply = WaitFromDDisk<NDDisk::TEvWritePersistentBuffersResult>(ctx);
+        UNIT_ASSERT_LT(ctx.Runtime.GetClock(), fanOut.ReplyDeadline);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, fanOut.RequestCookie);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.ResultSize(), 2);
+        std::set<ui32> nodeIds;
+        for (const auto& result : reply->Get()->Record.GetResult()) {
+            const ui32 node = result.GetPersistentBufferId().GetNodeId();
+            nodeIds.insert(node);
+            if (node == invalidNodeId) {
+                UNIT_ASSERT(result.GetResult().GetStatus() == TReplyStatus::ERROR);
+                UNIT_ASSERT_STRING_CONTAINS(result.GetResult().GetErrorReason(), "node id");
+            } else {
+                UNIT_ASSERT(result.GetResult().GetStatus() == TReplyStatus::OK);
+            }
+        }
+        const std::set<ui32> expectedNodes{NodeId, invalidNodeId};
+        UNIT_ASSERT(nodeIds == expectedNodes);
+
+        ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(NodeId, 7, 1), destination);
+        const auto next = SendPersistentBufferFanOut(ctx, fanOut.Coordinator, NodeId, NodeId, 124);
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto nextPart = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(destination, false);
+            ReplyToPersistentBufferFanOutPart(ctx, next, destination, nextPart->Cookie);
+        }
+        const std::map<ui32, TReplyStatus::E> expected{{6, TReplyStatus::OK}, {7, TReplyStatus::OK}};
+        UNIT_ASSERT(WaitPersistentBufferFanOutStatuses(ctx, next) == expected);
+        AssertPersistentBufferFanOutFinished(ctx, next);
+    }
+
+    Y_UNIT_TEST(PersistentBufferFanOutCompletesPartForNodeWithoutInterconnectProxy) {
+        // https://github.com/ydb-platform/ydb/issues/60302
+        // The test actor system has no Interconnect proxy for node NodeId + 1 and no proxy factory to
+        // create one. It can't route the part, so no session and no TEvNodeDisconnected exist for
+        // it, and TEvUndelivered reports the session subscription wrapper with the part cookie.
+        TestPersistentBufferFanOutCompletesUndeliveredPart(1, NodeId, NodeId + 1);
+    }
+
+    // A fan-out to two edge actors registered as PBs {NodeId, 6, 1} and {NodeId, 7, 1}, after both got
+    // their parts.
+    struct TLocalPersistentBufferFanOut {
+        TPersistentBufferFanOut FanOut;
+        TActorId Destination;
+        TActorId OtherDestination;
+        ui64 PartCookie;
+        ui64 OtherPartCookie;
+    };
+
+    TLocalPersistentBufferFanOut StartLocalPersistentBufferFanOut(
+        TTestContext& ctx,
+        TDuration replyTimeout = TDuration::Seconds(1))
+    {
         const auto destination = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
         const auto otherDestination = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
         ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(NodeId, 6, 1), destination);
         ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(NodeId, 7, 1), otherDestination);
-        const auto creds = NDDisk::TQueryCredentials::ForInternal(100, 1, std::nullopt, 0);
-        const std::vector<std::tuple<ui32, ui32, ui32>> destinations{{NodeId, 6, 1}, {NodeId, 7, 1}};
-        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffers>(creds,
-            NDDisk::TBlockSelector(0, 0, BlockSize), 10, NDDisk::TWriteInstruction(0), destinations, 1000);
-        write->AddPayloadThenChecksum(MakeAlignedRope(MakeData('P', BlockSize)));
-        SendToDDisk(ctx, coordinator, write.release(), 123);
-        const auto first = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(destination, false);
-        ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(otherDestination, false);
-        ctx.Runtime.Send(new IEventHandle(coordinator, destination,
-            new NDDisk::TEvWritePersistentBufferResult(TReplyStatus::OK), 0, first->Cookie), NodeId);
+        const auto fanOut = StartPersistentBufferFanOut(ctx, NodeId, NodeId, replyTimeout);
+        const auto part = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(destination, false);
+        const auto otherPart = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(otherDestination, false);
+        return {fanOut, destination, otherDestination, part->Cookie, otherPart->Cookie};
+    }
+
+    Y_UNIT_TEST(StoppingPersistentBufferCoordinatorDoesNotRepeatReportedResults) {
+        TTestContext ctx;
+        const auto f = StartLocalPersistentBufferFanOut(ctx, TDuration::MilliSeconds(1));
+        ReplyToPersistentBufferFanOutPart(ctx, f.FanOut, f.Destination, f.PartCookie);
         // The normal reply timeout reports just the completed destination.
         const auto partial = WaitFromDDisk<NDDisk::TEvWritePersistentBuffersResult>(ctx);
         UNIT_ASSERT_VALUES_EQUAL(partial->Get()->Record.ResultSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(partial->Get()->Record.GetResult(0).GetPersistentBufferId().GetPDiskId(), 6);
         UNIT_ASSERT(partial->Get()->Record.GetResult(0).GetResult().GetStatus() == TReplyStatus::OK);
-        SendToDDisk(ctx, coordinator, new TEvents::TEvPoison());
+        SendToDDisk(ctx, f.FanOut.Coordinator, new TEvents::TEvPoison());
         const auto result = WaitFromDDisk<NDDisk::TEvWritePersistentBuffersResult>(ctx);
         UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 123);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.ResultSize(), 1);
         const auto& part = result->Get()->Record.GetResult(0);
         UNIT_ASSERT_VALUES_EQUAL(part.GetPersistentBufferId().GetPDiskId(), 7);
         UNIT_ASSERT(part.GetResult().GetStatus() == TReplyStatus::SESSION_MISMATCH);
+    }
+
+    Y_UNIT_TEST(PersistentBufferFanOutIgnoresLateResultAfterNodeDisconnected) {
+        // https://github.com/ydb-platform/ydb/issues/60302
+        constexpr ui32 remoteNode = NodeId + 1;
+        TTestContext ctx(false, "ddisk.", 2);
+        const auto destination = ctx.Runtime.AllocateEdgeActor(remoteNode, __FILE__, __LINE__);
+        for (ui32 pdisk : {6, 7}) {
+            ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(remoteNode, pdisk, 1), destination);
+        }
+        const auto fanOut = StartPersistentBufferFanOut(ctx, remoteNode, remoteNode);
+
+        std::array<ui64, 2> partCookies;
+        for (auto& cookie : partCookies) {
+            const auto part = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(destination, false);
+            cookie = part->Cookie;
+        }
+
+        const auto proxy = ctx.Runtime.GetNode(NodeId)->ActorSystem->InterconnectProxy(remoteNode);
+        ctx.Runtime.Send(new IEventHandle(TEvInterconnect::EvDisconnect, 0, proxy, ctx.Edge, nullptr, 0), NodeId);
+        const std::map<ui32, TReplyStatus::E> expected{{6, TReplyStatus::ERROR}, {7, TReplyStatus::ERROR}};
+        UNIT_ASSERT(WaitPersistentBufferFanOutStatuses(ctx, fanOut) == expected);
+
+        // The PB received both writes on the old session and replies after the connection returns.
+        ctx.Runtime.ReconnectNodes(NodeId, remoteNode);
+        for (ui64 cookie : partCookies) {
+            ReplyToPersistentBufferFanOutPart(ctx, fanOut, destination, cookie);
+        }
+        AssertPersistentBufferFanOutFinished(ctx, fanOut);
+    }
+
+    Y_UNIT_TEST(PersistentBufferFanOutIgnoresDuplicateCompletionEvents) {
+        // https://github.com/ydb-platform/ydb/issues/60302
+        TTestContext ctx;
+        const auto f = StartLocalPersistentBufferFanOut(ctx, TDuration::Seconds(5));
+        const auto sendUndelivered = [&] {
+            ctx.Runtime.Send(new IEventHandle(f.FanOut.Coordinator, f.OtherDestination,
+                new TEvents::TEvUndelivered(NDDisk::TEvWritePersistentBuffer::EventType,
+                    TEvents::TEvUndelivered::Disconnected), 0, f.OtherPartCookie), NodeId);
+        };
+
+        // A session loss reports an unsent part through TEvUndelivered. While the request still
+        // waits for the other part, a repeated signal and a late result for this part don't
+        // change its status or complete it twice.
+        sendUndelivered();
+        sendUndelivered();
+        ReplyToPersistentBufferFanOutPart(ctx, f.FanOut, f.OtherDestination, f.OtherPartCookie);
+        ReplyToPersistentBufferFanOutPart(ctx, f.FanOut, f.Destination, f.PartCookie);
+        const std::map<ui32, TReplyStatus::E> expected{{6, TReplyStatus::OK}, {7, TReplyStatus::ERROR}};
+        UNIT_ASSERT(WaitPersistentBufferFanOutStatuses(ctx, f.FanOut) == expected);
+        AssertPersistentBufferFanOutFinished(ctx, f.FanOut);
     }
 
     Y_UNIT_TEST(StoppingDoesNotWaitForPDiskFallbackIo) {
@@ -3897,8 +4223,10 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         AssertStatus(WaitFromDDisk<NDDisk::TEvUnregisterPersistentBufferResult>(ctx), TReplyStatus::OK);
         ctx.SendPDiskResponse(disk, *held, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         AssertStatus(WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx), TReplyStatus::OK);
+        // the removal released the connection, so check over a new one of the same generation
+        const auto reconnected = Connect(ctx, disk.PBServiceId, 101, 1, 0, false);
         AssertStatus(SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(ctx, disk.PBServiceId,
-            new NDDisk::TEvListPersistentBuffer(second)), TReplyStatus::INCORRECT_REQUEST);
+            new NDDisk::TEvListPersistentBuffer(reconnected)), TReplyStatus::INCORRECT_REQUEST);
     }
 
     Y_UNIT_TEST(PersistentBufferRemovalWithOneFreeSector) {
@@ -4308,6 +4636,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         const auto disk = ctx.CreateDDisk(97, 1, format);
         const auto counters = GetPersistentBufferCounters(ctx, disk);
         const auto count = counters->GetCounter("RegisteredTablets", false);
+        const auto eraseCounters = GetPersistentBufferEraseCounters(disk);
         UNIT_ASSERT_VALUES_EQUAL(count->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("RegisteredTabletsLimit", false)->Val(),
             NDDisk::TPersistentBufferBarriersManager::MaxRegistrations(format.MaxBarriersLimit));
@@ -4368,14 +4697,16 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT_VALUES_EQUAL(closed->Barriers[0].Generation, Max<ui32>());
         UNIT_ASSERT_VALUES_EQUAL(closed->Barriers[0].Lsn, Max<ui64>());
         UNIT_ASSERT_VALUES_EQUAL(count->Val(), 2);
+        ctx.Runtime.SetWallClockOffset(TDuration::Seconds(1));
         const auto closeTime = ctx.Runtime.GetClock();
         ctx.SendPDiskResponse(disk, *close, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         AssertStatus(SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(ctx, disk.PBServiceId,
             new NDDisk::TEvListPersistentBuffer(creds)), TReplyStatus::OUTDATED);
         AssertStatus(SendToDDiskAndWait<NDDisk::TEvRegisterPersistentBufferResult>(ctx, disk.PBServiceId,
             new NDDisk::TEvRegisterPersistentBuffer(creds, GetRegistrationToken(ctx, disk.PBServiceId, creds))), TReplyStatus::INCORRECT_REQUEST);
+        ctx.Runtime.SetWallClockOffset(TDuration::Zero());
         auto removal = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
-        UNIT_ASSERT(ctx.Runtime.GetClock() - closeTime >= TDuration::MilliSeconds(200));
+        UNIT_ASSERT_VALUES_EQUAL(ctx.Runtime.GetClock() - closeTime, TDuration::MilliSeconds(200));
         const auto removedData = removal->Get()->Data.ConvertToString();
         const auto* removed = reinterpret_cast<const NDDisk::TPersistentBufferBarriers*>(removedData.data());
         UNIT_ASSERT_VALUES_EQUAL(removed->Barriers[0].TabletId, 0);
@@ -4384,10 +4715,17 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         ctx.SendPDiskResponse(disk, *removal, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         AssertStatus(WaitFromDDisk<NDDisk::TEvUnregisterPersistentBufferResult>(ctx), TReplyStatus::OK);
         UNIT_ASSERT_VALUES_EQUAL(count->Val(), 1);
+        // Only the two rejected erase requests above contribute to these counters.
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("Requests", true)->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("ReplyOk", true)->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("ReplyErr", true)->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("RequestsInFlight", false)->Val(), 0);
+        // the removal released the connection, so check over a new one of the same generation
+        const auto reconnected = Connect(ctx, disk.PBServiceId, 100, 1, 7, false);
         AssertStatus(SendToDDiskAndWait<NDDisk::TEvRegisterPersistentBufferResult>(ctx, disk.PBServiceId,
-            new NDDisk::TEvRegisterPersistentBuffer(creds, phantomToken)), TReplyStatus::OUTDATED);
+            new NDDisk::TEvRegisterPersistentBuffer(reconnected, phantomToken)), TReplyStatus::OUTDATED);
         AssertStatus(SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(ctx, disk.PBServiceId,
-            new NDDisk::TEvListPersistentBuffer(creds)), TReplyStatus::INCORRECT_REQUEST);
+            new NDDisk::TEvListPersistentBuffer(reconnected)), TReplyStatus::INCORRECT_REQUEST);
     }
 
     Y_UNIT_TEST(PersistentBufferRegistrationBarrierFailure) {
@@ -4520,38 +4858,42 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         // 1. Pack distinct values into every field.
         // 2. Check the resulting Low and High words.
         // 3. Decode every field and compare it with the original value.
+        // 4. Check that only the low 40 bits of the random value are used,
+        //    so that a wider value cannot spill into the other fields.
+        const ui64 random = 0xfedc'ba66'7788'9912;
         NDDisk::TConnectionToken token = NDDisk::TConnectionToken::Make(
             0x1122'3344,
             0x55,
-            0x6677'8899,
             0xaabb,
             0xccdd,
             0xeeff,
-            0x12
+            random
         );
 
         UNIT_ASSERT_VALUES_EQUAL(0x6677'8899'1122'3344, token.Low);
         UNIT_ASSERT_VALUES_EQUAL(0xeeff'ccdd'aabb'1255, token.High);
         UNIT_ASSERT_VALUES_EQUAL(0x1122'3344, token.GetConnectionIndex());
         UNIT_ASSERT_VALUES_EQUAL(0x55, token.GetSequenceNo());
-        UNIT_ASSERT_VALUES_EQUAL(0x6677'8899, token.GetTabletIdSuffix());
         UNIT_ASSERT_VALUES_EQUAL(0xaabb, token.GetNodeId());
         UNIT_ASSERT_VALUES_EQUAL(0xccdd, token.GetPDiskId());
         UNIT_ASSERT_VALUES_EQUAL(0xeeff, token.GetVSlotId());
-        UNIT_ASSERT_VALUES_EQUAL(0x12, token.GetRandom());
+        UNIT_ASSERT_VALUES_EQUAL(0x66'7788'9912ull, token.GetRandom());
     }
 
     Y_UNIT_TEST(ConnectionTokenValidation) {
         // Verify token validation and bounded stale-token history:
         // 1. Connect and check the issued token's slot and identity fields.
-        // 2. Corrupt the token and reject it as invalid.
-        // 3. Repeat the same connect idempotently, then reconnect in the same
+        // 2. Connect to the persistent buffer of the same VSlot and check that
+        //    its token differs from the DDisk token only in the random part and
+        //    is rejected by the DDisk.
+        // 3. Corrupt the token and reject it as invalid.
+        // 4. Repeat the same connect idempotently, then reconnect in the same
         //    slot with a larger session sequence and rotate the token.
-        // 4. Rotate twice more and check that the two recent tokens are stale
+        // 5. Rotate twice more and check that the two recent tokens are stale
         //    while the oldest token has fallen out of bounded history.
-        // 5. Use the current token successfully and verify the external request
+        // 6. Use the current token successfully and verify the external request
         //    contains no server-side context.
-        // 6. Disconnect, reuse the freed slot, and keep the disconnected token
+        // 7. Disconnect, reuse the freed slot, and keep the disconnected token
         //    classified as stale.
         TTestContext ctx;
         const TDiskHandle disk = ctx.CreateDDisk(2, 4);
@@ -4563,10 +4905,32 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         const NDDisk::TConnectionToken firstToken = *creds.ConnectionToken;
         UNIT_ASSERT_VALUES_EQUAL(0, firstToken.GetConnectionIndex());
         UNIT_ASSERT_VALUES_EQUAL(1, firstToken.GetSequenceNo());
-        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(TabletId), firstToken.GetTabletIdSuffix());
         UNIT_ASSERT_VALUES_EQUAL(NodeId, firstToken.GetNodeId());
         UNIT_ASSERT_VALUES_EQUAL(disk.PDiskId, firstToken.GetPDiskId());
         UNIT_ASSERT_VALUES_EQUAL(disk.SlotId, firstToken.GetVSlotId());
+
+        // The persistent buffer of the same VSlot issues a token with the same slot, sequence number and
+        // location. Only the random part tells it apart from the token of the DDisk (they are equal with a
+        // probability of 2^-40), and the DDisk does not accept it.
+        NDDisk::TQueryCredentials pbCreds = Connect(ctx, disk.PBServiceId, TabletId, 1, 0, false);
+        UNIT_ASSERT(pbCreds.ConnectionToken);
+        const NDDisk::TConnectionToken pbToken = *pbCreds.ConnectionToken;
+        UNIT_ASSERT_VALUES_EQUAL(firstToken.GetConnectionIndex(), pbToken.GetConnectionIndex());
+        UNIT_ASSERT_VALUES_EQUAL(firstToken.GetSequenceNo(), pbToken.GetSequenceNo());
+        UNIT_ASSERT_VALUES_EQUAL(firstToken.GetNodeId(), pbToken.GetNodeId());
+        UNIT_ASSERT_VALUES_EQUAL(firstToken.GetPDiskId(), pbToken.GetPDiskId());
+        UNIT_ASSERT_VALUES_EQUAL(firstToken.GetVSlotId(), pbToken.GetVSlotId());
+        UNIT_ASSERT(firstToken != pbToken);
+
+        NDDisk::TQueryCredentials pbTokenToDDisk = creds;
+        pbTokenToDDisk.ConnectionToken = pbToken;
+        auto pbTokenRead = SendToDDiskAndWait<NDDisk::TEvReadResult>(
+            ctx,
+            disk.ServiceId,
+            new NDDisk::TEvRead(pbTokenToDDisk, {0, 0, BlockSize}, {true})
+        );
+        AssertStatus(pbTokenRead, TReplyStatus::SESSION_MISMATCH);
+        UNIT_ASSERT_VALUES_EQUAL("invalid connection token", pbTokenRead->Get()->Record.GetErrorReason());
 
         NDDisk::TQueryCredentials corrupted = creds;
         corrupted.ConnectionToken->High ^= 1ull << 32;
@@ -4709,11 +5073,20 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         //    is issued for the same vector index.
         // 4. Use the new token successfully and reject the preceding token as
         //    stale.
+        // 5. Check that the token issued 255 tokens ago, which has the same
+        //    slot and sequence number as the current one, is a different
+        //    token and is rejected (issue 60318). It has fallen out of the
+        //    bounded history, so only the random part tells the two apart.
+        // 6. Check that every one of the 40 random bits varies over the issued
+        //    tokens, so a narrower random source is detected.
         TTestContext ctx;
         TDiskHandle disk = ctx.CreateDDisk(2, 6);
 
         NDDisk::TQueryCredentials creds = Connect(ctx, disk.ServiceId, 0x1234'5678'9abc'def0, 1);
         ui32 connectionIndex = creds.ConnectionToken->GetConnectionIndex();
+        const NDDisk::TConnectionToken firstToken = *creds.ConnectionToken;
+        UNIT_ASSERT_VALUES_EQUAL(1, firstToken.GetSequenceNo());
+        ui64 randomBitsVaried = 0;
         std::optional<NDDisk::TConnectionToken> tokenBeforeWrap;
 
         for (ui32 i = 0; i < 255; ++i) {
@@ -4734,10 +5107,31 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             UNIT_ASSERT_VALUES_EQUAL(connectionIndex, nextToken.GetConnectionIndex());
             UNIT_ASSERT(*creds.ConnectionToken != nextToken);
             creds.ConnectionToken = nextToken;
+            randomBitsVaried |= nextToken.GetRandom() ^ firstToken.GetRandom();
         }
 
         UNIT_ASSERT(tokenBeforeWrap);
         UNIT_ASSERT_VALUES_EQUAL(1, creds.ConnectionToken->GetSequenceNo());
+
+        // 256 tokens were issued: a bit of a uniformly random 40-bit part that does not differ from the first
+        // token in any of them has a probability of 2^-255.
+        UNIT_ASSERT_VALUES_EQUAL((ui64(1) << 40) - 1, randomBitsVaried);
+
+        // Same slot and sequence number as the current token, but not the same token.
+        UNIT_ASSERT(firstToken != *creds.ConnectionToken);
+
+        NDDisk::TQueryCredentials wrappedCreds = creds;
+        wrappedCreds.ConnectionToken = firstToken;
+        auto wrappedTokenRead = SendToDDiskAndWait<NDDisk::TEvReadResult>(
+            ctx,
+            disk.ServiceId,
+            new NDDisk::TEvRead(wrappedCreds, {0, 0, BlockSize}, {true})
+        );
+        AssertStatus(wrappedTokenRead, TReplyStatus::SESSION_MISMATCH);
+        UNIT_ASSERT_VALUES_EQUAL(
+            "invalid connection token",
+            wrappedTokenRead->Get()->Record.GetErrorReason()
+        );
 
         auto currentTokenRead = SendToDDiskAndWait<NDDisk::TEvReadResult>(
             ctx,
@@ -5852,6 +6246,18 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         AssertStatus(writeResult, TReplyStatus::OK);
     }
 
+    using TPersistentBufferRecipients = std::set<std::tuple<ui32, ui32, ui32>>;
+
+    void AssertTunnelWriteResults(const NDDisk::TEvWritePersistentBuffersResult& reply,
+            TReplyStatus::E status, TPersistentBufferRecipients& remaining) {
+        for (const auto& part : reply.Record.GetResult()) {
+            const auto& id = part.GetPersistentBufferId();
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(part.GetResult().GetStatus()), static_cast<int>(status));
+            UNIT_ASSERT_C(remaining.erase({id.GetNodeId(), id.GetPDiskId(), id.GetDDiskSlotId()}) == 1,
+                "Unexpected or repeated recipient: " << id.ShortDebugString());
+        }
+    }
+
     Y_UNIT_TEST(PersistentBufferWriteTunnel) {
         TTestContext ctx;
         const TDiskHandle disk1 = ctx.CreateDDisk(6, 1);
@@ -5869,20 +6275,18 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             , pbs, 1000);
         write->AddPayloadThenChecksum(TRope(payload));
         SendToDDisk(ctx, disk1.PBServiceId, write.release());
-        for (auto disk : {disk1, disk2, disk3}) {
+        for (ui32 i = 0; i < 3; ++i) {
             auto pbWriteRaw = ctx.WaitPDiskRequests<NPDisk::TEvChunkWriteRaw>({disk1.PDiskEdge, disk2.PDiskEdge, disk3.PDiskEdge});
             UNIT_ASSERT(pbWriteRaw->Get()->Data.size() > 0);
-            ctx.SendPDiskResponse(disk, *pbWriteRaw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+            ctx.SendPDiskResponse(*pbWriteRaw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         }
 
         auto writeResult = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffersResult>(
             ctx.Edge, false);
         UNIT_ASSERT(writeResult->Get()->Record.ResultSize() == 3);
-        for (ui32 i = 0; i < writeResult->Get()->Record.ResultSize(); i++) {
-            auto& wr = writeResult->Get()->Record.GetResult(i);
-            UNIT_ASSERT(wr.GetResult().GetStatus() == TReplyStatus::OK);
-
-        }
+        TPersistentBufferRecipients remaining(pbs.begin(), pbs.end());
+        AssertTunnelWriteResults(*writeResult->Get(), TReplyStatus::OK, remaining);
+        UNIT_ASSERT(remaining.empty());
         for (auto disk : {disk1, disk2, disk3}) {
             creds = Connect(ctx, disk.PBServiceId, 40, 1);
             auto readResult = SendToDDiskAndWait<NDDisk::TEvReadPersistentBufferResult>(
@@ -5903,6 +6307,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
     }
 
     Y_UNIT_TEST(PersistentBufferWriteTunnel_DelayedResponse) {
+        TActorId coordinator;
+        std::optional<TInstant> scheduledReply;
         TTestContext ctx;
         const TDiskHandle disk1 = ctx.CreateDDisk(6, 1);
         const TDiskHandle disk2 = ctx.CreateDDisk(7, 1);
@@ -5915,95 +6321,92 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         const NDDisk::TBlockSelector selector{3, 0, BlockSize};
 
         auto pbs = std::vector<std::tuple<ui32, ui32, ui32>>{{NodeId, disk1.PDiskId, disk1.SlotId}, {NodeId, disk2.PDiskId, disk2.SlotId}, {NodeId, disk3.PDiskId, disk3.SlotId}};
-        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffers>(creds, selector, lsn, NDDisk::TWriteInstruction(0)
-            , pbs, 1000);
+        const auto replyTimeout = TDuration::MicroSeconds(1000);
+        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffers>(creds, selector, lsn,
+            NDDisk::TWriteInstruction(0), pbs, replyTimeout.MicroSeconds());
         write->AddPayloadThenChecksum(TRope(payload));
+        const auto replyDeadline = ctx.Runtime.GetClock() + replyTimeout;
+        ctx.Runtime.FilterEnqueue = [&](ui32, std::unique_ptr<IEventHandle>& ev, ISchedulerCookie*, TInstant at) {
+            if (ev->GetTypeRewrite() == NDDisk::TEvWritePersistentBuffer::EventType) {
+                coordinator = ev->Sender;
+            } else if (coordinator && ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType
+                    && ev->GetRecipientRewrite() == coordinator) {
+                UNIT_ASSERT(!scheduledReply);
+                scheduledReply = at;
+            }
+            return true;
+        };
         SendToDDisk(ctx, disk1.PBServiceId, write.release());
-        for (auto disk : {disk1, disk2}) {
+        std::unique_ptr<TEventHandle<NPDisk::TEvChunkWriteRaw>> delayedWrite;
+        for (ui32 i = 0; i < 3; ++i) {
             auto pbWriteRaw = ctx.WaitPDiskRequests<NPDisk::TEvChunkWriteRaw>({disk1.PDiskEdge, disk2.PDiskEdge, disk3.PDiskEdge});
             UNIT_ASSERT(pbWriteRaw->Get()->Data.size() > 0);
-            ctx.SendPDiskResponse(disk, *pbWriteRaw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+            if (pbWriteRaw->GetRecipientRewrite() == disk3.PDiskEdge) {
+                UNIT_ASSERT(!delayedWrite);
+                delayedWrite = std::move(pbWriteRaw);
+            } else {
+                ctx.SendPDiskResponse(*pbWriteRaw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+            }
         }
-        auto pbWriteRaw = ctx.WaitPDiskRequests<NPDisk::TEvChunkWriteRaw>({disk1.PDiskEdge, disk2.PDiskEdge, disk3.PDiskEdge});
-        UNIT_ASSERT(pbWriteRaw->Get()->Data.size() > 0);
+        UNIT_ASSERT(delayedWrite);
         // Simulate disk3 response was not received in 1000 microseconds
+        ctx.Runtime.FilterEnqueue = {};
+        UNIT_ASSERT(scheduledReply);
+        UNIT_ASSERT_VALUES_EQUAL(*scheduledReply, replyDeadline);
         auto writeResult = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffersResult>(
             ctx.Edge, false);
+        UNIT_ASSERT_VALUES_EQUAL(ctx.Runtime.GetClock(), replyDeadline);
         UNIT_ASSERT(writeResult->Get()->Record.ResultSize() == 2);
-        for (ui32 i = 0; i < writeResult->Get()->Record.ResultSize(); i++) {
-            auto& wr = writeResult->Get()->Record.GetResult(i);
-            UNIT_ASSERT(wr.GetResult().GetStatus() == TReplyStatus::OK);
-        }
-        ctx.SendPDiskResponse(disk1, *pbWriteRaw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        TPersistentBufferRecipients remaining(pbs.begin(), pbs.end());
+        AssertTunnelWriteResults(*writeResult->Get(), TReplyStatus::OK, remaining);
+        UNIT_ASSERT_C(remaining.size() == 1 && remaining.contains(pbs.back()),
+            "Only the delayed replica must remain after the first reply");
+        ctx.SendPDiskResponse(*delayedWrite, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         // Waiting disk3 results
         writeResult = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffersResult>(
             ctx.Edge, false);
         UNIT_ASSERT(writeResult->Get()->Record.ResultSize() == 1);
-        for (ui32 i = 0; i < writeResult->Get()->Record.ResultSize(); i++) {
-            auto& wr = writeResult->Get()->Record.GetResult(i);
-            UNIT_ASSERT(wr.GetResult().GetStatus() == TReplyStatus::OK);
-        }
+        AssertTunnelWriteResults(*writeResult->Get(), TReplyStatus::OK, remaining);
+        UNIT_ASSERT(remaining.empty());
     }
 
-    void DoTest(const std::vector<TReplyStatus::E> expected) {
+    void DoTest(const std::array<TReplyStatus::E, 3>& expected) {
         TTestContext ctx;
-        const TDiskHandle disk1 = ctx.CreateDDisk(6, 1);
-        const TDiskHandle disk2 = ctx.CreateDDisk(7, 1);
-        const TDiskHandle disk3 = ctx.CreateDDisk(8, 1);
-        Connect(ctx, disk2.PBServiceId, 40, 1);
-        Connect(ctx, disk3.PBServiceId, 40, 1);
-        NDDisk::TQueryCredentials creds = Connect(ctx, disk1.PBServiceId, 40, 1);
+        const std::array disks{ctx.CreateDDisk(6, 1), ctx.CreateDDisk(7, 1), ctx.CreateDDisk(8, 1)};
+        Connect(ctx, disks[1].PBServiceId, 40, 1);
+        Connect(ctx, disks[2].PBServiceId, 40, 1);
+        const auto creds = Connect(ctx, disks[0].PBServiceId, 40, 1);
         const ui64 lsn = 10;
         const TString payload = MakeData('P', BlockSize);
         const NDDisk::TBlockSelector selector{3, 0, BlockSize};
 
-        auto pbs = std::vector<std::tuple<ui32, ui32, ui32>>{{NodeId, disk1.PDiskId, disk1.SlotId}, {NodeId, disk2.PDiskId, disk2.SlotId}, {NodeId, disk3.PDiskId, disk3.SlotId}};
-        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffers>(creds, selector, lsn, NDDisk::TWriteInstruction(0)
-            , pbs, 1000);
+        std::vector<std::tuple<ui32, ui32, ui32>> pbs;
+        for (size_t i = 0; i < disks.size(); ++i) {
+            // Only the registered slot can receive the write.
+            const ui32 slot = expected[i] == TReplyStatus::OK ? disks[i].SlotId : disks[i].SlotId + 1;
+            pbs.emplace_back(NodeId, disks[i].PDiskId, slot);
+        }
+        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffers>(creds, selector, lsn,
+            NDDisk::TWriteInstruction(0), pbs, 1000);
         write->AddPayloadThenChecksum(TRope(payload));
-        ui32 okCnt = 0;
-
-        ctx.Runtime.FilterFunction = [&](ui32 _, std::unique_ptr<IEventHandle>& ev) {
-            if (ev->GetTypeRewrite() == NDDisk::TEvWritePersistentBuffer::EventType) {
-                // first cookie is for TEvWritePersistentBuffers, so we do decrement
-                return expected[ev->Cookie - 1] != TReplyStatus::ERROR;
-            }
-            if (ev->GetTypeRewrite() == NDDisk::TEvWritePersistentBufferResult::EventType) {
-                okCnt--;
-                if (okCnt == 0) {
-                    ctx.Runtime.Send(new IEventHandle(ev->Recipient, ev->Sender,
-                        new TEvInterconnect::TEvNodeDisconnected(1), 0, 0), 1);
-
-                }
-            }
-            return true;
-        };
-
-        SendToDDisk(ctx, disk1.PBServiceId, write.release());
-        for (auto s : expected) {
-            if (s == TReplyStatus::OK) {
-                okCnt++;
-                auto pbWriteRaw = ctx.WaitPDiskRequests<NPDisk::TEvChunkWriteRaw>({disk1.PDiskEdge, disk2.PDiskEdge, disk3.PDiskEdge});
-                ctx.SendPDiskResponse(disk1, *pbWriteRaw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        SendToDDisk(ctx, disks[0].PBServiceId, write.release());
+        for (auto status : expected) {
+            if (status == TReplyStatus::OK) {
+                const auto request = ctx.WaitPDiskRequests<NPDisk::TEvChunkWriteRaw>(ctx.PDiskEdges);
+                ctx.Runtime.Send(new IEventHandle(request->Sender, request->GetRecipientRewrite(),
+                    new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""), 0, request->Cookie), NodeId);
             }
         }
 
-        auto writeResult = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffersResult>(
-            ctx.Edge, false);
-        UNIT_ASSERT(writeResult->Get()->Record.ResultSize() == 3);
-        UNIT_ASSERT(okCnt == 0);
-        for (auto s : expected) {
-            if (s == TReplyStatus::OK) {
-                okCnt++;
-            }
+        const auto result = WaitFromDDisk<NDDisk::TEvWritePersistentBuffersResult>(ctx);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.ResultSize(), disks.size());
+        std::map<ui32, TReplyStatus::E> statuses;
+        for (const auto& part : result->Get()->Record.GetResult()) {
+            UNIT_ASSERT(statuses.emplace(part.GetPersistentBufferId().GetPDiskId(), part.GetResult().GetStatus()).second);
         }
-        for (ui32 i = 0; i < writeResult->Get()->Record.ResultSize(); i++) {
-            auto& wr = writeResult->Get()->Record.GetResult(i);
-            if (wr.GetResult().GetStatus() == TReplyStatus::OK) {
-                okCnt--;
-            }
+        for (size_t i = 0; i < disks.size(); ++i) {
+            UNIT_ASSERT_C(statuses.at(disks[i].PDiskId) == expected[i], "PDisk " << disks[i].PDiskId);
         }
-        UNIT_ASSERT(okCnt == 0);
     }
 
     Y_UNIT_TEST(PersistentBufferWriteTunnel_Mixed1) {
@@ -6317,41 +6720,6 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT(stats->Get()->TabletInfos.empty());
     }
 
-    Y_UNIT_TEST(PersistentBufferWithoutChecksumsStoresHeaderUniqueIdAndRestoresPayload) {
-        TTestContext ctx;
-        NDDisk::TPersistentBufferFormat format;
-        format.EnableChecksums = false;
-        const TDiskHandle disk = ctx.CreateDDisk(88, 1, format);
-        const NDDisk::TQueryCredentials creds = Connect(ctx, disk.PBServiceId, 88, 1);
-        const NDDisk::TBlockSelector selector{1, 0, BlockSize};
-        const ui64 lsn = 1;
-        const TString payload = MakeData('P', BlockSize);
-
-        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
-            creds, selector, lsn, NDDisk::TWriteInstruction(0));
-        write->AddPayloadThenChecksum(TRope(payload));
-        SendToDDisk(ctx, disk.PBServiceId, write.release());
-
-        auto raw = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
-        const TString onDisk = raw->Get()->Data.ConvertToString();
-        UNIT_ASSERT_VALUES_EQUAL(onDisk.size(), 2 * BlockSize);
-        const auto* header = reinterpret_cast<const NDDisk::TPersistentBufferHeader*>(onDisk.data());
-        UNIT_ASSERT(header->Flags & NDDisk::TPersistentBufferHeader::CHECKSUMS_DISABLED);
-
-        ui64 storedHeaderUniqueId;
-        memcpy(&storedHeaderUniqueId, onDisk.data() + BlockSize, sizeof(storedHeaderUniqueId));
-        const ui64 expectedHeaderUniqueId = header->HeaderUniqueId;
-        UNIT_ASSERT_VALUES_EQUAL(storedHeaderUniqueId, expectedHeaderUniqueId);
-
-        ctx.SendPDiskResponse(disk, *raw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
-        AssertStatus(WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx), TReplyStatus::OK);
-
-        auto read = SendToDDiskAndWait<NDDisk::TEvReadPersistentBufferResult>(
-            ctx, disk.PBServiceId, new NDDisk::TEvReadPersistentBuffer(creds, selector, lsn, 1, {true}));
-        AssertStatus(read, TReplyStatus::OK);
-        UNIT_ASSERT_VALUES_EQUAL(read->Get()->GetPayload(0).ConvertToString(), payload);
-    }
-
     Y_UNIT_TEST(PersistentBufferReadPart) {
         TTestContext ctx;
         const TDiskHandle disk = ctx.CreateDDisk(6, 1);
@@ -6412,28 +6780,25 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             auto writeResult1 = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffersResult>(
                 ctx.Edge, false);
             UNIT_ASSERT(writeResult1->Get()->Record.ResultSize() == 2);
-            for (ui32 i = 0; i < writeResult1->Get()->Record.ResultSize(); i++) {
-                auto& wr = writeResult1->Get()->Record.GetResult(i);
-                UNIT_ASSERT(wr.GetResult().GetStatus() == TReplyStatus::MISSING_RECORD);
-            }
+            TPersistentBufferRecipients remaining(pbs.begin(), pbs.end());
+            AssertTunnelWriteResults(*writeResult1->Get(), TReplyStatus::MISSING_RECORD, remaining);
+            UNIT_ASSERT(remaining.empty());
         }
 
         auto write = std::make_unique<NDDisk::TEvReadThenWritePersistentBuffers>(creds, lsn, 1, pbs, 1000);
         SendToDDisk(ctx, disk1.PBServiceId, write.release());
-        for (auto disk : {disk2, disk3}) {
+        for (ui32 i = 0; i < 2; ++i) {
             auto pbWriteRaw = ctx.WaitPDiskRequests<NPDisk::TEvChunkWriteRaw>({disk2.PDiskEdge, disk3.PDiskEdge});
             UNIT_ASSERT(pbWriteRaw->Get()->Data.size() > 0);
-            ctx.SendPDiskResponse(disk, *pbWriteRaw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+            ctx.SendPDiskResponse(*pbWriteRaw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         }
 
         auto writeResult = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffersResult>(
             ctx.Edge, false);
         UNIT_ASSERT(writeResult->Get()->Record.ResultSize() == 2);
-        for (ui32 i = 0; i < writeResult->Get()->Record.ResultSize(); i++) {
-            auto& wr = writeResult->Get()->Record.GetResult(i);
-            UNIT_ASSERT(wr.GetResult().GetStatus() == TReplyStatus::OK);
-
-        }
+        TPersistentBufferRecipients remaining(pbs.begin(), pbs.end());
+        AssertTunnelWriteResults(*writeResult->Get(), TReplyStatus::OK, remaining);
+        UNIT_ASSERT(remaining.empty());
         for (auto disk : {disk1, disk2, disk3}) {
             creds = Connect(ctx, disk.PBServiceId, 40, 1);
             auto readResult = SendToDDiskAndWait<NDDisk::TEvReadPersistentBufferResult>(
@@ -11067,6 +11432,31 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         AssertNoClientReplyBeforeSentinel(ctx, "each sync must reply exactly once");
     }
 
+    Y_UNIT_TEST(SyncReportsMissingPersistentBufferRecordWithoutSourceErrorReason) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(29, 1);
+        const auto creds = Connect(ctx, disk.ServiceId, 209, 1);
+        const auto source = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(NodeId, 90, 1), source);
+        auto sync = std::make_unique<NDDisk::TEvSync>(creds);
+        sync->AddSegmentFromPB(MakeSyncSourceId(90, 1), 42, {7, 0, BlockSize}, 10, 1);
+        SendToDDisk(ctx, disk.ServiceId, sync.release(), 701);
+
+        auto read = ctx.Runtime.WaitForEdgeActorEvent({source});
+        UNIT_ASSERT_VALUES_EQUAL(read->GetTypeRewrite(), NDDisk::TEvReadPersistentBuffer::EventType);
+        ctx.Runtime.Send(new IEventHandle(read->Sender, source,
+            new NDDisk::TEvReadPersistentBufferResult(TReplyStatus::MISSING_RECORD), 0, read->Cookie), NodeId);
+
+        auto result = WaitFromDDisk<NDDisk::TEvSyncResult>(ctx);
+        AssertStatus(result, TReplyStatus::ERROR);
+        const auto& record = result->Get()->Record;
+        UNIT_ASSERT_STRING_CONTAINS(record.GetErrorReason(), "segment 0: MISSING_RECORD");
+        UNIT_ASSERT_VALUES_EQUAL(record.SegmentResultsSize(), 1);
+        const auto& segment = record.GetSegmentResults(0);
+        UNIT_ASSERT(segment.GetStatus() == TReplyStatus::MISSING_RECORD);
+        UNIT_ASSERT_VALUES_EQUAL(segment.GetErrorReason(), "");
+    }
+
     Y_UNIT_TEST(SyncSourceFailureMatrixKeepsLaterSegmentAndMappingCommitGate) {
         enum class EFailure { SourceError, Undelivered, ShortPayload, MissingChecksum, ExcessChecksum, BadChecksum };
         for (bool pb : {false, true}) for (bool waitingForCommit : {false, true})
@@ -11595,13 +11985,17 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             auto readRaw = ctx.WaitPDiskRequest<NPDisk::TEvChunkReadRaw>(disk);
             ctx.SendPDiskResponse(disk, *readRaw, new NPDisk::TEvChunkReadRawResult(TRope(payload)));
 
+            std::set<ui64> remainingCookies{0, 1, 2};
             for (auto _ : xrange(3)) {
                 auto readResult = WaitFromDDisk<NDDisk::TEvReadPersistentBufferResult>(ctx);
                 AssertStatus(readResult, TReplyStatus::OK);
+                const ui64 cookie = readResult->Cookie;
+                UNIT_ASSERT_C(remainingCookies.erase(cookie) == 1, "Unexpected or repeated read cookie: " << cookie);
                 auto actual = readResult->Get()->GetPayload(0).ConvertToString();
-                auto expected = payload.substr(BlockSize * (readResult->Cookie + 1), BlockSize * (readResult->Cookie + 10));
+                auto expected = payload.substr(BlockSize * (cookie + 1), BlockSize * (cookie + 10));
                 UNIT_ASSERT_VALUES_EQUAL(actual, expected);
             }
+            UNIT_ASSERT(remainingCookies.empty());
         }
     }
 
@@ -11872,13 +12266,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT_VALUES_EQUAL(res->Get()->PendingEvents, 8);
     }
 
-    // Helper: create a DDisk instance that simulates a restart where the PB chunks from a
-    // previous instance are passed via StartingPoints. The caller controls the unique ID and
-    // the on-disk format option, allowing migration between checksum and index formats.
-    //
-    // `preExistingChunkIds` – chunk IDs that were owned by the previous PB instance.
-    // `oldUniqueId`         – the UniqueId that was used by the previous instance.
-    // `chunkData`           – maps chunkId -> raw bytes (ChunkSize) to return during restore reads.
+    // Bootstrap a new DDisk with the previous PB instance's chunk IDs and unique ID in StartingPoints.
     TDiskHandle BootstrapDDiskToPendingRestore(TTestContext& ctx, ui32 pdiskId, ui32 slotId,
             const std::vector<ui32>& preExistingChunkIds, ui64 persistentBufferUniqueId,
             NDDisk::TPersistentBufferFormat pbFormat = {256, 4, BlockSize * 128, 8, 5000, 512 * 1024}
@@ -11994,10 +12382,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
     TDiskHandle CreateDDiskWithRestoredChunkData(TTestContext& ctx, ui32 pdiskId, ui32 slotId,
             const std::vector<ui32>& preExistingChunkIds, ui64 persistentBufferUniqueId,
-            const std::unordered_map<ui32, TString>& chunkData,
-            NDDisk::TPersistentBufferFormat pbFormat = {256, 4, BlockSize * 128, 8, 5000, 512 * 1024}) {
+            const std::unordered_map<ui32, TString>& chunkData) {
         const auto disk = BootstrapDDiskToPendingRestore(ctx, pdiskId, slotId,
-            preExistingChunkIds, persistentBufferUniqueId, std::move(pbFormat));
+            preExistingChunkIds, persistentBufferUniqueId);
         // ── Step 3: TEvChunkReadRaw × preExistingChunkIds.size() ─────────────────
         // The PB actor issues a read for each pre-existing chunk to restore its contents.
         // Since the PB chunks already exist (from StartingPoints), no TEvChunkReserve is
@@ -12126,10 +12513,10 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                     ready = pb.PersistentBufferReady;
                     pending = pb.PendingPersistentBufferEvents.size();
                     restoring = pb.PersistentBufferRestoringChunks.size();
-                    for (const auto& [chunk, sectors] : pb.PersistentBufferDataSectorsInfo) {
+                    for (const auto& [chunk, sectors] : pb.PersistentBufferDataSectorChecksums) {
                         Y_UNUSED(chunk);
-                        restored += std::any_of(sectors.begin(), sectors.end(), [](const auto& sector) {
-                            return sector.Checksum != 0 || sector.HeaderUniqueId != 0;
+                        restored += std::any_of(sectors.begin(), sectors.end(), [](ui64 checksum) {
+                            return checksum != 0;
                         });
                     }
                 }));
@@ -12261,7 +12648,126 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         AssertStatus(readResult, TReplyStatus::MISSING_RECORD);
     }
 
-    Y_UNIT_TEST(PersistentBufferRestoresMixedChecksumFormatsAcrossRestarts) {
+    Y_UNIT_TEST(PersistentBufferRestoreRemovalGraceUsesMonotonicTime) {
+        constexpr ui32 PDiskId = 89;
+        constexpr ui32 SlotId = 1;
+        constexpr ui64 TabletId = 89;
+        std::vector<ui32> chunkIds;
+        std::unordered_map<ui32, TString> chunkData;
+        ui64 persistentBufferUniqueId = 0;
+        {
+            TTestContext ctx;
+            const auto disk = ctx.CreateDDisk(PDiskId, SlotId);
+            const auto creds = Connect(ctx, disk.PBServiceId, TabletId, 1);
+            chunkData = std::move(ctx.RegistrationImages.at(disk.PBServiceId));
+            for (ui32 i = 0; i < PersistentBufferInitChunks; ++i) {
+                chunkIds.push_back(disk.FirstChunkId + i);
+            }
+
+            SendToDDisk(ctx, disk.PBServiceId, new NDDisk::TEvUnregisterPersistentBuffer(creds));
+            auto close = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+            const auto record = close->Get()->Data.ConvertToString();
+            const auto* closed = reinterpret_cast<const NDDisk::TPersistentBufferBarriers*>(record.data());
+            UNIT_ASSERT_VALUES_EQUAL(closed->Barriers[0].TabletId, TabletId);
+            UNIT_ASSERT_VALUES_EQUAL(closed->Barriers[0].Generation, Max<ui32>());
+            UNIT_ASSERT_VALUES_EQUAL(closed->Barriers[0].Lsn, Max<ui64>());
+            persistentBufferUniqueId = closed->Header.PersistentBufferUniqueId;
+            auto& chunk = chunkData.try_emplace(close->Get()->ChunkIdx, TTestContext::ChunkSize, '\0').first->second;
+            const auto offset = close->Get()->Offset;
+            UNIT_ASSERT(offset + record.size() <= chunk.size());
+            memcpy(chunk.Detach() + offset, record.data(), record.size());
+            ctx.SendPDiskResponse(disk, *close, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        }
+
+        TTestContext ctx;
+        ctx.Runtime.SetWallClockOffset(TDuration::Seconds(1));
+        const auto disk = CreateDDiskWithRestoredChunkData(ctx, PDiskId, SlotId,
+            chunkIds, persistentBufferUniqueId, chunkData);
+        const auto creds = Connect(ctx, disk.PBServiceId, TabletId, 1, 0, false);
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvRegisterPersistentBufferResult>(ctx, disk.PBServiceId,
+            new NDDisk::TEvRegisterPersistentBuffer(creds, GetRegistrationToken(ctx, disk.PBServiceId, creds))),
+            TReplyStatus::INCORRECT_REQUEST);
+        const auto restoreTime = ctx.Runtime.GetClock();
+        ctx.Runtime.SetWallClockOffset(TDuration::Zero());
+
+        auto removal = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+        const auto grace = TDuration::MilliSeconds(2 * NDDisk::TPersistentBufferFormat{}.RegistrationTimeoutMilliseconds);
+        UNIT_ASSERT_VALUES_EQUAL(ctx.Runtime.GetClock() - restoreTime, grace);
+        const auto record = removal->Get()->Data.ConvertToString();
+        const auto* removed = reinterpret_cast<const NDDisk::TPersistentBufferBarriers*>(record.data());
+        UNIT_ASSERT_VALUES_EQUAL(removed->Barriers[0].TabletId, 0);
+        ctx.SendPDiskResponse(disk, *removal, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+    }
+
+    Y_UNIT_TEST(PersistentBufferRestoreSkipsZeroingEraseMarkerWithoutError) {
+        constexpr ui32 PDiskId = 89;
+        constexpr ui32 SlotId = 1;
+        constexpr ui64 TabletId = 89;
+        constexpr ui64 Lsn = 42;
+        ui64 persistentBufferUniqueId = 0;
+        std::vector<ui32> chunkIds;
+        std::unordered_map<ui32, TString> chunkData;
+        {
+            TTestContext ctx;
+            const auto disk = ctx.CreateDDisk(PDiskId, SlotId);
+            const auto creds = Connect(ctx, disk.PBServiceId, TabletId, 1);
+            chunkData = std::move(ctx.RegistrationImages.at(disk.PBServiceId));
+            for (ui32 i = 0; i < PersistentBufferInitChunks; ++i) {
+                chunkIds.push_back(disk.FirstChunkId + i);
+            }
+            auto saveWrite = [&]() {
+                auto raw = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+                const auto data = raw->Get()->Data.ConvertToString();
+                auto& chunk = chunkData.try_emplace(raw->Get()->ChunkIdx, TTestContext::ChunkSize, '\0').first->second;
+                UNIT_ASSERT(raw->Get()->Offset + data.size() <= chunk.size());
+                memcpy(chunk.Detach() + raw->Get()->Offset, data.data(), data.size());
+                ctx.SendPDiskResponse(disk, *raw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+                return data;
+            };
+
+            auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+                creds, NDDisk::TBlockSelector(1, 0, BlockSize), Lsn, NDDisk::TWriteInstruction(0));
+            write->AddPayloadThenChecksum(TRope(MakeData('Z', BlockSize)));
+            SendToDDisk(ctx, disk.PBServiceId, write.release());
+            const auto record = saveWrite();
+            persistentBufferUniqueId =
+                reinterpret_cast<const NDDisk::TPersistentBufferHeader*>(record.data())->PersistentBufferUniqueId;
+            UNIT_ASSERT(persistentBufferUniqueId);
+            AssertStatus(WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx), TReplyStatus::OK);
+
+            // A single-LSN batch uses a zeroing erase.
+            SendToDDisk(ctx, disk.PBServiceId, new NDDisk::TEvBatchErasePersistentBuffer(creds, {{Lsn, creds.Generation}}));
+            const auto marker = saveWrite();
+            AssertStatus(WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx), TReplyStatus::OK);
+            UNIT_ASSERT_VALUES_EQUAL(marker.size(), BlockSize);
+
+            // A sector that differs from the erase marker only at the last byte is still invalid.
+            auto& chunk = chunkData.try_emplace(chunkIds.back(), TTestContext::ChunkSize, '\0').first->second;
+            UNIT_ASSERT_VALUES_EQUAL(chunk.substr(chunk.size() - BlockSize), TString(BlockSize, '\0'));
+            memcpy(chunk.Detach() + chunk.size() - BlockSize, marker.data(), BlockSize);
+            chunk.Detach()[chunk.size() - 1] = 1;
+        }
+
+        TStringStream log;
+        TTestContext ctx;
+        ctx.Runtime.LogStream = &log;
+        ctx.Runtime.SetLogPriority(NKikimrServices::BS_PERSISTENT_BUFFER, NLog::PRI_ERROR);
+        const auto disk = CreateDDiskWithRestoredChunkData(ctx, PDiskId, SlotId, chunkIds,
+            persistentBufferUniqueId, chunkData);
+        const auto creds = Connect(ctx, disk.PBServiceId, TabletId, 1, 0, false);
+        const auto result = SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(
+            ctx, disk.PBServiceId, new NDDisk::TEvListPersistentBuffer(creds));
+        AssertStatus(result, TReplyStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.RecordsSize(), 0);
+
+        const TStringBuf error = "TDDiskActor::StartRestorePersistentBuffer header checksum failed";
+        const auto pos = log.Str().find(error);
+        UNIT_ASSERT_C(pos != TString::npos, "The invalid sector must log a checksum error: " << log.Str());
+        UNIT_ASSERT_C(log.Str().find(error, pos + error.size()) == TString::npos,
+            "The erase marker must not log another checksum error: " << log.Str());
+    }
+
+    Y_UNIT_TEST(PersistentBufferRestoresPayloadAndEmptyRegistration) {
         TTestContext ctx;
         ctx.Runtime.RegisterService(MakeBlobStorageNodeWardenID(NodeId), ctx.Edge);
         constexpr ui32 PDiskId = 89;
@@ -12270,8 +12776,6 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         ui64 persistentBufferUniqueId = 0;
         const NDDisk::TBlockSelector selector{1, 0, BlockSize};
         const TString firstPayload = MakeData('A', BlockSize);
-        const TString secondPayload = MakeData('B', BlockSize);
-        const TString thirdPayload = MakeData('C', BlockSize);
         std::unordered_map<ui32, TString> chunkData;
         std::vector<ui32> persistentBufferChunks;
 
@@ -12327,7 +12831,6 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             UNIT_ASSERT(!ctx.Runtime.WrapInActorContext(persistentBufferActorId, [](IActor*) {}));
         };
 
-        // Write the legacy checksum-formatted record.
         const TDiskHandle disk1 = ctx.CreateDDisk(PDiskId, SlotId);
         const NDDisk::TQueryCredentials creds1 = Connect(ctx, disk1.PBServiceId, TabletId, 1);
         // This namespace has a durable registration but no records to replay.
@@ -12340,36 +12843,16 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         }
         stopDDisk(disk1);
 
-        // Restart with index format: the old checksum-formatted record must restore.
-        NDDisk::TPersistentBufferFormat indexFormat;
-        indexFormat.EnableChecksums = false;
         const TDiskHandle disk2 = CreateDDiskWithRestoredChunkData(ctx, PDiskId, SlotId,
-            persistentBufferChunks, persistentBufferUniqueId, chunkData, indexFormat);
+            persistentBufferChunks, persistentBufferUniqueId, chunkData);
         const NDDisk::TQueryCredentials creds2 = Connect(ctx, disk2.PBServiceId, TabletId, 1);
         UNIT_ASSERT_VALUES_EQUAL(GetPersistentBufferCounters(ctx, disk2)->GetCounter("RegisteredTablets", false)->Val(), 2);
+        SendToDDisk(ctx, disk2.PBServiceId, new NDDisk::TEvGetPersistentBufferInfo(false, false));
+        auto info = WaitFromDDisk<NDDisk::TEvPersistentBufferInfo>(ctx);
+        UNIT_ASSERT_VALUES_EQUAL(info->Get()->AllocatedChunks, persistentBufferChunks.size());
+        UNIT_ASSERT_VALUES_EQUAL(GetPersistentBufferCounters(ctx, disk2)->GetCounter("AllocatedChunks", false)->Val(),
+            persistentBufferChunks.size());
         readRestored(disk2, creds2, 1, firstPayload);
-        write(disk2, creds2, 2, secondPayload);
-        stopDDisk(disk2);
-
-        // Restart again with index format: both legacy and index records must restore.
-        const TDiskHandle disk3 = CreateDDiskWithRestoredChunkData(ctx, PDiskId, SlotId,
-            persistentBufferChunks, persistentBufferUniqueId, chunkData, indexFormat);
-        const NDDisk::TQueryCredentials creds3 = Connect(ctx, disk3.PBServiceId, TabletId, 1);
-        UNIT_ASSERT_VALUES_EQUAL(GetPersistentBufferCounters(ctx, disk3)->GetCounter("RegisteredTablets", false)->Val(), 2);
-        readRestored(disk3, creds3, 1, firstPayload);
-        readRestored(disk3, creds3, 2, secondPayload);
-        write(disk3, creds3, 3, thirdPayload);
-        stopDDisk(disk3);
-
-        // Restart with checksum format: all records, including both index-formatted
-        // records, must restore using the format encoded in their own headers.
-        const TDiskHandle disk4 = CreateDDiskWithRestoredChunkData(ctx, PDiskId, SlotId,
-            persistentBufferChunks, persistentBufferUniqueId, chunkData);
-        const NDDisk::TQueryCredentials creds4 = Connect(ctx, disk4.PBServiceId, TabletId, 1);
-        UNIT_ASSERT_VALUES_EQUAL(GetPersistentBufferCounters(ctx, disk4)->GetCounter("RegisteredTablets", false)->Val(), 2);
-        readRestored(disk4, creds4, 1, firstPayload);
-        readRestored(disk4, creds4, 2, secondPayload);
-        readRestored(disk4, creds4, 3, thirdPayload);
     }
 
     Y_UNIT_TEST(DeleteTabletChunks_RejectedWhenSyncInFlight) {
@@ -13611,6 +14094,12 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 701);
             AssertNoClientReplyBeforeSentinel(ctx, "session replacement must not produce a second deletion reply");
 
+            // The deletion drops only the connections of its own or an older generation: the generation 2
+            // connection made while it was in flight stays active, so a generation 1 connect is still BLOCKED.
+            AssertStatus(SendToDDiskAndWait<NDDisk::TEvConnectResult>(ctx, disk.ServiceId,
+                new NDDisk::TEvConnect(NDDisk::TQueryCredentials::ToDDisk(229, 1, 0, std::nullopt, 0))),
+                TReplyStatus::BLOCKED);
+
             SendToDDisk(ctx, disk.ServiceId, new NDDisk::TEvDeleteTabletChunks(freshCreds), 702);
             auto retry = WaitFromDDisk<NDDisk::TEvDeleteTabletChunksResult>(ctx);
             AssertStatus(retry, TReplyStatus::OK);
@@ -13649,6 +14138,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             WaitFromDDisk<NDDisk::TEvDeleteTabletChunksResult>(ctx), TReplyStatus::OK);
 
         // A later sync can allocate the vchunk again and receives a fresh extent generation.
+        // The successful deletion dropped the tablet's connection, so reconnect first.
+        creds = Connect(ctx, disk.ServiceId, 229, 1);
         constexpr ui32 SourcePDiskId = 88;
         const TActorId sourceEdge = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
         ctx.Runtime.RegisterService(
@@ -14769,6 +15260,11 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             AssertStatus(eraseResult, TReplyStatus::OK);
         }
 
+        const auto eraseCounters = GetPersistentBufferEraseCounters(disk);
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("Requests", true)->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("ReplyOk", true)->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("RequestsInFlight", false)->Val(), 0);
+
         // Install a filter that injects a failure for the erase of lsn=20.
         bool intercepted = false;
         ctx.Runtime.FilterFunction = [&](ui32 /*nodeId*/, std::unique_ptr<IEventHandle>& ev) -> bool {
@@ -15620,6 +16116,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         constexpr ui32 SectorsPerChunk = TTestContext::ChunkSize / BlockSize;
         UNIT_ASSERT_VALUES_EQUAL(GetPBFreeSectors(ctx, disk),
             freeSectorsBeforeErase + 129 - SectorsPerChunk);
+        UNIT_ASSERT_VALUES_EQUAL(GetPBAllocatedChunks(ctx, disk), PersistentBufferInitChunks);
+        UNIT_ASSERT_VALUES_EQUAL(GetPersistentBufferCounters(ctx, disk)->GetCounter("AllocatedChunks", false)->Val(),
+            PersistentBufferInitChunks);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -16021,6 +16520,390 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             AssertStatus(WaitFromDDisk<NDDisk::TEvDeleteTabletChunksResult>(ctx), TReplyStatus::OK);
             UNIT_ASSERT_VALUES_EQUAL(sampleDataBytes(), 0);
         }
+    }
+
+    namespace {
+
+    // Delivers a TEvConnect to the service as if it arrived over the given interconnect session.
+    void SendConnectOverSession(TTestContext& ctx, const TActorId& serviceId, const TActorId& session,
+            const NDDisk::TQueryCredentials& creds) {
+        auto serialized = IEventHandle(serviceId, session, new NDDisk::TEvConnect(creds)).GetChainBuffer();
+        ctx.Runtime.Send(new IEventHandle(session, NDDisk::TEvConnect::EventType, IEventHandle::TEventFlags(0),
+            serviceId, session, std::move(serialized), 0, TScopeId(), NWilson::TTraceId()), NodeId);
+    }
+
+    // A real session acknowledges a subscription; the actor must tolerate that in its strict state function.
+    void AckSessionSubscription(TTestContext& ctx, const TActorId& serviceId, const TActorId& session) {
+        ctx.Runtime.Send(new IEventHandle(serviceId, session, new TEvInterconnect::TEvNodeConnected(NodeId)), NodeId);
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+    }
+
+    void LoseSession(TTestContext& ctx, const TActorId& serviceId, const TActorId& session) {
+        ctx.Runtime.Send(new IEventHandle(serviceId, session, new TEvInterconnect::TEvNodeDisconnected(NodeId)), NodeId);
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+    }
+
+    // Connects through a fake interconnect session that absorbs everything sent to it, then loses the session.
+    void ConnectAndLoseSession(TTestContext& ctx, const TActorId& serviceId, const NDDisk::TQueryCredentials& creds) {
+        const TActorId session = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        ctx.Runtime.FilterFunction = [session](ui32, std::unique_ptr<IEventHandle>& ev) {
+            return ev->Recipient != session; // the fake session absorbs forwarded replies and subscriptions
+        };
+        SendConnectOverSession(ctx, serviceId, session, creds);
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+        LoseSession(ctx, serviceId, session);
+    }
+
+    // Fake interconnect sessions absorb the subscriptions sent to them, counted per session; their edge actors
+    // capture only awaited events.
+    void AbsorbSessionSubscriptions(TTestContext& ctx, std::map<TActorId, ui32>& subscriptions) {
+        ctx.Runtime.FilterFunction = [&subscriptions](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvents::TEvSubscribe::EventType) {
+                ++subscriptions[ev->Recipient];
+                return false;
+            }
+            return true;
+        };
+    }
+
+    void AssertConnectStatus(TTestContext& ctx, const TActorId& serviceId, const NDDisk::TQueryCredentials& creds,
+            TReplyStatus::E status) {
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvConnectResult>(ctx, serviceId, new NDDisk::TEvConnect(creds)), status);
+    }
+
+    // The credentials of the connection established by a connect reply.
+    NDDisk::TQueryCredentials WithConnectResult(NDDisk::TQueryCredentials creds, IEventHandle& reply) {
+        const auto& record = reply.Get<NDDisk::TEvConnectResult>()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(record.GetStatus()), static_cast<int>(TReplyStatus::OK));
+        creds.DDiskInstanceGuid = record.GetDDiskInstanceGuid();
+        creds.ConnectionToken.emplace(record.GetConnectionToken());
+        return creds;
+    }
+
+    // Connects over a fake interconnect session; the reply is forwarded back through the session.
+    NDDisk::TQueryCredentials ConnectOverSession(TTestContext& ctx, const TActorId& serviceId, const TActorId& session,
+            const NDDisk::TQueryCredentials& creds) {
+        SendConnectOverSession(ctx, serviceId, session, creds);
+        return WithConnectResult(creds, *ctx.Runtime.WaitForEdgeActorEvent({session}));
+    }
+
+    // The connection's token is accepted while it is active and rejected once it is deactivated.
+    void AssertReadStatus(TTestContext& ctx, const TActorId& serviceId, const NDDisk::TQueryCredentials& creds,
+            TReplyStatus::E status) {
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvReadResult>(ctx, serviceId,
+            new NDDisk::TEvRead(creds, {0, 0, BlockSize}, NDDisk::TReadInstruction(true))), status);
+    }
+
+    // The persistent buffer counterpart: an active connection without a registration gets INCORRECT_REQUEST.
+    void AssertListStatus(TTestContext& ctx, const TActorId& serviceId, const NDDisk::TQueryCredentials& creds,
+            TReplyStatus::E status) {
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(ctx, serviceId,
+            new NDDisk::TEvListPersistentBuffer(creds)), status);
+    }
+
+    // Unregisters the persistent buffer of the tablet's direct block group, completing the barrier writes that close
+    // and then remove the registration.
+    void UnregisterPersistentBuffer(TTestContext& ctx, const TDiskHandle& disk, const NDDisk::TQueryCredentials& creds) {
+        SendToDDisk(ctx, disk.PBServiceId, new NDDisk::TEvUnregisterPersistentBuffer(creds));
+        for (ui32 i = 0; i < 2; ++i) {
+            auto barrier = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+            ctx.SendPDiskResponse(disk, *barrier, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        }
+        AssertStatus(WaitFromDDisk<NDDisk::TEvUnregisterPersistentBufferResult>(ctx), TReplyStatus::OK);
+    }
+
+    // Connects through a fake interconnect session, loses the session and checks that the connection is gone
+    // while an older generation stays blocked.
+    void CheckConnectionDeactivatedOnSessionLoss(bool persistentBuffer) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(130, 1);
+        const TActorId& serviceId = persistentBuffer ? disk.PBServiceId : disk.ServiceId;
+        const TActorId session = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        const auto makeCreds = [&](ui32 generation) {
+            return persistentBuffer
+                ? NDDisk::TQueryCredentials::ToPersistentBuffer(77, generation, std::nullopt, 0)
+                : NDDisk::TQueryCredentials::ToDDisk(77, generation, 0, std::nullopt, 0);
+        };
+
+        std::map<TActorId, ui32> subscriptions;
+        AbsorbSessionSubscriptions(ctx, subscriptions);
+
+        const auto connected = ConnectOverSession(ctx, serviceId, session, makeCreds(5));
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+
+        UNIT_ASSERT_VALUES_EQUAL_C(subscriptions[session], 1, "the connection must subscribe to its interconnect session");
+        AckSessionSubscription(ctx, serviceId, session);
+        AssertConnectStatus(ctx, serviceId, makeCreds(4), TReplyStatus::BLOCKED);
+
+        // The connection must be deactivated when its interconnect session is lost: its token is rejected.
+        LoseSession(ctx, serviceId, session);
+        auto disconnect = std::make_unique<NDDisk::TEvDisconnect>();
+        connected.SerializeForRequest(disconnect->Record.MutableCredentials());
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvDisconnectResult>(ctx, serviceId, disconnect.release()),
+            TReplyStatus::SESSION_MISMATCH);
+
+        // The client did not disconnect, so an older generation is still blocked until the tablet reconnects.
+        AssertConnectStatus(ctx, serviceId, makeCreds(4), TReplyStatus::BLOCKED);
+        AssertConnectStatus(ctx, serviceId, makeCreds(5), TReplyStatus::OK);
+        AssertConnectStatus(ctx, serviceId, makeCreds(4), TReplyStatus::BLOCKED);
+    }
+
+    } // anonymous namespace
+
+    Y_UNIT_TEST(DDiskConnectionDeactivatedOnSessionLoss) {
+        CheckConnectionDeactivatedOnSessionLoss(false);
+    }
+
+    Y_UNIT_TEST(PersistentBufferConnectionDeactivatedOnSessionLoss) {
+        CheckConnectionDeactivatedOnSessionLoss(true);
+    }
+
+    Y_UNIT_TEST(SessionLossKeepsOlderDDiskSessionBlocked) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(135, 1);
+
+        ConnectAndLoseSession(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ToDDisk(82, 5, 3, std::nullopt, 0));
+
+        AssertConnectStatus(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ToDDisk(82, 5, 2, std::nullopt, 0),
+            TReplyStatus::BLOCKED);
+        AssertConnectStatus(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ToDDisk(82, 5, 3, std::nullopt, 0),
+            TReplyStatus::OK);
+    }
+
+    Y_UNIT_TEST(SessionLossKeepsOlderGenerationInternalRequestsFenced) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(137, 1);
+
+        ConnectAndLoseSession(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ToDDisk(84, 5, 0, std::nullopt, 0));
+
+        // Forwarding on behalf of an older generation is rejected as it was while the connection was active.
+        AssertReadStatus(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ForInternal(84, 4, std::nullopt, 0),
+            TReplyStatus::SESSION_MISMATCH);
+        AssertReadStatus(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ForInternal(84, 5, std::nullopt, 0),
+            TReplyStatus::OK);
+
+        // So is forwarding meant for another incarnation of the actor.
+        const ui64 instanceGuid = *Connect(ctx, disk.ServiceId, 94, 1).DDiskInstanceGuid;
+        AssertReadStatus(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ForInternal(84, 5, instanceGuid + 1, 0),
+            TReplyStatus::SESSION_MISMATCH);
+        AssertReadStatus(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ForInternal(84, 5, instanceGuid, 0),
+            TReplyStatus::OK);
+    }
+
+    Y_UNIT_TEST(DeleteTabletChunksDropsTabletConnections) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(131, 1);
+        const auto creds = Connect(ctx, disk.ServiceId, 78, 1);
+        const auto secondGroup = Connect(ctx, disk.ServiceId, 78, 1, 1);
+        const auto otherTablet = Connect(ctx, disk.ServiceId, 79, 1);
+
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvDeleteTabletChunksResult>(ctx, disk.ServiceId,
+            new NDDisk::TEvDeleteTabletChunks(creds)), TReplyStatus::OK);
+
+        // The connections of every direct block group of the tablet are dropped.
+        AssertReadStatus(ctx, disk.ServiceId, creds, TReplyStatus::SESSION_MISMATCH);
+        AssertReadStatus(ctx, disk.ServiceId, secondGroup, TReplyStatus::SESSION_MISMATCH);
+        AssertReadStatus(ctx, disk.ServiceId, otherTablet, TReplyStatus::OK);
+    }
+
+    Y_UNIT_TEST(DeleteTabletChunksKeepsNewerSessionLossBlock) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(143, 1);
+
+        // The connection of the second direct block group, of a newer generation, is lost with its session.
+        ConnectAndLoseSession(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ToDDisk(93, 6, 0, std::nullopt, 1));
+
+        // An older generation deletes the tablet's chunks through another group: the newer fence stays.
+        const auto creds = Connect(ctx, disk.ServiceId, 93, 5);
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvDeleteTabletChunksResult>(ctx, disk.ServiceId,
+            new NDDisk::TEvDeleteTabletChunks(creds)), TReplyStatus::OK);
+        AssertConnectStatus(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ToDDisk(93, 5, 0, std::nullopt, 1),
+            TReplyStatus::BLOCKED);
+    }
+
+    Y_UNIT_TEST(DeleteTabletChunksClearsSessionLossBlock) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(136, 1);
+
+        // The connection of the second direct block group is lost with its session.
+        ConnectAndLoseSession(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ToDDisk(83, 5, 0, std::nullopt, 1));
+        AssertConnectStatus(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ToDDisk(83, 4, 0, std::nullopt, 1),
+            TReplyStatus::BLOCKED);
+
+        // The tablet is deleted through another group: nothing is left to protect.
+        const auto creds = Connect(ctx, disk.ServiceId, 83, 5);
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvDeleteTabletChunksResult>(ctx, disk.ServiceId,
+            new NDDisk::TEvDeleteTabletChunks(creds)), TReplyStatus::OK);
+        AssertConnectStatus(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ToDDisk(83, 4, 0, std::nullopt, 1),
+            TReplyStatus::OK);
+    }
+
+    Y_UNIT_TEST(UnregisterPersistentBufferDropsConnection) {
+        TTestContext ctx;
+        NDDisk::TPersistentBufferFormat format;
+        format.RegistrationTimeoutMilliseconds = 100;
+        const auto disk = ctx.CreateDDisk(139, 1, format);
+        const auto creds = Connect(ctx, disk.PBServiceId, 88, 1);
+        const auto secondGroup = Connect(ctx, disk.PBServiceId, 88, 1, 1);
+        const auto otherTablet = Connect(ctx, disk.PBServiceId, 89, 1);
+
+        // The partition cleanup unregisters each direct block group with internal credentials.
+        UnregisterPersistentBuffer(ctx, disk, NDDisk::TQueryCredentials::ForInternal(88, 1, std::nullopt, 0));
+
+        // Only the connection of the unregistered direct block group is dropped.
+        AssertListStatus(ctx, disk.PBServiceId, creds, TReplyStatus::SESSION_MISMATCH);
+        AssertListStatus(ctx, disk.PBServiceId, secondGroup, TReplyStatus::OK);
+        AssertListStatus(ctx, disk.PBServiceId, otherTablet, TReplyStatus::OK);
+    }
+
+    Y_UNIT_TEST(UnregisterWithoutRegistrationDropsPersistentBufferConnection) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(140, 1);
+        const auto creds = Connect(ctx, disk.PBServiceId, 90, 1, 0, false);
+        AssertListStatus(ctx, disk.PBServiceId, creds, TReplyStatus::INCORRECT_REQUEST);
+
+        // Nothing is registered, yet the connection is released all the same.
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvUnregisterPersistentBufferResult>(ctx, disk.PBServiceId,
+            new NDDisk::TEvUnregisterPersistentBuffer(NDDisk::TQueryCredentials::ForInternal(90, 1, std::nullopt, 0))),
+            TReplyStatus::INCORRECT_REQUEST);
+        AssertListStatus(ctx, disk.PBServiceId, creds, TReplyStatus::SESSION_MISMATCH);
+    }
+
+    Y_UNIT_TEST(UnregisterPersistentBufferKeepsNewerGenerationConnection) {
+        TTestContext ctx;
+        NDDisk::TPersistentBufferFormat format;
+        format.RegistrationTimeoutMilliseconds = 100;
+        const auto disk = ctx.CreateDDisk(141, 1, format);
+        const auto creds = Connect(ctx, disk.PBServiceId, 91, 1);
+        SendToDDisk(ctx, disk.PBServiceId, new NDDisk::TEvUnregisterPersistentBuffer(creds));
+        auto close = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+        ctx.SendPDiskResponse(disk, *close, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+
+        // A newer generation connects while the removal waits out the registration timeout.
+        const auto newer = Connect(ctx, disk.PBServiceId, 91, 2, 0, false);
+        auto remove = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+        ctx.SendPDiskResponse(disk, *remove, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        AssertStatus(WaitFromDDisk<NDDisk::TEvUnregisterPersistentBufferResult>(ctx), TReplyStatus::OK);
+
+        // Its connection is kept: it is active, merely unregistered.
+        AssertListStatus(ctx, disk.PBServiceId, newer, TReplyStatus::INCORRECT_REQUEST);
+    }
+
+    Y_UNIT_TEST(UnregisterPersistentBufferClearsSessionLossBlock) {
+        TTestContext ctx;
+        NDDisk::TPersistentBufferFormat format;
+        format.RegistrationTimeoutMilliseconds = 100;
+        const auto disk = ctx.CreateDDisk(142, 1, format);
+
+        // The registered connection of the second direct block group is lost with its session.
+        Connect(ctx, disk.PBServiceId, 92, 5, 1);
+        ConnectAndLoseSession(ctx, disk.PBServiceId,
+            NDDisk::TQueryCredentials::ToPersistentBuffer(92, 5, std::nullopt, 1));
+        AssertConnectStatus(ctx, disk.PBServiceId,
+            NDDisk::TQueryCredentials::ToPersistentBuffer(92, 4, std::nullopt, 1), TReplyStatus::BLOCKED);
+
+        // The tablet unregisters the group's persistent buffer: nothing is left to protect.
+        UnregisterPersistentBuffer(ctx, disk, NDDisk::TQueryCredentials::ForInternal(92, 5, std::nullopt, 1));
+        AssertConnectStatus(ctx, disk.PBServiceId,
+            NDDisk::TQueryCredentials::ToPersistentBuffer(92, 4, std::nullopt, 1), TReplyStatus::OK);
+    }
+
+    Y_UNIT_TEST(ConnectionMovedToAnotherSessionSurvivesOldSessionLoss) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(132, 1);
+        const TActorId oldSession = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        const TActorId newSession = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        const auto creds = NDDisk::TQueryCredentials::ToDDisk(80, 5, 0, std::nullopt, 0);
+        std::map<TActorId, ui32> subscriptions;
+        AbsorbSessionSubscriptions(ctx, subscriptions);
+
+        // The same client reconnects over another session: the connection is rebound to it.
+        ConnectOverSession(ctx, disk.ServiceId, oldSession, creds);
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+        const auto connected = ConnectOverSession(ctx, disk.ServiceId, newSession, creds);
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+
+        // The rebound connection must be subscribed to the session it now lives on.
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions[oldSession], 1);
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions[newSession], 1);
+        AckSessionSubscription(ctx, disk.ServiceId, oldSession);
+        AckSessionSubscription(ctx, disk.ServiceId, newSession);
+
+        // Losing the old session must not deactivate a connection that moved to another one.
+        LoseSession(ctx, disk.ServiceId, oldSession);
+        AssertReadStatus(ctx, disk.ServiceId, connected, TReplyStatus::OK);
+
+        LoseSession(ctx, disk.ServiceId, newSession);
+        AssertReadStatus(ctx, disk.ServiceId, connected, TReplyStatus::SESSION_MISMATCH);
+    }
+
+    Y_UNIT_TEST(SessionLossDeactivatesEveryConnectionOfSession) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(138, 1);
+        const TActorId session = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        const TActorId otherSession = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        std::map<TActorId, ui32> subscriptions;
+        AbsorbSessionSubscriptions(ctx, subscriptions);
+        const auto connect = [&](const TActorId& via, const NDDisk::TQueryCredentials& creds) {
+            return ConnectOverSession(ctx, disk.ServiceId, via, creds);
+        };
+
+        // Two direct block groups of one tablet and another tablet share a session.
+        const auto firstGroup = connect(session, NDDisk::TQueryCredentials::ToDDisk(85, 5, 0, std::nullopt, 0));
+        const auto secondGroup = connect(session, NDDisk::TQueryCredentials::ToDDisk(85, 5, 0, std::nullopt, 1));
+        const auto otherTablet = connect(session, NDDisk::TQueryCredentials::ToDDisk(86, 5, 0, std::nullopt, 0));
+        const auto control = connect(otherSession, NDDisk::TQueryCredentials::ToDDisk(87, 5, 0, std::nullopt, 0));
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+        UNIT_ASSERT_VALUES_EQUAL_C(subscriptions[session], 1, "one subscription per interconnect session");
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions[otherSession], 1);
+
+        // Every connection of the lost session is deactivated; the other session's one is kept.
+        LoseSession(ctx, disk.ServiceId, session);
+        AssertReadStatus(ctx, disk.ServiceId, firstGroup, TReplyStatus::SESSION_MISMATCH);
+        AssertReadStatus(ctx, disk.ServiceId, secondGroup, TReplyStatus::SESSION_MISMATCH);
+        AssertReadStatus(ctx, disk.ServiceId, otherTablet, TReplyStatus::SESSION_MISMATCH);
+        AssertReadStatus(ctx, disk.ServiceId, control, TReplyStatus::OK);
+    }
+
+    Y_UNIT_TEST(ConnectionDeactivatedWhenSessionSubscriptionIsUndelivered) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(133, 1);
+        // The session actor is already gone: nothing is registered under this id.
+        const TActorId deadSession(NodeId, "deadsess");
+        const auto connected = Connect(ctx, disk.ServiceId, 81, 5);
+
+        // The same session moves to the dead interconnect session and keeps its token.
+        SendConnectOverSession(ctx, disk.ServiceId, deadSession, NDDisk::TQueryCredentials::ToDDisk(81, 5, 0, std::nullopt, 0));
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+
+        // The connection must be deactivated when its session cannot be subscribed to.
+        AssertReadStatus(ctx, disk.ServiceId, connected, TReplyStatus::SESSION_MISMATCH);
+    }
+
+    Y_UNIT_TEST(ShutdownUnsubscribesFromClientSessions) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(134, 1);
+        const TActorId session = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        const TActorId ddiskId = ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk.ServiceId);
+        ui32 unsubscriptions = 0;
+        ctx.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            // the fake session absorbs forwarded replies and subscriptions
+            if (ev->GetTypeRewrite() == TEvents::TEvUnsubscribe::EventType && ev->Recipient == session) {
+                UNIT_ASSERT_VALUES_EQUAL(ev->Sender, ddiskId);
+                ++unsubscriptions;
+            }
+            return ev->Recipient != session;
+        };
+
+        SendConnectOverSession(ctx, disk.ServiceId, session,
+            NDDisk::TQueryCredentials::ToDDisk(82, 5, 0, std::nullopt, 0));
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(unsubscriptions, 0);
+
+        ctx.Runtime.RegisterService(MakeBlobStorageNodeWardenID(NodeId), ctx.Edge);
+        SendToDDisk(ctx, disk.ServiceId, new TEvents::TEvPoison());
+        WaitFromDDisk<TEvents::TEvGone>(ctx);
+        UNIT_ASSERT_VALUES_EQUAL_C(unsubscriptions, 1, "a stopping actor must unsubscribe from the client's session");
     }
 
 } // Y_UNIT_TEST_SUITE

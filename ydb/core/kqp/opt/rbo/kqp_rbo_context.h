@@ -7,6 +7,7 @@
 
 #include <library/cpp/json/writer/json_value.h>
 
+#include <functional>
 #include <optional>
 #include <utility>
 #include <util/generic/hash.h>
@@ -67,4 +68,11 @@ public:
     TRBOTraceLog TraceLog;
 };
 
+namespace NTesting {
+
+// Cache service tests inject optimizer outcomes and races in a single-threaded runtime.
+using TRboCacheHook = std::function<void(const TOptimizerInput&, TOptimizerCacheOutput&)>;
+inline thread_local const TRboCacheHook* RboCacheHook = nullptr;
+
+} // namespace NTesting
 } // namespace NKikimr::NKqp

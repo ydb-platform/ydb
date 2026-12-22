@@ -1786,6 +1786,9 @@ void TPDisk::ChunkForget(TChunkForget &evChunkForget) {
             return;
         }
     }
+
+    evChunkForget.DeduplicateChunks();
+
     THolder<NPDisk::TEvChunkForgetResult> result;
 
     bool isOk = true;
@@ -3572,13 +3575,11 @@ void TPDisk::ProcessFastOperationsQueue() {
                 MarkChunksAsReleased(static_cast<TReleaseChunks&>(*req));
                 break;
             case ERequestType::RequestReadMetadata:
-                ProcessReadMetadata(std::move(req));
+            case ERequestType::RequestWriteMetadata:
+                EnqueueMetadataRequest(std::move(req));
                 break;
             case ERequestType::RequestInitialReadMetadataResult:
                 ProcessInitialReadMetadataResult(static_cast<TInitialReadMetadataResult&>(*req));
-                break;
-            case ERequestType::RequestWriteMetadata:
-                ProcessWriteMetadata(std::move(req));
                 break;
             case ERequestType::RequestWriteMetadataResult:
                 ProcessWriteMetadataResult(static_cast<TWriteMetadataResult&>(*req));
@@ -5232,6 +5233,7 @@ bool TPDisk::HandleReadOnlyIfWrite(TRequestBase *request) {
         case ERequestType::RequestStopDevice:
         case ERequestType::RequestReadMetadata:
         case ERequestType::RequestInitialReadMetadataResult:
+        case ERequestType::RequestWriteMetadataResult:
         case ERequestType::RequestUndelivered:
         case ERequestType::RequestNop:
         case ERequestType::RequestConfigureScheduler:
@@ -5289,7 +5291,9 @@ bool TPDisk::HandleReadOnlyIfWrite(TRequestBase *request) {
             return true;
 
         case ERequestType::RequestWriteMetadata:
-        case ERequestType::RequestWriteMetadataResult:
+            request->Abort(PCtx->ActorSystem);
+            return true;
+
         case ERequestType::RequestTryTrimChunk:
         case ERequestType::RequestReleaseChunks:
         case ERequestType::RequestChunkWritePiece:

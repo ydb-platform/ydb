@@ -25,7 +25,7 @@ TActorId TNodeWarden::StartEjectedProxy(ui32 groupId) {
     .prefix##HDD = prefix##HDD,                 \
     .prefix##SSD = prefix##SSD
 
-void TNodeWarden::StartLocalProxy(ui32 groupId) {
+TActorId TNodeWarden::StartLocalProxy(ui32 groupId, bool privateOnly) {
     std::unique_ptr<IActor> proxy;
     TActorSystem *as = TActivationContext::ActorSystem();
 
@@ -96,10 +96,14 @@ void TNodeWarden::StartLocalProxy(ui32 groupId) {
                     // it is the bridge proxy, as the data resides in the piles
                     proxyActorId = as->Register(createPhysicalProxy(TControlWrapper(0, 0, 1'000'000)),
                         TMailboxType::ReadAsFilled, AppData()->SystemPoolId);
+                    if (privateOnly) {
+                        return proxyActorId;
+                    }
                     [[fallthrough]];
                 case NKikimrBlobStorage::TGroupDecommitStatus::DONE:
                     proxy.reset(NBlobDepot::CreateBlobDepotAgent(groupId, info, proxyActorId));
-                    group.AgentProxy = true;
+                    group.AgentTabletId = info->BlobDepotId;
+                    group.AgentHasProxy = !!proxyActorId;
                     break;
 
                 case NKikimrBlobStorage::TGroupDecommitStatus_E_TGroupDecommitStatus_E_INT_MIN_SENTINEL_DO_NOT_USE_:
@@ -117,6 +121,7 @@ void TNodeWarden::StartLocalProxy(ui32 groupId) {
         Y_DEBUG_ABORT_UNLESS(!EjectedGroups.contains(groupId));
     }
 
+    Y_ABORT_UNLESS(!privateOnly);
     // subscribe for group information changes through distconf cache
     Send(SelfId(), new TEvNodeWardenQueryCache(Sprintf("G%08" PRIx32, groupId), true));
 
@@ -137,6 +142,7 @@ void TNodeWarden::StartLocalProxy(ui32 groupId) {
 
     group.ProxyId = id;
     as->RegisterLocalService(MakeBlobStorageProxyID(groupId), id);
+    return id;
 }
 
 void TNodeWarden::StartVirtualGroupAgent(ui32 groupId) {
@@ -149,7 +155,7 @@ void TNodeWarden::StartVirtualGroupAgent(ui32 groupId) {
     auto info = NeedGroupInfo(groupId);
     group.ProxyId = as->Register(NBlobDepot::CreateBlobDepotAgent(groupId, std::move(info), {}),
         TMailboxType::ReadAsFilled, AppData()->SystemPoolId);
-    group.AgentProxy = true;
+    group.AgentTabletId = group.Info ? group.Info->BlobDepotId.value_or(0) : 0;
     as->RegisterLocalService(MakeBlobStorageProxyID(groupId), group.ProxyId);
 }
 

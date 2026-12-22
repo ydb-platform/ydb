@@ -86,14 +86,14 @@ def source_root(tmp_path, monkeypatch):
 def test_cython_coverage_obeys_filters_per_source(source_root, variables, source, expected):
     unit = FakeUnit(source_root, variables)
 
-    assert pybuild.is_cython_coverage_enabled(unit, [(source, 'mod')], py3=True) is expected
+    assert pybuild.is_cython_coverage_enabled(unit, [(source, 'mod')]) is expected
 
 
 def test_cython_coverage_skips_contrib(source_root, monkeypatch):
     unit = FakeUnit(source_root, {'CYTHON_COVERAGE': 'yes'})
     monkeypatch.setattr(unit, 'resolve_arc_path', lambda path: '$S/contrib/python/lib/' + path)
 
-    assert not pybuild.is_cython_coverage_enabled(unit, [('missing.pyx', 'mod')], py3=True)
+    assert not pybuild.is_cython_coverage_enabled(unit, [('missing.pyx', 'mod')])
 
 
 def test_user_cython_directive_overrides_coverage_linetrace(source_root):
@@ -112,20 +112,16 @@ def test_root_relative_includes_are_reported_on_demand(source_root):
     assert [name for name, _ in pybuild.parse_pyx_includes(*args, root_relative=True)] == [OTHER + '/root.pyx']
 
 
-def test_missing_include_is_reported_for_including_file(source_root, tmp_path, monkeypatch):
-    (tmp_path / MODULE / 'broken.pyx').write_text('include "missing.pxi"')
+def test_cython_coverage_follows_root_relative_include(source_root):
+    unit = FakeUnit(source_root, {'CYTHON_COVERAGE': 'yes', 'COVERAGE_TARGET_REGEXP': OTHER})
+
+    assert pybuild.is_cython_coverage_enabled(unit, [('with_root_include.pyx', 'mod')])
+
+
+def test_resource_builtin_include_is_left_to_native_graph(source_root, tmp_path, monkeypatch):
+    (tmp_path / MODULE / 'with_builtin.pyx').write_text('include "libc/math.pxd"')
     errors = []
     monkeypatch.setattr(pybuild.ymake, 'report_configure_error', errors.append, raising=False)
 
-    assert list(pybuild.parse_pyx_includes(MODULE + '/broken.pyx', 'broken.pyx', source_root)) == []
-    assert len(errors) == 1
-    assert errors[0].startswith("'broken.pyx' includes missing file: missing.pxi")
-
-
-def test_resource_cython_coverage_follows_root_relative_include(source_root):
-    unit = FakeUnit(
-        source_root,
-        {'CYTHON_COVERAGE': 'yes', '_USE_RESOURCE_CYTHON': 'yes', 'COVERAGE_TARGET_REGEXP': OTHER},
-    )
-
-    assert pybuild.is_cython_coverage_enabled(unit, [('with_root_include.pyx', 'mod')], py3=True)
+    assert list(pybuild.parse_pyx_includes(MODULE + '/with_builtin.pyx', 'with_builtin.pyx', source_root)) == []
+    assert errors == []

@@ -1515,6 +1515,58 @@ TEST(VectorIndexSettings, HnswDiagnosticOutputIncludesSettings) {
     EXPECT_EQ(unconfigured.ToString().find("vector_settings:"), std::string::npos);
 }
 
+TEST(TTableDescription, LiteralDefaultRoundTrip) {
+    using namespace NYdb::NTable;
+
+    Ydb::Table::DescribeTableResult desc;
+
+    auto* literalColumn = desc.add_columns();
+    literalColumn->set_name("v");
+    literalColumn->mutable_type()->set_type_id(Ydb::Type::UINT64);
+    literalColumn->mutable_from_literal()->mutable_type()->set_type_id(Ydb::Type::UINT64);
+    literalColumn->mutable_from_literal()->mutable_value()->set_uint64_value(7);
+
+    auto* plainColumn = desc.add_columns();
+    plainColumn->set_name("without_default");
+    plainColumn->mutable_type()->set_type_id(Ydb::Type::UINT64);
+
+    TTableDescription table(std::move(desc), TDescribeTableSettings());
+
+    Ydb::Table::CreateTableRequest create;
+    table.SerializeTo(create);
+
+    ASSERT_EQ(create.columns_size(), 2);
+    EXPECT_EQ(create.columns(0).default_value_case(), Ydb::Table::ColumnMeta::kFromLiteral);
+    EXPECT_EQ(create.columns(0).from_literal().type().type_id(), Ydb::Type::UINT64);
+    EXPECT_EQ(create.columns(0).from_literal().value().uint64_value(), 7u);
+    EXPECT_EQ(create.columns(1).default_value_case(), Ydb::Table::ColumnMeta::DEFAULT_VALUE_NOT_SET);
+}
+
+TEST(TTableDescription, LiteralDefaultCreateRequestRoundTrip) {
+    Ydb::Table::CreateTableRequest original;
+
+    auto* literalColumn = original.add_columns();
+    literalColumn->set_name("v");
+    literalColumn->mutable_type()->set_type_id(Ydb::Type::UINT64);
+    literalColumn->mutable_from_literal()->mutable_type()->set_type_id(Ydb::Type::UINT64);
+    literalColumn->mutable_from_literal()->mutable_value()->set_uint64_value(7);
+
+    auto* plainColumn = original.add_columns();
+    plainColumn->set_name("without_default");
+    plainColumn->mutable_type()->set_type_id(Ydb::Type::UINT64);
+
+    auto table = TProtoAccessor::FromProto(original);
+
+    Ydb::Table::CreateTableRequest copy;
+    table.SerializeTo(copy);
+
+    ASSERT_EQ(copy.columns_size(), 2);
+    EXPECT_EQ(copy.columns(0).default_value_case(), Ydb::Table::ColumnMeta::kFromLiteral);
+    EXPECT_EQ(copy.columns(0).from_literal().type().type_id(), Ydb::Type::UINT64);
+    EXPECT_EQ(copy.columns(0).from_literal().value().uint64_value(), 7u);
+    EXPECT_EQ(copy.columns(1).default_value_case(), Ydb::Table::ColumnMeta::DEFAULT_VALUE_NOT_SET);
+}
+
 TEST(TTableDescription, SequenceDescriptionRoundTrip) {
     using namespace NYdb::NTable;
 

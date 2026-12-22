@@ -66,6 +66,12 @@ void FillSetColumnConstraint(
     TSchemeShard* self)
 {
     proto.SetId(ui64(operationInfo.Id));
+    if (operationInfo.IsCancelled) {
+        auto* issue = proto.AddIssues();
+        issue->set_message(operationInfo.CancellationReason);
+        issue->set_issue_code(0);
+        issue->set_severity(NYql::TSeverityIds::S_ERROR);
+    }
     if (operationInfo.GetIssue()) {
         auto* issue = proto.AddIssues();
         issue->set_message(operationInfo.GetIssue());
@@ -103,7 +109,7 @@ void FillSetColumnConstraint(
             issue->set_message(TStringBuilder() << "Validation failed for SET NOT NULL on table `"
                 << tablePath << "`: one or more columns contain NULL values");
         }
-    } else if (operationInfo.IsCancelled) {
+    } else if (operationInfo.IsCancelled && operationInfo.IsFinished()) {
         // Operation was cancelled by an explicit user request.
         proto.SetState(ProtoState::STATE_CANCELLED);
     } else {

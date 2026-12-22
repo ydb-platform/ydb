@@ -16,3 +16,7 @@ RECURSE(
     util
     wilson
 )
+
+RECURSE_FOR_TESTS(
+    queues
+)

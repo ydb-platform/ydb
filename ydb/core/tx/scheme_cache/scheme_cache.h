@@ -131,6 +131,11 @@ struct TDomainInfo : public TAtomicRefCount<TDomainInfo> {
         return DomainKey != ResourcesDomainKey;
     }
 
+    const TPathId& GetComputeDomainKey() const {
+        return ServerlessComputeResourcesMode == NKikimrSubDomains::EServerlessComputeResourcesModeExclusive
+            ? DomainKey : ResourcesDomainKey;
+    }
+
     inline TPathId GetResourcesDomainKey() {
         return ResourcesDomainKey;
     }

@@ -210,6 +210,7 @@ TIntrusivePtr<TTypeAnnotationContext> TWorkerFactory<TBase>::PrepareTypeContext(
 
     if (auto modules = dynamic_cast<TModuleResolver*>(moduleResolver.get())) {
         modules->AttachUserData(typeContext->UserDataStorage);
+        modules->SetQueryLangVer(typeContext->LangVer);
         modules->SetUseCanonicalLibrarySuffix(true);
     }
 
@@ -584,7 +585,9 @@ TIssues TWorkerFactory<TBase>::GetIssues() const {
 template <typename TBase>
 TString TWorkerFactory<TBase>::GetCompiledProgram() {
     if (ExprRoot_) {
-        NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
+        NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), /*initiallyAcquired=*/false);
+        alloc.SetPgExtensionsEnabled(false);
+        auto guard = Guard(alloc);
         NKikimr::NMiniKQL::TTypeEnvironment env(alloc);
 
         auto rootNode = CompileMkql(ExprRoot_, ExprContext_, *FuncRegistry_, env, UserData_);
@@ -595,8 +598,8 @@ TString TWorkerFactory<TBase>::GetCompiledProgram() {
 }
 
 template <typename TBase>
-void TWorkerFactory<TBase>::ReturnWorker(IWorker* worker) {
-    THolder<IWorker> tmp(worker);
+void TWorkerFactory<TBase>::ReturnWorker(TWorker* worker) {
+    THolder<TWorker, TDestroyWorker> tmp(worker);
     if (UseWorkerPool_) {
         WorkerPool_.push_back(std::move(tmp));
     }
@@ -609,7 +612,7 @@ void TWorkerFactory<TBase>::ReturnWorker(IWorker* worker) {
             WorkerPool_.pop_back();                                                 \
             return TWorkerHolder<I##MODE##Worker>((I##MODE##Worker*)res.Release()); \
         }                                                                           \
-        return TWorkerHolder<I##MODE##Worker>(new T##MODE##Worker(                  \
+        auto worker = MakeHolder<T##MODE##Worker>(                                  \
             weak_from_this(),                                                       \
             ExprRoot_,                                                              \
             ExprContext_,                                                           \
@@ -626,7 +629,9 @@ void TWorkerFactory<TBase>::ReturnWorker(IWorker* worker) {
             NativeYtTypeFlags_,                                                     \
             DeterministicTimeProviderSeed_,                                         \
             LangVer_,                                                               \
-            RuntimeSettings_));                                                     \
+            RuntimeSettings_);                                                      \
+        worker->InitializeAbi();                                                    \
+        return TWorkerHolder<I##MODE##Worker>(worker.Release());                    \
     }
 
 DEFINE_WORKER_MAKER(PullStream)

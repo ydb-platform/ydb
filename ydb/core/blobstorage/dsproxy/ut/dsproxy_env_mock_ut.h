@@ -155,7 +155,7 @@ struct TDSProxyEnv {
         Info = new TBlobStorageGroupInfo(Info, TVDiskID(Info->GroupID, generation, 0, 0, 0), VDisks[0]);
     }
 
-    std::unique_ptr<IActor> CreatePutRequestActor(TEvBlobStorage::TEvPut::TPtr &ev) {
+    std::unique_ptr<IActor> CreatePutRequestActor(TEvBlobStorage::TEvPut::TPtr &ev, bool doSendDeathNote = true) {
         TMaybe<TGroupStat::EKind> kind = PutHandleClassToGroupStatKind(ev->Get()->HandleClass);
         return std::unique_ptr<IActor>(CreateBlobStorageGroupPutRequest(
                 TBlobStorageGroupPutParameters{
@@ -171,10 +171,11 @@ struct TDSProxyEnv {
                         .TraceId = std::move(ev->TraceId),
                         .Event = ev->Get(),
                         .LatencyQueueKind = kind,
+                        .DoSendDeathNote = doSendDeathNote,
                     },
                     .TimeStatsEnabled = Mon->TimeStats.IsEnabled(),
                     .Stats = PerDiskStatsPtr,
-                    .EnableRequestMod3x3ForMinLatency = false,
+                    .Mirror3dcPutOptions = {},
                     .AccelerationParams = {
                         // disable slow disk logic to avoid inconsistent accelerations
                         .SlowDiskThreshold = 1'000'000'000,
@@ -203,7 +204,7 @@ struct TDSProxyEnv {
                     .Stats = PerDiskStatsPtr,
                     .HandleClass = handleClass,
                     .Tactic = tactic,
-                    .EnableRequestMod3x3ForMinLatency = false,
+                    .Mirror3dcPutOptions = {},
                 }));
     }
 

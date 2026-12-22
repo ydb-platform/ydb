@@ -1,0 +1,5 @@
+SELECT
+    EvaluateExpr(Unwrap(ListConcat(ListReplicate('a', 128u)))) AS value
+FROM
+    Input
+;

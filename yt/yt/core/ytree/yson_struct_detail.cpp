@@ -217,8 +217,8 @@ void TYsonStructMeta::LoadStruct(
     const auto& pathGetter = options.PathGetter;
     auto unrecognizedStrategy = target->InstanceUnrecognizedStrategy_.template value_or(MetaUnrecognizedStrategy_);
 
-    auto isExternallyConsumed = [&] (const std::string& key) {
-        return options.ExternallyConsumedKey && *options.ExternallyConsumedKey == key;
+    auto isExternallyConsumed = [&] (TStringBuf key) {
+        return options.ExternallyConsumedKey && TStringBuf(*options.ExternallyConsumedKey) == key;
     };
 
     auto createLoadOptions = [&] (TStringBuf key) {
@@ -270,10 +270,6 @@ void TYsonStructMeta::LoadStruct(
     };
 
     auto processUnrecognized = [&] (const std::string& key, NYson::TYsonPullParserCursor* cursor) {
-        if (unrecognizedStrategy == EUnrecognizedStrategy::Drop) {
-            cursor->SkipComplexValue();
-            return;
-        }
         if (ShouldThrow(unrecognizedStrategy)) {
             auto path = (pathGetter ? pathGetter() : TYPath(""));
             THROW_ERROR_EXCEPTION("Unrecognized field %Qv has been encountered", path + "/" + ToYPathLiteral(key))
@@ -290,17 +286,28 @@ void TYsonStructMeta::LoadStruct(
     };
 
     cursor->ParseMap([&] (NYson::TYsonPullParserCursor* cursor) {
-        auto key = ExtractTo<std::string>(cursor);
-        if (isExternallyConsumed(key)) {
+        auto keyView = cursor->GetCurrent().UncheckedAsString();
+        if (isExternallyConsumed(keyView)) {
+            cursor->Next();
             cursor->SkipComplexValue();
             return;
         }
-        auto it = RegisteredParametersIndexes_.find(key);
+        auto it = RegisteredParametersIndexes_.find(keyView);
         if (it == RegisteredParametersIndexes_.end()) {
-            processUnrecognized(key, cursor);
+            if (unrecognizedStrategy == EUnrecognizedStrategy::Drop) {
+                cursor->Next();
+                cursor->SkipComplexValue();
+            } else {
+                auto key = std::string(keyView);
+                cursor->Next();
+                processUnrecognized(key, cursor);
+            }
+
             return;
         }
 
+        const auto& key = it->first;
+        cursor->Next();
         i64 parameterIndex = it->second;
         auto& parameter = SortedParameters_[parameterIndex].second;
         if (parameter->GetAliases().empty()) {

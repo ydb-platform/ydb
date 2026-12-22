@@ -67,7 +67,7 @@ private:
     const NArrow::TContainerWithIndexes<arrow::RecordBatch> Batch;
     const TWritingContext Context;
     const NArrow::TSimpleRow MinKey;
-    const bool ReadsExistingRows;
+    const bool InternalScanRequired;
 
 public:
     const NEvWrite::TWriteData& GetWriteData() const {
@@ -90,17 +90,17 @@ public:
         return MinKey;
     }
 
-    bool GetReadsExistingRows() const {
-        return ReadsExistingRows;
+    bool NeedsInternalScan() const {
+        return InternalScanRequired;
     }
 
     TEvPassWriteGate(NEvWrite::TWriteData&& writeData, NArrow::TContainerWithIndexes<arrow::RecordBatch>&& batch, const TWritingContext& context,
-        NArrow::TSimpleRow&& minKey, const bool readsExistingRows)
+        NArrow::TSimpleRow&& minKey, const bool needsInternalScan)
         : WriteData(std::move(writeData))
         , Batch(std::move(batch))
         , Context(context)
         , MinKey(std::move(minKey))
-        , ReadsExistingRows(readsExistingRows)
+        , InternalScanRequired(needsInternalScan)
     {
     }
 };

@@ -3,6 +3,9 @@ LIBRARY()
 INCLUDE(${ARCADIA_ROOT}/yt/ya_cpp.make.inc)
 
 SRCS(
+    arrow_columnar_batch.cpp
+    arrow_columnar_converter.cpp
+    arrow_conversion.cpp
     arrow_helpers.cpp
     arrow_parser.cpp
     arrow_writer.cpp
@@ -40,6 +43,7 @@ PEERDIR(
     yt/yt/client/formats
     yt/yt/core/yaml
     yt/yt/library/column_converters
+    yt/yt/library/tz_types
 
     contrib/libs/apache/arrow_next
 )

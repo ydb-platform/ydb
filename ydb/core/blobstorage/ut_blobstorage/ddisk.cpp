@@ -101,6 +101,19 @@ Y_UNIT_TEST_SUITE(DDisk) {
             Edge = Env.Runtime->AllocateEdgeActor(Env.Settings.ControllerNodeId, __FILE__, __LINE__);
         }
 
+        std::map<ui32, std::map<ui32, ui32>> CountDDiskSlotsPerPDisk() {
+            std::map<ui32, std::map<ui32, ui32>> slotsPerPDisk;
+            const auto baseConfig = Env.FetchBaseConfig();
+            for (const auto& group : baseConfig.GetGroup()) {
+                if (group.GetDDisk()) {
+                    for (const auto& slot : group.GetVSlotId()) {
+                        ++slotsPerPDisk[slot.GetNodeId()][slot.GetPDiskId()];
+                    }
+                }
+            }
+            return slotsPerPDisk;
+        }
+
         auto AllocateDDiskBlockGroup(ui32 count = 8) {
             auto ev = std::make_unique<TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup>();
             auto& r = ev->Record;
@@ -399,7 +412,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
             UNIT_ASSERT(res->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
         }
 
-        // Reconnect a tablet with a new (higher) generation.
+        // Reconnect a tablet with the given generation, the current one or a higher one.
         // After this call PBCreds[tabletIdx].Generation == newGeneration.
         void BumpGeneration(ui32 tabletIdx, ui32 newGeneration) {
             PBCreds[tabletIdx].Generation = newGeneration;
@@ -798,6 +811,90 @@ Y_UNIT_TEST_SUITE(DDisk) {
         CheckPersistentBufferAllocationMode(NKikimrBlobStorage::BALANCED, 1);
     }
 
+    Y_UNIT_TEST(PersistentBufferAllocationBalancedSpreadsBatchAcrossPDisks) {
+        TDDiskTestContext f(64_KB, 128_MB, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+            true, NKikimrBlobStorage::BALANCED, /*drivesPerNode=*/2, /*numDDiskGroups=*/8);
+
+        const auto slotsPerPDisk = f.CountDDiskSlotsPerPDisk();
+
+        auto ev = std::make_unique<TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup>();
+        auto& r = ev->Record;
+        r.SetTabletId(1);
+        r.SetPersistentBufferDDiskPoolName("ddisk_pool");
+        for (ui64 id : {1, 2}) {
+            auto* op = r.AddDirectBlockGroupOperations();
+            op->SetDirectBlockGroupId(id);
+            // Use the same eligible nodes for both groups without data-slot exclusions.
+            op->MutableDefineDirectBlockGroup()->SetNumPersistentBuffers(5);
+        }
+        f.Env.Runtime->SendToPipe(MakeBSControllerID(), f.Edge, ev.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
+        const auto response = f.Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult>(f.Edge);
+        const auto& rr = response->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(rr.GetStatus(), NKikimrProto::OK, rr.GetErrorReason());
+        UNIT_ASSERT_VALUES_EQUAL(rr.DirectBlockGroupsSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(rr.GetDirectBlockGroups(0).PersistentBufferDDiskIdSize(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(rr.GetDirectBlockGroups(1).PersistentBufferDDiskIdSize(), 5);
+
+        std::map<ui32, ui32> firstPDiskByNode;
+        for (const auto& pb : rr.GetDirectBlockGroups(0).GetPersistentBufferDDiskId()) {
+            firstPDiskByNode.emplace(pb.GetNodeId(), pb.GetPDiskId());
+        }
+        bool checked = false;
+        for (const auto& pb : rr.GetDirectBlockGroups(1).GetPersistentBufferDDiskId()) {
+            const auto first = firstPDiskByNode.find(pb.GetNodeId());
+            const auto& disks = slotsPerPDisk.at(pb.GetNodeId());
+            if (first != firstPDiskByNode.end() && disks.size() == 2 && disks.begin()->second > 1) {
+                UNIT_ASSERT_C(first->second != pb.GetPDiskId(), pb.DebugString());
+                checked = true;
+            }
+        }
+        UNIT_ASSERT_C(checked, "expected an overlapping node with two PDisks and at least two slots on the first PDisk");
+    }
+
+    Y_UNIT_TEST(PersistentBufferAllocationBalancedIgnoresDeletedBatchPlacement) {
+        TDDiskTestContext f(64_KB, 128_MB, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+            true, NKikimrBlobStorage::BALANCED, /*drivesPerNode=*/2, /*numDDiskGroups=*/8);
+
+        // Discover the slot that the allocator will select with no PB references,
+        // then release those references before sending the batch.
+        const auto original = f.DefineDirectBlockGroup(1, 0, 0, 5);
+        UNIT_ASSERT_VALUES_EQUAL(original.PersistentBufferDDiskIdSize(), 5);
+        const auto slotsPerPDisk = f.CountDDiskSlotsPerPDisk();
+        const auto& initialBuffers = original.GetPersistentBufferDDiskId();
+        const auto removed = std::ranges::find_if(initialBuffers, [&](const auto& pb) {
+            const auto& disks = slotsPerPDisk.at(pb.GetNodeId());
+            return disks.size() == 2 && disks.at(pb.GetPDiskId()) > 1;
+        });
+        UNIT_ASSERT_C(removed != initialBuffers.end(), "expected two PDisks and an alternate slot on the selected PDisk");
+        UNIT_ASSERT_VALUES_EQUAL(f.DefineDirectBlockGroup(1, 0, 0, 0).PersistentBufferDDiskIdSize(), 0);
+
+        auto ev = std::make_unique<TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup>();
+        auto& r = ev->Record;
+        r.SetTabletId(1);
+        r.SetPersistentBufferDDiskPoolName("ddisk_pool");
+        auto* firstOp = r.AddDirectBlockGroupOperations();
+        firstOp->SetDirectBlockGroupId(1);
+        firstOp->MutableDefineDirectBlockGroup()->SetNumPersistentBuffers(5);
+        firstOp->AddDeletePersistentBuffers()->MutablePersistentBufferId()->CopyFrom(*removed);
+        auto* secondOp = r.AddDirectBlockGroupOperations();
+        secondOp->SetDirectBlockGroupId(2);
+        secondOp->MutableDefineDirectBlockGroup()->SetNumPersistentBuffers(5);
+        f.Env.Runtime->SendToPipe(MakeBSControllerID(), f.Edge, ev.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
+        const auto response = f.Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult>(f.Edge);
+        const auto& rr = response->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(rr.GetStatus(), NKikimrProto::OK, rr.GetErrorReason());
+        UNIT_ASSERT_VALUES_EQUAL(rr.DirectBlockGroupsSize(), 2);
+        const auto& first = rr.GetDirectBlockGroups(0).GetPersistentBufferDDiskId();
+        const auto& second = rr.GetDirectBlockGroups(1).GetPersistentBufferDDiskId();
+        const auto onReleasedNode = [&](const auto& pb) { return pb.GetNodeId() == removed->GetNodeId(); };
+        UNIT_ASSERT_VALUES_EQUAL(first.size(), 4);
+        UNIT_ASSERT(std::ranges::none_of(first, onReleasedNode));
+        UNIT_ASSERT_VALUES_EQUAL(second.size(), 5);
+        const auto replacement = std::ranges::find_if(second, onReleasedNode);
+        UNIT_ASSERT(replacement != second.end());
+        UNIT_ASSERT_VALUES_EQUAL(replacement->GetPDiskId(), removed->GetPDiskId());
+    }
+
     Y_UNIT_TEST(PersistentBufferAllocationOnePerPDisk) {
         CheckPersistentBufferAllocationMode(NKikimrBlobStorage::ONE_PER_PDISK, 1);
     }
@@ -1188,7 +1285,9 @@ Y_UNIT_TEST_SUITE(DDisk) {
         auto info = f.GetPBInfo(false, true);
         UNIT_ASSERT(!info->Get()->EraseBarriers.contains({f.PBCreds[0].TabletId, 0}));
 
-        // A delayed registration from before retirement must not recreate it.
+        // A delayed registration from before retirement must not recreate it. The retirement released the
+        // connection, so the registration comes over a new one of the same generation.
+        f.BumpGeneration(0, f.PBCreds[0].Generation);
         f.Env.Runtime->Send(new IEventHandle(f.PBServiceId, f.Edge,
             new NDDisk::TEvRegisterPersistentBuffer(f.PBCreds[0], token)), f.Edge.NodeId());
         auto stale = f.Env.WaitForEdgeActorEvent<NDDisk::TEvRegisterPersistentBufferResult>(f.Edge, false);
@@ -2010,6 +2109,43 @@ Y_UNIT_TEST_SUITE(DDisk) {
         }
         UNIT_ASSERT_C(foundReleasedChunk,
             "At least one chunk that held persistent-buffer data must have been released back to PDisk");
+    }
+
+    Y_UNIT_TEST(ReassignDDiskIntoEmptySlotPersists) {
+        TDDiskTestContext f;
+        const auto group = f.DefineDirectBlockGroup(/*directBlockGroupId=*/1, /*numDDisks=*/4,
+            /*numChunksPerDDisk=*/1, /*numPersistentBuffers=*/1);
+        UNIT_ASSERT_VALUES_EQUAL(group.DDiskIdSize(), 4);
+
+        // Keep slot 3 occupied so neither clearing slot 1 nor moving slot 2 trims the list.
+        const auto cleared = f.SendDirectBlockGroupOperation(1, [](auto *op) {
+            auto *cmd = op->AddDefineDirectBlockGroupDisks();
+            cmd->SetDDiskIndex(1);
+            cmd->SetNumChunksPerDDisk(0);
+        });
+        UNIT_ASSERT_VALUES_EQUAL_C(cleared.GetStatus(), NKikimrProto::OK, cleared.GetErrorReason());
+        UNIT_ASSERT_VALUES_EQUAL(cleared.DirectBlockGroupsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(cleared.GetDirectBlockGroups(0).DDiskIdSize(), 4);
+        UNIT_ASSERT(TDDiskId(cleared.GetDirectBlockGroups(0).GetDDiskId(1)) == TDDiskId());
+
+        const auto checkLayout = [&](const auto& rr) {
+            UNIT_ASSERT_VALUES_EQUAL_C(rr.GetStatus(), NKikimrProto::OK, rr.GetErrorReason());
+            UNIT_ASSERT_VALUES_EQUAL(rr.DirectBlockGroupsSize(), 1);
+            const auto& updated = rr.GetDirectBlockGroups(0);
+            UNIT_ASSERT_VALUES_EQUAL(updated.DDiskIdSize(), 4);
+            UNIT_ASSERT(TDDiskId(updated.GetDDiskId(0)) == TDDiskId(group.GetDDiskId(0)));
+            UNIT_ASSERT(TDDiskId(updated.GetDDiskId(1)) == TDDiskId(group.GetDDiskId(2)));
+            UNIT_ASSERT(TDDiskId(updated.GetDDiskId(2)) == TDDiskId());
+            UNIT_ASSERT(TDDiskId(updated.GetDDiskId(3)) == TDDiskId(group.GetDDiskId(3)));
+        };
+        checkLayout(f.SendDirectBlockGroupOperation(1, [](auto *op) {
+            auto *cmd = op->AddReassignDirectBlockGroupDisks();
+            cmd->SetDDiskIndexFrom(2);
+            cmd->SetDDiskIndexTo(1);
+        }));
+
+        f.Env.RebootTablet(f.Env.TabletId);
+        checkLayout(f.SendDirectBlockGroupOperation(1, [](auto*) {}));
     }
 
     // ─────────────────────────────────────────────────────────────────────────

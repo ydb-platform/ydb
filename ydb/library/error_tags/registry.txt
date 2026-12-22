@@ -38,6 +38,7 @@ YDBE-10023 No seed nodes provided
 YDBE-10024 Failed to parse protobuf config file
 YDBE-10025 Config file does not exist
 YDBE-10026 Config file is not readable
+YDBE-10027 Dedicated storage configuration is no longer supported
 
 # 21 — distconf / nodewarden (core/blobstorage/nodewarden)
 YDBE-21001 Local node cannot join cluster: no accepted interconnect sessions to configured remote nodes

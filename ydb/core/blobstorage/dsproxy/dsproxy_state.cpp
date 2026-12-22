@@ -105,7 +105,7 @@ namespace NKikimr {
             InlinePileBridgeProxyId = {};
         }
         ApplyGroupInfo(std::move(msg->Info), std::move(msg->NodeLayoutInfo), std::move(msg->StoragePoolCounters));
-        if (InlinePileBridgeProxyId && !InitQueue.empty()) {
+        if ((InlinePileBridgeProxyId || IsBlobDepotProxy) && !InitQueue.empty()) {
             // requests queued while we had no configuration (node warden had started us before the group info came) are
             // sent to the group's service id again right away rather than when sessions to the inline pile get
             // established, which may never happen while the pile is out; the requests of the bridge proxy stay in the
@@ -148,7 +148,7 @@ namespace NKikimr {
         }
 
         auto prevInfo = std::exchange(Info, std::move(info));
-        IsBlobDepotProxy = IsBlobDepotProxy || (Info && Info->BlobDepotId);
+        IsBlobDepotProxy = IsBlobDepotProxy || (Info && Info->BlobDepotId.value_or(0));
         if (IsBlobDepotProxy && IsDormant) {
             SetDormant(false);
             ScheduleDeadlineCheck();
@@ -246,6 +246,9 @@ namespace NKikimr {
                 NumUnconnectedDisks = Sessions->GetNumUnconnectedDisks();
                 NodeMon->IncNumUnconnected(NumUnconnectedDisks);
             }
+            if (Info->GetPoolMinHugeBlobInBytes()) {
+                Sessions->EnablePerPoolHugeBlobSize();
+            }
             SetStateEstablishingSessions();
         } else { // configuration has been reset, we have to request it via NodeWarden
             UnconfiguredStateReason = prevInfo
@@ -313,8 +316,7 @@ namespace NKikimr {
         Y_ABORT_UNLESS(Sessions);
         auto *msg = ev->Get();
         Y_ABORT_UNLESS(Topology);
-        Sessions->QueueConnectUpdate(Topology->GetOrderNumber(msg->VDiskId), msg->QueueId, msg->IsConnected,
-            msg->ExtraBlockChecksSupport, msg->Checksumming, msg->CostModel, *Topology);
+        Sessions->QueueConnectUpdate(Topology->GetOrderNumber(msg->VDiskId), *msg, *Topology);
         MinHugeBlobInBytes = Sessions->GetMinHugeBlobInBytes();
         if (msg->IsConnected && (CurrentStateFunc() == &TThis::StateEstablishingSessions ||
                 CurrentStateFunc() == &TThis::StateEstablishingSessionsTimeout)) {
@@ -361,6 +363,7 @@ namespace NKikimr {
         }
         if (Sessions) { // may be null if not properly configured yet
             Sessions->Poison();
+            Sessions.Reset();
         }
         if (MonActor) {
             Send(MonActor, new NActors::TEvents::TEvPoison());
@@ -369,6 +372,7 @@ namespace NKikimr {
         // Reply error to all messages in the init queue; the ones of the bridge proxy's clients too, as the bridge proxy
         // stopping us may be gone already
         InlinePileBridgeProxyId = {};
+        IsBlobDepotProxy = false;
         ErrorDescription = "DsProxy got a Poison Pill";
         SetStateEstablishingSessionsTimeout();
         // Batched puts have been counted on receipt and are still waiting for their request actor.

@@ -43,7 +43,7 @@ TIntrusivePtr<TSecurityObject> TryMakeSecurityObject(const TString& owner, const
 }
 
 NPersQueueCommon::ECodec KafkaBatchCodec() {
-    return static_cast<NPersQueueCommon::ECodec>(static_cast<int>(Ydb::Topic::CODEC_KAFKA_BATCH) - 1);
+    return static_cast<NPersQueueCommon::ECodec>(static_cast<int>(Ydb::Topic::CODEC_BATCH_KAFKA) - 1);
 }
 
 bool IsRecordBatchV2OrNewer(const TKafkaBatchHeader& header) {
@@ -632,7 +632,8 @@ std::pair<EKafkaErrors, THolder<TEvPartitionWriter::TEvWriteRequest>> Convert(
 
             TString str;
             bool res = proto.SerializeToString(&str);
-            AFL_ENSURE(res)("reason", "failed to serialize TDataChunk");
+            YDB_LOG_ENSURE(res,
+                {"reason", "failed to serialize TDataChunk"});
 
             auto w = partitionRequest->AddCmdWrite();
             w->SetSourceId(NPQ::NSourceIdEncoding::EncodeSimple(sourceId));

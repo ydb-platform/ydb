@@ -348,13 +348,14 @@ bool DoesIndexSupportTTL(NKikimrSchemeOp::EIndexType indexType) {
             return true;
         case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
             return AppData()->FeatureFlags.GetEnableVectorIndexTtl();
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance:
+        case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
+            return AppData()->FeatureFlags.GetEnableFulltextIndexTtl();
         case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
         case NKikimrSchemeOp::EIndexTypeGlobalJson:
-        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
-        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance:
-        case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
             return false;
         default:
             Y_DEBUG_ABORT_S(InvalidIndexType(indexType));
@@ -579,6 +580,7 @@ TString ToShortDebugString(const NKikimrTxDataShard::TEvFilterKMeansResponse& re
     // keys are not human readable and contain user data
     copy.ClearFirstKeyRows();
     copy.ClearLastKeyRows();
+    copy.ClearCompactBorders();
     return copy.ShortDebugString();
 }
 

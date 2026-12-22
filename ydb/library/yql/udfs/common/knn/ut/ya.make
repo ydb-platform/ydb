@@ -7,6 +7,7 @@ YQL_ABI_VERSION(
 )
 
 SRCS(
+    bit_vector_ut.cpp
     remote_embedder_ut.cpp
 )
 

@@ -97,6 +97,11 @@ public:
         return &LastPortion;
     }
 
+    ui64 BuildNextPortionId(IDbWrapper& db) {
+        db.WriteCounter(LAST_PORTION, ++LastPortion);
+        return LastPortion;
+    }
+
     TInsertWriteId BuildNextInsertWriteId(IDbWrapper& db) {
         db.WriteCounter(LAST_INSERT_WRITE_ID, ++LastInsertWriteId);
         return TInsertWriteId(LastInsertWriteId);
@@ -145,7 +150,6 @@ public:
         GranulesStorage->FetchDataAccessors(request);
     }
 
-    bool TestingLoadColumns(IDbWrapper& db);
     bool LoadCounters(IDbWrapper& db);
 
 public:
@@ -194,9 +198,8 @@ public:
         return GranulesStorage->ReturnToIndexes(portions);
     }
 
-    virtual bool ApplyChangesOnTxCreate(std::shared_ptr<TColumnEngineChanges> indexChanges, const TSnapshot& snapshot) noexcept override;
-    virtual bool ApplyChangesOnExecute(
-        IDbWrapper& db, std::shared_ptr<TColumnEngineChanges> indexChanges, const TSnapshot& snapshot) noexcept override;
+    virtual bool ApplyChangesOnExecute(IDbWrapper& db, std::shared_ptr<TColumnEngineChanges> indexChanges, const TSnapshot& commitSnapshot,
+        const TSnapshot& lastPlannedSnapshot) noexcept override;
 
     void RegisterSchemaVersion(const TSnapshot& snapshot, const ui64 presetId, const TSchemaVersionView& schema) override;
     void RegisterOldSchemaVersion(const TSnapshot& snapshot, const ui64 presetId, const TSchemaVersionView& schema) override;
@@ -274,8 +277,6 @@ public:
     void AddShardingInfo(const TGranuleShardingInfo& shardingInfo) {
         VersionedSchemas.MutableDefaultVersionedIndex().AddShardingInfo(shardingInfo);
     }
-
-    bool TestingLoad(IDbWrapper& db);
 
     template <class TModifier>
     void ModifyPortionOnComplete(const TPortionInfo::TConstPtr& portion, const TModifier& modifier) {

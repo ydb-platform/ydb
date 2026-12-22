@@ -40,15 +40,6 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
     };
     TVector<TBlobQueryItem> BlobsToGet;
 
-    bool CheckRangeQuorum() const {
-        if (Info->Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
-            return Info->GetQuorumChecker().CheckFailModelForGroup(IncompleteScanDisks);
-        }
-        using Q = TMirror3dcWriteQuorumChecker;
-        return Q::CheckFailModelForGroup(*Info, ForceBlockedGeneration ? IncompleteScanDisks : FailedVDisks)
-            && Q::CheckReadFailModelForGroup(*Info, IncompleteScanDisks);
-    }
-
     void SendReply(std::unique_ptr<TEvBlobStorage::TEvRangeResult> reply) {
         Mon->CountRangeResponseTime(TActivationContext::Monotonic() - RequestStartTime);
         SendResponseAndDie(std::move(reply));
@@ -90,27 +81,14 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
         bool isOk = status == NKikimrProto::OK;
         switch (status) {
             case NKikimrProto::ERROR:
-            case NKikimrProto::VDISK_ERROR_STATE: {
-                const TBlobStorageGroupInfo::TGroupVDisks failed(&Info->GetTopology(), vdisk);
-                IncompleteScanDisks |= failed;
-                FailedVDisks |= failed;
-                if (!CheckRangeQuorum()) {
-                    ErrorReason = "Failed disks check fails on non-OK event status";
-                    return ReplyAndDie(NKikimrProto::ERROR);
-                }
+            case NKikimrProto::VDISK_ERROR_STATE:
                 break;
-            }
 
             case NKikimrProto::OK:
                 if (record.ResultSize() == 0 && record.GetIsRangeOverflow()) {
                     isOk = false;
                     DSP_LOG_CRIT_S("DSR09", "Don't know how to interpret an empty range with IsRangeOverflow set." <<
                             " TEvVGetResult# " << ev->Get()->ToString());
-                    IncompleteScanDisks |= TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), vdisk);
-                    if (!CheckRangeQuorum()) {
-                        ErrorReason = "Failed disks check fails on OK event status";
-                        return ReplyAndDie(NKikimrProto::ERROR);
-                    }
                 }
                 break;
 
@@ -118,7 +96,18 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
                 Y_ABORT("unexpected queryStatus# %s", NKikimrProto::EReplyStatus_Name(status).data());
         }
 
-        if (isOk) {
+        if (!isOk) {
+            const TBlobStorageGroupInfo::TGroupVDisks disk(&Info->GetTopology(), vdisk);
+            IncompleteScanDisks |= disk;
+            if (status != NKikimrProto::OK || ForceBlockedGeneration) {
+                FailedVDisks |= disk;
+            }
+            if (!Info->CheckFailureModelForGroup(FailedVDisks, IncompleteScanDisks)) {
+                ErrorReason = status == NKikimrProto::OK ? "Failed disks check fails on OK event status"
+                    : "Failed disks check fails on non-OK event status";
+                return ReplyAndDie(NKikimrProto::ERROR);
+            }
+        } else {
             TLogoBlobID lastBlobId = From;
             for (const NKikimrBlobStorage::TQueryResult& blob : record.GetResult()) {
                 Y_ABORT_UNLESS(blob.HasBlobID());
@@ -382,7 +371,7 @@ public:
         Y_ABORT_UNLESS(TabletId == From.TabletID());
         Y_ABORT_UNLESS(TabletId == To.TabletID());
 
-        if (!CheckRangeQuorum()) {
+        if (!Info->CheckFailureModelForGroup(FailedVDisks)) {
             ErrorReason = "Group state cannot establish range completeness";
             return ReplyAndDie(NKikimrProto::ERROR);
         }

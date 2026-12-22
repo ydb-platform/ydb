@@ -4,6 +4,8 @@ SRCS(
     kqp_explain_prepared.cpp
     kqp_gateway_proxy.cpp
     kqp_host.cpp
+    kqp_native_metadata.cpp
+    kqp_prepare_checksum.cpp
     kqp_runner.cpp
     kqp_transform.cpp
     kqp_translate.cpp
@@ -18,6 +20,9 @@ PEERDIR(
     ydb/core/kqp/common/simple
     ydb/core/kqp/federated_query
     ydb/core/kqp/gateway/utils
+    ydb/core/kqp/host/lazy_provider
+    ydb/core/kqp/host/new_parser
+    ydb/core/kqp/host/new_parser/rbo
     ydb/core/kqp/opt
     ydb/core/kqp/opt/cbo/solver
     ydb/core/kqp/provider
@@ -37,6 +42,7 @@ PEERDIR(
     ydb/library/yql/providers/generic/provider
     ydb/library/yql/providers/pq/provider
     ydb/library/yql/providers/s3/expr_nodes
+    ydb/library/yql/providers/s3/provider
     ydb/library/yql/providers/ydb_external/common
     ydb/library/yql/providers/ydb_external/provider
     ydb/library/yql/providers/yt/provider
@@ -44,10 +50,10 @@ PEERDIR(
     yql/essentials/core/layers/impl
     yql/essentials/core/services
     yql/essentials/minikql/invoke_builtins
+    yql/essentials/providers/common/arrow_resolve
     yql/essentials/providers/common/codec
     yql/essentials/providers/common/udf_resolve
     yql/essentials/providers/config
-    yql/essentials/providers/pg/provider
     yql/essentials/providers/result/provider
     yql/essentials/sql
 )
@@ -55,3 +61,9 @@ PEERDIR(
 YQL_LAST_ABI_VERSION()
 
 END()
+
+RECURSE(
+    new_parser
+)
+
+RECURSE_FOR_TESTS(ut lazy_provider/ut)

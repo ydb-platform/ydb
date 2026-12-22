@@ -20,6 +20,7 @@ SRCS(
     not_null_ut.cpp
     scan_cleanup_ut.cpp
     optimizer_ut.cpp
+    options_ut.cpp
     peephole_ut.cpp
     sys_view_ut.cpp
     tiering_ut.cpp
@@ -57,4 +58,5 @@ RECURSE_FOR_TESTS(
     storage
     reading
     pushdown
+    event_log
 )

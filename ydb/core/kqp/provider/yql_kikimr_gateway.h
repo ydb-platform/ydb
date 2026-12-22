@@ -24,6 +24,7 @@
 #include <ydb/core/kqp/query_data/kqp_query_data.h>
 #include <ydb/core/persqueue/public/schema/schema.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/kqp_tablemetadata.pb.h>
 #include <ydb/core/protos/kqp.pb.h>
 #include <ydb/core/protos/kqp_stats.pb.h>
@@ -545,12 +546,19 @@ void FillLocalBloomFilterSetting(TIndexDescription::TLocalBloomFilterDescription
 void FillLocalBloomNgramFilterSetting(TIndexDescription::TLocalBloomNgramFilterDescription& desc,
     const TString& name, const TString& value, TString& error);
 
-struct TColumnFamily {
+struct TDataPlacementSettings {
     TString Name;
     TMaybe<TString> Data;
     TMaybe<TString> Compression;
     TMaybe<i32> CompressionLevel;
     TMaybe<TString> CacheMode;
+};
+
+struct TColumnFamily : TDataPlacementSettings {};
+
+struct TTier : TDataPlacementSettings {
+    TMaybe<bool> KeyIndexInDescriptor;
+    TMaybe<bool> GroupIndexesInDescriptor;
 };
 
 struct TTtlSettings {
@@ -662,7 +670,10 @@ struct TColumnEncoding {
 using TColumnEncodingsList = TVector<TColumnEncoding>;
 
 struct TDefaultExpressionColumnInfo {
+    static constexpr ui32 CurrentExprTextVersion = 1;
+
     TString ExprText;
+    ui32 ExprTextVersion = CurrentExprTextVersion;
     TVector<TString> Dependencies;
     bool Stored = false;
     bool Writable = false;
@@ -760,6 +771,7 @@ struct TKikimrColumnMetadata {
             const auto& defaultExpression = message->GetDefaultFromExpression();
             DefaultExpression = TDefaultExpressionColumnInfo{};
             DefaultExpression->ExprText = defaultExpression.GetExprText();
+            DefaultExpression->ExprTextVersion = defaultExpression.GetExprTextVersion();
             DefaultExpression->Stored = defaultExpression.GetStored();
             DefaultExpression->Writable = defaultExpression.GetWritable();
             DefaultExpression->Dependencies.assign(defaultExpression.GetDependencies().begin(), defaultExpression.GetDependencies().end());
@@ -811,6 +823,7 @@ struct TKikimrColumnMetadata {
         if (DefaultExpression) {
             auto& defaultExpression = *message->MutableDefaultFromExpression();
             defaultExpression.SetExprText(DefaultExpression->ExprText);
+            defaultExpression.SetExprTextVersion(DefaultExpression->ExprTextVersion);
             defaultExpression.SetStored(DefaultExpression->Stored);
             defaultExpression.SetWritable(DefaultExpression->Writable);
             for (const auto& dep : DefaultExpression->Dependencies) {
@@ -1100,6 +1113,7 @@ struct TKikimrTableMetadata : public TThrRefBase {
     TVector<TMultiColumnStatisticsDescription> MultiColumnStatistics;
 
     TVector<TColumnFamily> ColumnFamilies;
+    TVector<TTier> Tiers;
     TTableSettings TableSettings;
 
     std::variant<std::monostate, TExternalTable, TExternalDataSource> ExternalSource;
@@ -1387,6 +1401,7 @@ struct TCreateTableStoreSettings {
     TVector<TString> ColumnOrder;
     TVector<TIndexDescription> Indexes;
     TVector<TColumnFamily> ColumnFamilies;
+    TVector<TTier> Tiers;
 };
 
 struct TAlterTableStoreSettings {
@@ -1565,6 +1580,7 @@ struct TReplicationSettings : public TReplicationSettingsBase {
     TMaybe<TRowConsistency> RowConsistency;
     TMaybe<TGlobalConsistency> GlobalConsistency;
     TMaybe<bool> InitialScan;
+    TMaybe<TString> ConsumerName;
     TMaybe<TString> Bootstrap;
     TMaybe<NKikimrReplication::TAvailabilityPeriod> AvailabilityPeriod;
 
@@ -1770,6 +1786,7 @@ public:
         TString QueryPlan;
         TIntrusivePtr<NActors::TProtoArenaHolder> ProtobufArenaPtr;
         TMaybe<ui16> SqlVersion;
+        std::optional<TString> PreCboSnapshot;
         google::protobuf::RepeatedPtrField<NKqpProto::TResultSetMeta> ResultSetsMeta;
         bool NeedToSplit = false;
         bool AllowCache = true;

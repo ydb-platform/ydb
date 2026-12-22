@@ -3325,6 +3325,9 @@ namespace {
         if (isUniversal) {
             input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
         } else {
+            if (input->IsCallable("Union") && !EnsureDistinctRowType(input->Pos(), *structType, ctx)) {
+                return IGraphTransformer::TStatus::Error;
+            }
             input->SetTypeAnn(ctx.Expr.MakeType<TListExprType>(structType));
         }
 
@@ -3355,6 +3358,9 @@ namespace {
             input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
             return IGraphTransformer::TStatus::Ok;
         } else {
+            if (input->IsCallable("UnionPositional") && !EnsureDistinctRowType(input->Pos(), *resultStructType, ctx)) {
+                return IGraphTransformer::TStatus::Error;
+            }
             input->SetTypeAnn(ctx.Expr.MakeType<TListExprType>(resultStructType));
             return ctx.Types.SetColumnOrder(*input, resultColumnOrder, ctx.Expr);
         }
@@ -4497,7 +4503,7 @@ namespace {
     }
 
     template<bool LPartitionsByKeys>
-    IGraphTransformer::TStatus PartitionsByKeysWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
+    IGraphTransformer::TStatus PartitionsByKeysWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
         Y_UNUSED(output);
         if (!EnsureArgsCount(*input, 5, ctx.Expr)) {
             return IGraphTransformer::TStatus::Error;
@@ -4609,13 +4615,24 @@ namespace {
         if constexpr (LPartitionsByKeys) {
             input->SetTypeAnn(ctx.Expr.MakeType<TListExprType>(&GetSeqItemType(*lambdaFinalHandler->GetTypeAnn())));
         } else {
-            input->SetTypeAnn(lambdaFinalHandler->GetTypeAnn());
+            if (!ctx.Types.FixedPartitionsByKeysAndLMapBehavior) {
+                input->SetTypeAnn(lambdaFinalHandler->GetTypeAnn());
+                return IGraphTransformer::TStatus::Ok;
+            }
+            const auto inputKind = input->Head().GetTypeAnn()->GetKind();
+            const auto resultType = lambdaFinalHandler->GetTypeAnn();
+            if (inputKind == ETypeAnnotationKind::List && resultType->GetKind() != ETypeAnnotationKind::List) {
+                ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(lambdaFinalHandler->Pos()), TStringBuilder() <<
+                    "PartitionsByKeys handler must return a List for List input, but got: " << *resultType));
+                return IGraphTransformer::TStatus::Error;
+            }
+            input->SetTypeAnn(MakeSequenceType(inputKind, GetSeqItemType(*resultType), ctx.Expr));
         }
         return IGraphTransformer::TStatus::Ok;
     }
 
-    template IGraphTransformer::TStatus PartitionsByKeysWrapper<true>(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx);
-    template IGraphTransformer::TStatus PartitionsByKeysWrapper<false>(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx);
+    template IGraphTransformer::TStatus PartitionsByKeysWrapper<true>(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx);
+    template IGraphTransformer::TStatus PartitionsByKeysWrapper<false>(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx);
 
     IGraphTransformer::TStatus ReverseWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
         if (!EnsureArgsCount(*input, 1, ctx.Expr)) {
@@ -6672,7 +6689,16 @@ namespace {
         }
     }
 
-    IGraphTransformer::TStatus SqlAggregateAllWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
+    bool EnsureDistinctRowType(TPositionHandle pos, const TStructExprType& rowType, TExtContext& ctx) {
+        if (rowType.GetSize() == 0 && ctx.Types.EmptyStructDistinctMode == EEmptyStructDistinctMode::Fail) {
+            ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(pos),
+                "DISTINCT on rows without columns changes behavior in language version 2026.03"));
+            return false;
+        }
+        return true;
+    }
+
+    IGraphTransformer::TStatus SqlAggregateAllWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
         if (!EnsureArgsCount(*input, 1, ctx.Expr)) {
             return IGraphTransformer::TStatus::Error;
         }
@@ -6701,6 +6727,9 @@ namespace {
         }
 
         auto inputStructType = inputItemType->Cast<TStructExprType>();
+        if (!EnsureDistinctRowType(input->Pos(), *inputStructType, ctx)) {
+            return IGraphTransformer::TStatus::Error;
+        }
         for (auto& item : inputStructType->GetItems()) {
             auto columnName = item->GetName();
             auto columnType = item->GetItemType();

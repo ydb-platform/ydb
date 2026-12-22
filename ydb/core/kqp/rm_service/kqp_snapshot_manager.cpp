@@ -63,7 +63,8 @@ private:
         if (MvccSnapshot) {
             YDB_LOG_ENSURE(ev->Get()->Tables.empty());
             auto longTxService = NLongTxService::MakeLongTxServiceID(SelfId().NodeId());
-            Send(longTxService, new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(Database, std::move(ev->Get()->TableIds), std::move(Orbit)),
+            Send(longTxService, new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(
+                Database, std::move(ev->Get()->TableIds), std::move(Orbit), std::move(ev->Get()->SessionId)),
                 0, 0, std::move(ev->TraceId));
 
             Become(&TThis::StateAwaitAcquireResult);

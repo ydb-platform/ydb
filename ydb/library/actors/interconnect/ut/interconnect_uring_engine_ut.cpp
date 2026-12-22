@@ -1,3 +1,5 @@
+#include "v2_session_test_helpers.h"
+
 #include <ydb/library/actors/interconnect/interconnect_uring_engine.h>
 #include <ydb/library/actors/interconnect/interconnect_common.h>
 #include <ydb/library/actors/interconnect/interconnect_direct_session.h>
@@ -204,6 +206,80 @@ namespace {
 }
 
 Y_UNIT_TEST_SUITE(InterconnectUringEngine) {
+#ifndef LWTRACE_DISABLE
+    Y_UNIT_TEST(FinalCompressedMainWriteSubmittedWhileXdcBlocked) {
+        if (!TUringContext::IsAvailable()) {
+            Cerr << "io_uring not available; skipping" << Endl;
+            return;
+        }
+        using namespace NActors::NV2SessionTest;
+        TEngine engine;
+        auto main = MakeSockets();
+        auto xdc = MakeSockets();
+        // Keep the first external write in the kernel until the test releases the peer socket.
+        const TString padding(4096, 'p');
+        ssize_t sent;
+        do {
+            sent = xdc[0]->Send(padding.data(), padding.size());
+        } while (sent > 0 || sent == -EINTR);
+        UNIT_ASSERT(sent == -EAGAIN || sent == -EWOULDBLOCK);
+
+        TLoadTrace trace;
+        const TActorId actor(1, 0, 1, 1);
+        const ui64 conn = engine.Engine->Register(main[0], actor, TScopeId(), [](TDisconnectReason) {}, false,
+            std::make_shared<std::atomic<int64_t>>(0), std::make_shared<std::atomic<uint64_t>>(0),
+            xdc[0], {.Main = true});
+        UNIT_ASSERT(conn);
+        auto send = [&](std::unique_ptr<TEvTest> ev) {
+            engine.Engine->Send(conn, std::make_unique<IEventHandle>(actor, actor, ev.release()));
+        };
+        auto first = std::make_unique<TEvTest>();
+        first->AddPayload(TRope(TString(4096, 'x')));
+        send(std::move(first));
+        WaitFor(TDuration::Seconds(10), [&] {
+            bool mainPending = false;
+            bool sawMainCompletion = false;
+            bool xdcPending = false;
+            bool waiting = false;
+            for (const auto& r : trace.ReadIo()) {
+                waiting = r.Operation == "ring-wait";
+                if (r.Session == conn && (r.Operation == "write-submit" || r.Operation == "write-complete")) {
+                    (r.Xdc ? xdcPending : mainPending) = r.Operation == "write-submit";
+                    sawMainCompletion |= !r.Xdc && !mainPending;
+                }
+            }
+            return waiting && sawMainCompletion && !mainPending && xdcPending;
+        }, "main socket idle with an outstanding XDC write");
+
+        const ui64 start = GetCycleCountFast();
+        auto last = std::make_unique<TEvTest>();
+        last->Record.SetMeta(TString(1024, 'm'));
+        send(std::move(last));
+        WaitFor(TDuration::Seconds(10), [&] {
+            bool compressed = false;
+            bool mainPrepared = false;
+            for (const auto& r : trace.ReadIo()) {
+                if (r.Cycles < start) {
+                    continue;
+                }
+                if (r.Session == conn && r.Operation == "compress-main") {
+                    compressed = true;
+                } else if (compressed && r.Session == conn && r.Operation == "write-submit" && !r.Xdc) {
+                    mainPrepared = true;
+                } else if (mainPrepared && r.Operation == "ring-wait") {
+                    UNIT_FAIL("worker slept before submitting the final compressed main write");
+                } else if (mainPrepared && r.Operation == "ring-submit") {
+                    return true;
+                }
+            }
+            return false;
+        }, "final compressed main write submitted");
+        xdc[1]->Shutdown(SHUT_RDWR);
+        main[1]->Shutdown(SHUT_RDWR);
+        engine.Engine->Unregister(conn);
+    }
+#endif
+
     Y_UNIT_TEST(ExchangeWithoutActorSystem) {
         CheckExchange(false);
     }

@@ -181,6 +181,11 @@ public:
             return result;
         }
 
+        if (!CheckMaxTiers(settings.GetSchemeLimits(), parentPath.DomainInfo()->GetSchemeLimits(), errStr)) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
+            return result;
+        }
+
         if (settings.HasTablesMetricsLevel()
             && !CheckTablesMetricsLevel(settings.GetTablesMetricsLevel(), /* isRootDomain */ false, errStr)
         ) {

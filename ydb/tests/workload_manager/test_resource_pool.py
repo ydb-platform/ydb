@@ -60,7 +60,11 @@ class WorkloadManagerExplicitResourcePool(WorkloadManagerBase):
         with pytest.raises(ydb.issues.NotFound) as exc_info:
             self.execute_query_in_pool(query, pool_id='nonexistent_pool')
         assert exc_info.value.status == ydb.issues.StatusCode.NOT_FOUND
-        assert 'Resource pool nonexistent_pool not found' in str(exc_info.value)
+        expected_message = (
+            'Resource pool "nonexistent_pool" does not exist or you do not have permission to describe it.'
+        )
+        assert exc_info.value.issues
+        assert expected_message in [issue.message for issue in exc_info.value.issues]
 
 
 class TestExplicitResourcePool(WorkloadManagerExplicitResourcePool, FunctionalTestBase):

@@ -9,7 +9,7 @@ PEERDIR(
     yql/essentials/sql/v1/ide/completion/name/cluster/static
     yql/essentials/sql/v1/ide/completion/name/object/simple/static
     yql/essentials/sql/v1/ide/completion/name/service/ranking
-    yql/essentials/sql/v1/ide/completion/name/service/static
+    yql/essentials/sql/v1/ide/completion/name/service/static/impl
     yql/essentials/sql/v1/ide/completion/name/service/cluster
     yql/essentials/sql/v1/ide/completion/name/service/schema
     yql/essentials/sql/v1/ide/completion/name/service/union

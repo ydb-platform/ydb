@@ -137,6 +137,74 @@ void TestDevNullWriteAndRead(bool checksums) {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
+    Y_UNIT_TEST(PersistentBufferCutoffSurvivesRestart) {
+        using namespace NDDisk;
+        constexpr ui64 tabletId = 1201;
+        constexpr ui32 generation = 2;
+        constexpr ui64 lsn = 17;
+        const TBlockSelector selector(7, 3 * MinBlockSize, MinBlockSize);
+        const TString payload = MakeData('P', selector.Size);
+
+        TPersistentBufferFormat format;
+        format.EnableWritesBatching = false;
+        TTestContext ctx({.ForcePDiskFallback = true}, NLog::PRI_ERROR, 1, ChunkSize,
+            false, false, MakeIntrusive<NPDisk::TSectorMap>(64_GB), format);
+        const auto connect = [&] {
+            Connect(ctx, tabletId, generation);
+            ctx.DDiskServiceId = MakeBlobStoragePersistentBufferId(ctx.NodeId, PDiskId, SlotId);
+            auto creds = TQueryCredentials::ToPersistentBuffer(tabletId, generation, std::nullopt, 0);
+            auto result = ctx.SendAndGrab<TEvConnectResult>(new TEvConnect(creds));
+            AssertStatus<TEvConnectResult>(result, TReplyStatus::OK);
+            creds.DDiskInstanceGuid = result->Get()->Record.GetDDiskInstanceGuid();
+            creds.ConnectionToken.emplace(result->Get()->Record.GetConnectionToken());
+            return creds;
+        };
+        auto creds = connect();
+        const auto token = ctx.SendAndGrab<TEvGetPersistentBufferRegistrationTokenResult>(
+            new TEvGetPersistentBufferRegistrationToken(creds));
+        AssertStatus<TEvGetPersistentBufferRegistrationTokenResult>(token, TReplyStatus::OK);
+        AssertStatus<TEvRegisterPersistentBufferResult>(ctx.SendAndGrab<TEvRegisterPersistentBufferResult>(
+            new TEvRegisterPersistentBuffer(creds, token->Get()->Record.GetToken())), TReplyStatus::OK);
+
+        auto write = std::make_unique<TEvWritePersistentBuffer>(creds, selector, lsn, TWriteInstruction(0));
+        write->AddPayloadThenChecksum(MakeAlignedRope(payload));
+        AssertStatus<TEvWritePersistentBufferResult>(
+            ctx.SendAndGrab<TEvWritePersistentBufferResult>(write.release()), TReplyStatus::OK);
+
+        const auto list = [&] {
+            auto result = ctx.SendAndGrab<TEvListPersistentBufferResult>(new TEvListPersistentBuffer(creds));
+            AssertStatus<TEvListPersistentBufferResult>(result, TReplyStatus::OK);
+            return result;
+        };
+        const auto read = [&] {
+            return ctx.SendAndGrab<TEvReadPersistentBufferResult>(
+                new TEvReadPersistentBuffer(creds, selector, lsn, generation, {true}));
+        };
+
+        ctx.RestartDDisk(0);
+        creds = connect();
+        const auto retained = list();
+        UNIT_ASSERT_VALUES_EQUAL(retained->Get()->Record.RecordsSize(), 1);
+        const auto& record = retained->Get()->Record.GetRecords(0);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetGeneration(), generation);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetLsn(), lsn);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetVChunkIndex(), selector.VChunkIndex);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetOffsetInBytes(), selector.OffsetInBytes);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetSize(), selector.Size);
+        const auto data = read();
+        AssertStatus<TEvReadPersistentBufferResult>(data, TReplyStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(data->Get()->GetPayload(0).ConvertToString(), payload);
+
+        AssertStatus<TEvErasePersistentBufferResult>(ctx.SendAndGrab<TEvErasePersistentBufferResult>(
+            new TEvErasePersistentBuffer(creds, lsn)), TReplyStatus::OK);
+        ctx.RestartDDisk(0);
+        creds = connect();
+        const auto erased = list();
+        UNIT_ASSERT_VALUES_EQUAL(erased->Get()->Record.GetBarrierLsn(), lsn);
+        UNIT_ASSERT_VALUES_EQUAL(erased->Get()->Record.RecordsSize(), 0);
+        AssertStatus<TEvReadPersistentBufferResult>(read(), TReplyStatus::MISSING_RECORD);
+    }
+
     Y_UNIT_TEST(SectorMapRejectsMultiplePDisks) {
         auto sectors = MakeIntrusive<NPDisk::TSectorMap>(64_GB);
         UNIT_ASSERT_EXCEPTION_CONTAINS(
@@ -560,6 +628,10 @@ Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
 
     Y_UNIT_TEST(ConnectionTokenAcrossRestart) {
         TestConnectionTokenAcrossRestart();
+    }
+
+    Y_UNIT_TEST(ConnectionTokenCollisionAcrossRestart) {
+        TestConnectionTokenCollisionAcrossRestart();
     }
 
     Y_UNIT_TEST(RestartAfterCutLog_Uring) {

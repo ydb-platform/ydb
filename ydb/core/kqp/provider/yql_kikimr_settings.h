@@ -71,8 +71,10 @@ public:
     NCommon::TConfSetting<bool, Static> EnableNewRBOPhysicalStagePeephole;
     NCommon::TConfSetting<bool, Static> BlockHashJoinSwapLeftJoinSides;
     NCommon::TConfSetting<bool, Static> EnableBlockHashJoinEqualNulls;
+    NCommon::TConfSetting<bool, Static> EnableBlockHashJoinMark;
     NCommon::TConfSetting<bool, Static> UseScalarHashJoin;
     NCommon::TConfSetting<bool, Static> UseScalarHashJoinForMap;
+    NCommon::TConfSetting<bool, Static> EnableHashJoinAny;
     NCommon::TConfSetting<bool, Static> EnableLookupJoinPointPrefixes;
     NCommon::TConfSetting<bool, Static> EnableOrderPreservingLookupJoin;
     NCommon::TConfSetting<bool, Static> OptEnableParallelUnionAllConnectionsForExtend;
@@ -116,6 +118,8 @@ public:
     NCommon::TConfSetting<bool, Static> OptValidateStreamingConstraints;
     NCommon::TConfSetting<bool, Static> OptValidateStreamingCheckpoints;
     NCommon::TConfSetting<bool, Static> OptFallbackToLegacyOptimizer;
+    // Testing: the new RBO continues every plan from its own pre-CBO snapshot.
+    NCommon::TConfSetting<bool, Static> OptRboSnapshotRoundTrip;
 
     // Use CostBasedOptimizationLevel for internal usage. This is a dummy flag that is mapped to the optimization level during parsing.
     NCommon::TConfSetting<TString, Static> CostBasedOptimization;
@@ -135,6 +139,9 @@ public:
 
     NCommon::TConfSetting<ui32, Static> KMeansTreeSearchTopSize;
     NCommon::TConfSetting<ui32, Static> HNSWEfSearch;
+    NCommon::TConfSetting<double, Static> HNSWAdaptiveProbeRatio;
+    NCommon::TConfSetting<ui32, Static> HNSWAdaptiveOneProbeEfSearch;
+    NCommon::TConfSetting<bool, Static> HNSWFuseTopSort;
     NCommon::TConfSetting<ui64, Static> HybridSearchFactor;
     NCommon::TConfSetting<double, Static> HybridSearchK;
     NCommon::TConfSetting<bool, Static> DisableCheckpoints;
@@ -260,6 +267,9 @@ struct TKikimrConfiguration : public NCommon::TDispatcherAndSettings<TKikimrSett
 
     NKikimrConfig::TFeatureFlags FeatureFlags;
 
+    TStringBuf GetColumnExpressionConfigError(bool writable) const;
+    TStringBuf GetGeneratedColumnModeError(bool stored) const;
+
     NYql::EBackportCompatibleFeaturesMode GetYqlBackportMode() const;
     NSQLTranslation::EBindingsMode GetYqlBindingsMode() const;
     NDq::EHashShuffleFuncType GetDqDefaultHashShuffleFuncType() const;
@@ -278,8 +288,10 @@ struct TKikimrConfiguration : public NCommon::TDispatcherAndSettings<TKikimrSett
     bool GetUseBlockHashJoin() const;
     bool GetUseBlockHashJoinForCross() const;
     bool GetEnableBlockHashJoinEqualNulls() const;
+    bool GetEnableBlockHashJoinMark() const;
     bool GetUseScalarHashJoin() const;
     bool GetUseScalarHashJoinForMap() const;
+    bool GetEnableHashJoinAny() const;
     bool GetEnableLookupJoinPointPrefixes() const;
     bool GetEnableNewRBOPhysicalStagePeephole() const;
     bool GetUseKqpTasksGraphV2() const;

@@ -1,6 +1,7 @@
 #include "has_full_scan_matcher.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/core/protos/kqp_physical_types.pb.h>
 
 namespace NKikimr::NWorkloadManager {
 

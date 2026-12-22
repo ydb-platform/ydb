@@ -11,6 +11,7 @@ ELSE()
 ENDIF()
 
 SRCS(
+    cache_accounting_ut.cpp
     flat_cxx_database_ut.cpp
     ut_db_iface.cpp
     ut_db_scheme.cpp
@@ -19,6 +20,9 @@ SRCS(
     flat_executor_database_ut.cpp
     flat_executor_gclogic_ut.cpp
     flat_executor_leases_ut.cpp
+    flat_executor_tiering_adjacent_ut.cpp
+    flat_executor_tiering_concurrency_ut.cpp
+    flat_executor_tiering_versions_ut.cpp
     flat_range_cache_ut.cpp
     flat_row_versions_ut.cpp
     flat_table_part_ut.cpp
@@ -38,11 +42,15 @@ SRCS(
     ut_memtable.cpp
     ut_memtable_memory.cpp
     ut_sausage.cpp
+    ut_sausage_meta_cache.cpp
     ut_stat.cpp
     ut_comp_gen.cpp
     ut_compaction.cpp
     ut_compaction_context.cpp
     ut_compaction_levels.cpp
+    ut_compaction_logic.cpp
+    ut_compaction_router.cpp
+    ut_compaction_tiering.cpp
     ut_compaction_outputs.cpp
     ut_compaction_fulltext.cpp
     ut_compaction_multi.cpp

@@ -2723,6 +2723,7 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
         AlterData->DiskQuotaExceeded = DiskQuotaExceeded;
         AlterData->SmallBlobsQuotaExceeded = SmallBlobsQuotaExceeded;
         AlterData->StorageSpaceExhausted = StorageSpaceExhausted;
+        AlterData->SeparateStorageSpaceErrors = SeparateStorageSpaceErrors;
 
         // Update usage and recheck quotas (which may have changed by an alter)
         AlterData->DiskSpaceUsage = DiskSpaceUsage;
@@ -3121,12 +3122,17 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
         return StorageSpaceExhausted;
     }
 
-    void SetStorageSpaceExhausted(bool value) {
-        StorageSpaceExhausted = value;
+    bool GetSeparateStorageSpaceErrors() const {
+        return SeparateStorageSpaceErrors;
     }
 
-    // Returns true when the value has changed and needs to be persisted and pushed to scheme board.
-    bool ApplyStorageSpaceExhausted(bool value, IQuotaCounters* counters);
+    void SetStorageSpaceState(bool exhausted, bool separateStorageSpaceErrors) {
+        StorageSpaceExhausted = exhausted;
+        SeparateStorageSpaceErrors = exhausted && separateStorageSpaceErrors;
+    }
+
+    // Returns true when the state needs to be persisted and pushed to scheme board.
+    bool ApplyStorageSpaceState(bool exhausted, bool separateStorageSpaceErrors, IQuotaCounters* counters);
 
     const NLoginProto::TSecurityState& GetSecurityState() const {
         return SecurityState;
@@ -3187,6 +3193,7 @@ private:
     bool DiskQuotaExceeded = false;
     bool SmallBlobsQuotaExceeded = false;
     bool StorageSpaceExhausted = false;
+    bool SeparateStorageSpaceErrors = false;
     // Cached (data_size_hard_quota / 10 TiB) factor used to derive the small-blobs quotas
     double SmallBlobsStorageUnits = 0;
 

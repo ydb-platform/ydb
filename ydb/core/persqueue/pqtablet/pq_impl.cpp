@@ -5401,7 +5401,7 @@ IActor* TPersQueue::CreatePartitionActor(const TPartitionId& partitionId,
                           IsServerless,
                           config,
                           Counters,
-                          SubDomainOutOfSpace,
+                          SubDomainStatus,
                           (ui32)channels,
                           GetPartitionQuoter(partitionId),
                           BatchProcessorActor,
@@ -5609,11 +5609,15 @@ void TPersQueue::Handle(TEvPQ::TEvSubDomainStatus::TPtr& ev, const TActorContext
     const bool readBalancerChanged = ReadBalancerActorId != ev->Sender;
     ReadBalancerActorId = ev->Sender;
 
-    const TEvPQ::TEvSubDomainStatus& event = *ev->Get();
-    SubDomainOutOfSpace = event.SubDomainOutOfSpace();
+    const bool spaceStatusKnown = ev->Get()->Record.GetSpaceStatusKnown();
+    if (spaceStatusKnown) {
+        SubDomainStatus.CopyFrom(ev->Get()->Record);
+    }
 
     for (auto& p : Partitions) {
-        ctx.Send(p.second.Actor, new TEvPQ::TEvSubDomainStatus(event.SubDomainOutOfSpace()));
+        if (spaceStatusKnown) {
+            ctx.Send(p.second.Actor, new TEvPQ::TEvSubDomainStatus(SubDomainStatus));
+        }
         if (readBalancerChanged) {
             ctx.Send(p.second.Actor, new TEvPQ::TEvReadBalancerChanged());
         }

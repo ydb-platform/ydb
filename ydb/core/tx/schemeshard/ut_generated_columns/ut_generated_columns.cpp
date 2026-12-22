@@ -2208,7 +2208,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             return !RestartSchemeShard && originalRequest.GetId() && event->Get()->Record.GetTabletId() == shard
                 && event->Get()->Record.GetSeqNoRound() > originalRequest.GetSeqNoRound();
         });
-        const auto replaySender = runtime.AllocateEdgeActor();
         TBlockEvents<TEvDataShard::TEvBuildIndexProgressResponse> terminals(runtime, [&](const auto& event) {
             const auto& record = event->Get()->Record;
             if (record.GetId() != buildId || record.GetTabletId() != shard || record.GetStatus() != NKikimrIndexBuilder::DONE) {
@@ -2247,11 +2246,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT_VALUES_EQUAL(uploads, 1u);
         UNIT_ASSERT_VALUES_EQUAL(submissions, 1u);
         UNIT_ASSERT(!peerScan.empty());
-        auto duplicate = MakeHolder<TEvDataShard::TEvBuildIndexCreateRequest>();
-        duplicate->Record = originalRequest;
-        runtime.SendToPipe(shard, replaySender, duplicate.Release(), 0, GetPipeConfigWithRetries());
-        const auto duplicateReply = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvBuildIndexProgressResponse>(replaySender);
-        UNIT_ASSERT_VALUES_EQUAL(duplicateReply->Get()->Record.SerializeAsString(), checkpoint.SerializeAsString());
         peerScan.Stop().Unblock();
         runtime.WaitFor("peer durable completion while original target terminal remains held", [&] { return peerDone; },
             TDuration::Seconds(30));

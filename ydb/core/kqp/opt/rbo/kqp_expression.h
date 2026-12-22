@@ -7,6 +7,7 @@
 #include <optional>
 
 #include <ydb/core/kqp/common/kqp_yql.h>
+#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_constant_expr.h>
 
 
 namespace NKikimr {
@@ -14,6 +15,7 @@ namespace NKqp {
 
 using namespace NYql;
 
+TUdfFoldingCheck MakeRboUdfFoldingCheck(TUdfDeterminism& udfs);
 bool IsRboConstantExpr(const TExprNode::TPtr& expression, bool foldUdfs, TUdfDeterminism& udfs);
 bool IsRepeatableNode(const TExprNode& node, TUdfDeterminism& udfs);
 bool IsRepeatable(const TExprNode::TPtr& expression, TUdfDeterminism& udfs);

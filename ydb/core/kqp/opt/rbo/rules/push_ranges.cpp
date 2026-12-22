@@ -839,7 +839,8 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
     const bool costBasedSelection = IsCostBasedIndexSelectionEnabled(kqpCtx);
     std::shared_ptr<TTreeNode> normalizedPredicate;
     if (costBasedSelection) {
-        normalizedPredicate = TPredicateTreeBuilder::Normalize(TPredicateTreeBuilder(nullptr).Build(lambda.Body()));
+        TPredicateTreeBuilder builder(MakeRboUdfFoldingCheck(rboCtx.UdfDeterminism), nullptr);
+        normalizedPredicate = TPredicateTreeBuilder::Normalize(builder.Build(lambda.Body()));
         YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Normalized predicate of a read of " << tablePath << ":\n"
                                         << (normalizedPredicate ? normalizedPredicate->ToString() : TString("<none>"));
     }

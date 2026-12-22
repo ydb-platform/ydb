@@ -1430,7 +1430,7 @@ bool IsConstantExpr(const TExprNode::TPtr& input, bool foldUdfs, const TUdfFoldi
     return false;
 }
 
-bool IsConstantExprWithParams(const TExprNode::TPtr& input) {
+bool IsConstantExprWithParams(const TExprNode::TPtr& input, const TUdfFoldingCheck& canFoldUdfs) {
     if (input->IsCallable("Parameter")) {
         return true;
     }
@@ -1448,12 +1448,12 @@ bool IsConstantExprWithParams(const TExprNode::TPtr& input) {
     } else if (input->IsCallable(ConstantFoldingWhiteList)) {
         for (size_t i = 0; i < input->ChildrenSize(); i++) {
             auto callableInput = input->Child(i);
-            if (callableInput->GetTypeAnn()->GetKind() != NYql::ETypeAnnotationKind::Type && !IsConstantExprWithParams(callableInput)) {
+            if (callableInput->GetTypeAnn()->GetKind() != NYql::ETypeAnnotationKind::Type && !IsConstantExprWithParams(callableInput, canFoldUdfs)) {
                 return false;
             }
         }
         return true;
-    } else if (TCoApply::Match(input.Get()) && IsConstantUdf(input, {})) {
+    } else if (TCoApply::Match(input.Get()) && IsConstantUdf(input, canFoldUdfs)) {
         return true;
     }
     return false;

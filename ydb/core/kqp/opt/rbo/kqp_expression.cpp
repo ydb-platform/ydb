@@ -331,11 +331,15 @@ bool CanFoldUdfs(const TExprNode& node, TUdfDeterminism& udfs, TNodeSet& visited
 
 } // namespace
 
-bool IsRboConstantExpr(const TExprNode::TPtr& expression, bool foldUdfs, TUdfDeterminism& udfs) {
-    return IsConstantExpr(expression, foldUdfs, [&udfs](const TExprNode::TPtr& body) {
+TUdfFoldingCheck MakeRboUdfFoldingCheck(TUdfDeterminism& udfs) {
+    return [&udfs](const TExprNode::TPtr& body) {
         TNodeSet visited;
         return CanFoldUdfs(*body, udfs, visited);
-    });
+    };
+}
+
+bool IsRboConstantExpr(const TExprNode::TPtr& expression, bool foldUdfs, TUdfDeterminism& udfs) {
+    return IsConstantExpr(expression, foldUdfs, MakeRboUdfFoldingCheck(udfs));
 }
 
 bool TExpression::MaybeConstantCondition(TUdfDeterminism& udfs) const {

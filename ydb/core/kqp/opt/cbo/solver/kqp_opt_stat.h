@@ -1,13 +1,12 @@
 #pragma once
 
+#include "kqp_opt_constant_expr.h"
 #include "kqp_opt_predicate_selectivity.h"
 
 #include <ydb/library/yql/dq/opt/dq_opt.h>
 
 #include <ydb/core/kqp/opt/cbo/cbo_optimizer_new.h>
 #include <ydb/core/kqp/opt/cbo/kqp_statistics.h>
-
-#include <functional>
 
 namespace NKikimr::NKqp {
 
@@ -67,9 +66,5 @@ bool NeedCalc(TExprBase node);
 // (TCoDataCtor, TCoNothing, or TCoJust wrapping a literal) and
 // does not need further evaluation via EvaluateExpr.
 bool IsLiteralDataExpr(TExprBase node);
-using TUdfFoldingCheck = std::function<bool(const TExprNode::TPtr&)>;
-bool IsConstantExpr(const TExprNode::TPtr& input, bool foldUdfs = true);
-bool IsConstantExpr(const TExprNode::TPtr& input, bool foldUdfs, const TUdfFoldingCheck& canFoldUdfs);
-bool IsConstantExprWithParams(const TExprNode::TPtr& input);
 
 } // namespace NKikimr::NKqp

@@ -1,5 +1,6 @@
 #include "kqp_rbo_copy_helpers.h"
 
+#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_predicate_normalize.h>
 #include <ydb/core/kqp/opt/rbo/copy_logical_subtree.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -52,6 +53,11 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
         UNIT_ASSERT(IsRboConstantExpr(literal, true, f.RboCtx.UdfDeterminism));
         UNIT_ASSERT(!IsRboConstantExpr(call, true, f.RboCtx.UdfDeterminism));
         UNIT_ASSERT(!IsRboConstantExpr(sum, true, f.RboCtx.UdfDeterminism));
+
+        TPredicateTreeBuilder estimates(MakeRboUdfFoldingCheck(f.RboCtx.UdfDeterminism), nullptr);
+        UNIT_ASSERT(estimates.IsConstant(TExprBase(literal)));
+        UNIT_ASSERT(!estimates.IsConstant(TExprBase(call)));
+        UNIT_ASSERT(!estimates.IsConstantWithParams(TExprBase(sum)));
     }
 
     Y_UNIT_TEST(DuplicationChecksAggregateNamesWithoutTypes) {

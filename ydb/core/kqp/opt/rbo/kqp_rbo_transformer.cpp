@@ -559,10 +559,10 @@ NThreading::TFuture<void> TKqpNewRBOTransformer::DoGetAsyncFuture(const TExprNod
     return ColumnStatisticsReadiness;
 }
 
-void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(IOperator* op, const TColumnLineage& lineage) {
+void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(IOperator* op, const TColumnLineage& lineage, NYql::TUdfDeterminism& udfs) {
     if (MatchOperator<TOpFilter>(op)) {
         const auto& filter = CastOperator<TOpFilter>(*op);
-        CollectTablesAndColumnsNames(filter.GetFilterExpression(), *filter.GetInput(), lineage);
+        CollectTablesAndColumnsNames(filter.GetFilterExpression(), *filter.GetInput(), lineage, udfs);
     } else if (MatchOperator<TOpJoin>(op)) {
         // Fetching statistics for join cardinality correction.
         CollectJoinKeysColumns(CastOperator<TOpJoin>(op), lineage);
@@ -570,19 +570,19 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(IOperator* op, const TC
         // Fetching statistics for filters already pushed down into the read.
         const auto read = CastOperator<TOpRead>(op);
         if (read->OriginalPredicate.has_value()) {
-            CollectTablesAndColumnsNames(read->OriginalPredicate.value(), *read, lineage);
+            CollectTablesAndColumnsNames(read->OriginalPredicate.value(), *read, lineage, udfs);
         }
     }
 }
 
-void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(const TExpression& expr, const IOperator& input, const TColumnLineage& lineage) {
+void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(const TExpression& expr, const IOperator& input, const TColumnLineage& lineage, NYql::TUdfDeterminism& udfs) {
     auto lambda = TCoLambda(expr.GetLambda());
 
     // Request only the statistic each filter predicate actually consumes during selectivity estimation:
     // equality predicates probe the count-min sketch, then the equi-width histogram (numeric/date types only),
     // then the distinct count (ANALYZE skips the sketch on near-unique columns); parameter equalities have no value
     // to probe with and use only the distinct count; range/inequality predicates use the equi-width histogram.
-    TPredicateSelectivityComputer computer(nullptr, /*collectColumnsStatUsedMembers=*/true,
+    TPredicateSelectivityComputer computer(MakeRboUdfFoldingCheck(udfs), nullptr, /*collectColumnsStatUsedMembers=*/true,
         /*collectMemberEqualities=*/true);
     computer.Compute(lambda.Body());
 
@@ -749,7 +749,7 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(TExprContext& ctx) {
     for (auto & root : Roots) {
         root->ComputePlanMetadata(rboCtx);
         for (const auto& it : *root) {
-            CollectTablesAndColumnsNames(it.Current, root->PlanProps.ColumnLineage);
+            CollectTablesAndColumnsNames(it.Current, root->PlanProps.ColumnLineage, rboCtx.UdfDeterminism);
         }
     }
 }

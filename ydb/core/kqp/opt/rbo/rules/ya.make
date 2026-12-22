@@ -87,6 +87,7 @@ JOIN_SRCS(
     decorrelation/pull_up_correlated_predicate.cpp
     disable_blocks_on_columns_limit.cpp
     eliminate_duplicate_aggregations.cpp
+    eliminate_duplicate_sort_keys.cpp
     eliminate_left_join.cpp
     fuse_filters.cpp
 )

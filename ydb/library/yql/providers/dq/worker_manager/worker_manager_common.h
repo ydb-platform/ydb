@@ -16,7 +16,7 @@ public:
     { }
 
     void OnRoutesRequest(TEvRoutesRequest::TPtr& ev, const NActors::TActorContext& ctx) {
-        auto localRequest = THolder<NActors::TEvInterconnect::TEvListNodes>(NActors::NewEvent<NActors::TEvInterconnect::TEvListNodes>());
+        auto localRequest = THolder(NActors::NewEvent<NActors::TEvInterconnect::TEvListNodes>());
 
         auto replyTo = ev->Sender;
         auto* actorSystem = ctx.ActorSystem();

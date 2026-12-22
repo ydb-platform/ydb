@@ -3,11 +3,14 @@
 #include "tabletid.h"
 
 #include <ydb/core/protos/config.pb.h>
+#include <ydb/library/actors/core/mon.h>
 #include <ydb/library/actors/interconnect/interconnect.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
 #include <ydb/library/services/services.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/generic/maybe.h>
+#include <util/stream/str.h>
 
 namespace NKikimr {
 namespace {
@@ -1283,6 +1286,52 @@ Y_UNIT_TEST_SUITE(TStateStorageProxyDelete) {
 
     Y_UNIT_TEST(DeleteFailsOnDifferentGuidAfterQuorum) {
         CheckDeleteConfigMismatch(false);
+    }
+}
+
+Y_UNIT_TEST_SUITE(TStateStorageMonitoring) {
+    Y_UNIT_TEST(InvalidCookiesLeaveReplicaPending) {
+        constexpr ui64 TabletId = 100;
+        for (bool sendValidReply : {false, true}) {
+            TTestActorRuntimeBase runtime{1};
+            InitializeStateStorageRuntime(runtime);
+            runtime.SetScheduledEventFilter([](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>&,
+                                               TDuration, TInstant&) { return false; });
+            const auto client = runtime.AllocateEdgeActor();
+            const auto replica = runtime.AllocateEdgeActor();
+            auto info = MakeIntrusive<TStateStorageInfo>();
+            auto& group = info->RingGroups.emplace_back();
+            group.State = ERingGroupState::PRIMARY;
+            group.NToSelect = 1;
+            group.Rings.resize(1);
+            group.Rings[0].Replicas.push_back(replica);
+            const auto proxy = runtime.Register(CreateStateStorageProxy(info, nullptr, nullptr));
+            runtime.RegisterService(MakeStateStorageProxyID(), proxy);
+            runtime.Register(CreateStateStorageMonitoringActor(TabletId, client, {}));
+
+            auto lookup = runtime.GrabEdgeEvent<TEvStateStorage::TEvReplicaLookup>(replica);
+            UNIT_ASSERT(lookup);
+            UNIT_ASSERT_VALUES_EQUAL(lookup->Get()->Record.GetCookie(), 0);
+            auto reply = [&](TMaybe<ui64> cookie) {
+                auto msg = MakeHolder<TEvStateStorage::TEvReplicaInfo>(TabletId, NKikimrProto::OK, 0, 0);
+                if (cookie.Defined()) {
+                    msg->Record.SetCookie(*cookie);
+                }
+                runtime.Send(new IEventHandle(lookup->Sender, replica, msg.Release()));
+            };
+            reply(ui64{1});
+            reply(Max<ui64>());
+            reply(Nothing());
+            if (sendValidReply) {
+                reply(lookup->Get()->Record.GetCookie());
+            }
+
+            auto response = runtime.GrabEdgeEvent<NActors::NMon::IEvHttpInfoRes>(client, TDuration::Seconds(11));
+            UNIT_ASSERT(response);
+            TStringStream html;
+            response->Get()->Output(html);
+            UNIT_ASSERT_STRING_CONTAINS(html.Str(), sendValidReply ? "Response: complete" : "Response: timeout");
+        }
     }
 }
 

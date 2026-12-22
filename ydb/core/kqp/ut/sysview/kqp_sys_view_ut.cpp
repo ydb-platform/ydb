@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <util/system/getpid.h>
+#include <ydb/core/sys_view/common/registry.h>
 #include <ydb/core/sys_view/service/query_history.h>
 #include <ydb/core/sys_view/scan_factory/scan_factory.h>
 #include <ydb/public/sdk/cpp/src/client/impl/internal/grpc_connections/grpc_connections.h>
@@ -1056,6 +1057,40 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
             }
         }
         UNIT_ASSERT_VALUES_EQUAL(accessCounts, TVector<ui64>{3});
+    }
+
+    Y_UNIT_TEST(CompileCacheUnknownColumnReturnsNull) {
+        TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto& appData = runtime.GetAppData();
+        appData.FeatureFlags.SetEnableCompileCacheView(false);
+        const auto rows = runtime.AddObserver<TEvKqp::TEvListQueryCacheQueriesResponse>([](auto& ev) {
+            ev->Get()->Record.ClearCacheCacheQueries();
+            auto* entry = ev->Get()->Record.AddCacheCacheQueries();
+            entry->SetDatabase("/Root");
+            entry->SetQuery("probe");
+        });
+
+        // A newer planner sends an unknown tag before a column this scan already understands.
+        const NScheme::TTypeInfo utf8(NScheme::NTypeIds::Utf8);
+        TVector<NMiniKQL::TKqpComputeColumn> columns = {
+            {1000, utf8, {}},
+            {NSysView::Schema::CompileCacheQueries::Query::ColumnId, utf8, {}},
+        };
+        const auto owner = runtime.AllocateEdgeActor();
+        const TTableId table(appData.DomainsInfo->GetDomain()->SchemeRoot, 1, "compile_cache_queries");
+        auto scan = appData.SystemViewScanFactory->Create(owner, 0, "/Root", {}, table,
+            "/Root/.sys/compile_cache_queries", TTableRange({}, true, {}, false), columns, nullptr, false);
+        UNIT_ASSERT(scan);
+        const auto scanner = runtime.Register(scan.Release());
+        runtime.SendAsync(new IEventHandle(scanner, owner, new TEvKqpCompute::TEvScanDataAck(1024)));
+        auto data = runtime.GrabEdgeEvent<TEvKqpCompute::TEvScanData>(owner, TDuration::Seconds(10));
+        UNIT_ASSERT(data);
+        UNIT_ASSERT_VALUES_EQUAL(data->Get()->Rows.size(), 1);
+        const auto& row = data->Get()->Rows.front();
+        UNIT_ASSERT_VALUES_EQUAL(row.size(), 2);
+        UNIT_ASSERT(row[0].IsNull());
+        UNIT_ASSERT_VALUES_EQUAL(row[1].AsBuf(), "probe");
     }
 
     // Kind reaches the scan for both cache versions. Without the new RBO every entry is a plan.

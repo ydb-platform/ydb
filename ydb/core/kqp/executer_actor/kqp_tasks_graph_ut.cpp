@@ -1117,6 +1117,20 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
         UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStage.at(stageId), inputTasks);
     }
 
+    Y_UNIT_TEST_F(SysViewScansStayOnExecuter, TKqpTasksGraphBuildFixture<>) {
+        // The fixture uses node 0 for the executer. Only node 1 has free compute slots.
+        TBuildConfig config;
+        config.IsScan = true;
+        config.NodeTotalMemoryBytes = 8_GB;
+        config.NodeComputeActors = 8;
+        config.ExtraNodeCount = 1;
+
+        const auto all = BuildTasks("SELECT * FROM `/Root/.sys/compile_cache_queries`;", config);
+        UNIT_ASSERT_VALUES_EQUAL(all.OnNode(0), 1);
+        const auto sessions = BuildTasks("SELECT SessionId FROM `/Root/.sys/query_sessions`;", config);
+        UNIT_ASSERT_VALUES_EQUAL(sessions.OnNode(0), 1);
+    }
+
     Y_UNIT_TEST_F(TpchQuery01, TKqpTasksGraphTpchFixture) {
         const TString& queryText = R"(
             $z1_12 = cast(1 as decimal(12,2));

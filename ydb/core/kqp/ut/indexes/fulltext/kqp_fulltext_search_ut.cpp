@@ -5130,15 +5130,34 @@ Y_UNIT_TEST(ScanQueryRetainsFulltextIndexSnapshot) {
     kikimr.RunCall([&] { AddIndex(db, "fulltext_relevance"); });
 
     const auto sender = runtime.AllocateEdgeActor();
-    const auto shardFor = [&](const TString& path) {
-        const auto shards = GetTableShards(&server, sender, path);
-        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
-        auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ResolveTablet(runtime, shards.front())));
+    const auto makeShard = [&](ui64 shardId) {
+        auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ResolveTablet(runtime, shardId)));
         UNIT_ASSERT(shard);
         return shard;
     };
-    const auto* posting = shardFor("/Root/Texts/fulltext_idx/indexImplTable");
-    const auto* rowIds = shardFor("/Root/Texts/__ydb_unique_row_id/indexImplTable");
+    const auto postingShards = GetTableShards(&server, sender, "/Root/Texts/fulltext_idx/indexImplTable");
+    UNIT_ASSERT_VALUES_EQUAL(postingShards.size(), 1u);
+    const auto* posting = makeShard(postingShards.front());
+
+    // The unique index over __ydb_row_id is uniformly partitioned, so look up the shard that
+    // actually stores the row id of the document the query reads.
+    ui64 oldRowId = 0;
+    {
+        auto result = runtime.WaitFuture(db.ExecuteQuery(
+            R"sql(SELECT __ydb_row_id FROM `/Root/Texts` WHERE Key = "old"u;)sql",
+            NQuery::TTxControl::NoTx()));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        auto resultSet = result.GetResultSet(0);
+        UNIT_ASSERT_VALUES_EQUAL(resultSet.RowsCount(), 1);
+        TResultSetParser parser(resultSet);
+        UNIT_ASSERT(parser.TryNextRow());
+        oldRowId = parser.ColumnParser("__ydb_row_id").GetUint64();
+    }
+    const auto rowIdShards = GetTableShards(&server, sender, "/Root/Texts/__ydb_unique_row_id/indexImplTable");
+    UNIT_ASSERT(!rowIdShards.empty());
+    const size_t rowIdPart = (static_cast<unsigned __int128>(oldRowId) * rowIdShards.size()) >> 64;
+    UNIT_ASSERT_LT(rowIdPart, rowIdShards.size());
+    const auto* rowIds = makeShard(rowIdShards[rowIdPart]);
     NActors::TBlockEvents<TEvPipeCache::TEvForward> blocked(runtime, [&](const auto& ev) {
         const auto* forward = ev->Get();
         return forward->TabletId == posting->TabletID() && forward->Ev->Type() == TEvDataShard::TEvRead::EventType;

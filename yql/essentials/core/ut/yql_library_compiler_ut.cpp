@@ -1,7 +1,10 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include "yql_library_compiler.h"
+#include <yql/essentials/core/facade/yql_facade.h>
 #include <yql/essentials/core/yql_type_annotation.h>
+#include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
+#include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/sql/v1/lexer/antlr4/lexer.h>
 #include <yql/essentials/sql/v1/proto_parser/antlr4/proto_parser.h>
 #include <yql/essentials/sql/v1/translation/sql.h>
@@ -35,6 +38,49 @@ NSQLTranslation::TTranslators MakeSqlTranslators() {
     NSQLTranslationV1::TParsers parsers;
     parsers.Antlr4 = NSQLTranslationV1::MakeAntlr4ParserFactory(/*isAmbiguityError=*/true, /*isAmbiguityDebugging=*/false);
     return NSQLTranslation::TTranslators(nullptr, NSQLTranslationV1::MakeTranslator(lexers, parsers), nullptr);
+}
+
+Y_UNIT_TEST(PragmaLibraryUsesQueryLanguageVersion) {
+    auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
+    TProgramFactory factory(/*useRepeatableRandomAndTimeProviders=*/true, registry.Get(), 0, {}, "test");
+    factory.SetModules(std::make_shared<TModuleResolver>(MakeSqlTranslators(), TModulesTable{}, 0,
+                                                         THashMap<TString, TString>{}, NSQLTranslation::TExtendedSqlFlags{}));
+    TUserDataTable files;
+    auto& library = files[TUserDataStorage::ComposeUserDataKey("foo.sql")];
+    library.Type = EUserDataType::RAW_INLINE_DATA;
+    library.Data = R"(
+        DEFINE SUBQUERY $a($t) AS
+            USE yt:plato;
+            MATERIALIZE $t INTO $x;
+            PROCESS $x;
+        END DEFINE;
+        EXPORT $a;
+    )";
+    factory.AddUserDataTable(files);
+    const TString query = R"(
+        PRAGMA Library("foo.sql");
+        IMPORT foo SYMBOLS $a;
+        PROCESS $a('Input');
+    )";
+    const auto parseProgram = [&](TMaybe<TLangVersion> queryVersion) {
+        auto program = factory.Create("main.sql", query);
+        if (queryVersion) {
+            program->SetLanguageVersion(*queryVersion);
+        }
+        UNIT_ASSERT_C(program->ParseSql(), program->Issues().ToString());
+        return program;
+    };
+
+    auto program = parseProgram(MakeLangVersion(2026, 3));
+    UNIT_ASSERT_C(program->Compile("test"), program->Issues().ToString());
+
+    program = parseProgram(MakeLangVersion(2026, 2));
+    UNIT_ASSERT(!program->Compile("test"));
+    UNIT_ASSERT_STRING_CONTAINS(program->Issues().ToString(), "MATERIALIZE is not available before language version 2026.02");
+
+    program = parseProgram(Nothing());
+    UNIT_ASSERT(!program->Compile("test"));
+    UNIT_ASSERT_STRING_CONTAINS(program->Issues().ToString(), "MATERIALIZE is not available before language version 2026.02");
 }
 
 Y_UNIT_TEST(SqlLibraryUsesOnlyScopedProjectSettings) {

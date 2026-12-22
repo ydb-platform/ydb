@@ -1,0 +1,5 @@
+SELECT
+    decimal_value + integral_value AS result
+FROM
+    Input
+;

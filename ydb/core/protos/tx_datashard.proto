@@ -459,9 +459,10 @@ message TKqpVectorSearchSettings {
     optional bool AllowInconsistentReads = 28;
     optional NKikimrProto.TPathID HnswIndexId = 29;
 
-    // Search all posting partitions without k-means cluster-range pruning.
-    optional bool FullRangeHnsw = 30;
+    reserved 30;
     optional uint32 HnswEfSearch = 31 [default = 15];
+    optional double HnswAdaptiveProbeRatio = 32 [default = 0];
+    optional uint32 HnswAdaptiveOneProbeEfSearch = 33 [default = 0];
 }
 
 message TKqpTaskInfo {
@@ -1257,6 +1258,8 @@ message TEvUploadRowsRequest {
     optional bool UpsertIfExists = 8 [ default = false ];
     optional uint64 SchemaVersion = 9;
     optional string UserSID = 10;
+    // Reject the upload while any column of the target table is being built.
+    optional bool RequireNoActiveColumnBuild = 17;
     optional bool DisableChangeCollection = 11 [ default = false ];
     optional TFillIfUnset FillIfUnset = 12;
     optional string DatabaseId = 13;

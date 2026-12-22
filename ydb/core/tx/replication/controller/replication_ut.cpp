@@ -3,6 +3,7 @@
 #include "util.h"
 
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -221,6 +222,27 @@ Y_UNIT_TEST_SUITE(Replication) {
         const NKikimrReplication::TReplicationDefaults defaults;
         UNIT_ASSERT_VALUES_EQUAL(defaults.GetSchemaSyncPollIntervalSeconds(), 60);
         UNIT_ASSERT_VALUES_EQUAL(defaults.GetSchemaSyncWalkIntervalSeconds(), 600);
+        UNIT_ASSERT_EQUAL(defaults.GetSchemaSyncErrorPolicy(),
+            NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_OBJECT);
+    }
+
+    Y_UNIT_TEST_TWIN(ConsumerNameIsImmutable, configured) {
+        NKikimrReplication::TReplicationConfig config;
+        if (configured) {
+            config.SetConsumerName("account/replication-reader");
+        }
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root");
+        for (const TString& replacement : {TString(), TString("another-reader")}) {
+            NKikimrReplication::TReplicationConfig update;
+            if (!replacement.empty()) {
+                update.SetConsumerName(replacement);
+            }
+            replication->SetConfig(std::move(update));
+            UNIT_ASSERT_VALUES_EQUAL(replication->GetConfig().HasConsumerName(), configured);
+            if (configured) {
+                UNIT_ASSERT_VALUES_EQUAL(replication->GetConfig().GetConsumerName(), "account/replication-reader");
+            }
+        }
     }
 
     Y_UNIT_TEST(InitialStateFollowsInitialScanAndSwitchover) {
@@ -240,6 +262,29 @@ Y_UNIT_TEST_SUITE(Replication) {
         config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SCAN);
         config.SetInitialScan(true);
         UNIT_ASSERT_VALUES_EQUAL(InitialReplicationState(config), TReplication::EState::Ready);
+    }
+
+    Y_UNIT_TEST(FinalScanProgressClearedWhenStreamLeavesReady) {
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2),
+            NKikimrReplication::TReplicationConfig(), "/Root/db");
+        auto* target = replication->FindTarget(replication->AddTarget(TReplication::ETargetKind::Table,
+            std::make_shared<TTargetTable::TTableConfig>("/Root/table", "/Root/replica")));
+        target->SetStreamState(TReplication::EStreamState::Ready);
+        target->SetFinalScanProgress(0, std::make_pair(4u, 4u));
+        target->SetStreamState(TReplication::EStreamState::Ready);
+        UNIT_ASSERT(target->GetFinalScanProgress(0));
+        // Another source connection revision never sees it.
+        UNIT_ASSERT(!target->GetFinalScanProgress(1));
+        for (const auto state : {TReplication::EStreamState::Error, TReplication::EStreamState::Creating}) {
+            target->SetStreamState(state);
+            UNIT_ASSERT(!target->GetFinalScanProgress(0));
+        }
+        target->SetStreamState(TReplication::EStreamState::Ready);
+        UNIT_ASSERT(!target->GetFinalScanProgress(0));
+        target->SetFinalScanProgress(0, std::nullopt);
+        UNIT_ASSERT(target->GetFinalScanProgress(0));
+        target->SetStreamState(TReplication::EStreamState::Removing);
+        UNIT_ASSERT(!target->GetFinalScanProgress(0));
     }
 
     struct TLagSetup {

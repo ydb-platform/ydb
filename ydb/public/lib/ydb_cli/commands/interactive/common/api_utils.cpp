@@ -149,7 +149,7 @@ THttpExecutor::TResponse THttpExecutor::TestConnection() {
     }
 }
 
-THttpExecutor::TResponse THttpExecutor::Post(TString&& body) {
+THttpExecutor::TResponse THttpExecutor::Post(TString&& body, const std::function<void()>& onStartWaiting) {
     YDB_CLI_LOG(Debug, "POST request to API, body:\n" << FormatJsonValue(body));
 
     return ExecuteRequestAsync([context = Context, b = std::move(body)](std::shared_ptr<TKeepAliveHttpClient> client, NThreading::TCancellationToken cancellationToken) {
@@ -160,7 +160,7 @@ THttpExecutor::TResponse THttpExecutor::Post(TString&& body) {
         YDB_CLI_LOG(Info, "API response http code: " << code);
         YDB_CLI_LOG(Debug, "API response:" << Endl << FormatJsonValue(response));
         return TResponse(std::move(response), code);
-    });
+    }, onStartWaiting);
 }
 
 THttpExecutor::TResponse THttpExecutor::Get() {
@@ -230,7 +230,25 @@ std::shared_ptr<TKeepAliveHttpClient> THttpExecutor::CreateHttpClient(const TCon
     return std::make_shared<TKeepAliveHttpClient>(context.Host, context.Port, timeout, TDuration::Seconds(5));
 }
 
-THttpExecutor::TResponse THttpExecutor::ExecuteRequestAsync(std::function<TResponse(std::shared_ptr<TKeepAliveHttpClient>, NThreading::TCancellationToken)> request) {
+THttpExecutor::TResponse THttpExecutor::ExecuteRequestAsync(
+    std::function<TResponse(std::shared_ptr<TKeepAliveHttpClient>, NThreading::TCancellationToken)> request,
+    const std::function<void()>& onStartWaiting)
+{
+    // The shell ignores SIGINT between commands. Enable Ctrl+C before showing progress.
+    SetInterruptHandlers();
+    Y_DEFER { ResetInterrupted(); };
+
+    if (onStartWaiting) {
+        onStartWaiting();
+    }
+
+    if (IsInterrupted()) {
+        Cerr << "<INTERRUPTED>" << Endl;
+        TResponse response;
+        response.Interrupted = true;
+        return response;
+    }
+
     if (!HttpClient) {
         HttpClient = CreateHttpClient(*Context, Timeout);
     }
@@ -245,8 +263,6 @@ THttpExecutor::TResponse THttpExecutor::ExecuteRequestAsync(std::function<TRespo
             promise.SetException(CurrentExceptionMessage());
         }
     }).detach();
-
-    Y_DEFER { ResetInterrupted(); };
 
     auto responseFeature = promise.GetFuture();
     if (!WaitInterruptable(responseFeature)) {

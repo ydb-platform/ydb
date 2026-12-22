@@ -1042,20 +1042,23 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
         auto writeResult = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffersResult>(ctx.Edge, false);
         ctx.Runtime.FilterFunction = {};
         UNIT_ASSERT_C(intercepted, "Filter must have fired for the disk2 peer write");
-        UNIT_ASSERT_VALUES_EQUAL(writeResult->Get()->Record.ResultSize(), 3u);
 
-        for (ui32 i = 0; i < writeResult->Get()->Record.ResultSize(); ++i) {
-            const auto& wr = writeResult->Get()->Record.GetResult(i);
+        std::map<std::tuple<ui32, ui32, ui32>, TReplyStatus::E> expectedStatuses{
+            {{NodeId, disk1.PDiskId, disk1.SlotId}, TReplyStatus::OK},
+            {{NodeId, disk2.PDiskId, disk2.SlotId}, TReplyStatus::CORRUPTED},
+            {{NodeId, disk3.PDiskId, disk3.SlotId}, TReplyStatus::OK},
+        };
+        for (const auto& wr : writeResult->Get()->Record.GetResult()) {
             const auto& pbId = wr.GetPersistentBufferId();
-            const auto status = static_cast<TReplyStatus::E>(wr.GetResult().GetStatus());
-            if (pbId.GetPDiskId() == disk2.PDiskId) {
-                UNIT_ASSERT_C(status == TReplyStatus::CORRUPTED,
-                    "disk2 (corrupted in transit) must report CORRUPTED, got " << TReplyStatus::E_Name(status));
-            } else {
-                UNIT_ASSERT_C(status == TReplyStatus::OK,
-                    "disk1/disk3 (untouched) must succeed, got " << TReplyStatus::E_Name(status));
-            }
+            const auto expected = expectedStatuses.find({pbId.GetNodeId(), pbId.GetPDiskId(), pbId.GetDDiskSlotId()});
+            UNIT_ASSERT_C(expected != expectedStatuses.end(), "Unexpected or repeated PB response: " << pbId.ShortDebugString());
+            const auto status = wr.GetResult().GetStatus();
+            UNIT_ASSERT_C(status == expected->second,
+                "PB " << pbId.ShortDebugString() << " returned " << TReplyStatus::E_Name(status)
+                << ", expected " << TReplyStatus::E_Name(expected->second));
+            expectedStatuses.erase(expected);
         }
+        UNIT_ASSERT_C(expectedStatuses.empty(), "Missing PB responses: " << expectedStatuses.size());
     }
 
     // 5. PB write where the sender's Checksums count does not match the payload size (in MinSectorSize
@@ -1982,8 +1985,27 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
         // Sanity: the on-disk sector's colliding byte was actually zeroed (header sector + 2 data
         // sectors are written contiguously, so the second data sector starts at offset 2*BlockSize).
         const TString writtenData = pbWriteRaw->Get()->Data.ConvertToString();
+        UNIT_ASSERT_VALUES_EQUAL(writtenData.size(), 3 * BlockSize);
         UNIT_ASSERT_VALUES_EQUAL_C(writtenData[2 * BlockSize], '\0',
             "Signature-correction must zero the colliding byte on disk");
+
+        // The read below can use cached checksums, so also check the sender checksums in the raw write.
+        const auto* header = reinterpret_cast<const NDDisk::TPersistentBufferHeader*>(writtenData.data());
+        UNIT_ASSERT_VALUES_EQUAL(header->BatchSize, 1u);
+        const auto* record = reinterpret_cast<const NDDisk::TPersistentBufferLsnRecordHeader*>(
+            writtenData.data() + sizeof(*header));
+        UNIT_ASSERT_VALUES_EQUAL(record->Size, 2 * BlockSize);
+        UNIT_ASSERT(record->Flags & NDDisk::TPersistentBufferLsnRecordHeader::HAS_PAYLOAD_CHECKSUMS);
+        UNIT_ASSERT_VALUES_EQUAL(expectedChecksums.size(), 2u);
+        constexpr size_t checksumsOffset = sizeof(NDDisk::TPersistentBufferHeader)
+            + sizeof(NDDisk::TPersistentBufferLsnRecordHeader) + 2 * sizeof(NDDisk::TPersistentBufferSectorInfo);
+        UNIT_ASSERT_VALUES_EQUAL(header->HeaderDataSize, checksumsOffset + 2 * sizeof(ui64));
+        for (size_t i = 0; i < expectedChecksums.size(); ++i) {
+            ui64 storedChecksum;
+            memcpy(&storedChecksum, writtenData.data() + checksumsOffset + i * sizeof(storedChecksum), sizeof(storedChecksum));
+            UNIT_ASSERT_VALUES_EQUAL_C(storedChecksum, expectedChecksums[i], "On-disk sender checksum for sector " << i);
+        }
+
         ctx.SendPDiskResponse(disk, *pbWriteRaw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
 
         auto writeResult = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx);
@@ -1997,7 +2019,7 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(readResult->Get()->Record.ChecksumsSize()), expectedChecksums.size());
         for (ui32 i = 0; i < expectedChecksums.size(); ++i) {
             UNIT_ASSERT_VALUES_EQUAL_C(readResult->Get()->Record.GetChecksums(i), expectedChecksums[i],
-                "Persisted checksum must be the pre-correction (original) value, never recomputed from on-disk bytes");
+                "Read must return the sender's original checksum");
         }
     }
 
@@ -2641,13 +2663,17 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
         NDDisk::TQueryCredentials creds = Connect(ctx, disk.PBServiceId, 122, 1);
 
         const ui64 lsn = 1;
-        const TString payload = MakeData('R', 4 * BlockSize);
+        // Distinct blocks make an incorrect data or checksum offset observable.
+        const TString payload = MakeData('A', BlockSize) + MakeData('B', BlockSize) +
+            MakeData('C', BlockSize) + MakeData('D', BlockSize);
         const NDDisk::TBlockSelector selector{5, 0, 4 * BlockSize};
 
         auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(creds, selector, lsn, NDDisk::TWriteInstruction(0));
         write->AddPayloadThenChecksum(TRope(payload));
         const std::vector<ui64> allChecksums(write->Record.GetChecksums().begin(), write->Record.GetChecksums().end());
         UNIT_ASSERT_VALUES_EQUAL(allChecksums.size(), 4u);
+        const std::set<ui64> distinctChecksums(allChecksums.begin(), allChecksums.end());
+        UNIT_ASSERT_VALUES_EQUAL(distinctChecksums.size(), allChecksums.size());
 
         SendToDDisk(ctx, disk.PBServiceId, write.release());
         auto pbWriteRaw = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
@@ -2988,11 +3014,13 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
             ctx.CompletePersistentBufferIo<NDDisk::TEvWritePersistentBufferResult>(disk, storage),
             TReplyStatus::OK);
 
+        const ui32 readsBeforeCacheHit = storage.GetReadCount();
         SendToDDisk(ctx, disk.PBServiceId,
             new NDDisk::TEvReadPersistentBuffer(creds, selectorA, 1, 1, {true}));
         auto cacheHit =
             ctx.CompletePersistentBufferIo<NDDisk::TEvReadPersistentBufferResult>(disk, storage);
         AssertStatus(cacheHit, TReplyStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadCount(), readsBeforeCacheHit, "Cache hit must not read from PDisk");
         UNIT_ASSERT_VALUES_EQUAL(cacheHit->Get()->GetPayload(0).ConvertToString(), payloadA);
         UNIT_ASSERT_VALUES_EQUAL(GetChecksumCounter(ctx, disk, "ChecksumMismatch")->Val(), 0);
 
@@ -3018,18 +3046,22 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
             storage.SetBlock(chunkIdx, offset, std::move(mutated));
         }
 
+        const ui32 readsBeforeDiskRead = storage.GetReadCount();
         SendToDDisk(ctx, disk.PBServiceId,
             new NDDisk::TEvReadPersistentBuffer(creds, selectorA, 1, 1, {true}));
         auto diskRead =
             ctx.CompletePersistentBufferIo<NDDisk::TEvReadPersistentBufferResult>(disk, storage);
         AssertStatus(diskRead, TReplyStatus::CORRUPTED);
+        UNIT_ASSERT_C(storage.GetReadCount() > readsBeforeDiskRead, "Read after eviction must fetch data from PDisk");
         UNIT_ASSERT_VALUES_EQUAL(GetChecksumCounter(ctx, disk, "ChecksumMismatch")->Val(), 1);
 
+        const ui32 readsBeforeSecondDiskRead = storage.GetReadCount();
         SendToDDisk(ctx, disk.PBServiceId,
             new NDDisk::TEvReadPersistentBuffer(creds, selectorA, 1, 1, {true}));
         auto secondDiskRead =
             ctx.CompletePersistentBufferIo<NDDisk::TEvReadPersistentBufferResult>(disk, storage);
         AssertStatus(secondDiskRead, TReplyStatus::CORRUPTED);
+        UNIT_ASSERT_C(storage.GetReadCount() > readsBeforeSecondDiskRead, "Corrupted data must be read from PDisk again");
         UNIT_ASSERT_VALUES_EQUAL(GetChecksumCounter(ctx, disk, "ChecksumMismatch")->Val(), 2);
     }
 

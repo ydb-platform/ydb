@@ -1,17 +1,19 @@
 #! /usr/bin/python3 -u
 
 # Compares build graphs for two given refs in the current directory git repo
-# Creates ya.make in the current directory listing affected ydb targets
+# Select affected targets and run tests with directory outputs.
 # Parameters: base_commit_sha head_commit_sha
 
-import os
-import tempfile
 import argparse
+import json
+import os
+import runpy
 import shlex
 import subprocess
-import runpy
+import tempfile
 from pathlib import Path
 from typing import List
+
 
 def resolve_graph_profile():
     snapshot = os.environ.get("BUILD_PROFILES_SNAPSHOT")
@@ -30,6 +32,46 @@ def exec(command: List[str]):
 
 def log(msg: str):
     print(msg)
+
+
+def use_directory_outputs(graph):
+    # Keep the original output contract if another node may consume the archive.
+    tests = {
+        node['uid']: node
+        for node in graph['graph']
+        if node.get('node-type') == 'test' and node.get('stable_dir_outputs')
+    }
+    if not tests:
+        return 0
+    for node in graph['graph']:
+        for dep in node.get('deps', []):
+            tests.pop(dep, None)
+
+    changed = 0
+    for node in tests.values():
+        for cmd in node['cmds']:
+            args = cmd['cmd_args']
+            if args[1:2] != ['run_test'] or '--dir-outputs' not in args or '--should-tar-dir-outputs' not in args:
+                continue
+            i = args.index('--should-tar-dir-outputs')
+            if args[i + 1:i + 2] != ['--tar'] or i + 2 >= len(args):
+                continue
+            archive = args[i + 2]
+            if archive not in node['outputs'] or not archive.endswith('/testing_out_stuff.tar.zstd'):
+                continue
+            if os.path.join(os.path.dirname(archive), 'testing_out_stuff') not in node.get('dir_outputs', []):
+                continue
+
+            # Preserve the UID referenced by the original context, but never cache
+            # directory-only results under the UID of an archive-producing node.
+            del args[i:i + 3]
+            node['outputs'].remove(archive)
+            node['stable_dir_outputs'] = False
+            node['cache'] = False
+            node.pop('self_uid', None)
+            changed += 1
+            break
+    return changed
 
 
 def main(
@@ -91,6 +133,7 @@ def main(
     )
 
     log('Generate diff graph...')
+    selected_graph = os.path.join(workdir, 'graph_selected.json')
     exec(
         [
             ya,
@@ -101,11 +144,18 @@ def main(
             '--new',
             f'{workdir}/graph_head.json',
             '--cut',
-            graph_path,
+            selected_graph,
             '--dump-uids',
             f'{workdir}/uids.json',
         ]
     )
+
+    with open(selected_graph) as stream:
+        graph = json.load(stream)
+    log(f'Using directory outputs for {use_directory_outputs(graph)} test nodes')
+    with open(graph_path, 'w') as stream:
+        json.dump(graph, stream, separators=(',', ':'))
+    del graph
 
     log('Generate diff context...')
     exec(

@@ -1,5 +1,8 @@
 #include "kqp_rbo_utils.h"
 #include "kqp_operator.h"
+#include "copy_logical_subtree.h"
+
+#include <yql/essentials/core/yql_expr_type_annotation.h>
 
 namespace NKikimr {
 namespace NKqp {
@@ -47,6 +50,24 @@ TString GetValidJoinKind(const TString& joinKind) {
         return "Cross";
     }
     return joinKind;
+}
+
+TJoinKeyTypes GetJoinKeyTypes(const TOpJoin& join, const TJoinKey& key, TExprContext& ctx, const TTypeAnnotationContext& typesCtx) {
+    const auto* left = join.GetLeftInput()->GetIUType(key.first, ctx);
+    const auto* right = join.GetRightInput()->GetIUType(key.second, ctx);
+    Y_ENSURE(left && right, "No types for join keys");
+
+    const auto kind = GetValidJoinKind(join.JoinKind);
+    const bool keepOptional = key.EqualNulls || !(kind == "Inner" || kind.EndsWith("Semi"));
+    const TTypeAnnotationNode* common;
+    if (kind.StartsWith("Left")) {
+        common = JoinDryKeyType(keepOptional, left, right, ctx);
+    } else if (kind.StartsWith("Right")) {
+        common = JoinDryKeyType(keepOptional, right, left, ctx);
+    } else {
+        common = JoinCommonDryKeyType(join.Pos, keepOptional, left, right, ctx, typesCtx);
+    }
+    return {left, right, common};
 }
 
 TOrderedIUs<> GetAggregateInputShuffle(const TOpAggregate& aggregate) {
@@ -123,9 +144,24 @@ bool CanEliminateAggregateShuffle(const TOpAggregate& aggregate, const TRBOConte
     return !GetAggregatePreservedShuffling(aggregate, ctx).Items().empty();
 }
 
-bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen) {
+const TIndexDescription* FindIndexByImplTable(const TKikimrTableMetadata& mainMeta, const TString& indexTable) {
+    for (size_t i = 0; i < mainMeta.Indexes.size() && i < mainMeta.ImplTables.size(); ++i) {
+        const auto& implTable = mainMeta.ImplTables[i];
+        if (implTable && implTable->Name == indexTable) {
+            return &mainMeta.Indexes[i];
+        }
+    }
+    return nullptr;
+}
+
+bool CanEvaluateRowReadLimit(const TExpression& limit) {
+    // The source evaluates the count independently of the final limit, before any rows are available.
+    return limit.Node && limit.GetRawInputIUs().Empty() && IsRepeatable(limit.GetExpressionBody());
+}
+
+std::optional<size_t> MatchSortToKey(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen) {
     if (sortColumns.empty() || pointPrefixLen > keyColumns.size()) {
-        return false;
+        return std::nullopt;
     }
 
     const THashSet<TString> pointKeys(keyColumns.begin(), keyColumns.begin() + pointPrefixLen);
@@ -133,20 +169,24 @@ bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TStr
     for (const auto& sortColumn : sortColumns) {
         // The key is unique, so sort columns after the full key cannot change the order.
         if (next == keyColumns.size()) {
-            return true;
+            break;
         }
         if (sortColumn.empty()) {
-            return false;
+            return std::nullopt;
         }
         if (pointKeys.contains(sortColumn)) {
             continue;
         }
         if (keyColumns[next] != sortColumn) {
-            return false;
+            return std::nullopt;
         }
         ++next;
     }
-    return true;
+    return next - pointPrefixLen;
+}
+
+bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen) {
+    return MatchSortToKey(sortColumns, keyColumns, pointPrefixLen).has_value();
 }
 
 std::optional<bool> GetKeyReadDirection(const TSortIUs& sortElements) {

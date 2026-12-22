@@ -383,6 +383,51 @@ void Serialize(const TIntrusivePtr<T>& value, NYson::IYsonConsumer* consumer)
     Serialize(value.Get(), consumer);
 }
 
+template <class T, class D>
+    requires (!std::is_array_v<T>)
+void Serialize(const std::unique_ptr<T, D>& value, NYson::IYsonConsumer* consumer)
+{
+    Serialize(value.get(), consumer);
+}
+
+template <class T>
+    requires (!std::is_array_v<T>)
+void Serialize(const std::shared_ptr<T>& value, NYson::IYsonConsumer* consumer)
+{
+    Serialize(value.get(), consumer);
+}
+
+template <class... Ts>
+void Serialize(const std::variant<Ts...>& value, NYson::IYsonConsumer* consumer)
+{
+    std::visit([&] (const auto& item) {
+        Serialize(item, consumer);
+    }, value);
+}
+
+template <class T>
+void Serialize(const TIndexedVector<T>& value, NYson::IYsonConsumer* consumer)
+{
+    NDetail::SerializeVector(value, consumer);
+}
+
+template <class TItem>
+void Serialize(const TFenwickTree<TItem>& tree, NYson::IYsonConsumer* consumer)
+{
+    consumer->OnBeginList();
+    for (int index = 0; index < tree.Size(); ++index) {
+        consumer->OnListItem();
+        Serialize(tree.GetCumulativeSum(index + 1), consumer);
+    }
+    consumer->OnEndList();
+}
+
+template <std::unsigned_integral T>
+void Serialize(TMaybeInf<T> value, NYson::IYsonConsumer* consumer)
+{
+    consumer->OnStringScalar(ToString(value));
+}
+
 // Enums
 template <class T>
     requires TEnumTraits<T>::IsEnum
@@ -429,6 +474,12 @@ void Serialize(const std::optional<T>& value, NYson::IYsonConsumer* consumer)
 // std::vector
 template <class T, class A>
 void Serialize(const std::vector<T, A>& items, NYson::IYsonConsumer* consumer)
+{
+    NDetail::SerializeVector(items, consumer);
+}
+
+template <class T, class A>
+void Serialize(const std::list<T, A>& items, NYson::IYsonConsumer* consumer)
 {
     NDetail::SerializeVector(items, consumer);
 }

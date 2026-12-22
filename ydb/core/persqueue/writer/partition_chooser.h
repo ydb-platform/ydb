@@ -8,6 +8,7 @@
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/library/persqueue/topic_parser/topic_parser.h>
 #include <ydb/public/api/protos/persqueue_error_codes_v1.pb.h>
+#include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
 
 namespace NKikimr::NPQ {
@@ -19,6 +20,7 @@ struct TEvPartitionChooser {
         EvChooseResult,
         EvChooseError,
         EvRefreshRequest,
+        EvLocalTablePermissionsSet,
 
         EvEnd,
     };
@@ -48,6 +50,16 @@ struct TEvPartitionChooser {
     };
 
     struct TEvRefreshRequest: public TEventLocal<TEvRefreshRequest, EvRefreshRequest> {
+    };
+
+    struct TEvLocalTablePermissionsSet: public TEventLocal<TEvLocalTablePermissionsSet, EvLocalTablePermissionsSet> {
+        TEvLocalTablePermissionsSet(Ydb::StatusIds::StatusCode status, TString error)
+            : Status(status)
+            , Error(std::move(error))
+        {}
+
+        Ydb::StatusIds::StatusCode Status;
+        TString Error;
     };
 
 };

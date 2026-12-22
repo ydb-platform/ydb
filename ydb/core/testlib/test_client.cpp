@@ -510,6 +510,7 @@ namespace Tests {
         app.SetAwsRegion(Settings->AwsRegion);
         app.CompactionConfig = Settings->CompactionConfig;
         app.ImmediateControlsConfig = Settings->Controls;
+        app.BlobCacheConfig = Settings->AppConfig->GetBlobCacheConfig();
         app.InitIcb(StaticNodes() + DynamicNodes());
         if (Settings->AppConfig->HasResourceBrokerConfig()) {
             app.ResourceBrokerConfig = Settings->AppConfig->GetResourceBrokerConfig();

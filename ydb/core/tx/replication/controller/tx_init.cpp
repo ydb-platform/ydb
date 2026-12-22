@@ -86,6 +86,9 @@ class TController::TTxInit: public TTxBase {
             Self->CommittedVersions[rid] = TRowVersion(
                 rowset.GetValueOrDefault<Schema::Replications::CommittedStep>(0),
                 rowset.GetValueOrDefault<Schema::Replications::CommittedTxId>(0));
+            if (rowset.GetValueOrDefault<Schema::Replications::FirstCommitProposed>(true)) {
+                Self->ReplicationsWithProposedFirstCommit.insert(rid);
+            }
             if (rowset.GetValueOrDefault<Schema::Replications::DeferredAlter>(false)) {
                 Self->DeferredAlters.insert(rid);
             }
@@ -118,6 +121,7 @@ class TController::TTxInit: public TTxBase {
             state.InitialRoundDone = rowset.GetValueOrDefault<Schema::SchemaSync::InitialRoundDone>(false);
             state.RoundIssue = rowset.GetValue<Schema::SchemaSync::RoundIssue>();
             state.NextObjectId = rowset.GetValueOrDefault<Schema::SchemaSync::NextObjectId>(1);
+            state.NotReplicatedCount = rowset.GetValueOrDefault<Schema::SchemaSync::NotReplicatedCount>(0);
 
             if (!rowset.Next()) {
                 return false;
@@ -156,6 +160,9 @@ class TController::TTxInit: public TTxBase {
             object.RemovalRetryAfter = TInstant::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaObjects::RemovalRetryAfter>());
             object.RemovalRetryDelay = TDuration::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaObjects::RemovalRetryDelay>());
             object.RemovalAttemptDelayed = rowset.GetValueOrDefault<Schema::SchemaObjects::RemovalAttemptDelayed>();
+            if (object.TargetId && object.SrcIdentity) {
+                replication->GetSchemaSync().Identified.insert(object.TargetId);
+            }
             replication->GetSchemaSync().Objects[object.Id] = std::move(object);
 
             if (!rowset.Next()) {
@@ -239,6 +246,7 @@ class TController::TTxInit: public TTxBase {
                 Y_ABORT_UNLESS(barrier.Schema.ParseFromString(
                     rowset.GetValue<Schema::Targets::SchemaBarrierChange>()));
                 barrier.DstAlterTxId = rowset.GetValueOrDefault<Schema::Targets::DstAlterTxId>(0);
+                barrier.DstAlterBuildIndex = rowset.GetValueOrDefault<Schema::Targets::DstAlterBuildIndex>(TString());
                 NKikimrReplicationController::TSchemaBarrierFlushTxIds writeTxIdsBeforeSchemaChange;
                 Y_ABORT_UNLESS(writeTxIdsBeforeSchemaChange.ParseFromString(
                     rowset.GetValueOrDefault<Schema::Targets::SchemaBarrierFlushTxIds>(TString())));

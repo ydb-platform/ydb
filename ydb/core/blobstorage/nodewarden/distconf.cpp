@@ -117,6 +117,13 @@ namespace NKikimr::NStorage {
     bool TDistributedConfigKeeper::ApplyStorageConfig(const NKikimrBlobStorage::TStorageConfig& config) {
         if (!StorageConfig || StorageConfig->GetGeneration() < config.GetGeneration() ||
                 (!IsSelfStatic && !config.GetGeneration() && !config.GetSelfManagementConfig().GetEnabled())) {
+            if (config.HasCompressedStorageYaml()) {
+                YDB_LOG_CRIT(UnsupportedStorageYaml,
+                    {"marker", "NWDC97"},
+                    {"generation", config.GetGeneration()});
+                Halt();
+                return false;
+            }
             if (!IsSelfStatic && Cfg->BridgeConfig) {
                 const auto registry = GetPileRegistry(config, Cfg->BridgeConfig.get());
                 const auto *nodeInfo = Cfg->DynamicNodeConfig && Cfg->DynamicNodeConfig->HasNodeInfo()
@@ -149,9 +156,6 @@ namespace NKikimr::NStorage {
                 // and _fetched_ config hash
                 MainConfigFetchYamlHash = NYaml::GetConfigHash(MainConfigFetchYaml);
             }
-
-            // now extract the additional storage section
-            StorageConfigYaml = GetStorageYaml(config);
 
             SelfManagementEnabled = (!IsSelfStatic || BaseConfig->GetSelfManagementConfig().GetEnabled()) &&
                 config.GetSelfManagementConfig().GetEnabled() &&
@@ -254,6 +258,10 @@ namespace NKikimr::NStorage {
     }
 
     void TDistributedConfigKeeper::ApplyCommittedStorageConfig(const NKikimrBlobStorage::TStorageConfig& config) {
+        if (config.HasCompressedStorageYaml()) {
+            ApplyStorageConfig(config); // halt if the incompatible configuration supersedes ours
+            return;
+        }
         FanOutReversePush(&config); // send this configuration to all direct bound nodes (before they get possibly unbound)
         ApplyStorageConfig(config);
 
@@ -269,6 +277,9 @@ namespace NKikimr::NStorage {
             // there can be cases when config has been edited manually and has greater version than provided by the leader
             const bool advancesLocal = !LocalCommittedStorageConfig || LocalCommittedStorageConfig->GetGeneration() < config.GetGeneration();
             LocalCommittedStorageConfig = CommittedStorageConfig = std::make_shared<NKikimrBlobStorage::TStorageConfig>(config);
+            if (RecoveredLegacyBase && config.GetGeneration() >= RecoveredLegacyBase->GetGeneration()) {
+                RecoveredLegacyBase.reset();
+            }
 
             std::vector<TString> drives;
             EnumerateConfigDrives(config, SelfId().NodeId(), [&](auto& /*node*/, auto& drive) {
@@ -276,6 +287,10 @@ namespace NKikimr::NStorage {
                 if (NKikimrBlobStorage::TPDiskMetadataRecord& m = MetadataByPath[path]; !m.HasCommittedStorageConfig()) {
                     m.MutableCommittedStorageConfig()->CopyFrom(config);
                 } else if (const auto& committed = m.GetCommittedStorageConfig(); committed.GetGeneration() < config.GetGeneration()) {
+                    if (HasConfigBallot(m) && !IsVotingConfig(committed) && IsVotingConfig(config)) {
+                        // The cache can still contain a retired vote while the exit acknowledgement is in flight.
+                        m.Clear();
+                    }
                     m.MutableCommittedStorageConfig()->CopyFrom(config);
                 } else if (config.GetGeneration() < committed.GetGeneration()) {
                     // this is strange situation: one of disks contains newer config than a locally committed one
@@ -629,6 +644,7 @@ namespace NKikimr::NStorage {
             hFunc(TEvPrivate::TEvStorageConfigLoaded, Handle);
             hFunc(TEvPrivate::TEvStorageConfigStored, Handle);
             hFunc(TEvNodeWardenWriteMetadataResult, Handle);
+            hFunc(TEvPDiskRestarted, [&](auto& ev) { CheckVoterAfterRestart(ev->Get()->Path); });
             hFunc(TEvPrivate::TEvScatterTaskTimeout, Handle);
             fFunc(TEvBlobStorage::EvNodeWardenStorageConfigConfirm, HandleConfigConfirm);
             hFunc(TEvNodeWardenDynamicConfigSubscribe, Handle);
@@ -719,18 +735,6 @@ namespace NKikimr::NStorage {
             return ex.what();
         }
         return std::nullopt;
-    }
-
-    std::optional<TString> GetStorageYaml(const NKikimrBlobStorage::TStorageConfig& config) {
-        if (!config.HasCompressedStorageYaml()) {
-            return std::nullopt;
-        }
-        try {
-            TStringInput s(config.GetCompressedStorageYaml());
-            return TZstdDecompress(&s).ReadAll();
-        } catch (const std::exception& ex) {
-            Y_ABORT("CompressedStorageYaml format incorrect: %s", ex.what());
-        }
     }
 
     TBridgeInfo::TPtr TDistributedConfigKeeper::GenerateBridgeInfo(const NKikimrBlobStorage::TStorageConfig& config) {

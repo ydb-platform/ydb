@@ -4,6 +4,7 @@
 #include "kernel_logic.h"
 
 #include <yql/essentials/core/arrow_kernels/request/request.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 
@@ -26,8 +27,8 @@ private:
         : TBase(std::move(input), std::move(output), EProcessorType::Calculation)
         , KernelLogic(kernelLogic)
         , Function(function) {
-        YDB_LOG_VERIFY(KernelLogic);
-        YDB_LOG_VERIFY(Function);
+        YDB_LOG_VERIFY_OR_THROW(KernelLogic);
+        YDB_LOG_VERIFY_OR_THROW(Function);
     }
 
     virtual bool IsAggregation() const override {

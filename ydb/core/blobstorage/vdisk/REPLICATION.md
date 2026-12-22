@@ -24,12 +24,13 @@ an actor running for one VDisk may consume a limiter owned by its node or PDisk.
 | `TReplCtx` | VDisk replication lifetime | Shares the destination VDisk, Hull, PDisk, group, configuration, monitoring, and write-accounting objects with replication children. |
 | `TReplScheduler` | Destination VDisk | Owns the complete replication pass, peer queues, donor order, replication-token lifecycle, quantum progression, retry/relaxation, and completion reporting. |
 | `TGroupStatusTracker` | One active replication scheduler | Polls all other VDisks in the group and converts their status into this scheduler's replication-token priority. |
-| Backpressure queue clients | Source VDisk, created by one destination scheduler | Maintain connectivity and flow control from a destination VDisk to every peer VDisk and donor it may read. |
-| `THullReplJobActor` | One destination VDisk quantum | Executes one bounded unit of recovery: plan, fetch, merge/reconstruct, and write. |
+| Backpressure queue clients | Destination scheduler, one client per source and queue class | Maintain connectivity and flow control from a destination VDisk to every peer VDisk and donor it may read. |
+| `THullReplJobActor` | One destination VDisk quantum | Batches peer reads or starts a donor proxy, consumes results in plan order, and coordinates writes and phantom checks. |
 | `THullReplPlannerActor` | One quantum; Batch pool | Scans a Hull snapshot and constructs the bounded set of missing parts to recover. |
-| `TVDiskProxyActor` | One source VDisk within one quantum | Batches `VGet` requests, preserves result order, prefetches data, and accounts for in-flight memory and requesting-node traffic. |
+| DSProxy | Group on the destination node | Fetches or reconstructs requested physical parts through the scheduler's peer queues and handles separate phantom checks. |
+| `TVDiskProxyActor` | At most one per donor quantum | Batches donor `VGet` requests, prefetches ordered results, and accounts for memory and incoming traffic. |
 | VDisk query/read actors | Source VDisk | Serve replication `VGet` requests and apply source-side PDisk-read and node-response limits. |
-| `TRecoveryMachine` | One quantum | Combines replies, performs erasure reconstruction, classifies missing/phantom-like blobs, and produces recovered records. |
+| `TRecoveryMachine` | One quantum | Generates metadata locally, reconstructs missing parts when possible, prepares recovered records, and identifies unresolved blobs. |
 | `TReplSstStreamWriter` | Destination VDisk, one quantum | Builds and commits replicated small-blob SST data to the destination Hull LogoBlob level index. |
 | Group topology and quorum checker | Group metadata, read locally | Determine which parts belong on the destination and, optionally, how urgent its recovery is under the group's failure model. |
 
@@ -58,7 +59,10 @@ flowchart LR
         RB[TReplBroker]
         JOB[THullReplJobActor]
         PLAN[THullReplPlannerActor]
+        DS[DSProxy]
+        PQ[Peer queue clients]
         VP[TVDiskProxyActor]
+        DQ[Donor queue client]
         RM[TRecoveryMachine]
         W[TReplSstStreamWriter / huge-blob path]
         DPWQ[Destination PDisk write quoter]
@@ -69,21 +73,26 @@ flowchart LR
         RS <--> RB
         RS --> JOB
         JOB <--> PLAN
-        JOB --> VP
-        VP --> RM --> W --> DPWQ --> DPD
+        JOB <-->|Peer parts| DS
+        DS <--> PQ
+        JOB <-->|Donor parts| VP
+        VP <--> DQ
+        JOB <--> RB
+        JOB --> RM --> W --> DPWQ --> DPD
         W --> SK
         VP <--> RB
     end
 
-    VP --> SQ
-    SRQ --> VP
+    PQ --> SQ
+    DQ --> SQ
+    SRQ --> PQ
+    SRQ --> DQ
     GST -. VStatus polls .-> SVD
 ```
 
-The diagram omits the other peer VDisks: a generic recovery quantum may create a
-proxy for every relevant peer in the blob's subgroup. The job merges their ordered
-responses and uses the erasure codec if the exact required part is unavailable but
-enough other parts exist.
+The diagram shows one representative source. A quantum uses either group peers
+through DSProxy or a single donor through `TVDiskProxyActor`. After a donor scan,
+the scheduler passes unresolved blobs to the next donor or to group peers.
 
 ## Lifecycle of a replication pass
 
@@ -134,39 +143,47 @@ If replication-token priority is disabled, requests use the default priority and
 the broker preserves FIFO order. If it is enabled, the scheduler first waits for a
 group-status result as described in [Replication-token priority](#replication-token-priority).
 
-### 4. Reading peers
+### 4. Reading peers or a donor
 
-After `TEvReplResume`, the job creates a `TVDiskProxyActor` for each source it
-needs. A proxy groups blob IDs into extreme-data `VGet` requests using the
-`AsyncRead` handle class. Requests travel through the scheduler's backpressure
-queue client to the source VDisk.
+After `TEvReplResume`, a job reading from peers batches physical part IDs by tablet,
+keeping all requested parts of a blob together. Each `TEvGet` pins the planned group
+generation and identifies the destination VDisk. DSProxy excludes that VDisk from
+source reads and sends `VGet` requests through the scheduler's dedicated
+`AsyncRead` queues.
+`TReplicationGetStrategy` fetches exact copies or reconstructs the requested parts
+from other available parts. DSProxy returns stored part bytes without decrypting
+them. The job consumes batches in plan order even when replies arrive out of order.
 
-Before issuing a request, the proxy reserves its estimated reply size from the
-node-wide replication memory budget in `TReplBroker`. The token is corrected to the
-actual serialized response size when the reply arrives and released after that
-reply is consumed. The broker may allow one oversized allocation when no other
-memory token exists, which guarantees progress instead of deadlocking on an item
-larger than the configured budget.
+For donor reads, the job starts one `TVDiskProxyActor` to fetch exact parts through
+the donor's asynchronous queue. The proxy delivers results in request order. The
+job assembles each blob even when its parts span multiple replies. On either path,
+`TRecoveryMachine` generates zero-sized metadata parts locally. A metadata-only
+plan requires no peer reads or donor proxy.
 
-On the source VDisk, the normal query path recognizes the request as replication:
+Both paths use the request quoter's packet size to bound batches and reserve
+memory in `TReplBroker` before sending reads. The broker allows one oversized
+request when no other memory tokens are outstanding. The peer job reserves space
+for all potential source parts and adjusts the reservation to the returned payload
+size. The donor proxy reserves the expected part sizes and adjusts the reservation
+to the serialized `VGetResult` size.
 
-- physical chunk reads are delayed by the source PDisk's replication-read quoter;
-- the completed `VGetResult` is delayed by the source node's replication-response
-  quoter before it is sent;
-- the existing VDisk queue provides connection state and backpressure.
+On the source VDisk, the PDisk replication-read quoter limits physical chunk reads
+and the node replication-response quoter delays the completed `VGetResult` before
+sending it. On the destination node, peer queue clients charge arriving replies
+to the replication-request quoter, including late replies to accelerated reads.
+The job waits for throttling outside the GET deadline and releases the memory
+token before handing the batch to recovery. Bounded prefetch limits buffered
+results while the writer is blocked. The donor proxy applies the same request
+quoter and releases each token after processing the corresponding reply in order.
 
-On the requesting node, the proxy applies the node replication-request quoter as
-response bytes are accepted and uses the same quoter's packet capacity to bound
-the requested response size. Consequently, the names `request` and `response`
-identify the two sides of replication network accounting; they are not additional
-PDisk limits.
+### 5. Recovery and destination writes
 
-### 5. Reconstruction and destination writes
-
-The job merges proxy streams by LogoBlob ID. `TRecoveryMachine` collects the
-available parts and either uses an exact requested part or reconstructs missing
-parts with the group's erasure codec. It also records transiently unrecoverable and
-phantom-like blobs for later passes.
+`TRecoveryMachine` prepares records from available parts, including partial
+successes, and tracks any parts still missing. A failed read cannot establish
+that a blob is a phantom. For unresolved phantom candidates in a peer pass, the
+job sends separate `PhantomCheck` requests to DSProxy using full blob IDs and the
+planned group generation. Only a confirmed `NODATA` lets the job report a phantom
+to Skeleton. The job waits for Skeleton to commit the result before finishing.
 
 Recovered small blobs are accumulated by `TReplSstStreamWriter`, written as Hull
 SST chunks, and committed through the destination LogoBlob level-index actor.
@@ -285,14 +302,14 @@ active replication observes new rates without restarting its VDisk.
 
 | Setting | Enforcement point | Effective scope |
 |---|---|---|
-| `TotalRequestBytesPerSecond` | Requesting-side `TVDiskProxyActor` | Aggregate per node |
+| `TotalRequestBytesPerSecond` | Peer queue clients and the donor `TVDiskProxyActor` on the requesting node | Aggregate per node |
 | `TotalResponseBytesPerSecond` | Source VDisk query actor before sending a replication response | Aggregate per node |
 | `MediaTypeQuota.ReadBytesPerSecond` | Source VDisk/PDisk read boundary | Aggregate per PDisk; configured by media type |
 | `MediaTypeQuota.WriteBytesPerSecond` | Destination replication write paths | Aggregate per PDisk; configured by media type |
 | `MaxInFlightReadBytes` | Memory tokens in `TReplBroker` | Aggregate per node; fixed when the broker starts |
 | Replication token | `TReplBroker` queue selected by destination `PDiskId` | One active holder per PDisk |
 | VDisk queue/backpressure settings | Queue client between destination and one source | Per source connection/client |
-| `ReplMaxQuantumBytes` and request/prefetch settings | Scheduler job and proxy batching | Per destination VDisk job |
+| `ReplMaxQuantumBytes` and request/prefetch settings | Replication job and donor proxy batching | Per destination VDisk job |
 
 The per-PDisk quoters are separate objects even when two PDisks have the same media
 type and configured rate. All local VDisks on one PDisk share that PDisk's objects.
@@ -311,10 +328,12 @@ VDisk replication state machine described above.
 | Replication context | [`repl/blobstorage_replctx.h`](repl/blobstorage_replctx.h) |
 | Broker token and memory protocol | [`repl/blobstorage_replbroker.h`](repl/blobstorage_replbroker.h) |
 | Broker implementation | [`repl/blobstorage_replbroker.cpp`](repl/blobstorage_replbroker.cpp) |
-| Quantum planner, job, merge, and writes | [`repl/blobstorage_hullrepljob.cpp`](repl/blobstorage_hullrepljob.cpp) |
-| Recovery and erasure reconstruction | [`repl/blobstorage_replrecoverymachine.h`](repl/blobstorage_replrecoverymachine.h) |
+| Quantum planner, peer batches, donor processing, phantom checks, and writes | [`repl/blobstorage_hullrepljob.cpp`](repl/blobstorage_hullrepljob.cpp) |
+| Peer source selection and reconstruction | [`../dsproxy/dsproxy_strategy_get_replication.h`](../dsproxy/dsproxy_strategy_get_replication.h) |
+| Peer queue routing | [`../dsproxy/dsproxy_request.cpp`](../dsproxy/dsproxy_request.cpp) |
+| Local recovery and record preparation | [`repl/blobstorage_replrecoverymachine.h`](repl/blobstorage_replrecoverymachine.h) |
 | Small-blob SST writer | [`repl/blobstorage_hullreplwritesst.h`](repl/blobstorage_hullreplwritesst.h) |
-| Peer request proxy and memory accounting | [`repl/blobstorage_replproxy.cpp`](repl/blobstorage_replproxy.cpp) |
+| Donor request proxy and memory accounting | [`repl/blobstorage_replproxy.cpp`](repl/blobstorage_replproxy.cpp) |
 | Source PDisk-read enforcement | [`query/query_readactor.cpp`](query/query_readactor.cpp) |
 | Source network-response enforcement | [`query/query_extr.cpp`](query/query_extr.cpp) |
 | Skeleton ownership and completion handling | [`skeleton/blobstorage_skeleton.cpp`](skeleton/blobstorage_skeleton.cpp) |

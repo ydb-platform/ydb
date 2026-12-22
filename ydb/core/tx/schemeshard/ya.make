@@ -1,4 +1,5 @@
 RECURSE_FOR_TESTS(
+    common/ut
     ut_audit
     ut_topic_cloud_events
     ut_background_cleaning
@@ -19,6 +20,7 @@ RECURSE_FOR_TESTS(
     ut_consistent_copy_tables
     ut_continuous_backup
     ut_continuous_backup_reboots
+    ut_copy_table_bench
     ut_database_freeze
     ut_default_expr
     ut_describe_table_bench
@@ -285,6 +287,8 @@ SRCS(
     schemeshard_cdc_stream_scan.cpp
     schemeshard_continuous_backup_cleaner.cpp
     schemeshard_incremental_restore_scan.cpp
+    schemeshard_describe_scheme_result.cpp
+    schemeshard_describe_scheme_result.h
     schemeshard_domain_links.cpp
     schemeshard_domain_links.h
     schemeshard_effective_acl.cpp
@@ -339,6 +343,8 @@ SRCS(
     schemeshard_subop_state_types.cpp
     schemeshard_subop_state_types.h
     schemeshard_subop_types.cpp
+    schemeshard_table_description.cpp
+    schemeshard_table_description.h
     schemeshard_subop_types.h
     schemeshard_svp_migration.cpp
     schemeshard_svp_migration.h

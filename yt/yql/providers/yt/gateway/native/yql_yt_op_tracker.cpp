@@ -182,6 +182,16 @@ void TOperationTracker::Stop() {
     }
 }
 
+void TRetriableStartError::AppendAlert(TOperationProgress& progress, const TString& status) {
+    TGuard guard(Mutex_);
+    if (status.StartsWith("Retriable error")) {
+        Message_ = status;
+    }
+    if (!Message_.empty()) {
+        progress.Alerts.push_back({"start_error", Message_});
+    }
+}
+
 TFuture<void> TOperationTracker::MakeOperationWaiter(const NYT::IOperationPtr& operation, TMaybe<ui32> publicId,
     const TString& ytServer, const TString& ytClusterName, const TOperationProgressWriter& progressWriter,
     const TStatWriter& statWriter, std::function<void(NYT::TOperationId)> onOperationStarted,
@@ -200,7 +210,7 @@ TFuture<void> TOperationTracker::MakeOperationWaiter(const NYT::IOperationPtr& o
     TOperationProgress progress(TString(YtProviderName), *publicId,
         TOperationProgress::EState::InProgress);
 
-    std::shared_ptr<TString> lastRetriableErrorStatus = std::make_shared<TString>();
+    auto lastRetriableErrorStatus = std::make_shared<TRetriableStartError>();
 
     operation->GetStartedFuture().Subscribe([operation, onOperationStarted](const TFuture<void> &){
         auto id = operation->GetId();
@@ -249,9 +259,7 @@ TFuture<void> TOperationTracker::MakeOperationWaiter(const NYT::IOperationPtr& o
                     }
                 }
 
-                if (!lastRetriableErrorStatus->empty()) {
-                    progress.Alerts.push_back(TOperationProgress::TAlert{"start_error", *lastRetriableErrorStatus});
-                }
+                lastRetriableErrorStatus->AppendAlert(progress);
 
                 if (updateJobStatistics) {
                     auto operationStatistic = operation->GetJobStatistics();
@@ -308,16 +316,7 @@ TFuture<void> TOperationTracker::MakeOperationWaiter(const NYT::IOperationPtr& o
                 // Not started yet
                 writeProgress = false;
                 TString status = operation->GetStatus();
-                if (status.StartsWith("Retriable error")) {
-                    progress.Alerts.push_back(
-                        TOperationProgress::TAlert{"start_error", status}
-                    );
-                    *lastRetriableErrorStatus = status;
-                } else {
-                    if (!lastRetriableErrorStatus->empty()) {
-                        progress.Alerts.push_back(TOperationProgress::TAlert{"start_error", *lastRetriableErrorStatus});
-                    }
-                }
+                lastRetriableErrorStatus->AppendAlert(progress, status);
                 stage = status;
             }
             if (!stage.empty() && stage != progress.Stage.first && !isExternalProgress) {
@@ -361,9 +360,7 @@ TFuture<void> TOperationTracker::MakeOperationWaiter(const NYT::IOperationPtr& o
             }
         }
 
-        if (!lastRetriableErrorStatus->empty()) {
-            progress.Alerts.push_back(TOperationProgress::TAlert{"start_error", *lastRetriableErrorStatus});
-        }
+        lastRetriableErrorStatus->AppendAlert(progress);
 
         progress.Counters.ConstructInPlace();
         if (auto briefProgress = attributes.BriefProgress) {

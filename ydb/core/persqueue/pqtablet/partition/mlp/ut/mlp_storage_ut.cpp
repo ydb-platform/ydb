@@ -2130,6 +2130,33 @@ Y_UNIT_TEST(WalReplayOfFifoRetentionAcrossZones) {
     UNIT_ASSERT_VALUES_EQUAL(loaded.GetMessageCount(), 0);
 }
 
+// The fast tail was written earlier than the slow head of the same group.
+// Compact must not unlink that tail while the head is still stored.
+Y_UNIT_TEST(CompactKeepsFastTailBehindNewerSlowHead) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    const auto now = timeProvider->Now();
+
+    TStorage storage(timeProvider, TStorage::TStorageSettings{.KeepMessageOrder = true});
+    storage.SetRetentionPeriod(TDuration::Seconds(5));
+
+    // The offset is already past retention, so it only plants the write-time base.
+    UNIT_ASSERT(storage.AddMessage(0, false, 0, now - TDuration::Seconds(100)));
+    UNIT_ASSERT(storage.AddMessage(1, true, 7, now - TDuration::Seconds(1)));
+    UNIT_ASSERT(storage.AddMessage(3, true, 7, now - TDuration::Seconds(3)));
+
+    auto [head, headInSlowZone] = storage.GetMessage(1);
+    auto [tail, tailInSlowZone] = storage.GetMessage(3);
+    UNIT_ASSERT(head != nullptr);
+    UNIT_ASSERT(headInSlowZone);
+    UNIT_ASSERT(tail != nullptr);
+    UNIT_ASSERT(!tailInSlowZone);
+    UNIT_ASSERT(head->WriteTimestampDelta > tail->WriteTimestampDelta);
+
+    timeProvider->Tick(TDuration::Seconds(3));
+    UNIT_ASSERT_VALUES_EQUAL(storage.Compact(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetMessageCount(), 2);
+}
+
 // Added, moved to the slow zone by the following gap, and deleted by retention in the same batch.
 // The move is recorded, but the message is absent from both the previous snapshot and AddedMessages.
 Y_UNIT_TEST(WalReplayOfMessageMovedAndDeletedInOneBatch) {

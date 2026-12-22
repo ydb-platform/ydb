@@ -36,27 +36,23 @@ Y_UNIT_TEST_SUITE(TPersistentBufferSpaceAllocatorLockDeallocateTest) {
         ui32 locked = alloc.LockedChunkIdx;
         alloc.LockNextChunk();
         UNIT_ASSERT_VALUES_EQUAL(locked, alloc.LockedChunkIdx);
+
+        alloc.UnlockChunk();
+        alloc.LockNextChunk();
+        UNIT_ASSERT_VALUES_EQUAL(alloc.LockedChunkIdx, 1u);
     }
 
     Y_UNIT_TEST(LockNextChunkRoundRobinsThroughOwnedChunks) {
         auto alloc = MakeAllocator();
-        alloc.AddNewChunk(0);
-        alloc.AddNewChunk(1);
-        alloc.AddNewChunk(2);
+        alloc.AddNewChunk(41);
+        alloc.AddNewChunk(7);
+        alloc.AddNewChunk(92);
 
-        std::vector<ui32> lockedOrder;
-        for (ui32 i = 0; i < 3; ++i) {
+        for (ui32 expected : {41u, 7u, 92u, 41u, 7u, 92u}) {
             alloc.LockNextChunk();
-            lockedOrder.push_back(alloc.LockedChunkIdx);
+            UNIT_ASSERT_VALUES_EQUAL(alloc.LockedChunkIdx, expected);
             alloc.UnlockChunk();
         }
-        // The three chunks should each be visited exactly once as we round-robin.
-        std::vector<ui32> sorted = lockedOrder;
-        std::sort(sorted.begin(), sorted.end());
-        UNIT_ASSERT_VALUES_EQUAL(sorted.size(), 3u);
-        UNIT_ASSERT_VALUES_EQUAL(sorted[0], 0u);
-        UNIT_ASSERT_VALUES_EQUAL(sorted[1], 1u);
-        UNIT_ASSERT_VALUES_EQUAL(sorted[2], 2u);
     }
 
     Y_UNIT_TEST(UnlockChunkResetsLock) {
@@ -79,19 +75,26 @@ Y_UNIT_TEST_SUITE(TPersistentBufferSpaceAllocatorLockDeallocateTest) {
     }
 
     Y_UNIT_TEST(DeallocateChunkFailsWhenLockedChunkHasOccupiedSectors) {
-        auto alloc = MakeAllocator(16);
-        alloc.AddNewChunk(0);
-        alloc.AddNewChunk(1);
+        constexpr ui32 SectorsInChunk = 16;
+        for (const ui32 occupiedSectors : {1u, 7u, 15u, SectorsInChunk}) {
+            auto alloc = MakeAllocator(SectorsInChunk);
+            alloc.AddNewChunk(0);
+            auto sectors = alloc.Occupy(occupiedSectors);
+            UNIT_ASSERT_VALUES_EQUAL(sectors.size(), occupiedSectors);
+            alloc.AddNewChunk(1);
 
-        // Occupy a sector so chunk 0 is not fully free (chunk with most free space is picked last
-        // by Occupy(), i.e. chunk 1; force occupying explicitly on chunk 0 by depleting chunk 1 first).
-        auto sectors = alloc.Occupy(16); // fully occupies one whole chunk (the one with most free space)
-        UNIT_ASSERT_VALUES_EQUAL(sectors.size(), 16u);
-        ui32 occupiedChunk = sectors.front().ChunkIdx;
+            alloc.LockedChunkIdx = 0;
+            UNIT_ASSERT_C(!alloc.DeallocateChunk(), "Occupied sectors: " << occupiedSectors);
+            UNIT_ASSERT_VALUES_EQUAL(alloc.LockedChunkIdx, 0u);
+            UNIT_ASSERT(alloc.OwnedChunks == (std::vector<ui32>{0, 1}));
+            UNIT_ASSERT_VALUES_EQUAL(alloc.GetFreeSpace(), 2 * SectorsInChunk - occupiedSectors);
 
-        alloc.LockedChunkIdx = occupiedChunk;
-        UNIT_ASSERT(!alloc.DeallocateChunk());
-        UNIT_ASSERT_VALUES_EQUAL(alloc.OwnedChunks.size(), 2u);
+            alloc.Free(sectors);
+            UNIT_ASSERT(alloc.DeallocateChunk());
+            UNIT_ASSERT(!alloc.IsChunkLocked());
+            UNIT_ASSERT(alloc.OwnedChunks == std::vector<ui32>{1});
+            UNIT_ASSERT_VALUES_EQUAL(alloc.GetFreeSpace(), SectorsInChunk);
+        }
     }
 
     Y_UNIT_TEST(DeallocateChunkSucceedsWhenLockedChunkFullyFree) {
@@ -155,15 +158,14 @@ Y_UNIT_TEST_SUITE(TPersistentBufferSpaceAllocatorLockDeallocateTest) {
         alloc.AddNewChunk(0);
         alloc.AddNewChunk(1);
 
-        // Lock chunk 1 (fully free) to protect it from being used for allocation.
-        alloc.LockedChunkIdx = 1;
+        // With equal free space, chunk 0 is the first allocation candidate.
+        alloc.LockedChunkIdx = 0;
 
-        // Requesting all 4 sectors of a single chunk should come from chunk 0 (unlocked),
-        // leaving chunk 1 fully free and lockable/deallocatable.
-        auto sectors = alloc.Occupy(4);
+        // Allocation must skip chunk 0 and leave it fully free for deallocation.
+        const auto sectors = alloc.Occupy(4);
         UNIT_ASSERT_VALUES_EQUAL(sectors.size(), 4u);
-        for (auto& s : sectors) {
-            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(s.ChunkIdx), 0u);
+        for (const auto& sector : sectors) {
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(sector.ChunkIdx), 1u);
         }
         UNIT_ASSERT(alloc.DeallocateChunk());
     }

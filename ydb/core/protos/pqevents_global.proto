@@ -181,6 +181,8 @@ message THasDataInfoResponse { //signal
     repeated uint32 AdjacentPartitionIds = 6;
     repeated uint32 ChildPartitionIds = 7;
     optional bool SessionInvalidated = 8;
+    // One range per entry in ChildPartitionIds, in the same order.
+    repeated TPartitionKeyRange ChildPartitionKeyRanges = 9;
 }
 
 message TPartitionClientInfo {

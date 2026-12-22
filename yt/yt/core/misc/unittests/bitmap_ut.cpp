@@ -184,6 +184,40 @@ TEST_P(TBitmapOutputTest, Base)
     ExpectBitmapEqualsSet(bitmap, bitmap.GetBitSize(), data);
 }
 
+TEST_F(TBitmapOutputTest, BulkAppendBitsMatchesScalarAndZeroPadding)
+{
+    for (int prefixSize = 0; prefixSize <= 70; ++prefixSize) {
+        for (int count = 0; count <= 64; ++count) {
+            TBitmapOutput expected;
+            TBitmapOutput actual;
+            for (int index = 0; index < prefixSize; ++index) {
+                expected.Append(index % 3 == 0);
+                actual.Append(index % 3 == 0);
+            }
+            for (ui64 bits : {0ULL, ~0ULL, 0x8010204081020408ULL}) {
+                actual.AppendBits(bits, count);
+                for (int index = 0; index < count; ++index) {
+                    expected.Append((bits >> index) & 1);
+                }
+                ASSERT_EQ(expected.GetBitSize(), actual.GetBitSize());
+                ASSERT_EQ(expected.GetByteSize(), actual.GetByteSize());
+                if (expected.GetByteSize() > 0) {
+                    EXPECT_EQ(
+                        0,
+                        std::memcmp(
+                            expected.GetData(),
+                            actual.GetData(),
+                            expected.GetByteSize()));
+                }
+                actual.Append(true);
+                expected.Append(true);
+            }
+        }
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 TEST_P(TBitmapOutputTest, Append)
 {
     auto [capacity, data] = GetParam();

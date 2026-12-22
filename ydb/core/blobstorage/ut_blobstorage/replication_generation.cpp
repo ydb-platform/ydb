@@ -138,8 +138,12 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
     auto info = env.GetGroupInfo(groupId);
     const auto [recoveringNode, recoveringPDisk, recoveringVSlot] = DecomposeVDiskServiceId(info->GetActorId(0));
     Y_UNUSED(recoveringVSlot);
-    const TString data(128 * 1024, 'R');
+    const TString data = TString(32_KB, 'R') + TString(96_KB, 'S');
     const TLogoBlobID blob(1, 1, 1, 0, data.size(), 0);
+    const ui32 partIdx = info->GetIdxInSubgroup(info->GetVDiskId(0), blob.Hash());
+    UNIT_ASSERT(partIdx < info->Type.TotalPartCount());
+    const TLogoBlobID part(blob, partIdx + 1);
+    const ui32 plannedGeneration = info->GroupGeneration;
     env.PutBlob(groupId, blob, data);
     env.WaitForSync(info, blob);
 
@@ -170,7 +174,18 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
     bool waiterGranted = false;
     bool holdCurrentGenerationStatuses = false;
     TVector<std::unique_ptr<IEventHandle>> currentGenerationStatuses;
+    std::set<ui32> requestedGenerations;
+    bool generationMismatch = false;
+    bool usedReplQueue = false;
     env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+        if (ev->GetTypeRewrite() == TEvBlobStorage::EvVGet && queues[replActor].contains(ev->Sender)) {
+            const auto& qos = ev->Get<TEvBlobStorage::TEvVGet>()->Record.GetMsgQoS();
+            const NBackpressure::TQueueClientId client(qos);
+            UNIT_ASSERT(client.IsRepl());
+            UNIT_ASSERT_VALUES_EQUAL(client.GetIdentifier(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(qos.GetExtQueueId(), NKikimrBlobStorage::GetAsyncRead);
+            usedReplQueue = true;
+        }
         if (nodeId != recoveringNode) {
             return true;
         }
@@ -184,7 +199,20 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
             currentGenerationStatuses.push_back(std::move(ev));
             return false;
         }
-        if (ev->GetTypeRewrite() == TEvProxyQueueState::EventType) {
+        if (ev->GetTypeRewrite() == TEvBlobStorage::EvGet) {
+            const auto* msg = ev->Get<TEvBlobStorage::TEvGet>();
+            if (msg->ReplicationTarget) {
+                UNIT_ASSERT_VALUES_EQUAL(*msg->ReplicationTarget, 0);
+                UNIT_ASSERT_VALUES_EQUAL(msg->GetHandleClass, NKikimrBlobStorage::AsyncRead);
+                UNIT_ASSERT_VALUES_EQUAL(msg->QuerySize, 1);
+                UNIT_ASSERT_VALUES_EQUAL(msg->Queries[0].Id, part);
+                UNIT_ASSERT(msg->ForceGroupGeneration);
+                requestedGenerations.insert(*msg->ForceGroupGeneration);
+            }
+        } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvGetResult) {
+            const auto* msg = ev->Get<TEvBlobStorage::TEvGetResult>();
+            generationMismatch |= msg->Status == NKikimrProto::RACE && msg->ResponseSz == 1 && msg->Responses[0].Id == part;
+        } else if (ev->GetTypeRewrite() == TEvProxyQueueState::EventType) {
             const auto* msg = ev->Get<TEvProxyQueueState>();
             queues[ev->Recipient][ev->Sender] = {msg->VDiskId, msg->IsConnected};
         } else if (ev->GetTypeRewrite() == TEvVGenerationChange::EventType && ev->Recipient == replActor) {
@@ -215,6 +243,18 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
             env.Sim(TDuration::MilliSeconds(100));
         }
         UNIT_ASSERT_C(predicate(), phase);
+    };
+    auto waitForRecovery = [&] {
+        for (ui32 i = 0; i != info->GetTotalVDisksNum(); ++i) {
+            env.WaitForVDiskRepl(info->GetActorId(i), info->GetVDiskId(i));
+        }
+        env.Runtime->FilterFunction = {};
+        UNIT_ASSERT(requestedGenerations.contains(plannedGeneration));
+        UNIT_ASSERT(requestedGenerations.contains(info->GroupGeneration));
+        UNIT_ASSERT_C(usedReplQueue, "Peer reads must use the replication scheduler's queues");
+        TDataPartSet parts;
+        info->Type.SplitData(TErasureType::CrcModeNone, data, parts);
+        env.CheckBlob(info->GetActorId(0), info->GetVDiskId(0), part, parts.Parts[partIdx].OwnedString.ConvertToString());
     };
     auto connected = [&] {
         ui32 result = 0;
@@ -282,10 +322,8 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
             waitUntil([&] { return tokenQueries == 1; },
                 "The first priority result of the current generation must admit the replication plan");
 
-            env.Runtime->FilterFunction = {};
-            for (ui32 i = 0; i != info->GetTotalVDisksNum(); ++i) {
-                env.WaitForVDiskRepl(info->GetActorId(i), info->GetVDiskId(i));
-            }
+            waitForRecovery();
+            UNIT_ASSERT_C(generationMismatch, "DSProxy must reject the stale plan while peers are online");
             return;
         }
         waitUntil([&] { return connected() >= info->Type.DataParts(); },
@@ -344,10 +382,7 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
             env.StartNode(node);
         }
     }
-    env.Runtime->FilterFunction = {};
-    for (ui32 i = 0; i != info->GetTotalVDisksNum(); ++i) {
-        env.WaitForVDiskRepl(info->GetActorId(i), info->GetVDiskId(i));
-    }
+    waitForRecovery();
     const TActorId edge = env.Runtime->AllocateEdgeActor(recoveringNode);
     auto checkData = [&] {
         env.Runtime->WrapInActorContext(edge, [&] {

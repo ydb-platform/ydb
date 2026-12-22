@@ -21,6 +21,11 @@ constexpr TDuration LockChangeRecordsNotReadyRetryInterval = TDuration::Seconds(
 
 struct TDataShard::TLockChangeRecordsTransfersTable {
     using TTable = Schema::LockChangeRecordsTransfers;
+
+    // Transfer state of a source tablet:
+    // - no row: no page is saved yet, or the split snapshot is already applied;
+    // - row with a cursor: the next page starts at the cursor;
+    // - row with a null cursor: all pages are saved, the split snapshot is not applied yet.
     using TCursors = THashMap<ui64, std::optional<NKikimrTxDataShard::TLockChangeRecordsCursor>>;
 
     static std::optional<TCursors> Select(NIceDb::TNiceDb& db) {

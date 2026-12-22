@@ -4149,7 +4149,7 @@ protected:
             HFunc(TEvPrivate::TEvAdvanceSequencesTimeout, Handle);
             fFunc(TEvDataShard::EvGetReplicationSourceOffsets, HandleByReplicationSourceOffsetsServer);
             HFunc(TEvDataShard::TEvGetLockChangeRecords, Handle);
-            IgnoreFunc(TEvDataShard::TEvLockChangeRecords);
+            IgnoreFunc(TEvDataShard::TEvLockChangeRecords); // awaited in RequestLockChangeRecordsPage, only late replies get here
             fFunc(TEvDataShard::EvReplicationSourceOffsetsAck, HandleByReplicationSourceOffsetsServer);
             fFunc(TEvDataShard::EvReplicationSourceOffsetsCancel, HandleByReplicationSourceOffsetsServer);
             HFunc(TEvLongTxService::TEvLockStatus, Handle);

@@ -763,7 +763,7 @@ void TReferenceRewriterBase::RewritePragma(const TRule_pragma_stmt& stmt) {
     auto& token = Tokens.at(value->GetStartTokenIndex()).Content;
     const auto path = PragmaStringValue(token);
     const TStringBuf base = relative ? TStringBuf(BackupDatabase) : TStringBuf("/");
-    prefix->Backup = relative || path ? AbsolutePath(path, base) : TString();
+    prefix->Backup = relative || path ? TPathSplitUnix(base).ParsePart(path).Reconstruct() : TString();
 
     if (relative && RestoreRoot) {
         // The relocated prefix can be outside the target database. TablePathPrefix accepts an absolute path.
@@ -788,7 +788,13 @@ TString RewriteAbsolutePath(const TString& path, TStringBuf backupRoot, TStringB
 }
 
 TString GetBackupRoot(const TString& query) {
-    return GetToken(query, BackupRootHeader);
+    // Older C++ dumps stored absolute backup roots without the leading slash.
+    auto root = GetToken(query, BackupRootHeader);
+    if (root && !root.StartsWith('/')) {
+        root.prepend('/');
+    }
+
+    return root;
 }
 
 TString GetDatabase(const TString& query) {

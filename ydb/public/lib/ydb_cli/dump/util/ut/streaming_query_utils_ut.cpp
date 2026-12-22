@@ -8,6 +8,7 @@
 #include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 #include <yql/essentials/sql/settings/translation_settings.h>
+#include <yql/essentials/sql/v1/translation/sql_query.h>
 
 namespace NYdb::NDump {
 
@@ -380,6 +381,27 @@ INSERT INTO `src/ends\x5C` SELECT * FROM `/db/src/\u00E9`;)", issues);
         }
     }
 
+    Y_UNIT_TEST(ViewWithDotInPrefixAndComputedTable) {
+        const TString context = "PRAGMA TablePathPrefix = '/db/src/./'; $t = 'tab'; ";
+        NYql::TIssues backupIssues;
+        auto view = BuildCreateViewQuery("v", "/db/src/v", context + "SELECT * FROM $t;", "/db", "/db/src", backupIssues);
+        UNIT_ASSERT_C(!view.empty(), backupIssues.ToString());
+
+        NYql::TIssues viewIssues;
+        UNIT_ASSERT_C(RewriteCreateViewQueryWithDatabase(view, "/db", "/db/dst", "/db/dst/v", viewIssues), viewIssues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(view, "PRAGMA TablePathPrefix = '/db/dst';");
+        UNIT_ASSERT_VALUES_EQUAL_C(viewIssues.Size(), 1, viewIssues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(viewIssues.back().GetMessage(), "Check computed reference");
+    }
+
+    Y_UNIT_TEST(StreamingQueryWithParentDirectoryInPrefix) {
+        NYql::TIssues issues;
+        auto sql = Archive("PRAGMA TablePathPrefix = '/db/src/child/../topics'; INSERT INTO output SELECT * FROM input;", issues);
+        UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/other", "/other/new", "/other/new/q", issues), issues.ToString());
+        UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(sql, R"(PRAGMA TablePathPrefix = "/other/new/topics"; INSERT INTO output SELECT * FROM input;)");
+    }
+
     Y_UNIT_TEST(SlashlessTablePathPrefixUsesSchemaRoot) {
         const TString body = "PRAGMA TablePathPrefix = 'db/src/folder'; SELECT * FROM `input`;";
         for (const bool streaming : { false, true }) {
@@ -442,12 +464,23 @@ INSERT INTO `src/ends\x5C` SELECT * FROM `/db/src/\u00E9`;)", issues);
         UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Expected a backup root");
     }
 
-    Y_UNIT_TEST(RelativeBackupRootWithoutDatabase) {
-        TString sql = "-- backup root: \"src\"\nCREATE STREAMING QUERY q AS DO BEGIN SELECT * FROM `/old/src/input`; END DO;";
+    Y_UNIT_TEST(LegacyViewWithSlashlessBackupRoot) {
+        TString sql =
+            "-- database: \"\"\n-- backup root: \"Root/src\"\n"
+            "CREATE VIEW IF NOT EXISTS `v` WITH (security_invoker = TRUE) AS SELECT k FROM `/Root/src/t`;";
+        NYql::TIssues issues;
+        UNIT_ASSERT_C(RewriteCreateViewQueryWithDatabase(sql, "/Root", "/Root/copy", "/Root/copy/v", issues), issues.ToString());
+        UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(sql, "`/Root/copy/t`");
+        UNIT_ASSERT(!sql.Contains("`/Root/src/t`"));
+    }
+
+    Y_UNIT_TEST(SlashlessBackupRootWithoutDatabase) {
+        TString sql = "-- backup root: \"src\"\nCREATE STREAMING QUERY q AS DO BEGIN SELECT * FROM `/src/input`; END DO;";
         NYql::TIssues issues;
         UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/other", "/other/new", "/other/new/q", issues), issues.ToString());
-        UNIT_ASSERT_STRING_CONTAINS(sql, "FROM `/old/src/input`");
-        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "cannot resolve relative backup root");
+        UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(sql, "FROM `/other/new/input`");
     }
 
     Y_UNIT_TEST(ExternalUseKeepsRemoteKeysAndViewDestination) {
@@ -534,6 +567,19 @@ SELECT * FROM plain_name;)", issues);
         UNIT_ASSERT_VALUES_EQUAL(issues.Size(), 1);
         UNIT_ASSERT(issues.begin()->Severity == NYql::TSeverityIds::S_WARNING);
         UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Restorability of the view");
+    }
+
+    Y_UNIT_TEST(ViewContextMatchesTranslator) {
+        NSQLv1Generated::TRule_sql_stmt_core statement;
+        const auto* alternatives = statement.GetDescriptor()->FindOneofByName("Alt");
+        UNIT_ASSERT(alternatives);
+
+        for (int i = 0; i < alternatives->field_count(); ++i) {
+            const auto* field = alternatives->field(i);
+            statement.GetReflection()->MutableMessage(&statement, field);
+            UNIT_ASSERT_VALUES_EQUAL_C(
+                IsViewContextStatement(statement), NSQLTranslationV1::NeedUseForAllStatements(statement.GetAltCase()), field->name());
+        }
     }
 
     Y_UNIT_TEST(RejectWriteInViewContext) {

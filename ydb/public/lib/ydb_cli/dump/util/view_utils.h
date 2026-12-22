@@ -3,6 +3,10 @@
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
+namespace NSQLv1Generated {
+class TRule_sql_stmt_core;
+}
+
 namespace NSQLTranslationV1 {
     struct TLexers;
 }
@@ -16,6 +20,8 @@ namespace NYql {
 }
 
 namespace NYdb::NDump {
+
+bool IsViewContextStatement(const NSQLv1Generated::TRule_sql_stmt_core& statement);
 
 struct TViewQuerySplit {
     TString ContextRecreation;

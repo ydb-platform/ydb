@@ -266,7 +266,7 @@ class TestSimulator(unittest.TestCase):
             ("update", "ok"),
             ("start 10", "ok"),
             ("state_full", r"ok root:1000:200:300:200 default:1:1000:1000:-1:200:300"),
-            ("qstate", r"ok 1:default:1000:-1:200:300:600"),
+            ("qstate", r"ok 1:default:-1:-1:200:300:600"),
             ("stop 10", "ok"),
             ("query_end 1", "ok"),
         ])
@@ -408,7 +408,7 @@ class TestSimulator(unittest.TestCase):
                 # while heavy's reachable share is compressed from 600 to 1000 - 200 - 250 = 550 (80% -> 440)
                 ("force_mem 2 250", "ok"),
                 ("avail 2", "-90"),
-                ("qstate", "ok 1:heavy:600:600:0:1000:440 2:light:200:200:250:1000:-90 10:default:-1:-1:200:0:350"),
+                ("qstate", "ok 1:heavy:600:600:0:1000:440 2:light:200:200:250:1000:-90 10:default:-1:-1:200:0:400"),
                 ("free 2 50", "ok"),
                 ("query_end 10", "ok"),
                 ("update", "ok"),

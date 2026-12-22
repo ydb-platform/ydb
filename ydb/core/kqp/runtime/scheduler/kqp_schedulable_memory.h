@@ -50,6 +50,9 @@ private:
     const std::shared_ptr<NHdrf::NDynamic::TTreeElement> Leaf;
     NHdrf::NDynamic::TMemoryDemandLeaf* const DemandLeaf = nullptr;
     const NHdrf::NDynamic::TRoot* Root = nullptr;
+    // First node whose MemoryUsage aggregates this consumer's share domain (TDefaultPool for queries
+    // inside the default pool, Leaf itself otherwise).
+    const NHdrf::NDynamic::TTreeElement* SubtreeLeaf = nullptr;
     // Set for default-pool consumers so their usage is accounted on the default pool and node root without
     // consuming or checking the database's named-pool memory share.
     const NHdrf::NDynamic::TTreeElement* SkippedDatabase = nullptr;

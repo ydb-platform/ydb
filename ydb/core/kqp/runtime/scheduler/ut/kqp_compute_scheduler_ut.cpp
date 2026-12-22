@@ -3501,19 +3501,20 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         mNamed.IncreaseDemand(100);
         scheduler->UpdateFairShare();
 
-        // Both default queries get the full node memory budget; read-only query stays at 0.
-        UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryFairShare, 1'000);
-        UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryStartShare, 1'000);
-        UNIT_ASSERT_VALUES_EQUAL(q1->MemoryFairShare.load(), 1'000);
-        UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryFairShare, 1'000);
-        UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryStartShare, 1'000);
-        UNIT_ASSERT_VALUES_EQUAL(q2->MemoryFairShare.load(), 1'000);
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetOrCreateMemoryPool("db1", "")->MemoryFairShare.load(), NHdrf::Infinity());
+        // Active default queries stay unbounded at the leaf (like TDefaultPool itself) and are bounded
+        // dynamically by TRoot; read-only query stays at 0.
+        UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryFairShare, NHdrf::Infinity());
+        UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryStartShare, NHdrf::Infinity());
+        UNIT_ASSERT_VALUES_EQUAL(ui64(q1->MemoryFairShare), NHdrf::Infinity());
+        UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryFairShare, NHdrf::Infinity());
+        UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryStartShare, NHdrf::Infinity());
+        UNIT_ASSERT_VALUES_EQUAL(ui64(q2->MemoryFairShare), NHdrf::Infinity());
+        UNIT_ASSERT_VALUES_EQUAL(ui64(scheduler->GetOrCreateMemoryPool("db1", "")->MemoryFairShare), NHdrf::Infinity());
 
         const auto readQuery = scheduler->GetReadQuery("db1", NResourcePool::DEFAULT_POOL_ID);
         UNIT_ASSERT(readQuery && readQuery->GetSnapshot());
         UNIT_ASSERT_VALUES_EQUAL(readQuery->GetSnapshot()->MemoryFairShare, 0);
-        UNIT_ASSERT_VALUES_EQUAL(readQuery->MemoryFairShare.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(readQuery->MemoryFairShare), 0);
 
         // Named pool gets node budget minus default usage.
         UNIT_ASSERT_VALUES_EQUAL(qNamed->GetSnapshot()->MemoryFairShare, 800);
@@ -3533,11 +3534,11 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         m1.DecreaseDemand(1'000);
         mNamed.DecreaseDemand(100);
 
-        // Zero node memory limit propagates 0 to default pool queries.
+        // Zero node memory limit blocks default pool queries immediately via TRoot::MemoryFairShare.
         scheduler->SetTotalMemoryLimit(0);
+        UNIT_ASSERT_VALUES_EQUAL(m2.GetAvailability(), 0);
+        UNIT_ASSERT(!m2.TryIncreaseUsage(1, false));
         scheduler->UpdateFairShare();
-        UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryFairShare, 0);
-        UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryFairShare, 0);
         UNIT_ASSERT(!m2.TryIncreaseUsage(1, false));
     }
 
@@ -3601,12 +3602,13 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT_VALUES_EQUAL(pool1Snap->ChildrenSize(), 4);
         UNIT_ASSERT_VALUES_EQUAL(pool1Snap->MemoryDemand, 600);
         UNIT_ASSERT_VALUES_EQUAL(pool1Snap->MemoryFairShare, 600);
-        UNIT_ASSERT_VALUES_EQUAL(draining->MemoryFairShare.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(draining->MemoryFairShare), 200);
+        UNIT_ASSERT(!mDraining->TryIncreaseUsage(1, false));
         UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryFairShare, 100);
         UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryFairShare, 300);
-        UNIT_ASSERT_VALUES_EQUAL(q1->MemoryFairShare.load(), 100);
-        UNIT_ASSERT_VALUES_EQUAL(q2->MemoryFairShare.load(), 300);
-        UNIT_ASSERT_VALUES_EQUAL(namedPool->MemoryFairShare.load(), 600);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(q1->MemoryFairShare), 100);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(q2->MemoryFairShare), 300);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(namedPool->MemoryFairShare), 600);
 
         // Reusing queryId = 1 while the old query is still draining works without ID collision.
         {
@@ -3685,19 +3687,20 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT(poolMemory.TryIncreaseUsage(200, false));
         UNIT_ASSERT_VALUES_EQUAL(poolMemory.GetAvailability(), -100);
 
-        // The default pool has no threshold of its own - only the one of the total limit
-        UNIT_ASSERT_VALUES_EQUAL(defaultMemory.GetAvailability(), 300);
-        UNIT_ASSERT(!defaultMemory.TryIncreaseUsage(400, true));
-        UNIT_ASSERT(defaultMemory.TryIncreaseUsage(300, true));
+        // The default pool gets 80% of its remaining 500 reachable bytes on the node (400 elastic + 100 mandatory),
+        // without double-charging pool1's 100 mandatory cushion.
+        UNIT_ASSERT_VALUES_EQUAL(defaultMemory.GetAvailability(), 400);
+        UNIT_ASSERT(!defaultMemory.TryIncreaseUsage(401, true));
+        UNIT_ASSERT(defaultMemory.TryIncreaseUsage(400, true));
         UNIT_ASSERT(!defaultMemory.TryIncreaseUsage(1, true));
-        UNIT_ASSERT(defaultMemory.TryIncreaseUsage(200, false));
-        UNIT_ASSERT_VALUES_EQUAL(defaultMemory.GetAvailability(), -200);
+        UNIT_ASSERT(defaultMemory.TryIncreaseUsage(100, false));
+        UNIT_ASSERT_VALUES_EQUAL(defaultMemory.GetAvailability(), -100);
         UNIT_ASSERT(!defaultMemory.TryIncreaseUsage(1, false));
 
         poolMemory.DecreaseUsage(300);
         poolMemory.DecreaseUsage(200);
-        defaultMemory.DecreaseUsage(300);
-        defaultMemory.DecreaseUsage(200);
+        defaultMemory.DecreaseUsage(400);
+        defaultMemory.DecreaseUsage(100);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 0);
     }
 
@@ -4465,8 +4468,8 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         auto tighterTree = std::make_shared<NHdrf::NStatic::TRoot>(12, 900);
         tighterTree->MandatoryMemoryReservePercent = 20.0;
         root->SetStaticTree(tighterTree);
-        UNIT_ASSERT_VALUES_EQUAL(root->MemoryFairShare.load(), 900);
-        UNIT_ASSERT_VALUES_EQUAL(mDefault.GetAvailability(), -280); // 80% of 900 = 720; 720 - 1000 = -280
+        UNIT_ASSERT_VALUES_EQUAL(ui64(root->MemoryFairShare), 900);
+        UNIT_ASSERT_VALUES_EQUAL(mDefault.GetAvailability(), -180); // 80% of (900 - 500) = 320; 320 - 500 = -180
 
         mDefault.DecreaseUsage(500);
         m2.DecreaseUsage(120);
@@ -4523,7 +4526,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT(scheduler->RemoveQuery(1));
         UNIT_ASSERT(scheduler->RemoveQuery(2));
 
-        // 2. Non-preemptible overshoot in pB (750 / 500 share -> 250 left on Root) with 5 queries in pA (100 share each).
+        // 2. Non-preemptible cross-pool overshoot in pB (750 / 500 share -> 250 left on Root) with 5 queries in pA (100 share each).
         mPeerOther.IncreaseUsage(250); // pB now holds 750
         std::vector<NHdrf::NDynamic::TQueryPtr> queries;
         std::vector<std::unique_ptr<TSchedulableMemory>> memories;
@@ -4552,9 +4555,45 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         memories[0]->DecreaseUsage(50);
         for (auto& mem : memories) {
             mem->DecreaseUsage(40);
+            mem->DecreaseDemand(100);
+        }
+        for (ui64 i = 0; i < 5; ++i) {
+            UNIT_ASSERT(scheduler->RemoveQuery(10 + i));
         }
         mPeerOther.DecreaseUsage(750);
         mPeerOther.DecreaseDemand(500);
+        UNIT_ASSERT(scheduler->RemoveQuery(3));
+
+        // 3. Intra-pool overshoot: q1 overshoots to 350 inside a 500-limit pool (target shares 250 / 250);
+        //    compressed parent check caps q2's optional growth at 80% * (500 - 350) = 120 (preserving 30
+        //    mandatory cushion), and releasing q1's overshoot restores q2's full 200 elastic availability
+        //    immediately without waiting for UpdateFairShare().
+        scheduler->AddOrUpdatePool("db1", "pA", {.Weight = 1.0, .MemoryLimit = 500});
+        auto qIntra1 = scheduler->AddOrUpdateQuery("db1", "pA", 21);
+        auto qIntra2 = scheduler->AddOrUpdateQuery("db1", "pA", 22);
+        TSchedulableMemory mIntra1(qIntra1);
+        TSchedulableMemory mIntra2(qIntra2);
+        mIntra1.IncreaseDemand(500);
+        mIntra2.IncreaseDemand(500);
+        mIntra1.IncreaseUsage(350);
+        scheduler->UpdateFairShare();
+
+        UNIT_ASSERT_VALUES_EQUAL(ui64(qIntra1->MemoryFairShare), 250);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(qIntra2->MemoryFairShare), 250);
+        UNIT_ASSERT_VALUES_EQUAL(mIntra1.GetAvailability(), -150);
+        UNIT_ASSERT_VALUES_EQUAL(mIntra2.GetAvailability(), 120);
+        UNIT_ASSERT(!mIntra2.TryIncreaseUsage(121, /* optional */ true));
+        UNIT_ASSERT(mIntra2.TryIncreaseUsage(120, /* optional */ true));
+        UNIT_ASSERT(!mIntra2.TryIncreaseUsage(1, /* optional */ true));
+        UNIT_ASSERT(mIntra2.TryIncreaseUsage(30, /* optional */ false));
+        UNIT_ASSERT(!mIntra2.TryIncreaseUsage(1, /* optional */ false));
+
+        mIntra2.DecreaseUsage(150);
+        mIntra1.DecreaseUsage(100); // 350 -> 250 (no longer overshooting!)
+        UNIT_ASSERT_VALUES_EQUAL(mIntra2.GetAvailability(), 200);
+        mIntra1.DecreaseUsage(250);
+        mIntra1.DecreaseDemand(500);
+        mIntra2.DecreaseDemand(500);
     }
 
     Y_UNIT_TEST(ConcurrentDemandUpdatesNeverUnderflowOrDrift) {
@@ -4784,7 +4823,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         const auto pASnap = scheduler->GetSnapshotPool("db1", "pA");
         const auto pBSnap = scheduler->GetSnapshotPool("db1", "pB");
         const auto pIdleSnap = scheduler->GetSnapshotPool("db1", "pIdle");
-        UNIT_ASSERT_VALUES_EQUAL(pASnap->MemoryDemand, 500);
+        UNIT_ASSERT_VALUES_EQUAL(pASnap->MemoryDemand, 400);
         UNIT_ASSERT_VALUES_EQUAL(pASnap->MemoryFairShare, 500);
         UNIT_ASSERT_VALUES_EQUAL(pBSnap->MemoryFairShare, 500);
 
@@ -4856,14 +4895,77 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         mS1.DecreaseDemand(160);
         mS2.DecreaseDemand(400);
 
-        // 5. Default pool and NDynamic::TRoot carry node-level MemoryFairShare=4000 (elastic=3200).
+        // 5. Default pool queries stay unbounded at the leaf while TRoot enforces node-level 4000 (elastic=3200).
         auto defaultPool = scheduler->GetOrCreateMemoryPool("db1", "");
         auto* root = defaultPool->GetParent()->GetParent();
-        UNIT_ASSERT_VALUES_EQUAL(root->MemoryFairShare.load(), 4'000);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(root->MemoryFairShare), 4'000);
         auto qDef = scheduler->AddOrUpdateQuery("db1", NResourcePool::DEFAULT_POOL_ID, 12);
         scheduler->UpdateFairShare();
-        UNIT_ASSERT_VALUES_EQUAL(qDef->MemoryFairShare.load(), 4'000);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(qDef->MemoryFairShare), NHdrf::Infinity());
         UNIT_ASSERT_VALUES_EQUAL(TSchedulableMemory(qDef).GetAvailability(), 3'200);
+    }
+
+    Y_UNIT_TEST(DefaultPoolIsolationAndUninflatedPoolDemandCounters) {
+        /*
+            Scenario:
+            - A compliant named pool using its mandatory share does not trigger false negative availability
+              on default-pool queries when total node usage crosses 80% of TotalMemoryLimit.
+            - Pool snapshot MemoryDemand and exported Counters->MemoryDemand report true uninflated demand
+              even under high MandatoryMemoryReservePercent, while fair-share distribution still inflates
+              budget so the configured elastic share covers declared demand.
+        */
+        auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        auto scheduler = std::make_shared<TComputeScheduler>(counters, TOptions{.DelayParams = kDefaultDelayParams});
+        scheduler->SetTotalCpuLimit(12);
+        scheduler->SetTotalMemoryLimit(1'000);
+        scheduler->SetMandatoryMemoryReserve(20.0);
+        scheduler->AddOrUpdatePool("db1", "pNamed", {.MemoryLimit = 500});
+        scheduler->AddOrUpdatePool("db1", "pHeavy", {.MemoryLimit = 1'000});
+
+        auto qNamed = scheduler->AddOrUpdateQuery("db1", "pNamed", 1);
+        auto qDef = scheduler->AddOrUpdateQuery("db1", NResourcePool::DEFAULT_POOL_ID, 2);
+        TSchedulableMemory mNamed(qNamed);
+        TSchedulableMemory mDef(qDef);
+        mNamed.IncreaseDemand(500);
+        scheduler->UpdateFairShare();
+
+        // qDef holds 350 optional; pNamed then takes its full 500 mandatory share -> total usage 850 > 800,
+        // yet default's reachable budget is 1000 - 500 = 500 (elastic 400), so qDef still has +50 headroom!
+        UNIT_ASSERT(mDef.TryIncreaseUsage(350, /* optional */ true));
+        UNIT_ASSERT(mNamed.TryIncreaseUsage(500, /* optional */ false));
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 850);
+        UNIT_ASSERT_VALUES_EQUAL(mDef.GetAvailability(), 50);
+        UNIT_ASSERT(mDef.TryIncreaseUsage(50, /* optional */ true));
+        UNIT_ASSERT(!mDef.TryIncreaseUsage(1, /* optional */ true));
+
+        mDef.DecreaseUsage(400);
+        mNamed.DecreaseUsage(500);
+        mNamed.DecreaseDemand(500);
+
+        // With 75% mandatory reserve (25% elastic), demand 100 inflates 4x to 400 so elastic availability
+        // equals the full 100 demand, while pNamed->MemoryDemand and Counters->MemoryDemand stay at 100.
+        scheduler->SetMandatoryMemoryReserve(75.0);
+        auto qHeavy = scheduler->AddOrUpdateQuery("db1", "pHeavy", 3);
+        TSchedulableMemory mHeavy(qHeavy);
+        mNamed.IncreaseDemand(100);
+        mHeavy.IncreaseDemand(1'000);
+        scheduler->UpdateFairShare();
+        Sleep(TDuration::MicroSeconds(50));
+        scheduler->UpdateFairShare();
+
+        const auto pNamedSnap = scheduler->GetSnapshotPool("db1", "pNamed");
+        const auto pHeavySnap = scheduler->GetSnapshotPool("db1", "pHeavy");
+        UNIT_ASSERT_VALUES_EQUAL(pNamedSnap->MemoryDemand, 100);
+        UNIT_ASSERT_VALUES_EQUAL(pNamedSnap->MemoryFairShare, 400);
+        UNIT_ASSERT_VALUES_EQUAL(pHeavySnap->MemoryFairShare, 600);
+        UNIT_ASSERT_VALUES_EQUAL(
+            counters->GetSubgroup("schedulerPool", "pNamed")->GetCounter("MemoryDemand", false)->Val(),
+            100);
+        UNIT_ASSERT_VALUES_EQUAL(mNamed.GetAvailability(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(mHeavy.GetAvailability(), 150);
+
+        mNamed.DecreaseDemand(100);
+        mHeavy.DecreaseDemand(1'000);
     }
 
 }

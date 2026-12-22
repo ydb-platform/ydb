@@ -61,7 +61,7 @@ void TTreeElement::UpdateCpuBottomUp(ui64 totalCpuLimit, TDuration) {
     CpuGuarantee = Min<ui64>(GetCpuGuarantee(), CpuActualDemand);
 }
 
-ui64 TTreeElement::UpdateMemoryBottomUp(double) {
+ui64 TTreeElement::UpdateMemoryBottomUp() {
     MemoryDemand = Min<ui64>(MemoryDemand, GetMemoryLimit());
     return MemoryDemand;
 }
@@ -159,37 +159,36 @@ ui64 FillDemand(const std::vector<TTreeElement*>& children, std::vector<ui64>& u
     return leftFairShare;
 }
 
-template <ui64 TTreeElement::*Share>
-void DistributeMemoryBudget(const std::vector<TTreeElement*>& children, ui64 budget, double reservePercent = 0) {
+void DistributeMemoryBudget(const std::vector<TTreeElement*>& children, ui64 budget, double reservePercent) {
     std::vector<ui64> unsatisfiedDemand;
     unsatisfiedDemand.reserve(children.size());
     for (auto* child : children) {
-        child->*Share = 0;
+        child->MemoryFairShare = 0;
         const ui64 cap = Min(child->GetMemoryLimit(), budget);
         const ui64 demand = InflateDemandForMandatoryReserve(child->MemoryDemand, reservePercent);
         unsatisfiedDemand.push_back(Min(demand, cap));
     }
     // 1st pass: satisfy declared and live memory demand first.
-    ui64 left = FillDemand<Share>(children, unsatisfiedDemand, budget);
+    ui64 left = FillDemand<&TTreeElement::MemoryFairShare>(children, unsatisfiedDemand, budget);
     if (left) {
         // 2nd pass: give headroom to active consumers first so idle nodes don't lock up free memory.
         for (size_t i = 0; i < children.size(); ++i) {
             const auto* child = children[i];
             const ui64 cap = Min(child->GetMemoryLimit(), budget);
             unsatisfiedDemand[i] = child->HasActiveMemoryConsumer
-                ? Min(cap - child->*Share, left)
+                ? Min(cap - child->MemoryFairShare, left)
                 : 0;
         }
-        left = FillDemand<Share>(children, unsatisfiedDemand, left);
+        left = FillDemand<&TTreeElement::MemoryFairShare>(children, unsatisfiedDemand, left);
     }
     if (left) {
         // 3rd pass: split any leftover budget across remaining children up to each child's limit.
         for (size_t i = 0; i < children.size(); ++i) {
             const auto* child = children[i];
             const ui64 cap = Min(child->GetMemoryLimit(), budget);
-            unsatisfiedDemand[i] = Min(cap - child->*Share, left);
+            unsatisfiedDemand[i] = Min(cap - child->MemoryFairShare, left);
         }
-        FillDemand<Share>(children, unsatisfiedDemand, left);
+        FillDemand<&TTreeElement::MemoryFairShare>(children, unsatisfiedDemand, left);
     }
 }
 
@@ -270,7 +269,7 @@ void TTreeElement::PublishMemoryFairShare() {
     }
 }
 
-void TTreeElement::DistributeMemoryFairShare(double) {
+void TTreeElement::DistributeMemoryFairShare(double reservePercent) {
     std::vector<TTreeElement*> children;
     ForEachChild<TPool>([&](TPool* pool, size_t) {
         if (!dynamic_cast<const TDefaultPool*>(pool)) {
@@ -289,7 +288,7 @@ void TTreeElement::DistributeMemoryFairShare(double) {
         return;
     }
 
-    DistributeMemoryBudget<&TTreeElement::MemoryFairShare>(children, MemoryFairShare);
+    DistributeMemoryBudget(children, MemoryFairShare, reservePercent);
 
     // Precompute a weighted cold-start share for children left with MemoryFairShare == 0
     // (idle or out-demanded) so newly arriving queries can start before the next snapshot
@@ -395,7 +394,7 @@ void TQuery::UpdateCpuBottomUp(ui64 totalCpuLimit, TDuration period) {
     TTreeElement::UpdateCpuBottomUp(totalCpuLimit, period);
 }
 
-ui64 TQuery::UpdateMemoryBottomUp(double reservePercent) {
+ui64 TQuery::UpdateMemoryBottomUp() {
     if (IsClosing()) {
         MemoryDemand = MemoryUsage;
         HasActiveMemoryConsumer = false;
@@ -406,7 +405,7 @@ ui64 TQuery::UpdateMemoryBottomUp(double reservePercent) {
     }
     const ui64 unclampedMemoryDemand = GetMemoryLimit() > 0 ? MemoryDemand : 0;
 
-    TTreeElement::UpdateMemoryBottomUp(reservePercent);
+    TTreeElement::UpdateMemoryBottomUp();
     return unclampedMemoryDemand;
 }
 
@@ -531,27 +530,22 @@ void TPool::UpdateCpuBottomUp(ui64 totalCpuLimit, TDuration period) {
     TTreeElement::UpdateCpuBottomUp(totalCpuLimit, period);
 }
 
-ui64 TPool::UpdateMemoryBottomUp(double reservePercent) {
+ui64 TPool::UpdateMemoryBottomUp() {
     ui64 childrenMemoryDemand = 0;
     ui64 unclampedMemoryDemand = 0;
     bool hasActiveMemoryChild = false;
-    const double childReservePercent = IsLeaf() && !dynamic_cast<const TDefaultPool*>(this) ? reservePercent : 0;
     ForEachChild<TTreeElement>([&](TTreeElement* child, size_t) {
-        const ui64 childUnclampedMemoryDemand = child->UpdateMemoryBottomUp(reservePercent);
+        const ui64 childUnclampedMemoryDemand = child->UpdateMemoryBottomUp();
         unclampedMemoryDemand += Min(childUnclampedMemoryDemand, Infinity() - unclampedMemoryDemand);
         if (!dynamic_cast<const TDefaultPool*>(child)) {
-            const auto* query = dynamic_cast<const TQuery*>(child);
-            const ui64 childDemand = query && !query->IsClosing()
-                ? InflateDemandForMandatoryReserve(child->MemoryDemand, childReservePercent)
-                : child->MemoryDemand;
-            childrenMemoryDemand += Min(childDemand, Infinity() - childrenMemoryDemand);
+            childrenMemoryDemand += Min(child->MemoryDemand, Infinity() - childrenMemoryDemand);
             hasActiveMemoryChild |= child->HasActiveMemoryConsumer;
         }
     });
     MemoryDemand = childrenMemoryDemand;
     HasActiveMemoryConsumer = hasActiveMemoryChild && GetMemoryLimit() > 0;
 
-    TTreeElement::UpdateMemoryBottomUp(reservePercent);
+    TTreeElement::UpdateMemoryBottomUp();
     return unclampedMemoryDemand;
 }
 
@@ -562,9 +556,16 @@ void TPool::DistributeMemoryFairShare(double reservePercent) {
     }
 
     std::vector<TTreeElement*> children;
+    ui64 remainingMemoryShare = MemoryFairShare;
     ui64 closingMemoryUsage = 0;
     ForEachChild<TQuery>([&](TQuery* query, size_t) {
         if (query->IsClosing()) {
+            const ui64 reserved = Min(query->MemoryUsage, remainingMemoryShare);
+            query->MemoryFairShare = reserved;
+            query->MemoryStartShare = reserved;
+            if (remainingMemoryShare != Infinity()) {
+                remainingMemoryShare -= reserved;
+            }
             closingMemoryUsage += Min(query->MemoryUsage, Infinity() - closingMemoryUsage);
         } else {
             children.push_back(query);
@@ -574,7 +575,7 @@ void TPool::DistributeMemoryFairShare(double reservePercent) {
     if (children.empty()) {
         return;
     }
-    if (MemoryFairShare == Infinity()) {
+    if (remainingMemoryShare == Infinity()) {
         for (auto* child : children) {
             child->MemoryFairShare = child->GetMemoryLimit();
             child->MemoryStartShare = child->MemoryFairShare;
@@ -582,12 +583,11 @@ void TPool::DistributeMemoryFairShare(double reservePercent) {
         return;
     }
 
-    // Reserve memory still held by closing queries before splitting the remaining leaf-pool budget
-    // among live child queries.
-    const ui64 distributableMemoryShare = MemoryFairShare - Min(closingMemoryUsage, MemoryFairShare);
-    DistributeMemoryBudget<&TTreeElement::MemoryFairShare>(children, distributableMemoryShare, reservePercent);
+    // Closing queries have already reserved their held usage from remainingMemoryShare; split only
+    // the remaining leaf-pool budget among live child queries.
+    DistributeMemoryBudget(children, remainingMemoryShare, reservePercent);
 
-    ui64 memoryStartBudget = MemoryFairShare > 0 ? distributableMemoryShare : MemoryStartShare;
+    ui64 memoryStartBudget = MemoryFairShare > 0 ? remainingMemoryShare : MemoryStartShare;
     if (MemoryFairShare == 0 && memoryStartBudget != Infinity()) {
         memoryStartBudget -= Min(closingMemoryUsage, memoryStartBudget);
     }
@@ -614,7 +614,7 @@ TDefaultPool::TDefaultPool(const NDynamic::TPoolPtr& origin, const std::optional
 {
 }
 
-ui64 TDefaultPool::UpdateMemoryBottomUp(double reservePercent) {
+ui64 TDefaultPool::UpdateMemoryBottomUp() {
     const ui64 poolMemoryDemand = MemoryDemand;
     ui64 childrenMemoryUsage = 0;
     ForEachChild<TQuery>([&](const TQuery* query, size_t) {
@@ -626,19 +626,20 @@ ui64 TDefaultPool::UpdateMemoryBottomUp(double reservePercent) {
         + Min(PendingOptionalDemand, Infinity() - directMemoryUsage);
     const ui64 directMemoryDemand = Max(poolMemoryDemand, directLiveMemoryDemand);
 
-    const ui64 childrenMemoryDemand = TPool::UpdateMemoryBottomUp(reservePercent);
+    const ui64 childrenMemoryDemand = TPool::UpdateMemoryBottomUp();
     MemoryDemand = directMemoryDemand + Min(childrenMemoryDemand, Infinity() - directMemoryDemand);
     return MemoryDemand;
 }
 
 void TDefaultPool::DistributeMemoryFairShare(double) {
-    // Queries in the default pool are not isolated from each other by memory - each is limited
-    // only by the node budget already stored in MemoryFairShare.
+    // Queries in the default pool are not isolated from each other by memory - like TDefaultPool
+    // itself, active queries stay unbounded at the leaf and are bounded dynamically by TRoot.
     ForEachChild<TQuery>([&](TQuery* query, size_t) {
-        if (!query->IsClosing() && query->GetMemoryLimit() > 0) {
-            query->MemoryFairShare = MemoryFairShare;
-            query->MemoryStartShare = MemoryFairShare;
-        }
+        const ui64 share = query->GetMemoryLimit() == 0
+            ? 0
+            : (query->IsClosing() ? query->MemoryUsage : Infinity());
+        query->MemoryFairShare = share;
+        query->MemoryStartShare = share;
     });
 }
 
@@ -687,7 +688,7 @@ TQueriesToResume TRoot::Update(const TRootPtr& previous) {
     UpdateCpuTopDown();
 
     const double reservePercent = StaticTree ? StaticTree->MandatoryMemoryReservePercent : 0;
-    TotalMemoryDemand = UpdateMemoryBottomUp(reservePercent);
+    TotalMemoryDemand = UpdateMemoryBottomUp();
 
     // Default pools use the node budget but do not compete for a named pool's share.
     const ui64 memoryLimit = Min<ui64>(GetMemoryLimit(), TotalMemoryLimit);

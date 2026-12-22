@@ -65,11 +65,13 @@ i64 CalculateAvailability(ui64 usage, ui64 limit) {
 TSchedulableMemory::TSchedulableMemory(const TQueryPtr& query)
     : Leaf(query)
     , DemandLeaf(query.get())
+    , SubtreeLeaf(query.get())
 {
     Y_ENSURE(query);
     auto* pool = query->GetParent();
     Root = FindRoot(pool);
     if (dynamic_cast<const TDefaultPool*>(pool)) {
+        SubtreeLeaf = pool;
         SkippedDatabase = pool->GetParent();
     }
 }
@@ -77,6 +79,7 @@ TSchedulableMemory::TSchedulableMemory(const TQueryPtr& query)
 TSchedulableMemory::TSchedulableMemory(const TPoolPtr& pool)
     : Leaf(pool)
     , DemandLeaf(dynamic_cast<TDefaultPool*>(pool.get()))
+    , SubtreeLeaf(pool.get())
     , SkippedDatabase(pool ? pool->GetParent() : nullptr)
 {
     Y_ENSURE(DemandLeaf, "Pool-level TSchedulableMemory without a query is only allowed for the default pool");
@@ -98,51 +101,61 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional, bool trackP
     }
 
     TTreeElement* leaf = Leaf.get();
-    TTreeElement* failed = nullptr;
     const auto recordOptionalRefusal = [&]() {
         if (optional && trackPendingDemand) {
             SetPendingOptionalDemand(bytes);
         }
     };
 
-    if (optional && !SkippedDatabase) {
-        // Check the elastic ceiling on the leaf's own share and on any ancestor subtree whose
-        // nominal share is compressed by sibling overshoot or an unpropagated limit shrink, while
-        // keeping compliant subtrees isolated from peers using their own mandatory cushions.
-        if (bytes <= static_cast<ui64>(std::numeric_limits<i64>::max()) && GetAvailability() < static_cast<i64>(bytes)) {
-            recordOptionalRefusal();
-            return false;
-        }
-        if (!TryIncrease(leaf->MemoryUsage, bytes, GetElasticLimit(leaf->MemoryFairShare))) {
-            recordOptionalRefusal();
-            return false;
-        }
-        for (TTreeElement* node = NextParent(leaf); node; node = NextParent(node)) {
-            if (!TryIncrease(node->MemoryUsage, bytes, node->MemoryFairShare)) {
-                failed = node;
-                break;
+    if (optional && bytes <= static_cast<ui64>(std::numeric_limits<i64>::max())
+        && GetAvailability() < static_cast<i64>(bytes))
+    {
+        recordOptionalRefusal();
+        return false;
+    }
+
+    const ui64 leafShare = leaf->MemoryFairShare;
+    if (!TryIncrease(leaf->MemoryUsage, bytes, optional ? GetElasticLimit(leafShare) : leafShare)) {
+        recordOptionalRefusal();
+        return false;
+    }
+
+    TTreeElement* failed = nullptr;
+    const TTreeElement* boundedChild = SubtreeLeaf;
+    for (TTreeElement* node = NextParent(leaf); node; node = NextParent(node)) {
+        const ui64 parentShare = node->MemoryFairShare;
+        ui64 limit = parentShare;
+        if (optional && parentShare != NHdrf::Infinity()) {
+            const ui64 childUsageAfter = boundedChild->MemoryUsage;
+            const ui64 childUsageBefore = childUsageAfter > bytes ? childUsageAfter - bytes : 0;
+            const ui64 parentUsageBefore = node->MemoryUsage;
+            const ui64 siblingsUsage = parentUsageBefore > childUsageBefore
+                ? parentUsageBefore - childUsageBefore : 0;
+            const ui64 childReachable = parentShare > siblingsUsage
+                ? parentShare - siblingsUsage : 0;
+            if (childReachable < boundedChild->MemoryFairShare) {
+                limit = Min(parentShare, siblingsUsage + GetElasticLimit(childReachable));
             }
         }
-    } else {
-        for (TTreeElement* node = leaf; node; node = NextParent(node)) {
-            const ui64 share = node->MemoryFairShare;
-            const ui64 limit = optional ? GetElasticLimit(share) : share;
-            if (!TryIncrease(node->MemoryUsage, bytes, limit)) {
-                failed = node;
-                break;
-            }
+        if (!TryIncrease(node->MemoryUsage, bytes, limit)) {
+            failed = node;
+            break;
+        }
+        if (parentShare != NHdrf::Infinity()) {
+            boundedChild = node;
         }
     }
 
     if (failed) {
         for (TTreeElement* node = leaf; node != failed; node = NextParent(node)) {
-            node->MemoryUsage -= bytes;
+            [[maybe_unused]] const auto prevUsage = node->MemoryUsage.fetch_sub(bytes);
+            Y_DEBUG_ABORT_UNLESS(prevUsage >= bytes);
         }
         recordOptionalRefusal();
         return false;
     }
 
-    if (optional && !SkippedDatabase && GetAvailability() < 0) {
+    if (optional && GetAvailability() < 0) {
         for (TTreeElement* node = leaf; node; node = NextParent(node)) {
             [[maybe_unused]] const auto prevUsage = node->MemoryUsage.fetch_sub(bytes);
             Y_DEBUG_ABORT_UNLESS(prevUsage >= bytes);
@@ -229,18 +242,11 @@ void TSchedulableMemory::ClearPendingOptionalDemand() {
 }
 
 i64 TSchedulableMemory::GetAvailability() const {
-    const TTreeElement* boundedChild = Leaf.get();
-    if (SkippedDatabase) {
-        i64 availability = std::numeric_limits<i64>::max();
-        for (const TTreeElement* node = boundedChild; node; node = NextParent(node)) {
-            availability = Min(availability, CalculateAvailability(
-                node->MemoryUsage, GetElasticLimit(node->MemoryFairShare)));
-        }
-        return availability;
-    }
-
+    const TTreeElement* leaf = Leaf.get();
     i64 availability = CalculateAvailability(
-        boundedChild->MemoryUsage, GetElasticLimit(boundedChild->MemoryFairShare));
+        leaf->MemoryUsage, GetElasticLimit(leaf->MemoryFairShare));
+
+    const TTreeElement* boundedChild = SubtreeLeaf;
     for (const TTreeElement* node = boundedChild; ; ) {
         const TTreeElement* parent = NextParent(node);
         if (!parent) {

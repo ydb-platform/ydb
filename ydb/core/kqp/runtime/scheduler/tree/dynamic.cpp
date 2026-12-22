@@ -90,6 +90,10 @@ void TQuery::CreateSnapshot(const NSnapshot::TPool& pool) {
     if (ReadOnly) {
         snapshot->MemoryLimit = 0;
         MemoryFairShare = 0;
+    } else if (dynamic_cast<const NSnapshot::TDefaultPool*>(&pool)) {
+        snapshot->MemoryFairShare = Infinity();
+        snapshot->MemoryStartShare = Infinity();
+        MemoryFairShare = Infinity();
     } else {
         const ui64 memoryShare = pool.MemoryFairShare > 0 ? pool.MemoryFairShare : pool.MemoryStartShare;
         snapshot->MemoryFairShare = memoryShare;

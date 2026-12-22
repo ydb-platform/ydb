@@ -35,7 +35,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         virtual void UpdateCpuBottomUp(ui64 totalCpuLimit, TDuration period);
         void UpdateCpuTopDown();
         // Returns unclamped memory demand of the subtree (including default pools).
-        virtual ui64 UpdateMemoryBottomUp(double reservePercent);
+        virtual ui64 UpdateMemoryBottomUp();
         void UpdateMemoryTopDown(double reservePercent);
         void PublishQuerySnapshots(TQueriesToResume& queriesToResume);
 
@@ -52,7 +52,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         explicit TQuery(const NDynamic::TQueryPtr& origin);
 
         void UpdateCpuBottomUp(ui64 totalCpuLimit, TDuration period) override;
-        ui64 UpdateMemoryBottomUp(double reservePercent) override;
+        ui64 UpdateMemoryBottomUp() override;
         NDynamic::TQueryPtr PublishSnapshot();
 
         bool IsDetached() const {
@@ -88,7 +88,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         bool ResumeOne(NDynamic::TQuery* preferred = nullptr) const;
         void AccountSnapshotDuration(TDuration period) override;
         void UpdateCpuBottomUp(ui64 totalCpuLimit, TDuration period) override;
-        ui64 UpdateMemoryBottomUp(double reservePercent) override;
+        ui64 UpdateMemoryBottomUp() override;
 
     protected:
         void DistributeMemoryFairShare(double reservePercent) override;
@@ -99,7 +99,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
     public:
         TDefaultPool(const NDynamic::TPoolPtr& origin, const std::optional<TPoolCounters>& counters, const NStatic::TPoolPtr& pool = {});
 
-        ui64 UpdateMemoryBottomUp(double reservePercent) override;
+        ui64 UpdateMemoryBottomUp() override;
 
         ui64 PendingOptionalDemand = 0;
 

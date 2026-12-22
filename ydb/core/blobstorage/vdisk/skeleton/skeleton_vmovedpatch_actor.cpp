@@ -201,6 +201,7 @@ namespace NKikimr {
                     return;
                 }
 
+                OOSStatus = {result->StatusFlags.Raw, result->ApproximateFreeSpaceShare};
                 SendResponseAndDie(ctx, NKikimrProto::OK);
             }
 

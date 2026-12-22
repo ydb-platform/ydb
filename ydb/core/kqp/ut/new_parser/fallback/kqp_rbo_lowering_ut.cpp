@@ -395,6 +395,22 @@ Y_UNIT_TEST_SUITE(KqpNewYqlRboLowering) {
         }
     }
 
+    Y_UNIT_TEST(SetPresentationHintsFollowOuterSort) {
+        for (const TString op : {"UNION ALL", "UNION", "INTERSECT", "EXCEPT"}) {
+            for (const bool sorted : {false, true}) {
+                TFixture f;
+                auto root = f.Run("SELECT value AS z, id AS a FROM t " + op
+                    + " SELECT value AS z, id AS a FROM t" + (sorted ? " ORDER BY a;" : ";"));
+                const auto& columns = root->GetColumns().Items();
+                UNIT_ASSERT_VALUES_EQUAL(columns.size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(columns[0].second, "z");
+                UNIT_ASSERT_VALUES_EQUAL(columns[1].second, "a");
+                UNIT_ASSERT_VALUES_EQUAL(root->GetQueryColumns(),
+                    sorted ? TVector<TString>{} : (TVector<TString>{"z", "a"}));
+            }
+        }
+    }
+
     Y_UNIT_TEST(SetProjectionOrderSurvivesTypeRecomputation) {
         for (const TString op : {"UNION ALL", "UNION", "INTERSECT", "EXCEPT"}) {
             TFixture f;

@@ -354,7 +354,19 @@ namespace NKikimr::NBlobDepot {
         }
 #undef FORWARD_STORAGE_PROXY
 
+        bool IsRecommissioning() const {
+            return Recommissioning || (GroupInfo &&
+                GroupInfo->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING);
+        }
+
         void PassAway() override {
+            if (IsRecommissioning()) {
+                // NodeWarden installs the replacement service before retiring this agent.
+                const auto proxy = TActivationContext::ActorSystem()->LookupLocalService(MakeBlobStorageProxyID(VirtualGroupId));
+                if (proxy && proxy != SelfId()) {
+                    ForwardPendingEvents();
+                }
+            }
             ClearPendingEventQueue("BlobDepot agent destroyed");
             // Destruction releases outstanding subrequests. Normal PUT error cleanup can also issue
             // new tablet requests, so shutdown only needs to send each client's terminal reply.
@@ -383,6 +395,10 @@ namespace NKikimr::NBlobDepot {
 
         void Handle(TEvBlobStorage::TEvConfigureProxy::TPtr ev) {
             bool done = false;
+            if (const auto& id = ev->Get()->PhysicalProxyId) {
+                Y_ABORT_UNLESS(!ProxyId);
+                ProxyId = id;
+            }
             GroupInfo = ev->Get()->Info;
             if (const auto& info = GroupInfo) {
                 Y_ABORT_UNLESS(info->BlobDepotId);
@@ -455,6 +471,9 @@ namespace NKikimr::NBlobDepot {
 
         TIntrusivePtr<TBlobStorageGroupInfo> GroupInfo;
         bool ManagedBridgeChild = false;
+        bool Recommissioning = false;
+        std::unique_ptr<TEvBlobDepot::TEvPushNotifyResult> PendingRecommissionAck;
+        NKikimrBlobDepot::ERecommissionAdmission RecommissionAdmission = NKikimrBlobDepot::RECOMMISSION_OPEN;
         ui32 BlobDepotGeneration = 0;
         std::optional<ui32> DecommitGroupId;
         NKikimrBlobStorage::TPDiskSpaceColor::E SpaceColor = {};
@@ -534,6 +553,7 @@ namespace NKikimr::NBlobDepot {
             bool CheckLocalBridgeGeneration();
             void IssueGenerationCheck();
             void SendSuccess(std::unique_ptr<IEventBase> response);
+            void ReleaseCharge(size_t bytes);
             ui32 BlockChecksRemain = 3;
             NWilson::TSpan Span;
 
@@ -691,7 +711,9 @@ namespace NKikimr::NBlobDepot {
         template<ui32 EventType> TQuery *CreateQuery(std::unique_ptr<IEventHandle> ev, TMonotonic received);
         void HandleStorageProxy(TAutoPtr<IEventHandle> ev);
 
+        bool CanReadWhileDraining(IEventHandle& ev) const;
         void HandlePendingEvent();
+        void ForwardPendingEvents();
         void HandleProcessPendingEvent();
         TPendingEvent ExtractPendingEvent(TPendingEventQueue::iterator it);
         void ExpirePendingEvent(TPendingEventQueue::iterator it);

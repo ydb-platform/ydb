@@ -18,4 +18,5 @@ message TProjectSettings {
     reserved "LangVer";
     optional bytes Attributes = 4; // binary yson
     repeated TFile Files = 5;
+    optional bytes Parameters = 6; // binary yson
 }

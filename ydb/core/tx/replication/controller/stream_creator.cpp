@@ -11,6 +11,7 @@
 #include <ydb/core/util/proto_duration.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public/topic_parser.h>
 
 #include <library/cpp/json/json_writer.h>
 
@@ -281,8 +282,9 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         }
 
         const auto& consumers = result.GetTopicDescription().GetConsumers();
+        const auto consumerName = NPersQueue::ConvertNewConsumerName(SrcConsumerName);
         const auto consumer = FindIf(consumers, [&](const auto& consumer) {
-            return consumer.GetConsumerName() == SrcConsumerName;
+            return NPersQueue::ConvertNewConsumerName(consumer.GetConsumerName()) == consumerName;
         });
 
         if (consumer != consumers.end() && VerifyConsumerSettings) {
@@ -292,6 +294,13 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
                 return Reply(NYdb::TStatus(NYdb::EStatus::PRECONDITION_FAILED, std::move(issues)));
             }
             return AlterTopic(ETopicOperation::SetRetention);
+        }
+
+        if (consumer == consumers.end() && VerifyConsumerSettings) {
+            // A describe right after the add can be stale: add the consumer again.
+            TopicOperation = ETopicOperation::CreateConsumer;
+            Become(&TThis::StateAlterTopic);
+            return Retry();
         }
 
         if (consumer != consumers.end()) {

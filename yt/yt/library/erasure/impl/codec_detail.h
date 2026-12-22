@@ -30,7 +30,7 @@ public:
 
     const TCodecParams& GetParams() const override;
 
-    std::vector<TSharedRef> Encode(const std::vector<TSharedRef>& blocks) const override;
+    std::vector<TSharedRef> Encode(TRange<TSharedRef> blocks) const override;
     std::vector<TSharedRef> Decode(
         const std::vector<TSharedRef>& blocks,
         const TPartIndexList& erasedIndices) const override;

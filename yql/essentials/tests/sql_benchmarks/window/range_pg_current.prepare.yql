@@ -1,0 +1,5 @@
+SELECT
+    ToPg(CAST(index / 4 AS Int32)) AS key
+FROM
+    Input
+;

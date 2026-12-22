@@ -15,7 +15,6 @@
 
 #include <ydb/core/base/bridge.h>
 #include <ydb/core/util/backoff.h>
-#include <library/cpp/json/json_value.h>
 #include <util/generic/hash_multi_map.h>
 #include <ydb/core/mind/bscontroller/group_mapper.h>
 
@@ -85,6 +84,14 @@ namespace NKikimr::NStorage {
             && config.GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
     }
 
+    inline bool IsVotingExit(const NKikimrBlobStorage::TStorageConfig& config) {
+        return RequiresCommitBarrier(config) && config.GetPrevConfig().GetGeneration() && !config.HasClusterState()
+            && config.GetSelfManagementConfig().GetEnabled() && !config.GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
+    }
+
+    bool StageLegacyCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
+        const NKikimrBlobStorage::TStorageConfig& config);
+
     // The staged record may only be written after the root confirms this exact checkpoint as fresh.
     bool StageReplicaCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
         const NKikimrBlobStorage::TStorageConfig& config, ui32 nodeId, const TString& path);
@@ -97,6 +104,13 @@ namespace NKikimr::NStorage {
 
     inline bool HasConfigBallot(const NKikimrBlobStorage::TPDiskMetadataRecord& record) {
         return record.HasPromisedBallot() || record.HasAcceptedBallot();
+    }
+
+    inline bool ShouldStageLegacyCheckpoint(const TEvNodeWardenWriteMetadata& write,
+            const NKikimrBlobStorage::TPDiskMetadataRecord& current) {
+        const auto& published = write.Record.GetCommittedStorageConfig();
+        return write.IsCheckpoint && !IsVotingConfig(published) && (IsVotingExit(published)
+            || IsVotingConfig(current.GetCommittedStorageConfig()) || (!HasConfigBallot(current) && HasConfigBallot(write.Record)));
     }
 
     void SetStorageConfigParent(NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig& parent);
@@ -164,6 +178,7 @@ namespace NKikimr::NStorage {
                EvLeasesRetired,
                EvBeat,
                EvPileLeaseGate,
+               EvPDiskRestarted,
             };
 
             struct TEvUpdateBridgeFeatureRequirement
@@ -392,11 +407,11 @@ namespace NKikimr::NStorage {
 
         // currently active storage config
         TStorageConfigPtr StorageConfig;
-        TString MainConfigYaml; // the part we have to push (unless this is storage-only) to console
+        TStorageConfigPtr RecoveredLegacyBase; // published after voting ended, pending full proposal recovery
+        TString MainConfigYaml; // YAML sent to Console
         std::optional<ui64> MainConfigYamlVersion;
-        TString MainConfigFetchYaml; // the part we would get is we fetch from console
+        TString MainConfigFetchYaml; // YAML returned by Console
         ui64 MainConfigFetchYamlHash = 0;
-        std::optional<TString> StorageConfigYaml; // set if dedicated storage yaml is enabled; otherwise nullopt
 
         // base config from config file
         TStorageConfigPtr BaseConfig;
@@ -616,6 +631,12 @@ namespace NKikimr::NStorage {
 
     public:
         class TDistconfBridgeConnectionCheckerActor;
+
+        struct TEvPDiskRestarted : TEventLocal<TEvPDiskRestarted, TEvPrivate::EvPDiskRestarted> {
+            TString Path;
+            explicit TEvPDiskRestarted(const TString& path) : Path(path) {}
+        };
+        void CheckVoterAfterRestart(const TString& path);
 
     public:
         static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
@@ -1264,7 +1285,8 @@ namespace NKikimr::NStorage {
     std::optional<TString> DecomposeConfig(const TString& configComposite, TString *mainConfigYaml,
         ui64 *mainConfigVersion, TString *mainConfigFetchYaml);
 
-    std::optional<TString> GetStorageYaml(const NKikimrBlobStorage::TStorageConfig& config);
+    inline constexpr char UnsupportedStorageYaml[] = "Dedicated storage configuration (storage.yaml) is no longer supported. "
+        "Switch to a single config.yaml with the previous version before upgrading.";
 
     void UpdateClusterStateGuid(NKikimrBridge::TClusterState *clusterState);
 
@@ -1323,11 +1345,6 @@ namespace NKikimr::NStorage {
     // resolved.
     std::optional<TBridgePileId> ResolveNodePileId(const std::optional<NKikimrBridge::TPileRegistry>& registry,
         const TNodeLocation& location);
-
-    // Bridge config nodes get from the main config merged with the storage one, where the main config has precedence;
-    // storageConfig is null when there is no dedicated storage config. Empty when neither of them has the section.
-    NKikimrConfig::TBridgeConfig GetMergedBridgeConfig(const NJson::TJsonValue& mainConfig,
-        const NJson::TJsonValue *storageConfig, bool allowUnknownFields);
 
     std::optional<TString> ValidateBackupPileConfig(NKikimrBridge::EPileType type,
         const NKikimrBridge::TBackupPileConfig *backup);

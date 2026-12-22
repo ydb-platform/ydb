@@ -1018,6 +1018,25 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
             }
         }
 
+        // With conjuncts after the lookup, the first N index rows may yield fewer than N result rows, so the
+        // index read cannot be limited. Instead read the single range in the sort order, keep the order through the
+        // lookup and let a limit above the filter stop the stream.
+        const IOperator* orderedStreamSort = nullptr;
+
+        ESortDir orderedStreamDir = ESortDir::None;
+        if (!lookupConjuncts.empty() && top.Sort && kqpCtx.Config->OrderPreservingLookupJoinEnabled()
+            && CanEvaluateRowReadLimit(*top.Sort->LimitCond) && rangeInfo && rangeInfo->ExpectedMaxRanges
+            && *rangeInfo->ExpectedMaxRanges == 1) {
+
+            const auto ascending = GetKeyReadDirection(top.Sort->GetSortElements());
+            const auto count = MatchSortToKey(sortColumns, winner.KeyColumns, rangeInfo->PointPrefixLen);
+            if (ascending && count && (*ascending || !kqpCtx.IsScanQuery())) {
+                orderedStreamSort = top.Sort;
+                orderedStreamDir = *ascending ? ESortDir::Asc : ESortDir::Desc;
+                YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Ordered index lookup stream for the top sort over " << lookupIndexMeta->Name;
+            }
+        }
+
         if (!lookupConjuncts.empty() || !CanPushIndexTopSort(top, *lookupIndexMeta)) {
             top = {};
         } else {
@@ -1044,7 +1063,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
 
         auto indexRead = MakeIntrusive<TOpRead>(read->Alias, std::move(indexColumns), GetStorageType(*lookupIndexMeta),
                                                 BuildTableCallable(*lookupIndexMeta, read->Pos, ctx), nullptr, nullptr,
-                                                std::move(rangeInfo), std::nullopt, ESortDir::None, read->Props, read->Pos);
+                                                std::move(rangeInfo), std::nullopt, orderedStreamDir, read->Props, read->Pos);
 
         TIntrusivePtr<IOperator> indexFilter = std::move(indexRead);
         if (!indexConjuncts.empty()) {
@@ -1063,6 +1082,16 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
         TOpTableLookup::TLookupKeys lookupKeys;
         for (const auto& pk : mainMeta.KeyColumnNames) {
             lookupKeys.Append(indexIds.at(pk), pk);
+        }
+
+        if (orderedStreamSort) {
+            // Only the join strategy of the stream lookup keeps the input order. The conjuncts filter the
+            // fetched rows inside the lookup stage, and the inner join drops the rows they reject.
+            auto joinLookup = MakeIntrusive<TOpTableLookup>(std::move(indexFilter), read->Pos, read->GetTable(), read->GetColumns(),
+                                                            std::move(lookupKeys), "Inner", MakeConjunction(lookupConjuncts), std::nullopt);
+            auto lookupJoin = MakeIntrusive<TOpIndexLookupJoin>(std::move(joinLookup), read->Pos, "Inner", TJoinIUs{});
+            lookupJoin->SatisfiesTopSort = orderedStreamSort;
+            return lookupJoin;
         }
 
         auto lookup = MakeIntrusive<TOpTableLookup>(std::move(indexFilter), read->Pos, read->GetTable(), read->GetColumns(),
@@ -1097,12 +1126,13 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
 
         if (winnerIdx == 0 && !forcedIndexMeta && lookupJoinCanUsePrefixes
             && read->GetTableStorageType() == NYql::EStorageType::RowStorage && !pointPrefixes.empty()) {
-            // Annotated in place and the input returned: the plan, its types and metadata do not change
             read->RangeInfo = TOpRead::TRangeInfo {
                 .KeyColumns = mainMeta.KeyColumnNames,
                 .PointPrefixes = std::move(pointPrefixes),
                 .MainTable = mainMeta.Name,
             };
+            return MakeIntrusive<TOpFilter>(filter->GetInput(), filter->Pos, filter->Props,
+                                            filter->GetFilterExpression(), filter->PartiallyPushedDown);
         }
 
         return input;
@@ -1175,6 +1205,23 @@ bool TSelectIndexForTopSortRule::QuickMatch(const TIntrusivePtr<IOperator>& inpu
 // which takes the sort into account as well. A read of the index named by VIEW reads that index.
 TIntrusivePtr<IOperator> TSelectIndexForTopSortRule::SimpleMatchAndApply(const TIntrusivePtr<IOperator>& input, TRBOContext& rboCtx, TPlanProps& props) {
     const auto sort = CastOperator<TOpSort>(input);
+    if (sort->InputOrdered) {
+        return input;
+    }
+    {
+        // The range pushdown built an ordered lookup stream for this sort. The sort stays, so that its propagation
+        // through the stages installs a merge connection over the tasks, and then becomes a limit in each task.
+        auto current = sort->GetInput();
+        while (current->Kind == EOperator::Map && current->Parents.size() == 1) {
+            current = current->GetChild(0);
+        }
+
+        if (current->Kind == EOperator::IndexLookupJoin && CastOperator<TOpIndexLookupJoin>(current)->SatisfiesTopSort == sort.Get()) {
+            YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Top sort over an ordered index lookup stream";
+            sort->InputOrdered = true;
+            return input;
+        }
+    }
     const auto direction = GetKeyReadDirection(sort->GetSortElements());
     if (!direction) {
         return input;

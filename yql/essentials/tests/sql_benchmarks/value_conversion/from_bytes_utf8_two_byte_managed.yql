@@ -1,0 +1,5 @@
+SELECT
+    FromBytes(operand, Utf8) AS result
+FROM
+    Input
+;

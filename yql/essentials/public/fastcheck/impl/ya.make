@@ -10,6 +10,7 @@ PEERDIR(
     yql/essentials/public/fastcheck/abi/impl
     yql/essentials/public/fastcheck/abi/interface
     yql/essentials/public/fastcheck/abi/serialization
+    yql/essentials/public/fastcheck/metadata/impl
     yql/essentials/public/udf_meta/interface
 )
 

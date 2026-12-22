@@ -14,6 +14,7 @@ private:
 
     const TEvColumnShard::TEvInternalScan::TPtr InternalScanEvent;
     const TScanTarget Target;
+    std::shared_ptr<NColumnShard::TLockSharingInfo> ScanLock;
     const ui32 ScanGen = 1;
     const ui32 ScanId = 1;
 

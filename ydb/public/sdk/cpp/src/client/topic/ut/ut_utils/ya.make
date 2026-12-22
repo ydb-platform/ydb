@@ -2,6 +2,7 @@ LIBRARY()
 
 SRCS(
     reader_metrics_fixtures.h
+    reader_metrics_registry.h
     topic_sdk_test_setup.cpp
     topic_sdk_test_setup.h
     txusage_fixture.cpp
@@ -15,6 +16,7 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/topic
     ydb/public/sdk/cpp/src/client/query
     ydb/public/sdk/cpp/src/client/table
+    ydb/public/sdk/cpp/src/library/grpc/client
     ydb/public/sdk/cpp/src/client/persqueue_public/ut/ut_utils
     ydb/public/sdk/cpp/tests/integration/topic/utils
 

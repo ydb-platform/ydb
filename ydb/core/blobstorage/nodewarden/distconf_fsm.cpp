@@ -683,6 +683,9 @@ namespace NKikimr::NStorage {
             needsCommit = !published && RequiresCommitBarrier(*config);
         }
 
+        if (persistedConfig && persistedConfig->HasCompressedStorageYaml()) {
+            return {.ErrorReason = UnsupportedStorageYaml};
+        }
         const NKikimrBlobStorage::TStorageConfig *recoveryProposal = nullptr;
         if ((!persistedConfig || !persistedConfig->GetGeneration())
             && std::ranges::any_of(persistentConfigs | std::views::values, [&](const auto& info) {
@@ -1060,9 +1063,12 @@ namespace NKikimr::NStorage {
                 const auto *previous = !proposition.Committing && proposition.MindPrev ? proposition.Base.get() : nullptr;
                 return HasConfigQuorum(proposition.StorageConfig, successfulDisks, TBridgePileId(), *Cfg, previous, &err);
             }
-            return proposition.Committing
+            if (publishOnAccept) {
+                return true;
+            }
+            return proposition.Committing || IsVotingExit(proposition.StorageConfig)
                 ? HasCommitQuorum(proposition.StorageConfig, target, successfulDisks, *Cfg, &err)
-                : publishOnAccept || HasVoterMajority(source, successfulDisks, &err);
+                : HasVoterMajority(source, successfulDisks, &err);
         };
         if (!IsPropositionCurrent(proposition) || (proposition.Ballot && (!Scepter || Binding
                 || TStorageConfigMeta(*StorageConfig) != TStorageConfigMeta(*proposition.RootConfigAtStart)))) {
@@ -1103,13 +1109,14 @@ namespace NKikimr::NStorage {
                 ConfigRecoveryRequired = false;
             }
             ApplyCommittedStorageConfig(proposition.StorageConfig);
-            if (sameVoters && UsesConfigBallot(proposition.StorageConfig)
+            if (sameVoters && proposition.Mode == EPropositionMode::Normal && UsesConfigBallot(proposition.StorageConfig)
                     && VotingLayout.GetGeneration() == proposition.StorageConfig.GetGeneration()) {
                 PreparedBallot.emplace(TPreparedBallot{*proposition.Ballot, TStorageConfigMeta(proposition.StorageConfig)});
             }
 
             // this proposition came from actor -- we notify that actor and finish operation
-            Send(proposition.ActorId, new TEvPrivate::TEvConfigProposed(std::move(proposition.StorageConfig), proposition.Ballot.has_value()));
+            const bool ballotCommitted = proposition.Ballot && UsesConfigBallot(proposition.StorageConfig);
+            Send(proposition.ActorId, new TEvPrivate::TEvConfigProposed(std::move(proposition.StorageConfig), ballotCommitted));
         } else {
             YDB_LOG_DEBUG("No quorum for ProposedStorageConfig",
                 {"marker", "NWDC47"},
@@ -1273,8 +1280,8 @@ namespace NKikimr::NStorage {
         if (task.Request.HasProposeStorageConfig()) {
             const auto& request = task.Request.GetProposeStorageConfig();
             const auto& proposed = request.GetConfig();
-            if (!request.GetSupportsDataCenterQuorum() && (HasExcludedDataCenters(*StorageConfig)
-                    || RequiresDataCenterQuorumSupport(proposed))) {
+            if (proposed.HasCompressedStorageYaml() || (!request.GetSupportsDataCenterQuorum()
+                    && (HasExcludedDataCenters(*StorageConfig) || RequiresDataCenterQuorumSupport(proposed)))) {
                 TEvGather::TProposeStorageConfig::TStatus *status = task.Response.MutableProposeStorageConfig()->AddStatus();
                 SelfNode.Serialize(status->MutableNodeId());
                 status->SetStatus(TEvGather::TProposeStorageConfig::ERROR);

@@ -11,8 +11,10 @@
 #include <ydb/core/kqp/opt/rbo/kqp_operator.h>
 #include <ydb/core/kqp/opt/rbo/kqp_plan_conversion_utils.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo.h>
+#include <ydb/core/kqp/opt/rbo/kqp_rbo_cbo.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_rules.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_utils.h>
+#include <ydb/core/kqp/opt/rbo/rules/kqp_cbo_trees.h>
 #include <ydb/core/kqp/ut/rbo/kqp_rbo_test_helpers.h>
 #include <ydb/core/kqp/opt/rbo/traces/kqp_rbo_trace_output.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
@@ -580,6 +582,29 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         filter->ComputeMetadata(f.RboCtx, f.Props);
         UNIT_ASSERT(map->Props.Metadata->ShuffledByColumns.Items().empty());
         UNIT_ASSERT(filter->Props.Metadata->ShuffledByColumns.Items().empty());
+    }
+
+    Y_UNIT_TEST(ReverseBlockJoinPreservesRequestedShuffleOrder) {
+        NTests::TIdTestContext f;
+        const auto a = f.Id(), b = f.Id(), x = f.Id(), y = f.Id();
+        auto relation = [&](const TString& name, TUnorderedIUs columns) {
+            return std::make_shared<NOpt::TRBORelOptimizerNode>(
+                TVector<TString>{name}, TOptimizerStatistics{}, f.Read(std::move(columns)));
+        };
+        auto plan = std::make_shared<TJoinOptimizerNode>(relation("L", {a, b}), relation("R", {x, y}),
+            TVector<TJoinColumn>{MakeCBOColumn("L", a), MakeCBOColumn("L", b)},
+            TVector<TJoinColumn>{MakeCBOColumn("R", x), MakeCBOColumn("R", y)},
+            EJoinKind::LeftJoin, EJoinAlgoType::ReverseBlockJoin, false, false);
+        plan->ShuffleLeftSideBy = plan->LeftJoinKeys;
+        plan->ShuffleRightSideBy = plan->RightJoinKeys;
+
+        // A parent join may rely on the requested order even if the scan offers the reverse.
+        auto join = CastOperator<TOpJoin>(ConvertOptimizedTree(plan, {}, f.Pos, f.ExprCtx, f.Props));
+        join->GetLeftInput()->Props.Metadata.emplace().ShuffledByColumns = {b, a};
+        join->GetRightInput()->Props.Metadata.emplace();
+        const auto [left, right] = GetInputPartitioning(*join, true);
+        UNIT_ASSERT((left == TOrderedIUs<>{a, b}));
+        UNIT_ASSERT((right == TOrderedIUs<>{x, y}));
     }
 
     Y_UNIT_TEST(JoinPartitioningFromMetadata) {

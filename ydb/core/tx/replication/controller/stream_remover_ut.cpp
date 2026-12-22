@@ -35,7 +35,7 @@ Y_UNIT_TEST_SUITE(StreamRemover) {
 
         void Allow() {
             UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvPrivate::TEvRequestDropStream>(Parent));
-            Runtime.Send(Remover, Parent, NActors::NewEvent<TEvPrivate::TEvAllowDropStream>());
+            Runtime.Send(Remover, Parent, new TEvPrivate::TEvAllowDropStream());
         }
 
         void Reply(const TActorId& proxy, NYdb::EStatus status) {
@@ -77,7 +77,7 @@ Y_UNIT_TEST_SUITE(StreamRemover) {
         TRemoverSetup setup;
         setup.FailRetryably();
         const auto proxy = setup.Runtime.AllocateEdgeActor();
-        setup.Runtime.Send(setup.Remover, setup.Parent, NActors::NewEvent<TEvPrivate::TEvUpdateYdbProxy>(proxy));
+        setup.Runtime.Send(setup.Remover, setup.Parent, new TEvPrivate::TEvUpdateYdbProxy(proxy));
         setup.Allow();
         setup.Reply(proxy, NYdb::EStatus::SUCCESS);
         setup.Finish();

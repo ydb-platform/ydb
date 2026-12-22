@@ -236,7 +236,7 @@ Y_UNIT_TEST_SUITE(TConsoleConfigDeliveryTests) {
         runtime.Send(IEventHandle::Create(provider, edge,
             NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(yaml)), 0, true);
         runtime.Send(IEventHandle::Create(provider, edge, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateConfigs>(NKikimr::NConsole::TConfigModifications{},
-            IEventHandle::Create(edge, provider, NActors::NewEvent<TEvents::TEvWakeup>()))), 0, true);
+            TAutoPtr<IEventHandle>(IEventHandle::Create(edge, provider, NActors::NewEvent<TEvents::TEvWakeup>())))), 0, true);
         runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(edge, TDuration::Seconds(30));
         runtime.Register(new TProgress(state, counters, recipients), 0, 0);
         for (ui32 id = 1; id <= ClientCount; ++id) {

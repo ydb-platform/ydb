@@ -814,7 +814,7 @@ private:
                 res.LastAllocated + averageDuration - now;
             auto& event = OfflineAllocationEvSchedule[when];
             if (!event) {
-                event = THolder<TEvPrivate::TEvOfflineResourceAllocation>(NActors::NewEvent<TEvPrivate::TEvOfflineResourceAllocation>());
+                event = THolder(NActors::NewEvent<TEvPrivate::TEvOfflineResourceAllocation>());
             }
             double amount = averageAmount;
             if (when) {
@@ -1207,7 +1207,7 @@ private:
     }
 
     THolder<TEvQuota::TEvProxyUpdate> CreateUpdateEvent(TEvQuota::EUpdateState state = TEvQuota::EUpdateState::Normal) const {
-        return THolder<TEvQuota::TEvProxyUpdate>(NActors::NewEvent<TEvQuota::TEvProxyUpdate>(QuoterId, state));
+        return THolder(NActors::NewEvent<TEvQuota::TEvProxyUpdate>(QuoterId, state));
     }
 
     TString PrintResources(const TEvQuota::TEvProxyUpdate& ev) const {

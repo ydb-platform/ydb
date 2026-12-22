@@ -58,7 +58,7 @@ void TFakeNodeWhiteboardService::Handle(TEvConfigsDispatcher::TEvGetConfigReques
     Y_UNUSED(ev);
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableBootstrapConfig()->CopyFrom(BootstrapConfig);
-    auto resp = THolder<TEvConfigsDispatcher::TEvGetConfigResponse>(NActors::NewEvent<TEvConfigsDispatcher::TEvGetConfigResponse>());
+    auto resp = THolder(NActors::NewEvent<TEvConfigsDispatcher::TEvGetConfigResponse>());
     resp->Config = std::make_shared<NKikimrConfig::TAppConfig>(appConfig);
     {
         auto unguard = Unguard(guard);

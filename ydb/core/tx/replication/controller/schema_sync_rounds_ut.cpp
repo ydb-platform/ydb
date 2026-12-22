@@ -202,9 +202,9 @@ void DecorateController(TSchemaSyncEnv& env) {
         DoActorInit(TActivationContext::ActorSystem(), decorator.Get(), controller, {});
         mailbox.AttachActor(controller.LocalId(), decorator.Release());
     }, installed));
-    auto request = THolder<TEvents::TEvResumeRunnable>(NActors::NewEvent<TEvents::TEvResumeRunnable>(nullptr));
+    auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
     request->Item = new TDecoratorInstaller(std::move(installer));
-    runtime.Send(IEventHandle::Create(controller, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
+    runtime.Send(IEventHandle::Create(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)));
 }
 
@@ -244,7 +244,7 @@ public:
                 for (auto& entry : request->ResultSet) {
                     entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::LookupError;
                 }
-                Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(request.Release()));
+                Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(TAutoPtr(request.Release())));
                 return;
             }
             if (matches && Closed->load()) {
@@ -310,7 +310,7 @@ public:
                 ++*Failed;
                 request->ResultSet[0].Status = NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown;
                 request->ErrorCount = 1;
-                Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(request.Release()));
+                Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(TAutoPtr(request.Release())));
                 return;
             }
         }

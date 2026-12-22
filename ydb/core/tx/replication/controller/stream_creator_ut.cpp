@@ -282,7 +282,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         }));
         runtime.EnableScheduleForActor(creator);
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender()));
-        runtime.Send(creator, env.GetSender(), NActors::NewEvent<TEvPrivate::TEvAllowCreateStream>());
+        runtime.Send(creator, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
         const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
         UNIT_ASSERT(result);
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status.GetStatus(),
@@ -468,7 +468,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         }));
         {
             auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
-            env.GetRuntime().Send(ev->Sender, env.GetSender(), NActors::NewEvent<TEvPrivate::TEvAllowCreateStream>());
+            env.GetRuntime().Send(ev->Sender, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
         }
         {
             auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
@@ -654,7 +654,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             .InitialScan = false,
         }));
         auto request = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
-        env.GetRuntime().Send(request->Sender, env.GetSender(), NActors::NewEvent<TEvPrivate::TEvAllowCreateStream>());
+        env.GetRuntime().Send(request->Sender, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
         UNIT_ASSERT(env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender())->Get()->IsSuccess());
 
         const auto stream = env.GetDescription("/Root/Table/Stream");
@@ -691,7 +691,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         }));
         {
             auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
-            env.GetRuntime().Send(ev->Sender, env.GetSender(), NActors::NewEvent<TEvPrivate::TEvAllowCreateStream>());
+            env.GetRuntime().Send(ev->Sender, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
         }
         {
             auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
@@ -740,7 +740,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             .SchemaChanges = true,
         }));
         auto request = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
-        env.GetRuntime().Send(request->Sender, env.GetSender(), NActors::NewEvent<TEvPrivate::TEvAllowCreateStream>());
+        env.GetRuntime().Send(request->Sender, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
         const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
         UNIT_ASSERT(result->Get()->IsSuccess());
         UNIT_ASSERT(result->Get()->SchemaChanges);
@@ -783,7 +783,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
                 .SchemaChanges = schemaChanges,
             }));
             const auto request = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
-            env.GetRuntime().Send(request->Sender, env.GetSender(), NActors::NewEvent<TEvPrivate::TEvAllowCreateStream>());
+            env.GetRuntime().Send(request->Sender, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
             const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
             UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Status.GetIssues().ToString());
             UNIT_ASSERT(!result->Get()->SchemaChanges);
@@ -842,7 +842,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
                 .ConsumerImportant = unlimited,
             }));
             const auto request = runtime.GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
-            runtime.Send(request->Sender, env.GetSender(), NActors::NewEvent<TEvPrivate::TEvAllowCreateStream>());
+            runtime.Send(request->Sender, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
             return runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
         };
         if (quotaEnabled) {
@@ -949,7 +949,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
         void Allow() {
             UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(Parent));
-            Runtime.Send(Creator, Parent, NActors::NewEvent<TEvPrivate::TEvAllowCreateStream>());
+            Runtime.Send(Creator, Parent, new TEvPrivate::TEvAllowCreateStream());
         }
 
         template <typename TResponse>
@@ -1254,11 +1254,11 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         const auto oldRequest = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
         const auto oldProxy = setup.Proxy;
         setup.Proxy = setup.Runtime.AllocateEdgeActor();
-        setup.Runtime.Send(setup.Creator, setup.Parent, NActors::NewEvent<TEvPrivate::TEvUpdateYdbProxy>(setup.Proxy));
+        setup.Runtime.Send(setup.Creator, setup.Parent, new TEvPrivate::TEvUpdateYdbProxy(setup.Proxy));
         const auto request = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
         UNIT_ASSERT_VALUES_UNEQUAL(request->Cookie, oldRequest->Cookie);
         UNIT_ASSERT_VALUES_EQUAL(*TStreamSetup::Settings(request).SetRetentionPeriod_, TDuration::Seconds(1));
-        setup.Runtime.Send(setup.Creator, oldProxy, NActors::NewEvent<TEvents::TEvWakeup>(oldRequest->Cookie));
+        setup.Runtime.Send(setup.Creator, oldProxy, new TEvents::TEvWakeup(oldRequest->Cookie));
         setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(oldRequest->Cookie, NYdb::EStatus::UNAUTHORIZED);
         setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(request->Cookie);
         setup.Finish();

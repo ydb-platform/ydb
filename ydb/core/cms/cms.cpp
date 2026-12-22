@@ -2855,9 +2855,9 @@ void TCms::Handle(TEvBlobStorage::TEvControllerDDiskInfoGetTabletResult::TPtr& e
     SendQueuedDDiskInfoRequests(ctx);
 
     if (ev->Get()->Record.GetStatus() == NKikimrProto::OK) {
-        auto persist = THolder<TEvPrivate::TEvPersistDDiskInfo>(NActors::NewEvent<TEvPrivate::TEvPersistDDiskInfo>());
+        auto persist = NActors::MakeEventUnique<TEvPrivate::TEvPersistDDiskInfo>();
         persist->Record.CopyFrom(ev->Get()->Record);
-        ctx.Send(SelfId(), persist.Release());
+        ctx.Send(SelfId(), persist.release());
     }
 }
 

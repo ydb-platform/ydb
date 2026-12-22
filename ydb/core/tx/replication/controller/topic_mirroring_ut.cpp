@@ -605,7 +605,7 @@ public:
         }));
         Runtime.EnableScheduleForActor(Remover);
         Runtime.GrabEdgeEvent<TEvPrivate::TEvRequestDropStream>(Parent);
-        Runtime.Send(Remover, Parent, NActors::NewEvent<TEvPrivate::TEvAllowDropStream>());
+        Runtime.Send(Remover, Parent, new TEvPrivate::TEvAllowDropStream());
     }
 
     void DenyAndWaitForRetry() {
@@ -621,7 +621,7 @@ public:
     void Regrant() {
         Runtime.GrabEdgeEvent<TEvPrivate::TEvCancelDropStream>(Parent);
         Runtime.GrabEdgeEvent<TEvPrivate::TEvRequestDropStream>(Parent);
-        Runtime.Send(Remover, Parent, NActors::NewEvent<TEvPrivate::TEvAllowDropStream>());
+        Runtime.Send(Remover, Parent, new TEvPrivate::TEvAllowDropStream());
     }
 
     void CheckAmbiguousAbsence() {
@@ -640,7 +640,7 @@ public:
                 children.push_back(topic);
             }
             const auto start = Runtime.GetCurrentTime();
-            Runtime.Send(Remover, Proxy, NActors::NewEvent<TEvYdbProxy::TEvListDirectoryResponse>(
+            Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvListDirectoryResponse(
                 NYdb::NScheme::TListDirectoryResult(NYdb::TStatus(status, {}), parent, std::move(children))));
             Regrant();
             Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
@@ -655,7 +655,7 @@ public:
         Ydb::Topic::DescribeTopicResult proto;
         proto.mutable_self()->mutable_created_at()->set_tx_id(txId);
         proto.mutable_self()->mutable_created_at()->set_plan_step(1);
-        Runtime.Send(Remover, Proxy, NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicResponse>(
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
             NYdb::NTopic::TDescribeTopicResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(proto))));
     }
 
@@ -667,13 +667,13 @@ public:
         topic.Name = "topic";
         topic.Type = NYdb::NScheme::ESchemeEntryType::Topic;
         topic.CreatedAt.TxId = txId;
-        Runtime.Send(Remover, Proxy, NActors::NewEvent<TEvYdbProxy::TEvDescribePathResponse>(
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvDescribePathResponse(
             NYdb::NScheme::TDescribePathResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), topic)));
     }
 
     void DenyDescribe() {
         Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(Proxy);
-        Runtime.Send(Remover, Proxy, NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicResponse>(
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
             NYdb::NTopic::TDescribeTopicResult(NYdb::TStatus(NYdb::EStatus::SCHEME_ERROR, {}), {})));
     }
 
@@ -687,7 +687,7 @@ public:
         topic.Name = "topic";
         topic.Type = NYdb::NScheme::ESchemeEntryType::Topic;
         topic.CreatedAt.TxId = txId;
-        Runtime.Send(Remover, Proxy, NActors::NewEvent<TEvYdbProxy::TEvListDirectoryResponse>(
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvListDirectoryResponse(
             NYdb::NScheme::TListDirectoryResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), parent, {topic})));
     }
 
@@ -718,7 +718,7 @@ public:
 
 private:
     void Reply(NYdb::EStatus status) {
-        Runtime.Send(Remover, Proxy, NActors::NewEvent<TEvYdbProxy::TEvAlterTopicResponse>(NYdb::TStatus(status, {})));
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvAlterTopicResponse(NYdb::TStatus(status, {})));
     }
 
     TTestActorRuntime Runtime;
@@ -1334,7 +1334,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(allocator);
         NTxProxy::TTxProxyServices services;
         services.LeaderPipeCache = pipeCache;
-        runtime.Send(alterer, allocator, NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxIdResult>(100, services, TIntrusivePtr<NTxProxy::TTxProxyMon>{}));
+        runtime.Send(alterer, allocator, new TEvTxUserProxy::TEvAllocateTxIdResult(100, services, {}));
 
         const auto describe = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
         UNIT_ASSERT_VALUES_EQUAL(describe->Get()->Ev->Type(), NSchemeShard::TEvSchemeShard::TEvDescribeScheme::EventType);
@@ -1396,7 +1396,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(allocator);
             NTxProxy::TTxProxyServices services;
             services.LeaderPipeCache = pipeCache;
-            runtime.Send(alterer, allocator, NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxIdResult>(++txId, services, TIntrusivePtr<NTxProxy::TTxProxyMon>{}));
+            runtime.Send(alterer, allocator, new TEvTxUserProxy::TEvAllocateTxIdResult(++txId, services, {}));
 
             const auto describe = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
             auto response = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();

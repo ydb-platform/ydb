@@ -414,13 +414,13 @@ public:
                 .Version = Version + 1,
             };
 
-            auto resp = THolder<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(
+            auto resp = NActors::MakeEventUnique<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(
                 Self->MainYamlConfig,
                 Self->DatabaseYamlConfigs,
                 Self->VolatileYamlConfigs,
-                TargetDatabase));
+                TargetDatabase);
 
-            ctx.Send(Self->ConfigsProvider, resp.Release());
+            ctx.Send(Self->ConfigsProvider, resp.release());
         } else if (Error && !DryRun) {
             if (!SkipAuditLog) {
                 AuditLogReplaceDatabaseConfigTransaction(

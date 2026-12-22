@@ -2161,7 +2161,7 @@ Y_UNIT_TEST_SUITE(TNodeBrokerTest) {
                           1, 2, 3, 4, TStatus::OK, NODE1, epoch.GetNextEnd());
 
         // Compact node broker tables to have page faults on reboot
-        runtime.SendToPipe(MakeNodeBrokerID(), sender, NActors::NewEvent<TEvNodeBroker::TEvCompactTables>(), 0, GetPipeConfigWithRetries());
+        runtime.SendToPipe(MakeNodeBrokerID(), sender, new TEvNodeBroker::TEvCompactTables(), 0, GetPipeConfigWithRetries());
         runtime.SimulateSleep(TDuration::Seconds(1));
 
         // Wait until epoch expiration.

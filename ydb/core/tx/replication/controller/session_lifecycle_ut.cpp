@@ -53,10 +53,10 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
                     ev.Reset();
                 } else if (const auto* original = dynamic_cast<TEvPrivate::TEvResolveSecretResult*>(ev->GetBase())) {
                     // Private event IDs are shared with unrelated actors, including Hive.
-                    auto result = THolder<TEvPrivate::TEvResolveSecretResult>(NActors::NewEvent<TEvPrivate::TEvResolveSecretResult>(
-                        original->ReplicationId, "root@builtin"));
+                    auto result = NActors::MakeEventUnique<TEvPrivate::TEvResolveSecretResult>(
+                        original->ReplicationId, "root@builtin");
                     ev.Reset(IEventHandle::Create(ev->GetRecipientRewrite(), ev->Sender,
-                        result.Release(), 0, ev->Cookie));
+                        result.release(), 0, ev->Cookie));
                     if (Hold) {
                         UNIT_ASSERT(!Pending);
                         Pending = std::move(ev);

@@ -4139,7 +4139,7 @@ Y_UNIT_TEST_SUITE(TConsoleInMemoryConfigSubscriptionTests) {
         };
         auto sync = [&]() {
             send(runtime.Sender, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateConfigs>(NKikimr::NConsole::TConfigModifications{},
-                IEventHandle::Create(runtime.Sender, provider, NActors::NewEvent<TEvents::TEvWakeup>())));
+                TAutoPtr<IEventHandle>(IEventHandle::Create(runtime.Sender, provider, NActors::NewEvent<TEvents::TEvWakeup>()))));
             runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(runtime.Sender);
         };
         auto updateYaml = [&](ui64 version) {

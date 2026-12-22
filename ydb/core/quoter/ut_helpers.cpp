@@ -531,7 +531,7 @@ void TKesusProxyTestSetup::TTestTabletPipeFactory::TTestTabletPipe::SendUpdateCo
 }
 
 THolder<IEventHandle> TKesusProxyTestSetup::TTestTabletPipeFactory::TTestTabletPipe::GetDestroyedEventHandle() {
-    return THolder<IEventHandle>(IEventHandle::Create(Parent->Parent->KesusProxyId, SelfID, NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(KESUS_TABLET_ID, SelfID, SelfID)));
+    return THolder(IEventHandle::Create(Parent->Parent->KesusProxyId, SelfID, NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(KESUS_TABLET_ID, SelfID, SelfID)));
 }
 
 } // namespace NKikimr

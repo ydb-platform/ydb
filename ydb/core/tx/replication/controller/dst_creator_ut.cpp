@@ -3055,7 +3055,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         auto& entry = request->ResultSet.front();
         entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
         entry.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(domain, domain);
-        runtime.Send(creator, schemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(request)));
+        runtime.Send(creator, schemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(std::move(request)));
 
         auto describe = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(proxy);
         Ydb::Topic::DescribeTopicResult topic;
@@ -3088,7 +3088,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             if (localClusterKnown) {
                 clusters->LocalCluster = &clusters->Clusters.back();
             }
-            auto response = THolder<TEvClusterTracker::TEvGetClustersListResponse>(NActors::NewEvent<TEvClusterTracker::TEvGetClustersListResponse>());
+            auto response = MakeHolder<TEvClusterTracker::TEvGetClustersListResponse>();
             response->ClustersList = std::move(clusters);
             runtime.Send(getClusters->Sender, tracker, response.Release());
         }
@@ -3103,7 +3103,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(allocator);
         NTxProxy::TTxProxyServices services;
         services.LeaderPipeCache = pipeCache;
-        runtime.Send(creator, allocator, NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxIdResult>(100, services, TIntrusivePtr<NTxProxy::TTxProxyMon>{}));
+        runtime.Send(creator, allocator, new TEvTxUserProxy::TEvAllocateTxIdResult(100, services, {}));
 
         auto proposal = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
         UNIT_ASSERT_VALUES_EQUAL(proposal->Get()->Ev->Type(),

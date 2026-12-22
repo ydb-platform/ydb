@@ -120,7 +120,7 @@ public:
 
     void Sync() {
         Send(NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateConfigs>(NKikimr::NConsole::TConfigModifications{},
-            IEventHandle::Create(Sender, Provider, NActors::NewEvent<TEvents::TEvWakeup>())));
+            TAutoPtr<IEventHandle>(IEventHandle::Create(Sender, Provider, NActors::NewEvent<TEvents::TEvWakeup>()))));
         Runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(Sender);
     }
 

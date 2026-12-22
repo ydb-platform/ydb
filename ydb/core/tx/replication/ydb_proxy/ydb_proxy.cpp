@@ -270,7 +270,7 @@ class TTopicReader: public TBaseProxyActor<TTopicReader> {
         } else if (auto* x = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&*event)) {
             THolder<TEvYdbProxy::TEvReadTopicResponse> response;
             try {
-                response = THolder<TEvYdbProxy::TEvReadTopicResponse>(NActors::NewEvent<TEvYdbProxy::TEvReadTopicResponse>(*x));
+                response = THolder(NActors::NewEvent<TEvYdbProxy::TEvReadTopicResponse>(*x));
             } catch (...) {
                 // Locate the SDK decompression failure only on the error path, before
                 // updating pending offsets or adding this batch to DeferredCommit.

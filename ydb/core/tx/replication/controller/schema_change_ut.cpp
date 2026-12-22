@@ -1040,7 +1040,7 @@ struct TSchemaAltererTestEnv {
         NTxProxy::TTxProxyServices services;
         services.LeaderPipeCache = PipeCache;
         Runtime.Send(Alterer, Allocator,
-            NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxIdResult>(dstAlterTxId + 1, services, TIntrusivePtr<NTxProxy::TTxProxyMon>{}));
+            new TEvTxUserProxy::TEvAllocateTxIdResult(dstAlterTxId + 1, services, {}));
     }
 
     void ReplyMatchingDescription(bool withExtraFamily = false, bool withIndex = false,
@@ -2415,14 +2415,14 @@ Y_UNIT_TEST_SUITE(TargetDiscoveryResults) {
             THolder<TEvPrivate::TEvDiscoveryTargetsResult> reply;
             if (success) {
                 auto toAdd = empty ? TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry>() : result->ToAdd;
-                reply = THolder<TEvPrivate::TEvDiscoveryTargetsResult>(NActors::NewEvent<TEvPrivate::TEvDiscoveryTargetsResult>(
+                reply = THolder(NActors::NewEvent<TEvPrivate::TEvDiscoveryTargetsResult>(
                     result->ReplicationId,
                     std::move(toAdd),
                     TVector<ui64>()));
             } else {
                 TVector<TEvPrivate::TEvDiscoveryTargetsResult::TFailedEntry> failed;
                 failed.emplace_back("/Root/table1", NYdb::TStatus(NYdb::EStatus::SCHEME_ERROR, {}));
-                reply = THolder<TEvPrivate::TEvDiscoveryTargetsResult>(NActors::NewEvent<TEvPrivate::TEvDiscoveryTargetsResult>(result->ReplicationId, std::move(failed)));
+                reply = THolder(NActors::NewEvent<TEvPrivate::TEvDiscoveryTargetsResult>(result->ReplicationId, std::move(failed)));
             }
             Capture = false;
             auto& runtime = Env.GetRuntime();
@@ -3676,7 +3676,7 @@ Y_UNIT_TEST_SUITE(StreamRetry) {
         const auto streams = env.GetDescription("/Root/table1").GetPathDescription().GetTable();
         UNIT_ASSERT_VALUES_EQUAL(streams.CdcStreamsSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(streams.GetCdcStreams(0).GetName(), stream.first);
-        auto request = THolder<TEvYdbProxy::TEvDescribeTopicRequest>(NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicRequest>(
+        auto request = THolder(NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicRequest>(
             TStringBuilder() << "/Root/table1/" << stream.first,
             NYdb::NTopic::TDescribeTopicSettings()));
         const auto topic = env.Send<TEvYdbProxy::TEvDescribeTopicResponse>(env.GetYdbProxy(), std::move(request));
@@ -4941,7 +4941,7 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
             NTxProxy::TTxProxyServices services;
             services.LeaderPipeCache = pipeCache;
             runtime.Send(alterer, allocator,
-                NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxIdResult>(100, services, TIntrusivePtr<NTxProxy::TTxProxyMon>{}));
+                new TEvTxUserProxy::TEvAllocateTxIdResult(100, services, {}));
             const auto alter = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
             UNIT_ASSERT_VALUES_EQUAL(alter->Get()->Ev->Type(),
                 NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction::EventType);
@@ -5594,7 +5594,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(save->Get()->TxId, dstAlterTxId);
 
         env.Runtime.Send(env.Alterer, env.Parent,
-            NActors::NewEvent<TEvPrivate::TEvSchemaChangeDstAlterTxIdSaved>(dstAlterTxId));
+            new TEvPrivate::TEvSchemaChangeDstAlterTxIdSaved(dstAlterTxId));
         const auto proposal = env.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(env.PipeCache);
         UNIT_ASSERT_VALUES_EQUAL(proposal->Get()->Ev->Type(),
             NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction::EventType);
@@ -5602,13 +5602,13 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         // SchemeShard can publish the desired schema before the DDL completes.
         // Losing the proposal response must not release the worker on retry.
         env.Runtime.Send(env.Alterer, env.PipeCache,
-            NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(env.DstPathId.OwnerId, false));
-        env.Runtime.Send(env.Alterer, env.Parent, NActors::NewEvent<TEvents::TEvWakeup>());
+            new TEvPipeCache::TEvDeliveryProblem(env.DstPathId.OwnerId, false));
+        env.Runtime.Send(env.Alterer, env.Parent, new TEvents::TEvWakeup());
         env.Runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(env.Allocator);
         NTxProxy::TTxProxyServices services;
         services.LeaderPipeCache = env.PipeCache;
         env.Runtime.Send(env.Alterer, env.Allocator,
-            NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxIdResult>(dstAlterTxId + 1, services, TIntrusivePtr<NTxProxy::TTxProxyMon>{}));
+            new TEvTxUserProxy::TEvAllocateTxIdResult(dstAlterTxId + 1, services, {}));
         env.ReplyMatchingDescription();
         const auto subscription = env.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(env.PipeCache);
         UNIT_ASSERT_VALUES_EQUAL(subscription->Get()->Ev->Type(),

@@ -893,7 +893,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
     }
 
     void BalanceTablets(TTestBasicRuntime& runtime, ui64 hiveTabletId, const TActorId& sender) {
-        runtime.SendToPipe(hiveTabletId, sender, NActors::NewEvent<NHive::TEvPrivate::TEvProcessTabletBalancer>(), 0, GetPipeConfigWithRetries());
+        runtime.SendToPipe(hiveTabletId, sender, new NHive::TEvPrivate::TEvProcessTabletBalancer, 0, GetPipeConfigWithRetries());
     }
 
     void BalanceTablets(TTestBasicRuntime& runtime, ui64 hiveTabletId) {
@@ -3819,7 +3819,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         pipeConfig.AllowFollower = true;
 
         WaitForTabletIsUp(runtime, tabletId, 0, &pipeConfig);
-        runtime.SendToPipe(hiveTablet, sender, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(runtime.GetNodeId(0)));
+        runtime.SendToPipe(hiveTablet, sender, new TEvInterconnect::TEvNodeDisconnected(runtime.GetNodeId(0)));
         //TActorId local = MakeLocalID(runtime.GetNodeId(0));
         //runtime.Send(new IEventHandle(local, sender, new TEvTabletPipe::TEvClientDestroyed(hiveTablet, TActorId(), TActorId())), 0);
         SendKillLocal(runtime, 0);
@@ -3854,7 +3854,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         // Simulating a case where IC between hive and node breaks
         // Hive has nowhere to start the tablet anyway, so it must not kill it
         TBlockEvents<TEvLocal::TEvPing> blockReconnect(runtime);
-        runtime.SendToPipe(hiveTablet, sender, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(runtime.GetNodeId(0)));
+        runtime.SendToPipe(hiveTablet, sender, new TEvInterconnect::TEvNodeDisconnected(runtime.GetNodeId(0)));
         runtime.WaitFor("process disconnect", [&] { return !blockReconnect.empty(); });
         MakeSureTabletIsUp(runtime, tabletId, 0, &pipeConfig);
     }
@@ -5156,7 +5156,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
         TBlockEvents<NHive::TEvPrivate::TEvRestartComplete> block(runtime);
 
-        runtime.SendToPipe(hiveTablet, sender, NActors::NewEvent<NHive::TEvPrivate::TEvStartStorageBalancer>(NHive::TStorageBalancerSettings{.NumReassigns = NUM_TABLETS, .MaxInFlight = 1}), 0, GetPipeConfigWithRetries());
+        runtime.SendToPipe(hiveTablet, sender, new NHive::TEvPrivate::TEvStartStorageBalancer({.NumReassigns = NUM_TABLETS, .MaxInFlight = 1}), 0, GetPipeConfigWithRetries());
 
         while (block.empty()) {
             runtime.DispatchEvents({}, TDuration::MilliSeconds(100));
@@ -8210,10 +8210,10 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         TActorId taskOwner = runtime.AllocateEdgeActor(0);
         const std::vector<ui64> taskTablets = {tabletIds[0], tabletIds[0], tabletIds[1], tabletIds[0]};
         for (ui64 taskId = 1; taskId <= taskTablets.size(); ++taskId) {
-            auto submit = THolder<NResourceBroker::TEvResourceBroker::TEvSubmitTask>(NActors::NewEvent<NResourceBroker::TEvResourceBroker::TEvSubmitTask>(
-                taskId, TStringBuilder() << "scan-" << taskId, NResourceBroker::TResourceValues{{1, 0}}, "cdc_initial_scan", 10, nullptr));
+            auto submit = NActors::MakeEventUnique<NResourceBroker::TEvResourceBroker::TEvSubmitTask>(
+                taskId, TStringBuilder() << "scan-" << taskId, NResourceBroker::TResourceValues{{1, 0}}, "cdc_initial_scan", 10, nullptr);
             submit->SetOwner(taskTablets[taskId - 1]);
-            runtime.Send(IEventHandle::Create(NResourceBroker::MakeResourceBrokerID(), taskOwner, submit.Release()), 0);
+            runtime.Send(IEventHandle::Create(NResourceBroker::MakeResourceBrokerID(), taskOwner, submit.release()), 0);
         }
 
         std::optional<NKikimrTabletBase::TNamedResource> usage;
@@ -8313,10 +8313,10 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             // more tasks than the queue runs at a time: some run, some wait
             TaskOwner = Runtime.AllocateEdgeActor(0);
             for (ui64 taskId = 1; taskId <= 3; ++taskId) {
-                auto submit = THolder<NResourceBroker::TEvResourceBroker::TEvSubmitTask>(NActors::NewEvent<NResourceBroker::TEvResourceBroker::TEvSubmitTask>(
-                    taskId, TStringBuilder() << "scan-" << taskId, NResourceBroker::TResourceValues{{1, 0}}, "cdc_initial_scan", 10, nullptr));
+                auto submit = NActors::MakeEventUnique<NResourceBroker::TEvResourceBroker::TEvSubmitTask>(
+                    taskId, TStringBuilder() << "scan-" << taskId, NResourceBroker::TResourceValues{{1, 0}}, "cdc_initial_scan", 10, nullptr);
                 submit->SetOwner(TabletId);
-                Runtime.Send(IEventHandle::Create(NResourceBroker::MakeResourceBrokerID(), TaskOwner, submit.Release()), 0);
+                Runtime.Send(IEventHandle::Create(NResourceBroker::MakeResourceBrokerID(), TaskOwner, submit.release()), 0);
             }
         }
 
@@ -10996,10 +10996,10 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         TBlockEvents<TEvents::TEvUndelivered> blockUndleivered(runtime, [](auto&& ev) { return ev->Get()->SourceType == TEvLocal::EvPing; });
         TBlockEvents<TEvLocal::TEvStatus> blockStatus(runtime, [](auto&& ev) { return ev->Get()->Record.GetStatus() != NKikimrProto::OK; });
         SendKillLocal(runtime, 0);
-        runtime.SendToPipe(hiveTablet, senderA, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(runtime.GetNodeId(0)), 0, GetPipeConfigWithRetries());
+        runtime.SendToPipe(hiveTablet, senderA, new TEvInterconnect::TEvNodeDisconnected(runtime.GetNodeId(0)), 0, GetPipeConfigWithRetries());
         CreateLocal(runtime, 2);
         runtime.Register(CreateTabletKiller(hiveTablet));
-        runtime.SendToPipe(hiveTablet, senderA, NActors::NewEvent<TEvInterconnect::TEvNodeConnected>(runtime.GetNodeId(0)), 0, GetPipeConfigWithRetries());
+        runtime.SendToPipe(hiveTablet, senderA, new TEvInterconnect::TEvNodeConnected(runtime.GetNodeId(0)), 0, GetPipeConfigWithRetries());
 
         // Unlocking with the same owner should succeed and boot the tablet
         SendUnlockTabletExecution(runtime, hiveTablet, tabletId, 1, NKikimrProto::OK, owner);
@@ -20087,7 +20087,7 @@ Y_UNIT_TEST_SUITE(THeavyPerfTest) {
         CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
         NTestSuiteTHiveTest::MakeSureTabletIsUp(runtime, hiveTablet, 0);
         TActorId senderB = runtime.AllocateEdgeActor(0);
-        runtime.SendToPipe(hiveTablet, senderB, NActors::NewEvent<NHive::TEvPrivate::TEvGenerateTestData>(), 0, GetPipeConfigWithRetries());
+        runtime.SendToPipe(hiveTablet, senderB, new NHive::TEvPrivate::TEvGenerateTestData(), 0, GetPipeConfigWithRetries());
         {
             TDispatchOptions options;
             options.FinalEvents.emplace_back(TEvTablet::TEvCommit::EventType, 2);
@@ -20404,7 +20404,7 @@ Y_UNIT_TEST_SUITE(TScaleRecommenderTest) {
 
     void RefreshScaleRecommendation(TTestBasicRuntime& runtime, ui64 hiveId) {
         const auto sender = runtime.AllocateEdgeActor();
-        runtime.SendToPipe(hiveId, sender, NActors::NewEvent<NHive::TEvPrivate::TEvRefreshScaleRecommendation>());
+        runtime.SendToPipe(hiveId, sender, new NHive::TEvPrivate::TEvRefreshScaleRecommendation());
 
         TDispatchOptions options;
         options.FinalEvents.emplace_back(NHive::TEvPrivate::EvRefreshScaleRecommendation);

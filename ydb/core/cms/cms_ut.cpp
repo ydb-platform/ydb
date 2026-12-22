@@ -152,7 +152,7 @@ TString SendCmsHttpRequest(TCmsTestEnv& env, HTTP_METHOD method, const TString& 
         auto createHandler) {
     TFakeMonHttpRequest httpRequest(method, uri, {}, body);
     const auto edge = env.AllocateEdgeActor();
-    NMon::TEvHttpInfo::TPtr event = static_cast<NMon::TEvHttpInfo::THandle*>(IEventHandle::Create(
+    auto event = IEventHandle::Downcast<NMon::TEvHttpInfo>(IEventHandle::Create(
         TActorId(), edge, NActors::NewEvent<NMon::TEvHttpInfo>(httpRequest)));
     env.Register(createHandler(event));
     TAutoPtr<IEventHandle> handle;
@@ -4491,7 +4491,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         TFakeMonHttpRequest httpRequest(HTTP_METHOD_POST, "/api/walle/v11/tasks", {},
             MakeWalleDrainDataJson(nodeId));
         const auto edge = env.AllocateEdgeActor();
-        NMon::TEvHttpInfo::TPtr event = static_cast<NMon::TEvHttpInfo::THandle*>(IEventHandle::Create(
+        auto event = IEventHandle::Downcast<NMon::TEvHttpInfo>(IEventHandle::Create(
             TActorId(), edge, NActors::NewEvent<NMon::TEvHttpInfo>(httpRequest)));
         env.Register(CreateWalleApiHandler(event));
 

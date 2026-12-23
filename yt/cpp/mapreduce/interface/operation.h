@@ -17,6 +17,7 @@
 #include <library/cpp/type_info/type_info.h>
 
 #include <util/datetime/base.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/vector.h>
 #include <util/generic/maybe.h>
 #include <util/system/file.h>
@@ -3087,6 +3088,14 @@ struct TJobAttributes
     ///
     /// @brief Infos for core dumps produced by job.
     TMaybe<TVector<TCoreInfo>> CoreInfos;
+
+    ///
+    /// @brief Job exec attributes.
+    TMaybe<TNode> ExecAttributes;
+
+    ///
+    /// @brief Job cookie.
+    TMaybe<ui64> Cookie;
 };
 
 ///
@@ -3234,7 +3243,7 @@ struct TJobTraceEvent
 struct IOperation
     : public TThrRefBase
 {
-    virtual ~IOperation() = default;
+    ~IOperation() override = default;
 
     ///
     /// @brief Get operation id.

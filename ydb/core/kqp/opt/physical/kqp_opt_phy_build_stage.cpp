@@ -1,17 +1,19 @@
 #include "kqp_opt_phy_rules.h"
 
+#include <ydb/core/kqp/common/kqp_expr_helpers.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/opt/kqp_opt_impl.h>
 #include <ydb/core/kqp/opt/physical/kqp_opt_phy_impl.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
+#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
-
+#include <ydb/library/yql/dq/opt/dq_opt.h>
+#include <ydb/library/yql/dq/opt/dq_opt_phy.h>
+#include <ydb/library/yql/dq/type_ann/dq_type_ann.h>
 #include <ydb/public/lib/scheme_types/scheme_type_id.h>
 
-#include <ydb/library/yql/dq/opt/dq_opt.h>
-#include <ydb/library/yql/dq/type_ann/dq_type_ann.h>
+#include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>
-
 #include <yql/essentials/utils/log/log.h>
 
 #include <library/cpp/iterator/zip.h>
@@ -44,7 +46,7 @@ bool IsSingleKey(const TKqlKeyRange& range, const TKikimrTableMetadata& tableMet
     return true;
 }
 
-} // namespace
+} // anonymous namespace
 
 TMaybeNode<TDqPhyPrecompute> BuildLookupKeysPrecompute(const TExprBase& input, TExprContext& ctx) {
     TMaybeNode<TDqConnection> precomputeInput;
@@ -265,6 +267,31 @@ TExprBase KqpBuildReadTableFullTextIndexStage(TExprBase node, TExprContext& ctx,
 
     auto phyRead = ctx.RenameNode(*node.Raw(), TKqpReadTableFullTextIndex::CallableName());
 
+    // Materialize computed patterns as parameters before the fulltext source runs.
+    TVector<TExprBase> query;
+    query.reserve(read.Query().Size());
+    for (auto expr : read.Query()) {
+        auto pattern = expr;
+        const auto patternQuery = TryParseFulltextPatternQuery(expr.Ptr());
+        if (patternQuery) {
+            pattern = TExprBase(patternQuery->Pattern);
+        }
+        if (auto just = pattern.Maybe<TCoJust>()) {
+            pattern = just.Cast().Input();
+        }
+        if (!pattern.Maybe<TCoDataCtor>() && !pattern.Maybe<TCoParameter>() &&
+            !pattern.Maybe<TDqPhyPrecompute>() && !pattern.Maybe<TKqpTxResultBinding>())
+        {
+            pattern = KqpPrecomputeParameter(pattern, ctx);
+        }
+        expr = patternQuery
+            ? TExprBase(ctx.ChangeChild(expr.Ref(), 0, pattern.Ptr()))
+            : pattern;
+        query.push_back(expr);
+    }
+    phyRead = ctx.ChangeChild(*phyRead, TKqpReadTableFullTextIndex::idx_Query,
+        Build<TExprList>(ctx, read.Query().Pos()).Add(query).Done().Ptr());
+
     auto stage = Build<TDqStage>(ctx, read.Pos())
         .Inputs()
             .Build()
@@ -278,6 +305,138 @@ TExprBase KqpBuildReadTableFullTextIndexStage(TExprBase node, TExprContext& ctx,
     return Build<TDqCnUnionAll>(ctx, read.Pos())
         .Output()
             .Stage(stage)
+            .Index().Build("0")
+            .Build()
+        .Done();
+}
+
+TExprBase KqpBuildReadTableVectorIndexStage(TExprBase node, TExprContext& ctx, const TKqpOptimizeContext& kqpCtx) {
+    if (!node.Maybe<TKqlReadTableVectorIndex>()) {
+        return node;
+    }
+
+    const auto read = node.Cast<TKqlReadTableVectorIndex>();
+    const auto pos = read.Pos();
+
+    const auto& tableDesc = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, read.Table().Path());
+    auto [implTable, indexDesc] = tableDesc.Metadata->GetIndex(read.Index().Value());
+    Y_UNUSED(implTable);
+    const auto& embeddingColumn = indexDesc->KeyColumns.back();
+
+    const bool hasPrefix = read.PrefixRows().IsValid() && !read.PrefixRows().Maybe<TCoVoid>();
+
+    TMaybeNode<TDqStage> inputStageMaybe;
+    const TTypeAnnotationNode* inputType = nullptr;
+    if (hasPrefix) {
+        // Prefixed index: the prefix-table read (producing {__target, __ydb_parent}
+        // rows) is fed as a direct connection into the input stage, which streams it
+        // to the transform. Keeping it as a connection (not a precompute) keeps the
+        // whole search in one execution phase sharing the query MVCC snapshot.
+        auto prefixRows = read.PrefixRows().Cast();
+        if (!prefixRows.Maybe<TDqCnUnionAll>()) {
+            // The prefix read has not been built into a connection yet; wait for a
+            // later optimizer iteration.
+            return node;
+        }
+        inputStageMaybe = Build<TDqStage>(ctx, pos)
+            .Inputs()
+                .Add(prefixRows)
+                .Build()
+            .Program()
+                .Args({"prefix"})
+                .Body<TCoToStream>()
+                    .Input("prefix")
+                    .Build()
+                .Build()
+            .Settings().Build()
+            .Done();
+        // Input type for the transform: List<Struct<__target, __ydb_parent>>.
+        inputType = prefixRows.Ref().GetTypeAnn();
+    } else {
+        // Build a single-row input stage producing the target vector as struct {embedding: vector}.
+        auto targetStruct = Build<TCoAsStruct>(ctx, pos)
+            .Add<TCoNameValueTuple>()
+                .Name().Build(embeddingColumn)
+                .Value(read.TargetVector())
+                .Build()
+            .Done();
+
+        inputStageMaybe = Build<TDqStage>(ctx, pos)
+            .Inputs()
+                .Build()
+            .Program()
+                .Args({})
+                .Body<TCoToStream>()
+                    .Input<TCoJust>()
+                        .Input(targetStruct)
+                        .Build()
+                    .Build()
+                .Build()
+            .Settings().Build()
+            .Done();
+
+        // Input type for the transform: List<Struct<embedding: <target vector type>>>.
+        const TTypeAnnotationNode* targetType = read.TargetVector().Ref().GetTypeAnn();
+        const auto* rowType = ctx.MakeType<TStructExprType>(
+            TVector<const TItemExprType*>{ctx.MakeType<TItemExprType>(embeddingColumn, targetType)});
+        inputType = ctx.MakeType<TListExprType>(rowType);
+    }
+
+    auto inputStage = inputStageMaybe.Cast();
+
+    // LIMIT (top-K) may be an arbitrary expression (e.g. `$topK + 1`). The vector search
+    // actor receives it as a TKqpPhyValue, which can only carry a literal or a query
+    // parameter, so wrap any other expression in a precompute. The build-txs pass turns that
+    // precompute into a parameter binding materialized before the search runs.
+    auto topK = read.TopK();
+    if (!topK.Maybe<TCoUint64>() && !topK.Maybe<TCoParameter>() &&
+        !topK.Maybe<TDqPhyPrecompute>() && !topK.Maybe<TKqpTxResultBinding>())
+    {
+        topK = KqpPrecomputeParameter(topK, ctx);
+    }
+
+    auto connection = Build<TKqpCnVectorSearch>(ctx, pos)
+        .Output<TDqOutput>()
+            .Stage(inputStage)
+            .Index().Build("0")
+            .Build()
+        .Table(read.Table())
+        .InputType(ExpandType(pos, *inputType, ctx))
+        .Index(read.Index())
+        .Columns(read.Columns())
+        .TopK(topK)
+        .HasPrefix(ctx.NewAtom(pos, hasPrefix ? "true" : "false"))
+        .Done();
+    if (read.ScoreColumn().IsValid()) {
+        auto children = connection.Ref().ChildrenList();
+        children.push_back(read.ScoreColumn().Cast().Ptr());
+        connection = TKqpCnVectorSearch{ctx.ChangeChildren(connection.Ref(), std::move(children))};
+    }
+
+    TDqStageSettings searchStageSettings;
+    if (!hasPrefix && indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw
+            && kqpCtx.Config->HNSWFuseTopSort.Get().GetOrElse(false)) {
+        // The vector transform merges all selected posting shards into one
+        // stream, including full-range search. Make its single task explicit.
+        searchStageSettings.SetPartitionMode(TDqStageSettings::EPartitionMode::Single);
+    }
+
+    auto readStage = Build<TDqStage>(ctx, pos)
+        .Inputs()
+            .Add(connection)
+            .Build()
+        .Program()
+            .Args({"rows"})
+            .Body<TCoToStream>()
+                .Input("rows")
+                .Build()
+            .Build()
+        .Settings(searchStageSettings.BuildNode(ctx, pos))
+        .Done();
+
+    return Build<TDqCnUnionAll>(ctx, pos)
+        .Output()
+            .Stage(readStage)
             .Index().Build("0")
             .Build()
         .Done();
@@ -635,10 +794,10 @@ NYql::NNodes::TExprBase KqpRewriteLookupTablePhy(NYql::NNodes::TExprBase node, N
         .Done();
 }
 
-NYql::NNodes::TExprBase KqpPrecomputeParameter(NYql::NNodes::TExprBase param, NYql::TExprContext& ctx) {
+NYql::NNodes::TExprBase KqpPrecomputeParameter(NYql::NNodes::TExprBase param, NYql::TExprContext& ctx, bool unwrapOptional) {
     auto type = param.Raw()->GetTypeAnn();
     YQL_ENSURE(type);
-    if (type->GetKind() == ETypeAnnotationKind::Optional) {
+    if (unwrapOptional && type->GetKind() == ETypeAnnotationKind::Optional) {
         param = Build<TCoUnwrap>(ctx, param.Pos())
             .Optional(param)
             .Done();

@@ -12,6 +12,8 @@
 #include "sqs_workload/sqs_workload.h"
 #endif
 
+#include <ydb/public/lib/ydb_cli/common/build_info.h>
+
 #include "ydb_benchmark.h"
 
 #include <ydb/library/yverify_stream/yverify_stream.h>
@@ -22,6 +24,7 @@
 #include <ydb/library/workload/vector/vector.h>
 #include <ydb/public/lib/ydb_cli/commands/ydb_common.h>
 #include <ydb/public/lib/ydb_cli/common/colors.h>
+#include <ydb/public/lib/ydb_cli/common/normalize_path.h>
 #include <ydb/public/lib/ydb_cli/common/recursive_remove.h>
 #include <ydb/public/lib/yson_value/ydb_yson_value.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
@@ -76,7 +79,7 @@ TCommandWorkload::TCommandWorkload()
     AddCommand(std::make_unique<TCommandWorkloadTransfer>());
     AddCommand(std::make_unique<TCommandTPCC>());
     AddCommand(std::make_unique<TCommandVector>());
-    AddHiddenCommand(std::make_unique<TCommandFulltext>());
+    AddCommand(std::make_unique<TCommandFulltext>());
     AddHiddenCommand(std::make_unique<TCommandTestShard>());
     for (const auto& key: NYdbWorkload::TWorkloadFactory::GetRegisteredKeys()) {
         auto command = std::make_unique<TWorkloadCommandRoot>(key.c_str());
@@ -85,6 +88,13 @@ TCommandWorkload::TCommandWorkload()
         } else {
             AddCommand(std::move(command));
         }
+    }
+}
+
+void TCommandWorkload::Validate(TConfig& config) {
+    TClientCommandTree::Validate(config);
+    if (!config.Database.empty() && !config.Database.StartsWith('/')) {
+        throw TMisuseException() << "Workload commands require an absolute database path.";
     }
 }
 
@@ -145,17 +155,12 @@ void TWorkloadCommand::Config(TConfig& config) {
 void TWorkloadCommand::PrepareForRun(TConfig& config) {
     SetRandomSeed(Now().MicroSeconds());
 
-    auto driverConfig = TDriverConfig()
-        .SetEndpoint(config.Address)
-        .SetDatabase(config.Database)
-        .SetBalancingPolicy(EBalancingPolicy::UseAllNodes)
-        .SetCredentialsProviderFactory(config.CredentialsGetter(config));
+    auto driverConfig = config.CreateDriverConfigWithBuildInfo()
+        .SetBalancingPolicy(EBalancingPolicy::UseAllNodes);
 
     Verbose = config.IsVerbose();
-    if (config.EnableSsl) {
-        driverConfig.UseSecureConnection(config.CaCerts);
-    }
-    Driver = std::make_unique<NYdb::TDriver>(NYdb::TDriver(driverConfig));
+
+    Driver = std::make_unique<TScopedDriver>(TDriver(driverConfig));
     auto tableClientSettings = NTable::TClientSettings()
                         .SessionPoolSettings(
                             NTable::TSessionPoolSettings()
@@ -379,6 +384,7 @@ TWorkloadCommandRun::TWorkloadCommandRun(NYdbWorkload::TWorkloadParams& params, 
     , Params(params)
     , Type(workload.Type)
 {
+    Aliases = workload.Aliases;
 }
 
 int TWorkloadCommandRun::Run(TConfig& config) {
@@ -421,7 +427,7 @@ void TWorkloadCommandBase::Config(TConfig& config) {
 
 int TWorkloadCommandBase::Run(TConfig& config) {
     if (!DryRun) {
-        Driver = MakeHolder<NYdb::TDriver>(CreateDriver(config));
+        Driver = MakeHolder<TScopedDriver>(CreateDriver(config));
         TableClient = MakeHolder<NTable::TTableClient>(*Driver);
         TopicClient = MakeHolder<NTopic::TTopicClient>(*Driver);
         SchemeClient = MakeHolder<NScheme::TSchemeClient>(*Driver);
@@ -439,7 +445,6 @@ int TWorkloadCommandBase::Run(TConfig& config) {
         SchemeClient.Reset();
         TopicClient.Reset();
         TableClient.Reset();
-        Driver->Stop(true);
         Driver.Reset();
     }
     return result;
@@ -451,6 +456,16 @@ void TWorkloadCommandBase::CleanTables(NYdbWorkload::IWorkloadQueryGenerator& wo
     settings.NotExistsIsOk(true);
     settings.CreateProgressBar(true);
     for (const auto& path : pathsToDelete) {
+        if (NormalizePath("/" + TString(path)).empty()) {
+            throw TMisuseException() << "Cannot remove the database root";
+        }
+        TStringBuf target(path);
+        while (target.ChopSuffix("/")) {
+        }
+        // The server can resolve a final dot to the parent directory, even with trailing slashes.
+        if (target.EndsWith("/.")) {
+            throw TMisuseException() << "Cannot remove workload path ending in a dot component: " << path;
+        }
         Cout << "Remove path " << path << "..."  << Endl;
         auto fullPath = config.Database + "/" + path.c_str();
         if (DryRun) {
@@ -465,7 +480,7 @@ void TWorkloadCommandBase::CleanTables(NYdbWorkload::IWorkloadQueryGenerator& wo
 
 void TWorkloadCommandBase::RmParentIfEmpty(TStringBuf path, TConfig& config) {
     path.RNextTok('/');
-    if (!path) {
+    if (!path || NormalizePath("/" + TString(path)).empty()) {
         return;
     }
     auto fullPath = std::string(config.Database.c_str()) + "/" + std::string(path.cbegin(), path.cend());

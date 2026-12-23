@@ -4,6 +4,8 @@
 
 #include <yt/yt/core/yson/ypath_filtering_consumer.h>
 
+#include <library/cpp/yt/string/stream.h>
+
 namespace NYT::NYson {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -26,17 +28,18 @@ public:
         return Consumer_.get();
     }
 
-    TString FlushOutput()
+    std::string FlushOutput()
     {
+        Consumer_->Flush();
         auto result = std::move(ValueString_);
         ValueString_.clear();
         return result;
     }
 
 private:
-    TString ValueString_;
-    TStringOutput Output_;
-    const std::unique_ptr<IYsonConsumer> Consumer_;
+    std::string ValueString_;
+    TStdStringOutput Output_;
+    const std::unique_ptr<IFlushableYsonConsumer> Consumer_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -37,6 +37,16 @@ struct TStream {
     // Flow control
     int32_t SendWindowSize = DEFAULT_INITIAL_WINDOW_SIZE;
     int32_t RecvWindowSize = DEFAULT_INITIAL_WINDOW_SIZE;
+
+    bool TryAdjustSendWindow(int32_t delta) {
+        // A reduction of INITIAL_WINDOW_SIZE may leave a negative window (RFC 7540, 6.9.2).
+        int64_t newSize = static_cast<int64_t>(SendWindowSize) + delta;
+        if (newSize < INT32_MIN || newSize > MAX_WINDOW_SIZE) {
+            return false;
+        }
+        SendWindowSize = static_cast<int32_t>(newSize);
+        return true;
+    }
 };
 
 // Callback interface for session events
@@ -81,7 +91,7 @@ public:
     void RegisterUpgradeStream(TStringBuf path, TStringBuf authority);
 
     // Send GOAWAY and close
-    void SendGoaway(EErrorCode errorCode = EErrorCode::NO_ERROR, TStringBuf debugData = {});
+    void SendGoaway(EErrorCode errorCode = EErrorCode::NO_ERROR_CODE, TStringBuf debugData = {});
 
     // Returns true if session has been initialized (preface received/sent)
     bool IsReady() const { return PrefaceReceived; }
@@ -164,7 +174,7 @@ private:
     void ProcessContinuationFrame(const TFrameHeader& header, TStringBuf payload);
 
     void CompleteHeaderBlock(uint32_t streamId, TStream& stream, bool endStream);
-    void CloseStream(uint32_t streamId, EErrorCode errorCode = EErrorCode::NO_ERROR);
+    void CloseStream(uint32_t streamId, EErrorCode errorCode = EErrorCode::NO_ERROR_CODE);
 
     void ConnectionError(EErrorCode errorCode, TStringBuf message = {});
 };

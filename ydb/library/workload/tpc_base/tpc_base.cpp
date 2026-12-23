@@ -2,6 +2,7 @@
 
 #include <ydb/library/workload/benchmark_base/workload.h_serialized.h>
 #include <ydb/public/lib/scheme_types/scheme_type_id.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/library/workload/abstract/colors.h>
 
 #include <library/cpp/resource/resource.h>
@@ -28,29 +29,44 @@ TTpcBaseWorkloadParams::EFloatMode TTpcBaseWorkloadGenerator::DetectFloatMode() 
     if (!session.IsSuccess()) {
         ythrow yexception() << "Cannot create session: " << session.GetIssues().ToString() << Endl;
     }
-    const auto tableDescr = session.GetSession().DescribeTable(Params.GetFullTableName(table.c_str())).ExtractValueSync();
+    const auto path = Params.GetFullTableName(table.c_str());
+    const auto tableDescr = session.GetSession().DescribeTable(path).ExtractValueSync();
     if (!tableDescr.IsSuccess()) {
-        auto issues = tableDescr.GetIssues();
-        ythrow yexception() << "Cannot descibe table " << table << ": " << tableDescr.GetIssues().ToString() << Endl;
+        ythrow yexception() << "Cannot describe table " << path << ": " << tableDescr.GetIssues().ToString();
     }
-    for (const auto& col:tableDescr.GetTableDescription().GetTableColumns()) {
-        if (col.Name != column) {
-            continue;
-        }
-        NYdb::TTypeParser type(col.Type);
+
+    const auto floatMode = [&column](const NYdb::TType& columnType) {
+        NYdb::TTypeParser type(columnType);
         if (type.GetKind() == NYdb::TTypeParser::ETypeKind::Optional) {
             type.OpenOptional();
         }
-        switch (type.GetKind()) {
-        case NYdb::TTypeParser::ETypeKind::Decimal: {
+        if (type.GetKind() == NYdb::TTypeParser::ETypeKind::Decimal) {
             return TTpcBaseWorkloadParams::EFloatMode::DECIMAL;
         }
-        case NYdb::TTypeParser::ETypeKind::Primitive:
-            if (type.GetPrimitive() == NYdb::EPrimitiveType::Double || type.GetPrimitive() == NYdb::EPrimitiveType::Float) {
-                return TTpcBaseWorkloadParams::EFloatMode::DOUBLE;
+        if (type.GetKind() == NYdb::TTypeParser::ETypeKind::Primitive &&
+            (type.GetPrimitive() == NYdb::EPrimitiveType::Double || type.GetPrimitive() == NYdb::EPrimitiveType::Float)) {
+            return TTpcBaseWorkloadParams::EFloatMode::DOUBLE;
+        }
+        ythrow yexception() << "Invalid column " << column << " type: " << columnType.ToString();
+    };
+
+    // DescribeTable returns the scheme entry but no columns for external tables.
+    if (tableDescr.GetEntry().Type == NYdb::NScheme::ESchemeEntryType::ExternalTable) {
+        const auto result = session.GetSession().DescribeExternalTable(path).ExtractValueSync();
+        if (!result.IsSuccess()) {
+            ythrow yexception() << "Cannot describe external table " << path << ": " << result.GetIssues().ToString();
+        }
+        const auto description = result.GetExternalTableDescription();
+        for (const auto& col : NYdb::TProtoAccessor::GetProto(description).columns()) {
+            if (col.name() == column) {
+                return floatMode(NYdb::TType(col.type()));
             }
-        default:
-            ythrow yexception() << "Invalid column " << column << " type: " << col.Type.ToString();
+        }
+    } else {
+        for (const auto& col : tableDescr.GetTableDescription().GetTableColumns()) {
+            if (col.Name == column) {
+                return floatMode(col.Type);
+            }
         }
     }
     ythrow yexception() << "There is no column " << column << " in table " << table;
@@ -88,7 +104,7 @@ TQueryInfoList TTpcBaseWorkloadGenerator::GetWorkload(int type) {
     resourcePrefix.to_lower();
     TVector<TString> queries;
     NResource::TResources qresources;
-    const auto prefix = resourcePrefix + "queries/" + ToString(Params.GetSyntax()) + "/q";
+    const auto prefix = resourcePrefix + "queries/yql/q";
     NResource::FindMatch(prefix, &qresources);
     for (const auto& r: qresources) {
         ui32 num;
@@ -102,7 +118,7 @@ TQueryInfoList TTpcBaseWorkloadGenerator::GetWorkload(int type) {
         queries[num] = r.Data;
     }
     for (auto& query : queries) {
-        PatchQuery(query);
+        PatchQuery(query, &query - queries.cbegin());
         result.emplace_back();
         result.back().Query = query;
         if (Params.GetCheckCanonical()) {
@@ -117,7 +133,8 @@ TQueryInfoList TTpcBaseWorkloadGenerator::GetWorkload(int type) {
     return result;
 }
 
-void TTpcBaseWorkloadGenerator::PatchQuery(TString& query) const {
+void TTpcBaseWorkloadGenerator::PatchQuery(TString& query, size_t index) const {
+    query = (TStringBuilder() << "--# " << Params.GetWorkloadName() << " Scale " << Params.GetScale() << " Query " << index << Endl << Endl) + query;
     SubstGlobal(query, "{% include 'header.sql.jinja' %}", GetHeader(query));
     SubstGlobal(query, "{path}", Params.GetFullTableName(nullptr) + "/");
     const auto tableJson = GetTablesJson();
@@ -126,7 +143,7 @@ void TTpcBaseWorkloadGenerator::PatchQuery(TString& query) const {
         const auto tableFullName = (Params.GetPath() ? Params.GetPath() + "/" : "") + tableName;
         SubstGlobal(query, 
             TStringBuilder() << "{{" << tableName << "}}", 
-            TStringBuilder() << Params.GetTablePathQuote(Params.GetSyntax()) << tableFullName << Params.GetTablePathQuote(Params.GetSyntax())
+            TStringBuilder() << Params.GetTablePathQuote() << tableFullName << Params.GetTablePathQuote()
         );
     }
 }
@@ -164,9 +181,6 @@ void TTpcBaseWorkloadGenerator::FilterHeader(IOutputStream& result, TStringBuf h
 
 TString TTpcBaseWorkloadGenerator::GetHeader(const TString& query) const {
     TStringBuilder header;
-    if (Params.GetSyntax() == TWorkloadBaseParams::EQuerySyntax::PG) {
-        header << "--!syntax_pg" << Endl;
-    }
     switch (FloatMode) {
     case TTpcBaseWorkloadParams::EFloatMode::DOUBLE:
         FilterHeader(header.Out, NResource::Find("consts.yql"), query);
@@ -189,8 +203,15 @@ void TTpcBaseWorkloadParams::ConfigureOpts(NLastGetopt::TOpts& opts, const EComm
         << "    Use Decimal type with canonical precision and scale." << Endl;
     switch (commandType) {
     case TWorkloadParams::ECommandType::Run:
-        opts.AddLongOption( "syntax", "Query syntax [" + GetEnumAllNames<EQuerySyntax>() + "].")
-            .StoreResult(&Syntax).DefaultValue(Syntax);
+        opts.AddLongOption("syntax", "Query syntax [yql]")
+            .Hidden()
+            .Handler1T<TString>("yql", [this](const TString& arg) {
+                if (arg == "yql") {
+                    Syntax = EQuerySyntax::YQL;
+                } else {
+                    throw yexception() << "Unknown syntax option \"" << arg << "\"";
+                }
+            });
         opts.AddLongOption("scale", "Sets the percentage of the benchmark's data size and workload to use, relative to full scale.")
             .DefaultValue(Scale).StoreResult(&Scale);
         break;

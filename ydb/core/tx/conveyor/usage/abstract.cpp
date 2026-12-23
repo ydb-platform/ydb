@@ -7,9 +7,11 @@
 #include <util/generic/yexception.h>
 #include <util/string/builder.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_CONVEYOR
+
 namespace NKikimr::NConveyor {
 void ITask::Execute(std::shared_ptr<TTaskSignals> signals, const std::shared_ptr<ITask>& taskPtr) {
-    AFL_VERIFY(!ExecutedFlag);
+    YDB_LOG_VERIFY(!ExecutedFlag);
     ExecutedFlag = true;
     const TMonotonic start = TMonotonic::Now();
     try {
@@ -23,17 +25,21 @@ void ITask::Execute(std::shared_ptr<TTaskSignals> signals, const std::shared_ptr
             signals->Fails->Add(1);
             signals->FailsDuration->Add((TMonotonic::Now() - start).MicroSeconds());
         }
-        AFL_ERROR(NKikimrServices::TX_CONVEYOR)("event", "exception_on_execute")("message", CurrentExceptionMessage());
+        YDB_LOG_ERROR("",
+            {"event", "exception_on_execute"},
+            {"message", CurrentExceptionMessage()});
         OnCannotExecute(CurrentExceptionMessage());
     }
 }
 
 void ITask::DoOnCannotExecute(const TString& reason) {
-    AFL_VERIFY(false)("problem", "cannot execute conveyor task")("reason", reason);
+    YDB_LOG_VERIFY(false,
+        {"problem", "cannot execute conveyor task"},
+        {"reason", reason});
 }
 
 void TProcessGuard::Finish() {
-    AFL_VERIFY(!Finished);
+    YDB_LOG_VERIFY(!Finished);
     Finished = true;
     if (ServiceActorId && NActors::TlsActivationContext) {
         auto& context = NActors::TActorContext::AsActorContext();

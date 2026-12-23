@@ -1,5 +1,6 @@
 #include "kqp_opt_stat.h"
 
+#include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/utils/log/log.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
@@ -16,13 +17,67 @@ namespace {
      * All other callables will not be evaluated
      */
     THashSet<TString> ConstantFoldingWhiteList = {
-        "Concat", "Just", "Optional", "SafeCast", "AsList", "Size",
-        "+", "-", "*", "/", "%", ">", "<", ">=", "<=", "=="};
+        "Concat", "Just", "Optional", "SafeCast", "AsList", "Size", "IfPresent",
+        "+", "-", "*", "/", "%", ">", "<", ">=", "<=", "==", "!="};
 
     THashSet<TString> PgConstantFoldingWhiteList = {
         "PgResolvedOp", "PgResolvedCall", "PgCast", "PgConst", "PgArray", "PgType"};
 
-    TVector<TString> UdfBlackList = {
+    bool HasFlag(const TMaybeNode<TCoAtomList>& flags, TStringBuf flag) {
+        if (!flags) {
+            return false;
+        }
+
+        for (const auto& item : flags.Cast()) {
+            if (item.StringValue() == flag) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool HasSettingValue(const TCoNameValueTupleList& settings, TStringBuf name, TStringBuf value) {
+        for (const auto& setting : settings) {
+            if (setting.Name().Value() != name) {
+                continue;
+            }
+
+            if (const auto settingValue = setting.Value().Maybe<TCoAtom>()) {
+                return settingValue.Cast().Value() == value;
+            }
+        }
+        return false;
+    }
+
+    TMaybe<EJoinAlgoType> GetDqJoinBaseStatsAlgo(const TExprNode::TPtr& input) {
+        if (auto dqJoin = TMaybeNode<TDqJoin>(input)) {
+            return FromString<EJoinAlgoType>(dqJoin.Cast().JoinAlgo().StringValue());
+        }
+
+        if (TMaybeNode<TDqPhyMapJoin>(input) || TMaybeNode<TDqPhyScalarHashJoin>(input)) {
+            return EJoinAlgoType::MapJoin;
+        }
+
+        if (auto graceJoin = TMaybeNode<TDqPhyGraceJoin>(input)) {
+            return HasFlag(graceJoin.Cast().Flags().Maybe<TCoAtomList>(), "Broadcast")
+                ? EJoinAlgoType::MapJoin
+                : EJoinAlgoType::GraceJoin;
+        }
+
+        const auto hashJoin = TMaybeNode<TDqPhyHashJoin>(input);
+        const auto blockHashJoin = TMaybeNode<TDqPhyBlockHashJoin>(input);
+        if (hashJoin || blockHashJoin) {
+            const auto settings = hashJoin ? hashJoin.Cast().Settings() : blockHashJoin.Cast().Settings();
+            return HasSettingValue(settings, "BuildSide", "Left")
+                ? EJoinAlgoType::ReverseBlockJoin
+                : EJoinAlgoType::GraceJoin;
+        }
+
+        return Nothing();
+    }
+
+    const THashSet<TString> UdfBlackList = {
+        "Knn.ApplyRemoteEmbedder",
         "RandomNumber",
         "Random",
         "RandomUuid",
@@ -36,26 +91,35 @@ namespace {
     bool IsConstantExprPg(const TExprNode::TPtr& input);
     bool IsSuitableToFoldFlatMap(const TExprNode::TPtr& input);
 
+    bool IsBlockedUdf(const TExprNode& udf) {
+        const auto name = udf.Head().Content();
+        return AnyOf(UdfBlackList, [name](const auto& pattern) {
+            return name.find(pattern) != TStringBuf::npos;
+        });
+    }
+
     bool IsConstantUdf(const TExprNode::TPtr& input, bool withParams) {
+        Y_UNUSED(withParams);
+
         if (!TCoApply::Match(input.Get())) {
             return false;
         }
-        if (input->ChildrenSize() != 2) {
-            return false;
-        }
+
         if (input->Child(0)->IsCallable("Udf")) {
-            auto udf = TCoUdf(input->Child(0));
-            auto udfName = udf.MethodName().StringValue();
-            for (auto blck : UdfBlackList) {
-                if (udfName.find(blck) != TString::npos) {
+            if (IsBlockedUdf(input->Head())) {
+                return false;
+            }
+
+            for (size_t i=1; i<input->ChildrenSize(); i++) {
+                auto callableInput = input->Child(i);
+                if (TCoApply::Match(callableInput) && !IsConstantUdf(callableInput)) {
+                    return false;
+                }
+                else if (callableInput->GetTypeAnn()->GetKind() != NYql::ETypeAnnotationKind::Type && !IsConstantExpr(callableInput)) {
                     return false;
                 }
             }
-            if (withParams) {
-                return IsConstantExprWithParams(input->Child(1));
-            } else {
-                return IsConstantExpr(input->Child(1));
-            }
+            return true;
         }
         return false;
     }
@@ -84,15 +148,44 @@ namespace {
         return false;
     }
 
+    bool IsConstantMapInput(const TExprNode::TPtr& source) {
+        if (IsConstantExpr(source)) {
+            return true;
+        }
+
+        // DateTime::Parse(format)(text) produces a resource. Evaluate the
+        // nested application only as part of the enclosing Map or FlatMap.
+        return source->IsCallable("Apply") && source->ChildrenSize() == 2 &&
+            IsConstantUdf(source->HeadPtr()) && IsConstantExpr(source->TailPtr());
+    }
+
     bool IsSuitableToFoldFlatMap(const TExprNode::TPtr& input) {
-        if (!TCoFlatMap::Match(input.Get())) {
+        if (!TCoFlatMap::Match(input.Get()) && !TCoMap::Match(input.Get())) {
             return false;
         }
-        if (auto maybeApply = TMaybeNode<TCoApply>(input->Child(0))) {
-            auto apply = maybeApply.Cast();
-            return IsConstantUdf(apply.Callable().Ptr());
+
+        const auto lambda = input->ChildPtr(1);
+        if (!IsConstantMapInput(input->HeadPtr()) || !IsPureIsolatedLambda(*lambda)) {
+            return false;
         }
-        return false;
+
+        // A map over a constant can still capture a row column or a query
+        // parameter. Only arguments bound inside this lambda are available.
+        NYql::TNodeSet boundArgs;
+        return !NYql::FindNode(lambda, [&](const TExprNode::TPtr& node) {
+            if (node->IsArguments()) {
+                for (const auto& arg : node->Children()) {
+                    boundArgs.insert(arg.Get());
+                }
+            }
+            if (node->IsArgument()) {
+                return !boundArgs.contains(node.Get());
+            }
+            if (node->IsCallable("Udf")) {
+                return IsBlockedUdf(*node);
+            }
+            return node->IsCallable("Parameter") || node->IsCallable(UdfBlackList);
+        });
     }
 
     TString RemoveAliases(TString attributeName) {
@@ -142,6 +235,37 @@ namespace {
         res.insert(res.begin(), leftLabels.begin(), leftLabels.end());
         res.insert(res.end(), rightLabels.begin(), rightLabels.end());
         return res;
+    }
+
+    double AggregateSelectivity(std::shared_ptr<TOptimizerStatistics> aggStats, TVector<TString> strKeys) {
+        if (aggStats->KeyColumns) {
+            bool isPrefix = true;
+            bool isKey = false;
+
+            size_t i=0;
+            for (; i<aggStats->KeyColumns->Data.size(); i++) {
+                if (i == strKeys.size()) {
+                    break;
+                }
+                if (aggStats->KeyColumns->Data[i] != strKeys[i]){
+                    isPrefix = false;
+                    break;
+                }
+            }
+
+            if (i == aggStats->KeyColumns->Data.size()) {
+                isKey = true;
+            }
+
+            if (isKey) {
+                return 1.0;
+            }
+            if (isPrefix) {
+                return 0.1;
+            }
+        }
+
+        return 0.7;
     }
 
 }
@@ -469,13 +593,11 @@ void InferStatisticsForDqJoinBase(const TExprNode::TPtr& input, TKqpStatsStore* 
         return;
     }
 
-    EJoinAlgoType joinAlgo = EJoinAlgoType::Undefined;
-    if (auto dqJoin = TMaybeNode<TDqJoin>(input)) {
-        joinAlgo = FromString<EJoinAlgoType>(dqJoin.Cast().JoinAlgo().StringValue());
-        if (joinAlgo == EJoinAlgoType::Undefined && join.JoinType().StringValue() != "Cross" /* we don't set any join algo to cross join */) {
-            return;
-        }
+    const auto maybeJoinAlgo = GetDqJoinBaseStatsAlgo(input);
+    if (!maybeJoinAlgo || (*maybeJoinAlgo == EJoinAlgoType::Undefined && join.JoinType().StringValue() != "Cross" /* we don't set any join algo to cross join */)) {
+        return;
     }
+    const auto joinAlgo = *maybeJoinAlgo;
 
     auto leftLabels = InferLabels(leftStats, join.LeftJoinKeyNames());
     auto rightLabels = InferLabels(rightStats, join.RightJoinKeyNames());
@@ -720,6 +842,19 @@ void InferStatisticsForAggregateBase(const TExprNode::TPtr& input, TKqpStatsStor
     for (const auto& key: agg.Keys()) {
         strKeys.push_back(key.StringValue());
     }
+
+    double selectivity = AggregateSelectivity(aggStats, strKeys);
+    if (strKeys.empty()) {
+        double rowBytes = aggStats->Nrows > 0.0 ? aggStats->ByteSize / aggStats->Nrows : aggStats->ByteSize;
+        aggStats->Nrows = 1.0;
+        aggStats->ByteSize = rowBytes;
+        aggStats->Selectivity = 1.0;
+        aggStats->Type = EStatisticsType::Constant;
+    } else {
+        aggStats->Nrows = aggStats->Nrows * selectivity;
+        aggStats->ByteSize = aggStats->ByteSize * selectivity;
+    }
+
     YQL_CLOG(TRACE, CoreDq) << "Infer statistics for AggregateBase with keys: " << JoinSeq(", ", strKeys) << ", with stats: " << aggStats->ToString();
     kqpStats->SetStats(input.Get(), std::move(aggStats));
 }
@@ -739,7 +874,45 @@ void InferStatisticsForAggregateMergeFinalize(const TExprNode::TPtr& input, TKqp
         return;
     }
 
-    kqpStats->SetStats( input.Get(), inputStats );
+      auto aggStats = std::make_shared<TOptimizerStatistics>(*inputStats);
+
+    TVector<TString> strKeys;
+    strKeys.reserve(agg.Keys().Size());
+    for (const auto& key: agg.Keys()) {
+        strKeys.push_back(key.StringValue());
+    }
+
+    double selectivity = AggregateSelectivity(aggStats, strKeys);
+    if (strKeys.empty()) {
+        double rowBytes = aggStats->Nrows > 0.0 ? aggStats->ByteSize / aggStats->Nrows : aggStats->ByteSize;
+        aggStats->Nrows = 1.0;
+        aggStats->ByteSize = rowBytes;
+        aggStats->Type = EStatisticsType::Constant;
+    } else {
+        aggStats->Nrows = aggStats->Nrows * selectivity;
+        aggStats->ByteSize = aggStats->ByteSize * selectivity;
+    }
+
+    kqpStats->SetStats( input.Get(), aggStats );
+}
+
+void InferStatisticsForCombiner(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats) {
+    auto inputNode = TExprBase(input);
+    auto agg = inputNode.Cast<TCoWideCombiner>();
+    auto aggInput = agg.Input();
+
+    auto inputStats = kqpStats->GetStats(aggInput.Raw() );
+    if (!inputStats) {
+        return;
+    }
+
+    auto aggStats = std::make_shared<TOptimizerStatistics>(*inputStats);
+    aggStats->Nrows = aggStats->Nrows / 7.0;
+    aggStats->ByteSize = aggStats->ByteSize / 7.0;
+
+    YQL_CLOG(TRACE, CoreDq) << "Stats for aggregatem, Nrows: " << aggStats->Nrows;
+
+    kqpStats->SetStats( input.Get(), aggStats );
 }
 
 void InferStatisticsForAsList(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats) {
@@ -808,6 +981,13 @@ void PropagateStatisticsToLambdaArgument(const TExprNode::TPtr& input, TKqpStats
         // So we need to propagate corresponding arguments
 
         if (callableInput->IsList()){
+            // Only propagate when the lambda takes exactly one argument per list element (the shape this
+            // mapping assumes). Some callables pair a list child0 with a lambda of a different arity -- e.g.
+            // HybridRank, whose child0 is the positional scoring tuple but whose Fuse lambda takes a single
+            // rank-vector argument -- and indexing Arg(j) past the lambda's args would be out of range.
+            if (lambda.Args().Size() != callableInput->ChildrenSize()) {
+                continue;
+            }
             for(size_t j=0; j<callableInput->ChildrenSize(); j++){
                 auto inputStats = kqpStats->GetStats(callableInput->Child(j) );
                 if (inputStats){
@@ -1218,8 +1398,17 @@ bool IsLiteralDataExpr(TExprBase node) {
  *   - If one of the child is a type expression, it also passes the check
  */
 bool IsConstantExpr(const TExprNode::TPtr& input, bool foldUdfs) {
+    if (!input->GetTypeAnn()) {
+        return false;
+    }
     if (input->GetTypeAnn()->GetKind() == NYql::ETypeAnnotationKind::Pg) {
         return IsConstantExprPg(input);
+    }
+    if (foldUdfs && (input->IsCallable("Map") || input->IsCallable("FlatMap"))) {
+        return IsSuitableToFoldFlatMap(input);
+    }
+    if (foldUdfs && (input->IsCallable("Apply"))) {
+        return IsConstantUdf(input);
     }
     if (!NYql::IsDataOrOptionalOfData(input->GetTypeAnn())) {
         return false;
@@ -1229,12 +1418,10 @@ bool IsConstantExpr(const TExprNode::TPtr& input, bool foldUdfs) {
     } else if (input->IsCallable(ConstantFoldingWhiteList)) {
         for (size_t i = 0; i < input->ChildrenSize(); i++) {
             auto callableInput = input->Child(i);
-            if (callableInput->GetTypeAnn()->GetKind() != NYql::ETypeAnnotationKind::Type && !IsConstantExpr(callableInput)) {
+            if (callableInput->GetTypeAnn()->GetKind() != NYql::ETypeAnnotationKind::Type && !IsConstantExpr(callableInput, foldUdfs)) {
                 return false;
             }
         }
-        return true;
-    } else if (foldUdfs && ((TCoApply::Match(input.Get()) && IsConstantUdf(input)) || IsSuitableToFoldFlatMap(input))) {
         return true;
     }
     return false;
@@ -1243,6 +1430,9 @@ bool IsConstantExpr(const TExprNode::TPtr& input, bool foldUdfs) {
 bool IsConstantExprWithParams(const TExprNode::TPtr& input) {
     if (input->IsCallable("Parameter")) {
         return true;
+    }
+    if (!input->GetTypeAnn()) {
+        return false;
     }
     if (input->GetTypeAnn()->GetKind() == NYql::ETypeAnnotationKind::Pg) {
         return IsConstantExprPg(input);

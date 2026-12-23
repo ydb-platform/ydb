@@ -1,6 +1,8 @@
 #include "yql_job_user_base.h"
 #include "yql_job_factory.h"
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/reader_impl_base.h>
+
 #include <yt/yql/providers/yt/lib/lambda_builder/lambda_builder.h>
 #include <yt/yql/providers/yt/lib/mkql_helpers/mkql_helpers.h>
 #include <yt/yql/providers/yt/common/yql_names.h>
@@ -13,7 +15,6 @@
 #include <yql/essentials/utils/yql_panic.h>
 
 #include <yt/cpp/mapreduce/client/structured_table_formats.h>
-#include <yt/cpp/mapreduce/io/yamr_table_reader.h>
 #include <library/cpp/yson/node/node_io.h>
 
 #include <util/generic/maybe.h>
@@ -93,7 +94,7 @@ std::pair<NYT::TFormat, NYT::TFormat> TYqlUserJobBase::GetIOFormats(const NKikim
     }
 
     TTypeEnvironment env(alloc);
-    NCommon::TCodecContext codecCtx(env, *functionRegistry);
+    NCommon::TCodecContext codecCtx(env);
 
     TType* itemType = nullptr;
     if (InputType) {
@@ -145,12 +146,21 @@ void TYqlUserJobBase::Load(IInputStream& s) {
     );
 }
 
+void TYqlUserJobBase::ChangeMkqlIOSpecIfNeeded() {
+
+}
+
+void TYqlUserJobBase::PostInitMkqlIOSpec() {
+
+}
+
 void TYqlUserJobBase::DoImpl() {
     TYqlJobBase::Init();
 
     TLambdaBuilder builder(FunctionRegistry.Get(), *Alloc,
         Env.Get(), RandomProvider.Get(), TimeProvider.Get(), JobStats.Get(), &JobCountersProvider,
-        SecureParamsProvider.Get(), LogProvider.Get(), LangVer);
+        SecureParamsProvider.Get(), LogProvider.Get(), LangVer, RuntimeSettings,
+        BridgeMode, BridgeMode == NKikimr::NUdf::EBridgeMode::OutProcess ? TString("./udf_bridge") : TString());
 
     TType* itemType = nullptr;
     if (InputType) {
@@ -172,11 +182,14 @@ void TYqlUserJobBase::DoImpl() {
     if (UseBlockInput) {
         MkqlIOSpecs->SetUseBlockInput();
         MkqlIOSpecs->SetInputBlockRepresentation(TMkqlIOSpecs::EBlockRepresentation::WideBlock);
+        MkqlIOSpecs->SetDatumValidationMode(RuntimeSettings->DatumValidation.Get());
     }
     if (UseBlockOutput) {
         MkqlIOSpecs->SetUseBlockOutput();
     }
+    ChangeMkqlIOSpecIfNeeded();
     MkqlIOSpecs->Init(*CodecCtx, InputSpec, InputGroups, TableNames, itemType, AuxColumns, OutSpec, JobStats.Get());
+    PostInitMkqlIOSpec();
     if (!RowOffsets.empty()) {
         MkqlIOSpecs->SetTableOffsets(RowOffsets);
     }
@@ -253,7 +266,7 @@ void TYqlUserJobBase::DoImpl() {
     mkqlWriter.Drop();
 
     MkqlIOSpecs->Clear();
-    MkqlIOSpecs.Destroy();
+    MkqlIOSpecs.reset();
 }
 
 void TYqlUserJobBase::Do() {

@@ -1,8 +1,7 @@
 #include <util/charset/utf8.h>
 #include <util/string/hex.h>
 
-#include <library/cpp/json/json_value.h>
-#include <library/cpp/json/json_writer.h>
+#include <library/cpp/json/writer/json.h>
 #include <library/cpp/logger/record.h>
 #include <library/cpp/logger/backend.h>
 
@@ -18,21 +17,7 @@
 #include "audit_log_service.h"
 #include "audit_log.h"
 
-#if defined LOG_T || \
-    defined LOG_D || \
-    defined LOG_I || \
-    defined LOG_N || \
-    defined LOG_W || \
-    defined LOG_E
-# error log macro redefinition
-#endif
-
-#define LOG_T(stream) LOG_TRACE_S((TlsActivationContext->AsActorContext()), NKikimrServices::AUDIT_LOG_WRITER, stream)
-#define LOG_D(stream) LOG_DEBUG_S((TlsActivationContext->AsActorContext()), NKikimrServices::AUDIT_LOG_WRITER, stream)
-#define LOG_I(stream) LOG_INFO_S((TlsActivationContext->AsActorContext()), NKikimrServices::AUDIT_LOG_WRITER, stream)
-#define LOG_N(stream) LOG_NOTICE_S((TlsActivationContext->AsActorContext()), NKikimrServices::AUDIT_LOG_WRITER, stream)
-#define LOG_W(stream) LOG_WARN_S((TlsActivationContext->AsActorContext()), NKikimrServices::AUDIT_LOG_WRITER, stream)
-#define LOG_E(stream) LOG_ERROR_S((TlsActivationContext->AsActorContext()), NKikimrServices::AUDIT_LOG_WRITER, stream)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::AUDIT_LOG_WRITER
 
 namespace NKikimr::NAudit {
 
@@ -77,7 +62,9 @@ void WriteLog(const TString& log, const TVector<THolder<TLogBackend>>& logBacken
                 log.length()
             ));
         } catch (const std::exception& e) {
-            LOG_E("WriteLog: unable to write audit log (error: " << e.what() << ")");
+            YDB_LOG_ERROR("WriteLog: unable to write audit log",
+                {"error", e.what()}
+            );
         }
     }
 }
@@ -85,11 +72,14 @@ void WriteLog(const TString& log, const TVector<THolder<TLogBackend>>& logBacken
 TString GetJsonLog(TInstant time, const TAuditLogParts& parts) {
     TStringStream ss;
     ss << time << ": ";
-    NJson::TJsonMap m;
-    for (auto& [k, v] : parts) {
-        m[k] = v;
+    NJsonWriter::TBuf json(NJsonWriter::HEM_UNSAFE, &ss);
+    {
+        auto obj = json.BeginObject();
+        for (auto& [k, v] : parts) {
+            obj.WriteKey(k).WriteString(v);
+        }
+        json.EndObject();
     }
-    NJson::WriteJson(&ss, &m, false, false);
     ss << Endl;
     return ss.Str();
 }
@@ -147,6 +137,34 @@ class TAuditLogActor final : public TActor<TAuditLogActor> {
 private:
     const TAuditLogBackends LogBackends;
 
+    static inline const std::unordered_map<TString, ui32> FieldsOrder =
+    {
+        // operation's kind
+        {"component", 0},
+
+        // subject
+        {"subject", 1},
+        {"remote_address", 2},
+        {"sanitized_token", 3},
+        {"masked_token", 4},
+
+        // verb
+        {"operation", 5},
+        {"status", 6},
+        {"detailed_status", 7},
+        {"reason", 8},
+
+        // object
+        // (these fields are not required for all audit logs)
+        {"cloud_id", 9},
+        {"folder_id", 10},
+        {"resource_id", 11},
+        {"database", 12}
+
+        // specific fields
+        // ...
+    };
+
 public:
     TAuditLogActor(TAuditLogBackends&& logBackends)
         : TActor(&TThis::StateWork)
@@ -180,12 +198,31 @@ private:
 
     void HandleWriteAuditLog(const TEvAuditLog::TEvWriteAuditLog::TPtr& ev) {
         EscapeNonUtf8LogParts(ev);
+        auto sortedParts = ev->Get()->Parts;
+
+        auto cmpToSort = [](const std::pair<TString, TString>& lhs, const std::pair<TString, TString>& rhs) {
+            ui32 lhsOrder, rhsOrder;
+
+            {
+                auto it = FieldsOrder.find(lhs.first);
+                lhsOrder = (it == FieldsOrder.end() ? FieldsOrder.size() : it->second);
+            }
+
+            {
+                auto it = FieldsOrder.find(rhs.first);
+                rhsOrder = (it == FieldsOrder.end() ? FieldsOrder.size() : it->second);
+            }
+
+            return std::make_pair(lhsOrder, lhs.first) < std::make_pair(rhsOrder, rhs.first);
+        };
+
+        std::sort(sortedParts.begin(), sortedParts.end(), cmpToSort);
+
         for (auto& logBackends : LogBackends) {
             const auto builderIndex = static_cast<size_t>(logBackends.first);
             const auto builder = builderIndex < AuditLogItemBuilders.size() && AuditLogItemBuilders[builderIndex] != nullptr
                 ? AuditLogItemBuilders[builderIndex] : AuditLogItemBuilders[DefaultAuditLogItemBuilder];
-            const auto msg = ev->Get();
-            const auto auditLogItem = builder(msg->Time, msg->Parts);
+            const auto auditLogItem = builder(ev->Get()->Time, sortedParts);
             if (!auditLogItem.empty()) {
                 WriteLog(auditLogItem, logBackends.second);
             }
@@ -193,9 +230,9 @@ private:
     }
 
     void HandleUnexpectedEvent(STFUNC_SIG) {
-        LOG_W("TAuditLogActor:"
-            << " unhandled event type: " << ev->GetTypeRewrite()
-            << " event: " << ev->GetTypeName()
+        YDB_LOG_WARN("TAuditLogActor: unhandled event type",
+            {"evType", ev->GetTypeRewrite()},
+            {"event", ev->GetTypeName()}
         );
     }
 };

@@ -3,11 +3,13 @@
 #include "blobstorage_syncer_localwriter.h"
 #include "blobstorage_syncer_data.h"
 
-#include <ydb/core/blobstorage/vdisk/hulldb/base/hullds_generic_it.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/base/hullds_heap_it.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/generic/blobstorage_hullwriteindexsst.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/fresh/fresh_appendix.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogmsgreader.h>
 #include <ydb/library/actors/core/actor.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT BS_SYNCER
 
 namespace NKikimr::NSyncer {
 
@@ -15,142 +17,35 @@ template <class TKey, class TMemRec>
 struct TMergeBuffer {
     using TRecords = TFreshAppendix<TKey, TMemRec>::TVec;
 
-    const TVDiskID VDiskId;
-    std::queue<TRecords> Queue;
+    std::optional<TRecords> Batch;
+    size_t Source = 0;
     bool Finished = false;
 
-    explicit TMergeBuffer(const TVDiskID& vdiskId)
-        : VDiskId(vdiskId)
-    {}
-
-    bool Empty() const {
-        return Queue.empty() && Finished;
-    }
+    bool NeedsData() const { return !Batch && !Finished; }
 };
 
 template <class TKey, class TMemRec>
-class TMergeBufferIterator {
-public:
-    using TContType = TMergeBuffer<TKey, TMemRec>;
+struct TMergeBufferIterator {
+    TMergeBuffer<TKey, TMemRec>& Buffer;
+    size_t& WaitingForData;
+    size_t Position = 0;
 
-    TContType* Buffer;
-    size_t RecordIndex = 0;
+    bool Valid() const { return Buffer.Batch.has_value(); }
 
-public:
-    TMergeBufferIterator(const THullCtxPtr& /*hullCtx*/, TContType* buffer)
-        : Buffer(buffer)
-    {}
+    TKey GetCurKey() const { return (*Buffer.Batch)[Position].GetKey(); }
 
-    bool Exhausted() const {
-        return Buffer->Queue.empty();
-    }
-
-    bool Valid() const {
-        return !Exhausted() || !Buffer->Finished;
-    }
-
-    template <class TRecordMerger>
-    void PutToMerger(TRecordMerger* merger) {
-        Y_ABORT_UNLESS(Valid() && !Exhausted());
-        auto& record = Buffer->Queue.front()[RecordIndex];
+    template <bool Forward, class TRecordMerger>
+    void PutToMergerAndAdvance(TRecordMerger* merger) {
+        static_assert(Forward);
+        const auto& record = (*Buffer.Batch)[Position];
         merger->AddFromSegment(record.GetMemRec(), nullptr, record.GetKey(), 0, nullptr);
-    }
-
-    TKey GetCurKey() const {
-        Y_ABORT_UNLESS(Valid() && !Exhausted());
-        return Buffer->Queue.front()[RecordIndex].GetKey();
-    }
-
-    void Next() {
-        Y_ABORT_UNLESS(Valid() && !Exhausted());
-        ++RecordIndex;
-        if (RecordIndex >= Buffer->Queue.front().size()) {
-            Buffer->Queue.pop();
-            RecordIndex = 0;
-        }
-    }
-
-    TVDiskID GetVDiskId() const {
-        return Buffer->VDiskId;
-    }
-};
-
-template <class TKey, class TMemRec>
-class TMergeIterator : public TGenericNWayForwardIterator<TKey, TMergeBufferIterator<TKey, TMemRec>> {
-    using TBase = TGenericNWayForwardIterator<TKey, TMergeBufferIterator<TKey, TMemRec>>;
-    using TIterContType = TBase::TIterContType;
-    using TIterPtr = TBase::TIterPtr;
-    using TBase::PQueue;
-    using TBase::Iters;
-
-    std::unordered_map<TVDiskID, std::shared_ptr<TIterContType>, THash<TVDiskID>> Buffers;
-    std::unordered_map<TVDiskID, TIterPtr, THash<TVDiskID>> ExhaustedIterators;
-
-public:
-    TMergeIterator(const THullCtxPtr& hullCtx, const TVector<TIterContType*>& elements)
-        : TBase(hullCtx, elements)
-    {
-        for (const auto& element : elements) {
-            Buffers[element->VDiskId].reset(element);
-        }
-        for (const auto& it : Iters) {
-            ExhaustedIterators.emplace(it->GetVDiskId(), it);
-        }
-    }
-
-    void Next() {
-        TIterPtr it = PQueue.top();
-        PQueue.pop();
-        Y_ABORT_UNLESS(it->Valid());
-        TKey curKey = it->GetCurKey();
-        it->Next();
-        if (it->Valid()) {
-            if (it->Exhausted()) {
-                ExhaustedIterators.emplace(it->GetVDiskId(), it);
-            } else {
-                PQueue.push(it);
+        if (++Position == Buffer.Batch->size()) {
+            Buffer.Batch.reset();
+            Position = 0;
+            if (!Buffer.Finished) {
+                ++WaitingForData;
             }
         }
-
-        while (!PQueue.empty() && curKey == ((it = PQueue.top())->GetCurKey())) {
-            PQueue.pop();
-            it->Next();
-            if (it->Valid()) {
-                if (it->Exhausted()) {
-                    ExhaustedIterators.emplace(it->GetVDiskId(), it);
-                } else {
-                    PQueue.push(it);
-                }
-            }
-        }
-    }
-
-    bool HasExhausted() const {
-        return !ExhaustedIterators.empty();
-    }
-
-    void IterateExhausted(const std::function<void(const TVDiskID& vDiskId)>& callback) {
-        for (const auto& [vDiskId, _] : ExhaustedIterators) {
-            callback(vDiskId);
-        }
-    }
-
-    void PushData(
-            const TVDiskID& vDiskId,
-            TMergeBuffer<TKey, TMemRec>::TRecords&& data)
-    {
-        Y_ABORT_UNLESS(Buffers.contains(vDiskId));
-        Buffers[vDiskId]->Queue.push(std::move(data));
-
-        Y_ABORT_UNLESS(ExhaustedIterators.contains(vDiskId));
-        PQueue.push(ExhaustedIterators[vDiskId]);
-        ExhaustedIterators.erase(vDiskId);
-    }
-
-    void EndOfStream(const TVDiskID& vDiskId) {
-        Y_ABORT_UNLESS(Buffers.contains(vDiskId));
-        Buffers[vDiskId]->Finished = true;
-        ExhaustedIterators.erase(vDiskId);
     }
 };
 
@@ -158,14 +53,14 @@ template <class TKey, class TMemRec>
 class TIndexMerger {
     using TEvAddFullSyncSsts = TEvAddFullSyncSsts<TKey, TMemRec>;
 
+    TVDiskContextPtr VCtx;
+
     TIndexRecordMerger<TKey, TMemRec> RecordMerger;
     TIndexSstWriter<TKey, TMemRec> SstWriter;
 
-    std::vector<std::shared_ptr<TMergeBuffer<TKey, TMemRec>>> Buffers;
-
-    using TIterator = TMergeIterator<TKey, TMemRec>;
-    std::unique_ptr<TIterator> Iterator;
-
+    std::unordered_map<TVDiskID, TMergeBuffer<TKey, TMemRec>> Buffers;
+    size_t WaitingForData;
+    THeapIterator<TKey, true, TMergeBufferIterator<TKey, TMemRec>> Iterator;
     bool Finished = false;
 
 public:
@@ -179,31 +74,37 @@ public:
     TIndexMerger(
             TVDiskContextPtr vCtx,
             TPDiskCtxPtr pDiskCtx,
-            const std::unordered_set<TVDiskID>& vDiskIds,
+            const std::unordered_map<TVDiskID, TPeerSyncState>& syncStates,
             TIntrusivePtr<TLevelIndex<TKey, TMemRec>> levelIndex,
             TQueue<std::unique_ptr<NPDisk::TEvChunkWrite>>& msgQueue)
-        : RecordMerger(vCtx->Top->GType)
-        , SstWriter(vCtx, pDiskCtx, std::move(levelIndex), msgQueue)
+        : VCtx(vCtx)
+        , RecordMerger(VCtx->Top->GType)
+        , SstWriter(vCtx, pDiskCtx, levelIndex, msgQueue)
+        , WaitingForData(syncStates.size())
     {
-        TVector<TMergeBuffer<TKey, TMemRec>*> buffers;
-        buffers.reserve(vDiskIds.size());
-        for (auto& vDiskId : vDiskIds) {
-            auto buffer = std::make_shared<TMergeBuffer<TKey, TMemRec>>(vDiskId);
-            Buffers.push_back(buffer);
-            buffers.push_back(buffer.get());
+        for (const auto& [vDiskId, _] : syncStates) {
+            auto& buffer = Buffers[vDiskId];
+            buffer.Source = Iterator.Add(TMergeBufferIterator<TKey, TMemRec>{buffer, WaitingForData});
         }
-        Iterator = std::make_unique<TIterator>(nullptr /*hullCtx*/, buffers);
     }
 
-    void PushData(
-            const TVDiskID& vDiskId,
-            TMergeBuffer<TKey, TMemRec>::TRecords&& records)
-    {
-        Iterator->PushData(vDiskId, std::move(records));
+    TIndexMerger(const TIndexMerger&) = delete;
+    TIndexMerger& operator=(const TIndexMerger&) = delete;
+
+    void PushData(const TVDiskID& vDiskId, TMergeBuffer<TKey, TMemRec>::TRecords&& records) {
+        auto& buffer = Buffers.at(vDiskId);
+        Y_ABORT_UNLESS(buffer.NeedsData() && !records.empty());
+        buffer.Batch.emplace(std::move(records));
+        --WaitingForData;
+        Iterator.ActivateSource(buffer.Source);
     }
 
     void EndOfStream(const TVDiskID& vDiskId) {
-        Iterator->EndOfStream(vDiskId);
+        auto& buffer = Buffers.at(vDiskId);
+        if (buffer.NeedsData()) {
+            --WaitingForData;
+        }
+        buffer.Finished = true;
     }
 
     bool IsFinished() const {
@@ -214,21 +115,21 @@ public:
         if (Finished) {
             return EState::Finished;
         }
-        if (Iterator->HasExhausted()) {
+        if (WaitingForData) {
             return EState::WaitData;
         }
-        while (Iterator->Valid()) {
+        while (Iterator.Valid()) {
             RecordMerger.Clear();
-            Iterator->PutToMerger(&RecordMerger);
+            const TKey key = Iterator.GetCurKey();
+            Iterator.PutToMergerAndAdvance(&RecordMerger);
             RecordMerger.Finish();
 
-            bool pushed = SstWriter.PushRecord(Iterator->GetCurKey(), RecordMerger.GetMemRec());
-            Iterator->Next();
+            bool pushed = SstWriter.PushRecord(key, RecordMerger.GetMemRec());
 
             if (!pushed) {
                 return EState::WaitChunkReserve;
             }
-            if (Iterator->HasExhausted()) {
+            if (WaitingForData) {
                 return EState::WaitData;
             }
         }
@@ -238,7 +139,11 @@ public:
     }
 
     void IterateExhausted(const std::function<void(const TVDiskID& vDiskId)>& callback) {
-        Iterator->IterateExhausted(callback);
+        for (const auto& [vDiskId, buffer] : Buffers) {
+            if (buffer.NeedsData()) {
+                callback(vDiskId);
+            }
+        }
     }
 
     void OnChunkReserved(ui32 chunkIdx) {
@@ -254,24 +159,27 @@ public:
     }
 };
 
-class TIndexMergerActor : public TActor<TIndexMergerActor> {
+class TIndexMergerActor : public TActorBootstrapped<TIndexMergerActor> {
     using TSyncStatusVal = NKikimrVDiskData::TSyncerVDiskEntry;
     using ESyncStatus = TSyncStatusVal::ESyncStatus;
 
     TSyncerContextPtr SyncerCtx;
     TVDiskContextPtr VCtx;
     TPDiskCtxPtr PDiskCtx;
+    TActorId SchedulerActorId;
     TIntrusivePtr<TBlobStorageGroupInfo> GInfo;
     TVDiskID SelfVDiskId;
 
     struct TSync {
         TActorId ActorId;
+        NSyncer::TPeerSyncState Initial;
         NSyncer::TPeerSyncState Current;
         std::unique_ptr<TSyncerJobTask::TFullRecoverInfo> FullRecoverInfo;
         bool EndOfStream = false;
+        bool Cancelled = false;
     };
-    std::unordered_map<TVDiskID, TSync, THash<TVDiskID>> Syncs;
-    std::unordered_set<TVDiskID, THash<TVDiskID>> VSyncFullInFlight;
+    std::unordered_map<TVDiskID, TSync> Syncs;
+    std::unordered_set<TVDiskID> VSyncFullInFlight;
 
     ui64 BytesReceived = 0;
 
@@ -296,18 +204,19 @@ class TIndexMergerActor : public TActor<TIndexMergerActor> {
     void ProcessWrites() {
         while (!MsgQueue.empty() && WritesInFlight < MaxWritesInFlight) {
             std::unique_ptr<NPDisk::TEvChunkWrite> msg = std::move(MsgQueue.front());
-            STLOG(PRI_DEBUG, BS_SYNCER, BSFS12, VDISKP(VCtx->VDiskLogPrefix,
-                "TIndexMergerActor: Send TEvChunkWrite"),
-                (Msg, msg->ToString()));
+            YDB_LOG_DEBUG(VDISKP(VCtx->VDiskLogPrefix, "TIndexMergerActor: Send TEvChunkWrite"),
+                {"marker", "BSFS12"},
+                {"msg", msg->ToString()});
             MsgQueue.pop();
 
             Send(PDiskCtx->PDiskId, msg.release());
             ++WritesInFlight;
         }
 
-        STLOG(PRI_DEBUG, BS_SYNCER, BSFS01, VDISKP(VCtx->VDiskLogPrefix,
-            "TIndexMergerActor: ProcessWrites"),
-            (WritesInFlight, WritesInFlight), (ReservesInFlight, ReservesInFlight));
+        YDB_LOG_DEBUG(VDISKP(VCtx->VDiskLogPrefix, "TIndexMergerActor: ProcessWrites"),
+            {"marker", "BSFS01"},
+            {"writesInFlight", WritesInFlight},
+            {"reservesInFlight", ReservesInFlight});
 
         if (WritesInFlight == 0 && ReservesInFlight == 0 && !InCommit) {
             if (LogoBlobMerger.IsFinished() && BlockMerger.IsFinished() && BarrierMerger.IsFinished()) {
@@ -317,16 +226,14 @@ class TIndexMergerActor : public TActor<TIndexMergerActor> {
     }
 
     void ReserveChunk(EWriterType type) {
-        STLOG(PRI_DEBUG, BS_SYNCER, BSFS03, VDISKP(VCtx->VDiskLogPrefix,
-            "TIndexMergerActor: Send ReserveChunk"),
-            (Type, (ui64)type));
+        YDB_LOG_DEBUG(VDISKP(VCtx->VDiskLogPrefix, "TIndexMergerActor: Send ReserveChunk"),
+            {"marker", "BSFS03"},
+            {"type", (ui64)type});
 
-        auto msg = std::make_unique<NPDisk::TEvChunkReserve>(
+        Send(PDiskCtx->PDiskId, NActors::NewEvent<NPDisk::TEvChunkReserve>(
             PDiskCtx->Dsk->Owner,
             PDiskCtx->Dsk->OwnerRound,
-            1);
-
-        Send(PDiskCtx->PDiskId, msg.release(), 0, (ui64)type);
+            1), 0, (ui64)type);
         ++ReservesInFlight;
     }
 
@@ -349,6 +256,10 @@ class TIndexMergerActor : public TActor<TIndexMergerActor> {
         SyncerCtx->MonGroup.SyncerVSyncFullBytesSent() += msg->GetCachedByteSize();
         ++SyncerCtx->MonGroup.SyncerVSyncFullMessagesSent();
 
+        YDB_LOG_DEBUG(VDISKP(VCtx->VDiskLogPrefix, "TIndexMergerActor: Send TEvVSyncFull"),
+            {"marker", "BSFS30"},
+            {"VDiskId", vDiskId});
+
         Send(sync.ActorId, msg.release());
     }
 
@@ -358,9 +269,6 @@ class TIndexMergerActor : public TActor<TIndexMergerActor> {
         auto commit = [this]<class TMerger>(TMerger& merger) {
             auto msg = merger.GenerateCommitMessage(SelfId());
             if (msg) {
-                STLOG(PRI_DEBUG, BS_SYNCER, BSFS05, VDISKP(VCtx->VDiskLogPrefix,
-                    "TIndexMergerActor: Send commit"));
-
                 Send(merger.GetLevelIndexActorId(), msg.release());
                 ++CommitsInFlight;
             }
@@ -370,12 +278,12 @@ class TIndexMergerActor : public TActor<TIndexMergerActor> {
         commit(BlockMerger);
         commit(BarrierMerger);
 
-        STLOG(PRI_DEBUG, BS_SYNCER, BSFS05, VDISKP(VCtx->VDiskLogPrefix,
-            "TIndexMergerActor: Commit"),
-            (CommitsInFlight, CommitsInFlight));
+        YDB_LOG_DEBUG(VDISKP(VCtx->VDiskLogPrefix, "TIndexMergerActor: Commit"),
+            {"marker", "BSFS05"},
+            {"commitsInFlight", CommitsInFlight});
 
         if (CommitsInFlight == 0) {
-            PassAway();
+            NotifySchedulerAndDie();
         }
     }
 
@@ -408,8 +316,10 @@ class TIndexMergerActor : public TActor<TIndexMergerActor> {
             ProcessWrites();
             return;
         }
-        progress(BarrierMerger, EWriterType::BARRIERS);
-        ProcessWrites();
+        if (progress(BarrierMerger, EWriterType::BARRIERS)) {
+            ProcessWrites();
+            return;
+        }
     }
 
     void SyncError(const TVDiskID& vdiskId, TSyncerJobTask::ESyncStatus status) {
@@ -419,15 +329,37 @@ class TIndexMergerActor : public TActor<TIndexMergerActor> {
         auto now = TAppData::TimeProvider->Now();
         sync.Current.LastSyncStatus = status;
         sync.Current.LastTry = now;
-        if (NSyncer::TPeerSyncState::Good(status)) {
-            sync.Current.LastGood = now;
+        sync.Current.SyncState = sync.Initial.SyncState;
+        sync.Cancelled = true;
+
+        YDB_LOG_DEBUG(VDISKP(VCtx->VDiskLogPrefix, "TIndexMergerActor: SyncError"),
+            {"marker", "BSFS27"},
+            {"VDiskId", vdiskId},
+            {"status", status});
+
+        LogoBlobMerger.EndOfStream(vdiskId);
+        BlockMerger.EndOfStream(vdiskId);
+        BarrierMerger.EndOfStream(vdiskId);
+
+        Send(SchedulerActorId, NActors::NewEvent<TEvSyncerFullSyncDiskCancelled>(vdiskId, sync.Current));
+
+        Progress();
+    }
+
+    void NotifySchedulerAndDie() {
+        auto msg = NActors::MakeEventUnique<TEvSyncerFullSyncFinished>();
+        for (const auto& [vDiskId, sync] : Syncs) {
+            if (sync.Cancelled) {
+                continue;
+            }
+            msg->PeerSyncStates[vDiskId] = sync.Current;
         }
 
-        STLOG(PRI_DEBUG, BS_SYNCER, BSFS27, VDISKP(VCtx->VDiskLogPrefix,
-            "TIndexMergerActor: SyncError"),
-            (VDiskId, vdiskId), (Status, status));
+        YDB_LOG_DEBUG(VDISKP(VCtx->VDiskLogPrefix, "TIndexMergerActor: NotifySchedulerAndDie"),
+            {"marker", "BSFS28"});
 
-        // TODO: invalidate iterator for this vdisk
+        Send(SchedulerActorId, msg.release());
+        PassAway();
     }
 
     bool CheckFragmentFormat(const TString& data) {
@@ -435,9 +367,9 @@ class TIndexMergerActor : public TActor<TIndexMergerActor> {
         TString errorString;
         bool good = fragment.Check(errorString);
         if (!good) {
-            STLOG(PRI_ERROR, BS_SYNCER, BSFS25, VDISKP(VCtx->VDiskLogPrefix,
-                "TIndexMergerActor: CheckFragmentFormat"),
-                (ErrorString, errorString));
+            YDB_LOG_ERROR(VDISKP(VCtx->VDiskLogPrefix, "TIndexMergerActor: CheckFragmentFormat"),
+                {"marker", "BSFS25"},
+                {"errorString", errorString});
         }
         return good;
     }
@@ -477,25 +409,48 @@ class TIndexMergerActor : public TActor<TIndexMergerActor> {
         }
 
         if (!data.empty()) {
-            auto msg = std::make_unique<TEvLocalSyncData>(vDiskId, syncState, data);
+            auto msg = NActors::MakeEventUnique<TEvLocalSyncData>(vDiskId, syncState, data);
             msg->UnpackData(VCtx);
 
             if (msg->Extracted.LogoBlobs && !msg->Extracted.LogoBlobs->Empty()) {
                 auto data = std::move(msg->Extracted.LogoBlobs->Extract());
-                LogoBlobMerger.PushData(vDiskId, std::move(data));
+                if (sync.FullRecoverInfo->Stage == NKikimrBlobStorage::PhantomFlags) {
+                    // TODO: handle PhantomFlags
+                    YDB_LOG_DEBUG(VDISKP(VCtx->VDiskLogPrefix, "TIndexMergerActor: TODO: handle PhantomFlags"),
+                        {"marker", "BSFS29"});
+                } else {
+                    LogoBlobMerger.PushData(vDiskId, std::move(data));
+                }
             }
 
             if (msg->Extracted.Blocks && !msg->Extracted.Blocks->Empty()) {
                 auto data = std::move(msg->Extracted.Blocks->Extract());
                 BlockMerger.PushData(vDiskId, std::move(data));
-                LogoBlobMerger.EndOfStream(vDiskId);
             }
 
             if (msg->Extracted.Barriers && !msg->Extracted.Barriers->Empty()) {
                 auto data = std::move(msg->Extracted.Barriers->Extract());
                 BarrierMerger.PushData(vDiskId, std::move(data));
-                LogoBlobMerger.EndOfStream(vDiskId);
-                BlockMerger.EndOfStream(vDiskId);
+            }
+
+            switch (sync.FullRecoverInfo->Stage) {
+                case NKikimrBlobStorage::LogoBlobs:
+                    break;
+                case NKikimrBlobStorage::Blocks:
+                    LogoBlobMerger.EndOfStream(vDiskId);
+                    break;
+                case NKikimrBlobStorage::Barriers:
+                    LogoBlobMerger.EndOfStream(vDiskId);
+                    BlockMerger.EndOfStream(vDiskId);
+                    break;
+                case NKikimrBlobStorage::PhantomFlags:
+                    LogoBlobMerger.EndOfStream(vDiskId);
+                    BlockMerger.EndOfStream(vDiskId);
+                    BarrierMerger.EndOfStream(vDiskId);
+                    break;
+                default:
+                    Y_VERIFY_S(false, VCtx->VDiskLogPrefix
+                        << "Invalid full sync stage: " << (ui64)sync.FullRecoverInfo->Stage);
             }
 
             if (sync.EndOfStream) {
@@ -517,9 +472,9 @@ class TIndexMergerActor : public TActor<TIndexMergerActor> {
     }
 
     void Handle(TEvBlobStorage::TEvVSyncFullResult::TPtr& ev) {
-        STLOG(PRI_DEBUG, BS_SYNCER, BSFS13, VDISKP(VCtx->VDiskLogPrefix,
-            "TIndexMergerActor: Handle TEvVSyncFullResult"),
-            (Msg, ev->Get()->ToString()));
+        YDB_LOG_DEBUG(VDISKP(VCtx->VDiskLogPrefix, "TIndexMergerActor: Handle TEvVSyncFullResult"),
+            {"marker", "BSFS13"},
+            {"msg", ev->Get()->ToString()});
 
         size_t bytesReceived = ev->Get()->GetCachedByteSize();
         SyncerCtx->MonGroup.SyncerVSyncFullBytesReceived() += bytesReceived;
@@ -571,8 +526,8 @@ class TIndexMergerActor : public TActor<TIndexMergerActor> {
     void Handle(NPDisk::TEvChunkWriteResult::TPtr& ev) {
         CHECK_PDISK_RESPONSE(VCtx, ev, TActivationContext::AsActorContext());
 
-        STLOG(PRI_DEBUG, BS_SYNCER, BSFS09, VDISKP(VCtx->VDiskLogPrefix,
-            "TIndexMergerActor: Handle TEvChunkWriteResult"));
+        YDB_LOG_DEBUG(VDISKP(VCtx->VDiskLogPrefix, "TIndexMergerActor: Handle TEvChunkWriteResult"),
+            {"marker", "BSFS09"});
 
         Y_VERIFY_S(WritesInFlight, VCtx->VDiskLogPrefix);
         --WritesInFlight;
@@ -591,9 +546,10 @@ class TIndexMergerActor : public TActor<TIndexMergerActor> {
         auto chunkId = msg->ChunkIds.front();
         auto type = (EWriterType)ev->Cookie;
 
-        STLOG(PRI_DEBUG, BS_SYNCER, BSFS10, VDISKP(VCtx->VDiskLogPrefix,
-            "TIndexMergerActor: Handle TEvChunkReserveResult"),
-            (ChunkId, chunkId), (Type, (ui64)type));
+        YDB_LOG_DEBUG(VDISKP(VCtx->VDiskLogPrefix, "TIndexMergerActor: Handle TEvChunkReserveResult"),
+            {"marker", "BSFS10"},
+            {"chunkId", chunkId},
+            {"type", (ui64)type});
 
         switch (type) {
             case EWriterType::LOGOBLOBS:
@@ -611,13 +567,13 @@ class TIndexMergerActor : public TActor<TIndexMergerActor> {
     }
 
     void Handle(TEvAddFullSyncSstsResult::TPtr&) {
-        STLOG(PRI_DEBUG, BS_SYNCER, BSFS11, VDISKP(VCtx->VDiskLogPrefix,
-            "TIndexMergerActor: Handle TEvAddFullSyncSstsResult"),
-            (CommitsInFlight, CommitsInFlight));
+        YDB_LOG_DEBUG(VDISKP(VCtx->VDiskLogPrefix, "TIndexMergerActor: Handle TEvAddFullSyncSstsResult"),
+            {"marker", "BSFS11"},
+            {"commitsInFlight", CommitsInFlight});
 
         Y_VERIFY_S(CommitsInFlight, VCtx->VDiskLogPrefix);
         if (--CommitsInFlight == 0) {
-            PassAway();
+            NotifySchedulerAndDie();
         }
     }
 
@@ -642,37 +598,47 @@ public:
 
     TIndexMergerActor(
             TSyncerContextPtr syncerCtx,
-            const std::unordered_set<TVDiskID>& vdiskIds,
+            const TActorId& schedulerActorId,
+            const std::unordered_map<TVDiskID, TPeerSyncState>& syncStates,
             const TIntrusivePtr<TBlobStorageGroupInfo>& info)
-        : TActor(&TThis::MainFunc)
-        , SyncerCtx(std::move(syncerCtx))
+        : SyncerCtx(std::move(syncerCtx))
         , VCtx(SyncerCtx->VCtx)
         , PDiskCtx(SyncerCtx->PDiskCtx)
+        , SchedulerActorId(schedulerActorId)
         , GInfo(info)
         , SelfVDiskId(GInfo->GetVDiskId(VCtx->ShortSelfVDisk))
-        , LogoBlobMerger(VCtx, PDiskCtx, vdiskIds, SyncerCtx->LevelIndexLogoBlob, MsgQueue)
-        , BlockMerger(VCtx, PDiskCtx, vdiskIds, SyncerCtx->LevelIndexBlock, MsgQueue)
-        , BarrierMerger(VCtx, PDiskCtx, vdiskIds, SyncerCtx->LevelIndexBarrier, MsgQueue)
+        , LogoBlobMerger(VCtx, PDiskCtx, syncStates, SyncerCtx->LevelIndexLogoBlob, MsgQueue)
+        , BlockMerger(VCtx, PDiskCtx, syncStates, SyncerCtx->LevelIndexBlock, MsgQueue)
+        , BarrierMerger(VCtx, PDiskCtx, syncStates, SyncerCtx->LevelIndexBarrier, MsgQueue)
     {
-        for (auto& vdiskId : vdiskIds) {
+        for (const auto& [vdiskId, syncState] : syncStates) {
             auto& sync = Syncs[vdiskId];
             sync.ActorId = GInfo->GetActorId(vdiskId);
+            sync.Initial = syncState;
+            sync.Current = syncState;
             sync.Current.LastSyncStatus = TSyncStatusVal::FullRecover;
             sync.FullRecoverInfo = std::make_unique<TSyncerJobTask::TFullRecoverInfo>(
-                NKikimrBlobStorage::EFullSyncProtocol::UnorderedData);
+                NKikimrBlobStorage::EFullSyncProtocol::Legacy);
             sync.EndOfStream = false;
         }
+    }
+
+    void Bootstrap() {
+        Become(&TIndexMergerActor::MainFunc);
+        Progress();
     }
 };
 
 IActor* CreateIndexMergerActor(
         TSyncerContextPtr syncerCtx,
-        const std::unordered_set<TVDiskID>& vdiskIds,
+        const TActorId& schedulerActorId,
+        const std::unordered_map<TVDiskID, TPeerSyncState>& syncStates,
         const TIntrusivePtr<TBlobStorageGroupInfo>& info)
 {
     return new TIndexMergerActor(
         std::move(syncerCtx),
-        vdiskIds,
+        schedulerActorId,
+        syncStates,
         info);
 }
 

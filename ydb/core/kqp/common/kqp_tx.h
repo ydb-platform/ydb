@@ -7,6 +7,7 @@
 #include <ydb/core/kqp/common/kqp_tli.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
+#include <ydb/core/tx/long_tx_service/public/snapshot_handle.h>
 
 #include <ydb/core/util/ulid.h>
 
@@ -53,20 +54,27 @@ public:
         return DeferredEffects.end();
     }
 
+    bool HasWriteConflict(const TKqpPhyTxHolder& tx) const;
+
 private:
     [[nodiscard]]
     bool Add(const TKqpPhyTxHolder::TConstPtr& physicalTx, const TQueryData::TPtr& params, ui64 querySpanId = 0) {
         DeferredEffects.emplace_back(physicalTx, querySpanId);
         DeferredEffects.back().Params = params;
+        AddWrittenTables(*physicalTx);
         return true;
     }
 
+    void AddWrittenTables(const TKqpPhyTxHolder& tx);
+
     void Clear() {
         DeferredEffects.clear();
+        WrittenTables.clear();
     }
 
 private:
     TVector<TDeferredEffect> DeferredEffects;
+    THashSet<TPathId> WrittenTables;
 
     friend class TKqpTransactionContext;
 };
@@ -75,7 +83,7 @@ class TShardIdToTableInfo {
 public:
     const TTableInfo& Get(ui64 shardId) const {
         const auto* result = GetPtr(shardId);
-        AFL_ENSURE(result);
+        YDB_LOG_ENSURE(result);
         return *result;
     }
 
@@ -91,7 +99,7 @@ public:
         const TStringBuf pathBuf = *stringsIter;
         auto infoIter = ShardIdToInfo.find(shardId);
         if (infoIter != std::end(ShardIdToInfo)) {
-            AFL_ENSURE(infoIter->second.IsOlap == isOlap);
+            YDB_LOG_ENSURE(infoIter->second.IsOlap == isOlap);
             infoIter->second.Pathes.insert(pathBuf);
         } else {
             ShardIdToInfo.emplace(
@@ -139,7 +147,7 @@ public:
     }
 
     bool TxHasEffects() const {
-        return HasImmediateEffects || !DeferredEffects.Empty();
+        return HasImmediateEffects || HasUnflushedEffectsInBuffer || !DeferredEffects.Empty();
     }
 
     const IKqpGateway::TKqpSnapshot& GetSnapshot() const {
@@ -148,15 +156,25 @@ public:
 
     void Finish() final {
         YQL_ENSURE(DeferredEffects.Empty());
+        YQL_ENSURE(!HasUnflushedEffectsInBuffer);
         YQL_ENSURE(!BufferActorId);
 
         FinishTime = TInstant::Now();
+
+        SnapshotHandle.Snapshot = IKqpGateway::TKqpSnapshot::InvalidSnapshot;
+        SnapshotHandle.Handle = NKqp::TSnapshotHandle();
 
         if (Implicit) {
             Reset();
         } else {
             Closed = true;
         }
+    }
+
+    void Invalidate() override {
+        SnapshotHandle.Snapshot = IKqpGateway::TKqpSnapshot::InvalidSnapshot;
+        SnapshotHandle.Handle = NKqp::TSnapshotHandle();
+        TKikimrTransactionContextBase::Invalidate();
     }
 
     void Touch() {
@@ -179,7 +197,9 @@ public:
         DeferredEffects.Clear();
         ParamsState = MakeIntrusive<TParamsState>();
         SnapshotHandle.Snapshot = IKqpGateway::TKqpSnapshot::InvalidSnapshot;
+        SnapshotHandle.Handle = NKqp::TSnapshotHandle();
         HasImmediateEffects = false;
+        HasUnflushedEffectsInBuffer = false;
 
         HasOlapTable = false;
         HasOltpTable = false;
@@ -187,6 +207,7 @@ public:
         HasTableRead = false;
         NeedUncommittedChangesFlush = false;
         QueryTextCollector.Clear();
+        SchemaObjects.clear();
     }
 
     TKqpTransactionInfo GetInfo() const;
@@ -198,10 +219,20 @@ public:
                 Readonly = false;
                 break;
 
+            case Ydb::Table::TransactionSettings::kStrictSerializableReadWrite:
+                EffectiveIsolationLevel = NKqpProto::ISOLATION_LEVEL_STRICT_SERIALIZABLE;
+                Readonly = false;
+                break;
+
             case Ydb::Table::TransactionSettings::kOnlineReadOnly:
-                EffectiveIsolationLevel = settings.online_read_only().allow_inconsistent_reads()
-                    ? NKqpProto::ISOLATION_LEVEL_READ_UNCOMMITTED
-                    : NKqpProto::ISOLATION_LEVEL_READ_COMMITTED;
+                if (AppData()->FeatureFlags.GetDisableOnlineRO()) {
+                    EffectiveIsolationLevel = NKqpProto::ISOLATION_LEVEL_SNAPSHOT_RO;
+                    IsSnapshotROConvertedFromOnlineRO = true;
+                } else {
+                    EffectiveIsolationLevel = settings.online_read_only().allow_inconsistent_reads()
+                        ? NKqpProto::ISOLATION_LEVEL_INCONSISTENT_ONLINE_RO
+                        : NKqpProto::ISOLATION_LEVEL_ONLINE_RO;
+                }
                 Readonly = true;
                 break;
 
@@ -220,18 +251,28 @@ public:
                 Readonly = false;
                 break;
 
+            case Ydb::Table::TransactionSettings::kReadCommittedReadWrite:
+                EffectiveIsolationLevel = NKqpProto::ISOLATION_LEVEL_READ_COMMITTED_RW;
+                Readonly = false;
+                break;
+
             case Ydb::Table::TransactionSettings::TX_MODE_NOT_SET:
                 YQL_ENSURE(false, "tx_mode not set, settings: " << settings);
                 break;
         };
     }
 
-    bool ShouldExecuteDeferredEffects() const {
-        if (NeedUncommittedChangesFlush || HasOlapTable) {
-            return !DeferredEffects.Empty();
+    bool ShouldFlushDeferredEffects() const {
+        return NeedUncommittedChangesFlush || HasOlapTable;
+    }
+
+    bool ShouldExecuteDeferredEffects(const TKqpPhyTxHolder::TConstPtr& tx) const {
+        if (ShouldFlushDeferredEffects()) {
+            return !DeferredEffects.Empty() || HasUnflushedEffectsInBuffer;
         }
 
-        return false;
+        // RETURNING executes the whole physical tx, including ordinary sinks writing to other tables.
+        return tx && tx->GetHasEffects() && tx->ResultsSize() && DeferredEffects.HasWriteConflict(*tx);
     }
 
     void OnNewExecutor(bool isLiteral) {
@@ -266,7 +307,8 @@ public:
     void ApplyPhysicalQuery(const NKqpProto::TKqpPhyQuery& phyQuery, const bool commit) {
         NeedUncommittedChangesFlush = (DeferredEffects.Size() > kMaxDeferredEffects)
             || phyQuery.GetForceImmediateEffectsExecution()
-            || HasUncommittedChangesRead(ModifiedTablesSinceLastFlush, phyQuery, commit);
+            || HasUncommittedChangesRead(ModifiedTablesSinceLastFlush, phyQuery, commit)
+            || EffectiveIsolationLevel == NKqpProto::ISOLATION_LEVEL_READ_COMMITTED_RW;
         if (NeedUncommittedChangesFlush) {
             ModifiedTablesSinceLastFlush.clear();
         }
@@ -302,17 +344,33 @@ public:
     bool HasOltpTable = false;
     bool HasTableWrite = false;
     bool HasTableRead = false;
+    bool IsSnapshotROConvertedFromOnlineRO = false;
 
     std::optional<bool> EnableOlapSink;
     std::optional<bool> EnableHtapTx;
 
     bool NeedUncommittedChangesFlush = false;
     THashSet<NKikimr::TTableId> ModifiedTablesSinceLastFlush;
+    bool HasUnflushedEffectsInBuffer = false;
 
     TActorId BufferActorId;
     IKqpTransactionManagerPtr TxManager = nullptr;
 
     TShardIdToTableInfoPtr ShardIdToTableInfo = std::make_shared<TShardIdToTableInfo>();
+
+    struct TSchemaIdentity {
+        NYql::TKikimrPathId PathId;
+        ui64 SchemaVersion = 0;
+
+        bool operator==(const TSchemaIdentity& other) const = default;
+    };
+
+    // A statement is compiled against one schema version of each object it uses, and every
+    // later statement of the transaction has to see that same version. This is what the
+    // earlier statements were compiled against.
+    // Keyed by path, not by path id: an object dropped and created anew under the same name is
+    // a different object, and the transaction must not read it as if nothing had changed.
+    THashMap<TString, TSchemaIdentity> SchemaObjects;
 
     NDataIntegrity::TQueryTextCollector QueryTextCollector;
 };
@@ -465,11 +523,8 @@ public:
 bool NeedSnapshot(const TKqpTransactionContext& txCtx, const NYql::TKikimrConfiguration& config, bool rollbackTx,
     bool commitTx, const NKqpProto::TKqpPhyQuery& physicalQuery);
 
-bool HasOlapTableReadInTx(const NKqpProto::TKqpPhyQuery& physicalQuery);
-bool HasOlapTableWriteInStage(const NKqpProto::TKqpPhyStage& stage);
-bool HasOlapTableWriteInTx(const NKqpProto::TKqpPhyQuery& physicalQuery);
-bool HasOltpTableReadInTx(const NKqpProto::TKqpPhyQuery& physicalQuery);
-bool HasOltpTableWriteInTx(const NKqpProto::TKqpPhyQuery& physicalQuery);
+// Whether the mode promises that all reads of a transaction observe the same state.
+bool GuaranteesRepeatableReads(NKqpProto::EIsolationLevel isolationLevel);
 
 }  // namespace NKikimr::NKqp
 

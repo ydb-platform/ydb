@@ -17,15 +17,21 @@ SRCS(
     aggregations_ut.cpp
     clickbench_ut.cpp
     locks_ut.cpp
+    scan_cleanup_ut.cpp
     optimizer_ut.cpp
+    options_ut.cpp
     peephole_ut.cpp
     sys_view_ut.cpp
     tiering_ut.cpp
+    column_defaults_ut.cpp
 )
+
+GENERATE_ENUM_SERIALIZATION(tiering_test_enums.h)
 
 PEERDIR(
     ydb/core/kqp
     ydb/core/kqp/ut/common
+    ydb/core/protos
     yql/essentials/sql/pg_dummy
     ydb/core/tx/columnshard/hooks/testing
     ydb/core/tx/columnshard/test_helper
@@ -33,6 +39,7 @@ PEERDIR(
     ydb/core/kqp/ut/olap/helpers
     ydb/core/kqp/ut/olap/combinatory
     ydb/core/tx/datashard/ut_common
+    ydb/library/aws_init
     ydb/public/sdk/cpp/src/client/operation
 )
 
@@ -47,4 +54,6 @@ RECURSE_FOR_TESTS(
     statistics
     storage
     reading
+    pushdown
+    event_log
 )

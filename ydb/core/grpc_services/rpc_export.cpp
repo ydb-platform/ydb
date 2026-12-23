@@ -7,16 +7,22 @@
 
 #include <ydb/public/api/protos/ydb_export.pb.h>
 #include <ydb/core/backup/common/encryption.h>
+#include <ydb/core/backup/common/feature_flags.h>
+#include <ydb/core/backup/common/omit_backup.h>
+#include <ydb/core/backup/common/secrets.h>
 #include <ydb/core/backup/regexp/regexp.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/tx/schemeshard/schemeshard_export.h>
 #include <ydb/core/ydb_convert/compression.h>
 
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/naming_conventions/scheme_object_names.h>
 
 #include <util/folder/path.h>
 #include <util/generic/ptr.h>
 #include <util/string/builder.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_PROXY
 
 namespace NKikimr {
 namespace NGRpcService {
@@ -168,8 +174,18 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         return "[CreateExport]";
     }
 
-    static bool IsItemSupportedInExport(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry) {
+    static constexpr bool DoesExportTypeSupportSecrets() {
+        return IsS3Export || IsFsExport;
+    }
+
+    bool IsItemSupportedInExport(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry) const {
+        if (NBackup::IsOmittedFromBackup(entry.Attributes)) {
+            return false;
+        }
+
         switch (entry.Kind) {
+            case NSchemeCache::TSchemeCacheNavigate::KindSecret:
+                return ShouldExportSecrets;
             case NSchemeCache::TSchemeCacheNavigate::KindTable: {
                 auto it = entry.Attributes.find("__async_replica");
                 return it == entry.Attributes.end() || it->second != "true";
@@ -177,6 +193,8 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
             }
             case NSchemeCache::TSchemeCacheNavigate::KindTopic:
                 return true;
+            case NSchemeCache::TSchemeCacheNavigate::KindKesus:
+                return AppData()->Icb->BackupControls.S3Controls.EnableKesusExport.AtomicLoad()->Get();
             case NSchemeCache::TSchemeCacheNavigate::KindReplication:
                 return AppData()->Icb->BackupControls.S3Controls.EnableAsyncReplicationExport.AtomicLoad()->Get();
             case NSchemeCache::TSchemeCacheNavigate::KindTransfer:
@@ -186,7 +204,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
             case NSchemeCache::TSchemeCacheNavigate::KindExternalTable:
                 return AppData()->Icb->BackupControls.S3Controls.EnableExternalTableExport.AtomicLoad()->Get();
             case NSchemeCache::TSchemeCacheNavigate::KindSysView:
-                return AppData()->FeatureFlags.GetEnableSysViewPermissionsExport();
+                return AppData()->Icb->BackupControls.S3Controls.EnableSysViewPermissionsExport.AtomicLoad()->Get();
             case NSchemeCache::TSchemeCacheNavigate::KindColumnTable:
                 return AppData()->FeatureFlags.GetEnableColumnTablesBackup();
             case NSchemeCache::TSchemeCacheNavigate::KindView:
@@ -200,6 +218,10 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         return kind == NSchemeCache::TSchemeCacheNavigate::KindPath
             || kind == NSchemeCache::TSchemeCacheNavigate::KindSubdomain
             || kind == NSchemeCache::TSchemeCacheNavigate::KindExtSubdomain;
+    }
+
+    static bool IsDatabaseRoot(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry) {
+        return entry.DomainInfo && entry.DomainDescription;
     }
 
     IEventBase* MakeRequest() override {
@@ -224,6 +246,10 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
             TTraits::SetSourcePath(exportSettings, CommonSourcePath);
         }
 
+        if constexpr (IsFsExport) {
+            exportSettings->set_base_path(StripTrailingSlashes(exportSettings->base_path()));
+        }
+
         exportSettings->clear_items();
         for (const auto& [sourcePath, info] : ExportItems) {
             auto* item = exportSettings->add_items();
@@ -240,24 +266,32 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         paths.reserve(settings.items_size() + 3);
         paths.emplace_back(this->GetDatabaseName()); // first entry is database
         paths.emplace_back(CommonSourcePath); // second entry is common source path
+        TStringBuf sourceBase;
+        if constexpr (TTraits::HasSourcePath) {
+            sourceBase = TTraits::GetSourcePath(settings);
+        }
         for (const auto& item : TTraits::GetItems(settings)) {
-            TString userSpecifiedPath = CanonizePath(item.source_path());
-            TString fullPath;
-            if (HasCommonSourcePathPrefix(userSpecifiedPath)) {
-                fullPath = userSpecifiedPath; // Full path
-            } else {
-                fullPath = CommonSourcePath + userSpecifiedPath; // Relative path
+            TString fullPath = CanonizePath(this->Request->NormalizePath(item.source_path(), sourceBase));
+            if (!AppData()->FeatureFlags.GetEnableRelativePaths()
+                && !HasCommonSourcePathPrefix(fullPath) && fullPath != CommonSourcePath) {
+                fullPath = CommonSourcePath + fullPath;
             }
-            if (IsExcludedFromExport(fullPath)) {
+            // The common source may be a directory that still needs to be expanded.
+            if (fullPath != CommonSourcePath && IsExcludedFromExport(fullPath)) {
                 continue;
             }
-            paths.emplace_back(fullPath);
-            auto [it, inserted] = ExportItems.insert({paths.back(), TExportItemInfo{}});
+            auto [it, inserted] = ExportItems.insert({fullPath, TExportItemInfo{}});
             if (!inserted) {
+                if constexpr (IsS3Export || IsFsExport) {
+                    if (AppData()->FeatureFlags.GetEnableRelativePaths() && it->second.Destination == TTraits::GetDestination(item)) {
+                        continue;
+                    }
+                }
                 this->Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, TStringBuilder() << "Duplicate export item source path: \"" << item.source_path() << "\"");
                 return false;
             }
             it->second.Destination = TTraits::GetDestination(item);
+            paths.emplace_back(std::move(fullPath));
         }
 
         if constexpr (TTraits::HasSourcePath) {
@@ -336,11 +370,67 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         }
     }
 
+    bool CheckSecretAccess(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry, const TString& path) {
+        if (!ExportItems.contains(path) || !IsItemSupportedInExport(entry)) {
+            return true;
+        }
+
+        if (!entry.SecurityObject
+            || (!UserHasDbManagementAccess && !this->UserToken->IsExist(entry.SecurityObject->GetOwnerSID()))
+        ) {
+            this->Reply(StatusIds::UNAUTHORIZED, TIssuesIds::ACCESS_DENIED,
+                TStringBuilder() << "Exporting secret " << path
+                    << " requires ownership or both ydb.database.create and ydb.database.drop on the database root");
+            return false;
+        }
+
+        return true;
+    }
+
+    bool CheckNonSecretAccess(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry, const TString& path, size_t index) {
+        ui32 access = NACLib::SelectRow;
+        if (Stage == EStage::ResolvePaths) {
+            if (index == 0) { // database
+                access = NACLib::GenericRead | NACLib::GenericWrite;
+            } else if (index == 1) { // common source path, used only as a prefix
+                return true;
+            } else if (!IsLikeDirectory(entry.Kind) && !ExportItems.contains(path)) {
+                // Objects omitted during resolution are not exported. Directories still need access checks.
+                return true;
+            }
+        }
+
+        return this->CheckAccess(path, entry.SecurityObject, access);
+    }
+
+    bool CheckExportAccess(const NSchemeCache::TSchemeCacheNavigate& request) {
+        // The gRPC request check enforces the cluster's token requirement.
+        if (!this->UserToken) {
+            return true;
+        }
+
+        for (size_t i = 0; i < request.ResultSet.size(); ++i) {
+            const auto& entry = request.ResultSet[i];
+            const TString path = CanonizePath(entry.Path);
+            const bool allowed = entry.Kind == NSchemeCache::TSchemeCacheNavigate::KindSecret
+                ? CheckSecretAccess(entry, path)
+                : CheckNonSecretAccess(entry, path, i);
+            if (!allowed) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
         const auto& request = ev->Get()->Request;
 
-        LOG_D("Handle TEvTxProxySchemeCache::TEvNavigateKeySetResult"
-            << ": request# " << (request ? request->ToString(*AppData()->TypeRegistry) : "nullptr"));
+        YDB_LOG_DEBUG("Handle TEvTxProxySchemeCache::TEvNavigateKeySetResult",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", this->SelfId()},
+            {"txId", this->TxId},
+            {"request", (request ? request->ToString(*AppData()->TypeRegistry) : "nullptr")});
 
         if (request->ResultSet.empty()) {
             return this->Reply(StatusIds::SCHEME_ERROR, TIssuesIds::GENERIC_RESOLVE_ERROR);
@@ -383,6 +473,9 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         }
 
         if (Stage == EStage::ResolvePaths) {
+            const auto& root = request->ResultSet.front();
+            UserHasDbManagementAccess = this->UserToken && IsDatabaseRoot(root) && root.SecurityObject
+                && root.SecurityObject->CheckAccess(NACLib::GenericManage, *this->UserToken);
             // All explicitly specified items must be supported in export
             for (size_t i = 2; i < request->ResultSet.size(); ++i) {
                 const NSchemeCache::TSchemeCacheNavigate::TEntry& entry = request->ResultSet[i];
@@ -394,8 +487,28 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                 }
                 it->second.Resolved = true;
                 const NSchemeCache::TSchemeCacheNavigate::EKind kind = entry.Kind;
+                if (NBackup::IsOmittedFromBackup(entry.Attributes)) {
+                    // Older clients can expand directories without checking
+                    // attributes, so an omitted item is dropped, not refused.
+                    YDB_LOG_INFO("Skip item omitted from export",
+                        {"logPrefix", GetLogPrefix()},
+                        {"selfId", this->SelfId()},
+                        {"txId", this->TxId},
+                        {"path", path});
+                    ExportItems.erase(it);
+                    continue;
+                }
                 if (IsLikeDirectory(kind)) {
                     DirectoryItems[path] = it->second;
+                } else if (path == CommonSourcePath && IsExcludedFromExport(path)) {
+                    ExportItems.erase(it);
+                    continue;
+                }
+                if constexpr (DoesExportTypeSupportSecrets()) {
+                    if (kind == NSchemeCache::TSchemeCacheNavigate::KindSecret && this->GetProtoRequest()->settings().exclude_secrets()) {
+                        ExportItems.erase(it);
+                        continue;
+                    }
                 }
                 if (!IsItemSupportedInExport(entry)) {
                     if (IsLikeDirectory(kind)) { // If directories/databases are not supported => it is OK, they are expanded and then thrown
@@ -425,12 +538,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                     const NSchemeCache::TSchemeCacheNavigate::EKind kind = child.Kind;
                     if (isRoot && kind == NSchemeCache::TSchemeCacheNavigate::KindPath) {
                         // Skip children that we don't want to export
-                        if (child.Name.StartsWith("~")
-                            || child.Name.StartsWith(".sys")
-                            || child.Name.StartsWith(".tmp")
-                            || child.Name.StartsWith(".metadata")
-                            || child.Name.StartsWith("export-"))
-                        {
+                        if (NNaming::IsInternalName(child.Name)) {
                             continue;
                         }
                     }
@@ -452,23 +560,8 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
             }
         }
 
-        TString error;
-
-        if (this->UserToken) {
-            for (size_t i = 0; i < request->ResultSet.size(); ++i) {
-                const auto& entry = request->ResultSet[i];
-                ui32 access = NACLib::SelectRow;
-                if (Stage == EStage::ResolvePaths) {
-                    if (i == 0) { // database
-                        access = NACLib::GenericRead | NACLib::GenericWrite;
-                    } else if (i == 1) { // common source path => don't check, it is only a prefix
-                        access = 0;
-                    }
-                }
-                if (access && !this->CheckAccess(CanonizePath(entry.Path), entry.SecurityObject, access)) {
-                    return;
-                }
-            }
+        if (!CheckExportAccess(*request)) {
+            return;
         }
 
         for (const auto& entry : request->ResultSet) {
@@ -483,7 +576,10 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
             }
 
             if (!entry.DomainInfo) {
-                LOG_E("Got empty domain info");
+                YDB_LOG_ERROR("Got empty domain info",
+                    {"logPrefix", GetLogPrefix()},
+                    {"selfId", this->SelfId()},
+                    {"txId", this->TxId});
                 return this->Reply(StatusIds::INTERNAL_ERROR, TIssuesIds::GENERIC_RESOLVE_ERROR);
             }
 
@@ -506,8 +602,11 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
     void Handle(TEvExport::TEvCreateExportResponse::TPtr& ev) {
         const auto& record = ev->Get()->Record.GetResponse();
 
-        LOG_D("Handle TEvExport::TEvCreateExportResponse"
-            << ": record# " << record.ShortDebugString());
+        YDB_LOG_DEBUG("Handle TEvExport::TEvCreateExportResponse",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", this->SelfId()},
+            {"txId", this->TxId},
+            {"record", record.ShortDebugString()});
 
         this->Reply(TExportConv::ToOperation(record.GetEntry()));
     }
@@ -515,7 +614,8 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
     void InitCommonSourcePath() {
         const auto& settings = this->GetProtoRequest()->settings();
         if constexpr (TTraits::HasSourcePath) {
-            CommonSourcePath = CanonizePath(settings.source_path()); // /Foo/Bar, but empty result for empty source_path
+            CommonSourcePath = CanonizePath(
+                this->Request->NormalizePath(settings.source_path(), {}));
         }
         if (CommonSourcePath.empty()) {
             CommonSourcePath = CanonizePath(this->GetDatabaseName());
@@ -543,7 +643,9 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
 
     bool IsExcludedFromExport(const TString& exportPath) const {
         const char* path = exportPath.c_str();
-        if (HasCommonSourcePathPrefix(exportPath)) {
+        if (exportPath == CommonSourcePath) {
+            path += CommonSourcePath.size(); // The source root has an empty relative path.
+        } else if (HasCommonSourcePathPrefix(exportPath)) {
             path += CommonSourcePath.size() + 1; // prefix + /
         }
         for (const auto& regexp : ExcludeRegexps) {
@@ -564,7 +666,26 @@ public:
         }
 
         const auto& settings = request.settings();
+        if constexpr (DoesExportTypeSupportSecrets()) {
+            // Use the same decision for access checks and item selection throughout the request.
+            ShouldExportSecrets = NBackup::ShouldExportSecrets(settings, *AppData());
+        }
         InitCommonSourcePath();
+
+        if constexpr (TTraits::HasEncryption) {
+            if (settings.has_encryption_settings()) { // Validate that it is possible to encrypt with these settings
+                if (!NBackup::IsEncryptedExportEnabled(*AppData())) {
+                    return this->Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, "Export encryption is not supported in current configuration");
+                }
+                if (!TTraits::HasDestination(settings)) {
+                    return this->Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, TStringBuilder() << "No destination prefix specified for encrypted export");
+                }
+
+                if (!ValidateEncryptionParameters()) {
+                    return;
+                }
+            }
+        }
 
         try {
             ExcludeRegexps = NBackup::CombineRegexps(settings.exclude_regexps());
@@ -598,9 +719,8 @@ public:
                 return this->Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, "Items are not set");
             }
         } else {
-            const bool encryptedExportFeatureFlag = AppData()->FeatureFlags.GetEnableEncryptedExport();
             const bool commonDestSpecified = TTraits::HasDestination(settings);
-            if (!encryptedExportFeatureFlag) {
+            if (!NBackup::IsExportFilteringEnabled(*AppData())) {
                 // Check that no new fields are specified
                 if constexpr (IsS3Export) {
                     if (commonDestSpecified) {
@@ -610,8 +730,17 @@ public:
                 if (!settings.source_path().empty()) {
                     return this->Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, "Source path is not supported in current configuration");
                 }
-                if (settings.has_encryption_settings()) {
-                    return this->Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, "Export encryption is not supported in current configuration");
+                if constexpr (IsFsExport) {
+                    if (settings.items().empty()) {
+                        return this->Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR,
+                            "Exporting without explicitly specified items is not supported in current configuration");
+                    }
+                    for (const auto& item : settings.items()) {
+                        if (TTraits::GetDestination(item).empty()) {
+                            return this->Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR,
+                                TStringBuilder() << "destination_path must be specified for item \"" << item.source_path() << "\" in current configuration");
+                        }
+                    }
                 }
             }
             if (settings.items().empty() && !commonDestSpecified) {
@@ -620,17 +749,6 @@ public:
             for (const auto& item : settings.items()) {
                 if (TTraits::GetDestination(item).empty() && !commonDestSpecified) {
                     return this->Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, TStringBuilder() << "No destination prefix or common destination prefix specified for item \"" << item.source_path() << "\"");
-                }
-            }
-        }
-        if constexpr (TTraits::HasEncryption) {
-            if (settings.has_encryption_settings()) { // Validate that it is possible to encrypt with these settings
-                if (!TTraits::HasDestination(settings)) {
-                    return this->Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, TStringBuilder() << "No destination prefix specified for encrypted export");
-                }
-
-                if (!ValidateEncryptionParameters()) {
-                    return;
                 }
             }
         }
@@ -673,6 +791,8 @@ private:
     THashMap<TString, TExportItemInfo> ExportItems;
     THashMap<TString, TExportItemInfo> DirectoryItems;
     std::vector<TRegExMatch> ExcludeRegexps;
+    bool ShouldExportSecrets = false;
+    bool UserHasDbManagementAccess = false;
 }; // TExportRPC
 
 class TExportToYtRPC: public TExportRPC<TExportToYtRPC, TEvExportToYtRequest> {
@@ -689,6 +809,16 @@ class TExportToFsRPC: public TExportRPC<TExportToFsRPC, TEvExportToFsRequest> {
 public:
     using TExportRPC::TExportRPC;
 };
+
+template <>
+IActor* TEvExportToS3Request::CreateRpcActor(IRequestOpCtx* request) {
+    return new TExportToS3RPC(request);
+}
+
+template <>
+IActor* TEvExportToFsRequest::CreateRpcActor(IRequestOpCtx* request) {
+    return new TExportToFsRPC(request);
+}
 
 void DoExportToYtRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider& f) {
     f.RegisterActor(new TExportToYtRPC(p.release()));

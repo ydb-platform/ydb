@@ -10,7 +10,15 @@
 #include <util/generic/map.h>
 #include <util/generic/maybe.h>
 
+#include <ydb/core/protos/blobstorage_base3.pb.h>
+
 namespace NKikimr::NCms {
+
+enum class EEvictVDisksStatus {
+    Disabled,
+    Faulty,
+    Maintenance,
+};
 
 struct TCmsSentinelConfig {
     struct TStateStorageSelfHealConfig {
@@ -19,6 +27,7 @@ struct TCmsSentinelConfig {
         ui32 NodeGoodStateLimit;
         ui32 NodePrettyGoodStateLimit;
         TDuration WaitForConfigStep;
+        TDuration SelfHealStateRequestTimeout;
         TDuration RelaxTime;
         bool PileupReplicas;
         ui32 OverrideReplicasInRingCount;
@@ -31,6 +40,7 @@ struct TCmsSentinelConfig {
             config.SetNodeGoodStateLimit(NodeGoodStateLimit);
             config.SetNodePrettyGoodStateLimit(NodePrettyGoodStateLimit);
             config.SetWaitForConfigStep(WaitForConfigStep.GetValue());
+            config.SetSelfHealStateRequestTimeout(SelfHealStateRequestTimeout.GetValue());
             config.SetRelaxTime(RelaxTime.GetValue());
             config.SetPileupReplicas(PileupReplicas);
             config.SetOverrideReplicasInRingCount(OverrideReplicasInRingCount);
@@ -44,6 +54,7 @@ struct TCmsSentinelConfig {
             NodeGoodStateLimit = config.GetNodeGoodStateLimit();
             NodePrettyGoodStateLimit = config.GetNodePrettyGoodStateLimit();
             WaitForConfigStep = TDuration::MicroSeconds(config.GetWaitForConfigStep());
+            SelfHealStateRequestTimeout = TDuration::MicroSeconds(config.GetSelfHealStateRequestTimeout());
             RelaxTime = TDuration::MicroSeconds(config.GetRelaxTime());
             PileupReplicas = config.GetPileupReplicas();
             OverrideReplicasInRingCount = config.GetOverrideReplicasInRingCount();
@@ -74,7 +85,7 @@ struct TCmsSentinelConfig {
     ui32 PileRatio;
     ui32 FaultyPDisksThresholdPerNode;
 
-    TMaybeFail<EPDiskStatus> EvictVDisksStatus;
+    EEvictVDisksStatus EvictVDisksStatus;
 
     TStateStorageSelfHealConfig StateStorageSelfHealConfig;
 
@@ -199,28 +210,33 @@ struct TCmsSentinelConfig {
         return stateLimits;
     }
 
-    static TMaybeFail<EPDiskStatus> LoadEvictVDisksStatus(const NKikimrCms::TCmsConfig::TSentinelConfig &config) {
-        using EEvictVDisksStatus = NKikimrCms::TCmsConfig::TSentinelConfig;
+    static EEvictVDisksStatus LoadEvictVDisksStatus(const NKikimrCms::TCmsConfig::TSentinelConfig &config) {
+        using EEvictVDisksStatusProto = NKikimrCms::TCmsConfig::TSentinelConfig;
         switch (config.GetEvictVDisksStatus()) {
-            case EEvictVDisksStatus::UNKNOWN:
-            case EEvictVDisksStatus::FAULTY:
-                return EPDiskStatus::FAULTY;
-            case EEvictVDisksStatus::DISABLED:
-                return Nothing();
+            case EEvictVDisksStatusProto::UNKNOWN:
+            case EEvictVDisksStatusProto::FAULTY:
+                return EEvictVDisksStatus::Faulty;
+            case EEvictVDisksStatusProto::MAINTENANCE:
+                return EEvictVDisksStatus::Maintenance;
+            case EEvictVDisksStatusProto::DISABLED:
+                return EEvictVDisksStatus::Disabled;
         }
-        return EPDiskStatus::FAULTY;
+        return EEvictVDisksStatus::Faulty;
     }
 
     void SaveEvictVDisksStatus(NKikimrCms::TCmsConfig::TSentinelConfig &config) const {
-        using EEvictVDisksStatus = NKikimrCms::TCmsConfig::TSentinelConfig;
+        using EEvictVDisksStatusProto = NKikimrCms::TCmsConfig::TSentinelConfig;
 
-        if (EvictVDisksStatus.Empty()) {
-            config.SetEvictVDisksStatus(EEvictVDisksStatus::DISABLED);
-            return;
-        }
-
-        if (*EvictVDisksStatus == EPDiskStatus::FAULTY) {
-            config.SetEvictVDisksStatus(EEvictVDisksStatus::FAULTY);
+        switch (EvictVDisksStatus) {
+            case EEvictVDisksStatus::Disabled:
+                config.SetEvictVDisksStatus(EEvictVDisksStatusProto::DISABLED);
+                return;
+            case EEvictVDisksStatus::Faulty:
+                config.SetEvictVDisksStatus(EEvictVDisksStatusProto::FAULTY);
+                return;
+            case EEvictVDisksStatus::Maintenance:
+                config.SetEvictVDisksStatus(EEvictVDisksStatusProto::MAINTENANCE);
+                return;
         }
     }
 };
@@ -268,8 +284,10 @@ struct TCmsConfig {
     TDuration DefaultPermissionDuration;
     TDuration DefaultWalleCleanupPeriod = TDuration::Minutes(1);
     TDuration InfoCollectionTimeout;
+    TDuration StateStorageRestartCooldown;
     NKikimrCms::TLimits TenantLimits;
     NKikimrCms::TLimits ClusterLimits;
+    bool HostDrainAllowStaticToRemain = false;
     TCmsSentinelConfig SentinelConfig;
     TCmsLogConfig LogConfig;
 
@@ -286,8 +304,10 @@ struct TCmsConfig {
         config.SetDefaultRetryTime(DefaultRetryTime.GetValue());
         config.SetDefaultPermissionDuration(DefaultPermissionDuration.GetValue());
         config.SetInfoCollectionTimeout(InfoCollectionTimeout.GetValue());
+        config.SetStateStorageRestartCooldown(StateStorageRestartCooldown.GetValue());
         config.MutableTenantLimits()->CopyFrom(TenantLimits);
         config.MutableClusterLimits()->CopyFrom(ClusterLimits);
+        config.SetHostDrainAllowStaticToRemain(HostDrainAllowStaticToRemain);
         SentinelConfig.Serialize(*config.MutableSentinelConfig());
         LogConfig.Serialize(*config.MutableLogConfig());
     }
@@ -297,8 +317,10 @@ struct TCmsConfig {
         DefaultRetryTime = TDuration::MicroSeconds(config.GetDefaultRetryTime());
         DefaultPermissionDuration = TDuration::MicroSeconds(config.GetDefaultPermissionDuration());
         InfoCollectionTimeout = TDuration::MicroSeconds(config.GetInfoCollectionTimeout());
+        StateStorageRestartCooldown = TDuration::MicroSeconds(config.GetStateStorageRestartCooldown());
         TenantLimits.CopyFrom(config.GetTenantLimits());
         ClusterLimits.CopyFrom(config.GetClusterLimits());
+        HostDrainAllowStaticToRemain = config.GetHostDrainAllowStaticToRemain();
         SentinelConfig.Deserialize(config.GetSentinelConfig());
         LogConfig.Deserialize(config.GetLogConfig());
     }

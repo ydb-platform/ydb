@@ -9,15 +9,19 @@
 
 #include <util/string/cast.h>
 
-namespace NKikimr {
-namespace NMiniKQL {
+#include <algorithm>
+#include <utility>
 
+namespace NKikimr::NMiniKQL {
+
+#ifndef MKQL_DISABLE_CODEGEN
 using NYql::EnsureDynamicCast;
+#endif
 
 namespace {
 
-static const TStatKey Switch_FlushesCount("Switch_FlushesCount", true);
-static const TStatKey Switch_MaxRowsCount("Switch_MaxRowsCount", false);
+const TStatKey Switch_FlushesCount("Switch_FlushesCount", /*deriv=*/true);
+const TStatKey Switch_MaxRowsCount("Switch_MaxRowsCount", /*deriv=*/false);
 
 using TPagedUnboxedValueList = TPagedList<NUdf::TUnboxedValue>;
 
@@ -32,8 +36,81 @@ struct TSwitchHandler {
 
 using TSwitchHandlersList = std::vector<TSwitchHandler, TMKQLAllocator<TSwitchHandler>>;
 
+class THandlerInputIndex {
+public:
+    using TRange = std::pair<size_t, size_t>;
+
+    explicit THandlerInputIndex(const TSwitchHandlersList* handlers)
+        : Handlers_(handlers)
+    {
+    }
+
+    TRange GetHandlerRange(ui32 index, size_t bufferSize) const {
+        return Handlers_ && bufferSize ? PositionRanges_[index] : TRange{0, bufferSize};
+    }
+
+    void Fill(const TPagedUnboxedValueList& buffer) {
+        const auto size = buffer.Size();
+        if (!Handlers_ || !size) {
+            return;
+        }
+
+        // Allocate once on the first nonempty buffer. Keep the handler ranges
+        // together, followed by a compact scratch range for each input tag.
+        const auto count = Handlers_->size();
+        if (PositionRanges_.empty()) {
+            size_t slots = 0;
+            for (const auto& handler : *Handlers_) {
+                for (const auto tag : handler.InputIndices) {
+                    slots = std::max(slots, size_t(tag) + 1);
+                }
+            }
+            PositionRanges_.resize(count + slots);
+        }
+        auto* const tags = PositionRanges_.data() + count;
+        const auto slots = PositionRanges_.size() - count;
+        std::fill_n(tags, slots, TRange{Max<size_t>(), 0});
+
+        // Touch only one tag range per run, even when many handlers share it.
+        size_t runStart = 0;
+        auto runTag = buffer[0].GetVariantIndex();
+        const auto recordRun = [&](size_t runEnd) {
+            if (runTag < slots) {
+                auto& [first, end] = tags[runTag];
+                first = std::min(first, runStart);
+                end = runEnd;
+            }
+        };
+        for (size_t row = 1; row < size; ++row) {
+            const auto tag = buffer[row].GetVariantIndex();
+            if (tag != runTag) {
+                recordRun(row);
+                runStart = row;
+                runTag = tag;
+            }
+        }
+        recordRun(size);
+
+        // Write each handler's bounds once in consumption order. Missing tags
+        // contribute neutral bounds to both reductions.
+        for (size_t i = 0; i < count; ++i) {
+            size_t first = Max<size_t>();
+            size_t end = 0;
+            for (const auto tag : (*Handlers_)[i].InputIndices) {
+                first = std::min(first, tags[tag].first);
+                end = std::max(end, tags[tag].second);
+            }
+            PositionRanges_[i] = {end ? first : 0U, end};
+        }
+    }
+
+private:
+    const TSwitchHandlersList* const Handlers_;
+    std::vector<TRange, TMKQLAllocator<TRange>> PositionRanges_;
+};
+
 class TState: public TComputationValue<TState> {
-    typedef TComputationValue<TState> TBase;
+    using TBase = TComputationValue<TState>;
 
 public:
     TState(TMemoryUsageInfo* memInfo, ui32 size)
@@ -42,29 +119,29 @@ public:
     {
     }
 
-    ui32 ChildReadIndex;
-    NUdf::EFetchStatus InputStatus = NUdf::EFetchStatus::Ok;
+    ui32 ChildReadIndex = 0;
+    bool IsFinished = false;
 };
 
 #ifndef MKQL_DISABLE_CODEGEN
 class TLLVMFieldsStructureForState: public TLLVMFieldsStructure<TComputationValue<TState>> {
 private:
     using TBase = TLLVMFieldsStructure<TComputationValue<TState>>;
-    llvm::IntegerType* IndexType;
-    llvm::IntegerType* StatusType;
-    const ui32 FieldsCount = 0;
+    llvm::IntegerType* IndexType_;
+    llvm::IntegerType* IsFinishedType_;
+    const ui32 FieldsCount_ = 0;
 
 protected:
-    using TBase::Context;
+    using TBase::GetContext;
+
     ui32 GetFieldsCount() const {
-        return FieldsCount;
+        return FieldsCount_;
     }
 
     std::vector<llvm::Type*> GetFields() {
         std::vector<llvm::Type*> result = TBase::GetFields();
-        result.emplace_back(IndexType);  // index
-        result.emplace_back(StatusType); // status
-
+        result.emplace_back(IndexType_);      // index
+        result.emplace_back(IsFinishedType_); // isFinished
         return result;
     }
 
@@ -74,18 +151,18 @@ public:
     }
 
     llvm::Constant* GetIndex() {
-        return ConstantInt::get(Type::getInt32Ty(Context), TBase::GetFieldsCount() + 0);
+        return ConstantInt::get(Type::getInt32Ty(GetContext()), TBase::GetFieldsCount() + 0);
     }
 
-    llvm::Constant* GetStatus() {
-        return ConstantInt::get(Type::getInt32Ty(Context), TBase::GetFieldsCount() + 1);
+    llvm::Constant* GetIsFinished() {
+        return ConstantInt::get(Type::getInt32Ty(GetContext()), TBase::GetFieldsCount() + 1);
     }
 
-    TLLVMFieldsStructureForState(llvm::LLVMContext& context)
+    explicit TLLVMFieldsStructureForState(llvm::LLVMContext& context)
         : TBase(context)
-        , IndexType(Type::getInt32Ty(context))
-        , StatusType(Type::getInt32Ty(context))
-        , FieldsCount(GetFields().size())
+        , IndexType_(Type::getInt32Ty(context))
+        , IsFinishedType_(Type::getInt8Ty(context))
+        , FieldsCount_(GetFields().size())
     {
     }
 };
@@ -93,64 +170,91 @@ public:
 
 template <bool IsInputVariant, bool TrackRss>
 class TSwitchFlowWrapper: public TStatefulFlowCodegeneratorNode<TSwitchFlowWrapper<IsInputVariant, TrackRss>> {
-    typedef TStatefulFlowCodegeneratorNode<TSwitchFlowWrapper<IsInputVariant, TrackRss>> TBaseComputation;
+    using TBaseComputation = TStatefulFlowCodegeneratorNode<TSwitchFlowWrapper<IsInputVariant, TrackRss>>;
 
 private:
     class TFlowState: public TState {
     public:
-        TFlowState(TMemoryUsageInfo* memInfo, TAlignedPagePool& pool, ui32 size)
-            : TState(memInfo, size)
-            , Buffer(pool)
+        TFlowState(TMemoryUsageInfo* memInfo, TAlignedPagePool& pool, const TSwitchHandlersList& handlers, bool fixedSwitchBehavior)
+            : TState(memInfo, handlers.size())
+            , InputIndex_(fixedSwitchBehavior && IsInputVariant ? &handlers : nullptr)
+            , Buffer_(pool)
+            , Started_(fixedSwitchBehavior ? handlers.size() : 0U, false)
         {
         }
 
         void Add(NUdf::TUnboxedValuePod item) {
-            Buffer.Add(std::move(item));
+            Buffer_.Add(std::move(item));
+        }
+
+        // Wait for this handler's first matching row. Once started, it can have
+        // pending output even when a later buffer contains no rows for it.
+        bool CanRunHandler() {
+            if (RangeHandler_ != ChildReadIndex) {
+                RangeHandler_ = ChildReadIndex;
+                const auto [first, end] = InputIndex_.GetHandlerRange(ChildReadIndex, Buffer_.Size());
+                End_ = end;
+                if (first < end) {
+                    Started_[ChildReadIndex] = true;
+                }
+                Position_ = Started_[ChildReadIndex] ? first : Buffer_.Size();
+            }
+            return Started_[ChildReadIndex];
+        }
+
+        void StartReadingBuffer(IStatsRegistry* stats) {
+            InputIndex_.Fill(Buffer_);
+            ChildReadIndex = 0U;
+            End_ = Buffer_.Size();
+            PushStat(stats);
         }
 
         void PushStat(IStatsRegistry* stats) const {
-            if (const auto size = Buffer.Size()) {
+            if (const auto size = Buffer_.Size()) {
                 MKQL_SET_MAX_STAT(stats, Switch_MaxRowsCount, static_cast<i64>(size));
                 MKQL_INC_STAT(stats, Switch_FlushesCount);
             }
         }
 
-        NUdf::TUnboxedValuePod Get(ui32 i) const {
-            if (Buffer.Size() == i) {
-                return NUdf::EFetchStatus::Finish == InputStatus ? NUdf::TUnboxedValuePod::MakeFinish() : NUdf::TUnboxedValuePod::MakeYield();
+        NUdf::TUnboxedValuePod Get(size_t i) {
+            if (i >= End_) {
+                Position_ = Buffer_.Size();
+                return IsFinished ? NUdf::TUnboxedValuePod::MakeFinish() : NUdf::TUnboxedValuePod::MakeYield();
             }
 
-            return Buffer[i];
+            return Buffer_[i];
+        }
+
+        bool IsBufferConsumed() const {
+            return Buffer_.Size() == Position_;
         }
 
         void Clear() {
-            Buffer.Clear();
+            RangeHandler_ = Max<ui32>();
+            Buffer_.Clear();
         }
 
         void ResetPosition() {
-            Position = 0U;
+            Position_ = 0U;
         }
 
-        NUdf::TUnboxedValuePod Handler(ui32, const TSwitchHandler& handler, TComputationContext& ctx) {
+        NUdf::TUnboxedValuePod Handler(const TSwitchHandler& handler, TComputationContext& ctx) {
             while (true) {
-                auto current = Get(Position);
+                auto current = Get(Position_);
                 if (current.IsSpecial()) {
-                    if (current.IsYield()) {
-                        ResetPosition();
-                    }
                     return current;
                 }
-                ++Position;
-                ui32 streamIndex = 0U;
-                if constexpr (IsInputVariant) {
-                    streamIndex = current.GetVariantIndex();
-                    current = current.GetVariantItem().Release();
-                }
+
+                ++Position_;
+                const ui32 streamIndex = IsInputVariant ? current.GetVariantIndex() : 0U;
 
                 for (ui32 var = 0U; var < handler.InputIndices.size(); ++var) {
                     if (handler.InputIndices[var] == streamIndex) {
+                        if constexpr (IsInputVariant) {
+                            current = current.GetVariantItem().Release();
+                        }
                         if (handler.InputIndices.size() > 1) {
-                            current = ctx.HolderFactory.CreateVariantHolder(current, var);
+                            current = ctx.HolderFactory.CreateVariantHolder(std::move(current), var);
                         }
 
                         return current;
@@ -159,31 +263,37 @@ private:
             }
         }
 
-        ui32 Position = 0U;
-        TPagedUnboxedValueList Buffer;
+    private:
+        size_t Position_ = 0U; // Its offset is used by TLLVMFieldsStructureForFlowState.
+        size_t End_ = 0;
+        ui32 RangeHandler_ = Max<ui32>();
+        THandlerInputIndex InputIndex_;
+        TPagedUnboxedValueList Buffer_;
+        std::vector<bool, TMKQLAllocator<bool>> Started_;
     };
 
 public:
-    TSwitchFlowWrapper(TComputationMutables& mutables, EValueRepresentation kind, IComputationNode* flow, ui64 memLimit, TSwitchHandlersList&& handlers)
+    TSwitchFlowWrapper(TComputationMutables& mutables, EValueRepresentation kind, IComputationNode* flow, ui64 memLimit, TSwitchHandlersList&& handlers, bool fixedSwitchBehavior)
         : TBaseComputation(mutables, flow, kind, EValueRepresentation::Any)
-        , Flow(flow)
-        , MemLimit(memLimit)
-        , Handlers(std::move(handlers))
+        , Flow_(flow)
+        , MemLimit_(memLimit)
+        , Handlers_(std::move(handlers))
+        , FixedSwitchBehavior_(fixedSwitchBehavior)
     {
-        size_t handlersSize = Handlers.size();
-        for (ui32 handlerIndex = 0; handlerIndex < handlersSize; ++handlerIndex) {
-            Handlers[handlerIndex].Item->SetGetter([stateIndex = mutables.CurValueIndex - 1, handlerIndex, this](TComputationContext& context) {
+        for (const auto& handler : Handlers_) {
+            handler.Item->SetGetter([stateIndex = mutables.CurValueIndex - 1, handler = &handler, this](TComputationContext& context) {
                 NUdf::TUnboxedValue& state = context.MutableValues[stateIndex];
                 if (state.IsInvalid()) {
                     MakeState(context, state);
                 }
 
                 auto ptr = static_cast<TFlowState*>(state.AsBoxed().Get());
-                return ptr->Handler(handlerIndex, Handlers[handlerIndex], context);
+                return ptr->Handler(*handler, context);
             });
 
 #ifndef MKQL_DISABLE_CODEGEN
-            EnsureDynamicCast<ICodegeneratorExternalNode*>(Handlers[handlerIndex].Item)->SetValueGetterBuilder([handlerIndex, this](const TCodegenContext& ctx) {
+            const auto handlerIndex = static_cast<ui32>(&handler - Handlers_.data());
+            EnsureDynamicCast<ICodegeneratorExternalNode*>(handler.Item)->SetValueGetterBuilder([handlerIndex, this](const TCodegenContext& ctx) {
                 return GenerateHandler(handlerIndex, ctx.Codegen);
             });
 #endif
@@ -196,41 +306,51 @@ public:
         }
 
         auto ptr = static_cast<TFlowState*>(state.AsBoxed().Get());
+        bool hasDataInInput = true;
+        ui32 finishedHandlers = 0U;
         while (true) {
-            if (ptr->ChildReadIndex == Handlers.size()) {
-                switch (ptr->InputStatus) {
-                    case NUdf::EFetchStatus::Ok:
-                        break;
-                    case NUdf::EFetchStatus::Yield:
-                        ptr->InputStatus = NUdf::EFetchStatus::Ok;
-                        return NUdf::TUnboxedValuePod::MakeYield();
-                    case NUdf::EFetchStatus::Finish:
-                        return NUdf::TUnboxedValuePod::MakeFinish();
+            if (ptr->ChildReadIndex == Handlers_.size()) {
+                if (finishedHandlers == Handlers_.size()) {
+                    return NUdf::TUnboxedValuePod::MakeFinish();
                 }
 
-                const auto initUsage = MemLimit ? ctx.HolderFactory.GetMemoryUsed() : 0ULL;
+                if (!hasDataInInput) {
+                    return NUdf::TUnboxedValuePod::MakeYield();
+                }
+
+                const auto initUsage = MemLimit_ ? ctx.HolderFactory.GetMemoryUsed() : 0ULL;
 
                 do {
-                    auto current = Flow->GetValue(ctx);
-                    if (current.IsFinish()) {
-                        ptr->InputStatus = NUdf::EFetchStatus::Finish;
-                        break;
-                    } else if (current.IsYield()) {
-                        ptr->InputStatus = NUdf::EFetchStatus::Yield;
+                    auto current = Flow_->GetValue(ctx);
+                    if (current.IsSpecial()) {
+                        hasDataInInput = false;
+                        ptr->IsFinished = current.IsFinish();
                         break;
                     }
-                    ptr->Add(current.Release());
-                } while (!ctx.CheckAdjustedMemLimit<TrackRss>(MemLimit, initUsage));
 
-                ptr->ChildReadIndex = 0U;
-                ptr->PushStat(ctx.Stats);
+                    ptr->Add(current.Release());
+                } while (!ctx.CheckAdjustedMemLimit<TrackRss>(MemLimit_, initUsage));
+
+                ptr->StartReadingBuffer(ctx.Stats);
+                finishedHandlers = 0U;
             }
 
-            const auto& handler = Handlers[ptr->ChildReadIndex];
-            auto childRes = handler.NewItem->GetValue(ctx);
+            const TSwitchHandler& handler = Handlers_[ptr->ChildReadIndex];
+            NUdf::TUnboxedValue childRes;
+            if (!FixedSwitchBehavior_ || ptr->CanRunHandler()) {
+                childRes = handler.NewItem->GetValue(ctx);
+            } else {
+                childRes = ptr->IsFinished ? NUdf::TUnboxedValuePod::MakeFinish() : NUdf::TUnboxedValuePod::MakeYield();
+            }
             if (childRes.IsSpecial()) {
+                if (childRes.IsYield() && !ptr->IsBufferConsumed()) {
+                    return NUdf::TUnboxedValuePod::MakeYield();
+                }
+
+                finishedHandlers += childRes.IsFinish();
                 ptr->ResetPosition();
-                if (++ptr->ChildReadIndex == Handlers.size()) {
+
+                if (++ptr->ChildReadIndex == Handlers_.size()) {
                     ptr->Clear();
                 }
 
@@ -249,40 +369,31 @@ public:
 
             return childRes.Release();
         }
+
         MKQL_ENSURE(false, "Unreachable");
     }
+
 #ifndef MKQL_DISABLE_CODEGEN
 private:
     class TLLVMFieldsStructureForFlowState: public TLLVMFieldsStructureForState {
     private:
         using TBase = TLLVMFieldsStructureForState;
-        llvm::PointerType* StructPtrType;
-        llvm::IntegerType* IndexType;
-
-    protected:
-        using TBase::Context;
 
     public:
+        using TBase::TBase;
+
+        llvm::IntegerType* GetPositionType() const {
+            return Type::getIntNTy(GetContext(), sizeof(size_t) * 8);
+        }
+
         std::vector<llvm::Type*> GetFieldsArray() {
-            std::vector<llvm::Type*> result = TBase::GetFields();
-            result.emplace_back(IndexType);     // position
-            result.emplace_back(StructPtrType); // buffer
+            auto result = TBase::GetFields();
+            result.emplace_back(GetPositionType());
             return result;
         }
 
         llvm::Constant* GetPosition() const {
-            return ConstantInt::get(Type::getInt32Ty(Context), TBase::GetFieldsCount() + 0);
-        }
-
-        llvm::Constant* GetBuffer() const {
-            return ConstantInt::get(Type::getInt32Ty(Context), TBase::GetFieldsCount() + 1);
-        }
-
-        TLLVMFieldsStructureForFlowState(llvm::LLVMContext& context)
-            : TBase(context)
-            , StructPtrType(PointerType::getUnqual(StructType::get(context)))
-            , IndexType(Type::getInt32Ty(context))
-        {
+            return ConstantInt::get(Type::getInt32Ty(GetContext()), TBase::GetFieldsCount());
         }
     };
 
@@ -298,7 +409,7 @@ private:
         }
 
         const auto valueType = Type::getInt128Ty(context);
-        const auto funcType = FunctionType::get(valueType, {PointerType::getUnqual(GetCompContextType(context))}, false);
+        const auto funcType = FunctionType::get(valueType, {PointerType::getUnqual(GetCompContextType(context))}, /*isVarArg=*/false);
 
         TCodegenContext ctx(codegen);
         ctx.Func = cast<Function>(module.getOrInsertFunction(name.c_str(), funcType).getCallee());
@@ -323,7 +434,6 @@ private:
         const auto posPtr = GetElementPtrInst::CreateInBounds(stateType, stateArg, {fieldsStruct.This(), fieldsStruct.GetPosition()}, "pos_ptr", block);
 
         const auto loop = BasicBlock::Create(context, "loop", ctx.Func);
-        const auto back = BasicBlock::Create(context, "back", ctx.Func);
         const auto done = BasicBlock::Create(context, "done", ctx.Func);
         const auto good = BasicBlock::Create(context, "good", ctx.Func);
 
@@ -331,17 +441,13 @@ private:
 
         block = loop;
 
-        const auto pos = new LoadInst(indexType, posPtr, "pos", block);
+        const auto pos = new LoadInst(fieldsStruct.GetPositionType(), posPtr, "pos", block);
 
         const auto input = EmitFunctionCall<&TFlowState::Get>(valueType, {stateArg, pos}, ctx, block);
 
         const auto special = SwitchInst::Create(input, good, 2U, block);
-        special->addCase(GetYield(context), back);
+        special->addCase(GetYield(context), done);
         special->addCase(GetFinish(context), done);
-
-        block = back;
-        new StoreInst(ConstantInt::get(pos->getType(), 0), posPtr, block);
-        BranchInst::Create(done, block);
 
         block = done;
         ReturnInst::Create(context, input, block);
@@ -351,9 +457,8 @@ private:
         const auto plus = BinaryOperator::CreateAdd(pos, ConstantInt::get(pos->getType(), 1), "plus", block);
         new StoreInst(plus, posPtr, block);
 
-        const auto unpack = IsInputVariant ? GetVariantParts(input, ctx, block) : std::make_pair(ConstantInt::get(indexType, 0), input);
-
-        const auto& handler = Handlers[i];
+        const auto& handler = Handlers_[i];
+        const auto unpack = IsInputVariant ? GetVariantParts(input, ctx, block, loop, handler.InputIndices) : std::make_pair(ConstantInt::get(indexType, 0), input);
         const auto choise = SwitchInst::Create(unpack.first, loop, handler.InputIndices.size(), block);
 
         for (ui32 idx = 0U; idx < handler.InputIndices.size(); ++idx) {
@@ -374,11 +479,11 @@ private:
     }
 
 public:
-    Value* DoGenerateGetValue(const TCodegenContext& ctx, Value* statePtr, BasicBlock*& block) const {
+    Value* DoGenerateGetValue(const TCodegenContext& ctx, Value* statePtr, BasicBlock*& block) const final {
         auto& context = ctx.Codegen.GetContext();
 
         const auto valueType = Type::getInt128Ty(context);
-        const auto statusType = Type::getInt32Ty(context);
+        const auto isFinishedType = Type::getInt8Ty(context);
         const auto indexType = Type::getInt32Ty(context);
         TLLVMFieldsStructureForFlowState fieldsStruct(context);
         const auto stateType = StructType::get(context, fieldsStruct.GetFieldsArray());
@@ -388,7 +493,7 @@ public:
         const auto main = BasicBlock::Create(context, "main", ctx.Func);
         const auto more = BasicBlock::Create(context, "more", ctx.Func);
         const auto exit = BasicBlock::Create(context, "exit", ctx.Func);
-        const auto result = PHINode::Create(valueType, Handlers.size() + 2U, "result", exit);
+        const auto result = PHINode::Create(valueType, Handlers_.size() + 3U, "result", exit);
 
         BranchInst::Create(make, main, IsInvalid(statePtr, block, context), block);
         block = make;
@@ -405,13 +510,19 @@ public:
         const auto stateArg = CastInst::Create(Instruction::IntToPtr, half, statePtrType, "state_arg", block);
 
         const auto indexPtr = GetElementPtrInst::CreateInBounds(stateType, stateArg, {fieldsStruct.This(), fieldsStruct.GetIndex()}, "index_ptr", block);
+        const auto isFinishedPtr = GetElementPtrInst::CreateInBounds(stateType, stateArg, {fieldsStruct.This(), fieldsStruct.GetIsFinished()}, "is_finished_ptr", block);
+
+        const auto hasDataPtr = new AllocaInst(Type::getInt1Ty(context), 0U, "has_data_ptr", &ctx.Func->getEntryBlock().back());
+        const auto finishedPtr = new AllocaInst(indexType, 0U, "finished_ptr", &ctx.Func->getEntryBlock().back());
+        new StoreInst(ConstantInt::get(Type::getInt1Ty(context), 1), hasDataPtr, block);
+        new StoreInst(ConstantInt::get(indexType, 0), finishedPtr, block);
 
         BranchInst::Create(more, block);
 
         block = more;
 
         const auto index = new LoadInst(indexType, indexPtr, "index", block);
-        const auto empty = CmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_EQ, index, ConstantInt::get(index->getType(), Handlers.size()), "empty", block);
+        const auto empty = CmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_EQ, index, ConstantInt::get(index->getType(), Handlers_.size()), "empty", block);
 
         const auto next = BasicBlock::Create(context, "next", ctx.Func);
         const auto full = BasicBlock::Create(context, "full", ctx.Func);
@@ -421,57 +532,54 @@ public:
         {
             block = next;
 
-            const auto rest = BasicBlock::Create(context, "rest", ctx.Func);
+            const auto live = BasicBlock::Create(context, "live", ctx.Func);
             const auto pull = BasicBlock::Create(context, "pull", ctx.Func);
             const auto loop = BasicBlock::Create(context, "loop", ctx.Func);
+            const auto stop = BasicBlock::Create(context, "stop", ctx.Func);
             const auto good = BasicBlock::Create(context, "good", ctx.Func);
             const auto done = BasicBlock::Create(context, "done", ctx.Func);
 
-            const auto statusPtr = GetElementPtrInst::CreateInBounds(stateType, stateArg, {fieldsStruct.This(), fieldsStruct.GetStatus()}, "last", block);
-
-            const auto last = new LoadInst(statusType, statusPtr, "last", block);
-
+            const auto finished = new LoadInst(indexType, finishedPtr, "finished", block);
+            const auto allFinished = CmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_EQ, finished, ConstantInt::get(finished->getType(), Handlers_.size()), "all_finished", block);
             result->addIncoming(GetFinish(context), block);
-            const auto choise = SwitchInst::Create(last, pull, 2U, block);
-            choise->addCase(ConstantInt::get(statusType, static_cast<ui32>(NUdf::EFetchStatus::Yield)), rest);
-            choise->addCase(ConstantInt::get(statusType, static_cast<ui32>(NUdf::EFetchStatus::Finish)), exit);
+            BranchInst::Create(exit, live, allFinished, block);
 
-            block = rest;
-            new StoreInst(ConstantInt::get(last->getType(), static_cast<ui32>(NUdf::EFetchStatus::Ok)), statusPtr, block);
+            block = live;
+            const auto hasData = new LoadInst(Type::getInt1Ty(context), hasDataPtr, "has_data", block);
             result->addIncoming(GetYield(context), block);
-            BranchInst::Create(exit, block);
+            BranchInst::Create(pull, exit, hasData, block);
 
             block = pull;
 
-            const auto used = GetMemoryUsed(MemLimit, ctx, block);
+            const auto used = GetMemoryUsed(MemLimit_, ctx, block);
 
             BranchInst::Create(loop, block);
 
             block = loop;
 
-            const auto item = GetNodeValue(Flow, ctx, block);
+            const auto item = GetNodeValue(Flow_, ctx, block);
+            const auto special = IsSpecial(item, block, context);
 
+            BranchInst::Create(stop, good, special, block);
+
+            block = stop;
+            new StoreInst(ConstantInt::get(Type::getInt1Ty(context), 0), hasDataPtr, block);
             const auto finsh = IsFinish(item, block, context);
-            const auto yield = IsYield(item, block, context);
-            const auto special = BinaryOperator::CreateOr(finsh, yield, "special", block);
-
-            const auto fin = SelectInst::Create(finsh, ConstantInt::get(statusType, static_cast<ui32>(NUdf::EFetchStatus::Finish)), ConstantInt::get(statusType, static_cast<ui32>(NUdf::EFetchStatus::Ok)), "fin", block);
-            const auto save = SelectInst::Create(yield, ConstantInt::get(statusType, static_cast<ui32>(NUdf::EFetchStatus::Yield)), fin, "save", block);
-            new StoreInst(save, statusPtr, block);
-
-            BranchInst::Create(done, good, special, block);
+            const auto finshExt = CastInst::Create(Instruction::ZExt, finsh, isFinishedType, "finsh_ext", block);
+            new StoreInst(finshExt, isFinishedPtr, block);
+            BranchInst::Create(done, block);
 
             block = good;
 
             EmitFunctionCall<&TFlowState::Add>(Type::getVoidTy(context), {stateArg, item}, ctx, block);
 
-            const auto check = CheckAdjustedMemLimit<TrackRss>(MemLimit, used, ctx, block);
+            const auto check = CheckAdjustedMemLimit<TrackRss>(MemLimit_, used, ctx, block);
             BranchInst::Create(done, loop, check, block);
 
             block = done;
-            new StoreInst(ConstantInt::get(indexType, 0), indexPtr, block);
+            EmitFunctionCall<&TFlowState::StartReadingBuffer>(Type::getVoidTy(context), {stateArg, ctx.GetStat()}, ctx, block);
 
-            EmitFunctionCall<&TFlowState::PushStat>(Type::getVoidTy(context), {stateArg, ctx.GetStat()}, ctx, block);
+            new StoreInst(ConstantInt::get(indexType, 0), finishedPtr, block);
 
             BranchInst::Create(more, block);
         }
@@ -480,13 +588,29 @@ public:
             block = full;
 
             const auto stub = BasicBlock::Create(context, "stub", ctx.Func);
-            const auto next = BasicBlock::Create(context, "next", ctx.Func);
+            const auto special = BasicBlock::Create(context, "special", ctx.Func);
+            const auto skip = BasicBlock::Create(context, "skip", ctx.Func);
             const auto drop = BasicBlock::Create(context, "drop", ctx.Func);
 
             new UnreachableInst(context, stub);
-            const auto choise = SwitchInst::Create(index, stub, Handlers.size(), block);
 
-            for (ui32 i = 0U; i < Handlers.size(); ++i) {
+            const auto specialOutput = PHINode::Create(valueType, Handlers_.size(), "special_output", special);
+
+            if (FixedSwitchBehavior_) {
+                const auto run = BasicBlock::Create(context, "run_handler", ctx.Func);
+                const auto emptyInput = BasicBlock::Create(context, "empty_handler_input", ctx.Func);
+                const auto started = EmitFunctionCall<&TFlowState::CanRunHandler>(Type::getInt1Ty(context), {stateArg}, ctx, block);
+                BranchInst::Create(run, emptyInput, started, block);
+                block = emptyInput;
+                const auto inputFinished = new LoadInst(isFinishedType, isFinishedPtr, "input_finished", block);
+                const auto isDone = CmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_NE, inputFinished, ConstantInt::get(isFinishedType, 0), "done", block);
+                specialOutput->addIncoming(SelectInst::Create(isDone, GetFinish(context), GetYield(context), "empty_status", block), block);
+                BranchInst::Create(special, block);
+                block = run;
+            }
+            const auto choise = SwitchInst::Create(index, stub, Handlers_.size(), block);
+
+            for (ui32 i = 0U; i < Handlers_.size(); ++i) {
                 const auto idx = ConstantInt::get(indexType, i);
 
                 const auto var = BasicBlock::Create(context, (TString("var_") += ToString(i)).c_str(), ctx.Func);
@@ -494,32 +618,50 @@ public:
                 choise->addCase(idx, var);
                 block = var;
 
-                const auto output = GetNodeValue(Handlers[i].NewItem, ctx, block);
+                const auto output = GetNodeValue(Handlers_[i].NewItem, ctx, block);
 
-                if (const auto offset = Handlers[i].ResultVariantOffset) {
+                if (const auto offset = Handlers_[i].ResultVariantOffset) {
                     const auto good = BasicBlock::Create(context, (TString("good_") += ToString(i)).c_str(), ctx.Func);
-                    BranchInst::Create(next, good, IsSpecial(output, block, context), block);
+                    specialOutput->addIncoming(output, block);
+                    BranchInst::Create(special, good, IsSpecial(output, block, context), block);
                     block = good;
 
-                    const auto unpack = Handlers[i].IsOutputVariant ? GetVariantParts(output, ctx, block) : std::make_pair(ConstantInt::get(indexType, 0), output);
+                    const auto unpack = Handlers_[i].IsOutputVariant ? GetVariantParts(output, ctx, block) : std::make_pair(ConstantInt::get(indexType, 0), output);
                     const auto reindex = BinaryOperator::CreateAdd(unpack.first, ConstantInt::get(indexType, *offset), "reindex", block);
                     const auto variant = MakeVariant(unpack.second, reindex, ctx, block);
                     result->addIncoming(variant, block);
                     BranchInst::Create(exit, block);
                 } else {
+                    specialOutput->addIncoming(output, block);
                     result->addIncoming(output, block);
-                    BranchInst::Create(next, exit, IsSpecial(output, block, context), block);
+                    BranchInst::Create(special, exit, IsSpecial(output, block, context), block);
                 }
             }
 
-            block = next;
+            block = special;
+
+            const auto checkBuf = BasicBlock::Create(context, "check_buf", ctx.Func);
+            BranchInst::Create(checkBuf, skip, IsYield(specialOutput, block, context), block);
+
+            block = checkBuf;
+            const auto consumed = EmitFunctionCall<&TFlowState::IsBufferConsumed>(Type::getInt1Ty(context), {stateArg}, ctx, block);
+            result->addIncoming(GetYield(context), block);
+            BranchInst::Create(skip, exit, consumed, block);
+
+            block = skip;
+
+            const auto finsh = IsFinish(specialOutput, block, context);
+            const auto finshExt = CastInst::Create(Instruction::ZExt, finsh, indexType, "finsh_ext", block);
+            const auto finished = new LoadInst(indexType, finishedPtr, "finished", block);
+            const auto incFinished = BinaryOperator::CreateAdd(finished, finshExt, "inc_finished", block);
+            new StoreInst(incFinished, finishedPtr, block);
 
             const auto posPtr = GetElementPtrInst::CreateInBounds(stateType, stateArg, {fieldsStruct.This(), fieldsStruct.GetPosition()}, "pos_ptr", block);
-            new StoreInst(ConstantInt::get(indexType, 0), posPtr, block);
+            new StoreInst(ConstantInt::get(fieldsStruct.GetPositionType(), 0), posPtr, block);
 
             const auto plus = BinaryOperator::CreateAdd(index, ConstantInt::get(index->getType(), 1), "plus", block);
             new StoreInst(plus, indexPtr, block);
-            const auto flush = CmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_EQ, plus, ConstantInt::get(plus->getType(), Handlers.size()), "flush", block);
+            const auto flush = CmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_EQ, plus, ConstantInt::get(plus->getType(), Handlers_.size()), "flush", block);
             BranchInst::Create(drop, more, flush, block);
 
             block = drop;
@@ -533,184 +675,234 @@ public:
         }
     }
 #endif
+
 private:
     void MakeState(TComputationContext& ctx, NUdf::TUnboxedValue& state) const {
-        state = ctx.HolderFactory.Create<TFlowState>(ctx.HolderFactory.GetPagePool(), Handlers.size());
+        state = ctx.HolderFactory.Create<TFlowState>(ctx.HolderFactory.GetPagePool(), Handlers_, FixedSwitchBehavior_);
     }
 
     void RegisterDependencies() const final {
-        if (const auto flow = this->FlowDependsOn(Flow)) {
-            for (const auto& x : Handlers) {
+        if (const auto flow = this->FlowDependsOn(Flow_)) {
+            for (const auto& x : Handlers_) {
                 this->Own(flow, x.Item);
                 this->DependsOn(flow, x.NewItem);
             }
         }
     }
 
-    IComputationNode* const Flow;
-    const ui64 MemLimit;
-    const TSwitchHandlersList Handlers;
+    IComputationNode* const Flow_;
+    const ui64 MemLimit_;
+    const TSwitchHandlersList Handlers_;
+    const bool FixedSwitchBehavior_;
 };
 
 template <bool IsInputVariant, bool TrackRss>
 class TSwitchWrapper: public TCustomValueCodegeneratorNode<TSwitchWrapper<IsInputVariant, TrackRss>> {
-    typedef TCustomValueCodegeneratorNode<TSwitchWrapper<IsInputVariant, TrackRss>> TBaseComputation;
+    using TBaseComputation = TCustomValueCodegeneratorNode<TSwitchWrapper<IsInputVariant, TrackRss>>;
 
 private:
     class TChildStream: public TComputationValue<TChildStream> {
     public:
         using TBase = TComputationValue<TChildStream>;
 
-        TChildStream(TMemoryUsageInfo* memInfo, const TSwitchHandler& handler,
+        TChildStream(TMemoryUsageInfo* memInfo, TSwitchHandler handler,
                      TComputationContext& ctx, const TPagedUnboxedValueList* buffer)
             : TBase(memInfo)
-            , Handler(handler)
-            , Ctx(ctx)
-            , Buffer(buffer)
+            , Handler_(std::move(handler))
+            , Ctx_(ctx)
+            , Buffer_(buffer)
         {
         }
 
-        void Reset(bool isFinished) {
-            BufferIndex = InputIndex = 0U;
-            IsFinished = isFinished;
+        bool IsBufferConsumed() const {
+            return BufferIndex_ == Buffer_->Size();
+        }
+
+        void Reset(bool isFinished, THandlerInputIndex::TRange range) {
+            BufferIndex_ = range.first;
+            End_ = range.second;
+            InputIndex_ = 0;
+            IsFinished_ = isFinished;
         }
 
     private:
         NUdf::EFetchStatus Fetch(NUdf::TUnboxedValue& result) override {
+            // Advance on the next fetch so a handler yielding after the last row
+            // still sees the same buffer until it asks for more input.
+            if (InputIndex_ && InputIndex_ == Handler_.InputIndices.size()) {
+                InputIndex_ = 0;
+                ++BufferIndex_;
+            }
             for (;;) {
-                if (BufferIndex == Buffer->Size()) {
-                    return IsFinished ? NUdf::EFetchStatus::Finish : NUdf::EFetchStatus::Yield;
+                if (BufferIndex_ >= End_) {
+                    BufferIndex_ = Buffer_->Size();
+                    return IsFinished_ ? NUdf::EFetchStatus::Finish : NUdf::EFetchStatus::Yield;
                 }
 
-                auto current = (*Buffer)[BufferIndex];
-                ui32 streamIndex = 0;
-                if constexpr (IsInputVariant) {
-                    streamIndex = current.GetVariantIndex();
-                    current = current.Release().GetVariantItem();
-                }
+                const auto& row = (*Buffer_)[BufferIndex_];
+                const ui32 streamIndex = IsInputVariant ? row.GetVariantIndex() : 0U;
 
-                for (; InputIndex < Handler.InputIndices.size(); ++InputIndex) {
-                    if (Handler.InputIndices[InputIndex] == streamIndex) {
-                        if (Handler.InputIndices.size() > 1) {
-                            current = Ctx.HolderFactory.CreateVariantHolder(current.Release(), InputIndex);
+                for (; InputIndex_ < Handler_.InputIndices.size(); ++InputIndex_) {
+                    if (Handler_.InputIndices[InputIndex_] == streamIndex) {
+                        auto current = IsInputVariant ? row.GetVariantItem() : row;
+                        if (Handler_.InputIndices.size() > 1) {
+                            current = Ctx_.HolderFactory.CreateVariantHolder(current.Release(), InputIndex_);
                         }
 
                         result = std::move(current);
-                        ++InputIndex;
+                        ++InputIndex_;
                         return NUdf::EFetchStatus::Ok;
                     }
                 }
 
-                InputIndex = 0;
-                ++BufferIndex;
+                InputIndex_ = 0;
+                ++BufferIndex_;
             }
         }
 
-        const TSwitchHandler Handler;
-        TComputationContext& Ctx;
-        const TPagedUnboxedValueList* const Buffer;
-        ui32 BufferIndex = 0U;
-        ui32 InputIndex = 0U;
-        bool IsFinished = false;
+        const TSwitchHandler Handler_;
+        TComputationContext& Ctx_;
+        const TPagedUnboxedValueList* const Buffer_;
+        size_t BufferIndex_ = 0U;
+        size_t End_ = 0U;
+        ui32 InputIndex_ = 0U;
+        bool IsFinished_ = false;
     };
 
     class TValueBase: public TState {
     public:
         void Add(NUdf::TUnboxedValue&& item) {
-            Buffer.Add(std::move(item));
+            Buffer_.Add(std::move(item));
         }
 
         void Reset() {
-            if (const auto size = Buffer.Size()) {
-                MKQL_SET_MAX_STAT(Ctx.Stats, Switch_MaxRowsCount, static_cast<i64>(size));
-                MKQL_INC_STAT(Ctx.Stats, Switch_FlushesCount);
+            if (const auto size = Buffer_.Size()) {
+                MKQL_SET_MAX_STAT(Ctx_.Stats, Switch_MaxRowsCount, static_cast<i64>(size));
+                MKQL_INC_STAT(Ctx_.Stats, Switch_FlushesCount);
             }
 
+            InputIndex_.Fill(Buffer_);
             ChildReadIndex = 0U;
-            for (const auto& stream : ChildrenInStreams) {
-                stream->Reset(NUdf::EFetchStatus::Finish == InputStatus);
+
+            for (size_t i = 0; i < ChildrenInStreams_.size(); ++i) {
+                if (const auto& stream = ChildrenInStreams_[i]) {
+                    stream->Reset(IsFinished, InputIndex_.GetHandlerRange(i, Buffer_.Size()));
+                }
             }
         }
 
-        bool Get(NUdf::TUnboxedValue& result) {
-            if (ChildrenOutStreams[ChildReadIndex].Fetch(result) == NUdf::EFetchStatus::Ok) {
-                return true;
+        NUdf::EFetchStatus Get(NUdf::TUnboxedValue& result) {
+            auto& stream = ChildrenOutStreams_[ChildReadIndex];
+            if (!stream) {
+                const auto range = InputIndex_.GetHandlerRange(ChildReadIndex, Buffer_.Size());
+                if (range.first == range.second) {
+                    return IsFinished ? NUdf::EFetchStatus::Finish : NUdf::EFetchStatus::Yield;
+                }
+                StartHandler(ChildReadIndex, range);
             }
+            return stream.Fetch(result);
+        }
 
-            if (++ChildReadIndex == Handlers.size()) {
-                Buffer.Clear();
+        bool IsBufferConsumed() const {
+            // A handler without a stream has already searched this buffer and found no match.
+            const auto& input = ChildrenInStreams_[ChildReadIndex];
+            return !input || input->IsBufferConsumed();
+        }
+
+        void AdvanceReadIndex() {
+            if (++ChildReadIndex == Handlers_.size()) {
+                Buffer_.Clear();
             }
-
-            return false;
         }
 
     protected:
-        TValueBase(TMemoryUsageInfo* memInfo, const TSwitchHandlersList& handlers, TComputationContext& ctx)
+        TValueBase(TMemoryUsageInfo* memInfo, const TSwitchHandlersList& handlers, TComputationContext& ctx, bool fixedSwitchBehavior)
             : TState(memInfo, handlers.size())
-            , Handlers(handlers)
-            , Buffer(ctx.HolderFactory.GetPagePool())
-            , Ctx(ctx)
+            , Handlers_(handlers)
+            , InputIndex_(fixedSwitchBehavior && IsInputVariant ? &Handlers_ : nullptr)
+            , Buffer_(ctx.HolderFactory.GetPagePool())
+            , Ctx_(ctx)
         {
-            ChildrenInStreams.reserve(Handlers.size());
-            ChildrenOutStreams.reserve(Handlers.size());
-            for (const auto& handler : Handlers) {
-                const auto stream = Ctx.HolderFactory.Create<TChildStream>(handler, Ctx, &Buffer);
-                ChildrenInStreams.emplace_back(static_cast<TChildStream*>(stream.AsBoxed().Get()));
-                handler.Item->SetValue(Ctx, stream);
-                ChildrenOutStreams.emplace_back(handler.NewItem->GetValue(Ctx));
+            ChildrenInStreams_.resize(Handlers_.size());
+            ChildrenOutStreams_.resize(Handlers_.size());
+            if (!fixedSwitchBehavior) {
+                for (ui32 i = 0; i < Handlers_.size(); ++i) {
+                    StartHandler(i, {0, 0});
+                }
             }
         }
 
-        const TSwitchHandlersList Handlers;
-        TPagedUnboxedValueList Buffer;
-        TComputationContext& Ctx;
-        std::vector<NUdf::TRefCountedPtr<TChildStream>, TMKQLAllocator<NUdf::TRefCountedPtr<TChildStream>>> ChildrenInStreams;
-        TUnboxedValueVector ChildrenOutStreams;
+        void StartHandler(ui32 index, THandlerInputIndex::TRange range) {
+            const auto& handler = Handlers_[index];
+            const auto stream = Ctx_.HolderFactory.Create<TChildStream>(handler, Ctx_, &Buffer_);
+            auto& input = ChildrenInStreams_[index];
+            input.Reset(static_cast<TChildStream*>(stream.AsBoxed().Get()));
+            input->Reset(IsFinished, range);
+            handler.Item->SetValue(Ctx_, stream);
+            ChildrenOutStreams_[index] = handler.NewItem->GetValue(Ctx_);
+        }
+
+        const TSwitchHandlersList Handlers_;
+        THandlerInputIndex InputIndex_;
+        TPagedUnboxedValueList Buffer_;
+        TComputationContext& Ctx_;
+        std::vector<NUdf::TRefCountedPtr<TChildStream>, TMKQLAllocator<NUdf::TRefCountedPtr<TChildStream>>> ChildrenInStreams_;
+        TUnboxedValueVector ChildrenOutStreams_;
     };
 
     class TValue: public TValueBase {
     public:
         TValue(TMemoryUsageInfo* memInfo, NUdf::TUnboxedValue&& stream,
-               const TSwitchHandlersList& handlers, ui64 memLimit, TComputationContext& ctx)
-            : TValueBase(memInfo, handlers, ctx)
-            , Stream(std::move(stream))
-            , MemLimit(memLimit)
+               const TSwitchHandlersList& handlers, ui64 memLimit, TComputationContext& ctx, bool fixedSwitchBehavior)
+            : TValueBase(memInfo, handlers, ctx, fixedSwitchBehavior)
+            , Stream_(std::move(stream))
+            , MemLimit_(memLimit)
         {
         }
 
     private:
         NUdf::EFetchStatus Fetch(NUdf::TUnboxedValue& result) override {
+            bool hasDataInInput = true;
+            ui32 finishedHandlers = 0U;
             for (;;) {
-                if (this->ChildReadIndex == this->Handlers.size()) {
-                    switch (this->InputStatus) {
-                        case NUdf::EFetchStatus::Ok:
-                            break;
-                        case NUdf::EFetchStatus::Yield:
-                            this->InputStatus = NUdf::EFetchStatus::Ok;
-                            return NUdf::EFetchStatus::Yield;
-                        case NUdf::EFetchStatus::Finish:
-                            return NUdf::EFetchStatus::Finish;
+                if (this->ChildReadIndex == this->Handlers_.size()) {
+                    if (finishedHandlers == this->Handlers_.size()) {
+                        return NUdf::EFetchStatus::Finish;
                     }
 
-                    const auto initUsage = this->MemLimit ? this->Ctx.HolderFactory.GetMemoryUsed() : 0ULL;
+                    if (!hasDataInInput) {
+                        return NUdf::EFetchStatus::Yield;
+                    }
+
+                    const auto initUsage = MemLimit_ ? this->Ctx_.HolderFactory.GetMemoryUsed() : 0ULL;
 
                     do {
                         NUdf::TUnboxedValue current;
-                        this->InputStatus = this->Stream.Fetch(current);
-                        if (NUdf::EFetchStatus::Ok != this->InputStatus) {
+                        const auto inputStatus = Stream_.Fetch(current);
+                        if (NUdf::EFetchStatus::Ok != inputStatus) {
+                            hasDataInInput = false;
+                            this->IsFinished = inputStatus == NUdf::EFetchStatus::Finish;
                             break;
                         }
+
                         this->Add(std::move(current));
-                    } while (!this->Ctx.template CheckAdjustedMemLimit<TrackRss>(this->MemLimit, initUsage));
+                    } while (!this->Ctx_.template CheckAdjustedMemLimit<TrackRss>(MemLimit_, initUsage));
 
                     this->Reset();
+                    finishedHandlers = 0;
                 }
 
-                if (!this->Get(result)) {
+                if (const NUdf::EFetchStatus status = this->Get(result); status != NUdf::EFetchStatus::Ok) {
+                    if (status == NUdf::EFetchStatus::Yield && !this->IsBufferConsumed()) {
+                        return NUdf::EFetchStatus::Yield;
+                    }
+
+                    finishedHandlers += status == NUdf::EFetchStatus::Finish;
+                    this->AdvanceReadIndex();
                     continue;
                 }
 
-                const auto& handler = this->Handlers[this->ChildReadIndex];
+                const auto& handler = this->Handlers_[this->ChildReadIndex];
                 if (const auto offset = handler.ResultVariantOffset) {
                     ui32 localIndex = 0;
                     if (handler.IsOutputVariant) {
@@ -718,49 +910,50 @@ private:
                         result = result.Release().GetVariantItem();
                     }
 
-                    result = this->Ctx.HolderFactory.CreateVariantHolder(result.Release(), *offset + localIndex);
+                    result = this->Ctx_.HolderFactory.CreateVariantHolder(result.Release(), *offset + localIndex);
                 }
 
                 return NUdf::EFetchStatus::Ok;
             }
         }
 
-        const NUdf::TUnboxedValue Stream;
-        const ui64 MemLimit;
+        const NUdf::TUnboxedValue Stream_;
+        const ui64 MemLimit_ = 0;
     };
 
 #ifndef MKQL_DISABLE_CODEGEN
     class TCodegenValue: public TStreamCodegenSelfStateValue<TValueBase> {
     public:
         using TFetchPtr = typename TStreamCodegenSelfStateValue<TValueBase>::TFetchPtr;
-        TCodegenValue(TMemoryUsageInfo* memInfo, TFetchPtr fetch, TComputationContext* ctx, NUdf::TUnboxedValue&& stream, const TSwitchHandlersList& handlers)
-            : TStreamCodegenSelfStateValue<TValueBase>(memInfo, fetch, ctx, std::move(stream), handlers, *ctx)
+        TCodegenValue(TMemoryUsageInfo* memInfo, TFetchPtr fetch, TComputationContext* ctx, NUdf::TUnboxedValue&& stream, const TSwitchHandlersList& handlers, bool fixedSwitchBehavior)
+            : TStreamCodegenSelfStateValue<TValueBase>(memInfo, fetch, ctx, std::move(stream), handlers, *ctx, fixedSwitchBehavior)
         {
         }
     };
 #endif
 public:
-    TSwitchWrapper(TComputationMutables& mutables, IComputationNode* stream, ui64 memLimit, TSwitchHandlersList&& handlers)
+    TSwitchWrapper(TComputationMutables& mutables, IComputationNode* stream, ui64 memLimit, TSwitchHandlersList&& handlers, bool fixedSwitchBehavior)
         : TBaseComputation(mutables)
-        , Stream(stream)
-        , MemLimit(memLimit)
-        , Handlers(std::move(handlers))
+        , Stream_(stream)
+        , MemLimit_(memLimit)
+        , Handlers_(std::move(handlers))
+        , FixedSwitchBehavior_(fixedSwitchBehavior)
     {
     }
 
     NUdf::TUnboxedValuePod DoCalculate(TComputationContext& ctx) const {
 #ifndef MKQL_DISABLE_CODEGEN
-        if (ctx.ExecuteLLVM && Switch) {
-            return ctx.HolderFactory.Create<TCodegenValue>(Switch, &ctx, Stream->GetValue(ctx), Handlers);
+        if (ctx.ExecuteLLVM && Switch_) {
+            return ctx.HolderFactory.Create<TCodegenValue>(Switch_, &ctx, Stream_->GetValue(ctx), Handlers_, FixedSwitchBehavior_);
         }
 #endif
-        return ctx.HolderFactory.Create<TValue>(Stream->GetValue(ctx), Handlers, MemLimit, ctx);
+        return ctx.HolderFactory.Create<TValue>(Stream_->GetValue(ctx), Handlers_, MemLimit_, ctx, FixedSwitchBehavior_);
     }
 
 private:
     void RegisterDependencies() const final {
-        this->DependsOn(Stream);
-        for (const auto& handler : Handlers) {
+        this->DependsOn(Stream_);
+        for (const auto& handler : Handlers_) {
             this->Own(handler.Item);
             this->DependsOn(handler.NewItem);
         }
@@ -771,29 +964,26 @@ private:
     private:
         using TBase = TLLVMFieldsStructureForState;
 
-    protected:
-        using TBase::Context;
-
     public:
         std::vector<llvm::Type*> GetFieldsArray() {
             std::vector<llvm::Type*> result = TBase::GetFields();
             return result;
         }
 
-        TLLVMFieldsStructureForValueBase(llvm::LLVMContext& context)
+        explicit TLLVMFieldsStructureForValueBase(llvm::LLVMContext& context)
             : TBase(context)
         {
         }
     };
 
     void GenerateFunctions(NYql::NCodegen::ICodegen& codegen) final {
-        SwitchFunc = GenerateSwitch(codegen);
-        codegen.ExportSymbol(SwitchFunc);
+        SwitchFunc_ = GenerateSwitch(codegen);
+        codegen.ExportSymbol(SwitchFunc_);
     }
 
     void FinalizeFunctions(NYql::NCodegen::ICodegen& codegen) final {
-        if (SwitchFunc) {
-            Switch = reinterpret_cast<TSwitchPtr>(codegen.GetPointerToFunction(SwitchFunc));
+        if (SwitchFunc_) {
+            Switch_ = reinterpret_cast<TSwitchPtr>(codegen.GetPointerToFunction(SwitchFunc_));
         }
     }
 
@@ -815,7 +1005,7 @@ private:
         TLLVMFieldsStructureForValueBase fieldsStruct(context);
         const auto stateType = StructType::get(context, fieldsStruct.GetFieldsArray());
         const auto statePtrType = PointerType::getUnqual(stateType);
-        const auto funcType = FunctionType::get(statusType, {PointerType::getUnqual(contextType), containerType, statePtrType, ptrValueType}, false);
+        const auto funcType = FunctionType::get(statusType, {PointerType::getUnqual(contextType), containerType, statePtrType, ptrValueType}, /*isVarArg=*/false);
 
         TCodegenContext ctx(codegen);
         ctx.Func = cast<Function>(module.getOrInsertFunction(name.c_str(), funcType).getCallee());
@@ -834,16 +1024,22 @@ private:
         auto block = main;
 
         const auto indexPtr = GetElementPtrInst::CreateInBounds(stateType, stateArg, {fieldsStruct.This(), fieldsStruct.GetIndex()}, "index_ptr", block);
+        const auto isFinishedPtr = GetElementPtrInst::CreateInBounds(stateType, stateArg, {fieldsStruct.This(), fieldsStruct.GetIsFinished()}, "is_finished_ptr", block);
 
         const auto itemPtr = new AllocaInst(valueType, 0U, "item_ptr", block);
         new StoreInst(ConstantInt::get(valueType, 0), itemPtr, block);
+
+        const auto hasDataPtr = new AllocaInst(Type::getInt1Ty(context), 0U, "has_data_ptr", block);
+        const auto finishedPtr = new AllocaInst(indexType, 0U, "finished_ptr", block);
+        new StoreInst(ConstantInt::get(Type::getInt1Ty(context), 1), hasDataPtr, block);
+        new StoreInst(ConstantInt::get(indexType, 0), finishedPtr, block);
 
         BranchInst::Create(more, block);
 
         block = more;
 
         const auto index = new LoadInst(indexType, indexPtr, "index", block);
-        const auto empty = CmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_EQ, index, ConstantInt::get(index->getType(), Handlers.size()), "empty", block);
+        const auto empty = CmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_EQ, index, ConstantInt::get(index->getType(), Handlers_.size()), "empty", block);
 
         const auto next = BasicBlock::Create(context, "next", ctx.Func);
         const auto full = BasicBlock::Create(context, "full", ctx.Func);
@@ -853,31 +1049,32 @@ private:
         {
             block = next;
 
-            const auto rest = BasicBlock::Create(context, "rest", ctx.Func);
-            const auto exit = BasicBlock::Create(context, "exit", ctx.Func);
+            const auto live = BasicBlock::Create(context, "live", ctx.Func);
             const auto pull = BasicBlock::Create(context, "pull", ctx.Func);
             const auto loop = BasicBlock::Create(context, "loop", ctx.Func);
+            const auto stop = BasicBlock::Create(context, "stop", ctx.Func);
             const auto good = BasicBlock::Create(context, "good", ctx.Func);
             const auto done = BasicBlock::Create(context, "done", ctx.Func);
+            const auto retFinish = BasicBlock::Create(context, "ret_finish", ctx.Func);
+            const auto retYield = BasicBlock::Create(context, "ret_yield", ctx.Func);
 
-            const auto statusPtr = GetElementPtrInst::CreateInBounds(stateType, stateArg, {fieldsStruct.This(), fieldsStruct.GetStatus()}, "last", block);
+            const auto finished = new LoadInst(indexType, finishedPtr, "finished", block);
+            const auto allFinished = CmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_EQ, finished, ConstantInt::get(finished->getType(), Handlers_.size()), "all_finished", block);
+            BranchInst::Create(retFinish, live, allFinished, block);
 
-            const auto last = new LoadInst(statusType, statusPtr, "last", block);
+            block = retFinish;
+            ReturnInst::Create(context, ConstantInt::get(statusType, static_cast<ui32>(NUdf::EFetchStatus::Finish)), block);
 
-            const auto choise = SwitchInst::Create(last, pull, 2U, block);
-            choise->addCase(ConstantInt::get(statusType, static_cast<ui32>(NUdf::EFetchStatus::Yield)), rest);
-            choise->addCase(ConstantInt::get(statusType, static_cast<ui32>(NUdf::EFetchStatus::Finish)), exit);
+            block = live;
+            const auto hasData = new LoadInst(Type::getInt1Ty(context), hasDataPtr, "has_data", block);
+            BranchInst::Create(pull, retYield, hasData, block);
 
-            block = rest;
-            new StoreInst(ConstantInt::get(last->getType(), static_cast<ui32>(NUdf::EFetchStatus::Ok)), statusPtr, block);
-            BranchInst::Create(exit, block);
-
-            block = exit;
-            ReturnInst::Create(context, last, block);
+            block = retYield;
+            ReturnInst::Create(context, ConstantInt::get(statusType, static_cast<ui32>(NUdf::EFetchStatus::Yield)), block);
 
             block = pull;
 
-            const auto used = GetMemoryUsed(MemLimit, ctx, block);
+            const auto used = GetMemoryUsed(MemLimit_, ctx, block);
 
             const auto stream = static_cast<Value*>(containerArg);
 
@@ -886,22 +1083,30 @@ private:
             block = loop;
 
             const auto fetch = CallBoxedValueFetch(stream, ctx, block, itemPtr);
-            new StoreInst(fetch, statusPtr, block);
 
             const auto ok = CmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_EQ, fetch, ConstantInt::get(fetch->getType(), static_cast<ui32>(NUdf::EFetchStatus::Ok)), "ok", block);
 
-            BranchInst::Create(good, done, ok, block);
+            BranchInst::Create(good, stop, ok, block);
 
             block = good;
 
             EmitFunctionCall<&TValueBase::Add>(Type::getVoidTy(context), {stateArg, itemPtr}, ctx, block);
 
-            const auto check = CheckAdjustedMemLimit<TrackRss>(MemLimit, used, ctx, block);
+            const auto check = CheckAdjustedMemLimit<TrackRss>(MemLimit_, used, ctx, block);
             BranchInst::Create(done, loop, check, block);
+
+            block = stop;
+            new StoreInst(ConstantInt::get(Type::getInt1Ty(context), 0), hasDataPtr, block);
+            const auto finsh = CmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_EQ, fetch, ConstantInt::get(fetch->getType(), static_cast<ui32>(NUdf::EFetchStatus::Finish)), "finsh", block);
+            const auto finshExt = CastInst::Create(Instruction::ZExt, finsh, Type::getInt8Ty(context), "finsh_ext", block);
+            new StoreInst(finshExt, isFinishedPtr, block);
+            BranchInst::Create(done, block);
 
             block = done;
 
             EmitFunctionCall<&TValueBase::Reset>(Type::getVoidTy(context), {stateArg}, ctx, block);
+
+            new StoreInst(ConstantInt::get(indexType, 0), finishedPtr, block);
 
             BranchInst::Create(more, block);
         }
@@ -909,32 +1114,60 @@ private:
         {
             block = full;
 
-            const auto exit = BasicBlock::Create(context, "exit", ctx.Func);
             const auto stub = BasicBlock::Create(context, "stub", ctx.Func);
+            const auto special = BasicBlock::Create(context, "special", ctx.Func);
+            const auto skip = BasicBlock::Create(context, "skip", ctx.Func);
             const auto good = BasicBlock::Create(context, "good", ctx.Func);
+            const auto retOk = BasicBlock::Create(context, "ret_ok", ctx.Func);
 
-            ReturnInst::Create(context, ConstantInt::get(statusType, static_cast<ui32>(NUdf::EFetchStatus::Ok)), exit);
             new UnreachableInst(context, stub);
+            ReturnInst::Create(context, ConstantInt::get(statusType, static_cast<ui32>(NUdf::EFetchStatus::Ok)), retOk);
 
-            const auto has = EmitFunctionCall<&TValueBase::Get>(Type::getInt1Ty(context), {stateArg, valuePtr}, ctx, block);
+            const auto status = EmitFunctionCall<&TValueBase::Get>(statusType, {stateArg, valuePtr}, ctx, block);
+            const auto getOk = CmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_EQ, status, ConstantInt::get(status->getType(), static_cast<ui32>(NUdf::EFetchStatus::Ok)), "get_ok", block);
 
-            BranchInst::Create(good, more, has, block);
+            BranchInst::Create(good, special, getOk, block);
+
+            block = special;
+
+            const auto checkBuf = BasicBlock::Create(context, "check_buf", ctx.Func);
+            const auto yieldExit = BasicBlock::Create(context, "yield_exit", ctx.Func);
+            const auto isYield = CmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_EQ, status, ConstantInt::get(status->getType(), static_cast<ui32>(NUdf::EFetchStatus::Yield)), "is_yield", block);
+            BranchInst::Create(checkBuf, skip, isYield, block);
+
+            block = checkBuf;
+            const auto consumed = EmitFunctionCall<&TValueBase::IsBufferConsumed>(Type::getInt1Ty(context), {stateArg}, ctx, block);
+            BranchInst::Create(skip, yieldExit, consumed, block);
+
+            block = yieldExit;
+            ReturnInst::Create(context, ConstantInt::get(statusType, static_cast<ui32>(NUdf::EFetchStatus::Yield)), block);
+
+            block = skip;
+            const auto isFin = CmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_EQ, status, ConstantInt::get(status->getType(), static_cast<ui32>(NUdf::EFetchStatus::Finish)), "is_fin", block);
+            const auto finExt = CastInst::Create(Instruction::ZExt, isFin, indexType, "fin_ext", block);
+            const auto finished = new LoadInst(indexType, finishedPtr, "finished", block);
+            const auto incFinished = BinaryOperator::CreateAdd(finished, finExt, "inc_finished", block);
+            new StoreInst(incFinished, finishedPtr, block);
+
+            EmitFunctionCall<&TValueBase::AdvanceReadIndex>(Type::getVoidTy(context), {stateArg}, ctx, block);
+
+            BranchInst::Create(more, block);
 
             block = good;
 
-            const auto choise = SwitchInst::Create(index, stub, Handlers.size(), block);
+            const auto choise = SwitchInst::Create(index, stub, Handlers_.size(), block);
 
-            for (ui32 i = 0U; i < Handlers.size(); ++i) {
+            for (ui32 i = 0U; i < Handlers_.size(); ++i) {
                 const auto idx = ConstantInt::get(indexType, i);
-                if (const auto offset = Handlers[i].ResultVariantOffset) {
+                if (const auto offset = Handlers_[i].ResultVariantOffset) {
                     const auto var = BasicBlock::Create(context, (TString("var_") += ToString(i)).c_str(), ctx.Func);
                     choise->addCase(idx, var);
                     block = var;
 
                     const auto output = new LoadInst(valueType, valuePtr, "output", block);
-                    ValueRelease(Handlers[i].Kind, output, ctx, block);
+                    ValueRelease(Handlers_[i].Kind, output, ctx, block);
 
-                    const auto unpack = Handlers[i].IsOutputVariant ? GetVariantParts(output, ctx, block) : std::make_pair(ConstantInt::get(indexType, 0), output);
+                    const auto unpack = Handlers_[i].IsOutputVariant ? GetVariantParts(output, ctx, block) : std::make_pair(ConstantInt::get(indexType, 0), output);
                     const auto reindex = BinaryOperator::CreateAdd(unpack.first, ConstantInt::get(indexType, *offset), "reindex", block);
                     const auto variant = MakeVariant(unpack.second, reindex, ctx, block);
                     new StoreInst(variant, valuePtr, block);
@@ -942,7 +1175,7 @@ private:
                     ValueAddRef(EValueRepresentation::Any, variant, ctx, block);
                     ReturnInst::Create(context, ConstantInt::get(statusType, static_cast<ui32>(NUdf::EFetchStatus::Ok)), block);
                 } else {
-                    choise->addCase(idx, exit);
+                    choise->addCase(idx, retOk);
                 }
             }
         }
@@ -952,14 +1185,15 @@ private:
 
     using TSwitchPtr = typename TCodegenValue::TFetchPtr;
 
-    Function* SwitchFunc = nullptr;
+    Function* SwitchFunc_ = nullptr;
 
-    TSwitchPtr Switch = nullptr;
+    TSwitchPtr Switch_ = nullptr;
 #endif
 
-    IComputationNode* const Stream;
-    const ui64 MemLimit;
-    const TSwitchHandlersList Handlers;
+    IComputationNode* const Stream_;
+    const ui64 MemLimit_;
+    const TSwitchHandlersList Handlers_;
+    const bool FixedSwitchBehavior_;
 };
 
 } // namespace
@@ -993,18 +1227,18 @@ IComputationNode* WrapSwitch(TCallable& callable, const TComputationNodeFactoryC
         handlers.emplace_back(std::move(handler));
     }
 
+    const bool fixedSwitchBehavior = ctx.RuntimeSettings->FixedSwitchBehavior.Get();
     const bool trackRss = EGraphPerProcess::Single == ctx.GraphPerProcess;
     if (type->IsFlow()) {
         const bool isInputVariant = AS_TYPE(TFlowType, callable.GetInput(0))->GetItemType()->IsVariant();
         const auto kind = GetValueRepresentation(type);
-        return YQL_RUNTIME_DISPATCH_NEW(IComputationNode*, TSwitchFlowWrapper, 2, isInputVariant, trackRss, ctx.Mutables, kind, stream, memLimit, std::move(handlers));
+        return YQL_RUNTIME_DISPATCH_NEW(IComputationNode*, TSwitchFlowWrapper, 2, isInputVariant, trackRss, ctx.Mutables, kind, stream, memLimit, std::move(handlers), fixedSwitchBehavior);
     } else if (type->IsStream()) {
         const bool isInputVariant = AS_TYPE(TStreamType, callable.GetInput(0))->GetItemType()->IsVariant();
-        return YQL_RUNTIME_DISPATCH_NEW(IComputationNode*, TSwitchWrapper, 2, isInputVariant, trackRss, ctx.Mutables, stream, memLimit, std::move(handlers));
+        return YQL_RUNTIME_DISPATCH_NEW(IComputationNode*, TSwitchWrapper, 2, isInputVariant, trackRss, ctx.Mutables, stream, memLimit, std::move(handlers), fixedSwitchBehavior);
     }
 
     THROW yexception() << "Expected flow or stream.";
 }
 
-} // namespace NMiniKQL
-} // namespace NKikimr
+} // namespace NKikimr::NMiniKQL

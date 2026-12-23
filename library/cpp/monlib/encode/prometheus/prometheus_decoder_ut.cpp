@@ -1,8 +1,14 @@
 #include "prometheus.h"
 
+#include <library/cpp/monlib/consumers/collecting_consumer.h>
 #include <library/cpp/monlib/encode/protobuf/protobuf.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+
+#include <util/generic/hash.h>
+#include <util/string/builder.h>
+
+#include <cmath>
 
 using namespace NMonitoring;
 
@@ -36,6 +42,157 @@ using namespace NMonitoring;
 
 Y_UNIT_TEST_SUITE(TPrometheusDecoderTest) {
 
+    const TPrometheusDecodeSettings ProcessStartTimeSettings{
+        .CommonStartTimeMetricName = TPrometheusDecodeSettings::PROCESS_START_TIME_METRIC,
+    };
+
+    struct TStartTimeConsumer : public TCollectingConsumer {
+        void OnMetricBegin(EMetricType type) override {
+            UNIT_ASSERT(!ReportedCommonStartTime);
+            TCollectingConsumer::OnMetricBegin(type);
+        }
+
+        void OnCommonStartTimeSeconds(ui32 start) override {
+            UNIT_ASSERT(!InsideSensor);
+            UNIT_ASSERT(!StreamEnded);
+            UNIT_ASSERT(!ReportedCommonStartTime);
+            ReportedCommonStartTime = start;
+            TCollectingConsumer::OnCommonStartTimeSeconds(start);
+        }
+
+        void OnStreamEnd() override {
+            StreamEnded = true;
+        }
+
+        void OnStartTimeSeconds(ui32 start) override {
+            UNIT_ASSERT(InsideSensor);
+            UNIT_ASSERT(Starts.emplace(Metrics.size() - 1, start).second);
+        }
+
+        TMaybe<ui32> ReportedCommonStartTime;
+        bool StreamEnded = false;
+        THashMap<size_t, ui32> Starts;
+    };
+
+    Y_UNIT_TEST(ProcessStartTimeIsEmittedOnceAfterMetrics) {
+        TStartTimeConsumer consumer;
+        DecodePrometheus(
+            "# TYPE requests_total counter\n"
+            "requests_total 3\n"
+            "# TYPE process_start_time_seconds gauge\n"
+            "process_start_time_seconds 1.70000000075e+09 1710000000000\n"
+            "temperature 18\n"
+            "# TYPE latency histogram\n"
+            "latency_bucket{le=\"+Inf\"} 1\n", &consumer, "sensor", ProcessStartTimeSettings);
+
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 4);
+        UNIT_ASSERT_EQUAL(consumer.Metrics.back().Kind, EMetricType::HIST_RATE);
+        UNIT_ASSERT(consumer.StreamEnded);
+        UNIT_ASSERT(consumer.ReportedCommonStartTime);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.CommonStartTimeSeconds, 1700000000u);
+        UNIT_ASSERT(consumer.Starts.empty());
+        UNIT_ASSERT_EQUAL(consumer.Metrics[1].Kind, EMetricType::GAUGE);
+        UNIT_ASSERT_VALUES_EQUAL((*consumer.Metrics[1].Values)[0].GetValue().AsDouble(), 1700000000.75);
+    }
+
+    Y_UNIT_TEST(NoCommonStartTimeWithoutUsableProcessMetric) {
+        for (const TStringBuf processSamples : {
+                TStringBuf(),
+                TStringBuf("# HELP process_start_time_seconds Start time\n"),
+                TStringBuf("process_start_time_seconds_other 100\n"),
+                TStringBuf("unrelated{label=\"process_start_time_seconds\"} 100\n"),
+                TStringBuf("process_start_time_seconds NaN\n"),
+                TStringBuf("process_start_time_seconds +Inf\n"),
+                TStringBuf("process_start_time_seconds -Inf\n"),
+                TStringBuf("process_start_time_seconds -1\n"),
+                TStringBuf("process_start_time_seconds 4294967296\n")}) {
+            TStartTimeConsumer consumer;
+            const TString input = TStringBuilder() << "# TYPE requests_total counter\n"
+                "requests_total 3\n" << processSamples;
+            DecodePrometheus(input, &consumer, "sensor", ProcessStartTimeSettings);
+            UNIT_ASSERT(!consumer.Metrics.empty());
+            UNIT_ASSERT_EQUAL(consumer.Metrics[0].Kind, EMetricType::RATE);
+            UNIT_ASSERT(!consumer.ReportedCommonStartTime);
+            UNIT_ASSERT(consumer.Starts.empty());
+        }
+    }
+
+    Y_UNIT_TEST(ProcessStartTimeIsMinimumAcrossSeries) {
+        TStartTimeConsumer consumer;
+        DecodePrometheus(
+            "process_start_time_seconds{instance=\"a\"} 200.25\n"
+            "process_start_time_seconds{instance=\"b\"} 100.75\n"
+            "process_start_time_seconds{instance=\"c\"} -1\n"
+            "process_start_time_seconds{instance=\"d\"} 300\n", &consumer, "sensor", ProcessStartTimeSettings);
+
+        UNIT_ASSERT(consumer.ReportedCommonStartTime);
+        UNIT_ASSERT_VALUES_EQUAL(*consumer.ReportedCommonStartTime, 100u);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 4);
+    }
+
+    Y_UNIT_TEST(CommonStartTimeIsDisabledByDefault) {
+        TStartTimeConsumer consumer;
+        DecodePrometheus(
+            "# TYPE requests_total counter\n"
+            "requests_total 3\n"
+            "process_start_time_seconds 100.75\n",
+            &consumer);
+
+        UNIT_ASSERT(!consumer.ReportedCommonStartTime);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 2);
+        UNIT_ASSERT_EQUAL(consumer.Metrics[0].Kind, EMetricType::RATE);
+        UNIT_ASSERT_EQUAL(consumer.Metrics[1].Kind, EMetricType::GAUGE);
+        UNIT_ASSERT_VALUES_EQUAL((*consumer.Metrics[1].Values)[0].GetValue().AsDouble(), 100.75);
+    }
+
+    Y_UNIT_TEST(UsesConfiguredCommonStartTimeMetric) {
+        TStartTimeConsumer consumer;
+        DecodePrometheus(
+            "process_start_time_seconds 1\n"
+            "worker_start_seconds{instance=\"a\"} 200\n"
+            "worker_start_seconds{instance=\"b\"} 100.75\n",
+            &consumer, "sensor", {.CommonStartTimeMetricName = "worker_start_seconds"});
+
+        UNIT_ASSERT(consumer.ReportedCommonStartTime);
+        UNIT_ASSERT_VALUES_EQUAL(*consumer.ReportedCommonStartTime, 100u);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 3);
+    }
+
+    Y_UNIT_TEST(QuotedProcessStartTimeWithMatchingSamples) {
+        constexpr TStringBuf input =
+            "  { \"process_start_time_seconds\",instance=\"a\"} 0.75\n"
+            "process_start_time_seconds{instance=\"b\"} 0.75\n";
+
+        TStartTimeConsumer consumer;
+        DecodePrometheus(input, &consumer, "sensor", ProcessStartTimeSettings);
+        UNIT_ASSERT(consumer.ReportedCommonStartTime);
+        UNIT_ASSERT_VALUES_EQUAL(*consumer.ReportedCommonStartTime, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 2);
+        UNIT_ASSERT(consumer.Starts.empty());
+    }
+
+    Y_UNIT_TEST(RawModeKeepsProcessStartTimeAsGauge) {
+        TStartTimeConsumer consumer;
+        auto settings = ProcessStartTimeSettings;
+        settings.Mode = EPrometheusDecodeMode::RAW;
+        DecodePrometheus("process_start_time_seconds 100\n", &consumer, "sensor", settings);
+        UNIT_ASSERT(!consumer.ReportedCommonStartTime);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 1);
+        UNIT_ASSERT_EQUAL(consumer.Metrics[0].Kind, EMetricType::GAUGE);
+        UNIT_ASSERT_VALUES_EQUAL((*consumer.Metrics[0].Values)[0].GetValue().AsDouble(), 100.0);
+    }
+
+    Y_UNIT_TEST(MalformedProcessTimestampPreservesValidPrefix) {
+        TStartTimeConsumer consumer;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            DecodePrometheus("process_start_time_seconds 200\nprocess_start_time_seconds 100 bad\n",
+                             &consumer, "sensor", ProcessStartTimeSettings),
+            TPrometheusDecodeException, "line #2");
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 1);
+        UNIT_ASSERT(!consumer.StreamEnded);
+        UNIT_ASSERT(!consumer.ReportedCommonStartTime);
+    }
+
     NProto::TSingleSamplesList Decode(TStringBuf data, const TPrometheusDecodeSettings& settings = TPrometheusDecodeSettings{}) {
         NProto::TSingleSamplesList samples;
         ;
@@ -63,6 +220,17 @@ Y_UNIT_TEST_SUITE(TPrometheusDecoderTest) {
             auto samples = Decode("\t\n\t\n");
             UNIT_ASSERT_EQUAL(samples.SamplesSize(), 0);
         }
+    }
+
+    Y_UNIT_TEST(MetricNameWithDotsIsRejected) {
+        constexpr auto inputMetrics =
+            "# TYPE service_account.authorized_key.create_token_events_count_total counter\n"
+            "service_account.authorized_key.create_token_events_count_total 1\n";
+
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            Decode(inputMetrics),
+            TPrometheusDecodeException,
+            "unknown metric type: .authorized_key.create_token_events_count_total");
     }
 
     Y_UNIT_TEST(Minimal) {
@@ -103,6 +271,76 @@ Y_UNIT_TEST_SUITE(TPrometheusDecoderTest) {
             ASSERT_LABEL_EQUAL(s.GetLabels(0), "sensor", "no_labels");
             ASSERT_DOUBLE_POINT(s, TInstant::Zero(), 3.0);
         }
+    }
+
+    Y_UNIT_TEST(QuotedMetricNameWithDotsAndLabels) {
+        auto samples = Decode(
+            "# HELP \"service_account.authorized_key.create_token_events_count_total\" Total number of attempts\n"
+            "# TYPE \"service_account.authorized_key.create_token_events_count_total\" counter\n"
+            "{\"service_account.authorized_key.create_token_events_count_total\",service=\"iam\",cloud_id=\"yc.compute.cloud\",folder_id=\"example-folder\"} 2\n");
+
+        UNIT_ASSERT_EQUAL(samples.SamplesSize(), 1);
+        const auto& sample = samples.GetSamples(0);
+        UNIT_ASSERT_EQUAL(sample.GetMetricType(), NProto::EMetricType::RATE);
+        UNIT_ASSERT_EQUAL(sample.LabelsSize(), 4);
+        ASSERT_LABEL_EQUAL(sample.GetLabels(0), "sensor", "service_account.authorized_key.create_token_events_count_total");
+        ASSERT_LABEL_EQUAL(sample.GetLabels(1), "cloud_id", "yc.compute.cloud");
+        ASSERT_LABEL_EQUAL(sample.GetLabels(2), "folder_id", "example-folder");
+        ASSERT_LABEL_EQUAL(sample.GetLabels(3), "service", "iam");
+        ASSERT_UINT_POINT(sample, TInstant::Zero(), ui64(2));
+    }
+
+    Y_UNIT_TEST(QuotedMetricNameWithDotsWithoutLabels) {
+        auto samples = Decode(
+            "# HELP \"service_account.authorized_key.create_token_events_count_total\" Total number of attempts\n"
+            "# TYPE \"service_account.authorized_key.create_token_events_count_total\" counter\n"
+            "{\"service_account.authorized_key.create_token_events_count_total\"} 2\n");
+
+        UNIT_ASSERT_EQUAL(samples.SamplesSize(), 1);
+        const auto& sample = samples.GetSamples(0);
+        UNIT_ASSERT_EQUAL(sample.GetMetricType(), NProto::EMetricType::RATE);
+        UNIT_ASSERT_EQUAL(sample.LabelsSize(), 1);
+        ASSERT_LABEL_EQUAL(sample.GetLabels(0), "sensor", "service_account.authorized_key.create_token_events_count_total");
+        ASSERT_UINT_POINT(sample, TInstant::Zero(), ui64(2));
+    }
+
+    Y_UNIT_TEST(QuotedUtf8MetricAndLabelNames) {
+        auto samples = Decode(
+            "# HELP \"число.запросов\" Число запросов\n"
+            "# TYPE \"число.запросов\" counter\n"
+            "{\"число.запросов\",\"сервис\"=\"авторизация\"} 42\n");
+
+        UNIT_ASSERT_EQUAL(samples.SamplesSize(), 1);
+        const auto& sample = samples.GetSamples(0);
+        UNIT_ASSERT_EQUAL(sample.GetMetricType(), NProto::EMetricType::RATE);
+        UNIT_ASSERT_EQUAL(sample.LabelsSize(), 2);
+        ASSERT_LABEL_EQUAL(sample.GetLabels(0), "sensor", "число.запросов");
+        ASSERT_LABEL_EQUAL(sample.GetLabels(1), "сервис", "авторизация");
+        ASSERT_UINT_POINT(sample, TInstant::Zero(), ui64(42));
+    }
+
+    // ReadQuotedString's loop runs MAX_LABEL_VALUE_LEN times: one iteration per
+    // appended character plus one final iteration to detect the closing quote. So the
+    // longest value it can successfully parse is (MAX_LABEL_VALUE_LEN - 1) characters.
+    Y_UNIT_TEST(LabelValueAtNewLimitIsAccepted) {
+        const auto value = TString(1023, 'a');
+        const auto inputMetrics = TString("m{l=\"") + value + "\"} 1\n";
+
+        auto samples = Decode(inputMetrics);
+
+        UNIT_ASSERT_VALUES_EQUAL(samples.SamplesSize(), 1);
+        auto& s = samples.GetSamples(0);
+        UNIT_ASSERT_VALUES_EQUAL(s.LabelsSize(), 2);
+        ASSERT_LABEL_EQUAL(s.GetLabels(0), "sensor", "m");
+        ASSERT_LABEL_EQUAL(s.GetLabels(1), "l", value);
+    }
+
+    Y_UNIT_TEST(LabelValueOverNewLimitStillThrows) {
+        const auto value = TString(1024, 'a');
+        const auto inputMetrics = TString("m{l=\"") + value + "\"} 1\n";
+
+        UNIT_ASSERT_EXCEPTION_CONTAINS(Decode(inputMetrics), TPrometheusDecodeException,
+            "trying to parse too long quoted string, size >= 1024");
     }
 
     Y_UNIT_TEST(NameAlreadyPresent) {
@@ -423,6 +661,75 @@ Y_UNIT_TEST_SUITE(TPrometheusDecoderTest) {
         }
     }
 
+    Y_UNIT_TEST(HistogramWithQuantiles) {
+        auto samples = Decode(
+                "# TYPE request_duration_seconds histogram\n"
+                "request_duration_seconds{method=\"GET\",quantile=\"0.5\"} 0.05\n"
+                "request_duration_seconds{method=\"GET\",quantile=\"0.99\"} 0.2\n"
+                "request_duration_seconds_bucket{method=\"GET\",le=\"0.1\"} 3\n"
+                "request_duration_seconds_bucket{method=\"GET\",le=\"+Inf\"} 5\n"
+                "request_duration_seconds_count{method=\"GET\"} 5\n"
+                "request_duration_seconds_sum{method=\"GET\"} 0.35\n");
+
+        UNIT_ASSERT_EQUAL(samples.SamplesSize(), 5);
+        {
+            const auto& sample = samples.GetSamples(0);
+            UNIT_ASSERT_EQUAL(sample.GetMetricType(), NProto::EMetricType::GAUGE);
+            UNIT_ASSERT_EQUAL(sample.LabelsSize(), 3);
+            ASSERT_LABEL_EQUAL(sample.GetLabels(0), "sensor", "request_duration_seconds.quantile");
+            ASSERT_LABEL_EQUAL(sample.GetLabels(1), "method", "GET");
+            ASSERT_LABEL_EQUAL(sample.GetLabels(2), "quantile", "0.5");
+            ASSERT_DOUBLE_POINT(sample, TInstant::Zero(), 0.05);
+        }
+        {
+            const auto& sample = samples.GetSamples(1);
+            UNIT_ASSERT_EQUAL(sample.GetMetricType(), NProto::EMetricType::GAUGE);
+            UNIT_ASSERT_EQUAL(sample.LabelsSize(), 3);
+            ASSERT_LABEL_EQUAL(sample.GetLabels(0), "sensor", "request_duration_seconds.quantile");
+            ASSERT_LABEL_EQUAL(sample.GetLabels(1), "method", "GET");
+            ASSERT_LABEL_EQUAL(sample.GetLabels(2), "quantile", "0.99");
+            ASSERT_DOUBLE_POINT(sample, TInstant::Zero(), 0.2);
+        }
+        {
+            const auto& sample = samples.GetSamples(4);
+            UNIT_ASSERT_EQUAL(sample.GetMetricType(), NProto::EMetricType::HIST_RATE);
+            UNIT_ASSERT_EQUAL(sample.LabelsSize(), 2);
+            ASSERT_LABEL_EQUAL(sample.GetLabels(0), "sensor", "request_duration_seconds");
+            ASSERT_LABEL_EQUAL(sample.GetLabels(1), "method", "GET");
+            auto histogram = ExplicitHistogramSnapshot({0.1, HISTOGRAM_INF_BOUND}, {3, 2});
+            ASSERT_HIST_POINT(sample, TInstant::Zero(), *histogram);
+        }
+    }
+
+    Y_UNIT_TEST(QuotedHistogramName) {
+        auto samples = Decode(
+                "# TYPE \"request.duration\" histogram\n"
+                "{\"request.duration_bucket\",route=\"a\",le=\"1\"} 1\n"
+                "{\"request.duration_bucket\",route=\"a\",le=\"+Inf\"} 2\n"
+                "{\"request.duration_bucket\",route=\"b\",le=\"1\"} 3\n"
+                "{\"request.duration_bucket\",route=\"b\",le=\"+Inf\"} 4\n");
+
+        UNIT_ASSERT_EQUAL(samples.SamplesSize(), 2);
+        {
+            const auto& sample = samples.GetSamples(0);
+            UNIT_ASSERT_EQUAL(sample.GetMetricType(), NProto::EMetricType::HIST_RATE);
+            UNIT_ASSERT_EQUAL(sample.LabelsSize(), 2);
+            ASSERT_LABEL_EQUAL(sample.GetLabels(0), "sensor", "request.duration");
+            ASSERT_LABEL_EQUAL(sample.GetLabels(1), "route", "a");
+            auto histogram = ExplicitHistogramSnapshot({1, HISTOGRAM_INF_BOUND}, {1, 1});
+            ASSERT_HIST_POINT(sample, TInstant::Zero(), *histogram);
+        }
+        {
+            const auto& sample = samples.GetSamples(1);
+            UNIT_ASSERT_EQUAL(sample.GetMetricType(), NProto::EMetricType::HIST_RATE);
+            UNIT_ASSERT_EQUAL(sample.LabelsSize(), 2);
+            ASSERT_LABEL_EQUAL(sample.GetLabels(0), "sensor", "request.duration");
+            ASSERT_LABEL_EQUAL(sample.GetLabels(1), "route", "b");
+            auto histogram = ExplicitHistogramSnapshot({1, HISTOGRAM_INF_BOUND}, {3, 1});
+            ASSERT_HIST_POINT(sample, TInstant::Zero(), *histogram);
+        }
+    }
+
     Y_UNIT_TEST(MultipleHistograms) {
         auto samples = Decode(
                 "# TYPE inboundBytesPerSec histogram\n"
@@ -499,6 +806,32 @@ Y_UNIT_TEST_SUITE(TPrometheusDecoderTest) {
                     { 1, 0, 0 });
             ASSERT_HIST_POINT(s, TInstant::Seconds(1512216000), *hist);
         }
+    }
+
+    Y_UNIT_TEST(ParseGoDoubleCaseInsensitive) {
+        TPrometheusDecodeSettings settings;
+        settings.Mode = EPrometheusDecodeMode::RAW;
+
+        auto decodeValue = [&](TStringBuf valueStr) -> double {
+            auto input = TString("m ") + valueStr + "\n";
+            auto samples = Decode(input, settings);
+            UNIT_ASSERT_VALUES_EQUAL(samples.SamplesSize(), 1);
+            return samples.GetSamples(0).GetFloat64();
+        };
+
+        UNIT_ASSERT(std::isinf(decodeValue("+Inf")) && decodeValue("+Inf") > 0);
+        UNIT_ASSERT(std::isinf(decodeValue("+INF")) && decodeValue("+INF") > 0);
+        UNIT_ASSERT(std::isinf(decodeValue("+inf")) && decodeValue("+inf") > 0);
+        UNIT_ASSERT(std::isinf(decodeValue("Inf")) && decodeValue("Inf") > 0);
+        UNIT_ASSERT(std::isinf(decodeValue("INF")) && decodeValue("INF") > 0);
+        UNIT_ASSERT(std::isinf(decodeValue("inf")) && decodeValue("inf") > 0);
+        UNIT_ASSERT(std::isinf(decodeValue("-Inf")) && decodeValue("-Inf") < 0);
+        UNIT_ASSERT(std::isinf(decodeValue("-INF")) && decodeValue("-INF") < 0);
+        UNIT_ASSERT(std::isinf(decodeValue("-inf")) && decodeValue("-inf") < 0);
+        UNIT_ASSERT(std::isnan(decodeValue("NaN")));
+        UNIT_ASSERT(std::isnan(decodeValue("nan")));
+        UNIT_ASSERT(std::isnan(decodeValue("NAN")));
+        UNIT_ASSERT(std::isnan(decodeValue("nAn")));
     }
 
     Y_UNIT_TEST(MixedTypes) {

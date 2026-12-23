@@ -92,6 +92,15 @@ public:
     };
 
 public:
+    TVector<TString> getNodeNamesById() {
+        TVector<TString> relNameByNodeId(Nodes_.size());
+        for (const auto& [name, idx]: NodeIdByRelationName_) {
+            relNameByNodeId[idx] = name;
+        }
+
+        return relNameByNodeId;
+    }
+
     /* For debug purposes */
     TString String() {
         TString res;
@@ -476,6 +485,9 @@ private:
         std::vector<TJoinColumn> joinCondById;
         for (const auto& edge: edges) {
             for (const auto& [lhs, rhs]: Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
+                if (IsEqualNullsKey(lhs, rhs)) {
+                    continue;
+                }
                 joinCondById.push_back(lhs);
                 joinCondById.push_back(rhs);
             }
@@ -490,7 +502,12 @@ private:
 
         TDisjointSets connectedComponents(joinCondById.size());
         for (const auto& edge: edges) {
+            const auto& left = Relation(edge.Left);
+            const auto& right = Relation(edge.Right);
             for (const auto& [lhs, rhs]: Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
+                if (IsEqualNullsKey(lhs, rhs) || !HaveSameKeyType(left, lhs, right, rhs)) {
+                    continue;
+                }
                 connectedComponents.UnionSets(idByJoinCond[lhs], idByJoinCond[rhs]);
             }
         }
@@ -551,88 +568,13 @@ private:
     }
 
 private:
-    TJoinHypergraph<TNodeSet>& Graph_;
-};
-
-/*
- * This class builds FSM for CBO join tree which is used for the DPHypElimination algorithm. It fills edges with information of orderings and FD's
- * which they have. Also, it converts orderings (vector of shuffles) into inner representation (just indexes) for faster enumeration.
- */
-template <typename TNodeSet>
-class TOrderingsStateMachineConstructor {
-private:
-    using THyperedge = typename TJoinHypergraph<TNodeSet>::TEdge;
-
-public:
-    TOrderingsStateMachineConstructor(TJoinHypergraph<TNodeSet>& graph)
-        : Graph_(graph)
-    {}
-
-    TOrderingsStateMachine Construct() {
-        auto& edges = Graph_.GetEdges();
-
-        TFDStorage fdStorage;
-        std::vector<std::vector<std::size_t>> fdsByEdgeIdx(edges.size());
-        for (std::size_t i = 0; i < edges.size(); ++i) {
-            if (edges[i].IsReversed) {
-                continue;
-            }
-
-            std::size_t edgeIdx = i;
-            std::size_t revEdgeIdx = edges[i].ReversedEdgeId;
-            for (const auto& [lhs, rhs]: Zip(edges[i].LeftJoinKeys, edges[i].RightJoinKeys)) {
-                std::size_t fdIdx = fdStorage.AddFD(lhs, rhs, TFunctionalDependency::EEquivalence, false, nullptr);
-                fdsByEdgeIdx[edgeIdx].push_back(fdIdx);
-                fdsByEdgeIdx[revEdgeIdx].push_back(fdIdx);
-            }
-
-            std::size_t orderingIdx;
-            orderingIdx = fdStorage.AddInterestingOrdering(edges[i].LeftJoinKeys , TOrdering::EShuffle, nullptr);
-            edges[edgeIdx].LeftJoinKeysShuffleOrderingIdx = orderingIdx;
-            edges[revEdgeIdx].RightJoinKeysShuffleOrderingIdx = orderingIdx; // reversed edge
-            orderingIdx = fdStorage.AddInterestingOrdering(edges[i].RightJoinKeys, TOrdering::EShuffle, nullptr);
-            edges[edgeIdx].RightJoinKeysShuffleOrderingIdx = orderingIdx;
-            edges[revEdgeIdx].LeftJoinKeysShuffleOrderingIdx = orderingIdx; // reversed edge
-        }
-
-        std::vector<std::int64_t> shuffleOrderingIdxByNodeIdx(Graph_.GetNodes().size(), -1);
-        for (std::size_t i = 0; i < Graph_.GetNodes().size(); ++i) {
-            auto relNode = std::static_pointer_cast<TRelOptimizerNode>(Graph_.GetNodes()[i].RelationOptimizerNode);
-
-            if (!relNode->Stats.ShuffledByColumns) {
-                YQL_CLOG(TRACE, CoreDq) << "No shuffle in stats for table: " << relNode->Labels()[0];
-                continue;
-            }
-
-            std::vector<TJoinColumn> shuffledBy;
-            shuffledBy.reserve(relNode->Stats.ShuffledByColumns->Data.size());
-            for (const auto& column: relNode->Stats.ShuffledByColumns->Data) {
-                shuffledBy.emplace_back(relNode->Label, column.AttributeName);
-            }
-            shuffleOrderingIdxByNodeIdx[i] = fdStorage.AddInterestingOrdering(shuffledBy, TOrdering::EShuffle, nullptr);
-        }
-
-        TOrderingsStateMachine orderingsFSM(std::move(fdStorage), TOrdering::EShuffle);
-
-        for (std::size_t i = 0; i < edges.size(); ++i) {
-            edges[i].FDs = orderingsFSM.GetFDSet(fdsByEdgeIdx[i]);
-        }
-
-        for (std::size_t i = 0; i < Graph_.GetNodes().size(); ++i) {
-            auto& node = Graph_.GetNodes()[i].RelationOptimizerNode;
-            node->Stats.LogicalOrderings = orderingsFSM.CreateState();
-            if (shuffleOrderingIdxByNodeIdx[i] == -1) {
-                continue;
-            }
-            node->Stats.LogicalOrderings.SetOrdering(shuffleOrderingIdxByNodeIdx[i]);
-        }
-
-        return orderingsFSM;
+    const TRelOptimizerNode& Relation(const TNodeSet& side) const {
+        return static_cast<const TRelOptimizerNode&>(*Graph_.GetNodes()[GetLowestSetBit(side)].RelationOptimizerNode);
     }
 
-private:
     TJoinHypergraph<TNodeSet>& Graph_;
 };
+
 
 /*
  * Assigns inner representation of the orderings (orderingIdx) and FD sets to edges of the hypergraph and to their nodes.
@@ -642,10 +584,10 @@ class TOrderingStatesAssigner {
 public:
     TOrderingStatesAssigner(
         TJoinHypergraph<TNodeSet>& graph,
-        TTableAliasMap*
+        TTableAliasMap* tableAliases
     )
         : Graph_(graph)
-        , TableAliases_(nullptr)
+        , TableAliases_(tableAliases)
     {}
 
     void Assign(TOrderingsStateMachine& fsm) {

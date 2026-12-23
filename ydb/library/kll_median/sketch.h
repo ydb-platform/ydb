@@ -125,7 +125,7 @@ namespace NKikimr::NKll {
 
         void EnsureLevel(size_t lvl) {
             while (Levels_.size() <= lvl) {
-                Levels_.emplace_back(CurrentWeight_, Cap_);
+                Levels_.emplace_back(CurrentWeight_);
                 CurrentWeight_ <<= 1;
             }
         }
@@ -171,13 +171,30 @@ namespace NKikimr::NKll {
             Levels_.clear();
         }
 
+        void Merge(const TKllSketch<T>& other, size_t startLevel = 0) {
+            if (other.Levels_.empty() || startLevel >= other.Levels_.size()) {
+                return;
+            }
+
+            Y_ENSURE(Cap_ == other.Cap_, "Cannot merge sketches with different capacities");
+            const ui64 thisBaseWeight = Levels_.empty() ? CurrentWeight_ : Levels_.front().Weight;
+            const ui64 otherBaseWeight = other.Levels_[startLevel].Weight;
+            Y_ENSURE(thisBaseWeight == otherBaseWeight, "Cannot merge sketches with different level weights");
+
+            N_ += other.N_;
+            for (size_t otherLevel = other.Levels_.size(); otherLevel-- > startLevel;) {
+                const size_t thisLevel = otherLevel - startLevel;
+                for (const auto& item : other.Levels_[otherLevel].Items) {
+                    AddToLevel(thisLevel, item);
+                }
+            }
+        }
+
     private:
         struct TLevel {
-            TLevel(ui64 weight, size_t levelSize)
+            explicit TLevel(ui64 weight)
                 : Weight(weight)
-            {
-                Items.reserve(levelSize);
-            }
+            {}
 
             TVector<T> Items;
             ui64 Weight;

@@ -5,6 +5,7 @@
 #include <yql/essentials/public/decimal/yql_decimal.h>
 #include <yql/essentials/public/decimal/yql_decimal_serialize.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
+#include <yql/essentials/minikql/mkql_node_builder.h>
 #include <yql/essentials/minikql/mkql_string_util.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_pack.h>
@@ -157,7 +158,7 @@ void WriteYsonValueImpl(NResult::TYsonResultWriter& writer, const NUdf::TUnboxed
                 const ui32 pos = structPositions ? (*structPositions)[i] : i;
                 if (pos < e) {
                     writer.OnListItem();
-                    WriteYsonValueImpl(writer, value.GetElement(pos), structType->GetMemberType(pos), nullptr);
+                    WriteYsonValueImpl(writer, value.GetElement(pos), structType->GetMemberType(pos), /*structPositions=*/nullptr);
                 }
             }
 
@@ -170,7 +171,7 @@ void WriteYsonValueImpl(NResult::TYsonResultWriter& writer, const NUdf::TUnboxed
             const auto it = value.GetListIterator();
             for (NUdf::TUnboxedValue item; it.Next(item);) {
                 writer.OnListItem();
-                WriteYsonValueImpl(writer, item, listType->GetItemType(), nullptr);
+                WriteYsonValueImpl(writer, item, listType->GetItemType(), /*structPositions=*/nullptr);
             }
 
             writer.OnEndList();
@@ -183,7 +184,7 @@ void WriteYsonValueImpl(NResult::TYsonResultWriter& writer, const NUdf::TUnboxed
                 writer.OnBeginList();
                 auto optionalType = AS_TYPE(TOptionalType, type);
                 writer.OnListItem();
-                WriteYsonValueImpl(writer, value.GetOptionalValue(), optionalType->GetItemType(), nullptr);
+                WriteYsonValueImpl(writer, value.GetOptionalValue(), optionalType->GetItemType(), /*structPositions=*/nullptr);
                 writer.OnEndList();
             }
             return;
@@ -197,9 +198,9 @@ void WriteYsonValueImpl(NResult::TYsonResultWriter& writer, const NUdf::TUnboxed
                 writer.OnBeginList();
                 {
                     writer.OnListItem();
-                    WriteYsonValueImpl(writer, key, dictType->GetKeyType(), nullptr);
+                    WriteYsonValueImpl(writer, key, dictType->GetKeyType(), /*structPositions=*/nullptr);
                     writer.OnListItem();
-                    WriteYsonValueImpl(writer, payload, dictType->GetPayloadType(), nullptr);
+                    WriteYsonValueImpl(writer, payload, dictType->GetPayloadType(), /*structPositions=*/nullptr);
                 }
                 writer.OnEndList();
             }
@@ -212,7 +213,7 @@ void WriteYsonValueImpl(NResult::TYsonResultWriter& writer, const NUdf::TUnboxed
             auto tupleType = AS_TYPE(TTupleType, type);
             for (ui32 i = 0, e = tupleType->GetElementsCount(); i < e; ++i) {
                 writer.OnListItem();
-                WriteYsonValueImpl(writer, value.GetElement(i), tupleType->GetElementType(i), nullptr);
+                WriteYsonValueImpl(writer, value.GetElement(i), tupleType->GetElementType(i), /*structPositions=*/nullptr);
             }
 
             writer.OnEndList();
@@ -226,9 +227,9 @@ void WriteYsonValueImpl(NResult::TYsonResultWriter& writer, const NUdf::TUnboxed
             writer.OnUint64Scalar(index);
             writer.OnListItem();
             if (underlyingType->IsTuple()) {
-                WriteYsonValueImpl(writer, value.GetVariantItem(), AS_TYPE(TTupleType, underlyingType)->GetElementType(index), nullptr);
+                WriteYsonValueImpl(writer, value.GetVariantItem(), AS_TYPE(TTupleType, underlyingType)->GetElementType(index), /*structPositions=*/nullptr);
             } else {
-                WriteYsonValueImpl(writer, value.GetVariantItem(), AS_TYPE(TStructType, underlyingType)->GetMemberType(index), nullptr);
+                WriteYsonValueImpl(writer, value.GetVariantItem(), AS_TYPE(TStructType, underlyingType)->GetMemberType(index), /*structPositions=*/nullptr);
             }
 
             writer.OnEndList();
@@ -263,11 +264,10 @@ TString WriteYsonValue(const NUdf::TUnboxedValuePod& value, TType* type, const T
 
 TCodecContext::TCodecContext(
     const TTypeEnvironment& env,
-    const IFunctionRegistry& functionRegistry,
     const NKikimr::NMiniKQL::THolderFactory* holderFactory /* = nullptr */
     )
     : Env(env)
-    , Builder(Env, functionRegistry)
+    , Builder(Env)
     , HolderFactory(holderFactory)
 {
 }
@@ -938,12 +938,16 @@ NUdf::TUnboxedValue ReadYsonValue(TType* type,
 
                 case NUdf::TDataType<NUdf::TJsonDocument>::Id: {
                     const auto json = ReadYsonStringInResultFormat(cmd, buf);
-                    return ValueFromString(EDataSlot::JsonDocument, json.AsStringRef());
+                    auto value = ValueFromString(EDataSlot::JsonDocument, json.AsStringRef());
+                    YQL_ENSURE(value, "Invalid JsonDocument value");
+                    return value;
                 }
 
                 case NUdf::TDataType<NUdf::TDyNumber>::Id: {
                     const auto str = ReadYsonStringInResultFormat(cmd, buf);
-                    return ValueFromString(EDataSlot::DyNumber, str.AsStringRef());
+                    auto value = ValueFromString(EDataSlot::DyNumber, str.AsStringRef());
+                    YQL_ENSURE(value, "Invalid DyNumber value");
+                    return value;
                 }
 
                 case NUdf::TDataType<NUdf::TTzDate32>::Id: {
@@ -1127,7 +1131,7 @@ NUdf::TUnboxedValue ReadYsonValue(TType* type,
 
                 const NUdf::IHash* hash = holderFactory.GetHash(*keyType, useIHash);
                 const NUdf::IEquate* equate = holderFactory.GetEquate(*keyType, useIHash);
-                return holderFactory.CreateDirectHashedDictHolder(filler, types, isTuple, true, nullptr, hash, equate);
+                return holderFactory.CreateDirectHashedDictHolder(filler, types, isTuple, /*eagerFill=*/true, /*encodedType=*/nullptr, hash, equate);
             } else {
                 auto filler = [&](TValuesDictHashMap& map) {
                     cmd = buf.Read();
@@ -1164,7 +1168,7 @@ NUdf::TUnboxedValue ReadYsonValue(TType* type,
 
                 const NUdf::IHash* hash = holderFactory.GetHash(*keyType, useIHash);
                 const NUdf::IEquate* equate = holderFactory.GetEquate(*keyType, useIHash);
-                return holderFactory.CreateDirectHashedDictHolder(filler, types, isTuple, true, encoded ? keyType : nullptr,
+                return holderFactory.CreateDirectHashedDictHolder(filler, types, isTuple, /*eagerFill=*/true, encoded ? keyType : nullptr,
                                                                   hash, equate);
             }
         }
@@ -1278,7 +1282,7 @@ TMaybe<NUdf::TUnboxedValue> ParseYsonValue(const THolderFactory& holderFactory,
         };
 
         TReader reader(yson);
-        TInputBuf buf(reader, nullptr);
+        TInputBuf buf(reader, /*readTimer=*/nullptr);
         char cmd = buf.Read();
         return ReadYsonValue(type, holderFactory, cmd, buf);
     } catch (const yexception& e) {
@@ -1381,7 +1385,8 @@ TExprNode::TPtr ValueToExprLiteral(const TTypeAnnotationNode* type, const NKikim
             auto payloadType = dictType->GetPayloadType();
             TExprNode::TListType items;
             items.emplace_back(ExpandType(pos, *type, ctx));
-            NUdf::TUnboxedValue keyValue, payloadValue;
+            NUdf::TUnboxedValue keyValue;
+            NUdf::TUnboxedValue payloadValue;
             for (auto iter = value.GetDictIterator(); iter.NextPair(keyValue, payloadValue);) {
                 auto pair = ctx.NewList(pos, {ValueToExprLiteral(keyType, keyValue, ctx, pos),
                                               ValueToExprLiteral(payloadType, payloadValue, ctx, pos)});

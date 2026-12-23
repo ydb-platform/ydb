@@ -37,7 +37,7 @@ struct TIntermediate {
         TVector<TReadItem> ReadItems;
         TString Key;
         TFragmentedBuffer Value;
-        ui32 Offset;
+        ui64 Offset;
         ui32 Size;
         ui32 ValueSize;
         ui32 RequestedSize = 0;
@@ -147,6 +147,9 @@ struct TIntermediate {
     ui64 RenameCount = 0;
     ui64 CopyRangeCount = 0;
     ui64 ConcatCount = 0;
+
+    TVector<ui32> AcquiredChannels;
+    ui32 PostponedQueuesLeft;
 
     ui64 Cookie;
     ui64 Generation;

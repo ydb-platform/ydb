@@ -1,87 +1,115 @@
 #pragma once
 
-#include "direct_block_group.h"
-#include "vchunk_config.h"
+#include "public.h"
 
+#include "request_executor.h"
+#include "write_request_bundle.h"
+
+#include <ydb/core/nbs/cloud/blockstore/config/config.h>
 #include <ydb/core/nbs/cloud/blockstore/config/protos/storage.pb.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/service/partition_direct_service.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/service/context.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/service/request.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/dirty_map/dirty_map.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/model/log_title.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/direct_block_group.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/host_roles.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/vchunk_config.h>
 
 #include <ydb/library/actors/core/actorsystem.h>
+#include <ydb/library/actors/wilson/wilson_span.h>
 
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-enum class EWriteMode: ui32
-{
-    PBufferReplication,
-    DirectPBuffersFilling,
-};
-
-EWriteMode GetWriteModeFromProto(NProto::EWriteMode writeMode);
-NProto::EWriteMode GetProtoWriteMode(EWriteMode writeMode);
-
 class TWriteRequestExecutor
-    : public std::enable_shared_from_this<TWriteRequestExecutor>
+    : public IRequestExecutor
+    , public std::enable_shared_from_this<TWriteRequestExecutor>
 {
 public:
-    struct TResponse
-    {
-        NProto::TError Error;
-        ui64 Lsn = 0;
-        // The PBuffers mask where the attempt was made to write the data.
-        TLocationMask RequestedWrites;
-        // The PBuffers mask where exactly the data was written and confirmed.
-        TLocationMask CompletedWrites;
-    };
-
     TWriteRequestExecutor(
         NActors::TActorSystem* actorSystem,
+        const TLogTitle& logTitle,
         const TVChunkConfig& vChunkConfig,
         IDirectBlockGroupPtr directBlockGroup,
-        TBlockRange64 vChunkRange,
-        TCallContextPtr callContext,
-        std::shared_ptr<TWriteBlocksLocalRequest> request,
-        ui64 lsn,
-        NWilson::TTraceId traceId,
-        TDuration hedgingDelay);
+        std::shared_ptr<TWriteRequestBundle> bundle);
 
-    ~TWriteRequestExecutor();
+    ~TWriteRequestExecutor() override;
 
-    void Run(EWriteMode writeMode, TDuration pbufferReplyTimeout);
-
-    NThreading::TFuture<TResponse> GetFuture() const;
+    // Implementation of IRequestExecutor
+    void Run() override;
+    TString Print() override;
 
 private:
-    void SendWriteRequest(ELocation location);
-    void SendWriteRequestToManyPBuffers(TDuration pbufferReplyTimeout);
-    void SendWriteRequestsToHandoffPBuffers();
-    void OnWriteResponse(
-        ELocation location,
+    void SendIndirectWriteRequest(THostMask hosts);
+    void OnIndirectWriteResponse(
+        const TDBGWriteBlocksToManyPBuffersResponse& response);
+    void MaybeSendAdditionalDirectWrites();
+    void SendDirectWriteRequestsToDesired(size_t count);
+    void SendDirectWriteRequestsToHandoffs(size_t count);
+    void SendDirectWriteRequest(THostIndex host);
+    void OnDirectWriteResponse(
+        THostIndex host,
         const TDBGWriteBlocksResponse& response,
         std::shared_ptr<NWilson::TSpan> span);
-    void OnWriteToManyPBuffersResponse(
-        const TDBGWriteBlocksToManyPBuffersResponse& response);
 
+    // Sends one direct write in place of a failed one, or replies when the
+    // quorum is unreachable. Does nothing after the reply.
+    void MaybeSendReplacementDirectWrite(const NProto::TError& error);
+    void MaybeReplyOrNotifyBelated(THostMask answeredNow);
     void Reply(NProto::TError error);
+    // Reports hosts whose last write request answered in this response.
+    void NotifyBelated(THostMask answeredNow);
+
+    void ScheduleHedging(TDuration hedgingDelay);
+    void ScheduleRequestTimeout();
+    void OnHedgingTimeout();
+    void OnRequestTimeout();
+
+    [[nodiscard]] bool IsQuorumReached() const;
+    [[nodiscard]] bool IsQuorumReachable() const;
+    [[nodiscard]] size_t GetQuorumDeficit() const;
+    [[nodiscard]] THostMask GetRunningDirectWrites() const;
+    // Returns hosts with no direct or indirect write request in flight.
+    [[nodiscard]] THostMask GetFullyAnsweredHosts() const;
+    // Returns what is known about the hosts of the write as of now.
+    [[nodiscard]] TWriteHostsState GetHostsState() const;
+
+    TString ExtendedDebugState() const;
+    TString PrintHostAndNode(THostIndex host) const;
 
     NActors::TActorSystem* ActorSystem;
+    const EWriteMode WriteMode;
+    const TChildLogTitle LogTitle;
     const TVChunkConfig VChunkConfig;
     const IDirectBlockGroupPtr DirectBlockGroup;
-    const TBlockRange64 VChunkRange;
-    const TCallContextPtr CallContext;
-    const std::shared_ptr<TWriteBlocksLocalRequest> Request;
-    const NWilson::TTraceId TraceId;
-    const ui64 Lsn;
-    const TDuration HedgingDelay;
+    const TWriteRequestBundlePtr Bundle;
+    const TDuration RequestTimeout;
+    const TDuration IndirectWriteReplyTimeout;
 
-    NThreading::TPromise<TResponse> Promise =
-        NThreading::NewPromise<TResponse>();
-    TLocationMask RequestedWrites;
-    TLocationMask CompletedWrites;
+    TInstant StartAt;
+    THostMask IndirectCoordinator;
+    THostMask RequestedIndirectWrites;
+    THostMask RequestedDirectWrites;
+    THostMask AnsweredIndirectWrites;
+    THostMask AnsweredDirectWrites;
+    THostMask CompletedWrites;
+    THostMask FailedWrites;
+    // Hosts with at least one error answer.
+    THostMask UncertainWrites;
+    bool IsReplied = false;
 };
+
+using TWriteRequestExecutorPtr = std::shared_ptr<TWriteRequestExecutor>;
+
+////////////////////////////////////////////////////////////////////////////////
+
+// Creates a write executor. The bundle must already have PBufferKey set.
+TWriteRequestExecutorPtr CreateWriteRequestExecutor(
+    NActors::TActorSystem* const actorSystem,
+    const TLogTitle& logTitle,
+    const TVChunkConfig& vChunkConfig,
+    IDirectBlockGroupPtr directBlockGroup,
+    std::shared_ptr<TWriteRequestBundle> bundle);
 
 ////////////////////////////////////////////////////////////////////////////////
 

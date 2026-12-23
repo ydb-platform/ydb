@@ -2,6 +2,27 @@
 #include "actorsystem.h"
 
 namespace NActors {
+    namespace {
+        std::unique_ptr<IEventHandle> CreateActorLivenessResponse(
+                std::unique_ptr<IEventHandle> ev,
+                ui32 responseType) {
+            static_assert(
+                TEvents::TEvCheckActorLiveness::RequestFlags ==
+                (IEventHandle::FlagTrackDelivery |
+                    IEventHandle::FlagSystemMessage));
+
+            return IEventHandle::CreateUnique(
+                responseType,
+                0,
+                ev->Sender,
+                ev->Recipient,
+                nullptr,
+                ev->Cookie,
+                nullptr,
+                std::move(ev->TraceId));
+        }
+    }
+
     TString TEvents::TEvUndelivered::ToStringHeader() const {
         return "TSystem::Undelivered";
     }
@@ -43,16 +64,29 @@ namespace NActors {
             const ui32 updatedFlags = ev->Flags & ~(FlagForwardOnNondelivery | FlagSubscribeOnSession);
             const TActorId recp = ev->OnNondeliveryHolder ? ev->OnNondeliveryHolder->Recipient : TActorId();
 
-            if (ev->Event)
-                return std::unique_ptr<IEventHandle>(new IEventHandle(recp, ev->Sender, ev->Event.Release(), updatedFlags, ev->Cookie, &ev->Recipient, std::move(ev->TraceId)));
-            else
-                return std::unique_ptr<IEventHandle>(new IEventHandle(ev->Type, updatedFlags, recp, ev->Sender, ev->Buffer, ev->Cookie, &ev->Recipient, std::move(ev->TraceId)));
+            if (ev->Event) {
+                return CreateUnique(recp, ev->Sender, ev->Event.release(), updatedFlags, ev->Cookie,
+                    &ev->Recipient, std::move(ev->TraceId));
+            }
+            return CreateUnique(ev->Type, updatedFlags, recp, ev->Sender, ev->Buffer, ev->Cookie,
+                &ev->Recipient, std::move(ev->TraceId));
         }
 
         if (ev->Flags & FlagTrackDelivery) {
-            const ui32 updatedFlags = ev->Flags & ~(FlagTrackDelivery | FlagSubscribeOnSession | FlagGenerateUnsureUndelivered);
-            return std::unique_ptr<IEventHandle>(new IEventHandle(ev->Sender, ev->Recipient, new TEvents::TEvUndelivered(ev->Type, reason, unsure), updatedFlags,
-                ev->Cookie, nullptr, std::move(ev->TraceId)));
+            if (ev->Type == TEvents::TSystem::CheckActorLiveness) {
+                const ui32 responseType = reason == TEvents::TEvUndelivered::ReasonActorUnknown
+                    ? TEvents::TSystem::ActorDead
+                    : TEvents::TSystem::ActorLivenessUnsure;
+                return CreateActorLivenessResponse(std::move(ev), responseType);
+            }
+
+            const ui32 updatedFlags = ev->Flags & ~(
+                FlagTrackDelivery |
+                FlagSubscribeOnSession |
+                FlagGenerateUnsureUndelivered |
+                FlagSystemMessage);
+            return CreateUnique(ev->Sender, ev->Recipient, NewEvent<TEvents::TEvUndelivered>(ev->Type, reason, unsure),
+                updatedFlags, ev->Cookie, nullptr, std::move(ev->TraceId));
         }
         return {};
     }

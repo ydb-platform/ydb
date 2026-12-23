@@ -1,0 +1,588 @@
+# SECURITY NOTE:
+# This workflow uses pull_request_target with checkout from forks.
+# Only git operations (rebase, push) are performed - no build/test scripts.
+# Preflight checks require a repository collaborator to trigger rebase and,
+# for fork PRs, maintainer_can_modify (Allow edits from maintainers).
+# Do NOT add steps that execute untrusted code from the PR head.
+name: Rebase user branch
+
+on:
+  pull_request_target:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      pull_number:
+        description: 'Pull Request number to rebase'
+        required: true
+        type: string
+
+concurrency:
+  group: rebase-pr-${{ github.event_name == 'workflow_dispatch' && inputs.pull_number || github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  rebase:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'rebase-user-branch'
+
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      WF_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+    steps:
+      - name: Resolve pull request
+        id: pr
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
+          script: |
+            let pr;
+            if (context.eventName === 'workflow_dispatch') {
+              const pullNumber = Number.parseInt(context.payload.inputs.pull_number, 10);
+              if (!Number.isFinite(pullNumber) || pullNumber <= 0) {
+                core.setFailed('pull_number must be a positive integer');
+                return;
+              }
+              const { data } = await github.rest.pulls.get({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: pullNumber,
+              });
+              pr = data;
+            } else {
+              pr = context.payload.pull_request;
+            }
+
+            core.setOutput('number', String(pr.number));
+            core.setOutput('state', pr.state);
+            core.setOutput('head_sha', pr.head.sha);
+            core.setOutput('head_ref', pr.head.ref);
+            core.setOutput('head_repo_full_name', pr.head.repo.full_name);
+            core.setOutput('head_repo_fork', pr.head.repo.fork ? 'true' : 'false');
+            core.setOutput('maintainer_can_modify', pr.maintainer_can_modify ? 'true' : 'false');
+            core.setOutput('base_ref', pr.base.ref);
+            core.setOutput('base_repo_clone_url', pr.base.repo.clone_url);
+
+      # Preconditions:
+      # 1. Pull request must be open.
+      # 2. Triggered by a repository collaborator (label sender or workflow_dispatch actor).
+      # 3. For fork PRs, "Allow edits from maintainers" must be enabled.
+      - name: Verify rebase preconditions
+        id: preflight
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
+          script: |
+            const sender = context.eventName === 'workflow_dispatch'
+              ? context.actor
+              : context.payload.sender.login;
+            let senderIsCollaborator = false;
+
+            try {
+              await github.rest.repos.checkCollaborator({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                username: sender,
+              });
+              senderIsCollaborator = true;
+            } catch (error) {
+              if (!error.status || error.status != 404) {
+                throw error;
+              }
+            }
+
+            const forkPushAllowed = '${{ steps.pr.outputs.head_repo_fork }}' !== 'true'
+              || '${{ steps.pr.outputs.maintainer_can_modify }}' === 'true';
+
+            core.setOutput('sender', sender);
+            core.setOutput('pr_is_open', '${{ steps.pr.outputs.state }}' === 'open' ? 'true' : 'false');
+            core.setOutput('sender_is_collaborator', senderIsCollaborator ? 'true' : 'false');
+            core.setOutput('fork_push_allowed', forkPushAllowed ? 'true' : 'false');
+
+      - name: Decline rebase — pull request is not open
+        if: steps.preflight.outputs.pr_is_open != 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const sender = '${{ steps.preflight.outputs.sender }}';
+            const issueNumber = Number.parseInt('${{ steps.pr.outputs.number }}', 10);
+            const footer = `\n\n---\n[Workflow run](${process.env.WF_RUN_URL})`;
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              body: `⚠️ @${sender} Rebase declined: rebase can only be run on open pull requests.` + footer
+            });
+
+      - name: Decline rebase — trigger is not a collaborator
+        if: steps.preflight.outputs.pr_is_open == 'true' && steps.preflight.outputs.sender_is_collaborator != 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const sender = '${{ steps.preflight.outputs.sender }}';
+            const issueNumber = Number.parseInt('${{ steps.pr.outputs.number }}', 10);
+            const footer = `\n\n---\n[Workflow run](${process.env.WF_RUN_URL})`;
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              body: `⚠️ @${sender} Rebase declined, only collaborator can rebase user branch` + footer
+            });
+
+      - name: Decline rebase — fork does not allow maintainer push
+        if: steps.preflight.outputs.pr_is_open == 'true' && steps.preflight.outputs.sender_is_collaborator == 'true' && steps.preflight.outputs.fork_push_allowed != 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const sender = '${{ steps.preflight.outputs.sender }}';
+            const issueNumber = Number.parseInt('${{ steps.pr.outputs.number }}', 10);
+            const footer = `\n\n---\n[Workflow run](${process.env.WF_RUN_URL})`;
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              body: `⚠️ @${sender} Rebase declined: this PR is from a fork and **Allow edits from maintainers** is not enabled.\n\nThe PR author must enable it in the PR sidebar so maintainers can push the rebased branch. Alternatively, rebase locally and push to the fork.` + footer
+            });
+
+      - name: Fail if preconditions are not met
+        if: steps.preflight.outputs.pr_is_open != 'true' || steps.preflight.outputs.sender_is_collaborator != 'true' || steps.preflight.outputs.fork_push_allowed != 'true'
+        run: exit 1
+
+      - name: Remove previous failure label
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issueNumber = Number.parseInt('${{ steps.pr.outputs.number }}', 10);
+            try {
+              await github.rest.issues.removeLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issueNumber,
+                name: 'rebase-user-branch-failed'
+              });
+            } catch (error) {
+              if (!error.status || error.status != 404) {
+                throw error;
+              }
+            }
+
+      - name: Probe GitHub speed
+        if: vars.GH_PROXY_URL != ''
+        continue-on-error: true
+        env:
+          GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
+        shell: bash
+        run: |
+          python3 - --export-fetch-url <<'PY'
+          from __future__ import annotations
+
+          import os
+          import re
+          import shutil
+          import signal
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          from dataclasses import dataclass
+          from pathlib import Path
+
+          START_TIMEOUT = 45
+          SAMPLE_SECONDS = 15
+          STALL_SECONDS = 5
+          MIN_DIRECT_BPS = 1_000_000
+          REPO_URL = "https://github.com/ydb-platform/ydb.git"
+
+
+          @dataclass(frozen=True)
+          class Result:
+              size: int
+              bps: float | None
+              reason: str
+              failed: bool = False
+
+
+          def pack_size(directory):
+              pack_dir = directory / ".git/objects/pack"
+              largest = 0
+              for pattern in ("tmp_pack_*", "pack-*.pack"):
+                  for path in pack_dir.glob(pattern):
+                      try:
+                          largest = max(largest, path.stat().st_size)
+                      except FileNotFoundError:
+                          pass  # Git may rename or remove the temporary pack while we sample.
+              return largest
+
+
+          def receive_finished(progress):
+              # "Receiving objects: 100%" can precede the pack checksum. Git starts
+              # resolving deltas only after reading and verifying it.
+              # pread doesn't move the child's write offset.
+              size = os.fstat(progress.fileno()).st_size
+              offset = max(0, size - 65536)
+              tail = os.pread(progress.fileno(), size - offset, offset)
+              return bool(re.search(rb"(?:^|[\r\n])Resolving deltas:", tail))
+
+
+          def probe(config):
+              with tempfile.TemporaryDirectory(prefix="gh-probe-") as temp_dir, tempfile.TemporaryFile() as progress:
+                  directory = Path(temp_dir)
+                  started = time.monotonic()
+                  clone = subprocess.Popen(
+                      ["git", *config, "clone", "--depth", "1", "--no-tags", "--no-checkout",
+                       "--progress", REPO_URL, temp_dir],
+                      stdout=subprocess.DEVNULL, stderr=progress, start_new_session=True,
+                      env={**os.environ, "LC_ALL": "C"},
+                  )
+                  peak = baseline = 0
+                  sample_start = last_growth = None
+
+                  def receive_speed():
+                      if sample_start is not None and last_growth > sample_start:
+                          return (peak - baseline) / (last_growth - sample_start)
+                      return None
+
+                  try:
+                      while True:
+                          status = clone.poll()
+                          size = pack_size(directory)
+                          now = time.monotonic()
+                          if size > peak:
+                              peak, last_growth = size, now
+                              if sample_start is None:
+                                  sample_start, baseline = now, peak
+                          if status is not None:
+                              if status:
+                                  return Result(peak, receive_speed() or 0, f"git error ({status})", failed=True)
+                              return Result(peak, receive_speed(), "clone completed")
+                          if sample_start is None:
+                              if now - started >= START_TIMEOUT:
+                                  return Result(0, 0, "timeout waiting for pack", failed=True)
+                          elif now - sample_start >= SAMPLE_SECONDS:
+                              if receive_finished(progress):
+                                  return Result(peak, receive_speed(), "pack received")
+                              bps = (peak - baseline) / (now - sample_start)
+                              if now - last_growth >= STALL_SECONDS:
+                                  return Result(peak, bps, "pack stalled", failed=True)
+                              return Result(peak, bps, "sample completed")
+                          time.sleep(0.25)
+                  finally:
+                      if clone.returncode is None:
+                          try:
+                              os.killpg(clone.pid, signal.SIGKILL)
+                          except ProcessLookupError:
+                              pass
+                          clone.wait()
+                      shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+          def report(route, result):
+              speed = "speed not measured" if result.bps is None else f"{result.bps / 1e6:.2f} MB/s"
+              print(f"git pack {route}: {result.size} bytes, {speed} ({result.reason})")
+
+
+          def main(export_fetch_url):
+              proxy_url = os.environ.get("GH_PROXY_URL", "").rstrip("/")
+              if not proxy_url:
+                  return
+
+              rewrite = f"url.{proxy_url}/https://github.com/.insteadOf"
+              direct = probe([])
+              report("GitHub", direct)
+              proxy = Result(0, None, "skipped")
+              use_proxy = False
+              if direct.failed or (direct.bps is not None and direct.bps < MIN_DIRECT_BPS):
+                  proxy = probe(["-c", f"{rewrite}=https://github.com/"])
+                  # A completed but unmeasured proxy is usable only if the direct route failed.
+                  use_proxy = not proxy.failed and (direct.failed or (proxy.bps is not None and proxy.bps > direct.bps))
+              report("proxy", proxy)
+              print(f"use_proxy={str(use_proxy).lower()}")
+              with open(os.environ["GITHUB_ENV"], "a") as env:
+                  print("GH_PROXY_MEASURED=1", file=env)
+                  print(f"GH_PROXY_USED={str(use_proxy).lower()}", file=env)
+                  print(f"GH_PROXY_DIRECT_MBPS={(direct.bps or 0) / 1e6:.2f}", file=env)
+                  print(f"GH_PROXY_PROXY_MBPS={(proxy.bps or 0) / 1e6:.2f}", file=env)
+                  print(f"GH_PROXY_PROXY_STATUS={proxy.reason}", file=env)
+                  if not use_proxy:
+                      return
+                  print("GIT_CONFIG_COUNT=1", file=env)
+                  print(f"GIT_CONFIG_KEY_0={rewrite}", file=env)
+                  print("GIT_CONFIG_VALUE_0=https://github.com/", file=env)
+                  if export_fetch_url:
+                      print(f"GH_FETCH_PROXY_URL={proxy_url}", file=env)
+
+
+          if __name__ == "__main__":
+              main(sys.argv[1:] == ["--export-fetch-url"])
+          PY
+      - name: Checkout PR branch
+        id: checkout
+        continue-on-error: ${{ vars.GH_PROXY_URL != '' }}
+        timeout-minutes: ${{ vars.GH_PROXY_URL != '' && 60 || 360 }}
+        uses: actions/checkout@v4
+        env: &checkout_http_env
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
+        with: &checkout_inputs
+          ref: ${{ steps.pr.outputs.head_sha }}
+          repository: ${{ steps.pr.outputs.head_repo_full_name }}
+          token: ${{ secrets.YDBOT_TOKEN }}
+          fetch-depth: 0
+          filter: blob:none
+          # SECURITY: This opts into fork checkout under pull_request_target.
+          # Keep subsequent operations limited to git; never execute PR files.
+          allow-unsafe-pr-checkout: true
+      - name: Switch checkout route
+        id: switch_checkout_route
+        if: ${{ !cancelled() && steps.checkout.outcome == 'failure' && vars.GH_PROXY_URL != '' }}
+        env:
+          GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
+        shell: bash
+        run: |
+          cd "${RUNNER_TEMP}"
+          workspace="${GITHUB_WORKSPACE}"
+          # Timed-out actions/checkout can leave git alive after the Node step dies.
+          for name in git git-remote-http git-remote-https git-index-pack; do
+            for pid in $(pgrep -x "$name" || true); do
+              cwd=$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)
+              case "$cwd" in
+                "$workspace"|"$workspace"/*) kill -9 "$pid" 2>/dev/null || true ;;
+              esac
+            done
+          done
+          for _ in $(seq 1 50); do
+            left=
+            for name in git git-remote-http git-remote-https git-index-pack; do
+              for pid in $(pgrep -x "$name" || true); do
+                cwd=$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)
+                case "$cwd" in
+                  "$workspace"|"$workspace"/*) left=1; kill -9 "$pid" 2>/dev/null || true ;;
+                esac
+              done
+            done
+            [ -z "$left" ] && break
+            sleep 0.1
+          done
+          find "$workspace" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          if [[ "${GH_PROXY_USED:-}" == true ]]; then
+            echo "Retrying checkout directly from GitHub"
+            printf 'GIT_CONFIG_COUNT=0\nGH_PROXY_USED=false\nGH_FETCH_PROXY_URL=\n' >> "$GITHUB_ENV"
+          else
+            echo "Retrying checkout through the GitHub proxy"
+            {
+              echo "GIT_CONFIG_COUNT=1"
+              echo "GH_PROXY_USED=true"
+              printf 'GIT_CONFIG_KEY_0=url.%s/https://github.com/.insteadOf\n' "${GH_PROXY_URL%/}"
+              echo "GIT_CONFIG_VALUE_0=https://github.com/"
+              printf 'GH_FETCH_PROXY_URL=%s\n' "${GH_PROXY_URL%/}"
+            } >> "$GITHUB_ENV"
+          fi
+      - name: Retry checkout
+        if: steps.switch_checkout_route.outcome == 'success'
+        timeout-minutes: ${{ vars.GH_PROXY_URL != '' && 60 || 360 }}
+        uses: actions/checkout@v4
+        env: *checkout_http_env
+        with: *checkout_inputs
+
+      - name: Drop GitHub proxy
+        if: vars.GH_PROXY_URL != ''
+        shell: bash
+        run: |
+          {
+            echo "GIT_CONFIG_COUNT=0"
+            echo "GIT_CONFIG_KEY_0="
+            echo "GIT_CONFIG_VALUE_0="
+          } >> "$GITHUB_ENV"
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch base branch
+        env:
+          BASE_REF: ${{ steps.pr.outputs.base_ref }}
+          BASE_REPO: ${{ steps.pr.outputs.base_repo_clone_url }}
+          GH_TOKEN: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          git remote set-url upstream "$BASE_REPO" 2>/dev/null || git remote add upstream "$BASE_REPO"
+
+          base_repo_path="${BASE_REPO#https://github.com/}"
+          base_repo_path="${base_repo_path%.git}"
+          expected=$(
+            curl --retry 5 --retry-all-errors --retry-delay 2 --fail --silent \
+              -H "Authorization: token $GH_TOKEN" \
+              "https://api.github.com/repos/${base_repo_path}/git/ref/heads/${BASE_REF}" \
+              | jq -r '.object.sha'
+          )
+          if [ -z "$expected" ] || [ "$expected" = null ]; then
+            echo "Failed to resolve base branch tip from GitHub API" >&2
+            exit 1
+          fi
+
+          fetch_ref="refs/heads/${BASE_REF}:refs/remotes/upstream/${BASE_REF}"
+          git_proxy=()
+          proxy_url="${GH_FETCH_PROXY_URL:-}"
+          proxy_url="${proxy_url%/}"
+          if [ -n "$proxy_url" ]; then
+            git_proxy=(-c "url.${proxy_url}/https://github.com/.insteadOf=https://github.com/")
+          fi
+
+          git "${git_proxy[@]}" fetch upstream "$fetch_ref"
+          actual=$(git rev-parse "upstream/${BASE_REF}")
+          if [ "$actual" != "$expected" ] && [ -n "$proxy_url" ]; then
+            echo "upstream/${BASE_REF} is ${actual}, GitHub has ${expected}; refetching without proxy" >&2
+            git fetch upstream "$fetch_ref"
+            actual=$(git rev-parse "upstream/${BASE_REF}")
+          fi
+          if [ "$actual" != "$expected" ]; then
+            echo "upstream/${BASE_REF} is ${actual}, GitHub has ${expected}" >&2
+            exit 1
+          fi
+
+      - name: Attempt rebase
+        id: rebase
+        continue-on-error: true
+        env:
+          BASE_REF: ${{ steps.pr.outputs.base_ref }}
+        run: |
+          if git rebase "upstream/$BASE_REF"; then
+            echo "rebase_status=success" >> $GITHUB_OUTPUT
+          else
+            echo "rebase_status=failed" >> $GITHUB_OUTPUT
+            git rebase --abort
+          fi
+
+      - name: Handle unexpected rebase failure
+        if: steps.rebase.outputs.rebase_status == ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issueNumber = Number.parseInt('${{ steps.pr.outputs.number }}', 10);
+            const footer = `\n\n---\n[Workflow run](${process.env.WF_RUN_URL})`;
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              body: '❌ **Rebase failed unexpectedly.**\n\nPlease check the workflow logs or try re-applying the `rebase-user-branch` label.' + footer
+            });
+
+      - name: Fail on unexpected error
+        if: steps.rebase.outputs.rebase_status == ''
+        run: exit 1
+
+      - name: Push rebased branch
+        id: push
+        if: steps.rebase.outputs.rebase_status == 'success'
+        continue-on-error: true
+        env:
+          HEAD_REF: ${{ steps.pr.outputs.head_ref }}
+        run: |
+          git push --force-with-lease origin HEAD:"$HEAD_REF"
+
+      - name: Add push failure comment
+        if: steps.rebase.outputs.rebase_status == 'success' && steps.push.outcome == 'failure'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issueNumber = Number.parseInt('${{ steps.pr.outputs.number }}', 10);
+            const isFork = '${{ steps.pr.outputs.head_repo_fork }}' === 'true';
+            const footer = `\n\n---\n[Workflow run](${process.env.WF_RUN_URL})`;
+            const forkHint = isFork
+              ? '\n\nIf this is a fork PR, verify that **Allow edits from maintainers** is still enabled.'
+              : '';
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              body: '⚠️ **Rebase succeeded but push failed.**\n\nThe remote branch may have been updated.' + forkHint + '\n\nPlease re-apply the `rebase-user-branch` label to retry.' + footer
+            });
+
+      - name: Add success comment
+        if: steps.push.outcome == 'success'
+        uses: actions/github-script@v7
+        env:
+          BASE_REF: ${{ steps.pr.outputs.base_ref }}
+        with:
+          script: |
+            const baseRef = process.env.BASE_REF;
+            const issueNumber = Number.parseInt('${{ steps.pr.outputs.number }}', 10);
+            const footer = `\n\n---\n[Workflow run](${process.env.WF_RUN_URL})`;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              body: `✅ **Rebase complete!**\n\nPR has been automatically rebased onto \`${baseRef}\`.` + footer
+            });
+
+      - name: Add failure comment for conflicts
+        if: steps.rebase.outputs.rebase_status == 'failed'
+        uses: actions/github-script@v7
+        env:
+          BASE_REF: ${{ steps.pr.outputs.base_ref }}
+        with:
+          script: |
+            const baseRef = process.env.BASE_REF;
+            const issueNumber = Number.parseInt('${{ steps.pr.outputs.number }}', 10);
+            const isFork = '${{ steps.pr.outputs.head_repo_fork }}' === 'true';
+            const upstreamUrl = 'https://github.com/' + context.repo.owner + '/' + context.repo.repo + '.git';
+            const instructions = isFork
+              ? 'git remote set-url upstream ' + upstreamUrl + ' 2>/dev/null || git remote add upstream ' + upstreamUrl + '\n' +
+                'git fetch upstream\n' +
+                'git rebase upstream/' + baseRef
+              : 'git fetch origin\n' +
+                'git rebase origin/' + baseRef;
+            const footer = `\n\n---\n[Workflow run](${process.env.WF_RUN_URL})`;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              body: '❌ **Rebase failed due to conflicts.**\n\nPlease resolve them manually:\n```\n' + instructions + '\n```\nAfter resolving conflicts and pushing your branch, PR checks will restart automatically.' + footer
+            });
+
+      - name: Fail the job if conflicts
+        if: steps.rebase.outputs.rebase_status == 'failed'
+        run: exit 1
+
+      - name: Fail if push failed
+        if: steps.rebase.outputs.rebase_status == 'success' && steps.push.outcome == 'failure'
+        run: exit 1
+
+      - name: Remove trigger label
+        if: always() && steps.pr.outputs.number != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issueNumber = Number.parseInt('${{ steps.pr.outputs.number }}', 10);
+            try {
+              await github.rest.issues.removeLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issueNumber,
+                name: 'rebase-user-branch'
+              });
+            } catch (error) {
+              if (!error.status || error.status != 404) {
+                throw error;
+              }
+            }
+
+      - name: Mark rebase as failed
+        if: always() && steps.pr.outputs.number != '' && steps.push.outcome != 'success'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issueNumber = Number.parseInt('${{ steps.pr.outputs.number }}', 10);
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              labels: ['rebase-user-branch-failed']
+            });

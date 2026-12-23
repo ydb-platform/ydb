@@ -12,8 +12,10 @@
 
 #include "cbo_interesting_orderings.h"
 
-// TExprContext lives in yql/essentials/core — forward-declare it.
-namespace NYql { struct TExprContext; }
+namespace NYql {
+struct TExprContext;
+class TTypeAnnotationNode;
+}
 
 namespace NKikimr::NKqp {
 
@@ -340,6 +342,8 @@ struct TBaseProviderContext: public IProviderContext {
  */
 struct TRelOptimizerNode: public IBaseOptimizerNode {
     TString Label;
+    // Model-only relations have no input expression. A supplied null annotation means its type is unknown.
+    std::optional<const NYql::TTypeAnnotationNode*> InputType;
 
     TRelOptimizerNode(TString label, TOptimizerStatistics stats)
         : IBaseOptimizerNode(RelNodeType, std::move(stats))
@@ -364,6 +368,8 @@ struct TJoinOptimizerNode: public IBaseOptimizerNode {
     std::shared_ptr<IBaseOptimizerNode> RightArg;
     TVector<TJoinColumn> LeftJoinKeys;
     TVector<TJoinColumn> RightJoinKeys;
+    // Predicates evaluated on the join's output, after any null extension.
+    TVector<std::pair<TJoinColumn, TJoinColumn>> PostJoinConditions;
     EJoinKind JoinType;
     EJoinAlgoType JoinAlgo;
     /////////////////// 'ANY' flag means leaving only one row from the join side.
@@ -371,6 +377,11 @@ struct TJoinOptimizerNode: public IBaseOptimizerNode {
     bool RightAny;
     ///////////////////
     bool IsReorderable;
+
+    // Columns the CBO wants each input *re-shuffled by* before this join. Empty means
+    // "don't shuffle" (either SE eliminated it, or shuffle is not needed, e.g. MapJoin).
+    TVector<TJoinColumn> ShuffleLeftSideBy;
+    TVector<TJoinColumn> ShuffleRightSideBy;
 
     TJoinOptimizerNode(const std::shared_ptr<IBaseOptimizerNode>& left,
                        const std::shared_ptr<IBaseOptimizerNode>& right,
@@ -386,6 +397,13 @@ struct TJoinOptimizerNode: public IBaseOptimizerNode {
     void Print(std::stringstream& stream, int ntabs = 0) override;
 };
 
+struct TCBOOptimizerStats {
+    // TreesTotal counts CBO candidates that reached the CBO-enabled path.
+    // TreesOptimized counts candidates for which join enumeration completed.
+    ui64 TreesTotal = 0;
+    ui64 TreesOptimized = 0;
+};
+
 class IOptimizerNew {
 public:
     using TPtr = std::shared_ptr<IOptimizerNew>;
@@ -395,10 +413,15 @@ public:
         : Pctx(ctx)
     {
     }
+
+    virtual ui64 CountCC([[maybe_unused]] const std::shared_ptr<TJoinOptimizerNode>& joinTree, [[maybe_unused]] const TOptimizerHints& hints = {}) {  return 0; }
+
     virtual ~IOptimizerNew() = default;
+
     virtual std::shared_ptr<TJoinOptimizerNode> JoinSearch(
         const std::shared_ptr<TJoinOptimizerNode>& joinTree,
-        const TOptimizerHints& hints = {}) = 0;
+        const TOptimizerHints& hints = {},
+        TCBOOptimizerStats* stats = nullptr) = 0;
 };
 
 struct TCBOSettings {

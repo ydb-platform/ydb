@@ -25,7 +25,10 @@
 #include <util/string/join.h>
 #include <util/string/strip.h>
 
-#define TIMESTAMP_FORMAT_OPTION_DESCRIPTION "Timestamp may be specified in unix time format (seconds from 1970.01.01) or in ISO-8601 format (like 2020-07-10T15:00:00Z)"
+#include <google/protobuf/util/time_util.h>
+
+#define TIMESTAMP_FORMAT_OPTION_DESCRIPTION "Timestamp may be specified in unix time format (seconds from 1970.01.01) " \
+    "or in ISO-8601 format with separators (like 2020-07-10T15:00:00Z). Digits-only values are treated as Unix seconds."
 
 namespace NYdb::NConsoleClient {
     namespace {
@@ -34,6 +37,7 @@ namespace NYdb::NConsoleClient {
             {NYdb::NTopic::ECodec::GZIP, "GZIP codec. Data is compressed with GZIP compression algorithm."},
             {NYdb::NTopic::ECodec::LZOP, "LZOP codec. Data is compressed with LZOP compression algorithm."},
             {NYdb::NTopic::ECodec::ZSTD, "ZSTD codec. Data is compressed with ZSTD compression algorithm."},
+            {NYdb::NTopic::ECodec::KAFKA_BATCH, "Kafka batch codec. Messages are packed into Kafka record batches."},
         };
 
         THashMap<TString, NYdb::NTopic::ECodec> ExistingCodecs = {
@@ -41,6 +45,7 @@ namespace NYdb::NConsoleClient {
             std::pair<TString, NYdb::NTopic::ECodec>("gzip", NYdb::NTopic::ECodec::GZIP),
             std::pair<TString, NYdb::NTopic::ECodec>("lzop", NYdb::NTopic::ECodec::LZOP),
             std::pair<TString, NYdb::NTopic::ECodec>("zstd", NYdb::NTopic::ECodec::ZSTD),
+            std::pair<TString, NYdb::NTopic::ECodec>("kafka-batch", NYdb::NTopic::ECodec::KAFKA_BATCH),
         };
 
         TVector<ui32> ExistingMetricsLevels = {2, 3};
@@ -127,12 +132,30 @@ namespace NYdb::NConsoleClient {
         return [destination](const TString& opt) {
             ui64 seconds = 0;
             if (TryFromString(opt, seconds)) { // unix time
+                // Compact ISO-8601 basic dates (YYYYMMDD) are also all-digit and would be
+                // silently treated as Unix seconds (e.g. 20261217 -> 1970-08-23).
+                TInstant asIso;
+                if (opt.size() == 8 && TInstant::TryParseIso8601(opt, asIso)) {
+                    throw std::runtime_error(TStringBuilder()
+                        << "ambiguous timestamp \"" << opt
+                        << "\": an 8-digit value can be either Unix seconds or an ISO-8601 basic date. "
+                        << "Use a dashed ISO-8601 date (e.g. 2026-12-17) or a non-ambiguous Unix seconds value");
+                }
+                if (seconds > static_cast<ui64>(::google::protobuf::util::TimeUtil::kTimestampMaxSeconds)) {
+                    throw std::runtime_error(TStringBuilder()
+                        << "timestamp \"" << opt << "\" is out of range. "
+                        << "Use Unix seconds (not milliseconds) or ISO-8601");
+                }
                 destination->ConstructInPlace(TInstant::Seconds(seconds));
                 return;
             }
 
             TInstant time;
             if (TInstant::TryParseIso8601(opt, time)) {
+                if (time.Seconds() > static_cast<ui64>(::google::protobuf::util::TimeUtil::kTimestampMaxSeconds)) {
+                    throw std::runtime_error(TStringBuilder()
+                        << "timestamp \"" << opt << "\" is out of range");
+                }
                 destination->ConstructInPlace(time);
                 return;
             }
@@ -406,6 +429,12 @@ namespace NYdb::NConsoleClient {
             .DefaultValue(1024)
             .Optional()
             .StoreResult(&PartitionWriteSpeedKbps_);
+        config.Opts->AddLongOption("partition-write-speed-mps", "Partition write speed in messages per second")
+            .Optional()
+            .StoreResult(&PartitionWriteSpeedMessagesPerSecond_);
+        config.Opts->AddLongOption("partition-write-burst-messages", "Partition write burst in messages")
+            .Optional()
+            .StoreResult(&PartitionWriteBurstMessages_);
         config.Opts->AddLongOption("retention-storage-mb", "Storage retention in megabytes")
             .DefaultValue(0)
             .Optional()
@@ -426,6 +455,9 @@ namespace NYdb::NConsoleClient {
             .Optional()
             .Hidden()
             .StoreMappedResult(&PartitionsPerTablet_, ParsePartitionPerTabletValue);
+        config.Opts->AddLongOption("content-based-deduplication", "Content based deduplication for topic")
+            .Optional()
+            .StoreTrue(&ContentBasedDeduplication_);
 
         config.Opts->MutuallyExclusive("retention-period-hours", "retention-period");
     }
@@ -439,7 +471,7 @@ namespace NYdb::NConsoleClient {
     }
 
     int TCommandTopicCreate::Run(TConfig& config) {
-        TDriver driver = CreateDriver(config);
+        auto driver = CreateDriver(config);
         NYdb::NTopic::TTopicClient topicClient(driver);
 
         auto settings = NYdb::NTopic::TCreateTopicSettings();
@@ -457,6 +489,12 @@ namespace NYdb::NConsoleClient {
         settings.PartitioningSettings(MinActivePartitions_, finalMaxActivePartitions, autoscaleSettings);
         settings.PartitionWriteBurstBytes(PartitionWriteSpeedKbps_ * 1_KB);
         settings.PartitionWriteSpeedBytesPerSecond(PartitionWriteSpeedKbps_ * 1_KB);
+        if (PartitionWriteSpeedMessagesPerSecond_.Defined()) {
+            settings.PartitionWriteSpeedMessagesPerSecond(*PartitionWriteSpeedMessagesPerSecond_);
+        }
+        if (PartitionWriteBurstMessages_.Defined()) {
+            settings.PartitionWriteBurstMessages(*PartitionWriteBurstMessages_);
+        }
 
         auto codecs = GetCodecs();
         if (!codecs.empty()) {
@@ -476,6 +514,10 @@ namespace NYdb::NConsoleClient {
 
         if (auto level = GetMetricsLevel(); level.Defined()) {
             settings.MetricsLevel(*level);
+        }
+
+        if (ContentBasedDeduplication_) {
+            settings.ContentBasedDeduplication(ContentBasedDeduplication_);
         }
 
         auto status = topicClient.CreateTopic(TopicName, settings).GetValueSync();
@@ -503,13 +545,18 @@ namespace NYdb::NConsoleClient {
         config.Opts->AddLongOption("partition-write-speed-kbps", "Partition write speed in kilobytes per second")
             .Optional()
             .StoreResult(&PartitionWriteSpeedKbps_);
+        config.Opts->AddLongOption("partition-write-speed-mps", "Partition write speed in messages per second")
+            .Optional()
+            .StoreResult(&PartitionWriteSpeedMessagesPerSecond_);
+        config.Opts->AddLongOption("partition-write-burst-messages", "Partition write burst in messages")
+            .Optional()
+            .StoreResult(&PartitionWriteBurstMessages_);
         config.Opts->AddLongOption("retention-storage-mb", "Storage retention in megabytes")
             .Optional()
             .StoreResult(&RetentionStorageMb_);
-        config.Opts->AddLongOption("content-based-deduplication", "Content based deduplication for topic")
+        config.Opts->AddLongOption("content-based-deduplication", "Content based deduplication for topic (true/false)")
             .Optional()
-            .Hidden()
-            .StoreTrue(&ContentBasedDeduplication_);
+            .StoreResult(&ContentBasedDeduplication_);
         config.Opts->SetFreeArgsNum(1);
         SetFreeArgTitle(0, "<topic-path>", "Topic path");
         SetSchemePathCompletionForTopics(config.Opts->GetOpts().GetFreeArgSpec(0));
@@ -575,13 +622,23 @@ namespace NYdb::NConsoleClient {
             settings.SetRetentionPeriod(*RetentionPeriod_);
         }
 
-        if (ContentBasedDeduplication_ && describeResult.GetTopicDescription().GetContentBasedDeduplication() != ContentBasedDeduplication_) {
-            settings.SetContentBasedDeduplication(ContentBasedDeduplication_);
+        if (ContentBasedDeduplication_.Defined() && describeResult.GetTopicDescription().GetContentBasedDeduplication() != *ContentBasedDeduplication_) {
+            settings.SetContentBasedDeduplication(*ContentBasedDeduplication_);
         }
 
         if (PartitionWriteSpeedKbps_.Defined() && describeResult.GetTopicDescription().GetPartitionWriteSpeedBytesPerSecond() / 1_KB != *PartitionWriteSpeedKbps_) {
             settings.SetPartitionWriteSpeedBytesPerSecond(*PartitionWriteSpeedKbps_ * 1_KB);
             settings.SetPartitionWriteBurstBytes(*PartitionWriteSpeedKbps_ * 1_KB);
+        }
+
+        const auto& topicDescription = describeResult.GetTopicDescription();
+        if (PartitionWriteSpeedMessagesPerSecond_.Defined()
+            && topicDescription.GetPartitionWriteSpeedMessagesPerSecond() != *PartitionWriteSpeedMessagesPerSecond_) {
+            settings.SetPartitionWriteSpeedMessagesPerSecond(*PartitionWriteSpeedMessagesPerSecond_);
+        }
+        if (PartitionWriteBurstMessages_.Defined()
+            && topicDescription.GetPartitionWriteBurstMessages() != *PartitionWriteBurstMessages_) {
+            settings.SetPartitionWriteBurstMessages(*PartitionWriteBurstMessages_);
         }
 
         if (GetMeteringMode() != NTopic::EMeteringMode::Unspecified && GetMeteringMode() != describeResult.GetTopicDescription().GetMeteringMode()) {
@@ -600,7 +657,7 @@ namespace NYdb::NConsoleClient {
     }
 
     int TCommandTopicAlter::Run(TConfig& config) {
-        TDriver driver = CreateDriver(config);
+        auto driver = CreateDriver(config);
         NYdb::NTopic::TTopicClient topicClient(driver);
 
         auto topicDescription = topicClient.DescribeTopic(TopicName, {}).GetValueSync();
@@ -632,7 +689,7 @@ namespace NYdb::NConsoleClient {
     }
 
     int TCommandTopicDrop::Run(TConfig& config) {
-        TDriver driver = CreateDriver(config);
+        auto driver = CreateDriver(config);
         NTopic::TTopicClient topicClient(driver);
 
         auto topicDescription = topicClient.DescribeTopic(TopicName, {}).GetValueSync();
@@ -655,6 +712,7 @@ namespace NYdb::NConsoleClient {
     TCommandTopicConsumerOffset::TCommandTopicConsumerOffset()
         : TClientCommandTree("offset", {}, "Consumer offset operations") {
         AddCommand(std::make_unique<TCommandTopicConsumerCommitOffset>());
+        AddCommand(std::make_unique<TCommandTopicConsumerResetOffset>());
     }
 
 
@@ -739,7 +797,7 @@ namespace NYdb::NConsoleClient {
     }
 
     int TCommandTopicConsumerAdd::Run(TConfig& config) {
-        TDriver driver = CreateDriver(config);
+        auto driver = CreateDriver(config);
         NTopic::TTopicClient topicClient(driver);
 
         auto topicDescription = topicClient.DescribeTopic(TopicName, {}).GetValueSync();
@@ -829,7 +887,7 @@ namespace NYdb::NConsoleClient {
     }
 
     int TCommandTopicConsumerDrop::Run(TConfig& config) {
-        TDriver driver = CreateDriver(config);
+        auto driver = CreateDriver(config);
         NYdb::NTopic::TTopicClient topicClient(driver);
 
         auto topicDescription = topicClient.DescribeTopic(TopicName, {}).GetValueSync();
@@ -874,7 +932,7 @@ namespace NYdb::NConsoleClient {
     }
 
     int TCommandTopicConsumerDescribe::Run(TConfig& config) {
-        TDriver driver = CreateDriver(config);
+        auto driver = CreateDriver(config);
         NYdb::NTopic::TTopicClient topicClient(driver);
 
         auto consumerDescription = topicClient.DescribeConsumer(TopicName, ConsumerName_, NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(ShowPartitionStats_)).GetValueSync();
@@ -916,7 +974,7 @@ namespace NYdb::NConsoleClient {
     }
 
     int TCommandTopicConsumerCommitOffset::Run(TConfig& config) {
-        TDriver driver = CreateDriver(config);
+        auto driver = CreateDriver(config);
         NYdb::NTopic::TTopicClient topicClient(driver);
 
         auto topicDescription = topicClient.DescribeTopic(TopicName, {}).GetValueSync();
@@ -931,6 +989,68 @@ namespace NYdb::NConsoleClient {
 
         TStatus status = topicClient.CommitOffset(TopicName, PartitionId_, ConsumerName_, Offset_).GetValueSync();
         NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
+        return EXIT_SUCCESS;
+    }
+
+    TCommandTopicConsumerResetOffset::TCommandTopicConsumerResetOffset()
+        : TYdbCommand("reset", {}, "Reset consumer offsets on all topic partitions. "
+            "This closes active read sessions for the consumer. "
+            "If the operation fails, some offsets may already have changed.") {
+    }
+
+    void TCommandTopicConsumerResetOffset::Config(TConfig& config) {
+        TYdbCommand::Config(config);
+        config.Opts->AddLongOption('c', "consumer", "Consumer whose offsets will be reset")
+            .Required()
+            .StoreResult(&ConsumerName_);
+
+        config.Opts->AddLongOption("position",
+                "Target position: earliest, latest, or a write-time cutoff. "
+                "By default the server rounds the cutoff down to whole seconds. "
+                TIMESTAMP_FORMAT_OPTION_DESCRIPTION)
+            .Required()
+            .RequiredArgument("POSITION")
+            .Completer(NLastGetopt::NComp::Choice({
+                {"earliest", "First retained message"},
+                {"latest", "End of the partition"},
+            }))
+            .Handler([this](const TString& opt) {
+                Position_ = opt;
+                if (opt == "earliest" || opt == "latest") {
+                    return;
+                }
+                TimestampOptionHandler(&FromWrittenAt_)(opt);
+            });
+
+        config.Opts->SetFreeArgsNum(1);
+        SetFreeArgTitle(0, "<topic-path>", "Topic path");
+        SetSchemePathCompletionForTopics(config.Opts->GetOpts().GetFreeArgSpec(0));
+    }
+
+    void TCommandTopicConsumerResetOffset::Parse(TConfig& config) {
+        TYdbCommand::Parse(config);
+        ParseTopicName(config, 0);
+    }
+
+    int TCommandTopicConsumerResetOffset::Run(TConfig& config) {
+        auto driver = CreateDriver(config);
+        NYdb::NTopic::TTopicClient topicClient(driver);
+
+        NYdb::NTopic::TResetOffsetSettings settings;
+        if (Position_ == "earliest") {
+            settings.Earliest();
+        } else if (Position_ == "latest") {
+            settings.Latest();
+        } else if (FromWrittenAt_) {
+            settings.FromWrittenAt(*FromWrittenAt_);
+        } else {
+            throw TMisuseException() << "Invalid --position value '" << Position_
+                << "'. It must be earliest, latest, or a timestamp.";
+        }
+
+        TStatus status = topicClient.ResetOffset(TopicName, ConsumerName_, settings).GetValueSync();
+        NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
+        Cout << "OK" << Endl;
         return EXIT_SUCCESS;
     }
 
@@ -1009,9 +1129,12 @@ namespace NYdb::NConsoleClient {
                            });
 
         // TODO(shmel1k@): improve help.
-        config.Opts->AddLongOption('c', "consumer", "Consumer name. If not set, then you need to specify partitions through --partitions to read without consumer")
+        config.Opts->AddLongOption('c', "consumer", "Consumer name. If omitted, use --partitions to target specific partitions, or --no-consumer to read all partitions without a consumer.")
             .Optional()
             .StoreResult(&Consumer_);
+        config.Opts->AddLongOption("no-consumer", "Allows to read all partitions without setting specific partition ids and without consumer.")
+            .Optional()
+            .StoreTrue(&ReadWithoutConsumer_);
 
         config.Opts->AddLongOption('f', "file", "File to write data to. In not specified, data is written to the standard output.")
             .Optional()
@@ -1020,7 +1143,7 @@ namespace NYdb::NConsoleClient {
             .Optional()
             .DefaultValue(DefaultIdleTimeout)
             .StoreResult(&IdleTimeout_);
-        config.Opts->AddLongOption("commit", "Commit messages after successful read")
+        config.Opts->AddLongOption("commit", "Commit messages after successful read.")
             .Optional()
             .DefaultValue(false)
             .StoreResult(&Commit_);
@@ -1037,11 +1160,11 @@ namespace NYdb::NConsoleClient {
             .RequiredArgument("TIMESTAMP")
             .Optional()
             .Handler(TimestampOptionHandler(&Timestamp_));
-        config.Opts->AddLongOption("partition-ids", "Comma separated list of partition ids to read from. If not specified, messages are read from all partitions. E.g. \"--partition-ids 0,1,10\"")
+        config.Opts->AddLongOption("partition-ids", "Comma separated list of partition ids to read from. If not specified, messages are read from all partitions. E.g. \"--partition-ids 0,1,10\".")
             .Optional()
             .Hidden()
             .GetOpt().SplitHandler(&PartitionIds_, ',');
-        config.Opts->AddLongOption("partitions", "Comma separated list of partition ids to read from. If not specified, messages are read from all partitions. E.g. \"--partitions 0,1,10\"")
+        config.Opts->AddLongOption("partitions", "Comma separated list of partition ids to read from. If not specified, messages are read from all partitions. E.g. \"--partitions 0,1,10\".")
             .Optional()
             .GetOpt().SplitHandler(&PartitionIds_, ',');
         config.Opts->AddLongOption("start-offset", "Offset to start reading from. If not specified, messages are read from the last commit point for the chosen consumer.\nExactly one partition id should be specified with the '--partitions' option.")
@@ -1138,9 +1261,12 @@ namespace NYdb::NConsoleClient {
             throw TMisuseException() << "--limit 0 is not allowed for " << MessagingFormat << " format. Please provide a non-negative --limit.";
         }
 
-        // validate partitions ids are specified, if no consumer is provided. no-consumer mode will be used.
-        if (!Consumer_ && !PartitionIds_) {
-            throw TMisuseException() << "Please specify either --consumer or --partitions to read without consumer";
+        // validate partitions ids are specified, if no consumer is provided or user explicitly set no-consumer. no-consumer mode will be used.
+        if (Consumer_ && ReadWithoutConsumer_) {
+            throw TMisuseException() << "It is not allowed to specify both --consumer and --no-consumer at the same time";
+        }
+        if (!Consumer_ && !PartitionIds_ && !ReadWithoutConsumer_) {
+            throw TMisuseException() << "Please specify either --consumer or --partitions or explicitly set --no-consumer to read without consumer";
         }
 
         if (Offset_ && !(PartitionIds_.size() == 1)) {
@@ -1168,9 +1294,9 @@ namespace NYdb::NConsoleClient {
     int TCommandTopicRead::Run(TConfig& config) {
         ValidateConfig();
 
-        auto driver =
-            std::make_unique<TDriver>(CreateDriver(config, std::unique_ptr<TLogBackend>(CreateLogBackend("cerr", VerbosityLevelToELogPriority(config.VerbosityLevel)).Release())));
-        NTopic::TTopicClient topicClient(*driver);
+        auto driver = CreateDriver(config, std::unique_ptr<TLogBackend>(
+            CreateLogBackend("cerr", VerbosityLevelToELogPriority(config.VerbosityLevel)).Release()));
+        NTopic::TTopicClient topicClient(driver);
 
         auto readSession = topicClient.CreateReadSession(PrepareReadSessionSettings());
 
@@ -1192,8 +1318,6 @@ namespace NYdb::NConsoleClient {
                 return status;
             }
         }
-
-        driver->Stop(true);
 
         return EXIT_SUCCESS;
     }
@@ -1315,12 +1439,12 @@ namespace NYdb::NConsoleClient {
     int TCommandTopicWrite::Run(TConfig& config) {
         SetInterruptHandlers();
 
-        auto driver =
-            std::make_unique<TDriver>(CreateDriver(config, std::unique_ptr<TLogBackend>(CreateLogBackend("cerr", VerbosityLevelToELogPriority(config.VerbosityLevel)).Release())));
-        NTopic::TTopicClient topicClient(*driver);
+        auto driver = CreateDriver(config, std::unique_ptr<TLogBackend>(
+            CreateLogBackend("cerr", VerbosityLevelToELogPriority(config.VerbosityLevel)).Release()));
+        NTopic::TTopicClient topicClient(driver);
 
         {
-            auto writeSession = NTopic::TTopicClient(*driver).CreateWriteSession(std::move(PrepareWriteSessionSettings()));
+            auto writeSession = NTopic::TTopicClient(driver).CreateWriteSession(std::move(PrepareWriteSessionSettings()));
             auto writer =
                 TTopicWriter(writeSession, std::move(TTopicWriterParams(MessagingFormat, Delimiter_, MessageSizeLimit_, BatchDuration_,
                                                                         BatchSize_, BatchMessagesCount_, GetTransform(),
@@ -1347,7 +1471,6 @@ namespace NYdb::NConsoleClient {
             }
         }
 
-        driver->Stop(true);
         return EXIT_SUCCESS;
     }
 

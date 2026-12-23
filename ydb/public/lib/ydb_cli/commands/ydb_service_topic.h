@@ -86,9 +86,12 @@ namespace NYdb::NConsoleClient {
     private:
         TDuration RetentionPeriod_ = TDuration::Hours(24);
         ui64 RetentionStorageMb_;
+        bool ContentBasedDeduplication_ = false;
         ui32 MinActivePartitions_;
         TMaybe<ui32> MaxActivePartitions_;
         ui32 PartitionWriteSpeedKbps_;
+        TMaybe<ui64> PartitionWriteSpeedMessagesPerSecond_;
+        TMaybe<ui64> PartitionWriteBurstMessages_;
         TMaybe<ui32> PartitionsPerTablet_;
         TMaybe<NTopic::EMetricsLevel> MetricsLevel_;
     };
@@ -111,12 +114,14 @@ namespace NYdb::NConsoleClient {
         TMaybe<ui32> MinActivePartitions_;
         TMaybe<ui32> MaxActivePartitions_;
         TMaybe<ui32> PartitionWriteSpeedKbps_;
+        TMaybe<ui64> PartitionWriteSpeedMessagesPerSecond_;
+        TMaybe<ui64> PartitionWriteBurstMessages_;
         TMaybe<bool> KeepMessagesOrder_;
         TMaybe<TDuration> DefaultProcessingTimeout_;
         TMaybe<ui32> DlqMaxProcessingAttempts_;
         TMaybe<bool> DlqEnabled_;
         TMaybe<TString> DlqQueueName_;
-        bool ContentBasedDeduplication_ = false;
+        TMaybe<bool> ContentBasedDeduplication_;
 
         NYdb::NTopic::TAlterTopicSettings PrepareAlterSettings(NYdb::NTopic::TDescribeTopicResult& describeResult);
     };
@@ -201,6 +206,18 @@ namespace NYdb::NConsoleClient {
         ui64 Offset_;
     };
 
+    class TCommandTopicConsumerResetOffset: public TYdbCommand, public TCommandWithTopicName {
+    public:
+        TCommandTopicConsumerResetOffset();
+        void Config(TConfig& config) override;
+        void Parse(TConfig& config) override;
+        int Run(TConfig& config) override;
+
+    private:
+        TString ConsumerName_;
+        TString Position_;
+        TMaybe<TInstant> FromWrittenAt_;
+    };
 
     class TCommandWithTransformBody {
     protected:
@@ -226,6 +243,7 @@ namespace NYdb::NConsoleClient {
 
     private:
         TString Consumer_ = "";
+        bool ReadWithoutConsumer_ = false;
         TVector<ui64> PartitionIds_;
         TMaybe<uint64_t> Offset_;
         TMaybe<uint32_t> Partition_;

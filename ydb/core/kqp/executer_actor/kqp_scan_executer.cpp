@@ -9,7 +9,7 @@
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/compute_actor/kqp_compute_actor.h>
 #include <ydb/core/kqp/common/kqp.h>
-#include <ydb/core/kqp/query_data/kqp_predictor.h>
+#include <ydb/core/kqp/predictor/kqp_predictor.h>
 #include <ydb/core/kqp/node_service/kqp_node_service.h>
 #include <ydb/core/kqp/opt/kqp_query_plan.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
@@ -23,6 +23,8 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/core/log.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_EXECUTER
 
 namespace NKikimr {
 namespace NKqp {
@@ -47,14 +49,15 @@ public:
         const TExecuterConfig& executerConfig,
         NYql::NDq::IDqAsyncIoFactory::TPtr asyncIoFactory,
         const TIntrusivePtr<TUserRequestContext>& userRequestContext,
-        ui32 statementResultIndex, const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup, const TGUCSettings::TPtr& GUCSettings,
+        const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup, const TGUCSettings::TPtr& GUCSettings,
         const std::optional<TLlvmSettings>& llvmSettings,
         std::shared_ptr<NYql::NDq::IDqChannelService> channelService,
-        const IKqpTransactionManagerPtr& txManager)
+        const IKqpTransactionManagerPtr& txManager,
+        bool useKqpTasksGraphV2)
         : TBase(std::move(request), std::move(asyncIoFactory), federatedQuerySetup, GUCSettings, {}, database,
             userToken, std::move(formatsSettings), counters, executerConfig,
-            userRequestContext, statementResultIndex, TWilsonKqp::ScanExecuter, "ScanExecuter",
-            {}, txManager, Nothing(), channelService)
+            userRequestContext, TWilsonKqp::ScanExecuter, "ScanExecuter",
+            {}, txManager, Nothing(), channelService, useKqpTasksGraphV2)
         , LlvmSettings(llvmSettings)
     {
         YQL_ENSURE(Request.Transactions.size() == 1);
@@ -74,6 +77,7 @@ public:
                 hFunc(TEvKqpExecuter::TEvTableResolveStatus, HandleResolve);
                 hFunc(NShardResolver::TEvShardsResolveStatus, HandleResolve);
                 hFunc(TEvPrivate::TEvResourcesSnapshot, HandleResolve);
+                hFunc(TEvDescribeSecretsResponse, HandleResolve);
                 hFunc(TEvKqp::TEvAbortExecution, HandleAbortExecution);
                 default:
                     UnexpectedEvent("WaitResolveState", ev->GetTypeRewrite());
@@ -140,12 +144,35 @@ private:
 
     void HandleResolve(TEvPrivate::TEvResourcesSnapshot::TPtr& ev) {
         if (ev->Get()->Snapshot.empty()) {
-            KQP_STLOG_E(KQPSCAN, "Can not find default state storage group for database",
-                (database, Database),
-                (trace_id, TraceId()));
+            YDB_LOG_ERROR("Can not find default state storage group for database",
+                {"marker", "KQPSCAN"},
+                {"actorId", SelfId()},
+                {"txId", TxId},
+                {"ctx", *GetUserRequestContext()},
+                {"database", Database},
+                {"traceId", TraceId()});
         }
 
         ResourcesSnapshot = std::move(ev->Get()->Snapshot);
+        const auto& names = Request.Transactions.front().Body->GetSecretNames();
+        if (!names.empty()) {
+            SecretNames.assign(names.begin(), names.end());
+            GetSecretsSnapshot();
+            return;
+        }
+        Execute();
+    }
+
+    void HandleResolve(TEvDescribeSecretsResponse::TPtr& ev) {
+        const auto& description = ev->Get()->Description;
+        if (description.Status != Ydb::StatusIds::SUCCESS) {
+            TBase::ReplyErrorAndDie(description.Status, description.Issues);
+            return;
+        }
+        YQL_ENSURE(description.SecretValues.size() == SecretNames.size());
+        for (size_t i = 0; i < SecretNames.size(); ++i) {
+            TasksGraph.GetMeta().SecureParams.emplace(SecretNames[i], description.SecretValues[i]);
+        }
         Execute();
     }
 
@@ -160,7 +187,8 @@ private:
             }
         }
 
-        TasksGraph.BuildAllTasks(LlvmSettings, ResourcesSnapshot, Stats.get());
+        // Scan queries never take the data-query "run locally" path, so mayRunTasksLocally is false.
+        TasksGraph.BuildAllTasks(LlvmSettings, ResourcesSnapshot, Stats.get(), BuildPlacementParams(false));
         OnEmptyResult();
 
         TIssue validateIssue;
@@ -180,7 +208,7 @@ private:
         for (const auto& task : TasksGraph.GetTasks()) {
             const auto& stageInfo = TasksGraph.GetStageInfo(task.StageId);
 
-            if (task.Meta.NodeId || stageInfo.Meta.IsSysView()) {
+            if (task.Meta.ExpectedNodeId || stageInfo.Meta.IsSysView()) {
                 // TODO: YQL_ENSURE(task.Meta.Type == TTaskMeta::TTaskType::Scan);
                 // Task with source
                 if (!task.Meta.Reads) {
@@ -199,21 +227,37 @@ private:
 
         if (TasksGraph.GetTasks().size() > Request.MaxComputeActors) {
             // LOG_N("Too many compute actors: computeTasks=" << computeTasks.size() << ", scanTasks=" << nScanTasks);
-            KQP_STLOG_N(KQPSCAN, "Too many compute actors",
-                (total_tasks, TasksGraph.GetTasks().size()),
-                (trace_id, TraceId()));
+            YDB_LOG_NOTICE("Too many compute actors",
+                {"marker", "KQPSCAN"},
+                {"actorId", SelfId()},
+                {"txId", TxId},
+                {"ctx", *GetUserRequestContext()},
+                {"totalTasks", TasksGraph.GetTasks().size()},
+                {"traceId", TraceId()});
             TBase::ReplyErrorAndDie(Ydb::StatusIds::PRECONDITION_FAILED,
                 YqlIssue({}, TIssuesIds::KIKIMR_PRECONDITION_FAILED, TStringBuilder()
                     << "Requested too many execution units: " << TasksGraph.GetTasks().size()));
             return;
         }
 
-        KQP_STLOG_D(KQPSCAN, "TotalShardScans",
-            (count, nShardScans),
-            (trace_id, TraceId()));
+        YDB_LOG_DEBUG("TotalShardScans",
+            {"marker", "KQPSCAN"},
+            {"actorId", SelfId()},
+            {"txId", TxId},
+            {"ctx", *GetUserRequestContext()},
+            {"count", nShardScans},
+            {"traceId", TraceId()});
 
-        ExecuterStateSpan = NWilson::TSpan(TWilsonKqp::ScanExecuterRunTasks, ExecuterSpan.GetTraceId(), "RunTasks", NWilson::EFlags::AUTO_END);
-        ExecuteScanTx();
+        ExecuterStateSpan = MakeQueryPhaseTraceSpan(TWilsonKqp::ScanExecuterRunTasks,
+            ExecuterSpan.GetTraceId(), {
+                .Name = "Run tasks",
+                .Phase = "RunTasks",
+                .Component = "DqExecution",
+            }, NWilson::EFlags::AUTO_END);
+
+        if (!ExecuteScanTx()) {
+            return;
+        }
 
         if (CheckExecutionComplete()) {
             return;
@@ -229,23 +273,21 @@ public:
         AlreadyReplied = true;
 
         ResponseEv->Record.MutableResponse()->SetStatus(Ydb::StatusIds::SUCCESS);
+        EndQueryTraceSpan(ExecuterStateSpan, Ydb::StatusIds::SUCCESS);
 
         LWTRACK(KqpScanExecuterFinalize, ResponseEv->Orbit, TxId, LastTaskId, LastComputeActorId, ResponseEv->ResultsSize());
-
-        if (ExecuterSpan) {
-            ExecuterSpan.EndOk();
-        }
 
         PassAway();
     }
 
 private:
-    void ExecuteScanTx() {
+    [[nodiscard]] bool ExecuteScanTx() {
+        if (!BuildPlannerAndSubmitTasks()) {
+            return false;
+        }
 
-        if (!BuildPlannerAndSubmitTasks())
-            return;
-
-        LWTRACK(KqpScanExecuterStartTasksAndTxs, ResponseEv->Orbit, TxId, Planner->GetnComputeTasks(), Planner->GetnComputeTasks());
+        LWTRACK(KqpScanExecuterStartTasksAndTxs, ResponseEv->Orbit, TxId, Planner->GetUnassignedTasksCount(), Planner->GetUnassignedTasksCount());
+        return true;
     }
 
 private:
@@ -254,9 +296,13 @@ private:
     {
         if (Planner) {
             if (!Planner->GetPendingComputeTasks().empty()) {
-                KQP_STLOG_D(KQPSCAN, "terminate pending resources request",
-                    (status, Ydb::StatusIds::StatusCode_Name(status)),
-                    (trace_id, TraceId()));
+                YDB_LOG_DEBUG("Terminate pending resources request",
+                    {"marker", "KQPSCAN"},
+                    {"actorId", SelfId()},
+                    {"txId", TxId},
+                    {"ctx", *GetUserRequestContext()},
+                    {"status", Ydb::StatusIds::StatusCode_Name(status)},
+                    {"traceId", TraceId()});
 
                 auto ev = MakeHolder<TEvKqpNode::TEvCancelKqpTasksRequest>();
                 ev->Record.SetTxId(TxId);
@@ -282,14 +328,14 @@ private:
 IActor* CreateKqpScanExecuter(IKqpGateway::TExecPhysicalRequest&& request, const TString& database,
     const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, NFormats::TFormatsSettings formatsSettings, TKqpRequestCounters::TPtr counters,
     const TExecuterConfig& executerConfig, NYql::NDq::IDqAsyncIoFactory::TPtr asyncIoFactory,
-    const TIntrusivePtr<TUserRequestContext>& userRequestContext, ui32 statementResultIndex,
+    const TIntrusivePtr<TUserRequestContext>& userRequestContext,
     const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup, const TGUCSettings::TPtr& GUCSettings,
     const std::optional<TLlvmSettings>& llvmSettings, std::shared_ptr<NYql::NDq::IDqChannelService> channelService,
-    const IKqpTransactionManagerPtr& txManager)
+    const IKqpTransactionManagerPtr& txManager, bool useKqpTasksGraphV2)
 {
     return new TKqpScanExecuter(std::move(request), database, userToken, std::move(formatsSettings),
-        counters, executerConfig, std::move(asyncIoFactory), userRequestContext, statementResultIndex,
-        federatedQuerySetup, GUCSettings, llvmSettings, channelService, txManager);
+        counters, executerConfig, std::move(asyncIoFactory), userRequestContext,
+        federatedQuerySetup, GUCSettings, llvmSettings, channelService, txManager, useKqpTasksGraphV2);
 }
 
 } // namespace NKqp

@@ -43,7 +43,7 @@ See the description of the command to init the data load:
 | `--external-s3-endpoint <value>` or `-e <value>` | Only relevant for external tables. Link to S3 Bucket with data.           |                            |
 | `--string`                                       | Use `String` type for text fields. `Utf8` is used by default.             |                            |
 | `--datetime`                                     | Use `Date`, `Datetime` and `Timestamp` type for time-related fields.      |`Date32`, `Datetime64` and `Timestamp64`|
-|  `--partition-size` | Maximum partition size in megabytes (AUTO_PARTITIONING_PARTITION_SIZE_MB) for row tables. | 2000 |
+|  `--partition-size` | Maximum partition size in mebibytes (`AUTO_PARTITIONING_PARTITION_SIZE_MB`) for row tables. | 2048 |
 | `--clear`                                        | If the table at the specified path has already been created, it will be deleted.|                      |
 | `--dry-run`                                      | Do not execute initialization queries, but only display their text. |                      |
 
@@ -91,7 +91,7 @@ See the command description to run the load:
 
 | Name                                        | Description                                                                                                 | Default value |
 |---------------------------------------------|-------------------------------------------------------------------------------------------------------------|---------------|
-| `--syntax <value>` | Syntax of the queries to use. Available values: `yql`, `pg` (abbreviation of `PostgreSQL`). For more information about working with YQL syntax, see [here](../../yql/reference/index.md), and for PostgreSQL [here](../../postgresql/intro.md). | `yql` |
+| `--syntax <value>` | Syntax of the queries to use. Available values: `yql`. For more information about working with YQL syntax, see [here](../../yql/reference/index.md). | `yql` |
 
 ## Cleanup test data { #cleanup }
 

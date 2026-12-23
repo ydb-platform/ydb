@@ -11,6 +11,8 @@
   - android/native_window_jni.h
   - android/ndk-version.h
   - android/set_abort_message.h
+  - android/sharedmem.h
+  - android/sharedmem_jni.h
   - cpu-features.h: contrib/libs/android_cpufeatures/cpu-features.h
   - jni.h
   - EGL/egl.h
@@ -29,6 +31,7 @@
   - SLES/OpenSLES_AndroidMetadata.h
   - SLES/OpenSLES_Platform.h
   - linux/ashmem.h
+  - media/NdkImageReader.h
   - time64.h
 
 - source_filter: "^contrib/libs/breakpad/src"

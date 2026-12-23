@@ -6,13 +6,13 @@
 
 namespace NKikimrReplication {
     class TReplicationLocationConfig;
-} // namespace NKikimrReplication::NMetricsConfig
+}
 
 namespace NKikimr::NReplication::NController {
 
 extern const TString ReplicationConsumerName;
 
-class TTargetWithStreamStats: public TTargetBaseStats {
+class TTargetWithStreamStats: public ITargetBaseStats {
 protected:
     struct TMultiSlidingWindow {
         NSlidingWindow::TSlidingWindow<NSlidingWindow::TSumOperation<ui64>> Minute;
@@ -50,7 +50,8 @@ public:
     TMultiSlidingWindow WriteRows;
     TMultiSlidingWindow DecompressionCpuTime;
     TInstant CollectionStartTime;
-};
+
+}; // TTargetWithStreamStats
 
 class TTargetWithStreamCounters {
 protected:
@@ -64,8 +65,8 @@ public:
     NMonitoring::TDynamicCounters::TCounterPtr WriteRows;
     NMonitoring::TDynamicCounters::TCounterPtr WriteErrors;
 
-    virtual bool UpdateWithSingleStatsItem(ui64 workerId, ui64 key, i64 value);
     virtual ~TTargetWithStreamCounters() = default;
+    virtual bool UpdateWithSingleStatsItem(ui64 workerId, ui64 key, i64 value);
 };
 
 class TTargetWithStream: public TTargetBase {
@@ -80,9 +81,14 @@ public:
 
     void Progress(const TActorContext& ctx) override;
     void Shutdown(const TActorContext& ctx) override;
+    bool IsExpectedStreamCreator(const TActorId& actorId) const override;
+    void SetStreamState(EStreamState value) override;
+
+    TString GetStreamPath() const override;
+    TString BuildStreamConsumerName() const override;
 
     void WorkerStatusChanged(ui64 workerId, ui64 status) override;
-    void UpdateStats(ui64 workerId, const NKikimrReplication::TWorkerStats& newStats) override;
+    bool UpdateStats(ui64 workerId, const NKikimrReplication::TWorkerStats& newStats) override;
 
     const TReplication::ITargetStats* GetStats() override;
 
@@ -90,19 +96,28 @@ public:
 
     void SetLocation();
 
-
 protected:
+    TString GetCanonicalSourceTopicPath() const;
+    virtual bool CanDetachWithoutStream() const;
+    virtual IActor* MakeStreamRemover(const TActorContext& ctx) const;
+    virtual TString BuildStreamPath() const = 0;
     THolder<NKikimrReplication::TReplicationLocationConfig> Location;
     virtual TTargetWithStreamStats* GetStatsImpl();
     virtual TTargetWithStreamCounters* GetCountersImpl();
 
 private:
+    bool ProgressRemoving(const TActorContext& ctx);
+    bool ShouldWaitForCdcBeforeStartingWorkers() const;
+    bool AwaitsCatalog(TReplication& replication) const;
+
     std::unique_ptr<TTargetWithStreamStats> Stats;
     std::unique_ptr<TTargetWithStreamCounters> Counters;
 
     bool NameAssignmentInProcess = false;
     TActorId StreamCreator;
     TActorId StreamRemover;
+    // The controller itself when it cancelled a create that DONE cannot send without a source connection.
+    TActorId CreateCanceller;
 
 }; // TTargetWithStream
 

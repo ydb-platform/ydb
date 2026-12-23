@@ -189,7 +189,7 @@ public:
         if (auto* opt = SavedOpts.FindPtr(optName); opt && (*opt)->ParsedOption) {
             return (*opt)->ParsedOption.GetRef();
         }
-        ythrow yexception() << "option " << optName.Quote() << " undefined";
+        throw TMisuseException() << "option " << optName.Quote() << " undefined";
     }
 
     TMap<TString, TSimpleSharedPtr<TFileConfigOptions>> SavedOpts;
@@ -243,8 +243,7 @@ public:
         const TVector<TString>& addrs,
         const IEnv& env,
         IInitLogger& logger,
-        const std::vector<TString>&,
-        int) const override
+        const TSeedNodeFetchSettings&) const override
     {
         Y_UNUSED(grpcSettings, addrs, env, logger);
         return SavedResult;
@@ -268,10 +267,9 @@ public:
         const TVector<TString>& addrs,
         const IEnv& env,
         IInitLogger& logger,
-        const std::vector<TString>& hostOptions,
-        int interconnectPort) const override
+        const TSeedNodeFetchSettings& settings) const override
     {
-        Mock.SavedResult = Impl.FetchConfig(grpcSettings, addrs, env, logger, hostOptions, interconnectPort);
+        Mock.SavedResult = Impl.FetchConfig(grpcSettings, addrs, env, logger, settings);
         return Mock.SavedResult;
     }
 

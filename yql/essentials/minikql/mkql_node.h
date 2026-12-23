@@ -22,8 +22,7 @@ class TListLiteral;
 template <typename T>
 class TTaggedPointer {
 public:
-    TTaggedPointer() {
-    }
+    TTaggedPointer() = default;
     TTaggedPointer(T* ptr, bool mark) {
         Y_DEBUG_ABORT_UNLESS((uintptr_t(ptr) & 1) == 0);
         Raw_ = (void*)(uintptr_t(ptr) | (mark ? 1 : 0));
@@ -45,7 +44,7 @@ struct TRuntimeNode {
     using TList = TSmallVec<TRuntimeNode>;
 
     TRuntimeNode()
-        : Data(nullptr, true)
+        : Data(/*ptr=*/nullptr, /*mark=*/true)
     {
     }
 
@@ -58,8 +57,7 @@ struct TRuntimeNode {
         return Data.GetPtr();
     }
 
-    ~TRuntimeNode() {
-    }
+    ~TRuntimeNode() = default;
 
     TType* GetRuntimeType() const;
 
@@ -265,7 +263,7 @@ public:
 
 private:
     explicit TSingularType(TTypeType* type)
-        : TType(SingularKind, type, true)
+        : TType(SingularKind, type, /*supportsPresort=*/true)
     {
     }
 
@@ -329,19 +327,11 @@ class TPgType;
 // Created only by TTypeEnvironment::InternName
 class TInternName {
 public:
-    TInternName()
-    {
-    }
+    TInternName() = default;
 
-    TInternName(const TInternName& other)
-        : StrBuf_(other.StrBuf_)
-    {
-    }
+    TInternName(const TInternName& other) = default;
 
-    TInternName& operator=(const TInternName& other) {
-        StrBuf_ = other.StrBuf_;
-        return *this;
-    }
+    TInternName& operator=(const TInternName& other) = default;
 
     size_t Hash() const {
         return (size_t)StrBuf_.data();
@@ -383,7 +373,6 @@ private:
     {
     }
 
-private:
     TStringBuf StrBuf_;
 };
 
@@ -398,11 +387,27 @@ struct THash<NKikimr::NMiniKQL::TInternName> {
 
 namespace NKikimr::NMiniKQL {
 
+struct THasherTType {
+    inline size_t operator()(const TTypeBase* t) const noexcept {
+        return t->CalcHash();
+    }
+};
+
+struct TEqualTType {
+    inline bool operator()(const TTypeBase* lhs, const TTypeBase* rhs) const noexcept {
+        return lhs->IsSameType(*rhs);
+    }
+};
+
 class TTypeEnvironment: private TNonCopyable {
 public:
-    explicit TTypeEnvironment(TScopedAlloc& alloc);
+    explicit TTypeEnvironment(TScopedAlloc& alloc, bool voidWithEffects = false);
 
     ~TTypeEnvironment();
+
+    bool GetVoidWithEffects() const {
+        return VoidWithEffects_;
+    }
 
     template <typename T>
     T* Allocate() const {
@@ -414,6 +419,7 @@ public:
     }
 
     TInternName InternName(const TStringBuf& name) const;
+    TType* InternType(TType* type) const;
 
     TTypeType* GetTypeOfTypeLazy() const;
     TVoidType* GetTypeOfVoidLazy() const;
@@ -464,9 +470,11 @@ public:
 
 private:
     TScopedAlloc& Alloc_;
+    const bool VoidWithEffects_;
     mutable TPagedArena Arena_;
     mutable std::stack<NUdf::TStringValue> Strings_;
     mutable THashSet<TStringBuf> NamesPool_;
+    mutable THashSet<TType*, THasherTType, TEqualTType> TypesPool_;
     mutable std::vector<TNode*> Stack_;
 
     mutable TTypeType* TypeOfType_ = nullptr;
@@ -681,7 +689,6 @@ private:
     void DoFreeze(const TTypeEnvironment& env);
     static bool CalculatePresortSupport(ui32 membersCount, std::pair<TInternName, TType*>* members);
 
-private:
     ui32 MembersCount_;
     std::pair<TInternName, TType*>* Members_;
 };
@@ -714,7 +721,6 @@ private:
     TNode* DoCloneOnCallableWrite(const TTypeEnvironment& env) const;
     void DoFreeze(const TTypeEnvironment& env);
 
-private:
     TRuntimeNode* Values_;
 };
 
@@ -745,7 +751,6 @@ private:
     TNode* DoCloneOnCallableWrite(const TTypeEnvironment& env) const;
     void DoFreeze(const TTypeEnvironment& env);
 
-private:
     TType* Data_;
     TDataType* IndexDictKey_;
 };
@@ -776,7 +781,6 @@ private:
     TNode* DoCloneOnCallableWrite(const TTypeEnvironment& env) const;
     void DoFreeze(const TTypeEnvironment& env);
 
-private:
     TRuntimeNode* Items_;
     ui32 Count_;
 };
@@ -804,7 +808,6 @@ private:
     TNode* DoCloneOnCallableWrite(const TTypeEnvironment& env) const;
     void DoFreeze(const TTypeEnvironment& env);
 
-private:
     TType* Data_;
 };
 
@@ -831,7 +834,6 @@ private:
     TNode* DoCloneOnCallableWrite(const TTypeEnvironment& env) const;
     void DoFreeze(const TTypeEnvironment& env);
 
-private:
     TType* Data_;
 };
 
@@ -858,7 +860,6 @@ private:
     TNode* DoCloneOnCallableWrite(const TTypeEnvironment& env) const;
     void DoFreeze(const TTypeEnvironment& env);
 
-private:
     TType* Data_;
 };
 
@@ -891,7 +892,6 @@ private:
     TNode* DoCloneOnCallableWrite(const TTypeEnvironment& env) const;
     void DoFreeze(const TTypeEnvironment& env);
 
-private:
     TRuntimeNode Item_;
 };
 
@@ -922,7 +922,6 @@ private:
     TNode* DoCloneOnCallableWrite(const TTypeEnvironment& env) const;
     void DoFreeze(const TTypeEnvironment& env);
 
-private:
     TType* Data_;
     bool IsDynamic_;
 };
@@ -956,7 +955,6 @@ private:
     TNode* DoCloneOnCallableWrite(const TTypeEnvironment& env) const;
     void DoFreeze(const TTypeEnvironment& env);
 
-private:
     TType* KeyType_;
     TType* PayloadType_;
 };
@@ -987,7 +985,6 @@ private:
     TNode* DoCloneOnCallableWrite(const TTypeEnvironment& env) const;
     void DoFreeze(const TTypeEnvironment& env);
 
-private:
     ui32 ItemsCount_;
     std::pair<TRuntimeNode, TRuntimeNode>* Items_;
 };
@@ -1052,7 +1049,6 @@ private:
     TNode* DoCloneOnCallableWrite(const TTypeEnvironment& env) const;
     void DoFreeze(const TTypeEnvironment& env);
 
-private:
     bool IsMergeDisabled0_;
     ui32 ArgumentsCount_;
     TInternName Name_;
@@ -1130,7 +1126,6 @@ private:
     TNode* DoCloneOnCallableWrite(const TTypeEnvironment& env) const;
     void DoFreeze(const TTypeEnvironment& env);
 
-private:
     ui32 InputsCount_;
     ui32 UniqueId_;
     TRuntimeNode* Inputs_;
@@ -1172,7 +1167,7 @@ public:
 
 private:
     explicit TAnyType(TTypeType* type)
-        : TType(EKind::Any, type, false)
+        : TType(EKind::Any, type, /*supportsPresort=*/false)
     {
     }
 
@@ -1214,7 +1209,6 @@ private:
     TNode* DoCloneOnCallableWrite(const TTypeEnvironment& env) const;
     void DoFreeze(const TTypeEnvironment& env);
 
-private:
     TRuntimeNode Item_;
 };
 
@@ -1345,7 +1339,6 @@ private:
         return true;
     }
 
-private:
     ui32 ElementsCount_;
     TType** Elements_;
 };
@@ -1402,7 +1395,6 @@ private:
     TNode* DoCloneOnCallableWrite(const TTypeEnvironment& env) const;
     void DoFreeze(const TTypeEnvironment& env);
 
-private:
     TRuntimeNode* Values_;
 };
 
@@ -1430,7 +1422,7 @@ public:
 
 private:
     TResourceType(TTypeType* type, TInternName tag)
-        : TType(EKind::Resource, type, false)
+        : TType(EKind::Resource, type, /*supportsPresort=*/false)
         , Tag_(tag)
     {
     }
@@ -1438,7 +1430,6 @@ private:
     TNode* DoCloneOnCallableWrite(const TTypeEnvironment& env) const;
     void DoFreeze(const TTypeEnvironment& env);
 
-private:
     TInternName const Tag_;
 };
 
@@ -1473,7 +1464,6 @@ private:
     TNode* DoCloneOnCallableWrite(const TTypeEnvironment& env) const;
     void DoFreeze(const TTypeEnvironment& env);
 
-private:
     TType* BaseType_;
     TInternName const Tag_;
 };
@@ -1518,7 +1508,6 @@ private:
     TNode* DoCloneOnCallableWrite(const TTypeEnvironment& env) const;
     void DoFreeze(const TTypeEnvironment& env);
 
-private:
     TType* Data_;
 };
 
@@ -1548,7 +1537,6 @@ private:
     TNode* DoCloneOnCallableWrite(const TTypeEnvironment& env) const;
     void DoFreeze(const TTypeEnvironment& env);
 
-private:
     TRuntimeNode Item_;
     ui32 Index_;
 };
@@ -1562,7 +1550,6 @@ public:
         Many = 1
     };
 
-public:
     static TBlockType* Create(TType* itemType, EShape shape, const TTypeEnvironment& env);
 
     using TType::IsSameType;
@@ -1586,7 +1573,6 @@ private:
     TNode* DoCloneOnCallableWrite(const TTypeEnvironment& env) const;
     void DoFreeze(const TTypeEnvironment& env);
 
-private:
     TType* ItemType_;
     EShape Shape_;
 };
@@ -1685,17 +1671,5 @@ template <TType::EKind SingularKind>
 void TSingular<SingularKind>::DoFreeze(const TTypeEnvironment& env) {
     Y_UNUSED(env);
 }
-
-struct THasherTType {
-    inline size_t operator()(const TTypeBase& t) const noexcept {
-        return t.CalcHash();
-    }
-};
-
-struct TEqualTType {
-    inline bool operator()(const TTypeBase& lhs, const TTypeBase& rhs) const noexcept {
-        return lhs.IsSameType(rhs);
-    }
-};
 
 } // namespace NKikimr::NMiniKQL

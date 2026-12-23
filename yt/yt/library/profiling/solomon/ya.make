@@ -4,6 +4,7 @@ INCLUDE(${ARCADIA_ROOT}/yt/ya_cpp.make.inc)
 
 SRCS(
     config.cpp
+    GLOBAL configure_solomon_registry.cpp
     cube.cpp
     encoder.cpp
     exporter.cpp
@@ -14,7 +15,6 @@ SRCS(
     remote.cpp
     sensor_service.cpp
     sensor_set.cpp
-    sensor.cpp
     tag_registry.cpp
 
     sensor_dump.proto
@@ -26,6 +26,7 @@ PEERDIR(
     yt/yt/core/http
 
     library/cpp/cgiparam
+    library/cpp/containers/absl
     library/cpp/monlib/metrics
     library/cpp/monlib/encode/prometheus
     library/cpp/monlib/encode/spack

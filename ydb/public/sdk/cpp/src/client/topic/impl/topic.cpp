@@ -52,6 +52,8 @@ TTopicDescription::TTopicDescription(Ydb::Topic::DescribeTopicResult&& result)
     , RetentionStorageMb_(Proto_.retention_storage_mb() > 0 ? std::optional<uint64_t>(Proto_.retention_storage_mb()) : std::nullopt)
     , PartitionWriteSpeedBytesPerSecond_(Proto_.partition_write_speed_bytes_per_second())
     , PartitionWriteBurstBytes_(Proto_.partition_write_burst_bytes())
+    , PartitionWriteSpeedMessagesPerSecond_(Proto_.partition_write_speed_messages_per_second())
+    , PartitionWriteBurstMessages_(Proto_.partition_write_burst_messages())
     , MeteringMode_(TProtoAccessor::FromProto(Proto_.metering_mode()))
     , TopicStats_(Proto_.topic_stats())
     , MetricsLevel_(Proto_.has_metrics_level() ? std::optional(static_cast<EMetricsLevel>(Proto_.metrics_level())) : std::optional<EMetricsLevel>())
@@ -59,6 +61,7 @@ TTopicDescription::TTopicDescription(Ydb::Topic::DescribeTopicResult&& result)
 {
     Owner_ = Proto_.self().owner();
     CreationTimestamp_ = NScheme::TVirtualTimestamp(Proto_.self().created_at());
+    InterruptInheritance_ = Proto_.self().interrupt_permission_inheritance();
     PermissionToSchemeEntry(Proto_.self().permissions(), &Permissions_);
     PermissionToSchemeEntry(Proto_.self().effective_permissions(), &EffectivePermissions_);
 
@@ -211,6 +214,14 @@ uint64_t TTopicDescription::GetPartitionWriteBurstBytes() const {
     return PartitionWriteBurstBytes_;
 }
 
+uint64_t TTopicDescription::GetPartitionWriteSpeedMessagesPerSecond() const {
+    return PartitionWriteSpeedMessagesPerSecond_;
+}
+
+uint64_t TTopicDescription::GetPartitionWriteBurstMessages() const {
+    return PartitionWriteBurstMessages_;
+}
+
 EMeteringMode TTopicDescription::GetMeteringMode() const {
     return MeteringMode_;
 }
@@ -230,6 +241,12 @@ void TTopicDescription::SerializeTo(Ydb::Topic::CreateTopicRequest& request) con
     *request.mutable_supported_codecs() = Proto_.supported_codecs();
     request.set_partition_write_speed_bytes_per_second(Proto_.partition_write_speed_bytes_per_second());
     request.set_partition_write_burst_bytes(Proto_.partition_write_burst_bytes());
+    request.set_partition_write_speed_messages_per_second(Proto_.partition_write_speed_messages_per_second());
+    request.set_partition_write_burst_messages(Proto_.partition_write_burst_messages());
+    request.set_partition_total_read_speed_messages_per_second(Proto_.partition_total_read_speed_messages_per_second());
+    request.set_partition_read_without_consumer_speed_bytes_per_second(Proto_.partition_read_without_consumer_speed_bytes_per_second());
+    request.set_partition_read_without_consumer_speed_messages_per_second(Proto_.partition_read_without_consumer_speed_messages_per_second());
+    request.set_content_based_deduplication(Proto_.content_based_deduplication());
     *request.mutable_attributes() = Proto_.attributes();
     *request.mutable_consumers() = Proto_.consumers();
     request.set_metering_mode(Proto_.metering_mode());
@@ -272,6 +289,10 @@ const std::vector<NScheme::TPermissions>& TTopicDescription::GetPermissions() co
 
 const std::vector<NScheme::TPermissions>& TTopicDescription::GetEffectivePermissions() const {
     return EffectivePermissions_;
+}
+
+bool TTopicDescription::GetInterruptInheritance() const {
+    return InterruptInheritance_;
 }
 
 TPartitioningSettings::TPartitioningSettings(const Ydb::Topic::PartitioningSettings& settings)
@@ -619,6 +640,11 @@ TAsyncStatus TTopicClient::CommitOffset(const std::string& path, uint64_t partit
     return Impl_->CommitOffset(path, partitionId, consumerName, offset, settings);
 }
 
+TAsyncStatus TTopicClient::ResetOffset(const std::string& path, const std::string& consumerName,
+    const TResetOffsetSettings& settings) {
+    return Impl_->ResetOffset(path, consumerName, settings);
+}
+
 namespace {
 
 Ydb::Topic::SupportedCodecs SerializeCodecs(const std::vector<ECodec>& codecs) {
@@ -892,6 +918,8 @@ TCreateTopicSettings::TCreateTopicSettings(const Ydb::Topic::CreateTopicRequest&
     , MeteringMode_(TProtoAccessor::FromProto(proto.metering_mode()))
     , PartitionWriteSpeedBytesPerSecond_(proto.partition_write_speed_bytes_per_second())
     , PartitionWriteBurstBytes_(proto.partition_write_burst_bytes())
+    , PartitionWriteSpeedMessagesPerSecond_(proto.partition_write_speed_messages_per_second())
+    , PartitionWriteBurstMessages_(proto.partition_write_burst_messages())
     , Attributes_(DeserializeAttributes(proto.attributes()))
     , MetricsLevel_(proto.has_metrics_level() ? std::optional(static_cast<EMetricsLevel>(proto.metrics_level())) : std::nullopt)
 {
@@ -906,6 +934,8 @@ void TCreateTopicSettings::SerializeTo(Ydb::Topic::CreateTopicRequest& request) 
     request.set_metering_mode(TProtoAccessor::GetProto(MeteringMode_));
     request.set_partition_write_speed_bytes_per_second(PartitionWriteSpeedBytesPerSecond_);
     request.set_partition_write_burst_bytes(PartitionWriteBurstBytes_);
+    request.set_partition_write_speed_messages_per_second(PartitionWriteSpeedMessagesPerSecond_);
+    request.set_partition_write_burst_messages(PartitionWriteBurstMessages_);
     *request.mutable_consumers() = SerializeConsumers(Consumers_);
     *request.mutable_attributes() = SerializeAttributes(Attributes_);
     if (MetricsLevel_) {

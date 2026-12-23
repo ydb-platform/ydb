@@ -1,134 +1,90 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
-import logging
-
-from ydb.tests.tools.fq_runner.kikimr_utils import yq_v1, yq_all
-
-import ydb.public.api.protos.draft.fq_pb2 as fq
 import ydb.public.api.protos.ydb_value_pb2 as ydb
-from google.protobuf.struct_pb2 import NullValue
+
+import pytest
+import ydb as ydb_sdk
+from ydb.convert import aggregate_result_sets_by_index
+from ydb.tests.library.common.wait_for import wait_for
 
 
 class TestSelect1(object):
-    @yq_all
-    def test_select_1(self, kikimr, client):
-        sql = 'SELECT 1 AS SingleColumn;'
-        query_id = client.create_query("simple1", sql, type=fq.QueryContent.QueryType.ANALYTICS).result.query_id
-        client.wait_query_status(query_id, fq.QueryMeta.COMPLETED)
-        describe_result = client.describe_query(query_id).result
+    def test_select_1(self, ydb_cluster):
+        with ydb_cluster.ydb_client.session_pool.checkout() as session:
+            with session.execute('SELECT 1 AS SingleColumn;', stats_mode=ydb_sdk.QueryStatsMode.FULL) as stream:
+                result_sets = aggregate_result_sets_by_index(stream)
+            stats = session.last_query_stats
 
-        assert len(describe_result.query.plan.json) > 0, "plan must not be empty"
-        assert len(describe_result.query.ast.data) > 0, "ast must not be empty"
+        assert stats is not None
+        assert stats.query_plan, 'plan must not be empty'
+        assert stats.query_ast, 'ast must not be empty'
+        assert len(result_sets) == 1
+        result = result_sets[0]
+        assert len(result.columns) == 1
+        assert result.columns[0].name == 'SingleColumn'
+        assert result.columns[0].type.type_id == ydb.Type.INT32
+        assert len(result.rows) == 1
+        assert result.rows[0]['SingleColumn'] == 1
 
-        data = client.get_result_data(query_id)
-        result_set = data.result.result_set
-        logging.debug(str(result_set))
-        assert len(result_set.columns) == 1
-        assert result_set.columns[0].name == "SingleColumn"
-        assert result_set.columns[0].type.type_id == ydb.Type.INT32
-        assert len(result_set.rows) == 1
-        assert result_set.rows[0].items[0].int32_value == 1
-        assert sum(kikimr.control_plane.get_metering(1)) == 10
-
-    @yq_all
-    def test_select_z_x_y(self, client):
-        sql = "select 1 as z, 2 as x, 3 as y;"
-        query_id = client.create_query("simple2", sql, type=fq.QueryContent.QueryType.STREAMING).result.query_id
-        client.wait_query_status(query_id, fq.QueryMeta.COMPLETED)
-        data = client.get_result_data(query_id)
-
-        result_set = data.result.result_set
-        logging.debug(str(result_set))
+    def test_select_z_x_y(self, ydb_cluster):
+        result_set = ydb_cluster.ydb_client.query('SELECT 1 AS z, 2 AS x, 3 AS y;')[0]
         assert len(result_set.columns) == 3
-        assert result_set.columns[0].name == "z"
-        assert result_set.columns[1].name == "x"
-        assert result_set.columns[2].name == "y"
+        assert [column.name for column in result_set.columns] == ['z', 'x', 'y']
         assert len(result_set.rows) == 1
-        assert result_set.rows[0].items[0].int32_value == 1
-        assert result_set.rows[0].items[1].int32_value == 2
-        assert result_set.rows[0].items[2].int32_value == 3
+        assert tuple(result_set.rows[0][name] for name in ('z', 'x', 'y')) == (1, 2, 3)
 
-    @yq_v1
-    def test_unwrap_null(self, client):
-        sql = "select unwrap(1/0);"
-        query_id = client.create_query("simple3", sql, type=fq.QueryContent.QueryType.ANALYTICS).result.query_id
-        client.wait_query_status(query_id, fq.QueryMeta.FAILED)
-        describe_result = client.describe_query(query_id).result
-        assert "Failed to unwrap empty optional" in describe_result.query.issue[0].issues[0].message
+    def test_unwrap_null(self, ydb_cluster):
+        with pytest.raises(ydb_sdk.issues.Error) as error:
+            ydb_cluster.ydb_client.query('SELECT Unwrap(1 / 0);')
+        assert 'Failed to unwrap empty optional' in str(error.value)
 
-    @yq_all
-    def test_select_pg(self, client):
-        sql = R'''select ARRAY[ARRAY[1,2,3]], null, 'null', 1, true, null::int4'''
+    def test_select_10_p_19_plus_1(self, ydb_topics):
+        io = ydb_topics('select_10_p_19_plus_1')
+        query = io.start(f"""
+            PRAGMA ydb.OptValidateStreamingCheckpoints = 'FALSE';
+            INSERT INTO {io.output}
+            SELECT CAST(10000000000000000000+-1 AS String) AS LargeColumn
+            FROM {io.input} LIMIT 1;
+        """)
+        io.write(['trigger'])
+        assert len(io.read(1)) == 1
+        assert wait_for(
+            lambda: io.state(query)['Status'] == 'COMPLETED',
+            timeout_seconds=120,
+            step_seconds=0.5,
+        ), io.state(query)
+        issues = io.state(query)['Issues']
+        assert 'Integral type implicit bitcast: Uint64 and Int32' in issues, issues
 
-        query_id = client.create_query(
-            "simple4", sql, type=fq.QueryContent.QueryType.ANALYTICS, pg_syntax=True
-        ).result.query_id
-        client.wait_query_status(query_id, fq.QueryMeta.COMPLETED)
-        data = client.get_result_data(query_id)
+    def test_compile_error(self, ydb_cluster):
+        with pytest.raises(ydb_sdk.issues.GenericError) as error:
+            ydb_cluster.ydb_client.query('SUPERSELECT;')
+        issues = str(error.value)
+        assert any(text in issues for text in ('Unexpected token', 'extraneous input', 'no viable alternative')), issues
 
-        result_set = data.result.result_set
-        logging.debug(str(result_set))
-        assert len(result_set.columns) == 6
-        assert result_set.columns[0].name == "column0"
-        assert result_set.columns[0].type.pg_type.oid == 1007
-        assert result_set.columns[0].type.pg_type.typlen == -1
-        assert result_set.columns[0].type.pg_type.typmod == -1
-        assert result_set.columns[1].name == "column1"
-        assert result_set.columns[1].type.null_type is not None
-        assert result_set.columns[2].name == "column2"
-        assert result_set.columns[2].type.pg_type.oid == 25
-        assert result_set.columns[2].type.pg_type.typlen == -1
-        assert result_set.columns[2].type.pg_type.typmod == -1
-        assert result_set.columns[3].name == "column3"
-        assert result_set.columns[3].type.pg_type.oid == 23
-        assert result_set.columns[3].type.pg_type.typlen == 4
-        assert result_set.columns[3].type.pg_type.typmod == -1
-        assert result_set.columns[4].name == "column4"
-        assert result_set.columns[4].type.pg_type.oid == 16
-        assert result_set.columns[4].type.pg_type.typlen == 1
-        assert result_set.columns[4].type.pg_type.typmod == -1
-        assert result_set.columns[5].name == "column5"
-        assert result_set.columns[5].type.pg_type.oid == 23
-        assert result_set.columns[5].type.pg_type.typlen == 4
-        assert result_set.columns[5].type.pg_type.typmod == -1
+    def test_ast_in_failed_query_runtime(self, ydb_topics):
+        io = ydb_topics('ast_in_failed_query_runtime')
+        query = io.start(f"""
+            INSERT INTO {io.output}
+            SELECT CAST(Unwrap(42 / CAST(Data AS Int32)) AS String) AS error_column FROM {io.input};
+        """)
+        # Fail at execution, after compilation and checkpoint creation have succeeded.
+        io.write(['0'])
+        last_state = None
 
-        assert len(result_set.rows) == 1
-        assert result_set.rows[0].items[0].text_value == "{{1,2,3}}"
-        assert result_set.rows[0].items[1].null_flag_value == NullValue.NULL_VALUE
-        assert result_set.rows[0].items[2].text_value == "null"
-        assert result_set.rows[0].items[3].text_value == "1"
-        assert result_set.rows[0].items[4].text_value == "t"
-        assert result_set.rows[0].items[5].null_flag_value == NullValue.NULL_VALUE
+        def runtime_failed_with_ast():
+            nonlocal last_state
+            rows = io.kikimr.ydb_client.query(f"""
+                SELECT Status, Issues, Ast, Plan, RetryCount
+                FROM `.sys/streaming_queries` WHERE Path = '{query}';
+            """)[0].rows
+            assert len(rows) == 1, rows
+            last_state = rows[0]
+            return 'Failed to unwrap empty optional' in last_state['Issues'] and bool(last_state['Ast'])
 
-    @yq_all
-    def test_select_10_p_19_plus_1(self, client):
-        sql = "SELECT 10000000000000000000+1 AS LargeColumn;"
-        query_id = client.create_query("simple1", sql, type=fq.QueryContent.QueryType.STREAMING).result.query_id
-        client.wait_query_status(query_id, fq.QueryMeta.COMPLETED)
-        describe_string = str(client.describe_query(query_id).result)
-        assert "Integral type implicit bitcast: Uint64 and Int32" in describe_string, describe_string
-
-    @yq_all
-    def test_compile_error(self, client, yq_version):
-        sql = "SUPERSELECT;"
-        query_id = client.create_query("simple1", sql, type=fq.QueryContent.QueryType.ANALYTICS).result.query_id
-        client.wait_query_status(query_id, fq.QueryMeta.FAILED)
-        describe_string = str(client.describe_query(query_id).result)
-        assert (
-            "Query failed with code " + ("ABORTED" if yq_version == "v1" else "GENERIC_ERROR") in describe_string
-        ), describe_string
-        assert "Unexpected token" in describe_string or "extraneous input" in describe_string, describe_string
-        # Failed to parse query is added in YQv1 only
-        if yq_version == "v1":
-            assert "Failed to parse query" in describe_string, describe_string
-
-    @yq_all
-    def test_ast_in_failed_query_runtime(self, client):
-        sql = "SELECT unwrap(42 / 0) AS error_column"
-
-        query_id = client.create_query("simple", sql, type=fq.QueryContent.QueryType.ANALYTICS).result.query_id
-        client.wait_query_status(query_id, fq.QueryMeta.FAILED)
-
-        ast = client.describe_query(query_id).result.query.ast.data
-        assert "(\'\"error_column\" (Unwrap (/ (Int32 \'\"42\")" in ast, "Invalid query ast"
+        assert wait_for(runtime_failed_with_ast, timeout_seconds=120, step_seconds=0.5), last_state
+        assert last_state['Plan'], last_state
+        ast = last_state['Ast']
+        assert 'error_column' in ast and 'Unwrap' in ast and '42' in ast, ast
+        io.stop(query)

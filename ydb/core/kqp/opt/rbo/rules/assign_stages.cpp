@@ -1,199 +1,328 @@
-#include "kqp_rules_include.h"
+#include <ydb/core/kqp/opt/rbo/kqp_rbo_rules.h>
+#include <ydb/core/kqp/opt/rbo/kqp_rbo_utils.h>
+#include <ydb/core/kqp/common/kqp_yql.h>
+#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 
+#include <yql/essentials/core/yql_expr_type_annotation.h>
+
+namespace NKikimr::NKqp {
 
 namespace {
+
 using namespace NKikimr;
 using namespace NKikimr::NKqp;
 
-void UpdateNumOfConsumers(TIntrusivePtr<IOperator>& input) {
-    auto& props = input->Props;
-    if (props.NumOfConsumers.has_value()) {
-        props.NumOfConsumers.value() += 1;
-    } else {
-        props.NumOfConsumers = 1;
-    }
-}
-
-void MaybeSetJoinAlgo(TPhysicalOpProps& props, const TRBOContext& rboCtx) {
-    // Currently we ingore cbo join type.
-    if (false && props.JoinAlgo.has_value()) {
+void FinalizeJoinPhysicalProps(TOpJoin& join, const TRBOContext& rboCtx) {
+    auto& props = join.Props;
+    const auto& config = *rboCtx.KqpCtx.Config;
+    props.JoinAlgo = GetPhysicalJoinAlgo(join, rboCtx);
+    props.UseBlockHashJoin = CanUseBlockHashJoin(join, rboCtx);
+    if (join.IsMarkJoin()) {
+        // Only the block hash join has a mark, and the decorrelation builds a mark join only when it is enabled.
+        Y_ENSURE(*props.UseBlockHashJoin && config.GetEnableBlockHashJoinMark(), "Mark joins are disabled or unsupported");
+        // The mark of a row depends on every right row with its join keys, so a shuffle uses the join keys and
+        // never the mark keys. Without join keys the right side is broadcast.
+        const bool broadcast = join.JoinKeys.Items().empty() || props.JoinAlgo == EJoinAlgoType::MapJoin;
+        props.JoinAlgo = broadcast ? EJoinAlgoType::MapJoin : EJoinAlgoType::GraceJoin;
         return;
     }
 
-    auto joinMode = rboCtx.KqpCtx.Config->GetHashJoinMode();
-    NKikimr::NKqp::EJoinAlgoType joinAlgo;
-    switch (joinMode) {
-        case NYql::NDq::EHashJoinMode::Map: {
-            joinAlgo = NKikimr::NKqp::EJoinAlgoType::MapJoin;
-            break;
-        }
-        default: {
-            joinAlgo = NKikimr::NKqp::EJoinAlgoType::GraceJoin;
-            break;
+    if (*props.UseBlockHashJoin && join.JoinKeys.Items().empty()) {
+        // Only keyless left joins need a map join here. Cross joins already broadcast.
+        if (join.JoinKind == "Cross") {
+            props.JoinAlgo = EJoinAlgoType::GraceJoin;
+        } else if (join.JoinKind != "Full") {
+            props.JoinAlgo = EJoinAlgoType::MapJoin;
         }
     }
-    props.JoinAlgo = joinAlgo;
 }
-} // namespace
 
-namespace NKikimr {
-namespace NKqp {
+// A shared Read feeds a consumer stage through a UnionAll connection, any other
+// shared producer through a Map one.
+TIntrusivePtr<TConnection> MakePortConnection(const IOperator& port, ui32 outputIndex) {
+    const IOperator* producer = &port;
+    while (producer->Kind == EOperator::Replicate) {
+        producer = CastOperator<TOpReplicate>(*producer).GetReplicate().GetInput().Get();
+    }
+    if (producer->Kind == EOperator::Source) {
+        return MakeIntrusive<TUnionAllConnection>(outputIndex);
+    }
+    return MakeIntrusive<TMapConnection>(outputIndex);
+}
 
-/**
- * Assign stages and build stage graph in the process
- */
-bool TAssignStagesRule::MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) {
-    auto nodeName = input->ToString(ctx.ExprCtx);
-    YQL_CLOG(TRACE, CoreDq) << "Assign stages: " << nodeName;
+ui32 OutputIndex(const IOperator& input, TStageGraph& graph) {
+    if (const auto index = GetReplicateOutputIndex(input)) {
+        return graph.RegisterOutput(graph.GetStage(*input.Props.StageId), *index);
+    }
+    return graph.AllocateOutput(graph.GetStage(*input.Props.StageId));
+}
+
+void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
+    YQL_CLOG(TRACE, CoreDq) << "Assign stages: " << input->ToString(ctx.ExprCtx, props.InfoUnitRegistry);
 
     if (input->Props.StageId.has_value()) {
-        YQL_CLOG(TRACE, CoreDq) << "Assign stages: " << nodeName << " stage assigned already";
-        return false;
+        YQL_CLOG(TRACE, CoreDq) << "Assign stages: " << input->ToString(ctx.ExprCtx, props.InfoUnitRegistry) << " stage assigned already";
+        return;
     }
 
-    for (const auto& child : input->Children) {
-        if (!child->Props.StageId.has_value()) {
-            YQL_CLOG(TRACE, CoreDq) << "Assign stages: " << nodeName << " child with unassigned stage";
-            return false;
-        }
+    for (const auto& child : input->GetChildren()) {
+        Y_ENSURE(child->Props.StageId, "Stage assignment requires postorder traversal");
     }
 
     if (input->Kind == EOperator::EmptySource || input->Kind == EOperator::Source) {
-        auto opRead = CastOperator<TOpRead>(input);
         TString readName;
         if (input->Kind == EOperator::Source) {
-            auto opRead = CastOperator<TOpRead>(input);
-            const auto newStageId = props.StageGraph.AddSourceStage(opRead->Columns, opRead->GetOutputIUs(), opRead->StorageType, opRead->NeedsMap());
-            input->Props.StageId = newStageId;
+            const auto opRead = CastOperator<TOpRead>(input);
+            const auto& newStage = props.StageGraph.AddSourceStage(opRead->StorageType);
+            input->Props.StageId = newStage.Id();
             readName = opRead->Alias;
         } else {
-            const auto newStageId = props.StageGraph.AddStage();
-            input->Props.StageId = newStageId;
+            const auto& newStage = props.StageGraph.AddStage();
+            input->Props.StageId = newStage.Id();
         }
         YQL_CLOG(TRACE, CoreDq) << "Assign stages source: " << readName;
-    } else if (input->Kind == EOperator::Join) {
-        auto join = CastOperator<TOpJoin>(input);
-        auto leftStage = join->GetLeftInput()->Props.StageId;
-        auto rightStage = join->GetRightInput()->Props.StageId;
-
-        const auto newStageId = props.StageGraph.AddStage();
-        join->Props.StageId = newStageId;
-
-        const auto leftInputStorageType = props.StageGraph.GetStorageType(*leftStage);
-        const auto rightInputStorageType = props.StageGraph.GetStorageType(*rightStage);
-        MaybeSetJoinAlgo(join->Props, ctx);
-
-        // For cross-join or map join we build a stage with map and broadcast connections
-        // FIXME: We assume that right side is small one, map join also can work with hash shuffle connections.
-        if (join->JoinKind == "Cross" || join->Props.JoinAlgo == EJoinAlgoType::MapJoin) {
-            props.StageGraph.Connect(*leftStage, newStageId, MakeIntrusive<TMapConnection>(leftInputStorageType));
-            props.StageGraph.Connect(*rightStage, newStageId, MakeIntrusive<TBroadcastConnection>(rightInputStorageType));
+    } else if (input->Kind == EOperator::Replicate) {
+        auto& hub = CastOperator<TOpReplicate>(*input).GetReplicate();
+        auto& producer = *hub.GetInput();
+        // Match the compiler's AllowWithSpilling setting for multi-output stages.
+        const auto& kqpCtx = ctx.KqpCtx;
+        Y_ENSURE(kqpCtx.Config->GetEnableQueryServiceSpilling()
+            && (kqpCtx.IsGenericQuery() || kqpCtx.IsScanQuery()) && kqpCtx.Config->SpillingEnabled(),
+            "Cannot execute shared " << producer.GetExplainName() << " with channel spilling disabled");
+        input->Props.StageId = producer.Props.StageId;
+        // A Replicate over a port needs a row stream, not its producer's variant.
+        if (producer.Kind == EOperator::Replicate) {
+            const auto& stage = props.StageGraph.AddStage();
+            props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(producer), stage, MakePortConnection(producer, OutputIndex(producer, props.StageGraph))));
+            input->Props.StageId = stage.Id();
         }
-        // For inner join (we don't support other joins yet) we build a new stage
-        // with GraceJoinCore and connect inputs via Shuffle connections
+        for (auto* port : hub.GetOutputs()) {
+            port->Props.StageId = input->Props.StageId;
+            port->Props.StageInputEdges = input->Props.StageInputEdges;
+        }
+    } else if (input->Kind == EOperator::Join) {
+        const auto join = CastOperator<TOpJoin>(input);
+        const auto leftOutput = OutputIndex(*join->GetLeftInput(), props.StageGraph);
+        const auto rightOutput = OutputIndex(*join->GetRightInput(), props.StageGraph);
+
+        const auto& newStage = props.StageGraph.AddStage();
+        join->Props.StageId = newStage.Id();
+
+        FinalizeJoinPhysicalProps(*join, ctx);
+
+        if (join->JoinKind == "Full" && join->JoinKeys.Items().empty()) {
+            // Without a partitioning key both inputs must meet in one task.
+            props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*join->GetLeftInput()), newStage, MakeIntrusive<TUnionAllConnection>(leftOutput)));
+            props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage, MakeIntrusive<TUnionAllConnection>(rightOutput)));
+        } else if (join->JoinKind == "Cross" || join->Props.JoinAlgo == EJoinAlgoType::MapJoin) {
+            props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*join->GetLeftInput()), newStage, MakeIntrusive<TMapConnection>(leftOutput)));
+            props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage, MakeIntrusive<TBroadcastConnection>(rightOutput)));
+        }
         else {
-            TVector<TInfoUnit> leftShuffleKeys;
-            TVector<TInfoUnit> rightShuffleKeys;
-            for (const auto& key : join->JoinKeys) {
-                leftShuffleKeys.push_back(key.first);
-                rightShuffleKeys.push_back(key.second);
+            const auto& effectiveLeftShuffleKeys = join->GetInputShuffle(0);
+            const auto& effectiveRightShuffleKeys = join->GetInputShuffle(1);
+            const bool leftShuffleEliminated = effectiveLeftShuffleKeys.Items().empty();
+            const bool rightShuffleEliminated = effectiveRightShuffleKeys.Items().empty();
+            Y_ENSURE(!leftShuffleEliminated || !rightShuffleEliminated, "Join partitioning must be resolved");
+
+            // A cast in the join stage would be too late to affect the input hashes.
+            // FIXME: Should a shuffle join require matching key types here, or should it
+            // insert missing casts before shuffling? Revisit when we choose shuffle keys
+            // and how casts affect shuffle elimination for this join and subsequent joins.
+            Y_ENSURE(join->GetLeftInput()->GetTypeAnn() && join->GetRightInput()->GetTypeAnn(), "Missing shuffle join input types");
+            for (const auto& key : join->JoinKeys.Items()) {
+                const auto* leftType = join->GetLeftInput()->GetIUType(key.first, ctx.ExprCtx);
+                const auto* rightType = join->GetRightInput()->GetIUType(key.second, ctx.ExprCtx);
+                Y_ENSURE(leftType && rightType && IsSameAnnotation(RemoveOptionality(*leftType), RemoveOptionality(*rightType)),
+                    "Shuffle join keys must have the same value type before stage assignment");
             }
 
-            props.StageGraph.Connect(*leftStage, newStageId, MakeIntrusive<TShuffleConnection>(leftShuffleKeys, leftInputStorageType));
-            props.StageGraph.Connect(*rightStage, newStageId, MakeIntrusive<TShuffleConnection>(rightShuffleKeys, rightInputStorageType));
+            // Channel spilling (UseSpilling) is opt-in: without a specific need, backpressure
+            // is preferred. There are two exceptions to this:
+            //
+            // 1. GraceJoins. Because of the way GraceJoin algorithm is implemented, it tries to
+            //    align left and right inputs. This may lead to a deadlock if two separate tasks
+            //    wait for two different inputs. We explicitly set UseSpilling = true for those
+            //
+            // 2. MultiOutput. This is handled in tasks graph.
+            //
+            // All other things set UseSpilling = false instead (the default in TShuffleConnection)
+
+            if (leftShuffleEliminated) {
+                props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*join->GetLeftInput()), newStage, MakeIntrusive<TMapConnection>(leftOutput)));
+            } else {
+                auto shuffleConnection = MakeIntrusive<TShuffleConnection>(
+                    effectiveLeftShuffleKeys, leftOutput,
+                    /*useSpilling=*/true
+                );
+                props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*join->GetLeftInput()), newStage, std::move(shuffleConnection)));
+            }
+
+            if (rightShuffleEliminated) {
+                props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage, MakeIntrusive<TMapConnection>(rightOutput)));
+            } else {
+                auto shuffleConnection = MakeIntrusive<TShuffleConnection>(
+                    effectiveRightShuffleKeys, rightOutput,
+                    /*useSpilling=*/true
+                );
+                props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage, std::move(shuffleConnection)));
+            }
         }
         YQL_CLOG(TRACE, CoreDq) << "Assign stages join";
     } else if (input->Kind == EOperator::Filter || input->Kind == EOperator::Map) {
-        auto childOp = CastOperator<IUnaryOperator>(input)->GetInput();
+        auto childOp = CastOperator<IUnaryOperator>(input)->GetInput().Get();
         const auto prevStageId = *(childOp->Props.StageId);
-        UpdateNumOfConsumers(childOp);
 
-        // If the child operator is a source, it requires its own stage
-        // So we have build a new stage for current operator
-        if (childOp->Kind == EOperator::Source) {
-            auto opRead = CastOperator<TOpRead>(childOp);
-            const auto newStageId = props.StageGraph.AddStage();
-            input->Props.StageId = newStageId;
-            TIntrusivePtr<TConnection> connection;
-            // Type of connections depends on the storage type.
-            switch (opRead->GetTableStorageType()) {
-                case NYql::EStorageType::RowStorage: {
-                    connection.Reset(MakeIntrusive<TSourceConnection>());
-                    break;
-                }
-                case NYql::EStorageType::ColumnStorage: {
-                    connection.Reset(MakeIntrusive<TUnionAllConnection>(NYql::EStorageType::ColumnStorage, props.StageGraph.GetOutputIndex(prevStageId)));
-                    break;
-                }
-                default: {
-                    Y_ENSURE(false, "Invalid storage type for op read");
-                    break;
-                }
-            }
-            props.StageGraph.Connect(prevStageId, newStageId, connection);
-        }
-        // If the child operator is not single use, we also need to create a new stage
-        // for current operator with a map connection
-        else if (!childOp->IsSingleConsumer()) {
-            auto newStageId = props.StageGraph.AddStage();
-            input->Props.StageId = newStageId;
-            props.StageGraph.Connect(prevStageId, newStageId, MakeIntrusive<TMapConnection>());
+        if (childOp->Kind == EOperator::Replicate) {
+            auto& newStage = props.StageGraph.AddStage();
+            input->Props.StageId = newStage.Id();
+            props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*childOp), newStage, MakePortConnection(*childOp, OutputIndex(*childOp, props.StageGraph))));
         } else {
+            // As in the old optimizer, a filter or a map runs in the stage of its input, the stage of a read included.
             input->Props.StageId = prevStageId;
         }
-        YQL_CLOG(TRACE, CoreDq) << "Assign stages rest";
+        YQL_CLOG(TRACE, CoreDq) << "Assign stages map/filter";
     } else if (input->Kind == EOperator::Sort) {
         auto sort = CastOperator<TOpSort>(input);
-        const auto newStageId = props.StageGraph.AddStage();
-        input->Props.StageId = newStageId;
-        const auto prevStageId = *(sort->GetInput()->Props.StageId);
-        props.StageGraph.Connect(prevStageId, newStageId, MakeIntrusive<TUnionAllConnection>(props.StageGraph.GetStorageType(prevStageId)));
-    }
-    else if (input->Kind == EOperator::Limit) {
-        auto limit = CastOperator<TOpLimit>(input);
-        const auto newStageId = props.StageGraph.AddStage();
-        input->Props.StageId = newStageId;
-        const auto prevStageId = *(limit->GetInput()->Props.StageId);
-        props.StageGraph.Connect(prevStageId, newStageId, MakeIntrusive<TUnionAllConnection>(props.StageGraph.GetStorageType(prevStageId)));
+        const auto& newStage = props.StageGraph.AddStage();
+        input->Props.StageId = newStage.Id();
+        props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*sort->GetInput()), newStage, MakeIntrusive<TUnionAllConnection>(OutputIndex(*sort->GetInput(), props.StageGraph))));
+        YQL_CLOG(TRACE, CoreDq) << "Assign stages sort";
+    } else if (input->Kind == EOperator::Limit) {
+        const auto limit = CastOperator<TOpLimit>(input);
+        const auto limitInput = limit->GetInput().Get();
+        const auto prevStageId = *limitInput->Props.StageId;
+        if (limitInput->GetKind() == EOperator::Sort) {
+            // Put limit to sort stage.
+            limit->Props.StageId = prevStageId;
+        } else {
+            const auto& newStage = props.StageGraph.AddStage();
+            const auto output = OutputIndex(*limitInput, props.StageGraph);
+            input->Props.StageId = newStage.Id();
+            props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*input->GetChild(0)), newStage, MakeIntrusive<TUnionAllConnection>(output)));
+        }
+        YQL_CLOG(TRACE, CoreDq) << "Assign stages limit";
     } else if (input->Kind == EOperator::UnionAll) {
         auto unionAll = CastOperator<TOpUnionAll>(input);
-        UpdateNumOfConsumers(unionAll->GetLeftInput());
-        UpdateNumOfConsumers(unionAll->GetRightInput());
 
-        auto leftStage = unionAll->GetLeftInput()->Props.StageId;
-        auto rightStage = unionAll->GetRightInput()->Props.StageId;
-
-        const auto newStageId = props.StageGraph.AddStage();
-        unionAll->Props.StageId = newStageId;
+        const auto& newStage = props.StageGraph.AddStage();
+        unionAll->Props.StageId = newStage.Id();
         const bool parallelUnionAllConnections = ctx.KqpCtx.Config->GetEnableParallelUnionAllConnectionsForExtend();
 
-        props.StageGraph.Connect(*leftStage, newStageId,
-                                 MakeIntrusive<TUnionAllConnection>(props.StageGraph.GetStorageType(*leftStage), props.StageGraph.GetOutputIndex(*leftStage),
-                                                                    parallelUnionAllConnections));
-        props.StageGraph.Connect(*rightStage, newStageId,
-                                 MakeIntrusive<TUnionAllConnection>(props.StageGraph.GetStorageType(*rightStage), props.StageGraph.GetOutputIndex(*rightStage),
-                                                                    parallelUnionAllConnections));
+        // Connect the inputs in child order: the physical conversion pairs stage arguments
+        // with the connections of this stage.
+        ui32 childIndex = 0;
+        for (const auto& child : unionAll->GetChildren()) {
+            props.BindStageInput(*input, childIndex++, props.StageGraph.Connect(props.GetStage(*child), newStage, MakeIntrusive<TUnionAllConnection>(OutputIndex(*child, props.StageGraph), parallelUnionAllConnections)));
+        }
 
         YQL_CLOG(TRACE, CoreDq) << "Assign stages union_all";
     } else if (input->Kind == EOperator::Aggregate) {
         auto aggregate = CastOperator<TOpAggregate>(input);
-        const auto inputStageId = *(aggregate->GetInput()->Props.StageId);
+        const auto output = OutputIndex(*aggregate->GetInput(), props.StageGraph);
 
-        const auto newStageId = props.StageGraph.AddStage();
-        aggregate->Props.StageId = newStageId;
-        if (!aggregate->KeyColumns.empty()) {
-            props.StageGraph.Connect(inputStageId, newStageId,
-                                     MakeIntrusive<TShuffleConnection>(aggregate->KeyColumns, props.StageGraph.GetStorageType(inputStageId)));
+        const auto& newStage = props.StageGraph.AddStage();
+        aggregate->Props.StageId = newStage.Id();
+        if (CanEliminateAggregateShuffle(*aggregate, ctx)) {
+            props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*input->GetChild(0)), newStage, MakeIntrusive<TMapConnection>(output)));
+        } else if (!aggregate->GetKeyColumns().Items().empty()) {
+            props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*input->GetChild(0)), newStage, MakeIntrusive<TShuffleConnection>(GetAggregateInputShuffle(*aggregate), output)));
         } else {
-            props.StageGraph.Connect(inputStageId, newStageId, MakeIntrusive<TUnionAllConnection>(props.StageGraph.GetStorageType(inputStageId)));
+            props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*input->GetChild(0)), newStage, MakeIntrusive<TUnionAllConnection>(output)));
         }
 
-        YQL_CLOG(TRACE, CoreDq) << "Assign stage to Aggregation ";
-    } else {
-        Y_ENSURE(false, "Unknown operator encountered");
+        YQL_CLOG(TRACE, CoreDq) << "Assign stage to aggregation ";
+    } else if (input->Kind == EOperator::Window) {
+        auto window = CastOperator<TOpWindow>(input);
+        const auto output = OutputIndex(*window->GetInput(), props.StageGraph);
+
+        const auto& newStage = props.StageGraph.AddStage();
+        window->Props.StageId = newStage.Id();
+        if (!window->GetPartitionKeys().Items().empty()) {
+            props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*input->GetChild(0)), newStage, MakeIntrusive<TShuffleConnection>(window->GetPartitionKeys(), output)));
+        } else {
+            // Without partition by we assume the whole input is one partition, so do it in one task.
+            props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*input->GetChild(0)), newStage, MakeIntrusive<TUnionAllConnection>(output)));
+        }
+
+        YQL_CLOG(TRACE, CoreDq) << "Assign stage to window";
+    } else if (input->Kind == EOperator::TableLookup) {
+        auto lookup = CastOperator<TOpTableLookup>(input);
+        auto& exprCtx = ctx.ExprCtx;
+
+        const auto output = OutputIndex(*lookup->GetInput(), props.StageGraph);
+        const auto& newStage = props.StageGraph.AddStage();
+        input->Props.StageId = newStage.Id();
+
+        TKqpStreamLookupSettings settings;
+        if (lookup->IsJoin()) {
+            settings.Strategy = lookup->JoinKind == "LeftSemi" ? EStreamLookupStrategyType::LookupSemiJoinRows : EStreamLookupStrategyType::LookupJoinRows;
+            // For point prefix lookup we allow null keys with it size.
+            const size_t prefixSize = lookup->Prefix ? lookup->Prefix->Columns.size() : 0;
+            settings.AllowNullKeysPrefixSize = prefixSize + (lookup->AllowNullKeys ? lookup->LookupKeys.Items().size() : 0);
+        } else {
+            settings.Strategy = EStreamLookupStrategyType::LookupRows;
+        }
+        auto settingsNode = settings.BuildNode(exprCtx, lookup->Pos).Ptr();
+
+        auto connection = MakeIntrusive<TStreamLookupConnection>(output, lookup->Table, settingsNode);
+        connection->MaterializeKeys = lookup->Strategy == ELookupStrategy::LookupRowsWithMaterializedKeys;
+        props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*lookup->GetInput()), newStage, std::move(connection)));
+        YQL_CLOG(TRACE, CoreDq) << "Assign stages table lookup";
+    } else if (input->Kind == EOperator::IndexLookupJoin) {
+        // The lookup join shares the stage of its table lookup: the joined pairs only exist inside
+        // the stage that the stream lookup connection feeds.
+        auto lookupJoin = CastOperator<TOpIndexLookupJoin>(input);
+        auto lookup = &lookupJoin->GetTableLookup();
+        input->Props.StageId = *lookup->Props.StageId;
+        YQL_CLOG(TRACE, CoreDq) << "Assign stages index lookup join";
+    } else if (input->Kind == EOperator::Sequencer) {
+        auto& sequencer = CastOperator<TOpSequencer>(*input);
+        auto& exprCtx = ctx.ExprCtx;
+        const auto pos = sequencer.Pos;
+        const auto output = OutputIndex(*sequencer.GetInput(), props.StageGraph);
+        const auto& newStage = props.StageGraph.AddStage();
+        sequencer.Props.StageId = newStage.Id();
+
+        TVector<TExprNode::TPtr> columns;
+        TVector<TExprNode::TPtr> generatedColumns;
+        TVector<const TItemExprType*> inputItems;
+        for (const auto& [id, name] : sequencer.GetInputColumns().Items()) {
+            columns.push_back(exprCtx.NewAtom(pos, name));
+            inputItems.push_back(exprCtx.MakeType<TItemExprType>(name, sequencer.GetInput()->GetIUType(id, exprCtx)));
+        }
+        for (const auto& [id, name] : sequencer.GetGeneratedColumns().Items()) {
+            columns.push_back(exprCtx.NewAtom(pos, name));
+            generatedColumns.push_back(exprCtx.NewAtom(pos, name));
+        }
+        props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*input->GetChild(0)), newStage, MakeIntrusive<TSequencerConnection>(output, sequencer.Table,
+                exprCtx.NewList(pos, std::move(columns)), exprCtx.NewList(pos, std::move(generatedColumns)),
+                ExpandType(pos, *exprCtx.MakeType<TListExprType>(exprCtx.MakeType<TStructExprType>(inputItems)), exprCtx))));
+        YQL_CLOG(TRACE, CoreDq) << "Assign stages sequencer";
+    } else if (input->Kind == EOperator::TableEffect) {
+        auto tableEffect = CastOperator<TOpTableEffect>(input);
+        // OLAP sinks use the direct-write actor, which requires priority zero.
+        const auto priority = tableEffect->Props.Metadata->StorageType == EStorageType::ColumnStorage ? 0 : props.EffectPriority;
+        const auto& newStage = props.StageGraph.AddSinkStage(tableEffect->BuildSettings(ctx, props, priority));
+        const auto output = OutputIndex(*tableEffect->GetInput(), props.StageGraph);
+        input->Props.StageId = newStage.Id();
+        props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*input->GetChild(0)), newStage, MakeIntrusive<TUnionAllConnection>(output)));
+        YQL_CLOG(TRACE, CoreDq) << "Assign stages table effects";
+    }
+    else {
+        Y_ENSURE(false, TStringBuilder() << "Unknown operator encountered: " << input->GetExplainName());
     }
 
-    return true;
 }
+
+} // anonymous namespace
+
+void TAssignStagesStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
+    for (const auto& item : root) {
+        AssignStage(item.Current, ctx, root.PlanProps);
+    }
+    Y_ENSURE(root.PlanProps.StageGraph.IsConnected(), "Stage graph must be connected");
+    Y_DEBUG_ABORT_UNLESS(!root.PlanProps.StageGraph.ContainsCycles(), "Stage graph must be acyclic");
 }
-}
+
+} // namespace NKikimr::NKqp

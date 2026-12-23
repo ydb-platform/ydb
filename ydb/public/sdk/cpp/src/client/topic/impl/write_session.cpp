@@ -5,7 +5,6 @@
 #include <ydb/public/sdk/cpp/src/library/decimal/yql_decimal.h>
 
 #include <library/cpp/threading/future/wait/wait.h>
-#include <library/cpp/threading/future/subscription/wait_any.h>
 
 #include <util/digest/murmur.h>
 #include <util/string/hex.h>
@@ -15,6 +14,15 @@
 
 namespace NYdb::inline Dev::NTopic {
 
+constexpr std::string_view WRITE_SESSION_ATTRIBUTE_TRACK_PRODUCER_ID_IN_TX = "track_producer_id_in_tx";
+
+TWriteSessionSettings& TWriteSessionSettings::SetTrackProducerIdInTx(bool value)
+{
+    const auto& key = WRITE_SESSION_ATTRIBUTE_TRACK_PRODUCER_ID_IN_TX;
+    return AppendSessionMeta({key.data(), key.size()},
+                             value ? "true" : "false");
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // TWriteSession
 
@@ -22,8 +30,9 @@ TWriteSession::TWriteSession(
     const TWriteSessionSettings& settings,
     std::shared_ptr<TTopicClient::TImpl> client,
     std::shared_ptr<TGRpcConnectionsImpl> connections,
-    TDbDriverStatePtr dbDriverState)
-    : TContextOwner(settings, std::move(client), std::move(connections), std::move(dbDriverState))
+    TDbDriverStatePtr dbDriverState,
+    bool closeOnInactivePartition)
+    : TContextOwner(settings, std::move(client), std::move(connections), std::move(dbDriverState), closeOnInactivePartition)
 {
 }
 
@@ -45,6 +54,10 @@ std::vector<TWriteSessionEvent::TEvent> TWriteSession::GetEvents(bool block, std
 
 NThreading::TFuture<void> TWriteSession::WaitEvent() {
     return TryGetImpl()->EventsQueue->WaitEvent();
+}
+
+NThreading::TFuture<bool> TWriteSession::Flush() {
+    return TryGetImpl()->Flush();
 }
 
 void TWriteSession::WriteEncoded(TContinuationToken&& token, std::string_view data, ECodec codec, ui32 originalSize,

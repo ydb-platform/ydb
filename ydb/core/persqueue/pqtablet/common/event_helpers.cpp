@@ -6,6 +6,8 @@
 
 #include <util/string/builder.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT service
+
 namespace NKikimr {
 namespace NPQ {
 
@@ -21,7 +23,8 @@ void ReplyPersQueueError(
     NPersQueue::NErrorCode::EErrorCode errorCode,
     const TString& error,
     bool logDebug,
-    bool isInternal
+    bool isInternal,
+    bool closeSession
 ) {
     if (errorCode == NPersQueue::NErrorCode::BAD_REQUEST) {
         counters.Cumulative()[COUNTER_PQ_BAD_REQUEST].Increment(1);
@@ -37,11 +40,11 @@ void ReplyPersQueueError(
     logStr << " error: " << error;
 
     if (logDebug) {
-        LOG_DEBUG_S(ctx, service, logStr);
+        YDB_LOG_DEBUG_CTX(ctx, logStr);
     } else {
-        LOG_WARN_S(ctx, service, logStr);
+        YDB_LOG_WARN_CTX(ctx, logStr);
     }
-    ctx.Send(dstActor, new TEvPQ::TEvError(errorCode, error, responseCookie, isInternal));
+    ctx.Send(dstActor, new TEvPQ::TEvError(errorCode, error, responseCookie, isInternal, closeSession));
 }
 
 }// NPQ

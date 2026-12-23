@@ -80,11 +80,13 @@ struct TBlobState {
     TLogoBlobID Id;
     TWholeState Whole;
     ESituation WholeSituation = ESituation::Unknown;  // TODO(cthulhu): Use a specially tailored enum here
+    std::optional<bool> LooksLikePhantom; // phantom check verdict when strategy evaluates it apart from WholeSituation
     TStackVec<TState, TypicalPartsInBlob> Parts;
     TStackVec<TDisk, TypicalDisksInSubring> Disks;
     TVector<TEvBlobStorage::TEvGetResult::TPartMapItem> PartMap;
     size_t BlobIdx;
     bool IsChanged = false;
+    ui32 NeededPartsMask = 0; // complete physical parts requested for replication
 
     void Init(const TLogoBlobID &id, const TBlobStorageGroupInfo &Info);
     void AddNeeded(ui64 begin, ui64 size);
@@ -230,6 +232,8 @@ struct TBlackboard {
     void RegisterBlobForPut(const TLogoBlobID& id, size_t blobIdx);
 
     void MarkSlowDisks(TBlobState& state, bool isPut, const TAccelerationParams& accelerationParams);
+
+    void MoveBlobToDone(const TLogoBlobID& id);
 
     TBlobState& operator [](const TLogoBlobID& id);
 };

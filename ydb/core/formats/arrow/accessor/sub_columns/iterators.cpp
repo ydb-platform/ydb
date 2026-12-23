@@ -1,17 +1,13 @@
 #include "iterators.h"
-#include <yql/essentials/types/binary_json/read.h>
+#include <ydb/core/formats/arrow/accessor/common/types.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
 NJson::TJsonValue TGeneralIterator::GetValue() const {
-    AFL_VERIFY(IsValidFlag);
-    if (RawValue.empty()) {
-        return NJson::TJsonValue(NJson::JSON_UNDEFINED);
-    }
-    auto data = NBinaryJson::SerializeToJson(TStringBuf(RawValue.data(), RawValue.size()));
-    NJson::TJsonValue res;
-    AFL_VERIFY(NJson::ReadJsonTree(data, &res));
-    return res;
+    YDB_LOG_VERIFY_OR_THROW(IsValidFlag);
+    YDB_LOG_VERIFY_OR_THROW(CurrentValue);
+    return CurrentValue->ToJsonValue();
 }
 
 }   // namespace NKikimr::NArrow::NAccessor::NSubColumns

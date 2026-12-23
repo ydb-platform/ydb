@@ -80,6 +80,10 @@ TTerminal::TTerminal(size_t terminalID,
                      int simulateTransactionMs,
                      int simulateTransactionSelect1Count,
                      NQuery::TTxSettings txMode,
+                     bool mixedTxMode,
+                     double txModeWeightSerializable,
+                     double txModeWeightSnapshot,
+                     double txModeWeightReadCommitted,
                      std::stop_token stopToken,
                      std::atomic<bool>& stopWarmup,
                      std::shared_ptr<TTerminalStats>& stats,
@@ -87,10 +91,28 @@ TTerminal::TTerminal(size_t terminalID,
     : TaskQueue(taskQueue)
     , Context(terminalID, warehouseID, warehouseCount, TaskQueue, simulateTransactionMs, simulateTransactionSelect1Count, client, path, log, txMode)
     , NoDelays(noDelays)
+    , MixedTxMode(mixedTxMode)
+    , TxModeWeightSerializable(txModeWeightSerializable)
+    , TxModeWeightSnapshot(txModeWeightSnapshot)
+    , TxModeWeightReadCommitted(txModeWeightReadCommitted)
     , StopToken(stopToken)
     , StopWarmup(stopWarmup)
     , Stats(stats)
 {
+}
+
+NQuery::TTxSettings TTerminal::ChooseTxMode() const {
+    double totalWeight = TxModeWeightSerializable + TxModeWeightSnapshot + TxModeWeightReadCommitted;
+    double randomValue = ::RandomNumber<double>() * totalWeight; // randomValue in [0; totalWeight)
+    double cumulative = TxModeWeightSerializable;
+    if (randomValue <= cumulative) {
+        return NQuery::TTxSettings::SerializableRW();
+    }
+    cumulative += TxModeWeightSnapshot;
+    if (randomValue <= cumulative) {
+        return NQuery::TTxSettings::SnapshotRW();
+    }
+    return NQuery::TTxSettings::ReadCommittedRW();
 }
 
 void TTerminal::Start() {
@@ -117,6 +139,10 @@ NThreading::TFuture<void> TTerminal::Run() {
 
         size_t txIndex = ChooseRandomTransactionIndex();
         auto& transaction = Transactions[txIndex];
+
+        if (MixedTxMode) {
+            Context.TxMode = ChooseTxMode();
+        }
 
         try {
             if (!NoDelays) {
@@ -162,6 +188,10 @@ NThreading::TFuture<void> TTerminal::Run() {
                 auto latencyTransaction = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTimeTransaction);
 
                 if (result.IsSuccess()) {
+                    if (!SuccessfulTransactionReported) {
+                        LOG_IMPL(Log, TLOG_NOTICE, "WM_TPCC_OK");
+                        SuccessfulTransactionReported = true;
+                    }
                     Stats->AddOK(static_cast<ETransactionType>(txIndex), latencyTransaction, latencyFull, latencyPure);
                     LOG_T("Terminal " << Context.TerminalID << " " << transaction.Name << " transaction finished in "
                         << execCount << " execution(s): " << result.GetStatus());

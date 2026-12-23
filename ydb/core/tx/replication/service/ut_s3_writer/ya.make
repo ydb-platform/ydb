@@ -1,7 +1,5 @@
 UNITTEST_FOR(ydb/core/tx/replication/service)
 
-FORK_SUBTESTS()
-
 SIZE(MEDIUM)
 IF (SANITIZER_TYPE)
     REQUIREMENTS(cpu:2)
@@ -12,6 +10,7 @@ PEERDIR(
     ydb/core/tx/replication/ut_helpers
     ydb/core/tx/replication/ydb_proxy
     ydb/core/util
+    ydb/library/aws_init
     library/cpp/string_utils/base64
     library/cpp/testing/unittest
 )

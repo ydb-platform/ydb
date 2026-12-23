@@ -1,45 +1,16 @@
 #pragma once
 
-#include <ydb/library/yql/dq/opt/dq_opt.h>
-#include <ydb/core/kqp/opt/cbo/kqp_statistics.h>
+#include "kqp_opt_predicate_normalize.h"
 
 namespace NKikimr::NKqp {
 
-using namespace NYql::NNodes;
-using NYql::TExprNode;
+bool IsEqWidthHistogramPointEstimateType(const TString& columnType);
 
-enum class EInequalityPredicateType : ui8 { Less, LessOrEqual, Greater, GreaterOrEqual, Equal };
-
+// Estimates predicate selectivity on the predicate tree built by TPredicateTreeBuilder.
 class TPredicateSelectivityComputer {
 public:
-    struct TColumnStatisticsUsedMembers {
-        struct TColumnStatisticsUsedMember {
-            enum _ : ui32 {
-                EEquality,
-                EInequality
-            };
+    using TColumnStatisticsUsedMembers = NKikimr::NKqp::TColumnStatisticsUsedMembers;
 
-            TColumnStatisticsUsedMember(TCoMember member, ui32 predicateType)
-                : Member(std::move(member))
-                , PredicateType(predicateType)
-            {}
-
-            TCoMember Member;
-            ui32 PredicateType;
-        };
-
-        void AddEquality(const TCoMember& member) {
-            Data.emplace_back(std::move(member), TColumnStatisticsUsedMember::EEquality);
-        }
-
-        void AddInequality(const TCoMember& member) {
-            Data.emplace_back(std::move(member), TColumnStatisticsUsedMember::EInequality);
-        }
-
-        TVector<TColumnStatisticsUsedMember> Data{};
-    };
-
-public:
     TPredicateSelectivityComputer(
         std::shared_ptr<TOptimizerStatistics> stats,
         bool collectColumnsStatUsedMembers = false,
@@ -47,62 +18,56 @@ public:
         bool collectConstantMembers = false
     )
         : Stats(std::move(stats))
-        , CollectColumnsStatUsedMembers(collectColumnsStatUsedMembers)
-        , CollectMemberEqualities(collectMemberEqualities)
-        , CollectConstantMembers(collectConstantMembers)
+        , Builder(Stats, collectColumnsStatUsedMembers, collectMemberEqualities, collectConstantMembers)
     {}
 
+    // TPredicateTreeBuilder::Build, TPredicateTreeBuilder::Normalize, then ComputeSelectivity
     double Compute(const TExprBase& input);
 
+    // Estimates the selectivity of a predicate tree with this computer's statistics
+    double ComputeSelectivity(const std::shared_ptr<TTreeNode>& node);
+
     TColumnStatisticsUsedMembers GetColumnStatsUsedMembers() {
-        Y_ENSURE(CollectColumnsStatUsedMembers);
-        return ColumnStatsUsedMembers;
+        return Builder.GetColumnStatsUsedMembers();
     }
 
     TVector<std::pair<TCoMember, TCoMember>> GetMemberEqualities() {
-        return MemberEqualities;
+        return Builder.GetMemberEqualities();
     }
 
     TVector<TCoMember> GetConstantMembers() {
-        return ConstantMembers;
+        return Builder.GetConstantMembers();
     }
 
 protected:
-    double ComputeImpl(
-        const TExprBase& input,
-        bool underNot,
-        bool collectConstantMembers
-    );
-
     double ComputeEqualitySelectivity(
         const TExprBase& left,
-        const TExprBase& right,
-        bool collectConstantMembers
+        const TExprBase& right
     );
 
     double ComputeInequalitySelectivity(
         const TExprBase& left,
         const TExprBase& right,
-        EInequalityPredicateType predicate,
-        bool collectConstantMembers
+        EInequalityPredicateType predicate
     );
 
     double ComputeComparisonSelectivity(
         const TExprBase& left,
-        const TExprBase& right
+        const TExprBase& right,
+        bool containString
+    );
+
+    double ComputeLeafSelectivity(const TTreeNode& leaf);
+
+    double ReComputeEstimation(
+        const TString& attributeName,
+        const TPredicateRange& mergedRange,
+        bool distinctPreserved = true
     );
 
 private:
     std::shared_ptr<TOptimizerStatistics> Stats;
-
-    bool CollectColumnsStatUsedMembers = false;
-    TColumnStatisticsUsedMembers ColumnStatsUsedMembers{};
-
-    bool CollectMemberEqualities = false;
-    TVector<std::pair<TCoMember, TCoMember>> MemberEqualities{};
-
-    bool CollectConstantMembers = false;
-    TVector<TCoMember> ConstantMembers{};
+    TPredicateTreeBuilder Builder;
 };
 
 } // namespace NKikimr::NKqp

@@ -8,21 +8,24 @@
 #include <ydb/core/tx/columnshard/splitter/batch_slice.h>
 #include <ydb/core/tx/columnshard/splitter/settings.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
+
 namespace NKikimr::NOlap {
 
 void TChangesWithAppend::DoWriteIndexOnExecute(NColumnShard::TColumnShard* self, TWriteIndexContext& context) {
     THashSet<ui64> usedPortionIds = PortionsToRemove.GetPortionIds();
-    auto schemaPtr = context.EngineLogs.GetVersionedIndex().GetLastSchema();
     if (PortionsToRemove.GetSize() || PortionsToMove.GetSize()) {
-        AFL_VERIFY(FetchedDataAccessors);
+        YDB_LOG_VERIFY(FetchedDataAccessors);
         PortionsToRemove.ApplyOnExecute(self, context, *FetchedDataAccessors);
         PortionsToMove.ApplyOnExecute(self, context, *FetchedDataAccessors);
     }
     const auto predRemoveDroppedTable = [self](const TWritePortionInfoWithBlobsResult& item) {
         auto& portionInfo = item.GetPortionResult();
         if (!!self && !self->TablesManager.HasTable(portionInfo.GetPortionInfo().GetPathId(), false)) {
-            AFL_WARN(NKikimrServices::TX_COLUMNSHARD)("event", "skip_inserted_data")("reason", "table_removed")(
-                "path_id", portionInfo.GetPortionInfo().GetPathId());
+            YDB_LOG_WARN("",
+                {"event", "skip_inserted_data"},
+                {"reason", "table_removed"},
+                {"pathId", portionInfo.GetPortionInfo().GetPathId()});
             return true;
         } else {
             return false;
@@ -31,8 +34,10 @@ void TChangesWithAppend::DoWriteIndexOnExecute(NColumnShard::TColumnShard* self,
     AppendedPortions.erase(std::remove_if(AppendedPortions.begin(), AppendedPortions.end(), predRemoveDroppedTable), AppendedPortions.end());
     for (auto& portionInfoWithBlobs : AppendedPortions) {
         const auto& portionInfo = portionInfoWithBlobs.GetPortionResult().GetPortionInfoPtr();
-        AFL_VERIFY(usedPortionIds.emplace(portionInfo->GetPortionId()).second)("portion_info", portionInfo->DebugString(true));
-        portionInfoWithBlobs.GetPortionResult().SaveToDatabase(context.DBWrapper, schemaPtr->GetIndexInfo().GetPKFirstColumnId(), false);
+        YDB_LOG_VERIFY(usedPortionIds.emplace(portionInfo->GetPortionId()).second,
+            {"portionInfo", portionInfo->DebugString(true)});
+        context.EngineLogs.GetGranuleVerified(portionInfo->GetPathId()).AppendPortionOnExecute(context.DBWrapper,
+            portionInfoWithBlobs.GetPortionResult());
     }
 }
 
@@ -62,10 +67,11 @@ void TChangesWithAppend::DoWriteIndexOnComplete(NColumnShard::TColumnShard* self
                     break;
             }
         }
-        AFL_DEBUG(NKikimrServices::TX_COLUMNSHARD)("portions", sb)("task_id", GetTaskIdentifier());
+        YDB_LOG_DEBUG("",
+            {"portions", sb},
+            {"taskId", GetTaskIdentifier()});
     }
 
-    auto g = context.EngineLogs.GranulesStorage->GetStats()->StartPackModification();
     if (PortionsToRemove.GetSize() || PortionsToMove.GetSize()) {
         PortionsToRemove.ApplyOnComplete(self, context, *FetchedDataAccessors);
         PortionsToMove.ApplyOnComplete(self, context, *FetchedDataAccessors);
@@ -73,11 +79,10 @@ void TChangesWithAppend::DoWriteIndexOnComplete(NColumnShard::TColumnShard* self
     for (auto& portionBuilder : AppendedPortions) {
         context.EngineLogs.AppendPortion(portionBuilder.GetPortionResultPtr());
     }
-
 }
 
 void TChangesWithAppend::DoCompile(TFinalizationContext& context) {
-    AFL_VERIFY(PortionsToRemove.GetSize() + PortionsToMove.GetSize() + AppendedPortions.size() || NoAppendIsCorrect);
+    YDB_LOG_VERIFY(PortionsToRemove.GetSize() + PortionsToMove.GetSize() + AppendedPortions.size() || NoAppendIsCorrect);
     for (auto&& i : AppendedPortions) {
         auto& constructor = i.GetPortionConstructor().MutablePortionConstructor();
         constructor.SetPortionId(context.NextPortionId());

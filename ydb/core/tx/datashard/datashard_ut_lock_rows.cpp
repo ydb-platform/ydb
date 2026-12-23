@@ -2,12 +2,22 @@
 #include <ydb/core/tx/data_events/payload_helper.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/tablet_flat/flat_page_iface.h>
+#include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/protos/query_stats.pb.h>
 #include <ydb/core/tx/long_tx_service/public/lock_handle.h>
+#include <ydb/library/actors/wilson/test_util/fake_wilson_uploader.h>
+#include <ydb/library/actors/wilson/wilson_span.h>
+#include <ydb/library/wilson_ids/wilson.h>
 #include "datashard_ut_common_kqp.h"
 
 #include <util/digest/multi.h>
+#include <util/generic/size_literals.h>
+#include <util/random/fast.h>
+#include <util/string/join.h>
+
+#include <algorithm>
 
 namespace {
     struct TRequestId {
@@ -68,6 +78,11 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
             Reopen();
         }
 
+        TTestPipe(const TTestPipe&) = delete;
+        TTestPipe& operator=(const TTestPipe&) = delete;
+        TTestPipe(TTestPipe&&) = delete;
+        TTestPipe& operator=(TTestPipe&&) = delete;
+
         ~TTestPipe() {
             Close();
         }
@@ -92,9 +107,9 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
             return PipeActor.NodeId() - Runtime.GetNodeId(0);
         }
 
-        void Send(const TActorId& sender, IEventBase* payload, ui64 cookie = 0) {
+        void Send(const TActorId& sender, IEventBase* payload, ui64 cookie = 0, NWilson::TTraceId traceId = {}) {
             ui32 nodeIndex = PipeActor.NodeId() - Runtime.GetNodeId(0);
-            Runtime.SendToPipe(PipeActor, sender, payload, nodeIndex, cookie);
+            Runtime.SendToPipe(PipeActor, sender, payload, nodeIndex, cookie, std::move(traceId));
         }
 
         auto GetOpenTxs(const TTableId& tableId) {
@@ -145,7 +160,8 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         using TRequestModifyCallback = std::function<void(NEvents::TDataEvents::TEvLockRows*)>;
 
-        ui64 SendRequest(const TLockHandle& lock, NKikimrDataEvents::ELockMode lockMode, const TTableId& tableId, TSerializedCellMatrix keys, const TRequestModifyCallback& callback = {}) {
+        ui64 SendRequest(const TLockHandle& lock, NKikimrDataEvents::ELockMode lockMode, const TTableId& tableId,
+                TSerializedCellMatrix keys, const TRequestModifyCallback& callback = {}, NWilson::TTraceId traceId = {}) {
             ui64 requestId = NextRequestId++;
             auto req = std::make_unique<NEvents::TDataEvents::TEvLockRows>(requestId);
             req->Record.SetLockId(lock.GetLockId());
@@ -158,7 +174,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
             if (callback) {
                 callback(req.get());
             }
-            Pipe.Send(Sender, req.release());
+            Pipe.Send(Sender, req.release(), 0, std::move(traceId));
             return requestId;
         }
 
@@ -259,6 +275,26 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         TTestActorRuntime::TEventObserverHolder RemoveObserver;
     };
 
+    static TString GetWaitGraphStr(TTestActorRuntime& runtime, ui32 nodeIdx) {
+        ui32 nodeId = runtime.GetNodeId(nodeIdx);
+        auto sender = runtime.AllocateEdgeActor(nodeIdx);
+        runtime.Send(
+            MakeLongTxServiceID(nodeId), sender,
+            new TEvLongTxService::TEvGetLockWaitGraph, nodeIdx, true);
+        auto result = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvGetLockWaitGraphResult>(sender);
+
+        TVector<std::pair<ui64, ui64>> edges;
+        for (const auto& edge : result->Get()->WaitEdges) {
+            edges.emplace_back(edge.Awaiter.LockId, edge.Blocker.LockId);
+        }
+        std::sort(edges.begin(), edges.end());
+        TStringBuilder wgStr;
+        for (auto& [a, b] : edges) {
+            wgStr << a << " -> " << b << "\n";
+        }
+        return wgStr;
+    }
+
     Y_UNIT_TEST(Basics) {
         TPortManager pm;
 
@@ -300,6 +336,104 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         // Try waiting for lock 2 result now
         lockRows.ExpectResult(req2);
+    }
+
+    Y_UNIT_TEST_TWIN(PrechargeColdLockKeys, UniqueIndex) {
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        settings.AppConfig->MutableSharedCacheConfig()->SetMemoryLimit(0);
+        auto [runtime, server, sender] = TestCreateServer(pm, settings);
+
+        // Use one uncompressed row per page and one index node so index misses
+        // don't split the first batch of data pages.
+        auto policy = NLocalDb::CreateDefaultTablePolicy();
+        policy->MinDataPageSize = 1;
+        policy->MinBTreeIndexNodeSize = 128_KB;
+        auto opts = TShardedTableOptions()
+            .Columns({{"uniq", "Int32", true, false}, {"pk", "Int32", true, false}, {"payload", "String", false, false}})
+            .Families({{.Name = "default", .ColumnCodec = NKikimrSchemeOp::ColumnCodecPlain}})
+            .Policy(policy.Get())
+            .ExecutorCacheSize(1);
+        if (UniqueIndex) {
+            opts.Indexes({{"idx", {"uniq"}, {"payload"}, NKikimrSchemeOp::EIndexTypeGlobalUnique}});
+        }
+        CreateShardedTable(server, sender, "/Root", "table", opts);
+        constexpr ui32 rowCount = 1024;
+        constexpr ui32 payloadSize = 8_KB;
+        TStringBuilder query;
+        query << "$payload = '" << TString(payloadSize, 'x') << "';\n"
+              << "$rows = ListMap(ListFromRange(0, " << rowCount << "), ($i) -> (\n"
+              << "    AsStruct($i AS uniq, 10 AS pk, $payload AS payload)));\n"
+              << "UPSERT INTO `/Root/table` SELECT * FROM AS_TABLE($rows);";
+        UNIT_ASSERT_VALUES_EQUAL(KqpSimpleExec(runtime, query), "<empty>");
+        const TString path = UniqueIndex ? "/Root/table/idx/indexImplTable" : "/Root/table";
+        const auto tableId = ResolveTableId(server, sender, path);
+        const auto shard = GetTableShards(server, sender, path).at(0);
+        UNIT_ASSERT_VALUES_EQUAL(CompactTable(runtime, shard, tableId, false).GetStatus(),
+            NKikimrTxDataShard::TEvCompactTableResult::OK);
+        RebootTablet(runtime, shard, sender);
+
+        TTestPipe pipe(runtime, shard);
+        TLockHandle lock(123, runtime.GetActorSystem(0));
+        TLockRowsHelper lockRows(runtime, pipe);
+        size_t firstDataPages = 0;
+        ui64 maxPageBytes = 0;
+        ui64 maxDataBytes = 0;
+        auto observer = runtime.AddObserver<NSharedCache::TEvRequest>([&](auto& ev) {
+            if (ev->Cookie != static_cast<ui64>(NSharedCache::ERequestTypeCookie::Transaction)
+                    || ev->Get()->PageCollection->Label().TabletID() != shard) {
+                return;
+            }
+            size_t dataPages = 0;
+            ui64 dataBytes = 0;
+            for (const auto& page : ev->Get()->Pages) {
+                if (page.Type == NTable::NPage::EPage::DataPage && page.Size >= payloadSize) {
+                    ++dataPages;
+                    dataBytes += page.Size;
+                    maxPageBytes = Max(maxPageBytes, page.Size);
+                }
+            }
+            if (!firstDataPages) {
+                firstDataPages = dataPages;
+            }
+            maxDataBytes = Max(maxDataBytes, dataBytes);
+        });
+
+        // Keys past the end of the part consume probes but no data pages. The first
+        // 32767 probes cover 128 real rows, leaving 7 MiB to exercise the byte limit.
+        constexpr ui32 firstRows = 128;
+        constexpr ui32 missingKeys = 32767 - firstRows;
+        // A different PK suffix still matches a unique prefix.
+        TKeysBuilder keys(2);
+        const i32 suffix = UniqueIndex ? 20 : 10;
+        std::move(keys).Add(0).Add(suffix);
+        for (ui32 i = 0; i < missingKeys; ++i) {
+            std::move(keys).Add(rowCount + i).Add(suffix);
+        }
+        for (ui32 key = 1; key < rowCount; ++key) {
+            std::move(keys).Add(key).Add(suffix);
+        }
+        auto request = lockRows.SendRequest(lock, tableId, std::move(keys).Build(), [](auto* req) {
+            req->Record.AddColumnIds(2);
+            req->Record.SetSkipAbsent(true);
+        });
+        auto result = lockRows.ExpectResult(request);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.LockedKeysSize(), rowCount);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.SkippedAbsentKeysSize(), missingKeys);
+        for (ui32 i = 0; i < missingKeys; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetSkippedAbsentKeys(i), i + 1);
+        }
+        for (ui32 i = 0; i < rowCount; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetLockedKeys(i), i == 0 ? 0 : i + missingKeys);
+        }
+        // The last probe may also fetch the page immediately after its key.
+        UNIT_ASSERT_GE(firstDataPages, firstRows);
+        UNIT_ASSERT_LE(firstDataPages, firstRows + 1);
+        // Later batches should be larger. Overlapping probes can charge a page
+        // repeatedly, and the final probe can touch a row and both neighbours.
+        UNIT_ASSERT_GT(maxDataBytes, firstDataPages * maxPageBytes);
+        UNIT_ASSERT_LE(maxDataBytes, 5_MB + 3 * maxPageBytes);
     }
 
     Y_UNIT_TEST(RequestCancelledOnSplit) {
@@ -529,6 +663,8 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         TPortManager pm;
 
         auto [runtime, server, sender] = TestCreateServer(pm);
+        auto* uploader = new NWilson::TFakeWilsonUploader();
+        runtime.RegisterService(NWilson::MakeWilsonUploaderId(), runtime.Register(uploader, 0), 0);
 
         UNIT_ASSERT_VALUES_EQUAL(
             KqpSchemeExec(runtime, R"(
@@ -558,7 +694,10 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         lockRows.ExpectNoResult();
 
         // Lock keys 3 and 2 by lock 3
-        auto req3 = lockRows.SendRequest(lock3, tableId, TKeysBuilder().Add(3).Add(2).Build());
+        auto trace = NWilson::TTraceId::NewTraceId(TWilsonTablet::TabletBasic, 4095);
+        const TString traceId(static_cast<const char*>(trace.GetTraceIdPtr()), trace.GetTraceIdSize());
+        auto req3 = lockRows.SendRequest(lock3, NKikimrDataEvents::PESSIMISTIC_EXCLUSIVE,
+            tableId, TKeysBuilder().Add(3).Add(2).Build(), {}, std::move(trace));
         lockRows.ExpectNoResult();
 
         UNIT_ASSERT_VALUES_EQUAL(
@@ -589,6 +728,13 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         // Perhaps unexpectedly the row 3 is still locked until the lock is broken or removed
         lockRows.ExpectNoResult();
+
+        // The earlier wait for the runtime lock succeeded before the persistent lock deadlocked.
+        UNIT_ASSERT(std::ranges::any_of(uploader->Spans, [&](const auto& span) {
+            return span.trace_id() == traceId && span.name() == "Wait for pessimistic lock"
+                && span.status().code() == NWilson::NTraceProto::Status::STATUS_CODE_ERROR
+                && span.status().message() == "STATUS_DEADLOCK";
+        }));
 
         // Reset the third lock (it will notify the long tx service and rollback datashard changes)
         lock3.Reset();
@@ -778,6 +924,81 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         // Drop the first lock, then lock 3 must succeed
         lock1.Reset();
         lockRows.ExpectResult(req3);
+    }
+
+    Y_UNIT_TEST(PessimisticLockWaitTrace) {
+        TPortManager pm;
+        auto [runtime, server, sender] = TestCreateServer(pm);
+        UNIT_ASSERT_VALUES_EQUAL(KqpSchemeExec(runtime,
+            "CREATE TABLE `/Root/table` (key int, value int, PRIMARY KEY (key));"), "SUCCESS");
+        const auto tableId = ResolveTableId(server, sender, "/Root/table");
+        const auto shards = GetTableShards(server, sender, "/Root/table");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
+
+        auto* uploader = new NWilson::TFakeWilsonUploader();
+        runtime.RegisterService(NWilson::MakeWilsonUploaderId(), runtime.Register(uploader, 0), 0);
+        TTestPipe pipe(runtime, shards.at(0));
+        TLockRowsHelper lockRows(runtime, pipe);
+        TWaitGraphInterceptor waitGraph(runtime);
+        THashMap<ui64, TString> traceIds;
+        auto send = [&](const TLockHandle& lock) {
+            auto trace = NWilson::TTraceId::NewTraceId(TWilsonTablet::TabletBasic, 4095);
+            TString id(static_cast<const char*>(trace.GetTraceIdPtr()), trace.GetTraceIdSize());
+            const auto requestId = lockRows.SendRequest(lock, NKikimrDataEvents::PESSIMISTIC_EXCLUSIVE,
+                tableId, TKeysBuilder().Add(1).Build(), {}, std::move(trace));
+            traceIds.emplace(requestId, std::move(id));
+            return requestId;
+        };
+
+        TLockHandle lock1(123, runtime.GetActorSystem(0));
+        TLockHandle lock2(234, runtime.GetActorSystem(0));
+        TLockHandle lock3(345, runtime.GetActorSystem(0));
+        TLockHandle lock4(456, runtime.GetActorSystem(0));
+        const auto req1 = send(lock1);
+        lockRows.ExpectResult(req1);
+        const auto req2 = send(lock2);
+        lockRows.ExpectNoResult();
+        const auto req3 = send(lock3);
+        lockRows.ExpectNoResult();
+        const auto req4 = send(lock4);
+        lockRows.ExpectNoResult();
+        UNIT_ASSERT_VALUES_EQUAL(waitGraph.ToString(), "234 -> 123\n345 -> 234\n456 -> 345\n");
+
+        auto finishedWaits = [&](ui64 requestId) {
+            const auto& id = traceIds.at(requestId);
+            return std::count_if(uploader->Spans.begin(), uploader->Spans.end(), [&](const auto& span) {
+                return span.trace_id() == id && span.name() == "Wait for pessimistic lock";
+            });
+        };
+
+        // Changing the predecessor must not end the last request's runtime wait.
+        lockRows.SendCancel(req3);
+        lockRows.ExpectNoResult();
+        UNIT_ASSERT_VALUES_EQUAL(waitGraph.ToString(), "234 -> 123\n456 -> 234\n");
+        UNIT_ASSERT_VALUES_EQUAL(finishedWaits(req3), 1);
+        UNIT_ASSERT_VALUES_EQUAL(finishedWaits(req4), 0);
+
+        // Once lock2 owns the row, lock4 starts a separate persistent wait.
+        lock1.Reset();
+        lockRows.ExpectResult(req2);
+        lockRows.ExpectNoResult();
+        UNIT_ASSERT_VALUES_EQUAL(waitGraph.ToString(), "456 -> 234\n");
+        UNIT_ASSERT_VALUES_EQUAL(finishedWaits(req4), 1);
+        lock2.Reset();
+        lockRows.ExpectResult(req4);
+        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+
+        UNIT_ASSERT(uploader->BuildTraceTrees());
+        auto checkWaits = [&](ui64 requestId, size_t count) {
+            auto& trace = uploader->Traces.at(traceIds.at(requestId));
+            auto parent = trace.Root.FindOne("Datashard.LockRows");
+            UNIT_ASSERT_C(parent, trace.ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(parent->get().FindAll("Wait for pessimistic lock").size(), count, trace.ToString());
+        };
+        checkWaits(req1, 0); // Free key.
+        checkWaits(req2, 1); // Persistent wait.
+        checkWaits(req3, 1); // Cancelled runtime wait.
+        checkWaits(req4, 2); // One runtime wait across both predecessors, then a persistent wait.
     }
 
     Y_UNIT_TEST(ImplicitCancellation) {
@@ -1292,8 +1513,8 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         }
         UNIT_ASSERT_VALUES_EQUAL(lockNodeIdxs.size(), 2u);
 
-        TLockHandle lock1(123, runtime.GetActorSystem(lockNodeIdxs[0]));
-        TLockHandle lock2(234, runtime.GetActorSystem(lockNodeIdxs[1]));
+        TLockHandle lock1(123, runtime.GetActorSystem(lockNodeIdxs[0]), TInstant::Seconds(123456));
+        TLockHandle lock2(234, runtime.GetActorSystem(lockNodeIdxs[1]), TInstant::Seconds(234567));
 
         TWaitGraphInterceptor waitGraph(runtime, /*suppressEvents=*/false);
 
@@ -1313,43 +1534,20 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         auto req4 = lockRows2.SendRequest(lock1, tableId, TKeysBuilder().Add(11).Build());
         lockRows2.ExpectNoResult();
 
+        // LongTxService should break the deadlock, aborting the request belonging to the youngest lock.
+        lockRows1.ExpectResult(req3, NKikimrDataEvents::TEvLockRowsResult::STATUS_DEADLOCK);
         UNIT_ASSERT_VALUES_EQUAL(
             waitGraph.ToString(),
-            "123 -> 234\n"
-            "234 -> 123\n");
+            "123 -> 234\n");
 
         runtime.SimulateSleep(TDuration::Seconds(1));
         for (size_t nodeIdx = 0; nodeIdx < runtime.GetNodeCount(); ++nodeIdx) {
-            // Check that the wait cycle is instantiated in the LongTxService on all nodes.
-            ui32 nodeId = runtime.GetNodeId(nodeIdx);
-            auto sender = runtime.AllocateEdgeActor(nodeIdx);
-            runtime.Send(
-                MakeLongTxServiceID(nodeId), sender,
-                new TEvLongTxService::TEvGetLockWaitGraph, nodeIdx, true);
-            auto result = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvGetLockWaitGraphResult>(sender);
-
-            TVector<std::pair<ui64, ui64>> edges;
-            for (const auto& edge : result->Get()->WaitEdges) {
-                edges.emplace_back(edge.Awaiter.LockId, edge.Blocker.LockId);
-            }
-            std::sort(edges.begin(), edges.end());
-            TStringBuilder wgStr;
-            for (auto& [a, b] : edges) {
-                wgStr << a << " -> " << b << "\n";
-            }
+            // Check that the wait edges are instantiated in the LongTxService on all nodes.
             UNIT_ASSERT_VALUES_EQUAL_C(
-                wgStr,
-                "123 -> 234\n"
-                "234 -> 123\n",
+                GetWaitGraphStr(runtime, nodeIdx),
+                "123 -> 234\n",
                 "with nodeIdx: " << nodeIdx);
         }
-
-        // break the wait by aborting the request belonging to the youngest lock
-        // TODO: LongTxService should detect the cycle and break it itself.
-        waitGraph.SendDeadlock(234, 123);
-
-        // The third operation should reply with the STATUS_DEADLOCK
-        lockRows1.ExpectResult(req3, NKikimrDataEvents::TEvLockRowsResult::STATUS_DEADLOCK);
 
         // Perhaps unexpectedly row 11 is still locked until the lock is broken or removed
         lockRows2.ExpectNoResult();
@@ -1837,6 +2035,464 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         // Lock (3, 1) by lock 1 (lock must be broken now)
         auto req3 = sendRequestWithUniq(lock1, TKeysBuilder(2).Add(3).Add(1).Build());
         lockRows.ExpectResult(req3, NKikimrDataEvents::TEvLockRowsResult::STATUS_LOCKS_BROKEN);
+    }
+
+    Y_UNIT_TEST(RandomizedDeadlockDetection) {
+        // Run several concurrent "transactions", each of them doing a few locking "rounds",
+        // with some idle timeout between them.
+        //
+        // Each round involves sending TEvLockRows requests to several random shards,
+        // each of them locking a few random rows. To successfully complete, a transaction
+        // must complete all rounds successfully, otherwise it is cancelled.
+        //
+        // The test checks that deadlocks are promptly detected and broken, and the system
+        // as a whole makes sufficient progress.
+
+        const ui64 RNG_SEED = 42;
+        const size_t NODE_COUNT = 5;
+        const size_t SHARD_COUNT = 10;
+        const size_t ROW_COUNT = 1000;
+        const size_t MAX_LOCKED_ROWS_PER_SHARD = ROW_COUNT / SHARD_COUNT / 10;
+        const size_t IN_FLIGHT_TXS = 10;
+        const size_t MIN_ROUNDS_PER_TX = 2;
+        const size_t MAX_ROUNDS_PER_TX = 3;
+        const ui64 MAX_IDLE_MS_BETWEEN_ROUNDS = 50;
+        const size_t REQUIRED_SUCCESSFUL_TXS = 300;
+        const size_t MAX_LOOP_ITERS = 5000;
+        const size_t MAX_TABLETS_REBOOTED_AT_ONCE = 3;
+        const size_t AVG_ROUNDS_BETWEEN_REBOOTS = 500;
+
+        UNIT_ASSERT_VALUES_EQUAL(ROW_COUNT % SHARD_COUNT, 0);
+
+        TPortManager pm;
+
+        TServerSettings serverSettings(pm.GetPort(2134));
+        serverSettings.SetDomainName("Root").SetUseRealThreads(false).SetNodeCount(NODE_COUNT);
+        auto [runtime, server, sender] = TestCreateServer(pm, serverSettings);
+
+        runtime.SetLogPriority(NKikimrServices::TX_DATASHARD, NLog::PRI_INFO);
+
+        {
+            // Create and populate the table.
+            TStringBuilder createQ;
+            createQ << "CREATE TABLE `/Root/table` (key Int32, value Int32, PRIMARY KEY (key))"
+                << " WITH (PARTITION_AT_KEYS = (";
+            for (size_t iShard = 1; iShard < SHARD_COUNT; ++iShard) {
+                if (iShard > 1) {
+                    createQ << ", ";
+                }
+                createQ << iShard * (ROW_COUNT / SHARD_COUNT);
+            }
+            createQ << "))";
+            UNIT_ASSERT_VALUES_EQUAL(KqpSchemeExec(runtime, createQ), "SUCCESS");
+
+            TStringBuilder upsertQ;
+            upsertQ << "UPSERT INTO `/Root/table` (key, value) VALUES ";
+            for (size_t i = 0; i < ROW_COUNT; ++i) {
+                if (i > 0) {
+                    upsertQ << ", ";
+                }
+                upsertQ << "(" << i << ", " << i << ")";
+            }
+            UNIT_ASSERT_VALUES_EQUAL(KqpSimpleExec(runtime, upsertQ), "<empty>");
+        }
+
+        const auto tableId = ResolveTableId(server, sender, "/Root/table");
+        const auto shards = GetTableShards(server, sender, "/Root/table");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), SHARD_COUNT);
+
+        ui64 nextLockId = 1;
+        TFastRng64 rng(RNG_SEED);
+
+        struct TMockTx {
+            const size_t NodeIdx;
+
+            TActorId EdgeActor;
+            TLockHandle Lock;
+
+            THashMap<ui64, TVector<int>> ShardToRows;
+            ui64 NextRequestId = 1;
+            THashMap<ui64, ui64> ReqIdToShardId;
+            THashMap<ui64, TMonotonic> ShardToRetryAt;
+
+            const size_t MaxRounds;
+            size_t CompletedRounds = 0;
+            TMonotonic StartNextRoundAt;
+
+            explicit TMockTx(size_t nodeIdx, size_t maxRounds)
+                : NodeIdx(nodeIdx), MaxRounds(maxRounds)
+            {}
+        };
+
+        TVector<NEvents::TDataEvents::TEvLockRowsResult::TPtr> arrivedResults;
+        auto observer = runtime.AddObserver<NEvents::TDataEvents::TEvLockRowsResult>(
+            [&](auto& ev) {
+                arrivedResults.push_back(std::move(ev));
+            });
+
+        TVector<TEvPipeCache::TEvDeliveryProblem::TPtr> deliveryProblems;
+        auto deliveryProblemObserver = runtime.AddObserver<TEvPipeCache::TEvDeliveryProblem>(
+            [&](auto& ev) {
+                deliveryProblems.push_back(std::move(ev));
+            });
+
+        auto pickRows = [&]() -> THashMap<size_t, TVector<int>> {
+            THashMap<size_t, TVector<int>> res;
+
+            TVector<size_t> shards(SHARD_COUNT);
+            std::iota(shards.begin(), shards.end(), 0);
+            Shuffle(shards.begin(), shards.end(), rng);
+            shards.resize(rng.Uniform(1, SHARD_COUNT + 1));
+
+            for (size_t iShard : shards) {
+                const size_t rowsPerShard = ROW_COUNT / SHARD_COUNT;
+                TVector<int> values(rowsPerShard);
+                std::iota(values.begin(), values.end(), rowsPerShard * iShard);
+                Shuffle(values.begin(), values.end(), rng);
+                values.resize(rng.Uniform(1, MAX_LOCKED_ROWS_PER_SHARD + 1));
+                res[iShard] = std::move(values);
+            }
+
+            return res;
+        };
+
+        THashMap<TActorId, TMockTx> actorToTxState;
+        size_t successfulTxs = 0;
+        size_t failedTxs = 0;
+        size_t rebootRounds = 0;
+        TMap<NKikimrDataEvents::TEvLockRowsResult_EStatus, size_t> responseStatusStats;
+
+        size_t loopIter = 0;
+        for (; loopIter < MAX_LOOP_ITERS; ++loopIter) {
+            // start new transactions
+            while (actorToTxState.size() < IN_FLIGHT_TXS && successfulTxs < REQUIRED_SUCCESSFUL_TXS) {
+                const size_t nodeIdx = rng.Uniform(NODE_COUNT);
+                TMockTx tx(nodeIdx, rng.Uniform(MIN_ROUNDS_PER_TX, MAX_ROUNDS_PER_TX + 1));
+                tx.EdgeActor = runtime.AllocateEdgeActor(nodeIdx);
+                ui64 lockId = nextLockId++;
+                tx.Lock = TLockHandle(lockId, runtime.GetActorSystem(nodeIdx), runtime.GetCurrentTime());
+                tx.StartNextRoundAt = runtime.GetCurrentMonotonicTime()
+                    + TDuration::MilliSeconds(rng.Uniform(MAX_IDLE_MS_BETWEEN_ROUNDS + 1));
+                auto actorId = tx.EdgeActor;
+                actorToTxState.emplace(actorId, std::move(tx));
+            }
+
+            if (actorToTxState.empty()) {
+                break;
+            }
+
+            auto sendRequest = [&](TMockTx& tx, ui64 shardId, const TVector<int>& rows) {
+                ui64 requestId = tx.NextRequestId++;
+
+                Cerr << "TX " << tx.Lock.GetLockId()
+                    << " sending request to shard: " << shardId
+                    << ", request id: " << requestId << Endl;
+
+                TVector<TCell> cells;
+                for (int row : rows) {
+                    cells.push_back(TCell::Make(row));
+                }
+                TSerializedCellMatrix matrix(cells, cells.size(), 1);
+
+                auto req = std::make_unique<NEvents::TDataEvents::TEvLockRows>(requestId);
+                req->Record.SetLockId(tx.Lock.GetLockId());
+                req->Record.SetLockNodeId(runtime.GetNodeId(tx.NodeIdx));
+                req->Record.SetLockMode(NKikimrDataEvents::PESSIMISTIC_EXCLUSIVE);
+                req->SetTableId(tableId);
+                req->Record.AddColumnIds(1);
+                req->Record.SetPayloadFormat(NKikimrDataEvents::FORMAT_CELLVEC);
+                req->SetCellMatrix(matrix.ReleaseBuffer());
+
+                runtime.Send(
+                    MakePipePerNodeCacheID(EPipePerNodeCache::Leader),
+                    tx.EdgeActor,
+                    new TEvPipeCache::TEvForward(req.release(), shardId, true),
+                    tx.NodeIdx);
+                tx.ReqIdToShardId[requestId] = shardId;
+            };
+
+            // Start new rounds for idle transactions
+            for (auto& [_, tx] : actorToTxState) {
+                if (!tx.ShardToRows.empty() || runtime.GetCurrentMonotonicTime() < tx.StartNextRoundAt) {
+                    continue;
+                }
+
+                auto shardIdxToRows = pickRows();
+                size_t totalRows = 0;
+                for (auto& [idx, rows] : shardIdxToRows) {
+                    totalRows += rows.size();
+                    tx.ShardToRows[shards[idx]] = std::move(rows);
+                }
+                Cerr << "TX " << tx.Lock.GetLockId()
+                    << " round: " << tx.CompletedRounds << " of " << tx.MaxRounds
+                    << " shards: " << shardIdxToRows.size() << " rows: " << totalRows
+                    << " actor: " << tx.EdgeActor << Endl;
+
+                for (const auto& [shard, shardRows] : tx.ShardToRows) {
+                    sendRequest(tx, shard, shardRows);
+                }
+            }
+
+            // Retry requests to unavailable shards
+            for (auto& [_, tx] : actorToTxState) {
+                for (auto it = tx.ShardToRetryAt.begin(); it != tx.ShardToRetryAt.end(); ) {
+                    if (it->second > runtime.GetCurrentMonotonicTime())  {
+                        ++it;
+                        continue;
+                    }
+                    ui64 shard = it->first;
+                    auto reqIt = tx.ShardToRows.find(shard);
+                    if (reqIt != tx.ShardToRows.end()) {
+                        sendRequest(tx, shard, reqIt->second);
+                    }
+                    tx.ShardToRetryAt.erase(it++);
+                }
+            }
+
+            runtime.DispatchEvents({}, TDuration::MilliSeconds(1));
+
+            auto resultsThisCycle = std::move(arrivedResults);
+            arrivedResults.clear();
+
+            for (auto& ev : resultsThisCycle) {
+                auto txIt = actorToTxState.find(ev->Recipient);
+                if (txIt == actorToTxState.end()) {
+                    continue;
+                }
+                auto& tx = txIt->second;
+
+                auto requestId = ev->Get()->Record.GetRequestId();
+                Cerr << "TX " << tx.Lock.GetLockId()
+                    << " got response, request id: " << requestId << Endl;
+
+                auto shardIt = tx.ReqIdToShardId.find(requestId);
+                if (shardIt == tx.ReqIdToShardId.end()) {
+                    continue;
+                }
+                ui64 shard = shardIt->second;
+
+                tx.ReqIdToShardId.erase(shardIt);
+                tx.ShardToRows.erase(shard);
+                tx.ShardToRetryAt.erase(shard);
+
+                auto status = ev->Get()->Record.GetStatus();
+                ++responseStatusStats[status];
+
+                if (status == NKikimrDataEvents::TEvLockRowsResult::STATUS_SUCCESS) {
+                    if (tx.ShardToRows.empty()) {
+                        ++tx.CompletedRounds;
+                        if (tx.CompletedRounds >= tx.MaxRounds) {
+                            Cerr << "TX " << tx.Lock.GetLockId() << " succeeded" << Endl;
+                            actorToTxState.erase(txIt);
+                            ++successfulTxs;
+                        }
+                    }
+                } else {
+                    Cerr << "TX " << tx.Lock.GetLockId() << " failed" << Endl;
+                    for (const auto& [pendingReqId, shardId] : tx.ReqIdToShardId) {
+                        auto cancelEv = std::make_unique<NEvents::TDataEvents::TEvLockRowsCancel>(
+                            pendingReqId);
+                        runtime.Send(
+                            MakePipePerNodeCacheID(EPipePerNodeCache::Leader),
+                            tx.EdgeActor,
+                            new TEvPipeCache::TEvForward(cancelEv.release(), shardId, true),
+                            tx.NodeIdx);
+                    }
+                    actorToTxState.erase(txIt);
+                    ++failedTxs;
+                }
+            }
+
+            auto deliveryProblemsThisCycle = std::exchange(deliveryProblems, {});
+            for (auto& ev : deliveryProblemsThisCycle) {
+                auto txIt = actorToTxState.find(ev->Recipient);
+                if (txIt == actorToTxState.end()) {
+                    continue;
+                }
+                auto& tx = txIt->second;
+
+                ui64 tabletId = ev->Get()->TabletId;
+                if (!tx.ShardToRows.contains(tabletId)) {
+                    continue;
+                }
+
+                const bool emplaced = tx.ShardToRetryAt.emplace(
+                    tabletId,
+                    runtime.GetCurrentMonotonicTime()
+                        + TDuration::MilliSeconds(rng.Uniform(MAX_IDLE_MS_BETWEEN_ROUNDS + 1))).second;
+                if (emplaced) {
+                    Cerr << "TX " << tx.Lock.GetLockId() << " delivery problem to shard " << tabletId << Endl;
+                }
+            }
+
+            if (rng.Uniform(AVG_ROUNDS_BETWEEN_REBOOTS) == 0) {
+                ++rebootRounds;
+                // Reboot numTablets random tablets
+                const size_t numTablets = rng.Uniform(1, MAX_TABLETS_REBOOTED_AT_ONCE + 1);
+                for (size_t i = 0; i < numTablets; ++i) {
+                    ui64 tabletId = shards[rng.Uniform(shards.size())];
+                    Cerr << "Rebooting tablet " << tabletId << Endl;
+                    ForwardToTablet(runtime, tabletId, sender, new TEvents::TEvPoison);
+                }
+            }
+        }
+
+        Cerr << "Loop iterations: " << loopIter << Endl
+            << "Successful transactions: " << successfulTxs << Endl
+            << "Failed transactions: " << failedTxs << Endl
+            << "Reboot rounds: " << rebootRounds << Endl;
+        Cerr << "Response status counts:" << Endl;
+        for (const auto& [status, count] : responseStatusStats) {
+            Cerr << status << ": " << count << Endl;
+        }
+
+        UNIT_ASSERT_C(
+            actorToTxState.empty(),
+            "Wait graph:\n" << GetWaitGraphStr(runtime, 0));
+        UNIT_ASSERT(responseStatusStats[NKikimrDataEvents::TEvLockRowsResult::STATUS_DEADLOCK] > 0);
+    }
+
+    Y_UNIT_TEST(RowSkips) {
+        TPortManager pm;
+
+        auto [runtime, server, sender] = TestCreateServer(pm);
+
+        UNIT_ASSERT_VALUES_EQUAL(
+            KqpSchemeExec(runtime, R"(
+                CREATE TABLE `/Root/table` (key int, value int, PRIMARY KEY (key));
+            )"),
+            "SUCCESS");
+
+        UNIT_ASSERT_VALUES_EQUAL(
+            KqpSimpleExec(runtime, R"(
+                UPSERT INTO `/Root/table` (key, value) VALUES (1, 100), (2, 200), (3, 300);
+            )"),
+            "<empty>");
+
+        const auto tableId = ResolveTableId(server, sender, "/Root/table");
+        const auto shards = GetTableShards(server, sender, "/Root/table");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
+
+        TTestPipe pipe(runtime, shards.at(0));
+
+        TLockHandle lock1(123, runtime.GetActorSystem(0));
+        TLockHandle lock2(234, runtime.GetActorSystem(0));
+        TLockRowsHelper lockRows(runtime, pipe);
+
+        TWaitGraphInterceptor waitGraph(runtime);
+
+        // Acquire snapshot for the second lock request.
+        auto snapshot = AcquireReadSnapshot(runtime, "/Root");
+
+        // Lock key 2 by lock 123.
+        auto req1 = lockRows.SendRequest(lock1, tableId, TKeysBuilder().Add(2).Build());
+        lockRows.ExpectResult(req1);
+
+        // Delete key 3.
+        UNIT_ASSERT_VALUES_EQUAL(
+            KqpSimpleExec(runtime, R"(
+                DELETE FROM `/Root/table` WHERE key = 3;
+            )"),
+            "<empty>");
+
+        // Lock key 5 by lock 234
+        auto req2 = lockRows.SendRequest(lock2, tableId, TKeysBuilder().Add(5).Build());
+        lockRows.ExpectResult(req2);
+
+        // Try locking keys 1, 2, 3, 4 by lock 234.
+        auto skippingReq = lockRows.SendRequest(
+            lock2, tableId, TKeysBuilder().Add(1).Add(2).Add(3).Add(4).Add(5).Build(),
+            [&](NEvents::TDataEvents::TEvLockRows* ev) {
+                ev->Record.MutableSnapshot()->SetStep(snapshot.Step);
+                ev->Record.MutableSnapshot()->SetTxId(snapshot.TxId);
+                ev->Record.SetSkipLocked(true);
+                ev->Record.SetSkipAbsent(true);
+            });
+        auto res = lockRows.ExpectResult(skippingReq);
+
+        // Key 1 was locked because it is present, and key 5 was locked because it was
+        // previously locked by the same transaction.
+        UNIT_ASSERT_VALUES_EQUAL(
+            JoinSeq(",", res->Record.GetLockedKeys()),
+            "0,4");
+
+        // Key 2 was skipped because it was previously locked by req1
+        UNIT_ASSERT_VALUES_EQUAL(
+            JoinSeq(",", res->Record.GetSkippedLockedKeys()),
+            "1");
+
+        // Key 3 was skipped because it was deleted, and key 4 was skipped because it was absent.
+        UNIT_ASSERT_VALUES_EQUAL(
+            JoinSeq(",", res->Record.GetSkippedAbsentKeys()),
+            "2,3");
+
+        // Key 3 was deleted after the snapshot, but it is not in ModifiedKeys because we skipped it.
+        UNIT_ASSERT_VALUES_EQUAL(
+            JoinSeq(",", res->Record.GetModifiedKeys()),
+            "");
+    }
+
+    Y_UNIT_TEST(SkipAbsentWithOwnUncommittedWrite) {
+        TPortManager pm;
+
+        auto [runtime, server, sender] = TestCreateServer(pm);
+
+        TShardedTableOptions opts;
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", opts);
+        const auto& columns = opts.Columns_;
+        const ui64 shard = shards.at(0);
+
+        UNIT_ASSERT_VALUES_EQUAL(
+            KqpSimpleExec(runtime, R"(
+                UPSERT INTO `/Root/table-1` (key, value) VALUES (1, 100), (2, 200);
+            )"),
+            "<empty>");
+
+        const ui64 lockTxId = 1234567890001;
+        const ui64 lockNodeId = runtime.GetNodeId(0);
+        TLockHandle lock(lockTxId, runtime.GetActorSystem(0));
+
+        // Uncommitted upsert of key 5 by our lock, without any pessimistic row lock
+        // (similar to writes with the KqpDisablePessimisticLocks pragma).
+        UncommittedWrite(runtime, sender, shard, tableId, columns, lockTxId, lockNodeId, 5, 500, 0, 0);
+
+        TTestPipe pipe(runtime, shards.at(0));
+        TLockRowsHelper lockRows(runtime, pipe);
+
+        // Lock keys 1, 3, 5, 6 with skipAbsent:
+        // - key 1 is present and must be locked
+        // - key 3 is absent and must be skipped
+        // - key 5 has our own uncommitted write and must be locked, not skipped
+        // - key 6 is absent and must be skipped
+        auto req = lockRows.SendRequest(
+            lock, tableId, TKeysBuilder().Add(1).Add(3).Add(5).Add(6).Build(),
+            [](NEvents::TDataEvents::TEvLockRows* ev) {
+                ev->Record.SetSkipAbsent(true);
+            });
+        auto res = lockRows.ExpectResult(req);
+
+        UNIT_ASSERT_VALUES_EQUAL(
+            JoinSeq(",", res->Record.GetLockedKeys()),
+            "0,2");
+        UNIT_ASSERT_VALUES_EQUAL(
+            JoinSeq(",", res->Record.GetSkippedAbsentKeys()),
+            "1,3");
+
+        // A subsequent request for key 5 must hit the fast path for keys already
+        // locked by the same lock.
+        auto req2 = lockRows.SendRequest(
+            lock, tableId, TKeysBuilder().Add(5).Build(),
+            [](NEvents::TDataEvents::TEvLockRows* ev) {
+                ev->Record.SetSkipAbsent(true);
+            });
+        auto res2 = lockRows.ExpectResult(req2);
+
+        UNIT_ASSERT_VALUES_EQUAL(
+            JoinSeq(",", res2->Record.GetLockedKeys()),
+            "0");
+        UNIT_ASSERT_VALUES_EQUAL(
+            JoinSeq(",", res2->Record.GetSkippedAbsentKeys()),
+            "");
     }
 
 } // Y_UNIT_TEST_SUITE(DataShardLockRows)

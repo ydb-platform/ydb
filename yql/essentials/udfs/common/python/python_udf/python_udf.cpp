@@ -82,9 +82,11 @@ public:
         }
 #endif
 
-        char executableVar[] = "executable"; // PySys_{Get,Set}Object take a non-const char* arg
-        TPyObjectPtr pyExecutableStr = PyRepr(GetExecPath().data());
-        Y_ABORT_UNLESS(PySys_SetObject(executableVar, pyExecutableStr.Get()) >= 0, "Can't set sys.executable");
+        {
+            char executableVar[] = "executable"; // PySys_{Get,Set}Object take a non-const char* arg
+            TPyObjectPtr pyExecutableStr = PyRepr(GetExecPath().data());
+            Y_ABORT_UNLESS(PySys_SetObject(executableVar, pyExecutableStr.Get()) >= 0, "Can't set sys.executable");
+        }
 
         if (Standalone_) {
             PyEval_InitThreads();
@@ -121,7 +123,8 @@ public:
         try {
             auto typeHelper = builder.TypeInfoHelper();
             if (ETypeKind::Callable != typeHelper->GetTypeKind(userType)) {
-                return builder.SetError(TStringRef::Of("Expected callable type"));
+                builder.SetError(TStringRef::Of("Expected callable type"));
+                return;
             }
 
             const auto pos = builder.GetSourcePosition();
@@ -172,7 +175,7 @@ void NKikimr::NUdf::RegisterYqlPythonUdf(
     } else {
         registrator.AddModule(
             moduleName,
-            NKikimr::NUdf::GetYqlPythonUdfModule(resourceName, pythonFlavor, true));
+            NKikimr::NUdf::GetYqlPythonUdfModule(resourceName, pythonFlavor, /*standalone=*/true));
     }
 }
 

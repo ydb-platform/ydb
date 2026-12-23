@@ -11,31 +11,34 @@ private:
     std::shared_ptr<NResourceBroker::NSubscribe::TResourcesGuard> ResourcesGuard;
 
     TResourceContainer(T&& value)
-        : Value(std::move(value)) {
+        : Value(std::move(value))
+    {
     }
 
 public:
     const T& GetValue() const {
-        AFL_VERIFY(Value);
+        YDB_LOG_VERIFY(Value);
         return *Value;
     }
 
     T ExtractValue() {
-        AFL_VERIFY(Value);
+        YDB_LOG_VERIFY(Value);
         T value = std::move(*Value);
         Value.reset();
         return value;
     }
 
     std::shared_ptr<NResourceBroker::NSubscribe::TResourcesGuard> ExtractResourcesGuard() {
-        AFL_VERIFY(ResourcesGuard);
+        YDB_LOG_VERIFY(ResourcesGuard);
         return std::move(ResourcesGuard);
     }
 
     TResourceContainer(TResourceContainer<T>&& other)
         : Value(std::move(other.Value))
-        , ResourcesGuard(std::move(other.ResourcesGuard)) {
+        , ResourcesGuard(std::move(other.ResourcesGuard))
+    {
     }
+
     TResourceContainer& operator=(TResourceContainer<T>&& other) {
         std::swap(Value, other.Value);
         std::swap(ResourcesGuard, other.ResourcesGuard);
@@ -44,13 +47,14 @@ public:
 
     TResourceContainer(T&& value, std::shared_ptr<NResourceBroker::NSubscribe::TResourcesGuard>&& guard)
         : Value(std::move(value))
-        , ResourcesGuard(std::move(guard)) {
-        AFL_VERIFY(ResourcesGuard);
+        , ResourcesGuard(std::move(guard))
+    {
+        YDB_LOG_VERIFY(ResourcesGuard);
     }
 
     ~TResourceContainer() {
         if (!Value) {
-            AFL_VERIFY(!ResourcesGuard);
+            YDB_LOG_VERIFY(!ResourcesGuard);
         }
     }
 

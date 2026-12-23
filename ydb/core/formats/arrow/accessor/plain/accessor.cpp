@@ -6,6 +6,7 @@
 #include <ydb/core/formats/arrow/splitter/simple.h>
 
 #include <ydb/library/formats/arrow/simple_arrays_cache.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor {
 
@@ -13,17 +14,9 @@ std::optional<ui64> TTrivialArray::DoGetRawSize() const {
     return NArrow::GetArrayDataSize(Array);
 }
 
-std::shared_ptr<arrow::Scalar> TTrivialArray::DoGetMaxScalar() const {
-    auto minMaxPos = NArrow::FindMinMaxPosition(Array);
-    return NArrow::TStatusValidator::GetValid(Array->GetScalar(minMaxPos.second));
-}
 
 TMinMax TTrivialArray::DoGetMinMaxScalars() const {
-    auto minMaxPos = NArrow::FindMinMaxPosition(Array);
-    TMinMax result;
-    result.Min = NArrow::TStatusValidator::GetValid(Array->GetScalar(minMaxPos.first));
-    result.Max = NArrow::TStatusValidator::GetValid(Array->GetScalar(minMaxPos.second));
-    return result;
+    return TMinMax::Compute(Array);
 }
 
 ui32 TTrivialArray::DoGetValueRawBytes() const {
@@ -40,18 +33,18 @@ void TTrivialArray::Reallocate() {
 
 std::shared_ptr<arrow::Array> TTrivialArray::BuildArrayFromOptionalScalar(
     const std::shared_ptr<arrow::Scalar>& scalar, const std::shared_ptr<arrow::DataType>& typePtr) {
-    AFL_VERIFY(!!typePtr);
+    YDB_LOG_VERIFY_OR_THROW(!!typePtr);
     if (scalar) {
-        AFL_VERIFY(scalar->type->id() == typePtr->id());
+        YDB_LOG_VERIFY_OR_THROW(scalar->type->id() == typePtr->id());
         return BuildArrayFromScalar(scalar);
     } else {
-        return TStatusValidator::GetValid(arrow::MakeArrayOfNull(typePtr, 1));
+        return TStatusValidator::GetValidOrThrow(arrow::MakeArrayOfNull(typePtr, 1));
     }
 }
 
 std::optional<bool> TTrivialArray::DoCheckOneValueAccessor(std::shared_ptr<arrow::Scalar>& value) const {
     if (Array->length() == 1) {
-        value = TStatusValidator::GetValid(Array->GetScalar(0));
+        value = TStatusValidator::GetValidOrThrow(Array->GetScalar(0));
         return true;
     }
     return {};
@@ -87,7 +80,7 @@ IChunkedArray::TLocalDataAddress TTrivialChunkedArray::DoGetLocalData(
     std::optional<IChunkedArray::TLocalDataAddress> result;
     TChunkAccessor accessor(Array, result);
     SelectChunk(chunkCurrent, position, accessor);
-    AFL_VERIFY(result);
+    YDB_LOG_VERIFY_OR_THROW(result);
     return *result;
 }
 
@@ -100,42 +93,9 @@ std::optional<ui64> TTrivialChunkedArray::DoGetRawSize() const {
 }
 
 TMinMax TTrivialChunkedArray::DoGetMinMaxScalars() const {
-    TMinMax result;
-    for (auto&& i : Array->chunks()) {
-        if (!i->length()) {
-            continue;
-        }
-        auto minMaxPos = NArrow::FindMinMaxPosition(i);
-        auto scalarMin = NArrow::TStatusValidator::GetValid(i->GetScalar(minMaxPos.first));
-        auto scalarMax = NArrow::TStatusValidator::GetValid(i->GetScalar(minMaxPos.second));
-
-        if (!result.Max || ScalarCompare(result.Max, scalarMax) < 0) {
-            result.Max = scalarMax;
-        }
-
-        if (!result.Min || ScalarCompare(result.Min, scalarMin) > 0) {
-            result.Min = scalarMin;
-        }
-    }
-
-    return result;
+    return TMinMax::Compute(Array);
 }
 
-std::shared_ptr<arrow::Scalar> TTrivialChunkedArray::DoGetMaxScalar() const {
-    std::shared_ptr<arrow::Scalar> result;
-    for (auto&& i : Array->chunks()) {
-        if (!i->length()) {
-            continue;
-        }
-        auto minMaxPos = NArrow::FindMinMaxPosition(i);
-        auto scalarCurrent = NArrow::TStatusValidator::GetValid(i->GetScalar(minMaxPos.second));
-        if (!result || ScalarCompare(result, scalarCurrent) < 0) {
-            result = scalarCurrent;
-        }
-    }
-
-    return result;
-}
 
 ui32 TTrivialChunkedArray::DoGetValueRawBytes() const {
     ui32 result = 0;

@@ -4,6 +4,7 @@ SIZE(SMALL)
 
 SRCS(
     meta_cache_ut.cpp
+    meta_capabilities_ut.cpp
     meta_support_links_ut.cpp
     meta_ut.cpp
 )
@@ -11,6 +12,10 @@ SRCS(
 PEERDIR(
     ydb/mvp/core
     ydb/core/testlib/actors
+)
+
+DATA(
+    arcadia/ydb/mvp/meta/examples
 )
 
 END()

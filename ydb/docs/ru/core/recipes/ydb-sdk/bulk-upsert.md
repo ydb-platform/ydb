@@ -12,6 +12,90 @@
 
 {% list tabs %}
 
+- C++
+
+  {% list tabs %}
+
+  - Native SDK
+
+    ```cpp
+    #include <ydb-cpp-sdk/client/table/table.h>
+
+    void BulkUpsertLogs(const NYdb::TDriver& driver) {
+      NYdb::NTable::TTableClient client(driver);
+
+      constexpr int kBatchSize = 1000;
+      NYdb::TValueBuilder rowsBuilder;
+      rowsBuilder.BeginList();
+      for (int i = 0; i < kBatchSize; ++i) {
+          rowsBuilder.AddListItem()
+              .BeginStruct()
+              .AddMember("App").Utf8("App_" + std::to_string(i / 256))
+              .AddMember("Host").Utf8("192.168.0." + std::to_string(i % 256))
+              .AddMember("Timestamp")
+                  .Timestamp(TInstant::Now() + TDuration::Seconds(i))
+              .AddMember("HttpCode").Uint32(static_cast<uint32_t>(i % 113 == 0 ? 404 : 200))
+              .AddMember("Message")
+                  .Utf8(i % 3 == 0 ? "GET / HTTP/1.1" : "GET /images/logo.png HTTP/1.1")
+              .EndStruct();
+      }
+      rowsBuilder.EndList();
+
+      NYdb::TValue rows = rowsBuilder.Build();
+
+      NYdb::NStatusHelpers::ThrowOnError(client.RetryOperationSync(
+          [&rows](NYdb::NTable::TTableClient& client) {
+              return client.BulkUpsert("/local/bulk_upsert_example", NYdb::TValue{rows}).GetValueSync();
+          },
+          NYdb::NTable::TRetryOperationSettings()
+              .Idempotent(true)
+      ));
+    }
+    ```
+
+  - userver
+
+    ```cpp
+    #include <userver/ydb/io/supported_types.hpp>
+    #include <userver/ydb/table.hpp>
+
+    struct LogMessage final {
+        ydb::Utf8 App;
+        ydb::Utf8 Host;
+        std::chrono::system_clock::time_point Timestamp;
+        std::uint32_t HttpCode;
+        ydb::Utf8 Message;
+    };
+
+    void BulkUpsertLogs(ydb::TableClient& client) {
+        constexpr int kBatchSize = 1000;
+        std::vector<LogMessage> rows;
+        rows.reserve(kBatchSize);
+
+        for (int i = 0; i < kBatchSize; ++i) {
+            rows.push_back({
+                .App = ydb::Utf8{"App_" + std::to_string(i / 256)},
+                .Host = ydb::Utf8{"192.168.0." + std::to_string(i % 256)},
+                .Timestamp = std::chrono::system_clock::now() + std::chrono::seconds{i},
+                .HttpCode = static_cast<std::uint32_t>(i % 113 == 0 ? 404 : 200),
+                .Message = ydb::Utf8{
+                    i % 3 == 0 ? "GET / HTTP/1.1" : "GET /images/logo.png HTTP/1.1"
+                },
+            });
+        }
+
+        client.BulkUpsert(
+            "/local/bulk_upsert_example",
+            rows,
+            ydb::OperationSettings{
+                .is_idempotent = true,
+            }
+        );
+    }
+    ```
+
+  {% endlist %}
+
 - Go
 
   {% list tabs %}
@@ -234,87 +318,167 @@
 
 - Java
 
+  Пакетная вставка через `BulkUpsert` эффективнее транзакционного YQL для больших объёмов данных. Для небольших наборов строк см. [UPSERT](./upsert.md). Структура таблицы описана в разделе [Таблицы](../../concepts/datamodel/table.md).
+
   {% list tabs %}
 
   - Native SDK
 
     ```java
-    private static final String TABLE_NAME = "bulk_upsert";
-    private static final int BATCH_SIZE = 1000;
-    
-    public static void main(String[] args) {
-      String connectionString = args[0];
-    
-      try (GrpcTransport transport = GrpcTransport.forConnectionString(connectionString)
-              .withAuthProvider(NopAuthProvider.INSTANCE) // анонимная аутентификация
-              .build()) {
-    
-          // Для bulk upsert необходимо использовать полный путь к таблице
-          String tablePath = transport.getDatabase() + "/" + TABLE_NAME;
-          try (TableClient tableClient = TableClient.newClient(transport).build()) {
-              SessionRetryContext retryCtx = SessionRetryContext.create(tableClient).build();
-              execute(retryCtx, tablePath);
-          }
-      }
-    }
-    
-    public static void execute(SessionRetryContext retryCtx, String tablePath) {
-      // описание таблицы
-      StructType structType = StructType.of(
-          "app", PrimitiveType.Text,
-          "timestamp", PrimitiveType.Timestamp,
-          "host", PrimitiveType.Text,
-          "http_code", PrimitiveType.Uint32,
-          "message", PrimitiveType.Text
-      );
-    
-      // генерация пакета записей
-      List<Value<?>> list = new ArrayList<>(50);
-      for (int i = 0; i < BATCH_SIZE; i += 1) {
-          // добавление новой строки в виде значения-структуры
-          list.add(structType.newValue(
-              "app", PrimitiveValue.newText("App_" + i / 256),
-              "timestamp", PrimitiveValue.newTimestamp(Instant.now().plusSeconds(i)),
-              "host", PrimitiveValue.newText("192.168.0." + i % 256),
-              "http_code", PrimitiveValue.newUint32(i % 113 == 0 ? 404 : 200),
-              "message", PrimitiveValue.newText(i % 3 == 0 ? "GET / HTTP/1.1" : "GET /images/logo.png HTTP/1.1")
-          ));
-      }
-    
-      // Create list of structs
-      ListValue rows = ListType.of(structType).newValue(list);
-      // Do retry operation on errors with best effort
-      retryCtx.supplyStatus(
-          session -> session.executeBulkUpsert(tablePath, rows, new BulkUpsertSettings())
-      ).join().expectSuccess("bulk upsert problem");
+    import java.time.Instant;
+    import java.util.ArrayList;
+    import java.util.List;
+
+    import tech.ydb.auth.NopAuthProvider;
+    import tech.ydb.common.transaction.TxMode;
+    import tech.ydb.core.grpc.GrpcTransport;
+    import tech.ydb.query.QueryClient;
+    import tech.ydb.query.result.ResultSetReader;
+    import tech.ydb.query.tools.QueryReader;
+    import tech.ydb.query.tools.SessionRetryContext;
+    import tech.ydb.table.TableClient;
+    import tech.ydb.table.query.Params;
+    import tech.ydb.table.settings.BulkUpsertSettings;
+    import tech.ydb.table.values.ListType;
+    import tech.ydb.table.values.ListValue;
+    import tech.ydb.table.values.PrimitiveType;
+    import tech.ydb.table.values.PrimitiveValue;
+    import tech.ydb.table.values.StructType;
+    import tech.ydb.table.values.Value;
+
+    public class BulkUpsertExample {
+        private static final String TABLE_NAME = "bulk_upsert";
+        private static final int BATCH_SIZE = 1000;
+
+        public static void main(String[] args) {
+            String connectionString = System.getenv().getOrDefault(
+                    "YDB_CONNECTION_STRING", "grpc://localhost:2136/local");
+
+            try (GrpcTransport transport = GrpcTransport.forConnectionString(connectionString)
+                    .withAuthProvider(NopAuthProvider.INSTANCE)
+                    .build();
+                 QueryClient queryClient = QueryClient.newClient(transport).build();
+                 TableClient tableClient = TableClient.newClient(transport).build()) {
+
+                SessionRetryContext queryRetry = SessionRetryContext.create(queryClient).build();
+                SessionRetryContext tableRetry = SessionRetryContext.create(tableClient).build();
+
+                // Создаём таблицу для пакетной вставки
+                queryRetry.supplyResult(session -> QueryReader.readFrom(session.createQuery("""
+                        CREATE TABLE IF NOT EXISTS bulk_upsert (
+                            app Text,
+                            timestamp Timestamp,
+                            host Text,
+                            http_code Uint32,
+                            message Text,
+                            PRIMARY KEY (app, timestamp, host)
+                        );
+                        """, TxMode.NONE, Params.empty())
+                )).join().getValue();
+
+                // Полный путь к таблице: /local/bulk_upsert
+                String tablePath = transport.getDatabase() + "/" + TABLE_NAME;
+
+                StructType rowType = StructType.of(
+                        "app", PrimitiveType.Text,
+                        "timestamp", PrimitiveType.Timestamp,
+                        "host", PrimitiveType.Text,
+                        "http_code", PrimitiveType.Uint32,
+                        "message", PrimitiveType.Text
+                );
+
+                // Генерация пакета записей
+                List<Value<?>> rows = new ArrayList<>(BATCH_SIZE);
+                for (int i = 0; i < BATCH_SIZE; i++) {
+                    rows.add(rowType.newValue(
+                            "app", PrimitiveValue.newText("App_" + i / 256),
+                            "timestamp", PrimitiveValue.newTimestamp(Instant.now().plusSeconds(i)),
+                            "host", PrimitiveValue.newText("192.168.0." + i % 256),
+                            "http_code", PrimitiveValue.newUint32(i % 113 == 0 ? 404 : 200),
+                            "message", PrimitiveValue.newText(
+                                    i % 3 == 0 ? "GET / HTTP/1.1" : "GET /images/logo.png HTTP/1.1")
+                    ));
+                }
+
+                ListValue batch = ListType.of(rowType).newValue(rows);
+
+                // Пакетная вставка без атомарности всего батча
+                tableRetry.supplyStatus(session ->
+                        session.executeBulkUpsert(tablePath, batch, new BulkUpsertSettings())
+                ).join().expectSuccess("bulk upsert failed");
+
+                // Проверка количества строк
+                QueryReader countReader = queryRetry.supplyResult(session -> QueryReader.readFrom(
+                        session.createQuery(
+                                "SELECT COUNT(*) AS cnt FROM bulk_upsert", TxMode.NONE, Params.empty())
+                )).join().getValue();
+
+                ResultSetReader rs = countReader.getResultSet(0);
+                if (rs.next()) {
+                    System.out.println("Строк в таблице bulk_upsert: " + rs.getColumn("cnt").getUint64());
+                }
+            }
+        }
     }
     ```
 
   - JDBC
 
     ```java
-    private static final int BATCH_SIZE = 1000;
-    
-    public static void main(String[] args) {
-        String connectionUrl = args[0];
-    
-        try (Connection conn = DriverManager.getConnection(connectionUrl)) {
-            try (PreparedStatement ps = conn.prepareStatement(
-                    "BULK UPSERT INTO bulk_upsert (app, timestamp, host, http_code, message) VALUES (?, ?, ?, ?, ?);"
-            )) {
-                for (int i = 0; i < BATCH_SIZE; i += 1) {
-                    ps.setString(1, "App_" + String.valueOf(i / 256));
-                    ps.setTimestamp(2, Timestamp.from(Instant.now().plusSeconds(i)));
-                    ps.setString(3, "192.168.0." + i % 256);
-                    ps.setLong(4,i % 113 == 0 ? 404 : 200);
-                    ps.setString(5, i % 3 == 0 ? "GET / HTTP/1.1" : "GET /images/logo.png HTTP/1.1");
-                    ps.addBatch();
+    import java.sql.Connection;
+    import java.sql.DriverManager;
+    import java.sql.PreparedStatement;
+    import java.sql.ResultSet;
+    import java.sql.SQLException;
+    import java.sql.Statement;
+    import java.sql.Timestamp;
+    import java.time.Instant;
+
+    public class JdbcBulkUpsertExample {
+        private static final int BATCH_SIZE = 1000;
+
+        public static void main(String[] args) throws SQLException {
+            String url = System.getenv().getOrDefault(
+                    "YDB_JDBC_URL", "jdbc:ydb:grpc://localhost:2136/local");
+
+            try (Connection conn = DriverManager.getConnection(url)) {
+                try (Statement stmt = conn.createStatement()) {
+                    stmt.execute("""
+                            CREATE TABLE IF NOT EXISTS bulk_upsert (
+                                app Text,
+                                timestamp Timestamp,
+                                host Text,
+                                http_code Uint32,
+                                message Text,
+                                PRIMARY KEY (app, timestamp, host)
+                            );
+                            """);
                 }
-    
-                ps.executeBatch();
+
+                String bulkSql = """
+                        BULK UPSERT INTO bulk_upsert (app, timestamp, host, http_code, message)
+                        VALUES (?, ?, ?, ?, ?);
+                        """;
+
+                try (PreparedStatement ps = conn.prepareStatement(bulkSql)) {
+                    for (int i = 0; i < BATCH_SIZE; i++) {
+                        ps.setString(1, "App_" + i / 256);
+                        ps.setTimestamp(2, Timestamp.from(Instant.now().plusSeconds(i)));
+                        ps.setString(3, "192.168.0." + i % 256);
+                        ps.setLong(4, i % 113 == 0 ? 404 : 200);
+                        ps.setString(5, i % 3 == 0 ? "GET / HTTP/1.1" : "GET /images/logo.png HTTP/1.1");
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+
+                try (Statement stmt = conn.createStatement();
+                     ResultSet rs = stmt.executeQuery("SELECT COUNT(*) AS cnt FROM bulk_upsert")) {
+                    if (rs.next()) {
+                        System.out.println("Строк в таблице bulk_upsert: " + rs.getLong("cnt"));
+                    }
+                }
             }
-        } catch (SQLException e) {
-            e.printStackTrace();
         }
     }
     ```
@@ -408,9 +572,73 @@
 
   {% endlist %}
 
+- C#
+
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
 - JavaScript
 
-  {% include [work-in-progress](../../_includes/work-in-progress.md) %}
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
+
+- Rust
+
+  ```rust
+  use ydb::{ydb_struct, AccessTokenCredentials, ClientBuilder, Value, YdbResult};
+
+  #[tokio::main]
+  async fn main() -> YdbResult<()> {
+      let client = ClientBuilder::new_from_connection_string(
+          "grpc://localhost:2136?database=local",
+      )?
+      .with_credentials(AccessTokenCredentials::from("..."))
+      .client()?;
+
+      client.wait().await?;
+
+      let rows: Vec<Value> = vec![
+          ydb_struct!(
+              "id" => 1_u64,
+              "val" => Value::Text("1".into()),
+          ),
+          ydb_struct!(
+              "id" => 2_u64,
+              "val" => Value::Text("2".into()),
+          ),
+          ydb_struct!(
+              "id" => 3_u64,
+              "val" => Value::Text("3".into()),
+          ),
+      ];
+
+      client
+          .table_client()
+          .bulk_upsert("/local/tablename", rows)
+          .idempotent(true)
+          .await?;
+
+      Ok(())
+  }
+  ```
+
+- PHP
+
+  ```php
+  <?php
+
+  use YdbPlatform\Ydb\Ydb;
+
+  $ydb = new Ydb($config);
+
+  $rows = [
+      ['id' => 1, 'val' => '1'],
+      ['id' => 2, 'val' => '2'],
+      ['id' => 3, 'val' => '3'],
+  ];
+
+  $ydb->table()->bulkUpsert('tablename', $rows, [
+      'id'  => 'UINT64',
+      'val' => 'UTF8',
+  ]);
+  ```
 
 {% endlist %}

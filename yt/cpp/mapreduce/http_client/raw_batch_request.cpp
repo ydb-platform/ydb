@@ -157,6 +157,19 @@ public:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TLockResponseParser
+    : public TResponseParserBase<TRawLockResult>
+{
+public:
+    void SetResponse(TMaybe<TNode> node) override
+    {
+        EnsureSomething(node);
+        Result_.SetValue(ParseLockResponse(*node));
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TCanonizeYPathResponseParser
     : public TResponseParserBase<TRichYPath>
 {
@@ -487,13 +500,13 @@ TFuture<TNodeId> THttpRawBatchRequest::Link(
         Nothing());
 }
 
-TFuture<TLockId> THttpRawBatchRequest::Lock(
+TFuture<TRawLockResult> THttpRawBatchRequest::Lock(
     const TTransactionId& transaction,
     const TYPath& path,
     ELockMode mode,
     const TLockOptions& options)
 {
-    return AddRequest<TGuidResponseParser>(
+    return AddRequest<TLockResponseParser>(
         "lock",
         SerializeParamsForLock(transaction, Context_.Config->Prefix, path, mode, options),
         Nothing());
@@ -650,8 +663,8 @@ void THttpRawBatchRequest::FillParameterList(size_t maxSize, TNode* result, TIns
     maxSize = Min(maxSize, BatchItemList_.size());
     *result = TNode::CreateList();
     for (size_t i = 0; i < maxSize; ++i) {
-        YT_LOG_DEBUG("ExecuteBatch preparing: %v",
-            RequestInfo(BatchItemList_[i].Parameters));
+        YT_TLOG_DEBUG("Preparing batch subrequest")
+            .With("Request", RequestInfo(BatchItemList_[i].Parameters));
 
         result->Add(BatchItemList_[i].Parameters);
         if (BatchItemList_[i].NextTry > *nextTry) {
@@ -675,8 +688,7 @@ void THttpRawBatchRequest::ParseResponse(
     const IRequestRetryPolicyPtr& retryPolicy,
     TInstant now)
 {
-    EnsureType(node, TNode::List);
-    auto& responseList = node.AsList();
+    auto& responseList = node.IsMap() ? node.ChildAsList("results") : node.AsList();
     const auto size = responseList.size();
     Y_ENSURE(size <= BatchItemList_.size(),
         "Size of server response exceeds size of batch request;"
@@ -697,16 +709,14 @@ void THttpRawBatchRequest::ParseResponse(
                 } else {
                     TErrorResponse error(TYtError(errorIt->second), requestId);
                     if (auto curInterval = IsRetriable(error) ? retryPolicy->OnRetriableError(error) : Nothing()) {
-                        YT_LOG_INFO(
-                            "Batch subrequest (%s) failed, will retry, error: %s",
-                            RequestInfo(BatchItemList_[i].Parameters),
-                            error.what());
+                        YT_TLOG_INFO("Batch subrequest failed; will retry")
+                            .With("Request", RequestInfo(BatchItemList_[i].Parameters))
+                            .With("Error", error.what());
                         AddRequest(TBatchItem(BatchItemList_[i], now + *curInterval));
                     } else {
-                        YT_LOG_ERROR(
-                            "Batch subrequest (%s) failed, error: %s",
-                            RequestInfo(BatchItemList_[i].Parameters),
-                            error.what());
+                        YT_TLOG_ERROR("Batch subrequest failed")
+                            .With("Request", RequestInfo(BatchItemList_[i].Parameters))
+                            .With("Error", error.what());
                         BatchItemList_[i].ResponseParser->SetException(std::make_exception_ptr(error));
                     }
                 }

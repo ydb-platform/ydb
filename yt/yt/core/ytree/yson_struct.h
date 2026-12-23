@@ -5,8 +5,6 @@
 #include "yson_struct_public.h"
 
 #include <yt/yt/core/misc/error.h>
-#include <yt/yt/core/misc/mpl.h>
-#include <yt/yt/core/misc/property.h>
 
 #include <yt/yt/core/yson/public.h>
 
@@ -15,7 +13,11 @@
 #include <yt/yt/library/syncmap/map.h>
 
 #include <library/cpp/yt/misc/enum.h>
+#include <library/cpp/yt/misc/property.h>
 #include <library/cpp/yt/misc/tls.h>
+
+#include <library/cpp/yt/mpl/concepts.h>
+#include <library/cpp/yt/mpl/type_traits.h>
 
 #include <util/generic/algorithm.h>
 
@@ -23,6 +25,19 @@
 #include <optional>
 
 namespace NYT::NYTree {
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TYsonStructLoadOptions
+{
+    bool Postprocess = true;
+    bool SetDefaults = true;
+    std::function<NYPath::TYPath()> PathGetter;
+
+    //! A single key is sufficient for the current polymorphic YSON struct use case;
+    //! this can be generalized if another wrapper needs multiple keys.
+    std::optional<std::string> ExternallyConsumedKey;
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -65,6 +80,9 @@ public:
     TYsonStructBase& operator=(TYsonStructBase&& that) noexcept;
 
     virtual ~TYsonStructBase() = default;
+
+    void Load(INodePtr node, const TYsonStructLoadOptions& options);
+    void Load(NYson::TYsonPullParserCursor* cursor, const TYsonStructLoadOptions& options);
 
     void Load(
         INodePtr node,
@@ -366,7 +384,7 @@ public:
 
     //! TODO(arkady-e1ppa): restore these constraints once clang-14 usage is completely abolished.
     //! For Pre-/Post- processors write
-    //! template <CInvocable<void(typename TStruct::TExternal*)> TExternalPreprocessor>
+    //! template <NMpl::CInvocable<void(typename TStruct::TExternal*)> TExternalPreprocessor>
     //! (and TExternalPostprocessor in case of ExternalPostprocessor) and remove
     //! these exposition-only "requires" statements
 
@@ -378,11 +396,11 @@ public:
     TYsonStructParameter<TValue>& ExternalBaseClassParameter(const std::string& key, TValue(TBase::*field));
 
     template <class TExternalPreprocessor>
-        // requires (CInvocable<TExternalPreprocessor, void(typename TStruct::TExternal*)>)
+        // requires (NMpl::CInvocable<TExternalPreprocessor, void(typename TStruct::TExternal*)>)
     void ExternalPreprocessor(TExternalPreprocessor preprocessor);
 
     template <class TExternalPostprocessor>
-        // requires (CInvocable<TExternalPostprocessor, void(typename TStruct::TExternal*)>)
+        // requires (NMpl::CInvocable<TExternalPostprocessor, void(typename TStruct::TExternal*)>)
     void ExternalPostprocessor(TExternalPostprocessor postprocessor);
 
     void UnrecognizedStrategy(EUnrecognizedStrategy strategy);
@@ -409,10 +427,38 @@ void Serialize(const TYsonStructBase& value, NYson::IYsonConsumer* consumer);
 void Deserialize(TYsonStructBase& value, INodePtr node);
 void Deserialize(TYsonStructBase& value, NYson::TYsonPullParserCursor* cursor);
 
+} // namespace NYT::NYTree
+
+// Serialize and Deserialize for CExternallySerializable types are placed in NYT::NYson
+// to ensure ADL lookup via |consumer| and |cursor| arguments respectively,
+// since |value| may be declared outside of the NYT namespace.
+namespace NYT::NYson {
+
+////////////////////////////////////////////////////////////////////////////////
+
+template <NYTree::CExternallySerializable T>
+void Serialize(const T& value, IYsonConsumer* consumer);
+
+template <NYTree::CExternallySerializable T>
+void Deserialize(
+    T& value,
+    TYsonPullParserCursor* cursor,
+    bool postprocess = true,
+    bool setDefaults = true,
+    std::optional<NYTree::EUnrecognizedStrategy> strategy = {});
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace NYT::NYson
+
+namespace NYT::NYTree {
+
+////////////////////////////////////////////////////////////////////////////////
+
 template <CExternallySerializable T>
-void Serialize(const T& value, NYson::IYsonConsumer* consumer);
-template <CExternallySerializable T, CYsonStructSource TSource>
-void Deserialize(T& value, TSource source, bool postprocess = true, bool setDefaults = true, std::optional<EUnrecognizedStrategy> strategy = {});
+void Deserialize(T& value, INodePtr node, bool postprocess = true, bool setDefaults = true, std::optional<EUnrecognizedStrategy> strategy = {});
+
+////////////////////////////////////////////////////////////////////////////////
 
 template <class T>
 TIntrusivePtr<T> UpdateYsonStruct(

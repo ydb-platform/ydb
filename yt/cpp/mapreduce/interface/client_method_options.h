@@ -6,7 +6,6 @@
 /// Header containing options for @ref NYT::IClient methods.
 
 #include "common.h"
-#include "config.h"
 #include "format.h"
 #include "public.h"
 #include "retry_policy.h"
@@ -67,10 +66,62 @@ struct TSuppressableAccessTrackingOptions
 };
 
 ///
+/// @brief Expected revision of a Cypress node, used as a precondition.
+///
+/// The command fails if the node at @ref Path has a revision different from @ref Revision.
+struct TPrerequisiteRevision
+{
+    /// @cond Doxygen_Suppress
+    using TSelf = TPrerequisiteRevision;
+    /// @endcond
+
+    /// @brief Cypress node's path.
+    FLUENT_FIELD_OPTION(TYPath, Path);
+
+    /// @brief Expected revision.
+    FLUENT_FIELD_OPTION(ui64, Revision);
+};
+
+/// Base class for options dealing with prerequisite transactions.
+template <typename TDerived>
+struct TPrerequisiteTransactionsOptions
+{
+    /// @cond Doxygen_Suppress
+    using TSelf = TDerived;
+    /// @endcond
+
+    /// @brief Transactions that must be alive.
+    FLUENT_VECTOR_FIELD(TTransactionId, PrerequisiteTransactionId);
+};
+
+/// Base class for options dealing with prerequisite revisions.
+template <typename TDerived>
+struct TPrerequisiteRevisionsOptions
+{
+    /// @cond Doxygen_Suppress
+    using TSelf = TDerived;
+    /// @endcond
+
+    /// @brief Cypress nodes whose current revisions must match the expected ones.
+    FLUENT_VECTOR_FIELD(TPrerequisiteRevision, PrerequisiteRevision);
+};
+
+///
+/// @brief Server-side preconditions checked before the request is processed.
+///
+/// If any of the listed prerequisites is not satisfied, the command fails.
+template <typename TDerived>
+struct TPrerequisiteOptions
+    : public TPrerequisiteRevisionsOptions<TDerived>
+    , public TPrerequisiteTransactionsOptions<TDerived>
+{ };
+
+///
 /// @brief Options for @ref NYT::ICypressClient::Create
 ///
 /// @see https://ytsaurus.tech/docs/en/api/commands.html#create
 struct TCreateOptions
+    : public TPrerequisiteOptions<TCreateOptions>
 {
     /// @cond Doxygen_Suppress
     using TSelf = TCreateOptions;
@@ -107,6 +158,7 @@ struct TCreateOptions
 ///
 /// @see https://ytsaurus.tech/docs/en/api/commands.html#remove
 struct TRemoveOptions
+    : public TPrerequisiteOptions<TRemoveOptions>
 {
     /// @cond Doxygen_Suppress
     using TSelf = TRemoveOptions;
@@ -141,8 +193,8 @@ struct TMasterReadOptions
 struct TExistsOptions
     : public TMasterReadOptions<TExistsOptions>
     , public TSuppressableAccessTrackingOptions<TExistsOptions>
-{
-};
+    , public TPrerequisiteOptions<TExistsOptions>
+{ };
 
 ///
 /// @brief Options for @ref NYT::ICypressClient::Get
@@ -151,6 +203,7 @@ struct TExistsOptions
 struct TGetOptions
     : public TMasterReadOptions<TGetOptions>
     , public TSuppressableAccessTrackingOptions<TGetOptions>
+    , public TPrerequisiteOptions<TGetOptions>
 {
     /// @brief Attributes that should be fetched with each node.
     FLUENT_FIELD_OPTION(TAttributeFilter, AttributeFilter);
@@ -165,6 +218,7 @@ struct TGetOptions
 /// @see https://ytsaurus.tech/docs/en/api/commands.html#set
 struct TSetOptions
     : public TSuppressableAccessTrackingOptions<TSetOptions>
+    , public TPrerequisiteOptions<TSetOptions>
 {
     /// @cond Doxygen_Suppress
     using TSelf = TSetOptions;
@@ -183,6 +237,7 @@ struct TSetOptions
 /// @see https://ytsaurus.tech/docs/en/api/commands.html#multiset_attributes
 struct TMultisetAttributesOptions
     : public TSuppressableAccessTrackingOptions<TMultisetAttributesOptions>
+    , public TPrerequisiteOptions<TMultisetAttributesOptions>
 {
     /// @cond Doxygen_Suppress
     using TSelf = TMultisetAttributesOptions;
@@ -198,6 +253,7 @@ struct TMultisetAttributesOptions
 struct TListOptions
     : public TMasterReadOptions<TListOptions>
     , public TSuppressableAccessTrackingOptions<TListOptions>
+    , public TPrerequisiteOptions<TListOptions>
 {
     /// @cond Doxygen_Suppress
     using TSelf = TListOptions;
@@ -215,6 +271,7 @@ struct TListOptions
 ///
 /// @see https://ytsaurus.tech/docs/en/api/commands.html#copy
 struct TCopyOptions
+    : public TPrerequisiteOptions<TCopyOptions>
 {
     /// @cond Doxygen_Suppress
     using TSelf = TCopyOptions;
@@ -238,6 +295,7 @@ struct TCopyOptions
 ///
 /// @see https://ytsaurus.tech/docs/en/api/commands.html#move
 struct TMoveOptions
+    : public TPrerequisiteOptions<TMoveOptions>
 {
     /// @cond Doxygen_Suppress
     using TSelf = TMoveOptions;
@@ -261,6 +319,7 @@ struct TMoveOptions
 ///
 /// @see https://ytsaurus.tech/docs/en/api/commands.html#link
 struct TLinkOptions
+    : public TPrerequisiteOptions<TLinkOptions>
 {
     /// @cond Doxygen_Suppress
     using TSelf = TLinkOptions;
@@ -518,6 +577,17 @@ struct TFileReaderOptions
     ///
     /// By default file is read until the end.
     FLUENT_FIELD_OPTION(i64, Length);
+};
+
+/// Options for @ref NYT::IClient::CreateFilePartitionReader
+struct TFilePartitionReaderOptions
+{
+    /// @cond Doxygen_Suppress
+    using TSelf = TFilePartitionReaderOptions;
+    /// @endcond
+
+    /// @brief Advanced options for reader, see @ref NYT::TIOOptions::Config
+    FLUENT_FIELD_OPTION(TNode, Config);
 };
 
 /// @brief Options that control how server side of YT stores data.
@@ -811,6 +881,7 @@ struct TTableFragmentWriterOptions
 ///
 /// @see https://ytsaurus.tech/docs/en/api/commands.html#start_tx
 struct TStartTransactionOptions
+    : public TPrerequisiteTransactionsOptions<TStartTransactionOptions>
 {
     /// @cond Doxygen_Suppress
     using TSelf = TStartTransactionOptions;
@@ -902,6 +973,7 @@ enum ELockMode : int
 /// @see https://ytsaurus.tech/docs/en/user-guide/storage/transactions#locks
 /// @see NYT::ITransaction::Lock
 struct TLockOptions
+    : public TPrerequisiteOptions<TLockOptions>
 {
     /// @cond Doxygen_Suppress
     using TSelf = TLockOptions;
@@ -940,9 +1012,22 @@ struct TLockOptions
 ///
 /// @see https://ytsaurus.tech/docs/en/user-guide/storage/transactions#locks_compatibility
 struct TUnlockOptions
+    : public TPrerequisiteOptions<TUnlockOptions>
 {
     /// @cond Doxygen_Suppress
     using TSelf = TUnlockOptions;
+    /// @endcond
+};
+
+///
+/// @brief Options for @ref NYT::ITransaction::Commit
+///
+/// @see https://ytsaurus.tech/docs/api/commands#commit_tx
+struct TCommitTransactionOptions
+    : public TPrerequisiteOptions<TCommitTransactionOptions>
+{
+    /// @cond Doxygen_Suppress
+    using TSelf = TCommitTransactionOptions;
     /// @endcond
 };
 
@@ -1128,6 +1213,13 @@ struct TCreateClientOptions
     using TSelf = TCreateClientOptions;
     /// @endcond
 
+    TCreateClientOptions() noexcept;
+    TCreateClientOptions(const TCreateClientOptions&);
+    TCreateClientOptions(TCreateClientOptions&&) noexcept;
+    TCreateClientOptions& operator=(const TCreateClientOptions&);
+    TCreateClientOptions& operator=(TCreateClientOptions&&) noexcept;
+    ~TCreateClientOptions();
+
     /// @brief Impersonated user name.
     ///
     /// If authenticated user is allowed to impersonate other YT users (e.g. yql_agent), this field may be used to override user name.
@@ -1162,6 +1254,11 @@ struct TCreateClientOptions
     TSelf& ServiceTicketAuth(const NAuth::IServiceTicketAuthPtrWrapper& wrapper);
     /// @}
 
+    /// @brief User ticket for authentication on behalf of a user.
+    ///
+    /// A non-empty UserTicket requires ServiceTicketAuth to be set.
+    FLUENT_FIELD(TString, UserTicket);
+
     /// @brief Use tvm-only endpoints in cluster connection.
     FLUENT_FIELD_DEFAULT(bool, TvmOnly, false);
 
@@ -1184,7 +1281,8 @@ struct TCreateClientOptions
     /// The config contains implementation parameters such as connection timeouts,
     /// access token, api version and more.
     /// @see NYT::TConfig
-    FLUENT_FIELD_DEFAULT(TConfigPtr, Config, nullptr);
+    TConfigPtr Config_;
+    TSelf& Config(const TConfigPtr& value);
 
     /// @brief Proxy Address to be used for connection
     FLUENT_FIELD_OPTION(TString, ProxyAddress);
@@ -1257,6 +1355,24 @@ enum class ETableReplicaMode
     Async   /* "async" */,
 };
 
+///
+/// @brief Row lock type used by modify-rows commands.
+///
+/// Controls the lock acquired on each touched row at the dynamic table tablet level.
+/// Mirrors a subset of NYT::NTableClient::ELockType.
+///
+/// @see https://ytsaurus.tech/docs/en/user-guide/dynamic-tables/sorted-dynamic-tables#conflicts
+enum class ELockType
+{
+    /// Exclusive write lock on the row (default for modify-rows commands).
+    Exclusive   /* "exclusive" */,
+
+    /// Shared-write lock. Multiple concurrent shared-write writers to the same
+    /// aggregate column coexist without conflict; their aggregate values fold
+    /// commutatively. Conflicts with Exclusive.
+    SharedWrite /* "shared_write" */,
+};
+
 /// Base class for options dealing with io to dynamic tables.
 template <typename TDerived>
 struct TTabletTransactionOptions
@@ -1317,6 +1433,13 @@ struct TInsertRowsOptions
     /// https://ytsaurus.tech/docs/en/user-guide/dynamic-tables/replicated-dynamic-tables#write
     /// Default value is 'false'. So insertion into table without sync replicas fails.
     FLUENT_FIELD_OPTION(bool, RequireSyncReplica);
+
+    ///
+    /// @brief Row lock mode acquired on each modified row.
+    ///
+    /// Defaults to NYT::ELockType::Exclusive (server-side default). Set to
+    /// NYT::ELockType::SharedWrite for concurrent aggregate-column writers.
+    FLUENT_FIELD_OPTION(ELockType, LockType);
 };
 
 ///
@@ -1424,6 +1547,9 @@ enum class EPermission : int
 
     /// Applies to: operations.
     Manage       /* "manage" */,
+
+    /// Applies to: tables.
+    FullRead     /* "full_read" */,
 };
 
 /// Whether permission is granted or denied.
@@ -1523,23 +1649,21 @@ struct TGetTablePartitionsOptions
     ///
     /// @brief Approximate data weight of each output partition.
     ///
-    FLUENT_FIELD(i64, DataWeightPerPartition);
+    /// Omit this option and set `EnableCookies` to true to get one partition per input row range.
+    FLUENT_FIELD_OPTION(i64, DataWeightPerPartition);
 
     ///
     /// @brief Maximum output partition count.
     ///
-    /// Consider the situation when the `MaxPartitionCount` is given
-    /// and the total data weight exceeds `MaxPartitionCount * DataWeightPerPartition`.
-    /// If `AdjustDataWeightPerPartition` is |true|
-    /// `GetTablePartitions` will yield partitions exceeding the `DataWeightPerPartition`.
-    /// If `AdjustDataWeightPerPartition` is |false|
-    /// the partitioning will be aborted as soon as the output partition count exceeds this limit.
+    /// When partitioning by row ranges, exceeding this limit fails the request.
+    /// When partitioning by weight, `AdjustDataWeightPerPartition` controls whether
+    /// the server may increase the partition weight to meet this limit.
     FLUENT_FIELD_OPTION(int, MaxPartitionCount);
 
     ///
     /// @brief Allow the data weight per partition to exceed `DataWeightPerPartition` when `MaxPartitionCount` is set.
     ///
-    /// |True| by default.
+    /// Applies only when `DataWeightPerPartition` is set. Defaults to true.
     FLUENT_FIELD_DEFAULT(bool, AdjustDataWeightPerPartition, true);
 
     ///
@@ -1547,6 +1671,29 @@ struct TGetTablePartitionsOptions
     ///
     /// Partition cookies allow to efficiently read partitions using @ref NYT::IClientBase::CreateTablePartitionReader method.
     FLUENT_FIELD_DEFAULT(bool, EnableCookies, false);
+
+    ///
+    /// @brief Enable partition node descriptors serialization in cookie.
+    ///
+    /// Increases cookie size but likely reduces read latency in @ref NYT::IClientBase::CreateTablePartitionReader method.
+    FLUENT_FIELD_DEFAULT(bool, FetchCookieNodeDescriptors, false);
+};
+
+///
+/// @brief Options for @ref NYT::IClient::GetFilePartitions
+///
+struct TGetFilePartitionsOptions
+    : public TSuppressableAccessTrackingOptions<TGetFilePartitionsOptions>
+{
+    /// @cond Doxygen_Suppress
+    using TSelf = TGetFilePartitionsOptions;
+    /// @endcond
+
+    ///
+    /// @brief Enable partition node descriptors serialization in cookie.
+    ///
+    /// Increases cookie size but likely reduces read latency in @ref NYT::IClientBase::CreateFilePartitionReader method.
+    FLUENT_FIELD_DEFAULT(bool, FetchCookieNodeDescriptors, true);
 };
 
 ///
@@ -1581,6 +1728,26 @@ struct TSkyShareTableOptions
 
     /// @brief Custom pool.
     FLUENT_FIELD_OPTION(TString, Pool);
+};
+
+///
+/// @brief Options for @ref NYT::IClient::CheckClusterLiveness
+///
+/// @see https://ytsaurus.tech/docs/en/api/commands.html#check_cluster_liveness
+struct TCheckClusterLivenessOptions
+{
+    /// @cond Doxygen_Suppress
+    using TSelf = TCheckClusterLivenessOptions;
+    /// @endcond
+
+    /// Check primary master.
+    FLUENT_FIELD_DEFAULT(bool, CheckCypressRoot, true);
+
+    /// Check secondary master.
+    FLUENT_FIELD_DEFAULT(bool, CheckSecondaryMasterCells, true);
+
+    /// Check the given tablet cell bundle's health.
+    FLUENT_FIELD_OPTION(TString, CheckTabletCellBundle);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

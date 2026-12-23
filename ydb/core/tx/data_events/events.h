@@ -12,7 +12,6 @@
 #include <ydb/library/actors/core/event_pb.h>
 #include <ydb/library/actors/core/log.h>
 #include <yql/essentials/core/issue/yql_issue.h>
-
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
 namespace NKikimr::NEvents {
@@ -68,11 +67,6 @@ struct TDataEvents {
             return *this;
         }
 
-        TEvWrite& SetUserSID(const TString& userSID) {
-            Record.SetUserSID(userSID);
-            return *this;
-        }
-
         NKikimrDataEvents::TEvWrite::TOperation& AddOperation(NKikimrDataEvents::TEvWrite_TOperation::EOperationType operationType,
             const TTableId& tableId, const std::vector<ui32>& columnIds,
             ui64 payloadIndex, NKikimrDataEvents::EDataFormat payloadFormat,
@@ -89,6 +83,16 @@ struct TDataEvents {
             operation->MutableTableId()->SetSchemaVersion(tableId.SchemaVersion);
             operation->MutableColumnIds()->Assign(columnIds.begin(), columnIds.end());
             operation->SetDefaultFilledColumnCount(defaultFilledColumnCount);
+            return *operation;
+        }
+
+        // An unsafe truncate wipes the whole table on the shard, so it carries neither payload nor columns.
+        NKikimrDataEvents::TEvWrite::TOperation& AddUnsafeTruncateOperation(const TTableId& tableId) {
+            auto operation = Record.AddOperations();
+            operation->SetType(NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UNSAFE_TRUNCATE);
+            operation->MutableTableId()->SetOwnerId(tableId.PathId.OwnerId);
+            operation->MutableTableId()->SetTableId(tableId.PathId.LocalPathId);
+            operation->MutableTableId()->SetSchemaVersion(tableId.SchemaVersion);
             return *operation;
         }
 
@@ -109,7 +113,11 @@ struct TDataEvents {
 
         static std::unique_ptr<TEvWriteResult> BuildError(const ui64 origin, const ui64 txId, const NKikimrDataEvents::TEvWriteResult::EStatus& status, const TString& errorMsg) {
             auto result = std::make_unique<TEvWriteResult>();
-            ACFL_WARN("event", "ev_write_error")("status", NKikimrDataEvents::TEvWriteResult::EStatus_Name(status))("details", errorMsg)("tx_id", txId);
+            YDB_LOG_WARN_COMP(NActors::NStructuredLog::TLogStack::GetComponent(), "",
+                {"event", "ev_write_error"},
+                {"status", NKikimrDataEvents::TEvWriteResult::EStatus_Name(status)},
+                {"details", errorMsg},
+                {"txId", txId});
             result->Record.SetOrigin(origin);
             result->Record.SetTxId(txId);
             result->Record.SetStatus(status);
@@ -159,16 +167,24 @@ struct TDataEvents {
             return result;
         }
 
-        void AddTxLock(ui64 lockId, ui64 shard, ui32 generation, ui64 counter, ui64 ssId, ui64 pathId, bool hasWrites) {
+        void AddTxLock(ui64 lockId, ui64 shard, ui32 generation, ui64 counter, ui64 ssId, ui64 pathId, bool hasWrites,
+            ui64 writerIndex = 0, ui64 writeSeqNum = 0, ui64 createdOn = 0)
+        {
             auto entry = Record.AddTxLocks();
             entry->SetLockId(lockId);
             entry->SetDataShard(shard);
+            entry->SetCreatedOn(createdOn ? createdOn : shard);
             entry->SetGeneration(generation);
             entry->SetCounter(counter);
             entry->SetSchemeShard(ssId);
             entry->SetPathId(pathId);
             if (hasWrites) {
                 entry->SetHasWrites(true);
+            }
+            if (writeSeqNum) {
+                auto* entryWriteSeqNum = entry->AddWriteSeqNums();
+                entryWriteSeqNum->SetWriterIndex(writerIndex);
+                entryWriteSeqNum->SetWriteSeqNum(writeSeqNum);
             }
         }
 
@@ -256,6 +272,7 @@ struct TDataEvents {
             auto* entry = Record.AddLocks();
             entry->SetLockId(lockId);
             entry->SetDataShard(shard);
+            entry->SetCreatedOn(shard);
             entry->SetGeneration(generation);
             entry->SetCounter(counter);
             entry->SetSchemeShard(ssId);

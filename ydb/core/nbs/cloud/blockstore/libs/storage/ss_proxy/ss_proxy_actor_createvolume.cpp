@@ -1,7 +1,6 @@
 #include "ss_proxy_actor.h"
 
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/api/ss_proxy.h>
-// #include <ydb/core/nbs/cloud/blockstore/libs/storage/core/config.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/core/volume_label.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/core/volume_model.h>
 
@@ -30,6 +29,18 @@ ui64 GetBlocksCount(const TVolumeConfig& config)
         res += partition.GetBlockCount();
     }
     return res;
+}
+
+ui64 GetPartitionTabletIdFromPathDesc(
+    const NKikimrSchemeOp::TPathDescription& pathDescription)
+{
+    const auto& volumeDescription =
+        pathDescription.GetBlockStoreVolumeDescription();
+    if (volumeDescription.PartitionsSize() == 0) {
+        return 0;
+    }
+
+    return volumeDescription.GetPartitions(0).GetTabletId();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -425,7 +436,10 @@ void TCreateVolumeActor::HandleDescribeVolumeBeforeCreateResponse(
     ReplyAndDie(
         ctx,
         std::make_unique<TEvSSProxy::TEvCreateVolumeResponse>(
-            MakeError(S_ALREADY)));
+            MakeError(S_ALREADY),
+            NKikimrScheme::StatusSuccess,
+            TString(),   // reason
+            GetPartitionTabletIdFromPathDesc(pathDescription)));
 }
 
 void TCreateVolumeActor::HandleCreateVolumeResponse(
@@ -581,7 +595,12 @@ void TCreateVolumeActor::HandleDescribeVolumeAfterCreateResponse(
         return;
     }
 
-    ReplyAndDie(ctx, std::make_unique<TEvSSProxy::TEvCreateVolumeResponse>());
+    ReplyAndDie(
+        ctx,
+        std::make_unique<TEvSSProxy::TEvCreateVolumeResponse>(
+            NKikimrScheme::StatusSuccess,
+            TString(),   // reason
+            GetPartitionTabletIdFromPathDesc(pathDescription)));
 }
 
 void TCreateVolumeActor::ReplyAndDie(

@@ -2,6 +2,8 @@
 #include "kqp_opt_phy_effects_impl.h"
 #include "kqp_opt_phy_uniq_helper.h"
 
+#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
+
 #include <yql/essentials/providers/common/provider/yql_provider.h>
 
 namespace NKikimr::NKqp::NOpt {
@@ -87,6 +89,11 @@ THashSet<TString> CreateKeyColumnSetToRead(
     for (const auto& index : indexes) {
         for (const auto& col : index.second->KeyColumns) {
             res.emplace(col);
+        }
+        // A fulltext index keyed by __ydb_row_id must read the stored doc-id from the base table
+        // so old postings can be deleted by it (and an existing row keeps its stable doc-id).
+        if (FulltextUsesRowIdAsDocId(index.second)) {
+            res.emplace(NKikimr::NTableIndex::NFulltext::RowIdColumn);
         }
     }
 
@@ -356,7 +363,7 @@ RewriteInputForConstraint(const TExprBase& inputRows, const THashSet<TStringBuf>
         }
     }
 
-    AFL_ENSURE(!hasUniqIndex || !usedIndexes.empty());
+    YDB_LOG_ENSURE(!hasUniqIndex || !usedIndexes.empty());
 
     if (!hasUniqIndex) {
         missedKeyInput.clear();
@@ -611,7 +618,7 @@ RewriteInputForConstraint(const TExprBase& inputRows, const THashSet<TStringBuf>
     }
 }
 
-} // namespace
+} // anonymous namespace
 
 TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, const TExprBase& inputRows,
     const TCoAtomList& inputColumns, const TCoAtomList& returningColumns, const TCoAtomList& columnsWithDefaults,
@@ -643,20 +650,11 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
     auto filter = (mode == TKqpPhyUpsertIndexMode::UpdateOn) ? &inputColumnsSet : nullptr;
     const auto indexes = BuildAffectedIndexTables(table, pos, ctx, filter);
 
-    const bool isSink = NeedSinks(table, kqpCtx);
-    const bool useStreamIndex = isSink && kqpCtx.Config->GetEnableIndexStreamWrite();
+    const bool useStreamIndex = kqpCtx.Config->GetEnableIndexStreamWrite();
     const bool needPrecompute = !useStreamIndex
         || !columnsWithDefaultsSet.empty()
         || std::any_of(indexes.begin(), indexes.end(), [](const auto& index) {
-            switch (index.second->Type) {
-                case TIndexDescription::EType::GlobalSyncVectorKMeansTree:
-                case TIndexDescription::EType::GlobalFulltextPlain:
-                case TIndexDescription::EType::GlobalFulltextRelevance:
-                case TIndexDescription::EType::GlobalJson:
-                    return true;
-                default:
-                    return false;
-            }
+            return TIndexDescription::NeedsWritePrecompute(index.second->Type);
         });
 
     if (!needPrecompute) {
@@ -741,7 +739,10 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
     for (const auto& [tableNode, indexDesc] : indexes) {
         if (useStreamIndex
                 && (indexDesc->Type == TIndexDescription::EType::GlobalSync
-                    || indexDesc->Type == TIndexDescription::EType::GlobalSyncUnique)) {
+                    || indexDesc->Type == TIndexDescription::EType::GlobalSyncUnique
+                    || indexDesc->Type == TIndexDescription::EType::GlobalFulltextCompact
+                    || indexDesc->Type == TIndexDescription::EType::GlobalFulltextCompactRelevance
+                    || indexDesc->Type == TIndexDescription::EType::GlobalJsonCompact)) {
             continue;
         }
         bool indexKeyColumnsUpdated = false;
@@ -766,6 +767,11 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
                 indexTableColumns.emplace_back(column);
             }
         }
+
+        // Fulltext indexes using __ydb_row_id as doc-id need it projected into the index rows
+        // (both for upserting new postings and for deleting old ones). It must be part of the
+        // "without data" set so delete-old-postings keys carry the stored doc-id.
+        AddFulltextDocIdColumns(indexDesc, indexTableColumns, indexTableColumnsSet);
 
         auto indexTableColumnsWithoutData = indexTableColumns;
 
@@ -962,7 +968,7 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
         }
 
         const TKikimrTableDescription *prefixTable = nullptr;
-        if (indexDesc->Type == TIndexDescription::EType::GlobalSyncVectorKMeansTree && indexDesc->KeyColumns.size() > 1) {
+        if (TIndexDescription::IsVectorIndex(indexDesc->Type) && indexDesc->KeyColumns.size() > 1) {
             prefixTable = &kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, TStringBuilder() << mainTableNode.Path().Value()
                 << "/" << indexDesc->Name << "/" << NKikimr::NTableIndex::NKMeans::PrefixTable);
         }
@@ -983,12 +989,14 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
                 : MakeRowsFromDict(lookupDict.Cast(), pk, indexTableColumnsWithoutData, pos, ctx);
 
             switch (indexDesc->Type) {
-                case TIndexDescription::EType::GlobalSync:
                 case TIndexDescription::EType::GlobalAsync:
+                    YQL_ENSURE(false, "Async indexes are not updated directly");
+                case TIndexDescription::EType::GlobalSync:
                 case TIndexDescription::EType::GlobalSyncUnique:
                     // deleteIndexKeys are already correct
                     break;
-                case TIndexDescription::EType::GlobalSyncVectorKMeansTree: {
+                case TIndexDescription::EType::GlobalSyncVectorKMeansTree:
+                case TIndexDescription::EType::GlobalSyncHnsw: {
                     if (indexDesc->KeyColumns.size() > 1) {
                         deleteIndexKeys = BuildVectorIndexPrefixRows(table, *prefixTable, false, indexDesc, deleteIndexKeys, indexTableColumnsWithoutData, pos, ctx);
                     }
@@ -1006,9 +1014,16 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
                     if (withRelevance) {
                         fulltextDictDelta.push_back(deleteIndexKeys);
                         // Rows in deleteIndexKeys include __ydb_freq, but we don't need it for delete keys
-                        deleteIndexKeys = BuildFulltextPostingKeys(table, deleteIndexKeys, pos, ctx);
-                        // Delete document rows
-                        auto docsKeys = ProjectColumns(deleteKeysPrecompute, table.Metadata->KeyColumnNames, ctx);
+                        deleteIndexKeys = BuildFulltextPostingKeys(table, indexDesc, deleteIndexKeys, pos, ctx);
+                        // Delete document rows. The docs table is keyed by the doc-id: __ydb_row_id
+                        // when the index uses UseRowIdAsDocId, otherwise the main-table PK.
+                        TVector<TString> docsKeyColumns;
+                        if (FulltextUsesRowIdAsDocId(indexDesc)) {
+                            docsKeyColumns.emplace_back(NKikimr::NTableIndex::NFulltext::RowIdColumn);
+                        } else {
+                            docsKeyColumns.assign(table.Metadata->KeyColumnNames.begin(), table.Metadata->KeyColumnNames.end());
+                        }
+                        auto docsKeys = ProjectColumns(deleteKeysPrecompute, docsKeyColumns, ctx);
                         effects.emplace_back(Build<TKqlDeleteRows>(ctx, pos)
                             .Table(docsTableNode.Cast())
                             .Input(docsKeys)
@@ -1022,8 +1037,13 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
                     }
                     break;
                 }
+                case TIndexDescription::EType::GlobalFulltextCompact:
+                case TIndexDescription::EType::GlobalFulltextCompactRelevance:
+                case TIndexDescription::EType::GlobalJsonCompact:
+                    YQL_ENSURE(false, "Compact indexes are always updated by KqpWriteActor");
                 case TIndexDescription::EType::LocalBloomFilter:
                 case TIndexDescription::EType::LocalBloomNgramFilter:
+                case TIndexDescription::EType::LocalMinMax:
                     break;
             }
 
@@ -1050,12 +1070,14 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
                       inputColumnsSet, indexTableColumns, table, pos, ctx, false);
 
             switch (indexDesc->Type) {
-                case TIndexDescription::EType::GlobalSync:
                 case TIndexDescription::EType::GlobalAsync:
+                    YQL_ENSURE(false, "Async indexes are not updated directly");
+                case TIndexDescription::EType::GlobalSync:
                 case TIndexDescription::EType::GlobalSyncUnique:
                     // upsertIndexRows are already correct
                     break;
-                case TIndexDescription::EType::GlobalSyncVectorKMeansTree: {
+                case TIndexDescription::EType::GlobalSyncVectorKMeansTree:
+                case TIndexDescription::EType::GlobalSyncHnsw: {
                     if (indexDesc->KeyColumns.size() > 1) {
                         if (prefixTable->Metadata->Columns.at(NTableIndex::NKMeans::IdColumn).DefaultKind == NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_SEQUENCE) {
                             auto res = BuildVectorIndexPrefixRowsWithNew(table, *prefixTable, indexDesc, upsertIndexRows, indexTableColumns, pos, ctx);
@@ -1068,7 +1090,10 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
                     }
                     upsertIndexRows = BuildVectorIndexPostingRows(table, mainTableNode,
                         indexDesc->Name, indexTableColumns, upsertIndexRows, true, pos, ctx);
-                    indexTableColumns = BuildVectorIndexPostingColumns(table, indexDesc);
+                    const auto& postingTable = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, TStringBuilder()
+                        << mainTableNode.Path().Value() << "/" << indexDesc->Name << "/"
+                        << NKikimr::NTableIndex::NKMeans::PostingTable);
+                    indexTableColumns = BuildVectorIndexPostingColumns(table, postingTable, indexDesc);
                     break;
                 }
                 case TIndexDescription::EType::GlobalFulltextPlain:
@@ -1080,10 +1105,12 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
                         indexTableColumns, false /*forDelete*/, pos, ctx);
                     if (withRelevance) {
                         fulltextDictDelta.push_back(upsertIndexRows);
-                        // Insert document rows
+                        // Insert document rows. Use indexTableColumnsSet (the columns actually present
+                        // in upsertPrecompute) rather than inputColumnsSet: the doc-id (__ydb_row_id)
+                        // and un-updated covered columns come from the table lookup, not the input.
                         TVector<TStringBuf> docsColumns;
                         auto docsRows = BuildFulltextDocsRows(table, indexDesc, upsertPrecompute,
-                            inputColumnsSet, docsColumns, false /*forDelete*/, pos, ctx);
+                            indexTableColumnsSet, docsColumns, false /*forDelete*/, pos, ctx);
                         effects.emplace_back(Build<TKqlUpsertRows>(ctx, pos)
                             .Table(docsTableNode.Cast())
                             .Input(docsRows)
@@ -1097,8 +1124,13 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
                     }
                     break;
                 }
+                case TIndexDescription::EType::GlobalFulltextCompact:
+                case TIndexDescription::EType::GlobalFulltextCompactRelevance:
+                case TIndexDescription::EType::GlobalJsonCompact:
+                    YQL_ENSURE(false, "Compact indexes are always updated by KqpWriteActor");
                 case TIndexDescription::EType::LocalBloomFilter:
                 case TIndexDescription::EType::LocalBloomNgramFilter:
+                case TIndexDescription::EType::LocalMinMax:
                     break;
             }
 

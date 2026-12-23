@@ -1,225 +1,279 @@
-# Nemesis App
+# Nemesis
 
-Fault injection application for YDB clusters.
+Nemesis injects faults into a running YDB test cluster and tracks recovery.
+Use it to [try one fault](#try-one-fault), [schedule repeated faults](#schedule-repeated-faults)
+or [add a fault or check](#extend-nemesis). The scheduler is **off by default**.
 
-## Operating Modes
+## Start Nemesis
 
-- **orchestrator** — chaos scenario planning, dispatch to agents, UI, liveness/safety wardens on the orchestrator.
-- **agent** — runs nemesis runners on the host, local safety checks via logs; process state is polled from the orchestrator over HTTP.
-
-## Configuration
-
-Environment variables (or CLI arguments for `install` / `run`, see `nemesis --help`):
-
-| Parameter | Description | Default |
-|-----------|-------------|---------|
-| `NEMESIS_TYPE` | Mode: `orchestrator` or `agent` | `orchestrator` |
-| `APP_HOST` | HTTP bind address | `::` |
-| `APP_PORT` | Application port | `31434` |
-| `MON_PORT` | Monitoring port (warden / health) | `8765` |
-| `STATIC_LOCATION` | UI static files directory (orchestrator) | `static` |
-| `YAML_CONFIG_LOCATION` | Path to `cluster.yaml` | — |
-| `NEMESIS_INSTALL_ROOT` | Installation root on remote hosts (`rsync`, `ExecStart` in unit) | `/Berkanavt/nemesis` |
-| `KIKIMR_LOGS_DIRECTORY` | Kikimr logs directory for agent safety wardens | `/Berkanavt/kikimr/logs/` |
-
-For installation with non-standard paths:
+Build from the YDB repository root on Linux. Run the setup commands in the same shell.
 
 ```bash
-./nemesis install --yaml-config-location /path/to/cluster.yaml \
-  --install-root /opt/nemesis \
-  --kikimr-logs-directory /var/log/kikimr/
+./ya make --build relwithdebinfo ydb/tests/stability/nemesis
+DIR="$PWD/ydb/tests/stability/nemesis"
+NEMESIS="$DIR/nemesis"
 ```
 
-## Cluster Installation and Startup
+The orchestrator serves its UI directly from the binary.
+Choose one deployment mode. Use a dedicated test cluster and restrict access to
+the API and UI to trusted operators. Anyone with access can inject faults.
+
+### Local harness cluster
+
+Start YDB first. Use the same user and PID namespace as the `ydbd` processes.
+Replace `8765` with the monitoring port of any running node. Nemesis needs a
+writable working directory to unpack its bundled YDB CLI.
 
 ```bash
-# From the directory containing the nemesis binary
-./nemesis --yaml-config-location /your/path/to/config.yaml install
-```
-
-The first host from `cluster.yaml` becomes the orchestrator, the rest become agents.
-
-Default port: **31434** (configurable via `APP_PORT`).
-
-## Stopping Services
-
-```bash
-./nemesis stop
-```
-
-## `internal/` Structure
-
-- **Shared** (both orchestrator and agent): `config.py`, `models.py`, `event_loop.py`, `nemesis/catalog.py`, `nemesis/chaos_dispatch.py`.
-- **`internal/nemesis/runners/`** — all runner classes (nemesis actors). `__init__.py` re-exports all classes for convenient imports.
-- **`internal/nemesis/cluster_entries.py`** — cluster nemesis entries (tablet kills, daemon kills, disk ops, datacenter/bridge pile), extracted from `catalog.py` for readability.
-- **`internal/nemesis/catalog.py`** — main registry `NEMESIS_TYPES`, UI groups, `build_all_planners()` and API helpers. Imports core runners from `runners/` and cluster entries from `cluster_entries.py`.
-- **`internal/agent/`** — agent only: `agent_warden_checker.py`, `nemesis/runner.py` (`NemesisManager`).
-- **`internal/orchestrator/`** — orchestrator only: `install.py`, `orchestrator_warden_checker.py`, `nemesis/` (scheduling, `chaos_state`, planners). Orchestrator state (hosts, healthcheck, chaos store) lives in `routers/orchestrator_router.py`.
-
-## UI and API Models
-
-Static responses for the UI are described by dataclasses in `internal/models.py` (`ProcessInfo`, `ProcessTypeRow`, `WardenCheckReport`, etc.). Endpoints return the same fields as before, as JSON.
-
-## Agent Execution Results
-
-Process completion and logs on the agent are **not pushed** to the orchestrator. State is retrieved by polling from the orchestrator: `GET /api/hosts/processes` (aggregates `GET /api/processes` across hosts).
-
-## Nemesis Runner Logging
-
-Messages from nemesis runners executing on the agent are written to the `ydb.tests.stability.nemesis.execution` logger. `NemesisManager` attaches a thread-local handler to it during execution for collecting logs in the UI; **the root logger is not modified**.
-
-## Browser UI
-
-`http://<orchestrator_host>:31434/static/index.html`
-
----
-
-## Extension: Custom Nemesis
-
-Registry and UI groups: **`internal/nemesis/catalog.py`** (`NEMESIS_TYPES`, `NEMESIS_UI_GROUPS`).
-Cluster nemesis entries: **`internal/nemesis/cluster_entries.py`** (`all_nemesis_type_entries()`).
-All runner classes are re-exported from **`internal/nemesis/runners/__init__.py`**.
-
-### How Nemesis Execution Works
-
-1. The **orchestrator** invokes the planner on schedule or manually (`ChaosOrchestratorStore` → `NemesisPlannerBase`), obtaining a list of `DispatchCommand`.
-2. Commands are sent to agents: **HTTP `POST /api/processes`** with body `{ type, action, payload }` (see `internal/orchestrator/nemesis/schedule_loop.py`, `chaos_dispatch.py`).
-3. The **agent** in `routers/agent_router.py` takes the `runner` from `NEMESIS_TYPES[type]` and runs **`inject_fault` / `extract_fault`** in a thread via `NemesisManager` (`internal/agent/nemesis/runner.py`).
-
-The scenario body always runs on the **agent**; the orchestrator only plans **which** type, on **which** host, and **what** payload.
-
-### Local Execution Principle
-
-All runners perform fault injection **locally** on the agent host via `subprocess` (systemctl, kill, iptables, ip route, etc.). **SSH to remote hosts is not used** — the orchestrator is responsible for selecting the target host and dispatching the command to the appropriate agent.
-
-| Runner Category | Planner | What the Agent Does |
-|-----------------|---------|---------------------|
-| Single host (kill node/slot, stop/start, suspend, rolling update) | `DefaultRandomHostPlanner` / `PinnedFirstHostPlanner` / `SerialStaggeredInjectPlanner` | Kills / stops / signals the **local** kikimr process |
-| Datacenter (stop nodes, iptables, route unreach) | `DataCenterFanoutPlanner` — dispatches inject to **all** hosts in the selected DC | Each agent stops / blocks its **own** local services |
-| Bridge pile (stop nodes, iptables, route unreach) | `BridgePileFanoutPlanner` — dispatches inject to **all** hosts in the selected pile | Each agent stops / blocks its **own** local services |
-| Cluster API (tablet kill, hive, disk break) | `DefaultRandomHostPlanner` | Calls cluster gRPC / HTTP API (no SSH) |
-
-### Registering a Type
-
-1. Add an actor class inheriting from **`MonitoredAgentActor`** (like `NetworkNemesis` / `KillNodeNemesis`): implement **`inject_fault`** and **`extract_fault`**, reading `payload` from dispatch if needed.
-2. Create a **string id** for the process (a constant, like `NETWORK_NEMESIS` in `network_planner.py`).
-3. In **`NEMESIS_TYPES`** add an entry:
-   - **`runner`**: actor instance;
-   - **`schedule`**: default interval for the UI (seconds);
-   - **`ui_group`**: group id in **`NEMESIS_UI_GROUPS`** (description for `/api/process_types/grouped`; an unknown group will fall under "Other" if no description is added);
-   - **`planner_cls`**: planner class **or omit the key** (see below).
-
-### Without a Custom Planner
-
-**Do not specify `planner_cls`** in the `NEMESIS_TYPES` entry. Then `build_all_planners()` will use **`DefaultRandomHostPlanner`** (`internal/orchestrator/nemesis/default_planner.py`):
-
-- on each schedule tick a **random** host from the cluster is selected and an **inject** with an **empty** `PAYLOAD_INJECT` is sent;
-- when the schedule is **disabled**, **extract is not planned for the list of affected hosts** (the planner does not "remember" anyone);
-- manual inject/extract from the UI still goes to the selected host.
-
-This is sufficient if the scenario has **no memory between ticks** and **no bulk extract** when the schedule is disabled (e.g., a one-shot hit on a random node with an empty payload, if the actor does everything locally).
-
-### With a Custom Planner
-
-Needed when, for example:
-
-- you need to track a **set of affected hosts** and upon **disabling** the schedule perform **extract on all of them**;
-- a single tick requires **multiple** commands or **custom** host selection logic (not "one random");
-- **different** `PAYLOAD_INJECT` / `PAYLOAD_EXTRACT` (like the network nemesis).
-
-Steps:
-
-1. Subclass **`NemesisPlannerBase`** (`internal/orchestrator/nemesis/nemesis_planner_base.py`): set **`nemesis_type`**, **`PAYLOAD_INJECT`**, **`PAYLOAD_EXTRACT`**, implement **`scheduled_tick`**, **`_drain_tracked_hosts`**, **`_register_inject`**, **`_register_extract`** (reference — `network_planner.py`, `kill_node_planner.py`).
-2. In **`NEMESIS_TYPES`** specify **`planner_cls`: YourPlanner`** (class, not instance — it is created by `build_all_planners()`).
-
-### Summary: When to Use the Default Planner
-
-| Requirement | `DefaultRandomHostPlanner` sufficient (no `planner_cls`)? |
-|-------------|----------------------------------------------------------|
-| One inject to a random host per tick, payload is irrelevant / fixed in the actor | Yes |
-| Remember "who was affected" and extract all when schedule is disabled | No, custom planner needed |
-| Non-standard host selection / multiple commands per tick | No, custom planner needed |
-
----
-
-## Extension: Liveness and Safety Checks
-
-Unified safety check registration interface — **`SafetyCheckSpec`** (`internal/safety_warden_execution.py`). Both agent and orchestrator use the same dataclass and the same execution pipeline:
-
-```
-specs → collect_safety_warden_pairs(specs) → build_safety_runs(specs) → run_in_executor
-```
-
-Catalogs: **`internal/agent/agent_warden_catalog.py`** (`collect_agent_safety_check_specs`), **`internal/orchestrator/orchestrator_warden_catalog.py`** (`collect_orchestrator_cluster_safety_specs`). The list of checks is not exposed in the UI/API before execution — rows appear in **`GET /api/hosts/warden/results`** after **`Run Checks`**.
-
-### SafetyCheckSpec
-
-```python
-@dataclass(frozen=True)
-class SafetyCheckSpec:
-    name: str
-    description: str = ""
-    build_pairs: Optional[Callable[[], List[Tuple[str, Any]]]] = None   # factory → multiple wardens
-    build_warden: Optional[Callable[[], Any]] = None                    # single warden
-```
-
-Specify **exactly one** of `build_pairs` / `build_warden`:
-
-- **`build_pairs`** — factory returning `[(slot_name, warden), ...]`. Used for agent log factories that produce multiple wardens at once.
-- **`build_warden`** — returns a single warden; the spec's `name` is used as `slot_name`.
-
-Both kinds of wardens must implement `list_of_safety_violations() -> list`.
-
-### Where Each Check Runs
-
-| Category | Where it runs | How it appears in the report |
-|----------|---------------|------------------------------|
-| **Liveness** | **Orchestrator** only: subprocess `nemesis liveness` (set from `ORCHESTRATOR_LIVENESS_CHECKS`, execution via `run_orchestrator_liveness_cli_batch` in `orchestrator_warden_execution.py`) | `_orchestrator` in `GET /api/hosts/warden/results` |
-| **Safety (agent)** | Each **agent** locally (`AgentWardenChecker`, background asyncio + `run_in_executor`, checks run in parallel). Specs from `collect_agent_safety_check_specs(ctx)` | Per host in the same JSON |
-| **Safety (orchestrator cluster)** | **Orchestrator** (`OrchestratorWardenChecker`): specs from `collect_orchestrator_cluster_safety_specs(cluster)`, same `build_safety_runs` pipeline | In `_orchestrator.safety_checks` |
-| **Safety (orchestrator aggregated)** | **Orchestrator**: tuple `ORCHESTRATOR_AGGREGATED_SAFETY_CHECKS` (cross-agent aggregation — `unified_agent_verify_failed_aggregated.py`) | In `_orchestrator.safety_checks` |
-
-Agents **do not run liveness checks** (the liveness block in the per-host report is empty).
-
-### Adding a Liveness Check
-
-1. In **`internal/orchestrator/orchestrator_warden_catalog.py`** add an element to the **`ORCHESTRATOR_LIVENESS_CHECKS`** tuple: an **`OrchestratorLivenessCheck`** with **`name`**, **`description`**, **`build=lambda c: ...`**.
-2. The **`nemesis liveness`** command calls **`run_orchestrator_liveness_cli_batch`** — no need to duplicate the list.
-
-Execution: the binary on the orchestrator calls `nemesis liveness`, which uses the same catalog internally.
-
-### Adding a Safety Check
-
-Depends on the **location** (`agent` / `orchestrator`).
-
-**Agent** — check with access to **local** logs / dmesg, etc.:
-
-1. In **`internal/agent/agent_warden_catalog.py`** add a `SafetyCheckSpec` to the list returned by **`collect_agent_safety_check_specs(ctx)`**.
-2. For a factory producing multiple wardens, use **`build_pairs`** (see `kikimr_start_logs_safety_warden_factory`).
-3. For a single warden, use **`build_warden`** (see `UnifiedAgentVerifyFailedSafetyWarden`).
-
-```python
-SafetyCheckSpec(
-    name="my_new_check",
-    description="Description for logs",
-    build_warden=lambda: MyNewSafetyWarden(...),
+(
+  set -e
+  run_dir=$(mktemp -d)
+  cd "$run_dir"
+  echo "Run directory: $run_dir"
+  NEMESIS_INSTALL_ROOT="$run_dir" \
+    "$NEMESIS" run --cluster-endpoint http://127.0.0.1:8765
 )
 ```
 
-**Orchestrator (cluster)** — cluster-wide check (PDisks, tablets, etc.):
+Open [the local UI](http://127.0.0.1:31434/static/index.html). Leave the process
+running and use a second terminal for API calls.
 
-1. In **`internal/orchestrator/orchestrator_warden_catalog.py`** add a `SafetyCheckSpec` to the list returned by **`collect_orchestrator_cluster_safety_specs(cluster)`**. The cluster is captured by the closure in `build_warden`.
+Nemesis discovers nodes, ports and PIDs from the loopback viewer. Local mode
+supports tablet faults and pausing a static node with `SuspendNodeNemesis`.
+It checks the PID and ports against `/proc` and uses a Linux pidfd to resume
+the same process. It cannot restart a terminated process.
 
-```python
-SafetyCheckSpec(
-    name="MyClusterCheck",
-    description="Check something cluster-wide",
-    build_warden=lambda: MyClusterSafetyWarden(cluster, timeout_seconds=30),
+### Distributed cluster
+
+Use the cluster YAML that describes the running YDB installation. You need SSH,
+rsync and non-interactive sudo on the target hosts.
+
+```bash
+CLUSTER=/absolute/path/to/cluster.yaml
+"$NEMESIS" install --yaml-config-location "$CLUSTER"
+```
+
+For a separate database template, append `--database-config-location /absolute/path/to/databases.yaml`.
+If YDB logs live outside `/Berkanavt/kikimr/logs/`, set `--kikimr-logs-directory`.
+
+The installer starts or replaces `nemesis-agent.service` on every listed host.
+The first hostname in sorted order runs both the orchestrator and an agent.
+Open the UI URL printed by the installer, usually `http://HOST:31434/static/index.html`.
+
+The YAML must specify `static_erasure` or `erasure` and a `location.rack` for
+each host. For `mirror-3-dc` include `location.data_center`. For a bridge, match
+each `location.bridge_pile_name` to a name in `bridge_config.piles`. For disk
+domains, link each host to its `host_configs[].drive[].path` entries via `host_config_id`.
+
+## Try one fault
+
+On a healthy eight-node `block-4-2` cluster with rack domains, try a short pause.
+Keep **Nemesis Scheduler** stopped for this example.
+
+1. In **Manual fault**, choose `SuspendNodeNemesis` and a static node. Check its
+   host, port and pile. Set **Hold before automatic restore** to `10` seconds.
+2. Click **Inject once**. Find the returned operation ID in **Operations**.
+3. Check that execution reaches `succeeded`. Wait for automatic resume or click
+   **Restore operation** to resume early.
+4. Wait for `recovered` and check that the pile's budget is available again.
+   Verify that your workload is succeeding.
+
+### Run the same example via the API
+
+Use Bash, curl and jq. For a distributed installation, replace the base URL
+with the orchestrator URL. Inspect the available faults and targets first.
+
+```bash
+URL=http://127.0.0.1:31434
+curl -fsS "$URL/api/faults" | jq '.[] | select(.available) | .name'
+curl -fsS "$URL/api/targets?type=SuspendNodeNemesis" | jq .
+```
+
+Set `NODE_ID` to the node you selected. Pass the complete `target` object back
+unchanged, including its port. The example requires exactly one match.
+
+```bash
+NODE_ID=2
+(
+  set -eo pipefail
+  body=$(curl -fsS "$URL/api/targets?type=SuspendNodeNemesis" |
+    jq -ce --argjson id "$NODE_ID" '
+      [.[] | .target | select(.node_id == $id)] |
+      if length == 1 then {type:"SuspendNodeNemesis", target:.[0], hold_sec:10}
+      else error("Expected exactly one node") end')
+  curl -sS -H 'Content-Type: application/json' \
+    -d "$body" "$URL/api/operations" | jq -e 'if .status == "ok" then . else error(tostring) end'
 )
 ```
 
-**Orchestrator (aggregated)** — aggregation of agent safety responses:
+HTTP 201 returns an `operation_id`. Use it to follow the operation. Repeat the
+GET until the operation finishes.
 
-1. Add an element to **`ORCHESTRATOR_AGGREGATED_SAFETY_CHECKS`** with **`agent_source_class_name`** and **`impl`**. Agent waiting — **`OrchestratorWardenChecker._wait_for_agent_safety_completion_async`**, invocation — **`run_orchestrator_aggregated_safety`**.
+```bash
+ID=replace_with_operation_id
+curl -fsS "$URL/api/operations" | jq --arg id "$ID" '.operations[] | select(.operation_id == $id)'
+```
 
-For new aggregators: in **`safety_checks`** search for the row by **`name`** (exact match or first token — see **`UnifiedAgentVerifyFailedAggregated._row_matches_class`**).
+- `execution.status` gives the injection result. For `failed` or `unknown`,
+  inspect `commands` and **Agent execution logs** before trying again.
+- `state` tracks recovery separately. Guarded operations can reach `recovered`
+  even after a failed injection. Faults without recovery tracking end at
+  `accepted` on successful delivery.
+- Only faults with `recovery_mode: "extract"` accept `hold_sec` (1–86400).
+  Omit it for the catalog default. When `can_restore` is true, use
+  `curl -fsS -X POST "$URL/api/operations/$ID/restore"` to restore early.
+
+## Schedule repeated faults
+
+**Start** uses the current profile. Check the enabled types first. To run only
+node pauses, start with an explicit profile using the `URL` above.
+
+```bash
+curl -fsS -H 'Content-Type: application/json' \
+  -d '{"enabled":["SuspendNodeNemesis"],"base_interval":30,"jitter":0,"max_per_tick":1}' \
+  "$URL/api/scheduler/start"
+curl -fsS "$URL/api/scheduler" | jq '{running, enabled_types, failure_budget, recovery_probe}'
+```
+
+This allows one new pause per 30-second tick. Pauses can overlap across ticks
+while budget remains. The scheduler runs until stopped. Omitted profile fields
+keep their current values.
+
+```bash
+curl -fsS -X POST "$URL/api/scheduler/stop"
+curl -fsS "$URL/api/problems" | jq .
+```
+
+**Stop** also requests early restoration of pending reversible faults, including
+manual ones. Recovery checks continue. Before ending the test, check **Operations**
+and the workload again. On a distributed cluster, run **Warden Checks → Run Checks**
+for the test window to check liveness and safety. For automation, POST `start_time` and
+`end_time` as Unix seconds to `/api/hosts/warden/start` and poll `GET /api/hosts/warden/results`.
+
+## Understand admission and recovery
+
+Manual requests and the scheduler share one [FaultEngine](internal/orchestrator/nemesis/fault_engine.py).
+It reserves the full impact across all targets before sending commands to agents.
+Each pile has independent storage and slot limits. A fault spanning piles must fit
+every affected pile. These limits account for faults injected by Nemesis.
+Check cluster health separately before starting.
+
+| Resource | Limit |
+| --- | --- |
+| `block-4-2` storage | Two failure domains per pile |
+| `mirror-3-dc` storage | One data center plus one domain in another data center per pile |
+| `none` storage | No storage failures |
+| Dynamic slots | 30% of each pile's slots, rounded down, with a minimum of one if slots exist |
+| Whole pile | One cluster-wide reservation, exclusive with all other guarded faults. Requires a healthy, synchronized bridge |
+
+A storage domain defaults to a rack within a data center. With `fail_domain_type: disk`,
+`SafelyBreakDiskNemesis` targets a specific drive. Losing a node or running
+`SafelyCleanupDisksNemesis` affects **all** its drives. A six-drive node therefore
+exceeds the two-domain `block-4-2` limit. Tablet faults marked `BYPASS` use no
+infrastructure budget and have a separate `max_bypass_per_tick` limit.
+
+For reversible faults, the hold timer triggers restore. [RecoveryProbe](internal/orchestrator/nemesis/recovery_probe.py)
+releases the budget after fresh health checks confirm recovery for the affected
+targets. A delivery timeout can leave an active fault, so the reservation stays
+in place. If progress stalls, check the following.
+
+| Symptom | Where to look |
+| --- | --- |
+| Fault unavailable | `GET /api/faults` gives `unavailable_reason`. Available types still need an eligible target and budget. |
+| Local topology stale or incomplete | `GET /api/discovery` shows age, errors and missing nodes. Changes wait for active operations to drain. Restart Nemesis after permanent removals or replacing the entire cluster. |
+| Budget still held | Check `failure_budget.piles` and `recovery_probe` in `GET /api/scheduler`, then `GET /api/healthcheck` for unhealthy targets. Missing health data pauses budget release. |
+| Check failed | `GET /api/problems` reports Nemesis problems. Warden results and application errors are separate. |
+
+### Optional SQL recovery check
+
+To require a workload-specific check, set `SQL_RECOVERY_DATABASE` and
+`SQL_RECOVERY_QUERY_FILE` in the orchestrator's environment before startup.
+Use an absolute file path. For distributed installations also set
+`SQL_RECOVERY_ENDPOINT` (for example `grpc://HOST:2135`) in the orchestrator's
+systemd environment. Supply YDB SDK credentials if required.
+
+The read-only query must return one result set with one row and Boolean `ok=true`.
+A workload that maintains a marker row could use this query.
+
+```sql
+SELECT COUNT(*) = 1 AND MIN(value) = "ready" AS ok
+FROM recovery_marker WHERE id = 1;
+```
+
+New injections require a fresh successful check. Recovery also requires a
+successful check started after injection or restore. Restore can still run
+while SQL is unavailable.
+
+## Stop Nemesis
+
+Stop the scheduler and wait for recovery before an upgrade. For local runs,
+press Ctrl+C. For a distributed installation, use the original YAML to stop
+the orchestrator first and then the agents.
+
+```bash
+"$NEMESIS" stop --yaml-config-location "$CLUSTER"
+```
+
+`systemctl stop nemesis` stops the service on one host. On graceful shutdown
+Nemesis attempts to restore outstanding effects and writes `shutdown.json` under
+the install root (default `/Berkanavt/nemesis`). Check that report if shutdown
+fails. A successful restore can precede YDB recovery. SIGKILL bypasses cleanup.
+
+## Extend Nemesis
+
+### Add a fault
+
+For a reversible node fault, follow `SuspendNodeNemesis` from its catalog entry
+to its runner. Keep the target selected by the caller throughout the operation.
+
+1. Implement `inject_fault(payload)` and `extract_fault(payload)` like
+   [ClusterSuspendNodeNemesis](internal/nemesis/runners/cluster_node.py).
+   Read the exact target with [target_from_payload](internal/nemesis/runners/target_payload.py).
+   Keep enough state to undo the effect, make restore safe to retry and raise on
+   failure. Call the corresponding `on_success_*` hook only after success.
+2. Export the runner from [runners](internal/nemesis/runners/__init__.py), import it in
+   [cluster_entries.py](internal/nemesis/cluster_entries.py) and add a row beside
+   `SuspendNodeNemesis` in `all_nemesis_type_entries()`. Add new modules to
+   `PY_SRCS` in [ya.make](ya.make).
+3. Set `target_kind` to what the user selects and `impact_scope` to everything
+   the fault can disrupt. Use `GuardMode.FULL` for infrastructure faults.
+   Use `recovery="extract"` and `auto_recovery_sec` for a reversible effect or
+   `recovery="self"` for one that heals on its own. Check the matching
+   [health predicate](internal/orchestrator/nemesis/hc_model.py).
+4. Check [supports_boundary_scheduler](internal/nemesis/catalog.py). Both the UI
+   and scheduler use it. Set `boundary_safe=True` on a custom planner entry only
+   after verifying that it honors the reserved targets.
+
+Use this existing row as a template. Replace the type name, runner and hold
+period. The third value is catalog metadata. Scheduling uses `base_interval`.
+
+```python
+("SuspendNodeNemesis", ClusterSuspendNodeNemesis, 800, ImpactScope.NODE, TargetKind.NODE,
+ {"recovery": "extract", "auto_recovery_sec": 90}),
+```
+
+Test the manual path first. To enable the fault by default on distributed
+clusters, add it to [`_STABILITY_PROFILE`](internal/orchestrator/nemesis/boundary_scheduler.py).
+Local mode requires a local runner in the `definitions` map in [app.py](app.py).
+
+### Add a warden
+
+| Check | Registration | Warden interface |
+| --- | --- | --- |
+| Cluster liveness | Add an `OrchestratorLivenessCheck` to [`ORCHESTRATOR_LIVENESS_CHECKS`](internal/orchestrator/orchestrator_warden_catalog.py), following `AllTabletsAlive` | `list_of_liveness_violations` property |
+| Cluster safety | Add a `SafetyCheckSpec` to [`collect_orchestrator_cluster_safety_specs`](internal/orchestrator/orchestrator_warden_catalog.py), following `AllPDisksAreInValidState` | `list_of_safety_violations()` method |
+| Host safety | Add a `SafetyCheckSpec` to [`collect_agent_safety_check_specs`](internal/agent/agent_warden_catalog.py), following `kikimr_grep_kernel_log` | `list_of_safety_violations()` method |
+
+Return an empty list on success. Report violations as list entries and raise
+if the check itself cannot run. Verify both clean and failing results.
+
+### Verify a change
+
+```bash
+./ya make --build relwithdebinfo -tA ydb/tests/stability/nemesis/ut
+```
+
+Rebuild and run the changed fault on a test cluster through both the manual API
+and a single-type scheduler profile. Verify the actual target, execution result,
+restore and release of the affected pile's budget. Include a case that must be
+rejected, such as a second fault that would exceed the budget.

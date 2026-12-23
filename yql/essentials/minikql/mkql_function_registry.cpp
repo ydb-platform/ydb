@@ -19,12 +19,14 @@ using namespace NKikimr;
 using namespace NMiniKQL;
 
 const char MODULE_NAME_DELIMITER = '.';
+TStaticUdfLibrariesGetter StaticUdfLibrariesGetter = nullptr;
 const char* RegisterFuncName = "Register";
 const char* AbiVersionFuncName = "AbiVersion";
 #if defined(_win_) || defined(_darwin_)
 const char* BindSymbolsFuncName = "BindSymbols";
 #endif
 const char* SetBackTraceCallbackName = "SetBackTraceCallback";
+const char* GetUnwindFrameCallbackName = "GetUnwindFrameCallback";
 
 //////////////////////////////////////////////////////////////////////////////
 // TMutableFunctionRegistry
@@ -39,10 +41,9 @@ class TMutableFunctionRegistry: public IMutableFunctionRegistry {
 
     struct TUdfLibrary: public TThrRefBase {
         ui32 AbiVersion = 0;
+        NUdf::TUnwindFrameCallback UnwindFrameCallback = nullptr;
         TDynamicLibrary Lib;
-        TUdfLibrary()
-        {
-        }
+        TUdfLibrary() = default;
     };
     using TUdfLibraryPtr = TIntrusivePtr<TUdfLibrary>;
 
@@ -121,12 +122,10 @@ public:
         , Builtins_(rhs.Builtins_)
         , LoadedLibraries_(rhs.LoadedLibraries_)
         , UdfModules_(rhs.UdfModules_)
-        , SupportsSizedAllocators_(rhs.SupportsSizedAllocators_)
     {
     }
 
-    ~TMutableFunctionRegistry() override {
-    }
+    ~TMutableFunctionRegistry() override = default;
 
     void AllowUdfPatch() override {
     }
@@ -172,8 +171,10 @@ public:
                                                                   << "YQL_ABI_VERSION(" << UDF_ABI_VERSION_MAJOR
                                                                   << " " << UDF_ABI_VERSION_MINOR << " 0) macro in ya.make");
             lib->AbiVersion = version;
-            if (version < NUdf::MakeAbiVersion(2, 8, 0)) {
-                SupportsSizedAllocators_ = false;
+
+            if (const auto getCallback = reinterpret_cast<NUdf::TGetUnwindFrameCallbackPtr>(
+                    lib->Lib.SymOptional(GetUnwindFrameCallbackName))) {
+                lib->UnwindFrameCallback = getCallback();
             }
 
 #if defined(_win_) || defined(_darwin_)
@@ -225,7 +226,7 @@ public:
 
         TUdfModuleRemappings remappings;
         TUdfModuleLoader loader(
-            UdfModules_, nullptr, libraryPathStr,
+            UdfModules_, /*newModules=*/nullptr, libraryPathStr,
             remappings, NUdf::CurrentAbiVersion());
         loader.AddModule(moduleName, std::move(module));
 
@@ -240,8 +241,19 @@ public:
         return Builtins_;
     }
 
+    TVector<NUdf::TUnwindFrameCallback> GetUnwindFrameCallbacks() const override {
+        TVector<NUdf::TUnwindFrameCallback> callbacks;
+        for (const auto& [path, library] : LoadedLibraries_) {
+            if (library && library->UnwindFrameCallback) {
+                callbacks.push_back(library->UnwindFrameCallback);
+            }
+        }
+        return callbacks;
+    }
+
     TStatus FindFunctionTypeInfo(
         NYql::TLangVersion langver,
+        const NYql::TRuntimeSettings& runtimeSettings,
         const TTypeEnvironment& env,
         NUdf::ITypeInfoHelper::TPtr typeInfoHelper,
         NUdf::ICountersProvider* countersProvider,
@@ -253,11 +265,12 @@ public:
         const NUdf::ISecureParamsProvider* secureParamsProvider,
         const NUdf::ILogProvider* logProvider,
         TFunctionTypeInfo* funcInfo) const override {
-        TStringBuf moduleName, funcName;
+        TStringBuf moduleName;
+        TStringBuf funcName;
         if (name.TrySplit(MODULE_NAME_DELIMITER, moduleName, funcName)) {
             auto it = UdfModules_.find(moduleName);
             if (it != UdfModules_.end()) {
-                TFunctionTypeInfoBuilder typeInfoBuilder(langver, env, typeInfoHelper, moduleName,
+                TFunctionTypeInfoBuilder typeInfoBuilder(langver, runtimeSettings, env, typeInfoHelper, moduleName,
                                                          (flags & NUdf::IUdfModule::TFlags::TypesOnly) ? nullptr : countersProvider, pos,
                                                          secureParamsProvider, logProvider);
                 const auto& module = *it->second.Impl;
@@ -345,6 +358,10 @@ public:
                     Properties_.IsTypeAwareness = true;
                 }
 
+                void SetPolyArgs(const NUdf::TStringRef& config) final {
+                    Properties_.PolyArgs = config;
+                }
+
                 TFunctionProperties& Properties_;
             };
 
@@ -360,10 +377,6 @@ public:
         }
         it->second.Impl->GetAllFunctions(sink);
         return sink.Functions;
-    }
-
-    bool SupportsSizedAllocators() const override {
-        return SupportsSizedAllocators_;
     }
 
     void PrintInfoTo(IOutputStream& out) const override {
@@ -382,6 +395,13 @@ public:
 
     void SetBackTraceCallback(NUdf::TBackTraceCallback callback) override {
         BackTraceCallback_ = callback;
+        if (callback) {
+            for (const auto& library : NUdf::GetStaticUdfLibraryList()) {
+                if (library->SetBackTraceCallback) {
+                    library->SetBackTraceCallback(callback);
+                }
+            }
+        }
     }
 
 private:
@@ -389,10 +409,9 @@ private:
 
     THashMap<TString, TUdfLibraryPtr> LoadedLibraries_;
     TUdfModulesMap UdfModules_;
-    THolder<TMemoryUsageInfo> UdfMemoryInfo_;
+    THolder<TMemoryUsageHolder> UdfMemoryInfo_;
     TUdfModulePathsMap SystemModulePaths_;
     NUdf::TBackTraceCallback BackTraceCallback_ = nullptr;
-    bool SupportsSizedAllocators_ = true;
 };
 
 //////////////////////////////////////////////////////////////////////////////
@@ -414,6 +433,7 @@ public:
 
     TStatus FindFunctionTypeInfo(
         NYql::TLangVersion langver,
+        const NYql::TRuntimeSettings& runtimeSettings,
         const TTypeEnvironment& env,
         NUdf::ITypeInfoHelper::TPtr typeInfoHelper,
         NUdf::ICountersProvider* countersProvider,
@@ -426,6 +446,7 @@ public:
         const NUdf::ILogProvider* logProvider,
         TFunctionTypeInfo* funcInfo) const override {
         Y_UNUSED(langver);
+        Y_UNUSED(runtimeSettings);
         Y_UNUSED(env);
         Y_UNUSED(typeInfoHelper);
         Y_UNUSED(countersProvider);
@@ -457,10 +478,6 @@ public:
         return TFunctionsMap();
     }
 
-    bool SupportsSizedAllocators() const override {
-        return true;
-    }
-
     void PrintInfoTo(IOutputStream& out) const override {
         Builtins_->PrintInfoTo(out);
     }
@@ -474,6 +491,25 @@ public:
 
 private:
     const IBuiltinFunctionRegistry::TPtr Builtins_;
+};
+
+class TStaticModuleLoader final: public NUdf::IRegistrator {
+public:
+    TStaticModuleLoader(IMutableFunctionRegistry& registry, bool skipLoaded)
+        : Registry_(registry)
+        , SkipLoaded_(skipLoaded)
+    {
+    }
+
+    void AddModule(const NUdf::TStringRef& name, NUdf::TUniquePtr<NUdf::IUdfModule> module) override {
+        if (!SkipLoaded_ || !Registry_.IsLoadedUdfModule(name)) {
+            Registry_.AddModule(TString(StaticModulePrefix) + name, name, std::move(module));
+        }
+    }
+
+private:
+    IMutableFunctionRegistry& Registry_;
+    const bool SkipLoaded_;
 };
 
 } // namespace
@@ -566,10 +602,34 @@ TIntrusivePtr<IFunctionRegistry> CreateFunctionRegistry(
     return registry.Release();
 }
 
-void FillStaticModules(IMutableFunctionRegistry& registry) {
-    for (const auto& wrapper : NUdf::GetStaticUdfModuleWrapperList()) {
-        auto [name, ptr] = wrapper();
-        registry.AddModule(TString(StaticModulePrefix) + name, name, std::move(ptr));
+void SetStaticUdfLibrariesGetter(TStaticUdfLibrariesGetter getter) {
+    Y_ENSURE(getter, "Static UDFs require a live library getter");
+    Y_ENSURE(!StaticUdfLibrariesGetter || StaticUdfLibrariesGetter == getter,
+             "MiniKQL runtime is already configured with a different static UDF library getter");
+    if (!StaticUdfLibrariesGetter) {
+        StaticUdfLibrariesGetter = getter;
+    }
+}
+
+void FillStaticModules(IMutableFunctionRegistry& registry, bool skipLoaded) {
+    if (StaticUdfLibrariesGetter) {
+        size_t count = 0;
+        const auto* libraries = StaticUdfLibrariesGetter(&count);
+        Y_ENSURE(libraries || !count, "Null static UDF descriptor array");
+        FillStaticModules(registry, {libraries, count}, skipLoaded);
+    } else {
+        FillStaticModules(registry, NUdf::GetStaticUdfLibraryList(), skipLoaded);
+    }
+}
+
+void FillStaticModules(IMutableFunctionRegistry& registry, TArrayRef<const NUdf::TYqlUdfStaticLibrary* const> libraries, bool skipLoaded) {
+    TStaticModuleLoader loader(registry, skipLoaded);
+
+    for (const auto* library : libraries) {
+        const ui32 version = library->AbiVersion;
+        Y_ENSURE(NUdf::IsAbiCompatible(version) && version >= NUdf::MakeAbiVersion(2, 8, 0),
+                 "Incompatible static UDF ABI version: " << NUdf::AbiVersionToStr(version));
+        library->Register(loader, 0);
     }
 }
 

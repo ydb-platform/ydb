@@ -10,6 +10,8 @@
 
 #include <util/string/cast.h>
 
+#include <algorithm>
+
 #ifndef KIKIMR_DISABLE_S3_OPS
 namespace NKikimr::NWrappers::NExternalStorage {
 
@@ -22,7 +24,15 @@ using namespace Aws::Utils::Stream;
 
 namespace {
 
-static const TString OkCode = "OK";
+static const TString OkStatusName = "OK";
+static const TString UnknownStatusName = "Unknown";
+static const TString StatusCountersGroup = "status";
+static const TString HttpCodeCountersGroup = "http_code";
+static const TString AwsCodeCountersGroup = "aws_code";
+static const TString RequestsCountCounter = "RequestsCount";
+static const TString BytesWrittenCounter = "BytesWritten";
+static const TString BytesReadCounter = "BytesRead";
+static const TString LatencyCounter = "LatencyMs";
 
 NMonitoring::IHistogramCollectorPtr GetLatencyCollector() {
     return NMonitoring::ExplicitHistogram({
@@ -68,33 +78,48 @@ protected:
     }
 
     void IncrementCounters(const typename TEvResponse::TOutcome& outcome) const {
+        const TDuration latency = TInstant::Now() - Start;
+        const bool success = outcome.IsSuccess();
+
+        ReplyAdapter.CollectStats({
+            .RequestName = TEvRequest::RequestName,
+            .Latency = latency,
+            .Success = success,
+            .HttpResponseCode = success ? 0 : static_cast<int>(outcome.GetError().GetResponseCode()),
+            .BytesRead = success ? BytesRead.value_or(0) : 0,
+            .BytesWritten = success ? BytesWritten.value_or(0) : 0,
+        });
+
         if (!Counters) {
             return;
         }
 
         // Error code: requests per second
-        TString errCode;
+        NMonitoring::TCounterForPtr* requestsCount = nullptr;
         if (outcome.IsSuccess()) {
-            errCode = OkCode;
+            requestsCount = Counters->GetSuccessRequestsCountCounter();
         } else {
-            errCode = TString(outcome.GetError().GetExceptionName());
+            requestsCount = Counters->GetRequestsCountCounter(
+                TString(outcome.GetError().GetExceptionName()),
+                static_cast<int>(outcome.GetError().GetResponseCode()),
+                static_cast<int>(outcome.GetError().GetErrorType()));
         }
-        if (auto* code = Counters->GetCodeCounter(errCode)) {
-            ++*code;
+        if (requestsCount) {
+            ++*requestsCount;
         }
 
         // Latency
         if (auto* hist = Counters->GetLatency()) {
-            hist->Collect((TInstant::Now() - Start).MilliSeconds());
+            hist->Collect(latency.MilliSeconds());
         }
 
-        if (BytesWritten) {
+        if (outcome.IsSuccess() && BytesWritten) {
             if (auto* bw = Counters->GetBytesWritten()) {
                 *bw += *BytesWritten;
             }
         }
 
-        if (BytesRead) {
+        if (outcome.IsSuccess() && BytesRead) {
             if (auto* br = Counters->GetBytesRead()) {
                 *br += *BytesRead;
             }
@@ -158,21 +183,72 @@ protected:
 
 template <typename TEvRequest, typename TEvResponse>
 class TOutputStreamContext: public TGenericContext<TEvRequest, TEvResponse> {
-    class TOutputStreamBuf: public PreallocatedStreamBuf {
-        TOutputStreamBuf(char* data, size_t size)
-            : PreallocatedStreamBuf(reinterpret_cast<unsigned char*>(data), size)
-        {
+    using TBase = TGenericContext<TEvRequest, TEvResponse>;
+
+    class TOutputStreamBuf: public std::streambuf {
+    public:
+        explicit TOutputStreamBuf(TString& buffer) {
+            char* begin = buffer.Detach();
+            setp(begin, begin + buffer.size());
+            setg(begin, begin, begin);
         }
 
-    public:
-        explicit TOutputStreamBuf(TString& buffer)
-            : TOutputStreamBuf(buffer.Detach(), buffer.size())
-        {
+    private:
+        // S3 uses the same response stream for the requested range and for an XML error document.
+        // Only allocate extra storage when the server actually sends more than the requested range.
+        static constexpr size_t MaxErrorBodySize = 64 * 1024;
+        std::unique_ptr<char[]> ErrorBody;
+
+        int_type overflow(int_type ch) override {
+            if (traits_type::eq_int_type(ch, traits_type::eof())) {
+                return traits_type::not_eof(ch);
+            }
+            const size_t written = pptr() - pbase();
+            if (written >= MaxErrorBodySize) {
+                return traits_type::eof();
+            }
+            const auto read = gptr() - eback();
+            ErrorBody = std::make_unique<char[]>(MaxErrorBodySize);
+            char* begin = ErrorBody.get();
+            std::copy_n(pbase(), written, begin);
+            setp(begin, begin + MaxErrorBodySize);
+            pbump(static_cast<int>(written));
+            setg(begin, begin + read, begin + written);
+            return sputc(traits_type::to_char_type(ch));
+        }
+
+        int_type underflow() override {
+            setg(eback(), gptr(), pptr());
+            return gptr() == egptr() ? traits_type::eof() : traits_type::to_int_type(*gptr());
+        }
+
+        pos_type seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode mode) override {
+            if (mode == std::ios_base::out && dir == std::ios_base::cur && off == 0) {
+                return pptr() - pbase();
+            }
+            if (mode == std::ios_base::in) {
+                if (dir == std::ios_base::cur) {
+                    off += gptr() - eback();
+                } else if (dir == std::ios_base::end) {
+                    off += pptr() - pbase();
+                }
+                return seekpos(off, mode);
+            }
+            return pos_type(off_type(-1));
+        }
+
+        pos_type seekpos(pos_type pos, std::ios_base::openmode mode) override {
+            const off_type offset = pos;
+            if (mode != std::ios_base::in || offset < 0 || offset > pptr() - pbase()) {
+                return pos_type(off_type(-1));
+            }
+            setg(pbase(), pbase() + offset, pptr());
+            return pos;
         }
     };
 
 public:
-    using TGenericContext<TEvRequest, TEvResponse>::TGenericContext;
+    using TBase::TBase;
 
     const typename TEvRequest::TRequest& PrepareRequest(typename TEvRequest::TPtr& ev) override {
         auto& request = ev->Get()->Request;
@@ -190,6 +266,19 @@ public:
         );
 
         return request;
+    }
+
+    void Reply(const typename TEvRequest::TRequest& request, const typename TEvResponse::TOutcome& outcome) const {
+        if (outcome.IsSuccess()) {
+            const auto written = static_cast<std::streamoff>(outcome.GetResult().GetBody().tellp());
+            if (written != static_cast<std::streamoff>(Buffer.size())) {
+                const TString reason = TStringBuilder() << "Invalid S3 range response length. Expected " << Buffer.size()
+                    << " bytes, stream position " << written;
+                auto error = AWSError<S3Errors>(S3Errors::NETWORK_CONNECTION, "InvalidRangeResponse", reason.c_str(), true);
+                return TBase::Reply(request, typename TEvResponse::TOutcome(S3Error(std::move(error))));
+            }
+        }
+        TBase::Reply(request, outcome);
     }
 
 protected:
@@ -280,71 +369,67 @@ public:
 } // anonymous
 
 NMonitoring::THistogramCounter* TS3ExternalStorage::TS3RequestCounters::GetLatency() const {
-    if (LatencyHist) {
-        return LatencyHist.Get();
+    if (auto* hist = LatencyHist.load(std::memory_order_acquire)) {
+        return hist;
     }
     if (!RequestGroup) {
         return nullptr;
     }
 
-    Y_ABORT_UNLESS(Parent);
-    std::lock_guard<std::mutex> g(Parent->Mutex);
-    if (!LatencyHist) {
-        LatencyHist = RequestGroup->GetHistogram("LatencyMs", GetLatencyCollector());
-    }
-    return LatencyHist.Get();
+    auto* hist = RequestGroup->GetHistogram(LatencyCounter, GetLatencyCollector()).Get();
+    LatencyHist.store(hist, std::memory_order_release);
+    return hist;
 }
 
 NMonitoring::TCounterForPtr* TS3ExternalStorage::TS3RequestCounters::GetBytesWritten() const {
-    if (BytesWritten) {
-        return BytesWritten.Get();
+    if (auto* counter = BytesWritten.load(std::memory_order_acquire)) {
+        return counter;
     }
     if (!RequestGroup) {
         return nullptr;
     }
 
-    Y_ABORT_UNLESS(Parent);
-    std::lock_guard<std::mutex> g(Parent->Mutex);
-    if (!BytesWritten) {
-        BytesWritten = RequestGroup->GetCounter("BytesWritten");
-    }
-    return BytesWritten.Get();
+    auto* counter = RequestGroup->GetCounter(BytesWrittenCounter, true).Get();
+    BytesWritten.store(counter, std::memory_order_release);
+    return counter;
 }
 
 NMonitoring::TCounterForPtr* TS3ExternalStorage::TS3RequestCounters::GetBytesRead() const {
-    if (BytesRead) {
-        return BytesRead.Get();
+    if (auto* counter = BytesRead.load(std::memory_order_acquire)) {
+        return counter;
     }
     if (!RequestGroup) {
         return nullptr;
     }
 
-    Y_ABORT_UNLESS(Parent);
-    std::lock_guard<std::mutex> g(Parent->Mutex);
-    if (!BytesRead) {
-        BytesRead = RequestGroup->GetCounter("BytesRead");
-    }
-    return BytesRead.Get();
+    auto* counter = RequestGroup->GetCounter(BytesReadCounter, true).Get();
+    BytesRead.store(counter, std::memory_order_release);
+    return counter;
 }
 
-NMonitoring::TCounterForPtr* TS3ExternalStorage::TS3RequestCounters::GetCodeCounter(const TString& code) const {
-    if (code == OkCode && CodeOk) {
-        return CodeOk.Get();
-    }
+NMonitoring::TDynamicCounterPtr TS3ExternalStorage::TS3RequestCounters::GetStatusSubgroupImpl(const TString& statusName, int httpResponseCode, int awsErrorType) const {
+    return RequestGroup
+        ->GetSubgroup(StatusCountersGroup, statusName ? statusName : UnknownStatusName)
+        ->GetSubgroup(HttpCodeCountersGroup, ToString(httpResponseCode))
+        ->GetSubgroup(AwsCodeCountersGroup, ToString(awsErrorType));
+}
 
+NMonitoring::TCounterForPtr* TS3ExternalStorage::TS3RequestCounters::GetRequestsCountCounter(const TString& statusName, int httpResponseCode, int awsErrorType) const {
     if (!RequestGroup) {
         return nullptr;
     }
 
-    Y_ABORT_UNLESS(Parent);
-    std::lock_guard<std::mutex> g(Parent->Mutex);
-    if (code == OkCode) {
-        if (!CodeOk) {
-            CodeOk = RequestGroup->GetNamedCounter("code", code, true);
-        }
-        return CodeOk.Get();
+    return GetStatusSubgroupImpl(statusName, httpResponseCode, awsErrorType)->GetCounter(RequestsCountCounter, true).Get();
+}
+
+NMonitoring::TCounterForPtr* TS3ExternalStorage::TS3RequestCounters::GetSuccessRequestsCountCounter() const {
+    if (auto* counter = SuccessRequests.load(std::memory_order_acquire)) {
+        return counter;
     }
-    return RequestGroup->GetNamedCounter("code", code, true).Get();
+
+    auto* counter = GetRequestsCountCounter(OkStatusName, 200, -1);
+    SuccessRequests.store(counter, std::memory_order_release);
+    return counter;
 }
 
 TS3ExternalStorage::~TS3ExternalStorage() {

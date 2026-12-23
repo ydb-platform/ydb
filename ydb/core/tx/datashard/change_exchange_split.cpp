@@ -1,3 +1,4 @@
+#include "cdc_stream_key_range.h"
 #include "change_exchange.h"
 #include "change_exchange_helpers.h"
 #include "datashard_impl.h"
@@ -16,39 +17,37 @@
 #include <util/generic/hash.h>
 #include <util/string/builder.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CHANGE_EXCHANGE
+
 namespace NKikimr {
 namespace NDataShard {
 
 class TCdcPartitionWorker: public TActorBootstrapped<TCdcPartitionWorker> {
-    TStringBuf GetLogPrefix() const {
-        if (!LogPrefix) {
-            LogPrefix = TStringBuilder()
-                << "[ChangeExchangeSplitCdcPartitionWorker]"
-                << "[" << SrcTabletId << "]"
-                << "[" << PartitionId << "]"
-                << SelfId() /* contains brackets */ << " ";
-        }
-
-        return LogPrefix.GetRef();
+    NActors::NStructuredLog::TStructuredMessage GetLogPrefix() const {
+        return YDB_LOG_CREATE_MESSAGE(
+            {"actorClassName", "ChangeExchangeSplitCdcPartitionWorker"},
+            {"selfId", SelfId()},
+            {"srcTabletId", SrcTabletId},
+            {"partitionId", PartitionId});
     }
 
     void Ack() {
-        LOG_I("Send ack");
+        YDB_LOG_INFO("Sending split acknowledgment");
         Send(Parent, new TEvChangeExchange::TEvSplitAck());
         PassAway();
     }
 
     void Leave() {
-        LOG_I("Leave");
+        YDB_LOG_INFO("Leaving CDC partition split worker");
         Send(Parent, new TEvents::TEvGone());
         PassAway();
     }
 
     void Handle(TEvPersQueue::TEvResponse::TPtr& ev) {
-        LOG_D("Handle " << ev->Get()->ToString());
+        YDB_LOG_DEBUG("Handle",
+            {"eventDetails", ev->Get()->ToString()});
 
         const auto& response = ev->Get()->Record;
-
         switch (response.GetStatus()) {
         case NMsgBusProxy::MSTATUS_OK:
             if (response.GetErrorCode() == NPersQueue::NErrorCode::OK) {
@@ -69,19 +68,20 @@ class TCdcPartitionWorker: public TActorBootstrapped<TCdcPartitionWorker> {
 
     void Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev) {
         if (ev->Get()->TabletId == TabletId && ev->Get()->Status != NKikimrProto::OK) {
-            LOG_W("Pipe connection error");
+            YDB_LOG_WARN("PersQueue pipe connection failed");
             Leave();
         }
     }
 
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev) {
         if (ev->Get()->TabletId == TabletId) {
-            LOG_W("Pipe disconnected");
+            YDB_LOG_WARN("PersQueue pipe disconnected");
             Leave();
         }
     }
 
     void PassAway() override {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
         if (PipeClient) {
             NTabletPipe::CloseAndForgetClient(SelfId(), PipeClient);
         }
@@ -94,17 +94,25 @@ public:
         return NKikimrServices::TActivity::CHANGE_EXCHANGE_SPLIT_ACTOR;
     }
 
-    explicit TCdcPartitionWorker(const TActorId& parent, ui32 partitionId, ui64 tabletId,
-            ui64 srcTabletId, const TVector<ui64>& dstTabletIds)
+    explicit TCdcPartitionWorker(
+            const TActorId& parent,
+            ui32 partitionId,
+            ui64 tabletId,
+            ui64 srcTabletId,
+            const TVector<ui64>& dstTabletIds,
+            std::shared_ptr<const TKeyRangeSplit> keyRangeSplit)
         : Parent(parent)
         , PartitionId(partitionId)
         , TabletId(tabletId)
         , SrcTabletId(srcTabletId)
         , DstTabletIds(dstTabletIds)
+        , KeyRangeSplit(std::move(keyRangeSplit))
     {
     }
 
     void Bootstrap() {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
+
         NTabletPipe::TClientConfig config;
         config.RetryPolicy = {
             .RetryLimitCount = 6,
@@ -129,6 +137,9 @@ public:
         for (const auto dstTabletId : DstTabletIds) {
             auto& group = *cmd.AddRegisterGroups();
             group.SetId(NPQ::NSourceIdEncoding::EncodeSimple(ToString(dstTabletId)));
+            if (KeyRangeSplit) {
+                KeyRangeSplit->GetChildKeyRange(dstTabletId).Serialize(*group.MutablePartitionKeyRange());
+            }
         }
 
         NTabletPipe::SendData(SelfId(), PipeClient, ev.Release());
@@ -136,6 +147,7 @@ public:
     }
 
     STATEFN(StateWork) {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvPersQueue::TEvResponse, Handle);
             hFunc(TEvTabletPipe::TEvClientConnected, Handle);
@@ -150,7 +162,7 @@ private:
     const ui64 TabletId;
     const ui64 SrcTabletId;
     const TVector<ui64> DstTabletIds;
-    mutable TMaybe<TString> LogPrefix;
+    const std::shared_ptr<const TKeyRangeSplit> KeyRangeSplit;
 
     TActorId PipeClient;
 
@@ -160,19 +172,15 @@ class TCdcWorker
     : public TActorBootstrapped<TCdcWorker>
     , private NSchemeCache::TSchemeCacheHelpers
 {
-    TStringBuf GetLogPrefix() const {
-        if (!LogPrefix) {
-            LogPrefix = TStringBuilder()
-                << "[ChangeExchangeSplitCdcWorker]"
-                << "[" << SrcTabletId << "]"
-                << SelfId() /* contains brackets */ << " ";
-        }
-
-        return LogPrefix.GetRef();
+    NActors::NStructuredLog::TStructuredMessage GetLogPrefix() const {
+        return YDB_LOG_CREATE_MESSAGE(
+            {"actorClassName", "CdcWorker"},
+            {"selfId", SelfId()},
+            {"srcTabletId", SrcTabletId});
     }
 
     void Ack() {
-        LOG_I("Send ack");
+        YDB_LOG_INFO("Sending split acknowledgment");
         Send(Parent, new TEvChangeExchange::TEvSplitAck());
         PassAway();
     }
@@ -205,12 +213,14 @@ class TCdcWorker
     }
 
     void LogCritAndRetry(const TString& error) {
-        LOG_C(error);
+        YDB_LOG_CRIT("Critical error during change exchange operation, retrying",
+            {"errorMessage", error});
         Retry();
     }
 
     void LogWarnAndRetry(const TString& error) {
-        LOG_W(error);
+        YDB_LOG_WARN("Recoverable error during change exchange operation, retrying",
+            {"errorMessage", error});
         Retry();
     }
 
@@ -239,6 +249,15 @@ class TCdcWorker
         return Check(&TSchemeCacheHelpers::CheckEntryKind<TNavigate::TEntry>, &TThis::LogWarnAndRetry, entry, expected);
     }
 
+    bool CheckNotEmpty(const TIntrusiveConstPtr<TNavigate::TCdcStreamInfo>& streamInfo) {
+        if (streamInfo) {
+            return true;
+        }
+
+        LogCritAndRetry(TStringBuilder() << "Empty stream info at '" << CurrentStateName() << "'");
+        return false;
+    }
+
     bool CheckNotEmpty(const TIntrusiveConstPtr<TNavigate::TPQGroupInfo>& pqInfo) {
         if (pqInfo) {
             return true;
@@ -259,6 +278,7 @@ class TCdcWorker
     }
 
     STATEFN(StateResolveCdcStream) {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleCdcStream);
             sFunc(TEvents::TEvWakeup, ResolveCdcStream);
@@ -270,8 +290,8 @@ class TCdcWorker
     void HandleCdcStream(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
         const auto& result = ev->Get()->Request;
 
-        LOG_D("Handle TEvTxProxySchemeCache::TEvNavigateKeySetResult"
-            << ": result# " << (result ? result->ToString(*AppData()->TypeRegistry) : "nullptr"));
+        YDB_LOG_DEBUG("Handle TEvTxProxySchemeCache::TEvNavigateKeySetResult",
+            {"navigateResult", (result ? result->ToString(*AppData()->TypeRegistry) : "nullptr")});
 
         if (!CheckNotEmpty(result)) {
             return;
@@ -296,9 +316,15 @@ class TCdcWorker
         }
 
         if (entry.Self && entry.Self->Info.GetPathState() == NKikimrSchemeOp::EPathStateDrop) {
-            LOG_N("Auto-ack (stream is planned to drop)");
+            YDB_LOG_NOTICE("Auto-acknowledging split: CDC stream is planned to drop");
             return Ack();
         }
+
+        if (!CheckNotEmpty(entry.CdcStreamInfo)) {
+            return;
+        }
+
+        PartitioningMode = entry.CdcStreamInfo->Description.GetPartitioningMode();
 
         Y_ENSURE(entry.ListNodeEntry->Children.size() == 1);
         const auto& topic = entry.ListNodeEntry->Children.at(0);
@@ -318,6 +344,7 @@ class TCdcWorker
     }
 
     STATEFN(StateResolveTopic) {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleTopic);
             sFunc(TEvents::TEvWakeup, ResolveCdcStream);
@@ -326,11 +353,30 @@ class TCdcWorker
         }
     }
 
+    std::shared_ptr<const TKeyRangeSplit> GetKeyRangeSplit(TConstArrayRef<NScheme::TTypeInfo> topicKeySchema) const {
+        if (ShouldUseKeyRangePartitioning(PartitioningMode, topicKeySchema)) {
+            return KeyRangeSplit;
+        }
+        return nullptr;
+    }
+
+    TVector<ui64> GetChildrenToRegister(
+        const NKikimrSchemeOp::TPersQueueGroupDescription::TPartition& partition,
+        const std::shared_ptr<const TKeyRangeSplit>& keyRangeSplit,
+        TConstArrayRef<NScheme::TTypeInfo> topicKeySchema) const
+    {
+        if (keyRangeSplit) {
+            return keyRangeSplit->GetChildrenIntersecting(NPQ::TPartitionKeyRange::Parse(partition.GetKeyRange()), topicKeySchema);
+        }
+
+        return DstTabletIds;
+    }
+
     void HandleTopic(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
         const auto& result = ev->Get()->Request;
 
-        LOG_D("Handle TEvTxProxySchemeCache::TEvNavigateKeySetResult"
-            << ": result# " << (result ? result->ToString(*AppData()->TypeRegistry) : "nullptr"));
+        YDB_LOG_DEBUG("Handle TEvTxProxySchemeCache::TEvNavigateKeySetResult",
+            {"navigateResult", (result ? result->ToString(*AppData()->TypeRegistry) : "nullptr")});
 
         if (!CheckNotEmpty(result)) {
             return;
@@ -354,7 +400,12 @@ class TCdcWorker
             return;
         }
 
+        if (PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange && !entry.PQGroupInfo->Schema) {
+            return LogCritAndRetry("Empty schema for key range partitioning");
+        }
+
         THashMap<ui32, TActorId> workers;
+        const auto keyRangeSplit = GetKeyRangeSplit(entry.PQGroupInfo->Schema);
 
         for (const auto& partition : entry.PQGroupInfo->Description.GetPartitions()) {
             const auto partitionId = partition.GetPartitionId();
@@ -364,15 +415,21 @@ class TCdcWorker
                 continue;
             }
 
+            const auto dstTabletIds = GetChildrenToRegister(partition, keyRangeSplit, entry.PQGroupInfo->Schema);
+            if (dstTabletIds.empty()) {
+                continue;
+            }
+
             auto it = Workers.find(partitionId);
             if (it != Workers.end()) {
                 workers.emplace(partitionId, it->second);
                 Workers.erase(it);
             } else {
-                LOG_T("Register new worker"
-                    << ": partitionId# " << partitionId);
+                YDB_LOG_TRACE("Registering CDC partition split worker",
+                    {"partitionId", partitionId});
 
-                const auto worker = Register(new TCdcPartitionWorker(SelfId(), partitionId, tabletId, SrcTabletId, DstTabletIds));
+                const auto worker = Register(new TCdcPartitionWorker(SelfId(), partitionId, tabletId, SrcTabletId, dstTabletIds,
+                    keyRangeSplit));
                 workers.emplace(partitionId, worker);
                 Pending.emplace(worker, partitionId);
             }
@@ -383,8 +440,8 @@ class TCdcWorker
             const auto& worker = kv.second;
 
             if (worker) {
-                LOG_T("Kill stale worker"
-                    << ": partitionId# " << partitionId);
+                YDB_LOG_TRACE("Stopping stale CDC partition split worker",
+                    {"partitionId", partitionId});
 
                 Send(worker, new TEvents::TEvPoisonPill());
                 Pending.erase(worker);
@@ -395,29 +452,32 @@ class TCdcWorker
             return Ack();
         }
 
-        LOG_I("Wait " << Pending.size() << " worker(s)");
+        YDB_LOG_INFO("Waiting for split workers to finish",
+            {"pendingWorkerCount", Pending.size()});
 
         Workers = std::move(workers);
         Become(&TThis::StateWork);
     }
 
     STATEFN(StateWork) {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
         return StateBase(ev);
     }
 
     void Handle(TEvChangeExchange::TEvSplitAck::TPtr& ev) {
-        LOG_D("Handle " << ev->Get()->ToString());
+        YDB_LOG_DEBUG("Handle",
+            {"eventDetails", ev->Get()->ToString()});
 
         auto it = Pending.find(ev->Sender);
         if (it == Pending.end()) {
-            LOG_W("Split ack from unknown worker"
-                << ": worker# " << ev->Sender);
+            YDB_LOG_WARN("Split acknowledgment from unknown worker",
+                {"workerActorId", ev->Sender});
             return;
         }
 
-        LOG_N("Split ack"
-            << ": worker# " << it->first
-            << ", partition# " << it->second);
+        YDB_LOG_NOTICE("Received split acknowledgment",
+            {"workerActorId", it->first},
+            {"partitionId", it->second});
 
         Workers[it->second] = TActorId();
         Pending.erase(it);
@@ -428,18 +488,19 @@ class TCdcWorker
     }
 
     void Handle(TEvents::TEvGone::TPtr& ev) {
-        LOG_D("Handle " << ev->Get()->ToString());
+        YDB_LOG_DEBUG("Handle",
+            {"eventDetails", ev->Get()->ToString()});
 
         auto it = Pending.find(ev->Sender);
         if (it == Pending.end()) {
-            LOG_W("Unknown worker has gone"
-                << ": worker# " << ev->Sender);
+            YDB_LOG_WARN("Unknown split worker disconnected",
+                {"workerActorId", ev->Sender});
             return;
         }
 
-        LOG_I("Worker has gone"
-            << ": worker# " << it->first
-            << ", partition# " << it->second);
+        YDB_LOG_INFO("Split worker disconnected",
+            {"workerActorId", it->first},
+            {"partitionId", it->second});
 
         Workers.erase(it->second);
         Pending.erase(it);
@@ -464,20 +525,27 @@ public:
         return NKikimrServices::TActivity::CHANGE_EXCHANGE_SPLIT_ACTOR;
     }
 
-    explicit TCdcWorker(const TActorId& parent, const TPathId& pathId,
-            ui64 srcTabletId, const TVector<ui64>& dstTabletIds)
+    explicit TCdcWorker(
+            const TActorId& parent,
+            const TPathId& pathId,
+            ui64 srcTabletId,
+            const TVector<ui64>& dstTabletIds,
+            std::shared_ptr<const TKeyRangeSplit> keyRangeSplit)
         : Parent(parent)
         , PathId(pathId)
         , SrcTabletId(srcTabletId)
         , DstTabletIds(dstTabletIds)
+        , KeyRangeSplit(std::move(keyRangeSplit))
     {
     }
 
     void Bootstrap() {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
         ResolveCdcStream();
     }
 
     STATEFN(StateBase) {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvChangeExchange::TEvSplitAck, Handle);
             hFunc(TEvents::TEvGone, Handle);
@@ -490,8 +558,9 @@ private:
     const TPathId PathId;
     const ui64 SrcTabletId;
     const TVector<ui64> DstTabletIds;
-    mutable TMaybe<TString> LogPrefix;
+    const std::shared_ptr<const TKeyRangeSplit> KeyRangeSplit;
 
+    NKikimrSchemeOp::ECdcStreamPartitioningMode PartitioningMode = NKikimrSchemeOp::ECdcStreamPartitioningModeDirect;
     THashMap<ui32, TActorId> Workers;
     THashMap<TActorId, ui32> Pending;
 
@@ -510,21 +579,17 @@ class TChangeExchageSplit: public TActorBootstrapped<TChangeExchageSplit> {
         }
     };
 
-    TStringBuf GetLogPrefix() const {
-        if (!LogPrefix) {
-            LogPrefix = TStringBuilder()
-                << "[ChangeExchangeSplit]"
-                << "[" << DataShard.TabletId << "]"
-                << SelfId() /* contains brackets */ << " ";
-        }
-
-        return LogPrefix.GetRef();
+    NActors::NStructuredLog::TStructuredMessage GetLogPrefix() const {
+        return YDB_LOG_CREATE_MESSAGE(
+            {"actorClassName", "ChangeExchangeSplit"},
+            {"selfId", SelfId()},
+            {"srcTabletId", DataShard.TabletId});
     }
 
     TActorId RegisterWorker(const TPathId& pathId, EWorkerType type) const {
         switch (type) {
         case EWorkerType::CdcStream:
-            return Register(new TCdcWorker(SelfId(), pathId, DataShard.TabletId, DstDataShards));
+            return Register(new TCdcWorker(SelfId(), pathId, DataShard.TabletId, DstDataShards, KeyRangeSplit));
         case EWorkerType::AsyncIndex:
             Y_ENSURE(false, "unreachable");
         }
@@ -537,23 +602,24 @@ class TChangeExchageSplit: public TActorBootstrapped<TChangeExchageSplit> {
     }
 
     void Ack() {
-        LOG_I("Send ack");
+        YDB_LOG_INFO("Sending split acknowledgment");
         Send(DataShard.ActorId, new TEvChangeExchange::TEvSplitAck());
         PassAway();
     }
 
     void Handle(TEvChangeExchange::TEvSplitAck::TPtr& ev) {
-        LOG_D("Handle " << ev->Get()->ToString());
+        YDB_LOG_DEBUG("Handle",
+            {"eventDetails", ev->Get()->ToString()});
 
         auto it = Pending.find(ev->Sender);
         if (it == Pending.end()) {
-            LOG_W("Split ack from unknown worker"
-                << ": worker# " << ev->Sender);
+            YDB_LOG_WARN("Split acknowledgment from unknown worker",
+                {"workerActorId", ev->Sender});
             return;
         }
 
-        LOG_N("Split ack"
-            << ": worker# " << ev->Sender);
+        YDB_LOG_NOTICE("Received split acknowledgment",
+            {"workerActorId", ev->Sender});
 
         Workers.at(it->second).ActorId = TActorId();
         Pending.erase(it);
@@ -578,10 +644,14 @@ public:
         return NKikimrServices::TActivity::CHANGE_EXCHANGE_SPLIT_ACTOR;
     }
 
-    explicit TChangeExchageSplit(const TDataShard* self, const TVector<ui64>& dstDataShards)
+    explicit TChangeExchageSplit(
+            const TDataShard* self,
+            const TVector<ui64>& dstDataShards,
+            const NKikimrTxDataShard::TSplitMergeDescription& splitDescription)
         : TActorBootstrapped()
         , DataShard{self->TabletID(), self->Generation(), self->SelfId()}
         , DstDataShards(dstDataShards)
+        , KeyRangeSplit(std::make_shared<const TKeyRangeSplit>(self->TabletID(), splitDescription))
     {
         for (const auto& [_, tableInfo] : self->GetUserTables()) {
             for (const auto& [streamPathId, _] : tableInfo->CdcStreams) {
@@ -591,8 +661,9 @@ public:
     }
 
     void Bootstrap() {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
         if (!Workers) {
-            LOG_N("Auto-ack (no active worker)");
+            YDB_LOG_NOTICE("Auto-acknowledging split: no active workers");
             return Ack();
         }
 
@@ -600,8 +671,8 @@ public:
             const auto& pathId = kv.first;
             auto& worker = kv.second;
 
-            LOG_D("Register worker"
-                << ": pathId# " << pathId);
+            YDB_LOG_DEBUG("Register worker",
+                {"pathId", pathId});
             Pending.emplace(RegisterWorker(pathId, worker), pathId);
         }
 
@@ -609,6 +680,7 @@ public:
     }
 
     STATEFN(StateWork) {
+        YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvChangeExchange::TEvSplitAck, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
@@ -618,16 +690,24 @@ public:
 private:
     const TDataShardId DataShard;
     const TVector<ui64> DstDataShards;
-    mutable TMaybe<TString> LogPrefix;
+    const std::shared_ptr<const TKeyRangeSplit> KeyRangeSplit;
 
     THashMap<TPathId, TWorker> Workers;
     THashMap<TActorId, TPathId> Pending;
 
 }; // TChangeExchageSplit
 
-IActor* CreateChangeExchangeSplit(const TDataShard* self, const TVector<ui64>& dstDataShards) {
-    return new TChangeExchageSplit(self, dstDataShards);
+IActor* CreateChangeExchangeSplit(
+        const TDataShard* self,
+        const TVector<ui64>& dstDataShards,
+        const NKikimrTxDataShard::TSplitMergeDescription& splitDescription)
+{
+    return new TChangeExchageSplit(self, dstDataShards, splitDescription);
 }
 
 } // NDataShard
 } // NKikimr
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT
+

@@ -8,9 +8,8 @@
 #include <ydb/core/base/location.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/core/testlib/test_client.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/core/driver_lib/cli_config_base/config_base.h>
-#include <ydb/core/security/certificate_check/cert_auth_processor.h>
-#include <ydb/core/security/certificate_check/cert_auth_utils.h>
 
 #include <ydb/public/api/grpc/ydb_scheme_v1.grpc.pb.h>
 #include <ydb/public/api/grpc/ydb_operation_v1.grpc.pb.h>
@@ -55,9 +54,11 @@ struct TKikimrServerForTestNodeRegistration : TBasicKikimrWithGrpcAndRootSchema<
         bool EnforceUserToken = false;
         bool EnforceCheckUserToken = false; // Takes effect when EnforceUserToken = false
         bool EnableDynamicNodeAuth = false;
+        bool EnableClientCertificateRequired = false;
         bool EnableWrongIdentity = false;
         bool SetNodeAuthValues = false;
         std::vector<TString> RegisterNodeAllowedSids = {"DefaultClientAuth@cert", BUILTIN_ACL_ROOT};
+        bool EnableRelativePaths = false;
     };
 
     TKikimrServerForTestNodeRegistration(const TServerInitialization& serverInitialization)
@@ -67,6 +68,7 @@ struct TKikimrServerForTestNodeRegistration : TBasicKikimrWithGrpcAndRootSchema<
 private:
     static NKikimrConfig::TAppConfig GetAppConfig(const TServerInitialization& serverInitialization) {
         auto config = NKikimrConfig::TAppConfig();
+        config.MutableFeatureFlags()->SetEnableRelativePaths(serverInitialization.EnableRelativePaths);
 
         auto& securityConfig = *config.MutableDomainsConfig()->MutableSecurityConfig();
         if (serverInitialization.EnforceUserToken) {
@@ -78,6 +80,11 @@ private:
         if (serverInitialization.EnableDynamicNodeAuth) {
             config.MutableClientCertificateAuthorization()->SetRequestClientCertificate(true);
             // config.MutableFeatureFlags()->SetEnableDynamicNodeAuthorization(true);
+        }
+        if (serverInitialization.EnableClientCertificateRequired) {
+            auto* clientCertificateAuthorization = config.MutableClientCertificateAuthorization();
+            clientCertificateAuthorization->SetRequestClientCertificate(true);
+            clientCertificateAuthorization->SetClientCertificateRequired(true);
         }
 
         std::vector<TString> tmpRegisterNodeAllowedSids(serverInitialization.RegisterNodeAllowedSids);
@@ -161,12 +168,40 @@ void CheckAccessDenied(const NDiscovery::TNodeRegistrationResult& result, const 
 void CheckAccessDenied(const NDiscovery::TNodeRegistrationResult& result, const EStatus& expectedStatus) {
     UNIT_ASSERT_C(result.IsTransportError(), result.GetIssues().ToOneLineString());
     UNIT_ASSERT_C(!result.IsSuccess(), result.GetIssues().ToOneLineString());
-    UNIT_ASSERT_EQUAL_C(result.GetStatus(), expectedStatus, result.GetIssues().ToOneLineString());
+    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expectedStatus, result.GetIssues().ToOneLineString());
 }
 
 void CheckAccessDeniedRegisterNode(const NDiscovery::TNodeRegistrationResult& result, const TString& expectedError) {
     UNIT_ASSERT_C(!result.IsSuccess(), result.GetIssues().ToOneLineString());
     UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToOneLineString(), expectedError);
+}
+
+Y_UNIT_TEST_TWIN(DatabasePathKeepsLegacySemantics, enableRelativePaths) {
+    TKikimrServerForTestNodeRegistration server({.EnableRelativePaths = enableRelativePaths});
+    TDriverConfig config;
+    config.UseSecureConnection(TKikimrTestWithAuthAndSsl::GetCACertAndKey().Certificate.c_str())
+        .SetDatabase("Root")
+        .SetEndpoint(TStringBuilder() << "localhost:" << server.GetPort())
+        .SetAuthToken(BUILTIN_ACL_ROOT);
+    TDriver driver(config);
+    NDiscovery::TDiscoveryClient client(driver);
+
+    auto absoluteSettings = GetNodeRegistrationSettings();
+    absoluteSettings.Path("/Root");
+    auto absolute = client.NodeRegistration(absoluteSettings).GetValueSync();
+    CheckGood(absolute);
+    UNIT_ASSERT_VALUES_EQUAL(absolute.GetDomainPath(), "Root");
+
+    auto relativeSettings = GetNodeRegistrationSettings();
+    relativeSettings.Path("Root");
+    auto relative = client.NodeRegistration(relativeSettings).GetValueSync();
+    CheckGood(relative);
+    UNIT_ASSERT_VALUES_EQUAL(relative.GetScopeTabletId(), absolute.GetScopeTabletId());
+    UNIT_ASSERT_VALUES_EQUAL(relative.GetScopePathId(), absolute.GetScopePathId());
+    UNIT_ASSERT_VALUES_EQUAL(relative.GetDomainPath(), "Root");
+    CheckGood(client.NodeRegistration(GetNodeRegistrationSettings()).GetValueSync());
+    CheckGood(RegisterNode(config.SetDatabase("/Root")));
+    driver.Stop(true);
 }
 
 Y_UNIT_TEST(ServerWithCertVerification_ClientWithCorrectCerts_EmptyAllowedSids) {
@@ -181,12 +216,14 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientWithCorrectCerts_EmptyAllowedSids) 
         });
         ui16 grpc = server.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + server.ServerSettings->DomainName;
 
         SetLogPriority(server);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(clientServerCert.Certificate.c_str(),clientServerCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
         CheckGood(RegisterNode(config));
@@ -201,12 +238,14 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientWithCorrectCerts_EmptyAllowedSids) 
         });
         ui16 grpc = serverDoesNotRequireToken.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + serverDoesNotRequireToken.ServerSettings->DomainName;
 
         SetLogPriority(serverDoesNotRequireToken);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(clientServerCert.Certificate.c_str(),clientServerCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
         CheckGood(RegisterNode(config));
@@ -227,12 +266,14 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientWithCorrectCerts) {
         });
         ui16 grpc = server.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + server.ServerSettings->DomainName;
 
         SetLogPriority(server);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(clientServerCert.Certificate.c_str(),clientServerCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
         CheckGood(RegisterNode(config));
@@ -247,12 +288,14 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientWithCorrectCerts) {
         });
         ui16 grpc = serverDoesNotRequireToken.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + serverDoesNotRequireToken.ServerSettings->DomainName;
 
         SetLogPriority(serverDoesNotRequireToken);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(clientServerCert.Certificate.c_str(),clientServerCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
         CheckGood(RegisterNode(config));
@@ -273,12 +316,14 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientWithCorrectCerts_AllowOnlyDefaultGr
         });
         ui16 grpc = server.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + server.ServerSettings->DomainName;
 
         SetLogPriority(server);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(clientServerCert.Certificate.c_str(),clientServerCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
         CheckGood(RegisterNode(config));
@@ -293,17 +338,19 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientWithCorrectCerts_AllowOnlyDefaultGr
         });
         ui16 grpc = serverDoesNotRequireToken.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + serverDoesNotRequireToken.ServerSettings->DomainName;
 
         SetLogPriority(serverDoesNotRequireToken);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(clientServerCert.Certificate.c_str(),clientServerCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
         CheckGood(RegisterNode(config));
         CheckAccessDeniedRegisterNode(RegisterNode(config.SetAuthToken(BUILTIN_ACL_ROOT)), "Cannot authorize node. Access denied");
-        CheckGood(RegisterNode(config.SetAuthToken("wrong_token")));
+        CheckAccessDeniedRegisterNode(RegisterNode(config.SetAuthToken("wrong_token")), "Cannot authorize node. Access denied");
     }
 }
 
@@ -318,12 +365,14 @@ Y_UNIT_TEST(ServerWithIssuerVerification_ClientWithSameIssuer) {
         });
         ui16 grpc = server.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + server.ServerSettings->DomainName;
 
         SetLogPriority(server);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(clientServerCert.Certificate.c_str(),clientServerCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
         CheckGood(RegisterNode(config));
@@ -337,17 +386,19 @@ Y_UNIT_TEST(ServerWithIssuerVerification_ClientWithSameIssuer) {
         });
         ui16 grpc = serverDoesNotRequireToken.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + serverDoesNotRequireToken.ServerSettings->DomainName;
 
         SetLogPriority(serverDoesNotRequireToken);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(clientServerCert.Certificate.c_str(),clientServerCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
         CheckGood(RegisterNode(config));
         CheckGood(RegisterNode(config.SetAuthToken(BUILTIN_ACL_ROOT)));
-        CheckGood(RegisterNode(config.SetAuthToken("wrong_token")));
+        CheckAccessDeniedRegisterNode(RegisterNode(config.SetAuthToken("wrong_token")), "Cannot authorize node. Access denied");
     }
 }
 
@@ -362,12 +413,14 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientProvidesEmptyClientCerts) {
         });
         ui16 grpc = server.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + server.ServerSettings->DomainName;
 
         SetLogPriority(server);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(noCert.Certificate.c_str(),noCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
         CheckAccessDenied(RegisterNode(config), "Access denied without user token");
@@ -382,17 +435,19 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientProvidesEmptyClientCerts) {
         });
         ui16 grpc = serverDoesNotRequireToken.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + serverDoesNotRequireToken.ServerSettings->DomainName;
 
         SetLogPriority(serverDoesNotRequireToken);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(noCert.Certificate.c_str(),noCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
-        CheckGood(RegisterNode(config));
+        CheckAccessDeniedRegisterNode(RegisterNode(config), "Cannot authorize node. Access denied");
         CheckGood(RegisterNode(config.SetAuthToken(BUILTIN_ACL_ROOT)));
-        CheckGood(RegisterNode(config.SetAuthToken("wrong_token")));
+        CheckAccessDeniedRegisterNode(RegisterNode(config.SetAuthToken("wrong_token")), "Cannot authorize node. Access denied");
     }
 }
 
@@ -405,12 +460,14 @@ Y_UNIT_TEST(ServerWithoutCertVerification_ClientProvidesCorrectCerts) {
         });
         ui16 grpc = server.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + server.ServerSettings->DomainName;
 
         SetLogPriority(server);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(clientServerCert.Certificate.c_str(),clientServerCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
         CheckAccessDenied(RegisterNode(config), "Access denied without user token");
@@ -423,17 +480,19 @@ Y_UNIT_TEST(ServerWithoutCertVerification_ClientProvidesCorrectCerts) {
         });
         ui16 grpc = serverDoesNotRequireToken.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + serverDoesNotRequireToken.ServerSettings->DomainName;
 
         SetLogPriority(serverDoesNotRequireToken);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(clientServerCert.Certificate.c_str(),clientServerCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
-        CheckGood(RegisterNode(config));
+        CheckAccessDeniedRegisterNode(RegisterNode(config), "Cannot authorize node. Access denied");
         CheckGood(RegisterNode(config.SetAuthToken(BUILTIN_ACL_ROOT)));
-        CheckGood(RegisterNode(config.SetAuthToken("wrong_token")));
+        CheckAccessDeniedRegisterNode(RegisterNode(config.SetAuthToken("wrong_token")), "Cannot authorize node. Access denied");
     }
 }
 
@@ -446,12 +505,14 @@ Y_UNIT_TEST(ServerWithoutCertVerification_ClientProvidesEmptyClientCerts) {
         });
         ui16 grpc = server.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + server.ServerSettings->DomainName;
 
         SetLogPriority(server);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(noCert.Certificate.c_str(),noCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
         CheckAccessDenied(RegisterNode(config), "Access denied without user token");
@@ -464,17 +525,19 @@ Y_UNIT_TEST(ServerWithoutCertVerification_ClientProvidesEmptyClientCerts) {
         });
         ui16 grpc = serverDoesNotRequireToken.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + serverDoesNotRequireToken.ServerSettings->DomainName;
 
         SetLogPriority(serverDoesNotRequireToken);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(noCert.Certificate.c_str(),noCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
-        CheckGood(RegisterNode(config));
+        CheckAccessDeniedRegisterNode(RegisterNode(config), "Cannot authorize node. Access denied");
         CheckGood(RegisterNode(config.SetAuthToken(BUILTIN_ACL_ROOT)));
-        CheckGood(RegisterNode(config.SetAuthToken("wrong_token")));
+        CheckAccessDeniedRegisterNode(RegisterNode(config.SetAuthToken("wrong_token")), "Cannot authorize node. Access denied");
     }
 }
 
@@ -490,12 +553,14 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientProvideIncorrectCerts) {
         });
         ui16 grpc = server.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + server.ServerSettings->DomainName;
 
         SetLogPriority(server);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(clientServerCert.Certificate.c_str(),clientServerCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
         CheckAccessDenied(RegisterNode(config), "Cannot create token from certificate. Client certificate failed verification");
@@ -511,17 +576,19 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientProvideIncorrectCerts) {
         });
         ui16 grpc = serverDoesNotRequireToken.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + serverDoesNotRequireToken.ServerSettings->DomainName;
 
         SetLogPriority(serverDoesNotRequireToken);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(clientServerCert.Certificate.c_str(),clientServerCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
-        CheckGood(RegisterNode(config));
+        CheckAccessDeniedRegisterNode(RegisterNode(config), "Cannot authorize node. Access denied");
         CheckGood(RegisterNode(config.SetAuthToken(BUILTIN_ACL_ROOT)));
-        CheckGood(RegisterNode(config.SetAuthToken("wrong_token")));
+        CheckAccessDeniedRegisterNode(RegisterNode(config.SetAuthToken("wrong_token")), "Cannot authorize node. Access denied");
     }
 }
 
@@ -534,11 +601,13 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientDoesNotProvideAnyCerts) {
         });
         ui16 grpc = server.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + server.ServerSettings->DomainName;
 
         SetLogPriority(server);
 
         TDriverConfig config;
-        config.SetEndpoint(location);
+        config.SetDatabase(database)
+            .SetEndpoint(location);
 
         const TString expectedError = "connections to all backends failing";
         CheckAccessDenied(RegisterNode(config), expectedError);
@@ -553,11 +622,13 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientDoesNotProvideAnyCerts) {
         });
         ui16 grpc = serverDoesNotRequireToken.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + serverDoesNotRequireToken.ServerSettings->DomainName;
 
         SetLogPriority(serverDoesNotRequireToken);
 
         TDriverConfig config;
-        config.SetEndpoint(location);
+        config.SetDatabase(database)
+            .SetEndpoint(location);
 
         const TString expectedError = "connections to all backends failing";
         CheckAccessDenied(RegisterNode(config), expectedError);
@@ -577,12 +648,14 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientProvidesServerCerts) {
         });
         ui16 grpc = server.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + server.ServerSettings->DomainName;
 
         SetLogPriority(server);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(serverCert.Certificate.c_str(),serverCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
         const TString expectedError = "connections to all backends failing";
@@ -598,12 +671,14 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientProvidesServerCerts) {
         });
         ui16 grpc = serverDoesNotRequireToken.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + serverDoesNotRequireToken.ServerSettings->DomainName;
 
         SetLogPriority(serverDoesNotRequireToken);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(serverCert.Certificate.c_str(),serverCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
         const TString expectedError = "connections to all backends failing";
@@ -614,8 +689,7 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientProvidesServerCerts) {
 }
 
 void TestCorruptedClientAuthData(const TCertAndKey& caCert, const TCertAndKey& clientServerCert) {
-    const auto timeout = TDuration::Seconds(2);
-    const auto expectedStatus = EStatus::CLIENT_DEADLINE_EXCEEDED;
+    const auto expectedStatus = EStatus::TRANSPORT_UNAVAILABLE;
 
     for (bool enforceUserToken : {true, false}) {
         TKikimrServerForTestNodeRegistration server({
@@ -625,17 +699,19 @@ void TestCorruptedClientAuthData(const TCertAndKey& caCert, const TCertAndKey& c
         });
         ui16 grpc = server.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + server.ServerSettings->DomainName;
 
         SetLogPriority(server);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(clientServerCert.Certificate.c_str(), clientServerCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
-        CheckAccessDenied(RegisterNode(config, timeout), expectedStatus);
-        CheckAccessDenied(RegisterNode(config.SetAuthToken(BUILTIN_ACL_ROOT), timeout), expectedStatus);
-        CheckAccessDenied(RegisterNode(config.SetAuthToken("wrong_token"), timeout), expectedStatus);
+        CheckAccessDenied(RegisterNode(config), expectedStatus);
+        CheckAccessDenied(RegisterNode(config.SetAuthToken(BUILTIN_ACL_ROOT)), expectedStatus);
+        CheckAccessDenied(RegisterNode(config.SetAuthToken("wrong_token")), expectedStatus);
     }
 }
 
@@ -674,6 +750,7 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientProvidesExpiredCert) {
         });
         ui16 grpc = server.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + server.ServerSettings->DomainName;
 
         SetLogPriority(server);
 
@@ -683,6 +760,7 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientProvidesExpiredCert) {
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(clientServerCert.Certificate.c_str(), clientServerCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
         const TString expectedError = "connections to all backends failing";
@@ -698,6 +776,7 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientProvidesExpiredCert) {
         });
         ui16 grpc = serverDoesNotRequireToken.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + serverDoesNotRequireToken.ServerSettings->DomainName;
 
         SetLogPriority(serverDoesNotRequireToken);
 
@@ -707,6 +786,7 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientProvidesExpiredCert) {
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(clientServerCert.Certificate.c_str(), clientServerCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
         const TString expectedError = "connections to all backends failing";
@@ -725,6 +805,7 @@ Y_UNIT_TEST(ServerWithOutCertVerification_ClientProvidesExpiredCert) {
         });
         ui16 grpc = server.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + server.ServerSettings->DomainName;
 
         SetLogPriority(server);
 
@@ -734,6 +815,7 @@ Y_UNIT_TEST(ServerWithOutCertVerification_ClientProvidesExpiredCert) {
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(clientServerCert.Certificate.c_str(), clientServerCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
         CheckAccessDenied(RegisterNode(config), "Access denied without user token");
@@ -746,6 +828,7 @@ Y_UNIT_TEST(ServerWithOutCertVerification_ClientProvidesExpiredCert) {
         });
         ui16 grpc = serverDoesNotRequireToken.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + serverDoesNotRequireToken.ServerSettings->DomainName;
 
         SetLogPriority(serverDoesNotRequireToken);
 
@@ -755,11 +838,12 @@ Y_UNIT_TEST(ServerWithOutCertVerification_ClientProvidesExpiredCert) {
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
             .UseClientCertificate(clientServerCert.Certificate.c_str(), clientServerCert.PrivateKey.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
-        CheckGood(RegisterNode(config));
+        CheckAccessDeniedRegisterNode(RegisterNode(config), "Cannot authorize node. Access denied");
         CheckGood(RegisterNode(config.SetAuthToken(BUILTIN_ACL_ROOT)));
-        CheckGood(RegisterNode(config.SetAuthToken("wrong_token")));
+        CheckAccessDeniedRegisterNode(RegisterNode(config.SetAuthToken("wrong_token")), "Cannot authorize node. Access denied");
     }
 }
 
@@ -773,11 +857,13 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientDoesNotProvideClientCerts) {
         });
         ui16 grpc = server.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + server.ServerSettings->DomainName;
 
         SetLogPriority(server);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
         CheckAccessDenied(RegisterNode(config), "Access denied without user token");
@@ -792,16 +878,18 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientDoesNotProvideClientCerts) {
         });
         ui16 grpc = serverDoesNotRequireToken.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + serverDoesNotRequireToken.ServerSettings->DomainName;
 
         SetLogPriority(serverDoesNotRequireToken);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
-        CheckGood(RegisterNode(config));
+        CheckAccessDeniedRegisterNode(RegisterNode(config), "Cannot authorize node. Access denied");
         CheckGood(RegisterNode(config.SetAuthToken(BUILTIN_ACL_ROOT)));
-        CheckGood(RegisterNode(config.SetAuthToken("wrong_token")));
+        CheckAccessDeniedRegisterNode(RegisterNode(config.SetAuthToken("wrong_token")), "Cannot authorize node. Access denied");
     }
 }
 
@@ -813,11 +901,13 @@ Y_UNIT_TEST(ServerWithoutCertVerification_ClientDoesNotProvideClientCerts) {
         });
         ui16 grpc = server.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + server.ServerSettings->DomainName;
 
         SetLogPriority(server);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
         CheckAccessDenied(RegisterNode(config), "Access denied without user token");
@@ -830,17 +920,87 @@ Y_UNIT_TEST(ServerWithoutCertVerification_ClientDoesNotProvideClientCerts) {
         });
         ui16 grpc = serverDoesNotRequireToken.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + serverDoesNotRequireToken.ServerSettings->DomainName;
 
         SetLogPriority(serverDoesNotRequireToken);
 
         TDriverConfig config;
         config.UseSecureConnection(caCert.Certificate.c_str())
+            .SetDatabase(database)
             .SetEndpoint(location);
 
-        CheckGood(RegisterNode(config));
+        CheckAccessDeniedRegisterNode(RegisterNode(config), "Cannot authorize node. Access denied");
         CheckGood(RegisterNode(config.SetAuthToken(BUILTIN_ACL_ROOT)));
-        CheckGood(RegisterNode(config.SetAuthToken("wrong_token")));
+        CheckAccessDeniedRegisterNode(RegisterNode(config.SetAuthToken("wrong_token")), "Cannot authorize node. Access denied");
+
     }
+}
+
+Y_UNIT_TEST(ServerWithClientCertificateRequired_ClientDoesNotProvideClientCerts) {
+    const TCertAndKey& caCert = TKikimrTestWithAuthAndSsl::GetCACertAndKey();
+    const TString expectedTransportError = "connections to all backends failing";
+    {
+        TKikimrServerForTestNodeRegistration server({
+            .EnforceUserToken = true,
+            .EnableClientCertificateRequired = true,
+        });
+        ui16 grpc = server.GetPort();
+        TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + server.ServerSettings->DomainName;
+
+        SetLogPriority(server);
+
+        TDriverConfig config;
+        config.UseSecureConnection(caCert.Certificate.c_str())
+            .SetDatabase(database)
+            .SetEndpoint(location);
+
+        CheckAccessDenied(RegisterNode(config), expectedTransportError);
+        CheckAccessDenied(RegisterNode(config.SetAuthToken(BUILTIN_ACL_ROOT)), expectedTransportError);
+        CheckAccessDenied(RegisterNode(config.SetAuthToken("wrong_token")), expectedTransportError);
+    }
+    {
+        TKikimrServerForTestNodeRegistration serverDoesNotRequireToken({
+            .EnforceUserToken = false,
+            .EnableClientCertificateRequired = true,
+        });
+        ui16 grpc = serverDoesNotRequireToken.GetPort();
+        TString location = TStringBuilder() << "localhost:" << grpc;
+        const TString database = "/" + serverDoesNotRequireToken.ServerSettings->DomainName;
+
+        SetLogPriority(serverDoesNotRequireToken);
+
+        TDriverConfig config;
+        config.UseSecureConnection(caCert.Certificate.c_str())
+            .SetDatabase(database)
+            .SetEndpoint(location);
+
+        CheckAccessDenied(RegisterNode(config), expectedTransportError);
+        CheckAccessDenied(RegisterNode(config.SetAuthToken(BUILTIN_ACL_ROOT)), expectedTransportError);
+        CheckAccessDenied(RegisterNode(config.SetAuthToken("wrong_token")), expectedTransportError);
+    }
+}
+
+Y_UNIT_TEST(ServerWithClientCertificateRequired_ClientProvidesClientCerts) {
+    const TCertAndKey& caCert = TKikimrTestWithAuthAndSsl::GetCACertAndKey();
+    const TCertAndKey clientServerCert = GenerateSignedCert(caCert, TProps::AsClientServer());
+    TKikimrServerForTestNodeRegistration server({
+        .EnableClientCertificateRequired = true,
+    });
+    ui16 grpc = server.GetPort();
+    TString location = TStringBuilder() << "localhost:" << grpc;
+    const TString database = "/" + server.ServerSettings->DomainName;
+
+    SetLogPriority(server);
+
+    TDriverConfig config;
+    config.UseSecureConnection(caCert.Certificate.c_str())
+        .UseClientCertificate(clientServerCert.Certificate.c_str(), clientServerCert.PrivateKey.c_str())
+        .SetDatabase(database)
+        .SetEndpoint(location);
+
+    CheckGood(RegisterNode(config));
+    CheckGood(RegisterNode(config.SetAuthToken(BUILTIN_ACL_ROOT)));
 }
 
 Y_UNIT_TEST(ServerWithCertVerification_AuthNotRequired) {
@@ -861,25 +1021,29 @@ Y_UNIT_TEST(ServerWithCertVerification_AuthNotRequired) {
     });
     ui16 grpc = server.GetPort();
     TString location = TStringBuilder() << "localhost:" << grpc;
+    const TString database = "/" + server.ServerSettings->DomainName;
 
     SetLogPriority(server);
 
     TDriverConfig secureConnectionConfig;
     secureConnectionConfig.UseSecureConnection(caCert.Certificate.c_str())
         .UseClientCertificate(clientServerCert.Certificate.c_str(),clientServerCert.PrivateKey.c_str())
+        .SetDatabase(database)
         .SetEndpoint(location);
 
     TDriverConfig insecureConnectionConfig;
     insecureConnectionConfig.UseSecureConnection(caCert.Certificate.c_str())
+        .SetDatabase(database)
         .SetEndpoint(location);
 
     TDriverConfig enemyConnectionConfig;
     enemyConnectionConfig.UseSecureConnection(caCert.Certificate.c_str())
         .UseClientCertificate(clientServerEnemyCert.Certificate.c_str(),clientServerEnemyCert.PrivateKey.c_str())
+        .SetDatabase(database)
         .SetEndpoint(location);
 
     CheckGood(RegisterNode(secureConnectionConfig));
-    CheckGood(RegisterNode(insecureConnectionConfig)); // without token and cert // EnforceUserToken = false
+    CheckAccessDeniedRegisterNode(RegisterNode(insecureConnectionConfig), "Cannot authorize node. Access denied"); // without token and cert // EnforceUserToken = false
     CheckAccessDenied(RegisterNode(insecureConnectionConfig.SetAuthToken("invalid token")), "Unknown token");
     CheckAccessDeniedRegisterNode(RegisterNode(enemyConnectionConfig), "Client certificate failed verification");
 }

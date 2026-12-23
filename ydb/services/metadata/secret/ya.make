@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     secret.cpp
@@ -15,11 +15,12 @@ SRCS(
 )
 
 PEERDIR(
-    ydb/library/actors/core
+    library/cpp/digest/md5
     ydb/core/base
-    ydb/core/grpc_services/local_rpc
-    ydb/core/grpc_services/base
     ydb/core/grpc_services
+    ydb/core/grpc_services/local_rpc
+    ydb/library/accessor
+    ydb/services/metadata/abstract
     ydb/services/metadata/request
     ydb/services/metadata/secret/accessor
 )

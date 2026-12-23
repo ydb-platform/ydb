@@ -9,10 +9,10 @@ SRCS(
 )
 
 PEERDIR(
-    contrib/libs/opentelemetry-proto
+    contrib/proto/opentelemetry
+    library/cpp/string_utils/url
     ydb/library/actors/core
     ydb/library/actors/protos
-    ydb/library/actors/wilson/protos
 )
 
 END()

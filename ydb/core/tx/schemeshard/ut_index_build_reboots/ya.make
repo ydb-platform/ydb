@@ -4,7 +4,7 @@ FORK_SUBTESTS()
 
 SPLIT_FACTOR(100)
 
-REQUIREMENTS(cpu:2)
+REQUIREMENTS(cpu:1)
 
 IF (SANITIZER_TYPE)
 
@@ -30,6 +30,7 @@ SRCS(
     ut_fulltext_index_build_last_key_ack.cpp
     ut_fulltext_index_build_reboots.cpp
     ut_index_build_reboots.cpp
+    ut_json_index_build_reboots.cpp
 )
 
 YQL_LAST_ABI_VERSION()

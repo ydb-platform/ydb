@@ -1,13 +1,19 @@
 #include "blob_recovery_impl.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT BS_VDISK_SCRUB
+
 namespace NKikimr {
 
     void TBlobRecoveryActor::Handle(TEvRecoverBlob::TPtr ev) {
         auto *msg = ev->Get();
         const ui64 requestId = NextRequestId++;
-        STLOG(PRI_DEBUG, BS_VDISK_SCRUB, VDS31, VDISKP(LogPrefix, "received TEvRecoverBlob"), (SelfId, SelfId()),
-            (Msg, ev->Get()->ToString()), (IsConnected, IsConnected), (WakeupScheduled, WakeupScheduled),
-            (RequestId, requestId));
+        YDB_LOG_DEBUG(VDISKP(LogPrefix, "received TEvRecoverBlob"),
+            {"marker", "VDS31"},
+            {"selfId", SelfId()},
+            {"msg", ev->Get()->ToString()},
+            {"isConnected", IsConnected},
+            {"wakeupScheduled", WakeupScheduled},
+            {"requestId", requestId});
 
         // create in flight context for this request and place it into in flight map
         auto context = std::make_shared<TInFlightContext>(requestId, *ev);
@@ -23,13 +29,13 @@ namespace NKikimr {
         }
 
         // send queries to VDisks if necessary
-        if (IsConnected) {
+        if (IsConnected || msg->IgnoreConnectionQuorum) {
             SendPendingQueries();
         }
 
         // create timer to process deadlines if not yet created
         if (!WakeupScheduled) {
-            Schedule(msg->Deadline, new TEvents::TEvWakeup);
+            Schedule(msg->Deadline, NActors::NewEvent<TEvents::TEvWakeup>());
             WakeupScheduled = true;
         }
     }
@@ -51,7 +57,7 @@ namespace NKikimr {
 
         // reschedule timer
         if (it != InFlight.end()) {
-            Schedule(it->first, new TEvents::TEvWakeup);
+            Schedule(it->first, NActors::NewEvent<TEvents::TEvWakeup>());
         } else {
             WakeupScheduled = false;
         }

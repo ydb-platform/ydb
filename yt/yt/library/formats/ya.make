@@ -3,7 +3,9 @@ LIBRARY()
 INCLUDE(${ARCADIA_ROOT}/yt/ya_cpp.make.inc)
 
 SRCS(
-    arrow_helpers.cpp
+    arrow_columnar_batch.cpp
+    arrow_columnar_converter.cpp
+    arrow_conversion.cpp
     arrow_parser.cpp
     arrow_writer.cpp
     blob_writer.cpp
@@ -24,9 +26,6 @@ SRCS(
     skiff_yson_converter.cpp
     unversioned_value_yson_writer.cpp
     web_json_writer.cpp
-    yaml_helpers.cpp
-    yaml_parser.cpp
-    yaml_writer.cpp
     yamred_dsv_parser.cpp
     yamred_dsv_writer.cpp
     yamr_parser_base.cpp
@@ -41,10 +40,12 @@ SRCS(
 PEERDIR(
     yt/yt/client
     yt/yt/client/formats
+    yt/yt/core/yaml
+    yt/yt/library/arrow_metadata
     yt/yt/library/column_converters
+    yt/yt/library/tz_types
 
     contrib/libs/apache/arrow_next
-    contrib/libs/yaml
 )
 
 END()

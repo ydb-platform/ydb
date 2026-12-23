@@ -10,6 +10,46 @@
 namespace NKikimr {
 namespace NSchemeShard {
 
+// Entries per describe cache chunk (see the PreserializedTable*Chunks members
+// on TTableInfo). Settable for tests; ~1000 keeps the per-string overhead
+// negligible while a dirty chunk rebuild stays sub-millisecond.
+extern ui32 DescribeChunkEntries;
+
+struct TTableDescribeOptions {
+    // Whether the described path element reports IsCreateFinished(); controls the
+    // KIKIMR-4337 self-clearing of per-table pre-serialization caches
+    bool CreateFinished = false;
+
+    bool ReturnBoundaries = false;
+    bool ReturnPartitioning = false;
+    bool ReturnPartitionStats = false;
+    bool ReturnRangeKey = true;
+};
+
+// Builds the partitions/boundaries/stats sections of a table describe into
+// the result builder, updating the per-table pre-serialization caches on
+// TTableInfo. Returns how many stats/metrics elements were served for
+// shards without any stats report.
+size_t BuildTableDescribe(
+    TEvSchemeShard::TEvDescribeSchemeResultBuilder& result,
+    TTableInfo& tableInfo,
+    const THashMap<TShardIdx, TShardInfo>& shardInfos,
+    const TTableDescribeOptions& opts
+);
+
+void FillTablePartitions(
+    google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TTablePartition>* result,
+    const TTableInfo& tableInfo,
+    const THashMap<TShardIdx, TShardInfo>& shardInfos,
+    bool includeKeys,
+    bool allowMissingTabletId
+);
+
+void FillTableBoundaries(
+    google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TSplitBoundary>* result,
+    const TTableInfo& tableInfo
+);
+
 class TPathDescriber {
     void FillPathDescr(NKikimrSchemeOp::TDirEntry* descr, TPathElement::TPtr pathEl,
         TPathElement::EPathSubType subType = TPathElement::EPathSubType::EPathSubTypeEmpty);
@@ -26,6 +66,7 @@ class TPathDescriber {
     void DescribeOlapStore(TPathId pathId, TPathElement::TPtr pathEl);
     void DescribeColumnTable(TPathId pathId, TPathElement::TPtr pathEl);
     void DescribePersQueueGroup(TPathId pathId, TPathElement::TPtr pathEl);
+    void DescribeSoleTopicReplication(TPathId topicId);
     void DescribeRtmrVolume(TPathId pathId, TPathElement::TPtr pathEl);
     void DescribeTableIndex(const TPath& path);
     void DescribeCdcStream(const TPath& path);
@@ -51,6 +92,7 @@ class TPathDescriber {
     void DescribeSysView(const TActorContext&, TPathId pathId, TPathElement::TPtr pathEl);
     void DescribeSecret(const TActorContext&, TPathId pathId, TPathElement::TPtr pathEl);
     void DescribeStreamingQuery(TPathId pathId, TPathElement::TPtr pathEl);
+    void DescribeTestShardSet(TPathId pathId, TPathElement::TPtr pathEl);
 
 public:
     explicit TPathDescriber(TSchemeShard* self, NKikimrSchemeOp::TDescribePath&& params)

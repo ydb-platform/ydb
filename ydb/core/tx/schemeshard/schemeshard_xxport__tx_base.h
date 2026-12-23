@@ -2,8 +2,14 @@
 
 #include "schemeshard_impl.h"
 
+#include <ydb/library/actors/core/log.h>
+
 #include <util/generic/ptr.h>
 #include <util/generic/vector.h>
+
+#include <type_traits>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr {
 namespace NSchemeShard {
@@ -27,6 +33,8 @@ protected:
     void Send(const TActorId& recipient, THolder<TEvent> ev, ui32 flags = 0, ui64 cookie = 0) {
         return Send(recipient, static_cast<IEventBase*>(ev.Release()), flags, cookie);
     }
+
+    void CancelExportItemPublication(NIceDb::TNiceDb& db, TExportInfo& exportInfo, ui32 itemIdx);
 
     TPathId DomainPathId(const TString& dbName) const {
         const TPath domainPath = TPath::Resolve(dbName, Self);
@@ -57,10 +65,10 @@ protected:
             return;
         }
 
-        LOG_TRACE_S(TlsActivationContext->AsActorContext(), NKikimrServices::FLAT_TX_SCHEMESHARD,
-            "SendNotifications: "
-                << ": id# " << info->Id
-                << ", subscribers count# " << info->Subscribers.size());
+        YDB_LOG_TRACE("SendNotifications",
+            {"id", info->Id},
+            {"subscriberCount", info->Subscribers.size()},
+        );
 
         TSet<TActorId> toAnswer;
         toAnswer.swap(info->Subscribers);
@@ -89,3 +97,5 @@ public:
 
 } // NSchemeShard
 } // NKikimr
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

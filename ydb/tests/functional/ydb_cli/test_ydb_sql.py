@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 
+from ydb.tests.functional.ydb_cli.ydb_cli_helpers import ydb_bin, BaseCliTestWithDatabase
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
-from ydb.tests.library.harness.kikimr_runner import KiKiMR
-from ydb.tests.oss.canonical import set_canondata_root
 from ydb.tests.oss.ydb_sdk_import import ydb
 
+import json
 import os
 import logging
 import pytest
@@ -12,12 +12,6 @@ import pytest
 import yatest
 
 logger = logging.getLogger(__name__)
-
-
-def ydb_bin():
-    if os.getenv("YDB_CLI_BINARY"):
-        return yatest.common.binary_path(os.getenv("YDB_CLI_BINARY"))
-    raise RuntimeError("YDB_CLI_BINARY enviroment variable is not specified")
 
 
 def upsert_simple(session, full_path):
@@ -48,31 +42,9 @@ def create_table_with_data(session, path):
     upsert_simple(session, path)
 
 
-class BaseTestSql(object):
-    @classmethod
-    def execute_ydb_cli_command(cls, args, stdin=None, env=None):
-        execution = yatest.common.execute([ydb_bin()] + args, stdin=stdin, env=env)
-        result = execution.std_out
-        logger.debug("std_out:\n" + result.decode('utf-8'))
-        return result
-
-    @staticmethod
-    def canonical_result(output_result, tmp_path):
-        with (tmp_path / "result.output").open("w") as f:
-            f.write(output_result.decode('utf-8'))
-        return yatest.common.canonical_file(str(tmp_path / "result.output"), local=True, universal_lines=True)
-
-
-class BaseTestSqlWithDatabase(BaseTestSql):
-    @classmethod
-    def get_cluster_configurator(cls):
-        """Override in subclasses to use a custom cluster config (e.g. extra feature flags)."""
-        return None
-
+class BaseTestSqlWithDatabase(BaseCliTestWithDatabase):
     @classmethod
     def setup_class(cls):
-        set_canondata_root('ydb/tests/functional/ydb_cli/canondata')
-
         configurator = cls.get_cluster_configurator()
         if configurator is None:
             configurator = KikimrConfigGenerator()
@@ -81,28 +53,17 @@ class BaseTestSqlWithDatabase(BaseTestSql):
             cls.__name__,
             configurator.yaml_config.get("feature_flags", {}).get("enable_pg_syntax"),
         )
-        cls.cluster = KiKiMR(configurator)
-        cls.cluster.start()
-        cls.root_dir = "/Root"
-        driver_config = ydb.DriverConfig(
-            database="/Root",
-            endpoint="%s:%s" % (cls.cluster.nodes[1].host, cls.cluster.nodes[1].port))
-        cls.driver = ydb.Driver(driver_config)
-        cls.driver.wait(timeout=4)
-
-    @classmethod
-    def teardown_class(cls):
-        cls.cluster.stop()
+        super().setup_class()
 
     @classmethod
     def execute_ydb_cli_command_with_db(cls, args, stdin=None, env=None):
-        return cls.execute_ydb_cli_command(
-            [
-                "--endpoint", "grpc://localhost:%d" % cls.cluster.nodes[1].grpc_port,
-                "--database", cls.root_dir
-            ] +
-            args, stdin, env=env
-        )
+        return cls.execute_ydb_cli_command(args, stdin=stdin, env=env).stdout
+
+    @staticmethod
+    def canonical_result(output_result, tmp_path):
+        with (tmp_path / "result.output").open("w") as f:
+            f.write(output_result)
+        return yatest.common.canonical_file(str(tmp_path / "result.output"), local=True, universal_lines=True)
 
 
 class TestExecuteSqlWithParams(BaseTestSqlWithDatabase):
@@ -149,53 +110,70 @@ class TestExecuteSqlWithParams(BaseTestSqlWithDatabase):
         )
         return self.canonical_result(output, self.tmp_path)
 
+    def test_preview_and_analyze_update(self):
+        def read_value():
+            rows = self.session.transaction().execute(
+                f"SELECT value FROM `{self.table_path}` WHERE key = 2u;", commit_tx=True,
+            )[0].rows
+            return [row.value for row in rows]
 
-class TestExecuteSqlWithFormats(BaseTestSqlWithDatabase):
-    @classmethod
-    def setup_class(cls):
-        BaseTestSqlWithDatabase.setup_class.__func__(cls)
-        cls.session = cls.driver.table_client.session().create()
+        update = f'UPDATE `{self.table_path}` SET value = "updated" WHERE key = 2u RETURNING value;'
+        args = ["sql", "-s", update]
+        preview = self.execute_ydb_cli_command_with_db(args + ["--explain-ast"])
+        assert "Query AST:" in preview
+        assert self.table_path in preview
+        assert read_value() == [b"two"]
 
-    @pytest.fixture(autouse=True, scope='function')
-    def init_test(self, tmp_path):
-        self.tmp_path = tmp_path
-        self.table_path = self.root_dir + "/" + self.tmp_path.name
-        create_table_with_data(self.session, self.table_path)
+        # Mixing preview flags with options for execution must never run the UPDATE.
+        for flags, message in (
+            (["--explain", "--explain-analyze"], 'mutually exclusive options "Explain mode"'),
+            (["--explain-ast", "--explain-analyze"], "mutually exclusive options"),
+            (["--explain", "--stats", "full"], "has no effect in explain mode"),
+            (["--explain-analyze", "--stats", "full"], "has no effect in explain-analyze mode"),
+        ):
+            rejected = self.execute_ydb_cli_command(args + flags, check_exit_code=False)
+            assert rejected.exit_code != 0
+            assert message in rejected.stderr, rejected.stderr
+            assert read_value() == [b"two"]
 
-    def execute_sql(self, format):
-        script = "SELECT * FROM `{path}` WHERE key < 4;" \
-            "SELECT id FROM `{path}` WHERE key = 4;" \
-            "SELECT value FROM `{path}` WHERE key > 5".format(path=self.table_path)
-        output = self.execute_ydb_cli_command_with_db(["sql", "-s", script, "--format", format])
-        return self.canonical_result(output, self.tmp_path)
+        diagnostics_path = self.tmp_path / "update_diagnostics.json"
+        analyzed = self.execute_ydb_cli_command_with_db(
+            args + ["--explain-analyze", "--format", "json-unicode", "--diagnostics-file", str(diagnostics_path)]
+        )
+        diagnostics = json.loads(diagnostics_path.read_text())
+        assert json.loads(analyzed) == diagnostics["plan"]
+        assert diagnostics["plan"]["meta"]["type"] == "query"
+        assert diagnostics["stats"]
+        assert read_value() == [b"updated"]
 
-    def execute_sql_pretty(self):
-        return self.yql_script('pretty')
+    def test_result_sets_with_progress(self):
+        script = f"""
+            DECLARE $key AS Uint32;
+            SELECT value FROM `{self.table_path}` WHERE key = $key;
+            SELECT id FROM `{self.table_path}` WHERE key = $key + 1u;
+            SELECT key FROM `{self.table_path}` WHERE key > $key ORDER BY key DESC LIMIT 1;
+        """
+        args = [
+            "sql", "--syntax", "yql", "--script", script, "--param", "$key=3",
+            "--format", "json-unicode-array", "--progress", "tty",
+        ]
+        rejected = self.execute_ydb_cli_command(args, check_exit_code=False)
+        assert rejected.exit_code != 0
+        assert "statistics collection mode" in rejected.stderr
 
-    def execute_sql_json_base64(self):
-        return self.yql_script('json-base64')
-
-    def execute_sql_json_base64_array(self):
-        return self.yql_script('json-base64-array')
-
-    def execute_sql_json_unicode(self):
-        return self.yql_script('json-unicode')
-
-    def execute_sql_json_unicode_array(self):
-        return self.yql_script('json-unicode-array')
+        output = self.execute_ydb_cli_command_with_db(args + ["--stats", "basic"])
+        rows, stats = output.split("Statistics:", maxsplit=1)
+        # Each result set must remain a separate JSON array, including the empty middle one.
+        assert [json.loads(line) for line in rows.splitlines() if line] == [
+            [{"value": "three"}], [], [{"key": 7}],
+        ]
+        assert self.table_path in stats
 
 
 class TestExecuteSqlWithParamsFromJson(BaseTestSqlWithDatabase):
-    @classmethod
-    def setup_class(cls):
-        BaseTestSqlWithDatabase.setup_class.__func__(cls)
-        cls.session = cls.driver.table_client.session().create()
-
     @pytest.fixture(autouse=True, scope='function')
     def init_test(self, tmp_path):
         self.tmp_path = tmp_path
-        self.table_path = self.root_dir + "/" + self.tmp_path.name
-        create_table_with_data(self.session, self.table_path)
 
     @staticmethod
     def write_data(data, filename):
@@ -206,24 +184,19 @@ class TestExecuteSqlWithParamsFromJson(BaseTestSqlWithDatabase):
         script = "DECLARE $a AS Uint64; " \
                  "SELECT $a AS a; "
         self.write_data(script, str(self.tmp_path / "script.yql"))
-        output = self.execute_ydb_cli_command_with_db(
-            ["sql", "-f", str(self.tmp_path / "script.yql"), "--param", "$a=3"]
-        )
+        args = ["sql", "-f", str(self.tmp_path / "script.yql"), "--param", "$a=3"]
+        ambiguous = self.execute_ydb_cli_command(args + ["-s", "SELECT 42;"], check_exit_code=False)
+        assert ambiguous.exit_code != 0
+        assert "mutually exclusive" in ambiguous.stderr and "--file" in ambiguous.stderr
+        output = self.execute_ydb_cli_command_with_db(args)
         return self.canonical_result(output, self.tmp_path)
 
 
 @pytest.mark.parametrize("command", ["sql"])
 class TestExecuteSqlWithParamsFromStdin(BaseTestSqlWithDatabase):
-    @classmethod
-    def setup_class(cls):
-        BaseTestSqlWithDatabase.setup_class.__func__(cls)
-        cls.session = cls.driver.table_client.session().create()
-
     @pytest.fixture(autouse=True, scope='function')
     def init_test(self, tmp_path):
         self.tmp_path = tmp_path
-        self.table_path = self.root_dir + "/" + self.tmp_path.name
-        create_table_with_data(self.session, self.table_path)
 
     @staticmethod
     def write_data(data, filename):
@@ -636,16 +609,9 @@ class TestExecuteSqlWithParamsFromStdin(BaseTestSqlWithDatabase):
 class TestExecuteSqlWithStdinDetection(BaseTestSqlWithDatabase):
     """Test cases for stdin detection and parameter handling in various scenarios"""
 
-    @classmethod
-    def setup_class(cls):
-        BaseTestSqlWithDatabase.setup_class.__func__(cls)
-        cls.session = cls.driver.table_client.session().create()
-
     @pytest.fixture(autouse=True, scope='function')
     def init_test(self, tmp_path):
         self.tmp_path = tmp_path
-        self.table_path = self.root_dir + "/" + self.tmp_path.name
-        create_table_with_data(self.session, self.table_path)
 
     @staticmethod
     def write_data(data, filename):
@@ -739,29 +705,45 @@ class TestExecuteSqlWithStdinDetection(BaseTestSqlWithDatabase):
         output = self.execute_ydb_cli_command_with_db(
             ["sql", "-s", script, "--param", "$a=10"]
         )
-        output_str = output.decode('utf-8')
-        assert "10" in output_str
+        assert "10" in output
+
+        # A shell can pass the bare name, but it refers to the same declaration.
+        help_text = yatest.common.execute([ydb_bin(), "sql", "-hh"]).std_out.decode("utf-8")
+        assert "'name=value' or '$name=value'" in " ".join(help_text.split())
+        for options, message in (
+            (["--param", "a"], "Parameter option should have equal sign"),
+            (["--param", "a=10", "--param", "$a=11"], "Parameter $a value found in more than one"),
+            (["--param", "b=10"], 'Query does not contain parameter "$b"'),
+        ):
+            rejected = self.execute_ydb_cli_command(["sql", "-s", script, *options], check_exit_code=False)
+            assert rejected.exit_code != 0 and message in rejected.stderr, rejected.stderr
+            assert not rejected.stdout
 
     def test_mixed_parameter_sources_should_fail(self):
-        """Test that CLI fails when both --param and stdin parameters are provided"""
+        """A stream of single objects needs batching to bind a list alongside a scalar."""
         script = "DECLARE $a AS Uint64; DECLARE $lines AS List<Struct<id:UInt64>>; SELECT $a, tl.id FROM AS_TABLE($lines) AS tl;"
         param_data = '{"id": 1}\n'
 
         self.write_data(param_data, str(self.tmp_path / "stdin_data.txt"))
 
-        with open(str(self.tmp_path / "stdin_data.txt"), "r") as stdin_file:
-            try:
-                self.execute_ydb_cli_command_with_db(
-                    ["sql", "-s", script, "--param", "$a=42", "--input-param-name", "lines",
-                     "--input-framing", "newline-delimited"],
-                    stdin=stdin_file
-                )
-                # This should fail because we're mixing parameter sources
-                assert False, "Expected error when mixing --param and stdin parameters"
-            except Exception as e:
-                # Expected to fail - check for any error about mixing sources or data type issues
-                error_msg = str(e).lower()
-                assert any(keyword in error_msg for keyword in ["parameter", "stdin", "input", "mix", "type", "array", "map"])
+        args = ["sql", "-s", script, "--param", "$a=42", "--input-param-name", "lines",
+                "--input-framing", "newline-delimited"]
+        with (self.tmp_path / "stdin_data.txt").open() as stdin:
+            rejected = self.execute_ydb_cli_command(args, stdin=stdin, check_exit_code=False)
+        assert rejected.exit_code != 0
+        assert "Wrong type for json value" in rejected.stderr, rejected.stderr
+
+        # Only the list comes from stdin. Supplying the scalar from both sources is ambiguous.
+        with (self.tmp_path / "stdin_data.txt").open() as stdin:
+            duplicate = self.execute_ydb_cli_command(
+                args + ["--input-param-name", "a"], stdin=stdin, check_exit_code=False,
+            )
+        assert duplicate.exit_code != 0
+        assert "Parameter $a value found in more than one source" in duplicate.stderr
+
+        with (self.tmp_path / "stdin_data.txt").open() as stdin:
+            output = self.execute_ydb_cli_command_with_db(args + ["--input-batch", "full", "--format", "csv"], stdin=stdin)
+        assert output.strip().splitlines()[-1] == "42,1", output
 
     def test_no_parameters_but_stdin_has_data_should_ignore(self):
         """Test that CLI handles stdin data when no parameter options are specified"""
@@ -777,9 +759,8 @@ class TestExecuteSqlWithStdinDetection(BaseTestSqlWithDatabase):
                     stdin=stdin_file
                 )
                 # If it succeeds, the data should be ignored
-                output_str = output.decode('utf-8')
-                assert "result" in output_str
-                assert "id" not in output_str  # Should not process the JSON data
+                assert "result" in output
+                assert "id" not in output  # Should not process the JSON data
             except Exception as e:
                 # If it fails, it should be due to parsing stdin as JSON when not expected
                 error_msg = str(e).lower()
@@ -796,8 +777,7 @@ class TestExecuteSqlWithStdinDetection(BaseTestSqlWithDatabase):
             f.flush()
             with open(f.name, 'r') as stdin_file:
                 output = self.execute_ydb_cli_command_with_db(["sql", "-s", script], stdin=stdin_file)
-        output_str = output.decode('utf-8')
-        assert "result" in output_str
+        assert "result" in output
 
     def test_parameter_validation_with_empty_stdin(self):
         """Test parameter validation when stdin is empty but parameters are expected"""
@@ -839,18 +819,65 @@ class TestExecuteSqlWithStdinDetection(BaseTestSqlWithDatabase):
             )
 
         # Should succeed and process the JSON data
-        output_str = output.decode('utf-8')
-        assert "1" in output_str and "2" in output_str and "3" in output_str
+        assert "1" in output and "2" in output and "3" in output
 
     def test_parameters_via_input_file(self):
-        """Test parameters passed via --param option (simulating --input-file behavior)"""
-        script = "DECLARE $a AS Int64; SELECT $a"
-
-        output = self.execute_ydb_cli_command_with_db(
-            ["sql", "-s", script, "--param", "$a=10"]
+        query = self.tmp_path / "report.yql"
+        query.write_text(
+            "DECLARE $sku AS String; DECLARE $quantity AS Uint64; DECLARE $warehouse AS Utf8; "
+            "SELECT $sku AS sku, $quantity AS quantity, $warehouse AS warehouse;"
         )
-        output_str = output.decode('utf-8')
-        assert "10" in output_str
+        parameters = self.tmp_path / "inventory.jsonl"
+        parameters.write_text('{"sku":"QS0xNw==","quantity":8}\n{"sku":"Qi0yMw==","quantity":15}\n')
+        args = [
+            "sql", "--file", "-", "--input-file", str(parameters),
+            "--input-framing", "newline-delimited", "--input-binary-strings", "base64",
+            "--param", '$warehouse="north"', "--format", "json-unicode",
+        ]
+        with query.open("rb") as stdin:
+            conflict = self.execute_ydb_cli_command(
+                ["sql", "--file", "-", "--input-file", "-"], stdin=stdin, check_exit_code=False,
+            )
+        assert conflict.exit_code != 0
+        assert "Can't read both parameters and query text from stdin" in conflict.stderr
+
+        with query.open("rb") as stdin:
+            result = self.execute_ydb_cli_command(["-v", *args], stdin=stdin)
+        assert f'Reading parameters from file "{parameters}"' in result.stderr
+        assert [json.loads(line) for line in result.stdout.splitlines()] == [
+            {"sku": "A-17", "quantity": 8, "warehouse": "north"},
+            {"sku": "B-23", "quantity": 15, "warehouse": "north"},
+        ]
+
+        # Reject a command-line override of a value already supplied by the file.
+        with query.open("rb") as stdin:
+            duplicate = self.execute_ydb_cli_command(
+                args + ["--param", "$quantity=99"], stdin=stdin, check_exit_code=False,
+            )
+        assert duplicate.exit_code != 0
+        assert "Parameter $quantity value found in more than one source" in duplicate.stderr
+        assert not duplicate.stdout
+
+    def test_raw_sku_batch_from_stdin(self):
+        # The supplier sends one unquoted SKU per line, including punctuation and leading zeroes.
+        path = self.tmp_path / "skus.txt"
+        path.write_text("0001\nA,B\nkit=3\n")
+        script = "DECLARE $skus AS List<String>; SELECT $skus AS skus;"
+        args = ["sql", "-s", script, "--input-file", "-", "--input-format", "raw",
+                "--input-framing", "newline-delimited", "--format", "json-unicode"]
+        with path.open() as stdin:
+            missing = self.execute_ydb_cli_command(args, stdin=stdin, check_exit_code=False)
+        assert missing.exit_code != 0 and "--input-param-name" in missing.stderr
+
+        args += ["--input-param-name", "skus"]
+        with path.open() as stdin:
+            unbatched = self.execute_ydb_cli_command(args, stdin=stdin, check_exit_code=False)
+        assert unbatched.exit_code != 0 and 'Wrong type of parameter "$skus"' in unbatched.stderr
+
+        with path.open() as stdin:
+            result = self.execute_ydb_cli_command(["-v", *args, "--input-batch", "full"], stdin=stdin)
+        assert "Reading parameters from stdin" in result.stderr
+        assert json.loads(result.stdout) == {"skus": ["0001", "A,B", "kit=3"]}
 
     def test_csv_format_parameters(self):
         """Test CSV format parameters (from documentation)"""
@@ -865,23 +892,15 @@ class TestExecuteSqlWithStdinDetection(BaseTestSqlWithDatabase):
                 stdin=stdin_file
             )
 
-        output_str = output.decode('utf-8')
-        assert "10" in output_str and "Some text" in output_str
+        assert "10" in output and "Some text" in output
 
 
 class TestExecuteSqlWithParameterEdgeCases(BaseTestSqlWithDatabase):
     """Additional test cases for parameter handling edge cases and error conditions"""
 
-    @classmethod
-    def setup_class(cls):
-        BaseTestSqlWithDatabase.setup_class.__func__(cls)
-        cls.session = cls.driver.table_client.session().create()
-
     @pytest.fixture(autouse=True, scope='function')
     def init_test(self, tmp_path):
         self.tmp_path = tmp_path
-        self.table_path = self.root_dir + "/" + self.tmp_path.name
-        create_table_with_data(self.session, self.table_path)
 
     @staticmethod
     def write_data(data, filename):
@@ -922,8 +941,7 @@ class TestExecuteSqlWithParameterEdgeCases(BaseTestSqlWithDatabase):
             )
 
         # Should succeed with partial data
-        output_str = output.decode('utf-8')
-        assert "1" in output_str and "2" in output_str
+        assert "1" in output and "2" in output
 
     def test_stdin_detection_with_unicode_data(self):
         """Test stdin detection with Unicode data"""
@@ -940,8 +958,7 @@ class TestExecuteSqlWithParameterEdgeCases(BaseTestSqlWithDatabase):
             )
 
         # Should handle Unicode data correctly
-        output_str = output.decode('utf-8')
-        assert "Привет" in output_str or "🌍" in output_str
+        assert "Привет" in output or "🌍" in output
 
     def test_full_batch_processing(self):
         """Test full batch processing (from documentation)"""
@@ -957,8 +974,7 @@ class TestExecuteSqlWithParameterEdgeCases(BaseTestSqlWithDatabase):
                 stdin=stdin_file
             )
 
-        output_str = output.decode('utf-8')
-        assert "3" in output_str  # ListLength should be 3
+        assert "3" in output  # ListLength should be 3
 
     def test_pipe_scenario_with_empty_stdin_should_fail(self):
         """Test that CLI fails when --input-param-name is specified but stdin is empty (pipe scenario)"""
@@ -987,8 +1003,7 @@ class TestExecuteSqlWithParameterEdgeCases(BaseTestSqlWithDatabase):
         output = self.execute_ydb_cli_command_with_db(["sql", "-s", script], stdin=None)
 
         # Should succeed without trying to read parameters
-        output_str = output.decode('utf-8')
-        assert "result" in output_str
+        assert "result" in output
 
 
 def create_wide_table_with_data(session, path):
@@ -1035,34 +1050,4 @@ class TestExecuteSqlFromStdinWithWideOutput(BaseTestSqlWithDatabase):
     def test_wide_table(self):
         script = "SELECT * FROM `{}`;".format(self.table_path)
         output = self.execute_ydb_cli_command_with_db(["sql", "-s", script])
-        return self.canonical_result(output, self.tmp_path)
-
-
-class TestExecuteSqlWithPgSyntax(BaseTestSqlWithDatabase):
-    """Cluster with EnablePgSyntax via get_cluster_configurator()."""
-
-    @classmethod
-    def get_cluster_configurator(cls):
-        return KikimrConfigGenerator(extra_feature_flags=["enable_pg_syntax"])
-
-    @classmethod
-    def setup_class(cls):
-        BaseTestSqlWithDatabase.setup_class.__func__(cls)
-        cls.session = cls.driver.table_client.session().create()
-
-    @classmethod
-    def teardown_class(cls):
-        if hasattr(cls, 'driver') and cls.driver is not None:
-            cls.driver.stop()
-        BaseTestSqlWithDatabase.teardown_class.__func__(cls)
-
-    @pytest.fixture(autouse=True, scope='function')
-    def init_test(self, tmp_path):
-        self.tmp_path = tmp_path
-        self.table_path = self.tmp_path.name
-        create_table_with_data(self.session, self.root_dir + "/" + self.table_path)
-
-    def test_pg_syntax(self):
-        script = "SELECT * FROM \"{}\" WHERE key = 1;".format(self.table_path)
-        output = self.execute_ydb_cli_command_with_db(["sql", "-s", script, "--syntax", "pg"])
         return self.canonical_result(output, self.tmp_path)

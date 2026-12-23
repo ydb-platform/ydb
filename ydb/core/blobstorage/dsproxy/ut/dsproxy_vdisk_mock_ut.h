@@ -97,6 +97,16 @@ public:
         SpecialStatuses[blobID] = status;
     }
 
+    bool CorruptData(const TLogoBlobID& id) {
+        auto it = Blobs.find(id);
+        if (it == Blobs.end() || it->second.empty()) {
+            return false;
+        }
+        TString& data = it->second;
+        data = TString(data.size(), 'X');
+        return true;
+    }
+
     void OnVGet(const TEvBlobStorage::TEvVGet &vGet, TEvBlobStorage::TEvVGetResult &outVGetResult) {
         auto &request = vGet.Record;
         if (IsError) {
@@ -168,8 +178,8 @@ public:
         auto vDiskId = VDiskIDFromVDiskID(record.GetVDiskID());
         const NKikimrBlobStorage::TRangeQuery& query = record.GetRangeQuery();
 
-        auto first = LogoBlobIDFromLogoBlobID(query.GetFrom());
-        auto last = LogoBlobIDFromLogoBlobID(query.GetTo());
+        const auto first = LogoBlobIDFromLogoBlobID(query.GetFrom()).FullID();
+        const auto last = LogoBlobIDFromLogoBlobID(query.GetTo()).FullID();
 
         ui64 *cookie = nullptr;
         ui64 cookieValue = 0;
@@ -179,37 +189,34 @@ public:
         }
 
         TMap<TLogoBlobID, TIngress> resultBlobs;
-
-        if (first <= last) {
-            auto from = Blobs.lower_bound(first);
-            auto to = Blobs.upper_bound(last);
-            for (auto it = from; it != to; ++it) {
-                auto& id = it->first;
-                auto ingress = TIngress::CreateIngressWithLocal(&Info->GetTopology(), vDiskId, id);
-                resultBlobs[id.FullID()].Merge(*ingress);
-            }
-            for (auto it = resultBlobs.begin(); it != resultBlobs.end(); ++it) {
-                ui64 ingr = it->second.Raw();
-                ui64 *pingr = (record.GetShowInternals() ? &ingr : nullptr);
-                const NMatrix::TVectorType local = it->second.LocalParts(Info->GetTopology().GType);
-                outVGetResult.AddResult(NKikimrProto::OK, it->first, cookie, pingr, &local, true, false);
-            }
-        } else {
-            auto from = Blobs.upper_bound(first);
-            auto to = Blobs.lower_bound(last);
-            for (auto it = std::reverse_iterator(from); it != std::reverse_iterator(to); ++it) {
-                auto& id = it->first;
-                auto ingress = TIngress::CreateIngressWithLocal(&Info->GetTopology(), vDiskId, id);
-                resultBlobs[id.FullID()].Merge(*ingress);
-            }
-            for (auto it = resultBlobs.rbegin(); it != resultBlobs.rend(); ++it) {
-                ui64 ingr = it->second.Raw();
-                ui64 *pingr = (record.GetShowInternals() ? &ingr : nullptr);
-                const NMatrix::TVectorType local = it->second.LocalParts(Info->GetTopology().GType);
-                outVGetResult.AddResult(NKikimrProto::OK, it->first, cookie, pingr, &local, true, false);
-            }
+        // The index contains one entry per full blob, with all local parts merged.
+        // Both bounds include the whole blob, including its nonzero part IDs.
+        for (auto it = Blobs.lower_bound(Min(first, last));
+                it != Blobs.end() && it->first.FullID() <= Max(first, last); ++it) {
+            const auto& id = it->first;
+            auto ingress = TIngress::CreateIngressWithLocal(&Info->GetTopology(), vDiskId, id);
+            resultBlobs[id.FullID()].Merge(*ingress);
         }
 
+        ui32 remaining = query.HasMaxResults() ? query.GetMaxResults() : Max<ui32>();
+        const auto append = [&](auto it, auto end) {
+            for (; it != end && remaining; ++it, --remaining) {
+                ui64 ingr = it->second.Raw();
+                ui64 *pingr = (record.GetShowInternals() ? &ingr : nullptr);
+                const NMatrix::TVectorType local = it->second.LocalParts(Info->GetTopology().GType);
+                outVGetResult.AddResult(NKikimrProto::OK, it->first, cookie, pingr, &local, true, false);
+            }
+        };
+        if (first <= last) {
+            append(resultBlobs.begin(), resultBlobs.end());
+        } else {
+            append(resultBlobs.rbegin(), resultBlobs.rend());
+        }
+        // Match query_range.cpp: reaching the limit marks overflow even when
+        // there are exactly MaxResults blobs and the following page is empty.
+        if (!remaining) {
+            outVGetResult.MarkRangeOverflow();
+        }
     }
 };
 
@@ -523,25 +530,61 @@ public:
         }
     }
 
+    TVDiskMock& GetVDiskInSubgroup(const TLogoBlobID& blobId, ui32 subgroupIdx) {
+        TBlobStorageGroupInfo::TVDiskIds vDisksId;
+        Info->PickSubgroup(blobId.Hash(), &vDisksId, nullptr);
+        Y_ABORT_UNLESS(subgroupIdx < vDisksId.size());
+        return GetVDisk(vDisksId[subgroupIdx]);
+    }
+
+    void PrepareDataParts(const TLogoBlobID& id, const TString& data, TDataPartSet& partSet) {
+        Y_ABORT_UNLESS(id.BlobSize() == data.size());
+        const ui32 totalParts = Info->Type.TotalPartCount();
+
+        TString encryptedData = data;
+        char* dataBytes = encryptedData.Detach();
+        Encrypt(dataBytes, dataBytes, 0, encryptedData.size(), id, *Info);
+
+        partSet.Parts.resize(totalParts);
+        Info->Type.SplitData((TErasureType::ECrcMode)id.CrcMode(), encryptedData, partSet);
+    }
+
+    void PutPartAtSlot(const TLogoBlobID& blobId, ui32 subgroupIdx, ui32 partId,
+        const TString& data)
+    {
+        Y_ABORT_UNLESS(partId >= 1 && partId <= Info->Type.TotalPartCount());
+
+        TDataPartSet partSet;
+        PrepareDataParts(blobId, data, partSet);
+
+        TLogoBlobID pId(blobId, partId);
+        TString pData = partSet.Parts[partId - 1].OwnedString.ConvertToString();
+        GetVDiskInSubgroup(blobId, subgroupIdx).Put(pId, pData);
+    }
+
+    void CorruptPart(const TLogoBlobID& blobId, ui32 subgroupIdx, ui32 partId) {
+        TVDiskMock& vdisk = GetVDiskInSubgroup(blobId, subgroupIdx);
+        TLogoBlobID partBlobId(blobId, partId);
+        Y_ABORT_UNLESS(vdisk.CorruptData(partBlobId), "Part is not stored on the selected disk");
+    }
+
+    void MarkPartNotYet(const TLogoBlobID& blobId, ui32 subgroupIdx, ui32 partId) {
+        GetVDiskInSubgroup(blobId, subgroupIdx).SetNotYet(TLogoBlobID(blobId, partId));
+    }
+
     void Put(const TLogoBlobID id, const TString &data, ui32 handoffsToUse = 0,
         const THashSet<ui32>* selectedParts = nullptr)
     {
         const ui32 hash = id.Hash();
         const ui32 totalvd = Info->Type.BlobSubgroupSize();
         const ui32 totalParts = Info->Type.TotalPartCount();
-        Y_ABORT_UNLESS(id.BlobSize() == data.size());
         Y_ABORT_UNLESS(totalvd >= totalParts);
         TBlobStorageGroupInfo::TServiceIds vDisksSvc;
         TBlobStorageGroupInfo::TVDiskIds vDisksId;
         Info->PickSubgroup(hash, &vDisksId, &vDisksSvc);
 
-        TString encryptedData = data;
-        char *dataBytes = encryptedData.Detach();
-        Encrypt(dataBytes, dataBytes, 0, encryptedData.size(), id, *Info);
-
         TDataPartSet partSet;
-        partSet.Parts.resize(totalParts);
-        Info->Type.SplitData((TErasureType::ECrcMode)id.CrcMode(), encryptedData, partSet);
+        PrepareDataParts(id, data, partSet);
 
         if (Info->Type.GetErasure() == TErasureType::ErasureMirror3of4) {
             auto part1 = partSet.Parts[0].OwnedString.ConvertToString();

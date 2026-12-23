@@ -1,5 +1,7 @@
 #include "txallocator_impl.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_ALLOCATOR
+
 namespace NKikimr {
 namespace NTxAllocator {
 
@@ -11,7 +13,7 @@ struct TTxAllocator::TTxSchema: public TTransactionBase<TTxAllocator> {
         : TBase(allocator)
     {}
 
-    TTxType GetTxType() const override { return TXTYPE_RESERVE; }
+    TTxType GetTxType() const override { return TXTYPE_INIT; }
 
     bool Execute(TTransactionContext &txc, const TActorContext&) override {
         NIceDb::TNiceDb(txc.DB).Materialize<Schema>();
@@ -19,7 +21,8 @@ struct TTxAllocator::TTxSchema: public TTransactionBase<TTxAllocator> {
     }
 
     void Complete(const TActorContext &ctx) override {
-        LOG_DEBUG_S(ctx, NKikimrServices::TX_ALLOCATOR, "tablet# " << Self->TabletID() << " TTxSchema Complete");
+        YDB_LOG_DEBUG_CTX(ctx, "TTxSchema complete",
+            {"tablet", Self->TabletID()});
 
         Self->Become(&TSelf::StateWork);
         Self->SignalTabletActive(ctx);

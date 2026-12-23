@@ -119,15 +119,22 @@ namespace NKikimr {
         ui32 MaxLogoBlobDataSize;
         ui32 HullSstSizeInChunksFresh;
         ui32 HullSstSizeInChunksLevel;
+        ui32 HeapAllocatorMaxSstInBytes;
+        // Latched at VDisk start: the feature flag is set and orderNumber < N. A running VDisk does not re-read either.
+        bool UseHeapAllocator = false;
+        bool UseFreshLogoBlobBTree = false;
         ui32 HugeBlobsFreeChunkReservation;
-        ui32 MinHugeBlobInBytes;
+        ui32 MinHugeBlobInBytes; // cluster setting for this device type
         ui32 MilestoneHugeBlobInBytes;
         ui32 HugeBlobOverhead;
         ui32 HugeBlobStepsBetweenPowersOf2;
         ui32 HullCompLevel0MaxSstsAtOnce;
         ui32 HullCompSortedPartsNum;
         double HullCompLevelRateThreshold;
-        double HullCompFreeSpaceThreshold;
+        TControlWrapper HullCompFreeSpaceThresholdPerMille;
+        TControlWrapper HullCompEmergencyMaxSsts;
+        TControlWrapper HullCompEmergencyChunkReserve;
+        TControlWrapper HullCompEmergencyEnableAtColor;
         TControlWrapper FreshCompMaxInFlightWrites;
         TControlWrapper FreshCompMaxInFlightReads;
         TControlWrapper HullCompMaxInFlightWrites;
@@ -171,7 +178,7 @@ namespace NKikimr {
         TControlWrapper EnableLocalSyncLogDataCutting;
         TControlWrapper EnableSyncLogChunkCompression;
         TControlWrapper MaxSyncLogChunksInFlight;
-        ui32 MaxSyncLogChunkSize;
+        ui32 MaxSyncDataCutterChunkSize;
 
         ///////////// REPL SETTINGS /////////////////////////
         TDuration ReplTimeInterval;
@@ -231,6 +238,7 @@ namespace NKikimr {
         TDuration StatsUpdateInterval;
         bool EnableVDiskCooldownTimeout;
         TControlWrapper EnableVPatch = true;
+        TControlWrapper SpaceReportPeriodSeconds = TControlWrapper(0, 0, 86400);
         bool UseActorSystemTimeInBSQueue = false;
         ui32 GroupSizeInUnits = 0;
 
@@ -278,7 +286,15 @@ namespace NKikimr {
         ///////////// SYNC SETTINGS //////////////////
         TControlWrapper MaxInProgressSyncCount;
         TControlWrapper EnablePhantomFlagStorage;
+        bool EnablePersistentPhantomFlagStorage = false;
         TControlWrapper PhantomFlagStorageLimit;
+        TControlWrapper VolatilePhantomFlagStorageBlobSizeLimit;
+        TControlWrapper EnableFreshSyncDataThrottling;
+        TControlWrapper EnableChecksumReadValidationOnVDisk;
+        TControlWrapper EnableChecksumWriteValidationOnVDisk;
+        // Build and check PDisk data sectors in VDisk actors (TFormatContext) instead of the PDisk threads.
+        // Read per request, so either value is safe at any moment.
+        TControlWrapper EnableVDiskSectorPreparation;
 
         ///////////// CHUNK Keeper //////////////////
         TControlWrapper EnableChunkKeeper;

@@ -6,15 +6,17 @@ import "ydb/core/protos/compaction.proto";
 import "ydb/core/protos/filestore_config.proto";
 import "ydb/core/protos/follower_group.proto";
 import "ydb/core/protos/fs_settings.proto";
+import "ydb/core/protos/generated_column.proto";
 import "ydb/core/protos/index_builder.proto";
 import "ydb/core/protos/pqconfig.proto";
 import "ydb/core/protos/replication.proto";
 import "ydb/core/protos/s3_settings.proto";
 import "ydb/core/protos/schemeshard/operations.proto";
 import "ydb/core/protos/subdomains.proto";
-import "ydb/core/protos/sys_view_types.proto";
+import "ydb/core/protos/table_metrics_settings.proto";
 import "ydb/core/protos/table_stats.proto";
 import "ydb/core/protos/tablet.proto";
+import "ydb/core/protos/test_shard_control.proto";
 import "ydb/core/protos/yql_translation_settings.proto";
 import "ydb/core/scheme/protos/pathid.proto";
 import "ydb/core/scheme/protos/type_info.proto";
@@ -24,6 +26,7 @@ import "ydb/library/actors/protos/actors.proto";
 import "ydb/library/formats/arrow/protos/accessor.proto";
 import "ydb/library/mkql_proto/protos/minikql.proto";
 import "ydb/public/api/protos/ydb_coordination.proto";
+import "ydb/public/api/protos/ydb_rate_limiter.proto";
 import "ydb/public/api/protos/ydb_export.proto";
 import "ydb/public/api/protos/ydb_table.proto";
 import "ydb/public/api/protos/ydb_topic.proto";
@@ -50,6 +53,7 @@ message TDrop {
     optional string Name = 1;
     optional EDropWaitPolicy WaitPolicy = 2;
     optional uint64 Id = 3;
+    optional NKikimrReplication.ESourceCleanupPolicy ReplicationSourceCleanup = 4 [default = SOURCE_CLEANUP_POLICY_DROP];
 }
 
 enum EColumnCodec {
@@ -111,12 +115,18 @@ message TColumnDescription {
         string DefaultFromSequence = 7; // Path to sequence for default values
         Ydb.TypedValue DefaultFromLiteral = 10; // Literal default value
         google.protobuf.NullValue EmptyDefault = 12; // Drop default case
+        TDefaultExpressionColumnDescription DefaultFromExpression = 15; // DEFAULT <expr> or GENERATED ALWAYS AS (<expr>)
     }
     optional bool NotNull = 8;
     // flag that indicates that column is currently under the build
     // operation.
     optional bool IsBuildInProgress = 11 [default = false];
     optional TColumnCompression Compression = 13;
+    // flag that indicates that SET NOT NULL operation is currently in progress
+    // for this column (full scan is running to verify no nulls exist).
+    optional bool SetNotNullInProgress = 14 [default = false];
+    // DataShard-persisted authorization for generated-column backfill uploads.
+    optional uint64 BuildIndexId = 16;
 }
 
 message TStorageSettings {
@@ -150,6 +160,16 @@ message TFamilyDescription {
     optional TStorageConfig StorageConfig = 9;
     optional int32 ColumnCodecLevel = 10;
     optional EColumnCacheMode ColumnCacheMode = 11;
+    // All column families of the default tier keep indexes with the leader's data.
+    // SchemeShard sets these fields explicitly for a named tier's family.
+    optional bool KeyIndexInDescriptor = 12 [default = false];
+    optional bool GroupIndexesInDescriptor = 13 [default = false];
+    optional bool IsNamedTier = 14; // Internal, set by SchemeShard for tier families.
+}
+
+message TTierDescription {
+    // The family owns the tier's identity and storage settings.
+    optional TFamilyDescription Family = 9;
 }
 
 message TFastSplitSettings {
@@ -209,7 +229,26 @@ message TPartitionConfig {
     repeated NKikimrHive.TFollowerGroup FollowerGroups = 23;
     reserved 24; // EMvccState MvccState = 24; no longer used
     optional uint64 KeepSnapshotTimeout = 25; // milliseconds
-    repeated uint32 ByKeyFilterPrefixes = 26; // Build per-part bloom filters on PK prefixes of these lengths (number of leading key columns)
+    reserved 26; // deprecated -> ByKeyFilterPrefixes
+    repeated TByKeyFilterPrefix ByKeyFilterPrefixes = 27; // Bloom filters on PK prefixes
+    repeated uint32 DropByKeyFilterPrefixLengths = 28; // Bloom filter prefix lengths to drop
+    // For unique indexes - number of leading PK columns which should have unique values (for correct locking)
+    optional uint32 UniqueIndexKeySize = 29;
+    // For fulltext indexes - to determine if the table is an impl table of an index
+    optional ESpecialTableType SpecialTableType = 30;
+
+    // Named tier definitions. A schema change adds or updates entries by name or id.
+    // A new tier requires a name.
+    // Settings for the default tier are stored in column family 0.
+    repeated TTierDescription Tiers = 31;
+    // SchemeShard resolves column and family IDs before sending the policy to DataShard.
+    // ALTER replaces the policy when present and preserves it when omitted.
+    optional TTieringPolicySettings TieringPolicy = 32;
+}
+
+message TByKeyFilterPrefix {
+    optional uint32 PrefixLength = 1;           // Number of leading key columns
+    optional double FalsePositiveProbability = 2; // Bloom filter FPP (default 0.0001 when absent)
 }
 
 message TSplitBoundary {
@@ -242,6 +281,11 @@ message TTTLSettings {
 
     message TEvictionToExternalStorageSettings {
         optional string Storage = 1;
+        optional string ObjectKeyPrefix = 2;
+    }
+
+    message TMoveToTierSettings {
+        optional string TierName = 1;
     }
 
     message TTier {
@@ -249,6 +293,7 @@ message TTTLSettings {
         oneof Action {
             google.protobuf.Empty Delete = 2;
             TEvictionToExternalStorageSettings EvictToExternalStorage = 3;
+            TMoveToTierSettings MoveToTier = 4;
         }
     }
 
@@ -271,6 +316,39 @@ message TTTLSettings {
     reserved 3;
 }
 
+message TTierBoundSettings {
+    oneof Kind {
+        uint64 RelativeOffsetUs = 1; // now - offset
+        int64 AbsoluteMicros = 2;    // microseconds since the epoch
+    }
+}
+
+message TTierRangeSettings {
+    optional TTierBoundSettings From = 1;
+    optional TTierBoundSettings To = 2;
+    optional bool ToInclusive = 3 [default = false];
+}
+
+message TTierRuleSettings {
+    optional uint32 TierId = 1;
+    repeated TTierRangeSettings Ranges = 2;
+    optional string TierName = 3; // Request-only, resolved by SchemeShard.
+}
+
+message TTieringPolicySettings {
+    optional uint32 ColumnTag = 1;
+    optional TTTLSettings.EUnit Unit = 2;
+    repeated TTierRuleSettings Rules = 3;
+    optional string ColumnName = 4; // Request-only, resolved by SchemeShard.
+}
+
+// One async replication changefeed instance. A recreated feed keeps its name, not its version.
+message TAsyncReplicationFeed {
+    optional string Name = 1;
+    optional uint64 CreateStep = 2;
+    optional uint64 CreateTxId = 3;
+}
+
 message TTableReplicationConfig {
     enum EReplicationMode {
         REPLICATION_MODE_NONE = 0;
@@ -283,8 +361,25 @@ message TTableReplicationConfig {
         CONSISTENCY_LEVEL_ROW = 2;
     }
 
+    enum EImportState {
+        IMPORT_STATE_NONE = 0;
+        WAITING_IMPORT = 1;
+        IMPORTING = 2;
+        IMPORTED = 3;
+    }
+
     optional EReplicationMode Mode = 1;
     optional EConsistencyLevel ConsistencyLevel = 2;
+    optional EImportState ImportState = 3;
+    // PathId of the replication that owns this table. May outlive a dropped replication;
+    // a new replication can claim the table once the old replication's path is deleted.
+    optional NKikimrProto.TPathID OwnerPathId = 4;
+
+    // Stamped by the import. Absent reads as unknown, never as a mismatch.
+    optional string SnapshotSourceDatabase = 5;
+    // Empty is a mismatch; SnapshotFeedsKnown tells that apart from never enumerated.
+    repeated TAsyncReplicationFeed SnapshotReplicationFeeds = 6;
+    optional bool SnapshotFeedsKnown = 7 [default = false];
 }
 
 message TTableIncrementalBackupConfig {
@@ -301,6 +396,12 @@ message TTableIncrementalBackupConfig {
 
     optional ERestoreMode Mode = 1;
     optional EConsistency Consistency = 2;
+}
+
+enum ESpecialTableType {
+    ESpecialTableTypeNone = 0;
+    ESpecialTableTypeFulltextCompact = 1;
+    ESpecialTableTypeFulltextCompactRelevance = 2;
 }
 
 message TTableDescription {
@@ -361,8 +462,56 @@ message TTableDescription {
     // Coordinated schema version for backup operations - persisted with AlterData
     optional uint64 CoordinatedSchemaVersion = 49;
 
-    // For unique indexes - number of leading PK columns which should have unique values (for correct locking)
-    optional uint32 UniqueIndexKeySize = 50;
+    reserved 50;
+
+    /**
+     * The detailed metrics settings for the given table.
+     *
+     * @note When returning the description for an existing table, this field
+     *       will be populated, if the detailed metrics settings are explicitly configured
+     *       for the given table. If the detailed metrics settings are not configured,
+     *       this field will not be populated in the table description.
+     *
+     * @note When used for ALTER TABLE requests, this field should be left unset
+     *       to keep the current detailed metrics settings for the given table.
+     *       To configure/change the detailed metrics settings, this field should be populated
+     *       with the TTableDetailedMetricsSettings.Configured field set to the desired settings.
+     *       To remove the current detailed metrics settings, this field should be populated
+     *       with the TTableDetailedMetricsSettings.NotConfigured field set.
+     *
+     * @note If the detailed metrics settings are not configured for a table,
+     *       the default metrics settings from the parent database are used instead
+     *       (by default, no detailed metrics settings are configured at the database
+     *       level). Setting the detailed metrics level to TABLE/PARTITION for a table,
+     *       enables detailed metrics for the given table regardless of the detailed
+     *       metrics settings at the database level. Setting the detailed metrics
+     *       level to DISABLED for a table, disables detailed metrics for the given table
+     *       regardless of the detailed metrics settings at the database level.
+     */
+    optional TTableDetailedMetricsSettings DetailedMetricsSettings = 51;
+
+    reserved 52;
+
+    // Multi-column statistics.
+    repeated TMultiColumnStatisticsDescription MultiColumnStatistics = 53;
+    repeated string DropMultiColumnStatistics = 54;
+
+    // Actual number of table partitions (shards), always filled in describe
+    // results, so clients don't need to request the TablePartitions list.
+    optional uint64 PartitionCount = 55;
+
+    // Local graph of the logical index owning this physical posting table.
+    optional TLocalHnswIndexDescription LocalHnswIndex = 56;
+
+    // During online HNSW construction, defer local graph builds until SchemeShard
+    // authorizes them for the current posting partition layout.
+    optional uint64 HnswInitialBuildId = 57;
+    optional uint64 HnswInitialBuildDeadlineUs = 58;
+
+    // Internal ALTER command: activate these streams atomically with replica detach.
+    // Omit ReplicationConfig in the request so an older SchemeShard rejects the empty ALTER.
+    // The accepting SchemeShard adds Mode=NONE to pending AlterData for its DataShards.
+    repeated NKikimrProto.TPathID ActivateCdcStreams = 59;
 }
 
 message TCompressionOptions {
@@ -388,6 +537,9 @@ message TOlapColumnDiff {
     optional string DefaultValue = 7;
     optional NKikimrArrowAccessorProto.TRequestedConstructor DataAccessorConstructor = 8;
     optional string ColumnFamilyName = 9 [deprecated = true];
+    optional bool NotNull = 10;
+    optional NKikimrColumnShardColumnDefaults.TColumnDefault DefaultScalar = 11;
+    optional bool DropDefault = 12;
 }
 
 message TOlapColumnDescription {
@@ -410,6 +562,7 @@ message TOlapColumnDescription {
     optional NKikimrArrowAccessorProto.TConstructor DataAccessorConstructor = 13;
     optional uint32 ColumnFamilyId = 14 [deprecated = true];
     optional string ColumnFamilyName = 15 [deprecated = true];
+    optional NKikimrColumnShardColumnDefaults.TColumnDefault CreatedDefaultValue = 16;
 }
 
 message TIndexDataExtractor {
@@ -458,10 +611,6 @@ message TRequestedBloomNGrammFilter {
     optional double FalsePositiveProbability = 9;
 }
 
-message TRequestedMaxIndex {
-    optional string ColumnName = 1;
-}
-
 message TRequestedMinMaxIndex {
     optional string ColumnName = 1;
     optional TIndexDataExtractor DataExtractor = 2;
@@ -473,6 +622,9 @@ message TRequestedCountMinSketch {
 }
 
 message TOlapIndexRequested {
+    reserved 41; // Former MaxIndex.
+    reserved "MaxIndex";
+
     optional string Name = 1;
     optional TCompressionOptions Compression = 3;
     optional string StorageId = 4;
@@ -481,7 +633,6 @@ message TOlapIndexRequested {
     optional string ClassName = 39;
     oneof Implementation {
         TRequestedBloomFilter BloomFilter = 40;
-        TRequestedMaxIndex MaxIndex = 41;
         TRequestedCountMinSketch CountMinSketch = 42;
         TRequestedBloomNGrammFilter BloomNGrammFilter = 43;
         TRequestedMinMaxIndex MinMaxIndex = 44;
@@ -514,10 +665,6 @@ message TBloomNGrammFilter {
     optional double FalsePositiveProbability = 9;
 }
 
-message TMaxIndex {
-    optional uint32 ColumnId = 1;
-}
-
 message TMinMaxIndex {
     optional uint32 ColumnId = 1;
     optional TIndexDataExtractor DataExtractor = 2;
@@ -528,6 +675,9 @@ message TCountMinSketch {
 }
 
 message TOlapIndexDescription {
+    reserved 42; // Former MaxIndex.
+    reserved "MaxIndex";
+
     // This id is auto-generated by schemeshard
     optional uint32 Id = 1;
 
@@ -540,11 +690,24 @@ message TOlapIndexDescription {
     optional string ClassName = 40;
     oneof Implementation {
         TBloomFilter BloomFilter = 41;
-        TMaxIndex MaxIndex = 42;
         TCountMinSketch CountMinSketch = 43;
         TBloomNGrammFilter BloomNGrammFilter = 44;
         TMinMaxIndex MinMaxIndex = 45;
     }
+}
+
+enum EMultiColumnStatisticsType {
+    MULTI_COLUMN_STATISTICS_UNSPECIFIED = 0;
+    COUNT_MIN_SKETCH = 1;
+    EQ_HEIGHT_HISTOGRAM = 2;
+}
+
+// Multi-column table statistics
+message TMultiColumnStatisticsDescription {
+    optional string Name = 1;
+    repeated string ColumnNames = 2;
+    repeated uint32 ColumnIds = 3;
+    repeated EMultiColumnStatisticsType Types = 4;
 }
 
 enum EColumnTableEngine {
@@ -576,6 +739,8 @@ message TCompactionLevelConstructorContainer {
         optional uint64 Concurrency = 6;
         optional uint64 CompactionTaskMemoryLimit = 7;
         optional uint64 CompactionTaskPortionsCountLimit = 8;
+        optional bool CompactAtLevel = 9 [default = false];
+        optional uint64 SkipLevelMinBlobSize = 10;
     }
 
     message TOneLayer {
@@ -666,11 +831,20 @@ message TMetadataManagerConstructorContainer {
     }
 }
 
+message TInsertOptions {
+    optional bool BuildIndexesEnabled = 1 [default = false];
+    optional uint64 BuildIndexesMinBlobBytes = 2 [default = 0];
+}
+
 message TColumnTableSchemeOptions {
     optional bool SchemeNeedActualization = 1 [default = false];
     optional TCompactionPlannerConstructorContainer CompactionPlannerConstructor = 3;
     optional TMetadataManagerConstructorContainer MetadataManagerConstructor = 4;
     optional string ScanReaderPolicyName = 5;
+    optional TInsertOptions InsertOptions = 6;
+    optional bool DeduplicationEnabled = 7;
+    optional bool CacheBlobsAfterWrite = 8 [default = false];
+    optional bool TieringNeedActualization = 9 [default = false];
 }
 
 message TColumnTableSchema {
@@ -716,6 +890,14 @@ message TColumnTableRequestedOptions {
     optional TCompactionPlannerConstructorContainer CompactionPlannerConstructor = 3;
     optional TMetadataManagerConstructorContainer MetadataManagerConstructor = 4;
     optional string ScanReaderPolicyName = 5;
+    optional TInsertOptions InsertOptions = 6;
+    optional bool DeduplicationEnabled = 7;
+    optional bool CacheBlobsAfterWrite = 8 [default = false];
+    optional bool TieringNeedActualization = 9 [default = false];
+    // Names of the options to reset to their defaults: the option is cleared in the stored schema, so the
+    // columnshard falls back to its config. The names are those of ALTER OBJECT ... SET (ACTION=RESET_OPTIONS,
+    // NAME=...), the schemeshard checks them (see TOlapOptionsDescription::ApplyUpdate).
+    repeated string ResetOptions = 10;
 }
 
 message TAlterColumnTableSchema {
@@ -970,6 +1152,8 @@ message TColumnTableDescription {
     optional string CopyFromTable = 16;
 
     optional bool IsBackup = 17;
+
+    repeated TMultiColumnStatisticsDescription MultiColumnStatistics = 18;
 }
 
 message TAlterColumnTable {
@@ -983,6 +1167,9 @@ message TAlterColumnTable {
 
     optional TAlterShards AlterShards = 6;
     optional TReshardColumnTable ReshardColumnTable = 7;
+
+    repeated TMultiColumnStatisticsDescription UpsertMultiColumnStatistics = 8;
+    repeated string DropMultiColumnStatistics = 9;
 }
 
 message TReshardColumnTable {
@@ -993,7 +1180,7 @@ message TLoginCreateUser {
     optional string User = 1;
     optional string Password = 2 [(Ydb.sensitive) = true];
     optional bool CanLogin = 3 [default = true];
-    optional bool IsHashedPassword = 4 [default = false, deprecated = true];
+    reserved 4; reserved "IsHashedPassword";
     optional string HashedPassword = 5 [(Ydb.sensitive) = true];
 }
 
@@ -1001,7 +1188,7 @@ message TLoginModifyUser {
     optional string User = 1;
     optional string Password = 2 [(Ydb.sensitive) = true];
     optional bool CanLogin = 3;
-    optional bool IsHashedPassword = 4 [default = false, deprecated = true];
+    reserved 4; reserved "IsHashedPassword";
     optional string HashedPassword = 5 [(Ydb.sensitive) = true];
 }
 
@@ -1072,6 +1259,16 @@ enum ECdcStreamFormat {
     ECdcStreamFormatDebeziumJson = 4;
 }
 
+enum ECdcStreamCompression {
+    ECdcStreamCompressionNone = 0;
+    ECdcStreamCompressionZstd = 1;
+}
+
+enum ECdcStreamPartitioningMode {
+    ECdcStreamPartitioningModeDirect = 0;
+    ECdcStreamPartitioningModeKeyRange = 2;
+}
+
 message TCdcStreamScanProgress {
     optional uint32 ShardsTotal = 1;
     optional uint32 ShardsCompleted = 2;
@@ -1093,6 +1290,10 @@ message TCdcStreamDescription {
     optional TCdcStreamScanProgress ScanProgress = 11;
     optional bool SchemaChanges = 12;
     optional bool UserSIDs = 13;
+    optional bool TraceIds = 14;
+    optional ECdcStreamCompression Compression = 15 [default = ECdcStreamCompressionNone];
+    optional int32 CompressionLevel = 16;
+    optional ECdcStreamPartitioningMode PartitioningMode = 17;
 }
 
 message TCreateCdcStream {
@@ -1104,6 +1305,9 @@ message TCreateCdcStream {
     // Topic autopartitioning settings
     optional bool TopicAutoPartitioning = 5 [default = false]; // we always can split and merge of topic partitions
     optional uint32 MaxPartitionCount = 6;
+
+    // Exclusive upper bounds of static topic partitions, serialized as TSerializedCellVec.
+    repeated bytes TopicPartitionBoundaries = 7;
 }
 
 message TAlterCdcStream {
@@ -1187,17 +1391,38 @@ message TIncrementalRestoreFinalize {
     repeated string BackupTablePaths = 4;
 }
 
-message TIncrementalRestoreOperationId {
+message TIncrementalRestoreSubOpId {
     optional uint64 TxId = 1;
     optional uint32 SubTxId = 2;
 }
 
+message TIncrementalRestoreSubOpState {
+    optional TIncrementalRestoreSubOpId Id = 1;
+
+    // Per-shard dispatch tracking for reboot recovery.
+    // TShardIdx.LocalId (ui64) is wire-stable; OwnerId is implicit (this SS).
+    repeated uint64 ExpectedShardLocalIds = 2;
+    repeated uint64 CompletedShardLocalIds = 3;
+    repeated uint64 FailedShardLocalIds = 4;
+    optional bool HasNonRetriableFailure = 5;
+    // Src/dst paths for re-dispatching failed shards after SS reboot.
+    optional uint64 SrcPathLocalId = 6;
+    optional uint64 DstPathLocalId = 7;
+}
+
 message TIncrementalRestoreOperationsList {
-    repeated TIncrementalRestoreOperationId Operations = 1;
+    repeated TIncrementalRestoreSubOpState SubOps = 1;
 }
 
 message TCreateLongIncrementalBackupOp {
     repeated NKikimrProto.TPathID StreamPathIds = 1;
+}
+
+// Control op for a BackupCollection full backup (runs first in the CCT decomposition).
+message TCreateFullBackupOp {
+    // Total CopyTable sub-ops expected (base tables + index impl tables).
+    // Used to detect when the control op is fully terminal.
+    optional uint32 ExpectedItemCount = 1;
 }
 
 message TTruncateTable {
@@ -1213,6 +1438,14 @@ enum EIndexType {
     EIndexTypeGlobalFulltextPlain = 5;
     EIndexTypeGlobalFulltextRelevance = 6;
     EIndexTypeGlobalJson = 7;
+    EIndexTypeLocalBloomFilter = 8;
+    EIndexTypeLocalBloomNgramFilter = 9;
+    EIndexTypeLocalMinMax = 10;
+    EIndexTypeGlobalFulltextCompact = 11;
+    EIndexTypeGlobalFulltextCompactRelevance = 12;
+    EIndexTypeGlobalJsonCompact = 13;
+    EIndexTypeLocalCountMinSketch = 14;
+    EIndexTypeGlobalHnsw = 15;
 }
 
 enum EIndexState {
@@ -1226,8 +1459,33 @@ message TVectorIndexKmeansTreeDescription {
     optional Ydb.Table.KMeansTreeSettings Settings = 1;
 }
 
+message THnswIndexDescription {
+    // Includes the routing tree settings as well as the local graph parameters.
+    optional Ydb.Table.KMeansTreeSettings Settings = 1;
+
+    // Set in LocalHnswIndex by SchemeShard for DataShard graph builds.
+    // This is the posting-table column ID, which may differ from the base table's.
+    optional uint32 EmbeddingColumnId = 2;
+
+    // Fully qualified paths of the base table and logical index for HNSW counter
+    // labels. These identify the graph's owners, rather than the posting table.
+    optional string TablePath = 3;
+    optional string IndexPath = 4;
+}
+
+message TLocalHnswIndexDescription {
+    // Identity of the logical index owning this graph, not a child of this table.
+    optional NKikimrProto.TPathID IndexId = 1;
+    optional uint64 SchemaVersion = 2;
+    optional THnswIndexDescription HnswIndexDescription = 3;
+}
+
 message TFulltextIndexDescription {
     optional Ydb.Table.FulltextIndexSettings Settings = 1;
+    // When true, the fulltext index uses the __ydb_row_id Uint64 column of the main table as doc_id
+    // instead of the main table PK. A unique secondary index on __ydb_row_id is required and is used
+    // at read time to resolve __ydb_row_id back to the main table PK.
+    optional bool UseRowIdAsDocId = 2;
 }
 
 message TIndexDescription {
@@ -1252,6 +1510,9 @@ message TIndexDescription {
     oneof SpecializedIndexDescription {
         TVectorIndexKmeansTreeDescription VectorIndexKmeansTreeDescription = 11;
         TFulltextIndexDescription FulltextIndexDescription = 12;
+        TBloomFilter BloomFilterDescription = 13;
+        TBloomNGrammFilter BloomNGrammFilterDescription = 14;
+        THnswIndexDescription HnswIndexDescription = 15;
     }
 }
 
@@ -1265,6 +1526,9 @@ message TIndexCreationConfig {
     oneof SpecializedIndexDescription {
         TVectorIndexKmeansTreeDescription VectorIndexKmeansTreeDescription = 7;
         TFulltextIndexDescription FulltextIndexDescription = 8;
+        TBloomFilter BloomFilterDescription = 9;
+        TBloomNGrammFilter BloomNGrammFilterDescription = 10;
+        THnswIndexDescription HnswIndexDescription = 11;
     }
 }
 
@@ -1282,6 +1546,15 @@ message TGenericTxInFlyExtraData {
 message TIndexAlteringConfig {
     optional string Name = 1;
     optional EIndexState State = 2;
+    repeated string KeyColumnNames = 4;
+    optional EIndexType Type = 5;
+    oneof SpecializedIndexDescription {
+        TBloomFilter BloomFilterDescription = 8;
+        TBloomNGrammFilter BloomNGrammFilterDescription = 9;
+        THnswIndexDescription HnswIndexDescription = 11;
+    }
+    optional TVectorIndexKmeansTreeDescription VectorIndexKmeansTreeDescription = 3;
+    repeated string DataColumnNames = 10;
 }
 
 message TIndexedTableCreationConfig {
@@ -1292,6 +1565,14 @@ message TIndexedTableCreationConfig {
 
 message TInitiateBuildIndexMainTable {
     optional string TableName = 1;
+}
+
+// Takes a snapshot of the main table and switches the vector index to WriteOnly.
+message TPrepareVectorIndex {
+    optional string IndexName = 1;
+
+    // Autodetected vector index settings to be persisted with the WriteOnly state.
+    optional TVectorIndexKmeansTreeDescription VectorIndexKmeansTreeDescription = 2;
 }
 
 message TBuildIndexOutcome {
@@ -1318,6 +1599,8 @@ message TFinalizeBuildIndexMainTable {
     optional uint64 SnapshotTxId = 2;
     optional uint64 BuildIndexId = 3;
     optional TBuildIndexOutcome Outcome = 4;
+    // Additional snapshot to drop in the same transaction (vector index delta scan).
+    optional uint64 ExtraSnapshotTxId = 5;
 }
 
 message TPrepareIndexValidation {
@@ -1370,6 +1653,16 @@ message TTaskCleaner {
     optional string TieringId = 3;
 }
 
+// Export prefixes of separate index impl-table items inside the table prefix
+message TIndexExportPrefixes {
+    message TIndex {
+        optional string ImplTablePrefix = 1; // relative path: <index name>/<impl table name>
+        optional string ExportPrefix = 2;
+    }
+
+    repeated TIndex Indexes = 1;
+}
+
 message TBackupTask {
     optional string TableName = 1;
     optional uint64 TableId = 2;
@@ -1387,6 +1680,16 @@ message TBackupTask {
     }
 
     optional TPathDescription Table = 10; // for further restore
+    optional string SourceDatabase = 21; // for restoring absolute references in table settings
+    // Async replication feeds that already existed when the exported snapshot was taken.
+    repeated TAsyncReplicationFeed AsyncReplicationFeeds = 22;
+    optional bool AsyncReplicationFeedsKnown = 23 [default = false];
+    // The same, per exported index implementation table. Known together with the table's own.
+    message TIndexAsyncReplicationFeeds {
+        optional string ImplTablePrefix = 1;
+        repeated TAsyncReplicationFeed Feeds = 2;
+    }
+    repeated TIndexAsyncReplicationFeeds IndexAsyncReplicationFeeds = 24;
     repeated TPathDescription ChangefeedUnderlyingTopics = 17; // for further restore
 
     message TScanSettings {
@@ -1420,6 +1723,11 @@ message TBackupTask {
     }
 
     optional TEncryptionSettings EncryptionSettings = 19;
+    optional bool ComputeTableChecksum = 25;
+
+    // Index impl tables to list in the table metadata. Set by SchemeShard for encrypted
+    // exports with index data. If not set, DataShard computes the list itself.
+    optional TIndexExportPrefixes IndexExportPrefixes = 26;
 }
 
 message TRestoreTask {
@@ -1444,6 +1752,7 @@ message TRestoreTask {
     }
 
     optional TEncryptionSettings EncryptionSettings = 8;
+    optional string TableChecksumAlgorithm = 10;
 }
 
 message TPersQueueGroupAllocate {
@@ -1629,6 +1938,27 @@ message TAlterSolomonVolume {
     optional TKeyValueStorageConfig StorageConfig = 5;
 }
 
+message TTestShardSetDescription {
+    optional string Name = 1; // mandatory
+    optional uint64 PathId = 2;
+    repeated uint64 TabletIds = 3; // do not set
+    optional uint64 Version = 4; // do not set
+    repeated NKikimrStoragePool.TChannelBind BoundChannels = 5;
+    repeated TTestShardDescription Shards = 6;
+}
+
+message TTestShardDescription {
+    optional uint64 ShardIdx = 1;
+    optional uint64 TabletId = 2;
+}
+
+message TCreateTestShardSet {
+    optional string Name = 1; // mandatory
+    optional uint32 Count = 2;
+    optional TKeyValueStorageConfig StorageConfig = 3;
+    optional NKikimrClient.TTestShardControlRequest.TCmdInitialize CmdInitialize = 4;
+}
+
 message TBlockStoreAssignOp {
     optional string Name = 1; // mandatory
     optional string NewMountToken = 2 [(Ydb.sensitive) = true]; // unset to unassign
@@ -1654,6 +1984,12 @@ message TSplitMergeTablePartitions {
     optional uint64 SchemeshardId = 6;          // Only needed if TableId is used instead of path
     optional uint64 TableOwnerId = 7;
     optional bool AllowOneToOneSplitMerge = 8;  // Allow a special 1-to-1 split/merge for emergencies
+    // Internal, set by the auto-split path only. Answers one predicate for the partition
+    // lineage signal: "does this op count toward the by-load split lineage?" true = split
+    // proposed by the by-load path; false/absent = by-size split, manual split, merge, or
+    // one-to-one (none of which deepen LoadSplitLineageDepth). Split-vs-merge is NOT
+    // encoded here: it is derived from the op shape (src/dst counts) at completion.
+    optional bool LoadSplitLineage = 9;
 }
 
 message TUserAttribute {
@@ -1736,6 +2072,7 @@ message TApplyIf {
     optional uint64 LockedTxId = 3;
     optional bool CheckEntityVersion = 4 [default = false];
     repeated EPathType PathTypes = 5;
+    optional uint64 PathOwnerId = 6; // Defaults to the executing SchemeShard for PathId.
 }
 
 message TUpgradeSubDomain {
@@ -1753,6 +2090,10 @@ message TUpgradeSubDomain {
 message TIndexBuildConfig {
     optional string Table = 1;
     optional TIndexCreationConfig Index = 2;
+    optional bool IsRebuild = 3 [ default = false ];
+    optional string RebuildIndexName = 4;
+    // Internal replica index creation: data comes from source CDC, without destination backfill.
+    optional bool ForReplication = 5 [default = false];
 }
 
 message TIndexBuildControl {
@@ -1760,6 +2101,8 @@ message TIndexBuildControl {
     optional string IndexName = 2;
     optional uint64 SnapshotTxId = 3;
     optional uint64 BuildIndexId = 4;
+    optional TVectorIndexKmeansTreeDescription VectorIndexKmeansTreeDescription = 5;
+    optional bool ForReplication = 6 [default = false];
 }
 
 message TLockConfig {
@@ -1949,6 +2292,8 @@ message TModifyScheme {
 
     optional TChangePathState ChangePathState = 82;
 
+    optional TIncrementalRestoreLockTargets IncrementalRestoreLockTargets = 94;
+
     optional TIncrementalRestoreFinalize IncrementalRestoreFinalize = 84;
 
     optional TCreateLongIncrementalBackupOp CreateLongIncrementalBackupOp = 85;
@@ -1968,6 +2313,15 @@ message TModifyScheme {
     optional TTruncateTable TruncateTable = 92;
 
     optional TPrepareIndexValidation PrepareIndexValidation = 93;
+
+    optional TCreateFullBackupOp CreateFullBackupOp = 95;
+
+    optional TCreateTestShardSet CreateTestShardSet = 96;
+
+    // Conditional replication cleanup: skip if the table is owned by another replication.
+    optional NKikimrProto.TPathID ExpectedReplicationOwnerPathId = 97;
+
+    optional TPrepareVectorIndex PrepareVectorIndex = 98;
 
     // Some entries are grouped by semantics, so are out of order
 }
@@ -1994,6 +2348,7 @@ message TDescribeOptions {
     optional bool ReturnSetVal = 10 [default = false];
     optional bool ReturnIndexTableBoundaries = 11 [default = false];
     optional bool ReturnSecretValue = 12 [default = false];
+    optional bool ReturnSoleTopicReplication = 13 [default = false];
 }
 
 // Request to read scheme for a specific path
@@ -2041,6 +2396,7 @@ enum EPathType {
     EPathTypeSysView = 24;
     EPathTypeSecret = 25;
     EPathTypeStreamingQuery = 26;
+    EPathTypeTestShardSet = 27;
 }
 
 enum EPathSubType {
@@ -2051,6 +2407,10 @@ enum EPathSubType {
     EPathSubTypeVectorKmeansTreeIndexImplTable = 4;
     EPathSubTypeFulltextIndexImplTable = 5;
     EPathSubTypeJsonIndexImplTable = 6;
+    EPathSubTypeLocalBloomFilterIndex = 7;
+    EPathSubTypeLocalBloomNgramFilterIndex = 8;
+    EPathSubTypeLocalMinMaxIndex = 9;
+    EPathSubTypeLocalCountMinSketchIndex = 10;
 }
 
 enum EPathState {
@@ -2105,6 +2465,7 @@ message TPathVersion {
     optional uint64 SysViewVersion = 32;
     optional uint64 SecretVersion = 33;
     optional uint64 StreamingQueryVersion = 34;
+    optional uint64 TestShardSetVersion = 35;
 }
 
 // Describes single path
@@ -2199,6 +2560,9 @@ message TPathDescription {
     optional TSysViewDescription SysViewDescription = 32;
     optional TSecretDescription SecretDescription = 33;
     optional TStreamingQueryDescription StreamingQueryDescription = 34;
+    optional TTestShardSetDescription TestShardSetDescription = 35;
+    // Set on request when exactly one explicit replication target maps to this standalone topic.
+    optional NKikimrProto.TPathID SoleTopicReplication = 36;
 }
 
 // For persisting AlterTable Tx description in Schemeshard internal DB
@@ -2252,7 +2616,7 @@ message TExternalTableDescription {
     optional string Location = 6;
     repeated TColumnDescription Columns = 7;
     optional bytes Content = 8;
-    optional bool ReplaceIfExists = 9; // Only applicable for `create external table` operation
+    reserved 9; // ReplaceIfExists
 }
 
 // Access without authorization
@@ -2325,7 +2689,7 @@ message TExternalDataSourceDescription {
     optional string Installation = 6;
     optional TAuth Auth = 7;
     optional TExternalDataSourceProperties Properties = 8;
-    optional bool ReplaceIfExists = 9;
+    reserved 9; // ReplaceIfExists
     optional TExternalTableReferences References = 10;
 }
 
@@ -2393,6 +2757,13 @@ message TBackupBackupCollection {
     optional string TargetDir = 3; // must be set on Rewrite
 }
 
+// Persisted, fully downloaded coordination node import. Not a backup file format.
+message TImportKesus {
+    optional Ydb.Coordination.CreateNodeRequest node = 1;
+    repeated Ydb.RateLimiter.Resource resources = 2;
+    repeated Ydb.Coordination.SessionRequest.CreateSemaphore semaphores = 3;
+}
+
 message TImportTableChangefeeds {
     message TImportChangefeedTopic {
         optional Ydb.Table.ChangefeedDescription Changefeed = 1;
@@ -2405,6 +2776,13 @@ message TChangefeedUnderlyingTopics {
     repeated TPathDescription ChangefeedUnderlyingTopics = 1;
 }
 
+message TExportIndexIVs {
+    // Relative index impl-table path -> IV of its separate backup item.
+    map<string, bytes> IVs = 1;
+    // Physical directories from the authenticated schema mapping, persisted on import.
+    map<string, string> ExportPrefixes = 2;
+}
+
 message TExportMetadata {
     message TSchemaMappingItem {
         optional string SourcePath = 1;
@@ -2412,6 +2790,9 @@ message TExportMetadata {
 
         // encryption details
         optional bytes IV = 3;
+        optional TExportIndexIVs IndexIVs = 4;
+        // Fixed once per export, the same list is sent to DataShard
+        optional TIndexExportPrefixes IndexExportPrefixes = 5;
     }
 
     repeated TSchemaMappingItem SchemaMapping = 1;
@@ -2423,7 +2804,8 @@ message TExportMetadata {
 
 message TSysViewDescription {
     optional string Name = 1;
-    optional NKikimrSysView.ESysViewType Type = 2;
+    // Numeric ESysViewType
+    optional int32 Type = 2 [default = 1];
     optional NKikimrProto.TPathID SourceObject = 3;
 }
 
@@ -2434,12 +2816,21 @@ message TLongIncrementalRestoreOp {
     repeated string TablePathList = 4;
     optional string FullBackupTrimmedName = 5;
     repeated string IncrementalBackupTrimmedNames = 6;
-    repeated uint64 InvolvedShards = 7;
+    reserved 7;
 }
 
 message TChangePathState {
     optional string Path = 1;
     optional EPathState TargetState = 2;
+}
+
+// Payload for ESchemeOpIncrementalRestoreLockTargets / UnlockTargets.
+// Dst paths transition to EPathStateIncomingIncrementalRestore; src paths to
+// EPathStateOutgoingIncrementalRestore (unlock reverses both to EPathStateNoChanges).
+message TIncrementalRestoreLockTargets {
+    repeated string DstPaths = 1;
+    repeated string SrcPaths = 2;
+    optional uint64 RestoreOpId = 3;
 }
 
 message TSecretDescription {
@@ -2465,4 +2856,5 @@ message TStreamingQueryProperties {
 message TStreamingQueryDescription {
     optional string Name = 1;
     optional TStreamingQueryProperties Properties = 2;
+    optional NActorsProto.TActorId OperationOwnerActorId = 3;
 }

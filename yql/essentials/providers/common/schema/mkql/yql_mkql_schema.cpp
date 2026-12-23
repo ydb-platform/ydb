@@ -2,7 +2,7 @@
 
 #include <yql/essentials/providers/common/schema/parser/yql_type_parser.h>
 #include <yql/essentials/providers/common/codec/yql_codec.h>
-#include <yql/essentials/minikql/mkql_program_builder.h>
+#include <yql/essentials/minikql/mkql_node_builder.h>
 #include <yql/essentials/minikql/mkql_node.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
@@ -67,7 +67,7 @@ class TRuntimeTypeSaver: public TSaver<TRuntimeTypeSaver<TSaver>> {
 
 public:
     explicit TRuntimeTypeSaver(typename TBase::TConsumer& consumer)
-        : TBase(consumer, false)
+        : TBase(consumer, /*extendedForm=*/false, {})
     {
     }
 
@@ -173,28 +173,28 @@ TString WriteTypeToYson(const NKikimr::NMiniKQL::TType* type, NYson::EYsonFormat
 struct TRuntimeTypeLoader {
     using TType = NKikimr::NMiniKQL::TType*;
 
-    NKikimr::NMiniKQL::TProgramBuilder& Builder;
+    NKikimr::NMiniKQL::TTypeBuilder& Builder;
     IOutputStream& Err;
 
-    TRuntimeTypeLoader(NKikimr::NMiniKQL::TProgramBuilder& builder, IOutputStream& err)
+    TRuntimeTypeLoader(NKikimr::NMiniKQL::TTypeBuilder& builder, IOutputStream& err)
         : Builder(builder)
         , Err(err)
     {
     }
     TMaybe<TType> LoadVoidType(ui32 /*level*/) {
-        return Builder.NewVoid().GetStaticType();
+        return Builder.NewVoidType();
     }
     TMaybe<TType> LoadNullType(ui32 /*level*/) {
-        return Builder.NewNull().GetStaticType();
+        return Builder.NewNullType();
     }
     TMaybe<TType> LoadUnitType(ui32 /*level*/) {
-        return Builder.NewVoid().GetStaticType();
+        return Builder.NewVoidType();
     }
     TMaybe<TType> LoadUniversalType(ui32 /*level*/) {
-        return Builder.NewVoid().GetStaticType();
+        return Builder.NewVoidType();
     }
     TMaybe<TType> LoadUniversalStructType(ui32 /*level*/) {
-        return Builder.NewVoid().GetStaticType();
+        return Builder.NewVoidType();
     }
     TMaybe<TType> LoadGenericType(ui32 /*level*/) {
         return Builder.GetTypeEnvironment().GetTypeOfTypeLazy();
@@ -270,13 +270,13 @@ struct TRuntimeTypeLoader {
         return Builder.NewTupleType(elements);
     }
     TMaybe<TType> LoadDictType(TType keyType, TType valType, ui32 /*level*/) {
-        return Builder.NewDictType(keyType, valType, false);
+        return Builder.NewDictType(keyType, valType, /*multi=*/false);
     }
     TMaybe<TType> LoadLinearType(TType itemType, ui32 /*level*/) {
-        return Builder.NewLinearType(itemType, false);
+        return Builder.NewLinearType(itemType, /*isDynamic=*/false);
     }
     TMaybe<TType> LoadDynamicLinearType(TType itemType, ui32 /*level*/) {
-        return Builder.NewLinearType(itemType, true);
+        return Builder.NewLinearType(itemType, /*isDynamic=*/true);
     }
     TMaybe<TType> LoadCallableType(TType returnType, const TVector<TType>& argTypes, const TVector<TString>& argNames,
                                    const TVector<ui64>& argFlags, size_t optionalCount, const TString& payload, ui32 /*level*/) {
@@ -314,7 +314,7 @@ struct TRuntimeTypeLoader {
     }
 };
 
-NKikimr::NMiniKQL::TType* ParseTypeFromYson(const TStringBuf yson, NKikimr::NMiniKQL::TProgramBuilder& builder, IOutputStream& err) {
+NKikimr::NMiniKQL::TType* ParseTypeFromYson(const TStringBuf yson, NKikimr::NMiniKQL::TTypeBuilder& builder, IOutputStream& err) {
     NYT::TNode node;
     if (!ParseYson(node, yson, err)) {
         return nullptr;
@@ -324,7 +324,7 @@ NKikimr::NMiniKQL::TType* ParseTypeFromYson(const TStringBuf yson, NKikimr::NMin
     return DoLoadTypeFromYson(loader, node, 0).GetOrElse(nullptr);
 }
 
-NKikimr::NMiniKQL::TType* ParseTypeFromYson(const NYT::TNode& node, NKikimr::NMiniKQL::TProgramBuilder& builder, IOutputStream& err) {
+NKikimr::NMiniKQL::TType* ParseTypeFromYson(const NYT::TNode& node, NKikimr::NMiniKQL::TTypeBuilder& builder, IOutputStream& err) {
     TRuntimeTypeLoader loader(builder, err);
     return DoLoadTypeFromYson(loader, node, 0).GetOrElse(nullptr);
 }

@@ -57,7 +57,7 @@ NUdf::TDataTypeId GetYqlTypeId(NYdb::TTypeParser&& type, TExprContext& ctx) {
 
 class TYdbLoadTableMetadataTransformer : public TGraphTransformerBase {
 
-using TCluster2ClientPerSnapshotHandle = std::unordered_map<std::string_view, std::pair<TMetaClient, std::optional<TCreateSnapshotHandleResult>>>;
+using TCluster2ClientPerSnapshotHandle = std::unordered_map<TString, std::pair<TMetaClient, std::optional<TCreateSnapshotHandleResult>>>;
 using TTableKey2DescribeTableResult = std::unordered_map<std::pair<TString, TString>, std::optional<TDescribeTableResult>, THash<std::pair<TString, TString>>>;
 
 public:
@@ -150,7 +150,7 @@ public:
 
             const auto& config = State_->Configuration->Clusters[cluster];
 
-            std::shared_ptr<NYdb::ICredentialsProviderFactory> credentialsProviderFactory = CreateCredentialsProviderFactoryForStructuredToken(State_->CredentialsFactory, token, config.AddBearerToToken);
+            std::shared_ptr<NYdb::ICredentialsProviderFactory> credentialsProviderFactory = State_->CredentialsFactory->Create(token, config.AddBearerToToken);
             const auto ins = Clients_->emplace(cluster, std::pair<TMetaClient, std::optional<TCreateSnapshotHandleResult>>{{Driver_, NYdb::TCommonClientSettings()
                 .Database(config.Database)
                 .DiscoveryEndpoint(config.Endpoint)
@@ -216,7 +216,7 @@ public:
                 snapshots.emplace(client.first, snapshot.ExtractResult());
             } else {
                 failed = true;
-                const auto& config = State_->Configuration->Clusters[TString(client.first)];
+                const auto& config = State_->Configuration->Clusters[client.first];
                 ctx.AddError(TIssue({}, TStringBuilder() << "Failed to take snapshot for: `" << client.first << "`, endpoint: " << config.Endpoint << ", status: " << snapshot.GetStatus()));
                 for (const auto& issue : snapshot.GetIssues())
                     ctx.AddError(NYdb::NAdapters::ToYqlIssue(issue));

@@ -1,12 +1,22 @@
 #include <ydb/public/api/protos/ydb_export.pb.h>
 
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/core/backup/common/checksum.h>
 #include <ydb/core/backup/common/encryption.h>
+#include <ydb/core/backup/common/metadata.h>
+#include <ydb/core/protos/fs_settings.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/testlib/tablet_helpers/runtime.h>
+#include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/wrappers/s3_wrapper.h>
+#include <ydb/library/table_digest/aggregate.h>
 
 #include <google/protobuf/text_format.h>
 #include <util/folder/path.h>
 #include <util/folder/tempdir.h>
+#include <util/generic/hash_set.h>
 #include <util/stream/file.h>
+#include <util/string/hex.h>
 #include <util/system/fs.h>
 
 using namespace NSchemeShardUT_Private;
@@ -204,9 +214,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         TTestEnv env(runtime);
         ui64 txId = 100;
         runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
-        runtime.SetLogPriority(NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_TRACE);
-        runtime.SetLogPriority(NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
-        runtime.SetLogPriority(NKikimrServices::S3_WRAPPER, NActors::NLog::PRI_TRACE);
+        TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_TRACE);
+        TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
+        TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::S3_WRAPPER, NActors::NLog::PRI_TRACE);
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -268,6 +278,193 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         UNIT_ASSERT_C(!dataContent.empty(), "Data file is empty");
         UNIT_ASSERT_C(dataContent.Contains("row1") || dataContent.Contains("row2") || dataContent.Contains("row3"),
                      "Data file doesn't contain expected rows");
+    }
+
+    Y_UNIT_TEST(ShouldReplayTableChecksumPublicationAfterReboot) {
+        using NKikimr::NWrappers::NExternalStorage::TEvPutObjectRequest;
+
+        TTempDir tempDir;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableChecksumsExport(true));
+        ui64 txId = 100;
+        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+            SplitBoundary { KeyPrefix { Tuple { Optional { Uint32: 10 } }}}
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        WriteRow(runtime, ++txId, "/MyRoot/Table", 0, 1, "v1");
+        env.TestWaitNotification(runtime, txId);
+        WriteRow(runtime, ++txId, "/MyRoot/Table", 1, 100, "v100");
+        env.TestWaitNotification(runtime, txId);
+
+        THashSet<ui64> reported;
+        NYql::NDigest::TState expected(NYql::NDigest::EAlgorithm::CityHash64);
+        auto observer = runtime.AddObserver<TEvDataShard::TEvSchemaChanged>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            const auto& digest = record.GetOpResult().GetDataDigest();
+            if (digest.empty()) {
+                return;
+            }
+            UNIT_ASSERT(record.GetOpResult().GetSuccess());
+            if (reported.insert(record.GetOrigin()).second) {
+                expected.Merge(NYql::NDigest::TState::Deserialize(digest));
+            }
+        });
+
+        NActors::TBlockEvents<TEvPutObjectRequest> blockedChecksum(runtime, [](const auto& ev) {
+            return TString(ev->Get()->Request.GetKey()).EndsWith(NBackup::TableChecksumFileName);
+        });
+        const TString checksumPath =
+            MakeExportPath(tempDir.Path(), "backup/Table", NBackup::TableChecksumFileName);
+        const TString request = Sprintf(
+            R"(
+            ExportToFsSettings {
+              base_path: "%s"
+              items {
+                source_path: "/MyRoot/Table"
+                destination_path: "backup/Table"
+              }
+            }
+        )",
+            tempDir.Path().c_str());
+        TestExport(runtime, ++txId, "/MyRoot", request);
+
+        runtime.WaitFor("table checksum publication", [&] {
+            return !blockedChecksum.empty();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(reported.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(expected.GetCount(), 2);
+        UNIT_ASSERT(!FileExists(checksumPath));
+
+        const auto firstUploader = blockedChecksum.front()->Sender;
+        blockedChecksum.clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("table checksum publication replay", [&] {
+            return !blockedChecksum.empty();
+        });
+        UNIT_ASSERT_VALUES_UNEQUAL(blockedChecksum.front()->Sender, firstUploader);
+        blockedChecksum.Stop().Unblock();
+
+        env.TestWaitNotification(runtime, txId);
+        const auto response = TestGetExport(runtime, txId, "/MyRoot");
+        const auto& entry = response.GetResponse().GetEntry();
+        UNIT_ASSERT_VALUES_EQUAL(entry.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(entry.GetProgress(), Ydb::Export::ExportProgress::PROGRESS_DONE);
+
+        const auto checksumJson = ReadFileContent(checksumPath);
+        UNIT_ASSERT(!checksumJson.empty());
+        const auto checksum = NBackup::ParseTableChecksumFile(checksumJson);
+        UNIT_ASSERT_VALUES_EQUAL(checksum.Count, expected.GetCount());
+        UNIT_ASSERT_VALUES_EQUAL(checksum.Hash, HexEncode(expected.GetHashBytes()));
+        UNIT_ASSERT_VALUES_EQUAL(
+            checksum.Algorithm, NYql::NDigest::GetAlgorithmName(expected.GetAlgorithm()));
+        UNIT_ASSERT_VALUES_EQUAL(
+            ReadFileContent(checksumPath + ".sha256"),
+            NBackup::ComputeChecksum(checksumJson) + " " + NBackup::TableChecksumFileName);
+    }
+
+    Y_UNIT_TEST(ShouldRestartMultipartUploadAfterCompletionFailure) {
+        using namespace NKikimr::NWrappers::NExternalStorage;
+
+        TTempDir tempDir;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        WriteRow(runtime, ++txId, "/MyRoot/Table", 0, 1, "row1");
+        WriteRow(runtime, ++txId, "/MyRoot/Table", 0, 2, "row2");
+        WriteRow(runtime, ++txId, "/MyRoot/Table", 0, 3, "row3");
+
+        TString firstUploadId;
+        TString completedUploadId;
+        bool failedCompletion = false;
+        bool abortedOldUpload = false;
+        auto prevObserver = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            switch (ev->GetTypeRewrite()) {
+                case TEvDataShard::EvProposeTransaction: {
+                    auto& record = ev->Get<TEvDataShard::TEvProposeTransaction>()->Record;
+                    if (record.GetTxKind() != NKikimrTxDataShard::ETransactionKind::TX_KIND_SCHEME) {
+                        break;
+                    }
+
+                    NKikimrTxDataShard::TFlatSchemeTransaction schemeTx;
+                    UNIT_ASSERT(schemeTx.ParseFromString(record.GetTxBody()));
+                    if (schemeTx.HasBackup()) {
+                        schemeTx.MutableBackup()->MutableScanSettings()->SetRowsBatchSize(1);
+                        schemeTx.MutableBackup()->MutableFSSettings()->MutableLimits()->SetMinWriteBatchSize(1);
+                        record.SetTxBody(schemeTx.SerializeAsString());
+                    }
+                    break;
+                }
+
+                case EvCompleteMultipartUploadRequest: {
+                    const auto& request = ev->Get<TEvCompleteMultipartUploadRequest>()->GetRequest();
+                    UNIT_ASSERT(request.GetMultipartUpload().GetParts().size() > 1);
+                    completedUploadId = request.GetUploadId().c_str();
+                    if (firstUploadId.empty()) {
+                        firstUploadId = completedUploadId;
+                        // Make the actual filesystem completion fail while its session still holds the file lock.
+                        const TString incompletePath = TStringBuilder() << request.GetKey().c_str() << ".incomplete";
+                        UNIT_ASSERT(NFs::Remove(incompletePath));
+                    }
+                    break;
+                }
+
+                case EvCompleteMultipartUploadResponse: {
+                    const auto& result = ev->Get<TEvCompleteMultipartUploadResponse>()->Result;
+                    if (!result.IsSuccess()) {
+                        UNIT_ASSERT_VALUES_EQUAL(result.GetError().GetExceptionName(), "FsCompleteMultipartUploadFailed");
+                        failedCompletion = true;
+                    }
+                    break;
+                }
+
+                case EvAbortMultipartUploadRequest: {
+                    const auto& request = ev->Get<TEvAbortMultipartUploadRequest>()->GetRequest();
+                    UNIT_ASSERT_VALUES_EQUAL(request.GetUploadId(), firstUploadId);
+                    abortedOldUpload = true;
+                    break;
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        TestExport(runtime, ++txId, "/MyRoot", Sprintf(R"(
+            ExportToFsSettings {
+              base_path: "%s"
+              number_of_retries: 1
+              items {
+                source_path: "/MyRoot/Table"
+                destination_path: "backup/Table"
+              }
+            }
+        )", tempDir.Path().c_str()));
+        env.TestWaitNotification(runtime, txId);
+        runtime.SetObserverFunc(prevObserver);
+
+        TestGetExport(runtime, txId, "/MyRoot");
+        UNIT_ASSERT(failedCompletion);
+        UNIT_ASSERT(abortedOldUpload);
+        UNIT_ASSERT_VALUES_UNEQUAL(completedUploadId, firstUploadId);
+        const TString dataPath = MakeExportPath(tempDir.Path(), "backup/Table", "data_00.csv");
+        UNIT_ASSERT_VALUES_EQUAL(ReadFileContent(dataPath), "1,\"row1\"\n2,\"row2\"\n3,\"row3\"\n");
+        UNIT_ASSERT(!FileExists(dataPath + ".incomplete"));
     }
 
     Y_UNIT_TEST(ShouldExportMultipleTablesWithData) {
@@ -714,5 +911,80 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
 
         UNIT_ASSERT(FileExists(MakeExportPath(basePath, "backup/Table", "scheme.pb")));
         UNIT_ASSERT(FileExists(MakeExportPath(basePath, "backup/Table/index/indexImplTable", "scheme.pb")));
+    }
+
+    Y_UNIT_TEST(ShouldFailOnNonExistentBasePath) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
+        TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_TRACE);
+        TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
+        TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::FS_WRAPPER, NActors::NLog::PRI_TRACE);
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        WriteRow(runtime, ++txId, "/MyRoot/Table", 0, 1, "row1");
+
+        TestExport(runtime, ++txId, "/MyRoot", R"(
+            ExportToFsSettings {
+              base_path: "/nonexistent_dir/exports"
+              number_of_retries: 10
+              items {
+                source_path: "/MyRoot/Table"
+                destination_path: "backup/Table"
+              }
+            }
+        )");
+
+        env.TestWaitNotification(runtime, txId);
+
+        auto desc = TestGetExport(runtime, txId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        const auto& entry = desc.GetResponse().GetEntry();
+        UNIT_ASSERT_VALUES_EQUAL(entry.GetProgress(), Ydb::Export::ExportProgress::PROGRESS_CANCELLED);
+    }
+
+    Y_UNIT_TEST(ShouldFailOnColumnTableExportToFs) {
+        TTempDir tempDir;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
+        runtime.GetAppData().FeatureFlags.SetEnableColumnTablesBackup(true);
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            ColumnShardCount: 1
+            Schema {
+                Columns { Name: "timestamp" Type: "Timestamp" NotNull: true }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: "timestamp"
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TString basePath = tempDir.Path();
+        TString requestStr = Sprintf(R"(
+            ExportToFsSettings {
+              base_path: "%s"
+              items {
+                source_path: "/MyRoot/ColumnTable"
+                destination_path: "backup/ColumnTable"
+              }
+            }
+        )", basePath.c_str());
+
+        TestExport(runtime, ++txId, "/MyRoot", requestStr);
+        env.TestWaitNotification(runtime, txId);
+
+        auto desc = TestGetExport(runtime, txId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        const auto& entry = desc.GetResponse().GetEntry();
+        UNIT_ASSERT_VALUES_EQUAL(entry.GetProgress(), Ydb::Export::ExportProgress::PROGRESS_CANCELLED);
     }
 }

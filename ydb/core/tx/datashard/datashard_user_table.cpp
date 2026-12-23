@@ -1,10 +1,13 @@
 #include "datashard_user_table.h"
 
+#include <ydb/core/protos/generated_column.pb.h>
+
 #include <ydb/core/base/path.h>
 
 #include <util/generic/algorithm.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
+#include <ydb/core/tablet_flat/flat_tier_policy.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/tablet_flat/tablet_flat_executor.h>
 
@@ -14,14 +17,59 @@ using NTabletFlatExecutor::TTransactionContext;
 
 namespace NDataShard {
 
-TUserTable::TUserTable(ui32 localTid, const NKikimrSchemeOp::TTableDescription& descr, ui32 shadowTid)
+namespace {
+
+void MergeLocalHnswIndex(NKikimrSchemeOp::TTableDescription& schema,
+        const NKikimrSchemeOp::TTableDescription& delta) {
+    if (delta.HasLocalHnswIndex()) {
+        schema.MutableLocalHnswIndex()->CopyFrom(delta.GetLocalHnswIndex());
+    }
+    if (delta.HasHnswInitialBuildId()) {
+        if (delta.GetHnswInitialBuildId()) {
+            schema.SetHnswInitialBuildId(delta.GetHnswInitialBuildId());
+            schema.SetHnswInitialBuildDeadlineUs(delta.GetHnswInitialBuildDeadlineUs());
+        } else {
+            schema.ClearHnswInitialBuildId();
+            schema.ClearHnswInitialBuildDeadlineUs();
+        }
+    }
+}
+
+void ParseLocalHnswSettings(TUserTable& table, const NKikimrSchemeOp::TTableDescription& descr) {
+    table.HnswIndexes.clear();
+    table.HnswInitialBuildId = descr.GetHnswInitialBuildId();
+    table.HnswInitialBuildDeadline = TInstant::MicroSeconds(descr.GetHnswInitialBuildDeadlineUs());
+    if (!descr.HasLocalHnswIndex()) {
+        return;
+    }
+    const auto& index = descr.GetLocalHnswIndex();
+    if (!index.HasIndexId() || !index.HasHnswIndexDescription()) {
+        return;
+    }
+    const auto& description = index.GetHnswIndexDescription();
+    if (description.HasSettings() && description.GetSettings().has_settings()
+            && description.HasEmbeddingColumnId()) {
+        table.HnswIndexes.emplace(TPathId::FromProto(index.GetIndexId()),
+            TUserTable::THnswIndexInfo{description.GetSettings().settings(),
+                description.GetEmbeddingColumnId(), index.GetSchemaVersion()});
+    }
+}
+
+} // namespace
+
+TUserTable::TUserTable(ui32 localTid, NKikimrSchemeOp::TTableDescription descr, ui32 shadowTid)
     : LocalTid(localTid)
     , ShadowTid(shadowTid)
 {
-    Y_PROTOBUF_SUPPRESS_NODISCARD descr.SerializeToString(&Schema);
     Name = ExtractBase(descr.GetPath());
     Path = descr.GetPath();
     ParseProto(descr);
+    if (descr.GetPartitionConfig().ColumnFamiliesSize()) {
+        for (auto& family : *descr.MutablePartitionConfig()->MutableColumnFamilies()) {
+            Families.at(family.GetId()).SerializeIndexPlacement(family);
+        }
+    }
+    SetSchema(descr);
 }
 
 TUserTable::TUserTable(const TUserTable& table, const NKikimrSchemeOp::TTableDescription& descr)
@@ -29,7 +77,7 @@ TUserTable::TUserTable(const TUserTable& table, const NKikimrSchemeOp::TTableDes
 {
     Y_ENSURE(Name == descr.GetName(), "Name: " << Name << " descr.Name: " << descr.GetName());
     ParseProto(descr);
-    AlterSchema();
+    AlterSchema(&descr);
 }
 
 void TUserTable::SetPath(const TString &path)
@@ -65,6 +113,36 @@ bool TUserTable::ResetTableSchemaVersion()
     return false;
 }
 
+bool TUserTable::FinishColumnBuilding() {
+    NKikimrSchemeOp::TTableDescription schema;
+    GetSchema(schema);
+
+    bool changed = false;
+    for (auto& column : *schema.MutableColumns()) {
+        if (column.GetIsBuildInProgress()) {
+            auto& userColumn = Columns.at(column.GetId());
+            userColumn.IsBuildInProgress = false;
+            userColumn.BuildIndexId = 0;
+            column.SetIsBuildInProgress(false);
+            column.ClearBuildIndexId();
+            changed = true;
+        }
+    }
+
+    if (changed) {
+        SetSchema(schema);
+    }
+    return changed;
+}
+
+void TUserTable::UpdateLocalHnswIndex(const NKikimrSchemeOp::TTableDescription& description) {
+    NKikimrSchemeOp::TTableDescription schema;
+    GetSchema(schema);
+    MergeLocalHnswIndex(schema, description);
+    ParseLocalHnswSettings(*this, schema);
+    SetSchema(schema);
+}
+
 void TUserTable::AddIndex(const NKikimrSchemeOp::TIndexDescription& indexDesc) {
     Y_ENSURE(indexDesc.HasPathOwnerId() && indexDesc.HasLocalPathId());
     const auto addIndexPathId = TPathId(indexDesc.GetPathOwnerId(), indexDesc.GetLocalPathId());
@@ -92,7 +170,7 @@ void TUserTable::SwitchIndexState(const TPathId& indexPathId, TTableIndex::EStat
 
     it->second.State = state;
 
-    // This isn't really necessary now, because no one rely on index state
+    // CDC schema events read index state from the serialized table description.
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
 
@@ -247,22 +325,21 @@ bool TUserTable::IsIncrementalRestore() const {
 
 void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
 {
-    // We expect schemeshard to send us full list of storage rooms
-    if (descr.GetPartitionConfig().StorageRoomsSize()) {
+    const auto& config = descr.GetPartitionConfig();
+    const bool hasFullRoomMap = config.StorageRoomsSize() != 0;
+    if (hasFullRoomMap) {
         Rooms.clear();
     }
 
-    for (const auto& roomDescr : descr.GetPartitionConfig().GetStorageRooms()) {
+    for (const auto& roomDescr : config.GetStorageRooms()) {
         TStorageRoom::TPtr room = new TStorageRoom(roomDescr);
         Rooms[room->GetId()] = room;
     }
 
-    for (const auto& family : descr.GetPartitionConfig().GetColumnFamilies()) {
-        auto it = Families.find(family.GetId());
-        if (it == Families.end()) {
-            it = Families.emplace(std::make_pair(family.GetId(), TUserFamily(family))).first;
-        } else {
-            it->second.Update(family);
+    for (const auto& family : config.GetColumnFamilies()) {
+        auto [it, inserted] = Families.try_emplace(family.GetId(), family);
+        if (!inserted) {
+            it->second.Update(family, hasFullRoomMap);
         }
     }
 
@@ -282,6 +359,32 @@ void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
         }
         column.Family = col.GetFamily();
         column.NotNull = col.GetNotNull();
+        column.SetNotNullInProgress = col.GetSetNotNullInProgress();
+        if (col.HasIsBuildInProgress()) {
+            column.IsBuildInProgress = col.GetIsBuildInProgress();
+        }
+        if (!column.IsBuildInProgress) {
+            column.BuildIndexId = 0;
+        } else if (col.HasBuildIndexId()) {
+            column.BuildIndexId = col.GetBuildIndexId();
+        }
+        switch (col.GetDefaultValueCase()) {
+            case NKikimrSchemeOp::TColumnDescription::kDefaultFromExpression:
+                column.IsStoredGenerated = col.GetDefaultFromExpression().GetStored()
+                    && !col.GetDefaultFromExpression().GetWritable();
+                break;
+            case NKikimrSchemeOp::TColumnDescription::kDefaultFromSequence:
+                column.IsStoredGenerated = false;
+                column.DefaultFromSequence = col.GetDefaultFromSequence();
+                break;
+            case NKikimrSchemeOp::TColumnDescription::kEmptyDefault:
+                column.IsStoredGenerated = false;
+                column.DefaultFromSequence.clear();
+                break;
+            default:
+                // The default is not part of this (delta) description: keep what we have.
+                break;
+        }
     }
 
     for (const auto& col : descr.GetDropColumns()) {
@@ -324,9 +427,21 @@ void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
 
     TableSchemaVersion = descr.GetTableSchemaVersion();
     IsBackup = descr.GetIsBackup();
+    // On the alter path descr is a delta, but the schemeshard always resends the
+    // current detailed metrics settings in it, so an absent Configured status
+    // means the override was never set or was dropped.
+    DetailedMetricsLevel = descr.GetDetailedMetricsSettings().HasConfigured()
+        ? descr.GetDetailedMetricsSettings().GetConfigured().GetMetricsLevel()
+        : NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelUnspecified;
     ReplicationConfig = TReplicationConfig(descr.GetReplicationConfig());
     IncrementalBackupConfig = TIncrementalBackupConfig(descr.GetIncrementalBackupConfig());
-    UniqueIndexKeySize = descr.GetUniqueIndexKeySize();
+    ParseLocalHnswSettings(*this, descr);
+    if (descr.GetPartitionConfig().HasUniqueIndexKeySize()) {
+        UniqueIndexKeySize = descr.GetPartitionConfig().GetUniqueIndexKeySize();
+    }
+    if (descr.GetPartitionConfig().HasSpecialTableType()) {
+        SpecialTableType = descr.GetPartitionConfig().GetSpecialTableType();
+    }
 
     CheckSpecialColumns();
 
@@ -368,7 +483,7 @@ void TUserTable::CheckSpecialColumns() {
     }
 }
 
-void TUserTable::AlterSchema() {
+void TUserTable::AlterSchema(const NKikimrSchemeOp::TTableDescription* delta) {
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
 
@@ -378,7 +493,6 @@ void TUserTable::AlterSchema() {
         partConfig.AddStorageRooms()->CopyFrom(*room.second);
     }
 
-    // FIXME: these generated column families are incorrect!
     partConfig.ClearColumnFamilies();
     for (const auto& f : Families) {
         const TUserFamily& family = f.second;
@@ -386,13 +500,44 @@ void TUserTable::AlterSchema() {
         columnFamily->SetId(f.first);
         columnFamily->SetName(family.GetName());
         columnFamily->SetStorage(family.Storage);
-        columnFamily->SetColumnCodec(family.ColumnCodec);
+        switch (family.Codec) {
+            case NTable::NPage::ECodec::Plain:
+                columnFamily->SetColumnCodec(NKikimrSchemeOp::ColumnCodecPlain);
+                break;
+            case NTable::NPage::ECodec::LZ4:
+                columnFamily->SetColumnCodec(NKikimrSchemeOp::ColumnCodecLZ4);
+                break;
+            case NTable::NPage::ECodec::ZSTD:
+                columnFamily->SetColumnCodec(NKikimrSchemeOp::ColumnCodecZSTD);
+                break;
+        }
+        if (family.ColumnCodecLevel.Defined()) {
+            columnFamily->SetColumnCodecLevel(*family.ColumnCodecLevel);
+        }
         columnFamily->SetColumnCache(family.ColumnCache);
         columnFamily->SetColumnCacheMode(family.ColumnCacheMode);
+        family.SerializeIndexPlacement(*columnFamily);
+        columnFamily->MutableStorageConfig()->CopyFrom(family.StorageConfig);
         columnFamily->SetRoom(family.GetRoomId());
     }
 
-    schema.ClearColumns();
+    // Keep stored generated metadata for the upload fence across alters,
+    // tablet restarts and partition movement.
+    google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TColumnDescription> oldColumns;
+    oldColumns.Swap(schema.MutableColumns());
+    THashMap<ui32, const NKikimrSchemeOp::TDefaultExpressionColumnDescription*> expressions;
+    for (const auto& column : oldColumns) {
+        if (column.HasDefaultFromExpression()) {
+            expressions.emplace(column.GetId(), &column.GetDefaultFromExpression());
+        }
+    }
+    if (delta) {
+        for (const auto& column : delta->GetColumns()) {
+            if (column.HasDefaultFromExpression()) {
+                expressions[column.GetId()] = &column.GetDefaultFromExpression();
+            }
+        }
+    }
     for (const auto& col : Columns) {
         const TUserColumn& column = col.second;
 
@@ -406,6 +551,15 @@ void TUserTable::AlterSchema() {
         }
         descr->SetFamily(column.Family);
         descr->SetNotNull(column.NotNull);
+        descr->SetIsBuildInProgress(column.IsBuildInProgress);
+        if (column.BuildIndexId) {
+            descr->SetBuildIndexId(column.BuildIndexId);
+        }
+        if (column.IsStoredGenerated) {
+            *descr->MutableDefaultFromExpression() = *expressions.at(col.first);
+        } else if (column.DefaultFromSequence) {
+            descr->SetDefaultFromSequence(column.DefaultFromSequence);
+        }
     }
 
     schema.SetPartitionRangeBegin(Range.From.GetBuffer());
@@ -413,8 +567,23 @@ void TUserTable::AlterSchema() {
     schema.SetPartitionRangeEnd(Range.To.GetBuffer());
     schema.SetPartitionRangeEndIsInclusive(Range.ToInclusive);
 
-    ReplicationConfig.Serialize(*schema.MutableReplicationConfig());
-    IncrementalBackupConfig.Serialize(*schema.MutableIncrementalBackupConfig());
+    // Replication and incremental restore configs share a protobuf oneof.
+    if (IsReplicated()) {
+        ReplicationConfig.Serialize(*schema.MutableReplicationConfig());
+    } else if (IsIncrementalRestore()) {
+        IncrementalBackupConfig.Serialize(*schema.MutableIncrementalBackupConfig());
+    } else {
+        schema.ClearIncomingStreamConfig();
+    }
+
+    // Keep the persisted schema in sync with the parsed level, so that a restart
+    // does not resurrect an override, which an alter has just dropped
+    if (DetailedMetricsLevel != NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelUnspecified) {
+        schema.MutableDetailedMetricsSettings()->MutableConfigured()
+            ->SetMetricsLevel(DetailedMetricsLevel);
+    } else {
+        schema.ClearDetailedMetricsSettings();
+    }
 
     schema.SetName(Name);
     schema.SetPath(Path);
@@ -452,11 +621,12 @@ void TUserTable::DoApplyCreate(
         ui32 familyId = fam.first;
         const TUserFamily& family = fam.second;
 
-        alter.AddFamily(tid, familyId, family.GetRoomId());
-        alter.SetFamilyCompression(tid, familyId, family.Codec);
+        alter.AddFamily(tid, familyId, family.GetRoomId(), family.IsNamedTier);
+        alter.SetFamilyCompression(tid, familyId, family.Codec, family.GetCodecLevel());
         alter.SetFamilyCacheMode(tid, familyId, family.CacheMode);
         alter.SetFamilyCache(tid, familyId, family.Cache);
         alter.SetFamilyBlobs(tid, familyId, family.GetOuterThreshold(), family.GetExternalThreshold());
+        alter.SetFamilyIndexPlacement(tid, familyId, family.KeyIndexInDescriptor, family.GroupIndexesInDescriptor);
         if (appliedRooms.insert(family.GetRoomId()).second) {
             // Call SetRoom once per room
             alter.SetRoom(tid, family.GetRoomId(), family.MainChannel(), family.ExternalChannels(), family.OuterChannel());
@@ -468,7 +638,7 @@ void TUserTable::DoApplyCreate(
         const TUserColumn& column = col.second;
 
         auto columnType = NScheme::ProtoColumnTypeFromTypeInfoMod(column.Type, column.TypeMod);
-        alter.AddColumnWithTypeInfo(tid, column.Name, columnId, columnType.TypeId, columnType.TypeInfo, column.NotNull, false);
+        alter.AddColumnWithTypeInfo(tid, column.Name, columnId, columnType.TypeId, columnType.TypeInfo, column.NotNull, false, {}, column.SetNotNullInProgress);
         alter.AddColumnToFamily(tid, columnId, column.Family);
     }
 
@@ -482,22 +652,35 @@ void TUserTable::DoApplyCreate(
     } else {
         alter.SetCompactionPolicy(tid, *NLocalDb::CreateDefaultUserTablePolicy());
     }
+    if (partConfig.HasTieringPolicy()) {
+        alter.SetTieringPolicy(tid, NTable::TieringPolicyFromProto(partConfig.GetTieringPolicy()));
+    }
 
     {
+        using TPrefix = NTable::TScheme::TTableInfo::TByKeyFilterPrefix;
         // Unify EnableFilterByKey and ByKeyFilterPrefixes into a single prefix list
-        TVector<ui32> prefixes;
-        for (auto p : partConfig.GetByKeyFilterPrefixes()) {
-            if (p > 0) {
-                prefixes.push_back(p);
+        TMap<ui32, double> prefixMap;
+        for (const auto& p : partConfig.GetByKeyFilterPrefixes()) {
+            if (p.GetPrefixLength() > 0) {
+                double fpp = p.HasFalsePositiveProbability() ? p.GetFalsePositiveProbability() : NTable::DefaultBloomFilterFpp;
+                Y_ENSURE(fpp > 0.0 && fpp < 1.0, "Bloom filter FalsePositiveProbability " << fpp << " out of range (0, 1)");
+                prefixMap[p.GetPrefixLength()] = fpp;
             }
         }
         if (partConfig.HasEnableFilterByKey() && partConfig.GetEnableFilterByKey()) {
-            prefixes.push_back(KeyColumnIds.size());
+            prefixMap.emplace(KeyColumnIds.size(), NTable::DefaultBloomFilterFpp);
         }
-        SortUnique(prefixes);
-        if (!prefixes.empty()) {
+        if (!prefixMap.empty()) {
+            TVector<TPrefix> prefixes;
+            for (const auto& [len, fpp] : prefixMap) {
+                prefixes.push_back(TPrefix{len, fpp});
+            }
             alter.SetByKeyFilterPrefixes(tid, prefixes);
         }
+    }
+
+    if (SpecialTableType != NKikimrSchemeOp::ESpecialTableTypeNone) {
+        alter.SetSpecialTableType(tid, SpecialTableType);
     }
 
     // N.B. some settings only apply to the main table
@@ -564,11 +747,12 @@ void TUserTable::ApplyAlter(
         const TUserFamily& family = f.second;
 
         for (ui32 tid : tids) {
-            alter.AddFamily(tid, familyId, family.GetRoomId());
-            alter.SetFamilyCompression(tid, familyId, family.Codec);
+            alter.AddFamily(tid, familyId, family.GetRoomId(), family.IsNamedTier);
+            alter.SetFamilyCompression(tid, familyId, family.Codec, family.GetCodecLevel());
             alter.SetFamilyCacheMode(tid, familyId, family.CacheMode);
             alter.SetFamilyCache(tid, familyId, family.Cache);
             alter.SetFamilyBlobs(tid, familyId, family.GetOuterThreshold(), family.GetExternalThreshold());
+            alter.SetFamilyIndexPlacement(tid, familyId, family.KeyIndexInDescriptor, family.GroupIndexesInDescriptor);
         }
 
         if (appliedRooms.insert(family.GetRoomId()).second) {
@@ -583,27 +767,16 @@ void TUserTable::ApplyAlter(
         ui32 colId = col.first;
         const TUserColumn& column = col.second;
 
-        if (!oldTable.Columns.contains(colId)) {
+        auto it = oldTable.Columns.find(colId);
+        if (it == oldTable.Columns.end() || it->second.NotNull != column.NotNull || it->second.SetNotNullInProgress != column.SetNotNullInProgress) {
             for (ui32 tid : tids) {
                 auto columnType = NScheme::ProtoColumnTypeFromTypeInfoMod(column.Type, column.TypeMod);
-                alter.AddColumnWithTypeInfo(tid, column.Name, colId, columnType.TypeId, columnType.TypeInfo, column.NotNull, false);
+                alter.AddColumnWithTypeInfo(tid, column.Name, colId, columnType.TypeId, columnType.TypeInfo, column.NotNull, false, {}, column.SetNotNullInProgress);
             }
         }
 
         for (ui32 tid : tids) {
             alter.AddColumnToFamily(tid, colId, column.Family);
-        }
-    }
-
-    for (const auto& col : delta.GetDropColumns()) {
-        ui32 colId = col.GetId();
-        const TUserTable::TUserColumn * oldCol = oldTable.Columns.FindPtr(colId);
-        Y_ENSURE(oldCol);
-        Y_ENSURE(oldCol->Name == col.GetName());
-        Y_ENSURE(!Columns.contains(colId));
-
-        for (ui32 tid : tids) {
-            alter.DropColumn(tid, colId);
         }
     }
 
@@ -613,6 +786,7 @@ void TUserTable::ApplyAlter(
         }
     }
 
+    bool applyTieringPolicy = configDelta.HasTieringPolicy();
     if (configDelta.HasCompactionPolicy()) {
         TIntrusiveConstPtr<NLocalDb::TCompactionPolicy> oldPolicy =
                 txc.DB.GetScheme().Tables.find(LocalTid)->second.CompactionPolicy;
@@ -626,50 +800,67 @@ void TUserTable::ApplyAlter(
             newPolicy.Serialize(*config.MutableCompactionPolicy());
         } else {
             strError = TString("cannot change compaction policy: ") + strError;
+            applyTieringPolicy = false;
         }
     }
 
-    if (configDelta.HasEnableFilterByKey() || configDelta.ByKeyFilterPrefixesSize() > 0) {
-        // Rebuild unified prefix list from current config + delta
-        TVector<ui32> prefixes;
-        // Start with existing prefixes from current config
-        for (auto p : config.GetByKeyFilterPrefixes()) {
-            if (p > 0) {
-                prefixes.push_back(p);
-            }
+    if (applyTieringPolicy) {
+        const auto policy = NTable::TieringPolicyFromProto(configDelta.GetTieringPolicy());
+        for (ui32 tid : tids) {
+            alter.SetTieringPolicy(tid, policy);
         }
-        ui32 keyCount = KeyColumnIds.size();
+        config.MutableTieringPolicy()->CopyFrom(configDelta.GetTieringPolicy());
+    }
 
+    // A column used by the old tiering policy can be dropped after updating that policy.
+    for (const auto& col : delta.GetDropColumns()) {
+        ui32 colId = col.GetId();
+        const TUserTable::TUserColumn * oldCol = oldTable.Columns.FindPtr(colId);
+        Y_ENSURE(oldCol);
+        Y_ENSURE(oldCol->Name == col.GetName());
+        Y_ENSURE(!Columns.contains(colId));
+
+        for (ui32 tid : tids) {
+            alter.DropColumn(tid, colId);
+        }
+    }
+
+    // Rebuild the prefix bloom set from the full authoritative config the schemeshard sends. The
+    // last disjunct also fires when the table had prefixes but the delta clears them all (DROP of
+    // the last prefix bloom, or KEY_BLOOM_FILTER = DISABLED), which carries no explicit bloom field.
+    if (configDelta.HasEnableFilterByKey() || configDelta.ByKeyFilterPrefixesSize() > 0 || config.ByKeyFilterPrefixesSize() > 0) {
+        using TPrefix = NTable::TScheme::TTableInfo::TByKeyFilterPrefix;
+        const ui32 keyCount = KeyColumnIds.size();
+
+        // Full-key filter is governed by EnableFilterByKey; the delta may toggle it or leave it.
+        bool enableFullKey = config.GetEnableFilterByKey();
         if (configDelta.HasEnableFilterByKey()) {
-            config.SetEnableFilterByKey(configDelta.GetEnableFilterByKey());
-            if (configDelta.GetEnableFilterByKey()) {
-                prefixes.push_back(keyCount);
-            } else {
-                // Remove full-key entry
-                prefixes.erase(std::remove(prefixes.begin(), prefixes.end(), keyCount), prefixes.end());
-            }
+            enableFullKey = configDelta.GetEnableFilterByKey();
+            config.SetEnableFilterByKey(enableFullKey);
         }
 
-        if (configDelta.ByKeyFilterPrefixesSize() > 0) {
-            // Delta replaces the explicit prefix list
-            prefixes.clear();
-            for (auto p : configDelta.GetByKeyFilterPrefixes()) {
-                if (p > 0) {
-                    prefixes.push_back(p);
-                }
-            }
-            // Re-add full-key entry if EnableFilterByKey is enabled
-            if (config.GetEnableFilterByKey()) {
-                prefixes.push_back(keyCount);
+        TMap<ui32, double> prefixMap;
+        for (const auto& p : configDelta.GetByKeyFilterPrefixes()) {
+            if (p.GetPrefixLength() > 0) {
+                double fpp = p.HasFalsePositiveProbability() ? p.GetFalsePositiveProbability() : NTable::DefaultBloomFilterFpp;
+                Y_ENSURE(fpp > 0.0 && fpp < 1.0, "Bloom filter FalsePositiveProbability " << fpp << " out of range (0, 1)");
+                prefixMap[p.GetPrefixLength()] = fpp;
             }
         }
-
-        SortUnique(prefixes);
+        // Re-add full-key entry if EnableFilterByKey is enabled.
+        if (enableFullKey) {
+            prefixMap.emplace(keyCount, NTable::DefaultBloomFilterFpp);
+        }
 
         config.ClearByKeyFilterPrefixes();
-        for (auto p : prefixes) {
-            config.AddByKeyFilterPrefixes(p);
+        TVector<TPrefix> prefixes;
+        for (const auto& [len, fpp] : prefixMap) {
+            auto* entry = config.AddByKeyFilterPrefixes();
+            entry->SetPrefixLength(len);
+            entry->SetFalsePositiveProbability(fpp);
+            prefixes.push_back(TPrefix{len, fpp});
         }
+        // An empty list emits a clear sentinel, so the engine drops any previously-set filter.
         for (ui32 tid : tids) {
             alter.SetByKeyFilterPrefixes(tid, prefixes);
         }
@@ -707,6 +898,12 @@ void TUserTable::ApplyAlter(
 
     schema.SetTableSchemaVersion(delta.GetTableSchemaVersion());
 
+    // Local graphs have their own metadata; TableIndexes only describes logical
+    // child indexes maintained by this table (including CDC/change collection).
+    MergeLocalHnswIndex(schema, delta);
+    // An omitted index preserves its metadata; an explicitly empty HNSW
+    // description disables the graph, including after a restart.
+    ParseLocalHnswSettings(*this, schema);
     SetSchema(schema);
 }
 
@@ -756,11 +953,12 @@ void TUserTable::Fix_KIKIMR_17222(NTable::TDatabase& db, ui32 tid) const
 
         const TUserFamily& family = fam.second;
 
-        db.Alter().AddFamily(tid, familyId, family.GetRoomId());
-        db.Alter().SetFamilyCompression(tid, familyId, family.Codec);
+        db.Alter().AddFamily(tid, familyId, family.GetRoomId(), family.IsNamedTier);
+        db.Alter().SetFamilyCompression(tid, familyId, family.Codec, family.GetCodecLevel());
         db.Alter().SetFamilyCacheMode(tid, familyId, family.CacheMode);
         db.Alter().SetFamilyCache(tid, familyId, family.Cache);
         db.Alter().SetFamilyBlobs(tid, familyId, family.GetOuterThreshold(), family.GetExternalThreshold());
+        db.Alter().SetFamilyIndexPlacement(tid, familyId, family.KeyIndexInDescriptor, family.GroupIndexesInDescriptor);
     }
 }
 

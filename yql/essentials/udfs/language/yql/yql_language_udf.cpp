@@ -1,13 +1,17 @@
+#include "sql2yql.h"
+
 #include <yql/essentials/public/udf/udf_helpers.h>
 
-#include <yql/essentials/sql/v1/context.h>
-#include <yql/essentials/sql/v1/sql_translation.h>
+#include <yql/essentials/sql/v1/translation/context.h>
+#include <yql/essentials/sql/v1/translation/sql_translation.h>
 #include <yql/essentials/sql/v1/reflect/sql_reflect.h>
 #include <yql/essentials/sql/v1/lexer/antlr4/lexer.h>
 #include <yql/essentials/sql/v1/lexer/antlr4_ansi/lexer.h>
 #include <yql/essentials/sql/v1/proto_parser/proto_parser.h>
 #include <yql/essentials/sql/v1/proto_parser/antlr4/proto_parser.h>
 #include <yql/essentials/sql/v1/proto_parser/antlr4_ansi/proto_parser.h>
+#include <yql/essentials/parser/pg_catalog/catalog.h>
+#include <yql/essentials/parser/pg_wrapper/interface/parser.h>
 #include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
 #include <yql/essentials/sql/v1/format/sql_format.h>
 #include <yql/essentials/sql/settings/translation_settings.h>
@@ -56,14 +60,17 @@ public:
             VisitPragmaStmt(dynamic_cast<const TRule_pragma_stmt&>(msg));
         } else if (descr == TRule_into_simple_table_ref::GetDescriptor()) {
             VisitInsertTableRef(dynamic_cast<const TRule_into_simple_table_ref&>(msg));
-        } else if (descr == TRule_table_ref::GetDescriptor()) {
-            VisitReadTableRef(dynamic_cast<const TRule_table_ref&>(msg));
+        } else if (descr == TRule_hinted_single_source::GetDescriptor()) {
+            VisitHintedSingleSource(dynamic_cast<const TRule_hinted_single_source&>(msg));
         }
 
         TStringBuf fullName = descr->full_name();
         fullName.SkipPrefix("NSQLv1Generated.");
         for (int i = 0; i < descr->field_count(); ++i) {
             const NProtoBuf::FieldDescriptor* fd = descr->field(i);
+            if (fd->name() == "StartTokenIndex" || fd->name() == "EndTokenIndex") {
+                continue;
+            }
             NProtoBuf::TConstField field(msg, fd);
             if (!field.HasValue()) {
                 continue;
@@ -126,11 +133,6 @@ private:
                 Freqs_[std::make_pair(parent, alt.GetToken1().GetValue())] += 1;
                 break;
             }
-            case TRule_table_hint::kAltTableHint5: {
-                const auto& alt = msg.GetAlt_table_hint5();
-                Freqs_[std::make_pair(parent, alt.GetToken1().GetValue())] += 1;
-                break;
-            }
             case TRule_table_hint::ALT_NOT_SET:
                 return;
         }
@@ -156,9 +158,9 @@ private:
         }
     }
 
-    void VisitReadTableRef(const TRule_table_ref& msg) {
-        if (msg.HasBlock4()) {
-            const auto& hints = msg.GetBlock4().GetRule_table_hints1();
+    void VisitHintedSingleSource(const TRule_hinted_single_source& msg) {
+        if (msg.HasBlock2()) {
+            const auto& hints = msg.GetBlock2().GetRule_table_hints1();
             VisitHints(hints, "READ_HINT");
         }
     }
@@ -214,7 +216,7 @@ private:
         const auto& suffix = msg.GetRule_unary_subexpr_suffix2();
         const bool suffixIsEmpty = suffix.GetBlock1().empty() && !suffix.HasBlock2();
         if (suffixIsEmpty) {
-            if (auto simpleType = LookupSimpleType(func, true, false); simpleType) {
+            if (auto simpleType = LookupSimpleType(func, /*flexibleTypes=*/true, /*isPgType=*/false); simpleType) {
                 Freqs_[std::make_pair("TYPE", func)] += 1;
             }
         }
@@ -290,6 +292,9 @@ private:
     void VisitAllFields(const NProtoBuf::Message& msg, const NProtoBuf::Descriptor* descr) {
         for (int i = 0; i < descr->field_count(); ++i) {
             const NProtoBuf::FieldDescriptor* fd = descr->field(i);
+            if (fd->cpp_type() != NProtoBuf::FieldDescriptor::CPPTYPE_MESSAGE) {
+                continue;
+            }
             NProtoBuf::TConstField field(msg, fd);
             if (field.IsMessage()) {
                 for (size_t j = 0; j < field.Size(); ++j) {
@@ -310,6 +315,7 @@ bool GetParseTree(
     NYql::TIssues& issues,
     NSQLTranslationV1::TLexers& lexers,
     NSQLTranslationV1::TParsers& parsers,
+    NSQLTranslation::TParsedTokenList& tokens,
     google::protobuf::Message*& message,
     bool isAmbiguityError = false)
 {
@@ -320,11 +326,7 @@ bool GetParseTree(
     lexers.Antlr4 = NSQLTranslationV1::MakeAntlr4LexerFactory();
     lexers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiLexerFactory();
     auto lexer = NSQLTranslationV1::MakeLexer(lexers, settings.AnsiLexer);
-    auto onNextToken = [&](NSQLTranslation::TParsedToken&& token) {
-        Y_UNUSED(token);
-    };
-
-    if (!lexer->Tokenize(query, "", onNextToken, issues, NSQLTranslation::SQL_MAX_PARSER_ERRORS)) {
+    if (!NSQLTranslation::Tokenize(*lexer, query, "", tokens, issues, NSQLTranslation::SQL_MAX_PARSER_ERRORS)) {
         return false;
     }
 
@@ -381,12 +383,13 @@ SIMPLE_UDF(TRuleFreq, TOptional<TRuleFreqResult>(TAutoMap<char*>)) {
         NSQLTranslationV1::TLexers lexers;
         NSQLTranslationV1::TParsers parsers;
 
+        NSQLTranslation::TParsedTokenList tokens;
         google::protobuf::Message* tree;
-        if (!GetParseTree(query, settings, issues, lexers, parsers, tree)) {
+        if (!GetParseTree(query, settings, issues, lexers, parsers, tokens, tree)) {
             return {};
         }
 
-        TContext ctx(lexers, parsers, settings, {}, issues, query);
+        TContext ctx(lexers, parsers, settings, {}, tokens, issues, query);
         TRuleFreqVisitor visitor(ctx);
         visitor.Visit(*tree);
 
@@ -418,8 +421,9 @@ try {
     NSQLTranslationV1::TLexers lexers;
     NSQLTranslationV1::TParsers parsers;
 
+    NSQLTranslation::TParsedTokenList tokens;
     google::protobuf::Message* tree;
-    if (!GetParseTree(query, settings, issues, lexers, parsers, tree, /*isAmbiguityError=*/true)) {
+    if (!GetParseTree(query, settings, issues, lexers, parsers, tokens, tree, /*isAmbiguityError=*/true)) {
         return valueBuilder->NewString(issues.ToString());
     }
 
@@ -428,9 +432,75 @@ try {
     return valueBuilder->NewString(TString(e.what()));
 }
 
+using TSql2YqlResult = TTuple<
+    /*IsOk=*/bool,
+    /*Issues=*/TListType<char*>>;
+
+namespace {
+
+TUnboxedValue RunSql2Yql(const IValueBuilder* valueBuilder, const TUnboxedValuePod* args) try {
+    NYqlLangModule::TSql2YqlInput input = {
+        .Query = TString(args[0].AsStringRef()),
+        .LangVersion = TString(args[1].AsStringRef()),
+        .GatewaysCfg = TString(args[2].AsStringRef()),
+        .GatewaysCfgPatch = args[3] ? TString(args[3].AsStringRef()) : TString(),
+    };
+
+    NYqlLangModule::TSql2YqlOutput output = NYqlLangModule::Sql2Yql(input);
+
+    auto listBuilder = valueBuilder->NewListBuilder();
+    for (const auto& issue : output.Issues) {
+        listBuilder->Add(valueBuilder->NewString(issue));
+    }
+
+    TUnboxedValue* items;
+    auto tuple = valueBuilder->NewArray(2, items);
+    items[0] = TUnboxedValuePod(output.IsOk);
+    items[1] = listBuilder->Build();
+    return tuple;
+} catch (...) {
+    auto listBuilder = valueBuilder->NewListBuilder();
+    listBuilder->Add(valueBuilder->NewString(CurrentExceptionMessage()));
+
+    TUnboxedValue* items;
+    auto tuple = valueBuilder->NewArray(2, items);
+    items[0] = TUnboxedValuePod(false);
+    items[1] = listBuilder->Build();
+    return tuple;
+}
+
+void EnsurePostgisCatalog(const TStringRef& path) {
+    static const TString CatalogPath = [path] {
+        NPg::TExtensionDesc postgis;
+        postgis.Name = "postgis";
+        postgis.InstallName = "$libdir/postgis-3";
+        postgis.SqlPaths.emplace_back(path);
+
+        NPg::SetSqlLanguageParser(NSQLTranslationPG::CreateSqlLanguageParser());
+        NPg::RegisterExtensions({postgis}, /*typesOnly=*/true, *NSQLTranslationPG::CreateExtensionSqlParser(), /*loader=*/nullptr);
+        NPg::GetSqlLanguageParser()->Freeze();
+        return TString(path);
+    }();
+    Y_ENSURE(TStringBuf(path) == CatalogPath, "Cannot change the PostGIS catalog in a running job");
+}
+
+} // namespace
+
+SIMPLE_UDF_WITH_OPTIONAL_ARGS(TSql2Yql, TSql2YqlResult(TAutoMap<char*>,
+                                                       TAutoMap<char*>,
+                                                       TAutoMap<char*>,
+                                                       TOptional<char*>,
+                                                       TOptional<char*>), 2) {
+    if (args[4]) {
+        EnsurePostgisCatalog(args[4].AsStringRef());
+    }
+    return RunSql2Yql(valueBuilder, args);
+}
+
 SIMPLE_MODULE(TYqlLangModule,
               TObfuscate,
               TRuleFreq,
-              TTestSyntax);
+              TTestSyntax,
+              TSql2Yql);
 
 REGISTER_MODULES(TYqlLangModule);

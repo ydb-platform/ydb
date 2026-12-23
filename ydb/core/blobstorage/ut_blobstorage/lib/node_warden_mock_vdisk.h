@@ -24,7 +24,10 @@ public:
 
     void Bootstrap() {
         if (const auto& vdisk = VDisk.lock()) {
-            STLOG(PRI_INFO, BS_NODE, NWM06, "VDisk starting", (VDiskId, vdisk->VDiskId), (VSlotId, vdisk->VSlotId));
+            YDB_LOG_INFO_COMP(BS_NODE, "VDisk starting",
+                {"marker", "NWM06"},
+                {"VDiskId", vdisk->VDiskId},
+                {"VSlotId", vdisk->VSlotId});
             if (vdisk->AllocatedSize) {
                 StartReadLog();
             } else {
@@ -67,19 +70,22 @@ public:
     }
 
     void StartInitial() {
-        Schedule(TDuration::Seconds(15), new TEvents::TEvWakeup);
+        Schedule(TDuration::Seconds(15), NActors::NewEvent<TEvents::TEvWakeup>());
         State = EState::INITIAL;
     }
 
     void StartReadLog() {
-        Schedule(TDuration::MilliSeconds(100 + RandomNumber<ui64>(4900)), new TEvents::TEvWakeup);
+        Schedule(TDuration::MilliSeconds(100 + RandomNumber<ui64>(4900)), NActors::NewEvent<TEvents::TEvWakeup>());
         State = EState::READ_LOG;
     }
 
     void StartReplication() {
         State = EState::REPLICATION;
         if (const auto& vdisk = VDisk.lock()) {
-            STLOG(PRI_INFO, BS_NODE, NWM09, "VDisk REPLICATING", (VDiskId, vdisk->VDiskId), (VSlotId, vdisk->VSlotId));
+            YDB_LOG_INFO_COMP(BS_NODE, "VDisk REPLICATING",
+                {"marker", "NWM09"},
+                {"VDiskId", vdisk->VDiskId},
+                {"VSlotId", vdisk->VSlotId});
             vdisk->Status = NKikimrBlobStorage::EVDiskStatus::REPLICATING;
             InvokeOtherActor(*NodeWardenMockActor, &TNodeWardenMockActor::SendUpdateVDiskStatus, vdisk.get());
         }
@@ -92,7 +98,7 @@ public:
                 vdisk->AllocatedSize += quantum;
                 UNIT_ASSERT(vdisk->PDisk->GetAllocatedSize() <= 85 * vdisk->PDisk->Size / 100);
                 InvokeOtherActor(*NodeWardenMockActor, &TNodeWardenMockActor::SendUpdateVDiskStatus, vdisk.get());
-                Schedule(TDuration::MilliSeconds(100 + RandomNumber<ui64>(100)), new TEvents::TEvWakeup);
+                Schedule(TDuration::MilliSeconds(100 + RandomNumber<ui64>(100)), NActors::NewEvent<TEvents::TEvWakeup>());
             } else {
                 BecomeReady();
             }
@@ -101,7 +107,10 @@ public:
 
     void BecomeReady() {
         if (const auto& vdisk = VDisk.lock()) {
-            STLOG(PRI_INFO, BS_NODE, NWM08, "VDisk READY", (VDiskId, vdisk->VDiskId), (VSlotId, vdisk->VSlotId));
+            YDB_LOG_INFO_COMP(BS_NODE, "VDisk READY",
+                {"marker", "NWM08"},
+                {"VDiskId", vdisk->VDiskId},
+                {"VSlotId", vdisk->VSlotId});
             vdisk->Status = NKikimrBlobStorage::EVDiskStatus::READY;
             InvokeOtherActor(*NodeWardenMockActor, &TNodeWardenMockActor::SendUpdateVDiskStatus, vdisk.get());
             State = EState::READY;
@@ -129,7 +138,10 @@ public:
 
     void PassAway() override {
         if (const auto& vdisk = VDisk.lock()) {
-            STLOG(PRI_INFO, BS_NODE, NWM07, "VDisk stopping", (VDiskId, vdisk->VDiskId), (VSlotId, vdisk->VSlotId));
+            YDB_LOG_INFO_COMP(BS_NODE, "VDisk stopping",
+                {"marker", "NWM07"},
+                {"VDiskId", vdisk->VDiskId},
+                {"VSlotId", vdisk->VSlotId});
             UNIT_ASSERT_EQUAL(vdisk->Actor, this);
             vdisk->Actor = nullptr;
         }

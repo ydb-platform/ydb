@@ -4,9 +4,8 @@
 #include "gc.h"
 
 #include <ydb/core/base/tablet_pipecache.h>
-
-#include <ydb/core/tx/columnshard/common/tablet_id.h>
 #include <ydb/core/tx/columnshard/blobs_action/events/delete_blobs.h>
+#include <ydb/core/tx/columnshard/common/tablet_id.h>
 
 namespace NKikimr::NOlap::NBlobOperations {
 
@@ -19,36 +18,39 @@ private:
     const TTabletId SelfTabletId;
     std::shared_ptr<IBlobsGCAction> GCAction;
     virtual void DoOnSharedRemovingFinished() = 0;
+
     void OnSharedRemovingFinished() {
         SharedRemovingFinished = true;
         DoOnSharedRemovingFinished();
     }
+
     void Handle(NEvents::TEvDeleteSharedBlobsFinished::TPtr& ev) {
         const TTabletId sourceTabletId = (TTabletId)ev->Get()->Record.GetTabletId();
         auto* blobIds = BlobIdsByTablets.Find(sourceTabletId);
-        AFL_VERIFY(blobIds);
+        YDB_LOG_VERIFY(blobIds);
         switch (ev->Get()->Record.GetStatus()) {
             case NKikimrColumnShardBlobOperationsProto::TEvDeleteSharedBlobsFinished::Success:
-                AFL_VERIFY(BlobIdsByTablets.Remove(sourceTabletId));
+                YDB_LOG_VERIFY(BlobIdsByTablets.Remove(sourceTabletId));
                 break;
             case NKikimrColumnShardBlobOperationsProto::TEvDeleteSharedBlobsFinished::DestinationCurrenlyLocked:
                 for (auto&& i : *blobIds) {
                     GCAction->AddSharedBlobToNextIteration(i, sourceTabletId);
                 }
-                AFL_VERIFY(BlobIdsByTablets.Remove(sourceTabletId));
+                YDB_LOG_VERIFY(BlobIdsByTablets.Remove(sourceTabletId));
                 break;
             case NKikimrColumnShardBlobOperationsProto::TEvDeleteSharedBlobsFinished::NeedRetry:
                 SendToTablet(*blobIds, sourceTabletId);
                 break;
         }
         if (BlobIdsByTablets.IsEmpty()) {
-            AFL_VERIFY(!SharedRemovingFinished);
+            YDB_LOG_VERIFY(!SharedRemovingFinished);
             OnSharedRemovingFinished();
         }
     }
+
     void Handle(NActors::TEvents::TEvUndelivered::TPtr& ev) {
         auto* blobIds = BlobIdsByTablets.Find((TTabletId)ev->Cookie);
-        AFL_VERIFY(blobIds);
+        YDB_LOG_VERIFY(blobIds);
         SendToTablet(*blobIds, (TTabletId)ev->Cookie);
     }
 
@@ -57,16 +59,19 @@ private:
         NActors::TActivationContext::AsActorContext().Send(MakePipePerNodeCacheID(false),
             new TEvPipeCache::TEvForward(ev.release(), (ui64)tabletId, true), IEventHandle::FlagTrackDelivery, (ui64)tabletId);
     }
+
 protected:
     bool SharedRemovingFinished = false;
+
 public:
-    TSharedBlobsCollectionActor(const TString& operatorId, const TTabletId selfTabletId, const TBlobsByTablet& blobIds, const std::shared_ptr<IBlobsGCAction>& gcAction)
+    TSharedBlobsCollectionActor(
+        const TString& operatorId, const TTabletId selfTabletId, const TBlobsByTablet& blobIds, const std::shared_ptr<IBlobsGCAction>& gcAction)
         : OperatorId(operatorId)
         , BlobIdsByTablets(blobIds)
         , SelfTabletId(selfTabletId)
         , GCAction(gcAction)
     {
-        AFL_VERIFY(GCAction);
+        YDB_LOG_VERIFY(GCAction);
     }
 
     STFUNC(StateWork) {
@@ -74,7 +79,9 @@ public:
             hFunc(NEvents::TEvDeleteSharedBlobsFinished, Handle);
             hFunc(NActors::TEvents::TEvUndelivered, Handle);
             default:
-                AFL_VERIFY(false)("problem", "unexpected event")("event_type", ev->GetTypeName());
+                YDB_LOG_VERIFY(false,
+                    {"problem", "unexpected event"},
+                    {"eventType", ev->GetTypeName()});
         }
     }
 
@@ -87,7 +94,6 @@ public:
             }
         }
     }
-
 };
 
-}
+}   // namespace NKikimr::NOlap::NBlobOperations

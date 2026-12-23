@@ -28,13 +28,13 @@ const TIssueCode UNEXPECTED_ERROR = 1;
 
 inline TString SeverityToString(ESeverity severity)
 {
-    auto ret = NYql::TSeverityIds::ESeverityId_Name(severity);
+    const TString ret(NYql::TSeverityIds::ESeverityId_Name(severity));
     return ret.empty() ? "Unknown" : to_title(ret.substr(2)); // remove prefix "S_"
 }
 
 template <typename T>
 inline TString IssueCodeToString(TIssueCode id) {
-    auto ret = T::EIssueCode_Name(static_cast<typename T::EIssueCode>(id));
+    TString ret(T::EIssueCode_Name(static_cast<typename T::EIssueCode>(id)));
     if (!ret.empty()) {
         SubstGlobal(ret, '_', ' ');
         return to_title(ret);
@@ -55,11 +55,8 @@ class TIssueId {
         return ret;
     }
 
-    bool CheckSeverityNameFormat(const TString& name) const {
-        if (name.size() > 2 && name.substr(0, 2) == "S_") {
-            return true;
-        }
-        return false;
+    bool CheckSeverityNameFormat(TStringBuf name) const {
+        return name.size() > 2 && name.StartsWith("S_");
     }
 
 public:

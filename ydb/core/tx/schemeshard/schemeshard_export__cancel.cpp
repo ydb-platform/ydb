@@ -8,13 +8,38 @@
 #include <ydb/public/api/protos/ydb_issue_message.pb.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/ptr.h>
 #include <util/generic/xrange.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::EXPORT
 
 namespace NKikimr {
 namespace NSchemeShard {
 
 using namespace NTabletFlatExecutor;
+
+void TSchemeShard::TXxport::TTxBase::CancelExportItemPublication(
+    NIceDb::TNiceDb& db,
+    TExportInfo& exportInfo,
+    ui32 itemIdx)
+{
+    auto& item = exportInfo.Items[itemIdx];
+    const auto* table = FindExportBackupPublication(Self, exportInfo, itemIdx);
+    auto uploader = std::exchange(item.SchemeUploader, {});
+    if (uploader) {
+        Send(uploader, new TEvents::TEvPoisonPill());
+        Self->RunningExportSchemeUploaders.erase(uploader);
+    }
+    if (uploader || (table && table->BackupHistory.contains(item.WaitTxId))) {
+        // A stopped uploader cannot acknowledge cancellation. A retained
+        // tx id belongs to a completed backup awaiting its marker upload.
+        Self->TxIdToExport.erase(item.WaitTxId);
+        item.WaitTxId = InvalidTxId;
+        item.State = TExportInfo::EState::Cancelled;
+        Self->PersistExportItemState(db, exportInfo, itemIdx);
+    }
+}
 
 struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
     TEvExport::TEvCancelExportRequest::TPtr Request;
@@ -54,16 +79,34 @@ struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
 
         cancel.SetStatus(Ydb::StatusIds::SUCCESS);
 
-        if (exportInfo->IsFinished() || exportInfo->IsDropping()) {
+        const bool allItemsDone = AllOf(exportInfo->Items, &TExportInfo::TItem::IsDone);
+        const bool publishingCompletion = exportInfo->IsWorking() && allItemsDone;
+        const bool committingS3Export = exportInfo->Kind == TExportInfo::EKind::S3
+            && (exportInfo->IsAutoDropping() || publishingCompletion);
+        // An existing cancellation may have been initiated by another caller or
+        // an internal failure. Preserve its attribution and original issue.
+        if (exportInfo->IsFinished() || exportInfo->IsCancelling() || exportInfo->IsDropping() || committingS3Export) {
             Send(Request->Sender, std::move(response), 0, Request->Cookie);
             return true;
         }
 
-        LOG_D("TExport::TTxCancel, cancelling manually"
-            << ", info: " << exportInfo->ToString()
+        YDB_LOG_DEBUG("TExport::TTxCancel, cancelling manually",
+            {"info", exportInfo->ToString()},
         );
 
         exportInfo->Issue = "Cancelled manually";
+        if (request.HasUserSID()) {
+            exportInfo->CancelRequestedBy = request.GetUserSID();
+        }
+
+        NIceDb::TNiceDb db(txc.DB);
+        if (auto uploader = std::exchange(exportInfo->ExportMetadataUploader, {})) {
+            Send(uploader, new TEvents::TEvPoisonPill());
+            Self->RunningExportSchemeUploaders.erase(uploader);
+        }
+        for (ui32 itemIdx : xrange(exportInfo->Items.size())) {
+            CancelExportItemPublication(db, *exportInfo, itemIdx);
+        }
 
         if (exportInfo->State < TExportInfo::EState::Transferring) {
             exportInfo->State = TExportInfo::EState::Cancelled;
@@ -89,7 +132,6 @@ struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
             exportInfo->EndTime = TAppData::TimeProvider->Now();
         }
 
-        NIceDb::TNiceDb db(txc.DB);
         Self->PersistExportState(db, *exportInfo);
         Self->EraseEncryptionKey(db, *exportInfo);
 
@@ -207,3 +249,5 @@ ITransaction* TSchemeShard::CreateTxCancelExportAck(TEvSchemeShard::TEvCancelTxR
 
 } // NSchemeShard
 } // NKikimr
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

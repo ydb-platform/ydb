@@ -9,6 +9,8 @@
 #include <library/cpp/monlib/service/pages/templates.h>
 #include <ydb/library/actors/util/rope.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_LOAD_TEST
+
 namespace NKikimr {
 
     namespace {
@@ -99,8 +101,8 @@ namespace NKikimr {
             }
 
             void Bootstrap(const TActorContext& ctx) {
-                LOG_INFO(ctx, NKikimrServices::BS_LOAD_TEST, "Load actor starter, erasure# %s",
-                        GType.ToString().data());
+                YDB_LOG_INFO_CTX(ctx, "Load actor starter",
+                    {"erasure", GType});
                 Become(&TVDiskLoadActor::StateFunc);
                 StartTime = TAppData::TimeProvider->Now();
                 ctx.Schedule(TDuration::Seconds(DurationSeconds), new TEvents::TEvPoisonPill);
@@ -192,7 +194,7 @@ namespace NKikimr {
                 GType.SplitData((TErasureType::ECrcMode)logoBlobId.CrcMode(), whole, parts);
                 auto ev = std::make_unique<TEvBlobStorage::TEvVPut>(logoBlobId,
                     parts.Parts[logoBlobId.PartId() - 1].OwnedString, VDiskId, true, &cookie, TInstant::Max(),
-                    PutHandleClass, false);
+                    PutHandleClass, false, TWriteSource::GroupWriteLoadActor);
                 ctx.Send(QueueActorId, ev.release());
                 ++TEvVPutsSent;
             }
@@ -228,7 +230,7 @@ namespace NKikimr {
                         const ui32 collectStep = CollectStep++;
                         auto ev = std::make_unique<TEvBlobStorage::TEvVCollectGarbage>(TabletId, Generation, CollectCounter++,
                                 Channel, true, Generation, collectStep, false, nullptr, nullptr, VDiskId,
-                                TInstant::Max());
+                                TInstant::Max(), TWriteSource::GroupWriteLoadActor);
                         ctx.Send(QueueActorId, ev.release());
                         NextCollectRequestTimestamp = now + CollectIntervalGenerator.Generate();
 

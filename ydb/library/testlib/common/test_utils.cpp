@@ -2,6 +2,7 @@
 
 #include <ydb/core/base/backtrace.h>
 #include <ydb/core/base/tablet_resolver.h>
+
 #include <ydb/library/actors/testlib/test_runtime.h>
 
 #include <library/cpp/testing/common/env.h>
@@ -9,6 +10,8 @@
 
 #include <csignal>
 #include <cstring>
+#include <sstream>
+#include <thread>
 
 namespace NTestUtils {
 
@@ -19,6 +22,14 @@ std::terminate_handler DefaultTerminateHandler;
 void TerminateHandler() {
     NColorizer::TColors colors = NColorizer::AutoColors(Cerr);
 
+    Cerr << colors.Red() << "std::terminate called in thread " << (std::stringstream() << std::this_thread::get_id()).str() << colors.Default()
+         << Endl;
+    if (std::current_exception()) {
+        Cerr << colors.Red() << "Uncaught exception: " << CurrentExceptionMessage() << colors.Default() << Endl;
+    } else {
+        Cerr << colors.Red() << "Terminate for unknown reason (no current exception)" << colors.Default() << Endl;
+    }
+
     Cerr << colors.Red() << "======= terminate() call stack ========" << colors.Default() << Endl;
     FormatBackTrace(&Cerr);
     if (const auto& backtrace = TBackTrace::FromCurrentException(); backtrace.size() > 0) {
@@ -26,12 +37,6 @@ void TerminateHandler() {
         backtrace.PrintTo(Cerr);
     }
     Cerr << colors.Red() << "=======================================" << colors.Default() << Endl;
-
-    if (std::current_exception()) {
-        Cerr << colors.Red() << "Uncaught exception: " << CurrentExceptionMessage() << colors.Default() << Endl;
-    } else {
-        Cerr << colors.Red() << "Terminate for unknown reason (no current exception)" << colors.Default() << Endl;
-    }
 
     if (DefaultTerminateHandler) {
         DefaultTerminateHandler();
@@ -82,9 +87,11 @@ TMaybe<NActors::NLog::EPriority> ParseLogLevel(const TString& level) {
     return Nothing();
 }
 
-} // anonymous namespace
+}   // anonymous namespace
 
-void WaitFor(TDuration timeout, const TString& description, std::function<bool(TString&)> predicate) {
+void WaitFor(
+    TDuration timeout, const TString& description, std::function<bool(TString&)> predicate, TDuration initialDelay, bool throwException) {
+    auto delay = initialDelay;
     const TInstant start = TInstant::Now();
     TString errorString;
     while (TInstant::Now() - start <= timeout) {
@@ -92,24 +99,32 @@ void WaitFor(TDuration timeout, const TString& description, std::function<bool(T
             return;
         }
 
-        Cerr << "Wait " << description << " " << TInstant::Now() - start << ": " << errorString << "\n";
-        Sleep(TDuration::Seconds(1));
+        Cerr << TString(TStringBuilder() << "Wait " << description << " " << TInstant::Now() - start << ": " << errorString << "\n") << Flush;
+        Sleep(delay);
+        delay = std::min(2 * delay, TDuration::Seconds(1));
     }
 
-    UNIT_FAIL("Waiting " << description << " timeout. Spent time " << TInstant::Now() - start << " exceeds limit " << timeout << ", last error: " << errorString);
+    const auto error = TStringBuilder() << "Waiting " << description << " timeout. Spent time " << TInstant::Now() - start << " exceeds limit "
+                                        << timeout << ", last error: " << errorString << ". Fail at " << TInstant::Now();
+
+    if (throwException) {
+        ythrow yexception() << error;
+    } else {
+        UNIT_FAIL(error);
+    }
 }
 
-void WaitFor(TDuration timeout, const TString& description, std::function<bool()> predicate) {
+void WaitFor(TDuration timeout, const TString& description, std::function<bool()> predicate, TDuration initialDelay, bool throwException) {
     WaitFor(timeout, description, [predicate](TString&) {
         return predicate();
-    });
+    }, initialDelay, throwException);
 }
 
 void SetupSignalHandlers() {
     NKikimr::EnableYDBBacktraceFormat();
 
     DefaultTerminateHandler = std::set_terminate(&TerminateHandler);
-    for (auto sig : {SIGFPE, SIGILL, SIGSEGV}) {
+    for (auto sig : { SIGFPE, SIGILL, SIGSEGV }) {
         signal(sig, &BackTraceSignalHandler);
     }
 }
@@ -159,13 +174,11 @@ void SetupLogLevel(NActors::TTestActorRuntimeBase& runtime, const std::optional<
 }
 
 void RestartTablet(const NActors::TActorSystem& runtime, ui64 tabletId) {
-    runtime.Send(NKikimr::MakeTabletResolverID(), new NKikimr::TEvTabletResolver::TEvForward(
-        tabletId,
-        new NActors::IEventHandle(NActors::TActorId(), NActors::TActorId(), new NActors::TEvents::TEvPoisonPill()),
-        {},
-        NKikimr::TEvTabletResolver::TEvForward::EActor::Tablet
-    ));
+    runtime.Send(NKikimr::MakeTabletResolverID(),
+        new NKikimr::TEvTabletResolver::TEvForward(tabletId,
+            new NActors::IEventHandle(NActors::TActorId(), NActors::TActorId(), new NActors::TEvents::TEvPoisonPill()), {},
+            NKikimr::TEvTabletResolver::TEvForward::EActor::Tablet));
     runtime.Send(NKikimr::MakeTabletResolverID(), new NKikimr::TEvTabletResolver::TEvTabletProblem(tabletId, NActors::TActorId()));
 }
 
-}  // namespace NTestUtils
+}   // namespace NTestUtils

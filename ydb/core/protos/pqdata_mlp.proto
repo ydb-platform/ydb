@@ -31,8 +31,13 @@ message TMLPMetrics {
 enum EReadWithKeepOrder {
     READ_WITH_KEEP_ORDER_UNSPECIFIED = 0;
     READ_WITH_KEEP_ORDER_BLOCK_ALL = 1; /* reading from a partition returns an empty list of messages */
+    READ_WITH_KEEP_ORDER_BLACKLIST = 2; /* reading returns only messages whose message group id is not included in the locked list */
     READ_WITH_KEEP_ORDER_ALLOW_ALL = 3; /* no reading restrictions */
 }
+
+message TFullBlacklist {
+    repeated fixed32 ParentLockedMessageGroupsIdHash = 1 [packed = true];
+};
 
 message TExternalLockedMessageGroupsId {
     optional uint32 ParentPartitionId = 1;
@@ -41,6 +46,15 @@ message TExternalLockedMessageGroupsId {
     optional uint64 Step = 4; /* increases when the new full state is sent */
 
     optional EReadWithKeepOrder Mode = 5;
+    oneof BlacklistUpdate {
+       TFullBlacklist FullBlacklist = 6; /* full list of locked message group id */
+    }
+}
+
+message TMLPReceiveAttempt {
+    optional string ReceiveAttemptId = 1;
+    repeated uint64 Offsets = 2 [packed = true];
+    optional uint64 ExpirySeconds = 3;
 }
 
 message TMLPStorageSnapshot {
@@ -70,6 +84,8 @@ message TMLPStorageSnapshot {
     optional bytes DLQMessages = 8;
 
     repeated TExternalLockedMessageGroupsId ExternalLockedMessageGroupsId = 9;
+
+    repeated TMLPReceiveAttempt ReceiveAttempts = 10;
 }
 
 message TMLPStorageWAL {
@@ -95,6 +111,9 @@ message TMLPStorageWAL {
     optional uint64 FirstDLQSeqNo = 15;
 
     repeated TExternalLockedMessageGroupsId ExternalLockedMessageGroupsId = 16;
+
+    repeated TMLPReceiveAttempt ReceiveAttemptUpserts = 17;
+    repeated string ReceiveAttemptDeletes = 18;
 }
 
 message TMessageDeduplicationIdWAL {

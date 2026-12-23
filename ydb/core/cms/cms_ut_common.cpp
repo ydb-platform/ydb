@@ -13,6 +13,7 @@
 #include <ydb/core/testlib/tablet_helpers.h>
 
 #include <google/protobuf/text_format.h>
+#include <google/protobuf/util/message_differencer.h>
 #include <library/cpp/malloc/api/malloc.h>
 #include <library/cpp/svnversion/svnversion.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -183,6 +184,11 @@ void TFakeNodeWhiteboardService::Handle(TEvWhiteboard::TEvPDiskStateRequest::TPt
         NKikimrWhiteboard::TPDiskStateInfo &pDiskStateInfo = *record.AddPDiskStateInfo();
         pDiskStateInfo.CopyFrom(pr.second);
     }
+    if (ev->Get()->Record.GetIncludeDDiskState()) {
+        for (const auto& info : node.DDiskStateInfo) {
+            record.AddDDiskStateInfo()->CopyFrom(info);
+        }
+    }
     {
         auto unguard = Unguard(guard);
         response->Record.SetResponseTime(ctx.Now().MilliSeconds());
@@ -278,8 +284,9 @@ public:
 
 void GenerateExtendedInfo(TTestActorRuntime &runtime, NKikimrBlobStorage::TBaseConfig *config, const TTestEnvOpts &options, TInstant now, ui32 vdiskPerPdisk = 4)
 {
+    config->SetSupportsStaticGroupDonorReporting(true);
     constexpr ui32 MIRROR_3DC_VDISKS_COUNT = 9;
-    constexpr ui32 BLOCK_4_2_VDISKS_COUNT = 8;
+    const ui32 blockVDisksCount = TBlobStorageGroupType(options.BlockErasure).BlobSubgroupSize();
 
     ui32 pdisks = options.VDisks;
 
@@ -288,8 +295,8 @@ void GenerateExtendedInfo(TTestActorRuntime &runtime, NKikimrBlobStorage::TBaseC
     ui32 numGroups;
     if (options.UseMirror3dcErasure)
         numGroups = numNodes * vdisksPerNode / MIRROR_3DC_VDISKS_COUNT;
-    else if (numNodes >= BLOCK_4_2_VDISKS_COUNT)
-        numGroups = numNodes * vdisksPerNode / BLOCK_4_2_VDISKS_COUNT;
+    else if (numNodes >= blockVDisksCount)
+        numGroups = numNodes * vdisksPerNode / blockVDisksCount;
     else
         numGroups = numNodes * vdisksPerNode;
 
@@ -316,8 +323,8 @@ void GenerateExtendedInfo(TTestActorRuntime &runtime, NKikimrBlobStorage::TBaseC
         group.SetGroupGeneration(1);
         if (options.UseMirror3dcErasure)
             group.SetErasureSpecies("mirror-3-dc");
-        else if (numNodes >= BLOCK_4_2_VDISKS_COUNT)
-            group.SetErasureSpecies("block-4-2");
+        else if (numNodes >= blockVDisksCount)
+            group.SetErasureSpecies(TErasureType::ErasureSpeciesName(options.BlockErasure));
         else
             group.SetErasureSpecies("none");
     }
@@ -345,8 +352,8 @@ void GenerateExtendedInfo(TTestActorRuntime &runtime, NKikimrBlobStorage::TBaseC
         if (options.UseMirror3dcErasure) {
             ui32 groupNodesSize = MIRROR_3DC_VDISKS_COUNT / maxOneGroupVdisksPerNode;
             groupShift = (nodeIndex / groupNodesSize) * groupsPerNode;
-        } else if (numNodes >= BLOCK_4_2_VDISKS_COUNT) {
-            ui32 groupNodesSize = BLOCK_4_2_VDISKS_COUNT / maxOneGroupVdisksPerNode;
+        } else if (numNodes >= blockVDisksCount) {
+            ui32 groupNodesSize = blockVDisksCount / maxOneGroupVdisksPerNode;
             groupShift = (nodeIndex / groupNodesSize) * groupsPerNode;
         } else {
             groupShift = nodeIndex * groupsPerNode;
@@ -375,6 +382,7 @@ void GenerateExtendedInfo(TTestActorRuntime &runtime, NKikimrBlobStorage::TBaseC
             pdiskConfig.SetPath(pdiskPath);
             pdiskConfig.SetGuid(1);
             pdiskConfig.SetDriveStatus(NKikimrBlobStorage::ACTIVE);
+            pdiskConfig.SetMaintenanceStatus(NKikimrBlobStorage::TMaintenanceStatus::NO_REQUEST);
 
             if (node.VDisksMoved) {
                 continue;
@@ -404,7 +412,7 @@ void GenerateExtendedInfo(TTestActorRuntime &runtime, NKikimrBlobStorage::TBaseC
                     groupId,
                     1,
                     (ui8)failRealm,
-                    (ui8)(nodeIndex % BLOCK_4_2_VDISKS_COUNT),
+                    (ui8)(nodeIndex % blockVDisksCount),
                     (ui8)(vdiskId % maxOneGroupVdisksPerNode)
                 };
 
@@ -424,7 +432,7 @@ void GenerateExtendedInfo(TTestActorRuntime &runtime, NKikimrBlobStorage::TBaseC
                 vdiskConfig.SetGroupId(groupId);
                 vdiskConfig.SetGroupGeneration(1);
                 vdiskConfig.SetFailRealmIdx(failRealm);
-                vdiskConfig.SetFailDomainIdx(nodeIndex % BLOCK_4_2_VDISKS_COUNT);
+                vdiskConfig.SetFailDomainIdx(nodeIndex % blockVDisksCount);
                 vdiskConfig.SetVDiskIdx(vdiskId % maxOneGroupVdisksPerNode);
 
                 config->MutableGroup(groupIdx)->AddVSlotId()
@@ -438,8 +446,8 @@ void GenerateExtendedInfo(TTestActorRuntime &runtime, NKikimrBlobStorage::TBaseC
             proxyGroup.SetGroupGeneration(1);
             if (options.UseMirror3dcErasure)
                 proxyGroup.SetErasureSpecies("mirror-3-dc");
-            else if (numNodes >= BLOCK_4_2_VDISKS_COUNT)
-                proxyGroup.SetErasureSpecies("block-4-2");
+            else if (numNodes >= blockVDisksCount)
+                proxyGroup.SetErasureSpecies(TErasureType::ErasureSpeciesName(options.BlockErasure));
             else
                 proxyGroup.SetErasureSpecies("none");
             TGroupID fullGroupId(EGroupConfigurationType::Dynamic, i % options.PileCount, i + 10000);
@@ -539,10 +547,8 @@ static void SetupServices(TTestBasicRuntime &runtime, const TTestEnvOpts &option
         SubstGlobal(staticConfig, "$Node1", Sprintf("%" PRIu32, runtime.GetNodeId(0)));
 
         TIntrusivePtr<TNodeWardenConfig> nodeWardenConfig =
-            new TNodeWardenConfig(STRAND_PDISK && !runtime.IsRealThreads()
-                                  ? static_cast<IPDiskServiceFactory*>(new TStrandedPDiskServiceFactory(runtime))
-                                  : static_cast<IPDiskServiceFactory*>(new TRealPDiskServiceFactory()));
-        google::protobuf::TextFormat::ParseFromString(staticConfig, nodeWardenConfig->BlobStorageConfig.MutableServiceSet());
+            new TNodeWardenConfig();
+        google::protobuf::TextFormat::ParseFromString(staticConfig, nodeWardenConfig->BlobStorageConfig->MutableServiceSet());
 
         if (nodeIndex == 0) {
             TString pDiskPath;
@@ -562,7 +568,7 @@ static void SetupServices(TTestBasicRuntime &runtime, const TTestEnvOpts &option
                 static TTempDir tempDir;
                 pDiskPath = tempDir() + "/pdisk0.dat";
             }
-            nodeWardenConfig->BlobStorageConfig.MutableServiceSet()->MutablePDisks(0)->SetPath(pDiskPath);
+            nodeWardenConfig->BlobStorageConfig->MutableServiceSet()->MutablePDisks(0)->SetPath(pDiskPath);
             ui64 pDiskGuid = 1;
             static ui64 iteration = 0;
             ++iteration;
@@ -618,6 +624,7 @@ static void SetupServices(TTestBasicRuntime &runtime, const TTestEnvOpts &option
         0);
 
     runtime.LocationCallback = options.NodeLocationCallback;
+    SetupPDiskSubsystem(&runtime, STRAND_PDISK);
     runtime.Initialize(app.Unwrap());
     auto dnsConfig = new TDynamicNameserviceConfig();
     dnsConfig->MaxStaticNodeId = 1000;
@@ -682,9 +689,25 @@ TCmsTestEnv::TCmsTestEnv(const TTestEnvOpts &options)
     }
 
     SetObserverFunc([](TAutoPtr<IEventHandle> &event) -> auto {
+        bool forwardToFakeService = false;
         if (event->GetTypeRewrite() == TEvBlobStorage::EvControllerConfigRequest
-            || event->Type == TEvBlobStorage::EvControllerConfigRequest
-            || event->GetTypeRewrite() == TEvConfigsDispatcher::EvGetConfigRequest) {
+                || event->Type == TEvBlobStorage::EvControllerConfigRequest) {
+            // DDisk pool configuration is handled by the real BSC in these tests.
+            // Keep the old fake-service routing for all other CMS/BSC requests.
+            forwardToFakeService = true;
+            if (const auto* request = event->Get<TEvBlobStorage::TEvControllerConfigRequest>()) {
+                for (const auto& command : request->Record.GetRequest().GetCommand()) {
+                    if (command.HasDefineDDiskPool()) {
+                        forwardToFakeService = false;
+                        break;
+                    }
+                }
+            }
+        } else if (event->GetTypeRewrite() == TEvConfigsDispatcher::EvGetConfigRequest) {
+            forwardToFakeService = true;
+        }
+
+        if (forwardToFakeService) {
             auto fakeId = NNodeWhiteboard::MakeNodeWhiteboardServiceId(event->Recipient.NodeId());
             if (event->Recipient != fakeId)
                 event = IEventHandle::Forward(std::move(event), fakeId);
@@ -785,6 +808,20 @@ TString TCmsTestEnv::PDiskName(ui32 nodeIndex, ui32 pdiskIndex)
     return Sprintf("pdisk-%" PRIu32 "-%" PRIu32, id.NodeId, id.DiskId);
 }
 
+void TCmsTestEnv::RestartBSController()
+{
+    Register(CreateTabletKiller(MakeBSControllerID()));
+
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back(&IsTabletActiveEvent, 1);
+    DispatchEvents(options);
+}
+
+void TCmsTestEnv::SendRestartBSController()
+{
+    Register(CreateTabletKiller(MakeBSControllerID()));
+}
+
 void TCmsTestEnv::RestartCms()
 {
     Register(CreateTabletKiller(CmsId));
@@ -836,9 +873,47 @@ void TCmsTestEnv::SendCmsConfig(const NKikimrCms::TCmsConfig &config)
 
 void TCmsTestEnv::SetCmsConfig(const NKikimrCms::TCmsConfig &config)
 {
-    SendCmsConfig(config);
+    // Keep Console authoritative so the dispatcher replays this config after a CMS restart.
+    bool requestSeen = false;
+    bool applied = false;
+    TActorId dispatcher;
+    TActorId subscriber;
+    ui64 notificationCookie = 0;
+    auto notificationObserver = AddObserver<TEvConsole::TEvConfigNotificationRequest>([&](auto& ev) {
+        const auto& rec = ev->Get()->Record;
+        if (rec.GetLocal() && rec.GetConfig().HasCmsConfig()
+            && google::protobuf::util::MessageDifferencer::Equals(rec.GetConfig().GetCmsConfig(), config)) {
+            requestSeen = true;
+            dispatcher = ev->Sender;
+            subscriber = ev->Recipient;
+            notificationCookie = ev->Cookie;
+        }
+    });
+    auto ackObserver = AddObserver<TEvConsole::TEvConfigNotificationResponse>([&](auto& ev) {
+        if (requestSeen && ev->Sender == subscriber && ev->Recipient == dispatcher
+            && ev->Cookie == notificationCookie) {
+            applied = true;
+        }
+    });
+
+    const TString cookie = "cms-test-config";
+    auto request = MakeHolder<TEvConsole::TEvConfigureRequest>();
+    request->Record.AddActions()->MutableRemoveConfigItems()->MutableCookieFilter()->AddCookies(cookie);
+    auto* item = request->Record.AddActions()->MutableAddConfigItem()->MutableConfigItem();
+    item->SetKind(NKikimrConsole::TConfigItem::CmsConfigItem);
+    item->SetMergeStrategy(NKikimrConsole::TConfigItem::OVERWRITE);
+    item->SetCookie(cookie);
+    item->MutableConfig()->MutableCmsConfig()->CopyFrom(config);
+    SendToPipe(MakeConsoleID(), Sender, request.Release(), 0, GetPipeConfigWithRetries());
 
     TAutoPtr<IEventHandle> handle;
+    auto configureReply = GrabEdgeEventRethrow<TEvConsole::TEvConfigureResponse>(handle);
+    UNIT_ASSERT(configureReply);
+    UNIT_ASSERT_VALUES_EQUAL(configureReply->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+    WaitFor("CMS has applied the Console config", [&] { return applied; }, TDuration::Seconds(30));
+
+    SendCmsConfig(config);
+
     auto reply = GrabEdgeEventRethrow<TEvCms::TEvSetConfigResponse>(handle);
     UNIT_ASSERT(reply);
     UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus().GetCode(), TStatus::OK);
@@ -877,6 +952,166 @@ TCmsTestEnv::RequestState(const NKikimrCms::TClusterStateRequest &request,
     UNIT_ASSERT_VALUES_EQUAL(rec.GetStatus().GetCode(), code);
 
     return rec.GetState();
+}
+
+NKikimrBlobStorage::TEvControllerDDiskInfoListTabletsResult
+TCmsTestEnv::RequestBSControllerDDiskInfoList()
+{
+    auto event = MakeHolder<TEvBlobStorage::TEvControllerDDiskInfoListTablets>();
+    SendToPipe(MakeBSControllerID(), Sender, event.Release(), 0, GetPipeConfigWithRetries());
+
+    TAutoPtr<IEventHandle> handle;
+    auto reply = GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerDDiskInfoListTabletsResult>(handle);
+    UNIT_ASSERT(reply);
+    return reply->Record;
+}
+
+NKikimrBlobStorage::TEvControllerDDiskInfoGetTabletResult
+TCmsTestEnv::RequestBSControllerDDiskInfo(ui64 tabletId)
+{
+    auto event = MakeHolder<TEvBlobStorage::TEvControllerDDiskInfoGetTablet>();
+    event->Record.SetTabletId(tabletId);
+    SendToPipe(MakeBSControllerID(), Sender, event.Release(), 0, GetPipeConfigWithRetries());
+
+    TAutoPtr<IEventHandle> handle;
+    auto reply = GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerDDiskInfoGetTabletResult>(handle);
+    UNIT_ASSERT(reply);
+    return reply->Record;
+}
+
+NKikimrBlobStorage::TEvControllerDDiskInfoListTabletsResult
+TCmsTestEnv::RequestDDiskInfoList()
+{
+    auto event = MakeHolder<TEvCms::TEvDDiskInfoListRequest>();
+    SendToPipe(CmsId, Sender, event.Release(), 0, GetPipeConfigWithRetries());
+
+    TAutoPtr<IEventHandle> handle;
+    auto reply = GrabEdgeEventRethrow<TEvCms::TEvDDiskInfoListResponse>(handle);
+    UNIT_ASSERT(reply);
+    return reply->Record;
+}
+
+NKikimrBlobStorage::TEvControllerDDiskInfoGetTabletResult
+TCmsTestEnv::RequestDDiskInfo(ui64 tabletId, bool includeHealth)
+{
+    auto event = MakeHolder<TEvCms::TEvDDiskInfoGetRequest>();
+    event->Record.SetTabletId(tabletId);
+    event->Record.SetIncludeHealth(includeHealth);
+    SendToPipe(CmsId, Sender, event.Release(), 0, GetPipeConfigWithRetries());
+
+    TAutoPtr<IEventHandle> handle;
+    auto reply = GrabEdgeEventRethrow<TEvCms::TEvDDiskInfoGetResponse>(handle);
+    UNIT_ASSERT(reply);
+    return reply->Record;
+}
+
+NKikimrCms::TDDiskTabletListResponse
+TCmsTestEnv::RequestDDiskTabletList(const NKikimrCms::TDDiskTabletListRequest &request)
+{
+    auto event = MakeHolder<TEvCms::TEvDDiskTabletListRequest>();
+    event->Record.CopyFrom(request);
+    SendToPipe(CmsId, Sender, event.Release(), 0, GetPipeConfigWithRetries());
+
+    TAutoPtr<IEventHandle> handle;
+    auto reply = GrabEdgeEventRethrow<TEvCms::TEvDDiskTabletListResponse>(handle);
+    UNIT_ASSERT(reply);
+    return reply->Record;
+}
+
+NKikimrCms::TDDiskDiskListResponse
+TCmsTestEnv::RequestDDiskDiskList(const NKikimrCms::TDDiskDiskListRequest &request)
+{
+    auto event = MakeHolder<TEvCms::TEvDDiskDiskListRequest>();
+    event->Record.CopyFrom(request);
+    SendToPipe(CmsId, Sender, event.Release(), 0, GetPipeConfigWithRetries());
+
+    TAutoPtr<IEventHandle> handle;
+    auto reply = GrabEdgeEventRethrow<TEvCms::TEvDDiskDiskListResponse>(handle);
+    UNIT_ASSERT(reply);
+    return reply->Record;
+}
+
+NKikimrBlobStorage::TEvControllerDDiskInfoGetTabletResult
+TCmsTestEnv::WaitForDDiskInfo(ui64 tabletId, ui64 revision, TDuration timeout)
+{
+    const TInstant deadline = GetCurrentTime() + timeout;
+    while (GetCurrentTime() < deadline) {
+        auto snapshot = RequestDDiskInfo(tabletId);
+        if (snapshot.GetStatus() == NKikimrProto::OK
+                && snapshot.GetRevision() >= revision) {
+            return snapshot;
+        }
+
+        DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(10));
+    }
+
+    auto snapshot = RequestDDiskInfo(tabletId);
+    UNIT_FAIL(TStringBuilder() << "Timed out waiting for CMS DDisk snapshot tablet# "
+        << tabletId << " revision# " << revision << " last# "
+        << snapshot.ShortDebugString());
+    return snapshot;
+}
+
+void TCmsTestEnv::ConfigureDDiskPool(ui32 numGroups)
+{
+    NKikimrBlobStorage::TConfigRequest request;
+
+    auto* hostConfig = request.AddCommand()->MutableDefineHostConfig();
+    hostConfig->SetHostConfigId(1);
+    auto* drive = hostConfig->AddDrive();
+    drive->SetPath("pdisk0.dat");
+    drive->SetType(NKikimrBlobStorage::EPDiskType::ROT);
+
+    auto* box = request.AddCommand()->MutableDefineBox();
+    box->SetBoxId(1);
+    for (ui32 nodeIndex = 0; nodeIndex < GetNodeCount(); ++nodeIndex) {
+        auto* host = box->AddHost();
+        host->MutableKey()->SetNodeId(GetNodeId(nodeIndex));
+        host->SetHostConfigId(1);
+    }
+
+    auto* cmd = request.AddCommand()->MutableDefineDDiskPool();
+    cmd->SetBoxId(1);
+    cmd->SetName("ddisk_pool");
+    auto* geometry = cmd->MutableGeometry();
+    geometry->SetRealmLevelBegin(10);
+    geometry->SetRealmLevelEnd(20);
+    geometry->SetDomainLevelBegin(10);
+    geometry->SetDomainLevelEnd(40);
+    geometry->SetNumFailRealms(1);
+    geometry->SetNumFailDomainsPerFailRealm(5);
+    geometry->SetNumVDisksPerFailDomain(1);
+    cmd->AddPDiskFilter()->AddProperty()->SetType(NKikimrBlobStorage::EPDiskType::ROT);
+    cmd->SetNumDDiskGroups(numGroups);
+
+    auto event = MakeHolder<TEvBlobStorage::TEvControllerConfigRequest>();
+    event->Record.MutableRequest()->CopyFrom(request);
+    SendToPipe(MakeBSControllerID(), Sender, event.Release(), 0, GetPipeConfigWithRetries());
+
+    auto response = GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerConfigResponse>(Sender);
+    UNIT_ASSERT(response);
+    if (!response->Get()->Record.GetResponse().GetSuccess()) {
+        UNIT_FAIL(TStringBuilder() << "ConfigureDDiskPool failed: "
+            << response->Get()->Record.GetResponse().ShortDebugString());
+    }
+}
+
+NKikimrBlobStorage::TEvControllerAllocateDDiskBlockGroupResult
+TCmsTestEnv::AllocateDDiskBlockGroup(ui64 tabletId, ui64 directBlockGroupId, ui32 targetNumVChunks)
+{
+    auto event = MakeHolder<TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup>();
+    auto& record = event->Record;
+    record.SetDDiskPoolName("ddisk_pool");
+    record.SetPersistentBufferDDiskPoolName("ddisk_pool");
+    record.SetTabletId(tabletId);
+    auto* query = record.AddQueries();
+    query->SetDirectBlockGroupId(directBlockGroupId);
+    query->SetTargetNumVChunks(targetNumVChunks);
+
+    SendToPipe(MakeBSControllerID(), Sender, event.Release(), 0, GetPipeConfigWithRetries());
+    auto response = GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult>(Sender);
+    UNIT_ASSERT(response);
+    return response->Get()->Record;
 }
 
 TCmsTestEnv::TListNodes

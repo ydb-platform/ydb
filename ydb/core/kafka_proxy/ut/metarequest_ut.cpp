@@ -33,7 +33,7 @@ Y_UNIT_TEST_SUITE(TMetadataActorTests) {
         context->ConnectionId = edgeActor;
         context->DatabasePath = "/Root";
         context->ResourceDatabasePath = "/Root";
-        context->UserToken = new NACLib::TUserToken("root@builtin", {});
+        context->Token.UserToken = new NACLib::TUserToken("root@builtin", {});
 
         auto actorId = runtime->Register(new TKafkaMetadataActor(context, 1, TMessagePtr<TMetadataRequestData>(std::make_shared<TBuffer>(), request),
                                                                  NKafka::MakeKafkaDiscoveryCacheID()));
@@ -48,8 +48,11 @@ Y_UNIT_TEST_SUITE(TMetadataActorTests) {
     }
 
     Y_UNIT_TEST(TopicMetadataGoodAndBad) {
+        auto pm = MakeSimpleShared<TPortManager>();
+        ui16 kafkaPort = pm->GetPort();
         auto serverSettings = NKikimr::NPersQueueTests::PQSettings(0).SetDomainName("Root").SetNodeCount(1);
         serverSettings.AppConfig->MutableKafkaProxyConfig()->SetEnableKafkaProxy(true);
+        serverSettings.AppConfig->MutableKafkaProxyConfig()->SetListeningPort(kafkaPort);
         const TString DbRoot = "/Root/LbAccount";
         const TString Account = "account";
         const TString DbPath = DbRoot + "/" + Account;
@@ -62,7 +65,7 @@ Y_UNIT_TEST_SUITE(TMetadataActorTests) {
         serverSettings.PQConfig.MutablePQDiscoveryConfig()->SetLbUserDatabaseRoot(DbRoot);
         serverSettings.PQConfig.SetTestDatabaseRoot(DbRoot);
         serverSettings.PQConfig.SetTopicsAreFirstClassCitizen(false);
-        NPersQueue::TTestServer server{serverSettings};
+        NPersQueue::TTestServer server(serverSettings, true, {}, NActors::NLog::PRI_INFO, pm);
         ui32 totalPartitions = 5;
         server.AnnoyingClient->MkDir("/Root", "LbAccount");
         server.AnnoyingClient->MkDir("/Root/LbAccount", "account");
@@ -101,6 +104,17 @@ Y_UNIT_TEST_SUITE(TMetadataActorTests) {
         response = dynamic_cast<TMetadataResponseData*>(event->Response.get());
         UNIT_ASSERT_VALUES_EQUAL(response->Topics.size(), 1);
         UNIT_ASSERT(response->Topics[0].ErrorCode == EKafkaErrors::UNKNOWN_TOPIC_OR_PARTITION);
+        UNIT_ASSERT(!response->Brokers.empty());
+        {
+            bool controllerInBrokers = false;
+            for (const auto& broker : response->Brokers) {
+                if (broker.NodeId == response->ControllerId) {
+                    controllerInBrokers = true;
+                    break;
+                }
+            }
+            UNIT_ASSERT(controllerInBrokers);
+        }
 
         event = GetEvent(server, edgeId, {});
         response = dynamic_cast<TMetadataResponseData*>(event->Response.get());

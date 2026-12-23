@@ -1,8 +1,9 @@
-#include <ydb/core/base/table_index.h>
-#include <ydb/core/base/fulltext.h>
-
 #include "kqp_opt_phy_effects_rules.h"
 #include "kqp_opt_phy_effects_impl.h"
+
+#include <ydb/core/base/fulltext.h>
+#include <ydb/core/base/table_index.h>
+#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 
 #include <yql/essentials/providers/common/provider/yql_provider.h>
 
@@ -92,7 +93,7 @@ TExprBase MakeInsertIndexRows(const NYql::NNodes::TExprBase& inputRows, const TK
         .Done();
 }
 
-} // namespace
+} // anonymous namespace
 
 TExprBase KqpBuildInsertIndexStages(TExprBase node, TExprContext& ctx, const TKqpOptimizeContext& kqpCtx) {
     if (!node.Maybe<TKqlInsertRowsIndex>()) {
@@ -103,24 +104,14 @@ TExprBase KqpBuildInsertIndexStages(TExprBase node, TExprContext& ctx, const TKq
     bool abortOnError = insert.OnConflict().Value() == "abort"sv;
     const auto& table = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, insert.Table().Path());
 
-    const bool isSink = NeedSinks(table, kqpCtx);
-
     auto indexes = BuildAffectedIndexTables(table, insert.Pos(), ctx, nullptr);
     YQL_ENSURE(indexes);
-    const bool useStreamIndex = isSink && kqpCtx.Config->GetEnableIndexStreamWrite();
+    const bool useStreamIndex = kqpCtx.Config->GetEnableIndexStreamWrite();
 
     const bool needPrecompute = !useStreamIndex
         || !abortOnError
         || std::any_of(indexes.begin(), indexes.end(), [](const auto& index) {
-            switch (index.second->Type) {
-                case TIndexDescription::EType::GlobalSyncVectorKMeansTree:
-                case TIndexDescription::EType::GlobalFulltextPlain:
-                case TIndexDescription::EType::GlobalFulltextRelevance:
-                case TIndexDescription::EType::GlobalJson:
-                    return true;
-                default:
-                    return false;
-            }
+            return TIndexDescription::NeedsWritePrecompute(index.second->Type);
         });
 
     TVector<TStringBuf> insertColumns;
@@ -156,14 +147,17 @@ TExprBase KqpBuildInsertIndexStages(TExprBase node, TExprContext& ctx, const TKq
             : MakeInsertIndexRows(
                 insert.Input(), table, inputColumnsSet, insertColumns, insert.Pos(), ctx, false);
     }
-    AFL_ENSURE(insertRows);
+    YDB_LOG_ENSURE(insertRows);
 
     TVector<TExprBase> effects;
 
     if (useStreamIndex) {
+        const auto mainRows = needPrecompute && insertColumns.size() != insert.Columns().Size()
+            ? MakeInsertIndexRows(*insertRows, table, inputColumnsSet, insertColumns, insert.Pos(), ctx, true)
+            : *insertRows;
         effects.emplace_back(Build<TKqlUpsertRows>(ctx, insert.Pos())
             .Table(insert.Table())
-            .Input(*insertRows)
+            .Input(mainRows)
             .Columns(BuildColumnsList(insertColumns, insert.Pos(), ctx))
             .ReturningColumns(insert.ReturningColumns())
             .IsBatch(ctx.NewAtom(insert.Pos(), "false"))
@@ -184,7 +178,10 @@ TExprBase KqpBuildInsertIndexStages(TExprBase node, TExprContext& ctx, const TKq
     for (const auto& [tableNode, indexDesc] : indexes) {
         if (useStreamIndex
                 && (indexDesc->Type == TIndexDescription::EType::GlobalSync
-                    || indexDesc->Type == TIndexDescription::EType::GlobalSyncUnique)) {
+                    || indexDesc->Type == TIndexDescription::EType::GlobalSyncUnique
+                    || indexDesc->Type == TIndexDescription::EType::GlobalFulltextCompact
+                    || indexDesc->Type == TIndexDescription::EType::GlobalFulltextCompactRelevance
+                    || indexDesc->Type == TIndexDescription::EType::GlobalJsonCompact)) {
             continue;
         }
 
@@ -203,7 +200,10 @@ TExprBase KqpBuildInsertIndexStages(TExprBase node, TExprContext& ctx, const TKq
         }
 
         for (const auto& column : indexDesc->DataColumns) {
-            if (inputColumnsSet.contains(column) && indexTableColumnsSet.emplace(column).second) {
+            // The vector resolver requires every covered column. INSERT gives
+            // omitted nullable columns their normal NULL value below.
+            if ((inputColumnsSet.contains(column) || TIndexDescription::IsVectorIndex(indexDesc->Type))
+                    && indexTableColumnsSet.emplace(column).second) {
                 indexTableColumns.emplace_back(column);
             }
         }
@@ -211,14 +211,19 @@ TExprBase KqpBuildInsertIndexStages(TExprBase node, TExprContext& ctx, const TKq
         std::optional<TExprBase> upsertIndexRows;
         switch (indexDesc->Type) {
             case TIndexDescription::EType::GlobalAsync:
-                AFL_ENSURE(false);
+                YQL_ENSURE(false, "Async indexes are not updated directly");
+            case TIndexDescription::EType::GlobalFulltextCompact:
+            case TIndexDescription::EType::GlobalFulltextCompactRelevance:
+            case TIndexDescription::EType::GlobalJsonCompact:
+                YQL_ENSURE(false, "Compact indexes are always updated by KqpWriteActor");
             case TIndexDescription::EType::GlobalSync:
             case TIndexDescription::EType::GlobalSyncUnique: {
                 upsertIndexRows = MakeInsertIndexRows(*insertRows, table, inputColumnsSet, indexTableColumns,
                     insert.Pos(), ctx, true);
                 break;
             }
-            case TIndexDescription::EType::GlobalSyncVectorKMeansTree: {
+            case TIndexDescription::EType::GlobalSyncVectorKMeansTree:
+            case TIndexDescription::EType::GlobalSyncHnsw: {
                 upsertIndexRows = MakeInsertIndexRows(*insertRows, table, inputColumnsSet, indexTableColumns,
                     insert.Pos(), ctx, true);
                 if (indexDesc->KeyColumns.size() > 1) {
@@ -236,7 +241,10 @@ TExprBase KqpBuildInsertIndexStages(TExprBase node, TExprContext& ctx, const TKq
                 }
                 upsertIndexRows = BuildVectorIndexPostingRows(table, insert.Table(), indexDesc->Name, indexTableColumns,
                     upsertIndexRows.value(), true, insert.Pos(), ctx);
-                indexTableColumns = BuildVectorIndexPostingColumns(table, indexDesc);
+                const auto& postingTable = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, TStringBuilder()
+                    << insert.Table().Path().Value() << "/" << indexDesc->Name << "/"
+                    << NKikimr::NTableIndex::NKMeans::PostingTable);
+                indexTableColumns = BuildVectorIndexPostingColumns(table, postingTable, indexDesc);
                 break;
             }
             case TIndexDescription::EType::GlobalFulltextPlain:
@@ -276,6 +284,7 @@ TExprBase KqpBuildInsertIndexStages(TExprBase node, TExprContext& ctx, const TKq
             }
             case TIndexDescription::EType::LocalBloomFilter:
             case TIndexDescription::EType::LocalBloomNgramFilter:
+            case TIndexDescription::EType::LocalMinMax:
                 break;
         }
         Y_ENSURE(upsertIndexRows.has_value());

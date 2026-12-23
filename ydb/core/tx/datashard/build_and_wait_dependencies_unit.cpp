@@ -4,6 +4,8 @@
 
 #include <ydb/core/tx/locks/time_counters.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
+
 namespace NKikimr {
 namespace NDataShard {
 
@@ -102,9 +104,9 @@ EExecutionStatus TBuildAndWaitDependenciesUnit::Execute(TOperation::TPtr op,
                 if (DataShard.TryCaptureTxCache(mem)) {
                     tx->SetTxCacheUsage(mem);
                 } else {
-                    LOG_INFO_S(ctx, NKikimrServices::TX_DATASHARD,
-                               "TBuildAndWaitDependenciesUnit at " << DataShard.TabletID()
-                               << " released data for tx " << tx->GetTxId());
+                    YDB_LOG_INFO_CTX(ctx, "TBuildAndWaitDependenciesUnit::Execute: released data for tx",
+                        {"tabletId", DataShard.TabletID()},
+                        {"txId", tx->GetTxId()});
 
                     DataShard.IncCounter(COUNTER_INACTIVE_TX_DATA_RELEASES);
                     tx->ReleaseTxData(txc, ctx);
@@ -164,8 +166,10 @@ void TBuildAndWaitDependenciesUnit::BuildDependencies(const TOperation::TPtr &op
 }
 
 bool TBuildAndWaitDependenciesUnit::BuildVolatileDependencies(const TOperation::TPtr &op) {
-    // Scheme operations need to wait for all volatile transactions below them
-    if (op->IsSchemeTx()) {
+    // Scheme operations wait for earlier volatile transactions. A snapshot marked as a global writer
+    // publishes a checksum checkpoint. Volatile writes get their CDC order at commit, so the checkpoint
+    // must also wait to avoid reaching the destination before a write included in the source snapshot.
+    if (op->IsSchemeTx() || (op->IsSnapshotTx() && op->HasGlobalWriterFlag())) {
         TRowVersion current(op->GetStep(), op->GetTxId());
         for (auto* info : DataShard.GetVolatileTxManager().GetVolatileTxByVersion()) {
             if (current < info->Version) {
@@ -194,3 +198,7 @@ THolder<TExecutionUnit> CreateBuildAndWaitDependenciesUnit(TDataShard &dataShard
 
 } // namespace NDataShard
 } // namespace NKikimr
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT
+

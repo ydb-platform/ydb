@@ -1,17 +1,17 @@
 #include "kqp_opt_hash_func_propagate_transformer.h"
 
-#include <ydb/library/yql/dq/opt/dq_opt_stat.h>
-#include <yql/essentials/utils/log/log.h>
-#include <yql/essentials/core/yql_expr_type_annotation.h>
-#include <yql/essentials/core/services/yql_transform_pipeline.h>
+#include <ydb/core/kqp/expr_nodes/kqp_expr_nodes.h>
+#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
+#include <ydb/library/yql/dq/common/dq_common.h>
 
 #include <yql/essentials/core/yql_expr_optimize.h>
 
-#include <ydb/library/yql/dq/common/dq_common.h>
+namespace NKikimr::NKqp {
+
+namespace {
 
 using namespace NYql;
 using namespace NYql::NNodes;
-using namespace NKikimr::NKqp;
 using namespace NYql::NDq;
 
 TVector<TDqPhyStage> TopSortStages(const TDqPhyStageList& stages) {
@@ -89,10 +89,11 @@ TMaybeNode<TKqpPhysicalTx> PropogateHashFuncToHashShuffles(
         ui64 stageID = stage.Ptr()->UniqueId();
         hashTypeByStageID[stageID] = stageHashType;
 
-        TNodeOnNodeOwnedMap stagesInputMap;
-        for (size_t i = 0; i < stage.Inputs().Size(); ++i) {
-            auto input = stage.Inputs().Item(i);
-
+        // Resolve upstream stages before changing connection settings, preserving shared stage identity.
+        const TExprList inputs(ctx.ReplaceNodes(stage.Inputs().Ptr(), stagesMap));
+        TExprNode::TListType newInputs;
+        newInputs.reserve(inputs.Size());
+        for (auto input : inputs) {
             if (auto maybeHashShuffle = input.Maybe<TDqCnHashShuffle>()) {
                 auto hashShuffle = maybeHashShuffle.Cast();
                 auto withHashFunc =
@@ -105,17 +106,20 @@ TMaybeNode<TKqpPhysicalTx> PropogateHashFuncToHashShuffles(
                         .UseSpilling().Build(false);
                 }
 
-                withHashFunc
-                    .HashFunc()
-                        .Build(ToString(hashTypeByStageID[stageID]));
+                if (!hashShuffle.HashFunc()) {
+                    withHashFunc
+                        .HashFunc()
+                            .Build(ToString(hashTypeByStageID[stageID]));
+                }
 
-                stagesInputMap.emplace(input.Raw(), withHashFunc.Done().Ptr());
+                input = withHashFunc.Done();
             }
+            newInputs.push_back(input.Ptr());
         }
 
         auto newStage = Build<TDqPhyStage>(ctx, stage.Pos())
             .InitFrom(stage)
-            .Inputs(ctx.ReplaceNodes(ctx.ReplaceNodes(stage.Inputs().Ptr(), stagesInputMap), stagesMap))
+            .Inputs(ctx.NewList(stage.Inputs().Pos(), std::move(newInputs)))
             .Done();
         stagesMap.emplace(stage.Raw(), newStage.Ptr());
         newStages.emplace_back(std::move(newStage));
@@ -131,53 +135,12 @@ TMaybeNode<TKqpPhysicalTx> PropogateHashFuncToHashShuffles(
         .Done();
 }
 
-class TKqpTxHashFuncPropagateTransformer : public TSyncTransformerBase {
-public:
-    TKqpTxHashFuncPropagateTransformer(const TKikimrConfiguration::TPtr& config)
-        : Config(config)
-    {}
-
-    IGraphTransformer::TStatus DoTransform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) final {
-        YQL_ENSURE(TExprBase(input).Maybe<TKqpPhysicalTx>());
-
-        auto tx = TExprBase(input).Cast<TKqpPhysicalTx>();
-        auto optimizedTx = PropogateHashFuncToHashShuffles(tx, ctx, Config);
-        if (!optimizedTx) {
-            return TStatus::Error;
-        }
-
-        output = optimizedTx.Cast().Ptr();
-        return IGraphTransformer::TStatus::Ok;
-    }
-
-    void Rewind() override {}
-
-private:
-    TKikimrConfiguration::TPtr Config;
-};
-
-TAutoPtr<IGraphTransformer> CreateKqpTxHashFuncPropagateTransformer(const TKikimrConfiguration::TPtr& config) {
-    return THolder<IGraphTransformer>(new TKqpTxHashFuncPropagateTransformer(config));
-}
-
 class TKqpTxsHashFuncPropagateTransformer : public TSyncTransformerBase {
 public:
-    TKqpTxsHashFuncPropagateTransformer(
-        TAutoPtr<NYql::IGraphTransformer> typeAnnTransformer,
-        TTypeAnnotationContext& typesCtx,
-        const TKikimrConfiguration::TPtr& config
-    )
-        : TypeAnnTransformer(std::move(typeAnnTransformer))
-    {
-        TxTransformer =
-            TTransformationPipeline(&typesCtx)
-                .AddServiceTransformers()
-                .Add(*TypeAnnTransformer, "TypeAnnotation")
-                .AddPostTypeAnnotation(/* forSubgraph */ true)
-                .Add(CreateKqpTxHashFuncPropagateTransformer(config), "Peephole")
-            .Build(false);
-        ShuffleEliminationEnabled = config->OptShuffleElimination.Get().GetOrElse(config->GetDefaultEnableShuffleElimination());
-    }
+    explicit TKqpTxsHashFuncPropagateTransformer(const TKikimrConfiguration::TPtr& config)
+        : Config(config)
+        , ShuffleEliminationEnabled(config->OptShuffleElimination.Get().GetOrElse(config->GetDefaultEnableShuffleElimination()))
+    {}
 
     TStatus DoTransform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) final {
         if (!TKqpPhysicalQuery::Match(input.Get())) {
@@ -189,12 +152,16 @@ public:
             return TStatus::Ok;
         }
 
+        // Keep the original graph alive while replacement maps use its nodes as keys.
         TKqpPhysicalQuery query(input);
 
         TVector<TKqpPhysicalTx> txs;
         txs.reserve(query.Transactions().Size());
         for (const auto& tx : query.Transactions()) {
-            auto expr = TransformTx(tx, ctx);
+            auto expr = PropogateHashFuncToHashShuffles(tx, ctx, Config);
+            if (!expr) {
+                return TStatus::Error;
+            }
             txs.push_back(expr.Cast());
         }
 
@@ -210,37 +177,17 @@ public:
         return TStatus::Ok;
     }
 
-    void Rewind() final {
-        TxTransformer->Rewind();
-    }
+    void Rewind() final {}
 
 private:
-    TMaybeNode<TKqpPhysicalTx> TransformTx(const TKqpPhysicalTx& tx, TExprContext& ctx) {
-        TxTransformer->Rewind();
-
-        auto expr = tx.Ptr();
-
-        while (true) {
-            auto status = InstantTransform(*TxTransformer, expr, ctx);
-            if (status == TStatus::Error) {
-                return {};
-            }
-            if (status == TStatus::Ok) {
-                break;
-            }
-        }
-        return TKqpPhysicalTx(expr);
-    }
-
-    TAutoPtr<IGraphTransformer> TxTransformer;
-    TAutoPtr<NYql::IGraphTransformer> TypeAnnTransformer;
+    TKikimrConfiguration::TPtr Config;
     bool ShuffleEliminationEnabled = false;
 };
 
-TAutoPtr<IGraphTransformer>  NKikimr::NKqp::CreateKqpTxsHashFuncPropagateTransformer(
-    TAutoPtr<NYql::IGraphTransformer> typeAnnTransformer,
-    TTypeAnnotationContext& typesCtx,
-    const TKikimrConfiguration::TPtr& config
-) {
-    return THolder<IGraphTransformer>(new TKqpTxsHashFuncPropagateTransformer(typeAnnTransformer, typesCtx, config));
+} // anonymous namespace
+
+TAutoPtr<IGraphTransformer> CreateKqpTxsHashFuncPropagateTransformer(const TKikimrConfiguration::TPtr& config) {
+    return THolder<IGraphTransformer>(new TKqpTxsHashFuncPropagateTransformer(config));
 }
+
+} // namespace NKikimr::NKqp

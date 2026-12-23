@@ -1,5 +1,6 @@
 #include "flat_executor_recovery.h"
 
+#include "flat_direct_part_writer.h"
 #include "flat_executor_backup_common.h"
 #include "flat_cxx_database.h"
 #include "flat_part_iface.h"
@@ -8,6 +9,7 @@
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
 #include <ydb/core/io_formats/cell_maker/cell_maker.h>
+#include <ydb/core/io_formats/json/json.h>
 #include <ydb/core/protos/recoveryshard_config.pb.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
@@ -21,6 +23,8 @@
 #include <library/cpp/string_utils/base64/base64.h>
 
 #include <util/stream/file.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::LOCAL_DB_RECOVERY
 
 
 namespace NKikimr::NTabletFlatExecutor::NRecovery {
@@ -54,9 +58,6 @@ TRawTypeValue MakeTypeValueFromJson(NScheme::TTypeInfo type, const NJson::TJsonV
         case NScheme::NTypeIds::Bool:
         case NScheme::NTypeIds::Double:
         case NScheme::NTypeIds::Float:
-        case NScheme::NTypeIds::Date:
-        case NScheme::NTypeIds::Datetime:
-        case NScheme::NTypeIds::Timestamp:
         case NScheme::NTypeIds::Interval:
         case NScheme::NTypeIds::Date32:
         case NScheme::NTypeIds::Datetime64:
@@ -70,11 +71,14 @@ TRawTypeValue MakeTypeValueFromJson(NScheme::TTypeInfo type, const NJson::TJsonV
             if (!NFormats::MakeCell(*cell, value, type, pool, err)) {
                 throw yexception() << "Failed to parse " << value << " for type " << typeId << ": " << err;
             }
-            if (!NFormats::CheckCellValue(*cell, type)) {
-                throw yexception() << "Invalid value " << value << " for type " << typeId;
-            }
             return TRawTypeValue(cell->Data(), cell->Size(), typeId);
         }
+        case NScheme::NTypeIds::Date:
+            return ToRawTypeValue<NScheme::TDate>(static_cast<ui16>(value.GetUIntegerSafe()), pool);
+        case NScheme::NTypeIds::Datetime:
+            return ToRawTypeValue<NScheme::TDatetime>(static_cast<ui32>(value.GetUIntegerSafe()), pool);
+        case NScheme::NTypeIds::Timestamp:
+            return ToRawTypeValue<NScheme::TTimestamp>(value.GetUIntegerSafe(), pool);
         case NScheme::NTypeIds::PairUi64Ui64: {
             const auto& arr = value.GetArraySafe();
             if (arr.size() != 2) {
@@ -82,14 +86,6 @@ TRawTypeValue MakeTypeValueFromJson(NScheme::TTypeInfo type, const NJson::TJsonV
             }
             std::pair<ui64, ui64> pair = {arr[0].GetUIntegerSafe(), arr[1].GetUIntegerSafe()};
             return ToRawTypeValue<NScheme::TPairUi64Ui64>(pair, pool);
-        }
-        case NScheme::NTypeIds::ActorId: {
-            TActorId actorId;
-            const auto& v = value.GetStringSafe();
-            if (!actorId.Parse(v.data(), v.size())) {
-                throw yexception() << "Failed to parse ActorId from string: " << v;
-            }
-            return ToRawTypeValue<NScheme::TActorId>(actorId, pool);
         }
         case NScheme::NTypeIds::String:
         default: {
@@ -165,6 +161,7 @@ void UploadData(const NJson::TJsonValue& json, const NTable::TScheme::TTableInfo
     }
 
     TVector<TRawTypeValue> key(table->KeyColumns.size());
+    TVector<bool> keyFound(table->KeyColumns.size(), false);
     TVector<NTable::TUpdateOp> ops;
 
     if (!json.IsMap()) {
@@ -185,6 +182,7 @@ void UploadData(const NJson::TJsonValue& json, const NTable::TScheme::TTableInfo
 
         if (column.KeyOrder != Max<ui32>()) {
             key.at(column.KeyOrder) = MakeTypeValueFromJson(column.PType.GetTypeId(), value, pool);
+            keyFound.at(column.KeyOrder) = true;
         } else {
             ops.emplace_back(NIceDb::TUpdateOp(
                 column.Id,
@@ -194,8 +192,8 @@ void UploadData(const NJson::TJsonValue& json, const NTable::TScheme::TTableInfo
         }
     }
 
-    for (size_t i = 0; i < key.size(); ++i) {
-        if (key[i].IsEmpty()) {
+    for (size_t i = 0; i < keyFound.size(); ++i) {
+        if (!keyFound[i]) {
             ui32 keyColId = table->KeyColumns.at(i);
             const auto& col = table->Columns.at(keyColId);
             throw yexception() << "Key column " << col.Name << " is missing in table " << table->Name;
@@ -233,7 +231,8 @@ class TDryRunExecutor
     struct TDryRunPages : public NTable::IPages {
         TResult Locate(const NTable::TMemTable*, ui64, ui32) override { Y_TABLET_ERROR("Not supported"); }
         TResult Locate(const NTable::TPart*, ui64, NTable::ELargeObj) override { Y_TABLET_ERROR("Not supported"); }
-        const TSharedData* TryGetPage(const NTable::TPart*, TPageId, TGroupId) override { Y_TABLET_ERROR("Not supported"); }
+        const TSharedData* TryGetPage(const NTable::TPart*, const TPageLocation&, TGroupId) override { Y_TABLET_ERROR("Not supported"); }
+        const TSharedData* TryGetIndexPage(const NTable::TPart*, const TPageLocation&, TGroupId) override { Y_TABLET_ERROR("Not supported"); }
     };
 
     struct TDryRunStats : public TExecutorStats {};
@@ -294,6 +293,7 @@ public:
 
     ui64 Enqueue(TAutoPtr<ITransaction>) override { Y_TABLET_ERROR("Not supported"); }
     ui64 EnqueueLowPriority(TAutoPtr<ITransaction>) override { Y_TABLET_ERROR("Not supported"); }
+    bool TryExecuteReadyTransaction() override { return false; }
     bool CancelTransaction(ui64) override { Y_TABLET_ERROR("Not supported"); }
     void ConfirmReadOnlyLease(TMonotonic) override { Y_TABLET_ERROR("Not supported"); }
     void ConfirmReadOnlyLease(TMonotonic, std::function<void()>) override { Y_TABLET_ERROR("Not supported"); }
@@ -309,9 +309,12 @@ public:
     ui64 CompactMemTable(ui32) override { Y_TABLET_ERROR("Not supported"); }
     ui64 CompactTable(ui32) override { Y_TABLET_ERROR("Not supported"); }
     bool CompactTables() override { Y_TABLET_ERROR("Not supported"); }
+    THolder<TDirectPartWriter> BeginWritePart(ui32) override { Y_TABLET_ERROR("Not supported"); }
+    void ReleaseWritePart(ui32) override { Y_TABLET_ERROR("Not supported"); }
     void AllowBorrowedGarbageCompaction(ui32) override { Y_TABLET_ERROR("Not supported"); }
     void RegisterExternalTabletCounters(TAutoPtr<TTabletCountersBase>) override { Y_TABLET_ERROR("Not supported"); }
     void SendUserAuxUpdateToFollowers(TString, const TActorContext&) override { Y_TABLET_ERROR("Not supported"); }
+    ui32 CreateFollowerSnapshotCheckpoint() override { Y_TABLET_ERROR("Not supported"); }
     THashMap<TLogoBlobID, TVector<ui64>> GetBorrowedParts() const override { Y_TABLET_ERROR("Not supported"); }
     bool HasLoanedParts() const override { Y_TABLET_ERROR("Not supported"); }
     bool HasBorrowed(ui32, ui64) const override { Y_TABLET_ERROR("Not supported"); }
@@ -319,17 +322,21 @@ public:
     NMetrics::TResourceMetrics* GetResourceMetrics() const override { Y_TABLET_ERROR("Not supported"); }
     float GetRejectProbability() const override { Y_TABLET_ERROR("Not supported"); }
     void SetPreloadTablesData(THashSet<ui32>) override { Y_TABLET_ERROR("Not supported"); }
-    void StartVacuum(ui64) override { Y_TABLET_ERROR("Not supported"); }
+    void StartVacuum(TVacuumTag) override { Y_TABLET_ERROR("Not supported"); }
+    void VacuumComplete(TVacuumGeneration, const TActorContext&) override { Y_TABLET_ERROR("Not supported"); }
     void MakeSnapshot(TIntrusivePtr<TTableSnapshotContext>) override { Y_TABLET_ERROR("Not supported"); }
     void DropSnapshot(TIntrusivePtr<TTableSnapshotContext>) override { Y_TABLET_ERROR("Not supported"); }
     void MoveSnapshot(const TTableSnapshotContext&, ui32, ui32) override { Y_TABLET_ERROR("Not supported"); }
     void ClearSnapshot(const TTableSnapshotContext&) override { Y_TABLET_ERROR("Not supported"); }
     void LoanTable(ui32, const TString&) override { Y_TABLET_ERROR("Not supported"); }
+    void AttachPart(ui32, THolder<TDirectPartResult>) override { Y_TABLET_ERROR("Not supported"); }
     void CleanupLoan(const TLogoBlobID&, ui64) override { Y_TABLET_ERROR("Not supported"); }
     void ConfirmLoan(const TLogoBlobID&, const TLogoBlobID&) override { Y_TABLET_ERROR("Not supported"); }
     void EnableReadMissingReferences() override { Y_TABLET_ERROR("Not supported"); }
     void DisableReadMissingReferences() override { Y_TABLET_ERROR("Not supported"); }
     ui64 MissingReferencesSize() const override { Y_TABLET_ERROR("Not supported"); }
+    void MoveData(TEvTablet::TEvMoveData::TPtr&) override { Y_TABLET_ERROR("Not supported"); }
+    void StartMoveDataVacuumFromOwner(THashSet<ui32>) override { Y_TABLET_ERROR("Not supported"); }
 
 private:
     void ScheduleProcessPending() {
@@ -370,12 +377,12 @@ private:
     NTable::TDatabase DB;
     TDryRunPages Pages;
     TDryRunStats Stats;
-    
+
     bool ProcessPendingScheduled = false;
     TDeque<TAutoPtr<ITransaction>> PendingTx;
 };
 
-class TRecoveryShard : public TActor<TRecoveryShard>, public TTabletExecutedFlat {
+class TRecoveryShard : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TRecoveryShard>>, public TTabletExecutedFlat {
 public:
     friend class TTxUploadSchema;
     friend class TTxUploadSnapshot;
@@ -385,8 +392,15 @@ public:
     ITransaction *CreateTxUploadSnapshot(TEvSnapshotData::TPtr ev, size_t startLine = 0);
     ITransaction *CreateTxUploadChangelog(TEvChangelogData::TPtr ev, size_t startLine = 0);
 
+    NActors::NStructuredLog::TStructuredMessage LogPrefix() const {
+        return YDB_LOG_CREATE_MESSAGE(
+            {"actorClassName", "TRecoveryShard"},
+            {"selfId", SelfId()},
+            {"tabletId", TabletID()});
+    }
+
     explicit TRecoveryShard(const TActorId &tablet, TTabletStorageInfo *info)
-        : TActor(&TThis::StateWork)
+        : TTabletActor(&TThis::StateWork)
         , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
     {}
 
@@ -416,6 +430,8 @@ public:
     void DefaultSignalTabletActive(const TActorContext &) override {}
 
     STFUNC(StateWork) {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix(),
+            {"actorState", "StateWork"});
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvRestoreBackup, Handle);
             hFunc(TEvBackupReaderResult, Handle);
@@ -442,6 +458,9 @@ public:
 
     void Handle(TEvBackupInfo::TPtr& ev, const TActorContext& ctx) {
         TotalBytes = ev->Get()->TotalBytes;
+        YDB_LOG_DEBUG("Backup info",
+            {"totalBytes", TotalBytes},
+            {"dryRun", DryRun});
 
         if (DryRun) {
             auto* dryRunExec = new TDryRunExecutor(TabletID());
@@ -455,18 +474,27 @@ public:
     }
 
     void Handle(TEvSchemaData::TPtr& ev) {
+        YDB_LOG_DEBUG("Uploading schema");
         Execute(CreateTxUploadSchema(ev));
     }
 
     void Handle(TEvSnapshotData::TPtr& ev) {
+        YDB_LOG_DEBUG("Uploading snapshot",
+            {"table", ev->Get()->TableName});
         Execute(CreateTxUploadSnapshot(ev));
     }
 
     void Handle(TEvChangelogData::TPtr& ev) {
+        YDB_LOG_DEBUG("Uploading changelog",
+            {"lines", ev->Get()->Lines.size()});
         Execute(CreateTxUploadChangelog(ev));
     }
 
     void StartRestore(const TString& backupPath, TActorId subscriber = {}, bool skipChecksumValidation = false, bool dryRun = false) {
+        YDB_LOG_NOTICE("Starting restore",
+            {"path", backupPath},
+            {"skipChecksum", skipChecksumValidation},
+            {"dryRun", dryRun});
         RestoreState = ERestoreState::InProgress;
         SkipChecksumValidation = skipChecksumValidation;
         DryRun = dryRun;
@@ -480,12 +508,17 @@ public:
     void CompleteRestore(bool success, const TString& error) {
         if (success) {
             if (error) {
+                YDB_LOG_NOTICE("Restore completed with warning",
+                    {"error", error});
                 RestoreState = ERestoreState::DoneWithWarning;
                 Error = error;
             } else {
+                YDB_LOG_NOTICE("Restore completed");
                 RestoreState = ERestoreState::Done;
             }
         } else {
+            YDB_LOG_ERROR("Restore failed",
+                {"error", error});
             RestoreState = ERestoreState::Error;
             Error = error;
         }
@@ -572,10 +605,20 @@ public:
 
         auto cgi = ev->Get()->Cgi();
         if (const auto& path = cgi.Get("restoreBackup")) {
-            if (RestoreState == ERestoreState::NotStarted) {
-                bool skipChecksum = cgi.Has("skipChecksumValidation");
-                bool dryRun = cgi.Has("dryRun");
-                StartRestore(path, {}, skipChecksum, dryRun);
+            if (ev->Get()->GetMethod() == HTTP_METHOD_POST) {
+                if (RestoreState == ERestoreState::NotStarted) {
+                    bool skipChecksum = cgi.Has("skipChecksumValidation");
+                    bool dryRun = cgi.Has("dryRun");
+                    StartRestore(path, {}, skipChecksum, dryRun);
+                }
+            } else {
+                ctx.Send(ev->Sender, new NMon::TEvRemoteBinaryInfoRes(
+                    "HTTP/1.1 405 Method Not Allowed\r\n"
+                    "Content-Type: text/plain\r\n"
+                    "Allow: POST\r\n"
+                    "\r\n"
+                    "restoreBackup requires POST"));
+                return true;
             }
         }
 
@@ -659,9 +702,8 @@ public:
                             }
 
                             $.ajax({
-                                type: "GET",
-                                url: window.location.href,
-                                data: form.serialize(),
+                                type: "POST",
+                                url: window.location.href + '&' + form.serialize(),
                                 success: function(response) {
                                     $('body').html(response);
                                 },
@@ -747,6 +789,8 @@ private:
 
 class TTxUploadSchema : public TTransactionBase<TRecoveryShard> {
 public:
+    NActors::NStructuredLog::TStructuredMessage LogPrefix() const { return Self->LogPrefix(); }
+
     TTxUploadSchema(TRecoveryShard* self, TEvSchemaData::TPtr& schema)
         : TBase(self)
         , Schema(schema)
@@ -771,6 +815,8 @@ public:
 
     void Complete(const TActorContext& ctx) override {
         if (Error) {
+            YDB_LOG_ERROR("Schema upload failed",
+                {"error", Error});
             Self->CompleteRestore(false, Error);
             ctx.Send(Schema->Sender, new TEvDataAck(false, Error));
         } else {
@@ -785,6 +831,8 @@ private:
 
 class TTxUploadSnapshot : public TTransactionBase<TRecoveryShard> {
 public:
+    NActors::NStructuredLog::TStructuredMessage LogPrefix() const { return Self->LogPrefix(); }
+
     TTxUploadSnapshot(TRecoveryShard* self, TEvSnapshotData::TPtr& snapshot, size_t startLine)
         : TBase(self)
         , Snapshot(snapshot)
@@ -812,7 +860,8 @@ public:
 
             try {
                 NJson::TJsonValue json;
-                NJson::ReadJsonTree(line, &json, true);
+                auto config = NFormats::DefaultJsonReaderConfig();
+                NJson::ReadJsonTree(line, &config, &json, true);
                 UploadData(json, &table, NTable::ERowOp::Upsert, Pool, txc, Self->DryRun);
 
                 processedBytes += line.size() + 1; // +1 for newline
@@ -829,6 +878,8 @@ public:
 
         if (i < Snapshot->Get()->Lines.size()) {
             // Start new tx to upload the rest data
+            YDB_LOG_DEBUG("Snapshot upload partial, continuing",
+                {"line", i});
             Self->Execute(Self->CreateTxUploadSnapshot(std::move(Snapshot), i));
             Result.PartialDone(processedBytes);
         } else {
@@ -839,11 +890,15 @@ public:
 
     void Complete(const TActorContext& ctx) override {
         if (Result.IsDone()) {
+            YDB_LOG_DEBUG("Snapshot chunk uploaded",
+                {"bytes", Result.GetProcessedBytes()});
             Self->ProcessedBytes += Result.GetProcessedBytes();
             ctx.Send(Snapshot->Sender, new TEvDataAck(true));
         } else if (Result.IsPartialDone()) {
             Self->ProcessedBytes += Result.GetProcessedBytes();
-         } else if (Result.IsError()) {
+        } else if (Result.IsError()) {
+            YDB_LOG_ERROR("Snapshot upload failed",
+                {"error", Result.GetErrorMessage()});
             Self->CompleteRestore(false, Result.GetErrorMessage());
             ctx.Send(Snapshot->Sender, new TEvDataAck(false, Result.GetErrorMessage()));
         }
@@ -858,6 +913,8 @@ private:
 
 class TTxUploadChangelog : public TTransactionBase<TRecoveryShard> {
 public:
+    NActors::NStructuredLog::TStructuredMessage LogPrefix() const { return Self->LogPrefix(); }
+
     TTxUploadChangelog(TRecoveryShard* self, TEvChangelogData::TPtr& changelog, size_t startLine)
         : TBase(self)
         , Changelog(changelog)
@@ -878,7 +935,8 @@ public:
 
             NJson::TJsonValue json;
             try {
-                NJson::ReadJsonTree(line, &json, true);
+                auto config = NFormats::DefaultJsonReaderConfig();
+                NJson::ReadJsonTree(line, &config, &json, true);
             } catch (const std::exception& e) {
                 Result.Error(TStringBuilder() << "Failed to parse changelog: " << e.what() << ", line: " << line);
                 return true;
@@ -950,6 +1008,8 @@ public:
 
         if (i < Changelog->Get()->Lines.size()) {
             // Start new tx to upload the rest data
+            YDB_LOG_DEBUG("Changelog upload partial, continuing",
+                {"line", i});
             Self->Execute(Self->CreateTxUploadChangelog(std::move(Changelog), i));
             Result.PartialDone(processedBytes);
         } else {
@@ -959,12 +1019,16 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-         if (Result.IsDone()) {
+        if (Result.IsDone()) {
+            YDB_LOG_DEBUG("Changelog chunk uploaded",
+                {"bytes", Result.GetProcessedBytes()});
             Self->ProcessedBytes += Result.GetProcessedBytes();
             ctx.Send(Changelog->Sender, new TEvDataAck(true));
         } else if (Result.IsPartialDone()) {
             Self->ProcessedBytes += Result.GetProcessedBytes();
         } else if (Result.IsError()) {
+            YDB_LOG_ERROR("Changelog upload failed",
+                {"error", Result.GetErrorMessage()});
             Self->CompleteRestore(true, Result.GetErrorMessage()); // changelog errors are warnings
             ctx.Send(Changelog->Sender, new TEvDataAck(false, Result.GetErrorMessage()));
         }
@@ -1004,7 +1068,18 @@ public:
         , SkipChecksumValidation(skipChecksumValidation)
     {}
 
+    NActors::NStructuredLog::TStructuredMessage LogPrefix() const {
+        return YDB_LOG_CREATE_MESSAGE(
+            {"actorClassName", "TBackupReader"},
+            {"selfId", SelfId()},
+            {"expectedTabletId", ExpectedTabletId});
+    }
+
     void Bootstrap() {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix());
+        YDB_LOG_NOTICE("Validating backup",
+            {"path", BackupPath});
+
         if (!BackupPath.Exists()) {
             return SendResultAndDie(false, TStringBuilder() << "Backup dir doesn't exist: " << BackupPath);
         }
@@ -1024,11 +1099,15 @@ public:
             return SendResultAndDie(false, TStringBuilder() << "Cannot calculate total size: " << e.what());
         }
 
+        YDB_LOG_NOTICE("Backup validated",
+            {"totalBytes", totalBytes});
         Send(Owner, new TEvBackupInfo(totalBytes));
         Become(&TThis::StateWork);
     }
 
     STATEFN(StateWork) {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix(),
+            {"actorState", "StateWork"});
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvReadBackup, Handle);
             hFunc(TEvDataAck, Handle);
@@ -1037,6 +1116,7 @@ public:
     }
 
     void Handle(TEvReadBackup::TPtr&) {
+        YDB_LOG_DEBUG("Sending schema data");
         try {
             TString schemaData = TFileInput(SchemaFilePath).ReadAll();
             Send(Owner, new TEvSchemaData(std::move(schemaData)));
@@ -1069,6 +1149,8 @@ public:
                         CurrentTableName = CurrentTableName.substr(0, CurrentTableName.size() - 5);
                     }
 
+                    YDB_LOG_DEBUG("Processing snapshot file",
+                        {"path", CurrentFilePath});
                     try {
                         CurrentFileInput = MakeHolder<TFileInput>(CurrentFilePath, 1_MB);
                     } catch (const TIoException& e) {
@@ -1079,6 +1161,7 @@ public:
                     CurrentTableName.clear();
                     ChangelogProcessed = true;
 
+                    YDB_LOG_DEBUG("Processing changelog");
                     try {
                         CurrentFileInput = MakeHolder<TFileInput>(CurrentFilePath, 1_MB);
                     } catch (const TIoException& e) {
@@ -1086,6 +1169,7 @@ public:
                     }
                 } else {
                     // All files processed
+                    YDB_LOG_DEBUG("All files processed");
                     return SendResultAndDie(true);
                 }
             }
@@ -1119,16 +1203,17 @@ public:
     }
 
     bool ValidateSnapshot() {
+        YDB_LOG_DEBUG("Validating snapshot");
         if (!SnapshotDirPath.Exists()) {
             SendResultAndDie(false, TStringBuilder() << "Snapshot dir doesn't exist: " << SnapshotDirPath);
             return false;
         }
- 
+
         if (!SchemaFilePath.Exists()) {
             SendResultAndDie(false, TStringBuilder() << "Snapshot schema file doesn't exist: " << SchemaFilePath);
             return false;
         }
-    
+
         auto manifestFile = SnapshotDirPath.Child("manifest.json");
         if (!manifestFile.Exists()) {
             SendResultAndDie(false, TStringBuilder() << "Manifest file doesn't exist: " << manifestFile);
@@ -1266,6 +1351,8 @@ public:
                                              << ", got " << actualFileSha256);
                     return false;
                 }
+                YDB_LOG_DEBUG("Checksum validated",
+                    {"file", name});
             }
         }
 
@@ -1273,6 +1360,7 @@ public:
     }
 
     bool ValidateChangelog() {
+        YDB_LOG_DEBUG("Validating changelog");
         if (!ChangelogFilePath.Exists()) {
             SendResultAndDie(false, TStringBuilder()
                 << "Changelog file doesn't exist: " << ChangelogFilePath);
@@ -1337,6 +1425,7 @@ public:
             return false;
         }
 
+        YDB_LOG_DEBUG("Changelog validated");
         return true;
     }
 
@@ -1345,13 +1434,14 @@ public:
     {
         NJson::TJsonValue json;
         try {
-            NJson::ReadJsonTree(line, &json, true);
+            auto config = NFormats::DefaultJsonReaderConfig();
+            NJson::ReadJsonTree(line, &config, &json, true);
         } catch (const std::exception& e) {
             error = TStringBuilder()
                 << "Failed to parse changelog line " << line << ": " << e.what()
                 << ", last valid line: " << lastValidLine;
             return false;
-        }   
+        }
 
         if (!json.Has("prev_sha256") || !json["prev_sha256"].IsString()) {
             error = TStringBuilder()
@@ -1390,6 +1480,10 @@ public:
     }
 
     void SendResultAndDie(bool success, const TString& error = "") {
+        if (!success) {
+            YDB_LOG_ERROR("Failed",
+                {"error", error});
+        }
         Send(Owner, new TEvBackupReaderResult(success, error));
         PassAway();
     }

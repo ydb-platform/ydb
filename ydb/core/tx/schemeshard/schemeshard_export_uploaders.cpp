@@ -3,7 +3,9 @@
 #include "schemeshard.h"
 #include "schemeshard_xxport__helpers.h"
 
+#include <ydb/public/api/protos/ydb_coordination.pb.h>
 #include <ydb/public/api/protos/ydb_export.pb.h>
+#include <ydb/public/api/protos/ydb_rate_limiter.pb.h>
 #include <ydb/public/lib/ydb_cli/dump/files/files.h>
 
 #include <ydb/core/backup/common/checksum.h>
@@ -11,22 +13,61 @@
 #include <ydb/core/backup/common/fields_wrappers.h>
 #include <ydb/core/backup/common/metadata.h>
 #include <ydb/core/base/appdata_fwd.h>
+#include <ydb/core/base/path.h>
+#include <ydb/core/base/tablet_pipe.h>
+#include <ydb/core/kesus/tablet/events.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/tx/datashard/export_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard_export_helpers.h>
+#include <ydb/core/tx/schemeshard/schemeshard_info_types.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/schemeshard_scheme_builders.h>
 #include <ydb/core/wrappers/abstract.h>
 #include <ydb/core/wrappers/retry_policy.h>
 #include <ydb/core/wrappers/s3_storage_config.h>
 #include <ydb/core/wrappers/s3_wrapper.h>
+#include <ydb/core/ydb_convert/kesus_description.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/backup/proto/proto.h>
 
 #include <library/cpp/json/json_writer.h>
 
+#include <util/string/cast.h>
+#include <util/string/printf.h>
+
+#include <algorithm>
+#include <type_traits>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::EXPORT
+
 namespace NKikimr::NSchemeShard {
+
+namespace {
+
+template <typename TSettings>
+TString GetSchemeDestinationPrefix(const TSettings& settings, ui32 itemIdx) {
+    if (itemIdx < ui32(settings.items_size())) {
+        const TString itemDest = NBackup::NFieldsWrappers::GetItemDestination(settings.items(itemIdx));
+        if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToFsSettings>) {
+            return CanonizePath(TStringBuilder() << settings.base_path() << "/" << itemDest);
+        }
+        return itemDest;
+    }
+    return NBackup::NFieldsWrappers::GetCommonDestination(settings);
+}
+
+TMaybe<NBackup::TEncryptionIV> MakeSchemeFileIV(
+    const TMaybe<NBackup::TEncryptionIV>& itemIV, NBackup::EBackupFileType fileType, ui32 fileIndex = 0)
+{
+    if (itemIV) {
+        return NBackup::TEncryptionIV::Combine(*itemIV, fileType, 0 /* backupItemNumber: already combined */, fileIndex /* shardNumber */);
+    }
+    return Nothing();
+}
+
+} // anonymous namespace
 
 template <class TDerived, class TSettings>
 class TExportFilesUploader: public TActorBootstrapped<TDerived> {
@@ -42,17 +83,23 @@ protected:
 
 protected:
     TExportFilesUploader(const TSettings& settings, const TString& destinationPrefix)
-        : Settings(settings)
+        : NumberOfRetries(settings.number_of_retries())
         , DestinationPrefix(destinationPrefix)
         , ExternalStorageConfig(NWrappers::IExternalStorageConfig::Construct(AppData()->AwsClientConfig, settings))
     {
-        if (Settings.has_encryption_settings()) {
-            Key = NBackup::TEncryptionKey(Settings.encryption_settings().symmetric_key().key());
+        if (settings.has_encryption_settings()) {
+            EncryptionAlgorithm = settings.encryption_settings().encryption_algorithm();
+            Key = NBackup::TEncryptionKey(settings.encryption_settings().symmetric_key().key());
         }
     }
 
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
         return NKikimrServices::TActivity::EXPORT_UPLOADER_ACTOR;
+    }
+
+    TString GetObjectKey(TStringBuf path, bool addEncryptionSuffix = false) const {
+        return TStringBuilder() << NBackup::NormalizeExportPrefix(DestinationPrefix) << '/' << path
+            << (addEncryptionSuffix ? ".enc" : "");
     }
 
     // Adds a file to queue.
@@ -65,18 +112,18 @@ protected:
     {
         if (iv) {
             if (!Key) {
-                Fail(TStringBuilder() << "Internal error: no encryption key");
+                Fail(TStringBuilder() << GetObjectKey(filePath, true) << ": internal error: no encryption key");
                 return false;
             }
             filePath += ".enc";
             try {
                 TBuffer encContent = NBackup::TEncryptedFileSerializer::EncryptFullFile(
-                    Settings.encryption_settings().encryption_algorithm(),
+                    EncryptionAlgorithm,
                     *Key, *iv,
                     content);
                 content.assign(encContent.Data(), encContent.Size());
             } catch (const std::exception& ex) {
-                Fail(TStringBuilder() << "Failed to encrypt " << filePath << ": " << ex.what());
+                Fail(TStringBuilder() << GetObjectKey(filePath) << ": failed to encrypt: " << ex.what());
                 return false;
             }
         }
@@ -107,10 +154,7 @@ protected:
 
         const TFileUpload& upload = Files.front();
 
-        TStringBuilder path;
-        path << NBackup::NormalizeExportPrefix(DestinationPrefix) << '/' << upload.Path;
-
-        auto request = Aws::S3::Model::PutObjectRequest().WithKey(path);
+        auto request = Aws::S3::Model::PutObjectRequest().WithKey(GetObjectKey(upload.Path));
 
         this->Send(StorageOperator, new TEvExternalStorage::TEvPutObjectRequest(request, TString(upload.Content)));
     }
@@ -119,9 +163,10 @@ protected:
         const auto& result = ev->Get()->Result;
         TFileUpload& upload = Files.front();
 
-        LOG_D("Put file response " << upload.Path
-            << ", self: " << this->SelfId()
-            << ", result: " << result
+        YDB_LOG_DEBUG("Put file response " << upload.Path,
+            {"self", this->SelfId()},
+            {"key", GetObjectKey(upload.Path)},
+            {"result", result},
         );
 
         if (!result.IsSuccess()) {
@@ -133,10 +178,10 @@ protected:
     }
 
     void RetryOrFinish(const Aws::S3::S3Error& error, TFileUpload& upload) {
-        if (upload.Attempt < Settings.number_of_retries() && NWrappers::ShouldRetry(error)) {
+        if (upload.Attempt < NumberOfRetries && NWrappers::ShouldRetry(error)) {
             Retry(upload);
         } else {
-            Fail(TStringBuilder() << upload.Path << ". S3 error: " << error.GetMessage());
+            Fail(TStringBuilder() << GetObjectKey(upload.Path) << ": " << LogPrefix() << " error: " << error.GetMessage());
         }
     }
 
@@ -169,9 +214,15 @@ protected:
         IActor::PassAway();
     }
 
+public:
+    static constexpr TStringBuf LogPrefix() {
+        return NBackup::NFieldsWrappers::GetStorageName<TSettings>();
+    }
+
 private:
-    TSettings Settings;
+    const ui32 NumberOfRetries;
     TString DestinationPrefix;
+    TString EncryptionAlgorithm;
     TMaybe<NBackup::TEncryptionKey> Key;
     NWrappers::IExternalStorageConfig::TPtr ExternalStorageConfig;
     TActorId StorageOperator;
@@ -183,11 +234,329 @@ private:
 };
 
 template <typename TSettings>
+class TExportCompletionUploader
+    : public TExportFilesUploader<TExportCompletionUploader<TSettings>, TSettings>
+{
+public:
+    TExportCompletionUploader(
+            TActorId schemeShard,
+            ui64 exportId,
+            ui32 itemIdx,
+            const TSettings& settings,
+            const TString& destinationPrefix,
+            const TString& checksumJson,
+            bool enableChecksums,
+            const TMaybe<NBackup::TEncryptionIV>& iv)
+        : TExportFilesUploader<TExportCompletionUploader, TSettings>(settings, destinationPrefix)
+        , SchemeShard(schemeShard)
+        , ExportId(exportId)
+        , ItemIdx(itemIdx)
+        , EnableChecksums(enableChecksums)
+        , IV(iv)
+        , ChecksumJson(checksumJson)
+    {}
+
+    void Bootstrap() {
+        this->Become(&TExportCompletionUploader::StateWait);
+    }
+
+private:
+    bool AddTableChecksumFile() {
+        if (!ChecksumJson) {
+            return true;
+        }
+        const TString fileName = NBackup::TableChecksumFileName;
+        return this->AddFile(
+            fileName, ChecksumJson, MakeSchemeFileIV(IV, NBackup::EBackupFileType::TableChecksum))
+            && (!EnableChecksums
+                || this->AddFile(
+                    NBackup::ChecksumKey(fileName),
+                    NBackup::ComputeChecksum(ChecksumJson) + " " + fileName));
+    }
+
+    void Upload() {
+        try {
+            if (!AddTableChecksumFile()) {
+                return;
+            }
+            if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToS3Settings>) {
+                const TString marker(ItemIdx == Max<ui32>() ? NBackup::ExportCompleteFileName : ExportDataCompleteFileName);
+                NJson::TJsonValue content(NJson::JSON_MAP);
+                content["version"] = 1;
+                content["export_id"] = ToString(ExportId);
+                if (!this->AddFile(marker, NJson::WriteJson(content, false, true))) {
+                    return;
+                }
+            }
+            this->UploadFiles();
+        } catch (const std::exception& e) {
+            this->Fail(e.what());
+        }
+    }
+
+    void OnFilesUploaded(bool success, const TString& error) override {
+        TString issue;
+        if (!success) {
+            issue = TStringBuilder() << "Data uploaded, but completion marker publication failed: " << error;
+        }
+
+        this->Send(
+            SchemeShard,
+            new TEvPrivate::TEvExportCompletionUploadResult(ExportId, ItemIdx, success, issue));
+        this->PassAway();
+    }
+
+    STATEFN(StateWait) {
+        switch (ev->GetTypeRewrite()) {
+            sFunc(TEvents::TEvWakeup, Upload);
+            sFunc(TEvents::TEvPoisonPill, this->PassAway);
+        }
+    }
+
+    const TActorId SchemeShard;
+    const ui64 ExportId;
+    const ui32 ItemIdx;
+    const bool EnableChecksums;
+    const TMaybe<NBackup::TEncryptionIV> IV;
+    const TString ChecksumJson;
+};
+
+template <typename TSettings>
+IActor* CreateExportCompletionUploader(
+    TActorId schemeShard,
+    ui64 exportId,
+    ui32 itemIdx,
+    const TSettings& settings,
+    const TString& destinationPrefix,
+    const TString& checksumJson,
+    bool enableChecksums,
+    const TMaybe<NBackup::TEncryptionIV>& iv)
+{
+    return new TExportCompletionUploader<TSettings>(
+        schemeShard, exportId, itemIdx, settings, destinationPrefix, checksumJson, enableChecksums, iv);
+}
+
+template IActor* CreateExportCompletionUploader(
+    TActorId,
+    ui64,
+    ui32,
+    const Ydb::Export::ExportToS3Settings&,
+    const TString&,
+    const TString&,
+    bool,
+    const TMaybe<NBackup::TEncryptionIV>&);
+template IActor* CreateExportCompletionUploader(
+    TActorId,
+    ui64,
+    ui32,
+    const Ydb::Export::ExportToFsSettings&,
+    const TString&,
+    const TString&,
+    bool,
+    const TMaybe<NBackup::TEncryptionIV>&);
+
+class TKesusResourcesDescriber: public TActorBootstrapped<TKesusResourcesDescriber> {
+public:
+    enum class EKind {
+        RateLimiterResources,
+        Semaphores,
+    };
+
+    TKesusResourcesDescriber(TActorId owner, ui64 kesusTabletId, EKind kind = EKind::RateLimiterResources)
+        : Owner(owner)
+        , KesusTabletId(kesusTabletId)
+        , Kind(kind)
+    {}
+
+    static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
+        return NKikimrServices::TActivity::EXPORT_UPLOADER_ACTOR;
+    }
+
+    void Bootstrap() {
+        Deadline = Now() + TDuration::Minutes(1);
+        Schedule(TDuration::Minutes(1), new TEvPrivate::TEvExportKesusTimeout());
+        DescribeResources();
+    }
+
+private:
+    void DescribeResources() {
+        if (Now() >= Deadline) {
+            return HandleTimeout();
+        }
+
+        NTabletPipe::TClientConfig pipeConfig;
+        pipeConfig.RetryPolicy = {.RetryLimitCount = 3};
+        KesusPipe = Register(NTabletPipe::CreateClient(SelfId(), KesusTabletId, pipeConfig));
+
+        Become(&TKesusResourcesDescriber::StateDescribeResources);
+        if (Kind == EKind::Semaphores) {
+            NTabletPipe::SendData(SelfId(), KesusPipe, new NKesus::TEvKesus::TEvDescribeSemaphores(), ++RequestCookie);
+            return;
+        }
+
+        // An empty path/id filter with Recursive=true describes the entire resource tree
+        // in one Kesus transaction, including children and their original properties.
+        auto request = MakeHolder<NKesus::TEvKesus::TEvDescribeQuoterResources>();
+        request->Record.SetRecursive(true);
+        NTabletPipe::SendData(SelfId(), KesusPipe, request.Release(), ++RequestCookie);
+    }
+
+    void HandleResources(NKesus::TEvKesus::TEvDescribeQuoterResourcesResult::TPtr& ev) {
+        // A response sent before a pipe failure may arrive after reconnection.
+        if (Kind != EKind::RateLimiterResources || ev->Cookie != RequestCookie) {
+            return;
+        }
+        ClosePipe();
+
+        const auto& record = ev->Get()->Record;
+        if (record.GetError().GetStatus() != Ydb::StatusIds::SUCCESS) {
+            return Finish(false, {}, TStringBuilder() << "Cannot describe coordination node resources: "
+                << record.GetError().ShortDebugString());
+        }
+
+        TVector<Ydb::RateLimiter::Resource> resources;
+        resources.reserve(record.ResourcesSize());
+        for (const auto& resource : record.GetResources()) {
+            FillRateLimiterDescription(resources.emplace_back(), resource);
+        }
+
+        // A parent path is a proper prefix of its children, so it sorts before them.
+        std::sort(resources.begin(), resources.end(), [](const auto& lhs, const auto& rhs) {
+            return lhs.resource_path() < rhs.resource_path();
+        });
+
+        Finish(true, std::move(resources), {});
+    }
+
+    void HandleSemaphores(NKesus::TEvKesus::TEvDescribeSemaphoresResult::TPtr& ev) {
+        if (Kind != EKind::Semaphores || ev->Cookie != RequestCookie) {
+            return;
+        }
+        auto& record = ev->Get()->Record;
+        if (record.GetError().GetStatus() != Ydb::StatusIds::SUCCESS) {
+            return Finish(false, {}, TStringBuilder() << "Cannot describe coordination node semaphores: "
+                << record.GetError().ShortDebugString());
+        }
+        auto result = MakeHolder<TEvPrivate::TEvKesusSemaphoresDescribeResult>();
+        result->Success = true;
+        result->Semaphores.reserve(record.SemaphoresSize());
+        for (auto& semaphore : *record.MutableSemaphores()) {
+            result->Semaphores.push_back(std::move(semaphore));
+        }
+        // The source is a hash map; use names for reproducible file numbering.
+        std::sort(result->Semaphores.begin(), result->Semaphores.end(), [](const auto& lhs, const auto& rhs) {
+            return lhs.GetName() < rhs.GetName();
+        });
+        Send(Owner, result.Release());
+        PassAway();
+    }
+
+    void HandleConnected(TEvTabletPipe::TEvClientConnected::TPtr& ev) {
+        if (ev->Get()->ClientId == KesusPipe && ev->Get()->Status != NKikimrProto::OK) {
+            if (ev->Get()->Dead) {
+                return Finish(false, {}, "Coordination node tablet does not exist");
+            }
+            Retry("Failed to connect to coordination node");
+        }
+    }
+
+    void HandleDestroyed(TEvTabletPipe::TEvClientDestroyed::TPtr& ev) {
+        if (ev->Get()->ClientId == KesusPipe) {
+            Retry("Connection to coordination node was lost");
+        }
+    }
+
+    void Retry(TStringBuf reason) {
+        ClosePipe();
+        const auto now = Now();
+        if (now >= Deadline) {
+            return HandleTimeout();
+        }
+
+        const auto delay = Min(RetryDelay, Deadline - now);
+        YDB_LOG_WARN("Retry describing coordination node resources",
+            {"self", SelfId()},
+            {"kesusTabletId", KesusTabletId},
+            {"reason", reason},
+            {"delay", delay},
+        );
+        Become(&TKesusResourcesDescriber::StateWaitRetry);
+        Schedule(delay, new TEvents::TEvWakeup());
+        RetryDelay = Min(RetryDelay * 2, TDuration::Seconds(5));
+    }
+
+    void HandleTimeout() {
+        Finish(false, {}, "Timed out waiting for coordination node resources");
+    }
+
+    void ClosePipe() {
+        if (KesusPipe) {
+            NTabletPipe::CloseClient(SelfId(), KesusPipe);
+            KesusPipe = {};
+        }
+    }
+
+    void PassAway() override {
+        ClosePipe();
+        IActor::PassAway();
+    }
+
+    void Finish(bool success, TVector<Ydb::RateLimiter::Resource> resources, TString error) {
+        YDB_LOG_INFO("Finish describing coordination node resources",
+            {"self", SelfId()},
+            {"kesusTabletId", KesusTabletId},
+            {"success", success},
+            {"error", error},
+        );
+        if (Kind == EKind::Semaphores) {
+            auto result = MakeHolder<TEvPrivate::TEvKesusSemaphoresDescribeResult>();
+            result->Error = std::move(error);
+            Send(Owner, result.Release());
+        } else {
+            Send(Owner, new TEvPrivate::TEvKesusResourcesDescribeResult(success, std::move(resources), std::move(error)));
+        }
+        PassAway();
+    }
+
+    STATEFN(StateDescribeResources) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(NKesus::TEvKesus::TEvDescribeQuoterResourcesResult, HandleResources);
+            hFunc(NKesus::TEvKesus::TEvDescribeSemaphoresResult, HandleSemaphores);
+            hFunc(TEvTabletPipe::TEvClientConnected, HandleConnected);
+            hFunc(TEvTabletPipe::TEvClientDestroyed, HandleDestroyed);
+            sFunc(TEvPrivate::TEvExportKesusTimeout, HandleTimeout);
+            sFunc(TEvents::TEvPoisonPill, PassAway);
+        }
+    }
+
+    STATEFN(StateWaitRetry) {
+        switch (ev->GetTypeRewrite()) {
+            sFunc(TEvents::TEvWakeup, DescribeResources);
+            sFunc(TEvPrivate::TEvExportKesusTimeout, HandleTimeout);
+            sFunc(TEvents::TEvPoisonPill, PassAway);
+        }
+    }
+
+    const TActorId Owner;
+    const ui64 KesusTabletId;
+    TActorId KesusPipe;
+    ui64 RequestCookie = 0;
+    TInstant Deadline;
+    TDuration RetryDelay = TDuration::MilliSeconds(100);
+    const EKind Kind;
+}; // TKesusResourcesDescriber
+
+template <typename TSettings>
 class TSchemeUploader: public TExportFilesUploader<TSchemeUploader<TSettings>, TSettings> {
     using TThis = TSchemeUploader;
+    using TBase = TExportFilesUploader<TThis, TSettings>;
 
     void GetDescription() {
-        this->Send(SchemeShard, new TEvSchemeShard::TEvDescribeScheme(SourcePathId));
+        auto request = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(SourcePathId);
+        if (PathType == NKikimrSchemeOp::EPathTypeSecret) {
+            request->Record.MutableOptions()->SetReturnSecretValue(true);
+        }
+        this->Send(SchemeShard, request.Release());
         this->Become(&TThis::StateDescribe);
     }
 
@@ -216,9 +585,9 @@ class TSchemeUploader: public TExportFilesUploader<TSchemeUploader<TSettings>, T
     void HandleSchemeDescription(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
         const auto& describeResult = ev->Get()->GetRecord();
 
-        LOG_D("HandleSchemeDescription"
-            << ", self: " << this->SelfId()
-            << ", status: " << describeResult.GetStatus()
+        YDB_LOG_DEBUG("HandleSchemeDescription",
+            {"self", this->SelfId()},
+            {"status", describeResult.GetStatus()},
         );
 
         if (describeResult.GetStatus() != TEvSchemeShard::EStatus::StatusSuccess) {
@@ -231,74 +600,147 @@ class TSchemeUploader: public TExportFilesUploader<TSchemeUploader<TSettings>, T
         }
 
         if (auto permissions = NDataShard::GenYdbPermissions(describeResult.GetPathDescription())) {
-            google::protobuf::TextFormat::PrintToString(permissions.GetRef(), &Permissions);
+            Y_ENSURE(NYdb::NBackup::PrintProto(permissions.GetRef(), Permissions));
         } else {
-            return Finish(false, "cannot infer permissions");
+            return Finish(false, TStringBuilder() << this->GetObjectKey("permissions.pb", IV.Defined()) << ": cannot infer permissions");
         }
 
+        if (PathType == NKikimrSchemeOp::EPathTypeKesus) {
+            KesusTabletId = describeResult.GetPathDescription().GetKesus().GetKesusTabletId();
+            if (!KesusTabletId) {
+                return Finish(false, "Coordination node tablet id is missing");
+            }
+
+            ResourcesDescriber = this->Register(new TKesusResourcesDescriber(this->SelfId(), KesusTabletId));
+            this->Become(&TThis::StateWaitResources);
+        } else {
+            StartUploadFiles();
+        }
+    }
+
+    void HandleResources(TEvPrivate::TEvKesusResourcesDescribeResult::TPtr& ev) {
+        if (ev->Sender != ResourcesDescriber) {
+            return;
+        }
+        ResourcesDescriber = {};
+
+        if (!ev->Get()->Success) {
+            return Finish(false, ev->Get()->Error);
+        }
+
+        KesusResources = std::move(ev->Get()->Resources);
+        ResourcesDescriber = this->Register(new TKesusResourcesDescriber(
+            this->SelfId(), KesusTabletId, TKesusResourcesDescriber::EKind::Semaphores));
+        this->Become(&TThis::StateWaitSemaphores);
+    }
+
+    bool AddFileWithChecksum(const TString& name, const TString& content, NBackup::EBackupFileType fileType, ui32 fileIndex = 0) {
+        return this->AddFile(name, content, MakeSchemeFileIV(IV, fileType, fileIndex))
+            && (!EnableChecksums || this->AddFile(NBackup::ChecksumKey(name), NBackup::ComputeChecksum(content)));
+    }
+
+    void HandleSemaphores(TEvPrivate::TEvKesusSemaphoresDescribeResult::TPtr& ev) {
+        if (ev->Sender != ResourcesDescriber) {
+            return;
+        }
+        ResourcesDescriber = {};
+        auto& result = *ev->Get();
+        if (!result.Success) {
+            return Finish(false, result.Error);
+        }
+        KesusSemaphores = std::move(result.Semaphores);
         StartUploadFiles();
     }
 
     void StartUploadFiles() {
         if (!Scheme) {
-            return Finish(false, "cannot infer scheme");
+            return Finish(false, TStringBuilder() << this->GetObjectKey(FileName, IV.Defined()) << ": cannot infer scheme");
         }
 
-        if (!this->AddFile(FileName, Scheme, MakeIV(SchemeFileType))) {
+        if (!AddFileWithChecksum(FileName, Scheme, SchemeFileType)) {
             return;
         }
 
-        if (EnableChecksums) {
-            if (!this->AddFile(NBackup::ChecksumKey(FileName), NBackup::ComputeChecksum(Scheme))) {
-                return;
+        if (PathType == NKikimrSchemeOp::EPathTypeKesus) {
+            std::vector<NBackup::TRateLimiterResourceMetadata> resources;
+            resources.reserve(KesusResources.size());
+            for (ui32 index = 0; index < KesusResources.size(); ++index) {
+                const TString resourcePath = KesusResources[index].resource_path();
+                const TString exportPrefix = Sprintf("rate_limiter_resources/%03u", index + 1);
+                Ydb::RateLimiter::CreateResourceRequest request;
+                *request.mutable_resource() = std::move(KesusResources[index]);
+                // As in tools dump, paths are supplied by restore, not stored in the request.
+                request.mutable_resource()->clear_resource_path();
+                TString content;
+                if (!NYdb::NBackup::PrintProto(request, content)) {
+                    return Finish(false, "Cannot serialize coordination node resource");
+                }
+                if (!AddFileWithChecksum(exportPrefix + "/" + NYdb::NDump::NFiles::CreateRateLimiter().FileName,
+                        content, NBackup::EBackupFileType::CoordinationNodeCreateRateLimiter, index))
+                {
+                    return;
+                }
+                resources.push_back({.ExportPrefix = exportPrefix, .ResourcePath = resourcePath});
             }
+            // This list replaces the previous attempt's list, including when it is empty.
+            Metadata.SetRateLimiterResources(std::move(resources));
+            KesusResources.clear();
+
+            std::vector<NBackup::TSemaphoreMetadata> semaphores;
+            semaphores.reserve(KesusSemaphores.size());
+            for (ui32 index = 0; index < KesusSemaphores.size(); ++index) {
+                const auto& semaphore = KesusSemaphores[index];
+                const TString prefix = Sprintf("semaphores/%03u", index + 1);
+                Ydb::Coordination::SessionRequest::CreateSemaphore request;
+                request.set_name(semaphore.GetName());
+                request.set_limit(semaphore.GetLimit());
+                request.set_data(semaphore.GetData());
+                TString content;
+                if (!NYdb::NBackup::PrintProto(request, content)) {
+                    return Finish(false, "Cannot serialize coordination node semaphore");
+                }
+                if (!AddFileWithChecksum(prefix + "/create_semaphore.pb",
+                        content, NBackup::EBackupFileType::CoordinationNodeCreateSemaphore, index))
+                {
+                    return;
+                }
+                semaphores.push_back({.ExportPrefix = prefix, .Name = semaphore.GetName()});
+            }
+            Metadata.SetSemaphores(std::move(semaphores));
+            KesusSemaphores.clear();
         }
 
         if (EnablePermissions) {
             if (!Permissions) {
-                return Finish(false, "cannot infer permissions");
+                return Finish(false, TStringBuilder() << this->GetObjectKey("permissions.pb", IV.Defined()) << ": cannot infer permissions");
             }
 
-            if (!this->AddFile("permissions.pb", Permissions, MakeIV(NBackup::EBackupFileType::Permissions))) {
+            if (!AddFileWithChecksum("permissions.pb", Permissions, NBackup::EBackupFileType::Permissions)) {
                 return;
             }
-
-            if (EnableChecksums) {
-                if (!this->AddFile(NBackup::ChecksumKey("permissions.pb"), NBackup::ComputeChecksum(Permissions))) {
-                    return;
-                }
-            }
         }
 
-        if (!Metadata) {
-            return Finish(false, "empty metadata");
-        }
-        if (!this->AddFile("metadata.json", Metadata, IV)) {
+        // Publish the resource list only after all its files and checksums have been uploaded.
+        if (!AddFileWithChecksum("metadata.json", Metadata.Serialize(), NBackup::EBackupFileType::Metadata)) {
             return;
-        }
-
-        if (EnableChecksums) {
-            if (!this->AddFile(NBackup::ChecksumKey("metadata.json"), NBackup::ComputeChecksum(Metadata))) {
-                return;
-            }
         }
 
         this->UploadFiles();
     }
 
-    TMaybe<NBackup::TEncryptionIV> MakeIV(NBackup::EBackupFileType fileType) {
-        TMaybe<NBackup::TEncryptionIV> iv;
-        if (IV) {
-            iv = NBackup::TEncryptionIV::Combine(*IV, fileType, 0 /* backupItemNumber: already combined */, 0 /* shardNumber */);
+    void PassAway() override {
+        if (ResourcesDescriber) {
+            this->Send(ResourcesDescriber, new TEvents::TEvPoisonPill());
+            ResourcesDescriber = {};
         }
-        return iv;
+        TBase::PassAway();
     }
 
     void Finish(bool success = true, const TString& error = TString()) {
-        LOG_I("Finish"
-            << ", self: " << this->SelfId()
-            << ", success: " << success
-            << ", error: " << error
+        YDB_LOG_INFO("Finish",
+            {"self", this->SelfId()},
+            {"success", success},
+            {"error", error},
         );
 
         this->Send(SchemeShard, new TEvPrivate::TEvExportSchemeUploadResult(ExportId, ItemIdx, success, error));
@@ -309,36 +751,31 @@ class TSchemeUploader: public TExportFilesUploader<TSchemeUploader<TSettings>, T
         Finish(success, error);
     }
 
-    static TString GetDestinationPrefix(const TSettings& settings, ui32 itemIdx) {
-        if (itemIdx < ui32(settings.items_size())) {
-            return NBackup::NFieldsWrappers::GetItemDestination(settings.items(itemIdx));
-        }
-        return NBackup::NFieldsWrappers::GetCommonDestination(settings);
-    }
-
 public:
     TSchemeUploader(
         TActorId schemeShard,
         ui64 exportId,
         ui32 itemIdx,
         TPathId sourcePathId,
+        NKikimrSchemeOp::EPathType sourcePathType,
         const TSettings& settings,
         const TString& databaseRoot,
-        const TString& metadata,
+        NBackup::TMetadata metadata,
         bool enablePermissions,
         bool enableChecksums,
         const TMaybe<NBackup::TEncryptionIV>& iv
     )
-        : TExportFilesUploader<TSchemeUploader, TSettings>(settings, GetDestinationPrefix(settings, itemIdx))
+        : TExportFilesUploader<TSchemeUploader, TSettings>(settings, GetSchemeDestinationPrefix(settings, itemIdx))
         , SchemeShard(schemeShard)
         , ExportId(exportId)
         , ItemIdx(itemIdx)
         , SourcePathId(sourcePathId)
+        , PathType(sourcePathType)
         , IV(iv)
         , DatabaseRoot(databaseRoot)
         , EnablePermissions(enablePermissions)
         , EnableChecksums(enableChecksums)
-        , Metadata(metadata)
+        , Metadata(std::move(metadata))
     {
     }
 
@@ -350,6 +787,20 @@ public:
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvSchemeShard::TEvDescribeSchemeResult, HandleSchemeDescription);
             sFunc(TEvents::TEvPoisonPill, this->PassAway);
+        }
+    }
+
+    STATEFN(StateWaitResources) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvPrivate::TEvKesusResourcesDescribeResult, HandleResources);
+            sFunc(TEvents::TEvPoisonPill, PassAway);
+        }
+    }
+
+    STATEFN(StateWaitSemaphores) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvPrivate::TEvKesusSemaphoresDescribeResult, HandleSemaphores);
+            sFunc(TEvents::TEvPoisonPill, PassAway);
         }
     }
 
@@ -370,7 +821,11 @@ private:
     const bool EnablePermissions;
     const bool EnableChecksums;
     TString Permissions;
-    TString Metadata;
+    NBackup::TMetadata Metadata;
+    TActorId ResourcesDescriber;
+    TVector<Ydb::RateLimiter::Resource> KesusResources;
+    TVector<NKikimrKesus::TSemaphoreDescription> KesusSemaphores;
+    ui64 KesusTabletId = 0;
 }; // TSchemeUploader
 
 template <typename TSettings>
@@ -453,6 +908,12 @@ private:
                 .ObjectPath = item.GetSourcePath(),
                 .IV = item.HasIV() ? TMaybe<NBackup::TEncryptionIV>(NBackup::TEncryptionIV::FromBinaryString(item.GetIV())) : Nothing()
             });
+            for (const auto& [path, indexIV] : item.GetIndexIVs().GetIVs()) {
+                schemaMapping.Items.back().IndexIVs.emplace(path, NBackup::TEncryptionIV::FromBinaryString(indexIV));
+            }
+            for (const auto& index : item.GetIndexExportPrefixes().GetIndexes()) {
+                schemaMapping.Items.back().IndexExportPrefixes.emplace(index.GetImplTablePrefix(), index.GetExportPrefix());
+            }
         }
 
         TMaybe<NBackup::TEncryptionIV> iv;
@@ -466,10 +927,10 @@ private:
     }
 
     void OnFilesUploaded(bool success, const TString& error) override {
-        LOG_I("Finish uploading export metadata"
-            << ", self: " << this->SelfId()
-            << ", success: " << success
-            << ", error: " << error
+        YDB_LOG_INFO("Finish uploading export metadata",
+            {"self", this->SelfId()},
+            {"success", success},
+            {"error", error},
         );
 
         this->Send(SchemeShard, new TEvPrivate::TEvExportUploadMetadataResult(ExportId, success, error));
@@ -488,11 +949,12 @@ private:
 
 template <typename TSettings>
 IActor* CreateSchemeUploader(TActorId schemeShard, ui64 exportId, ui32 itemIdx, TPathId sourcePathId,
-    const TSettings& settings, const TString& databaseRoot, const TString& metadata,
+    NKikimrSchemeOp::EPathType sourcePathType,
+    const TSettings& settings, const TString& databaseRoot, NBackup::TMetadata metadata,
     bool enablePermissions, bool enableChecksums, const TMaybe<NBackup::TEncryptionIV>& iv
 ) {
-    return new TSchemeUploader(schemeShard, exportId, itemIdx, sourcePathId, settings, databaseRoot,
-        metadata, enablePermissions, enableChecksums, iv);
+    return new TSchemeUploader(schemeShard, exportId, itemIdx, sourcePathId, sourcePathType,
+        settings, databaseRoot, std::move(metadata), enablePermissions, enableChecksums, iv);
 }
 
 template <typename TSettings>
@@ -505,13 +967,15 @@ NActors::IActor* CreateExportMetadataUploader(NActors::TActorId schemeShard, ui6
 
 template IActor* CreateSchemeUploader<Ydb::Export::ExportToS3Settings>(
     TActorId schemeShard, ui64 exportId, ui32 itemIdx, TPathId sourcePathId,
-    const Ydb::Export::ExportToS3Settings& settings, const TString& databaseRoot, const TString& metadata,
+    NKikimrSchemeOp::EPathType sourcePathType,
+    const Ydb::Export::ExportToS3Settings& settings, const TString& databaseRoot, NBackup::TMetadata metadata,
     bool enablePermissions, bool enableChecksums, const TMaybe<NBackup::TEncryptionIV>& iv
 );
 
 template IActor* CreateSchemeUploader<Ydb::Export::ExportToFsSettings>(
     TActorId schemeShard, ui64 exportId, ui32 itemIdx, TPathId sourcePathId,
-    const Ydb::Export::ExportToFsSettings& settings, const TString& databaseRoot, const TString& metadata,
+    NKikimrSchemeOp::EPathType sourcePathType,
+    const Ydb::Export::ExportToFsSettings& settings, const TString& databaseRoot, NBackup::TMetadata metadata,
     bool enablePermissions, bool enableChecksums, const TMaybe<NBackup::TEncryptionIV>& iv
 );
 
@@ -528,3 +992,5 @@ template NActors::IActor* CreateExportMetadataUploader<Ydb::Export::ExportToFsSe
 );
 
 } // NKikimr::NSchemeShard
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

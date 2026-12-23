@@ -1,18 +1,25 @@
 #pragma once
 #include "long_tx_service.h"
+#include "snapshots_storage.h"
 
 #include <ydb/core/tx/long_tx_service/public/events.h>
+#include <ydb/core/tx/long_tx_service/public/snapshot_registry.h>
+#include <ydb/library/actors/core/mon.h>
 #include <ydb/core/util/intrusive_heap.h>
 #include <ydb/core/util/ulid.h>
 #include <ydb/library/services/services.pb.h>
+#include <ydb/core/base/row_version.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/interconnect.h>
 
+#include <util/datetime/base.h>
+#include <util/generic/vector.h>
+#include <util/generic/set.h>
+
 namespace NKikimr {
 namespace NLongTxService {
-
     class TLongTxServiceActor : public TActorBootstrapped<TLongTxServiceActor> {
     private:
         class TCommitActor;
@@ -43,16 +50,34 @@ namespace NLongTxService {
             TActorId CommitActor;
         };
 
+        struct TLockIsland;
         struct TWaitEdge;
 
         struct TTagAwaiter {};
         struct TTagBlocker {};
+        struct TTagIsland {};
 
-        struct TWaitNode {
+        struct TWaitNode : public TIntrusiveListItem<TWaitNode, TTagIsland> {
+            // Current island of connected locks (lock subgraph).
+            TLockIsland* Island = nullptr;
             // Incoming edges waiting for this lock (this == Blocker)
             TIntrusiveList<TWaitEdge, TTagAwaiter> Awaiters;
             // Outgoing edges blocking this lock (this == Awaiter)
             TIntrusiveList<TWaitEdge, TTagBlocker> Blockers;
+
+            // True if the lock has been marked by deadlock detection. After such lock
+            // has been removed, we need to run deadlock detection again to break any
+            // remaining cycles.
+            bool DeadlockDetectionVictim = false;
+
+            // Bookkeeping for the SCC finding algorithm
+            bool DfsVisited = false;
+            size_t SccId = -1;
+
+            void ClearBookkeeping() {
+                DfsVisited = false;
+                SccId = -1;
+            }
         };
 
         enum class ERequestType {
@@ -101,6 +126,7 @@ namespace NLongTxService {
             THashMap<TActorId, ui64> NewSubscribers;
             THashMap<TActorId, ui64> RepliedSubscribers;
             TInstant Timestamp = TInstant::Zero();
+            bool TimestampReady = false;
             // Intrusive heap support
             size_t HeapIndex = -1;
             TMonotonic ExpiresAt;
@@ -147,6 +173,8 @@ namespace NLongTxService {
         struct TAcquireSnapshotUserRequest {
             TActorId Sender;
             ui64 Cookie;
+            TVector<::NKikimr::TTableId> TableIds;
+            TString SessionId;
             NLWTrace::TOrbit Orbit;
         };
 
@@ -160,6 +188,7 @@ namespace NLongTxService {
             TString DatabaseName;
             TVector<TAcquireSnapshotUserRequest> UserRequests;
             TVector<TAcquireSnapshotBeginTxRequest> BeginTxRequests;
+            ui32 FreshnessRetries = 0;
         };
 
         struct TDatabaseSnapshotState {
@@ -222,6 +251,20 @@ namespace NLongTxService {
                 }, Impl);
             }
 
+            TInstant Timestamp() const {
+                return std::visit([](auto ptr) {
+                    return ptr->Timestamp;
+                }, Impl);
+            }
+
+            bool TimestampReady() const {
+                struct TVisitor {
+                    bool operator()(TLockState*) { return true; }
+                    bool operator()(TProxyLockState* ls) { return ls->TimestampReady; }
+                };
+                return std::visit(TVisitor{}, Impl);
+            }
+
             TLockState* LocalState() const {
                 if (auto ptr = std::get_if<TLockState*>(&Impl)) {
                     return *ptr;
@@ -237,6 +280,15 @@ namespace NLongTxService {
             }
         };
 
+        struct TLockIsland : public TIntrusiveListItem<TLockIsland> {
+            ui64 Id;
+            TIntrusiveList<TWaitNode, TTagIsland> Locks;
+            // Current number of locks in this island (we merge smaller island into the bigger island)
+            size_t LocksCount = 0;
+            bool DeadlockDetectionScheduled = false;
+
+            explicit TLockIsland(ui64 id) : Id(id) {}
+        };
 
         struct TWaitEdge
                 : public TIntrusiveListItem<TWaitEdge, TTagAwaiter>
@@ -244,6 +296,7 @@ namespace NLongTxService {
             TWaitEdgeId Id;
             TLockStateHandle Awaiter;
             TLockStateHandle Blocker;
+            bool Broken = false; // True if the deadlock detection algo sent a request to break it.
 
             TWaitEdge(const TWaitEdgeId& id, TLockStateHandle awaiter, TLockStateHandle blocker)
                 : Id(id)
@@ -267,6 +320,9 @@ namespace NLongTxService {
                 EvAcquireSnapshotFlush,
                 EvAcquireSnapshotFinished,
                 EvReconnect,
+                EvSnapshotMaintenance,
+                EvRunDeadlockDetection,
+                EvAcquireSnapshotRetry,
             };
 
             struct TEvCommitFinished : public TEventLocal<TEvCommitFinished, EvCommitFinished> {
@@ -310,12 +366,32 @@ namespace NLongTxService {
                 { }
             };
 
+            struct TEvAcquireSnapshotRetry : public TEventLocal<TEvAcquireSnapshotRetry, EvAcquireSnapshotRetry> {
+                const ui64 RequestId;
+
+                explicit TEvAcquireSnapshotRetry(ui64 requestId)
+                    : RequestId(requestId)
+                { }
+            };
+
             struct TEvReconnect : public TEventLocal<TEvReconnect, EvReconnect> {
                 const ui32 NodeId;
 
                 explicit TEvReconnect(ui32 nodeId)
                     : NodeId(nodeId)
                 { }
+            };
+
+            struct TEvSnapshotMaintenance : public TEventLocal<TEvSnapshotMaintenance, EvSnapshotMaintenance> {
+            };
+
+            struct TEvRunDeadlockDetection : public TEventLocal<
+                    TEvRunDeadlockDetection, EvRunDeadlockDetection> {
+                const ui64 IslandId;
+
+                explicit TEvRunDeadlockDetection(ui64 islandId)
+                    : IslandId(islandId)
+                {}
             };
         };
 
@@ -360,9 +436,7 @@ namespace NLongTxService {
     public:
         TLongTxServiceActor(const TLongTxServiceSettings& settings)
             : Settings(settings)
-        {
-            Y_UNUSED(Settings); // TODO
-        }
+        {}
 
         ~TLongTxServiceActor() {
             if (SessionSubscribeActor) {
@@ -396,6 +470,7 @@ namespace NLongTxService {
                 hFunc(TEvLongTxService::TEvAcquireReadSnapshot, Handle);
                 hFunc(TEvPrivate::TEvAcquireSnapshotFlush, Handle);
                 hFunc(TEvPrivate::TEvAcquireSnapshotFinished, Handle);
+                hFunc(TEvPrivate::TEvAcquireSnapshotRetry, Handle);
                 hFunc(TEvLongTxService::TEvRegisterLock, Handle);
                 hFunc(TEvLongTxService::TEvUnregisterLock, Handle);
                 hFunc(TEvLongTxService::TEvSubscribeLock, Handle);
@@ -405,10 +480,13 @@ namespace NLongTxService {
                 hFunc(TEvLongTxService::TEvWaitingLockRemove, Handle);
                 hFunc(TEvLongTxService::TEvUpdateLockWaitEdges, Handle);
                 hFunc(TEvLongTxService::TEvGetLockWaitGraph, Handle);
+                hFunc(TEvPrivate::TEvRunDeadlockDetection, Handle);
                 hFunc(TEvInterconnect::TEvNodeConnected, Handle);
                 hFunc(TEvInterconnect::TEvNodeDisconnected, Handle);
                 hFunc(TEvPrivate::TEvReconnect, Handle);
+                hFunc(TEvPrivate::TEvSnapshotMaintenance, Handle);
                 hFunc(TEvents::TEvUndelivered, Handle);
+                hFunc(NMon::TEvHttpInfo, Handle);
             }
         }
 
@@ -422,8 +500,11 @@ namespace NLongTxService {
         void Handle(TEvLongTxService::TEvAttachColumnShardWrites::TPtr& ev);
         void Handle(TEvLongTxService::TEvAttachColumnShardWritesResult::TPtr& ev);
         void Handle(TEvLongTxService::TEvAcquireReadSnapshot::TPtr& ev);
+        void RegisterRequestedSnapshot(TEvLongTxService::TEvAcquireReadSnapshot::TPtr& ev, const TString& databaseName);
+        ui64 GetOldestAllowedSnapshotStep() const;
         void Handle(TEvPrivate::TEvAcquireSnapshotFlush::TPtr& ev);
         void Handle(TEvPrivate::TEvAcquireSnapshotFinished::TPtr& ev);
+        void Handle(TEvPrivate::TEvAcquireSnapshotRetry::TPtr& ev);
         void Handle(TEvLongTxService::TEvRegisterLock::TPtr& ev);
         void Handle(TEvLongTxService::TEvUnregisterLock::TPtr& ev);
         void Handle(TEvLongTxService::TEvSubscribeLock::TPtr& ev);
@@ -431,8 +512,10 @@ namespace NLongTxService {
         void Handle(TEvLongTxService::TEvUnsubscribeLock::TPtr& ev);
         void Handle(TEvLongTxService::TEvWaitingLockAdd::TPtr& ev);
         void Handle(TEvLongTxService::TEvWaitingLockRemove::TPtr& ev);
+        void Handle(TEvPrivate::TEvSnapshotMaintenance::TPtr& ev);
         void Handle(TEvLongTxService::TEvUpdateLockWaitEdges::TPtr& ev);
         void Handle(TEvLongTxService::TEvGetLockWaitGraph::TPtr& ev);
+        void Handle(TEvPrivate::TEvRunDeadlockDetection::TPtr& ev);
 
     private:
         void SendViaSession(const TActorId& sessionId, const TActorId& recipient,
@@ -462,9 +545,14 @@ namespace NLongTxService {
         void StartCommitActor(TTransaction& tx);
         void ScheduleAcquireSnapshot(const TString& databaseName, TDatabaseSnapshotState& state);
         void StartAcquireSnapshotActor(const TString& databaseName, TDatabaseSnapshotState& state);
+        void StartAcquireSnapshotAttempt(ui64 requestId, const TString& databaseName);
 
     private:
         const TString& GetDatabaseNameOrLegacyDefault(const TString& databaseName);
+
+    private:
+        void UpdateLocalSnapshots();
+        void UpdateImmutableSnapshotsRegistry();
 
     private:
         TLockStateHandle GetAwaiterHandle(const TLockInfo& awaiterInfo);
@@ -479,7 +567,15 @@ namespace NLongTxService {
             const TProtoList& newEdges,
             TFilter edgeFilter);
 
-        void RemoveWaitNodeEdges(TWaitNode& waitNode);
+        void UnlinkWaitEdge(TWaitEdge&);
+        void UnlinkWaitNode(TWaitNode&);
+
+        void ScheduleDeadlockDetection(TLockIsland&, TDuration delay);
+
+    private:
+        void Handle(NMon::TEvHttpInfo::TPtr& ev);
+        TString RenderLocksMonPage();
+        TString RenderSnapshotsMonPage();
 
     private:
         const TLongTxServiceSettings Settings;
@@ -494,7 +590,13 @@ namespace NLongTxService {
         THashMap<ui64, TLockState> Locks;
         THashMap<TActorId, TSessionState> Sessions;
         ui64 LastCookie = 0;
+        TActorId SnapshotsExchangeActorId;
+        TLocalSnapshotsStoragePtr LocalSnapshotsStorage = MakeIntrusive<TLocalSnapshotsStorage>();
+        TRemoteSnapshotsStoragePtr RemoteSnapshotsStorage = MakeIntrusive<TRemoteSnapshotsStorage>();
+        TInstant LastRegistryBuildTime;
 
+        ui64 NextLockIslandId = 1;
+        THashMap<ui64, TLockIsland> LockIslands;
         THashMap<TWaitEdgeId, TWaitEdge> WaitEdges;
     };
 

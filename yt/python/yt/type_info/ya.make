@@ -12,11 +12,12 @@ ELSE()
         typing.py
         type_base.py
     )
-
-    PEERDIR(
-        contrib/python/six
-    )
 ENDIF()
+
+PEERDIR_FROM_POLICY(
+    ALLOW
+    library/python/type_info
+)
 
 END()
 

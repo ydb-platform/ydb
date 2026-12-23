@@ -2,6 +2,8 @@
 
 #include <ydb/core/persqueue/public/constants.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT Service
+
 
 namespace NKikimr::NPQ {
 
@@ -29,8 +31,15 @@ TAccountQuoterHolder::TAccountQuoterHolder(const TActorId& actor, const TTabletC
 }
 
 
-TConsumerReadQuota::TConsumerReadQuota(THolder<TAccountQuoterHolder> accountQuotaTracker, ui64 readQuotaBurst, ui64 readQuotaSpeed)
+TConsumerReadQuota::TConsumerReadQuota(
+    THolder<TAccountQuoterHolder> accountQuotaTracker,
+    ui64 readQuotaBurst,
+    ui64 readQuotaSpeed,
+    ui64 readMessageQuotaBurst,
+    ui64 readMessageQuotaSpeed
+)
     : PartitionPerConsumerQuotaTracker(readQuotaBurst, readQuotaSpeed, TAppData::TimeProvider->Now())
+    , PartitionPerConsumerMessageQuotaTracker(readMessageQuotaBurst, readMessageQuotaSpeed, TAppData::TimeProvider->Now())
     , AccountQuotaTracker(std::move(accountQuotaTracker))
 {
 }
@@ -109,7 +118,7 @@ void TPartitionQuoterBase::CheckTotalPartitionQuota(TRequestContext&& context) {
 
 void TPartitionQuoterBase::HandleAccountQuotaApproved(NAccountQuoterEvents::TEvResponse::TPtr& ev, const TActorContext& ctx) {
     auto pendingIter = PendingAccountQuotaRequests.find(ev->Get()->Request->Cookie);
-    AFL_ENSURE(!pendingIter.IsEnd());
+    YDB_LOG_ENSURE(!pendingIter.IsEnd());
 
     TRequestContext context{std::move(pendingIter->second.Request), pendingIter->second.PartitionActor, ev->Get()->WaitTime, ctx.Now()};
     context.Request->Request = std::move(ev->Get()->Request->Request);
@@ -152,9 +161,14 @@ void TPartitionQuoterBase::HandleConsumed(TEvPQ::TEvConsumed::TPtr& ev, const TA
         RequestsInflight--;
         ProcessInflightQueue();
     } else {
-        LOG_E("Attempt to make the inflight counter below zero. Topic " << TopicConverter->GetClientsideName() <<
-              " partition " << Partition <<
-              " readCookie " << ev->Get()->RequestCookie);
+        LOG_E(
+            "Attempt to make the inflight counter below zero. Topic partition readCookie",
+            {"clientSideName", TopicConverter->GetClientsideName()},
+                    {"partition",
+            Partition},
+                    {"requestCookie",
+            ev->Get()->RequestCookie}
+        );
     }
 
     if (!RequestsInflight && (ExclusiveLockState == EExclusiveLockState::EAcquiring)) {
@@ -206,7 +220,7 @@ void TPartitionQuoterBase::ScheduleWakeUp(const TActorContext& ctx) {
 }
 
 void TPartitionQuoterBase::HandleAcquireExclusiveLock(TEvPQ::TEvAcquireExclusiveLock::TPtr& ev, const TActorContext& ctx) {
-    AFL_ENSURE(ExclusiveLockState != EExclusiveLockState::EAcquired);
+    YDB_LOG_ENSURE(ExclusiveLockState != EExclusiveLockState::EAcquired);
     switch (ExclusiveLockState) {
     case EExclusiveLockState::EReleased:
         ExclusiveLockState = EExclusiveLockState::EAcquiring;

@@ -1,7 +1,8 @@
 #pragma once
 
 #include <yt/yt/client/formats/public.h>
-#include <yt/yt/client/formats/config.h>
+
+#include <yt/yt/client/table_client/public.h>
 
 namespace NYT::NFormats {
 
@@ -9,11 +10,15 @@ namespace NYT::NFormats {
 
 struct TArrowParserOptions
 {
-    //! If true, Arrow internal allocations are capped at a fixed limit per
-    //! single allocation. Enable this in fuzz tests to convert OOM into
-    //! a catchable exception instead of a process kill.
-    bool EnableMemoryLimit = false;
+    //! Caps Arrow internal allocations and record-batch size checks.
+    //! std::nullopt means no limit. Set to a reasonable value (e.g. 512 MB) in
+    //! fuzz tests to convert OOM into a catchable exception.
+    std::optional<i64> MaxAllocationBytes;
+
+    bool UseColumnarBatch = false;
 };
+
+////////////////////////////////////////////////////////////////////////////////
 
 std::unique_ptr<IParser> CreateParserForArrow(
     NTableClient::IValueConsumer* consumer,

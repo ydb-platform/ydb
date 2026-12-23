@@ -16,7 +16,6 @@ IF (PYTHON2)
         fetch_from_sandbox.py
         gen_java_codenav_entry.py
         gen_py3_reg.py
-        go_tool.py
         ios_wrapper.py
         mangle_typeinfo_names.py
         pack_ios.py
@@ -43,6 +42,7 @@ ELSEIF (PYTHON3)
         build_java_codenav_index.py
         build_java_with_error_prone2.py
         bundle_output.py
+        canonicalize_java_abi_jar.py
         cat.py
         cgo1_wrapper.py
         check_config_h.py
@@ -85,7 +85,9 @@ ELSEIF (PYTHON3)
         generate_mf.py
         generate_pom.py
         generate_win_vfs.py
+        go.py
         go_proto_wrapper.py
+        go_tool.py
         iwyu.py
         iwyu_arch.py
         java_command_file.py
@@ -99,6 +101,7 @@ ELSEIF (PYTHON3)
         link_jsrc.py
         link_lib.py
         list.py
+        list_java_classes.py
         llvm_opt_wrapper.py
         make_container.py
         make_container_layer.py

@@ -1,8 +1,19 @@
 #include "impl.h"
 #include "cluster_balancing.h"
 
+#include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_util_space_color.h>
+#include <ydb/core/util/format.h>
+
 #include <library/cpp/json/json_writer.h>
 #include <google/protobuf/util/json_util.h>
+#include <ydb/core/base/mon_auth.h>
+
+#include <util/generic/iterator_range.h>
+
+#include <algorithm>
+#include <iterator>
+
+#define YDB_LOG_THIS_FILE_COMPONENT BS_CONTROLLER
 
 
 namespace NKikimr {
@@ -16,6 +27,29 @@ static void RenderBytesCell(IOutputStream& out, ui64 bytes) {
             FormatHumanReadable(out, bytes, 1024, 2, DataSizeSuffix);
         }
     }
+}
+
+using ESpaceColor = NKikimrBlobStorage::TPDiskSpaceColor::E;
+
+static void RenderSpaceColor(IOutputStream& out, std::optional<ESpaceColor> color) {
+    if (!color) {
+        out << "-";
+        return;
+    }
+    const char *htmlColor = "black";
+    switch (*color) {
+        case NKikimrBlobStorage::TPDiskSpaceColor::GREEN:        htmlColor = "green";        break;
+        case NKikimrBlobStorage::TPDiskSpaceColor::CYAN:         htmlColor = "darkcyan";     break;
+        case NKikimrBlobStorage::TPDiskSpaceColor::LIGHT_YELLOW: htmlColor = "goldenrod";    break;
+        case NKikimrBlobStorage::TPDiskSpaceColor::YELLOW:       htmlColor = "darkgoldenrod"; break;
+        case NKikimrBlobStorage::TPDiskSpaceColor::LIGHT_ORANGE:
+        case NKikimrBlobStorage::TPDiskSpaceColor::PRE_ORANGE:
+        case NKikimrBlobStorage::TPDiskSpaceColor::ORANGE:       htmlColor = "darkorange";   break;
+        case NKikimrBlobStorage::TPDiskSpaceColor::RED:          htmlColor = "red";          break;
+        case NKikimrBlobStorage::TPDiskSpaceColor::BLACK:        htmlColor = "black";        break;
+        default:                                                 break;
+    }
+    out << "<font color='" << htmlColor << "'>" << NKikimrBlobStorage::TPDiskSpaceColor::E_Name(*color) << "</font>";
 }
 
 template<typename T>
@@ -146,7 +180,7 @@ public:
                             TABLED() {
                                 out << "<input class='hide' id='request-" << id << "' type='checkbox'>"
                                    "<label for='request-" << id << "'>Show</label>"
-                                   "<pre>" << limitString(request.DebugString()) << "</pre>";
+                                   "<pre>" << limitString(RedactConfigRequest(std::move(request)).DebugString()) << "</pre>";
                             }
                             TABLED() {
                                 out << "<input class='hide' id='response-" << id << "' type='checkbox'>"
@@ -277,7 +311,7 @@ private:
                             Y_PROTOBUF_SUPPRESS_NODISCARD response.ParseFromString(Entry.Response);
                             TABLED() { out << Entry.Index; }
                             TABLED() { out << Entry.Timestamp.ToRfc822String(); }
-                            TABLED() { out << "<pre>" << request.DebugString() << "</pre>"; }
+                            TABLED() { out << "<pre>" << RedactConfigRequest(std::move(request)).DebugString() << "</pre>"; }
                             TABLED() { out << "<pre>" << response.DebugString() << "</pre>"; }
                             TABLED() { out << Entry.ExecutionTime; }
                         }
@@ -361,7 +395,7 @@ public:
         , RespondTo(sender)
         , Json(cgi.Has("fmt") && cgi.Get("fmt") == "json")
         , Offset(FromStringWithDefault<ui64>(cgi.Get("RowsOffset"), 0))
-        , NumRows(FromStringWithDefault<ui64>(cgi.Get("RowsCount"), 1000))
+        , NumRows(Max<ui64>(1, FromStringWithDefault<ui64>(cgi.Get("RowsCount"), 1000)))
     {}
 
     TTxType GetTxType() const override { return NBlobStorageController::TXTYPE_MON_EVENT_HEALTH_EVENTS; }
@@ -662,8 +696,12 @@ public:
     }
 
     void Complete(const TActorContext&) override {
-        STLOG(PRI_DEBUG, BS_CONTROLLER, BSCTXMO01, "TBlobStorageController::TTxMonEvent_SetDown",
-            (GroupId.GetRawId(), GroupId.GetRawId()), (Down, Down), (Persist, Persist), (Response, Response));
+        YDB_LOG_DEBUG("TBlobStorageController::TTxMonEvent_SetDown",
+            {"marker", "BSCTXMO01"},
+            {"groupId", GroupId.GetRawId()},
+            {"down", Down},
+            {"persist", Persist},
+            {"response", Response});
         TActivationContext::Send(new IEventHandle(Source, Self->SelfId(), new NMon::TEvRemoteJsonInfoRes(Response)));
     }
 };
@@ -713,8 +751,10 @@ public:
     }
 
     void Complete(const TActorContext&) override {
-        STLOG(PRI_DEBUG, BS_CONTROLLER, BSCTXMO02, "TBlobStorageController::TTxMonEvent_GetDown", (GroupId.GetRawId(), GroupId.GetRawId()),
-            (Response, Response));
+        YDB_LOG_DEBUG("TBlobStorageController::TTxMonEvent_GetDown",
+            {"marker", "BSCTXMO02"},
+            {"groupId", GroupId.GetRawId()},
+            {"response", Response});
         TActivationContext::Send(new IEventHandle(Source, Self->SelfId(), new NMon::TEvRemoteJsonInfoRes(Response)));
     }
 };
@@ -863,6 +903,17 @@ bool TBlobStorageController::OnRenderAppHtmlPage(NMon::TEvRemoteHttpInfo::TPtr e
     if (!ev) {
         return true;
     }
+    const TCgiParameters& cgi(ev->Get()->Cgi());
+    // BSController exposes no non-admin handlers.
+    if (!IsTabletDevUiAccessAllowed(
+            AppData(),
+            ev->Get()->PathInfo(),
+            ev->Get()->GetUserToken(),
+            /*isMonitoringDevUiRequest=*/false))
+    {
+        Send(ev->Sender, new NMon::TEvRemoteBinaryInfoRes(NMonitoring::HTTPFORBIDDEN));
+        return true;
+    }
     if (const auto& ext = ev->Get()->ExtendedQuery; ext && ext->GetMethod() == HTTP_METHOD_POST) {
         ProcessPostQuery(*ext, ev->Sender);
         return true;
@@ -870,7 +921,6 @@ bool TBlobStorageController::OnRenderAppHtmlPage(NMon::TEvRemoteHttpInfo::TPtr e
 
     THolder<TTransactionBase<TBlobStorageController>> tx;
     TStringStream str;
-    const TCgiParameters& cgi(ev->Get()->Cgi());
 
     if (!cgi.count("page")) {
         RenderMonPage(str);
@@ -960,12 +1010,13 @@ bool TBlobStorageController::OnRenderAppHtmlPage(NMon::TEvRemoteHttpInfo::TPtr e
                 ShredState.Render(str, cgi);
             }
         } else if (page == "InternalTables") {
-            const TString table = cgi.Has("table") ? cgi.Get("table") : "pdisks";
-            RenderInternalTables(str, table);
+            RenderInternalTables(str, cgi);
         } else if (page == "Bridge") {
             RenderBridge(str);
         } else if (page == "VirtualGroups") {
             RenderVirtualGroups(str);
+        } else if (page == "DatabaseSpace") {
+            RenderDatabaseSpace(str);
         } else if (page == "StopGivingGroups") {
             StopGivingGroups = true;
             str << "OK";
@@ -1012,15 +1063,16 @@ void TBlobStorageController::RenderFooter(IOutputStream& out) {
 void TBlobStorageController::RenderMonPage(IOutputStream& out) {
     RenderHeader(out);
 
-    out << "<a href='app?TabletID=" << TabletID() << "&page=OperationLog'>Operation Log</a><br>";
-    out << "<a href='app?TabletID=" << TabletID() << "&page=SelfHeal'>Self Heal Status</a> (" <<
+    out << "<a href='?TabletID=" << TabletID() << "&page=OperationLog'>Operation Log</a><br>";
+    out << "<a href='?TabletID=" << TabletID() << "&page=SelfHeal'>Self Heal Status</a> (" <<
         (SelfHealEnable ? "enabled" : "disabled") << ")<br>";
-    out << "<a href='app?TabletID=" << TabletID() << "&page=HealthEvents'>Health events</a><br>";
-    out << "<a href='app?TabletID=" << TabletID() << "&page=Scrub'>Scrub state</a><br>";
-    out << "<a href='app?TabletID=" << TabletID() << "&page=Shred'>Shred state</a><br>";
-    out << "<a href='app?TabletID=" << TabletID() << "&page=Bridge'>Bridge state</a><br>";
-    out << "<a href='app?TabletID=" << TabletID() << "&page=VirtualGroups'>Virtual groups</a><br>";
-    out << "<a href='app?TabletID=" << TabletID() << "&page=InternalTables'>Internal tables</a><br>";
+    out << "<a href='?TabletID=" << TabletID() << "&page=HealthEvents'>Health events</a><br>";
+    out << "<a href='?TabletID=" << TabletID() << "&page=Scrub'>Scrub state</a><br>";
+    out << "<a href='?TabletID=" << TabletID() << "&page=Shred'>Shred state</a><br>";
+    out << "<a href='?TabletID=" << TabletID() << "&page=Bridge'>Bridge state</a><br>";
+    out << "<a href='?TabletID=" << TabletID() << "&page=VirtualGroups'>Virtual groups</a><br>";
+    out << "<a href='?TabletID=" << TabletID() << "&page=DatabaseSpace'>Database space</a><br>";
+    out << "<a href='?TabletID=" << TabletID() << "&page=InternalTables'>Internal tables</a><br>";
 
     HTML(out) {
         DIV_CLASS("panel panel-info") {
@@ -1059,6 +1111,14 @@ void TBlobStorageController::RenderMonPage(IOutputStream& out) {
                         TABLER() {
                             TABLED() { out << "PDisk space color border"; }
                             TABLED() { out << NKikimrBlobStorage::TPDiskSpaceColor::E_Name(PDiskSpaceColorBorder); }
+                        }
+                        TABLER() {
+                            TABLED() { out << "Database space block color"; }
+                            TABLED() { out << NKikimrBlobStorage::TPDiskSpaceColor::E_Name(DatabaseSpace.GetBlockColor()); }
+                        }
+                        TABLER() {
+                            TABLED() { out << "Database space unblock color"; }
+                            TABLED() { out << NKikimrBlobStorage::TPDiskSpaceColor::E_Name(DatabaseSpace.GetUnblockColor()); }
                         }
                     }
                 }
@@ -1139,12 +1199,29 @@ void TBlobStorageController::RenderMonPage(IOutputStream& out) {
     RenderFooter(out);
 }
 
-void TBlobStorageController::RenderInternalTables(IOutputStream& out, const TString& table) {
+void TBlobStorageController::RenderInternalTables(IOutputStream& out, const TCgiParameters& cgi) {
+    TString table = cgi.Has("table") ? cgi.Get("table") : "pdisks";
+    size_t offset = FromStringWithDefault<size_t>(cgi.Get("RowsOffset"), 0);
+    constexpr size_t MaxRows = 1000;
+    size_t count = std::clamp<size_t>(FromStringWithDefault<size_t>(cgi.Get("RowsCount"), MaxRows), 1, MaxRows);
+    bool hasNext = false;
+
+    // Slice ordered maps before formatting metrics or constructing any row HTML.
+    auto pageRows = [&](const auto& items) {
+        if (offset >= items.size()) {
+            return MakeIteratorRange(items.end(), items.end());
+        }
+        auto first = std::next(items.begin(), offset);
+        auto last = std::next(first, Min(count, items.size() - offset));
+        hasNext = last != items.end();
+        return MakeIteratorRange(first, last);
+    };
+
     RenderHeader(out);
 
     auto gen_li = [&](const TString& component) {
         out << "<li" << (component == table ? " class='active'" : "") << ">";
-        out << "<a href='app?TabletID=" << TabletID() << "&page=InternalTables&table=" << component << "'>";
+        out << "<a href='?TabletID=" << TabletID() << "&page=InternalTables&table=" << component << "'>";
         out << component << "</a>";
         out << "</li>";
     };
@@ -1179,7 +1256,7 @@ void TBlobStorageController::RenderInternalTables(IOutputStream& out, const TStr
                     }
                 }
                 TABLEBODY() {
-                    for (const auto& [pdiskId, pdisk] : PDisks) {
+                    for (const auto& [pdiskId, pdisk] : pageRows(PDisks)) {
                         const auto& m = pdisk->Metrics;
                         TAG_ATTRS(TTableR, {{"title", m.DebugString()}}) {
                             TPDiskCategory category(pdisk->Kind);
@@ -1210,13 +1287,13 @@ void TBlobStorageController::RenderInternalTables(IOutputStream& out, const TStr
             }
         } else if (table == "vdisks") {
             RenderVSlotTable(out, [&] {
-                for (const auto& [key, value] : VSlots) {
+                for (const auto& [key, value] : pageRows(VSlots)) {
                     RenderVSlotRow(out, *value);
                 }
             });
         } else if (table == "groups") {
             RenderGroupTable(out, [&] {
-                for (const auto& [key, value] : GroupMap) {
+                for (const auto& [key, value] : pageRows(GroupMap)) {
                     RenderGroupRow(out, *value);
                 }
             });
@@ -1225,7 +1302,7 @@ void TBlobStorageController::RenderInternalTables(IOutputStream& out, const TStr
                 TABLEHEAD() {
                     TABLER() {
                         TAG_ATTRS(TTableH, {{"colspan", "3"}}) { out << "Box attributes"; }
-                        TAG_ATTRS(TTableH, {{"colspan", "7"}}) { out << "Storage pools"; }
+                        TAG_ATTRS(TTableH, {{"colspan", "10"}}) { out << "Storage pools"; }
                     }
                     TABLER() {
                         TABLEH() { out << "BoxId"; }
@@ -1238,44 +1315,57 @@ void TBlobStorageController::RenderInternalTables(IOutputStream& out, const TStr
                         TABLEH() { out << "VDiskKind"; }
                         TABLEH() { out << "Kind"; }
                         TABLEH() { out << "NumGroups"; }
+                        TAG_ATTRS(TTableH, {{"title", "The best space color among pool's groups"}}) { out << "Best color"; }
+                        TAG_ATTRS(TTableH, {{"title", "The worst space color among pool's groups"}}) { out << "Worst color"; }
+                        TAG_ATTRS(TTableH, {{"title", "Does the pool block writes to its database?"}}) { out << "Space exhausted"; }
                         TABLEH() { out << "Detail"; }
                     }
                 }
                 TABLEBODY() {
+                    // Each pool is a row, and a box without pools contributes one row.
+                    size_t row = 0;
                     for (const auto& [boxId, box] : Boxes) {
-                        auto renderBoxPart = [&, boxId = boxId, &box = box] {
-                            TABLED() { out << boxId; }
-                            TABLED() { out << box.Name; }
-                            TABLED() { out << box.Generation.GetOrElse(0); }
-                        };
-
-                        const TBoxStoragePoolId storagePoolId(boxId, Min<Schema::BoxStoragePool::StoragePoolId::Type>());
-                        size_t enlistedStoragePools = 0;
-                        for (auto it = StoragePools.lower_bound(storagePoolId); it != StoragePools.end() &&
-                                std::get<0>(it->first) == boxId; ++it, ++enlistedStoragePools) {
+                        auto it = StoragePools.lower_bound({boxId, 0});
+                        auto last = StoragePools.upper_bound({boxId, Max<ui64>()});
+                        // Visit an empty range once for the box itself.
+                        do {
+                            if (row++ < offset) {
+                                continue;
+                            }
+                            if (row - offset > count) {
+                                hasNext = true;
+                                break;
+                            }
                             TABLER() {
-                                renderBoxPart();
-                                TABLED() { out << std::get<1>(it->first); }
-                                TABLED() { out << it->second.Name; }
-                                TABLED() { out << TBlobStorageGroupType::ErasureSpeciesName(it->second.ErasureSpecies); }
-                                TABLED() { out << NKikimrBlobStorage::TVDiskKind::EVDiskKind_Name(it->second.VDiskKind); }
-                                TABLED() { out << it->second.Kind; }
-                                TABLED() { out << it->second.NumGroups; }
-                                TABLED() {
-                                    out << "<a href='?TabletID=" << TabletID()
-                                        << "&page=Groups&BoxId=" << boxId
-                                        << "&StoragePoolId=" << std::get<1>(it->first)
-                                        << "'>Detail</a>";
+                                TABLED() { out << boxId; }
+                                TABLED() { out << box.Name; }
+                                TABLED() { out << box.Generation.GetOrElse(0); }
+                                if (it == last) {
+                                    TABLED_ATTRS({{"colspan", "10"}, {"align", "center"}}) {
+                                        out << "No storage pools";
+                                    }
+                                } else {
+                                    TABLED() { out << std::get<1>(it->first); }
+                                    TABLED() { out << it->second.Name; }
+                                    TABLED() { out << TBlobStorageGroupType::ErasureSpeciesName(it->second.ErasureSpecies); }
+                                    TABLED() { out << NKikimrBlobStorage::TVDiskKind::EVDiskKind_Name(it->second.VDiskKind); }
+                                    TABLED() { out << it->second.Kind; }
+                                    TABLED() { out << it->second.NumGroups; }
+                                    std::optional<TDatabaseSpaceTracker::TPoolState> poolState = DatabaseSpace.GetPoolState(it->first);
+                                    TABLED() { RenderSpaceColor(out, poolState ? poolState->BestColor : std::nullopt); }
+                                    TABLED() { RenderSpaceColor(out, poolState ? poolState->WorstColor : std::nullopt); }
+                                    TABLED() { out << (poolState && poolState->Exhausted ? "<strong>YES</strong>" : ""); }
+                                    TABLED() {
+                                        out << "<a href='?TabletID=" << TabletID()
+                                            << "&page=Groups&BoxId=" << boxId
+                                            << "&StoragePoolId=" << std::get<1>(it->first)
+                                            << "'>Detail</a>";
+                                    }
                                 }
                             }
-                        }
-                        if (!enlistedStoragePools) {
-                            TABLER() {
-                                renderBoxPart();
-                                TABLED_ATTRS({{"colspan", "7"}, {"align", "center"}}) {
-                                    out << "No storage pools";
-                                }
-                            }
+                        } while (it != last && ++it != last);
+                        if (hasNext) {
+                            break;
                         }
                     }
                 }
@@ -1295,7 +1385,7 @@ void TBlobStorageController::RenderInternalTables(IOutputStream& out, const TStr
                     }
                 }
                 TABLEBODY() {
-                    for (const auto& [serial, info] : DrivesSerials) {
+                    for (const auto& [serial, info] : pageRows(DrivesSerials)) {
                         TABLER() {
                             TABLED() { out << serial.Serial.Quote(); }
                             TABLED() { out << "(" << PrintMaybe(info->NodeId) << ":" << PrintMaybe(info->PDiskId) << ")"; }
@@ -1305,6 +1395,145 @@ void TBlobStorageController::RenderInternalTables(IOutputStream& out, const TStr
                             TABLED() { out << info->Kind; }
                             TABLED() { out << info->PDiskType; }
                             TABLED() { out << PrintMaybe(info->Path); }
+                        }
+                    }
+                }
+            }
+        } else {
+            RenderFooter(out);
+            return;
+        }
+    }
+
+    auto pageLink = [&](const char* label, size_t start) {
+        out << "<a href='?TabletID=" << TabletID() << "&page=InternalTables&table=" << table
+            << "&RowsCount=" << count << "&RowsOffset=" << start << "'>" << label << "</a> ";
+    };
+    if (offset) {
+        pageLink("First page", 0);
+        pageLink("Previous", offset > count ? offset - count : 0);
+    }
+    if (hasNext) {
+        pageLink("Next", offset + count);
+    }
+    RenderFooter(out);
+}
+
+void TBlobStorageController::RenderDatabaseSpace(IOutputStream& out) {
+    RenderHeader(out);
+
+    auto renderPoolLink = [&](const TBoxStoragePoolId& poolId, const TString& name) {
+        out << "<a href='?TabletID=" << TabletID() << "&page=Groups&BoxId=" << std::get<0>(poolId)
+            << "&StoragePoolId=" << std::get<1>(poolId) << "'>" << name << "</a>";
+    };
+
+    HTML(out) {
+        TAG(TH3) {
+            out << "Database space";
+        }
+
+        out << "<p>Writes to a database get blocked when every group of any of its storage pools is at the block "
+            "color or worse; they get unblocked when some group becomes better than the unblock color.</p>";
+
+        TABLE_CLASS("table table-condensed") {
+            TABLEBODY() {
+                const auto block = DatabaseSpace.GetBlockColor();
+                TABLER() {
+                    TABLED() { out << "Block color"; }
+                    TABLED() {
+                        if (block == NKikimrBlobStorage::TPDiskSpaceColor::GREEN) {
+                            out << "<strong>disabled</strong>";
+                        } else {
+                            RenderSpaceColor(out, block);
+                        }
+                    }
+                }
+                TABLER() {
+                    TABLED() { out << "Unblock color"; }
+                    TABLED() {
+                        RenderSpaceColor(out, DatabaseSpace.GetEffectiveUnblockColor());
+                    }
+                }
+            }
+        }
+
+        TAG(TH4) {
+            out << "Databases";
+        }
+        TABLE_CLASS("table") {
+            TABLEHEAD() {
+                TABLER() {
+                    TAG_ATTRS(TTableH, {{"title", "SchemeShardId:PathId, as in ScopeId of storage pools"}}) { out << "Database"; }
+                    TABLEH() { out << "Exhausted"; }
+                    TABLEH() { out << "Storage pool"; }
+                    TABLEH() { out << "Groups"; }
+                    TABLEH() { out << "Best color"; }
+                    TABLEH() { out << "Worst color"; }
+                    TABLEH() { out << "Pool exhausted"; }
+                    TABLEH() { out << "Subscribed nodes"; }
+                }
+            }
+            TABLEBODY() {
+                // databases with storage pools and those somebody is subscribed to
+                std::set<TDatabaseSpaceTracker::TScope> scopes;
+                for (const auto& [scope, pools] : DatabaseSpace.GetScopePools()) {
+                    scopes.insert(scope);
+                }
+                for (const auto& [scope, nodes] : DatabaseSpace.GetSubscribers()) {
+                    scopes.insert(scope);
+                }
+
+                for (const auto& scope : scopes) {
+                    const bool exhausted = DatabaseSpace.IsExhausted(scope);
+
+                    TStringBuilder nodes;
+                    if (const auto *subscribers = DatabaseSpace.GetSubscribers(scope)) {
+                        for (const TNodeId nodeId : *subscribers) {
+                            nodes << (nodes ? " " : "") << nodeId;
+                        }
+                    }
+
+                    std::vector<TBoxStoragePoolId> poolIds;
+                    if (const auto it = DatabaseSpace.GetScopePools().find(scope); it != DatabaseSpace.GetScopePools().end()) {
+                        poolIds.assign(it->second.begin(), it->second.end());
+                    }
+                    const TString rowspan = ToString(Max<size_t>(1, poolIds.size()));
+
+                    auto renderDatabasePart = [&] {
+                        TABLED_ATTRS({{"rowspan", rowspan}}) { out << scope.OwnerId << ":" << scope.LocalPathId; }
+                        TABLED_ATTRS({{"rowspan", rowspan}}) { out << (exhausted ? "<strong>YES</strong>" : "no"); }
+                    };
+
+                    if (poolIds.empty()) {
+                        TABLER() {
+                            renderDatabasePart();
+                            TABLED_ATTRS({{"colspan", "5"}, {"align", "center"}}) { out << "No storage pools"; }
+                            TABLED() { out << nodes; }
+                        }
+                    }
+                    for (size_t i = 0; i < poolIds.size(); ++i) {
+                        const TBoxStoragePoolId& poolId = poolIds[i];
+                        const auto poolState = DatabaseSpace.GetPoolState(poolId);
+                        TABLER() {
+                            if (!i) {
+                                renderDatabasePart();
+                            }
+                            TABLED() {
+                                const auto it = StoragePools.find(poolId);
+                                renderPoolLink(poolId, it != StoragePools.end() ? it->second.Name : TString("?"));
+                            }
+                            TABLED() {
+                                out << (poolState ? poolState->NumGroups : 0);
+                                if (poolState && poolState->NumIncompleteGroups) {
+                                    out << " (" << poolState->NumIncompleteGroups << " not fully reported)";
+                                }
+                            }
+                            TABLED() { RenderSpaceColor(out, poolState ? poolState->BestColor : std::nullopt); }
+                            TABLED() { RenderSpaceColor(out, poolState ? poolState->WorstColor : std::nullopt); }
+                            TABLED() { out << (poolState && poolState->Exhausted ? "<strong>YES</strong>" : "no"); }
+                            if (!i) {
+                                TABLED_ATTRS({{"rowspan", rowspan}}) { out << nodes; }
+                            }
                         }
                     }
                 }
@@ -1353,8 +1582,8 @@ void TBlobStorageController::RenderGroupsInStoragePool(IOutputStream &out, const
             out << "Groups in storage pool " << name << " (" << std::get<0>(id) << ", " << std::get<1>(id) << ")";
         }
         RenderGroupTable(out, [&] {
-            auto range = StoragePoolGroups.equal_range(id);
-            for (auto it = range.first; it != range.second; ++it) {
+            for (auto it = StoragePoolGroups.lower_bound({id, Min<TGroupId>()});
+                    it != StoragePoolGroups.end() && it->first == id; ++it) {
                 if (TGroupInfo *group = FindGroup(it->second)) {
                     RenderGroupRow(out, *group);
                 }
@@ -1369,7 +1598,7 @@ void TBlobStorageController::RenderVSlotTable(IOutputStream& out, std::function<
         TABLE_CLASS("table") {
             TABLEHEAD() {
                 TABLER() {
-                    TAG_ATTRS(TTableH, {{"colspan", "10"}}) { out << "VDisk attributes"; }
+                    TAG_ATTRS(TTableH, {{"colspan", "11"}}) { out << "VDisk attributes"; }
                     TAG_ATTRS(TTableH, {{"colspan", "1"}}) { out << "Current"; }
                     TAG_ATTRS(TTableH, {{"colspan", "1"}}) { out << "Maximum"; }
                 }
@@ -1381,6 +1610,7 @@ void TBlobStorageController::RenderVSlotTable(IOutputStream& out, std::function<
                     TABLEH() { out << "Allocated"; }
                     TABLEH() { out << "Available"; }
                     TABLEH() { out << "Status"; }
+                    TABLEH() { out << "Space color"; }
                     TABLEH() { out << "IsReady"; }
                     TABLEH() { out << "LastSeenReady"; }
                     TABLEH() { out << "ReplicationTime"; }
@@ -1416,6 +1646,9 @@ void TBlobStorageController::RenderVSlotRow(IOutputStream& out, const TVSlotInfo
             RenderBytesCell(out, vslot.Metrics.GetAllocatedSize());
             RenderBytesCell(out, vslot.Metrics.GetAvailableSize());
             TABLED() { out << vslot.GetStatusString(); }
+            TABLED() {
+                RenderSpaceColor(out, StatusFlagToValidSpaceColor(vslot.Metrics.GetStatusFlags()));
+            }
             TABLED() { out << (vslot.IsReady ? "YES" : ""); }
             TABLED() {
                 if (vslot.LastSeenReady != TInstant::Zero()) {
@@ -1430,16 +1663,23 @@ void TBlobStorageController::RenderVSlotRow(IOutputStream& out, const TVSlotInfo
                 out << time;
             }
             TABLED() {
+                // GroupDetail contains both rows even when the VDisk list is paginated.
+                auto renderVDiskLink = [&](const TVDiskID& id, const auto& label) {
+                    out << "<a href='?TabletID=" << TabletID() << "&page=GroupDetail&GroupId=" << id.GroupID.GetRawId()
+                        << "#" << id << "'>" << label << "</a>";
+                };
                 if (vslot.Mood == TMood::Donor) {
-                    const auto *x = FindAcceptor(vslot);
-                    out << "<strong>donor for <a href='#" << x->GetVDiskId() << "'>" << x->VSlotId << "</a></strong>";
+                    const TVSlotInfo* acceptor = FindAcceptor(vslot);
+                    out << "<strong>donor for ";
+                    renderVDiskLink(acceptor->GetVDiskId(), acceptor->VSlotId);
+                    out << "</strong>";
                 } else {
                     bool first = true;
                     for (const TVSlotId& donorVSlotId : vslot.Donors) {
                         out << (std::exchange(first, false) ? "" : "<br/>");
-                        const TVSlotInfo *donor = FindVSlot(donorVSlotId);
-                        const TVDiskID vdiskId = donor->GetVDiskId();
-                        out << "<a href='#" << vdiskId.ToString() << "'>" << vdiskId << "</a> at " << donorVSlotId;
+                        TVDiskID donorId = FindVSlot(donorVSlotId)->GetVDiskId();
+                        renderVDiskLink(donorId, donorId);
+                        out << " at " << donorVSlotId;
                     }
                 }
             }
@@ -1469,6 +1709,7 @@ void TBlobStorageController::RenderGroupTable(IOutputStream& out, std::function<
                     TABLEH() { out << "Layout correct"; }
                     TABLEH() { out << "Operating<br/>status"; }
                     TABLEH() { out << "Expected<br/>status"; }
+                    TAG_ATTRS(TTableH, {{"title", "The worst space color among group's VDisks"}}) { out << "Space<br/>color"; }
                     TABLEH() { out << "Donors"; }
                     TABLEH() { out << "Bridge"; }
                 }
@@ -1535,6 +1776,7 @@ void TBlobStorageController::RenderGroupRow(IOutputStream& out, const TGroupInfo
             const auto& status = group.GetStatus(finder, BridgeInfo.get());
             TABLED() { out << NKikimrBlobStorage::TGroupStatus::E_Name(status.OperatingStatus); }
             TABLED() { out << NKikimrBlobStorage::TGroupStatus::E_Name(status.ExpectedStatus); }
+            TABLED() { RenderSpaceColor(out, StatusFlagToValidSpaceColor(group.StatusFlags.Raw)); }
             TABLED() {
                 ui32 numDonors = 0;
                 for (const auto& vdisk : group.VDisksInGroup) {
@@ -1548,6 +1790,10 @@ void TBlobStorageController::RenderGroupRow(IOutputStream& out, const TGroupInfo
                 for (const auto& pile : group.BridgeGroupInfo->GetBridgeGroupState().GetPile()) {
                     if (bridge) {
                         bridge << ' ';
+                    }
+                    if (pile.GetAbsent()) {
+                        bridge << '-'; // the group has no part in this pile
+                        continue;
                     }
                     bridge << pile.GetGroupId() << ':' << pile.GetGroupGeneration()
                         << '#' << NKikimrBridge::TGroupState::EStage_Name(pile.GetStage())

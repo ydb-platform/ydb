@@ -1,37 +1,38 @@
 #include "kqp_executer.h"
 #include "kqp_executer_impl.h"
-#include "kqp_locks_helper.h"
 #include "kqp_planner.h"
+#include "kqp_streaming_helper.h"
 #include "kqp_tasks_validate.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/client/minikql_compile/db_key_resolver.h>
-#include <ydb/core/fq/libs/checkpointing/checkpoint_coordinator.h>
 #include <ydb/core/kqp/common/buffer/events.h>
+#include <ydb/core/kqp/common/kqp.h>
 #include <ydb/core/kqp/common/kqp_data_integrity_trails.h>
+#include <ydb/core/kqp/common/kqp_tx.h>
+#include <ydb/core/kqp/common/kqp_shard_meta.h>
 #include <ydb/core/kqp/common/kqp_tx_manager.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/common/simple/reattach.h>
 #include <ydb/core/kqp/compute_actor/kqp_compute_actor.h>
-#include <ydb/core/kqp/common/kqp_tx.h>
-#include <ydb/core/kqp/common/kqp.h>
 #include <ydb/core/kqp/opt/kqp_query_plan.h>
+#include <ydb/core/kqp/predictor/kqp_predictor.h>
+#include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
+#include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
 #include <ydb/core/tx/data_events/common/error_codes.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/long_tx_service/public/events.h>
 #include <ydb/core/tx/long_tx_service/public/lock_handle.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
-#include <ydb/core/persqueue/events/global.h>
-
-#include <ydb/library/yql/dq/actors/compute/dq_checkpoints.h>
+#include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/library/yql/dq/runtime/dq_columns_resolve.h>
 #include <ydb/library/yql/dq/tasks/dq_connection_builder.h>
-#include <ydb/library/yql/providers/pq/proto/dq_io.pb.h>
-#include <ydb/library/wilson_ids/wilson.h>
 
 #include <yql/essentials/public/issue/yql_issue_message.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_EXECUTER
 
 namespace NKikimr {
 namespace NKqp {
@@ -59,7 +60,7 @@ public:
         const TExecuterConfig& executerConfig,
         NYql::NDq::IDqAsyncIoFactory::TPtr asyncIoFactory,
         const TActorId& creator, const TIntrusivePtr<TUserRequestContext>& userRequestContext,
-        ui32 statementResultIndex, const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup,
+        const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup,
         const TGUCSettings::TPtr& GUCSettings,
         TPartitionPrunerConfig partitionPrunerConfig,
         const TShardIdToTableInfoPtr& shardIdToTableInfo,
@@ -67,17 +68,18 @@ public:
         const TActorId bufferActorId,
         TMaybe<NBatchOperations::TSettings> batchOperationSettings,
         const NKikimrConfig::TQueryServiceConfig& queryServiceConfig,
-        ui64 generation,
-        std::shared_ptr<NYql::NDq::IDqChannelService> channelService)
+        std::shared_ptr<NYql::NDq::IDqChannelService> channelService,
+        bool useKqpTasksGraphV2,
+        TVector<NKikimr::TTableId> tableIdsForSnapshot)
         : TBase(std::move(request), std::move(asyncIoFactory), federatedQuerySetup, GUCSettings, std::move(partitionPrunerConfig),
             database, userToken, std::move(formatsSettings), counters,
-            executerConfig, userRequestContext, statementResultIndex, TWilsonKqp::DataExecuter,
-            "DataExecuter", bufferActorId, txManager, std::move(batchOperationSettings), channelService)
+            executerConfig, userRequestContext, TWilsonKqp::DataExecuter,
+            "DataExecuter", bufferActorId, txManager, std::move(batchOperationSettings), channelService, useKqpTasksGraphV2)
         , ShardIdToTableInfo(shardIdToTableInfo)
+        , TableIdsForSnapshot(std::move(tableIdsForSnapshot))
         , ReadOnlyTx(IsReadOnlyTx())
         , WaitCAStatsTimeout(TDuration::MilliSeconds(executerConfig.TableServiceConfig.GetQueryLimits().GetWaitCAStatsTimeoutMs()))
         , QueryServiceConfig(queryServiceConfig)
-        , Generation(generation)
     {
         TasksGraph.GetMeta().AllowOlapDataQuery = executerConfig.TableServiceConfig.GetAllowOlapDataQuery();
         Target = creator;
@@ -86,12 +88,10 @@ public:
 
         if (Request.AcquireLocksTxId || Request.LocksOp == ELocksOp::Commit || Request.LocksOp == ELocksOp::Rollback) {
             YQL_ENSURE(Request.IsolationLevel == NKqpProto::ISOLATION_LEVEL_SERIALIZABLE
-                || Request.IsolationLevel == NKqpProto::ISOLATION_LEVEL_SNAPSHOT_RW);
+                || Request.IsolationLevel == NKqpProto::ISOLATION_LEVEL_STRICT_SERIALIZABLE
+                || Request.IsolationLevel == NKqpProto::ISOLATION_LEVEL_SNAPSHOT_RW
+                || Request.IsolationLevel == NKqpProto::ISOLATION_LEVEL_READ_COMMITTED_RW);
         }
-    }
-
-    TString GetUserSID() const {
-        return (UserToken != nullptr) ? UserToken->GetUserSID() : BUILTIN_ACL_NO_USER_SID;
     }
 
     bool CheckExecutionComplete() {
@@ -107,8 +107,13 @@ public:
                     sb << "CA " << shardId.first << ", ";
                 }
             }
-            KQP_STLOG_D(KQPDATA, sb,
-                (trace_id, TraceId()));
+            YDB_LOG_DEBUG("Waiting for compute actors to finish",
+                {"marker", "KQPDATA"},
+                {"actorId", SelfId()},
+                {"txId", TxId},
+                {"ctx", *GetUserRequestContext()},
+                {"details", sb},
+                {"traceId", TraceId()});
         }
         return false;
     }
@@ -122,6 +127,7 @@ public:
             !HasOlapTable &&
             (!Database.empty() || AppData()->EnableMvccSnapshotWithLegacyDomainRoot)
         );
+        YDB_LOG_ENSURE(!forceSnapshot || Request.IsolationLevel != NKqpProto::ISOLATION_LEVEL_READ_COMMITTED_RW);
 
         return forceSnapshot;
     }
@@ -161,7 +167,8 @@ public:
                 for (ui32 inputIndex = 0; inputIndex < stage.InputsSize(); ++inputIndex) {
                     const auto& input = stage.GetInputs(inputIndex);
                     if (input.GetTypeCase() == NKqpProto::TKqpPhyConnection::kStreamLookup ||
-                        input.GetTypeCase() == NKqpProto::TKqpPhyConnection::kVectorResolve)
+                        input.GetTypeCase() == NKqpProto::TKqpPhyConnection::kVectorResolve ||
+                        input.GetTypeCase() == NKqpProto::TKqpPhyConnection::kVectorSearch)
                     {
                         unknownAffectedShardCount = true;
                     }
@@ -197,19 +204,24 @@ public:
 
     void Finalize() {
         Y_ABORT_UNLESS(!AlreadyReplied);
+        EndQueryTraceSpan(ExecuterStateSpan, Ydb::StatusIds::SUCCESS);
 
         FillLocksFromExtraData();
         TxManager->SetHasSnapshot(GetSnapshot().IsValid());
-
         if (!BufferActorId || (ReadOnlyTx && Request.LocksOp != ELocksOp::Rollback)) {
             Become(&TKqpDataExecuter::FinalizeState);
             MakeResponseAndPassAway();
             return;
-        }  else if (Request.LocksOp == ELocksOp::Commit && !ReadOnlyTx) {
+        }  else if (Request.LocksOp == ELocksOp::Commit) {
+            YDB_LOG_ENSURE(!ReadOnlyTx);
             Become(&TKqpDataExecuter::FinalizeState);
-            KQP_STLOG_D(KQPDATA, "Send Commit to BufferActor",
-                (buffer_actor_id, BufferActorId),
-                (trace_id, TraceId()));
+            YDB_LOG_DEBUG("Send Commit to BufferActor",
+                {"marker", "KQPDATA"},
+                {"actorId", SelfId()},
+                {"txId", TxId},
+                {"ctx", *GetUserRequestContext()},
+                {"bufferActorId", BufferActorId},
+                {"traceId", TraceId()});
 
             auto event = std::make_unique<NKikimr::NKqp::TEvKqpBuffer::TEvCommit>();
             event->ExecuterActorId = SelfId();
@@ -223,9 +235,13 @@ public:
             return;
         } else if (Request.LocksOp == ELocksOp::Rollback) {
             Become(&TKqpDataExecuter::FinalizeState);
-            KQP_STLOG_D(KQPDATA, "Send Rollback to BufferActor",
-                (buffer_actor_id, BufferActorId),
-                (trace_id, TraceId()));
+            YDB_LOG_DEBUG("Send Rollback to BufferActor",
+                {"marker", "KQPDATA"},
+                {"actorId", SelfId()},
+                {"txId", TxId},
+                {"ctx", *GetUserRequestContext()},
+                {"bufferActorId", BufferActorId},
+                {"traceId", TraceId()});
 
             auto event = std::make_unique<NKikimr::NKqp::TEvKqpBuffer::TEvRollback>();
             event->ExecuterActorId = SelfId();
@@ -236,11 +252,15 @@ public:
                 0,
                 ExecuterSpan.GetTraceId());
             return;
-        } else if (Request.UseImmediateEffects) {
+        } else if (Request.FlushEffects) {
             Become(&TKqpDataExecuter::FinalizeState);
-            KQP_STLOG_D(KQPDATA, "Send Flush to BufferActor",
-                (buffer_actor_id, BufferActorId),
-                (trace_id, TraceId()));
+            YDB_LOG_DEBUG("Send Flush to BufferActor",
+                {"marker", "KQPDATA"},
+                {"actorId", SelfId()},
+                {"txId", TxId},
+                {"ctx", *GetUserRequestContext()},
+                {"bufferActorId", BufferActorId},
+                {"traceId", TraceId()});
 
             auto event = std::make_unique<NKikimr::NKqp::TEvKqpBuffer::TEvFlush>();
             event->ExecuterActorId = SelfId();
@@ -274,9 +294,10 @@ public:
                 IgnoreFunc(TEvInterconnect::TEvNodeDisconnected);
                 IgnoreFunc(TEvKqpNode::TEvStartKqpTasksResponse);
                 IgnoreFunc(TEvInterconnect::TEvNodeConnected);
-                IgnoreFunc(NFq::TEvCheckpointCoordinator::TEvZeroCheckpointDone);
-                IgnoreFunc(NFq::TEvCheckpointCoordinator::TEvRaiseTransientIssues);
                 default:
+                    if (StreamingQuery && StreamingQuery->IsOwnEvent(*ev)) {
+                        break;
+                    }
                     UnexpectedEvent("FinalizeState", ev->GetTypeRewrite());
             }
         } catch (const yexception& e) {
@@ -289,9 +310,13 @@ public:
         if (IsCancelAfterAllowed(ev)) {
             TBase::HandleAbortExecution(ev);
         } else {
-            KQP_STLOG_D(KQPDATA, "Got TEvAbortExecution, but cancellation is not allowed",
-                (sender, ev->Sender),
-                (trace_id, TraceId()));
+            YDB_LOG_DEBUG("Got TEvAbortExecution, but cancellation is not allowed",
+                {"marker", "KQPDATA"},
+                {"actorId", SelfId()},
+                {"txId", TxId},
+                {"ctx", *GetUserRequestContext()},
+                {"sender", ev->Sender},
+                {"traceId", TraceId()});
         }
     }
 
@@ -299,14 +324,31 @@ public:
         if (ev->Get()->Stats && Stats) {
             Stats->AddBufferStats(std::move(*ev->Get()->Stats));
         }
+        ResponseEv->CommitTimestamp = std::move(ev->Get()->CommitTimestamp);
         MakeResponseAndPassAway();
     }
 
     void HandleFinalize(TEvents::TEvUndelivered::TPtr& ev) {
-        AFL_ENSURE(ev->Sender == BufferActorId);
-        KQP_STLOG_W(KQPDATA, "Got Undelivered from BufferActor",
-            (sender, ev->Sender),
-            (trace_id, TraceId()));
+        YDB_LOG_ENSURE(ev->Sender == BufferActorId);
+        YDB_LOG_WARN("Got Undelivered from BufferActor",
+            {"marker", "KQPDATA"},
+            {"actorId", SelfId()},
+            {"txId", TxId},
+            {"ctx", *GetUserRequestContext()},
+            {"sender", ev->Sender},
+            {"sourceType", ev->Get()->SourceType},
+            {"traceId", TraceId()});
+
+        switch (ev->Get()->SourceType) {
+            case TEvKqpBuffer::TEvCommit::EventType:
+            case TEvKqpBuffer::TEvRollback::EventType:
+            case TEvKqpBuffer::TEvFlush::EventType:
+                // No result will arrive from the missing buffer. Cleanup has no
+                // deadline, and write finalization may have ignored CancelAfter.
+                ReplyErrorAndDie(Ydb::StatusIds::UNAVAILABLE,
+                    NYql::TIssue("Cannot deliver finalization request to the transaction buffer actor"));
+                break;
+        }
     }
 
     void MakeResponseAndPassAway() {
@@ -345,7 +387,6 @@ public:
 
         LWTRACK(KqpDataExecuterFinalize, ResponseEv->Orbit, TxId, ResponseEv->ResultsSize(), ResponseEv->GetByteSize());
 
-        ExecuterSpan.EndOk();
 
         AlreadyReplied = true;
         PassAway();
@@ -360,6 +401,7 @@ public:
                 hFunc(TEvSaveScriptExternalEffectResponse, HandleResolve);
                 hFunc(TEvSaveScriptPhysicalGraphResponse, HandleResolve);
                 hFunc(TEvDescribeSecretsResponse, HandleResolve);
+                hFunc(TEvStreamingQueryPrepared, HandleResolve);
                 hFunc(TEvKqp::TEvAbortExecution, HandleAbortExecution);
                 hFunc(TEvKqpBuffer::TEvError, Handle);
                 default:
@@ -403,7 +445,7 @@ private:
                 hFunc(TEvents::TEvUndelivered, HandleUndelivered);
                 hFunc(TEvPrivate::TEvRetry, HandleRetry);
                 hFunc(TEvInterconnect::TEvNodeDisconnected, HandleDisconnected);
-                hFunc(TEvKqpNode::TEvStartKqpTasksResponse, HandleStartKqpTasksResponse);
+                hFunc(TEvKqpNode::TEvStartKqpTasksResponse, HandleExecute);
                 hFunc(TEvDqCompute::TEvState, HandleComputeState);
                 hFunc(TEvDqCompute::TEvNodeState, HandleNodeState);
                 hFunc(TEvDqCompute::TEvChannelData, HandleChannelData);
@@ -411,11 +453,13 @@ private:
                 hFunc(TEvKqpExecuter::TEvStreamDataAck, HandleStreamAck);
                 hFunc(TEvKqp::TEvAbortExecution, HandleExecute);
                 hFunc(TEvKqpBuffer::TEvError, Handle);
-                hFunc(NFq::TEvCheckpointCoordinator::TEvZeroCheckpointDone, Handle);
-                hFunc(NFq::TEvCheckpointCoordinator::TEvRaiseTransientIssues, Handle);
                 hFunc(NActors::NMon::TEvHttpInfo, HandleHttpInfo);
                 IgnoreFunc(TEvInterconnect::TEvNodeConnected);
                 default:
+                    if (StreamingQuery && StreamingQuery->IsOwnEvent(*ev)) {
+                        StreamingQuery->Handle(ev);
+                        break;
+                    }
                     UnexpectedEvent("ExecuteState", ev->GetTypeRewrite());
             }
         } catch (const yexception& e) {
@@ -430,13 +474,25 @@ private:
         ReportEventElapsedTime();
     }
 
+    void HandleExecute(TEvKqpNode::TEvStartKqpTasksResponse::TPtr& ev) {
+        HandleStartKqpTasksResponse(ev);
+        if (CurrentStateFunc() == &TThis::WaitShutdownState) {
+            // A failed start can both initiate shutdown and report which tasks started.
+            HandleShutdown(ev);
+        }
+    }
+
     void HandleExecute(TEvKqp::TEvAbortExecution::TPtr& ev) {
         if (IsCancelAfterAllowed(ev)) {
             TBase::HandleAbortExecution(ev);
         } else {
-            KQP_STLOG_D(KQPDATA, "Got TEvAbortExecution, but cancellation is not allowed",
-                (sender, ev->Sender),
-                (trace_id, TraceId()));
+            YDB_LOG_DEBUG("Got TEvAbortExecution, but cancellation is not allowed",
+                {"marker", "KQPDATA"},
+                {"actorId", SelfId()},
+                {"txId", TxId},
+                {"ctx", *GetUserRequestContext()},
+                {"sender", ev->Sender},
+                {"traceId", TraceId()});
         }
     }
 
@@ -450,13 +506,8 @@ private:
 
 private:
     bool IsReadOnlyTx() const {
-        if (TxManager->GetTopicOperations().HasOperations()) {
-            YQL_ENSURE(!Request.UseImmediateEffects);
-            return false;
-        }
-
-        if (Request.LocksOp == ELocksOp::Commit) {
-            YQL_ENSURE(!Request.UseImmediateEffects);
+        if (Request.LocksOp == ELocksOp::Commit || TxManager->GetTopicOperations().HasOperations()) {
+            YQL_ENSURE(!Request.FlushEffects);
             return false;
         }
 
@@ -468,21 +519,35 @@ private:
             }
         }
 
+        if (Request.FlushEffects) {
+            return false;
+        }
+
         return true;
     }
 
     bool WaitRequired() const {
-        return SecretSnapshotRequired || ResourceSnapshotRequired || SaveScriptExternalEffectRequired;
+        return SecretSnapshotRequired || ResourceSnapshotRequired
+            || SaveScriptExternalEffectRequired || StreamingQueryPrepareRequired;
     }
 
     void HandleResolve(TEvDescribeSecretsResponse::TPtr& ev) {
-        YQL_ENSURE(ev->Get()->Description.Status == Ydb::StatusIds::SUCCESS, "failed to get secrets snapshot with issues: " << ev->Get()->Description.Issues.ToOneLineString());
+        const auto& description = ev->Get()->Description;
+        if (description.Status != Ydb::StatusIds::SUCCESS) {
+            TBase::ReplyErrorAndDie(description.Status, description.Issues);
+            return;
+        }
 
+        YQL_ENSURE(description.SecretValues.size() == SecretNames.size());
         for (size_t i = 0; i < SecretNames.size(); ++i) {
-            TasksGraph.GetMeta().SecureParams.emplace(SecretNames[i], ev->Get()->Description.SecretValues[i]);
+            TasksGraph.GetMeta().SecureParams.emplace(SecretNames[i], description.SecretValues[i]);
         }
 
         SecretSnapshotRequired = false;
+        // SecureParams is now populated — streaming query preparation may need resolved tokens.
+        if (StreamingQueryPrepareRequired) {
+            StartStreamingQueryPrepare();
+        }
         if (!WaitRequired()) {
             Execute();
         }
@@ -490,12 +555,35 @@ private:
 
     void HandleResolve(TEvPrivate::TEvResourcesSnapshot::TPtr& ev) {
         if (ev->Get()->Snapshot.empty()) {
-            KQP_STLOG_E(KQPDATA, "Can not find default state storage group for database",
-                (database, Database),
-                (trace_id, TraceId()));
+            YDB_LOG_ERROR("Can not find default state storage group for database",
+                {"marker", "KQPDATA"},
+                {"actorId", SelfId()},
+                {"txId", TxId},
+                {"ctx", *GetUserRequestContext()},
+                {"database", Database},
+                {"traceId", TraceId()});
         }
         ResourcesSnapshot = std::move(ev->Get()->Snapshot);
         ResourceSnapshotRequired = false;
+        if (!WaitRequired()) {
+            Execute();
+        }
+    }
+
+    void HandleResolve(TEvStreamingQueryPrepared::TPtr& ev) {
+        if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
+            YDB_LOG_ERROR("Streaming query preparation finished with error",
+                {"marker", "KQPDATA"},
+                {"actorId", SelfId()},
+                {"txId", TxId},
+                {"ctx", *GetUserRequestContext()},
+                {"issues", ev->Get()->Issues.ToOneLineString()},
+                {"traceId", TraceId()});
+            ReplyErrorAndDie(ev->Get()->Status, ev->Get()->Issues);
+            return;
+        }
+
+        StreamingQueryPrepareRequired = false;
         if (!WaitRequired()) {
             Execute();
         }
@@ -512,10 +600,9 @@ private:
 
     void DoExecute() {
         const auto& requestContext = GetUserRequestContext();
-        auto scriptExternalEffect = std::make_unique<TEvSaveScriptExternalEffectRequest>(
-            requestContext->CurrentExecutionId, requestContext->Database,
-            requestContext->CustomerSuppliedId
-        );
+        CreateStreamingQueryController();
+
+        auto scriptExternalEffect = std::make_unique<TEvSaveScriptExternalEffectRequest>(requestContext->CustomerSuppliedId);
         for (const auto& transaction : Request.Transactions) {
             for (const auto& secretName : transaction.Body->GetSecretNames()) {
                 SecretSnapshotRequired = true;
@@ -537,12 +624,15 @@ private:
             }
         }
         scriptExternalEffect->Description.SecretNames = SecretNames;
+        StreamingQueryPrepareRequired = StreamingQuery && StreamingQuery->NeedsPrepare();
 
         if (!WaitRequired()) {
             return Execute();
         }
         if (SecretSnapshotRequired) {
             GetSecretsSnapshot();
+        } else if (StreamingQueryPrepareRequired) {
+            StartStreamingQueryPrepare();
         }
         if (ResourceSnapshotRequired) {
             GetResourcesSnapshot();
@@ -576,6 +666,9 @@ private:
         LWTRACK(KqpDataExecuterStartExecute, ResponseEv->Orbit, TxId);
 
         // TODO: move graph restoration outside of executer
+        if (StreamingQuery && Request.QueryPhysicalGraph) {
+            Request.QueryPhysicalGraph = StreamingQuery->GetGraphToRestore(ResourcesSnapshot, TStagePredictor::GetUsableThreads());
+        }
         const bool graphRestored = RestoreTasksGraph();
 
         NDq::TTxId dqTxId = TxId;
@@ -587,7 +680,7 @@ private:
             const auto& tx = Request.Transactions[txIdx];
             for (ui32 stageIdx = 0; stageIdx < tx.Body->StagesSize(); ++stageIdx) {
                 const auto& stage = tx.Body->GetStages(stageIdx);
-                auto& stageInfo = TasksGraph.GetStageInfo(TStageId(txIdx, stageIdx));
+                auto& stageInfo = TasksGraph.GetStageInfo(TasksGraph.MakeStageId(txIdx, stageIdx));
 
                 if (stageInfo.Meta.ShardKind == NSchemeCache::ETableKind::KindAsyncIndexTable) {
                     TMaybe<TString> error;
@@ -601,8 +694,13 @@ private:
                     }
 
                     if (error) {
-                        KQP_STLOG_E(KQPDATA, *error,
-                            (trace_id, TraceId()));
+                        YDB_LOG_ERROR("Rejected operation on async index table",
+                            {"marker", "KQPDATA"},
+                            {"actorId", SelfId()},
+                            {"txId", TxId},
+                            {"ctx", *GetUserRequestContext()},
+                            {"error", *error},
+                            {"traceId", TraceId()});
                         ReplyErrorAndDie(Ydb::StatusIds::PRECONDITION_FAILED,
                             YqlIssue({}, NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED, *error));
                         return;
@@ -612,15 +710,28 @@ private:
                 if ((stageInfo.Meta.IsOlap() && HasDmlOperationOnOlap(tx.Body->GetType(), stage))) {
                     auto error = TStringBuilder()
                         << "Data manipulation queries with column-oriented tables are supported only by API QueryService.";
-                    KQP_STLOG_E(KQPDATA, error,
-                        (trace_id, TraceId()));
+                    YDB_LOG_ERROR("DML on column-oriented table is not supported via this API",
+                        {"marker", "KQPDATA"},
+                        {"actorId", SelfId()},
+                        {"txId", TxId},
+                        {"ctx", *GetUserRequestContext()},
+                        {"error", error},
+                        {"traceId", TraceId()});
                     ReplyErrorAndDie(Ydb::StatusIds::PRECONDITION_FAILED,
                         YqlIssue({}, NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED, error));
                     return;
                 }
 
-                for (const auto& [taskParam, controlPlaneSettings] : stage.GetStageControlPlaneActors()) {
-                    YQL_ENSURE(stageInfo.Meta.ControlPlaneActors.emplace(taskParam, Register(AsyncIoFactory->CreateDqControlPlane({.Type = controlPlaneSettings.GetType(), .TxId = dqTxId}))).second);
+                if (!stage.GetStageControlPlaneActors().empty()) {
+                    THashMap<TString, TString> secureParams;
+                    TasksGraph.FillExternalSourceSecureParams(secureParams, stage);
+                    for (const auto& [taskParam, controlPlaneSettings] : stage.GetStageControlPlaneActors()) {
+                        YQL_ENSURE(stageInfo.Meta.ControlPlaneActors.emplace(taskParam, Register(AsyncIoFactory->CreateDqControlPlane({
+                            .Type = controlPlaneSettings.GetType(),
+                            .TxId = dqTxId,
+                            .SecureParams = secureParams,
+                        }))).second, "Duplicate control-plane actor task parameter: " << taskParam);
+                    }
                 }
             }
         }
@@ -628,7 +739,8 @@ private:
         size_t sourceScanPartitionsCount = 0;
 
         if (!graphRestored) {
-            sourceScanPartitionsCount = TasksGraph.BuildAllTasks({}, ResourcesSnapshot, Stats.get());
+            const bool mayRunTasksLocally = !HasExternalSources && !HasOlapTable && !HasDatashardSourceScan;
+            sourceScanPartitionsCount = TasksGraph.BuildAllTasks({}, ResourcesSnapshot, Stats.get(), BuildPlacementParams(mayRunTasksLocally));
         }
 
         TIssue validateIssue;
@@ -645,15 +757,19 @@ private:
 
         for (const auto& task : TasksGraph.GetTasks()) {
             const auto& stageInfo = TasksGraph.GetStageInfo(task.StageId);
-            if (stageInfo.Meta.IsSysView() || !task.Meta.ShardId) {
+            if (stageInfo.Meta.IsSysView()) {
                 computeTasks.emplace_back(task.Id);
             }
         }
 
         if (computeTasks.size() > Request.MaxComputeActors) {
-            KQP_STLOG_N(KQPDATA, "Too many compute actors",
-                (count, computeTasks.size()),
-                (trace_id, TraceId()));
+            YDB_LOG_NOTICE("Too many compute actors",
+                {"marker", "KQPDATA"},
+                {"actorId", SelfId()},
+                {"txId", TxId},
+                {"ctx", *GetUserRequestContext()},
+                {"count", computeTasks.size()},
+                {"traceId", TraceId()});
             ReplyErrorAndDie(Ydb::StatusIds::PRECONDITION_FAILED,
                 YqlIssue({}, TIssuesIds::KIKIMR_PRECONDITION_FAILED, TStringBuilder()
                     << "Requested too many execution units: " << computeTasks.size()));
@@ -669,10 +785,14 @@ private:
         const size_t shards = sourceScanPartitionsCount;
 
         if (shardsLimit > 0 && shards > shardsLimit) {
-            KQP_STLOG_W(KQPDATA, "Too many affected shards",
-                (datashard_tasks, shards),
-                (limit, shardsLimit),
-                (trace_id, TraceId()));
+            YDB_LOG_WARN("Too many affected shards",
+                {"marker", "KQPDATA"},
+                {"actorId", SelfId()},
+                {"txId", TxId},
+                {"ctx", *GetUserRequestContext()},
+                {"datashardTasks", shards},
+                {"limit", shardsLimit},
+                {"traceId", TraceId()});
             Counters->TxProxyMon->TxResultError->Inc();
             ReplyErrorAndDie(Ydb::StatusIds::PRECONDITION_FAILED,
                 YqlIssue({}, TIssuesIds::KIKIMR_PRECONDITION_FAILED, TStringBuilder()
@@ -687,7 +807,7 @@ private:
 
         switch (Request.IsolationLevel) {
             // OnlineRO with AllowInconsistentReads = true
-            case NKqpProto::ISOLATION_LEVEL_READ_UNCOMMITTED:
+            case NKqpProto::ISOLATION_LEVEL_INCONSISTENT_ONLINE_RO:
                 YQL_ENSURE(ReadOnlyTx);
                 TasksGraph.GetMeta().AllowInconsistentReads = true;
                 ImmediateTx = true;
@@ -697,7 +817,7 @@ private:
                 break;
         }
 
-        if ((ReadOnlyTx || Request.UseImmediateEffects) && GetSnapshot().IsValid()) {
+        if ((ReadOnlyTx || Request.FlushEffects) && GetSnapshot().IsValid()) {
             // Snapshot reads are always immediate
             // Uncommitted writes are executed without coordinators, so they can be immediate
             ImmediateTx = true;
@@ -723,6 +843,7 @@ private:
             YQL_ENSURE(preparedQuery);
             NKikimrKqp::TQueryPhysicalGraph physicalGraph;
             *physicalGraph.MutablePreparedQuery() = *preparedQuery;
+            physicalGraph.SetCompiledWithPgCompatibilityDisabled(Request.CompiledWithPgCompatibilityDisabled);
             TasksGraph.PersistTasksGraphInfo(physicalGraph);
             Request.QueryPhysicalGraph = std::make_shared<NKikimrKqp::TQueryPhysicalGraph>(std::move(physicalGraph));
         }
@@ -800,13 +921,26 @@ private:
 
     void OnShardsResolve() {
         if (ForceAcquireSnapshot()) {
+            ExecuterStateSpan = MakeQueryPhaseTraceSpan(TWilsonKqp::DataExecuterAcquireSnapshot,
+                ExecuterSpan.GetTraceId(), {
+                    .Name = "Acquire snapshot",
+                    .Phase = "Snapshot",
+                    .ActorType = "TKqpDataExecuter",
+                    .Component = "KqpExecuter.Prepare",
+                    .PeerActorType = "TLongTxService",
+                });
             auto longTxService = NLongTxService::MakeLongTxServiceID(SelfId().NodeId());
-            Send(longTxService, new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(Database));
+            Send(longTxService, new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(
+                Database, TableIdsForSnapshot, GetUserRequestContext()->SessionId),
+                0, 0, ExecuterStateSpan.GetTraceId());
 
-            KQP_STLOG_T(KQPDATA, "Create temporary mvcc snapshot, become WaitSnapshotState",
-                (trace_id, TraceId()));
+            YDB_LOG_TRACE("Create temporary mvcc snapshot, become WaitSnapshotState",
+                {"marker", "KQPDATA"},
+                {"actorId", SelfId()},
+                {"txId", TxId},
+                {"ctx", *GetUserRequestContext()},
+                {"traceId", TraceId()});
             Become(&TKqpDataExecuter::WaitSnapshotState);
-            ExecuterStateSpan = NWilson::TSpan(TWilsonKqp::DataExecuterAcquireSnapshot, ExecuterSpan.GetTraceId(), "WaitForSnapshot");
 
             return;
         }
@@ -831,22 +965,34 @@ private:
     }
 
     void Handle(NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult::TPtr& ev) {
-        auto& record = ev->Get()->Record;
+        auto* msg = ev->Get();
 
-        KQP_STLOG_T(KQPDATA, "Read snapshot result",
-            (status, record.GetStatus()),
-            (step, record.GetSnapshotStep()),
-            (tx_id, record.GetSnapshotTxId()),
-            (trace_id, TraceId()));
+        if (GetUserRequestContext()->IsStreamingQuery) {
+            // Streaming queries are long-running: the snapshot must not be pinned
+            // for their whole lifetime. Reads at the acquired step stay valid via
+            // the datashard KeepSnapshotTimeout grace window and are executed
+            // right away.
+            msg->SnapshotHandle = NKqp::TSnapshotHandle();
+        }
 
-        if (record.GetStatus() != Ydb::StatusIds::SUCCESS) {
-            ExecuterStateSpan.EndError(TStringBuilder() << Ydb::StatusIds::StatusCode_Name(record.GetStatus()));
-            ReplyErrorAndDie(record.GetStatus(), record.MutableIssues());
+        YDB_LOG_TRACE("Read snapshot result",
+            {"marker", "KQPDATA"},
+            {"actorId", SelfId()},
+            {"txId", TxId},
+            {"ctx", *GetUserRequestContext()},
+            {"status", msg->Status},
+            {"step", msg->Snapshot.Step},
+            {"snapshotTxId", msg->Snapshot.TxId},
+            {"traceId", TraceId()});
+
+        if (msg->Status != Ydb::StatusIds::SUCCESS) {
+            ExecuterStateSpan.EndError(TStringBuilder() << Ydb::StatusIds::StatusCode_Name(msg->Status));
+            ReplyErrorAndDie(msg->Status, msg->Issues);
             return;
         }
         ExecuterStateSpan.EndOk();
 
-        SetSnapshot(record.GetSnapshotStep(), record.GetSnapshotTxId());
+        SetSnapshot(msg->Snapshot.Step, msg->Snapshot.TxId);
         ImmediateTx = true;
 
         ContinueExecute();
@@ -859,26 +1005,38 @@ private:
     void ContinueExecute() {
         OnEmptyResult();
 
-        StartCheckpointCoordinator();
-        ExecuteTasks();
+        StartStreamingQueryActors();
+        ExecuterStateSpan = MakeQueryPhaseTraceSpan(TWilsonKqp::DataExecuterRunTasks,
+            ExecuterSpan.GetTraceId(), {
+                .Name = "Run tasks",
+                .Phase = "RunTasks",
+                .Component = "DqExecution",
+            }, NWilson::EFlags::AUTO_END);
+
+        if (!ExecuteTasks()) {
+            return;
+        }
 
         if (CheckExecutionComplete()) {
             return;
         }
 
-        ExecuterStateSpan = NWilson::TSpan(TWilsonKqp::DataExecuterRunTasks, ExecuterSpan.GetTraceId(), "RunTasks", NWilson::EFlags::AUTO_END);
-        KQP_STLOG_D(KQPDATA, "become ExecuteState",
-            (current_state, CurrentStateFuncName()),
-            (immediate, true),
-            (trace_id, TraceId()));
+        YDB_LOG_DEBUG("Become ExecuteState",
+            {"marker", "KQPDATA"},
+            {"actorId", SelfId()},
+            {"txId", TxId},
+            {"ctx", *GetUserRequestContext()},
+            {"currentState", CurrentStateFuncName()},
+            {"immediate", true},
+            {"traceId", TraceId()});
         Become(&TKqpDataExecuter::ExecuteState);
     }
 
-    void ExecuteTasks() {
+    [[nodiscard]] bool ExecuteTasks() {
         auto lockTxId = Request.AcquireLocksTxId;
         if (lockTxId.Defined() && *lockTxId == 0) {
             lockTxId = TxId;
-            LockHandle = TLockHandle(TxId, TActivationContext::ActorSystem());
+            LockHandle = TLockHandle(TxId, TActivationContext::ActorSystem(), AppData()->TimeProvider->Now());
         }
 
         LWTRACK(KqpDataExecuterStartTasksAndTxs, ResponseEv->Orbit, TxId, ComputeTasks.size());
@@ -887,42 +1045,63 @@ private:
         TasksGraph.GetMeta().MayRunTasksLocally = !HasExternalSources && !HasOlapTable && !HasDatashardSourceScan;
 
         bool isSubmitSuccessful = BuildPlannerAndSubmitTasks();
-        if (!isSubmitSuccessful)
-            return;
+        if (!isSubmitSuccessful) {
+            return false;
+        }
 
-        KQP_STLOG_I(KQPDATA, "Total tasks",
-            (total_tasks, TasksGraph.GetTasks().size()),
-            (read_only, ReadOnlyTx),
-            (immediate, ImmediateTx),
-            (pending_compute_tasks, Planner ? Planner->GetPendingComputeTasks().size() : 0),
-            (use_followers, GetUseFollowers()),
-            (trace_id, TraceId()));
+        YDB_LOG_INFO("Total tasks",
+            {"marker", "KQPDATA"},
+            {"actorId", SelfId()},
+            {"txId", TxId},
+            {"ctx", *GetUserRequestContext()},
+            {"totalTasks", TasksGraph.GetTasks().size()},
+            {"readOnly", ReadOnlyTx},
+            {"immediate", ImmediateTx},
+            {"pendingComputeTasks", Planner ? Planner->GetPendingComputeTasks().size() : 0},
+            {"useFollowers", GetUseFollowers()},
+            {"traceId", TraceId()});
 
         // error
-        KQP_STLOG_T(KQPDATA, "Updating channels after the creation of compute actors",
-            (trace_id, TraceId()));
+        YDB_LOG_TRACE("Updating channels after the creation of compute actors",
+            {"marker", "KQPDATA"},
+            {"actorId", SelfId()},
+            {"txId", TxId},
+            {"ctx", *GetUserRequestContext()},
+            {"traceId", TraceId()});
         Y_ENSURE(Planner);
         THashMap<TActorId, THashSet<ui64>> updates;
         for (ui64 taskId : ComputeTasks) {
             const auto& task = TasksGraph.GetTask(taskId);
-            if (task.ComputeActorId)
+            if (task.ComputeActorId) {
                 Planner->CollectTaskChannelsUpdates(task, updates);
+            }
         }
         Planner->PropagateChannelsUpdates(updates);
+
+        return true;
     }
 
     void Shutdown() override {
         if (Planner) {
+            Planner->BeginShutdown();
             if (Planner->GetPendingComputeTasks().empty() && Planner->GetPendingComputeActors().empty()) {
-                KQP_STLOG_I(KQPDATA, "Shutdown immediately - nothing to wait",
-                    (trace_id, TraceId()));
+                YDB_LOG_INFO("Shutdown immediately - nothing to wait",
+                    {"marker", "KQPDATA"},
+                    {"actorId", SelfId()},
+                    {"txId", TxId},
+                    {"ctx", *GetUserRequestContext()},
+                    {"traceId", TraceId()});
                 PassAway();
             } else {
                 this->Become(&TThis::WaitShutdownState);
-                KQP_STLOG_I(KQPDATA, "Waiting for shutdown",
-                    (pending_tasks, Planner->GetPendingComputeTasks().size()),
-                    (pending_compute_actors, Planner->GetPendingComputeActors().size()),
-                    (trace_id, TraceId()));
+                YDB_LOG_INFO("Waiting for shutdown",
+                    {"marker", "KQPDATA"},
+                    {"actorId", SelfId()},
+                    {"txId", TxId},
+                    {"ctx", *GetUserRequestContext()},
+                    {"pendingTasks", Planner->GetPendingComputeTasks().size()},
+                    {"pendingComputeActors", Planner->GetPendingComputeActors().size()},
+                    {"traceId", TraceId()});
                 TActivationContext::Schedule(WaitCAStatsTimeout, new IEventHandle(SelfId(), SelfId(), new TEvents::TEvPoison));
             }
         } else {
@@ -944,16 +1123,6 @@ private:
             Send(MakePipePerNodeCacheID(true), new TEvPipeCache::TEvUnlink(0));
         }
 
-        if (CheckpointCoordinatorId) {
-            Send(CheckpointCoordinatorId, new NActors::TEvents::TEvPoisonPill());
-            CheckpointCoordinatorId = TActorId{};
-            const auto context = TasksGraph.GetMeta().UserRequestContext;
-            if (AppData()->FeatureFlags.GetEnableStreamingQueriesCounters() && context && !context->StreamingQueryPath.empty()) {
-                auto counters = Counters->Counters->GetKqpCounters();
-                counters = counters->GetSubgroup("host", "");
-                counters->RemoveSubgroup("path", context->StreamingQueryPath);
-            }
-        }
         TBase::PassAway();
     }
 
@@ -961,41 +1130,91 @@ private:
         switch(ev->GetTypeRewrite()) {
             hFunc(TEvDqCompute::TEvState, HandleShutdown);
             hFunc(TEvDqCompute::TEvNodeState, HandleShutdown);
+            hFunc(TEvKqpNode::TEvStartKqpTasksResponse, HandleShutdown);
+            hFunc(TEvents::TEvUndelivered, HandleShutdown);
+            hFunc(TEvPrivate::TEvRetry, HandleShutdown);
             hFunc(TEvInterconnect::TEvNodeDisconnected, HandleShutdown);
             hFunc(TEvents::TEvPoison, HandleShutdown);
             hFunc(TEvDq::TEvAbortExecution, HandleShutdown);
             default:
-                KQP_STLOG_E(KQPDATA, "Unexpected event while waiting for shutdown",
-                    (event_type, ev->GetTypeName()), // ignore all other events
-                    (trace_id, TraceId()));
+                YDB_LOG_ERROR("Unexpected event while waiting for shutdown",
+                    {"marker", "KQPDATA"},
+                    {"actorId", SelfId()},
+                    {"txId", TxId},
+                    {"ctx", *GetUserRequestContext()},
+                    {"eventType", ev->GetTypeName()},
+                    {"traceId", TraceId()});
         }
     }
 
     void HandleShutdown(TEvDqCompute::TEvState::TPtr& ev) {
-        HandleComputeStats(ev);
-
-        if (Planner->GetPendingComputeTasks().empty() && Planner->GetPendingComputeActors().empty()) {
-            PassAway();
+        if (HandleComputeStats(ev) && Planner->GetPendingComputeActors().contains(ev->Sender)) {
+            AbortLateComputeActor(ev->Sender);
         }
+        TryFinishShutdown();
     }
 
     void HandleShutdown(TEvDqCompute::TEvNodeState::TPtr&) {
+        TryFinishShutdown();
+    }
+
+    void HandleShutdown(TEvKqpNode::TEvStartKqpTasksResponse::TPtr& ev) {
+        const auto& record = ev->Get()->Record;
+        if (record.GetTxId() != TxId) {
+            return;
+        }
+
+        for (const auto& task : record.GetStartedTasks()) {
+            const auto computeActor = ActorIdFromProto(task.GetActorId());
+            if (Planner->AcknowledgeCA(task.GetTaskId(), computeActor, nullptr)) {
+                AbortLateComputeActor(computeActor);
+            }
+        }
+        for (const auto& task : record.GetNotStartedTasks()) {
+            Planner->TaskNotStarted(task.GetTaskId());
+        }
+        TryFinishShutdown();
+    }
+
+    void HandleShutdown(TEvents::TEvUndelivered::TPtr& ev) {
+        if (ev->Get()->SourceType == TEvKqpNode::TEvStartKqpTasksRequest::EventType) {
+            Planner->RequestNotStarted(ev->Cookie);
+            TryFinishShutdown();
+        }
+    }
+
+    void HandleShutdown(TEvPrivate::TEvRetry::TPtr& ev) {
+        Planner->RequestNotStarted(ev->Get()->RequestId);
+        TryFinishShutdown();
+    }
+
+    void AbortLateComputeActor(const TActorId& computeActor) {
+        const auto status = ResponseEv->Record.GetResponse().GetStatus();
+        Send(computeActor, new TEvKqp::TEvAbortExecution(YdbStatusToDqStatus(status), "Terminate execution"));
+    }
+
+    void TryFinishShutdown() {
         if (Planner->GetPendingComputeTasks().empty() && Planner->GetPendingComputeActors().empty()) {
+            FillLocksFromExtraData();
             PassAway();
         }
     }
 
     void HandleShutdown(TEvInterconnect::TEvNodeDisconnected::TPtr& ev) {
         const auto nodeId = ev->Get()->NodeId;
-        KQP_STLOG_N(KQPDATA, "Node has disconnected while shutdown",
-            (node_id, nodeId),
-            (trace_id, TraceId()));
+        YDB_LOG_NOTICE("Node has disconnected while shutdown",
+            {"marker", "KQPDATA"},
+            {"actorId", SelfId()},
+            {"txId", TxId},
+            {"ctx", *GetUserRequestContext()},
+            {"nodeId", nodeId},
+            {"traceId", TraceId()});
 
         YQL_ENSURE(Planner);
 
         for (const auto& task : TasksGraph.GetTasks()) {
             // TODO: is Meta.NodeId assigned real NodeId where task is executed?
-            if (task.Meta.NodeId == nodeId && !task.Meta.Completed) {
+            if (task.Meta.ExpectedNodeId == nodeId && !task.Meta.Completed) {
                 if (task.ComputeActorId) {
                     Planner->CompletedCA(task.Id, task.ComputeActorId);
                 } else {
@@ -1004,17 +1223,18 @@ private:
             }
         }
 
-        if (Planner->GetPendingComputeTasks().empty() && Planner->GetPendingComputeActors().empty()) {
-            FillLocksFromExtraData();
-            PassAway();
-        }
+        TryFinishShutdown();
     }
 
     void HandleShutdown(TEvents::TEvPoison::TPtr& ev) {
         // Self-poison means timeout - don't wait anymore.
-        KQP_STLOG_I(KQPDATA, "Timed out on waiting for Compute Actors to finish - forcing shutdown",
-            (Sender, ev->Sender),
-            (trace_id, TraceId()));
+        YDB_LOG_INFO("Timed out on waiting for Compute Actors to finish - forcing shutdown",
+            {"marker", "KQPDATA"},
+            {"actorId", SelfId()},
+            {"txId", TxId},
+            {"ctx", *GetUserRequestContext()},
+            {"sender", ev->Sender},
+            {"traceId", TraceId()});
 
         if (ev->Sender == SelfId()) {
             FillLocksFromExtraData();
@@ -1030,101 +1250,26 @@ private:
         // In case of external timeout the response is already sent to the client - no need to wait for stats.
         if (statusCode == Ydb::StatusIds::TIMEOUT) {
             FillLocksFromExtraData();
-            KQP_STLOG_I(KQPDATA, "External timeout while waiting for Compute Actors to finish - forcing shutdown",
-                (Sender, ev->Sender),
-                (trace_id, TraceId()));
+            YDB_LOG_INFO("External timeout while waiting for Compute Actors to finish - forcing shutdown",
+                {"marker", "KQPDATA"},
+                {"actorId", SelfId()},
+                {"txId", TxId},
+                {"ctx", *GetUserRequestContext()},
+                {"sender", ev->Sender},
+                {"traceId", TraceId()});
             PassAway();
         }
     }
 
-    void Handle(NFq::TEvCheckpointCoordinator::TEvZeroCheckpointDone::TPtr& ev) {
-        KQP_STLOG_D(KQPDATA, "Coordinator saved zero checkpoint",
-            (trace_id, TraceId()));
-        Send(CheckpointCoordinatorId, new NFq::TEvCheckpointCoordinator::TEvRunGraph());
-
-        if (const auto context = GetUserRequestContext()) {
-            Send(ev->Forward(context->RunScriptActorId));
-        }
-    }
-
-    void Handle(NFq::TEvCheckpointCoordinator::TEvRaiseTransientIssues::TPtr& ev) {
-        KQP_STLOG_N(KQPDATA, "TEvRaiseTransientIssues from checkpoint coordinator",
-            (TransientIssues, ev->Get()->TransientIssues.ToOneLineString()),
-            (trace_id, TraceId()));
-    }
-
-    void StartCheckpointCoordinator() {
-        const auto context = TasksGraph.GetMeta().UserRequestContext;
-        bool disableCheckpoints = Request.QueryPhysicalGraph && Request.QueryPhysicalGraph->GetPreparedQuery().GetPhysicalQuery().GetDisableCheckpoints();
-
-        bool enableCheckpointCoordinator = AppData()->FeatureFlags.GetEnableStreamingQueries()
-            && (Request.SaveQueryPhysicalGraph || Request.QueryPhysicalGraph != nullptr)
-            && context && context->CheckpointId && !disableCheckpoints;
-        if (!enableCheckpointCoordinator) {
+    void StartStreamingQueryActors() {
+        if (!StreamingQuery) {
             return;
         }
 
-        FederatedQuery::StreamingDisposition streamingDisposition;
-        if (const auto disposition = context->StreamingDisposition) {
-            switch (disposition->GetDispositionCase()) {
-                case NYql::NPq::NProto::StreamingDisposition::kOldest:
-                    *streamingDisposition.mutable_oldest() = disposition->oldest();
-                    break;
-                case NYql::NPq::NProto::StreamingDisposition::kFresh:
-                    *streamingDisposition.mutable_fresh() = disposition->fresh();
-                    break;
-                case NYql::NPq::NProto::StreamingDisposition::kFromTime:
-                    *streamingDisposition.mutable_from_time()->mutable_timestamp() = disposition->from_time().timestamp();
-                    break;
-                case NYql::NPq::NProto::StreamingDisposition::kTimeAgo:
-                    *streamingDisposition.mutable_time_ago()->mutable_duration() = disposition->time_ago().duration();
-                    break;
-                case NYql::NPq::NProto::StreamingDisposition::kFromLastCheckpoint:
-                    streamingDisposition.mutable_from_last_checkpoint()->set_force(disposition->from_last_checkpoint().force());
-                    break;
-                case NYql::NPq::NProto::StreamingDisposition::DISPOSITION_NOT_SET:
-                    break;
-            }
-        } else {
-            streamingDisposition.mutable_from_last_checkpoint()->set_force(true);
-        }
-
-        const auto stateLoadMode = Request.QueryPhysicalGraph && Request.QueryPhysicalGraph->GetZeroCheckpointSaved()
-            ? FederatedQuery::FROM_LAST_CHECKPOINT
-            : FederatedQuery::EMPTY;
-
-        NFq::NProto::TGraphParams graphParams;
-        if (Request.QueryPhysicalGraph) {
-            for (const auto& task : Request.QueryPhysicalGraph->GetTasks()) {
-                *graphParams.AddTasks() = task.GetDqTask();
-            }
-        }
-
-        auto counters = Counters->Counters->GetKqpCounters();
-        if (AppData()->FeatureFlags.GetEnableStreamingQueriesCounters() && !context->StreamingQueryPath.empty()) {
-            counters = counters->GetSubgroup("host", "");
-            counters = counters->GetSubgroup("path", context->StreamingQueryPath);
-        }
-        const auto& checkpointId = context->CheckpointId;
-        CheckpointCoordinatorId = Register(MakeCheckpointCoordinator(
-            ::NFq::TCoordinatorId(checkpointId, Generation),
-            NYql::NDq::MakeCheckpointStorageID(),
-            SelfId(),
-            {},
-            counters,
-            graphParams,
-            stateLoadMode,
-            streamingDisposition).Release());
-        KQP_STLOG_D(KQPDATA, "Created new CheckpointCoordinator",
-            (CheckpointCoordinatorId, CheckpointCoordinatorId),
-            (ExecutionId, context->CurrentExecutionId),
-            (CheckpointId, checkpointId),
-            (Generation, Generation),
-            (StateLoadMode, FederatedQuery::StateLoadMode_Name(stateLoadMode)),
-            (StreamingDisposition, streamingDisposition.ShortDebugString()),
-            (HasQueryPhysicalGraph, Request.QueryPhysicalGraph != nullptr),
-            (EnableWatermarks, Request.QueryPhysicalGraph ? Request.QueryPhysicalGraph->GetPreparedQuery().GetPhysicalQuery().GetEnableWatermarks() : false),
-            (trace_id, TraceId()));
+        const auto actors = StreamingQuery->Start(Request.QueryPhysicalGraph, TasksGraph);
+        StreamingQueryNodesManagerId = actors.NodesManager;
+        CheckpointCoordinatorId = actors.CheckpointCoordinator;
+        TasksGraph.GetMeta().AllowCheckpoints = static_cast<bool>(CheckpointCoordinatorId);
     }
 
 private:
@@ -1151,13 +1296,31 @@ private:
                 NDataIntegrity::LogIntegrityTrails("InputActorResult", Request.UserTraceId, TxId, info, TlsActivationContext->AsActorContext());
                 ui64 deferredVictimSpanId = info.HasDeferredVictimQuerySpanId()
                     ? info.GetDeferredVictimQuerySpanId() : 0;
-                for (auto& lock : info.GetLocks()) {
-                    const auto& task = TasksGraph.GetTask(taskId);
-                    const auto& stageInfo = TasksGraph.GetStageInfo(task.StageId);
-                    ShardIdToTableInfo->Add(lock.GetDataShard(), stageInfo.Meta.TableKind == ETableKind::Olap, stageInfo.Meta.TablePath);
+                const auto& task = TasksGraph.GetTask(taskId);
+                const auto& stageInfo = TasksGraph.GetStageInfo(task.StageId);
+                THashMap<ui64, TShardMeta> shardMetas;
+                for (const auto& shardInfo : info.GetShardPartitioningInfo()) {
+                    // A lookup may resolve a different table from the stage's sink.
+                    // Keep the table id supplied by the actor that resolved these borders.
+                    shardMetas.emplace(shardInfo.GetShardId(), ToShardMeta(shardInfo));
+                }
+                for (const auto& lock : info.GetLocks()) {
+                    const bool isOlap = stageInfo.Meta.TableKind == ETableKind::Olap;
+                    ShardIdToTableInfo->Add(lock.GetDataShard(), isOlap, stageInfo.Meta.TablePath);
 
-                    TxManager->AddShard(lock.GetDataShard(), stageInfo.Meta.TableKind == ETableKind::Olap, stageInfo.Meta.TablePath);
-                    TxManager->AddAction(lock.GetDataShard(), IKqpTransactionManager::EAction::READ);
+                    // Partitioning metadata is shipped by the input actor for the
+                    // shards it sent EvLocks to; other shards (e.g. locked by plain
+                    // reads) are registered without it.
+                    if (const auto* meta = shardMetas.FindPtr(lock.GetDataShard())) {
+                        YDB_LOG_ENSURE(Request.IsolationLevel == NKqpProto::ISOLATION_LEVEL_READ_COMMITTED_RW);
+                        // Older producers omit the table id from partitioning metadata.
+                        const auto& pathId = meta->PathId ? meta->PathId : stageInfo.Meta.TableId.PathId;
+                        TxManager->AddShard(lock.GetDataShard(), isOlap, stageInfo.Meta.TablePath, pathId, *meta);
+                        TxManager->AddAction(lock.GetDataShard(), IKqpTransactionManager::EAction::PESSIMISTIC_LOCK | IKqpTransactionManager::EAction::READ, Request.QuerySpanId);
+                    } else {
+                        TxManager->AddShard(lock.GetDataShard(), isOlap, stageInfo.Meta.TablePath);
+                        TxManager->AddAction(lock.GetDataShard(), IKqpTransactionManager::EAction::READ);
+                    }
                     TxManager->AddLock(lock.GetDataShard(), lock, Request.QuerySpanId, deferredVictimSpanId);
                 }
 
@@ -1185,7 +1348,7 @@ private:
                 NKikimrKqp::TEvKqpOutputActorResultInfo info;
                 YQL_ENSURE(data.GetData().UnpackTo(&info), "Failed to unpack settings");
                 NDataIntegrity::LogIntegrityTrails("OutputActorResult", Request.UserTraceId, TxId, info, TlsActivationContext->AsActorContext());
-                for (auto& lock : info.GetLocks()) {
+                for (const auto& lock : info.GetLocks()) {
                     const auto& task = TasksGraph.GetTask(taskId);
                     const auto& stageInfo = TasksGraph.GetStageInfo(task.StageId);
                     ShardIdToTableInfo->Add(lock.GetDataShard(), stageInfo.Meta.TableKind == ETableKind::Olap, stageInfo.Meta.TablePath);
@@ -1195,6 +1358,7 @@ private:
                         flags |= IKqpTransactionManager::EAction::READ;
                     }
 
+                    // At current time don't add shard partitioning metadata here. (Read Committed doesn't work for OLAP.)
                     TxManager->AddShard(lock.GetDataShard(), stageInfo.Meta.TableKind == ETableKind::Olap, stageInfo.Meta.TablePath);
                     TxManager->AddAction(lock.GetDataShard(), flags, Request.QuerySpanId);
                     TxManager->AddLock(lock.GetDataShard(), lock, Request.QuerySpanId);
@@ -1218,13 +1382,49 @@ private:
         }
     }
 
+    void CreateStreamingQueryController() {
+        if (!FederatedQuerySetup || !FederatedQuerySetup->StreamingQueryControllerFactory) {
+            return;
+        }
+
+        bool hasPqSources = false;
+        for (const auto& transaction : Request.Transactions) {
+            hasPqSources |= transaction.Body->GetHasPqSources();
+        }
+
+        StreamingQuery = FederatedQuerySetup->StreamingQueryControllerFactory->Create({
+            .ExecuterId = SelfId(),
+            .TxId = TxId,
+            .Database = Database,
+            .UserToken = UserToken,
+            .UserRequestContext = GetUserRequestContext(),
+            .KqpCounters = Counters->Counters->GetKqpCounters(),
+            .Graph = Request.QueryPhysicalGraph,
+            .SaveGraph = Request.SaveQueryPhysicalGraph,
+            .HasPqSources = hasPqSources,
+        });
+    }
+
+    void StartStreamingQueryPrepare() {
+        THashMap<TString, TString> secureParams;
+        for (const auto& transaction : Request.Transactions) {
+            for (const auto& stage : transaction.Body->GetStages()) {
+                TasksGraph.FillExternalSourceSecureParams(secureParams, stage);
+            }
+        }
+        StreamingQuery->StartPrepare(CollectPqSources(Request.Transactions, Database), std::move(secureParams));
+    }
+
 private:
+
     TShardIdToTableInfoPtr ShardIdToTableInfo;
+    TVector<NKikimr::TTableId> TableIdsForSnapshot;
 
     bool HasExternalSources = false;
     bool SecretSnapshotRequired = false;
     bool ResourceSnapshotRequired = false;
     bool SaveScriptExternalEffectRequired = false;
+    bool StreamingQueryPrepareRequired = false;
 
     const bool ReadOnlyTx;
     bool ImmediateTx = false;
@@ -1242,7 +1442,6 @@ private:
     const TDuration WaitCAStatsTimeout;
 
     NKikimrConfig::TQueryServiceConfig QueryServiceConfig;
-    ui64 Generation = 0;
 };
 
 } // namespace
@@ -1250,17 +1449,18 @@ private:
 IActor* CreateKqpDataExecuter(IKqpGateway::TExecPhysicalRequest&& request, const TString& database, const TIntrusiveConstPtr<NACLib::TUserToken>& userToken,
     NFormats::TFormatsSettings formatsSettings, TKqpRequestCounters::TPtr counters, const TExecuterConfig& executerConfig,
     NYql::NDq::IDqAsyncIoFactory::TPtr asyncIoFactory, const TActorId& creator,
-    const TIntrusivePtr<TUserRequestContext>& userRequestContext, ui32 statementResultIndex,
+    const TIntrusivePtr<TUserRequestContext>& userRequestContext,
     const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup, const TGUCSettings::TPtr& GUCSettings,
     TPartitionPrunerConfig partitionPrunerConfig, const TShardIdToTableInfoPtr& shardIdToTableInfo,
     const IKqpTransactionManagerPtr& txManager, const TActorId bufferActorId,
-    TMaybe<NBatchOperations::TSettings> batchOperationSettings, const NKikimrConfig::TQueryServiceConfig& queryServiceConfig, ui64 generation,
-    std::shared_ptr<NYql::NDq::IDqChannelService> channelService)
+    TMaybe<NBatchOperations::TSettings> batchOperationSettings, const NKikimrConfig::TQueryServiceConfig& queryServiceConfig,
+    std::shared_ptr<NYql::NDq::IDqChannelService> channelService, bool useKqpTasksGraphV2,
+    TVector<NKikimr::TTableId> tableIdsForSnapshot)
 {
     return new TKqpDataExecuter(std::move(request), database, userToken, std::move(formatsSettings), counters, executerConfig,
-        std::move(asyncIoFactory), creator, userRequestContext, statementResultIndex, federatedQuerySetup, GUCSettings,
-        std::move(partitionPrunerConfig), shardIdToTableInfo, txManager, bufferActorId, std::move(batchOperationSettings), queryServiceConfig, generation,
-        channelService);
+        std::move(asyncIoFactory), creator, userRequestContext, federatedQuerySetup, GUCSettings,
+        std::move(partitionPrunerConfig), shardIdToTableInfo, txManager, bufferActorId, std::move(batchOperationSettings), queryServiceConfig,
+        channelService, useKqpTasksGraphV2, std::move(tableIdsForSnapshot));
 }
 
 } // namespace NKqp

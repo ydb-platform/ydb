@@ -39,6 +39,7 @@ public:
         }
         return DoIsAppropriateFor(op);
     }
+
     using TBase::TBase;
 };
 
@@ -78,18 +79,19 @@ protected:
 
 public:
     const std::shared_ptr<IBitsStorageConstructor>& GetBitsStorageConstructor() const {
-        AFL_VERIFY(BitsStorageConstructor);
+        YDB_LOG_VERIFY(BitsStorageConstructor);
         return BitsStorageConstructor;
     }
 
     TSkipBitmapIndex() = default;
-    TSkipBitmapIndex(const ui32 indexId, const TString& indexName, const ui32 columnId,
-        const TString& storageId, const bool inheritPortionStorage, const TReadDataExtractorContainer& extractor,
+
+    TSkipBitmapIndex(const ui32 indexId, const TString& indexName, const ui32 columnId, const TString& storageId,
+        const bool inheritPortionStorage, const TReadDataExtractorContainer& extractor,
         const std::shared_ptr<IBitsStorageConstructor>& bitsStorageConstructor)
         : TBase(indexId, indexName, columnId, storageId, inheritPortionStorage, extractor)
         , BitsStorageConstructor(bitsStorageConstructor)
     {
-        AFL_VERIFY(!!BitsStorageConstructor);
+        YDB_LOG_VERIFY(!!BitsStorageConstructor);
     }
 };
 

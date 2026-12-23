@@ -1,34 +1,5 @@
-#include "dq_solomon_read_actor.h"
 #include "dq_solomon_actors_util.h"
-
-#include <library/cpp/json/json_reader.h>
-#include <library/cpp/protobuf/util/pb_io.h>
-#include <library/cpp/retry/retry.h>
-
-#include <util/string/join.h>
-#include <ydb/library/yql/dq/actors/common/retry_queue.h>
-#include <ydb/library/yql/providers/solomon/actors/dq_solomon_metrics_queue.h>
-#include <ydb/library/yql/providers/solomon/events/events.h>
-#include <ydb/library/yql/providers/solomon/scheme/yql_solomon_scheme.h>
-#include <ydb/library/yql/providers/solomon/solomon_accessor/client/solomon_accessor_client.h>
-
-#include <ydb/library/yql/dq/actors/compute/dq_compute_actor_async_io.h>
-#include <ydb/library/yql/dq/actors/protos/dq_events.pb.h>
-#include <ydb/library/yql/dq/actors/compute/dq_checkpoints_states.h>
-
-#include <yql/essentials/minikql/comp_nodes/mkql_saveload.h>
-#include <yql/essentials/minikql/mkql_alloc.h>
-#include <yql/essentials/minikql/mkql_program_builder.h>
-#include <yql/essentials/minikql/mkql_string_util.h>
-
-#include <yql/essentials/public/issue/yql_issue_message.h>
-#include <yql/essentials/public/udf/udf_data_type.h>
-
-#include <ydb/library/yql/utils/actor_log/log.h>
-#include <ydb/library/yql/utils/actors/http_sender_actor.h>
-#include <yql/essentials/utils/log/log.h>
-#include <yql/essentials/utils/url_builder.h>
-#include <yql/essentials/utils/yql_panic.h>
+#include "dq_solomon_read_actor.h"
 
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/core/event_local.h>
@@ -36,29 +7,43 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/actors/http/http_proxy.h>
+#include <ydb/library/yql/dq/actors/common/retry_queue.h>
+#include <ydb/library/yql/dq/actors/compute/dq_checkpoints_states.h>
+#include <ydb/library/yql/dq/actors/compute/dq_compute_actor_async_io.h>
+#include <ydb/library/yql/dq/actors/protos/dq_events.pb.h>
+#include <ydb/library/yql/providers/solomon/actors/dq_solomon_metrics_queue.h>
+#include <ydb/library/yql/providers/solomon/events/events.h>
+#include <ydb/library/yql/providers/solomon/scheme/yql_solomon_scheme.h>
+#include <ydb/library/yql/providers/solomon/solomon_accessor/client/solomon_accessor_client.h>
+#include <ydb/library/yql/utils/actor_log/log.h>
+#include <ydb/library/yql/utils/actors/http_sender_actor.h>
 
-
+#include <library/cpp/json/json_reader.h>
+#include <library/cpp/protobuf/util/pb_io.h>
+#include <library/cpp/retry/retry.h>
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/generic/size_literals.h>
+#include <util/string/join.h>
 #include <util/system/compiler.h>
+#include <yql/essentials/minikql/comp_nodes/mkql_saveload.h>
+#include <yql/essentials/minikql/mkql_alloc.h>
+#include <yql/essentials/minikql/mkql_program_builder.h>
+#include <yql/essentials/minikql/mkql_string_util.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
+#include <yql/essentials/public/udf/udf_data_type.h>
+#include <yql/essentials/utils/log/log.h>
+#include <yql/essentials/utils/url_builder.h>
+#include <yql/essentials/utils/yql_panic.h>
 
-#define SOURCE_LOG_T(s) \
-    LOG_TRACE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SOURCE_LOG_D(s) \
-    LOG_DEBUG_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SOURCE_LOG_I(s) \
-    LOG_INFO_S(*NActors::TlsActivationContext,  NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SOURCE_LOG_W(s) \
-    LOG_WARN_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SOURCE_LOG_N(s) \
-    LOG_NOTICE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SOURCE_LOG_E(s) \
-    LOG_ERROR_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SOURCE_LOG_C(s) \
-    LOG_CRIT_S(*NActors::TlsActivationContext,  NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SOURCE_LOG(prio, s) \
-    LOG_LOG_S(*NActors::TlsActivationContext, prio, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
+#define SOURCE_LOG_T(s) LOG_TRACE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
+#define SOURCE_LOG_D(s) LOG_DEBUG_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
+#define SOURCE_LOG_I(s) LOG_INFO_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
+#define SOURCE_LOG_W(s) LOG_WARN_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
+#define SOURCE_LOG_N(s) LOG_NOTICE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
+#define SOURCE_LOG_E(s) LOG_ERROR_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
+#define SOURCE_LOG_C(s) LOG_CRIT_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
+#define SOURCE_LOG(prio, s) LOG_LOG_S(*NActors::TlsActivationContext, prio, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
 
 namespace NYql::NDq {
 
@@ -68,17 +53,18 @@ using namespace NKikimr::NMiniKQL;
 
 namespace {
 
-class TDqSolomonReadActor : public NActors::TActorBootstrapped<TDqSolomonReadActor>, public IDqComputeActorAsyncInput {
+class TDqSolomonReadActor: public NActors::TActorBootstrapped<TDqSolomonReadActor>, public IDqComputeActorAsyncInput {
 private:
     struct TSizedTimeseries {
         NSo::TTimeseries Timeseries;
         ui64 TotalSize;
 
-        explicit TSizedTimeseries(const NSo::TTimeseries&& ts)
-            : Timeseries(std::move(ts)) {
+        explicit TSizedTimeseries(NSo::TTimeseries&& ts)
+            : Timeseries(std::move(ts))
+        {
             TotalSize = Timeseries.Timestamps.size() * 8 + Timeseries.Values.size() * 8;
             TotalSize += Timeseries.Metric.Type.size();
-            for (const auto& [key, value]: Timeseries.Metric.Selectors) {
+            for (const auto& [key, value] : Timeseries.Metric.Selectors) {
                 TotalSize += key.size() + value.Value.size();
             }
         }
@@ -87,24 +73,11 @@ private:
 public:
     static constexpr char ActorName[] = "DQ_SOLOMON_READ_ACTOR";
 
-    TDqSolomonReadActor(
-        ui64 inputIndex,
-        TCollectStatsLevel statsLevel,
-        const TTxId& txId,
-        const NActors::TActorId& computeActorId,
-        const THolderFactory& holderFactory,
-        NKikimr::NMiniKQL::TProgramBuilder& programBuilder,
-        TDqSolomonReadParams&& readParams,
-        ui64 computeActorBatchSize,
-        TDuration truePointsFindRange,
-        ui64 metricsQueueConsumersCountDelta,
-        ui64 maxApiInflight,
-        ui64 maxDataInflightBytes,
-        NActors::TActorId metricsQueueActor,
-        IMemoryQuotaManager::TPtr memoryQuotaManager,
-        const ::NMonitoring::TDynamicCounterPtr& counters,
-        std::shared_ptr<NYdb::ICredentialsProvider> credentialsProvider
-        )
+    TDqSolomonReadActor(ui64 inputIndex, TCollectStatsLevel statsLevel, const TTxId& txId, const NActors::TActorId& computeActorId,
+        const THolderFactory& holderFactory, NKikimr::NMiniKQL::TProgramBuilder& programBuilder, TDqSolomonReadParams&& readParams,
+        ui64 metricsQueueConsumersCountDelta, NActors::TActorId metricsQueueActor, IMemoryQuotaManager::TPtr memoryQuotaManager,
+        const ::NMonitoring::TDynamicCounterPtr& counters, std::shared_ptr<NYdb::ICredentialsProvider> credentialsProvider,
+        const NSo::TSolomonReadActorConfig& cfg)
         : InputIndex(inputIndex)
         , TxId(txId)
         , ComputeActorId(computeActorId)
@@ -112,34 +85,31 @@ public:
         , ProgramBuilder(programBuilder)
         , LogPrefix(TStringBuilder() << "TxId: " << TxId << ", TDqSolomonReadActor: ")
         , ReadParams(std::move(readParams))
-        , ComputeActorBatchSize(computeActorBatchSize)
-        , TrueRangeFrom(TInstant::Seconds(ReadParams.Source.GetFrom()) - truePointsFindRange)
-        , TrueRangeTo(TInstant::Seconds(ReadParams.Source.GetTo()) + truePointsFindRange)
+        , ComputeActorBatchSize(cfg.ComputeActorBatchSize)
+        , TrueRangeFrom(TInstant::Seconds(ReadParams.Source.GetFrom()) - TDuration::Seconds(cfg.TruePointsFindRangeSec))
+        , TrueRangeTo(TInstant::Seconds(ReadParams.Source.GetTo()) + TDuration::Seconds(cfg.TruePointsFindRangeSec))
         , MetricsQueueConsumersCountDelta(metricsQueueConsumersCountDelta)
-        , MaxApiInflight(maxApiInflight)
-        , MaxDataInflightBytes(maxDataInflightBytes)
+        , MaxApiInflight(cfg.MaxApiInflight)
+        , MaxDataInflightBytes(cfg.MaxDataInflightBytes)
+        , MaxMetadataInflightBytes(cfg.MaxMetadataInflightBytes)
+        , MaxPointsPerOneRequest(cfg.MaxPointsPerOneRequest)
         , MetricsQueueActor(metricsQueueActor)
         , MemoryQuotaManager(memoryQuotaManager)
         , CredentialsProvider(credentialsProvider)
-        , SolomonClient(NSo::ISolomonAccessorClient::Make(ReadParams.Source, CredentialsProvider))
+        , SolomonClient(NSo::ISolomonAccessorClient::Make(ReadParams.Source, CredentialsProvider, cfg))
     {
         assert(MaxPointsPerOneRequest != 0);
         Y_UNUSED(counters);
         SOURCE_LOG_D("Init");
         IngressStats.Level = statsLevel;
 
-        RetryPolicy = IRetryPolicy<NSo::TGetDataResponse>::GetExponentialBackoffPolicy(
-            [](const NSo::TGetDataResponse& response) {
-                if (response.Status == NSo::EStatus::STATUS_RETRIABLE_ERROR) {
-                    return ERetryErrorClass::ShortRetry;
-                }
-                return ERetryErrorClass::NoRetry;
-            },
-            TDuration::MilliSeconds(50),
-            TDuration::MilliSeconds(200),
-            TDuration::MilliSeconds(1000),
-            10
-        );
+        RetryPolicy = IRetryPolicy<NSo::TGetDataResponse>::GetExponentialBackoffPolicy([](const NSo::TGetDataResponse& response) {
+            if (response.Status == NSo::EStatus::STATUS_RETRIABLE_ERROR) {
+                return ERetryErrorClass::ShortRetry;
+            }
+            return ERetryErrorClass::NoRetry;
+        }, cfg.RetryConfig.MinDelay, cfg.RetryConfig.MinLongRetryDelay, cfg.RetryConfig.MaxDelay, cfg.RetryConfig.MaxRetries,
+            cfg.RetryConfig.MaxTime);
 
         UseMetricsQueue = ReadParams.Source.HasSelectors();
 
@@ -166,16 +136,18 @@ public:
     }
 
     void Bootstrap() {
-        if (!MemoryQuotaManager->AllocateQuota(MaxDataInflightBytes)) {
+        if (!MemoryQuotaManager->AllocateQuota(MaxDataInflightBytes + MaxMetadataInflightBytes, /* isOptional = */ false)) {
             TIssues issues;
-            issues.AddIssue(TIssue{TStringBuilder() << "OutOfMemory - can't allocate " << MaxDataInflightBytes << "b read buffer"});
+            issues.AddIssue(TIssue{
+                TStringBuilder() << "OutOfMemory - can't allocate " << MaxDataInflightBytes + MaxMetadataInflightBytes << "b read buffer" });
             Send(ComputeActorId, new TEvAsyncInputError(InputIndex, issues, NYql::NDqProto::StatusIds::BAD_REQUEST));
             return;
         }
 
         if (UseMetricsQueue) {
             Become(&TDqSolomonReadActor::LimitlessModeState);
-            MetricsQueueEvents.Init(TxId, SelfId(), SelfId());
+            MetricsQueueEvents.Init(
+                TxId, SelfId(), SelfId(), /* eventQueueId */ 0, /* keepAlive */ false, /* useConnect */ true, /* ordered */ false);
             MetricsQueueEvents.OnNewRecipientId(MetricsQueueActor);
 
             if (MetricsQueueConsumersCountDelta > 0) {
@@ -186,20 +158,17 @@ public:
         } else {
             Become(&TDqSolomonReadActor::LimitedModeState);
 
-            NSo::TMetricTimeRange metric {
-                {},
-                ReadParams.Source.GetProgram(),
-                TInstant::Seconds(ReadParams.Source.GetFrom()),
-                TInstant::Seconds(ReadParams.Source.GetTo())
-            };
+            NSo::TMetricTimeRange metric{ {}, ReadParams.Source.GetProgram(), TInstant::Seconds(ReadParams.Source.GetFrom()),
+                TInstant::Seconds(ReadParams.Source.GetTo()) };
 
-            MetricsWithTimeRange.push_back(metric);
+            CurrentMetadataBytes += EstimateMetricTimeRangeBytes(metric);
+            MetricsWithTimeRange.push_back(std::move(metric));
             RequestData();
         }
 
         Bootstrapped = true;
     }
-    
+
     STRICT_STFUNC(LimitlessModeState,
         hFunc(TEvSolomonProvider::TEvMetricsBatch, HandleMetricsBatch);
         hFunc(TEvSolomonProvider::TEvMetricsReadError, HandleMetricsReadError);
@@ -223,7 +192,10 @@ public:
             return;
         }
 
-        YQL_ENSURE(IsWaitingMetricsQueueResponse);
+        if (!IsWaitingMetricsQueueResponse) {
+            SOURCE_LOG_W("HandleMetricsBatch: unexpected metrics batch received while not waiting, dropping");
+            return;
+        }
         IsWaitingMetricsQueueResponse = false;
         auto& batch = metricsBatch->Get()->Record;
         IsMetricsQueueEmpty = batch.GetNoMoreMetrics();
@@ -242,11 +214,14 @@ public:
         for (const auto& metric : listedMetrics) {
             NSo::TSelectors selectors;
             NSo::ProtoToSelectors(metric.GetSelectors(), selectors);
-            ListedMetrics.emplace_back(std::move(selectors), metric.GetType());
+            NSo::TMetric m{ std::move(selectors), metric.GetType() };
+            CurrentMetadataBytes += EstimateMetricBytes(m);
+            ListedMetrics.emplace_back(std::move(m));
         }
         ListedMetricsCount += listedMetrics.size();
 
-        while (TryRequestPointsCount()) {}
+        while (TryRequestPointsCount()) {
+        }
 
         if (LastMetricProcessed()) {
             NotifyComputeActorWithData();
@@ -265,7 +240,7 @@ public:
             IsConfirmedMetricsQueueFinish = true;
         }
 
-        TIssues issues { TIssue(metricsReadError->Get()->Record.GetIssues()) };
+        TIssues issues{ TIssue(metricsReadError->Get()->Record.GetIssues()) };
         SOURCE_LOG_W("Got " << "error list metrics response[" << metricsReadError->Cookie << "] from solomon: " << issues.ToOneLineString());
         Send(ComputeActorId, new TEvAsyncInputError(InputIndex, issues, NYql::NDqProto::StatusIds::BAD_REQUEST));
         return;
@@ -274,8 +249,11 @@ public:
     void HandlePointsCountBatch(TEvSolomonProvider::TEvPointsCountBatch::TPtr& pointsCountBatch) {
         auto& batch = *pointsCountBatch->Get();
 
+        const ui64 metricBytes = EstimateMetricBytes(batch.Metric);
+        CurrentPointsCountBytesInflight -= std::min(CurrentPointsCountBytesInflight, metricBytes);
+
         if (batch.Response.Status != NSo::EStatus::STATUS_OK) {
-            TIssues issues { TIssue(batch.Response.Error) };
+            TIssues issues{ TIssue(batch.Response.Error) };
             SOURCE_LOG_W("Got " << "error points count response[" << pointsCountBatch->Cookie << "] from solomon: " << issues.ToOneLineString());
             Send(ComputeActorId, new TEvAsyncInputError(InputIndex, issues, NYql::NDqProto::StatusIds::BAD_REQUEST));
             return;
@@ -290,7 +268,8 @@ public:
         ParsePointsCount(metric, pointsCount);
         CompletedMetricsCount++;
 
-        while (TryRequestData()) {}
+        while (TryRequestData()) {
+        }
     }
 
     void HandleNewDataBatch(TEvSolomonProvider::TEvNewDataBatch::TPtr& newDataBatch) {
@@ -309,7 +288,7 @@ public:
     void HandleRetryDataRequest(TEvSolomonProvider::TEvRetryDataRequest::TPtr& retryDataRequest) {
         auto& retryDataEvent = *retryDataRequest->Get();
         NThreading::TFuture<NSo::TGetDataResponse> dataRequestFuture;
-        
+
         auto request = std::move(retryDataEvent.Request);
         try {
             if (UseMetricsQueue) {
@@ -322,12 +301,8 @@ public:
         }
 
         dataRequestFuture.Subscribe([request = std::move(request), actorSystem = TActivationContext::ActorSystem(), selfId = SelfId()](
-            NThreading::TFuture<NSo::TGetDataResponse> response) mutable -> void
-        {
-            actorSystem->Send(selfId, new TEvSolomonProvider::TEvNewDataBatch(
-                response.ExtractValue(),
-                std::move(request)
-            ));
+                                        NThreading::TFuture<NSo::TGetDataResponse> response) mutable -> void {
+            actorSystem->Send(selfId, new TEvSolomonProvider::TEvNewDataBatch(response.ExtractValue(), std::move(request)));
         });
     }
 
@@ -352,8 +327,12 @@ public:
 
     void Handle(NActors::TEvents::TEvUndelivered::TPtr& ev) {
         SOURCE_LOG_D("Handle MetricsQueue undelivered");
-        if (MetricsQueueEvents.HandleUndelivered(ev) != NYql::NDq::TRetryEventsQueue::ESessionState::WrongSession) {
-            TIssues issues{TIssue{TStringBuilder() << "MetricsQueue was lost"}};
+        if (MetricsQueueEvents.HandleUndelivered(ev) != NYql::NDq::TRetryEventsQueue::ESessionState::SessionClosed) {
+            return;
+        }
+        MetricsQueueEvents.Unsubscribe();
+        if (!(IsMetricsQueueEmpty && IsConfirmedMetricsQueueFinish && !IsWaitingMetricsQueueResponse)) {
+            TIssues issues{ TIssue{ TStringBuilder() << "MetricsQueue was lost" } };
             Send(ComputeActorId, new TEvAsyncInputError(InputIndex, issues, NYql::NDqProto::StatusIds::UNAVAILABLE));
         }
     }
@@ -389,14 +368,15 @@ public:
             auto& values = data.Timeseries.Values;
             auto& type = data.Timeseries.Metric.Type;
 
-            for (size_t i = 0; i < timestamps.size(); ++i){
+            for (size_t i = 0; i < timestamps.size(); ++i) {
                 TInstant timestamp = TInstant::MilliSeconds(timestamps[i]);
                 if (timestamp < from || timestamp >= to) {
                     continue;
                 }
 
                 NUdf::TUnboxedValue* items = nullptr;
-                auto value = HolderFactory.CreateDirectArrayHolder(ReadParams.Source.GetSystemColumns().size() + ReadParams.Source.GetLabelNames().size(), items);
+                auto value = HolderFactory.CreateDirectArrayHolder(
+                    ReadParams.Source.GetSystemColumns().size() + ReadParams.Source.GetLabelNames().size(), items);
 
                 if (auto it = Index.find(SOLOMON_SCHEME_VALUE); it != Index.end()) {
                     items[it->second] = isnan(values[i]) ? NUdf::TUnboxedValuePod() : NUdf::TUnboxedValuePod(values[i]).MakeOptional();
@@ -429,11 +409,11 @@ public:
                 buffer.push_back(value);
             }
 
-            CurrentDataBytesInflight -= data.TotalSize;
+            CurrentDataBytesStored -= data.TotalSize;
             TryRequestData();
         }
 
-        finished = LastMetricProcessed();
+        finished = LastMetricProcessed() && (!UseMetricsQueue || !IsWaitingMetricsQueueResponse);
         if (MetricsData.empty()) {
             IngressStats.TryPause();
         }
@@ -442,9 +422,16 @@ public:
         return total;
     }
 
-    void SaveState(const NDqProto::TCheckpoint&, TSourceState&) final {}
-    void LoadState(const TSourceState&) override { }
-    void CommitState(const NDqProto::TCheckpoint&) override { }
+    // Checkpointing is not supported for the Solomon source: it performs a
+    // bounded, non-restartable scan of a fixed time range.
+    void SaveState(const NDqProto::TCheckpoint&, TSourceState&) final {
+    }
+
+    void LoadState(const TSourceState&) override {
+    }
+
+    void CommitState(const NDqProto::TCheckpoint&) override {
+    }
 
     ui64 GetInputIndex() const override {
         return InputIndex;
@@ -456,20 +443,36 @@ public:
 
 private:
     // IActor & IDqComputeActorAsyncInput
-    void PassAway() override { // Is called from Compute Actor
+    void PassAway() override {   // Is called from Compute Actor
         SOURCE_LOG_I("PassAway, processed " << CompletedMetricsCount << " metrics, " << CompletedTimeRanges << " time ranges.");
-        if (UseMetricsQueue) {
-            MetricsQueueEvents.Unsubscribe();
-        }
         if (Bootstrapped) {
-            MemoryQuotaManager->FreeQuota(MaxDataInflightBytes);
+            if (UseMetricsQueue) {
+                if (!IsConfirmedMetricsQueueFinish) {
+                    SOURCE_LOG_D("PassAway sending consumer-finished notification to MetricsQueue");
+                    MetricsQueueEvents.Send(new TEvSolomonProvider::TEvConsumerFinished());
+                    IsConfirmedMetricsQueueFinish = true;
+                }
+                MetricsQueueEvents.Unsubscribe();
+            }
+
+            if (MemoryQuotaManager) {
+                MemoryQuotaManager->FreeQuota(MaxDataInflightBytes + MaxMetadataInflightBytes);
+            }
         }
+        // Explicitly destroy the client before the actor dies.
+        // This calls ~TSolomonAccessorClient() → GrpcClient->Stop(), which cancels
+        // all in-flight gRPC contexts synchronously. Without this, the contexts would
+        // only be cancelled when the shared_ptr ref-count drops to zero after actor
+        // destruction, which may race with the actor system freeing actor memory.
+        SolomonClient.reset();
         MemoryQuotaManager.reset();
         TActor<TDqSolomonReadActor>::PassAway();
     }
 
 private:
-    TSourceState BuildState() { return {}; }
+    TSourceState BuildState() {
+        return {};
+    }
 
     void NotifyComputeActorWithData() const {
         SOURCE_LOG_D("NotifyComputeActorWithData");
@@ -484,7 +487,7 @@ private:
     }
 
     void TryRequestMetrics() {
-        if (ListedMetrics.empty() && !IsMetricsQueueEmpty && !IsWaitingMetricsQueueResponse) {
+        if (UseMetricsQueue && ListedMetrics.empty() && !IsMetricsQueueEmpty && !IsWaitingMetricsQueueResponse) {
             RequestMetrics();
         }
     }
@@ -501,25 +504,49 @@ private:
             return false;
         }
 
+        if (CurrentMetadataBytes + CurrentPointsCountBytesInflight >= MaxMetadataInflightBytes) {
+            return false;
+        }
+
         RequestPointsCount();
         return true;
     }
 
     void RequestPointsCount() {
-        NSo::TMetric requestMetric = ListedMetrics.back();
+        NSo::TMetric requestMetric = std::move(ListedMetrics.back());
         ListedMetrics.pop_back();
+
+        const ui64 metricBytes = EstimateMetricBytes(requestMetric);
+        CurrentMetadataBytes -= std::min(CurrentMetadataBytes, metricBytes);
+        CurrentPointsCountBytesInflight += metricBytes;
 
         auto getPointsCountFuture = SolomonClient->GetPointsCount(requestMetric.Selectors, TrueRangeFrom, TrueRangeTo);
 
         NActors::TActorSystem* actorSystem = NActors::TActivationContext::ActorSystem();
         getPointsCountFuture.Subscribe([actorSystem, metric = std::move(requestMetric), selfId = SelfId()](
-            const NThreading::TFuture<NSo::TGetPointsCountResponse>& response) mutable -> void
-        {
-            actorSystem->Send(selfId, new TEvSolomonProvider::TEvPointsCountBatch(
-                std::move(metric),
-                response.GetValue())
-            );
+                                           const NThreading::TFuture<NSo::TGetPointsCountResponse>& response) mutable -> void {
+            actorSystem->Send(selfId, new TEvSolomonProvider::TEvPointsCountBatch(std::move(metric), response.GetValue()));
         });
+    }
+
+    static ui64 EstimateSelectorsBytes(const NSo::TSelectors& selectors) {
+        ui64 bytes = 0;
+        for (const auto& [key, selector] : selectors) {
+            bytes += key.size() + selector.Op.size() + selector.Value.size();
+        }
+        return bytes;
+    }
+
+    static ui64 EstimateMetricBytes(const NSo::TMetric& metric) {
+        return sizeof(NSo::TMetric) + EstimateSelectorsBytes(metric.Selectors) + metric.Type.size();
+    }
+
+    static ui64 EstimateMetricTimeRangeBytes(const NSo::TMetricTimeRange& range) {
+        return sizeof(NSo::TMetricTimeRange) + EstimateSelectorsBytes(range.Selectors) + range.Program.size();
+    }
+
+    static ui64 EstimateDataRequestBytes(const NSo::TMetricTimeRange& request, ui64 maxPointsPerRequest) {
+        return maxPointsPerRequest * (sizeof(int64_t) + sizeof(double)) + EstimateSelectorsBytes(request.Selectors);
     }
 
     bool TryRequestData() {
@@ -529,11 +556,11 @@ private:
             return false;
         }
 
-        if (CurrentInflight >= MaxApiInflight) {
+        if (CurrentDataInflight >= MaxApiInflight) {
             return false;
         }
 
-        if (CurrentDataBytesInflight + CurrentInflight >= MaxDataInflightBytes) {
+        if (CurrentDataBytesStored + CurrentDataBytesInflight >= MaxDataInflightBytes) {
             return false;
         }
 
@@ -545,9 +572,13 @@ private:
         YQL_ENSURE(RetryPolicy);
         NThreading::TFuture<NSo::TGetDataResponse> dataRequestFuture;
 
-        auto request = MetricsWithTimeRange.back();
+        auto request = std::move(MetricsWithTimeRange.back());
         MetricsWithTimeRange.pop_back();
-        CurrentInflight++;
+
+        const ui64 rangeBytes = EstimateMetricTimeRangeBytes(request);
+        CurrentMetadataBytes -= std::min(CurrentMetadataBytes, rangeBytes);
+        CurrentDataInflight++;
+        CurrentDataBytesInflight += EstimateDataRequestBytes(request, MaxPointsPerOneRequest);
 
         try {
             if (UseMetricsQueue) {
@@ -559,15 +590,15 @@ private:
             dataRequestFuture = NThreading::MakeFuture(NSo::TGetDataResponse(TString(ex.what())));
         }
 
-        PendingDataRequests_[request] = RetryPolicy->CreateRetryState();
+        // PendingDataRequests holds a copy of the request as map key —
+        // account for it explicitly.
+        const ui64 pendingKeyBytes = EstimateMetricTimeRangeBytes(request);
+        CurrentMetadataBytes += pendingKeyBytes;
+        PendingDataRequests[request] = RetryPolicy->CreateRetryState();
 
         dataRequestFuture.Subscribe([request = std::move(request), actorSystem = TActivationContext::ActorSystem(), selfId = SelfId()](
-        NThreading::TFuture<NSo::TGetDataResponse> response) mutable -> void
-        {
-            actorSystem->Send(selfId, new TEvSolomonProvider::TEvNewDataBatch(
-                response.ExtractValue(),
-                std::move(request)
-            ));
+                                        NThreading::TFuture<NSo::TGetDataResponse> response) mutable -> void {
+            actorSystem->Send(selfId, new TEvSolomonProvider::TEvNewDataBatch(response.ExtractValue(), std::move(request)));
         });
     }
 
@@ -575,7 +606,9 @@ private:
         auto ranges = SplitTimeIntervalIntoRanges(pointsCount);
 
         for (const auto& [fromRange, toRange] : ranges) {
-            MetricsWithTimeRange.emplace_back(metric.Selectors, "", fromRange, toRange);
+            NSo::TMetricTimeRange entry{ metric.Selectors, "", fromRange, toRange };
+            CurrentMetadataBytes += EstimateMetricTimeRangeBytes(entry);
+            MetricsWithTimeRange.emplace_back(std::move(entry));
         }
         ListedTimeRanges += ranges.size();
     }
@@ -593,10 +626,7 @@ private:
         result.reserve(timeIntervals);
         auto rangeDuration = to - from;
         for (ui64 i = 0; i < timeIntervals; ++i) {
-            result.emplace_back(
-                from + rangeDuration * 1.0 / timeIntervals * i,
-                from + rangeDuration * 1.0 / timeIntervals * (i + 1)
-            );
+            result.emplace_back(from + rangeDuration * 1.0 / timeIntervals * i, from + rangeDuration * 1.0 / timeIntervals * (i + 1));
         }
 
         return result;
@@ -604,25 +634,34 @@ private:
 
     bool SaveDataBatch(TEvSolomonProvider::TEvNewDataBatch::TPtr& newDataBatch) {
         auto& batch = *newDataBatch->Get();
-        auto request = batch.Request;
+        auto request = std::move(batch.Request);
 
         if (batch.Response.Status == NSo::EStatus::STATUS_RETRIABLE_ERROR) {
-            if (auto delay = PendingDataRequests_[request]->GetNextRetryDelay(batch.Response)) {
-                SOURCE_LOG_D("HandleNewDataBatch: retrying data request, delay: " << delay->MilliSeconds());
-                Schedule(*delay, new TEvSolomonProvider::TEvRetryDataRequest(std::move(request)));
-                return false;
+            if (auto retryIt = PendingDataRequests.find(request); retryIt != PendingDataRequests.end() && retryIt->second) {
+                if (auto delay = retryIt->second->GetNextRetryDelay(batch.Response)) {
+                    SOURCE_LOG_D("HandleNewDataBatch: retrying data request, delay: " << delay->MilliSeconds());
+                    Schedule(*delay, new TEvSolomonProvider::TEvRetryDataRequest(std::move(request)));
+                    return false;
+                }
             }
         }
+
+        const ui64 estimatedBytes = EstimateDataRequestBytes(request, MaxPointsPerOneRequest);
+        CurrentDataBytesInflight -= std::min(CurrentDataBytesInflight, estimatedBytes);
 
         IngressStats.Bytes += batch.Response.DownloadedBytes;
         IngressStats.Rows += batch.Response.Result.Timeseries.size();
         IngressStats.Chunks++;
         IngressStats.Resume();
-        PendingDataRequests_.erase(request);
-        CurrentInflight--;
-        
+        if (auto it = PendingDataRequests.find(request); it != PendingDataRequests.end()) {
+            const ui64 pendingKeyBytes = EstimateMetricTimeRangeBytes(it->first);
+            CurrentMetadataBytes -= std::min(CurrentMetadataBytes, pendingKeyBytes);
+            PendingDataRequests.erase(it);
+        }
+        CurrentDataInflight--;
+
         if (batch.Response.Status != NSo::EStatus::STATUS_OK) {
-            TIssues issues { TIssue(batch.Response.Error) };
+            TIssues issues{ TIssue(batch.Response.Error) };
             SOURCE_LOG_W("Got " << "error data response[" << newDataBatch->Cookie << "] from solomon: " << issues.ToOneLineString());
             Send(ComputeActorId, new TEvAsyncInputError(InputIndex, issues, NYql::NDqProto::StatusIds::BAD_REQUEST));
             return false;
@@ -630,7 +669,7 @@ private:
 
         for (auto& metric : batch.Response.Result.Timeseries) {
             MetricsData.emplace_back(std::move(metric));
-            CurrentDataBytesInflight += MetricsData.back().TotalSize;
+            CurrentDataBytesStored += MetricsData.back().TotalSize;
         }
         CompletedTimeRanges++;
 
@@ -652,6 +691,8 @@ private:
     const ui64 MetricsQueueConsumersCountDelta;
     const ui64 MaxApiInflight;
     const ui64 MaxDataInflightBytes;
+    const ui64 MaxMetadataInflightBytes;
+    const ui64 MaxPointsPerOneRequest;
     IRetryPolicy<NSo::TGetDataResponse>::TPtr RetryPolicy;
 
     bool Bootstrapped = false;
@@ -663,7 +704,7 @@ private:
     bool IsMetricsQueueEmpty = false;
     bool IsConfirmedMetricsQueueFinish = false;
 
-    std::map<NSo::TMetricTimeRange, IRetryPolicy<NSo::TGetDataResponse>::IRetryState::TPtr> PendingDataRequests_;
+    std::map<NSo::TMetricTimeRange, IRetryPolicy<NSo::TGetDataResponse>::IRetryState::TPtr> PendingDataRequests;
     std::deque<NSo::TMetric> ListedMetrics;
     std::deque<NSo::TMetricTimeRange> MetricsWithTimeRange;
     std::deque<TSizedTimeseries> MetricsData;
@@ -671,40 +712,34 @@ private:
     ui64 CompletedMetricsCount = 0;
     ui64 ListedTimeRanges = 0;
     ui64 CompletedTimeRanges = 0;
-    ui64 CurrentInflight = 0;
+    // Bytes held in data containers (MetricsData)
+    ui64 CurrentDataBytesStored = 0;
+    ui64 CurrentDataInflight = 0;
     ui64 CurrentDataBytesInflight = 0;
-    const ui64 MaxPointsPerOneRequest = 10000;
-
+    // Bytes held in metadata containers (ListedMetrics, MetricsWithTimeRange, PendingDataRequests keys)
+    ui64 CurrentMetadataBytes = 0;
+    ui64 CurrentPointsCountBytesInflight = 0;
     TString SourceId;
     std::shared_ptr<NYdb::ICredentialsProvider> CredentialsProvider;
     NSo::ISolomonAccessorClient::TPtr SolomonClient;
     TType* DictType = nullptr;
-    std::vector<size_t> SystemColumnPositionIndex;
     THashMap<TString, size_t> Index;
     THashMap<TString, TString> AliasIndex;
 };
 
+}   // namespace
 
-} // namespace
-
-std::pair<NYql::NDq::IDqComputeActorAsyncInput*, NActors::IActor*> CreateDqSolomonReadActor(
-    NYql::NSo::NProto::TDqSolomonSource&& source,
-    ui64 inputIndex,
-    ui64 metricsQueueConsumersCountDelta,
-    TCollectStatsLevel statsLevel,
-    const TTxId& txId,
-    const NActors::TActorId& computeActorId,
-    const THolderFactory& holderFactory,
-    NKikimr::NMiniKQL::TProgramBuilder& programBuilder,
-    const THashMap<TString, TString>& secureParams,
-    IMemoryQuotaManager::TPtr memoryQuotaManager,
-    const ::NMonitoring::TDynamicCounterPtr& counters,
-    ISecuredServiceAccountCredentialsFactory::TPtr credentialsFactory)
+std::pair<NYql::NDq::IDqComputeActorAsyncInput*, NActors::IActor*> CreateDqSolomonReadActor(NYql::NSo::NProto::TDqSolomonSource&& source,
+    ui64 inputIndex, ui64 metricsQueueConsumersCountDelta, TCollectStatsLevel statsLevel, const TTxId& txId,
+    const NActors::TActorId& computeActorId, const NKikimr::NMiniKQL::THolderFactory& holderFactory,
+    NKikimr::NMiniKQL::TProgramBuilder& programBuilder, const THashMap<TString, TString>& secureParams,
+    IMemoryQuotaManager::TPtr memoryQuotaManager, const ::NMonitoring::TDynamicCounterPtr& counters,
+    IStructuredTokenCredentialsFactory::TPtr credentialsFactory, const NSo::TSolomonReadActorConfig& cfg)
 {
     const TString& tokenName = source.GetToken().GetName();
     const TString token = secureParams.Value(tokenName, TString());
 
-    TDqSolomonReadParams params {
+    TDqSolomonReadParams params{
         .Source = std::move(source),
     };
 
@@ -718,54 +753,17 @@ std::pair<NYql::NDq::IDqComputeActorAsyncInput*, NActors::IActor*> CreateDqSolom
         metricsQueueActor = ActorIdFromProto(protoId);
     }
 
-    ui64 computeActorBatchSize = 100;
-    if (auto it = settings.find("computeActorBatchSize"); it != settings.end()) {
-        computeActorBatchSize = FromString<ui64>(it->second);
-    }
-
-    ui64 truePointsFindRange = 301;
-    if (auto it = settings.find("truePointsFindRange"); it != settings.end()) {
-        truePointsFindRange = FromString<ui64>(it->second);
-    }
-
-    ui64 maxApiInflight = 40;
-    if (auto it = settings.find("maxApiInflight"); it != settings.end()) {
-        maxApiInflight = FromString<ui64>(it->second);
-    }
-
-    ui64 maxDataInflightBytes = 50_MB;
-    if (auto it = settings.find("maxDataInflightBytes"); it != settings.end()) {
-        maxDataInflightBytes = FromString<ui64>(it->second);
-    }
-
-    auto credentialsProviderFactory = CreateCredentialsProviderFactoryForStructuredToken(credentialsFactory, token);
+    auto credentialsProviderFactory = credentialsFactory->Create(token);
     auto credentialsProvider = credentialsProviderFactory->CreateProvider();
 
-    TDqSolomonReadActor* actor = new TDqSolomonReadActor(
-        inputIndex,
-        statsLevel,
-        txId,
-        computeActorId,
-        holderFactory,
-        programBuilder,
-        std::move(params),
-        computeActorBatchSize,
-        TDuration::Seconds(truePointsFindRange),
-        metricsQueueConsumersCountDelta,
-        maxApiInflight,
-        maxDataInflightBytes,
-        metricsQueueActor,
-        memoryQuotaManager,
-        counters,
-        credentialsProvider);
-    return {actor, actor};
+    TDqSolomonReadActor* actor = new TDqSolomonReadActor(inputIndex, statsLevel, txId, computeActorId, holderFactory, programBuilder,
+        std::move(params), metricsQueueConsumersCountDelta, metricsQueueActor, memoryQuotaManager, counters, credentialsProvider, cfg);
+    return { actor, actor };
 }
 
-void RegisterDQSolomonReadActorFactory(TDqAsyncIoFactory& factory, ISecuredServiceAccountCredentialsFactory::TPtr credentialsFactory) {
+void RegisterDQSolomonReadActorFactory(TDqAsyncIoFactory& factory, IStructuredTokenCredentialsFactory::TPtr credentialsFactory) {
     factory.RegisterSource<NSo::NProto::TDqSolomonSource>("SolomonSource",
-        [credentialsFactory](
-            NYql::NSo::NProto::TDqSolomonSource&& settings,
-            IDqAsyncIoFactory::TSourceArguments&& args)
+        [credentialsFactory](NYql::NSo::NProto::TDqSolomonSource&& settings, IDqAsyncIoFactory::TSourceArguments&& args)
         {
             auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
 
@@ -774,20 +772,12 @@ void RegisterDQSolomonReadActorFactory(TDqAsyncIoFactory& factory, ISecuredServi
                 metricsQueueConsumersCountDelta = args.ReadRanges.size() - 1;
             }
 
-            return CreateDqSolomonReadActor(
-                std::move(settings),
-                args.InputIndex,
-                metricsQueueConsumersCountDelta,
-                args.StatsLevel,
-                args.TxId,
-                args.ComputeActorId,
-                args.HolderFactory,
-                args.ProgramBuilder,
-                args.SecureParams,
-                args.MemoryQuotaManager,
-                counters,
-                credentialsFactory);
+            const NSo::TSolomonReadActorConfig cfg = NSo::ParseSolomonReadActorConfig(settings.settings());
+
+            return CreateDqSolomonReadActor(std::move(settings), args.InputIndex, metricsQueueConsumersCountDelta, args.StatsLevel, args.TxId,
+                args.ComputeActorId, args.HolderFactory, args.ProgramBuilder, args.SecureParams, args.MemoryQuotaManager, counters,
+                credentialsFactory, cfg);
         });
 }
 
-}
+}   // namespace NYql::NDq

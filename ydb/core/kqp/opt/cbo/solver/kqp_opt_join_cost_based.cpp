@@ -1,10 +1,12 @@
 #include "kqp_opt_join_cost_based.h"
+#include "kqp_opt_join_condition_completion.h"
 #include "kqp_opt_dphyp_solver.h"
 #include "kqp_opt_make_join_hypergraph.h"
 #include "kqp_opt_cbo_latency_predictor.h"
 
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 #include <yql/essentials/core/yql_join.h>
+#include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <ydb/library/yql/dq/opt/dq_opt.h>
 #include <yql/essentials/utils/log/log.h>
@@ -24,11 +26,11 @@ using NYql::NDq::BuildAtom;
 /*
  * Collects EquiJoin inputs with statistics for cost based optimization
  */
-bool DqCollectJoinRelationsWithStats(
+bool KqpCollectJoinRelationsWithStats(
     TVector<std::shared_ptr<TRelOptimizerNode>>& rels,
     TKqpStatsStore& kqpStats,
     const TCoEquiJoin& equiJoin,
-    const TProviderCollectFunction& collector
+    const TJoinRelationFactory& makeRelation
 ) {
     if (equiJoin.ArgCount() < 3) {
         return false;
@@ -51,7 +53,9 @@ bool DqCollectJoinRelationsWithStats(
         }
 
         TStringBuf label = scope.Cast<TCoAtom>();
-        collector(rels, label, joinArg.Ptr(), stats);
+        auto rel = makeRelation(label, joinArg.Ptr(), *stats);
+        rel->InputType = joinArg.Ref().GetTypeAnn();
+        rels.push_back(std::move(rel));
     }
     return true;
 }
@@ -126,6 +130,28 @@ std::shared_ptr<TJoinOptimizerNode> ConvertToJoinTree(
         linkSettings.LeftHints.contains("any"), linkSettings.RightHints.contains("any"));
 }
 
+TExprBase BuildPostJoinFilter(const TExprBase& input, const TJoinOptimizerNode& join, TExprContext& ctx) {
+    if (join.PostJoinConditions.empty()) {
+        return input;
+    }
+    auto row = ctx.NewArgument(input.Pos(), "row");
+    TExprNode::TListType conditions;
+    for (const auto& [left, right] : join.PostJoinConditions) {
+        auto member = [&](const TJoinColumn& column) {
+            return ctx.NewCallable(input.Pos(), "Member", {row,
+                ctx.NewAtom(input.Pos(), NYql::FullColumnName(column.RelName, column.AttributeNameWithAliases))});
+        };
+        conditions.push_back(ctx.NewCallable(input.Pos(), IsEqualNullsKey(left, right) ? "IsNotDistinctFrom" : "==",
+            {member(left), member(right)}));
+    }
+    auto predicate = conditions.size() == 1 ? conditions.front() : ctx.NewCallable(input.Pos(), "And", std::move(conditions));
+    predicate = ctx.NewCallable(input.Pos(), "Coalesce", {predicate,
+        ctx.NewCallable(input.Pos(), "Bool", {ctx.NewAtom(input.Pos(), "false")})});
+    auto body = ctx.NewCallable(input.Pos(), "OptionalIf", {std::move(predicate), row});
+    return TExprBase(ctx.NewCallable(input.Pos(), "FlatMap", {input.Ptr(),
+        ctx.NewLambda(input.Pos(), ctx.NewArguments(input.Pos(), {row}), std::move(body))}));
+}
+
 /**
  * Build a join tree that will replace the original join tree in equiJoin
  * TODO: Add join implementations here
@@ -135,33 +161,48 @@ TExprBase BuildTree(
     TExprContext& ctx,
     const TCoEquiJoin& equiJoin,
     std::shared_ptr<TJoinOptimizerNode>& reorderResult,
-    TShufflingOrderingsByJoinLabels* shufflingOrderingsByJoinLabels
+    TShufflingOrderingsByJoinLabels* shufflingOrderingsByJoinLabels,
+    TVector<TExprBase>& inputs,
+    TKqpStatsStore& kqpStats
 ) {
-
-    // Create dummy left and right arg that will be overwritten
-    TExprBase leftArg(equiJoin);
-    TExprBase rightArg(equiJoin);
-
-    // Build left argument of the join
-    if (reorderResult->LeftArg->Kind == RelNodeType) {
-        std::shared_ptr<TRelOptimizerNode> rel =
-            std::static_pointer_cast<TRelOptimizerNode>(reorderResult->LeftArg);
-        leftArg = BuildAtom(rel->Label, equiJoin.Pos(), ctx);
-    } else {
-        std::shared_ptr<TJoinOptimizerNode> join =
-            std::static_pointer_cast<TJoinOptimizerNode>(reorderResult->LeftArg);
-        leftArg = BuildTree(typeCtx, ctx ,equiJoin, join, shufflingOrderingsByJoinLabels);
-    }
-    // Build right argument of the join
-    if (reorderResult->RightArg->Kind == RelNodeType) {
-        std::shared_ptr<TRelOptimizerNode> rel =
-            std::static_pointer_cast<TRelOptimizerNode>(reorderResult->RightArg);
-        rightArg = BuildAtom(rel->Label, equiJoin.Pos(), ctx);
-    } else {
-        std::shared_ptr<TJoinOptimizerNode> join =
-            std::static_pointer_cast<TJoinOptimizerNode>(reorderResult->RightArg);
-        rightArg = BuildTree(typeCtx, ctx, equiJoin, join, shufflingOrderingsByJoinLabels);
-    }
+    auto buildArg = [&](const std::shared_ptr<IBaseOptimizerNode>& node) -> TExprBase {
+        if (node->Kind == RelNodeType) {
+            return BuildAtom(std::static_pointer_cast<TRelOptimizerNode>(node)->Label, equiJoin.Pos(), ctx);
+        }
+        auto join = std::static_pointer_cast<TJoinOptimizerNode>(node);
+        auto tree = BuildTree(typeCtx, ctx, equiJoin, join, shufflingOrderingsByJoinLabels, inputs, kqpStats);
+        if (join->PostJoinConditions.empty()) {
+            return tree;
+        }
+        // A filtered subtree becomes an EquiJoin input with the same qualified columns.
+        TVector<TExprBase> childInputs;
+        const auto subtreeLabels = join->Labels();
+        EraseIf(inputs, [&](const TExprBase& input) {
+            const auto scope = input.Cast<TCoEquiJoinInput>().Scope();
+            const auto label = scope.Ref().IsAtom() ? scope.Ref().Content() : scope.Ref().Head().Content();
+            if (Find(subtreeLabels, label) == subtreeLabels.end()) {
+                return false;
+            }
+            childInputs.push_back(input);
+            return true;
+        });
+        childInputs.push_back(tree);
+        childInputs.emplace_back(ctx.NewList(equiJoin.Pos(), {}));
+        auto child = Build<TCoEquiJoin>(ctx, equiJoin.Pos()).Add(childInputs).Done();
+        auto stats = std::make_shared<TOptimizerStatistics>(join->Stats);
+        stats->CBOFired = true;
+        kqpStats.SetStats(child.Raw(), stats);
+        auto filtered = BuildPostJoinFilter(child, *join, ctx);
+        kqpStats.SetStats(filtered.Raw(), stats);
+        TExprNode::TListType labels;
+        for (const auto& label : subtreeLabels) {
+            labels.push_back(ctx.NewAtom(equiJoin.Pos(), label));
+        }
+        inputs.emplace_back(ctx.NewList(equiJoin.Pos(), {filtered.Ptr(), ctx.NewList(equiJoin.Pos(), std::move(labels))}));
+        return BuildAtom(subtreeLabels.front(), equiJoin.Pos(), ctx);
+    };
+    auto leftArg = buildArg(reorderResult->LeftArg);
+    auto rightArg = buildArg(reorderResult->RightArg);
 
     TVector<TExprBase> leftJoinColumns;
     TVector<TExprBase> rightJoinColumns;
@@ -203,48 +244,35 @@ TExprBase BuildTree(
         .Build());
     }
 
-
-    /* in this part we add shuffle information to the option of the equijoin option. Later we push these settings to dq join */
-    enum EShuffleSide {
-        ELeft = 0,
-        ERight = 1
-    };
-    auto addShuffle = [&](const std::shared_ptr<IBaseOptimizerNode>& optimizerNode, EShuffleSide shuffleSide){
-        if (optimizerNode->Stats.ShuffledByColumns && !optimizerNode->Stats.ShuffledByColumns->Data.empty()) {
-            TExprNode::TListType shuffleBy;
-            shuffleBy.reserve(optimizerNode->Stats.ShuffledByColumns->Data.size());
-
-            for (const auto& column: optimizerNode->Stats.ShuffledByColumns->Data) {
-                auto node =
-                    ctx.Builder(equiJoin.Pos())
-                        .List()
-                            .Atom(0, column.RelName)
-                            .Atom(1, column.AttributeName)
-                        .Seal()
-                    .Build();
-
-                shuffleBy.emplace_back(std::move(node));
-            }
-
-            std::string shuffleSideOpt;
-            switch (shuffleSide) {
-                case EShuffleSide::ELeft : { shuffleSideOpt = "shuffle_lhs_by"; break;}
-                case EShuffleSide::ERight: { shuffleSideOpt = "shuffle_rhs_by"; break;}
-            }
-
-            auto option =
-                Build<TExprList>(ctx, equiJoin.Pos())
-                    .Add<TCoAtom>()
-                        .Build(shuffleSideOpt)
-                    .Add(std::move(shuffleBy))
-                .Done().Ptr();
-
-            options.emplace_back(std::move(option));
+    // Emit "shuffle_lhs_by"/"shuffle_rhs_by" equi-join options from the join node's per-side
+    // shuffle-by requirements. Empty => no option emitted => shuffle eliminated.
+    auto addShuffle = [&](const TVector<TJoinColumn>& shuffleBy, TStringBuf optName) {
+        if (shuffleBy.empty()) {
+            return;
         }
+        TExprNode::TListType shuffleByExpr;
+        shuffleByExpr.reserve(shuffleBy.size());
+        for (const auto& column : shuffleBy) {
+            shuffleByExpr.emplace_back(
+                ctx.Builder(equiJoin.Pos())
+                    .List()
+                        .Atom(0, column.RelName)
+                        .Atom(1, column.AttributeName)
+                    .Seal()
+                .Build()
+            );
+        }
+        options.emplace_back(
+            Build<TExprList>(ctx, equiJoin.Pos())
+                .Add<TCoAtom>()
+                    .Build(optName)
+                .Add(std::move(shuffleByExpr))
+            .Done().Ptr()
+        );
     };
 
-    addShuffle(reorderResult->LeftArg, EShuffleSide::ELeft);
-    addShuffle(reorderResult->RightArg, EShuffleSide::ERight);
+    addShuffle(reorderResult->ShuffleLeftSideBy, "shuffle_lhs_by");
+    addShuffle(reorderResult->ShuffleRightSideBy, "shuffle_rhs_by");
 
     if (shufflingOrderingsByJoinLabels) {
         shufflingOrderingsByJoinLabels->Add(
@@ -277,20 +305,34 @@ TExprBase RearrangeEquiJoinTree(
     TTypeAnnotationContext& typeCtx,
     TExprContext& ctx, const TCoEquiJoin& equiJoin,
     std::shared_ptr<TJoinOptimizerNode> reorderResult,
-    TShufflingOrderingsByJoinLabels* shufflingOrderingsByJoinLabels
+    TShufflingOrderingsByJoinLabels* shufflingOrderingsByJoinLabels,
+    TKqpStatsStore& kqpStats
 ) {
     TVector<TExprBase> joinArgs;
     for (size_t i = 0; i < equiJoin.ArgCount() - 2; i++){
         joinArgs.push_back(equiJoin.Arg(i));
     }
-
-    joinArgs.push_back(BuildTree(typeCtx, ctx, equiJoin, reorderResult, shufflingOrderingsByJoinLabels));
-
-    joinArgs.push_back(equiJoin.Arg(equiJoin.ArgCount() - 1));
-
-    return Build<TCoEquiJoin>(ctx, equiJoin.Pos())
-        .Add(joinArgs)
-        .Done();
+    auto tree = BuildTree(typeCtx, ctx, equiJoin, reorderResult, shufflingOrderingsByJoinLabels, joinArgs, kqpStats);
+    joinArgs.push_back(tree);
+    const bool filter = !reorderResult->PostJoinConditions.empty();
+    const auto settings = equiJoin.Arg(equiJoin.ArgCount() - 1);
+    joinArgs.emplace_back(filter ? RemoveSetting(settings.Ref(), "rename", ctx) : settings.Ptr());
+    auto rebuilt = Build<TCoEquiJoin>(ctx, equiJoin.Pos()).Add(joinArgs).Done();
+    if (!filter) {
+        return rebuilt;
+    }
+    auto stats = std::make_shared<TOptimizerStatistics>(reorderResult->Stats);
+    stats->CBOFired = true;
+    kqpStats.SetStats(rebuilt.Raw(), stats);
+    auto result = BuildPostJoinFilter(rebuilt, *reorderResult, ctx);
+    const auto renames = LoadJoinRenameMap(settings.Ref());
+    if (!renames.empty()) {
+        // Projection may remove columns used by the residual; perform it last.
+        const auto type = equiJoin.Ref().GetTypeAnn()->Cast<NYql::TListExprType>()->GetItemType()->Cast<NYql::TStructExprType>();
+        result = Build<TCoMap>(ctx, equiJoin.Pos()).Input(result)
+            .Lambda(BuildJoinRenameLambda(equiJoin.Pos(), renames, *type, ctx)).Done();
+    }
+    return result;
 }
 
 /*
@@ -339,18 +381,19 @@ public:
 
     std::shared_ptr<TJoinOptimizerNode> JoinSearch(
         const std::shared_ptr<TJoinOptimizerNode>& joinTree,
-        const TOptimizerHints& hints = {}
+        const TOptimizerHints& hints = {},
+        TCBOOptimizerStats* stats = nullptr
     ) override {
         auto relsCount = joinTree->Labels().size();
 
         if (EnableShuffleElimination && relsCount <= OptimizerSettings_.ShuffleEliminationJoinNumCutoff) {
-            return JoinSearchImpl<TNodeSet64, TDPHypSolverShuffleElimination<TNodeSet64>>(joinTree, false, hints);
+            return JoinSearchImpl<TNodeSet64, TDPHypSolverShuffleElimination<TNodeSet64>>(joinTree, false, hints, stats);
         } else if (relsCount <= 64) { // The algorithm is more efficient.
-            return JoinSearchImpl<TNodeSet64, TDPHypSolverClassic<TNodeSet64>>(joinTree, EnableShuffleElimination, hints);
+            return JoinSearchImpl<TNodeSet64, TDPHypSolverClassic<TNodeSet64>>(joinTree, EnableShuffleElimination, hints, stats);
         } else if (64 < relsCount && relsCount <= 128) {
-            return JoinSearchImpl<TNodeSet128, TDPHypSolverClassic<TNodeSet128>>(joinTree, EnableShuffleElimination, hints);
+            return JoinSearchImpl<TNodeSet128, TDPHypSolverClassic<TNodeSet128>>(joinTree, EnableShuffleElimination, hints, stats);
         } else if (128 < relsCount && relsCount <= 192) {
-            return JoinSearchImpl<TNodeSet192, TDPHypSolverClassic<TNodeSet192>>(joinTree, EnableShuffleElimination, hints);
+            return JoinSearchImpl<TNodeSet192, TDPHypSolverClassic<TNodeSet192>>(joinTree, EnableShuffleElimination, hints, stats);
         }
 
         ComputeStatistics(joinTree, this->Pctx);
@@ -387,7 +430,8 @@ private:
     std::shared_ptr<TJoinOptimizerNode> JoinSearchImpl(
         const std::shared_ptr<TJoinOptimizerNode>& joinTree,
         bool postEnumerationShuffleElimination /* we eliminate shuffles during enum algo only in case of TDPHypSolverShuffleElimination */,
-        const TOptimizerHints& hints = {}
+        const TOptimizerHints& hints = {},
+        TCBOOptimizerStats* stats = nullptr
     ) {
         TJoinHypergraph<TNodeSet> hypergraph = MakeJoinHypergraph<TNodeSet>(joinTree, hints);
         TDPHypImpl solver = GetDPHypImpl<TNodeSet, TDPHypImpl>(hypergraph);
@@ -450,6 +494,9 @@ private:
         auto resTree = ConvertFromInternal(bestJoinOrder, EnableShuffleElimination, OrderingsFSM? &OrderingsFSM->FDStorage: nullptr);
 
         AddMissingConditions(hypergraph, resTree);
+        if (stats) {
+            ++stats->TreesOptimized;
+        }
         return resTree;
     }
 
@@ -481,7 +528,9 @@ private:
 
         joinNode->Stats.LogicalOrderings = fsm.CreateState();
         switch (joinNode->JoinAlgo) {
-            case EJoinAlgoType::GraceJoin: {
+            case EJoinAlgoType::GraceJoin:
+            case EJoinAlgoType::ReverseBlockJoin:
+            {
                 /* look at dphyp shuffle elimination EmitCsgCmp function. it has the same logic. */
 
                 bool lhsShuffled =
@@ -495,19 +544,17 @@ private:
                     right->Stats.LogicalOrderings.GetShuffleHashFuncArgsCount() == static_cast<std::int64_t>(edge->RightJoinKeys.size());
 
                 if (lhsShuffled && rhsShuffled /* we don't support not shuffling two inputs in the execution, so we must shuffle at least one*/) {
-                    if (left->Stats.Nrows < right->Stats.Nrows) {
+                    if (left->Stats.ByteSize < right->Stats.ByteSize) {
                         lhsShuffled = false;
                     } else {
                         rhsShuffled = false;
                     }
                 }
 
-                if (!lhsShuffled) {
-                    joinNode->ShuffleLeftSideByOrderingIdx = leftJoinKeysOrderingIdx;
-                }
-                if (!rhsShuffled) {
-                    joinNode->ShuffleRightSideByOrderingIdx = rightJoinKeysOrderingIdx;
-                }
+                joinNode->ShuffleLeftSideByOrderingIdx = lhsShuffled
+                    ? TJoinOptimizerNodeInternal::DontShuffle : leftJoinKeysOrderingIdx;
+                joinNode->ShuffleRightSideByOrderingIdx = rhsShuffled
+                    ? TJoinOptimizerNodeInternal::DontShuffle : rightJoinKeysOrderingIdx;
 
                 joinNode->Stats.LogicalOrderings.SetOrdering(leftJoinKeysOrderingIdx);
 
@@ -529,25 +576,6 @@ private:
         joinNode->Stats.LogicalOrderings.InduceNewOrderings(
             left->Stats.LogicalOrderings.GetFDs() | right->Stats.LogicalOrderings.GetFDs() | edge->FDs
         );
-    }
-
-    /* Due to cycles we can miss some conditions in edges, because DPHyp enumerates trees */
-    template <typename TNodeSet>
-    void AddMissingConditions(
-        TJoinHypergraph<TNodeSet>& hypergraph,
-        const std::shared_ptr<IBaseOptimizerNode>& node
-    ) {
-        if (node->Kind != EOptimizerNodeKind::JoinNodeType) {
-            return;
-        }
-
-        auto joinNode = std::static_pointer_cast<TJoinOptimizerNode>(node);
-        AddMissingConditions(hypergraph, joinNode->LeftArg);
-        AddMissingConditions(hypergraph, joinNode->RightArg);
-        TNodeSet lhs = hypergraph.GetNodesByRelNames(joinNode->LeftArg->Labels());
-        TNodeSet rhs = hypergraph.GetNodesByRelNames(joinNode->RightArg->Labels());
-
-        hypergraph.FindAllConditionsBetween(lhs, rhs, joinNode->LeftJoinKeys, joinNode->RightJoinKeys);
     }
 
 private:
@@ -597,6 +625,7 @@ void CollectInterestingOrderingsFromJoinTree(
         TString label = scope.Cast<TCoAtom>().StringValue();
         TOptimizerStatistics dummy;
         rels.emplace_back(std::make_shared<TRelOptimizerNode>(label, std::move(dummy)));
+        rels.back()->InputType = input.List().Ref().GetTypeAnn();
     }
 
     auto joinTuple = equiJoin.Arg(equiJoin.ArgCount() - 2).Cast<TCoEquiJoinTuple>();
@@ -630,46 +659,50 @@ void CollectInterestingOrderingsFromJoinTree(
     YQL_CLOG(TRACE, CoreDq) << "Collected EquiJoin interesting ordering idxes: " << JoinSeq(", ", interestingOrderingIdxes);
 }
 
-TExprBase DqOptimizeEquiJoinWithCosts(
+TExprBase KqpOptimizeEquiJoinWithCosts(
     const TExprBase& node,
     TExprContext& ctx,
     TTypeAnnotationContext& typesCtx,
     TKqpStatsStore& kqpStats,
     ui32 optLevel,
     IOptimizerNew& opt,
-    const TProviderCollectFunction& providerCollect,
+    const TJoinRelationFactory& makeRelation,
     const TOptimizerHints& hints,
     bool enableShuffleElimination,
-    TShufflingOrderingsByJoinLabels* shufflingOrderingsByJoinLabels
+    TShufflingOrderingsByJoinLabels* shufflingOrderingsByJoinLabels,
+    TCBOOptimizerStats* cboStats
 ) {
     int dummyEquiJoinCounter = 0;
-    return DqOptimizeEquiJoinWithCosts(
+    return KqpOptimizeEquiJoinWithCosts(
         node,
         ctx,
         typesCtx,
         kqpStats,
         optLevel,
         opt,
-        providerCollect,
+        makeRelation,
         dummyEquiJoinCounter,
         hints,
         enableShuffleElimination,
-        shufflingOrderingsByJoinLabels
+        shufflingOrderingsByJoinLabels,
+        cboStats
     );
 }
 
-TExprBase DqOptimizeEquiJoinWithCosts(
+TExprBase KqpOptimizeEquiJoinWithCosts(
     const TExprBase& node,
     TExprContext& ctx,
     TTypeAnnotationContext& typesCtx,
     TKqpStatsStore& kqpStats,
     ui32 optLevel,
     IOptimizerNew& opt,
-    const TProviderCollectFunction& providerCollect,
+    const TJoinRelationFactory& makeRelation,
     int& equiJoinCounter,
     const TOptimizerHints& hints,
     bool /* enableShuffleElimination */,
-    TShufflingOrderingsByJoinLabels* shufflingOrderingsByJoinLabels
+    TShufflingOrderingsByJoinLabels* shufflingOrderingsByJoinLabels,
+    TCBOOptimizerStats* cboStats,
+    const TJoinSearchRunner& runSearch
 ) {
     if (optLevel <= 1) {
         return node;
@@ -686,6 +719,10 @@ TExprBase DqOptimizeEquiJoinWithCosts(
         return node;
     }
 
+    if (cboStats) {
+        ++cboStats->TreesTotal;
+    }
+
     if (stats && stats->TableAliases) {
         YQL_CLOG(TRACE, CoreDq) << "EquiJoin propogated aliases: " << stats->TableAliases->ToString();
     }
@@ -698,7 +735,7 @@ TExprBase DqOptimizeEquiJoinWithCosts(
     // The arguments of the EquiJoin are 1..n-2, n-2 is the  join tree
     // of the EquiJoin and n-1 argument are the parameters to EquiJoin
 
-    if (!DqCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, providerCollect)){
+    if (!KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, makeRelation)) {
         ctx.AddWarning(
             YqlIssue(ctx.GetPosition(equiJoin.Pos()), TIssuesIds::CBO_MISSING_TABLE_STATS,
             "Cost Based Optimizer could not be applied to this query: couldn't load statistics"
@@ -736,9 +773,14 @@ TExprBase DqOptimizeEquiJoinWithCosts(
         YQL_CLOG(TRACE, CoreDq) << str.str();
     }
 
-    {
+    const auto search = [&] {
         YQL_PROFILE_SCOPE(TRACE, "CBO");
-        joinTree = opt.JoinSearch(joinTree, hints);
+        joinTree = opt.JoinSearch(joinTree, hints, cboStats);
+    };
+    if (runSearch) {
+        runSearch(search);
+    } else {
+        search();
     }
 
     if (NYql::NLog::YqlLogger().NeedToLog(NYql::NLog::EComponent::CoreDq, NYql::NLog::ELevel::TRACE)) {
@@ -750,7 +792,7 @@ TExprBase DqOptimizeEquiJoinWithCosts(
 
 
     // rewrite the join tree and record the output statistics
-    TExprBase res = RearrangeEquiJoinTree(typesCtx, ctx, equiJoin, joinTree, shufflingOrderingsByJoinLabels);
+    TExprBase res = RearrangeEquiJoinTree(typesCtx, ctx, equiJoin, joinTree, shufflingOrderingsByJoinLabels, kqpStats);
     joinTree->Stats.CBOFired = true;
     kqpStats.SetStats(res.Raw(), std::make_shared<TOptimizerStatistics>(joinTree->Stats));
     if (shufflingOrderingsByJoinLabels) {

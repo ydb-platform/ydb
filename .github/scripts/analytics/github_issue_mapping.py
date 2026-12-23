@@ -6,18 +6,25 @@ This table will be used by SQL queries to join muted test data with GitHub issue
 
 area_override logic
 -------------------
-Each muted-test issue has a default owner (from TESTOWNERS via the ``Owner:`` line in the
-issue body).  A human can add an ``area/...`` label (e.g. ``area/blobstorage``).  If the
-team behind that area (via ``area_to_owner_mapping``) **differs** from the default owner,
-we store the **area path string** in ``area_override``. ``tests_monitor.py`` reads this table
-(plus ``area_to_owner_mapping``) and fills ``effective_area`` / ``effective_owner_team`` on each
-row; downstream marts use those columns.
+A human can add an ``area/...`` label on a mute issue. If that area's team (via
+``area_to_owner_mapping``) differs from the test's current TESTOWNERS owner (first
+``;;`` token; fallback: ``Owner:`` in the issue body), we store the area path in
+``area_override``. ``tests_monitor.py`` uses it for ``effective_area`` /
+``effective_owner_team``.
 
 Edge cases:
   * No ``area`` in issue ``info`` → area_override = NULL
-  * Area resolves to the same team as the default owner → area_override = NULL
+  * Closed **NOT_PLANNED** / **DUPLICATE** → area_override = NULL (issues excluded from mapping query)
+  * Closed **COMPLETED** with ``manual-fast-unmute`` label → override can apply (fast-track window)
+  * Closed **COMPLETED** without that label: override cleared **only** when **project Status** is
+    ``Unmuted`` (do not infer from closer — avoids clearing during the gap before fast-unmute label).
+  * Area resolves to the same team as the TESTOWNERS / body baseline → area_override = NULL
   * Area not found in mapping → area_override = NULL
   * Labels change → we always see the *current* ``info`` snapshot
+
+``github_issue_state_reason`` / ``info`` (Json): GitHub close reason and a snapshot (assignees,
+labels, project fields, …). For existing deployments run ``ALTER TABLE``; ``CREATE TABLE`` below
+is for new installs only.
 
 ``area_override_since`` (Date)
 -------------------------------
@@ -38,15 +45,26 @@ import sys
 from ydb_wrapper import YDBWrapper
 
 sys.path.append(os.path.join(os.path.dirname(__file__), '..'))
+_mute_scripts_dir = os.path.normpath(
+    os.path.join(os.path.dirname(__file__), '..', 'tests', 'mute')
+)
+if _mute_scripts_dir not in sys.path:
+    sys.path.insert(0, _mute_scripts_dir)
+from update_mute_issues import MANUAL_FAST_UNMUTE_GITHUB_LABEL
 from github_issue_utils import (
     create_test_issue_mapping,
     DEFAULT_BUILD_TYPE,
+    issue_label_names_lower,
     scan_to_utc_date,
+    team_slug_from_monitor_owner,
 )
 
 
 def get_github_issues_data(ydb_wrapper):
-    """Get GitHub issues data from the issues table, including labels info."""
+    """Get GitHub issues data from the issues table, including labels info.
+
+    Excludes issues closed as **Not planned** or **Duplicate**.
+    """
     issues_table = ydb_wrapper.get_table_path("issues")
     query = f"""
     SELECT
@@ -54,13 +72,28 @@ def get_github_issues_data(ydb_wrapper):
         title,
         url,
         state,
+        state_reason,
         body,
         created_at,
         updated_at,
-        info
+        info,
+        assignees,
+        labels,
+        milestone,
+        project_fields,
+        issue_type,
+        author_login,
+        repository_name,
+        project_status,
+        project_owner,
+        project_priority
     FROM `{issues_table}`
     WHERE body IS NOT NULL
     AND body != ''
+    AND NOT (
+        state = 'CLOSED'
+        AND Coalesce(state_reason, '') IN ('NOT_PLANNED', 'DUPLICATE')
+    )
     """
 
     print("Fetching GitHub issues data...")
@@ -134,6 +167,74 @@ def merge_area_override_since(mapping_data: list, existing_by_key: dict, url_to_
             row["area_override_since"] = scan_to_utc_date(old.get("area_override_since"))
 
 
+def delete_stale_github_issue_mapping_rows(
+    ydb_wrapper, table_path: str, existing_by_key: dict, mapping_data: list
+) -> None:
+    """Delete rows not present in the current recomputed snapshot."""
+    new_keys = {
+        (
+            row["full_name"],
+            row["branch"],
+            row["build_type"],
+            row["github_issue_number"],
+        )
+        for row in mapping_data
+    }
+    stale_keys = [k for k in existing_by_key.keys() if k not in new_keys]
+    if not stale_keys:
+        return
+
+    chunk_size = 100
+    deleted = 0
+    for chunk_start in range(0, len(stale_keys), chunk_size):
+        chunk = stale_keys[chunk_start : chunk_start + chunk_size]
+        declare_lines = []
+        predicates = []
+        params = {}
+        for idx, (full_name, branch, build_type, github_issue_number) in enumerate(chunk):
+            p_full_name = f"$full_name_{idx}"
+            p_branch = f"$branch_{idx}"
+            p_build_type = f"$build_type_{idx}"
+            p_issue_number = f"$github_issue_number_{idx}"
+            declare_lines.extend(
+                [
+                    f"DECLARE {p_full_name} AS Utf8;",
+                    f"DECLARE {p_branch} AS Utf8;",
+                    f"DECLARE {p_build_type} AS Utf8;",
+                    f"DECLARE {p_issue_number} AS Uint64;",
+                ]
+            )
+            predicates.append(
+                "("
+                f"full_name = {p_full_name} "
+                f"AND branch = {p_branch} "
+                f"AND build_type = {p_build_type} "
+                f"AND github_issue_number = {p_issue_number}"
+                ")"
+            )
+            params[p_full_name] = full_name
+            params[p_branch] = branch
+            params[p_build_type] = build_type
+            params[p_issue_number] = ydb.TypedValue(
+                value=int(github_issue_number),
+                value_type=ydb.PrimitiveType.Uint64,
+            )
+
+        delete_query = f"""
+            {' '.join(declare_lines)}
+
+            DELETE FROM `{table_path}`
+            WHERE {' OR '.join(predicates)};
+        """
+        ydb_wrapper.execute_dml(
+            delete_query,
+            params,
+            query_name="github_issue_mapping_delete_stale_row",
+        )
+        deleted += len(chunk)
+    print(f"Deleted {deleted} stale github_issue_mapping row(s)")
+
+
 def get_area_to_owner_mapping(ydb_wrapper):
     """Load area -> owner_team mapping from YDB."""
     try:
@@ -204,11 +305,45 @@ def _resolve_area_to_team(area_label: str, area_to_owner: dict) -> str:
     return best_team
 
 
-def resolve_area_override(body: str, info_raw, area_to_owner: dict):
-    """If GitHub ``area/...`` implies a different team than ``Owner:``, return that area path.
+def _first_owner_team_slug(owners) -> str:
+    """First ``;;`` TESTOWNERS token as lowercase team slug (same as tests_monitor.compute_owner)."""
+    if not owners:
+        return ""
+    raw = str(owners)
+    if ";;" in raw:
+        parts = raw.split(";;", 1)
+        raw = parts[0] if "TEAM" in parts[0] else parts[1]
+    return team_slug_from_monitor_owner(raw)
 
-    Stored value matches issue info (e.g. ``area/blobstorage``), not the resolved team slug.
-    """
+
+def prepare_issue_area_override(
+    body: str,
+    info_raw,
+    area_to_owner: dict,
+    issue_state=None,
+    state_reason=None,
+    labels_raw=None,
+    project_status=None,
+):
+    """Issue-level area context, or None if override cannot apply."""
+    st = (issue_state or "").strip().upper()
+    sr = (state_reason or "").strip().upper()
+    labels_lo = issue_label_names_lower(labels_raw)
+
+    if st == "CLOSED":
+        if sr in ("NOT_PLANNED", "DUPLICATE"):
+            return None
+        # Empty ``state_reason`` in export/API: treat like COMPLETED for override / Unmuted logic.
+        if sr == "COMPLETED" or not sr:
+            if MANUAL_FAST_UNMUTE_GITHUB_LABEL.lower() in labels_lo:
+                pass
+            else:
+                ps = (project_status or "").strip().lower()
+                if ps == "unmuted":
+                    return None
+        else:
+            return None
+
     area_label = (_extract_area_from_info(info_raw) or "").strip()
     if not area_label:
         return None
@@ -217,12 +352,66 @@ def resolve_area_override(body: str, info_raw, area_to_owner: dict):
     if not resolved_team:
         return None
 
-    default_owner = _extract_default_owner(body)
+    return {
+        "area_label": area_label,
+        "resolved_team": resolved_team.lower(),
+        "body_owner": _extract_default_owner(body),
+    }
 
-    if resolved_team.lower() == default_owner.lower():
+
+def area_override_for_baseline(issue_area_ctx, baseline_owner_team=None):
+    """area path if baseline team differs from issue area team, else None."""
+    if not issue_area_ctx:
         return None
+    baseline = _first_owner_team_slug(baseline_owner_team)
+    if not baseline:
+        baseline = (issue_area_ctx.get("body_owner") or "").lower()
+    if issue_area_ctx["resolved_team"] == (baseline or "").lower():
+        return None
+    return issue_area_ctx["area_label"]
 
-    return area_label
+
+def resolve_area_override(
+    body: str,
+    info_raw,
+    area_to_owner: dict,
+    issue_state=None,
+    state_reason=None,
+    labels_raw=None,
+    project_status=None,
+    baseline_owner_team=None,
+):
+    """Return area path when ``area/...`` team differs from TESTOWNERS / body Owner baseline."""
+    ctx = prepare_issue_area_override(
+        body,
+        info_raw,
+        area_to_owner,
+        issue_state=issue_state,
+        state_reason=state_reason,
+        labels_raw=labels_raw,
+        project_status=project_status,
+    )
+    return area_override_for_baseline(ctx, baseline_owner_team=baseline_owner_team)
+
+
+def get_testowners_by_full_name(ydb_wrapper) -> dict:
+    """``full_name`` → raw ``owners`` string from analytics testowners table."""
+    table_path = ydb_wrapper.get_table_path("testowners")
+    try:
+        rows = ydb_wrapper.execute_scan_query(
+            f"SELECT full_name, owners FROM `{table_path}`",
+            query_name="github_issue_mapping_testowners",
+        )
+    except Exception as e:
+        print(f"Warning: Could not load testowners ({e}); area_override falls back to issue Owner:")
+        return {}
+    out = {}
+    for r in rows:
+        fn = r.get("full_name")
+        if fn:
+            out[str(fn)] = r.get("owners")
+    print(f"Loaded testowners for area_override baseline: {len(out)} entries")
+    return out
 
 
 def create_test_issue_mapping_table(ydb_wrapper, table_path):
@@ -237,10 +426,12 @@ def create_test_issue_mapping_table(ydb_wrapper, table_path):
         `github_issue_url`        Utf8,
         `github_issue_title`      Utf8,
         `github_issue_number`     Uint64     NOT NULL,
-        `github_issue_state`      Utf8,
-        `github_issue_created_at` Timestamp,
-        `area_override`           Utf8,
-        `area_override_since`     Date,
+        `github_issue_state`        Utf8,
+        `github_issue_state_reason` Utf8,
+        `github_issue_created_at`   Timestamp,
+        `area_override`             Utf8,
+        `area_override_since`       Date,
+        `info`                      Json,
         PRIMARY KEY (full_name, branch, build_type, github_issue_number)
     )
     PARTITION BY HASH(full_name)
@@ -252,33 +443,37 @@ def create_test_issue_mapping_table(ydb_wrapper, table_path):
 
 
 def convert_mapping_to_table_data(test_to_issue_mapping):
-    """Convert the test-to-issue mapping to table data format"""
+    """Convert the test-to-issue mapping to table data format.
+
+    Emits one row per (test, branch, build_type, github_issue_number) so every linked issue row
+    is refreshed during upsert and ``github_issue_state`` does not become stale for older issues.
+    """
     table_data = []
 
     for test_name, issues in test_to_issue_mapping.items():
         if not issues:
             continue
 
-        # Group issues by build_type, then pick the latest per group
-        by_build_type = {}
         for issue in issues:
             bt = issue.get('build_type', DEFAULT_BUILD_TYPE)
-            existing = by_build_type.get(bt)
-            if existing is None or issue.get('created_at', 0) > existing.get('created_at', 0):
-                by_build_type[bt] = issue
-
-        for bt, latest_issue in by_build_type.items():
-            for branch in latest_issue['branches']:
+            snap = dict(issue.get('mapping_info') or {})
+            ao = issue.get('area_override')
+            if ao:
+                snap['area_override'] = ao
+            info_json = json.dumps(snap, ensure_ascii=False)
+            for branch in issue['branches']:
                 table_data.append({
                     'full_name': test_name,
                     'branch': branch,
                     'build_type': bt,
-                    'github_issue_url': latest_issue['url'],
-                    'github_issue_title': latest_issue['title'],
-                    'github_issue_number': latest_issue['issue_number'],
-                    'github_issue_state': latest_issue['state'],
-                    'github_issue_created_at': latest_issue.get('created_at'),
-                    'area_override': latest_issue.get('area_override'),
+                    'github_issue_url': issue['url'],
+                    'github_issue_title': issue['title'],
+                    'github_issue_number': issue['issue_number'],
+                    'github_issue_state': issue['state'],
+                    'github_issue_state_reason': issue.get('state_reason'),
+                    'github_issue_created_at': issue.get('created_at'),
+                    'area_override': issue.get('area_override'),
+                    'info': info_json,
                 })
 
     return table_data
@@ -296,9 +491,13 @@ def bulk_upsert_mapping_data(ydb_wrapper, table_path, mapping_data):
     column_types.add_column('github_issue_title', ydb.OptionalType(ydb.PrimitiveType.Utf8))
     column_types.add_column('github_issue_number', ydb.PrimitiveType.Uint64)
     column_types.add_column('github_issue_state', ydb.OptionalType(ydb.PrimitiveType.Utf8))
+    column_types.add_column(
+        'github_issue_state_reason', ydb.OptionalType(ydb.PrimitiveType.Utf8)
+    )
     column_types.add_column('github_issue_created_at', ydb.OptionalType(ydb.PrimitiveType.Timestamp))
     column_types.add_column('area_override', ydb.OptionalType(ydb.PrimitiveType.Utf8))
     column_types.add_column('area_override_since', ydb.OptionalType(ydb.PrimitiveType.Date))
+    column_types.add_column('info', ydb.OptionalType(ydb.PrimitiveType.Json))
 
     ydb_wrapper.bulk_upsert(table_path, mapping_data, column_types)
     print(f"Bulk upsert completed")
@@ -323,28 +522,40 @@ def main():
                 return 0
 
             area_to_owner = get_area_to_owner_mapping(ydb_wrapper)
+            testowners_by_name = get_testowners_by_full_name(ydb_wrapper)
 
             url_to_updated_at = {}
-            # Pre-compute area_override per issue URL for O(1) lookup
-            url_to_area_override = {}
+            url_to_area_ctx = {}
             for issue in issues_data:
                 url = issue.get('url', '')
-                if url:
-                    url_to_updated_at[url] = issue.get("updated_at") or issue.get("created_at")
-                    url_to_area_override[url] = resolve_area_override(
-                        issue.get('body', ''),
-                        issue.get('info'),
-                        area_to_owner,
-                    )
+                if not url:
+                    continue
+                url_to_updated_at[url] = issue.get("updated_at") or issue.get("created_at")
+                url_to_area_ctx[url] = prepare_issue_area_override(
+                    issue.get('body', ''),
+                    issue.get('info'),
+                    area_to_owner,
+                    issue.get('state'),
+                    issue.get('state_reason'),
+                    issue.get('labels'),
+                    issue.get('project_status'),
+                )
 
             print("Creating test-to-issue mapping...")
             test_to_issue = create_test_issue_mapping(issues_data)
             print(f"Created mapping for {len(test_to_issue)} unique test names")
 
+            matched = sum(1 for t in test_to_issue if t in testowners_by_name)
+            print(f"TESTOWNERS baseline match: {matched}/{len(test_to_issue)}")
+
             override_count = 0
-            for issue_list in test_to_issue.values():
+            for test_name, issue_list in test_to_issue.items():
+                baseline = testowners_by_name.get(test_name)
                 for issue_info in issue_list:
-                    ao = url_to_area_override.get(issue_info['url'])
+                    ao = area_override_for_baseline(
+                        url_to_area_ctx.get(issue_info['url']),
+                        baseline_owner_team=baseline,
+                    )
                     issue_info['area_override'] = ao
                     if ao:
                         override_count += 1
@@ -366,6 +577,9 @@ def main():
                 bulk_upsert_mapping_data(ydb_wrapper, table_path, mapping_data)
             else:
                 print("No mapping data to insert")
+            delete_stale_github_issue_mapping_rows(
+                ydb_wrapper, table_path, existing_by_key, mapping_data
+            )
 
             script_elapsed = time.time() - script_start_time
             print(f"Script completed successfully, total time: {script_elapsed:.2f}s")

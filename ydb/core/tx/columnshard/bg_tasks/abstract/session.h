@@ -2,12 +2,12 @@
 #include "status_channel.h"
 
 #include <ydb/core/tx/columnshard/common/tablet_id.h>
-#include <ydb/services/bg_tasks/abstract/interface.h>
 
 #include <ydb/library/accessor/accessor.h>
 #include <ydb/library/actors/core/actorid.h>
-#include <ydb/library/conclusion/status.h>
 #include <ydb/library/conclusion/result.h>
+#include <ydb/library/conclusion/status.h>
+#include <ydb/services/bg_tasks/abstract/interface.h>
 
 namespace Ydb::Operations {
 class Operation;
@@ -22,14 +22,14 @@ class TStartContext {
 private:
     YDB_READONLY_DEF(std::shared_ptr<TSession>, SessionSelfPtr);
     YDB_READONLY_DEF(std::shared_ptr<ITabletAdapter>, Adapter);
+
 public:
-    TStartContext(const std::shared_ptr<TSession>& sessionSelfPtr,
-        const std::shared_ptr<ITabletAdapter>& adapter)
+    TStartContext(const std::shared_ptr<TSession>& sessionSelfPtr, const std::shared_ptr<ITabletAdapter>& adapter)
         : SessionSelfPtr(sessionSelfPtr)
         , Adapter(adapter)
     {
-        AFL_VERIFY(!!SessionSelfPtr);
-        AFL_VERIFY(!!Adapter);
+        YDB_LOG_VERIFY(!!SessionSelfPtr);
+        YDB_LOG_VERIFY(!!Adapter);
     }
 };
 
@@ -43,10 +43,11 @@ private:
     virtual TString DoSerializeStateToString() const = 0;
     virtual TString DoSerializeToString() const = 0;
     virtual TConclusion<std::unique_ptr<NActors::IActor>> DoCreateActor(const TStartContext& context) const = 0;
+
 public:
     struct TStatus {
         bool Success = true;
-        TString ErrorMessage;        
+        TString ErrorMessage;
     };
 
     using TFactory = NObjectFactory::TObjectFactory<ISessionLogic, TString>;
@@ -61,32 +62,37 @@ public:
     TConclusionStatus DeserializeProgressFromString(const TString& data) {
         return DoDeserializeProgressFromString(data);
     }
+
     TString SerializeProgressToString() const {
         CheckStatusCorrect();
         return DoSerializeProgressToString();
     }
+
     TConclusionStatus DeserializeFromString(const TString& data) {
         return DoDeserializeFromString(data);
     }
+
     TString SerializeToString() const {
         CheckStatusCorrect();
         return DoSerializeToString();
     }
+
     TConclusionStatus DeserializeStateFromString(const TString& data) {
         return DoDeserializeStateFromString(data);
     }
+
     TString SerializeStateToString() const {
         CheckStatusCorrect();
         return DoSerializeStateToString();
     }
 
     std::unique_ptr<NActors::IActor> CreateActor(const TStartContext& context) const {
-        AFL_VERIFY(IsReadyForStart());
-        AFL_VERIFY(!IsFinished());
-        AFL_VERIFY(!ActorConstructed);
+        YDB_LOG_VERIFY(IsReadyForStart());
+        YDB_LOG_VERIFY(!IsFinished());
+        YDB_LOG_VERIFY(!ActorConstructed);
         ActorConstructed = true;
         std::unique_ptr<NActors::IActor> result = DoCreateActor(context).DetachResult();
-        AFL_VERIFY(!!result);
+        YDB_LOG_VERIFY(!!result);
         return result;
     }
 
@@ -102,11 +108,13 @@ protected:
     using TProtoProgress = TProtoProgressExt;
     using TProtoState = TProtoStateExt;
     using TProtoLogic = TProtoLogicExt;
+
 private:
     virtual TConclusionStatus DoDeserializeProgressFromProto(const TProtoProgress& proto) = 0;
     virtual TProtoProgress DoSerializeProgressToProto() const = 0;
     virtual TConclusionStatus DoDeserializeStateFromProto(const TProtoState& proto) = 0;
     virtual TProtoState DoSerializeStateToProto() const = 0;
+
 protected:
     virtual TConclusionStatus DoDeserializeProgressFromString(const TString& data) override final {
         TProtoProgress proto;
@@ -115,10 +123,12 @@ protected:
         }
         return DoDeserializeProgressFromProto(proto);
     }
+
     virtual TString DoSerializeProgressToString() const override final {
         TProtoProgress proto = DoSerializeProgressToProto();
         return proto.SerializeAsString();
     }
+
     virtual TConclusionStatus DoDeserializeStateFromString(const TString& data) override final {
         TProtoState proto;
         if (!proto.ParseFromArray(data.data(), data.size())) {
@@ -126,6 +136,7 @@ protected:
         }
         return DoDeserializeStateFromProto(proto);
     }
+
     virtual TString DoSerializeStateToString() const override final {
         TProtoState proto = DoSerializeStateToProto();
         return proto.SerializeAsString();
@@ -135,6 +146,7 @@ protected:
 class TSessionLogicContainer: public NBackgroundTasks::TInterfaceStringContainer<ISessionLogic> {
 private:
     using TBase = NBackgroundTasks::TInterfaceStringContainer<ISessionLogic>;
+
 public:
     using TBase::TBase;
 };
@@ -147,6 +159,7 @@ private:
     YDB_ACCESSOR_DEF(TString, StatusChannel);
     YDB_ACCESSOR_DEF(TString, Progress);
     YDB_ACCESSOR_DEF(TString, State);
+
 public:
 };
 
@@ -155,15 +168,16 @@ private:
     YDB_READONLY_DEF(TString, Identifier);
     YDB_READONLY_DEF(TString, ClassName);
     YDB_READONLY(bool, IsFinished, false);
+
 public:
     Ydb::Operations::Operation SerializeToProto() const;
 
     TSessionInfoReport(const TString& id, const TString& className, const bool isFinished)
         : Identifier(id)
         , ClassName(className)
-        , IsFinished(isFinished) {
-
+        , IsFinished(isFinished)
+    {
     }
 };
 
-}
+}   // namespace NKikimr::NOlap::NBackground

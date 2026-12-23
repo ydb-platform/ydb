@@ -32,7 +32,6 @@ PY3TEST()
         test_tpcds.py
         test_tpch.py
         test_upload.py
-        test_workload_manager.py
         test_workload_simple_queue.py
         test_workload_oltp.py
         test_workload_olap.py
@@ -76,7 +75,10 @@ PY3TEST()
             ydb/tests/stress/cdc
             ydb/tests/stress/statistics_workload
             ydb/tests/tools/nemesis/driver
+            ydb/tests/olap/load/fill_tables
         )
     ENDIF()
 
 END()
+
+RECURSE(fill_tables)

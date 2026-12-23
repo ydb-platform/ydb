@@ -133,6 +133,10 @@ TString DefineUserOperationName(const NKikimrSchemeOp::TModifyScheme& tx) {
         return "ALTER TABLE BUILD INDEX INIT";
     case NKikimrSchemeOp::EOperationType::ESchemeOpPrepareIndexValidation:
         return "ALTER TABLE BUILD INDEX PUBLISH SHADOW";
+    case NKikimrSchemeOp::EOperationType::ESchemeOpRepairIndexShadowData:
+        return "REPAIR INDEX SHADOW DATA";
+    case NKikimrSchemeOp::EOperationType::ESchemeOpPrepareVectorIndex:
+        return "ALTER TABLE BUILD VECTOR INDEX PREPARE";
     case NKikimrSchemeOp::EOperationType::ESchemeOpApplyIndexBuild:
         return "ALTER TABLE BUILD INDEX APPLY";
     case NKikimrSchemeOp::EOperationType::ESchemeOpFinalizeBuildIndexMainTable:
@@ -276,6 +280,7 @@ TString DefineUserOperationName(const NKikimrSchemeOp::TModifyScheme& tx) {
         return "DROP BACKUP COLLECTION";
 
     case NKikimrSchemeOp::EOperationType::ESchemeOpBackupBackupCollection:
+    case NKikimrSchemeOp::EOperationType::ESchemeOpCreateFullBackupOp:
         return "BACKUP";
     case NKikimrSchemeOp::EOperationType::ESchemeOpBackupIncrementalBackupCollection:
     case NKikimrSchemeOp::EOperationType::ESchemeOpCreateLongIncrementalBackupOp:
@@ -292,6 +297,10 @@ TString DefineUserOperationName(const NKikimrSchemeOp::TModifyScheme& tx) {
         return "DROP SYSTEM VIEW";
     case NKikimrSchemeOp::EOperationType::ESchemeOpChangePathState:
         return "CHANGE PATH STATE";
+    case NKikimrSchemeOp::EOperationType::ESchemeOpIncrementalRestoreLockTargets:
+        return "INCREMENTAL RESTORE LOCK TARGETS";
+    case NKikimrSchemeOp::EOperationType::ESchemeOpIncrementalRestoreUnlockTargets:
+        return "INCREMENTAL RESTORE UNLOCK TARGETS";
     case NKikimrSchemeOp::EOperationType::ESchemeOpIncrementalRestoreFinalize:
         return "RESTORE INCREMENTAL FINALIZE";
     // secret
@@ -310,6 +319,11 @@ TString DefineUserOperationName(const NKikimrSchemeOp::TModifyScheme& tx) {
         return "ALTER STREAMING QUERY";
     case NKikimrSchemeOp::EOperationType::ESchemeOpTruncateTable:
         return "TRUNCATE TABLE";
+    // test shard set
+    case NKikimrSchemeOp::EOperationType::ESchemeOpCreateTestShardSet:
+        return "CREATE TEST SHARD SET";
+    case NKikimrSchemeOp::EOperationType::ESchemeOpDropTestShardSet:
+        return "DROP TEST SHARD SET";
     }
     Y_ABORT("switch should cover all operation types");
 }
@@ -438,6 +452,9 @@ TVector<TString> ExtractChangingPaths(const NKikimrSchemeOp::TModifyScheme& tx) 
     case NKikimrSchemeOp::EOperationType::ESchemeOpPrepareIndexValidation:
         result.emplace_back(NKikimr::JoinPath({tx.GetWorkingDir(), tx.GetPrepareIndexValidation().GetTableName()}));
         break;
+    case NKikimrSchemeOp::EOperationType::ESchemeOpPrepareVectorIndex:
+        result.emplace_back(NKikimr::JoinPath({tx.GetWorkingDir(), tx.GetPrepareVectorIndex().GetIndexName()}));
+        break;
     case NKikimrSchemeOp::EOperationType::ESchemeOpCreateLock:
         result.emplace_back(NKikimr::JoinPath({tx.GetWorkingDir(), tx.GetLockConfig().GetName()}));
         break;
@@ -458,6 +475,9 @@ TVector<TString> ExtractChangingPaths(const NKikimrSchemeOp::TModifyScheme& tx) 
         break;
     case NKikimrSchemeOp::EOperationType::ESchemeOpFinalizeBuildIndexImplTable:
         result.emplace_back(NKikimr::JoinPath({tx.GetWorkingDir(), tx.GetAlterTable().GetName()}));
+        break;
+    case NKikimrSchemeOp::EOperationType::ESchemeOpRepairIndexShadowData:
+        // Repair requests identify the table by PathId and carry no name.
         break;
     case NKikimrSchemeOp::EOperationType::ESchemeOpInitiateBuildIndexImplTable:
         result.emplace_back(NKikimr::JoinPath({tx.GetWorkingDir(), tx.GetCreateTable().GetName()}));
@@ -670,6 +690,11 @@ TVector<TString> ExtractChangingPaths(const NKikimrSchemeOp::TModifyScheme& tx) 
     case NKikimrSchemeOp::EOperationType::ESchemeOpCreateLongIncrementalBackupOp:
         result.emplace_back(NKikimr::JoinPath({tx.GetWorkingDir(), tx.GetBackupIncrementalBackupCollection().GetName()}));
         break;
+    case NKikimrSchemeOp::EOperationType::ESchemeOpCreateFullBackupOp:
+        // The aggregator does not carry a target name in its proto; its
+        // WorkingDir already points at the backup-collection path.
+        result.emplace_back(tx.GetWorkingDir());
+        break;
     case NKikimrSchemeOp::EOperationType::ESchemeOpRestoreBackupCollection:
         result.emplace_back(NKikimr::JoinPath({tx.GetWorkingDir(), tx.GetRestoreBackupCollection().GetName()}));
         break;
@@ -685,6 +710,15 @@ TVector<TString> ExtractChangingPaths(const NKikimrSchemeOp::TModifyScheme& tx) 
         break;
     case NKikimrSchemeOp::EOperationType::ESchemeOpChangePathState:
         result.emplace_back(NKikimr::JoinPath({tx.GetWorkingDir(), tx.GetChangePathState().GetPath()}));
+        break;
+    case NKikimrSchemeOp::EOperationType::ESchemeOpIncrementalRestoreLockTargets:
+    case NKikimrSchemeOp::EOperationType::ESchemeOpIncrementalRestoreUnlockTargets:
+        for (const auto& dst : tx.GetIncrementalRestoreLockTargets().GetDstPaths()) {
+            result.emplace_back(NKikimr::JoinPath({tx.GetWorkingDir(), dst}));
+        }
+        for (const auto& src : tx.GetIncrementalRestoreLockTargets().GetSrcPaths()) {
+            result.emplace_back(NKikimr::JoinPath({tx.GetWorkingDir(), src}));
+        }
         break;
     case NKikimrSchemeOp::EOperationType::ESchemeOpIncrementalRestoreFinalize:
         // For incremental restore finalization, we don't have a specific path in the message
@@ -710,6 +744,12 @@ TVector<TString> ExtractChangingPaths(const NKikimrSchemeOp::TModifyScheme& tx) 
         break;
     case NKikimrSchemeOp::EOperationType::ESchemeOpTruncateTable:
         result.emplace_back(tx.GetTruncateTable().GetTableName());
+        break;
+    case NKikimrSchemeOp::EOperationType::ESchemeOpCreateTestShardSet:
+        result.emplace_back(NKikimr::JoinPath({tx.GetWorkingDir(), tx.GetCreateTestShardSet().GetName()}));
+        break;
+    case NKikimrSchemeOp::EOperationType::ESchemeOpDropTestShardSet:
+        result.emplace_back(NKikimr::JoinPath({tx.GetWorkingDir(), tx.GetDrop().GetName()}));
         break;
     }
 
@@ -798,7 +838,7 @@ TChangeLogin ExtractLoginChange(const NKikimrSchemeOp::TModifyScheme& tx) {
                 const auto& modify = alter.GetModifyUser();
                 result.LoginUser = modify.GetUser();
 
-                if (modify.HasPassword()) { // there is no difference beetwen password and password's hash
+                if (modify.HasHashedPassword()) {
                     result.LoginUserChange.push_back("password");
                 }
 

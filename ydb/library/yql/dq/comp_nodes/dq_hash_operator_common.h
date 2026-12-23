@@ -10,6 +10,10 @@
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/defs.h>
 
+#include <util/generic/string.h>
+
+#include <optional>
+
 namespace NKikimr {
 namespace NMiniKQL {
 namespace NDqHashOperatorCommon {
@@ -20,9 +24,59 @@ extern TStatKey DqHashCombine_MaxRowsCount;
 using TDependsOn = std::function<void(IComputationNode*)>;
 using TOwn = std::function<void(IComputationExternalNode*)>;
 
+enum class EFastFinalizeSource : ui8 {
+    Key,
+    State,
+};
+
+struct TFastFinalizeDescriptor {
+    EFastFinalizeSource Source;
+    ui32 SourceIndex;
+};
+
+enum class ENativeAggregation { Sum, CountRows, CountPresent, Min, Max, Some, Avg, AvgMerge };
+enum class ENativeFinalizer { Identity, Just, Unwrap, Avg, AvgJust, AvgUnwrap };
+
+inline bool IsNativeAvg(ENativeAggregation aggregation) {
+    return aggregation == ENativeAggregation::Avg || aggregation == ENativeAggregation::AvgMerge;
+}
+
+struct TNativeAggregationPlan {
+    ENativeAggregation Aggregation;
+    ENativeFinalizer Finalizer;
+    NUdf::EDataSlot InputSlot = NUdf::EDataSlot::Uint64;
+    bool Optional = false;
+    bool InputFirst = false;
+    ui8 ResultPrecision = 0;
+    ui32 Input = 0;
+    ui32 State = 0;
+    std::optional<ui32> Output;
+    TString UnwrapError;
+};
+
 struct TCombinerNodes {
     TComputationExternalNodePtrVector ItemNodes, KeyNodes, StateNodes, FinishKeyNodes, FinishStateNodes;
     TComputationNodePtrVector KeyResultNodes, InitResultNodes, UpdateResultNodes, FinishResultNodes;
+
+    std::vector<TNativeAggregationPlan> NativeAggregations;
+    std::vector<bool> NativeInputs;
+    std::vector<bool> ResidualFinishStates;
+    std::vector<TFastFinalizeDescriptor> FastFinalize;
+    TString FastFinalizeError;
+
+    std::vector<bool> NativeStringKeys;
+    std::vector<ui32> NativeStringKeySources;
+    std::vector<std::optional<ui32>> DirectFinishKeys;
+
+    std::vector<ui32> GetNativeAvgStates() const {
+        std::vector<ui32> result;
+        for (const auto& plan : NativeAggregations) {
+            if (IsNativeAvg(plan.Aggregation)) {
+                result.push_back(plan.State);
+            }
+        }
+        return result;
+    }
 
     std::vector<bool> PasstroughtItems;
 
@@ -33,16 +87,6 @@ struct TCombinerNodes {
         anyResults.insert(anyResults.cend(), UpdateResultNodes.cbegin(), UpdateResultNodes.cend());
         const auto itemsOnResults = GetPasstroughtMap(ItemNodes, anyResults);
         std::transform(itemsOnResults.cbegin(), itemsOnResults.cend(), PasstroughtItems.begin(), [](const TPasstroughtMap::value_type& v) { return v.has_value(); });
-    }
-
-    bool IsInputItemNodeUsed(size_t i) const {
-        return (ItemNodes[i]->GetDependentsCount() > 0U || PasstroughtItems[i]);
-    }
-
-    NUdf::TUnboxedValue* GetUsedInputItemNodePtrOrNull(TComputationContext& ctx, size_t i) const {
-        return IsInputItemNodeUsed(i) ?
-               &ItemNodes[i]->RefValue(ctx) :
-               nullptr;
     }
 
     void RegisterDependencies(const TDependsOn& dependsOn, const TOwn& own) const {

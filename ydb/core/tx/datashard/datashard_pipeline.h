@@ -15,6 +15,10 @@
 #include <ydb/core/util/intrusive_heap.h>
 #include <ydb/library/actors/async/async.h>
 
+namespace NACLib {
+    class TUserContext;
+}
+
 namespace NKikimr {
 namespace NDataShard {
 
@@ -118,7 +122,7 @@ public:
     TOperation::TPtr GetNextActiveOp(bool dryRun);
     bool IsReadyOp(TOperation::TPtr op);
 
-    bool LoadTxDetails(TTransactionContext &txc, const TActorContext &ctx, TActiveTransaction::TPtr tx, const TString& userSID);
+    bool LoadTxDetails(TTransactionContext &txc, const TActorContext &ctx, TActiveTransaction::TPtr tx, TIntrusivePtr<NACLib::TUserContext> userCtx);
     bool LoadWriteDetails(TTransactionContext& txc, const TActorContext& ctx, TWriteOperation::TPtr tx);
 
     void DeactivateOp(TOperation::TPtr op, TTransactionContext& txc, const TActorContext &ctx);
@@ -145,7 +149,7 @@ public:
     ui64 OutdatedReadSetStep() const;
     ui64 OutdatedCleanupStep() const;
     ui64 AllowedDataStep() const;
-    ui64 AllowedSchemaStep() const { return LastPlannedTx.Step + 1; }
+    ui64 AllowedSchemaStep() const;
     ui64 VacantSchemaStep() const { return KeepSchemaStep + 1; }
 
     TStepOrder GetLastPlannedTx() const { return LastPlannedTx; }
@@ -153,7 +157,7 @@ public:
     TStepOrder GetUtmostCompleteTx() const { return UtmostCompleteTx; }
 
     ui64 GetTxCompleteLag(EOperationKind kind, ui64 timecastStep) const;
-    ui64 GetDataTxCompleteLag(ui64 timecastStep) const;
+    ui64 GetTxCompleteLag(ui64 timecastStep) const;
     ui64 GetScanTxCompleteLag(ui64 timecastStep) const;
 
     // schema ops
@@ -177,7 +181,6 @@ public:
     bool HasAlterCdcStream() const { return SchemaTx && SchemaTx->IsAlterCdcStream(); }
     bool HasDropCdcStream() const { return SchemaTx && SchemaTx->IsDropCdcStream(); }
     bool HasRotateCdcStream() const { return SchemaTx && SchemaTx->IsRotateCdcStream(); }
-    bool HasCreateIncrementalRestoreSrc() const { return SchemaTx && SchemaTx->IsCreateIncrementalRestoreSrc(); }
     bool HasCreateIncrementalBackupSrc() const { return SchemaTx && SchemaTx->IsCreateIncrementalBackupSrc(); }
     bool HasTruncate() const { return SchemaTx && SchemaTx->IsTruncate(); }
 
@@ -198,7 +201,8 @@ public:
 
     // TTransQueue wrappers
 
-    void ProposeTx(TOperation::TPtr op, const TStringBuf &txBody, TTransactionContext &txc, const TActorContext &ctx);
+    void ProposeTx(TActiveTransaction& op, TTransactionContext& txc, const TActorContext& ctx);
+    void ProposeTx(TWriteOperation& op, TTransactionContext& txc, const TActorContext& ctx);
     void ProposeComplete(const TOperation::TPtr &op, const TActorContext &ctx);
     void PersistTxFlags(TOperation::TPtr op, TTransactionContext &txc);
     void UpdateSchemeTxBody(ui64 txId, const TStringBuf &txBody, TTransactionContext &txc);
@@ -272,7 +276,7 @@ public:
                                     TInstant receivedAt, ui64 tieBreakerIndex,
                                     NTabletFlatExecutor::TTransactionContext &txc,
                                     const TActorContext &ctx, NWilson::TSpan &&operationSpan,
-                                    const TString& userSID);
+                                    TIntrusivePtr<NACLib::TUserContext> userCtx);
     TOperation::TPtr BuildOperation(NEvents::TDataEvents::TEvWrite::TPtr&& ev,
                                     TInstant receivedAt, ui64 tieBreakerIndex,
                                     NTabletFlatExecutor::TTransactionContext &txc,
@@ -280,14 +284,14 @@ public:
     void BuildDataTx(TActiveTransaction *tx,
                      TTransactionContext &txc,
                      const TActorContext &ctx,
-                     const TString& userSID);
+                     TIntrusivePtr<NACLib::TUserContext> userCtx);
     ERestoreDataStatus RestoreDataTx(
             TActiveTransaction *tx,
             TTransactionContext &txc,
             const TActorContext &ctx,
-            const TString& userSID)
+            TIntrusivePtr<NACLib::TUserContext> userCtx)
     {
-        return tx->RestoreTxData(Self, txc, ctx, userSID);
+        return tx->RestoreTxData(Self, txc, ctx, userCtx);
     }
 
     ERestoreDataStatus RestoreWriteTx(
@@ -387,11 +391,12 @@ public:
     size_t WaitingCoroutinesCount() const { return WaitingCoroutines.Size(); }
 
     /**
-     * Waits until the specified snapshot is potentially readable
-     *
-     * Returns true on success and false when there are too many waiting requests already.
+     * Waits until the specified snapshot is potentially readable. This means that a read
+     * operation at this snapshot will be allowed to enter the pipeline and that the dependency
+     * tracker has all the info about planned writes at or below the snapshot. Note that this
+     * does *not* mean that all relevant changes are already executed against the localdb.
      */
-    async<bool> WaitForSnapshot(const TRowVersion& snapshot);
+    async<void> WaitForSnapshot(const TRowVersion& snapshot);
 
     TRowVersion GetReadEdge() const;
     TRowVersion GetUnreadableEdge() const;
@@ -437,6 +442,9 @@ public:
     void ProvideGlobalTxId(const TOperation::TPtr& op, ui64 globalTxId);
 
 private:
+    template <typename TOp>
+    void ProposeTxImpl(TOp& op, TTransactionContext& txc, const TActorContext& ctx);
+
     struct TStoredExecutionProfile {
         TBasicOpInfo OpInfo;
         TVector<std::pair<EExecutionUnitKind, TExecutionProfile::TUnitProfile>> UnitProfiles;

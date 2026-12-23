@@ -313,6 +313,40 @@ namespace {
         row.FreeText(freeText);
     }
 
+    TPrettyTable MakeTable(const NYdb::NTable::TAnalyzeOperation&) {
+        return TPrettyTable({"id", "ready", "status", "state", "progress", "paths", "in_progress", "done"});
+    }
+
+    void PrettyPrint(const NYdb::NTable::TAnalyzeOperation& operation, TPrettyTable& table) {
+        const auto& status = operation.Status();
+        const auto& metadata = operation.Metadata();
+
+        auto joinPaths = [](const std::vector<std::string>& v) {
+            TStringBuilder out;
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (i) out << ";";
+                out << v[i];
+            }
+            return out;
+        };
+
+        auto& row = table.AddRow();
+        row
+            .Column(0, operation.Id().ToString())
+            .Column(1, operation.Ready() ? "true" : "false")
+            .Column(2, status.GetStatus() == NYdb::EStatus::STATUS_UNDEFINED ? "" : ToString(status.GetStatus()))
+            .Column(3, metadata.State)
+            .Column(4, FloatToString(metadata.Progress, PREC_POINT_DIGITS, 2) + "%")
+            .Column(5, joinPaths(metadata.Paths))
+            .Column(6, joinPaths(metadata.InProgressPaths))
+            .Column(7, joinPaths(metadata.DonePaths));
+
+        TStringBuilder freeText;
+        AppendIssues(status, freeText);
+        AppendOperationInfo(operation, freeText);
+        row.FreeText(freeText);
+    }
+
     TPrettyTable MakeTable(const NYdb::NTable::TCompactionOperation&) {
         return TPrettyTable({"id", "ready", "status", "state", "progress", "table", "cascade", "max inflight", "total", "done"});
     }
@@ -398,6 +432,40 @@ namespace {
         row.FreeText(freeText);
     }
 
+    // Full backup
+    TPrettyTable MakeTable(const NYdb::NBackup::TFullBackupResponse&) {
+        return TPrettyTable({"id", "ready", "status", "progress"});
+    }
+
+    TString PrintProgress(const NYdb::NBackup::TFullBackupResponse::TMetadata& metadata) {
+        TStringBuilder result;
+
+        result << metadata.Progress;
+        if (metadata.Progress != NYdb::NBackup::EBackupProgress::TransferData) {
+            return result;
+        }
+
+        result << " (" << ToString(metadata.ProgressPercent) + "%)";
+        return result;
+    }
+
+    void PrettyPrint(const NYdb::NBackup::TFullBackupResponse& operation, TPrettyTable& table) {
+        const auto& status = operation.Status();
+        const auto& metadata = operation.Metadata();
+
+        auto& row = table.AddRow();
+        row
+            .Column(0, operation.Id().ToString())
+            .Column(1, operation.Ready() ? "true" : "false")
+            .Column(2, status.GetStatus())
+            .Column(3, PrintProgress(metadata));
+
+        TStringBuilder freeText;
+        AppendIssues(status, freeText);
+        AppendOperationInfo(operation, freeText);
+        row.FreeText(freeText);
+    }
+
     // Incremental restore
     TPrettyTable MakeTable(const NYdb::NBackup::TBackupCollectionRestoreResponse&) {
         return TPrettyTable({"id", "ready", "status", "progress"});
@@ -432,6 +500,25 @@ namespace {
         row.FreeText(freeText);
     }
 
+    TPrettyTable MakeTable(const NTablet::TReassignTabletsOperation&) {
+        return TPrettyTable({"id", "ready", "status", "selected tablets", "completed tablets"});
+    }
+
+    void PrettyPrint(const NTablet::TReassignTabletsOperation& operation, TPrettyTable& table) {
+        const auto& status = operation.Status();
+        const auto& metadata = operation.Metadata();
+        auto& row = table.AddRow();
+        row.Column(0, operation.Id().ToString())
+            .Column(1, operation.Ready() ? "true" : "false")
+            .Column(2, status.GetStatus() == EStatus::STATUS_UNDEFINED ? "" : ToString(status.GetStatus()))
+            .Column(3, metadata.SelectedTablets)
+            .Column(4, metadata.CompletedTablets);
+        TStringBuilder freeText;
+        AppendIssues(status, freeText);
+        AppendOperationInfo(operation, freeText);
+        row.FreeText(freeText);
+    }
+
     // Common
     template <typename T>
     void PrintOperationImpl(const T& operation, EDataFormat format) {
@@ -439,8 +526,13 @@ namespace {
         case EDataFormat::Default:
         case EDataFormat::Pretty:
         {
-            auto table = MakeTable(operation);
-            PrettyPrint(operation, table);
+            const TOperation& baseOperation = operation;
+            auto table = operation.HasMetadata() ? MakeTable(operation) : MakeTable(baseOperation);
+            if (operation.HasMetadata()) {
+                PrettyPrint(operation, table);
+            } else {
+                PrettyPrint(baseOperation, table);
+            }
             Cout << table << Endl;
             break;
         }
@@ -559,6 +651,26 @@ void PrintOperationsList(const NOperation::TOperationsList<NYdb::NTable::TCompac
     PrintOperationsListImpl(operations, format);
 }
 
+void PrintOperation(const NYdb::NTable::TAnalyzeOperation& operation, EDataFormat format) {
+    PrintOperationImpl(operation, format);
+}
+
+void PrintOperationsList(const NOperation::TOperationsList<NYdb::NTable::TAnalyzeOperation>& operations, EDataFormat format) {
+    PrintOperationsListImpl(operations, format);
+}
+
+void PrintOperation(const NYdb::NTable::TSetNotNullOperation& operation, EDataFormat format) {
+    PrintOperationImpl(operation, format);
+}
+
+void PrintOperationsList(const NOperation::TOperationsList<NYdb::NTable::TSetNotNullOperation>& operations, EDataFormat format) {
+    PrintOperationsListImpl(operations, format);
+}
+
+void PrintOperation(const NTablet::TReassignTabletsOperation& operation, EDataFormat format) {
+    PrintOperationImpl(operation, format);
+}
+
 /// QueryService
 void PrintOperation(const NYdb::NQuery::TScriptExecutionOperation& operation, EDataFormat format) {
     PrintOperationImpl(operation, format);
@@ -574,6 +686,15 @@ void PrintOperation(const NYdb::NBackup::TIncrementalBackupResponse& operation, 
 }
 
 void PrintOperationsList(const NOperation::TOperationsList<NYdb::NBackup::TIncrementalBackupResponse>& operations, EDataFormat format) {
+    PrintOperationsListImpl(operations, format);
+}
+
+// Full backup
+void PrintOperation(const NYdb::NBackup::TFullBackupResponse& operation, EDataFormat format) {
+    PrintOperationImpl(operation, format);
+}
+
+void PrintOperationsList(const NOperation::TOperationsList<NYdb::NBackup::TFullBackupResponse>& operations, EDataFormat format) {
     PrintOperationsListImpl(operations, format);
 }
 

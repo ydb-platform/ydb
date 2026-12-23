@@ -4,7 +4,7 @@ FORK_SUBTESTS()
 
 SPLIT_FACTOR(80)
 
-REQUIREMENTS(cpu:2)
+REQUIREMENTS(cpu:1)
 
 IF (SANITIZER_TYPE)
     SIZE(LARGE)
@@ -25,6 +25,7 @@ SRCS(
     ut_unique_index.cpp
     ut_vector_index.cpp
     ut_fulltext_index.cpp
+    ut_json_index.cpp
 )
 
 YQL_LAST_ABI_VERSION()

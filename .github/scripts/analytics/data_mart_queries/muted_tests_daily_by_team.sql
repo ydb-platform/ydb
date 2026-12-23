@@ -2,10 +2,12 @@
 -- Filters: is_test_chunk = 0, is_muted = 1 (as required for BI).
 -- effective_area / effective_owner_team are computed in tests_monitor.py (single source of truth).
 -- Per-test previous effective owner and change date: tests_monitor.previous_effective_owner_team,
--- effective_owner_team_changed_date (also in muted_tests_with_issue_and_area / test_muted_monitor_mart).
+-- effective_owner_team_changed_date (also in muted_tests_with_issue_and_area).
 -- This mart only aggregates; grid still uses timeline + mapping for empty cells.
 $window_days = 365;
 $muted_sla_days = 30;
+$mart_branch = 'main';
+$stable_branches_ge_26_re = '^stable-(2[6-9]|[3-9][0-9])(-.+)?$';
 
 $normalize = ($raw_area) -> {
     $parts = String::SplitToList(Cast($raw_area AS String), '/');
@@ -60,7 +62,10 @@ $tm = (
         Unicode::ToLower(Cast(Coalesce(String::ReplaceAll(t.owner, 'TEAM:@ydb-platform/', ''), '') AS Utf8)) AS owner_team_key
     FROM `test_results/analytics/tests_monitor` AS t
     WHERE t.date_window >= CurrentUtcDate() - $window_days * Interval("P1D")
-      AND t.build_type = 'relwithdebinfo'
+      AND (
+          t.branch = $mart_branch
+          OR Re2::Match($stable_branches_ge_26_re)(CAST(t.branch AS String))
+      )
       AND t.is_test_chunk = 0
       AND t.state != 'Skipped'
 );
@@ -136,18 +141,38 @@ $grid = (
     CROSS JOIN $branches_builds AS bb
 );
 
+$by_owner = (
+    SELECT
+        g.date_window AS date_window,
+        g.owner_team AS owner_team,
+        g.area AS area,
+        g.branch AS branch,
+        g.build_type AS build_type,
+        COALESCE(a.muted_count, 0) AS muted_count,
+        COALESCE(a.muted_count_more_30_days, 0) AS muted_count_more_30_days
+    FROM $grid AS g
+    LEFT JOIN $agg AS a
+        ON a.date_window = g.date_window
+        AND a.owner_team = g.owner_team
+        AND a.area = g.area
+        AND a.branch = g.branch
+        AND a.build_type = g.build_type
+);
+
+-- Upload PK is (date_window, area, branch, build_type): several owners share one area
+-- (the team that actually has mutes, plus an empty grid cell). Sum counts and keep
+-- the owner of the non-empty cell so a zero placeholder cannot replace the pre-aggregation.
 SELECT
-    g.date_window AS date_window,
-    g.owner_team AS owner_team,
-    g.area AS area,
-    g.branch AS branch,
-    g.build_type AS build_type,
-    COALESCE(a.muted_count, 0) AS muted_count,
-    COALESCE(a.muted_count_more_30_days, 0) AS muted_count_more_30_days
-FROM $grid AS g
-LEFT JOIN $agg AS a
-    ON a.date_window = g.date_window
-    AND a.owner_team = g.owner_team
-    AND a.area = g.area
-    AND a.branch = g.branch
-    AND a.build_type = g.build_type;
+    b.date_window AS date_window,
+    b.area AS area,
+    b.branch AS branch,
+    b.build_type AS build_type,
+    MAX_BY(b.owner_team, b.muted_count) AS owner_team,
+    SUM(b.muted_count) AS muted_count,
+    SUM(b.muted_count_more_30_days) AS muted_count_more_30_days
+FROM $by_owner AS b
+GROUP BY
+    b.date_window,
+    b.area,
+    b.branch,
+    b.build_type;

@@ -10,6 +10,8 @@
 
 #include <yt/yt/core/phoenix/type_def.h>
 
+#include <yt/yt/core/ytree/fluent.h>
+
 #include <yt/yt_proto/yt/client/chunk_client/proto/confirm_chunk_replica_info.pb.h>
 
 namespace NYT::NChunkClient {
@@ -44,6 +46,17 @@ void TChunkIdWithIndex::Load(TStreamLoadContext& context)
     Load(context, ReplicaIndex);
 }
 
+void Serialize(
+    const TChunkIdWithIndex& chunk,
+    NYson::IYsonConsumer* consumer)
+{
+    NYTree::BuildYsonFluently(consumer)
+        .BeginMap()
+            .Item("chunk_id").Value(chunk.Id)
+            .Item("replica_index").Value(chunk.ReplicaIndex)
+        .EndMap();
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 void TChunkIdWithIndexes::Save(TStreamSaveContext& context) const
@@ -62,6 +75,26 @@ void TChunkIdWithIndexes::Load(TStreamLoadContext& context)
     Load(context, Id);
     Load(context, ReplicaIndex);
     Load(context, MediumIndex);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TChunkIdWithIndexAndState::Save(TStreamSaveContext& context) const
+{
+    using NYT::Save;
+
+    Save(context, Id);
+    Save(context, ReplicaIndex);
+    Save(context, State);
+}
+
+void TChunkIdWithIndexAndState::Load(TStreamLoadContext& context)
+{
+    using NYT::Load;
+
+    Load(context, Id);
+    Load(context, ReplicaIndex);
+    Load(context, State);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -140,6 +173,17 @@ void FormatValue(TStringBuilderBase* builder, const TChunkIdWithIndexes& id, TSt
         builder->AppendString("@all");
     } else if (id.MediumIndex != GenericMediumIndex) {
         builder->AppendFormat("@%v", id.MediumIndex);
+    }
+}
+
+void FormatValue(TStringBuilderBase* builder, const TChunkIdWithIndexAndState& id, TStringBuf /*spec*/)
+{
+    builder->AppendFormat("%v", id.Id);
+    if (id.ReplicaIndex != GenericChunkReplicaIndex) {
+        builder->AppendFormat("/%v", id.ReplicaIndex);
+    }
+    if (id.State != EChunkReplicaState::Generic) {
+        builder->AppendFormat(":%v", id.State);
     }
 }
 

@@ -1,5 +1,5 @@
 #include "library/cpp/threading/local_executor/local_executor.h"
-#include "yql/essentials/minikql/comp_nodes/ut/mkql_computation_node_ut.h"
+#include <yql/essentials/minikql/udf_value_test_support/udf_value_comparator_utils.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/computation/mkql_computation_pattern_cache.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
@@ -11,6 +11,10 @@
 #include <yql/essentials/minikql/computation/mkql_computation_node_impl.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/minikql/comp_nodes/mkql_factories.h>
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_program_builder_test_utils.h>
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_test_registrar.h>
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_test_setup.h>
+#include <yql/essentials/minikql/computation/test_support/mkql_pattern_test_utils.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -19,63 +23,56 @@
 namespace NKikimr::NMiniKQL {
 
 using namespace NYql::NUdf;
+namespace {
 
-TComputationNodeFactory GetListTestFactory() {
-    return [](TCallable& callable, const TComputationNodeFactoryContext& ctx) -> IComputationNode* {
-        if (callable.GetType()->GetName() == "TestList") {
-            return new TExternalComputationNode(ctx.Mutables);
-        }
-        return GetBuiltinFactory()(callable, ctx);
-    };
-}
-
-TRuntimeNode CreateFlow(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
-    if (list) {
-        return pb.ToFlow(TRuntimeNode(list, false));
-    } else {
-        std::vector<const TRuntimeNode> arr;
-        arr.reserve(vecSize);
-        for (ui64 i = 0; i < vecSize; ++i) {
-            arr.push_back(pb.NewDataLiteral<ui64>((i + 124515) % 6740234));
-        }
-        TArrayRef<const TRuntimeNode> arrRef(std::move(arr));
-        return pb.ToFlow(pb.AsList(arrRef));
+class TMockComputationPattern final: public IComputationPattern {
+public:
+    explicit TMockComputationPattern(size_t codeSize)
+        : Size_(codeSize)
+    {
     }
+
+    void Compile(TString, IStatsRegistry*) override {
+        // A mock built with a zero code size stands for a pattern that does not fit into the codegen limits.
+        Status_ = Size_ ? ECompileStatus::Compiled : ECompileStatus::RejectedBySize;
+    }
+    ECompileStatus GetCompileStatus() const override {
+        return Status_;
+    }
+    size_t CompiledCodeSize() const override {
+        return Size_;
+    }
+    void RemoveCompiledCode() override {
+        if (Status_ != ECompileStatus::Compiled) {
+            return;
+        }
+        Status_ = ECompileStatus::NoCompilationStarted;
+    }
+    THolder<IComputationGraph> Clone(const TComputationOptsFull&) override {
+        return {};
+    }
+    bool GetSuitableForCache() const override {
+        return true;
+    }
+
+private:
+    const size_t Size_;
+    ECompileStatus Status_ = ECompileStatus::NoCompilationStarted;
+};
+
+TPatternCacheEntryPtr MakeMockEntry(size_t codeSize = 1) {
+    auto entry = std::make_shared<TPatternCacheEntry>();
+    entry->Pattern = MakeIntrusive<TMockComputationPattern>(codeSize);
+    return entry;
 }
 
-template <bool Wide>
-TRuntimeNode CreateFilter(TProgramBuilder& pb, size_t vecSize, TCallable* list);
-
-template <>
-TRuntimeNode CreateFilter<false>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
-    TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
-
-    auto handler = [&](TRuntimeNode node) -> TRuntimeNode {
-        return pb.AggrEquals(
-            pb.Mod(node, pb.NewOptional(pb.NewDataLiteral<ui64>(128))),
-            pb.NewOptional(pb.NewDataLiteral<ui64>(0)));
-    };
-    return pb.Filter(flow, handler);
+NYql::TRuntimeSettingsStableHash MakeStableHash(ui8 fill) {
+    NYql::TRuntimeSettingsStableHash hash;
+    hash->fill(fill);
+    return hash;
 }
 
-template <>
-TRuntimeNode CreateFilter<true>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
-    TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
-
-    auto handler = [&](TRuntimeNode::TList node) -> TRuntimeNode {
-        return pb.AggrEquals(
-            pb.Mod(node.front(), pb.NewOptional(pb.NewDataLiteral<ui64>(128))),
-            pb.NewOptional(pb.NewDataLiteral<ui64>(0)));
-    };
-    return pb.NarrowMap(
-        pb.WideFilter(
-            pb.ExpandMap(flow,
-                         [&](TRuntimeNode item) -> TRuntimeNode::TList { return {item}; }),
-            handler),
-        [&](TRuntimeNode::TList items) -> TRuntimeNode { return items.front(); });
-}
+} // namespace
 
 template <bool Wide>
 TRuntimeNode CreateMap(TProgramBuilder& pb, size_t vecSize, TCallable* list = nullptr);
@@ -83,12 +80,12 @@ TRuntimeNode CreateMap(TProgramBuilder& pb, size_t vecSize, TCallable* list = nu
 template <>
 TRuntimeNode CreateMap<false>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     auto handler = [&](TRuntimeNode node) -> TRuntimeNode {
         return pb.AggrEquals(
-            pb.Mod(node, pb.NewOptional(pb.NewDataLiteral<ui64>(128))),
-            pb.NewOptional(pb.NewDataLiteral<ui64>(0)));
+            pb.Mod(node, NTest::ConvertValueToLiteralNode(pb, TMaybe<ui64>(128))),
+            NTest::ConvertValueToLiteralNode(pb, TMaybe<ui64>(0)));
     };
     return pb.Map(flow, handler);
 }
@@ -96,12 +93,12 @@ TRuntimeNode CreateMap<false>(TProgramBuilder& pb, size_t vecSize, TCallable* li
 template <>
 TRuntimeNode CreateMap<true>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     auto handler = [&](TRuntimeNode::TList node) -> TRuntimeNode::TList {
         return {pb.AggrEquals(
-            pb.Mod(node.front(), pb.NewOptional(pb.NewDataLiteral<ui64>(128))),
-            pb.NewOptional(pb.NewDataLiteral<ui64>(0)))};
+            pb.Mod(node.front(), NTest::ConvertValueToLiteralNode(pb, TMaybe<ui64>(128))),
+            NTest::ConvertValueToLiteralNode(pb, TMaybe<ui64>(0)))};
     };
     return pb.NarrowMap(
         pb.WideMap(
@@ -117,24 +114,23 @@ TRuntimeNode CreateCondense(TProgramBuilder& pb, size_t vecSize, TCallable* list
 template <>
 TRuntimeNode CreateCondense<false>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     auto switcherHandler = [&](TRuntimeNode, TRuntimeNode) -> TRuntimeNode {
-        return pb.NewDataLiteral<bool>(false);
+        return NTest::ConvertValueToLiteralNode(pb, /*simpleNode=*/false);
     };
     auto updateHandler = [&](TRuntimeNode item, TRuntimeNode state) -> TRuntimeNode {
         return pb.Add(item, state);
     };
-    TRuntimeNode state = pb.NewDataLiteral<ui64>(0);
+    TRuntimeNode state = NTest::ConvertValueToLiteralNode(pb, ui64(0));
     return pb.Condense(flow, state, switcherHandler, updateHandler);
 }
 
 template <>
 TRuntimeNode CreateCondense<true>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
-    TRuntimeNode state = pb.NewDataLiteral<ui64>(0);
     return pb.NarrowMap(
         pb.WideCondense1(
             /* stream */
@@ -143,7 +139,7 @@ TRuntimeNode CreateCondense<true>(TProgramBuilder& pb, size_t vecSize, TCallable
             /* init */
             [&](TRuntimeNode::TList item) -> TRuntimeNode::TList { return {item}; },
             /* switcher */
-            [&](TRuntimeNode::TList, TRuntimeNode::TList) -> TRuntimeNode { return pb.NewDataLiteral<bool>(false); },
+            [&](TRuntimeNode::TList, TRuntimeNode::TList) -> TRuntimeNode { return NTest::ConvertValueToLiteralNode(pb, /*simpleNode=*/false); },
             /* handler */
             [&](TRuntimeNode::TList item, TRuntimeNode::TList state) -> TRuntimeNode::TList { return {pb.Add(item.front(), state.front())}; }),
         [&](TRuntimeNode::TList items) -> TRuntimeNode { return items.front(); });
@@ -155,7 +151,7 @@ TRuntimeNode CreateChopper(TProgramBuilder& pb, size_t vecSize, TCallable* list 
 template <>
 TRuntimeNode CreateChopper<false>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     return pb.Chopper(
         flow,
@@ -163,8 +159,8 @@ TRuntimeNode CreateChopper<false>(TProgramBuilder& pb, size_t vecSize, TCallable
         [&](TRuntimeNode item) -> TRuntimeNode { return item; },
         /* groupSwitch */
         [&](TRuntimeNode key, TRuntimeNode /*item*/) -> TRuntimeNode { return pb.AggrEquals(
-                                                                           pb.Mod(key, pb.NewOptional(pb.NewDataLiteral<ui64>(128))),
-                                                                           pb.NewOptional(pb.NewDataLiteral<ui64>(0))); },
+                                                                           pb.Mod(key, NTest::ConvertValueToLiteralNode(pb, TMaybe<ui64>(128))),
+                                                                           NTest::ConvertValueToLiteralNode(pb, TMaybe<ui64>(0))); },
         /* groupHandler */
         [&](TRuntimeNode, TRuntimeNode list) -> TRuntimeNode { return list; });
 };
@@ -172,7 +168,7 @@ TRuntimeNode CreateChopper<false>(TProgramBuilder& pb, size_t vecSize, TCallable
 template <>
 TRuntimeNode CreateChopper<true>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     return pb.NarrowMap(
         pb.WideChopper(
@@ -184,8 +180,8 @@ TRuntimeNode CreateChopper<true>(TProgramBuilder& pb, size_t vecSize, TCallable*
             /* groupSwitch */
             [&](TRuntimeNode::TList key, TRuntimeNode::TList /*item*/) -> TRuntimeNode {
                 return pb.AggrEquals(
-                    pb.Mod(key.front(), pb.NewOptional(pb.NewDataLiteral<ui64>(128))),
-                    pb.NewOptional(pb.NewDataLiteral<ui64>(0)));
+                    pb.Mod(key.front(), NTest::ConvertValueToLiteralNode(pb, TMaybe<ui64>(128))),
+                    NTest::ConvertValueToLiteralNode(pb, TMaybe<ui64>(0)));
             },
             /* groupHandler */
             [&](TRuntimeNode::TList, TRuntimeNode input) { return pb.WideMap(input, [](TRuntimeNode::TList items) { return items; }); }),
@@ -198,13 +194,13 @@ TRuntimeNode CreateCombine(TProgramBuilder& pb, size_t vecSize, TCallable* list 
 template <>
 TRuntimeNode CreateCombine<false>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     return pb.CombineCore(
         /* stream */
         flow,
         /* keyExtractor */
-        [&](TRuntimeNode /*item*/) -> TRuntimeNode { return pb.NewDataLiteral<ui64>(0); },
+        [&](TRuntimeNode /*item*/) -> TRuntimeNode { return NTest::ConvertValueToLiteralNode(pb, ui64(0)); },
         /* init */
         [&](TRuntimeNode /* key */, TRuntimeNode item) -> TRuntimeNode { return item; },
         /* update */
@@ -218,7 +214,7 @@ TRuntimeNode CreateCombine<false>(TProgramBuilder& pb, size_t vecSize, TCallable
 template <>
 TRuntimeNode CreateCombine<true>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     return pb.NarrowMap(
         pb.WideCombiner(
@@ -228,7 +224,7 @@ TRuntimeNode CreateCombine<true>(TProgramBuilder& pb, size_t vecSize, TCallable*
             /* memlimit */
             64 << 20,
             /* keyExtractor */
-            [&](TRuntimeNode::TList /*item*/) -> TRuntimeNode::TList { return {pb.NewDataLiteral<ui64>(0)}; },
+            [&](TRuntimeNode::TList /*item*/) -> TRuntimeNode::TList { return {NTest::ConvertValueToLiteralNode(pb, ui64(0))}; },
             /* init */
             [&](TRuntimeNode::TList /* key */, TRuntimeNode::TList item) -> TRuntimeNode::TList { return {item}; },
             /* update */
@@ -246,7 +242,7 @@ TRuntimeNode CreateChain1Map(TProgramBuilder& pb, size_t vecSize, TCallable* lis
 template <>
 TRuntimeNode CreateChain1Map<false>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     return pb.Chain1Map(
         flow,
@@ -259,7 +255,7 @@ TRuntimeNode CreateChain1Map<false>(TProgramBuilder& pb, size_t vecSize, TCallab
 template <>
 TRuntimeNode CreateChain1Map<true>(TProgramBuilder& pb, size_t vecSize, TCallable* list) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     return pb.NarrowMap(
         pb.WideChain1Map(
@@ -276,7 +272,7 @@ TRuntimeNode CreateChain1Map<true>(TProgramBuilder& pb, size_t vecSize, TCallabl
 template <bool Wide>
 TRuntimeNode CreateDiscard(TProgramBuilder& pb, size_t vecSize, TCallable* list = nullptr) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     if (Wide) {
         return pb.Discard(
@@ -290,9 +286,9 @@ TRuntimeNode CreateDiscard(TProgramBuilder& pb, size_t vecSize, TCallable* list 
 template <bool Wide>
 TRuntimeNode CreateSkip(TProgramBuilder& pb, size_t vecSize, TCallable* list = nullptr) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
-    auto count = pb.NewDataLiteral<ui64>(500);
+    auto count = NTest::ConvertValueToLiteralNode(pb, ui64(500));
     if (Wide) {
         return pb.NarrowMap(
             pb.Skip(
@@ -308,20 +304,20 @@ TRuntimeNode CreateSkip(TProgramBuilder& pb, size_t vecSize, TCallable* list = n
 template <bool Flow>
 TRuntimeNode CreateNarrowFlatMap(TProgramBuilder& pb, size_t vecSize, TCallable* list = nullptr) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     return pb.NarrowFlatMap(
         pb.ExpandMap(flow,
                      [&](TRuntimeNode item) -> TRuntimeNode::TList { return {item}; }),
         [&](TRuntimeNode::TList item) -> TRuntimeNode {
             auto x = pb.NewOptional(item.front());
-            return Flow ? pb.ToFlow(x) : x;
+            return Flow ? pb.ToFlow(x, {}) : x;
         });
 }
 
 TRuntimeNode CreateNarrowMultiMap(TProgramBuilder& pb, size_t vecSize, TCallable* list = nullptr) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     return pb.NarrowMultiMap(
         pb.ExpandMap(flow,
@@ -334,7 +330,7 @@ TRuntimeNode CreateNarrowMultiMap(TProgramBuilder& pb, size_t vecSize, TCallable
 template <bool WithPayload>
 TRuntimeNode CreateSqueezeToSortedDict(TProgramBuilder& pb, size_t vecSize, TCallable* list = nullptr) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     return pb.FlatMap(
         pb.NarrowSqueezeToSortedDict(
@@ -342,34 +338,27 @@ TRuntimeNode CreateSqueezeToSortedDict(TProgramBuilder& pb, size_t vecSize, TCal
                          [&](TRuntimeNode item) -> TRuntimeNode::TList { return {item}; }),
             /*all*/ false,
             /*keySelector*/ [&](TRuntimeNode::TList item) { return item.front(); },
-            /*payloadSelector*/ [&](TRuntimeNode::TList) { return WithPayload ? pb.NewDataLiteral<ui64>(0) : pb.NewVoid(); }),
+            /*payloadSelector*/ [&](TRuntimeNode::TList) { return WithPayload ? NTest::ConvertValueToLiteralNode(pb, ui64(0)) : NTest::ConvertValueToLiteralNode(pb, NTest::TSingularVoid{}); }),
         [&](TRuntimeNode item) { return pb.DictKeys(item); });
 }
 
 TRuntimeNode CreateMapJoin(TProgramBuilder& pb, size_t vecSize, TCallable* list = nullptr) {
     TTimer t(TString(__func__) + ": ");
-    auto flow = CreateFlow(pb, vecSize, list);
-
-    const auto tupleType = pb.NewTupleType({pb.NewDataType(NUdf::TDataType<ui32>::Id),
-                                            pb.NewDataType(NUdf::TDataType<ui64>::Id)});
+    auto flow = NTest::CreateFlow(pb, vecSize, list);
 
     const auto list1 = pb.Map(flow, [&](TRuntimeNode item) {
-        return pb.NewTuple({pb.Mod(item, pb.NewDataLiteral<ui64>(1000)), pb.NewDataLiteral<ui32>(1)});
+        return pb.NewTuple({pb.Mod(item, NTest::ConvertValueToLiteralNode(pb, ui64(1000))), NTest::ConvertValueToLiteralNode(pb, ui32(1))});
     });
 
-    const auto list2 = pb.NewList(tupleType, {
-                                                 pb.NewTuple({pb.NewDataLiteral<ui32>(1), pb.NewDataLiteral<ui64>(3 * 1000)}),
-                                                 pb.NewTuple({pb.NewDataLiteral<ui32>(2), pb.NewDataLiteral<ui64>(4 * 1000)}),
-                                                 pb.NewTuple({pb.NewDataLiteral<ui32>(3), pb.NewDataLiteral<ui64>(5 * 1000)}),
-                                             });
+    const auto list2 = NTest::ConvertValueToLiteralNode(pb, TVector<std::tuple<ui32, ui64>>{{1, 3000}, {2, 4000}, {3, 5000}});
 
-    const auto dict = pb.ToSortedDict(list2, false,
+    const auto dict = pb.ToSortedDict(list2, /*all=*/false,
                                       [&](TRuntimeNode item) { return pb.Nth(item, 0); },
                                       [&](TRuntimeNode item) { return pb.NewTuple({pb.Nth(item, 1U)}); });
 
     const auto resultType = pb.NewFlowType(pb.NewMultiType({
-        pb.NewDataType(NUdf::TDataType<char*>::Id),
-        pb.NewDataType(NUdf::TDataType<char*>::Id),
+        NTest::ConvertToMinikqlType<TStringBuf>(pb),
+        NTest::ConvertToMinikqlType<TStringBuf>(pb),
     }));
 
     return pb.Map(
@@ -409,7 +398,7 @@ void ParallelProgTest(T f, bool useLLVM, ui64 testResult, size_t vecSize = 10'00
 
     TProgramBuilder pb(typeEnv, *functionRegistry);
 
-    const auto listType = pb.NewListType(pb.NewDataType(NUdf::TDataType<ui64>::Id));
+    const auto listType = NTest::ConvertToMinikqlType<TVector<ui64>>(pb);
     const auto list = TCallableBuilder(pb.GetTypeEnvironment(), "TestList", listType).Build();
     TRuntimeNode progReturn;
     with_lock (alloc) {
@@ -419,14 +408,14 @@ void ParallelProgTest(T f, bool useLLVM, ui64 testResult, size_t vecSize = 10'00
     TExploringNodeVisitor explorer;
     explorer.Walk(progReturn.GetNode(), typeEnv);
 
-    TComputationPatternOpts opts(alloc.Ref(), typeEnv, GetListTestFactory(), functionRegistry.Get(),
+    TComputationPatternOpts opts(alloc.Ref(), typeEnv, NTest::GetListTestFactory(), functionRegistry.Get(),
                                  NUdf::EValidateMode::Lazy, NUdf::EValidatePolicy::Exception, useLLVM ? "" : "OFF", EGraphPerProcess::Multi);
 
     {
         auto guard = entry->Env.BindAllocator();
         entry->Pattern = MakeComputationPattern(explorer, progReturn, {list}, opts);
     }
-    cache.EmplacePattern("a", entry);
+    cache.EmplacePattern(TProgramKey{NYql::UnknownLangVersion, {}, "a"}, entry);
     auto genData = [&]() {
         std::vector<ui64> data;
         data.reserve(vecSize);
@@ -443,7 +432,7 @@ void ParallelProgTest(T f, bool useLLVM, ui64 testResult, size_t vecSize = 10'00
     NPar::LocalExecutor().RunAdditionalThreads(inFlight);
     NPar::LocalExecutor().ExecRange([&](int id) {
         for (ui32 i = 0; i < 100; ++i) {
-            auto key = "a";
+            TProgramKey key{NYql::UnknownLangVersion, {}, "a"};
 
             auto randomProvider = CreateDeterministicRandomProvider(1);
             auto timeProvider = CreateDeterministicTimeProvider(10000000);
@@ -451,13 +440,13 @@ void ParallelProgTest(T f, bool useLLVM, ui64 testResult, size_t vecSize = 10'00
 
             auto entry = cache.Find(key);
 
-            TComputationPatternOpts opts(entry->Alloc.Ref(), entry->Env, GetListTestFactory(),
+            TComputationPatternOpts opts(entry->Alloc.Ref(), entry->Env, NTest::GetListTestFactory(),
                                          functionRegistry.Get(), NUdf::EValidateMode::Lazy, NUdf::EValidatePolicy::Exception,
                                          useLLVM ? "" : "OFF", EGraphPerProcess::Multi);
 
             auto graph = entry->Pattern->Clone(opts.ToComputationOptions(*randomProvider, *timeProvider, &graphAlloc.Ref()));
             TUnboxedValue* items = nullptr;
-            graph->GetEntryPoint(0, true)->SetValue(graph->GetContext(), graph->GetHolderFactory().CreateDirectArrayHolder(data.size(), items));
+            graph->GetEntryPoint(0, /*require=*/true)->SetValue(graph->GetContext(), graph->GetHolderFactory().CreateDirectArrayHolder(data.size(), items));
 
             std::transform(data.cbegin(), data.cend(), items,
                            [](const auto s) {
@@ -482,7 +471,7 @@ void ParallelProgTest(T f, bool useLLVM, ui64 testResult, size_t vecSize = 10'00
 }
 
 Y_UNIT_TEST_QUAD(Filter, Wide, UseLLVM) {
-    ParallelProgTest(CreateFilter<Wide>, UseLLVM, 10098816);
+    ParallelProgTest(NTest::CreateFilter<Wide>, UseLLVM, 10098816);
 }
 
 Y_UNIT_TEST_QUAD(Map, Wide, UseLLVM) {
@@ -518,7 +507,7 @@ Y_UNIT_TEST_QUAD(NarrowFlatMap, Flow, UseLLVM) {
 }
 
 Y_UNIT_TEST_TWIN(NarrowMultiMap, UseLLVM) {
-    ParallelProgTest(CreateNarrowMultiMap, UseLLVM, 1295145000ull * 2);
+    ParallelProgTest(CreateNarrowMultiMap, UseLLVM, 1295145000ULL * 2);
 }
 
 Y_UNIT_TEST_QUAD(SqueezeToSortedDict, WithPayload, UseLLVM) {
@@ -529,6 +518,78 @@ Y_UNIT_TEST_TWIN(MapJoin, UseLLVM) {
     ParallelProgTest(CreateMapJoin, UseLLVM, 120000, 10'000);
 }
 } // Y_UNIT_TEST_SUITE(ComputationGraphDataRace)
+
+Y_UNIT_TEST_SUITE(ComputationPatternCompilation) {
+// Compiled code is published to and withdrawn from the pattern while other
+// threads keep cloning it, so a clone must produce the same result no matter
+// which compilation state it was made in.
+Y_UNIT_TEST(ClonesSurviveCompilationStateChanges) {
+    constexpr size_t vecSize = 100;
+
+    auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry())->Clone();
+
+    auto entry = std::make_shared<TPatternCacheEntry>();
+    TScopedAlloc& alloc = entry->Alloc;
+    TTypeEnvironment& typeEnv = entry->Env;
+
+    TProgramBuilder pb(typeEnv, *functionRegistry);
+
+    TRuntimeNode progReturn;
+    with_lock (alloc) {
+        progReturn = NTest::CreateFilter<false>(pb, vecSize, /*list=*/nullptr);
+    }
+
+    TExploringNodeVisitor explorer;
+    explorer.Walk(progReturn.GetNode(), typeEnv);
+
+    TComputationPatternOpts opts(alloc.Ref(), typeEnv, NTest::GetListTestFactory(), functionRegistry.Get(),
+                                 NUdf::EValidateMode::Lazy, NUdf::EValidatePolicy::Exception,
+                                 /*optLLVM=*/"", EGraphPerProcess::Multi);
+
+    {
+        auto guard = entry->Env.BindAllocator();
+        entry->Pattern = MakeComputationPattern(explorer, progReturn, {}, opts);
+    }
+
+    auto& pattern = *entry->Pattern;
+
+    auto runClone = [&]() {
+        auto randomProvider = CreateDeterministicRandomProvider(1);
+        auto timeProvider = CreateDeterministicTimeProvider(10000000);
+        TScopedAlloc graphAlloc(__LOCATION__);
+
+        TComputationPatternOpts cloneOpts(entry->Alloc.Ref(), entry->Env, NTest::GetListTestFactory(),
+                                          functionRegistry.Get(), NUdf::EValidateMode::Lazy,
+                                          NUdf::EValidatePolicy::Exception, /*optLLVM=*/"", EGraphPerProcess::Multi);
+
+        auto graph = pattern.Clone(cloneOpts.ToComputationOptions(*randomProvider, *timeProvider, &graphAlloc.Ref()));
+
+        ui64 acc = 0;
+        for (TUnboxedValue v = graph->GetValue(); v.HasValue(); v = graph->GetValue()) {
+            acc += v.Get<ui64>();
+        }
+        return acc;
+    };
+
+    const ui64 expected = runClone();
+
+    if (pattern.GetCompileStatus() != ECompileStatus::Compiled) {
+        // No codegen in this build or on this platform, or the program has not fit into its limits
+        return;
+    }
+
+    // Dropping the compiled code takes the pattern back to interpreted mode.
+    pattern.RemoveCompiledCode();
+    UNIT_ASSERT(pattern.GetCompileStatus() == ECompileStatus::NoCompilationStarted);
+    UNIT_ASSERT_VALUES_EQUAL(pattern.CompiledCodeSize(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(runClone(), expected);
+
+    // And compiling it again builds the code from scratch.
+    pattern.Compile(/*optLLVM=*/"", /*stats=*/nullptr);
+    UNIT_ASSERT(pattern.GetCompileStatus() == ECompileStatus::Compiled);
+    UNIT_ASSERT_VALUES_EQUAL(runClone(), expected);
+}
+} // Y_UNIT_TEST_SUITE(ComputationPatternCompilation)
 
 Y_UNIT_TEST_SUITE(ComputationPatternCache) {
 Y_UNIT_TEST(Smoke) {
@@ -547,7 +608,7 @@ Y_UNIT_TEST(Smoke) {
 
         TRuntimeNode progReturn;
         with_lock (alloc) {
-            progReturn = pb.NewDataLiteral<NYql::NUdf::EDataSlot::String>("qwerty");
+            progReturn = NTest::ConvertValueToLiteralNode(pb, TStringBuf("qwerty"));
         }
 
         TExploringNodeVisitor explorer;
@@ -571,11 +632,11 @@ Y_UNIT_TEST(Smoke) {
         // Hence, to avoid undesired cache flushes, release the free pages
         // of the allocator of the particular entry.
         alloc.ReleaseFreePages();
-        cache.EmplacePattern(TString((char)('a' + i)), entry);
+        cache.EmplacePattern(TProgramKey{NYql::UnknownLangVersion, {}, TString((char)('a' + i))}, entry);
     }
 
     for (ui32 i = 0; i < cacheItems; ++i) {
-        auto key = TString((char)('a' + i));
+        TProgramKey key{NYql::UnknownLangVersion, {}, TString((char)('a' + i))};
 
         auto randomProvider = CreateDeterministicRandomProvider(1);
         auto timeProvider = CreateDeterministicTimeProvider(10000000);
@@ -588,58 +649,27 @@ Y_UNIT_TEST(Smoke) {
 
         auto graph = entry->Pattern->Clone(opts.ToComputationOptions(*randomProvider, *timeProvider, &graphAlloc.Ref()));
         auto value = graph->GetValue();
-        UNIT_ASSERT_EQUAL(NYql::NUdf::TStringRef("qwerty"), value.AsStringRef());
+        AssertUnboxedValueElementEqual(value, TStringBuf("qwerty"));
     }
 }
 
 Y_UNIT_TEST(DoubleNotifyPatternCompiled) {
-    class TMockComputationPattern final: public IComputationPattern {
-    public:
-        explicit TMockComputationPattern(size_t codeSize)
-            : Size_(codeSize)
-        {
-        }
-
-        void Compile(TString, IStatsRegistry*) override {
-            Compiled_ = true;
-        }
-        bool IsCompiled() const override {
-            return Compiled_;
-        }
-        size_t CompiledCodeSize() const override {
-            return Size_;
-        }
-        void RemoveCompiledCode() override {
-            Compiled_ = false;
-        }
-        THolder<IComputationGraph> Clone(const TComputationOptsFull&) override {
-            return {};
-        }
-        bool GetSuitableForCache() const override {
-            return true;
-        }
-
-    private:
-        const size_t Size_;
-        bool Compiled_ = false;
-    };
-
-    const TString key = "program";
+    const TProgramKey key{NYql::UnknownLangVersion, {}, "program"};
     const ui32 cacheSize = 2;
     TComputationPatternLRUCache cache({cacheSize, cacheSize});
 
     auto entry = std::make_shared<TPatternCacheEntry>();
-    entry->Pattern = MakeIntrusive<TMockComputationPattern>(1u);
+    entry->Pattern = MakeIntrusive<TMockComputationPattern>(1U);
     cache.EmplacePattern(key, entry);
 
     for (ui32 i = 0; i < cacheSize + 1; ++i) {
-        entry->Pattern->Compile("", nullptr);
+        entry->Pattern->Compile("", /*stats=*/nullptr);
         cache.NotifyPatternCompiled(key);
     }
 
     entry = std::make_shared<TPatternCacheEntry>();
     entry->Pattern = MakeIntrusive<TMockComputationPattern>(cacheSize + 1);
-    entry->Pattern->Compile("", nullptr);
+    entry->Pattern->Compile("", /*stats=*/nullptr);
     cache.EmplacePattern(key, entry);
 }
 
@@ -651,8 +681,8 @@ Y_UNIT_TEST(AddPerf) {
     auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry())->Clone();
 
     TProgramBuilder pb(typeEnv, *functionRegistry);
-    auto prog1 = pb.NewDataLiteral<ui64>(123591592ULL);
-    auto prog2 = pb.NewDataLiteral<ui64>(323591592ULL);
+    auto prog1 = NTest::ConvertValueToLiteralNode(pb, ui64(123591592ULL));
+    auto prog2 = NTest::ConvertValueToLiteralNode(pb, ui64(323591592ULL));
     auto progReturn = pb.Add(prog1, prog2);
 
     TExploringNodeVisitor explorer;
@@ -723,15 +753,15 @@ Y_UNIT_TEST_TWIN(FilterPerf, Wide) {
     TProgramBuilder pb(typeEnv, *functionRegistry);
     const ui64 vecSize = 100'000;
     Cerr << "vecSize: " << vecSize << Endl;
-    const auto listType = pb.NewListType(pb.NewDataType(NUdf::TDataType<ui64>::Id));
+    const auto listType = NTest::ConvertToMinikqlType<TVector<ui64>>(pb);
     const auto list = TCallableBuilder(pb.GetTypeEnvironment(), "TestList", listType).Build();
-    auto progReturn = CreateFilter<Wide>(pb, vecSize, list);
+    auto progReturn = NTest::CreateFilter<Wide>(pb, vecSize, list);
 
     TExploringNodeVisitor explorer;
     explorer.Walk(progReturn.GetNode(), typeEnv);
 
     NUdf::EValidateMode validateMode = NUdf::EValidateMode::Max;
-    TComputationPatternOpts opts(alloc.Ref(), typeEnv, GetListTestFactory(),
+    TComputationPatternOpts opts(alloc.Ref(), typeEnv, NTest::GetListTestFactory(),
                                  functionRegistry.Get(), validateMode, NUdf::EValidatePolicy::Exception,
                                  "OFF", EGraphPerProcess::Multi);
 
@@ -780,7 +810,7 @@ Y_UNIT_TEST_TWIN(FilterPerf, Wide) {
             auto graph = pattern->Clone(opts.ToComputationOptions(*randomProvider, *timeProvider));
             auto data = genData();
             TUnboxedValue* items = nullptr;
-            graph->GetEntryPoint(0, true)->SetValue(graph->GetContext(), graph->GetHolderFactory().CreateDirectArrayHolder(data.size(), items));
+            graph->GetEntryPoint(0, /*require=*/true)->SetValue(graph->GetContext(), graph->GetHolderFactory().CreateDirectArrayHolder(data.size(), items));
 
             std::transform(data.cbegin(), data.cend(), items,
                            [](const auto s) {
@@ -854,6 +884,356 @@ Y_UNIT_TEST_TWIN(FilterPerf, Wide) {
         Cerr << "lambda: " << Sprintf("%.3f", total.SecondsFloat()) << "s" << Endl;
     }
 }
+
+Y_UNIT_TEST(UpdateConfigurationResize) {
+    constexpr size_t patternSize = 100;
+    constexpr size_t patternCount = 4;
+    constexpr size_t initialMaxBytes = patternSize * patternCount;
+
+    auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+    auto maxSizeBytes = counters->GetCounter("PatternCache/MaxSizeBytes", /*derivative=*/false);
+    auto maxCompiledSizeBytes = counters->GetCounter("PatternCache/MaxCompiledSizeBytes", /*derivative=*/false);
+    auto sizeCompiledBytes = counters->GetCounter("PatternCache/SizeCompiledBytes", /*derivative=*/false);
+
+    TComputationPatternLRUCache cache({initialMaxBytes, initialMaxBytes, 0}, counters);
+
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<size_t>(*maxSizeBytes), initialMaxBytes);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<size_t>(*maxCompiledSizeBytes), initialMaxBytes);
+
+    TVector<TProgramKey> keys;
+    for (size_t i = 0; i < patternCount; ++i) {
+        TProgramKey key{NYql::UnknownLangVersion, {}, "p" + ToString(i)};
+        keys.push_back(key);
+        auto entry = std::make_shared<TPatternCacheEntry>();
+        entry->Pattern = MakeIntrusive<TMockComputationPattern>(patternSize);
+        entry->Pattern->Compile("", /*stats=*/nullptr);
+        cache.EmplacePattern(key, entry);
+    }
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<size_t>(*sizeCompiledBytes), patternSize * patternCount);
+
+    // Resize up: entries preserved, sensors reflect new limit.
+    constexpr size_t expandedMaxBytes = initialMaxBytes * 2;
+    cache.UpdateConfiguration({expandedMaxBytes, expandedMaxBytes, 0});
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<size_t>(*maxSizeBytes), expandedMaxBytes);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<size_t>(*maxCompiledSizeBytes), expandedMaxBytes);
+    UNIT_ASSERT_VALUES_EQUAL(cache.GetConfiguration().MaxSizeBytes, expandedMaxBytes);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<size_t>(*sizeCompiledBytes), patternSize * patternCount);
+    for (const auto& key : keys) {
+        auto entry = cache.Find(key);
+        UNIT_ASSERT(entry);
+        UNIT_ASSERT(entry->Pattern->GetCompileStatus() == ECompileStatus::Compiled);
+    }
+
+    // Resize down past current compiled usage: oldest compiled code evicted.
+    constexpr size_t shrunkMaxBytes = patternSize * 2;
+    cache.UpdateConfiguration({expandedMaxBytes, shrunkMaxBytes, 0});
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<size_t>(*maxSizeBytes), expandedMaxBytes);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<size_t>(*maxCompiledSizeBytes), shrunkMaxBytes);
+    UNIT_ASSERT_LE(static_cast<size_t>(*sizeCompiledBytes), shrunkMaxBytes);
+    // Entries themselves still resolvable; only the compiled code of the LRU
+    // entries was dropped.
+    size_t stillCompiled = 0;
+    for (const auto& key : keys) {
+        auto entry = cache.Find(key);
+        UNIT_ASSERT(entry);
+        if (entry->Pattern->GetCompileStatus() == ECompileStatus::Compiled) {
+            ++stillCompiled;
+        }
+    }
+    UNIT_ASSERT_VALUES_EQUAL(stillCompiled, shrunkMaxBytes / patternSize);
+}
+
+Y_UNIT_TEST(TripletKeyFieldsDistinguishEntries) {
+    // Four entries that differ from each other in exactly one field at a time
+    const NYql::TLangVersion ver1 = NYql::MakeLangVersion(2025, 1);
+    const NYql::TLangVersion ver2 = NYql::MakeLangVersion(2025, 2);
+    const NYql::TRuntimeSettingsStableHash hash1 = MakeStableHash(0xAA);
+    const NYql::TRuntimeSettingsStableHash hash2 = MakeStableHash(0xBB);
+
+    const TProgramKey keyBase{ver1, hash1, "prog"};
+    const TProgramKey keyDiffVer{ver2, hash1, "prog"};   // only lang version differs
+    const TProgramKey keyDiffHash{ver1, hash2, "prog"};  // only stable hash differs
+    const TProgramKey keyDiffProg{ver1, hash1, "other"}; // only program differs
+
+    TComputationPatternLRUCache cache({1'000'000, 1'000'000});
+
+    auto entryBase = MakeMockEntry();
+    auto entryDiffVer = MakeMockEntry();
+    auto entryDiffHash = MakeMockEntry();
+    auto entryDiffProg = MakeMockEntry();
+
+    cache.EmplacePattern(keyBase, entryBase);
+    cache.EmplacePattern(keyDiffVer, entryDiffVer);
+    cache.EmplacePattern(keyDiffHash, entryDiffHash);
+    cache.EmplacePattern(keyDiffProg, entryDiffProg);
+
+    UNIT_ASSERT_VALUES_EQUAL(cache.GetSize(), 4);
+
+    UNIT_ASSERT_EQUAL(cache.Find(keyBase), entryBase);
+    UNIT_ASSERT_EQUAL(cache.Find(keyDiffVer), entryDiffVer);
+    UNIT_ASSERT_EQUAL(cache.Find(keyDiffHash), entryDiffHash);
+    UNIT_ASSERT_EQUAL(cache.Find(keyDiffProg), entryDiffProg);
+
+    UNIT_ASSERT(!cache.Find(TProgramKey{ver2, hash2, "missing"}));
+}
+
+Y_UNIT_TEST(TripletKeyNotifyPatternCompiled) {
+    const TProgramKey key{NYql::MakeLangVersion(2025, 1), MakeStableHash(0x10), "prog"};
+    TComputationPatternLRUCache cache({1'000'000, 1'000'000});
+
+    auto entry = MakeMockEntry(512);
+    cache.EmplacePattern(key, entry);
+
+    entry->Pattern->Compile("", /*stats=*/nullptr);
+    cache.NotifyPatternCompiled(key);
+
+    auto found = cache.Find(key);
+    UNIT_ASSERT_EQUAL(found, entry);
+    UNIT_ASSERT(found->Pattern->GetCompileStatus() == ECompileStatus::Compiled);
+}
+
+Y_UNIT_TEST(TripletKeyNotifyPatternMissing) {
+    // NotifyPatternMissing releases waiters for the specific triplet
+    const TProgramKey key{NYql::MakeLangVersion(2025, 1), MakeStableHash(0x20), "prog"};
+    TComputationPatternLRUCache cache({1'000'000, 1'000'000});
+
+    // Register as the first subscriber (gets an empty future to trigger creation)
+    auto firstFuture = cache.FindOrSubscribe(key);
+    UNIT_ASSERT(!firstFuture.Initialized());
+
+    // Register a second subscriber (gets a promise future)
+    auto secondFuture = cache.FindOrSubscribe(key);
+    UNIT_ASSERT(secondFuture.Initialized());
+    UNIT_ASSERT(!secondFuture.HasValue());
+
+    // Notify missing - second subscriber should receive nullptr
+    cache.NotifyPatternMissing(key);
+    UNIT_ASSERT(secondFuture.HasValue());
+    UNIT_ASSERT(!secondFuture.GetValue());
+}
+
+Y_UNIT_TEST(TripletKeyFindOrSubscribeDistinctKeys) {
+    // FindOrSubscribe distinguishes entries by full triplet
+    const NYql::TLangVersion ver1 = NYql::MakeLangVersion(2025, 1);
+    const NYql::TLangVersion ver2 = NYql::MakeLangVersion(2025, 2);
+    const NYql::TRuntimeSettingsStableHash hash = {};
+    const TString program = "prog";
+
+    TComputationPatternLRUCache cache({1'000'000, 1'000'000});
+
+    auto entry1 = MakeMockEntry();
+    auto entry2 = MakeMockEntry();
+
+    // Emplace both entries
+    cache.EmplacePattern(TProgramKey{ver1, hash, program}, entry1);
+    cache.EmplacePattern(TProgramKey{ver2, hash, program}, entry2);
+
+    // FindOrSubscribe should find the correct entry for each triplet
+    auto future1 = cache.FindOrSubscribe(TProgramKey{ver1, hash, program});
+    auto future2 = cache.FindOrSubscribe(TProgramKey{ver2, hash, program});
+
+    UNIT_ASSERT(future1.Initialized() && future1.HasValue());
+    UNIT_ASSERT(future2.Initialized() && future2.HasValue());
+    UNIT_ASSERT_EQUAL(future1.GetValue(), entry1);
+    UNIT_ASSERT_EQUAL(future2.GetValue(), entry2);
+}
+
+Y_UNIT_TEST(PatternWithoutCompiledCodeIsNotTracked) {
+    auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+    auto sizeCompiledItems = counters->GetCounter("PatternCache/SizeCompiledItems", /*derivative=*/false);
+    auto sizeCompiledBytes = counters->GetCounter("PatternCache/SizeCompiledBytes", /*derivative=*/false);
+
+    constexpr size_t maxBytes = 1000;
+    TComputationPatternLRUCache cache({maxBytes, maxBytes}, counters);
+
+    const TProgramKey key{NYql::UnknownLangVersion, {}, "program"};
+
+    // A pattern that has not fit into the codegen limits holds no code at all.
+    auto entry = MakeMockEntry(/*codeSize=*/0);
+    entry->Pattern->Compile("", /*stats=*/nullptr);
+    UNIT_ASSERT(entry->Pattern->GetCompileStatus() == ECompileStatus::RejectedBySize);
+
+    cache.EmplacePattern(key, entry);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<size_t>(*sizeCompiledItems), 0);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<size_t>(*sizeCompiledBytes), 0);
+
+    // The same holds for the pattern reported as compiled after it got into the cache.
+    cache.NotifyPatternCompiled(key);
+    cache.UpdatePatternCurrentUsageInfo();
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<size_t>(*sizeCompiledItems), 0);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<size_t>(*sizeCompiledBytes), 0);
+}
+
+Y_UNIT_TEST(EvictedCompiledCodeIsNotCompiledAgain) {
+    constexpr size_t patternSize = 100;
+    constexpr size_t accessTimesBeforeCompile = 2;
+
+    auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+    auto compiledCodeEvictions = counters->GetCounter("PatternCache/CompiledCodeEvictions", /*derivative=*/true);
+
+    // The compiled code budget only fits a single pattern.
+    TComputationPatternLRUCache cache({10 * patternSize, patternSize, accessTimesBeforeCompile}, counters);
+
+    const TProgramKey key{NYql::UnknownLangVersion, {}, "program"};
+    auto entry = MakeMockEntry(patternSize);
+    cache.EmplacePattern(key, entry);
+
+    // Accessing the pattern often enough queues it for compilation ...
+    for (size_t i = 0; i < accessTimesBeforeCompile; ++i) {
+        cache.FindOrSubscribe(key);
+    }
+
+    THashMap<TProgramKey, TPatternCacheEntryPtr> toCompile;
+    cache.GetPatternsToCompile(toCompile);
+    UNIT_ASSERT_VALUES_EQUAL(toCompile.size(), 1);
+
+    entry->Pattern->Compile("", /*stats=*/nullptr);
+    cache.NotifyPatternCompiled(key);
+    UNIT_ASSERT(entry->Pattern->GetCompileStatus() == ECompileStatus::Compiled);
+
+    // ... and its code is dropped as soon as another pattern needs the budget.
+    auto otherEntry = MakeMockEntry(patternSize);
+    otherEntry->Pattern->Compile("", /*stats=*/nullptr);
+    cache.EmplacePattern(TProgramKey{NYql::UnknownLangVersion, {}, "other"}, otherEntry);
+    UNIT_ASSERT(entry->Pattern->GetCompileStatus() == ECompileStatus::NoCompilationStarted);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<size_t>(*compiledCodeEvictions), 1);
+
+    // Once the code has been evicted, the pattern must not be queued for compilation over and over again.
+    for (size_t i = 0; i < 10 * accessTimesBeforeCompile; ++i) {
+        cache.FindOrSubscribe(key);
+    }
+
+    THashMap<TProgramKey, TPatternCacheEntryPtr> toCompileAgain;
+    cache.GetPatternsToCompile(toCompileAgain);
+    UNIT_ASSERT(toCompileAgain.empty());
+}
+
+Y_UNIT_TEST(EvictedEntryIsMarkedAsNotCached) {
+    auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+    auto sizeBytes = counters->GetCounter("PatternCache/SizeBytes", /*derivative=*/false);
+    auto evictions = counters->GetCounter("PatternCache/Evictions", /*derivative=*/true);
+    auto evictedUnused = counters->GetCounter("PatternCache/EvictedUnused", /*derivative=*/true);
+
+    constexpr size_t accessTimesBeforeCompile = 1;
+    constexpr size_t initialMaxBytes = 100'000'000;
+    TComputationPatternLRUCache cache({initialMaxBytes, initialMaxBytes, accessTimesBeforeCompile}, counters);
+
+    auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry())->Clone();
+
+    auto makeEntry = [&]() {
+        auto entry = std::make_shared<TPatternCacheEntry>();
+        TScopedAlloc& alloc = entry->Alloc;
+        TTypeEnvironment& typeEnv = entry->Env;
+
+        TProgramBuilder pb(typeEnv, *functionRegistry);
+
+        TRuntimeNode progReturn;
+        with_lock (alloc) {
+            progReturn = NTest::ConvertValueToLiteralNode(pb, TStringBuf("qwerty"));
+        }
+
+        TExploringNodeVisitor explorer;
+        explorer.Walk(progReturn.GetNode(), typeEnv);
+
+        TComputationPatternOpts opts(alloc.Ref(), typeEnv, GetBuiltinFactory(), functionRegistry.Get(),
+                                     NUdf::EValidateMode::Lazy, NUdf::EValidatePolicy::Exception,
+                                     "OFF", EGraphPerProcess::Multi);
+        {
+            auto guard = entry->Env.BindAllocator();
+            entry->Pattern = MakeComputationPattern(explorer, progReturn, {}, opts);
+        }
+
+        // See the comment in the Smoke test above on why the free pages are released here.
+        alloc.ReleaseFreePages();
+        return entry;
+    };
+
+    const TProgramKey firstKey{NYql::UnknownLangVersion, {}, "first"};
+    auto first = makeEntry();
+    cache.EmplacePattern(firstKey, first);
+    UNIT_ASSERT(first->IsInCache.load());
+
+    // Shrink the cache down to a single entry, so that the next one pushes this one out. The limit is given some
+    // headroom, so that the second entry is guaranteed to fit on its own once the first one is gone.
+    const size_t oneEntryBytes = *sizeBytes;
+    UNIT_ASSERT(oneEntryBytes > 0);
+    cache.UpdateConfiguration({oneEntryBytes + oneEntryBytes / 2, initialMaxBytes, accessTimesBeforeCompile});
+
+    auto second = makeEntry();
+    cache.EmplacePattern(TProgramKey{NYql::UnknownLangVersion, {}, "second"}, second);
+
+    // The evicted entry has never been compiled, so it is exactly the one that may be sitting in the compilation
+    // queue - and IsInCache is what stops it from being compiled after it has left the cache.
+    UNIT_ASSERT(!cache.Find(firstKey));
+    UNIT_ASSERT(!first->IsInCache.load());
+    UNIT_ASSERT(second->IsInCache.load());
+
+    // Nobody ever got the evicted entry out of the cache, so building it was work done for nothing.
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<size_t>(*evictions), 1);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<size_t>(*evictedUnused), 1);
+}
+
+Y_UNIT_TEST(WastedCompilationsAreCounted) {
+    auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+    auto wastedCompilations = counters->GetCounter("PatternCache/WastedCompilations", /*derivative=*/true);
+
+    constexpr size_t maxBytes = 1'000'000;
+    TComputationPatternLRUCache cache({maxBytes, maxBytes}, counters);
+
+    // Compiled by the service after the entry had left the cache: there is nothing to attribute the code to.
+    cache.NotifyPatternCompiled(TProgramKey{NYql::UnknownLangVersion, {}, "gone"});
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<size_t>(*wastedCompilations), 1);
+
+    // Compiled by the service while a new entry has taken the key: the code belongs to the old entry, which is not
+    // the one the cache holds now.
+    const TProgramKey key{NYql::UnknownLangVersion, {}, "replaced"};
+    cache.EmplacePattern(key, MakeMockEntry());
+    cache.NotifyPatternCompiled(key);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<size_t>(*wastedCompilations), 2);
+
+    // And a compilation that does land in the cache is not counted.
+    auto entry = MakeMockEntry();
+    entry->Pattern->Compile("", /*stats=*/nullptr);
+    const TProgramKey liveKey{NYql::UnknownLangVersion, {}, "live"};
+    cache.EmplacePattern(liveKey, entry);
+    cache.NotifyPatternCompiled(liveKey);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<size_t>(*wastedCompilations), 2);
+}
+
+Y_UNIT_TEST(DuplicateEmplaceKeepsTheCachedEntry) {
+    const TProgramKey key{NYql::UnknownLangVersion, {}, "program"};
+    TComputationPatternLRUCache cache({1'000'000, 1'000'000});
+
+    auto cachedEntry = MakeMockEntry();
+    cache.EmplacePattern(key, cachedEntry);
+
+    // Emplacing a duplicate for a known key keeps the entry already in the cache ...
+    auto duplicateEntry = MakeMockEntry();
+    cache.EmplacePattern(key, duplicateEntry);
+
+    UNIT_ASSERT_EQUAL(cache.Find(key), cachedEntry);
+    UNIT_ASSERT(cachedEntry->IsInCache.load());
+
+    // ... and the duplicate is dropped on the floor, so nobody may be handed it as if it were cached.
+    UNIT_ASSERT(!duplicateEntry->IsInCache.load());
+}
+
+Y_UNIT_TEST(CleanCacheMarksEntriesAsNotCached) {
+    const TProgramKey key{NYql::UnknownLangVersion, {}, "program"};
+    auto entry = MakeMockEntry();
+
+    {
+        constexpr size_t maxBytes = 1000;
+        TComputationPatternLRUCache cache({maxBytes, maxBytes});
+        cache.EmplacePattern(key, entry);
+        UNIT_ASSERT(entry->IsInCache.load());
+    }
+
+    // The entry outlives the cache it was stored in, and the cache has to walk its LRU lists before dropping the
+    // holders those lists point at.
+    UNIT_ASSERT(!entry->IsInCache.load());
+}
+
 } // Y_UNIT_TEST_SUITE(ComputationPatternCache)
 
 } // namespace NKikimr::NMiniKQL

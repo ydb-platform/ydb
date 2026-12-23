@@ -21,13 +21,18 @@ struct TSchemeShard::TExport::TTxList: public TSchemeShard::TXxport::TTxList<
     static bool TryParseKind(const TString& str, TExportInfo::EKind& parsed) {
         if (str == "export/s3") {
             parsed = TExportInfo::EKind::S3;
-        } else if (str == "export/fs") {
+        } else if (str == "export/fs" || str == "export/nfs") {
             parsed = TExportInfo::EKind::FS;
         } else { // fallback to yt
             parsed = TExportInfo::EKind::YT;
         }
 
         return true;
+    }
+
+    static bool IsVisible(const TExportInfo& info) {
+        // Forget is already acknowledged; only asynchronous cleanup remains.
+        return info.State != TExportInfo::EState::Dropping;
     }
 
     bool DoExecute(TTransactionContext& txc, const TActorContext& ctx) override {

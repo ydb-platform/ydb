@@ -1,6 +1,9 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/vdisk/ingress/blobstorage_ingress.h>
 #include <ydb/core/util/lz4_data_generator.h>
+#include <ydb/library/testlib/helpers.h>
+
+#include <util/system/type_name.h>
 
 void RunAssimilationTest(bool reverse) {
     TEnvironmentSetup env{{
@@ -30,7 +33,7 @@ void RunAssimilationTest(bool reverse) {
     size_t numBlobs = 1000 + RandomNumber(100'000u);
 
     runtime->WrapInActorContext(edge, [&] {
-        SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvStatus(TInstant::Max()));
+        SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max()));
     });
     auto ev = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvStatusResult>(edge, false);
     UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrProto::OK);
@@ -39,7 +42,7 @@ void RunAssimilationTest(bool reverse) {
         for (size_t i = 0; i < numBlocks; ++i) {
             const ui64 tabletId = 1 + i;
             const ui32 generation = 1;
-            SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvBlock(tabletId, generation, TInstant::Max()));
+            SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvBlock>(tabletId, generation, TInstant::Max()));
             blocks.emplace(tabletId, generation);
         }
 
@@ -47,7 +50,7 @@ void RunAssimilationTest(bool reverse) {
             const ui64 tabletId = 1 + RandomNumber(10u);
             TString data = TStringBuilder() << i;
             TLogoBlobID id(tabletId, 2, 2, 0, data.size(), i);
-            SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvPut(id, data, TInstant::Max()));
+            SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max()));
             blobs.emplace(id);
         }
 
@@ -59,9 +62,9 @@ void RunAssimilationTest(bool reverse) {
             const ui32 collectGen = 1 + i;
             const ui32 collectStep = 1 + i;
             const bool hard = RandomNumber(2u);
-            SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvCollectGarbage(tabletId, recordGen,
+            SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(tabletId, recordGen,
                 recordGenCounter, channel, true, collectGen, collectStep, nullptr, nullptr, TInstant::Max(),
-                false, hard));
+                false, TWriteSource::Unknown, hard));
 
             auto& x = barriers[std::make_pair(tabletId, channel)];
             (hard ? x.first : x.second) = {recordGen, recordGenCounter, collectGen, collectStep};
@@ -102,7 +105,7 @@ void RunAssimilationTest(bool reverse) {
             const TActorId client = runtime->AllocateEdgeActor(vdiskId.NodeId(), __FILE__, __LINE__);
             auto ev = std::make_unique<TEvBlobStorage::TEvVAssimilate>(info->GetVDiskId(i), lastBlock, lastBarrier,
                 lastBlob, true, reverse);
-            runtime->Send(new IEventHandle(vdiskId, client, ev.release()), vdiskId.NodeId());
+            runtime->Send(IEventHandle::Create(vdiskId, client, ev.release()), vdiskId.NodeId());
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVAssimilateResult>(client);
             const auto& record = res->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
@@ -175,7 +178,7 @@ void RunAssimilationTest(bool reverse) {
 
     for (;;) {
         runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvAssimilate(skipBlocksUpTo, skipBarriersUpTo,
+            SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvAssimilate>(skipBlocksUpTo, skipBarriersUpTo,
                 skipBlobsUpTo, true, reverse));
         });
         auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvAssimilateResult>(edge, false);
@@ -259,7 +262,7 @@ void RunVDiskIterationTest(bool reverse) {
                 id = ids[RandomNumber(ids.size())];
             }
             Cerr << "putting " << id << " partId# " << partId << Endl;
-            runtime->Send(new IEventHandle(putQueueId, edge, new TEvBlobStorage::TEvVPut(TLogoBlobID(id, partId),
+            runtime->Send(IEventHandle::Create(putQueueId, edge, new TEvBlobStorage::TEvVPut(TLogoBlobID(id, partId),
                 TRope(data), vdiskId, false, nullptr, TInstant::Max(), NKikimrBlobStorage::TabletLog, false)),
                 edge.NodeId());
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVPutResult>(edge, false);
@@ -268,9 +271,9 @@ void RunVDiskIterationTest(bool reverse) {
         } else {
             Cerr << "compacting" << Endl;
             const TActorId actorId = info->GetDynamicInfo().ServiceIdForOrderNumber.front();
-            auto ev = std::make_unique<IEventHandle>(actorId, edge, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
+            auto ev = IEventHandle::CreateUnique(actorId, edge, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
             ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, actorId);
-            env.Runtime->Send(ev.release(), edge.NodeId());
+            env.Runtime->Send(std::move(ev), edge.NodeId());
             env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(edge, false);
         }
 
@@ -279,7 +282,7 @@ void RunVDiskIterationTest(bool reverse) {
 
         for (;;) {
             Cerr << "starting assimilation from# " << (from ? from->ToString() : "<none>") << Endl;
-            runtime->Send(new IEventHandle(getQueueId, edge, new TEvBlobStorage::TEvVAssimilate(vdiskId, std::nullopt,
+            runtime->Send(IEventHandle::Create(getQueueId, edge, new TEvBlobStorage::TEvVAssimilate(vdiskId, std::nullopt,
                 std::nullopt, from, true, reverse)), edge.NodeId());
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVAssimilateResult>(edge, false);
             if (!res->Get()->Record.BlobsSize()) {
@@ -337,7 +340,281 @@ void RunVDiskIterationTest(bool reverse) {
     }
 }
 
+// DS proxy restarts the assimilation request when the group generation changes; the items it has merged by then are not
+// returned to the caller, so the restarted request must start from the caller's cursors
+void RunAssimilationRestartTest() {
+    TEnvironmentSetup env{{
+        .NodeCount = 9, // spare node for disk reassignment
+        .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+    }};
+    auto& runtime = env.Runtime;
+    runtime->SetLogPriority(NKikimrServices::BS_PROXY_ASSIMILATE, NLog::PRI_DEBUG);
+
+    env.CreateBoxAndPool(1, 1);
+    env.Sim(TDuration::Seconds(30));
+    const auto groups = env.GetGroups();
+    UNIT_ASSERT_VALUES_EQUAL(groups.size(), 1);
+    const ui32 groupId = groups.front();
+    const auto edge = runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
+
+    std::set<TLogoBlobID> blobs;
+    for (ui32 step = 1; step <= 10; ++step) {
+        const TString data = TStringBuilder() << "blob " << step;
+        const TLogoBlobID id(1, 1, step, 0, data.size(), 0);
+        runtime->WrapInActorContext(edge, [&] {
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max()));
+        });
+        auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
+        UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
+        blobs.insert(id);
+    }
+
+    // hold continuation requests of the DS proxy, which are issued with some items merged already
+    bool holding = true;
+    std::vector<std::pair<ui32, std::unique_ptr<IEventHandle>>> held;
+    runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+        if (holding && ev->GetTypeRewrite() == TEvBlobStorage::EvVAssimilate) {
+            const auto& record = ev->Get<TEvBlobStorage::TEvVAssimilate>()->Record;
+            if (record.HasSkipBlocksUpTo() || record.HasSkipBarriersUpTo() || record.HasSkipBlobsUpTo()) {
+                held.emplace_back(nodeId, std::move(ev));
+                return false;
+            }
+        }
+        return true;
+    };
+
+    runtime->WrapInActorContext(edge, [&] {
+        SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvAssimilate>(std::nullopt, std::nullopt, std::nullopt,
+            /*ignoreDecommitState=*/ true, /*reverse=*/ false));
+    });
+    for (ui32 i = 0; i < 100 && held.empty(); ++i) {
+        env.Sim(TDuration::MilliSeconds(10));
+    }
+    UNIT_ASSERT(!held.empty());
+
+    // change the group generation; VDisks answer RACE to the continuations then
+    const auto baseConfig = env.FetchBaseConfig();
+    const NKikimrBlobStorage::TBaseConfig::TVSlot *target = nullptr;
+    for (const auto& vslot : baseConfig.GetVSlot()) {
+        if (vslot.GetGroupId() == groupId) {
+            target = &vslot;
+            break;
+        }
+    }
+    UNIT_ASSERT(target);
+    NKikimrBlobStorage::TConfigRequest request;
+    auto *reassign = request.AddCommand()->MutableReassignGroupDisk();
+    reassign->SetGroupId(groupId);
+    reassign->SetGroupGeneration(target->GetGroupGeneration());
+    reassign->SetFailRealmIdx(target->GetFailRealmIdx());
+    reassign->SetFailDomainIdx(target->GetFailDomainIdx());
+    reassign->SetVDiskIdx(target->GetVDiskIdx());
+    const auto response = env.Invoke(request);
+    UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+    env.Sim(TDuration::Seconds(10));
+
+    holding = false;
+    for (auto& [nodeId, ev] : std::exchange(held, {})) {
+        const TActorId forwardOnNondelivery = ev->GetForwardOnNondeliveryRecipient();
+        const TActorId *forward = forwardOnNondelivery ? &forwardOnNondelivery : nullptr;
+        runtime->Send(ev->HasEvent()
+            ? IEventHandle::Create(ev->Recipient, ev->Sender, ev->ReleaseBase().Release(), ev->Flags, ev->Cookie, forward)
+            : IEventHandle::Create(ev->Type, ev->Flags, ev->Recipient, ev->Sender, ev->ReleaseChainBuffer(), ev->Cookie,
+                forward), nodeId);
+    }
+
+    std::set<TLogoBlobID> assimilated;
+    std::optional<TLogoBlobID> skipBlobsUpTo;
+    for (;;) {
+        auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvAssimilateResult>(edge, false);
+        UNIT_ASSERT_VALUES_EQUAL_C(res->Get()->Status, NKikimrProto::OK, res->Get()->ErrorReason);
+        if (res->Get()->Blobs.empty()) {
+            break;
+        }
+        for (const auto& blob : res->Get()->Blobs) {
+            assimilated.insert(blob.Id);
+            skipBlobsUpTo = blob.Id;
+        }
+        runtime->WrapInActorContext(edge, [&] {
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvAssimilate>(Max<ui64>(),
+                std::make_tuple(Max<ui64>(), Max<ui8>()), skipBlobsUpTo, true, false));
+        });
+    }
+    UNIT_ASSERT_EQUAL(assimilated, blobs);
+}
+
+// the VDisk goes away (its skeleton is stopped, as the skeleton front does on PDisk error) while the assimilation
+// request waits there for the log; the client can't learn of it from the connection, as the request goes without QoS,
+// so the VDisk must answer it, and the rest of the group, being a quorum, completes the request
+void RunVDiskGoesAwayTest() {
+    TEnvironmentSetup env{{
+        .NodeCount = 8,
+        .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+    }};
+    auto& runtime = env.Runtime;
+    env.CreateBoxAndPool(1, 1);
+    env.Sim(TDuration::Seconds(30));
+    const auto groups = env.GetGroups();
+    UNIT_ASSERT_VALUES_EQUAL(groups.size(), 1);
+    const ui32 groupId = groups.front();
+
+    const TActorId edge = runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
+    const TString data = "assimilated blob";
+    std::set<TLogoBlobID> written;
+    for (ui32 step = 1; step <= 10; ++step) {
+        const TLogoBlobID id(100500, 1, step, 0, data.size(), 0);
+        runtime->WrapInActorContext(edge, [&] {
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max()));
+        });
+        auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
+        UNIT_ASSERT_VALUES_EQUAL_C(res->Get()->Status, NKikimrProto::OK, res->Get()->ToString());
+        written.insert(id);
+    }
+
+    // the skeleton of the VDisk on node 2 doesn't get its log written, so it has a write in flight
+    const ui32 nodeId = 2;
+    TActorId skeletonId;
+    bool assimilationPending = false;
+    std::unique_ptr<IEventHandle> result;
+    runtime->FilterFunction = [&](ui32 recipientNodeId, std::unique_ptr<IEventHandle>& ev) {
+        if (ev->GetRecipientRewrite() == edge) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvAssimilateResult) {
+                result = std::move(ev);
+            }
+            return false; // the result of the put below doesn't matter
+        } else if (recipientNodeId != nodeId) {
+            return true;
+        } else if (IActor *actor = runtime->GetActor(ev->GetRecipientRewrite()); !actor ||
+                !TypeName(*actor).EndsWith("::TSkeleton")) {
+            return true;
+        } else if (ev->GetTypeRewrite() == NPDisk::TEvLogResult::EventType) {
+            skeletonId = ev->GetRecipientRewrite();
+            return false;
+        } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvVAssimilate) {
+            assimilationPending = true;
+        }
+        return true;
+    };
+    runtime->WrapInActorContext(edge, [&] {
+        const TLogoBlobID id(100500, 1, 100, 0, data.size(), 0);
+        SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max()));
+    });
+    for (ui32 i = 0; i < 100 && !skeletonId; ++i) {
+        env.Sim(TDuration::MilliSeconds(100));
+    }
+    UNIT_ASSERT(skeletonId);
+
+    runtime->WrapInActorContext(edge, [&] {
+        SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvAssimilate>(std::nullopt, std::nullopt, std::nullopt, true,
+            false));
+    });
+    for (ui32 i = 0; i < 100 && !assimilationPending; ++i) {
+        env.Sim(TDuration::MilliSeconds(100));
+    }
+    UNIT_ASSERT(assimilationPending);
+    env.Sim(TDuration::Seconds(1));
+    UNIT_ASSERT(!result);
+
+    runtime->Send(IEventHandle::Create(skeletonId, {}, new TEvents::TEvPoisonPill), nodeId);
+    for (ui32 i = 0; i < 60 && !result; ++i) {
+        env.Sim(TDuration::Seconds(10));
+    }
+    runtime->FilterFunction = {};
+
+    UNIT_ASSERT_C(result, "the request has got no reply from the VDisk gone away");
+    auto *msg = result->Get<TEvBlobStorage::TEvAssimilateResult>();
+    UNIT_ASSERT_VALUES_EQUAL_C(msg->Status, NKikimrProto::OK, msg->ErrorReason);
+    std::set<TLogoBlobID> assimilated;
+    for (const auto& blob : msg->Blobs) {
+        assimilated.insert(blob.Id);
+    }
+    for (const auto& id : written) {
+        UNIT_ASSERT_C(assimilated.contains(id), id);
+    }
+}
+
 Y_UNIT_TEST_SUITE(VDiskAssimilation) {
+    Y_UNIT_TEST_TWIN(SilentAssimilationIsBounded, sameQueueTraffic) {
+        TEnvironmentSetup env{{.NodeCount = 1, .Erasure = TBlobStorageGroupType::ErasureNone}};
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(30));
+        const ui32 groupId = env.GetGroups().front();
+        const auto reader = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
+        const auto scanner = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
+        const TString data = "inventory survives a timed out attempt";
+        const TLogoBlobID id(100500, 1, 1, 0, data.size(), 0);
+        env.Runtime->WrapInActorContext(reader, [&] {
+            SendToBSProxy(reader, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max()));
+        });
+        UNIT_ASSERT_VALUES_EQUAL(env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(reader, false)->Get()->Status,
+            NKikimrProto::OK);
+
+        bool hold = true;
+        std::vector<std::unique_ptr<IEventHandle>> held;
+        std::unique_ptr<IEventHandle> result;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetRecipientRewrite() == scanner) {
+                UNIT_ASSERT(!result);
+                result = std::move(ev);
+                return false;
+            }
+            if (hold && ev->GetTypeRewrite() == TEvBlobStorage::EvVAssimilateResult) {
+                if (auto *actor = env.Runtime->GetActor(ev->GetRecipientRewrite()); actor &&
+                        TypeName(*actor).Contains("TVDiskBackpressureClientActor")) {
+                    held.push_back(std::move(ev));
+                    return false;
+                }
+            }
+            return true;
+        };
+        auto scan = [&] {
+            env.Runtime->WrapInActorContext(scanner, [&] {
+                SendToBSProxy(scanner, groupId, NActors::NewEvent<TEvBlobStorage::TEvAssimilate>(
+                    std::nullopt, std::nullopt, std::nullopt, true, false));
+            });
+        };
+        scan();
+        env.Sim(TDuration::Seconds(1));
+        UNIT_ASSERT(!held.empty());
+        UNIT_ASSERT(!result);
+        // Reads keep the VDisk visibly alive. Async ones share the queue with the assimilation and keep its watchdog
+        // barrier moving, so the request must be bounded by its own age as well.
+        for (ui32 i = 0; i < 18 && !result; ++i) {
+            env.Runtime->WrapInActorContext(reader, [&] {
+                SendToBSProxy(reader, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
+                    sameQueueTraffic ? NKikimrBlobStorage::AsyncRead : NKikimrBlobStorage::FastRead));
+            });
+            auto get = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(reader, false);
+            UNIT_ASSERT_VALUES_EQUAL(get->Get()->Responses[0].Status, NKikimrProto::OK);
+            env.Sim(TDuration::Seconds(10));
+        }
+        UNIT_ASSERT_C(result, "assimilation kept waiting for a live silent dependency");
+        UNIT_ASSERT_VALUES_EQUAL(result->Get<TEvBlobStorage::TEvAssimilateResult>()->Status, NKikimrProto::ERROR);
+        hold = false;
+        for (auto& ev : held) {
+            env.Runtime->Send(ev.release(), 1);
+        }
+        env.Sim(TDuration::Seconds(5)); // the late completion must be ignored, and the queue may be reconnecting
+        result.reset();
+        scan();
+        for (ui32 i = 0; i < 100 && !result; ++i) {
+            env.Sim(TDuration::MilliSeconds(10));
+        }
+        UNIT_ASSERT(result);
+        const auto *msg = result->Get<TEvBlobStorage::TEvAssimilateResult>();
+        UNIT_ASSERT_VALUES_EQUAL(msg->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(msg->Blobs.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(msg->Blobs.front().Id, id);
+        env.Runtime->FilterFunction = {};
+    }
+
+    Y_UNIT_TEST(VDiskGoesAway) {
+        RunVDiskGoesAwayTest();
+    }
+    Y_UNIT_TEST(RestartKeepsCallerCursors) {
+        RunAssimilationRestartTest();
+    }
+
     Y_UNIT_TEST(Test) {
         RunAssimilationTest(false);
     }

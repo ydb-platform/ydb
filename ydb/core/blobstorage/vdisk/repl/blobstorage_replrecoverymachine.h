@@ -68,6 +68,7 @@ namespace NKikimr {
                 const TLogoBlobID Id;
                 TStackVec<TRope, 8> Parts;
                 ui32 PartsMask = 0;
+                ui32 SourcePartsMask = 0; // DSProxy reports source parts without returning their data
                 ui32 DisksRepliedOK = 0;
                 ui32 DisksRepliedNODATA = 0;
                 ui32 DisksRepliedNOT_YET = 0;
@@ -80,15 +81,26 @@ namespace NKikimr {
 
                 void AddData(ui32 diskIdx, const TLogoBlobID& id, NKikimrProto::EReplyStatus status, TRope&& data) {
                     Y_ABORT_UNLESS(id.FullID() == Id);
+                    RecordReply(diskIdx, id.PartId(), status);
+                    if (status == NKikimrProto::OK) {
+                        AddPart(id, std::move(data));
+                    }
+                }
+
+                void AddPart(const TLogoBlobID& id, TRope&& data) {
+                    const ui8 partIdx = id.PartId() - 1;
+                    Y_ABORT_UNLESS(id.FullID() == Id && partIdx < Parts.size());
+                    PartsMask |= 1 << partIdx;
+                    Parts[partIdx] = std::move(data);
+                }
+
+                void RecordReply(ui32 diskIdx, ui32 partId, NKikimrProto::EReplyStatus status) {
                     switch (status) {
-                        case NKikimrProto::OK: {
-                            const ui8 partIdx = id.PartId() - 1;
-                            Y_ABORT_UNLESS(partIdx < Parts.size());
-                            PartsMask |= 1 << partIdx;
-                            Parts[partIdx] = std::move(data);
+                        case NKikimrProto::OK:
+                            Y_ABORT_UNLESS(partId && partId <= Parts.size());
+                            SourcePartsMask |= 1u << (partId - 1);
                             DisksRepliedOK |= 1 << diskIdx;
                             break;
-                        }
 
                         case NKikimrProto::NODATA:
                             DisksRepliedNODATA |= 1 << diskIdx;
@@ -127,25 +139,10 @@ namespace NKikimr {
             void Recover(TPartSet& item, TRecoveredBlobsQueue& rbq, TBlobProcessor&& processor) {
                 const TLogoBlobID& id = item.Id;
                 Y_VERIFY_S(!id.PartId(), ReplCtx->VCtx->VDiskLogPrefix);
-                Y_VERIFY_S(!LastRecoveredId || *LastRecoveredId < id, ReplCtx->VCtx->VDiskLogPrefix);
-                LastRecoveredId = id;
-
+                Y_VERIFY_S(!LostVec.empty() && LostVec.front().Id == id, ReplCtx->VCtx->VDiskLogPrefix);
                 RecoverMetadata(id, rbq);
 
-                while (!LostVec.empty() && LostVec.front().Id < id) {
-                    SkipItem(LostVec.front(), processor);
-                    LostVec.pop_front();
-                }
-
-                if (LostVec.empty() || LostVec.front().Id != id) {
-                    STLOG(PRI_ERROR, BS_REPL, BSVR27, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "blob not in LostVec"),
-                        (BlobId, id));
-                    return;
-                }
-
                 const TLost& lost = LostVec.front();
-                Y_VERIFY_S(lost.Id == id, ReplCtx->VCtx->VDiskLogPrefix);
-
                 const NMatrix::TVectorType parts = lost.PartsToRecover;
 
                 const TBlobStorageGroupType groupType = ReplCtx->VCtx->Top->GType;
@@ -170,10 +167,13 @@ namespace NKikimr {
                     if (lost.PossiblePhantom) {
                         processor.AddPhantomBlobRecord(item, lost.Ingress, lost.PartsToRecover);
                     } else {
-                        STLOG(PRI_INFO, BS_REPL, BSVR28, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "not enough data parts to recover"),
-                            (BlobId, id), (NumPresentParts, presentParts), (MinParts, groupType.DataParts()),
-                            (PartSet, item.ToString()), (Ingress, lost.Ingress.ToString(ReplCtx->VCtx->Top.get(),
-                            ReplCtx->VCtx->ShortSelfVDisk, id)));
+                        YDB_LOG_INFO_COMP(BS_REPL, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "not enough data parts to recover"),
+                            {"marker", "BSVR28"},
+                            {"blobId", id},
+                            {"numPresentParts", presentParts},
+                            {"minParts", groupType.DataParts()},
+                            {"partSet", item},
+                            {"ingress", lost.Ingress.ToString(ReplCtx->VCtx->Top.get(),                             ReplCtx->VCtx->ShortSelfVDisk, id)});
                         BlobDone(item, false /*success*/, true /*unrecovered*/, &TEvReplFinished::TInfo::ItemsNotRecovered,
                             lost.Ingress, false /*looksLikePhantom*/, processor);
                     }
@@ -194,7 +194,7 @@ namespace NKikimr {
                         }
 
                         ui32 numSmallParts = 0, numMissingParts = 0, numHuge = 0;
-                        std::array<TRope, 8> partData; // part data for small blobs
+                        std::array<TRope, TErasureType::MaxTotalParts> partData; // part data for small blobs
                         NMatrix::TVectorType small(0, parts.GetSize());
 
                         for (ui8 i = parts.FirstPosition(); i != parts.GetSize(); i = parts.NextPosition(i)) {
@@ -221,8 +221,9 @@ namespace NKikimr {
 
                         if (numSmallParts) {
                             // fill in disk blob buffer
-                            AddBlobToQueue(id, TDiskBlob::CreateFromDistinctParts(&partData[0], &partData[numSmallParts],
-                                small, id.BlobSize(), Arena, ReplCtx->VDiskCfg->BlobHeaderMode, std::nullopt), small,
+                            AddBlobToQueue(id, TDiskBlob::CreateFromDistinctParts(partData.data(),
+                                partData.data() + numSmallParts, small, id.BlobSize(), Arena,
+                                ReplCtx->VDiskCfg->BlobHeaderMode, std::nullopt), small,
                                 false, rbq);
                         }
 
@@ -244,8 +245,10 @@ namespace NKikimr {
                         }
                     } catch (const std::exception& ex) {
                         ++ReplCtx->MonGroup.ReplRecoveryGroupTypeErrors();
-                        STLOG(PRI_ERROR, BS_REPL, BSVR29, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "recovery exception"),
-                            (BlobId, id), (Error, TString(ex.what())));
+                        YDB_LOG_ERROR_COMP(BS_REPL, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "recovery exception"),
+                            {"marker", "BSVR29"},
+                            {"blobId", id},
+                            {"error", TString(ex.what())});
                         BlobDone(item, false /*success*/, true /*unrecovered*/, &TEvReplFinished::TInfo::ItemsException,
                             lost.Ingress, false /*looksLikePhantom*/, processor);
                     }
@@ -257,8 +260,12 @@ namespace NKikimr {
             template<typename TBlobProcessor>
             void ProcessPhantomBlob(const TPartSet& item, NMatrix::TVectorType parts, bool isPhantom, bool looksLikePhantom,
                     TIngress ingress, TBlobProcessor&& processor) {
-                STLOG(PRI_INFO, BS_REPL, BSVR00, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "phantom check completed"),
-                    (BlobId, item.Id), (Parts, parts), (IsPhantom, isPhantom), (LooksLikePhantom, looksLikePhantom));
+                YDB_LOG_INFO_COMP(BS_REPL, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "phantom check completed"),
+                    {"marker", "BSVR00"},
+                    {"blobId", item.Id},
+                    {"parts", parts},
+                    {"isPhantom", isPhantom},
+                    {"looksLikePhantom", looksLikePhantom});
 
                 const bool success = isPhantom; // confirmed phantom blob
                 const bool unrecovered = !looksLikePhantom; // if blob doesn't look like phantom, then it is ordinary unrecovered blob
@@ -278,8 +285,10 @@ namespace NKikimr {
             template<typename TBlobProcessor>
             void BlobDone(const TPartSet& item, bool success, bool unrecovered, ui64 TEvReplFinished::TInfo::*counter,
                     TIngress ingress, bool looksLikePhantom, TBlobProcessor&& processor) {
-                STLOG(PRI_DEBUG, BS_REPL, BSVR35, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "BlobDone"), (BlobId, item.Id),
-                    (Success, success));
+                YDB_LOG_DEBUG_COMP(BS_REPL, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "BlobDone"),
+                    {"marker", "BSVR35"},
+                    {"blobId", item.Id},
+                    {"success", success});
 
                 const ui32 size = item.Id.BlobSize();
                 if (success) {
@@ -327,17 +336,12 @@ namespace NKikimr {
                 return LostVec.empty() && MetadataParts.empty();
             }
 
-            void ClearPossiblePhantom() {
-                for (TLost& item : LostVec) {
-                    item.PossiblePhantom = false;
-                }
+            size_t NumTasks() const {
+                return LostVec.size();
             }
 
-            template<typename TCallback>
-            void ForEach(TCallback&& callback) {
-                for (const TLost& item : LostVec) {
-                    callback(item.Id, item.PartsToRecover, item.Ingress);
-                }
+            const auto& GetTask(size_t index) const {
+                return LostVec.at(index);
             }
 
         private:
@@ -345,7 +349,7 @@ namespace NKikimr {
             struct TLost {
                 const TLogoBlobID Id;
                 const NMatrix::TVectorType PartsToRecover;
-                bool PossiblePhantom;
+                const bool PossiblePhantom;
                 const TIngress Ingress;
 
                 TLost(const TLogoBlobID &id, const NMatrix::TVectorType &partsToRecover, const bool possiblePhantom,
@@ -365,7 +369,6 @@ namespace NKikimr {
             TLostVec LostVec;
             TDeque<TLogoBlobID> MetadataParts;
             TRopeArena Arena;
-            std::optional<TLogoBlobID> LastRecoveredId;
 
             void AddBlobToQueue(const TLogoBlobID& id, TRope blob, NMatrix::TVectorType parts, bool isHugeBlob,
                     TRecoveredBlobsQueue& rbq) {
@@ -386,8 +389,9 @@ namespace NKikimr {
                     const TLogoBlobID id = MetadataParts.front();
                     const bool isHugeBlob = ReplCtx->HugeBlobCtx->IsHugeBlob(ReplCtx->VCtx->Top->GType, id.FullID(), ReplCtx->MinHugeBlobInBytes);
                     MetadataParts.pop_front();
-                    STLOG(PRI_DEBUG, BS_REPL, BSVR30, VDISKP(ReplCtx->VCtx->VDiskLogPrefix,
-                        "TRecoveryMachine::RecoverMetadata"), (BlobId, id));
+                    YDB_LOG_DEBUG_COMP(BS_REPL, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "TRecoveryMachine::RecoverMetadata"),
+                        {"marker", "BSVR30"},
+                        {"blobId", id});
                     const TBlobStorageGroupType gtype = ReplCtx->VCtx->Top->GType;
                     if (isHugeBlob) {
                         // huge metadata blob contains ID with designated part id and no data at all (and no parts vector)
@@ -406,8 +410,9 @@ namespace NKikimr {
 
             template<typename TBlobProcessor>
             void SkipItem(const TLost& item, TBlobProcessor&& processor) {
-                STLOG(PRI_INFO, BS_REPL, BSVR31, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "TRecoveryMachine::SkipItem"),
-                    (BlobId, item.Id));
+                YDB_LOG_INFO_COMP(BS_REPL, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "TRecoveryMachine::SkipItem"),
+                    {"marker", "BSVR31"},
+                    {"blobId", item.Id});
                 ++ReplInfo->ItemsNotRecovered;
                 if (item.PossiblePhantom) {
                     ++ReplCtx->MonGroup.ReplPhantomLikeUnrecovered();

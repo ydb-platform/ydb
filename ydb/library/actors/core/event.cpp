@@ -27,14 +27,14 @@ namespace NActors {
         if (Buffer) {
             TIntrusivePtr<TEventSerializedData> result;
             DoSwap(result, Buffer);
-            Event.Reset();
+            Event.reset();
             return result;
         }
         if (Event) {
             TAllocChunkSerializer serializer;
             Event->SerializeToArcadiaStream(&serializer);
             auto chainBuf = serializer.Release(Event->CreateSerializationInfo(false));
-            Event.Reset();
+            Event.reset();
             return chainBuf;
         }
         return new TEventSerializedData;
@@ -51,6 +51,15 @@ namespace NActors {
             return Buffer;
         }
         return new TEventSerializedData;
+    }
+
+    void IEventHandle::Preserialize(bool allowExternalDataChannel) {
+        if (Event && !Buffer) {
+            TAllocChunkSerializer serializer;
+            Event->SerializeToArcadiaStream(&serializer);
+            Buffer = serializer.Release(Event->CreateSerializationInfo(allowExternalDataChannel));
+            Event.reset();
+        }
     }
 
 #ifndef NDEBUG

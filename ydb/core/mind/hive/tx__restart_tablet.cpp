@@ -1,6 +1,8 @@
 #include "hive_impl.h"
 #include "hive_log.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::HIVE
+
 namespace NKikimr {
 namespace NHive {
 
@@ -9,11 +11,15 @@ protected:
     TFullTabletId TabletId;
     TNodeId PreferredNodeId;
     TSideEffects SideEffects;
+    bool ForceStop = false;
+    ui64 BootAttemptId = 0;
 public:
-    TTxRestartTablet(TFullTabletId tabletId, THive *hive)
+    TTxRestartTablet(TFullTabletId tabletId, THive *hive, bool forceStop = false, ui64 bootAttemptId = 0)
         : TBase(hive)
         , TabletId(tabletId)
         , PreferredNodeId(0)
+        , ForceStop(forceStop)
+        , BootAttemptId(bootAttemptId)
     {}
 
     TTxRestartTablet(TFullTabletId tabletId, TNodeId preferredNodeId, THive *hive)
@@ -26,14 +32,23 @@ public:
 
     bool Execute(TTransactionContext &txc, const TActorContext&) override {
         SideEffects.Reset(Self->SelfId());
-        TTabletInfo* tablet = Self->FindTablet(TabletId);
+        TTabletInfo* tablet = BootAttemptId ? Self->FindStartingBootAttempt(BootAttemptId) : Self->FindTablet(TabletId);
         if (tablet != nullptr) {
             if (PreferredNodeId == 0) {
-                BLOG_D("THive::TTxRestartTablet(" << tablet->ToString() << ")::Execute");
+                YDB_LOG_DEBUG("THive::TTxRestartTablet::Execute restarting tablet",
+                    {"logPrefix", GetLogPrefix()},
+                    {"tabletInfo", tablet->ToString()});
             } else {
-                BLOG_D("THive::TTxRestartTablet(" << tablet->ToString() << " to node " << PreferredNodeId << ")::Execute");
+                YDB_LOG_DEBUG("THive::TTxRestartTablet::Execute restarting tablet on preferred node",
+                    {"logPrefix", GetLogPrefix()},
+                    {"tabletInfo", tablet->ToString()},
+                    {"preferredNodeId", PreferredNodeId});
             }
             if (!tablet->IsStopped()) {
+                if (tablet->IsStarting() && tablet->BootTime != TInstant()) {
+                    Self->UpdateCounterTabletsStarting(-1);
+                    tablet->BootTime = {};
+                }
                 NIceDb::TNiceDb db(txc.DB);
                 if (tablet->Node != nullptr) {
                     if (tablet->IsLeader()) {
@@ -42,7 +57,8 @@ public:
                         db.Table<Schema::TabletFollowerTablet>().Key(tablet->GetFullTabletId()).Update<Schema::TabletFollowerTablet::FollowerNode>(0);
                     }
                 }
-                tablet->InitiateStop(SideEffects, PreferredNodeId != 0);
+                // a restart with a preferred node is a move, see RecordTabletMove for who initiated it
+                tablet->InitiateStop(SideEffects, PreferredNodeId != 0 ? EHiveEventReason::Move : EHiveEventReason::RestartRequest, !ForceStop);
             }
             if (tablet->IsLeader() && tablet->AsLeader().ChannelProfileNewGroup.any()) {
                 tablet->AsLeader().InitiateAssignTabletGroups();
@@ -57,8 +73,11 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        BLOG_D("THive::TTxRestartTablet(" << TabletId << ")::Complete SideEffects: " << SideEffects);
-        SideEffects.Complete(ctx);
+        YDB_LOG_DEBUG("THive::TTxRestartTablet::Complete",
+            {"logPrefix", GetLogPrefix()},
+            {"tabletId", TabletId},
+            {"sideEffects", SideEffects});
+        SideEffects.Complete(ctx, Self->Requests);
     }
 };
 
@@ -68,6 +87,14 @@ ITransaction* THive::CreateRestartTablet(TFullTabletId tabletId) {
 
 ITransaction* THive::CreateRestartTablet(TFullTabletId tabletId, TNodeId preferredNodeId) {
     return new TTxRestartTablet(tabletId, preferredNodeId, this);
+}
+
+ITransaction* THive::CreateForceRestartTablet(TFullTabletId tabletId) {
+    return new TTxRestartTablet(tabletId, this, true);
+}
+
+ITransaction* THive::CreateRestartTabletAfterBootUndelivered(TFullTabletId tabletId, ui64 bootAttemptId) {
+    return new TTxRestartTablet(tabletId, this, false, bootAttemptId);
 }
 
 } // NHive

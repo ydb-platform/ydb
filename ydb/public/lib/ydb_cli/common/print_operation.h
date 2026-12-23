@@ -7,12 +7,14 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/query/query.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_backup.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_tablet.h>
 
 namespace NYdb {
 namespace NConsoleClient {
 
 /// Common
 void PrintOperation(const TOperation& operation, EDataFormat format);
+void PrintOperation(const NTablet::TReassignTabletsOperation& operation, EDataFormat format);
 
 /// YT
 void PrintOperation(const NExport::TExportToYtResponse& operation, EDataFormat format);
@@ -46,12 +48,22 @@ void PrintOperationsList(const NOperation::TOperationsList<NYdb::NQuery::TScript
 void PrintOperation(const NYdb::NBackup::TIncrementalBackupResponse& operation, EDataFormat format);
 void PrintOperationsList(const NOperation::TOperationsList<NYdb::NBackup::TIncrementalBackupResponse>& operations, EDataFormat format);
 
+// Full backup
+void PrintOperation(const NYdb::NBackup::TFullBackupResponse& operation, EDataFormat format);
+void PrintOperationsList(const NOperation::TOperationsList<NYdb::NBackup::TFullBackupResponse>& operations, EDataFormat format);
+
 // Incremental restore
 void PrintOperation(const NYdb::NBackup::TBackupCollectionRestoreResponse& operation, EDataFormat format);
 void PrintOperationsList(const NOperation::TOperationsList<NYdb::NBackup::TBackupCollectionRestoreResponse>& operations, EDataFormat format);
 
 void PrintOperation(const NYdb::NTable::TCompactionOperation& operation, EDataFormat format);
 void PrintOperationsList(const NOperation::TOperationsList<NYdb::NTable::TCompactionOperation>& operations, EDataFormat format);
+
+void PrintOperation(const NYdb::NTable::TAnalyzeOperation& operation, EDataFormat format);
+void PrintOperationsList(const NOperation::TOperationsList<NYdb::NTable::TAnalyzeOperation>& operations, EDataFormat format);
+
+void PrintOperation(const NYdb::NTable::TSetNotNullOperation& operation, EDataFormat format);
+void PrintOperationsList(const NOperation::TOperationsList<NYdb::NTable::TSetNotNullOperation>& operations, EDataFormat format);
 
 }
 }

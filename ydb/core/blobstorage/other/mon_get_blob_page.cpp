@@ -31,7 +31,7 @@ namespace {
                     << "\r\n"
                     << msg << "\r\n";
 
-                Send(ev->Sender, new NMon::TEvHttpInfoRes(out.Str(), ev->Get()->SubRequestId, NMon::TEvHttpInfoRes::Custom), 0,
+                Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(out.Str(), ev->Get()->SubRequestId, NMon::TEvHttpInfoRes::Custom), 0,
                     ev->Cookie);
             };
 
@@ -78,9 +78,20 @@ namespace {
                 }
             }
 
+            bool mustRestoreFirst = false;
+            if (params.Has("mustRestoreFirst")) {
+                int value;
+                if (!TryFromString(params.Get("mustRestoreFirst"), value) || !(value >= 0 && value <= 1)) {
+                    return generateError("Failed to parse mustRestoreFirst parameter -- must be an integer in range [0, 1]");
+                } else {
+                    mustRestoreFirst = value != 0;
+                }
+            }
+
             const ui64 cookie = ++LastCookie;
-            auto query = std::make_unique<TEvBlobStorage::TEvGet>(logoBlobId, 0, 0, TInstant::Max(),
-                NKikimrBlobStorage::AsyncRead);
+            auto query = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(logoBlobId, 0, 0,
+                TActivationContext::Now() + TDuration::Seconds(10),
+                NKikimrBlobStorage::AsyncRead, mustRestoreFirst);
             query->CollectDebugInfo = collectDebugInfo;
             query->ReportDetailedPartMap = true;
             SendToBSProxy(SelfId(), groupId, query.release(), cookie);
@@ -278,7 +289,7 @@ namespace {
                 }
             }
 
-            Send(sender, new NMon::TEvHttpInfoRes(out.Str(), subRequestId, NMon::TEvHttpInfoRes::Custom), 0, senderCookie);
+            Send(sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(out.Str(), subRequestId, NMon::TEvHttpInfoRes::Custom), 0, senderCookie);
             RequestsInFlight.erase(it);
         }
 

@@ -1,0 +1,8 @@
+$input = YQL::ExpandMap(YQL::ToFlow(YQL::Self(AsAtom('0'))), ($row) -> ($row.value));
+$result = YQL::WideTop($input, 2UL, AsTuple(AsTuple(AsAtom('0'), TRUE)));
+
+SELECT
+    *
+FROM
+    AS_TABLE(YQL::ForwardList(YQL::NarrowMap($result, ($item) -> (AsStruct($item AS value)))))
+;

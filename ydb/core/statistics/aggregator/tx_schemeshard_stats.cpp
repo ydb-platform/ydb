@@ -1,10 +1,13 @@
 #include "aggregator_impl.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::STATISTICS
+
 namespace NKikimr::NStat {
 
 struct TStatisticsAggregator::TTxSchemeShardStats : public TTxBase {
     NKikimrStat::TEvSchemeShardStats Record;
     std::shared_ptr<TString> UpdatedStats;
+    TBaseStatisticsTotals UpdatedTotals;
 
     TTxSchemeShardStats(TSelf* self, NKikimrStat::TEvSchemeShardStats&& record)
         : TTxBase(self)
@@ -20,40 +23,31 @@ struct TStatisticsAggregator::TTxSchemeShardStats : public TTxBase {
         NKikimrStat::TSchemeShardStats statRecord;
         Y_PROTOBUF_SUPPRESS_NODISCARD statRecord.ParseFromString(stats);
 
-        SA_LOG_D("[" << Self->TabletID() << "] TTxSchemeShardStats::Execute: "
-            << "schemeshard id: " << schemeShardId
-            << ", stats byte size: " << stats.size()
-            << ", entries count: " << statRecord.GetEntries().size()
-            << ", are all stats full: " << statRecord.GetAreAllStatsFull());
+        YDB_LOG_DEBUG("TTxSchemeShardStats::Execute",
+            {"tabletId", Self->TabletID()},
+            {"schemeShardId", schemeShardId},
+            {"statsByteSize", stats.size()},
+            {"entriesCount", statRecord.GetEntries().size()},
+            {"areAllStatsFull", statRecord.GetAreAllStatsFull()});
 
         NIceDb::TNiceDb db(txc.DB);
 
         TSerializedBaseStats& existingStats = Self->BaseStatistics[schemeShardId];
 
-        // if statistics is sent from schemeshard for the first time or
-        // AreAllStatsFull field is not set (schemeshard is working on previous code version) or
-        // statistics is full for all tables
-        // then persist incoming statistics without changes
-        if (!existingStats.Latest ||
-            !statRecord.HasAreAllStatsFull() || statRecord.GetAreAllStatsFull())
-        {
+        // Persist incoming statistics without changes when:
+        //  - AreAllStatsFull is unset (old schemeshard) or true, or
+        //  - this is the first report AND it is already full.
+        // Never bootstrap BaseStatistics from an incomplete (zeroed) snapshot:
+        // FinishTraversal would baseline LastAnalyze at 0 and the next full
+        // report would look like a huge change ratio. Path discovery below
+        // still runs so never-analyzed tables can be scheduled.
+        const bool areAllStatsFull =
+            !statRecord.HasAreAllStatsFull() || statRecord.GetAreAllStatsFull();
+        if (areAllStatsFull) {
             UpdatedStats = std::make_shared<TString>(stats);
-        } else {
-            NKikimrStat::TSchemeShardStats oldStatRecord;
-            Y_PROTOBUF_SUPPRESS_NODISCARD oldStatRecord.ParseFromString(*existingStats.Latest);
-
-            struct TOldStats {
-                ui64 RowCount = 0;
-                ui64 BytesSize = 0;
-            };
-            THashMap<TPathId, TOldStats> oldStatsMap;
-
-            for (const auto& entry : oldStatRecord.GetEntries()) {
-                auto& oldEntry = oldStatsMap[TPathId::FromProto(entry.GetPathId())];
-                oldEntry.RowCount = entry.GetRowCount();
-                oldEntry.BytesSize = entry.GetBytesSize();
-            }
-
+            UpdatedTotals = CalculateBaseStatisticsTotals(statRecord);
+        } else if (existingStats.Latest) {
+            const auto& oldTables = existingStats.GetTables();
             NKikimrStat::TSchemeShardStats newStatRecord;
             for (const auto& entry : statRecord.GetEntries()) {
                 auto* newEntry = newStatRecord.AddEntries();
@@ -63,26 +57,33 @@ struct TStatisticsAggregator::TTxSchemeShardStats : public TTxBase {
 
                 if (entry.GetAreStatsFull()) {
                     newEntry->SetRowCount(entry.GetRowCount());
-                    newEntry->SetBytesSize(entry.GetBytesSize());
+                    newEntry->SetRowUpdates(entry.GetRowUpdates());
+                    newEntry->SetRowDeletes(entry.GetRowDeletes());
+                    if (entry.HasBytesSize()) {
+                        newEntry->SetBytesSize(entry.GetBytesSize());
+                    }
                 } else {
-                    auto oldIter = oldStatsMap.find(TPathId::FromProto(entry.GetPathId()));
-                    if (oldIter != oldStatsMap.end()) {
-                        newEntry->SetRowCount(oldIter->second.RowCount);
-                        newEntry->SetBytesSize(oldIter->second.BytesSize);
-                    } else {
-                        newEntry->SetRowCount(0);
-                        newEntry->SetBytesSize(0);
+                    const auto old = oldTables.Value(TPathId::FromProto(entry.GetPathId()), TTableBaseStats{});
+                    newEntry->SetRowCount(old.Counters.RowCount);
+                    newEntry->SetRowUpdates(old.Counters.RowUpdates);
+                    newEntry->SetRowDeletes(old.Counters.RowDeletes);
+                    if (old.BytesSize) {
+                        newEntry->SetBytesSize(*old.BytesSize);
                     }
                 }
             }
 
             UpdatedStats = std::make_shared<TString>();
             Y_PROTOBUF_SUPPRESS_NODISCARD newStatRecord.SerializeToString(UpdatedStats.get());
+            UpdatedTotals = CalculateBaseStatisticsTotals(newStatRecord);
         }
 
-        db.Table<Schema::BaseStatistics>().Key(schemeShardId).Update(
-            NIceDb::TUpdate<Schema::BaseStatistics::Stats>(*UpdatedStats));
-        existingStats.Latest = UpdatedStats;
+        if (UpdatedStats) {
+            db.Table<Schema::BaseStatistics>().Key(schemeShardId).Update(
+                NIceDb::TUpdate<Schema::BaseStatistics::Stats>(*UpdatedStats));
+            existingStats.Latest = UpdatedStats;
+            existingStats.ParsedTables.reset();
+        }
 
         if (!Self->EnableColumnStatistics) {
             return true;
@@ -93,6 +94,9 @@ struct TStatisticsAggregator::TTxSchemeShardStats : public TTxBase {
 
         for (auto& entry : statRecord.GetEntries()) {
             auto pathId = TPathId::FromProto(entry.GetPathId());
+            if (Self->IsStatisticsTable(pathId)) {
+                continue;
+            }
             newPathIds.insert(pathId);
             if (oldPathIds.find(pathId) == oldPathIds.end()) {
                 TStatisticsAggregator::TScheduleTraversal traversalTable;
@@ -100,6 +104,8 @@ struct TStatisticsAggregator::TTxSchemeShardStats : public TTxBase {
                 traversalTable.SchemeShardId = schemeShardId;
                 traversalTable.LastUpdateTime = TInstant::MicroSeconds(0);
                 traversalTable.IsColumnTable = entry.GetIsColumnTable();
+                traversalTable.LastAnalyzeRowUpdates = Max<ui64>();
+                traversalTable.LastAnalyzeRowDeletes = Max<ui64>();
                 auto [it, _] = Self->ScheduleTraversals.emplace(pathId, traversalTable);
                 if (!Self->ScheduleTraversalsByTime.Has(&it->second)) {
                     Self->ScheduleTraversalsByTime.Add(&it->second);
@@ -107,7 +113,9 @@ struct TStatisticsAggregator::TTxSchemeShardStats : public TTxBase {
                 db.Table<Schema::ScheduleTraversals>().Key(pathId.OwnerId, pathId.LocalPathId).Update(
                     NIceDb::TUpdate<Schema::ScheduleTraversals::SchemeShardId>(schemeShardId),
                     NIceDb::TUpdate<Schema::ScheduleTraversals::LastUpdateTime>(0),
-                    NIceDb::TUpdate<Schema::ScheduleTraversals::IsColumnTable>(entry.GetIsColumnTable()));
+                    NIceDb::TUpdate<Schema::ScheduleTraversals::IsColumnTable>(entry.GetIsColumnTable()),
+                    NIceDb::TUpdate<Schema::ScheduleTraversals::LastAnalyzeRowUpdates>(Max<ui64>()),
+                    NIceDb::TUpdate<Schema::ScheduleTraversals::LastAnalyzeRowDeletes>(Max<ui64>()));
             }
         }
 
@@ -130,9 +138,21 @@ struct TStatisticsAggregator::TTxSchemeShardStats : public TTxBase {
     }
 
     void Complete(const TActorContext&) override {
-        SA_LOG_D("[" << Self->TabletID() << "] TTxSchemeShardStats::Complete");
-        Self->BaseStatistics[Record.GetSchemeShardId()].Committed = UpdatedStats;
-        Self->ReportBaseStatisticsCounters();
+        YDB_LOG_DEBUG("TTxSchemeShardStats::Complete",
+            {"tabletId", Self->TabletID()});
+        if (UpdatedStats) {
+            auto& stats = Self->BaseStatistics[Record.GetSchemeShardId()];
+            // Latest may already contain a later transaction's update.
+            Self->BaseStatisticsTotals.RowCount -= stats.CommittedTotals.RowCount;
+            Self->BaseStatisticsTotals.BytesSize -= stats.CommittedTotals.BytesSize;
+            Self->BaseStatisticsTotals.RowCount += UpdatedTotals.RowCount;
+            Self->BaseStatisticsTotals.BytesSize += UpdatedTotals.BytesSize;
+            stats.Committed = UpdatedStats;
+            stats.CommittedTotals = UpdatedTotals;
+            Self->ReportBaseStatisticsCounters();
+        }
+
+        Self->AnalyzeCountersDirty = true;
     }
 };
 

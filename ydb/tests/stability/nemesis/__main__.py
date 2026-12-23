@@ -1,46 +1,152 @@
 import argparse
 import json
 import logging
+import os
 import sys
+import warnings
 
-from ydb.tests.library.harness.kikimr_cluster import ExternalKiKiMRCluster
-from ydb.tests.stability.nemesis.internal.config import Settings, get_orchestrator_settings
-from ydb.tests.stability.nemesis.internal.orchestrator.install import get_hosts_from_yaml, install_on_hosts, stop_agent_services
-from ydb.tests.tools.nemesis.library import monitor
-from ydb.tests.stability.nemesis.internal.orchestrator.orchestrator_warden_execution import run_orchestrator_liveness_cli_batch
+# Suppress noisy DeprecationWarnings from vendored Flask / Werkzeug / pkgutil
+# (pkgutil.find_loader, ast.Str, etc.) so they don't pollute --help and CLI output.
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
+from ydb.tests.library.harness.kikimr_cluster import ExternalKiKiMRCluster  # noqa: E402
+from ydb.tests.library.wardens.fetched_counters import fetch_liveness_counters  # noqa: E402
+from ydb.tests.stability.nemesis.internal.config import Settings, get_orchestrator_settings  # noqa: E402
+from ydb.tests.stability.nemesis.internal.orchestrator.install import get_hosts_from_yaml, install_on_hosts, stop_agent_services  # noqa: E402
+from ydb.tests.tools.nemesis.library import monitor  # noqa: E402
+from ydb.tests.stability.nemesis.internal.orchestrator.orchestrator_warden_catalog import ORCHESTRATOR_LIVENESS_CHECKS  # noqa: E402
+from ydb.tests.stability.nemesis.internal.orchestrator.orchestrator_warden_execution import (  # noqa: E402
+    liveness_check_result_dict,
+    unreachable_slots_check,
+)
+
+
+_DESCRIPTION = """\
+Nemesis — chaos / stability testing tool for YDB clusters.
+
+Deploys an orchestrator + per-host agents that inject faults
+(kill nodes, block network, break disks, …) on a schedule and
+monitor cluster health.
+
+User commands:
+  install
+                        Deploy nemesis binary and systemd units to every host listed in
+                        the cluster YAML, then start the services.  The first host becomes
+                        the orchestrator; the rest become agents.
+  stop
+                        Stop nemesis-agent systemd services on every cluster host.
+
+Commands used by the test framework (not intended for direct use):
+  run
+                        Start the Flask application (orchestrator or agent depending on
+                        --nemesis-type / NEMESIS_TYPE).  Normally launched by systemd
+                        after ``install``.
+  liveness
+                        Run orchestrator liveness checks once and print a JSON report to
+                        stdout.  Designed to be called as a subprocess with a timeout.
+
+Examples:
+  # Install and start nemesis on the cluster (two-file config):
+  nemesis install \\
+      --yaml-config-location /path/to/config.yaml \\
+      --database-config-location /path/to/databases.yaml
+
+  # Install with a single combined YAML:
+  nemesis install --yaml-config-location /path/to/cluster.yaml
+
+  # Stop all services:
+  nemesis stop --yaml-config-location /path/to/config.yaml
+"""
 
 
 def parse_args():
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
-        description="Nemesis App - Stability testing application",
-        allow_abbrev=False
+        prog="nemesis",
+        description=_DESCRIPTION,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
     )
 
-    # Positional command argument
     parser.add_argument(
         'command',
-        nargs='?',
-        choices=['run', 'stop', 'liveness', 'install'],
-        help='Command to run: install (install and run nemesis services), stop (stop nemesis services), liveness (run liveness checks), run (run agent)'
+        choices=['install', 'stop', 'run', 'liveness'],
+        help=(
+            "install — deploy and start services on the cluster; "
+            "stop — stop services on the cluster; "
+            "run — start the Flask app (used by systemd); "
+            "liveness — one-shot liveness check (JSON to stdout)"
+        ),
     )
 
-    # Optional settings arguments (override env and defaults)
-    parser.add_argument('--nemesis-type', choices=['orchestrator', 'agent'],
-                        help='Type of nemesis: orchestrator or agent')
-    parser.add_argument('--app-host', help='Host to bind the application to')
-    parser.add_argument('--app-port', type=int, help='Port to bind the application to')
-    parser.add_argument('--yaml-config-location', help='Path to cluster.yaml config file or to cluster template')
-    parser.add_argument('--database-config-location', help='Path to database.yaml config file')
-    parser.add_argument('--static-location', help='Path to static files directory')
-    parser.add_argument('--mon-port', type=int, default=8765, help='Monitoring port for liveness checks')
-    parser.add_argument(
-        '--install-root',
-        help='Remote install root on cluster hosts (default from NEMESIS_INSTALL_ROOT / Settings.install_root)',
+    # ---- Cluster configuration ----
+    cfg = parser.add_argument_group("cluster configuration")
+    cfg.add_argument("--cluster-endpoint", help="Bootstrap viewer URL; discover and refresh cluster topology")
+    cfg.add_argument(
+        '--yaml-config-location',
+        metavar='PATH',
+        help=(
+            'Path to the cluster YAML config (contains config.hosts, '
+            'config.bridge_config, etc.).  '
+            'When only one config file is used, this is the combined '
+            'cluster + database template.'
+        ),
     )
-    parser.add_argument(
+    cfg.add_argument(
+        '--database-config-location',
+        metavar='PATH',
+        help=(
+            'Path to the database template YAML (contains domains, '
+            'dynamic_slots, etc.).  Required only when the cluster '
+            'layout is split into two files.'
+        ),
+    )
+
+    # ---- Network / ports ----
+    net = parser.add_argument_group("network")
+    net.add_argument(
+        '--app-host',
+        metavar='HOST',
+        help='Address to bind the HTTP API to (default: "::", all interfaces).',
+    )
+    net.add_argument(
+        '--app-port',
+        type=int,
+        metavar='PORT',
+        help='Port for the HTTP API (default: 31434).',
+    )
+    net.add_argument(
+        '--mon-port',
+        type=int,
+        default=8765,
+        metavar='PORT',
+        help='Monitoring port for /sensors endpoint (default: 8765).',
+    )
+
+    # ---- Deployment layout ----
+    deploy = parser.add_argument_group("deployment layout (install / run)")
+    deploy.add_argument(
+        '--nemesis-type',
+        choices=['orchestrator', 'agent'],
+        help='Role of this process: orchestrator or agent (set automatically by install).',
+    )
+    deploy.add_argument(
+        '--install-root',
+        metavar='PATH',
+        help=(
+            'Remote install root on cluster hosts where binaries and configs '
+            'are placed (default: /Berkanavt/nemesis).  '
+            'Override via NEMESIS_INSTALL_ROOT env var.'
+        ),
+    )
+    deploy.add_argument(
         '--kikimr-logs-directory',
-        help='Kikimr logs path for agent safety wardens (default from KIKIMR_LOGS_DIRECTORY)',
+        metavar='PATH',
+        help=(
+            'Kikimr log directory on agents, used by safety wardens to grep '
+            'for error markers (default: /Berkanavt/kikimr/logs/).  '
+            'Override via KIKIMR_LOGS_DIRECTORY env var.'
+        ),
     )
 
     return parser.parse_args()
@@ -81,7 +187,7 @@ def run_liveness_checks(settings: Settings):
             "checks": [],
             "error_message": "No hosts found in config"
         }
-        print(json.dumps(result))
+        print(json.dumps(result), flush=True)
         return
 
     # Create cluster object
@@ -97,9 +203,36 @@ def run_liveness_checks(settings: Settings):
         kikimr_path=None,
         yaml_config=cluster_yaml)
 
+    counters, unreachable_slots = fetch_liveness_counters(cluster)
+
     checks: list = []
+    slot_error = unreachable_slots_check(unreachable_slots)
+    if slot_error is not None:
+        checks.append(slot_error)
+        print(
+            "liveness done %s status=%s violations=%d" % (
+                slot_error["name"],
+                slot_error["status"],
+                len(slot_error["violations"]),
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
     try:
-        checks = run_orchestrator_liveness_cli_batch(cluster)
+        for spec in ORCHESTRATOR_LIVENESS_CHECKS:
+            # Flushed before the check: a timeout kill keeps this line in the pipe.
+            print("liveness start %s" % spec.name, file=sys.stderr, flush=True)
+            row = liveness_check_result_dict(spec, cluster, counters)
+            checks.append(row)
+            print(
+                "liveness done %s status=%s violations=%d" % (
+                    spec.name,
+                    row.get("status"),
+                    len(row.get("violations") or []),
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
         result = {
             "status": "completed",
             "checks": checks,
@@ -111,33 +244,38 @@ def run_liveness_checks(settings: Settings):
             "error_message": str(e),
         }
 
-    # Output JSON to stdout
-    print(json.dumps(result))
+    # Output JSON to stdout. flush: the parent may SIGKILL this process on timeout.
+    print(json.dumps(result), flush=True)
 
 
 def main():
     args = parse_args()
-
     # Build kwargs from argv (only include non-None values)
     argv_kwargs = {}
+    if args.cluster_endpoint:
+        os.environ["CLUSTER_ENDPOINT"] = args.cluster_endpoint
     if args.nemesis_type is not None:
         argv_kwargs['nemesis_type'] = args.nemesis_type
     if args.app_host is not None:
         argv_kwargs['app_host'] = args.app_host
     if args.app_port is not None:
         argv_kwargs['app_port'] = args.app_port
+        if args.command == "run":
+            # The agent runners and orchestrator router also read Settings directly.
+            os.environ["APP_PORT"] = str(args.app_port)
     if args.yaml_config_location is not None:
         argv_kwargs['yaml_config_location'] = args.yaml_config_location
     if args.database_config_location is not None:
         argv_kwargs['database_config_location'] = args.database_config_location
-    if args.static_location is not None:
-        argv_kwargs['static_location'] = args.static_location
     if getattr(args, 'install_root', None) is not None:
         argv_kwargs['install_root'] = args.install_root
     if getattr(args, 'kikimr_logs_directory', None) is not None:
         argv_kwargs['kikimr_logs_directory'] = args.kikimr_logs_directory
 
     settings = get_orchestrator_settings(**argv_kwargs)
+
+    if (args.command == "run" and settings.cluster_endpoint and args.app_host is None and not os.getenv("APP_HOST")):
+        settings.app_host = "127.0.0.1"
 
     # Check for command-line arguments
     if args.command == "install":
@@ -157,12 +295,11 @@ def main():
         return
 
     elif args.command == "stop":
-        # Stop mode: stop all services on cluster
         print("Stopping nemesis services on cluster...")
         hosts = get_hosts_from_yaml(settings.yaml_config_location)
         print(f"Hosts: {hosts}")
 
-        stop_agent_services(hosts)
+        stop_agent_services(hosts, app_port=settings.app_port)
 
         print("\n" + "=" * 60)
         print("All services stopped successfully!")
@@ -180,13 +317,15 @@ def main():
         # Second Flask app + thread: no conflict as long as nemesis_mon_port != app_port.
         monitor.setup_page(settings.app_host, settings.nemesis_mon_port)
         # threaded=True is important for concurrent request handling
-        from ydb.tests.stability.nemesis.app import app
-        app.run(
-            host=settings.app_host,
-            port=settings.app_port,
-            threaded=True,
-            debug=False
-        )
+        from ydb.tests.stability.nemesis.app import app, require_failure_model_or_die, initialize_app, cleanup_app
+        from ydb.tests.stability.nemesis.internal.shutdown import serve_until_stopped
+        # No usable cluster.yaml → no failure model → no chaos: exit instead of serving unguarded.
+        require_failure_model_or_die(app)
+        with app.app_context():
+            initialize_app()
+        raise SystemExit(serve_until_stopped(
+            app, cleanup_app, host=settings.app_host, port=settings.app_port,
+        ))
     else:
         raise ValueError(f"Unknown command: {args.command}")
 

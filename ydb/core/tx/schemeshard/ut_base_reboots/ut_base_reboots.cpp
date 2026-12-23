@@ -1,4 +1,5 @@
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/test_with_reboots.h>
@@ -393,6 +394,96 @@ Y_UNIT_TEST_SUITE(TTablesWithReboots) {
                 TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"),
                                    {NLs::IsTable,
                                     NLs::CheckColumns("Table", cols, dropCols, keyCols)});
+            }
+        });
+    }
+
+    Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(DropNotNullWithIndexes, 2, 1, true) {
+        t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
+            const TVector<TString> tablePaths = {
+                "/MyRoot/Table",
+                "/MyRoot/Table/byValue/indexImplTable",
+                "/MyRoot/Table/byCovered/indexImplTable",
+            };
+            const TVector<TString> indexPaths = {
+                "/MyRoot/Table/byValue",
+                "/MyRoot/Table/byCovered",
+            };
+            TMap<TString, NKikimrSchemeOp::TTableDescription> originalTables;
+            TMap<TString, ui64> indexVersions;
+            {
+                TInactiveZone inactive(activeZone);
+                TestCreateIndexedTable(runtime, ++t.TxId, "/MyRoot", R"(
+                    TableDescription {
+                        Name: "Table"
+                        Columns { Name: "Key" Type: "Uint64" NotNull: true }
+                        Columns { Name: "Value" Type: "Uint64" NotNull: true }
+                        Columns { Name: "Covered" Type: "Uint64" NotNull: true }
+                        Columns { Name: "Other" Type: "Uint64" NotNull: true }
+                        KeyColumnNames: ["Key"]
+                        UniformPartitionsCount: 2
+                    }
+                    IndexDescription {
+                        Name: "byValue" KeyColumnNames: ["Value"] DataColumnNames: ["Covered", "Other"]
+                    }
+                    IndexDescription {
+                        Name: "byCovered" KeyColumnNames: ["Covered"] DataColumnNames: ["Other"]
+                    }
+                )");
+                t.TestEnv->TestWaitNotification(runtime, t.TxId);
+                for (const auto& path : tablePaths) {
+                    originalTables[path] = DescribePrivatePath(runtime, path).GetPathDescription().GetTable();
+                }
+                for (const auto& path : indexPaths) {
+                    indexVersions[path] = DescribePrivatePath(runtime, path)
+                        .GetPathDescription().GetTableIndex().GetSchemaVersion();
+                }
+            }
+
+            const TString alter = R"(
+                Name: "Table"
+                Columns { Name: "Key" NotNull: false }
+                Columns { Name: "Value" NotNull: false }
+                Columns { Name: "Covered" NotNull: false }
+            )";
+            t.TestEnv->ReliablePropose(runtime, AlterTableRequest(++t.TxId, "/MyRoot", alter),
+                {NKikimrScheme::StatusAccepted});
+            t.TestEnv->TestWaitNotification(runtime, t.TxId);
+
+            {
+                TInactiveZone inactive(activeZone);
+                for (const auto& [path, original] : originalTables) {
+                    const auto describe = DescribePrivatePath(runtime, path, true);
+                    TestDescribeResult(describe, {NLs::PathExist, NLs::CheckPathState()});
+                    const auto& table = describe.GetPathDescription().GetTable();
+                    UNIT_ASSERT_VALUES_EQUAL_C(table.GetTableSchemaVersion(), original.GetTableSchemaVersion() + 1, path);
+                    UNIT_ASSERT_VALUES_EQUAL_C(table.ColumnsSize(), original.ColumnsSize(), path);
+                    UNIT_ASSERT_VALUES_EQUAL_C(
+                        TVector<TString>(table.GetKeyColumnNames().begin(), table.GetKeyColumnNames().end()),
+                        TVector<TString>(original.GetKeyColumnNames().begin(), original.GetKeyColumnNames().end()), path);
+                    for (const auto& column : table.GetColumns()) {
+                        UNIT_ASSERT_VALUES_EQUAL_C(column.GetNotNull(), column.GetName() == "Other",
+                            path << ": " << column.GetName());
+                    }
+                    UNIT_ASSERT_C(describe.GetPathDescription().TablePartitionsSize() != 0, path);
+                    for (const auto& partition : describe.GetPathDescription().GetTablePartitions()) {
+                        const auto shardTable = GetDatashardSchema(runtime, partition.GetDatashardId(), describe.GetPathId());
+                        UNIT_ASSERT_VALUES_EQUAL_C(shardTable.ColumnsSize(), table.ColumnsSize(), path);
+                        for (const auto& column : shardTable.GetColumns()) {
+                            UNIT_ASSERT_VALUES_EQUAL_C(column.GetNotNull(), column.GetName() == "Other",
+                                path << ": shard " << partition.GetDatashardId() << ", " << column.GetName());
+                        }
+                    }
+                }
+                for (const auto& [path, version] : indexVersions) {
+                    const auto describe = DescribePrivatePath(runtime, path);
+                    TestDescribeResult(describe, {NLs::PathExist, NLs::CheckPathState(),
+                        NLs::IndexState(NKikimrSchemeOp::EIndexStateReady), NLs::ChildrenCount(1)});
+                    UNIT_ASSERT_VALUES_EQUAL_C(describe.GetPathDescription().GetTableIndex().GetSchemaVersion(), version + 1, path);
+                    UNIT_ASSERT_VALUES_EQUAL_C(
+                        describe.GetPathDescription().GetChildren(0).GetVersion().GetTableSchemaVersion(),
+                        originalTables.at(path + "/indexImplTable").GetTableSchemaVersion() + 1, path);
+                }
             }
         });
     }
@@ -1052,5 +1143,143 @@ Y_UNIT_TEST_SUITE(TTablesWithReboots) {
                 static_cast<int>(NKikimrSchemeOp::TTableIncrementalBackupConfig::RESTORE_MODE_INCREMENTAL_BACKUP)
             );
         }
+    }
+
+    // Base-stat fields sent to the Statistics Aggregator (RowCount, RowUpdates,
+    // RowDeletes) are persisted in the schemeshard local DB and must survive a reboot.
+    Y_UNIT_TEST_WITH_REBOOTS(BaseStatsSurviveReboot) {
+        t.GetTestEnvOptions().EnablePersistentPartitionStats(true);
+
+        t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
+            constexpr ui32 WrittenRows = 50;
+            constexpr ui32 DeletedRows = 10;
+
+            ui64 rowCountBefore = 0;
+            ui64 rowUpdatesBefore = 0;
+            ui64 rowDeletesBefore = 0;
+
+            {
+                TInactiveZone inactive(activeZone);
+
+                TestCreateTable(runtime, ++t.TxId, "/MyRoot", R"(
+                    Name: "Simple"
+                    Columns { Name: "key"   Type: "Uint32" }
+                    Columns { Name: "value" Type: "Utf8" }
+                    KeyColumnNames: ["key"]
+                )");
+                t.TestEnv->TestWaitNotification(runtime, t.TxId);
+
+                for (ui32 key = 0; key < WrittenRows; ++key) {
+                    WriteRow(runtime, ++t.TxId, "/MyRoot/Simple", 0, key, "value");
+                }
+                for (ui32 key = 0; key < DeletedRows; ++key) {
+                    DeleteRow(runtime, ++t.TxId, "/MyRoot/Simple", 0, key);
+                }
+
+                while (rowUpdatesBefore < WrittenRows || rowDeletesBefore < DeletedRows) {
+                    auto describe = DescribePrivatePath(runtime, "/MyRoot/Simple", true, true);
+                    const auto& stats = describe.GetPathDescription().GetTableStats();
+                    rowCountBefore = stats.GetRowCount();
+                    rowUpdatesBefore = stats.GetRowUpdates();
+                    rowDeletesBefore = stats.GetRowDeletes();
+                    t.TestEnv->SimulateSleep(runtime, TDuration::Seconds(1));
+                }
+            }
+
+            TActorId sender = runtime.AllocateEdgeActor();
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+
+            {
+                TInactiveZone inactive(activeZone);
+
+                auto describe = DescribePrivatePath(runtime, "/MyRoot/Simple", true, true);
+                const auto& stats = describe.GetPathDescription().GetTableStats();
+
+                // All three fields are persisted in the schemeshard local DB and
+                // must be restored to the same values after the reboot.
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetRowCount(), rowCountBefore);
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetRowUpdates(), rowUpdatesBefore);
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetRowDeletes(), rowDeletesBefore);
+            }
+        });
+    }
+
+    // Without EnablePersistentPartitionStats, schemeshard loses in-memory base stats on
+    // reboot. Datashards keep their counters and re-send them via PeriodicTableStats,
+    // so the table aggregate must recover after some time.
+    Y_UNIT_TEST_WITH_REBOOTS(BaseStatsRecoverAfterRebootWithoutPersistence) {
+        t.GetTestEnvOptions()
+            .EnablePersistentPartitionStats(false)
+            .DataShardStatsReportIntervalSeconds(1);
+
+        t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
+            constexpr ui32 WrittenRows = 50;
+            constexpr ui32 DeletedRows = 10;
+
+            ui64 rowCountBefore = 0;
+            ui64 rowUpdatesBefore = 0;
+            ui64 rowDeletesBefore = 0;
+
+            {
+                TInactiveZone inactive(activeZone);
+
+                TestCreateTable(runtime, ++t.TxId, "/MyRoot", R"(
+                    Name: "Simple"
+                    Columns { Name: "key"   Type: "Uint32" }
+                    Columns { Name: "value" Type: "Utf8" }
+                    KeyColumnNames: ["key"]
+                )");
+                t.TestEnv->TestWaitNotification(runtime, t.TxId);
+
+                for (ui32 key = 0; key < WrittenRows; ++key) {
+                    WriteRow(runtime, ++t.TxId, "/MyRoot/Simple", 0, key, "value");
+                }
+                for (ui32 key = 0; key < DeletedRows; ++key) {
+                    DeleteRow(runtime, ++t.TxId, "/MyRoot/Simple", 0, key);
+                }
+
+                while (rowUpdatesBefore < WrittenRows || rowDeletesBefore < DeletedRows) {
+                    auto describe = DescribePrivatePath(runtime, "/MyRoot/Simple", true, true);
+                    const auto& stats = describe.GetPathDescription().GetTableStats();
+                    rowCountBefore = stats.GetRowCount();
+                    rowUpdatesBefore = stats.GetRowUpdates();
+                    rowDeletesBefore = stats.GetRowDeletes();
+                    t.TestEnv->SimulateSleep(runtime, TDuration::Seconds(1));
+                }
+
+                // Reboot only schemeshard; leave the datashard running so its in-memory
+                // RowUpdates/RowDeletes survive and can be re-reported.
+                TActorId sender = runtime.AllocateEdgeActor();
+                RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+
+                // Stats were not persisted, so they start empty after the reboot.
+                {
+                    auto describe = DescribePrivatePath(runtime, "/MyRoot/Simple", true, true);
+                    const auto& stats = describe.GetPathDescription().GetTableStats();
+                    UNIT_ASSERT_VALUES_EQUAL(stats.GetRowCount(), 0u);
+                    UNIT_ASSERT_VALUES_EQUAL(stats.GetRowUpdates(), 0u);
+                    UNIT_ASSERT_VALUES_EQUAL(stats.GetRowDeletes(), 0u);
+                }
+
+                ui64 rowCountAfter = 0;
+                ui64 rowUpdatesAfter = 0;
+                ui64 rowDeletesAfter = 0;
+                while (rowCountAfter < rowCountBefore
+                        || rowUpdatesAfter < rowUpdatesBefore
+                        || rowDeletesAfter < rowDeletesBefore)
+                {
+                    auto describe = DescribePrivatePath(runtime, "/MyRoot/Simple", true, true);
+                    const auto& stats = describe.GetPathDescription().GetTableStats();
+                    rowCountAfter = stats.GetRowCount();
+                    rowUpdatesAfter = stats.GetRowUpdates();
+                    rowDeletesAfter = stats.GetRowDeletes();
+                    t.TestEnv->SimulateSleep(runtime, TDuration::Seconds(1));
+                }
+
+                UNIT_ASSERT_VALUES_EQUAL(rowCountAfter, rowCountBefore);
+                UNIT_ASSERT_VALUES_EQUAL(rowUpdatesAfter, rowUpdatesBefore);
+                UNIT_ASSERT_VALUES_EQUAL(rowDeletesAfter, rowDeletesBefore);
+            }
+        });
     }
 }

@@ -1,21 +1,31 @@
 #include "kqp_statistics_transformer.h"
-#include <yql/essentials/utils/log/log.h>
-#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_stat.h>
-#include <yql/essentials/core/yql_cost_function.h>
-#include <yql/essentials/core/yql_join.h>
+
+#include <ydb/core/kqp/common/kqp_yql.h>
+#include <ydb/core/kqp/expr_nodes/kqp_expr_nodes.h>
 #include <ydb/core/kqp/opt/cbo/cbo_interesting_orderings.h>
-#include <yql/essentials/core/cbo/cbo_interesting_orderings.h>
-
+#include <ydb/core/kqp/opt/cbo/cbo_optimizer_hints.h>
 #include <ydb/core/kqp/opt/cbo/solver/kqp_opt_join_cost_based.h>
-
+#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_stat.h>
+#include <ydb/core/kqp/opt/kqp_opt.h>
+#include <ydb/core/kqp/opt/logical/kqp_opt_cbo.h>
+#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/library/yql/providers/dq/common/yql_dq_settings.h>
 #include <ydb/library/yql/providers/dq/expr_nodes/dqs_expr_nodes.h>
 #include <ydb/library/yql/providers/s3/expr_nodes/yql_s3_expr_nodes.h>
 #include <ydb/library/yql/providers/s3/statistics/yql_s3_statistics.h>
 
+#include <yql/essentials/core/cbo/cbo_interesting_orderings.h>
+#include <yql/essentials/core/yql_cost_function.h>
+#include <yql/essentials/core/yql_expr_optimize.h>
+#include <yql/essentials/core/yql_join.h>
+#include <yql/essentials/core/yql_opt_utils.h>
+#include <yql/essentials/utils/log/log.h>
+
 #include <charconv>
 
 namespace NKikimr::NKqp {
+
+namespace {
 
 using namespace NYql;
 using namespace NYql::NNodes;
@@ -26,13 +36,10 @@ static TIntrusivePtr<TOptimizerStatistics::TColumnStatMap> FromYqlColumnStatMap(
 {
     auto result = MakeIntrusive<TOptimizerStatistics::TColumnStatMap>();
     for (const auto& [name, s] : src->Data) {
-        TColumnStatistics cs;
-        cs.NumUniqueVals = s.NumUniqueVals;
-        cs.HyperLogLog = s.HyperLogLog;
-        cs.CountMinSketch = s.CountMinSketch;
-        cs.EqWidthHistogramEstimator = s.EqWidthHistogramEstimator;
-        cs.Type = s.Type;
-        result->Data[name] = std::move(cs);
+        result->Data[name] = TColumnStatistics(s);
+    }
+    for (const auto& [name, s] : src->MultiData) {
+        result->MultiData[name] = TMultiColumnStatistics(s);
     }
     return result;
 }
@@ -53,7 +60,7 @@ struct TKqpS3ProviderStatistics
  * Currently we look up the number of rows and attributes in the statistics service
  */
 void InferStatisticsForReadTable(const TExprNode::TPtr& input, TTypeAnnotationContext* /*typeCtx*/,
-    const TKqpOptimizeContext& kqpCtx, TKqpStatsStore* kqpStats) {
+    const NOpt::TKqpOptimizeContext& kqpCtx, TKqpStatsStore* kqpStats) {
 
     auto inputNode = TExprBase(input);
     std::shared_ptr<TOptimizerStatistics> inputStats;
@@ -133,8 +140,13 @@ void InferStatisticsForReadTable(const TExprNode::TPtr& input, TTypeAnnotationCo
         inputStats->ColumnStatistics,
         inputStats->StorageType
     );
-    stats->ShuffledByColumns = inputStats->ShuffledByColumns;
-    stats->LogicalOrderings = inputStats->LogicalOrderings;
+    // Do not carry a pruned partition key into a projection that can reuse its name.
+    if (inputStats->ShuffledByColumns && AllOf(inputStats->ShuffledByColumns->Data, [&](const auto& key) {
+        return AnyOf(*columns, [&](const auto& column) { return column.Value() == key.AttributeName; });
+    })) {
+        stats->ShuffledByColumns = inputStats->ShuffledByColumns;
+        stats->LogicalOrderings = inputStats->LogicalOrderings;
+    }
     stats->SortingOrderings = inputStats->SortingOrderings;
     stats->Aliases = inputStats->Aliases;
     stats->TableAliases = MakeIntrusive<TTableAliasMap>(std::move(tableAlias));
@@ -143,6 +155,40 @@ void InferStatisticsForReadTable(const TExprNode::TPtr& input, TTypeAnnotationCo
     YQL_CLOG(TRACE, CoreDq) << "Infer statistics for read table" << stats->ToString();
 
     kqpStats->SetStats(input.Get(), stats);
+}
+
+// Vector index search returns at most TopK rows of the main table.
+void InferStatisticsForReadTableVectorIndex(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats) {
+    auto read = TExprBase(input).Cast<TKqlReadTableVectorIndex>();
+    auto inputStats = kqpStats->GetStats(read.Table().Raw());
+    if (!inputStats) {
+        return;
+    }
+
+    // Literal TopK gives the exact bound; a query parameter isn't known at plan time,
+    // so fall back to a typical KNN TopK.
+    constexpr double DefaultTopK = 16;
+    double nRows = DefaultTopK;
+    if (auto literal = read.TopK().Maybe<TCoUint64>()) {
+        nRows = FromString<double>(literal.Cast().Literal().Value());
+    }
+    int nAttrs = read.Columns().Size();
+    double sizePerRow = inputStats->ByteSize / (inputStats->Nrows == 0 ? 1 : inputStats->Nrows);
+    double byteSize = nRows * sizePerRow * (nAttrs / static_cast<double>(inputStats->Ncols == 0 ? 1 : inputStats->Ncols));
+
+    auto stats = std::make_shared<TOptimizerStatistics>(
+        EStatisticsType::BaseTable,
+        nRows,
+        nAttrs,
+        byteSize,
+        0.0,
+        inputStats->KeyColumns,
+        inputStats->ColumnStatistics,
+        inputStats->StorageType
+    );
+    stats->SourceTableName = inputStats->SourceTableName;
+
+    kqpStats->SetStats(input.Get(), std::move(stats));
 }
 
 std::vector<TOrdering::TItem::EDirection> GetAscDirections(std::size_t n) {
@@ -159,7 +205,7 @@ std::vector<TOrdering::TItem::EDirection> GetDescDirections(std::size_t n) {
 void InferStatisticsForKqpTable(
     const TExprNode::TPtr& input,
     TTypeAnnotationContext* typeCtx,
-    TKqpOptimizeContext& kqpCtx,
+    NOpt::TKqpOptimizeContext& kqpCtx,
     TKqpStatsStore* kqpStats
 ) {
     auto inputNode = TExprBase(input);
@@ -183,6 +229,22 @@ void InferStatisticsForKqpTable(
     double nRows = tableData.Metadata->RecordsCount;
     double byteSize = tableData.Metadata->DataSize;
     int nAttrs = tableData.Metadata->Columns.size();
+
+    // Correct for zeros in statistics response:
+    // - If RecordsCount is zero but DataSize is not (sometimes the statistics returns this):
+    //  - Set NRows = DataSize / nAttrs / 10
+    // - If both are still zero - assign them to constants
+    // FIXME: In the second case we should check whether the basic statistics have been collected from the table
+
+    if (nRows == 0 && byteSize != 0) {
+        nRows = byteSize / nAttrs / 10.0;
+    }
+
+    if (nRows == 0 || byteSize == 0) {
+        nRows = 1000.0;
+        byteSize = 100000.0;
+    }
+
 
     auto keyColumns = TIntrusivePtr<TOptimizerStatistics::TKeyColumns>(new TOptimizerStatistics::TKeyColumns(tableData.Metadata->KeyColumnNames));
     auto stats = std::make_shared<TOptimizerStatistics>(EStatisticsType::BaseTable, nRows, nAttrs, byteSize, 0.0, keyColumns);
@@ -214,6 +276,21 @@ void InferStatisticsForKqpTable(
     TString alias;
     if (aliases && aliases->size() == 1) {
         alias = *aliases->begin();;
+    }
+
+    // PRAGMA OptimizerHints: Rows(<label> # N) / Bytes(<label> # N) can override the
+    // base-table row count and byte size before they are propagated through the rest
+    // of the plan. The table is matched by its single-relation alias, short name or
+    // full path.
+    {
+        auto optHints = kqpCtx.GetOptimizerHints();
+        auto candidates = BuildTableHintCandidates(alias, path.StringValue());
+        if (optHints.CardinalityHints) {
+            ApplySingleLabelHint(*optHints.CardinalityHints, candidates, stats->Nrows);
+        }
+        if (optHints.BytesHints) {
+            ApplySingleLabelHint(*optHints.BytesHints, candidates, stats->ByteSize);
+        }
     }
 
     if (!tableData.Metadata->PartitionedByColumns.empty()) {
@@ -280,7 +357,7 @@ void InferStatisticsForKqpTable(
 void InferStatisticsForSteamLookup(
     const TExprNode::TPtr& input,
     TTypeAnnotationContext* /*typeCtx*/,
-    const TKqpOptimizeContext& kqpCtx,
+    const NOpt::TKqpOptimizeContext& kqpCtx,
     TKqpStatsStore* kqpStats
 ) {
     auto inputNode = TExprBase(input);
@@ -344,7 +421,7 @@ void InferStatisticsForLookupTable(const TExprNode::TPtr& input, TTypeAnnotation
 void InferStatisticsForRowsSourceSettings(
     const TExprNode::TPtr& input,
     TTypeAnnotationContext* /*typeCtx*/,
-    const TKqpOptimizeContext& kqpCtx,
+    const NOpt::TKqpOptimizeContext& kqpCtx,
     TKqpStatsStore* kqpStats
 ) {
 
@@ -435,7 +512,7 @@ void InferStatisticsForIndexLookup(const TExprNode::TPtr& input, TTypeAnnotation
 void InferStatisticsForReadTableIndexRanges(
     const TExprNode::TPtr& input,
     TTypeAnnotationContext* /*typeCtx*/,
-    const TKqpOptimizeContext& kqpCtx,
+    const NOpt::TKqpOptimizeContext& kqpCtx,
     TKqpStatsStore* kqpStats
 ) {
     auto indexRanges = TKqlReadTableIndexRanges(input);
@@ -615,11 +692,11 @@ public:
                     value = TExprBase(listPtr->ChildPtr(2)->ChildPtr(1));
                 }
                 if (OlapCompSigns.contains(compSign)) {
-                    resSelectivity = this->ComputeInequalitySelectivity(member, value, OlapCompStrToEInequalityPredicate[compSign], false);
+                    resSelectivity = this->ComputeInequalitySelectivity(member, value, OlapCompStrToEInequalityPredicate[compSign]);
                 } else if (compSign == "eq") {
-                    resSelectivity = this->ComputeEqualitySelectivity(member, value, false);
+                    resSelectivity = this->ComputeEqualitySelectivity(member, value);
                 } else if (compSign == "neq") {
-                    resSelectivity = 1 - this->ComputeEqualitySelectivity(member, value, false);
+                    resSelectivity = 1 - this->ComputeEqualitySelectivity(member, value);
                 } else if (RegexpSigns.contains(compSign)) {
                     return 0.5;
                 }
@@ -783,7 +860,7 @@ double EstimateRowSize(const TStructExprType& rowType, const TString& format, co
     }
 
     if (result == 0.0) {
-        result = 1000.0;
+        result = 100.0;
     }
 
     if (format != "parquet" && !decoded) {
@@ -819,7 +896,7 @@ double EstimateRowSize(const TStructExprType& rowType, const TString& format, co
 void InferStatisticsForDqSourceWrap(
     const TExprNode::TPtr& input,
     TTypeAnnotationContext* /*typeCtx*/,
-    TKqpOptimizeContext& kqpCtx,
+    NOpt::TKqpOptimizeContext& kqpCtx,
     TKqpStatsStore* kqpStats
 ) {
     auto inputNode = TExprBase(input);
@@ -932,10 +1009,6 @@ void AppendTxStats(const TExprNode::TPtr& input, TTypeAnnotationContext* /*typeC
     }
 
     txStats.push_back(vec);
-}
-
-TJoinColumn GetColumn(const TString& column) {
-    return TJoinColumn::FromString(column);
 }
 
 TString TableAliasToString(TTableAliasMap* tableAlias) {
@@ -1316,6 +1389,50 @@ private:
 // Forward declaration (defined below)
 static void PropogateTableAliasesFromChildren(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats);
 
+/***
+ * Statistics transformer is a transformer that propagates statistics and costs from
+ * the leaves of the plan DAG up to the root of the DAG. It handles a number of operators,
+ * but will simply stop propagation if in encounters an operator that it has no rules for.
+ * One of such operators is EquiJoin, but there is a special rule to handle EquiJoin.
+*/
+class TKqpStatisticsTransformer : public NYql::TSyncTransformerBase {
+    TTypeAnnotationContext* TypeCtx;
+    const TKikimrConfiguration::TPtr& Config;
+    NOpt::TKqpOptimizeContext& KqpCtx;
+    TKqpStatsStore* KqpStats;
+    const NOpt::TKqpProviderContext& KqpPctx;
+    TVector<TVector<std::shared_ptr<TOptimizerStatistics>>> TxStats;
+
+    THashMap<std::shared_ptr<TOptimizerStatistics>, TString, std::hash<std::shared_ptr<TOptimizerStatistics>>> TablePathByStats;
+
+    public:
+        TKqpStatisticsTransformer(
+            const TIntrusivePtr<NOpt::TKqpOptimizeContext>& kqpCtx,
+            TTypeAnnotationContext& typeCtx,
+            const TKikimrConfiguration::TPtr& config,
+            const NOpt::TKqpProviderContext& pctx
+        ) :
+            TypeCtx(&typeCtx),
+            Config(config),
+            KqpCtx(*kqpCtx),
+            KqpStats(&kqpCtx->KqpStats),
+            KqpPctx(pctx)
+        {}
+
+        // Main method of the transformer
+        IGraphTransformer::TStatus DoTransform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) override;
+        void Rewind() override {};
+
+    private:
+        bool BeforeLambdasSpecific(const TExprNode::TPtr& input, TExprContext& ctx);
+        bool AfterLambdasSpecific(const TExprNode::TPtr& input, TExprContext& ctx);
+
+        bool BeforeLambdas(const TExprNode::TPtr& input, TExprContext& ctx);
+        bool BeforeLambdasUnmatched(const TExprNode::TPtr& input, TExprContext& ctx);
+        bool AfterLambdas(const TExprNode::TPtr& input, TExprContext& ctx);
+};
+
+
 /**
  * DoTransform method matches operators and callables in the query DAG and
  * uses pre-computed statistics and costs of the children to compute their cost.
@@ -1370,6 +1487,9 @@ bool TKqpStatisticsTransformer::BeforeLambdasSpecific(const TExprNode::TPtr& inp
     }
     else if(TKqlReadTableBase::Match(input.Get()) || TKqlReadTableRangesBase::Match(input.Get())){
         InferStatisticsForReadTable(input, TypeCtx, KqpCtx, KqpStats);
+    }
+    else if(TKqlReadTableVectorIndex::Match(input.Get())){
+        InferStatisticsForReadTableVectorIndex(input, KqpStats);
     }
     else if(TKqlStreamLookupIndex::Match(input.Get())){
         InferStatisticsForIndexLookup(input, TypeCtx, KqpStats);
@@ -1473,9 +1593,23 @@ bool TKqpStatisticsTransformer::BeforeLambdas(const TExprNode::TPtr& input, TExp
     }
     else if (auto aggregateBase = TMaybeNode<TCoAggregateBase>(input.Get())) {
         InferStatisticsForAggregateBase(input, KqpStats);
+        // The grouping shuffle replaces the scan's partitioning. Keep its output
+        // names so a later projection can invalidate the shuffle when it casts a key.
+        if (auto stats = KqpStats->GetStats(input.Get()); stats && stats->LogicalOrderings.HasState()) {
+            const auto keys = aggregateBase.Cast().Keys();
+            TVector<TJoinColumn> columns;
+            columns.reserve(keys.Size());
+            for (const auto& key : keys) {
+                columns.emplace_back("", key.StringValue());
+            }
+            stats->ShuffledByColumns = MakeIntrusive<TOptimizerStatistics::TShuffledByColumns>(std::move(columns));
+        }
     }
     else if (TCoAggregateMergeFinalize::Match(input.Get())) {
         InferStatisticsForAggregateMergeFinalize(input, KqpStats);
+    }
+    else if (TCoWideCombiner::Match(input.Get())) {
+        InferStatisticsForCombiner(input, KqpStats);
     }
     else if (TCoAsList::Match(input.Get())) {
         InferStatisticsForAsList(input, KqpStats);
@@ -1541,6 +1675,35 @@ bool TKqpStatisticsTransformer::BeforeLambdasUnmatched(const TExprNode::TPtr& in
     return true;
 }
 
+// A projection can drop a partition key or replace it with a cast under the
+// same name. Neither result can be used to route rows by the original hash.
+void InvalidateChangedShuffleKeys(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats) {
+    auto stats = kqpStats->GetStats(input.Get());
+    if (!stats || !stats->ShuffledByColumns) {
+        return;
+    }
+
+    const auto* before = GetSeqItemType(input->Head().GetTypeAnn());
+    const auto* after = GetSeqItemType(input->GetTypeAnn());
+    if (!before || before->GetKind() != ETypeAnnotationKind::Struct ||
+        !after || after->GetKind() != ETypeAnnotationKind::Struct)
+    {
+        return;
+    }
+
+    for (const auto& key : stats->ShuffledByColumns->Data) {
+        const auto* src = before->Cast<TStructExprType>()->FindItemType(key.AttributeName);
+        const auto* dst = after->Cast<TStructExprType>()->FindItemType(key.AttributeName);
+        if (!src || !dst || !IsSameAnnotation(*src, *dst)) {
+            auto projected = std::make_shared<TOptimizerStatistics>(*stats);
+            projected->ShuffledByColumns.Reset();
+            projected->LogicalOrderings.RemoveState();
+            kqpStats->SetStats(input.Get(), std::move(projected));
+            return;
+        }
+    }
+}
+
 bool TKqpStatisticsTransformer::AfterLambdas(const TExprNode::TPtr& input, TExprContext& ctx) {
     Y_UNUSED(ctx);
     bool matched = true;
@@ -1548,14 +1711,19 @@ bool TKqpStatisticsTransformer::AfterLambdas(const TExprNode::TPtr& input, TExpr
         InferStatisticsForStage(input, KqpStats);
     } else if (TCoFlatMapBase::Match(input.Get())) {
         InferStatisticsForFlatMap(input, KqpStats);
+        InvalidateChangedShuffleKeys(input, KqpStats);
+    } else if (input->IsCallable({"Map", "OrderedMap", "ExtractMembers"})) {
+        InvalidateChangedShuffleKeys(input, KqpStats);
     } else {
         matched = false;
     }
     return matched;
 }
 
-TAutoPtr<IGraphTransformer> CreateKqpStatisticsTransformer(const TIntrusivePtr<TKqpOptimizeContext>& kqpCtx,
-    TTypeAnnotationContext& typeCtx, const TKikimrConfiguration::TPtr& config, const TKqpProviderContext& pctx) {
+} // anonymous namespace
+
+TAutoPtr<IGraphTransformer> CreateKqpStatisticsTransformer(const TIntrusivePtr<NOpt::TKqpOptimizeContext>& kqpCtx,
+    TTypeAnnotationContext& typeCtx, const TKikimrConfiguration::TPtr& config, const NOpt::TKqpProviderContext& pctx) {
     return THolder<IGraphTransformer>(new TKqpStatisticsTransformer(kqpCtx, typeCtx, config, pctx));
 }
 

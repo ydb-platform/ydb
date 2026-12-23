@@ -7,7 +7,11 @@
 #include <ydb/core/tx/columnshard/engines/scheme/filtered_scheme.h>
 #include <ydb/core/tx/columnshard/tables_manager.h>
 
+#include <ydb/library/actors/struct_log/log_stack.h>
+
 #include <util/string/vector.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
 namespace NKikimr::NOlap::NNormalizer::NBrokenBlobs {
 
@@ -18,7 +22,8 @@ class TNormalizerResult: public INormalizerChanges {
 public:
     TNormalizerResult(THashMap<ui64, TPortionDataAccessor>&& portions, const std::shared_ptr<THashMap<ui64, ISnapshotSchema::TPtr>>& schemas)
         : BrokenPortions(std::move(portions))
-        , Schemas(schemas) {
+        , Schemas(schemas)
+    {
     }
 
     bool ApplyOnExecute(NTabletFlatExecutor::TTransactionContext& txc, const TNormalizationController& normController) const override {
@@ -27,9 +32,11 @@ public:
         TDbWrapper db(txc.DB, nullptr);
         for (auto&& [_, portionInfo] : BrokenPortions) {
             auto schema = Schemas->FindPtr(portionInfo.GetPortionInfo().GetPortionId());
-            AFL_VERIFY(!!schema)("portion_id", portionInfo.GetPortionInfo().GetPortionId());
-            AFL_CRIT(NKikimrServices::TX_COLUMNSHARD)("event", "portion_removed_as_broken")(
-                "portion_id", portionInfo.GetPortionInfo().GetAddress().DebugString());
+            YDB_LOG_VERIFY(!!schema,
+                {"portionId", portionInfo.GetPortionInfo().GetPortionId()});
+            YDB_LOG_CRIT("",
+                {"event", "portion_removed_as_broken"},
+                {"portionId", portionInfo.GetPortionInfo().GetAddress().DebugString()});
             auto copy = portionInfo.GetPortionInfo().MakeCopy();
             copy->SetRemoveSnapshot(TSnapshot(1, 1));
             db.WritePortion({}, *copy);
@@ -77,7 +84,8 @@ public:
         : TBase(actions, "CS::NORMALIZER")
         , NormContext(nCtx)
         , Schemas(std::move(schemas))
-        , PortionsByBlobId(portionsByBlobId) {
+        , PortionsByBlobId(portionsByBlobId)
+    {
     }
 
 protected:
@@ -88,16 +96,19 @@ protected:
         for (auto&& i : BrokenPortions) {
             readyPortions.emplace(i.first);
         }
-        NActors::TLogContextGuard lGuard = NActors::TLogContextBuilder::Build()("event", "broken_data_found");
+        YDB_LOG_CREATE_CONTEXT(
+            {"event", "broken_data_found"});
         for (auto&& i : PortionsByBlobId) {
             for (auto&& [_, p] : i.second) {
                 if (readyPortions.emplace(p.GetPortionInfo().GetPortionId()).second) {
                     auto it = Schemas->find(p.GetPortionInfo().GetPortionId());
-                    AFL_VERIFY(it != Schemas->end());
+                    YDB_LOG_VERIFY(it != Schemas->end());
                     auto restored = TReadPortionInfoWithBlobs::RestorePortion(p, blobs, it->second->GetIndexInfo());
                     auto restoredBatch = restored.RestoreBatch(*it->second, *it->second, {});
                     if (restoredBatch.IsFail()) {
-                        AFL_CRIT(NKikimrServices::TX_COLUMNSHARD)("portion", p.DebugString())("fail", restoredBatch.GetErrorMessage());
+                        YDB_LOG_CRIT("",
+                            {"portion", p.DebugString()},
+                            {"fail", restoredBatch.GetErrorMessage()});
                         BrokenPortions.emplace(p.GetPortionInfo().GetPortionId(), p);
                     }
                 }
@@ -110,14 +121,20 @@ protected:
     }
 
     virtual bool DoOnError(const TString& storageId, const TBlobRange& range, const IBlobsReadingAction::TErrorStatus& status) override {
-        NActors::TLogContextGuard lGuard = NActors::TLogContextBuilder::Build()("blob_id", range.GetBlobId().ToStringNew())(
-            "error", status.GetErrorMessage())("status", status.GetStatus())("event", "broken_blob_found")("storage_id", storageId);
-        AFL_VERIFY(status.GetStatus() == NKikimrProto::EReplyStatus::NODATA)("status", status.GetStatus());
+        YDB_LOG_CREATE_CONTEXT(
+            {"blobId", range.GetBlobId().ToStringNew()},
+            {"error", status.GetErrorMessage()},
+            {"status", status.GetStatus()},
+            {"event", "broken_blob_found"},
+            {"storageId", storageId});
+        YDB_LOG_VERIFY(status.GetStatus() == NKikimrProto::EReplyStatus::NODATA,
+            {"status", status.GetStatus()});
         auto itStorage = PortionsByBlobId.find(storageId);
-        AFL_VERIFY(itStorage != PortionsByBlobId.end());
+        YDB_LOG_VERIFY(itStorage != PortionsByBlobId.end());
         auto it = itStorage->second.find(range.GetBlobId());
-        AFL_VERIFY(it != itStorage->second.end());
-        AFL_CRIT(NKikimrServices::TX_COLUMNSHARD)("portion", it->second.GetPortionInfo().GetAddress().DebugString());
+        YDB_LOG_VERIFY(it != itStorage->second.end());
+        YDB_LOG_CRIT("",
+            {"portion", it->second.GetPortionInfo().GetAddress().DebugString()});
         BrokenPortions.emplace(it->second.GetPortionInfo().GetPortionId(), it->second);
         return true;
     }
@@ -137,7 +154,8 @@ public:
         const std::shared_ptr<THashMap<ui64, ISnapshotSchema::TPtr>>& schemas)
         : Blobs(std::move(blobs))
         , PortionsByBlobId(portionsByBlobId)
-        , Schemas(schemas) {
+        , Schemas(schemas)
+    {
     }
 
     void Start(const TNormalizationController& controller, const TNormalizationContext& nCtx) override {
@@ -174,11 +192,12 @@ INormalizerTask::TPtr TNormalizer::BuildTask(
             continue;
         }
         for (auto&& i : blobsByStorage) {
-            AFL_VERIFY(i.first == NBlobOperations::TGlobal::DefaultStorageId)("details", "Invalid storage for normalizer")(
-                "storage_id", i.first);
+            YDB_LOG_VERIFY(i.first == NBlobOperations::TGlobal::DefaultStorageId,
+                {"details", "Invalid storage for normalizer"},
+                {"storageId", i.first});
             for (auto&& b : i.second) {
                 portionByBlobId[i.first].emplace(b.BlobId, portion);
-                AFL_VERIFY(blobIds[i.first].emplace(b).second);
+                YDB_LOG_VERIFY(blobIds[i.first].emplace(b).second);
             }
         }
     }

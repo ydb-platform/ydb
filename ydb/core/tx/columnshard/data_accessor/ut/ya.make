@@ -2,6 +2,7 @@ UNITTEST_FOR(ydb/core/tx/columnshard/data_accessor)
 
 SRCS(
     ut_manager.cpp
+    ut_cache_consumers.cpp
 )
 
 PEERDIR(
@@ -9,6 +10,7 @@ PEERDIR(
     ydb/core/tx/columnshard/hooks/testing
     ydb/core/tx/columnshard/test_helper
     ydb/core/tx/columnshard/engines/portions
+    ydb/core/tx/columnshard/engines/protos
     ydb/core/tx/general_cache/usage
     ydb/library/yverify_stream
     ydb/core/tx/columnshard

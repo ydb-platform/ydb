@@ -14,9 +14,11 @@
 #include <yql/essentials/providers/common/gateway/yql_provider_gateway.h>
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 #include <yql/essentials/core/yql_data_provider.h>
+#include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/core/yql_execution.h>
 #include <yql/essentials/core/file_storage/storage.h>
+#include <yql/essentials/minikql/runtime_settings/runtime_settings.h>
 #include <yql/essentials/public/langver/yql_langver.h>
 
 #include <yt/cpp/mapreduce/interface/common.h>
@@ -108,12 +110,15 @@ public:
         OPTION_FIELD(TString, UserName)
         OPTION_FIELD(TOperationProgressWriter, ProgressWriter)
         OPTION_FIELD(TYqlOperationOptions, OperationOptions)
+        OPTION_FIELD(TCredentials::TPtr, Credentials)
         OPTION_FIELD(TIntrusivePtr<IRandomProvider>, RandomProvider)
         OPTION_FIELD(TIntrusivePtr<ITimeProvider>, TimeProvider)
         OPTION_FIELD(TStatWriter, StatWriter)
         OPTION_FIELD_DEFAULT(bool, CreateOperationTracker, true)
         OPTION_FIELD_DEFAULT(TQContext, QContext, {})
         OPTION_FIELD_DEFAULT(IYtFullCapture::TPtr, FullCapture, nullptr)
+        OPTION_FIELD(TSecureTmpStatePtr, UseSecureTmp)
+        OPTION_FIELD(TString, MrJobLabel)
     };
 
     //////////////////////////////////////////////////////////////
@@ -217,6 +222,7 @@ public:
         OPTION_FIELD(TVector<TTableReq>, Tables)
         OPTION_FIELD(TYtSettings::TConstPtr, Config)
         OPTION_FIELD_DEFAULT(bool, ReadOnly, false)
+        OPTION_FIELD_DEFAULT(bool, PassiveExecution, false)
         OPTION_FIELD_DEFAULT(ui32, Epoch, 0)
     };
 
@@ -225,6 +231,8 @@ public:
             TYtTableMetaInfo::TPtr Meta;
             TYtTableStatInfo::TPtr Stat;
             bool WriteLock = false;
+            bool SymlinkLock = false;
+            bool ReferenceLock = false;
         };
         TVector<TTableData> Data;
     };
@@ -261,6 +269,9 @@ public:
         OPTION_FIELD(TSecureParams, SecureParams)
         OPTION_FIELD_DEFAULT(NUdf::ELogLevel, RuntimeLogLevel, NUdf::ELogLevel::Info)
         OPTION_FIELD_DEFAULT(TLangVersion, LangVer, UnknownLangVersion)
+        OPTION_FIELD_DEFAULT(TRuntimeSettings::TConstPtr, RuntimeSettings, MakeRuntimeSettings())
+        OPTION_FIELD_DEFAULT(NKikimr::NUdf::EBridgeMode, BridgeMode, NKikimr::NUdf::EBridgeMode::None)
+        OPTION_FIELD_DEFAULT(TString, BridgeBinaryPath, TString())
     };
 
     struct TTableRangeResult : public NCommon::TOperationResult {
@@ -358,6 +369,7 @@ public:
         {
         }
 
+        OPTION_FIELD_DEFAULT(bool, SkipFmr, false)
         OPTION_FIELD(TUserDataTable, UserDataBlocks)
         OPTION_FIELD(TUdfModulesTable, UdfModules)
         OPTION_FIELD(IUdfResolver::TPtr, UdfResolver)
@@ -372,10 +384,14 @@ public:
         OPTION_FIELD(TSecureParams, SecureParams)
         OPTION_FIELD_DEFAULT(NUdf::ELogLevel, RuntimeLogLevel, NUdf::ELogLevel::Info)
         OPTION_FIELD_DEFAULT(TLangVersion, LangVer, UnknownLangVersion)
+        OPTION_FIELD_DEFAULT(TRuntimeSettings::TConstPtr, RuntimeSettings, MakeRuntimeSettings())
+        OPTION_FIELD_DEFAULT(NKikimr::NUdf::EBridgeMode, BridgeMode, NKikimr::NUdf::EBridgeMode::None)
+        OPTION_FIELD_DEFAULT(TString, BridgeBinaryPath, TString())
         OPTION_FIELD(TVector<TString>, LayersPaths)
     };
 
     struct TResOrPullResult : public NCommon::TOperationResult {
+        bool FmrFallback = false;
         TString Data;
     };
 
@@ -401,11 +417,17 @@ public:
         OPTION_FIELD(TSecureParams, SecureParams)
         OPTION_FIELD_DEFAULT(NUdf::ELogLevel, RuntimeLogLevel, NUdf::ELogLevel::Info)
         OPTION_FIELD_DEFAULT(TLangVersion, LangVer, UnknownLangVersion)
+        OPTION_FIELD_DEFAULT(TRuntimeSettings::TConstPtr, RuntimeSettings, MakeRuntimeSettings())
+        OPTION_FIELD_DEFAULT(NKikimr::NUdf::EBridgeMode, BridgeMode, NKikimr::NUdf::EBridgeMode::None)
+        OPTION_FIELD_DEFAULT(TString, BridgeBinaryPath, TString())
         OPTION_FIELD_DEFAULT(TSet<TString>, AdditionalSecurityTags, {})
         OPTION_FIELD(TVector<TString>, LayersPaths)
+        OPTION_FIELD_DEFAULT(bool, SkipFmr, false)
     };
 
     struct TRunResult : public NCommon::TOperationResult {
+        // Ask the query thread to retry Run with SkipFmr enabled.
+        bool FmrFallback = false;
         // Return pair of table name, table stat for each output table
         TVector<std::pair<TString, TYtTableStatInfo::TPtr>> OutTableStats;
     };
@@ -451,6 +473,9 @@ public:
         OPTION_FIELD(TSecureParams, SecureParams)
         OPTION_FIELD_DEFAULT(NUdf::ELogLevel, RuntimeLogLevel, NUdf::ELogLevel::Info)
         OPTION_FIELD_DEFAULT(TLangVersion, LangVer, UnknownLangVersion)
+        OPTION_FIELD_DEFAULT(TRuntimeSettings::TConstPtr, RuntimeSettings, MakeRuntimeSettings())
+        OPTION_FIELD_DEFAULT(NKikimr::NUdf::EBridgeMode, BridgeMode, NKikimr::NUdf::EBridgeMode::None)
+        OPTION_FIELD_DEFAULT(TString, BridgeBinaryPath, TString())
     };
 
     struct TCalcResult : public NCommon::TOperationResult {
@@ -467,6 +492,7 @@ public:
         {
         }
 
+        OPTION_FIELD_DEFAULT(bool, SkipFmr, false)
         OPTION_FIELD(TMaybe<ui32>, PublicId)
         OPTION_FIELD(TYqlRowSpecInfo::TPtr, DestinationRowSpec)
         OPTION_FIELD(TYtSettings::TConstPtr, Config)
@@ -476,6 +502,7 @@ public:
     };
 
     struct TPublishResult : public NCommon::TOperationResult {
+        bool FmrFallback = false;
     };
 
     //////////////////////////////////////////////////////////////
@@ -511,10 +538,35 @@ public:
         }
 
         OPTION_FIELD(TYtSettings::TConstPtr, Config)
-        OPTION_FIELD(TVector<TClusterAndPath>, Pathes)
+        OPTION_FIELD(TVector<TClusterAndPath>, Paths)
     };
 
     struct TDropTrackablesResult : public NCommon::TOperationResult {
+    };
+
+    //////////////////////////////////////////////////////////////
+
+    struct TUnlockTablesOptions : public TCommonOptions {
+        using TSelf = TUnlockTablesOptions;
+
+        struct TUnlockTable
+        {
+            TString Cluster;
+            TString Path;
+            ui32 Epoch;
+            bool Anonymous;
+        };
+
+        TUnlockTablesOptions(const TString& sessionId)
+            : TCommonOptions(sessionId)
+        {
+        }
+
+        OPTION_FIELD(TYtSettings::TConstPtr, Config)
+        OPTION_FIELD(TVector<TUnlockTable>, Tables)
+    };
+
+    struct TUnlockTablesResult : public NCommon::TOperationResult {
     };
 
     //////////////////////////////////////////////////////////////
@@ -753,6 +805,30 @@ public:
         TVector<TString> LocalFiles;
     };
 
+    struct TFileWithMd5 {
+        TString Path;
+        TString Md5;
+        TMaybe<TString> RemotePath;
+        TMaybe<TString> RemoteTx;
+    };
+
+    struct TUploadFilesToCacheOptions : public TCommonOptions {
+        using TSelf = TUploadFilesToCacheOptions;
+
+        TUploadFilesToCacheOptions(const TString& sessionId)
+            : TCommonOptions(sessionId)
+        {
+        }
+
+        OPTION_FIELD(TString, Cluster)
+        OPTION_FIELD(TVector<TFileWithMd5>, Files)
+        OPTION_FIELD(TYtSettings::TConstPtr, Config)
+    };
+
+    struct TUploadFilesToCacheResult: public NCommon::TOperationResult {
+        TVector<TFileWithMd5> Files;
+    };
+
 public:
     virtual ~IYtGateway() = default;
 
@@ -789,6 +865,8 @@ public:
 
     virtual NThreading::TFuture<TCommitResult> Commit(TCommitOptions&& options) = 0;
 
+    virtual NThreading::TFuture<TUnlockTablesResult> UnlockTables(TUnlockTablesOptions&& options) = 0;
+
     virtual NThreading::TFuture<TDropTrackablesResult> DropTrackables(TDropTrackablesOptions&& options) = 0;
 
     virtual NThreading::TFuture<TLayersSnapshotResult> SnapshotLayers(TSnapshotLayersOptions&& options) = 0;
@@ -800,6 +878,7 @@ public:
 
     virtual TString GetDefaultClusterName() const = 0;
     virtual TString GetClusterServer(const TString& cluster) const = 0;
+    virtual TString GetClusterYtName(const TString& cluster) const = 0;
     virtual NYT::TRichYPath GetRealTable(const TString& sessionId, const TString& cluster, const TString& table, ui32 epoch, const TString& tmpFolder, bool temp, bool anonymous) const = 0;
     virtual NYT::TRichYPath GetWriteTable(const TString& sessionId, const TString& cluster, const TString& table, const TString& tmpFolder) const = 0;
 
@@ -825,6 +904,8 @@ public:
     virtual NThreading::TFuture<TDownloadTableResult> DownloadTable(TDownloadTableOptions&& options) = 0;
 
     virtual IYtTokenResolver::TPtr GetYtTokenResolver() const = 0;
+
+    virtual NThreading::TFuture<TUploadFilesToCacheResult> UploadFilesToCache(TUploadFilesToCacheOptions&& options) = 0;
 };
 
 }

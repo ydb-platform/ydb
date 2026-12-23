@@ -63,7 +63,7 @@ bool TTableMountInfo::IsChaosReplica() const
     return TypeFromId(UpstreamReplicaId) == EObjectType::ChaosTableReplica;
 }
 
-TTabletInfoPtr TTableMountInfo::GetTabletByIndexOrThrow(int tabletIndex) const
+TTabletInfoPtr TTableMountInfo::GetTabletByIndexOrThrow(i64 tabletIndex) const
 {
     if (tabletIndex < 0 || tabletIndex >= std::ssize(Tablets)) {
         if (Tablets.empty()) {
@@ -80,6 +80,17 @@ TTabletInfoPtr TTableMountInfo::GetTabletByIndexOrThrow(int tabletIndex) const
             tabletIndex);
     }
     return Tablets[tabletIndex];
+}
+
+TTabletInfoPtr TTableMountInfo::FindTabletById(TTabletId id) const
+{
+    for (const auto& tablet : Tablets) {
+        if (tablet->TabletId == id) {
+            return tablet;
+        }
+    }
+
+    return {};
 }
 
 int TTableMountInfo::GetTabletIndexForKey(TUnversionedValueRange key) const
@@ -127,11 +138,12 @@ TErrorOr<TTabletInfoPtr> TTableMountInfo::GetRandomMountedTablet() const
 
     if (MountedTablets.empty()) {
         auto error = TError(NTabletClient::EErrorCode::TabletNotMounted,
-            "Table %v has no mounted tablets",
-            Path);
+            "%v %v has no mounted tablets",
+            IsHunkStorage() ? "Hunk storage" : "Table",
+            IsHunkStorage() ? PhysicalPath : Path);
         if (!Tablets.empty()) {
             // NB: For cache invalidation.
-            error <<= TErrorAttribute("tablet_id", Tablets[0]->TabletId);
+            error.Add("tablet_id", Tablets[0]->TabletId);
         }
 
         return error;
@@ -189,6 +201,11 @@ void TTableMountInfo::ValidateReplicationLog() const
     }
 }
 
+bool TTableMountInfo::IsUsingHunkStorage() const
+{
+    return HunkStorageId && (IsOrdered() || IsPhysicallyLog());
+}
+
 TTableMountInfoPtr TTableMountInfo::Clone() const
 {
     return New<TTableMountInfo>(*this);
@@ -232,16 +249,6 @@ void TTabletRedirectionHint::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("reshard_redirection_hint", &TThis::ReshardRedirectionHint)
         .Default();
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-void TUnfoldedColumns::Persist(const TStreamPersistenceContext& context)
-{
-    using NYT::Persist;
-
-    Persist(context, TableColumn);
-    Persist(context, IndexColumn);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

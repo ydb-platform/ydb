@@ -6,6 +6,95 @@ namespace NYT::NProfiling {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TSolomonRegistryConfigPtr TSolomonRegistryConfig::ApplyDynamic(
+    const TSolomonRegistryDynamicConfigPtr& dynamicConfig) const
+{
+    auto result = New<TSolomonRegistryConfig>();
+    result->EnableRseq = EnableRseq;
+    NYTree::UpdateYsonStructField(result->EnableRseq, dynamicConfig->EnableRseq);
+    result->Postprocess();
+    return result;
+}
+
+void TSolomonRegistryConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("enable_rseq", &TThis::EnableRseq)
+        .Default(false);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TSolomonRegistryDynamicConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("enable_rseq", &TThis::EnableRseq)
+        .Default();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TSolomonExporterMetricsAllowDenyRule::Register(TRegistrar registrar)
+{
+    registrar.Parameter("allow_prefixes", &TThis::AllowPrefixes)
+        .Default();
+    registrar.Parameter("deny_prefixes", &TThis::DenyPrefixes)
+        .Default();
+
+    registrar.Postprocessor([] (TThis* config) {
+        if (!config->AllowPrefixes.empty() && !config->DenyPrefixes.empty()) {
+            THROW_ERROR_EXCEPTION("\"allow_prefixes\" and \"deny_prefixes\" are mutually exclusive");
+        }
+    });
+}
+
+bool TSolomonExporterMetricsAllowDenyRule::Empty() const
+{
+    return AllowPrefixes.empty() && DenyPrefixes.empty();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TSolomonExporterMetricsAllowDenyRules::Register(TRegistrar registrar)
+{
+    registrar.Parameter("shards", &TThis::Shards)
+        .Default();
+    registrar.Parameter("global", &TThis::Global)
+        .Default();
+}
+
+bool TSolomonExporterMetricsAllowDenyRules::Empty() const
+{
+    return Shards.empty() && Global.Empty();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TSolomonExporterDynamicConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("thread_pool_size", &TThis::ThreadPoolSize)
+        .Default();
+    registrar.Parameter("thread_pool_polling_period", &TThis::ThreadPoolPollingPeriod)
+        .Default();
+    registrar.Parameter("metrics_allow_deny_rules", &TThis::MetricsAllowDenyRules)
+        .Default();
+    registrar.Parameter("window_size", &TThis::WindowSize)
+        .Default()
+        .GreaterThan(0);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TSolomonExporterConfigPtr TSolomonExporterConfig::ApplyDynamic(
+    const TSolomonExporterDynamicConfigPtr& dynamicConfig) const
+{
+    auto result = CloneYsonStruct(MakeStrong(this));
+    NYTree::UpdateYsonStructField(result->ThreadPoolSize, dynamicConfig->ThreadPoolSize);
+    NYTree::UpdateYsonStructField(result->ThreadPoolPollingPeriod, dynamicConfig->ThreadPoolPollingPeriod);
+    result->Postprocess();
+    return result;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TShardConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("filter", &TThis::Filter)
@@ -22,6 +111,9 @@ void TShardConfig::Register(TRegistrar registrar)
 
 void TSolomonExporterConfig::Register(TRegistrar registrar)
 {
+    registrar.Parameter("enable", &TThis::Enable)
+        .Default(true);
+
     registrar.Parameter("grid_step", &TThis::GridStep)
         .Default(TDuration::Seconds(5));
 
@@ -29,7 +121,8 @@ void TSolomonExporterConfig::Register(TRegistrar registrar)
         .Default(TDuration::Minutes(5));
 
     registrar.Parameter("window_size", &TThis::WindowSize)
-        .Default(12);
+        .Default(12)
+        .GreaterThan(0);
 
     registrar.Parameter("thread_pool_size", &TThis::ThreadPoolSize)
         .Default(1);
@@ -145,7 +238,7 @@ void TSolomonExporterConfig::Register(TRegistrar registrar)
     });
 }
 
-TShardConfigPtr TSolomonExporterConfig::MatchShard(const std::string& sensorName)
+TShardConfigPtr TSolomonExporterConfig::MatchShard(TStringBuf sensorName)
 {
     TShardConfigPtr matchedShard;
     int matchSize = -1;

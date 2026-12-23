@@ -3,6 +3,8 @@
 #include <ydb/core/blobstorage/vdisk/common/blobstorage_dblogcutter.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_SYNCER
+
 namespace NKikimr {
 
     ////////////////////////////////////////////////////////////////////////
@@ -13,7 +15,7 @@ namespace NKikimr {
     {}
 
     std::unique_ptr<TEvSyncerCommit> TEvSyncerCommit::Local(ELocalState state, TVDiskEternalGuid guid) {
-        auto msg = std::make_unique<TEvSyncerCommit>();
+        auto msg = NActors::MakeEventUnique<TEvSyncerCommit>();
         msg->Modif = ELocalGuid;
         msg->LocalGuidInfo.SetState(state);
         msg->LocalGuidInfo.SetGuid(guid);
@@ -21,7 +23,7 @@ namespace NKikimr {
     }
 
     std::unique_ptr<TEvSyncerCommit> TEvSyncerCommit::LocalFinal(TVDiskEternalGuid guid, ui64 dbBirthLsn) {
-        auto msg = std::make_unique<TEvSyncerCommit>();
+        auto msg = NActors::MakeEventUnique<TEvSyncerCommit>();
         msg->Modif = ELocalGuid;
         msg->LocalGuidInfo.SetState(TLocalVal::Final);
         msg->LocalGuidInfo.SetGuid(guid);
@@ -31,7 +33,7 @@ namespace NKikimr {
 
     std::unique_ptr<TEvSyncerCommit> TEvSyncerCommit::Remote(const TVDiskID &vdisk,
                                                      const NSyncer::TPeerSyncState &p) {
-        auto msg = std::make_unique<TEvSyncerCommit>();
+        auto msg = NActors::MakeEventUnique<TEvSyncerCommit>();
         msg->Modif = EVDiskEntry;
         msg->VDiskId = vdisk;
         p.Serialize(msg->VDiskEntry);
@@ -42,7 +44,7 @@ namespace NKikimr {
                                                      ESyncState state,
                                                      TVDiskEternalGuid guid,
                                                      void *cookie) {
-        auto msg = std::make_unique<TEvSyncerCommit>();
+        auto msg = NActors::MakeEventUnique<TEvSyncerCommit>();
         msg->Modif = EVDiskEntry;
         msg->VDiskId = vdisk;
         msg->Cookie = cookie;
@@ -132,9 +134,7 @@ namespace NKikimr {
             if (EnableSelfCommit) {
                 ScheduleWakeup(ctx);
             } else {
-                LOG_WARN(ctx, NKikimrServices::BS_SYNCER,
-                    VDISKP(SyncerCtx->VCtx->VDiskLogPrefix,
-                        "SelfCommit in TSyncerCommitter is disabled"));
+                YDB_LOG_WARN_CTX(ctx, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix, "SelfCommit in TSyncerCommitter is disabled"));
             }
             TThis::Become(&TThis::StateFunc);
         }
@@ -146,9 +146,10 @@ namespace NKikimr {
             TRcBuf data = TRcBuf(State.Serialize());
             size_t dataSize = data.size();
             TLsnSeg seg = SyncerCtx->LsnMngr->AllocLsnForLocalUse();
-            auto msg = std::make_unique<NPDisk::TEvLog>(SyncerCtx->PDiskCtx->Dsk->Owner,
+            auto msg = NActors::MakeEventUnique<NPDisk::TEvLog>(SyncerCtx->PDiskCtx->Dsk->Owner,
                 SyncerCtx->PDiskCtx->Dsk->OwnerRound, TLogSignature::SignatureSyncerState,
-                commitRec, data, seg, nullptr);
+                commitRec, data, seg, nullptr, TWriteSource::SyncerCommit,
+                NPDisk::TEvLog::TCallback());
             SyncerCtx->MonGroup.SyncerLoggedBytes() += dataSize;
             ++SyncerCtx->MonGroup.SyncerLoggerRecords();
             ctx.Send(SyncerCtx->LoggerId, msg.release());
@@ -175,7 +176,7 @@ namespace NKikimr {
 
             // reply committed on all writes completed
             for (const auto &x: InFly){
-                ctx.Send(x.ActorId, new TEvSyncerCommitDone(x.Cookie));
+                ctx.Send(x.ActorId, NActors::NewEvent<TEvSyncerCommitDone>(x.Cookie));
             }
             InFly.clear();
 
@@ -185,7 +186,7 @@ namespace NKikimr {
             LastCommitTime = TAppData::TimeProvider->Now();
 
             // send signal to RecoveryLogCutter
-            ctx.Send(SyncerCtx->LogCutterId, new TEvVDiskCutLog(TEvVDiskCutLog::Syncer, CurEntryPointLsn));
+            ctx.Send(SyncerCtx->LogCutterId, NActors::NewEvent<TEvVDiskCutLog>(TEvVDiskCutLog::Syncer, CurEntryPointLsn));
 
             // run another commit if required
             if (!Delayed.empty()) {
@@ -199,12 +200,12 @@ namespace NKikimr {
         void SelfCommit(const TActorContext &ctx) {
             // send commit to ourselves
             SelfCommitInProgress = true;
-            ctx.Send(ctx.SelfID, new TEvSyncerCommit());
+            ctx.Send(ctx.SelfID, NActors::NewEvent<TEvSyncerCommit>());
         }
 
         void ScheduleWakeup(const TActorContext &ctx) {
             WakeupScheduled = true;
-            ctx.Schedule(AdvanceEntryPointTimeout, new TEvents::TEvWakeup());
+            ctx.Schedule(AdvanceEntryPointTimeout, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Handle(NPDisk::TEvCutLog::TPtr &ev, const TActorContext &ctx) {

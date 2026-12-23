@@ -1,3 +1,4 @@
+#include <yql/essentials/core/langver/feature.gen.h>
 #include <yql/essentials/public/langver/yql_langver.h>
 #include <yql/essentials/public/udf/udf_helpers.h>
 #include <yql/essentials/public/udf/udf_type_ops.h>
@@ -53,7 +54,7 @@ ui64 GetFailProbability() {
 }
 
 bool ShouldFailOnInvalidRegexp(const std::string_view regexp, NYql::TLangVersion currentLangVersion) {
-    if (currentLangVersion >= NYql::MakeLangVersion(2025, 3)) {
+    if (currentLangVersion >= NYql::NFeature::ValidateRegexp.MinLangVer) {
         return true;
     }
     THashType hash = GetStringHash(regexp) % 100;
@@ -235,11 +236,11 @@ private:
                     anchor = RE2::ANCHOR_BOTH;
                     [[fallthrough]];
                 case GREP:
-                    return TUnboxedValuePod(Regexp_->Match(piece, 0, input.size(), anchor, nullptr, 0));
+                    return TUnboxedValuePod(Regexp_->Match(piece, 0, input.size(), anchor, /*submatch=*/nullptr, 0));
                 case CAPTURE: {
                     const int count = Regexp_->NumberOfCapturingGroups() + 1;
                     TUnboxedValue* items = nullptr;
-                    const auto result = valueBuilder->NewArray(RegexpGroups_.Names.size(), items);
+                    auto result = valueBuilder->NewArray(RegexpGroups_.Names.size(), items);
                     if (Regexp_->Match(piece, 0, input.size(), anchor, Captured_.get(), count)) {
                         for (int i = 0; i < count; ++i) {
                             if (!Captured_[i].empty()) {
@@ -324,7 +325,7 @@ TOptionsSchema MakeOptionsSchema(::NKikimr::NUdf::IFunctionTypeInfoBuilder& buil
     TOptionsSchema ret;
     auto structBuilder = builder.Struct(EOptionsField::Count);
 #define FIELD_HANDLE(name, index, type, ...) structBuilder->AddField<type>(TStringRef::Of(#name), &ret.Indices[index]);
-    OPTIONS_MAP(FIELD_HANDLE)
+    OPTIONS_MAP(FIELD_HANDLE) // NOLINT(readability-container-data-pointer)
 #undef FIELD_HANDLE
 
     ret.StructType = structBuilder->Build();
@@ -397,7 +398,7 @@ template <bool posix>
 class TIsValidRegexp: public TBoxedValue {
 public:
     explicit TIsValidRegexp(const TOptionsSchema optionsSchema)
-        : OptionsSchema_(std::move(optionsSchema))
+        : OptionsSchema_(optionsSchema)
     {
     }
 
@@ -447,6 +448,31 @@ public:
 private:
     const TOptionsSchema OptionsSchema_;
 };
+
+SIMPLE_UDF_OPTIONS(TPatternFromLikeSpark, char*(char*, char*), builder.SetMinLangVer(NYql::NFeature::SparkTranslator.MinLangVer);) {
+    TStringBuf pattern(args[0].AsStringRef());
+    const TStringBuf escape(args[1].AsStringRef());
+    Y_ENSURE(GetNumberOfUTF8Chars(escape) == 1, "LIKE escape must be a single character");
+    TStringBuilder result;
+    result << "(?s)";
+    while (!pattern.empty()) {
+        if (pattern.StartsWith(escape)) {
+            pattern.Skip(escape.size());
+            Y_ENSURE(!pattern.empty(), "LIKE pattern must not end with the escape character");
+            const size_t length = pattern.StartsWith(escape) ? escape.size() : 1;
+            Y_ENSURE(pattern.StartsWith(escape) || pattern.front() == '%' || pattern.front() == '_',
+                     "LIKE escape must precede %, _ or the escape character");
+            result << RE2::QuoteMeta(StringPiece(pattern.data(), length));
+            pattern.Skip(length);
+        } else {
+            const char character = pattern.front();
+            result << (character == '%' ? TString(".*") : character == '_' ? TString(".")
+                                                                           : TString(RE2::QuoteMeta(StringPiece(&character, 1))));
+            pattern.Skip(1);
+        }
+    }
+    return valueBuilder->NewString(result);
+}
 
 SIMPLE_UDF_WITH_OPTIONAL_ARGS(TPatternFromLike, char*(char*, TOptional<char*>), 1) {
     const std::string_view input(args[0].AsStringRef());
@@ -529,12 +555,43 @@ public:
     void GetAllFunctions(IFunctionsSink& sink) const final {
         sink.Add(TRe2Udf::Name(TRe2Udf::EMode::MATCH));
         sink.Add(TRe2Udf::Name(TRe2Udf::EMode::GREP));
-        sink.Add(TRe2Udf::Name(TRe2Udf::EMode::CAPTURE))->SetTypeAwareness();
+        auto capture = sink.Add(TRe2Udf::Name(TRe2Udf::EMode::CAPTURE));
+        capture->SetTypeAwareness();
+        capture->SetPolyArgs(R"(
+            [[
+                [];
+                {
+                    type=["CallableType";[];
+                        [["UniversalStructType"]];
+                        [[["OptionalType";["DataType";"String"]]]]
+                    ];
+                    runConfig=["TupleType";[
+                        ["DataType";"String"];
+                        ["OptionalType";["StructType";[
+                            ["CaseSensitive";["DataType";"Bool"]];
+                            ["DotNl";["DataType";"Bool"]];
+                            ["Literal";["DataType";"Bool"]];
+                            ["LogErrors";["DataType";"Bool"]];
+                            ["LongestMatch";["DataType";"Bool"]];
+                            ["MaxMem";["DataType";"Uint64"]];
+                            ["NeverCapture";["DataType";"Bool"]];
+                            ["NeverNl";["DataType";"Bool"]];
+                            ["OneLine";["DataType";"Bool"]];
+                            ["PerlClasses";["DataType";"Bool"]];
+                            ["PosixSyntax";["DataType";"Bool"]];
+                            ["Utf8";["DataType";"Bool"]];
+                            ["WordBoundary";["DataType";"Bool"]]
+                        ]]]
+                    ]]
+                }
+            ]]
+        )");
         sink.Add(TRe2Udf::Name(TRe2Udf::EMode::REPLACE));
         sink.Add(TRe2Udf::Name(TRe2Udf::EMode::COUNT));
         sink.Add(TRe2Udf::Name(TRe2Udf::EMode::FIND_AND_CONSUME));
         sink.Add(TEscape::Name());
         sink.Add(TPatternFromLike::Name());
+        sink.Add(TPatternFromLikeSpark::Name());
         sink.Add(TOptions::Name());
         sink.Add(TIsValidRegexp<posix>::Name());
     }
@@ -634,6 +691,7 @@ public:
         } else if (!(
                        TEscape::DeclareSignature(name, userType, builder, typesOnly) ||
                        TPatternFromLike::DeclareSignature(name, userType, builder, typesOnly) ||
+                       TPatternFromLikeSpark::DeclareSignature(name, userType, builder, typesOnly) ||
                        TOptions::DeclareSignature(name, userType, builder, typesOnly) ||
                        TIsValidRegexp<posix>::DeclareSignature(name, userType, builder, typesOnly))) {
             builder.SetError(

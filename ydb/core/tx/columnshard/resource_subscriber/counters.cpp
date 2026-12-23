@@ -4,7 +4,6 @@
 
 namespace NKikimr::NOlap::NResourceBroker::NSubscribe {
 
-
 std::shared_ptr<TSubscriberTypeCounters> TSubscriberCounters::GetTypeCounters(const TString& resourceType) {
     TGuard lock(Mutex);
     auto it = ResourceTypeCounters.find(resourceType);
@@ -29,7 +28,6 @@ TSubscriberTypeCounters::TSubscriberTypeCounters(const TSubscriberCounters& owne
     ReplyBytes = TBase::GetDeriviative("Replies/Bytes");
 
     BytesAllocated = TBase::GetValueAutoAggregationsClient("Allocated/Bytes");
-    CountAllocated = TBase::GetValueAutoAggregationsClient("Allocated/Count");
 }
 
-}
+}   // namespace NKikimr::NOlap::NResourceBroker::NSubscribe

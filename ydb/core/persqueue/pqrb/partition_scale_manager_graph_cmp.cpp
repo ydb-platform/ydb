@@ -1,11 +1,13 @@
 #include "partition_scale_manager_graph_cmp.h"
 
+#include <absl/container/flat_hash_map.h>
 #include <format>
 
 namespace NKikimr::NPQ::NMirror {
 
-    static std::unordered_map<ui32, const NYdb::NTopic::TPartitionInfo*> BuildPartitionIndexMap(const std::span<const NYdb::NTopic::TPartitionInfo> source) {
-        std::unordered_map<ui32, const NYdb::NTopic::TPartitionInfo*> result;
+    static absl::flat_hash_map<ui32, const NYdb::NTopic::TPartitionInfo*> BuildPartitionIndexMap(const std::span<const NYdb::NTopic::TPartitionInfo> source) {
+        absl::flat_hash_map<ui32, const NYdb::NTopic::TPartitionInfo*> result;
+        result.reserve(source.size());
         for (const auto& partition : source) {
             result.emplace(partition.GetPartitionId(), &partition);
         }
@@ -14,6 +16,7 @@ namespace NKikimr::NPQ::NMirror {
 
     static std::optional<TRootPartitionsMismatch> CompareRootPartitionGraphs(const TPartitionGraph& target, const std::span<const NYdb::NTopic::TPartitionInfo> source) {
         std::vector<ui32> missingRootPartitionsIds;
+        missingRootPartitionsIds.reserve(source.size());
         for (const auto& partition : source) {
             if (!partition.GetParentPartitionIds().empty()) {
                 continue;
@@ -66,7 +69,9 @@ namespace NKikimr::NPQ::NMirror {
                     .Error = std::format("Missing partition #{} in the source topic description", id),
                 };
             }
-            AFL_ENSURE(sourceIt->second != nullptr)("d", "BuildPartitionIndexMap invariant failed")("id", id);
+            YDB_LOG_ENSURE(sourceIt->second != nullptr,
+                {"d", "BuildPartitionIndexMap invariant failed"},
+                {"id", id});
         }
 
         // Target topic has a set [0, ..., firstMissingRootPartitionId) of root partitions.
@@ -74,15 +79,18 @@ namespace NKikimr::NPQ::NMirror {
         std::vector<TPartitionWithBounds> alterRootPartitions;
         alterRootPartitions.reserve(lastMissingRootPartitionId + 1);
         for (ui32 id = 0; id <= lastMissingRootPartitionId; ++id) {
-            const NYdb::NTopic::TPartitionInfo& sourcePartitionInfo = *sourcePartitionIndexMap.at(id);
+            const auto* sourcePartitionInfo = sourcePartitionIndexMap.at(id);
+            YDB_LOG_ENSURE(sourcePartitionInfo != nullptr,
+                {"d", "BuildPartitionIndexMap invariant failed"},
+                {"id", id});
             const auto* targetNode = target.GetPartition(id);
             const bool newPart = targetNode == nullptr;
 
             TPartitionWithBounds part = TPartitionWithBounds{
                 .Id = id,
                 .Action = newPart ? EPartitionAction::Create : EPartitionAction::Modify,
-                .FromBound = sourcePartitionInfo.GetFromBound(),
-                .ToBound = sourcePartitionInfo.GetToBound(),
+                .FromBound = sourcePartitionInfo->GetFromBound(),
+                .ToBound = sourcePartitionInfo->GetToBound(),
             };
             alterRootPartitions.push_back(std::move(part));
         }

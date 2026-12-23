@@ -1,0 +1,5 @@
+SELECT
+    ToBytes(operand) AS result
+FROM
+    Input
+;

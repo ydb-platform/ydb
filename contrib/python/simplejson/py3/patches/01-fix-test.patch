@@ -1,0 +1,15 @@
+--- contrib/python/simplejson/py3/simplejson/tests/test_free_threading.py	(index)
++++ contrib/python/simplejson/py3/simplejson/tests/test_free_threading.py	(working tree)
+@@ -13 +13 @@ import simplejson
+-from simplejson.tests._helpers import skip_if_speedups_missing
++from ._helpers import skip_if_speedups_missing
+--- contrib/python/simplejson/py3/simplejson/tests/test_speedups.py	(index)
++++ contrib/python/simplejson/py3/simplejson/tests/test_speedups.py	(working tree)
+@@ -8 +8 @@ from simplejson.compat import PY3, long_type, b
+-from simplejson.tests._helpers import has_speedups, skip_if_speedups_missing
++from ._helpers import has_speedups, skip_if_speedups_missing
+--- contrib/python/simplejson/py3/simplejson/tests/test_subinterpreters.py	(index)
++++ contrib/python/simplejson/py3/simplejson/tests/test_subinterpreters.py	(working tree)
+@@ -11 +11 @@ from unittest import TestCase
+-from simplejson.tests._helpers import skip_if_speedups_missing
++from ._helpers import skip_if_speedups_missing

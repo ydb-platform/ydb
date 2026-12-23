@@ -36,24 +36,43 @@ def parse_args(argv):
     return parsed + [argv[i + 1 :]]
 
 
-def fix_cmd_line(error_prone_tool, cmd):
+def read_classpath(path):
+    if not path.startswith('@'):
+        return path
+    try:
+        with open(path[1:]) as classpath_file:
+            classpath = classpath_file.read().strip()
+    except FileNotFoundError as error:
+        raise ValueError(
+            'Error Prone classpath file not found: {}. '
+            'The contrib must be declared as JAVA_CONTRIB_ANNOTATION_PROCESSOR.'.format(path[1:])
+        ) from error
+    if not classpath:
+        raise ValueError('Empty Error Prone classpath: {}'.format(path[1:]))
+    return classpath
+
+
+def add_error_prone_to_cmd(error_prone_tool, cmd, plugin_paths):
     if not error_prone_tool:
         return cmd
     error_prone_flags = []
-    for f in cmd:
+    cmd_wo_epf = []
+    for f in cmd:  # divide list to error_prone flags and others
         if f.startswith('-Xep'):
             error_prone_flags.append(f)
-    for f in error_prone_flags:
-        if f in cmd:
-            cmd.remove(f)
+        elif '-proc:none' != f:  # Remove disabling AP when error_prone present
+            cmd_wo_epf.append(f)
+    cmd = cmd_wo_epf
+    # Error Prone plugins (NullAway and friends) live next to error_prone.jar on the processorpath.
+    processorpath = os.pathsep.join(read_classpath(p) for p in [error_prone_tool] + plugin_paths if p)
     if '-processor' in cmd:
         classpath = get_classpath(cmd)
         if classpath:
-            error_prone_tool = error_prone_tool + os.pathsep + classpath
+            processorpath = processorpath + os.pathsep + classpath
     return (
         cmd
         + JAVA10_EXPORTS
-        + ['-processorpath', error_prone_tool, '-XDcompilePolicy=byfile']
+        + ['-processorpath', processorpath, '-XDcompilePolicy=byfile']
         + [' '.join(['-Xplugin:ErrorProne'] + error_prone_flags)]
     )
 

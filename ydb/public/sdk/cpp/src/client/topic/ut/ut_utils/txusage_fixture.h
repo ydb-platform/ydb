@@ -109,7 +109,8 @@ protected:
                                    const std::string& consumerName,
                                    const TDuration& duration,
                                    TTransactionBase* tx = nullptr,
-                                   std::optional<std::uint32_t> partitionId = std::nullopt);
+                                   std::optional<std::uint32_t> partitionId = std::nullopt,
+                                   std::optional<std::size_t> expectedMessages = std::nullopt);
     void WaitForAcks(const std::string& topicPath,
                      const std::string& messageGroupId,
                      std::size_t writtenInTxCount = std::numeric_limits<std::size_t>::max());
@@ -189,6 +190,11 @@ protected:
     void WriteMessagesInTx(std::size_t big, size_t small);
 
     const TDriver& GetDriver() const;
+    /// Topic path for SDK: `TTopicSdkTestSetup::GetTopicPath(name)` (typically `TopicPrefix_ + name`; prefix is empty by default),
+    /// i.e. relative to the driver database, not a cluster-absolute path. For use outside TFixture members without `Setup` access.
+    std::string GetTopicUtPath(const std::string& name) const {
+        return Setup->GetTopicPath(name);
+    }
     NTable::TTableClient& GetTableClient();
 
     void CheckTabletKeys(const std::string& topicName);
@@ -203,6 +209,8 @@ protected:
     void TestWriteOnlyBigMessagesInWideTransactions();
 
     void TestTransactionsConflictOnSeqNo();
+
+    void TestEmptySourceIdParallelTx();
 
     void TestWriteToTopic1();
 
@@ -250,6 +258,9 @@ protected:
 
     void TestWriteToTopic50();
 
+    void TestTxWriteMidCommitReconnectAssertsParentOffsets();
+    void TestTxWriteSmallMaxMemoryMidBatchReconnectAssertsParentOffsets();
+
     struct TAvgWriteBytes {
         std::uint64_t PerSec = 0;
         std::uint64_t PerMin = 0;
@@ -270,6 +281,11 @@ protected:
 
     virtual bool GetEnableHtapTx() const;
     virtual bool GetAllowOlapDataQuery() const;
+
+    /// Called from SetUp after TTopicSdkTestSetup::MakeServerSettings() and HTAP-related setters.
+    virtual void AugmentServerSettings(NKikimr::Tests::TServerSettings& settings);
+    /// Called from CreateTopicWriteSession before CreateWriteSession (Topic API write_session_meta).
+    virtual void AugmentWriteSessionSettings(NTopic::TWriteSessionSettings& settings);
 
     size_t GetPQCacheRenameKeysCount();
 

@@ -1,4 +1,5 @@
 #pragma once
+#include "blobstorage_pdisk_chunk_nonces.h"
 
 #include <ydb/core/blobstorage/pdisk/mock/pdisk_mock.h>
 #include <ydb/core/util/random.h>
@@ -27,6 +28,7 @@ public:
         ui64 DiskSize = 0;
         EDiskMode DiskMode = EDiskMode::DM_NONE;
         ui32 ChunkSize = 128 * (1 << 20);
+        ui32 PhysicalChunkSize = 0; // 0 to derive the physical chunk size from ChunkSize
         bool SmallDisk = false;
         bool SuppressCompatibilityCheck = false;
         TString UsePath = {}; // If set, use this path instead of a one in a temp dir
@@ -41,6 +43,7 @@ public:
         std::optional<ui64> NonceRandNum = std::nullopt;
         bool UseRdmaAllocator = false;
         bool EnablePDiskSpaceColorOverride = false;
+        bool EnableTightPDiskSpaceColors = false;
     };
 
 private:
@@ -57,10 +60,14 @@ public:
     // this pointer doesn't own the object (only Runtime does)
     NWilson::TFakeWilsonUploader *WilsonUploader = new NWilson::TFakeWilsonUploader;
 
+    std::optional<ui32> PhysicalChunkSizeOption() const {
+        return Settings.PhysicalChunkSize ? std::make_optional(Settings.PhysicalChunkSize) : std::nullopt;
+    }
+
     void DoFormatPDisk(ui64 guid, bool enableFormatAndMetadataEncryption = true, std::optional<bool> enableSectorEncryption = std::nullopt) {
         FormatPDiskForTest(TestCtx.Path, guid, Settings.ChunkSize, Settings.DiskSize,
             false, TestCtx.SectorMap, Settings.SmallDisk, Settings.PlainDataChunks, enableFormatAndMetadataEncryption,
-            enableSectorEncryption, Settings.RandomizeMagic);
+            enableSectorEncryption, Settings.RandomizeMagic, PhysicalChunkSizeOption());
     }
 
     TIntrusivePtr<TPDiskConfig> DefaultPDiskConfig(bool isBad) {
@@ -73,7 +80,7 @@ public:
             if (Settings.DiskSize) {
                 TestCtx.SectorMap->ForceSize(Settings.DiskSize);
             } else {
-                ui64 diskSizeHeuristic = (ui64)Settings.ChunkSize * 1000;
+                ui64 diskSizeHeuristic = (ui64)(Settings.PhysicalChunkSize ?: Settings.ChunkSize) * 1000;
                 TestCtx.SectorMap->ForceSize(diskSizeHeuristic);
             }
 
@@ -100,6 +107,7 @@ public:
         pDiskConfig->GetDriveDataSwitch = NKikimrBlobStorage::TPDiskConfig::DoNotTouch;
         pDiskConfig->WriteCacheSwitch = NKikimrBlobStorage::TPDiskConfig::DoNotTouch;
         pDiskConfig->ChunkSize = Settings.ChunkSize;
+        pDiskConfig->PhysicalChunkSize = Settings.PhysicalChunkSize;
         pDiskConfig->SectorMap = TestCtx.SectorMap;
         pDiskConfig->EnableFormatAndMetadataEncryption = *Settings.EnableFormatAndMetadataEncryption;
         pDiskConfig->FeatureFlags.SetEnablePDiskDataEncryption(*Settings.EnableSectorEncryption);
@@ -107,6 +115,7 @@ public:
         pDiskConfig->FeatureFlags.SetSuppressCompatibilityCheck(Settings.SuppressCompatibilityCheck);
         pDiskConfig->FeatureFlags.SetEnablePDiskLogForSmallDisks(false);
         pDiskConfig->FeatureFlags.SetEnablePDiskSpaceColorOverride(Settings.EnablePDiskSpaceColorOverride);
+        pDiskConfig->FeatureFlags.SetEnableTightPDiskSpaceColors(Settings.EnableTightPDiskSpaceColors);
         pDiskConfig->ReadOnly = Settings.ReadOnly;
         pDiskConfig->PlainDataChunks = Settings.PlainDataChunks;
         pDiskConfig->NonceRandNum = Settings.NonceRandNum;
@@ -153,19 +162,23 @@ public:
         return Runtime.Get();
     }
 
+    void FormatPDisk(const TIntrusivePtr<TPDiskConfig>& cfg) {
+        DoFormatPDisk(TestCtx.PDiskGuid + static_cast<ui64>(Settings.IsBad),
+            cfg->EnableFormatAndMetadataEncryption, cfg->FeatureFlags.GetEnablePDiskDataEncryption()
+        );
+    }
+
     void UpdateConfigRecreatePDisk(TIntrusivePtr<TPDiskConfig> cfg, bool reformat = false) {
         if (PDiskActor) {
             TestResponse<NPDisk::TEvYardControlResult>(
-                    new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStop, nullptr),
+                    NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStop, nullptr),
                     NKikimrProto::OK);
             PDisk = nullptr;
-            Runtime->Send(new IEventHandle(*PDiskActor, Sender, new TKikimrEvents::TEvPoisonPill));
+            Runtime->Send(IEventHandle::Create(*PDiskActor, Sender, new TKikimrEvents::TEvPoisonPill));
         }
 
         if (reformat) {
-            DoFormatPDisk(TestCtx.PDiskGuid + static_cast<ui64>(Settings.IsBad),
-                cfg->EnableFormatAndMetadataEncryption, cfg->FeatureFlags.GetEnablePDiskDataEncryption()
-            );
+            FormatPDisk(cfg);
         }
 
         if (Settings.UsePDiskMock) {
@@ -180,8 +193,8 @@ public:
         }
     }
 
-    void Send(IEventBase* ev) {
-        auto evh = new IEventHandle(*PDiskActor, Sender, ev);
+    void Send(IEventBase* ev, ui64 cookie = 0) {
+        auto evh = IEventHandle::Create(*PDiskActor, Sender, ev, 0, cookie);
         // trace all events to check there is no VERIFY could happen
         evh->TraceId = NWilson::TTraceId::NewTraceId(NWilson::TTraceId::MAX_VERBOSITY, 4095);
         Runtime->Send(evh);
@@ -191,11 +204,11 @@ public:
         if (!PDisk && !Settings.UsePDiskMock) {
             // To be sure that pdisk actor is in StateOnline
             TestResponse<NPDisk::TEvYardControlResult>(
-                    new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStart, (void*)(&MainKey)),
+                    NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStart, (void*)(&MainKey)),
                     NKikimrProto::OK);
 
             const auto evControlRes = TestResponse<NPDisk::TEvYardControlResult>(
-                    new NPDisk::TEvYardControl(NPDisk::TEvYardControl::GetPDiskPointer, nullptr),
+                    NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::GetPDiskPointer, nullptr),
                     NKikimrProto::OK);
             PDisk = reinterpret_cast<NPDisk::TPDisk*>(evControlRes->Cookie);
 
@@ -207,7 +220,7 @@ public:
     void GracefulPDiskRestart(bool waitForRestart = true) {
         ui32 pdiskId = GetPDisk()->PCtx->PDiskId;
 
-        Send(new TEvBlobStorage::TEvAskWardenRestartPDiskResult(pdiskId, MainKey, true, nullptr));
+        Send(NActors::NewEvent<TEvBlobStorage::TEvAskWardenRestartPDiskResult>(pdiskId, MainKey, true, nullptr));
 
         if (waitForRestart) {
             const auto evInitRes = Recv<TEvBlobStorage::TEvNotifyWardenPDiskRestarted>();
@@ -233,7 +246,7 @@ public:
     void RestartPDiskSync() {
         if (!Settings.UsePDiskMock) {
             TestResponse<NPDisk::TEvYardControlResult>(
-                    new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStop, nullptr),
+                    NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStop, nullptr),
                     NKikimrProto::OK);
             PDisk = nullptr;
             // wait initialization and update this->PDisk
@@ -242,16 +255,16 @@ public:
     }
 
     template<typename TRes>
-    THolder<TRes> Recv() {
-        return Runtime->GrabEdgeEvent<TRes>();
+    std::unique_ptr<TRes> Recv() {
+        return std::unique_ptr<TRes>(Runtime->GrabEdgeEvent<TRes>().Release());
     }
 
     template<typename TRes>
-    THolder<TRes> TestResponse(IEventBase* ev, std::optional<NKikimrProto::EReplyStatus> status = std::nullopt) {
+    std::unique_ptr<TRes> TestResponse(IEventBase* ev, std::optional<NKikimrProto::EReplyStatus> status = std::nullopt) {
         if (ev) {
             Send(ev);
         }
-        THolder<TRes> evRes = Recv<TRes>();
+        auto evRes = Recv<TRes>();
 
         if (status.has_value()) {
             UNIT_ASSERT_VALUES_EQUAL_C(evRes->Status, status.value(), evRes->ToString());
@@ -287,15 +300,20 @@ struct TVDiskMock {
 
     TActorTestContext *TestCtx;
     const TVDiskID VDiskID;
+    const TActorId WhiteboardProxyId;
     TIntrusivePtr<TPDiskParams> PDiskParams;
     ui64 LastUsedLsn = 0;
     ui64 FirstLsnToKeep = 1;
 
     TMap<EChunkState, TSet<TChunkIdx>> Chunks;
+    // From TEvYardInitResult and TEvChunkReserveResult, for building sectors as a VDisk does.
+    NPDisk::TFormatContextPtr FormatContext;
+    std::shared_ptr<const NPDisk::TChunkNonces> ChunkNonces;
 
-    TVDiskMock(TActorTestContext *testCtx, bool dynamicGroup = false)
+    TVDiskMock(TActorTestContext *testCtx, bool dynamicGroup = false, TActorId whiteboardProxyId = {})
         : TestCtx(testCtx)
         , VDiskID(MakeGroupId(dynamicGroup), 1, 0, 0, 0)
+        , WhiteboardProxyId(whiteboardProxyId)
     {}
 
     static ui32 MakeGroupId(bool dynamicGroup) {
@@ -316,12 +334,14 @@ struct TVDiskMock {
 
     void Init(ui32 groupSizeInUnits = 0) {
         const auto evInitRes = TestCtx->TestResponse<NPDisk::TEvYardInitResult>(
-                new NPDisk::TEvYardInit(OwnerRound.fetch_add(1), VDiskID,
+                NActors::NewEvent<NPDisk::TEvYardInit>(OwnerRound.fetch_add(1), VDiskID,
                     TestCtx->TestCtx.PDiskGuid, TestCtx->Sender,
-                    {}, Max<ui32>(), groupSizeInUnits),
+                    WhiteboardProxyId, Max<ui32>(), groupSizeInUnits),
                 NKikimrProto::OK);
 
         PDiskParams = evInitRes->PDiskParams;
+        FormatContext = evInitRes->FormatContext;
+        ChunkNonces = evInitRes->ChunkNonces;
 
         TSet<TChunkIdx> commited = Chunks[EChunkState::COMMITTED];
         for (TChunkIdx chunk : evInitRes->OwnedChunks) {
@@ -333,7 +353,7 @@ struct TVDiskMock {
 
     void ReserveChunk(ui32 chunkCountToReserve = 1) {
         const auto evReserveRes = TestCtx->TestResponse<NPDisk::TEvChunkReserveResult>(
-                new NPDisk::TEvChunkReserve(PDiskParams->Owner, PDiskParams->OwnerRound, chunkCountToReserve),
+                NActors::NewEvent<NPDisk::TEvChunkReserve>(PDiskParams->Owner, PDiskParams->OwnerRound, chunkCountToReserve),
                 NKikimrProto::OK);
         UNIT_ASSERT(evReserveRes->ChunkIds.size() == chunkCountToReserve);
         for (const ui32 reservedChunk : evReserveRes->ChunkIds) {
@@ -369,6 +389,19 @@ struct TVDiskMock {
         commited.clear();
     }
 
+    // Like DeleteCommitedChunks(), but with DeleteToDecommitted: PDisk keeps the chunks
+    // owned until they are explicitly forgotten. The state change itself completes in
+    // OnLogCommitDone(), which may still be pending when this returns.
+    void DecommitCommitedChunks() {
+        auto& commited = Chunks[EChunkState::COMMITTED];
+        NPDisk::TCommitRecord rec;
+        rec.DeleteChunks = TVector<TChunkIdx>(commited.begin(), commited.end());
+        rec.DeleteToDecommitted = true;
+        SendEvLogImpl(1, rec);
+        Chunks[EChunkState::DELETED].insert(commited.begin(), commited.end());
+        commited.clear();
+    }
+
     ui64 ReadLog(bool quietStopOnError = false, std::function<void(const NPDisk::TLogRecord&)> logResCallback = {}) {
         ui64 logRecordsRead = 0;
 
@@ -377,7 +410,7 @@ struct TVDiskMock {
         do {
             UNIT_ASSERT(PDiskParams);
             auto logReadRes = TestCtx->TestResponse<NPDisk::TEvReadLogResult>(
-                new NPDisk::TEvReadLog(PDiskParams->Owner, PDiskParams->OwnerRound, position));
+                NActors::NewEvent<NPDisk::TEvReadLog>(PDiskParams->Owner, PDiskParams->OwnerRound, position));
 
             if (logReadRes->Status != NKikimrProto::OK && quietStopOnError) {
                 return logRecordsRead;
@@ -413,28 +446,28 @@ struct TVDiskMock {
 
     void PerformHarakiri() {
         TestCtx->TestResponse<NPDisk::TEvHarakiriResult>(
-            new NPDisk::TEvHarakiri(PDiskParams->Owner, PDiskParams->OwnerRound),
+            NActors::NewEvent<NPDisk::TEvHarakiri>(PDiskParams->Owner, PDiskParams->OwnerRound),
             NKikimrProto::OK);
     }
 
     void RespondToCutLog() {
         Cerr << __FILE__ << ":" << __LINE__ << Endl;
-        THolder<NPDisk::TEvCutLog> evReq = TestCtx->Recv<NPDisk::TEvCutLog>();
+        auto evReq = TestCtx->Recv<NPDisk::TEvCutLog>();
         if (evReq) {
             CutLogAllButOne();
         }
     }
 
     void RespondToPreShredCompact(ui64 shredGeneration, NKikimrProto::EReplyStatus status, const TString& errorReason) {
-        THolder<NPDisk::TEvPreShredCompactVDisk> evReq = TestCtx->Recv<NPDisk::TEvPreShredCompactVDisk>();
+        auto evReq = TestCtx->Recv<NPDisk::TEvPreShredCompactVDisk>();
         if (evReq) {
-            TestCtx->Send(new NPDisk::TEvPreShredCompactVDiskResult(PDiskParams->Owner, PDiskParams->OwnerRound,
+            TestCtx->Send(NActors::NewEvent<NPDisk::TEvPreShredCompactVDiskResult>(PDiskParams->Owner, PDiskParams->OwnerRound,
                 shredGeneration, status, errorReason));
         }
     }
 
     void RespondToShred(ui64 shredGeneration, NKikimrProto::EReplyStatus status, const TString& errorReason) {
-        THolder<NPDisk::TEvShredVDisk> evReq = TestCtx->Recv<NPDisk::TEvShredVDisk>();
+        auto evReq = TestCtx->Recv<NPDisk::TEvShredVDisk>();
         if (evReq) {
             if (status == NKikimrProto::OK) {
                 auto& commited = Chunks[EChunkState::COMMITTED];
@@ -449,14 +482,14 @@ struct TVDiskMock {
                 }
                 SendEvLogImpl(1, rec);
             }
-            TestCtx->Send(new NPDisk::TEvShredVDiskResult(PDiskParams->Owner, PDiskParams->OwnerRound,
+            TestCtx->Send(NActors::NewEvent<NPDisk::TEvShredVDiskResult>(PDiskParams->Owner, PDiskParams->OwnerRound,
                 shredGeneration, status, errorReason));
         }
     }
 
 private:
     void SendEvLogImpl(const ui64 size, TMaybe<NPDisk::TCommitRecord> commitRec) {
-        auto evLog = MakeHolder<NPDisk::TEvLog>(PDiskParams->Owner, PDiskParams->OwnerRound, 0, TRcBuf(PrepareData(size)),
+        auto evLog = NActors::MakeEventUnique<NPDisk::TEvLog>(PDiskParams->Owner, PDiskParams->OwnerRound, 0, TRcBuf(PrepareData(size)),
                 GetLsnSeg(), nullptr);
 
         if (commitRec) {
@@ -464,7 +497,7 @@ private:
             evLog->CommitRecord = std::move(*commitRec);
         }
 
-        TestCtx->TestResponse<NPDisk::TEvLogResult>(evLog.Release(), NKikimrProto::OK);
+        TestCtx->TestResponse<NPDisk::TEvLogResult>(evLog.release(), NKikimrProto::OK);
     }
 
     void SendEvLogImpl(const ui64 size, TMaybe<ui64> firstLsnToKeep, bool isStartingPoint) {

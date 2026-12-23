@@ -1,10 +1,11 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     cell_maker.cpp
 )
 
 PEERDIR(
+    ydb/core/io_formats/json
     ydb/core/scheme
     ydb/core/scheme_types
     yql/essentials/types/binary_json
@@ -20,6 +21,6 @@ PEERDIR(
     library/cpp/string_utils/quote
 )
 
-YQL_LAST_ABI_VERSION()
-
 END()
+
+RECURSE_FOR_TESTS(ut)

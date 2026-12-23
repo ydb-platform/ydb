@@ -8,6 +8,7 @@
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/core/yql_expr_csee.h>
+#include <yql/essentials/core/yql_expr_type_annotation_pg.h>
 
 #include <yql/essentials/parser/pg_catalog/catalog.h>
 #include <yql/essentials/parser/pg_wrapper/interface/utils.h>
@@ -22,16 +23,6 @@ const NPg::TTypeDesc& GetTypeDescOfNode(const TExprNodePtr& node)
     const auto typeId = node->GetTypeAnn()->Cast<TPgExprType>()->GetId();
 
     return NPg::LookupType(typeId);
-}
-
-bool IsCastRequired(ui32 fromTypeId, ui32 toTypeId) {
-    if (toTypeId == fromTypeId) {
-        return false;
-    }
-    if (toTypeId == NPg::AnyOid || toTypeId == NPg::AnyArrayOid || toTypeId == NPg::AnyNonArrayOid) {
-        return false;
-    }
-    return true;
 }
 
 bool AdjustPgUnknownType(TVector<const TItemExprType*>& outputItems, TExprContext& ctx) {
@@ -62,28 +53,6 @@ TVector<TExprNode::TPtr> InferPgGroupRefTypes(const TExprNode& groupExprs, TExpr
 
     return types;
 }
-
-TExprNodePtr WrapWithPgCast(TExprNodePtr&& node, ui32 targetTypeId, TExprContext& ctx) {
-    return ctx.Builder(node->Pos())
-        .Callable("PgCast")
-            .Add(0, std::move(node))
-            .Callable(1, "PgType")
-                .Atom(0, NPg::LookupType(targetTypeId).Name)
-                .Seal()
-        .Seal()
-        .Build();
-};
-
-TExprNodePtr WrapWithPgCast(TExprNodePtr& node, ui32 targetTypeId, TExprContext& ctx) {
-    return ctx.Builder(node->Pos())
-        .Callable("PgCast")
-            .Add(0, node)
-            .Callable(1, "PgType")
-                .Atom(0, NPg::LookupType(targetTypeId).Name)
-                .Seal()
-        .Seal()
-        .Build();
-};
 
 TExprNodePtr FindLeftCombinatorOfNthSetItem(const TExprNode* setItems, const TExprNode* setOps, ui32 n) {
     TVector<ui32> setItemsStack(setItems->ChildrenSize());
@@ -172,7 +141,7 @@ IGraphTransformer::TStatus InferPgCommonType(
         {
             size_t j = 0;
             for (const auto& [col, gen_col] : *childColumnOrder) {
-                auto itemIdx = structType->FindItemI(gen_col, nullptr);
+                auto itemIdx = structType->FindItemI(gen_col, /*isVirtual=*/nullptr);
                 YQL_ENSURE(itemIdx);
 
                 const auto* type = structType->GetItems()[*itemIdx]->GetItemType();
@@ -213,16 +182,6 @@ IGraphTransformer::TStatus InferPgCommonType(
         return IGraphTransformer::TStatus::Error;
     }
 
-    return IGraphTransformer::TStatus::Ok;
-}
-
-IGraphTransformer::TStatus PgSelfWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
-    Y_UNUSED(output);
-    if (!EnsureArgsCount(*input, 0, ctx.Expr)) {
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    input->SetTypeAnn(ctx.Expr.MakeType<TUnitExprType>());
     return IGraphTransformer::TStatus::Ok;
 }
 
@@ -295,6 +254,34 @@ IGraphTransformer::TStatus PgCallWrapper(const TExprNode::TPtr& input, TExprNode
             }
 
             refinedType = NPg::LookupType(TString(setting->Tail().Content())).TypeId;
+        } else if (content == "collation") {
+            if (!EnsureTupleSize(*setting, 2, ctx.Expr)) {
+                return IGraphTransformer::TStatus::Error;
+            }
+
+            if (!EnsureAtom(setting->Tail(), ctx.Expr)) {
+                return IGraphTransformer::TStatus::Error;
+            }
+
+            TString collationName(setting->Tail().Content());
+            try {
+                NPg::LookupCollation(collationName);
+            } catch (const yexception& e) {
+                ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(input->Pos()),
+                    TStringBuilder() << "Failed to resolve collation \"" << collationName << "\" for function " << name << ": " << e.what()));
+                return IGraphTransformer::TStatus::Error;
+            }
+        } else if (content == "collation_oid") {
+            // Resolved collation oid, computed once from the "collation" setting above
+            // when PgResolvedCall was built (see below) - trusted as-is, same as the
+            // resolved proc oid in input->Child(1) is trusted without re-resolving the name.
+            if (!EnsureTupleSize(*setting, 2, ctx.Expr)) {
+                return IGraphTransformer::TStatus::Error;
+            }
+
+            if (!EnsureAtom(setting->Tail(), ctx.Expr)) {
+                return IGraphTransformer::TStatus::Error;
+            }
         } else {
             ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(input->Pos()),
                 TStringBuilder() << "Unexpected setting " << content << " in function " << name));
@@ -391,40 +378,53 @@ IGraphTransformer::TStatus PgCallWrapper(const TExprNode::TPtr& input, TExprNode
         }
     } else {
         try {
-            const auto procOrType = NPg::LookupProcWithCasts(TString(name), argTypes);
+            constexpr size_t argStart = 3;
             auto children = input->ChildrenList();
-            if (const auto* procPtr = std::get_if<const NPg::TProcDesc*>(&procOrType)) {
-                const auto& proc = *(*procPtr);
-                auto idNode = ctx.Expr.NewAtom(input->Pos(), ToString(proc.ProcId));
-                children.insert(children.begin() + 1, idNode);
+            YQL_ENSURE(children.size() >= 2);
+            TVector<TExprNode::TPtr> inputArgNodes(children.begin() + (argStart - 1), children.end());
+            const auto resolution = NYql::ResolvePgCall(TString(name), inputArgNodes, input->Pos(), ctx.Expr);
+            if (!resolution.Defined()) {
+                ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(input->Pos()),
+                    TStringBuilder() << "Failed to resolve PG call " << name << ": cannot extract argument types"));
+                return IGraphTransformer::TStatus::Error;
+            }
 
+            const auto& resolutionVal = resolution.GetRef();
+            if (const auto* procRes = resolutionVal.AsProc()) {
+                const auto& proc = *procRes->Proc;
                 const auto& fargTypes = proc.ArgTypes;
-                for (size_t i = 0; i < argTypes.size(); ++i) {
-                    auto targetType = (i >= fargTypes.size()) ? proc.VariadicType : fargTypes[i];
-                    if (IsCastRequired(argTypes[i], targetType)) {
-                        children[i+3] = WrapWithPgCast(std::move(children[i+3]), targetType, ctx.Expr);
-                    }
+                auto children = input->ChildrenList();
+                auto idNode = ctx.Expr.NewAtom(input->Pos(), ToString(proc.ProcId));
+                children.resize(argStart - 1);
+                children.insert(children.begin() + 1, idNode);
+                for (auto& node : procRes->BuildArgs(inputArgNodes, ctx.Expr)) {
+                    children.push_back(std::move(node));
                 }
 
-                if (argTypes.size() < fargTypes.size()) {
-                    YQL_ENSURE(fargTypes.size() - argTypes.size() <= proc.DefaultArgs.size());
-                    for (size_t i = argTypes.size(); i < fargTypes.size(); ++i) {
-                        const auto& value = proc.DefaultArgs[i + proc.DefaultArgs.size() - fargTypes.size()];
-                        TExprNode::TPtr defNode;
-                        if (!value) {
-                            defNode = ctx.Expr.NewCallable(input->Pos(), "Null", {});
-                        } else {
-                            defNode = ctx.Expr.Builder(input->Pos())
-                                .Callable("PgConst")
-                                    .Atom(0, *value)
-                                    .Callable(1, "PgType")
-                                        .Atom(0, NPg::LookupType(fargTypes[i]).Name)
-                                    .Seal()
-                                .Seal()
-                                .Build();
-                        }
-                        children.insert(children.end(), defNode);
+                // If the call had an explicit COLLATE, resolve it to a stable oid (see
+                // NPg::LookupCollation) and replace the "collation" (name) setting with the
+                // resolved "collation_oid" one - the name has done its job (validation) and
+                // the oid is now the single source of truth, same as how the function name
+                // atom stays but the unresolved settings entry itself doesn't need to persist.
+                auto& settingsNode = children[argStart - 1];
+                for (const auto& setting : settingsNode->Children()) {
+                    if (setting->Head().Content() != "collation") {
+                        continue;
                     }
+
+                    auto collationOid = NPg::LookupCollation(TString(setting->Tail().Content())).Oid;
+                    TExprNode::TListType newSettings;
+                    for (const auto& other : settingsNode->Children()) {
+                        if (other->Head().Content() != "collation") {
+                            newSettings.push_back(other);
+                        }
+                    }
+                    newSettings.push_back(ctx.Expr.NewList(input->Pos(), {
+                        ctx.Expr.NewAtom(input->Pos(), "collation_oid"),
+                        ctx.Expr.NewAtom(input->Pos(), ToString(collationOid)),
+                    }));
+                    settingsNode = ctx.Expr.NewList(input->Pos(), std::move(newSettings));
+                    break;
                 }
 
                 if (proc.Lang == NPg::LangSQL) {
@@ -434,13 +434,13 @@ IGraphTransformer::TStatus PgCallWrapper(const TExprNode::TPtr& input, TExprNode
 
                     // substibute by lambda
                     YQL_ENSURE(proc.ExprNode->IsLambda());
-                    YQL_ENSURE(proc.ExprNode->Head().ChildrenSize() == fargTypes.size());
+                    YQL_ENSURE(proc.ExprNode->Head().ChildrenSize() == static_cast<ui32>(fargTypes.size()));
                     TNodeOnNodeOwnedMap deepClones;
                     YQL_ENSURE(NPg::GetSqlLanguageParser());
-                    auto lambda = ctx.Expr.DeepCopy(*proc.ExprNode, NPg::GetSqlLanguageParser()->GetContext(), deepClones, true, false);
+                    auto lambda = ctx.Expr.DeepCopy(*proc.ExprNode, NPg::GetSqlLanguageParser()->GetContext(), deepClones, /*internStrings=*/true, /*copyTypes=*/false);
                     TNodeOnNodeOwnedMap replaces;
                     for (ui32 i = 0; i < fargTypes.size(); ++i) {
-                        replaces[lambda->Head().Child(i)] = children[i + 3];
+                        replaces[lambda->Head().Child(i)] = children[i + argStart];
                     }
 
                     output = ctx.Expr.ReplaceNodes(lambda->TailPtr(), replaces);
@@ -448,8 +448,8 @@ IGraphTransformer::TStatus PgCallWrapper(const TExprNode::TPtr& input, TExprNode
                 }
 
                 output = ctx.Expr.NewCallable(input->Pos(), "PgResolvedCall", std::move(children));
-            } else if (const auto* typePtr = std::get_if<const NPg::TTypeDesc*>(&procOrType)) {
-                output = WrapWithPgCast(std::move(children[2]), (*typePtr)->TypeId, ctx.Expr);
+            } else if (const auto* typeDesc = resolutionVal.AsType()) {
+                output = NYql::WrapWithPgCast(input->ChildPtr(2), typeDesc->TypeId, ctx.Expr);
             } else {
                 YQL_ENSURE(false, "Unreachable");
             }
@@ -681,17 +681,17 @@ IGraphTransformer::TStatus PgOpWrapper(const TExprNode::TPtr& input, TExprNode::
 
             switch(oper.Kind) {
                 case NPg::EOperKind::LeftUnary:
-                    if (IsCastRequired(argTypes[0], oper.RightType)) {
-                        children[1] = WrapWithPgCast(std::move(children[1]), oper.RightType, ctx.Expr);
+                    if (NYql::IsCastRequired(argTypes[0], oper.RightType)) {
+                        children[1] = NYql::WrapWithPgCast(std::move(children[1]), oper.RightType, ctx.Expr);
                     }
                     break;
 
                 case NYql::NPg::EOperKind::Binary:
-                    if (IsCastRequired(argTypes[0], oper.LeftType)) {
-                        children[1] = WrapWithPgCast(std::move(children[1]), oper.LeftType, ctx.Expr);
+                    if (NYql::IsCastRequired(argTypes[0], oper.LeftType)) {
+                        children[1] = NYql::WrapWithPgCast(std::move(children[1]), oper.LeftType, ctx.Expr);
                     }
-                    if (IsCastRequired(argTypes[1], oper.RightType)) {
-                        children[2] = WrapWithPgCast(std::move(children[2]), oper.RightType, ctx.Expr);
+                    if (NYql::IsCastRequired(argTypes[1], oper.RightType)) {
+                        children[2] = NYql::WrapWithPgCast(std::move(children[2]), oper.RightType, ctx.Expr);
                     }
                     break;
 
@@ -809,12 +809,12 @@ IGraphTransformer::TStatus PgArrayOpWrapper(const TExprNode::TPtr& input, TExprN
             }
 
             auto children = input->ChildrenList();
-            if (IsCastRequired(argTypes[0], oper.LeftType)) {
-                children[1] = WrapWithPgCast(std::move(children[1]), oper.LeftType, ctx.Expr);
+            if (NYql::IsCastRequired(argTypes[0], oper.LeftType)) {
+                children[1] = NYql::WrapWithPgCast(std::move(children[1]), oper.LeftType, ctx.Expr);
             }
-            if (IsCastRequired(argTypes[1], oper.RightType)) {
+            if (NYql::IsCastRequired(argTypes[1], oper.RightType)) {
                 auto arrayType = NPg::LookupType(oper.RightType).ArrayTypeId;
-                children[2] = WrapWithPgCast(std::move(children[2]), arrayType, ctx.Expr);
+                children[2] = NYql::WrapWithPgCast(std::move(children[2]), arrayType, ctx.Expr);
             }
 
             auto idNode = ctx.Expr.NewAtom(input->Pos(), ToString(oper.OperId));
@@ -1127,9 +1127,9 @@ IGraphTransformer::TStatus PgAggWrapper(const TExprNode::TPtr& input, TExprNode:
 
     ui32 argIdx = overWindow ? 3 : 2;
     for (ui32 i = 0; i < argTypes.size(); ++i, ++argIdx) {
-        if (IsCastRequired(argTypes[i], aggDesc.ArgTypes[i])) {
+        if (NYql::IsCastRequired(argTypes[i], aggDesc.ArgTypes[i])) {
             auto& argNode = input->ChildRef(argIdx);
-            argNode = WrapWithPgCast(std::move(argNode), aggDesc.ArgTypes[i], ctx.Expr);
+            argNode = NYql::WrapWithPgCast(std::move(argNode), aggDesc.ArgTypes[i], ctx.Expr);
             needRetype = true;
         }
     }
@@ -1198,220 +1198,12 @@ IGraphTransformer::TStatus PgNullIfWrapper(const TExprNode::TPtr& input, TExprNo
         ctx.Expr.AddError(*issue);
         return IGraphTransformer::TStatus::Error;
     }
-    if (IsCastRequired(commonType->TypeId, types[0])) {
-        input->ChildRef(0) = WrapWithPgCast(std::move(input->ChildRef(0)), commonType->TypeId, ctx.Expr);
+    if (NYql::IsCastRequired(commonType->TypeId, types[0])) {
+        input->ChildRef(0) = NYql::WrapWithPgCast(std::move(input->ChildRef(0)), commonType->TypeId, ctx.Expr);
         return IGraphTransformer::TStatus::Repeat;
     }
 
     input->SetTypeAnn(ctx.Expr.MakeType<TPgExprType>(commonType->TypeId));
-    return IGraphTransformer::TStatus::Ok;
-}
-
-IGraphTransformer::TStatus PgQualifiedStarWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
-    Y_UNUSED(output);
-    if (!EnsureArgsCount(*input, 1, ctx.Expr)) {
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    bool isUniversal;
-    if (!EnsureAtomOrUniversal(input->Head(), ctx.Expr, isUniversal)) {
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    if (isUniversal) {
-        input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
-        return IGraphTransformer::TStatus::Ok;
-    }
-
-    input->SetTypeAnn(ctx.Expr.MakeType<TUnitExprType>());
-    return IGraphTransformer::TStatus::Ok;
-}
-
-IGraphTransformer::TStatus PgWindowWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
-    Y_UNUSED(output);
-    if (!EnsureArgsCount(*input, 5, ctx.Expr)) {
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    bool isUniversal;
-    if (!EnsureAtomOrUniversal(*input->Child(0), ctx.Expr, isUniversal)) {
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    if (isUniversal) {
-        input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
-        return IGraphTransformer::TStatus::Ok;
-    }
-
-    if (!EnsureAtomOrUniversal(*input->Child(1), ctx.Expr, isUniversal)) {
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    if (isUniversal) {
-        input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
-        return IGraphTransformer::TStatus::Ok;
-    }
-
-    if (input->Child(1)->Content()) {
-        ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(input->Child(1)->Pos()), "Window reference is not supported"));
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    if (input->Child(2)->GetTypeAnn() && input->Child(2)->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
-        input->SetTypeAnn(input->Child(2)->GetTypeAnn());
-        return IGraphTransformer::TStatus::Ok;
-    }
-
-    if (!EnsureTuple(*input->Child(2), ctx.Expr)) {
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    for (const auto& x : input->Child(2)->Children()) {
-        if (!x->IsCallable({"YqlGroup", "PgGroup"})) {
-            ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(x->Pos()), "Expected YqlGroup or PgGroup"));
-            return IGraphTransformer::TStatus::Error;
-        }
-    }
-
-    if (input->Child(3)->GetTypeAnn() && input->Child(3)->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
-        input->SetTypeAnn(input->Child(3)->GetTypeAnn());
-        return IGraphTransformer::TStatus::Ok;
-    }
-
-    if (!EnsureTuple(*input->Child(3), ctx.Expr)) {
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    for (const auto& x : input->Child(3)->Children()) {
-        if (!x->IsCallable({"YqlSort", "PgSort"})) {
-            ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(x->Pos()), "Expected YqlSort or PgSort"));
-            return IGraphTransformer::TStatus::Error;
-        }
-    }
-
-    if (input->Child(4)->GetTypeAnn() && input->Child(4)->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
-        input->SetTypeAnn(input->Child(4)->GetTypeAnn());
-        return IGraphTransformer::TStatus::Ok;
-    }
-
-    if (!EnsureTuple(*input->Child(4), ctx.Expr)) {
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    bool hasType = false;
-    bool hasFrom = false;
-    bool hasTo = false;
-    bool hasFromValue = false;
-    bool hasToValue = false;
-    bool needFromValue = false;
-    bool needToValue = false;
-
-    for (const auto& x : input->Child(4)->Children()) {
-        if (!EnsureTupleMinSize(*x, 1, ctx.Expr)) {
-            return IGraphTransformer::TStatus::Error;
-        }
-
-        bool isUniversal;
-        if (!EnsureAtomOrUniversal(x->Head(), ctx.Expr, isUniversal)) {
-            return IGraphTransformer::TStatus::Error;
-        }
-
-        if (isUniversal) {
-            input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
-            return IGraphTransformer::TStatus::Ok;
-        }
-
-        auto optionName = x->Head().Content();
-        if (optionName == "exclude") {
-            ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(x->Pos()), "Excludes are not supported"));
-            return IGraphTransformer::TStatus::Error;
-        } else if (optionName == "from_value" || optionName == "to_value") {
-            hasFromValue = hasFromValue || (optionName == "from_value");
-            hasToValue = hasToValue || (optionName == "to_value");
-            if (!EnsureTupleSize(*x, 2, ctx.Expr)) {
-                return IGraphTransformer::TStatus::Error;
-            }
-
-            if (!x->Tail().IsCallable("Int32")) {
-                ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(x->Pos()), "Expected Int32 as frame offset"));
-                return IGraphTransformer::TStatus::Error;
-            }
-
-            auto val = FromString<i32>(x->Tail().Head().Content());
-            if (val < 0) {
-                ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(x->Pos()), "Expected non-negative value as frame offset"));
-                return IGraphTransformer::TStatus::Error;
-            }
-        } else if (optionName == "type") {
-            hasType = true;
-            if (!EnsureTupleSize(*x, 2, ctx.Expr)) {
-                return IGraphTransformer::TStatus::Error;
-            }
-
-            if (!EnsureAtom(x->Tail(), ctx.Expr)) {
-                return IGraphTransformer::TStatus::Error;
-            }
-
-            auto type = x->Tail().Content();
-            if (type != "rows") {
-                ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(x->Pos()), TStringBuilder() << "Unsupported frame type: " << type));
-                return IGraphTransformer::TStatus::Error;
-            }
-        } else if (optionName == "from" || optionName == "to") {
-            hasFrom = hasFrom || (optionName == "from");
-            hasTo = hasTo || (optionName == "to");
-            if (!EnsureTupleSize(*x, 2, ctx.Expr)) {
-                return IGraphTransformer::TStatus::Error;
-            }
-
-            if (!EnsureAtom(x->Tail(), ctx.Expr)) {
-                return IGraphTransformer::TStatus::Error;
-            }
-
-            auto bound = x->Tail().Content();
-            if (!(bound == "up" || bound == "p" || bound == "c" || bound == "f" || bound == "uf")) {
-                ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(x->Pos()), TStringBuilder() << "Unsupported frame bound: " << bound));
-                return IGraphTransformer::TStatus::Error;
-            }
-
-            if (bound == "p" || bound == "f") {
-                needFromValue = needFromValue || (optionName == "from");
-                needToValue = needToValue || (optionName == "to");
-            }
-
-            if (optionName == "from" && bound == "uf") {
-                ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(x->Pos()), "Unbounded following is unsupported as start offset"));
-                return IGraphTransformer::TStatus::Error;
-            }
-
-            if (optionName == "to" && bound == "up") {
-                ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(x->Pos()), "Unbounded preceding is unsupported as end offset"));
-                return IGraphTransformer::TStatus::Error;
-            }
-        } else {
-            ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(x->Pos()), TStringBuilder() << "Unknown option: " << optionName));
-            return IGraphTransformer::TStatus::Error;
-        }
-    }
-
-    if (hasType) {
-        if (!hasFrom || !hasTo) {
-            ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(input->Pos()), "Missing offset specification in the frame"));
-            return IGraphTransformer::TStatus::Error;
-        }
-    } else {
-        if (hasFrom || hasTo) {
-            ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(input->Pos()), "Unexpected offset specification in the frame"));
-            return IGraphTransformer::TStatus::Error;
-        }
-    }
-
-    if (needFromValue != hasFromValue || needToValue != hasToValue) {
-        ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(input->Pos()), "Wrong offset value in the frame"));
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    input->SetTypeAnn(ctx.Expr.MakeType<TUnitExprType>());
     return IGraphTransformer::TStatus::Ok;
 }
 
@@ -1848,7 +1640,7 @@ IGraphTransformer::TStatus PgArrayWrapper(const TExprNode::TPtr& input, TExprNod
         if (argTypes[i] == elemType) {
             castArrayElems.push_back(child);
         } else {
-            castArrayElems.push_back(WrapWithPgCast(std::move(child), elemType, ctx.Expr));
+            castArrayElems.push_back(NYql::WrapWithPgCast(std::move(child), elemType, ctx.Expr));
         }
     }
     output = ctx.Expr.NewCallable(input->Pos(), "PgArray", std::move(castArrayElems));
@@ -1915,6 +1707,7 @@ IGraphTransformer::TStatus PgTypeModWrapper(const TExprNode::TPtr& input, TExprN
 
     TExprNode::TListType args;
     for (const auto& mod : mods) {
+        // clang-format off
         args.push_back(ctx.Expr.Builder(input->Pos())
             .Callable("PgConst")
                 .Atom(0, mod)
@@ -1923,9 +1716,11 @@ IGraphTransformer::TStatus PgTypeModWrapper(const TExprNode::TPtr& input, TExprN
                 .Seal()
             .Seal()
             .Build());
+        // clang-format on
     }
 
     auto arr = ctx.Expr.NewCallable(input->Pos(), "PgArray", std::move(args));
+    // clang-format off
     output = ctx.Expr.Builder(input->Pos())
         .Callable("PgCall")
             .Atom(0, NPg::LookupProc(funcId, { 0 }).Name)
@@ -1934,6 +1729,7 @@ IGraphTransformer::TStatus PgTypeModWrapper(const TExprNode::TPtr& input, TExprN
             .Add(2, arr)
         .Seal()
         .Build();
+    // clang-format on
 
     return IGraphTransformer::TStatus::Repeat;
 }
@@ -1981,7 +1777,7 @@ IGraphTransformer::TStatus PgLikeWrapper(const TExprNode::TPtr& input, TExprNode
         if (argTypes[i] != textTypeId) {
             if (NPg::IsCoercible(argTypes[i], textTypeId, NPg::ECoercionCode::Implicit)) {
                 auto& argNode = input->ChildRef(i);
-                argNode = WrapWithPgCast(std::move(argNode), textTypeId, ctx.Expr);
+                argNode = NYql::WrapWithPgCast(std::move(argNode), textTypeId, ctx.Expr);
                 return IGraphTransformer::TStatus::Repeat;
             }
             ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(input->Pos()),
@@ -2000,6 +1796,7 @@ TExprNodePtr BuildUniTypePgIn(TExprNodeList&& args, TContext& ctx) {
     std::swap(args[0], args.back());
     args.pop_back();
 
+    // clang-format off
     return ctx.Expr.Builder(lhs->Pos())
         .Callable("SqlIn")
             .List(0)
@@ -2013,6 +1810,7 @@ TExprNodePtr BuildUniTypePgIn(TExprNodeList&& args, TContext& ctx) {
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
 
 IGraphTransformer::TStatus PgInWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
@@ -2042,22 +1840,26 @@ IGraphTransformer::TStatus PgInWrapper(const TExprNode::TPtr& input, TExprNode::
             if (convertionRequired) {
                 hasConvertions = true;
 
+                // clang-format off
                 auto convertedChild = ctx.Expr.Builder(child->Pos())
                     .Callable("ToPg")
                         .Add(0, child)
                     .Seal()
                     .Build();
+                // clang-format on
                 convertedChildren.push_back(std::move(convertedChild));
             } else {
-                convertedChildren.push_back(std::move(child));
+                convertedChildren.emplace_back(child);
             }
         }
         if (hasConvertions) {
+            // clang-format off
             output = ctx.Expr.Builder(input->Pos())
                 .Callable("PgIn")
                     .Add(std::move(convertedChildren))
                 .Seal()
                 .Build();
+            // clang-format on
 
             return IGraphTransformer::TStatus::Repeat;
         }
@@ -2093,12 +1895,12 @@ IGraphTransformer::TStatus PgInWrapper(const TExprNode::TPtr& input, TExprNode::
 
                 elemsOfType.Items.push_back((lhsTypeId == elemsOfType.TargetType)
                     ? input->HeadPtr()
-                    : WrapWithPgCast(input->HeadPtr(), elemsOfType.TargetType, ctx.Expr));
+                    : NYql::WrapWithPgCast(input->HeadPtr(), elemsOfType.TargetType, ctx.Expr));
             }
             const auto rhsItemTypeId = input->Child(i)->GetTypeAnn()->Cast<TPgExprType>()->GetId();
             elemsOfType.Items.push_back((rhsItemTypeId == elemsOfType.TargetType)
                 ? input->Child(i)
-                : WrapWithPgCast(input->Child(i), elemsOfType.TargetType, ctx.Expr));
+                : NYql::WrapWithPgCast(input->ChildPtr(i), elemsOfType.TargetType, ctx.Expr));
         }
         TExprNodeList orClausesOfIn;
         orClausesOfIn.reserve(elemsByType.size());
@@ -2107,11 +1909,13 @@ IGraphTransformer::TStatus PgInWrapper(const TExprNode::TPtr& input, TExprNode::
             auto& conversion = elemsOfType.second;
             orClausesOfIn.push_back(BuildUniTypePgIn(std::move(conversion.Items), ctx));
         }
+        // clang-format off
         output = ctx.Expr.Builder(input->Pos())
             .Callable("Or")
                 .Add(std::move(orClausesOfIn))
             .Seal()
             .Build();
+        // clang-format on
     } else {
         TExprNodeList items;
 
@@ -2120,16 +1924,18 @@ IGraphTransformer::TStatus PgInWrapper(const TExprNode::TPtr& input, TExprNode::
                 const auto itemTypeId = input->Child(i)->GetTypeAnn()->Cast<TPgExprType>()->GetId();
                 items.push_back((itemTypeId == commonType->TypeId)
                     ? input->Child(i)
-                    : WrapWithPgCast(input->Child(i), commonType->TypeId, ctx.Expr));
+                    : NYql::WrapWithPgCast(input->ChildPtr(i), commonType->TypeId, ctx.Expr));
             }
         }
         output = BuildUniTypePgIn(std::move((castRequired) ? items : input->ChildrenList()), ctx);
     }
+    // clang-format off
     output = ctx.Expr.Builder(input->Pos())
         .Callable("ToPg")
             .Add(0, output)
         .Seal()
         .Build();
+    // clang-format on
     return IGraphTransformer::TStatus::Repeat;
 }
 
@@ -2183,6 +1989,7 @@ IGraphTransformer::TStatus PgBetweenWrapper(const TExprNode::TPtr& input, TExprN
     switch (elemType) {
         case 0:
         case NPg::UnknownOid:
+            // clang-format off
             output = ctx.Expr.Builder(input->Pos())
                 .Callable("Nothing")
                     .Callable(0, "PgType")
@@ -2190,6 +1997,7 @@ IGraphTransformer::TStatus PgBetweenWrapper(const TExprNode::TPtr& input, TExprN
                     .Seal()
                 .Seal()
                 .Build();
+            // clang-format on
             break;
         default:
             if (!elemTypeAnn->IsComparable()) {
@@ -2288,57 +2096,6 @@ IGraphTransformer::TStatus PgToRecordWrapper(const TExprNode::TPtr& input, TExpr
     }
 
     input->SetTypeAnn(ctx.Expr.MakeType<TPgExprType>(NPg::LookupType("record").TypeId));
-    return IGraphTransformer::TStatus::Ok;
-}
-
-IGraphTransformer::TStatus PgIterateWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
-    Y_UNUSED(output);
-    if (!EnsureArgsCount(*input, 2, ctx.Expr)) {
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    if (input->Head().GetTypeAnn() && input->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
-        input->SetTypeAnn(input->Head().GetTypeAnn());
-        return IGraphTransformer::TStatus::Ok;
-    }
-
-    if (!EnsureListType(input->Head(), ctx.Expr)) {
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    auto& lambda = input->ChildRef(1);
-    bool isUniversal;
-    const auto status = ConvertToLambda(lambda, ctx.Expr, isUniversal, 1);
-    if (status.Level != IGraphTransformer::TStatus::Ok) {
-        return status;
-    }
-
-    if (isUniversal) {
-        input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
-        return IGraphTransformer::TStatus::Ok;
-    }
-
-    if (!UpdateLambdaAllArgumentsTypes(lambda, { input->Head().GetTypeAnn() }, ctx.Expr)) {
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    if (!lambda->GetTypeAnn()) {
-        return IGraphTransformer::TStatus::Repeat;
-    }
-
-    if (lambda->GetTypeAnn()->HasUniversal() || input->Head().GetTypeAnn()->HasUniversal()) {
-        input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
-        return IGraphTransformer::TStatus::Ok;
-    }
-
-    if (!IsSameAnnotation(*lambda->GetTypeAnn(), *input->Head().GetTypeAnn())) {
-        ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(lambda->Pos()), TStringBuilder() <<
-            "Mismatch of transform lambda return type and input type: " <<
-            *lambda->GetTypeAnn() << " != " << *input->Head().GetTypeAnn()));
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    input->SetTypeAnn(input->Head().GetTypeAnn());
     return IGraphTransformer::TStatus::Ok;
 }
 

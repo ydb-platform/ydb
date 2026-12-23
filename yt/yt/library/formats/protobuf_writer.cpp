@@ -133,7 +133,7 @@ public:
             TableIndexColumnId_ = nameTable->GetIdOrRegisterName(TableIndexColumnName);
         } catch (const std::exception& ex) {
             THROW_ERROR_EXCEPTION("Failed to add system columns to name table for protobuf writer")
-                << ex;
+                .With(ex);
         }
     }
 
@@ -188,6 +188,7 @@ public:
 
         YT_VERIFY(InsideRow_);
         Writer_.OnEndMap();
+        Writer_.Flush();
         InsideRow_ = false;
     }
 
@@ -239,7 +240,7 @@ private:
     TUnversionedValueYsonWriter* Converter_ = nullptr;
 
     TBlobOutput OutputStream_;
-    TYsonWriter Writer_;
+    TBufferedYsonWriter Writer_;
 
     bool InsideRow_ = false;
 
@@ -653,7 +654,7 @@ public:
     {
         if (MatchesCompositeType(fieldDescription)) {
             ValidateUnversionedValueType(value, EValueType::Composite);
-            TMemoryInput input(value.Data.String, value.Length);
+            TMemoryInput input(value.AsStringBuf());
             TYsonPullParser parser(&input, EYsonType::Node);
             auto maxVarIntSize = GetMaxVarIntSizeOfProtobufSizeOfComplexType();
             Traverse(writer, fieldDescription, &parser, maxVarIntSize);
@@ -889,11 +890,11 @@ private:
         parser->ParseEndList();
     }
 
-    static size_t GetMaxEmbeddingsSize(const TProtobufWriterFormatDescriptionPtr& description)
+    static ssize_t GetMaxEmbeddingsSize(const TProtobufWriterFormatDescriptionPtr& description)
     {
-        size_t maxSize = 0;
+        ssize_t maxSize = 0;
         for (int i = 0; i < description->GetTableCount(); ++i) {
-            maxSize = std::max(maxSize, description->GetTableDescription(i).Embeddings.size());
+            maxSize = std::max(maxSize, std::ssize(description->GetTableDescription(i).Embeddings));
         }
         return maxSize;
     }
@@ -971,7 +972,7 @@ private:
                 } catch (const std::exception& ex) {
                     THROW_ERROR_EXCEPTION("Error writing value of field %Qv",
                         fieldDescription->Name)
-                        << ex;
+                        .With(ex);
                 }
             }
             WriterImpl_.OnEndRow();
@@ -1090,7 +1091,7 @@ ISchemalessFormatWriterPtr CreateWriterForProtobuf(
             controlAttributesConfig,
             keyColumnCount);
     } catch (const std::exception& ex) {
-        THROW_ERROR_EXCEPTION(NFormats::EErrorCode::InvalidFormat, "Failed to parse config for protobuf format") << ex;
+        THROW_ERROR_EXCEPTION(NFormats::EErrorCode::InvalidFormat, "Failed to parse config for protobuf format").With(ex);
     }
 }
 

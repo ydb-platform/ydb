@@ -124,6 +124,11 @@ void TJoinOptimizerNode::Print(std::stringstream& stream, int ntabs) {
                << "=" << RightJoinKeys[i].RelName << "."
                << RightJoinKeys[i].AttributeName << ",";
     }
+    for (const auto& [left, right] : PostJoinConditions) {
+        stream << " Filter: " << left.RelName << "." << left.AttributeName
+               << (IsEqualNullsKey(left, right) ? " IS NOT DISTINCT FROM " : "=")
+               << right.RelName << "." << right.AttributeName;
+    }
     stream << "\n";
 
     for (int i = 0; i < ntabs; i++) {
@@ -292,15 +297,18 @@ TOptimizerStatistics TBaseProviderContext::ComputeJoinStats(
         std::optional<double> lhsUniqueVals;
         std::optional<double> rhsUniqueVals;
         if (leftStats.ColumnStatistics && rightStats.ColumnStatistics && !leftJoinKeys.empty() && !rightJoinKeys.empty()) {
-            auto lhs = leftJoinKeys[0].AttributeName;
-            lhsUniqueVals = leftStats.ColumnStatistics->Data[lhs].NumUniqueVals;
-            auto rhs = rightJoinKeys[0].AttributeName;
-            rightStats.ColumnStatistics->Data[rhs];
-            rhsUniqueVals = leftStats.ColumnStatistics->Data[lhs].NumUniqueVals;
+            const auto& leftData = leftStats.ColumnStatistics->Data;
+            const auto& rightData = rightStats.ColumnStatistics->Data;
+            if (const auto it = leftData.find(leftJoinKeys[0].AttributeName); it != leftData.end()) {
+                lhsUniqueVals = it->second.GetDistinctCount();
+            }
+            if (const auto it = rightData.find(rightJoinKeys[0].AttributeName); it != rightData.end()) {
+                rhsUniqueVals = it->second.GetDistinctCount();
+            }
         }
 
         if (lhsUniqueVals.has_value() && rhsUniqueVals.has_value()) {
-            newCard = leftStats.Nrows * rightStats.Nrows / std::max(*lhsUniqueVals, *rhsUniqueVals);
+            newCard = leftStats.Nrows * rightStats.Nrows / std::max(std::max(*lhsUniqueVals, *rhsUniqueVals), 1.0);
         } else {
             newCard = 0.2 * leftStats.Nrows * rightStats.Nrows;
         }
@@ -323,8 +331,27 @@ TOptimizerStatistics TBaseProviderContext::ComputeJoinStats(
         cost += rightStats.Nrows;
     }
 
-    auto result = TOptimizerStatistics(outputType, newCard, newNCols, newByteSize, cost,
-                                       leftKeyColumns ? leftStats.KeyColumns : (rightKeyColumns ? rightStats.KeyColumns : TIntrusivePtr<TOptimizerStatistics::TKeyColumns>()));
+    TIntrusivePtr<TOptimizerStatistics::TKeyColumns> keyColumns;
+    if (leftKeyColumns) {
+        keyColumns = leftStats.KeyColumns;
+    } else if (rightKeyColumns) {
+        keyColumns = rightStats.KeyColumns;
+    } else {
+        // FIXME: the correct thing to do is to append the keys in case of non-PK join, however this
+        // needs to be done more efficiently, otherwise it severily slows down the optimizer
+        /*
+        if (leftStats.KeyColumns && leftStats.KeyColumns->Data.size() && rightStats.KeyColumns && rightStats.KeyColumns->Data.size()) {
+            TVector<TString> cols = leftStats.KeyColumns->Data;
+            cols.insert(cols.begin(), rightStats.KeyColumns->Data.begin(), rightStats.KeyColumns->Data.end());
+            keyColumns = TIntrusivePtr<TOptimizerStatistics::TKeyColumns>(new TOptimizerStatistics::TKeyColumns(cols));
+        } else {
+            keyColumns = TIntrusivePtr<TOptimizerStatistics::TKeyColumns>();
+        }
+        */
+        keyColumns = TIntrusivePtr<TOptimizerStatistics::TKeyColumns>();
+    }
+
+    auto result = TOptimizerStatistics(outputType, newCard, newNCols, newByteSize, cost, keyColumns);
     result.Selectivity = selectivity;
     return result;
 }

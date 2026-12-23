@@ -2,6 +2,7 @@
 #include "upload_rows_common_impl.h"
 
 #include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/library/aclib/user_context.h>
 
 namespace NKikimr {
 namespace NTxProxy {
@@ -14,13 +15,16 @@ public:
         const TString& table,
         std::shared_ptr<const TVector<std::pair<TString, Ydb::Type>>> types,
         std::shared_ptr<const TVector<std::pair<TSerializedCellVec, TString>>>&& rows,
-        const TString& userSID,
+        TIntrusivePtr<NACLib::TUserContext> userCtx,
         EUploadRowsMode mode,
         bool writeToPrivateTable,
         bool writeToIndexImplTable,
+        bool disableChangeCollection,
         ui64 cookie,
-        TBackoff backoff)
-        : TUploadRowsBase(std::move(rows), userSID)
+        TBackoff backoff,
+        const NKikimrTxDataShard::TIndexBuildUploadFence* indexBuildUploadFence,
+        std::optional<TColumnBuildTarget> columnBuild = std::nullopt)
+        : TUploadRowsBase(std::move(rows), userCtx)
         , Sender(sender)
         , Database(database)
         , Table(table)
@@ -29,6 +33,10 @@ public:
     {
         AllowWriteToPrivateTable = writeToPrivateTable;
         AllowWriteToIndexImplTable = writeToIndexImplTable;
+        DisableChangeCollection = disableChangeCollection;
+        if (indexBuildUploadFence) {
+            IndexBuildUploadFence.CopyFrom(*indexBuildUploadFence);
+        }
 
         switch (mode) {
             case EUploadRowsMode::Normal:
@@ -42,6 +50,7 @@ public:
                 break;
         }
 
+        ColumnBuild = columnBuild;
         Backoff = backoff;
     }
 
@@ -106,20 +115,49 @@ IActor* CreateUploadRowsInternal(const TActorId& sender,
     EUploadRowsMode mode,
     bool writeToPrivateTable,
     bool writeToIndexImplTable,
+    bool disableChangeCollection,
     ui64 cookie,
-    TBackoff backoff)
+    TBackoff backoff,
+    const NKikimrTxDataShard::TIndexBuildUploadFence* indexBuildUploadFence)
 {
     return new TUploadRowsInternal(sender,
         database,
         table,
         types,
         std::move(rows),
-        BUILTIN_ACL_NO_USER_SID,
+        NACLib::TUserContextBuilder().Build(),
         mode,
         writeToPrivateTable,
         writeToIndexImplTable,
+        disableChangeCollection,
         cookie,
-        backoff);
+        backoff,
+        indexBuildUploadFence);
+}
+
+IActor* CreateUploadColumnBuild(const TActorId& sender,
+    const TString& database,
+    const TString& table,
+    std::shared_ptr<const TUploadTypes> types,
+    std::shared_ptr<const TUploadRows> rows,
+    TColumnBuildTarget target,
+    ui64 cookie,
+    TBackoff backoff)
+{
+    return new TUploadRowsInternal(sender,
+        database,
+        table,
+        std::move(types),
+        std::move(rows),
+        NACLib::TUserContextBuilder().Build(),
+        EUploadRowsMode::UpsertIfExists,
+        true /*writeToPrivateTable*/,
+        true /*writeToIndexImplTable*/,
+        true /*disableChangeCollection*/,
+        cookie,
+        backoff,
+        nullptr,
+        target);
 }
 
 } // namespace NTxProxy

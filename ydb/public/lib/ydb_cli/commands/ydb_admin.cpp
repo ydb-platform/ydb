@@ -1,8 +1,11 @@
 #include "ydb_admin.h"
 
+#include "ydb_database.h"
+#include "ydb_database_attribute.h"
 #include "ydb_dynamic_config.h"
 #include "ydb_node_config.h"
 #include "ydb_storage_config.h"
+#include "ydb_tablet.h"
 #include "ydb_cluster.h"
 
 #include <ydb/public/lib/ydb_cli/common/command_utils.h>
@@ -36,6 +39,8 @@ public:
         AddCommand(std::make_unique<NDynamicConfig::TCommandConfig>(false));
         AddCommand(std::make_unique<TCommandDatabaseDump>());
         AddCommand(std::make_unique<TCommandDatabaseRestore>());
+        AddCommand(std::make_unique<TCommandDatabaseAttribute>());
+        AddDatabaseManagementCommands(*this);
     }
 };
 
@@ -59,10 +64,14 @@ void TCommandDatabaseDump::Parse(TConfig& config) {
 }
 
 int TCommandDatabaseDump::Run(TConfig& config) {
+    if (!config.Database.empty() && !config.Database.StartsWith('/')) {
+        throw TMisuseException() << "Backup commands require an absolute database path.";
+    }
     auto log = std::make_shared<TLog>(CreateLogBackend("cerr", VerbosityLevelToELogPriorityChatty(config.VerbosityLevel)));
     log->SetFormatter(GetPrefixLogFormatter(""));
 
-    NDump::TClient client(CreateDriver(config), std::move(log));
+    auto driver = CreateDriver(config);
+    NDump::TClient client(driver, std::move(log));
     NStatusHelpers::ThrowOnErrorOrPrintIssues(client.DumpDatabase(config.Database, FilePath));
 
     return EXIT_SUCCESS;
@@ -91,6 +100,9 @@ void TCommandDatabaseRestore::Parse(TConfig& config) {
 }
 
 int TCommandDatabaseRestore::Run(TConfig& config) {
+    if (!config.Database.empty() && !config.Database.StartsWith('/')) {
+        throw TMisuseException() << "Backup commands require an absolute database path.";
+    }
     auto log = std::make_shared<TLog>(CreateLogBackend("cerr", VerbosityLevelToELogPriorityChatty(config.VerbosityLevel)));
     log->SetFormatter(GetPrefixLogFormatter(""));
 
@@ -98,7 +110,8 @@ int TCommandDatabaseRestore::Run(TConfig& config) {
         .WaitNodesDuration(WaitNodesDuration)
         .Database(config.Database);
 
-    NDump::TClient client(CreateDriver(config), std::move(log));
+    auto driver = CreateDriver(config);
+    NDump::TClient client(driver, std::move(log));
     NStatusHelpers::ThrowOnErrorOrPrintIssues(client.RestoreDatabase(FilePath, settings));
 
     return EXIT_SUCCESS;
@@ -118,6 +131,7 @@ TCommandAdmin::TCommandAdmin()
     AddHiddenCommand(std::make_unique<NStorageConfig::TCommandStorageConfig>(false));
     AddCommand(std::make_unique<NCluster::TCommandCluster>());
     AddCommand(std::make_unique<TCommandNode>());
+    AddCommand(std::make_unique<TCommandTablet>());
     AddCommand(std::make_unique<TCommandDatabase>());
 }
 
@@ -138,7 +152,7 @@ void TCommandAdmin::Config(TConfig& config) {
     stream << Endl << Endl
         << colors.BoldColor() << "Description" << colors.OldColor() << ": " << Description << Endl << Endl
         << colors.BoldColor() << "Subcommands" << colors.OldColor() << ":" << Endl;
-    RenderCommandDescription(stream, config.HelpCommandVerbosiltyLevel > 1, colors, BEGIN, "", true);
+    RenderCommandDescription(stream, config.HelpCommandVerbosityLevel > 1, colors, BEGIN, "", true);
     stream << Endl;
     PrintParentOptions(stream, config, colors);
     config.Opts->SetCmdLineDescr(stream.Str());

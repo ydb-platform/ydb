@@ -110,6 +110,10 @@ struct TServerConfig
     std::vector<TServerAddressConfigPtr> Addresses;
     THashMap<std::string, NYTree::INodePtr> GrpcArguments;
 
+    //! Overrides native gRPC deadline checks on the server when set.
+    //! Set to false to let YT RPC enforce the server-side deadline.
+    std::optional<bool> EnableGrpcDeadlineTracker;
+
     REGISTER_YSON_STRUCT(TServerConfig);
 
     static void Register(TRegistrar registrar);
@@ -135,23 +139,23 @@ DEFINE_REFCOUNTED_TYPE(TChannelCredentialsConfig)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct TChannelConfigTemplate
+struct TChannelFactoryConfig
     : public NYTree::TYsonStruct
 {
     TChannelCredentialsConfigPtr Credentials;
     THashMap<std::string, NYTree::INodePtr> GrpcArguments;
 
-    REGISTER_YSON_STRUCT(TChannelConfigTemplate);
+    REGISTER_YSON_STRUCT(TChannelFactoryConfig);
 
     static void Register(TRegistrar registrar);
 };
 
-DEFINE_REFCOUNTED_TYPE(TChannelConfigTemplate)
+DEFINE_REFCOUNTED_TYPE(TChannelFactoryConfig)
 
 ////////////////////////////////////////////////////////////////////////////////
 
 struct TChannelConfig
-    : public TChannelConfigTemplate
+    : public TChannelFactoryConfig
 {
     std::string Address;
 

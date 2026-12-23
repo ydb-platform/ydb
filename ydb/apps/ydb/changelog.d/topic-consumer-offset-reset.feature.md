@@ -1,0 +1,1 @@
+Added the `ydb topic consumer offset reset` command to reset a consumer's committed offset on all topic partitions (`earliest`, `latest`, or a timestamp). Using `latest` (or a future timestamp) skips the existing unread backlog.

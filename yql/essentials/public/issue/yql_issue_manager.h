@@ -3,7 +3,7 @@
 #include "yql_issue.h"
 #include "yql_warning.h"
 
-#include <yql/essentials/utils/exception_utils.h>
+#include <yql/essentials/public/exception_utils/exception_utils.h>
 
 #include <util/generic/maybe.h>
 #include <util/generic/stack.h>
@@ -20,7 +20,7 @@ public:
     void RaiseIssue(const TIssue& issue);
     void RaiseIssues(const TIssues& issues);
     bool RaiseWarning(TIssue issue);
-    void AddIssues(const TIssues& errors);
+    void AddIssues(const TIssues& issues);
     void AddIssues(const TPosition& pos, const TIssues& issues);
 
     TIssues GetIssues();

@@ -1,8 +1,6 @@
-#include <ydb/mvp/core/mvp_test_runtime.h>
 #include <ydb/mvp/meta/meta_support_links.h>
 #include <ydb/mvp/meta/support_links/ut/mock_link_source.h>
-
-#include <ydb/library/actors/testlib/test_runtime.h>
+#include <ydb/mvp/meta/ut/meta_test_runtime.h>
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -12,26 +10,19 @@
 
 namespace {
 
-    std::shared_ptr<NMVP::ILinkSource> MakeTestLinkSource(NMVP::TSupportLinkEntryConfig config, const NMVP::TMetaSettings& settings) {
+    std::shared_ptr<NMVP::NSupportLinks::ILinkSource> MakeTestLinkSource(NMVP::TSupportLinkEntryConfig config, const NMVP::TMetaSettings& settings) {
         if (config.GetSource() == "mock/sync") {
             return NMVP::NTest::MakeMockLinkSourceSync(std::move(config));
         }
         if (config.GetSource() == "mock/async") {
             return NMVP::NTest::MakeMockLinkSourceAsync(std::move(config));
         }
-        return NMVP::MakeLinkSource(std::move(config), settings);
+        return NMVP::NSupportLinks::MakeLinkSource(std::move(config), settings);
     }
 
 } // namespace
 
 Y_UNIT_TEST_SUITE(MetaSupportLinks) {
-    class TTestActorRuntime : public NActors::TTestActorRuntimeBase {
-    public:
-        TTestActorRuntime() {
-            Initialize();
-        }
-    };
-
     class TSupportLinksTestActor : public NMVP::TMetaSupportLinksGetHandlerActor {
     public:
         NYdb::NTable::TDataQueryResult Result;
@@ -51,12 +42,14 @@ Y_UNIT_TEST_SUITE(MetaSupportLinks) {
             Send(SelfId(), new NMVP::THandlerActorYdb::TEvPrivate::TEvDataQueryResult(std::move(Result)));
         }
 
-        std::unique_ptr<NMVP::TSupportLinksResolver> CreateSupportLinksResolver() override {
-            return std::make_unique<NMVP::TSupportLinksResolver>(NMVP::TSupportLinksResolver::TParams{
-                .EntityType = EntityType,
+        std::unique_ptr<NMVP::NSupportLinks::TSupportLinksResolver> CreateSupportLinksResolver() override {
+            return std::make_unique<NMVP::NSupportLinks::TSupportLinksResolver>(NMVP::NSupportLinks::TSupportLinksResolver::TParams{
                 .Settings = &Settings,
-                .ClusterInfo = ClusterInfo,
-                .UrlParameters = Request.Parameters.UrlParameters,
+                .RequestContext = {
+                    .Identities = EntityIdentities,
+                    .ClusterInfo = ClusterInfo,
+                    .AdditionalRequestParams = AdditionalRequestParams,
+                },
                 .Owner = SelfId(),
                 .HttpProxyId = HttpProxyId,
                 .LinkSourceFactory = MakeTestLinkSource,
@@ -99,13 +92,6 @@ Y_UNIT_TEST_SUITE(MetaSupportLinks) {
             return runtime.Register(new NMVP::TMetaSupportLinksHandlerActor(httpProxy, Location, Settings));
         }
     };
-
-    static NHttp::THttpIncomingRequestPtr BuildHttpRequest(TStringBuf url, TStringBuf method = "GET") {
-        NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest();
-        EatWholeString(request, TStringBuilder() << method << " " << url << " HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        UNIT_ASSERT_EQUAL(request->Stage, NHttp::THttpIncomingRequest::EParseStage::Done);
-        return request;
-    }
 
     static NYdb::NTable::TDataQueryResult MakeClusterInfoResult() {
         const TString resultSetString = R"(

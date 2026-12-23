@@ -12,6 +12,7 @@
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/tx/long_tx_service/public/lock_handle.h>
+#include <ydb/core/tx/long_tx_service/public/snapshot_handle.h>
 #include <ydb/core/ydb_convert/table_profiles.h>
 #include <ydb/library/accessor/accessor.h>
 #include <yql/essentials/ast/yql_expr.h>
@@ -20,6 +21,8 @@
 #include <ydb/library/actors/core/actorid.h>
 #include <library/cpp/lwtrace/shuttle.h>
 #include <library/cpp/protobuf/util/pb_io.h>
+
+#include <functional>
 
 namespace NKikimr::NGRpcService {
 
@@ -120,6 +123,7 @@ public:
 
     struct TKqpSnapshotHandle : public IKqpGateway::TGenericResult {
         TKqpSnapshot Snapshot;
+        NKqp::TSnapshotHandle Handle;
         NActors::TActorId ManagingActor;
         NKikimrIssues::TStatusIds::EStatusCode Status =  NKikimrIssues::TStatusIds::UNKNOWN;
     };
@@ -151,6 +155,7 @@ public:
         ui64 MkqlMemoryLimit = 0; // old engine compatibility
         ui64 PerShardKeysSizeLimitBytes = 0;
         Ydb::Table::QueryStatsCollection::Mode StatsMode = Ydb::Table::QueryStatsCollection::STATS_COLLECTION_NONE;
+        bool CollectAffectedRows = false;
         TDuration ProgressStatsPeriod;
         TKqpSnapshot Snapshot = TKqpSnapshot();
         std::shared_ptr<NKikimr::NKqp::NRm::IKqpResourceManager> ResourceManager_;
@@ -158,8 +163,10 @@ public:
         NKqpProto::EIsolationLevel IsolationLevel = NKqpProto::ISOLATION_LEVEL_UNDEFINED;
         TMaybe<NKikimrKqp::TRlPath> RlPath;
         bool NeedTxId = true;
-        bool UseImmediateEffects = false;
+        bool FlushEffects = false;
+        bool DisablePessimisticLocks = false;
         bool SaveQueryPhysicalGraph = false;  // Used only in execute script queries
+        bool CompiledWithPgCompatibilityDisabled = false;
         std::shared_ptr<const NKikimrKqp::TQueryPhysicalGraph> QueryPhysicalGraph;
 
         NLWTrace::TOrbit Orbit;
@@ -188,6 +195,7 @@ public:
     };
 
     struct TAstQuerySettings {
+        bool IsInternalCall = false;
         Ydb::Table::QueryStatsCollection::Mode CollectStats = Ydb::Table::QueryStatsCollection::STATS_COLLECTION_NONE;
     };
 
@@ -235,9 +243,12 @@ public:
         const Ydb::Table::TransactionSettings& txSettings, const NActors::TActorId& target, const TMaybe<TString>& traceId) = 0;
 };
 
+// The optional provider overrides traceId, even when it returns empty.
+// It must retain any captured context.
 TIntrusivePtr<IKqpGateway> CreateKikimrIcGateway(const TString& cluster, NKikimrKqp::EQueryType queryType, const TString& database, const TString& databaseId,
     std::shared_ptr<IKqpGateway::IKqpTableMetadataLoader>&& metadataLoader, NActors::TActorSystem* actorSystem,
-    ui32 nodeId, TKqpRequestCounters::TPtr counters, const NKikimrConfig::TQueryServiceConfig& queryServiceConfig = NKikimrConfig::TQueryServiceConfig());
+    ui32 nodeId, TKqpRequestCounters::TPtr counters, const NKikimrConfig::TQueryServiceConfig& queryServiceConfig = NKikimrConfig::TQueryServiceConfig(),
+    NWilson::TTraceId traceId = {}, std::function<NWilson::TTraceId()> traceParentProvider = {});
 
 } // namespace NKikimr::NKqp
 

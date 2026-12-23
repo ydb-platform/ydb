@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/library/aclib/aclib.h>
 #include <ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
@@ -31,8 +32,10 @@ void ConvertYdbValueToMiniKQLValue(const Ydb::Type& inputType,
 
 void ConvertYdbResultToKqpResult(const Ydb::ResultSet& input, NKikimrMiniKQL::TResult& output);
 
-void ConvertAclToYdb(const TString& owner, const TString& acl, bool isContainer,
-    google::protobuf::RepeatedPtrField<Ydb::Scheme::Permissions> *permissions);
+void FillPermissionsFromAcl(const NKikimrSchemeOp::TDirEntry& from, const bool withEffectiveAcl,
+    Ydb::Scheme::Entry* to);
+void FillPermissionsFromAcl(const NKikimrSchemeOp::TDirEntry& from, const bool withEffectiveAcl,
+    Ydb::Scheme::ModifyPermissionsRequest* to);
 
 struct TACLAttrs {
     ui32 AccessMask;
@@ -43,6 +46,7 @@ struct TACLAttrs {
 };
 
 TACLAttrs ConvertYdbPermissionNameToACLAttrs(const TString& name);
+void RevokeYdbPermission(const TString& name, const TString& sid, NACLib::TDiffACL& acl);
 
 TVector<TString> ConvertACLMaskToYdbPermissionNames(ui32);
 TString ConvertShortYdbPermissionNameToFullYdbPermissionName(const TString& name);
@@ -55,6 +59,8 @@ bool CellFromProtoVal(const NScheme::TTypeInfo& type, i32 typmod, const Ydb::Val
 
 void ProtoValueFromCell(NYdb::TValueBuilder& vb, const NScheme::TTypeInfo& typeInfo, const TCell& cell);
 
+// Converts a complete ACL state. For a present input, an omitted
+// interrupt_inheritance field is interpreted as false.
 bool FillACL(NKikimrSchemeOp::TModifyScheme& out,
     const TMaybeFail<Ydb::Scheme::ModifyPermissionsRequest>& in,
     TString& error);
@@ -67,6 +73,8 @@ struct TConversionTypeInfo {
     TString TypeMod;
     bool IsNotNull;
 };
+
+bool TupleContainsPgType(const Ydb::Type& type);
 
 bool CellsFromTuple(
     const Ydb::Type* tupleType, // nullptr if no type verification needed

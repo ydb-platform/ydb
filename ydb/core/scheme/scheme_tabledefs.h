@@ -726,25 +726,36 @@ public:
 
     static THolder<TKeyDesc> CreateMiniKeyDesc(const TVector<NScheme::TTypeInfo> &keyColumnTypes);
 private:
-    TKeyDesc(const TVector<NScheme::TTypeInfo> &keyColumnTypes);
+    TKeyDesc(const TVector<NScheme::TTypeInfo>& keyColumnTypes);
 };
 
 class TPartitioning {
 public:
     TPartitioning() = default;
 
-    explicit TPartitioning(TVector<TKeyDesc::TPartitionInfo>&& partitions)
-        : Partitions(std::move(partitions)) {}
+    using TCPtr = std::shared_ptr<const TPartitioning>;
 
-    explicit TPartitioning(const TVector<TKeyDesc::TPartitionInfo>& partitions)
-        : Partitions(partitions) {}
+    explicit TPartitioning(TVector<TKeyDesc::TPartitionInfo>&& partitions, ui64 version = 0)
+        : Partitions(std::move(partitions))
+        , Version(version) {}
+
+    explicit TPartitioning(const TVector<TKeyDesc::TPartitionInfo>& partitions, ui64 version = 0)
+        : Partitions(partitions)
+        , Version(version) {}
 
     size_t Size() const { return Partitions.size(); }
     bool Empty() const { return Partitions.empty(); }
 
+    ui64 GetVersion() const { return Version; }
+
     using const_iterator = TVector<TKeyDesc::TPartitionInfo>::const_iterator;
     const_iterator begin() const { return Partitions.begin(); }
     const_iterator end() const { return Partitions.end(); }
+
+    struct TIntersection {
+        ui64 ShardId;
+        TOwnedTableRange TableRange;
+    };
 
     // Escape hatch: returns raw sorted vector. Grep for this method name to find
     // callers that need migration when the data structure changes.
@@ -752,9 +763,15 @@ public:
         return Partitions;
     }
 
+    std::vector<TIntersection> GetIntersectionWithRange(const std::vector<NScheme::TTypeInfo>& keyColumnTypes, const TTableRange& range) const;
+
 private:
     TVector<TKeyDesc::TPartitionInfo> Partitions;
+    ui64 Version = 0;
 };
+
+
+TTableRange Intersect(TConstArrayRef<NScheme::TTypeInfo> types, const TTableRange& first, const TTableRange& second);
 
 // Deferred inline definitions for TKeyDesc (require complete TPartitioning type)
 
@@ -786,6 +803,8 @@ struct TSystemColumnInfo {
     TKeyDesc::ESystemColumnIds ColumnId;
     NKikimr::NScheme::TTypeId TypeId;
 };
+
+inline constexpr char YqlPartitionColumnName[] = "_yql_partition_id";
 
 const TMap<TString, TSystemColumnInfo>& GetSystemColumns();
 

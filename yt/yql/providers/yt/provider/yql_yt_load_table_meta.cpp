@@ -139,14 +139,17 @@ public:
                         }
                     }
 
-                    // skip if table already has loaded metadata and has only read intents
-                    if (State_->Types->IsReadOnly || State_->Types->UseTableMetaFromGraph || tableDesc.HasWriteLock || !HasModifyIntents(tableDesc.Intents)) {
+                    const bool hasRequiredLocks = (tableDesc.HasWriteLock || !HasModifyIntents(tableDesc.Intents))
+                        && (tableDesc.HasSymlinkLock || !HasSymlinkIntents(tableDesc.Intents))
+                        && (tableDesc.HasReferenceLock
+                            || !tableDesc.Intents.HasFlags(TYtTableIntent::Referenced)
+                            || !tableDesc.Meta->DoesExist);
+                    // Reuse metadata when all required protection is satisfied.
+                    if (State_->Types->IsReadOnly || State_->Types->UseTableMetaFromGraph || hasRequiredLocks) {
                         // Intents/views can be updated since evaluation phase
                         if (!tableDesc.FillViews(
-                            clusterAndTable.first, clusterAndTable.second, State_->Types->QContext, ctx,
-                            State_->Types->Modules.get(), State_->Types->UrlListerManager.Get(), *State_->Types->RandomProvider,
+                            clusterAndTable.first, clusterAndTable.second, ctx, *State_->Types,
                             State_->Configuration->ViewIsolation.Get().GetOrElse(false),
-                            State_->Types->UdfResolver,
                             ExtractViewCompilationSqlFlags(State_)
                         )) {
                             return TStatus::Error;
@@ -178,9 +181,14 @@ public:
             return TStatus::Ok;
         }
 
+        if (State_->Configuration->TmpSecurity.Get().GetOrElse(DEFAULT_TMP_FOLDER_SECURITY) == ETmpSecurityMode::Force) {
+            State_->UseSecureTmp->store(true);
+        }
+
         auto config = loadEpoch ? State_->Configuration->GetSettingsVer(settingsVer) : State_->Configuration->Snapshot();
         opts.Config(config)
             .ReadOnly(State_->Types->IsReadOnly || State_->Types->EngineType == EEngineType::Ytflow)
+            .PassiveExecution(State_->PassiveExecution)
             .Epoch(loadEpoch);
 
         auto future = State_->Gateway->GetTableInfo(std::move(opts));
@@ -215,7 +223,7 @@ public:
             .Repeat(TExprStep::ExpandApplyForLambdas)
             .Repeat(TExprStep::ExpandSeq);
         THashMap<std::pair<TString, TString>, TYtTableDescription*> tableDescrs;
-        for (size_t i = 0 ; i < LoadCtx->Result.Data.size(); ++i) {
+        for (size_t i = 0; i < LoadCtx->Result.Data.size(); ++i) {
             tableDescrs.emplace(LoadCtx->Tables[i]);
 
             TString cluster = LoadCtx->Tables[i].first.first;
@@ -225,6 +233,8 @@ public:
             if (LoadCtx->Result.Data[i].WriteLock) {
                 tableDesc.HasWriteLock = true;
             }
+            tableDesc.HasSymlinkLock |= LoadCtx->Result.Data[i].SymlinkLock;
+            tableDesc.HasReferenceLock |= LoadCtx->Result.Data[i].ReferenceLock;
 
             TIssueScopeGuard issueScope(ctx.IssueManager, [tableName]() {
                 return MakeIntrusive<TIssue>(TStringBuilder() << "Table " << tableName);
@@ -235,10 +245,16 @@ public:
                 const auto schemaAttrs = std::initializer_list<TStringBuf>{YqlRowSpecAttribute, SCHEMA_ATTR_NAME, READ_SCHEMA_ATTR_NAME, INFER_SCHEMA_ATTR_NAME};
                 if (AnyOf(schemaAttrs, [&tableDesc](TStringBuf attr) { return tableDesc.Meta->Attrs.contains(attr); })) {
                     auto rowSpec = MakeIntrusive<TYqlRowSpecInfo>();
-                    if (!rowSpec->Parse(tableDesc.Meta->Attrs, ctx)) {
+                    auto parseExpressionColumns = State_->Configuration->_ParseExpressionColumns.Get().GetOrElse(DEFAULT_PARSE_EXPRESSION_COLUMNS);
+                    if (!rowSpec->Parse(tableDesc.Meta->Attrs, parseExpressionColumns, ctx)) {
                         return TStatus::Error;
                     }
-                    if (!State_->Configuration->UseNativeDescSort.Get().GetOrElse(false) && rowSpec->ClearNativeDescendingSort(ctx)) {
+                    // Schema changes and their predicted epochs must retain the physical sort order.
+                    if (!(tableDesc.Intents & TYtTableIntent::Alter)
+                        && !(tableDesc.RowSpec && tableDesc.RowSpec->IsSorted())
+                        && !State_->Configuration->UseNativeDescSort.Get().GetOrElse(false)
+                        && rowSpec->ClearNativeDescendingSort(ctx))
+                    {
                         if (!ctx.AddWarning(YqlIssue(TPosition(), EYqlIssueCode::TIssuesIds_EIssueCode_YT_NATIVE_DESC_SORT_IGNORED, "Native descending sort is ignored"))) {
                             return TStatus::Error;
                         }
@@ -298,10 +314,8 @@ public:
 
                 if (0 == LoadCtx->Epoch) {
                     if (!tableDesc.Fill(
-                        cluster, tableName, State_->Types->QContext, ctx,
-                        State_->Types->Modules.get(), State_->Types->UrlListerManager.Get(), *State_->Types->RandomProvider,
+                        cluster, tableName, ctx, *State_->Types,
                         State_->Configuration->ViewIsolation.Get().GetOrElse(false),
-                        State_->Types->UdfResolver,
                         ExtractViewCompilationSqlFlags(State_)
                     )) {
                         return TStatus::Error;
@@ -313,19 +327,28 @@ public:
                 tableDesc.Stat = stat;
                 if (HasReadIntents(tableDesc.Intents)) {
                     const auto& securityTagsSet = tableDesc.Stat->SecurityTags;
-                    const TString tmpFolder = GetTablesTmpFolder(*State_->Configuration, cluster);
+                    const TString tmpFolder = GetUserTablesTmpFolder(*State_->Configuration, cluster);
                     if (!securityTagsSet.empty() && tmpFolder.empty()) {
-                        TStringBuilder msg;
-                        msg << "Table " << cluster << "." << tableName
-                            << " contains sensitive data, but is used with the default tmp folder."
-                            << " This may lead to sensitive data being leaked, consider using a protected tmp folder with the TmpFolder pragma.";
-                        auto issue = YqlIssue(TPosition(), EYqlIssueCode::TIssuesIds_EIssueCode_YT_SECURE_DATA_IN_COMMON_TMP, msg);
-                        if (State_->Configuration->ForceTmpSecurity.Get().GetOrElse(false)) {
-                            ctx.AddError(issue);
-                            return TStatus::Error;
-                        } else {
-                            if (!ctx.AddWarning(issue)) {
+                        const auto tmpSecurity = State_->Configuration->TmpSecurity.Get().GetOrElse(DEFAULT_TMP_FOLDER_SECURITY);
+                        if (tmpSecurity != ETmpSecurityMode::Disable) {
+                            State_->UseSecureTmp->store(true);
+                        }
+
+                        if (!State_->UseSecureTmp->load() || !State_->Configuration->_SecureTmpRoot.Get(cluster)) {
+                            TStringBuilder msg;
+                            msg << "Table " << cluster << "." << tableName
+                                << " contains sensitive data, but is used with the default tmp folder."
+                                << " This may lead to sensitive data being leaked, consider using a protected tmp folder with the TmpFolder pragma.";
+                            auto issue = YqlIssue(TPosition(), EYqlIssueCode::TIssuesIds_EIssueCode_YT_SECURE_DATA_IN_COMMON_TMP, msg);
+                            if (State_->Configuration->ForceTmpSecurity.Get().GetOrElse(tmpSecurity == ETmpSecurityMode::Force)) {
+                                // treat this warning as error in force mode
+                                issue.SetCode(issue.GetCode(), ESeverity::TSeverityIds_ESeverityId_S_ERROR);
+                                ctx.AddError(issue);
                                 return TStatus::Error;
+                            } else {
+                                if (!ctx.AddWarning(issue)) {
+                                    return TStatus::Error;
+                                }
                             }
                         }
                     }

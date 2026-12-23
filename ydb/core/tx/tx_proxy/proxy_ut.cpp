@@ -3,6 +3,8 @@
 #include <ydb/core/base/path.h>
 #include <ydb/library/aclib/aclib.h>
 
+#include <library/cpp/retry/retry.h>
+
 using namespace NKikimr;
 using namespace NTxProxyUT;
 using namespace NHelpers;
@@ -620,12 +622,18 @@ Y_UNIT_TEST_SUITE(TSubDomainTest) {
         //switch off the node
         env.GetTenants().FreeNode("/dc-1/USER_0", nodeId);
 
-        //wait while datashards shutdown and wake up at second node
-        env.GetClient().WaitForTabletDown(&env.GetRuntime(), somedatashard, true, WaitTimeOut);
-        UNIT_ASSERT(env.GetClient().WaitForTabletAlive(&env.GetRuntime(), somedatashard, true, WaitTimeOut));
-
+        // The pipe can miss the transient shutdown, so wait for Hive to report the new leader.
+        const auto leaderDeadline = TInstant::Now() + WaitTimeOut;
         ui32 newNodeId = env.GetClient().GetLeaderNode(&env.GetRuntime(), somedatashard);
+        while (newNodeId == Max<ui32>() || newNodeId == nodeId) {
+            UNIT_ASSERT_C(TInstant::Now() < leaderDeadline,
+                "Datashard " << somedatashard << " has not moved from node " << nodeId);
+            newNodeId = env.GetClient().GetLeaderNode(&env.GetRuntime(), somedatashard);
+        }
+
+        UNIT_ASSERT_VALUES_UNEQUAL(newNodeId, nodeId);
         UNIT_ASSERT(env.GetTenants().IsActive("/dc-1/USER_0", newNodeId));
+        UNIT_ASSERT(env.GetClient().WaitForTabletAlive(&env.GetRuntime(), somedatashard, true, WaitTimeOut));
     }
 
     Y_UNIT_TEST(CoordinatorRunAtSubdomainNodeWhenAvailable) {
@@ -691,16 +699,30 @@ Y_UNIT_TEST_SUITE(TSubDomainTest) {
         env.GetClient().MarkNodeInHive(&env.GetRuntime(), nodeId, true);
         UNIT_ASSERT(env.GetClient().WaitForTabletAlive(&env.GetRuntime(), coordinator, true, WaitTimeOut));
 
-        //coordinator runs on dynamic node
+        // A successful pipe connection can precede Hive learning the restarted leader's node.
+        const auto leaderDeadline = TInstant::Now() + WaitTimeOut;
         ui32 newNodeId = env.GetClient().GetLeaderNode(&env.GetRuntime(), coordinator);
-        UNIT_ASSERT_C(env.GetTenants().IsActive("/dc-1/USER_0", newNodeId), "assert IsActive nodeId " << nodeId);
+        while (newNodeId == Max<ui32>()) {
+            UNIT_ASSERT_C(TInstant::Now() < leaderDeadline,
+                "Coordinator " << coordinator << " has no leader node in Hive after restarting");
+            newNodeId = env.GetClient().GetLeaderNode(&env.GetRuntime(), coordinator);
+        }
+
+        //coordinator runs on dynamic node
+        UNIT_ASSERT_C(env.GetTenants().IsActive("/dc-1/USER_0", newNodeId), "assert IsActive nodeId " << newNodeId);
 
         //coordinator no runs on static node, when dynamic is offline
         env.GetTenants().Stop("/dc-1/USER_0");
 
         UNIT_ASSERT(env.GetClient().WaitForTabletDown(&env.GetRuntime(), coordinator, true, WaitTimeOut));
         UNIT_ASSERT_VALUES_EQUAL(NMsgBusProxy::MSTATUS_OK, env.GetClient().ForceDeleteSubdomain("/dc-1", "USER_0"));
-        UNIT_ASSERT(!env.GetClient().TabletExistsInHive(&env.GetRuntime(), coordinator, false));
+
+        // Force-deleting the subdomain can complete before Hive processes tablet deletion.
+        const auto deadline = TInstant::Now() + WaitTimeOut;
+        while (env.GetClient().TabletExistsInHive(&env.GetRuntime(), coordinator, false)) {
+            UNIT_ASSERT_C(TInstant::Now() < deadline,
+                "Coordinator " << coordinator << " still exists in Hive after force-deleting its subdomain");
+        }
     }
 
     Y_UNIT_TEST(CoordinatorRunAtSubdomainNodeWhenAvailable2) {
@@ -971,141 +993,6 @@ Y_UNIT_TEST_SUITE(TSubDomainTest) {
                                      env.GetClient().ConsistentCopyTables(
                                         {{"/dc-1/USER_0/table", "/dc-1/USER_1/table"},
                                          {"/dc-1/USER_0/a/table", "/dc-1/USER_1/table_a"}}));
-        }
-    }
-}
-
-Y_UNIT_TEST_SUITE(TModifyUserTest) {
-    void UpdateSecurityState(Tests::TClient& client, TTestActorRuntime& runtime) {
-        auto lsResp = client.Ls("/dc-1");
-        const auto& desc = lsResp->Record;
-        UNIT_ASSERT(desc.HasPathDescription());
-        UNIT_ASSERT(desc.GetPathDescription().HasDomainDescription());
-        UNIT_ASSERT(desc.GetPathDescription().GetDomainDescription().HasSecurityState());
-
-        const auto& secState = desc.GetPathDescription().GetDomainDescription().GetSecurityState();
-        TActorId sender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvUpdateLoginSecurityState(secState)));
-    }
-
-    TString CheckLogin(Tests::TClient& client, TTestActorRuntime& runtime, const TString& username, const TString& password) {
-        NKikimrScheme::TEvLoginResult loginResult = client.Login(runtime, username, password);
-        UNIT_ASSERT_VALUES_EQUAL(loginResult.GetError(), "");
-        UpdateSecurityState(client, runtime);
-        return loginResult.GetToken();
-    }
-
-    Y_UNIT_TEST(ModifyUser) {
-        TTestEnv env;
-
-        {
-            auto subdomain = GetSubDomainDeclareSetting("USER_0", env.GetPools());
-            UNIT_ASSERT_VALUES_EQUAL(NMsgBusProxy::MSTATUS_OK, env.GetClient().CreateSubdomain("/dc-1", subdomain));
-        }
-
-        auto& client = env.GetClient();
-        TString user1Token;
-        {
-            client.CreateUser("/dc-1", "user1", "pass1", "root@builtin");
-            user1Token = CheckLogin(client, env.GetRuntime(), "user1", "pass1");
-        }
-
-        TString user2Token;
-        {
-            client.CreateUser("/dc-1", "user2", "pass2", "root@builtin");
-            user2Token = CheckLogin(client, env.GetRuntime(), "user2", "pass2");
-        }
-
-        {
-            // user2 cannot change password for user1. user2 has not ydb.granular.alter_schema permission
-            UNIT_ASSERT_VALUES_EQUAL(client.ModifyUser("/dc-1", { .User = "user1", .Password = "password1"}, user2Token), NMsgBusProxy::MSTATUS_ERROR);
-
-            //user2 can change password for self
-            UNIT_ASSERT_VALUES_EQUAL(client.ModifyUser("/dc-1", { .User = "user2", .Password = "password2"}, user2Token), NMsgBusProxy::MSTATUS_OK);
-
-            // cannot login with old password
-            NKikimrScheme::TEvLoginResult loginResult = client.Login(env.GetRuntime(), "user2", "pass2");
-            UNIT_ASSERT_VALUES_EQUAL(loginResult.GetError(), "Invalid password");
-        }
-
-        // user2 login with new password
-        user2Token = CheckLogin(client, env.GetRuntime(), "user2", "password2");
-
-        {
-            // user1 cannot change password for user2. user1 has not ydb.granular.alter_schema permission
-            UNIT_ASSERT_VALUES_EQUAL(client.ModifyUser("/dc-1", { .User = "user2", .Password = "pass2"}, user1Token), NMsgBusProxy::MSTATUS_ERROR);
-
-            //user1 can change password for self
-            UNIT_ASSERT_VALUES_EQUAL(client.ModifyUser("/dc-1", { .User = "user1", .Password = "password1"}, user1Token), NMsgBusProxy::MSTATUS_OK);
-
-            // cannot login with old password
-            NKikimrScheme::TEvLoginResult loginResult = client.Login(env.GetRuntime(), "user1", "pass1");
-            UNIT_ASSERT_VALUES_EQUAL(loginResult.GetError(), "Invalid password");
-        }
-
-        // user1 login with new password
-        user1Token = CheckLogin(client, env.GetRuntime(), "user1", "password1");
-
-        // grant permission ydb.granular.alter_schema to user1
-        {
-            client.Grant("/", "dc-1", "user1", NACLib::EAccessRights::AlterSchema);
-
-            // user1 can change password for user2. user1 has ydb.granular.alter_schema permission
-            UNIT_ASSERT_VALUES_EQUAL(client.ModifyUser("/dc-1", { .User = "user2", .Password = "pas2user"}, user1Token), NMsgBusProxy::MSTATUS_OK);
-        }
-
-        // user2 login with new password
-        user2Token = CheckLogin(client, env.GetRuntime(), "user2", "pas2user");
-    }
-
-    Y_UNIT_TEST(ModifyLdapUser) {
-        TTestEnv env;
-
-        {
-            auto subdomain = GetSubDomainDeclareSetting("USER_0", env.GetPools());
-            UNIT_ASSERT_VALUES_EQUAL(NMsgBusProxy::MSTATUS_OK, env.GetClient().CreateSubdomain("/dc-1", subdomain));
-        }
-
-        // Try self-change password for ldap user
-        {
-            auto& client = env.GetClient();
-            TString ldapUserToken = CheckLogin(client, env.GetRuntime(), "user@ldap", "ldapuser");
-
-            // ldap user cannot self change password
-            UNIT_ASSERT_VALUES_EQUAL(client.ModifyUser("/dc-1", { .User = "user@ldap", .Password = "ldapuserpass"}, ldapUserToken), NMsgBusProxy::MSTATUS_ERROR);
-        }
-    }
-
-    Y_UNIT_TEST(ModifyUserIsEnabled) {
-        TTestEnv env;
-
-        {
-            auto subdomain = GetSubDomainDeclareSetting("USER_0", env.GetPools());
-            UNIT_ASSERT_VALUES_EQUAL(NMsgBusProxy::MSTATUS_OK, env.GetClient().CreateSubdomain("/dc-1", subdomain));
-        }
-
-        auto& client = env.GetClient();
-        TString user1Token;
-        {
-            client.CreateUser("/dc-1", { .User = "user1", .Password = "pass1"}, "root@builtin");
-            user1Token = CheckLogin(client, env.GetRuntime(), "user1", "pass1");
-        }
-
-        TString user2Token;
-        {
-            client.CreateUser("/dc-1", { .User = "user2", .Password = "pass2"}, "root@builtin");
-            user2Token = CheckLogin(client, env.GetRuntime(), "user2", "pass2");
-        }
-
-        {
-            // user2 cannot change isEnabled for user1. user2 has not ydb.granular.alter_schema permission
-            UNIT_ASSERT_VALUES_EQUAL(client.ModifyUser("/dc-1", { .User = "user1", .CanLogin = false}, user2Token), NMsgBusProxy::MSTATUS_ERROR);
-
-            // user cannot change isEnabled for self
-            UNIT_ASSERT_VALUES_EQUAL(client.ModifyUser("/dc-1", { .User = "user2", .CanLogin = false}, user2Token), NMsgBusProxy::MSTATUS_ERROR);
-
-            // user cannot change isEnabled for self even together with password
-            UNIT_ASSERT_VALUES_EQUAL(client.ModifyUser("/dc-1", { .User = "user2", .Password = "password", .CanLogin = false}, user2Token), NMsgBusProxy::MSTATUS_ERROR);
         }
     }
 }

@@ -40,14 +40,18 @@ public:
     }
 
     void IssueInitialCheck() {
-        LOG_NOTICE_S(*TlsActivationContext, NActorsServices::TEST, Prefix << "starting new cycle Generation# " << Generation);
+        YDB_LOG_NOTICE_COMP(NActorsServices::TEST, "Starting new cycle",
+            {"prefix", Prefix},
+            {"generation", Generation});
         NumWritesRemaining = 15 + RandomNumber<size_t>(10);
         MaxWritesInFlight = 1 + RandomNumber<size_t>(5);
-        SendToProxy(TDuration::MilliSeconds(100 + RandomNumber(100u)), new TEvBlobStorage::TEvStatus(TInstant::Max()));
+        SendToProxy(TDuration::MilliSeconds(100 + RandomNumber(100u)), NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max()));
     }
 
     void Handle(TEvBlobStorage::TEvStatusResult::TPtr ev) {
-        LOG_DEBUG_S(*TlsActivationContext, NActorsServices::TEST, Prefix << "got TEvStatusResult# " << ev->Get()->ToString());
+        YDB_LOG_DEBUG_COMP(NActorsServices::TEST, "Got",
+            {"prefix", Prefix},
+            {"TEvStatusResult", ev->Get()->ToString()});
         if (ev->Get()->Status != NKikimrProto::OK) {
             IssueInitialCheck();
         } else {
@@ -59,12 +63,14 @@ public:
         if (Generation == 1) {
             IssueDiscover();
         } else {
-            SendToProxy(TDuration::MilliSeconds(100), new TEvBlobStorage::TEvBlock(TabletId, Generation - 1, TInstant::Max()));
+            SendToProxy(TDuration::MilliSeconds(100), NActors::NewEvent<TEvBlobStorage::TEvBlock>(TabletId, Generation - 1, TInstant::Max()));
         }
     }
 
     void Handle(TEvBlobStorage::TEvBlockResult::TPtr ev) {
-        LOG_DEBUG_S(*TlsActivationContext, NActorsServices::TEST, Prefix << "got TEvBlockResult# " << ev->Get()->ToString());
+        YDB_LOG_DEBUG_COMP(NActorsServices::TEST, "Got",
+            {"prefix", Prefix},
+            {"TEvBlockResult", ev->Get()->ToString()});
         UNIT_ASSERT_C(ev->Get()->Status == NKikimrProto::OK || ev->Get()->Status == NKikimrProto::ALREADY ||
             ev->Get()->Status == NKikimrProto::RACE, ev->Get()->Print(false));
         if (ev->Get()->Status == NKikimrProto::OK || ev->Get()->Status == NKikimrProto::ALREADY) {
@@ -75,11 +81,13 @@ public:
     }
 
     void IssueDiscover() {
-        SendToProxy(TDuration::MilliSeconds(100), new TEvBlobStorage::TEvDiscover(TabletId, 0, false, false, TInstant::Max(), 0, true));
+        SendToProxy(TDuration::MilliSeconds(100), NActors::NewEvent<TEvBlobStorage::TEvDiscover>(TabletId, 0, false, false, TInstant::Max(), 0, true));
     }
 
     void Handle(TEvBlobStorage::TEvDiscoverResult::TPtr ev) {
-        LOG_DEBUG_S(*TlsActivationContext, NActorsServices::TEST, Prefix << "got TEvDiscoverResult# " << ev->Get()->ToString());
+        YDB_LOG_DEBUG_COMP(NActorsServices::TEST, "Got",
+            {"prefix", Prefix},
+            {"TEvDiscoverResult", ev->Get()->ToString()});
         if (Generation == 1) {
             UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrProto::NODATA, ev->Get()->Print(false));
         } else {
@@ -92,17 +100,21 @@ public:
     void IssueRangeRead() {
         const TLogoBlobID from(TabletId, Generation - 1, 0, 0, 0, 0);
         const TLogoBlobID to(TabletId, Generation - 1, Max<ui32>(), 0, TLogoBlobID::MaxBlobSize, TLogoBlobID::MaxCookie);
-        auto msg = std::make_unique<TEvBlobStorage::TEvRange>(TabletId, from, to, true, TInstant::Max(), true);
-        LOG_DEBUG_S(*TlsActivationContext, NActorsServices::TEST, Prefix << "sending TEvRange# " << msg->ToString());
+        auto msg = NActors::MakeEventUnique<TEvBlobStorage::TEvRange>(TabletId, from, to, true, TInstant::Max(), true);
+        YDB_LOG_DEBUG_COMP(NActorsServices::TEST, "Sending",
+            {"prefix", Prefix},
+            {"TEvRange", msg->ToString()});
         SendToProxy(TDuration::MilliSeconds(100), msg.release());
     }
 
     void Handle(TEvBlobStorage::TEvRangeResult::TPtr ev) {
-        LOG_DEBUG_S(*TlsActivationContext, NActorsServices::TEST, Prefix << "got TEvRangeResult# " << ev->Get()->ToString());
+        YDB_LOG_DEBUG_COMP(NActorsServices::TEST, "Got",
+            {"prefix", Prefix},
+            {"TEvRangeResult", ev->Get()->ToString()});
         UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrProto::OK, ev->Get()->Print(false));
         TDuration timeout = TDuration::MilliSeconds(100);
         for (const auto& item : ev->Get()->Responses) {
-            SendToProxy(timeout, new TEvBlobStorage::TEvGet(item.Id, 0, 0, TInstant::Max(),
+            SendToProxy(timeout, NActors::NewEvent<TEvBlobStorage::TEvGet>(item.Id, 0, 0, TInstant::Max(),
                 NKikimrBlobStorage::EGetHandleClass::FastRead, true));
             timeout += TDuration::MilliSeconds(10);
             ++ReadsInFlight;
@@ -114,7 +126,9 @@ public:
     }
 
     void Handle(TEvBlobStorage::TEvGetResult::TPtr ev) {
-        LOG_DEBUG_S(*TlsActivationContext, NActorsServices::TEST, Prefix << "got TEvGetResult# " << ev->Get()->ToString());
+        YDB_LOG_DEBUG_COMP(NActorsServices::TEST, "Got",
+            {"prefix", Prefix},
+            {"TEvGetResult", ev->Get()->ToString()});
         auto *msg = ev->Get();
         UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrProto::OK, ev->Get()->Print(false));
         UNIT_ASSERT_VALUES_EQUAL(msg->ResponseSz, 1);
@@ -139,16 +153,19 @@ public:
         if (Generation == 1) {
             IssueWrites();
         } else {
-            auto msg = std::make_unique<TEvBlobStorage::TEvCollectGarbage>(TabletId, Generation, 1, 0, true,
-                Generation - 1, Max<ui32>(), nullptr, nullptr, TInstant::Max(), false, false);
-            LOG_DEBUG_S(*TlsActivationContext, NActorsServices::TEST, Prefix << "sending TEvCollectGarbage# "
-                << msg->ToString());
+            auto msg = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbage>(TabletId, Generation, 1, 0, true,
+                Generation - 1, Max<ui32>(), nullptr, nullptr, TInstant::Max(), false, TWriteSource::Unknown, false);
+            YDB_LOG_DEBUG_COMP(NActorsServices::TEST, "Sending",
+                {"prefix", Prefix},
+                {"TEvCollectGarbage", msg->ToString()});
             SendToProxy(TDuration::MilliSeconds(100), msg.release());
         }
     }
 
     void Handle(TEvBlobStorage::TEvCollectGarbageResult::TPtr ev) {
-        LOG_DEBUG_S(*TlsActivationContext, NActorsServices::TEST, Prefix << "got TEvCollectGarbageResult# " << ev->Get()->ToString());
+        YDB_LOG_DEBUG_COMP(NActorsServices::TEST, "Got",
+            {"prefix", Prefix},
+            {"TEvCollectGarbageResult", ev->Get()->ToString()});
         UNIT_ASSERT_C(ev->Get()->Status == NKikimrProto::OK || ev->Get()->Status == NKikimrProto::ALREADY, ev->Get()->Print(false));
         IssueWrites();
     }
@@ -165,8 +182,10 @@ public:
         for (; Inflight.size() < MaxWritesInFlight && NumWritesRemaining; --NumWritesRemaining) {
             TString buffer = GenerateBuffer();
             const TLogoBlobID id(TabletId, Generation, Step++, 0, buffer.size(), 0);
-            LOG_DEBUG_S(*TlsActivationContext, NActorsServices::TEST, Prefix << "sending TEvPut Id# " << id);
-            SendToProxy(Quoter.Take(TActivationContext::Monotonic(), 1), new TEvBlobStorage::TEvPut(id, buffer, TInstant::Max()));
+            YDB_LOG_DEBUG_COMP(NActorsServices::TEST, "Sending TEvPut",
+                {"prefix", Prefix},
+                {"id", id});
+            SendToProxy(Quoter.Take(TActivationContext::Monotonic(), 1), NActors::NewEvent<TEvBlobStorage::TEvPut>(id, buffer, TInstant::Max()));
             Inflight.emplace(id, std::move(buffer));
         }
         if (!NumWritesRemaining && Inflight.empty()) {
@@ -176,7 +195,9 @@ public:
     }
 
     void Handle(TEvBlobStorage::TEvPutResult::TPtr ev) {
-        LOG_DEBUG_S(*TlsActivationContext, NActorsServices::TEST, Prefix << "got TEvPutResult# " << ev->Get()->ToString());
+        YDB_LOG_DEBUG_COMP(NActorsServices::TEST, "Got",
+            {"prefix", Prefix},
+            {"TEvPutResult", ev->Get()->ToString()});
         UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrProto::OK, ev->Get()->Print(false));
         auto it = Inflight.find(ev->Get()->Id);
         UNIT_ASSERT(it != Inflight.end());
@@ -186,7 +207,7 @@ public:
     }
 
     void Handle(TEvents::TEvPoison::TPtr ev) {
-        TActivationContext::Send(new IEventHandle(EvFinished, 0, ev->Sender, SelfId(), {}, 0));
+        TActivationContext::Send(IEventHandle::Create(EvFinished, 0, ev->Sender, SelfId(), {}, 0));
         PassAway();
     }
 

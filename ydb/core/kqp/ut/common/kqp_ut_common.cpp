@@ -1,11 +1,14 @@
 #include "kqp_ut_common.h"
 
 #include <ydb/core/base/backtrace.h>
+#include <ydb/core/base/tablet_pipe.h>
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/fq/libs/checkpointing/checkpoint_coordinator.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/provider/yql_kikimr_results.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/testlib/common/test_utils.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
@@ -17,10 +20,113 @@
 #include <yql/essentials/utils/backtrace/backtrace.h>
 #include <yql/essentials/utils/yql_panic.h>
 
+#include <library/cpp/logger/backend.h>
+#include <library/cpp/logger/record.h>
 #include <library/cpp/testing/common/env.h>
+
+#include <util/system/mutex.h>
+
+#include <memory>
+#include <type_traits>
 
 namespace NKikimr {
 namespace NKqp {
+
+void RestartSchemeShardAndSyncCache(TTestActorRuntime& runtime, const TString& tablePath) {
+    const auto sender = runtime.AllocateEdgeActor();
+    NTabletPipe::TClientConfig pipeConfig;
+    pipeConfig.RetryPolicy = NTabletPipe::TClientRetryPolicy::WithRetries();
+
+    auto connect = [&](TDuration timeout) {
+        const auto pipe = runtime.Register(
+            NTabletPipe::CreateClient(sender, Tests::SchemeRoot, pipeConfig));
+        auto connected = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientConnected>(
+            sender, timeout);
+        UNIT_ASSERT_C(connected, "timed out connecting to SchemeShard");
+        UNIT_ASSERT_VALUES_EQUAL(connected->Get()->TabletId, Tests::SchemeRoot);
+        UNIT_ASSERT_VALUES_EQUAL(connected->Get()->ClientId, pipe);
+        UNIT_ASSERT_VALUES_EQUAL(connected->Get()->Status, NKikimrProto::OK);
+        return std::pair(pipe, connected->Get()->Generation);
+    };
+
+    const auto [oldPipe, oldGeneration] = connect(TDuration::Seconds(30));
+    runtime.Send(MakePipePerNodeCacheID(false), sender,
+        new TEvPipeCache::TEvForward(
+            new TEvents::TEvPoisonPill(), Tests::SchemeRoot, false));
+
+    auto destroyed = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientDestroyed>(
+        sender, TDuration::Seconds(30));
+    UNIT_ASSERT_C(destroyed, "timed out waiting for SchemeShard shutdown");
+    UNIT_ASSERT_VALUES_EQUAL(destroyed->Get()->TabletId, Tests::SchemeRoot);
+    UNIT_ASSERT_VALUES_EQUAL(destroyed->Get()->ClientId, oldPipe);
+
+    const auto [newPipe, newGeneration] = connect(TDuration::Seconds(30));
+    UNIT_ASSERT_C(newGeneration > oldGeneration,
+        "SchemeShard generation did not change after restart: " << oldGeneration);
+    runtime.Send(new IEventHandle(newPipe, sender, new TEvents::TEvPoisonPill()));
+
+    auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
+    auto& entry = request->ResultSet.emplace_back();
+    entry.Path = SplitPath(TString(tablePath));
+    entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpTable;
+    entry.SyncVersion = true;
+    runtime.Send(MakeSchemeCacheID(), sender,
+        new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
+
+    auto response = runtime.GrabEdgeEventRethrow<
+        TEvTxProxySchemeCache::TEvNavigateKeySetResult>(sender, TDuration::Seconds(30));
+    UNIT_ASSERT(response);
+    UNIT_ASSERT_VALUES_EQUAL(response->Get()->Request->ResultSet.size(), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(response->Get()->Request->ResultSet.front().Status,
+        NSchemeCache::TSchemeCacheNavigate::EStatus::Ok);
+}
+
+struct TCapturedLog::TState {
+    explicit TState(bool appendNewline)
+        : AppendNewline(appendNewline)
+    {
+    }
+
+    TMutex Mutex;
+    TString Buffer;
+    const bool AppendNewline;
+};
+
+class TCapturedLog::TSynchronizedStreamLogBackend final : public TLogBackend {
+public:
+    explicit TSynchronizedStreamLogBackend(std::shared_ptr<TState> state)
+        : State_(std::move(state))
+    {
+    }
+
+    void WriteData(const TLogRecord& rec) override {
+        TGuard<TMutex> guard(State_->Mutex);
+        State_->Buffer.append(rec.Data, rec.Len);
+        if (State_->AppendNewline) {
+            State_->Buffer.push_back('\n');
+        }
+    }
+
+    void ReopenLog() override {
+    }
+
+private:
+    const std::shared_ptr<TState> State_;
+};
+
+TCapturedLog::TCapturedLog(bool appendNewline)
+    : State_(std::make_shared<TState>(appendNewline))
+{
+}
+
+TString TCapturedLog::Snapshot() const {
+    TGuard<TMutex> guard(State_->Mutex);
+    return State_->Buffer;
+}
+
+THolder<TLogBackend> TCapturedLog::CreateBackend() const {
+    return MakeHolder<TSynchronizedStreamLogBackend>(State_);
+}
 
 using namespace NYdb::NTable;
 
@@ -108,6 +214,13 @@ TKikimrRunner::TKikimrRunner(const TKikimrSettings& settings) {
     ServerSettings->SetDomainName(settings.DomainRoot);
     ServerSettings->SetKqpSettings(effectiveKqpSettings);
     ServerSettings->SetVerbose(settings.Verbose);
+    for (const auto& storagePoolType : settings.StoragePoolTypes) {
+        ServerSettings->AddStoragePoolType(storagePoolType);
+    }
+    for (const auto& [kind, name] : settings.StoragePools) {
+        ServerSettings->AddStoragePool(kind, name);
+    }
+    ServerSettings->SetDynamicNodeCount(settings.DynamicNodeCount);
 
     NKikimrConfig::TAppConfig appConfig = settings.AppConfig;
     appConfig.MutableColumnShardConfig()->SetDisabledOnSchemeShard(false);
@@ -135,12 +248,13 @@ TKikimrRunner::TKikimrRunner(const TKikimrSettings& settings) {
     ServerSettings->SetEnableNotNullColumns(true);
     ServerSettings->SetEnableMoveIndex(true);
     ServerSettings->SetUseRealThreads(settings.UseRealThreads);
+    ServerSettings->SetUseRealInterconnect(settings.UseRealInterconnect);
     ServerSettings->SetEnableTablePgTypes(true);
-    ServerSettings->SetEnablePgSyntax(true);
     ServerSettings->S3ActorsFactory = settings.S3ActorsFactory;
     ServerSettings->Controls = settings.Controls;
     ServerSettings->SetEnableForceFollowers(settings.EnableForceFollowers);
     ServerSettings->SetEnableScriptExecutionBackgroundChecks(settings.EnableScriptExecutionBackgroundChecks);
+    ServerSettings->SetNeedStatsCollectors(settings.NeedsStatsCollectors);
 
     if (!settings.FeatureFlags.HasEnableOlapCompression()) {
         ServerSettings->SetEnableOlapCompression(true);
@@ -151,16 +265,16 @@ TKikimrRunner::TKikimrRunner(const TKikimrSettings& settings) {
         ServerSettings->SetEnableMockOnSingleNode(false);
     }
 
-    if (settings.LogStream) {
+    if (settings.LogCapture) {
+        auto makeBackend = [capture = *settings.LogCapture]() {
+            return capture.CreateBackend().Release();
+        };
         if (settings.NodeCount > 1) {
-            auto* logStream = settings.LogStream;
-            ServerSettings->SetLoggerInitializer([logStream](NActors::TTestActorRuntime& runtime) {
-                runtime.SetLogBackendFactory([logStream]() {
-                    return new TStreamLogBackend(logStream);
-                });
+            ServerSettings->SetLoggerInitializer([makeBackend](NActors::TTestActorRuntime& runtime) {
+                runtime.SetLogBackendFactory(makeBackend);
             });
         } else {
-            ServerSettings->SetLogBackend(new TStreamLogBackend(settings.LogStream));
+            ServerSettings->SetLogBackend(makeBackend());
         }
     }
 
@@ -174,7 +288,11 @@ TKikimrRunner::TKikimrRunner(const TKikimrSettings& settings) {
         ServerSettings->SetDescribeSchemaSecretsServiceFactory(settings.DescribeSchemaSecretsServiceFactory);
     }
 
-    Server.Reset(MakeHolder<Tests::TServer>(*ServerSettings));
+    if (settings.QueryReplayBackendFactory) {
+        ServerSettings->SetQueryReplayBackendFactory(settings.QueryReplayBackendFactory);
+    }
+
+    Server.Reset(MakeIntrusive<Tests::TServer>(*ServerSettings));
 
     if (settings.GrpcServerOptions) {
         auto options = settings.GrpcServerOptions;
@@ -204,6 +322,33 @@ TKikimrRunner::TKikimrRunner(const TKikimrSettings& settings) {
     CountersRoot = settings.CountersRoot;
 
     Initialize(settings);
+}
+
+TString TKikimrRunner::CreateDatabase(const TString& name, const TString& storagePoolType, const TVector<std::pair<TString, TString>>& attributes, ui32 nodesCount, TDuration timeout, bool acceptIfExists) {
+    TString databasePath = TStringBuilder() << CanonizePath(ServerSettings->DomainName) << "/" << name;
+
+    Ydb::Cms::CreateDatabaseRequest request;
+    request.set_path(databasePath);
+
+    for (auto& [attrName, attrValue] : attributes) {
+        request.mutable_attributes()->emplace(attrName, attrValue);
+    }
+
+    auto& storage = *request.mutable_resources()->add_storage_units();
+    storage.set_unit_kind(storagePoolType);
+    storage.set_count(1);
+
+    if (!Tenants) {
+        Tenants = MakeHolder<Tests::TTenants>(Server);
+    }
+    Tenants->CreateTenant(std::move(request), nodesCount, timeout, acceptIfExists);
+
+    // Setup discovery
+    for (auto nodeIdx : Tenants->List(databasePath)) {
+        GetTestServer().EnableGRpc(PortManager.GetPort(), nodeIdx, databasePath);
+    }
+
+    return databasePath;
 }
 
 TKikimrRunner::TKikimrRunner(const TVector<NKikimrKqp::TKqpSetting>& kqpSettings, const TString& authToken,
@@ -615,7 +760,10 @@ void TKikimrRunner::Initialize(const TKikimrSettings& settings) {
         // but does require explicit EAccessRights::GenericFull rights.
         // The order is important here, because grants from anonymous user are possible
         // only while AdministrationAllowedSIDs is empty (which means that anyone is an admin).
-        this->Client->TestGrant("/", settings.DomainRoot, settings.AuthToken, NACLib::EAccessRights::GenericFull);
+        RunCall([&] {
+            this->Client->TestGrant("/", settings.DomainRoot, settings.AuthToken, NACLib::EAccessRights::GenericFull);
+            return true;
+        });
         Server->GetRuntime()->GetAppData().AdministrationAllowedSIDs.push_back(settings.AuthToken);
     }
 }
@@ -683,6 +831,23 @@ void CompareYson(const TString& expected, const TString& actual, const TString& 
     UNIT_ASSERT_VALUES_EQUAL_C(ReformatYson(expected), ReformatYson(actual), message);
 }
 
+TString BindTables(const TVector<TString>& physicalPaths) {
+    if (physicalPaths.empty()) {
+        return {};
+    }
+    TStringBuilder line;
+    line << "PRAGMA ydb.TableBindings = '{\"version\":1,\"tables\":{";
+    for (size_t i = 0; i < physicalPaths.size(); ++i) {
+        line << (i ? "," : "") << "\"__ydb_bind/" << i << "\":\"" << physicalPaths[i] << "\"";
+    }
+    line << "}}'; ";
+    return line;
+}
+
+TString BoundTable(size_t n) {
+    return TStringBuilder() << "`__ydb_bind/" << n << "`";
+}
+
 void CompareYsonUnordered(const TString& expected, const TString& actual, const TString& message) {
     UNIT_ASSERT_VALUES_EQUAL_C(
         ReformatYson(SortYsonList(expected)),
@@ -743,6 +908,50 @@ bool HasIssue(const NYdb::NIssue::TIssues& issues, ui32 code,
     return hasIssue;
 }
 
+namespace {
+
+template <typename TIssues>
+TIssues FilterRboFallbackIssues(const TIssues& issues) {
+    using TIssue = std::decay_t<decltype(*issues.begin())>;
+    const auto filter = [](auto&& self, const TIssue& issue) -> TIntrusivePtr<TIssue> {
+        const bool isInfo = static_cast<ui32>(issue.GetSeverity()) == NYql::TSeverityIds::S_INFO;
+        if (isInfo && issue.GetCode() == NYql::DEFAULT_ERROR
+            && TStringBuf(issue.GetMessage()).StartsWith("Compilation with the new RBO failed: ")) {
+            return {};
+        }
+
+        auto filtered = MakeIntrusive<TIssue>();
+        filtered->CopyWithoutSubIssues(issue);
+        for (const auto& child : issue.GetSubIssues()) {
+            if (auto remaining = self(self, *child)) {
+                filtered->AddSubIssue(std::move(remaining));
+            }
+        }
+        if (isInfo && !issue.GetSubIssues().empty() && filtered->GetSubIssues().empty()) {
+            return {};
+        }
+        return filtered;
+    };
+
+    TIssues filtered;
+    for (const auto& issue : issues) {
+        if (auto remaining = filter(filter, issue)) {
+            filtered.AddIssue(*remaining);
+        }
+    }
+    return filtered;
+}
+
+} // namespace
+
+NYql::TIssues IssuesWithoutRboFallback(const NYql::TIssues& issues) {
+    return FilterRboFallbackIssues(issues);
+}
+
+NYdb::NIssue::TIssues IssuesWithoutRboFallback(const NYdb::NIssue::TIssues& issues) {
+    return FilterRboFallbackIssues(issues);
+}
+
 void PrintQueryStats(const TDataQueryResult& result) {
     if (!result.GetStats().has_value()) {
         return;
@@ -798,6 +1007,11 @@ void AssertTableStats(const Ydb::TableStats::QueryStats& stats, TStringBuf table
 }
 
 void AssertTableStats(const TDataQueryResult& result, TStringBuf table, const TExpectedTableStats& expectedStats) {
+    auto stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
+    return AssertTableStats(stats, table, expectedStats);
+}
+
+void AssertTableStats(const NYdb::NQuery::TExecuteQueryResult& result, TStringBuf table, const TExpectedTableStats& expectedStats) {
     auto stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
     return AssertTableStats(stats, table, expectedStats);
 }
@@ -1814,7 +2028,7 @@ NJson::TJsonValue GetDetailedJoinOrderImpl(const NJson::TJsonValue& opt, const T
     auto op = opt.GetMapSafe().at("Operators").GetArraySafe()[0];
     res["op_name"] = op.GetMapSafe().at("Name").GetStringSafe();
     if (params.IncludeOptimizerEstimation && op.GetMapSafe().contains("E-Rows")) {
-        res["e-size"] = op.GetMapSafe().at("E-Rows").GetStringSafe();
+        res["e-size"] = op.GetMapSafe().at("E-Rows").GetStringRobust();
     }
 
 

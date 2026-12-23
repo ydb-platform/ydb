@@ -40,9 +40,13 @@
   session.alter_table('mytable', set_ttl_settings=ydb.TtlSettings().with_date_type_column('created_at', 3600))
   ```
 
+- C#
+
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
+
 - JavaScript
 
-  {% include [work-in-progress](../../_includes/work-in-progress.md) %}
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
 - Java
 
@@ -91,9 +95,13 @@
   session.alter_table('mytable', set_ttl_settings=ydb.TtlSettings().with_value_since_unix_epoch('modified_at', UNIT_SECONDS, 3600))
   ```
 
+- C#
+
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
+
 - JavaScript
 
-  {% include [work-in-progress](../../_includes/work-in-progress.md) %}
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
 - Java
 
@@ -141,19 +149,23 @@
 
 - JavaScript
 
-  {% include [work-in-progress](../../_includes/work-in-progress.md) %}
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
 - Go
 
-  Функциональность на данный момент не поддерживается.
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
 - Python
 
-  Функциональность на данный момент не поддерживается.
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
+
+- C#
+
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
 - Java
 
-  Функциональность на данный момент не поддерживается.
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
 {% endlist %}
 
@@ -206,21 +218,56 @@
   )
   ```
 
+- C#
+
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
+
 - JavaScript
 
-  {% include [work-in-progress](../../_includes/work-in-progress.md) %}
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
 - Java
 
-  ```java
-  TableDescription description = TableDescription.newBuilder()
-          .addNullableColumn("id", PrimitiveType.Uint64)
-          .addNullableColumn("expire_at", PrimitiveType.Timestamp)
-          .setPrimaryKey("id")
-          .setTtlSettings(TableTtl.dateTimeColumn("expire_at", 0))
-          .build();
+  TTL для таблицы задаётся в `TableDescription` при создании. Проверить настройки можно через `describeTable`.
 
-  session.createTable("mytable", description).join().expectSuccess();
+  ```java
+  import tech.ydb.core.grpc.GrpcTransport;
+  import tech.ydb.table.TableClient;
+  import tech.ydb.table.description.TableDescription;
+  import tech.ydb.table.description.TableTtl;
+  import tech.ydb.table.session.SessionRetryContext;
+  import tech.ydb.table.values.PrimitiveType;
+
+  public class TtlCreateTableExample {
+
+      private static final String TABLE_NAME = "mytable";
+
+      public static void main(String[] args) {
+          String connectionString = System.getenv().getOrDefault(
+                  "YDB_CONNECTION_STRING", "grpc://localhost:2136/local");
+
+          try (GrpcTransport transport = GrpcTransport.forConnectionString(connectionString).build();
+               TableClient tableClient = TableClient.newClient(transport).build()) {
+
+              SessionRetryContext retryCtx = SessionRetryContext.create(tableClient).build();
+              String tablePath = transport.getDatabase() + "/" + TABLE_NAME;
+
+              TableDescription description = TableDescription.newBuilder()
+                      .addNullableColumn("id", PrimitiveType.Uint64)
+                      .addNullableColumn("expire_at", PrimitiveType.Timestamp)
+                      .setPrimaryKey("id")
+                      .setTtlSettings(TableTtl.dateTimeColumn("expire_at", 0))
+                      .build();
+
+              retryCtx.supplyStatus(session -> session.createTable(tablePath, description))
+                      .join().expectSuccess("create table failed");
+
+              TableTtl ttl = retryCtx.supplyResult(session -> session.describeTable(tablePath))
+                      .join().getValue().getTableDescription().getTableTtl();
+              System.out.println("TTL column: " + ttl.getColumnName());
+          }
+      }
+  }
   ```
 
 {% endlist %}
@@ -259,9 +306,13 @@
   session.alter_table('mytable', drop_ttl_settings=True)
   ```
 
+- C#
+
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
+
 - JavaScript
 
-  {% include [work-in-progress](../../_includes/work-in-progress.md) %}
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
 - Java
 
@@ -308,16 +359,42 @@
   ttl = desc.ttl_settings
   ```
 
+- C#
+
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
+
 - JavaScript
 
-  {% include [work-in-progress](../../_includes/work-in-progress.md) %}
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
 - Java
 
   ```java
-  TableTtl ttl = session.describeTable("mytable").join().getValue().getTableDescription().getTableTtl();
-  ```
+  import tech.ydb.core.grpc.GrpcTransport;
+  import tech.ydb.table.TableClient;
+  import tech.ydb.table.description.TableTtl;
+  import tech.ydb.table.session.SessionRetryContext;
 
-{% endlist %}
+  public class TtlDescribeExample {
+
+      public static void main(String[] args) {
+          String connectionString = System.getenv().getOrDefault(
+                  "YDB_CONNECTION_STRING", "grpc://localhost:2136/local");
+
+          try (GrpcTransport transport = GrpcTransport.forConnectionString(connectionString).build();
+               TableClient tableClient = TableClient.newClient(transport).build()) {
+
+              SessionRetryContext retryCtx = SessionRetryContext.create(tableClient).build();
+              String tablePath = transport.getDatabase() + "/mytable";
+
+              TableTtl ttl = retryCtx.supplyResult(session -> session.describeTable(tablePath))
+                      .join().getValue().getTableDescription().getTableTtl();
+
+              System.out.println("TTL enabled: " + ttl.isEnabled());
+              System.out.println("TTL column: " + ttl.getColumnName());
+          }
+      }
+  }
+  ```
 
 {% endlist %}

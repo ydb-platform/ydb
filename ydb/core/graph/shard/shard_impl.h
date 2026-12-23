@@ -8,13 +8,15 @@
 #include <ydb/core/tx/tx.h>
 #include <ydb/core/graph/shard/protos/counters_shard.pb.h>
 #include <ydb/core/graph/api/events.h>
-#include <ydb/core/cms/console/console.h>
+#include <ydb/core/cms/console/events/console.h>
 #include "backends.h"
 
 namespace NKikimr {
 namespace NGraph {
 
-class TGraphShard : public TActor<TGraphShard>, public NTabletFlatExecutor::TTabletExecutedFlat {
+class TTxMonitoring;
+
+class TGraphShard : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TGraphShard>>, public NTabletFlatExecutor::TTabletExecutedFlat {
 public:
     TGraphShard(TTabletStorageInfo* info, const TActorId& tablet);
     TString GetLogPrefix() const;
@@ -62,6 +64,11 @@ public:
     EBackendType BackendType = EBackendType::Memory;
     TMemoryBackend MemoryBackend;
     TLocalBackend LocalBackend;
+
+    friend class TTxMonitoring;
+
+private:
+    TString ChangeBackendSecureHref(TStringBuf pathInfo, TStringBuf baseQuery, ui64 backend, bool securePathMode) const;
 };
 
 } // NGraph

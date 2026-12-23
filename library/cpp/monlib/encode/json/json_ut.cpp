@@ -245,6 +245,73 @@ Y_UNIT_TEST_SUITE(TJsonTest) {
         check(false, true, true, "/expected_buffered_memOnly.json");
     }
 
+    Y_UNIT_TEST(StartTimeSeconds) {
+        for (auto buffered : {false, true}) {
+            for (auto enabled : {false, true}) {
+                TStringStream out;
+                auto encoder = enabled
+                    ? (buffered ? BufferedEncoderJsonWithStartTime(&out) : EncoderJsonWithStartTime(&out))
+                    : (buffered ? BufferedEncoderJson(&out) : EncoderJson(&out));
+                encoder->OnStreamBegin();
+                encoder->OnCommonStartTimeSeconds(1234);
+                encoder->OnCommonStartTimeSeconds(9999);
+                for (ui32 startTime : {1200, 0, 1234}) {
+                    encoder->OnMetricBegin(EMetricType::RATE);
+                    encoder->OnLabelsBegin();
+                    encoder->OnLabel("sensor", ToString(startTime));
+                    encoder->OnLabelsEnd();
+                    encoder->OnUint64(TInstant::Seconds(1300), 1);
+                    encoder->OnUint64(TInstant::Seconds(1301), 2);
+                    encoder->OnStartTimeSeconds(startTime);
+                    encoder->OnMetricEnd();
+                }
+                encoder->OnStreamEnd();
+                encoder.Reset();
+
+                const auto json = NJson::ReadJsonTree(&out, true);
+                UNIT_ASSERT_VALUES_EQUAL(json.Has("commonStartTimeSeconds"), enabled);
+                const auto& sensors = json["sensors"].GetArraySafe();
+                UNIT_ASSERT_VALUES_EQUAL(sensors.size(), 3);
+                UNIT_ASSERT_VALUES_EQUAL(sensors[0].Has("st"), enabled);
+                if (enabled) {
+                    UNIT_ASSERT_VALUES_EQUAL(json["commonStartTimeSeconds"].GetUIntegerSafe(), 1234);
+                    UNIT_ASSERT_VALUES_EQUAL(sensors[0]["st"].GetUIntegerSafe(), 1200);
+                }
+                UNIT_ASSERT(!sensors[1].Has("st"));
+                UNIT_ASSERT(!sensors[2].Has("st"));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(DefaultCommonStartTimeSeconds) {
+        for (auto factory : {EncoderJsonWithStartTime, BufferedEncoderJsonWithStartTime}) {
+            for (bool withMetric : {false, true}) {
+                for (bool explicitZero : {false, true}) {
+                    TStringStream out;
+                    {
+                        auto encoder = factory(&out, 0, 1234);
+                        encoder->OnStreamBegin();
+                        if (explicitZero) {
+                            encoder->OnCommonStartTimeSeconds(0);
+                        }
+                        if (withMetric) {
+                            encoder->OnMetricBegin(EMetricType::GAUGE);
+                            encoder->OnDouble(now, 1.0);
+                            encoder->OnMetricEnd();
+                        }
+                        encoder->OnStreamEnd();
+                    }
+                    const auto json = NJson::ReadJsonTree(&out, true);
+                    if (explicitZero || withMetric) {
+                        UNIT_ASSERT_VALUES_EQUAL(json["commonStartTimeSeconds"].GetUIntegerSafe(), explicitZero ? 0 : 1234);
+                    } else {
+                        UNIT_ASSERT(!json.Has("commonStartTimeSeconds"));
+                    }
+                }
+            }
+        }
+    }
+
     TLogHistogramSnapshotPtr TestLogHistogram(ui32 v = 1) {
         TVector<double> buckets{0.5 * v, 0.25 * v, 0.25 * v, 0.5 * v};
         return MakeIntrusive<TLogHistogramSnapshot>(1.5, 1u, 0, std::move(buckets));
@@ -295,7 +362,7 @@ Y_UNIT_TEST_SUITE(TJsonTest) {
             auto encoder = buffered ? BufferedEncoderCloudJson(&out, 2) : EncoderCloudJson(&out, 2);
             const TString expectedMessage = TStringBuilder()
                 << "metric type '" << metricType << "' is not supported by cloud json format";
-            UNIT_ASSERT_EXCEPTION_CONTAINS_C(emit(encoder.Get(), metricType), yexception, expectedMessage,
+            UNIT_ASSERT_EXCEPTION_CONTAINS_C(emit(encoder.Get(), metricType), TJsonEncodeError, expectedMessage,
                                              TString("buffered: ") + ToString(buffered));
         };
 
@@ -305,6 +372,60 @@ Y_UNIT_TEST_SUITE(TJsonTest) {
         doTest(true, EMetricType::HIST);
         doTest(true, EMetricType::LOGHIST);
         doTest(true, EMetricType::DSUMMARY);
+    }
+
+    Y_UNIT_TEST(InvalidUtfLabelsRaiseJsonEncodeError) {
+        const TString invalidUtf("\xff", 1);
+
+        auto doTest = [&](bool buffered, TStringBuf name, TStringBuf value) {
+            TString json;
+            TStringOutput out(json);
+            auto encoder = buffered ? BufferedEncoderCloudJson(&out) : EncoderCloudJson(&out);
+
+            encoder->OnStreamBegin();
+            encoder->OnMetricBegin(EMetricType::GAUGE);
+            encoder->OnLabelsBegin();
+            if (buffered) {
+                encoder->OnLabel(name, value);
+                encoder->OnLabelsEnd();
+                encoder->OnDouble(now, 1.0);
+                encoder->OnMetricEnd();
+                encoder->OnStreamEnd();
+                UNIT_ASSERT_EXCEPTION(encoder->Close(), TJsonEncodeError);
+            } else {
+                UNIT_ASSERT_EXCEPTION(encoder->OnLabel(name, value), TJsonEncodeError);
+            }
+        };
+
+        doTest(false, invalidUtf, "value");
+        doTest(false, "name", invalidUtf);
+        doTest(true, invalidUtf, "value");
+        doTest(true, "name", invalidUtf);
+    }
+
+    Y_UNIT_TEST(MissingMetricNameRaisesJsonEncodeError) {
+        auto doTest = [&](bool buffered) {
+            TString json;
+            TStringOutput out(json);
+            auto encoder = buffered ? BufferedEncoderCloudJson(&out) : EncoderCloudJson(&out);
+
+            encoder->OnStreamBegin();
+            encoder->OnMetricBegin(EMetricType::GAUGE);
+            encoder->OnLabelsBegin();
+            encoder->OnLabel("label", "value");
+            if (buffered) {
+                encoder->OnLabelsEnd();
+                encoder->OnDouble(now, 1.0);
+                encoder->OnMetricEnd();
+                encoder->OnStreamEnd();
+                UNIT_ASSERT_EXCEPTION_CONTAINS(encoder->Close(), TJsonEncodeError, "label 'name' is not defined");
+            } else {
+                UNIT_ASSERT_EXCEPTION_CONTAINS(encoder->OnLabelsEnd(), TJsonEncodeError, "label 'name' is not defined");
+            }
+        };
+
+        doTest(false);
+        doTest(true);
     }
 
     Y_UNIT_TEST(MetricsWithDifferentLabelOrderGetMerged) {
@@ -607,28 +728,32 @@ Y_UNIT_TEST_SUITE(TJsonTest) {
         UNIT_ASSERT_NO_DIFF(json, expectedJson);
     }
 
-    void WriteEmptyLabels(IMetricEncoderPtr& e) {
-        e->OnStreamBegin();
-        e->OnMetricBegin(EMetricType::COUNTER);
+    Y_UNIT_TEST(EmptyLabelsRoundTrip) {
+        for (auto makeEncoder : {EncoderJson, BufferedEncoderJson}) {
+            TString json;
+            TStringOutput out(json);
+            auto e = makeEncoder(&out, 2);
+            e->OnStreamBegin();
+            e->OnLabelsBegin();
+            e->OnLabelsEnd();
+            e->OnMetricBegin(EMetricType::COUNTER);
+            e->OnLabelsBegin();
+            e->OnLabelsEnd();
+            e->OnUint64(now, 42);
+            e->OnMetricEnd();
+            e->OnStreamEnd();
+            e->Close();
 
-        e->OnLabelsBegin();
-        UNIT_ASSERT_EXCEPTION(e->OnLabelsEnd(), yexception);
-    }
+            NProto::TMultiSamplesList samples;
+            auto decoded = EncoderProtobuf(&samples);
+            DecodeJson(json, decoded.Get());
+            decoded->Close();
 
-    Y_UNIT_TEST(LabelsCannotBeEmpty) {
-        TString json;
-        TStringOutput out(json);
-
-        auto e = EncoderJson(&out, 2);
-        WriteEmptyLabels(e);
-    }
-
-    Y_UNIT_TEST(LabelsCannotBeEmptyBuffered) {
-        TString json;
-        TStringOutput out(json);
-
-        auto e = BufferedEncoderJson(&out, 2);
-        WriteEmptyLabels(e);
+            UNIT_ASSERT_VALUES_EQUAL(samples.CommonLabelsSize(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(samples.SamplesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(samples.GetSamples(0).LabelsSize(), 0);
+            AssertPointEqual(samples.GetSamples(0).GetPoints(0), now, ui64(42));
+        }
     }
 
     Y_UNIT_TEST(EncodeEmptySeriesBuffered) {

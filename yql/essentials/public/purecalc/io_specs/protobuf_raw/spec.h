@@ -1,6 +1,6 @@
 #pragma once
 
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/interface/interface.h>
 #include <yql/essentials/public/purecalc/helpers/protobuf/schema_from_proto.h>
 
 #include <google/protobuf/message.h>
@@ -42,7 +42,6 @@ public:
         const TMaybe<TString>& timestampColumn = Nothing(),
         TProtoSchemaOptions options = {});
 
-public:
     const TVector<NYT::TNode>& GetSchemas() const override;
 
     /**
@@ -97,7 +96,6 @@ public:
         TProtoSchemaOptions options = {},
         google::protobuf::Arena* arena = nullptr);
 
-public:
     const NYT::TNode& GetSchema() const override;
 
     /**
@@ -158,7 +156,6 @@ public:
         TProtoSchemaOptions options = {},
         TMaybe<TVector<google::protobuf::Arena*>> arenas = {});
 
-public:
     const NYT::TNode& GetSchema() const override;
 
     /**

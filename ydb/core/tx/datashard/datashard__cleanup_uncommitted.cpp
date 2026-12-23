@@ -1,5 +1,7 @@
 #include "datashard_impl.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
+
 namespace NKikimr::NDataShard {
 
 using namespace NTabletFlatExecutor;
@@ -9,6 +11,8 @@ public:
     TTxCleanupUncommitted(TDataShard* self)
         : TTransactionBase(self)
     {}
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Self->State != TShardState::Ready) {
@@ -44,7 +48,8 @@ public:
                     continue;
                 }
 
-                // Changes are neither committed nor removed and are not tracked
+                // TrackingOnly objects also count as known locks above. An
+                // unknown open id has lost its metadata and must be aborted.
                 if (removed >= 1000) {
                     // Avoid removing more than 1k transactions per transaction
                     Reschedule = true;
@@ -53,6 +58,7 @@ public:
 
                 // Remove otherwise untracked changes
                 txc.DB.RemoveTx(localTid, txId);
+                Self->AbortHnswIndexChanges(localTid, txId, txc.DB);
                 ++removed;
             }
 
@@ -62,8 +68,9 @@ public:
         }
 
         if (removed > 0) {
-            LOG_WARN_S(ctx, NKikimrServices::TX_DATASHARD,
-                "DataShard " << Self->TabletID() << " removed " << removed << " untracked uncommitted changes");
+            YDB_LOG_WARN_CTX(ctx, "DataShard removed untracked uncommitted changes",
+                {"tabletId", Self->TabletID()},
+                {"removedCount", removed});
         }
 
         return true;
@@ -86,3 +93,7 @@ void TDataShard::CleanupUncommitted(const TActorContext& ctx) {
 }
 
 } // namespace NKikimr::NDataShard
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT
+

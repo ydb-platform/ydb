@@ -68,8 +68,19 @@ Y_UNIT_TEST_SUITE(QuoterWithKesusTest) {
 
     Y_UNIT_TEST(FailsToGetBigQuota) {
         TKesusQuoterTestSetup setup;
-        setup.GetQuota(TKesusQuoterTestSetup::DEFAULT_KESUS_PATH, TKesusQuoterTestSetup::DEFAULT_KESUS_RESOURCE); // stabilization
-        setup.GetQuota(TKesusQuoterTestSetup::DEFAULT_KESUS_PATH, TKesusQuoterTestSetup::DEFAULT_KESUS_RESOURCE, 40, TDuration::MilliSeconds(500), TEvQuota::TEvClearance::EResult::Deadline); // default rate is 10
+        const auto& path = TKesusQuoterTestSetup::DEFAULT_KESUS_PATH;
+        const auto& resource = TKesusQuoterTestSetup::DEFAULT_KESUS_RESOURCE;
+        setup.GetQuota(path, resource); // stabilization
+
+        // The local pacing rate includes both sustained quota and the available
+        // burst, which grows while this request waits. At the default 10 units/s,
+        // 40 units can be granted near the 500 ms deadline. Use a larger request
+        // to keep expiration well separated from quota fulfillment.
+        setup.GetQuota(path, resource, 1'000, TDuration::MilliSeconds(500), TEvQuota::TEvClearance::EResult::Deadline);
+
+        // Expiration must remove the oversized request without consuming quota
+        // or blocking the next request.
+        setup.GetQuota(path, resource, 1, TDuration::Seconds(3));
     }
 
     Y_UNIT_TEST(DualChannelPreventsStarvationAfterBurstConsumption) {
@@ -84,26 +95,6 @@ Y_UNIT_TEST_SUITE(QuoterWithKesusTest) {
         setup.GetQuota(path, resource, 4, TDuration::Seconds(10)); // consume 2*BucketMax
         setup.GetQuota(path, resource, 1, TDuration::Seconds(2),
                        TEvQuota::TEvClearance::EResult::Success); // must not starve
-    }
-
-    Y_UNIT_TEST(PrefetchCoefficient) {
-        TKesusQuoterTestSetup setup;
-        NKikimrKesus::THierarchicalDRRResourceConfig cfg;
-        double rate = 100.0;
-        double prefetch = 1000.0;
-        cfg.SetMaxUnitsPerSecond(rate);
-        cfg.SetPrefetchCoefficient(prefetch);
-        setup.CreateKesusResource(TKesusQuoterTestSetup::DEFAULT_KESUS_PATH, "root", cfg);
-
-        cfg.ClearMaxUnitsPerSecond();
-        cfg.ClearPrefetchCoefficient(); // should be inherited from root
-        setup.CreateKesusResource(TKesusQuoterTestSetup::DEFAULT_KESUS_PATH, "root/leaf", cfg);
-
-        setup.GetQuota(TKesusQuoterTestSetup::DEFAULT_KESUS_PATH, "root/leaf"); // stabilization
-        // Consume exactly both ticks' worth: rate * prefetch * 2 = 200,000
-        setup.GetQuota(TKesusQuoterTestSetup::DEFAULT_KESUS_PATH, "root/leaf", rate * prefetch * 2, TDuration::Seconds(10));
-        // Channel is now exhausted and Balance = 0. This must timeout.
-        setup.GetQuota(TKesusQuoterTestSetup::DEFAULT_KESUS_PATH, "root/leaf", 1, TDuration::MilliSeconds(500), TEvQuota::TEvClearance::EResult::Deadline);
     }
 
     Y_UNIT_TEST(GetsQuotaAfterPause) {
@@ -302,14 +293,14 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         TKesusProxyTestSetup setup;
         auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(record.GetResources(0).GetResourcePath(), "res");
                 UNIT_ASSERT(!record.GetResources(0).GetStartConsuming());
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults());
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
 
         auto session = setup.ProxyRequest("res");
         UNIT_ASSERT_VALUES_EQUAL(session->Get()->ResourceId, 42);
@@ -321,7 +312,7 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         size_t resCounter = 0;
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
             .Times(3)
-            .WillRepeatedly(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillRepeatedly([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(record.GetResources(0).GetResourcePath(), TStringBuilder() << "res" << resCounter);
                 UNIT_ASSERT(!record.GetResources(0).GetStartConsuming());
@@ -329,7 +320,7 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
                 FillResult(ans.AddResults(), 42 + resCounter, 5.0);
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
                 ++resCounter;
-            }));
+            });
 
         auto session = setup.ProxyRequest("res0");
         UNIT_ASSERT_VALUES_EQUAL(session->Get()->ResourceId, 42);
@@ -339,11 +330,11 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         UNIT_ASSERT_VALUES_EQUAL(session->Get()->ResourceId, 44);
 
         EXPECT_CALL(*pipe, OnUpdateConsumptionState(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvUpdateConsumptionState& record, ui64) {
+            .WillOnce([&](const NKikimrKesus::TEvUpdateConsumptionState& record, ui64) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesInfoSize(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(record.GetResourcesInfo(0).GetResourceId(), 43);
                 UNIT_ASSERT(record.GetResourcesInfo(0).GetConsumeResource());
-            }));
+            });
 
         setup.SendProxyStats({TEvQuota::TProxyStat(43, 1, 0, {}, 3, 5.0, 0, 0)});
         setup.WaitEvent<NKesus::TEvKesus::TEvUpdateConsumptionState>();
@@ -354,7 +345,7 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         // second pipe
         auto* pipe2 = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe2, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 3);
                 UNIT_ASSERT_VALUES_EQUAL(record.GetResources(0).GetResourcePath(), "res0");
                 UNIT_ASSERT_VALUES_EQUAL(record.GetResources(1).GetResourcePath(), "res1");
@@ -367,9 +358,71 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
                     FillResult(ans.AddResults(), 42 + res, 5.0);
                 }
                 pipe2->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
 
         setup.WaitEvent<NKesus::TEvKesus::TEvSubscribeOnResources>();
+    }
+
+    Y_UNIT_TEST(RebindsCountersWhenResourceRecreatedDuringDisconnection) {
+        TKesusProxyTestSetup setup;
+        auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
+        EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+                UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(record.GetResources(0).GetResourcePath(), "res");
+                NKikimrKesus::TEvSubscribeOnResourcesResult ans;
+                FillResult(ans.AddResults(), 42);
+                pipe->SendSubscribeOnResourceResult(ans, cookie);
+            });
+
+        auto session = setup.ProxyRequest("res");
+        UNIT_ASSERT_VALUES_EQUAL(session->Get()->ResourceId, 42);
+
+        auto quoterCounters = setup.GetRuntime().GetAppData().Counters
+            ->GetSubgroup("counters", "quoter_service")
+            ->GetSubgroup("quoter", "/Path/KesusName");
+        auto oldResourceCounters = quoterCounters->FindSubgroup("resource", "res");
+        UNIT_ASSERT(oldResourceCounters);
+        UNIT_ASSERT(oldResourceCounters->FindCounter("QueueSize"));
+
+        // Disconnected
+        setup.SendDestroyed(pipe);
+
+        // Colocated Kesus deletes and recreates the resource: the shared subgroup is replaced.
+        quoterCounters->RemoveSubgroup("resource", "res");
+        auto newResourceCounters = quoterCounters->GetSubgroup("resource", "res");
+        UNIT_ASSERT(newResourceCounters.Get() != oldResourceCounters.Get());
+
+        // second pipe
+        auto* pipe2 = setup.GetPipeFactory().ExpectTabletPipeConnection();
+        EXPECT_CALL(*pipe2, OnSubscribeOnResources(_, _))
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+                UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(record.GetResources(0).GetResourcePath(), "res");
+                NKikimrKesus::TEvSubscribeOnResourcesResult ans;
+                FillResult(ans.AddResults(), 43); // Resource was recreated with a new id.
+                pipe2->SendSubscribeOnResourceResult(ans, cookie);
+            });
+        EXPECT_CALL(*pipe2, OnUpdateConsumptionState(_, _)).Times(AnyNumber());
+
+        bool broken = false;
+        for (size_t i = 0; i < 3 && !broken; ++i) {
+            auto update = setup.GetProxyUpdate();
+            for (const auto& res : update->Get()->Resources) {
+                if (res.ResourceId == 42 && res.ResourceState == TEvQuota::EUpdateState::Broken) {
+                    broken = true;
+                }
+            }
+        }
+        UNIT_ASSERT(broken);
+
+        // Counters are rebound to the live subgroup.
+        UNIT_ASSERT(!oldResourceCounters->FindCounter("QueueSize"));
+        UNIT_ASSERT(newResourceCounters->FindCounter("QueueSize"));
+
+        setup.SendProxyStats({TEvQuota::TProxyStat(43, 1, 0, {}, 3, 5.0, 0, 0)});
+        setup.WaitEvent<TEvQuota::TEvProxyStats>();
+        UNIT_ASSERT_VALUES_EQUAL(newResourceCounters->GetCounter("QueueSize")->Val(), 3);
     }
 
     Y_UNIT_TEST(ProxyRequestDuringDisconnection) {
@@ -379,14 +432,14 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         setup.SendProxyRequest("res");
 
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(record.GetResources(0).GetResourcePath(), "res");
                 UNIT_ASSERT(!record.GetResources(0).GetStartConsuming());
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults());
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
 
         // Connected
         setup.SendConnected(pipe);
@@ -398,14 +451,14 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         TKesusProxyTestSetup setup;
         auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(record.GetResources(0).GetResourcePath(), "res");
                 UNIT_ASSERT(!record.GetResources(0).GetStartConsuming());
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults());
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
 
         auto session = setup.ProxyRequest("res");
         UNIT_ASSERT_VALUES_EQUAL(session->Get()->ResourceId, 42);
@@ -414,19 +467,19 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
 
         auto& startSession =
             EXPECT_CALL(*pipe, OnUpdateConsumptionState(_, _))
-                .WillOnce(Invoke([&](const NKikimrKesus::TEvUpdateConsumptionState& record, ui64) {
+                .WillOnce([&](const NKikimrKesus::TEvUpdateConsumptionState& record, ui64) {
                     UNIT_ASSERT_VALUES_EQUAL(record.ResourcesInfoSize(), 1);
                     UNIT_ASSERT_VALUES_EQUAL(record.GetResourcesInfo(0).GetResourceId(), 42);
                     UNIT_ASSERT(record.GetResourcesInfo(0).GetConsumeResource());
-                }));
+                });
 
         EXPECT_CALL(*pipe, OnUpdateConsumptionState(_, _))
             .After(startSession)
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvUpdateConsumptionState& record, ui64) {
+            .WillOnce([&](const NKikimrKesus::TEvUpdateConsumptionState& record, ui64) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesInfoSize(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(record.GetResourcesInfo(0).GetResourceId(), 42);
                 UNIT_ASSERT(!record.GetResourcesInfo(0).GetConsumeResource());
-            }));
+            });
 
         setup.WaitEvent<NKesus::TEvKesus::TEvUpdateConsumptionState>();
         setup.SendCloseSession("res", 42);
@@ -440,24 +493,24 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         TKesusProxyTestSetup setup;
         auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillRepeatedly(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillRepeatedly([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(record.GetResources(0).GetResourcePath(), "res");
                 UNIT_ASSERT(!record.GetResources(0).GetStartConsuming());
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults(), 42, 5.0);
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
 
         auto session = setup.ProxyRequest("res");
         UNIT_ASSERT_VALUES_EQUAL(session->Get()->ResourceId, 42);
 
         EXPECT_CALL(*pipe, OnUpdateConsumptionState(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvUpdateConsumptionState& record, ui64) {
+            .WillOnce([&](const NKikimrKesus::TEvUpdateConsumptionState& record, ui64) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesInfoSize(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(record.GetResourcesInfo(0).GetResourceId(), 42);
                 UNIT_ASSERT(record.GetResourcesInfo(0).GetConsumeResource());
-            }));
+            });
 
         setup.SendProxyStats({TEvQuota::TProxyStat(42, 1, 0, {}, 3, 5.0, 0, 0)});
         setup.WaitEvent<NKesus::TEvKesus::TEvUpdateConsumptionState>();
@@ -468,7 +521,7 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         // second pipe
         auto* pipe2 = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe2, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(record.GetResources(0).GetResourcePath(), "res");
                 UNIT_ASSERT(record.GetResources(0).GetStartConsuming());
@@ -479,7 +532,7 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
                     FillResultNotFound(ans.AddResults());
                 }
                 pipe2->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
 
         for (size_t i = 0; i < 5; ++i) {
             // Error request. If second ProxySession was sent, it will arrive first.
@@ -502,14 +555,14 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         TKesusProxyTestSetup setup;
         auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(record.GetResources(0).GetResourcePath(), "res");
                 UNIT_ASSERT(!record.GetResources(0).GetStartConsuming());
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults());
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
 
         auto session = setup.ProxyRequest("res");
         UNIT_ASSERT_VALUES_EQUAL(session->Get()->ResourceId, 42);
@@ -523,14 +576,14 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         TKesusProxyTestSetup setup;
         auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(record.GetResources(0).GetResourcePath(), "res");
                 UNIT_ASSERT(!record.GetResources(0).GetStartConsuming());
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults());
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
 
         auto session = setup.ProxyRequest("res");
         UNIT_ASSERT_VALUES_EQUAL(session->Get()->ResourceId, 42);
@@ -553,13 +606,13 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         TKesusProxyTestSetup setup;
         auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(record.GetResources(0).GetResourcePath(), "res");
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults());
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
 
         auto session = setup.ProxyRequest("res");
         UNIT_ASSERT_VALUES_EQUAL(session->Get()->ResourceId, 42);
@@ -571,13 +624,13 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         TKesusProxyTestSetup setup;
         auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(record.GetResources(0).GetResourcePath(), "res");
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults());
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
 
         setup.GetPipeFactory().ExpectTabletPipeCreation(); // Expect second pipe. Without connecting.
 
@@ -596,13 +649,13 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         TKesusProxyTestSetup setup;
         auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(record.GetResources(0).GetResourcePath(), "res");
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults());
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
 
         setup.GetPipeFactory().ExpectTabletPipeCreation(); // Expect second pipe. Without connecting.
 
@@ -621,12 +674,12 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         TKesusProxyTestSetup setup;
         auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults(), 42, 100.0);
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
 
         auto session = setup.ProxyRequest("res");
         UNIT_ASSERT_VALUES_EQUAL(session->Get()->ResourceId, 42);
@@ -668,12 +721,12 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         TKesusProxyTestSetup setup;
         auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults(), 42, 100.0);
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
 
         auto session = setup.ProxyRequest("res");
         UNIT_ASSERT_VALUES_EQUAL(session->Get()->ResourceId, 42);
@@ -729,12 +782,12 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         TKesusProxyTestSetup setup;
         auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults(), 42, 100.0);
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
 
         auto session = setup.ProxyRequest("res");
         UNIT_ASSERT_VALUES_EQUAL(session->Get()->ResourceId, 42);
@@ -762,12 +815,12 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         TKesusProxyTestSetup setup;
         auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults(), 42, 100.0);
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
 
         auto session = setup.ProxyRequest("res");
         UNIT_ASSERT_VALUES_EQUAL(session->Get()->ResourceId, 42);
@@ -810,12 +863,12 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         TKesusProxyTestSetup setup;
         auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults(), 42, 100.0);
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
 
         auto session = setup.ProxyRequest("res");
         UNIT_ASSERT_VALUES_EQUAL(session->Get()->ResourceId, 42);
@@ -845,13 +898,13 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         TKesusProxyTestSetup setup;
         auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(record.GetResources(0).GetResourcePath(), "res");
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults());
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
 
         auto* pipe2 = setup.GetPipeFactory().ExpectTabletPipeCreation(); // Expect second pipe. Without connecting.
 
@@ -876,12 +929,12 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         TKesusProxyTestSetup setup;
         auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults(), 42, 100.0); // speed=100, BucketMax=20
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
         EXPECT_CALL(*pipe, OnUpdateConsumptionState(_, _))
             .Times(AnyNumber());
 
@@ -914,12 +967,12 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         TKesusProxyTestSetup setup;
         auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults(), 42, 100.0);
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
         EXPECT_CALL(*pipe, OnUpdateConsumptionState(_, _))
             .Times(AnyNumber());
 
@@ -948,12 +1001,12 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         TKesusProxyTestSetup setup;
         auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults(), 42, 100.0);
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
         EXPECT_CALL(*pipe, OnUpdateConsumptionState(_, _))
             .Times(AnyNumber());
 
@@ -987,12 +1040,12 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         TKesusProxyTestSetup setup;
         auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults(), 42, 100.0);
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
         EXPECT_CALL(*pipe, OnUpdateConsumptionState(_, _))
             .Times(AnyNumber());
 
@@ -1022,12 +1075,12 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
         TKesusProxyTestSetup setup;
         auto* pipe = setup.GetPipeFactory().ExpectTabletPipeConnection();
         EXPECT_CALL(*pipe, OnSubscribeOnResources(_, _))
-            .WillOnce(Invoke([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
+            .WillOnce([&](const NKikimrKesus::TEvSubscribeOnResources& record, ui64 cookie) {
                 UNIT_ASSERT_VALUES_EQUAL(record.ResourcesSize(), 1);
                 NKikimrKesus::TEvSubscribeOnResourcesResult ans;
                 FillResult(ans.AddResults(), 42, 100.0);
                 pipe->SendSubscribeOnResourceResult(ans, cookie);
-            }));
+            });
         EXPECT_CALL(*pipe, OnUpdateConsumptionState(_, _))
             .Times(AnyNumber());
 

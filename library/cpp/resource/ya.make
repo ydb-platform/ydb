@@ -1,7 +1,7 @@
 LIBRARY()
 
 PEERDIR(
-    library/cpp/containers/absl_flat_hash
+    library/cpp/containers/absl
     library/cpp/blockcodecs/core
     library/cpp/blockcodecs/codecs/zstd
 )
@@ -9,6 +9,12 @@ PEERDIR(
 SRCS(
     registry.cpp
     resource.cpp
+    static_blob_default.cpp
+)
+
+PEERDIR_FROM_POLICY(
+    ALLOW
+    contrib
 )
 
 END()

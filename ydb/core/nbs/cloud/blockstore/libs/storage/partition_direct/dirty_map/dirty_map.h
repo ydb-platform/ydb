@@ -1,368 +1,288 @@
 #pragma once
 
-#include "location.h"
+#include "ddisk_state.h"
+#include "hints.h"
+#include "inflight_info.h"
+#include "mon_model.h"
 #include "range_locker.h"
 
-#include <ydb/core/nbs/cloud/blockstore/libs/common/block_range_map.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/common/block_range/block_range_map.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/common/memory/arena_std_containers.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/count_size.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/host_mask.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/protos/public.h>
 
 #include <library/cpp/threading/future/core/future.h>
 
 #include <util/datetime/base.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/set.h>
+#include <util/generic/vector.h>
 
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
+class TVChunkConfig;
+
 ////////////////////////////////////////////////////////////////////////////////
-
-struct TReadRangeHint
-{
-    TReadRangeHint(
-        TLocationMask locationMask,
-        ui64 lsn,
-        TBlockRange64 requestRelativeRange,
-        TBlockRange64 vchunkRange,
-        TRangeLock&& lock);
-
-    TReadRangeHint(TReadRangeHint&& other) noexcept;
-    TReadRangeHint& operator=(TReadRangeHint&& other) noexcept;
-
-    TLocationMask LocationMask;
-    ui64 Lsn = 0;
-
-    // Range relative to the request.
-    TBlockRange64 RequestRelativeRange;
-
-    // Range relative to the VChunk.
-    TBlockRange64 VChunkRange;
-
-    // Should call Lock.Arm() before reading.
-    TRangeLock Lock;
-
-    [[nodiscard]] TString DebugPrint() const;
-};
-
-struct TReadHint
-{
-    // If the RangeHints is empty, then you need to wait for the WaitReady
-    // feature to be IsReady and repeat the request.
-    TVector<TReadRangeHint> RangeHints;
-    NThreading::TFuture<void> WaitReady;
-
-    [[nodiscard]] TString DebugPrint() const;
-};
-
-struct TPBufferSegment
-{
-    ui64 Lsn = 0;
-    TBlockRange64 Range;
-
-    [[nodiscard]] TString DebugPrint() const;
-};
-
-struct TFlushHint
-{
-    TVector<TPBufferSegment> Segments;
-
-    [[nodiscard]] TString DebugPrint() const;
-};
-
-class TFlushHints
-{
-public:
-    using THints = TMap<TRoute, TFlushHint>;
-
-    void AddHint(
-        ELocation source,
-        ELocation destination,
-        ui64 lsn,
-        TBlockRange64 range);
-
-    [[nodiscard]] bool Empty() const;
-
-    [[nodiscard]] const THints& GetAllHints() const;
-    [[nodiscard]] THints TakeAllHints();
-
-    [[nodiscard]] TString DebugPrint() const;
-
-private:
-    THints Hints;
-};
-
-struct TEraseHint
-{
-    TVector<TPBufferSegment> Segments;
-
-    [[nodiscard]] TString DebugPrint() const;
-};
-
-class TEraseHints
-{
-public:
-    using THints = TMap<ELocation, TEraseHint>;
-
-    void AddHint(ELocation location, ui64 lsn, TBlockRange64 range);
-
-    [[nodiscard]] bool Empty() const;
-
-    [[nodiscard]] const THints& GetAllHints() const;
-    [[nodiscard]] THints TakeAllHints();
-
-    [[nodiscard]] TString DebugPrint() const;
-
-private:
-    THints Hints;
-};
-
-class TDDiskState
-{
-public:
-    enum class EState
-    {
-        Operational,   // The ddisk is fully functional and can be read from
-                       // anywhere.
-        Fresh,   // The ddisk is only partially filled, and you can only read
-                 // from the blocks below the OperationalBlockCount.
-    };
-
-    void Init(ui64 totalBlockCount, ui64 operationalBlockCount);
-
-    [[nodiscard]] EState GetState() const;
-    [[nodiscard]] bool CanReadFromDDisk(TBlockRange64 range) const;
-    [[nodiscard]] bool NeedFlushToDDisk(TBlockRange64 range) const;
-
-    void SetReadWatermark(ui64 blockCount);
-    void SetFlushWatermark(ui64 blockCount);
-    [[nodiscard]] ui64 GetOperationalBlockCount() const;
-
-    [[nodiscard]] TString DebugPrint() const;
-
-private:
-    void UpdateState();
-
-    EState State = EState::Operational;
-
-    ui64 TotalBlockCount = 0;
-
-    // If the block address below OperationalBlockCount, then it can be read
-    // from DDisk.
-    ui64 OperationalBlockCount = 0;
-
-    // If the block address below FlushableBlockCount, then it should be written
-    // (flushed) to DDisk.
-    ui64 FlushableBlockCount = 0;
-};
-
-struct IReadyQueue
-{
-    enum class EQueueType
-    {
-        Clone,
-        Flush,
-        Erase,
-    };
-
-    virtual ~IReadyQueue() = default;
-
-    // Registers an Lsn ready for cloning, flushing, or erasing.
-    // An Lsn can only be registered in one queue. The new registration deletes
-    // the old one.
-    virtual void Register(ui64 lsn, EQueueType queueType) = 0;
-
-    // Removes all registrations from Lsn.
-    virtual void UnRegister(ui64 lsn) = 0;
-};
-
-class TInflightInfo: public TDisableCopy
-{
-public:
-    enum class EState
-    {
-        // During the recovery, a item without quorum was detected. It must be
-        // copied to other PBuffers.
-        // Reading will be possible only after receiving a quorum.
-        PBufferIncompleteWrite,
-
-        // Data written to PBuffers with quorum.
-        // Read from any confirmed PBuffer.
-        PBufferWritten,
-
-        // Started flushing from PBuffers to DDisk.
-        // Read from any confirmed PBuffer.
-        PBufferFlushing,
-
-        // Data flushed to DDisk.
-        // Read from DDisk.
-        PBufferFlushed,
-
-        // The data is now being erasing from the PBuffers.
-        // Read from DDisk.
-        PBufferErasing,
-
-        // The data is erased from the PBuffers.
-        // Read from DDisk.
-        PBufferErased,
-    };
-
-    TInflightInfo(IReadyQueue* readyQueues, ui64 lsn, ELocation location);
-    TInflightInfo(
-        IReadyQueue* readyQueues,
-        ui64 lsn,
-        TLocationMask writeRequested,
-        TLocationMask writeConfirmed);
-
-    TInflightInfo(TInflightInfo&& other) noexcept;
-
-    ~TInflightInfo();
-
-    void RestorePBuffer(ELocation location);
-
-    [[nodiscard]] EState GetState() const;
-
-    // The subscription is triggered when the quorum is reached.
-    [[nodiscard]] NThreading::TFuture<void> GetQuorumReadyFuture();
-
-    // The mask from which data sources can be read.
-    [[nodiscard]] TLocationMask ReadMask() const;
-
-    // Returns the PBuffer source from where the data will be transferred to
-    // DDisk, specified in the parameter destination. If ELocation::Unknown is
-    // returned, it means that the transfer of data to destination has already
-    // been requested earlier.
-    [[nodiscard]] ELocation RequestFlush(ELocation destination);
-    void ConfirmFlush(TRoute route);
-    void FlushFailed(TRoute route);
-    [[nodiscard]] TLocationMask GetRequestedFlushes() const;
-
-    // Returns true when erase request needed.
-    [[nodiscard]] bool RequestErase(ELocation location);
-    // Returns true when all erases confirmed.
-    [[nodiscard]] bool ConfirmErase(ELocation location);
-    void EraseFailed(ELocation location);
-
-    // Sets a lock that prohibits erasing the PBuffer.
-    void LockPBuffer();
-    // Removes the lock that prohibits erasing the PBuffer.
-    void UnlockPBuffer();
-
-private:
-    EState State;
-
-    IReadyQueue* ReadyQueue = nullptr;
-    ui64 Lsn = 0;
-    TInstant StartAt;
-    size_t PBuffersLockCount = 0;
-    NThreading::TPromise<void> QuorumReadyPromise;
-
-    TLocationMask WriteRequested;
-    TLocationMask WriteConfirmed;
-    TLocationMask FlushDesired;
-    TLocationMask FlushRequested;
-    TLocationMask FlushConfirmed;
-    TLocationMask EraseRequested;
-    TLocationMask EraseConfirmed;
-};
 
 class TBlocksDirtyMap
     : public ILockableRanges
     , public IReadyQueue
+    , public IBehindMonitor
     , public TDisableCopyMove
+    , public std::enable_shared_from_this<TBlocksDirtyMap>
 {
 public:
-    TBlocksDirtyMap(ui32 blockSize, ui64 blockCount);
+    TBlocksDirtyMap(
+        TArenaAllocatorPoolPtr arenaAllocatorPool,
+        const TVChunkConfig& vChunkConfig,
+        bool isTouched,
+        const TDirtyMapStateProto& state,
+        ui32 blockSize,
+        ui16 blockCount);
+    ~TBlocksDirtyMap() override;
 
-    void UpdateConfig(TLocationMask desired, TLocationMask disabled);
+    // Existing DDisks retain their Behind state; newly added DDisks start
+    // with full Behind only when the VChunk is touched.
+    void UpdateConfig(const TVChunkConfig& vChunkConfig, bool isTouched);
 
-    void RestorePBuffer(ui64 lsn, TBlockRange64 range, ELocation location);
+    void RestorePBuffer(
+        TPBufferKey pBufferKey,
+        TBlockRange16 range,
+        THostIndex host);
 
-    [[nodiscard]] TReadHint MakeReadHint(TBlockRange64 range);
+    // MakeReadHint can work with multiple locations and returns multiple
+    // RangeHints
+    [[nodiscard]] TReadHint MakeReadHint(TBlockRange16 range);
     [[nodiscard]] TFlushHints MakeFlushHint(size_t batchSize);
     [[nodiscard]] TEraseHints MakeEraseHint(size_t batchSize);
 
+    // Registers a write as pending (lsn generated, data not in any PBuffer
+    // yet) so that the cleanup bound covers it from the moment of generation.
+    void RegisterInflightWrite(TPBufferKey pBufferKey, TBlockRange16 range);
+
     void WriteFinished(
-        ui64 lsn,
-        TBlockRange64 range,
-        TLocationMask requested,
-        TLocationMask confirmed);
+        TPBufferKey pBufferKey,
+        TBlockRange16 range,
+        TWriteHostsState hosts);
     void FlushFinished(
-        TRoute route,
-        const TVector<ui64>& flushOk,
-        const TVector<ui64>& flushFailed);
+        THostRoute route,
+        const TVector<TPBufferKey>& flushOk,
+        const TVector<TPBufferKey>& flushFailed);
     void EraseFinished(
-        ELocation location,
-        const TVector<ui64>& eraseOk,
-        const TVector<ui64>& eraseFailed);
+        THostIndex host,
+        const TVector<TPBufferKey>& eraseOk,
+        const TVector<TPBufferKey>& eraseFailed);
 
-    // Sets a mark on the ddisk to which offset it contains data and can be read
-    // from it.
-    void MarkFresh(ELocation location, ui64 bytesOffset);
-    // Returns the offset to which ddisk contains the data. nullopt means that
-    // the disk is completely full of data. And you can read it from anywhere.
-    [[nodiscard]] std::optional<ui64> GetFreshWatermark(
-        ELocation location) const;
-    // Sets the mark up to which the disk can be read.
-    void SetReadWatermark(ELocation location, ui64 bytesOffset);
-    // Sets the mark to which writes should be flushed to the ddisk.
-    void SetFlushWatermark(ELocation location, ui64 bytesOffset);
+    // Takes a write response that came after the client reply. A forgotten
+    // record is under the restore barrier, so its responses are ignored.
+    void OnBelatedWrite(TPBufferKey pBufferKey, TWriteHostsState hosts);
 
+    // Sets the readable prefix of one DDisk for tests.
+    void SetReadablePrefixDebugOnly(THostIndex host, ui64 bytesOffset);
+    // Returns the first "fresh" range to be synced with data from another
+    // replicas. Nullopt means that the disk is completely full of data. And you
+    // can read it from anywhere.
+    [[nodiscard]] std::optional<TBlockRange16> GetFreshRange(
+        THostIndex host) const;
+    [[nodiscard]] THostMask GetOutdatedDDisks() const;
+    // See TSyncHint for details.
+    // The BeginRangeSync and EndRangeSync calls must be paired.
+    TSyncHint BeginRangeSync(THostIndex host, TBlockRange16 range);
+    // Should be called when the range synchronization is complete or failed.
+    void EndRangeSync(ui64 syncId, bool success);
+    void ClearRangeSyncs(THostIndex host);
+
+    [[nodiscard]] size_t GetHostCount() const;
     // Returns the number of in-flight write requests.
     [[nodiscard]] size_t GetInflightCount() const;
+    [[nodiscard]] size_t GetFlushPendingCount() const;
+    [[nodiscard]] size_t GetErasePendingCount() const;
+    [[nodiscard]] ui64 GetMinFlushPendingLsn() const;
+    [[nodiscard]] ui64 GetMinErasePendingLsn() const;
+    [[nodiscard]] std::optional<TPBufferKey> GetSafeBarrierForErase() const;
 
     // ILockableRanges implementation
-    void LockPBuffer(ui64 lsn) override;
-    void UnlockPBuffer(ui64 lsn) override;
+    void LockPBuffer(TPBufferKey pBufferKey) override;
+    void UnlockPBuffer(TPBufferKey pBufferKey) override;
     TLockRangeHandle LockDDiskRange(
-        TBlockRange64 range,
-        TLocationMask mask) override;
+        TBlockRange16 range,
+        THostMask mask) override;
     void UnLockDDiskRange(TLockRangeHandle handle) override;
 
     // IReadyQueue implementation
-    void Register(ui64 lsn, EQueueType queueType) override;
-    void UnRegister(ui64 lsn) override;
+    TPBufferKey GetPBufferKey(const TInflightInfo& inflight) const override;
+    void Register(const TInflightInfo& inflight, EQueueType queueType) override;
+    void UnRegister(
+        const TInflightInfo& inflight,
+        EQueueType queueType) override;
+    void InflightFlushFinished(
+        const TInflightInfo& inflight,
+        THostIndex host) override;
+    void FlushCompleted(
+        const TInflightInfo& inflight,
+        THostMask ddisks) override;
+    void DataToPBufferAdded(
+        const TInflightInfo& inflight,
+        THostIndex host,
+        EPBufferCounter counter) override;
+    void DataFromPBufferReleased(
+        const TInflightInfo& inflight,
+        THostIndex host,
+        EPBufferCounter counter) override;
+
+    // IBehindMonitor implementation
+    void OnBehindChanged() override;
+
+    [[nodiscard]] bool NeedFlush() const;
+    [[nodiscard]] bool NeedErase() const;
+
+    // Persist
+    [[nodiscard]] bool NeedPersist() const;
+    // Returns no DDisk states when no DDisk needs repair.
+    [[nodiscard]] TDirtyMapStateProto GetStateForPersist() const;
+    // Returns the restore barrier waiting to be persisted.
+    [[nodiscard]] TPBufferKey GetTargetRestoreBarrier() const;
+    // Predicts the future state after applying vChunkConfig without changing
+    // the current in-memory state.
+    [[nodiscard]] TDirtyMapStateProto MakeFutureState(
+        const TVChunkConfig& vChunkConfig,
+        bool isTouched) const;
+    // The state of persistGeneration with its restore barrier is committed.
+    void StatePersisted(
+        ui32 persistGeneration,
+        TPBufferKey persistedRestoreBarrier);
+    [[nodiscard]] ui32 GetCurrentGeneration() const;
+
+    // Memory management
+    void Trim();
+
+    // Stats
+    [[nodiscard]] TDirtyMapStats GetStats() const;
+    [[nodiscard]] TDirtyMapHostStats GetHostStats(THostIndex host) const;
+    [[nodiscard]] const TPBufferCounters& GetPBufferCounters(
+        THostIndex host) const;
+    [[nodiscard]] TCountAndSize GetPBuffersUsage(THostIndex host) const;
 
     // Debug purposes
+    [[nodiscard]] TString DebugPrintPBuffers() const;
+    [[nodiscard]] TString DebugPrintPBuffersUsage() const;
     [[nodiscard]] TString DebugPrintLockedDDiskRanges();
     [[nodiscard]] TString DebugPrintDDiskState() const;
+    [[nodiscard]] TString DebugPrintReadyToClone() const;
+    [[nodiscard]] TString DebugPrintReadyToFlush() const;
+    [[nodiscard]] TString DebugPrintReadyToErase() const;
+    [[nodiscard]] TString DebugPrintBehind() const;
+    [[nodiscard]] TString DebugPrintBehindBrief() const;
+    [[nodiscard]] TString DebugPrintInflightSync() const;
 
 private:
-    struct TEmpty
+    using TPBufferKeySet = TArenaSet<TPBufferKey>;
+    using TInflightMap =
+        TBlockRangeMap<TPBufferKey, TInflightInfo, TBlockRange16, true>;
+    using TInflightDDiskReadsMap = TBlockRangeMap<
+        ILockableRanges::TLockRangeHandle,
+        THostMask,
+        TBlockRange16>;
+
+    struct TInflightDDiskSync
     {
+        THostIndex DestinationHost = InvalidHostIndex;
+        NThreading::TPromise<void> SyncStartTrigger =
+            NThreading::NewPromise<void>();
     };
 
-    using TInflightMap = TBlockRangeMap<ui64, TInflightInfo>;
-    using TInflightDDiskReadsMap =
-        TBlockRangeMap<ILockableRanges::TLockRangeHandle, TLocationMask>;
+    using TInflightDDiskSyncMap =
+        TBlockRangeMap<ui64, TInflightDDiskSync, TBlockRange16>;
 
-    [[nodiscard]] TLocationMask FilterLocations(
-        TLocationMask mask,
-        TBlockRange64 range) const;
+    void ResizeHosts(size_t newHostCount);
 
+    [[nodiscard]] THostMask FilterLocations(
+        THostMask mask,
+        TBlockRange16 range) const;
+
+    // Create single readRangeHint for specified parameters
+    [[nodiscard]] TReadRangeHint MakeReadRangeHint(
+        THostMask mask,
+        TPBufferKey pBufferKey,
+        TBlockRange16 range,
+        ui16 offsetBlocks);
+
+    void UpdateBehindOnFlushCompleted(
+        const TInflightInfo& inflight,
+        THostMask ddisks);
+
+    [[nodiscard]] bool HasInflightFlush(THostIndex host, TBlockRange16 range);
+
+    [[nodiscard]] bool HasOlderUnflushedOverlap(
+        TPBufferKey pBufferKey,
+        TBlockRange16 range);
+
+    [[nodiscard]] bool HasOlderOverlap(
+        TPBufferKey pBufferKey,
+        TBlockRange16 range);
+
+    [[nodiscard]] bool CheckEraseAbility(
+        TBlockRange16 range,
+        TInflightInfo& inflightInfo);
+
+    void RemovePBuffer(TPBufferKey pBufferKey);
+    // Raises the restore barrier target, keeping it below unflushed records.
+    void MaybeAdvanceRestoreBarrier();
+    // Forgets the record if the persisted restore barrier covers it. Otherwise
+    // raises the barrier target, so that the record is covered after a persist.
+    void FinishByRestoreBarrier(
+        TPBufferKey pBufferKey,
+        TInflightInfo& inflight);
+    // Removes the waiting records covered by the persisted restore barrier.
+    void ForgetBelowRestoreBarrier();
+
+    const TArenaAllocatorPoolPtr ArenaAllocatorPool;
+    const IArenaAllocatorPtr ArenaAllocator;
     const ui32 BlockSize;
-    const ui64 BlockCount;
+    const ui16 BlockCount;
+    TDirtyMapStats Stats;
 
-    TLocationMask DesiredPBuffers = TLocationMask::MakePrimaryPBuffers();
-    TLocationMask DesiredDDisks = TLocationMask::MakePrimaryDDisks();
-    TLocationMask DisabledLocations;
+    THostMask DesiredDDisks;
+    THostMask DisabledHosts;
 
     // Inflight write requests.
     TInflightMap Inflight;
 
     // Ranges that need to be copied to other PBuffers in order to reach a
     // quorum.
-    THashSet<ui64> ReadyToClone;
+    THashSet<TPBufferKey> ReadyToClone;
 
     // Ranges that are written PBuffers with quorum and ready to be flushed to
-    // DDisk.
-    THashSet<ui64> ReadyToFlush;
+    // DDisk. Using TSet for O(1) min LSN access.
+    TPBufferKeySet ReadyToFlush{ArenaAllocatorPool.get()};
 
     // Ranges that are fully transferred to DDisk and can be erased.
-    THashSet<ui64> ReadyToErase;
+    // Using TSet for O(1) min LSN access.
+    TPBufferKeySet ReadyToErase{ArenaAllocatorPool.get()};
 
     // In-flight reads and the locks they create.
     ILockableRanges::TLockRangeHandle InflightDDiskReadsGenerator = 0;
     TInflightDDiskReadsMap InflightDDiskReads;
 
+    // DDisk sync operations that are running or waiting for overlapped flushes
+    // to complete in order to start execution.
+    ui64 InflightDDiskSyncIdGenerator = 0;
+    TInflightDDiskSyncMap InflightDDiskSyncMap;
+
     // DDisks freshness state.
-    THolderForLocation<TDDiskState> DDiskStates;
+    TVector<TDDiskState> DDiskStates;
+    // Changes when the behind map or the target restore barrier changes.
+    ui32 StateGeneration = 0;
+    // Last persisted DDisks states generation.
+    ui32 PersistedStateGeneration = 0;
+    // Persisted restore barrier.
+    TPBufferKey RestoreBarrier;
+    // Restore barrier waiting to be persisted.
+    TPBufferKey TargetRestoreBarrier;
+
+    // PBuffers space usage counters.
+    TVector<TPBufferCounters> PBufferCounters;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

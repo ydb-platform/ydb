@@ -4,11 +4,13 @@
 #include <ydb/core/base/auth.h>
 #include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/sys_view/common/registry.h>
-#include <ydb/core/sys_view/common/scan_actor_base_impl.h>
+#include <ydb/core/sys_view/scan/scan_actor_base_impl.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/library/login/protos/login.pb.h>
 
 #include <ydb/library/actors/core/hfunc.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::SYSTEM_VIEWS
 
 namespace NKikimr::NSysView::NAuth {
 
@@ -37,8 +39,8 @@ public:
             cFunc(TEvents::TEvWakeup::EventType, TBase::HandleTimeout);
             cFunc(TEvents::TEvPoison::EventType, PassAway);
             default:
-                LOG_CRIT(*TlsActivationContext, NKikimrServices::SYSTEM_VIEWS,
-                    "NSysView::NAuth::TUsersScan: unexpected event 0x%08" PRIx32, ev->GetTypeRewrite());
+                YDB_LOG_CRIT_CTX(*TlsActivationContext, "NSysView::NAuth::TUsersScan: unexpected event",
+                    {"eventType", ev->GetTypeRewrite()});
         }
     }
 
@@ -61,8 +63,8 @@ protected:
             }
         }
 
-        LOG_TRACE_S(TlsActivationContext->AsActorContext(), NKikimrServices::SYSTEM_VIEWS,
-            "Sending list users request " << request->Record.ShortUtf8DebugString());
+        YDB_LOG_TRACE("TUsersScan::SendListUsersRequest: sending list users request",
+            {"requestRecord", request->Record.ShortUtf8DebugString()});
 
         TBase::SendThroughPipeCache(request.Release(), TBase::SchemeShardId);
     }
@@ -70,8 +72,8 @@ protected:
     void Handle(TEvSchemeShard::TEvListUsersResult::TPtr& ev, const TActorContext& ctx) {
         const auto& record = ev->Get()->Record;
 
-        LOG_TRACE_S(ctx, NKikimrServices::SYSTEM_VIEWS,
-            "Got list users response " << record.ShortUtf8DebugString());
+        YDB_LOG_TRACE_CTX(ctx, "TUsersScan::HandleListUsersResponse: received list users response",
+            {"responseRecord", record.ShortUtf8DebugString()});
 
         auto batch = MakeHolder<NKqp::TEvKqpCompute::TEvScanData>(TBase::ScanId);
 

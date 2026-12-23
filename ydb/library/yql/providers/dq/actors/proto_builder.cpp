@@ -1,5 +1,6 @@
 #include "proto_builder.h"
 
+#include <yql/essentials/minikql/runtime_settings/runtime_settings.h>
 #include <yql/essentials/providers/common/codec/yql_codec.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <ydb/library/yql/dq/proto/dq_transport.pb.h>
@@ -100,11 +101,11 @@ bool TProtoBuilder::WriteData(NYql::NDq::TDqSerializedBatch&& data, const std::f
     TThrowingBindTerminator t;
     TGuard<TScopedAlloc> allocGuard(Alloc);
 
-    TMemoryUsageInfo memInfo("ProtoBuilder");
+    TMemoryUsageHolder memInfo("ProtoBuilder");
     THolderFactory holderFactory(Alloc.Ref(), memInfo);
     const auto transportVersion = NDqProto::EDataTransportVersion::DATA_TRANSPORT_VERSION_UNSPECIFIED;
 
-    NDq::TDqDataSerializer dataDeserializer(TypeEnv, holderFactory, transportVersion, NDq::FromProto(data.Proto.GetValuePackerVersion()));
+    NDq::TDqDataSerializer dataDeserializer(TypeEnv, holderFactory, transportVersion, NDq::FromProto(data.Proto.GetValuePackerVersion()), DefaultDatumValidationMode);
 
     YQL_ENSURE(!ResultType->IsMulti());
     TUnboxedValueBatch buffer(ResultType);
@@ -119,14 +120,14 @@ bool TProtoBuilder::WriteData(TVector<NYql::NDq::TDqSerializedBatch>&& rows, con
     TThrowingBindTerminator t;
     TGuard<TScopedAlloc> allocGuard(Alloc);
 
-    TMemoryUsageInfo memInfo("ProtoBuilder");
+    TMemoryUsageHolder memInfo("ProtoBuilder");
     THolderFactory holderFactory(Alloc.Ref(), memInfo);
     const auto transportVersion = NDqProto::EDataTransportVersion::DATA_TRANSPORT_VERSION_UNSPECIFIED;
     YQL_ENSURE(!ResultType->IsMulti());
 
     for (auto& part : rows) {
         TUnboxedValueBatch buffer(ResultType);
-        NDq::TDqDataSerializer dataDeserializer(TypeEnv, holderFactory, transportVersion, NDq::FromProto(part.Proto.GetValuePackerVersion()));
+        NDq::TDqDataSerializer dataDeserializer(TypeEnv, holderFactory, transportVersion, NDq::FromProto(part.Proto.GetValuePackerVersion()), DefaultDatumValidationMode);
         dataDeserializer.Deserialize(std::move(part), ResultType, buffer);
         if (!buffer.ForEachRow([&func](const auto& value) { return func(value); })) {
             return false;

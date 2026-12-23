@@ -12,6 +12,8 @@
 #include <arrow/scalar.h>
 #include <arrow/chunked_array.h>
 
+#include <array>
+
 namespace NYql::NCommon {
 
 TString PgValueToNativeText(const NUdf::TUnboxedValuePod& value, ui32 pgTypeId);
@@ -42,7 +44,8 @@ public:
         , HolderFactory_(Alloc_.Ref(), MemInfo_, FunctionRegistry_.Get())
         , Builder_(HolderFactory_, NUdf::EValidatePolicy::Exception)
         , TypeInfoHelper_(new TTypeInfoHelper())
-        , FunctionTypeInfoBuilder_(NYql::UnknownLangVersion, Env_, TypeInfoHelper_, "", nullptr, TSourcePosition())
+        , RuntimeSettings_(NYql::MakeRuntimeSettings())
+        , FunctionTypeInfoBuilder_(NYql::UnknownLangVersion, *RuntimeSettings_, Env_, TypeInfoHelper_, "", /*countersProvider=*/nullptr, TSourcePosition())
     {
         BoolOid_ = NYql::NPg::LookupType("bool").TypeId;
     }
@@ -55,10 +58,11 @@ private:
     TIntrusivePtr<NMiniKQL::IFunctionRegistry> FunctionRegistry_;
     TScopedAlloc Alloc_;
     TTypeEnvironment Env_;
-    TMemoryUsageInfo MemInfo_;
+    TMemoryUsageHolder MemInfo_;
     THolderFactory HolderFactory_;
     TDefaultValueBuilder Builder_;
     NUdf::ITypeInfoHelper::TPtr TypeInfoHelper_;
+    NYql::TRuntimeSettings::TConstPtr RuntimeSettings_;
     TFunctionTypeInfoBuilder FunctionTypeInfoBuilder_;
     ui32 BoolOid_ = 0;
 
@@ -66,6 +70,9 @@ private:
     UNIT_TEST(TestEmbeddedVariant);
     UNIT_TEST(TestBoxedVariant);
     UNIT_TEST(TestSubstring);
+    UNIT_TEST(TestValueStringConversions);
+    UNIT_TEST(TestValueFromStringErrors);
+    UNIT_TEST(TestValueStringViews);
     UNIT_TEST(TestPgValueFromErrors);
     UNIT_TEST(TestPgValueFromText);
     UNIT_TEST(TestPgValueFromBinary);
@@ -74,6 +81,47 @@ private:
     UNIT_TEST(TestPgNewString);
     UNIT_TEST(TestArrowBlock);
     UNIT_TEST_SUITE_END();
+
+    void TestValueStringConversions() {
+        const IValueBuilder& builder = Builder_;
+        for (const i64 number : {Min<i64>(), i64(-1), i64(0), i64(1), Max<i64>()}) {
+            const auto text = builder.ValueToString(EDataSlot::Int64, TUnboxedValuePod(number));
+            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(text.AsStringRef()), ToString(number));
+            const auto parsed = builder.ValueFromString(EDataSlot::Int64, text.AsStringRef());
+            UNIT_ASSERT(parsed);
+            UNIT_ASSERT_VALUES_EQUAL(parsed.Get<i64>(), number);
+        }
+        for (const bool value : {false, true}) {
+            const auto text = builder.ValueToString(EDataSlot::Bool, TUnboxedValuePod(value));
+            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(text.AsStringRef()), value ? "true" : "false");
+            const auto parsed = builder.ValueFromString(EDataSlot::Bool, text.AsStringRef());
+            UNIT_ASSERT(parsed);
+            UNIT_ASSERT_VALUES_EQUAL(parsed.Get<bool>(), value);
+        }
+    }
+
+    void TestValueFromStringErrors() {
+        const IValueBuilder& builder = Builder_;
+        for (const TStringRef text : {TStringRef(""), TStringRef("invalid"), TStringRef("9223372036854775808")}) {
+            UNIT_ASSERT(!builder.ValueFromString(EDataSlot::Int64, text));
+        }
+        UNIT_ASSERT(!builder.ValueFromString(EDataSlot::Bool, "invalid"));
+    }
+
+    void TestValueStringViews() {
+        const IValueBuilder& builder = Builder_;
+        const std::array<char, 3> digits = {'4', '2', 'x'};
+        UNIT_ASSERT_VALUES_EQUAL(builder.ValueFromString(EDataSlot::Int32, TStringRef(digits.data(), 2)).Get<i32>(), 42);
+        const std::array<char, 3> binary = {'a', '\0', 'b'};
+        for (const TStringRef text : {TStringRef(""), TStringRef(binary.data(), binary.size()),
+                                      TStringRef("a string longer than an embedded value")}) {
+            const auto parsed = builder.ValueFromString(EDataSlot::String, text);
+            UNIT_ASSERT(parsed);
+            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(parsed.AsStringRef()), TStringBuf(text));
+            const auto formatted = builder.ValueToString(EDataSlot::String, parsed);
+            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(formatted.AsStringRef()), TStringBuf(text));
+        }
+    }
 
     void TestEmbeddedVariant() {
         const auto v = Builder_.NewVariant(62, TUnboxedValuePod((ui64)42));
@@ -265,7 +313,7 @@ private:
 
         {
             arrow::Datum d1(std::make_shared<arrow::UInt64Scalar>(123));
-            NUdf::TUnboxedValue val1 = HolderFactory_.CreateArrowBlock(std::move(d1));
+            NUdf::TUnboxedValue val1 = HolderFactory_.CreateArrowBlock(std::move(d1), NYql::DefaultDatumTestValidationMode);
             bool isScalar;
             ui64 length;
             auto chunks = Builder_.GetArrowBlockChunks(val1, isScalar, length);
@@ -290,7 +338,7 @@ private:
             std::shared_ptr<arrow::ArrayData> builderResult;
             UNIT_ASSERT(builder.FinishInternal(&builderResult).ok());
             arrow::Datum d1(builderResult);
-            NUdf::TUnboxedValue val1 = HolderFactory_.CreateArrowBlock(std::move(d1));
+            NUdf::TUnboxedValue val1 = HolderFactory_.CreateArrowBlock(std::move(d1), NYql::DefaultDatumTestValidationMode);
 
             bool isScalar;
             ui64 length;
@@ -330,7 +378,7 @@ private:
 
             auto chunked = arrow::ChunkedArray::Make({builder1Result, builder2Result}).ValueOrDie();
             arrow::Datum d1(chunked);
-            NUdf::TUnboxedValue val1 = HolderFactory_.CreateArrowBlock(std::move(d1));
+            NUdf::TUnboxedValue val1 = HolderFactory_.CreateArrowBlock(std::move(d1), NYql::DefaultDatumTestValidationMode);
 
             bool isScalar;
             ui64 length;
@@ -340,7 +388,7 @@ private:
             UNIT_ASSERT_VALUES_EQUAL(length, 5);
 
             std::array<ArrowArray, 2> arrs;
-            Builder_.ExportArrowBlock(val1, 0, &arrs[0]);
+            Builder_.ExportArrowBlock(val1, 0, arrs.data());
             Builder_.ExportArrowBlock(val1, 1, &arrs[1]);
             NUdf::TUnboxedValue val2 = Builder_.ImportArrowBlock(arrs.data(), 2, isScalar, *atype);
             const auto& d2 = TArrowBlock::From(val2).GetDatum();

@@ -3,6 +3,8 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CMS
+
 namespace NKikimr::NCms {
 
 using namespace NKikimrCms;
@@ -23,8 +25,8 @@ public:
     void Bootstrap(const TActorContext &ctx) {
         auto &rec = RequestEvent->Get()->Record;
 
-        LOG_INFO(ctx, NKikimrServices::CMS, "Processing Wall-E request: %s",
-                  rec.ShortDebugString().data());
+        YDB_LOG_INFO_CTX(ctx, "Processing Wall-E request",
+            {"ev", rec.ShortDebugString()});
 
         TAutoPtr<TEvCms::TEvWalleListTasksResponse> response = new TEvCms::TEvWalleListTasksResponse;
 
@@ -33,8 +35,9 @@ public:
             auto &info = *response->Record.AddTasks();
 
             info.SetTaskId(task.TaskId);
-            if (State->ScheduledRequests.contains(task.RequestId)) {
-                auto &req = State->ScheduledRequests.find(task.RequestId)->second;
+            auto request = State->ScheduledRequests.find(task.RequestId);
+            if (request != State->ScheduledRequests.end() && request->second.Request.ActionsSize()) {
+                auto &req = request->second;
                 for (auto &action : req.Request.GetActions())
                     *info.AddHosts() = action.GetHost();
                 info.SetStatus("in-process");

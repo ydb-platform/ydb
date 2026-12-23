@@ -1,22 +1,23 @@
 #include "kqp_opt_phy_rules.h"
 
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/opt/kqp_opt_impl.h>
 #include <ydb/core/kqp/opt/physical/kqp_opt_phy_impl.h>
-
+#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
+#include <ydb/library/yql/dq/opt/dq_opt.h>
+#include <ydb/library/yql/dq/type_ann/dq_type_ann.h>
 #include <ydb/public/lib/scheme_types/scheme_type_id.h>
 
-#include <ydb/library/yql/dq/type_ann/dq_type_ann.h>
-
-#include <ydb/library/yql/dq/opt/dq_opt.h>
 #include <yql/essentials/core/yql_opt_utils.h>
+
+#include <util/generic/algorithm.h>
 
 namespace NKikimr::NKqp::NOpt {
 
 using namespace NYql;
 using namespace NYql::NDq;
 using namespace NYql::NNodes;
-
 
 bool UseSource(const TKqpOptimizeContext& kqpCtx, const NYql::TKikimrTableDescription& tableDesc) {
     bool useSource = kqpCtx.Config->GetEnableKqpScanQuerySourceRead() && kqpCtx.IsScanQuery();
@@ -138,8 +139,6 @@ TExprBase KqpRewriteReadTableSysView(TExprBase node, TExprContext& ctx, const TK
 }
 
 TExprBase KqpRewriteReadTableFullText(TExprBase node, TExprContext& ctx, const TKqpOptimizeContext& kqpCtx) {
-    Y_UNUSED(kqpCtx);
-
     auto stage = node.Cast<TDqStage>();
 
     TMaybeNode<TKqpReadTableFullTextIndex> physicalRead;
@@ -155,6 +154,14 @@ TExprBase KqpRewriteReadTableFullText(TExprBase node, TExprContext& ctx, const T
     if (!physicalRead) {
         return node;
     }
+
+    const auto& tableDesc = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, physicalRead.Cast().Table().Path());
+    // Only primary keys and relevance need no main-table document lookup.
+    // Both EXPLAIN and execution use this source setting.
+    const bool mainTableCovered = AllOf(physicalRead.Cast().Columns(), [&](const TCoAtom& column) {
+        return column.Value() == NTableIndex::NFulltext::FullTextRelevanceColumn
+            || IsIn(tableDesc.Metadata->KeyColumnNames, column.StringValue());
+    });
 
     TVector<TExprBase> inputs;
     TVector<TCoArgument> args;
@@ -185,6 +192,7 @@ TExprBase KqpRewriteReadTableFullText(TExprBase node, TExprContext& ctx, const T
                 .Query(physicalRead.Cast().Query())
                 .QueryColumns(physicalRead.Cast().QueryColumns())
                 .Settings(physicalRead.Cast().Settings())
+                .MainTableCovered().Build(mainTableCovered ? "true" : "false")
             .Build()
             .DataSource<TCoDataSource>()
                 .Category<TCoAtom>().Value(KqpFullTextSourceName).Build()

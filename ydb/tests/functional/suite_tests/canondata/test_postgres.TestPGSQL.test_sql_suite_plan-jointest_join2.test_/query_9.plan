@@ -29,7 +29,7 @@
                                 "PlanNodeType": "Connection",
                                 "Plans": [
                                     {
-                                        "Node Type": "TopSort-LeftJoin (Map)",
+                                        "Node Type": "TopSort-LeftJoin (ScalarHash)-Filter",
                                         "Operators": [
                                             {
                                                 "Inputs": [
@@ -48,10 +48,19 @@
                                                         "ExternalPlanNodeId": 10
                                                     },
                                                     {
+                                                        "InternalOperatorId": 2
+                                                    }
+                                                ],
+                                                "Name": "LeftJoin (ScalarHash)"
+                                            },
+                                            {
+                                                "Inputs": [
+                                                    {
                                                         "ExternalPlanNodeId": 3
                                                     }
                                                 ],
-                                                "Name": "LeftJoin (Map)"
+                                                "Name": "Filter",
+                                                "Predicate": "Exist(item.x1)"
                                             }
                                         ],
                                         "PlanNodeId": 11,
@@ -90,8 +99,8 @@
                                                                                     "y2"
                                                                                 ],
                                                                                 "E-Cost": "0",
-                                                                                "E-Rows": "0",
-                                                                                "E-Size": "0",
+                                                                                "E-Rows": "1000",
+                                                                                "E-Size": "100000",
                                                                                 "LookupKeyColumns": [
                                                                                     "y1"
                                                                                 ],

@@ -3,19 +3,107 @@
 
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/nodestate.h>
+#include <ydb/core/config/validation/validators.h>
 #include <ydb/core/mind/bscontroller/group_geometry_info.h>
 #include <ydb/library/yaml_config/yaml_config_helpers.h>
 #include <ydb/library/yaml_json/yaml_to_json.h>
 #include <library/cpp/streams/zstd/zstd.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
+
 namespace NKikimr::NStorage {
+    namespace {
+        std::optional<TString> ValidateDataCenterRingGroup(const TStateStorageInfo::TRingGroup& group, const THashMap<ui32, TString>& dcByNode) {
+            struct TRingCounts {
+                ui32 Total = 0;
+                ui32 Enabled = 0;
+            };
+            THashMap<TString, TRingCounts> ringsPerDc;
+            ui32 enabled = 0;
+            for (const auto& ring : group.Rings) {
+                TString dc;
+                for (const auto& replica : ring.Replicas) {
+                    const TString *location = dcByNode.FindPtr(replica.NodeId());
+                    if (!location || location->empty()) {
+                        return TStringBuilder() << "Missing data center for State Storage node " << replica.NodeId();
+                    }
+                    if (dc && dc != *location) {
+                        return "State Storage rings spanning multiple data centers cannot be used with DC failover";
+                    }
+                    dc = *location;
+                }
+                TRingCounts& counts = ringsPerDc[dc];
+                ++counts.Total;
+                if (!ring.IsDisabled) {
+                    ++counts.Enabled;
+                    ++enabled;
+                }
+            }
+
+            if (ringsPerDc.size() != 3 || group.NToSelect != group.Rings.size() ||
+                    !std::ranges::all_of(ringsPerDc, [&](const auto& item) { return item.second.Total * 3 == group.Rings.size(); })) {
+                return "DC failover requires State Storage to select all rings, distributed equally among three data centers";
+            }
+
+            // Rings are frozen during failover. Either DC may return first, and a quorum in every
+            // pair also guarantees a local majority in each equally sized DC.
+            ui32 quorum = group.NToSelect / 2 + 1;
+            for (const auto& [dc, counts] : ringsPerDc) {
+                ui32 votes = enabled - counts.Enabled;
+                if (votes < quorum) {
+                    return TStringBuilder() << "Only " << votes << " enabled ring" << (votes == 1 ? "" : "s")
+                        << " outside " << dc << ", need " << quorum << " for quorum";
+                }
+            }
+            return {};
+        }
+    }
+
+    std::optional<TString> ValidateDataCenterStateStorage(const NKikimrBlobStorage::TStorageConfig& config) {
+        if (!HasExcludedDataCenters(config)) {
+            return {};
+        }
+        THashMap<ui32, TString> dcByNode;
+        THashSet<TString> activeDataCenters;
+        for (const auto& node : config.GetAllNodes()) {
+            const TString& dc = node.GetLocation().GetDataCenter();
+            dcByNode.emplace(node.GetNodeId(), dc);
+            activeDataCenters.insert(dc);
+        }
+        if (activeDataCenters.size() != 3 || activeDataCenters.contains(TString())) {
+            return "DC failover requires exactly three named data centers for static nodes";
+        }
+        for (const auto& dc : config.GetDataCenterStates().GetDataCenter()) {
+            if (dc.GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED && !activeDataCenters.erase(dc.GetName())) {
+                return TStringBuilder() << "Unknown excluded data center: " << dc.GetName();
+            }
+        }
+        if (activeDataCenters.empty()) {
+            return "DC failover requires one or two active data centers";
+        }
+        for (const auto& [name, ss] : {std::pair{"StateStorage", &config.GetStateStorageConfig()},
+                                      std::pair{"StateStorageBoard", &config.GetStateStorageBoardConfig()},
+                                      std::pair{"SchemeBoard", &config.GetSchemeBoardConfig()}}) {
+            if (TString error = NConfig::ValidateStateStorageConfigLayout(name, *ss)) {
+                return error;
+            }
+            TIntrusivePtr<TStateStorageInfo> info = BuildStateStorageInfo(*ss);
+            for (const auto& group : info->RingGroups) {
+                if (std::optional<TString> error = ValidateDataCenterRingGroup(group, dcByNode)) {
+                    return TStringBuilder() << name << ": " << *error;
+                }
+            }
+        }
+        return {};
+    }
+
     constexpr ui32 defaultReplicasSpecificVolume = 200;
 
     TStateStoragePerPileGenerator::TStateStoragePerPileGenerator(THashMap<TString, std::vector<std::tuple<ui32, TNodeLocation>>>& nodes
         , const std::unordered_map<ui32, ui32>& selfHealNodesState
         , TBridgePileId pileId
         , std::unordered_set<ui32>& usedNodes
-        , const NKikimrConfig::TDomainsConfig::TStateStorage& oldConfig
+        , const NKikimrConfig::TStateStorageConfig& oldConfig
         , ui32 overrideReplicasInRingCount
         , ui32 overrideRingsCount
         , ui32 replicasSpecificVolume
@@ -61,20 +149,33 @@ namespace NKikimr::NStorage {
     }
 
     void TStateStoragePerPileGenerator::CalculateRingsParameters() {
-        ui32 minNodesInGroup = NodeGroups[0].Nodes.size();
+        const ui32 minNodesInGroup = std::ranges::min_element(NodeGroups, {}, [](const TNodeGroup& group) {
+            return group.Nodes.size();
+        })->Nodes.size();
+
         if (NodeGroups.size() == 1) {
             RingsInGroupCount = OverrideRingsCount;
             if (RingsInGroupCount == 0)
                 RingsInGroupCount = minNodesInGroup < 8 ? minNodesInGroup : 8;
             if (RingsInGroupCount > minNodesInGroup) {
                 RingsInGroupCount = minNodesInGroup;
+                if (OverrideRingsCount > 0) {
+                    EnoughNodesForOverride = false;
+                }
             }
             NToSelect = RingsInGroupCount < 3 ? 1 : (RingsInGroupCount < 5 ? 3 : 5);
             ReplicasInRingCount = OverrideReplicasInRingCount > 0 ? OverrideReplicasInRingCount : (1 + minNodesInGroup / ReplicasSpecificVolume);
         } else {
             if (OverrideRingsCount == 3 || OverrideRingsCount == 9) {
                 RingsInGroupCount = OverrideRingsCount / 3;
+                if (RingsInGroupCount > minNodesInGroup) {
+                    RingsInGroupCount = minNodesInGroup < 3 ? 1 : 3;
+                    EnoughNodesForOverride = false;
+                }
             } else {
+                // any other value (including 0, meaning "no override") is not applicable to the
+                // multi-group (3-DC) topology and is silently ignored - this is not an insufficient
+                // nodes condition, just a non-applicable override
                 RingsInGroupCount = minNodesInGroup < 3 ? 1 : 3;
             }
             NToSelect = RingsInGroupCount < 3 ? 3 : 9;
@@ -85,11 +186,17 @@ namespace NKikimr::NStorage {
             ReplicasInRingCount = OverrideReplicasInRingCount > 0 ? OverrideReplicasInRingCount : (1 + nodesCnt / ReplicasSpecificVolume);
         }
         if (ReplicasInRingCount * RingsInGroupCount > minNodesInGroup) {
+            if (OverrideReplicasInRingCount > 1) {
+                EnoughNodesForOverride = false;
+            }
             ReplicasInRingCount = 1;
         }
     }
 
     bool TStateStoragePerPileGenerator::IsGoodConfig() const {
+         if (!EnoughNodesForOverride) {
+             return false;
+         }
          for (auto &nodes : Rings) {
             for (auto nodeId : nodes) {
                 if (CalcNodeState(nodeId, false) > 1) {
@@ -100,9 +207,13 @@ namespace NKikimr::NStorage {
          return true;
     }
 
-    void TStateStoragePerPileGenerator::AddRingGroup(NKikimrConfig::TDomainsConfig::TStateStorage *ss) {
+    bool TStateStoragePerPileGenerator::IsEnoughNodesForOverride() const {
+        return EnoughNodesForOverride;
+    }
+
+    void TStateStoragePerPileGenerator::AddRingGroup(NKikimrConfig::TStateStorageConfig *ss) {
         auto *rg = ss->AddRingGroups();
-        PileId.CopyToProto(rg, &NKikimrConfig::TDomainsConfig::TStateStorage::TRing::SetBridgePileId);
+        PileId.CopyToProto(rg, &NKikimrConfig::TStateStorageConfig::TRing::SetBridgePileId);
         rg->SetNToSelect(NToSelect);
         for (auto &nodes : Rings) {
             std::ranges::sort(nodes, [&](const auto& x, const auto& y) {
@@ -175,7 +286,7 @@ namespace NKikimr::NStorage {
         }
         ui32 ringGroupIdx = 0;
         for (ui32 i : xrange(OldConfig.RingGroupsSize())) {
-            if (PileId == TBridgePileId::FromProto(&OldConfig.GetRingGroups(i), &NKikimrConfig::TDomainsConfig::TStateStorage::TRing::GetBridgePileId)) {
+            if (PileId == TBridgePileId::FromProto(&OldConfig.GetRingGroups(i), &NKikimrConfig::TStateStorageConfig::TRing::GetBridgePileId)) {
                 ringGroupIdx = i;
                 break;
             }
@@ -250,7 +361,8 @@ namespace NKikimr::NStorage {
                 return;
             }
         }
-        STLOG(PRI_DEBUG, BS_NODE, NW103, "TStateStoragePerPileGenerator::PickNodesByState without limits");
+        YDB_LOG_DEBUG("TStateStoragePerPileGenerator::PickNodesByState without limits",
+            {"marker", "NW103"});
         Y_ABORT_UNLESS(PickNodesSimpleStrategy(group, NodeStatesSize, true));
     }
 }

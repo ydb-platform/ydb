@@ -71,12 +71,12 @@ code workspace/workspace.code-workspace
 2) Create partition:
     ```
     cd ydb_bg/ydb/apps/dstool/
-    ./ydb-dstool -d -e grpc://localhost:2135 nbs partition create --block-size 4096 --blocks-count 32768 --pool ddp1 --type=ssd --disk-id disk1
+    ./ydb-dstool -d -e grpc://localhost:2135 nbs partition create --block-size 4096 --blocks-count 1048576 --pool ddp1 --type=ssd --disk-id disk1
     ```
     On Remote:
     ```
     cd ydb_bg/ydb/apps/dstool/
-    ./ydb-dstool -d -e grpc://vla5-8296.search.yandex.net:2135 nbs partition create --block-size 4096 --blocks-count 32768 --pool ddp1 --type=ssd --disk-id disk1
+    ./ydb-dstool -d -e grpc://vla5-8296.search.yandex.net:2135 nbs partition create --block-size 4096 --blocks-count 1048576 --pool ddp1 --type=ssd --disk-id disk1
     ```
 
 3) Get load actor adapter id:
@@ -105,7 +105,7 @@ code workspace/workspace.code-workspace
     ```
     sudo fio --name=randomreadwritetest --blocksize=4096 --rw=randrw --direct=1 --buffered=0 --ioengine=libaio --iodepth=32 --runtime=30 --time_based --filename=/dev/vdb
 
-    sudo fio --rw=randwrite --name=test --filename=/dev/vdb --direct=1 --blocksize=4096 --ioengine=libaio --iodepth=32 --runtime=30 --numjobs=1 --time_based --group_reporting --verify_fatal=1 --verify_dump=1 --verify_async=2 --do_verify=1 --verify=sha1 --verify_backlog=500
+    sudo fio --rw=randwrite --name=test --filename=/dev/vdb --direct=1 --bssplit=4k/20:8k/20:64k/50:1M/10 --ioengine=libaio --iodepth=32 --runtime=30 --numjobs=1 --time_based --group_reporting --verify_fatal=1 --verify_dump=1 --verify_async=2 --do_verify=1 --verify=sha1 --verify_backlog=500
     ```
 
 ## Slice deployment
@@ -251,9 +251,27 @@ ydb/tools/ydbd_slice/bin/ydbd_slice install <path_to_databases_config.yaml> all 
 
 ## Tracing setup
 
-1) Install unified agent
+1) Add tracing config to ydb configuration:
+- `ydb/tests/library/harness/resources/default_yaml.yml` for local_cluster configuration
+- `config.yaml` for slice configuration
+```
+tracing_config:
+   backend:
+     opentelemetry:
+       collector_url: grpc://localhost:4316
+       service_name: barkovbg
+```
+Object tracing_config has to be a child to "config"
 
-2) Create unified agent config on the path `/etc/yandex/unified_agent/conf.d`:
+2) There is no other configuration for a slice.
+Address: https://monitoring.yandex-team.ru/projects/kikimr/traces.
+Add filter "service=barkovbg" - where service is service_name from the config.
+
+3) The following instructions apply only to local development.
+
+4) Install unified agent
+
+5) Create unified agent config on the path `/etc/yandex/unified_agent/conf.d`:
 ```
 routes:
   - input:
@@ -277,20 +295,9 @@ routes:
           cluster: !expr "{$file('/Berkanavt/kikimr/cfg/cluster.txt')|ydb-other}"
 ```
 
-3) Restart unified agent `sudo service unified-agent status`
+6) Restart unified agent `sudo service unified-agent status`
 
-4) Add tracing config to ydb configuration:
-- `ydb/tests/library/harness/resources/default_yaml.yml` for local_cluster configuration
-- `config.yaml` for slice configuration
-```
-tracing_config:
-   backend:
-     opentelemetry:
-       collector_url: grpc://localhost:4316
-       service_name: barkovbg
-```
-
-5) View traces in Cloud Monitoring. Example URL:
+7) View traces in Cloud Monitoring. Example URL:
 ```
 https://monitoring-preprod.yandex.cloud/projects/aoedo0ji1lgce9l91har/traces?from=now-1h&to=now&refresh=60000&query=%7Bproject+%3D+%22kikimr%22%2C+service+%3D+%22barkovbg%22%7D
 ```
@@ -563,3 +570,76 @@ SKIP_JUNK="yes"
 USE_EAT_MY_DATA="yes"
 DEBUGINFO_LINES_ONLY="yes"
 ```
+
+## Run NBS1->NBS2 (shards/cells)
+#### 1. Start nbs1
+All needed scripts and custom configs are already in the branch.
+
+##### Temp config changes
+/home/yudovmaksim/nbs/example/nbs/nbs-server.txt:
+`ChecksumFlags {
+    EnableDataIntegrityClient: false
+}
+`
+
+Branch: users/yudov-maksim/nbs2_mvp
+
+Actions:
+- cd ~/nbs/example
+- ./0-setup.sh
+- ./1-start_storage.sh
+- ./2-init_storage.sh
+- ./3-start_nbs_mvp_nbs2.sh
+
+#### 2. Start nbs2
+- Turn on the nbs2 frontend in config
+  - ydb/tests/library/harness/kikimr_config.py
+    - `"nbs_frontend_config": {
+          "enabled": True
+      },`
+- Running
+  - cd ~/ydbwork/ydb/ydb/tests/tools/local_cluster
+  - YDB_DEFAULT_LOG_LEVEL=DEBUG ./local_cluster --binary-path ~/ydbwork/ydb/ydb/apps/ydbd/ydbd --enable-nbs --port-offset 0
+- Disk's setup
+  - cd ~/ydbwork/ydb/ydb/apps
+  - ./ydbd/ydbd admin bs config invoke --proto 'Command { DefineDDiskPool { BoxId: 1 Name: "ddp1" Geometry { NumFailRealms: 1 NumFailDomainsPerFailRealm: 5 NumVDisksPerFailDomain: 1 RealmLevelBegin    : 10 RealmLevelEnd: 10 DomainLevelBegin: 10 DomainLevelEnd: 40 } PDiskFilter { Property { Type: ROT } } NumDDiskGroups: 10 } }'
+  - ./dstool/ydb-dstool -d -e grpc://localhost:2135 nbs partition create --block-size 4096 --blocks-count 33554432 --pool ddp1 --type=ssd --disk-id disk1
+
+#### 3. Run cheks
+source ./prepare_binaries.sh
+
+##### Base mount/unmount checks
+./blockstore-client.sh startendpoint     --host 127.0.0.1 --port 9766     --disk-id disk1     --socket nbs2_mvp_endpoint.sock     --ipc-type vhost     --client-id step2-check
+
+./blockstore-client.sh stopendpoint     --host 127.0.0.1 --port 9766     --disk-id disk1     --socket nbs2_mvp_endpoint.sock      --client-id step2-check
+
+##### NBD tests
+
+NBD_TEST_DIR=$(mktemp -d /tmp/nbs1-nbs2-nbd.XXXXXX)
+sudo-blockstore-nbd \
+    --device-mode endpoint \
+    --host 127.0.0.1 --port 9766 \
+    --disk-id disk1 \
+    --access-mode rw \
+    --mount-mode local \
+    --connect-device=/dev/nbd0 \
+    --listen-path "$NBD_TEST_DIR/disk1.sock"
+
+sudo blockdev --getsize64 /dev/nbd0
+  // expected non null value, default 137438953472
+
+##### Single write/read data and check consistency
+IO_TEST_DIR=$(mktemp -d /tmp/nbs1-nbs2-io.XXXXXX)
+dd if=/dev/urandom of="$IO_TEST_DIR/write.bin" \
+    bs=4096 count=1 status=none
+
+sudo dd if="$IO_TEST_DIR/write.bin" of=/dev/nbd0 \
+    bs=4096 count=1 oflag=direct conv=notrunc
+
+sudo dd if=/dev/nbd0 of="$IO_TEST_DIR/read.bin" \
+    bs=4096 count=1 iflag=direct
+
+sudo cmp "$IO_TEST_DIR/write.bin" "$IO_TEST_DIR/read.bin" \
+    && echo "PASS: data equal"
+##### FIO tests
+sudo fio --name=randwrite --ioengine=libaio --iodepth=32 --rw=randwrite --bs=4k --direct=1 --numjobs=1 --group_reporting --filename=/dev/nbd0 --runtime=120 --time_based=1

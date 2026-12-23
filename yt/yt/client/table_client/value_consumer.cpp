@@ -2,6 +2,7 @@
 
 #include "helpers.h"
 #include "name_table.h"
+#include "row_batch.h"
 #include "row_buffer.h"
 #include "schema.h"
 #include "unversioned_writer.h"
@@ -16,6 +17,28 @@ using namespace NConcurrency;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+void WaitUntilWriterReady(const IUnversionedWriterPtr& writer)
+{
+    // We could have multiple value consumers writing into the same Writer.
+    // It means, that there could be multiple subscribers waiting to flush data on the same ready event.
+    // To make writing safe, we must double check that the writer is really ready, before flushing rows.
+    // The caller must write without yielding after this function returns.
+    while (true) {
+        auto readyEvent = writer->GetReadyEvent();
+        if (readyEvent.IsSetOK()) {
+            return;
+        }
+        WaitFor(readyEvent)
+            .ThrowOnError();
+    }
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 bool ConvertToBooleanValue(TStringBuf stringValue)
 {
     if (stringValue == "true") {
@@ -24,7 +47,7 @@ bool ConvertToBooleanValue(TStringBuf stringValue)
         return false;
     } else {
         THROW_ERROR_EXCEPTION("Unable to convert value to boolean")
-            << TErrorAttribute("value", stringValue);
+            .With("value", stringValue);
     }
 }
 
@@ -74,7 +97,7 @@ void TValueConsumerBase::ProcessInt64Value(const TUnversionedValue& value, EValu
                 value,
                 columnType,
                 TError("Unable to convert negative int64 to uint64")
-                    << TErrorAttribute("value", integralValue));
+                    .With("value", integralValue));
         } else {
             OnMyValue(MakeUnversionedUint64Value(static_cast<ui64>(integralValue), value.Id));
         }
@@ -92,7 +115,7 @@ void TValueConsumerBase::ProcessUint64Value(const TUnversionedValue& value, EVal
                 value,
                 columnType,
                 TError("Unable to convert uint64 to int64 as it leads to an overflow")
-                    << TErrorAttribute("value", integralValue));
+                    .With("value", integralValue));
         } else {
             OnMyValue(MakeUnversionedInt64Value(static_cast<i64>(integralValue), value.Id));
         }
@@ -201,10 +224,10 @@ const TTableSchemaPtr& TValueConsumerBase::GetSchema() const
 void TValueConsumerBase::ThrowConversionException(const TUnversionedValue& value, EValueType columnType, const TError& ex)
 {
     THROW_ERROR_EXCEPTION(NTableClient::EErrorCode::SchemaViolation, "Error while performing type conversion")
-        << ex
-        << TErrorAttribute("column", GetNameTable()->GetName(value.Id))
-        << TErrorAttribute("value_type", value.Type)
-        << TErrorAttribute("column_type", columnType);
+        .With(ex)
+        .With("column", GetNameTable()->GetName(value.Id))
+        .With("value_type", value.Type)
+        .With("column_type", columnType);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -278,7 +301,7 @@ void TBuildingValueConsumer::OnMyValue(const TUnversionedValue& value)
         (valueCopy.Type != EValueType::Null || ConvertNullToEntity_))
     {
         if (valueCopy.Type == EValueType::Null && LogNullToEntity_) {
-            YT_LOG_DEBUG("Detected conversion of null to YSON entity");
+            YT_TLOG_DEBUG("Detected conversion of null to YSON entity");
             LogNullToEntity_ = false;
         }
         Builder_.AddValue(EncodeUnversionedAnyValue(valueCopy, &MemoryPool_));
@@ -318,9 +341,15 @@ TWritingValueConsumer::TWritingValueConsumer(
     TTypeConversionConfigPtr typeConversionConfig,
     i64 maxRowBufferSize,
     IMemoryUsageTrackerPtr tracker)
-    : TValueConsumerBase(writer->GetSchema(), std::move(typeConversionConfig))
+    : TValueConsumerBase(writer->GetSchema(), typeConversionConfig)
     , Writer_(std::move(writer))
     , MaxRowBufferSize_(maxRowBufferSize)
+    , IsTypeConversionEnabled_(
+        typeConversionConfig->EnableTypeConversion ||
+        typeConversionConfig->EnableStringToAllConversion ||
+        typeConversionConfig->EnableAllToStringConversion ||
+        typeConversionConfig->EnableIntegralTypeConversion ||
+        typeConversionConfig->EnableIntegralToDoubleConversion)
     , RowBuffer_(New<TRowBuffer>(
         TWritingValueConsumerBufferTag(),
         TChunkedMemoryPool::DefaultStartChunkSize,
@@ -334,19 +363,12 @@ TWritingValueConsumer::TWritingValueConsumer(
 TFuture<void> TWritingValueConsumer::Flush()
 {
     if (RowBuffer_->GetSize() == 0) {
-        return OKFuture;
+        return WriteNeedsWait_ ? Writer_->GetReadyEvent() : OKFuture;
     }
-
-    // We could have multiple value consumers writing into the same Writer.
-    // It means, that there could be multiple subscribers waiting to flush data on the same ready event.
-    // To make writing safe, we must double check that the writer is really ready, before flushing rows.
 
     return
         BIND([writer = Writer_, rowBuffer = RowBuffer_, rows = std::move(Rows_)] {
-            while (!writer->GetReadyEvent().IsSet() || !writer->GetReadyEvent().GetOrCrash().IsOK()) {
-                WaitFor(writer->GetReadyEvent())
-                    .ThrowOnError();
-            }
+            WaitUntilWriterReady(writer);
 
             Y_UNUSED(writer->Write(rows));
             rowBuffer->Clear();
@@ -354,6 +376,27 @@ TFuture<void> TWritingValueConsumer::Flush()
         })
         .AsyncVia(GetCurrentInvoker())
         .Run();
+}
+
+void TWritingValueConsumer::Write(IUnversionedColumnarRowBatchPtr batch)
+{
+    if (IsTypeConversionEnabled_) {
+        THROW_ERROR_EXCEPTION("Type conversion is not supported for columnar writes");
+    }
+
+    auto* columnarWriter = dynamic_cast<IColumnarUnversionedWriter*>(Writer_.Get());
+    if (!columnarWriter) {
+        THROW_ERROR_EXCEPTION("Underlying writer does not support columnar writes");
+    }
+
+    YT_VERIFY(Values_.empty());
+
+    WaitFor(Flush())
+        .ThrowOnError();
+
+    WaitUntilWriterReady(Writer_);
+
+    WriteNeedsWait_ = !columnarWriter->Write(std::move(batch));
 }
 
 const TNameTablePtr& TWritingValueConsumer::GetNameTable() const

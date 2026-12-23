@@ -28,6 +28,7 @@
 #include <library/cpp/string_utils/base64/base64.h>
 
 #include <atomic>
+#include <mutex>
 #include <util/digest/murmur.h>
 #include <util/stream/zlib.h>
 
@@ -81,9 +82,19 @@ void ReadMessagesAndAssertOrderedBySeqNo(TTopicClient& client,
         ui64 SeqNo;
         std::string Data;
     };
-    std::vector<TMessageInfo> messages;
-    messages.reserve(expectedCount);
-    NThreading::TPromise<void> donePromise = NThreading::NewPromise<void>();
+    // Handlers may still run after Close(); keep shared ownership so late callbacks are safe.
+    struct TState {
+        std::mutex Lock;
+        std::vector<TMessageInfo> Messages;
+        NThreading::TPromise<void> DonePromise = NThreading::NewPromise<void>();
+
+        std::vector<TMessageInfo> CopyMessages() {
+            std::lock_guard guard(Lock);
+            return Messages;
+        }
+    };
+    auto state = std::make_shared<TState>();
+    state->Messages.reserve(expectedCount);
 
     TTopicReadSettings topicSettings(topicPath);
     topicSettings.ReadFromTimestamp(TInstant::Zero());
@@ -93,24 +104,30 @@ void ReadMessagesAndAssertOrderedBySeqNo(TTopicClient& client,
         .AutoPartitioningSupport(true)
         .AppendTopics(topicSettings);
 
-    readSettings.EventHandlers_.SimpleDataHandlers([&](TReadSessionEvent::TDataReceivedEvent& ev) {
+    readSettings.EventHandlers_.SimpleDataHandlers([state, expectedCount](TReadSessionEvent::TDataReceivedEvent& ev) {
+        std::lock_guard guard(state->Lock);
         for (auto& msg : ev.GetMessages()) {
-            messages.push_back(TMessageInfo{
+            if (state->Messages.size() >= expectedCount) {
+                break;
+            }
+            state->Messages.push_back(TMessageInfo{
                 msg.GetPartitionSession()->GetPartitionId(),
                 TString(msg.GetProducerId()),
                 msg.GetSeqNo(),
                 TString(msg.GetData()),
             });
         }
-        if (messages.size() >= expectedCount) {
-            donePromise.SetValue();
+        if (state->Messages.size() >= expectedCount) {
+            state->DonePromise.TrySetValue();
         }
     }, true);
 
     auto readSession = client.CreateReadSession(readSettings);
-    UNIT_ASSERT_C(donePromise.GetFuture().Wait(timeout),
-        "Expected to read " << expectedCount << " messages within " << timeout << ", got " << messages.size());
+    UNIT_ASSERT_C(state->DonePromise.GetFuture().Wait(timeout),
+        "Expected to read " << expectedCount << " messages within " << timeout);
     readSession->Close(TDuration::Seconds(5));
+
+    const auto messages = state->CopyMessages();
 
     UNIT_ASSERT_VALUES_EQUAL_C(messages.size(), expectedCount,
         "Read message count mismatch: got " << messages.size() << ", expected " << expectedCount);
@@ -216,9 +233,14 @@ void WriteBinaryProducerIdWithDirectTabletWrite(TTopicSdkTestSetup& setup,
 }
 
 static std::string FindKeyForBucket(size_t bucket, size_t bucketsCount) {
+    // Must match THashPartitionChooser / Kafka DefaultPartitioner:
+    // murmur2-32 with seed 0x9747b28c, then toPositive (& 0x7fffffff).
+    constexpr ui32 mask = 0x7FFFFFFF;
+    constexpr ui32 seed = 0x9747b28c;
     for (size_t i = 0; i < 1'000'000; ++i) {
         std::string key = "key-" + ToString(i);
-        if (MurmurHash<ui64>(key.data(), key.size()) % bucketsCount == bucket) {
+        const ui32 hash = MurmurHash<ui32>(key.data(), key.size(), seed) & mask;
+        if (hash % bucketsCount == bucket) {
             return key;
         }
     }
@@ -336,6 +358,11 @@ void WriteAndReadToEndWithRestarts(TReadSessionSettings readSettings, TWriteSess
     ReadSession->Close(TDuration::MilliSeconds(10));
 }
 
+void CreateEmptyTopic(TTopicClient& client, const TString& topicName) {
+    auto status = client.CreateTopic(topicName, TCreateTopicSettings()).GetValueSync();
+    UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToOneLineString());
+}
+
 Y_UNIT_TEST_SUITE(BasicUsage) {
     Y_UNIT_TEST(CreateTopicWithCustomName) {
         TTopicSdkTestSetup setup{TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false};
@@ -430,6 +457,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         TTopicSdkTestSetup setup{TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false};
 
         TTopicClient client(setup.MakeDriver());
+        CreateEmptyTopic(client, "deadLetterQueue-topic");
 
         TCreateTopicSettings topics;
         topics.BeginAddConsumer()
@@ -442,7 +470,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
                     .BeginCondition()
                         .MaxProcessingAttempts(11)
                     .EndCondition()
-                    .MoveAction("deadLetterQueue-topic")
+                    .MoveAction("/Root/deadLetterQueue-topic")
                 .EndDeadLetterPolicy()
             .EndAddConsumer();
 
@@ -462,7 +490,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetEnabled(), true);
         UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetCondition().GetMaxProcessingAttempts(), 11);
         UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetAction(), EDeadLetterAction::Move);
-        UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetDeadLetterQueue(), "deadLetterQueue-topic");
+        UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetDeadLetterQueue(), "/Root/deadLetterQueue-topic");
     }
 
     Y_UNIT_TEST(CreateTopicWithSharedConsumer_DeleteDeadLetterPolicy) {
@@ -586,6 +614,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         TTopicSdkTestSetup setup{TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false};
 
         TTopicClient client(setup.MakeDriver());
+        CreateEmptyTopic(client, "deadLetterQueue-topic");
 
         {
             TCreateTopicSettings topics;
@@ -596,7 +625,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
                     .KeepMessagesOrder(true)
                     .BeginDeadLetterPolicy()
                         .Enabled(true)
-                        .MoveAction("deadLetterQueue-topic")
+                        .MoveAction("/Root/deadLetterQueue-topic")
                         .BeginCondition()
                             .MaxProcessingAttempts(11)
                         .EndCondition()
@@ -607,6 +636,8 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
             UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToOneLineString());
         }
 
+        CreateEmptyTopic(client, "deadLetterQueue-topic-new");
+
         {
             TAlterTopicSettings topics;
             topics.BeginAlterConsumer()
@@ -614,7 +645,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
                     .DefaultProcessingTimeout(TDuration::Seconds(13))
                     .BeginAlterDeadLetterPolicy()
                         .Enabled(true)
-                        .AlterMoveAction("deadLetterQueue-topic-new")
+                        .AlterMoveAction("/Root/deadLetterQueue-topic-new")
                         .BeginCondition()
                             .MaxProcessingAttempts(17)
                         .EndCondition()
@@ -637,13 +668,14 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetEnabled(), true);
         UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetCondition().GetMaxProcessingAttempts(), 17);
         UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetAction(), EDeadLetterAction::Move);
-        UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetDeadLetterQueue(), "deadLetterQueue-topic-new");
+        UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetDeadLetterQueue(), "/Root/deadLetterQueue-topic-new");
     }
 
     Y_UNIT_TEST(AlterTopicWithSharedConsumer_DisableDeadLetterPolicy) {
         TTopicSdkTestSetup setup{TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false};
 
         TTopicClient client(setup.MakeDriver());
+        CreateEmptyTopic(client, "deadLetterQueue-topic");
 
         {
             TCreateTopicSettings topics;
@@ -654,7 +686,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
                     .KeepMessagesOrder(true)
                     .BeginDeadLetterPolicy()
                         .Enabled(true)
-                        .MoveAction("deadLetterQueue-topic")
+                        .MoveAction("/Root/deadLetterQueue-topic")
                         .BeginCondition()
                             .MaxProcessingAttempts(11)
                         .EndCondition()
@@ -695,13 +727,14 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetEnabled(), false);
         UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetCondition().GetMaxProcessingAttempts(), 11);
         UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetAction(), EDeadLetterAction::Move);
-        UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetDeadLetterQueue(), "deadLetterQueue-topic");
+        UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetDeadLetterQueue(), "/Root/deadLetterQueue-topic");
     }
 
     Y_UNIT_TEST(AlterTopicWithSharedConsumer_SetDeleteDeadLetterPolicy) {
         TTopicSdkTestSetup setup{TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false};
 
         TTopicClient client(setup.MakeDriver());
+        CreateEmptyTopic(client, "deadLetterQueue-topic");
 
         {
             TCreateTopicSettings topics;
@@ -776,12 +809,14 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
             UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToOneLineString());
         }
 
+        CreateEmptyTopic(client, "dlq-topic");
+
         {
             TAlterTopicSettings topics;
             topics.BeginAlterConsumer()
                     .ConsumerName("shared_consumer_name")
                     .BeginAlterDeadLetterPolicy()
-                        .SetMoveAction("dlq-topic")
+                        .SetMoveAction("/Root/dlq-topic")
                     .EndAlterDeadLetterPolicy()
                 .EndAlterConsumer();
             auto status = client.AlterTopic("topic_name", topics).GetValueSync();
@@ -801,13 +836,14 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetEnabled(), true);
         UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetCondition().GetMaxProcessingAttempts(), 11);
         UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetAction(), EDeadLetterAction::Move);
-        UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetDeadLetterQueue(), "dlq-topic");
+        UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetDeadLetterQueue(), "/Root/dlq-topic");
     }
 
     Y_UNIT_TEST(AlterTopicWithSharedConsumer_AlterMoveDeadLetterPolicy) {
         TTopicSdkTestSetup setup{TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false};
 
         TTopicClient client(setup.MakeDriver());
+        CreateEmptyTopic(client, "dlq-topic");
 
         {
             TCreateTopicSettings topics;
@@ -818,7 +854,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
                     .KeepMessagesOrder(true)
                     .BeginDeadLetterPolicy()
                         .Enabled(true)
-                        .MoveAction("dlq-topic")
+                        .MoveAction("/Root/dlq-topic")
                         .BeginCondition()
                             .MaxProcessingAttempts(11)
                         .EndCondition()
@@ -829,12 +865,14 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
             UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToOneLineString());
         }
 
+        CreateEmptyTopic(client, "dlq-topic-new");
+
         {
             TAlterTopicSettings topics;
             topics.BeginAlterConsumer()
                     .ConsumerName("shared_consumer_name")
                     .BeginAlterDeadLetterPolicy()
-                        .AlterMoveAction("dlq-topic-new")
+                        .AlterMoveAction("/Root/dlq-topic-new")
                     .EndAlterDeadLetterPolicy()
                 .EndAlterConsumer();
             auto status = client.AlterTopic("topic_name", topics).GetValueSync();
@@ -854,7 +892,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetEnabled(), true);
         UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetCondition().GetMaxProcessingAttempts(), 11);
         UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetAction(), EDeadLetterAction::Move);
-        UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetDeadLetterQueue(), "dlq-topic-new");
+        UNIT_ASSERT_VALUES_EQUAL(c.GetDeadLetterPolicy().GetDeadLetterQueue(), "/Root/dlq-topic-new");
     }
 
     Y_UNIT_TEST(AlterTopicWithSharedConsumer_DeleteDeadLetterPolicy_AlterMoveDeadLetterPolicy) {
@@ -1589,6 +1627,176 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         UNIT_ASSERT_C(producer->Close(TDuration::Seconds(30)).IsSuccess(), "Failed to close producer");
     }
 
+    Y_UNIT_TEST(Producer_RetryTransactionAfterPartitionSplit) {
+        auto settings = TTopicSdkTestSetup::MakeServerSettings();
+        settings.PQConfig.SetUseSrcIdMetaMappingInFirstClass(true);
+        TTopicSdkTestSetup setup{TEST_CASE_NAME, settings, false};
+        setup.CreateTopicWithAutoscale(TEST_TOPIC, TEST_CONSUMER, 1, 2);
+
+        auto client = setup.MakeClient();
+        const auto topicPath = setup.GetTopicPath(TEST_TOPIC);
+        auto tableClient = setup.MakeTableClient();
+        auto sessionResult = tableClient.CreateSession().GetValueSync();
+        UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+        auto session = sessionResult.GetSession();
+
+        TProducerSettings writeSettings;
+        writeSettings.Path(topicPath).Codec(ECodec::RAW);
+        writeSettings.ProducerIdPrefix("transactional_split_producer")
+            .PartitionChooserStrategy(TProducerSettings::EPartitionChooserStrategy::Bound)
+            .PartitioningKeyHasher([](std::string_view key) { return std::string(key); })
+            .MaxBlockTimeout(TDuration::Seconds(30));
+
+        const std::string payload = "transactional message";
+        const auto stageTransaction = [&] {
+            auto begin = session.BeginTransaction().GetValueSync();
+            UNIT_ASSERT_C(begin.IsSuccess(), begin.GetIssues().ToString());
+            auto tx = begin.GetTransaction();
+            auto producer = client.CreateProducer(writeSettings);
+            for (ui64 seqNo = 1; seqNo <= 2; ++seqNo) {
+                auto message = CreateMessage(payload, "z", seqNo);
+                message.Tx(tx);
+                UNIT_ASSERT_C(producer->Write(std::move(message)).IsQueued(), "Failed to queue transactional message");
+            }
+            auto flush = producer->Flush();
+            UNIT_ASSERT_C(flush.Wait(TDuration::Seconds(30)), "Timed out waiting for transactional writes");
+            UNIT_ASSERT_C(flush.GetValue().IsSuccess(), "Failed to flush transactional writes");
+            UNIT_ASSERT_C(producer->Close(TDuration::Seconds(30)).IsSuccess(), "Failed to close producer");
+            return tx;
+        };
+
+        auto tx = stageTransaction();
+        ui64 schemaTxId = 1006;
+        NKikimr::NPQ::NTest::SplitPartition(setup, schemaTxId, 0, "m");
+
+        auto commit = tx.Commit().GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(commit.GetStatus(), EStatus::ABORTED, commit.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(commit.GetIssues().ToString(), "Partition 0 is inactive");
+
+        auto retry = stageTransaction();
+        auto retryCommit = retry.Commit().GetValueSync();
+        UNIT_ASSERT_C(retryCommit.IsSuccess(), retryCommit.GetIssues().ToString());
+
+        auto describe = client.DescribeTopic(topicPath, TDescribeTopicSettings().IncludeStats(true)).GetValueSync();
+        UNIT_ASSERT_C(describe.IsSuccess(), describe.GetIssues().ToString());
+        const auto& partitions = describe.GetTopicDescription().GetPartitions();
+        UNIT_ASSERT_VALUES_EQUAL(partitions.size(), 3);
+        for (const auto& partition : partitions) {
+            const auto& stats = partition.GetPartitionStats();
+            UNIT_ASSERT(stats);
+            // Only the child containing key "z" should have any committed messages.
+            const bool receivesRetry = partition.GetActive() && partition.GetFromBound().value_or("") == "m";
+            UNIT_ASSERT_VALUES_EQUAL_C(stats->GetEndOffset(), receivesRetry ? 2u : 0u,
+                "Unexpected end offset in partition " << partition.GetPartitionId());
+        }
+        ReadMessagesAndAssertOrderedBySeqNo(client, topicPath, setup.GetConsumerName(), payload, 2);
+    }
+
+    Y_UNIT_TEST(Producer_TransactionsAcrossChildPartitions) {
+        auto settings = TTopicSdkTestSetup::MakeServerSettings();
+        settings.PQConfig.SetUseSrcIdMetaMappingInFirstClass(true);
+        TTopicSdkTestSetup setup{TEST_CASE_NAME, settings, false};
+        setup.CreateTopicWithAutoscale(TEST_TOPIC, TEST_CONSUMER, 1, 2);
+
+        auto client = setup.MakeClient();
+        const auto topicPath = setup.GetTopicPath(TEST_TOPIC);
+        auto tableClient = setup.MakeTableClient();
+        auto sessionResult = tableClient.CreateSession().GetValueSync();
+        UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+        auto session = sessionResult.GetSession();
+
+        TProducerSettings writeSettings;
+        writeSettings.Path(topicPath).Codec(ECodec::RAW);
+        writeSettings.ProducerIdPrefix("transactional_child_partitions_producer")
+            .PartitionChooserStrategy(TProducerSettings::EPartitionChooserStrategy::Bound)
+            .PartitioningKeyHasher([](std::string_view key) { return std::string(key); })
+            .MaxBlockTimeout(TDuration::Seconds(30));
+        auto producer = client.CreateProducer(writeSettings);
+
+        constexpr ui64 parentId = 0;
+        const std::string leftKey = "a";
+        const std::string rightKey = "z";
+        const std::string boundary = "m";
+        const auto writePair = [&](ui64 firstSeqNo, TTransactionBase* tx) {
+            const auto write = [&](const std::string& key, ui64 seqNo) {
+                // Store the key as the payload so the reader can verify its route.
+                auto message = CreateMessage(key, key, seqNo);
+                if (tx) {
+                    message.Tx(*tx);
+                }
+                UNIT_ASSERT_C(producer->Write(std::move(message)).IsQueued(), "Failed to queue " << key << " seqNo " << seqNo);
+            };
+            write(leftKey, firstSeqNo);
+            write(rightKey, firstSeqNo + 1);
+            auto flush = producer->Flush();
+            UNIT_ASSERT_C(flush.Wait(TDuration::Seconds(30)), "Timed out waiting for writes");
+            UNIT_ASSERT_C(flush.GetValue().IsSuccess(), "Failed to flush writes");
+        };
+        const auto commitPair = [&](ui64 firstSeqNo) {
+            auto begin = session.BeginTransaction().GetValueSync();
+            UNIT_ASSERT_C(begin.IsSuccess(), begin.GetIssues().ToString());
+            auto tx = begin.GetTransaction();
+            writePair(firstSeqNo, &tx);
+            auto commit = tx.Commit().GetValueSync();
+            UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
+        };
+
+        commitPair(1);
+        ui64 schemaTxId = 1006;
+        NKikimr::NPQ::NTest::SplitPartition(setup, schemaTxId, parentId, TString(boundary));
+        // Let the live producer discover the split before opening the next transaction.
+        writePair(3, nullptr);
+        commitPair(5);
+        commitPair(7);
+        UNIT_ASSERT_C(producer->Close(TDuration::Seconds(30)).IsSuccess(), "Failed to close producer");
+
+        auto describe = client.DescribeTopic(topicPath, TDescribeTopicSettings().IncludeStats(true)).GetValueSync();
+        UNIT_ASSERT_C(describe.IsSuccess(), describe.GetIssues().ToString());
+        const auto& partitions = describe.GetTopicDescription().GetPartitions();
+        UNIT_ASSERT_VALUES_EQUAL(partitions.size(), 3u);
+        std::map<std::string, ui64> childByKey;
+        for (const auto& partition : partitions) {
+            const auto& stats = partition.GetPartitionStats();
+            UNIT_ASSERT(stats);
+            const auto partitionId = partition.GetPartitionId();
+            if (partitionId == parentId) {
+                UNIT_ASSERT(!partition.GetActive());
+                UNIT_ASSERT_VALUES_EQUAL(stats->GetEndOffset(), 2u);
+                continue;
+            }
+            UNIT_ASSERT(partition.GetActive());
+            UNIT_ASSERT_EQUAL(partition.GetParentPartitionIds(), (std::vector<uint64_t>{parentId}));
+            UNIT_ASSERT_VALUES_EQUAL(stats->GetEndOffset(), 3u);
+            if (partition.GetToBound() == boundary) {
+                UNIT_ASSERT(childByKey.emplace(leftKey, partitionId).second);
+            } else {
+                UNIT_ASSERT(partition.GetFromBound() == boundary);
+                UNIT_ASSERT(childByKey.emplace(rightKey, partitionId).second);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(childByKey.size(), 2u);
+
+        const std::map<std::pair<ui64, std::string>, std::vector<ui64>> expected = {
+            {{parentId, leftKey}, {1}},
+            {{parentId, rightKey}, {2}},
+            {{childByKey.at(leftKey), leftKey}, {3, 5, 7}},
+            {{childByKey.at(rightKey), rightKey}, {4, 6, 8}},
+        };
+        std::map<std::pair<ui64, std::string>, std::vector<ui64>> actual;
+        size_t count = 0;
+        auto read = setup.Read(topicPath, setup.GetConsumerName(), [&](TReadSessionEvent::TDataReceivedEvent& event) {
+            for (const auto& message : event.GetMessages()) {
+                actual[{message.GetPartitionSession()->GetPartitionId(), message.GetData()}].push_back(message.GetSeqNo());
+                ++count;
+            }
+            event.Commit();
+            return count < 8;
+        }, std::nullopt, TDuration::Seconds(30));
+        UNIT_ASSERT_C(!read.Timeout, "Committed records read: " << count);
+        UNIT_ASSERT_VALUES_EQUAL(count, 8u);
+        UNIT_ASSERT_EQUAL(actual, expected);
+    }
+
     Y_UNIT_TEST(Producer_CloseTimeout) {
         TTopicSdkTestSetup setup{TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false};
         setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 3);
@@ -1675,11 +1883,15 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         };
 
         {
-            writeMessage(producer1, msgData, 1);
-            writeMessage(producer1, msgData, 2);
+            // KLL can split a partition written by one producer if it uses different keys.
+            // Keep this phase on a single key so that no split is expected.
+            for (ui64 seqNo = 1; seqNo <= 2; ++seqNo) {
+                UNIT_ASSERT_C(producer1->Write(CreateMessage(msgData, "lalala", seqNo)).IsQueued(), "Failed to write message");
+            }
+            UNIT_ASSERT_C(producer1->Flush().GetValueSync().IsSuccess(), "Failed to flush producer1");
             Sleep(TDuration::Seconds(5));
             auto d = client.DescribeTopic(TEST_TOPIC).GetValueSync();
-            UNIT_ASSERT_EQUAL(d.GetTopicDescription().GetPartitions().size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(d.GetTopicDescription().GetPartitions().size(), 2);
         }
 
         {
@@ -1977,6 +2189,49 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         UNIT_ASSERT(producer->Close(TDuration::Seconds(1)).IsSuccess());
     }
 
+    Y_UNIT_TEST(Producer_WriteAfterSmallSessionIdleTimeout) {
+        auto settings = TTopicSdkTestSetup::MakeServerSettings();
+        settings.PQConfig.SetUseSrcIdMetaMappingInFirstClass(true);
+        TTopicSdkTestSetup setup{TEST_CASE_NAME, settings, false};
+        TTopicClient client = setup.MakeClient();
+        setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 1);
+
+        TProducerSettings writeSettings;
+        writeSettings.Path(setup.GetTopicPath(TEST_TOPIC));
+        writeSettings.Codec(ECodec::RAW);
+        writeSettings.ProducerIdPrefix("producer_write_after_idle_timeout");
+        writeSettings.PartitionChooserStrategy(TProducerSettings::EPartitionChooserStrategy::KafkaHash);
+        writeSettings.SubSessionIdleTimeout(TDuration::MilliSeconds(500));
+        writeSettings.MaxBlockTimeout(TDuration::Zero());
+
+        auto describeResult = client.DescribeTopic(TEST_TOPIC).GetValueSync();
+        const auto& partitions = describeResult.GetTopicDescription().GetPartitions();
+        UNIT_ASSERT_EQUAL(partitions.size(), 1);
+        const auto partitionId = partitions.front().GetPartitionId();
+
+        auto producer = client.CreateProducer(writeSettings);
+        auto producerRaw = dynamic_cast<TProducer*>(producer.get());
+        auto msgData = TString(10_KB, 'a');
+
+        UNIT_ASSERT(producer->Write(TWriteMessage(partitionId, msgData)).IsQueued());
+        UNIT_ASSERT(producer->Flush().GetValueSync().IsSuccess());
+
+        for (int i = 0; i < 5; ++i) {
+            if (producerRaw->GetIdleSessionsCount() == 0 && producerRaw->GetSessionsCount() == 0) {
+                break;
+            }
+
+            Sleep(TDuration::Seconds(1));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(producerRaw->GetIdleSessionsCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(producerRaw->GetSessionsCount(), 0);
+
+        UNIT_ASSERT(producer->Write(TWriteMessage(partitionId, msgData)).IsQueued());
+        UNIT_ASSERT(producer->Flush().GetValueSync().IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(producer->GetWriteStats().MessagesWritten, 2);
+        UNIT_ASSERT(producer->Close(TDuration::Seconds(1)).IsSuccess());
+    }
+
     Y_UNIT_TEST(Producer_BlockingWrite) {
         auto settings = TTopicSdkTestSetup::MakeServerSettings();
         settings.PQConfig.SetUseSrcIdMetaMappingInFirstClass(true);
@@ -2023,6 +2278,255 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
 
         UNIT_ASSERT(producer->Write(TWriteMessage(msgData)).IsQueued());
         UNIT_ASSERT(producer->Write(TWriteMessage(msgData)).IsTimeout());
+        UNIT_ASSERT(producer->Close(TDuration::Seconds(10)).IsSuccess());
+    }
+
+    Y_UNIT_TEST(Producer_WriteThenFlush) {
+        auto settings = TTopicSdkTestSetup::MakeServerSettings();
+        settings.PQConfig.SetUseSrcIdMetaMappingInFirstClass(true);
+        TTopicSdkTestSetup setup{TEST_CASE_NAME, settings, false};
+        TTopicClient client = setup.MakeClient();
+        setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 1);
+
+        TProducerSettings writeSettings;
+        writeSettings.Path(setup.GetTopicPath(TEST_TOPIC));
+        writeSettings.Codec(ECodec::RAW);
+        writeSettings.ProducerIdPrefix("write_then_flush_producer");
+        writeSettings.PartitionChooserStrategy(TProducerSettings::EPartitionChooserStrategy::KafkaHash);
+        writeSettings.MaxBlockTimeout(TDuration::Zero());
+
+        auto producer = client.CreateProducer(writeSettings);
+        auto msgData = TString(1_KB, 'a');
+
+        UNIT_ASSERT(producer->Write(TWriteMessage(msgData)).IsQueued());
+        UNIT_ASSERT(producer->Flush().GetValueSync().IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(producer->GetWriteStats().MessagesWritten, 1);
+        UNIT_ASSERT(producer->Close(TDuration::Seconds(10)).IsSuccess());
+    }
+
+    Y_UNIT_TEST(Producer_WriteThenMultipleFlushes) {
+        auto settings = TTopicSdkTestSetup::MakeServerSettings();
+        settings.PQConfig.SetUseSrcIdMetaMappingInFirstClass(true);
+        TTopicSdkTestSetup setup{TEST_CASE_NAME, settings, false};
+        TTopicClient client = setup.MakeClient();
+        setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 1);
+
+        TProducerSettings writeSettings;
+        writeSettings.Path(setup.GetTopicPath(TEST_TOPIC));
+        writeSettings.Codec(ECodec::RAW);
+        writeSettings.ProducerIdPrefix("write_then_multiple_flushes_producer");
+        writeSettings.PartitionChooserStrategy(TProducerSettings::EPartitionChooserStrategy::KafkaHash);
+        writeSettings.MaxBlockTimeout(TDuration::Zero());
+        writeSettings.AsyncExecutionMode(true);
+
+        auto producer = client.CreateProducer(writeSettings);
+        auto msgData = TString(1_KB, 'a');
+
+        UNIT_ASSERT(producer->Write(TWriteMessage(msgData)).IsQueued());
+        auto flushFuture1 = producer->Flush();
+        auto flushFuture2 = producer->Flush();
+
+        UNIT_ASSERT(flushFuture1.GetValueSync().IsSuccess());
+        UNIT_ASSERT(flushFuture2.GetValueSync().IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(producer->GetWriteStats().MessagesWritten, 1);
+        UNIT_ASSERT(producer->Close(TDuration::Seconds(10)).IsSuccess());
+    }
+
+    Y_UNIT_TEST(Producer_FlushAfterCloseAsyncMainWorker) {
+        auto settings = TTopicSdkTestSetup::MakeServerSettings();
+        settings.PQConfig.SetUseSrcIdMetaMappingInFirstClass(true);
+        TTopicSdkTestSetup setup{TEST_CASE_NAME, settings, false};
+        TTopicClient client = setup.MakeClient();
+        setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 1);
+
+        TProducerSettings writeSettings;
+        writeSettings.Path(setup.GetTopicPath(TEST_TOPIC));
+        writeSettings.Codec(ECodec::RAW);
+        writeSettings.ProducerIdPrefix("flush_after_close_async_producer");
+        writeSettings.PartitionChooserStrategy(TProducerSettings::EPartitionChooserStrategy::KafkaHash);
+        writeSettings.MaxBlockTimeout(TDuration::Zero());
+        writeSettings.AsyncExecutionMode(true);
+
+        auto producer = client.CreateProducer(writeSettings);
+
+        UNIT_ASSERT(producer->Close(TDuration::Zero()).IsSuccess());
+
+        auto flushFuture = producer->Flush();
+        UNIT_ASSERT(flushFuture.Wait(TDuration::Seconds(1)));
+        UNIT_ASSERT(flushFuture.GetValueSync().IsSuccess());
+    }
+
+    Y_UNIT_TEST(Producer_FlushWithoutMessagesAsyncMainWorker) {
+        auto settings = TTopicSdkTestSetup::MakeServerSettings();
+        settings.PQConfig.SetUseSrcIdMetaMappingInFirstClass(true);
+        TTopicSdkTestSetup setup{TEST_CASE_NAME, settings, false};
+        TTopicClient client = setup.MakeClient();
+        setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 1);
+
+        TProducerSettings writeSettings;
+        writeSettings.Path(setup.GetTopicPath(TEST_TOPIC));
+        writeSettings.Codec(ECodec::RAW);
+        writeSettings.ProducerIdPrefix("flush_without_messages_async_producer");
+        writeSettings.PartitionChooserStrategy(TProducerSettings::EPartitionChooserStrategy::KafkaHash);
+        writeSettings.MaxBlockTimeout(TDuration::Zero());
+        writeSettings.AsyncExecutionMode(true);
+
+        auto producer = client.CreateProducer(writeSettings);
+
+        auto flushFuture = producer->Flush();
+        UNIT_ASSERT(flushFuture.Wait(TDuration::Seconds(1)));
+        UNIT_ASSERT(flushFuture.GetValueSync().IsSuccess());
+        UNIT_ASSERT(producer->Close(TDuration::Seconds(10)).IsSuccess());
+    }
+
+    Y_UNIT_TEST(Producer_WriteFlushCloseMultiplePartitionsAsyncMainWorker) {
+        constexpr ui64 messagesCount = 32;
+
+        auto settings = TTopicSdkTestSetup::MakeServerSettings();
+        settings.PQConfig.SetUseSrcIdMetaMappingInFirstClass(true);
+        TTopicSdkTestSetup setup{TEST_CASE_NAME, settings, false};
+        TTopicClient client = setup.MakeClient();
+        setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 4);
+
+        TProducerSettings writeSettings;
+        writeSettings.Path(setup.GetTopicPath(TEST_TOPIC));
+        writeSettings.Codec(ECodec::RAW);
+        writeSettings.ProducerIdPrefix("write_flush_close_multiple_partitions_async_producer");
+        writeSettings.PartitionChooserStrategy(TProducerSettings::EPartitionChooserStrategy::KafkaHash);
+        writeSettings.MaxBlockTimeout(TDuration::Zero());
+        writeSettings.AsyncExecutionMode(true);
+
+        auto producer = client.CreateProducer(writeSettings);
+        auto msgData = TString(1_KB, 'a');
+
+        for (ui64 i = 0; i < messagesCount; ++i) {
+            TWriteMessage message("key-" + ToString(i), msgData);
+            UNIT_ASSERT_C(producer->Write(std::move(message)).IsQueued(), "Failed to write message " << i);
+        }
+
+        UNIT_ASSERT(producer->Flush().GetValueSync().IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(producer->GetWriteStats().MessagesWritten, messagesCount);
+        UNIT_ASSERT(producer->Close(TDuration::Seconds(10)).IsSuccess());
+    }
+
+    Y_UNIT_TEST(Producer_WriteAfterCloseAsyncMainWorker) {
+        auto settings = TTopicSdkTestSetup::MakeServerSettings();
+        settings.PQConfig.SetUseSrcIdMetaMappingInFirstClass(true);
+        TTopicSdkTestSetup setup{TEST_CASE_NAME, settings, false};
+        TTopicClient client = setup.MakeClient();
+        setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 1);
+
+        TProducerSettings writeSettings;
+        writeSettings.Path(setup.GetTopicPath(TEST_TOPIC));
+        writeSettings.Codec(ECodec::RAW);
+        writeSettings.ProducerIdPrefix("write_after_close_async_producer");
+        writeSettings.PartitionChooserStrategy(TProducerSettings::EPartitionChooserStrategy::KafkaHash);
+        writeSettings.MaxBlockTimeout(TDuration::Zero());
+        writeSettings.AsyncExecutionMode(true);
+
+        auto producer = client.CreateProducer(writeSettings);
+
+        UNIT_ASSERT(producer->Close(TDuration::Zero()).IsSuccess());
+
+        auto writeResult = producer->Write(TWriteMessage(TString(1_KB, 'a')));
+        UNIT_ASSERT(writeResult.IsError());
+        UNIT_ASSERT_VALUES_EQUAL(writeResult.ErrorMessage, "producer is closed");
+    }
+
+    Y_UNIT_TEST(Producer_ConcurrentZeroTimeoutWrites) {
+        constexpr size_t writersCount = 16;
+
+        auto settings = TTopicSdkTestSetup::MakeServerSettings();
+        settings.PQConfig.SetUseSrcIdMetaMappingInFirstClass(true);
+        TTopicSdkTestSetup setup{TEST_CASE_NAME, settings, false};
+        TTopicClient client = setup.MakeClient();
+        setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 4);
+
+        TProducerSettings writeSettings;
+        writeSettings.Path(setup.GetTopicPath(TEST_TOPIC));
+        writeSettings.Codec(ECodec::RAW);
+        writeSettings.ProducerIdPrefix("concurrent_zero_timeout_producer");
+        writeSettings.PartitionChooserStrategy(TProducerSettings::EPartitionChooserStrategy::KafkaHash);
+        writeSettings.MaxMemoryUsage(10_MB);
+        writeSettings.MaxBlockTimeout(TDuration::Zero());
+
+        auto producer = client.CreateProducer(writeSettings);
+        auto msgData = TString(1_KB, 'a');
+        std::atomic<bool> start = false;
+        std::vector<std::thread> threads;
+        std::vector<std::optional<TWriteResult>> results(writersCount);
+
+        threads.reserve(writersCount);
+        for (size_t i = 0; i < writersCount; ++i) {
+            threads.emplace_back([&, i] {
+                while (!start.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                results[i] = producer->Write(TWriteMessage(msgData));
+            });
+        }
+
+        start.store(true, std::memory_order_release);
+        for (auto& thread : threads) {
+            thread.join();
+        }
+
+        for (const auto& result : results) {
+            UNIT_ASSERT(result.has_value());
+            UNIT_ASSERT_C(result->IsQueued(), "Unexpected write status: " << static_cast<int>(result->Status));
+        }
+
+        UNIT_ASSERT(producer->Flush().GetValueSync().IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(producer->GetWriteStats().MessagesWritten, writersCount);
+        UNIT_ASSERT(producer->Close(TDuration::Seconds(10)).IsSuccess());
+    }
+
+    Y_UNIT_TEST(Producer_ConcurrentZeroTimeoutWritesAsyncMainWorker) {
+        constexpr size_t writersCount = 16;
+
+        auto settings = TTopicSdkTestSetup::MakeServerSettings();
+        settings.PQConfig.SetUseSrcIdMetaMappingInFirstClass(true);
+        TTopicSdkTestSetup setup{TEST_CASE_NAME, settings, false};
+        TTopicClient client = setup.MakeClient();
+        setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 4);
+
+        TProducerSettings writeSettings;
+        writeSettings.Path(setup.GetTopicPath(TEST_TOPIC));
+        writeSettings.Codec(ECodec::RAW);
+        writeSettings.ProducerIdPrefix("concurrent_zero_timeout_async_producer");
+        writeSettings.PartitionChooserStrategy(TProducerSettings::EPartitionChooserStrategy::KafkaHash);
+        writeSettings.MaxMemoryUsage(10_MB);
+        writeSettings.MaxBlockTimeout(TDuration::Zero());
+        writeSettings.AsyncExecutionMode(true);
+
+        auto producer = client.CreateProducer(writeSettings);
+        auto msgData = TString(1_KB, 'a');
+        std::atomic<bool> start = false;
+        std::vector<std::thread> threads;
+        std::vector<std::optional<TWriteResult>> results(writersCount);
+
+        threads.reserve(writersCount);
+        for (size_t i = 0; i < writersCount; ++i) {
+            threads.emplace_back([&, i] {
+                while (!start.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                results[i] = producer->Write(TWriteMessage(msgData));
+            });
+        }
+
+        start.store(true, std::memory_order_release);
+        for (auto& thread : threads) {
+            thread.join();
+        }
+
+        for (const auto& result : results) {
+            UNIT_ASSERT(result.has_value());
+            UNIT_ASSERT_C(result->IsQueued(), "Unexpected write status: " << static_cast<int>(result->Status));
+        }
+
+        UNIT_ASSERT(producer->Flush().GetValueSync().IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(producer->GetWriteStats().MessagesWritten, writersCount);
         UNIT_ASSERT(producer->Close(TDuration::Seconds(10)).IsSuccess());
     }
 } // Y_UNIT_TEST_SUITE(BasicUsage)

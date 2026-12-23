@@ -5,6 +5,7 @@
 
 namespace NKikimrPQ {
 class TPQTabletConfig;
+class TEvSubDomainStatus;
 }
 
 namespace NPersQueue {
@@ -35,9 +36,10 @@ NActors::IActor* CreatePartitionActor(ui64 tabletId,
                                       bool isServerless,
                                       const NKikimrPQ::TPQTabletConfig& config,
                                       const std::shared_ptr<TTabletCountersBase>& counters,
-                                      bool SubDomainOutOfSpace,
+                                      const NKikimrPQ::TEvSubDomainStatus& subDomainStatus,
                                       ui32 numChannels,
                                       const NActors::TActorId& writeQuoterActorId,
+                                      const NActors::TActorId& batchProcessorActorId,
                                       TIntrusivePtr<NJaegerTracing::TSamplingThrottlingControl> samplingControl,
                                       bool newPartition = false);
 

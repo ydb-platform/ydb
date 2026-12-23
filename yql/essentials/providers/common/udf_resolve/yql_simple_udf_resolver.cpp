@@ -7,7 +7,6 @@
 #include <yql/essentials/minikql/mkql_type_builder.h>
 #include <yql/essentials/minikql/mkql_program_builder.h>
 #include <yql/essentials/minikql/mkql_utils.h>
-#include <yql/essentials/minikql/computation/mkql_computation_node.h>
 
 #include <yql/essentials/utils/time_provider.h>
 
@@ -53,13 +52,15 @@ public:
     }
 
     bool LoadMetadata(const TVector<TImport*>& imports,
-                      const TVector<TFunction*>& functions, TExprContext& ctx, NUdf::ELogLevel logLevel, THoldingFileStorage& storage) const override {
+                      const TVector<TFunction*>& functions, TExprContext& ctx, NUdf::ELogLevel logLevel,
+                      THoldingFileStorage& storage, const NUdf::ISecureParamsProvider* secureParamsProvider) const override {
         with_lock (Lock_) {
             bool hasErrors = false;
             THashSet<TString> requiredModules;
             for (auto udfPtr : functions) {
                 auto& udf = *udfPtr;
-                TStringBuf moduleName, funcName;
+                TStringBuf moduleName;
+                TStringBuf funcName;
                 if (!SplitUdfName(udf.Name, moduleName, funcName) || moduleName.empty() || funcName.empty()) {
                     ctx.AddError(TIssue(udf.Pos, TStringBuilder() << "Incorrect format of function name: " << udf.Name));
                     hasErrors = true;
@@ -133,7 +134,7 @@ public:
                 }
             }
 
-            hasErrors = !LoadFunctionsMetadata(functions, *newRegistry, TypeInfoHelper_, ctx, logLevel) || hasErrors;
+            hasErrors = !LoadFunctionsMetadata(functions, *newRegistry, TypeInfoHelper_, ctx, logLevel, secureParamsProvider) || hasErrors;
             return !hasErrors;
         }
     }
@@ -166,7 +167,8 @@ IUdfResolver::TPtr CreateSimpleUdfResolver(
 bool LoadFunctionsMetadata(const TVector<IUdfResolver::TFunction*>& functions,
                            const NKikimr::NMiniKQL::IFunctionRegistry& functionRegistry,
                            NUdf::ITypeInfoHelper::TPtr typeInfoHelper,
-                           TExprContext& ctx, NUdf::ELogLevel logLevel) {
+                           TExprContext& ctx, NUdf::ELogLevel logLevel,
+                           const NUdf::ISecureParamsProvider* secureParamsProvider) {
     bool hasErrors = false;
     TScopedAlloc alloc(__LOCATION__);
     TTypeEnvironment env(alloc);
@@ -198,8 +200,6 @@ bool LoadFunctionsMetadata(const TVector<IUdfResolver::TFunction*>& functions,
                 }
             }
 
-            auto secureParamsProvider = MakeSimpleSecureParamsProvider(udf.SecureParams);
-
             auto logProvider = NUdf::MakeLogProvider(
                 [&](const NUdf::TStringRef& component, NUdf::ELogLevel level, const NUdf::TStringRef& message) {
                     udf.Messages.push_back(TStringBuilder() << GetTimeProvider()->Now() << " " << component << " [" << level << "] " << message);
@@ -207,8 +207,8 @@ bool LoadFunctionsMetadata(const TVector<IUdfResolver::TFunction*>& functions,
                 logLevel);
 
             TFunctionTypeInfo funcInfo;
-            auto status = functionRegistry.FindFunctionTypeInfo(udf.LangVer, env, typeInfoHelper, nullptr,
-                                                                udf.Name, mkqlUserType, udf.TypeConfig, NUdf::IUdfModule::TFlags::TypesOnly, NUdf::TSourcePosition(), secureParamsProvider.get(),
+            auto status = functionRegistry.FindFunctionTypeInfo(udf.LangVer, *udf.RuntimeSettings, env, typeInfoHelper, /*countersProvider=*/nullptr,
+                                                                udf.Name, mkqlUserType, udf.TypeConfig, NUdf::IUdfModule::TFlags::TypesOnly, NUdf::TSourcePosition(), secureParamsProvider,
                                                                 logProvider.Get(), &funcInfo);
             if (!status.IsOk()) {
                 ctx.AddError(TIssue(udf.Pos, TStringBuilder() << "Failed to find UDF function: " << udf.Name

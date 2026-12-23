@@ -57,6 +57,8 @@ struct TEvTablet {
         EvFollowerDetached, // from leader to user tablet when a follower is removed
         EvCompleteRecoveryBoot, // from user tablet to sys tablet
         EvSnapshotConfirmed, // from sys tablet to user tablet
+        EvMoveData,
+        EvMoveDataResponse,
 
         EvCommit = EvBoot + 512,
         EvAux,
@@ -92,6 +94,7 @@ struct TEvTablet {
         EvFollowerListRefresh, // from guardian to leader
         EvReserved_00,
         EvFollowerGcAck, // from follower to leader
+        EvFollowerReady, // from follower to leader
 
         // from leader to follower
         EvFollowerUpdate = EvBoot + 2560,
@@ -574,6 +577,11 @@ struct TEvTablet {
         {}
     };
 
+    static void SetReadyFollower(NKikimrTabletBase::TReadyFollower* ready, ui32 followerId, const TActorId& userActorId) {
+        ActorIdToProto(userActorId, ready->MutableUserActorId());
+        ready->SetFollowerId(followerId);
+    }
+
     struct TEvFollowerAttach : public TEventPB<TEvFollowerAttach, NKikimrTabletBase::TEvFollowerAttach, EvFollowerAttach> {
         TEvFollowerAttach()
         {}
@@ -582,6 +590,16 @@ struct TEvTablet {
         {
             Record.SetTabletId(tabletId);
             Record.SetFollowerAttempt(followerAttempt);
+        }
+    };
+
+    struct TEvFollowerReady : TEventPB<TEvFollowerReady, NKikimrTabletBase::TEvFollowerReady, EvFollowerReady> {
+        TEvFollowerReady() = default;
+
+        TEvFollowerReady(ui64 tabletId, ui32 followerAttempt, ui32 followerId, const TActorId& userTablet) {
+            Record.SetTabletId(tabletId);
+            Record.SetFollowerAttempt(followerAttempt);
+            SetReadyFollower(Record.MutableReadyFollower(), followerId, userTablet);
         }
     };
 
@@ -842,6 +860,8 @@ struct TEvTablet {
     struct TEvGetCountersResponse : TEventPB<TEvGetCountersResponse, NKikimrTabletBase::TEvGetCountersResponse, EvGetCountersResponse> {};
 
     struct TEvCutTabletHistory : TEventPB<TEvCutTabletHistory, NKikimrTabletBase::TEvCutTabletHistory, EvCutTabletHistory> {
+        using TBase = TEventPB<TEvCutTabletHistory, NKikimrTabletBase::TEvCutTabletHistory, EvCutTabletHistory>;
+        using TBase::TBase;
         TEvCutTabletHistory() = default;
     };
 
@@ -910,10 +930,12 @@ struct TEvTablet {
     struct TEvConfirmLeader : TEventLocal<TEvConfirmLeader, EvConfirmLeader> {
         ui64 TabletID;
         ui32 Generation;
+        TDuration LeaseDuration; // of the lease being confirmed, counted from the moment this request is sent
 
-        TEvConfirmLeader(ui64 tabletId, ui32 generation)
+        TEvConfirmLeader(ui64 tabletId, ui32 generation, TDuration leaseDuration = {})
             : TabletID(tabletId)
             , Generation(generation)
+            , LeaseDuration(leaseDuration)
         {}
     };
 
@@ -978,6 +1000,29 @@ struct TEvTablet {
         {}
 
         EMode Mode;
+    };
+
+    struct TEvMoveData : TEventPB<TEvMoveData, NKikimrTabletBase::TEvMoveData, EvMoveData> {
+        TEvMoveData() = default;
+
+        explicit TEvMoveData(const std::vector<ui32>& groups) {
+            Record.MutableGroups()->Assign(groups.begin(), groups.end());
+        }
+    };
+
+    struct TEvMoveDataResponse : TEventPB<TEvMoveDataResponse, NKikimrTabletBase::TEvMoveDataResponse, EvMoveDataResponse> {
+        using EStatus = NKikimrTabletBase::TEvMoveDataResponse::EStatus;
+
+        TEvMoveDataResponse() = default;
+
+        TEvMoveDataResponse(
+                ui64 tabletId,
+                EStatus status,
+                const TString& errorReason = {}) {
+            Record.SetTabletId(tabletId);
+            Record.SetStatus(status);
+            Record.SetErrorReason(errorReason);
+        }
     };
 };
 

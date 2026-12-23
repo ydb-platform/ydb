@@ -6,7 +6,11 @@ checkstyle {
 }
 
 tasks.withType<Checkstyle>() {
-    exclude("**/codegen.collect**")
+    maxHeapSize.set("1G")
+    exclude(
+        "**/codegen.collect/**",
+        "**/generated/**"
+    )
 }
 
 tasks.named("compileJava") {
@@ -16,6 +20,5 @@ tasks.named("compileJava") {
 tasks.named("compileTestJava") {
     finalizedBy("checkstyleTest")
 }
-
 {# empty line #}
 {%- endif -%}

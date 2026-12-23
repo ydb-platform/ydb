@@ -129,9 +129,9 @@ void TPingableTransaction::Ping() const
     RawClient_->PingTransaction(TransactionId_);
 }
 
-void TPingableTransaction::Commit()
+void TPingableTransaction::Commit(const TCommitTransactionOptions& options)
 {
-    Stop(EStopAction::Commit);
+    Stop(EStopAction::Commit, options);
 }
 
 void TPingableTransaction::Abort()
@@ -144,7 +144,7 @@ void TPingableTransaction::Detach()
     Stop(EStopAction::Detach);
 }
 
-void TPingableTransaction::Stop(EStopAction action)
+void TPingableTransaction::Stop(EStopAction action, const TCommitTransactionOptions& commitOptions)
 {
     if (Finalized_) {
         return;
@@ -161,8 +161,8 @@ void TPingableTransaction::Stop(EStopAction action)
         case EStopAction::Commit:
             NDetail::RequestWithRetry<void>(
                 ClientRetryPolicy_->CreatePolicyForGenericRequest(),
-                [this] (TMutationId& mutationId) {
-                    RawClient_->CommitTransaction(mutationId, TransactionId_);
+                [this, &commitOptions] (TMutationId& mutationId) {
+                    RawClient_->CommitTransaction(mutationId, TransactionId_, commitOptions);
                 });
             break;
         case EStopAction::Abort:
@@ -188,7 +188,7 @@ TYPath Snapshot(
     const TTransactionId& transactionId,
     const TYPath& path)
 {
-    auto lockId = NDetail::RequestWithRetry<TLockId>(
+    auto lockResult = NDetail::RequestWithRetry<TRawLockResult>(
         clientRetryPolicy->CreatePolicyForGenericRequest(),
         [&rawClient, &transactionId, &path] (TMutationId& mutationId) {
             return rawClient->Lock(
@@ -198,12 +198,16 @@ TYPath Snapshot(
                 ELockMode::LM_SNAPSHOT);
         });
 
+    if (lockResult.NodeId) {
+        return "#" + GetGuidAsString(lockResult.NodeId);
+    }
+
     auto lockedNodeId = NDetail::RequestWithRetry<TNode>(
         clientRetryPolicy->CreatePolicyForGenericRequest(),
-        [&rawClient, &transactionId, &lockId] (TMutationId /*mutationId*/) {
+        [&rawClient, &transactionId, &lockResult] (TMutationId /*mutationId*/) {
             return rawClient->Get(
                 transactionId,
-                ::TStringBuilder() << '#' << GetGuidAsString(lockId) << "/@node_id");
+                ::TStringBuilder() << '#' << GetGuidAsString(lockResult.LockId) << "/@node_id");
         });
     return "#" + lockedNodeId.AsString();
 }

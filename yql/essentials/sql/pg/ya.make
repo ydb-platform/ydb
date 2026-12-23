@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 PROVIDES(
     yql_pg_sql_translator
@@ -6,6 +6,7 @@ PROVIDES(
 
 PEERDIR(
     yql/essentials/ast
+    yql/essentials/core/langver
     yql/essentials/core/sql_types
     yql/essentials/parser/pg_catalog
     yql/essentials/minikql
@@ -35,7 +36,10 @@ CFLAGS(
 )
 ENDIF()
 
-YQL_LAST_ABI_VERSION()
+PEERDIR_FROM_POLICY(
+    ALLOW
+    toloka/analytics/programs/yql_parser
+)
 
 END()
 

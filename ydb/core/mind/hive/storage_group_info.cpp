@@ -27,7 +27,7 @@ bool TStorageGroupInfo::ReleaseAllocationUnit(const TLeaderTabletInfo::TChannel&
     return released;
 }
 
-void TStorageGroupInfo::UpdateStorageGroup(const TEvControllerSelectGroupsResult::TGroupParameters& groupParameters) {
+void TStorageGroupInfo::UpdateStorageGroup(const TGroupMetrics::TGroupParameters& groupParameters) {
     if (groupParameters.GetAssuredResources().HasIOPS()) {
         MaximumResources.IOPS = groupParameters.GetAssuredResources().GetIOPS();
     }
@@ -40,20 +40,22 @@ void TStorageGroupInfo::UpdateStorageGroup(const TEvControllerSelectGroupsResult
     GroupParameters.CopyFrom(groupParameters);
 }
 
-bool TStorageGroupInfo::IsMatchesParameters(const TGroupFilter& filter) const {
+bool TStorageGroupInfo::MatchesPlacement(const TGroupMetrics::TGroupParameters& group, const TGroupFilter& filter) {
     const auto& groupParameters = filter.GroupParameters;
-    if (groupParameters.GetStoragePoolSpecifier().GetName() != GroupParameters.GetStoragePoolName()) {
-        return false;
-    }
-    if (filter.PhysicalGroupsOnly && GroupParameters.HasPhysicalGroup() && !GroupParameters.GetPhysicalGroup()) {
-        return false;
-    }
-    if (GroupParameters.GetDecommitted()) {
+    return group.HasGroupID() && groupParameters.GetStoragePoolSpecifier().GetName() == group.GetStoragePoolName()
+        && filter.BackupPileId == TBridgePileId::FromProto(&group, &TGroupMetrics::TGroupParameters::GetBackupPileId)
+        && (!filter.PhysicalGroupsOnly || !group.HasPhysicalGroup() || group.GetPhysicalGroup())
+        && !group.GetDecommitted();
+}
+
+bool TStorageGroupInfo::IsMatchesParameters(const TGroupFilter& filter) const {
+    if (!IsActive() || !MatchesPlacement(GroupParameters, filter)) {
         return false;
     }
     if (StoragePool.GetSafeMode()) {
         return true;
     }
+    const auto& groupParameters = filter.GroupParameters;
     if (IsBalanceByIOPS() && groupParameters.HasRequiredIOPS() && groupParameters.GetRequiredIOPS() + AcquiredResources.IOPS > GetMaximumIOPS()) {
         return false;
     }
@@ -122,6 +124,10 @@ bool TStorageGroupInfo::IsBalanceByThroughput() const {
 
 bool TStorageGroupInfo::IsBalanceBySize() const {
     return StoragePool.IsBalanceBySize();
+}
+
+bool TStorageGroupInfo::IsActive() const {
+    return !StoragePool.InactiveGroups.contains(Id);
 }
 
 }

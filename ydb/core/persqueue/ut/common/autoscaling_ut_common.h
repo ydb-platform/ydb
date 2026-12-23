@@ -46,11 +46,15 @@ ui64 SplitPartitions(NActors::TTestActorRuntime& runtime, ui64& txId, const TStr
 
 void MergePartition(TTopicSdkTestSetup& setup, ui64& txId, const ui32 partitionLeft, const ui32 partitionRight);
 
+/** Alter topic через `CreateAlterTopicOperationActor` с кастомным `IAlterTopicStrategy` (лимит сообщений/сек на партицию, см. pqconfig WriteSpeedInMessagesPerSecond). */
+void AlterTopicPartitionWriteSpeedInMessagesPerSecondViaAlterTopicStrategy(TTopicSdkTestSetup& setup, ui64 writeSpeedInMessagesPerSecond);
+
 TWriteMessage Msg(const TString& data, ui64 seqNo);
 
 TTopicSdkTestSetup CreateSetup(
     NActors::NLog::EPriority priority = NActors::NLog::PRI_DEBUG,
-    bool enableTopicPartitionSplitBasedOnKllSketch = false);
+    bool enableTopicPartitionSplitBasedOnKllSketch = false,
+    bool enableTopicPartitionSplitBasedOnMessages = false);
 
 std::shared_ptr<NYdb::NTopic::ISimpleBlockingWriteSession> CreateWriteSession(TTopicClient& client, const TString& producer, std::optional<ui32> partition = std::nullopt, TString topic = TString{TEST_TOPIC}, bool useCodec = true);
 
@@ -106,6 +110,11 @@ struct TestReadSessionSettings {
     bool AutoPartitioningSupport = true;
     std::vector<std::string> Topics = {TEST_TOPIC};
     std::optional<TDuration> ReadLag;
+    bool WithoutConsumer = false;
+    // Inclusive max_offset for the read window (Topic protocol only; PQv1
+    // cannot set max_offset). When set, the partition session is terminated
+    // once the read offset reaches max_offset + 1.
+    std::optional<ui64> MaxOffset = std::nullopt;
 };
 
 struct ITestReadSession {

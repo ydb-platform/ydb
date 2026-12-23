@@ -6,7 +6,10 @@ SRCS(
 
 PEERDIR(
     ydb/core/protos
+    ydb/core/scheme
     ydb/core/scheme_types
 )
 
 END()
+
+RECURSE_FOR_TESTS(ut)

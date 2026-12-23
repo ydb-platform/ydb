@@ -1,6 +1,41 @@
 #include <ydb/core/persqueue/ut/common/autoscaling_ut_common.h>
 
+#include <ydb/core/persqueue/public/schema/alter_topic_operation.h>
+
 namespace NKikimr::NPQ::NTest {
+
+namespace {
+
+class TAlterTopicSetPartitionWriteSpeedInMessagesStrategy : public NKikimr::NPQ::NSchema::IAlterTopicStrategy {
+public:
+    TAlterTopicSetPartitionWriteSpeedInMessagesStrategy(TString topicName, ui64 writeSpeedInMessagesPerSecond)
+        : TopicName_(std::move(topicName))
+        , WriteSpeedInMessagesPerSec_(writeSpeedInMessagesPerSecond)
+    {}
+
+    const TString& GetTopicName() const override {
+        return TopicName_;
+    }
+
+    NKikimr::NPQ::NSchema::TResult ApplyChanges(
+        const TString& /*localCluster*/,
+        const NKikimr::NPQ::NDescriber::TTopicInfo& /*topicInfo*/,
+        NKikimrSchemeOp::TModifyScheme& /*modifyScheme*/,
+        NKikimrSchemeOp::TPersQueueGroupDescription& targetConfig,
+        const NKikimrSchemeOp::TPersQueueGroupDescription& sourceConfig
+    ) override
+    {
+        NKikimr::NPQ::NSchema::CopyConfig(targetConfig, sourceConfig);
+        targetConfig.MutablePQTabletConfig()->MutablePartitionConfig()->SetWriteSpeedInMessagesPerSecond(WriteSpeedInMessagesPerSec_);
+        return {};
+    }
+
+private:
+    TString TopicName_;
+    ui64 WriteSpeedInMessagesPerSec_;
+};
+
+} // namespace
 
 using namespace NYdb::NTopic;
 using namespace NYdb::NTopic::NTests;
@@ -100,17 +135,40 @@ void MergePartition(TTopicSdkTestSetup& setup, ui64& txId, const ui32 partitionL
     DoRequest(setup, txId, scheme);
 }
 
+void AlterTopicPartitionWriteSpeedInMessagesPerSecondViaAlterTopicStrategy(TTopicSdkTestSetup& setup, ui64 writeSpeedInMessagesPerSecond) {
+    auto& runtime = setup.GetRuntime();
+    const auto parent = runtime.AllocateEdgeActor();
+    TString database(setup.GetDatabase());
+    const auto aid = runtime.Register(NKikimr::NPQ::NSchema::CreateAlterTopicOperationActor(parent, {
+        .Database = std::move(database),
+        .Strategy = std::make_unique<TAlterTopicSetPartitionWriteSpeedInMessagesStrategy>(TString{TEST_TOPIC}, writeSpeedInMessagesPerSecond),
+    }));
+    runtime.EnableScheduleForActor(aid);
+    auto reply = runtime.GrabEdgeEvent<NKikimr::NPQ::NSchema::TEvSchemaResponse>(parent, TDuration::Seconds(120));
+    UNIT_ASSERT(reply);
+    const auto& alter = *reply->Get();
+    UNIT_ASSERT_C(alter.Status == Ydb::StatusIds::SUCCESS,
+        "AlterTopicOperation (partition write speed in messages/sec): " << alter.ErrorMessage);
+}
+
 TWriteMessage Msg(const TString& data, ui64 seqNo) {
     TWriteMessage msg(data);
     msg.SeqNo(seqNo);
     return msg;
 }
 
-TTopicSdkTestSetup CreateSetup(NActors::NLog::EPriority priority, bool enableTopicPartitionSplitBasedOnKllSketch) {
+TTopicSdkTestSetup CreateSetup(
+    NActors::NLog::EPriority priority,
+    bool enableTopicPartitionSplitBasedOnKllSketch,
+    bool enableTopicPartitionSplitBasedOnMessages)
+{
     NKikimrConfig::TFeatureFlags ff;
     ff.SetEnableTopicAutopartitioningForReplication(true);
     if (enableTopicPartitionSplitBasedOnKllSketch) {
         ff.SetEnableTopicPartitionSplitBasedOnKllSketch(true);
+    }
+    if (enableTopicPartitionSplitBasedOnMessages) {
+        ff.SetEnableTopicPartitionSplitBasedOnMessages(true);
     }
 
     auto settings = TTopicSdkTestSetup::MakeServerSettings();
@@ -243,6 +301,9 @@ std::shared_ptr<TTestReadSession<SdkVersion::Topic>::TSdkReadSession> TTestReadS
     for (auto partitionId : settings.Partitions) {
         readSettings.Topics_[0].AppendPartitionIds(partitionId);
     }
+    if (settings.WithoutConsumer) {
+        readSettings.WithoutConsumer();
+    }
 
     struct MsgWrapper : public IMessage {
 
@@ -290,7 +351,7 @@ std::shared_ptr<TTestReadSession<SdkVersion::Topic>::TSdkReadSession> TTestReadS
     });
 
     readSettings.EventHandlers_.StartPartitionSessionHandler(
-            [impl=Impl]
+            [impl=Impl, maxOffset=settings.MaxOffset]
             (NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent& ev) mutable {
                 Cerr << ">>>>> " << impl->Name << " Received TStartPartitionSessionEvent message " << ev.DebugString() << Endl << Flush;
                 auto partitionId = ev.GetPartitionSession()->GetPartitionId();
@@ -299,10 +360,10 @@ std::shared_ptr<TTestReadSession<SdkVersion::Topic>::TSdkReadSession> TTestReadS
                 impl->Modify([&](std::unordered_map<TString, std::set<size_t>>& s) { s[TString{topic}].insert(partitionId); });
                 if (offset) {
                     Cerr << ">>>>> " << impl->Name << " Start reading partition " << partitionId << " from offset " << offset.value() << Endl << Flush;
-                    ev.Confirm(offset.value(), std::optional<ui64>());
+                    ev.Confirm(offset.value(), std::optional<ui64>(), maxOffset);
                 } else {
                     Cerr << ">>>>> " << impl->Name << " Start reading partition " << partitionId << " without offset" << Endl << Flush;
-                    ev.Confirm();
+                    ev.Confirm(std::nullopt, std::nullopt, maxOffset);
                 }
     });
 
@@ -361,6 +422,7 @@ std::shared_ptr<TTestReadSession<SdkVersion::PQv1>::TSdkReadSession> TTestReadSe
     for (auto partitionId : settings.Partitions) {
         readSettings.Topics_[0].PartitionGroupIds_.push_back(partitionId + 1);
     }
+    UNIT_ASSERT_VALUES_EQUAL_C(settings.WithoutConsumer, false, "Reading WithoutConsumer is not supported in PQv1");
 
     struct MsgWrapper : public IMessage {
 
@@ -641,7 +703,7 @@ THolder<NDescriber::TEvDescribeTopicsResponse> GetDescriberResponse(NActors::TTe
 ui64 GetPQRBTabletId(NActors::TTestActorRuntime& runtime, const TString& database, const TString& topic) {
     CreateDescriberActor(runtime, database, topic);
     auto result = GetDescriberResponse(runtime);
-    UNIT_ASSERT_VALUES_EQUAL(result->Topics[topic].Status, NDescriber::EStatus::SUCCESS);
+    UNIT_ASSERT_VALUES_EQUAL(result->Topics[topic].Status, NDescriber::EStatus::Success);
     return result->Topics[topic].Info->Description.GetBalancerTabletID();
 }
 

@@ -10,7 +10,7 @@ The `import s3` command starts, on the server side, the process of importing dat
 
 As opposed to the [`tools restore` command](../tools-restore.md), the `import s3` command always creates objects in entirety, so none of the imported objects (directories or tables) should already exist.
 
-If you need to import some more data to your existing S3 tables (for example, using [S3cmd](https://s3tools.org/s3cmd)), you can copy the S3 contents to the file system and use the [`tools restore`](../tools-restore.md) command.
+If you need to load additional data into existing tables from S3, you can copy the S3 contents to the file system (for example, using [S3cmd](https://s3tools.org/s3cmd)) and use the [`tools restore`](../tools-restore.md) command.
 
 ## Command line parameters {#pars}
 
@@ -46,7 +46,7 @@ Some features may not be available using the alternate syntax (like encryption a
 ### Additional parameters {#aux}
 
 | Parameter | Description |
---- | ---
+| --- | --- |
 | `--description STRING` | A text description of the operation saved in the operation history. |
 | `--retries NUM` | The number of import retries to be made by the server. The default value is 10. |
 | `--skip-checksum-validation` | Skip the validating imported objects' [checksums](../file-structure.md#checksums) step. |

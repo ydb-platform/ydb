@@ -1,5 +1,6 @@
 #include <yql/essentials/public/udf/udf_helpers.h>
 #include <yql/essentials/public/udf/udf_value_builder.h>
+#include <yql/essentials/core/langver/feature.gen.h>
 #include <yql/essentials/public/langver/yql_langver.h>
 
 #include <util/digest/murmur.h>
@@ -247,7 +248,7 @@ SIMPLE_STRICT_UDF(TArgon2, char*(TAutoMap<char*>, TAutoMap<char*>)) {
     Argon2->Hash(reinterpret_cast<const ui8*>(inputRef.Data()), inputRef.Size(),
                  reinterpret_cast<const ui8*>(saltRef.Data()), saltRef.Size(),
                  out.data(), OutSize);
-    return valueBuilder->NewString(TStringRef(reinterpret_cast<char*>(&out[0]), OutSize));
+    return valueBuilder->NewString(TStringRef(reinterpret_cast<char*>(out.data()), OutSize));
 }
 
 SIMPLE_STRICT_UDF_WITH_OPTIONAL_ARGS(TBlake2B, char*(TAutoMap<char*>, TOptional<char*>), 1) {
@@ -270,7 +271,7 @@ SIMPLE_STRICT_UDF_WITH_OPTIONAL_ARGS(TBlake2B, char*(TAutoMap<char*>, TOptional<
     std::array<ui8, OutSize> out;
     blake2b->Update(inputRef.Data(), inputRef.Size());
     blake2b->Final(out.data(), OutSize);
-    return valueBuilder->NewString(TStringRef(reinterpret_cast<char*>(&out[0]), OutSize));
+    return valueBuilder->NewString(TStringRef(reinterpret_cast<char*>(out.data()), OutSize));
 }
 
 SIMPLE_STRICT_UDF(TSipHash, ui64(ui64, ui64, TAutoMap<char*>)) {
@@ -367,6 +368,12 @@ private:
     }
 };
 
+SIMPLE_STRICT_UDF_OPTIONS(TCrc32, ui32(TAutoMap<char*>), builder.SetMinLangVer(NYql::NFeature::SparkDigestFuncs.MinLangVer);) {
+    Y_UNUSED(valueBuilder);
+    const auto& inputRef = args[0].AsStringRef();
+    return TUnboxedValuePod(crc32(inputRef.Data(), inputRef.Size()));
+}
+
 SIMPLE_STRICT_UDF(TSuperFastHash, ui32(TAutoMap<char*>)) {
     Y_UNUSED(valueBuilder);
     const auto& inputRef = args[0].AsStringRef();
@@ -384,6 +391,16 @@ SIMPLE_STRICT_UDF(TSha1, char*(TAutoMap<char*>)) {
     return valueBuilder->NewString(TStringRef(reinterpret_cast<char*>(hash.data()), sizeof(hash)));
 }
 
+SIMPLE_STRICT_UDF_OPTIONS(TSha224, char*(TAutoMap<char*>), builder.SetMinLangVer(NYql::NFeature::SparkDigestFuncs.MinLangVer);) {
+    const auto& inputRef = args[0].AsStringRef();
+    SHA256_CTX sha;
+    SHA224_Init(&sha);
+    SHA224_Update(&sha, inputRef.Data(), inputRef.Size());
+    std::array<unsigned char, SHA224_DIGEST_LENGTH> hash;
+    SHA224_Final(hash.data(), &sha);
+    return valueBuilder->NewString(TStringRef(reinterpret_cast<char*>(hash.data()), sizeof(hash)));
+}
+
 SIMPLE_STRICT_UDF(TSha256, char*(TAutoMap<char*>)) {
     const auto& inputRef = args[0].AsStringRef();
     SHA256_CTX sha;
@@ -394,7 +411,17 @@ SIMPLE_STRICT_UDF(TSha256, char*(TAutoMap<char*>)) {
     return valueBuilder->NewString(TStringRef(reinterpret_cast<char*>(hash.data()), sizeof(hash)));
 }
 
-SIMPLE_STRICT_UDF_OPTIONS(TSha512, char*(TAutoMap<char*>), builder.SetMinLangVer(NYql::MakeLangVersion(2025, 3));) {
+SIMPLE_STRICT_UDF_OPTIONS(TSha384, char*(TAutoMap<char*>), builder.SetMinLangVer(NYql::NFeature::SparkDigestFuncs.MinLangVer);) {
+    const auto& inputRef = args[0].AsStringRef();
+    SHA512_CTX sha;
+    SHA384_Init(&sha);
+    SHA384_Update(&sha, inputRef.Data(), inputRef.Size());
+    std::array<unsigned char, SHA384_DIGEST_LENGTH> hash;
+    SHA384_Final(hash.data(), &sha);
+    return valueBuilder->NewString(TStringRef(reinterpret_cast<char*>(hash.data()), sizeof(hash)));
+}
+
+SIMPLE_STRICT_UDF_OPTIONS(TSha512, char*(TAutoMap<char*>), builder.SetMinLangVer(NYql::NFeature::Sha512.MinLangVer);) {
     const auto& inputRef = args[0].AsStringRef();
     SHA512_CTX sha;
     SHA512_Init(&sha);
@@ -459,6 +486,7 @@ private:
 
 SIMPLE_MODULE(TDigestModule,
               TCrc32c,
+              TCrc32,
               TCrc64,
               TFnv32,
               TFnv64,
@@ -483,7 +511,9 @@ SIMPLE_MODULE(TDigestModule,
               TFarmHashFingerprint128,
               TSuperFastHash,
               TSha1,
+              TSha224,
               TSha256,
+              TSha384,
               TSha512,
               TIntHash64,
               TXXH3,

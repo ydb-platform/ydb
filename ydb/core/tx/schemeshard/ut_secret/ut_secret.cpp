@@ -1,5 +1,9 @@
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 
+#include <library/cpp/logger/stream.h>
+
+#include <util/stream/str.h>
+
 namespace {
     using namespace NSchemeShardUT_Private;
     using NKikimrScheme::EStatus;
@@ -146,6 +150,49 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
             TestDescribeResult(describeResult, {NLs::Finished, NLs::IsSecret});
             ExpectEqualSecretDescription(describeResult, "test-secret", /* value */ Nothing(), 1);
         }
+    }
+
+    Y_UNIT_TEST(DescribeResultRedactsSecretValue) {
+        NKikimr::NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder result;
+        auto* secret = result.Record.MutablePathDescription()->MutableSecretDescription();
+        secret->SetName("test-secret");
+        secret->SetValue("private-test-value");
+
+        const TString output = result.ToString();
+        UNIT_ASSERT(output.Contains(R"(Name: "test-secret")"));
+        UNIT_ASSERT(!output.Contains("private-test-value"));
+    }
+
+    Y_UNIT_TEST(DescribeSecretCompletionLogRedactsValue) {
+        TStringStream logs;
+        TTestBasicRuntime runtime;
+        runtime.SetLogBackend(new TStreamLogBackend(&logs));
+        TTestEnv env(runtime);
+        const ui64 txId = 100;
+
+        TestCreateSecret(runtime, txId, "/MyRoot", R"(Name: "secret-for-debug-log" Value: "private-test-value")");
+        env.TestWaitNotification(runtime, txId);
+
+        runtime.SetLogPriority(NKikimrServices::SCHEMESHARD_DESCRIBE, NActors::NLog::PRI_DEBUG);
+        const auto result = DescribePathWithSecretValue(runtime, "/MyRoot/secret-for-debug-log");
+        const auto& secret = result.GetPathDescription().GetSecretDescription();
+        UNIT_ASSERT(secret.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(secret.GetValue(), "private-test-value");
+
+        TString completionLog;
+        runtime.WaitFor("SchemeShard describe completion log", [&] {
+            TStringBuf lines(logs.Str());
+            while (lines) {
+                const auto line = lines.NextTok('\n');
+                if (line.Contains("TTxDescribeScheme DoComplete") && line.Contains("/MyRoot/secret-for-debug-log")) {
+                    completionLog = line;
+                    return true;
+                }
+            }
+            return false;
+        }, TDuration::Seconds(5));
+        UNIT_ASSERT_C(completionLog.Contains(R"(Value: \"***\")"), completionLog);
+        UNIT_ASSERT(!completionLog.Contains("private-test-value"));
     }
 
     Y_UNIT_TEST(CreateSecretAndIntermediateDirs) {
@@ -418,6 +465,55 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
                         "No aces on the created directory expected");
                 }
             }
+        }
+    }
+
+    Y_UNIT_TEST_FLAG(CreateSecretDefaultInheritPermissions, AlwaysSetSystemOwner) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        runtime.GetAppData().AlwaysSetSystemOwner = AlwaysSetSystemOwner;
+
+        NACLib::TDiffACL diffACL;
+        diffACL.AddAccess(NACLib::EAccessType::Allow, NACLib::DescribeSchema, "user1");
+        diffACL.AddAccess(NACLib::EAccessType::Allow, NACLib::AlterSchema, "user1");
+        AsyncModifyACL(runtime, ++txId, "", "MyRoot", diffACL.SerializeAsString(), /* newOwner */ "");
+        env.TestWaitNotification(runtime, txId);
+
+        // create a secret without specifying InheritPermissions
+        TestCreateSecret(runtime, ++txId, "/MyRoot",
+            R"(
+                Name: "secret"
+                Value: "value"
+            )"
+        );
+        env.TestWaitNotification(runtime, txId);
+
+        const auto user1Token = NACLib::TUserToken(NACLib::TUserToken::TUserTokenInitFields{.UserSID = "user1"});
+        const auto describeSecret = DescribePath(runtime, "/MyRoot/secret").GetPathDescription().GetSelf();
+
+        if (AlwaysSetSystemOwner) {
+            const TSecurityObject secObjEffective(describeSecret.GetOwner(), describeSecret.GetEffectiveACL(),
+                /* isContainer */ false);
+            UNIT_ASSERT_C(secObjEffective.CheckAccess(NACLib::DescribeSchema, user1Token),
+                "user1 should have grant (inherited from root)");
+            UNIT_ASSERT_C(secObjEffective.CheckAccess(NACLib::AlterSchema, user1Token),
+                "user1 should have grant (inherited from root)");
+
+            const TSecurityObject secObjOwn(describeSecret.GetOwner(), describeSecret.GetACL(),
+                /* isContainer */ false);
+            UNIT_ASSERT_C(!secObjOwn.CheckAccess(NACLib::AlterSchema, user1Token),
+                "No aces on the created secret expected when inheritance is on");
+        } else {
+            UNIT_ASSERT_EQUAL_C(describeSecret.GetEffectiveACL(), describeSecret.GetACL(),
+                "ACL should be the same, since aces are set on the secret itself");
+
+            const TSecurityObject secObj(describeSecret.GetOwner(), describeSecret.GetACL(), /* isContainer */ false);
+            UNIT_ASSERT_C(secObj.CheckAccess(NACLib::DescribeSchema, user1Token),
+                "user1 should have the DescribeSchema grant (it is always inherited)");
+            UNIT_ASSERT_C(!secObj.CheckAccess(NACLib::AlterSchema, user1Token),
+                "user1 should have no AlterSchema grant (only DescribeSchema grant is inherited)");
         }
     }
 
@@ -848,5 +944,144 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         const auto describeResult = DescribePathWithSecretValue(runtime, "/MyRoot/dir/test-secret");
         TestDescribeResult(describeResult, {NLs::Finished, NLs::IsSecret});
         ExpectEqualSecretDescription(describeResult, "test-secret", "test-value-new", 1);
+    }
+
+    Y_UNIT_TEST(CreateOrReplaceSecretInheritPermissions) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        // setup acl on root
+        NACLib::TDiffACL diffACL;
+        diffACL.AddAccess(NACLib::EAccessType::Allow, NACLib::DescribeSchema, "user1");
+        diffACL.AddAccess(NACLib::EAccessType::Allow, NACLib::AlterSchema, "user1");
+        AsyncModifyACL(runtime, ++txId, "", "MyRoot", diffACL.SerializeAsString(), /* newOwner */ "");
+        env.TestWaitNotification(runtime, txId);
+
+        // create a secret with InheritPermissions: false (ACL is interrupted)
+        TestCreateSecret(runtime, ++txId, "/MyRoot",
+            R"(
+                Name: "secret"
+                Value: "value1"
+                InheritPermissions: false
+            )"
+        );
+        env.TestWaitNotification(runtime, txId);
+
+        // ACL should be non-empty (inheritance interrupted)
+        {
+            const auto describeSecret = DescribePath(runtime, "/MyRoot/secret").GetPathDescription().GetSelf();
+            UNIT_ASSERT_C(!describeSecret.GetACL().empty(),
+                "ACL should be non-empty when InheritPermissions = false");
+        }
+
+        // CREATE OR REPLACE with InheritPermissions: true should restore inheritance (clear ACL)
+        TestCreateSecretOrReplace(runtime, ++txId, "/MyRoot",
+            R"(
+                Name: "secret"
+                Value: "value2"
+                InheritPermissions: true
+            )"
+        );
+        env.TestWaitNotification(runtime, txId);
+
+        // ACL should now be empty (inheritance restored)
+        {
+            const auto describeSecret = DescribePath(runtime, "/MyRoot/secret").GetPathDescription().GetSelf();
+            UNIT_ASSERT_C(describeSecret.GetACL().empty(),
+                "ACL should be empty when InheritPermissions = true after CREATE OR REPLACE");
+        }
+
+        // CREATE OR REPLACE with InheritPermissions: false should interrupt inheritance again
+        TestCreateSecretOrReplace(runtime, ++txId, "/MyRoot",
+            R"(
+                Name: "secret"
+                Value: "value3"
+                InheritPermissions: false
+            )"
+        );
+        env.TestWaitNotification(runtime, txId);
+
+        // ACL should be non-empty again
+        {
+            const auto describeSecret = DescribePath(runtime, "/MyRoot/secret").GetPathDescription().GetSelf();
+            UNIT_ASSERT_C(!describeSecret.GetACL().empty(),
+                "ACL should be non-empty when InheritPermissions = false after CREATE OR REPLACE");
+        }
+    }
+
+    Y_UNIT_TEST(CreateOrReplaceSecretPicksUpParentAclChanges) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        // setup initial acl on root: user1 gets DescribeSchema + AlterSchema
+        NACLib::TDiffACL diffACL;
+        diffACL.AddAccess(NACLib::EAccessType::Allow, NACLib::DescribeSchema, "user1");
+        diffACL.AddAccess(NACLib::EAccessType::Allow, NACLib::AlterSchema, "user1");
+        AsyncModifyACL(runtime, ++txId, "", "MyRoot", diffACL.SerializeAsString(), /* newOwner */ "");
+        env.TestWaitNotification(runtime, txId);
+
+        // create a secret with InheritPermissions: false (ACL is interrupted from parent)
+        TestCreateSecret(runtime, ++txId, "/MyRoot",
+            R"(
+                Name: "secret"
+                Value: "value1"
+                InheritPermissions: false
+            )"
+        );
+        env.TestWaitNotification(runtime, txId);
+
+        // The interrupted ACL should contain user1's DescribeSchema grant
+        {
+            const auto describeSecret = DescribePath(runtime, "/MyRoot/secret").GetPathDescription().GetSelf();
+            UNIT_ASSERT_C(!describeSecret.GetACL().empty(),
+                "ACL should be non-empty when InheritPermissions = false");
+            NACLib::TACL acl(describeSecret.GetACL());
+            bool foundUser1 = false;
+            for (const auto& ace : acl.GetACE()) {
+                if (ace.GetSID() == "user1" && (ace.GetAccessRight() & NACLib::DescribeSchema)) {
+                    foundUser1 = true;
+                }
+            }
+            UNIT_ASSERT_C(foundUser1, "ACL should contain user1's DescribeSchema grant");
+        }
+
+        // Now add a new grant for user2 on the parent directory
+        NACLib::TDiffACL diffACL2;
+        diffACL2.AddAccess(NACLib::EAccessType::Allow, NACLib::DescribeSchema, "user2");
+        diffACL2.AddAccess(NACLib::EAccessType::Allow, NACLib::AlterSchema, "user2");
+        AsyncModifyACL(runtime, ++txId, "", "MyRoot", diffACL2.SerializeAsString(), /* newOwner */ "");
+        env.TestWaitNotification(runtime, txId);
+
+        // CREATE OR REPLACE with InheritPermissions: false should pick up the new parent grant
+        TestCreateSecretOrReplace(runtime, ++txId, "/MyRoot",
+            R"(
+                Name: "secret"
+                Value: "value2"
+                InheritPermissions: false
+            )"
+        );
+        env.TestWaitNotification(runtime, txId);
+
+        // The interrupted ACL should now contain both user1 and user2 DescribeSchema grants
+        {
+            const auto describeSecret = DescribePath(runtime, "/MyRoot/secret").GetPathDescription().GetSelf();
+            UNIT_ASSERT_C(!describeSecret.GetACL().empty(),
+                "ACL should be non-empty when InheritPermissions = false");
+            NACLib::TACL acl(describeSecret.GetACL());
+            bool foundUser1 = false;
+            bool foundUser2 = false;
+            for (const auto& ace : acl.GetACE()) {
+                if (ace.GetSID() == "user1" && (ace.GetAccessRight() & NACLib::DescribeSchema)) {
+                    foundUser1 = true;
+                }
+                if (ace.GetSID() == "user2" && (ace.GetAccessRight() & NACLib::DescribeSchema)) {
+                    foundUser2 = true;
+                }
+            }
+            UNIT_ASSERT_C(foundUser1, "ACL should contain user1's DescribeSchema grant");
+            UNIT_ASSERT_C(foundUser2, "ACL should contain user2's DescribeSchema grant (picked up from parent)");
+        }
     }
 }

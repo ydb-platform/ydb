@@ -11,6 +11,7 @@
 #include <ydb/core/driver_lib/run/config.h>
 #include <ydb/core/driver_lib/cli_config_base/config_base.h>
 #include <ydb/core/protos/config.pb.h>
+#include <ydb/core/protos/feature_flags.pb.h>
 #include <ydb/core/protos/node_broker.pb.h>
 #include <ydb/core/protos/alloc.pb.h>
 #include <ydb/core/protos/resource_broker.pb.h>
@@ -29,6 +30,7 @@
 #include <ydb/public/lib/ydb_cli/common/common.h>
 
 #include <google/protobuf/text_format.h>
+#include <contrib/libs/protobuf/src/google/protobuf/io/tokenizer.h>
 
 #include <library/cpp/getopt/small/last_getopt_opts.h>
 
@@ -58,20 +60,46 @@ constexpr TStringBuf NODE_KIND_YDB = "ydb";
 constexpr TStringBuf NODE_KIND_YQ = "yq";
 constexpr const char *CONFIG_NAME = "config.yaml";
 constexpr const char *STORAGE_CONFIG_NAME = "storage.yaml";
+constexpr const char *AUTH_FILE = "auth-file";
+constexpr const char *AUTH_TOKEN_FILE = "auth-token-file";
 
 constexpr static ui32 DefaultLogLevel = NActors::NLog::PRI_WARN; // log settings
 constexpr static ui32 DefaultLogSamplingLevel = NActors::NLog::PRI_DEBUG; // log settings
 constexpr static ui32 DefaultLogSamplingRate = 0; // log settings
 
 template<typename T>
-bool ParsePBFromString(const TString &content, T *pb, bool allowUnknown = false) {
-    if (!allowUnknown) {
-        return ::google::protobuf::TextFormat::ParseFromString(content, pb);
+bool ParsePBFromString(const TString &content, T *pb, TString* error = nullptr, bool allowUnknown = false) {
+    class TProtoParseErrorCollector : public ::google::protobuf::io::ErrorCollector {
+    public:
+        void RecordError(int line, ::google::protobuf::io::ColumnNumber column, y_absl::string_view message) override {
+            if (Error.empty()) {
+                Error = TStringBuilder() << "line " << line + 1 << ", column " << column + 1 << ": " << message;
+            }
+        }
+
+        void RecordWarning(int, ::google::protobuf::io::ColumnNumber, y_absl::string_view) override {
+        }
+
+        const TString& GetError() const {
+            return Error;
+        }
+
+    private:
+        TString Error;
+    };
+
+    TProtoParseErrorCollector errorCollector;
+    ::google::protobuf::TextFormat::Parser parser;
+    parser.RecordErrorsTo(&errorCollector);
+    if (allowUnknown) {
+        parser.AllowUnknownField(true);
     }
 
-    ::google::protobuf::TextFormat::Parser parser;
-    parser.AllowUnknownField(true);
-    return parser.ParseFromString(content, pb);
+    const bool ok = parser.ParseFromString(content, pb);
+    if (!ok && error && errorCollector.GetError()) {
+        *error = errorCollector.GetError();
+    }
+    return ok;
 }
 
 struct TConfigRefs {
@@ -85,12 +113,38 @@ struct TFileConfigOptions {
     TMaybe<TString> ParsedOption;
 };
 
+struct TYamlConfigs {
+    std::optional<TString> Main;
+    TString MainSource;
+    bool LoadedFromStore = false;
+    bool AllowUnknownFields = false;
+};
+
+inline TString DescribeFetchConfigFailure(TStringBuf context, const IStorageConfigResult& result) {
+    TStringBuilder message;
+    message << "Failed to fetch config " << context;
+    if (const TString& endpoint = result.GetEndpoint(); endpoint) {
+        message << " at " << endpoint.Quote();
+    }
+    if (result.IsTransportError()) {
+        message << " (transport error)";
+    }
+    if (const TString& issue = result.GetPrimaryIssueMessage(); issue) {
+        message << ": " << issue;
+    } else if (const TString& issues = result.GetIssuesText(); issues) {
+        message << ": " << issues;
+    }
+    return message;
+}
+
 template <class TProto>
 using TAccessors = std::tuple<
         bool (NKikimrConfig::TAppConfig::*)() const,
         const TProto& (NKikimrConfig::TAppConfig::*)() const,
         TProto* (NKikimrConfig::TAppConfig::*)()
     >;
+
+bool ReadConfigPartFromFile(TConfigRefs refs, const char* optname, google::protobuf::Message* config);
 
 template <class TFieldTag>
 auto MutableConfigPart(
@@ -105,7 +159,6 @@ auto MutableConfigPart(
     ui32 kind = NKikimrConfig::TAppConfig::GetFieldIdByFieldTag(tag);
 
     auto& configUpdateTracer = refs.Tracer;
-    auto& errorCollector = refs.ErrorCollector;
     auto& protoConfigFileProvider = refs.ProtoConfigFileProvider;
 
     if ((appConfig.*hasConfig)()) {
@@ -115,12 +168,7 @@ auto MutableConfigPart(
     if (optname && protoConfigFileProvider.Has(optname)) {
         auto *res = (appConfig.*mutableConfig)();
 
-        TString path = protoConfigFileProvider.Get(optname);
-        const TString protoString = protoConfigFileProvider.GetProtoFromFile(path, errorCollector);
-        // TODO(Enjeciton): CFG-UX-0 handle error collector errors
-        const bool result = ParsePBFromString(protoString, res);
-        if (!result) {
-            errorCollector.Fatal(Sprintf("Can't parse protobuf: %s", path.c_str()));
+        if (!ReadConfigPartFromFile(refs, optname, res)) {
             return nullptr;
         }
 
@@ -139,50 +187,18 @@ auto MutableConfigPart(
     return nullptr;
 }
 
-template<typename TFieldTag>
-auto MutableConfigPartMerge(
-    TConfigRefs refs,
-    const char *optname,
-    TFieldTag tag,
-    NKikimrConfig::TAppConfig& appConfig,
-    TCallContext callCtx) -> decltype((appConfig.*std::get<2>(NKikimrConfig::TAppConfig::GetFieldAccessorsByFieldTag(tag)))())
-{
-    auto mutableConfig = std::get<2>(NKikimrConfig::TAppConfig::GetFieldAccessorsByFieldTag(tag));
-    ui32 kind = NKikimrConfig::TAppConfig::GetFieldIdByFieldTag(tag);
-
-    auto& configUpdateTracer = refs.Tracer;
-    auto& errorCollector = refs.ErrorCollector;
-    auto& protoConfigFileProvider = refs.ProtoConfigFileProvider;
-
-    if (protoConfigFileProvider.Has(optname)) {
-        typename std::remove_reference<decltype(*(appConfig.*mutableConfig)())>::type cfg;
-
-        TString path = protoConfigFileProvider.Get(optname);
-        const TString protoString = protoConfigFileProvider.GetProtoFromFile(path, errorCollector);
-        // TODO(Enjection): CFG-UX-0 handle error collector errors
-        const bool result = ParsePBFromString(protoString, &cfg);
-        if (!result) {
-            errorCollector.Fatal(Sprintf("Can't parse protobuf: %s", path.c_str()));
-            return nullptr;
-        }
-
-        auto *res = (appConfig.*mutableConfig)();
-        res->MergeFrom(cfg);
-
-        configUpdateTracer.AddUpdate(kind, TConfigItemInfo::EUpdateKind::MutableConfigPartFromFile, callCtx);
-
-        return res;
+inline std::optional<TString> GetSeedNodeRegistrationToken(const NKikimrProto::TAuthConfig& auth) {
+    // The protobuf default would override client certificate authentication.
+    if (!auth.HasNodeRegistrationToken() || auth.GetNodeRegistrationToken().empty()) {
+        return std::nullopt;
     }
-
-    return nullptr;
+    return auth.GetNodeRegistrationToken();
 }
 
 void AddProtoConfigOptions(IProtoConfigFileProvider& out);
 void LoadBootstrapConfig(IProtoConfigFileProvider& protoConfigFileProvider, IErrorCollector& errorCollector, TVector<TString> configFiles, NKikimrConfig::TAppConfig& out);
-void ApplyMainYamlConfig(TConfigRefs refs, const TString& mainYamlConfigString,
-    const std::optional<TString>& storageYamlConfigString,
-    bool loadedFromStore, NKikimrConfig::TAppConfig& appConfig,
-    const NCompat::TSourceLocation location = NCompat::TSourceLocation::current());
+void ApplyMainYamlConfig(TConfigRefs refs, const TYamlConfigs& yamlConfigs, NKikimrConfig::TAppConfig& appConfig,
+                         const NCompat::TSourceLocation location = NCompat::TSourceLocation::current());
 void CopyNodeLocation(NActorsInterconnect::TNodeLocation* dst, const NYdb::NDiscovery::TNodeLocation& src);
 void CopyNodeLocation(NYdb::NDiscovery::TNodeLocation* dst, const NActorsInterconnect::TNodeLocation& src);
 
@@ -198,7 +214,7 @@ struct TWithDefault {
 
     void EnsureDefined() const {
         if (Y_UNLIKELY(Default)) {
-            ythrow yexception() << "TWithDefault access through GetRef() assuming it is non-default";
+            throw TInitializationException("YDBE-10006") << "TWithDefault access through GetRef() assuming it is non-default";
         }
     }
 
@@ -329,8 +345,7 @@ struct TCommonAppOptions {
     ui32 GRpcPublicPort = 0;
     ui32 GRpcsPublicPort = 0;
     ui32 KafkaPort = 0;
-    TString PGWireAddress = "";
-    ui32 PGWirePort = 0;
+    TString KafkaListenAddress = "";
     TVector<TString> GRpcPublicAddressesV4;
     TVector<TString> GRpcPublicAddressesV6;
     TString GRpcPublicTargetNameOverride = "";
@@ -383,6 +398,20 @@ struct TCommonAppOptions {
             .RequiredArgument("ADDR").StoreResult(&NodeAddress);
         opts.AddLongOption("bridge-pile-name", "pile name for bridged mode")
             .RequiredArgument("PILE").StoreResult(&BridgePileName);
+        // The configs dispatcher replays the startup arguments when rebuilding its candidate configuration.
+        // Only the server command acts on these options.
+        opts.AddLongOption("bridge-failover-pile", "Disconnect this primary pile once at startup after it has been stopped or fenced")
+            .RequiredArgument("PILE");
+        opts.AddLongOption("bridge-failover-new-primary", "Make this synchronized pile the new primary by starting a node in it")
+            .RequiredArgument("PILE");
+        opts.AddLongOption("bridge-failover-expected-generation",
+            "Latest committed bridge cluster-state generation. Independently verify the generation and that the new "
+            "primary was SYNCHRONIZED in that state before attempting failover. The starting pile's local state can be stale")
+            .RequiredArgument("GENERATION");
+        opts.AddLongOption("bridge-failover-attempt-file",
+            "Unused absolute path in a trusted directory on persistent local storage. The server creates this file "
+            "before attempting startup failover. Keep the file and remove the startup failover options after the attempt")
+            .RequiredArgument("PATH");
         opts.AddLongOption("node-host", "hostname for dynamic node")
             .RequiredArgument("NAME").StoreResult(&NodeHost);
         opts.AddLongOption("node-resolve-host", "resolve hostname for dynamic node")
@@ -403,7 +432,8 @@ struct TCommonAppOptions {
         opts.AddLongOption("mon-key", "Path to monitoring private key file (https)").OptionalArgument("PATH").StoreResult(&MonitoringPrivateKeyFile);
         opts.AddLongOption("mon-threads", "Monitoring http server threads").RequiredArgument("NUM").StoreResult(&MonitoringThreads);
         opts.AddLongOption("mon-ca", "Path to CA certificate file for verifying client certificates (mTLS)").OptionalArgument("PATH").StoreResult(&MonitoringCaFile);
-        opts.AddLongOption("suppress-version-check", "Suppress version compatibility checking via IC").NoArgument().SetFlag(&SuppressVersionCheck);
+        // Should be provided in yaml config: TStaticNameserviceConfig.SuppressVersionCheck
+        opts.AddLongOption("suppress-version-check", "Suppress version compatibility checking via IC").NoArgument().Hidden().SetFlag(&SuppressVersionCheck);
 
         opts.AddLongOption("grpc-port", "enable gRPC server on port").RequiredArgument("PORT").StoreResult(&GRpcPort);
         opts.AddLongOption("grpcs-port", "enable gRPC SSL server on port").RequiredArgument("PORT").StoreResult(&GRpcsPort);
@@ -411,15 +441,19 @@ struct TCommonAppOptions {
         opts.AddLongOption("grpc-public-port", "set public gRPC port for discovery").RequiredArgument("PORT").StoreResult(&GRpcPublicPort);
         opts.AddLongOption("grpcs-public-port", "set public gRPC SSL port for discovery").RequiredArgument("PORT").StoreResult(&GRpcsPublicPort);
         opts.AddLongOption("kafka-port", "enable kafka proxy to listen on port").OptionalArgument("PORT").StoreResult(&KafkaPort);
-        opts.AddLongOption("pgwire-address", "set host for listen postgres protocol").RequiredArgument("ADDR").StoreResult(&PGWireAddress);
-        opts.AddLongOption("pgwire-port", "set port for listen postgres protocol").OptionalArgument("PORT").StoreResult(&PGWirePort);
-        opts.AddLongOption("grpc-public-address-v4", "set public ipv4 address for discovery").RequiredArgument("ADDR").EmplaceTo(&GRpcPublicAddressesV4);
-        opts.AddLongOption("grpc-public-address-v6", "set public ipv6 address for discovery").RequiredArgument("ADDR").EmplaceTo(&GRpcPublicAddressesV6);
-        opts.AddLongOption("grpc-public-target-name-override", "set public hostname override for TLS in discovery").RequiredArgument("HOST").StoreResult(&GRpcPublicTargetNameOverride);
+        opts.AddLongOption("kafka-address", "set kafka proxy listen address").RequiredArgument("ADDR").StoreResult(&KafkaListenAddress);
+        // Should be provided in yaml config: TGRpcConfig.PublicAddressesV4
+        opts.AddLongOption("grpc-public-address-v4", "set public ipv4 address for discovery").RequiredArgument("ADDR").Hidden().EmplaceTo(&GRpcPublicAddressesV4);
+        // Should be provided in yaml config: TGRpcConfig.PublicAddressesV6
+        opts.AddLongOption("grpc-public-address-v6", "set public ipv6 address for discovery").RequiredArgument("ADDR").Hidden().EmplaceTo(&GRpcPublicAddressesV6);
+        // Should be provided in yaml config: TGRpcConfig.PublicTargetNameOverride
+        opts.AddLongOption("grpc-public-target-name-override", "set public hostname override for TLS in discovery").RequiredArgument("HOST").Hidden().StoreResult(&GRpcPublicTargetNameOverride);
+        // Should be provided in yaml config: TRestartsCountConfig.RestartsCountFile
         opts.AddLongOption('r', "restarts-count-file", "State for restarts monitoring counter,\nuse empty string to disable\n")
             .OptionalArgument("PATH").DefaultValue(RestartsCountFile)
-            .StoreResult(&RestartsCountFile);
-        opts.AddLongOption("compile-inflight-limit", "Limit on parallel programs compilation").OptionalArgument("NUM").StoreResult(&CompileInflightLimit);
+            .Hidden().StoreResult(&RestartsCountFile);
+        // Should be provided in yaml config: TCompileServiceConfig.InflightLimit
+        opts.AddLongOption("compile-inflight-limit", "Limit on parallel programs compilation").OptionalArgument("NUM").Hidden().StoreResult(&CompileInflightLimit);
         opts.AddLongOption("udf", "Load shared library with UDF by given path").AppendTo(&UDFsPaths);
         opts.AddLongOption("udfs-dir", "Load all shared libraries with UDFs found in given directory").StoreResult(&UDFsDir);
         opts.AddLongOption("node-kind", Sprintf("Kind of the node (affects list of services activated allowed values are {'%s', '%s'} )", NODE_KIND_YDB.data(), NODE_KIND_YQ.data()))
@@ -451,8 +485,9 @@ struct TCommonAppOptions {
             .RequiredArgument("NAME").StoreResult(&Workload);
         opts.AddLongOption("seed-nodes", "Path to seed nodes configuration file")
             .RequiredArgument("PATH").StoreResult(&SeedNodesFile);
+        // Should be provided in yaml config: TMonitoringConfig.ForceDatabaseLabels
         opts.AddLongOption("force-database-labels", "Forced reporting of a label with the name of the database (tenant/domain)")
-            .NoArgument().SetFlag(&ForceDatabaseLabels);
+            .NoArgument().Hidden().SetFlag(&ForceDatabaseLabels);
     }
 
     void ApplyFields(NKikimrConfig::TAppConfig& appConfig, IEnv& env, IConfigUpdateTracer& ConfigUpdateTracer) const {
@@ -538,11 +573,11 @@ struct TCommonAppOptions {
         }
 
         if (!appConfig.HasDomainsConfig()) {
-            ythrow yexception() << "DomainsConfig is not provided";
+            throw TInitializationException("YDBE-10007") << "DomainsConfig is not provided";
         }
 
         if (!appConfig.HasChannelProfileConfig()) {
-            ythrow yexception() << "ChannelProfileConfig is not provided";
+            throw TInitializationException("YDBE-10008") << "ChannelProfileConfig is not provided";
         }
 
         if (NodeKind == NODE_KIND_YQ && InterconnectPort) {
@@ -572,7 +607,7 @@ struct TCommonAppOptions {
                 appConfig.MutableNameserviceConfig()->SetSuppressVersionCheck(true);
                 ConfigUpdateTracer.AddUpdate(NKikimrConsole::TConfigItem::NameserviceConfigItem, TConfigItemInfo::EUpdateKind::UpdateExplicitly);
             } else {
-                ythrow yexception() << "--suppress-version-check option is provided without static nameservice config";
+                throw TMisuseException() << "--suppress-version-check option is provided without static nameservice config";
             }
         }
 
@@ -669,17 +704,16 @@ struct TCommonAppOptions {
             conf.SetListeningPort(KafkaPort);
             ConfigUpdateTracer.AddUpdate(NKikimrConsole::TConfigItem::KafkaProxyConfigItem, TConfigItemInfo::EUpdateKind::UpdateExplicitly);
         }
+        if (KafkaListenAddress) {
+            auto& conf = *appConfig.MutableKafkaProxyConfig();
+            conf.SetListeningAddress(KafkaListenAddress);
+            ConfigUpdateTracer.AddUpdate(NKikimrConsole::TConfigItem::KafkaProxyConfigItem, TConfigItemInfo::EUpdateKind::UpdateExplicitly);
+        }
         if (HttpProxyPort) {
             auto* httpProxyConfig = appConfig.MutableHttpProxyConfig();
             httpProxyConfig->SetEnabled(true);
             httpProxyConfig->SetPort(HttpProxyPort);
             ConfigUpdateTracer.AddUpdate(NKikimrConsole::TConfigItem::HttpProxyConfigItem, TConfigItemInfo::EUpdateKind::UpdateExplicitly);
-        }
-        if (PGWireAddress) {
-            appConfig.MutableLocalPgWireConfig()->SetAddress(PGWireAddress);
-        }
-        if (PGWirePort) {
-            appConfig.MutableLocalPgWireConfig()->SetListeningPort(PGWirePort);
         }
         for (const auto& addr : GRpcPublicAddressesV4) {
             appConfig.MutableGRpcConfig()->AddPublicAddressesV4(addr);
@@ -817,23 +851,30 @@ struct TCommonAppOptions {
         if (NodeIdValue) {
             if (NodeIdValue.GetRef() == "static") {
                 if (!appConfig.HasNameserviceConfig() || !InterconnectPort) {
-                    ythrow yexception() << "'--node static' requires naming file and IC port to be specified";
+                    throw TMisuseException() << "'--node static' requires naming file and IC port to be specified";
                 }
 
                 try {
                     nodeId = FindStaticNodeId(appConfig, env);
                 } catch(TSystemError& e) {
-                    ythrow yexception() << "cannot detect host name: " << e.what();
+                    throw TInitializationException("YDBE-10009") << "cannot detect host name: " << e.what();
                 }
 
                 if (!nodeId) {
-                    ythrow yexception() << "cannot detect node ID for " << env.HostName() << ":" << InterconnectPort
-                        << " and for " << env.FQDNHostName() << ":" << InterconnectPort << Endl;
+                    const TString hostname = env.HostName();
+                    const TString fqdn = env.FQDNHostName();
+                    TStringBuilder msg;
+                    msg << "no static node entry for " << hostname << ":" << InterconnectPort;
+                    if (fqdn != hostname) {
+                        msg << " or " << fqdn << ":" << InterconnectPort;
+                    }
+                    msg << " in cluster configuration";
+                    throw TInitializationException("YDBE-10010") << msg;
                 }
                 return nodeId;
             } else {
                 if (!TryFromString(NodeIdValue.GetRef(), nodeId)) {
-                    ythrow yexception() << "wrong '--node' value (should be NUM, 'static')";
+                    throw TMisuseException() << "wrong '--node' value (should be NUM, 'static')";
                 }
             }
         }
@@ -949,7 +990,7 @@ struct TCommonAppOptions {
             }
         } else {
             if (!NodeBrokerPort) {
-                ythrow yexception() << "NodeBrokerPort MUST be defined";
+                throw TInitializationException("YDBE-10011") << "NodeBrokerPort MUST be defined";
             }
 
             for (const auto &node : appConfig.GetNameserviceConfig().GetNode()) {
@@ -969,10 +1010,10 @@ struct TCommonAppOptions {
     void ValidateTenant() const {
         if (TenantName) {
             if (!IsStartWithSlash(TenantName.GetRef())) { // ?
-                ythrow yexception() << "leading / in --tenant parametr is always required.";
+                throw TMisuseException() << "leading / in --tenant parameter is always required.";
             }
             if (NodeId && NodeKind != NODE_KIND_YQ) {
-                ythrow yexception() << "opt '--node' compatible only with '--tenant no', opt 'node' incompatible with any other values of opt '--tenant'";
+                throw TMisuseException() << "opt '--node' compatible only with '--tenant no', opt 'node' incompatible with any other values of opt '--tenant'";
             }
         }
     }
@@ -987,7 +1028,7 @@ struct TCommonAppOptions {
             out.DisableAll();
             out.EnableYQ();
         } else {
-            ythrow yexception() << "wrong '--node-kind' value '" << NodeKind << "', only '" << NODE_KIND_YDB << "' or '" << NODE_KIND_YQ << "' is allowed";
+            throw TMisuseException() << "wrong '--node-kind' value '" << NodeKind << "', only '" << NODE_KIND_YDB << "' or '" << NODE_KIND_YQ << "' is allowed";
         }
     }
 
@@ -997,7 +1038,7 @@ struct TCommonAppOptions {
 
     void ValidateStaticNodeConfig() const {
         if (!NodeId) {
-            ythrow yexception() << "Either --node [NUM|'static'] or --node-broker[-port] should be specified";
+            throw TMisuseException() << "Either --node [NUM|'static'] or --node-broker[-port] should be specified";
         }
     }
 };
@@ -1011,13 +1052,22 @@ struct TMbusAppOptions {
     bool Start = false;
 
     void RegisterCliOptions(NLastGetopt::TOpts& opts) {
-        opts.AddLongOption("mbus", "Start MessageBus proxy").NoArgument().SetFlag(&Start);
-        opts.AddLongOption("mbus-port", "MessageBus proxy port").RequiredArgument("PORT").StoreResult(&BusProxyPort);
-        opts.AddLongOption("mbus-trace-path", "Path for trace files").RequiredArgument("PATH").StoreResult(&TracePath);
-        opts.AddLongOption("proxy", "Bind to proxy(-ies)").RequiredArgument("ADDR").AppendTo(&ProxyBindToProxy);
+        // MessageBus is deprecated
+        opts.AddLongOption("mbus", "Start MessageBus proxy").NoArgument().Hidden().SetFlag(&Start);
+        opts.AddLongOption("mbus-port", "MessageBus proxy port").RequiredArgument("PORT").Hidden().StoreResult(&BusProxyPort);
+        opts.AddLongOption("mbus-trace-path", "Path for trace files").RequiredArgument("PATH").Hidden().StoreResult(&TracePath);
+        opts.AddLongOption("proxy", "Bind to proxy(-ies)").RequiredArgument("ADDR").Hidden().AppendTo(&ProxyBindToProxy);
         SetMsgBusDefaults(ProxyBusSessionConfig, ProxyBusQueueConfig);
         ProxyBusSessionConfig.ConfigureLastGetopt(opts, "mbus-");
         ProxyBusQueueConfig.ConfigureLastGetopt(opts, "mbus-");
+        for (auto& opt : opts.Opts_) {
+            for (const TString& longName : opt->GetLongNames()) {
+                if (longName.StartsWith("mbus-")) {
+                    opt->Hidden_ = true;
+                    break;
+                }
+            }
+        }
     }
 
     void ValidateCliOptions(const NLastGetopt::TOpts& opts, const NLastGetopt::TOptsParseResult& parseResult) const {
@@ -1025,7 +1075,7 @@ struct TMbusAppOptions {
             for (const auto &option : opts.Opts_) {
                 for (const TString &longName : option->GetLongNames()) {
                     if (longName.StartsWith("mbus-") && parseResult.Has(option.Get())) {
-                        ythrow yexception() << "option --" << longName << " is useless without --mbus option";
+                        throw TMisuseException() << "option --" << longName << " is useless without --mbus option";
                     }
                 }
             }
@@ -1083,14 +1133,14 @@ ui32 NextValidKind(ui32 kind);
 bool HasCorrespondingManagedKind(ui32 kind, const NKikimrConfig::TAppConfig& appConfig);
 NClient::TKikimr GetKikimr(const TGrpcSslSettings& cf, const TString& addr, const IEnv& env);
 NKikimrConfig::TAppConfig GetYamlConfigFromResult(const IConfigurationResult& result, const TMap<TString, TString>& labels);
-TMaybe<NKikimrConfig::TAppConfig> GetActualDynConfig(
+NKikimrConfig::TAppConfig GetActualDynConfig(
     const NKikimrConfig::TAppConfig& yamlConfig,
-    const TMaybe<NKikimrConfig::TAppConfig>& regularConfig,
+    const NKikimrConfig::TAppConfig& regularConfig,
     IConfigUpdateTracer& ConfigUpdateTracer);
 void UpdateConfigUpdateTracer(
     IConfigUpdateTracer& ConfigUpdateTracer);
 
-NYdb::TDriverConfig CreateDriverConfig(const TGrpcSslSettings& settings, const TString& addrs, const IEnv& env, const std::optional<TString>& authToken = std::nullopt);
+NYdb::TDriverConfig CreateDriverConfig(const TGrpcSslSettings& settings, const TString& addrs, const IEnv& env, const std::string& database = "", const std::optional<TString>& authToken = std::nullopt);
 
 // =====
 
@@ -1115,6 +1165,7 @@ class TInitialConfiguratorImpl
 
     NKikimrConfig::TAppConfig BaseConfig;
     NKikimrConfig::TAppConfig AppConfig;
+    bool HasStaticConfig = false;
 
     NConfig::TCommonAppOptions CommonAppOptions;
     NConfig::TMbusAppOptions MbusAppOptions;
@@ -1128,6 +1179,9 @@ public:
 
     void ValidateOptions(const NLastGetopt::TOpts& opts, const NLastGetopt::TOptsParseResult& parseResult) override {
         MbusAppOptions.ValidateCliOptions(opts, parseResult);
+        if (parseResult.Has("bridge-failover-pile") && !CommonAppOptions.IsStaticNode()) {
+            throw TMisuseException() << "Startup bridge failover requires a static storage node";
+        }
     }
 
     void Parse(const TVector<TString>& freeArgs, NYamlConfig::IConfigSwissKnife* csk) override {
@@ -1135,13 +1189,10 @@ public:
 
         NConfig::TConfigRefs refs{ConfigUpdateTracer, ErrorCollector, ProtoConfigFileProvider};
 
-        Option("auth-file", TCfg::TAuthConfigFieldTag{});
+        Option(AUTH_FILE, TCfg::TAuthConfigFieldTag{});
         LoadBootstrapConfig(ProtoConfigFileProvider, ErrorCollector, freeArgs, BaseConfig);
 
-        bool loadedFromStore = false;
-
-        std::optional<TString> mainYamlConfigString;
-        std::optional<TString> storageYamlConfigString;
+        TYamlConfigs yamlConfigs;
 
         if (CommonAppOptions.ConfigDirPath) {
             AppConfig.SetConfigDirPath(CommonAppOptions.ConfigDirPath);
@@ -1149,27 +1200,27 @@ public:
             auto dir = fs::path(CommonAppOptions.ConfigDirPath.c_str());
 
             if (auto path = dir / STORAGE_CONFIG_NAME; fs::is_regular_file(path)) {
-                storageYamlConfigString.emplace(ProtoConfigFileProvider.GetProtoFromFile(path.string(), ErrorCollector));
-                if (csk) {
-                    csk->VerifyStorageConfig(*storageYamlConfigString);
-                }
+                throw TInitializationException("YDBE-10027")
+                    << "Dedicated storage configuration " << TString(path.string()).Quote()
+                    << " is no longer supported. Switch to a single config.yaml with the previous version before upgrading.";
             }
 
             if (auto path = dir / CONFIG_NAME; fs::is_regular_file(path)) {
-                mainYamlConfigString.emplace(ProtoConfigFileProvider.GetProtoFromFile(path.string(), ErrorCollector));
+                yamlConfigs.Main.emplace(ProtoConfigFileProvider.GetProtoFromFile(path.string(), ErrorCollector));
+                yamlConfigs.MainSource = TStringBuilder() << "main YAML config file " << TString(path.string()).Quote();
                 if (csk) {
-                    csk->VerifyMainConfig(*mainYamlConfigString);
+                    csk->VerifyMainConfig(*yamlConfigs.Main);
                 }
-                loadedFromStore = true;
-            } else {
-                storageYamlConfigString.reset();
+                yamlConfigs.LoadedFromStore = true;
+                yamlConfigs.AllowUnknownFields = true;
             }
         }
 
-        if (!mainYamlConfigString && CommonAppOptions.YamlConfigFile) {
-            mainYamlConfigString.emplace(ProtoConfigFileProvider.GetProtoFromFile(CommonAppOptions.YamlConfigFile, ErrorCollector));
+        if (!yamlConfigs.Main && CommonAppOptions.YamlConfigFile) {
+            yamlConfigs.Main.emplace(ProtoConfigFileProvider.GetProtoFromFile(CommonAppOptions.YamlConfigFile, ErrorCollector));
+            yamlConfigs.MainSource = TStringBuilder() << "YAML config file " << CommonAppOptions.YamlConfigFile.Quote();
             if (csk) {
-                csk->VerifyMainConfig(*mainYamlConfigString);
+                csk->VerifyMainConfig(*yamlConfigs.Main);
             }
         }
 
@@ -1177,20 +1228,33 @@ public:
             ParseSeedNodes(CommonAppOptions);
         }
 
-        if (CommonAppOptions.IsStaticNode() && !mainYamlConfigString && CommonAppOptions.NodeKind != NODE_KIND_YQ) {
-            if (CommonAppOptions.SeedNodesFile) {
-                InitConfigFromSeedNodes(mainYamlConfigString.emplace(), storageYamlConfigString);
-                Y_ABORT_UNLESS(mainYamlConfigString);
-            } else {
-                ythrow yexception() << "YAML config is not provided for static node and no seed nodes given";
+        // Read the token before bootstrap, but merge it only after YAML has supplied its auth config.
+        std::optional<NKikimrProto::TAuthConfig> authTokens;
+        if (ProtoConfigFileProvider.Has(AUTH_TOKEN_FILE)) {
+            if (!ReadConfigPartFromFile(refs, AUTH_TOKEN_FILE, &authTokens.emplace())) {
+                return;
             }
         }
 
-        if (mainYamlConfigString) {
-            ApplyMainYamlConfig(refs, *mainYamlConfigString, storageYamlConfigString, loadedFromStore, AppConfig);
+        if (CommonAppOptions.IsStaticNode() && !yamlConfigs.Main && CommonAppOptions.NodeKind != NODE_KIND_YQ) {
+            if (CommonAppOptions.SeedNodesFile) {
+                const auto& auth = authTokens && authTokens->HasNodeRegistrationToken() ? *authTokens : AppConfig.GetAuthConfig();
+                InitConfigFromSeedNodes(yamlConfigs.Main.emplace(), auth);
+                Y_ABORT_UNLESS(yamlConfigs.Main);
+                yamlConfigs.MainSource = "main YAML config fetched from seed nodes";
+                yamlConfigs.AllowUnknownFields = true;
+            } else if (CommonAppOptions.ConfigDirPath) {
+                throw TInitializationException("YDBE-10012") << "YAML config is not provided for static node and no seed nodes given";
+            }
         }
 
-        OptionMerge("auth-token-file", TCfg::TAuthConfigFieldTag{});
+        HasStaticConfig = !freeArgs.empty() || yamlConfigs.Main.has_value();
+
+        if (yamlConfigs.Main) {
+            ApplyMainYamlConfig(refs, yamlConfigs, AppConfig);
+        }
+
+        MergeAuthTokens(authTokens);
 
         // start memorylog as soon as possible
         Option("memorylog-file", TCfg::TMemoryLogConfigFieldTag{}, &TInitialConfiguratorImpl::InitMemLog);
@@ -1211,8 +1275,8 @@ public:
             InitDynamicNode();
         }
 
-        if (mainYamlConfigString) {
-            ApplyMainYamlConfig(refs, *mainYamlConfigString, storageYamlConfigString, loadedFromStore, AppConfig);
+        if (yamlConfigs.Main) {
+            ApplyMainYamlConfig(refs, yamlConfigs, AppConfig);
         }
 
         // disable as early as possible to properly propagate it everywhere
@@ -1242,8 +1306,8 @@ public:
         Option("pq-file", TCfg::TPQConfigFieldTag{});
         Option("pqcd-file", TCfg::TPQClusterDiscoveryConfigFieldTag{});
         Option("netclassifier-file", TCfg::TNetClassifierConfigFieldTag{});
-        Option("auth-file", TCfg::TAuthConfigFieldTag{});
-        OptionMerge("auth-token-file", TCfg::TAuthConfigFieldTag{});
+        Option(AUTH_FILE, TCfg::TAuthConfigFieldTag{});
+        MergeAuthTokens(authTokens);
         Option("key-file", TCfg::TKeyConfigFieldTag{});
         Option("pdisk-key-file", TCfg::TPDiskKeyConfigFieldTag{});
         Option("sqs-file", TCfg::TSqsConfigFieldTag{});
@@ -1275,10 +1339,14 @@ public:
 
         std::vector<TString> errors;
         if (csk && csk->ValidateConfig(AppConfig, errors) == NYamlConfig::EValidationResult::Error) {
-            ythrow yexception() << errors.front();
+            throw TInitializationException("YDBE-10013") << errors.front();
         }
 
-        Logger.Out() << "configured" << Endl;
+        if (const auto it = Labels.find("empty_domain_during_node_registration"); it != Labels.end()) {
+            AddLabelToAppConfig(it->first, it->second);
+        }
+
+        Logger.Out() << "Configured YDB server" << Endl;
     }
 
     void FillData(const NConfig::TCommonAppOptions& cf) {
@@ -1347,10 +1415,14 @@ public:
         }
     }
 
-    template <class TTag>
-    void OptionMerge(const char* optname, TTag tag, const NCompat::TSourceLocation location = NCompat::TSourceLocation::current()) {
-        NConfig::TConfigRefs refs{ConfigUpdateTracer, ErrorCollector, ProtoConfigFileProvider};
-        MutableConfigPartMerge(refs, optname, tag, AppConfig, TCallContext::From(location));
+    void MergeAuthTokens(const std::optional<NKikimrProto::TAuthConfig>& authTokens,
+            const NCompat::TSourceLocation location = NCompat::TSourceLocation::current()) {
+        if (authTokens) {
+            AppConfig.MutableAuthConfig()->MergeFrom(*authTokens);
+            using TCfg = NKikimrConfig::TAppConfig;
+            ConfigUpdateTracer.AddUpdate(TCfg::GetFieldIdByFieldTag(TCfg::TAuthConfigFieldTag{}),
+                TConfigItemInfo::EUpdateKind::MutableConfigPartFromFile, location);
+        }
     }
 
     void PreFillLabels(const NConfig::TCommonAppOptions& cf) {
@@ -1385,14 +1457,16 @@ public:
         cf.FillClusterEndpoints(AppConfig, addrs);
 
         if (!cf.InterconnectPort) {
-            ythrow yexception() << "Either --node or --ic-port must be specified";
+            throw TMisuseException() << "Either --node or --ic-port must be specified";
         }
 
         if (addrs.empty()) {
-            ythrow yexception() << "List of Node Broker end-points is empty";
+            throw TInitializationException("YDBE-10014") << "List of Node Broker end-points is empty";
         }
 
         TString domainName = DeduceNodeDomain(cf, AppConfig);
+
+        Labels["empty_domain_during_node_registration"] = domainName.empty() ? "true" : "false";
 
         if (!cf.NodeHost) {
             cf.NodeHost = Env.FQDNHostName();
@@ -1402,6 +1476,8 @@ public:
             cf.NodeResolveHost = cf.NodeHost;
         }
 
+        const auto& authConfig = AppConfig.GetAuthConfig();
+        const bool useToken = HasStaticConfig || ProtoConfigFileProvider.Has(AUTH_FILE) || ProtoConfigFileProvider.Has(AUTH_TOKEN_FILE);
         const TNodeRegistrationSettings settings {
             domainName,
             cf.NodeHost,
@@ -1411,7 +1487,7 @@ public:
             cf.FixedNodeID,
             cf.InterconnectPort,
             cf.CreateNodeLocation(),
-            AppConfig.GetAuthConfig().GetNodeRegistrationToken(),
+            useToken ? authConfig.GetNodeRegistrationToken() : TString{},
         };
 
         auto result = NodeBrokerClient.RegisterDynamicNode(cf.GrpcSslSettings, addrs, settings, Env, Logger);
@@ -1440,7 +1516,6 @@ public:
             , ConfigDirPath(appConfig.HasConfigDirPath() ? std::make_optional(appConfig.GetConfigDirPath()) : std::nullopt)
             , StoredConfigYaml(appConfig.HasStoredConfigYaml() ? std::make_optional(appConfig.GetStoredConfigYaml()) : std::nullopt)
             , StartupConfigYaml(appConfig.HasStartupConfigYaml() ? std::make_optional(appConfig.GetStartupConfigYaml()) : std::nullopt)
-            , StartupStorageYaml(appConfig.HasStartupStorageYaml() ? std::make_optional(appConfig.GetStartupStorageYaml()) : std::nullopt)
         {}
 
         ~TAppConfigFieldsPreserver() {
@@ -1453,9 +1528,6 @@ public:
             if (StartupConfigYaml) {
                 AppConfig.SetStartupConfigYaml(*StartupConfigYaml);
             }
-            if (StartupStorageYaml) {
-                AppConfig.SetStartupStorageYaml(*StartupStorageYaml);
-            }
         }
 
     private:
@@ -1463,7 +1535,6 @@ public:
         std::optional<TString> ConfigDirPath;
         std::optional<NKikimrBlobStorage::TYamlConfig> StoredConfigYaml;
         std::optional<TString> StartupConfigYaml;
-        std::optional<TString> StartupStorageYaml;
     };
 
     void InitStaticNode() {
@@ -1518,10 +1589,21 @@ public:
         }
 
         NKikimrConfig::TAppConfig yamlConfig = GetYamlConfigFromResult(*result, Labels);
-        NYamlConfig::ReplaceUnmanagedKinds(result->GetConfig(), yamlConfig);
+        const auto nodesOverride = NYamlConfig::ReplaceUnmanagedKinds(result->GetConfig(), yamlConfig, AppConfig);
 
         InitDebug.OldConfig.CopyFrom(result->GetConfig());
         ApplyActualDynConfigFromYaml(yamlConfig, result->GetConfig());
+        using EUpdateKind = TConfigItemInfo::EUpdateKind;
+        switch (nodesOverride) {
+            case NYamlConfig::ENameserviceNodesOverride::Yaml:
+                ConfigUpdateTracer.AddUpdate(NKikimrConsole::TConfigItem::NameserviceConfigItem, EUpdateKind::NameserviceNodesFromConsoleYaml);
+                break;
+            case NYamlConfig::ENameserviceNodesOverride::NodeRegistration:
+                ConfigUpdateTracer.AddUpdate(NKikimrConsole::TConfigItem::NameserviceConfigItem, EUpdateKind::NameserviceNodesFromNodeRegistration);
+                break;
+            case NYamlConfig::ENameserviceNodesOverride::None:
+                break;
+        }
     }
 
     void RegisterCliOptions(NLastGetopt::TOpts& opts) override {
@@ -1555,12 +1637,8 @@ public:
         clusterName = ClusterName;
         configsDispatcherInitInfo.InitialConfig = appConfig;
         configsDispatcherInitInfo.StartupConfigYaml = appConfig.GetStartupConfigYaml();
-        if (appConfig.HasStartupStorageYaml()) {
-            configsDispatcherInitInfo.StartupStorageYaml = appConfig.GetStartupStorageYaml();
-        }
         configsDispatcherInitInfo.ItemsServeRules = std::monostate{},
         configsDispatcherInitInfo.Labels = Labels;
-        configsDispatcherInitInfo.Labels["configuration_version"] = appConfig.GetConfigDirPath() ? "v2" : "v1";
         configsDispatcherInitInfo.DebugInfo = TDebugInfo {
             .InitInfo = InitDebug.ConfigTransformInfo,
         };
@@ -1581,23 +1659,26 @@ public:
                         if (item.Type() == NFyaml::ENodeType::Scalar) {
                             cf.SeedNodes.push_back(item.Scalar());
                         } else {
-                            ythrow yexception() << "Invalid format in seed nodes file: expected a list of strings, but found non-scalar item at " << item.Path();
+                            throw TInitializationException("YDBE-10015")
+                                << "Invalid format in seed nodes file: expected a list of strings, but found non-scalar item at "
+                                << item.Path();
                         }
                     }
                 } else {
-                    ythrow yexception() << "Invalid format in seed nodes file: expected a list of strings at root";
+                    throw TInitializationException("YDBE-10016")
+                        << "Invalid format in seed nodes file: expected a list of strings at root";
                 }
             } catch (const std::exception& e) {
-                ythrow yexception() << "Failed to read or parse seed nodes file: " << e.what();
+                throw TInitializationException("YDBE-10017") << "Failed to read or parse seed nodes file: " << e.what();
             }
         } else {
-            ythrow yexception() << "Seed nodes file not found: " << cf.SeedNodesFile;
+            throw TInitializationException("YDBE-10018") << "Seed nodes file not found: " << cf.SeedNodesFile;
         }
     }
 
-    void InitConfigFromSeedNodes(TString& mainYamlConfigString, std::optional<TString>& storageYamlConfigString) {
+    void InitConfigFromSeedNodes(TString& mainYamlConfigString, const NKikimrProto::TAuthConfig& auth) {
         if (!AppConfig.GetConfigDirPath()) {
-            ythrow yexception() << "Seed nodes file provided, but config dir path is not set";
+            throw TInitializationException("YDBE-10019") << "Seed nodes file provided, but config dir path is not set";
         }
 
         std::vector<TString> hostOptions = {
@@ -1608,19 +1689,24 @@ public:
         std::ranges::sort(hostOptions);
         auto [begin, end] = std::ranges::unique(hostOptions);
         hostOptions.erase(begin, end);
-        auto result = ConfigClient.FetchConfig(CommonAppOptions.GrpcSslSettings, CommonAppOptions.SeedNodes, Env, Logger,
-            hostOptions, CommonAppOptions.InterconnectPort);
-        if (!result) {
-            ythrow yexception() << "Failed to fetch config from seed nodes for static node";
+        auto result = ConfigClient.FetchConfig(CommonAppOptions.GrpcSslSettings, CommonAppOptions.SeedNodes, Env, Logger, {
+            .HostOptions = std::move(hostOptions),
+            .InterconnectPort = CommonAppOptions.InterconnectPort,
+            .NodeRegistrationToken = GetSeedNodeRegistrationToken(auth),
+        });
+        if (!result || !result->IsSuccess()) {
+            throw TInitializationException("YDBE-10020")
+                << (result
+                    ? DescribeFetchConfigFailure("from seed nodes for static node", *result)
+                    : TString("Failed to fetch config from seed nodes for static node"));
         }
 
         if (const auto& config = result->GetMainYamlConfig()) {
             mainYamlConfigString = *config;
         } else {
-            ythrow yexception() << "No main YAML config has been provided from seed nodes for static node";
+            throw TInitializationException("YDBE-10021")
+                << "No main YAML config has been provided from seed nodes for static node";
         }
-
-        storageYamlConfigString = result->GetStorageYamlConfig();
 
         if (result->IsTransient()) {
             // we do not want to save transient configs into filesystem
@@ -1629,17 +1715,17 @@ public:
 
         const fs::path configDirPath(AppConfig.GetConfigDirPath().c_str());
 
-        auto saveConfig = [&](const TString& config, const TString& configName) {
+        auto saveConfig = [&] {
             try {
-                fs::path tempPath = configDirPath / (TStringBuilder() << configName << "."
+                fs::path tempPath = configDirPath / (TStringBuilder() << CONFIG_NAME << "."
                     << Sprintf("%08" PRIx32, RandomNumber<ui32>())).c_str();
-                *std::make_unique<TFileOutput>(tempPath) << config;
+                *std::make_unique<TFileOutput>(tempPath) << mainYamlConfigString;
                 if (Chmod(tempPath.string().c_str(), S_IRUSR | S_IRGRP | S_IROTH) != 0) {
                     NFs::Remove(tempPath.string());
                     return false;
                 }
 
-                fs::path configPath = configDirPath / configName.c_str();
+                fs::path configPath = configDirPath / CONFIG_NAME;
                 if (!NFs::Rename(tempPath.string(), configPath.string())) {
                     NFs::Remove(tempPath.string());
                     return false;
@@ -1651,49 +1737,32 @@ public:
             }
         };
 
-        const bool mainError = !saveConfig(mainYamlConfigString, CONFIG_NAME);
-        const bool storageError = storageYamlConfigString && !saveConfig(*storageYamlConfigString, STORAGE_CONFIG_NAME);
-
-        if (mainError || storageError) {
-            TStringBuilder errorMsg;
-            errorMsg << "Failed to save configs: ";
-            if (mainError) {
-                errorMsg << "main config";
-            }
-            if (storageError) {
-                if (mainError) {
-                    errorMsg << ", ";
-                }
-                errorMsg << "storage config";
-            }
-            ythrow yexception() << errorMsg;
-        } else if (storageYamlConfigString) {
-            Logger.Out() << "Initialized main and storage configs in " << configDirPath << "/"
-                << CONFIG_NAME << " and " << STORAGE_CONFIG_NAME << Endl;
-        } else {
-            Logger.Out() << "Initialized config in " << configDirPath << "/" << CONFIG_NAME << Endl;
+        if (!saveConfig()) {
+            throw TInitializationException("YDBE-10022") << "Failed to save config to " << configDirPath << "/" << CONFIG_NAME;
         }
+        Logger.Out() << "Initialized config in " << configDirPath << "/" << CONFIG_NAME << Endl;
     }
 
-    bool ApplyActualDynConfigFromYaml(const NKikimrConfig::TAppConfig& yamlConfig, const TMaybe<NKikimrConfig::TAppConfig>& regularConfigOpt) {
+    void ApplyActualDynConfigFromYaml(const NKikimrConfig::TAppConfig& yamlConfig, const NKikimrConfig::TAppConfig& regularConfig) {
         InitDebug.YamlConfig.CopyFrom(yamlConfig);
-        auto appConfig = GetActualDynConfig(yamlConfig, regularConfigOpt, ConfigUpdateTracer);
-        if (!appConfig) {
-            return false;
-        }
-        Logger.Out() << "Successfully applied dynamic config from YAML" << Endl;
-        ApplyConfigForNode(*appConfig);
-        return true;
+        auto appConfig = GetActualDynConfig(yamlConfig, regularConfig, ConfigUpdateTracer);
+        Logger.Out() << "Successfully applied dynamic config from "
+            << (yamlConfig.GetYamlConfigEnabled() ? "YAML" : "Console protobuf") << Endl;
+        ApplyConfigForNode(appConfig);
     }
 
     void InitConfigFromSeedNodesDynamic() {
         if (CommonAppOptions.SeedNodes.empty()) {
-            ythrow yexception() << "No seed nodes provided";
+            throw TInitializationException("YDBE-10023") << "No seed nodes provided";
         }
 
-        auto cfgResult = ConfigClient.FetchConfig(CommonAppOptions.GrpcSslSettings, CommonAppOptions.SeedNodes, Env, Logger, {}, 0);
-        if (!cfgResult) {
-            Logger.Out() << "Failed to fetch config from seed nodes" << Endl;
+        auto cfgResult = ConfigClient.FetchConfig(CommonAppOptions.GrpcSslSettings, CommonAppOptions.SeedNodes, Env, Logger, {
+            .NodeRegistrationToken = GetSeedNodeRegistrationToken(AppConfig.GetAuthConfig()),
+        });
+        if (!cfgResult || !cfgResult->IsSuccess()) {
+            Logger.Out() << (cfgResult
+                ? DescribeFetchConfigFailure("from seed nodes", *cfgResult)
+                : TString("Failed to fetch config from seed nodes")) << Endl;
             return;
         }
 
@@ -1731,7 +1800,7 @@ public:
             TFsPath fspath(path);
             TFileStat filestat;
             if (!fspath.Stat(filestat) || !filestat.IsFile()) {
-                ythrow yexception() << "File passed to --" << optName << " does not exist: " << path;
+                throw TMisuseException() << "File passed to --" << optName << " does not exist: " << path;
             }
         };
 

@@ -10,6 +10,10 @@
 
 #include <yt/yt/core/misc/serialize.h>
 
+#include <library/cpp/yt/string/stream.h>
+
+#include <util/stream/mem.h>
+
 namespace NYT::NYson {
 namespace {
 
@@ -20,21 +24,33 @@ using namespace NYTree;
 using TYsonStringTypes = ::testing::Types<TYsonString, TYsonStringBuf>;
 
 template <typename T>
-class TYsonTypedTest
+class TYsonStringTest
     : public ::testing::Test
 { };
 
-TYPED_TEST_SUITE(TYsonTypedTest, TYsonStringTypes);
+TYPED_TEST_SUITE(TYsonStringTest, TYsonStringTypes);
 
-TYPED_TEST(TYsonTypedTest, GetYPath)
+TYPED_TEST(TYsonStringTest, SerializeNull)
 {
-    TString yson = "{key=value; submap={ other_key=other_value; }}";
+    auto node = BuildYsonNodeFluently().Value(TypeParam());
+    EXPECT_EQ(node->GetType(), ENodeType::Entity);
+}
+
+TYPED_TEST(TYsonStringTest, SerializeEmptyString)
+{
+    TypeParam value(TStringBuf("\"\""));
+    EXPECT_EQ(ConvertTo<std::string>(BuildYsonNodeFluently().Value(value)), "");
+}
+
+TYPED_TEST(TYsonStringTest, GetYPath)
+{
+    std::string yson = "{key=value; submap={ other_key=other_value; }}";
     auto node = NYT::NYTree::ConvertToNode(TypeParam(yson));
 
     EXPECT_EQ("/submap/other_key", node->AsMap()->GetChildOrThrow("submap")->AsMap()->GetChildOrThrow("other_key")->GetPath());
 }
 
-TYPED_TEST(TYsonTypedTest, SetNodeByYPath)
+TYPED_TEST(TYsonStringTest, SetNodeByYPath)
 {
     auto node = NYT::NYTree::ConvertToNode(TypeParam(TStringBuf("{}")));
     ForceYPath(node, "/submap/other_key");
@@ -49,7 +65,7 @@ TYPED_TEST(TYsonTypedTest, SetNodeByYPath)
     EXPECT_EQ(4, ConvertTo<int>(submap->GetChildOrThrow("other_key")));
 }
 
-TYPED_TEST(TYsonTypedTest, SetNodeByYPathForce)
+TYPED_TEST(TYsonStringTest, SetNodeByYPathForce)
 {
     auto node = NYT::NYTree::ConvertToNode(TypeParam(TStringBuf("{}")));
     auto value = NYT::NYTree::ConvertToNode(TypeParam(TStringBuf("77")));
@@ -59,7 +75,7 @@ TYPED_TEST(TYsonTypedTest, SetNodeByYPathForce)
     EXPECT_EQ(77, ConvertTo<int>(submap->GetChildOrThrow("other_key")));
 }
 
-TYPED_TEST(TYsonTypedTest, RemoveNodeByYPathMap)
+TYPED_TEST(TYsonStringTest, RemoveNodeByYPathMap)
 {
     auto node = NYT::NYTree::ConvertToNode(TypeParam(TStringBuf("{x={y={z=1}}}")));
     EXPECT_EQ(true, RemoveNodeByYPath(node, "/x/y/z"));
@@ -68,7 +84,7 @@ TYPED_TEST(TYsonTypedTest, RemoveNodeByYPathMap)
     EXPECT_EQ(0, submap->GetChildCount());
 }
 
-TYPED_TEST(TYsonTypedTest, RemoveNodeByYPathList)
+TYPED_TEST(TYsonStringTest, RemoveNodeByYPathList)
 {
     auto node = NYT::NYTree::ConvertToNode(TypeParam(TStringBuf("{x={y=[1]}}")));
     EXPECT_EQ(true, RemoveNodeByYPath(node, "/x/y/0"));
@@ -77,7 +93,7 @@ TYPED_TEST(TYsonTypedTest, RemoveNodeByYPathList)
     EXPECT_EQ(0, sublist->GetChildCount());
 }
 
-TYPED_TEST(TYsonTypedTest, RemoveNodeByYPathInvalid)
+TYPED_TEST(TYsonStringTest, RemoveNodeByYPathInvalid)
 {
     auto node = NYT::NYTree::ConvertToNode(TypeParam(TStringBuf("{map={a=1};list=[1]}")));
     auto nodeCopy = CloneNode(node);
@@ -90,9 +106,9 @@ TYPED_TEST(TYsonTypedTest, RemoveNodeByYPathInvalid)
     EXPECT_TRUE(AreNodesEqual(node, nodeCopy));
 }
 
-TYPED_TEST(TYsonTypedTest, ConvertToNode)
+TYPED_TEST(TYsonStringTest, ConvertToNode)
 {
-    TString yson = "{key=value; other_key=10}";
+    std::string yson = "{key=value; other_key=10}";
     auto node = NYT::NYTree::ConvertToNode(TypeParam(yson));
 
     ASSERT_NO_THROW(node->AsMap());
@@ -106,10 +122,10 @@ TYPED_TEST(TYsonTypedTest, ConvertToNode)
 
     child = node->AsMap()->FindChild("key");
     for (auto format : TEnumTraits<EYsonFormat>::GetDomainValues()) {
-        EXPECT_EQ("value", ConvertTo<TString>(child));
-        EXPECT_EQ("value", ConvertTo<TString>(ConvertToYsonString(child, format)));
+        EXPECT_EQ("value", ConvertTo<std::string>(child));
+        EXPECT_EQ("value", ConvertTo<std::string>(ConvertToYsonString(child, format)));
     }
-    EXPECT_EQ(ConvertTo<TString>(ConvertToYsonString(child)), "value");
+    EXPECT_EQ(ConvertTo<std::string>(ConvertToYsonString(child)), "value");
 
     child = node->AsMap()->FindChild("other_key");
     for (auto format : TEnumTraits<EYsonFormat>::GetDomainValues()) {
@@ -118,9 +134,9 @@ TYPED_TEST(TYsonTypedTest, ConvertToNode)
     }
 }
 
-TYPED_TEST(TYsonTypedTest, ListFragment)
+TYPED_TEST(TYsonStringTest, ListFragment)
 {
-    TString yson = "{a=b};{c=d}";
+    std::string yson = "{a=b};{c=d}";
     NYT::NYTree::INodePtr node;
 
     node = NYT::NYTree::ConvertToNode(TypeParam(yson, EYsonType::ListFragment));
@@ -129,10 +145,10 @@ TYPED_TEST(TYsonTypedTest, ListFragment)
         ConvertToYsonString(node, EYsonFormat::Text).AsStringBuf());
 }
 
-TYPED_TEST(TYsonTypedTest, ConvertFromStream)
+TYPED_TEST(TYsonStringTest, ConvertFromStream)
 {
-    TString yson = "{key=value}";
-    TStringInput ysonStream(yson);
+    std::string yson = "{key=value}";
+    TMemoryInput ysonStream(yson);
 
     auto node = ConvertToNode(&ysonStream);
     ASSERT_NO_THROW(node->AsMap());
@@ -140,22 +156,23 @@ TYPED_TEST(TYsonTypedTest, ConvertFromStream)
         ConvertToYsonString(node, EYsonFormat::Text).AsStringBuf());
 }
 
-TYPED_TEST(TYsonTypedTest, ConvertToProducerNode)
+TYPED_TEST(TYsonStringTest, ConvertToProducerNode)
 {
     // Make consumer
     TStringStream output;
-    TYsonWriter writer(&output, EYsonFormat::Text);
+    TBufferedYsonWriter writer(&output, EYsonFormat::Text);
 
     // Make producer
     auto ysonProducer = ConvertToProducer(TypeParam(TStringBuf("{key=value}")));
 
     // Apply producer to consumer
     ysonProducer.Run(&writer);
+    writer.Flush();
 
     EXPECT_EQ("{\"key\"=\"value\";}", output.Str());
 }
 
-TYPED_TEST(TYsonTypedTest, ConvertToProducerListFragment)
+TYPED_TEST(TYsonStringTest, ConvertToProducerListFragment)
 {
     {
         auto producer = ConvertToProducer(TypeParam(TStringBuf("{a=b}; {c=d}"), EYsonType::ListFragment));
@@ -170,7 +187,7 @@ TYPED_TEST(TYsonTypedTest, ConvertToProducerListFragment)
     }
 }
 
-TYPED_TEST(TYsonTypedTest, ConvertToForPodTypes)
+TYPED_TEST(TYsonStringTest, ConvertToForPodTypes)
 {
     {
         auto node = ConvertToNode(42);
@@ -444,7 +461,7 @@ TEST(TYsonStringMergerTest, BinaryYsonStrings)
         {element0YsonStringBuf, element1YsonStringBuf},
         EYsonFormat::Text);
 
-    auto expectedYsonString = TYsonString{R"({"first_key"={a=1};"second_key"=)" + TString{element1YsonStringBuf.AsStringBuf()} + ";}"};
+    auto expectedYsonString = TYsonString{R"({"first_key"={a=1};"second_key"=)" + std::string{element1YsonStringBuf.AsStringBuf()} + ";}"};
     EXPECT_EQ(mergedYsonString.AsStringBuf(), expectedYsonString.AsStringBuf());
 
     auto node = ConvertToNode(mergedYsonString);
@@ -473,11 +490,11 @@ class TYsonStringSerializationTest
 TEST_P(TYsonStringSerializationTest, Do)
 {
     auto str = GetParam();
-    TString buffer;
-    TStringOutput output(buffer);
+    std::string buffer;
+    TStdStringOutput output(buffer);
     TStreamSaveContext saveContext(&output);
     Save(saveContext, str);
-    TStringInput input(buffer);
+    TMemoryInput input(buffer);
     TStreamLoadContext loadContext(&input);
     EXPECT_EQ(str, Load<TYsonString>(loadContext));
 }

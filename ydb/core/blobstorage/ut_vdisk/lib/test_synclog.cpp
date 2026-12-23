@@ -42,17 +42,17 @@ class TDataWriterActor : public TActorBootstrapped<TDataWriterActor> {
     void Bootstrap(const TActorContext &ctx) {
         SendBlockMessages(ctx);
         Become(&TThis::StateWorking);
-        ctx.Schedule(Period, new TEvents::TEvWakeup());
+        ctx.Schedule(Period, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void HandleWakeup(const TActorContext &ctx) {
         Y_ABORT_UNLESS(Iterations);
         if (--Iterations == 0) {
-            ctx.Send(ParentId, new TEvents::TEvCompleted);
+            ctx.Send(ParentId, NActors::NewEvent<TEvents::TEvCompleted>());
             Die(ctx);
         } else {
             SendBlockMessages(ctx);
-            ctx.Schedule(Period, new TEvents::TEvWakeup());
+            ctx.Schedule(Period, NActors::NewEvent<TEvents::TEvWakeup>());
         }
     }
 
@@ -67,10 +67,10 @@ class TDataWriterActor : public TActorBootstrapped<TDataWriterActor> {
             logCmd.SerializeToArcadiaStream(&serializer);
             TIntrusivePtr<TEventSerializedData> buffers = serializer.Release(logCmd.CreateSerializationInfo(false));
             ctx.Send(TestCtx->LoggerId,
-                     new NPDisk::TEvLog(TestCtx->PDiskCtx->Dsk->Owner, TestCtx->PDiskCtx->Dsk->OwnerRound,
+                     NActors::NewEvent<NPDisk::TEvLog>(TestCtx->PDiskCtx->Dsk->Owner, TestCtx->PDiskCtx->Dsk->OwnerRound,
                                         TLogSignature::SignatureBlock, TRcBuf(buffers->GetString()), seg, nullptr));
             // FIXME: problems on reboot
-            ctx.Send(TestCtx->SyncLogId, new NSyncLog::TEvSyncLogPut(seg.Point(), tabletId, Generation, 0));
+            ctx.Send(TestCtx->SyncLogId, NActors::NewEvent<NSyncLog::TEvSyncLogPut>(seg.Point(), tabletId, Generation, 0));
         }
     }
 
@@ -106,7 +106,7 @@ class TSyncerActor : public TActorBootstrapped<TSyncerActor> {
 
     void ScheduleNextSync(const TActorContext &ctx) {
         // Schedule next sync
-        ctx.Schedule(Period, new TEvents::TEvWakeup());
+        ctx.Schedule(Period, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Sync(const TActorContext &ctx) {
@@ -173,7 +173,7 @@ class TSyncLogTestWriteActor : public TActorBootstrapped<TSyncLogTestWriteActor>
         Db = MakeIntrusive<TDb>(VDiskConfig, VCtx);
 
         ctx.Send(VDiskConfig->BaseInfo.PDiskActorID,
-            new NPDisk::TEvYardInit(2, TestCtx->SelfVDiskId, VDiskConfig->BaseInfo.PDiskGuid));
+            NActors::NewEvent<NPDisk::TEvYardInit>(2, TestCtx->SelfVDiskId, VDiskConfig->BaseInfo.PDiskGuid));
         Become(&TThis::StateInitialize);
     }
 
@@ -199,7 +199,8 @@ class TSyncLogTestWriteActor : public TActorBootstrapped<TSyncLogTestWriteActor>
                     Db->VCtx->VDiskCounters));
 
         // RecoveryLogCutter
-        TLogCutterCtx logCutterCtx = {VCtx, TestCtx->PDiskCtx, TestCtx->LsnMngr, VDiskConfig, TestCtx->LoggerId, false};
+        TLogCutterCtx logCutterCtx = {VCtx, TestCtx->PDiskCtx, TestCtx->LsnMngr, VDiskConfig,
+            TestCtx->LoggerId, false, {}};
         LogCutterId = ctx.Register(CreateRecoveryLogCutter(std::move(logCutterCtx)));
 
         // Repaired SyncLog State
@@ -223,6 +224,7 @@ class TSyncLogTestWriteActor : public TActorBootstrapped<TSyncLogTestWriteActor>
                 TestCtx->LoggerId,
                 LogCutterId,
                 TActorId{},
+                TActorId{},
                 VDiskConfig->SyncLogMaxDiskAmount,
                 VDiskConfig->SyncLogMaxEntryPointSize,
                 VDiskConfig->SyncLogMaxMemAmount,
@@ -230,11 +232,14 @@ class TSyncLogTestWriteActor : public TActorBootstrapped<TSyncLogTestWriteActor>
                 Db->SyncLogFirstLsnToKeep,
                 false,
                 TControlWrapper(0, 0, 1),
-                TControlWrapper(20'000'000, 1, 100'000'000'000));
-        TestCtx->SyncLogId = ctx.Register(CreateSyncLogActor(slCtx, Conf->GroupInfo, TestCtx->SelfVDiskId, std::move(repaired)));
+                false,
+                TControlWrapper(20'000'000, 1, 100'000'000'000),
+                TControlWrapper(1'000'000, 1, 10'000'000));
+        TestCtx->SyncLogId = ctx.Register(CreateSyncLogActor(slCtx, Conf->GroupInfo, TestCtx->SelfVDiskId,
+            TestCtx->LsnMngr->GetLastAllocatedLsnForSyncLog(), std::move(repaired)));
         // Send Db birth lsn
         ui64 dbBirthLsn = 0;
-        ctx.Send(TestCtx->SyncLogId, new NSyncLog::TEvSyncLogDbBirthLsn(dbBirthLsn));
+        ctx.Send(TestCtx->SyncLogId, NActors::NewEvent<NSyncLog::TEvSyncLogDbBirthLsn>(dbBirthLsn));
 
         // run data writer
         DataWriterId = ctx.Register(new TDataWriterActor(TestCtx, ctx.SelfID));

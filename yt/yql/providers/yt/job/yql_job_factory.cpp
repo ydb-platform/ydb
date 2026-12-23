@@ -1,5 +1,7 @@
 #include "yql_job_factory.h"
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/reader_impl_base.h>
+
 #include <yt/yql/providers/yt/comp_nodes/yql_mkql_input.h>
 #include <yt/yql/providers/yt/comp_nodes/yql_mkql_output.h>
 #include <yt/yql/providers/yt/comp_nodes/yql_mkql_table_content.h>
@@ -26,7 +28,8 @@ TComputationNodeFactory GetJobFactory(NYql::NCommon::TCodecContext& codecCtx, co
                 return WrapYtTableContent(codecCtx, ctx.Mutables, callable, optLLVM, {} /*empty pathPrefix inside job*/);
             }
             if (name == "BlockTableContent") {
-                return WrapYtBlockTableContent(codecCtx, ctx.Mutables, callable, {} /*empty pathPrefix inside job*/);
+                EDatumValidationMode datumValidationMode = specs ? specs->DatumValidationMode_ : DefaultDatumValidationMode;
+                return WrapYtBlockTableContent(codecCtx, ctx.Mutables, callable, {} /*empty pathPrefix inside job*/, datumValidationMode);
             }
             if (name == "Input") {
                 YQL_ENSURE(reader);

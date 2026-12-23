@@ -2,7 +2,10 @@
 #include "types.h"
 
 #include <ydb/core/base/events.h>
+#include <ydb/core/base/row_version.h>
 #include <ydb/core/protos/long_tx_service.pb.h>
+#include <ydb/core/tx/long_tx_service/public/snapshot_handle.h>
+#include <ydb/core/scheme/scheme_tabledefs.h>
 
 #include <yql/essentials/public/issue/yql_issue_message.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
@@ -33,6 +36,12 @@ namespace NLongTxService {
             EvSubscribeLock,
             EvLockStatus,
             EvUnsubscribeLock,
+            EvCollectSnapshots,
+            EvCollectSnapshotsResult,
+            EvPropagateSnapshots,
+            EvPropagateSnapshotsResult,
+            EvRemoteSnapshotsPrefill,
+            EvRemoteSnapshotsPrefillResult,
             EvWaitingLockAdd,
             EvWaitingLockRemove,
             EvWaitingLockDeadlock,
@@ -48,6 +57,9 @@ namespace NLongTxService {
         static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_LONG_TX_SERVICE),
                       "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_LONG_TX_SERVICE)");
 
+        // With snapshot locking enabled, readable modes receive a snapshot
+        // checked for freshness before the reply. BeginTx does not retain it:
+        // later reads may fail once its history is cleaned up.
         struct TEvBeginTx
             : TEventPB<TEvBeginTx, NKikimrLongTxService::TEvBeginTx, EvBeginTx>
         {
@@ -171,13 +183,15 @@ namespace NLongTxService {
         };
 
         struct TEvAcquireReadSnapshot
-            : TEventPB<TEvAcquireReadSnapshot, NKikimrLongTxService::TEvAcquireReadSnapshot, EvAcquireReadSnapshot>
+            : TEventLocal<TEvAcquireReadSnapshot, EvAcquireReadSnapshot>
         {
             TEvAcquireReadSnapshot() = default;
 
             template<class... TArgs>
-            explicit TEvAcquireReadSnapshot(const TString& databaseName, TArgs&&... args) {
-                Record.SetDatabaseName(databaseName);
+            explicit TEvAcquireReadSnapshot(const TString& databaseName, TVector<NKikimr::TTableId> tableIds = {}, TArgs&&... args)
+                : DatabaseName(databaseName)
+                , TableIds(std::move(tableIds))
+            {
                 (SetOptionalArg(std::forward<TArgs>(args)), ...);
             }
 
@@ -185,32 +199,51 @@ namespace NLongTxService {
                 Orbit = std::move(orbit);
             }
 
+            void SetOptionalArg(const TRowVersion& snapshot) {
+                Snapshot = snapshot;
+            }
+
+            void SetOptionalArg(TString sessionId) {
+                SessionId = std::move(sessionId);
+            }
+
+            TString DatabaseName;
+            TVector<NKikimr::TTableId> TableIds;
+            TString SessionId;
+            // Register this exact version within the local promotion window; locking must be enabled.
+            // Readers must still check that its history exists.
+            TMaybe<TRowVersion> Snapshot;
             NLWTrace::TOrbit Orbit;
         };
 
         struct TEvAcquireReadSnapshotResult
-            : TEventPB<TEvAcquireReadSnapshotResult, NKikimrLongTxService::TEvAcquireReadSnapshotResult, EvAcquireReadSnapshotResult>
+            : TEventLocal<TEvAcquireReadSnapshotResult, EvAcquireReadSnapshotResult>
         {
             TEvAcquireReadSnapshotResult() = default;
 
             // Success
-            explicit TEvAcquireReadSnapshotResult(const TString& databaseName, const TRowVersion& snapshot, NLWTrace::TOrbit&& orbit) {
-                Record.SetStatus(Ydb::StatusIds::SUCCESS);
-                Record.SetSnapshotStep(snapshot.Step);
-                Record.SetSnapshotTxId(snapshot.TxId);
-                Record.SetDatabaseName(databaseName);
-                Orbit = std::move(orbit);
+            explicit TEvAcquireReadSnapshotResult(const TString& databaseName, const TRowVersion& snapshot, NKqp::TSnapshotHandle&& snapshotHandle, NLWTrace::TOrbit&& orbit)
+                : Status(Ydb::StatusIds::SUCCESS)
+                , DatabaseName(databaseName)
+                , Snapshot(snapshot)
+                , SnapshotHandle(std::move(snapshotHandle))
+                , Orbit(std::move(orbit))
+            {
             }
 
             // Failure
-            explicit TEvAcquireReadSnapshotResult(Ydb::StatusIds::StatusCode status, const NYql::TIssues& issues, NLWTrace::TOrbit&& orbit) {
-                Record.SetStatus(status);
-                if (issues) {
-                    IssuesToMessage(issues, Record.MutableIssues());
-                }
-                Orbit = std::move(orbit);
+            explicit TEvAcquireReadSnapshotResult(Ydb::StatusIds::StatusCode status, const NYql::TIssues& issues, NLWTrace::TOrbit&& orbit)
+                : Status(status)
+                , Issues(issues)
+                , Orbit(std::move(orbit))
+            {
             }
 
+            Ydb::StatusIds::StatusCode Status;
+            NYql::TIssues Issues;
+            TString DatabaseName;
+            TRowVersion Snapshot;
+            NKqp::TSnapshotHandle SnapshotHandle;
             NLWTrace::TOrbit Orbit;
         };
 
@@ -295,6 +328,42 @@ namespace NLongTxService {
                 Record.SetLockId(lockId);
                 Record.SetLockNode(lockNode);
             }
+        };
+
+        struct TEvCollectSnapshots
+            : TEventPB<TEvCollectSnapshots, NKikimrLongTxService::TEvCollectSnapshots, EvCollectSnapshots>
+        {
+            TEvCollectSnapshots() = default;
+        };
+
+        struct TEvCollectSnapshotsResult
+            : TEventPB<TEvCollectSnapshotsResult, NKikimrLongTxService::TEvCollectSnapshotsResult, EvCollectSnapshotsResult>
+        {
+            TEvCollectSnapshotsResult() = default;
+        };
+
+        struct TEvPropagateSnapshots
+            : TEventPB<TEvPropagateSnapshots, NKikimrLongTxService::TEvPropagateSnapshots, EvPropagateSnapshots>
+        {
+            TEvPropagateSnapshots() = default;
+        };
+
+        struct TEvPropagateSnapshotsResult
+            : TEventPB<TEvPropagateSnapshotsResult, NKikimrLongTxService::TEvPropagateSnapshotsResult, EvPropagateSnapshotsResult>
+        {
+            TEvPropagateSnapshotsResult() = default;
+        };
+
+        struct TEvRemoteSnapshotsPrefill
+            : TEventPB<TEvRemoteSnapshotsPrefill, NKikimrLongTxService::TEvRemoteSnapshotsPrefill, EvRemoteSnapshotsPrefill>
+        {
+            TEvRemoteSnapshotsPrefill() = default;
+        };
+
+        struct TEvRemoteSnapshotsPrefillResult
+            : TEventPB<TEvRemoteSnapshotsPrefillResult, NKikimrLongTxService::TEvRemoteSnapshotsPrefillResult, EvRemoteSnapshotsPrefillResult>
+        {
+            TEvRemoteSnapshotsPrefillResult() = default;
         };
 
         struct TEvWaitingLockAdd

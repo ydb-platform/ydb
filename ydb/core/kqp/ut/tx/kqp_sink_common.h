@@ -23,9 +23,10 @@ protected:
     virtual void Setup(TKikimrSettings&) {}
     virtual void DoExecute() = 0;
 public:
-    void Execute() {
+    void Execute(bool prepareTables = true) {
         auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(UseRealThreads);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableSnapshotIsolationRW(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableReadCommittedIsolation(true);
         if (FastSnapshotExpiration) {
             settings.SetKeepSnapshotTimeout(TDuration::Seconds(1));
         }
@@ -35,18 +36,19 @@ public:
         Kikimr = std::make_unique<TKikimrRunner>(settings);
         Tests::NCommon::TLoggerInit(*Kikimr).Initialize();
 
-        auto client = Kikimr->GetQueryClient();
-
         auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
         csController->SetOverridePeriodicWakeupActivationPeriod(TDuration::Seconds(1));
         csController->SetOverrideLagForCompactionBeforeTierings(TDuration::Seconds(1));
 
-        if (UseRealThreads) {
-            PrepareTables(client);
-        } else {
-            Kikimr->RunCall([&]{
+        if (prepareTables) {
+            auto client = Kikimr->GetQueryClient();
+            if (UseRealThreads) {
                 PrepareTables(client);
-            });
+            } else {
+                Kikimr->RunCall([&] {
+                    PrepareTables(client);
+                });
+            }
         }
 
         DoExecute();
@@ -90,7 +92,18 @@ public:
                     AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 100,
                     UNIFORM_PARTITIONS = 100
                 );
-            )", type, type, type), TTxControl::NoTx()).GetValueSync();
+                CREATE TABLE `/Root/Test2` (
+                    Group Uint32 not null,
+                    Name String not null,
+                    Amount Uint64,
+                    Comment String,
+                    INDEX idx_comment GLOBAL UNIQUE ON (`Comment`),
+                    PRIMARY KEY (Group, Name)
+                ) WITH (
+                    STORE = %s,
+                    AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 10
+                );
+            )", type, type, type, type), TTxControl::NoTx()).GetValueSync();
             UNIT_ASSERT_C(result.GetStatus() == NYdb::EStatus::SUCCESS, result.GetIssues().ToString());
         }
 
@@ -100,6 +113,10 @@ public:
                     (1u, "Anna", 3500ul, "None"),
                     (1u, "Paul", 300ul, "None"),
                     (2u, "Tony", 7200ul, "None");
+                REPLACE INTO `Test2` (Group, Name, Amount, Comment) VALUES
+                    (1u, "Anna", 3500ul, "1"),
+                    (1u, "Paul", 300ul, "2"),
+                    (2u, "Tony", 7200ul, "3");
                 REPLACE INTO `KV` (Key, Value) VALUES
                     (1u, "One"),
                     (2u, "Two"),

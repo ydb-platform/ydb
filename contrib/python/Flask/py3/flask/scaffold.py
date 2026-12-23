@@ -3,7 +3,6 @@ import mimetypes
 import json
 import os
 import pathlib
-import pkgutil
 import sys
 import typing as t
 from collections import defaultdict
@@ -106,7 +105,12 @@ class Scaffold:
         self.static_url_path = static_url_path
 
         package_name = import_name
-        self.module_loader = pkgutil.find_loader(import_name)
+        try:
+            spec = importlib.util.find_spec(import_name)
+            self.module_loader = spec.loader if spec is not None else None
+        except (ImportError, AttributeError, TypeError, ValueError) as ex:
+            msg = "Error while finding loader for {!r} ({}: {})"
+            raise ImportError(msg.format(import_name, type(ex), ex)) from ex
         if self.module_loader and not self.module_loader.is_package(import_name):
             package_name = package_name.rsplit('.', 1)[0]
         self._builtin_resource_prefix = package_name.replace('.', '/')
@@ -898,10 +902,14 @@ def _find_package_path(import_name):
             return os.path.dirname(root_spec.origin)
 
     # we were unable to find the `package_path` using PEP 451 loaders
-    loader = pkgutil.get_loader(root_mod_name)
+    if root_mod_name == "__main__":
+        return os.getcwd()
 
-    if loader is None or root_mod_name == "__main__":
-        # import name is not found, or interactive/main module
+    spec = importlib.util.find_spec(root_mod_name)
+    loader = spec.loader if spec is not None else None
+
+    if loader is None:
+        # import name is not found
         return os.getcwd()
 
     if hasattr(loader, "get_filename"):

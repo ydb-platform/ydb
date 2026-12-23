@@ -1,57 +1,45 @@
-import os
+import logging
 import pytest
 import random
 import string
 
-from ydb.tests.fq.streaming.common import Kikimr
-from ydb.tests.library.common.types import Erasure
-from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
+from ydb.tests.library.harness.param_constants import kikimr_driver_path
+from ydb.tests.fq.streaming_common.common import Kikimr, counter_nodes, get_ydb_config, set_test_env
+
+logger = logging.getLogger(__name__)
 
 
 @pytest.fixture(scope="module")
 def kikimr(request):
     param = getattr(request, "param", {})
-    enable_watermarks = param.get("enable_watermarks", False)
-    enable_shared_reading_in_streaming_queries = param.get("enable_shared_reading_in_streaming_queries", True)
+    set_test_env(request)
 
-    def get_ydb_config():
-        extra_feature_flags = {
-            "enable_external_data_sources",
-            "enable_streaming_queries",
-            "enable_streaming_queries_counters",
-            "enable_topics_sql_io_operations",
-            "enable_streaming_queries_pq_sink_deduplication"
-        }
-        if enable_shared_reading_in_streaming_queries:
-            extra_feature_flags.add("enable_shared_reading_in_streaming_queries")
+    main_binary_path = kikimr_driver_path()
 
-        config = KikimrConfigGenerator(
-            erasure=Erasure.MIRROR_3_DC,
-            pq_client_service_types=["yandex-query"],
-            extra_feature_flags=extra_feature_flags,
-            query_service_config={
-                "available_external_data_sources": ["ObjectStorage", "Ydb", "YdbTopics"],
-                "enable_match_recognize": True
-            },
-            table_service_config={
-                "enable_watermarks": enable_watermarks,
-                "dq_channel_version": 1,
-            },
-            default_clusteradmin="root@builtin",
-            use_in_memory_pdisks=False,
-        )
+    logger.info(f"Main binary path: {main_binary_path}")
 
-        config.yaml_config["log_config"]["default_level"] = 8
+    config = get_ydb_config(request)
+    config.set_binary_paths([main_binary_path])
 
-        return config
-
-    checkpointing_period_ms = param.get("checkpointing_period_ms", "200")
-    os.environ["YDB_TEST_DEFAULT_CHECKPOINTING_PERIOD_MS"] = checkpointing_period_ms
-    os.environ["YDB_TEST_LEASE_DURATION_SEC"] = "5"
-
-    kikimr = Kikimr(get_ydb_config())
+    config.yaml_config["feature_flags"]["enable_secure_script_executions"] = False
+    if max_message_size := param.get("max_message_size"):
+        config.yaml_config["grpc_config"]["max_message_size"] = max_message_size
+        config.yaml_config["pqconfig"]["max_message_size_bytes"] = max_message_size
+    kikimr = Kikimr(
+        config,
+        main_binary_path=main_binary_path,
+        enable_discovery=param.get("enable_discovery", True),
+        tenant_database="/Root/my_tenant",
+    )
     yield kikimr
     kikimr.stop()
+
+
+@pytest.fixture
+def wait_initial_resources(kikimr: Kikimr) -> None:
+    # A partial planner snapshot can place all readers on one node, causing
+    # the health check to restart the query during test assertions.
+    kikimr.wait_kqp_node_count(expected_count=len(counter_nodes(kikimr.cluster)), timeout_seconds=120)
 
 
 @pytest.fixture

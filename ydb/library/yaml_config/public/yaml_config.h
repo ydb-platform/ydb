@@ -110,13 +110,13 @@ struct TIncompatibilityRule {
         TString Name;
         std::variant<std::monostate, THashSet<TString>> Values;
         bool Negated = false;
-        
+
         bool Matches(const TLabel& label, const TString& actualLabelName) const;
     };
-    
+
     TVector<TLabelPattern> Patterns;
     TString RuleName;
-    
+
     enum class ESource {
         BuiltIn,
         UserDefined
@@ -128,19 +128,21 @@ class TIncompatibilityRules {
 public:
     static constexpr const char* UNSET_LABEL_MARKER = "$unset";
     static constexpr const char* EMPTY_LABEL_MARKER = "$empty";
-    
+
     static TIncompatibilityRules GetDefaultRules();
-    
+
     void AddRule(TIncompatibilityRule rule);
     void RemoveRule(const TString& ruleName);
-    
+
     bool IsCompatible(const TVector<TLabel>& combination,
                      const TVector<std::pair<TString, TSet<TLabel>>>& labelNames) const;
-    
+
     bool IsCompatible(const TMap<TString, TString>& labels) const;
-    
+
+    void ForEachActiveRule(const std::function<void(const TIncompatibilityRule&)>& callback) const;
+
     void MergeWith(const TIncompatibilityRules& userRules);
-    
+
     size_t GetRuleCount() const { return RulesByName.size(); }
     size_t GetDisabledCount() const { return DisabledRules.size(); }
 
@@ -149,7 +151,7 @@ public:
 private:
     TMap<TString, TIncompatibilityRule> RulesByName;
     THashSet<TString> DisabledRules;
-    
+
     friend TIncompatibilityRules ParseIncompatibilityRules(const NFyaml::TNodeRef& root);
 };
 
@@ -203,6 +205,19 @@ void ResolveUniqueDocs(
     NFyaml::TDocument& doc,
     const std::function<void(TDocumentConfig&&)>& onDocument);
 
+// Resolve distinct top-level section combinations, preserving selector correlations.
+// "/" selects the full config. Callback nodes are valid only during the call.
+void EnumerateDistinctProjections(
+    NFyaml::TDocument& doc,
+    const TVector<TString>& sections,
+    const std::function<void(NFyaml::TNodeRef)>& onProjection);
+
+// Collect top-level section paths from the base config and all selector overrides.
+TSet<TString> CollectConfigSections(NFyaml::TDocument& doc);
+
+// Check selector application for all compatible labels, resolving each section independently.
+void ValidateResolve(NFyaml::TDocument& doc);
+
 /**
  * Calculates hash of resolved config
  * Used to ensure that cli resolves config the same as a server
@@ -244,6 +259,15 @@ void AppendDatabaseConfig(NFyaml::TDocument& config, NFyaml::TDocument& database
 NFyaml::TDocument FuseConfigs(const TString& baseConfig, const TString& consoleConfig);
 
 /**
+ * Resolves per-database config selectors in isolation.
+ * Applies matching selectors from the database config's own selector_config,
+ * strips selector_config and allowed_labels from the document,
+ * and preserves all existed YAML tags on 'config' nodes at all levels for downstream merging.
+ * No-op if the document has no selector_config or allowed_labels.
+ */
+void ResolveDatabaseConfig(NFyaml::TDocument& doc, const TSet<TNamedLabel>& labels);
+
+/**
  * Parses config version
  */
 ui64 GetVersion(const TString& config);
@@ -252,14 +276,6 @@ ui64 GetVersion(const TString& config);
  * Represents config metadata
  */
 struct TMainMetadata {
-    std::optional<ui64> Version;
-    std::optional<TString> Cluster;
-};
-
-/**
- * Represents config metadata
- */
-struct TStorageMetadata {
     std::optional<ui64> Version;
     std::optional<TString> Cluster;
 };
@@ -302,11 +318,6 @@ TMainMetadata GetMainMetadata(const TString& config);
 TDatabaseMetadata GetDatabaseMetadata(const TString& config);
 
 /**
- * Parses storage config metadata
- */
-TStorageMetadata GetStorageMetadata(const TString& config);
-
-/**
  * Parses volatile config metadata
  */
 TVolatileMetadata GetVolatileMetadata(const TString& config);
@@ -319,22 +330,17 @@ TString ReplaceMetadata(const TString& config, const TMainMetadata& metadata);
 /**
  * Takes valid MainConfig and increases version exactly by one
  */
- TString UpgradeMainConfigVersion(const TString& config);
+TString UpgradeMainConfigVersion(const TString& config);
 
 /**
- * Takes valid MainConfig and increases version exactly by one
+ * Takes valid DatabaseConfig and increases version exactly by one
  */
-TString UpgradeStorageConfigVersion(const TString& config);
+TString UpgradeDatabaseConfigVersion(const TString& config);
 
 /**
  * Replaces metadata in database config
  */
 TString ReplaceMetadata(const TString& config, const TDatabaseMetadata& metadata);
-
-/**
- * Replaces metadata in storage config
- */
-TString ReplaceMetadata(const TString& config, const TStorageMetadata& metadata);
 
 /**
  * Replaces volatile metadata in config
@@ -350,11 +356,6 @@ bool IsVolatileConfig(const TString& config);
  * Checks whether string is main config or not
  */
 bool IsMainConfig(const TString& config);
-
-/**
- * Checks whether string is storage config or not
- */
-bool IsStorageConfig(const TString& config);
 
 /**
  * Checks whether string is main config or not

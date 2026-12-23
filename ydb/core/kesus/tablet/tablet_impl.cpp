@@ -6,11 +6,13 @@
 
 #include <ydb/library/actors/core/hfunc.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KESUS_TABLET
+
 namespace NKikimr {
 namespace NKesus {
 
 TKesusTablet::TKesusTablet(const TActorId& tablet, TTabletStorageInfo* info)
-    : TActor(&TThis::StateInit)
+    : TTabletActor(&TThis::StateInit)
     , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
 {
     TabletCountersPtr.Reset(new TProtobufTabletCounters<
@@ -68,7 +70,8 @@ void TKesusTablet::OnTabletDead(TEvTablet::TEvTabletDead::TPtr& ev, const TActor
 }
 
 void TKesusTablet::OnActivateExecutor(const TActorContext& ctx) {
-    LOG_INFO(ctx, NKikimrServices::KESUS_TABLET, "OnActivateExecutor: %" PRIu64, TabletID());
+    YDB_LOG_INFO_CTX(ctx, "OnActivateExecutor",
+        {"tabletId", TabletID()});
 
     Executor()->RegisterExternalTabletCounters(TabletCountersPtr.Release());
     Execute(CreateTxInitSchema(), ctx);
@@ -279,6 +282,7 @@ STFUNC(TKesusTablet::StateWork) {
         hFunc(TEvKesus::TEvAcquireSemaphore, Handle);
         hFunc(TEvKesus::TEvCreateSemaphore, Handle);
         hFunc(TEvKesus::TEvDescribeSemaphore, Handle);
+        hFunc(TEvKesus::TEvDescribeSemaphores, Handle);
         hFunc(TEvKesus::TEvDeleteSemaphore, Handle);
         hFunc(TEvKesus::TEvReleaseSemaphore, Handle);
         hFunc(TEvKesus::TEvUpdateSemaphore, Handle);
@@ -311,7 +315,8 @@ STFUNC(TKesusTablet::StateWork) {
 
         default:
             if (!HandleDefaultEvents(ev, SelfId())) {
-                LOG_WARN(*TActivationContext::ActorSystem(), NKikimrServices::KESUS_TABLET, "Unexpected event 0x%x", ev->GetTypeRewrite());
+                YDB_LOG_WARN_CTX(*TActivationContext::ActorSystem(), "Unexpected event",
+                    {"type", ev->GetTypeRewrite()});
             }
             break;
     }

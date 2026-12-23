@@ -1,10 +1,11 @@
-LIBRARY()
+YQL_LIBRARY()
 
 PEERDIR(
     ydb/core/tablet
     ydb/public/api/grpc/draft
     ydb/public/api/protos
     ydb/core/base
+    ydb/core/resource_pools
     ydb/core/tx/data_events/common
     ydb/core/tx/sharding
     ydb/core/tx/long_tx_service/public
@@ -16,6 +17,7 @@ PEERDIR(
     contrib/libs/apache/arrow
     ydb/library/actors/core
     ydb/library/actors/wilson
+    library/cpp/lwtrace
 
     # Temporary fix dep ydb/core/tx/columnshard
     ydb/core/tablet_flat/protos

@@ -1,8 +1,11 @@
 #pragma once
 
 #include <ydb/core/kqp/opt/kqp_opt_impl.h>
+#include <yql/essentials/core/extract_predicate/extract_predicate.h>
 
 namespace NKikimr::NKqp::NOpt {
+
+NYql::TPredicateExtractorSettings MakeKqpExtractorSettings(const TKqpOptimizeContext& kqpCtx);
 
 struct TKqpMatchReadResult {
     NYql::NNodes::TExprBase Read;
@@ -47,7 +50,13 @@ struct TPrefixLookup {
 // Try to rewrite arbitrary table read to (ExtractMembers (Filter (Lookup LookupColumns) ResultColumns)
 TMaybe<TPrefixLookup> RewriteReadToPrefixLookup(NYql::NNodes::TExprBase read, NYql::TExprContext& ctx, const TKqpOptimizeContext& kqpCtx, TMaybe<size_t> maxKeys);
 
+TMaybe<TString> ChooseIndexForLookupJoin(const NYql::TKikimrTableDescription& mainTableDesc, const THashSet<TString>& rightJoinKeys);
+
+NYql::NNodes::TExprBase RedirectReadToIndex(NYql::NNodes::TExprBase read, const TString& indexName, NYql::TExprContext& ctx);
+
+// A non-null expectedRow constrains the prefix-column member to that row and enables
+// struct-parameter members as binding values; the value's parameter is not compared to expectedRow
+void TryExtractPrefixValues(const NYql::TExprNode::TPtr& expr, const THashSet<TString>& prefixColumnsSet,
+    TVector<std::pair<TString, NYql::TExprNode::TPtr>>& prefixValues, const NYql::TExprNode* expectedRow = nullptr);
+
 } // NKikimr::NKqp::NOpt
-
-
-

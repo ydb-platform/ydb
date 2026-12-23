@@ -1,5 +1,6 @@
 #include "statestorage.h"
 
+#include <ydb/core/protos/config.pb.h>
 #include <util/generic/xrange.h>
 #include <util/generic/mem_copy.h>
 #include <util/generic/algorithm.h>
@@ -8,7 +9,34 @@
 #include <ydb/core/blobstorage/base/utility.h>
 #include "statestorage_ringwalker.h"
 
+#include <array>
+
 namespace NKikimr {
+
+// With the scope validation of interconnect, a Board subscription gets its updates from a system replica, and the
+// tenant subscriber unsubscribes from it; the replica going down tells its subscribers so
+Y_UNIT_TEST_SUITE(TStateStorageEventScopes) {
+    bool Passes(ui32 type, const TScopeId& origin, const TScopeId& local) {
+        auto filter = std::make_shared<TEventFilter>();
+        RegisterStateStorageEventScopes(filter);
+        IEventHandle ev(TActorId(), type, 0, TActorId(), TActorId(), nullptr, 0, origin, {});
+        return filter->CheckIncomingEvent(ev, local);
+    }
+
+    const TScopeId SystemScope(0, 1);
+    const TScopeId TenantScope(1, 2);
+
+    Y_UNIT_TEST(BoardSubscriptionEventsPass) {
+        // from the system replica to the tenant subscriber
+        UNIT_ASSERT(Passes(TEvStateStorage::EvReplicaBoardInfoUpdate, SystemScope, TenantScope));
+        UNIT_ASSERT(Passes(TEvStateStorage::EvReplicaShutdown, SystemScope, TenantScope));
+        // from the tenant subscriber to the system replica
+        UNIT_ASSERT(Passes(TEvStateStorage::EvReplicaBoardUnsubscribe, TenantScope, SystemScope));
+        // the control: the initial lookup passes as it did
+        UNIT_ASSERT(Passes(TEvStateStorage::EvReplicaBoardLookup, TenantScope, SystemScope));
+        UNIT_ASSERT(Passes(TEvStateStorage::EvReplicaBoardInfo, SystemScope, TenantScope));
+    }
+}
 
 namespace NStateStorageOld {
 struct TStateStorageInfo : public TThrRefBase {
@@ -139,7 +167,7 @@ ui32 TStateStorageInfo::ContentHash() const {
 }
 
 static void CopyStateStorageRingInfo(
-    const NKikimrConfig::TDomainsConfig::TStateStorage::TRing &source,
+    const NKikimrConfig::TStateStorageConfig::TRing &source,
     TStateStorageInfo *info,
     char *serviceId,
     ui32 depth
@@ -156,7 +184,7 @@ static void CopyStateStorageRingInfo(
         for (ui32 iring = 0, ering = source.RingSize(); iring != ering; ++iring) {
             serviceId[depth] = (iring + 1);
 
-            const NKikimrConfig::TDomainsConfig::TStateStorage::TRing &ring = source.GetRing(iring);
+            const NKikimrConfig::TStateStorageConfig::TRing &ring = source.GetRing(iring);
             info->Rings[iring].UseRingSpecificNodeSelection = ring.GetUseRingSpecificNodeSelection();
             info->Rings[iring].IsDisabled = ring.GetIsDisabled();
 
@@ -199,7 +227,7 @@ static void CopyStateStorageRingInfo(
     Y_ABORT("must have rings or legacy node config");
 }
 
-TIntrusivePtr<TStateStorageInfo> BuildStateStorageInfo(char (&namePrefix)[TActorId::MaxServiceIDLength], const NKikimrConfig::TDomainsConfig::TStateStorage& config) {
+TIntrusivePtr<TStateStorageInfo> BuildStateStorageInfo(char (&namePrefix)[TActorId::MaxServiceIDLength], const NKikimrConfig::TStateStorageConfig& config) {
     TIntrusivePtr<TStateStorageInfo> info = new TStateStorageInfo();
     Y_ABORT_UNLESS(config.GetSSId() == 1);
     info->StateStorageVersion = config.GetStateStorageVersion();
@@ -219,7 +247,7 @@ TIntrusivePtr<TStateStorageInfo> BuildStateStorageInfo(char (&namePrefix)[TActor
     return info;
 }
 
-void BuildStateStorageInfos(const NKikimrConfig::TDomainsConfig::TStateStorage& config,
+void BuildStateStorageInfos(const NKikimrConfig::TStateStorageConfig& config,
     TIntrusivePtr<TStateStorageInfo> &stateStorageInfo,
     TIntrusivePtr<TStateStorageInfo> &boardInfo,
     TIntrusivePtr<TStateStorageInfo> &schemeBoardInfo)
@@ -273,7 +301,7 @@ Y_UNIT_TEST_SUITE(TStateStorageConfigCompareWithOld) {
             Y_ABORT_UNLESS(oldRetHash == newRetHash);
         }
     }
-    void DoTest(NKikimrConfig::TDomainsConfig::TStateStorage oldConfig, NKikimrConfig::TDomainsConfig::TStateStorage newConfig, ui32 rgIndex = 0) {
+    void DoTest(NKikimrConfig::TStateStorageConfig oldConfig, NKikimrConfig::TStateStorageConfig newConfig, ui32 rgIndex = 0) {
         TIntrusivePtr<NStateStorageOld::TStateStorageInfo> oldstateStorageInfo;
         TIntrusivePtr<NStateStorageOld::TStateStorageInfo> oldboardInfo;
         TIntrusivePtr<NStateStorageOld::TStateStorageInfo> oldschemeBoardInfo;
@@ -288,7 +316,7 @@ Y_UNIT_TEST_SUITE(TStateStorageConfigCompareWithOld) {
         Compare(oldschemeBoardInfo, schemeBoardInfo, rgIndex);
     }
 
-    void FillRing1(NKikimrConfig::TDomainsConfig::TStateStorage::TRing* ring) {
+    void FillRing1(NKikimrConfig::TStateStorageConfig::TRing* ring) {
         ring->SetNToSelect(5);
         for (ui32 nodeId : xrange(5, 13)) {
             ring->AddNode(nodeId);
@@ -296,13 +324,13 @@ Y_UNIT_TEST_SUITE(TStateStorageConfigCompareWithOld) {
     }
 
     Y_UNIT_TEST(TestReplicaActorIdAndSelectionIsSame1) {
-        NKikimrConfig::TDomainsConfig::TStateStorage config;
+        NKikimrConfig::TStateStorageConfig config;
         auto* ring = config.MutableRing();
         FillRing1(ring);
         DoTest(config, config);
     }
 
-    void FillRing2(NKikimrConfig::TDomainsConfig::TStateStorage::TRing* ring) {
+    void FillRing2(NKikimrConfig::TStateStorageConfig::TRing* ring) {
         ring->SetNToSelect(9);
         ui32 node = 10;
         for (ui32 j : xrange(0, 9)) {
@@ -315,15 +343,15 @@ Y_UNIT_TEST_SUITE(TStateStorageConfigCompareWithOld) {
         }
     }
     Y_UNIT_TEST(TestReplicaActorIdAndSelectionIsSame2) {
-        NKikimrConfig::TDomainsConfig::TStateStorage config;
+        NKikimrConfig::TStateStorageConfig config;
         auto* ring = config.MutableRing();
         FillRing2(ring);
         DoTest(config, config);
     }
 
     Y_UNIT_TEST(TestReplicaActorIdAndSelectionIsSame3) {
-        NKikimrConfig::TDomainsConfig::TStateStorage oldConfig;
-        NKikimrConfig::TDomainsConfig::TStateStorage newConfig;
+        NKikimrConfig::TStateStorageConfig oldConfig;
+        NKikimrConfig::TStateStorageConfig newConfig;
         auto* oldRing = oldConfig.MutableRing();
         auto* newRing = newConfig.AddRingGroups();
         FillRing2(oldRing);
@@ -332,8 +360,8 @@ Y_UNIT_TEST_SUITE(TStateStorageConfigCompareWithOld) {
     }
 
     Y_UNIT_TEST(TestReplicaActorIdAndSelectionIsSame4) {
-        NKikimrConfig::TDomainsConfig::TStateStorage oldConfig;
-        NKikimrConfig::TDomainsConfig::TStateStorage newConfig;
+        NKikimrConfig::TStateStorageConfig oldConfig;
+        NKikimrConfig::TStateStorageConfig newConfig;
         auto* oldRing = oldConfig.MutableRing();
         auto* newRing = newConfig.AddRingGroups();
         FillRing1(newRing);
@@ -417,6 +445,81 @@ Y_UNIT_TEST_SUITE(TStateStorageConfig) {
         UNIT_ASSERT(StabilityRun(3, 3, 3, true) == 7845257406715748850ULL);
         UNIT_ASSERT(StabilityRun(13, 3, 5, true) == 16411438521907095913ULL);
         UNIT_ASSERT(StabilityRun(13, 9, 8, true) == 5026957911653120252ULL);
+    }
+
+    Y_UNIT_TEST(ContentHashDistinguishesRingIndexPolicy) {
+        NKikimrConfig::TStateStorageConfig config;
+        auto* group = config.MutableRing();
+        group->SetNToSelect(1);
+        auto* ring = group->AddRing();
+        ring->AddNode(1);
+        ring->AddNode(2);
+        const auto legacy = BuildStateStorageInfo(config)->ContentHash();
+        group->SetUseRingIndexForNodeSelection(false);
+        UNIT_ASSERT_VALUES_EQUAL(BuildStateStorageInfo(config)->ContentHash(), legacy);
+        group->SetUseRingIndexForNodeSelection(true);
+        UNIT_ASSERT_UNEQUAL(BuildStateStorageInfo(config)->ContentHash(), legacy);
+    }
+
+    Y_UNIT_TEST(RingIndexSelectionIsStableAcrossReplicaReplacement) {
+        NKikimrConfig::TStateStorageConfig config;
+        auto* group = config.MutableRing();
+        group->SetUseRingIndexForNodeSelection(true);
+        group->SetNToSelect(5);
+        for (ui32 i : xrange(5)) {
+            auto* ring = group->AddRing();
+            ring->SetUseRingSpecificNodeSelection(true); // the group policy takes precedence
+            for (ui32 j : xrange(4)) {
+                ring->AddNode(1 + 4 * i + j);
+            }
+        }
+
+        // Exercise both serializations and compare a partial walk to the full group.
+        NKikimrConfig::TStateStorageConfig partialConfig;
+        partialConfig.AddRingGroups()->CopyFrom(*group);
+        partialConfig.MutableRingGroups(0)->SetNToSelect(3);
+        auto replacedConfig = config;
+        replacedConfig.MutableRing()->MutableRing(1)->SetNode(2, 100);
+
+        for (auto build : {BuildStateStorageInfo, BuildStateStorageBoardInfo, BuildSchemeBoardInfo}) {
+            const auto full = build(config);
+            const auto partial = build(partialConfig);
+            const auto replaced = build(replacedConfig);
+            TStateStorageInfo::TSelection before, after, subset;
+            // Pin routing across binary versions, including keys which collide in the ring walker's hash.
+            constexpr ui64 firstKey = 0x1000000000004ULL;
+            constexpr ui64 secondKey = 0x10000e04dc1e2ULL;
+            UNIT_ASSERT_VALUES_EQUAL(StateStorageHashFromTabletID(firstKey), StateStorageHashFromTabletID(secondKey));
+            const auto checkRoute = [&](ui64 key, const std::array<ui32, 5>& expected) {
+                full->SelectReplicas(key, &before, 0);
+                UNIT_ASSERT_VALUES_EQUAL(before.Sz, expected.size());
+                for (ui32 i : xrange(before.Sz)) {
+                    UNIT_ASSERT_VALUES_EQUAL(before.SelectedReplicas[i].NodeId(), expected[i]);
+                }
+            };
+            checkRoute(firstKey, {2, 8, 12, 13, 18});
+            checkRoute(secondKey, {1, 5, 11, 14, 18});
+            THashSet<std::pair<ui32, ui32>> firstTwoRings;
+            for (ui64 key : xrange(1024)) {
+                full->SelectReplicas(key, &before, 0);
+                replaced->SelectReplicas(key, &after, 0);
+                partial->SelectReplicas(key, &subset, 0);
+                firstTwoRings.emplace(before.SelectedReplicas[0].NodeId(), before.SelectedReplicas[1].NodeId());
+                for (ui32 i : xrange(before.Sz)) {
+                    const auto& oldReplica = before.SelectedReplicas[i];
+                    if (oldReplica.NodeId() == 7) {
+                        UNIT_ASSERT_VALUES_EQUAL(after.SelectedReplicas[i].NodeId(), 100u);
+                    } else {
+                        UNIT_ASSERT_EQUAL(after.SelectedReplicas[i], oldReplica);
+                    }
+                }
+                for (const auto& replica : subset) {
+                    const ui32 ringIdx = (replica.NodeId() - 1) / 4;
+                    UNIT_ASSERT_EQUAL(replica, before.SelectedReplicas[ringIdx]);
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(firstTwoRings.size(), 16u);
+        }
     }
 
     Y_UNIT_TEST(TestReplicaSelectionUniqueCombinations) {

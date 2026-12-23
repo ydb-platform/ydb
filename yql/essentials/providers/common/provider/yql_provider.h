@@ -10,6 +10,7 @@
 #include <library/cpp/yson/writer.h>
 
 #include <util/generic/hash_set.h>
+#include <util/generic/maybe.h>
 #include <util/generic/string.h>
 #include <util/generic/strbuf.h>
 
@@ -44,6 +45,7 @@ struct TWriteTableSettings {
     NNodes::TMaybeNode<NNodes::TCoLambda> Filter;
     NNodes::TMaybeNode<NNodes::TCoLambda> Update;
     NNodes::TMaybeNode<NNodes::TCoIndexList> Indexes;
+    NNodes::TMaybeNode<NNodes::TCoStatisticsList> Statistics;
     NNodes::TMaybeNode<NNodes::TCoChangefeedList> Changefeeds;
     NNodes::TCoNameValueTupleList Other;
     NNodes::TMaybeNode<NNodes::TExprList> ColumnFamilies;
@@ -194,6 +196,8 @@ const TStructExprType* BuildCommonTableListType(TExprContext& ctx);
 
 TExprNode::TPtr BuildTypeExpr(TPositionHandle pos, const TTypeAnnotationNode& ann, TExprContext& ctx);
 
+TMaybe<TString> TryGetUdfName(const TExprNode& node);
+
 bool HasResOrPullOption(const TExprNode& node, const TStringBuf& option);
 
 TVector<TString> GetResOrPullColumnHints(const TExprNode& node);
@@ -260,19 +264,34 @@ bool ValidateIntervalUnit(std::string_view unit, TExprContext& ctx);
 bool ValidateDateTimeFormatName(std::string_view formatName, TExprContext& ctx);
 bool ValidateTimestampFormatName(std::string_view formatName, TExprContext& ctx);
 
+bool TransformSqlSetItemOption(
+    const NNodes::TExprBase& sqlSelect,
+    TStringBuf optionName,
+    std::function<void(const NNodes::TExprBase&)> lambda);
+
+// FIXME: Remove the Pg wrappers once contrib/ydb callers use the Sql helpers.
 bool TransformPgSetItemOption(
     const NNodes::TCoPgSelect& pgSelect,
     TStringBuf optionName,
     std::function<void(const NNodes::TExprBase&)> lambda);
 
-TExprNode::TPtr GetSetItemOption(const NNodes::TCoPgSelect& pgSelect, TStringBuf optionName);
-
-TExprNode::TPtr GetSetItemOptionValue(const NNodes::TExprBase& setItemOption);
-
 bool NeedToRenamePgSelectColumns(const NNodes::TCoPgSelect& pgSelect);
 
 bool RenamePgSelectColumns(
     const NNodes::TCoPgSelect& node,
+    TExprNode::TPtr& output,
+    const TMaybe<TColumnOrder>& tableColumnOrder,
+    TExprContext& ctx,
+    TTypeAnnotationContext& types);
+
+TExprNode::TPtr GetSetItemOption(const NNodes::TExprBase& sqlSelect, TStringBuf optionName);
+
+TExprNode::TPtr GetSetItemOptionValue(const NNodes::TExprBase& setItemOption);
+
+bool NeedToRenameSqlSelectColumns(const NNodes::TExprBase& sqlSelect);
+
+bool RenameSqlSelectColumns(
+    const NNodes::TExprBase& node,
     TExprNode::TPtr& output,
     const TMaybe<TColumnOrder>& tableColumnOrder,
     TExprContext& ctx,

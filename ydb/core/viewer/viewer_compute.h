@@ -95,7 +95,7 @@ public:
     }
 
     void Bootstrap() override {
-        const auto& params(Event->Get()->Request.GetParams());
+        const auto params = NormalizePathParameters(Event->Get()->Request.GetParams(), Event->Get()->PathNormalizer.value_or(nullptr));
         JsonSettings.EnumAsNumbers = !FromStringWithDefault<bool>(params.Get("enums"), true);
         JsonSettings.UI64AsString = !FromStringWithDefault<bool>(params.Get("ui64"), false);
         InitConfig(params);
@@ -259,7 +259,8 @@ public:
     }
 
     void Handle(TEvHive::TEvResponseHiveNodeStats::TPtr& ev) {
-        BLOG_TRACE("ProcessNodeIds()");
+        YDB_LOG_TRACE_COMP(NKikimrServices::VIEWER, "ProcessNodeIds",
+            {"logPrefix", GetLogPrefix()});
 
         auto nodeStats = ev->Get()->Record.GetNodeStats();
         if (NeedNodesSorting() && Sort == ESort::NodeId && !IsNodeFilter()) {

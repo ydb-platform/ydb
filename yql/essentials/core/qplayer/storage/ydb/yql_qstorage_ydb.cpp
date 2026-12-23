@@ -215,7 +215,6 @@ private:
         return Settings_.MaxBatchSize.GetOrElse(DefaultMaxBatchSize);
     }
 
-private:
     const TYdbQStorageSettings Settings_;
     const TString FullOperationId_;
     const IQStoragePtr Storage_;
@@ -349,8 +348,11 @@ private:
         ThrowOnError(rtResult);
 
         auto writer = memory->MakeWriter("", {});
-        ui64 totalBytes = 0, totalItems = 0, checksum = 0;
-        ui32 currentIndex = Max<ui32>(), currentPart = Max<ui32>();
+        ui64 totalBytes = 0;
+        ui64 totalItems = 0;
+        ui64 checksum = 0;
+        ui32 currentIndex = Max<ui32>();
+        ui32 currentPart = Max<ui32>();
         TQItemKey currentKey;
         TString currentValue;
         auto flushItem = [&]() {
@@ -409,7 +411,6 @@ private:
         return Settings_.MaxRetries.GetOrElse(DefaultRetriesCount);
     }
 
-private:
     const TYdbQStorageSettings Settings_;
 };
 

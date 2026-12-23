@@ -20,6 +20,7 @@
 #include <util/string/split.h>
 #include <util/system/fs.h>
 #include <util/datetime/base.h>
+#include <util/generic/yexception.h>
 #include <exception>
 
 using namespace NActors;
@@ -28,7 +29,6 @@ namespace {
 
 constexpr size_t MaxOutputFieldBytes = 1024 * 1024; // 1 MiB per heavy text field
 constexpr TStringBuf TruncatedSuffix = "...[truncated]";
-
 TString TruncateOutputField(TString value, TStringBuf fieldName, TStringBuf queryId) {
     if (value.size() <= MaxOutputFieldBytes) {
         return value;
@@ -86,8 +86,8 @@ class TQueryReplayMapper
     TVector<TString> UdfFiles;
     ui32 ActorSystemThreadsCount = 5;
     NActors::NLog::EPriority YqlLogPriority = NActors::NLog::EPriority::PRI_ERROR;
-    bool EnableOltpSinkSideBySinkCompare;
     bool Antlr4ParserIsAmbiguityError = false;
+    bool UdfLoadFailed = false;
 
 public:
     static TString GetFailReason(const TQueryReplayEvents::TCheckQueryPlanStatus& status) {
@@ -118,22 +118,22 @@ public:
                 return "missing_table_metadata";
             case TQueryReplayEvents::UncategorizedFailure:
                 return "uncategorized_failure";
+            case TQueryReplayEvents::QrInternalError:
+                return "qr_internal_error";
             default:
                 return "unspecified";
         }
     }
 
-public:
     TQueryReplayMapper() = default;
 
-    Y_SAVELOAD_JOB(UdfFiles, ActorSystemThreadsCount, EnableOltpSinkSideBySinkCompare, YqlLogPriority, Antlr4ParserIsAmbiguityError);
+    Y_SAVELOAD_JOB(UdfFiles, ActorSystemThreadsCount, YqlLogPriority, Antlr4ParserIsAmbiguityError);
 
-    TQueryReplayMapper(TVector<TString> udfFiles, ui32 actorSystemThreadsCount, bool enableOltpSinkSideBySinkCompare, bool antlr4ParserIsAmbiguityError,
+    TQueryReplayMapper(TVector<TString> udfFiles, ui32 actorSystemThreadsCount, bool antlr4ParserIsAmbiguityError,
         NActors::NLog::EPriority yqlLogPriority = NActors::NLog::EPriority::PRI_ERROR)
         : UdfFiles(udfFiles)
         , ActorSystemThreadsCount(actorSystemThreadsCount)
         , YqlLogPriority(yqlLogPriority)
-        , EnableOltpSinkSideBySinkCompare(enableOltpSinkSideBySinkCompare)
         , Antlr4ParserIsAmbiguityError(antlr4ParserIsAmbiguityError)
     {}
 
@@ -147,17 +147,36 @@ public:
         NKikimr::NMiniKQL::TUdfModuleRemappings remappings;
         THashSet<TString> usedUdfPaths;
 
-        for(const auto& [realPath, udfPath]: GetJobFiles(UdfFiles)) {
-            if (usedUdfPaths.insert(udfPath).second) {
-                if (NFs::Exists(udfPath)) {
-                    FunctionRegistry->LoadUdfs(udfPath, remappings, 0);
-                    continue;
+        auto tryLoadUdf = [&](const TString& path) -> bool {
+            try {
+                THashSet<TString> loadedModules;
+                FunctionRegistry->LoadUdfs(path, remappings, 0, {}, &loadedModules);
+                if (loadedModules.empty()) {
+                    Cerr << "Failed to load UDF '" << path
+                        << "': no UDF modules registered" << Endl;
+                    UdfLoadFailed = true;
+                    return false;
                 }
+                return true;
+            } catch (const yexception& e) {
+                Cerr << "Failed to load UDF '" << path << "': " << e.what() << Endl;
+                UdfLoadFailed = true;
+                return false;
+            }
+        };
 
-                if (NFs::Exists(realPath)) {
-                    FunctionRegistry->LoadUdfs(realPath, remappings, 0);
-                    continue;
-                }
+        for (const auto& [realPath, udfPath] : GetJobFiles(UdfFiles)) {
+            if (!usedUdfPaths.insert(udfPath).second) {
+                continue;
+            }
+            if (NFs::Exists(udfPath)) {
+                tryLoadUdf(udfPath);
+            } else if (NFs::Exists(realPath)) {
+                tryLoadUdf(realPath);
+            } else {
+                Cerr << "Failed to load UDF '" << realPath << "': file not found"
+                    << " (also missing as '" << udfPath << "' in job cwd)" << Endl;
+                UdfLoadFailed = true;
             }
         }
 
@@ -187,7 +206,7 @@ public:
         THolder<TQueryReplayEvents::TEvCompileResponse> replayResult;
         {
             NJson::TJsonValue firstCompileReplayJson = replayJson;
-            auto compileActorId = ActorSystem->Register(CreateQueryCompiler(ModuleResolverState, FunctionRegistry.Get(), HttpGateway, true, Antlr4ParserIsAmbiguityError));
+            auto compileActorId = ActorSystem->Register(CreateQueryCompiler(ModuleResolverState, FunctionRegistry.Get(), HttpGateway, Antlr4ParserIsAmbiguityError));
 
             auto future = ActorSystem->Ask<TQueryReplayEvents::TEvCompileResponse>(
                 compileActorId,
@@ -197,68 +216,7 @@ public:
             replayResult.Reset(future.ExtractValueSync().Release());
         }
 
-        THolder<TQueryReplayEvents::TEvCompileResponse> replayResultWithoutSink;
-
-        if (!EnableOltpSinkSideBySinkCompare)
-        {
-            return replayResult;
-        }
-
-        {
-            NJson::TJsonValue secondCompileReplayJson = replayJson;
-            auto compileActorId = ActorSystem->Register(CreateQueryCompiler(ModuleResolverState, FunctionRegistry.Get(), HttpGateway, false, Antlr4ParserIsAmbiguityError));
-
-            auto future = ActorSystem->Ask<TQueryReplayEvents::TEvCompileResponse>(
-                compileActorId,
-                THolder(new TQueryReplayEvents::TEvCompileRequest(std::move(secondCompileReplayJson))),
-                TDuration::Seconds(600));
-
-            replayResultWithoutSink.Reset(future.ExtractValueSync().Release());
-        }
-
-        THolder<TQueryReplayEvents::TEvCompileResponse> compareResult = MakeHolder<TQueryReplayEvents::TEvCompileResponse>(false);
-        if (!replayResult || !replayResultWithoutSink) {
-            compareResult->Status = TQueryReplayEvents::UncategorizedFailure;
-            compareResult->Message = TStringBuilder() << "failed to compare side by side oltp sink and without it because one the cases has failed, with: "
-                << (replayResult ? GetFailReason(replayResult->Status) : "timeout")
-                << ", without:"
-                << (replayResultWithoutSink ? GetFailReason(replayResultWithoutSink->Status) : "timeout");
-        } else {
-            if (!replayResult->Success || !replayResultWithoutSink->Success) {
-                compareResult->Status = TQueryReplayEvents::UncategorizedFailure;
-                compareResult->Message = TStringBuilder() << "failed to compare side by side oltp sink and without it because one the cases has failed, with: "
-                    << (replayResult ? GetFailReason(replayResult->Status) : "timeout")
-                    << ", without:"
-                    << (replayResultWithoutSink ? GetFailReason(replayResultWithoutSink->Status) : "timeout");
-            } else {
-                TStringBuilder builder;
-                bool differentReads = false;
-                for(const auto& [table, stats]: replayResult->EngineTableStats) {
-                    auto it = replayResultWithoutSink->EngineTableStats.find(table);
-                    if (it == replayResultWithoutSink->EngineTableStats.end()) {
-                        builder << "missing table read without sink " << table << ";" << Endl;
-                        differentReads = true;
-                        continue;
-                    }
-
-                    if (it->second.Reads.size() < stats.Reads.size()) {
-                        builder << "oltp sinks adds extra reading in table " << table
-                            << ", without sink " << it->second.Reads.size()
-                            << ", with it: " << stats.Reads.size() <<  Endl;
-                        differentReads = true;
-                        continue;
-                    }
-                }
-
-                if (differentReads) {
-                    compareResult->Status = TQueryReplayEvents::UncategorizedFailure;
-                    compareResult->Message = TString(builder);
-                    compareResult->Plan = replayResult->Plan;
-                }
-            }
-        }
-
-        return compareResult;
+        return replayResult;
     }
 
     void Do(NYT::TTableReader<NYT::TNode>* in, NYT::TTableWriter<NYT::TNode>* out) override {
@@ -316,6 +274,10 @@ public:
     void Finish(NYT::TTableWriter<NYT::TNode>*) override {
         ActorSystem->Stop();
     }
+
+    bool HasUdfLoadFailed() const {
+        return UdfLoadFailed;
+    }
 };
 
 static NYT::TTableSchema OutputSchema() {
@@ -354,13 +316,12 @@ int main(int argc, const char** argv) {
         << ", core-table-path=" << config.CoreTablePath
         << ", threads=" << config.ActorSystemThreadsCount
         << ", udf-files=" << config.UdfFiles.size()
-        << ", side-by-side-compare=" << (config.EnableOltpSinkSideBySinkCompare ? "true" : "false")
         << ", antlr4-ambiguity-error=" << (config.Antlr4ParserIsAmbiguityError ? "true" : "false")
         << Endl;
 
     if (config.QueryFile) {
         Cerr << "Running in local mode for single query file: " << config.QueryFile << Endl;
-        auto fakeMapper = TQueryReplayMapper(config.UdfFiles, config.ActorSystemThreadsCount, config.EnableOltpSinkSideBySinkCompare, config.Antlr4ParserIsAmbiguityError, config.YqlLogLevel);
+        auto fakeMapper = TQueryReplayMapper(config.UdfFiles, config.ActorSystemThreadsCount, config.Antlr4ParserIsAmbiguityError, config.YqlLogLevel);
         fakeMapper.Start(nullptr);
         Y_DEFER {
             fakeMapper.Finish(nullptr);
@@ -388,11 +349,21 @@ int main(int argc, const char** argv) {
         }
 
         auto result = fakeMapper.RunReplay(std::move(queryJson));
+        if (!result) {
+            if (fakeMapper.HasUdfLoadFailed()) {
+                Cerr << "One or more --udf-file failed to load" << Endl;
+            }
+            return EXIT_FAILURE;
+        }
 
         auto status = result.Get()->Status;
         TString failReason = TQueryReplayMapper::GetFailReason(status);
         Cerr << failReason << Endl;
         Cerr << result.Get()->Message << Endl;
+        if (fakeMapper.HasUdfLoadFailed()) {
+            Cerr << "One or more --udf-file failed to load" << Endl;
+            return EXIT_FAILURE;
+        }
         return 0;
     }
 
@@ -412,7 +383,11 @@ int main(int argc, const char** argv) {
     auto userJobSpec = NYT::TUserJobSpec();
     userJobSpec.MemoryLimit(5_GB);
 
-    for(const auto& [udf, udfInJob]: GetJobFiles(config.UdfFiles)) {
+    for (const auto& [udf, udfInJob] : GetJobFiles(config.UdfFiles)) {
+        if (!NFs::Exists(udf)) {
+            Cerr << "Skipping missing --udf-file for YT upload: " << udf << Endl;
+            continue;
+        }
         userJobSpec.AddLocalFile(udf, NYT::TAddLocalFileOptions().PathInJob(udfInJob));
     }
 
@@ -426,7 +401,7 @@ int main(int argc, const char** argv) {
         << ", dst-path=" << config.DstPath << Endl;
     const auto mapStart = TInstant::Now();
     try {
-        client->Map(spec, new TQueryReplayMapper(config.UdfFiles, config.ActorSystemThreadsCount, config.EnableOltpSinkSideBySinkCompare, config.Antlr4ParserIsAmbiguityError, config.YqlLogLevel));
+        client->Map(spec, new TQueryReplayMapper(config.UdfFiles, config.ActorSystemThreadsCount, config.Antlr4ParserIsAmbiguityError, config.YqlLogLevel));
     } catch (const std::exception& e) {
         Cerr << "Map operation failed after " << (TInstant::Now() - mapStart) << ": " << e.what() << Endl;
         return EXIT_FAILURE;

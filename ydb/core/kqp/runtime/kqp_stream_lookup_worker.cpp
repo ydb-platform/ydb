@@ -1,8 +1,9 @@
 #include "kqp_stream_lookup_worker.h"
 #include "kqp_stream_lookup_join_helpers.h"
+#include "kqp_vector_index_levels_cache.h"
 
 #include <ydb/core/kqp/common/kqp_resolve.h>
-#include <ydb/core/kqp/common/kqp_types.h>
+#include <ydb/core/scheme/mkql/type_info.h>
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/tx/datashard/range_ops.h>
@@ -17,7 +18,20 @@ namespace NKikimr {
 namespace NKqp {
 
 constexpr ui64 SEQNO_SPACE = 40;
-constexpr ui64 MaxTaskId = (1ULL << (64 - SEQNO_SPACE));
+
+// Upper bound on the DQ task id whose rowSeqNo (taskId << SEQNO_SPACE) round-trips
+// losslessly through the cookie of the given format version. The cookie reserves
+// some low bits for flags, so taskId + counter must fit in 64 - reservedBits bits.
+//
+// v0 keeps the historical (intentionally too permissive) 2^24 bound so that with
+// the new-format feature flag disabled behavior is byte-identical to before; that
+// path still overflows for taskId >= 16, exactly as it does on current main.
+ui64 MaxTaskIdForCookieVersion(ui32 version) {
+    const ui64 reservedBits = (version == StreamLookupJoinCookieVersionLegacy)
+        ? 0
+        : StreamLookupJoinCookieV1ReservedBits;
+    return 1ULL << (64 - SEQNO_SPACE - reservedBits);
+}
 
 TStreamLookupShardReadResult::TStreamLookupShardReadResult(const ui64 shardId, THolder<TEventHandle<TEvDataShard::TEvReadResult>> readResult, NMiniKQL::TAllocState* alloc)
     : ShardId(shardId)
@@ -41,69 +55,20 @@ TStreamLookupShardReadResult::~TStreamLookupShardReadResult() {
 }
 
 namespace {
-std::vector<std::pair<ui64, TOwnedTableRange>> GetRangePartitioning(const TKqpStreamLookupWorker::TPartitionInfo& partitionInfo,
-    const std::vector<NScheme::TTypeInfo>& keyColumnTypes, const TOwnedTableRange& range) {
 
-    YQL_ENSURE(partitionInfo);
-
-    const auto& partitions = partitionInfo->GetTablePartitioning();
-
-    // Binary search of the index to start with.
-    size_t idxStart = 0;
-    size_t idxFinish = partitions.size();
-    while ((idxFinish - idxStart) > 1) {
-        size_t idxCur = (idxFinish + idxStart) / 2;
-        const auto& partCur = partitions[idxCur].Range->EndKeyPrefix.GetCells();
-        YQL_ENSURE(partCur.size() <= keyColumnTypes.size());
-        int cmp = CompareTypedCellVectors(partCur.data(), range.From.data(), keyColumnTypes.data(),
-                                          std::min(partCur.size(), range.From.size()));
-        if (cmp < 0) {
-            idxStart = idxCur;
-        } else {
-            idxFinish = idxCur;
-        }
-    }
-
-    std::vector<TCell> minusInf(keyColumnTypes.size());
-
-    std::vector<std::pair<ui64, TOwnedTableRange>> rangePartition;
-    for (size_t idx = idxStart; idx < partitions.size(); ++idx) {
-        TTableRange partitionRange{
-            idx == 0 ? minusInf : partitions[idx - 1].Range->EndKeyPrefix.GetCells(),
-            idx == 0 ? true : !partitions[idx - 1].Range->IsInclusive,
-            partitions[idx].Range->EndKeyPrefix.GetCells(),
-            partitions[idx].Range->IsInclusive
-        };
-
-        if (range.Point) {
-            int intersection = ComparePointAndRange(
-                range.From,
-                partitionRange,
-                keyColumnTypes,
-                keyColumnTypes);
-
-            if (intersection == 0) {
-                rangePartition.emplace_back(partitions[idx].ShardId, range);
-            } else if (intersection < 0) {
-                break;
-            }
-        } else {
-            int intersection = CompareRanges(range, partitionRange, keyColumnTypes);
-
-            if (intersection == 0) {
-                auto rangeIntersection = Intersect(keyColumnTypes, range, partitionRange);
-                rangePartition.emplace_back(partitions[idx].ShardId, rangeIntersection);
-            } else if (intersection < 0) {
-                break;
-            }
-        }
-    }
-
-    return rangePartition;
+// Check if this is a vector index level table
+bool IsVectorIndexLevelTable(const TString& tablePath) {
+    return tablePath.EndsWith(NTableIndex::NKMeans::LevelTable);
 }
+
+struct TCacheData {
+    ui64 PendingReads = 0;
+    TOwnedCellVecBatch Batch;
+};
 
 struct TReadState {
     std::vector<TOwnedTableRange> PendingKeys;
+    std::optional<TString> CacheKey;
 
     TMaybe<TOwnedCellVec> LastProcessedKey;
     ui32 FirstUnprocessedQuery = 0;
@@ -165,48 +130,107 @@ TTableId TKqpStreamLookupWorker::GetTableId() const {
 class TKqpLookupRows : public TKqpStreamLookupWorker {
 public:
     TKqpLookupRows(TLookupSettings&& settings, const NMiniKQL::TTypeEnvironment& typeEnv,
-        const NMiniKQL::THolderFactory& holderFactory)
+        const NMiniKQL::THolderFactory& holderFactory, TIntrusivePtr<TVectorIndexLevelsCache> vectorIndexLevelsCache)
         : TKqpStreamLookupWorker(std::move(settings), typeEnv, holderFactory)
+        , VectorIndexLevelsCache(
+            IsVectorIndexLevelTable(Settings.TablePath) && vectorIndexLevelsCache && vectorIndexLevelsCache->IsEnabled()
+                ? std::move(vectorIndexLevelsCache)
+                : nullptr)
     {
+        if (!VectorIndexLevelsCache) {
+            return;
+        }
+        if (!FillLevelCacheFormat()) {
+            VectorIndexLevelsCache = nullptr;
+        }
     }
 
-    virtual ~TKqpLookupRows() {
-        auto guard = TypeEnv.BindAllocator();
-        auto alloc = &guard.GetMutex()->Ref();
-        while(!ReadResults.empty()) {
-            ReadResults.front().Untrack(alloc);
+    bool FillLevelCacheFormat() {
+        // Vector index levels cache contains rows in [id, centroid] format,
+        // but the stream lookup expects and reads them in a different order,
+        // so we have to convert the order.
+        const size_t lookupKeySize = std::min(Settings.KeyColumns.size(), Settings.InputColumns.size());
+        if (lookupKeySize != 1 ||
+            Settings.InputColumns[0].KeyOrder != 0 ||
+            Settings.InputColumns[0].Name != NTableIndex::NKMeans::ParentColumn) {
+            // Only __ydb_parent lookups can be cached
+            return false;
+        }
+        for (ui32 i = 0; i < Settings.Columns.size(); ++i) {
+            const auto& name = Settings.Columns[i].Name;
+            if (name == NTableIndex::NKMeans::IdColumn) {
+                VectorCacheIdColumn = i;
+            } else if (name == NTableIndex::NKMeans::CentroidColumn) {
+                VectorCacheCentroidColumn = i;
+            } else if (name == NTableIndex::NKMeans::ParentColumn) {
+                VectorCacheParentColumn = i;
+            } else {
+                // Unknown column requested, can't use cache
+                return false;
+            }
+        }
+        return (VectorCacheIdColumn >= 0 && VectorCacheCentroidColumn >= 0);
+    }
+
+    virtual ~TKqpLookupRows() = default;
+
+    void ClearResults(NMiniKQL::TAllocState& allocState) final {
+        while (!ReadResults.empty()) {
+            ReadResults.front().Untrack(&allocState);
             ReadResults.pop_front();
         }
     }
 
     void AddInputRow(NUdf::TUnboxedValue inputRow) final {
+        const size_t lookupKeySize = std::min(Settings.KeyColumns.size(), Settings.InputColumns.size());
         NMiniKQL::TStringProviderBackend backend;
-        std::vector<TCell> keyCells(Settings.LookupKeyColumns.size());
-        for (size_t colId = 0; colId < Settings.LookupKeyColumns.size(); ++colId) {
-            const auto* lookupKeyColumn = Settings.LookupKeyColumns[colId];
-            YQL_ENSURE(lookupKeyColumn->KeyOrder < static_cast<i64>(keyCells.size()));
-            // when making a cell we don't really need to make a copy of data, because
-            // TOwnedCellVec will make its' own copy.
-            keyCells[lookupKeyColumn->KeyOrder] = MakeCell(lookupKeyColumn->PType,
-                inputRow.GetElement(colId), backend, /* copy */ false);
+        std::vector<TCell> keyCells(lookupKeySize);
+
+        for (size_t colId = 0; colId < Settings.InputColumns.size(); ++colId) {
+            const auto& lookupKeyColumn = Settings.InputColumns[colId];
+            if (0 <= lookupKeyColumn.KeyOrder) {
+                YDB_LOG_ENSURE(lookupKeyColumn.KeyOrder < static_cast<i64>(keyCells.size()));
+                // when making a cell we don't really need to make a copy of data, because
+                // TOwnedCellVec will make its' own copy.
+                keyCells[lookupKeyColumn.KeyOrder] = MakeCell(lookupKeyColumn.PType,
+                    inputRow.GetElement(colId), backend, /* copy */ false);
+            } else {
+                YDB_LOG_ENSURE(Settings.LookupStrategy == NKqpProto::EStreamLookupStrategy::LOCK_AND_LOOKUP);
+            }
         }
 
         AddInputRowImpl(std::move(keyCells));
     }
 
     void AddInputRow(TConstArrayRef<TCell> inputRow) final {
+        const i32 lookupKeySize = std::min(Settings.KeyColumns.size(), Settings.InputColumns.size());
         NMiniKQL::TStringProviderBackend backend;
-        std::vector<TCell> keyCells(Settings.LookupKeyColumns.size());
-        for (size_t colId = 0; colId < Settings.LookupKeyColumns.size(); ++colId) {
-            const auto* lookupKeyColumn = Settings.LookupKeyColumns[colId];
-            YQL_ENSURE(lookupKeyColumn->KeyOrder < static_cast<i64>(keyCells.size()));
-            keyCells[lookupKeyColumn->KeyOrder] = inputRow[colId];
+        std::vector<TCell> keyCells(lookupKeySize);
+
+        for (size_t colId = 0; colId < Settings.InputColumns.size(); ++colId) {
+            const auto& lookupKeyColumn = Settings.InputColumns[colId];
+            if (0 <= lookupKeyColumn.KeyOrder) {
+                YDB_LOG_ENSURE(lookupKeyColumn.KeyOrder < static_cast<i64>(keyCells.size()));
+                keyCells[lookupKeyColumn.KeyOrder] = inputRow[colId];
+            } else {
+                YDB_LOG_ENSURE(Settings.LookupStrategy == NKqpProto::EStreamLookupStrategy::LOCK_AND_LOOKUP);
+            }
         }
 
         AddInputRowImpl(std::move(keyCells));
     }
 
     virtual void AddInputRowImpl(std::vector<TCell> keyCells) {
+        std::optional<TString> cacheKey;
+        if (VectorIndexLevelsCache) {
+            cacheKey = TSerializedCellVec::Serialize(keyCells);
+            auto result = VectorIndexLevelsCache->Get(Settings.TableId.PathId, cacheKey.value());
+            if (result && !result->BatchRows.empty()) {
+                PendingBatches.push_back({std::move(result), keyCells[0]});
+                return;
+            }
+        }
+
         if (keyCells.size() < Settings.KeyColumns.size()) {
             // build prefix range [[key_prefix, NULL, ..., NULL], [key_prefix, +inf, ..., +inf])
             std::vector<TCell> fromCells(Settings.KeyColumns.size());
@@ -221,6 +245,10 @@ public:
         } else {
             // full pk, build point
             UnprocessedKeys.emplace_back(std::move(keyCells));
+        }
+
+        if (cacheKey.has_value()) {
+            CacheKeys.emplace_back(std::move(cacheKey.value()));
         }
     }
 
@@ -237,6 +265,13 @@ public:
         auto& ranges = state.PendingKeys;
 
         ReadStateByReadId.erase(it);
+
+        // The read has to be retried, so its rows will be read again and the batch
+        // cannot be completed from the rows already collected. Do not cache the key
+        // in this case instead of tracking partially read keys.
+        if (state.CacheKey) {
+            DropCacheBatch(*state.CacheKey);
+        }
 
         ui32 firstUnprocessedQuery = state.FirstUnprocessedQuery;
         const auto& lastProcessedKey = state.LastProcessedKey;
@@ -281,6 +316,9 @@ public:
                 }).second);
         }
     }
+    size_t ScheduledRequestsCount() final {
+        return ScheduledReads.size();
+    }
 
     std::pair<ui64, THolder<TEvDataShard::TEvRead>> PopNextRequest() final {
         if (ScheduledReads.empty()) {
@@ -302,7 +340,29 @@ public:
             auto range = std::move(UnprocessedKeys.front());
             UnprocessedKeys.pop_front();
 
-            auto partitions = GetRangePartitioning(partitioning, GetKeyColumnTypes(), range);
+            auto partitions = partitioning->GetIntersectionWithRange(GetKeyColumnTypes(), range);
+            if (!CacheKeys.empty()) {
+                ui64 pendingReads = 0;
+                for(auto [shardId, range] : partitions) {
+                    THolder<TEvDataShard::TEvRead> request(new TEvDataShard::TEvRead());
+                    std::vector<TOwnedTableRange> ranges = {range};
+                    ui64 nextReadId = ++readId;
+                    FillReadRequest(nextReadId, request, ranges);
+                    ScheduledReads.emplace_back(shardId, std::move(request));
+                    ++pendingReads;
+                    YQL_ENSURE(ReadStateByReadId.emplace(
+                        nextReadId,
+                        TReadState{
+                            .PendingKeys = std::move(ranges),
+                            .CacheKey = CacheKeys.front(),
+                        }).second);
+                }
+
+                CacheKeysMap[CacheKeys.front()] = {.PendingReads = pendingReads};
+                CacheKeys.pop_front();
+                continue;
+            }
+
             for (auto [shardId, range] : partitions) {
                 if (range.Point) {
                     pointsPerShard[shardId].push_back(std::move(range));
@@ -336,7 +396,7 @@ public:
     }
 
     bool HasPendingResults() final {
-        return !ReadResults.empty();
+        return !ReadResults.empty() || !PendingBatches.empty();
     }
 
     void AddResult(TStreamLookupShardReadResult result) final {
@@ -353,9 +413,76 @@ public:
         ReadResults.emplace_back(std::move(result));
     }
 
+    void ProcessResultRow(NKikimr::NMiniKQL::TUnboxedValueBatch& batch, TConstArrayRef<TCell> resultRow, TReadResultStats& resultStats, ui64 shardId, bool hasReadStats) {
+        YQL_ENSURE(resultRow.size() <= Settings.Columns.size(), "Result columns mismatch");
+
+        if (Settings.VectorTopK && Settings.VectorTopK->DistinctColumnsSize()) {
+            TVector<TCell> uniqueKey;
+
+            for (auto& colIdx: Settings.VectorTopK->GetDistinctColumns()) {
+                YQL_ENSURE(colIdx < resultRow.size(), "Unique column index is too large");
+                uniqueKey.push_back(resultRow.at(colIdx));
+            }
+
+            TString serializedKey = TSerializedCellVec::Serialize(uniqueKey);
+
+            if (UniqueKeys.contains(serializedKey)) {
+                return;
+            }
+            UniqueKeys.insert(serializedKey);
+        }
+
+        NUdf::TUnboxedValue* rowItems = nullptr;
+        auto row = HolderFactory.CreateDirectArrayHolder(Settings.Columns.size(), rowItems);
+        i64 storageRowSize = 0;
+        for (size_t colIndex = 0, resultColIndex = 0; colIndex < Settings.Columns.size(); ++colIndex) {
+            const auto& column = Settings.Columns[colIndex];
+            if (IsSystemColumn(column.Name)) {
+                NMiniKQL::FillSystemColumn(rowItems[colIndex], shardId, column.Id, column.PType);
+            } else {
+                YQL_ENSURE(resultColIndex < resultRow.size());
+                storageRowSize += resultRow[resultColIndex].Size();
+                rowItems[colIndex] = NMiniKQL::GetCellValue(resultRow[resultColIndex], column.PType);
+                ++resultColIndex;
+            }
+        }
+
+        batch.push_back(std::move(row));
+        storageRowSize = std::max(storageRowSize, (i64)8);
+
+
+        if (!Settings.VectorTopK || !hasReadStats) {
+            resultStats.ReadRowsCount += 1;
+            resultStats.ReadBytesCount += storageRowSize;
+        }
+
+        resultStats.ResultRowsCount += 1;
+        resultStats.ResultBytesCount += storageRowSize;
+    }
+
     TReadResultStats ReplyResult(NKikimr::NMiniKQL::TUnboxedValueBatch& batch, i64 ) final {
         TReadResultStats resultStats;
         batch.clear();
+
+        while (!PendingBatches.empty()) {
+            auto pending = std::move(PendingBatches.front());
+            PendingBatches.pop_front();
+            TVector<TCell> cells(Settings.Columns.size());
+            for (TConstArrayRef<TCell> row : pending.Data->BatchRows) {
+                // Reorder TCell references from [id, centroid] into this worker's
+                // column order without copying the cell payloads.
+                for (i32 i = 0; i < static_cast<i32>(cells.size()); ++i) {
+                    if (i == VectorCacheIdColumn) {
+                        cells[i] = row[0];
+                    } else if (i == VectorCacheCentroidColumn) {
+                        cells[i] = row[1];
+                    } else if (i == VectorCacheParentColumn) {
+                        cells[i] = pending.Parent;
+                    }
+                }
+                ProcessResultRow(batch, cells, resultStats, 0, false);
+            }
+        }
 
         while (!ReadResults.empty() && !resultStats.SizeLimitExceeded) {
             auto& result = ReadResults.front();
@@ -366,58 +493,37 @@ public:
             }
             for (; result.UnprocessedResultRow < result.ReadResult->Get()->GetRowsCount(); ++result.UnprocessedResultRow) {
                 const auto& resultRow = result.ReadResult->Get()->GetCells(result.UnprocessedResultRow);
-                YQL_ENSURE(resultRow.size() <= Settings.Columns.size(), "Result columns mismatch");
-
-                if (Settings.VectorTopK && Settings.VectorTopK->DistinctColumnsSize()) {
-                    TVector<TCell> uniqueKey;
-                    for (auto& colIdx: Settings.VectorTopK->GetDistinctColumns()) {
-                        YQL_ENSURE(colIdx < resultRow.size(), "Unique column index is too large");
-                        uniqueKey.push_back(resultRow.at(colIdx));
-                    }
-                    TString serializedKey = TSerializedCellVec::Serialize(uniqueKey);
-                    if (UniqueKeys.contains(serializedKey)) {
-                        continue;
-                    }
-                    UniqueKeys.insert(serializedKey);
-                }
-
-                NUdf::TUnboxedValue* rowItems = nullptr;
-                auto row = HolderFactory.CreateDirectArrayHolder(Settings.Columns.size(), rowItems);
-
-                i64 storageRowSize = 0;
-                for (size_t colIndex = 0, resultColIndex = 0; colIndex < Settings.Columns.size(); ++colIndex) {
-                    const auto& column = Settings.Columns[colIndex];
-                    if (IsSystemColumn(column.Name)) {
-                        NMiniKQL::FillSystemColumn(rowItems[colIndex], result.ShardId, column.Id, column.PType);
-                    } else {
-                        YQL_ENSURE(resultColIndex < resultRow.size());
-                        storageRowSize += resultRow[resultColIndex].Size();
-                        rowItems[colIndex] = NMiniKQL::GetCellValue(resultRow[resultColIndex], column.PType);
-                        ++resultColIndex;
-                    }
-                }
-
-                batch.push_back(std::move(row));
-                storageRowSize = std::max(storageRowSize, (i64)8);
-
-                if (!Settings.VectorTopK || !result.ReadResult->Get()->Record.HasStats()) {
-                    resultStats.ReadRowsCount += 1;
-                    resultStats.ReadBytesCount += storageRowSize;
-                }
-                resultStats.ResultRowsCount += 1;
-                resultStats.ResultBytesCount += storageRowSize;
+                ProcessResultRow(batch, resultRow, resultStats, result.ShardId, result.ReadResult->Get()->Record.HasStats());
             }
 
-            if (result.UnprocessedResultRow == result.ReadResult->Get()->GetRowsCount()) {
+            auto it = ReadStateByReadId.find(result.ReadResult->Get()->Record.GetReadId());
+            if (it != ReadStateByReadId.end()) {
+                if (it->second.CacheKey.has_value()) {
+                    auto entryIt = CacheKeysMap.find(it->second.CacheKey.value());
+                    YQL_ENSURE(entryIt != CacheKeysMap.end());
+                    auto& entry = entryIt->second;
+                    for (ui32 idx = 0; idx < result.ReadResult->Get()->GetRowsCount(); idx++) {
+                        const auto row = result.ReadResult->Get()->GetCells(idx);
+                        const TCell cacheRow[2] = {row[VectorCacheIdColumn], row[VectorCacheCentroidColumn]};
+                        entry.Batch.Append(TConstArrayRef<TCell>(cacheRow, 2));
+                    }
+                    if (result.ReadResult->Get()->Record.GetFinished()) {
+                        entry.PendingReads--;
+                        if (entry.PendingReads == 0) {
+                            auto ptr = MakeIntrusive<TEvKqp::TCachedLevelTableData>();
+                            ptr->BatchRows = std::move(entry.Batch);
+                            VectorIndexLevelsCache->Put(Settings.TableId.PathId, it->second.CacheKey.value(), ptr);
+                            CacheKeysMap.erase(entryIt);
+                        }
+                    }
+                }
                 if (result.ReadResult->Get()->Record.GetFinished()) {
                     // delete finished read
-                    auto it = ReadStateByReadId.find(result.ReadResult->Get()->Record.GetReadId());
                     ReadStateByReadId.erase(it);
                 }
-
-                ReadResults.front().Untrack(&TypeEnv.GetAllocator().Ref());
-                ReadResults.pop_front();
             }
+            ReadResults.front().Untrack(&TypeEnv.GetAllocator().Ref());
+            ReadResults.pop_front();
         }
 
         return resultStats;
@@ -432,7 +538,11 @@ public:
                 const auto& resultRow = result.ReadResult->Get()->GetCells(result.UnprocessedResultRow);
                 YQL_ENSURE(resultRow.size() <= Settings.Columns.size(), "Result columns mismatch");
 
-                const i64 storageRowSize = EstimateSize(resultRow);
+                const i64 storageRowSize = std::max(
+                    (i64)8,
+                    std::accumulate(resultRow.begin(), resultRow.end(), (i64)0, [](i64 sum, const TCell& cell) {
+                        return sum + cell.Size(); // Looks like it's better to use EstimateSize?
+                    }));
 
                 reader(resultRow);
 
@@ -460,7 +570,9 @@ public:
     bool AllRowsProcessed() final {
         return UnprocessedKeys.empty()
             && ReadStateByReadId.empty()
-            && ReadResults.empty();
+            && ReadResults.empty()
+            && ScheduledReads.empty()
+            && PendingBatches.empty();
     }
 
     void ResetRowsProcessing(ui64 readId) final {
@@ -469,6 +581,12 @@ public:
             return;
         }
         auto& keys = it->second.PendingKeys;
+
+        if (it->second.CacheKey) {
+            TString key;
+            std::swap(key, it->second.CacheKey.value());
+            DropCacheBatch(key);
+        }
 
         ui32 firstUnprocessedQuery = it->second.FirstUnprocessedQuery;
         const auto& lastProcessedKey = it->second.LastProcessedKey;
@@ -491,6 +609,18 @@ public:
     }
 
 private:
+    // Drops a partially collected level table batch. Used when a read of the key is
+    // going to be retried: the batch cannot be completed from the rows already
+    // collected, so the key is simply not cached this time.
+    void DropCacheBatch(const TString& cacheKey) {
+        CacheKeysMap.erase(cacheKey);
+        for (auto& [readId, readState] : ReadStateByReadId) {
+            if (readState.CacheKey && readState.CacheKey.value() == cacheKey) {
+                readState.CacheKey.reset();
+            }
+        }
+    }
+
     void FillReadRequest(ui64 readId, THolder<TEvDataShard::TEvRead>& request, const std::vector<TOwnedTableRange>& ranges) {
         auto& record = request->Record;
 
@@ -506,8 +636,13 @@ private:
             }
         }
 
-        if (Settings.VectorTopK) {
+        if (Settings.VectorTopK && !VectorIndexLevelsCache) {
             *record.MutableVectorTopK() = *Settings.VectorTopK;
+        }
+
+        if (!Settings.PoolId.empty()) {
+            record.SetDatabaseId(Settings.Database);
+            record.SetPoolId(Settings.PoolId);
         }
 
         YQL_ENSURE(!ranges.empty());
@@ -533,11 +668,23 @@ private:
     }
 
 private:
+    std::unordered_map<TString, TCacheData> CacheKeysMap;
+    std::deque<TString> CacheKeys;
     std::deque<TOwnedTableRange> UnprocessedKeys;
     std::deque<std::pair<ui64, THolder<TEvDataShard::TEvRead>>> ScheduledReads;
     std::unordered_map<ui64, TReadState> ReadStateByReadId;
     std::deque<TStreamLookupShardReadResult> ReadResults;
     std::unordered_set<TString> UniqueKeys;
+    struct TCachedBatch {
+        TEvKqp::TCachedLevelTableDataPtr Data;
+        TCell Parent;
+    };
+
+    TIntrusivePtr<TVectorIndexLevelsCache> VectorIndexLevelsCache;
+    std::deque<TCachedBatch> PendingBatches;
+    i32 VectorCacheIdColumn = -1;
+    i32 VectorCacheCentroidColumn = -1;
+    i32 VectorCacheParentColumn = -1;
 };
 
 class TKqpJoinRows : public TKqpStreamLookupWorker {
@@ -550,28 +697,49 @@ public:
         , InputRowSeqNo(taskId << SEQNO_SPACE)
         , InputRowSeqNoLast((taskId + 1) << SEQNO_SPACE)
     {
-        YQL_ENSURE(taskId < MaxTaskId);
+        YQL_ENSURE(taskId < MaxTaskIdForCookieVersion(Settings.CookieFormatVersion));
+        if (KeepRowsOrder() && !IsInputTriplet()) {
+            CurrentResultSeqNo = InputRowSeqNo;
+        }
         // read columns should contain join key and result columns
-        for (auto joinKey : Settings.LookupKeyColumns) {
-            ReadColumns.emplace(joinKey->Name, *joinKey);
+        for (const auto& joinKey : Settings.InputColumns) {
+            ReadColumns.emplace(joinKey.Name, joinKey);
         }
 
         for (auto column : Settings.Columns) {
             ReadColumns.emplace(column.Name, column);
         }
+
+        size_t position = 0;
+        for (const auto& [name, column] : ReadColumns) {
+            if (!IsSystemColumn(name)) {
+                ReadColumnPositions.emplace(name, position++);
+            }
+        }
     }
 
     struct TUnprocessedLeftRow {
         TConstArrayRef<TCell> JoinKey;
+        TOwnedTableRange LookupKey;
 
-        explicit TUnprocessedLeftRow(TConstArrayRef<TCell> joinKey)
-            : JoinKey(std::move(joinKey))
-        {}
+        explicit TUnprocessedLeftRow(TConstArrayRef<TCell> joinKey, size_t keySize)
+            : JoinKey(joinKey)
+        {
+            if (joinKey.size() < keySize) {
+                std::vector <TCell> fromCells(keySize - joinKey.size());
+                fromCells.insert(fromCells.begin(), joinKey.begin(), joinKey.end());
+                bool fromInclusive = true;
+                bool toInclusive = false;
+                LookupKey = TOwnedTableRange(fromCells, fromInclusive, joinKey, toInclusive);
+            } else {
+                LookupKey = TOwnedTableRange(joinKey);
+            }
+        }
     };
 
     void AddInputRow(NUdf::TUnboxedValue inputRow) final {
         auto joinKey = inputRow.GetElement(1);
-        std::vector<TCell> joinKeyCells(Settings.LookupKeyColumns.size());
+        std::vector<TCell> joinKeyCells(Settings.InputColumns.size());
         NMiniKQL::TStringProviderBackend backend;
 
         ui64 rowSeqNo;
@@ -579,7 +747,7 @@ public:
         bool lastRow = true;
         if (IsInputTriplet()) {
             auto value = inputRow.GetElement(2).Get<ui64>();
-            auto cookie = TStreamLookupJoinRowCookie::Decode(value);
+            auto cookie = TStreamLookupJoinRowCookie::Decode(value, Settings.CookieFormatVersion);
             rowSeqNo = cookie.RowSeqNo;
             firstRow = cookie.FirstRow;
             lastRow = cookie.LastRow;
@@ -589,12 +757,12 @@ public:
         }
 
         if (joinKey.HasValue()) {
-            for (size_t colId = 0; colId < Settings.LookupKeyColumns.size(); ++colId) {
-                const auto* joinKeyColumn = Settings.LookupKeyColumns[colId];
-                YQL_ENSURE(joinKeyColumn->KeyOrder < static_cast<i64>(joinKeyCells.size()));
+            for (size_t colId = 0; colId < Settings.InputColumns.size(); ++colId) {
+                const auto& joinKeyColumn = Settings.InputColumns[colId];
+                YQL_ENSURE(joinKeyColumn.KeyOrder < static_cast<i64>(joinKeyCells.size()));
                 // when making a cell we don't really need to make a copy of data, because
                 // TOwnedCellVec will make its' own copy.
-                joinKeyCells[joinKeyColumn->KeyOrder] = MakeCell(joinKeyColumn->PType,
+                joinKeyCells[joinKeyColumn.KeyOrder] = MakeCell(joinKeyColumn.PType,
                     joinKey.GetElement(colId), backend,  /* copy */ false);
             }
         }
@@ -604,7 +772,7 @@ public:
         ui64 joinKeyId = JoinKeySeqNo++;
         TOwnedCellVec cellVec(std::move(joinKeyCells));
         auto [resIt, _] = ResultRowsBySeqNo.emplace(
-            rowSeqNo, MakeIntrusive<TResultBatch>(KeepRowsOrder() ? nullptr : &FlushedResultRows, HolderFactory, rowSeqNo, std::move(row)));
+            rowSeqNo, MakeIntrusive<TResultBatch>(KeepRowsOrder() ? nullptr : &FlushedResultRows, HolderFactory, rowSeqNo, std::move(row), Settings.CookieFormatVersion));
         auto resultBatch = resIt->second;
         resultBatch->AcceptLeftRow(firstRow, lastRow);
         if (!IsKeyAllowed(cellVec)) {
@@ -617,10 +785,16 @@ public:
         } else {
             auto [it, success] = PendingLeftRowsByKey.emplace(cellVec, TJoinKeyInfo(joinKeyId));
             if (success) {
-                UnprocessedRows.emplace_back(TUnprocessedLeftRow(cellVec));
+                UnprocessedRows.emplace_back(TUnprocessedLeftRow(cellVec, Settings.KeyColumns.size()));
             }
             it->second.ResultSeqNos.push_back(resultBatch);
             resultBatch->AddJoinKey(it->second.JoinKeyId);
+            if (!success) {
+                YQL_ENSURE(!Settings.LookupJoinUniqueKeys, "Duplicate key in a unique-key stream lookup");
+                for (const auto& cachedRow : it->second.CachedRows) {
+                    resultBatch->TryBuildResultRow(cachedRow);
+                }
+            }
         }
     }
 
@@ -643,6 +817,10 @@ public:
 
     void AddInputRow(TConstArrayRef<TCell>) final {
         YQL_ENSURE(false);
+    }
+
+    size_t ScheduledRequestsCount() final {
+        return ScheduledReads.size();
     }
 
     std::pair<ui64, THolder<TEvDataShard::TEvRead>> PopNextRequest() final {
@@ -747,7 +925,7 @@ public:
             auto range = std::move(UnprocessedKeys.front());
             UnprocessedKeys.pop_front();
 
-            auto partitions = GetRangePartitioning(partitioning, GetKeyColumnTypes(), range);
+            auto partitions = partitioning->GetIntersectionWithRange(GetKeyColumnTypes(), range);
             for (auto [shardId, range] : partitions) {
                 YQL_ENSURE(PendingLeftRowsByKey.contains(ExtractKeyPrefix(range)));
 
@@ -763,22 +941,7 @@ public:
             TUnprocessedLeftRow unprocessedRow = std::move(UnprocessedRows.front());
             UnprocessedRows.pop_front();
             bool hasRanges = false;
-            std::vector <std::pair<ui64, TOwnedTableRange>> partitions;
-            if (unprocessedRow.JoinKey.size() < Settings.KeyColumns.size()) {
-                // build prefix range [[key_prefix, NULL, ..., NULL], [key_prefix, +inf, ..., +inf])
-                std::vector <TCell> fromCells(Settings.KeyColumns.size() - unprocessedRow.JoinKey.size());
-                fromCells.insert(fromCells.begin(), unprocessedRow.JoinKey.begin(), unprocessedRow.JoinKey.end());
-                bool fromInclusive = true;
-                bool toInclusive = false;
-
-                partitions = GetRangePartitioning(partitioning, GetKeyColumnTypes(),
-                    TOwnedTableRange(fromCells, fromInclusive, unprocessedRow.JoinKey, toInclusive)
-                );
-            } else {
-                // full pk, build point
-                partitions = GetRangePartitioning(partitioning, GetKeyColumnTypes(), TOwnedTableRange(unprocessedRow.JoinKey));
-            }
-
+            auto partitions = partitioning->GetIntersectionWithRange(GetKeyColumnTypes(), TTableRange(unprocessedRow.LookupKey));
             for (auto[shardId, range] : partitions) {
                 hasRanges = true;
                 if (range.Point) {
@@ -860,16 +1023,18 @@ public:
             // result can contain fewer columns because of system columns
             YQL_ENSURE(row.size() <= ReadColumns.size(), "Result columns mismatch");
 
-            std::vector<TCell> joinKeyCells(Settings.LookupKeyColumns.size());
-            for (size_t joinKeyColumn = 0; joinKeyColumn < Settings.LookupKeyColumns.size(); ++joinKeyColumn) {
-                auto columnIt = ReadColumns.find(Settings.LookupKeyColumns[joinKeyColumn]->Name);
-                YQL_ENSURE(columnIt != ReadColumns.end());
-                joinKeyCells[Settings.LookupKeyColumns[joinKeyColumn]->KeyOrder] = row[std::distance(ReadColumns.begin(), columnIt)];
+            std::vector<TCell> joinKeyCells(Settings.InputColumns.size());
+            for (size_t joinKeyColumn = 0; joinKeyColumn < Settings.InputColumns.size(); ++joinKeyColumn) {
+                const auto& column = Settings.InputColumns[joinKeyColumn];
+                joinKeyCells[column.KeyOrder] = row[ReadColumnPositions.at(column.Name)];
             }
 
             auto leftRowIt = PendingLeftRowsByKey.find(joinKeyCells);
             YQL_ENSURE(leftRowIt != PendingLeftRowsByKey.end());
-            auto rightRow = leftRowIt->second.AttachRightRow(HolderFactory, Settings, ReadColumns, row);
+            auto rightRow = leftRowIt->second.BuildRightRow(HolderFactory, Settings, ReadColumnPositions, row, result.ShardId);
+            if (!Settings.LookupJoinUniqueKeys) {
+                leftRowIt->second.CachedRows.push_back(rightRow);
+            }
             for(TIntrusivePtr<TResultBatch>& resultRows: leftRowIt->second.ResultSeqNos) {
                 resultRows->TryBuildResultRow(rightRow);
             }
@@ -908,7 +1073,8 @@ public:
             && ReadStateByReadId.empty()
             && ResultRowsBySeqNo.empty()
             && PendingLeftRowsByKey.empty()
-            && FlushedResultRows.empty();
+            && FlushedResultRows.empty()
+            && ScheduledReads.empty();
     }
 
     void ResetRowsProcessing(ui64 readId) final {
@@ -981,8 +1147,8 @@ public:
         while (!FlushedResultRows.empty()) {
             TResultBatch::TResultRow& row = FlushedResultRows.front();
             batch.emplace_back(std::move(row.Data));
-            FlushedResultRows.pop_front();
             resultStats.Add(row.Stats);
+            FlushedResultRows.pop_front();
         }
 
         return resultStats;
@@ -1006,10 +1172,11 @@ private:
             TReadResultStats Stats;
         };
 
-        explicit TResultBatch(std::deque<TResultRow>* result, const NMiniKQL::THolderFactory& holderFactory, ui64 seqNo, TSizedUnboxedValue&& leftRow)
+        explicit TResultBatch(std::deque<TResultRow>* result, const NMiniKQL::THolderFactory& holderFactory, ui64 seqNo, TSizedUnboxedValue&& leftRow, ui32 cookieFormatVersion)
             : Result(result)
             , HolderFactory(holderFactory)
             , RowSeqNo(seqNo)
+            , CookieFormatVersion(cookieFormatVersion)
             , LeftRow(std::move(leftRow))
         {
         }
@@ -1023,6 +1190,7 @@ private:
         bool FirstRow = false;
         bool LastRow = false;
         ui64 RowSeqNo = 0;
+        ui32 CookieFormatVersion = 0;
 
         TSizedUnboxedValue LeftRow;
         TSizedUnboxedValue RightRow;
@@ -1072,7 +1240,7 @@ private:
                 resultRowItems[0] = LeftRow.Data;
                 resultRowItems[1] = std::move(RightRow.Data);
                 auto rowCookie = TStreamLookupJoinRowCookie{.RowSeqNo=RowSeqNo, .LastRow=ProcessedAllJoinKeys(), .FirstRow=FirstRowInBatch()};
-                resultRowItems[2] = NUdf::TUnboxedValuePod(rowCookie.Encode());
+                resultRowItems[2] = NUdf::TUnboxedValuePod(rowCookie.Encode(CookieFormatVersion));
 
                 rowStats.ReadRowsCount += (hasValue ? 1 : 0);
                 rowStats.ReadBytesCount += RightRow.StorageBytes;
@@ -1114,31 +1282,24 @@ private:
             return Completed();
         }
 
-        TSizedUnboxedValue AttachRightRow(const NMiniKQL::THolderFactory& HolderFactory, const TLookupSettings& Settings,
-            const std::map<std::string, TSysTables::TTableColumnInfo>& ReadColumns,
-            TConstArrayRef<TCell> rightRow,
-            TMaybe<ui64> shardId = {})
+        static TSizedUnboxedValue BuildRightRow(const NMiniKQL::THolderFactory& HolderFactory, const TLookupSettings& Settings,
+            const THashMap<TStringBuf, size_t>& positions, TConstArrayRef<TCell> rightRow, ui64 shardId)
         {
             NUdf::TUnboxedValue* rightRowItems = nullptr;
-            CachedRows.emplace_back();
-            TSizedUnboxedValue& row = CachedRows.back();
+            TSizedUnboxedValue row;
             row.Data = std::move(HolderFactory.CreateDirectArrayHolder(Settings.Columns.size(), rightRowItems));
             row.ComputeSize = 0;
             row.StorageBytes = 0;
 
             for (size_t colIndex = 0; colIndex < Settings.Columns.size(); ++colIndex) {
                 const auto& column = Settings.Columns[colIndex];
-                auto it = ReadColumns.find(column.Name);
-                YQL_ENSURE(it != ReadColumns.end());
-
                 if (IsSystemColumn(column.Name)) {
-                    YQL_ENSURE(shardId);
-                    NMiniKQL::FillSystemColumn(rightRowItems[colIndex], *shardId, column.Id, column.PType);
+                    NMiniKQL::FillSystemColumn(rightRowItems[colIndex], shardId, column.Id, column.PType);
                     row.ComputeSize += sizeof(NUdf::TUnboxedValue);
                 } else {
-                    row.StorageBytes += rightRow[std::distance(ReadColumns.begin(), it)].Size();
-                    rightRowItems[colIndex] = NMiniKQL::GetCellValue(rightRow[std::distance(ReadColumns.begin(), it)],
-                        column.PType);
+                    const auto& cell = rightRow[positions.at(column.Name)];
+                    row.StorageBytes += cell.Size();
+                    rightRowItems[colIndex] = NMiniKQL::GetCellValue(cell, column.PType);
                     row.ComputeSize += NMiniKQL::GetUnboxedValueSize(rightRowItems[colIndex], column.PType).AllocatedBytes;
                 }
             }
@@ -1146,7 +1307,7 @@ private:
             return row;
         }
 
-        bool Completed() {
+        bool Completed() const {
             return PendingReads.empty();
         }
     };
@@ -1189,14 +1350,19 @@ private:
                 }
             }
         }
+
+        if (!Settings.PoolId.empty()) {
+            record.SetDatabaseId(Settings.Database);
+            record.SetPoolId(Settings.PoolId);
+        }
     }
 
     TConstArrayRef<TCell> ExtractKeyPrefix(const TOwnedTableRange& range) {
-        if (range.From.size() == Settings.LookupKeyColumns.size()) {
+        if (range.From.size() == Settings.InputColumns.size()) {
             return range.From;
         }
 
-        return range.From.subspan(0, Settings.LookupKeyColumns.size());
+        return range.From.subspan(0, Settings.InputColumns.size());
     }
 
     bool IsInputTriplet() {
@@ -1244,6 +1410,7 @@ private:
     std::deque<TOwnedTableRange> UnprocessedKeys;
     std::unordered_map<ui64, TReadState> ReadStateByReadId;
     std::deque<std::pair<ui64, THolder<TEvDataShard::TEvRead>>> ScheduledReads;
+    THashMap<TStringBuf, size_t> ReadColumnPositions;
     absl::flat_hash_map<TOwnedCellVec, TJoinKeyInfo, NKikimr::TCellVectorsHash, NKikimr::TCellVectorsEquals> PendingLeftRowsByKey;
     absl::flat_hash_map<ui64, TIntrusivePtr<TResultBatch>> ResultRowsBySeqNo;
     std::deque<TResultBatch::TResultRow> FlushedResultRows;
@@ -1258,14 +1425,22 @@ private:
 std::unique_ptr<TKqpStreamLookupWorker> CreateStreamLookupWorker(NKikimrKqp::TKqpStreamLookupSettings&& settings,
     ui64 taskId,
     const NMiniKQL::TTypeEnvironment& typeEnv, const NMiniKQL::THolderFactory& holderFactory,
-    const NYql::NDqProto::TTaskInput& inputDesc) {
+    const NYql::NDqProto::TTaskInput& inputDesc,
+    TIntrusivePtr<TVectorIndexLevelsCache> vectorIndexLevelsCache) {
 
     TLookupSettings preparedSettings;
     preparedSettings.TablePath = std::move(settings.GetTable().GetPath());
     preparedSettings.TableId = MakeTableId(settings.GetTable());
 
+    if (settings.HasPoolId()) {
+        preparedSettings.Database = settings.GetDatabase();
+        preparedSettings.PoolId = settings.GetPoolId();
+    }
+
     preparedSettings.AllowNullKeysPrefixSize = settings.HasAllowNullKeysPrefixSize() ? settings.GetAllowNullKeysPrefixSize() : 0;
+    preparedSettings.LookupJoinUniqueKeys = settings.GetLookupJoinUniqueKeys();
     preparedSettings.KeepRowsOrder = settings.HasKeepRowsOrder() && settings.GetKeepRowsOrder();
+    preparedSettings.CookieFormatVersion = settings.GetCookieFormatVersion();
     preparedSettings.LookupStrategy = settings.GetLookupStrategy();
 
     preparedSettings.KeyColumns.reserve(settings.GetKeyColumns().size());
@@ -1284,11 +1459,31 @@ std::unique_ptr<TKqpStreamLookupWorker> CreateStreamLookupWorker(NKikimrKqp::TKq
         );
     }
 
-    preparedSettings.LookupKeyColumns.reserve(settings.GetLookupKeyColumns().size());
-    for (const auto& lookupKey : settings.GetLookupKeyColumns()) {
-        auto columnIt = preparedSettings.KeyColumns.find(lookupKey);
-        YQL_ENSURE(columnIt != preparedSettings.KeyColumns.end());
-        preparedSettings.LookupKeyColumns.push_back(&columnIt->second);
+    preparedSettings.InputColumns.reserve(std::max(settings.GetInputColumns().size(), settings.GetLookupKeyColumns().size()));
+    for (const auto& inputColumn : settings.GetInputColumns()) {
+        NScheme::TTypeInfo typeInfo = NScheme::TypeInfoFromProto(inputColumn.GetTypeId(), inputColumn.GetTypeInfo());
+        auto itKey = preparedSettings.KeyColumns.find(inputColumn.GetName());
+        preparedSettings.InputColumns.emplace_back(TSysTables::TTableColumnInfo{
+            inputColumn.GetName(),
+            inputColumn.GetId(),
+            typeInfo,
+            inputColumn.GetTypeInfo().GetPgTypeMod(),
+            itKey == std::end(preparedSettings.KeyColumns) ? -1 : itKey->second.KeyOrder
+        });
+
+        YDB_LOG_ENSURE(preparedSettings.LookupStrategy == NKqpProto::EStreamLookupStrategy::LOCK_AND_LOOKUP
+            || preparedSettings.KeyColumns.contains(inputColumn.GetName()));
+    }
+
+    if (settings.GetInputColumns().empty()) {
+        // For compatibility with old versions
+        YDB_LOG_ENSURE(preparedSettings.InputColumns.empty());
+        for (const auto& lookupKey : settings.GetLookupKeyColumns()) {
+            auto columnIt = preparedSettings.KeyColumns.find(lookupKey);
+            YDB_LOG_ENSURE(columnIt != preparedSettings.KeyColumns.end());
+            preparedSettings.InputColumns.push_back(columnIt->second);
+            YDB_LOG_ENSURE(columnIt->second.KeyOrder >= 0);
+        }
     }
 
     preparedSettings.Columns.reserve(settings.GetColumns().size());
@@ -1302,6 +1497,31 @@ std::unique_ptr<TKqpStreamLookupWorker> CreateStreamLookupWorker(NKikimrKqp::TKq
         });
     }
 
+    if (preparedSettings.LookupStrategy == NKqpProto::EStreamLookupStrategy::LOCK_AND_LOOKUP) {
+        std::vector<TString> inputColNames;
+        inputColNames.reserve(preparedSettings.InputColumns.size());
+        for (const auto& col : preparedSettings.InputColumns) {
+            inputColNames.push_back(col.Name);
+        }
+        std::vector<TString> outputColNames;
+        outputColNames.reserve(preparedSettings.Columns.size());
+        for (const auto& col : preparedSettings.Columns) {
+            outputColNames.push_back(col.Name);
+        }
+        YQL_ENSURE(inputColNames == outputColNames, "InputColumns must equal Columns for LOCK_AND_LOOKUP strategy");
+    } else if (preparedSettings.LookupStrategy == NKqpProto::EStreamLookupStrategy::LOOKUP ||
+               preparedSettings.LookupStrategy == NKqpProto::EStreamLookupStrategy::UNIQUE) {
+        for (const auto& inputCol : preparedSettings.InputColumns) {
+            auto keyIt = preparedSettings.KeyColumns.find(inputCol.Name);
+            YQL_ENSURE(keyIt != preparedSettings.KeyColumns.end(),
+                "InputColumns must only contain key columns for LOOKUP/UNIQUE strategy, got: " << inputCol.Name);
+        }
+    }
+
+    if (preparedSettings.LookupStrategy != NKqpProto::EStreamLookupStrategy::LOCK_AND_LOOKUP) {
+        YDB_LOG_ENSURE(preparedSettings.InputColumns.size() <= preparedSettings.KeyColumns.size());
+    }
+
     if (settings.HasVectorTopK()) {
         preparedSettings.VectorTopK = std::make_unique<NKikimrKqp::TReadVectorTopK>(settings.GetVectorTopK());
     }
@@ -1309,7 +1529,8 @@ std::unique_ptr<TKqpStreamLookupWorker> CreateStreamLookupWorker(NKikimrKqp::TKq
     switch (settings.GetLookupStrategy()) {
         case NKqpProto::EStreamLookupStrategy::LOOKUP:
         case NKqpProto::EStreamLookupStrategy::UNIQUE:
-            return std::make_unique<TKqpLookupRows>(std::move(preparedSettings), typeEnv, holderFactory);
+        case NKqpProto::EStreamLookupStrategy::LOCK_AND_LOOKUP:
+            return std::make_unique<TKqpLookupRows>(std::move(preparedSettings), typeEnv, holderFactory, vectorIndexLevelsCache);
         case NKqpProto::EStreamLookupStrategy::JOIN:
         case NKqpProto::EStreamLookupStrategy::SEMI_JOIN:
             return std::make_unique<TKqpJoinRows>(std::move(preparedSettings), taskId, typeEnv, holderFactory, inputDesc);
@@ -1320,12 +1541,13 @@ std::unique_ptr<TKqpStreamLookupWorker> CreateStreamLookupWorker(NKikimrKqp::TKq
 
 std::unique_ptr<TKqpStreamLookupWorker> CreateLookupWorker(TLookupSettings&& settings,
     const NMiniKQL::TTypeEnvironment& typeEnv, const NMiniKQL::THolderFactory& holderFactory) {
-    AFL_ENSURE(settings.LookupStrategy == NKqpProto::EStreamLookupStrategy::LOOKUP
+    YDB_LOG_ENSURE(settings.LookupStrategy == NKqpProto::EStreamLookupStrategy::LOOKUP
             || settings.LookupStrategy == NKqpProto::EStreamLookupStrategy::UNIQUE);
-    AFL_ENSURE(!settings.KeepRowsOrder);
-    AFL_ENSURE(!settings.AllowNullKeysPrefixSize);
-    AFL_ENSURE(settings.LookupKeyColumns.size() <= settings.KeyColumns.size());
-    return std::make_unique<TKqpLookupRows>(std::move(settings), typeEnv, holderFactory);
+    YDB_LOG_ENSURE(!settings.KeepRowsOrder);
+    YDB_LOG_ENSURE(!settings.AllowNullKeysPrefixSize);
+    YDB_LOG_ENSURE(settings.InputColumns.size() <= settings.KeyColumns.size());
+
+    return std::make_unique<TKqpLookupRows>(std::move(settings), typeEnv, holderFactory, nullptr);
 }
 
 } // namespace NKqp

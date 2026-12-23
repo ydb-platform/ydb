@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <library/cpp/yt/system/handle_eintr.h>
+#include <library/cpp/yt/system/proc.h>
 
 #include <yt/yt/core/test_framework/framework.h>
 
@@ -12,13 +13,114 @@
 #include <util/folder/dirut.h>
 #include <util/folder/tempdir.h>
 
+#include <util/system/file.h>
+#include <util/system/fstat.h>
+
+#include <cstdlib>
+
+#if defined(_linux_) || defined(_darwin_)
+    #include <sys/stat.h>
+    #include <sys/types.h>
+#endif
+#ifdef _linux_
+    #include <sys/sysmacros.h>
+#endif
+
+#ifdef _unix_
+    #include <unistd.h>
+#endif
 
 namespace NYT::NFS {
 namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TFSTest, TestGetRealPath)
+#ifdef _unix_
+TEST(TFSDeathTest, GetHomePathEnvironment)
+{
+    EXPECT_EXIT(
+        {
+            EXPECT_EQ(::setenv("HOME", "/tmp/test-home", 1), 0);
+            EXPECT_EQ(GetHomePath(), "/tmp/test-home");
+            EXPECT_EQ(::setenv("HOME", "", 1), 0);
+            EXPECT_EQ(GetHomePath(), "");
+            EXPECT_EQ(::unsetenv("HOME"), 0);
+            EXPECT_THROW_WITH_SUBSTRING(GetHomePath(), "HOME environment variable is not set");
+            ::_exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+}
+
+TEST(TFSTest, SetPermissions)
+{
+    const TTempDir tempDir;
+    std::string path = tempDir.Path().Child("file").GetPath();
+    TFile file(TString(path), CreateAlways | WrOnly | CloseOnExec);
+
+    SetPermissions(path, /*permissions*/ 0600);
+    EXPECT_EQ(TFileStat(file).Mode & 0777, 0600u);
+
+    SetPermissions(path, /*permissions*/ 0640);
+    EXPECT_EQ(TFileStat(file).Mode & 0777, 0640u);
+
+    std::string directory = tempDir.Name();
+    SetPermissions(directory, /*permissions*/ 0750);
+    EXPECT_EQ(TFileStat(TString(directory)).Mode & 0777, 0750u);
+}
+
+TEST(TFSTest, SetPermissionsForFileDescriptor)
+{
+    const TTempDir tempDir;
+    std::string path = tempDir.Path().Child("file").GetPath();
+    TFile file(TString(path), CreateAlways | WrOnly | CloseOnExec);
+
+    SetPermissions(file.GetHandle(), /*permissions*/ 0640);
+    EXPECT_EQ(TFileStat(file).Mode & 0777, 0640u);
+
+    Remove(path);
+    SetPermissions(file.GetHandle(), /*permissions*/ 0600);
+    EXPECT_EQ(TFileStat(file).Mode & 0777, 0600u);
+}
+
+TEST(TFSTest, SetPermissionsReportsMissingPath)
+{
+    const TTempDir tempDir;
+    std::string path = tempDir.Path().Child("missing").GetPath();
+
+    EXPECT_THROW_WITH_ERROR_CODE(SetPermissions(path, /*permissions*/ 0600), ELinuxErrorCode::NOENT);
+}
+#endif
+
+#if defined(_linux_) || defined(_darwin_)
+TEST(TFSTest, GetDeviceId)
+{
+    auto dir = TTempDir{};
+    auto path = std::string(dir.Name()) + "/file";
+    auto file = TFile(path.c_str(), CreateAlways | WrOnly);
+    struct stat status{};
+    ASSERT_EQ(::stat(path.c_str(), &status), 0);
+    auto deviceId = GetDeviceId(path);
+    EXPECT_EQ(static_cast<dev_t>(makedev(deviceId.first, deviceId.second)), status.st_dev);
+}
+
+TEST(TFSTest, GetDeviceIdMatchesStat)
+{
+    auto dir = TTempDir{};
+    struct stat status{};
+    ASSERT_EQ(::stat(dir.Name().c_str(), &status), 0);
+    auto deviceId = GetDeviceId(std::string(dir.Name()));
+    EXPECT_EQ(static_cast<dev_t>(makedev(deviceId.first, deviceId.second)), status.st_dev);
+}
+
+TEST(TFSTest, GetDeviceIdMissingPath)
+{
+    auto dir = TTempDir{};
+    EXPECT_THROW_WITH_SUBSTRING(GetDeviceId(std::string(dir.Name()) + "/missing"), "Failed to execute ::stat");
+}
+#endif
+
+TEST(TFSTest, GetRealPath)
 {
     auto cwd = NFs::CurrentWorkingDirectory();
     auto rootPrefix = cwd.substr(0, cwd.find(LOCSLASH_C));
@@ -30,7 +132,7 @@ TEST(TFSTest, TestGetRealPath)
     EXPECT_EQ(GetRealPath("/a/b/c/.././../d/."), rootPrefix + NormalizePathSeparators("/a/d"));
 }
 
-TEST(TFSTest, TestGetDirectoryName)
+TEST(TFSTest, GetDirectoryName)
 {
     auto cwd = NFs::CurrentWorkingDirectory();
     EXPECT_EQ(GetDirectoryName("/a/b/c"), NormalizePathSeparators("/a/b"));
@@ -40,7 +142,7 @@ TEST(TFSTest, TestGetDirectoryName)
     EXPECT_EQ(GetDirectoryName("/a"), NormalizePathSeparators("/"));
 }
 
-TEST(TFSTest, TestIsDirEmpty)
+TEST(TFSTest, IsDirEmpty)
 {
     auto cwd = NFs::CurrentWorkingDirectory();
     auto dir = CombinePaths(cwd, "test");
@@ -51,7 +153,61 @@ TEST(TFSTest, TestIsDirEmpty)
     RemoveRecursive(dir);
 }
 
-TEST(TFSTest, TestIsPathRelativeAndInvolvesNoTraversal)
+TEST(TFSTest, MakeDirRecursive)
+{
+    auto dir = CombinePaths(NFs::CurrentWorkingDirectory(), "test");
+
+    for (const auto& path : {
+        CombinePaths(dir, ""),
+        CombinePaths(dir, "child"),
+        CombinePaths(dir, "child"),
+        CombinePaths(dir, "a/b/c"),
+        CombinePaths(dir, "child/a/b/c"),
+    }) {
+        EXPECT_NO_THROW(MakeDirRecursive(path));
+        EXPECT_TRUE(Exists(path));
+    }
+
+    RemoveRecursive(dir);
+}
+
+#ifdef _linux_
+TEST(TFSTest, MakeDirRecursiveReportsRealError)
+{
+    if (::geteuid() != 0) {
+        auto readOnlyDir = CombinePaths(NFs::CurrentWorkingDirectory(), "read_only");
+        MakeDirRecursive(readOnlyDir);
+        Chmod(readOnlyDir, 0500);
+
+        for (const auto& path : {
+            CombinePaths(readOnlyDir, "child"),
+            CombinePaths(readOnlyDir, "a/b/c"),
+        }) {
+            EXPECT_THROW_WITH_ERROR_CODE(MakeDirRecursive(path), ELinuxErrorCode::ACCESS);
+        }
+
+        Chmod(readOnlyDir, 0700);
+        RemoveRecursive(readOnlyDir);
+    }
+
+    const auto danglingLink = CombinePaths(NFs::CurrentWorkingDirectory(), "dangling");
+    MakeSymbolicLink("missing_target", danglingLink);
+
+    // TODO(dann239): Introduce ELinuxErrorCode::EXIST and use it here.
+    constexpr auto expectedCode = TErrorCode(LinuxErrorCodeBase + EEXIST);
+
+    for (const auto& path : {
+        danglingLink,
+        CombinePaths(danglingLink, "a/b/c"),
+    }) {
+        EXPECT_THROW_WITH_ERROR_CODE(MakeDirRecursive(path), expectedCode);
+    }
+
+    Remove(danglingLink);
+}
+#endif
+
+TEST(TFSTest, IsPathRelativeAndInvolvesNoTraversal)
 {
     EXPECT_TRUE(NFS::IsPathRelativeAndInvolvesNoTraversal(""));
     EXPECT_TRUE(NFS::IsPathRelativeAndInvolvesNoTraversal("some"));
@@ -74,10 +230,16 @@ TEST(TFSTest, TestIsPathRelativeAndInvolvesNoTraversal)
     EXPECT_FALSE(NFS::IsPathRelativeAndInvolvesNoTraversal("../some"));
     EXPECT_FALSE(NFS::IsPathRelativeAndInvolvesNoTraversal("a/../.."));
     EXPECT_FALSE(NFS::IsPathRelativeAndInvolvesNoTraversal("a/../../b"));
+    EXPECT_FALSE(NFS::IsPathRelativeAndInvolvesNoTraversal("./.."));
 }
 
-TEST(TFSTest, TestGetRelativePath)
+TEST(TFSTest, GetRelativePath)
 {
+    EXPECT_EQ(GetRelativePath("/", "/"), ".");
+    EXPECT_EQ(GetRelativePath("/a", "/"), "..");
+    EXPECT_EQ(GetRelativePath("/a/b", "/"), NormalizePathSeparators("../.."));
+    EXPECT_EQ(GetRelativePath("/", "/a"), "a");
+    EXPECT_EQ(GetRelativePath("/", "/a/b"), NormalizePathSeparators("a/b"));
     EXPECT_EQ(GetRelativePath("/a", "/a/b"), "b");
     EXPECT_EQ(GetRelativePath("/a/b", "/a"), "..");
     EXPECT_EQ(GetRelativePath("/a/b/c", "/d/e"), NormalizePathSeparators("../../../d/e"));
@@ -90,7 +252,7 @@ TEST(TFSTest, TestGetRelativePath)
 }
 
 #ifdef _unix_
-TEST(TFSTest, TestCombinePathsWithBackslashUnix)
+TEST(TFSTest, CombinePathsWithBackslashUnix)
 {
     EXPECT_EQ(CombinePaths("/", "path/with/back\\slashed/file"), "/path/with/back\\slashed/file");
 }
@@ -132,15 +294,15 @@ public:
     }
 
 protected:
-    NConcurrency::IPollerPtr Poller_;
-    IInvokerPtr Invoker_;
-    TTempDir Dir_;
+    const NConcurrency::IPollerPtr Poller_;
+    const IInvokerPtr Invoker_;
+    const TTempDir Dir_;
 
-    std::string Filename_;
-    std::string Filename2_;
+    const std::string Filename_;
+    const std::string Filename2_;
 
-    std::string PipeFilename_;
-    std::string PipeFilename2_;
+    const std::string PipeFilename_;
+    const std::string PipeFilename2_;
 
     static constexpr i64 DataSize = 1_MB;
 
@@ -169,7 +331,7 @@ protected:
     {
         ui8 actual = {};
         auto count = file.Read(&actual, 1);
-        EXPECT_EQ(count, size_t{1});
+        EXPECT_EQ(count, 1u);
         EXPECT_EQ(actual, expected);
     }
 
@@ -178,7 +340,7 @@ protected:
         auto file = TFile(filename.c_str(), RdOnly);
         auto result = std::vector<ui8>(expected.size());
         EXPECT_EQ(file.Read(result.data(), result.size()), expected.size());
-        EXPECT_EQ(file.Read(result.data(), result.size()), size_t{0});
+        EXPECT_EQ(file.Read(result.data(), result.size()), 0u);
         EXPECT_EQ(result, expected);
     }
 
@@ -191,7 +353,7 @@ protected:
     }
 };
 
-TEST_F(TSpliceAsyncTest, TestReadFileSimple)
+TEST_F(TSpliceAsyncTest, ReadFileSimple)
 {
     auto data = MakeRandomData();
     WriteToFile(Filename_, data);
@@ -201,7 +363,6 @@ TEST_F(TSpliceAsyncTest, TestReadFileSimple)
     auto future = SpliceAsync(
         TFile(Filename_.c_str(), RdOnly),
         OpenPipe(PipeFilename_, O_WRONLY),
-        /*pipeIsSrc*/ false,
         Invoker_,
         Poller_);
 
@@ -212,10 +373,10 @@ TEST_F(TSpliceAsyncTest, TestReadFileSimple)
     WaitForSplice(future);
 
     ui8 readElem = 0;
-    EXPECT_EQ(pipe.Read(&readElem, 1), size_t{0});
+    EXPECT_EQ(pipe.Read(&readElem, 1), 0u);
 }
 
-TEST_F(TSpliceAsyncTest, TestReadFileConcurrent)
+TEST_F(TSpliceAsyncTest, ReadFileConcurrent)
 {
     auto data = MakeRandomData();
     WriteToFile(Filename_, data);
@@ -226,14 +387,12 @@ TEST_F(TSpliceAsyncTest, TestReadFileConcurrent)
     auto future = SpliceAsync(
         TFile(Filename_.c_str(), RdOnly),
         OpenPipe(PipeFilename_, O_WRONLY),
-        /*pipeIsSrc*/ false,
         Invoker_,
         Poller_);
 
     auto future2 = SpliceAsync(
         TFile(Filename_.c_str(), RdOnly),
         OpenPipe(PipeFilename2_, O_WRONLY),
-        /*pipeIsSrc*/ false,
         Invoker_,
         Poller_);
 
@@ -255,11 +414,11 @@ TEST_F(TSpliceAsyncTest, TestReadFileConcurrent)
     WaitForSplice(future2);
 
     ui8 readElem = 0;
-    EXPECT_EQ(pipe.Read(&readElem, 1), size_t{0});
-    EXPECT_EQ(pipe2.Read(&readElem, 1), size_t{0});
+    EXPECT_EQ(pipe.Read(&readElem, 1), 0u);
+    EXPECT_EQ(pipe2.Read(&readElem, 1), 0u);
 }
 
-TEST_F(TSpliceAsyncTest, TestReadFileBrokenPipe)
+TEST_F(TSpliceAsyncTest, ReadFileBrokenPipe)
 {
     auto data = MakeRandomData();
     WriteToFile(Filename_, data);
@@ -269,7 +428,6 @@ TEST_F(TSpliceAsyncTest, TestReadFileBrokenPipe)
     auto future = SpliceAsync(
         TFile(Filename_.c_str(), RdOnly),
         OpenPipe(PipeFilename_, O_WRONLY),
-        /*pipeIsSrc*/ false,
         Invoker_,
         Poller_);
 
@@ -287,7 +445,7 @@ TEST_F(TSpliceAsyncTest, TestReadFileBrokenPipe)
     EXPECT_THROW_WITH_SUBSTRING(result.Error.ThrowOnError(), "Broken pipe");
 }
 
-TEST_F(TSpliceAsyncTest, TestWriteFileSimple)
+TEST_F(TSpliceAsyncTest, WriteFileSimple)
 {
     auto data = MakeRandomData();
     auto pipeRead = OpenPipe(PipeFilename_, O_RDONLY);
@@ -296,7 +454,6 @@ TEST_F(TSpliceAsyncTest, TestWriteFileSimple)
     auto future = SpliceAsync(
         pipeRead,
         TFile(Filename_.c_str(), CreateAlways | WrOnly),
-        /*pipeIsSrc*/ true,
         Invoker_,
         Poller_);
 
@@ -314,7 +471,7 @@ TEST_F(TSpliceAsyncTest, TestWriteFileSimple)
     ReadExpectedFile(Filename_, data);
 }
 
-TEST_F(TSpliceAsyncTest, TestWriteFileConcurrent)
+TEST_F(TSpliceAsyncTest, WriteFileConcurrent)
 {
     auto data = MakeRandomData();
     auto pipeRead = OpenPipe(PipeFilename_, O_RDONLY);
@@ -327,14 +484,12 @@ TEST_F(TSpliceAsyncTest, TestWriteFileConcurrent)
     auto future = SpliceAsync(
         pipeRead,
         TFile(Filename_.c_str(), CreateAlways | WrOnly),
-        /*pipeIsSrc*/ true,
         Invoker_,
         Poller_);
 
     auto future2 = SpliceAsync(
         pipeRead2,
         TFile(Filename2_.c_str(), CreateAlways | WrOnly),
-        /*pipeIsSrc*/ true,
         Invoker_,
         Poller_);
 
@@ -364,8 +519,7 @@ TEST_F(TSpliceAsyncTest, TestWriteFileConcurrent)
     ReadExpectedFile(Filename2_, data2);
 }
 
-
-TEST_F(TSpliceAsyncTest, TestWriteFileCancelFuture)
+TEST_F(TSpliceAsyncTest, WriteFileCancelFuture)
 {
     auto data = MakeRandomData();
     auto pipeRead = OpenPipe(PipeFilename_, O_RDONLY);
@@ -374,7 +528,6 @@ TEST_F(TSpliceAsyncTest, TestWriteFileCancelFuture)
     auto future = SpliceAsync(
         pipeRead,
         TFile(Filename_.c_str(), CreateAlways | WrOnly),
-        /*pipeIsSrc*/ true,
         Invoker_,
         Poller_);
 

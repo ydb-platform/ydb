@@ -3,7 +3,6 @@
 #include <optional>
 #include <util/network/sock.h>
 #include <util/stream/file.h>
-#include <ydb/core/protos/config.pb.h>
 #include <ydb/library/actors/interconnect/poller/poller_actor.h>
 #include <ydb/core/base/appdata.h>
 #include "sock_settings.h"
@@ -148,6 +147,7 @@ public:
         TSslHolder<X509> ServerCert;
         TSslHolder<EVP_PKEY> ServerPrivateKey;
         TSslHolder<X509> CACert;
+        bool AllowSelfSignedCerts = false;
     };
 
     TInet64SecureStreamSocket(const TSocketSettings& socketSettings = {})
@@ -159,7 +159,7 @@ public:
         : TInet64StreamSocket(std::move(socket))
     {
         Service = service;
-        if (serverCreds.has_value()) {
+        if (serverCreds.has_value() && *serverCreds) {
             ServerCreds = *serverCreds;
             UseMtlsAuth = true;
         }
@@ -183,48 +183,50 @@ public:
 
         if (UseMtlsAuth) {
             if (!ServerCreds || !ServerCreds->ServerCert || !ServerCreds->ServerPrivateKey || !ServerCreds->CACert) {
-                LOG_ERROR_S(*NActors::TlsActivationContext, Service, "Not enough data in MTLS configuration.");
+                YDB_LOG_ERROR_COMP(Service, "Not enough data in MTLS configuration");
                 return false;
             }
-            SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,&TInet64SecureStreamSocket::Verify);
-
-            int retServerCert = SSL_CTX_use_certificate(ctx, ServerCreds->ServerCert.get());
+            if (ServerCreds->AllowSelfSignedCerts) {
+                SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,&TInet64SecureStreamSocket::VerifyAllowSelfSignedCerts);
+            } else {
+                SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+            }
+            i32 retServerCert = SSL_CTX_use_certificate(ctx, ServerCreds->ServerCert.get());
             if (retServerCert != 1) {
-                LOG_ERROR_S(*NActors::TlsActivationContext, Service, "Couldn't add server certificate to ssl context, it might be incorrect.");
+                YDB_LOG_ERROR_COMP(Service, "Couldn't add server certificate to ssl context, it might be incorrect");
                 return false;
             }
 
             if (!ServerCreds->ServerPrivateKey) {
-                LOG_ERROR_S(*NActors::TlsActivationContext, Service, "Couldn't parse server private key, it might be incorrect.");
+                YDB_LOG_ERROR_COMP(Service, "Couldn't parse server private key, it might be incorrect");
                 return false;
             }
-            int retPrivateKey = SSL_CTX_use_PrivateKey(ctx, ServerCreds->ServerPrivateKey.get());
+            i32 retPrivateKey = SSL_CTX_use_PrivateKey(ctx, ServerCreds->ServerPrivateKey.get());
             if (retPrivateKey != 1) {
-                LOG_ERROR_S(*NActors::TlsActivationContext, Service, "Couldn't add server private key to ssl context, it might be incorrect.");
+                YDB_LOG_ERROR_COMP(Service, "Couldn't add server private key to ssl context, it might be incorrect");
                 return false;
             }
 
             X509_STORE* store = SSL_CTX_get_cert_store(ctx);
             if (!store) {
-                LOG_ERROR_S(*NActors::TlsActivationContext, Service, "Couldn't get cert store from SSL context.");
-
+                YDB_LOG_ERROR_COMP(Service, "Couldn't get cert store from SSL context");
                 return false;
             }
 
             if (X509_STORE_add_cert(store, ServerCreds->CACert.get()) != 1) {
-                LOG_ERROR_S(*NActors::TlsActivationContext, Service, "Couldn't load CA file. Check its correctness.");
+                YDB_LOG_ERROR_COMP(Service, "Couldn't load CA file. Check its correctness");
                 return false;
             }
 
             SSL_CTX_set_verify_depth(ctx, 9);
             if (SSL_CTX_set_ciphersuites(ctx, "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256") != 1) {
-                LOG_ERROR_S(*NActors::TlsActivationContext, Service, "Couldn't load cipher list");
+                YDB_LOG_ERROR_COMP(Service, "Couldn't load cipher list");
                 return false;
             }
 
             const char *session_context = "YdbMtlsContext";
             if (SSL_CTX_set_session_id_context(ctx, (const unsigned char *)session_context, strlen(session_context)) != 1) {
-                LOG_ERROR_S(*NActors::TlsActivationContext, Service, "Couldn't add ssl session id to ssl context.");
+                YDB_LOG_ERROR_COMP(Service, "Couldn't add ssl session id to ssl context");
                 return false;
             }
         } else {
@@ -239,23 +241,6 @@ public:
         return false;
     }
 
-    TSslHolder<X509> GetServerCert(const TString& certificate) {
-        TSslHolder<BIO> bio(BIO_new_mem_buf(certificate.data(), certificate.size()));
-        if (bio) {
-            TSslHolder<X509> cert(PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr));
-            return cert;
-        }
-        return TSslHolder<X509>();
-    }
-
-     TSslHolder<EVP_PKEY> GetServerPrivateKey(const TString& privateKey) {
-        TSslHolder<BIO> bio(BIO_new_mem_buf(privateKey.data(), privateKey.size()));
-        if (bio) {
-            TSslHolder<EVP_PKEY> pkey(PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr, nullptr));
-            return pkey;
-        }
-        return TSslHolder<EVP_PKEY>();
-    }
 
     int ProcessResult(int res) {
         if (res <= 0) {
@@ -294,12 +279,9 @@ public:
         return TString();
     }
 
-    static int Verify(int preverify, X509_STORE_CTX *ctx) {
-        X509* current = X509_STORE_CTX_get_current_cert(ctx);
+    static int VerifyAllowSelfSignedCerts(int preverify, X509_STORE_CTX *ctx) {
         if (!preverify) {
             int err = X509_STORE_CTX_get_error(ctx);
-            char buffer[1024];
-            X509_NAME_oneline(X509_get_subject_name(current), buffer, sizeof(buffer));
             if (err == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT) {
                 // Allow self-signed certificates
                 preverify = 1;

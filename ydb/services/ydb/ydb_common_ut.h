@@ -5,7 +5,7 @@
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/library/formats/arrow/switch/switch_type.h>
-#include <ydb/core/security/certificate_check/cert_auth_utils.h>
+#include <ydb/core/security/certificate_check/test_utils/test_cert_auth_utils.h>
 #include <ydb/services/ydb/ydb_dummy.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
 
@@ -17,6 +17,7 @@
 #include <functional>
 
 using namespace NKikimr;
+using namespace NKikimr::NCertTestUtils;
 namespace NYdb {
 
 using namespace Tests;
@@ -153,7 +154,9 @@ public:
             sslData.Cert = TestSettings::GetServerCrt();
             sslData.Key = TestSettings::GetServerKey();
             sslData.Root = TestSettings::GetCaCrt();
-            sslData.DoRequestClientCertificate = appConfig.GetClientCertificateAuthorization().GetRequestClientCertificate();
+            const auto& clientCertificateAuthorization = appConfig.GetClientCertificateAuthorization();
+            sslData.DoRequestClientCertificate = clientCertificateAuthorization.GetRequestClientCertificate();
+            sslData.ClientCertificateRequired = clientCertificateAuthorization.GetClientCertificateRequired();
 
             grpcOption.SetSslData(sslData);
         }

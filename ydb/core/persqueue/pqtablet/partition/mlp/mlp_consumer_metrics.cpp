@@ -2,6 +2,7 @@
 #include "mlp_storage.h"
 
 #include <ydb/core/persqueue/common/percentiles.h>
+#include <ydb/core/persqueue/public/metrics/metrics.h>
 #include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
 
@@ -18,11 +19,13 @@ void TConsumerActor::UpdateMetrics() {
     values->Resize(NAux::GetLabeledCounterOpts<EMLPConsumerLabeledCounters_descriptor>()->Size, 0);
     values->Set(EMLPConsumerLabeledCounters::METRIC_INFLIGHT_COMMITTED_COUNT, metrics.CommittedMessageCount);
     values->Set(EMLPConsumerLabeledCounters::METRIC_INFLIGHT_LOCKED_COUNT, metrics.LockedMessageCount);
+    values->Set(EMLPConsumerLabeledCounters::METRIC_INFLIGHT_MESSAGE_GROUP_COUNT, metrics.InflightMessageGroupCount);
     values->Set(EMLPConsumerLabeledCounters::METRIC_INFLIGHT_DELAYED_COUNT, metrics.DelayedMessageCount);
     values->Set(EMLPConsumerLabeledCounters::METRIC_INFLIGHT_UNLOCKED_COUNT, metrics.UnprocessedMessageCount);
     values->Set(EMLPConsumerLabeledCounters::METRIC_INFLIGHT_SCHEDULED_TO_DLQ_COUNT, metrics.DLQMessageCount);
     values->Set(EMLPConsumerLabeledCounters::METRIC_COMMITTED_COUNT, metrics.TotalCommittedMessageCount);
     values->Set(EMLPConsumerLabeledCounters::METRIC_PURGED_COUNT, metrics.TotalPurgedMessageCount);
+    values->Set(EMLPConsumerLabeledCounters::METRIC_MESSAGE_COUNT, GetMessageCountInQueue(*Storage, PartitionEndOffset));
 
     for (size_t i = 0; i < metrics.MessageLocks.GetRangeCount(); ++i) {
         counters.AddMessageLocksValues(metrics.MessageLocks.GetRangeValue(i));
@@ -51,10 +54,13 @@ void TConsumerActor::UpdateMetrics() {
 }
 
 TDetailedMetrics::TDetailedMetrics(const NKikimrPQ::TPQTabletConfig::TConsumer& consumerConfig, ::NMonitoring::TDynamicCounterPtr& root) {
-    auto consumerGroup = root->GetSubgroup("consumer", consumerConfig.GetName());
+    auto consumerGroup = root->GetSubgroup(
+        "consumer",
+        MetricsConsumerName(consumerConfig));
 
     InflightCommittedCount = consumerGroup->GetExpiringNamedCounter("name", "topic.partition.inflight.committed_messages", false);
     InflightLockedCount = consumerGroup->GetExpiringNamedCounter("name", "topic.partition.inflight.locked_messages", false);
+    InflightMessageGroupCount = consumerGroup->GetExpiringNamedCounter("name", "topic.partition.inflight.message_groups", false);
     InflightDelayedCount = consumerGroup->GetExpiringNamedCounter("name", "topic.partition.inflight.delayed_messages", false);
     InflightUnlockedCount = consumerGroup->GetExpiringNamedCounter("name", "topic.partition.inflight.unlocked_messages", false);
     InflightScheduledToDLQCount = consumerGroup->GetExpiringNamedCounter("name", "topic.partition.inflight.scheduled_to_dlq_messages", false);
@@ -88,6 +94,7 @@ void SetCounters(NMonitoring::THistogramPtr& counter, const TTabletPercentileCou
 void TDetailedMetrics::UpdateMetrics(const TMetrics& metrics) {
     InflightCommittedCount->Set(metrics.CommittedMessageCount);
     InflightLockedCount->Set(metrics.LockedMessageCount);
+    InflightMessageGroupCount->Set(metrics.InflightMessageGroupCount);
     InflightDelayedCount->Set(metrics.DelayedMessageCount);
     InflightUnlockedCount->Set(metrics.UnprocessedMessageCount);
     InflightScheduledToDLQCount->Set(metrics.DLQMessageCount);

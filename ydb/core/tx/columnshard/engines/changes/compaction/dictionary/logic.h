@@ -13,13 +13,14 @@ class TIterator: public IColumnMerger::TBaseIterator<NArrow::NAccessor::TDiction
 private:
     using TBase = IColumnMerger::TBaseIterator<NArrow::NAccessor::TDictionaryArray>;
     std::optional<arrow::Type::type> CurrentRecordsType;
+
     virtual void OnInitArray(const std::shared_ptr<NArrow::NAccessor::TDictionaryArray>& arr) override {
         CurrentRecordsType = arr->GetPositions()->type()->id();
     }
 
 public:
     arrow::Type::type GetCurrentRecordsType() const {
-        AFL_VERIFY(!!CurrentRecordsType);
+        YDB_LOG_VERIFY(!!CurrentRecordsType);
         return *CurrentRecordsType;
     }
 
@@ -33,6 +34,7 @@ private:
     static inline auto Registrator = TFactory::TRegistrator<TMerger>(NArrow::NAccessor::TGlobalConst::DictionaryAccessorName);
     std::vector<TIterator> Iterators;
     std::vector<std::vector<ui32>> RemapIndexes;
+    std::vector<std::vector<ui32>> DictionaryOffsets;
     std::shared_ptr<arrow::Array> ArrayVariantsFull;
     std::optional<ui32> NullIndex;
 

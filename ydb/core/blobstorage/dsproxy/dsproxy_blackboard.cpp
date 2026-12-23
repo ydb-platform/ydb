@@ -238,7 +238,7 @@ bool TBlobState::HasWrittenQuorum(const TBlobStorageGroupInfo& info, const TBlob
             }
         }
     }
-    return info.GetQuorumChecker().GetBlobState(layout, {&info.GetTopology()}) == TBlobStorageGroupInfo::EBS_FULL;
+    return info.CheckQuorumForLayout(Id.Hash(), layout);
 }
 
 TString TBlobState::ToString() const {
@@ -674,6 +674,14 @@ void TBlackboard::MarkSlowDisks(TBlobState& state, bool isPut, const TAccelerati
             ui32 orderNumber = worstDisks[idx].DiskIdx;
             state.Disks[orderNumber].IsSlow = true;
         }
+    }
+}
+
+void TBlackboard::MoveBlobToDone(const TLogoBlobID& id) {
+    const TLogoBlobID fullId = id.FullID();
+    if (const auto it = BlobStates.find(fullId); it != BlobStates.end()) {
+        auto result = DoneBlobStates.insert(BlobStates.extract(it));
+        Y_DEBUG_ABORT_UNLESS(result.inserted);
     }
 }
 

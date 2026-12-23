@@ -2,17 +2,18 @@ from devtools.yamaker.modules import Linkable, Switch, py_srcs
 from devtools.yamaker.project import NixProject
 from devtools.yamaker import python
 
+PYTHON_VERSION = "313"
+
 
 def post_install(self):
     dist_files = python.extract_dist_info(self)
 
     with self.yamakes["."] as pillow:
-        # libxcd is not present in Arcadia and should be removed from build.
-        # I have failed to get a proper nix setup.
-        pillow.CFLAGS.remove("-DHAVE_XCB")
+        # Arcadia installs the FreeType headers directly under include.
+        pillow.ADDINCL.remove("contrib/libs/freetype/include/freetype2")
 
         pillow.to_py_library(
-            PEERDIR=["contrib/python/cffi", "contrib/python/olefile"],
+            PEERDIR=["contrib/python/olefile"],
             PY_SRCS=py_srcs(self.dstdir),
             RESOURCE_FILES=python.prepare_resource_files(self, *dist_files),
         )
@@ -58,9 +59,10 @@ def post_install(self):
 pillow = NixProject(
     owners=["g:python-contrib"],
     arcdir="contrib/python/Pillow/py3",
-    nixattr=python.make_nixattr("pillow"),
+    nixattr=python.make_nixattr("pillow", python_version=PYTHON_VERSION),
     install_subdir="src",
     build_install_subdir="build",
+    copy_top_sources=["CHANGES.rst", "LICENSE", "README.md", "RELEASING.md"],
     copy_sources=[
         "PIL/*.py",
         "libImaging/ImDib.h",
@@ -79,19 +81,22 @@ pillow = NixProject(
         "hb.h",
         "xcb/xcb.h",
     ],
+    # Skip wheel staging copies. The native compiler and linker produce the extension targets.
+    ignore_commands=["python3.13"],
     ignore_targets=[
-        f"_imagingtk.cpython-{python._VERSION_DOTLESS}-x86_64-linux-gnu",
+        f"_imagingtk.cpython-{PYTHON_VERSION}-x86_64-linux-gnu",
     ],
     put={
-        f"_imaging.cpython-{python._VERSION_DOTLESS}-x86_64-linux-gnu": ".",
+        f"_imaging.cpython-{PYTHON_VERSION}-x86_64-linux-gnu": ".",
     },
     put_with={
-        f"_imaging.cpython-{python._VERSION_DOTLESS}-x86_64-linux-gnu": [
-            f"_imagingcms.cpython-{python._VERSION_DOTLESS}-x86_64-linux-gnu",
-            f"_imagingft.cpython-{python._VERSION_DOTLESS}-x86_64-linux-gnu",
-            f"_imagingmath.cpython-{python._VERSION_DOTLESS}-x86_64-linux-gnu",
-            f"_imagingmorph.cpython-{python._VERSION_DOTLESS}-x86_64-linux-gnu",
-            f"_webp.cpython-{python._VERSION_DOTLESS}-x86_64-linux-gnu",
+        f"_imaging.cpython-{PYTHON_VERSION}-x86_64-linux-gnu": [
+            f"_imagingcms.cpython-{PYTHON_VERSION}-x86_64-linux-gnu",
+            f"_imagingft.cpython-{PYTHON_VERSION}-x86_64-linux-gnu",
+            f"_imagingmath.cpython-{PYTHON_VERSION}-x86_64-linux-gnu",
+            f"_imagingmorph.cpython-{PYTHON_VERSION}-x86_64-linux-gnu",
+            f"_webp.cpython-{PYTHON_VERSION}-x86_64-linux-gnu",
+            "pil_imaging_mode",
         ],
     },
     post_install=post_install,

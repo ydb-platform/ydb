@@ -1,120 +1,214 @@
-# Setting up the transaction execution mode
+# Setting the transaction execution mode
 
-To run your queries, first you need to specify the [transaction execution mode](../../concepts/transactions.md#modes) in the {{ ydb-short-name }} SDK.
+To execute queries in {{ ydb-short-name }} SDK you must specify the [transaction execution mode](../../concepts/transactions.md#modes).
 
-Below are code examples showing the {{ ydb-short-name }} SDK built-in tools to create an object for the *transaction execution mode*.
+Below are code examples that use the built‑in {{ ydb-short-name }} SDK facilities for creating a *transaction execution mode* object.
 
 ## ImplicitTx {#implicittx}
 
-[ImplicitTx](../../concepts/transactions#implicit) mode allows executing a single query without explicit transaction control. The query is executed in its own implicit transaction that automatically commits if successful.
+[ImplicitTx](../../concepts/transactions#implicit) mode allows executing a single query without explicit transaction management. The query runs in its own implicit transaction, which is automatically committed on success.
 
 {% list tabs group=lang %}
 
+- C++
+
+  {% list tabs %}
+
+  - Native SDK
+
+    ```cpp
+    #include <ydb-cpp-sdk/client/query/client.h>
+
+    void ImplicitTxExample(NYdb::NQuery::TSession session) {
+      auto result = session.ExecuteQuery(
+          "SELECT 1",
+          NYdb::NQuery::TTxControl::NoTx()
+      ).GetValueSync();
+
+      // ...
+    }
+    ```
+
+  - userver
+
+    {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
+
+  {% endlist %}
 - Go
 
-  {% cut "database/sql" %}
+  {% list tabs %}
 
-  ```go
-  package main
+  - Native SDK
 
-  import (
-    "context"
-    "database/sql"
-    "fmt"
-    "os"
+    ```go
+    package main
 
-    "github.com/ydb-platform/ydb-go-sdk/v3"
-  )
+    import (
+      "context"
+      "fmt"
+      "os"
 
-  func main() {
-    ctx, cancel := context.WithCancel(context.Background())
-    defer cancel()
-    nativeDriver, err := ydb.Open(ctx,
-      os.Getenv("YDB_CONNECTION_STRING"),
-      ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      "github.com/ydb-platform/ydb-go-sdk/v3"
+      "github.com/ydb-platform/ydb-go-sdk/v3/query"
     )
-    if err != nil {
-      panic(err)
+
+    func main() {
+      ctx, cancel := context.WithCancel(context.Background())
+      defer cancel()
+      db, err := ydb.Open(ctx,
+        os.Getenv("YDB_CONNECTION_STRING"),
+        ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      )
+      if err != nil {
+        panic(err)
+      }
+      defer db.Close(ctx)
+      row, err := db.Query().QueryRow(ctx, "SELECT 1",
+        query.WithTxControl(query.ImplicitTxControl()),
+      )
+      if err != nil {
+        fmt.Printf("unexpected error: %v", err)
+      }
+      // working with row
+      _ = row
     }
-    defer nativeDriver.Close(ctx)
+    ```
 
-    connector, err := ydb.Connector(nativeDriver)
-    if err != nil {
-      panic(err)
-    }
-    defer connector.Close()
+  - database/sql
 
-    db := sql.OpenDB(connector)
-    defer db.Close()
+    ```go
+    package main
 
-    // ImplicitTx - query without explicit transaction (auto-commit)
-    row := db.QueryRowContext(ctx, "SELECT 1")
-    var result int
-    if err := row.Scan(&result); err != nil {
-      fmt.Printf("unexpected error: %v", err)
-    }
-  }
-  ```
+    import (
+      "context"
+      "database/sql"
+      "fmt"
+      "os"
 
-  {% endcut %}
-
-  ```go
-  package main
-
-  import (
-    "context"
-    "fmt"
-    "os"
-
-    "github.com/ydb-platform/ydb-go-sdk/v3"
-    "github.com/ydb-platform/ydb-go-sdk/v3/query"
-  )
-
-  func main() {
-    ctx, cancel := context.WithCancel(context.Background())
-    defer cancel()
-    db, err := ydb.Open(ctx,
-      os.Getenv("YDB_CONNECTION_STRING"),
-      ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      "github.com/ydb-platform/ydb-go-sdk/v3"
     )
-    if err != nil {
-      panic(err)
-    }
-    defer db.Close(ctx)
-    row, err := db.Query().QueryRow(ctx, "SELECT 1",
-      query.WithTxControl(query.ImplicitTxControl()),
-    )
-    if err != nil {
-      fmt.Printf("unexpected error: %v", err)
-    }
-    // work with row
-    _ = row
-  }
-  ```
 
+    func main() {
+      ctx, cancel := context.WithCancel(context.Background())
+      defer cancel()
+      nativeDriver, err := ydb.Open(ctx,
+        os.Getenv("YDB_CONNECTION_STRING"),
+        ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      )
+      if err != nil {
+        panic(err)
+      }
+      defer nativeDriver.Close(ctx)
+
+      connector, err := ydb.Connector(nativeDriver)
+      if err != nil {
+        panic(err)
+      }
+      defer connector.Close()
+
+      db := sql.OpenDB(connector)
+      defer db.Close()
+
+      // ImplicitTx - query without an explicit transaction (auto-commit)
+      row := db.QueryRowContext(ctx, "SELECT 1")
+      var result int
+      if err := row.Scan(&result); err != nil {
+        fmt.Printf("unexpected error: %v", err)
+      }
+    }
+    ```
+
+  {% endlist %}
 - Java
 
-  {% cut "JDBC" %}
+  In the Java SDK, the transaction mode is set via `TxMode` when calling `QueryClient.createQuery`. In JDBC, it is set via `Connection.setAutoCommit`, `setReadOnly`, `setTransactionIsolation` and [driver properties](../../reference/languages-and-apis/jdbc-driver/properties.md). For more details about the modes, see the [transaction documentation](../../concepts/transactions.md#modes); client initialization is described in [Driver initialization](./init.md).
 
-  Functionality is under development.
+  {% list tabs %}
 
-  {% endcut %}
+  - Native SDK
 
-  ```java
-  import tech.ydb.query.QueryClient;
-  import tech.ydb.query.tools.QueryReader;
-  import tech.ydb.query.tools.SessionRetryContext;
+    ```java
+    import tech.ydb.common.transaction.TxMode;
+    import tech.ydb.core.grpc.GrpcTransport;
+    import tech.ydb.query.QueryClient;
+    import tech.ydb.query.result.ResultSetReader;
+    import tech.ydb.query.tools.QueryReader;
+    import tech.ydb.query.tools.SessionRetryContext;
+    import tech.ydb.table.query.Params;
 
-  // ...
-  try (QueryClient queryClient = QueryClient.newClient(transport).build()) {
-      SessionRetryContext retryCtx = SessionRetryContext.create(queryClient).build();
-      QueryReader reader = retryCtx.supplyResult(
-          session -> QueryReader.readFrom(session.createQuery("SELECT 1", TxMode.NONE))
-      );
-      // work with reader
-  }
-  ```
+    public class ImplicitTxExample {
 
+        public static void main(String[] args) {
+            String connectionString = System.getenv().getOrDefault(
+                    "YDB_CONNECTION_STRING", "grpc://localhost:2136/local");
+
+            try (GrpcTransport transport = GrpcTransport.forConnectionString(connectionString).build();
+                 QueryClient queryClient = QueryClient.newClient(transport).build()) {
+
+                SessionRetryContext retryCtx = SessionRetryContext.create(queryClient).build();
+
+                // ImplicitTx — a single query without an explicit BEGIN/COMMIT
+                QueryReader reader = retryCtx.supplyResult(session -> QueryReader.readFrom(
+                        session.createQuery("SELECT 1 AS value", TxMode.NONE, Params.empty())
+                )).join().getValue();
+
+                ResultSetReader rs = reader.getResultSet(0);
+                if (rs.next()) {
+                    System.out.println("ImplicitTx: SELECT 1 = " + rs.getColumn("value").getInt32());
+                }
+            }
+        }
+    }
+    ```
+
+  - JDBC
+
+    The JDBC driver does not allow you to explicitly specify the `ImplicitTx` mode for executing transactions. It automatically uses this mode for executing the queries that require it:
+
+    * DDL statements such as [CREATE TABLE](../../yql/reference/syntax/create_table/index.md), [DROP TABLE](../../yql/reference/syntax/drop_table.md), etc.
+    * Operations [BATCH UPDATE](../../yql/reference/syntax/batch-update.md) and [BATCH DELETE](../../yql/reference/syntax/batch-delete.md)
+
+    {% note info %}
+
+    Since these operations are non‑transactional and cannot be rolled back via `rollback()`, the driver does not allow them to be executed within an open transaction. They should be performed either in autocommit mode or before executing any other queries to the database.
+
+    {% endnote %}
+
+
+    ```java
+    import java.sql.Connection;
+    import java.sql.DriverManager;
+    import java.sql.ResultSet;
+    import java.sql.SQLException;
+    import java.sql.Statement;
+
+    public class JdbcImplicitTxExample {
+
+        public static void main(String[] args) {
+            String connectionUrl = System.getenv().getOrDefault(
+                    "YDB_JDBC_URL", "jdbc:ydb:grpc://localhost:2136/local");
+
+            try (Connection connection = DriverManager.getConnection(connectionUrl)) {
+                // autocommit=true by default — implicit transaction (ImplicitTx)
+                try (Statement statement = connection.createStatement();
+                     ResultSet rs = statement.executeQuery("SELECT 1 AS value")) {
+                    rs.next();
+                    System.out.println("ImplicitTx: SELECT 1 = " + rs.getInt("value"));
+                }
+
+                // DDL is also executed in ImplicitTx
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute(
+                            "CREATE TABLE IF NOT EXISTS tx_demo (id Int32, value Text, PRIMARY KEY (id))");
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException(e);
+            }
+        }
+    }
+    ```
+
+  {% endlist %}
 - Python
 
   {% list tabs %}
@@ -149,88 +243,72 @@ Below are code examples showing the {{ ydb-short-name }} SDK built-in tools to c
     ```
 
   {% endlist %}
+- C#
 
-- C++
+  {% list tabs %}
 
-  ```cpp
-  auto result = session.ExecuteQuery(
-      "SELECT 1",
-      NYdb::NQuery::TTxControl::NoTx()
-  ).GetValueSync();
-  ```
+  - ADO.NET
 
-- C# (.NET)
+    ```csharp
+    using Ydb.Sdk.Ado;
 
-  {% cut "ADO.NET" %}
+    await using var connection = await dataSource.OpenRetryableConnectionAsync();
+    // Execution without an explicit transaction (auto-commit)
+    await using var command = new YdbCommand(connection) { CommandText = "SELECT 1" };
+    await command.ExecuteNonQueryAsync();
+    ```
 
-  ```csharp
-  using Ydb.Sdk.Ado;
+  - Entity Framework
 
-  await using var connection = await dataSource.OpenRetryableConnectionAsync();
+    ```csharp
+    using Microsoft.EntityFrameworkCore;
 
-  // Execute without explicit transaction (auto-commit)
-  await using var command = new YdbCommand(connection) { CommandText = "SELECT 1" };
-  await command.ExecuteNonQueryAsync();
-  ```
+    await using var context = await dbContextFactory.CreateDbContextAsync();
+    // Entity Framework auto-commit mode (without an explicit transaction)
+    var result = await context.SomeEntities.FirstOrDefaultAsync();
+    ```
 
-  {% endcut %}
+  - linq2db
 
-  {% cut "Entity Framework" %}
+    ```csharp
+    using LinqToDB;
+    using LinqToDB.Data;
 
-  ```csharp
-  using Microsoft.EntityFrameworkCore;
+    using var db = new DataConnection(
+        new DataOptions().UseConnectionString(
+            "YDB",
+            "Host=localhost;Port=2136;Database=/local;UseTls=false"
+        )
+    );
+    // linq2db auto-commit mode (without an explicit transaction)
+    var result = db.GetTable<Employee>().FirstOrDefault(e => e.Id == 1);
+    ```
 
-  await using var context = await dbContextFactory.CreateDbContextAsync();
+  {% endlist %}
+- JavaScript
 
-  // Entity Framework auto-commit mode (no explicit transaction)
-  var result = await context.SomeEntities.FirstOrDefaultAsync();
-  ```
 
-  {% endcut %}
-
-  {% cut "linq2db" %}
-
-  ```csharp
-  using LinqToDB;
-  using LinqToDB.Data;
-
-  using var db = new DataConnection(
-      new DataOptions().UseConnectionString(
-          "YDB",
-          "Host=localhost;Port=2136;Database=/local;UseTls=false"
-      )
-  );
-
-  // linq2db auto-commit mode (no explicit transaction)
-  var result = db.GetTable<Employee>().FirstOrDefault(e => e.Id == 1);
-  ```
-
-  {% endcut %}
-
-  ```csharp
-  using Ydb.Sdk.Ado;
-  using Ydb.Sdk.Services.Query;
-
-  // ImplicitTx - single query without explicit transaction
-  var response = await queryClient.Exec("SELECT 1");
-  ```
-
-- Js/Ts
-
-  ```typescript
+  ```javascript
   import { sql } from '@ydbjs/query';
 
   // ...
 
-  // ImplicitTx - single query without explicit transaction
+  // ImplicitTx - a single query without an explicit transaction
   const result = await sql`SELECT 1`;
   ```
 
 - Rust
 
-  ImplicitTx mode is not supported.
+
+  ```rust
+  let mut qc = client.query_client();
+  // ImplicitTx — the default mode for helper methods of QueryClient that execute a single transactional SQL query:
+  // the server selects isolation based on the SQL type (SELECT → snapshot RO, DML → serializable RW).
+  let mut row = qc.query_row("SELECT 1 AS one").await?;
+  ```
 
 - PHP
+
 
   ```php
   <?php
@@ -251,125 +329,215 @@ Below are code examples showing the {{ ydb-short-name }} SDK built-in tools to c
 
 {% list tabs group=lang %}
 
+- C++
+
+  {% list tabs %}
+
+  - Native SDK
+
+    ```cpp
+    #include <ydb-cpp-sdk/client/query/client.h>
+
+    void SerializableExample(NYdb::NQuery::TSession session) {
+        auto settings = NYdb::NQuery::TTxSettings::SerializableRW();
+        auto result = session.ExecuteQuery(
+            "SELECT 1",
+            NYdb::NQuery::TTxControl::BeginTx(settings).CommitTx()
+        ).GetValueSync();
+
+        // ...
+    }
+    ```
+
+  - userver
+
+    ```cpp
+    #include <userver/ydb/table.hpp>
+
+    void SerializableExample(ydb::TableClient& client) {
+        auto result = client.ExecuteQuery(
+            ydb::OperationSettings{.tx_mode = ydb::TransactionMode::kSerializableRW},
+            ydb::Query{"SELECT 1;"}
+        );
+        // ...
+    }
+    ```
+
+  {% endlist %}
 - Go
 
-  {% cut "database/sql" %}
+  {% list tabs %}
 
-  ```go
-  package main
+  - Native SDK
 
-  import (
-    "context"
-    "database/sql"
-    "fmt"
-    "os"
+    ```go
+    package main
 
-    "github.com/ydb-platform/ydb-go-sdk/v3"
-    "github.com/ydb-platform/ydb-go-sdk/v3/retry"
-  )
+    import (
+      "context"
+      "fmt"
+      "os"
 
-  func main() {
-    ctx, cancel := context.WithCancel(context.Background())
-    defer cancel()
-    nativeDriver, err := ydb.Open(ctx,
-      os.Getenv("YDB_CONNECTION_STRING"),
-      ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      "github.com/ydb-platform/ydb-go-sdk/v3"
+      "github.com/ydb-platform/ydb-go-sdk/v3/query"
     )
-    if err != nil {
-      panic(err)
+
+    func main() {
+      ctx, cancel := context.WithCancel(context.Background())
+      defer cancel()
+      db, err := ydb.Open(ctx,
+        os.Getenv("YDB_CONNECTION_STRING"),
+        ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      )
+      if err != nil {
+        panic(err)
+      }
+      defer db.Close(ctx)
+      row, err := db.Query().QueryRow(ctx, "SELECT 1",
+        query.WithTxControl(query.SerializableReadWriteTxControl(query.CommitTx())),
+      )
+      if err != nil {
+        fmt.Printf("unexpected error: %v", err)
+      }
+      // working with row
+      _ = row
     }
-    defer nativeDriver.Close(ctx)
+    ```
 
-    connector, err := ydb.Connector(nativeDriver)
-    if err != nil {
-      panic(err)
-    }
-    defer connector.Close()
+  - database/sql
 
-    db := sql.OpenDB(connector)
-    defer db.Close()
+    ```go
+    package main
 
-    err = retry.DoTx(ctx, db,
-      func(ctx context.Context, tx *sql.Tx) error {
-        row := tx.QueryRowContext(ctx, "SELECT 1")
-        var result int
-        return row.Scan(&result)
-      },
-      retry.WithIdempotent(true),
-      // The Serializable Read-Write mode is used by default for transactions.
-      // Or it can be set explicitly as shown below
-      retry.WithTxOptions(&sql.TxOptions{
-        Isolation: sql.LevelSerializable,
-        ReadOnly:  false,
-      }),
+    import (
+      "context"
+      "database/sql"
+      "fmt"
+      "os"
+
+      "github.com/ydb-platform/ydb-go-sdk/v3"
+      "github.com/ydb-platform/ydb-go-sdk/v3/retry"
     )
-    if err != nil {
-      fmt.Printf("unexpected error: %v", err)
+
+    func main() {
+      ctx, cancel := context.WithCancel(context.Background())
+      defer cancel()
+      nativeDriver, err := ydb.Open(ctx,
+        os.Getenv("YDB_CONNECTION_STRING"),
+        ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      )
+      if err != nil {
+        panic(err)
+      }
+      defer nativeDriver.Close(ctx)
+
+      connector, err := ydb.Connector(nativeDriver)
+      if err != nil {
+        panic(err)
+      }
+      defer connector.Close()
+
+      db := sql.OpenDB(connector)
+      defer db.Close()
+
+      err = retry.DoTx(ctx, db,
+        func(ctx context.Context, tx *sql.Tx) error {
+          row := tx.QueryRowContext(ctx, "SELECT 1")
+          var result int
+          return row.Scan(&result)
+        },
+        retry.WithIdempotent(true),
+        // Serializable Read-Write mode is used by default for transactions
+        // Or it can be set explicitly as shown below
+        retry.WithTxOptions(&sql.TxOptions{
+          Isolation: sql.LevelSerializable,
+          ReadOnly:  false,
+        }),
+      )
+      if err != nil {
+        fmt.Printf("unexpected error: %v", err)
+      }
     }
-  }
-  ```
+    ```
 
-  {% endcut %}
-
-  ```go
-  package main
-
-  import (
-    "context"
-    "fmt"
-    "os"
-
-    "github.com/ydb-platform/ydb-go-sdk/v3"
-    "github.com/ydb-platform/ydb-go-sdk/v3/query"
-  )
-
-  func main() {
-    ctx, cancel := context.WithCancel(context.Background())
-    defer cancel()
-    db, err := ydb.Open(ctx,
-      os.Getenv("YDB_CONNECTION_STRING"),
-      ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
-    )
-    if err != nil {
-      panic(err)
-    }
-    defer db.Close(ctx)
-    row, err := db.Query().QueryRow(ctx, "SELECT 1",
-      /* without explicit tx control option used serializable read-write tx control by default */
-      query.WithTxControl(query.SerializableReadWriteTxControl(query.CommitTx())),
-    )
-    if err != nil {
-      fmt.Printf("unexpected error: %v", err)
-    }
-    // work with row
-    _ = row
-  }
-  ```
-
+  {% endlist %}
 - Java
 
-  {% cut "JDBC" %}
+  {% list tabs %}
 
-  Functionality is under development.
+  - Native SDK
 
-  {% endcut %}
+    ```java
+    import tech.ydb.common.transaction.TxMode;
+    import tech.ydb.core.grpc.GrpcTransport;
+    import tech.ydb.query.QueryClient;
+    import tech.ydb.query.result.ResultSetReader;
+    import tech.ydb.query.tools.QueryReader;
+    import tech.ydb.query.tools.SessionRetryContext;
+    import tech.ydb.table.query.Params;
 
-  ```java
-  import tech.ydb.query.QueryClient;
-  import tech.ydb.query.TxMode;
-  import tech.ydb.query.tools.QueryReader;
-  import tech.ydb.query.tools.SessionRetryContext;
+    public class SerializableTxExample {
 
-  // ...
-  try (QueryClient queryClient = QueryClient.newClient(transport).build()) {
-      SessionRetryContext retryCtx = SessionRetryContext.create(queryClient).build();
-      QueryReader reader = retryCtx.supplyResult(
-          session -> QueryReader.readFrom(session.createQuery("SELECT 1", TxMode.SERIALIZABLE_RW))
-      );
-      // work with reader
-  }
-  ```
+        public static void main(String[] args) {
+            String connectionString = System.getenv().getOrDefault(
+                    "YDB_CONNECTION_STRING", "grpc://localhost:2136/local");
 
+            try (GrpcTransport transport = GrpcTransport.forConnectionString(connectionString).build();
+                 QueryClient queryClient = QueryClient.newClient(transport).build()) {
+
+                SessionRetryContext retryCtx = SessionRetryContext.create(queryClient).build();
+
+                QueryReader reader = retryCtx.supplyResult(session -> QueryReader.readFrom(
+                        session.createQuery("SELECT 1 AS value", TxMode.SERIALIZABLE_RW, Params.empty())
+                )).join().getValue();
+
+                ResultSetReader rs = reader.getResultSet(0);
+                if (rs.next()) {
+                    System.out.println("Serializable RW: SELECT 1 = " + rs.getColumn("value").getInt32());
+                }
+            }
+        }
+    }
+    ```
+
+  - JDBC
+
+    The JDBC driver uses the `Serializable` mode by default for executing all non‑read‑only queries.
+
+
+    ```java
+    import java.sql.Connection;
+    import java.sql.DriverManager;
+    import java.sql.PreparedStatement;
+    import java.sql.ResultSet;
+    import java.sql.SQLException;
+
+    public class JdbcSerializableTxExample {
+
+        public static void main(String[] args) {
+            String connectionUrl = System.getenv().getOrDefault(
+                    "YDB_JDBC_URL", "jdbc:ydb:grpc://localhost:2136/local");
+
+            try (Connection connection = DriverManager.getConnection(connectionUrl)) {
+                connection.setAutoCommit(false);
+                connection.setReadOnly(false);
+                connection.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+
+                try (PreparedStatement ps = connection.prepareStatement("SELECT 1 AS value");
+                     ResultSet rs = ps.executeQuery()) {
+                    rs.next();
+                    System.out.println("Serializable RW: SELECT 1 = " + rs.getInt("value"));
+                }
+
+                connection.commit();
+            } catch (SQLException e) {
+                throw new RuntimeException(e);
+            }
+        }
+    }
+    ```
+
+  {% endlist %}
 - Python
 
   {% list tabs %}
@@ -416,114 +584,93 @@ Below are code examples showing the {{ ydb-short-name }} SDK built-in tools to c
     ```
 
   {% endlist %}
+- C#
 
-- C++
+  {% list tabs %}
 
-  ```cpp
-  auto settings = NYdb::NQuery::TTxSettings::SerializableRW();
-  auto result = session.ExecuteQuery(
-      "SELECT 1",
-      NYdb::NQuery::TTxControl::BeginTx(settings).CommitTx()
-  ).GetValueSync();
-  ```
+  - ADO.NET
 
-- C# (.NET)
+    ```csharp
+    using Ydb.Sdk.Ado;
 
-  {% cut "ADO.NET" %}
+    // Serializable mode is used by default
+    await _ydbDataSource.ExecuteInTransactionAsync(async ydbConnection =>
+        {
+            var ydbCommand = ydbConnection.CreateCommand();
+            ydbCommand.CommandText = """
+                                     UPSERT INTO episodes (series_id, season_id, episode_id, title, air_date)
+                                     VALUES (2, 5, 13, "Test Episode", Date("2018-08-27"))
+                                     """;
+            await ydbCommand.ExecuteNonQueryAsync();
+            ydbCommand.CommandText = """
+                                     INSERT INTO episodes(series_id, season_id, episode_id, title, air_date)
+                                     VALUES
+                                         (2, 5, 21, "Test 21", Date("2018-08-27")),
+                                         (2, 5, 22, "Test 22", Date("2018-08-27"))
+                                     """;
+            await ydbCommand.ExecuteNonQueryAsync();
+        }
+    );
+    ```
 
-  ```csharp
-  using Ydb.Sdk.Ado;
+  - Entity Framework
 
-  // Serializable Read-Write mode is used by default
-  await _ydbDataSource.ExecuteInTransactionAsync(async ydbConnection =>
-      {
-          var ydbCommand = ydbConnection.CreateCommand();
-          ydbCommand.CommandText = """
-                                   UPSERT INTO episodes (series_id, season_id, episode_id, title, air_date)
-                                   VALUES (2, 5, 13, "Test Episode", Date("2018-08-27"))
-                                   """;
-          await ydbCommand.ExecuteNonQueryAsync();
-          ydbCommand.CommandText = """
-                                   INSERT INTO episodes(series_id, season_id, episode_id, title, air_date)
-                                   VALUES
-                                       (2, 5, 21, "Test 21", Date("2018-08-27")),
-                                       (2, 5, 22, "Test 22", Date("2018-08-27"))
-                                   """;
-          await ydbCommand.ExecuteNonQueryAsync();
-      }
-  );
-  ```
+    ```csharp
+    var strategy = db.Database.CreateExecutionStrategy();
 
-  {% endcut %}
+    // Entity Framework uses the Serializable mode by default
+    strategy.ExecuteInTransaction(
+        db,
+        ctx =>
+        {
+            ctx.Users.AddRange(
+                new User { Name = "Alex", Email = "alex@example.com" },
+                new User { Name = "Kirill", Email = "kirill@example.com" }
+            );
 
-  {% cut "Entity Framework" %}
+            ctx.SaveChanges();
 
-  ```csharp
-  var strategy = db.Database.CreateExecutionStrategy();
+            var users = ctx.Users.OrderBy(u => u.Id).ToList();
+            Console.WriteLine("Users in database:");
+            foreach (var user in users)
+                Console.WriteLine($"- {user.Id}: {user.Name} ({user.Email})");
+        },
+        ctx => ctx.Users.Any(u => u.Email == "alex@example.com")
+            && ctx.Users.Any(u => u.Email == "kirill@example.com")
+      );
+    ```
 
-  // Serializable Read-Write mode is used by default
-  strategy.ExecuteInTransaction(
-      db,
-      ctx =>
-      {
-          ctx.Users.AddRange(
-              new User { Name = "Alex", Email = "alex@example.com" },
-              new User { Name = "Kirill", Email = "kirill@example.com" }
-          );
+  - linq2db
 
-          ctx.SaveChanges();
+    ```csharp
+    using LinqToDB;
+    using LinqToDB.Data;
 
-          var users = ctx.Users.OrderBy(u => u.Id).ToList();
-          Console.WriteLine("Users in database:");
-          foreach (var user in users)
-              Console.WriteLine($"- {user.Id}: {user.Name} ({user.Email})");
-      },
-      ctx => ctx.Users.Any(u => u.Email == "alex@example.com")
-          && ctx.Users.Any(u => u.Email == "kirill@example.com")
-  );
-  ```
+    // linq2db uses the Serializable mode by default
+    using var db = new DataConnection(
+        new DataOptions().UseConnectionString(
+            "YDB",
+            "Host=localhost;Port=2136;Database=/local;UseTls=false"
+        )
+    );
 
-  {% endcut %}
+    await using var tr = await db.BeginTransactionAsync();
 
-  {% cut "linq2db" %}
+    await db.InsertAsync(new Episode
+    {
+        SeriesId = 2, SeasonId = 5, EpisodeId = 13, Title = "Test Episode", AirDate = new DateTime(2018, 08, 27)
+    });
+    await db.InsertAsync(new Episode
+        { SeriesId = 2, SeasonId = 5, EpisodeId = 21, Title = "Test 21", AirDate = new DateTime(2018, 08, 27) });
+    await db.InsertAsync(new Episode
+        { SeriesId = 2, SeasonId = 5, EpisodeId = 22, Title = "Test 22", AirDate = new DateTime(2018, 08, 27) });
 
-  ```csharp
-  using LinqToDB;
-  using LinqToDB.Data;
+    await tr.CommitAsync();
+    ```
 
-  // linq2db uses Serializable isolation by default
-  using var db = new DataConnection(
-      new DataOptions().UseConnectionString(
-          "YDB",
-          "Host=localhost;Port=2136;Database=/local;UseTls=false"
-      )
-  );
+  {% endlist %}
+- JavaScript
 
-  // Serializable Read-Write mode is used by default
-  await using var tr = await db.BeginTransactionAsync();
-
-  await db.InsertAsync(new Episode
-  {
-      SeriesId = 2, SeasonId = 5, EpisodeId = 13, Title = "Test Episode", AirDate = new DateTime(2018, 08, 27)
-  });
-  await db.InsertAsync(new Episode
-      { SeriesId = 2, SeasonId = 5, EpisodeId = 21, Title = "Test 21", AirDate = new DateTime(2018, 08, 27) });
-  await db.InsertAsync(new Episode
-      { SeriesId = 2, SeasonId = 5, EpisodeId = 22, Title = "Test 22", AirDate = new DateTime(2018, 08, 27) });
-
-  await tr.CommitAsync();
-  ```
-
-  {% endcut %}
-
-  ```csharp
-  using Ydb.Sdk.Services.Query;
-
-  // Serializable Read-Write mode is used by default
-  var response = await queryClient.Exec("SELECT 1");
-  ```
-
-- Js/Ts
 
   ```typescript
   import { sql } from '@ydbjs/query';
@@ -535,7 +682,7 @@ Below are code examples showing the {{ ydb-short-name }} SDK built-in tools to c
       return await tx`SELECT 1`;
   });
 
-  // Or explicitly specify transaction mode
+  // Or specify the transaction mode explicitly
   await sql.begin({ isolation: 'serializableReadWrite', idempotent: true }, async (tx) => {
       return await tx`SELECT 1`;
   });
@@ -543,20 +690,23 @@ Below are code examples showing the {{ ydb-short-name }} SDK built-in tools to c
 
 - Rust
 
-  ```rust
-  use ydb::{TransactionOptions};
 
-  let tx_options = TransactionOptions::default().with_mode(
-    ydb::Mode::SerializableReadWrite
-  );
-  let table_client = db.table_client().clone_with_transaction_options(tx_options);
-  let result = table_client.retry_transaction(|mut tx| async move {
-    let res = tx.query("SELECT 1".into()).await?;
-    return Ok(res)
-  }).await?;
+  ```rust
+  use ydb::TxMode;
+
+  client
+      .query_client()
+      .retry_tx(async |tx| {
+          tx.query_row("SELECT 1 AS one").await?;
+          Ok(())
+      })
+      .isolation(TxMode::SerializableReadWrite)
+      .idempotent(true)
+      .await?;
   ```
 
 - PHP
+
 
   ```php
   <?php
@@ -584,123 +734,218 @@ Below are code examples showing the {{ ydb-short-name }} SDK built-in tools to c
 
 {% list tabs group=lang %}
 
+- C++
+
+  {% list tabs %}
+
+  - Native SDK
+
+    ```cpp
+    #include <ydb-cpp-sdk/client/query/client.h>
+
+    void OnlineReadOnlyExample(NYdb::NQuery::TSession session) {
+        auto settings = NYdb::NQuery::TTxSettings::OnlineRO();
+        auto result = session.ExecuteQuery(
+            "SELECT 1",
+            NYdb::NQuery::TTxControl::BeginTx(settings).CommitTx()
+        ).GetValueSync();
+
+        // ...
+    }
+    ```
+
+  - userver
+
+    ```cpp
+    #include <userver/ydb/table.hpp>
+
+    void OnlineReadOnlyExample(ydb::TableClient& client) {
+        auto result = client.ExecuteQuery(
+            ydb::OperationSettings{.tx_mode = ydb::TransactionMode::OnlineRO},
+            ydb::Query{"SELECT 1;"}
+        );
+        // ...
+    }
+    ```
+
+  {% endlist %}
 - Go
 
-  {% cut "database/sql" %}
+  {% list tabs %}
 
-  ```go
-  package main
+  - Native SDK
 
-  import (
-    "context"
-    "database/sql"
-    "fmt"
-    "os"
+    ```go
+    package main
 
-    "github.com/ydb-platform/ydb-go-sdk/v3"
-    "github.com/ydb-platform/ydb-go-sdk/v3/retry"
-    "github.com/ydb-platform/ydb-go-sdk/v3/table"
-  )
+    import (
+      "context"
+      "fmt"
+      "os"
 
-  func main() {
-    ctx, cancel := context.WithCancel(context.Background())
-    defer cancel()
-    nativeDriver, err := ydb.Open(ctx,
-      os.Getenv("YDB_CONNECTION_STRING"),
-      ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      "github.com/ydb-platform/ydb-go-sdk/v3"
+      "github.com/ydb-platform/ydb-go-sdk/v3/query"
     )
-    if err != nil {
-      panic(err)
+
+    func main() {
+      ctx, cancel := context.WithCancel(context.Background())
+      defer cancel()
+      db, err := ydb.Open(ctx,
+        os.Getenv("YDB_CONNECTION_STRING"),
+        ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      )
+      if err != nil {
+        panic(err)
+      }
+      defer db.Close(ctx)
+      row, err := db.Query().QueryRow(ctx, "SELECT 1",
+        query.WithTxControl(
+          query.OnlineReadOnlyTxControl(query.WithInconsistentReads()),
+        ),
+      )
+      if err != nil {
+        fmt.Printf("unexpected error: %v", err)
+      }
+      // working with row
+      _ = row
     }
-    defer nativeDriver.Close(ctx)
+    ```
 
-    connector, err := ydb.Connector(nativeDriver)
-    if err != nil {
-      panic(err)
-    }
-    defer connector.Close()
+  - database/sql
 
-    db := sql.OpenDB(connector)
-    defer db.Close()
+    ```go
+    package main
 
-    err = retry.Do(
-      ydb.WithTxControl(ctx, table.OnlineReadOnlyTxControl(table.WithInconsistentReads())),
-      db,
-      func(ctx context.Context, conn *sql.Conn) error {
-        row := conn.QueryRowContext(ctx, "SELECT 1")
-        var result int
-        return row.Scan(&result)
-      },
-      retry.WithIdempotent(true),
+    import (
+      "context"
+      "database/sql"
+      "fmt"
+      "os"
+
+      "github.com/ydb-platform/ydb-go-sdk/v3"
+      "github.com/ydb-platform/ydb-go-sdk/v3/retry"
+      "github.com/ydb-platform/ydb-go-sdk/v3/table"
     )
-    if err != nil {
-      fmt.Printf("unexpected error: %v", err)
+
+    func main() {
+      ctx, cancel := context.WithCancel(context.Background())
+      defer cancel()
+      nativeDriver, err := ydb.Open(ctx,
+        os.Getenv("YDB_CONNECTION_STRING"),
+        ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      )
+      if err != nil {
+        panic(err)
+      }
+      defer nativeDriver.Close(ctx)
+
+      connector, err := ydb.Connector(nativeDriver)
+      if err != nil {
+        panic(err)
+      }
+      defer connector.Close()
+
+      db := sql.OpenDB(connector)
+      defer db.Close()
+
+      err = retry.Do(
+        ydb.WithTxControl(ctx, table.OnlineReadOnlyTxControl(table.WithInconsistentReads())),
+        db,
+        func(ctx context.Context, conn *sql.Conn) error {
+          row := conn.QueryRowContext(ctx, "SELECT 1")
+          var result int
+          return row.Scan(&result)
+        },
+        retry.WithIdempotent(true),
+      )
+      if err != nil {
+        fmt.Printf("unexpected error: %v", err)
+      }
     }
-  }
-  ```
+    ```
 
-  {% endcut %}
-
-  ```go
-  package main
-
-  import (
-    "context"
-    "fmt"
-    "os"
-
-    "github.com/ydb-platform/ydb-go-sdk/v3"
-    "github.com/ydb-platform/ydb-go-sdk/v3/query"
-  )
-
-  func main() {
-    ctx, cancel := context.WithCancel(context.Background())
-    defer cancel()
-    db, err := ydb.Open(ctx,
-      os.Getenv("YDB_CONNECTION_STRING"),
-      ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
-    )
-    if err != nil {
-      panic(err)
-    }
-    defer db.Close(ctx)
-    row, err := db.Query().QueryRow(ctx, "SELECT 1",
-      query.WithTxControl(
-        query.OnlineReadOnlyTxControl(query.WithInconsistentReads()),
-      ),
-    )
-    if err != nil {
-      fmt.Printf("unexpected error: %v", err)
-    }
-    // work with row
-    _ = row
-  }
-  ```
-
+  {% endlist %}
 - Java
 
-  {% cut "JDBC" %}
+  {% list tabs %}
 
-  Functionality is under development.
+  - Native SDK
 
-  {% endcut %}
+    ```java
+    import tech.ydb.common.transaction.TxMode;
+    import tech.ydb.core.grpc.GrpcTransport;
+    import tech.ydb.query.QueryClient;
+    import tech.ydb.query.result.ResultSetReader;
+    import tech.ydb.query.tools.QueryReader;
+    import tech.ydb.query.tools.SessionRetryContext;
+    import tech.ydb.table.query.Params;
 
-  ```java
-  import tech.ydb.query.QueryClient;
-  import tech.ydb.query.TxMode;
-  import tech.ydb.query.tools.QueryReader;
-  import tech.ydb.query.tools.SessionRetryContext;
+    public class OnlineReadOnlyTxExample {
 
-  // ...
-  try (QueryClient queryClient = QueryClient.newClient(transport).build()) {
-      SessionRetryContext retryCtx = SessionRetryContext.create(queryClient).build();
-      QueryReader reader = retryCtx.supplyResult(
-          session -> QueryReader.readFrom(session.createQuery("SELECT 1", TxMode.ONLINE_RO))
-      );
-      // work with reader
-  }
-  ```
+        public static void main(String[] args) {
+            String connectionString = System.getenv().getOrDefault(
+                    "YDB_CONNECTION_STRING", "grpc://localhost:2136/local");
 
+            try (GrpcTransport transport = GrpcTransport.forConnectionString(connectionString).build();
+                 QueryClient queryClient = QueryClient.newClient(transport).build()) {
+
+                SessionRetryContext retryCtx = SessionRetryContext.create(queryClient).build();
+
+                QueryReader reader = retryCtx.supplyResult(session -> QueryReader.readFrom(
+                        session.createQuery("SELECT 1 AS value", TxMode.ONLINE_RO, Params.empty())
+                )).join().getValue();
+
+                ResultSetReader rs = reader.getResultSet(0);
+                if (rs.next()) {
+                    System.out.println("Online RO: SELECT 1 = " + rs.getColumn("value").getInt32());
+                }
+            }
+        }
+    }
+    ```
+
+  - JDBC
+
+    The JDBC standard does not support transaction levels other than the [standard ones](https://docs.oracle.com/javase/8/docs/api/constant-values.html#java.sql.Connection.TRANSACTION_NONE). However, the JDBC driver allows you to set this mode by specifying the [non‑standard constant 16](https://github.com/ydb-platform/ydb-jdbc-driver/blob/v2.3.25/jdbc/src/main/java/tech/ydb/jdbc/YdbConst.java#L130).
+
+    {% note warning %}
+
+    This mode does not support interactive transactions.
+
+    {% endnote %}
+
+
+    ```java
+    import java.sql.Connection;
+    import java.sql.DriverManager;
+    import java.sql.ResultSet;
+    import java.sql.SQLException;
+    import java.sql.Statement;
+
+    public class JdbcOnlineReadOnlyTxExample {
+
+        public static void main(String[] args) {
+            String connectionUrl = System.getenv().getOrDefault(
+                    "YDB_JDBC_URL", "jdbc:ydb:grpc://localhost:2136/local");
+
+            try (Connection connection = DriverManager.getConnection(connectionUrl)) {
+                connection.setAutoCommit(true); // the mode does not support interactive transactions
+                connection.setReadOnly(true);
+                connection.setTransactionIsolation(16); // ONLINE_RO in YDB JDBC
+
+                try (Statement statement = connection.createStatement();
+                     ResultSet rs = statement.executeQuery("SELECT 1 AS value")) {
+                    rs.next();
+                    System.out.println("Online RO: SELECT 1 = " + rs.getInt("value"));
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException(e);
+            }
+        }
+    }
+    ```
+
+  {% endlist %}
 - Python
 
   {% list tabs %}
@@ -747,55 +992,45 @@ Below are code examples showing the {{ ydb-short-name }} SDK built-in tools to c
     ```
 
   {% endlist %}
+- C#
 
-- C++
+  {% list tabs %}
 
-  ```cpp
-  auto settings = NYdb::NQuery::TTxSettings::OnlineRO();
-  auto result = session.ExecuteQuery(
-      "SELECT 1",
-      NYdb::NQuery::TTxControl::BeginTx(settings).CommitTx()
-  ).GetValueSync();
-  ```
+  - ADO.NET
 
-- C# (.NET)
+    ```csharp
+    using Ydb.Sdk.Ado;
 
-  {% cut "ADO.NET" %}
+    // OnlineRo — data is as up-to-date as possible at the moment of each read operation;
+    // data within a single transaction is consistent
+    await using var connection = await dataSource.OpenConnectionAsync();
+    await using var transaction = await connection.BeginTransactionAsync(TransactionMode.OnlineRo);
+    await using var command = new YdbCommand(connection) { CommandText = "SELECT 1" };
+    await using var reader = await command.ExecuteReaderAsync();
+    await transaction.CommitAsync();
 
-  ```csharp
-  using Ydb.Sdk.Ado;
+    // OnlineInconsistentRo — maximum performance, minimal consistency:
+    // data may be inconsistent even within a single read operation
+    await using var connection2 = await dataSource.OpenConnectionAsync();
+    await using var transaction2 = await connection2.BeginTransactionAsync(TransactionMode.OnlineInconsistentRo);
+    await using var command2 = new YdbCommand(connection2) { CommandText = "SELECT 1" };
+    await using var reader2 = await command2.ExecuteReaderAsync();
+    await transaction2.CommitAsync();
+    ```
 
-  await using var connection = await dataSource.OpenConnectionAsync();
-  await using var transaction = await connection.BeginTransactionAsync(TransactionMode.OnlineRo);
-  await using var command = new YdbCommand(connection) { CommandText = "SELECT 1" };
-  await using var reader = await command.ExecuteReaderAsync();
-  await transaction.CommitAsync();
-  ```
+  - Entity Framework
 
-  {% endcut %}
+    Entity Framework does not support the OnlineRo mode directly.
+    Use ydb-dotnet-sdk or ADO.NET for this isolation level.
 
-  {% cut "Entity Framework" %}
+  - linq2db
 
-  Entity Framework does not expose Snapshot Read-Only mode directly.
-  Use ydb-dotnet-sdk or ADO.NET for this isolation level.
+    linq2db does not support the OnlineRo mode directly.
+    Use ydb-dotnet-sdk or ADO.NET for this isolation level.
 
-  {% endcut %}
+  {% endlist %}
+- JavaScript
 
-  {% cut "linq2db" %}
-
-  linq2db does not expose Snapshot Read-Only mode directly.
-  Use ydb-dotnet-sdk or ADO.NET for this isolation level.
-
-  {% endcut %}
-
-  ```csharp
-  using Ydb.Sdk.Ado;
-  using Ydb.Sdk.Services.Query;
-
-  var response = await queryClient.ReadAllRows("SELECT 1", txMode: TransactionMode.OnlineRo);
-  ```
-
-- Js/Ts
 
   ```typescript
   import { sql } from '@ydbjs/query';
@@ -809,18 +1044,27 @@ Below are code examples showing the {{ ydb-short-name }} SDK built-in tools to c
 
 - Rust
 
+
   ```rust
-  let tx_options = TransactionOptions::default().with_mode(
-    ydb::Mode::OnlineReadonly,
-  ).with_autocommit(true);
-  let table_client = db.table_client().clone_with_transaction_options(tx_options);
-  let result = table_client.retry_transaction(|mut tx| async move {
-    let res = tx.query("SELECT 1".into()).await?;
-    return Ok(res)
-  }).await?;
+  use ydb::TxMode;
+
+  let mut qc = client.query_client();
+
+  // Online RO — consistent read (allow_inconsistent_reads = false)
+  let mut row = qc
+      .query_row("SELECT 1 AS one")
+      .with_tx_mode(TxMode::OnlineReadOnly)
+      .await?;
+
+  // Online inconsistent RO — maximum performance (allow_inconsistent_reads = true)
+  let mut row = qc
+      .query_row("SELECT 1 AS one")
+      .with_tx_mode(TxMode::OnlineReadOnlyInconsistent)
+      .await?;
   ```
 
 - PHP
+
 
   ```php
   <?php
@@ -845,121 +1089,216 @@ Below are code examples showing the {{ ydb-short-name }} SDK built-in tools to c
 
 {% list tabs group=lang %}
 
+- C++
+
+  {% list tabs %}
+
+  - Native SDK
+
+    ```cpp
+    #include <ydb-cpp-sdk/client/query/client.h>
+
+    void StaleReadOnlyExample(NYdb::NQuery::TSession session) {
+        auto settings = NYdb::NQuery::TTxSettings::StaleRO();
+        auto result = session.ExecuteQuery(
+            "SELECT 1",
+            NYdb::NQuery::TTxControl::BeginTx(settings).CommitTx()
+        ).GetValueSync();
+
+        // ...
+    }
+    ```
+
+  - userver
+
+    ```cpp
+    #include <userver/ydb/table.hpp>
+
+    void StaleReadOnlyExample(ydb::TableClient& client) {
+        auto result = client.ExecuteQuery(
+            ydb::OperationSettings{.tx_mode = ydb::TransactionMode::kStaleRO},
+            ydb::Query{"SELECT 1;"}
+        );
+        // ...
+    }
+    ```
+
+  {% endlist %}
 - Go
 
-  {% cut "database/sql" %}
+  {% list tabs %}
 
-  ```go
-  package main
+  - Native SDK
 
-  import (
-    "context"
-    "database/sql"
-    "fmt"
-    "os"
+    ```go
+    package main
 
-    "github.com/ydb-platform/ydb-go-sdk/v3"
-    "github.com/ydb-platform/ydb-go-sdk/v3/retry"
-    "github.com/ydb-platform/ydb-go-sdk/v3/table"
-  )
+    import (
+      "context"
+      "fmt"
+      "os"
 
-  func main() {
-    ctx, cancel := context.WithCancel(context.Background())
-    defer cancel()
-    nativeDriver, err := ydb.Open(ctx,
-      os.Getenv("YDB_CONNECTION_STRING"),
-      ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      "github.com/ydb-platform/ydb-go-sdk/v3"
+      "github.com/ydb-platform/ydb-go-sdk/v3/query"
     )
-    if err != nil {
-      panic(err)
+
+    func main() {
+      ctx, cancel := context.WithCancel(context.Background())
+      defer cancel()
+      db, err := ydb.Open(ctx,
+        os.Getenv("YDB_CONNECTION_STRING"),
+        ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      )
+      if err != nil {
+        panic(err)
+      }
+      defer db.Close(ctx)
+      row, err := db.Query().QueryRow(ctx, "SELECT 1",
+        query.WithTxControl(query.StaleReadOnlyTxControl()),
+      )
+      if err != nil {
+        fmt.Printf("unexpected error: %v", err)
+      }
+      // working with row
+      _ = row
     }
-    defer nativeDriver.Close(ctx)
+    ```
 
-    connector, err := ydb.Connector(nativeDriver)
-    if err != nil {
-      panic(err)
-    }
-    defer connector.Close()
+  - database/sql
 
-    db := sql.OpenDB(connector)
-    defer db.Close()
+    ```go
+    package main
 
-    err = retry.Do(
-      ydb.WithTxControl(ctx, table.StaleReadOnlyTxControl()),
-      db,
-      func(ctx context.Context, conn *sql.Conn) error {
-        row := conn.QueryRowContext(ctx, "SELECT 1")
-        var result int
-        return row.Scan(&result)
-      },
-      retry.WithIdempotent(true),
+    import (
+      "context"
+      "database/sql"
+      "fmt"
+      "os"
+
+      "github.com/ydb-platform/ydb-go-sdk/v3"
+      "github.com/ydb-platform/ydb-go-sdk/v3/retry"
+      "github.com/ydb-platform/ydb-go-sdk/v3/table"
     )
-    if err != nil {
-      fmt.Printf("unexpected error: %v", err)
+
+    func main() {
+      ctx, cancel := context.WithCancel(context.Background())
+      defer cancel()
+      nativeDriver, err := ydb.Open(ctx,
+        os.Getenv("YDB_CONNECTION_STRING"),
+        ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      )
+      if err != nil {
+        panic(err)
+      }
+      defer nativeDriver.Close(ctx)
+
+      connector, err := ydb.Connector(nativeDriver)
+      if err != nil {
+        panic(err)
+      }
+      defer connector.Close()
+
+      db := sql.OpenDB(connector)
+      defer db.Close()
+
+      err = retry.Do(
+        ydb.WithTxControl(ctx, table.StaleReadOnlyTxControl()),
+        db,
+        func(ctx context.Context, conn *sql.Conn) error {
+          row := conn.QueryRowContext(ctx, "SELECT 1")
+          var result int
+          return row.Scan(&result)
+        },
+        retry.WithIdempotent(true),
+      )
+      if err != nil {
+        fmt.Printf("unexpected error: %v", err)
+      }
     }
-  }
-  ```
+    ```
 
-  {% endcut %}
-
-  ```go
-  package main
-
-  import (
-    "context"
-    "fmt"
-    "os"
-
-    "github.com/ydb-platform/ydb-go-sdk/v3"
-    "github.com/ydb-platform/ydb-go-sdk/v3/query"
-  )
-
-  func main() {
-    ctx, cancel := context.WithCancel(context.Background())
-    defer cancel()
-    db, err := ydb.Open(ctx,
-      os.Getenv("YDB_CONNECTION_STRING"),
-      ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
-    )
-    if err != nil {
-      panic(err)
-    }
-    defer db.Close(ctx)
-    row, err := db.Query().QueryRow(ctx, "SELECT 1",
-      query.WithTxControl(query.StaleReadOnlyTxControl()),
-    )
-    if err != nil {
-      fmt.Printf("unexpected error: %v", err)
-    }
-    // work with row
-    _ = row
-  }
-  ```
-
+  {% endlist %}
 - Java
 
-  {% cut "JDBC" %}
+  {% list tabs %}
 
-  Functionality is under development.
+  - Native SDK
 
-  {% endcut %}
+    ```java
+    import tech.ydb.common.transaction.TxMode;
+    import tech.ydb.core.grpc.GrpcTransport;
+    import tech.ydb.query.QueryClient;
+    import tech.ydb.query.result.ResultSetReader;
+    import tech.ydb.query.tools.QueryReader;
+    import tech.ydb.query.tools.SessionRetryContext;
+    import tech.ydb.table.query.Params;
 
-  ```java
-  import tech.ydb.query.QueryClient;
-  import tech.ydb.query.TxMode;
-  import tech.ydb.query.tools.QueryReader;
-  import tech.ydb.query.tools.SessionRetryContext;
+    public class StaleReadOnlyTxExample {
 
-  // ...
-  try (QueryClient queryClient = QueryClient.newClient(transport).build()) {
-      SessionRetryContext retryCtx = SessionRetryContext.create(queryClient).build();
-      QueryReader reader = retryCtx.supplyResult(
-          session -> QueryReader.readFrom(session.createQuery("SELECT 1", TxMode.STALE_RO))
-      );
-      // work with reader
-  }
-  ```
+        public static void main(String[] args) {
+            String connectionString = System.getenv().getOrDefault(
+                    "YDB_CONNECTION_STRING", "grpc://localhost:2136/local");
 
+            try (GrpcTransport transport = GrpcTransport.forConnectionString(connectionString).build();
+                 QueryClient queryClient = QueryClient.newClient(transport).build()) {
+
+                SessionRetryContext retryCtx = SessionRetryContext.create(queryClient).build();
+
+                QueryReader reader = retryCtx.supplyResult(session -> QueryReader.readFrom(
+                        session.createQuery("SELECT 1 AS value", TxMode.STALE_RO, Params.empty())
+                )).join().getValue();
+
+                ResultSetReader rs = reader.getResultSet(0);
+                if (rs.next()) {
+                    System.out.println("Stale RO: SELECT 1 = " + rs.getColumn("value").getInt32());
+                }
+            }
+        }
+    }
+    ```
+
+  - JDBC
+
+    The JDBC standard does not support transaction levels other than the [standard ones](https://docs.oracle.com/javase/8/docs/api/constant-values.html#java.sql.Connection.TRANSACTION_NONE). However, the JDBC driver allows you to set this mode by specifying the [non‑standard constant 32](https://github.com/ydb-platform/ydb-jdbc-driver/blob/v2.3.25/jdbc/src/main/java/tech/ydb/jdbc/YdbConst.java#L142).
+
+    {% note warning %}
+
+    This mode does not support interactive transactions.
+
+    {% endnote %}
+
+
+    ```java
+    import java.sql.Connection;
+    import java.sql.DriverManager;
+    import java.sql.ResultSet;
+    import java.sql.SQLException;
+    import java.sql.Statement;
+
+    public class JdbcStaleReadOnlyTxExample {
+
+        public static void main(String[] args) {
+            String connectionUrl = System.getenv().getOrDefault(
+                    "YDB_JDBC_URL", "jdbc:ydb:grpc://localhost:2136/local");
+
+            try (Connection connection = DriverManager.getConnection(connectionUrl)) {
+                connection.setAutoCommit(true); // the mode does not support interactive transactions
+                connection.setReadOnly(true);
+                connection.setTransactionIsolation(32); // STALE_RO in YDB JDBC
+
+                try (Statement statement = connection.createStatement();
+                     ResultSet rs = statement.executeQuery("SELECT 1 AS value")) {
+                    rs.next();
+                    System.out.println("Stale RO: SELECT 1 = " + rs.getInt("value"));
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException(e);
+            }
+        }
+    }
+    ```
+
+  {% endlist %}
 - Python
 
   {% list tabs %}
@@ -1006,55 +1345,37 @@ Below are code examples showing the {{ ydb-short-name }} SDK built-in tools to c
     ```
 
   {% endlist %}
+- C#
 
-- C++
+  {% list tabs %}
 
-  ```cpp
-  auto settings = NYdb::NQuery::TTxSettings::StaleRO();
-  auto result = session.ExecuteQuery(
-      "SELECT 1",
-      NYdb::NQuery::TTxControl::BeginTx(settings).CommitTx()
-  ).GetValueSync();
-  ```
+  - ADO.NET
 
-- C# (.NET)
+    ```csharp
+    using Ydb.Sdk.Ado;
 
-  {% cut "ADO.NET" %}
+    // StaleRo — data may be slightly stale relative to the current state;
+    // provides maximum read speed at the expense of relaxed consistency
+    await using var connection = await dataSource.OpenConnectionAsync();
+    await using var transaction = await connection.BeginTransactionAsync(TransactionMode.StaleRo);
+    await using var command = new YdbCommand(connection) { CommandText = "SELECT 1", Transaction = transaction };
+    await using var reader = await command.ExecuteReaderAsync();
+    await transaction.CommitAsync();
+    ```
 
-  ```csharp
-  using Ydb.Sdk.Ado;
+  - Entity Framework
 
-  await using var connection = await dataSource.OpenConnectionAsync();
-  await using var transaction = await connection.BeginTransactionAsync(TransactionMode.StaleRo);
-  await using var command = new YdbCommand(connection) { CommandText = "SELECT 1", Transaction = transaction };
-  await using var reader = await command.ExecuteReaderAsync();
-  await transaction.CommitAsync();
-  ```
+    Entity Framework does not support the StaleRo mode directly.
+    Use ydb-dotnet-sdk or ADO.NET for this isolation level.
 
-  {% endcut %}
+  - linq2db
 
-  {% cut "Entity Framework" %}
+    linq2db does not support the StaleRo mode directly.
+    Use ydb-dotnet-sdk or ADO.NET for this isolation level.
 
-  Entity Framework does not expose StaleRo mode directly.
-  Use ydb-dotnet-sdk or ADO.NET for this isolation level.
+  {% endlist %}
+- JavaScript
 
-  {% endcut %}
-
-  {% cut "linq2db" %}
-
-  linq2db does not expose StaleRo mode directly.
-  Use ydb-dotnet-sdk or ADO.NET for this isolation level.
-
-  {% endcut %}
-
-  ```csharp
-  using Ydb.Sdk.Ado;
-  using Ydb.Sdk.Services.Query;
-
-  var response = await queryClient.ReadAllRows("SELECT 1", txMode: TransactionMode.StaleRo);
-  ```
-
-- Js/Ts
 
   ```typescript
   import { sql } from '@ydbjs/query';
@@ -1068,9 +1389,20 @@ Below are code examples showing the {{ ydb-short-name }} SDK built-in tools to c
 
 - Rust
 
-  Stale Read-Only mode is not supported.
+
+  ```rust
+  use ydb::TxMode;
+
+  let mut qc = client.query_client();
+  // The Stale Read-Only mode is supported only for one-shot calls on the query client (not for retry_tx).
+  let mut row = qc
+      .query_row("SELECT 1 AS one")
+      .with_tx_mode(TxMode::StaleReadOnly)
+      .await?;
+  ```
 
 - PHP
+
 
   ```php
   <?php
@@ -1095,145 +1427,210 @@ Below are code examples showing the {{ ydb-short-name }} SDK built-in tools to c
 
 {% list tabs group=lang %}
 
+- C++
+
+  {% list tabs %}
+
+  - Native SDK
+
+    ```cpp
+    #include <ydb-cpp-sdk/client/query/client.h>
+
+    void SnapshotReadOnlyExample(NYdb::NQuery::TSession session) {
+        auto settings = NYdb::NQuery::TTxSettings::SnapshotRO();
+        auto result = session.ExecuteQuery(
+            "SELECT 1",
+            NYdb::NQuery::TTxControl::BeginTx(settings).CommitTx()
+        ).GetValueSync();
+
+        // ...
+    }
+    ```
+
+  - userver
+
+    ```cpp
+    #include <userver/ydb/table.hpp>
+
+    void SnapshotReadOnlyExample(ydb::TableClient& client) {
+        auto result = client.ExecuteQuery(
+            ydb::OperationSettings{.tx_mode = ydb::TransactionMode::kSnapshotRO},
+            ydb::Query{"SELECT 1;"}
+        );
+        // ...
+    }
+    ```
+
+  {% endlist %}
 - Go
 
-  {% cut "database/sql" %}
+  {% list tabs %}
 
-  ```go
-  package main
+  - Native SDK
 
-  import (
-    "context"
-    "database/sql"
-    "fmt"
-    "os"
+    ```go
+    package main
 
-    "github.com/ydb-platform/ydb-go-sdk/v3"
-    "github.com/ydb-platform/ydb-go-sdk/v3/retry"
-  )
+    import (
+      "context"
+      "fmt"
+      "os"
 
-  func main() {
-    ctx, cancel := context.WithCancel(context.Background())
-    defer cancel()
-    nativeDriver, err := ydb.Open(ctx,
-      os.Getenv("YDB_CONNECTION_STRING"),
-      ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      "github.com/ydb-platform/ydb-go-sdk/v3"
+      "github.com/ydb-platform/ydb-go-sdk/v3/query"
     )
-    if err != nil {
-      panic(err)
+
+    func main() {
+      ctx, cancel := context.WithCancel(context.Background())
+      defer cancel()
+      db, err := ydb.Open(ctx,
+        os.Getenv("YDB_CONNECTION_STRING"),
+        ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      )
+      if err != nil {
+        panic(err)
+      }
+      defer db.Close(ctx)
+      row, err := db.Query().QueryRow(ctx, "SELECT 1",
+        query.WithTxControl(query.SnapshotReadOnlyTxControl()),
+      )
+      if err != nil {
+        fmt.Printf("unexpected error: %v", err)
+      }
+      // working with row
+      _ = row
     }
-    defer nativeDriver.Close(ctx)
+    ```
 
-    connector, err := ydb.Connector(nativeDriver)
-    if err != nil {
-      panic(err)
-    }
-    defer connector.Close()
+  - database/sql
 
-    db := sql.OpenDB(connector)
-    defer db.Close()
+    ```go
+    package main
 
-    // Snapshot Read-Only - provides consistent reading of data at a specific point in time
-    err = retry.DoTx(ctx, db, func(ctx context.Context, tx *sql.Tx) error {
-      row := tx.QueryRowContext(ctx, "SELECT 1")
-      var result int
-      return row.Scan(&result)
-    }, retry.WithIdempotent(true), retry.WithTxOptions(&sql.TxOptions{
-      Isolation: sql.LevelSnapshot,
-      ReadOnly:  true,
-    }))
-    if err != nil {
-      fmt.Printf("unexpected error: %v", err)
-    }
-  }
-  ```
+    import (
+      "context"
+      "database/sql"
+      "fmt"
+      "os"
 
-  {% endcut %}
-
-  ```go
-  package main
-
-  import (
-    "context"
-    "fmt"
-    "os"
-
-    "github.com/ydb-platform/ydb-go-sdk/v3"
-    "github.com/ydb-platform/ydb-go-sdk/v3/query"
-  )
-
-  func main() {
-    ctx, cancel := context.WithCancel(context.Background())
-    defer cancel()
-    db, err := ydb.Open(ctx,
-      os.Getenv("YDB_CONNECTION_STRING"),
-      ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      "github.com/ydb-platform/ydb-go-sdk/v3"
+      "github.com/ydb-platform/ydb-go-sdk/v3/retry"
     )
-    if err != nil {
-      panic(err)
-    }
-    defer db.Close(ctx)
-    row, err := db.Query().QueryRow(ctx, "SELECT 1",
-      query.WithTxControl(query.SnapshotReadOnlyTxControl()),
-    )
-    if err != nil {
-      fmt.Printf("unexpected error: %v", err)
-    }
-    // work with row
-    _ = row
-  }
-  ```
 
+    func main() {
+      ctx, cancel := context.WithCancel(context.Background())
+      defer cancel()
+      nativeDriver, err := ydb.Open(ctx,
+        os.Getenv("YDB_CONNECTION_STRING"),
+        ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      )
+      if err != nil {
+        panic(err)
+      }
+      defer nativeDriver.Close(ctx)
+
+      connector, err := ydb.Connector(nativeDriver)
+      if err != nil {
+        panic(err)
+      }
+      defer connector.Close()
+
+      db := sql.OpenDB(connector)
+      defer db.Close()
+
+      // Snapshot Read-Only — provides consistent data reading at a specific point in time
+      err = retry.DoTx(ctx, db, func(ctx context.Context, tx *sql.Tx) error {
+        row := tx.QueryRowContext(ctx, "SELECT 1")
+        var result int
+        return row.Scan(&result)
+      }, retry.WithIdempotent(true), retry.WithTxOptions(&sql.TxOptions{
+        Isolation: sql.LevelSnapshot,
+        ReadOnly:  true,
+      }))
+      if err != nil {
+        fmt.Printf("unexpected error: %v", err)
+      }
+    }
+    ```
+
+  {% endlist %}
 - Java
 
-  {% cut "JDBC" %}
+  {% list tabs %}
 
-  ```java
-  import java.sql.Connection;
-  import java.sql.DriverManager;
-  import java.sql.ResultSet;
-  import java.sql.Statement;
+  - Native SDK
 
-  // ...
+    ```java
+    import tech.ydb.common.transaction.TxMode;
+    import tech.ydb.core.grpc.GrpcTransport;
+    import tech.ydb.query.QueryClient;
+    import tech.ydb.query.result.ResultSetReader;
+    import tech.ydb.query.tools.QueryReader;
+    import tech.ydb.query.tools.SessionRetryContext;
+    import tech.ydb.table.query.Params;
 
-  try (Connection connection = DriverManager.getConnection("jdbc:ydb:grpc://localhost:2136/local")) {
-      connection.setAutoCommit(false);
-      // SNAPSHOT_RO is used by default for read-only connections
-      connection.setReadOnly(true);
+    public class SnapshotReadOnlyTxExample {
 
-      try (Statement statement = connection.createStatement()) {
-          ResultSet rs = statement.executeQuery("SELECT 1");
-          // work with rs
-      }
+        public static void main(String[] args) {
+            String connectionString = System.getenv().getOrDefault(
+                    "YDB_CONNECTION_STRING", "grpc://localhost:2136/local");
 
-      connection.commit();
-  }
-  ```
+            try (GrpcTransport transport = GrpcTransport.forConnectionString(connectionString).build();
+                 QueryClient queryClient = QueryClient.newClient(transport).build()) {
 
-  {% endcut %}
+                SessionRetryContext retryCtx = SessionRetryContext.create(queryClient).build();
 
-  {% cut "JDBC" %}
+                QueryReader reader = retryCtx.supplyResult(session -> QueryReader.readFrom(
+                        session.createQuery("SELECT 1 AS value", TxMode.SNAPSHOT_RO, Params.empty())
+                )).join().getValue();
 
-  Functionality is under development.
+                ResultSetReader rs = reader.getResultSet(0);
+                if (rs.next()) {
+                    System.out.println("Snapshot RO: SELECT 1 = " + rs.getColumn("value").getInt32());
+                }
+            }
+        }
+    }
+    ```
 
-  {% endcut %}
+  - JDBC
 
-  ```java
-  import tech.ydb.query.QueryClient;
-  import tech.ydb.query.TxMode;
-  import tech.ydb.query.tools.QueryReader;
-  import tech.ydb.query.tools.SessionRetryContext;
+    The JDBC driver uses the `Snapshot Read-Only` mode for executing all read‑only queries, provided that standard transaction modes (TRANSACTION_SERIALIZABLE or REPEATABLE_READ) are used.
 
-  // ...
-  try (QueryClient queryClient = QueryClient.newClient(transport).build()) {
-      SessionRetryContext retryCtx = SessionRetryContext.create(queryClient).build();
-      QueryReader reader = retryCtx.supplyResult(
-          session -> QueryReader.readFrom(session.createQuery("SELECT 1", TxMode.SNAPSHOT_RO))
-      );
-      // work with reader
-  }
-  ```
 
+    ```java
+    import java.sql.Connection;
+    import java.sql.DriverManager;
+    import java.sql.PreparedStatement;
+    import java.sql.ResultSet;
+    import java.sql.SQLException;
+
+    public class JdbcSnapshotReadOnlyTxExample {
+
+        public static void main(String[] args) {
+            String connectionUrl = System.getenv().getOrDefault(
+                    "YDB_JDBC_URL", "jdbc:ydb:grpc://localhost:2136/local");
+
+            try (Connection connection = DriverManager.getConnection(connectionUrl)) {
+                connection.setAutoCommit(false);
+                connection.setReadOnly(true); // Snapshot Read-Only
+                connection.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+
+                try (PreparedStatement ps = connection.prepareStatement("SELECT 1 AS value");
+                     ResultSet rs = ps.executeQuery()) {
+                    rs.next();
+                    System.out.println("Snapshot RO: SELECT 1 = " + rs.getInt("value"));
+                }
+
+                connection.commit();
+            } catch (SQLException e) {
+                throw new RuntimeException(e);
+            }
+        }
+    }
+    ```
+
+  {% endlist %}
 - Python
 
   {% list tabs %}
@@ -1280,55 +1677,35 @@ Below are code examples showing the {{ ydb-short-name }} SDK built-in tools to c
     ```
 
   {% endlist %}
+- C#
 
-- C++
+  {% list tabs %}
 
-  ```cpp
-  auto settings = NYdb::NQuery::TTxSettings::SnapshotRO();
-  auto result = session.ExecuteQuery(
-      "SELECT 1",
-      NYdb::NQuery::TTxControl::BeginTx(settings).CommitTx()
-  ).GetValueSync();
-  ```
+  - ADO.NET
 
-- C# (.NET)
+    ```csharp
+    using Ydb.Sdk.Ado;
 
-  {% cut "ADO.NET" %}
+    await using var connection = await dataSource.OpenConnectionAsync();
+    await using var transaction = await connection.BeginTransactionAsync(TransactionMode.SnapshotRo);
+    await using var command = new YdbCommand(connection) { CommandText = "SELECT 1" };
+    await using var reader = await command.ExecuteReaderAsync();
+    await transaction.CommitAsync();
+    ```
 
-  ```csharp
-  using Ydb.Sdk.Ado;
+  - Entity Framework
 
-  await using var connection = await dataSource.OpenConnectionAsync();
-  await using var transaction = await connection.BeginTransactionAsync(TransactionMode.SnapshotRo);
-  await using var command = new YdbCommand(connection) { CommandText = "SELECT 1" };
-  await using var reader = await command.ExecuteReaderAsync();
-  await transaction.CommitAsync();
-  ```
+    Entity Framework does not support the Snapshot Read‑Only mode directly.
+    Use ydb-dotnet-sdk or ADO.NET for this isolation level.
 
-  {% endcut %}
+  - linq2db
 
-  {% cut "Entity Framework" %}
+    linq2db does not support the Snapshot Read‑Only mode directly.
+    Use ydb-dotnet-sdk or ADO.NET for this isolation level.
 
-  Entity Framework does not expose SnapshotRo mode directly.
-  Use ydb-dotnet-sdk or ADO.NET for this isolation level.
+  {% endlist %}
+- JavaScript
 
-  {% endcut %}
-
-  {% cut "linq2db" %}
-
-  linq2db does not expose SnapshotRo mode directly.
-  Use ydb-dotnet-sdk or ADO.NET for this isolation level.
-
-  {% endcut %}
-
-  ```csharp
-  using Ydb.Sdk.Ado;
-  using Ydb.Sdk.Services.Query;
-
-  var response = await queryClient.ReadAllRows("SELECT 1", TransactionMode.SnapshotRo);
-  ```
-
-- Js/Ts
 
   ```typescript
   import { sql } from '@ydbjs/query';
@@ -1342,9 +1719,26 @@ Below are code examples showing the {{ ydb-short-name }} SDK built-in tools to c
 
 - Rust
 
-  Snapshot Read-Only mode is not supported.
+
+  ```rust
+  use ydb::TxMode;
+
+  let mut qc = client.query_client();
+  qc.query_row("SELECT 1 AS one")
+      .with_tx_mode(TxMode::SnapshotReadOnly)
+      .await?;
+
+  qc.retry_tx(async |tx| {
+      tx.query_row("SELECT 1 AS one").await?;
+      Ok(())
+  })
+  .isolation(TxMode::SnapshotReadOnly)
+  .idempotent(true)
+  .await?;
+  ```
 
 - PHP
+
 
   ```php
   <?php
@@ -1372,120 +1766,221 @@ Below are code examples showing the {{ ydb-short-name }} SDK built-in tools to c
 
 {% list tabs group=lang %}
 
+- C++
+
+  {% list tabs %}
+
+  - Native SDK
+
+    ```cpp
+    #include <ydb-cpp-sdk/client/query/client.h>
+
+    void SnapshotReadWriteExample(NYdb::NQuery::TSession session) {
+        auto settings = NYdb::NQuery::TTxSettings::SnapshotRW();
+        auto result = session.ExecuteQuery(
+            "SELECT 1",
+            NYdb::NQuery::TTxControl::BeginTx(settings).CommitTx()
+        ).GetValueSync();
+
+        // ...
+    }
+    ```
+
+  - userver
+
+    ```cpp
+    #include <userver/ydb/table.hpp>
+
+    void SnapshotReadWriteExample(ydb::TableClient& client) {
+        auto result = client.ExecuteQuery(
+            ydb::OperationSettings{.tx_mode = ydb::TransactionMode::kSnapshotRW},
+            ydb::Query{"SELECT 1;"}
+        );
+        // ...
+    }
+    ```
+
+  {% endlist %}
 - Go
 
-  {% cut "database/sql" %}
+  {% list tabs %}
 
-  ```go
-  package main
+  - Native SDK
 
-  import (
-    "context"
-    "database/sql"
-    "fmt"
-    "os"
+    ```go
+    package main
 
-    "github.com/ydb-platform/ydb-go-sdk/v3"
-    "github.com/ydb-platform/ydb-go-sdk/v3/retry"
-  )
+    import (
+      "context"
+      "fmt"
+      "os"
 
-  func main() {
-    ctx, cancel := context.WithCancel(context.Background())
-    defer cancel()
-    nativeDriver, err := ydb.Open(ctx,
-      os.Getenv("YDB_CONNECTION_STRING"),
-      ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      "github.com/ydb-platform/ydb-go-sdk/v3"
+      "github.com/ydb-platform/ydb-go-sdk/v3/query"
     )
-    if err != nil {
-      panic(err)
+
+    func main() {
+      ctx, cancel := context.WithCancel(context.Background())
+      defer cancel()
+      db, err := ydb.Open(ctx,
+        os.Getenv("YDB_CONNECTION_STRING"),
+        ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      )
+      if err != nil {
+        panic(err)
+      }
+      defer db.Close(ctx)
+      row, err := db.Query().QueryRow(ctx, "SELECT 1",
+        query.WithTxControl(query.SnapshotReadWriteTxControl(query.CommitTx())),
+      )
+      if err != nil {
+        fmt.Printf("unexpected error: %v", err)
+      }
+      // working with row
+      _ = row
     }
-    defer nativeDriver.Close(ctx)
+    ```
 
-    connector, err := ydb.Connector(nativeDriver)
-    if err != nil {
-      panic(err)
-    }
-    defer connector.Close()
+  - database/sql
 
-    db := sql.OpenDB(connector)
-    defer db.Close()
+    ```go
+    package main
 
-    // Snapshot Read-Write - provides consistent reading of data at a specific point in time
-    // with write capability
-    err = retry.DoTx(ctx, db, func(ctx context.Context, tx *sql.Tx) error {
-      row := tx.QueryRowContext(ctx, "SELECT 1")
-      var result int
-      return row.Scan(&result)
-    }, retry.WithIdempotent(true), retry.WithTxOptions(&sql.TxOptions{
-      Isolation: sql.LevelSnapshot,
-      ReadOnly:  false,
-    }))
-    if err != nil {
-      fmt.Printf("unexpected error: %v", err)
-    }
-  }
-  ```
+    import (
+      "context"
+      "database/sql"
+      "fmt"
+      "os"
 
-  {% endcut %}
-
-  ```go
-  package main
-
-  import (
-    "context"
-    "fmt"
-    "os"
-
-    "github.com/ydb-platform/ydb-go-sdk/v3"
-    "github.com/ydb-platform/ydb-go-sdk/v3/query"
-  )
-
-  func main() {
-    ctx, cancel := context.WithCancel(context.Background())
-    defer cancel()
-    db, err := ydb.Open(ctx,
-      os.Getenv("YDB_CONNECTION_STRING"),
-      ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      "github.com/ydb-platform/ydb-go-sdk/v3"
+      "github.com/ydb-platform/ydb-go-sdk/v3/retry"
     )
-    if err != nil {
-      panic(err)
-    }
-    defer db.Close(ctx)
-    row, err := db.Query().QueryRow(ctx, "SELECT 1",
-      query.WithTxControl(query.SnapshotReadWriteTxControl(query.CommitTx())),
-    )
-    if err != nil {
-      fmt.Printf("unexpected error: %v", err)
-    }
-    // work with row
-    _ = row
-  }
-  ```
 
+    func main() {
+      ctx, cancel := context.WithCancel(context.Background())
+      defer cancel()
+      nativeDriver, err := ydb.Open(ctx,
+        os.Getenv("YDB_CONNECTION_STRING"),
+        ydb.WithAccessTokenCredentials(os.Getenv("YDB_TOKEN")),
+      )
+      if err != nil {
+        panic(err)
+      }
+      defer nativeDriver.Close(ctx)
+
+      connector, err := ydb.Connector(nativeDriver)
+      if err != nil {
+        panic(err)
+      }
+      defer connector.Close()
+
+      db := sql.OpenDB(connector)
+      defer db.Close()
+
+      // Snapshot Read-Write — provides consistent data reading at a specific point in time
+      // with write capability
+      err = retry.DoTx(ctx, db, func(ctx context.Context, tx *sql.Tx) error {
+        row := tx.QueryRowContext(ctx, "SELECT 1")
+        var result int
+        return row.Scan(&result)
+      }, retry.WithIdempotent(true), retry.WithTxOptions(&sql.TxOptions{
+        Isolation: sql.LevelSnapshot,
+        ReadOnly:  false,
+      }))
+      if err != nil {
+        fmt.Printf("unexpected error: %v", err)
+      }
+    }
+    ```
+
+  {% endlist %}
 - Java
 
-  {% cut "JDBC" %}
+  {% list tabs %}
 
-  Functionality is under development.
+  - Native SDK
 
-  {% endcut %}
+    ```java
+    import tech.ydb.common.transaction.TxMode;
+    import tech.ydb.core.grpc.GrpcTransport;
+    import tech.ydb.query.QueryClient;
+    import tech.ydb.query.result.ResultSetReader;
+    import tech.ydb.query.tools.QueryReader;
+    import tech.ydb.query.tools.SessionRetryContext;
+    import tech.ydb.table.query.Params;
 
-  ```java
-  import tech.ydb.query.QueryClient;
-  import tech.ydb.query.TxMode;
-  import tech.ydb.query.tools.QueryReader;
-  import tech.ydb.query.tools.SessionRetryContext;
+    public class SnapshotReadWriteTxExample {
 
-  // ...
-  try (QueryClient queryClient = QueryClient.newClient(transport).build()) {
-      SessionRetryContext retryCtx = SessionRetryContext.create(queryClient).build();
-      QueryReader reader = retryCtx.supplyResult(
-          session -> QueryReader.readFrom(session.createQuery("SELECT 1", TxMode.SNAPSHOT_RW))
-      );
-      // work with reader
-  }
-  ```
+        public static void main(String[] args) {
+            String connectionString = System.getenv().getOrDefault(
+                    "YDB_CONNECTION_STRING", "grpc://localhost:2136/local");
 
+            try (GrpcTransport transport = GrpcTransport.forConnectionString(connectionString).build();
+                 QueryClient queryClient = QueryClient.newClient(transport).build()) {
+
+                SessionRetryContext retryCtx = SessionRetryContext.create(queryClient).build();
+
+                QueryReader reader = retryCtx.supplyResult(session -> QueryReader.readFrom(
+                        session.createQuery("SELECT 1 AS value", TxMode.SNAPSHOT_RW, Params.empty())
+                )).join().getValue();
+
+                ResultSetReader rs = reader.getResultSet(0);
+                if (rs.next()) {
+                    System.out.println("Snapshot RW: SELECT 1 = " + rs.getColumn("value").getInt32());
+                }
+            }
+        }
+    }
+    ```
+
+  - JDBC
+
+    To set the `Snapshot Read-Write` mode, you should use the standard REPEATABLE_READ mode.
+
+    {% note info %}
+
+    This mode is supported starting from JDBC driver version 2.3.24 and requires explicit enabling via the `repeatableReadEnabled` option.
+
+    {% endnote %}
+
+
+    ```java
+    import java.sql.Connection;
+    import java.sql.DriverManager;
+    import java.sql.PreparedStatement;
+    import java.sql.ResultSet;
+    import java.sql.SQLException;
+    import java.util.Properties;
+
+    public class JdbcSnapshotReadWriteTxExample {
+
+        public static void main(String[] args) {
+            String connectionUrl = System.getenv().getOrDefault(
+                    "YDB_JDBC_URL", "jdbc:ydb:grpc://localhost:2136/local");
+
+            Properties props = new Properties();
+            props.setProperty("repeatableReadEnabled", "true");
+
+            try (Connection connection = DriverManager.getConnection(connectionUrl, props)) {
+                connection.setAutoCommit(false);
+                connection.setReadOnly(false);
+                connection.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+
+                try (PreparedStatement ps = connection.prepareStatement("SELECT 1 AS value");
+                     ResultSet rs = ps.executeQuery()) {
+                    rs.next();
+                    System.out.println("Snapshot RW: SELECT 1 = " + rs.getInt("value"));
+                }
+
+                connection.commit();
+            } catch (SQLException e) {
+                throw new RuntimeException(e);
+            }
+        }
+    }
+    ```
+
+  {% endlist %}
 - Python
 
   {% list tabs %}
@@ -1532,98 +2027,78 @@ Below are code examples showing the {{ ydb-short-name }} SDK built-in tools to c
     ```
 
   {% endlist %}
+- C#
 
-- C++
+  {% list tabs %}
 
-  ```cpp
-  auto settings = NYdb::NQuery::TTxSettings::SnapshotRW();
-  auto result = session.ExecuteQuery(
-      "SELECT 1",
-      NYdb::NQuery::TTxControl::BeginTx(settings).CommitTx()
-  ).GetValueSync();
-  ```
+  - ADO.NET
 
-- C# (.NET)
+    ```csharp
+    await _ydbDataSource.ExecuteInTransactionAsync(async ydbConnection =>
+        {
+            var ydbCommand = ydbConnection.CreateCommand();
+            ydbCommand.CommandText = """
+                                     UPSERT INTO episodes (series_id, season_id, episode_id, title, air_date)
+                                     VALUES (2, 5, 13, "Test Episode", Date("2018-08-27"))
+                                     """;
+            await ydbCommand.ExecuteNonQueryAsync();
+            ydbCommand.CommandText = """
+                                     INSERT INTO episodes(series_id, season_id, episode_id, title, air_date)
+                                     VALUES
+                                         (2, 5, 21, "Test 21", Date("2018-08-27")),
+                                         (2, 5, 22, "Test 22", Date("2018-08-27"))
+                                     """;
+            await ydbCommand.ExecuteNonQueryAsync();
+        }, TransactionMode.SnapshotRw
+    );
+    ```
 
-  {% cut "ADO.NET" %}
+  - Entity Framework
 
-  ```csharp
-  await _ydbDataSource.ExecuteInTransactionAsync(async ydbConnection =>
-      {
-          var ydbCommand = ydbConnection.CreateCommand();
-          ydbCommand.CommandText = """
-                                   UPSERT INTO episodes (series_id, season_id, episode_id, title, air_date)
-                                   VALUES (2, 5, 13, "Test Episode", Date("2018-08-27"))
-                                   """;
-          await ydbCommand.ExecuteNonQueryAsync();
-          ydbCommand.CommandText = """
-                                   INSERT INTO episodes(series_id, season_id, episode_id, title, air_date)
-                                   VALUES
-                                       (2, 5, 21, "Test 21", Date("2018-08-27")),
-                                       (2, 5, 22, "Test 22", Date("2018-08-27"))
-                                   """;
-          await ydbCommand.ExecuteNonQueryAsync();
-      }, TransactionMode.SnapshotRw
-  );
-  ```
+    ```csharp
+    var strategy = db.Database.CreateExecutionStrategy();
 
-  {% endcut %}
+    strategy.Execute(() =>
+        {
+            using var ctx = new AppDbContext(options);
+            using var tr = ctx.Database.BeginTransaction(IsolationLevel.Snapshot);
 
-  {% cut "EF" %}
+            ctx.Users.AddRange(
+                new User { Name = "Alex", Email = "alex@example.com" },
+                new User { Name = "Kirill", Email = "kirill@example.com" }
+            );
 
-  ```csharp
-  var strategy = db.Database.CreateExecutionStrategy();
+            ctx.SaveChanges();
 
-  strategy.Execute(() =>
-      {
-          using var ctx = new AppDbContext(options);
-          using var tr = ctx.Database.BeginTransaction(IsolationLevel.Snapshot);
+            var users = ctx.Users.OrderBy(u => u.Id).ToList();
+            Console.WriteLine("Users in database:");
+            foreach (var user in users)
+                Console.WriteLine($"- {user.Id}: {user.Name} ({user.Email})");
+          }
+    );
+    ```
 
-          ctx.Users.AddRange(
-              new User { Name = "Alex", Email = "alex@example.com" },
-              new User { Name = "Kirill", Email = "kirill@example.com" }
-          );
+  - linq2db
 
-          ctx.SaveChanges();
+    ```csharp
+    await using var db = new MyYdb(BuildOptions());
+    await using var tr = await db.BeginTransactionAsync(IsolationLevel.Snapshot);
 
-          var users = ctx.Users.OrderBy(u => u.Id).ToList();
-          Console.WriteLine("Users in database:");
-          foreach (var user in users)
-              Console.WriteLine($"- {user.Id}: {user.Name} ({user.Email})");
-        }
-  );
-  ```
+    await db.InsertAsync(new Episode
+    {
+        SeriesId = 2, SeasonId = 5, EpisodeId = 13, Title = "Test Episode", AirDate = new DateTime(2018, 08, 27)
+    });
+    await db.InsertAsync(new Episode
+        { SeriesId = 2, SeasonId = 5, EpisodeId = 21, Title = "Test 21", AirDate = new DateTime(2018, 08, 27) });
+    await db.InsertAsync(new Episode
+        { SeriesId = 2, SeasonId = 5, EpisodeId = 22, Title = "Test 22", AirDate = new DateTime(2018, 08, 27) });
 
-  {% endcut %}
+    await tr.CommitAsync();
+    ```
 
-  {% cut "linq2db" %}
+  {% endlist %}
+- JavaScript
 
-  ```csharp
-  await using var db = new MyYdb(BuildOptions());
-  await using var tr = await db.BeginTransactionAsync(IsolationLevel.Snapshot);
-
-  await db.InsertAsync(new Episode
-  {
-      SeriesId = 2, SeasonId = 5, EpisodeId = 13, Title = "Test Episode", AirDate = new DateTime(2018, 08, 27)
-  });
-  await db.InsertAsync(new Episode
-      { SeriesId = 2, SeasonId = 5, EpisodeId = 21, Title = "Test 21", AirDate = new DateTime(2018, 08, 27) });
-  await db.InsertAsync(new Episode
-      { SeriesId = 2, SeasonId = 5, EpisodeId = 22, Title = "Test 22", AirDate = new DateTime(2018, 08, 27) });
-
-  await tr.CommitAsync();
-  ```
-
-  {% endcut %}
-
-  ```csharp
-  using Ydb.Sdk.Ado;
-  using Ydb.Sdk.Services.Query;
-
-  var response = await queryClient.ReadAllRows("SELECT 1", TransactionMode.SnapshotRw);
-  ```
-
-- Js/Ts
 
   ```typescript
   import { sql } from '@ydbjs/query';
@@ -1637,10 +2112,26 @@ Below are code examples showing the {{ ydb-short-name }} SDK built-in tools to c
 
 - Rust
 
-  Snapshot Read-Write mode is not supported.
+
+  ```rust
+  use ydb::TxMode;
+
+  let mut qc = client.query_client();
+  qc.query_row("SELECT 1 AS one")
+      .with_tx_mode(TxMode::SnapshotReadWrite)
+      .await?;
+
+  qc.retry_tx(async |tx| {
+      tx.query_row("SELECT 1 AS one").await?;
+      Ok(())
+  })
+  .isolation(TxMode::SnapshotReadWrite)
+  .idempotent(true)
+  .await?;
+  ```
 
 - PHP
 
-  Snapshot Read-Write mode is not supported in PHP SDK.
+  The Snapshot Read‑Write mode is not supported in the PHP SDK.
 
 {% endlist %}

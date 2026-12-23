@@ -1,4 +1,5 @@
 #pragma once
+#include <ydb/core/formats/arrow/accessor/common/types.h>
 #include "others_storage.h"
 #include "settings.h"
 #include "stats.h"
@@ -8,9 +9,14 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_base.h>
 #include <contrib/libs/xxhash/xxhash.h>
+#include <util/generic/hash_set.h>
 #include <util/string/join.h>
+
+#include <optional>
 #include <yql/essentials/types/binary_json/format.h>
 #include <yql/essentials/types/binary_json/write.h>
+#include <ydb/library/conclusion/verify/verify.h>
+
 
 namespace NKikimr::NArrow::NAccessor {
 class TSubColumnsArray;
@@ -28,12 +34,13 @@ private:
 
 public:
     const std::shared_ptr<IChunkedArray>& GetAccessorVerified() const {
-        AFL_VERIFY(!!Accessor);
+        YDB_LOG_VERIFY_OR_THROW(!!Accessor);
         return Accessor;
     }
 
-    void BuildSparsedAccessor(const ui32 recordsCount);
-    void BuildPlainAccessor(const ui32 recordsCount);
+    void BuildSparsedAccessor(const ui32 recordsCount, const EValueType valueType);
+    void BuildPlainAccessor(const ui32 recordsCount, const EValueType valueType);
+    void BuildDictionaryAccessor(const ui32 recordsCount, const EValueType valueType);
 
     TColumnElements(const TStringBuf key)
         : KeyName(key) {
@@ -41,7 +48,7 @@ public:
 
     void AddData(const NBinaryJson::TBinaryJson& sb, const ui32 index) {
         Values.emplace_back(sb);
-        AFL_VERIFY(RecordIndexes.empty() || RecordIndexes.back() < index);
+        YDB_LOG_VERIFY_OR_THROW(RecordIndexes.empty() || RecordIndexes.back() < index);
         RecordIndexes.emplace_back(index);
         DataSize += sb.size();
     }
@@ -100,7 +107,7 @@ public:
     static const NBinaryJson::TBinaryJson& GetNullBinaryJson() {
         const static auto res = NBinaryJson::SerializeToBinaryJson("null", false);
         const static auto nullBinaryJson = std::get_if<NBinaryJson::TBinaryJson>(&res);
-        AFL_VERIFY(nullBinaryJson);
+        YDB_LOG_VERIFY_OR_THROW(nullBinaryJson);
 
         return *nullBinaryJson;
     }
@@ -132,7 +139,7 @@ public:
         THeapElements(const TColumnElements* elements, const ui32 keyIndex)
             : Elements(elements)
             , KeyIndex(keyIndex) {
-            AFL_VERIFY(Elements);
+            YDB_LOG_VERIFY_OR_THROW(Elements);
         }
 
         ui32 GetRecordIndex() const {
@@ -168,12 +175,30 @@ public:
         }
     };
 
-    TDictStats BuildStats(const std::vector<TColumnElements*>& keys, const TSettings& settings, const ui32 recordsCount) const {
+    TDictStats BuildStats(
+        const std::vector<TColumnElements*>& keys, const TSettings& settings, const ui32 recordsCount, const bool separateColumns) const {
         auto builder = TDictStats::MakeBuilder();
         for (auto&& i : keys) {
-            builder.Add(i->GetKeyName(), i->GetRecordIndexes().size(), i->GetDataSize(),
-                settings.IsSparsed(i->GetRecordIndexes().size(), recordsCount) ? IChunkedArray::EType::SparsedArray
-                                                                               : IChunkedArray::EType::Array);
+            const ui32 presentCount = i->GetRecordIndexes().size();
+            // All stored values count toward the distinct set, nulls included (a null is one value).
+            const auto enumerateValues = [i](const auto& consumer) {
+                for (const auto& v : i->GetValues()) {
+                    if (!consumer(TStringBuf(v.data(), v.size()))) {
+                        break;
+                    }
+                }
+            };
+            // Native scalar storage applies only to separated columns, the Others store is always BinaryJson.
+            EValueType valueType = EValueType::BinaryJson;
+            if (separateColumns && settings.GetEnableNativeColumnsResolved()) {
+                valueType = DetectValueTypeForArray(i->GetValues());
+            }
+            auto accessorType = settings.IsSparsed(presentCount, recordsCount) ? IChunkedArray::EType::SparsedArray : IChunkedArray::EType::Array;
+            if (separateColumns && CanBeDictionaryEncoded(valueType) &&
+                       settings.IsDictionary(presentCount, enumerateValues)) {
+                accessorType = IChunkedArray::EType::Dictionary;
+            }
+            builder.Add(i->GetKeyName(), presentCount, i->GetDataSize(), accessorType, valueType);
         }
         return builder.Finish();
     }

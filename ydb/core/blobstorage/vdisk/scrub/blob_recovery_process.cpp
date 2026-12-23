@@ -2,19 +2,25 @@
 
 #include <bit>
 
+#define YDB_LOG_THIS_FILE_COMPONENT BS_VDISK_SCRUB
+
 namespace NKikimr {
 
     void TBlobRecoveryActor::AddBlobQuery(const TLogoBlobID& id, NMatrix::TVectorType needed,
             const std::shared_ptr<TInFlightContext>& context, TEvRecoverBlobResult::TItem *item) {
-        STLOG(PRI_DEBUG, BS_VDISK_SCRUB, VDS32, VDISKP(LogPrefix, "AddBlobQuery"), (SelfId, SelfId()),
-            (Id, id), (Needed, needed), (RequestId, context->RequestId));
+        YDB_LOG_DEBUG(VDISKP(LogPrefix, "AddBlobQuery"),
+            {"marker", "VDS32"},
+            {"selfId", SelfId()},
+            {"id", id},
+            {"needed", needed},
+            {"requestId", context->RequestId});
         const TInstant deadline = context->Iterator->first;
         TBlobStorageGroupInfo::TOrderNums nums;
         Info->GetTopology().PickSubgroup(id.Hash(), nums);
         ui32 blobReplyCounter = 0;
         for (ui32 i = 0; i < nums.size(); ++i) {
-            const TVDiskID& vdiskId = Info->GetVDiskId(i); // obtain VDisk
-            if (TVDiskIdShort(vdiskId) != VCtx->ShortSelfVDisk) {
+            const TVDiskID& vdiskId = Info->GetVDiskId(nums[i]); // obtain VDisk
+            if (TVDiskIdShort(vdiskId) != VCtx->ShortSelfVDisk && Info->IsFailRealmReadable(vdiskId.FailRealm)) {
                 AddExtremeQuery(vdiskId, id, deadline, i);
                 ++blobReplyCounter;
             }
@@ -50,8 +56,13 @@ namespace NKikimr {
             }
         }
 
-        STLOG(PRI_DEBUG, BS_VDISK_SCRUB, VDS33, VDISKP(LogPrefix, "AddExtremeQuery"), (SelfId, SelfId()),
-            (VDiskId, vdiskId), (Id, id), (WorstReplySize, worstReplySize), (AlreadyInFlight, !inserted));
+        YDB_LOG_DEBUG(VDISKP(LogPrefix, "AddExtremeQuery"),
+            {"marker", "VDS33"},
+            {"selfId", SelfId()},
+            {"VDiskId", vdiskId},
+            {"id", id},
+            {"worstReplySize", worstReplySize},
+            {"alreadyInFlight", !inserted});
         if (!inserted) { // the request is already in flight
             return;
         }
@@ -80,16 +91,23 @@ namespace NKikimr {
             auto queueIt = Queues.find(vdiskId);
             Y_VERIFY_S(queueIt != Queues.end(), LogPrefix);
             for (auto& vget : query.Pending) {
-                STLOG(PRI_DEBUG, BS_VDISK_SCRUB, VDS34, VDISKP(LogPrefix, "sending TEvVGet"), (SelfId, SelfId()),
-                    (Msg, vget->ToString()));
-                Send(queueIt->second.QueueActorId, vget.release());
+                YDB_LOG_DEBUG(VDISKP(LogPrefix, "sending TEvVGet"),
+                    {"marker", "VDS34"},
+                    {"selfId", SelfId()},
+                    {"msg", vget->ToString()});
+                Send(queueIt->second.QueueActorId, vget.release(), 0, vdiskId.GroupGeneration);
             }
         }
     }
 
     void TBlobRecoveryActor::Handle(TEvBlobStorage::TEvVGetResult::TPtr ev) {
-        STLOG(PRI_DEBUG, BS_VDISK_SCRUB, VDS35, VDISKP(LogPrefix, "received TEvVGetResult"), (SelfId, SelfId()),
-            (Msg, ev->Get()->ToString()));
+        if (ev->Cookie != Info->GroupGeneration) {
+            return;
+        }
+        YDB_LOG_DEBUG(VDISKP(LogPrefix, "received TEvVGetResult"),
+            {"marker", "VDS35"},
+            {"selfId", SelfId()},
+            {"msg", ev->Get()->ToString()});
 
         const TInstant now = TActivationContext::Now();
         const auto& record = ev->Get()->Record;
@@ -106,6 +124,8 @@ namespace NKikimr {
             for (auto it = begin; it != end; ) {
                 TPerBlobInfo& info = it->second;
                 if (auto context = info.Context.lock()) { // context acquired, request is still intact
+                    info.Item->Keep |= res.GetKeep();
+                    info.Item->DoNotKeep |= res.GetDoNotKeep();
                     if (status == NKikimrProto::DEADLINE && now < context->Iterator->first) {
                         auto& deadline = rerequest[fullId];
                         deadline = Max(deadline, context->Iterator->first);
@@ -123,10 +143,16 @@ namespace NKikimr {
                             if (item.Status == NKikimrProto::UNKNOWN && term) { // not enough parts to fulfill request
                                 item.Status = NKikimrProto::NODATA;
                             }
-                            STLOG(PRI_DEBUG, BS_VDISK_SCRUB, VDS36, VDISKP(LogPrefix, "processing item"),
-                                (SelfId, SelfId()), (RequestId, context->RequestId), (Id, id),
-                                (Status, res.GetStatus()), (Last, term), (DataUpdated, update),
-                                (EntryStatus, prevStatus), (ExitStatus, item.Status));
+                            YDB_LOG_DEBUG(VDISKP(LogPrefix, "processing item"),
+                                {"marker", "VDS36"},
+                                {"selfId", SelfId()},
+                                {"requestId", context->RequestId},
+                                {"id", id},
+                                {"status", res.GetStatus()},
+                                {"last", term},
+                                {"dataUpdated", update},
+                                {"entryStatus", prevStatus},
+                                {"exitStatus", item.Status});
                         }
                         if (item.Status != NKikimrProto::UNKNOWN && !--context->NumUnrespondedBlobs) { // request fully completed
                             context->SendResult(SelfId());

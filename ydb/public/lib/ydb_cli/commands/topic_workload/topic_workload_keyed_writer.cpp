@@ -5,6 +5,8 @@
 #include <util/generic/overloaded.h>
 #include <util/generic/guid.h>
 
+#include <string>
+
 namespace NYdb::NConsoleClient {
 
 TTopicWorkloadKeyedWriterWorker::TTopicWorkloadKeyedWriterWorker(const TTopicWorkloadKeyedWriterParams& params)
@@ -124,9 +126,18 @@ std::shared_ptr<TTopicWorkloadKeyedWriterProducer> TTopicWorkloadKeyedWriterWork
 
     NYdb::NTopic::TProducerSettings settings;
     settings.Codec((NYdb::NTopic::ECodec)Params.Codec);
+    if (Params.BatchInnerCodec.Defined()) {
+        settings.BatchInnerCodec((NYdb::NTopic::ECodec)*Params.BatchInnerCodec);
+    }
     settings.Path(Params.TopicName);
     settings.ProducerIdPrefix(producerId);
     settings.MaxBlockTimeout(TDuration::Max());
+    settings.BatchFlushInterval(Params.BatchFlushInterval);
+    if (Params.BatchFlushSizeBytes.has_value()) {
+        settings.BatchFlushSizeBytes(Params.BatchFlushSizeBytes.value());
+    }
+    settings.BatchFlushMessageCount(Params.BatchFlushMessageCount);
+    settings.AsyncExecutionMode(Params.SdkProducerAsyncExecutionMode);
     settings.PartitionChooserStrategy(
         isAutoPartitioningEnabled ?
         NYdb::NTopic::TProducerSettings::EPartitionChooserStrategy::Bound :
@@ -143,6 +154,10 @@ std::shared_ptr<TTopicWorkloadKeyedWriterProducer> TTopicWorkloadKeyedWriterWork
     settings.EventHandlers(eventHandlers);
 
     settings.DirectWriteToPartition(Params.Direct);
+
+    if (Params.UseTransactions) {
+        settings.SetTrackProducerIdInTx(Params.TrackProducerIdInTx);
+    }
 
     producer->SetProducer(topicClient.CreateProducer(settings));
     return producer;
@@ -209,6 +224,9 @@ void TTopicWorkloadKeyedWriterWorker::TryCommitTx(TInstant& commitTime)
         WaitForCommitTx,
         [](const TInstant&, const TInstant&, size_t) {
             // Keyed writer: keep the previous behavior (no extra debug logging).
+        },
+        [this] {
+            return InflightMessagesEmpty();
         }
     );
 }

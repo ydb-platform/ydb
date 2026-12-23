@@ -1,0 +1,9 @@
+{
+    schema=<strict=%false>[
+        {name=id;type=int64;required=%true;};
+    ];
+    _read_schema=[
+        {name=id;type=int64;required=%true;};
+        {name=flag;type=boolean;required=%false;};
+    ];
+}

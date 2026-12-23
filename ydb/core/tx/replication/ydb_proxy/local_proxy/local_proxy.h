@@ -2,7 +2,6 @@
 
 #include <ydb/core/grpc_services/base/base.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
-
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 
 namespace NKikimr::NReplication {
@@ -28,13 +27,14 @@ private:
     void Handle(TEvYdbProxy::TEvCreateTopicReaderRequest::TPtr& ev);
     void Handle(TEvYdbProxy::TEvDescribePathRequest::TPtr& ev);
     void Handle(TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev);
+    void Handle(TEvYdbProxy::TEvDescribeConsumerRequest::TPtr& ev);
     void Handle(TEvYdbProxy::TEvDescribeTopicRequest::TPtr& ev);
 
     STATEFN(StateWork);
 
 private:
     const TString Database;
-    TString LogPrefix;
+    NActors::NStructuredLog::TStructuredMessage LogPrefix;
 };
 
 }

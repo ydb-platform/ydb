@@ -1,307 +1,624 @@
 #include "write_request.h"
 
+#include "direct_block_group.h"
+
 #include <ydb/core/nbs/cloud/blockstore/libs/common/constants.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/diagnostics/trace_helpers.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/service/context.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/oracle.h>
 
-#include <ydb/core/nbs/cloud/storage/core/libs/common/future_helper.h>
+#include <ydb/core/nbs/cloud/storage/core/libs/common/format.h>
 
-#include <ydb/library/actors/wilson/wilson_span.h>
+#include <ydb/library/actors/core/log.h>
+#include <ydb/library/services/services.pb.h>
+
+#include <util/string/cast.h>
 
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
-EWriteMode GetWriteModeFromProto(NProto::EWriteMode writeMode)
-{
-    switch (writeMode) {
-        case NProto::EWriteMode::PBufferReplication:
-            return EWriteMode::PBufferReplication;
-        case NProto::EWriteMode::DirectPBuffersFilling:
-            return EWriteMode::DirectPBuffersFilling;
-        default:
-            break;
-    }
-    Y_ABORT_UNLESS(false);
-}
+namespace {
 
-NProto::EWriteMode GetProtoWriteMode(EWriteMode writeMode)
-{
-    switch (writeMode) {
-        case EWriteMode::PBufferReplication:
-            return NProto::EWriteMode::PBufferReplication;
-        case EWriteMode::DirectPBuffersFilling:
-            return NProto::EWriteMode::DirectPBuffersFilling;
-    }
-}
+////////////////////////////////////////////////////////////////////////////////
+
+constexpr auto SlowRequestTime = TDuration::Seconds(1);
+
+////////////////////////////////////////////////////////////////////////////////
+
+}   // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
 TWriteRequestExecutor::TWriteRequestExecutor(
     NActors::TActorSystem* actorSystem,
+    const TLogTitle& logTitle,
     const TVChunkConfig& vChunkConfig,
     IDirectBlockGroupPtr directBlockGroup,
-    TBlockRange64 vChunkRange,
-    TCallContextPtr callContext,
-    std::shared_ptr<TWriteBlocksLocalRequest> request,
-    ui64 lsn,
-    NWilson::TTraceId traceId,
-    TDuration hedgingDelay)
+    std::shared_ptr<TWriteRequestBundle> bundle)
     : ActorSystem(actorSystem)
+    , WriteMode(directBlockGroup->GetOracle()->GetWriteMode())
+    , LogTitle(logTitle.GetChildWithTags(
+          GetCycleCount(),
+          {{"t", ToString(WriteMode)},
+           {"pBufferKey", bundle->GetPBufferKey().Print()},
+           {"r", bundle->GetRange().Print()},
+           {"rv", bundle->GetVChunkRange().Print()}}))
     , VChunkConfig(vChunkConfig)
     , DirectBlockGroup(std::move(directBlockGroup))
-    , VChunkRange(vChunkRange)
-    , CallContext(std::move(callContext))
-    , Request(std::move(request))
-    , TraceId(std::move(traceId))
-    , Lsn(lsn)
-    , HedgingDelay(hedgingDelay)
+    , Bundle(std::move(bundle))
+    , RequestTimeout(DirectBlockGroup->GetOracle()->GetWriteRequestTimeout())
+    , IndirectWriteReplyTimeout(
+          DirectBlockGroup->GetOracle()->GetIndirectWriteReplyTimeout())
 {}
 
 TWriteRequestExecutor::~TWriteRequestExecutor()
 {
-    if (!Promise.IsReady()) {
+    if (!IsReplied) {
         LOG_ERROR(
             *ActorSystem,
             NKikimrServices::NBS_PARTITION,
-            "TWriteRequestExecutor. Reply not sent %s %s",
-            Request->Headers.VolumeConfig->DiskId.Quote().c_str(),
-            Request->Headers.Range.Print().c_str());
+            "%s Reply not sent. %s",
+            LogTitle.GetWithTime().c_str(),
+            ExtendedDebugState().c_str());
 
         Y_ABORT_UNLESS(false);
     }
 }
 
-void TWriteRequestExecutor::Run(
-    EWriteMode writeMode,
-    TDuration pbufferReplyTimeout)
+void TWriteRequestExecutor::Run()
 {
-    switch (writeMode) {
-        case EWriteMode::PBufferReplication:
-            SendWriteRequestToManyPBuffers(pbufferReplyTimeout);
-            // We don't need to schedule requests to handoff persistent buffers
-            // after delay since we will send them in case of error. See
-            // OnWriteToManyPBuffersResponse.
-            return;
-        case EWriteMode::DirectPBuffersFilling:
-            SendWriteRequest(ELocation::PBuffer0);
-            SendWriteRequest(ELocation::PBuffer1);
-            SendWriteRequest(ELocation::PBuffer2);
+    StartAt = TInstant::Now();
+    Bundle->GetSpan().Event("Run");
 
-            if (HedgingDelay) {
-                DirectBlockGroup->Schedule(
-                    HedgingDelay,
-                    [weakSelf = weak_from_this()]()
-                    {
-                        if (auto self = weakSelf.lock()) {
-                            self->SendWriteRequestsToHandoffPBuffers();
-                        }
-                    });
-            }
-            return;
-    }
-}
-
-NThreading::TFuture<TWriteRequestExecutor::TResponse>
-TWriteRequestExecutor::GetFuture() const
-{
-    return Promise.GetFuture();
-}
-
-void TWriteRequestExecutor::SendWriteRequestToManyPBuffers(
-    TDuration pbufferReplyTimeout)
-{
-    std::vector<ELocation> locations = {
-        ELocation::PBuffer0,
-        ELocation::PBuffer1,
-        ELocation::PBuffer2};
-
-    std::vector<ui8> hostsIndexes;
-    hostsIndexes.reserve(3);
-    for (auto location: locations) {
-        hostsIndexes.push_back(VChunkConfig.GetHostIndex(location));
-        RequestedWrites.Set(location);
+    const auto hosts = VChunkConfig.GetDesiredPBuffers();
+    if (hosts.Count() < QuorumDirectBlockGroupHostCount) {
+        Reply(MakeError(E_REJECTED, "Not enough PBuffer hosts"));
+        return;
     }
 
-    auto future = DirectBlockGroup->WriteBlocksToManyPBuffers(
-        VChunkConfig.VChunkIndex,
-        std::move(hostsIndexes),
-        Lsn,
-        VChunkRange,
-        pbufferReplyTimeout,
-        Request->Sglist,
-        NWilson::TTraceId(TraceId));
+    ScheduleRequestTimeout();
+    ScheduleHedging(DirectBlockGroup->GetOracle()->GetWriteHedgingDelay(
+        hosts,
+        WriteMode == EWriteMode::IndirectWrite));
 
-    future.Subscribe(
-        [self = shared_from_this()](
-            const NThreading::TFuture<TDBGWriteBlocksToManyPBuffersResponse>& f)
-        { self->OnWriteToManyPBuffersResponse(f.GetValue()); });
-}
-
-void TWriteRequestExecutor::OnWriteToManyPBuffersResponse(
-    const TDBGWriteBlocksToManyPBuffersResponse& response)
-{
-    if (HasError(response.OverallError)) {
-        LOG_ERROR(
-            *ActorSystem,
-            NKikimrServices::NBS_PARTITION,
-            "OnWriteToManyPBuffersResponse fatal error: %s",
-            FormatError(response.OverallError).c_str());
-        // The error will be set and replied below.
-    } else {
-        for (const auto& pbufferResponse: response.Responses) {
-            auto location =
-                VChunkConfig.GetPBufferLocation(pbufferResponse.HostId);
-            if (!HasError(pbufferResponse.Error)) {
-                CompletedWrites.Set(location);
-            } else {
-                LOG_WARN(
-                    *ActorSystem,
-                    NKikimrServices::NBS_PARTITION,
-                    "OnWriteToManyPBuffersResponse error on location %d: %s",
-                    location,
-                    FormatError(pbufferResponse.Error).c_str());
+    switch (WriteMode) {
+        case EWriteMode::IndirectWrite: {
+            SendIndirectWriteRequest(hosts);
+            break;
+        }
+        case EWriteMode::DirectWrite: {
+            for (auto host: hosts) {
+                SendDirectWriteRequest(host);
             }
+            break;
         }
     }
-
-    if (CompletedWrites.Count() >= QuorumDirectBlockGroupHostCount) {
-        Reply(MakeError(S_OK));
-        return;
-    }
-
-    std::vector<ELocation> handoffLocations(
-        {ELocation::HOPBuffer0, ELocation::HOPBuffer1});
-    if (CompletedWrites.Count() + handoffLocations.size() <
-        QuorumDirectBlockGroupHostCount)
-    {
-        auto resultError =
-            MakeError(E_FAIL, "Hand-offs retries are not available");
-        LOG_ERROR(
-            *ActorSystem,
-            NKikimrServices::NBS_PARTITION,
-            "OnWriteToManyPBuffersResponse: %s",
-            FormatError(resultError).c_str());
-
-        Reply(resultError);
-        return;
-    }
-
-    // Sending request to handoff in case of 1-2 errors
-    for (size_t i = 0;
-         i < QuorumDirectBlockGroupHostCount - CompletedWrites.Count();
-         ++i)
-    {
-        LOG_DEBUG(
-            *ActorSystem,
-            NKikimrServices::NBS_PARTITION,
-            "trying to send fallback writeRequest to %d handoff",
-            i);
-        SendWriteRequest(handoffLocations[i]);
-    }
 }
 
-void TWriteRequestExecutor::SendWriteRequest(ELocation location)
+TString TWriteRequestExecutor::Print()
 {
-    auto span = std::make_shared<NWilson::TSpan>(NWilson::TSpan(
-        NKikimr::TWilsonNbs::NbsBasic,
-        TraceId.Clone(),
-        "TWriteRequestExecutor",
-        NWilson::EFlags::AUTO_END,
-        ActorSystem));
-    span->Attribute("Location", ToString(location));
+    TStringBuilder result;
+    result << LogTitle.GetWithTime() << " " << ExtendedDebugState() << " "
+           << (IsReplied ? "Replied" : "Not replied");
 
-    RequestedWrites.Set(location);
+    return result;
+}
 
-    auto future = DirectBlockGroup->WriteBlocksToPBuffer(
-        VChunkConfig.VChunkIndex,
-        VChunkConfig.GetHostIndex(location),
-        Lsn,
-        VChunkRange,
-        Request->Sglist,
-        span->GetTraceId());
+void TWriteRequestExecutor::SendIndirectWriteRequest(THostMask hosts)
+{
+    RequestedIndirectWrites = hosts;
 
-    future.Subscribe(
-        [self = shared_from_this(), location, span = std::move(span)]       //
-        (const NThreading::TFuture<TDBGWriteBlocksResponse>& f) mutable {   //
-            self->OnWriteResponse(location, f.GetValue(), std::move(span));
+    LOG_DEBUG(
+        *ActorSystem,
+        NKikimrServices::NBS_PARTITION,
+        "%s SendIndirectWriteRequest %s",
+        LogTitle.GetWithTime().c_str(),
+        RequestedIndirectWrites.Print().c_str());
+
+    auto coordinator = DirectBlockGroup->GetOracle()->SelectBestPBufferHost(
+        hosts,
+        EOperation::WriteToManyPBuffers);
+    IndirectCoordinator.Set(coordinator);
+
+    DirectBlockGroup->WriteBlocksToManyPBuffers(
+        VChunkConfig.GetVChunkIndex(),
+        coordinator,
+        hosts,
+        Bundle->GetPBufferKey(),
+        Bundle->GetVChunkRange(),
+        IndirectWriteReplyTimeout,
+        Bundle->GetSgList(),
+        Bundle->GetChecksums(),
+        Bundle->GetSpan().GetTraceId(),
+        [self = shared_from_this()]   //
+        (const TDBGWriteBlocksToManyPBuffersResponse& response)
+        {
+            self->OnIndirectWriteResponse(response);   //
         });
 }
 
-void TWriteRequestExecutor::SendWriteRequestsToHandoffPBuffers()
+void TWriteRequestExecutor::OnIndirectWriteResponse(
+    const TDBGWriteBlocksToManyPBuffersResponse& response)
 {
-    if (CompletedWrites.Count() <= QuorumDirectBlockGroupHostCount - 1) {
-        LOG_DEBUG(
-            *ActorSystem,
-            NKikimrServices::NBS_PARTITION,
-            "TWriteRequestExecutor. Send write request to HOPBuffer0 since we "
-            "have %lu completed writes",
-            CompletedWrites.Count());
+    THostMask answeredNow;
+    for (const auto& pbufferResponse: response.Responses) {
+        const auto host = pbufferResponse.HostIndex;
+        answeredNow.Set(host);
+        AnsweredIndirectWrites.Set(host);
 
-        SendWriteRequest(ELocation::HOPBuffer0);
+        // The disk did not fail itself, so a direct write may still land.
+        if (IsCoordinatorFailedError(pbufferResponse.Error)) {
+            UncertainWrites.Set(host);
+            continue;
+        }
+
+        if (!HasError(pbufferResponse.Error)) {
+            LOG_DEBUG(
+                *ActorSystem,
+                NKikimrServices::NBS_PARTITION,
+                "%s OnIndirectWriteResponse %s OK",
+                LogTitle.GetWithTime().c_str(),
+                PrintHostAndNode(host).c_str());
+
+            CompletedWrites.Set(host);
+        } else {
+            LOG_WARN(
+                *ActorSystem,
+                NKikimrServices::NBS_PARTITION,
+                "%s OnIndirectWriteResponse %s %s",
+                LogTitle.GetWithTime().c_str(),
+                PrintHostAndNode(host).c_str(),
+                FormatError(pbufferResponse.Error).Quote().c_str());
+
+            FailedWrites.Set(host);
+            UncertainWrites.Set(host);
+        }
     }
 
-    if (CompletedWrites.Count() <= QuorumDirectBlockGroupHostCount - 2) {
-        LOG_DEBUG(
-            *ActorSystem,
-            NKikimrServices::NBS_PARTITION,
-            "TWriteRequestExecutor. Send write request to HOPBuffer1 since we "
-            "have %lu completed writes",
-            CompletedWrites.Count());
-
-        SendWriteRequest(ELocation::HOPBuffer1);
-    }
+    MaybeReplyOrNotifyBelated(answeredNow);
+    MaybeSendAdditionalDirectWrites();
 }
 
-void TWriteRequestExecutor::OnWriteResponse(
-    ELocation location,
-    const TDBGWriteBlocksResponse& response,
-    std::shared_ptr<NWilson::TSpan> span)
+void TWriteRequestExecutor::MaybeSendAdditionalDirectWrites()
 {
-    if (!HasError(response.Error)) {
-        CompletedWrites.Set(location);
-        if (CompletedWrites.Count() >= QuorumDirectBlockGroupHostCount) {
-            Reply(MakeError(S_OK));
-        }
+    if (IsReplied) {
         return;
     }
 
-    if (!RequestedWrites.Get(ELocation::HOPBuffer0)) {
-        LOG_WARN(
-            *ActorSystem,
-            NKikimrServices::NBS_PARTITION,
-            "TWriteRequestExecutor. Try first hand-off. %s",
-            FormatError(response.Error).c_str());
+    LOG_TRACE(
+        *ActorSystem,
+        NKikimrServices::NBS_PARTITION,
+        "%s MaybeSendAdditionalDirectWrites %s",
+        LogTitle.GetWithTime().c_str(),
+        ExtendedDebugState().c_str());
 
-        SendWriteRequest(ELocation::HOPBuffer0);
-    } else if (!RequestedWrites.Get(ELocation::HOPBuffer1)) {
-        LOG_WARN(
-            *ActorSystem,
-            NKikimrServices::NBS_PARTITION,
-            "TWriteRequestExecutor. Try second hand-off. %s",
-            FormatError(response.Error).c_str());
-
-        SendWriteRequest(ELocation::HOPBuffer1);
-    } else {
+    if (!IsQuorumReachable()) {
         LOG_ERROR(
             *ActorSystem,
             NKikimrServices::NBS_PARTITION,
-            "TWriteRequestExecutor. All hand-offs attempts are over. %s",
-            FormatError(response.Error).c_str());
+            "%s Quorum unreachable. %s",
+            LogTitle.GetWithTime().c_str(),
+            ExtendedDebugState().c_str());
+        Reply(MakeError(E_FAIL, "Quorum unreachable " + ExtendedDebugState()));
+        return;
+    }
 
-        Reply(response.Error);
+    if (GetRunningDirectWrites().Count() >= GetQuorumDeficit()) {
+        // Don't need to run more direct writes.
+        // The running direct writes is enough to reach a quorum.
+        return;
+    }
 
-        auto ender = TEndSpanWithError(std::move(span), response.Error);
+    // We will try to get the required number of successful responses by sending
+    // direct writes to handoffs and hosts to which requests were sent
+    // indirectly.
+
+    // Additional direct writes for handoffs.
+    SendDirectWriteRequestsToHandoffs(
+        GetQuorumDeficit() - GetRunningDirectWrites().Count());
+
+    // Additional direct writes for desired when needed
+    SendDirectWriteRequestsToDesired(
+        GetQuorumDeficit() - GetRunningDirectWrites().Count());
+}
+
+void TWriteRequestExecutor::SendDirectWriteRequestsToDesired(size_t count)
+{
+    Y_DEBUG_ABORT_UNLESS(!IsReplied);
+    if (!count) {
+        return;
+    }
+
+    const auto hosts = VChunkConfig.GetDesiredPBuffers()
+                           .Exclude(RequestedDirectWrites)
+                           .Exclude(CompletedWrites)
+                           .Exclude(FailedWrites)
+                           .Exclude(IndirectCoordinator);
+
+    for (THostIndex host: hosts) {
+        SendDirectWriteRequest(host);
+        if (--count == 0) {
+            break;
+        }
+    }
+}
+
+void TWriteRequestExecutor::SendDirectWriteRequestsToHandoffs(size_t count)
+{
+    Y_DEBUG_ABORT_UNLESS(!IsReplied);
+    if (!count) {
+        return;
+    }
+
+    const auto hosts = VChunkConfig.GetSecondaryPBuffers()
+                           .Exclude(RequestedDirectWrites)
+                           .Exclude(CompletedWrites)
+                           .Exclude(FailedWrites)
+                           .Exclude(IndirectCoordinator);
+
+    for (THostIndex host: hosts) {
+        LOG_TRACE(
+            *ActorSystem,
+            NKikimrServices::NBS_PARTITION,
+            "%s SendDirectWriteRequestsToHandoffs %s",
+            LogTitle.GetWithTime().c_str(),
+            ExtendedDebugState().c_str());
+
+        SendDirectWriteRequest(host);
+        if (--count == 0) {
+            break;
+        }
+    }
+}
+
+void TWriteRequestExecutor::SendDirectWriteRequest(THostIndex host)
+{
+    Y_DEBUG_ABORT_UNLESS(!IsReplied);
+
+    LOG_DEBUG(
+        *ActorSystem,
+        NKikimrServices::NBS_PARTITION,
+        "%s Send DirectWriteRequest to %s %s",
+        LogTitle.GetWithTime().c_str(),
+        PrintHostAndNode(host).c_str(),
+        ExtendedDebugState().c_str());
+
+    auto span = DirectBlockGroup->CreateChildSpan(
+        Bundle->GetSpan().GetTraceId(),
+        "TWriteRequestExecutor");
+    if (span) {
+        span->Attribute("HostIndex", ToString(host));
+    }
+
+    RequestedDirectWrites.Set(host);
+
+    auto future = DirectBlockGroup->WriteBlocksToPBuffer(
+        VChunkConfig.GetVChunkIndex(),
+        host,
+        Bundle->GetPBufferKey(),
+        Bundle->GetVChunkRange(),
+        Bundle->GetSgList(),
+        Bundle->GetChecksums(),
+        span ? span->GetTraceId() : NWilson::TTraceId());
+
+    future.Subscribe(
+        [self = shared_from_this(), host, span = std::move(span)]           //
+        (const NThreading::TFuture<TDBGWriteBlocksResponse>& f) mutable {   //
+            self->OnDirectWriteResponse(host, f.GetValue(), std::move(span));
+        });
+}
+
+void TWriteRequestExecutor::OnDirectWriteResponse(
+    THostIndex host,
+    const TDBGWriteBlocksResponse& response,
+    std::shared_ptr<NWilson::TSpan> span)
+{
+    LOG_DEBUG(
+        *ActorSystem,
+        NKikimrServices::NBS_PARTITION,
+        "%s OnDirectWriteResponse %s %s",
+        LogTitle.GetWithTime().c_str(),
+        PrintHostAndNode(host).c_str(),
+        FormatError(response.Error).Quote().c_str());
+
+    AnsweredDirectWrites.Set(host);
+
+    if (!HasError(response.Error)) {
+        CompletedWrites.Set(host);
+        MaybeReplyOrNotifyBelated(THostMask::MakeOne(host));
+        return;
+    }
+
+    FailedWrites.Set(host);
+    UncertainWrites.Set(host);
+    auto ender = TEndSpanWithError(std::move(span), response.Error);
+    MaybeReplyOrNotifyBelated(THostMask::MakeOne(host));
+    MaybeSendReplacementDirectWrite(response.Error);
+}
+
+void TWriteRequestExecutor::MaybeSendReplacementDirectWrite(
+    const NProto::TError& error)
+{
+    if (IsReplied) {
+        return;
+    }
+
+    if (!IsQuorumReachable()) {
+        LOG_ERROR(
+            *ActorSystem,
+            NKikimrServices::NBS_PARTITION,
+            "%s It is impossible to reach a quorum. %s %s",
+            LogTitle.GetWithTime().c_str(),
+            ExtendedDebugState().c_str(),
+            FormatError(error).Quote().c_str());
+        Reply(error);
+        return;
+    }
+
+    const auto candidates = VChunkConfig.GetDesiredPBuffers()
+                                .Union(VChunkConfig.GetSecondaryPBuffers())
+                                .Exclude(RequestedDirectWrites)
+                                .Exclude(FailedWrites)
+                                .Exclude(CompletedWrites)
+                                .Exclude(IndirectCoordinator);
+
+    if (candidates.Empty()) {
+        LOG_WARN(
+            *ActorSystem,
+            NKikimrServices::NBS_PARTITION,
+            "%s All hand-offs attempts are over. %s %s",
+            LogTitle.GetWithTime().c_str(),
+            ExtendedDebugState().c_str(),
+            FormatError(error).Quote().c_str());
+        return;
+    }
+
+    SendDirectWriteRequest(*candidates.First());
+}
+
+void TWriteRequestExecutor::MaybeReplyOrNotifyBelated(THostMask answeredNow)
+{
+    if (IsReplied) {
+        NotifyBelated(answeredNow);
+        return;
+    }
+
+    if (IsQuorumReached()) {
+        Reply(MakeError(S_OK));
     }
 }
 
 void TWriteRequestExecutor::Reply(NProto::TError error)
 {
-    Promise.TrySetValue(TResponse{
-        .Error = std::move(error),
-        .Lsn = Lsn,
-        .RequestedWrites = RequestedWrites,
-        .CompletedWrites = CompletedWrites});
+    Y_ABORT_IF(IsReplied, "TWriteRequestExecutor::Reply called twice");
+    IsReplied = true;
+
+    const auto duration = TInstant::Now() - StartAt;
+    if (duration > SlowRequestTime) {
+        LOG_INFO(
+            *ActorSystem,
+            NKikimrServices::NBS_PARTITION,
+            "%s [?] Slow request %s %s",
+            LogTitle.GetWithTime().c_str(),
+            ExtendedDebugState().c_str(),
+            FormatDuration(duration).c_str());
+    }
+
+    if (HasError(error)) {
+        LOG_ERROR(
+            *ActorSystem,
+            NKikimrServices::NBS_PARTITION,
+            "%s [!] Reply error %s %s",
+            LogTitle.GetWithTime().c_str(),
+            ExtendedDebugState().c_str(),
+            FormatError(error).Quote().c_str());
+
+        Y_ABORT_UNLESS(!IsQuorumReached());
+    } else {
+        LOG_DEBUG(
+            *ActorSystem,
+            NKikimrServices::NBS_PARTITION,
+            "%s Reply OK. %s",
+            LogTitle.GetWithTime().c_str(),
+            ExtendedDebugState().c_str());
+
+        Y_ABORT_UNLESS(IsQuorumReached());
+    }
+
+    Bundle->Reply(std::move(error), GetHostsState());
+}
+
+void TWriteRequestExecutor::NotifyBelated(THostMask answeredNow)
+{
+    const auto fullyAnsweredNow =
+        answeredNow.LogicalAnd(GetFullyAnsweredHosts());
+    if (fullyAnsweredNow.Empty()) {
+        return;
+    }
+
+    const auto hosts = GetHostsState().Filter(fullyAnsweredNow);
+
+    LOG_DEBUG(
+        *ActorSystem,
+        NKikimrServices::NBS_PARTITION,
+        "%s NotifyBelated %s confirmed:%s uncertain:%s",
+        LogTitle.GetWithTime().c_str(),
+        ExtendedDebugState().c_str(),
+        hosts.Confirmed.Print().c_str(),
+        hosts.Uncertain.Print().c_str());
+
+    Bundle->NotifyBelated(hosts);
+}
+
+void TWriteRequestExecutor::ScheduleHedging(TDuration hedgingDelay)
+{
+    if (!hedgingDelay) {
+        return;
+    }
+
+    LOG_DEBUG(
+        *ActorSystem,
+        NKikimrServices::NBS_PARTITION,
+        "%s Schedule OnHedgingTimeout %s %s",
+        LogTitle.GetWithTime().c_str(),
+        ExtendedDebugState().c_str(),
+        FormatDuration(hedgingDelay).c_str());
+
+    DirectBlockGroup->Schedule(
+        hedgingDelay,
+        [weakSelf = weak_from_this()]()
+        {
+            if (auto self = weakSelf.lock()) {
+                self->OnHedgingTimeout();
+            }
+        });
+}
+
+void TWriteRequestExecutor::ScheduleRequestTimeout()
+{
+    if (!RequestTimeout) {
+        return;
+    }
+
+    LOG_DEBUG(
+        *ActorSystem,
+        NKikimrServices::NBS_PARTITION,
+        "%s Schedule OnRequestTimeout() %s",
+        LogTitle.GetWithTime().c_str(),
+        FormatDuration(RequestTimeout).c_str());
+
+    DirectBlockGroup->Schedule(
+        RequestTimeout,
+        [weakSelf = weak_from_this()]()
+        {
+            if (auto self = weakSelf.lock()) {
+                self->OnRequestTimeout();
+            }
+        });
+}
+
+void TWriteRequestExecutor::OnHedgingTimeout()
+{
+    LOG_DEBUG(
+        *ActorSystem,
+        NKikimrServices::NBS_PARTITION,
+        "%s OnHedgingTimeout %s",
+        LogTitle.GetWithTime().c_str(),
+        ExtendedDebugState().c_str());
+
+    if (IsReplied) {
+        return;
+    }
+
+    switch (WriteMode) {
+        case EWriteMode::IndirectWrite: {
+            MaybeSendAdditionalDirectWrites();
+            break;
+        }
+        case EWriteMode::DirectWrite: {
+            SendDirectWriteRequestsToHandoffs(GetQuorumDeficit());
+            break;
+        }
+    }
+}
+
+void TWriteRequestExecutor::OnRequestTimeout()
+{
+    LOG_WARN(
+        *ActorSystem,
+        NKikimrServices::NBS_PARTITION,
+        "%s Request timeout. %s",
+        LogTitle.GetWithTime().c_str(),
+        ExtendedDebugState().c_str());
+
+    if (IsReplied) {
+        return;
+    }
+
+    Reply(MakeError(E_TIMEOUT, "Write request timeout"));
+}
+
+bool TWriteRequestExecutor::IsQuorumReached() const
+{
+    return CompletedWrites.Count() >= QuorumDirectBlockGroupHostCount;
+}
+
+bool TWriteRequestExecutor::IsQuorumReachable() const
+{
+    auto maybeSuccess = VChunkConfig.GetDesiredPBuffers()
+                            .Union(VChunkConfig.GetSecondaryPBuffers())
+                            .Exclude(FailedWrites);
+
+    return maybeSuccess.Count() >= QuorumDirectBlockGroupHostCount;
+}
+
+size_t TWriteRequestExecutor::GetQuorumDeficit() const
+{
+    const size_t completedCount = CompletedWrites.Count();
+    if (completedCount >= QuorumDirectBlockGroupHostCount) {
+        return 0;
+    }
+    return QuorumDirectBlockGroupHostCount - completedCount;
+}
+
+THostMask TWriteRequestExecutor::GetRunningDirectWrites() const
+{
+    return RequestedDirectWrites.Exclude(CompletedWrites).Exclude(FailedWrites);
+}
+
+THostMask TWriteRequestExecutor::GetFullyAnsweredHosts() const
+{
+    const auto unansweredDirect =
+        RequestedDirectWrites.Exclude(AnsweredDirectWrites);
+    const auto unansweredIndirect =
+        RequestedIndirectWrites.Exclude(AnsweredIndirectWrites);
+
+    return RequestedDirectWrites.Union(RequestedIndirectWrites)
+        .Exclude(unansweredDirect)
+        .Exclude(unansweredIndirect);
+}
+
+TWriteHostsState TWriteRequestExecutor::GetHostsState() const
+{
+    const auto fullyAnswered = GetFullyAnsweredHosts();
+
+    return {
+        .Requested = RequestedDirectWrites.Union(RequestedIndirectWrites),
+        .WithCopy = CompletedWrites,
+        .Confirmed = fullyAnswered.Exclude(UncertainWrites),
+        .Uncertain = fullyAnswered.LogicalAnd(UncertainWrites)};
+}
+
+TString TWriteRequestExecutor::ExtendedDebugState() const
+{
+    TStringBuilder result;
+    result << "d:" << RequestedDirectWrites.Print();
+    result << " i:" << IndirectCoordinator.Print()
+           << RequestedIndirectWrites.Print();
+    result << " c:" << CompletedWrites.Print();
+    result << " f:" << FailedWrites.Print();
+    result << " u:" << UncertainWrites.Print();
+    return result;
+}
+
+TString TWriteRequestExecutor::PrintHostAndNode(THostIndex host) const
+{
+    return PrintHostAndNodeId(host, DirectBlockGroup->GetNodeId(host));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TWriteRequestExecutorPtr CreateWriteRequestExecutor(
+    NActors::TActorSystem* const actorSystem,
+    const TLogTitle& logTitle,
+    const TVChunkConfig& vChunkConfig,
+    IDirectBlockGroupPtr directBlockGroup,
+    std::shared_ptr<TWriteRequestBundle> bundle)
+{
+    return std::make_shared<TWriteRequestExecutor>(
+        actorSystem,
+        logTitle,
+        vChunkConfig,
+        std::move(directBlockGroup),
+        std::move(bundle));
+}
 
 }   // namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect

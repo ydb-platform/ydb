@@ -6,6 +6,8 @@
 using namespace NYdb;
 using namespace NYdb::NTable;
 
+constexpr size_t BULK_UPSERT_BATCH_SIZE = 1000;
+
 struct TRunArgs {
     TDriver Driver;
     std::string Path;
@@ -32,7 +34,9 @@ struct TStatistic {
 
 TRunArgs GetRunArgs();
 TStatus CreateTable(TTableClient& client, const std::string& table);
-TStatistic GetLogBatch(uint64_t logOffset, std::vector<TLogMessage>& logBatch, uint32_t lastNumber);
+TStatistic GetLogBatch(uint64_t logOffset, std::vector<TLogMessage>& logBatch, uint32_t lastNumber,
+    size_t batchSize = BULK_UPSERT_BATCH_SIZE);
+TValue BuildLogBatchValue(const std::vector<TLogMessage>& logBatch);
 TStatus WriteLogBatch(TTableClient& tableClient, const std::string& table, const std::vector<TLogMessage>& logBatch,
                    const TRetryOperationSettings& retrySettings);
 TStatistic Select(TTableClient& client, const std::string& path);

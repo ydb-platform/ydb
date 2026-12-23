@@ -1,13 +1,18 @@
 #pragma once
 
+#include <yql/essentials/core/project_settings/yql_project_settings.h>
+
+#include <yql/essentials/sql/settings/flags/flags.h>
 #include <yql/essentials/core/pg_settings/guc_settings.h>
 #include <yql/essentials/public/langver/yql_langver.h>
+#include <yql/essentials/public/sql_meta/statement_kind.h>
 #include <yql/essentials/public/udf_meta/udf_meta.h>
 
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/map.h>
 #include <util/generic/maybe.h>
+#include <util/generic/set.h>
 #include <util/generic/vector.h>
 
 namespace google::protobuf { // NOLINT(readability-identifier-naming)
@@ -20,7 +25,13 @@ class IAutoParamBuilderFactory;
 } // namespace NYql
 
 namespace NSQLTranslation {
+
+// Provider pragmas have a provider or cluster prefix. SQL pragmas have no prefix,
+// except for the case-insensitive "yson." prefix.
+bool IsTranslatorLevelPragma(TStringBuf name);
+
 constexpr const size_t SQL_MAX_PARSER_ERRORS = 100;
+constexpr const size_t SQL_MAX_PARSE_TREE_DEPTH = 4096;
 
 enum class ESqlMode {
     QUERY = 0,
@@ -111,6 +122,7 @@ struct TTranslationSettings {
     TString File;
     bool EnableGenericUdfs;
     ui16 SyntaxVersion;
+    TMaybe<TString> Syntax;
     bool AnsiLexer;
     bool Antlr4Parser; // TODO(YQL-19017): remove.
     bool PgParser;
@@ -120,13 +132,16 @@ struct TTranslationSettings {
     bool PGDisable;
     bool WarnOnV0;
     bool TestAntlr4; // TODO(YQL-19017): remove.
+    TMaybe<size_t> MaxParseTreeDepth;
+    ui32 GroupByLimit = 64;
+    ui32 GroupByCubeLimit = 5;
     ISqlFeaturePolicy::TPtr V0WarnAsError;
     ISqlFeaturePolicy::TPtr DqDefaultAuto;
     ISqlFeaturePolicy::TPtr BlockDefaultAuto;
     bool AssumeYdbOnClusterWithSlash;
     TString DynamicClusterProvider;
     TString FileAliasPrefix;
-    const NYql::IUdfMeta* UdfMeta = nullptr;
+    const NYql::TUdfMeta* UdfMeta = nullptr;
 
     TVector<ui32> PgParameterTypeOids;
     bool AutoParametrizeEnabled = false;
@@ -140,7 +155,17 @@ struct TTranslationSettings {
     NYql::IAutoParamBuilderFactory* AutoParamBuilderFactory = nullptr;
     bool EmitReadsForExists = true;
     bool AlwaysAllowExports = false;
+    // Unset allows all kinds; an empty set allows only unclassified statements (queries, pragmas, etc.).
+    TMaybe<TSet<NYql::EStatementKind>> AllowedStatementKinds;
     bool IsReplay = false;
+    bool AllowTablesFunction = false;
+
+    bool ValidateViewStatement = true;
+
+    TVector<TString> ExtraSystemColumnPrefixes;
+
+    bool StrictConfigValidation = false;
+    NYql::TProjectSettings ProjectSettings;
 };
 
 struct TParsedSettings {
@@ -148,6 +173,7 @@ struct TParsedSettings {
     bool HasSyntaxV1 = false;
     bool HasAnsiLexer = false;
     bool HasPgParser = false;
+    TMaybe<TString> Syntax;
 
     bool ApplyTo(TTranslationSettings& settings, NYql::TIssues& issues) const;
 };
@@ -155,5 +181,7 @@ struct TParsedSettings {
 bool ParseTranslationSettingsFromComments(const TString& query, TParsedSettings& parsed, NYql::TIssues& issues);
 
 bool ParseTranslationSettings(const TString& query, TTranslationSettings& settings, NYql::TIssues& issues);
+
+void ParseTranslationSettings(const TExtendedSqlFlags& flags, TTranslationSettings& settings);
 
 } // namespace NSQLTranslation

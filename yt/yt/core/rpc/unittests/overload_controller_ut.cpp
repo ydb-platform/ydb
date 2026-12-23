@@ -36,7 +36,7 @@ public:
         return true;
     }
 
-    NThreading::TThreadId GetThreadId() const override
+    TThreadId GetThreadId() const override
     {
         return {};
     }
@@ -51,8 +51,8 @@ public:
 
 struct TMethodInfo
 {
-    TString Service;
-    TString Method;
+    std::string Service;
+    std::string Method;
     double WaitingTimeoutFraction = 0;
 };
 
@@ -60,14 +60,14 @@ using TMethodInfoList = std::vector<TMethodInfo>;
 
 constexpr auto MeanWaitTimeThreshold = TDuration::MilliSeconds(20);
 
-TOverloadControllerConfigPtr CreateConfig(const THashMap<TString, TMethodInfoList>& schema)
+TOverloadControllerConfigPtr CreateConfig(const THashMap<std::string, TMethodInfoList>& schema)
 {
     auto config = New<TOverloadControllerConfig>();
     config->Enabled = true;
 
     for (const auto& [trackerName, methods] : schema) {
         TOverloadTrackerConfig trackerConfig(EOverloadTrackerConfigType::MeanWaitTime);
-        auto trackerMeanWaitTimeConfig = trackerConfig.TryGetConcrete<TOverloadTrackerMeanWaitTimeConfig>();
+        auto trackerMeanWaitTimeConfig = trackerConfig.GetConcrete<TOverloadTrackerMeanWaitTimeConfig>();
 
         for (const auto& methodInfo : methods) {
             {
@@ -94,7 +94,7 @@ TOverloadControllerConfigPtr CreateConfig(const THashMap<TString, TMethodInfoLis
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TOverloadControllerTest, TestOverloadsRequests)
+TEST(TOverloadControllerTest, OverloadsRequests)
 {
     auto controller = CreateOverloadController(New<TOverloadControllerConfig>());
     auto mockInvoker = New<TMockInvoker>();
@@ -140,7 +140,7 @@ TEST(TOverloadControllerTest, TestOverloadsRequests)
     }
 }
 
-TEST(TOverloadControllerTest, TestNoOverloads)
+TEST(TOverloadControllerTest, NoOverloads)
 {
     auto controller = CreateOverloadController(New<TOverloadControllerConfig>());
     auto mockInvoker = New<TMockInvoker>();
@@ -168,7 +168,7 @@ TEST(TOverloadControllerTest, TestNoOverloads)
     }
 }
 
-TEST(TOverloadControllerTest, TestTwoInvokersSameMethod)
+TEST(TOverloadControllerTest, TwoInvokersSameMethod)
 {
     auto controller = CreateOverloadController(New<TOverloadControllerConfig>());
     auto mockInvoker1 = New<TMockInvoker>();
@@ -214,7 +214,7 @@ TEST(TOverloadControllerTest, TestTwoInvokersSameMethod)
     }
 }
 
-TEST(TOverloadControllerTest, TestCongestionWindow)
+TEST(TOverloadControllerTest, CongestionWindow)
 {
     auto controller = CreateOverloadController(New<TOverloadControllerConfig>());
     auto mockInvoker = New<TMockInvoker>();
@@ -269,7 +269,7 @@ TEST(TOverloadControllerTest, TestCongestionWindow)
     }
 }
 
-TEST(TOverloadControllerTest, TestCongestionWindowTwoTrackers)
+TEST(TOverloadControllerTest, CongestionWindowTwoTrackers)
 {
     auto controller = CreateOverloadController(New<TOverloadControllerConfig>());
     auto mockInvoker1 = New<TMockInvoker>();
@@ -308,7 +308,7 @@ TEST(TOverloadControllerTest, TestCongestionWindowTwoTrackers)
     }
 }
 
-TEST(TOverloadControllerTest, TestCongestionWindowTwoInstancies)
+TEST(TOverloadControllerTest, CongestionWindowTwoInstancies)
 {
     auto controller = CreateOverloadController(New<TOverloadControllerConfig>());
     auto observer1 = controller->CreateGenericWaitTimeObserver("Mock", "Mock.1");

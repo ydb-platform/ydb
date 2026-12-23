@@ -25,7 +25,9 @@ class TBlobStorageGroupCollectGarbageRequest : public TBlobStorageGroupRequestAc
     const bool Hard;
     const bool Collect;
     const bool Decommission;
+    const ui64 DecommissionTabletId;
     const bool IgnoreBlock;
+    const TWriteSource WriteSource;
 
     TGroupQuorumTracker QuorumTracker;
 
@@ -107,7 +109,7 @@ class TBlobStorageGroupCollectGarbageRequest : public TBlobStorageGroupRequestAc
     }
 
     void ReplyAndDie(NKikimrProto::EReplyStatus status) override {
-        auto result = std::make_unique<TEvBlobStorage::TEvCollectGarbageResult>(status, TabletId, RecordGeneration,
+        auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbageResult>(status, TabletId, RecordGeneration,
             PerGenerationCounter, Channel);
         result->ErrorReason = ErrorReason;
         DSP_LOG_LOG_S(status == NKikimrProto::OK ? NLog::PRI_INFO : NLog::PRI_NOTICE, "DSPC02", "Result# " << result->Print(false));
@@ -117,7 +119,8 @@ class TBlobStorageGroupCollectGarbageRequest : public TBlobStorageGroupRequestAc
     void SendCollectGarbageRequest(const TVDiskID& vdiskId) {
         const ui64 cookie = TVDiskIdShort(vdiskId).GetRaw();
         auto msg = std::make_unique<TEvBlobStorage::TEvVCollectGarbage>(TabletId, RecordGeneration, PerGenerationCounter,
-            Channel, Collect, CollectGeneration, CollectStep, Hard, Keep.get(), DoNotKeep.get(), vdiskId, Deadline);
+            Channel, Collect, CollectGeneration, CollectStep, Hard, Keep.get(), DoNotKeep.get(), vdiskId, Deadline,
+            WriteSource);
         if (IgnoreBlock) {
             msg->Record.SetIgnoreBlock(true);
         }
@@ -127,10 +130,11 @@ class TBlobStorageGroupCollectGarbageRequest : public TBlobStorageGroupRequestAc
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartCollectGarbage;
-        auto ev = std::make_unique<TEvBlobStorage::TEvCollectGarbage>(TabletId, RecordGeneration, PerGenerationCounter,
-            Channel, Collect, CollectGeneration, CollectStep, Keep.release(), DoNotKeep.release(), Deadline, false, Hard,
-            IgnoreBlock);
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbage>(TabletId, RecordGeneration, PerGenerationCounter,
+            Channel, Collect, CollectGeneration, CollectStep, Keep.release(), DoNotKeep.release(), Deadline, false, WriteSource,
+            Hard, IgnoreBlock);
         ev->RestartCounter = counter;
+        ev->DecommissionTabletId = DecommissionTabletId;
         ev->Decommission = Decommission;
         return ev;
     }
@@ -158,7 +162,9 @@ public:
         , Hard(params.Common.Event->Hard)
         , Collect(params.Common.Event->Collect)
         , Decommission(params.Common.Event->Decommission)
+        , DecommissionTabletId(params.Common.Event->DecommissionTabletId)
         , IgnoreBlock(params.Common.Event->IgnoreBlock)
+        , WriteSource(params.Common.Event->WriteSource)
         , QuorumTracker(Info.Get())
     {}
 
@@ -187,7 +193,12 @@ public:
         }
 
         for (const auto& vdisk : Info->GetVDisks()) {
-            SendCollectGarbageRequest(Info->GetVDiskId(vdisk.OrderNumber));
+            const auto vd = Info->GetVDiskId(vdisk.OrderNumber);
+            if (!Info->IsWriteTargetRealm(vd.FailRealm)) {
+                QuorumTracker.ExcludeDisk(vd);
+                continue;
+            }
+            SendCollectGarbageRequest(vd);
         }
 
         Become(&TBlobStorageGroupCollectGarbageRequest::StateWait);

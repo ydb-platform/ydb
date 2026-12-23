@@ -26,10 +26,12 @@ SRCS(
 
 PEERDIR(
     library/cpp/protobuf/runtime
+    library/cpp/svnversion
     library/cpp/type_info
     library/cpp/threading/future
     library/cpp/yson/node
     yt/cpp/mapreduce/interface/logging
+    yt/cpp/mapreduce/interface/raw_io_interface
     yt/yt_proto/yt/formats
     yt/yt/library/tvm
     yt/yt/core

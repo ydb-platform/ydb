@@ -176,5 +176,6 @@ message TEphemeralInputFields {
         Rack = 0;
         Body = 1;
         Disk = 2;
+        Disk_Scope = 3; // YAML enum matching ignores case but preserves the underscore in disk_scope.
     }
 }

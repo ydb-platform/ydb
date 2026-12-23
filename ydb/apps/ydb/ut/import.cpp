@@ -528,6 +528,9 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/source/create_external_data_source.sql");
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/source/create_external_data_source.sql.sha256");
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/skip_source/create_external_data_source.sql");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/table/create_external_table.sql");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/table/create_external_table.sql.sha256");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/skip_table/create_external_table.sql");
 
         const TString s3Endpoint = GetS3Endpoint();
 
@@ -544,6 +547,7 @@ Y_UNIT_TEST_SUITE(ImportTest) {
                 .ExpectItem("source/prefix/keep", expected + "/keep")
                 .ExpectItem("source/prefix/nested/coord", expected + "/nested/coord")
                 .ExpectItem("source/prefix/nested/source", expected + "/nested/source")
+                .ExpectItem("source/prefix/nested/table", expected + "/nested/table")
                 .ExpectItem("source/prefix/report", expected + "/report")
                 .ExpectItem("source/prefix/updates", expected + "/updates")
                 .ExpectItem("source/standalone", "/test_database/import-root/renamed");

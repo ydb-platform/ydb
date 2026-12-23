@@ -11827,7 +11827,11 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         TMonDiagnosticsTest test;
         const TString query = TStringBuilder() << "page=NodeInfo&node=" << test.Runtime.GetNodeId(0);
         for (const auto& [limit, count] : TVector<std::pair<TString, size_t>>{
-                {"", 3}, {"&tablets=1", 1}, {"&tablets=0", 0}, {"&tablets=100", 3}}) {
+                {"", 3},
+                {"&tablets=1", 1},
+                {"&tablets=0", 0},
+                {"&tablets=100", 3},
+        }) {
             const TString html = test.Html(query + limit);
             const TString link = ExtractMonLinkQuery(html, "JSON");
             UNIT_ASSERT_STRING_CONTAINS(link, TStringBuilder() << "TabletID=" << test.HiveTablet);
@@ -11858,11 +11862,23 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
     Y_UNIT_TEST(TestMonEventsLinkLimit) {
         TMonDiagnosticsTest test;
-        for (const TString& limit : {"", "&max=1", "&max=0", "&max=1024"}) {
-            for (const TString& sourceKind : {"", "&kind=node", "&kind=tablet"}) {
+        for (const TString& limit : {
+                "",
+                "&max=1",
+                "&max=0",
+                "&max=1024",
+        }) {
+            for (const TString& sourceKind : {
+                    "",
+                    "&kind=node",
+                    "&kind=tablet",
+            }) {
                 const TString html = test.Html("page=Events" + sourceKind + limit);
                 for (const auto& [label, targetKind] : TVector<std::pair<TString, TString>>{
-                        {"all", ""}, {"nodes", "&kind=node"}, {"tablets", "&kind=tablet"}}) {
+                        {"all", ""},
+                        {"nodes", "&kind=node"},
+                        {"tablets", "&kind=tablet"},
+                }) {
                     const TString link = ExtractMonLinkQuery(html, label);
                     UNIT_ASSERT_VALUES_EQUAL(link, TStringBuilder() << "TabletID=" << test.HiveTablet
                         << "&page=Events" << targetKind << limit);

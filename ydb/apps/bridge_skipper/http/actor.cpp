@@ -66,7 +66,7 @@ void Respond(NActors::TActorSystem* system, NActors::TActorId recipient, ui64 co
     }
     auto outgoing = request->CreateResponse(::ToString(response.Status), TString(StatusText(response.Status)), headers,
         request->Method == "HEAD" ? TString() : response.Body);
-    system->Send(new NActors::IEventHandle(recipient, {}, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(std::move(outgoing)), 0, cookie));
+    system->Send(NActors::IEventHandle::Create(recipient, {}, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(std::move(outgoing)), 0, cookie));
 }
 
 TStringBuf HeaderValue(TStringBuf value) {
@@ -175,8 +175,8 @@ public:
             return;
         }
         Controller = *controller;
-        Send(Controller, new TEvSkipper::TEvCommand(std::move(Command)), NActors::IEventHandle::FlagTrackDelivery, 1);
-        Schedule(TDuration::Seconds(15), new NActors::TEvents::TEvWakeup());
+        Send(Controller, NActors::NewEvent<TEvSkipper::TEvCommand>(std::move(Command)), NActors::IEventHandle::FlagTrackDelivery, 1);
+        Schedule(TDuration::Seconds(15), NActors::NewEvent<NActors::TEvents::TEvWakeup>());
     }
 
 private:
@@ -228,7 +228,7 @@ public:
     }
 
     void Bootstrap() {
-        Send(Proxy, new NHttp::TEvHttpProxy::TEvRegisterHandler("/", SelfId()));
+        Send(Proxy, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/", SelfId()));
         Become(&TThis::StateWork);
     }
 
@@ -259,7 +259,7 @@ private:
     }
 
     void Ready(TEvSkipper::TEvReady::TPtr& ev) {
-        Send(ev->Sender, new TEvSkipper::TEvReadyAck(), 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<TEvSkipper::TEvReadyAck>(), 0, ev->Cookie);
     }
 
     STRICT_STFUNC(StateWork,

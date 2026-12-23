@@ -613,6 +613,20 @@ Y_UNIT_TEST(MergeWithFirstEmpty) {
     CheckConstraint<TSortedConstraintNode>(exprRoot, "Merge", "Sorted(key[asc])");
 }
 
+Y_UNIT_TEST(MergeWithAllInputsEmpty) {
+    const TStringBuf program = R"((
+        (let sink (DataSink 'result))
+        (let empty (List (ListType (StructType '('key (DataType 'String))))))
+        (let sorted (Sort empty (Bool 'true) (lambda '(item) (Member item 'key))))
+        (let merged (Merge empty sorted))
+        (let world (Write! world sink (Key) merged '()))
+        (return (Commit! world sink))
+    ))";
+    TExprContext exprCtx;
+    const auto root = ParseAndAnnotate(program, exprCtx);
+    CheckConstraint<TSortedConstraintNode>(root, "Merge", "Sorted(key[asc])");
+}
+
 Y_UNIT_TEST(MergeWithCloneColumns) {
     const auto s = R"((
             (let res (DataSink 'result))
@@ -4209,6 +4223,109 @@ Y_UNIT_TEST(HoppingWindowNegative) {
 
         TExprContext exprCtx;
         ParseAndAnnotate(s, exprCtx, {.ExpectedError = "HoppingWindow time extractor does not match assigned event time"});
+    }
+}
+
+Y_UNIT_TEST(IfOptionalContainer) {
+    for (const auto* items : {
+             "(Uniq empty)",
+             "(ToDict empty (lambda '(x) x) (lambda '(x) x) '('One 'Hashed))",
+             "(ToDict empty (lambda '(x) x) (lambda '(x) (Void)) '('One 'Hashed))",
+         }) {
+        const TString program = Sprintf(R"((
+            (let sink (DataSink 'result))
+            (let empty (List (ListType (DataType 'String))))
+            (let value (Just %s))
+            (let result (If (Bool 'false) (Nothing (TypeOf value)) value))
+            (let world (Write! world sink (Key) result '()))
+            (return (Commit! world sink))
+        ))", items);
+        TExprContext exprCtx;
+        ParseAndAnnotate(program, exprCtx, {.EnableOptimization = true});
+    }
+}
+
+Y_UNIT_TEST(IfEmptyBranchSortOrder) {
+    struct TCase {
+        const char* Branches;
+        TStringBuf ExpectedSort;
+        bool Optimize = false;
+        const char* Predicate = "(Bool 'true)";
+    };
+    const std::array cases = {
+        TCase{.Branches = "sorted empty", .ExpectedSort = "Sorted(/[asc])"},
+        TCase{.Branches = "empty sorted", .ExpectedSort = "Sorted(/[asc])"},
+        TCase{.Branches = "sorted sorted", .ExpectedSort = "Sorted(/[asc])"},
+        TCase{.Branches = "sorted descending", .ExpectedSort = ""},
+        TCase{.Branches = "descending empty", .ExpectedSort = "Sorted(/[desc])"},
+        TCase{.Branches = "sorted nonempty", .ExpectedSort = ""},
+        TCase{.Branches = "nonempty sorted", .ExpectedSort = ""},
+        TCase{.Branches = "ordered empty", .ExpectedSort = "Sorted(/[asc])"},
+        TCase{.Branches = "sorted ordered", .ExpectedSort = "Sorted(/[asc])"},
+        TCase{.Branches = "descending ordered", .ExpectedSort = ""},
+        TCase{.Branches = "ordered descending", .ExpectedSort = ""},
+        TCase{.Branches = "empty empty", .ExpectedSort = ""},
+        TCase{.Branches = "sortedUniq empty", .ExpectedSort = "Sorted(/[asc])", .Optimize = true},
+        TCase{.Branches = "sortedUniq descending", .ExpectedSort = "Sorted(/[asc])", .Optimize = true},
+        TCase{.Branches = "(If (Bool 'true) empty sorted) empty", .ExpectedSort = "Sorted(/[asc])", .Optimize = true, .Predicate = "(Parameter 'p (DataType 'Bool))"},
+        TCase{.Branches = "(If (Bool 'false) descending empty) empty", .ExpectedSort = "Sorted(/[desc])", .Optimize = true, .Predicate = "(Parameter 'p (DataType 'Bool))"},
+    };
+    for (const auto& [branches, expected, optimize, predicate] : cases) {
+        const TString program = Sprintf(R"((
+            (let sink (DataSink 'result))
+            (let empty (List (ListType (DataType 'String))))
+            (let nonempty (AsList (String 'value)))
+            (let ordered (Sort nonempty (Bool 'true) (lambda '(item) item)))
+            (let sorted (Sort empty (Bool 'true) (lambda '(item) item)))
+            (let sortedUniq (Sort (Uniq empty) (Bool 'true) (lambda '(item) item)))
+            (let descending (Sort empty (Bool 'false) (lambda '(item) item)))
+            (let result (If %s %s))
+            (let world (Write! world sink (Key) result '()))
+            (return (Commit! world sink))
+        ))", predicate, branches);
+        TExprContext exprCtx;
+        const auto root = ParseAndAnnotate(program, exprCtx, {.EnableOptimization = optimize});
+        if (optimize) {
+            const auto write = FindNode(root, [](const TExprNode::TPtr& node) { return node->IsCallable("ResWrite!"); });
+            UNIT_ASSERT(write);
+            CheckConstraint<TEmptyConstraintNode>(*write->Child(3), "Empty");
+            CheckConstraint<TSortedConstraintNode>(*write->Child(3), expected);
+        } else {
+            CheckConstraint<TSortedConstraintNode>(root, "If", expected);
+        }
+    }
+}
+
+Y_UNIT_TEST(IfPreservesSortedAndChopped) {
+    struct TCase {
+        const char* Selected;
+        const char* Fallback;
+        TStringBuf ExpectedSort;
+    };
+    const std::array cases = {
+        TCase{.Selected = "grouped", .Fallback = "grouped", .ExpectedSort = "Sorted(key[asc])"},
+        TCase{.Selected = "empty", .Fallback = "grouped", .ExpectedSort = "Sorted(key[asc])"},
+        TCase{.Selected = "sorted", .Fallback = "grouped", .ExpectedSort = "Sorted(key[asc])"},
+        TCase{.Selected = "empty", .Fallback = "chopped", .ExpectedSort = ""},
+    };
+    for (const auto& [selected, fallback, expectedSort] : cases) {
+        const TString program = Sprintf(R"((
+            (let sink (DataSink 'result))
+            (let empty (List (ListType (StructType '('key (DataType 'String))))))
+            (let sorted (AssumeSorted empty (Bool 'true) (lambda '(row) (Member row 'key))))
+            (let grouped (AssumeChopped sorted '('key)))
+            (let chopped (AssumeChopped empty '('key)))
+            (let folded (If (Bool 'true) %s %s))
+            (let result (If (Parameter 'p (DataType 'Bool)) folded empty))
+            (let world (Write! world sink (Key) result '()))
+            (return (Commit! world sink))
+        ))", selected, fallback);
+        TExprContext exprCtx;
+        const auto root = ParseAndAnnotate(program, exprCtx, {.EnableOptimization = true});
+        const auto write = FindNode(root, [](const TExprNode::TPtr& node) { return node->IsCallable("ResWrite!"); });
+        UNIT_ASSERT(write);
+        CheckConstraint<TSortedConstraintNode>(*write->Child(3), expectedSort);
+        CheckConstraint<TChoppedConstraintNode>(*write->Child(3), "Chopped((key))");
     }
 }
 

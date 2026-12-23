@@ -124,7 +124,7 @@ private:
     void PrepareToProcess();
     TString GetEstimationsInfo() const;
 
-    NYql::NDqProto::TDqTask* SerializeTaskForExecution(const TTask& task);
+    NYql::NDqProto::TDqTask* SerializeTaskForExecution(const TTask& task, NYql::NDqProto::TDqTask* sharedProgram = nullptr);
     std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> SerializeRequest(const TRequestData& requestData);
     ui32 CalcSendMessageFlagsForNode(ui32 nodeId);
 

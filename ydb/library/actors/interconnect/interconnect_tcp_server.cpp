@@ -29,7 +29,7 @@ namespace NActors {
     }
 
     TAutoPtr<IEventHandle> TInterconnectListenerTCP::AfterRegister(const TActorId& self, const TActorId& parentId) {
-        return new IEventHandle(self, parentId, new TEvents::TEvBootstrap, 0);
+        return IEventHandle::Create(self, parentId, NActors::NewEvent<TEvents::TEvBootstrap>(), 0);
     }
 
     void TInterconnectListenerTCP::Die(const TActorContext& ctx) {
@@ -90,14 +90,14 @@ namespace NActors {
                     {"address", Address.data()},
                     {"port", Port});
                 Listener.Reset();
-                Become(&TThis::Initial, TDuration::Seconds(1), new TEvents::TEvBootstrap);
+                Become(&TThis::Initial, TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvBootstrap>());
                 return;
             }
         }
         if (const auto& callback = ProxyCommonCtx->InitWhiteboard) {
             callback(Port, TActivationContext::ActorSystem());
         }
-        const bool success = ctx.Send(MakePollerActorId(), new TEvPollerRegister(Listener, SelfId(), {}));
+        const bool success = ctx.Send(MakePollerActorId(), NActors::NewEvent<TEvPollerRegister>(Listener, SelfId(), TActorId{}));
         Y_ABORT_UNLESS(success);
         Become(&TThis::Listen);
     }
@@ -129,7 +129,7 @@ namespace NActors {
                     {"port", Port});
                 Listener.Reset();
                 PollerToken.Reset();
-                Become(&TThis::Initial, TDuration::Seconds(1), new TEvents::TEvBootstrap);
+                Become(&TThis::Initial, TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvBootstrap>());
             } else if (PollerToken && PollerToken->RequestReadNotificationAfterWouldBlock()) {
                 continue;
             }

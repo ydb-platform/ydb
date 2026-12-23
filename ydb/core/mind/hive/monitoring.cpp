@@ -6501,7 +6501,7 @@ private:
 public:
     void Bootstrap(const TActorContext& ctx) {
         ctx.Send(Hive->SelfId(), Event.Release());
-        Become(&TThis::StateWork, ctx, TDuration::Seconds(30), new TEvents::TEvWakeup());
+        Become(&TThis::StateWork, ctx, TDuration::Seconds(30), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 };
 

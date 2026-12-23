@@ -193,6 +193,7 @@ public:
         Functions_["Head"] = &TCallableConstraintTransformer::FromFirst<TEmptyConstraintNode, TVarIndexConstraintNode, TMultiConstraintNode>;
         Functions_["Last"] = &TCallableConstraintTransformer::FromFirst<TEmptyConstraintNode, TVarIndexConstraintNode, TMultiConstraintNode>;
         Functions_["Reverse"] = &TCallableConstraintTransformer::ReverseWrap;
+        Functions_["Uniq"] = &TCallableConstraintTransformer::FromFirst<TEmptyConstraintNode>;
         Functions_["Replicate"] = &TCallableConstraintTransformer::FromFirst<TVarIndexConstraintNode, TMultiConstraintNode>;
         Functions_["AddMember"] = &TCallableConstraintTransformer::AddMemberWrap;
         Functions_["RemoveMember"] = &TCallableConstraintTransformer::RemoveMemberWrap;
@@ -1445,7 +1446,15 @@ private:
 
     template <bool Union>
     TStatus MergeWrap(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) const {
-        if (auto sort = MakeCommonConstraint<TSortedConstraintNode>(input, 0, ctx)) {
+        // Only inputs that can contribute rows determine the merge order.
+        std::vector<const TConstraintSet*> sources;
+        sources.reserve(input->ChildrenSize());
+        for (const auto& child : input->Children()) {
+            if (!child->GetConstraint<TEmptyConstraintNode>()) {
+                sources.push_back(&child->GetConstraintSet());
+            }
+        }
+        if (auto sort = sources.empty() ? MakeCommonConstraint<TSortedConstraintNode>(input, 0, ctx) : TSortedConstraintNode::MakeCommon(sources, ctx)) {
             if (Union && input->ChildrenSize() > 1) {
                 // Check and exclude modified keys from final constraint
                 const auto resultItemType = input->GetTypeAnn()->Cast<TListExprType>()->GetItemType();

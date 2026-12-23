@@ -108,8 +108,8 @@ struct TQueryCacheReadOptions {
 
 struct TQueryCacheRead {
     TQueryCacheRecord Record;
-    // V1 reports size on lookup. V2 publishes its gauges under the cache lock on mutation.
-    std::optional<size_t> Entries;
+    // V1 returns a size snapshot. V2 publishes its gauges on mutation.
+    size_t Entries = 0;
     ui64 Bytes = 0;
     bool CountWarmup = false;
 };
@@ -212,8 +212,11 @@ public:
     virtual bool SupportsPreCboCache() const { return false; }
     virtual bool SupportsGenericPlans() const = 0;
 
-    // V2 counts AccessCount itself; for V1 the session counts, as before.
+    // V2 owns per-entry access counts and cache metrics. V1 leaves both to its callers.
     virtual bool CountsAccesses() const { return false; }
+
+    // Only completed lookups are reported. A session probe may be retried by the compile service.
+    virtual void ReportLookup(const TKqpDbCountersPtr&, bool /*hit*/) const {}
 
     virtual TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write = {}) = 0;
 

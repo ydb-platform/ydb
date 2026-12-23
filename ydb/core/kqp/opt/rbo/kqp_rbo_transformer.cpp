@@ -1017,6 +1017,7 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     // When a full join needs filter inlining, expand it before pruning and
     // read pushdown while both input keys are still available.
     TVector<std::unique_ptr<IRule>> fullJoinFilterRules;
+    fullJoinFilterRules.emplace_back(std::make_unique<TSimplifyJoinFiltersRule>());
     fullJoinFilterRules.emplace_back(std::make_unique<TInlineJoinFiltersRule>(/*fullJoinsOnly=*/true));
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Inline full join filters", std::move(fullJoinFilterRules)));
 
@@ -1098,6 +1099,8 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     logicalStage_I_Rules.emplace_back(std::make_unique<TExtractJoinExpressionsRule>());
     logicalStage_I_Rules.emplace_back(std::make_unique<TExtractCommonConjunctsRule>());
     logicalStage_I_Rules.emplace_back(std::make_unique<TPushFilterIntoJoinRule>());
+    // Constant folding can expose more literal predicates before pushdown and synthetic key generation.
+    logicalStage_I_Rules.emplace_back(std::make_unique<TSimplifyJoinFiltersRule>());
     logicalStage_I_Rules.emplace_back(std::make_unique<TPushSimpleJoinFilterRule>());
     logicalStage_I_Rules.emplace_back(std::make_unique<TPushFilterUnderMapRule>());
     logicalStage_I_Rules.emplace_back(std::make_unique<TPushFilterThroughAggregateRule>());
@@ -1199,6 +1202,14 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
 
     // Cast the final join keys on their producers before deriving input distributions.
     RBO.AddStage(std::make_unique<TMaterializeJoinKeyCastsStage>());
+
+    // Share the remaining scans only after index and lookup selection.
+    // Materialized lookup joins can share a transaction result even without multi-output channels.
+    const bool materializeLookups = (KqpCtx.IsDataQuery() || KqpCtx.IsGenericQuery())
+        && !KqpCtx.Config->GetEnableKqpDataQueryStreamIdxLookupJoin();
+    if (allowChannelSpilling || materializeLookups) {
+        RBO.AddStage(std::make_unique<TShareRowReadsStage>(allowChannelSpilling));
+    }
 
     // Assign physical stages.
     RBO.AddStage(std::make_unique<TAssignStagesStage>());

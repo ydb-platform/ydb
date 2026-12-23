@@ -1,5 +1,7 @@
 # Изменение владельца базы данных
 
+{% include [alter-database-experimental-warning](../../../../_includes/alter-database-experimental-warning.md) %}
+
 Изменяет владельца базы данных. Выполнить операцию может только администратор базы данных.
 
 ## Синтаксис

@@ -1,4 +1,5 @@
 #include "dst_alterer.h"
+#include "dst_scheme_tx_actor.h"
 #include "logging.h"
 #include "private_events.h"
 #include "schema_sync.h"
@@ -11,7 +12,6 @@
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
-#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 
@@ -21,35 +21,25 @@ namespace NKikimr::NReplication::NController {
 
 using namespace NSchemeShard;
 
-class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
-    void AllocateTxId() {
-        TxId = 0;
-        WaitingForCompletion = false;
-        Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId);
-        Become(&TThis::StateAllocateTxId);
-    }
+class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
+    friend class TDstSchemeTxActor<TDstAlterer>;
 
-    STATEFN(StateAllocateTxId) {
-        YDB_LOG_CREATE_CONTEXT(LogPrefix,
-            {"actorState","StateAllocateTxId"});
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvTxUserProxy::TEvAllocateTxIdResult, Handle);
-        default:
-            return StateBase(ev);
-        }
-    }
-
-    void Handle(TEvTxUserProxy::TEvAllocateTxIdResult::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
-
-        TxId = ev->Get()->TxId;
-        PipeCache = ev->Get()->Services.LeaderPipeCache;
+    void OnTxIdAllocated() {
         if (Kind == TReplication::ETargetKind::Topic) {
-            DescribeTopic(false);
-        } else {
-            AlterDst();
+            return DescribeTopic(false);
         }
+
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetInternal(true);
+        if (ReplicationPathId) {
+            ReplicationPathId.ToProto(tx.MutableExpectedReplicationOwnerPathId());
+        }
+
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+        auto& alter = *tx.MutableAlterTable();
+        DstPathId.ToProto(alter.MutablePathId());
+        alter.MutableReplicationConfig()->SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
+        ExecuteSchemeTx(tx);
     }
 
     void DescribeTopic(bool checkOwnership) {
@@ -116,11 +106,12 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             }
         }
 
-        TopicTx.Clear();
-        TopicTx.SetWorkingDir(TString(ExtractParent(record.GetPath())));
-        TopicTx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup);
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetInternal(true);
+        tx.SetWorkingDir(TString(ExtractParent(record.GetPath())));
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup);
 
-        auto& alter = *TopicTx.MutableAlterPersQueueGroup();
+        auto& alter = *tx.MutableAlterPersQueueGroup();
         alter.SetName(desc.GetSelf().GetName());
         alter.SetPathId(DstPathId.LocalPathId);
         auto& updated = *alter.MutablePQTabletConfig();
@@ -185,70 +176,21 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         }
 
         // A stop also fences an in-flight claim of a detached topic while preserving any foreign marker.
-        auto& condition = *TopicTx.AddApplyIf();
+        auto& condition = *tx.AddApplyIf();
         condition.SetPathId(DstPathId.LocalPathId);
         condition.SetPathVersion(desc.GetSelf().GetPathVersion());
 
-        AlterDst();
+        IncreasingPartitionCount = alter.HasTotalGroupCount();
+        ExecuteSchemeTx(tx);
     }
 
-    void AlterDst() {
-        auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(TxId, SchemeShardId);
-        auto& tx = *ev->Record.AddTransaction();
-        tx.SetInternal(true);
-        if (ReplicationPathId) {
-            ReplicationPathId.ToProto(tx.MutableExpectedReplicationOwnerPathId());
-        }
-
-        switch (Kind) {
-        case TReplication::ETargetKind::Table:
-        case TReplication::ETargetKind::IndexTable:
-            tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
-            DstPathId.ToProto(tx.MutableAlterTable()->MutablePathId());
-            tx.MutableAlterTable()->MutableReplicationConfig()->SetMode(
-                NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
-            break;
-        case TReplication::ETargetKind::CdcTopic:
-        case TReplication::ETargetKind::Topic:
-            tx.CopyFrom(TopicTx);
-            tx.SetInternal(true);
-            break;
-        case TReplication::ETargetKind::Transfer:
-            break;
-        }
-
-        Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), SchemeShardId, true));
-        Become(&TThis::StateAlterDst);
-    }
-
-    STATEFN(StateAlterDst) {
-        YDB_LOG_CREATE_CONTEXT(LogPrefix,
-            {"actorState", "StateAlterDst"});
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvSchemeShard::TEvModifySchemeTransactionResult, Handle);
-            hFunc(TEvSchemeShard::TEvNotifyTxCompletionResult, Handle);
-        default:
-            return StateBase(ev);
-        }
-    }
-
-    void Handle(TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
-        const auto& record = ev->Get()->Record;
-
-        // A reply from a previous proposal can arrive after its retry started.
-        if (record.GetTxId() != TxId) {
-            return;
-        }
-
+    void OnSchemeTxResult(const NKikimrScheme::TEvModifySchemeTransactionResult& record) {
         switch (record.GetStatus()) {
         case NKikimrScheme::StatusAccepted:
-            WaitingForCompletion = true;
-            return SubscribeTx(record.GetTxId());
+            return SubscribeTx(TxId);
         case NKikimrScheme::StatusResourceExhausted:
             // Partition, shard and storage quotas do not clear by waiting, unlike the in-flight operation limit.
-            if (TopicTx.GetAlterPersQueueGroup().HasTotalGroupCount() && record.GetReason().Contains("limit exceeded")
+            if (IncreasingPartitionCount && record.GetReason().Contains("limit exceeded")
                 && ++ExhaustedRetries > MaxExhaustedRetries)
             {
                 return Error(record.GetStatus(), record.GetReason());
@@ -296,19 +238,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         return Error(NKikimrScheme::StatusNameConflict, AlterError);
     }
 
-    void SubscribeTx(ui64 txId) {
-        YDB_LOG_DEBUG("Subscribe tx",
-            {"txId", txId});
-        Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvNotifyTxCompletion(txId), SchemeShardId));
-    }
-
-    void Handle(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
-        if (!WaitingForCompletion || ev->Get()->Record.GetTxId() != TxId) {
-            return;
-        }
-
+    void OnSchemeTxComplete() {
         Success();
     }
 
@@ -356,7 +286,6 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
 
     void Retry() {
         YDB_LOG_DEBUG("Retry");
-        WaitingForCompletion = false;
         Schedule(RetryInterval, new TEvents::TEvWakeup);
         Become(&TThis::StateRetry);
     }
@@ -467,14 +396,11 @@ private:
     const TTopicMirrorSettings TopicMirror;
     const bool Switchover;
     const ui32 PartitionCount; // 0: keep the destination's
-    NKikimrSchemeOp::TModifyScheme TopicTx;
+    bool IncreasingPartitionCount = false;
     NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
-    ui64 TxId = 0;
-    bool WaitingForCompletion = false;
     ui64 DescribeCookie = 0;
     bool CheckingTopicOwnership = false;
-    TActorId PipeCache;
     TString AlterError;
     ui32 ExhaustedRetries = 0;
     static constexpr auto RetryInterval = TDuration::Seconds(10);

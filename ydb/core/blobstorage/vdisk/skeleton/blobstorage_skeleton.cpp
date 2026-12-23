@@ -330,14 +330,7 @@ namespace NKikimr {
 
         void UpdateVPatchCtx() {
             if (!VPatchCtx) {
-                TIntrusivePtr<::NMonitoring::TDynamicCounters> patchGroup = VCtx->VDiskCounters.Regular->GetSubgroup("subsystem", "patch");
-                VPatchCtx = MakeIntrusive<TVPatchCtx>();
-                NBackpressure::TQueueClientId patchQueueClientId(NBackpressure::EQueueClientType::VPatch,
-                            VCtx->Top->GetOrderNumber(VCtx->ShortSelfVDisk));
-                CreateQueuesForVDisks(VPatchCtx->AsyncBlobQueues, SelfId(), GInfo, VCtx, GInfo->GetVDisks(), patchGroup,
-                        patchQueueClientId, NKikimrBlobStorage::EVDiskQueueId::PutAsyncBlob,
-                        "PeerVPatch",  TInterconnectChannels::IC_BLOBSTORAGE_ASYNC_DATA,
-                        Config->UseActorSystemTimeInBSQueue);
+                VPatchCtx = MakeIntrusive<TOwnedVPatchCtx>(SelfId(), GInfo, VCtx, Config->UseActorSystemTimeInBSQueue);
             }
         }
 
@@ -3330,7 +3323,7 @@ namespace NKikimr {
 
             ApplyGroupSizeInUnits(ctx);
 
-            // clear VPatchCtx
+            // In-flight patches keep their queues alive until the last reference is released.
             VPatchCtx = nullptr;
 
             // send command to Synclog

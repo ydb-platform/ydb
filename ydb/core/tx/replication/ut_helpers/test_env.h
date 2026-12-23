@@ -216,8 +216,8 @@ public:
             UNIT_ASSERT(desc.GetPathDescription().GetDomainDescription().HasSecurityState());
 
             const auto& secState = desc.GetPathDescription().GetDomainDescription().GetSecurityState();
-            Server.GetRuntime()->Send(new IEventHandle(MakeTicketParserID(), Sender,
-                new TEvTicketParser::TEvUpdateLoginSecurityState(secState)));
+            Server.GetRuntime()->Send(IEventHandle::Create(MakeTicketParserID(), Sender,
+                NActors::NewEvent<TEvTicketParser::TEvUpdateLoginSecurityState>(secState)));
         }
     }
 
@@ -250,8 +250,8 @@ public:
         UNIT_ASSERT(desc.GetPathDescription().HasDomainDescription());
         UNIT_ASSERT(desc.GetPathDescription().GetDomainDescription().HasSecurityState());
         const auto& secState = desc.GetPathDescription().GetDomainDescription().GetSecurityState();
-        Server.GetRuntime()->Send(new IEventHandle(MakeTicketParserID(), Sender,
-            new TEvTicketParser::TEvUpdateLoginSecurityState(secState)));
+        Server.GetRuntime()->Send(IEventHandle::Create(MakeTicketParserID(), Sender,
+            NActors::NewEvent<TEvTicketParser::TEvUpdateLoginSecurityState>(secState)));
 
         UNIT_ASSERT_VALUES_EQUAL(LoginStatus(db, user, newPassword), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(LoginStatus(db, user, oldPassword), Ydb::StatusIds::UNAUTHORIZED);
@@ -328,7 +328,7 @@ public:
     }
 
     void SendAsync(const TActorId& recipient, IEventBase* ev) {
-        Server.GetRuntime()->Send(new IEventHandle(recipient, Sender, ev));
+        Server.GetRuntime()->Send(IEventHandle::Create(recipient, Sender, ev));
     }
 
     void SendAsync(const TActorId& recipient, THolder<IEventBase> ev) {

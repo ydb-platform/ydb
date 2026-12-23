@@ -18,6 +18,7 @@ TVector<TInfoUnitId> GetLiveOutputIUs(IOperator& op);
 // Returns child-edge LiveIn in ascending ID order.
 TVector<TInfoUnitId> GetLiveInputIUs(IOperator& op, ui32 childIndex);
 
+TExprNode::TPtr BuildReplicateOutput(TExprNode::TPtr stream, TOpReplicate& port, const TPhysicalNames& names, TExprContext& ctx);
 TExprNode::TPtr BuildSwitch(TExprNode::TPtr input, TReplicate& hub, const TPhysicalNames& names, TExprContext& ctx);
 TCoAtomList BuildAtomList(TStringBuf value, TPositionHandle pos, TExprContext& ctx);
 TExprNode::TPtr ExtractMembers(TExprNode::TPtr input, TExprContext &ctx, const TVector<TInfoUnitId>& members, const TPhysicalNames& names);

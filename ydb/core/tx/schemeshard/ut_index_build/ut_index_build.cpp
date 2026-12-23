@@ -11,6 +11,7 @@
 #include <ydb/core/tx/scheme_board/events.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
+#include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/tx_allocator_client/actor_client.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/tx_processing.h>
@@ -1399,6 +1400,81 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         const auto rebuilt = RebuildGlobalSyncIndex(runtime, env, ++txId);
         UNIT_ASSERT_VALUES_EQUAL_C(rebuilt.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, rebuilt.DebugString());
         UNIT_ASSERT_UNEQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), sourceId);
+    }
+
+    Y_UNIT_TEST(RebuildGlobalSyncAfterDroppingIndexChangefeed) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableChangefeedsOnIndexTables(true));
+        ui64 txId = 100;
+        CreateGlobalSyncRebuildTestTable(runtime, env, txId);
+        const auto sourceId = DescribeGlobalSyncImplTable(runtime).GetPathId();
+
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot/Table/Index", R"(
+            TableName: "indexImplTable"
+            StreamDescription {
+                Name: "Stream"
+                Mode: ECdcStreamModeKeysOnly
+                Format: ECdcStreamFormatProto
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const TString streamPath = "/MyRoot/Table/Index/indexImplTable/Stream";
+        TestDescribeResult(DescribePrivatePath(runtime, streamPath), {NLs::PathExist});
+        TBlockEvents<TEvPrivate::TEvCleanDroppedPaths> cleanup(runtime);
+        TestDropCdcStream(runtime, ++txId, "/MyRoot/Table/Index", R"(
+            TableName: "indexImplTable"
+            StreamName: "Stream"
+        )");
+        env.TestWaitNotification(runtime, txId);
+        runtime.WaitFor("dropped path cleanup", [&] { return !cleanup.empty(); });
+        TestDescribeResult(DescribePrivatePath(runtime, streamPath), {NLs::PathNotExist});
+
+        const auto rebuilt = RebuildGlobalSyncIndex(runtime, env, ++txId);
+        UNIT_ASSERT_VALUES_EQUAL_C(rebuilt.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, rebuilt.DebugString());
+        UNIT_ASSERT_UNEQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), sourceId);
+        cleanup.Stop().Unblock();
+    }
+
+    Y_UNIT_TEST(RebuildGlobalSyncRemovesApplyTxRoute) {
+        TSchemeShard* ss = nullptr;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions(), [&ss](const TActorId& tablet, TTabletStorageInfo* info) {
+            ss = new TSchemeShard(tablet, info);
+            return ss;
+        });
+        ui64 txId = 100;
+        CreateGlobalSyncRebuildTestTable(runtime, env, txId);
+
+        const auto buildId = ++txId;
+        TTxId applyTxId;
+        auto observeApply = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (ev->Cookie == buildId && record.TransactionSize() == 1 && record.GetTransaction(0).HasApplyIndexBuild()) {
+                applyTxId = TTxId(record.GetTxId());
+                UNIT_ASSERT(ss->TxIdToIndexBuilds.contains(applyTxId));
+            }
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> move(runtime, [buildId](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return ev->Cookie == buildId && record.TransactionSize() == 1 && record.GetTransaction(0).HasMoveIndex();
+        });
+
+        StartGlobalSyncRebuild(runtime, buildId);
+        runtime.WaitFor("replacement move", [&] { return !move.empty(); });
+        const auto moveTxId = TTxId(move.front()->Get()->Record.GetTxId());
+        UNIT_ASSERT(applyTxId);
+        UNIT_ASSERT_UNEQUAL(applyTxId, moveTxId);
+        UNIT_ASSERT(!ss->TxIdToIndexBuilds.contains(applyTxId));
+        UNIT_ASSERT(ss->TxIdToIndexBuilds.contains(moveTxId));
+
+        move.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId);
+        const auto rebuilt = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL_C(rebuilt.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, rebuilt.DebugString());
+
+        TestForgetBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT(!ss->TxIdToIndexBuilds.contains(moveTxId));
     }
 
     Y_UNIT_TEST(RetryGlobalSyncRebuildCleanup) {

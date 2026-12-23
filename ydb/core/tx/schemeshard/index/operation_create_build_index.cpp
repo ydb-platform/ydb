@@ -34,7 +34,7 @@ bool HasUnsupportedGlobalSyncRebuildMetadata(const TTableInfo& impl, const TPath
         return true;
     }
 
-    const bool hasUnexpectedChildren = indexPath.GetChildren().size() != 1 || !implPath.GetChildren().empty();
+    const bool hasUnexpectedChildren = indexPath.GetAliveChildren() != 1 || implPath.GetAliveChildren() != 0;
     const bool hasAcl = !indexPath.ACL.empty() || !implPath.ACL.empty();
     const bool hasUserAttrs = !indexPath.UserAttrs->Attrs.empty() || !implPath.UserAttrs->Attrs.empty();
     return hasUnexpectedChildren || hasAcl || hasUserAttrs || indexPath.Owner != implPath.Owner;

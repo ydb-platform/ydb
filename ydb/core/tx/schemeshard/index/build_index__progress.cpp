@@ -1112,6 +1112,14 @@ static bool RebuiltIndexHasCdcStream(TSchemeShard* ss, const TIndexBuildInfo& bu
     return indexPath.IsResolved() && !indexPath.IsDeleted() && NCdcStreamAtTable::HasCdcStreamOnImplTables(indexPath);
 }
 
+static void ResetApplyTx(TSchemeShard* ss, NIceDb::TNiceDb& db, TIndexBuildInfo& buildInfo) {
+    ss->TxIdToIndexBuilds.erase(buildInfo.ApplyTxId);
+    buildInfo.ApplyTxId = InvalidTxId;
+    buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
+    buildInfo.ApplyTxDone = false;
+    ss->PersistBuildIndexApplyTx(db, buildInfo);
+}
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> ApplyPropose(
     TSchemeShard* ss, const TIndexBuildInfo& buildInfo)
 {
@@ -4133,12 +4141,9 @@ public:
                     // Finalize the replacement before atomically moving it over the live index.
                     // Persist the phase and transaction reset together so a restart resumes the move.
                     buildInfo.SubState = TIndexBuildInfo::ESubState::RebuildReplacing;
-                    buildInfo.ApplyTxId = {};
-                    buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
-                    buildInfo.ApplyTxDone = false;
                     NIceDb::TNiceDb db(txc.DB);
                     Self->PersistBuildIndexState(db, buildInfo);
-                    Self->PersistBuildIndexApplyTx(db, buildInfo);
+                    ResetApplyTx(Self, db, buildInfo);
                 } else {
                     if (WaitForHnswBuilds(buildInfo, txc, ctx)) {
                         break;
@@ -5599,11 +5604,7 @@ public:
             }
 
             if (waitForCopy || retryCleanup) {
-                buildInfo.ApplyTxId = InvalidTxId;
-                buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
-                buildInfo.ApplyTxDone = false;
-                Self->PersistBuildIndexApplyTx(db, buildInfo);
-                Self->TxIdToIndexBuilds.erase(txId);
+                ResetApplyTx(Self, db, buildInfo);
 
                 if (!waitForCopy) {
                     ScheduleCleanupRetry = true;

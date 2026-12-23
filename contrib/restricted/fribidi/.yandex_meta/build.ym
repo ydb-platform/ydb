@@ -1,0 +1,15 @@
+{% extends '//builtin/nix.ym' %}
+
+{% block current_version %}1.0.17{% endblock %}
+
+{% block keep_sources %}
+config-osx.h
+config-win.h
+{% endblock %}
+
+{% block peerdir_policy %}
+PEERDIR_FROM_POLICY(
+    ALLOW
+    maps/renderer/libs/font
+)
+{% endblock %}

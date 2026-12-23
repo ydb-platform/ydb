@@ -1,0 +1,11 @@
+{% extends '//builtin/nix.ym' %}
+
+{% block current_version %}0.9.8{% endblock %}
+
+{% block peerdir_policy %}
+# For Apache Arrow: CONTRIB-1662
+PEERDIR_FROM_POLICY(
+    ALLOW
+    mds
+)
+{% endblock %}

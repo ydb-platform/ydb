@@ -458,7 +458,7 @@ class TestColumnExpressionBackups(TestColumnExpressionsBase):
             query.query(f"ALTER TABLE `{table}` ADD COLUMN v2 Uint64 GENERATED ALWAYS AS (d + 31ul) VIRTUAL")
             query.query(f"ALTER TABLE `{table}` ADD COLUMN unused Uint64")
             query.query(f"ALTER TABLE `{table}` DROP COLUMN unused")
-            query.query(f"ALTER TABLE `{table}` ADD COLUMN tail Uint64")
+            query.query(f"ALTER TABLE `{table}` ADD COLUMN tail Uint64 DEFAULT 1000ul")
             query.query(f"UPDATE `{table}` SET tail = key + 100ul")
             logical.extend(["v2", "tail"])
             virtual.add("v2")
@@ -477,7 +477,7 @@ class TestColumnExpressionBackups(TestColumnExpressionsBase):
         query.query(f"INSERT INTO `{restored}` (key, value) VALUES (3, 9)")
         self.check_new_row(query, restored, expressions)
         if "v2" in virtual:
-            assert self.select_rows(query, restored, ["v2"])[-1] == (3, 9, 73)
+            assert self.select_rows(query, restored, ["v2", "tail"])[-1] == (3, 9, 73, 1000)
             with pytest.raises(ydb.issues.Error, match="(?i)used by generated column"):
                 query.query(f"ALTER TABLE `{restored}` DROP COLUMN d")
 
@@ -491,7 +491,7 @@ class TestColumnExpressionBackups(TestColumnExpressionsBase):
         query.query(f"UPSERT INTO `{restored}` (key, value) VALUES (1, 11), (4, 12)")
         rows = self.select_rows(query, restored, logical)
         assert rows[0] == expected_row(1, 11, d=77, v=31, s=21, v2=108, tail=101)
-        assert rows[-1] == expected_row(4, 12, d=42, v=32, s=22, v2=73, tail=None)
+        assert rows[-1] == expected_row(4, 12, d=42, v=32, s=22, v2=73, tail=1000)
 
         if "d" in expressions:
             query.query(f"UPSERT INTO `{restored}` (key, d) VALUES (1, 88)")

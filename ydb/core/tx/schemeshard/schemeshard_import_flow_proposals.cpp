@@ -467,14 +467,21 @@ static NKikimrSchemeOp::TTableDescription GetTableDescription(TSchemeShard* ss, 
     return record.GetPathDescription().GetTable();
 }
 
-static bool MatchesValidatedColumnExpression(
+static bool MatchesValidatedColumnDefault(
     const Ydb::Table::ColumnMeta& expected,
     const TTableInfo::TColumn& actual,
     const NKikimrSchemeOp::TDefaultExpressionColumnDescription* validated
 ) {
     const bool writable = expected.has_default_from_expression();
     if (!writable && !expected.has_generated_from_expression()) {
-        return !validated && actual.DefaultKind != ETableColumnDefaultKind::FromExpression;
+        if (validated || actual.DefaultKind == ETableColumnDefaultKind::FromExpression) {
+            return false;
+        }
+        if (actual.DefaultKind == ETableColumnDefaultKind::FromLiteral) {
+            return expected.has_from_literal() && actual.DefaultValue == expected.from_literal().SerializeAsString();
+        }
+        // CREATE converts a NULL literal to an empty default.
+        return !expected.has_from_literal() || expected.from_literal().value().has_null_flag_value();
     }
 
     NKikimrSchemeOp::TDefaultExpressionColumnDescription expression;
@@ -543,7 +550,7 @@ bool CheckValidatedImportTableSchema(TSchemeShard* ss, const TImportInfo::TItem&
         if (!ExtractColumnTypeInfo(type, typeMod, column.type(), status, error)
                 || live.PType != type || live.PTypeMod != typeMod || live.NotNull != notNull
                 || (live.DefaultKind == ETableColumnDefaultKind::FromSequence) != column.has_from_sequence()
-                || !MatchesValidatedColumnExpression(column, live, expressions.Value(column.name(), nullptr))) {
+                || !MatchesValidatedColumnDefault(column, live, expressions.Value(column.name(), nullptr))) {
             error = TStringBuilder() << "Import destination schema does not match the validated schema for column '"
                 << column.name() << "'";
             return false;

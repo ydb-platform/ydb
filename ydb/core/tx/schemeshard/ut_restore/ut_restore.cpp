@@ -14598,6 +14598,114 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
         UNIT_ASSERT_VALUES_EQUAL(CountRows(t.Runtime, "/MyRoot/Table"), 0);
     }
 
+    void CheckImportColumnExpressionsLiteralDefault(TStringBuf archiveDefault, TStringBuf destinationDefault,
+            bool archiveDefaultIsNull = false, bool destinationDefaultIsNull = false) {
+        const auto makeDefault = [](TStringBuf field, TStringBuf value, bool isNull) -> TString {
+            if (value.empty() && !isNull) {
+                return {};
+            }
+            TStringBuilder literal;
+            literal << field << R"pb( {
+                type { optional_type { item { type_id: UTF8 } } }
+                value { )pb";
+            if (isNull) {
+                literal << "null_flag_value: NULL_VALUE";
+            } else {
+                literal << "text_value: \"" << value << '"';
+            }
+            return literal << " } }";
+        };
+        const TString archiveLiteral = makeDefault("from_literal", archiveDefault, archiveDefaultIsNull);
+        TExpressionImportEnv<> t(ExpressionKey + R"pb(
+            columns {
+                name: "value"
+                type { optional_type { item { type_id: UTF8 } } }
+        )pb" + archiveLiteral + R"pb(
+            }
+            columns {
+                name: "writable"
+                type { optional_type { item { type_id: UTF8 } } }
+                default_from_expression { expression: "'fallback'u" }
+            }
+        )pb");
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> create(t.Runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetInternal() && tx.GetOperationType() == ESchemeOpCreateIndexedTable
+                    && tx.GetCreateIndexedTable().GetTableDescription().GetIsRestore();
+            });
+        });
+        size_t restores = 0;
+        auto restoreObserver = t.Runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                if (tx.GetOperationType() == ESchemeOpRestore) {
+                    ++restores;
+                }
+            }
+        });
+        t.Start();
+        t.Runtime.WaitFor("import queued CREATE after validation", [&] { return !create.empty(); });
+
+        TestCreateTable(t.Runtime, 101, "/MyRoot", TString(R"pb(
+            Name: "Table"
+            Columns { Name: "key" Type: "Utf8" }
+            Columns { Name: "value" Type: "Utf8"
+        )pb") + makeDefault("DefaultFromLiteral", destinationDefault, destinationDefaultIsNull) + R"pb(
+            }
+            Columns {
+                Name: "writable" Type: "Utf8"
+                DefaultFromExpression { ExprText: "'fallback'u" Writable: true Stored: true }
+            }
+            KeyColumnNames: "key"
+        )pb");
+        t.Env.TestWaitNotification(t.Runtime, 101);
+        const auto table = DescribePath(t.Runtime, "/MyRoot/Table", true, true);
+        UNIT_ASSERT(table.GetPathId());
+        if (destinationDefaultIsNull) {
+            const auto* column = FindIfPtr(table.GetPathDescription().GetTable().GetColumns(), [](const auto& c) {
+                return c.GetName() == "value";
+            });
+            UNIT_ASSERT(column && column->HasDefaultFromLiteral());
+            UNIT_ASSERT(column->GetDefaultFromLiteral().value().has_null_flag_value());
+        }
+
+        const bool sameDefault = archiveDefault == destinationDefault;
+        create.Stop().Unblock();
+        t.Env.TestWaitNotification(t.Runtime, 100);
+        UNIT_ASSERT_VALUES_EQUAL(restores, sameDefault ? 1 : 0);
+        if (!sameDefault) {
+            const auto cancelled = TestGetImport(t.Runtime, 100, "/MyRoot", Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(cancelled.GetResponse().GetEntry().GetIssues()),
+                "Import destination schema does not match the validated schema for column 'value'");
+            UNIT_ASSERT_VALUES_EQUAL(CountRows(t.Runtime, "/MyRoot/Table"), 0);
+        } else {
+            TestGetImport(t.Runtime, 100, "/MyRoot", Ydb::StatusIds::SUCCESS);
+            const auto shard = table.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+            NKqp::CompareYson(R"([[[[[["a1"];["archivedStored"];["archivedDefault"]]];%false]]])",
+                ReadTable(t.Runtime, shard, "Table", {"key"}, {"key", "value", "writable"}));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(DescribePath(t.Runtime, "/MyRoot/Table").GetPathId(), table.GetPathId());
+    }
+
+    Y_UNIT_TEST(ImportColumnExpressionsChecksMatchingLiteralDefault) {
+        CheckImportColumnExpressionsLiteralDefault("literalDefault", "literalDefault");
+    }
+
+    Y_UNIT_TEST(ImportColumnExpressionsRejectsDifferentLiteralDefault) {
+        CheckImportColumnExpressionsLiteralDefault("literalDefault", "otherDefault");
+    }
+
+    Y_UNIT_TEST(ImportColumnExpressionsRejectsMissingLiteralDefault) {
+        CheckImportColumnExpressionsLiteralDefault("literalDefault", "");
+    }
+
+    Y_UNIT_TEST(ImportColumnExpressionsRejectsExtraLiteralDefault) {
+        CheckImportColumnExpressionsLiteralDefault("", "literalDefault");
+    }
+
+    Y_UNIT_TEST_FLAG(ImportColumnExpressionsAcceptsNullLiteralDefault, DestinationNullLiteral) {
+        CheckImportColumnExpressionsLiteralDefault("", "", true, DestinationNullLiteral);
+    }
+
     Y_UNIT_TEST_FLAG(ImportColumnExpressionsRestoreWithCheckedSchema, AlterBeforeRestore) {
         TExpressionImportEnv<> t;
         size_t requests = 0;

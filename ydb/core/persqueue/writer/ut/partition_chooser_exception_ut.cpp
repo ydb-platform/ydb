@@ -38,7 +38,7 @@ public:
         TActorId parentId,
         const std::shared_ptr<IPartitionChooser>& chooser,
         NPersQueue::TTopicConverterPtr& fullConverter)
-        : TParent(parentId, chooser, fullConverter, "source", std::nullopt, {})
+        : TParent(parentId, chooser, fullConverter, "source", std::nullopt, /*isServerless=*/false, {})
     {
     }
 

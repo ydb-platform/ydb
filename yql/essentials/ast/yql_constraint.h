@@ -599,6 +599,7 @@ public:
     NYT::TNode ToYson() const override;
 
     static const TVarIndexConstraintNode* MakeCommon(const std::vector<const TConstraintSet*>& constraints, TExprContext& ctx);
+    static const TVarIndexConstraintNode* MergeFields(const std::vector<const TConstraintSet*>& constraints, TExprContext& ctx);
 
 private:
     static TMapType NodeToMapping(const NYT::TNode& serialized);

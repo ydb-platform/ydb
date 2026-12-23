@@ -78,7 +78,7 @@ protected:
         return Data.front();
     }
 
-    bool GroupBlobsImpl(const NSplitter::TGroupFeatures& features, std::vector<TSplittedBlob>& blobs);
+    TConclusionStatus GroupBlobsImpl(const NSplitter::TGroupFeatures& features, std::vector<TSplittedBlob>& blobs);
 
 public:
     THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>> GetPortionChunksToHash() const {
@@ -124,7 +124,11 @@ public:
 
     std::vector<TSplittedBlob> GroupChunksByBlobs(const NSplitter::TEntityGroups& groups) {
         std::vector<TSplittedBlob> blobs;
+<<<<<<< HEAD
         AFL_VERIFY(GroupBlobs(blobs, groups));
+=======
+        GroupBlobs(blobs, groups).Validate();
+>>>>>>> dc8c3f8b0bb (8 Mb row limit (#63893))
         return blobs;
     }
 
@@ -143,7 +147,8 @@ public:
 
     void MergeSlice(TGeneralSerializedSlice&& slice);
 
-    bool GroupBlobs(std::vector<TSplittedBlob>& blobs, const NSplitter::TEntityGroups& groups);
+    // Fails if a chunk has no split into parts that fit a blob: a row alone takes the blob size or more.
+    TConclusionStatus GroupBlobs(std::vector<TSplittedBlob>& blobs, const NSplitter::TEntityGroups& groups);
 };
 
 }   // namespace NKikimr::NOlap

@@ -487,7 +487,6 @@ struct TSchemeShard::TImport::TTxProgress: public TSchemeShard::TXxport::TTxBase
     TEvPrivate::TEvImportSchemeReady::TPtr SchemeResult = nullptr;
     TEvPrivate::TEvImportSchemaMappingReady::TPtr SchemaMappingResult = nullptr;
     TEvPrivate::TEvImportSchemeQueryResult::TPtr SchemeQueryResult = nullptr;
-    TEvPrivate::TEvImportColumnExpressionValidationResult::TPtr ColumnExpressionValidationResult = nullptr;
     TEvPrivate::TEvImportKesusResult::TPtr KesusResult = nullptr;
     TEvTxAllocatorClient::TEvAllocateResult::TPtr AllocateResult = nullptr;
     TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr ModifyResult = nullptr;
@@ -518,12 +517,6 @@ struct TSchemeShard::TImport::TTxProgress: public TSchemeShard::TXxport::TTxBase
     explicit TTxProgress(TSelf* self, TEvPrivate::TEvImportSchemeQueryResult::TPtr& ev)
         : TXxport::TTxBase(self)
         , SchemeQueryResult(ev)
-    {
-    }
-
-    explicit TTxProgress(TSelf* self, TEvPrivate::TEvImportColumnExpressionValidationResult::TPtr& ev)
-        : TXxport::TTxBase(self)
-        , ColumnExpressionValidationResult(ev)
     {
     }
 
@@ -570,8 +563,6 @@ struct TSchemeShard::TImport::TTxProgress: public TSchemeShard::TXxport::TTxBase
             OnSchemaMappingResult(txc, ctx);
         } else if (SchemeQueryResult) {
             OnSchemeQueryPreparation(txc, ctx);
-        } else if (ColumnExpressionValidationResult) {
-            OnColumnExpressionValidationResult(txc, ctx);
         } else if (KesusResult) {
             OnKesusResult(txc, ctx);
         } else if (AllocateResult) {
@@ -694,13 +685,17 @@ private:
     void GetScheme(TImportInfo::TPtr importInfo, ui32 itemIdx, const TActorContext& ctx) {
         Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
         auto& item = importInfo->Items.at(itemIdx);
+        if (item.SchemeGetter) {
+            return;
+        }
 
         YDB_LOG_INFO("TImport::TTxProgress: Get scheme",
             {"info", importInfo->ToString()},
             {"item", item.ToString(itemIdx)},
         );
 
-        item.SchemeGetter = ctx.RegisterWithSameMailbox(CreateSchemeGetter(Self->SelfId(), importInfo, itemIdx, item.ExportItemIV));
+        item.SchemeGetter = ctx.RegisterWithSameMailbox(CreateSchemeGetter(
+            Self->SelfId(), importInfo, itemIdx, item.ExportItemIV, GetLiveImportDatabase(Self, *importInfo)));
         Self->RunningImportSchemeGetters.emplace(item.SchemeGetter);
     }
 
@@ -1860,9 +1855,6 @@ private:
             case EState::Waiting: {
                 switch (item.State) {
                 case EState::GetScheme:
-                    if (item.SchemeGetter || item.SchemeQueryExecutor) {
-                        break;
-                    }
                     if (!Self->TableProfilesLoaded) {
                         Self->WaitForTableProfiles(Id, itemIdx);
                     } else {
@@ -1988,7 +1980,7 @@ private:
     void OnSchemeResult(TTransactionContext& txc, const TActorContext& ctx) {
         Y_ABORT_UNLESS(SchemeResult);
 
-        const auto& msg = *SchemeResult->Get();
+        auto& msg = *SchemeResult->Get();
 
         YDB_LOG_DEBUG("TImport::TTxProgress: OnSchemeResult",
             {"id", msg.ImportId},
@@ -1996,34 +1988,18 @@ private:
             {"success", msg.Success},
         );
 
-        if (!Self->Imports.contains(msg.ImportId)) {
-            YDB_LOG_ERROR("TImport::TTxProgress: OnSchemeResult received unknown id",
-                {"id", msg.ImportId},
-            );
-            Self->RunningImportSchemeGetters.erase(SchemeResult->Sender);
+        auto it = Self->Imports.find(msg.ImportId);
+        if (it == Self->Imports.end() || it->second->State != EState::Waiting
+                || msg.ItemIdx >= it->second->Items.size()) {
             return;
         }
 
-        TImportInfo::TPtr importInfo = Self->Imports.at(msg.ImportId);
-        if (msg.ItemIdx >= importInfo->Items.size()) {
-            YDB_LOG_ERROR("TImport::TTxProgress: OnSchemeResult received unknown item",
-                {"id", msg.ImportId},
-                {"item", msg.ItemIdx},
-            );
-            Self->RunningImportSchemeGetters.erase(SchemeResult->Sender);
-            return;
-        }
-
+        TImportInfo::TPtr importInfo = it->second;
         auto& item = importInfo->Items.at(msg.ItemIdx);
-        if (importInfo->State != EState::Waiting || item.State != EState::GetScheme || item.SchemeGetter != SchemeResult->Sender) {
-            Self->RunningImportSchemeGetters.erase(SchemeResult->Sender);
-            YDB_LOG_DEBUG("TImport::TTxProgress: OnSchemeResult ignored stale getter reply",
-                {"id", msg.ImportId},
-                {"item", msg.ItemIdx},
-                {"sender", SchemeResult->Sender},
-            );
+        if (item.State != EState::GetScheme || !item.SchemeGetter || item.SchemeGetter != SchemeResult->Sender) {
             return;
         }
+
         Self->RunningImportSchemeGetters.erase(std::exchange(item.SchemeGetter, {}));
 
         NIceDb::TNiceDb db(txc.DB);
@@ -2031,68 +2007,17 @@ private:
             return CancelAndPersist(db, importInfo, msg.ItemIdx, msg.Error, "cannot get scheme");
         }
 
-        if (item.Table && !IsColumnTable(item) && HasColumnExpressions(item.Table->columns())) {
-            if (!IsImportDatabaseAvailable(*Self, importInfo->DomainPathId)) {
+        if (msg.ValidatedColumns) {
+            if (ctx.Monotonic() >= msg.ValidationDeadline) {
                 return CancelAndPersist(db, importInfo, msg.ItemIdx,
-                    "Import database no longer exists", "cannot validate column expressions");
+                    "KQP column expression validation timed out", "cannot get scheme");
             }
-            const auto startedAt = ctx.Monotonic();
-            NKikimrSchemeOp::TTableDescription schema;
-            Ydb::StatusIds::StatusCode status;
-            TString error;
-            if (!FillColumnsForExpressionValidation(schema, item.Table->columns(), status, error)) {
-                return CancelAndPersist(db, importInfo, msg.ItemIdx, error, "cannot prepare column expressions");
+            if (!IsInLiveImportDatabase(Self, *importInfo, item.DstPathName)) {
+                return CancelAndPersist(db, importInfo, msg.ItemIdx,
+                    "Import destination no longer belongs to the validated database", "cannot get scheme");
             }
-
-            const auto database = TPath::Init(importInfo->DomainPathId, Self).PathString();
-            // Keep GetScheme until the result and the downloaded scheme can be committed together.
-            item.SchemeQueryExecutor = ctx.Register(CreateImportColumnExpressionValidator(
-                Self->SelfId(), msg.ImportId, msg.ItemIdx, database, std::move(schema), startedAt));
-            Self->RunningImportSchemeQueryExecutors.emplace(item.SchemeQueryExecutor);
-            return;
+            item.ValidatedColumns = std::move(*msg.ValidatedColumns);
         }
-
-        ContinueAfterScheme(txc, ctx, importInfo, msg.ItemIdx);
-    }
-
-    void OnColumnExpressionValidationResult(TTransactionContext& txc, const TActorContext& ctx) {
-        auto& msg = *ColumnExpressionValidationResult->Get();
-        const auto it = Self->Imports.find(msg.ImportId);
-        if (it == Self->Imports.end() || it->second->State != EState::Waiting
-            || msg.ItemIdx >= it->second->Items.size())
-        {
-            return;
-        }
-
-        auto importInfo = it->second;
-        auto& item = importInfo->Items.at(msg.ItemIdx);
-        // Each validation has its own actor ID. Its client matches individual KQP attempts.
-        if (item.State != EState::GetScheme || !item.SchemeQueryExecutor
-            || item.SchemeQueryExecutor != ColumnExpressionValidationResult->Sender)
-        {
-            return;
-        }
-        Self->RunningImportSchemeQueryExecutors.erase(std::exchange(item.SchemeQueryExecutor, {}));
-
-        NIceDb::TNiceDb db(txc.DB);
-        if (!IsImportDatabaseAvailable(*Self, importInfo->DomainPathId)) {
-            return CancelAndPersist(db, importInfo, msg.ItemIdx, "Import database no longer exists", "cannot validate column expressions");
-        }
-        if (msg.Status != Ydb::StatusIds::SUCCESS) {
-            return CancelAndPersist(db, importInfo, msg.ItemIdx, msg.Error, "cannot validate column expressions");
-        }
-        if (ctx.Monotonic() >= msg.Deadline) {
-            return CancelAndPersist(db, importInfo, msg.ItemIdx,
-                "Column expression validation ran out of time", "cannot validate column expressions");
-        }
-
-        item.ValidatedTableColumns = std::move(msg.Columns);
-        ContinueAfterScheme(txc, ctx, importInfo, msg.ItemIdx);
-    }
-
-    void ContinueAfterScheme(TTransactionContext& txc, const TActorContext& ctx, const TImportInfo::TPtr& importInfo, ui32 itemIdx) {
-        auto& item = importInfo->Items.at(itemIdx);
-        NIceDb::TNiceDb db(txc.DB);
 
         if (IsCreatedByQuery(item)) {
             // Send the creation query to KQP to prepare.
@@ -2102,33 +2027,33 @@ private:
             NYql::TIssues issues;
             if (!RewriteCreateQuery(item.CreationQuery, database, item.DstPathName, issues)) {
                 issues.AddIssue(TStringBuilder() << "path: " << source);
-                return CancelAndPersist(db, importInfo, itemIdx, issues.ToString(), "invalid creation query");
+                return CancelAndPersist(db, importInfo, msg.ItemIdx, issues.ToString(), "invalid creation query");
             }
 
             item.SchemeQueryExecutor = ctx.Register(CreateSchemeQueryExecutor(
-                Self->SelfId(), importInfo->Id, itemIdx, item.CreationQuery, database
+                Self->SelfId(), msg.ImportId, msg.ItemIdx, item.CreationQuery, database
             ));
             Self->RunningImportSchemeQueryExecutors.emplace(item.SchemeQueryExecutor);
         } else if (item.Kesus) {
             if (!AppData()->Icb->BackupControls.S3Controls.EnableKesusImport.AtomicLoad()->Get()) {
-                return CancelAndPersist(db, importInfo, itemIdx,
+                return CancelAndPersist(db, importInfo, msg.ItemIdx,
                     "The control \"EnableKesusImport\" is disabled. The operation cannot be performed.",
                     "coordination node import is disabled");
             }
             TString error;
-            if (!item.Kesus->has_node() || !CreateKesusPropose(Self, TTxId(), *importInfo, itemIdx, error)) {
-                return CancelAndPersist(db, importInfo, itemIdx,
+            if (!item.Kesus->has_node() || !CreateKesusPropose(Self, TTxId(), *importInfo, msg.ItemIdx, error)) {
+                return CancelAndPersist(db, importInfo, msg.ItemIdx,
                     error ? error : TString("Missing coordination node contents"), "invalid coordination node scheme");
             }
 
             // Include permissions and metadata in the size check, before sending
             // any creation requests. Reserve 1 MB, as in IsCommitRedoSizeOverLimit.
-            Self->PersistImportItemScheme(db, *importInfo, itemIdx);
+            Self->PersistImportItemScheme(db, *importInfo, msg.ItemIdx);
             const ui64 limitBytes = (ui64(Self->MaxCommitRedoMB) - 1) << 20;
             const ui64 commitRedoBytes = txc.DB.GetCommitRedoBytes();
             if (commitRedoBytes >= limitBytes) {
                 txc.DB.RollbackChanges();
-                return CancelAndPersist(db, importInfo, itemIdx,
+                return CancelAndPersist(db, importInfo, msg.ItemIdx,
                     TStringBuilder() << "Kesus backup exceeds the maximum commit size: "
                         << commitRedoBytes << " bytes, limit " << limitBytes << " bytes",
                     "coordination node backup is too large");
@@ -2138,11 +2063,7 @@ private:
             if (path.IsResolved() && !path.IsDeleted()) {
                 TString error;
                 if (!ValidateImportDstPath(item.DstPathName, Self, error) || !path->IsTable()) {
-                    return CancelAndPersist(db, importInfo, itemIdx, error, "invalid destination");
-                }
-                if (item.ValidatedTableColumns && path.GetPathIdForDomain() != importInfo->DomainPathId) {
-                    return CancelAndPersist(db, importInfo, itemIdx,
-                        "Import destination is outside the validated database", "invalid destination");
+                    return CancelAndPersist(db, importInfo, msg.ItemIdx, error, "invalid destination");
                 }
                 for (const auto& [id, other] : Self->Imports) {
                     if (id == importInfo->Id || other->IsFinished()) {
@@ -2150,18 +2071,18 @@ private:
                     }
                     for (const auto& otherItem : other->Items) {
                         if (otherItem.ReplicationConfig && otherItem.DstPathName == item.DstPathName) {
-                            return CancelAndPersist(db, importInfo, itemIdx,
+                            return CancelAndPersist(db, importInfo, msg.ItemIdx,
                                 "Another import owns the replica placeholder", "destination is busy");
                         }
                     }
                 }
                 if (item.Table->store_type() == Ydb::Table::STORE_TYPE_COLUMN) {
-                    return CancelAndPersist(db, importInfo, itemIdx,
+                    return CancelAndPersist(db, importInfo, msg.ItemIdx,
                         "A replica placeholder requires a row table backup", "invalid table scheme");
                 }
                 item.ReplicationConfig = Self->Tables.at(path.Base()->PathId)->ReplicationConfig();
                 item.DstPathId = path.Base()->PathId;
-                Self->PersistImportItemDstPathId(db, *importInfo, itemIdx);
+                Self->PersistImportItemDstPathId(db, *importInfo, msg.ItemIdx);
             }
 
             const bool rowTableWithBloom = !IsColumnTable(item)
@@ -2172,7 +2093,7 @@ private:
             // Older versions convert all indexes when creating the table unless
             // indexes are rebuilt later. With EnableLocalIndexAsSchemeObject enabled,
             // the regular import path already performs this conversion.
-            const bool needsLegacyIndexConversion = !NeedToBuildIndexes(*importInfo, itemIdx)
+            const bool needsLegacyIndexConversion = !NeedToBuildIndexes(*importInfo, msg.ItemIdx)
                 && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
 
             TString error;
@@ -2182,13 +2103,13 @@ private:
                 NKikimrSchemeOp::TIndexedTableCreationConfig legacy;
                 Ydb::StatusIds::StatusCode status;
                 if (!FillIndexDescription(legacy, *item.Table, Self->EnableCompactFulltextIndex, status, error)) {
-                    return CancelAndPersist(db, importInfo, itemIdx, error, "invalid table scheme");
+                    return CancelAndPersist(db, importInfo, msg.ItemIdx, error, "invalid table scheme");
                 }
             }
 
             TVector<TString> indexesToBuild;
-            if (!CreateTablePropose(Self, TTxId(), *importInfo, itemIdx, error, indexesToBuild)) {
-                return CancelAndPersist(db, importInfo, itemIdx, error, "invalid table scheme");
+            if (!CreateTablePropose(Self, TTxId(), *importInfo, msg.ItemIdx, error, indexesToBuild)) {
+                return CancelAndPersist(db, importInfo, msg.ItemIdx, error, "invalid table scheme");
             }
 
             if (!indexesToBuild.empty()) {
@@ -2216,7 +2137,7 @@ private:
             for (const auto& index : item.MaterializedIndexes) {
                 if (index.ChecksumIssue) {
                     return CancelAndPersist(
-                        db, importInfo, itemIdx, index.ChecksumIssue,
+                        db, importInfo, msg.ItemIdx, index.ChecksumIssue,
                         "cannot read index backup");
                 }
             }
@@ -2224,23 +2145,23 @@ private:
 
         if (!IsCreatedByQuery(item)) {
             if (item.SysView) {
-                ProcessSysViewRestore(txc, importInfo, itemIdx, ctx);
+                ProcessSysViewRestore(txc, importInfo, msg.ItemIdx, ctx);
             } else {
-                AllocateTxId(*importInfo, itemIdx);
+                AllocateTxId(*importInfo, msg.ItemIdx);
             }
         }
 
         if (!item.Kesus) {
-            Self->PersistImportItemScheme(db, *importInfo, itemIdx);
+            Self->PersistImportItemScheme(db, *importInfo, msg.ItemIdx);
         }
 
         if (item.State != EState::Done) {
             item.State = item.ReplicationConfig ? EState::DropPlaceholder : EState::CreateSchemeObject;
         }
 
-        Self->PersistImportItemState(db, *importInfo, itemIdx);
+        Self->PersistImportItemState(db, *importInfo, msg.ItemIdx);
 
-        const TString parentSrc = importInfo->GetItemSrcPrefix(itemIdx);
+        const TString parentSrc = importInfo->GetItemSrcPrefix(msg.ItemIdx);
         const TString parentDst = item.DstPathName;
         auto materializedIndexes = std::move(item.MaterializedIndexes);
         if (!item.ChildItems.empty()) {
@@ -2258,11 +2179,11 @@ private:
             auto& childItem = importInfo->Items.emplace_back(std::move(dst));
             const ui32 childIdx = importInfo->Items.size() - 1;
 
-            importInfo->Items.at(itemIdx).ChildItems.push_back(childIdx);
+            importInfo->Items.at(msg.ItemIdx).ChildItems.push_back(childIdx);
 
             childItem.SrcPrefix = std::move(src);
             childItem.State = EState::Waiting;
-            childItem.ParentIdx = itemIdx;
+            childItem.ParentIdx = msg.ItemIdx;
             childItem.Table = std::move(scheme);
             childItem.ExportItemIV = indexMetadata.IV;
             childItem.Metadata = std::move(metadata);
@@ -2635,6 +2556,13 @@ private:
 
         Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
         auto& item = importInfo->Items.at(itemIdx);
+
+        if (item.State == EState::CreateSchemeObject && item.ValidatedColumns
+                && !IsInLiveImportDatabase(Self, *importInfo, item.DstPathName)) {
+            Self->TxIdToImport.erase(txId);
+            return CancelAndPersist(db, importInfo, itemIdx,
+                "Import destination no longer belongs to the validated database", "create destination failed");
+        }
 
         if (IsCreatedByQuery(item)) {
             // As for created by query objects query must be compiled to execute
@@ -3138,10 +3066,6 @@ ITransaction* TSchemeShard::CreateTxProgressImport(TEvPrivate::TEvImportSchemaMa
 }
 
 ITransaction* TSchemeShard::CreateTxProgressImport(TEvPrivate::TEvImportSchemeQueryResult::TPtr& ev) {
-    return new TImport::TTxProgress(this, ev);
-}
-
-ITransaction* TSchemeShard::CreateTxProgressImport(TEvPrivate::TEvImportColumnExpressionValidationResult::TPtr& ev) {
     return new TImport::TTxProgress(this, ev);
 }
 

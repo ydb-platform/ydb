@@ -348,46 +348,41 @@ void FillSetValForSequences(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription
     }
 }
 
-bool FillBackupTableLayout(
-    TSchemeShard* ss,
-    NKikimrSchemeOp::TTableDescription& desc,
-    const TPathId& exportItemPathId,
+static bool FillSnapshotColumns(
+    NKikimrSchemeOp::TTableDescription& table,
+    const NKikimrSchemeOp::TTableDescription& snapshot,
     TString& error)
 {
-    const auto copiedPath = GetDescription(ss, exportItemPathId);
-    const auto& copiedTable = copiedPath.GetTable();
-
     using TColumn = NKikimrSchemeOp::TColumnDescription;
-    if (std::ranges::any_of(desc.GetColumns(), &TColumn::HasDefaultFromExpression)
-        || std::ranges::any_of(copiedTable.GetColumns(), &TColumn::HasDefaultFromExpression))
+    if (!std::ranges::any_of(table.GetColumns(), &TColumn::HasDefaultFromExpression)
+        && !std::ranges::any_of(snapshot.GetColumns(), &TColumn::HasDefaultFromExpression))
     {
-        const auto physicalColumns = std::views::filter([](const TColumn& column) {
-            return !column.HasDefaultFromExpression() || column.GetDefaultFromExpression().GetStored();
-        });
-        const auto samePhysicalColumn = [](const TColumn& source, const TColumn& copy) {
-            return source.GetId() == copy.GetId()
-                && source.GetName() == copy.GetName()
-                && source.GetType() == copy.GetType()
-                && source.GetFamily() == copy.GetFamily()
-                && source.GetFamilyName() == copy.GetFamilyName()
-                && source.GetDefaultFromSequence() == copy.GetDefaultFromSequence();
-        };
-        // Live index, family and sequence metadata still needs to describe the copied columns.
-        if (!std::ranges::equal(desc.GetColumns() | physicalColumns, copiedTable.GetColumns() | physicalColumns,
-                samePhysicalColumn))
-        {
-            error = "Physical columns changed after the export snapshot";
-            return false;
-        }
-
-        // Virtual columns and expression definitions must come from the same copy as the data.
-        desc.MutableColumns()->CopyFrom(copiedTable.GetColumns());
-        desc.MutableKeyColumnNames()->CopyFrom(copiedTable.GetKeyColumnNames());
-        desc.MutableKeyColumnIds()->CopyFrom(copiedTable.GetKeyColumnIds());
+        return true;
     }
 
-    *desc.MutableSplitBoundary() = copiedTable.GetSplitBoundary();
-    *desc.MutablePartitionConfig()->MutablePartitioningPolicy() = copiedTable.GetPartitionConfig().GetPartitioningPolicy();
+    const auto physicalColumns = std::views::filter([](const TColumn& column) {
+        return !column.HasDefaultFromExpression() || column.GetDefaultFromExpression().GetStored();
+    });
+    const auto samePhysicalColumn = [](const TColumn& source, const TColumn& copy) {
+        return source.GetId() == copy.GetId()
+            && source.GetName() == copy.GetName()
+            && source.GetType() == copy.GetType()
+            && source.GetFamily() == copy.GetFamily()
+            && source.GetFamilyName() == copy.GetFamilyName()
+            && source.GetDefaultFromSequence() == copy.GetDefaultFromSequence();
+    };
+    // The exported index, family and sequence metadata comes from the live table.
+    if (!std::ranges::equal(table.GetColumns() | physicalColumns, snapshot.GetColumns() | physicalColumns,
+            samePhysicalColumn))
+    {
+        error = "Physical columns changed after the export snapshot";
+        return false;
+    }
+
+    table.MutableColumns()->CopyFrom(snapshot.GetColumns());
+    table.MutableKeyColumnNames()->CopyFrom(snapshot.GetKeyColumnNames());
+    table.MutableKeyColumnIds()->CopyFrom(snapshot.GetKeyColumnIds());
+    table.MutableMultiColumnStatistics()->CopyFrom(snapshot.GetMultiColumnStatistics());
     return true;
 }
 
@@ -396,6 +391,7 @@ bool FillTableDescription(
     NKikimrSchemeOp::TBackupTask& task,
     const TPath& sourcePath,
     const TPath& exportItemPath,
+    TExportInfo::EKind kind,
     TString& error)
 {
     if (!sourcePath.IsResolved() || (!sourcePath->IsColumnTable() && !exportItemPath.IsResolved())) {
@@ -406,11 +402,16 @@ bool FillTableDescription(
     if (sourceDescription.HasTable()) {
         auto& table = *sourceDescription.MutableTable();
         const auto& exportItemPathId = exportItemPath.Base()->PathId;
-        if (!FillBackupTableLayout(ss, table, exportItemPathId, error)) {
+        FillSetValForSequences(ss, table, exportItemPathId);
+        const auto copiedPath = GetDescription(ss, exportItemPathId);
+        const auto& copiedTable = copiedPath.GetTable();
+        if (kind != TExportInfo::EKind::YT && !FillSnapshotColumns(table, copiedTable, error)) {
             return false;
         }
-        FillSetValForSequences(ss, table, exportItemPathId);
-        for (const auto& cdcStream : sourceDescription.GetTable().GetCdcStreams()) {
+        *table.MutableSplitBoundary() = copiedTable.GetSplitBoundary();
+        *table.MutablePartitionConfig()->MutablePartitioningPolicy() = copiedTable.GetPartitionConfig().GetPartitioningPolicy();
+
+        for (const auto& cdcStream : table.GetCdcStreams()) {
             auto cdcPathDesc =  GetDescription(ss, TPathId::FromProto(cdcStream.GetPathId()));
             for (const auto& child : cdcPathDesc.GetChildren()) {
                 if (child.GetPathType() == NKikimrSchemeOp::EPathTypePersQueueGroup) {
@@ -442,37 +443,33 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
     modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpBackup);
     modifyScheme.SetInternal(true);
 
-    const TPath exportPath = TPath::Init(exportInfo.ExportPathId, ss);
+    TPath parentPath = TPath::Init(exportInfo.ExportPathId, ss);
     auto& task = *modifyScheme.MutableBackup();
 
+    TString tableName;
     if (item.ParentIdx == Max<ui32>()) {
-        modifyScheme.SetWorkingDir(exportPath.PathString());
-        task.SetTableName(ToString(itemIdx));
-
-        if (!FillTableDescription(
-                ss, task, TPath::Init(item.SourcePathId, ss), exportPath.Child(ToString(itemIdx)), error))
-        {
-            return nullptr;
-        }
+        tableName = ToString(itemIdx);
     } else {
-        auto parentPath = exportPath.Child(ToString(item.ParentIdx));
+        parentPath.Dive(ToString(item.ParentIdx));
 
         auto childParts = SplitPath(item.SourcePathName);
         Y_ABORT_UNLESS(!childParts.empty());
 
-        auto childName = std::move(childParts.back());
+        tableName = std::move(childParts.back());
         childParts.pop_back();
 
         for (const auto& part : childParts) {
             parentPath.Dive(part);
         }
+    }
 
-        modifyScheme.SetWorkingDir(parentPath.PathString());
-        task.SetTableName(childName);
+    modifyScheme.SetWorkingDir(parentPath.PathString());
+    task.SetTableName(tableName);
 
-        if (!FillTableDescription(ss, task, TPath::Init(item.SourcePathId, ss), parentPath.Child(childName), error)) {
-            return nullptr;
-        }
+    if (!FillTableDescription(
+            ss, task, TPath::Init(item.SourcePathId, ss), parentPath.Child(tableName), exportInfo.Kind, error))
+    {
+        return nullptr;
     }
 
     if (exportInfo.Kind != TExportInfo::EKind::YT

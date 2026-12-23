@@ -238,7 +238,7 @@ TColumnOrder::TColumnOrder(const TVector<TString>& order) {
 TString TColumnOrder::AddColumn(const TString& name) {
     auto lcase = to_lower(name);
     ++UseCountLcase_[lcase];
-    if (uint64_t count = ++UseCount_[name]; count > 1) {
+    if (uint64_t count = ++UseCount_[name]; count > 1 || name.empty()) {
         TString generated = name + "_generated_" + ToString(count);
         while (GeneratedToOriginal_.contains(generated)) {
             generated = name + "_generated_" + ToString(++count);

@@ -395,9 +395,8 @@ void TSchemeShard::PersistImportItemScheme(NIceDb::TNiceDb& db, const TImportInf
         );
     }
 
-    if (item.ValidatedTableColumns) {
-        record.Update(NIceDb::TUpdate<Schema::ImportItems::ValidatedTableColumns>(
-            item.ValidatedTableColumns->SerializeAsString()));
+    if (item.ValidatedColumns) {
+        record.Update(NIceDb::TUpdate<Schema::ImportItems::ValidatedColumns>(*item.ValidatedColumns));
     }
 
     if (item.Topic) {
@@ -491,10 +490,6 @@ void TSchemeShard::Handle(TEvPrivate::TEvImportSchemaMappingReady::TPtr& ev, con
 }
 
 void TSchemeShard::Handle(TEvPrivate::TEvImportSchemeQueryResult::TPtr& ev, const TActorContext& ctx) {
-    Execute(CreateTxProgressImport(ev), ctx);
-}
-
-void TSchemeShard::Handle(TEvPrivate::TEvImportColumnExpressionValidationResult::TPtr& ev, const TActorContext& ctx) {
     Execute(CreateTxProgressImport(ev), ctx);
 }
 

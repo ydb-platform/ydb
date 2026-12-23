@@ -6853,7 +6853,7 @@
             },
             {
                 "ColumnId": 26,
-                "ColumnName": "ValidatedTableColumns",
+                "ColumnName": "ValidatedColumns",
                 "ColumnType": "String"
             }
         ],

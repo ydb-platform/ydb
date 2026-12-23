@@ -177,11 +177,9 @@ namespace NKikimr::NBlobDepot {
                         CheckIfDone();
                     },
                     [&](TReadOutcome::TNodata& /*nodata*/) {
-                        // we are reading blob from the original group and it may be partially written -- it is totally
-                        // okay to have some; we need to advance to the next readable blob
-                        auto *range = Resolve.MutableItems(0)->MutableKeyRange();
-                        range->SetEndingKey(Id.AsBinaryString());
-                        range->ClearIncludeEnding();
+                        // the key has gone from the index: it was either a partially written blob of the original group
+                        // or it has just been collected; in the latter case only blobs newer than this one may remain,
+                        // so we have to look for the latest one over the whole range again
                         IssueResolve();
                     },
                     [&](TReadOutcome::TError& error) {

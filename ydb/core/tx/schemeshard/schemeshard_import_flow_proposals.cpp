@@ -13,7 +13,7 @@
 #include <ydb/core/persqueue/public/schema/schema_propose.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/fs_settings.pb.h>
-#include <ydb/core/protos/generated_column.pb.h>
+#include <ydb/core/tx/schemeshard/index/index_utils.h>
 #include <ydb/core/ydb_convert/kesus_description.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/topic_description.h>
@@ -22,17 +22,11 @@
 #include <google/protobuf/util/time_util.h>
 
 #include <util/generic/algorithm.h>
-#include <util/generic/is_in.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::IMPORT
 
 namespace NKikimr {
 namespace NSchemeShard {
-
-bool IsImportDatabaseAvailable(const TSchemeShard& schemeShard, TPathId databaseId) {
-    const auto* path = schemeShard.PathsById.FindPtr(databaseId);
-    return path && !(*path)->Dropped() && !(*path)->PlannedToDrop();
-}
 
 NKikimrCompaction::TCompactionPolicy GetIndexImplTableCompactionPolicy(
     const NKikimrSchemeOp::TPartitionConfig& basePartitionConfig)
@@ -115,77 +109,6 @@ static bool FillDefaultValues(
 }
 
 namespace {
-
-TString CheckReplicaImportColumnExpressions(const NKikimrSchemeOp::TTableDescription& table,
-    const Ydb::Table::CreateTableRequest& backup)
-{
-    const auto& flags = AppData()->FeatureFlags;
-    const auto sequenceColumns = GetSequenceBackedColumns(table);
-    const auto& ttl = table.GetTTLSettings();
-    for (const auto& column : table.GetColumns()) {
-        if (!column.HasDefaultFromExpression()) {
-            continue;
-        }
-        if (auto error = CheckStoredGeneratedSequenceDependency(column, sequenceColumns); error) {
-            return error;
-        }
-
-        const auto& name = column.GetName();
-        const auto& expression = column.GetDefaultFromExpression();
-        const bool stored = expression.GetStored();
-        const bool generated = !expression.GetWritable();
-        if (!generated && !flags.GetEnableDefaultFromExpression()) {
-            return TStringBuilder() << "DEFAULT expressions are disabled. Column: " << name;
-        }
-        if (generated && stored && !flags.GetEnableGeneratedStored()) {
-            return TStringBuilder() << "STORED GENERATED columns are disabled. Column: " << name;
-        }
-        if (generated && !stored && !flags.GetEnableGeneratedVirtual()) {
-            return TStringBuilder() << "VIRTUAL GENERATED columns are disabled. Column: " << name;
-        }
-        if (generated && !stored && name == NTableIndex::NFulltext::RowIdColumn) {
-            return TStringBuilder() << "Column '" << name << "' cannot be VIRTUAL GENERATED";
-        }
-        if (!stored) {
-            const auto& familyName = column.GetFamilyName();
-            const bool defaultFamily = !familyName || familyName == "default"
-                || AnyOf(table.GetPartitionConfig().GetColumnFamilies(), [&](const auto& family) {
-                    return family.HasId() && family.GetId() == 0 && family.GetName() == familyName;
-                });
-            if (!defaultFamily) {
-                return TStringBuilder() << "Cannot set column family for virtual generated column '" << name << "'";
-            }
-        }
-        if (column.GetTypeInfo().HasPgTypeId()) {
-            return TStringBuilder() << "PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions: " << name;
-        }
-        if (generated && IsIn(table.GetKeyColumnNames(), name)) {
-            return TStringBuilder() << "Generated column '" << name << "' cannot be part of the primary key";
-        }
-        if (!stored && ttl.HasEnabled() && ttl.GetEnabled().GetColumnName() == name) {
-            return TStringBuilder() << "Cannot enable TTL on virtual generated column: '" << name << "'";
-        }
-    }
-
-    // Indexes rebuilt from the data may be absent from the creation proposal.
-    const auto isVirtual = [&](const TString& name) {
-        return NTableIndex::IsVirtualGeneratedIndexColumn(table, name);
-    };
-    for (const auto& index : backup.indexes()) {
-        if (NTableIndex::IsLocalTableIndex(index.type_case())) {
-            continue;
-        }
-        const auto& keys = index.index_columns();
-        if (const auto key = FindIf(keys, isVirtual); key != keys.end()) {
-            return TStringBuilder() << "VIRTUAL generated column '" << *key << "' cannot be used as an index key";
-        }
-        const auto& data = index.data_columns();
-        if (const auto column = FindIf(data, isVirtual); column != data.end()) {
-            return TStringBuilder() << "VIRTUAL generated column '" << *column << "' cannot be used as an index data column";
-        }
-    }
-    return {};
-}
 
 // Returns true if the materialized impl tables of `indexDesc` from the backup can be restored into
 // the index as it would be created in this database. Returns false (and fills `error`) when they
@@ -303,11 +226,6 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     const auto& item = importInfo.Items.at(itemIdx);
     Y_ABORT_UNLESS(item.Table);
 
-    if (!IsImportDatabaseAvailable(*ss, importInfo.DomainPathId)) {
-        error = "Import database no longer exists";
-        return nullptr;
-    }
-
     auto propose = MakeModifySchemeTransaction(ss, txId, importInfo);
     auto& record = propose->Record;
 
@@ -317,6 +235,14 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     modifyScheme.SetInternal(true);
 
     const TPath domainPath = TPath::Init(importInfo.DomainPathId, ss);
+    if (!domainPath.IsResolved() || domainPath.IsDeleted() || domainPath.IsUnderDeleting()) {
+        error = "Import destination database no longer exists";
+        return nullptr;
+    }
+    if (item.ValidatedColumns && !IsInLiveImportDatabase(ss, importInfo, item.DstPathName)) {
+        error = "Import destination no longer belongs to the validated database";
+        return nullptr;
+    }
 
     std::pair<TString, TString> wdAndPath;
     if (!TrySplitPathByDb(item.DstPathName, domainPath.PathString(), wdAndPath, error)) {
@@ -337,12 +263,6 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
             return nullptr;
         }
     } else {
-        if (item.ValidatedTableColumns) {
-            auto& condition = *modifyScheme.AddApplyIf();
-            condition.SetPathOwnerId(importInfo.DomainPathId.OwnerId);
-            condition.SetPathId(importInfo.DomainPathId.LocalPathId);
-        }
-
         auto& indexedTable = *modifyScheme.MutableCreateIndexedTable();
         auto& tableDesc = *indexedTable.MutableTableDescription();
         tableDesc.SetName(wdAndPath.second);
@@ -350,15 +270,15 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
 
         Y_ABORT_UNLESS(ss->TableProfilesLoaded);
         Ydb::StatusIds::StatusCode status;
-        if (!FillTableDescription(modifyScheme, *item.Table, ss->TableProfiles, status, error, true, item.ValidatedTableColumns.Get())) {
+        if (!FillTableDescription(modifyScheme, *item.Table, ss->TableProfiles, status, error, true,
+                item.ValidatedColumns.Get())) {
             return nullptr;
         }
-        // Check the DDL restrictions outside KQP's expression input before dropping a replica placeholder.
-        if (item.ReplicationConfig && item.ValidatedTableColumns) {
-            if (auto issue = CheckReplicaImportColumnExpressions(tableDesc, *item.Table); issue) {
-                error = std::move(issue);
-                return nullptr;
-            }
+
+        if (item.ValidatedColumns) {
+            auto* applyIf = modifyScheme.AddApplyIf();
+            applyIf->SetPathOwnerId(importInfo.DomainPathId.OwnerId);
+            applyIf->SetPathId(importInfo.DomainPathId.LocalPathId);
         }
 
         const bool physicalBloomOnly = !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
@@ -475,6 +395,20 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
         if (!FillDefaultValues(item, indexedTable, error)) {
             return nullptr;
         }
+
+        if (item.State == TImportInfo::EState::DropPlaceholder && item.ValidatedColumns) {
+            // Validate against the current DDL rules before replacing the replica placeholder.
+            if (!ValidateReplicaImportTableSchema(ss, domainPath, TPath::Resolve(item.DstPathName, ss), indexedTable, error)) {
+                return nullptr;
+            }
+            // Indexes rebuilt from restored rows need the same expression check as materialized indexes.
+            for (const auto& index : item.Table->indexes()) {
+                if (!NTableIndex::IsLocalTableIndex(index.type_case())
+                        && !NTableIndex::CheckIndexColumnExpressions(tableDesc, index.index_columns(), index.data_columns(), error)) {
+                    return nullptr;
+                }
+            }
+        }
     }
 
     if (importInfo.UserSID) {
@@ -548,15 +482,17 @@ static NKikimrSchemeOp::TTableDescription RebuildTableDescription(
     }
 
     for (const auto& column : scheme.columns()) {
+        // The row conversion treats an unspecified generated mode as VIRTUAL.
         if (column.has_generated_from_expression()
-            && column.generated_from_expression().mode() != Ydb::Table::GeneratedExpression::MODE_STORED) {
+                && column.generated_from_expression().mode() != Ydb::Table::GeneratedExpression::MODE_STORED) {
             continue;
         }
+
         auto it = columnNameToIdx.find(column.name());
         Y_ABORT_UNLESS(it != columnNameToIdx.end());
 
         Y_ABORT_UNLESS(it->second < src.ColumnsSize());
-        tableDesc.MutableColumns()->Add()->CopyFrom(src.GetColumns(it->second));
+        tableDesc.AddColumns()->CopyFrom(src.GetColumns(it->second));
     }
 
     for (const auto& stat : scheme.statistics()) {

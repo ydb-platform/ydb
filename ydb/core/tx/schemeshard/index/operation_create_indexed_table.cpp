@@ -167,20 +167,6 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
         }
     }
 
-    // Check the database selected by the import before CREATE can report a name conflict.
-    if (tx.GetInternal() && baseTableDescription.GetIsRestore() && tx.ApplyIfSize()) {
-        const auto& parent = *workingDir.Base();
-        const auto domainId = parent.IsDomainRoot() ? parent.PathId : parent.DomainPathId;
-        const bool sameDatabase = AnyOf(tx.GetApplyIf(), [&](const auto& condition) {
-            return condition.HasPathOwnerId() && condition.HasPathId()
-                && condition.GetPathOwnerId() == domainId.OwnerId && condition.GetPathId() == domainId.LocalPathId;
-        });
-        const auto* database = context.SS->PathsById.FindPtr(domainId);
-        if (!sameDatabase || !database || (*database)->Dropped() || (*database)->PlannedToDrop()) {
-            return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, "Import destination database has changed")};
-        }
-    }
-
     TPath baseTablePath = workingDir.Child(baseTableDescription.GetName());
     {
         TString msg = "invalid table name: ";

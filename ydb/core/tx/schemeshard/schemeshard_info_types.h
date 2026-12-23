@@ -4222,7 +4222,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         TString SrcPrefix;
         TString SrcPath; // Src path from schema mapping
         TMaybe<Ydb::Table::CreateTableRequest> Table;
-        TMaybe<NKikimrSchemeOp::TTableDescription> ValidatedTableColumns;
+        TMaybe<NKikimrSchemeOp::TTableDescription> ValidatedColumns;
         TMaybe<Ydb::Topic::CreateTopicRequest> Topic;
         TMaybe<Ydb::Table::DescribeSystemViewResult> SysView;
         TMaybe<NKikimrSchemeOp::TImportKesus> Kesus;
@@ -4239,7 +4239,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         EChangefeedState ChangefeedState = EChangefeedState::CreateChangefeed;
         TTxId WaitTxId = InvalidTxId;
         TActorId SchemeGetter;
-        TActorId SchemeQueryExecutor; // KQP query preparation or column expression validation.
+        TActorId SchemeQueryExecutor;
         TActorId KesusRestorer;
         int NextIndexIdx = 0;
         int NextChangefeedIdx = 0;

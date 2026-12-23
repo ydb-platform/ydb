@@ -7,10 +7,8 @@
 #include <ydb/core/backup/common/checksum.h>
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/metadata.h>
-#include <ydb/core/base/counters.h>
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/localdb.h>
-#include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/discovery/discovery.h>
 #include <ydb/core/kesus/tablet/events.h>
@@ -33,12 +31,12 @@
 #include <ydb/core/testlib/audit_helpers/audit_helper.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
-#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/test_with_reboots.h>
+#include <ydb/core/tx/tx_allocator_client/actor_client.h>
 #include <ydb/core/wrappers/events/get_object.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
 #include <ydb/core/ydb_convert/kesus_description.h>
@@ -4469,12 +4467,11 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         }
     }
 
-    TString ImportTableRequest(TStringBuf settings = "") {
-        return TStringBuilder() << R"(
+    TString ImportTableRequest() {
+        return R"(
             ImportFromS3Settings {
               endpoint: "localhost:%d"
               scheme: HTTP
-        )" << settings << R"(
               items {
                 source_prefix: ""
                 destination_path: "/MyRoot/Table"
@@ -4622,501 +4619,6 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         UNIT_ASSERT_VALUES_EQUAL(restoreProposals, 1);
     }
 
-    THashMap<TString, TString> ColumnExpressionBackup(const TString& literal = "fallback", bool withVirtual = false,
-        const TString& defaultExpression = "RandomNumber(1) * 0ul + 42ul")
-    {
-        Ydb::Table::CreateTableRequest scheme;
-        auto* key = scheme.add_columns();
-        key->set_name("key");
-        key->mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
-        auto* value = scheme.add_columns();
-        value->set_name("value");
-        value->mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
-        value->mutable_default_from_expression()->set_expression(defaultExpression);
-        auto* payload = scheme.add_columns();
-        payload->set_name("payload");
-        payload->mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::STRING);
-        payload->mutable_from_literal()->mutable_type()->set_type_id(Ydb::Type::STRING);
-        payload->mutable_from_literal()->mutable_value()->set_bytes_value(literal);
-        if (withVirtual) {
-            auto* generated = scheme.add_columns();
-            generated->set_name("generated");
-            generated->mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
-            generated->mutable_generated_from_expression()->set_expression("key + 1ul");
-        }
-        scheme.add_primary_key("key");
-        TString text;
-        UNIT_ASSERT(google::protobuf::TextFormat::PrintToString(scheme, &text));
-        return {
-            {"/metadata.json", R"({"version": 0})"},
-            {"/scheme.pb", std::move(text)},
-            {"/data_00.csv", "1,7,\"body\"\n"},
-        };
-    }
-
-    Y_UNIT_TEST_TWIN(ImportValidatesOnlyTablesWithColumnExpressions, WithExpressions) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(WithExpressions).SetupKqpProxy(WithExpressions));
-        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
-
-        const auto plain = GenerateTestData(Utf8KeyValueScheme(), {{"a", 1}});
-        auto objects = ConvertTestData(plain);
-        TStringBuf expressionItem;
-        if constexpr (WithExpressions) {
-            for (auto& [file, contents] : ColumnExpressionBackup()) {
-                objects.emplace(TStringBuilder() << "/expression" << file, std::move(contents));
-            }
-            expressionItem = R"pb(items { source_prefix: "expression" destination_path: "/MyRoot/ExpressionTable" })pb";
-        }
-
-        ui32 validationRequests = 0;
-        auto observeRequests = runtime.AddObserver<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest>([&](const auto& ev) {
-            ++validationRequests;
-            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetInput().ArbitraryDefaultsSize(), 1);
-        });
-        Run(runtime, env, std::move(objects), ImportTableRequest(expressionItem));
-
-        UNIT_ASSERT_VALUES_EQUAL(validationRequests, WithExpressions ? 1u : 0u);
-        const auto shards = GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table");
-        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
-        const auto content = ReadTable(runtime, shards.front(), "Table", {"key"}, {"key", "value"});
-        NKqp::CompareYson(plain.Data[0].YsonStr, content);
-        if constexpr (WithExpressions) {
-            TestLs(runtime, "/MyRoot/ExpressionTable", false, NLs::PathExist);
-        }
-    }
-
-    Y_UNIT_TEST_TWIN(ColumnExpressionValidationRejectsPermanentErrors, MissingResult) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
-        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
-        TPortManager ports;
-        const auto port = ports.GetPort();
-        TS3Mock s3(ColumnExpressionBackup("fallback", /*withVirtual=*/false,
-            "IF(CurrentLanguageVersion() = '', 42ul, RandomNumber(1) * 0ul + 42ul)"), TS3Mock::TSettings(port));
-        UNIT_ASSERT(s3.Start());
-
-        ui32 validationRequests = 0;
-        TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime, [&](const auto&) {
-            ++validationRequests;
-            return MissingResult;
-        });
-        constexpr ui64 importId = 100;
-        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
-        if constexpr (MissingResult) {
-            runtime.WaitFor("column expression validation requested", [&] { return !requests.empty(); });
-            const auto& request = requests.front();
-            auto response = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
-            response->Record.SetStatus(Ydb::StatusIds::SUCCESS);
-            runtime.Send(new IEventHandle(request->Sender, request->Recipient, response.Release(), 0, request->Cookie));
-        }
-        env.TestWaitNotification(runtime, importId);
-        UNIT_ASSERT_VALUES_EQUAL(validationRequests, 1u);
-        const TStringBuf issue = MissingResult
-            ? "KQP returned no column expression validation result"
-            : "uses CurrentLanguageVersion";
-        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED), issue);
-    }
-
-    Y_UNIT_TEST(ColumnExpressionValidationRejectsDuplicateResult) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
-        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
-        TPortManager ports;
-        const auto port = ports.GetPort();
-        TS3Mock s3(ColumnExpressionBackup(), TS3Mock::TSettings(port));
-        UNIT_ASSERT(s3.Start());
-
-        TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime);
-        constexpr ui64 importId = 100;
-        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
-        runtime.WaitFor("column expression validation requested", [&] { return !requests.empty(); });
-
-        const auto& request = requests.front();
-        auto response = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
-        response->Record.SetStatus(Ydb::StatusIds::SUCCESS);
-        auto& result = *response->Record.MutableResult();
-        for (ui32 i = 0; i < 2; ++i) {
-            auto& column = *result.AddColumns();
-            column.SetName("value");
-            column.MutableDefaultFromExpression();
-        }
-        runtime.Send(new IEventHandle(request->Sender, request->Recipient, response.Release(), 0, request->Cookie));
-        env.TestWaitNotification(runtime, importId);
-
-        UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1u);
-        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED),
-            "Duplicate validated column: value");
-        TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
-    }
-
-    Y_UNIT_TEST(ImportsValidateColumnExpressionsIndependently) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
-        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
-        TPortManager ports;
-        const auto port = ports.GetPort();
-
-        constexpr ui32 firstTables = 9;
-        auto objects = ColumnExpressionBackup();
-        NKikimrImport::TCreateImportRequest firstRequest;
-        auto& settings = *firstRequest.MutableImportFromS3Settings();
-        settings.set_endpoint(TStringBuilder() << "localhost:" << port);
-        settings.set_scheme(Ydb::Import::ImportFromS3Settings::HTTP);
-        for (ui32 i = 0; i < firstTables; ++i) {
-            const TString name = TStringBuilder() << "Table" << i;
-            for (auto& [file, contents] : ColumnExpressionBackup()) {
-                objects.emplace(TStringBuilder() << '/' << name << file, std::move(contents));
-            }
-            auto* item = settings.add_items();
-            item->set_source_prefix(name);
-            item->set_destination_path(TStringBuilder() << "/MyRoot/" << name);
-        }
-        TS3Mock s3(std::move(objects), TS3Mock::TSettings(port));
-        UNIT_ASSERT(s3.Start());
-
-        TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime);
-        constexpr ui64 firstImport = 100;
-        TestImport(runtime, firstImport, "/MyRoot", firstRequest.DebugString());
-        runtime.WaitFor("first import requested validation for every item", [&] { return requests.size() == firstTables; });
-
-        constexpr ui64 secondImport = firstImport + 1;
-        TestImport(runtime, secondImport, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
-        runtime.WaitFor("second import requested validation", [&] { return requests.size() == firstTables + 1; });
-
-        THashSet<TActorId> senders;
-        for (const auto& request : requests) {
-            UNIT_ASSERT(senders.insert(request->Sender).second);
-        }
-
-        // Hold the first import's requests while the second import completes.
-        std::swap(requests.front(), requests.back());
-        requests.Unblock(1);
-        env.TestWaitNotification(runtime, secondImport);
-        TestGetImport(runtime, secondImport, "/MyRoot", Ydb::StatusIds::SUCCESS);
-
-        requests.Stop().Unblock();
-        env.TestWaitNotification(runtime, firstImport);
-        TestGetImport(runtime, firstImport, "/MyRoot", Ydb::StatusIds::SUCCESS);
-    }
-
-    Y_UNIT_TEST_TWIN(ImportOwnsColumnExpressionValidationAfterSchemeDownload, DelayAcceptance) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
-        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
-        TPortManager ports;
-        const auto port = ports.GetPort();
-        TS3Mock s3(ColumnExpressionBackup(), TS3Mock::TSettings(port));
-        UNIT_ASSERT(s3.Start());
-
-        ui32 validationRequests = 0;
-        auto observeRequests = runtime.AddObserver<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest>([&](const auto&) {
-            ++validationRequests;
-        });
-        TBlockEvents<TEvPrivate::TEvImportSchemeReady> schemes(runtime);
-        TBlockEvents<TEvPrivate::TEvImportColumnExpressionValidationResult> results(runtime);
-
-        constexpr ui64 importId = 100;
-        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
-        runtime.WaitFor("scheme getter finished", [&] { return !schemes.empty(); });
-        UNIT_ASSERT(schemes.front()->Get()->Success);
-        UNIT_ASSERT_VALUES_EQUAL(validationRequests, 0u);
-
-        schemes.Stop().Unblock();
-        runtime.WaitFor("SchemeShard received validation result", [&] { return !results.empty(); });
-        UNIT_ASSERT_VALUES_EQUAL(results.front()->Get()->Status, Ydb::StatusIds::SUCCESS);
-        UNIT_ASSERT_VALUES_EQUAL(validationRequests, 1u);
-        TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
-
-        if constexpr (DelayAcceptance) {
-            runtime.UpdateCurrentMonotonicTime(results.front()->Get()->Deadline);
-        } else {
-            TestCancelImport(runtime, importId + 1, "/MyRoot", importId);
-            env.TestWaitNotification(runtime, importId);
-        }
-        results.Stop().Unblock();
-        if constexpr (DelayAcceptance) {
-            env.TestWaitNotification(runtime, importId);
-            UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED),
-                "Column expression validation ran out of time");
-        } else {
-            TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
-        }
-        UNIT_ASSERT_VALUES_EQUAL(validationRequests, 1u);
-        TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
-    }
-
-    Y_UNIT_TEST(SiblingFailureStopsImportColumnExpressionValidation) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
-        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
-        TPortManager ports;
-        const auto port = ports.GetPort();
-        auto objects = ColumnExpressionBackup();
-        objects["/broken/metadata.json"] = "invalid metadata";
-        TS3Mock s3(std::move(objects), TS3Mock::TSettings(port));
-        UNIT_ASSERT(s3.Start());
-
-        TBlockEvents<TEvPrivate::TEvImportSchemeReady> failedSchemes(runtime, [](const auto& ev) {
-            return ev->Get()->ItemIdx == 1;
-        });
-        TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime);
-        constexpr ui64 importId = 100;
-        TestImport(runtime, importId, "/MyRoot", Sprintf(R"pb(
-            ImportFromS3Settings {
-                endpoint: "localhost:%d"
-                scheme: HTTP
-                items { destination_path: "/MyRoot/Table" }
-                items { source_prefix: "broken" destination_path: "/MyRoot/Broken" }
-            }
-        )pb", port));
-
-        runtime.WaitFor("one item validating and another failing", [&] { return !requests.empty() && !failedSchemes.empty(); });
-        UNIT_ASSERT(!failedSchemes.front()->Get()->Success);
-        const auto validator = requests.front()->Sender;
-        failedSchemes.Stop().Unblock();
-        env.TestWaitNotification(runtime, importId);
-        runtime.WaitFor("column expression validator stopped", [&] { return !runtime.FindActor(validator); });
-        requests.Stop().Unblock();
-
-        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
-        TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
-        TestLs(runtime, "/MyRoot/Broken", false, NLs::PathNotExist);
-    }
-
-    Y_UNIT_TEST_TWIN(ColumnExpressionValidationRetriesAfterOverload, CancelBeforeRetry) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
-        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
-        TPortManager ports;
-        const auto port = ports.GetPort();
-        TS3Mock s3(ColumnExpressionBackup(), TS3Mock::TSettings(port));
-        UNIT_ASSERT(s3.Start());
-
-        NActors::TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime);
-        constexpr ui64 importId = 100;
-        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
-        runtime.WaitFor("column expression validation started", [&] { return !requests.empty(); });
-        UNIT_ASSERT_VALUES_EQUAL(requests.front()->Get()->Record.GetLogicalDatabase(), "/MyRoot");
-        const auto validator = requests.front()->Sender;
-        const auto compiler = requests.front()->Recipient;
-        const auto cookie = requests.front()->Cookie;
-        runtime.EnableScheduleForActor(validator);
-        requests.clear();
-
-        const auto start = runtime.GetCurrentTime();
-        auto response = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
-        response->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
-        runtime.Send(new IEventHandle(validator, compiler, response.Release(), 0, cookie));
-
-        auto duplicate = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
-        duplicate->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
-        runtime.Send(new IEventHandle(validator, compiler, duplicate.Release(), 0, cookie));
-        runtime.SimulateSleep(TDuration::Seconds(1));
-        UNIT_ASSERT(requests.empty());
-        TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
-
-        if constexpr (CancelBeforeRetry) {
-            TestCancelImport(runtime, importId + 1, "/MyRoot", importId);
-            env.TestWaitNotification(runtime, importId);
-            runtime.WaitFor("validator was cancelled", [&] { return !runtime.FindActor(validator); });
-
-            runtime.SimulateSleep(TDuration::Seconds(5));
-            TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
-            UNIT_ASSERT_C(requests.empty(), "Cancelled import restarted column expression validation");
-            return;
-        }
-
-        runtime.WaitFor("validator sent a new validation request", [&] { return !requests.empty(); });
-        UNIT_ASSERT_VALUES_EQUAL(requests.front()->Get()->Record.GetLogicalDatabase(), "/MyRoot");
-        UNIT_ASSERT_VALUES_EQUAL(requests.front()->Sender, validator);
-        UNIT_ASSERT_UNEQUAL(requests.front()->Cookie, cookie);
-        UNIT_ASSERT(runtime.GetCurrentTime() - start >= TDuration::Seconds(3));
-
-        auto staleSuccess = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
-        staleSuccess->Record.SetStatus(Ydb::StatusIds::SUCCESS);
-        staleSuccess->Record.MutableResult();
-        runtime.Send(new IEventHandle(validator, compiler, staleSuccess.Release(), 0, cookie));
-        runtime.SimulateSleep(TDuration::MilliSeconds(1));
-        TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
-        UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1u);
-
-        requests.Stop().Unblock();
-        env.TestWaitNotification(runtime, importId);
-        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::SUCCESS);
-        const auto table = DescribePath(runtime, "/MyRoot/Table");
-        UNIT_ASSERT_VALUES_EQUAL(table.GetPathDescription().GetTable().GetColumns(1)
-            .GetDefaultFromExpression().GetExprText(), "RandomNumber(1) * 0ul + 42ul");
-    }
-
-    Y_UNIT_TEST(ImportIgnoresColumnExpressionValidationResultAfterCancellation) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
-        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
-        TPortManager ports;
-        const auto port = ports.GetPort();
-        TS3Mock s3(ColumnExpressionBackup(), TS3Mock::TSettings(port));
-        UNIT_ASSERT(s3.Start());
-
-        NActors::TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime);
-        constexpr ui64 importId = 100;
-        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
-        runtime.WaitFor("column expression validation requested", [&] { return !requests.empty(); });
-
-        const auto validator = requests.front()->Sender;
-        const auto cookie = requests.front()->Cookie;
-        const auto compiler = requests.front()->GetRecipientRewrite();
-        NActors::TBlockEvents<IEventHandle> bootstraps(runtime, [compiler](const auto& ev) {
-            return ev->Sender == compiler && ev->GetTypeRewrite() == TEvents::TSystem::Bootstrap;
-        });
-        Y_DEFER { bootstraps.Stop().Unblock(); };
-        NActors::TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse> replies(runtime,
-            [validator](const auto& ev) { return ev->Recipient == validator; });
-        requests.Stop().Unblock();
-        runtime.WaitFor("column expression validation admitted", [&] { return !bootstraps.empty(); });
-
-        TestCancelImport(runtime, importId + 1, "/MyRoot", importId);
-        env.TestWaitNotification(runtime, importId);
-        runtime.WaitFor("import column expression validator stopped", [&] { return !runtime.FindActor(validator); });
-
-        const auto sendProbe = [&](ui64 probeCookie) {
-            auto probe = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest>(NKikimrSchemeOp::TTableDescription{});
-            runtime.Send(new IEventHandle(compiler, validator, probe.Release(), 0, probeCookie), 0, true);
-        };
-        const auto expectReply = [&](ui64 expectedCookie, Ydb::StatusIds::StatusCode status) {
-            runtime.WaitFor("column expression validation reply", [&] { return !replies.empty(); }, TDuration::Seconds(30));
-            UNIT_ASSERT_VALUES_EQUAL(replies.front()->Cookie, expectedCookie);
-            UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), status);
-            replies.Unblock(1);
-        };
-        // Check the stopped validator's admission entry using its original sender ID.
-        sendProbe(cookie + 1);
-        expectReply(cookie + 1, Ydb::StatusIds::OVERLOADED);
-        bootstraps.Stop().Unblock();
-        expectReply(cookie, Ydb::StatusIds::SUCCESS);
-
-        sendProbe(cookie + 2);
-        expectReply(cookie + 2, Ydb::StatusIds::SUCCESS);
-        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
-        TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
-    }
-
-    Y_UNIT_TEST_TWIN(ColumnExpressionValidationStopsWhenImportBudgetExpires, DeliverLateSuccess) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
-        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
-        TPortManager ports;
-        const auto port = ports.GetPort();
-        TS3Mock s3(ColumnExpressionBackup(), TS3Mock::TSettings(port));
-        UNIT_ASSERT(s3.Start());
-
-        NActors::TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime);
-        constexpr ui64 importId = 100;
-        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
-        runtime.WaitFor("column expression validation started", [&] { return !requests.empty(); });
-        const auto compiler = requests.front()->Recipient;
-        const auto cookie = requests.front()->Cookie;
-        const auto& request = requests.front()->Get()->Record;
-        const auto validator = requests.front()->Sender;
-        const auto firstDeadline = TInstant::MicroSeconds(request.GetDeadlineMicros());
-        runtime.EnableScheduleForActor(validator);
-        requests.clear();
-
-        TBlockEvents<TEvents::TEvWakeup> retries(runtime, [validator](const auto& ev) { return ev->Recipient == validator; });
-        auto response = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
-        response->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
-        runtime.Send(new IEventHandle(validator, compiler, response.Release(), 0, cookie));
-        runtime.WaitFor("validator scheduled a retry", [&] { return !retries.empty(); });
-        runtime.UpdateCurrentTime(firstDeadline + TDuration::Seconds(110));
-        retries.Stop().Unblock();
-
-        runtime.WaitFor("validator retried column expression validation", [&] { return !requests.empty(); });
-        UNIT_ASSERT_VALUES_EQUAL(requests.front()->Sender, validator);
-        UNIT_ASSERT_UNEQUAL(requests.front()->Cookie, cookie);
-        const auto deadline = TInstant::MicroSeconds(requests.front()->Get()->Record.GetDeadlineMicros());
-        UNIT_ASSERT_VALUES_EQUAL(deadline, firstDeadline + TDuration::Minutes(2));
-        const auto finalCookie = requests.front()->Cookie;
-        requests.clear();
-
-        TBlockEvents<IEventHandle> pendingTimers(runtime, [validator](const auto& ev) {
-            // The runtime stamps scheduled events with an empty sender.
-            return DeliverLateSuccess && ev->Recipient == validator && !ev->Sender
-                && ev->GetTypeRewrite() != TEvents::TEvWakeup::EventType;
-        });
-
-        runtime.UpdateCurrentTime(deadline);
-        if constexpr (DeliverLateSuccess) {
-            // A backward wall-clock adjustment cannot extend the elapsed attempt.
-            runtime.UpdateCurrentWallTime(deadline - TDuration::Seconds(1));
-            auto success = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
-            success->Record.SetStatus(Ydb::StatusIds::SUCCESS);
-            success->Record.MutableResult();
-            runtime.Send(new IEventHandle(validator, compiler, success.Release(), 0, finalCookie));
-        }
-        env.TestWaitNotification(runtime, importId);
-
-        constexpr TStringBuf detail = DeliverLateSuccess
-            ? "No validation result before the deadline" : "KQP column expression validation timed out";
-        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED), TStringBuilder()
-            << "Column expression validation ran out of time: " << detail);
-        UNIT_ASSERT(requests.empty());
-        TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
-        pendingTimers.Stop().Unblock();
-    }
-
-    Y_UNIT_TEST(ColumnExpressionSchemaCommitSizeLimit) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
-        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
-        runtime.GetAppData().FeatureFlags.SetEnableGeneratedVirtual(true);
-        TControlBoard::SetValue(8, runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB);
-        const auto broken = GetServiceCounters(runtime.GetAppData().Counters, "tablets")->GetCounter("alerts_broken", true);
-        const auto initialBroken = broken->Val();
-        const TString literal(5 * 1024 * 1024, 'x');
-        TPortManager ports;
-        const auto port = ports.GetPort();
-        TS3Mock s3(ColumnExpressionBackup(literal, /*withVirtual=*/true), TS3Mock::TSettings(port));
-        UNIT_ASSERT(s3.Start());
-
-        ui32 validationRequests = 0;
-        auto observeRequests = runtime.AddObserver<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest>([&](const auto&) {
-            ++validationRequests;
-        });
-        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> creates(runtime, [](const auto& ev) {
-            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
-                return tx.HasCreateTable() || tx.HasCreateIndexedTable();
-            });
-        });
-
-        constexpr ui64 importId = 100;
-        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
-        runtime.WaitFor("large import schema persisted before table creation", [&] {
-            return !creates.empty() || broken->Val() != initialBroken;
-        }, TDuration::Seconds(30));
-        UNIT_ASSERT_VALUES_EQUAL_C(broken->Val(), initialBroken, "Persisting the column expression schema broke a tablet executor");
-        UNIT_ASSERT_VALUES_EQUAL(validationRequests, 1u);
-
-        // The small limit covers persisting the import schema. The subsequent create has its own redo.
-        TControlBoard::SetValue(256, runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB);
-        creates.Stop();
-        creates.clear();
-        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-        env.TestWaitNotification(runtime, importId);
-        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::SUCCESS);
-        UNIT_ASSERT_VALUES_EQUAL(validationRequests, 1u);
-        const auto table = DescribePath(runtime, "/MyRoot/Table");
-        const auto& columns = table.GetPathDescription().GetTable().GetColumns();
-        UNIT_ASSERT_VALUES_EQUAL(columns.size(), 4);
-        UNIT_ASSERT_VALUES_EQUAL(columns[1].GetDefaultFromExpression().GetExprText(), "RandomNumber(1) * 0ul + 42ul");
-        UNIT_ASSERT_C(columns[2].GetDefaultFromLiteral().value().bytes_value() == literal, "Literal default was not preserved");
-        const auto& generated = columns[3].GetDefaultFromExpression();
-        UNIT_ASSERT_VALUES_EQUAL(generated.GetExprText(), "key + 1ul");
-        UNIT_ASSERT(!generated.GetStored());
-        UNIT_ASSERT(!generated.GetWritable());
-        UNIT_ASSERT_VALUES_EQUAL(generated.DependencyColumnNamesSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(generated.GetDependencyColumnNames(0), "key");
-    }
-
     void CreateReplicaPlaceholder(TTestBasicRuntime& runtime, TTestEnv& env, ui64 txId,
             const TString& name = "Table", bool withIndex = false) {
         const auto table = Sprintf(R"(
@@ -5154,177 +4656,6 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         env.TestWaitNotification(runtime, txId);
     }
 
-    void CheckReplicaImportKeepsPlaceholder(THashMap<TString, TString> backup, TStringBuf issue,
-            void (TFeatureFlags::*setFeatureFlag)(bool) = nullptr, bool materializeIndexes = false) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true)
-            .EnableTablePgTypes(true).DisablePgCompatibility(false)
-            .EnableIndexMaterialization(materializeIndexes));
-        auto& flags = runtime.GetAppData().FeatureFlags;
-        flags.SetEnableDefaultFromExpression(true);
-        flags.SetEnableGeneratedStored(true);
-        flags.SetEnableGeneratedVirtual(true);
-        if (materializeIndexes) {
-            flags.SetEnableBackupTableChecksum(true);
-        }
-        CreateReplicaPlaceholder(runtime, env, 10);
-        const auto placeholder = DescribePath(runtime, "/MyRoot/Table").GetPathId();
-
-        TPortManager ports;
-        const auto port = ports.GetPort();
-        TS3Mock s3(std::move(backup), TS3Mock::TSettings(port));
-        UNIT_ASSERT(s3.Start());
-
-        constexpr ui64 importId = 100;
-        TBlockEvents<TEvPrivate::TEvImportColumnExpressionValidationResult> validation(runtime, [](const auto& ev) {
-            return ev->Get()->ImportId == importId;
-        });
-        TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> allocate(runtime, [&](const auto& ev) {
-            return setFeatureFlag && ev->Cookie == importId;
-        });
-        ui32 drops = 0;
-        auto proposals = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
-            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
-                if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpDropTable) {
-                    ++drops;
-                }
-            }
-        });
-
-        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest(
-            materializeIndexes ? "index_population_mode: INDEX_POPULATION_MODE_IMPORT" : "").c_str(), port));
-        runtime.WaitFor("KQP column expression validation result", [&] { return !validation.empty(); });
-        UNIT_ASSERT_VALUES_EQUAL_C(validation.front()->Get()->Status, Ydb::StatusIds::SUCCESS, validation.front()->Get()->Error);
-        validation.Stop().Unblock();
-        if (setFeatureFlag) {
-            runtime.WaitFor("transaction allocation after scheme acceptance", [&] { return !allocate.empty(); });
-            (flags.*setFeatureFlag)(false);
-            allocate.Stop().Unblock();
-        }
-        env.TestWaitNotification(runtime, importId);
-        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED), issue);
-
-        const auto desc = DescribePath(runtime, "/MyRoot/Table");
-        UNIT_ASSERT_VALUES_EQUAL_C(drops, 0u, desc.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(desc.GetStatus(), NKikimrScheme::StatusSuccess);
-        UNIT_ASSERT_VALUES_EQUAL(desc.GetPathId(), placeholder);
-        UNIT_ASSERT_VALUES_EQUAL(desc.GetPathDescription().GetTable().GetReplicationConfig().GetImportState(),
-            TTableReplicationConfig::WAITING_IMPORT);
-    }
-
-    THashMap<TString, TString> ReplicaGeneratedColumnBackup(
-            TStringBuf key, TStringBuf sequence, TStringBuf mode, TStringBuf family = "",
-            TStringBuf generatedColumnName = "generated") {
-        return {
-            {"/metadata.json", R"({"version": 0})"},
-            {"/scheme.pb", TStringBuilder() << R"pb(
-                columns {
-                    name: "key"
-                    type { optional_type { item { type_id: INT64 } } }
-            )pb" << sequence << R"pb(
-                }
-                columns {
-                    name: ")pb" << generatedColumnName << R"pb("
-                    type { optional_type { item { type_id: INT64 } } }
-                    family: ")pb" << family << R"pb("
-                    generated_from_expression {
-                        expression: "key + 1l"
-                        mode: )pb" << mode << R"pb(
-                    }
-                }
-                primary_key: ")pb" << key << '"'},
-            {"/data_00.csv", ""},
-        };
-    }
-
-    Y_UNIT_TEST_TWIN(ReplicaImportKeepsPlaceholderForInvalidGeneratedColumn, GeneratedKey) {
-        if constexpr (GeneratedKey) {
-            CheckReplicaImportKeepsPlaceholder(ReplicaGeneratedColumnBackup("generated", "", "MODE_STORED"),
-                "Generated column 'generated' cannot be part of the primary key");
-        } else {
-            CheckReplicaImportKeepsPlaceholder(ReplicaGeneratedColumnBackup("key", R"pb(
-                from_sequence { name: "_serial_column_key" data_type { type_id: INT64 } }
-            )pb", "MODE_STORED"), "STORED generated column 'generated' cannot depend on Serial column 'key'");
-        }
-    }
-
-    Y_UNIT_TEST_TWIN(ReplicaImportKeepsPlaceholderWhenGeneratedModeIsDisabled, Stored) {
-        CheckReplicaImportKeepsPlaceholder(
-            ReplicaGeneratedColumnBackup("key", "", Stored ? "MODE_STORED" : "MODE_VIRTUAL"),
-            Stored ? "STORED GENERATED columns are disabled. Column: generated"
-                   : "VIRTUAL GENERATED columns are disabled. Column: generated",
-            Stored ? &TFeatureFlags::SetEnableGeneratedStored : &TFeatureFlags::SetEnableGeneratedVirtual);
-    }
-
-    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderWhenDefaultExpressionsAreDisabled) {
-        CheckReplicaImportKeepsPlaceholder(ColumnExpressionBackup(), "DEFAULT expressions are disabled. Column: value",
-            &TFeatureFlags::SetEnableDefaultFromExpression);
-    }
-
-    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForVirtualColumnInFamily) {
-        CheckReplicaImportKeepsPlaceholder(ReplicaGeneratedColumnBackup("key", "", "MODE_VIRTUAL", "data"),
-            "Cannot set column family for virtual generated column 'generated'");
-    }
-
-    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForVirtualFulltextRowId) {
-        CheckReplicaImportKeepsPlaceholder(
-            ReplicaGeneratedColumnBackup("key", "", "MODE_VIRTUAL", "", NTableIndex::NFulltext::RowIdColumn),
-            "Column '__ydb_row_id' cannot be VIRTUAL GENERATED");
-    }
-
-    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForPostgreSQLDefaultExpression) {
-        auto backup = ColumnExpressionBackup();
-        backup.at("/scheme.pb") = R"pb(
-            columns { name: "key" type { optional_type { item { type_id: UINT64 } } } }
-            columns { name: "value" type { pg_type { type_name: "pgint8" oid: 20 } } default_from_expression { expression: "ToPg(42l)" } }
-            primary_key: "key"
-        )pb";
-        CheckReplicaImportKeepsPlaceholder(std::move(backup),
-            "PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions: value");
-    }
-
-    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForVirtualTtlColumn) {
-        auto backup = ColumnExpressionBackup("fallback", /*withVirtual=*/true);
-        backup.at("/scheme.pb") += R"pb(
-            ttl_settings {
-                value_since_unix_epoch {
-                    column_name: "generated"
-                    column_unit: UNIT_SECONDS
-                    expire_after_seconds: 1
-                }
-            }
-        )pb";
-        CheckReplicaImportKeepsPlaceholder(std::move(backup), "Cannot enable TTL on virtual generated column: 'generated'");
-    }
-
-    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForVirtualIndexKey) {
-        auto backup = ColumnExpressionBackup("fallback", /*withVirtual=*/true);
-        backup.at("/scheme.pb") += R"pb(
-            indexes { name: "by_generated" index_columns: "generated" global_index {} }
-        )pb";
-        TTestDataWithScheme tableBackup(std::move(backup.at("/scheme.pb")),
-            {TTestData(std::move(backup.at("/data_00.csv")), "")});
-        tableBackup.Metadata = R"({"version": 1})";
-        TTestDataWithScheme indexBackup(R"pb(
-            columns { name: "generated" type { optional_type { item { type_id: UINT64 } } } }
-            columns { name: "key" type { optional_type { item { type_id: UINT64 } } } }
-            primary_key: "generated"
-            primary_key: "key"
-        )pb", {TTestData("2,1\n", "")});
-        indexBackup.Metadata = R"({"version": 1})";
-        CheckReplicaImportKeepsPlaceholder(
-            ConvertTestData({{"", std::move(tableBackup)}, {"/by_generated/indexImplTable", std::move(indexBackup)}}),
-            "VIRTUAL generated column 'generated' cannot be used as an index key", nullptr, /*materializeIndexes=*/true);
-    }
-
-    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForVirtualIndexCover) {
-        auto backup = ColumnExpressionBackup("fallback", /*withVirtual=*/true);
-        backup.at("/scheme.pb") += R"pb(
-            indexes { name: "by_value" index_columns: "value" data_columns: "generated" global_index {} }
-        )pb";
-        CheckReplicaImportKeepsPlaceholder(std::move(backup), "VIRTUAL generated column 'generated' cannot be used as an index data column");
-    }
-
     void CheckImportedReplica(TTestBasicRuntime& runtime, const TString& path,
             const TMaybe<TString>& expectedSourceDatabase = Nothing(),
             const TMaybe<TVector<TString>>& expectedFeeds = Nothing()) {
@@ -5345,46 +4676,6 @@ Y_UNIT_TEST_SUITE(TImportTests) {
                 UNIT_ASSERT_VALUES_EQUAL(config.GetSnapshotReplicationFeeds(i).GetName(), expectedFeeds->at(i));
             }
         }
-    }
-
-    Y_UNIT_TEST(ReplicaImportRestoresColumnExpressionsAfterPlaceholderDrop) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
-        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
-        runtime.GetAppData().FeatureFlags.SetEnableGeneratedVirtual(true);
-        CreateReplicaPlaceholder(runtime, env, 10);
-        const auto placeholder = DescribePath(runtime, "/MyRoot/Table").GetPathId();
-
-        TPortManager ports;
-        const auto port = ports.GetPort();
-        TS3Mock s3(ColumnExpressionBackup("fallback", /*withVirtual=*/true), TS3Mock::TSettings(port));
-        UNIT_ASSERT(s3.Start());
-
-        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> creates(runtime, [](const auto& ev) {
-            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
-                return tx.GetCreateIndexedTable().GetTableDescription().GetReplicationConfig().GetImportState()
-                    == TTableReplicationConfig::IMPORTING;
-            });
-        });
-        constexpr ui64 importId = 100;
-        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
-        runtime.WaitFor("replica recreation after dropping the placeholder", [&] { return !creates.empty(); });
-        TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
-        creates.Stop().clear();
-        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-
-        env.TestWaitNotification(runtime, importId);
-        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::SUCCESS);
-        CheckImportedReplica(runtime, "/MyRoot/Table");
-        const auto desc = DescribePath(runtime, "/MyRoot/Table");
-        UNIT_ASSERT_UNEQUAL(desc.GetPathId(), placeholder);
-        const auto& columns = desc.GetPathDescription().GetTable().GetColumns();
-        UNIT_ASSERT_VALUES_EQUAL(columns.size(), 4);
-        UNIT_ASSERT_VALUES_EQUAL(columns[1].GetDefaultFromExpression().GetExprText(), "RandomNumber(1) * 0ul + 42ul");
-        const auto& generated = columns[3].GetDefaultFromExpression();
-        UNIT_ASSERT_VALUES_EQUAL(generated.GetExprText(), "key + 1ul");
-        UNIT_ASSERT_VALUES_EQUAL(generated.DependencyColumnNamesSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(generated.GetDependencyColumnNames(0), "key");
     }
 
     enum class EFinalizeReboot {
@@ -5579,418 +4870,6 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         const auto desc = DescribePath(runtime, "/MyRoot/Table");
         UNIT_ASSERT_VALUES_EQUAL(desc.GetPathDescription().GetTable().GetReplicationConfig().GetImportState(),
             TTableReplicationConfig::IMPORTING);
-    }
-
-    TTestDataWithScheme ColumnExpressionLookupBackup() {
-        return TTestDataWithScheme(R"pb(
-            columns {
-                name: "key"
-                type { optional_type { item { type_id: UINT64 } } }
-            }
-            columns {
-                name: "value"
-                type { optional_type { item { type_id: UINT64 } } }
-                default_from_expression { expression: "RandomNumber(1)" }
-            }
-            primary_key: "key"
-        )pb", {TTestData("1,42\n", "")});
-    }
-
-    Y_UNIT_TEST(ColumnExpressionValidationUnavailableDatabaseDoesNotBlockAnotherImport) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
-        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
-
-        ui64 txId = 100;
-        const TString tenant = "/MyRoot/Tenant";
-        TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"pb(
-            Name: "Tenant"
-            PlanResolution: 50
-            TimeCastBucketsPerMediator: 2
-        )pb");
-        env.TestWaitNotification(runtime, txId);
-
-        TPortManager ports;
-        const auto port = ports.GetPort();
-        TS3Mock s3(ConvertTestData(ColumnExpressionLookupBackup()), TS3Mock::TSettings(port));
-        UNIT_ASSERT(s3.Start());
-
-        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
-        auto failTenantLookup = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](const auto& ev) {
-            auto& lookup = *ev->Get()->Request;
-            if (lookup.ResultSet.empty()) {
-                return;
-            }
-            auto& entry = lookup.ResultSet.front();
-            if (entry.Operation == TNavigate::OpPath && !entry.RedirectRequired && CanonizePath(entry.Path) == tenant) {
-                entry.Status = TNavigate::EStatus::LookupError;
-                lookup.ErrorCount = 1;
-            }
-        });
-        TBlockEvents<TEvDiscovery::TEvError> unavailable(runtime, [](const auto& ev) {
-            return ev->Get()->Status == TEvDiscovery::TEvError::RESOLVE_ERROR;
-        });
-        const auto unavailableImportId = ++txId;
-        TestImport(runtime, unavailableImportId, tenant, Sprintf(R"pb(
-            ImportFromS3Settings {
-                endpoint: "localhost:%d"
-                scheme: HTTP
-                items { destination_path: "/MyRoot/Tenant/Table" }
-            }
-        )pb", port));
-        runtime.WaitFor("nested database lookup failed", [&] { return !unavailable.empty(); });
-        const auto validator = unavailable.front()->Recipient;
-        runtime.EnableScheduleForActor(validator);
-        TBlockEvents<TEvents::TEvWakeup> retry(runtime, [validator](const auto& ev) { return ev->Recipient == validator; });
-        unavailable.Stop().Unblock();
-        runtime.WaitFor("nested validation is waiting to retry", [&] { return !retry.empty(); });
-
-        const auto healthyImportId = ++txId;
-        TestImport(runtime, healthyImportId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
-        env.TestWaitNotification(runtime, healthyImportId);
-        TestGetImport(runtime, healthyImportId, "/MyRoot", Ydb::StatusIds::SUCCESS);
-        UNIT_ASSERT(runtime.FindActor(validator));
-
-        runtime.AdvanceCurrentTime(TDuration::Minutes(3));
-        retry.Stop().Unblock();
-        env.TestWaitNotification(runtime, unavailableImportId);
-        TestGetImport(runtime, unavailableImportId, tenant, Ydb::StatusIds::CANCELLED);
-        TestLs(runtime, tenant + "/Table", false, NLs::PathNotExist);
-    }
-
-    void RollbackImplicitDirectory(TTestBasicRuntime& runtime, ui64 txId, const TString& database) {
-        // The failed proposal rolls back the implicit directory and replaces the database path.
-        TestCreateTable(runtime, txId, database, R"pb(
-            Name: "RolledBack/Table"
-            IsBackup: true
-            Columns { Name: "key" Type: "Uint64" }
-            KeyColumnNames: "key"
-        )pb", {{NKikimrScheme::StatusInvalidParameter, "explicit 'IsBackup' property"}});
-        TestLs(runtime, database + "/RolledBack", false, NLs::PathNotExist);
-    }
-
-    void CreateImportTestDatabase(TTestBasicRuntime& runtime, TTestEnv& env, ui64 txId,
-        const TString& parent, const TString& name)
-    {
-        TestCreateSubDomain(runtime, txId, parent, Sprintf(R"pb(
-            Name: "%s"
-            PlanResolution: 50
-            Coordinators: 1
-            Mediators: 1
-            TimeCastBucketsPerMediator: 2
-        )pb", name.c_str()));
-        env.TestWaitNotification(runtime, txId);
-    }
-
-    void StartColumnExpressionImport(TTestBasicRuntime& runtime, ui64 importId, const TString& database,
-        const TString& destination, ui16 port)
-    {
-        if (database != "/MyRoot") {
-            // The KQP proxy in the fixture serves the import's tenant locally.
-            runtime.GetAppData().TenantName = database;
-            const auto service = NKqp::MakeKqpCompileServiceID(runtime.GetNodeId());
-            runtime.WaitFor("local KQP compile service", [&] { return bool(runtime.GetLocalServiceId(service)); },
-                TDuration::Seconds(30));
-            auto assignment = MakeHolder<TEvTenantPool::TEvTenantPoolStatus>();
-            assignment->Record.AddSlots()->SetAssignedTenant(database);
-            runtime.Send(new IEventHandle(runtime.GetLocalServiceId(service), runtime.AllocateEdgeActor(), assignment.Release()));
-        }
-
-        TestImport(runtime, importId, database, Sprintf(R"pb(
-            ImportFromS3Settings {
-                endpoint: "localhost:%d"
-                scheme: HTTP
-                items { destination_path: "%s" }
-            }
-        )pb", port, destination.c_str()));
-    }
-
-    Y_UNIT_TEST_FLAGS(ColumnExpressionImportBindsNestedDatabaseAtAllocation, ReplaceDatabase, Reboot) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
-        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
-
-        ui64 txId = 100;
-        const TString database = "/MyRoot/Tenant";
-        const TString destination = database + "/Table";
-        CreateImportTestDatabase(runtime, env, ++txId, "/MyRoot", "Tenant");
-        const auto databaseId = DescribePath(runtime, database).GetPathId();
-
-        TPortManager ports;
-        const auto port = ports.GetPort();
-        TS3Mock s3(ConvertTestData(ColumnExpressionLookupBackup()), TS3Mock::TSettings(port));
-        UNIT_ASSERT(s3.Start());
-
-        const ui64 importId = ++txId;
-        TBlockEvents<TEvPrivate::TEvImportColumnExpressionValidationResult> validation(runtime, [importId](const auto& ev) {
-            return ev->Get()->ImportId == importId;
-        });
-        TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> allocate(runtime, [importId](const auto& ev) {
-            return ev->Cookie == importId;
-        });
-        ui32 validationRequests = 0;
-        auto observeValidation = runtime.AddObserver<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest>([&](const auto& ev) {
-            ++validationRequests;
-            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetLogicalDatabase(), database);
-            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetExpectedComputeDatabase(), database);
-        });
-        ui32 createProposals = 0;
-        auto observeCreates = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
-            createProposals += AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
-                return tx.HasCreateIndexedTable() && tx.GetCreateIndexedTable().GetTableDescription().GetIsRestore();
-            });
-        });
-
-        StartColumnExpressionImport(runtime, importId, database, destination, port);
-        runtime.WaitFor("nested database KQP result", [&] { return !validation.empty(); }, TDuration::Seconds(60));
-        UNIT_ASSERT_VALUES_EQUAL_C(validation.front()->Get()->Status, Ydb::StatusIds::SUCCESS, validation.front()->Get()->Error);
-
-        validation.Stop().Unblock();
-        runtime.WaitFor("allocation after nested database validation", [&] { return !allocate.empty(); }, TDuration::Seconds(60));
-
-        if constexpr (ReplaceDatabase) {
-            TestDropSubDomain(runtime, ++txId, "/MyRoot", "Tenant");
-            env.TestWaitNotification(runtime, txId);
-            CreateImportTestDatabase(runtime, env, ++txId, "/MyRoot", "Tenant");
-            UNIT_ASSERT_VALUES_UNEQUAL(DescribePath(runtime, database).GetPathId(), databaseId);
-        }
-        if constexpr (Reboot) {
-            allocate.clear();
-            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-        }
-        allocate.Stop().Unblock();
-        env.TestWaitNotification(runtime, importId);
-        UNIT_ASSERT_VALUES_EQUAL(validationRequests, 1u);
-
-        if constexpr (ReplaceDatabase) {
-            const auto response = TestGetImport(runtime, importId, "", Ydb::StatusIds::CANCELLED);
-            UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(response.GetResponse().GetEntry().GetIssues()),
-                "Import database no longer exists");
-            UNIT_ASSERT_VALUES_EQUAL(createProposals, 0u);
-            TestLs(runtime, destination, false, NLs::PathNotExist);
-        } else {
-            TestGetImport(runtime, importId, database);
-            UNIT_ASSERT_VALUES_EQUAL(createProposals, 1u);
-            const auto description = DescribePath(runtime, destination);
-            UNIT_ASSERT_VALUES_EQUAL(description.GetStatus(), NKikimrScheme::StatusSuccess);
-            UNIT_ASSERT_VALUES_EQUAL(description.GetPathDescription().GetTable().GetColumns(1).GetDefaultFromExpression().GetExprText(),
-                "RandomNumber(1)");
-        }
-    }
-
-    Y_UNIT_TEST_FLAGS(ColumnExpressionImportRejectsRetargetedCreateProposal, InterveningDatabase, ExistingTable) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
-        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
-
-        ui64 txId = 100;
-        const TString database = InterveningDatabase ? "/MyRoot" : "/MyRoot/Tenant";
-        const TString parent = database + "/Branch";
-        const TString destination = parent + "/Table";
-        if constexpr (!InterveningDatabase) {
-            CreateImportTestDatabase(runtime, env, ++txId, "/MyRoot", "Tenant");
-        }
-        const auto databaseId = DescribePath(runtime, database).GetPathId();
-
-        TPortManager ports;
-        const auto port = ports.GetPort();
-        TS3Mock s3(ConvertTestData(ColumnExpressionLookupBackup()), TS3Mock::TSettings(port));
-        UNIT_ASSERT(s3.Start());
-
-        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> create(runtime, [](const auto& ev) {
-            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
-                return tx.HasCreateIndexedTable() && tx.GetCreateIndexedTable().GetTableDescription().GetIsRestore();
-            });
-        });
-        const ui64 importId = ++txId;
-        bool validated = false;
-        auto observeValidation = runtime.AddObserver<TEvPrivate::TEvImportColumnExpressionValidationResult>([&](const auto& ev) {
-            if (ev->Get()->ImportId == importId) {
-                UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, Ydb::StatusIds::SUCCESS, ev->Get()->Error);
-                validated = true;
-            }
-        });
-        StartColumnExpressionImport(runtime, importId, database, destination, port);
-        runtime.WaitFor("CREATE following database validation", [&] { return !create.empty(); }, TDuration::Seconds(60));
-        UNIT_ASSERT(validated);
-        const auto createTxId = create.front()->Get()->Record.GetTxId();
-        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> result(runtime, [createTxId](const auto& ev) {
-            return ev->Get()->Record.GetTxId() == createTxId;
-        });
-
-        if constexpr (InterveningDatabase) {
-            CreateImportTestDatabase(runtime, env, ++txId, database, "Branch");
-        } else {
-            TestDropSubDomain(runtime, ++txId, "/MyRoot", "Tenant");
-            env.TestWaitNotification(runtime, txId);
-            CreateImportTestDatabase(runtime, env, ++txId, "/MyRoot", "Tenant");
-        }
-        ui64 existingPathId = 0;
-        if constexpr (ExistingTable) {
-            TestCreateTable(runtime, ++txId, InterveningDatabase ? parent : database, Sprintf(R"pb(
-                Name: "%s"
-                Columns { Name: "key" Type: "Uint64" }
-                KeyColumnNames: "key"
-            )pb", InterveningDatabase ? "Table" : "Branch/Table"));
-            env.TestWaitNotification(runtime, txId);
-            existingPathId = DescribePath(runtime, destination).GetPathId();
-            UNIT_ASSERT(existingPathId);
-        }
-
-        create.Stop().Unblock();
-        runtime.WaitFor("reject CREATE in another database", [&] { return !result.empty(); }, TDuration::Seconds(60));
-        const auto& response = result.front()->Get()->Record;
-        UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrScheme::StatusPreconditionFailed, response.ShortDebugString());
-        UNIT_ASSERT_STRING_CONTAINS(response.GetReason(), "Import destination database has changed");
-        result.Stop().Unblock();
-
-        env.TestWaitNotification(runtime, importId);
-        TestGetImport(runtime, importId, InterveningDatabase ? database : "", Ydb::StatusIds::CANCELLED);
-        if constexpr (InterveningDatabase) {
-            UNIT_ASSERT_VALUES_EQUAL(DescribePath(runtime, database).GetPathId(), databaseId);
-        } else {
-            UNIT_ASSERT_VALUES_UNEQUAL(DescribePath(runtime, database).GetPathId(), databaseId);
-        }
-        if constexpr (ExistingTable) {
-            const auto description = DescribePath(runtime, destination);
-            UNIT_ASSERT_VALUES_EQUAL(description.GetStatus(), NKikimrScheme::StatusSuccess);
-            UNIT_ASSERT_VALUES_EQUAL(description.GetPathId(), existingPathId);
-            UNIT_ASSERT_VALUES_EQUAL(description.GetPathDescription().GetTable().ColumnsSize(), 1);
-        } else {
-            TestLs(runtime, InterveningDatabase ? destination : parent, false, NLs::PathNotExist);
-        }
-    }
-
-    Y_UNIT_TEST(PlainTableImportRejectsReplacedDatabaseAfterSchemeDownload) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-
-        ui64 txId = 100;
-        const TString database = "/MyRoot/Tenant";
-        const auto createDatabase = [&] {
-            TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"pb(
-                Name: "Tenant"
-                PlanResolution: 50
-                TimeCastBucketsPerMediator: 2
-            )pb");
-            env.TestWaitNotification(runtime, txId);
-        };
-        createDatabase();
-
-        TPortManager ports;
-        const auto port = ports.GetPort();
-        const TTestDataWithScheme backup(Utf8KeyValueScheme(), {TTestData("a,b\n", "")});
-        TS3Mock s3(ConvertTestData(backup), TS3Mock::TSettings(port));
-        UNIT_ASSERT(s3.Start());
-
-        TBlockEvents<TEvPrivate::TEvImportSchemeReady> schemes(runtime);
-        ui32 createProposals = 0;
-        auto observeCreates = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
-            createProposals += AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
-                return tx.HasCreateTable() || tx.HasCreateIndexedTable();
-            });
-        });
-
-        const ui64 importId = ++txId;
-        TestImport(runtime, importId, database, Sprintf(R"pb(
-            ImportFromS3Settings {
-                endpoint: "localhost:%d"
-                scheme: HTTP
-                items { destination_path: "/MyRoot/Tenant/Table" }
-            }
-        )pb", port));
-
-        runtime.WaitFor("plain table schema downloaded", [&] { return !schemes.empty(); });
-        UNIT_ASSERT(schemes.front()->Get()->Success);
-
-        TestDropSubDomain(runtime, ++txId, "/MyRoot", "Tenant");
-        env.TestWaitNotification(runtime, txId);
-        createDatabase();
-
-        schemes.Stop().Unblock();
-        env.TestWaitNotification(runtime, importId);
-        const auto importResult = TestGetImport(runtime, importId, "", Ydb::StatusIds::CANCELLED);
-        UNIT_ASSERT_STRING_CONTAINS(
-            NYql::IssuesFromMessageAsString(importResult.GetResponse().GetEntry().GetIssues()),
-            "Import database no longer exists");
-        UNIT_ASSERT_VALUES_EQUAL(createProposals, 0u);
-        TestLs(runtime, database + "/Table", false, NLs::PathNotExist);
-    }
-
-    Y_UNIT_TEST_FLAGS(ImportColumnExpressionValidationUsesDestinationDatabase, DropDatabase, Reboot) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
-
-        ui64 txId = 100;
-        const TString database = "/MyRoot/Tenant";
-        TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"pb(
-            Name: "Tenant"
-            PlanResolution: 50
-            TimeCastBucketsPerMediator: 2
-        )pb");
-        env.TestWaitNotification(runtime, txId);
-
-        TPortManager portManager;
-        const ui16 port = portManager.GetPort();
-        TS3Mock s3Mock(ConvertTestData(ColumnExpressionLookupBackup()), TS3Mock::TSettings(port));
-        UNIT_ASSERT(s3Mock.Start());
-
-        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
-        // This fixture discovers compute nodes through SchemeCache.
-        TBlockEvents<TEvTxProxySchemeCache::TEvNavigateKeySet> lookups(runtime, [](const auto& ev) {
-            const auto& entries = ev->Get()->Request->ResultSet;
-            return entries.size() == 1 && entries.front().Operation == TNavigate::OpPath
-                && entries.front().RequestType == TNavigate::TEntry::ERequestType::ByPath
-                && !entries.front().RedirectRequired && !entries.front().SyncVersion;
-        });
-        const ui64 importId = ++txId;
-        TestImport(runtime, importId, database, Sprintf(R"pb(
-            ImportFromS3Settings {
-                endpoint: "localhost:%d"
-                scheme: HTTP
-                items { destination_path: "/MyRoot/Tenant/Table" }
-            }
-        )pb", port));
-
-        const auto waitForDatabaseLookup = [&] {
-            runtime.WaitFor("column expression validation database lookup", [&] { return !lookups.empty(); });
-            const auto& lookup = lookups.front()->Get()->Request->ResultSet.front();
-            UNIT_ASSERT_VALUES_EQUAL(CanonizePath(lookup.Path), database);
-        };
-        waitForDatabaseLookup();
-        if constexpr (DropDatabase) {
-            RollbackImplicitDirectory(runtime, ++txId, database);
-
-            TestDropSubDomain(runtime, ++txId, "/MyRoot", "Tenant");
-            env.TestWaitNotification(runtime, txId);
-            TestLs(runtime, database, false, NLs::PathNotExist);
-        }
-
-        if constexpr (Reboot) {
-            const auto discoverer = lookups.front()->Sender;
-            UNIT_ASSERT(runtime.FindActor(discoverer));
-            lookups.clear();
-            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-            runtime.WaitFor("previous validation discoverer stopped", [&] { return !runtime.FindActor(discoverer); });
-        }
-
-        if constexpr (DropDatabase) {
-            if constexpr (!Reboot) {
-                lookups.Stop().Unblock();
-            }
-            env.TestWaitNotification(runtime, importId);
-            TestGetImport(runtime, importId, "", Ydb::StatusIds::CANCELLED);
-            return;
-        }
-
-        if constexpr (Reboot) {
-            waitForDatabaseLookup();
-        }
-
-        TestCancelImport(runtime, ++txId, database, importId);
-        env.TestWaitNotification(runtime, importId);
-        TestGetImport(runtime, importId, database, Ydb::StatusIds::CANCELLED);
     }
 
     Y_UNIT_TEST_FLAG(ShouldSucceedOnParquetTable, EnableDataShardDirectPartImport) {
@@ -14955,6 +13834,679 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
             }
         }
     };
+
+    using TValidateExpressions = NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest;
+    using TValidatedExpressions = NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse;
+
+    const TString ExpressionKey = R"(
+        columns { name: "key" type { optional_type { item { type_id: UTF8 } } } }
+        primary_key: "key"
+    )";
+    const TString MixedExpressions = ExpressionKey + R"(
+        columns {
+            name: "stored"
+            type { optional_type { item { type_id: UTF8 } } }
+            generated_from_expression { expression: "key" mode: MODE_STORED }
+        }
+        columns {
+            name: "virtual"
+            type { optional_type { item { type_id: UTF8 } } }
+            generated_from_expression { expression: "key" }
+        }
+        columns {
+            name: "writable"
+            type { optional_type { item { type_id: UTF8 } } }
+            default_from_expression { expression: "'fallback'u" }
+        }
+    )";
+
+    template <bool IsFs = false>
+    struct TExpressionImportEnv {
+        TTestBasicRuntime Runtime;
+        TTestEnv Env;
+        TImportEnv<IsFs> Storage;
+
+        TExpressionImportEnv(const TString& schema = MixedExpressions, bool includePlain = false,
+                const TString& destination = "/MyRoot/Table", bool setupKqp = true)
+            : Env(Runtime, TTestEnvOptions().RunFakeConfigDispatcher(setupKqp).SetupKqpProxy(setupKqp))
+            , Storage(MakeArchive(schema, includePlain), MakeItems(includePlain, destination))
+        {
+            Storage.SetupRuntime(Runtime);
+            auto& flags = Runtime.GetAppData().FeatureFlags;
+            flags.SetEnableDefaultFromExpression(true);
+            flags.SetEnableGeneratedStored(true);
+            flags.SetEnableGeneratedVirtual(true);
+        }
+
+        static THashMap<TString, TString> MakeArchive(const TString& schema, bool includePlain) {
+            THashMap<TString, TTestDataWithScheme> tables;
+            tables.emplace("expressions", TTestDataWithScheme(TString(schema),
+                {TTestData("\"a1\",\"archivedStored\",\"archivedDefault\"\n", EmptyYsonStr)}));
+            if (includePlain) {
+                tables.emplace("plain", TTestDataWithScheme(TString(ExpressionKey),
+                    {TTestData("\"b1\"\n", EmptyYsonStr)}));
+            }
+            return ConvertTestData(tables);
+        }
+
+        static TVector<TImportItem> MakeItems(bool includePlain, const TString& destination) {
+            TVector<TImportItem> items{{"expressions", destination}};
+            if (includePlain) {
+                items.push_back({"plain", "/MyRoot/Plain"});
+            }
+            return items;
+        }
+
+        void Start(const TString& database = "/MyRoot") {
+            TestImport(Runtime, 100, database, Storage.Request);
+        }
+
+        auto Finish(Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS, const TString& database = "/MyRoot") {
+            Env.TestWaitNotification(Runtime, 100);
+            return TestGetImport(Runtime, 100, database, status);
+        }
+
+        void CheckMixedSchemaAndRows() {
+            const auto desc = DescribePath(Runtime, "/MyRoot/Table", true, true);
+            TestDescribeResult(desc, {NLs::PathExist});
+            const auto& path = desc.GetPathDescription();
+            auto checkColumn = [&](TStringBuf name, TStringBuf text, bool stored, bool writable) {
+                const auto* column = FindIfPtr(path.GetTable().GetColumns(), [&](const auto& c) {
+                    return c.GetName() == name;
+                });
+                UNIT_ASSERT_C(column && column->HasDefaultFromExpression(), name);
+                const auto& expression = column->GetDefaultFromExpression();
+                UNIT_ASSERT_VALUES_EQUAL(expression.GetExprText(), text);
+                UNIT_ASSERT_VALUES_EQUAL(expression.GetStored(), stored);
+                UNIT_ASSERT_VALUES_EQUAL(expression.GetWritable(), writable);
+                UNIT_ASSERT_VALUES_EQUAL(expression.DependencyColumnNamesSize(), writable ? 0 : 1);
+                if (!writable) {
+                    UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencyColumnNames(0), "key");
+                }
+            };
+            checkColumn("stored", "key", true, false);
+            checkColumn("virtual", "key", false, false);
+            checkColumn("writable", "'fallback'u", true, true);
+
+            const auto shard = path.GetTablePartitions(0).GetDatashardId();
+            const auto rows = ReadTable(Runtime, shard, "Table", {"key"}, {"key", "stored", "writable"});
+            NKqp::CompareYson(R"([[[[[["a1"];["archivedStored"];["archivedDefault"]]];%false]]])", rows);
+        }
+    };
+
+    Y_UNIT_TEST(ImportPlainTableUnderDirectory) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions());
+        UNIT_ASSERT(!runtime.GetLocalServiceId(NKqp::MakeKqpCompileServiceID(runtime.GetNodeId())));
+
+        const TString database = "/MyRoot";
+        const TString destination = database + "/Directory/Table";
+        TestMkDir(runtime, 90, database, "Directory");
+        env.TestWaitNotification(runtime, 90);
+
+        const TTestDataWithScheme backup(TString(ExpressionKey), {TTestData("\"b1\"\n", EmptyYsonStr)});
+        TImportEnv<false> storage(ConvertTestData(backup), {{"", destination}});
+
+        size_t requests = 0;
+        auto observe = runtime.AddObserver<TValidateExpressions>([&](const auto&) { ++requests; });
+        TestImport(runtime, 100, database, storage.Request);
+        env.TestWaitNotification(runtime, 100);
+        TestGetImport(runtime, 100, database, Ydb::StatusIds::SUCCESS);
+        TestDescribeResult(DescribePath(runtime, destination), {NLs::PathExist, NLs::IsTable});
+        UNIT_ASSERT_VALUES_EQUAL(requests, 0);
+    }
+
+    Y_UNIT_TEST_FLAG(ImportColumnExpressions, IsFs) {
+        TExpressionImportEnv<IsFs> t(MixedExpressions, true);
+        size_t requests = 0;
+        auto observe = t.Runtime.template AddObserver<TValidateExpressions>([&](const auto& ev) {
+            ++requests;
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetLogicalDatabase(), "/MyRoot");
+        });
+        t.Start();
+        t.Finish();
+        UNIT_ASSERT_VALUES_EQUAL(requests, 1);
+        t.CheckMixedSchemaAndRows();
+        TestDescribeResult(DescribePath(t.Runtime, "/MyRoot/Plain"), {NLs::PathExist});
+    }
+
+    Y_UNIT_TEST(ImportColumnExpressionsRejectsInvalidSchema) {
+        TExpressionImportEnv<> t(ExpressionKey + R"(
+            columns {
+                name: "invalid"
+                type { optional_type { item { type_id: UTF8 } } }
+                generated_from_expression { expression: "missing_column" mode: MODE_STORED }
+            }
+        )");
+        t.Start();
+        const auto result = t.Finish(Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues()),
+            "references an unknown column: missing_column");
+        TestDescribeResult(DescribePath(t.Runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+    }
+
+    void CheckReplicaImportKeepsPlaceholder(TExpressionImportEnv<>& t, TStringBuf issue,
+            void (TFeatureFlags::*disableFeature)(bool) = nullptr, bool rebootBeforeDrop = false) {
+        NTestSuiteTImportTests::CreateReplicaPlaceholder(t.Runtime, t.Env, 90);
+        const auto placeholder = DescribePath(t.Runtime, "/MyRoot/Table").GetPathId();
+        size_t validated = 0;
+        auto responses = t.Runtime.AddObserver<TValidatedExpressions>([&](const auto& ev) {
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+            ++validated;
+        });
+        size_t dropProposals = 0;
+        auto proposals = t.Runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpDropTable) {
+                    ++dropProposals;
+                }
+            }
+        });
+        TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> allocations(t.Runtime, [&](const auto& ev) {
+            return disableFeature && ev->Cookie == 100;
+        });
+
+        t.Start();
+        if (disableFeature) {
+            t.Runtime.WaitFor("transaction allocation after scheme acceptance", [&] { return !allocations.empty(); });
+            UNIT_ASSERT_VALUES_EQUAL(validated, 1);
+            (t.Runtime.GetAppData().FeatureFlags.*disableFeature)(false);
+            allocations.Stop();
+            if (rebootBeforeDrop) {
+                RebootTablet(t.Runtime, TTestTxConfig::SchemeShard, t.Runtime.AllocateEdgeActor());
+            } else {
+                allocations.Unblock();
+            }
+        }
+        const auto result = t.Finish(Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues()), issue);
+        UNIT_ASSERT_VALUES_EQUAL(validated, 1);
+
+        const auto desc = DescribePath(t.Runtime, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL_C(dropProposals, 0, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetStatus(), NKikimrScheme::StatusSuccess);
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetPathId(), placeholder);
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetPathDescription().GetTable().GetReplicationConfig().GetImportState(),
+            TTableReplicationConfig::WAITING_IMPORT);
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForGeneratedPrimaryKey) {
+        TExpressionImportEnv<> t(MixedExpressions + R"(primary_key: "stored")");
+        CheckReplicaImportKeepsPlaceholder(t, "Generated column 'stored' cannot be part of the primary key");
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForStoredGeneratedColumnDependingOnSerial) {
+        TExpressionImportEnv<> t(R"(
+            columns {
+                name: "key"
+                type { optional_type { item { type_id: INT64 } } }
+                from_sequence { name: "key_sequence" data_type { type_id: INT64 } }
+            }
+            primary_key: "key"
+            columns {
+                name: "generated"
+                type { optional_type { item { type_id: INT64 } } }
+                generated_from_expression { expression: "key + 1l" mode: MODE_STORED }
+            }
+        )");
+        CheckReplicaImportKeepsPlaceholder(t, "STORED generated column 'generated' cannot depend on Serial column 'key'");
+    }
+
+    Y_UNIT_TEST_FLAG(ReplicaImportKeepsPlaceholderWhenGeneratedModeIsDisabled, Stored) {
+        TExpressionImportEnv<> t;
+        if constexpr (Stored) {
+            CheckReplicaImportKeepsPlaceholder(t, "STORED GENERATED columns are disabled. Column: stored",
+                &TFeatureFlags::SetEnableGeneratedStored, /*rebootBeforeDrop=*/true);
+        } else {
+            CheckReplicaImportKeepsPlaceholder(t, "VIRTUAL GENERATED columns are disabled. Column: virtual",
+                &TFeatureFlags::SetEnableGeneratedVirtual);
+        }
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderWhenDefaultExpressionsAreDisabled) {
+        TExpressionImportEnv<> t;
+        CheckReplicaImportKeepsPlaceholder(t, "DEFAULT expressions are disabled. Column: writable",
+            &TFeatureFlags::SetEnableDefaultFromExpression);
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForVirtualColumnInFamily) {
+        TExpressionImportEnv<> t(ExpressionKey + R"(
+            storage_settings {
+                tablet_commit_log0 { media: "pool-kind-1" }
+                tablet_commit_log1 { media: "pool-kind-1" }
+            }
+            columns {
+                name: "virtual"
+                type { optional_type { item { type_id: UTF8 } } }
+                family: "data"
+                generated_from_expression { expression: "key" }
+            }
+        )");
+        CheckReplicaImportKeepsPlaceholder(t, "Cannot set column family for virtual generated column 'virtual'");
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForVirtualTtlColumn) {
+        TExpressionImportEnv<> t(MixedExpressions + R"(
+            ttl_settings {
+                value_since_unix_epoch { column_name: "virtual" column_unit: UNIT_SECONDS expire_after_seconds: 1 }
+            }
+        )");
+        CheckReplicaImportKeepsPlaceholder(t, "Cannot enable TTL on virtual generated column: 'virtual'");
+    }
+
+    Y_UNIT_TEST_FLAG(ReplicaImportKeepsPlaceholderForVirtualIndexColumn, IndexKey) {
+        const TString index = IndexKey
+            ? R"(indexes { name: "by_virtual" index_columns: "virtual" global_index {} })"
+            : R"(indexes { name: "by_stored" index_columns: "stored" data_columns: "virtual" global_index {} })";
+        TExpressionImportEnv<> t(MixedExpressions + index);
+        CheckReplicaImportKeepsPlaceholder(t, IndexKey
+            ? "VIRTUAL generated column 'virtual' cannot be used as an index key"
+            : "VIRTUAL generated column 'virtual' cannot be used as an index data column");
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForVirtualFulltextRowId) {
+        TExpressionImportEnv<> t(ExpressionKey + R"(
+            columns {
+                name: "__ydb_row_id"
+                type { optional_type { item { type_id: UINT64 } } }
+                generated_from_expression { expression: "1ul" }
+            }
+        )");
+        CheckReplicaImportKeepsPlaceholder(t, "Column '__ydb_row_id' cannot be VIRTUAL GENERATED");
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForPostgreSQLExpression) {
+        TExpressionImportEnv<> t(ExpressionKey + R"pb(
+            columns {
+                name: "pg_value"
+                type { pg_type { type_name: "pgint8" oid: 20 } }
+                default_from_expression { expression: "ToPg(42l)" }
+            }
+        )pb");
+        t.Runtime.GetAppData().FeatureFlags.SetEnableTablePgTypes(true);
+        t.Runtime.GetAppData().FeatureFlags.SetDisablePgCompatibility(false);
+        CheckReplicaImportKeepsPlaceholder(t,
+            "PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions: pg_value");
+    }
+
+    Y_UNIT_TEST_FLAG(ReplicaImportColumnExpressions, RebootBeforeCreate) {
+        TExpressionImportEnv<> t;
+        NTestSuiteTImportTests::CreateReplicaPlaceholder(t.Runtime, t.Env, 90);
+        const auto placeholder = DescribePath(t.Runtime, "/MyRoot/Table").GetPathId();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> create(t.Runtime, [](const auto& ev) {
+            return RebootBeforeCreate && AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetCreateIndexedTable().GetTableDescription().GetReplicationConfig().GetImportState()
+                    == TTableReplicationConfig::IMPORTING;
+            });
+        });
+        t.Start();
+        if constexpr (RebootBeforeCreate) {
+            t.Runtime.WaitFor("recreating replica after DROP", [&] { return !create.empty(); });
+            TestDescribeResult(DescribePath(t.Runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+            create.Stop();
+            RebootTablet(t.Runtime, TTestTxConfig::SchemeShard, t.Runtime.AllocateEdgeActor());
+        }
+        t.Finish();
+        NTestSuiteTImportTests::CheckImportedReplica(t.Runtime, "/MyRoot/Table");
+        UNIT_ASSERT_UNEQUAL(DescribePath(t.Runtime, "/MyRoot/Table").GetPathId(), placeholder);
+        t.CheckMixedSchemaAndRows();
+    }
+
+    Y_UNIT_TEST(ImportColumnExpressionsIgnoresResultAfterCancel) {
+        TExpressionImportEnv<> t;
+        TBlockEvents<TValidatedExpressions> responses(t.Runtime);
+        t.Start();
+        t.Runtime.WaitFor("column expressions validated", [&] { return !responses.empty(); });
+        TestCancelImport(t.Runtime, 101, "/MyRoot", 100);
+        t.Finish(Ydb::StatusIds::CANCELLED);
+        responses.Stop().Unblock();
+        t.Env.SimulateSleep(t.Runtime, TDuration::Seconds(1));
+        TestDescribeResult(DescribePath(t.Runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST_FLAG(ImportColumnExpressionsWithUnavailableKqp, CancelManually) {
+        TExpressionImportEnv<true> t(MixedExpressions, /*includePlain=*/false, "/MyRoot/Table", /*setupKqp=*/false);
+        t.Runtime.SetFastSimulatedTime(true);
+        const auto compileService = NKqp::MakeKqpCompileServiceID(t.Runtime.GetNodeId());
+        UNIT_ASSERT(!t.Runtime.GetLocalServiceId(compileService));
+
+        TActorId getter;
+        TMonotonic schemeDownloadedAt;
+        auto schemeDownload = t.Runtime.AddObserver<NWrappers::NExternalStorage::TEvGetObjectResponse>([&](const auto& ev) {
+            const auto& key = ev->Get()->Key;
+            if (key && TStringBuf(*key).EndsWith("/expressions/scheme.pb")) {
+                getter = ev->Recipient;
+                schemeDownloadedAt = t.Runtime.GetCurrentMonotonicTime();
+                t.Runtime.EnableScheduleForActor(getter);
+            }
+        });
+        TMaybe<TMonotonic> undeliveredAt;
+        auto undelivered = t.Runtime.AddObserver<TEvents::TEvUndelivered>([&](const auto& ev) {
+            if (ev->Recipient == getter && ev->Get()->SourceType == TValidateExpressions::EventType) {
+                UNIT_ASSERT_VALUES_EQUAL(ev->Sender, compileService);
+                UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Reason, TEvents::TEvUndelivered::ReasonActorUnknown);
+                UNIT_ASSERT(!undeliveredAt);
+                undeliveredAt = t.Runtime.GetCurrentMonotonicTime();
+            }
+        });
+        size_t unavailableLookups = 0;
+        TBlockEvents<TEvDiscovery::TEvError> firstUnavailableLookup(t.Runtime, [&](const auto& ev) {
+            if (ev->Recipient != getter) {
+                return false;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(ev->Get()->Status),
+                static_cast<int>(TEvDiscovery::TEvError::RESOLVE_ERROR));
+            UNIT_ASSERT_STRING_CONTAINS(ev->Get()->Error, "Compute nodes are unavailable for database '/MyRoot'");
+            return ++unavailableLookups == 1;
+        });
+        TBlockEvents<TEvPrivate::TEvImportSchemeReady> ready(t.Runtime);
+        t.Start();
+        t.Runtime.WaitFor("KQP discovery after undelivered column expression validation",
+            [&] { return !firstUnavailableLookup.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT(undeliveredAt);
+        UNIT_ASSERT(ready.empty());
+        const auto status = TestGetImport(t.Runtime, 100, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL(status.GetResponse().GetEntry().GetProgress(), Ydb::Import::ImportProgress::PROGRESS_PREPARING);
+
+        constexpr auto validationBudget = TDuration::Minutes(3);
+        const auto earliestDeadline = schemeDownloadedAt + validationBudget;
+        if constexpr (CancelManually) {
+            UNIT_ASSERT_LT(t.Runtime.GetCurrentMonotonicTime(), earliestDeadline);
+            TestCancelImport(t.Runtime, 101, "/MyRoot", 100);
+            const auto cancelled = t.Finish(Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(cancelled.GetResponse().GetEntry().GetIssues()),
+                "Cancelled manually");
+            t.Runtime.WaitFor("cancelled scheme getter stopped",
+                [&] { return !t.Runtime.FindActor(getter); }, TDuration::Seconds(5));
+
+            firstUnavailableLookup.Stop().Unblock();
+            t.Env.SimulateSleep(t.Runtime, validationBudget);
+            UNIT_ASSERT(ready.empty());
+            TestGetImport(t.Runtime, 100, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        } else {
+            firstUnavailableLookup.Unblock(1);
+            t.Runtime.WaitFor("scheme getter ran out of column expression validation time",
+                [&] { return !ready.empty(); }, validationBudget);
+            UNIT_ASSERT_GT(unavailableLookups, 1u);
+            const auto& reply = *ready.front()->Get();
+            UNIT_ASSERT(!reply.Success);
+            UNIT_ASSERT(!reply.ValidatedColumns);
+            UNIT_ASSERT_GE(reply.ValidationDeadline, earliestDeadline);
+            UNIT_ASSERT_LE(reply.ValidationDeadline, *undeliveredAt + validationBudget);
+            UNIT_ASSERT_GE(t.Runtime.GetCurrentMonotonicTime(), reply.ValidationDeadline);
+            ready.Stop().Unblock();
+
+            const auto cancelled = t.Finish(Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(cancelled.GetResponse().GetEntry().GetIssues()),
+                "KQP column expression validation timed out");
+        }
+        TestDescribeResult(DescribePath(t.Runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(ImportColumnExpressionsRejectsDuplicateValidationResult) {
+        TExpressionImportEnv<true> t;
+        TBlockEvents<TValidatedExpressions> responses(t.Runtime);
+        TBlockEvents<TEvPrivate::TEvImportSchemeReady> ready(t.Runtime);
+        t.Start();
+        t.Runtime.WaitFor("column expressions validated", [&] { return !responses.empty(); }, TDuration::Seconds(30));
+
+        auto& response = responses.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(response.HasResult());
+        auto& result = *response.MutableResult();
+        UNIT_ASSERT_GT(result.ColumnsSize(), 0);
+        const auto duplicate = result.GetColumns(0);
+        result.AddColumns()->CopyFrom(duplicate);
+        const auto error = "Duplicate validated column: " + duplicate.GetName();
+        responses.Stop().Unblock();
+
+        t.Runtime.WaitFor("scheme getter rejected duplicate validation result",
+            [&] { return !ready.empty(); }, TDuration::Seconds(30));
+        const auto& reply = *ready.front()->Get();
+        UNIT_ASSERT(!reply.Success);
+        UNIT_ASSERT(!reply.ValidatedColumns);
+        UNIT_ASSERT_VALUES_EQUAL(reply.Error, error);
+        ready.Stop().Unblock();
+
+        const auto cancelled = t.Finish(Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(cancelled.GetResponse().GetEntry().GetIssues()), error);
+        TestDescribeResult(DescribePath(t.Runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST_FLAG(ImportColumnExpressionsChecksGetterReply, ExpireReply) {
+        TExpressionImportEnv<true> t;
+        const auto otherSender = t.Runtime.AllocateEdgeActor();
+        TBlockEvents<TEvPrivate::TEvImportSchemeReady> ready(t.Runtime, [&](const auto& ev) {
+            return ev->Sender != otherSender;
+        });
+        t.Start();
+        t.Runtime.WaitFor("validated schema from the getter", [&] { return !ready.empty(); });
+        const auto& event = ready.front();
+        const auto& reply = *event->Get();
+        UNIT_ASSERT(reply.Success);
+        UNIT_ASSERT(reply.ValidatedColumns);
+
+        TWaitForFirstEvent<TEvPrivate::TEvImportSchemeReady> otherReply(t.Runtime, [&](const auto& ev) {
+            return ev->Sender == otherSender;
+        });
+        t.Runtime.SendAsync(new IEventHandle(event->GetRecipientRewrite(), otherSender,
+            new TEvPrivate::TEvImportSchemeReady(reply.ImportId, reply.ItemIdx, false, "Unexpected scheme getter")));
+        otherReply.Wait();
+
+        const auto status = TestGetImport(t.Runtime, reply.ImportId, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL(status.GetResponse().GetEntry().GetProgress(), Ydb::Import::ImportProgress::PROGRESS_PREPARING);
+        UNIT_ASSERT_LT(t.Runtime.GetCurrentMonotonicTime(), reply.ValidationDeadline);
+        if constexpr (ExpireReply) {
+            t.Runtime.UpdateCurrentMonotonicTime(reply.ValidationDeadline + TDuration::MicroSeconds(1));
+        }
+        ready.Stop().Unblock();
+
+        if constexpr (ExpireReply) {
+            const auto result = t.Finish(Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues()),
+                "KQP column expression validation timed out");
+            TestDescribeResult(DescribePath(t.Runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+        } else {
+            t.Finish();
+            t.CheckMixedSchemaAndRows();
+        }
+    }
+
+    Y_UNIT_TEST(ImportColumnExpressionsRetriesOverload) {
+        TExpressionImportEnv<> t;
+        TVector<ui64> cookies;
+        auto requests = t.Runtime.AddObserver<TValidateExpressions>([&](const auto& ev) {
+            cookies.push_back(ev->Cookie);
+        });
+        TBlockEvents<TValidatedExpressions> responses(t.Runtime);
+        t.Start();
+        t.Runtime.WaitFor("first column expression validation result", [&] { return !responses.empty(); });
+        auto& first = responses.front();
+        UNIT_ASSERT_VALUES_EQUAL(first->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        first->Get()->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
+        t.Runtime.EnableScheduleForActor(first->Recipient);
+        responses.Stop().Unblock();
+        t.Finish();
+        UNIT_ASSERT_VALUES_EQUAL(cookies.size(), 2);
+        UNIT_ASSERT_LT(cookies[0], cookies[1]);
+        t.CheckMixedSchemaAndRows();
+    }
+
+    Y_UNIT_TEST_FLAG(ImportColumnExpressionsRetriesLateSuccess, AdvanceWallClock) {
+        TExpressionImportEnv<true> t;
+        TVector<ui64> cookies;
+        TActorId getter;
+        TInstant deadline;
+        auto requests = t.Runtime.AddObserver<TValidateExpressions>([&](const auto& ev) {
+            if (cookies.empty()) {
+                getter = ev->Sender;
+                deadline = TInstant::MicroSeconds(ev->Get()->Record.GetDeadlineMicros());
+            }
+            cookies.push_back(ev->Cookie);
+        });
+        TBlockEvents<TEvents::TEvWakeup> firstTimeout(t.Runtime, [&](const auto& ev) {
+            return !cookies.empty() && ev->Recipient == getter && ev->Get()->Tag == cookies.front();
+        });
+        TBlockEvents<TValidatedExpressions> responses(t.Runtime);
+        t.Start();
+        t.Runtime.WaitFor("first column expression validation result", [&] { return !responses.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(cookies.size(), 1);
+        const auto& first = responses.front();
+        UNIT_ASSERT_VALUES_EQUAL(first->Cookie, cookies.front());
+        UNIT_ASSERT_VALUES_EQUAL(first->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(first->Get()->Record.HasResult());
+
+        const auto now = t.Runtime.GetCurrentTime();
+        UNIT_ASSERT_LT(now, deadline);
+        const auto elapsed = deadline - now + TDuration::Seconds(1);
+        if constexpr (AdvanceWallClock) {
+            t.Runtime.AdvanceCurrentTime(elapsed);
+        } else {
+            t.Runtime.UpdateCurrentMonotonicTime(t.Runtime.GetCurrentMonotonicTime() + elapsed);
+        }
+        t.Runtime.EnableScheduleForActor(getter);
+        responses.Stop().Unblock();
+        t.Finish();
+        UNIT_ASSERT_VALUES_EQUAL(cookies.size(), 2);
+        UNIT_ASSERT_LT(cookies[0], cookies[1]);
+    }
+
+    Y_UNIT_TEST(ImportColumnExpressionsPersistedBeforeCreate) {
+        TExpressionImportEnv<> t;
+        size_t requests = 0;
+        auto observe = t.Runtime.AddObserver<TValidateExpressions>([&](const auto&) { ++requests; });
+        TBlockEvents<TEvPrivate::TEvImportSchemeReady> ready(t.Runtime);
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> create(t.Runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetOperationType() == ESchemeOpCreateIndexedTable;
+            });
+        });
+        t.Start();
+        t.Runtime.WaitFor("validation ready before persistence", [&] { return ready.size() == 1; });
+
+        RebootTablet(t.Runtime, TTestTxConfig::SchemeShard, t.Runtime.AllocateEdgeActor());
+        t.Runtime.WaitFor("validation repeated after reboot", [&] { return ready.size() == 2; });
+        ready.Stop().Unblock();
+        t.Runtime.WaitFor("persisted validation before CREATE", [&] { return !create.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(requests, 2);
+
+        create.clear();
+        RebootTablet(t.Runtime, TTestTxConfig::SchemeShard, t.Runtime.AllocateEdgeActor());
+        t.Runtime.WaitFor("CREATE repeated after reboot", [&] { return !create.empty(); });
+        create.Stop().Unblock();
+        t.Finish();
+        UNIT_ASSERT_VALUES_EQUAL(requests, 2);
+        t.CheckMixedSchemaAndRows();
+    }
+
+    Y_UNIT_TEST_FLAG(ImportColumnExpressionsRoutesToDestinationDatabase, ReplaceDatabase) {
+        const TString database = "/MyRoot/Tenant";
+        const TString destination = database + "/Table";
+        TExpressionImportEnv<> t(MixedExpressions, false, destination);
+        const auto createDatabase = [&](ui64 txId) {
+            TestCreateSubDomain(t.Runtime, txId, "/MyRoot", R"(
+                Name: "Tenant"
+                PlanResolution: 50
+                Coordinators: 1
+                Mediators: 1
+                TimeCastBucketsPerMediator: 2
+            )");
+            t.Env.TestWaitNotification(t.Runtime, txId);
+        };
+        createDatabase(90);
+        t.Runtime.GetAppData().TenantName = database;
+        const auto compileService = t.Runtime.GetLocalServiceId(NKqp::MakeKqpCompileServiceID(t.Runtime.GetNodeId()));
+        UNIT_ASSERT(compileService);
+        auto pool = MakeHolder<TEvTenantPool::TEvTenantPoolStatus>();
+        pool->Record.AddSlots()->SetAssignedTenant(database);
+        t.Runtime.Send(new IEventHandle(compileService, t.Runtime.AllocateEdgeActor(), pool.Release()));
+
+        size_t requests = 0;
+        auto observe = t.Runtime.AddObserver<TValidateExpressions>([&](const auto& ev) {
+            ++requests;
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetLogicalDatabase(), database);
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetExpectedComputeDatabase(), database);
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> create(t.Runtime, [](const auto& ev) {
+            return ReplaceDatabase && AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetInternal() && tx.GetOperationType() == ESchemeOpCreateIndexedTable
+                    && tx.GetCreateIndexedTable().GetTableDescription().GetIsRestore();
+            });
+        });
+        t.Start(database);
+        if constexpr (ReplaceDatabase) {
+            t.Runtime.WaitFor("import queued CREATE after validation", [&] { return !create.empty(); }, TDuration::Seconds(60));
+            const auto createTxId = create.front()->Get()->Record.GetTxId();
+            TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> result(t.Runtime, [createTxId](const auto& ev) {
+                return ev->Get()->Record.GetTxId() == createTxId;
+            });
+
+            const auto oldDatabaseId = DescribePath(t.Runtime, database).GetPathId();
+            TestDropSubDomain(t.Runtime, 101, "/MyRoot", "Tenant");
+            t.Env.TestWaitNotification(t.Runtime, 101);
+            createDatabase(102);
+            const auto newDatabaseId = DescribePath(t.Runtime, database).GetPathId();
+            UNIT_ASSERT(newDatabaseId);
+            UNIT_ASSERT_VALUES_UNEQUAL(newDatabaseId, oldDatabaseId);
+
+            create.Stop().Unblock();
+            t.Runtime.WaitFor("CREATE rejected in the replacement database", [&] { return !result.empty(); }, TDuration::Seconds(60));
+            const auto& reply = result.front()->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(reply.GetStatus(), NKikimrScheme::StatusPreconditionFailed, reply.ShortDebugString());
+            result.Stop().Unblock();
+
+            const auto cancelled = t.Finish(Ydb::StatusIds::CANCELLED, "");
+            UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(cancelled.GetResponse().GetEntry().GetIssues()),
+                "Import destination no longer belongs to the validated database");
+            TestGetImport(t.Runtime, 100, database, Ydb::StatusIds::NOT_FOUND);
+            TestDescribeResult(DescribePath(t.Runtime, destination), {NLs::PathNotExist});
+        } else {
+            t.Finish(Ydb::StatusIds::SUCCESS, database);
+            TestDescribeResult(DescribePath(t.Runtime, destination), {NLs::PathExist});
+        }
+        UNIT_ASSERT_VALUES_EQUAL(requests, 1);
+        TestDescribeResult(DescribePath(t.Runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST_FLAG(ImportColumnExpressionsRejectsNewNestedDatabase, TableExists) {
+        TExpressionImportEnv<> t(MixedExpressions, false, "/MyRoot/Nested/Table");
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> create(t.Runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetInternal() && tx.GetOperationType() == ESchemeOpCreateIndexedTable;
+            });
+        });
+        t.Start();
+        t.Runtime.WaitFor("import queued CREATE", [&] { return !create.empty(); });
+
+        TestCreateSubDomain(t.Runtime, 101, "/MyRoot", R"(
+            Name: "Nested"
+            PlanResolution: 50
+            Coordinators: 1
+            Mediators: 1
+            TimeCastBucketsPerMediator: 2
+        )");
+        t.Env.TestWaitNotification(t.Runtime, 101);
+        if constexpr (TableExists) {
+            TestCreateTable(t.Runtime, 102, "/MyRoot/Nested", R"(
+                Name: "Table"
+                Columns { Name: "other_key" Type: "Uint64" }
+                KeyColumnNames: ["other_key"]
+            )");
+            t.Env.TestWaitNotification(t.Runtime, 102);
+        }
+
+        create.Stop().Unblock();
+        t.Finish(Ydb::StatusIds::CANCELLED);
+        const auto desc = DescribePath(t.Runtime, "/MyRoot/Nested/Table");
+        if constexpr (TableExists) {
+            TestDescribeResult(desc, {NLs::PathExist});
+            const auto& table = desc.GetPathDescription().GetTable();
+            UNIT_ASSERT_VALUES_EQUAL(table.ColumnsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(table.GetColumns(0).GetName(), "other_key");
+        } else {
+            TestDescribeResult(desc, {NLs::PathNotExist});
+        }
+    }
 
     template <bool IsFs>
     void ShouldSucceed(

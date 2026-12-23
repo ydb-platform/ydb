@@ -11,7 +11,6 @@
 
 #include <ydb/library/actors/core/event_local.h>
 #include <ydb/library/actors/core/events.h>
-#include <ydb/library/actors/core/monotonic.h>
 
 #include <util/datetime/base.h>
 
@@ -68,7 +67,6 @@ namespace TEvPrivate {
         EvKesusSemaphoresDescribeResult,
         EvImportKesusResult,
         EvProgressHnswIndexBuild,
-        EvImportColumnExpressionValidationResult,
         EvEnd
     };
 
@@ -138,11 +136,17 @@ namespace TEvPrivate {
         const bool Success;
         const TString Error;
 
-        TEvImportSchemeReady(ui64 id, ui32 itemIdx, bool success, const TString& error)
+        THolder<NKikimrSchemeOp::TTableDescription> ValidatedColumns;
+        const TMonotonic ValidationDeadline;
+
+        TEvImportSchemeReady(ui64 id, ui32 itemIdx, bool success, const TString& error,
+                THolder<NKikimrSchemeOp::TTableDescription> validatedColumns = {}, TMonotonic validationDeadline = {})
             : ImportId(id)
             , ItemIdx(itemIdx)
             , Success(success)
             , Error(error)
+            , ValidatedColumns(std::move(validatedColumns))
+            , ValidationDeadline(validationDeadline)
         {}
     };
 
@@ -155,27 +159,6 @@ namespace TEvPrivate {
             : ImportId(id)
             , Success(success)
             , Error(error)
-        {}
-    };
-
-    struct TEvImportColumnExpressionValidationResult
-        : public TEventLocal<TEvImportColumnExpressionValidationResult, EvImportColumnExpressionValidationResult>
-    {
-        const ui64 ImportId;
-        const ui32 ItemIdx;
-        const TMonotonic Deadline;
-        const Ydb::StatusIds::StatusCode Status;
-        const TString Error;
-        NKikimrSchemeOp::TTableDescription Columns;
-
-        TEvImportColumnExpressionValidationResult(ui64 id, ui32 itemIdx, TMonotonic deadline, Ydb::StatusIds::StatusCode status,
-            TString error, NKikimrSchemeOp::TTableDescription columns)
-            : ImportId(id)
-            , ItemIdx(itemIdx)
-            , Deadline(deadline)
-            , Status(status)
-            , Error(std::move(error))
-            , Columns(std::move(columns))
         {}
     };
 

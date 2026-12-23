@@ -6324,7 +6324,6 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvPrivate::TEvImportSchemeReady, Handle);
         HFuncTraced(TEvPrivate::TEvImportSchemaMappingReady, Handle);
         HFuncTraced(TEvPrivate::TEvImportSchemeQueryResult, Handle);
-        HFuncTraced(TEvPrivate::TEvImportColumnExpressionValidationResult, Handle);
         HFuncTraced(TEvPrivate::TEvImportKesusResult, Handle);
         // } // NImport
 

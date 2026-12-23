@@ -3435,7 +3435,7 @@ partitioning_settings {
                 destination_prefix: ""
               }
             }
-        )pb", Ydb::StatusIds::SUCCESS);
+        )pb");
 
         Ydb::Table::CreateTableRequest scheme;
         UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(GetS3FileContent("/scheme.pb"), &scheme));
@@ -3450,6 +3450,7 @@ partitioning_settings {
         auto& flags = Runtime().GetAppData().FeatureFlags;
         flags.SetEnableGeneratedVirtual(true);
         flags.SetEnableAddColumnGeneratedVirtual(true);
+        flags.SetEnableColumnStatistics(true);
 
         ui64 txId = 100;
         TestCreateTable(Runtime(), ++txId, "/MyRoot", R"pb(
@@ -3462,6 +3463,7 @@ partitioning_settings {
                 DefaultFromExpression { ExprText: "value + 1ul" DependencyColumnNames: ["value"] }
             }
             KeyColumnNames: ["key"]
+            MultiColumnStatistics { Name: "value_stat" ColumnNames: "value" Types: COUNT_MIN_SKETCH }
         )pb");
         Env().TestWaitNotification(Runtime(), txId);
 
@@ -3500,6 +3502,11 @@ partitioning_settings {
         )pb";
         if constexpr (ChangePhysicalLayout) {
             alter << R"pb(Columns { Name: "added" Type: "Uint64" })pb";
+        } else {
+            alter << R"pb(
+                DropMultiColumnStatistics: "value_stat"
+                MultiColumnStatistics { Name: "late_stat" ColumnNames: "late_v" Types: COUNT_MIN_SKETCH }
+            )pb";
         }
         TestAlterTable(Runtime(), ++txId, "/MyRoot", alter);
         Env().TestWaitNotification(Runtime(), txId);
@@ -3521,6 +3528,14 @@ partitioning_settings {
         UNIT_ASSERT_VALUES_EQUAL(scheme.columns(2).name(), "v");
         UNIT_ASSERT_VALUES_EQUAL(scheme.columns(2).generated_from_expression().expression(), "value + 1ul");
         UNIT_ASSERT(scheme.columns(2).generated_from_expression().mode() == Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
+
+        UNIT_ASSERT_VALUES_EQUAL(scheme.statistics_size(), 1);
+        const auto& statistics = scheme.statistics(0);
+        UNIT_ASSERT_VALUES_EQUAL(statistics.name(), "value_stat");
+        UNIT_ASSERT_VALUES_EQUAL(statistics.columns_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(statistics.columns(0), "value");
+        UNIT_ASSERT_VALUES_EQUAL(statistics.types_size(), 1);
+        UNIT_ASSERT(statistics.types(0) == Ydb::Table::TableMultiColumnStatistics::COUNT_MIN_SKETCH);
     }
 
     Y_UNIT_TEST(ShouldPreserveIncrBackupFlag) {

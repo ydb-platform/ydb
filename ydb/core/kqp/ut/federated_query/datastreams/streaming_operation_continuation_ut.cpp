@@ -2169,9 +2169,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
             return ev->GetRecipientRewrite() == runScriptActor;
         });
         auto alter = f.Start(TStringBuilder() << "ALTER STREAMING QUERY ContinuedQuery SET (FORCE = TRUE) AS DO BEGIN "
-                                                "INSERT INTO Source.`"
-                                             << f.OutputTopic << "` SELECT value || '!' FROM Source.`" << f.InputTopic
-                                             << "` WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;");
+                                                 "INSERT INTO Source.`"
+                                              << f.OutputTopic << "` SELECT value || '!' FROM Source.`" << f.InputTopic
+                                              << "` WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;");
         f.WaitFor("ALTER submitted cancellation to the finalizing script", [&] {
             return !cancellation.empty();
         });

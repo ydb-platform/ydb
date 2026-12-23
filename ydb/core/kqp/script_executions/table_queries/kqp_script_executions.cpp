@@ -3129,6 +3129,7 @@ private:
             return;
         }
         RunScriptActor = {};
+        ResetSessionSubscribe();
 
         NYql::TIssues issues;
         NYql::IssuesFromMessage(ev->Get()->Record.GetIssues(), issues);
@@ -3178,16 +3179,18 @@ private:
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
+        if (ev->Cookie != CancellationCookie || !RunScriptActor) {
+            return;
+        }
+
         const auto reason = ev->Get()->Reason;
         YDB_LOG_WARN("[ScriptExecutions] Delivery failed",
             {"logPrefix", LogPrefix()},
             {"reason", reason},
             {"runScriptActor", ev->Sender});
 
-        if (ev->Cookie != CancellationCookie || !RunScriptActor) {
-            return;
-        }
         RunScriptActor = {};
+        ResetSessionSubscribe();
 
         ScheduleRetryOrReply(Ydb::StatusIds::UNAVAILABLE,
             TStringBuilder() << "Failed to deliver cancel request to destination (delivery problem, reason: " << reason << ")",
@@ -3196,14 +3199,16 @@ private:
 
     void Handle(TEvInterconnect::TEvNodeDisconnected::TPtr& ev) {
         const auto nodeId = ev->Get()->NodeId;
+        if (ev->Cookie != CancellationCookie || !SubscribedOnSession || nodeId != *SubscribedOnSession || !RunScriptActor) {
+            return;
+        }
+
         YDB_LOG_WARN("[ScriptExecutions] Delivery failed to RunScriptActor, node disconnected",
             {"logPrefix", LogPrefix()},
             {"nodeId", nodeId});
 
-        if (!RunScriptActor || nodeId != RunScriptActor.NodeId()) {
-            return;
-        }
         RunScriptActor = {};
+        ResetSessionSubscribe();
 
         ScheduleRetryOrReply(
             Ydb::StatusIds::UNAVAILABLE, "Failed to deliver cancel request to destination (node disconnected)", /* immediate */ false);
@@ -3284,7 +3289,7 @@ private:
                 delay = TDuration::Zero();
             }
 
-            YDB_LOG_WARN("[ScriptExecutions] Scheduling cancel retry",
+            YDB_LOG(status == Ydb::StatusIds::SUCCESS && issues.Empty() ? PRI_DEBUG : PRI_WARN, "[ScriptExecutions] Scheduling cancel retry",
                 {"logPrefix", LogPrefix()},
                 {"error", issues.ToOneLineString()},
                 {"delay", *delay});

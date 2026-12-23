@@ -70,6 +70,7 @@ struct TCreatePartitionParams {
     bool EmptyDataRangeOk = false;
     TMaybe<ui64> MirroredOffset;
     TVector<std::pair<TString, NKikimrPQ::TMessageGroupInfo>> MessageGroups;
+    ui32 DiskStatusFlags = NKikimrBlobStorage::StatusIsValid;
 };
 
 }
@@ -138,6 +139,10 @@ public:
 
     static ui64 GetEndOffset(TPartition& partition) {
         return partition.GetEndOffset();
+    }
+
+    static bool GetDiskIsFull(const TPartition& partition) {
+        return partition.DiskIsFull;
     }
 
     static bool GetAnyCommits(TPartition& partition, const TString& consumer) {
@@ -355,7 +360,8 @@ protected:
     void WaitConfigRequest();
     void SendConfigResponse(const TConfigParams& config);
     void WaitDiskStatusRequest();
-    void SendDiskStatusResponse(TMaybe<ui64>* cookie = nullptr);
+    void SendDiskStatusResponse(TMaybe<ui64>* cookie = nullptr, ui32 flags = NKikimrBlobStorage::StatusIsValid);
+    void SendYellowStopWriteResponse();
     void WaitMetaReadRequest();
     void SendMetaReadResponse(ui64 begin, ui64 end, TMaybe<ui64> step, TMaybe<ui64> txId, TInstant endWriteTimestamp,
                               TMaybe<ui64> mirroredOffset = Nothing());
@@ -598,7 +604,7 @@ TPartition* TPartitionFixture::CreatePartition(const TCreatePartitionParams& par
         SendConfigResponse(params.Config);
 
         WaitDiskStatusRequest();
-        SendDiskStatusResponse();
+        SendDiskStatusResponse(nullptr, params.DiskStatusFlags);
 
         WaitMetaReadRequest();
         SendMetaReadResponse(params.Begin, params.End, params.PlanStep, params.TxId, params.EndWriteTimestamp,
@@ -1040,7 +1046,7 @@ void TPartitionFixture::WaitDiskStatusRequest()
     UNIT_ASSERT(event->Record.CmdGetStatusSize() > 0);
 }
 
-void TPartitionFixture::SendDiskStatusResponse(TMaybe<ui64>* cookie)
+void TPartitionFixture::SendDiskStatusResponse(TMaybe<ui64>* cookie, ui32 flags)
 {
     auto event = MakeHolder<TEvKeyValue::TEvResponse>();
     if (cookie && cookie->Defined()) {
@@ -1050,7 +1056,19 @@ void TPartitionFixture::SendDiskStatusResponse(TMaybe<ui64>* cookie)
 
     auto result = event->Record.AddGetStatusResult();
     result->SetStatus(NKikimrProto::OK);
-    result->SetStatusFlags(NKikimrBlobStorage::StatusIsValid);
+    result->SetStatusFlags(flags);
+
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+}
+
+void TPartitionFixture::SendYellowStopWriteResponse()
+{
+    auto event = MakeHolder<TEvKeyValue::TEvResponse>();
+    event->Record.SetStatus(NMsgBusProxy::MSTATUS_OK);
+
+    auto result = event->Record.AddWriteResult();
+    result->SetStatus(NKikimrProto::OK);
+    result->SetStatusFlags(ui32(NKikimrBlobStorage::StatusIsValid) | ui32(NKikimrBlobStorage::StatusDiskSpaceYellowStop));
 
     Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
 }
@@ -1922,6 +1940,7 @@ struct TTxBatchingTestParams {
     THashSet<ui64> ConsumerSessions = {};
     ui64 WritersCount = 0;
     ui64 EndOffset = 50;
+    ui32 DiskStatusFlags = NKikimrBlobStorage::StatusIsValid;
 };
 
 class TPartitionTxTestHelper : public TPartitionFixture {
@@ -1948,6 +1967,7 @@ private:
     THashMap<TString, std::pair<TString, ui64>> Owners;
 
     TPartition* PartitionPtr = nullptr;
+    ui32 DiskStatusFlags = NKikimrBlobStorage::StatusIsValid;
 
 public:
     THolder<TEvKeyValue::TEvRequest> LastKvRequest;
@@ -1955,6 +1975,7 @@ public:
     void Init(const TTxBatchingTestParams& params = {})
     {
         TxStep = params.TxStep;
+        DiskStatusFlags = params.DiskStatusFlags;
         Ctx->Runtime->SetLogPriority( NKikimrServices::PERSQUEUE, NActors::NLog::PRI_DEBUG);
 
         Ctx->Runtime->GetAppData(0).PQConfig.MutableQuotingConfig()->SetEnableQuoting(false);
@@ -1977,7 +1998,7 @@ public:
             return TTestActorRuntimeBase::EEventAction::PROCESS;
         });
         const TPartitionId partition{0};
-        TCreatePartitionParams partitionParams{.Partition=partition, .Begin=0, .End=params.EndOffset, .PlanStep = 0};
+        TCreatePartitionParams partitionParams{.Partition=partition, .Begin=0, .End=params.EndOffset, .PlanStep = 0, .DiskStatusFlags = params.DiskStatusFlags};
         for (auto i = 0u; i != params.ConsumersCount; i++) {
             partitionParams.Config.Consumers.emplace_back(TCreateConsumerParams{.Consumer="client-" + std::to_string(i), .Offset=0});
         }
@@ -2034,6 +2055,7 @@ public:
     void WaitKvRequest();
     void ExpectNoKvRequest();
     void SendKvResponse();
+    THolder<TEvKeyValue::TEvRequest> WaitCommitRequestWhenDiskIsFull();
     void WaitCommitDone(ui64 userActId);
     void WaitRollbackDone(ui64 userActId);
     void WaitImmediateTxComplete(ui64 userActId, bool status);
@@ -2379,7 +2401,7 @@ void TPartitionTxTestHelper::WaitTxPredicateReplyImpl(ui64 userActId, bool statu
             Ctx->Runtime->GrabEdgeEvents<TEvPQ::TEvTxCalcPredicateResult, TEvKeyValue::TEvRequest>(handle,
                                                                                                    TDuration::Seconds(1));
         if (std::get<TEvKeyValue::TEvRequest*>(events)) {
-            SendDiskStatusResponse(nullptr);
+            SendDiskStatusResponse(nullptr, DiskStatusFlags);
         } else if (auto* event = std::get<TEvPQ::TEvTxCalcPredicateResult*>(events)) {
             UNIT_ASSERT_VALUES_EQUAL(event->TxId, txId);
             UNIT_ASSERT_VALUES_EQUAL(event->Predicate, status);
@@ -9607,6 +9629,124 @@ Y_UNIT_TEST_F(CommitWriteOperationsCompactsParentHeadThenRenamesBodyKeys, TParti
 
     SendKvResponse();
     WaitCommitDone(tx);
+}
+
+// Answers the checks of the disk status until the partition commits a transaction with data
+THolder<TEvKeyValue::TEvRequest> TPartitionTxTestHelper::WaitCommitRequestWhenDiskIsFull() {
+    while (true) {
+        THolder<TEvKeyValue::TEvRequest> request = Ctx->Runtime->GrabEdgeEvent<TEvKeyValue::TEvRequest>(TDuration::Seconds(5));
+        UNIT_ASSERT(request);
+        if (request->Record.CmdRenameSize() > 0) {
+            return request;
+        }
+        UNIT_ASSERT(request->Record.CmdGetStatusSize() > 0);
+        TMaybe<ui64> cookie = request->Record.GetCookie();
+        SendDiskStatusResponse(&cookie,
+            ui32(NKikimrBlobStorage::StatusIsValid) | ui32(NKikimrBlobStorage::StatusDiskSpaceYellowStop));
+    }
+}
+
+// The disk gets full when a transaction has already been accepted: the data of the
+// transaction must still be committed, while new writes must be rejected.
+Y_UNIT_TEST_F(CommitWriteOperationsWhenDiskIsFull, TPartitionTxTestHelper) {
+    Init({.WriterSessions = {"src2"}, .EndOffset = 1});
+    const TPartitionId partitionId(0);
+    constexpr ui32 messageCount = 3;
+
+    const ui64 tx1 = MakeAndSendWriteTx({{"src1", {1, messageCount}}});
+    std::deque<NPQ::TDataKey> bodyKeys1;
+    bodyKeys1.push_back(MakeBodyDataKeyForTx(partitionId, 0, messageCount, 50));
+    InjectBodyKeys(tx1, std::move(bodyKeys1));
+
+    const ui64 tx2 = MakeAndSendWriteTx({{"src3", {1, messageCount}}});
+    std::deque<NPQ::TDataKey> bodyKeys2;
+    bodyKeys2.push_back(MakeBodyDataKeyForTx(partitionId, 0, messageCount, 50));
+    InjectBodyKeys(tx2, std::move(bodyKeys2));
+
+    WaitWriteInfoRequest(tx1, true);
+    WaitWriteInfoRequest(tx2, true);
+    WaitTxPredicateReply(tx1);
+    WaitTxPredicateReply(tx2);
+
+    SendTxCommit(tx1);
+    WaitKvRequest();
+    SendYellowStopWriteResponse();
+    WaitCommitDone(tx1);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(Partition()), 1 + messageCount);
+
+    UNIT_ASSERT(TPartitionTestWrapper::GetDiskIsFull(Partition()));
+    SendTxCommit(tx2);
+    const THolder<TEvKeyValue::TEvRequest> commit = WaitCommitRequestWhenDiskIsFull();
+    UNIT_ASSERT_VALUES_EQUAL(GetWrittenMessageGroup(*commit, "src3").GetSeqNo(), messageCount);
+    SendYellowStopWriteResponse();
+    WaitCommitDone(tx2);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(Partition()), 1 + 2 * messageCount);
+
+    AddAndSendNormalWrite("src2", 1, 1);
+    THolder<TEvPQ::TEvError> error = Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvError>(TDuration::Seconds(5));
+    UNIT_ASSERT(error);
+    UNIT_ASSERT_VALUES_EQUAL(NPersQueue::NErrorCode::EErrorCode_Name(error->ErrorCode), "WRITE_ERROR_DISK_IS_FULL");
+}
+
+// The same after a restart of the partition: the disk has been full since its start
+Y_UNIT_TEST_F(CommitWriteOperationsWhenDiskIsFullSinceStart, TPartitionTxTestHelper) {
+    Init({.EndOffset = 1,
+        .DiskStatusFlags = ui32(NKikimrBlobStorage::StatusIsValid) | ui32(NKikimrBlobStorage::StatusDiskSpaceYellowStop)});
+    const TPartitionId partitionId(0);
+    constexpr ui32 messageCount = 3;
+
+    const ui64 tx = MakeAndSendWriteTx({{"src1", {1, messageCount}}});
+    std::deque<NPQ::TDataKey> bodyKeys;
+    bodyKeys.push_back(MakeBodyDataKeyForTx(partitionId, 0, messageCount, 50));
+    InjectBodyKeys(tx, std::move(bodyKeys));
+
+    WaitWriteInfoRequest(tx, true);
+    WaitTxPredicateReply(tx);
+    UNIT_ASSERT(TPartitionTestWrapper::GetDiskIsFull(Partition()));
+    SendTxCommit(tx);
+
+    const THolder<TEvKeyValue::TEvRequest> commit = WaitCommitRequestWhenDiskIsFull();
+    UNIT_ASSERT_VALUES_EQUAL(GetWrittenMessageGroup(*commit, "src1").GetSeqNo(), messageCount);
+    SendYellowStopWriteResponse();
+    WaitCommitDone(tx);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(Partition()), 1 + messageCount);
+}
+
+// Only the tablet log is full, where offsets and small blobs are stored. The data channels have
+// free space, but the partition must reject writes until the log has it too.
+Y_UNIT_TEST_F(DiskIsFullWhileOnlyInlineChannelIsFull, TPartitionTxTestHelper) {
+    const ui32 freeSpace = NKikimrBlobStorage::StatusIsValid;
+    const ui32 yellowStop = freeSpace | ui32(NKikimrBlobStorage::StatusDiskSpaceYellowStop);
+    Init({.EndOffset = 1, .DiskStatusFlags = yellowStop});
+
+    const auto answerCheck = [&](ui32 inlineFlags) {
+        const THolder<TEvKeyValue::TEvRequest> request =
+            Ctx->Runtime->GrabEdgeEvent<TEvKeyValue::TEvRequest>(TDuration::Seconds(5));
+        UNIT_ASSERT(request);
+        UNIT_ASSERT(request->Record.HasDeadlineInstantMs());
+
+        THolder<TEvKeyValue::TEvResponse> response = MakeHolder<TEvKeyValue::TEvResponse>();
+        response->Record.SetStatus(NMsgBusProxy::MSTATUS_OK);
+        response->Record.SetCookie(request->Record.GetCookie());
+        bool isInlineChecked = false;
+        for (const NKikimrClient::TKeyValueRequest::TCmdGetStatus& cmd : request->Record.GetCmdGetStatus()) {
+            const bool isInline = cmd.GetStorageChannel() == NKikimrClient::TKeyValueRequest::INLINE;
+            isInlineChecked = isInlineChecked || isInline;
+            NKikimrClient::TKeyValueResponse::TGetStatusResult* result = response->Record.AddGetStatusResult();
+            result->SetStatus(NKikimrProto::OK);
+            result->SetStatusFlags(isInline ? inlineFlags : freeSpace);
+        }
+        UNIT_ASSERT(isInlineChecked);
+        Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, response.Release()));
+        Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    };
+
+    for (ui32 i = 0; i < 3; ++i) {
+        answerCheck(yellowStop);
+        UNIT_ASSERT(TPartitionTestWrapper::GetDiskIsFull(Partition()));
+    }
+    answerCheck(freeSpace);
+    UNIT_ASSERT(!TPartitionTestWrapper::GetDiskIsFull(Partition()));
 }
 
 // 5: HeadKeys folded into BodyKeys (production GetWriteInfo) — rename chain includes head-style key.

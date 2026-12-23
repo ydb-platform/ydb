@@ -568,6 +568,11 @@ Y_UNIT_TEST_SUITE(ImportTest) {
             R"({"exportedObjects":{"orders":{"exportPrefix":"orders"}}})");
         PutS3Object(prefix + "day2/SchemaMapping/root/metadata.json", directory); // From an older export.
         PutS3TableExport("backup/day2/orders");
+        PutS3Object(prefix + "legacy/SchemaMapping/mapping.json",
+            R"({"exportedObjects":{"table":{"exportPrefix":"SchemaMapping/root"},"orders":{"exportPrefix":"orders"}}})");
+        PutS3TableExport("backup/legacy/SchemaMapping/root");
+        PutS3Object(prefix + "legacy/SchemaMapping/root/metadata.json", R"({"version":1})");
+        PutS3TableExport("backup/legacy/orders");
         PutS3Object(prefix + "broken/metadata.json", "{");
         const auto endpoint = GetS3Endpoint();
         Service<TImportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(endpoint)
@@ -578,7 +583,9 @@ Y_UNIT_TEST_SUITE(ImportTest) {
             .ExpectItem("backup/day1/SchemaMapping/root", "/test_database/restored/day1")
             .ExpectItem("backup/day1/orders", "/test_database/restored/day1/orders")
             .ExpectItem("backup/day2/orders", "/test_database/restored/day2/orders")
-            .ExpectItem("backup/empty", "/test_database/restored/empty");
+            .ExpectItem("backup/empty", "/test_database/restored/empty")
+            .ExpectItem("backup/legacy/SchemaMapping/root", "/test_database/restored/legacy/SchemaMapping/root")
+            .ExpectItem("backup/legacy/orders", "/test_database/restored/legacy/orders");
         RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "import", "s3",
             "--bucket", TEST_BUCKET, "--s3-endpoint", endpoint, "--scheme", "http",
             "--access-key", "test-key", "--secret-key", "test-access-key", "--use-virtual-addressing", "false",

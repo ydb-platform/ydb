@@ -286,17 +286,8 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                     continue;
                 }
                 const auto* root = mappedRoots.FindPtr(key);
-                const auto& logical = root ? *root : key;
-                const bool excluded = IsExcluded(key.c_str(), ExclusionPatterns)
-                    || (root && IsExcluded(root->c_str(), ExclusionPatterns));
-                if (root) {
-                    // A subsequent export can leave an obsolete root in S3.
-                    // Only the current mapping may assign it to the destination.
-                    const TString mappingKey = (*root ? *root + "/" : TString{}) + "SchemaMapping/mapping.json";
-                    if (excluded || !s3Client->HasMappedRoot(mappingKey)) {
-                        continue;
-                    }
-                }
+                const bool excludedRoot = root && IsExcluded(root->c_str(), ExclusionPatterns);
+                const bool excluded = IsExcluded(key.c_str(), ExclusionPatterns) || (excludedRoot && !marker.Scheme);
                 // A stale scheme.pb may survive when a directory replaces a table.
                 // Match SchemeShard's metadata-first decision before pruning children.
                 // Ordinary leaf tables require no additional S3 reads.
@@ -311,14 +302,26 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 };
                 // An excluded parent's type can still determine whether its
                 // children are independent objects or private index tables.
-                const bool needMetadata = marker.Metadata && (marker.Scheme ? hasSelectedChildren() : !excluded);
-                const bool directory = needMetadata
-                    && s3Client->IsDirectoryBackup(key + "/metadata.json");
+                const bool classify = (!excluded && (!marker.Scheme || root))
+                    || (marker.Scheme && marker.Metadata && hasSelectedChildren());
+                const bool directory = marker.Metadata && classify && s3Client->IsDirectoryBackup(key + "/metadata.json");
                 if (!directory && marker.Scheme) {
                     leaves.insert(key);
                 }
                 if (excluded || (!directory && !marker.Scheme)) {
                     continue;
+                }
+
+                // Legacy exports can use SchemaMapping/root for an ordinary
+                // table. Only directory metadata participates in root remapping.
+                const auto& logical = directory && root ? *root : key;
+                if (directory && root) {
+                    // A subsequent export can leave an obsolete root in S3.
+                    // Only the current mapping may assign it to the destination.
+                    const TString mappingKey = (*root ? *root + "/" : TString{}) + "SchemaMapping/mapping.json";
+                    if (excludedRoot || !s3Client->HasMappedRoot(mappingKey)) {
+                        continue;
+                    }
                 }
                 const TString destination = logical.size() <= item.Source.size()
                     ? NormalizePath(item.Destination)

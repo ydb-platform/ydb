@@ -271,11 +271,17 @@ struct TSideEffects : TCompleteNotifications, TCompleteActions {
 struct IReassignCallback {
     virtual IEventBase* MakeEvent(ui64 tabletsDone) = 0;
 
+    // Cancellation is opt-in: internal callers must not receive a completion event.
+    virtual IEventBase* MakeCancelledEvent(ui64) { return nullptr; }
+
     virtual ~IReassignCallback() = default;
 };
 
 struct IMoveDataCallback {
     virtual IEventBase* MakeEvent(bool success, ui64 tabletsDone) = 0;
+
+    // Cancellation is opt-in: internal callers must not receive a completion event.
+    virtual IEventBase* MakeCancelledEvent(ui64) { return nullptr; }
 
     virtual ~IMoveDataCallback() = default;
 };

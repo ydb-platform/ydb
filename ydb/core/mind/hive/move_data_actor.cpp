@@ -27,9 +27,12 @@ public:
     std::unique_ptr<IMoveDataCallback> Callback;
     std::vector<TPipeClient> PipeClients;
     i64 MoveDataInFlight = 0;
-    // Sends, not iterator position: NextTablet is advanced before SendMoveData in one caller and after in the other.
+    i64 ReportedInFlight = 0;
+    i64 ReportedQueued = 0;
+    // Includes retries, independently of the queue position.
     size_t SentCount = 0;
     ui64 TabletsDone = 0;
+    ui64 TabletsFailed = 0;
     bool FastFail;
     THive* Hive;
 
@@ -44,10 +47,21 @@ public:
         , FastFail(fastFail)
         , Hive(hive)
     {
+        UpdateCounters();
     }
 
     void PassAway() override {
-        Hive->OnShrinkMoveDataFinished();
+        if (Source && Callback) {
+            if (auto* event = Callback->MakeCancelledEvent(TabletsDone)) {
+                Send(Source, event);
+            }
+        }
+        for (const auto& pipe : PipeClients) {
+            if (pipe.Tablet) {
+                NTabletPipe::CloseClient(SelfId(), pipe.Client);
+            }
+        }
+        Hive->UpdateShrinkMoveDataCounters(-ReportedInFlight, -ReportedQueued);
         Hive->RemoveSubActor(this);
         return IActor::PassAway();
     }
@@ -68,11 +82,19 @@ public:
         if (Source && Callback) {
             Send(Source, Callback->MakeEvent(success, TabletsDone));
         }
+        Callback.reset();
         return PassAway();
     }
 
     size_t Queued() const {
         return std::distance(NextTablet, Tablets.cend());
+    }
+
+    void UpdateCounters() {
+        const i64 queued = Queued();
+        Hive->UpdateShrinkMoveDataCounters(MoveDataInFlight - ReportedInFlight, queued - ReportedQueued);
+        ReportedInFlight = MoveDataInFlight;
+        ReportedQueued = queued;
     }
 
     void SendMoveData(size_t index, TTabletId tablet) {
@@ -83,7 +105,8 @@ public:
         NTabletPipe::SendData(SelfId(), PipeClients[index].Client, new TEvTablet::TEvMoveData(Groups));
         ++MoveDataInFlight;
         ++SentCount;
-        Hive->OnShrinkMoveDataSent(MoveDataInFlight, Queued());
+        UpdateCounters();
+        Hive->OnShrinkMoveDataSent();
         YDB_LOG_NOTICE("ShrinkPool: MoveData sent",
             {"description", Description},
             {"tablet", tablet},
@@ -95,14 +118,14 @@ public:
 
     void CheckCompletion() {
         if (MoveDataInFlight == 0 && NextTablet == Tablets.end()) {
-            return ReplyAndPassAway(true);
+            return ReplyAndPassAway(TabletsFailed == 0);
         }
     }
 
     void Bootstrap() {
         Become(&TThis::StateWork);
-        for (size_t i = 0; i < PipeClients.size() && NextTablet != Tablets.end(); ++i, ++NextTablet) {
-            SendMoveData(i, *NextTablet);
+        for (size_t i = 0; i < PipeClients.size() && NextTablet != Tablets.end(); ++i) {
+            SendMoveData(i, *(NextTablet++));
         }
         return CheckCompletion();
     }
@@ -114,7 +137,8 @@ public:
                 NTabletPipe::CloseClient(SelfId(), PipeClients[i].Client);
                 PipeClients[i].Tablet = 0;
                 --MoveDataInFlight;
-                Hive->OnShrinkMoveDataAnswered(MoveDataInFlight, Queued());
+                UpdateCounters();
+                Hive->OnShrinkMoveDataAnswered();
                 YDB_LOG_NOTICE("ShrinkPool: MoveData answered",
                     {"description", Description},
                     {"tablet", tablet},
@@ -124,8 +148,11 @@ public:
                 if (ev->Get()->Record.GetStatus() == NKikimrTabletBase::TEvMoveDataResponse::Success) {
                     ++TabletsDone;
                     Hive->Execute(Hive->CreateRestartTablet(ToFullTabletId(tablet)));
-                } else if (FastFail) {
-                    return ReplyAndPassAway(false);
+                } else {
+                    ++TabletsFailed;
+                    if (FastFail) {
+                        return ReplyAndPassAway(false);
+                    }
                 }
                 if (NextTablet != Tablets.end()) {
                     SendMoveData(i, *(NextTablet++));
@@ -139,36 +166,39 @@ public:
     void Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev) {
         if (ev->Get()->Status != NKikimrProto::OK) {
             if (ev->Get()->Dead) {
-                if (FastFail) {
-                    return ReplyAndPassAway(false);
-                } else {
-                    for (size_t i = 0; i < PipeClients.size(); ++i) {
-                        if (PipeClients[i].Tablet == ev->Get()->TabletId) {
-                            NTabletPipe::CloseClient(SelfId(), PipeClients[i].Client);
-                            PipeClients[i].Tablet = 0;
-                            --MoveDataInFlight;
-                            if (NextTablet != Tablets.end()) {
-                                SendMoveData(i, *(NextTablet++));
-                            }
-                            break;
+                for (size_t i = 0; i < PipeClients.size(); ++i) {
+                    if (PipeClients[i].Tablet == ev->Get()->TabletId && PipeClients[i].Client == ev->Get()->ClientId) {
+                        if (FastFail) {
+                            return ReplyAndPassAway(false);
                         }
+                        NTabletPipe::CloseClient(SelfId(), PipeClients[i].Client);
+                        PipeClients[i].Tablet = 0;
+                        --MoveDataInFlight;
+                        ++TabletsFailed;
+                        UpdateCounters();
+                        if (NextTablet != Tablets.end()) {
+                            SendMoveData(i, *(NextTablet++));
+                        }
+                        break;
                     }
                 }
             } else {
-                Retry(ev->Get()->TabletId);
+                Retry(ev->Get()->TabletId, ev->Get()->ClientId);
             }
         }
+        return CheckCompletion();
     }
 
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev) {
-        Retry(ev->Get()->TabletId);
+        Retry(ev->Get()->TabletId, ev->Get()->ClientId);
     }
 
-    void Retry(TTabletId tablet) {
+    void Retry(TTabletId tablet, const TActorId& client) {
         for (size_t i = 0; i < PipeClients.size(); ++i) {
-            if (PipeClients[i].Tablet == tablet) {
+            if (PipeClients[i].Tablet == tablet && PipeClients[i].Client == client) {
                 NTabletPipe::CloseClient(SelfId(), PipeClients[i].Client);
                 --MoveDataInFlight;
+                UpdateCounters();
                 Hive->OnShrinkMoveDataRetried();
                 YDB_LOG_NOTICE("ShrinkPool: MoveData retried",
                     {"description", Description},

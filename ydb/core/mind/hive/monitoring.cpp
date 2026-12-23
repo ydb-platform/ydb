@@ -4885,6 +4885,15 @@ class TTxMonEvent_ReassignTablet : public TTxMonReassignBase {
             response["total"] = tabletsDone;
             return new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false));
         }
+
+        IEventBase* MakeCancelledEvent(ui64 tabletsDone) override {
+            NJson::TJsonValue response;
+            response["success"] = false;
+            response["cancelled"] = true;
+            response["error"] = "Operation interrupted";
+            response["total"] = tabletsDone;
+            return new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false));
+        }
     };
 
     TAutoPtr<NMon::TEvRemoteHttpInfo> Event;
@@ -4970,6 +4979,15 @@ public:
         virtual IEventBase* MakeEvent(bool success, ui64 tabletsDone) override {
             NJson::TJsonValue response;
             response["success"] = success;
+            response["total"] = tabletsDone;
+            return new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false));
+        }
+
+        IEventBase* MakeCancelledEvent(ui64 tabletsDone) override {
+            NJson::TJsonValue response;
+            response["success"] = false;
+            response["cancelled"] = true;
+            response["error"] = "Operation interrupted";
             response["total"] = tabletsDone;
             return new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false));
         }

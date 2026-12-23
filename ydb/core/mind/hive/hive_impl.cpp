@@ -2257,32 +2257,28 @@ void THive::UpdateCounterShrinkRemainingHistory() {
     TabletCounters->Simple()[NHive::COUNTER_SHRINK_HISTORY_TABLETS].Set(tablets.size());
 }
 
-void THive::OnShrinkMoveDataSent(i64 inFlight, i64 queued) {
+void THive::UpdateShrinkMoveDataCounters(i64 inFlightDiff, i64 queuedDiff) {
     if (TabletCounters != nullptr) {
-        TabletCounters->Cumulative()[NHive::COUNTER_SHRINK_MOVE_DATA_SENT].Increment(1);
-        TabletCounters->Simple()[NHive::COUNTER_SHRINK_MOVE_DATA_INFLIGHT].Set(inFlight);
-        TabletCounters->Simple()[NHive::COUNTER_SHRINK_MOVE_DATA_QUEUED].Set(queued);
+        TabletCounters->Simple()[NHive::COUNTER_SHRINK_MOVE_DATA_INFLIGHT].Add(inFlightDiff);
+        TabletCounters->Simple()[NHive::COUNTER_SHRINK_MOVE_DATA_QUEUED].Add(queuedDiff);
     }
 }
 
-void THive::OnShrinkMoveDataAnswered(i64 inFlight, i64 queued) {
+void THive::OnShrinkMoveDataSent() {
+    if (TabletCounters != nullptr) {
+        TabletCounters->Cumulative()[NHive::COUNTER_SHRINK_MOVE_DATA_SENT].Increment(1);
+    }
+}
+
+void THive::OnShrinkMoveDataAnswered() {
     if (TabletCounters != nullptr) {
         TabletCounters->Cumulative()[NHive::COUNTER_SHRINK_MOVE_DATA_ANSWERED].Increment(1);
-        TabletCounters->Simple()[NHive::COUNTER_SHRINK_MOVE_DATA_INFLIGHT].Set(inFlight);
-        TabletCounters->Simple()[NHive::COUNTER_SHRINK_MOVE_DATA_QUEUED].Set(queued);
     }
 }
 
 void THive::OnShrinkMoveDataRetried() {
     if (TabletCounters != nullptr) {
         TabletCounters->Cumulative()[NHive::COUNTER_SHRINK_MOVE_DATA_RETRIED].Increment(1);
-    }
-}
-
-void THive::OnShrinkMoveDataFinished() {
-    if (TabletCounters != nullptr) {
-        TabletCounters->Simple()[NHive::COUNTER_SHRINK_MOVE_DATA_INFLIGHT].Set(0);
-        TabletCounters->Simple()[NHive::COUNTER_SHRINK_MOVE_DATA_QUEUED].Set(0);
     }
 }
 

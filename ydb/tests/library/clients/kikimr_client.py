@@ -12,7 +12,7 @@ import functools
 
 from google.protobuf.text_format import Parse
 from ydb.core.protos import blobstorage_base3_pb2
-from ydb.core.protos import blobstorage_config_pb2
+from ydb.core.protos import blobstorage_config_pb2, flat_tx_scheme_pb2
 import ydb.core.protos.msgbus_pb2 as msgbus
 import ydb.core.protos.grpc_pb2_grpc as grpc_server
 from ydb.core.protos.schemeshard import operations_pb2 as schemeshard_pb2
@@ -185,7 +185,7 @@ class KiKiMRMessageBusClient(object):
 
         return self.send_request(request, 'SchemeOperationStatus')
 
-    def bind_storage_pools(self, domain_name, spools, token=None):
+    def bind_storage_pools(self, domain_name, spools, token=None, timeout_seconds=120):
         request = msgbus.TSchemeOperation()
         if token:
             request.SecurityToken = token
@@ -197,14 +197,34 @@ class KiKiMRMessageBusClient(object):
         domain_description.Name = domain_name
         for name, kind in spools.items():
             domain_description.StoragePools.add(Name=name, Kind=kind)
-        return self.ddl_exec_status(
-            FlatTxId.from_response(
-                self.invoke(
-                    request, 'SchemeOperation'
-                )
-            ),
-            token
-        )
+        # Scheme cache can reject the proposal while the root SchemeShard is starting.
+        # Once accepted, only poll the original transaction, even if a poll times out.
+        deadline = time.time() + timeout_seconds
+        delay = 0.1
+        tx = None
+        while True:
+            if tx is None:
+                response = self.invoke(request, 'SchemeOperation')
+                if response.Status == MessageBusStatus.MSTATUS_INPROGRESS:
+                    tx = FlatTxId.from_response(response)
+                    if not tx.tx_id or not tx.schemeshard_tablet_id:
+                        raise RuntimeError("Missing storage pool transaction IDs for /%s: %s" % (domain_name, response))
+                    continue
+                retry = (response.Status == MessageBusStatus.MSTATUS_ERROR
+                         and response.SchemeStatus == flat_tx_scheme_pb2.StatusNotAvailable)
+            else:
+                # Keep the server-side poll shorter than the default 10s gRPC timeout.
+                response = self.flat_transaction_status(tx.tx_id, tx.schemeshard_tablet_id, timeout=5, token=token)
+                retry = response.Status in (MessageBusStatus.MSTATUS_INPROGRESS, MessageBusStatus.MSTATUS_TIMEOUT)
+
+            if response.Status == MessageBusStatus.MSTATUS_OK:
+                return response
+            if not retry:
+                raise RuntimeError("Cannot bind storage pools to /%s: %s" % (domain_name, response))
+            if time.time() + delay >= deadline:
+                raise RuntimeError("Timed out binding storage pools to /%s (tx=%s): %s" % (domain_name, tx, response))
+            time.sleep(delay)
+            delay = min(delay * 2, 2)
 
     def flat_transaction_status(self, tx_id, tablet_id, timeout=120, token=None):
         request = msgbus.TSchemeOperationStatus()

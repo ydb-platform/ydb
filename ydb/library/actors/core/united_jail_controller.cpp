@@ -6,6 +6,7 @@
 #ifdef _linux_
 #include <sched.h>
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -21,15 +22,40 @@ namespace NActors {
     struct TUnitedJailController::TImpl {
         using TClock = std::chrono::steady_clock;
 
-        struct TWorker {
+        enum class EPhase : ui64 {
+            Unregistered, Registering, Idle, Running, Claimed, Unrestricted, Jailed,
+        };
+        static constexpr ui64 PhaseBits = 3;
+        static constexpr ui64 PhaseMask = (ui64{1} << PhaseBits) - 1;
+        static_assert(static_cast<ui64>(EPhase::Jailed) <= PhaseMask);
+        static_assert(std::atomic<ui64>::is_always_lock_free);
+        static_assert(std::atomic<TClock::rep>::is_always_lock_free);
+
+        static EPhase PhaseOf(ui64 state) {
+            return static_cast<EPhase>(state & PhaseMask);
+        }
+
+        static ui64 GenerationOf(ui64 state) {
+            return state >> PhaseBits;
+        }
+
+        static ui64 WithPhase(ui64 state, EPhase phase) {
+            return (state & ~PhaseMask) | static_cast<ui64>(phase);
+        }
+
+        struct alignas(64) TWorker {
+            // High bits are the worker's Receive generation, including across
+            // unregister/register. Only the worker publishes a new generation.
+            std::atomic<ui64> State{static_cast<ui64>(EPhase::Unregistered)};
+            // Read before claiming so a poll need not delay a short Receive.
+            std::atomic<TClock::rep> ReceiveStart{0};
+
+            // Published by Running's release store; the watchdog reads these
+            // only after it has claimed that exact generation.
             pid_t Tid = 0;
             cpu_set_t Original{};
             cpu_set_t Restricted{};
-            TClock::time_point ReceiveStart;
             i16 PoolId = -1;
-            ui64 Generation = 0; // zero means outside Receive
-            bool Checked = false;
-            bool Jailed = false;
         };
 
         explicit TImpl(const TUnitedExecutorJailConfig& config, ui32 regularWorkers, IUnitedJailObserver& observer)
@@ -65,39 +91,59 @@ namespace NActors {
                 "United jail: original affinity was not restored (tid=%d)", worker.Tid);
         }
 
-        void CheckWorker(TWorkerId id) {
-            TWorker& worker = Workers[id];
-            if (!worker.Generation || worker.Checked || TClock::now() - worker.ReceiveStart < ReceiveTimeout) {
-                return;
-            }
-            worker.Checked = true;
+        bool ApplyRestriction(const TWorker& worker) {
             cpu_set_t actual;
             if (!ReadMask(worker.Tid, actual) || !CPU_EQUAL(&actual, &worker.Original)) {
-                return; // the worker's baseline was changed outside this controller
+                return false; // the worker's baseline was changed outside this controller
             }
             if (sched_setaffinity(worker.Tid, sizeof(worker.Restricted), &worker.Restricted) != 0) {
-                return;
+                return false;
             }
             if (!ReadMask(worker.Tid, actual) || !CPU_EQUAL(&actual, &worker.Restricted)) {
                 Restore(worker);
+                return false;
+            }
+            return true;
+        }
+
+        void CheckWorker(TWorkerId id) {
+            TWorker& worker = Workers[id];
+            ui64 running = worker.State.load(std::memory_order_acquire);
+            if (PhaseOf(running) != EPhase::Running) {
                 return;
             }
-            worker.Jailed = true;
-            Observer.OnWorkerJailed(id, worker.PoolId, worker.Generation);
+            TClock::time_point start{TClock::duration{worker.ReceiveStart.load(std::memory_order_relaxed)}};
+            if (TClock::now() - start < ReceiveTimeout) {
+                return;
+            }
+            // The timestamp may already belong to a newer Receive. The CAS
+            // checks both generation and phase before we touch nonatomics.
+            ui64 claimed = WithPhase(running, EPhase::Claimed);
+            if (!worker.State.compare_exchange_strong(running, claimed, std::memory_order_acq_rel,
+                    std::memory_order_relaxed)) {
+                return;
+            }
+            bool jailed = !Stopping.load(std::memory_order_acquire) && ApplyRestriction(worker);
+            if (jailed) {
+                Observer.OnWorkerJailed(id, worker.PoolId, GenerationOf(claimed));
+            }
+            // The worker can leave only after syscall and notification finish.
+            worker.State.store(WithPhase(claimed, jailed ? EPhase::Jailed : EPhase::Unrestricted),
+                std::memory_order_release);
+            worker.State.notify_one();
         }
 
         void Watch() {
-            std::unique_lock<std::mutex> lock(Mutex);
-            while (!Wakeup.wait_for(lock, ScanPeriod, [this] { return Stopping; })) {
+            std::unique_lock<std::mutex> lock(SleepMutex);
+            while (!Wakeup.wait_for(lock, ScanPeriod, [this] { return Stopping.load(std::memory_order_acquire); })) {
+                lock.unlock();
                 for (ui32 i = 0; i < Workers.size(); ++i) {
-                    if (Stopping) {
+                    if (Stopping.load(std::memory_order_acquire)) {
                         return;
                     }
                     CheckWorker(static_cast<TWorkerId>(i));
-                    // Do not block unrelated Receive boundaries for an entire scan.
-                    lock.unlock();
-                    lock.lock();
                 }
+                lock.lock();
             }
         }
 
@@ -106,11 +152,10 @@ namespace NActors {
         std::vector<TWorker> Workers;
         std::chrono::microseconds ReceiveTimeout;
         std::chrono::microseconds ScanPeriod;
-        std::mutex Mutex;
+        std::mutex SleepMutex; // only the watchdog wait and Start/Stop use this
         std::condition_variable Wakeup;
         std::thread Watchdog;
-        ui64 NextGeneration = 0;
-        bool Stopping = true;
+        std::atomic<bool> Stopping{true};
     };
 #else
     struct TUnitedJailController::TImpl {};
@@ -133,18 +178,18 @@ namespace NActors {
 
     void TUnitedJailController::Start() {
 #ifdef _linux_
-        std::lock_guard<std::mutex> lock(Impl->Mutex);
+        std::lock_guard<std::mutex> lock(Impl->SleepMutex);
         Y_ABORT_UNLESS(!Impl->Watchdog.joinable());
         Impl->Watchdog = std::thread([this] { Impl->Watch(); });
-        Impl->Stopping = false;
+        Impl->Stopping.store(false, std::memory_order_release);
 #endif
     }
 
     void TUnitedJailController::Stop() {
 #ifdef _linux_
         {
-            std::lock_guard<std::mutex> lock(Impl->Mutex);
-            Impl->Stopping = true;
+            std::lock_guard<std::mutex> lock(Impl->SleepMutex);
+            Impl->Stopping.store(true, std::memory_order_release);
         }
         Impl->Wakeup.notify_one();
         if (Impl->Watchdog.joinable()) {
@@ -155,12 +200,18 @@ namespace NActors {
 
     bool TUnitedJailController::RegisterWorker(TWorkerId id, TThreadId tid) {
 #ifdef _linux_
-        std::lock_guard<std::mutex> lock(Impl->Mutex);
         Y_ABORT_UNLESS(id < Impl->Workers.size());
         TImpl::TWorker& worker = Impl->Workers[id];
-        Y_ABORT_UNLESS(!worker.Tid);
-        if (Impl->Stopping || !tid || tid > static_cast<ui64>(std::numeric_limits<pid_t>::max()) ||
+        using EPhase = TImpl::EPhase;
+        ui64 state = worker.State.load(std::memory_order_relaxed);
+        Y_ABORT_UNLESS(TImpl::PhaseOf(state) == EPhase::Unregistered &&
+            worker.State.compare_exchange_strong(state, TImpl::WithPhase(state, EPhase::Registering),
+                std::memory_order_acquire, std::memory_order_relaxed),
+            "United jail: worker %u already registered", static_cast<unsigned>(id));
+        if (Impl->Stopping.load(std::memory_order_acquire) || !tid ||
+                tid > static_cast<ui64>(std::numeric_limits<pid_t>::max()) ||
                 !TImpl::ReadMask(static_cast<pid_t>(tid), worker.Original)) {
+            worker.State.store(state, std::memory_order_release);
             return false;
         }
         CPU_ZERO(&worker.Restricted);
@@ -170,9 +221,11 @@ namespace NActors {
             }
         }
         if (!CPU_COUNT(&worker.Restricted) || CPU_EQUAL(&worker.Original, &worker.Restricted)) {
+            worker.State.store(state, std::memory_order_release);
             return false; // no strict nonempty subset of the worker's baseline
         }
         worker.Tid = static_cast<pid_t>(tid);
+        worker.State.store(TImpl::WithPhase(state, EPhase::Idle), std::memory_order_release);
         return true;
 #else
         Y_UNUSED(id, tid);
@@ -182,10 +235,11 @@ namespace NActors {
 
     void TUnitedJailController::UnregisterWorker(TWorkerId id) {
 #ifdef _linux_
-        std::lock_guard<std::mutex> lock(Impl->Mutex);
         TImpl::TWorker& worker = Impl->Workers[id];
-        Y_ABORT_UNLESS(worker.Tid && !worker.Generation && !worker.Jailed);
+        ui64 state = worker.State.load(std::memory_order_relaxed);
+        Y_ABORT_UNLESS(TImpl::PhaseOf(state) == TImpl::EPhase::Idle);
         worker.Tid = 0;
+        worker.State.store(TImpl::WithPhase(state, TImpl::EPhase::Unregistered), std::memory_order_release);
 #else
         Y_UNUSED(id);
 #endif
@@ -193,17 +247,17 @@ namespace NActors {
 
     void TUnitedJailController::EnterReceive(TWorkerId id, i16 logicalPool) {
 #ifdef _linux_
-        std::lock_guard<std::mutex> lock(Impl->Mutex);
-        if (Impl->Stopping) {
+        if (Impl->Stopping.load(std::memory_order_acquire)) {
             return;
         }
         TImpl::TWorker& worker = Impl->Workers[id];
-        Y_ABORT_UNLESS(worker.Tid && !worker.Generation && !worker.Jailed);
-        worker.Generation = ++Impl->NextGeneration;
-        Y_ABORT_UNLESS(worker.Generation); // never reuse a token
-        worker.Checked = false;
+        ui64 idle = worker.State.load(std::memory_order_relaxed);
+        Y_ABORT_UNLESS(worker.Tid && TImpl::PhaseOf(idle) == TImpl::EPhase::Idle);
+        ui64 running = TImpl::WithPhase(idle + (ui64{1} << TImpl::PhaseBits), TImpl::EPhase::Running);
+        Y_ABORT_UNLESS(TImpl::GenerationOf(running), "United jail: Receive generation overflow");
         worker.PoolId = logicalPool;
-        worker.ReceiveStart = TImpl::TClock::now();
+        worker.ReceiveStart.store(TImpl::TClock::now().time_since_epoch().count(), std::memory_order_relaxed);
+        worker.State.store(running, std::memory_order_release);
 #else
         Y_UNUSED(id, logicalPool);
 #endif
@@ -211,16 +265,36 @@ namespace NActors {
 
     void TUnitedJailController::LeaveReceive(TWorkerId id) {
 #ifdef _linux_
-        // Same lock as the watchdog's check + affinity change. The next
-        // Receive cannot race with an application for the previous one.
-        std::lock_guard<std::mutex> lock(Impl->Mutex);
         TImpl::TWorker& worker = Impl->Workers[id];
-        if (worker.Jailed) {
-            Impl->Observer.OnWorkerReleased(id, worker.Generation);
-            TImpl::Restore(worker);
-            worker.Jailed = false;
+        using EPhase = TImpl::EPhase;
+        ui64 state = worker.State.load(std::memory_order_acquire);
+        for (;;) {
+            switch (TImpl::PhaseOf(state)) {
+                case EPhase::Idle: // EnterReceive skipped publishing after Stop
+                    return;
+                case EPhase::Running:
+                case EPhase::Unrestricted:
+                    if (worker.State.compare_exchange_strong(state, TImpl::WithPhase(state, EPhase::Idle),
+                            std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        return;
+                    }
+                    break;
+                case EPhase::Claimed:
+                    // A claim of this generation won the race. Wait for its
+                    // affinity change and notification, not for a poll cycle.
+                    worker.State.wait(state, std::memory_order_acquire);
+                    state = worker.State.load(std::memory_order_acquire);
+                    break;
+                case EPhase::Jailed:
+                    Impl->Observer.OnWorkerReleased(id, TImpl::GenerationOf(state));
+                    TImpl::Restore(worker);
+                    worker.State.store(TImpl::WithPhase(state, EPhase::Idle), std::memory_order_release);
+                    return;
+                case EPhase::Unregistered:
+                case EPhase::Registering:
+                    Y_ABORT("United jail: Receive left by an unregistered worker");
+            }
         }
-        worker.Generation = 0;
 #else
         Y_UNUSED(id);
 #endif

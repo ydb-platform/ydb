@@ -8,8 +8,9 @@ namespace NActors {
 
     struct TUnitedExecutorJailConfig;
 
-    // Called in transition order under the controller lock. Implementations
-    // must not call back into the controller or wait for an executor to leave
+    // Ordered per worker; callbacks for different workers may overlap. The
+    // generation is monotonic per worker, even across a new TID registration.
+    // Do not call back into the controller or wait for the worker to leave
     // Receive. Shared serializes permit admission with these notifications.
     class IUnitedJailObserver {
     public:

@@ -23,6 +23,12 @@
 #include <chrono>
 #include <thread>
 
+#ifdef _linux_
+#include <mutex>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 using namespace NActors;
 
 
@@ -673,6 +679,21 @@ struct TUnitedJailTestAccess {
         return pool.PhysicalThreads() - pool.GetSharedThreadCount();
     }
 
+    static std::mutex& AdmissionLock(TSharedExecutorPool& pool) {
+        return pool.JailAdmissionLockForTests();
+    }
+
+    static bool RunWithOneAvailableWorker(TSharedExecutorPool& pool) {
+        // No worker threads have been started. Worker 1 is busy; only 0
+        // can be selected. Two credits therefore leave one for AssignReserve.
+        pool.Threads[1].SetWorkForWaker();
+        pool.RequestWaker(0);
+        pool.RunWaker(0);
+        return !pool.WakerPending.load() && pool.WakerWorkerId.load() == pool.InvalidWakerWorkerId
+            && pool.Threads[0].GetStateInt() == static_cast<ui64>(EThreadState::None)
+            && pool.Threads[1].GetStateInt() == static_cast<ui64>(EThreadState::Work);
+    }
+
     static void Jail(TSharedExecutorPool& pool, TWorkerId worker, ui64 generation) {
         pool.OnWorkerJailed(worker, 0, generation);
     }
@@ -847,6 +868,47 @@ void CheckUnitedCompensation(bool enqueueFirst) {
     UNIT_ASSERT(!regular.TimedOut && !reserve.TimedOut);
 }
 
+class TBarrierObserver final : public IUnitedJailObserver {
+public:
+    TManualEvent Claimed;
+    TManualEvent Resume;
+    std::atomic<bool> TimedOut = false;
+    std::atomic<ui64> Jailed = 0;
+    std::atomic<ui64> Released = 0;
+
+    void OnWorkerJailed(TWorkerId worker, i16, ui64 generation) noexcept override {
+        if (worker == 0) {
+            Jailed.store(generation);
+            Claimed.Signal();
+            if (!Resume.WaitT(TDuration::Seconds(30))) {
+                TimedOut.store(true);
+            }
+        }
+    }
+
+    void OnWorkerReleased(TWorkerId worker, ui64 generation) noexcept override {
+        if (worker == 0) {
+            Released.store(generation);
+        }
+    }
+};
+
+// Always unlock before joining, including on the old, blocking implementation.
+template <typename TOperation>
+bool CompletesWithAdmissionLocked(TSharedExecutorPool& shared, TOperation operation) {
+    TManualEvent done;
+    std::unique_lock<std::mutex> lock(TUnitedJailTestAccess::AdmissionLock(shared));
+    std::thread thread([&] {
+        operation();
+        done.Signal();
+    });
+    Y_DEFER {
+        lock.unlock();
+        thread.join();
+    };
+    return done.WaitT(TDuration::Seconds(10));
+}
+
 void CheckDisabledJail(THolder<TActorSystemSetup> setup) {
     TReceiveGate regular;
     TActorSystem system(setup);
@@ -959,6 +1021,111 @@ Y_UNIT_TEST_SUITE(UnitedJailTests) {
         pending.WaitEntered();
         UNIT_ASSERT_VALUES_EQUAL(pending.Thread, first.Thread);
         UNIT_ASSERT_VALUES_EQUAL(pending.Calls.load(), 1);
+    }
+
+    Y_UNIT_TEST(EnqueueAndOrdinaryWakerDoNotWaitForAdmission) {
+        THolder<TActorSystemSetup> setup = MakeUnitedSetup(TDuration::Minutes(5));
+        TBasicExecutorPoolConfig& config = setup->CpuManager.Basic.front();
+        config.Threads = 2;
+        config.DefaultThreadCount = 2;
+        config.MaxThreadCount = 2;
+        setup->CpuManager.Shared.Threads = 2;
+        TSharedExecutorPool shared(setup->CpuManager.Shared, std::vector<TPoolShortInfo>{
+            TPoolShortInfo{.PoolId = 0, .SharedThreadCount = 2, .InPriorityOrder = true, .PoolName = "Test"},
+        });
+        TBasicExecutorPool basic(config, nullptr);
+        TieBasicPoolsAndSharedPool({&basic}, &shared);
+        PreparePools({&basic, &shared});
+        UNIT_ASSERT_VALUES_EQUAL(shared.GetSharedThreadCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(TUnitedJailTestAccess::ReserveCount(shared), 1);
+        TMailbox* first = basic.GetMailboxTable()->Allocate();
+        TMailbox* second = basic.GetMailboxTable()->Allocate();
+        UNIT_ASSERT_C(CompletesWithAdmissionLocked(shared, [&] {
+            basic.ScheduleActivationEx(first, 1);
+            basic.ScheduleActivationEx(second, 2);
+        }), "enqueue took the admission lock without compensation");
+        UNIT_ASSERT_VALUES_EQUAL(basic.GetSemaphore().OldSemaphore, 2);
+        bool completedPass = false;
+        UNIT_ASSERT_C(CompletesWithAdmissionLocked(shared, [&] {
+            completedPass = TUnitedJailTestAccess::RunWithOneAvailableWorker(shared);
+        }), "Waker with residual demand waited for the admission lock");
+        UNIT_ASSERT(completedPass);
+        UNIT_ASSERT_VALUES_EQUAL(basic.GetSemaphore().OldSemaphore, 2);
+        std::array<ui32, 3> idle{};
+        UNIT_ASSERT(TUnitedJailTestAccess::State(shared) == idle);
+    }
+
+    Y_UNIT_TEST(ClaimedReceiveDoesNotBlockAnotherWorker) {
+        if (CurrentMask().CpuCount() < 2) {
+            return;
+        }
+        THolder<TActorSystemSetup> setup = MakeUnitedSetup(TDuration::MilliSeconds(20));
+        TBarrierObserver observer;
+        TUnitedJailController controller(*setup->CpuManager.Shared.Jail, 2, observer);
+        controller.Start();
+        TManualEvent registered, enter, done;
+        bool otherRegistered = false;
+        std::thread other([&] {
+            otherRegistered = controller.RegisterWorker(1, syscall(SYS_gettid));
+            registered.Signal();
+            if (otherRegistered) {
+                if (enter.WaitT(TDuration::Seconds(30))) {
+                    controller.EnterReceive(1, 0);
+                    controller.LeaveReceive(1);
+                    done.Signal();
+                }
+                controller.UnregisterWorker(1);
+            }
+        });
+        Y_DEFER {
+            observer.Resume.Signal();
+            enter.Signal();
+            other.join();
+            controller.Stop();
+        };
+        UNIT_ASSERT(registered.WaitT(TDuration::Seconds(10)));
+        UNIT_ASSERT(otherRegistered);
+        UNIT_ASSERT(controller.RegisterWorker(0, syscall(SYS_gettid)));
+        controller.EnterReceive(0, 0);
+        // A blocked observer owns worker 0. No timeout or scheduling order
+        // is used to infer that a claim has happened.
+        bool claimed = observer.Claimed.WaitT(TDuration::Seconds(10));
+        enter.Signal();
+        bool independent = done.WaitT(TDuration::Seconds(10));
+        observer.Resume.Signal();
+        controller.LeaveReceive(0);
+        controller.UnregisterWorker(0);
+        UNIT_ASSERT(claimed && !observer.TimedOut.load());
+        UNIT_ASSERT_C(independent, "unrelated Receive blocked on worker 0");
+        UNIT_ASSERT_VALUES_EQUAL(observer.Released.load(), observer.Jailed.load());
+    }
+
+    Y_UNIT_TEST(GenerationSurvivesWorkerRegistration) {
+        TCpuMask baseline = CurrentMask();
+        if (baseline.CpuCount() < 2) {
+            return;
+        }
+        THolder<TActorSystemSetup> setup = MakeUnitedSetup(TDuration::MilliSeconds(20));
+        TBarrierObserver observer;
+        observer.Resume.Signal();
+        TUnitedJailController controller(*setup->CpuManager.Shared.Jail, 1, observer);
+        controller.Start();
+        Y_DEFER { controller.Stop(); };
+        ui64 previous = 0;
+        for (ui32 attempt = 0; attempt < 2; ++attempt) {
+            observer.Claimed.Reset();
+            UNIT_ASSERT(controller.RegisterWorker(0, syscall(SYS_gettid)));
+            controller.EnterReceive(0, 0);
+            bool claimed = observer.Claimed.WaitT(TDuration::Seconds(10));
+            controller.LeaveReceive(0);
+            controller.UnregisterWorker(0);
+            UNIT_ASSERT(claimed);
+            ui64 generation = observer.Jailed.load();
+            UNIT_ASSERT(generation > previous);
+            UNIT_ASSERT_VALUES_EQUAL(observer.Released.load(), generation);
+            UNIT_ASSERT(CurrentMask().Cpus == baseline.Cpus);
+            previous = generation;
+        }
     }
 
     Y_UNIT_TEST(QueuedBeforeJail) {

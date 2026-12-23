@@ -9,7 +9,6 @@
 #include "debug.h"
 #include "thread_context.h"
 #include <atomic>
-#include <condition_variable>
 #include <mutex>
 #include <memory>
 #include <ydb/library/actors/util/affinity.h>
@@ -123,11 +122,20 @@ namespace NActors {
         std::vector<TOriginal> Originals;
         std::vector<TReplacement> Replacements;
         std::vector<bool> Allowed;
+        struct alignas(PLATFORM_CACHE_LINE) TPoolGate {
+            std::atomic<ui32> Active = 0;
+        };
+        std::unique_ptr<TPoolGate[]> Gates;
         std::mutex Lock;
-        std::condition_variable Changed;
-        bool PassNeeded = false;
+        std::atomic<ui64> WakeSequence = 0;
+        std::atomic<bool> PassNeeded = false;
         bool Closing = false;
         ui32 Compensable = 0;
+
+        void WakeWaiters() {
+            WakeSequence.fetch_add(1, std::memory_order_release);
+            WakeSequence.notify_all();
+        }
     };
 
     TSharedExecutorPool::TSharedExecutorPool(
@@ -517,6 +525,9 @@ namespace NActors {
         ui32 count = JailConfig->CompensationPools.empty() ? 0 : JailConfig->ReserveThreads;
         Y_ABORT_UNLESS(count + PoolThreads <= MaxWorkers, "too many United workers");
         Reserve->Replacements.resize(count);
+        if (count) {
+            Reserve->Gates = std::make_unique<TJailReserve::TPoolGate[]>(Pools.size());
+        }
         IUnitedJailObserver& observer = *this;
         JailController = std::make_unique<TUnitedJailController>(*JailConfig, PoolThreads, observer);
 #endif
@@ -530,9 +541,14 @@ namespace NActors {
         if (!Reserve->Closing && Reserve->Compensable && !Reserve->Replacements.empty()) {
             // Notify a candidate even if every ordinary worker is in Receive
             // (SharedSleepingCount == 0). This does not issue an admission.
-            Reserve->PassNeeded = true;
-            RequestWaker();
-            Reserve->Changed.notify_all();
+            RequestReservePass();
+        }
+    }
+
+    void TSharedExecutorPool::RequestReservePass() {
+        RequestWaker();
+        if (!Reserve->PassNeeded.exchange(true, std::memory_order_acq_rel)) {
+            Reserve->WakeWaiters();
         }
     }
 
@@ -540,8 +556,12 @@ namespace NActors {
         if (!Reserve->Allowed[poolId] || Reserve->Replacements.empty()) {
             return;
         }
-        std::lock_guard<std::mutex> guard(Reserve->Lock);
-        SignalReserveLocked();
+        // Pair this post-Push RMW with the jail-side increment on the SAME
+        // pool. If Push wins, jail acquires the published credit and Push;
+        // otherwise the producer observes the active jail and requests a pass.
+        if (Reserve->Gates[poolId].Active.fetch_add(0, std::memory_order_acq_rel)) {
+            RequestReservePass();
+        }
     }
 
     void TSharedExecutorPool::OnWorkerJailed(TWorkerId worker, i16 logicalPool, ui64 generation) noexcept {
@@ -556,7 +576,8 @@ namespace NActors {
         }
         original.Generation = generation;
         original.Pool = logicalPool;
-        if (Reserve->Allowed[logicalPool]) {
+        if (Reserve->Allowed[logicalPool] && Reserve->Gates) {
+            Reserve->Gates[logicalPool].Active.fetch_add(1, std::memory_order_acq_rel);
             ++Reserve->Compensable;
             if (Pools[logicalPool]->ActivationCredits.load(std::memory_order_acquire) > 0) {
                 SignalReserveLocked();
@@ -573,7 +594,10 @@ namespace NActors {
         if (generation != original.Generation || original.Pool == -1) {
             return;
         }
-        if (Reserve->Allowed[original.Pool]) {
+        if (Reserve->Allowed[original.Pool] && Reserve->Gates) {
+            if (!Reserve->Closing) {
+                Reserve->Gates[original.Pool].Active.fetch_sub(1, std::memory_order_acq_rel);
+            }
             --Reserve->Compensable;
         }
         original.Pool = -1;
@@ -586,7 +610,7 @@ namespace NActors {
     }
 
     void TSharedExecutorPool::AssignReserve(i16 poolId, i64 budget) {
-        if (!Reserve->Allowed[poolId] || Reserve->Replacements.empty()) {
+        if (!Reserve->Gates || !Reserve->Gates[poolId].Active.load(std::memory_order_acquire)) {
             return;
         }
         std::lock_guard<std::mutex> guard(Reserve->Lock);
@@ -619,7 +643,7 @@ namespace NActors {
             if (free && !covered) {
                 free->Original = i;
                 --budget;
-                Reserve->Changed.notify_all();
+                Reserve->WakeWaiters();
             }
         }
     }
@@ -633,14 +657,15 @@ namespace NActors {
             SignalReserveLocked();
         }
         for (;;) {
-            Reserve->Changed.wait(lock, [&] { return Reserve->Closing || self.Original >= 0 || Reserve->PassNeeded; });
+            // Sample before checking predicates: a lock-free enqueue may
+            // change PassNeeded between this check and parking.
+            ui64 sequence = Reserve->WakeSequence.load(std::memory_order_acquire);
             if (Reserve->Closing) {
                 return nullptr;
             }
             // A mailbox admission is not a handoff of the Waker role. Service
             // a pending pass first, or observe another owner who will do so.
-            if (Reserve->PassNeeded) {
-                Reserve->PassNeeded = false;
+            if (Reserve->PassNeeded.exchange(false, std::memory_order_acq_rel)) {
                 i16 expected = InvalidWakerWorkerId;
                 if (WakerWorkerId.compare_exchange_strong(expected, static_cast<i16>(worker), std::memory_order_acq_rel)) {
                     do {
@@ -655,7 +680,7 @@ namespace NActors {
                     // A requester may have seen us as owner after the last
                     // pending check. Re-enter election before attempting Pop.
                     if (WakerPending.load(std::memory_order_acquire)) {
-                        Reserve->PassNeeded = true;
+                        Reserve->PassNeeded.store(true, std::memory_order_release);
                     }
                     continue;
                 }
@@ -673,7 +698,14 @@ namespace NActors {
                 }
                 self.Original = -1; // stolen or not yet pushed; Push notifies us
             }
+            lock.unlock();
+            Reserve->WakeSequence.wait(sequence, std::memory_order_acquire);
+            lock.lock();
         }
+    }
+
+    std::mutex& TSharedExecutorPool::JailAdmissionLockForTests() {
+        return Reserve->Lock;
     }
 
     std::array<ui32, 3> TSharedExecutorPool::GetJailStateForTests() const {
@@ -764,12 +796,17 @@ namespace NActors {
             {
                 std::lock_guard<std::mutex> guard(Reserve->Lock);
                 Reserve->Closing = true;
+                if (Reserve->Gates) {
+                    for (size_t i = 0; i < Pools.size(); ++i) {
+                        Reserve->Gates[i].Active.store(0, std::memory_order_release);
+                    }
+                }
                 for (TJailReserve::TReplacement& replacement : Reserve->Replacements) {
                     replacement.Original = -1;
                     replacement.Thread->StopFlag.store(true, std::memory_order_release);
                 }
             }
-            Reserve->Changed.notify_all();
+            Reserve->WakeWaiters();
         }
         StopFlag.store(true, std::memory_order_release);
         for (i16 i = 0; i != PoolThreads; ++i) {

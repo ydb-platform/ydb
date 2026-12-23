@@ -179,7 +179,9 @@ def test_checker_failure_after_report(monkeypatch, caplog, endpoint, exit_code, 
             return command[command.index(option) + 1]
 
         assert arg("-e") == endpoint
-        assert arg("-d") == "/Root" and arg("-p") == "test/secondary_index" and arg("-t") == "t"
+        assert arg("-d") == "/Root" and arg("-p") == "test/secondary_index"
+        assert arg("-t").startswith("t_")
+        assert f"`{workload.get_table_path(arg('-t'))}`" in client.query.call_args.args[0]
         assert arg("--infly") == "1" and arg("--rows") == "512"
         assert Path(arg("--stop-file")) == stop_file and not stop_file.exists()
         assert command[-1] == "stress" and "--skip-check" not in command
@@ -267,6 +269,28 @@ def _report(table, seed, *, committed=2):
     }
 
 
+def test_random_table_suffix_preserves_workload(monkeypatch):
+    client = Mock(database="/Root", endpoint="localhost:2135", metrics_collector=None)
+    config = secondary_index.WorkloadConfig(transactions_per_table=4)
+    workload = secondary_index.WorkloadSecondaryIndex(client, "test", threading.Event(), config, seed=42)
+    schema_seed, dml_seed = workload.table_seeds("t")
+    table = generate_table(schema_seed)
+
+    def finish(command, stop, stop_file, log, timeout, on_started):
+        on_started()
+        assert command[command.index("--seed") + 1] == str(dml_seed)
+        path = workload.get_table_path(command[command.index("-t") + 1])
+        assert client.query.call_args.args[0] == table.create_sql(path)
+        Path(command[command.index("--json") + 1]).write_text(json.dumps(_report(table, dml_seed)))
+        return 0
+
+    monkeypatch.setattr(secondary_index, "_run_process", finish)
+    first = workload.run_for_table("t", "idx_test")
+    second = workload.run_for_table("t", "idx_test")
+    assert first != second
+    assert [call.args[0] for call in client.drop_table.call_args_list] == [first, second]
+
+
 @pytest.mark.parametrize("extended", ["0", "1"])
 def test_undetermined_create_and_drop(monkeypatch, extended):
     monkeypatch.setenv(EXTENDED_RETRIES_ENV, extended)
@@ -277,7 +301,6 @@ def test_undetermined_create_and_drop(monkeypatch, extended):
     workload = secondary_index.WorkloadSecondaryIndex(client, "test", stop, config, seed=42)
     schema_seed, dml_seed = workload.table_seeds("t")
     table = generate_table(schema_seed)
-    path = workload.get_table_path("t")
 
     def finish(command, stop, stop_file, log, timeout, on_started):
         on_started()
@@ -292,7 +315,7 @@ def test_undetermined_create_and_drop(monkeypatch, extended):
     token = worker_stop.set(stop)
     try:
         with patch.object(ydb.BackoffSettings, "calc_timeout", return_value=0):
-            workload.run_for_table("t", "idx_test")
+            path = workload.run_for_table("t", "idx_test")
             create = table.create_sql(path)
             assert create.startswith("CREATE TABLE IF NOT EXISTS")
             assert [call.args[0] for call in session.execute.call_args_list] == [

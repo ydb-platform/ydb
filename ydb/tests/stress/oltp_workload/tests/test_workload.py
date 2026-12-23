@@ -83,8 +83,8 @@ class TestYdbWorkload(StressFixture):
                 # Exercise both CLI variants regardless of the random schema distribution.
                 for name, probability in (("test_online", 1.0), ("test_offline", 0.0)):
                     config.online_probability = probability
-                    workload.run_for_table(name, idx_test_path)
-                    assert client.describe(workload.get_table_path(name)) is None
+                    path = workload.run_for_table(name, idx_test_path)
+                    assert client.describe(path) is None
                 stats = workload.stats
                 assert stats["tables"] == 2
                 assert stats["committed"] + stats["key_conflicts"] == stats["attempts"] == 32
@@ -95,8 +95,8 @@ class TestYdbWorkload(StressFixture):
                 # Exercise every fixed DDL with the real CLI even in short runs.
                 for schema in FIXED_SCHEMAS:
                     name = f"fixed_{schema}"
-                    workload.run_for_table(name, idx_test_path, schema)
-                    assert client.describe(workload.get_table_path(name)) is None
+                    path = workload.run_for_table(name, idx_test_path, schema)
+                    assert client.describe(path) is None
                 assert workload.schema_runs == {"random": 2, **dict.fromkeys(FIXED_SCHEMAS, 1)}
                 assert stats["tables"] == 2 + len(FIXED_SCHEMAS)
 

@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -253,6 +254,8 @@ class WorkloadSecondaryIndex(WorkloadBase):
         if self.is_stop_requested():
             return
         schema_seed, dml_seed = self.table_seeds(table_name)
+        # Randomize the physical name only after deriving the reproducible seeds.
+        table_name = f"{table_name}_{uuid.uuid4().hex}"
         table = generate_table(schema_seed, fixed_schema, online_probability=self.config.online_probability,
                                disable_unique=self.config.disable_unique)
         schema = fixed_schema or "random"
@@ -303,6 +306,7 @@ class WorkloadSecondaryIndex(WorkloadBase):
                     self.client.drop_table(path)
                     with self._stats_lock:
                         self._pending_drops.remove(path)
+                return path
             except Exception:
                 # Stability filters physical lines by severity and shows the last
                 # ten by default. Keep the failure and replay steps together at the end.

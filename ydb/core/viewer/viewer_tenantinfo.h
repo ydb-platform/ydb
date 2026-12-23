@@ -13,7 +13,6 @@
 #include <ydb/core/blobstorage/base/bridge_events.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_config.h>
 #include <ydb/core/mon/audit/audit.h>
-#include <ydb/library/ycloud/api/access_service.h>
 #include <library/cpp/json/json_value.h>
 #include <util/generic/guid.h>
 #include <util/generic/hash.h>
@@ -30,7 +29,6 @@ class TJsonTenantInfo : public TViewerPipeClient {
     using TThis = TJsonTenantInfo;
     using TBase = TViewerPipeClient;
     using TBase::ReplyAndPassAway;
-    using TEvAccessService = NCloud::TEvAccessService;
     using TPDiskId = std::pair<TNodeId, ui32>;
     using TGroupId = ui32;
     using TStoragePoolId = ui64;
@@ -81,12 +79,7 @@ class TJsonTenantInfo : public TViewerPipeClient {
     TString RootId; // id of root domain (tenant)
     NKikimrViewer::TTenantInfo Result;
 
-    static constexpr size_t MaxDatabases = 1000;
     static constexpr auto MetadataPermission = "ydb.schemas.getMetadata";
-    static constexpr auto DatabaseResourceType = "ydb.database";
-    static constexpr auto FolderResourceType = "resource-manager.folder";
-    THashMap<std::pair<TString, TString>, size_t> DatabaseIndex;
-    std::vector<TString> DatabaseIds;
 
     struct TStorageQuota {
         uint64 SoftQuota = 0;
@@ -142,80 +135,30 @@ public:
     }
 
 private:
-    THolder<TEvAccessService::TEvBulkAuthorizeRequest> MakeAccessRequest(TStringBuf subjectToken) {
+    bool FillAccessEntries(TEvTicketParser::TEvBulkAuthorizeTicket& request) const {
         const auto& databases = PostData["databases"].GetArray();
-        if (databases.empty() || databases.size() > MaxDatabases) {
-            return {};
+        if (databases.empty() || databases.size() > TEvTicketParser::TEvBulkAuthorizeTicket::MaxPermissions) {
+            return false;
         }
 
-        auto request = MakeHolder<TEvAccessService::TEvBulkAuthorizeRequest>();
-        request->Request.set_iam_token(TString(subjectToken));
-        request->Request.set_result_filter(yandex::cloud::priv::accessservice::v2::BulkAuthorizeRequest::ALL_FAILED);
-        auto* actions = request->Request.mutable_actions();
-        DatabaseIds.reserve(databases.size());
+        request.Entries.reserve(databases.size());
         for (const auto& database : databases) {
             const auto& databaseId = database["database_id"].GetString();
             const auto& folderId = database["folder_id"].GetString();
             if (StripString(databaseId).empty() || StripString(folderId).empty()) {
-                return {};
+                return false;
             }
-            if (!DatabaseIndex.emplace(std::make_pair(databaseId, folderId), DatabaseIds.size()).second) {
-                continue;
-            }
-            DatabaseIds.push_back(databaseId);
-            auto* action = actions->add_items();
-            action->set_permission(MetadataPermission);
-            auto* db = action->add_resource_path();
-            db->set_type(DatabaseResourceType);
-            db->set_id(databaseId);
-            auto* folder = action->add_resource_path();
-            folder->set_type(FolderResourceType);
-            folder->set_id(folderId);
+            request.Entries.push_back({
+                {TEvTicketParser::TEvAuthorizeTicket::Required(MetadataPermission)},
+                {{"database_id", databaseId}, {"folder_id", folderId}},
+            });
         }
-        return request;
+        return true;
     }
 
-    std::optional<NJson::TJsonValue> MakeAccessResponse(const TEvAccessService::TEvBulkAuthorizeResponse& result) {
-        const auto& response = result.Response;
-        if (!result.Status.Ok() || response.has_unauthenticated_error()) {
-            return std::nullopt;
-        }
-
-        // ALL_FAILED returns only denials, in no particular order. A denial
-        // that cannot be matched to a requested resource invalidates the batch.
-        for (const auto& denial : response.results().items()) {
-            if (!denial.has_permission_denied_error() || denial.permission() != MetadataPermission
-                || denial.resource_path_size() < 2 || denial.resource_path(0).type() != DatabaseResourceType
-                || denial.resource_path(1).type() != FolderResourceType) {
-                return std::nullopt;
-            }
-            auto it = DatabaseIndex.find(std::make_pair(denial.resource_path(0).id(), denial.resource_path(1).id()));
-            if (it == DatabaseIndex.end()) {
-                return std::nullopt;
-            }
-            DatabaseIds[it->second].clear();
-            DatabaseIndex.erase(it);
-        }
-        if (!DatabaseIndex.empty() && response.subject().user_account().id().empty()
-            && response.subject().service_account().id().empty()) {
-            return std::nullopt;
-        }
-
-        NJson::TJsonValue json;
-        auto& allowed = json["allowed_database_ids"];
-        allowed.SetType(NJson::JSON_ARRAY);
-        THashSet<TString> emitted;
-        for (const auto& id : DatabaseIds) {
-            if (!id.empty() && emitted.insert(id).second) {
-                allowed.AppendValue(id);
-            }
-        }
-        return json;
-    }
-
-    void ReplyAccessError(TStringBuf status, TStringBuf reason, TStringBuf body = {}) {
-        Error = reason;
-        auto response = HttpEvent->Get()->Request->CreateResponse(status, reason, "text/plain", body);
+    void ReplyAccessError() {
+        Error = "Bad Gateway";
+        auto response = HttpEvent->Get()->Request->CreateResponse("502", "Bad Gateway", "text/plain", "IAM authorization failed");
         Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(std::move(response)));
         PassAway();
     }
@@ -231,23 +174,23 @@ private:
             return ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "X-YaCloud-SubjectToken is required"));
         }
 
-        auto request = MakeAccessRequest(subjectToken);
-        if (!request) {
+        TString requestId(headers.Get("X-Request-Id"));
+        if (requestId.empty()) {
+            requestId = CreateGuidAsString();
+        }
+        auto request = MakeHolder<TEvTicketParser::TEvBulkAuthorizeTicket>(TString(subjectToken),
+            TEvTicketParser::TEvAuthorizeTicket::TTraceContext{NMonitoring::NAudit::ExtractRemoteAddress(&http), std::move(requestId)});
+        if (!FillAccessEntries(*request)) {
             return ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "Expected 1 to 1000 databases with database_id and folder_id"));
         }
-        request->RequestId = headers.Get("X-Request-Id");
-        if (request->RequestId.empty()) {
-            request->RequestId = CreateGuidAsString();
-        }
-        request->PeerName = NMonitoring::NAudit::ExtractRemoteAddress(&http);
         Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvSubscribeForCancel(), IEventHandle::FlagTrackDelivery);
         Send(MakeTicketParserID(), request.Release(), IEventHandle::FlagTrackDelivery);
-        Become(&TThis::StateCheckingAccess, TDuration::Seconds(10), new TEvents::TEvWakeup());
+        Become(&TThis::StateCheckingAccess, TEvTicketParser::TEvBulkAuthorizeTicket::Timeout, new TEvents::TEvWakeup());
     }
 
     STATEFN(StateCheckingAccess) {
         switch (ev->GetTypeRewrite()) {
-            hFunc(TEvAccessService::TEvBulkAuthorizeResponse, Handle);
+            hFunc(TEvTicketParser::TEvBulkAuthorizeTicketResult, Handle);
             hFunc(TEvents::TEvUndelivered, Undelivered);
             cFunc(TEvents::TSystem::Wakeup, HandleAccessTimeout);
             default:
@@ -255,15 +198,26 @@ private:
         }
     }
 
-    void Handle(TEvAccessService::TEvBulkAuthorizeResponse::TPtr& ev) {
-        if (ev->Get()->Status.GRpcStatusCode == grpc::StatusCode::DEADLINE_EXCEEDED) {
-            return HandleAccessTimeout();
+    void Handle(TEvTicketParser::TEvBulkAuthorizeTicketResult::TPtr& ev) {
+        const auto& result = *ev->Get();
+        if (result.HasError()) {
+            return ReplyAccessError();
         }
-        auto response = MakeAccessResponse(*ev->Get());
-        if (!response) {
-            return ReplyAccessError("502", "Bad Gateway", "IAM authorization failed");
+        const auto& databases = PostData["databases"].GetArray();
+        if (result.Allowed.size() != databases.size()) {
+            return ReplyAccessError();
         }
-        ReplyAndPassAway(GetHTTPOKJSON(*response));
+        NJson::TJsonValue json;
+        auto& allowed = json["allowed_database_ids"];
+        allowed.SetType(NJson::JSON_ARRAY);
+        THashSet<TString> emitted;
+        for (size_t i = 0; i < databases.size(); ++i) {
+            const auto& id = databases[i]["database_id"].GetString();
+            if (result.Allowed[i] && emitted.insert(id).second) {
+                allowed.AppendValue(id);
+            }
+        }
+        ReplyAndPassAway(GetHTTPOKJSON(json));
     }
 
     void HandleAccessTimeout() {
@@ -857,8 +811,8 @@ public:
 
     void Undelivered(TEvents::TEvUndelivered::TPtr& ev) {
         switch (ev->Get()->SourceType) {
-            case TEvAccessService::EvBulkAuthorizeRequest:
-                return ReplyAccessError("502", "Bad Gateway", "IAM authorization failed");
+            case TEvTicketParser::EvBulkAuthorizeTicket:
+                return ReplyAccessError();
             case NHttp::TEvHttpProxy::EvSubscribeForCancel:
                 return TBase::Undelivered(ev);
             default:

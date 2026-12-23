@@ -28,12 +28,17 @@
 #include <library/cpp/digest/md5/md5.h>
 #include <library/cpp/html/pcdata/pcdata.h>
 
+#include <util/generic/array_ref.h>
 #include <util/generic/queue.h>
 #include <util/generic/strbuf.h>
 #include <util/stream/file.h>
 #include <util/string/vector.h>
 
 #include <util/string/join.h>
+
+#include <algorithm>
+#include <map>
+#include <set>
 
 namespace NKikimr {
 
@@ -98,11 +103,18 @@ private:
     };
 
     using TEvAccessServiceAuthenticateRequest = TEvRequestWithKey<NCloud::TEvAccessService::TEvAuthenticateRequest>;
-    using TEvAccessServiceBulkAuthorizeRequest = TEvRequestWithKey<NCloud::TEvAccessService::TEvBulkAuthorizeRequest>;
     using TEvAccessServiceGetUserAccountRequest = TEvRequestWithKey<NCloud::TEvUserAccountService::TEvGetUserAccountRequest>;
     using TEvAccessServiceGetServiceAccountRequest = TEvRequestWithKey<NCloud::TEvServiceAccountService::TEvGetServiceAccountRequest>;
     using TEvNebiusAccessServiceAuthorizeRequest = TEvRequestWithKey<NNebiusCloud::TEvAccessService::TEvAuthorizeRequest>;
     using TEvNebiusAccessServiceAuthenticateRequest = TEvRequestWithKey<NNebiusCloud::TEvAccessService::TEvAuthenticateRequest>;
+
+    struct TEvAccessServiceBulkAuthorizeRequest : TEvRequestWithKey<NCloud::TEvAccessService::TEvBulkAuthorizeRequest> {
+        TEvTicketParser::TEvBulkAuthorizeTicket::TPtr OriginalRequest;
+
+        explicit TEvAccessServiceBulkAuthorizeRequest(const TString& key)
+            : TEvRequestWithKey<NCloud::TEvAccessService::TEvBulkAuthorizeRequest>(key)
+        {}
+    };
 
     struct TTokenRefreshRecord {
         TString Key;
@@ -174,11 +186,7 @@ protected:
 
         TString GetAttributeValue(const TString& permission, const TString& key) const {
             if (auto it = Permissions.find(permission); it != Permissions.end()) {
-                for (const auto& pr : it->second.Attributes) {
-                    if (pr.first == key) {
-                        return pr.second;
-                    }
-                }
+                return TTicketParserImpl::GetAttributeValue(it->second.Attributes, key);
             }
             return TString();
         }
@@ -457,6 +465,15 @@ private:
         return request;
     }
 
+    static TString GetAttributeValue(TArrayRef<const std::pair<TString, TString>> attributes, const TString& key) {
+        for (const auto& [name, value] : attributes) {
+            if (name == key) {
+                return value;
+            }
+        }
+        return {};
+    }
+
     template <typename TPathsContainerPtr>
     static void AddResourcePath(TPathsContainerPtr pathsContainer, const TString& id, const TString& type) {
         auto resourcePath = pathsContainer->add_resource_path();
@@ -464,23 +481,29 @@ private:
         resourcePath->set_type(type);
     }
 
-    template <typename TTokenRecord, typename TPathsContainerPtr>
-    void AddResourcePaths(const TTokenRecord& record, const TString& permission, TPathsContainerPtr pathsContainer) const {
-        if (const auto databaseId = record.GetAttributeValue(permission, "database_id"); databaseId) {
+    // The batch key starts with the permission, followed by each resource's type and ID.
+    static void AddResourcePath(std::vector<TString>* key, const TString& id, const TString& type) {
+        key->push_back(type);
+        key->push_back(id);
+    }
+
+    template <typename TPathsContainerPtr>
+    static void AddResourcePaths(TArrayRef<const std::pair<TString, TString>> attributes, TPathsContainerPtr pathsContainer) {
+        if (const auto databaseId = GetAttributeValue(attributes, "database_id"); databaseId) {
             AddResourcePath(pathsContainer, databaseId, "ydb.database");
-        } else if (const auto serviceAccountId = record.GetAttributeValue(permission, "service_account_id"); serviceAccountId) {
+        } else if (const auto serviceAccountId = GetAttributeValue(attributes, "service_account_id"); serviceAccountId) {
             AddResourcePath(pathsContainer, serviceAccountId, "iam.serviceAccount");
         }
 
-        if (const auto folderId = record.GetAttributeValue(permission, "folder_id"); folderId) {
+        if (const auto folderId = GetAttributeValue(attributes, "folder_id"); folderId) {
             AddResourcePath(pathsContainer, folderId, "resource-manager.folder");
         }
 
-        if (const auto cloudId = record.GetAttributeValue(permission, "cloud_id"); cloudId) {
+        if (const auto cloudId = GetAttributeValue(attributes, "cloud_id"); cloudId) {
             AddResourcePath(pathsContainer, cloudId, "resource-manager.cloud");
         }
 
-        if (const TString gizmoId = record.GetAttributeValue(permission, "gizmo_id"); gizmoId) {
+        if (const TString gizmoId = GetAttributeValue(attributes, "gizmo_id"); gizmoId) {
             AddResourcePath(pathsContainer, gizmoId, "iam.gizmo");
         }
     }
@@ -522,31 +545,22 @@ private:
         }
     }
 
-    // TEvAuthorizeTicket indexes permissions by name. Forward resource-specific
-    // batches directly so the caller receives every denial with its resource path.
-    void Handle(NCloud::TEvAccessService::TEvBulkAuthorizeRequest::TPtr& ev) {
-        if (!AccessServiceValidator) {
-            auto response = MakeHolder<NCloud::TEvAccessService::TEvBulkAuthorizeResponse>();
-            response->Status = NYdbGrpc::TGrpcStatus(grpc::StatusCode::UNAVAILABLE, "Access Service is disabled");
-            Send(ev->Sender, response.Release(), 0, ev->Cookie);
-            return;
-        }
-        SetAccessServiceToken(*ev->Get());
-        this->Forward(ev, AccessServiceValidator);
+    void SendBulkAuthorizeRequest(THolder<TEvAccessServiceBulkAuthorizeRequest> request) const {
+        SetAccessServiceToken(*request);
+        request->Request.set_result_filter(yandex::cloud::priv::accessservice::v2::BulkAuthorizeRequest::ALL_FAILED);
+        Send(AccessServiceValidator, request.Release());
     }
 
     template <typename TTokenRecord>
     void AccessServiceBulkAuthorize(const TString& key, TTokenRecord& record) const {
         auto request = CreateAccessServiceRequest<TEvAccessServiceBulkAuthorizeRequest>(key, record);
-        SetAccessServiceToken(*request);
         TStringBuilder requestForPermissions;
         for (const auto& [permissionName, permissionRecord] : record.Permissions) {
             auto action = request->Request.mutable_actions()->add_items();
-            AddResourcePaths(record, permissionName, action);
+            AddResourcePaths(permissionRecord.Attributes, action);
             action->set_permission(permissionName);
             requestForPermissions << " " << permissionName;
         }
-        request->Request.set_result_filter(yandex::cloud::priv::accessservice::v2::BulkAuthorizeRequest::ALL_FAILED);
         YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Ticket asking for AccessServiceBulkAuthorization",
             {"ticket", record.GetMaskedTicket()},
             {"requestForPermissions", requestForPermissions},
@@ -554,7 +568,7 @@ private:
             {"requestId", record.TraceContext.RequestId}
         );
         record.ResponsesLeft++;
-        Send(AccessServiceValidator, request.Release());
+        SendBulkAuthorizeRequest(std::move(request));
     }
 
     template <typename TTokenRecord>
@@ -1076,30 +1090,35 @@ private:
         return true;
     }
 
-    void Handle(TEvTicketParser::TEvAuthorizeTicket::TPtr& ev) {
-        if (!NSecurity::IsGoodPeernameFormat(ev->Get()->TraceContext.PeerName)) {
+    TEvTicketParser::TError CheckTraceContext(const TEvTicketParser::TEvAuthorizeTicket::TTraceContext& traceContext,
+            const TString& ticket, const TString& database = {}) const {
+        if (!NSecurity::IsGoodPeernameFormat(traceContext.PeerName)) {
             CounterWrongPeernameFormat->Inc();
             YDB_LOG_WARN_COMP(NKikimrServices::TICKET_PARSER, "Ticket has invalid peer name format",
-                {"token", MaskTicket(ev->Get()->Ticket)},
-                {"database", ev->Get()->Database},
-                {"peerName", ev->Get()->TraceContext.PeerName},
-                {"requestId", ev->Get()->TraceContext.RequestId}
+                {"token", MaskTicket(ticket)},
+                {"database", database},
+                {"peerName", traceContext.PeerName},
+                {"requestId", traceContext.RequestId}
             );
 
             if (AppData()->FeatureFlags.GetEnableTicketParserErrorBasedOnPeernameFormat()) {
-                TEvTicketParser::TError error;
-                error.Message = "Unacceptable peername format";
-                error.Retryable = false;
-                Send(ev->Sender, new TEvTicketParser::TEvAuthorizeTicketResult(ev->Get()->Ticket, error), 0, ev->Cookie);
-                return;
+                return {.Message = "Unacceptable peername format", .Retryable = false};
             }
         }
 
-        if (ev->Get()->TraceContext.RequestId.empty()) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::TICKET_PARSER, "TEvAuthorizeTicket has empty request id",
-                {"token", MaskTicket(ev->Get()->Ticket)},
-                {"peerName", ev->Get()->TraceContext.PeerName},
-                {"database", ev->Get()->Database});
+        if (traceContext.RequestId.empty()) {
+            YDB_LOG_DEBUG_COMP(NKikimrServices::TICKET_PARSER, "Ticket has empty request id",
+                {"token", MaskTicket(ticket)},
+                {"peerName", traceContext.PeerName},
+                {"database", database});
+        }
+        return {};
+    }
+
+    void Handle(TEvTicketParser::TEvAuthorizeTicket::TPtr& ev) {
+        if (const auto error = CheckTraceContext(ev->Get()->TraceContext, ev->Get()->Ticket, ev->Get()->Database)) {
+            Send(ev->Sender, new TEvTicketParser::TEvAuthorizeTicketResult(ev->Get()->Ticket, error), 0, ev->Cookie);
+            return;
         }
 
         TStringBuf ticket;
@@ -1207,6 +1226,59 @@ private:
             return;
         }
         record.AuthorizeRequests.emplace_back(ev.Release());
+    }
+
+    void Handle(TEvTicketParser::TEvBulkAuthorizeTicket::TPtr& ev) {
+        if (const auto error = CheckTraceContext(ev->Get()->TraceContext, ev->Get()->Ticket)) {
+            Send(ev->Sender, new TEvTicketParser::TEvBulkAuthorizeTicketResult(error), 0, ev->Cookie);
+            return;
+        }
+
+        const auto replyError = [&](const TString& message) {
+            const TEvTicketParser::TError error{.Message = message, .Retryable = false};
+            Send(ev->Sender, new TEvTicketParser::TEvBulkAuthorizeTicketResult(error), 0, ev->Cookie);
+        };
+        if (!AccessServiceEnabled()) {
+            return replyError("Access Service is disabled");
+        }
+        if (ev->Get()->Ticket.empty() || ev->Get()->Entries.empty()) {
+            return replyError("Ticket and entries are required");
+        }
+
+        auto request = MakeHolder<TEvAccessServiceBulkAuthorizeRequest>(TString{});
+        const auto& batch = *ev->Get();
+        size_t permissionCount = 0;
+        std::set<std::vector<TString>> uniqueActions;
+        auto* actions = request->Request.mutable_actions();
+        for (const auto& entry : batch.Entries) {
+            if (entry.Permissions.empty() || entry.Attributes.empty()) {
+                return replyError("Permissions and resource attributes are required");
+            }
+            if (entry.Permissions.size() > TEvTicketParser::TEvBulkAuthorizeTicket::MaxPermissions - permissionCount) {
+                return replyError("Too many permissions in the batch");
+            }
+            permissionCount += entry.Permissions.size();
+            for (const auto& permission : entry.Permissions) {
+                auto* action = actions->add_items();
+                AddResourcePaths(entry.Attributes, action);
+                action->set_permission(permission.Permission);
+                if (permission.Permission.empty() || static_cast<size_t>(action->resource_path_size()) != entry.Attributes.size()) {
+                    return replyError("Invalid permission or resource attributes");
+                }
+                std::vector<TString> key{permission.Permission};
+                for (const auto& resource : action->resource_path()) {
+                    AddResourcePath(&key, resource.id(), resource.type());
+                }
+                if (!uniqueActions.insert(std::move(key)).second) {
+                    actions->mutable_items()->RemoveLast();
+                }
+            }
+        }
+        request->Request.set_iam_token(batch.Ticket);
+        request->PeerName = batch.TraceContext.PeerName;
+        request->RequestId = batch.TraceContext.RequestId;
+        request->OriginalRequest.Reset(ev.Release());
+        SendBulkAuthorizeRequest(std::move(request));
     }
 
     static auto GetTokenType(TEvAccessServiceAuthenticateRequest* request) {
@@ -1603,9 +1675,91 @@ private:
         }
     }
 
+    void HandleBulkAuthorizeTicketResult(const TEvTicketParser::TEvBulkAuthorizeTicket::TPtr& originalRequest,
+            const NCloud::TEvAccessService::TEvBulkAuthorizeResponse& result) {
+        const auto replyError = [&](const TEvTicketParser::TError& error) {
+            Send(originalRequest->Sender, new TEvTicketParser::TEvBulkAuthorizeTicketResult(error), 0, originalRequest->Cookie);
+        };
+        if (!result.Status.Ok()) {
+            return replyError({
+                .Message = "IAM authorization failed",
+                .LogMessage = TString{result.Status.Msg},
+                .Retryable = IsRetryableBulkAuthorizeError(result.Status),
+            });
+        }
+        const auto& response = result.Response;
+        if (response.has_unauthenticated_error()) {
+            return replyError({
+                .Message = "IAM authentication failed",
+                .LogMessage = response.unauthenticated_error().message(),
+                .Retryable = false,
+            });
+        }
+
+        const auto& entries = originalRequest->Get()->Entries;
+        const auto& denials = response.results().items();
+        std::map<std::vector<TString>, std::vector<size_t>> permissionIndices;
+        std::vector<bool> granted;
+        for (const auto& entry : entries) {
+            for (const auto& permission : entry.Permissions) {
+                if (!denials.empty()) {
+                    std::vector<TString> key{permission.Permission};
+                    AddResourcePaths(entry.Attributes, &key);
+                    permissionIndices[std::move(key)].push_back(granted.size());
+                }
+                granted.push_back(true);
+            }
+        }
+
+        // ALL_FAILED contains only denials, in arbitrary order. IAM may append parent resources.
+        for (const auto& denial : denials) {
+            std::vector<TString> key{denial.permission()};
+            const std::vector<size_t>* indices = nullptr;
+            for (const auto& resource : denial.resource_path()) {
+                AddResourcePath(&key, resource.id(), resource.type());
+                if (auto it = permissionIndices.find(key); it != permissionIndices.end()) {
+                    if (indices) {
+                        return replyError({.Message = "Invalid permission denial in the IAM response", .Retryable = false});
+                    }
+                    indices = &it->second;
+                }
+            }
+            if (!denial.has_permission_denied_error() || !indices || !granted[indices->front()]) {
+                return replyError({.Message = "Invalid permission denial in the IAM response", .Retryable = false});
+            }
+            for (size_t index : *indices) {
+                granted[index] = false;
+            }
+        }
+        if (response.subject().user_account().id().empty() && response.subject().service_account().id().empty()
+                && std::find(granted.begin(), granted.end(), true) != granted.end()) {
+            return replyError({.Message = "Missing subject in the IAM response", .Retryable = false});
+        }
+
+        std::vector<bool> allowed;
+        allowed.reserve(entries.size());
+        size_t index = 0;
+        for (const auto& entry : entries) {
+            bool anyGranted = false;
+            bool requiredDenied = false;
+            for (const auto& permission : entry.Permissions) {
+                if (granted[index++]) {
+                    anyGranted = true;
+                } else if (permission.Required) {
+                    requiredDenied = true;
+                }
+            }
+            allowed.push_back(anyGranted && !requiredDenied);
+        }
+        Send(originalRequest->Sender, new TEvTicketParser::TEvBulkAuthorizeTicketResult(std::move(allowed)), 0, originalRequest->Cookie);
+    }
+
     void Handle(NCloud::TEvAccessService::TEvBulkAuthorizeResponse::TPtr& ev) {
         NCloud::TEvAccessService::TEvBulkAuthorizeResponse* response = ev->Get();
         TEvAccessServiceBulkAuthorizeRequest* request = response->Request->Get<TEvAccessServiceBulkAuthorizeRequest>();
+        if (request->OriginalRequest) {
+            return HandleBulkAuthorizeTicketResult(request->OriginalRequest, *response);
+        }
         const TString& key(request->Key);
         auto& userTokens = GetDerived()->GetUserTokens();
         auto itToken = userTokens.find(key);
@@ -2540,6 +2694,7 @@ public:
     void StateWork(TAutoPtr<NActors::IEventHandle>& ev) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTicketParser::TEvAuthorizeTicket, Handle);
+            hFunc(TEvTicketParser::TEvBulkAuthorizeTicket, Handle);
             hFunc(TEvTicketParser::TEvRefreshTicket, Handle);
             hFunc(TEvTicketParser::TEvDiscardTicket, Handle);
             hFunc(TEvTicketParser::TEvUpdateLoginSecurityState, Handle);
@@ -2547,7 +2702,6 @@ public:
             hFunc(TEvLdapAuthProvider::TEvEnrichGroupsResponse, Handle);
             hFunc(TEvExternalIdpProvider::TEvAuthenticateResponse, Handle);
             hFunc(NCloud::TEvAccessService::TEvAuthenticateResponse, Handle);
-            hFunc(NCloud::TEvAccessService::TEvBulkAuthorizeRequest, Handle);
             hFunc(NCloud::TEvAccessService::TEvBulkAuthorizeResponse, Handle);
             hFunc(NCloud::TEvUserAccountService::TEvGetUserAccountResponse, Handle);
             hFunc(NCloud::TEvServiceAccountService::TEvGetServiceAccountResponse, Handle);

@@ -2439,6 +2439,137 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         Authorization<NKikimr::TNebiusAccessServiceMock>();
     }
 
+    Y_UNIT_TEST(AuthorizeTicketResultsDetectErrorsWithoutMessages) {
+        const TEvTicketParser::TError error{.Retryable = false};
+        TEvTicketParser::TEvAuthorizeTicketResult result("ticket", nullptr);
+        UNIT_ASSERT(!result.HasError());
+        result.SetError(error);
+        UNIT_ASSERT(result.HasError());
+        UNIT_ASSERT(!result.Error.Retryable);
+
+        const TEvTicketParser::TEvBulkAuthorizeTicketResult bulkResult(error);
+        UNIT_ASSERT(bulkResult.HasError());
+        UNIT_ASSERT(!bulkResult.Error.Retryable);
+    }
+
+    Y_UNIT_TEST(BulkAuthorizeTicketReturnsResultsInRequestOrder) {
+        using namespace Tests;
+        using TBatch = TEvTicketParser::TEvBulkAuthorizeTicket;
+        using TResult = TEvTicketParser::TEvBulkAuthorizeTicketResult;
+        using TPermissions = TVector<TEvAuthorizeTicket::TPermission>;
+
+        struct TAccessService : NKikimr::TAccessServiceMock {
+            grpc::Status BulkAuthorize(grpc::ServerContext* ctx,
+                    const yandex::cloud::priv::accessservice::v2::BulkAuthorizeRequest* request,
+                    yandex::cloud::priv::accessservice::v2::BulkAuthorizeResponse* response) override {
+                if (request->iam_token() == "timeout") {
+                    return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "Timeout");
+                }
+                if (request->iam_token() == "expired") {
+                    response->mutable_unauthenticated_error()->set_message("Expired token");
+                    return grpc::Status::OK;
+                }
+                auto status = NKikimr::TAccessServiceMock::BulkAuthorize(ctx, request, response);
+                auto* denials = response->mutable_results()->mutable_items();
+                if (denials->size() > 1) {
+                    denials->SwapElements(0, denials->size() - 1);
+                }
+                for (auto& denial : *denials) {
+                    auto* parent = denial.add_resource_path();
+                    parent->set_type("resource-manager.cloud");
+                    parent->set_id("cloud");
+                }
+                return status;
+            }
+        };
+
+        TPortManager tp;
+        const TString endpoint = "localhost:" + ToString(tp.GetPort(4284));
+        TAccessService accessServiceMock;
+        accessServiceMock.AllowedResourceIds = {"folder-2"};
+        accessServiceMock.UnavailableUserPermissions = {"unavailable-something.read"};
+        grpc::ServerBuilder builder;
+        builder.AddListeningPort(endpoint, grpc::InsecureServerCredentials()).RegisterService(&accessServiceMock);
+        auto accessServer = builder.BuildAndStart();
+        UNIT_ASSERT(accessServer);
+
+        NKikimrProto::TAuthConfig authConfig;
+        SetUseAccessService<NKikimr::TAccessServiceMock>(authConfig);
+        authConfig.SetUseAccessServiceTLS(false);
+        authConfig.SetAccessServiceEndpoint(endpoint);
+        TServerSettings settings(tp.GetPort(2134), authConfig);
+        settings.SetDomainName("Root");
+        settings.CreateTicketParser = NKikimr::CreateTicketParser;
+        TServer server(settings);
+        auto* runtime = server.GetRuntime();
+        const auto sender = runtime->AllocateEdgeActor();
+        TAutoPtr<IEventHandle> handle;
+        const auto authorize = [&](const TString& ticket, std::vector<TEvAuthorizeTicket::TEntry> entries) {
+            auto request = MakeHolder<TBatch>(ticket, TEvAuthorizeTicket::TTraceContext{PEER_NAME, REQUEST_ID});
+            request->Entries = std::move(entries);
+            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, request.Release(), 0, 42));
+            return runtime->GrabEdgeEvent<TResult>(handle);
+        };
+
+        const TVector<std::pair<TString, TString>> folder1 = {{"database_id", "db"}, {"folder_id", "folder-1"}};
+        const TVector<std::pair<TString, TString>> folder2 = {{"database_id", "db"}, {"folder_id", "folder-2"}};
+        const auto read = TEvAuthorizeTicket::Optional("something.read");
+        const auto write = TEvAuthorizeTicket::Optional("something.write");
+        const std::vector<TEvAuthorizeTicket::TEntry> entries = {
+            {{read}, folder1},
+            {{read}, folder2},
+            {{write}, folder2},
+            {{read}, folder1},
+            {TPermissions{read, write}, folder2},
+            {TPermissions{TEvAuthorizeTicket::Required("something.read"), write}, folder2},
+            {TPermissions{read, TEvAuthorizeTicket::Required("something.write")}, folder2},
+        };
+        auto* result = authorize("user1", entries);
+        UNIT_ASSERT_VALUES_EQUAL(handle->Cookie, 42);
+        UNIT_ASSERT_C(!result->HasError(), result->Error);
+        UNIT_ASSERT((result->Allowed == std::vector<bool>{false, true, false, false, true, true, false}));
+        UNIT_ASSERT_VALUES_EQUAL(accessServiceMock.AuthorizeCount.load(), 1);
+        with_lock (accessServiceMock.MetadataMutex) {
+            UNIT_ASSERT_VALUES_EQUAL(accessServiceMock.CapturedXUserIP, PEER_NAME);
+            UNIT_ASSERT_VALUES_EQUAL(accessServiceMock.CapturedRequestId, REQUEST_ID);
+        }
+
+        result = authorize("denied", entries);
+        UNIT_ASSERT_C(!result->HasError(), result->Error);
+        UNIT_ASSERT(result->Allowed == std::vector<bool>(entries.size(), false));
+
+        result = authorize("unavailable", entries);
+        UNIT_ASSERT(result->HasError());
+        UNIT_ASSERT(result->Error.Retryable);
+        UNIT_ASSERT(result->Error.HasMessage());
+        UNIT_ASSERT(result->Allowed.empty());
+
+        result = authorize("timeout", entries);
+        UNIT_ASSERT(result->HasError());
+        UNIT_ASSERT(result->Error.Retryable);
+        UNIT_ASSERT_VALUES_EQUAL(result->Error.Message, "IAM authorization failed");
+        UNIT_ASSERT(result->Allowed.empty());
+
+        result = authorize("expired", entries);
+        UNIT_ASSERT(result->HasError());
+        UNIT_ASSERT(!result->Error.Retryable);
+        UNIT_ASSERT_VALUES_EQUAL(result->Error.LogMessage, "Expired token");
+        UNIT_ASSERT(result->Allowed.empty());
+
+        const auto callsBeforeValidation = accessServiceMock.AuthorizeCount.load();
+        const TVector<TString> permissions(TBatch::MaxPermissions / 2 + 1, "something.read");
+        result = authorize("user1", {{permissions, folder1}, {permissions, folder2}});
+        UNIT_ASSERT(result->HasError());
+        UNIT_ASSERT(!result->Error.Retryable);
+        UNIT_ASSERT(result->Allowed.empty());
+
+        result = authorize("user1", {{TPermissions{}, folder1}, {{read}, folder2}});
+        UNIT_ASSERT(result->HasError());
+        UNIT_ASSERT(!result->Error.Retryable);
+        UNIT_ASSERT(result->Allowed.empty());
+        UNIT_ASSERT_VALUES_EQUAL(accessServiceMock.AuthorizeCount.load(), callsBeforeValidation);
+    }
+
     template <typename TAccessServiceMock>
     void AuthorizationWithRequiredPermissions() {
         using namespace Tests;

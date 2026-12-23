@@ -51,6 +51,8 @@ public:
         Self->ObjectToTabletMetrics.clear();
         Self->TabletTypeToTabletMetrics.clear();
         Self->TabletTypeAllowedMetrics.clear();
+        Self->InactiveGroupPools.clear();
+        Self->PendingHistoryRemovals.clear();
         Self->StoragePools.clear();
         Self->Sequencer.Clear();
         Self->Keeper.Clear();
@@ -917,7 +919,7 @@ public:
                 TString storagePoolName = groupRowset.GetValue<Schema::Group::StoragePool>();
                 auto& storagePool = Self->GetStoragePool(storagePoolName);
                 if (groupRowset.GetValue<Schema::Group::Status>() == EGroupState::Inactive) {
-                    storagePool.InactiveGroups.insert(groupId);
+                    Self->SetStorageGroupState(storagePool, groupId, EGroupState::Inactive);
                 }
                 if (!groupRowset.Next()) {
                     return false;

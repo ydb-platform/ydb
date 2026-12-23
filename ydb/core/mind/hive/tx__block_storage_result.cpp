@@ -121,11 +121,9 @@ public:
                 for (const auto& entry : entries) {
                     db.Table<Schema::TabletChannelGen>().Key(
                         tablet->Id, entry.Channel, entry.Generation).Delete();
+                    Self->BeginHistoryRemoval({tablet->Id, entry.Channel, entry.Generation}, entry.Group, &RemovedGroups);
                     if (entry.Channel < tablet->TabletStorageInfo->Channels.size()) {
-                        auto& channel = tablet->TabletStorageInfo->Channels[entry.Channel];
-                        auto& pool = Self->GetStoragePool(tablet->GetChannelStoragePoolName(channel));
-                        pool.BeginHistoryRemoval({tablet->Id, entry.Channel, entry.Generation}, entry.Group, RemovedGroups[pool.Name]);
-                        auto& history = channel.History;
+                        auto& history = tablet->TabletStorageInfo->Channels[entry.Channel].History;
                         auto& histogram =
                             Self->TabletCounters->Percentile()[NHive::COUNTER_TABLET_CHANNEL_HISTORY_SIZE];
                         if (!history.empty()) {

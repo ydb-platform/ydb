@@ -131,8 +131,8 @@ public:
             for (const auto& [_, tablet] : Self->Tablets) {
                 if (tablet.SeizedByChild) {
                     for (const auto& channel : tablet.TabletStorageInfo->Channels) {
-                        if (tablet.GetChannelStoragePoolName(channel) == StoragePool) {
-                            for (const auto& entry : channel.History) {
+                        for (const auto& entry : channel.History) {
+                            if (storagePool->Groups.contains(entry.GroupID)) {
                                 exported.insert(entry.GroupID);
                             }
                         }
@@ -156,12 +156,12 @@ public:
             const auto groupId = groups[i]->Id;
             if (i < removeCount) {
                 groupsToRemove.push_back(groupId);
-                if (storagePool->InactiveGroups.insert(groupId).second) {
+                if (Self->SetStorageGroupState(*storagePool, groupId, EGroupState::Inactive)) {
                     db.Table<Schema::Group>().Key(groupId).Update(
                         NIceDb::TUpdate<Schema::Group::StoragePool>(StoragePool),
                         NIceDb::TUpdate<Schema::Group::Status>(EGroupState::Inactive));
                 }
-            } else if (storagePool->InactiveGroups.erase(groupId)) {
+            } else if (Self->SetStorageGroupState(*storagePool, groupId, EGroupState::Active)) {
                 db.Table<Schema::Group>().Key(groupId).Delete();
             }
         }
@@ -247,18 +247,20 @@ public:
         const auto& groupsToRemove = record.GetGroupsToRemove();
         std::unordered_set<TStorageGroupId> inactiveGroups(groupsToRemove.begin(), groupsToRemove.end());
         for (auto groupId : inactiveGroups) {
+            Self->SetStorageGroupState(storagePool, groupId, EGroupState::Inactive);
             db.Table<Schema::Group>().Key(groupId).Update(
                 NIceDb::TUpdate<Schema::Group::StoragePool>(poolName),
                 NIceDb::TUpdate<Schema::Group::Status>(EGroupState::Inactive)
             );
         }
-        for (auto groupId : storagePool.InactiveGroups) {
+        for (auto it = storagePool.InactiveGroups.begin(); it != storagePool.InactiveGroups.end();) {
+            const auto groupId = *it++;
             if (!inactiveGroups.contains(groupId)) {
+                Self->SetStorageGroupState(storagePool, groupId, EGroupState::Active);
                 db.Table<Schema::Group>().Key(groupId).Delete();
             }
         }
         storagePool.GroupsToRemove.assign(inactiveGroups.begin(), inactiveGroups.end());
-        storagePool.InactiveGroups = std::move(inactiveGroups);
         Y_ENSURE(domainInfo);
         UpdateRecoveryMarker(db, domainKey, *domainInfo, poolName, EShrinkDecision::Accept);
         storagePool.ShrinkRequestPending = false;

@@ -55,17 +55,14 @@ public:
         ui32 seizedTablets = 0;
         for (auto& [tabletId, tablet] : Self->Tablets) {
             if (IsMatch(tablet, request) && IsAbleToMigrate(tablet)) {
-                if (!tablet.SeizedByChild && std::ranges::any_of(tablet.TabletStorageInfo->Channels, [&](const auto& channel) {
-                    auto* pool = Self->FindStoragePool(tablet.GetChannelStoragePoolName(channel));
-                    if (!pool || pool->InactiveGroups.empty()) {
-                        return false;
-                    }
-                    auto* domain = Self->FindDomain(pool->ShrinkDomain);
-                    if (pool->ShrinkDomain == tablet.ObjectDomain && domain && domain->HiveId == newOwnerId) {
-                        return false; // Both Hives participate in this pool's shrink.
-                    }
+                if (!tablet.SeizedByChild && !Self->InactiveGroupPools.empty() && std::ranges::any_of(tablet.TabletStorageInfo->Channels, [&](const auto& channel) {
                     return std::ranges::any_of(channel.History, [&](const auto& entry) {
-                        return pool->InactiveGroups.contains(entry.GroupID);
+                        auto* pool = Self->FindInactiveGroupPool(entry.GroupID);
+                        if (!pool) {
+                            return false;
+                        }
+                        auto* domain = Self->FindDomain(pool->ShrinkDomain);
+                        return pool->ShrinkDomain != tablet.ObjectDomain || !domain || domain->HiveId != newOwnerId;
                     });
                 })) {
                     // Only the source can drain this history. Keep it writable until the cut.

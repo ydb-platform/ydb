@@ -153,7 +153,6 @@ public:
 
                 TTabletChannelInfo& channel = tablet.TabletStorageInfo->Channels[channelId];
 
-                auto& pool = Self->GetStoragePool(tablet.GetChannelStoragePoolName(channel));
                 for (const auto& protoTabletChannelGen : protoTabletChannel.GetHistory()) {
                     ui32 generation = protoTabletChannelGen.GetGeneration();
                     ui32 groupId = protoTabletChannelGen.GetGroup();
@@ -164,8 +163,8 @@ public:
                                 NIceDb::TUpdate<Schema::TabletChannelGen::Timestamp>(timestamp.MilliSeconds()));
 
                     channel.History.emplace_back(generation, groupId, timestamp, protoTabletChannelGen.GetVersion());
-                    if (pool.InactiveGroups.contains(groupId)) {
-                        pool.RemainingHistory.emplace(tabletId, channelId, generation);
+                    if (auto* pool = Self->FindInactiveGroupPool(groupId)) {
+                        pool->RemainingHistory.emplace(tabletId, channelId, generation);
                     }
                 }
 

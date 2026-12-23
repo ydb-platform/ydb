@@ -20191,16 +20191,108 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             UNIT_ASSERT(Runtime.GrabEdgeEventRethrow<TEvHive::TEvReleaseTablets>(Sender, TDuration::Seconds(30)));
         }
 
-        void Shrink(ui64 version, ui32 newSize) {
+        void Shrink(ui64 version, ui32 newSize, const TString& pool = "def1") {
             auto request = std::make_unique<TEvHive::TEvShrinkStoragePool>();
             request->Record.MutableSubDomain()->SetSchemeShard(TTestTxConfig::SchemeShard);
             request->Record.MutableSubDomain()->SetPathId(1);
-            request->Record.SetStoragePool("def1");
+            request->Record.SetStoragePool(pool);
             request->Record.SetNewSize(newSize);
             request->Record.SetVersion(version);
             Runtime.SendToPipe(HiveTablet, Sender, request.release(), 0, GetPipeConfigWithRetries());
         }
     };
+
+    Y_UNIT_TEST(TestShrinkCutsHistoryFromBeforePoolRebind) {
+        TShrinkHistoryTest test(true);
+        THashMap<TString, TSet<ui32>> done;
+        TTestActorRuntimeBase::TEventFilter previous;
+        previous = test.Runtime.SetEventFilter([&](auto& rt, TAutoPtr<IEventHandle>& ev) {
+            if (ev->Type == TEvHive::EvShrinkStoragePoolDone && ev->GetTypeRewrite() == TEvTabletPipe::EvSend
+                    && dynamic_cast<NHive::THive*>(rt.FindActor(ev->Sender))) {
+                const auto& record = ev->Get<TEvHive::TEvShrinkStoragePoolDone>()->Record;
+                const auto& groups = record.GetGroupsToRemove();
+                done[record.GetStoragePool()] = TSet<ui32>(groups.begin(), groups.end());
+            }
+            return previous(rt, ev);
+        });
+        Y_DEFER { test.Runtime.SetEventFilter(std::move(previous)); };
+        TBlockEvents<TEvTablet::TEvMoveDataResponse> moves(test.Runtime, [&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.GetTabletId() == test.TabletId && record.GetStatus() == NKikimrTabletBase::TEvMoveDataResponse::Success;
+        });
+        auto waitForMove = [&] {
+            test.Runtime.WaitFor("MoveData response for rebound tablet", [&] { return !moves.empty(); }, TDuration::Seconds(30));
+            moves.Unblock(1);
+        };
+        auto shrink = [&](const TString& pool) {
+            test.Shrink(1, 1, pool);
+            auto reply = test.Runtime.GrabEdgeEventRethrow<TEvHive::TEvShrinkStoragePoolReply>(test.Sender, TDuration::Seconds(30));
+            UNIT_ASSERT(reply);
+            const auto& record = reply->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStoragePool(), pool);
+            UNIT_ASSERT_VALUES_EQUAL(record.GroupsToRemoveSize(), 1);
+            waitForMove();
+            return record.GetGroupsToRemove(0);
+        };
+        const auto oldGroup = shrink("def1");
+        const auto oldEntries = test.Hive->GetStoragePool("def1").RemainingHistory;
+        UNIT_ASSERT(!oldEntries.empty());
+
+        auto rebind = MakeHolder<TEvHive::TEvCreateTablet>(test.Owner, 0, TTabletTypes::Dummy, TChannelsBindings(3, GetChannelBind("def2")));
+        UNIT_ASSERT_VALUES_EQUAL(SendCreateTestTablet(test.Runtime, test.HiveTablet, test.Owner, std::move(rebind), 0, true), test.TabletId);
+        RebootTablet(test.Runtime, test.HiveTablet, test.Sender);
+        test.Hive = dynamic_cast<NHive::THive*>(test.Runtime.FindActor(ResolveTablet(test.Runtime, test.HiveTablet)));
+        UNIT_ASSERT(test.Hive);
+        const auto* tablet = test.Hive->FindTablet(test.TabletId);
+        UNIT_ASSERT(tablet);
+        for (const auto& channel : tablet->TabletStorageInfo->Channels) {
+            UNIT_ASSERT_VALUES_EQUAL(channel.StoragePool, "def2");
+        }
+        waitForMove();
+        auto& oldPool = test.Hive->GetStoragePool("def1");
+        UNIT_ASSERT(oldPool.RemainingHistory == oldEntries);
+        const auto newGroup = shrink("def2");
+        auto& newPool = test.Hive->GetStoragePool("def2");
+        const auto newEntries = newPool.RemainingHistory;
+        UNIT_ASSERT(!newEntries.empty());
+        auto cut = [&](const NHive::TStoragePoolInfo::THistoryEntry& entry, ui32 group) {
+            auto msg = MakeHolder<TEvTablet::TEvCutTabletHistory>();
+            msg->Record.SetTabletID(entry.Tablet);
+            msg->Record.SetChannel(entry.Channel);
+            msg->Record.SetFromGeneration(entry.Generation);
+            msg->Record.SetGroupID(group);
+            test.Runtime.SendToPipe(test.HiveTablet, test.Sender, msg.Release(), 0, GetPipeConfigWithRetries());
+        };
+        auto last = oldEntries.begin();
+        for (auto it = std::next(last); it != oldEntries.end(); ++it) {
+            cut(*it, oldGroup);
+        }
+        test.Runtime.WaitFor("only the final old-pool cut remains", [&] {
+            return oldPool.RemainingHistory.size() == 1 && oldPool.NumPendingHistoryRemovals == 0;
+        }, TDuration::Seconds(30));
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(test.Runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == test.Hive->ExecutorID();
+        });
+        cut(*last, 0); // Resolve a wildcard cut from the entry's actual group.
+        test.Runtime.WaitFor("final old-pool cut awaiting commit", [&] {
+            return oldPool.RemainingHistory.empty() && !commits.empty();
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(oldPool.NumPendingHistoryRemovals, 1);
+        UNIT_ASSERT(!oldPool.IsShrinkHistoryCommitted());
+        UNIT_ASSERT_VALUES_EQUAL(newPool.NumPendingHistoryRemovals, 0);
+        UNIT_ASSERT(newPool.RemainingHistory == newEntries);
+        UNIT_ASSERT(done.empty());
+        commits.Stop().Unblock();
+        test.Runtime.WaitFor("old pool finished independently", [&] { return done.contains("def1"); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(done.at("def1"), TSet<ui32>{oldGroup});
+        UNIT_ASSERT(!done.contains("def2"));
+        for (const auto& entry : newEntries) {
+            cut(entry, newGroup);
+        }
+        test.Runtime.WaitFor("new pool finished after its own cuts", [&] { return done.contains("def2"); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(done.at("def2"), TSet<ui32>{newGroup});
+    }
 
     Y_UNIT_TEST(TestShrinkReactivatesGroupDuringReassign) {
         TShrinkHistoryTest test;
@@ -20494,7 +20586,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         test.ImportTablet(id, 0, {{0, activeGroup}, {1, group}}, NKikimrHive::TABLET_BOOT_MODE_EXTERNAL);
         SendDeleteTestTablet(test.Runtime, test.HiveTablet, MakeHolder<TEvHive::TEvDeleteTablet>(test.Owner, 0, 0));
         test.Runtime.WaitFor("original tablet deletion committed", [&] {
-            return !test.Hive->FindTabletEvenInDeleting(test.TabletId) && pool.PendingHistoryRemovals.empty();
+            return !test.Hive->FindTabletEvenInDeleting(test.TabletId) && pool.NumPendingHistoryRemovals == 0;
         }, TDuration::Seconds(30));
         auto* tablet = test.Hive->FindTablet(id);
         UNIT_ASSERT(tablet && tablet->IsWaitingForParentRelease());

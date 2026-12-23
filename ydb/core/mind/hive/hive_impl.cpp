@@ -5501,6 +5501,10 @@ void THive::StartShrinkPool(TStoragePoolInfo& pool) {
 }
 
 bool THive::ReassignInactiveGroups(TStoragePoolInfo& pool, TArrayRef<const TTabletId> tabletIds) {
+    if (pool.InactiveGroups.empty()) {
+        return false;
+    }
+
     struct TShrinkPoolReassignCallback : IReassignCallback {
         TString PoolName;
         ui64 Revision;
@@ -5519,9 +5523,7 @@ bool THive::ReassignInactiveGroups(TStoragePoolInfo& pool, TArrayRef<const TTabl
     auto collect = [&](const TLeaderTabletInfo& tablet) {
         TVector<ui32> channels;
         for (const auto& channel : tablet.TabletStorageInfo->Channels) {
-            if (tablet.GetChannelStoragePoolName(channel) != pool.Name) {
-                continue;
-            }
+            // Older entries can belong to this pool even after the channel is rebound.
             // Tenant completion can arrive while reassignment is running.
             for (const auto& entry : channel.History) {
                 if (pool.InactiveGroups.contains(entry.GroupID)) {
@@ -5560,6 +5562,10 @@ bool THive::ReassignInactiveGroups(TStoragePoolInfo& pool, TArrayRef<const TTabl
 }
 
 bool THive::MoveDataInactiveGroups(TStoragePoolInfo& pool, TArrayRef<const TTabletId> tabletIds) {
+    if (pool.InactiveGroups.empty()) {
+        return false;
+    }
+
     struct TShrinkPoolMoveDataCallback : IMoveDataCallback {
         TString PoolName;
         ui64 Revision;
@@ -5579,9 +5585,6 @@ bool THive::MoveDataInactiveGroups(TStoragePoolInfo& pool, TArrayRef<const TTabl
     auto collect = [&](const TLeaderTabletInfo& tablet) {
         bool foundHistory = false;
         for (const auto& channel : tablet.TabletStorageInfo->Channels) {
-            if (tablet.GetChannelStoragePoolName(channel) != pool.Name) {
-                continue;
-            }
             for (const auto& entry : channel.History) {
                 if (pool.InactiveGroups.contains(entry.GroupID)) {
                     pool.RemainingHistory.emplace(tablet.Id, channel.Channel, entry.FromGeneration);
@@ -5628,16 +5631,63 @@ bool THive::MoveDataInactiveGroups(TStoragePoolInfo& pool, TArrayRef<const TTabl
     }
 }
 
+bool THive::SetStorageGroupState(TStoragePoolInfo& pool, TStorageGroupId group, EGroupState state) {
+    if (state == EGroupState::Inactive) {
+        if (!pool.InactiveGroups.insert(group).second) {
+            return false;
+        }
+        InactiveGroupPools.emplace(group, pool.Name);
+        pool.NumPendingHistoryRemovals += PendingHistoryRemovals.Value(group, 0);
+    } else {
+        if (!pool.InactiveGroups.erase(group)) {
+            return false;
+        }
+        InactiveGroupPools.erase(group);
+        pool.NumPendingHistoryRemovals -= PendingHistoryRemovals.Value(group, 0);
+    }
+    return true;
+}
+
+TStoragePoolInfo* THive::FindInactiveGroupPool(TStorageGroupId group) {
+    const auto it = InactiveGroupPools.find(group);
+    return it != InactiveGroupPools.end() ? FindStoragePool(it->second) : nullptr;
+}
+
+void THive::BeginHistoryRemoval(const TStoragePoolInfo::THistoryEntry& entry, TStorageGroupId group, TRemovedHistoryGroups* batch) {
+    auto* pool = FindInactiveGroupPool(group);
+    if (pool) {
+        pool->RemainingHistory.erase(entry);
+    }
+    if (!batch || batch->insert(group).second) {
+        ++PendingHistoryRemovals[group];
+        if (pool) {
+            ++pool->NumPendingHistoryRemovals;
+        }
+    }
+}
+
+TStoragePoolInfo* THive::FinishHistoryRemoval(TStorageGroupId group) {
+    auto it = PendingHistoryRemovals.find(group);
+    Y_ABORT_UNLESS(it != PendingHistoryRemovals.end());
+    if (--it->second == 0) {
+        PendingHistoryRemovals.erase(it);
+    }
+    auto* pool = FindInactiveGroupPool(group);
+    if (pool && --pool->NumPendingHistoryRemovals == 0) {
+        return pool;
+    }
+    return nullptr;
+}
+
 void THive::RemoveTabletChannelHistory(TLeaderTabletInfo& tablet, NIceDb::TNiceDb& db, TRemovedHistoryGroups& removed) {
     auto& histogram = TabletCounters->Percentile()[NHive::COUNTER_TABLET_CHANNEL_HISTORY_SIZE];
     for (const TTabletChannelInfo& channelInfo : tablet.TabletStorageInfo->Channels) {
         if (!channelInfo.History.empty()) {
             histogram.DecrementFor(channelInfo.History.size());
         }
-        auto& pool = GetStoragePool(tablet.GetChannelStoragePoolName(channelInfo));
         for (const TTabletChannelInfo::THistoryEntry& historyInfo : channelInfo.History) {
             const TStoragePoolInfo::THistoryEntry entry{tablet.Id, channelInfo.Channel, historyInfo.FromGeneration};
-            pool.BeginHistoryRemoval(entry, historyInfo.GroupID, removed[pool.Name]);
+            BeginHistoryRemoval(entry, historyInfo.GroupID, &removed);
             db.Table<Schema::TabletChannelGen>().Key(tablet.Id, channelInfo.Channel, historyInfo.FromGeneration).Delete();
         }
         db.Table<Schema::TabletChannel>().Key(tablet.Id, channelInfo.Channel).Delete();
@@ -5645,14 +5695,9 @@ void THive::RemoveTabletChannelHistory(TLeaderTabletInfo& tablet, NIceDb::TNiceD
 }
 
 void THive::CompleteHistoryRemovals(const TRemovedHistoryGroups& removed, TSideEffects& sideEffects) {
-    for (const auto& [name, groups] : removed) {
-        auto& pool = GetStoragePool(name);
-        bool checkHistory = false;
-        for (auto group : groups) {
-            checkHistory |= pool.FinishHistoryRemoval(group);
-        }
-        if (checkHistory) {
-            CheckRemainingHistory(pool, sideEffects);
+    for (auto group : removed) {
+        if (auto* pool = FinishHistoryRemoval(group)) {
+            CheckRemainingHistory(*pool, sideEffects);
         }
     }
 }

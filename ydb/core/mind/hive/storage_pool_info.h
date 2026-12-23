@@ -80,26 +80,7 @@ struct TStoragePoolInfo {
     ui64 ConsoleVersion = 0;
     TSubDomainKey ShrinkDomain;
     ui64 ConfirmationCookie = 0;
-    // Execute removes history from the live tablet. Keep Done behind its commit,
-    // including when a new shrink starts between Execute and Complete.
-    THashMap<TStorageGroupId, size_t> PendingHistoryRemovals;
-
-    void BeginHistoryRemoval(const THistoryEntry& entry, TStorageGroupId group, THashSet<TStorageGroupId>& removedGroups) {
-        RemainingHistory.erase(entry);
-        if (removedGroups.insert(group).second) {
-            ++PendingHistoryRemovals[group];
-        }
-    }
-
-    bool FinishHistoryRemoval(TStorageGroupId group) {
-        auto it = PendingHistoryRemovals.find(group);
-        Y_ABORT_UNLESS(it != PendingHistoryRemovals.end());
-        if (--it->second) {
-            return false;
-        }
-        PendingHistoryRemovals.erase(it);
-        return InactiveGroups.contains(group);
-    }
+    size_t NumPendingHistoryRemovals = 0; // uncommitted removals touching the current inactive groups
     THashSet<THistoryEntry, THistoryHash> RemainingHistory;
     bool ShrinkRequestPending = false;
     bool NeedShrinkFromTenant = false;
@@ -109,10 +90,8 @@ struct TStoragePoolInfo {
     bool ShrinkHistoryInitialized = false;
 
     bool IsShrinkHistoryCommitted() const {
-        return !ShrinkRequestPending && ShrinkHistoryInitialized && !ResumeShrinkOnRefresh && RemainingHistory.empty() &&
-            std::ranges::none_of(PendingHistoryRemovals, [&](const auto& item) {
-                return InactiveGroups.contains(item.first);
-            });
+        return !ShrinkRequestPending && ShrinkHistoryInitialized && !ResumeShrinkOnRefresh
+            && RemainingHistory.empty() && NumPendingHistoryRemovals == 0;
     }
 
     ui64 BeginShrink() {

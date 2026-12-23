@@ -437,6 +437,9 @@ protected:
     TNamedResourceRegistry NamedResourceRegistry; // configured from CurrentConfig
     size_t NextNamedResourceToCheck = 0; // round robin over named resources in balancer triggers
     std::unordered_map<TString, TStoragePoolInfo> StoragePools;
+    THashMap<TStorageGroupId, TString> InactiveGroupPools;
+    // A group can become inactive after a history removal executes and before it commits.
+    THashMap<TStorageGroupId, size_t> PendingHistoryRemovals;
     ui64 NextShrinkConfirmationCookie = 0;
     THashMap<ui64, TString> ShrinkConfirmations;
     struct TStoragePoolRequest {
@@ -1454,7 +1457,11 @@ protected:
     void StartShrinkPool(const TString& poolName, ui64 revision);
     bool ReassignInactiveGroups(TStoragePoolInfo& pool, TArrayRef<const TTabletId> tabletIds = {});
     bool MoveDataInactiveGroups(TStoragePoolInfo& pool, TArrayRef<const TTabletId> tabletIds = {});
-    using TRemovedHistoryGroups = THashMap<TString, THashSet<TStorageGroupId>>;
+    bool SetStorageGroupState(TStoragePoolInfo& pool, TStorageGroupId group, EGroupState state);
+    TStoragePoolInfo* FindInactiveGroupPool(TStorageGroupId group);
+    using TRemovedHistoryGroups = THashSet<TStorageGroupId>;
+    void BeginHistoryRemoval(const TStoragePoolInfo::THistoryEntry& entry, TStorageGroupId group, TRemovedHistoryGroups* batch = nullptr);
+    TStoragePoolInfo* FinishHistoryRemoval(TStorageGroupId group);
     void RemoveTabletChannelHistory(TLeaderTabletInfo& tablet, NIceDb::TNiceDb& db, TRemovedHistoryGroups& removed);
     void CompleteHistoryRemovals(const TRemovedHistoryGroups& removed, TSideEffects& sideEffects);
     void CheckRemainingHistory(TStoragePoolInfo& pool);

@@ -10,7 +10,7 @@ class TTxDeleteTabletResult : public TTransactionBase<THive> {
     TEvTabletBase::TEvDeleteTabletResult::TPtr Result;
     TTabletId TabletId;
     TSideEffects SideEffects;
-    THive::TRemovedHistoryGroups DeletedGroupsByPool;
+    THive::TRemovedHistoryGroups DeletedGroups;
     bool Success;
 
 public:
@@ -35,7 +35,7 @@ public:
             if (msg->Status == NKikimrProto::OK) {
                 NIceDb::TNiceDb db(txc.DB);
                 db.Table<Schema::Metrics>().Key(tablet->Id, 0).Delete();
-                Self->RemoveTabletChannelHistory(*tablet, db, DeletedGroupsByPool);
+                Self->RemoveTabletChannelHistory(*tablet, db, DeletedGroups);
                 for (TFollowerTabletInfo& follower : tablet->Followers) {
                     auto fullTabletId = follower.GetFullTabletId();
                     db.Table<Schema::TabletFollowerTablet>().Key(fullTabletId).Delete();
@@ -90,7 +90,7 @@ public:
             Self->UpdateCounterDeleteTabletQueueSize();
             Self->UpdateCounterTabletsDeleting();
         }
-        Self->CompleteHistoryRemovals(DeletedGroupsByPool, SideEffects);
+        Self->CompleteHistoryRemovals(DeletedGroups, SideEffects);
         SideEffects.Complete(ctx, Self->Requests);
     }
 };

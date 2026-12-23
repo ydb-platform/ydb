@@ -272,9 +272,7 @@ public:
             needToIncreaseGeneration |= latest != nullptr;
             const bool overwrite = latest && latest->FromGeneration == fromGeneration;
             if (overwrite && latest->GroupID != group->GetGroupID()) {
-                // Capture the old pool before updating the channel binding.
-                auto& pool = Self->GetStoragePool(tablet->GetChannelStoragePoolName(*channel));
-                pool.BeginHistoryRemoval({tablet->Id, channelId, fromGeneration}, latest->GroupID, RemovedGroups[pool.Name]);
+                Self->BeginHistoryRemoval({tablet->Id, channelId, fromGeneration}, latest->GroupID, &RemovedGroups);
             }
 
             if (group->HasStoragePoolName()) {
@@ -307,10 +305,6 @@ public:
                         NIceDb::TUpdate<Schema::TabletChannelGen::Timestamp>(timestamp.MilliSeconds()));
             tablet->ReleaseAllocationUnit(channelId);
             if (overwrite) {
-                auto& pool = Self->GetStoragePool(tablet->GetChannelStoragePoolName(*channel));
-                if (pool.InactiveGroups.contains(group->GetGroupID())) {
-                    pool.RemainingHistory.emplace(tablet->Id, channelId, fromGeneration);
-                }
                 channel->History.back().GroupID = group->GetGroupID(); // we overwrite history item when generation is the same as previous one (so the tablet didn't run yet)
                 channel->History.back().Timestamp = timestamp;
                 channel->History.back().Version = tabletStorageInfo->Version;
@@ -321,6 +315,9 @@ public:
                 }
                 channel->History.emplace_back(fromGeneration, group->GetGroupID(), timestamp, tabletStorageInfo->Version);
                 histogram.IncrementFor(channel->History.size());
+            }
+            if (auto* pool = Self->FindInactiveGroupPool(group->GetGroupID())) {
+                pool->RemainingHistory.emplace(tablet->Id, channelId, fromGeneration);
             }
             if (channel->History.size() > 1) {
                 // now we block storage for every change of a group's history

@@ -108,14 +108,17 @@ public:
             }
             tablet->ParentReleaseState = EParentReleaseState::Released;
             if (!tablet->IsDeleting()) {
-                for (const auto& channel : tablet->TabletStorageInfo->Channels) {
-                    auto& pool = Self->GetStoragePool(tablet->GetChannelStoragePoolName(channel));
-                    if (pool.ShrinkHistoryInitialized && std::ranges::any_of(channel.History, [&](const auto& entry) {
-                        return pool.InactiveGroups.contains(entry.GroupID);
-                    })) {
-                        auto& ids = releasedByPool[pool.Name];
-                        if (ids.empty() || ids.back() != tabletId) {
-                            ids.push_back(tabletId);
+                if (!Self->InactiveGroupPools.empty()) {
+                    for (const auto& channel : tablet->TabletStorageInfo->Channels) {
+                        for (const auto& entry : channel.History) {
+                            auto* pool = Self->FindInactiveGroupPool(entry.GroupID);
+                            if (!pool || !pool->ShrinkHistoryInitialized) {
+                                continue;
+                            }
+                            auto& ids = releasedByPool[pool->Name];
+                            if (ids.empty() || ids.back() != tabletId) {
+                                ids.push_back(tabletId);
+                            }
                         }
                     }
                 }

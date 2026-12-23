@@ -10,7 +10,6 @@ class TTxCutTabletHistory : public TTransactionBase<THive> {
     const TStoragePoolInfo::THistoryEntry Cut;
     ui32 GroupId;
     bool Removed = false;
-    TString PoolName;
 
 public:
     TTxCutTabletHistory(TEvHive::TEvCutTabletHistory::TPtr& ev, THive* hive)
@@ -38,10 +37,7 @@ public:
         }
 
         GroupId = it->GroupID; // Zero in the request matches any group at this generation.
-        PoolName = tablet->GetChannelStoragePoolName(channel);
-        auto& pool = Self->GetStoragePool(PoolName);
-        ++pool.PendingHistoryRemovals[GroupId];
-        pool.RemainingHistory.erase(Cut);
+        Self->BeginHistoryRemoval(Cut, GroupId);
         Removed = true;
 
         NIceDb::TNiceDb db(txc.DB);
@@ -56,9 +52,8 @@ public:
 
     void Complete(const TActorContext&) override {
         if (Removed) {
-            auto& pool = Self->GetStoragePool(PoolName);
-            if (pool.FinishHistoryRemoval(GroupId)) {
-                Self->CheckRemainingHistory(pool);
+            if (auto* pool = Self->FinishHistoryRemoval(GroupId)) {
+                Self->CheckRemainingHistory(*pool);
             }
         }
     }

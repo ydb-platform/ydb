@@ -3,8 +3,6 @@
 #include "kqp_arrow_memory_pool.h"
 
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
-#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
-#include <ydb/core/protos/kqp_stats.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/formats/arrow/accessor/plain/accessor.h>
@@ -659,29 +657,6 @@ TBytesStatistics TKqpScanComputeContext::TScanData::TBlockBatchReader::AddData(c
 {
     Y_ABORT_UNLESS(false, "Batch of TOwnedCellVec should never be called for BlockBatchReader!");
     return TBytesStatistics();
-}
-
-void TKqpScanComputeContext::TScanData::AddCsScanStats(NColumnShard::TScanStats&& stats) {
-    if (!ProfileStats) {
-        return;
-    }
-    // Scan compute actors in a stage must cover disjoint sets of CS scan actors.
-    // Each accepted scan batch contributes a disjoint delta, including after a cursor retry.
-    auto& cumulative = ProfileStats->CsScanStats;
-    if (cumulative) {
-        NKqp::MergeScanStats(*cumulative, stats);
-    } else {
-        cumulative.emplace(std::move(stats));
-    }
-}
-
-void TKqpScanComputeContext::TScanData::FillCsScanStats(NYql::NDqProto::TDqComputeActorStats& dst) const {
-    if (!ProfileStats || !ProfileStats->CsScanStats) {
-        return;
-    }
-    NKqpProto::TKqpComputeActorExtraStats extra;
-    *extra.MutableCsScanStats() = *ProfileStats->CsScanStats;
-    dst.MutableExtra()->PackFrom(extra);
 }
 
 void TKqpScanComputeContext::TScanData::UpdateStats(size_t rows, size_t bytes, TMaybe<ui64> shardId, ui64 cpuTime, ui64 waitTime, ui64 waitOutputTime, bool finished) {

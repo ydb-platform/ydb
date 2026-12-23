@@ -948,6 +948,12 @@ message TEvRemoteScanDataAck {
     optional uint32 MaxChunksCount = 3;
 }
 
+message TEvSendCsScanStats {
+    optional uint32 StageId = 1;
+    // Delta accumulated by one scan fetcher since its previous report.
+    optional NKikimr.NColumnShard.TScanStats Stats = 2;
+}
+
 message TEvRemoteCostData {
     message TIntervalMeta {
         optional bool IntervalSkipped = 1[default = false];

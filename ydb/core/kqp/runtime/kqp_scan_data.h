@@ -9,7 +9,6 @@
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/formats/arrow/permutations.h>
-#include <ydb/core/protos/cs_scan_stats.pb.h>
 #include <ydb/core/protos/table_service_config.pb.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
 #include <ydb/core/tablet_flat/base/flat_row_eggs.h>
@@ -173,8 +172,6 @@ public:
             return BatchReader->GetColumns();
         }
 
-        void AddCsScanStats(NColumnShard::TScanStats&& stats);
-        void FillCsScanStats(NYql::NDqProto::TDqComputeActorStats& dst) const;
         void UpdateStats(size_t rows, size_t bytes, TMaybe<ui64> shardId, ui64 cpuTime, ui64 waitTime, ui64 waitOutputTime, bool finished);
         ui64 AddData(const TVector<TOwnedCellVec>& batch, TMaybe<ui64> shardId, const THolderFactory& holderFactory, ui64 cpuTime, ui64 waitTime, ui64 waitOutputTime, bool finished);
         ui64 AddData(const TBatchDataAccessor& batch, TMaybe<ui64> shardId, const THolderFactory& holderFactory, ui64 cpuTime, ui64 waitTime, ui64 waitOutputTime, bool finished);
@@ -246,7 +243,6 @@ public:
             // Produce statistics
             TDuration ScanCpuTime;
             TDuration ScanWaitTime;   // IScan waiting data time
-            std::optional<NColumnShard::TScanStats> CsScanStats;
         };
 
         enum class EReadType {

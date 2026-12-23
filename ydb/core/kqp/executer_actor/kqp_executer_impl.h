@@ -964,6 +964,10 @@ protected:
         }
     }
 
+    void HandleCsScanStats(TEvKqp::TEvSendCsScanStats::TPtr&) {
+        // TODO: Merge the delta by stage ID and export it in TKqpStageExtraStats.
+    }
+
     void HandleHttpInfo(NMon::TEvHttpInfo::TPtr& ev) {
 
         TStringStream str;

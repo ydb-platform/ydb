@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/compute_actor/kqp_scan_fetcher_actor.h>
 
@@ -28,7 +29,7 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
         auto& read = *meta.AddReads();
         read.SetShardId(1001001);
         read.AddKeyRanges();
-        const auto fetcher = runtime.Register(CreateKqpScanFetcher(snapshot, {compute}, meta, settings,
+        const auto fetcher = runtime.Register(CreateKqpScanFetcher({}, 0, snapshot, {compute}, meta, settings,
             "/Root", {}, 42, {}, 0, {}, TShardsScanningPolicy(),
             MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>()), {}, TCPULimits()));
         runtime.EnableScheduleForActor(fetcher, true);
@@ -70,7 +71,7 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
         read.SetShardId(1001001);
         read.AddKeyRanges();
         TShardsScanningPolicy policy(256, 1024, 3, false, 5, 20, 0);
-        const auto fetcher = runtime.Register(CreateKqpScanFetcher(snapshot, {compute}, meta, settings,
+        const auto fetcher = runtime.Register(CreateKqpScanFetcher({}, 0, snapshot, {compute}, meta, settings,
             "/Root/database-path", NScheduler::NHdrf::TFullPoolId{"scheduler-id", "pool"},
             42, {}, 0, {}, policy, MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>()), {}, TCPULimits()));
         runtime.EnableScheduleForActor(fetcher, true);
@@ -80,8 +81,10 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
         UNIT_ASSERT_VALUES_EQUAL(resolve->Get()->Request->DatabaseName, "/Root/database-path");
     }
 
-    Y_UNIT_TEST(ColumnShardScanStatsAreForwardedOncePerDelta) {
+    Y_UNIT_TEST_TWIN(ColumnShardScanStatsAreBatchedForExecuter, Profile) {
         constexpr ui32 columnId = 7;
+        constexpr ui32 stageId = 3;
+        constexpr auto period = TDuration::Seconds(3);
         using namespace NKikimr;
         using namespace NKikimr::NKqp;
         using NScanPrivate::TEvScanExchange;
@@ -92,6 +95,7 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
         runtime.RegisterService(MakePipePerNodeCacheID(false), pipeCache);
         const auto firstCompute = runtime.AllocateEdgeActor();
         const auto secondCompute = runtime.AllocateEdgeActor();
+        const auto executer = runtime.AllocateEdgeActor();
 
         constexpr ui64 firstTablet = 1001001;
         constexpr ui64 secondTablet = 1001002;
@@ -103,8 +107,11 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
             read->AddKeyRanges();
         }
 
-        auto* actor = CreateKqpScanFetcher(NKikimrKqp::TKqpSnapshot(), {firstCompute, secondCompute}, meta,
-                                           {.StatsMode = NYql::NDqProto::DQ_STATS_MODE_PROFILE}, "/Root", {}, 42, {}, 0, {}, TShardsScanningPolicy(),
+        NYql::NDq::TComputeRuntimeSettings settings;
+        settings.StatsMode = Profile ? NYql::NDqProto::DQ_STATS_MODE_PROFILE : NYql::NDqProto::DQ_STATS_MODE_BASIC;
+        settings.ReportStatsSettings = NYql::NDq::TReportStatsSettings{TDuration::MilliSeconds(200), period};
+        auto* actor = CreateKqpScanFetcher(executer, stageId, NKikimrKqp::TKqpSnapshot(), {firstCompute, secondCompute}, meta,
+                                           settings, "/Root", {}, 42, {}, 0, {}, TShardsScanningPolicy(),
                                            MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>()), {}, TCPULimits());
         const auto fetcher = runtime.Register(actor);
         runtime.EnableScheduleForActor(fetcher, true);
@@ -114,11 +121,12 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
         runtime.Send(fetcher, secondCompute, new TEvScanExchange::TEvAckData(1024));
 
         const TSet<NActors::TActorId> computes{firstCompute, secondCompute};
-        const auto checkDelta = [&](ui64 expectedBytes) {
-            const auto report = runtime.GrabEdgeEvent<TEvScanExchange::TEvSendScanStats>(computes, TDuration::Seconds(5));
+        const auto checkDelta = [&](ui64 expectedBytes, TDuration timeout) {
+            const auto report = runtime.GrabEdgeEvent<TEvKqp::TEvSendCsScanStats>(executer, timeout);
             UNIT_ASSERT(report);
-            UNIT_ASSERT(report->Recipient == firstCompute);
-            const auto& stats = report->Get()->Stats;
+            UNIT_ASSERT_VALUES_EQUAL(report->Sender, fetcher);
+            UNIT_ASSERT_VALUES_EQUAL(report->Get()->Record.GetStageId(), stageId);
+            const auto& stats = report->Get()->Record.GetStats();
             UNIT_ASSERT_VALUES_EQUAL(stats.MetastepsSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(stats.GetMetasteps(0).StepsSize(), 1);
             const auto& step = stats.GetMetasteps(0).GetSteps(0);
@@ -130,7 +138,7 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
             const auto request = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
             const auto* scan = dynamic_cast<TEvDataShard::TEvKqpScan*>(request->Get()->Ev.get());
             UNIT_ASSERT(scan);
-            UNIT_ASSERT(scan->Record.GetStatsMode() == NYql::NDqProto::DQ_STATS_MODE_PROFILE);
+            UNIT_ASSERT(scan->Record.GetStatsMode() == settings.StatsMode);
             auto scanActor = runtime.AllocateEdgeActor();
             const auto tabletId = request->Get()->TabletId;
             auto scanId = scan->Record.GetScanId();
@@ -150,6 +158,7 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
             };
             startScan();
             ui32 row = 0;
+            const auto started = runtime.GetCurrentTime();
             for (const ui64 readBytes : {tabletId, ui64{1}}) {
                 auto data = makeDelta(readBytes);
                 data->Rows.emplace_back();
@@ -158,12 +167,21 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
                 cursor->SetSourceIdx(1);
                 cursor->SetStartRecordIndex(++row);
                 runtime.Send(fetcher, scanActor, data.release());
-                checkDelta(readBytes);
 
                 const auto pack = runtime.GrabEdgeEvent<TEvScanExchange::TEvSendData>(computes, TDuration::Seconds(5));
                 UNIT_ASSERT(pack);
                 runtime.Send(fetcher, pack->Recipient, new TEvScanExchange::TEvAckData(1024));
                 UNIT_ASSERT(runtime.GrabEdgeEvent<TEvKqpCompute::TEvScanDataAck>(scanActor, TDuration::Seconds(5)));
+                if (Profile && i == 0 && row == 2) {
+                    checkDelta(tabletId + 1, period + TDuration::Seconds(1));
+                    UNIT_ASSERT_VALUES_EQUAL(runtime.GetCurrentTime() - started, period);
+                    UNIT_ASSERT(runtime.GrabEdgeEvent<TEvKqpCompute::TEvScanPing>(scanActor, TDuration::Seconds(31)));
+                    UNIT_ASSERT_VALUES_EQUAL(runtime.GetCurrentTime() - started, TDuration::Seconds(30));
+                }
+                if (Profile && i == 1 && row == 1) {
+                    // This interval includes the first tablet's last delta.
+                    checkDelta(5 + tabletId, period + TDuration::Seconds(1));
+                }
                 if (i == 1) {
                     runtime.Send(fetcher, pipeCache, new TEvPipeCache::TEvDeliveryProblem(tabletId, false));
                     const auto retry = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache, TDuration::Seconds(5));
@@ -186,18 +204,19 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
             finished->Finished = true;
             runtime.Send(fetcher, scanActor, finished.release());
 
-            if (i == 0) {
-                checkDelta(5);
-            }
             const auto finalPack = runtime.GrabEdgeEvent<TEvScanExchange::TEvSendData>(computes, TDuration::Seconds(5));
             UNIT_ASSERT(finalPack);
             runtime.Send(fetcher, finalPack->Recipient, new TEvScanExchange::TEvAckData(1024));
             tablets.insert(tabletId);
         }
 
+        if (Profile) {
+            // Finish flushes the remaining delta before the next timer.
+            checkDelta(1, TDuration::Seconds(1));
+        }
         runtime.GrabEdgeEvent<TEvScanExchange::TEvFetcherFinished>(firstCompute);
         runtime.GrabEdgeEvent<TEvScanExchange::TEvFetcherFinished>(secondCompute);
-        UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvScanExchange::TEvSendScanStats>(computes, TDuration::Seconds(1)));
+        UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvKqp::TEvSendCsScanStats>(executer, period));
         UNIT_ASSERT_VALUES_EQUAL(tablets, (TSet<ui64>{firstTablet, secondTablet}));
     }
 
@@ -238,10 +257,9 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
                 UNIT_ASSERT_VALUES_EQUAL(record.GetPoolId(), "actual-pool");
             }
         };
-        auto scanFetcher = runtime.Register(CreateKqpScanFetcher(snapshot, { compute }, meta, settings, "/Root", schedulerPool,
-            0, TMaybe<ui64>(), 0, TMaybe<NKikimrDataEvents::ELockMode>(), shardsScanningPolicy,
-            MakeIntrusive<NKikimr::NKqp::TKqpCounters>(counters), 0, cpuLimits)
-        );
+        auto scanFetcher = runtime.Register(CreateKqpScanFetcher({}, 0, snapshot, {compute}, meta, settings, "/Root", schedulerPool,
+                                                                 0, TMaybe<ui64>(), 0, TMaybe<NKikimrDataEvents::ELockMode>(), shardsScanningPolicy,
+                                                                 MakeIntrusive<NKikimr::NKqp::TKqpCounters>(counters), 0, cpuLimits));
         runtime.EnableScheduleForActor(scanFetcher, true);
 
         NKikimr::TPositiveIncreasingControlInteger controlGeneration;

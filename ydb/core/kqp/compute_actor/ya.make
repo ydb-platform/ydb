@@ -21,6 +21,7 @@ PEERDIR(
     ydb/core/actorlib_impl
     ydb/core/base
     ydb/core/kqp/common/events
+    ydb/core/kqp/common/stats
     ydb/core/kqp/federated_query
     ydb/core/kqp/federated_query/actors/lookup_actor
     ydb/core/kqp/runtime

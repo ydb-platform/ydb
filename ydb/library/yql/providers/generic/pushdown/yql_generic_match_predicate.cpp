@@ -1,4 +1,5 @@
 #include "yql_generic_match_predicate.h"
+#include "yql_uuid_byte_order.h"
 
 #include <util/system/byteorder.h>
 #include <util/system/unaligned_mem.h>
@@ -201,117 +202,35 @@ Triple ComparatorTimestamp(const Ydb::TypedValue& lValue, ::NYql::NConnector::NA
     }
 }
 
-TMaybe<TString> TypedValueToUuidBytes(const Ydb::TypedValue& value) {
-    if (!value.type().has_type_id() || value.type().type_id() != Ydb::Type::UUID) {
-        return {};
-    }
-    TString bytes;
-    bytes.resize(16);
-    WriteUnaligned<ui64>(bytes.begin(), HostToLittle(value.value().low_128()));
-    WriteUnaligned<ui64>(bytes.begin() + sizeof(ui64), HostToLittle(value.value().high_128()));
-    return bytes;
-}
-
-TString YqlUuidBytesToRfc4122(TString bytes) {
-    std::swap(bytes.begin()[0], bytes.begin()[3]);
-    std::swap(bytes.begin()[1], bytes.begin()[2]);
-    std::swap(bytes.begin()[4], bytes.begin()[5]);
-    std::swap(bytes.begin()[6], bytes.begin()[7]);
-    return bytes;
-}
-
-::NYql::NConnector::NApi::TPredicate::TComparison::EOperation SwapComparison(
-    ::NYql::NConnector::NApi::TPredicate::TComparison::EOperation operation) {
-    using TComparison = ::NYql::NConnector::NApi::TPredicate::TComparison;
-    switch (operation) {
-        case TComparison::LE:
-            return TComparison::GE;
-        case TComparison::L:
-            return TComparison::G;
-        case TComparison::GE:
-            return TComparison::LE;
-        case TComparison::G:
-            return TComparison::L;
-        case TComparison::EQ:
-        case TComparison::NE:
-        case TComparison::IND:
-        case TComparison::ID:
-        case TComparison::STARTS_WITH:
-        case TComparison::ENDS_WITH:
-        case TComparison::CONTAINS:
-        case TComparison::COMPARISON_OPERATION_UNSPECIFIED:
-        case ::NYql::NConnector::NApi::TPredicate_TComparison_EOperation_TPredicate_TComparison_EOperation_INT_MIN_SENTINEL_DO_NOT_USE_:
-        case ::NYql::NConnector::NApi::TPredicate_TComparison_EOperation_TPredicate_TComparison_EOperation_INT_MAX_SENTINEL_DO_NOT_USE_:
-            return operation;
-    }
-}
-
-template <typename T>
-Triple CompareMinMax(T lo, T hi, ::NYql::NConnector::NApi::TPredicate::TComparison::EOperation operation, T c) {
-    using TComparison = ::NYql::NConnector::NApi::TPredicate::TComparison;
-    switch (operation) {
-        case TComparison::EQ:
-            return lo <= c && c <= hi ? Triple::True : Triple::False;
-        case TComparison::NE:
-            return (lo == hi && lo == c) ? Triple::False : Triple::True;
-        case TComparison::LE:
-            return lo <= c ? Triple::True : Triple::False;
-        case TComparison::L:
-            return lo < c ? Triple::True : Triple::False;
-        case TComparison::GE:
-            return c <= hi ? Triple::True : Triple::False;
-        case TComparison::G:
-            return c < hi ? Triple::True : Triple::False;
-        case TComparison::IND:
-        case TComparison::ID:
-        case TComparison::STARTS_WITH:
-        case TComparison::ENDS_WITH:
-        case TComparison::CONTAINS:
-        case TComparison::COMPARISON_OPERATION_UNSPECIFIED:
-        case ::NYql::NConnector::NApi::TPredicate_TComparison_EOperation_TPredicate_TComparison_EOperation_INT_MIN_SENTINEL_DO_NOT_USE_:
-        case ::NYql::NConnector::NApi::TPredicate_TComparison_EOperation_TPredicate_TComparison_EOperation_INT_MAX_SENTINEL_DO_NOT_USE_:
-            return Triple::Unknown;
-    }
-    return Triple::Unknown;
-}
-
 Triple CompareUuidStats(const TMaybe<TColumnStatistics>& statistics, ::NYql::NConnector::NApi::TPredicate::TComparison::EOperation operation,
     const Ydb::TypedValue& typedValue) {
-    if (!statistics || !statistics->UuidStats || !statistics->UuidStats->lowValue || !statistics->UuidStats->highValue) {
-        return Triple::Unknown;
-    }
-    if (statistics->UuidStats->lowValue->size() != 16 || statistics->UuidStats->highValue->size() != 16) {
-        return Triple::Unknown;
-    }
     using TComparison = ::NYql::NConnector::NApi::TPredicate::TComparison;
-    if (statistics->UuidStats->IsRfc4122 && operation != TComparison::EQ && operation != TComparison::NE) {
-        // UUID comparison in YQL uses its internal byte layout, whose order
-        // differs from RFC 4122 byte order. RFC min/max cannot safely prune ranges.
+    // Converting the first three UUID fields changes the order of values.
+    if (operation != TComparison::EQ && operation != TComparison::NE) {
         return Triple::Unknown;
     }
-    const auto constant = TypedValueToUuidBytes(typedValue);
-    if (!constant || constant->size() != 16) {
+    if (!statistics || !statistics->UuidStats || !statistics->UuidStats->lowValue || !statistics->UuidStats->highValue ||
+        typedValue.type().type_id() != Ydb::Type::UUID) {
         return Triple::Unknown;
     }
     const auto& lo = *statistics->UuidStats->lowValue;
     const auto& hi = *statistics->UuidStats->highValue;
-    if (statistics->UuidStats->IsRfc4122) {
-        // Arrow exposes Parquet UUIDs as fixed-size binary. A reader can see the
-        // raw bytes even though the logical type specifies RFC 4122 byte order.
-        // Only return a definite result if both layouts agree for every row.
-        const auto rfc = YqlUuidBytesToRfc4122(*constant);
-        const auto outside = [&](const TString& value) {
-            return value < lo || hi < value;
-        };
-        if (outside(*constant) && outside(rfc)) {
-            return operation == TComparison::EQ ? Triple::False : Triple::True;
-        }
-        if (lo == hi && lo == *constant && lo == rfc) {
-            return operation == TComparison::EQ ? Triple::True : Triple::False;
-        }
+    if (lo.size() != 16 || hi.size() != 16 || hi < lo) {
         return Triple::Unknown;
     }
-    return CompareMinMax(lo, hi, operation, *constant);
+
+    TString rfc(16, '\0');
+    WriteUnaligned<ui64>(rfc.begin(), HostToLittle(typedValue.value().low_128()));
+    WriteUnaligned<ui64>(rfc.begin() + sizeof(ui64), HostToLittle(typedValue.value().high_128()));
+    SwapUuidByteOrder(rfc.begin());
+
+    if (rfc < lo || hi < rfc) {
+        return operation == TComparison::EQ ? Triple::False : Triple::True;
+    }
+    if (lo == hi) {
+        return operation == TComparison::EQ ? Triple::True : Triple::False;
+    }
+    return Triple::Unknown;
 }
 
 Triple MatchBetween(const TMap<TString, TColumnStatistics>& columns, const NYql::NConnector::NApi::TPredicate::TBetween& between) {
@@ -361,19 +280,9 @@ Triple MatchBetween(const TMap<TString, TColumnStatistics>& columns, const NYql:
             return BetweenTimestamp(statistics, least, greatest, 1000000);
         case Ydb::Type::DATE:
             return BetweenTimestamp(statistics, least, greatest, 24 * 3600 * 1000000LL);
-        case Ydb::Type::UUID: {
-            if (statistics.UuidStats && statistics.UuidStats->IsRfc4122) {
-                // RFC byte ordering does not preserve YQL's internal UUID ordering.
-                return Triple::Unknown;
-            }
-            if (!statistics.UuidStats || !statistics.UuidStats->lowValue || !statistics.UuidStats->highValue) {
-                return Triple::Unknown;
-            }
-            if (statistics.UuidStats->lowValue->size() != 16 || statistics.UuidStats->highValue->size() != 16) {
-                return Triple::Unknown;
-            }
-            return BetweenStats(statistics, statistics.UuidStats, least, greatest, TypedValueToUuidBytes);
-        }
+        case Ydb::Type::UUID:
+            // RFC 4122 min/max cannot bound a range in YQL byte order.
+            return Triple::Unknown;
         // TODO: other types
         default:
             return Triple::Unknown;
@@ -390,7 +299,7 @@ Triple MatchComparison(const Ydb::TypedValue& lValue, ::NYql::NConnector::NApi::
         case Ydb::Type::DATE:
             return ComparatorTimestamp(lValue, operation, rValue, 24 * 3600 * 1000000LL);
         case Ydb::Type::UUID:
-            return CompareUuidStats(rValue, SwapComparison(operation), lValue);
+            return CompareUuidStats(rValue, operation, lValue);
         // TODO: other types
         default:
             return Triple::Unknown;

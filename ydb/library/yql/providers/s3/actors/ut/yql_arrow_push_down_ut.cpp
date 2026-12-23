@@ -266,7 +266,7 @@ Y_UNIT_TEST_SUITE(TArrowPushDown) {
         UNIT_ASSERT_VALUES_EQUAL(kept[0], 0);
     }
 
-    Y_UNIT_TEST(UuidLogicalTypeKeepsBothByteLayouts) {
+    Y_UNIT_TEST(UuidLogicalTypeUsesOnlyRfc4122) {
         const TString rfcUuid("\x00\x11\x22\x33\x44\x55\x46\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff", 16);
         const TString yqlUuid("\x33\x22\x11\x00\x55\x44\x77\x46\x88\x99\xaa\xbb\xcc\xdd\xee\xff", 16);
         const TString other(16, '\x55');
@@ -275,15 +275,19 @@ Y_UNIT_TEST_SUITE(TArrowPushDown) {
         for (const auto& value : { rfcUuid, yqlUuid, other }) {
             builder.AddRowGroup().AddColumnFlbaStatistics(0, value, value).Build();
         }
+        builder.AddRowGroup().AddColumnFlbaStatistics(0, rfcUuid, other).Build();
         auto metadata = builder.Build();
         auto predicate = BuildPredicate(TStringBuilder() << "comparison { operation: EQ left_value { column: \"id\" }"
                                                          << " right_value { typed_value { type { type_id: UUID } value { "
                                                          << UuidValueField(yqlUuid) << " } } } }");
 
-        // Either representation can match. Only the unrelated group can be skipped.
-        UNIT_ASSERT_VALUES_EQUAL(NDq::MatchedRowGroups(metadata, predicate), (TVector<ui64>{ 0, 1 }));
+        // Group 1 encodes a different UUID, even though its bytes match the YQL literal.
+        UNIT_ASSERT_VALUES_EQUAL(NDq::MatchedRowGroups(metadata, predicate), (TVector<ui64>{ 0, 3 }));
+        NYql::NConnector::NApi::TPredicate negated;
+        *negated.mutable_negation()->mutable_operand() = predicate;
+        UNIT_ASSERT_VALUES_EQUAL(NDq::MatchedRowGroups(metadata, negated), (TVector<ui64>{ 1, 2, 3 }));
         predicate.mutable_comparison()->set_operation(NYql::NConnector::NApi::TPredicate::TComparison::NE);
-        UNIT_ASSERT_VALUES_EQUAL(NDq::MatchedRowGroups(metadata, predicate), (TVector<ui64>{ 0, 1, 2 }));
+        UNIT_ASSERT_VALUES_EQUAL(NDq::MatchedRowGroups(metadata, predicate), (TVector<ui64>{ 1, 2, 3 }));
     }
 
     Y_UNIT_TEST(UuidMatchSecondGroup) {

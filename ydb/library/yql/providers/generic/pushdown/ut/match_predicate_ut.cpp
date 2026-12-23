@@ -241,15 +241,14 @@ Y_UNIT_TEST_SUITE(MatchPredicate) {
         UNIT_ASSERT(!MatchUuid(lo, hi, "EQ", above));
         UNIT_ASSERT(MatchUuid(lo, hi, "EQ", lo));
         UNIT_ASSERT(MatchUuid(lo, hi, "EQ", hi));
-        UNIT_ASSERT(!MatchUuid(lo, hi, "L", lo));
-        UNIT_ASSERT(!MatchUuid(lo, hi, "G", hi));
         UNIT_ASSERT(!MatchUuid(point, point, "NE", point));
         UNIT_ASSERT(MatchUuid(lo, hi, "NE", inside));
+        UNIT_ASSERT(MatchUuid(hi, lo, "EQ", inside));
 
         const auto belowH = UuidHalves(below);
         const auto missHiH = UuidHalves(TString(16, '\x05'));
         const auto aboveH = UuidHalves(above);
-        UNIT_ASSERT(!MatchPredicate(TMap<TString, NYql::NGenericPushDown::TColumnStatistics>{ { { "col1", BuildUuidStats(lo, hi) } } },
+        UNIT_ASSERT(MatchPredicate(TMap<TString, NYql::NGenericPushDown::TColumnStatistics>{ { { "col1", BuildUuidStats(lo, hi) } } },
             BuildPredicate(TStringBuilder() << "between {\n"
                                             << "    value { column: \"col1\" }\n"
                                             << "    least { typed_value { type { type_id: UUID } value { low_128: " << belowH.first
@@ -270,38 +269,21 @@ Y_UNIT_TEST_SUITE(MatchPredicate) {
             BuildPredicate(ComparisonPredicate("col1", "EQ", "INT64", "int64_value: 1"))));
     }
 
-    Y_UNIT_TEST(UuidRfc4122StatsKeepGroupsForOrderingComparisons) {
-        TString matchingYqlUuid(16, '\x00');
-        matchingYqlUuid.begin()[0] = '\x40';
-        matchingYqlUuid.begin()[3] = '\x10';
-        TString matchingRfcUuid = matchingYqlUuid;
-        std::swap(matchingRfcUuid.begin()[0], matchingRfcUuid.begin()[3]);
-        std::swap(matchingRfcUuid.begin()[1], matchingRfcUuid.begin()[2]);
-        std::swap(matchingRfcUuid.begin()[4], matchingRfcUuid.begin()[5]);
-        std::swap(matchingRfcUuid.begin()[6], matchingRfcUuid.begin()[7]);
-
-        TString constantYqlUuid(16, '\x00');
-        constantYqlUuid.begin()[0] = '\x30';
-        constantYqlUuid.begin()[3] = '\x20';
-        const auto constant = UuidHalves(constantYqlUuid);
-        auto stats = BuildUuidStats(matchingRfcUuid, matchingRfcUuid);
-        stats.UuidStats->IsRfc4122 = true;
-        const auto predicate = BuildPredicate(
-            ComparisonPredicate("col1", "G", "UUID", TStringBuilder() << "low_128: " << constant.first << " high_128: " << constant.second));
-
-        // The row is greater than the literal in YQL byte order, but its RFC
-        // representation is smaller. RFC min/max cannot prune this row group.
-        UNIT_ASSERT(MatchPredicate(TMap<TString, NYql::NGenericPushDown::TColumnStatistics>{ { "col1", stats } }, predicate));
+    Y_UNIT_TEST(UuidRangesKeepGroups) {
+        const TString lo(16, '\x10');
+        const TString hi(16, '\x20');
+        const TString below(16, '\x00');
+        const TString above(16, '\x30');
+        UNIT_ASSERT(MatchUuid(lo, hi, "L", lo));
+        UNIT_ASSERT(MatchUuid(lo, hi, "LE", below));
+        UNIT_ASSERT(MatchUuid(lo, hi, "G", hi));
+        UNIT_ASSERT(MatchUuid(lo, hi, "GE", above));
     }
 
-    Y_UNIT_TEST(UuidBetweenInvalidStatsKeepsGroup) {
+    Y_UNIT_TEST(UuidEqualityInvalidStatsKeepsGroup) {
         const auto bound = UuidHalves(TString(16, '\x30'));
-        const auto predicate =
-            BuildPredicate(TStringBuilder() << "between { value { column: \"col1\" }"
-                                            << " least { typed_value { type { type_id: UUID } value { low_128: " << bound.first
-                                            << " high_128: " << bound.second << " } } }"
-                                            << " greatest { typed_value { type { type_id: UUID } value { low_128: " << bound.first
-                                            << " high_128: " << bound.second << " } } } }");
+        const auto predicate = BuildPredicate(
+            ComparisonPredicate("col1", "EQ", "UUID", TStringBuilder() << "low_128: " << bound.first << " high_128: " << bound.second));
         for (const size_t lowSize : { 0, 8, 16, 32 }) {
             for (const size_t highSize : { 0, 8, 16, 32 }) {
                 const auto stats = BuildUuidStats(TString(lowSize, '\x10'), TString(highSize, '\x20'));

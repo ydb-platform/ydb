@@ -1,4 +1,5 @@
 #include "query_plan.h"
+#include "table_label.h"
 
 #include <ydb/core/protos/kqp_stats.pb.h>
 #include <ydb/library/actors/core/log.h>
@@ -536,8 +537,7 @@ private:
             auto& map = op.GetMapSafe();
 
             if (map.contains("Table") && map.contains("Path")) {
-                TFsPath path = map.at("Path").GetString();
-                op["Table"] = path.GetName();
+                SimplifyTableLabel(map.at("Table"), map.at("Path").GetString());
                 map.erase("Path");
             }
 

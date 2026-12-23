@@ -30,7 +30,7 @@ Y_UNIT_TEST_SUITE(TStateStorageRingGroupState) {
             const TActorId proxy = MakeStateStorageProxyID();
             const TActorId edge = Runtime.AllocateEdgeActor(1);
             Runtime.WrapInActorContext(edge, [&] {
-                Runtime.Send(new IEventHandle(proxy, edge, new TEvStateStorage::TEvResolveBoard(Path), IEventHandle::FlagTrackDelivery));
+                Runtime.Send(IEventHandle::Create(proxy, edge, NActors::NewEvent<TEvStateStorage::TEvResolveBoard>(Path), IEventHandle::FlagTrackDelivery));
             });
             auto ev = Runtime.WaitForEdgeActorEvent<TEvStateStorage::TEvResolveReplicasList>(edge);
             return ev;
@@ -40,7 +40,7 @@ Y_UNIT_TEST_SUITE(TStateStorageRingGroupState) {
             const TActorId proxy = MakeStateStorageProxyID();
             const TActorId edge = Runtime.AllocateEdgeActor(1);
             Runtime.WrapInActorContext(edge, [&] {
-                Runtime.Send(new IEventHandle(proxy, edge, new TEvStateStorage::TEvResolveReplicas(TabletId), IEventHandle::FlagTrackDelivery));
+                Runtime.Send(IEventHandle::Create(proxy, edge, NActors::NewEvent<TEvStateStorage::TEvResolveReplicas>(TabletId), IEventHandle::FlagTrackDelivery));
             });
             auto ev = Runtime.WaitForEdgeActorEvent<TEvStateStorage::TEvResolveReplicasList>(edge);
             return ev;
@@ -52,7 +52,7 @@ Y_UNIT_TEST_SUITE(TStateStorageRingGroupState) {
             info->ClusterStateGeneration = gen;
             info->ClusterStateGuid = guid;
             Runtime.WrapInActorContext(edge, [&] {
-                Runtime.Send(new IEventHandle(replica, edge, new TEvStateStorage::TEvUpdateGroupConfig(board ? nullptr : info, board ? info : nullptr, nullptr), IEventHandle::FlagTrackDelivery));
+                Runtime.Send(IEventHandle::Create(replica, edge, NActors::NewEvent<TEvStateStorage::TEvUpdateGroupConfig>(board ? nullptr : info, board ? info : nullptr, nullptr), IEventHandle::FlagTrackDelivery));
             });
             Env.Sim(TDuration::Seconds(10));
         }
@@ -61,7 +61,7 @@ Y_UNIT_TEST_SUITE(TStateStorageRingGroupState) {
             const TActorId proxy = MakeStateStorageProxyID();
             const TActorId edge = Runtime.AllocateEdgeActor(1);
             Runtime.WrapInActorContext(edge, [&] {
-                Runtime.Send(new IEventHandle(proxy, edge, new TEvStateStorage::TEvLookup(TabletId, 0), IEventHandle::FlagTrackDelivery));
+                Runtime.Send(IEventHandle::Create(proxy, edge, NActors::NewEvent<TEvStateStorage::TEvLookup>(TabletId, 0), IEventHandle::FlagTrackDelivery));
             });
             auto ev = Runtime.WaitForEdgeActorEvent<TEvStateStorage::TEvInfo>(edge);
             return ev;
@@ -70,7 +70,7 @@ Y_UNIT_TEST_SUITE(TStateStorageRingGroupState) {
         auto BoardLookup(const TActorId &replica, ui64 gen, ui64 guid) {
             const TActorId edge = Runtime.AllocateEdgeActor(1);
             Runtime.WrapInActorContext(edge, [&] {
-                Runtime.Send(new IEventHandle(replica, edge, new TEvStateStorage::TEvReplicaBoardLookup(Path, 0, gen, guid), IEventHandle::FlagTrackDelivery));
+                Runtime.Send(IEventHandle::Create(replica, edge, new TEvStateStorage::TEvReplicaBoardLookup(Path, 0, gen, guid), IEventHandle::FlagTrackDelivery));
             });
             auto ev = Runtime.WaitForEdgeActorEvent<TEvStateStorage::TEvReplicaBoardInfo>(edge);
             return ev;
@@ -79,7 +79,7 @@ Y_UNIT_TEST_SUITE(TStateStorageRingGroupState) {
         void BoardCleanup(const TActorId &replica, ui64 gen, ui64 guid) {
             const TActorId edge = Runtime.AllocateEdgeActor(1);
             Runtime.WrapInActorContext(edge, [&] {
-                Runtime.Send(new IEventHandle(replica, edge, new TEvStateStorage::TEvReplicaBoardCleanup(gen, guid), IEventHandle::FlagTrackDelivery));
+                Runtime.Send(IEventHandle::Create(replica, edge, new TEvStateStorage::TEvReplicaBoardCleanup(gen, guid), IEventHandle::FlagTrackDelivery));
             });
             Env.Sim(TDuration::Seconds(10));
         }
@@ -88,7 +88,7 @@ Y_UNIT_TEST_SUITE(TStateStorageRingGroupState) {
         void ReplicaCleanup(const TActorId &replica, ui64 gen, ui64 guid) {
             const TActorId edge = Runtime.AllocateEdgeActor(1);
             Runtime.WrapInActorContext(edge, [&] {
-                Runtime.Send(new IEventHandle(replica, edge, new TEvStateStorage::TEvReplicaCleanup(TabletId, TActorId(), gen, guid), IEventHandle::FlagTrackDelivery));
+                Runtime.Send(IEventHandle::Create(replica, edge, new TEvStateStorage::TEvReplicaCleanup(TabletId, TActorId(), gen, guid), IEventHandle::FlagTrackDelivery));
             });
             Env.Sim(TDuration::Seconds(10));
         }
@@ -96,7 +96,7 @@ Y_UNIT_TEST_SUITE(TStateStorageRingGroupState) {
         auto ReplicaDelete(const TActorId &replica, ui64 gen, ui64 guid) {
             const TActorId edge = Runtime.AllocateEdgeActor(1);
             Runtime.WrapInActorContext(edge, [&] {
-                Runtime.Send(new IEventHandle(replica, edge, new TEvStateStorage::TEvReplicaDelete(TabletId, gen, guid), IEventHandle::FlagTrackDelivery));
+                Runtime.Send(IEventHandle::Create(replica, edge, new TEvStateStorage::TEvReplicaDelete(TabletId, gen, guid), IEventHandle::FlagTrackDelivery));
             });
             auto ev = Runtime.WaitForEdgeActorEvent<TEvStateStorage::TEvReplicaInfo>(edge);
             return ev;
@@ -105,7 +105,7 @@ Y_UNIT_TEST_SUITE(TStateStorageRingGroupState) {
         void BoardUnsubscribe(const TActorId &replica, ui64 gen, ui64 guid) {
             const TActorId edge = Runtime.AllocateEdgeActor(1);
             Runtime.WrapInActorContext(edge, [&] {
-                Runtime.Send(new IEventHandle(replica, edge, new TEvStateStorage::TEvReplicaBoardUnsubscribe(gen, guid), IEventHandle::FlagTrackDelivery));
+                Runtime.Send(IEventHandle::Create(replica, edge, new TEvStateStorage::TEvReplicaBoardUnsubscribe(gen, guid), IEventHandle::FlagTrackDelivery));
             });
             Env.Sim(TDuration::Seconds(10));
         }
@@ -113,7 +113,7 @@ Y_UNIT_TEST_SUITE(TStateStorageRingGroupState) {
         auto ReplicaLookup(const TActorId &replica, ui64 gen, ui64 guid) {
             const TActorId edge = Runtime.AllocateEdgeActor(1);
             Runtime.WrapInActorContext(edge, [&] {
-                Runtime.Send(new IEventHandle(replica, edge, new TEvStateStorage::TEvReplicaLookup(TabletId, 0, gen, guid), IEventHandle::FlagTrackDelivery));
+                Runtime.Send(IEventHandle::Create(replica, edge, new TEvStateStorage::TEvReplicaLookup(TabletId, 0, gen, guid), IEventHandle::FlagTrackDelivery));
             });
             auto ev = Runtime.WaitForEdgeActorEvent<TEvStateStorage::TEvReplicaInfo>(edge);
             return ev;
@@ -241,7 +241,7 @@ Y_UNIT_TEST_SUITE(TStateStorageRingGroupState) {
                     return true;
                 }
                 if(processed.insert(cookie).second) {
-                    test.Runtime.Send(new IEventHandle(ev->Recipient, ev->Sender, new TEvents::TEvUndelivered(ev->GetTypeRewrite(), TEvents::TEvUndelivered::Disconnected), 0, cookie), node);
+                    test.Runtime.Send(IEventHandle::Create(ev->Recipient, ev->Sender, new TEvents::TEvUndelivered(ev->GetTypeRewrite(), TEvents::TEvUndelivered::Disconnected), 0, cookie), node);
                     test.Runtime.Send(ev->Forward(ev->Recipient), node);
                 }
                 return false;
@@ -250,7 +250,7 @@ Y_UNIT_TEST_SUITE(TStateStorageRingGroupState) {
         };
 
         test.Runtime.WrapInActorContext(edge1, [&] {
-            test.Runtime.Send(new IEventHandle(proxy, edge1, new TEvStateStorage::TEvLookup(test.TabletId, 0, TEvStateStorage::TProxyOptions(TEvStateStorage::TProxyOptions::SigAsync)), IEventHandle::FlagTrackDelivery));
+            test.Runtime.Send(IEventHandle::Create(proxy, edge1, NActors::NewEvent<TEvStateStorage::TEvLookup>(test.TabletId, 0, TEvStateStorage::TProxyOptions(TEvStateStorage::TProxyOptions::SigAsync)), IEventHandle::FlagTrackDelivery));
         });
         test.Runtime.WaitForEdgeActorEvent<TEvStateStorage::TEvInfo>(edge1, false);
         auto ev = test.Runtime.WaitForEdgeActorEvent<TEvStateStorage::TEvUpdateSignature>(edge1);
@@ -274,7 +274,7 @@ Y_UNIT_TEST_SUITE(TStateStorageRingGroupState) {
                 if(processed.insert(cookie).second) {
                     auto *duplicate = new TEvStateStorage::TEvReplicaInfo();
                     duplicate->Record = ev->Get<TEvStateStorage::TEvReplicaInfo>()->Record;
-                    test.Runtime.Send(new IEventHandle(ev->Recipient, ev->Sender, duplicate, 0, cookie), node);
+                    test.Runtime.Send(IEventHandle::Create(ev->Recipient, ev->Sender, duplicate, 0, cookie), node);
                     test.Runtime.Send(ev->Forward(ev->Recipient), node);
                     return false;
                 }
@@ -284,7 +284,7 @@ Y_UNIT_TEST_SUITE(TStateStorageRingGroupState) {
         };
 
         test.Runtime.WrapInActorContext(edge1, [&] {
-            test.Runtime.Send(new IEventHandle(proxy, edge1, new TEvStateStorage::TEvLookup(test.TabletId, 0, TEvStateStorage::TProxyOptions(TEvStateStorage::TProxyOptions::SigAsync)), IEventHandle::FlagTrackDelivery));
+            test.Runtime.Send(IEventHandle::Create(proxy, edge1, NActors::NewEvent<TEvStateStorage::TEvLookup>(test.TabletId, 0, TEvStateStorage::TProxyOptions(TEvStateStorage::TProxyOptions::SigAsync)), IEventHandle::FlagTrackDelivery));
         });
         auto ev = test.Runtime.WaitForEdgeActorEvent<TEvStateStorage::TEvInfo>(edge1);
         for (auto replica : replicas) {
@@ -327,7 +327,7 @@ Y_UNIT_TEST_SUITE(TStateStorageRingGroupState) {
         };
 
         test.Runtime.WrapInActorContext(edge1, [&] {
-            test.Runtime.Send(new IEventHandle(proxy, edge1, new TEvStateStorage::TEvLookup(test.TabletId, 0, TEvStateStorage::TProxyOptions(TEvStateStorage::TProxyOptions::SigAsync)), IEventHandle::FlagTrackDelivery));
+            test.Runtime.Send(IEventHandle::Create(proxy, edge1, NActors::NewEvent<TEvStateStorage::TEvLookup>(test.TabletId, 0, TEvStateStorage::TProxyOptions(TEvStateStorage::TProxyOptions::SigAsync)), IEventHandle::FlagTrackDelivery));
         });
         test.Runtime.WaitForEdgeActorEvent<TEvStateStorage::TEvInfo>(edge1);
         test.Env.Sim(TDuration::Minutes(1));

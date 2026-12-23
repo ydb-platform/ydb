@@ -40,12 +40,6 @@ public:
         NIceDb::TNiceDb db(txc.DB);
 
         if (Self->State == TShardState::Ready) {
-            // SchemeShard must stabilize topology before installing a database
-            // fence. TEvSplitAck has no rejection status, so fail closed on a
-            // protocol violation instead of acknowledging a split we did not do.
-            Y_ENSURE(!Self->IsDatabaseFrozen(),
-                "Cannot start split/merge while database is frozen"
-                << ": tabletId# " << Self->TabletID() << " opId# " << opId);
             Self->SrcAckSplitTo.insert(Ev->Sender);
             Self->SrcSplitOpId = opId;
             Self->SrcSplitDescription = std::make_shared<NKikimrTxDataShard::TSplitMergeDescription>(Ev->Get()->Record.GetSplitDescription());
@@ -621,6 +615,9 @@ public:
                 if (sourceOffsetsBytes > 0) {
                     snapshot->SetReplicationSourceOffsetsBytes(sourceOffsetsBytes);
                 }
+                if (tableInfo.IsReplicated() && !Self->LockChangeRecords.empty()) {
+                    snapshot->SetTransferLockChangeRecords(true);
+                }
 
                 // Every descendant can report the original participant's outcome.
                 snapshot->MutableCommitResults()->Assign(Self->SrcCommitResultsToTransfer.begin(), Self->SrcCommitResultsToTransfer.end());
@@ -764,6 +761,7 @@ public:
             AllDstAcksReceived = true;
             Self->State = TShardState::SplitSrcWaitForPartitioningChanged;
             Self->PersistSys(db, Schema::Sys_State, Self->State);
+            Self->SrcSplitDstTabletIdByLockChangeRecord.clear();
         }
 
         // Remove the row for acked snapshot

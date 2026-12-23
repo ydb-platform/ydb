@@ -139,7 +139,7 @@ public:
 
     void Bootstrap() {
         Become(&TThis::StateFunc);
-        Send(TActivationContext::InterconnectProxy(Recipient.NodeId()), new TEvents::TEvSubscribe);
+        Send(TActivationContext::InterconnectProxy(Recipient.NodeId()), NActors::NewEvent<TEvents::TEvSubscribe>());
     }
 
 private:
@@ -275,8 +275,8 @@ void RunTcpUserTimeoutBlackholeDisconnectsSession(TTestICCluster::Flags flags) {
         cluster.StartBlackhole(1);
         cluster.StartBlackhole(2);
         const TInstant floodStart = TInstant::Now();
-        cluster.GetNode(2)->Send(sender12Id, new TEvents::TEvWakeup);
-        cluster.GetNode(1)->Send(sender21Id, new TEvents::TEvWakeup);
+        cluster.GetNode(2)->Send(sender12Id, NActors::NewEvent<TEvents::TEvWakeup>());
+        cluster.GetNode(1)->Send(sender21Id, NActors::NewEvent<TEvents::TEvWakeup>());
 
         TDuration earliestDisconnect = TDuration::Zero();
         const TInstant deadline = floodStart + TDuration::Seconds(20);
@@ -295,8 +295,8 @@ void RunTcpUserTimeoutBlackholeDisconnectsSession(TTestICCluster::Flags flags) {
 
         // Reestablish path may keep session alive without immediate undelivered notifications.
         // Force session termination to flush unsure-undelivered for in-flight tracked events.
-        cluster.GetNode(1)->Send(cluster.InterconnectProxy(2, 1), new TEvInterconnect::TEvPoisonSession);
-        cluster.GetNode(2)->Send(cluster.InterconnectProxy(1, 2), new TEvInterconnect::TEvPoisonSession);
+        cluster.GetNode(1)->Send(cluster.InterconnectProxy(2, 1), NActors::NewEvent<TEvInterconnect::TEvPoisonSession>());
+        cluster.GetNode(2)->Send(cluster.InterconnectProxy(1, 2), NActors::NewEvent<TEvInterconnect::TEvPoisonSession>());
 
         WaitForCondition(TDuration::Seconds(20), [&] {
             return sender12->GetObservedUnion() == messages && sender21->GetObservedUnion() == messages;
@@ -401,7 +401,7 @@ Y_UNIT_TEST_SUITE(InterconnectKernelLiveness) {
         Sleep(TDuration::MilliSeconds(200));
 
         const TInstant floodStart = TInstant::Now();
-        cluster.GetNode(2)->Send(senderId, new TEvents::TEvWakeup);
+        cluster.GetNode(2)->Send(senderId, NActors::NewEvent<TEvents::TEvWakeup>());
 
         TDuration earliestDisconnect = TDuration::Zero();
         WaitForCondition(TDuration::Seconds(20), [&] {

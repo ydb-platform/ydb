@@ -51,6 +51,30 @@ struct TWithoutScope {
     }
 };
 
+bool ExcludeColumnExpression(const TExprNode& entry, const TProjectionInputs& inputs,
+                             bool caseSensitive, TExcludedMembers& excluded, TExprContext& ctx) {
+    TMaybe<TStringBuf> match;
+    const auto alias = entry.Head().Content();
+    const auto name = entry.Child(1)->Content();
+    for (const auto& [member, column] : inputs.Columns) {
+        if (column.Priority != TInput::Current || (alias && alias != column.SourceAlias)) {
+            continue;
+        }
+        if (caseSensitive ? name != column.LogicalName : !AsciiEqualsIgnoreCase(name, column.LogicalName)) {
+            continue;
+        }
+        if (match) {
+            ctx.AddError(TIssue(ctx.GetPosition(entry.Pos()), TStringBuilder() << "Ambiguous column: " << name));
+            return false;
+        }
+        match = member;
+    }
+    if (match) {
+        excluded.insert(*match);
+    }
+    return true;
+}
+
 // A local field can be excluded even when its source star is absent.
 // An outer field must occur in a selected outer star.
 TWithoutScope CollectWithoutScope(const TProjectionInputs& inputs, const TVector<TStarProjection>& stars, bool caseSensitive) {
@@ -94,6 +118,12 @@ TMaybe<TExcludedMembers> ResolveWithoutMembers(
     const auto scope = CollectWithoutScope(inputs, stars, caseSensitive);
     const bool ifExists = without->ChildrenSize() == 3;
     for (const auto& entry : without->Child(1)->Children()) {
+        if (entry->ChildrenSize() == 3) {
+            if (!ExcludeColumnExpression(*entry, inputs, caseSensitive, members, ctx)) {
+                return Nothing();
+            }
+            continue;
+        }
         const auto alias = entry->Head().Content();
         const auto name = entry->Tail().Content();
         if (!scope.Exclude(alias, name, members) && !ifExists) {
@@ -115,9 +145,14 @@ bool ValidateYqlWithoutSetting(TExprNode& setting, TExprContext& ctx) {
     }
 
     for (const auto& column : setting.Child(1)->Children()) {
-        if (!EnsureTupleSize(*column, 2, ctx) ||
+        if (!EnsureTupleMinSize(*column, 2, ctx) || !EnsureTupleMaxSize(*column, 3, ctx) ||
             !EnsureAtom(column->Head(), ctx) ||
-            !EnsureAtom(column->Tail(), ctx)) {
+            !EnsureAtom(*column->Child(1), ctx)) {
+            return false;
+        }
+        if (column->ChildrenSize() == 3 &&
+            (!EnsureAtom(column->Tail(), ctx) || column->Tail().Content() != "expression")) {
+            ctx.AddError(TIssue(ctx.GetPosition(column->Pos()), "Expected expression marker"));
             return false;
         }
     }

@@ -677,12 +677,24 @@ class TestSchemeOperations:
             rows = session.transaction().execute("SELECT key, value FROM `target/source`;", commit_tx=True)[0].rows
         assert [(row.key, row.value) for row in rows] == [(1, "kept")]
 
+    def test_mkdir_reports_existing_empty_directory(self, ydb_cluster, ydb_database):
+        # Recursive copy relies on MakeDirectory reporting a conflict even when it returns SUCCESS.
+        node = ydb_cluster.nodes[1]
+        args = ["scheme", "mkdir", "target/nested"]
+        created = run_ydb_cli_command(node, ydb_database, args)
+        assert b"Error:" not in created.std_err
+        repeated = run_ydb_cli_command(node, ydb_database, args)
+        assert repeated.exit_code == 0
+        assert b"Error:" in repeated.std_err and b"target/nested" in repeated.std_err, repeated.std_err
+
     def test_copy_directory_checks_before_writing(self, ydb_cluster, ydb_database, ydb_client_session, ydb_client):
         node = ydb_cluster.nodes[1]
-        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "source"])
-        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "source/nested"])
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "source/nested/empty"])
         with ydb_client_session(ydb_database).checkout() as session:
             session.execute_scheme("CREATE TABLE `source/orders` (key Uint64, PRIMARY KEY (key));")
+            session.execute_scheme("CREATE TABLE `source/nested/history` (key Uint64, PRIMARY KEY (key));")
+            session.execute_scheme("CREATE TOPIC `source/nested/inbox`;")
+            session.transaction().execute("UPSERT INTO `source/nested/history` (key) VALUES (42u);", commit_tx=True)
 
         def copy(*flags):
             return run_ydb_cli_command(
@@ -699,14 +711,26 @@ class TestSchemeOperations:
             assert invalid.exit_code != 0 and reason in invalid.std_err
         rejected = copy()
         assert rejected.exit_code != 0
-        assert b"source/nested" in rejected.std_err
+        assert b"source/nested/inbox" in rejected.std_err
+        assert b"topic" in rejected.std_err.lower() and b"not supported yet" in rejected.std_err
+        assert b"--best-effort" in rejected.std_err
+        assert not rejected.std_out
         assert "target" not in [entry.name for entry in driver.scheme_client.list_directory(ydb_database).children]
 
         partial = copy("--best-effort")
         assert partial.exit_code != 0
-        assert b"Skipped:" in partial.std_err and b"source/nested" in partial.std_err
+        assert b"Skipped:" in partial.std_err and b"source/nested/inbox" in partial.std_err
         assert b"Copied:" in partial.std_out and b"target/orders" in partial.std_out
-        assert [entry.name for entry in driver.scheme_client.list_directory(f"{ydb_database}/target").children] == ["orders"]
+        nested = driver.scheme_client.list_directory(f"{ydb_database}/target/nested")
+        assert {entry.name for entry in nested.children} == {"empty", "history"}
+
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme("DROP TOPIC `source/nested/inbox`;")
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "cp", "-r", "source", "target"])
+        assert not driver.scheme_client.list_directory(f"{ydb_database}/target/source/nested/empty").children
+        with ydb_client_session(ydb_database).checkout() as session:
+            rows = session.transaction().execute("SELECT key FROM `target/source/nested/history`;", commit_tx=True)[0].rows
+        assert [row.key for row in rows] == [42]
 
         execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "empty"])
         execute_ydb_cli_command(node, ydb_database, ["scheme", "cp", "-r", "empty", "empty-copy"])

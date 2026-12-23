@@ -123,7 +123,7 @@ struct TDSProxyEnv {
 
         FakeProxyActorId = runtime.AllocateEdgeActor(0);
         TAutoPtr <IEventHandle> handle;
-        runtime.Send(new IEventHandle(RealProxyActorId, FakeProxyActorId, new TEvRequestProxySessionsState));
+        runtime.Send(IEventHandle::Create(RealProxyActorId, FakeProxyActorId, NActors::NewEvent<TEvRequestProxySessionsState>()));
         auto queues = runtime.GrabEdgeEventRethrow<TEvProxySessionsState>(handle);
         GroupQueues = queues->GroupQueues;
         NodeLayoutInfo = nullptr;
@@ -137,8 +137,8 @@ struct TDSProxyEnv {
             bool allReady = false;
             while (!allReady) {
                 TAutoPtr<IEventHandle> queuesInfoHandle;
-                runtime.Send(new IEventHandle(RealProxyActorId, FakeProxyActorId,
-                    new TEvGetQueuesInfo(NKikimrBlobStorage::PutTabletLog)));
+                runtime.Send(IEventHandle::Create(RealProxyActorId, FakeProxyActorId,
+                    NActors::NewEvent<TEvGetQueuesInfo>(NKikimrBlobStorage::PutTabletLog)));
                 auto queuesInfo = runtime.GrabEdgeEventRethrow<TEvQueuesInfo>(queuesInfoHandle, TDuration::Seconds(1));
                 allReady = true;
                 for (ui32 orderNum = 0; orderNum < groupSize; ++orderNum) {
@@ -271,7 +271,7 @@ inline void SetupRuntime(TTestActorRuntime& runtime) {
 
     runtime.SetEventFilter([](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& ev) {
         if (ev->GetTypeRewrite() == TEvBlobStorage::EvVCheckReadiness) {
-            runtime.Send(new IEventHandle(
+            runtime.Send(IEventHandle::Create(
                     ev->Sender, ev->Recipient, new TEvBlobStorage::TEvVCheckReadinessResult(NKikimrProto::OK, false), 0,
                     ev->Cookie), 0, true);
             return true;

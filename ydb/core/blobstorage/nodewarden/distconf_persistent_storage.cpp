@@ -13,7 +13,7 @@ namespace NKikimr::NStorage {
             const std::vector<TString> Paths;
             const ui64 Cookie;
             ui32 RepliesPending = 0;
-            std::unique_ptr<TEvPrivate::TEvStorageConfigLoaded> Response = std::make_unique<TEvPrivate::TEvStorageConfigLoaded>();
+            std::unique_ptr<TEvPrivate::TEvStorageConfigLoaded> Response = NActors::MakeEventUnique<TEvPrivate::TEvStorageConfigLoaded>();
             TActorId ParentId;
 
         public:
@@ -31,7 +31,7 @@ namespace NKikimr::NStorage {
 
                 const TActorId nodeWardenId = MakeBlobStorageNodeWardenID(SelfId().NodeId());
                 for (size_t index = 0; index < Paths.size(); ++index) {
-                    Send(nodeWardenId, new TEvNodeWardenReadMetadata(Paths[index]), 0, index);
+                    Send(nodeWardenId, NActors::NewEvent<TEvNodeWardenReadMetadata>(Paths[index]), 0, index);
                     ++RepliesPending;
                 }
 
@@ -78,7 +78,7 @@ namespace NKikimr::NStorage {
                 if (Cookie && RepliesPending) {
                     Response->Complete = false;
                     Send(ParentId, Response.release(), 0, Cookie);
-                    Response = std::make_unique<TEvPrivate::TEvStorageConfigLoaded>();
+                    Response = NActors::MakeEventUnique<TEvPrivate::TEvStorageConfigLoaded>();
                 }
                 CheckIfDone();
             }
@@ -134,7 +134,7 @@ namespace NKikimr::NStorage {
                     {"guid", ev->Get()->Guid});
 
                 auto& result = *ev->Get();
-                auto response = std::make_unique<TEvPrivate::TEvStorageConfigStored>();
+                auto response = NActors::MakeEventUnique<TEvPrivate::TEvStorageConfigStored>();
                 response->StatusPerPath.push_back({Path, result.Outcome == NPDisk::EPDiskMetadataOutcome::OK,
                     result.Guid, result.Rejected, std::move(result.Record), result.CheckpointRetry});
                 Send(ParentId, response.release(), 0, Cookie);
@@ -445,7 +445,7 @@ namespace NKikimr::NStorage {
     void TDistributedConfigKeeper::StartPersistWrite(const TString& path) {
         const auto& item = PersistQ.at(path).front();
         PathsToRetry.erase(path);
-        auto request = std::make_unique<TEvNodeWardenWriteMetadata>(path, item.Metadata, !item.Cookie);
+        auto request = NActors::MakeEventUnique<TEvNodeWardenWriteMetadata>(path, item.Metadata, !item.Cookie);
         WriteConfig(std::move(request), item.Cookie);
     }
 
@@ -511,7 +511,7 @@ namespace NKikimr::NStorage {
 
         if (operation && !operation->RepliesPending) {
             // Preserve asynchronous completion even when this proposal has no local drives.
-            Send(SelfId(), new TEvPrivate::TEvStorageConfigStored, 0, cookie);
+            Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvStorageConfigStored>(), 0, cookie);
         }
         return cookie;
     }
@@ -572,7 +572,7 @@ namespace NKikimr::NStorage {
                     auto& operation = PersistOperations.at(item.Cookie);
                     Y_ABORT_UNLESS(operation.RepliesPending);
                     if (!--operation.RepliesPending) {
-                        Send(SelfId(), new TEvPrivate::TEvStorageConfigStored, 0, item.Cookie);
+                        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvStorageConfigStored>(), 0, item.Cookie);
                     }
                     return true;
                 });
@@ -621,7 +621,7 @@ namespace NKikimr::NStorage {
 
         if (!PathsToRetry.empty() && !PersistRetryScheduled) {
             PersistRetryScheduled = true;
-            TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvPrivate::EvRetryPersistConfig,
+            TActivationContext::Schedule(TDuration::Seconds(1), IEventHandle::Create(TEvPrivate::EvRetryPersistConfig,
                 0, SelfId(), {}, nullptr, 0));
         }
 

@@ -310,21 +310,21 @@ namespace NKikimr {
                 comp << Processor.ReadIntoString(BlockSize);
                 comp.Finish();
             }
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(s.Str()), 0, ev->Cookie);
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(s.Str()), 0, ev->Cookie);
             Deadline = ctx.Now() + LifetimeAfterQuery;
         }
 
         void HandleWakeup(const TActorContext& ctx) {
             const TInstant now = ctx.Now();
             if (now < Deadline) {
-                ctx.Schedule(Deadline - now, new TEvents::TEvWakeup);
+                ctx.Schedule(Deadline - now, NActors::NewEvent<TEvents::TEvWakeup>());
             } else {
                 Die(ctx);
             }
         }
 
         void Die(const TActorContext& ctx) override {
-            ctx.Send(SkeletonId, new TEvBlobStorage::TEvMonStreamActorDeathNote(std::move(StreamId)));
+            ctx.Send(SkeletonId, NActors::NewEvent<TEvBlobStorage::TEvMonStreamActorDeathNote>(std::move(StreamId)));
             TActorBootstrapped<TLevelIndexStreamActor>::Die(ctx);
         }
     };

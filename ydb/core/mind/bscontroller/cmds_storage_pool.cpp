@@ -3,6 +3,7 @@
 
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/nameservice.h>
+#include <ydb/core/blobstorage/base/blobstorage_space_color.h>
 #include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_state.h>
@@ -1541,6 +1542,15 @@ namespace NKikimr::NBsController {
                 }
                 if (next != current) {
                     return std::unexpected<TString>("Group state proposal no longer matches the controller target");
+                }
+                // VStatus and pool metrics arrive independently. Retrying after the next poll
+                // keeps a lagging RED report from blocking database writes on promotion.
+                for (const TVSlotInfo* slot : group->VDisksInGroup) {
+                    if (IsRecovering(previous.Realms[slot->RingIdx]) && IsIncluded(current.Realms[slot->RingIdx])
+                            && StatusFlagToSpaceColor(slot->Metrics.GetStatusFlags()) >= NKikimrBlobStorage::TPDiskSpaceColor::RED) {
+                        return std::unexpected<TString>(TStringBuilder() << "Recovering VDisk still reports RED or worse: "
+                            << slot->GetVDiskId());
+                    }
                 }
             }
             if (previous.State != current.State) {

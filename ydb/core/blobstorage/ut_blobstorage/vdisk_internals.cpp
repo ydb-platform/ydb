@@ -64,8 +64,8 @@ struct TTestCtx : public TTestCtxBase {
     void AllocateChunk() {
         TSubsystem subsystem = RandomSubsystem();
         Env->Runtime->WrapInActorContext(Edge, [&]{
-            auto ev = std::make_unique<TEvChunkKeeperAllocate>(subsystem);
-            TActivationContext::Send(new IEventHandle(ChunkKeeperId, Edge, ev.release()));
+            TActivationContext::Send(IEventHandle::Create(ChunkKeeperId, Edge,
+                NActors::NewEvent<TEvChunkKeeperAllocate>(subsystem)));
         });
         ADD_TO_HISTORY("TEvChunkKeeperAllocate(" << NKikimrVDiskData::TChunkKeeperEntryPoint::ESubsystem_Name(subsystem) << ")");
         auto resHandle = Env->WaitForEdgeActorEvent<TEvChunkKeeperAllocateResult>(Edge, false);
@@ -103,8 +103,8 @@ struct TTestCtx : public TTestCtxBase {
         ui32 chunkIdx = *it;
 
         Env->Runtime->WrapInActorContext(Edge, [&]{
-            auto ev = std::make_unique<TEvChunkKeeperFree>(chunkIdx, subsystem);
-            TActivationContext::Send(new IEventHandle(ChunkKeeperId, Edge, ev.release()));
+            TActivationContext::Send(IEventHandle::Create(ChunkKeeperId, Edge,
+                NActors::NewEvent<TEvChunkKeeperFree>(chunkIdx, subsystem)));
         });
         ADD_TO_HISTORY("TEvChunkKeeperFree(" << chunkIdx << ","
                 << NKikimrVDiskData::TChunkKeeperEntryPoint::ESubsystem_Name(subsystem) << ")");
@@ -128,8 +128,8 @@ struct TTestCtx : public TTestCtxBase {
     void Discover() {
         TSubsystem subsystem = RandomSubsystem();
         Env->Runtime->WrapInActorContext(Edge, [&]{
-            auto ev = std::make_unique<TEvChunkKeeperDiscover>(subsystem);
-            TActivationContext::Send(new IEventHandle(ChunkKeeperId, Edge, ev.release()));
+            TActivationContext::Send(IEventHandle::Create(ChunkKeeperId, Edge,
+                NActors::NewEvent<TEvChunkKeeperDiscover>(subsystem)));
         });
         ADD_TO_HISTORY("TEvChunkKeeperDiscover(" << NKikimrVDiskData::TChunkKeeperEntryPoint::ESubsystem_Name(subsystem) << ")");
 
@@ -148,9 +148,9 @@ struct TTestCtx : public TTestCtxBase {
         TActorId skeletonFront = groupInfo->GetActorId(0);
         AllocateEdgeActorOnSpecificNode(skeletonFront.NodeId());
         Env->Runtime->WrapInActorContext(Edge, [&]{
-            auto ev = std::make_unique<IEventHandle>(skeletonFront, Edge, new TEvGetSkeletonState);
+            auto ev = IEventHandle::CreateUnique(skeletonFront, Edge, NActors::NewEvent<TEvGetSkeletonState>());
             ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, skeletonFront);
-            TActivationContext::Send(ev.release());
+            TActivationContext::Send(std::move(ev));
         });
         auto res = Env->WaitForEdgeActorEvent<TEvGetSkeletonStateResult>(Edge, false);
         UNIT_ASSERT(res);
@@ -240,7 +240,7 @@ public:
 
     void Bootstrap() {
         Become(&TThis::StateFunc);
-        Send(ChunkKeeperId, new TEvChunkKeeperAllocate(Subsystem));
+        Send(ChunkKeeperId, NActors::NewEvent<TEvChunkKeeperAllocate>(Subsystem));
     }
 
 private:
@@ -254,7 +254,7 @@ private:
     void Handle(const TEvChunkKeeperAllocateResult::TPtr& ev) {
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrProto::OK);
         Ctest << "Allocated ChunkIdx# " << *ev->Get()->ChunkIdx << Endl;
-        Schedule(TDuration::Minutes(10), new TEvents::TEvWakeup);
+        Schedule(TDuration::Minutes(10), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Handle(const TEvChunkKeeperDiscoverResult::TPtr& ev) {
@@ -263,7 +263,7 @@ private:
         for (const auto& chunk : ev->Get()->Chunks) {
             Ctest << "ChunkIdx# " << chunk.ChunkIdx << " ShredRequested# " << chunk.ShredRequested << Endl;
             if (chunk.ShredRequested) {
-                Send(ChunkKeeperId, new TEvChunkKeeperFree(chunk.ChunkIdx, Subsystem));
+                Send(ChunkKeeperId, NActors::NewEvent<TEvChunkKeeperFree>(chunk.ChunkIdx, Subsystem));
             }
         }
     }
@@ -273,8 +273,8 @@ private:
     }
 
     void HandleWakeup() {
-        Send(ChunkKeeperId, new TEvChunkKeeperDiscover(Subsystem));
-        Schedule(TDuration::Minutes(10), new TEvents::TEvWakeup);
+        Send(ChunkKeeperId, NActors::NewEvent<TEvChunkKeeperDiscover>(Subsystem));
+        Schedule(TDuration::Minutes(10), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
 private:

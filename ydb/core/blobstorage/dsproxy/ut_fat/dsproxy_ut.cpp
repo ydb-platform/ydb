@@ -310,7 +310,7 @@ protected:
             switch (InitStep) {
             case 0:
             {
-                ctx.Send(Env->ProxyId, new TEvRequestProxySessionsState);
+                ctx.Send(Env->ProxyId, NActors::NewEvent<TEvRequestProxySessionsState>());
                 InitStep = 3;
                 break;
 
@@ -327,12 +327,12 @@ protected:
                             continue;
                         }
                         auto &queues = failDomain.VDisks[vDiskIdx].Queues;
-                        ctx.Send(queues.PutTabletLog.ActorId, new TEvRequestProxyQueueState);
-                        ctx.Send(queues.PutAsyncBlob.ActorId, new TEvRequestProxyQueueState);
-                        ctx.Send(queues.PutUserData.ActorId, new TEvRequestProxyQueueState);
-                        ctx.Send(queues.GetAsyncRead.ActorId, new TEvRequestProxyQueueState);
-                        ctx.Send(queues.GetFastRead.ActorId, new TEvRequestProxyQueueState);
-                        ctx.Send(queues.GetDiscover.ActorId, new TEvRequestProxyQueueState);
+                        ctx.Send(queues.PutTabletLog.ActorId, NActors::NewEvent<TEvRequestProxyQueueState>());
+                        ctx.Send(queues.PutAsyncBlob.ActorId, NActors::NewEvent<TEvRequestProxyQueueState>());
+                        ctx.Send(queues.PutUserData.ActorId, NActors::NewEvent<TEvRequestProxyQueueState>());
+                        ctx.Send(queues.GetAsyncRead.ActorId, NActors::NewEvent<TEvRequestProxyQueueState>());
+                        ctx.Send(queues.GetFastRead.ActorId, NActors::NewEvent<TEvRequestProxyQueueState>());
+                        ctx.Send(queues.GetDiscover.ActorId, NActors::NewEvent<TEvRequestProxyQueueState>());
                         QueueCount += 6;
                     }
                 }
@@ -344,7 +344,7 @@ protected:
                 if (LastResponse.IsConnected) {
                     ReadyQueueCount++;
                 } else {
-                    ctx.Send(LastResponse.Sender, new TEvRequestProxyQueueState);
+                    ctx.Send(LastResponse.Sender, NActors::NewEvent<TEvRequestProxyQueueState>());
                 }
 
                 if (ReadyQueueCount != QueueCount) {
@@ -710,7 +710,7 @@ class TTestBlobStorageProxyBlockSet : public TTestBlobStorageProxy {
                     "Unexpected " << (int)LastResponse.Message);
 
                 VERBOSE_COUT(" Sending TEvBlock");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvBlock(1, 0, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvBlock>(1, 0, TInstant::Max()));
                 break;
             case 10:
                 TEST_RESPONSE(MessageBlockResult, OK, 0, "");
@@ -742,7 +742,7 @@ class TTestBlobStorageProxyBlockCheck : public TTestBlobStorageProxy {
 
                 VERBOSE_COUT(" Sending TEvPut");
                 TLogoBlobID logoblobid(1, 0, 0, 0, 3, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, "xxx", TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, "xxx", TInstant::Max()));
                 break;
             }
             case 10:
@@ -751,7 +751,7 @@ class TTestBlobStorageProxyBlockCheck : public TTestBlobStorageProxy {
 
                 VERBOSE_COUT(" Sending TEvPut");
                 TLogoBlobID logoblobid(1, 0, 1, 0, 3, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, "xxx", TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, "xxx", TInstant::Max()));
                 break;
             }
             case 20:
@@ -760,7 +760,7 @@ class TTestBlobStorageProxyBlockCheck : public TTestBlobStorageProxy {
 
                 VERBOSE_COUT(" Sending TEvPut");
                 TLogoBlobID logoblobid(1, 1, 0, 0, 3, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, "xxx", TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, "xxx", TInstant::Max()));
                 break;
             }
             case 30:
@@ -798,7 +798,7 @@ class TTestIterativePut: public TTestBlobStorageProxy {
             for (auto idx : Order) {
                 char ch = DefaultCharGenerator(idx);
                 TLogoBlobID logoblobid(1, idx, 0, 0, 1, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, TString(ch), TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, TString(ch), TInstant::Max()));
             }
         } else if (TestStep < (int)Order.size()) {
             TEST_RESPONSE(MessagePutResult, OK, 0, "");
@@ -830,13 +830,13 @@ class TTestInFlightPuts: public TTestBlobStorageProxy {
                                 "Unexpected " << (int)LastResponse.Message);
             for (ui64 idx = 0; idx < PutInFlight && idx < MaxSendPut; ++idx) {
                 TLogoBlobID logoblobid(1, idx, 0, 0, Data.size(), 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, Data, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, Data, TInstant::Max()));
             }
         } else if (testStep <= MaxSendPut - PutInFlight) {
             TEST_RESPONSE(MessagePutResult, OK, 0, "");
             ui64 idx = testStep + PutInFlight - 1;
             TLogoBlobID logoblobid(1, idx, 0, 0, Data.size(), 0);
-            ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, Data, TInstant::Max()));
+            ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, Data, TInstant::Max()));
         } else if (testStep < MaxSendPut) {
             TEST_RESPONSE(MessagePutResult, OK, 0, "");
         } else {
@@ -884,7 +884,7 @@ class TTestOrderGet: public TTestBlobStorageProxy {
                 q[idx].Set(TLogoBlobID(1, GetIdx(idx), 0, 0, 1, 0));
             }
 
-            ctx.Send(Proxy, new TEvBlobStorage::TEvGet(q, Order.size(), TInstant::Max(),
+            ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvGet>(q, Order.size(), TInstant::Max(),
                                                     NKikimrBlobStorage::EGetHandleClass::FastRead));
         } else {
             InitExpectedValues();
@@ -925,7 +925,7 @@ class TTestRangeGet: public TTestBlobStorageProxy {
 
             TLogoBlobID from(1, StartIdx, 0, 0, 1, 0);
             TLogoBlobID to(1, StartIdx + RangeLength, 0, 0, 1, 0);
-            ctx.Send(Proxy, new TEvBlobStorage::TEvRange(1, from, to, true, TInstant::Max()));
+            ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvRange>(1, from, to, true, TInstant::Max()));
         } else {
             InitExpectedValues();
             TEST_RESPONSE_FULLCHECK(MessageRangeResult, OK, (size_t)RangeSize, ExpectedValues);
@@ -959,7 +959,7 @@ class TTestBlobStorageProxyBlock : public TTestBlobStorageProxy {
                     "Unexpected " << (int)LastResponse.Message);
 
                 VERBOSE_COUT(" Sending TEvBlock");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvBlock(1, 0, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvBlock>(1, 0, TInstant::Max()));
                 break;
             case 10:
             {
@@ -967,7 +967,7 @@ class TTestBlobStorageProxyBlock : public TTestBlobStorageProxy {
 
                 VERBOSE_COUT(" Sending TEvPut");
                 TLogoBlobID logoblobid(1, 0, 0, 0, 3, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, "xxx", TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, "xxx", TInstant::Max()));
                 break;
             }
             case 20:
@@ -976,7 +976,7 @@ class TTestBlobStorageProxyBlock : public TTestBlobStorageProxy {
 
                 VERBOSE_COUT(" Sending TEvPut");
                 TLogoBlobID logoblobid(1, 0, 1, 0, 3, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, "xxx", TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, "xxx", TInstant::Max()));
                 break;
             }
             case 30:
@@ -986,14 +986,14 @@ class TTestBlobStorageProxyBlock : public TTestBlobStorageProxy {
                 VERBOSE_COUT(" Sending TEvPut");
                 TString data = "aaa";
                 TLogoBlobID logoblobid(1, 1, 0, 0, data.size(), 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, data, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, data, TInstant::Max()));
                 break;
             }
             case 40:
                 TEST_RESPONSE(MessagePutResult, OK, 0, "");
 
                 VERBOSE_COUT(" Sending TEvBlock");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvBlock(1, 1, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvBlock>(1, 1, TInstant::Max()));
                 break;
             case 50:
             {
@@ -1001,7 +1001,7 @@ class TTestBlobStorageProxyBlock : public TTestBlobStorageProxy {
 
                 VERBOSE_COUT(" Sending TEvPut");
                 TLogoBlobID logoblobid(1, 1, 0, 0, 3, 1);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, "xxx", TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, "xxx", TInstant::Max()));
                 break;
             }
             case 60:
@@ -1010,14 +1010,14 @@ class TTestBlobStorageProxyBlock : public TTestBlobStorageProxy {
 
                 VERBOSE_COUT(" Sending TEvPut");
                 TLogoBlobID logoblobid(1, 1, 1, 0, 3, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, "yyy", TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, "yyy", TInstant::Max()));
                 break;
             }
             case 70:
                 TEST_RESPONSE(MessagePutResult, BLOCKED, 0, "");
 
                 VERBOSE_COUT("Sending TEvDiscover, read body = true, expecting OK + data");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(1, 0, true, true, TInstant::Max(), 0, true));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(1, 0, true, true, TInstant::Max(), 0, true));
                 break;
             case 80:
             {
@@ -1033,7 +1033,7 @@ class TTestBlobStorageProxyBlock : public TTestBlobStorageProxy {
                     LastResponse.BlockedGeneration);
                 VERBOSE_COUT(" Sending TEvPut");
                 TLogoBlobID logoblobid(1, 2, 0, 0, 3, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, "bbb", TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, "bbb", TInstant::Max()));
                 break;
             }
             case 90:
@@ -1070,7 +1070,7 @@ class TTestBlobStorageProxyPut : public TTestBlobStorageProxy {
 
                 TLogoBlobID logoblobid(1, 0, 0, 0, testData2.size(), 0);
                 VERBOSE_COUT(" put logoblobid# " << logoblobid.ToString());
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, testData2, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, testData2, TInstant::Max()));
                 break;
             }
             case 10:
@@ -1105,7 +1105,7 @@ class TTestBlobStorageProxyPutInvalidSize : public TTestBlobStorageProxy {
 
                 VERBOSE_COUT(" Sending TEvPut");
                 TLogoBlobID logoblobid(1, 0, 0, 0, testData2.size(), 0);
-                std::unique_ptr<TEvBlobStorage::TEvPut> put(new TEvBlobStorage::TEvPut(logoblobid, testData2, TInstant::Max()));
+                auto put = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(logoblobid, testData2, TInstant::Max());
                 const_cast<TLogoBlobID&>(put->Id) = TLogoBlobID(1, 0, 0, 0, 1, 0);
 
                 ctx.Send(Proxy, put.release());
@@ -1143,7 +1143,7 @@ class TTestBlobStorageProxyPutFail : public TTestBlobStorageProxy {
 
                 VERBOSE_COUT(" Sending TEvPut");
                 TLogoBlobID logoblobid(1, 0, 0, 0, testData2.size(), 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, testData2, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, testData2, TInstant::Max()));
                 break;
             }
             case 10:
@@ -1179,7 +1179,7 @@ class TTestBlobStorageProxyGet : public TTestBlobStorageProxy {
                 VERBOSE_COUT(" Sending TEvGet");
                 TLogoBlobID logoblobid(1, 0, 0, 0, testData2.size(), 0);
                 VERBOSE_COUT(" get logoblobid# " << logoblobid.ToString());
-                ctx.Send(Proxy, new TEvBlobStorage::TEvGet(logoblobid, 0, 0, TInstant::Max(),
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvGet>(logoblobid, 0, 0, TInstant::Max(),
                     NKikimrBlobStorage::EGetHandleClass::FastRead, true));
                 break;
             }
@@ -1214,7 +1214,7 @@ class TTestBlobStorageProxyGetFail : public TTestBlobStorageProxy {
 
                 VERBOSE_COUT(" Sending TEvGet");
                 TLogoBlobID logoblobid(1, 0, 0, 0, 100, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvGet(logoblobid, 0, 0, TInstant::Max(),
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvGet>(logoblobid, 0, 0, TInstant::Max(),
                     NKikimrBlobStorage::EGetHandleClass::FastRead));
                 break;
             }
@@ -1248,7 +1248,7 @@ class TTestBlobStorageProxyGetTimeout : public TTestBlobStorageProxy {
 
                 VERBOSE_COUT(" Sending TEvGet");
                 TLogoBlobID logoblobid(1, 0, 0, 0, 0, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvGet(logoblobid, 0, 0, TInstant::Max(),
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvGet>(logoblobid, 0, 0, TInstant::Max(),
                     NKikimrBlobStorage::EGetHandleClass::FastRead));
                 break;
             }
@@ -1308,13 +1308,13 @@ class TTestBlobStorageProxyPutGetMany: public TTestBlobStorageProxy {
             ui64 idx = TestStep;
             TString data = Prepare(idx, size);
             TLogoBlobID id(1, 2, 3, 4, size, idx);
-            ctx.Send(Proxy, new TEvBlobStorage::TEvPut(id, data, TInstant::Max()));
+            ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max()));
         } else {
             TArrayHolder<TEvBlobStorage::TEvGet::TQuery> q(new TEvBlobStorage::TEvGet::TQuery[count]);
             for (ui64 idx = 0; idx < count; ++idx) {
                 q[idx].Set(TLogoBlobID(1, 2, 3, 4, size, idx), size/4 - 100, 200);
             }
-            ctx.Send(Proxy, new TEvBlobStorage::TEvGet(q, count, TInstant::Max(),
+            ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvGet>(q, count, TInstant::Max(),
                 NKikimrBlobStorage::EGetHandleClass::FastRead));
         }
 
@@ -1406,9 +1406,9 @@ class TTestBlobStorageProxyPutGetStatus: public TTestBlobStorageProxy {
             ui64 idx = TestStep;
             TString data = Prepare(idx, size);
             TLogoBlobID id(1, 2, 3, 4, size, idx);
-            ctx.Send(Proxy, new TEvBlobStorage::TEvPut(id, data, TInstant::Max()));
+            ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max()));
         } else {
-            ctx.Send(Proxy, new TEvBlobStorage::TEvStatus(TInstant::Max()));
+            ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max()));
         }
 
         ++TestStep;
@@ -1970,7 +1970,7 @@ class TTestBlobStorageProxyGarbageMark : public TTestBlobStorageProxy {
                 Keep.reset(new TVector<TLogoBlobID>);
                 Keep->push_back(TLogoBlobID(1, 0, 0, 0, 104, 0));
                 VERBOSE_COUT(" keep logoblobid# " << (*Keep)[0].ToString());
-                ctx.Send(Proxy, new TEvBlobStorage::TEvCollectGarbage(1, 0, 0, false, 0, 0, Keep.release(), nullptr,
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(1, 0, 0, false, 0, 0, Keep.release(), nullptr,
                     TInstant::Max()));
                 break;
             }
@@ -2007,7 +2007,7 @@ class TTestBlobStorageProxyGarbageUnmark : public TTestBlobStorageProxy {
                 DoNotKeep.reset(new TVector<TLogoBlobID>);
                 DoNotKeep->push_back(TLogoBlobID(1, 0, 0, 0, 104, 0));
                 VERBOSE_COUT(" donotkeep logoblobid# " << (*DoNotKeep)[0].ToString());
-                ctx.Send(Proxy, new TEvBlobStorage::TEvCollectGarbage(1, 2, 0, false, 0, 0, nullptr,
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(1, 2, 0, false, 0, 0, nullptr,
                     DoNotKeep.release(), TInstant::Max()));
                 break;
             }
@@ -2040,7 +2040,7 @@ class TTestBlobStorageProxyGarbageCollect : public TTestBlobStorageProxy {
                     "Unexpected " << (int)LastResponse.Message);
 
                 VERBOSE_COUT(" Sending TEvCollectGarbage collect logoblobid");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvCollectGarbage(1, 1, 0, true, 0, 0, nullptr, nullptr,
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(1, 1, 0, true, 0, 0, nullptr, nullptr,
                             TInstant::Max()));
                 break;
             }
@@ -2085,10 +2085,8 @@ class TTestBlobStorageProxyGarbageCollectHuge : public TTestBlobStorageProxy {
                 for (ui64 idx = 0; idx < doNotKeepCount; ++idx) {
                     doNotKeep->emplace_back(123, 1, idx, 0, 100500, 1);
                 }
-                std::unique_ptr<TEvBlobStorage::TEvCollectGarbage> ev(new TEvBlobStorage::TEvCollectGarbage(
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(
                     123, 3, 0, true, 2, 0, keep.release(), doNotKeep.release(), TInstant::Max()));
-
-                ctx.Send(Proxy, ev.release());
                 break;
             }
             case 10:
@@ -2121,7 +2119,7 @@ class TTestBlobStorageProxyEmptyGet : public TTestBlobStorageProxy {
 
                 VERBOSE_COUT(" Sending TEvGet");
                 TLogoBlobID logoblobid(9999/*tabletId*/, 0, 0, 0, 3, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvGet(logoblobid, 0, 0, TInstant::Max(),
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvGet>(logoblobid, 0, 0, TInstant::Max(),
                             NKikimrBlobStorage::EGetHandleClass::FastRead));
                 break;
             }
@@ -2131,7 +2129,7 @@ class TTestBlobStorageProxyEmptyGet : public TTestBlobStorageProxy {
 
                 VERBOSE_COUT(" Sending TEvPut");
                 TLogoBlobID logoblobid(9999/*tabletId*/, 0, 0, 0, 3, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, "xxx", TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, "xxx", TInstant::Max()));
                 break;
             }
             case 20:
@@ -2162,7 +2160,7 @@ class TTestBlobStorageProxyGarbageCollectComplex : public TTestBlobStorageProxy 
             {
                 VERBOSE_COUT(" Sending TEvPut");
                 TLogoBlobID logoblobid(1, 0, 0, 0, 5, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, "test0", TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, "test0", TInstant::Max()));
                 break;
             }
             case 10:
@@ -2171,7 +2169,7 @@ class TTestBlobStorageProxyGarbageCollectComplex : public TTestBlobStorageProxy 
 
                 VERBOSE_COUT(" Sending TEvPut");
                 TLogoBlobID logoblobid(1, 0, 1, 0, 5, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, "test1", TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, "test1", TInstant::Max()));
                 break;
             }
             case 20:
@@ -2180,7 +2178,7 @@ class TTestBlobStorageProxyGarbageCollectComplex : public TTestBlobStorageProxy 
 
                 VERBOSE_COUT(" Sending TEvPut");
                 TLogoBlobID logoblobid(1, 0, 2, 0, 5, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, "test2", TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, "test2", TInstant::Max()));
                 break;
             }
             case 30:
@@ -2191,7 +2189,7 @@ class TTestBlobStorageProxyGarbageCollectComplex : public TTestBlobStorageProxy 
                 std::unique_ptr<TVector<TLogoBlobID>> Keep;
                 Keep.reset(new TVector<TLogoBlobID>);
                 Keep->push_back(TLogoBlobID(1, 0, 0, 0, 5, 0));
-                ctx.Send(Proxy, new TEvBlobStorage::TEvCollectGarbage(1, 0, 0, true, 0, 1, Keep.release(),
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(1, 0, 0, true, 0, 1, Keep.release(),
                     nullptr, TInstant::Max()));
                 break;
             }
@@ -2201,7 +2199,7 @@ class TTestBlobStorageProxyGarbageCollectComplex : public TTestBlobStorageProxy 
 
                 VERBOSE_COUT(" Sending TEvGet");
                 TLogoBlobID logoblobid(1, 0, 0, 0, 5, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvGet(logoblobid, 0, 0, TInstant::Max(),
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvGet>(logoblobid, 0, 0, TInstant::Max(),
                             NKikimrBlobStorage::EGetHandleClass::FastRead));
                 break;
             }
@@ -2211,7 +2209,7 @@ class TTestBlobStorageProxyGarbageCollectComplex : public TTestBlobStorageProxy 
 
                 VERBOSE_COUT(" Sending TEvGet");
                 TLogoBlobID logoblobid(1, 0, 1, 0, 5, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvGet(logoblobid, 0, 0, TInstant::Max(),
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvGet>(logoblobid, 0, 0, TInstant::Max(),
                             NKikimrBlobStorage::EGetHandleClass::FastRead));
                 break;
             }
@@ -2224,7 +2222,7 @@ class TTestBlobStorageProxyGarbageCollectComplex : public TTestBlobStorageProxy 
 
                 VERBOSE_COUT(" Sending TEvGet");
                 TLogoBlobID logoblobid(1, 0, 2, 0, 5, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvGet(logoblobid, 0, 0, TInstant::Max(),
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvGet>(logoblobid, 0, 0, TInstant::Max(),
                             NKikimrBlobStorage::EGetHandleClass::FastRead));
                 break;
             }
@@ -2236,7 +2234,7 @@ class TTestBlobStorageProxyGarbageCollectComplex : public TTestBlobStorageProxy 
                 std::unique_ptr<TVector<TLogoBlobID>> DoNotKeep;
                 DoNotKeep.reset(new TVector<TLogoBlobID>);
                 DoNotKeep->push_back(TLogoBlobID(1, 0, 0, 0, 5, 0));
-                ctx.Send(Proxy, new TEvBlobStorage::TEvCollectGarbage(1, 0, 0, false, 0, 0, nullptr,
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(1, 0, 0, false, 0, 0, nullptr,
                     DoNotKeep.release(), TInstant::Max()));
                 break;
             }
@@ -2246,7 +2244,7 @@ class TTestBlobStorageProxyGarbageCollectComplex : public TTestBlobStorageProxy 
 
                 VERBOSE_COUT(" Sending TEvGet");
                 TLogoBlobID logoblobid(1, 0, 0, 0, 5, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvGet(logoblobid, 0, 0, TInstant::Max(),
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvGet>(logoblobid, 0, 0, TInstant::Max(),
                             NKikimrBlobStorage::EGetHandleClass::FastRead));
                 break;
             }
@@ -2261,7 +2259,7 @@ class TTestBlobStorageProxyGarbageCollectComplex : public TTestBlobStorageProxy 
                 std::unique_ptr<TVector<TLogoBlobID>> DoNotKeep;
                 DoNotKeep.reset(new TVector<TLogoBlobID>);
                 DoNotKeep->push_back(TLogoBlobID(1, 0, 0, 0, 5, 0));
-                ctx.Send(Proxy, new TEvBlobStorage::TEvCollectGarbage(1, 0, 0, false, 0, 0, nullptr,
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(1, 0, 0, false, 0, 0, nullptr,
                     DoNotKeep.release(), TInstant::Max()));
                 break;
             }
@@ -2304,7 +2302,7 @@ class TTestBlobStorageProxyGarbageCollectAfterLargeData : public TTestBlobStorag
             {
                 VERBOSE_COUT(" Sending TEvPut");
                 TLogoBlobID logoblobid(1, 0, 0, 0, 5, 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, "test0", TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, "test0", TInstant::Max()));
                 break;
             }
             case 10:
@@ -2314,7 +2312,7 @@ class TTestBlobStorageProxyGarbageCollectAfterLargeData : public TTestBlobStorag
 
                 VERBOSE_COUT(" Sending TEvPut");
                 TLogoBlobID logoblobid(1, 0, 1, 0, largeData.size(), 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, largeData, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, largeData, TInstant::Max()));
                 break;
             }
             case 20:
@@ -2325,7 +2323,7 @@ class TTestBlobStorageProxyGarbageCollectAfterLargeData : public TTestBlobStorag
                 std::unique_ptr<TVector<TLogoBlobID>> Keep;
                 Keep.reset(new TVector<TLogoBlobID>);
                 Keep->push_back(TLogoBlobID(1, 0, 0, 0, 5, 0));
-                ctx.Send(Proxy, new TEvBlobStorage::TEvCollectGarbage(1, 0, 0, true, 0, 1, Keep.release(),
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(1, 0, 0, true, 0, 1, Keep.release(),
                     nullptr, TInstant::Max()));
                 break;
             }
@@ -2371,7 +2369,7 @@ class TTestBlobStorageProxySimpleDiscover : public TTestBlobStorageProxy {
 
                 TLogoBlobID logoblobid(1, 0, 0, 0, testData.size(), 0);
                 VERBOSE_COUT(" Sending TEvPut");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, testData, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, testData, TInstant::Max()));
                 break;
             }
             case 10:
@@ -2380,20 +2378,20 @@ class TTestBlobStorageProxySimpleDiscover : public TTestBlobStorageProxy {
 
                 TLogoBlobID logoblobid(1, 0, 1, 0, testData2.size(), 0);
                 VERBOSE_COUT(" Sending TEvPut");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, testData2, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, testData2, TInstant::Max()));
                 break;
             }
             case 20:
                 TEST_RESPONSE(MessagePutResult, OK, 0, "");
 
                 VERBOSE_COUT("Sending TEvDiscover, read body = true, expecting OK + data");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(1, 0, true, false, TInstant::Max(), 0, true));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(1, 0, true, false, TInstant::Max(), 0, true));
                 break;
             case 30:
                 TEST_RESPONSE(MessageDiscoverResult, OK, 1, testData2);
 
                 VERBOSE_COUT("Sending TEvDiscover, read body = true, expecting OK + data");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(1, 0, true, true, TInstant::Max(), 0, true));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(1, 0, true, true, TInstant::Max(), 0, true));
                 break;
             case 40:
                 TEST_RESPONSE(MessageDiscoverResult, OK, 1, testData2);
@@ -2425,7 +2423,7 @@ class TTestBlobStorageProxyDiscover : public TTestBlobStorageProxy {
                     "Unexpected " << (int)LastResponse.Message);
 
                 VERBOSE_COUT("Sending TEvDiscover, read body = true, expecting OK + data");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(1, 0, true, false, TInstant::Max(), 0, true));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(1, 0, true, false, TInstant::Max(), 0, true));
                 break;
             case 10:
                 UNIT_ASSERT_EQUAL_C(LastResponse.Message, TResponseData::MessageDiscoverResult,
@@ -2433,7 +2431,7 @@ class TTestBlobStorageProxyDiscover : public TTestBlobStorageProxy {
 
                 if (LastResponse.Status != NKikimrProto::OK) {
                     VERBOSE_COUT("ReSending TEvDiscover (due to " << (int)LastResponse.Status << ")");
-                    ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(1, 0, true, false, TInstant::Max(), 0, true));
+                    ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(1, 0, true, false, TInstant::Max(), 0, true));
                     TestStep -= 10;
                     break;
                 }
@@ -2441,14 +2439,14 @@ class TTestBlobStorageProxyDiscover : public TTestBlobStorageProxy {
                 TEST_RESPONSE(MessageDiscoverResult, OK, 1, testData2);
 
                 VERBOSE_COUT("Sending TEvDiscover, read body = true, expecting OK + data");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(1, 0, true, true, TInstant::Max(), 0, true));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(1, 0, true, true, TInstant::Max(), 0, true));
                 break;
             case 20:
                 UNIT_ASSERT_EQUAL_C(LastResponse.Message, TResponseData::MessageDiscoverResult,
                         "Unexpected message type# " << (int)LastResponse.Message);
                 if (LastResponse.Status != NKikimrProto::OK) {
                     VERBOSE_COUT("ReSending TEvDiscover (due to " << (int)LastResponse.Status << ")");
-                    ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(1, 0, true, true, TInstant::Max(), 0, true));
+                    ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(1, 0, true, true, TInstant::Max(), 0, true));
                     TestStep -= 10;
                     break;
                 }
@@ -2479,13 +2477,13 @@ class TTestBlobStorageProxyDiscoverFail : public TTestBlobStorageProxy {
                     "Unexpected " << (int)LastResponse.Message);
 
                 VERBOSE_COUT("Sending TEvDiscover, read body = true, expecting OK + data");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(1, 0, true, false, TInstant::Max(), 0, true));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(1, 0, true, false, TInstant::Max(), 0, true));
                 break;
             case 10:
                 TEST_RESPONSE(MessageDiscoverResult, ERROR, 0, "");
 
                 VERBOSE_COUT("Sending TEvDiscover, read body = true, expecting OK + data");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(1, 0, true, true, TInstant::Max(), 0, true));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(1, 0, true, true, TInstant::Max(), 0, true));
                 break;
             case 20:
                 TEST_RESPONSE(MessageDiscoverResult, ERROR, 0, "");
@@ -2515,13 +2513,13 @@ class TTestBlobStorageProxyDiscoverEmpty : public TTestBlobStorageProxy {
                     "Unexpected " << (int)LastResponse.Message);
 
                 VERBOSE_COUT("Sending TEvDiscover, read body = true, expecting OK + data");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(1, 0, true, false, TInstant::Max(), 0, true));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(1, 0, true, false, TInstant::Max(), 0, true));
                 break;
             case 10:
                 TEST_RESPONSE(MessageDiscoverResult, NODATA, 0, "");
 
                 VERBOSE_COUT("Sending TEvDiscover, read body = true, expecting OK + data");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(1, 0, true, true, TInstant::Max(), 0, true));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(1, 0, true, true, TInstant::Max(), 0, true));
                 break;
             case 20:
                 TEST_RESPONSE(MessageDiscoverResult, NODATA, 0, "");
@@ -2551,13 +2549,13 @@ class TTestBlobStorageProxyDiscoverTimeout : public TTestBlobStorageProxy {
                     "Unexpected " << (int)LastResponse.Message);
 
                 VERBOSE_COUT("Sending TEvDiscover, read body = true, expecting OK + data");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(1, 0, true, false, TInstant::Max(), 0, true));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(1, 0, true, false, TInstant::Max(), 0, true));
                 break;
             case 10:
                 TEST_RESPONSE(MessageDiscoverResult, TIMEOUT, 0, "");
 
                 VERBOSE_COUT("Sending TEvDiscover, read body = true, expecting OK + data");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(1, 0, true, true, TInstant::Max(), 0, true));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(1, 0, true, true, TInstant::Max(), 0, true));
                 break;
             case 20:
                 TEST_RESPONSE(MessageDiscoverResult, TIMEOUT, 0, "");
@@ -2618,7 +2616,7 @@ class TTestBlobStorageProxyLongTailDiscoverPut : public TTestBlobStorageProxy {
 
                 TLogoBlobID logoblobid(1, 0, 0, 0, testData.size(), 0);
                 VERBOSE_COUT(" Sending TEvPut");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, testData, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, testData, TInstant::Max()));
                 break;
             }
             case 10:
@@ -2627,7 +2625,7 @@ class TTestBlobStorageProxyLongTailDiscoverPut : public TTestBlobStorageProxy {
 
                 TLogoBlobID logoblobid(1, 0, 1, 0, testData2.size(), 0);
                 VERBOSE_COUT(" Sending TEvPut");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, testData2, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, testData2, TInstant::Max()));
                 break;
             }
             case 20:
@@ -2748,14 +2746,14 @@ class TTestBlobStorageProxyLongTailDiscover : public TTestBlobStorageProxy {
                     "Unexpected " << (int)LastResponse.Message);
 
                 VERBOSE_COUT("Sending TEvDiscover, read body = true, expecting OK + data");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(1, 0, true, false, TInstant::Max(), 0, true));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(1, 0, true, false, TInstant::Max(), 0, true));
                 break;
             case 10:
                 TEST_RESPONSE(MessageDiscoverResult, OK, 1, testData2);
 
 
                 VERBOSE_COUT("Sending TEvDiscover, read body = true, expecting OK + data");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(1, 0, true, true, TInstant::Max(), 0, true));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(1, 0, true, true, TInstant::Max(), 0, true));
                 break;
             case 20:
                 TEST_RESPONSE(MessageDiscoverResult, OK, 1, testData2);
@@ -2788,27 +2786,27 @@ class TTestBlobStorageProxyPartialGet : public TTestBlobStorageProxy {
                     "Unexpected " << (int)LastResponse.Message);
 
                 VERBOSE_COUT(" Sending TEvPut");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, testData, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, testData, TInstant::Max()));
                 break;
             case 10:
                 TEST_RESPONSE(MessagePutResult, OK, 0, "");
 
                 VERBOSE_COUT(" Sending TEvGet shift 7 size 11");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvGet(logoblobid, 7, 11, TInstant::Max(),
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvGet>(logoblobid, 7, 11, TInstant::Max(),
                             NKikimrBlobStorage::EGetHandleClass::FastRead));
                 break;
             case 20:
                 TEST_RESPONSE(MessageGetResult, OK, 1, TString(testData, 7, 11));
 
                 VERBOSE_COUT(" Sending TEvGet shift 0 size 11");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvGet(logoblobid, 0, 11, TInstant::Max(),
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvGet>(logoblobid, 0, 11, TInstant::Max(),
                             NKikimrBlobStorage::EGetHandleClass::FastRead));
                 break;
             case 30:
                 TEST_RESPONSE(MessageGetResult, OK, 1, TString(testData, 0, 11));
 
                 VERBOSE_COUT(" Sending TEvGet shift 7 size 0");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvGet(logoblobid, 7, 0, TInstant::Max(),
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvGet>(logoblobid, 7, 0, TInstant::Max(),
                             NKikimrBlobStorage::EGetHandleClass::FastRead));
                 break;
             case 40:
@@ -2843,7 +2841,7 @@ class TTestEmptyRange : public TTestBlobStorageProxy {
                 TLogoBlobID from(1, 7/*generation*/, 0, 0, 0, 0);
                 TLogoBlobID to(1, 8/*generation*/, 0, 0, 0, 0);
                 VERBOSE_COUT(" Sending TEvRange, expecting 0");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvRange(1, from, to, true, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvRange>(1, from, to, true, TInstant::Max()));
                 break;
             }
             case 10:
@@ -2895,7 +2893,7 @@ class TTestBlobStorageProxyBasic1 : public TTestBlobStorageProxy {
                 // Get.
                 VERBOSE_COUT(" Sending TEvGet");
                 TLogoBlobID logoblobid(1/*tabletId*/, 0, 0, 0, testData.size(), 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvGet(logoblobid, 0, 0, TInstant::Max(),
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvGet>(logoblobid, 0, 0, TInstant::Max(),
                             NKikimrBlobStorage::EGetHandleClass::FastRead));
                 TestStep += 5;
                 return;
@@ -2908,7 +2906,7 @@ class TTestBlobStorageProxyBasic1 : public TTestBlobStorageProxy {
                 // Put.
                 TLogoBlobID logoblobid(1, 0, 0, 0, testData.size(), 0);
                 VERBOSE_COUT(" Sending TEvPut");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, testData, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, testData, TInstant::Max()));
                 break;
             }
             case 20:
@@ -2921,7 +2919,7 @@ class TTestBlobStorageProxyBasic1 : public TTestBlobStorageProxy {
                 // Get again.
                 TLogoBlobID logoblobid(1, 0, 0, 0, testData.size(), 0);
                 VERBOSE_COUT(" Sending TEvGet");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvGet(logoblobid, 0, 0, TInstant::Max(),
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvGet>(logoblobid, 0, 0, TInstant::Max(),
                             NKikimrBlobStorage::EGetHandleClass::FastRead));
                 break;
             }
@@ -2947,7 +2945,7 @@ class TTestBlobStorageProxyBasic1 : public TTestBlobStorageProxy {
                 ui32 iteration = (TestStep - 30)/10;
                 TLogoBlobID logoblobid(1, iteration + 3/*generation*/, 0, 0, testData.size(), 0);
                 VERBOSE_COUT(" Sending TEvPut");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, testData, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, testData, TInstant::Max()));
                 break;
             }
             case 70:
@@ -2972,7 +2970,7 @@ class TTestBlobStorageProxyBasic1 : public TTestBlobStorageProxy {
                 // Get.
                 TLogoBlobID logoblobid(1, iteration + 3/*generation*/, 0, 0, testData.size(), 0);
                 VERBOSE_COUT(" Sending TEvGet");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvGet(logoblobid, 0, 0, TInstant::Max(),
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvGet>(logoblobid, 0, 0, TInstant::Max(),
                             NKikimrBlobStorage::EGetHandleClass::FastRead));
                 break;
             }
@@ -2985,7 +2983,7 @@ class TTestBlobStorageProxyBasic1 : public TTestBlobStorageProxy {
                 TLogoBlobID from(1, 7/*generation*/, 0, 0, 0, 0);
                 TLogoBlobID to(1, 6/*generation*/, 0, 0, 0, 0);
                 VERBOSE_COUT(" Sending TEvRange, expecting 1");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvRange(1, from, to, true, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvRange>(1, from, to, true, TInstant::Max()));
                 break;
             }
             case 120:
@@ -2997,7 +2995,7 @@ class TTestBlobStorageProxyBasic1 : public TTestBlobStorageProxy {
                 TLogoBlobID from(1, 7/*generation*/, 0, 0, 0, 0);
                 TLogoBlobID to(1, 2/*generation*/, 0, 0, 0, 0);
                 VERBOSE_COUT(" Sending TEvRange, expecting 4");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvRange(1, from, to, true, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvRange>(1, from, to, true, TInstant::Max()));
                 break;
             }
             case 130:
@@ -3016,7 +3014,7 @@ class TTestBlobStorageProxyBasic1 : public TTestBlobStorageProxy {
                 TLogoBlobID from(1, 2/*generation*/, 0, 0, 0, 0);
                 TLogoBlobID to(1, 7/*generation*/, 0, 0, TLogoBlobID::MaxBlobSize, 0);
                 VERBOSE_COUT(" Sending TEvRange, expecting 4");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvRange(1, from, to, true, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvRange>(1, from, to, true, TInstant::Max()));
                 break;
             }
             case 140:
@@ -3035,7 +3033,7 @@ class TTestBlobStorageProxyBasic1 : public TTestBlobStorageProxy {
                 TLogoBlobID from(1, 7/*generation*/, 0, 0, 0, 0);
                 TLogoBlobID to(1, 8/*generation*/, 0, 0, TLogoBlobID::MaxBlobSize, 0);
                 VERBOSE_COUT(" Sending TEvRange, expecting 0");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvRange(1, from, to, true, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvRange>(1, from, to, true, TInstant::Max()));
                 break;
             }
             case 150:
@@ -3047,7 +3045,7 @@ class TTestBlobStorageProxyBasic1 : public TTestBlobStorageProxy {
                 TLogoBlobID from(1, 2/*generation*/, 0, 0, 0, 0);
                 TLogoBlobID to(1, 3/*generation*/, 0, 0, TLogoBlobID::MaxBlobSize, 0);
                 VERBOSE_COUT(" Sending TEvRange, expecting 1");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvRange(1, from, to, true, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvRange>(1, from, to, true, TInstant::Max()));
                 break;
             }
             case 160:
@@ -3093,7 +3091,7 @@ class TTestBlobStorageProxyBasic1 : public TTestBlobStorageProxy {
                 // Get again.
                 TLogoBlobID logoblobid(1, 0, 0, 0, testData.size(), 0);
                 VERBOSE_COUT(" Sending TEvGet shift 7 size 11");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvGet(logoblobid, 7, 11, TInstant::Max(),
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvGet>(logoblobid, 7, 11, TInstant::Max(),
                             NKikimrBlobStorage::EGetHandleClass::FastRead));
                 break;
             }
@@ -3105,7 +3103,7 @@ class TTestBlobStorageProxyBasic1 : public TTestBlobStorageProxy {
                 // Put.
                 TLogoBlobID logoblobid(1, 10/*generation*/, 0, 0, testData2.size(), 0);
                 VERBOSE_COUT(" Sending TEvPut");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, testData2, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, testData2, TInstant::Max()));
                 break;
             }
             case 220:
@@ -3115,7 +3113,7 @@ class TTestBlobStorageProxyBasic1 : public TTestBlobStorageProxy {
                     TEST_RESPONSE(MessagePutResult, OK, 0, "");
                 }
                 VERBOSE_COUT("Sending TEvDiscover, read body = true, expecting OK + data");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(1, 0, true, false, TInstant::Max(), 0, true));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(1, 0, true, false, TInstant::Max(), 0, true));
                 break;
             case 230:
                 if (Env->ShouldBeUndiscoverable) {
@@ -3124,7 +3122,7 @@ class TTestBlobStorageProxyBasic1 : public TTestBlobStorageProxy {
                     TEST_RESPONSE(MessageDiscoverResult, OK, 1, testData2);
                 }
                 VERBOSE_COUT("Sending TEvDiscover, read body = false, expecting OK");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(1, 0, false, false, TInstant::Max(), 0, true));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(1, 0, false, false, TInstant::Max(), 0, true));
                 break;
             case 240:
                 if (Env->ShouldBeUndiscoverable) {
@@ -3133,7 +3131,7 @@ class TTestBlobStorageProxyBasic1 : public TTestBlobStorageProxy {
                     TEST_RESPONSE(MessageDiscoverResult, OK, 1, "");
                 }
                 VERBOSE_COUT("Sending TEvDiscover, read body = true, expecting NODATA");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(2/*tabletId*/, 0, true, false, TInstant::Max(), 0, true));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(2/*tabletId*/, 0, true, false, TInstant::Max(), 0, true));
                 break;
             case 250:
                 if (Env->ShouldBeUndiscoverable) {
@@ -3142,7 +3140,7 @@ class TTestBlobStorageProxyBasic1 : public TTestBlobStorageProxy {
                     TEST_RESPONSE(MessageDiscoverResult, NODATA, 0, "");
                 }
                 VERBOSE_COUT("Sending TEvDiscover, read body = true, expecting OK + data");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(1, 0, true, true, TInstant::Max(), 0, true));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(1, 0, true, true, TInstant::Max(), 0, true));
                 break;
             case 260:
                 if (Env->ShouldBeUndiscoverable) {
@@ -3151,7 +3149,7 @@ class TTestBlobStorageProxyBasic1 : public TTestBlobStorageProxy {
                     TEST_RESPONSE(MessageDiscoverResult, OK, 1, testData2);
                 }
                 VERBOSE_COUT("Sending TEvDiscover, read body = false, expecting OK");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(1, 0, false, true, TInstant::Max(), 0, true));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(1, 0, false, true, TInstant::Max(), 0, true));
                 break;
             case 270:
                 if (Env->ShouldBeUndiscoverable) {
@@ -3160,7 +3158,7 @@ class TTestBlobStorageProxyBasic1 : public TTestBlobStorageProxy {
                     TEST_RESPONSE(MessageDiscoverResult, OK, 1, "");
                 }
                 VERBOSE_COUT("Sending TEvDiscover, read body = true, expecting NODATA");
-                ctx.Send(Proxy, new TEvBlobStorage::TEvDiscover(2/*tabletId*/, 0, true, true, TInstant::Max(), 0, true));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(2/*tabletId*/, 0, true, true, TInstant::Max(), 0, true));
                 break;
             case 280:
             {
@@ -3174,7 +3172,7 @@ class TTestBlobStorageProxyBasic1 : public TTestBlobStorageProxy {
                 memset(const_cast<char*>(putData.data()), 1, putData.size());
 
                 TLogoBlobID logoblobid(1, 11, 0, 0, putData.size(), 0);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvPut(logoblobid, putData, TInstant::Max()));
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, putData, TInstant::Max()));
                 break;
             }
             case 290:
@@ -3228,7 +3226,7 @@ class TTestGetMultipart : public TTestBlobStorageProxy {
                 ui32 blobSize = testData2.size();
                 Queries[0].Set(logoblobid, 0, blobSize / 4);
                 Queries[1].Set(logoblobid, 3 * blobSize / 4, blobSize / 4);
-                ctx.Send(Proxy, new TEvBlobStorage::TEvGet(Queries, 2, TInstant::Max(),
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvGet>(Queries, 2, TInstant::Max(),
                             NKikimrBlobStorage::EGetHandleClass::FastRead));
                 break;
             }
@@ -3480,11 +3478,11 @@ private:
 
         if (TestStep == 0) {
             TTestBlobStorageProxyForRequest::TestFSM(ctx);
-            ctx.Send(Proxy, new TEvBlobStorage::TEvPut(BlobId, Data, TInstant::Max()));
+            ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvPut>(BlobId, Data, TInstant::Max()));
         } else if (TestStep == 1) {
             TEST_RESPONSE_C(MessagePutResult, OK, 0, "", DropMaskContext);
             for (int i = 0; i < getCount; ++i) {
-                auto get = std::make_unique<TEvBlobStorage::TEvGet>(
+                auto get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(
                     BlobId, 0, 0, TInstant::Max(), NKikimrBlobStorage::AsyncRead);
                 auto* actor = CreateBlobStorageGroupGetRequest({
                     .Common = {
@@ -3542,7 +3540,7 @@ class TTestBlobStorageProxyBatchedPutRequestDoesNotContainAHugeBlob : public TTe
                 Batched[1] = GetPut(blobIds[1], Data2);
 
                 TMaybe<TGroupStat::EKind> kind = PutHandleClassToGroupStatKind(HandleClass);
-                ctx.Send(Proxy, new TEvExplicitMultiPut(TBlobStorageGroupMultiPutParameters{
+                ctx.Send(Proxy, NActors::NewEvent<TEvExplicitMultiPut>(TBlobStorageGroupMultiPutParameters{
                         .Common = {
                             .GroupInfo = BsInfo,
                             .GroupQueues = GroupQueues,
@@ -3579,9 +3577,9 @@ class TTestBlobStorageProxyBatchedPutRequestDoesNotContainAHugeBlob : public TTe
     }
 
     TEvBlobStorage::TEvPut::TPtr GetPut(TLogoBlobID id, const TString &data) {
-        std::unique_ptr<TEvBlobStorage::TEvPut> put = std::make_unique<TEvBlobStorage::TEvPut>(id, data,
+        std::unique_ptr<TEvBlobStorage::TEvPut> put = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(id, data,
                 TInstant::Max(), HandleClass, Tactic);
-        return static_cast<TEventHandle<TEvBlobStorage::TEvPut>*>(new IEventHandle(SelfId(), SelfId(), put.release()));
+        return static_cast<TEventHandle<TEvBlobStorage::TEvPut>*>(IEventHandle::Create(SelfId(), SelfId(), put.release()));
     }
 
     TEvBlobStorage::TEvPut::ETactic Tactic = TEvBlobStorage::TEvPut::TacticDefault;
@@ -4400,7 +4398,7 @@ public:
         EnableActorCallstack();
         try {
             VERBOSE_COUT("Sending TEvBoot to testproxy");
-            actorSystem1->Send(env->ProxyTestId, new TEvTablet::TEvBoot(1, 0, nullptr, TActorId(),
+            actorSystem1->Send(env->ProxyTestId, NActors::NewEvent<TEvTablet::TEvBoot>(1, 0, nullptr, TActorId(),
                         nullptr));
             VERBOSE_COUT("Done");
 

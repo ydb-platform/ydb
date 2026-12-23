@@ -1204,7 +1204,7 @@ namespace NKikimr {
                 queue->UpdateCounters();
             }
 
-            ctx.Schedule(Config->StatsUpdateInterval, new TEvTimeToUpdateStats);
+            ctx.Schedule(Config->StatsUpdateInterval, NActors::NewEvent<TEvTimeToUpdateStats>());
         }
 
         ////////////////////////////////////////////////////////////////////////
@@ -1334,7 +1334,7 @@ namespace NKikimr {
         }
 
         void DatabaseErrorHandle(TEvBlobStorage::TEvMonStreamQuery::TPtr& ev, const TActorContext& ctx) {
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes("ERROR"), 0, ev->Cookie);
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>("ERROR"), 0, ev->Cookie);
         }
 
         void DatabaseErrorHandle(TEvBlobStorage::TEvVCheckReadiness::TPtr& ev, const TActorContext& ctx) {
@@ -1346,7 +1346,7 @@ namespace NKikimr {
         }
 
         void DatabaseNotReadyHandle(TEvBlobStorage::TEvMonStreamQuery::TPtr& ev, const TActorContext& ctx) {
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes("NOT_READY"), 0, ev->Cookie);
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>("NOT_READY"), 0, ev->Cookie);
         }
 
         template <class TEventPtr>
@@ -1763,8 +1763,8 @@ namespace NKikimr {
                             Y_VERIFY_S(vdiskId == SelfVDiskId, VCtx->VDiskLogPrefix);
                             const TGroupId groupId = newInfo->GroupID;
                             const ui32 generation = newInfo->GroupGeneration;
-                            auto ev = std::make_unique<TEvBlobStorage::TEvUpdateGroupInfo>(groupId, generation, *newInfo->Group);
-                            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), ev.release());
+                            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()),
+                                NActors::NewEvent<TEvBlobStorage::TEvUpdateGroupInfo>(groupId, generation, *newInfo->Group));
                         } else {
                             return Reply(ev, ctx, NKikimrProto::RACE, "group generation mismatch", TAppData::TimeProvider->Now());
                         }
@@ -1983,11 +1983,11 @@ namespace NKikimr {
             const auto& prevVDiskId = std::exchange(SelfVDiskId, vdiskId);
 
             // forward message to Skeleton
-            ctx.Send(SkeletonId, new TEvVGenerationChange(vdiskId, info));
+            ctx.Send(SkeletonId, NActors::NewEvent<TEvVGenerationChange>(vdiskId, info));
 
             // notify whiteboard
             Send(NNodeWhiteboard::MakeNodeWhiteboardServiceId(SelfId().NodeId()),
-                new NNodeWhiteboard::TEvWhiteboard::TEvVDiskStateGenerationChange(prevVDiskId,
+                NActors::NewEvent<NNodeWhiteboard::TEvWhiteboard::TEvVDiskStateGenerationChange>(prevVDiskId,
                 SelfVDiskId.GroupGeneration, Config->BaseInfo.WhiteboardInstanceGuid));
         }
 
@@ -2025,7 +2025,7 @@ namespace NKikimr {
             // update status in NodeWarden
             const TActorId& warden = MakeBlobStorageNodeWardenID(SelfId().NodeId());
             const auto& base = Config->BaseInfo;
-            ctx.Send(warden, new TEvStatusUpdate(ctx.SelfID.NodeId(), base.PDiskId, base.VDiskSlotId,
+            ctx.Send(warden, NActors::NewEvent<TEvStatusUpdate>(ctx.SelfID.NodeId(), base.PDiskId, base.VDiskSlotId,
                 NKikimrBlobStorage::EVDiskStatus::ERROR, false));
             // drop messages in internal queues
             for (auto *q : {&IntQueueAsyncGets, &IntQueueFastGets, &IntQueueDiscover, &IntQueueLowGets, &IntQueueLogPuts,
@@ -2112,7 +2112,7 @@ namespace NKikimr {
         }
 
         void HandleCommenceRepl(const TActorContext& /*ctx*/) {
-            TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvCommenceRepl, 0, SkeletonId, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvCommenceRepl, 0, SkeletonId, SelfId(), nullptr, 0));
         }
 
         void Handle(TEvReportScrubStatus::TPtr ev, const TActorContext& ctx) {
@@ -2430,12 +2430,12 @@ namespace NKikimr {
                         {"queueName", queue->Name},
                         {"marker", "BSVSF08"});
                     TActorId wardenId = MakeBlobStorageNodeWardenID(SelfId().NodeId());
-                    ctx.Send(wardenId, new TEvBlobStorage::TEvAskRestartVDisk(
+                    ctx.Send(wardenId, NActors::NewEvent<TEvBlobStorage::TEvAskRestartVDisk>(
                             Config->BaseInfo.PDiskId, SelfVDiskId));
                     return;
                 }
             }
-            Schedule(StuckQueueCheckPeriod, new TEvents::TEvWakeup);
+            Schedule(StuckQueueCheckPeriod, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         STRICT_STFUNC(StateFunc,
@@ -2650,7 +2650,7 @@ namespace NKikimr {
             VDiskCountersBase.Regular->RemoveSubgroupChain(CountersChain);
             VDiskCountersBase.Extended->RemoveSubgroupChain(CountersChain);
             VDiskSpaceReportCountersBase->RemoveSubgroupChain(CountersChain);
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Gone, 0,
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Gone, 0,
                 MakeBlobStorageNodeWardenID(SelfId().NodeId()), SelfId(), nullptr, 0));
             TActorBootstrapped::PassAway();
         }

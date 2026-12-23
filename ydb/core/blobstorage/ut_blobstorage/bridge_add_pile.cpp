@@ -269,7 +269,7 @@ Y_UNIT_TEST_SUITE(BridgeAddPile) {
             UNIT_ASSERT_VALUES_EQUAL(member.GetGroupId(), backup->GetGroupId());
             const auto deadline = env.Runtime->GetClock() + TDuration::Seconds(30);
             env.Runtime->WrapInActorContext(edge, [&] {
-                auto get = std::make_unique<TEvBlobStorage::TEvGet>(blobId, 1, 3, deadline, NKikimrBlobStorage::FastRead);
+                auto get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(blobId, 1, 3, deadline, NKikimrBlobStorage::FastRead);
                 get->ForceGroupGeneration = member.GetGroupGeneration();
                 SendToBSProxy(edge, member.GetGroupId(), get.release());
             });
@@ -314,7 +314,7 @@ Y_UNIT_TEST_SUITE(BridgeAddPile) {
             for (ui32 nodeId = backupNode; nodeId <= LastThirdPileNodeId; ++nodeId) {
                 const auto local = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
                 const auto warden = MakeBlobStorageNodeWardenID(nodeId);
-                env.Runtime->Send(new IEventHandle(warden, local, new TEvNodeWardenQueryStorageConfig(true)), nodeId);
+                env.Runtime->Send(IEventHandle::Create(warden, local, NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true)), nodeId);
                 for (;;) {
                     const auto reply = env.WaitForEdgeActorEvent<TEvNodeWardenStorageConfig>(local, false, deadline);
                     UNIT_ASSERT_C(reply && reply->Get()->Config, "No failover configuration on node " << nodeId);
@@ -344,7 +344,7 @@ Y_UNIT_TEST_SUITE(BridgeAddPile) {
                         break;
                     }
                 }
-                env.Runtime->Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, warden, local, nullptr, 0), nodeId);
+                env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, warden, local, nullptr, 0), nodeId);
             }
         };
         waitForBackupConfig(next);
@@ -451,7 +451,7 @@ Y_UNIT_TEST_SUITE(BridgeAddPile) {
         const auto reader = env.Runtime->AllocateEdgeActor(readerNode, __FILE__, __LINE__);
         const auto readDeadline = env.Runtime->GetClock() + TDuration::Minutes(2);
         env.Runtime->WrapInActorContext(reader, [&] {
-            SendToBSProxy(reader, groupId, new TEvBlobStorage::TEvGet(blobId, 0, 0, readDeadline,
+            SendToBSProxy(reader, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(blobId, 0, 0, readDeadline,
                 NKikimrBlobStorage::FastRead));
         });
         const auto coldRead = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(reader, true, readDeadline);
@@ -471,7 +471,7 @@ Y_UNIT_TEST_SUITE(BridgeAddPile) {
             const auto reader = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
             const auto deadline = env.Runtime->GetClock() + TDuration::Seconds(30);
             env.Runtime->WrapInActorContext(reader, [&] {
-                auto* request = new TEvBlobStorage::TEvGet(recoveryId, 0, 0, deadline, NKikimrBlobStorage::FastRead);
+                auto* request = NActors::NewEvent<TEvBlobStorage::TEvGet>(recoveryId, 0, 0, deadline, NKikimrBlobStorage::FastRead);
                 request->ForceGroupGeneration = generation;
                 SendToBSProxy(reader, targetGroup, request);
             });
@@ -966,7 +966,7 @@ Y_UNIT_TEST_SUITE(BridgeAddPile) {
                 const auto& request = ev->Get<TEvBlobStorage::TEvControllerConfigRequest>()->Record.GetRequest();
                 if (request.CommandSize() == 1 && request.GetCommand(0).HasQueryBaseConfig()) {
                     breakPipe = false;
-                    env.Runtime->Send(new IEventHandle(TEvents::TSystem::PoisonPill, 0, ev->GetRecipientRewrite(), {},
+                    env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::PoisonPill, 0, ev->GetRecipientRewrite(), {},
                         nullptr, 0), nodeId);
                     return false;
                 }

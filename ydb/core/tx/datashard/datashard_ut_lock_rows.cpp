@@ -2529,6 +2529,48 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         UNIT_ASSERT_LE(maxDataBytes, 5_MB + 3 * maxPageBytes);
     }
 
+    Y_UNIT_TEST(LockRowsOnDroppingShardReturnsWrongShardState) {
+        TPortManager pm;
+
+        auto [runtime, server, sender] = TestCreateServer(pm);
+
+        UNIT_ASSERT_VALUES_EQUAL(
+            KqpSchemeExec(runtime, R"(
+                CREATE TABLE `/Root/table` (key int, value int, PRIMARY KEY (key));
+            )"),
+            "SUCCESS");
+
+        const auto tableId = ResolveTableId(server, sender, "/Root/table");
+        const auto shards = GetTableShards(server, sender, "/Root/table");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
+
+        const ui64 shard = shards.at(0);
+        const TActorId shardActor = ResolveTablet(runtime, shard);
+        TTestPipe pipe(runtime, shard);
+        TLockHandle lock(123, runtime.GetActorSystem(0));
+        TLockRowsHelper lockRows(runtime, pipe);
+
+        // Pause the planned drop before the shard advances to PreOffline.
+        TBlockEvents<IEventHandle> blockedProgress(runtime,
+            [&](const TAutoPtr<IEventHandle>& ev) {
+                return ev->GetRecipientRewrite() == shardActor &&
+                    ev->GetTypeRewrite() == EventSpaceBegin(TKikimrEvents::ES_PRIVATE) + 0;
+            });
+
+        const ui64 dropTxId = AsyncDropTable(server, sender, "/Root", "table");
+        runtime.WaitFor("drop reached the shard", [&]{ return blockedProgress.size() >= 1; });
+
+        const auto requestId = lockRows.SendRequest(lock, tableId, TKeysBuilder().Add(1).Build());
+        const auto result = lockRows.ExpectResult(requestId, NKikimrDataEvents::TEvLockRowsResult::STATUS_WRONG_SHARD_STATE);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetIssues().size(), 1);
+        const auto& issue = result->Record.GetIssues(0).message();
+        UNIT_ASSERT_C(issue.Contains("is in process of drop"), issue);
+        UNIT_ASSERT_C(!issue.Contains("pre/offline state"), issue);
+
+        blockedProgress.Unblock();
+        WaitTxNotification(server, sender, dropTxId);
+    }
+
     Y_UNIT_TEST(RequestCancelledOnSplit) {
         TPortManager pm;
 

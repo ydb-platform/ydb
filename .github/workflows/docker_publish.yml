@@ -9,12 +9,7 @@ on:
         type: string
         required: true
         default: main
-        description: "Git branch/tag revision to build ydbd"
-      cli_git_ref:
-        type: string
-        required: true
-        default: main
-        description: "Git branch/tag revision to build CLI"
+        description: "Git branch/tag to build ydbd with the client subcommand"
       local_ydb_git_ref:
         type: string
         required: true
@@ -24,7 +19,7 @@ on:
         type: string
         required: true
         default: main
-        description: "Git branch for getting Dockerfile"
+        description: "Git branch with a Dockerfile that uses ydbd client"
       image_tag:
         type: string
         required: true
@@ -73,13 +68,6 @@ jobs:
         working-directory: ydbd
         run: |
           echo "SHA=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
-
-      - name: Checkout repository for build CLI
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ inputs.cli_git_ref || 'main' }}
-          path: cli
-          persist-credentials: false
 
       - name: Checkout repository for build local_ydb binary
         uses: actions/checkout@v5

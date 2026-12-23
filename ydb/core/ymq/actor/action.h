@@ -188,11 +188,6 @@ protected:
         return *TablesFormat_;
     }
 
-    virtual bool IsTopicCreated() const {
-        Y_ABORT_UNLESS(TopicCreated_);
-        return *TopicCreated_;
-    }
-
     virtual void DoStart() { }
 
     virtual void DoFinish() { }

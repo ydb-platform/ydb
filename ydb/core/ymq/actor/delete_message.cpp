@@ -1,6 +1,5 @@
 #include "action.h"
 #include "error.h"
-#include "executor.h"
 #include "log.h"
 #include "params.h"
 
@@ -9,18 +8,20 @@
 #include <ydb/core/persqueue/public/mlp/mlp.h>
 #include <ydb/core/ymq/base/helpers.h>
 #include <ydb/core/ymq/base/limits.h>
-#include <ydb/core/ymq/proto/records.pb.h>
 
-#include <util/generic/hash.h>
 #include <util/generic/map.h>
-
-using NKikimr::NClient::TValue;
 
 namespace NKikimr::NSQS {
 
 class TDeleteMessageActor
     : public TActionActor<TDeleteMessageActor>
 {
+    enum class EDeleteStatus {
+        OK,
+        NotFound,
+        Failed,
+    };
+
 public:
     TDeleteMessageActor(const NKikimrClient::TSqsRequest& sourceSqsRequest, bool isBatch, THolder<IReplyCallback> cb)
         : TActionActor(sourceSqsRequest, isBatch ? EAction::DeleteMessageBatch : EAction::DeleteMessage, std::move(cb))
@@ -50,7 +51,6 @@ public:
 private:
     void AppendEntry(const TDeleteMessageRequest& entry, TDeleteMessageResponse* resp, size_t requestIndexInBatch) {
         try {
-            // Validate
             TReceipt receipt;
             if (!TryDecodeReceiptHandle(entry.GetReceiptHandle(), receipt)) {
                 RLOG_SQS_WARN("Failed to decode receipt handle " << entry.GetReceiptHandle());
@@ -65,7 +65,6 @@ private:
 
             const NPQ::NMLP::TMessageId messageId(static_cast<ui32>(receipt.GetShard()), receipt.GetOffset());
             MLPEntries_.push_back({messageId, requestIndexInBatch});
-
             MLPRequest_.Messages.push_back(messageId);
         } catch (...) {
             RLOG_SQS_WARN("Failed to process receipt handle " << entry.GetReceiptHandle() << ": " << CurrentExceptionMessage());
@@ -73,19 +72,14 @@ private:
         }
     }
 
-    void ProcessAnswer(TDeleteMessageResponse* resp, const TSqsEvents::TEvDeleteMessageBatchResponse::EDeleteMessageStatus& status) {
+    void ProcessAnswer(TDeleteMessageResponse* resp, EDeleteStatus status) {
         switch (status) {
-            case TSqsEvents::TEvDeleteMessageBatchResponse::EDeleteMessageStatus::OK: {
+            case EDeleteStatus::OK:
+            case EDeleteStatus::NotFound:
                 break;
-            }
-            case TSqsEvents::TEvDeleteMessageBatchResponse::EDeleteMessageStatus::NotFound: {
-                // ignore missing handle just like proper SQS does
-                break;
-            }
-            case TSqsEvents::TEvDeleteMessageBatchResponse::EDeleteMessageStatus::Failed: {
+            case EDeleteStatus::Failed:
                 MakeError(resp, NErrors::INTERNAL_FAILURE);
                 break;
-            }
         }
     }
 
@@ -95,7 +89,6 @@ private:
 
     void DoAction() override {
         Become(&TThis::StateFunc);
-        ShardInfo_.resize(Shards_);
 
         if (IsBatch_) {
             for (size_t i = 0, size = BatchRequest().EntriesSize(); i < size; ++i) {
@@ -108,26 +101,15 @@ private:
             AppendEntry(Request(), Response_.MutableDeleteMessage(), 0);
         }
 
-        if (RequestsToLeader_) {
-            Y_ABORT_UNLESS(RequestsToLeader_ <= Shards_);
-            for (auto& shardInfo : ShardInfo_) {
-                if (shardInfo.Request_) {
-                    Send(QueueLeader_, shardInfo.Request_.Release());
-                }
-            }
-        }
-
         if (!MLPRequest_.Messages.empty()) {
             MLPRequest_.DatabasePath = GetDatabaseName();
             MLPRequest_.TopicName = GetTopicName();
             MLPRequest_.Consumer = ConsumerName;
-
             Register(NPQ::NMLP::CreateCommitter(SelfId(), std::move(MLPRequest_)));
-
-            ++RequestsToLeader_;
+            WaitingForCommit_ = true;
         }
 
-        if (!RequestsToLeader_) {
+        if (!WaitingForCommit_) {
             SendReplyAndDie();
         }
     }
@@ -139,35 +121,11 @@ private:
     STATEFN(StateFunc) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvWakeup, HandleWakeup);
-            hFunc(TSqsEvents::TEvDeleteMessageBatchResponse, HandleDeleteMessageBatchResponse);
             hFunc(NPQ::NMLP::TEvChangeResponse, Handle);
         }
     }
 
-    void HandleDeleteMessageBatchResponse(TSqsEvents::TEvDeleteMessageBatchResponse::TPtr& ev) {
-        if (IsBatch_) {
-            Y_ABORT_UNLESS(ev->Get()->Shard < Shards_);
-            const auto& shardInfo = ShardInfo_[ev->Get()->Shard];
-            Y_ABORT_UNLESS(ev->Get()->Statuses.size() == shardInfo.RequestToReplyIndexMapping_.size());
-            for (size_t i = 0, size = ev->Get()->Statuses.size(); i < size; ++i) {
-                const size_t entryIndex = shardInfo.RequestToReplyIndexMapping_[i];
-                Y_ABORT_UNLESS(entryIndex < Response_.GetDeleteMessageBatch().EntriesSize());
-                ProcessAnswer(Response_.MutableDeleteMessageBatch()->MutableEntries(entryIndex), ev->Get()->Statuses[i].Status);
-            }
-        } else {
-            Y_ABORT_UNLESS(RequestsToLeader_ == 1);
-            Y_ABORT_UNLESS(ev->Get()->Statuses.size() == 1);
-            ProcessAnswer(Response_.MutableDeleteMessage(), ev->Get()->Statuses[0].Status);
-        }
-
-        --RequestsToLeader_;
-        if (RequestsToLeader_ == 0) {
-            SendReplyAndDie();
-        }
-    }
-
     void Handle(NPQ::NMLP::TEvChangeResponse::TPtr& ev) {
-        // Response messages are grouped by partition, not in request order.
         TMap<std::pair<ui32, ui64>, NPQ::NMLP::EOperationResult> results;
         if (ev->Get()->Status == Ydb::StatusIds::SUCCESS) {
             for (const auto& message : ev->Get()->Messages) {
@@ -178,16 +136,16 @@ private:
         auto status = [&](const NPQ::NMLP::TMessageId& messageId) {
             const auto it = results.find(std::pair(messageId.PartitionId, messageId.Offset));
             if (it == results.end()) {
-                return TSqsEvents::TEvDeleteMessageBatchResponse::EDeleteMessageStatus::Failed;
+                return EDeleteStatus::Failed;
             }
             switch (it->second) {
                 case NPQ::NMLP::EOperationResult::Success:
-                    return TSqsEvents::TEvDeleteMessageBatchResponse::EDeleteMessageStatus::OK;
+                    return EDeleteStatus::OK;
                 case NPQ::NMLP::EOperationResult::NotFound:
-                    return TSqsEvents::TEvDeleteMessageBatchResponse::EDeleteMessageStatus::NotFound;
+                    return EDeleteStatus::NotFound;
                 case NPQ::NMLP::EOperationResult::NotInFlight:
                 case NPQ::NMLP::EOperationResult::Failed:
-                    return TSqsEvents::TEvDeleteMessageBatchResponse::EDeleteMessageStatus::Failed;
+                    return EDeleteStatus::Failed;
             }
             Y_UNREACHABLE();
         };
@@ -195,7 +153,7 @@ private:
         ui32 deletedCount = 0;
         for (const auto& [messageId, entryIndex] : MLPEntries_) {
             const auto messageStatus = status(messageId);
-            if (messageStatus == TSqsEvents::TEvDeleteMessageBatchResponse::EDeleteMessageStatus::OK) {
+            if (messageStatus == EDeleteStatus::OK) {
                 ++deletedCount;
             }
             if (IsBatch_) {
@@ -212,11 +170,7 @@ private:
 
         ReportTopicDeleteMetricsToPqrb(ev->Get()->BalancerTabletId, deletedCount);
         SetBalancerTabletId(ev->Get()->BalancerTabletId);
-
-        --RequestsToLeader_;
-        if (RequestsToLeader_ == 0) {
-            SendReplyAndDie();
-        }
+        SendReplyAndDie();
     }
 
     void ReportTopicDeleteMetricsToPqrb(ui64 balancerTabletId, ui32 deletedCount) {
@@ -240,13 +194,7 @@ private:
 
 private:
     const bool IsBatch_;
-
-    struct TShardInfo {
-        std::vector<size_t> RequestToReplyIndexMapping_;
-        THolder<TSqsEvents::TEvDeleteMessageBatch> Request_; // actual when processing initial request, then nullptr
-    };
-    size_t RequestsToLeader_ = 0;
-    std::vector<TShardInfo> ShardInfo_;
+    bool WaitingForCommit_ = false;
     NPQ::NMLP::TCommitterSettings MLPRequest_;
     struct TMLPEntry {
         NPQ::NMLP::TMessageId MessageId;

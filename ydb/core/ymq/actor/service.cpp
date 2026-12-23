@@ -120,7 +120,7 @@ struct TSqsService::TQueueInfo : public TAtomicRefCount<TQueueInfo> {
 
     void LocalLeaderWayMoved() const {
         if (LocalLeader_) {
-            TActivationContext::Send(new IEventHandle(LocalLeader_, SelfId(), new TSqsEvents::TEvForceReloadState()));
+            TActivationContext::Send(new IEventHandle(LocalLeader_, SelfId(), new TSqsEvents::TEvClearQueueAttributesCache()));
         }
     }
 
@@ -473,7 +473,6 @@ STATEFN(TSqsService::StateFunc) {
         hFunc(TSqsEvents::TEvDeferredTopicCreationResult, HandleDeferredTopicCreationResult);
         hFunc(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult, HandleDescribeSchemeResult);
         hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
-        hFunc(TSqsEvents::TEvReloadStateRequest, HandleReloadStateRequest);
         hFunc(TSqsEvents::TEvNodeTrackerSubscriptionStatus, HandleNodeTrackingSubscriptionStatus);
         hFunc(TSqsEvents::TEvGetConfiguration, HandleGetConfiguration);
         hFunc(TSqsEvents::TEvSqsRequest, HandleSqsRequest);
@@ -930,19 +929,6 @@ TSqsService::TUserInfoPtr TSqsService::GetUserOrWait(TAutoPtr<TEvent>& ev) {
     return userIt->second;
 }
 
-void TSqsService::HandleReloadStateRequest(TSqsEvents::TEvReloadStateRequest::TPtr& ev) {
-    const auto userIt = Users_.find(ev->Get()->Record.GetTarget().GetUserName());
-    if (userIt != Users_.end()) {
-        auto queueIt = userIt->second->Queues_.find(ev->Get()->Record.GetTarget().GetQueueName());
-        if (queueIt != userIt->second->Queues_.end()) {
-            if (queueIt->second->LocalLeader_) {
-                Send(ev->Forward(queueIt->second->LocalLeader_));
-                return;
-            }
-        }
-    }
-}
-
 void TSqsService::HandleNodeTrackingSubscriptionStatus(TSqsEvents::TEvNodeTrackerSubscriptionStatus::TPtr& ev) {
     ui64 subscriptionId = ev->Get()->SubscriptionId;
     auto it = QueuePerNodeTrackingSubscription.find(subscriptionId);
@@ -1064,36 +1050,9 @@ void TSqsService::HandleQueuesList(TSqsEvents::TEvQueuesList::TPtr& ev) {
             }
         }
 
-        NotifyLocalDeadLetterQueuesLeaders(ev->Get()->SortedQueues);
     } else {
         for (const auto& [userName, user] : Users_) {
             AnswerErrorToRequests(user);
-        }
-    }
-}
-
-void TSqsService::NotifyLocalDeadLetterQueuesLeaders(const std::vector<TSqsEvents::TEvQueuesList::TQueueRecord>& sortedQueues) const {
-    using TKnownDeadLetterQueues = THashMap<TString, THashSet<std::pair<TString, TString>>>;
-
-    TKnownDeadLetterQueues knownDlqs;
-    for (const auto& queueRecord : sortedQueues) {
-        if (queueRecord.DlqName) {
-            knownDlqs[queueRecord.UserName].insert(std::make_pair(queueRecord.DlqName, queueRecord.FolderId)); // account -> custom name + folder id pair
-        }
-    }
-
-    for (const auto& [account, dlqs] : knownDlqs) {
-        auto accountIt = Users_.find(account);
-        if (accountIt != Users_.end()) {
-            for (const auto& customNameAndFolderPair : dlqs) {
-                auto queueInfoIt = accountIt->second->QueueByNameAndFolder_.find(customNameAndFolderPair);
-                if (queueInfoIt != accountIt->second->QueueByNameAndFolder_.end()) {
-                    const auto& queueInfo = *queueInfoIt->second;
-                    if (queueInfo.LocalLeader_) {
-                        Send(queueInfo.LocalLeader_, new TSqsEvents::TEvDeadLetterQueueNotification);
-                    }
-                }
-            }
         }
     }
 }

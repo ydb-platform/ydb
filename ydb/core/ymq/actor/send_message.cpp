@@ -1,6 +1,5 @@
 #include "action.h"
 #include "error.h"
-#include "executor.h"
 #include "log.h"
 #include "params.h"
 
@@ -14,13 +13,8 @@
 #include <ydb/core/ymq/base/limits.h>
 #include <ydb/core/ymq/base/utils.h>
 #include <ydb/core/ymq/actor/sha256.h>
-#include <ydb/core/ymq/proto/records.pb.h>
-
-#include <ydb/public/lib/value/value.h>
 
 #include <library/cpp/digest/md5/md5.h>
-
-using NKikimr::NClient::TValue;
 
 namespace NKikimr::NSQS {
 
@@ -257,72 +251,8 @@ private:
         }
     }
 
-    // coverity[var_deref_model]: false positive
-    void DoActionTableImplementation() {
-        Become(&TThis::StateFunc);
-
-        const bool isFifo = IsFifoQueue();
-        THolder<TSqsEvents::TEvSendMessageBatch> req;
-        for (size_t i = 0, size = IsBatch_ ? BatchRequest().EntriesSize() : 1; i < size; ++i) {
-            auto* currentRequest = IsBatch_ ? &BatchRequest().GetEntries(i) : &Request();
-            auto* currentResponse = IsBatch_ ? Response_.MutableSendMessageBatch()->AddEntries() : Response_.MutableSendMessage();
-
-            currentResponse->SetId(currentRequest->GetId());
-            if (!ValidateSingleRequest(*currentRequest, currentResponse)) {
-                continue;
-            }
-
-            TString deduplicationId;
-            if (isFifo) {
-                try {
-                    deduplicationId = GetDeduplicationMessageId(*currentRequest);
-                } catch (const std::exception& ex) {
-                    RLOG_SQS_ERROR("Failed to calculate SHA-256 of message body: " << ex.what());
-                    MakeError(currentResponse, NErrors::INTERNAL_FAILURE);
-                    continue;
-                }
-            }
-
-            if (!req) {
-                req = MakeHolder<TSqsEvents::TEvSendMessageBatch>();
-                req->RequestId = RequestId_;
-                req->SenderId = UserSID_;
-                req->Messages.reserve(size);
-            }
-            RequestToReplyIndexMapping_.push_back(i);
-            req->Messages.emplace_back();
-            auto& messageReq = req->Messages.back();
-            messageReq.MessageId = CreateGuidAsString();
-            messageReq.Body = currentRequest->GetMessageBody();
-            messageReq.Delay = GetDelay(*currentRequest);
-            messageReq.DeduplicationId = std::move(deduplicationId);
-            messageReq.MessageGroupId = currentRequest->GetMessageGroupId();
-
-            {
-                TMessageAttributeList attrs;
-                for (const auto& a : currentRequest->GetMessageAttributes()) {
-                    attrs.AddAttributes()->CopyFrom(a);
-                }
-                messageReq.Attributes = ProtobufToString(attrs);
-            }
-        }
-
-        if (req) {
-            Send(QueueLeader_, req.Release());
-        } else {
-            SendReplyAndDie();
-        }
-    }
-
-
     TString DoGetQueueName() const override {
         return IsBatch_ ? BatchRequest().GetQueueName() : Request().GetQueueName();
-    }
-
-    static TString ProtobufToString(const NProtoBuf::Message& proto) {
-        TString ret;
-        Y_PROTOBUF_SUPPRESS_NODISCARD proto.SerializeToString(&ret);
-        return ret;
     }
 
 private:
@@ -330,7 +260,6 @@ private:
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvWakeup,         HandleWakeup);
             hFunc(NPQ::NMLP::TEvWriteResponse, Handle);
-            hFunc(TSqsEvents::TEvSendMessageBatchResponse, HandleSendResponseTableImplementation);
         }
     }
 
@@ -428,33 +357,6 @@ private:
         ReportTopicSendCounters();
         SetBalancerTabletId(response->BalancerTabletId);
         ReportTopicSendMetricsToPqrb(response->BalancerTabletId);
-        SendReplyAndDie();
-    }
-
-    void HandleSendResponseTableImplementation(TSqsEvents::TEvSendMessageBatchResponse::TPtr& ev) {
-        const bool isFifo = IsFifoQueue();
-        for (size_t i = 0, size = ev->Get()->Statuses.size(); i < size; ++i) {
-            const auto& status = ev->Get()->Statuses[i];
-            Y_ABORT_UNLESS(!IsBatch_ || RequestToReplyIndexMapping_[i] < BatchRequest().EntriesSize());
-            auto* currentResponse = IsBatch_ ? Response_.MutableSendMessageBatch()->MutableEntries(RequestToReplyIndexMapping_[i]) : Response_.MutableSendMessage();
-            auto* currentRequest = IsBatch_ ? &BatchRequest().GetEntries(RequestToReplyIndexMapping_[i]) : &Request();
-            if (status.Status == TSqsEvents::TEvSendMessageBatchResponse::ESendMessageStatus::OK
-                || status.Status == TSqsEvents::TEvSendMessageBatchResponse::ESendMessageStatus::AlreadySent) {
-                currentResponse->SetMessageId(status.MessageId);
-                if (isFifo) {
-                    currentResponse->SetSequenceNumber(status.SequenceNumber);
-                }
-                currentResponse->SetMD5OfMessageBody(MD5::Calc(currentRequest->GetMessageBody()));
-                if (currentRequest->MessageAttributesSize() > 0) {
-                    const TString md5 = CalcMD5OfMessageAttributes(currentRequest->GetMessageAttributes());
-                    currentResponse->SetMD5OfMessageAttributes(md5);
-                    RLOG_SQS_DEBUG("Calculating MD5 of message attributes. Request: " << *currentRequest << "\nMD5 of message attributes: " << md5);
-                }
-            } else {
-                MakeError(currentResponse, NErrors::INTERNAL_FAILURE);
-            }
-        }
-
         SendReplyAndDie();
     }
 

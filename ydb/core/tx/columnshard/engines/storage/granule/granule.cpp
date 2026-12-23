@@ -384,8 +384,13 @@ void TGranuleMeta::InsertPortionOnComplete(const std::shared_ptr<TPortionDataAcc
 void TGranuleMeta::CommitPortionOnExecute(
     NTabletFlatExecutor::TTransactionContext& txc, const TInsertWriteId insertWriteId, const TSnapshot& snapshot) const {
     auto it = InsertedPortions.find(insertWriteId);
+<<<<<<< HEAD
     AFL_VERIFY(it != InsertedPortions.end());
     it->second->SetCommitSnapshot(snapshot);
+=======
+    YDB_LOG_VERIFY(it != InsertedPortions.end());
+    it->second->Commit(snapshot);
+>>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
     TDbWrapper wrapper(txc.DB, nullptr);
     it->second->CommitToDatabase(wrapper);
 }
@@ -410,8 +415,13 @@ void TGranuleMeta::CommitImmediateOnExecute(NTabletFlatExecutor::TTransactionCon
     AFL_VERIFY(portionImpl->GetPortionType() == EPortionType::Written);
     auto writtenPortion = std::static_pointer_cast<TWrittenPortionInfo>(portionImpl);
 
+<<<<<<< HEAD
     AFL_VERIFY(!InsertedPortions.contains(writtenPortion->GetInsertWriteId()));
     writtenPortion->SetCommitSnapshot(snapshot);
+=======
+    YDB_LOG_VERIFY(!InsertedPortions.contains(writtenPortion->GetInsertWriteId()));
+    writtenPortion->Commit(snapshot);
+>>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
     TDbWrapper wrapper(txc.DB, nullptr);
     portion.SaveToDatabase(wrapper, firstPKColumnId, false);
 }

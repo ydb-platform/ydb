@@ -217,6 +217,7 @@ public:
     }
 
     void FinalizePortionConstructor(const TSnapshot& finalizationSnapshot) {
+<<<<<<< HEAD
         AFL_VERIFY(!!PortionConstructor);
         AFL_VERIFY(!PortionResult);
         if (PortionConstructor->MutablePortionConstructor().GetType() == EPortionType::Compacted) {
@@ -226,6 +227,14 @@ public:
             } else {
                 AFL_VERIFY(cPortion->GetAppearanceSnapshot()->Valid());
             }
+=======
+        YDB_LOG_VERIFY(!!PortionConstructor);
+        YDB_LOG_VERIFY(!PortionResult);
+        auto& portion = PortionConstructor->MutablePortionConstructor();
+        if (portion.GetType() == EPortionType::Compacted) {
+            // A rewrite preserves row versions, but the replacement portion first appears at rewrite commit.
+            static_cast<TCompactedPortionInfoConstructor&>(portion).SetAppearanceSnapshot(finalizationSnapshot);
+>>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
         }
         PortionResult = PortionConstructor->Build(true);
         PortionConstructor.reset();

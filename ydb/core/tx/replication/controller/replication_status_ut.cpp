@@ -133,6 +133,20 @@ Y_UNIT_TEST_SUITE(ReplicationStatus) {
         UNIT_ASSERT(!replication->RegisterDropRequest());
     }
 
+    Y_UNIT_TEST(ShouldReturnToPausedWhenRetried) {
+        // given
+        const auto replication = MakeReplication(EState::Paused, EState::Paused);
+        replication->RegisterError("failure");
+
+        // when
+        UNIT_ASSERT(!replication->RegisterRetryRequest());
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), EStatus::Paused);
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetState(), EState::Paused);
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetIssue(), "");
+    }
+
     Y_UNIT_TEST(ShouldRunRequestAfterError) {
         // given
         const auto replication = MakeReplication(EState::Error, EState::Ready);

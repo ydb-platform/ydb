@@ -232,6 +232,7 @@ public:
     std::optional<TString> RegisterStandByRequest();
     std::optional<TString> RegisterDoneRequest();
     std::optional<TString> RegisterDropRequest();
+    std::optional<TString> RegisterRetryRequest();
     std::optional<TString> RegisterError(const TString& issue);
     std::optional<TString> RegisterTargetsAltered();
     EStatus GetStatus() const;

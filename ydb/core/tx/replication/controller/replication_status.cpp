@@ -93,6 +93,15 @@ std::optional<TString> TReplication::RegisterDropRequest() {
     return std::nullopt;
 }
 
+std::optional<TString> TReplication::RegisterRetryRequest() {
+    SetState(EState::Paused);
+    if (Status != EStatus::Error && Status != EStatus::Paused) {
+        return MakeStatusError(Status, EStatus::Paused);
+    }
+    Status = EStatus::Paused;
+    return std::nullopt;
+}
+
 std::optional<TString> TReplication::RegisterError(const TString& issue) {
     SetState(EState::Error, issue);
     if (Status == EStatus::Done || Status == EStatus::Removing) {

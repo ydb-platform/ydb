@@ -72,8 +72,7 @@ bool RetryPausedBootstrap(
     // A public config ALTER is an explicit retry even if the credential
     // reference is unchanged (its secret or source ACL may be fixed).
     // Persist the reset before Progress can start a replacement creator.
-    replication.RegisterPauseRequest();
-    replication.RegisterTargetsAltered();
+    replication.RegisterRetryRequest();
     for (auto* target : replication.GetTargets()) {
         if (target->GetStreamState() != TReplication::EStreamState::Error) {
             continue;

@@ -5,8 +5,6 @@ SRCS(
     yt_arrow_output_converter.cpp
     yt_codec_io.cpp
     yt_codec_io.h
-    yt_codec_job.cpp
-    yt_codec_job.h
     yt_codec_tz.h
     yt_codec.cpp
     yt_codec.h
@@ -16,8 +14,7 @@ PEERDIR(
     library/cpp/streams/brotli
     library/cpp/yson
     library/cpp/yson/node
-    yt/cpp/mapreduce/interface
-    yt/cpp/mapreduce/io
+    yt/cpp/mapreduce/interface/raw_io_interface
     contrib/libs/apache/arrow
     yql/essentials/core
     yql/essentials/minikql
@@ -31,9 +28,8 @@ PEERDIR(
     yql/essentials/providers/common/codec/arrow
     yql/essentials/providers/common/schema/mkql
     yql/essentials/providers/common/schema/parser
-    yt/yql/providers/yt/common
+    yt/yql/providers/yt/common/names
     yt/yql/providers/yt/lib/mkql_helpers
-    yt/yql/providers/yt/lib/skiff
     yt/yt/library/decimal
     yql/essentials/providers/common/codec/yt_arrow_converter_interface
 )
@@ -48,6 +44,7 @@ END()
 
 RECURSE(
     codegen
+    format
 )
 
 RECURSE_FOR_TESTS(

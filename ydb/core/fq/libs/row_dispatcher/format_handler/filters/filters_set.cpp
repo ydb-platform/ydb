@@ -79,7 +79,8 @@ public:
                         continue;
                     }
                     if (!skipErrors) {
-                        consumer->OnError(failure.Status);
+                        Y_ENSURE(failure.Status);
+                        consumer->OnError(*failure.Status);
                         failed = true;
                         break;
                     }

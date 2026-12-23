@@ -1,5 +1,6 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <random>
+#include <set>
 
 Y_UNIT_TEST_SUITE(Mirror3dc) {
 
@@ -21,19 +22,30 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         const auto normal = env.GetGroupInfo(groupId);
         const TString data = "payload";
         const TLogoBlobID kept(100500, 1, 1, 0, data.size(), 0);
-        const TVDiskID lagging = normal->GetVDiskInSubgroup(0, kept.Hash());
-        const ui32 survivor = lagging.FailRealm;
+        // Keep the controller available when disconnecting the second realm.
+        ui32 survivor = 0;
+        for (const auto& slot : normal->GetVDisks()) {
+            if (normal->GetActorId(slot.OrderNumber).NodeId() == env.Settings.ControllerNodeId) {
+                survivor = slot.VDiskIdShort.FailRealm;
+            }
+        }
+        ui32 primary = 0;
+        while (primary < 3 && normal->GetVDiskInSubgroup(primary, kept.Hash()).FailRealm != survivor) {
+            ++primary;
+        }
+        UNIT_ASSERT_LT(primary, 3u);
+        const TVDiskID lagging = normal->GetVDiskInSubgroup(primary, kept.Hash());
         // Put a control blob on the same primary to verify that the barrier really advances.
         TLogoBlobID obsolete;
         for (ui32 cookie = 0; cookie < 1000; ++cookie) {
             TLogoBlobID candidate(kept.TabletID(), 1, 2, kept.Channel(), data.size(), cookie);
-            if (normal->GetVDiskInSubgroup(0, candidate.Hash()) == lagging) {
+            if (normal->GetVDiskInSubgroup(primary, candidate.Hash()) == lagging) {
                 obsolete = candidate;
                 break;
             }
         }
         UNIT_ASSERT(obsolete);
-        const TActorId client = runtime->AllocateEdgeActor(1);
+        const TActorId client = runtime->AllocateEdgeActor(env.Settings.ControllerNodeId);
 
         // Place the data in all three realms before setting Keep. The transition's repair
         // scan has no missing part to restore in the surviving realm.
@@ -46,6 +58,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         // Keep is written only to the other two realms. B and C pull it into Hull.
         // A holds the local data part and misses the first generation boundary.
         bool sawLocalFullSync = false;
+        bool resumeSync = false;
         auto allowSync = [&](const auto& record, bool full) {
             const auto& source = record.GetSourceVDiskID();
             if (source.GetRing() != survivor || source.GetDomain() != lagging.FailDomain) {
@@ -53,9 +66,8 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
             }
             sawLocalFullSync |= full && record.GetTargetVDiskID().GetRing() == survivor
                 && source.GetGroupGeneration() >= normal->GroupGeneration + 2;
-            return false;
+            return record.GetTargetVDiskID().GetRing() == survivor && resumeSync;
         };
-        bool resumeSync = false;
         std::vector<std::pair<ui32, std::unique_ptr<IEventHandle>>> delayedSync;
         runtime->FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& event) {
             switch (event->GetTypeRewrite()) {
@@ -68,7 +80,15 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
                     bool allowed = event->GetTypeRewrite() == TEv::EvVSync
                         ? allowSync(event->Get<TEv::TEvVSync>()->Record, false)
                         : allowSync(event->Get<TEv::TEvVSyncFull>()->Record, true);
-                    if (!resumeSync && !allowed) {
+                    if (resumeSync && !allowed) {
+                        auto undelivered = IEventHandle::ForwardOnNondelivery(std::move(event),
+                            TEvents::TEvUndelivered::Disconnected);
+                        if (undelivered) {
+                            runtime->Send(undelivered.release(), node);
+                        }
+                        return false;
+                    }
+                    if (!allowed) {
                         delayedSync.emplace_back(node, std::move(event));
                         return false;
                     }
@@ -138,9 +158,24 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         UNIT_ASSERT_VALUES_EQUAL(ui32(before->GetMirror3dcState().State), ui32(TGroupState::DC_FAILURE_INV1));
         UNIT_ASSERT(!hasKeep(before->GetVDiskId(normal->GetOrderNumber(lagging))));
         UNIT_ASSERT(!delayedSync.empty());
+        // Kill the other Included realm before A can acknowledge this generation.
+        // Neither the excluded realm nor the original Keep recipients may feed A.
+        std::set<ui32> disconnected;
+        for (const auto& slot : before->GetVDisks()) {
+            const ui32 realm = slot.VDiskIdShort.FailRealm;
+            if (realm != survivor && before->IsFailRealmIncluded(realm)) {
+                disconnected.insert(before->GetActorId(slot.OrderNumber).NodeId());
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(disconnected.size(), 3);
+        for (ui32 node : disconnected) {
+            env.StopNode(node);
+        }
         resumeSync = true;
         for (auto& [node, event] : delayedSync) {
-            runtime->Schedule(runtime->GetClock(), event.release(), nullptr, node);
+            if (!disconnected.contains(node)) {
+                runtime->Schedule(runtime->GetClock(), event.release(), nullptr, node);
+            }
         }
         for (ui32 i = 0; i < 60 && env.GetGroupInfo(groupId)->GetMirror3dcState().State != TGroupState::DC_SOLO_INV1; ++i) {
             env.Sim(TDuration::Seconds(10));
@@ -163,11 +198,11 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         env.Sim(TDuration::Seconds(30));
         const auto service = solo->GetActorId(disk);
         env.CompactVDisk(service);
-        env.CheckBlob(service, disk, TLogoBlobID(kept, 1), data);
-        env.CheckBlob(service, disk, TLogoBlobID(obsolete, 1), data, NKikimrProto::NODATA);
+        env.CheckBlob(service, disk, TLogoBlobID(kept, primary + 1), data);
+        env.CheckBlob(service, disk, TLogoBlobID(obsolete, primary + 1), data, NKikimrProto::NODATA);
     }
 
-    Y_UNIT_TEST(SoftBarrierWaitsForGenerationMetadata) {
+    void CheckSoftBarrierDuringSync(bool restartReadOnly) {
         using TEv = TEvBlobStorage;
         TEnvironmentSetup env(TEnvironmentSetup::TSettings{
             .NodeCount = 9,
@@ -226,12 +261,34 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         env.CheckBlob(service, disk, part(soft), data);
 
         runtime->FilterFunction = {};
+        if (restartReadOnly) {
+            const auto [node, pdisk, slot] = DecomposeVDiskServiceId(service);
+            env.SetVDiskReadOnly(node, pdisk, slot, disk, true);
+            env.Sim(TDuration::Seconds(10));
+            env.StopNode(node);
+            env.StartNode(node);
+            env.Sim(TDuration::Seconds(30));
+            const auto edge = runtime->AllocateEdgeActor(node);
+            runtime->Send(new IEventHandle(service, edge, new TEv::TEvVStatus(disk)), node);
+            auto status = env.WaitForEdgeActorEvent<TEv::TEvVStatusResult>(edge);
+            UNIT_ASSERT(status->Get()->Record.GetIsReadOnly());
+            env.CheckBlob(service, disk, part(soft), data);
+            return;
+        }
         for (auto& event : delayed) {
             runtime->Schedule(runtime->GetClock(), event.release(), nullptr, service.NodeId());
         }
         env.Sim(TDuration::Seconds(30));
         env.CompactVDisk(service);
         env.CheckBlob(service, disk, part(soft), data, NKikimrProto::NODATA);
+    }
+
+    Y_UNIT_TEST(SoftBarrierWaitsForGenerationMetadata) {
+        CheckSoftBarrierDuringSync(false);
+    }
+
+    Y_UNIT_TEST(ReadOnlyRestartPreservesDeferredSoftBarrier) {
+        CheckSoftBarrierDuringSync(true);
     }
 
     Y_UNIT_TEST(SoftGcInSurvivingRealm) {

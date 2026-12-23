@@ -2275,10 +2275,13 @@ namespace NKikimr {
             const auto& state = GInfo->GetMirror3dcState();
             const TMirror3dcGroupConfiguration config{state.State, state.FailRealmStates};
             // Confirmed destinations at promotion contain E and intersect every E.
-            // Either condition on the snapshots guarantees an overlap. The local
-            // disk contributes its own log, but cannot supply its missing snapshot.
+            // Either condition guarantees an overlap. An intact local Hull is
+            // already available. After a wipe, require independent snapshots until
+            // the new incarnation has completed its first metadata generation.
             auto missing = ~GenerationSync->Peers;
-            missing |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), SelfVDiskId);
+            if (*DbBirthLsn && !MetadataGeneration) {
+                missing |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), SelfVDiskId);
+            }
             return !TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(config, missing)
                 || TBlobStorageGroupInfo::HasMirror3dcEnsuredLayout(config, missing);
         }
@@ -2293,7 +2296,7 @@ namespace NKikimr {
                     return;
                 }
                 GenerationSync->Peers |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), SelfVDiskId);
-                if (!GInfo->CheckQuorumForConfiguredGroup(GenerationSync->Peers)
+                if (!GInfo->CheckMetadataQuorumForGroup(GenerationSync->Peers)
                         || (GenerationSync->RequireMetadataSnapshot && !CoversInheritedMetadata())) {
                     return;
                 }
@@ -2974,7 +2977,7 @@ namespace NKikimr {
                     Hull->GetHullDs()->Barriers,
                     Config,
                     StartupDataSyncBlockedUntilCutLsn);
-                if (HullCtx->WaitForMetadataOnStartup) {
+                if (HullCtx->WaitForMetadataOnStartup && !Config->BaseInfo.ReadOnly) {
                     auto& data = *ev->Get()->SyncerData;
                     data.RequireMetadataSnapshot = NeedsMetadataSnapshot(SelfVDiskId.GroupGeneration);
                     GenerationSync = TGenerationSync{
@@ -3417,7 +3420,7 @@ namespace NKikimr {
             if (msg->NewInfo->GroupGeneration > GInfo->GroupGeneration) {
                 const std::optional<EMirror3dcLayout> previousDurability = GetDurabilityLayout(*GInfo);
                 const std::optional<EMirror3dcLayout> nextDurability = GetDurabilityLayout(*msg->NewInfo);
-                if (Hull && HullCtx->WaitForMetadataOnStartup) {
+                if (Hull && HullCtx->WaitForMetadataOnStartup && !Config->BaseInfo.ReadOnly) {
                     Hull->GetHullDs()->Barriers->SuspendSoftBarriers();
                     GenerationSync = TGenerationSync{
                         .Peers = &msg->NewInfo->GetTopology(),

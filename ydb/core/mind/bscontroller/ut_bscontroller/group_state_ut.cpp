@@ -195,7 +195,8 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
                                 unconfirmed += {top.get(), TVDiskIdShort(realm, i / 3, 0)};
                             }
                         }
-                        bool confirmed = info.CheckFailureModelForGroup(unconfirmed);
+                        bool confirmed = info.CheckMetadataQuorumForGroup(~unconfirmed);
+                        UNIT_ASSERT(!info.CheckFailureModelForGroup(unconfirmed));
                         UNIT_ASSERT_C(!confirmed, "old state# " << NKikimrBlobStorage::TGroupState::EState_Name(edge.From)
                             << " new state# " << NKikimrBlobStorage::TGroupState::EState_Name(edge.To)
                             << " unconfirmed disks# " << mask);

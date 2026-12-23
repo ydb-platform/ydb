@@ -257,8 +257,13 @@ namespace NKikimr {
                     && (reply.GetStatus() == NKikimrProto::OK || reply.GetStatus() == NKikimrProto::ALREADY)
                     && VDiskIDFromVDiskID(reply.GetVDiskID()) == VDiskId
                     && SyncStateFromSyncState(reply.GetNewSyncState()).Guid == applied.Guid
-                    // Legacy peers do not advertise a SyncLog boundary during a rolling upgrade.
-                    && (!reply.HasGenerationStartLsn() || applied.SyncedLsn >= reply.GetGenerationStartLsn())) {
+                    // The reply itself has not landed yet. Without a generation LSN
+                    // require a terminal response at an already applied cursor.
+                    && (reply.HasGenerationStartLsn()
+                        ? applied.SyncedLsn >= reply.GetGenerationStartLsn()
+                        : (reply.GetStatus() == NKikimrProto::ALREADY || reply.GetFinished())
+                            && reply.GetData().empty()
+                            && applied.SyncedLsn >= SyncStateFromSyncState(reply.GetNewSyncState()).SyncedLsn)) {
                 Current.ReportedGeneration = VDiskId.GroupGeneration;
                 return true;
             }

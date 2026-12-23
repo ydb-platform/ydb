@@ -535,9 +535,8 @@ namespace NKikimr {
                         previous.push_back(mask);
                     }
                     const auto peers = TInfo::TGroupVDisks::CreateFromMask(&after.GetTopology(), mask);
-                    const bool ready = after.CheckQuorumForConfiguredGroup(peers);
-                    UNIT_ASSERT_VALUES_EQUAL(ingress.IsQuorum(after), ready);
-                    if (ready) {
+                    UNIT_ASSERT_VALUES_EQUAL(ingress.IsQuorum(after), after.CheckQuorumForConfiguredGroup(peers));
+                    if (after.CheckMetadataQuorumForGroup(peers)) {
                         synced.push_back(mask);
                     }
                 }

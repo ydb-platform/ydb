@@ -1196,12 +1196,12 @@ ILockPtr TTransaction::Lock(
     ELockMode mode,
     const TLockOptions& options)
 {
-    auto lockId = RequestWithRetry<TLockId>(
+    auto lockResult = RequestWithRetry<TRawLockResult>(
         ClientRetryPolicy_->CreatePolicyForGenericRequest(),
         [this, &path, &mode, &options] (TMutationId& mutationId) {
             return RawClient_->Lock(mutationId, TransactionId_, path, mode, options);
         });
-    return ::MakeIntrusive<TLock>(lockId, GetParentClientImpl(), options.Waitable_);
+    return ::MakeIntrusive<TLock>(lockResult, GetParentClientImpl(), options.Waitable_);
 }
 
 void TTransaction::Unlock(

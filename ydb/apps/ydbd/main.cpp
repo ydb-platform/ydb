@@ -1,6 +1,9 @@
 #include "export/export.h"
+#include <ydb/core/driver_lib/http_proxy/init/initializers.h>
+#include <ydb/core/driver_lib/kqp/init/initializers.h>
 #include <ydb/core/driver_lib/run/main.h>
 #include <ydb/core/driver_lib/workload_manager/init/initializers.h>
+#include <ydb/core/http_proxy/auth_factory.h>
 #include <ydb/core/security/ticket_parser.h>
 #include <ydb/core/security/token_manager/token_manager.h>
 #include <ydb/core/sys_view/factory.h>
@@ -31,8 +34,13 @@ int main(int argc, char **argv) {
     factories->ConfigSwissKnife = NKikimr::NYamlConfig::CreateDefaultConfigSwissKnife();
     factories->TransferWriterFactory = std::make_shared<NKikimr::NReplication::NTransfer::TTransferWriterFactory>();
 
+    factories->AppDataInitializerFactories = {
+        NKikimr::CreateKqpAppDataInitializer,
+    };
     factories->ServiceInitializerFactories = {
         NKikimr::CreateWorkloadManagerServiceInitializer,
+        NKikimr::CreateKqpServiceInitializer,
+        NKikimr::CreateHttpProxyServiceInitializer,
     };
 
     return ParameterizedMain(argc, argv, std::move(factories));

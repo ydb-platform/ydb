@@ -12,17 +12,17 @@ void PropagateHashFuncs(TStageGraph& stageGraph, const TKikimrConfiguration::TPt
     const auto defaultHashType = config->HashShuffleFuncType.Get().GetOrElse(config->GetDqDefaultHashShuffleFuncType());
     const auto columnShardHashType = config->ColumnShardHashShuffleFuncType.Get().GetOrElse(NDq::EHashShuffleFuncType::ColumnShardHashV1);
 
-    // Source stages introduce ColumnShardHashV1 partitioning. Map connections
-    // preserve the producer hash, so sibling HashShuffle connections must use
-    // the same function.
+    // Map and stream lookup connections keep rows on the same task.
+    // A shuffle into a later join must match the preserved hash function.
     THashMap<ui32, NDq::EHashShuffleFuncType> hashTypeByStageId;
     for (const auto* stage : stageGraph.TopologicalOrder()) {
         auto stageHashType = defaultHashType;
-        if (stage->IsSource()) {
+        if (stage->StorageType() == NYql::EStorageType::ColumnStorage) {
             stageHashType = columnShardHashType;
         } else {
             for (auto* edge : stageGraph.IncomingEdges(*stage)) {
-                if (IsConnection<TMapConnection>(edge->Connection())) {
+                const auto& connection = edge->Connection();
+                if (IsConnection<TMapConnection>(connection) || IsConnection<TStreamLookupConnection>(connection)) {
                     stageHashType = hashTypeByStageId.at(edge->Producer().Id());
                 }
             }

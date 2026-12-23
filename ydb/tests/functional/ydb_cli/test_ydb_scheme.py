@@ -1,13 +1,21 @@
 import json
+import os
+
+import pexpect
 import pytest
 
 import yatest
 
 from ydb.tests.functional.ydb_cli.ydb_cli_helpers import ydb_bin, set_ydb_cli_test_canondata_root
+from ydb.tests.functional.ydb_cli.ydb_cli_interactive_helpers import BaseInteractiveTest
+
 from ydb.tests.library.common.wait_for import retry_assertions, wait_for
 
 CLUSTER_CONFIG = dict(
-    extra_feature_flags=["enable_views", "enable_external_data_sources", "enable_data_shard_detailed_metrics"],
+    extra_feature_flags=[
+        "enable_views", "enable_external_data_sources", "enable_data_shard_detailed_metrics",
+        "enable_cdc_key_range_partitioning", "enable_row_table_zstd_compression",
+    ],
     extra_grpc_services=["view", "secret", "replication"],
     query_service_config=dict(available_external_data_sources=["ObjectStorage"]),
 )
@@ -20,11 +28,15 @@ def canonical_result(output_result, tmp_path):
     return yatest.common.canonical_file(output_path, local=True, universal_lines=True)
 
 
-def execute_ydb_cli_command(node, database, args, stdin=None):
-    execution = yatest.common.execute(
-        [ydb_bin(), "--endpoint", f"grpc://{node.host}:{node.grpc_port}", "--database", database] + args, stdin=stdin
+def run_ydb_cli_command(node, database, args, stdin=None, check_exit_code=True):
+    return yatest.common.execute(
+        [ydb_bin(), "--endpoint", f"grpc://{node.host}:{node.grpc_port}", "--database", database] + args,
+        stdin=stdin, check_exit_code=check_exit_code,
     )
-    return execution.std_out.decode("utf-8")
+
+
+def execute_ydb_cli_command(node, database, args, stdin=None):
+    return run_ydb_cli_command(node, database, args, stdin=stdin).std_out.decode("utf-8")
 
 
 def create_view(session, view, query="SELECT 42"):
@@ -96,16 +108,24 @@ class TestSchemeDescribe:
                 CREATE TABLE orders (
                     order_id Uint64,
                     customer_id Utf8,
-                    amount Uint64,
+                    amount Uint64 FAMILY archive,
                     created_at Timestamp,
                     INDEX by_customer GLOBAL ON (customer_id) COVER (amount),
-                    PRIMARY KEY (order_id)
+                    PRIMARY KEY (order_id),
+                    FAMILY archive (COMPRESSION = "zstd", COMPRESSION_LEVEL = 3)
                 ) WITH (
                     PARTITION_AT_KEYS = (1000),
                     AUTO_PARTITIONING_BY_SIZE = DISABLED,
                     AUTO_PARTITIONING_BY_LOAD = DISABLED,
+                    AUTO_PARTITIONING_MAX_PARTITIONS_COUNT = 8,
+                    READ_REPLICAS_SETTINGS = "PER_AZ:1",
                     KEY_BLOOM_FILTER = ENABLED,
                     TTL = Interval("P30D") ON created_at
+                );
+            """)
+            session.execute_scheme("""
+                ALTER TABLE orders ADD CHANGEFEED updates WITH (
+                    MODE = "UPDATES", FORMAT = "JSON", VIRTUAL_TIMESTAMPS = TRUE
                 );
             """)
 
@@ -129,12 +149,17 @@ class TestSchemeDescribe:
         index_rows = [row for row in rows if row[0] == "by_customer"]
         assert len(index_rows) == 1, output
         assert index_rows[0][2:] == ["customer_id", "amount"], output
+        assert any(row[0] == "archive" and row[2] == "ZSTD(3)" for row in rows), output
+        feed, = [row for row in rows if row[0] == "updates"]
+        assert [cell.lower() for cell in feed[1:]] == ["updates", "json", "enabled", "on"], output
         assert "Ttl settings (date type column):" in output
         assert "Column name: created_at" in output
         assert "Expire after: 2592000.000000s" in output
         assert "Bloom filter by key: true" in output
         assert "Partitioning by size: false" in output
         assert "Partitioning by load: false" in output
+        assert "Max partitions count: 8" in output
+        assert "Read replicas count in each AZ: 1" in output
         assert "Partitions count: 2" in output
         assert "Approximate number of rows:" in output
         assert "Approximate size of table:" in output
@@ -147,32 +172,75 @@ class TestSchemeDescribe:
         ], output
         assert all(int(row[5]) >= 0 and row[6] for row in partitions), output
 
+    def test_describe_partition_stats_view(self, ydb_cluster, ydb_database):
+        # A monitoring query must distinguish followers of the same table partition.
+        def describe(*options):
+            return execute_ydb_cli_command(
+                ydb_cluster.nodes[1], ydb_database, ["scheme", "describe", ".sys/partition_stats", *options],
+            )
+
+        schema = json.loads(describe("--format", "proto-json-base64"))
+        assert schema["primary_key"] == ["OwnerId", "PathId", "PartIdx", "FollowerId"]
+        assert {"Path", "RowCount", "DataSize"} <= {column["name"] for column in schema["columns"]}
+
+        output = describe()
+        assert "<sys-view> partition_stats" in output
+        assert f'Id: {schema["sys_view_id"]} ({schema["sys_view_name"]})' in output
+        rows = [line.split("│")[1:-1] for line in output.splitlines() if line.startswith("│")]
+        keys = {row[0].strip(): row[3].strip() for row in rows if len(row) == 4 and row[3].strip() not in ("", "Key")}
+        assert keys == {"OwnerId": "K0", "PathId": "K1", "PartIdx": "K2", "FollowerId": "K3"}
+
     def test_describe_replication_topology(self, ydb_cluster, ydb_database, ydb_client_session):
         node = ydb_cluster.nodes[1]
         endpoint = f"{node.host}:{node.grpc_port}"
         with ydb_client_session(ydb_database).checkout() as session:
-            session.execute_scheme("CREATE TABLE orders (id Uint64, PRIMARY KEY (id));")
+            session.execute_scheme("CREATE TABLE `live/orders` (id Uint64, PRIMARY KEY (id));")
+            before_mirror = str(self.tmp_path / "before_mirror")
+            execute_ydb_cli_command(node, ydb_database, ["tools", "dump", "--path", "live", "--output", before_mirror])
             session.execute_scheme(f"""
-                CREATE ASYNC REPLICATION mirror FOR `{ydb_database}/orders` AS `{ydb_database}/replica`
+                CREATE ASYNC REPLICATION `live/mirror`
+                FOR `{ydb_database}/live/orders` AS `{ydb_database}/live/replica`
                 WITH (ENDPOINT = "{endpoint}", DATABASE = "{ydb_database}", CONSISTENCY_LEVEL = "GLOBAL",
                       COMMIT_INTERVAL = Interval("PT1S"));
             """)
 
-            describe = ["scheme", "describe", "mirror", "--stats"]
-
-            def check_discovered_target():
+            def check_discovered_target(folder):
                 topology = json.loads(execute_ydb_cli_command(
-                    node, ydb_database, describe + ["--format", "proto-json-base64"],
+                    node, ydb_database, ["scheme", "describe", f"{folder}/mirror", "--stats", "--format", "proto-json-base64"],
                 ))
                 assert topology.get("items"), topology
                 source, = topology["items"]
                 assert (source["source_path"], source["destination_path"]) == (
-                    f"{ydb_database}/orders", f"{ydb_database}/replica",
+                    f"{ydb_database}/{folder}/orders", f"{ydb_database}/{folder}/replica",
                 )
 
             # The controller discovers source tables asynchronously after CREATE returns.
-            retry_assertions(check_discovered_target, timeout_seconds=60)
-            output = execute_ydb_cli_command(node, ydb_database, describe)
+            retry_assertions(lambda: check_discovered_target("live"), timeout_seconds=60)
+            backup = str(self.tmp_path / "mirror")
+            execute_ydb_cli_command(node, ydb_database, ["tools", "dump", "--path", "live", "--output", backup])
+            restore = ["tools", "restore", "--path", "recovered", "--input", backup]
+            execute_ydb_cli_command(node, ydb_database, restore)
+            retry_assertions(lambda: check_discovered_target("recovered"), timeout_seconds=60)
+
+            def order_ids():
+                result, = session.transaction().execute("SELECT id FROM `recovered/orders`;", commit_tx=True)
+                return [row.id for row in result.rows]
+
+            session.transaction().execute("UPSERT INTO `recovered/orders` (id) VALUES (42);", commit_tx=True)
+            execute_ydb_cli_command(node, ydb_database, restore + ["--replace", "--dry-run"])
+            assert order_ids() == [42]
+
+            # Rolling back just the source table would orphan the newer replication.
+            rejected = yatest.common.execute([
+                ydb_bin(), "--endpoint", f"grpc://{endpoint}", "--database", ydb_database,
+                "tools", "restore", "--path", "recovered", "--input", before_mirror, "--replace",
+            ], check_exit_code=False)
+            assert rejected.exit_code != 0
+            error = rejected.std_err.decode()
+            assert f"{ydb_database}/recovered/orders" in error and f"{ydb_database}/recovered/mirror" in error, error
+            assert order_ids() == [42]
+
+            output = execute_ydb_cli_command(node, ydb_database, ["scheme", "describe", "recovered/mirror", "--stats"])
             assert f"Endpoint: {endpoint}" in output
             assert f"Database: {ydb_database}" in output
             assert "consistency level: global" in output.lower()
@@ -182,9 +250,10 @@ class TestSchemeDescribe:
                 for line in output.splitlines() if line.startswith("│")
             ]
             assert header == ["#", "Source", "Destination", "Changefeed", "Lag", "Progress"], output
-            assert item[1] == "orders"
-            assert item[2].rsplit("/", 1)[-1] == "replica"
-            session.execute_scheme("DROP ASYNC REPLICATION mirror CASCADE;")
+            assert item[1] == "recovered/orders"
+            assert item[2].endswith("recovered/replica")
+            session.execute_scheme("DROP ASYNC REPLICATION `recovered/mirror` CASCADE;")
+            session.execute_scheme("DROP ASYNC REPLICATION `live/mirror` CASCADE;")
 
     def test_restore_topic_transfer(self, ydb_cluster, ydb_database, ydb_client_session):
         node = ydb_cluster.nodes[1]
@@ -200,7 +269,20 @@ class TestSchemeDescribe:
             """)
             backup = self.tmp_path / "backup"
             execute_ydb_cli_command(node, ydb_database, ["tools", "dump", "--path", "pipeline", "--output", str(backup)])
-            execute_ydb_cli_command(node, ydb_database, ["tools", "restore", "--path", "restored", "--input", str(backup)])
+            restore = ["tools", "restore", "--path", "restored", "--input", str(backup)]
+            execute_ydb_cli_command(node, ydb_database, restore)
+
+            # A preview must preserve new events. Replacing the whole pipeline rolls them back
+            # and reconnects the transfer to the recreated topic and table.
+            def event_ids():
+                result, = session.transaction().execute("SELECT id FROM `restored/events`;", commit_tx=True)
+                return [row.id for row in result.rows]
+
+            session.transaction().execute("UPSERT INTO `restored/events` (id) VALUES (42);", commit_tx=True)
+            execute_ydb_cli_command(node, ydb_database, restore + ["--replace", "--dry-run"])
+            assert event_ids() == [42]
+            execute_ydb_cli_command(node, ydb_database, restore + ["--replace"])
+            assert event_ids() == []
             listing = execute_ydb_cli_command(node, ydb_database, ["scheme", "ls", "-l", "restored"])
             rows = [line.split("│")[1:-1] for line in listing.splitlines() if line.startswith("│")]
             assert {row[-1].strip(): row[0].strip() for row in rows[1:]} == {
@@ -212,7 +294,12 @@ class TestSchemeDescribe:
             assert "Transformation lambda:" in details and "$msg._offset" in details
             assert "Batch size, bytes: 2048" in details
             assert "Batch flush interval: 2.000000s" in details
-            session.execute_scheme("DROP TRANSFER `restored/ingest`;")
+            # Retire the restored pipeline without touching the original one.
+            execute_ydb_cli_command(node, ydb_database, ["scheme", "rmdir", "-rf", "restored/ingest"])
+            execute_ydb_cli_command(node, ydb_database, ["scheme", "rmdir", "-rf", "restored"])
+            remaining = json.loads(execute_ydb_cli_command(node, ydb_database, ["scheme", "ls", "--format", "json", "."]))
+            names = {entry["path"] for entry in remaining}
+            assert "pipeline" in names and "restored" not in names
             session.execute_scheme("DROP TRANSFER `pipeline/ingest`;")
 
     def test_manage_database_ownership_labels(self, ydb_cluster, ydb_database):
@@ -555,3 +642,210 @@ class TestViewSchemeDescribe:
             output = execute_ydb_cli_command(ydb_cluster.nodes[1], ydb_database, ["scheme", "describe", view_name])
 
             return canonical_result(output, self.tmp_path)
+
+
+class TestSchemeOperations:
+    def test_scheme_completion(self):
+        graph = json.loads(yatest.common.execute([ydb_bin(), "config", "completion", "json"]).std_out)
+        commands = graph["handlers"]["scheme"]["handlers"]
+        assert commands["cp"]["free_args"] == "value"
+        assert commands["rm"]["free_args"] == "value"
+        assert "--best-effort" in commands["cp"]["options"]
+        assert "--recursive" in commands["permissions"]["handlers"]["chown"]["options"]
+
+    def test_copy_table_into_directory(self, ydb_cluster, ydb_database, ydb_client_session):
+        node = ydb_cluster.nodes[1]
+        pool = ydb_client_session(ydb_database)
+        with pool.checkout() as session:
+            session.execute_scheme("CREATE TABLE source (key Uint64, value Utf8, PRIMARY KEY (key));")
+            session.transaction().execute('UPSERT INTO source (key, value) VALUES (1u, "kept"u);', commit_tx=True)
+
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "target"])
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "copy", "source", "target"])
+        rejected = run_ydb_cli_command(
+            node, ydb_database, ["scheme", "cp", "source", "target"], check_exit_code=False,
+        )
+        assert rejected.exit_code != 0
+        assert b"Destination already exists" in rejected.std_err
+
+        existing = run_ydb_cli_command(
+            node, ydb_database, ["scheme", "cp", "source", "target/source"], check_exit_code=False,
+        )
+        assert existing.exit_code != 0 and b"Destination already exists" in existing.std_err
+
+        with pool.checkout() as session:
+            rows = session.transaction().execute("SELECT key, value FROM `target/source`;", commit_tx=True)[0].rows
+        assert [(row.key, row.value) for row in rows] == [(1, "kept")]
+
+    def test_mkdir_reports_existing_empty_directory(self, ydb_cluster, ydb_database):
+        # Recursive copy relies on MakeDirectory reporting a conflict even when it returns SUCCESS.
+        node = ydb_cluster.nodes[1]
+        args = ["scheme", "mkdir", "target/nested"]
+        created = run_ydb_cli_command(node, ydb_database, args)
+        assert b"Error:" not in created.std_err
+        repeated = run_ydb_cli_command(node, ydb_database, args)
+        assert repeated.exit_code == 0
+        assert b"Error:" in repeated.std_err and b"target/nested" in repeated.std_err, repeated.std_err
+
+    def test_copy_directory_checks_before_writing(self, ydb_cluster, ydb_database, ydb_client_session, ydb_client):
+        node = ydb_cluster.nodes[1]
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "source/nested/empty"])
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme("CREATE TABLE `source/orders` (key Uint64, PRIMARY KEY (key));")
+            session.execute_scheme("CREATE TABLE `source/nested/history` (key Uint64, PRIMARY KEY (key));")
+            session.execute_scheme("CREATE TOPIC `source/nested/inbox`;")
+            session.transaction().execute("UPSERT INTO `source/nested/history` (key) VALUES (42u);", commit_tx=True)
+
+        def copy(*flags):
+            return run_ydb_cli_command(
+                node, ydb_database, ["scheme", "cp", "-r", *flags, "source", "target"], check_exit_code=False,
+            )
+
+        driver = ydb_client(ydb_database)
+        driver.wait(timeout=10, fail_fast=True)
+        for args, reason in [
+            (["cp", "source", "target"], b"Use --recursive"),
+            (["cp", "-r", "source", "source/nested"], b"own subtree"),
+        ]:
+            invalid = run_ydb_cli_command(node, ydb_database, ["scheme", *args], check_exit_code=False)
+            assert invalid.exit_code != 0 and reason in invalid.std_err
+        rejected = copy()
+        assert rejected.exit_code != 0
+        assert b"source/nested/inbox" in rejected.std_err
+        assert b"topic" in rejected.std_err.lower() and b"not supported yet" in rejected.std_err
+        assert b"--best-effort" in rejected.std_err
+        assert not rejected.std_out
+        assert "target" not in [entry.name for entry in driver.scheme_client.list_directory(ydb_database).children]
+
+        partial = copy("--best-effort")
+        assert partial.exit_code != 0
+        assert b"Skipped:" in partial.std_err and b"source/nested/inbox" in partial.std_err
+        assert b"Copied:" in partial.std_out and b"target/orders" in partial.std_out
+        nested = driver.scheme_client.list_directory(f"{ydb_database}/target/nested")
+        assert {entry.name for entry in nested.children} == {"empty", "history"}
+
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme("DROP TOPIC `source/nested/inbox`;")
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "cp", "-r", "source", "target"])
+        assert not driver.scheme_client.list_directory(f"{ydb_database}/target/source/nested/empty").children
+        with ydb_client_session(ydb_database).checkout() as session:
+            rows = session.transaction().execute("SELECT key FROM `target/source/nested/history`;", commit_tx=True)[0].rows
+        assert [row.key for row in rows] == [42]
+
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "empty"])
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "cp", "-r", "empty", "empty-copy"])
+        assert not driver.scheme_client.list_directory(f"{ydb_database}/empty-copy").children
+
+    def test_relative_database_paths(self, ydb_cluster, ydb_database, ydb_client_session, ydb_client):
+        node = ydb_cluster.nodes[1]
+        name = ydb_database.rsplit("/", 1)[-1]
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme(f"CREATE TABLE `{name}` (key Uint64, PRIMARY KEY (key));")
+        execute_ydb_cli_command(node, name, ["scheme", "mkdir", "src"])
+
+        for source, target in [
+            ("././src", "src/new"),
+            ("./src", f"{ydb_database}/src/new"),
+            (f"{ydb_database}/src", "./src/new"),
+        ]:
+            result = run_ydb_cli_command(node, name, ["scheme", "cp", "-r", source, target], check_exit_code=False)
+            assert result.exit_code != 0 and b"own subtree" in result.std_err
+        driver = ydb_client(ydb_database)
+        driver.wait(timeout=10, fail_fast=True)
+        scheme = driver.scheme_client
+        assert not scheme.list_directory(f"{ydb_database}/src").children
+
+        execute_ydb_cli_command(node, name, ["scheme", "cp", f"{ydb_database}/{name}", "dst"])
+        execute_ydb_cli_command(node, name, ["scheme", "rm", "-f", name])
+        assert scheme.describe_path(f"{ydb_database}/dst").name == "dst"
+        execute_ydb_cli_command(node, name, ["scheme", "rm", "-rf", f"{ydb_database}/dst"])
+        assert not {name, "dst"}.intersection(entry.name for entry in scheme.list_directory(ydb_database).children)
+
+    def test_rm_preserves_directory_and_database_guards(self, ydb_cluster, ydb_database, ydb_client_session):
+        node = ydb_cluster.nodes[1]
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "dir"])
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme("CREATE TABLE `dir/orders` (key Uint64, PRIMARY KEY (key));")
+
+        for args in [["rm", "dir"], ["rmdir", "dir/orders"], ["rm", "-rf", "."]]:
+            rejected = run_ydb_cli_command(node, ydb_database, ["scheme", *args], check_exit_code=False)
+            assert rejected.exit_code != 0, args
+
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "rm", "--force", "dir/orders"])
+        with open(os.devnull) as no_input:
+            execute_ydb_cli_command(node, ydb_database, ["scheme", "rmdir", "-i", "dir"], stdin=no_input)
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "describe", "dir"])
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "rmdir", "dir"])
+
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "dir"])
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "dir/nested"])
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme("CREATE TABLE `dir/nested/orders` (key Uint64, PRIMARY KEY (key));")
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "rm", "-rf", "dir"])
+        missing = run_ydb_cli_command(node, ydb_database, ["scheme", "describe", "dir"], check_exit_code=False)
+        assert missing.exit_code != 0
+
+    @pytest.mark.parametrize("recursive", [False, True], ids=["table", "directory"])
+    def test_rm_prompts_by_default(self, ydb_cluster, ydb_database, ydb_client_session, recursive):
+        node = ydb_cluster.nodes[1]
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "dir"])
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme("CREATE TABLE `dir/orders` (key Uint64, PRIMARY KEY (key));")
+
+        args = ["scheme", "rm", "-r", "dir"] if recursive else ["scheme", "rm", "dir/orders"]
+        target = args[-1]
+        cli_args = ["--endpoint", f"grpc://{node.host}:{node.grpc_port}", "--database", ydb_database, *args]
+
+        def answer(value):
+            with pexpect.spawn(ydb_bin(), cli_args, encoding="utf-8", timeout=15, env={**os.environ, "TERM": "xterm"}) as child:
+                child.expect_exact("[y/N]")
+                child.send(value + "\r")
+                BaseInteractiveTest.close_interactive(child)
+
+        with open(os.devnull) as no_input:
+            execute_ydb_cli_command(node, ydb_database, args, stdin=no_input)
+        answer("n")
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "describe", "dir/orders"])
+
+        answer("y")
+        missing = run_ydb_cli_command(node, ydb_database, ["scheme", "describe", target], check_exit_code=False)
+        assert missing.exit_code != 0
+
+    def test_rm_interactive_keeps_declined_subtree(self, ydb_cluster, ydb_database, ydb_client_session, ydb_client):
+        node = ydb_cluster.nodes[1]
+        with ydb_client_session(ydb_database).checkout() as session:
+            for name in ("keep", "remove"):
+                session.execute_scheme(f"CREATE TABLE `dir/{name}` (key Uint64, PRIMARY KEY (key));")
+
+        args = ["--endpoint", f"grpc://{node.host}:{node.grpc_port}", "--database", ydb_database.rsplit("/", 1)[-1],
+                "scheme", "rm", "-ri", "dir"]
+        with pexpect.spawn(ydb_bin(), args, encoding="utf-8", timeout=15, env={**os.environ, "TERM": "xterm"}) as child:
+            for _ in range(2):
+                keep = child.expect_exact(["dir/keep'", "dir/remove'"]) == 0
+                child.expect_exact("[y/N]")
+                child.send("n\r" if keep else "y\r")
+            BaseInteractiveTest.close_interactive(child)
+        driver = ydb_client(ydb_database)
+        driver.wait(timeout=10, fail_fast=True)
+        scheme = driver.scheme_client
+        assert [entry.name for entry in scheme.list_directory(f"{ydb_database}/dir").children] == ["keep"]
+
+    def test_chown_descendants(self, ydb_cluster, ydb_database, ydb_client_session, ydb_client):
+        node = ydb_cluster.nodes[1]
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "dir"])
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "dir/nested"])
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme("CREATE USER newowner;")
+            session.execute_scheme("CREATE TABLE `dir/nested/orders` (key Uint64, PRIMARY KEY (key));")
+
+        driver = ydb_client(ydb_database)
+        driver.wait(timeout=10, fail_fast=True)
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "permissions", "chown", "dir", "newowner"])
+        assert driver.scheme_client.describe_path(f"{ydb_database}/dir").owner == "newowner"
+        assert driver.scheme_client.describe_path(f"{ydb_database}/dir/nested").owner != "newowner"
+        output = execute_ydb_cli_command(
+            node, ydb_database, ["-v", "scheme", "permissions", "chown", "--recursive", "dir", "newowner"],
+        )
+        paths = [f"{ydb_database}/{path}" for path in ["dir", "dir/nested", "dir/nested/orders"]]
+        assert output.splitlines() == paths
+        assert all(driver.scheme_client.describe_path(path).owner == "newowner" for path in paths)

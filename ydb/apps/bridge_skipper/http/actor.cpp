@@ -9,6 +9,7 @@
 #include <util/string/cast.h>
 #include <util/generic/yexception.h>
 #include <library/cpp/cgiparam/cgiparam.h>
+#include <library/cpp/string_utils/quote/quote.h>
 
 namespace NBridgeSkipper {
 
@@ -409,7 +410,7 @@ THttpResponse RouteHttpRequest(TStringBuf method, TStringBuf target, const TSkip
             }
         }
     } else if (path.StartsWith("/api/operations/") && snapshot.Diagnostics) {
-        const auto operation = snapshot.Diagnostics->ReadOperation(TString(path.SubStr(16)));
+        const auto operation = snapshot.Diagnostics->ReadOperation(UrlUnescapeRet(path.SubStr(16)));
         response = operation ? THttpResponse{200, "application/json; charset=utf-8", NJson::WriteJson(*operation, false, true)} : Error(404, "OPERATION_UNAVAILABLE");
     } else {
         response = Error(404, "NOT_FOUND");

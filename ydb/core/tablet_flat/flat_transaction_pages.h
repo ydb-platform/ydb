@@ -133,6 +133,7 @@ enum class EPageCacheEvent {
 
 enum class EPageCacheResultKind {
     Pages,
+    SharedMetadata,
     WorkingSetTooLarge,
     ResourcesReady,
     ResourcePressure,
@@ -196,6 +197,13 @@ public:
     virtual THolder<NActors::IEventBase> MakeCollectionUpdate(
         TIntrusiveConstPtr<NPageCollection::IPageCollection> collection, NTable::NPage::ECacheMode mode,
         TVector<NPageCollection::TBtreeSeed> btreeSeeds = {}) const = 0;
+    virtual THolder<NActors::IEventBase> MakeSharedMetadataRequest(
+        NBlockIO::EPriority,
+        TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>>,
+        ui64 = 0) const
+    {
+        return {};
+    }
     virtual THolder<NActors::IEventBase> MakeUnregisterRequest() const = 0;
 };
 
@@ -203,6 +211,8 @@ public:
 class IExecutorPageCache {
 public:
     virtual ~IExecutorPageCache() = default;
+    virtual void TrackPendingMetadata(const TLogoBlobID&) {}
+    virtual void ReleasePendingMetadata(const IPageCacheRestartState*, TPageCacheEventSender) {}
 
     // Returns whether previously registered Sticky walks need replay
     virtual bool PrepareRegistration() = 0;
@@ -213,7 +223,7 @@ public:
         THolder<IPageCacheRestartState>& restartState, const IPageCacheLoadedCollections* loaded) const = 0;
     // The environment owns its prebuilt collections independently of the restart state
     virtual THolder<NTable::IPartLoaderEnv> MakeLoaderEnvironment(
-        TConstArrayRef<NPageCollection::TLargeGlobId> collections = {},
+        TConstArrayRef<NPageCollection::TPageCollectionId> collections = {},
         const IPageCacheRestartState* restartState = nullptr) const = 0;
     // Resolve this executor's requested modes in place using backend-specific Sticky rules
     virtual void PrepareCollectionModes(const NTable::TPartStore& partStore, TVector<NTable::NPage::ECacheMode>& modes,

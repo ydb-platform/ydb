@@ -7,11 +7,13 @@ namespace NKikimr::NSchemeShard {
 struct TSchemeShard::TTxUpdateStorageSpaceState : public NTabletFlatExecutor::TTransactionBase<TSchemeShard> {
     const std::vector<TPathId> Domains;
     const bool Exhausted;
+    const bool SeparateStorageSpaceErrors;
 
-    TTxUpdateStorageSpaceState(TSchemeShard *self, std::vector<TPathId> domains, bool exhausted)
+    TTxUpdateStorageSpaceState(TSchemeShard *self, std::vector<TPathId> domains, bool exhausted, bool separateStorageSpaceErrors)
         : TTransactionBase(self)
         , Domains(std::move(domains))
         , Exhausted(exhausted)
+        , SeparateStorageSpaceErrors(separateStorageSpaceErrors)
     {}
 
     TTxType GetTxType() const override { return TXTYPE_UPDATE_STORAGE_SPACE_STATE; }
@@ -25,10 +27,11 @@ struct TSchemeShard::TTxUpdateStorageSpaceState : public NTabletFlatExecutor::TT
                 continue; // the domain has gone meanwhile
             }
             TSubDomainInfo::TPtr subDomainInfo = it->second;
-            if (subDomainInfo->ApplyStorageSpaceExhausted(Exhausted, Self)) {
+            if (subDomainInfo->ApplyStorageSpaceState(Exhausted, SeparateStorageSpaceErrors, Self)) {
                 YDB_LOG_NOTICE_CTX(ctx, "Storage space state of the database has changed",
                     {"pathId", pathId},
                     {"exhausted", Exhausted},
+                    {"separateStorageSpaceErrors", SeparateStorageSpaceErrors},
                     {"schemeshard", Self->TabletID()},
                 );
                 Self->PersistSubDomainState(db, pathId, *subDomainInfo);
@@ -112,7 +115,8 @@ void TSchemeShard::Handle(TEvBlobStorage::TEvControllerDatabaseSpaceState::TPtr&
         return; // not a database we are subscribed to
     }
 
-    Execute(new TTxUpdateStorageSpaceState(this, {it->second.begin(), it->second.end()}, record.GetExhausted()), ctx);
+    Execute(new TTxUpdateStorageSpaceState(this, {it->second.begin(), it->second.end()},
+        record.GetExhausted(), record.GetSeparateStorageSpaceErrors()), ctx);
 }
 
 } // NKikimr::NSchemeShard

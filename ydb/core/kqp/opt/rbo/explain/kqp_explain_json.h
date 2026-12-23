@@ -4,6 +4,8 @@
 
 namespace NKikimr::NKqp {
 
+void SetRboReadTable(NJson::TJsonValue& op, const TString& path);
+
 template <typename TRange>
 NJson::TJsonValue MakeColumnsJson(const TRange& columns, const TInfoUnitRegistry& registry) {
     NJson::TJsonValue result(NJson::EJsonValueType::JSON_ARRAY);

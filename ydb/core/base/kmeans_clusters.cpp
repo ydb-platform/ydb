@@ -300,9 +300,6 @@ public:
         if (Mode == EClustersMode::Accumulate) {
             NextClusterSizes.resize(Clusters.size());
             NextClusters.resize(Clusters.size());
-            for (auto& aggregate : NextClusters) {
-                aggregate.resize(Dimensions, 0);
-            }
         }
         return true;
     }
@@ -366,9 +363,6 @@ public:
         NextClusterSizes.resize(Clusters.size());
         NextClusters.clear();
         NextClusters.resize(Clusters.size());
-        for (auto& aggregate : NextClusters) {
-            aggregate.resize(Dimensions, 0);
-        }
         return false;
     }
 
@@ -380,10 +374,7 @@ public:
         }
         for (ui32 i = 0; i < clusterCount; i++) {
             auto cl = std::make_pair(i, (double)TMetric::Distance(getCentroid(i), embedding));
-            // upper_bound, not lower_bound: on equal distances the cluster with the lower number wins,
-            // the same way as in FindCluster(). Otherwise rows may be assigned to different clusters
-            // during the K-means and the upload passes of the index build.
-            auto it = std::upper_bound(clusters.begin(), clusters.end(), cl, [](const std::pair<ui32, double>& a, const std::pair<ui32, double>& b) {
+            auto it = std::lower_bound(clusters.begin(), clusters.end(), cl, [](const std::pair<ui32, double>& a, const std::pair<ui32, double>& b) {
                 return a.second < b.second;
             });
             if (clusters.size() < n) {
@@ -424,7 +415,7 @@ public:
         std::optional<ui32> closest = {};
         for (size_t i = 0; const auto& cluster : Clusters) {
             auto distance = TMetric::Distance(cluster, embedding);
-            if (distance < min) {
+            if (distance <= min) {
                 min = distance;
                 closest = i;
             }
@@ -445,8 +436,14 @@ public:
     void AggregateToCluster(ui32 pos, const TArrayRef<const char>& embedding, ui64 weight) override {
         Y_ENSURE(Mode == EClustersMode::Accumulate, "Assignment-only clusters cannot accumulate vectors");
         auto& aggregate = NextClusters.at(pos);
-        auto* coords = aggregate.data();
         Y_ENSURE(IsExpectedFormat(embedding));
+        if (weight == 0) {
+            return;
+        }
+        if (aggregate.empty()) {
+            aggregate.resize(Dimensions, 0);
+        }
+        auto* coords = aggregate.data();
 
         if constexpr (TMetric::AggregateNormalized) {
             const auto norm = GetEmbeddingNorm(embedding);
@@ -692,6 +689,19 @@ auto WithVectorType(Ydb::Table::VectorIndexSettings::VectorType type, TCallback 
 
 ui8 GetVectorFormat(const Ydb::Table::VectorIndexSettings& settings) {
     return WithVectorType(settings.vector_type(), []<typename T>() -> ui8 { return Format<T>; });
+}
+
+double CalcSquaredEuclideanDistance(TStringBuf a, TStringBuf b) {
+    return KnnDistance<double>::SquaredEuclideanDistance(a, b).value();
+}
+
+bool IsCosineMetric(const Ydb::Table::VectorIndexSettings& settings) {
+    return settings.metric() == Ydb::Table::VectorIndexSettings::DISTANCE_COSINE
+        || settings.metric() == Ydb::Table::VectorIndexSettings::SIMILARITY_COSINE;
+}
+
+float CalcCosineSimilarity(TStringBuf a, TStringBuf b) {
+    return KnnDistance<>::CosineSimilarity(a, b).value();
 }
 
 std::unique_ptr<IClusters> CreateClusters(const Ydb::Table::VectorIndexSettings& settings, ui32 maxRounds, TString& error, EClustersMode mode) {

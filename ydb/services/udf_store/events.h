@@ -5,6 +5,12 @@
 #include <ydb/library/actors/core/event_local.h>
 #include <ydb/library/actors/core/events.h>
 
+#include <memory>
+
+namespace NYdb::NWasm {
+struct TNativeHostModule;
+}   // namespace NYdb::NWasm
+
 namespace NKikimr::NUdfStore {
 
 enum EEv {
@@ -54,6 +60,7 @@ struct TEvReadBodyResponse: public NActors::TEventLocal<TEvReadBodyResponse, EvR
     //! say whose reply this is.
     EUdfType Type;
     TString ErrorMessage;
+    std::shared_ptr<const NYdb::NWasm::TNativeHostModule> NativeHost;
 
     TEvReadBodyResponse(bool success, const TString& name, EUdfType type, const TString& errorMessage = {})
         : Success(success)

@@ -1,47 +1,47 @@
 {
-    "test.test[aggregate-Results]": [
+    "test.test[aggregate]": [
         {
-            "uri": "file://test.test_aggregate-Results_/results.txt"
+            "uri": "file://test.test_aggregate_/results.txt"
         }
     ],
-    "test.test[aggregate_grouped-Results]": [
+    "test.test[aggregate_grouped]": [
         {
-            "uri": "file://test.test_aggregate_grouped-Results_/results.txt"
+            "uri": "file://test.test_aggregate_grouped_/results.txt"
         }
     ],
-    "test.test[aggregate_invalid_algorithm-Results]": [
+    "test.test[aggregate_invalid_algorithm]": [
         {
-            "uri": "file://test.test_aggregate_invalid_algorithm-Results_/extracted"
+            "uri": "file://test.test_aggregate_invalid_algorithm_/extracted"
         }
     ],
-    "test.test[aggregate_invalid_hash-Results]": [
+    "test.test[aggregate_invalid_hash]": [
         {
-            "uri": "file://test.test_aggregate_invalid_hash-Results_/extracted"
+            "uri": "file://test.test_aggregate_invalid_hash_/extracted"
         }
     ],
-    "test.test[aggregate_invalid_type-Results]": [
+    "test.test[aggregate_invalid_type]": [
         {
-            "uri": "file://test.test_aggregate_invalid_type-Results_/extracted"
+            "uri": "file://test.test_aggregate_invalid_type_/extracted"
         }
     ],
-    "test.test[aggregate_mismatched_algorithm-Results]": [
+    "test.test[aggregate_mismatched_algorithm]": [
         {
-            "uri": "file://test.test_aggregate_mismatched_algorithm-Results_/extracted"
+            "uri": "file://test.test_aggregate_mismatched_algorithm_/extracted"
         }
     ],
-    "test.test[aggregate_state-Results]": [
+    "test.test[aggregate_state]": [
         {
-            "uri": "file://test.test_aggregate_state-Results_/results.txt"
+            "uri": "file://test.test_aggregate_state_/results.txt"
         }
     ],
-    "test.test[aggregate_types-Results]": [
+    "test.test[aggregate_types]": [
         {
-            "uri": "file://test.test_aggregate_types-Results_/results.txt"
+            "uri": "file://test.test_aggregate_types_/results.txt"
         }
     ],
-    "test.test[canonical_json-Results]": [
+    "test.test[canonical_json]": [
         {
-            "uri": "file://test.test_canonical_json-Results_/results.txt"
+            "uri": "file://test.test_canonical_json_/results.txt"
         }
     ]
 }

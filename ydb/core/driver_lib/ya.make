@@ -2,6 +2,8 @@ RECURSE(
     cli_base
     cli_config_base
     cli_utils
+    http_proxy
+    kqp
     run
     service_initializer
     version

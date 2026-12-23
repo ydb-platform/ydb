@@ -410,6 +410,9 @@ struct TArrowFormatConfig
     //! Write YSON-encoded complex types as Arrow types.
     bool EnableComplexTypes;
 
+    //! Produce columnar batches when parsing Arrow input.
+    bool UseColumnarBatch;
+
     REGISTER_YSON_STRUCT(TArrowFormatConfig);
 
     static void Register(TRegistrar registrar);

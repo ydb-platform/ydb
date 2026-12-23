@@ -10,8 +10,8 @@
 #include <yql/essentials/minikql/codegen/codegen.h>
 #endif
 
-#include <yt/cpp/mapreduce/interface/io.h>
-#include <yt/cpp/mapreduce/io/stream_table_reader.h>
+#include <yt/cpp/mapreduce/interface/fwd.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
 
 #include <library/cpp/yson/zigzag.h>
 
@@ -22,9 +22,9 @@
 #include <util/generic/maybe.h>
 #include <util/stream/output.h>
 #include <util/stream/input.h>
-#include <util/stream/holder.h>
 #include <util/system/compiler.h>
 
+#include <atomic>
 #include <exception>
 
 namespace NYql {
@@ -156,13 +156,21 @@ private:
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-class TMkqlInput: public THoldingStream<NYT::NDetail::TInputStreamProxy, IInputStream> {
-    using TBase = THoldingStream<NYT::NDetail::TInputStreamProxy, IInputStream>;
+class TMkqlInput final: public NYT::TRawTableReader {
 public:
-    TMkqlInput(::THolder<IInputStream> h)
-        : TBase(std::move(h))
-    {
-    }
+    explicit TMkqlInput(THolder<IInputStream> input);
+
+    bool Retry(const TMaybe<ui32>&, const TMaybe<ui64>&, const std::exception_ptr&) override;
+    void ResetRetries() override;
+    bool HasRangeIndices() const override;
+    void Abort() override;
+    bool IsAborted() const override;
+
+private:
+    size_t DoRead(void* buf, size_t len) override;
+
+    THolder<IInputStream> Input_;
+    std::atomic<bool> Aborted_ = false;
 };
 
 THolder<IInputStream> MakeStringInput(const TString& str, bool decompress);

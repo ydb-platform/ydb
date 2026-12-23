@@ -203,7 +203,9 @@ JOIN_SRCS(
 JOIN_SRCS(
     all_datashard_split.cpp
     datashard_split_dst.cpp
+    datashard_split_dst_lock_change_records.cpp
     datashard_split_src.cpp
+    datashard_split_src_lock_change_records.cpp
 )
 
 JOIN_SRCS(
@@ -500,6 +502,7 @@ PEERDIR(
     ydb/core/tx/locks
     ydb/core/tx/long_tx_service/public
     ydb/core/tx/sequenceproxy/public
+    ydb/core/tx/time_cast
     ydb/core/util
     ydb/core/wrappers
     ydb/core/ydb_convert
@@ -513,6 +516,7 @@ PEERDIR(
     ydb/library/protobuf_printer
     ydb/library/table_digest
     ydb/library/yql/dq/actors
+    ydb/library/generated_columns
     ydb/public/api/protos
     ydb/services/lib/sharding
     yql/essentials/core/minsketch

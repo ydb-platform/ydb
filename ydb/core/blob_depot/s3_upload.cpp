@@ -32,8 +32,6 @@ namespace NKikimr::NBlobDepot {
     };
 
     class TS3Manager::TUploaderActor : public TActorBootstrapped<TUploaderActor> {
-        static constexpr size_t MaxReadsInFlight = 16;
-
         struct TRead {
             std::variant<TLogoBlobID, TS3Locator> Source;
             ui32 Begin;
@@ -92,8 +90,11 @@ namespace NKikimr::NBlobDepot {
 
     private:
         void PumpReads() {
+            // Queued SDK work must stop when its uploader exits.
+            const std::weak_ptr<std::atomic_bool> uploader = PutRetried;
+            const auto canContinue = [uploader](const auto*) { return !uploader.expired(); };
             const TMonotonic deadline = TActivationContext::Monotonic() + TS3RequestTimer::Timeout;
-            while (NextRead < Reads.size() && ReadDeadlines.size() < MaxReadsInFlight) {
+            while (NextRead < Reads.size() && ReadDeadlines.size() < MaxCoolingReadsPerUploader) {
                 const size_t index = NextRead++;
                 const auto& read = Reads[index];
                 ReadDeadlines.emplace(index, deadline);
@@ -109,7 +110,10 @@ namespace NKikimr::NBlobDepot {
                         .WithBucket(Bucket)
                         .WithKey(name)
                         .WithRange(TStringBuilder() << "bytes=" << read.Begin << '-' << inclusiveEnd);
-                    Send(WrapperId, new TEvExternalStorage::TEvGetObjectRequest(request), IEventHandle::FlagTrackDelivery);
+                    request.SetContinueRequestHandler(canContinue);
+                    Send(WrapperId, new TEvExternalStorage::TEvGetObjectRequest(request,
+                        std::make_shared<TS3GetContext>(deadline, TS3GetContext::ESource::Cooling)),
+                        IEventHandle::FlagTrackDelivery);
                 }
             }
 
@@ -122,12 +126,10 @@ namespace NKikimr::NBlobDepot {
             const auto putDeadline = TActivationContext::Monotonic() + PutTimeout;
             Timer.Arm(putDeadline);
             auto request = Aws::S3::Model::PutObjectRequest().WithBucket(Bucket).WithKey(ObjectName);
-            // Queued SDK work can outlive the tablet. Stop it when its uploader has exited.
-            const std::weak_ptr<std::atomic_bool> put = PutRetried;
-            request.SetContinueRequestHandler([put](const auto*) { return !put.expired(); });
+            request.SetContinueRequestHandler(canContinue);
             // A final 4xx only rules out the last attempt. An earlier request may still reach S3.
-            request.SetRequestRetryHandler([put](const auto&) {
-                if (const auto retried = put.lock()) {
+            request.SetRequestRetryHandler([uploader](const auto&) {
+                if (const auto retried = uploader.lock()) {
                     retried->store(true);
                 }
             });

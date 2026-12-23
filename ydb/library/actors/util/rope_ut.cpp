@@ -127,6 +127,31 @@ Y_UNIT_TEST_SUITE(TRope) {
         UNIT_ASSERT_VALUES_EQUAL(RopeToString(rope), "payload");
     }
 
+    Y_UNIT_TEST(UnsafeContiguousDataMutUsesChunkOffset) {
+        TRope rope = CreateRope("abcdef", 3);
+        TRope::TIterator it = rope.Begin() + 4; // second byte of the second chunk
+        UNIT_ASSERT_VALUES_EQUAL(it.ChunkOffset(), 1u);
+        *it.UnsafeContiguousDataMut() = 'X';
+        UNIT_ASSERT_VALUES_EQUAL(RopeToString(rope), "abcdXf");
+        UNIT_ASSERT_VALUES_EQUAL(*it.ContiguousData(), 'X');
+    }
+
+    Y_UNIT_TEST(PostfixIncrement) {
+        auto rope = CreateRope("abcdef", 3);
+        auto check = [](auto it, auto end) {
+            auto first = it;
+            auto second = it + 3;
+            auto previous = it++;
+            UNIT_ASSERT(previous == first);
+            UNIT_ASSERT(it == second);
+            previous = it++;
+            UNIT_ASSERT(previous == second);
+            UNIT_ASSERT(it == end);
+        };
+        check(rope.Begin(), rope.End());
+        check(rope.begin(), rope.end()); // const iterators
+    }
+
     Y_UNIT_TEST(StringCompare) {
         TRope rope = CreateRope(Text, 10);
         UNIT_ASSERT_EQUAL(rope, Text);

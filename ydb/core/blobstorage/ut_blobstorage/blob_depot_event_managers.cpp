@@ -36,7 +36,7 @@ std::unique_ptr<IEventHandle> CaptureAnyResult(TEnvironmentSetup& env, TActorId 
     });
 
     wakeup = env.Runtime->AllocateEdgeActor(sender.NodeId(), __FILE__, __LINE__);
-    env.Runtime->Schedule(deadline, new IEventHandle(TEvents::TSystem::Wakeup, 0, wakeup, {}, nullptr, 0), nullptr,
+    env.Runtime->Schedule(deadline, IEventHandle::Create(TEvents::TSystem::Wakeup, 0, wakeup, {}, nullptr, 0), nullptr,
         wakeup.NodeId());
     ids.insert(wakeup);
 
@@ -55,7 +55,7 @@ std::unique_ptr<IEventHandle> CaptureAnyResult(TEnvironmentSetup& env, TActorId 
 }
 
 void SendTEvPut(TEnvironmentSetup& env, TActorId sender, ui32 groupId, TLogoBlobID id, TString data, ui64 cookie) {
-    auto ev = new TEvBlobStorage::TEvPut(id, data, TInstant::Max());
+    auto ev = NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max());
 
 #ifdef LOG_PUT
     Cerr << "Request# " << ev->Print(false) << Endl;
@@ -118,7 +118,7 @@ void VerifiedPut(TEnvironmentSetup& env, ui32 nodeId, ui32 groupId, TBlobInfo& b
 
 void SendTEvGet(TEnvironmentSetup& env, TActorId sender, ui32 groupId, TLogoBlobID id,
         bool mustRestoreFirst, bool isIndexOnly, std::optional<TEvBlobStorage::TEvGet::TForceBlockTabletData> forceBlockTabletData, ui64 cookie) {
-    auto ev = new TEvBlobStorage::TEvGet(id, 0, id.BlobSize(), TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead,
+    auto ev = NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, id.BlobSize(), TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead,
             mustRestoreFirst, isIndexOnly, forceBlockTabletData);
 
 #ifdef LOG_GET
@@ -206,7 +206,7 @@ void SendTEvGet(TEnvironmentSetup& env, TActorId sender, ui32 groupId, std::vect
         queries[i].Size = blobs[i].Data.size();
     }
 
-    auto ev = new TEvBlobStorage::TEvGet(queries, sz, TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead,
+    auto ev = NActors::NewEvent<TEvBlobStorage::TEvGet>(queries, sz, TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead,
             mustRestoreFirst, isIndexOnly, forceBlockTabletData);
 
 #ifdef LOG_MULTIGET
@@ -283,7 +283,7 @@ void VerifiedGet(TEnvironmentSetup& env, ui32 nodeId, ui32 groupId, std::vector<
 
 void SendTEvRange(TEnvironmentSetup& env, TActorId sender, ui32 groupId, ui64 tabletId,
         TLogoBlobID from, TLogoBlobID to, bool mustRestoreFirst, bool indexOnly, ui64 cookie) {
-    auto ev = new TEvBlobStorage::TEvRange(tabletId, from, to, mustRestoreFirst, TInstant::Max(), indexOnly);
+    auto ev = NActors::NewEvent<TEvBlobStorage::TEvRange>(tabletId, from, to, mustRestoreFirst, TInstant::Max(), indexOnly);
 
 #ifdef LOG_RANGE
     Cerr << "Request# " << ev->ToString() << Endl;
@@ -378,7 +378,7 @@ void VerifiedRange(TEnvironmentSetup& env, ui32 nodeId, ui32 groupId, ui64 table
 
 void SendTEvDiscover(TEnvironmentSetup& env, TActorId sender, ui32 groupId, ui64 tabletId, ui32 minGeneration, bool readBody,
         bool discoverBlockedGeneration, ui32 forceBlockedGeneration, bool fromLeader, ui64 cookie) {
-    auto ev = new TEvBlobStorage::TEvDiscover(tabletId, minGeneration, readBody, discoverBlockedGeneration,
+    auto ev = NActors::NewEvent<TEvBlobStorage::TEvDiscover>(tabletId, minGeneration, readBody, discoverBlockedGeneration,
             TInstant::Max(), forceBlockedGeneration, fromLeader);
 
 #ifdef LOG_DISCOVER
@@ -478,7 +478,7 @@ void SendTEvCollectGarbage(TEnvironmentSetup& env, TActorId sender, ui32 groupId
     ui32 collectStep, TVector<TLogoBlobID> *keep, TVector<TLogoBlobID> *doNotKeep,
     bool isMultiCollectAllowed, bool hard, ui64 cookie)
 {
-    auto ev = new TEvBlobStorage::TEvCollectGarbage(tabletId, recordGeneration, perGenerationCounter, channel,
+    auto ev = NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(tabletId, recordGeneration, perGenerationCounter, channel,
                 collect, collectGeneration, collectStep, keep, doNotKeep, TInstant::Max(), isMultiCollectAllowed,
                 TWriteSource::Unknown, hard);
 
@@ -596,7 +596,7 @@ void VerifiedCollectGarbage(TEnvironmentSetup& env, ui32 nodeId, ui32 groupId,
 
 
 void SendTEvBlock(TEnvironmentSetup& env, TActorId sender, ui32 groupId, ui64 tabletId, ui32 generation, ui64 cookie) {
-    auto ev = new TEvBlobStorage::TEvBlock(tabletId, generation, TInstant::Max());
+    auto ev = NActors::NewEvent<TEvBlobStorage::TEvBlock>(tabletId, generation, TInstant::Max());
 
 #ifdef LOG_BLOCK
     Cerr << "Request# " << ev->Print(true) << Endl;
@@ -648,7 +648,7 @@ void VerifiedBlock(TEnvironmentSetup& env, ui32 nodeId, ui32 groupId, ui64 table
 
 
 void SendTEvCheckIntegrity(TEnvironmentSetup& env, TActorId sender, ui32 groupId, TLogoBlobID id, ui64 cookie) {
-    auto ev = new TEvBlobStorage::TEvCheckIntegrity(id, TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead);
+    auto ev = NActors::NewEvent<TEvBlobStorage::TEvCheckIntegrity>(id, TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead);
     env.Runtime->WrapInActorContext(sender, [&] {
         SendToBSProxy(sender, groupId, ev, cookie);
     });

@@ -18,6 +18,8 @@ using namespace NYdb;
 using namespace NYdb::NTable;
 
 namespace {
+    constexpr int PopulatedKeysPerWorker = 100;
+
     class TTableSplitTestServer : public TKikimrWithGrpcAndRootSchema {
     public:
         explicit TTableSplitTestServer(NKikimrConfig::TAppConfig appConfig = {})
@@ -74,7 +76,7 @@ void SetAutoSplitByLoad(NYdb::NTable::TTableClient& client, const TString& table
     }
 }
 
-void RunQueryInLoop(NYdb::NTable::TTableClient& client, TString query, int keyCount, TAtomic& enough, TString namePrefix) {
+void RunQueryInLoop(NYdb::NTable::TTableClient& client, TString query, int keyCount, TAtomic& enough, TString namePrefix, bool requireSuccess = false) {
     auto sessionResult = client.CreateSession().ExtractValueSync();
     UNIT_ASSERT_VALUES_EQUAL(sessionResult.GetStatus(), EStatus::SUCCESS);
     auto session = sessionResult.GetSession();
@@ -113,18 +115,54 @@ void RunQueryInLoop(NYdb::NTable::TTableClient& client, TString query, int keyCo
             Cerr << result.GetStatus() << ": " << err << Endl;
         }
         UNIT_ASSERT_EQUAL(result.IsTransportError(), false);
+        if (requireSuccess) {
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
     }
 };
 
+// Batch populated point lookups so that each child remains busy after a split.
+// A single lookup per RPC spreads too little DataShard work over the new shards.
+void RunPopulatedReadsInLoop(NYdb::NTable::TTableClient& client, const TString& query,
+        TAtomic& enough, const TString& namePrefix) {
+    auto sessionResult = client.CreateSession().ExtractValueSync();
+    UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+    auto session = sessionResult.GetSession();
+
+    auto paramsBuilder = client.GetParamsBuilder();
+    auto& keys = paramsBuilder.AddParam("$keys").BeginList();
+    for (int key = 0; key < PopulatedKeysPerWorker; ++key) {
+        const TString name = namePrefix + ToString(key);
+        keys.AddListItem().BeginStruct()
+            .AddMember("NameHash").Uint32(MurmurHash<ui32>(name.data(), name.size()))
+            .AddMember("Name").Utf8(name)
+            .EndStruct();
+    }
+    keys.EndList().Build();
+    const auto params = paramsBuilder.Build();
+    const auto settings = TExecDataQuerySettings().KeepInQueryCache(true);
+
+    for (int iteration = 0; iteration < 100000 && !AtomicGet(enough); ++iteration) {
+        auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), params, settings)
+            .ExtractValueSync();
+        if (result.GetStatus() == EStatus::OVERLOADED) {
+            continue;
+        }
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), PopulatedKeysPerWorker);
+    }
+}
+
 Y_UNIT_TEST_SUITE(YdbTableSplit) {
-    void DoTestSplitByLoad(TKikimrWithGrpcAndRootSchema& server, TString query, bool fillWithData = false, size_t minSplits = 1) {
+    void DoTestSplitByLoad(TKikimrWithGrpcAndRootSchema& server, TString query, bool populatedBatchReads = false, size_t minSplits = 1) {
         NYdb::TDriver driver(TDriverConfig().SetEndpoint(TStringBuilder() << "localhost:" << server.GetPort()));
         NYdb::NTable::TTableClient client(driver);
         NFlatTests::TFlatMsgBusClient oldClient(server.ServerSettings->Port);
 
         CreateTestTable(client, "/Root/Foo");
 
-        if (fillWithData) {
+        if (populatedBatchReads) {
             IThreadFactory* pool = SystemThreadFactory();
 
             TAtomic enough = 0;
@@ -143,7 +181,7 @@ Y_UNIT_TEST_SUITE(YdbTableSplit) {
                     VALUES ($name_hash, $name, $version, $timestamp);
                 )";
                 threads[i] = pool->Run([&client, upsertQuery, &enough, namePrefix]() {
-                    RunQueryInLoop(client, upsertQuery, 100, enough, namePrefix);
+                    RunQueryInLoop(client, upsertQuery, PopulatedKeysPerWorker, enough, namePrefix, /* requireSuccess */ true);
                 });
             }
             for (size_t i = 0; i < threads.size(); i++) {
@@ -177,8 +215,12 @@ Y_UNIT_TEST_SUITE(YdbTableSplit) {
         threads.resize(10);
         for (size_t i = 0; i < threads.size(); i++) {
             TString namePrefix = ToString(i) + "_";
-            threads[i] = pool->Run([&client, &query, &enough, namePrefix, &finished]() {
-                RunQueryInLoop(client, query, 100000, enough, namePrefix);
+            threads[i] = pool->Run([&client, &query, &enough, namePrefix, &finished, populatedBatchReads]() {
+                if (populatedBatchReads) {
+                    RunPopulatedReadsInLoop(client, query, enough, namePrefix);
+                } else {
+                    RunQueryInLoop(client, query, 100000, enough, namePrefix);
+                }
                 AtomicIncrement(finished);
             });
         }
@@ -224,17 +266,16 @@ Y_UNIT_TEST_SUITE(YdbTableSplit) {
     }
 
     Y_UNIT_TEST(SplitByLoadWithReadsMultipleSplitsWithData) {
-        TString query =
-                "DECLARE $name_hash AS Uint32;\n"
-                "DECLARE $name AS Utf8;\n"
-                "DECLARE $version AS Uint32;\n"
-                "DECLARE $timestamp AS Int64;\n\n"
-                "SELECT * FROM `/Root/Foo` \n"
-                "WHERE NameHash = $name_hash AND Name = $name";
+        TString query = R"(
+            DECLARE $keys AS List<Struct<NameHash: Uint32, Name: Utf8>>;
+            SELECT t.* FROM AS_TABLE($keys) AS k
+            INNER JOIN `/Root/Foo` AS t
+            ON t.NameHash = k.NameHash AND t.Name = k.Name;
+        )";
 
         NKikimrConfig::TAppConfig appConfig;
         TTableSplitTestServer server(appConfig);
-        DoTestSplitByLoad(server, query, /* fill with data */ true, /* at least two splits */ 2);
+        DoTestSplitByLoad(server, query, /* populated batch reads */ true, /* at least two splits */ 2);
     }
 
     Y_UNIT_TEST(SplitByLoadWithUpdates) {

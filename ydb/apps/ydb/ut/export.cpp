@@ -311,6 +311,13 @@ class TTableImpl : public TMockTableService {
 public:
     grpc::Status DescribeTable(grpc::ServerContext* context, const Ydb::Table::DescribeTableRequest* request, Ydb::Table::DescribeTableResponse* response) override {
         Y_UNUSED(context);
+        if (request->path() == DeniedPath) {
+            auto* op = response->mutable_operation();
+            op->set_ready(true);
+            op->set_status(Ydb::StatusIds::UNAUTHORIZED);
+            op->add_issues()->set_message("Access denied to " + DeniedPath);
+            return grpc::Status::OK;
+        }
         Ydb::Table::DescribeTableResult res;
         res.mutable_self()->set_name(TStringBuf(request->path()).RNextTok('/'));
         res.mutable_self()->set_type(Ydb::Scheme::Entry::TABLE);
@@ -330,7 +337,10 @@ public:
 
     void ClearExpectations() override {
         TableAttributes.clear();
+        DeniedPath.clear();
     }
+
+    TString DeniedPath;
 
 private:
     THashMap<TString, THashMap<TString, TString>> TableAttributes;
@@ -358,16 +368,19 @@ public:
 };
 
 Y_UNIT_TEST_SUITE(ExportTest) {
-    Y_UNIT_TEST_F(ExpandExternalDataSources, TExportFixture) {
+    Y_UNIT_TEST_F(ExpandExternalDataSourcesAndCoordinationNodes, TExportFixture) {
         for (const bool nfs : {false, true}) {
             Service<TSchemeImpl>()
                 .ExpectListDirectory(GetDatabase())
                 .ExpectChild(GetDatabase(), "nested", Ydb::Scheme::Entry::DIRECTORY)
                 .ExpectChild(GetDatabase(), "skip", Ydb::Scheme::Entry::EXTERNAL_DATA_SOURCE)
+                .ExpectChild(GetDatabase(), "skip_node", Ydb::Scheme::Entry::COORDINATION_NODE)
                 .ExpectListDirectory(GetDatabase() + "/nested")
+                .ExpectChild(GetDatabase() + "/nested", "coord", Ydb::Scheme::Entry::COORDINATION_NODE)
                 .ExpectChild(GetDatabase() + "/nested", "source", Ydb::Scheme::Entry::EXTERNAL_DATA_SOURCE);
             auto& service = Service<TExportImpl>();
             service.ExpectCommonDstPrefix("/dst")
+                .ExpectItem(GetDatabase() + "/nested/coord", nfs ? "" : "/dst/nested/coord")
                 .ExpectItem(GetDatabase() + "/nested/source", nfs ? "" : "/dst/nested/source");
 
             TList<TString> args = {"-e", GetEndpoint(), "-d", GetDatabase(), "export"};
@@ -861,6 +874,20 @@ Y_UNIT_TEST_SUITE(ExportTest) {
         );
     }
 
+    Y_UNIT_TEST_F(DoNotStartPartialExportWhenTableAttributesAreInaccessible, TExportFixture) {
+        const TString root = GetDatabase() + "/reports";
+        Service<TSchemeImpl>()
+            .ExpectListDirectory(root)
+            .ExpectChild(root, "orders", Ydb::Scheme::Entry::TABLE)
+            .ExpectChild(root, "payments", Ydb::Scheme::Entry::TABLE);
+        Service<TTableImpl>().DeniedPath = root + "/payments";
+        Service<TExportImpl>().ExpectNoExportCall();
+        ExpectFail();
+        TString error;
+        RunCli(ExportArgs({"--include", "reports", "--exclude", "^scratch$"}), {}, {}, &error);
+        UNIT_ASSERT_STRING_CONTAINS(error, "Access denied to " + root + "/payments");
+    }
+
     Y_UNIT_TEST_F(ExcludeClientFilterFailsWhenAllItemsFilteredOut, TExportFixture) {
         Service<TSchemeImpl>()
             .ExpectListDirectory("/test_database/export-root")
@@ -949,6 +976,18 @@ Y_UNIT_TEST_SUITE(ExportTest) {
     }
 
     Y_UNIT_TEST_F(PassEncryptionKey, TExportFixture) {
+        // An incomplete configuration must never silently start an unencrypted export.
+        const TString keyFile = EnvFile("encryption-key", "key");
+        auto reject = [&](const TList<TString>& options, const TString& message) {
+            Service<TExportImpl>().ExpectNoExportCall();
+            ExpectFail();
+            TString error;
+            RunCli(ExportArgs(options), {}, {}, &error);
+            UNIT_ASSERT_STRING_CONTAINS(error, message);
+        };
+        reject({"--encryption-algorithm", "AES-128-GCM"}, "No encryption key provided");
+        reject({"--encryption-key-file", keyFile}, "No encryption algorithm provided");
+
         {
             Service<TExportImpl>()
                 .ExpectBucket(TEST_BUCKET)
@@ -976,8 +1015,6 @@ Y_UNIT_TEST_SUITE(ExportTest) {
                 }
             );
         }
-
-        const TString keyFile = EnvFile("encryption-key", "key");
 
         {
             Service<TExportImpl>()

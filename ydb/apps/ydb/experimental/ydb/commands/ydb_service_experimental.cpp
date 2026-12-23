@@ -20,8 +20,6 @@
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
 #include <library/cpp/json/json_prettifier.h>
-#include <library/cpp/protobuf/util/pb_io.h>
-#include <library/cpp/protobuf/json/json2proto.h>
 
 #include <util/generic/guid.h>
 #include <util/string/printf.h>

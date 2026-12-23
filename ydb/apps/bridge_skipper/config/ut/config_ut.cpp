@@ -272,12 +272,14 @@ Y_UNIT_TEST_SUITE(TSkipperConfiguration) {
         UNIT_ASSERT(ParseEntrypointArguments({"--help"}).Action == EEntrypointAction::Help);
         UNIT_ASSERT(ParseEntrypointArguments({"--version"}).Action == EEntrypointAction::Version);
         UNIT_ASSERT(ParseEntrypointArguments({"--config=c", "--state-dir=s", "--clear-pending-mutation"}).ClearPendingMutation);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(ParseEntrypointArguments({"--config=c", "--state-dir=s", "--clear-pending-mutation=true"}),
+            yexception, "--clear-pending-mutation does not take a value");
         UNIT_ASSERT(EntrypointHelp().Contains("--clear-pending-mutation"));
         for (const TVector<TString>& bad : {
                 TVector<TString>{}, {"--check-config"}, {"--config", "c"},
                 {"--config=c", "--state-dir=s", "--member-id=m"}, {"--token", "secret"},
                 {"--config", "--state-dir", "s"}, {"--config="}, {"--help=true"},
-                {"--help", "--version"}, {"--help", "--help"}, {"--clear-pending-mutation=true"},
+                {"--help", "--version"}, {"--help", "--help"},
                 {"--config=c", "--state-dir=s", "--clear-pending-mutation", "--clear-pending-mutation"}}) {
             UNIT_ASSERT_EXCEPTION(ParseEntrypointArguments(bad), yexception);
         }

@@ -4581,6 +4581,7 @@ public:
     TActorId Source;
     TNodeId NodeId = 0;
     bool Wait = true;
+    bool ValidWait = false;
     TActorId WaitActorId;
     bool Ok = true;
 
@@ -4592,13 +4593,13 @@ public:
     {
         auto cgi = GetParams(Event.Get());
         NodeId = FromStringWithDefault<TNodeId>(cgi.Get("node"), NodeId);
-        Wait = FromStringWithDefault(cgi.Get("wait"), Wait);
+        ValidWait = ParseMonBool(cgi, "wait", Wait);
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_DRAIN_NODE; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
-        if (Event->GetMethod() != HTTP_METHOD_POST || !Self->FindNode(NodeId)) {
+        if (Event->GetMethod() != HTTP_METHOD_POST || !ValidWait || !Self->FindNode(NodeId)) {
             Ok = false;
             return true;
         }
@@ -5170,7 +5171,9 @@ public:
         , Event(ev->Release())
         , Source(source)
     {
-        Wait = FromStringWithDefault(GetParams(Event.Get()).Get("wait"), Wait);
+        if (!ParseMonBool(GetParams(Event.Get()), "wait", Wait)) {
+            Error = "wait must be 0, 1, false or true when supplied";
+        }
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_INIT_MIGRATION; }
@@ -5180,8 +5183,7 @@ public:
             Error = "Must use POST request";
             return true;
         }
-        if (Self->AreWeRootHive()) {
-            Error = "Cannot migrate to root hive";
+        if (Error) {
             return true;
         }
         auto ev = std::make_unique<TEvHive::TEvInitMigration>();
@@ -5192,11 +5194,33 @@ public:
                 return true;
             }
             try {
-                NProtobufJson::Json2Proto(params, ev->Record);
+                // Null fields are ignored by Json2Proto and could remove the intended filter.
+                const auto validateFields = [](const auto& self, const NJson::TJsonValue& value) -> void {
+                    Y_ENSURE(!value.IsNull(), "InitMigration fields must not be null");
+                    if (value.IsMap()) {
+                        for (const auto& [key, field] : value.GetMap()) {
+                            Y_UNUSED(key);
+                            self(self, field);
+                        }
+                    }
+                };
+                validateFields(validateFields, params);
+                const auto& maxTablets = params["MigrationFilter"]["MaxTabletsToSeize"];
+                if (maxTablets.IsDefined()) {
+                    Y_ENSURE(maxTablets.IsUInteger() && maxTablets.GetUInteger() <= Max<ui32>(),
+                        "MaxTabletsToSeize must be a uint32");
+                }
+                NProtobufJson::TJson2ProtoConfig config;
+                config.SetAllowUnknownFields(false).SetAllowDuplicateJsonKeys(false);
+                NProtobufJson::Json2Proto(Event->ExtendedQuery->GetPostContent(), ev->Record, config);
             } catch (const yexception&) {
-                Error = "Bad request";
+                Error = "Invalid InitMigration body: use MigrationFilter with supported, non-null fields";
                 return true;
             }
+        }
+        if (Self->AreWeRootHive()) {
+            Error = "Cannot migrate to root hive";
+            return true;
         }
         const bool canStart = Self->MigrationState == NKikimrHive::MIGRATION_READY
             || Self->MigrationState == NKikimrHive::MIGRATION_COMPLETE;
@@ -5376,6 +5400,7 @@ public:
     TTabletId TabletId = 0;
     TNodeId NodeId = 0;
     bool Wait = true;
+    bool ValidWait = false;
     bool Accepted = false;
 
     TTxMonEvent_MoveTablet(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
@@ -5387,7 +5412,7 @@ public:
         auto cgi = GetParams(Event.Get());
         TabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), TabletId);
         NodeId = FromStringWithDefault<TNodeId>(cgi.Get("node"), NodeId);
-        Wait = FromStringWithDefault(cgi.Get("wait"), Wait);
+        ValidWait = ParseMonBool(cgi, "wait", Wait);
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_MOVE_TABLET; }
@@ -5395,6 +5420,10 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Must use POST request"})"));
+            return true;
+        }
+        if (!ValidWait) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"wait must be 0, 1, false or true when supplied"})"));
             return true;
         }
         TLeaderTabletInfo* tablet = Self->FindTablet(TabletId);
@@ -5504,6 +5533,7 @@ public:
     const TActorId Source;
     TTabletId TabletId = 0;
     bool Wait = true;
+    bool ValidWait = false;
 
     TTxMonEvent_StopTablet(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
@@ -5513,7 +5543,7 @@ public:
     {
         auto cgi = GetParams(Event.Get());
         TabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), TabletId);
-        Wait = FromStringWithDefault(cgi.Get("wait"), Wait);
+        ValidWait = ParseMonBool(cgi, "wait", Wait);
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_STOP_TABLET; }
@@ -5521,6 +5551,10 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Must use POST request"})"));
+            return true;
+        }
+        if (!ValidWait) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"wait must be 0, 1, false or true when supplied"})"));
             return true;
         }
         TLeaderTabletInfo* tablet = Self->FindTablet(TabletId);
@@ -5670,6 +5704,7 @@ public:
     const TActorId Source;
     TTabletId TabletId = 0;
     bool Wait = true;
+    bool ValidWait = false;
 
     TTxMonEvent_ResumeTablet(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
@@ -5679,7 +5714,7 @@ public:
     {
         auto cgi = GetParams(Event.Get());
         TabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), TabletId);
-        Wait = FromStringWithDefault(cgi.Get("wait"), Wait);
+        ValidWait = ParseMonBool(cgi, "wait", Wait);
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_RESUME_TABLET; }
@@ -5687,6 +5722,10 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Must use POST request"})"));
+            return true;
+        }
+        if (!ValidWait) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"wait must be 0, 1, false or true when supplied"})"));
             return true;
         }
         TLeaderTabletInfo* tablet = Self->FindTablet(TabletId);
@@ -7426,7 +7465,9 @@ public:
                     SetFreeze requires freeze. MoveData defaults to dryRun=0 and wait=0 when omitted.
                     StopDomain defaults to stop=1 when omitted.</p>
                 <p id="migrationHelp" style="display:none">InitMigration sends JSON. To filter the migration,
-                    add a custom parameter named MigrationFilter with a JSON object as its value.</p>
+                    add a custom parameter named MigrationFilter with a JSON object as its value.
+                    Supported fields: FilterDomain (SchemeShard and PathId), NewOwnerID,
+                    MaxTabletsToSeize and WaitForTabletsToRise. Leave it empty for an unfiltered request.</p>
             </div>
         )";
 
@@ -7440,6 +7481,9 @@ public:
         out << R"(
             <div class="form-group">
                 <label>Custom params</label>
+                <p>Use Operation type (or Other...) to choose the command. Custom parameter names must be unique
+                    and cannot replace page, TabletID or a filled field above. Leave an optional field blank
+                    to supply it as a custom parameter.</p>
                 <div id="keyValuePairs">
                     <div class="key-value-pair">
                         <input type="text" name="key[]" placeholder="key">
@@ -7499,11 +7543,11 @@ public:
                 function prepareAndSubmit() {
                     const form = document.getElementById('dynamicForm');
                     const formData = new FormData(form);
-                    const data = {};
+                    const data = Object.create(null);
                     data['TabletID'] = hiveId;
 
                     for (let [key, value] of formData.entries()) {
-                        if (key === 'key[]' || key === 'value[]') {
+                        if (key === 'key[]' || key === 'value[]' || key === 'custom_page') {
                             continue;
                         }
 
@@ -7514,16 +7558,27 @@ public:
                             } else {
                                 data[key] = value;
                             }
-                        } else if (key !== 'wait' || value !== '') {
+                        } else if (value !== '') {
                             data[key] = value;
                         }
                     }
                     const keys = formData.getAll('key[]');
                     const values = formData.getAll('value[]');
+                    const usedKeys = new Set([...Object.keys(data), 'page', 'TabletID', 'custom_page']);
 
                     for (let i = 0; i < keys.length; i++) {
-                        if (keys[i].trim()) {
-                            data[keys[i]] = values[i];
+                        const key = keys[i];
+                        if (usedKeys.has(key)) {
+                            alert('Duplicate or reserved parameter: ' + key + '. Use the operation or field above, or remove the duplicate custom parameter.');
+                            return;
+                        }
+                        if (data.page === 'InitMigration' && values[i] !== '' && !['MigrationFilter', 'wait'].includes(key)) {
+                            alert('Unsupported InitMigration parameter: ' + (key || '(empty key)') + '. Use MigrationFilter for the filter.');
+                            return;
+                        }
+                        if (key.trim()) {
+                            usedKeys.add(key);
+                            data[key] = values[i];
                         }
                     }
                     sendPostRequest(data);
@@ -7551,17 +7606,53 @@ public:
                         }
                     };
                     if (data.page === 'InitMigration') {
-                        options.url = '?' + $.param({TabletID: hiveId, page: data.page, wait: data.wait});
+                        for (const [key, value] of Object.entries(data)) {
+                            if (!['TabletID', 'page', 'wait', 'MigrationFilter'].includes(key) && value !== '') {
+                                alert('Unsupported InitMigration parameter: ' + key + '. Use MigrationFilter for the filter.');
+                                return;
+                            }
+                        }
+                        const query = {TabletID: hiveId, page: data.page};
+                        if (Object.hasOwn(data, 'wait')) {
+                            query.wait = data.wait;
+                        }
+                        options.url = '?' + $.param(query);
                         options.contentType = 'application/json';
                         options.data = '{}';
                         if (data.MigrationFilter) {
                             try {
                                 const filter = JSON.parse(data.MigrationFilter);
-                                if (!filter || typeof filter !== 'object' || Array.isArray(filter)) {
-                                    throw new Error('Expected object');
+                                // Inspect numeric tokens before JSON.parse rounding can hide uint64 overflow.
+                                const tokens = data.MigrationFilter.matchAll(/"(?:\\.|[^"\\])*"|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g);
+                                for (const token of tokens) {
+                                    if (token[1] !== undefined && (!/^\d+$/.test(token[1]) || BigInt(token[1]) > 18446744073709551615n)) {
+                                        throw new Error('Numeric fields must be unsigned integers within uint64 range');
+                                    }
                                 }
+                                const domainSchema = {SchemeShard: 'uint64', PathId: 'uint64'};
+                                const filterSchema = {NewOwnerID: 'uint64', FilterDomain: domainSchema,
+                                    MaxTabletsToSeize: 'uint32', WaitForTabletsToRise: 'boolean'};
+                                function validate(value, schema, path) {
+                                    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+                                        throw new Error(path + ' must be a JSON object');
+                                    }
+                                    for (const [key, field] of Object.entries(value)) {
+                                        if (!Object.hasOwn(schema, key)) {
+                                            throw new Error('Unsupported field: ' + path + '.' + key);
+                                        }
+                                        const type = schema[key];
+                                        if (typeof type === 'object') {
+                                            validate(field, type, path + '.' + key);
+                                        } else if (type === 'boolean' ? typeof field !== 'boolean'
+                                            : typeof field !== 'number' || !Number.isInteger(field) || field < 0
+                                                || field > (type === 'uint32' ? 4294967295 : 18446744073709551615)) {
+                                            throw new Error('Invalid value for ' + path + '.' + key + ' (expected ' + type + ')');
+                                        }
+                                    }
+                                }
+                                validate(filter, filterSchema, 'MigrationFilter');
                             } catch (error) {
-                                alert('MigrationFilter must be a JSON object');
+                                alert('Invalid MigrationFilter: ' + error.message);
                                 return;
                             }
                             // Send the original JSON to preserve 64-bit tablet IDs.

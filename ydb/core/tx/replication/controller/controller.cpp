@@ -96,6 +96,7 @@ STFUNC(TController::StateWork) {
         HFunc(TEvPrivate::TEvBootPersistedWorkers, Handle);
         HFunc(TEvPrivate::TEvRemoveWorker, Handle);
         HFunc(TEvPrivate::TEvCompleteWorkerSet, Handle);
+        HFunc(TEvPrivate::TEvWorkerRegistrationError, Handle);
         HFunc(TEvPrivate::TEvRefreshCredentials, Handle);
         HFunc(TEvPrivate::TEvResumeDeferredAlter, Handle);
         HFunc(TEvPrivate::TEvDescribeTargetsResult, Handle);

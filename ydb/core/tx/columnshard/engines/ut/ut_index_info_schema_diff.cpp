@@ -48,7 +48,7 @@ TString Describe(const TIndexInfo& info) {
     info.GetMetadataManagerConstructor()->SerializeToProto(metadataManager);
     sb << "options actualization=" << info.GetSchemeNeedActualization() << " reader=" << info.GetScanReaderPolicyName().value_or("none")
        << " deduplication=" << (info.GetDeduplicationEnabled() ? ::ToString(*info.GetDeduplicationEnabled()) : "none")
-       << " cache_after_write=" << info.GetCacheBlobsAfterWrite()
+       << " cache_after_write=" << info.GetCacheBlobsAfterWrite() << " tiering_actualization=" << info.GetTieringNeedActualization()
        << " build_indexes=" << (info.GetInsertOptions().BuildIndexesEnabled ? ::ToString(*info.GetInsertOptions().BuildIndexesEnabled) : "none")
        << " build_indexes_min_bytes="
        << (info.GetInsertOptions().BuildIndexesMinBlobBytes ? ::ToString(*info.GetInsertOptions().BuildIndexesMinBlobBytes) : "none")
@@ -376,6 +376,7 @@ Y_UNIT_TEST_SUITE(TIndexInfoSchemaDiff) {
         options.SetScanReaderPolicyName("SIMPLE");
         options.SetDeduplicationEnabled(true);
         options.SetCacheBlobsAfterWrite(true);
+        options.SetTieringNeedActualization(true);
         options.MutableInsertOptions()->SetBuildIndexesEnabled(true);
         options.MutableInsertOptions()->SetBuildIndexesMinBlobBytes(1024);
         CheckDiffsBuildSchemas(history);
@@ -411,47 +412,11 @@ Y_UNIT_TEST_SUITE(TIndexInfoSchemaDiff) {
     }
 
     Y_UNIT_TEST(ChangeTieringActualizationOption) {
-        const auto storages = TTestStoragesManager::GetInstance();
-        const auto cache = std::make_shared<TSchemaObjectsCache>();
-
-        const auto schemaV1 = MakeSchemaV1();
-        const auto indexInfoV1 = TIndexInfo::BuildFromProto(1, schemaV1, storages, cache);
-        UNIT_ASSERT(indexInfoV1);
-        UNIT_ASSERT(!indexInfoV1->GetTieringNeedActualization());
-
-        auto schemaV2 = schemaV1;
-        schemaV2.SetVersion(2);
-        schemaV2.MutableOptions()->SetTieringNeedActualization(true);
-        const auto fullV2 = TIndexInfo::BuildFromProto(1, schemaV2, storages, cache);
-        UNIT_ASSERT(fullV2);
-        UNIT_ASSERT(fullV2->GetTieringNeedActualization());
-
-        const auto diffV2 = TSchemaDiffView::MakeSchemasDiff(schemaV1, schemaV2);
-        const auto indexInfoV2 = TIndexInfo::BuildFromProto(diffV2, *indexInfoV1, storages, cache);
-        UNIT_ASSERT(indexInfoV2);
-        UNIT_ASSERT(indexInfoV2->GetTieringNeedActualization());
-
-        auto schemaV3 = schemaV2;
-        schemaV3.SetVersion(3);
-        schemaV3.MutableOptions()->SetTieringNeedActualization(false);
-        const auto fullV3 = TIndexInfo::BuildFromProto(1, schemaV3, storages, cache);
-        UNIT_ASSERT(fullV3);
-        UNIT_ASSERT(!fullV3->GetTieringNeedActualization());
-
-        const auto diffV3 = TSchemaDiffView::MakeSchemasDiff(schemaV2, schemaV3);
-        const auto indexInfoV3 = TIndexInfo::BuildFromProto(diffV3, *indexInfoV2, storages, cache);
-        UNIT_ASSERT(indexInfoV3);
-        UNIT_ASSERT(!indexInfoV3->GetTieringNeedActualization());
-
-        std::vector<NKikimrTxColumnShard::TSchemaPresetVersionInfo> rows;
-        *rows.emplace_back().MutableDiff() = diffV2;
-        *rows.emplace_back().MutableDiff() = diffV3;
-        const auto merged = TSchemaDiffView::Merge(rows);
-        UNIT_ASSERT(merged.HasDiff());
-
-        const auto fromMerged = TIndexInfo::BuildFromProto(merged.GetDiff(), *indexInfoV1, storages, cache);
-        UNIT_ASSERT(fromMerged);
-        UNIT_ASSERT(!fromMerged->GetTieringNeedActualization());
+        TSchemaHistory history;
+        history.NextVersion().MutableOptions().SetTieringNeedActualization(true);
+        history.NextVersion().MutableOptions().SetTieringNeedActualization(false);
+        CheckDiffsBuildSchemas(history);
+        CheckMergedDiffBuildsSchema(history);
     }
 }
 

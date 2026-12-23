@@ -158,7 +158,9 @@ namespace NKikimr {
     void SetFakeMediatorAutoAdvance(TTestActorRuntime& runtime, bool enabled) {
         UNIT_ASSERT(!runtime.IsRealThreads());
         for (ui32 node = 0; node < runtime.GetNodeCount(); ++node) {
-            auto* proxy = dynamic_cast<TFakeMediatorTimecastProxy*>(runtime.FindActor(MakeMediatorTimecastProxyID(), node));
+            const auto actorId = runtime.GetLocalServiceId(MakeMediatorTimecastProxyID(), node);
+            UNIT_ASSERT(actorId);
+            auto* proxy = dynamic_cast<TFakeMediatorTimecastProxy*>(runtime.FindActor(actorId));
             UNIT_ASSERT(proxy);
             proxy->AutoAdvance = enabled;
         }

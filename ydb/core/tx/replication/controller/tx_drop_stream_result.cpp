@@ -90,9 +90,7 @@ public:
             if (Replication->GetDesiredState() == TReplication::EState::Done) {
                 // No round runs under DONE: fail it rather than finish with the stream left; a DONE retry retries.
                 Self->SetReplicationError(*Replication, *target);
-                db.Table<Schema::Replications>().Key(rid).Update(
-                    NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-                    NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
+                Self->SaveStatus(db, *Replication);
             }
             return true;
         }

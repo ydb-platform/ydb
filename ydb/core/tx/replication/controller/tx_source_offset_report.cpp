@@ -23,7 +23,7 @@ bool TController::NeedsRowIndexHeartbeats(const TWorkerId& id) const {
         && !replication->GetConfig().GetConsistencySettings().HasGlobal();
 }
 
-void TController::SetReplicationError(TReplication& replication, const TReplication::ITarget& target) const {
+void TController::SetReplicationError(TReplication& replication, const TReplication::ITarget& target) {
     if (DoneWaits.contains(replication.GetId())) {
         return;
     }
@@ -32,7 +32,7 @@ void TController::SetReplicationError(TReplication& replication, const TReplicat
     {
         return;
     }
-    replication.SetState(TReplication::EState::Error, TStringBuilder() << "Error in target #" << target.GetId()
+    GetAggregate(replication).RegisterFailure(TStringBuilder() << "Error in target #" << target.GetId()
         << ": " << target.GetIssue());
 }
 

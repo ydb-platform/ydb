@@ -246,9 +246,7 @@ private:
             db.Table<Schema::Targets>().Key(rid, tid).Update(
                 NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                 NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
-            db.Table<Schema::Replications>().Key(rid).Update(
-                NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-                NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
+            Self->SaveStatus(db, *Replication);
             YDB_LOG_ERROR_CTX(ctx, "Held worker error confirmed", {"rid", rid}, {"tid", tid}, {"error", *error});
         }
     }
@@ -272,9 +270,7 @@ private:
             db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
                 NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                 NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
-            db.Table<Schema::Replications>().Key(rid).Update(
-                NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-                NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
+            Self->SaveStatus(db, *Replication);
             YDB_LOG_ERROR_CTX(ctx, "Held worker error failed by the fallback", {"rid", rid}, {"tid", target->GetId()},
                 {"error", *error});
         }
@@ -319,9 +315,7 @@ private:
         db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
             NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
-        db.Table<Schema::Replications>().Key(rid).Update(
-            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-            NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
+        Self->SaveStatus(db, *Replication);
         YDB_LOG_ERROR_CTX(ctx, "Source topic cannot be followed: replication failed", {"rid", rid},
             {"tid", target->GetId()}, {"srcPath", object.SrcPath});
     }

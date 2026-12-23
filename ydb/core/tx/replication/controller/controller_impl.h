@@ -8,6 +8,7 @@
 #include "public_events.h"
 #include "replica_checksum_table.h"
 #include "replication.h"
+#include "replication_aggregate.h"
 #include "schema.h"
 #include "schema_sync.h"
 #include "session_info.h"
@@ -236,7 +237,11 @@ private:
     bool TracksSourceOffsets(const TWorkerId& id) const;
     // A ROW index build ends its fill on a heartbeat that older writers cannot read.
     bool NeedsRowIndexHeartbeats(const TWorkerId& id) const;
-    void SetReplicationError(TReplication& replication, const TReplication::ITarget& target) const;
+    void SetReplicationError(TReplication& replication, const TReplication::ITarget& target);
+    bool HasDeferredAlter(ui64 replicationId) const;
+    TReplicationAggregate& GetAggregate(const TReplication& replication);
+    void SaveStatus(NIceDb::TNiceDb& db, const TReplication& replication);
+    void HandleStatusChanged(ui64 replicationId, EReplicationStatus status);
     void DeleteProcessedSourceOffsets(ui64 replicationId, ui64 targetId, NIceDb::TNiceDb&);
     void StopWorkersForMismatch(ui64 replicationId, const TActorContext& ctx);
     void StopIndexedTableWorkers(const std::pair<ui64, ui64>& key);
@@ -430,6 +435,7 @@ private:
             const auto res = ReplicationsByPathId.emplace(pathId, replication);
             Y_VERIFY_S(res.second, "Duplication replication: " << pathId);
         }
+        ReplicationAggregates.emplace(id, TReplicationAggregate(replication));
 
         replication->SetLagChangedCallback([this] { UpdateLagCounters(); });
         replication->SetProgressCallback([this, id] { UpdateSchemaSyncCounters(id); });
@@ -453,6 +459,7 @@ private:
     TSysParams SysParams;
     THashMap<ui64, TReplication::TPtr> Replications;
     THashMap<TPathId, TReplication::TPtr> ReplicationsByPathId;
+    THashMap<ui64, TReplicationAggregate> ReplicationAggregates;
     struct TTargetDescriberInfo {
         ui64 Revision = 0;
         THashSet<ui64> Targets;
@@ -516,7 +523,6 @@ private:
     THashMap<TActorId, TChecksumQuery> ChecksumQueries;
     bool ChecksumTimerScheduled = false;
 
-    THashSet<ui64> DeferredAlters;
     THashMap<ui64, TDoneWait> DoneWaits;
     TControlWrapper DoneCommitTimeoutSeconds{30, 0, 86400};
     THashSet<TWorkerId> BootQueue;

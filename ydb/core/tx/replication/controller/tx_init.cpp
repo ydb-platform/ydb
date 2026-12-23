@@ -1,4 +1,5 @@
 #include "controller_impl.h"
+#include "replication_status_legacy.h"
 #include "target_table.h"
 #include "target_topic.h"
 #include "target_cdc.h"
@@ -79,20 +80,30 @@ class TController::TTxInit: public TTxBase {
             const auto database = rowset.GetValue<Schema::Replications::Database>();
 
             auto replication = Self->Add(rid, pathId, config, database);
-            replication->SetState(state, issue);
+            std::optional<TReplicationStatus::TRecord> savedStatus;
+            if (rowset.HaveValue<Schema::Replications::Status>() && rowset.HaveValue<Schema::Replications::OriginStatus>()) {
+                savedStatus = TReplicationStatus::TRecord{
+                    .Status = rowset.GetValue<Schema::Replications::Status>(),
+                    .Origin = rowset.GetValue<Schema::Replications::OriginStatus>(),
+                    .WaitReason = rowset.GetValueOrDefault<Schema::Replications::WaitReason>(0),
+                    .ResumeRequested = rowset.GetValueOrDefault<Schema::Replications::ResumeRequested>(false),
+                };
+            }
+            const TLegacyReplicationState legacy{
+                .State = state,
+                .DesiredState = desiredState,
+                .DeferredAlter = rowset.GetValueOrDefault<Schema::Replications::DeferredAlter>(false),
+            };
+            Self->GetAggregate(*replication).RestoreStatus(RestoreStatus(legacy, issue, savedStatus));
             if (rowset.GetValueOrDefault<Schema::Replications::SourceOffsetMismatch>(false)) {
                 Self->ReplicationsWithSourceOffsetMismatch.insert(rid);
             }
             replication->SetNextTargetId(nextTid);
-            replication->SetDesiredState(desiredState);
             Self->CommittedVersions[rid] = TRowVersion(
                 rowset.GetValueOrDefault<Schema::Replications::CommittedStep>(0),
                 rowset.GetValueOrDefault<Schema::Replications::CommittedTxId>(0));
             if (rowset.GetValueOrDefault<Schema::Replications::FirstCommitProposed>(true)) {
                 Self->ReplicationsWithProposedFirstCommit.insert(rid);
-            }
-            if (rowset.GetValueOrDefault<Schema::Replications::DeferredAlter>(false)) {
-                Self->DeferredAlters.insert(rid);
             }
 
             if (!rowset.Next()) {

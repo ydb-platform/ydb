@@ -81,7 +81,6 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
 
-        Self->DeferredAlters.erase(Replication->GetId());
         EraseNodesIf(Self->TargetsWithDeferredSchemaReport, [rid = Replication->GetId()](const auto& key) {
             return key.first == rid;
         });
@@ -109,11 +108,8 @@ public:
             it = Self->SchemaBarriers.erase(it);
         }
 
-        Replication->SetState(TReplication::EState::Removing);
-        db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
-            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-            NIceDb::TUpdate<Schema::Replications::DeferredAlter>(false)
-        );
+        Self->GetAggregate(*Replication).Remove();
+        Self->SaveStatus(db, *Replication);
 
         for (ui64 tid = 0; tid < Replication->GetNextTargetId(); ++tid) {
             auto* target = Replication->FindTarget(tid);

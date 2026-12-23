@@ -81,13 +81,12 @@ public:
                 {"tid", tid});
 
             // A deferred schema-sync alter completes only through TTxResumeDeferredAlter.
-            const bool deferred = (IsSchemaSync(Replication->GetConfig()) && Self->DeferredAlters.contains(rid))
+            const bool deferred = (IsSchemaSync(Replication->GetConfig()) && Self->HasDeferredAlter(rid))
                 || Self->ShouldPauseTargetsUntilDone(*Replication);
-            if (!removing && !deferred && Replication->CheckAlterDone()) {
+            if (!removing && !deferred && Self->GetAggregate(*Replication).CompleteTransition()) {
                 YDB_LOG_NOTICE_CTX(ctx, "Replication altered",
                     {"rid", rid},
                     {"state", Replication->GetDesiredState()});
-                Replication->SetState(Replication->GetDesiredState());
             }
         } else {
             target->SetDstState(TReplication::EDstState::Error);
@@ -108,9 +107,9 @@ public:
                 // Only this object fails: schema-sync rounds go on.
                 // This target may have been the last one a resume waited for.
                 if (Replication->GetState() != desired && desired == TReplication::EState::Ready
-                    && !Self->DeferredAlters.contains(rid) && Replication->CheckAlterDone())
+                    && !Self->HasDeferredAlter(rid))
                 {
-                    Replication->SetState(desired);
+                    Self->GetAggregate(*Replication).CompleteTransition();
                 }
             } else {
                 Self->SetReplicationError(*Replication, *target);
@@ -125,10 +124,7 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
         Self->EraseSchemaSyncOnDone(db, *Replication);
-        db.Table<Schema::Replications>().Key(rid).Update(
-            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-            NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())
-        );
+        Self->SaveStatus(db, *Replication);
         db.Table<Schema::Targets>().Key(rid, tid).Update(
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
             NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue())

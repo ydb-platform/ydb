@@ -12,6 +12,7 @@ PEERDIR(
 
 SRCS(
     replication_ut.cpp
+    replication_status_ut.cpp
     worker_lag_expiry_queue_ut.cpp
 )
 

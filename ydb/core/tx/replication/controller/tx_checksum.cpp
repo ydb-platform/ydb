@@ -322,7 +322,7 @@ void TController::ProgressChecksumsAndAlters(const TActorContext& ctx) {
         }
     }
 
-    for (const auto replicationId : DeferredAlters) {
+    for (const auto& [replicationId, _] : Replications) {
         MaybeResumeDeferredAlter(replicationId, ctx);
     }
 }

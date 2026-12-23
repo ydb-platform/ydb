@@ -119,9 +119,9 @@ public:
                 target->SetDstState(Replication->GetDesiredState() == TReplication::EState::Paused
                     ? TReplication::EDstState::Paused
                     : TReplication::EDstState::Ready);
-                const bool deferred = IsSchemaSync(Replication->GetConfig()) && Self->DeferredAlters.contains(rid);
-                if (wasAltering && !deferred && Replication->CheckAlterDone()) {
-                    Replication->SetState(Replication->GetDesiredState());
+                const bool deferred = IsSchemaSync(Replication->GetConfig()) && Self->HasDeferredAlter(rid);
+                if (wasAltering && !deferred) {
+                    Self->GetAggregate(*Replication).CompleteTransition();
                 }
             }
 
@@ -154,11 +154,9 @@ public:
                 const auto desired = Replication->GetDesiredState();
                 if (dstState == TReplication::EDstState::Alter && Replication->GetState() != desired
                     && (desired == TReplication::EState::Ready || desired == TReplication::EState::Paused)
-                    && !Self->DeferredAlters.contains(rid) && Replication->CheckAlterDone())
+                    && !Self->HasDeferredAlter(rid) && Self->GetAggregate(*Replication).CompleteTransition())
                 {
-                    Replication->SetState(desired);
-                    db.Table<Schema::Replications>().Key(rid).Update(
-                        NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()));
+                    Self->SaveStatus(db, *Replication);
                 }
                 return true;
             }
@@ -180,10 +178,7 @@ public:
             target->SetIssue({});
         }
 
-        db.Table<Schema::Replications>().Key(rid).Update(
-            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-            NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())
-        );
+        Self->SaveStatus(db, *Replication);
         db.Table<Schema::Targets>().Key(rid, tid).Update(
             NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(target->GetDstPathId().OwnerId),
             NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(target->GetDstPathId().LocalPathId),

@@ -1289,6 +1289,11 @@ template <typename TYdbProto>
 void FillColumnDescriptionImpl(TYdbProto& out,
         NKikimrMiniKQL::TType& splitKeyType, const NKikimrSchemeOp::TTableDescription& in) {
 
+    if constexpr (!std::is_same_v<TYdbProto, Ydb::Table::DescribeSystemViewResult>) {
+        if (in.HasNextColumnId()) {
+            out.set_next_column_id(in.GetNextColumnId());
+        }
+    }
     splitKeyType.SetKind(NKikimrMiniKQL::ETypeKind::Tuple);
     splitKeyType.MutableTuple()->MutableElement()->Reserve(in.KeyColumnIdsSize());
     THashMap<ui32, size_t> columnIdToKeyPos;
@@ -3837,6 +3842,9 @@ bool FillCreateTableColumns(NKikimrSchemeOp::TTableDescription& out, const Ydb::
     const auto conversion = validatedColumnSchema ? ERowColumnConversion::PrepareExpressions : ERowColumnConversion::RejectExpressions;
     if (!FillRowColumns(out, in.columns(), status, error, conversion, /*preserveColumnIds*/ true)) {
         return false;
+    }
+    if (in.has_next_column_id()) {
+        out.SetNextColumnId(in.next_column_id());
     }
     return !validatedColumnSchema || CopyValidatedExpressionDependencies(out, *validatedColumnSchema, status, error);
 }

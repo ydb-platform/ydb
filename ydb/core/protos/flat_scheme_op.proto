@@ -517,6 +517,8 @@ message TTableDescription {
 
     // Create only. Restore a complete set of physical column ids.
     optional bool PreserveColumnIds = 60;
+    // The first unallocated id, including ids retired by DROP COLUMN.
+    optional uint32 NextColumnId = 61;
 }
 
 message TCompressionOptions {

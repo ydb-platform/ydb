@@ -106,7 +106,13 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     if (binaryCdc) {
         scheme("ALTER TABLE `/Root/source` DROP COLUMN payload;");
         scheme("ALTER TABLE `/Root/source` ADD COLUMN payload Utf8;");
+        // Retire the last id as well. The next id cannot be inferred from live columns.
+        scheme("ALTER TABLE `/Root/source` ADD COLUMN retired Utf8;");
+        scheme("ALTER TABLE `/Root/source` DROP COLUMN retired;");
     }
+    const auto nextColumnId = [&](const TString& path) {
+        return env.GetDescription(path).GetPathDescription().GetTable().GetNextColumnId();
+    };
     const auto physicalIds = [&](const TString& path) {
         TMap<TString, ui32> ids;
         const auto description = env.GetDescription(path);
@@ -151,6 +157,8 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     if (binaryCdc) {
         UNIT_ASSERT(physicalIds("/Root/source").at("payload") > 3);
         UNIT_ASSERT(physicalIds("/Root/source") == physicalIds("/Root/replica"));
+        UNIT_ASSERT_VALUES_EQUAL(nextColumnId("/Root/source"), physicalIds("/Root/source").at("payload") + 2);
+        UNIT_ASSERT_VALUES_EQUAL(nextColumnId("/Root/replica"), nextColumnId("/Root/source"));
         const auto source = session.DescribeTable("/Root/source").ExtractValueSync();
         UNIT_ASSERT_C(source.IsSuccess(), source.GetIssues().ToString());
         bool binary = false;
@@ -189,6 +197,7 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     UNIT_ASSERT(env.GetPathId("/Root/replica") != placeholderId);
     if (binaryCdc) {
         UNIT_ASSERT(physicalIds("/Root/source") == physicalIds("/Root/replica"));
+        UNIT_ASSERT_VALUES_EQUAL(nextColumnId("/Root/replica"), nextColumnId("/Root/source"));
     }
     UNIT_ASSERT(checkConfig("/Root/replica", TReplicationConfig::IMPORTED));
     UNIT_ASSERT_VALUES_EQUAL(read("`/Root/replica`"), snapshot);
@@ -260,12 +269,20 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     UNIT_ASSERT(checkConfig("/Root/replica", TReplicationConfig::IMPORTED));
 
     if (binaryCdc) {
+        const auto next = nextColumnId("/Root/replica");
         scheme("ALTER TABLE `/Root/source` ADD COLUMN extra Utf8;");
+        UNIT_ASSERT_VALUES_EQUAL(physicalIds("/Root/source").at("extra"), next);
         execute(R"(UPDATE `/Root/source` SET extra="only-extra"u WHERE key=1u;)");
         WaitFor([&] {
             return physicalIds("/Root/source") == physicalIds("/Root/replica")
                 && read("`/Root/source`", "key, value, payload, extra") == read("`/Root/replica`", "key, value, payload, extra");
         }, "binary schema barrier and first post-DDL update");
+        UNIT_ASSERT_VALUES_EQUAL(nextColumnId("/Root/replica"), next + 1);
+        scheme("ALTER TABLE `/Root/source` DROP COLUMN extra;");
+        WaitFor([&] {
+            return physicalIds("/Root/source") == physicalIds("/Root/replica");
+        }, "binary DROP COLUMN");
+        UNIT_ASSERT_VALUES_EQUAL(nextColumnId("/Root/replica"), next + 1);
     }
 
     if (dropCascade) {

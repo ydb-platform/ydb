@@ -289,6 +289,7 @@ TEST(TableTest, BinaryCdcRoundTrip) {
     EXPECT_TRUE(TProtoAccessor::FromProto(feed).GetSchemaChanges());
 
     Ydb::Table::DescribeTableResult desc;
+    desc.set_next_column_id(11);
     for (const auto id : {7u, 2u}) {
         auto* col = desc.add_columns();
         col->set_name(std::to_string(id));
@@ -302,6 +303,7 @@ TEST(TableTest, BinaryCdcRoundTrip) {
     ASSERT_EQ(restored.columns_size(), 2);
     EXPECT_EQ(restored.columns(0).id(), 7u);
     EXPECT_EQ(restored.columns(1).id(), 2u);
+    EXPECT_EQ(restored.next_column_id(), 11u);
 }
 
 TEST(TableTest, ChangefeedCompressionRoundTripAndOverwrite) {

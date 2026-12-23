@@ -541,6 +541,9 @@ public:
     TImpl(const Ydb::Table::CreateTableRequest& request, TCreateTableRequestTag)
         : TImpl(request)
     {
+        if (request.has_next_column_id()) {
+            Proto_.set_next_column_id(request.next_column_id());
+        }
         if (!request.compaction_policy().empty()) {
             SetCompactionPolicy(request.compaction_policy());
         }
@@ -1110,6 +1113,9 @@ const Ydb::Table::DescribeTableResult& TTableDescription::GetProto() const {
 }
 
 void TTableDescription::SerializeTo(Ydb::Table::CreateTableRequest& request) const {
+    if (GetProto().has_next_column_id()) {
+        request.set_next_column_id(GetProto().next_column_id());
+    }
     const auto& literalDefaults = Impl_->GetLiteralDefaults();
     for (const auto& column : Impl_->GetColumns()) {
         auto& protoColumn = *request.add_columns();

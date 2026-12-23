@@ -325,6 +325,12 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                 << "Source index has no replication target yet: " << *missing);
         }
         description.SerializeTo(scheme);
+        if (BinaryCdc && !scheme.has_next_column_id()) {
+            return Error(NKikimrScheme::StatusSchemeError, "Source did not provide the next column id for binary CDC");
+        }
+        if (!BinaryCdc) {
+            scheme.clear_next_column_id();
+        }
 
         // SDK table descriptions do not retain literal defaults when serialized.
         const auto& source = NYdb::TProtoAccessor::GetProto(description);
@@ -959,6 +965,12 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         }
 
         Y_ABORT_UNLESS(tableDesc);
+
+        if (BinaryCdc && (!got.HasNextColumnId() || got.GetNextColumnId() != tableDesc->GetNextColumnId())) {
+            error = TStringBuilder() << "Next column id mismatch: source " << tableDesc->GetNextColumnId()
+                << ", destination " << got.GetNextColumnId();
+            return false;
+        }
 
         // check key
         if (tableDesc->KeyColumnNamesSize() != got.KeyColumnNamesSize()) {

@@ -884,6 +884,45 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         Basic("/Root/Replicated");
     }
 
+    Y_UNIT_TEST(BinaryCdcRejectsDifferentNextColumnId) {
+        TEnv env;
+        auto source = MakeTableDescription(TTestTableDescription{
+            .Name = "Source",
+            .KeyColumns = {"key"},
+            .Columns = {{.Name = "key", .Type = "Uint32"}},
+            .ReplicationConfig = Nothing(),
+        });
+        source->SetPreserveColumnIds(true);
+        source->MutableColumns(0)->SetId(1);
+        source->SetNextColumnId(5);
+        env.CreateTable("/Root", *source);
+
+        auto destination = MakeTableDescription(TTestTableDescription{
+            .Name = "Dst",
+            .KeyColumns = {"key"},
+            .Columns = {{.Name = "key", .Type = "Uint32"}},
+        });
+        destination->MutableReplicationConfig()->SetBinaryCdc(true);
+        env.CreateTable("/Root", *destination);
+
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Source"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Source",
+            .DstPath = "/Root/Dst",
+            .BinaryCdc = true,
+        }));
+        const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+        UNIT_ASSERT(!result->Get()->IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "Next column id mismatch: source 5, destination 2");
+    }
+
     Y_UNIT_TEST(RejectsExpressionDefaultBootstrap) {
         TFeatureFlags flags;
         flags.FeatureFlags.SetEnableDefaultFromExpression(true);

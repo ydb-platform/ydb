@@ -128,17 +128,17 @@ bool CanUseBlockHashJoin(const TOpJoin& join, const TRBOContext& ctx) {
 }
 
 std::pair<TOrderedIUs<>, TOrderedIUs<>> GetInputPartitioning(const TOpJoin& join, bool allowReuse) {
-    const bool requestLeft = join.Props.LeftShuffleBy && !join.Props.LeftShuffleBy->Items().empty();
-    const bool requestRight = join.Props.RightShuffleBy && !join.Props.RightShuffleBy->Items().empty();
+    const bool requestLeft = join.LeftShuffleBy && !join.LeftShuffleBy->Items().empty();
+    const bool requestRight = join.RightShuffleBy && !join.RightShuffleBy->Items().empty();
     const TOrderedIUs<> empty;
     const auto& leftInput = allowReuse ? join.GetLeftInput()->Props.Metadata->ShuffledByColumns : empty;
     const auto& rightInput = allowReuse ? join.GetRightInput()->Props.Metadata->ShuffledByColumns : empty;
-    const auto& left = requestLeft ? *join.Props.LeftShuffleBy : leftInput;
-    const auto& right = requestRight ? *join.Props.RightShuffleBy : rightInput;
+    const auto& left = requestLeft ? *join.LeftShuffleBy : leftInput;
+    const auto& right = requestRight ? *join.RightShuffleBy : rightInput;
 
     // CBO can match an equivalent column through an alias. With no requested
     // order on either side, derive the pair from the current join keys below.
-    if (join.Props.LeftShuffleBy && join.Props.RightShuffleBy && (requestLeft || requestRight) && left.Items().size() == right.Items().size()) {
+    if (join.LeftShuffleBy && join.RightShuffleBy && (requestLeft || requestRight) && left.Items().size() == right.Items().size()) {
         return {left, right};
     }
 

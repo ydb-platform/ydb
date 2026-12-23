@@ -131,10 +131,6 @@ struct TPhysicalOpProps {
     std::optional<bool> UseBlockHashJoin;
     std::optional<double> Cost;
 
-    // Ordered partitioning requested by CBO. Empty preserves the input,
-    // std::nullopt lets the join choose. Stage assignment decides which exchanges are needed.
-    std::optional<TOrderedIUs<>> LeftShuffleBy;
-    std::optional<TOrderedIUs<>> RightShuffleBy;
     // Cached output information units
     std::optional<TUnorderedIUs> OutputIUs;
 
@@ -153,8 +149,6 @@ private:
         JoinAlgo = other.JoinAlgo;
         UseBlockHashJoin = other.UseBlockHashJoin;
         Cost = other.Cost;
-        LeftShuffleBy = other.LeftShuffleBy;
-        RightShuffleBy = other.RightShuffleBy;
         // OutputIUs depends on both the operator and its current inputs. Props
         // are frequently copied into a newly constructed, rewritten operator,
         // so carrying this cache across the copy can make lazy reads stale.
@@ -1155,6 +1149,7 @@ public:
     TIntrusivePtr<TOpJoin> WithInputs(TIntrusivePtr<IOperator> leftArg, TIntrusivePtr<IOperator> rightArg, TJoinIUs joinKeys) const;
 
     bool IsMarkJoin() const { return MarkOutput.has_value(); }
+    bool HasShuffleRequests() const { return LeftShuffleBy || RightShuffleBy; }
 
     // The join keys, then the mark keys: the key order of the physical join.
     TJoinIUs::TPairs GetAllKeys() const;
@@ -1181,6 +1176,22 @@ public:
     // Set only for a LeftMark join.
     TJoinIUs MarkKeys;
     std::optional<TInfoUnitId> MarkOutput;
+
+    // Partitioning enforcers for the join inputs, usually set together by CBO.
+    // A nonempty list requires hashing on those columns in that order. An empty
+    // list asks to reuse the input's partitioning when possible. With both unset,
+    // the join derives compatible partitionings from its keys and input metadata.
+    //
+    // ComputeMetadata treats the enforcers as already applied. It derives the
+    // output partitioning without changing the requests or rewriting the plan.
+    // We enforce the requirements when creating stages, comparing each input's
+    // ShuffledByColumns with the required keys to decide which shuffles to insert.
+    //
+    // Rewrites that reorder inputs or change join keys must rebind or clear
+    // both requests before recomputing metadata. Stale requests can pair the
+    // wrong keys across the two inputs.
+    std::optional<TOrderedIUs<>> LeftShuffleBy;
+    std::optional<TOrderedIUs<>> RightShuffleBy;
 
 protected:
     TIntrusivePtr<IOperator> CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const override;

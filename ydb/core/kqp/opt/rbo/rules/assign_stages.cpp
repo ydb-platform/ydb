@@ -125,7 +125,7 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
             bool reuseRight = canReuse(*join->GetRightInput(), rightKeys);
             if (reuseLeft && reuseRight && !config._KqpShuffleEliminationBothSides.Get().GetOrElse(false)) {
                 // Keep CBO's mapped side. With no preference keep the left input.
-                reuseRight = join->Props.RightShuffleBy && join->Props.RightShuffleBy->Items().empty();
+                reuseRight = join->RightShuffleBy && join->RightShuffleBy->Items().empty();
                 reuseLeft = !reuseRight;
             }
 

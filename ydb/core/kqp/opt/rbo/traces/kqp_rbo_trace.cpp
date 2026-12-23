@@ -661,7 +661,7 @@ optimizer_trace::Node BuildPlanNode(
                     }
                     return TOrderedIUs<>{};
                 }
-                return index == 0 ? join.Props.LeftShuffleBy : join.Props.RightShuffleBy;
+                return index == 0 ? join.LeftShuffleBy : join.RightShuffleBy;
             };
             AddShuffleDecisionField(node, "LeftShuffleBy", "Left shuffle by", shuffle(0), registry, op);
             AddShuffleDecisionField(node, "RightShuffleBy", "Right shuffle by", shuffle(1), registry, op);

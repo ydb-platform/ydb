@@ -39,6 +39,14 @@
 [admin cluster config version](../commands/configuration/cluster/version.md) | Отображение версии конфигурации [кластера](../../../concepts/glossary.md#cluster) на узлах
 [admin cluster diagnostics collect](../../../devops/observability/diagnostics.md) | Сбор диагностических данных кластера
 [admin cluster dump](../export-import/tools-dump.md#cluster) | Выгрузка метаданных кластера в файловую систему
+[admin cluster maintenance complete](../commands/maintenance.md#complete) | Освобождение выбранных блокировок
+[admin cluster maintenance drop](../commands/maintenance.md#drop) | Отмена задачи обслуживания и снятие всех её блокировок
+[admin cluster maintenance get](../commands/maintenance.md#get) | Просмотр состояния задачи обслуживания
+[admin cluster maintenance list](../commands/maintenance.md#list) | Список задач обслуживания пользователя
+[admin cluster maintenance lock host](../commands/maintenance.md#lock-host) | Запрос разрешения на обслуживание хостов или выбранных на них узлов
+[admin cluster maintenance lock node](../commands/maintenance.md#lock-node) | Запрос разрешения на обслуживание узлов по ID
+[admin cluster maintenance lock pdisk](../commands/maintenance.md#lock-pdisk) | Запрос разрешения на обслуживание физических дисков
+[admin cluster maintenance refresh](../commands/maintenance.md#refresh) | Повторный запрос ещё не выданных разрешений
 [admin cluster restore](../export-import/tools-restore.md#cluster) | Восстановление метаданных кластера из файловой системы
 [admin database attribute delete](../commands/database-attribute.md#delete) | Удаление атрибутов базы данных
 [admin database attribute get](../commands/database-attribute.md#get) | Просмотр атрибутов базы данных
@@ -48,9 +56,26 @@
 [admin database config replace](../commands/configuration/database.md#replace) | Замена динамической конфигурации [базы данных](../../../concepts/glossary.md#database)
 [admin database config resolve](../commands/configuration/database.md#resolve) | Вычисление итоговой динамической конфигурации [базы данных](../../../concepts/glossary.md#database) на основе базовой конфигурации и селекторов переопределения
 [admin database config version](../commands/configuration/database.md#version) | Просмотр версий конфигурации на узлах кластера
+[admin database create dedicated](../commands/admin-database.md#create-dedicated) | Создание базы данных с выделенными ресурсами
+[admin database create serverless](../commands/admin-database.md#create-serverless) | Создание бессерверной базы данных
+[admin database create shared](../commands/admin-database.md#create-shared) | Создание базы данных с разделяемыми ресурсами
 [admin database dump](../export-import/tools-dump.md#db) | Выгрузка метаданных и данных базы данных в файловую систему
+[admin database list](../commands/admin-database.md#list) | Список баз данных кластера
+[admin database options](../commands/admin-database.md#options) | Доступные варианты ресурсов базы данных
+[admin database quotas get](../commands/admin-database.md#quotas-get) | Просмотр квот базы данных
+[admin database quotas set](../commands/admin-database.md#quotas-set) | Изменение квот базы данных
+[admin database remove](../commands/admin-database.md#remove) | Удаление базы данных
 [admin database restore](../export-import/tools-restore.md#db) | Восстановление метаданных и данных базы данных из файловой системы
+[admin database status](../commands/admin-database.md#status) | Состояние и ресурсы базы данных
+[admin database storage-units add](../commands/admin-database.md#storage-units-add) | Добавление групп хранения
+[admin database storage-units remove](../commands/admin-database.md#storage-units-remove) | Уменьшение числа групп хранения
 [admin node config init](../commands/configuration/node/init.md) | Инициализация конфигурации [узла](../../../concepts/glossary.md#node)
+[admin node cordon](../commands/admin-node.md#cordon) | Запрет на размещение новых таблеток на узле
+[admin node drain](../commands/admin-node.md#drain) | Перенос таблеток с узла
+[admin node get](../commands/admin-node.md#get) | Информация об узле по ID
+[admin node list](../commands/admin-node.md#list) | Список узлов кластера
+[admin tablet execute](../commands/admin-tablet.md#execute) | Выполнение программы MiniKQL на таблетке
+[admin tablet restart](../commands/admin-tablet.md#restart) | Перезапуск таблетки
 [auth get-token](../auth-get-token.md) | Получение [аутентификационного токена](../../../concepts/glossary.md#auth-token) из параметров аутентификации
 [config completion](../commands/config-completion.md) | Генерация скрипта автодополнения команд
 [config info](../commands/config-info.md) | Просмотр [параметров соединения](../connect.md)
@@ -121,6 +146,7 @@
 [topic consumer describe](../topic-consumer-describe.md) | Описание [читателя](../../../concepts/glossary.md#consumer) [топика](../../../concepts/glossary.md#topic)
 [topic consumer drop](../topic-consumer-drop.md) | Удаление [читателя](../../../concepts/glossary.md#consumer) из [топика](../../../concepts/glossary.md#topic)
 [topic consumer offset commit](../topic-consumer-offset-commit.md) | Сохранение [смещения](../../../concepts/glossary.md#offset) чтения
+[topic consumer offset reset](../topic-consumer-offset-reset.md) | Сброс позиции чтения во всех партициях топика
 [topic read](../topic-read.md) | Чтение сообщений из [топика](../../../concepts/glossary.md#topic)
 [topic write](../topic-write.md) | Запись сообщений в [топик](../../../concepts/glossary.md#topic)
 {% if ydb-cli == "ydb" %}

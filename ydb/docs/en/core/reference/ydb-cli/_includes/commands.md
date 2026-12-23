@@ -39,6 +39,14 @@ Run `{{ ydb-cli }} -hh` to see the command tree for your installed {{ ydb-short-
 | [admin cluster config version](../commands/configuration/cluster/version.md) | Displaying the [cluster](../../../concepts/glossary.md#cluster) configuration version on nodes |
 | [admin cluster diagnostics collect](../../../devops/observability/diagnostics.md) | Collect cluster diagnostics |
 | [admin cluster dump](../export-import/tools-dump.md#cluster) | Dumping cluster' metadata to the file system |
+| [admin cluster maintenance complete](../commands/maintenance.md#complete) | Releasing selected locks |
+| [admin cluster maintenance drop](../commands/maintenance.md#drop) | Cancelling a maintenance task and releasing its locks |
+| [admin cluster maintenance get](../commands/maintenance.md#get) | Viewing the state of a maintenance task |
+| [admin cluster maintenance list](../commands/maintenance.md#list) | Listing a user’s maintenance tasks |
+| [admin cluster maintenance lock host](../commands/maintenance.md#lock-host) | Requesting permission to maintain hosts or selected nodes on them |
+| [admin cluster maintenance lock node](../commands/maintenance.md#lock-node) | Requesting permission to maintain nodes by ID |
+| [admin cluster maintenance lock pdisk](../commands/maintenance.md#lock-pdisk) | Requesting permission to maintain physical disks |
+| [admin cluster maintenance refresh](../commands/maintenance.md#refresh) | Retrying pending permission requests |
 | [admin cluster restore](../export-import/tools-restore.md#cluster) | Restoring cluster' metadata from the file system |
 | [admin database attribute delete](../commands/database-attribute.md#delete) | Delete database attributes |
 | [admin database attribute get](../commands/database-attribute.md#get) | List database attributes |
@@ -48,9 +56,26 @@ Run `{{ ydb-cli }} -hh` to see the command tree for your installed {{ ydb-short-
 | [admin database config replace](../commands/configuration/database.md#replace) | Replacing the [database](../../../concepts/glossary.md#database) dynamic configuration |
 | [admin database config resolve](../commands/configuration/database.md#resolve) | Computing the final [database](../../../concepts/glossary.md#database) dynamic configuration based on the base configuration and override selectors |
 | [admin database config version](../commands/configuration/database.md#version) | Show configuration versions on cluster nodes |
+| [admin database create dedicated](../commands/admin-database.md#create-dedicated) | Creating a database with dedicated resources |
+| [admin database create serverless](../commands/admin-database.md#create-serverless) | Creating a serverless database |
+| [admin database create shared](../commands/admin-database.md#create-shared) | Creating a database with shared resources |
 | [admin database dump](../export-import/tools-dump.md#db) | Dumping database' data and metadata to the file system |
+| [admin database list](../commands/admin-database.md#list) | Listing databases in a cluster |
+| [admin database options](../commands/admin-database.md#options) | Listing available database resource options |
+| [admin database quotas get](../commands/admin-database.md#quotas-get) | Viewing database quotas |
+| [admin database quotas set](../commands/admin-database.md#quotas-set) | Changing database quotas |
+| [admin database remove](../commands/admin-database.md#remove) | Deleting a database |
 | [admin database restore](../export-import/tools-restore.md#db) | Restoring database' data and metadata from the file system |
+| [admin database status](../commands/admin-database.md#status) | Viewing database status and resources |
+| [admin database storage-units add](../commands/admin-database.md#storage-units-add) | Adding storage groups |
+| [admin database storage-units remove](../commands/admin-database.md#storage-units-remove) | Reducing the number of storage groups |
 | [admin node config init](../commands/configuration/node/init.md) | Initializing [node](../../../concepts/glossary.md#node) configuration |
+| [admin node cordon](../commands/admin-node.md#cordon) | Preventing new tablet placement on a node |
+| [admin node drain](../commands/admin-node.md#drain) | Moving tablets off a node |
+| [admin node get](../commands/admin-node.md#get) | Getting node information by ID |
+| [admin node list](../commands/admin-node.md#list) | Listing cluster nodes |
+| [admin tablet execute](../commands/admin-tablet.md#execute) | Running a MiniKQL program on a tablet |
+| [admin tablet restart](../commands/admin-tablet.md#restart) | Restarting a tablet |
 | [auth get-token](../auth-get-token.md) | Getting an [authentication token](../../../concepts/glossary.md#auth-token) from authentication parameters |
 | [config completion](../commands/config-completion.md) | Generate a shell completion script |
 | [config info](../commands/config-info.md) | Viewing [connection parameters](../connect.md) |
@@ -121,6 +146,7 @@ Run `{{ ydb-cli }} -hh` to see the command tree for your installed {{ ydb-short-
 | [topic consumer describe](../topic-consumer-describe.md) | Describing a [topic](../../../concepts/glossary.md#topic) [consumer](../../../concepts/glossary.md#consumer) |
 | [topic consumer drop](../topic-consumer-drop.md) | Deleting a [consumer](../../../concepts/glossary.md#consumer) from a [topic](../../../concepts/glossary.md#topic) |
 | [topic consumer offset commit](../topic-consumer-offset-commit.md) | Saving a reading [offset](../../../concepts/glossary.md#offset) |
+| [topic consumer offset reset](../topic-consumer-offset-reset.md) | Resetting consumer offsets across all topic partitions |
 | [topic read](../topic-read.md) | Reading messages from a [topic](../../../concepts/glossary.md#topic) |
 | [topic write](../topic-write.md) | Writing messages to a [topic](../../../concepts/glossary.md#topic) |
 {% if ydb-cli == "ydb" %}

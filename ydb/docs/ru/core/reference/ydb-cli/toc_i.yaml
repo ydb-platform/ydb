@@ -21,6 +21,14 @@ items:
       href: commands/database-attribute.md
     - name: Инициализация кластера
       href: commands/cluster-bootstrap.md
+    - name: Обслуживание кластера (admin cluster maintenance)
+      href: commands/maintenance.md
+    - name: Базы данных (admin database)
+      href: commands/admin-database.md
+    - name: Узлы (admin node)
+      href: commands/admin-node.md
+    - name: Таблетки (admin tablet)
+      href: commands/admin-tablet.md
   - name: Работа со схемой БД
     items:
     - name: Список объектов
@@ -77,6 +85,8 @@ items:
       href: topic-consumer-drop.md
     - name: Сохранение позиции чтения
       href: topic-consumer-offset-commit.md
+    - name: Сброс позиции чтения
+      href: topic-consumer-offset-reset.md
     - name: Чтение из топика
       href: topic-read.md
     - name: Запись в топик

@@ -21,6 +21,14 @@ items:
       href: commands/database-attribute.md
     - name: Cluster initialization
       href: commands/cluster-bootstrap.md
+    - name: Cluster maintenance (admin cluster maintenance)
+      href: commands/maintenance.md
+    - name: Databases (admin database)
+      href: commands/admin-database.md
+    - name: Nodes (admin node)
+      href: commands/admin-node.md
+    - name: Tablets (admin tablet)
+      href: commands/admin-tablet.md
   - name: Working with the DB schema
     items:
     - name: List of objects
@@ -75,6 +83,8 @@ items:
       href: topic-consumer-drop.md
     - name: Saving a consumer offset
       href: topic-consumer-offset-commit.md
+    - name: Resetting consumer offsets
+      href: topic-consumer-offset-reset.md
     - name: Reading messages from a topic
       href: topic-read.md
     - name: Writing messages to a topic

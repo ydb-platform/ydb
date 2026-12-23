@@ -12,7 +12,7 @@ The `fetch` command (aliases: `get`, `dump`) prints the `DatabaseConfig` YAML do
 {{ ydb-cli }} [global options...] admin database config fetch
 ```
 
-The command accepts the [cluster configuration fetch options](cluster/fetch.md). The `--dedicated-storage-section`, `--dedicated-cluster-section`, `--v2-internal-state`, and `--v2-explicit-sections` options do not change the contents of `DatabaseConfig`. The `--output-directory` and `--strip-metadata` options only take effect when the CLI falls back to the legacy API. To save the database YAML to a file, redirect standard output.
+The command accepts the [cluster configuration fetch options](cluster/fetch.md). The `--v2-internal-state` and `--v2-explicit-sections` options do not change the contents of `DatabaseConfig`. The `--output-directory` and `--strip-metadata` options only take effect when the CLI falls back to the legacy API. To save the database YAML to a file, redirect standard output.
 
 ## Replace the configuration {#replace}
 
@@ -33,6 +33,8 @@ Option | Description
 `-f`, `--filename` | Required path to the YAML file. Use `-` to read from standard input.
 `--ignore-local-validation` | Skip CLI validation. The server still validates the configuration.
 `--force` | Skip the version check and server-side validation of the configuration. This can overwrite other users’ changes or save an invalid configuration.
+
+After replacing the configuration, run [`admin database config fetch`](#fetch) with the same connection options. In the returned YAML, check that `metadata.database` identifies the intended database and that the settings you changed have the expected values.
 
 ## Resolve the configuration {#resolve}
 

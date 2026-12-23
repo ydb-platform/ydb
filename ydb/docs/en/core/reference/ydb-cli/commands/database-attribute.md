@@ -2,7 +2,7 @@
 
 Use `admin database attribute` to view, set, or delete database attributes. Each attribute has a name and a string value. You can use `attr` as an alias for `attribute`.
 
-Specify the [connection parameters](../connect.md): the endpoint and database path (`-e` and `-d`) or a [profile](../profile/index.md) containing them (`-p`). These commands do not use the active profile by default.
+Specify the [connection parameters](../connect.md) explicitly or use `-p` to select a [profile](../profile/index.md). By default, the command targets the database specified by `-d` or the selected profile. To target a different database or connect without `-d`, specify the absolute path with `--database-path PATH`. Use `--timeout DURATION` to set the operation timeout, for example `30s`.
 
 The `set` and `delete` commands prompt for confirmation before making changes. To skip the prompt, use the [global option](global-options.md) `-y` (`--assume-yes`).
 
@@ -11,7 +11,7 @@ The `set` and `delete` commands prompt for confirmation before making changes. T
 The `get` command (alias: `list`) prints all attributes, one per line, in the format `name: value`. If the database has no attributes, the output is empty.
 
 ```bash
-{{ ydb-cli }} [global options...] admin database attribute get
+{{ ydb-cli }} [global options...] admin database attribute get [--database-path PATH] [--timeout DURATION]
 ```
 
 ## Set attributes {#set}
@@ -19,7 +19,7 @@ The `get` command (alias: `list`) prints all attributes, one per line, in the fo
 The `set` command adds new attributes and updates existing ones. Pass one or more space-separated `NAME=VALUE` pairs. Each pair must contain exactly one `=` sign. The command trims leading and trailing whitespace from each value and rejects empty values. If a name occurs more than once, the last value takes precedence.
 
 ```bash
-{{ ydb-cli }} [global options...] admin database attribute set NAME=VALUE [NAME=VALUE ...]
+{{ ydb-cli }} [global options...] admin database attribute set [--database-path PATH] [--timeout DURATION] NAME=VALUE [NAME=VALUE ...]
 ```
 
 ## Delete attributes {#delete}
@@ -27,7 +27,7 @@ The `set` command adds new attributes and updates existing ones. Pass one or mor
 The `delete` command (aliases: `del`, `remove`, `rm`) deletes one or more attributes. Pass the names separated by spaces, without values.
 
 ```bash
-{{ ydb-cli }} [global options...] admin database attribute delete NAME [NAME ...]
+{{ ydb-cli }} [global options...] admin database attribute delete [--database-path PATH] [--timeout DURATION] NAME [NAME ...]
 ```
 
 ## Example {#example}

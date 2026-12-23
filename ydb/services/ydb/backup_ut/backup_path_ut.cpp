@@ -305,6 +305,7 @@ template <typename TExportSettings, typename TBackupTestFixture>
 void ExportKesusImpl(TBackupTestFixture& f, bool throughDirectory) {
     TBackupTraits<TExportSettings> traits;
     auto& runtime = *f.Server().GetRuntime();
+    NKikimr::TControlBoard::SetValue(1, runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusExportInRpc);
     runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
 
     auto status = f.YdbSchemeClient().MakeDirectory("/Root/KesusExport").GetValueSync();
@@ -397,7 +398,7 @@ void ExportKesusImpl(TBackupTestFixture& f, bool throughDirectory) {
 }
 
 template <typename TExportSettings, typename TBackupTestFixture>
-void ExportKesusIcbImpl(TBackupTestFixture& f, bool throughDirectory) {
+void ExportKesusIcbImpl(TBackupTestFixture& f, bool throughDirectory, bool disableExport) {
     TBackupTraits<TExportSettings> traits;
     auto& runtime = *f.Server().GetRuntime();
     runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
@@ -433,9 +434,13 @@ void ExportKesusIcbImpl(TBackupTestFixture& f, bool throughDirectory) {
     const TString nodeFile = throughDirectory
         ? "Coordination/create_coordination_node.pb" : "create_coordination_node.pb";
 
-    auto& control = runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusExport;
-    UNIT_ASSERT_VALUES_EQUAL(control.AtomicLoad()->Get(), 1);
-    NKikimr::TControlBoard::SetValue(0, control);
+    auto& controls = runtime.GetAppData().Icb->BackupControls.S3Controls;
+    UNIT_ASSERT_VALUES_EQUAL(controls.EnableKesusExport.AtomicLoad()->Get(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(controls.EnableKesusExportInRpc.AtomicLoad()->Get(), 0);
+    if (disableExport) {
+        NKikimr::TControlBoard::SetValue(0, controls.EnableKesusExport);
+        NKikimr::TControlBoard::SetValue(1, controls.EnableKesusExportInRpc);
+    }
     const auto disabled = traits.Export(f, settings);
     if (throughDirectory) {
         // RPC must exclude Kesus before sending the expanded item list to SchemeShard.
@@ -448,7 +453,8 @@ void ExportKesusIcbImpl(TBackupTestFixture& f, bool throughDirectory) {
     }
     UNIT_ASSERT(!hasFile(nodeFile));
 
-    NKikimr::TControlBoard::SetValue(1, control);
+    NKikimr::TControlBoard::SetValue(1, controls.EnableKesusExport);
+    NKikimr::TControlBoard::SetValue(1, controls.EnableKesusExportInRpc);
     f.WaitOpSuccess(traits.Export(f, settings));
     UNIT_ASSERT(hasFile(nodeFile));
 }
@@ -2453,8 +2459,8 @@ Y_UNIT_TEST_SUITE_F(BackupPathTestFs, TBackupPathTestFixtureFs) {
         ExportKesusImpl<NExport::TExportToFsSettings>(*this, ThroughDirectory);
     }
 
-    Y_UNIT_TEST_TWIN(ExportKesusIcb, ThroughDirectory) {
-        ExportKesusIcbImpl<NExport::TExportToFsSettings>(*this, ThroughDirectory);
+    Y_UNIT_TEST_QUAD(ExportKesusIcb, ThroughDirectory, DisableExport) {
+        ExportKesusIcbImpl<NExport::TExportToFsSettings>(*this, ThroughDirectory, DisableExport);
     }
 
     Y_UNIT_TEST(ImportFilterByYdbObjectPath) {
@@ -2535,12 +2541,36 @@ Y_UNIT_TEST_SUITE_F(BackupPathTestFs, TBackupPathTestFixtureFs) {
 }
 
 Y_UNIT_TEST_SUITE_F(BackupPathTest, TBackupPathTestFixture) {
+    Y_UNIT_TEST_TWIN(ExportKesusToYt, ThroughDirectory) {
+        auto& controls = Server().GetRuntime()->GetAppData().Icb->BackupControls.S3Controls;
+        NKikimr::TControlBoard::SetValue(1, controls.EnableKesusExportInRpc);
+        auto status = YdbSchemeClient().MakeDirectory("/Root/KesusExport").GetValueSync();
+        UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+        NCoordination::TClient coordination(YdbDriver());
+        status = coordination.CreateNode("/Root/KesusExport/Coordination").GetValueSync();
+        UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+
+        NExport::TExportToYtSettings settings;
+        settings.Host("localhost").Token("test_token").AppendItem({
+            .Src = ThroughDirectory ? "/Root/KesusExport" : "/Root/KesusExport/Coordination",
+            .Dst = "//tmp/export",
+        });
+        const auto result = YdbExportClient().ExportToYt(settings).GetValueSync();
+        UNIT_ASSERT(result.Ready());
+        if (ThroughDirectory) {
+            UNIT_ASSERT_VALUES_EQUAL(result.Status().GetStatus(), EStatus::BAD_REQUEST);
+            UNIT_ASSERT_STRING_CONTAINS(result.Status().GetIssues().ToString(), "Nothing to export");
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(result.Status().GetStatus(), EStatus::UNSUPPORTED);
+        }
+    }
+
     Y_UNIT_TEST_TWIN(ExportKesus, ThroughDirectory) {
         ExportKesusImpl<NExport::TExportToS3Settings>(*this, ThroughDirectory);
     }
 
-    Y_UNIT_TEST_TWIN(ExportKesusIcb, ThroughDirectory) {
-        ExportKesusIcbImpl<NExport::TExportToS3Settings>(*this, ThroughDirectory);
+    Y_UNIT_TEST_QUAD(ExportKesusIcb, ThroughDirectory, DisableExport) {
+        ExportKesusIcbImpl<NExport::TExportToS3Settings>(*this, ThroughDirectory, DisableExport);
     }
 
     Y_UNIT_TEST_TWIN(ExportWholeDatabase, IsOlap) {

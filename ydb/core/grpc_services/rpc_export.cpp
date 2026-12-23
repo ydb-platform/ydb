@@ -193,8 +193,13 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
             }
             case NSchemeCache::TSchemeCacheNavigate::KindTopic:
                 return true;
-            case NSchemeCache::TSchemeCacheNavigate::KindKesus:
-                return AppData()->Icb->BackupControls.S3Controls.EnableKesusExport.AtomicLoad()->Get();
+            case NSchemeCache::TSchemeCacheNavigate::KindKesus: {
+                // Older SchemeShards reject the entire export if they don't accept coordination nodes yet.
+                const auto& controls = AppData()->Icb->BackupControls.S3Controls;
+                return (IsS3Export || IsFsExport)
+                    && controls.EnableKesusExport.AtomicLoad()->Get()
+                    && controls.EnableKesusExportInRpc.AtomicLoad()->Get();
+            }
             case NSchemeCache::TSchemeCacheNavigate::KindReplication:
                 return AppData()->Icb->BackupControls.S3Controls.EnableAsyncReplicationExport.AtomicLoad()->Get();
             case NSchemeCache::TSchemeCacheNavigate::KindTransfer:

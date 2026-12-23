@@ -5762,8 +5762,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         const TString outputTablePath = TStringBuilder() << "/Root/" << outputTableName;
         const auto tableDesc = GetLocalFlatMsgBusPQClient()->Ls(outputTablePath);
         const auto& tableSelf = tableDesc->Record.GetPathDescription().GetSelf();
-        const TTableId savedTableId(tableSelf.GetSchemeshardId(), tableSelf.GetPathId(),
-            tableSelf.GetVersion().GetTableSchemaVersion());
+        const TTableId savedTableId(tableSelf.GetSchemeshardId(), tableSelf.GetPathId(), tableSelf.GetVersion().GetTableSchemaVersion());
 
         ExecQuery(fmt::format(R"(
             CREATE STREAMING QUERY `{query_name}` AS
@@ -5809,12 +5808,12 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
             return generation > 1;
         });
 
-        const TString expectedIssue = TStringBuilder() << "Failed to resolve table `" << outputTablePath
-            << "` by saved tableId " << savedTableId << ", status: ";
+        const TString expectedIssue = TStringBuilder()
+                                      << "Failed to resolve table `" << outputTablePath << "` by saved tableId " << savedTableId << ", status: ";
         WaitFor(TDuration::Minutes(2), "Wait for saved table resolution error", [&](TString& error) {
             error = GetStreamingQueryIssues(queryName);
-            return error.Contains(expectedIssue + "PathErrorNotExist. The table may have been dropped or recreated.")
-                || error.Contains(expectedIssue + "PathErrorUnknown. The table may have been dropped or recreated.");
+            return error.Contains(expectedIssue + "PathErrorNotExist. The table may have been dropped or recreated.") ||
+                   error.Contains(expectedIssue + "PathErrorUnknown. The table may have been dropped or recreated.");
         });
     }
 

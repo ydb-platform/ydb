@@ -90,6 +90,9 @@ public:
     void SetSourceDatabase(const TString& database);
     const TString& GetSourceDatabase() const;
 
+    void SetExternalDataSourcePath(const TString& path);
+    const TString& GetExternalDataSourcePath() const;
+
     void AddChangefeed(const TChangefeedMetadata& changefeed);
     const std::optional<std::vector<TChangefeedMetadata>>& GetChangefeeds() const;
 
@@ -126,6 +129,7 @@ private:
     TMap<TVirtualTimestamp, TLogMetadata::TPtr> Logs;
     TMaybeFail<ui64> Version;
     TString SourceDatabase;
+    TString ExternalDataSourcePath;
 
     // Changefeeds:
     // Undefined (previous versions): we don't know if we see the export with changefeeds or without them, so list suitable S3 files to find out all changefeeds

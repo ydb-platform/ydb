@@ -4293,6 +4293,14 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
     TVector<TItem> Items;
     int WaitingSchemeObjects = 0;
 
+    // Built from persisted item metadata once all schemes have been read.
+    struct TExternalDataSourcePaths {
+        THashMap<TString, TString> Destinations;
+        THashSet<TString> LegacyDestinations;
+    };
+    TMaybe<TExternalDataSourcePaths> ExternalDataSourcePaths;
+    bool RewriteExternalObjectPaths(ui32 itemIdx, const TString& database, NKikimrSchemeOp::TModifyScheme& scheme, TString& error);
+
     TSet<TActorId> Subscribers;
 
     TInstant StartTime = TInstant::Zero();

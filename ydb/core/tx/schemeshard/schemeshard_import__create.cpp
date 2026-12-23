@@ -1199,7 +1199,7 @@ private:
         return true;
     }
 
-    void ExecutePreparedQuery(TTransactionContext& txc, TImportInfo::TPtr importInfo, ui32 itemIdx, TTxId txId) {
+    bool ExecutePreparedQuery(TTransactionContext& txc, TImportInfo::TPtr importInfo, ui32 itemIdx, TTxId txId) {
         Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
         auto& item = importInfo->Items[itemIdx];
 
@@ -1217,8 +1217,18 @@ private:
         auto& record = propose->Record;
 
         auto& modifyScheme = *record.AddTransaction();
+        // Keep the persisted query unchanged so retries always start from the original references.
         modifyScheme = *item.PreparedCreationQuery;
         modifyScheme.SetInternal(true);
+
+        if (modifyScheme.HasCreateExternalTable() || modifyScheme.HasCreateExternalDataSource()) {
+            TString error;
+            if (!importInfo->RewriteExternalObjectPaths(itemIdx, GetDatabase(*Self), modifyScheme, error)) {
+                NIceDb::TNiceDb db(txc.DB);
+                CancelAndPersist(db, importInfo, itemIdx, error, "cannot resolve external object paths");
+                return false;
+            }
+        }
 
         if (importInfo->UserSID) {
             record.SetOwner(*importInfo->UserSID);
@@ -1229,10 +1239,12 @@ private:
 
         if (TString error; !FillACL(modifyScheme, item.Permissions, error)) {
             NIceDb::TNiceDb db(txc.DB);
-            return CancelAndPersist(db, importInfo, itemIdx, error, "cannot parse permissions");
+            CancelAndPersist(db, importInfo, itemIdx, error, "cannot parse permissions");
+            return false;
         }
 
         Send(Self->SelfId(), std::move(propose));
+        return true;
     }
 
     void DelayObjectCreation(
@@ -2197,6 +2209,9 @@ private:
         if (AllDone(stateCounts)) {
             importInfo->State = EState::Done;
             importInfo->EndTime = TAppData::TimeProvider->Now();
+        } else if (AllDoneOrWaiting(stateCounts)) {
+            // A skipped system view can be the last item to finish without a modify result.
+            RetrySchemeObjectsCreation(*importInfo, db, ctx);
         }
 
         Self->PersistImportState(db, *importInfo);
@@ -2334,9 +2349,9 @@ private:
         if (item.State == EState::CreateSchemeObject) {
             item.PreparedCreationQuery = std::get<NKikimrSchemeOp::TModifyScheme>(message.Result);
             PersistImportItemPreparedCreationQuery(db, *importInfo, message.ItemIdx);
-            if (item.PreparedCreationQuery->HasReplication()) {
-                // In case async replication or transfer is created, it is essential to execute modify scheme
-                // After all other objects, as they do not fail in case their dependencies are not imported yet
+            if (item.PreparedCreationQuery->HasReplication() || item.PreparedCreationQuery->HasCreateExternalTable()) {
+                // Replications and transfers can succeed before their dependencies exist. External tables
+                // can also succeed against an old source, so wait for all source destinations to be known.
                 return DelayObjectCreation(importInfo, message.ItemIdx, db, error, ctx);
             }
             AllocateTxId(*importInfo, message.ItemIdx);
@@ -2394,7 +2409,9 @@ private:
                     break;
                 }
                 if (item.PreparedCreationQuery) {
-                    ExecutePreparedQuery(txc, importInfo, i, txId);
+                    if (!ExecutePreparedQuery(txc, importInfo, i, txId)) {
+                        return;
+                    }
                     itemIdx = i;
                     break;
                 }

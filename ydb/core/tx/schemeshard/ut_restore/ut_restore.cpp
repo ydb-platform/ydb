@@ -11943,6 +11943,29 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         env.TestWaitNotification(runtime, txId);
         TestGetExport(runtime, txId, "/MyRoot");
 
+        // Keep the original source alive: a stale reference would otherwise fail loudly.
+        TestMkDir(runtime, ++txId, "/MyRoot", "restored");
+        env.TestWaitNotification(runtime, txId);
+        TestImport(runtime, ++txId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items {
+                    source_prefix: "ExternalTable"
+                    destination_path: "/MyRoot/restored/NewTable"
+                }
+                items {
+                    source_prefix: "DataSource"
+                    destination_path: "/MyRoot/restored/NewSource"
+                }
+            }
+        )", port));
+        env.TestWaitNotification(runtime, txId);
+        TestGetImport(runtime, txId, "/MyRoot");
+        auto restored = DescribePath(runtime, "/MyRoot/restored/NewTable");
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetPathDescription().GetExternalTableDescription().GetDataSourcePath(),
+            "/MyRoot/restored/NewSource");
+
         TestDropExternalTable(runtime, ++txId, "/MyRoot", "ExternalTable");
         env.TestWaitNotification(runtime, txId);
 

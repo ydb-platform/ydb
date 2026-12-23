@@ -916,16 +916,23 @@ bool Format(const TString& query, TString& formattedQuery, NYql::TIssues& issues
 bool RewriteObjectRefs(TString& query, const TString& restoreDatabase, TStringBuf restoreRoot, TStringBuf dbPath,
     TCreateTargetSelector selectTarget, NYql::TIssues& issues) {
     // Archive metadata preceding a transfer lambda would otherwise become part of its stored SQL.
-    TStringBuf sql(query);
+    TStringBuf body(query);
     for (const auto header : { DatabaseHeader, BackupRootHeader }) {
-        if (sql.StartsWith(header)) {
-            sql.NextTok('\n');
+        if (body.StartsWith(header)) {
+            body.NextTok('\n');
         }
+    }
+
+    // Removing the headers must not turn a comment into a translation directive.
+    TString sql(body);
+    const auto first = StripStringLeft(body);
+    if (body.size() != query.size() && first.StartsWith("--!")) {
+        sql.insert(body.size() - first.size() + 2, 1, ' ');
     }
 
     TRule_sql_query ast;
     TQueryTokens parsed;
-    if (!parsed.Parse(TString(sql), ast, issues)) {
+    if (!parsed.Parse(sql, ast, issues)) {
         return false;
     }
 

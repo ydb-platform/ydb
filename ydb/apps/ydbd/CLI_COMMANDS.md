@@ -1,17 +1,17 @@
 # ydbd command migration map
 
-**Now** is the state of this exact path in the checkout. **Target** is its intended final state, not the next step. A move can retire an old path without retiring its functionality. Use `undecided` when no final state has been chosen.
+**Now** describes this exact command path in the checkout. **Target** is either `visible` or `removed`. Removing a path does not imply removing its functionality.
 
-- `visible` — listed in the public help tree. `hidden` — absent from that tree but still callable, even if only its parent is hidden.
-- `disabled` — the old implementation remains but does not run by default. `removed` — the implementation and any override are gone; a message-only stub may remain.
+- `visible` — listed in public help. `removed` — the path is no longer registered.
+- Intermediate states (**Now** only): `hidden` — callable but absent from public help, possibly because a parent is hidden; `disabled` — still registered but no longer runs by default.
 
 | Progress | How to read it |
 | --- | --- |
-| 🟢 Done | Now matches the target, including intentionally hidden commands. |
+| 🟢 Done | Now matches Target. |
 | ⚪ Planned | The next change to the old path can be made; it has not happened yet. |
 | 🟡 In progress | The old path is already at an intermediate stage, e.g. hidden on its way to removal. |
 | 🔴 Blocked | A known dependency prevents the next change to this path. The comment names it. |
-| ❔ Open | The target itself is undecided. |
+| ❔ Open | The old path will go away, but whether or how to replace it is still open. |
 
 Update the row **in the same PR** as the command. In **Comment**, give the replacement or the reason for waiting; link a public PR or issue when useful. No issue is required per row. If hiding can proceed but removal cannot, say so: the row is not blocked until that dependency prevents the *next* step. Do not infer active work just because a command was historically hidden.
 
@@ -21,7 +21,7 @@ Paths omit `ydbd`. An alias in parentheses replaces the last word; descendants i
 
 ## Top level
 
-The public root contains `server`, `client` and `tools`. Legacy commands still accept their original arguments and root connection options. Deprecated commands warn on stderr. The warning suggests a replacement when available, otherwise it directs users to YDB support. The deprecated Interconnect diagnostics only warn about removal. Hidden diagnostics that are not scheduled for removal do not warn.
+The public root contains `server`, `client` and `tools`. Legacy commands still accept their original arguments and root connection options. Deprecated commands warn on stderr. The warning suggests a replacement when available, otherwise it directs users to YDB support. The deprecated Interconnect diagnostics only warn about removal. The hidden PDisk metadata commands do not currently warn.
 
 For `ydb` replacements below, use either `ydb [options] ...` or `ydbd client [options] ...`. The embedded client omits `version`, `update` and `config completion`. For `ydbd tools scheme execute`, specify the legacy connection options **after `execute`**.
 
@@ -41,7 +41,7 @@ For `ydb` replacements below, use either `ydb [options] ...` or `ydbd client [op
 | `tools admin` | visible | removed | 🔴 Blocked | Remove once both temporary mirrors are retired. |
 | `tools admin bs` | visible | removed | 🔴 Blocked | Keep `config init`, `config invoke` and `genconfig static` until their callers migrate. |
 | `tools admin console` | visible | removed | 🔴 Blocked | Keep while v1 configuration is supported and callers depend on Console. |
-| `admin` | hidden | hidden | 🟢 Done | Hidden legacy entry point. Keep routing diagnostics; the temporary `tools admin` mirrors are not part of the final tree. |
+| `admin` | hidden | removed | 🟡 In progress | Remove once all legacy subcommands have been retired. |
 | `cms` | hidden | removed | 🟡 In progress | Keep old calls for outstanding requests and for modes without an agreed replacement. |
 | `config` | hidden | removed | 🟡 In progress | Use `ydbd tools config`. Migrate callers before removal. |
 | `config validate` | hidden | removed | 🟡 In progress | Use `ydbd tools config validate` for local server configuration. |
@@ -53,24 +53,26 @@ Retire each command under `tools admin` together with its hidden legacy path aft
 
 ## admin blobstorage
 
+`admin blobstorage disk` and `tools disk` share the hidden `metadata` subtree. Check which operations are needed outside tests. Make those visible under `tools disk metadata` and retire the rest.
+
 | Path (aliases) | Now | Target | Progress | Comment |
 | --- | --- | --- | --- | --- |
-| `admin blobstorage` (bs) | hidden | hidden | 🟢 Done | Keep routing hidden diagnostics. Only config init/invoke and genconfig static have temporary mirrors in `tools admin bs`. |
+| `admin blobstorage` (bs) | hidden | removed | 🟡 In progress | Retire the `bs` alias with this group after the last subcommand is removed. |
 | `admin blobstorage config` | hidden | removed | 🟡 In progress | Remove once all legacy subcommands have been retired. |
 | `admin blobstorage config init` | hidden | removed | 🟡 In progress | In v2, `kikimr_slice` calls `BootstrapCluster` (CLI: `ydb admin cluster bootstrap`); [adding static nodes and their disks](https://ydb.tech/docs/en/devops/configuration-management/configuration-v2/cluster-expansion#add-static-node) uses `ydb admin cluster config replace`. Keep `tools admin bs config init` for v1; confirm coverage of other topology changes and migrate callers, including the Kubernetes operator, before removal. |
 | `admin blobstorage config invoke` | hidden | removed | 🟡 In progress | Keep `tools admin bs config invoke` until the BlobStorage controller public API work is complete. Draft `ReassignVDisk` covers VDisk relocation only; adding `ydb admin bs vdisk evict` is out of scope for this migration. Before retiring `invoke`, identify supported alternatives for `DefineBox`, `DefineStoragePool` and `DefineDDiskPool`. |
 | `admin blobstorage config propose` | hidden | removed | 🟡 In progress | Obsolete storage-pool proposal; check for callers before removal. |
 | `admin blobstorage config propose storage-pools` (sp) | hidden | removed | 🟡 In progress | Obsolete storage-pool proposal; check for callers before removal. |
-| `admin blobstorage disk` | hidden | hidden | 🟢 Done | Use `ydbd tools disk` for local operations; keep hidden diagnostics callable. |
+| `admin blobstorage disk` | hidden | removed | 🟡 In progress | Use `ydbd tools disk` for local operations. Retire this group after the metadata callers migrate. |
 | `admin blobstorage disk format` | hidden | removed | 🟡 In progress | Use `ydbd tools disk format`. Keep the old path hidden until callers migrate. |
 | `admin blobstorage disk info` | hidden | removed | 🟡 In progress | Use `ydbd tools disk info`. Keep the old path hidden until callers migrate. |
 | `admin blobstorage disk obliterate` | hidden | removed | 🟡 In progress | Use `ydbd tools disk obliterate`. Keep the old path hidden until callers migrate. |
 | `admin blobstorage genconfig` | hidden | removed | 🟡 In progress | Remove once all legacy subcommands have been retired. |
 | `admin blobstorage genconfig static` | hidden | removed | 🟡 In progress | kikimr_slice still calls this. Move generation into the server (distconf), then migrate the caller. |
-| `admin blobstorage disk metadata` | hidden | hidden | 🟢 Done | Keep the internal PDisk maintenance path callable. |
-| `admin blobstorage disk metadata read` | hidden | hidden | 🟢 Done | Keep the internal PDisk maintenance path callable. |
-| `admin blobstorage disk metadata write` | hidden | hidden | 🟢 Done | Keep the internal PDisk maintenance path callable. |
-| `admin blobstorage disk metadata clean` | hidden | hidden | 🟢 Done | Keep the internal PDisk maintenance path callable. |
+| `admin blobstorage disk metadata` | hidden | removed | ❔ Open | Remove once all three legacy paths below are retired. |
+| `admin blobstorage disk metadata read` | hidden | removed | ❔ Open | Migrate `test_distconf.py` and `test_pdisk_metadata_cli.py` before removal. |
+| `admin blobstorage disk metadata write` | hidden | removed | ❔ Open | Migrate `test_pdisk_metadata_cli.py` before removal. |
+| `admin blobstorage disk metadata clean` | hidden | removed | ❔ Open | Migrate `test_pdisk_metadata_cli.py` before removal. |
 
 ## admin console
 
@@ -270,11 +272,11 @@ SchemeShard will decide separately whether `ls` and `describe` should hide objec
 | Path (aliases) | Now | Target | Progress | Comment |
 | --- | --- | --- | --- | --- |
 | `run` | hidden | removed | 🟡 In progress | Legacy entry point for `ydbd server`. Verify old flags and migrate startup scripts before removal. |
-| `format-info` | hidden | undecided | ❔ Open | Check disk-format inspection scripts. |
-| `format-util` | hidden | undecided | ❔ Open | Check users of the format-config query. |
-| `node-by-host` | hidden | undecided | ❔ Open | Check users of legacy host lookup. |
-| `scheme-initroot` | hidden | undecided | ❔ Open | Agree on a replacement for bootstrap procedures. |
-| `persqueue-request` | hidden | undecided | ❔ Open | Agree on recovery tooling with Topic owners. |
-| `persqueue-stress` | hidden | undecided | ❔ Open | Move required load tests before retiring this path. |
-| `persqueue-discover-clusters` | hidden | undecided | ❔ Open | Verify legacy federation discovery clients. |
-| `actorsys-perf-test` | hidden | undecided | ❔ Open | Provide a target for required actor-system benchmarks. |
+| `format-info` | hidden | removed | ❔ Open | Check disk-format inspection scripts. |
+| `format-util` | hidden | removed | ❔ Open | Check users of the format-config query. |
+| `node-by-host` | hidden | removed | ❔ Open | Check users of legacy host lookup. |
+| `scheme-initroot` | hidden | removed | ❔ Open | Agree on a replacement for bootstrap procedures. |
+| `persqueue-request` | hidden | removed | ❔ Open | Agree on recovery tooling with Topic owners. |
+| `persqueue-stress` | hidden | removed | ❔ Open | Move required load tests before retiring this path. |
+| `persqueue-discover-clusters` | hidden | removed | ❔ Open | Verify legacy federation discovery clients. |
+| `actorsys-perf-test` | hidden | removed | ❔ Open | Provide a target for required actor-system benchmarks. |

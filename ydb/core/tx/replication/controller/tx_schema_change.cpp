@@ -381,6 +381,9 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         auto it = Self->SchemaBarriers.find(key);
         const bool canReplace = it != Self->SchemaBarriers.end() && CanReplaceBarrier(it->second, schema);
 <<<<<<< HEAD
+<<<<<<< HEAD
+=======
+>>>>>>> e288c947a85 (fix datashard : defer async index changes until GLOBAL replication commit (3/3: stop replication) (#63931))
         const auto replication = Self->Find(key.first);
         if ((canReplace || it == Self->SchemaBarriers.end()) && Self->DeferredAlters.contains(key.first)
             && replication && replication->GetDesiredState() == TReplication::EState::Done
@@ -391,8 +394,11 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 {"worker", id});
             return nullptr;
         }
+<<<<<<< HEAD
 =======
 >>>>>>> cacfa41c52a (fix replication : cancel index builds on DONE past barriers of other tables (#63027))
+=======
+>>>>>>> e288c947a85 (fix datashard : defer async index changes until GLOBAL replication commit (3/3: stop replication) (#63931))
         if ((canReplace || it == Self->SchemaBarriers.end()) && DropsCancellingIndex(key, schema)) {
             YDB_LOG_NOTICE_CTX(ctx, "Defer schema report that drops an index until its build cancellation completes",
                 {"worker", id});

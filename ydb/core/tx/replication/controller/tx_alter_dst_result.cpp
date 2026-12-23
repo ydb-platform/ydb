@@ -84,7 +84,8 @@ public:
             if (!removing && !Self->ShouldPauseTargetsUntilDone(*Replication) && Replication->CheckAlterDone()) {
 =======
             // A deferred schema-sync alter completes only through TTxResumeDeferredAlter.
-            const bool deferred = IsSchemaSync(Replication->GetConfig()) && Self->DeferredAlters.contains(rid);
+            const bool deferred = (IsSchemaSync(Replication->GetConfig()) && Self->DeferredAlters.contains(rid))
+                || Self->ShouldPauseTargetsUntilDone(*Replication);
             if (!removing && !deferred && Replication->CheckAlterDone()) {
 >>>>>>> 7c5ddc215ae (feat: follow the row tables under a directory in async replication schema sync (#61977))
                 YDB_LOG_NOTICE_CTX(ctx, "Replication altered",

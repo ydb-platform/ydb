@@ -90,8 +90,14 @@ public:
                 }
                 Self->SaveNotReplicatedIndexes(db, rid, *target, SrcPaths(Ev->Get()->NotReplicatedIndexes), ctx);
             }
+<<<<<<< HEAD
             if (target->GetKind() == TReplication::ETargetKind::Topic) {
 >>>>>>> 7c5ddc215ae (feat: follow the row tables under a directory in async replication schema sync (#61977))
+=======
+            if (Self->ShouldPauseTargetsUntilDone(*Replication)) {
+                target->SetDstState(TReplication::EDstState::Paused);
+            } else if (target->GetKind() == TReplication::ETargetKind::Topic) {
+>>>>>>> e288c947a85 (fix datashard : defer async index changes until GLOBAL replication commit (3/3: stop replication) (#63931))
                 // Topics always go through ALTER after creation.
                 target->SetDstState(TReplication::EDstState::Alter);
             } else if (Replication->GetDesiredState() == TReplication::EState::Done) {

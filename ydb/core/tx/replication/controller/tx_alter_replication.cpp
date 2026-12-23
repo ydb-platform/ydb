@@ -90,7 +90,11 @@ class TController::TTxAlterReplication: public TTxBase {
     bool RecheckCommits = false;
 =======
     bool RetriedRemovals = false;
+<<<<<<< HEAD
 >>>>>>> 7c5ddc215ae (feat: follow the row tables under a directory in async replication schema sync (#61977))
+=======
+    bool RecheckCommits = false;
+>>>>>>> e288c947a85 (fix datashard : defer async index changes until GLOBAL replication commit (3/3: stop replication) (#63931))
 
     static bool ShouldCancelBarrier(const TSchemaBarrier& barrier, bool targetUnavailable) {
         return barrier.Phase == ESchemaBarrierPhase::Error
@@ -414,13 +418,19 @@ public:
             YDB_LOG_NOTICE_CTX(ctx, "Defer replication alter until pending work and GLOBAL commits complete",
                 {"rid", Replication->GetId()});
 <<<<<<< HEAD
+<<<<<<< HEAD
+=======
+>>>>>>> e288c947a85 (fix datashard : defer async index changes until GLOBAL replication commit (3/3: stop replication) (#63931))
             if (Self->ShouldPauseTargetsUntilDone(*Replication)) {
                 Self->PauseAlteringTargets(db, *Replication);
             }
             Self->UpdateDoneWait(Replication->GetId(), db, ctx);
             RecheckCommits = Self->DoneWaits.contains(Replication->GetId()) && !Self->Workers.empty();
+<<<<<<< HEAD
             if (BarrierWorkersToRestart.empty()) {
 =======
+=======
+>>>>>>> e288c947a85 (fix datashard : defer async index changes until GLOBAL replication commit (3/3: stop replication) (#63931))
             // Restarted removals have nothing else to start their removers.
             if (BarrierWorkersToRestart.empty() && !RetriedRemovals) {
 >>>>>>> 7c5ddc215ae (feat: follow the row tables under a directory in async replication schema sync (#61977))

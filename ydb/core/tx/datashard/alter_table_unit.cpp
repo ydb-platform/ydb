@@ -297,6 +297,10 @@ EExecutionStatus TAlterTableUnit::Execute(TOperation::TPtr op,
 
             for (ui64 txId : txIds) {
                 txc.DB.RemoveTx(oldInfo->LocalTid, txId);
+<<<<<<< HEAD
+=======
+                DataShard.AbortHnswIndexChanges(oldInfo->LocalTid, txId, txc.DB);
+>>>>>>> e288c947a85 (fix datashard : defer async index changes until GLOBAL replication commit (3/3: stop replication) (#63931))
                 DataShard.GetConflictsCache().GetTableCache(oldInfo->LocalTid).RemoveUncommittedWrites(txId, txc.DB);
                 DataShard.ScheduleRemoveLockChanges(txId);
             }

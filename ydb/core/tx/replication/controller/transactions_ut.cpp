@@ -694,6 +694,27 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         UNIT_ASSERT_C(proposers.contains(env.Controller), "The restarted controller did not propose the ready GLOBAL commit");
     }
 
+<<<<<<< HEAD
+=======
+    Y_UNIT_TEST(ShouldStopWorkersAfterDoneTimeoutWhenWallClockStepsBack) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TControlBoard::SetValue(3600, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        env.Assign(1);
+        env.RequestDone();
+        TControlBoard::SetValue(30, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        env.RestartWithRunningWorker();
+
+        // when
+        runtime.UpdateCurrentWallTime(runtime.GetCurrentTime() - TDuration::Minutes(1));
+
+        // then
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(60)),
+            "DONE did not resume after its timeout because the wall clock stepped back");
+    }
+
+>>>>>>> e288c947a85 (fix datashard : defer async index changes until GLOBAL replication commit (3/3: stop replication) (#63931))
     Y_UNIT_TEST(ShouldWaitForHeartbeatsOfAllWorkersWhenControllerRestartsDuringDone) {
         // given
         TTransactionsEnv env(true, ERuntimeMode::Simulated);

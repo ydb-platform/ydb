@@ -7,6 +7,7 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/ut_helpers.h>
 
 #include <ydb/core/blobstorage/vdisk/common/vdisk_config.h>
+#include <ydb/core/mind/bscontroller/sys_view.h>
 #include <ydb/core/sys_view/common/events.h>
 
 #include <util/string/printf.h>
@@ -168,7 +169,8 @@ Y_UNIT_TEST_SUITE(VDiskPoolResourceStats) {
                         if (disk.HasVDiskId() && disk.GetVDiskId().GetGroupID() == 0 &&
                                 disk.HasDiskResourceAvailable() && disk.HasDiskResourceConsumed() && disk.HasBurstDurationRatio()) {
                             UNIT_ASSERT_GT(disk.GetDiskResourceAvailable(), 0);
-                            UNIT_ASSERT_GT(disk.GetDiskResourceTimestampUs(), 0);
+                            UNIT_ASSERT(disk.GetDiskResourceValid());
+                            UNIT_ASSERT(!disk.HasDiskResourceTimestampUs());
                             reported = true;
                         }
                     }
@@ -245,12 +247,23 @@ Y_UNIT_TEST_SUITE(VDiskPoolResourceStats) {
 
         const ui64 frozenTimeUs = env.Runtime->GetClock().MicroSeconds();
         bool omitResources = false;
+        ui32 diskReports = 0;
+        ui32 poolUpdates = 0;
         env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& event) {
+            if (event->GetTypeRewrite() == TEvBlobStorage::EvControllerUpdateSystemViews) {
+                const NBsController::TEvControllerUpdateSystemViews* update = event->Get<NBsController::TEvControllerUpdateSystemViews>();
+                poolUpdates += static_cast<ui32>(update->State.StoragePools.size());
+            }
             if (event->GetTypeRewrite() != TEvBlobStorage::EvControllerUpdateDiskStatus) {
                 return true;
             }
             auto& report = event->Get<TEvBlobStorage::TEvControllerUpdateDiskStatus>()->Record;
             if (report.HasMetricsSequence()) {
+                for (const auto& disk : report.GetVDisksMetrics()) {
+                    if (disk.GetVDiskId().GetGroupID() == groups.back()) {
+                        ++diskReports;
+                    }
+                }
                 return true;
             }
             for (auto& disk : *report.MutableVDisksMetrics()) {
@@ -283,8 +296,20 @@ Y_UNIT_TEST_SUITE(VDiskPoolResourceStats) {
         UNIT_ASSERT_VALUES_EQUAL(partial.GetDiskResourceConsumed(), 123);
         UNIT_ASSERT_VALUES_EQUAL(partial.GetBurstDurationRatio(), 42);
 
+        // Fresh timestamps alone keep the second VDisk reporting across several batches.
+        UNIT_ASSERT_GT(diskReports, 0);
+        UNIT_ASSERT_GT(poolUpdates, 0);
+        diskReports = 0;
+        poolUpdates = 0;
+        env.Sim(TDuration::Seconds(45));
+        UNIT_ASSERT_VALUES_EQUAL(ReadPool(env).GetReportingVDiskCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(diskReports, 0);
+        UNIT_ASSERT_VALUES_EQUAL(poolUpdates, 0);
+
         omitResources = true;
         env.Sim(TDuration::Seconds(45));
+        UNIT_ASSERT_VALUES_EQUAL(diskReports, 1);
+        UNIT_ASSERT_VALUES_EQUAL(poolUpdates, 1);
         const auto expired = ReadPool(env);
         UNIT_ASSERT_VALUES_EQUAL(expired.GetExpectedVDiskCount(), 2);
         UNIT_ASSERT_VALUES_EQUAL(expired.GetReportingVDiskCount(), 0);

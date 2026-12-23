@@ -587,18 +587,7 @@ void CopyInfo(TDstMap& dst, TDeletedSet& deleted, const TSrcMap& src, TChangedSe
 void TBlobStorageController::UpdateSystemViews() {
     const TMonotonic now = TActivationContext::Monotonic();
     const TDuration expiration = TDuration::Seconds(15);
-    // Allow three ten-second NodeWarden batches. Cached reports retain the VDisk's wall clock time.
-    const TInstant wallNow = TActivationContext::Now();
-    const TInstant oldestObservation = wallNow - TDuration::Seconds(30);
-    const TInstant latestObservation = wallNow + TDuration::Seconds(5); // tolerate limited clock skew
-    struct TPoolResources {
-        ui32 Expected = 0;
-        ui32 Reporting = 0;
-        ui64 DiskResourceAvailable = 0;
-        ui64 DiskResourceConsumed = 0;
-        ui64 BurstDurationRatio = 0;
-    };
-    std::unordered_map<TBoxStoragePoolId, TPoolResources, THash<TBoxStoragePoolId>> poolResources;
+    TPoolResourceMap poolResources;
     for (auto& [key, value] : VSlots) {
         if (!value->VDiskStatus && value->VDiskStatusTimestamp + expiration <= now) {
             value->VDiskStatus = NKikimrBlobStorage::ERROR;
@@ -609,9 +598,7 @@ void TBlobStorageController::UpdateSystemViews() {
             TPoolResources& total = poolResources[value->Group->StoragePoolId];
             ++total.Expected;
             const auto& metrics = value->Metrics;
-            const TInstant observedAt = TInstant::MicroSeconds(metrics.GetDiskResourceTimestampUs());
-            if (observedAt > oldestObservation && observedAt <= latestObservation &&
-                    metrics.HasDiskResourceAvailable() && metrics.HasDiskResourceConsumed() && metrics.HasBurstDurationRatio()) {
+            if (metrics.GetDiskResourceValid()) {
                 ++total.Reporting;
                 total.DiskResourceAvailable += Min(metrics.GetDiskResourceAvailable(), Max<ui64>() - total.DiskResourceAvailable);
                 total.DiskResourceConsumed += Min(metrics.GetDiskResourceConsumed(), Max<ui64>() - total.DiskResourceConsumed);
@@ -620,10 +607,17 @@ void TBlobStorageController::UpdateSystemViews() {
         }
     }
     for (const auto& [poolId, pool] : StoragePools) {
-        if (!pool.DDisk) {
+        if (pool.DDisk) {
+            continue;
+        }
+        // Include empty pools so removing the last assigned slot publishes zero coverage.
+        const TPoolResources& total = poolResources[poolId];
+        const auto it = LastPoolResources.find(poolId);
+        if (it == LastPoolResources.end() || it->second != total) {
             SysViewChangedStoragePools.insert(poolId);
         }
     }
+    LastPoolResources.swap(poolResources);
     for (auto& [key, value] : StaticVSlots) {
         if (!value.VDiskStatus && value.VDiskStatusTimestamp + expiration <= now) {
             value.VDiskStatus = NKikimrBlobStorage::ERROR;
@@ -686,7 +680,7 @@ void TBlobStorageController::UpdateSystemViews() {
         CopyInfo(state.StoragePools, update->DeletedStoragePools, StoragePools, SysViewChangedStoragePools, finder,
             BridgeInfo.get());
         for (auto& [poolId, pb] : state.StoragePools) {
-            if (const auto it = poolResources.find(poolId); it != poolResources.end()) {
+            if (const auto it = LastPoolResources.find(poolId); it != LastPoolResources.end()) {
                 const TPoolResources& total = it->second;
                 pb.SetExpectedVDiskCount(total.Expected);
                 pb.SetReportingVDiskCount(total.Reporting);

@@ -2008,6 +2008,18 @@ private:
 
     static constexpr TDuration UpdateSystemViewsPeriod = TDuration::Seconds(5);
 
+    struct TPoolResources {
+        ui32 Expected = 0;
+        ui32 Reporting = 0;
+        ui64 DiskResourceAvailable = 0;
+        ui64 DiskResourceConsumed = 0;
+        ui64 BurstDurationRatio = 0;
+
+        bool operator==(const TPoolResources&) const = default;
+    };
+    using TPoolResourceMap = std::unordered_map<TBoxStoragePoolId, TPoolResources, THash<TBoxStoragePoolId>>;
+    TPoolResourceMap LastPoolResources;
+
     std::unordered_set<TPDiskId, THash<TPDiskId>> SysViewChangedPDisks;
     std::unordered_set<TVSlotId, THash<TVSlotId>> SysViewChangedVSlots;
     std::unordered_set<TGroupId, THash<TGroupId>> SysViewChangedGroups;

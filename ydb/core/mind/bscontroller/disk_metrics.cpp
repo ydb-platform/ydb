@@ -75,6 +75,7 @@ void TBlobStorageController::ClearVDiskResourceMetrics(NKikimrBlobStorage::TVDis
     metrics.ClearDiskResourceConsumed();
     metrics.ClearBurstDurationRatio();
     metrics.ClearDiskResourceTimestampUs();
+    metrics.ClearDiskResourceValid();
 }
 
 void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatus::TPtr &ev) {
@@ -128,6 +129,9 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
             i64 allocatedSizeIncrement;
             bool statusFlagsChanged;
             slot->UpdateVDiskMetrics(m, &allocatedSizeIncrement, &statusFlagsChanged);
+            if (m.HasDiskResourceValid() && !m.GetDiskResourceValid()) {
+                ClearVDiskResourceMetrics(slot->Metrics);
+            }
             if (statusFlagsChanged && slot->Group) {
                 dirtyGroups.insert(slot->Group);
             }
@@ -168,6 +172,9 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
                 info.VDiskMetrics->MergeFrom(m);
             }
             info.VDiskMetrics->DiscardUnknownFields();
+            if (m.HasDiskResourceValid() && !m.GetDiskResourceValid()) {
+                ClearVDiskResourceMetrics(*info.VDiskMetrics);
+            }
 
             SysViewChangedVSlots.insert(it->second);
             SysViewChangedGroups.insert(vdiskId.GroupID);

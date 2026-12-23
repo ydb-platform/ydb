@@ -1005,6 +1005,7 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         updated.SetDiskResourceConsumed(123);
         updated.SetBurstDurationRatio(42);
         updated.SetDiskResourceTimestampUs(10'000'000);
+        updated.SetDiskResourceValid(true);
 
         TBlobStorageController::ClearVDiskResourceMetrics(updated);
         UNIT_ASSERT(!TBlobStorageController::CompareMetrics(persisted, updated, false));

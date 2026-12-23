@@ -1355,7 +1355,8 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatus::TPtr ev)
     std::unique_ptr<TEvBlobStorage::TEvControllerUpdateDiskStatus> updateDiskStatus;
     bool spaceColorWorsened = false;
 
-    for (const NKikimrBlobStorage::TVDiskMetrics& m : record.GetVDisksMetrics()) {
+    const TInstant now = TActivationContext::Now();
+    for (auto& m : *record.MutableVDisksMetrics()) {
         Y_ABORT_UNLESS(m.HasVSlotId());
         const TVSlotId vslotId(m.GetVSlotId());
         if (const auto it = LocalVDisks.find(vslotId); it != LocalVDisks.end()) {
@@ -1364,23 +1365,36 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatus::TPtr ev)
             // VDisk reports changes of its space color with increasing sequence numbers, and once it has done so, its
             // color in periodic PDisk metrics is ignored: such a snapshot may have been taken before a change VDisk
             // has already reported, and still be delivered after it
-            const NKikimrBlobStorage::TVDiskMetrics *source = &m;
-            NKikimrBlobStorage::TVDiskMetrics withoutColor;
             if (const ui64 sequence = record.GetVDiskSpaceSequence()) {
                 if (sequence <= vdisk.LastSpaceSequence) {
                     continue; // an outdated report delivered after a newer one
                 }
                 vdisk.LastSpaceSequence = sequence;
             } else if (vdisk.LastSpaceSequence && m.HasStatusFlags()) {
-                withoutColor.CopyFrom(m);
-                withoutColor.ClearStatusFlags();
-                source = &withoutColor;
+                m.ClearStatusFlags();
+            }
+
+            // A new observation of unchanged gauges extends their lifetime without queuing a BSC update.
+            if (m.HasDiskResourceTimestampUs()) {
+                constexpr TDuration lifetime = TDuration::Seconds(30);
+                const TInstant observedAt = TInstant::MicroSeconds(m.GetDiskResourceTimestampUs());
+                const TInstant deadline = observedAt + lifetime;
+                m.ClearDiskResourceTimestampUs();
+                if (deadline > now && deadline >= vdisk.DiskResourceDeadline && observedAt <= now &&
+                        m.HasDiskResourceAvailable() && m.HasDiskResourceConsumed() && m.HasBurstDurationRatio()) {
+                    vdisk.DiskResourceDeadline = deadline;
+                    m.SetDiskResourceValid(true);
+                } else {
+                    m.ClearDiskResourceAvailable();
+                    m.ClearDiskResourceConsumed();
+                    m.ClearBurstDurationRatio();
+                }
             }
 
             if (vdisk.VDiskMetrics) {
                 auto& current = *vdisk.VDiskMetrics;
                 NKikimrBlobStorage::TVDiskMetrics updated(current);
-                updated.MergeFrom(*source);
+                updated.MergeFrom(m);
                 if (differs(updated, current)) {
                     // space color getting worse is reported to BSC immediately, not waiting for the timer
                     spaceColorWorsened |= StatusFlagToSpaceColor(updated.GetStatusFlags()) >
@@ -1393,9 +1407,9 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatus::TPtr ev)
                     updateDiskStatus.reset(new TEvBlobStorage::TEvControllerUpdateDiskStatus);
                 }
                 auto *item = updateDiskStatus->Record.AddVDisksMetrics();
-                item->CopyFrom(*source);
+                item->CopyFrom(m);
                 SetCurrentVDiskId(vdisk, item);
-                vdisk.VDiskMetrics.emplace(*source);
+                vdisk.VDiskMetrics.emplace(m);
             }
         }
     }
@@ -1495,6 +1509,19 @@ void TNodeWarden::SendDiskMetrics(bool reportMetrics) {
     auto& record = ev->Record;
 
     if (reportMetrics) {
+        // Check before flushing so a reconnect cannot replay expired gauges.
+        const TInstant now = TActivationContext::Now();
+        for (auto& [key, vdisk] : LocalVDisks) {
+            if (vdisk.DiskResourceDeadline && vdisk.DiskResourceDeadline <= now) {
+                vdisk.DiskResourceDeadline = TInstant::Zero();
+                auto& metrics = *vdisk.VDiskMetrics;
+                metrics.ClearDiskResourceAvailable();
+                metrics.ClearDiskResourceConsumed();
+                metrics.ClearBurstDurationRatio();
+                metrics.SetDiskResourceValid(false);
+                VDisksWithUnreportedMetrics.PushBack(&vdisk);
+            }
+        }
         for (auto& vdisk : std::exchange(VDisksWithUnreportedMetrics, {})) {
             Y_ABORT_UNLESS(vdisk.VDiskMetrics);
             auto *item = record.AddVDisksMetrics();

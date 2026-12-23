@@ -2,6 +2,8 @@
 
 Команда `admin cluster config version` показывает, сколько узлов кластера используют каждую [версию конфигурации](../../../../../devops/configuration-management/compare-configs.md): V1 или V2. В группу `unknown` входят узлы, которые не ответили вовремя или вернули неизвестную версию. Команда не показывает номер ревизии YAML из поля `metadata.version`.
 
+{% include [experimental-command](../../_includes/experimental-command.md) %}
+
 ```bash
 {{ ydb-cli }} [global options...] admin cluster config version [--list-nodes] [--format FORMAT]
 ```

@@ -4,6 +4,8 @@
 
 С помощью команды `admin cluster bridge set-database-mode` можно переключить все пулы хранения базы данных между режимом bridge и обычным режимом. Существующие данные сохраняются. Репликация или удаление избыточных копий продолжается в фоновом режиме после завершения команды.
 
+{% include [experimental-command](../_includes/experimental-command.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 Общий вид команды:

@@ -1,6 +1,8 @@
 # Managing nodes
 
-Use `admin node` to inspect cluster [nodes](../../../concepts/glossary.md#node) and control [tablet](../../../concepts/glossary.md#tablet) placement. To request permission to perform maintenance on a node, use [`admin cluster maintenance lock node`](maintenance.md#lock-node).
+Use `admin node list` and `admin node get` to inspect cluster [nodes](../../../concepts/glossary.md#node). Use `admin node drain` and `admin node cordon` to control [tablet](../../../concepts/glossary.md#tablet) placement. To request permission to perform maintenance on a node, use [`admin cluster maintenance lock node`](maintenance.md#lock-node).
+
+{% include [experimental-commands](_includes/experimental-commands.md) %}
 
 Specify [connection parameters](../connect.md) explicitly or select a profile with `-p`. These commands apply to the entire cluster. Omit the database path or specify the root domain, for example `-d /Root`. Use `--timeout DURATION` to set the timeout for each request (default: `30s`). A value without a unit is in milliseconds.
 

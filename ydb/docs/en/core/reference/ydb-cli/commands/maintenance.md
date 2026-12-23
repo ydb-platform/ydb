@@ -2,6 +2,8 @@
 
 Use `admin cluster maintenance` to ask [CMS](../../../concepts/glossary.md#cms) for permission to temporarily take hosts, nodes, or physical disks out of service. The `lock` command creates a maintenance task and shows the result of the first attempt to obtain permissions. It does not stop or restart nodes.
 
+{% include [experimental-commands](_includes/experimental-commands.md) %}
+
 Specify [connection parameters](../connect.md) explicitly or select a profile with `-p`. These commands apply to the entire cluster. Omit the database path or specify the root domain, for example `-d /Root`. Use `--timeout DURATION` to set the timeout for each request (default: `30s`). A value without a unit is in milliseconds.
 
 In the examples, `-p demo` selects the [profile](../profile/index.md) of a test cluster. The [global option](global-options.md) `-y` (`--assume-yes`) skips the confirmation prompt for commands that change the cluster state.

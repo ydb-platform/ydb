@@ -4,6 +4,8 @@
 
 Use the `admin cluster bridge takedown` command to perform [planned disable](../../../../concepts/bridge.md#takedown) of a pile. If you are disabling the current `PRIMARY`, you must specify the new `PRIMARY`.
 
+{% include [experimental-command](../_includes/experimental-command.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 General command syntax:

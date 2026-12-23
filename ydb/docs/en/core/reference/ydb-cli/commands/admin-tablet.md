@@ -2,6 +2,8 @@
 
 Use `admin tablet` to run a MiniKQL program against a [tablet's local database](../../../concepts/glossary.md#local-database) or restart a [tablet](../../../concepts/glossary.md#tablet). Both commands take a [tablet ID](../../../concepts/glossary.md#tabletid) (`TABLET_ID`), a positive integer.
 
+{% include [experimental-commands](_includes/experimental-commands.md) %}
+
 Specify [connection parameters](../connect.md) explicitly or select a profile with `-p`. The database path (`-d`) is optional. Use `--timeout DURATION` to set the client timeout, for example `5s`. A value without a unit is in milliseconds.
 
 {% note warning %}

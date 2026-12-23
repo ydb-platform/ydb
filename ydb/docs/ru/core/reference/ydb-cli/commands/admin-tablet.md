@@ -2,6 +2,8 @@
 
 Команды `admin tablet` позволяют выполнить программу MiniKQL в [локальной базе данных таблетки](../../../concepts/glossary.md#local-database) или перезапустить [таблетку](../../../concepts/glossary.md#tablet). В обеих командах укажите [идентификатор таблетки](../../../concepts/glossary.md#tabletid) (`TABLET_ID`), положительное целое число.
 
+{% include [experimental-commands](_includes/experimental-commands.md) %}
+
 Укажите [параметры подключения](../connect.md) явно или выберите профиль с помощью `-p`. Путь к базе данных (`-d`) необязателен. Опция `--timeout DURATION` задаёт время ожидания ответа, например `5s`. Число без единиц измерения задаёт миллисекунды.
 
 {% note warning %}

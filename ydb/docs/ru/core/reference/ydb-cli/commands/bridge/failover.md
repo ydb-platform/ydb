@@ -4,6 +4,8 @@
 
 С помощью команды `admin cluster bridge failover` можно выполнить [аварийное отключение](../../../../concepts/bridge.md#failover) одного или нескольких недоступных pile. При необходимости можно указать pile, который станет новым `PRIMARY`.
 
+{% include [experimental-command](../_includes/experimental-command.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 Общий вид команды:

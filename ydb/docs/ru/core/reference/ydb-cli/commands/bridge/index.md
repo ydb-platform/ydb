@@ -4,6 +4,8 @@
 
 Команды управления кластером в режиме [bridge](../../../../concepts/bridge.md) позволяют преобразовывать обычный кластер и возвращать его в обычный режим, просматривать состояние [pile](../../../../concepts/glossary.md#pile), добавлять и удалять pile, переключать режим хранения баз данных, а также выполнять плановые и аварийные операции с pile.
 
+{% include [experimental-commands](../_includes/experimental-commands.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 Общий синтаксис вызова команд управления кластером в режиме bridge:

@@ -111,6 +111,12 @@ To import data to the table, use the [YQL `REPLACE` command](../../../../yql/ref
 
 - `--retries`: Number of retries for every upload data request. By default: `10`.
 
+{% note warning "Experimental API" %}
+
+With `--replace`, `tools restore` uses a draft {{ ydb-short-name }} API to check whether existing asynchronous replications depend on the tables being replaced. This check may change in incompatible ways.
+
+{% endnote %}
+
 ### Workload restriction parameters {#limiters}
 
 Using the below parameters, you can limit the import workload against the database.

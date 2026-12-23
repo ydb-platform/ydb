@@ -21,41 +21,41 @@ Run `{{ ydb-cli }} -hh` to see the command tree for your installed {{ ydb-short-
 | Command / subcommand | Brief description |
 | --- | --- |
 | [admin cluster bootstrap](../commands/cluster-bootstrap.md) | Initialize a prepared cluster |
-| [admin cluster bridge convert](../commands/bridge/convert.md) | Converting an ordinary [cluster](../../../concepts/glossary.md#cluster) to a single-pile [bridge](../../../concepts/bridge.md) |
-| [admin cluster bridge destroy-pile](../commands/bridge/destroy-pile.md) | Deleting a disconnected [pile](../../../concepts/glossary.md#pile)'s storage and data |
-| [admin cluster bridge failover](../commands/bridge/failover.md) | Emergency switchover when [pile](../../../concepts/glossary.md#pile) is unavailable |
-| [admin cluster bridge join-pile (rejoin)](../commands/bridge/rejoin.md) | Joining a provisioned [pile](../../../concepts/glossary.md#pile) or returning it after maintenance |
-| [admin cluster bridge list](../commands/bridge/list.md) | List state of each [pile](../../../concepts/glossary.md#pile) in [bridge mode](../../../concepts/bridge.md) |
-| [admin cluster bridge provision-pile](../commands/bridge/provision-pile.md) | Preparing storage for a new [pile](../../../concepts/glossary.md#pile) |
-| [admin cluster bridge rollback](../commands/bridge/rollback.md) | Returning a converted [cluster](../../../concepts/glossary.md#cluster) from bridge mode to ordinary mode |
-| [admin cluster bridge set-database-mode](../commands/bridge/set-database-mode.md) | Switching a [database](../../../concepts/glossary.md#database) between bridged and ordinary storage |
-| [admin cluster bridge set-s3-keys](../commands/bridge/set-s3-keys.md) | Set or rotate S3 credentials for a backup pile |
-| [admin cluster bridge switchover](../commands/bridge/switchover.md) | Planned `PRIMARY` [pile](../../../concepts/glossary.md#pile) change |
-| [admin cluster bridge takedown](../commands/bridge/takedown.md) | Taking [pile](../../../concepts/glossary.md#pile) out of the [cluster](../../../concepts/glossary.md#cluster) for maintenance |
+| [admin cluster bridge convert](../commands/bridge/convert.md) | **[Experimental]** Converting an ordinary [cluster](../../../concepts/glossary.md#cluster) to a single-pile [bridge](../../../concepts/bridge.md) |
+| [admin cluster bridge destroy-pile](../commands/bridge/destroy-pile.md) | **[Experimental]** Deleting a disconnected [pile](../../../concepts/glossary.md#pile)'s storage and data |
+| [admin cluster bridge failover](../commands/bridge/failover.md) | **[Experimental]** Emergency switchover when [pile](../../../concepts/glossary.md#pile) is unavailable |
+| [admin cluster bridge join-pile (rejoin)](../commands/bridge/rejoin.md) | **[Experimental]** Joining a provisioned [pile](../../../concepts/glossary.md#pile) or returning it after maintenance |
+| [admin cluster bridge list](../commands/bridge/list.md) | **[Experimental]** List state of each [pile](../../../concepts/glossary.md#pile) in [bridge mode](../../../concepts/bridge.md) |
+| [admin cluster bridge provision-pile](../commands/bridge/provision-pile.md) | **[Experimental]** Preparing storage for a new [pile](../../../concepts/glossary.md#pile) |
+| [admin cluster bridge rollback](../commands/bridge/rollback.md) | **[Experimental]** Returning a converted [cluster](../../../concepts/glossary.md#cluster) from bridge mode to ordinary mode |
+| [admin cluster bridge set-database-mode](../commands/bridge/set-database-mode.md) | **[Experimental]** Switching a [database](../../../concepts/glossary.md#database) between bridged and ordinary storage |
+| [admin cluster bridge set-s3-keys](../commands/bridge/set-s3-keys.md) | **[Experimental]** Set or rotate S3 credentials for a backup pile |
+| [admin cluster bridge switchover](../commands/bridge/switchover.md) | **[Experimental]** Planned `PRIMARY` [pile](../../../concepts/glossary.md#pile) change |
+| [admin cluster bridge takedown](../commands/bridge/takedown.md) | **[Experimental]** Taking [pile](../../../concepts/glossary.md#pile) out of the [cluster](../../../concepts/glossary.md#cluster) for maintenance |
 | [admin cluster config fetch](../commands/configuration/cluster/fetch.md) | Getting the current dynamic configuration of the [cluster](../../../concepts/glossary.md#cluster) |
-| [admin cluster config generate](../commands/configuration/cluster/generate.md) | Generating a dynamic configuration from a static startup configuration |
+| [admin cluster config generate](../commands/configuration/cluster/generate.md) | **[Experimental]** Generating a dynamic configuration from a static startup configuration |
 | [admin cluster config replace](../commands/configuration/cluster/replace.md) | Replacing the [cluster](../../../concepts/glossary.md#cluster) dynamic configuration |
 | [admin cluster config resolve](../configs.md) | Computing the final [cluster](../../../concepts/glossary.md#cluster) dynamic configuration based on the base configuration and override selectors |
-| [admin cluster config version](../commands/configuration/cluster/version.md) | Displaying the [cluster](../../../concepts/glossary.md#cluster) configuration version on nodes |
+| [admin cluster config version](../commands/configuration/cluster/version.md) | **[Experimental]** Displaying the [cluster](../../../concepts/glossary.md#cluster) configuration version on nodes |
 | [admin cluster diagnostics collect](../../../devops/observability/diagnostics.md) | Collect cluster diagnostics |
 | [admin cluster dump](../export-import/tools-dump.md#cluster) | Dumping cluster' metadata to the file system |
-| [admin cluster maintenance complete](../commands/maintenance.md#complete) | Releasing selected locks |
-| [admin cluster maintenance drop](../commands/maintenance.md#drop) | Cancelling a maintenance task and releasing its locks |
-| [admin cluster maintenance get](../commands/maintenance.md#get) | Viewing the state of a maintenance task |
-| [admin cluster maintenance list](../commands/maintenance.md#list) | Listing a user’s maintenance tasks |
-| [admin cluster maintenance lock host](../commands/maintenance.md#lock-host) | Requesting permission to maintain hosts or selected nodes on them |
-| [admin cluster maintenance lock node](../commands/maintenance.md#lock-node) | Requesting permission to maintain nodes by ID |
-| [admin cluster maintenance lock pdisk](../commands/maintenance.md#lock-pdisk) | Requesting permission to maintain physical disks |
-| [admin cluster maintenance refresh](../commands/maintenance.md#refresh) | Retrying pending permission requests |
+| [admin cluster maintenance complete](../commands/maintenance.md#complete) | **[Experimental]** Releasing selected locks |
+| [admin cluster maintenance drop](../commands/maintenance.md#drop) | **[Experimental]** Cancelling a maintenance task and releasing its locks |
+| [admin cluster maintenance get](../commands/maintenance.md#get) | **[Experimental]** Viewing the state of a maintenance task |
+| [admin cluster maintenance list](../commands/maintenance.md#list) | **[Experimental]** Listing a user’s maintenance tasks |
+| [admin cluster maintenance lock host](../commands/maintenance.md#lock-host) | **[Experimental]** Requesting permission to maintain hosts or selected nodes on them |
+| [admin cluster maintenance lock node](../commands/maintenance.md#lock-node) | **[Experimental]** Requesting permission to maintain nodes by ID |
+| [admin cluster maintenance lock pdisk](../commands/maintenance.md#lock-pdisk) | **[Experimental]** Requesting permission to maintain physical disks |
+| [admin cluster maintenance refresh](../commands/maintenance.md#refresh) | **[Experimental]** Retrying pending permission requests |
 | [admin cluster restore](../export-import/tools-restore.md#cluster) | Restoring cluster' metadata from the file system |
 | [admin database attribute delete](../commands/database-attribute.md#delete) | Delete database attributes |
 | [admin database attribute get](../commands/database-attribute.md#get) | List database attributes |
 | [admin database attribute set](../commands/database-attribute.md#set) | Add or update database attributes |
 | [admin database config fetch](../commands/configuration/database.md#fetch) | Getting the current dynamic configuration of the [database](../../../concepts/glossary.md#database) |
-| [admin database config generate](../commands/configuration/database.md#generate) | Generate the cluster configuration (`MainConfig`) |
+| [admin database config generate](../commands/configuration/database.md#generate) | **[Experimental]** Generate the cluster configuration (`MainConfig`) |
 | [admin database config replace](../commands/configuration/database.md#replace) | Replacing the [database](../../../concepts/glossary.md#database) dynamic configuration |
 | [admin database config resolve](../commands/configuration/database.md#resolve) | Computing the final [database](../../../concepts/glossary.md#database) dynamic configuration based on the base configuration and override selectors |
-| [admin database config version](../commands/configuration/database.md#version) | Show configuration versions on cluster nodes |
+| [admin database config version](../commands/configuration/database.md#version) | **[Experimental]** Show configuration versions on cluster nodes |
 | [admin database create dedicated](../commands/admin-database.md#create-dedicated) | Creating a database with dedicated resources |
 | [admin database create serverless](../commands/admin-database.md#create-serverless) | Creating a serverless database |
 | [admin database create shared](../commands/admin-database.md#create-shared) | Creating a database with shared resources |
@@ -70,12 +70,12 @@ Run `{{ ydb-cli }} -hh` to see the command tree for your installed {{ ydb-short-
 | [admin database storage-units add](../commands/admin-database.md#storage-units-add) | Adding storage groups |
 | [admin database storage-units remove](../commands/admin-database.md#storage-units-remove) | Reducing the number of storage groups |
 | [admin node config init](../commands/configuration/node/init.md) | Initializing [node](../../../concepts/glossary.md#node) configuration |
-| [admin node cordon](../commands/admin-node.md#cordon) | Preventing new tablet placement on a node |
-| [admin node drain](../commands/admin-node.md#drain) | Moving tablets off a node |
-| [admin node get](../commands/admin-node.md#get) | Getting node information by ID |
-| [admin node list](../commands/admin-node.md#list) | Listing cluster nodes |
-| [admin tablet execute](../commands/admin-tablet.md#execute) | Running a MiniKQL program on a tablet |
-| [admin tablet restart](../commands/admin-tablet.md#restart) | Restarting a tablet |
+| [admin node cordon](../commands/admin-node.md#cordon) | **[Experimental]** Preventing new tablet placement on a node |
+| [admin node drain](../commands/admin-node.md#drain) | **[Experimental]** Moving tablets off a node |
+| [admin node get](../commands/admin-node.md#get) | **[Experimental]** Getting node information by ID |
+| [admin node list](../commands/admin-node.md#list) | **[Experimental]** Listing cluster nodes |
+| [admin tablet execute](../commands/admin-tablet.md#execute) | **[Experimental]** Running a MiniKQL program on a tablet |
+| [admin tablet restart](../commands/admin-tablet.md#restart) | **[Experimental]** Restarting a tablet |
 | [auth get-token](../auth-get-token.md) | Getting an [authentication token](../../../concepts/glossary.md#auth-token) from authentication parameters |
 | [config completion](../commands/config-completion.md) | Generate a shell completion script |
 | [config info](../commands/config-info.md) | Viewing [connection parameters](../connect.md) |

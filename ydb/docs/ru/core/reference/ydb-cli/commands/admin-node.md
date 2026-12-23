@@ -1,6 +1,8 @@
 # Управление узлами
 
-Команды `admin node` показывают [узлы](../../../concepts/glossary.md#node) кластера и управляют размещением на них [таблеток](../../../concepts/glossary.md#tablet). Чтобы запросить разрешение на обслуживание узла, используйте [`admin cluster maintenance lock node`](maintenance.md#lock-node).
+Команды `admin node list` и `admin node get` показывают [узлы](../../../concepts/glossary.md#node) кластера. Команды `admin node drain` и `admin node cordon` управляют размещением на них [таблеток](../../../concepts/glossary.md#tablet). Чтобы запросить разрешение на обслуживание узла, используйте [`admin cluster maintenance lock node`](maintenance.md#lock-node).
+
+{% include [experimental-commands](_includes/experimental-commands.md) %}
 
 Укажите [параметры подключения](../connect.md) явно или выберите профиль с помощью `-p`. Команды работают со всем кластером. Опустите путь к базе или укажите корневой домен, например `-d /Root`. Опция `--timeout DURATION` задаёт время ожидания ответа на отдельный запрос (по умолчанию `30s`). Число без единиц измерения задаёт миллисекунды.
 

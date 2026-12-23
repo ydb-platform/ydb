@@ -21,41 +21,41 @@
 Команда / подкоманда | Краткое описание
 --- | ---
 [admin cluster bootstrap](../commands/cluster-bootstrap.md) | Инициализация подготовленного кластера
-[admin cluster bridge convert](../commands/bridge/convert.md) | Преобразование обычного [кластера](../../../concepts/glossary.md#cluster) в [bridge](../../../concepts/bridge.md) с одним pile
-[admin cluster bridge destroy-pile](../commands/bridge/destroy-pile.md) | Удаление хранилища и данных отключённого [pile](../../../concepts/glossary.md#pile)
-[admin cluster bridge failover](../commands/bridge/failover.md) | Аварийное переключение при недоступности [pile](../../../concepts/glossary.md#pile)
-[admin cluster bridge join-pile (rejoin)](../commands/bridge/rejoin.md) | Подключение подготовленного [pile](../../../concepts/glossary.md#pile) или возврат после обслуживания
-[admin cluster bridge list](../commands/bridge/list.md) | Список состояния каждого [pile](../../../concepts/glossary.md#pile) в [режиме bridge](../../../concepts/bridge.md)
-[admin cluster bridge provision-pile](../commands/bridge/provision-pile.md) | Подготовка хранилища нового [pile](../../../concepts/glossary.md#pile)
-[admin cluster bridge rollback](../commands/bridge/rollback.md) | Возврат преобразованного [кластера](../../../concepts/glossary.md#cluster) из режима bridge в обычный режим
-[admin cluster bridge set-database-mode](../commands/bridge/set-database-mode.md) | Переключение [базы данных](../../../concepts/glossary.md#database) между режимом bridge и обычным хранилищем
-[admin cluster bridge set-s3-keys](../commands/bridge/set-s3-keys.md) | Установка или замена ключей доступа к S3 для резервного pile
-[admin cluster bridge switchover](../commands/bridge/switchover.md) | Плановая смена `PRIMARY` [pile](../../../concepts/glossary.md#pile)
-[admin cluster bridge takedown](../commands/bridge/takedown.md) | Вывод [pile](../../../concepts/glossary.md#pile) из [кластера](../../../concepts/glossary.md#cluster) для обслуживания
+[admin cluster bridge convert](../commands/bridge/convert.md) | **[Экспериментально]** Преобразование обычного [кластера](../../../concepts/glossary.md#cluster) в [bridge](../../../concepts/bridge.md) с одним pile
+[admin cluster bridge destroy-pile](../commands/bridge/destroy-pile.md) | **[Экспериментально]** Удаление хранилища и данных отключённого [pile](../../../concepts/glossary.md#pile)
+[admin cluster bridge failover](../commands/bridge/failover.md) | **[Экспериментально]** Аварийное переключение при недоступности [pile](../../../concepts/glossary.md#pile)
+[admin cluster bridge join-pile (rejoin)](../commands/bridge/rejoin.md) | **[Экспериментально]** Подключение подготовленного [pile](../../../concepts/glossary.md#pile) или возврат после обслуживания
+[admin cluster bridge list](../commands/bridge/list.md) | **[Экспериментально]** Список состояния каждого [pile](../../../concepts/glossary.md#pile) в [режиме bridge](../../../concepts/bridge.md)
+[admin cluster bridge provision-pile](../commands/bridge/provision-pile.md) | **[Экспериментально]** Подготовка хранилища нового [pile](../../../concepts/glossary.md#pile)
+[admin cluster bridge rollback](../commands/bridge/rollback.md) | **[Экспериментально]** Возврат преобразованного [кластера](../../../concepts/glossary.md#cluster) из режима bridge в обычный режим
+[admin cluster bridge set-database-mode](../commands/bridge/set-database-mode.md) | **[Экспериментально]** Переключение [базы данных](../../../concepts/glossary.md#database) между режимом bridge и обычным хранилищем
+[admin cluster bridge set-s3-keys](../commands/bridge/set-s3-keys.md) | **[Экспериментально]** Установка или замена ключей доступа к S3 для резервного pile
+[admin cluster bridge switchover](../commands/bridge/switchover.md) | **[Экспериментально]** Плановая смена `PRIMARY` [pile](../../../concepts/glossary.md#pile)
+[admin cluster bridge takedown](../commands/bridge/takedown.md) | **[Экспериментально]** Вывод [pile](../../../concepts/glossary.md#pile) из [кластера](../../../concepts/glossary.md#cluster) для обслуживания
 [admin cluster config fetch](../commands/configuration/cluster/fetch.md) | Получение текущей динамической конфигурации [кластера](../../../concepts/glossary.md#cluster)
-[admin cluster config generate](../commands/configuration/cluster/generate.md) | Генерация динамической конфигурации из статической конфигурации запуска
+[admin cluster config generate](../commands/configuration/cluster/generate.md) | **[Экспериментально]** Генерация динамической конфигурации из статической конфигурации запуска
 [admin cluster config replace](../commands/configuration/cluster/replace.md) | Замена динамической конфигурации [кластера](../../../concepts/glossary.md#cluster)
 [admin cluster config resolve](../configs.md) | Вычисление итоговой динамической конфигурации [кластера](../../../concepts/glossary.md#cluster) на основе базовой конфигурации и селекторов переопределения
-[admin cluster config version](../commands/configuration/cluster/version.md) | Отображение версии конфигурации [кластера](../../../concepts/glossary.md#cluster) на узлах
+[admin cluster config version](../commands/configuration/cluster/version.md) | **[Экспериментально]** Отображение версии конфигурации [кластера](../../../concepts/glossary.md#cluster) на узлах
 [admin cluster diagnostics collect](../../../devops/observability/diagnostics.md) | Сбор диагностических данных кластера
 [admin cluster dump](../export-import/tools-dump.md#cluster) | Выгрузка метаданных кластера в файловую систему
-[admin cluster maintenance complete](../commands/maintenance.md#complete) | Освобождение выбранных блокировок
-[admin cluster maintenance drop](../commands/maintenance.md#drop) | Отмена задачи обслуживания и снятие всех её блокировок
-[admin cluster maintenance get](../commands/maintenance.md#get) | Просмотр состояния задачи обслуживания
-[admin cluster maintenance list](../commands/maintenance.md#list) | Список задач обслуживания пользователя
-[admin cluster maintenance lock host](../commands/maintenance.md#lock-host) | Запрос разрешения на обслуживание хостов или выбранных на них узлов
-[admin cluster maintenance lock node](../commands/maintenance.md#lock-node) | Запрос разрешения на обслуживание узлов по ID
-[admin cluster maintenance lock pdisk](../commands/maintenance.md#lock-pdisk) | Запрос разрешения на обслуживание физических дисков
-[admin cluster maintenance refresh](../commands/maintenance.md#refresh) | Повторный запрос ещё не выданных разрешений
+[admin cluster maintenance complete](../commands/maintenance.md#complete) | **[Экспериментально]** Освобождение выбранных блокировок
+[admin cluster maintenance drop](../commands/maintenance.md#drop) | **[Экспериментально]** Отмена задачи обслуживания и снятие всех её блокировок
+[admin cluster maintenance get](../commands/maintenance.md#get) | **[Экспериментально]** Просмотр состояния задачи обслуживания
+[admin cluster maintenance list](../commands/maintenance.md#list) | **[Экспериментально]** Список задач обслуживания пользователя
+[admin cluster maintenance lock host](../commands/maintenance.md#lock-host) | **[Экспериментально]** Запрос разрешения на обслуживание хостов или выбранных на них узлов
+[admin cluster maintenance lock node](../commands/maintenance.md#lock-node) | **[Экспериментально]** Запрос разрешения на обслуживание узлов по ID
+[admin cluster maintenance lock pdisk](../commands/maintenance.md#lock-pdisk) | **[Экспериментально]** Запрос разрешения на обслуживание физических дисков
+[admin cluster maintenance refresh](../commands/maintenance.md#refresh) | **[Экспериментально]** Повторный запрос ещё не выданных разрешений
 [admin cluster restore](../export-import/tools-restore.md#cluster) | Восстановление метаданных кластера из файловой системы
 [admin database attribute delete](../commands/database-attribute.md#delete) | Удаление атрибутов базы данных
 [admin database attribute get](../commands/database-attribute.md#get) | Просмотр атрибутов базы данных
 [admin database attribute set](../commands/database-attribute.md#set) | Добавление или изменение атрибутов базы данных
 [admin database config fetch](../commands/configuration/database.md#fetch) | Получение текущей динамической конфигурации [базы данных](../../../concepts/glossary.md#database)
-[admin database config generate](../commands/configuration/database.md#generate) | Генерация конфигурации кластера `MainConfig`
+[admin database config generate](../commands/configuration/database.md#generate) | **[Экспериментально]** Генерация конфигурации кластера `MainConfig`
 [admin database config replace](../commands/configuration/database.md#replace) | Замена динамической конфигурации [базы данных](../../../concepts/glossary.md#database)
 [admin database config resolve](../commands/configuration/database.md#resolve) | Вычисление итоговой динамической конфигурации [базы данных](../../../concepts/glossary.md#database) на основе базовой конфигурации и селекторов переопределения
-[admin database config version](../commands/configuration/database.md#version) | Просмотр версий конфигурации на узлах кластера
+[admin database config version](../commands/configuration/database.md#version) | **[Экспериментально]** Просмотр версий конфигурации на узлах кластера
 [admin database create dedicated](../commands/admin-database.md#create-dedicated) | Создание базы данных с выделенными ресурсами
 [admin database create serverless](../commands/admin-database.md#create-serverless) | Создание бессерверной базы данных
 [admin database create shared](../commands/admin-database.md#create-shared) | Создание базы данных с разделяемыми ресурсами
@@ -70,12 +70,12 @@
 [admin database storage-units add](../commands/admin-database.md#storage-units-add) | Добавление групп хранения
 [admin database storage-units remove](../commands/admin-database.md#storage-units-remove) | Уменьшение числа групп хранения
 [admin node config init](../commands/configuration/node/init.md) | Инициализация конфигурации [узла](../../../concepts/glossary.md#node)
-[admin node cordon](../commands/admin-node.md#cordon) | Запрет на размещение новых таблеток на узле
-[admin node drain](../commands/admin-node.md#drain) | Перенос таблеток с узла
-[admin node get](../commands/admin-node.md#get) | Информация об узле по ID
-[admin node list](../commands/admin-node.md#list) | Список узлов кластера
-[admin tablet execute](../commands/admin-tablet.md#execute) | Выполнение программы MiniKQL на таблетке
-[admin tablet restart](../commands/admin-tablet.md#restart) | Перезапуск таблетки
+[admin node cordon](../commands/admin-node.md#cordon) | **[Экспериментально]** Запрет на размещение новых таблеток на узле
+[admin node drain](../commands/admin-node.md#drain) | **[Экспериментально]** Перенос таблеток с узла
+[admin node get](../commands/admin-node.md#get) | **[Экспериментально]** Информация об узле по ID
+[admin node list](../commands/admin-node.md#list) | **[Экспериментально]** Список узлов кластера
+[admin tablet execute](../commands/admin-tablet.md#execute) | **[Экспериментально]** Выполнение программы MiniKQL на таблетке
+[admin tablet restart](../commands/admin-tablet.md#restart) | **[Экспериментально]** Перезапуск таблетки
 [auth get-token](../auth-get-token.md) | Получение [аутентификационного токена](../../../concepts/glossary.md#auth-token) из параметров аутентификации
 [config completion](../commands/config-completion.md) | Генерация скрипта автодополнения команд
 [config info](../commands/config-info.md) | Просмотр [параметров соединения](../connect.md)

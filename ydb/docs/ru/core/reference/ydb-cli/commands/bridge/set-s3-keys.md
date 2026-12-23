@@ -4,6 +4,8 @@
 
 Команда устанавливает или заменяет ключи доступа к S3 для резервного [pile](../../../../concepts/glossary.md#pile) в режиме [bridge](../../../../concepts/bridge.md).
 
+{% include [experimental-command](../_includes/experimental-command.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 ```bash

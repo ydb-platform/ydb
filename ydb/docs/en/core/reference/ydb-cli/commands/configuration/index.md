@@ -31,10 +31,10 @@ Managing cluster-level configuration:
 Available subcommands:
 
 * [fetch](cluster/fetch.md) - Fetches the current dynamic cluster configuration.
-* [generate](cluster/generate.md) - Generates dynamic configuration based on the static configuration on the cluster.
+* [generate](cluster/generate.md) **[Experimental]** - Generates dynamic configuration based on the static configuration on the cluster.
 * [replace](cluster/replace.md) - Replaces the dynamic configuration.
 * [resolve](../../configs.md) - Resolves the configuration using labels.
-* [version](cluster/version.md) - Shows the configuration version on nodes (V1/V2).
+* [version](cluster/version.md) **[Experimental]** - Shows the configuration version on nodes (V1/V2).
 
 ### Database Configuration {#database}
 

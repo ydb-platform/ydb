@@ -2,6 +2,8 @@
 
 The `admin cluster config version` command counts the nodes in the cluster running each [configuration version](../../../../../devops/configuration-management/compare-configs.md): V1 or V2. The `unknown` group includes nodes that did not respond in time or reported an unrecognized version. The command does not show the YAML revision from `metadata.version`.
 
+{% include [experimental-command](../../_includes/experimental-command.md) %}
+
 ```bash
 {{ ydb-cli }} [global options...] admin cluster config version [--list-nodes] [--format FORMAT]
 ```

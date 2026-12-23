@@ -4,6 +4,8 @@
 
 Use the `admin cluster bridge convert` command to convert a non-bridged cluster into a [bridge cluster](../../../../concepts/bridge.md) with one pile. Conversion preserves existing data. Subject to the rollback requirements, the cluster can be [returned to ordinary mode](rollback.md).
 
+{% include [experimental-command](../_includes/experimental-command.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 General command syntax:

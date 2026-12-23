@@ -4,6 +4,8 @@
 
 Commands for managing the cluster in [bridge mode](../../../../concepts/bridge.md) let you convert an ordinary cluster and return it to ordinary mode, view [pile](../../../../concepts/glossary.md#pile) state, add and remove piles, switch database storage modes, and perform planned or emergency pile operations.
 
+{% include [experimental-commands](../_includes/experimental-commands.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 General syntax for bridge cluster management commands:

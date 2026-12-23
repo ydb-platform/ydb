@@ -4,6 +4,8 @@
 
 This command sets or rotates S3 credentials for a backup [pile](../../../../concepts/glossary.md#pile) in [bridge mode](../../../../concepts/bridge.md).
 
+{% include [experimental-command](../_includes/experimental-command.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 ```bash

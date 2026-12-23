@@ -4,6 +4,8 @@
 
 Use the `admin cluster bridge list` command to list pile states, cluster conversion and rollback progress, pending pile operations, and database and storage-group synchronization in [bridge mode](../../../../concepts/bridge.md). This command is read-only and does not ask for confirmation.
 
+{% include [experimental-command](../_includes/experimental-command.md) %}
+
 General command syntax:
 
 ```bash

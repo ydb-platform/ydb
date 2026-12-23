@@ -2,6 +2,8 @@
 
 Use `admin database config` to fetch and replace a database's YAML configuration. The `generate` and `version` subcommands return cluster information, not settings for an individual database.
 
+{% include [experimental-config](../_includes/experimental-config.md) %}
+
 Specify the [connection parameters](../../connect.md): the endpoint and database path (`-e` and `-d`) or a [profile](../../profile/index.md) containing them (`-p`). These commands do not use the active profile by default.
 
 ## Fetch the configuration {#fetch}

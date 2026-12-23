@@ -8,6 +8,8 @@
 
 В этом разделе приведены команды для работы с [конфигурацией кластера](../../reference/configuration/index.md) {{ ydb-short-name }}.
 
+{% include [experimental-config](commands/_includes/experimental-config.md) %}
+
 В примерах [профиль](profile/index.md) `cluster` задаёт подключение к корневому домену `/Root`.
 
 - Применение конфигурации `dynconfig.yaml` на кластер:
@@ -75,6 +77,8 @@
 ## Работа с временной конфигурацией
 
 В этом разделе перечислены команды, которые используются для работы с [временной конфигурацией](../../devops/configuration-management/configuration-v1/dynamic-config-volatile-config.md).
+
+{% include [experimental-commands](commands/_includes/experimental-commands.md) %}
 
 - Получение всех временных конфигураций кластера:
 

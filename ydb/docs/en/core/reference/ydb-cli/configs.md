@@ -8,6 +8,8 @@ Before YDB CLI 2.20.0, the `{{ ydb-cli }} admin cluster config` commands had the
 
 This section contains commands for managing the {{ ydb-short-name }} [cluster configuration](../../devops/configuration-management/configuration-v1/config-overview.md).
 
+{% include [experimental-config](commands/_includes/experimental-config.md) %}
+
 In these examples, the `cluster` [profile](profile/index.md) connects to the root domain `/Root`.
 
 - Apply the `dynconfig.yaml` configuration to the cluster:
@@ -75,6 +77,8 @@ In these examples, the `cluster` [profile](profile/index.md) connects to the roo
 ## Managing temporary configuration
 
 This section contains commands for managing [temporary configurations](../../devops/configuration-management/configuration-v1/dynamic-config-volatile-config.md).
+
+{% include [experimental-commands](commands/_includes/experimental-commands.md) %}
 
 - Fetch all temporary configurations from the cluster:
 

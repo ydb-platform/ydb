@@ -135,9 +135,7 @@ protected:
     }
 
     void CreateClient() {
-        if (Client) {
-            this->Send(Client, new TEvents::TEvPoisonPill());
-        }
+        CloseClient();
         Client = this->RegisterWithSameMailbox(CreateStorageWrapper(ExternalStorageConfig->ConstructStorageOperator()));
     }
 

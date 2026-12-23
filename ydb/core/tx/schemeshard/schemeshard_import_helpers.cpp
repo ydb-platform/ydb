@@ -1,5 +1,4 @@
 #include "schemeshard_import_helpers.h"
-#include "schemeshard_impl.h"
 #include "schemeshard_path.h"
 
 namespace NKikimr::NSchemeShard {

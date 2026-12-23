@@ -982,14 +982,17 @@ Y_UNIT_TEST_SUITE(Osiris) {
         const auto inv1 = env.GetGroupInfo(groupId);
         UNIT_ASSERT_VALUES_EQUAL(ui32(inv1->GetMirror3dcState().State), ui32(G::DC_FAILURE_INV1));
 
-        // Hold one survivor below the generation boundary while the other two confirm.
+        // Prevent promotion to INV2 before the failure: two survivors plus a
+        // fully synchronized second realm would already suffice. Keep one
+        // survivor behind the boundary until the new policy is in effect.
         const ui32 pending = inv1->GroupGeneration + 1;
         bool hold = true;
         std::set<ui32> confirmed;
         std::optional<ui32> soloPending;
         Y_DEFER { env.Runtime->FilterFunction = {}; };
         env.Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
-            if (hold && dst == lagging && event->GetTypeRewrite() == TEv::EvVSyncResult) {
+            if (hold && event->GetTypeRewrite() == TEv::EvVSyncResult
+                    && (dst == lagging || realms.at(dst) == failing)) {
                 auto& reply = event->Get<TEv::TEvVSyncResult>()->Record;
                 if (reply.GetVDiskID().GetGroupGeneration() == pending) {
                     reply.SetGenerationStartLsn(Max<ui64>());

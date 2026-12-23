@@ -92,6 +92,10 @@ public:
         LegacyKeySelectEnabled = false;
         // T0 and T1 use the same topic identity but different hash algorithms.
         TableGeneration = ESourceIdTableGeneration::PartitionMapping;
+        if (TopicId) {
+            TopicKey = TopicName + "+" + ToString(TopicId);
+        }
+
         EncodedSourceId = NSourceIdEncoding::EncodeSrcId(
             TopicId ? TopicKey : TopicHashName, EncodedSourceId.OriginalSourceId, TableGeneration);
         SetQueries(LocalPartitionMappingTablePath);

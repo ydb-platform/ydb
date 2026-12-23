@@ -627,6 +627,11 @@ namespace NKikimr {
                         LocRecCtx->PDiskCtx->Dsk->AppendBlockSize,
                         AppData(ctx)->FeatureFlags.GetEnableCollectByCompleteDeletionBlock());
 
+                hullCtx->WaitForMetadataOnStartup = Config->RunSyncer && Config->RunRepl
+                    && !Config->BaseInfo.DonorMode && !Config->BaseInfo.ReadOnly
+                    && LocRecCtx->VCtx->Top->GType.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
+                    && LocRecCtx->VCtx->Top->GetTotalFailRealmsNum() == 3;
+
                 // create THullDbRecovery, which creates THullDs
                 LocRecCtx->HullDbRecovery = std::make_shared<THullDbRecovery>(hullCtx);
                 LocRecCtx->HullCtx = hullCtx;

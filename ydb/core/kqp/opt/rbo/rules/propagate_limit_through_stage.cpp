@@ -45,11 +45,6 @@ bool CanPushLimitOverInput(const TIntrusivePtr<TOpLimit>& limit, const TIntrusiv
     return (kind == EOperator::Map && limit->Props.StageId == input->Props.StageId);
 }
 
-// The intermediate limit goes to the stage of its input, so that each task of the stage stops at the limit.
-bool CanPushLimitToStage(const TIntrusivePtr<TOpLimit>& limit, const TIntrusivePtr<IOperator>& input) {
-    return !(limit->Props.StageId == input->Props.StageId || input->Kind == EOperator::Replicate);
-}
-
 bool IsSuitableToPropagateLimitThroughStage(const TIntrusivePtr<IOperator>& input) {
     if (input->GetKind() != EOperator::Limit) {
         return false;
@@ -101,7 +96,8 @@ TIntrusivePtr<IOperator> TPropagateLimitThroughStageRule::SimpleMatchAndApply(co
         const auto newLimit = MakeIntrusive<TOpLimit>(CastOperator<IUnaryOperator>(limitInput)->GetInput(), limit->Pos, limitProps, limit->GetLimitCond(),
                                                       limit->GetLimitPhase());
         return MakeIntrusive<TOpMap>(newLimit, map->Pos, mapProps, map->GetMapElements());
-    } else if (CanPushLimitToStage(limit, limitInput)) {
+    } else if (TShareRowReadsStage::CanFuseWithInput(*limit, ctx, props)) {
+        // Each task in the input stage can stop at the intermediate limit.
         auto limitProps = limit->Props;
         limitProps.StageId = limitInput->Props.StageId;
         limitProps.StageInputEdges.clear();

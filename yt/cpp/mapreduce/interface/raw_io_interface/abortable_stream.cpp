@@ -1,6 +1,6 @@
 #include "abortable_stream.h"
 
-#include <yt/cpp/mapreduce/interface/errors.h>
+#include "errors.h"
 
 #include <util/system/yassert.h>
 

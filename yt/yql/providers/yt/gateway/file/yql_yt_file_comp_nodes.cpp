@@ -28,6 +28,7 @@
 
 #include <library/cpp/yson/node/node_io.h>
 #include <yt/cpp/mapreduce/interface/serialize.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
 
 #include <library/cpp/yson/parser.h>
 #include <library/cpp/yson/writer.h>

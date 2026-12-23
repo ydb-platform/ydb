@@ -132,6 +132,7 @@ namespace NKikimr {
         const ui32 AppendBlockSize;
         const ui32 CompWorthReadSize;
         const bool FreshCompaction;
+        bool WaitForMetadataOnStartup = false;
         const bool GCOnlySynced;
         const bool AllowKeepFlags;
         const bool BarrierValidation;

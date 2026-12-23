@@ -750,6 +750,9 @@ namespace NKikimr {
             Y_VERIFY_S(SyncerCtx->VCtx->Top->EqualityCheck(msg->NewInfo->GetTopology()),
                 SyncerCtx->VCtx->VDiskLogPrefix);
 
+            if (!SchedulerId) {
+                SyncerData->RequireMetadataSnapshot = msg->RequireMetadataSnapshot;
+            }
             GInfo = msg->NewInfo;
             // reconfigure scheduler
             if (SchedulerId) {
@@ -768,6 +771,9 @@ namespace NKikimr {
             Y_VERIFY_S(SyncerCtx->VCtx->Top->EqualityCheck(msg->NewInfo->GetTopology()),
                 SyncerCtx->VCtx->VDiskLogPrefix);
 
+            if (!SchedulerId) {
+                SyncerData->RequireMetadataSnapshot = msg->RequireMetadataSnapshot;
+            }
             GInfo = msg->NewInfo;
             // reconfigure guid recovery actor
             Y_VERIFY_S(GuidRecoveryId != TActorId(), SyncerCtx->VCtx->VDiskLogPrefix);
@@ -782,6 +788,9 @@ namespace NKikimr {
                 SyncerCtx->VCtx->VDiskLogPrefix);
 
             Y_UNUSED(ctx);
+            if (!SchedulerId) {
+                SyncerData->RequireMetadataSnapshot = msg->RequireMetadataSnapshot;
+            }
             GInfo = msg->NewInfo;
         }
 
@@ -792,6 +801,9 @@ namespace NKikimr {
             Y_VERIFY_S(SyncerCtx->VCtx->Top->EqualityCheck(msg->NewInfo->GetTopology()),
                 SyncerCtx->VCtx->VDiskLogPrefix);
 
+            if (!SchedulerId) {
+                SyncerData->RequireMetadataSnapshot = msg->RequireMetadataSnapshot;
+            }
             GInfo = msg->NewInfo;
 
             if (SchedulerId) {

@@ -37,8 +37,8 @@ struct THttpFixture {
         request->EnsureEnoughSpaceAvailable(wire.size());
         memcpy(request->Pos(), wire.data(), wire.size());
         request->Advance(wire.size());
-        Runtime.Send(new NActors::IEventHandle(Http, Sender,
-            new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0, 39), 0, true);
+        Runtime.Send(NActors::IEventHandle::Create(Http, Sender,
+            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0, 39), 0, true);
     }
 
     void Post(TStringBuf path, TStringBuf body, TStringBuf type = "application/json") {
@@ -72,8 +72,8 @@ struct THttpSecurityFixture : THttpFixture {
             ++Forwarded;
             TCommandResult result;
             result.Body["accepted"] = true;
-            Runtime.Send(new NActors::IEventHandle(event->Sender, Controller,
-                new TEvSkipper::TEvCommandResult(std::move(result)), 0, event->Cookie));
+            Runtime.Send(NActors::IEventHandle::Create(event->Sender, Controller,
+                NActors::NewEvent<TEvSkipper::TEvCommandResult>(std::move(result)), 0, event->Cookie));
             event.Reset();
         });
     }
@@ -284,8 +284,8 @@ Y_UNIT_TEST_SUITE(THttpCommands) {
         result.Status = 409;
         result.Body["error"] = "REJECTED_AT_GENERATION";
         result.Body["status"] = "INTERNAL_ERROR";
-        f.Runtime.Send(new NActors::IEventHandle(command->Sender, f.Controller,
-            new TEvSkipper::TEvCommandResult(result), 0, command->Cookie), 0, true);
+        f.Runtime.Send(NActors::IEventHandle::Create(command->Sender, f.Controller,
+            NActors::NewEvent<TEvSkipper::TEvCommandResult>(result), 0, command->Cookie), 0, true);
         UNIT_ASSERT_STRING_CONTAINS(f.Response("409"), "INTERNAL_ERROR");
     }
 
@@ -294,12 +294,12 @@ Y_UNIT_TEST_SUITE(THttpCommands) {
         f.Admission->Open(f.Controller);
         f.Post("/api/mode", ModeBody);
         const auto command = f.Runtime.GrabEdgeEvent<TEvSkipper::TEvCommand>(f.Controller);
-        f.Runtime.Send(new NActors::IEventHandle(command->Sender, {}, new NActors::TEvents::TEvWakeup()), 0, true);
+        f.Runtime.Send(NActors::IEventHandle::Create(command->Sender, {}, NActors::NewEvent<NActors::TEvents::TEvWakeup>()), 0, true);
         UNIT_ASSERT_STRING_CONTAINS(f.Response("504"), "COMMAND_OUTCOME_UNKNOWN");
         // Timeout ends the HTTP actor only, leaving the original command valid.
         TCommandResult result;
-        f.Runtime.Send(new NActors::IEventHandle(command->Sender, f.Controller,
-            new TEvSkipper::TEvCommandResult(result), 0, command->Cookie), 0, true);
+        f.Runtime.Send(NActors::IEventHandle::Create(command->Sender, f.Controller,
+            NActors::NewEvent<TEvSkipper::TEvCommandResult>(result), 0, command->Cookie), 0, true);
         const auto missing = f.Runtime.Register(CreateHttpActor(f.Store, f.Runtime.AllocateEdgeActor(), THttpConfig{}));
         Y_UNUSED(missing);
         f.Admission->Open(NActors::TActorId(0, "missing"));

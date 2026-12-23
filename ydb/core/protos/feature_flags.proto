@@ -577,4 +577,6 @@ message TFeatureFlags {
     optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
     // Enable periodic storage usage reports from KeyValue tablets to SchemeShard for disk quota accounting.
     optional bool EnablePeriodicKeyValueStats = 442 [default = false];
+    // Persist the group generation, placement and metadata progress in VDisk metadata.
+    optional bool EnableVDiskGroupConfigPersistence = 443 [default = false, (RequireRestart) = true];
 }

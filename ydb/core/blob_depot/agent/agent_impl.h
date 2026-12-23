@@ -389,7 +389,7 @@ namespace NKikimr::NBlobDepot {
                 return;
             }
             Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()),
-                new NStorage::TEvNodeWardenReleaseBlobDepotS3Router(TabletId, std::exchange(S3RouterGeneration, 0)));
+                NActors::NewEvent<NStorage::TEvNodeWardenReleaseBlobDepotS3Router>(TabletId, std::exchange(S3RouterGeneration, 0)));
             S3WrapperId = {};
         }
 

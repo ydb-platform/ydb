@@ -197,6 +197,9 @@ namespace NKikimr {
     }
 
     void THullDbRecovery::UpdateBarrierCache(const TKeyBarrier& key) {
+        if (!key.Hard && HullDs->Barriers->AreSoftBarriersSuspended()) {
+            return;
+        }
         // take a snapshot of the database including new record's LSN
         auto snapshot = HullDs->Barriers->GetSnapshotForLocalRead();
 
@@ -439,6 +442,13 @@ namespace NKikimr {
                 BarrierCache.Update(tabletId, channel, false, barrier.CollectGen, barrier.CollectStep);
             }
         });
+    }
+
+    void THullDbRecovery::ResumeSoftBarriers() {
+        if (HullDs->Barriers->AreSoftBarriersSuspended()) {
+            HullDs->Barriers->ResumeSoftBarriers();
+            BuildBarrierCache();
+        }
     }
 
     void THullDbRecovery::BuildBarrierCache()

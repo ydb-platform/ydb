@@ -85,7 +85,7 @@ The file reader supports primitive integer, floating-point, Boolean, string/bina
 
 Then choose exactly one aggregation form:
 
-1. Synthesized aggregation: pass both `--dq-block-keys NAME,...` and `--dq-block-aggregations AGG,...`. Supported aggregations are `count` and `sum:column_name`. At least one key and one aggregation are required.
+1. Synthesized aggregation: pass both `--dq-block-keys NAME,...` and `--dq-block-aggregations AGG,...`. Both implementations support `count` and `sum:column_name`. `DqHashAggregate` also supports the NewRBO forms described below. At least one key and one aggregation are required.
 2. Custom aggregation: pass `--dq-block-ast PATH`. The file supplies an optional input transform and all four aggregation lambdas. This form only supports `DqHashAggregate`.
 
 `--dq-block-generator-ast PATH` is different from `--dq-block-ast`: it supplies only an untimed input transform and is used with synthesized keys and aggregations. After a transform, data columns are named `1`, `2`, and so on in output order; use those names in `--dq-block-keys` and `sum:` specifications.
@@ -101,11 +101,50 @@ Then choose exactly one aggregation form:
 | `--block-size` | `8192` | Requested Parquet batch size and generated block size before the 10,000-row cap |
 | `--num-attempts` | `1` | Measurement attempts; the reported `resultTime` is their minimum |
 | `--no-verify` | off | Skip the separate scalar-reference correctness run |
+| `--dq-verify-only` | off | Compare with the scalar reference without taking timings or writing JSON metrics; incompatible with `--no-verify` |
+| `--dq-native-version` | `0` | Use retained lambdas (`0`) or native descriptors (`1`) for predefined NewRBO forms |
+| `--dq-blocks-stream` | off | Build predefined DQ aggregation with block Stream input/output instead of Flow |
 | `--llvm` | off | Enable LLVM for `DqHashAggregate` |
 | `--spilling` | off | Enable spilling support for `DqHashAggregate` |
 | `--mode` | `all` | `dq-block` accepts `all` and `graph`; they currently behave identically |
 
 `BlockCombineHashed` supports only synthesized aggregation. It rejects `--dq-block-ast`, `--llvm`, and `--spilling`. Both implementations accept an untimed `--dq-block-generator-ast` followed by synthesized aggregation.
+
+### Predefined NewRBO aggregations
+
+`DqHashAggregate` accepts `sum-newrbo:column`, `count-newrbo`, `count-newrbo:column`, and `avg-newrbo:column`. These construct the retained lambda shapes used by NewRBO. Version 0 and version 1 use the same lambdas; version 1 additionally supplies native descriptors, which the runtime validates. This harness does not run the optimizer or test optimizer emission coverage.
+
+SUM promotes integer inputs to Int64 or Uint64. COUNT with a column skips null values. AVG accepts integer, Float, and Double inputs, including nullable inputs. Its logical state is `(Double sum, Uint64 count)`, optionally wrapped; it converts each present input to Double before adding and divides only during finalization. An all-null group returns an empty optional. Version 1 stores the sum and count inline instead of allocating state tuples.
+
+Add `-just` before the colon to wrap a nonoptional result, for example `avg-newrbo-just:2`. SUM and AVG also accept `-unwrap` for optional results, for example `avg-newrbo-unwrap:4`; an all-null group then throws. AVG descriptors use `avg`, `avg_just`, or `avg_unwrap` finalization. These AVG forms measure raw-input aggregation through the final quotient, not partial-tuple output or `avg_merge` input.
+
+[`newrbo_avg_input.ast`](newrbo_avg_input.ast) transforms generated `i` into five columns:
+
+| Column | Type | Value |
+| --- | --- | --- |
+| `1` | Uint64 | `i / 16`, the grouping key |
+| `2` | Int64 | `i - 500000` |
+| `3` | Optional<Double> | `i`, absent when the group key is divisible by 11 or `i` is divisible by 3 |
+| `4` | Optional<Double> | Always-present `i`, for successful Unwrap checks |
+| `5` | Float | `i` |
+
+With `--num-keys N` divisible by 16, this produces `N / 16` groups with 16 distinct input values per group. Column 3 exercises both mixed-null and all-null groups. The transform is materialized before measurement.
+
+Verify both descriptor versions without measuring:
+
+```bash
+for version in 0 1; do
+  ydb/core/kqp/tools/combiner_perf/bin/combiner_perf \
+    -t dq-block --dq-block-generator shuffle --rand-seed 42 \
+    --rows-per-run 32000 --num-keys 16000 --block-size 1024 \
+    --dq-block-generator-ast ydb/core/kqp/tools/combiner_perf/bin/newrbo_avg_input.ast \
+    --dq-block-keys 1 \
+    --dq-block-aggregations avg-newrbo:2,avg-newrbo:3,avg-newrbo-unwrap:4,avg-newrbo-just:5 \
+    --dq-blocks-stream --dq-native-version "$version" --dq-verify-only
+done
+```
+
+For timing, remove `--dq-verify-only`, use `--no-verify --num-attempts 5`, and keep input options identical across versions. For example, 16 million rows with generator cardinalities 16,000 and 16 million give 1,000 and 1 million groups respectively. Compare a single required AVG (`avg-newrbo:2`), a nullable AVG (`avg-newrbo:3`), and multiple AVG states (`avg-newrbo:2,avg-newrbo:3,avg-newrbo-unwrap:4`). Use the task's CPU-affinity and frequency-control procedure before measurements.
 
 ## What is measured
 

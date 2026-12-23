@@ -405,6 +405,7 @@ public:
         bool allowNormalOsiris22 = false) const;
     // Prepare the realm roles in the blob's subgroup order for repeated checks.
     std::optional<TBlobQuorum> TryPrepareBlobQuorum(ui32 blobHash) const;
+    static bool HasMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config, const TGroupVDisks& unconfirmed);
     static bool CanHideMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config, const TGroupVDisks& uncertainDisks);
     const TTopology &GetTopology() const { return *Topology; }
     const TDynamicInfo &GetDynamicInfo() const { return Dynamic; }

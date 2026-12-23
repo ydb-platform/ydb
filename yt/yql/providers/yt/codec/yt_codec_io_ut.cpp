@@ -1,6 +1,9 @@
 #include "yt_codec_io.h"
 #include "yt_codec_io_ut_helpers.h"
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/errors.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
+
 #include <yt/yql/providers/yt/lib/yson_helpers/yson_helpers.h>
 #include <yql/essentials/providers/common/codec/yql_codec.h>
 #include <yql/essentials/minikql/aligned_page_pool.h>
@@ -13,6 +16,7 @@
 #include <yql/essentials/minikql/mkql_string_util.h>
 #include <yql/essentials/public/decimal/yql_decimal.h>
 
+#include <library/cpp/streams/brotli/brotli.h>
 #include <library/cpp/yson/node/node_visitor.h>
 #include <library/cpp/yson/public.h>
 
@@ -411,6 +415,38 @@ struct TRawWriterFixture: public TSkiffCodecFixture {
 } // unnamed
 
 Y_UNIT_TEST_SUITE(TMkqlCodec) {
+    Y_UNIT_TEST(MkqlInputReadsStream) {
+        TMkqlInput empty(MakeStringInput("", false));
+        UNIT_ASSERT(empty.ReadAll().empty());
+
+        TMkqlInput input(MakeStringInput("abc", false));
+        UNIT_ASSERT(!input.HasRangeIndices());
+        UNIT_ASSERT(!input.Retry(Nothing(), Nothing(), {}));
+        input.ResetRetries();
+        char ch;
+        UNIT_ASSERT_VALUES_EQUAL(input.Read(&ch, 1), 1);
+        UNIT_ASSERT_VALUES_EQUAL(ch, 'a');
+        UNIT_ASSERT_VALUES_EQUAL(input.ReadAll(), "bc");
+        UNIT_ASSERT_VALUES_EQUAL(input.Read(&ch, 1), 0);
+    }
+
+    Y_UNIT_TEST(MkqlInputCompressedString) {
+        TStringStream compressed;
+        TBrotliCompress compressor(&compressed, 8);
+        compressor.Write("abc");
+        compressor.Finish();
+        TMkqlInput input(MakeStringInput(TString(compressed.Str()), true));
+        UNIT_ASSERT_VALUES_EQUAL(input.ReadAll(), "abc");
+    }
+
+    Y_UNIT_TEST(MkqlInputAbort) {
+        TMkqlInput input(MakeStringInput("abc", false));
+        UNIT_ASSERT(!input.IsAborted());
+        input.Abort();
+        UNIT_ASSERT(input.IsAborted());
+        UNIT_ASSERT_EXCEPTION(input.ReadAll(), NYT::TInputStreamAbortedError);
+    }
+
 
     void TestRead(size_t blockCount) {
         TMkqlCodecFixture fixture;

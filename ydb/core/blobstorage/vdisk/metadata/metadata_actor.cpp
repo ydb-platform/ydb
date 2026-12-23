@@ -1,5 +1,9 @@
 #include "metadata_actor.h"
 
+#include <google/protobuf/util/message_differencer.h>
+#include <ydb/core/base/services/blobstorage_service_id.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo.h>
+
 #include <ydb/core/blobstorage/vdisk/common/blobstorage_dblogcutter.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 
@@ -9,6 +13,46 @@
 
 namespace NKikimr {
 
+TVDiskGroupConfig MakeVDiskGroupConfig(const TBlobStorageGroupInfo& info, ui64 incarnationGuid,
+        std::optional<ui32> metadataGeneration) {
+    TVDiskGroupConfig config;
+    config.SetIncarnationGuid(incarnationGuid);
+    if (metadataGeneration) {
+        config.SetMetadataGeneration(*metadataGeneration);
+    }
+    // Normalize implicit defaults. Pool settings and key rotation can change without
+    // advancing the group generation and do not determine the metadata quorum.
+    auto* group = config.MutableGroup();
+    group->SetGroupID(info.GroupID.GetRawId());
+    group->SetGroupGeneration(info.GroupGeneration);
+    group->SetErasureSpecies(info.Type.GetErasure());
+    group->SetMirror3dcState(info.GetMirror3dcState().State);
+    const auto& realms = info.GetTopology().FailRealms;
+    for (ui32 i = 0; i < realms.size(); ++i) {
+        auto* ring = group->AddRings();
+        ring->SetState(info.GetFailRealmState(i));
+        for (const auto& domain : realms[i].FailDomains) {
+            auto* target = ring->AddFailDomains();
+            for (const auto& disk : domain.VDisks) {
+                const auto [node, pdisk, slot] = DecomposeVDiskServiceId(info.GetActorId(disk.OrderNumber));
+                auto* location = target->AddVDiskLocations();
+                location->SetNodeID(node);
+                location->SetPDiskID(pdisk);
+                location->SetVDiskSlotID(slot);
+            }
+        }
+    }
+    return config;
+}
+
+bool CanStartWithGroupConfig(const TVDiskGroupConfig& stored, const TVDiskGroupConfig& current) {
+    const auto& before = stored.GetGroup();
+    const auto& after = current.GetGroup();
+    return stored.HasGroup() && before.GetGroupID() == after.GetGroupID()
+        && (before.GetGroupGeneration() < after.GetGroupGeneration()
+            || google::protobuf::util::MessageDifferencer::Equals(before, after));
+}
+
 class TMetadataActor : public TActor<TMetadataActor> {
     TIntrusivePtr<TVDiskLogContext> LogCtx;
     NKikimrVDiskData::TMetadataEntryPoint MetadataEntryPoint;
@@ -17,6 +61,7 @@ class TMetadataActor : public TActor<TMetadataActor> {
         TActorId Sender;
         ui64 Cookie;
         std::optional<NKikimrVDiskData::TElectionState> ElectionState;
+        std::optional<TVDiskGroupConfig> GroupConfig;
     };
 
     ui64 CurEntryPointLsn = 0;
@@ -35,6 +80,9 @@ class TMetadataActor : public TActor<TMetadataActor> {
             PendingCommits.pop_front();
             if (InFlightCommit->ElectionState) {
                 MetadataEntryPoint.MutableElection()->CopyFrom(*InFlightCommit->ElectionState);
+            }
+            if (InFlightCommit->GroupConfig) {
+                *MetadataEntryPoint.MutableGroupConfig() = std::move(*InFlightCommit->GroupConfig);
             }
         }
 
@@ -58,12 +106,14 @@ class TMetadataActor : public TActor<TMetadataActor> {
 
     void Handle(TEvCommitVDiskMetadata::TPtr& ev) {
         if (!LogCtx->WriteMetadata) {
-            const auto status = ev->Get()->ElectionState ? NKikimrProto::ERROR : NKikimrProto::OK;
+            const auto status = ev->Get()->ElectionState || ev->Get()->GroupConfig
+                ? NKikimrProto::ERROR : NKikimrProto::OK;
             Send(ev->Sender, NActors::NewEvent<TEvCommitVDiskMetadataDone>(status), 0, ev->Cookie);
             return;
         }
 
-        PendingCommits.push_back({ev->Sender, ev->Cookie, ev->Get()->ElectionState});
+        PendingCommits.push_back({ev->Sender, ev->Cookie, std::move(ev->Get()->ElectionState),
+            std::move(ev->Get()->GroupConfig)});
         WriteEntryPoint();
     }
 
@@ -92,9 +142,9 @@ class TMetadataActor : public TActor<TMetadataActor> {
             return;
         }
 
-        // An election write may already have its LSN when PDisk requests a later cut.
+        // A metadata write may already have its LSN when PDisk requests a later cut.
         // Keep the highest such request until a subsequent entry point covers it.
-        if ((InFlightCommit && InFlightCommit->ElectionState) || CurEntryPointLsn < DeferredCutLsn) {
+        if (InFlightCommit || CurEntryPointLsn < DeferredCutLsn) {
             DeferredCutLsn = Max(DeferredCutLsn, lsn);
         }
         WriteEntryPoint();

@@ -431,15 +431,17 @@ The number of cores is calculated by dividing the quota by the period $(quota / 
 
 ### NODE_UPTIME
 
+The [thresholds](../configuration/healthcheck_config.md) apply to a configurable observation window. The default window is one hour.
+
 #### Frequent node reconnections
 
-**Description:** The number of node reconnections has reached the threshold. By default, this is set to 10 reconnections per hour.
+**Description:** The number of node reconnections within the observation window has reached the `YELLOW` threshold but is below the `ORANGE` threshold. The default `YELLOW` threshold is 10.
 
 **Actions:** Check the logs to determine the reasons for the process restarts or connection losses.
 
 #### Node is reconnecting too often
 
-**Description:** The number of node reconnections has reached the threshold. By default, this is set to 30 reconnections per hour.
+**Description:** The number of node reconnections within the observation window has reached the `ORANGE` threshold. The default threshold is 30.
 
 **Actions:** Check the logs to determine the reasons for the process restarts or connection losses.
 

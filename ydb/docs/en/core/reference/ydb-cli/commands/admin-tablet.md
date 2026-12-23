@@ -4,6 +4,8 @@ Use `admin tablet` to run a MiniKQL program against a [tablet's local database](
 
 {% include [experimental-commands](_includes/experimental-commands.md) %}
 
+Both commands, including `execute` with `--dry-run`, require [cluster administrator privileges](../../configuration/security_config.md#security-access-levels). If `security_config.administration_allowed_sids` is not empty, it must include the SID of the user or one of their groups.
+
 Specify [connection parameters](../connect.md) explicitly or select a profile with `-p`. The database path (`-d`) is optional. Use `--timeout DURATION` to set the client timeout, for example `5s`. A value without a unit is in milliseconds.
 
 {% note warning %}

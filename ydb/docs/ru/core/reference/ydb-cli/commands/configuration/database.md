@@ -8,13 +8,15 @@
 
 ## Получение конфигурации {#fetch}
 
-Команда `fetch` (синонимы `get`, `dump`) выводит YAML-документ `DatabaseConfig` без изменения поля `metadata.version`. Если отдельной конфигурации нет, команда завершается с ошибкой. Если указать корень домена вместо базы данных, сервер вернёт конфигурацию кластера.
+Команда `fetch` (синонимы `get`, `dump`) выводит YAML-документ `DatabaseConfig` без изменения поля `metadata.version`. Если у базы нет отдельной конфигурации, команда завершается с ошибкой.
+
+При подключении к корню домена команда может вывести вместе с `MainConfig` ещё и `DatabaseConfig` одной из баз. Чтобы получить только конфигурацию кластера, используйте [`admin cluster config fetch`](cluster/fetch.md).
 
 ```bash
 {{ ydb-cli }} [global options...] admin database config fetch
 ```
 
-Команда принимает общие параметры [получения конфигурации кластера](cluster/fetch.md). Параметры `--v2-internal-state` и `--v2-explicit-sections` не меняют содержимое `DatabaseConfig`. Параметры `--output-directory` и `--strip-metadata` действуют только при переходе на старый API. Чтобы сохранить YAML базы в файл, перенаправьте стандартный вывод.
+Команда принимает те же параметры, что и `admin cluster config fetch`. Параметры `--v2-internal-state` и `--v2-explicit-sections` не меняют содержимое `DatabaseConfig`. Параметры `--output-directory` и `--strip-metadata` действуют только при переходе на старый API. Чтобы сохранить YAML базы в файл, перенаправьте стандартный вывод.
 
 ## Замена конфигурации {#replace}
 

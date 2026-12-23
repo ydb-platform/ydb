@@ -8,13 +8,15 @@ Specify the [connection parameters](../../connect.md): the endpoint and database
 
 ## Fetch the configuration {#fetch}
 
-The `fetch` command (aliases: `get`, `dump`) prints the `DatabaseConfig` YAML document without changing `metadata.version`. The command fails if the database has no separate configuration. If you specify the domain root instead of a database, the server returns the cluster configuration.
+The `fetch` command (aliases: `get`, `dump`) prints the `DatabaseConfig` YAML document without changing `metadata.version`. The command fails if the database has no separate configuration.
+
+When you connect to the domain root, the command may print a `DatabaseConfig` for one of the databases alongside `MainConfig`. To fetch only the cluster configuration, use [`admin cluster config fetch`](cluster/fetch.md).
 
 ```bash
 {{ ydb-cli }} [global options...] admin database config fetch
 ```
 
-The command accepts the [cluster configuration fetch options](cluster/fetch.md). The `--v2-internal-state` and `--v2-explicit-sections` options do not change the contents of `DatabaseConfig`. The `--output-directory` and `--strip-metadata` options only take effect when the CLI falls back to the legacy API. To save the database YAML to a file, redirect standard output.
+The command accepts the same options as `admin cluster config fetch`. The `--v2-internal-state` and `--v2-explicit-sections` options do not change the contents of `DatabaseConfig`. The `--output-directory` and `--strip-metadata` options only take effect when the CLI falls back to the legacy API. To save the database YAML to a file, redirect standard output.
 
 ## Replace the configuration {#replace}
 

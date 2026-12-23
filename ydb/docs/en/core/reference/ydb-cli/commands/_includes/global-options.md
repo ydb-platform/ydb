@@ -11,4 +11,4 @@ DB connection options are described in [Connecting to and authenticating with a 
 * `--profile <name>`: Indicates the use of the DB connection profile with the specified name when executing a {{ ydb-short-name }} CLI command. Most connection parameters can be stored in the profile.
 * `-v, --verbose`: Prints detailed information about all operations being executed. Specifying this option is helpful when locating DB connection issues.
 * `--profile-file`: Use profiles from the specified file. By default, profiles from the `~/.ydb/config/config.yaml` file are used.
-* `-y`, `--assume-yes`: Automatically confirm the operation without prompting.
+* `-y`, `--assume-yes`: Skip the confirmation prompt in commands that support this option. For [`scheme rm`](../scheme-rm.md), use `-f` (`--force`) instead of `-y`.

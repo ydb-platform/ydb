@@ -4,6 +4,8 @@ Use `admin cluster maintenance` to ask [CMS](../../../concepts/glossary.md#cms) 
 
 {% include [experimental-commands](_includes/experimental-commands.md) %}
 
+All `maintenance` commands require [cluster administrator privileges](../../configuration/security_config.md#security-access-levels). If `security_config.administration_allowed_sids` is not empty, it must include the SID of the user or one of their groups.
+
 Specify [connection parameters](../connect.md) explicitly or select a profile with `-p`. These commands apply to the entire cluster. Omit the database path or specify the root domain, for example `-d /Root`. Use `--timeout DURATION` to set the timeout for each request (default: `30s`). A value without a unit is in milliseconds.
 
 In the examples, `-p demo` selects the [profile](../profile/index.md) of a test cluster. The [global option](global-options.md) `-y` (`--assume-yes`) skips the confirmation prompt for commands that change the cluster state.
@@ -26,7 +28,14 @@ A successful `lock` exit code does not mean all permissions were granted. Check 
 | `--reason TEXT` | Reason for maintenance, up to 128 bytes. |
 | `--availability-mode MODE` | Availability check mode: `strong` (default), `weak`, `smart`, or `force`. |
 
-The `strong` mode allows at most one unavailable disk per affected storage group and one unavailable [state storage](../../../concepts/glossary.md#state-storage) ring. The `weak` mode tolerates more failures within the storage redundancy limits. The `smart` mode tries `strong` first and falls back to `weak` if necessary. The `smart` mode requires `enable_cms_smart_availability_mode` on the server. [Check feature availability](../../configuration/feature_flags.md#check-availability).
+The `strong` mode allows at most one unavailable [VDisk](../../../concepts/glossary.md#vdisk) per affected storage group and one unavailable ring per [state storage](../../../concepts/glossary.md#state-storage) ring group. The `weak` mode tolerates more failures within the storage redundancy limits.
+
+In `smart` mode, CMS tries `strong` first. If the check fails, CMS tries `weak` only under the following conditions:
+
+- For a storage group, the task does not already lock another VDisk in that group.
+- For a ring group, no ring in that group is restarting as part of the task.
+
+The `smart` mode requires `enable_cms_smart_availability_mode` on the server. [Check feature availability](../../configuration/feature_flags.md#check-availability).
 
 {% include [maintenance-require-all](../../../_includes/maintenance-require-all.md) %}
 

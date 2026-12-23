@@ -24,7 +24,7 @@ Command | Description
 
 {% note warning %}
 
-Check the device path before running `format` or `obliterate`. These commands make existing data on the disk inaccessible.
+Check the device path before running `format` or `obliterate`. These commands make existing data on the disk inaccessible. Before running `format`, also verify that `--guid` matches the ID in the PDisk configuration and that the node can access the key specified by `--main-key` at startup. Otherwise, the node cannot open the disk.
 
 {% endnote %}
 
@@ -51,10 +51,9 @@ ydbd tools scheme execute -s grpc://host-01:2135 --txid schema-script.pb.txt
 
 Option | Description
 --- | ---
-`-s, --server HOST[:PORT]` | Server address. Use the `grpcs://` prefix for TLS.
+`-s, --server HOST[:PORT]` | Server address. Use the `grpcs://` prefix for TLS. If you omit `--server`, the command checks `YDB_SERVER` first, then `KIKIMR_SERVER`. The default address is `localhost:2135`.
 `-f, --token-file PATH` | Token file.
 `-k, --token TOKEN` | Token. Use `--token-file` to keep it off the command line.
-`--profile NAME` | Connection profile for `ydbd`.
 `--user NAME` | Username for password authentication.
 `--password-file PATH` | User password file.
 `--no-password` | Do not prompt for a password.

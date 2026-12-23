@@ -4,6 +4,8 @@ Use `admin node list` and `admin node get` to inspect cluster [nodes](../../../c
 
 {% include [experimental-commands](_includes/experimental-commands.md) %}
 
+All four commands, including `list` and `get`, require [cluster administrator privileges](../../configuration/security_config.md#security-access-levels). If `security_config.administration_allowed_sids` is not empty, it must include the SID of the user or one of their groups.
+
 Specify [connection parameters](../connect.md) explicitly or select a profile with `-p`. These commands apply to the entire cluster. Omit the database path or specify the root domain, for example `-d /Root`. Use `--timeout DURATION` to set the timeout for each request (default: `30s`). A value without a unit is in milliseconds.
 
 ## Listing nodes {#list}

@@ -4,6 +4,8 @@
 
 {% include [experimental-commands](_includes/experimental-commands.md) %}
 
+Для обеих команд, в том числе для `execute --dry-run`, нужны [права администратора кластера](../../configuration/security_config.md#security-access-levels). Если список `security_config.administration_allowed_sids` не пуст, в нём должен быть SID пользователя или одной из его групп.
+
 Укажите [параметры подключения](../connect.md) явно или выберите профиль с помощью `-p`. Путь к базе данных (`-d`) необязателен. Опция `--timeout DURATION` задаёт время ожидания ответа, например `5s`. Число без единиц измерения задаёт миллисекунды.
 
 {% note warning %}

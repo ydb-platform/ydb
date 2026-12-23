@@ -24,7 +24,7 @@ ydbd tools config validate --current current.yaml --candidate candidate.yaml
 
 {% note warning %}
 
-Перед вызовом `format` или `obliterate` проверьте путь к устройству. После выполнения команды данные на диске станут недоступны.
+Перед вызовом `format` или `obliterate` проверьте путь к устройству. После выполнения команды данные на диске станут недоступны. Перед `format` также сверьте `--guid` с идентификатором в конфигурации PDisk и убедитесь, что при запуске узлу будет доступен ключ из `--main-key`. Иначе узел не сможет открыть диск.
 
 {% endnote %}
 
@@ -51,10 +51,9 @@ ydbd tools scheme execute -s grpc://host-01:2135 --txid schema-script.pb.txt
 
 Опция | Описание
 --- | ---
-`-s, --server HOST[:PORT]` | Адрес сервера. Для TLS укажите префикс `grpcs://`.
+`-s, --server HOST[:PORT]` | Адрес сервера. Для TLS укажите префикс `grpcs://`. Без `--server` команда ищет адрес сначала в `YDB_SERVER`, затем в `KIKIMR_SERVER`. Если адрес не задан, используется `localhost:2135`.
 `-f, --token-file PATH` | Файл с токеном.
 `-k, --token TOKEN` | Токен. Чтобы не передавать его в командной строке, используйте `--token-file`.
-`--profile NAME` | Профиль подключения `ydbd`.
 `--user NAME` | Имя пользователя для аутентификации по паролю.
 `--password-file PATH` | Файл с паролем пользователя.
 `--no-password` | Не запрашивать пароль интерактивно.

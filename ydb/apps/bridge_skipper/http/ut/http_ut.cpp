@@ -491,11 +491,12 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
     Y_UNIT_TEST(AbsoluteEventTimestampDoesNotMoveWithWallClock) {
         auto snapshot = Full();
         snapshot.BootAt = TMonotonic::Seconds(1);
-        snapshot.BootUtc = TInstant::Seconds(1);
-        const auto a = BuildPresentation(snapshot, TMonotonic::Seconds(100), TInstant::Seconds(100));
-        const auto b = BuildPresentation(snapshot, TMonotonic::Seconds(100), TInstant::Seconds(1000));
-        UNIT_ASSERT_VALUES_EQUAL(a["piles"][1]["down_since"].GetString(), b["piles"][1]["down_since"].GetString());
-        UNIT_ASSERT_VALUES_EQUAL(a["last_mutation"]["sent_at"].GetString(), b["last_mutation"]["sent_at"].GetString());
+        snapshot.BootUtc = TInstant::Seconds(1001);
+        for (const auto wallNow : {TInstant::Seconds(1100), TInstant::Seconds(2000)}) {
+            const auto state = BuildPresentation(snapshot, TMonotonic::Seconds(100), wallNow);
+            UNIT_ASSERT_VALUES_EQUAL(state["piles"][1]["down_since"].GetString(), TInstant::Seconds(1070).ToString());
+            UNIT_ASSERT_VALUES_EQUAL(state["last_mutation"]["sent_at"].GetString(), TInstant::Seconds(1090).ToString());
+        }
     }
 
     Y_UNIT_TEST(NeverSampledAssessmentIsUnavailableWhileRetainedEvidenceStillExpires) {

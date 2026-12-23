@@ -32,7 +32,7 @@ public:
     bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
-        if (Self->State != TShardState::Ready || Self->DatabaseFreeze.GetStage() >= NKikimrTxDataShard::TDatabaseFreezeState::DRAIN_CDC) {
+        if (Self->State != TShardState::Ready) {
             return true;
         }
 
@@ -86,7 +86,7 @@ void TDataShard::EmitHeartbeats() {
     YDB_LOG_DEBUG("[CdcStreamHeartbeat] Scheduling CDC stream heartbeat emission",
         {"tabletId", TabletID()});
 
-    if (State != TShardState::Ready || DatabaseFreeze.GetStage() >= NKikimrTxDataShard::TDatabaseFreezeState::DRAIN_CDC) {
+    if (State != TShardState::Ready) {
         return;
     }
 
@@ -254,25 +254,6 @@ THashMap<TPathId, TCdcStreamHeartbeatManager::THeartbeatInfo> TCdcStreamHeartbea
     }
 
     return heartbeats;
-}
-
-THashMap<TPathId, TCdcStreamHeartbeatManager::THeartbeatInfo> TCdcStreamHeartbeatManager::EmitFinalHeartbeats(
-        NTable::TDatabase& db, const TRowVersion& edge)
-{
-    NIceDb::TNiceDb nicedb(db);
-    THashMap<TPathId, THeartbeatInfo> result;
-    for (auto& [streamId, info] : CdcStreams) {
-        if (info.Last < edge) {
-            info.Last = edge;
-            PersistUpdate(nicedb, info.TablePathId, streamId, info);
-            result.emplace(streamId, info);
-        }
-    }
-    Schedule.clear();
-    for (const auto& [streamId, info] : CdcStreams) {
-        Schedule.emplace(streamId, NextVersion(info.Last, info.Interval));
-    }
-    return result;
 }
 
 void TCdcStreamHeartbeatManager::PersistUpdate(NIceDb::TNiceDb& db,

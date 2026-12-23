@@ -531,22 +531,18 @@ private:
         }
     }
 
-    void SetAccessServiceToken(NCloud::TEvAccessService::TEvBulkAuthorizeRequest& request) const {
+    void SendBulkAuthorizeRequest(THolder<TEvAccessServiceBulkAuthorizeRequest> request) const {
         if (Config.HasAccessServiceTokenName() && Config.GetTokenManager().GetEnable()) {
             auto it = ServiceTokens.find(Config.GetAccessServiceTokenName());
             if (it != ServiceTokens.end()) {
-                request.Token = it->second;
+                request->Token = it->second;
                 YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Create BulkAuthorize request",
-                    {"token", MaskTicket(request.Token)},
-                    {"peerName", request.PeerName},
-                    {"requestId", request.RequestId}
+                    {"token", MaskTicket(request->Token)},
+                    {"peerName", request->PeerName},
+                    {"requestId", request->RequestId}
                 );
             }
         }
-    }
-
-    void SendBulkAuthorizeRequest(THolder<TEvAccessServiceBulkAuthorizeRequest> request) const {
-        SetAccessServiceToken(*request);
         request->Request.set_result_filter(yandex::cloud::priv::accessservice::v2::BulkAuthorizeRequest::ALL_FAILED);
         Send(AccessServiceValidator, request.Release());
     }

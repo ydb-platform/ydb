@@ -9723,7 +9723,7 @@ Y_UNIT_TEST_SUITE(ViewerTenantInfo) {
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "empty-response"), HTTP_BAD_GATEWAY);
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "wrong-folder"), HTTP_BAD_GATEWAY);
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "unavailable"), HTTP_BAD_GATEWAY);
-        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "timeout"), HTTP_GATEWAY_TIME_OUT);
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "timeout"), HTTP_BAD_GATEWAY);
     }
 }
 

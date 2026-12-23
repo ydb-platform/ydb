@@ -392,6 +392,7 @@ public:
                     {"/viewer/commit_offset", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/hotkeys", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/put_record", {EViewerEndpointAccessType::Database, true}},
+                    {"/viewer/tenantinfo", {EViewerEndpointAccessType::Database, false}},
                     {"/viewer/whoami", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/query", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/acl", {EViewerEndpointAccessType::Database, true}},
@@ -400,8 +401,6 @@ public:
                     {"/viewer/computation_graph", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/storage_stats", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/database_stats", {EViewerEndpointAccessType::Database, true}},
-                    // TMon applies one rule to both methods. GET needs Database, POST additionally checks Viewer in the handler.
-                    {"/viewer/tenantinfo", {EViewerEndpointAccessType::Database, false}},
                     // The effective access level of healthcheck endpoint is checked in the handler:
                     // it requires the Monitoring level, except for the prometheus format,
                     // which is checked separately (see RequireHealthcheckAuthentication).
@@ -776,12 +775,15 @@ private:
         if (!IsDatabaseAccessEndpoint(path)) {
             return EDatabaseScopedRequestValidationResult::Ok;
         }
+        if (!IsStrictDatabaseOnlyToken(AppData(), serializedToken)) {
+            return EDatabaseScopedRequestValidationResult::Ok;
+        }
         const auto itAccess = EndpointAccess.find(path);
-        if (itAccess != EndpointAccess.end() && itAccess->second.RequireDatabaseParam
-            && IsStrictDatabaseOnlyToken(AppData(), serializedToken)
-            && ExtractHttpDatabaseParam(params, method, body, contentType).empty()) {
-            error = TStringBuilder() << "`database` is required for " << path;
-            return EDatabaseScopedRequestValidationResult::DatabaseRequired;
+        if (itAccess != EndpointAccess.end() && itAccess->second.RequireDatabaseParam) {
+            if (ExtractHttpDatabaseParam(params, method, body, contentType).empty()) {
+                error = TStringBuilder() << "`database` is required for " << path;
+                return EDatabaseScopedRequestValidationResult::DatabaseRequired;
+            }
         }
         return EDatabaseScopedRequestValidationResult::Ok;
     }

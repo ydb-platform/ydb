@@ -191,7 +191,7 @@ private:
     STATEFN(StateCheckingAccess) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTicketParser::TEvBulkAuthorizeTicketResult, Handle);
-            hFunc(TEvents::TEvUndelivered, Undelivered);
+            hFunc(TEvents::TEvUndelivered, Handle);
             cFunc(TEvents::TSystem::Wakeup, HandleAccessTimeout);
             default:
                 return TBase::StateWork(ev);
@@ -218,6 +218,13 @@ private:
             }
         }
         ReplyAndPassAway(GetHTTPOKJSON(json));
+    }
+
+    void Handle(TEvents::TEvUndelivered::TPtr& ev) {
+        if (ev->Get()->SourceType == TEvTicketParser::EvBulkAuthorizeTicket) {
+            return ReplyAccessError();
+        }
+        TBase::Undelivered(ev);
     }
 
     void HandleAccessTimeout() {
@@ -809,15 +816,9 @@ public:
         ErrorRequest(OffloadedTabletStateResponse, nodeId, error);
     }
 
-    void Undelivered(TEvents::TEvUndelivered::TPtr& ev) {
-        switch (ev->Get()->SourceType) {
-            case TEvTicketParser::EvBulkAuthorizeTicket:
-                return ReplyAccessError();
-            case NHttp::TEvHttpProxy::EvSubscribeForCancel:
-                return TBase::Undelivered(ev);
-            default:
-                ErrorRequests(ev->Cookie, "undelivered");
-        }
+    void Undelivered(TEvents::TEvUndelivered::TPtr &ev) {
+        ui32 nodeId = ev.Get()->Cookie;
+        ErrorRequests(nodeId, "undelivered");
     }
 
     void Disconnected(TEvInterconnect::TEvNodeDisconnected::TPtr& ev) {
@@ -1527,7 +1528,7 @@ public:
             .Method = "get",
             .Tag = "viewer",
             .Summary = "Tenant info (detailed)",
-            .Description = "Returns information about tenants. Requires database access or higher.",
+            .Description = "Returns information about tenants",
         });
         yaml.AddParameter({
             .Name = "path",

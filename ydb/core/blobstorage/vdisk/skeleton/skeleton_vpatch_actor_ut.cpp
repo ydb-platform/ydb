@@ -251,6 +251,7 @@ namespace NKikimr {
                     std::make_unique<TEvBlobStorage::TEvVMovedPatch>(group, group, testData.OriginalBlobId,
                         testData.PatchedBlobId, disk, false, 1, TInstant::Max()));
             request->Get()->AddDiff(0, TString("b"));
+            request->Get()->AddDiff(2, TString("\0c", 2));
             TActorId actor = runtime.Register(CreateSkeletonVMovedPatchActor(edge,
                     {NKikimrBlobStorage::StatusIsValid, 0.5f}, request, nullptr, nullptr, 1, vctx));
 
@@ -262,7 +263,7 @@ namespace NKikimr {
             runtime.Send(IEventHandle::Create(actor, edge, reply.release(), 0, get->Cookie));
             TEvBlobStorage::TEvPut::TPtr put = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvPut>(edge);
             UNIT_ASSERT(put);
-            UNIT_ASSERT_VALUES_EQUAL(put->Get()->Buffer.ConvertToString(), "baaa");
+            UNIT_ASSERT_VALUES_EQUAL(put->Get()->Buffer.ConvertToString(), TString("ba\0c", 4));
             runtime.Send(IEventHandle::Create(actor, edge,
                     NActors::NewEvent<TEvBlobStorage::TEvPutResult>(putStatus, testData.PatchedBlobId, flags, group, share), 0, put->Cookie));
             TEvBlobStorage::TEvVMovedPatchResult::TPtr result =

@@ -19,7 +19,7 @@ public:
         return true;
     }
 
-    EExecutionStatus Execute(TOperation::TPtr op, TTransactionContext&, const TActorContext& ctx) override {
+    EExecutionStatus Execute(TOperation::TPtr op, TTransactionContext& txc, const TActorContext& ctx) override {
         Y_ENSURE(op->IsCommitWritesTx());
         Y_ENSURE(!op->IsAborted());
 
@@ -71,8 +71,30 @@ public:
                 NKikimrTxDataShard::TError::SCHEME_CHANGED);
         }
 
+        if (!tableInfo.IsReplicated() && !tableInfo.IsIncrementalRestore()) {
+            return buildUnsuccessfulResult(
+                TStringBuilder()
+                    << "CommitWrites refers to table "
+                    << tableId.GetOwnerId() << ":" << tableId.GetTableId()
+                    << " that is not replicated at shard "
+                    << DataShard.TabletID(),
+                NKikimrTxDataShard::TEvProposeTransactionResult::ERROR,
+                NKikimrTxDataShard::TError::WRONG_SHARD_STATE);
+        }
+
         if (!commitTx.HasWriteTxId() || commitTx.GetWriteTxId() == 0) {
             return buildUnsuccessfulResult("CommitWrites transaction must have a valid WriteTxId");
+        }
+
+        if (txc.DB.HasRemovedTx(tableInfo.LocalTid, commitTx.GetWriteTxId())) {
+            return buildUnsuccessfulResult(
+                TStringBuilder()
+                    << "CommitWrites refers to WriteTxId " << commitTx.GetWriteTxId()
+                    << " that is already removed from table "
+                    << tableId.GetOwnerId() << ":" << tableId.GetTableId()
+                    << " at shard " << DataShard.TabletID(),
+                NKikimrTxDataShard::TEvProposeTransactionResult::ERROR,
+                NKikimrTxDataShard::TError::WRONG_SHARD_STATE);
         }
 
         if (!Pipeline.AssignPlanInterval(op)) {

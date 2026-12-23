@@ -7,6 +7,8 @@
 
 namespace NYdb::NConsoleClient::NCluster {
 
+void ValidateClusterDatabase(const TClientCommand::TConfig& config);
+
 class TCommandCluster : public TClientCommandTree {
 public:
     TCommandCluster();

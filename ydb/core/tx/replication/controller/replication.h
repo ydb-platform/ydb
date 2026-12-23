@@ -104,6 +104,7 @@ public:
         virtual EDstState GetDstState() const = 0;
         virtual void SetDstState(const EDstState value) = 0;
 
+        virtual bool HasDstCreator() const = 0;
         virtual bool IsExpectedDstCreator(const TActorId& actorId) const = 0;
         virtual bool IsExpectedDstAlterer(const TActorId& actorId) const = 0;
         virtual bool IsExpectedWorkerRegistar(const TActorId& actorId) const = 0;

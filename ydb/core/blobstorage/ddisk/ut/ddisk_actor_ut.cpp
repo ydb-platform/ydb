@@ -11079,6 +11079,57 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         }
     }
 
+    Y_UNIT_TEST(DeleteDirectBlockGroupChunksWaitsForPersistentBufferMap) {
+        using TDelete = NDDisk::TEvDeleteDirectBlockGroupChunks;
+        for (bool reclaim : {false, true}) {
+            for (bool fail : {false, true}) {
+                TControlledDDisk f(false);
+                f.Initialize();
+                f.HoldLogs = true;
+                if (reclaim) {
+                    SendToDDisk(f.Ctx, f.Disk.ServiceId, new TDelete(f.Creds), 610);
+                    f.Until([&] {
+                        return f.Logs.size() == 1;
+                    });
+                }
+                SendToDDisk(f.Ctx, f.Disk.ServiceId,
+                    NActors::NewEvent<NDDisk::TDDiskActor::TEvPrivate::TEvIssuePersistentBufferChunkAllocation>());
+                f.Until([&] {
+                    return f.Logs.size() == (reclaim ? 2 : 1);
+                });
+                auto& pending = *f.Logs.back();
+                const auto& pb = *pending.Get<NPDisk::TEvLog>();
+                UNIT_ASSERT_VALUES_EQUAL(pb.Signature.GetUnmasked(),
+                    static_cast<ui32>(TLogSignature::SignaturePersistentBufferChunkMap));
+                const size_t count = f.Logs.size();
+                if (reclaim) {
+                    f.CompleteLog(*f.Logs.front());
+                } else {
+                    SendToDDisk(f.Ctx, f.Disk.ServiceId, new TDelete(f.Creds), 610);
+                }
+                f.Read(0, BlockSize, 611);
+                f.Reply<NDDisk::TEvReadResult>(611, TReplyStatus::BUSY);
+                UNIT_ASSERT_VALUES_EQUAL_C(f.Logs.size(), count, "deletion must retain the previous PB starting point");
+                auto reply = NActors::MakeEventUnique<NPDisk::TEvLogResult>(
+                    fail ? NKikimrProto::OUT_OF_SPACE : NKikimrProto::OK, 0, "", 0);
+                reply->Results.emplace_back(pb.Lsn, pb.Cookie);
+                SendToDDisk(f.Ctx, f.Disk.ServiceId, reply.release(), pending.Cookie);
+                if (!fail) {
+                    f.Until([&] {
+                        return f.Logs.size() == count + 1;
+                    });
+                    const auto& snapshot = *f.Logs.back()->Get<NPDisk::TEvLog>();
+                    UNIT_ASSERT_VALUES_EQUAL(snapshot.CommitRecord.FirstLsnToKeep, pb.Lsn);
+                    f.HoldLogs = false;
+                    f.CompleteLog(*f.Logs.back());
+                }
+                f.Reply<TDelete::TResult>(610, fail ? TReplyStatus::ERROR : TReplyStatus::OK);
+                UNIT_ASSERT_VALUES_EQUAL(f.Logs.size(), count + !fail);
+                f.Shutdown();
+            }
+        }
+    }
+
     Y_UNIT_TEST(DeleteDirectBlockGroupChunksConcurrentSnapshots) {
         using TDelete = NDDisk::TEvDeleteDirectBlockGroupChunks;
         TControlledDDisk::TPersistedImage image;

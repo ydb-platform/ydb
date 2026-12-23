@@ -178,7 +178,7 @@ struct TEnvironmentSetup {
 
     TVector<std::tuple<TString, i32, ui32>> GetNodes() {
         const TActorId edge = Runtime->AllocateEdgeActor();
-        Runtime->Send(new IEventHandle(GetNameserviceActorId(), edge, new TEvInterconnect::TEvListNodes));
+        Runtime->Send(IEventHandle::Create(GetNameserviceActorId(), edge, NActors::NewEvent<TEvInterconnect::TEvListNodes>()));
         auto response = Runtime->GrabEdgeEventRethrow<TEvInterconnect::TEvNodesInfo>(edge);
         TVector<std::tuple<TString, i32, ui32>> res;
         for (const auto& nodeInfo : response->Get()->Nodes) {
@@ -292,7 +292,7 @@ struct TEnvironmentSetup {
             {}
 
             void Handle(TEvNodeWardenQueryStorageConfig::TPtr ev) {
-                Send(ev->Sender, new TEvNodeWardenStorageConfig(std::make_shared<NKikimrBlobStorage::TStorageConfig>(),
+                Send(ev->Sender, NActors::NewEvent<TEvNodeWardenStorageConfig>(std::make_shared<NKikimrBlobStorage::TStorageConfig>(),
                     false, nullptr));
             }
 

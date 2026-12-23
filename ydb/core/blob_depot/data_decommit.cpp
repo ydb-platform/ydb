@@ -214,7 +214,7 @@ namespace NKikimr::NBlobDepot {
             if (const auto& record = Ev->Get()->Record; record.HasDeadlineUs()) {
                 Deadline = TInstant::MicroSeconds(record.GetDeadlineUs());
                 // nobody waits for the result afterwards; this also bounds the local transactions
-                Schedule(Deadline - TActivationContext::Now(), new TEvents::TEvWakeup);
+                Schedule(Deadline - TActivationContext::Now(), NActors::NewEvent<TEvents::TEvWakeup>());
             }
 
             YDB_LOG_DEBUG("TResolveDecommitActor::Bootstrap",
@@ -307,7 +307,7 @@ namespace NKikimr::NBlobDepot {
                 {"from", from},
                 {"to", to},
                 {"mustRestoreFirst", mustRestoreFirst});
-            auto ev = std::make_unique<TEvBlobStorage::TEvRange>(tabletId, from, to, false, Deadline, true);
+            auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvRange>(tabletId, from, to, false, Deadline, true);
             ev->Decommission = true;
             SendBackingRequest(Self->Config.GetVirtualGroupId(), std::move(ev), mustRestoreFirst);
             ++RangesInFlight;
@@ -380,7 +380,7 @@ namespace NKikimr::NBlobDepot {
                 const ui32 bytes = GetBytesFor(GetQ.front());
                 GetBytesInFlight += bytes;
                 GetQ.pop_front();
-                auto ev = std::make_unique<TEvBlobStorage::TEvGet>(id, 0, 0, Deadline,
+                auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(id, 0, 0, Deadline,
                     NKikimrBlobStorage::EGetHandleClass::FastRead, false /*mustRestoreFirst*/,
                     !mustRestoreFirst /*isIndexOnly*/);
                 ev->Decommission = true;
@@ -470,7 +470,7 @@ namespace NKikimr::NBlobDepot {
                 // This is the restore the MustRestoreFirst read asked for, so it inherits the kind of
                 // the reader: the payload is user data, but a tablet reading its own log during boot
                 // cannot get up until this copy lands.
-                auto ev = std::make_unique<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
+                auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
                     .BlobId = id,
                     .Buffer = TRope(TRcBuf(buffer)),
                     .Deadline = Deadline,

@@ -540,7 +540,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
     void OnTxIdAllocated() {
         if (AttachTx.HasOperationType()) {
-            ExecuteSchemeTx(AttachTx);
+            ExecuteSchemeTx(AttachTx, Owner);
         } else if (InitialScan || CreatePlaceholder) {
             CreateDst();
         } else {
@@ -549,7 +549,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     }
 
     void CreateDst() {
-        ExecuteSchemeTx(TxBody);
+        ExecuteSchemeTx(TxBody, Owner);
     }
 
     void PrepareSwitchover(const NKikimrScheme::TEvDescribeSchemeResult& desc) {

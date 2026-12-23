@@ -42,11 +42,11 @@ protected:
         Self().OnTxIdAllocated();
     }
 
-    void ExecuteSchemeTx(const NKikimrSchemeOp::TModifyScheme& tx) {
+    void ExecuteSchemeTx(NKikimrSchemeOp::TModifyScheme tx, const TString& owner = {}) {
         auto ev = MakeHolder<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction>(TxId, Self().SchemeShardId);
-        *ev->Record.AddTransaction() = tx;
-        if (Self().Owner) {
-            ev->Record.SetOwner(Self().Owner);
+        ev->Record.AddTransaction()->Swap(&tx);
+        if (owner) {
+            ev->Record.SetOwner(owner);
         }
 
         this->Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), Self().SchemeShardId, true));

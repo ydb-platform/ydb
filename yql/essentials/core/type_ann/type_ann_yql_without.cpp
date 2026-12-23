@@ -28,7 +28,7 @@ struct TWithoutScope {
     }
 
     void AddOuter(TStringBuf member, const TInputColumn& input) {
-        Available[Key(input.Source->Alias, input.LogicalName, /*external=*/true)].push_back(member);
+        Available[Key(input.SourceAlias, input.LogicalName, /*external=*/true)].push_back(member);
 
         const auto [it, inserted] = OuterByName.try_emplace(Normalize(input.LogicalName), member);
         if (!inserted && it->second && *it->second != member) {
@@ -51,13 +51,37 @@ struct TWithoutScope {
     }
 };
 
+bool ExcludeColumnExpression(const TExprNode& entry, const TProjectionInputs& inputs,
+                             bool caseSensitive, TExcludedMembers& excluded, TExprContext& ctx) {
+    TMaybe<TStringBuf> match;
+    const auto alias = entry.Head().Content();
+    const auto name = entry.Child(1)->Content();
+    for (const auto& [member, column] : inputs.Columns) {
+        if (column.Priority != TInput::Current || (alias && alias != column.SourceAlias)) {
+            continue;
+        }
+        if (caseSensitive ? name != column.LogicalName : !AsciiEqualsIgnoreCase(name, column.LogicalName)) {
+            continue;
+        }
+        if (match) {
+            ctx.AddError(TIssue(ctx.GetPosition(entry.Pos()), TStringBuilder() << "Ambiguous column: " << name));
+            return false;
+        }
+        match = member;
+    }
+    if (match) {
+        excluded.insert(*match);
+    }
+    return true;
+}
+
 // A local field can be excluded even when its source star is absent.
 // An outer field must occur in a selected outer star.
 TWithoutScope CollectWithoutScope(const TProjectionInputs& inputs, const TVector<TStarProjection>& stars, bool caseSensitive) {
     TWithoutScope scope{.Inputs = inputs, .CaseSensitive = caseSensitive, .Available = {}, .OuterByName = {}};
     for (const auto& [member, input] : inputs.Columns) {
-        if (input.Source->Priority == TInput::Current) {
-            scope.Available[scope.Key(input.Source->Alias, input.LogicalName, /*external=*/false)].push_back(member);
+        if (input.Priority == TInput::Current) {
+            scope.Available[scope.Key(input.SourceAlias, input.LogicalName, /*external=*/false)].push_back(member);
         }
     }
 
@@ -94,6 +118,12 @@ TMaybe<TExcludedMembers> ResolveWithoutMembers(
     const auto scope = CollectWithoutScope(inputs, stars, caseSensitive);
     const bool ifExists = without->ChildrenSize() == 3;
     for (const auto& entry : without->Child(1)->Children()) {
+        if (entry->ChildrenSize() == 3) {
+            if (!ExcludeColumnExpression(*entry, inputs, caseSensitive, members, ctx)) {
+                return Nothing();
+            }
+            continue;
+        }
         const auto alias = entry->Head().Content();
         const auto name = entry->Tail().Content();
         if (!scope.Exclude(alias, name, members) && !ifExists) {
@@ -115,9 +145,14 @@ bool ValidateYqlWithoutSetting(TExprNode& setting, TExprContext& ctx) {
     }
 
     for (const auto& column : setting.Child(1)->Children()) {
-        if (!EnsureTupleSize(*column, 2, ctx) ||
+        if (!EnsureTupleMinSize(*column, 2, ctx) || !EnsureTupleMaxSize(*column, 3, ctx) ||
             !EnsureAtom(column->Head(), ctx) ||
-            !EnsureAtom(column->Tail(), ctx)) {
+            !EnsureAtom(*column->Child(1), ctx)) {
+            return false;
+        }
+        if (column->ChildrenSize() == 3 &&
+            (!EnsureAtom(column->Tail(), ctx) || column->Tail().Content() != "expression")) {
+            ctx.AddError(TIssue(ctx.GetPosition(column->Pos()), "Expected expression marker"));
             return false;
         }
     }

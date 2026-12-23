@@ -109,7 +109,7 @@ public:
         const TYPath& linkPath,
         const TLinkOptions& options = {}) = 0;
 
-    virtual TLockId Lock(
+    virtual TRawLockResult Lock(
         TMutationId& mutationId,
         const TTransactionId& transactionId,
         const TYPath& path,

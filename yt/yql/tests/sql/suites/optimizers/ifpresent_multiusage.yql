@@ -1,0 +1,38 @@
+USE plato;
+
+$check = ($source, $other) -> {
+    $shared = YQL::IfPresent(
+        $source,
+        ($item) -> (Just(Abs($item))),
+        Nothing(Int32?)
+    );
+    $cast = YQL::IfPresent(
+        $shared,
+        ($item) -> (YQL::StrictCast($item, Int8??)),
+        Nothing(Int8??)
+    );
+    $single = YQL::IfPresent(
+        YQL::IfPresent($source, ($item) -> (Just(-$item)), Nothing(Int32?)),
+        ($item) -> ($item + 3),
+        -30
+    );
+    $nested = YQL::IfPresent(
+        $source,
+        ($left) -> (YQL::IfPresent($other, ($right) -> ($left + $right), -100)),
+        -100
+    );
+    RETURN AsStruct(
+        YQL::IfPresent($shared, ($item) -> ($item + 10), -10) AS shared_left,
+        YQL::IfPresent($shared, ($item) -> ($item * 2), -20) AS shared_right,
+        YQL::IfPresent($shared, ($item) -> ($item), -40) AS shared_identity,
+        YQL::Exists($cast) AS cast_present,
+        $single AS single,
+        $nested AS nested
+    );
+};
+
+SELECT
+    value AS scenario,
+    $check(CAST(key AS Int32), CAST(subkey AS Int32)) AS result
+FROM Input
+ORDER BY scenario;

@@ -8,6 +8,10 @@ SRCS(
     yqlrun.cpp
 )
 
+PEERDIR(
+    yql/tools/yqlrun/http
+)
+
 INCLUDE(ya.make.inc)
 
 YQL_CURRENT_ABI_VERSION()

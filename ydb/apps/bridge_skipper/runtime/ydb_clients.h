@@ -90,9 +90,8 @@ struct TDatabaseResult {
 
 class TRedactor;
 
-// Raw MainConfig/StorageConfig supply the discovery database with main-first merging;
-// no conventional root name is assumed. Throws without copying server YAML.
-TString DiscoveryDatabase(TStringBuf yaml, TStringBuf storageYaml = {});
+// Derive the discovery database from MainConfig. Throws without copying server YAML.
+TString DiscoveryDatabase(TStringBuf yaml);
 TInventoryResult DecodeInventoryResult(const NYdb::NDiscovery::TListEndpointsResult& result,
     TRpcResult rpc, const TRedactor& redactor, TStringBuf scheme);
 
@@ -129,6 +128,7 @@ private:
     std::vector<TString> RedactionTokens(const std::shared_ptr<TTokenVersion>& first) const;
     TMaybe<TString> File;
     mutable std::mutex Mutex;
+    ui64 ReloadGeneration = 0;
     std::shared_ptr<TTokenVersion> Current;
     mutable std::map<const TTokenVersion*, std::weak_ptr<TTokenVersion>> Active;
     TTokenLoader Loader;

@@ -34,7 +34,7 @@ namespace NKikimr::NStorage {
         // the payload is sent with the key of the bridge feature level the config requires; older versions don't know the
         // keys of the levels they don't support, so they treat such peer as not bridge-capable one and neither connect,
         // nor take its configuration
-        static constexpr std::array<TStringBuf, 8> DistconfKeys{
+        static constexpr std::array<TStringBuf, 9> DistconfKeys{
             "distconf",
             "distconf-pile-list-changed", // BridgeFeatureLevelPileList
             "distconf-pile-ops", // BridgeFeatureLevelPileOps
@@ -43,6 +43,7 @@ namespace NKikimr::NStorage {
             "distconf-rollback", // BridgeFeatureLevelRollback
             "distconf-hot-standby", // BridgeFeatureLevelHotStandby
             "distconf-backup-piles", // BridgeFeatureLevelBackupPile
+            "distconf-local-leases", // BridgeFeatureLevelLocalLeases
         };
         static_assert(DistconfKeys.size() == BridgeFeatureLevel + 1);
 
@@ -62,7 +63,7 @@ namespace NKikimr::NStorage {
 
             // check for ourself -- is this static or dynamic node?
             IsSelfStatic = SelfId().NodeId() <= MaxStaticNodeId;
-            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryStorageConfig(true));
+            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true));
             Become(&TThis::StateFunc);
         }
 
@@ -114,11 +115,11 @@ namespace NKikimr::NStorage {
                         {"marker", "NWDCC00"},
                         {"peerNodeId", nodeId},
                         {"bridgePileId", pile.BridgePileId});
-                    as->Send(new IEventHandle(TEvInterconnect::EvDisconnect, 0, as->InterconnectProxy(nodeId),
+                    as->Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0, as->InterconnectProxy(nodeId),
                         {}, nullptr, 0));
                 }
                 // request nameservice for node list to disconnect from dynamic nodes too
-                Send(GetNameserviceActorId(), new TEvInterconnect::TEvListNodes);
+                Send(GetNameserviceActorId(), NActors::NewEvent<TEvInterconnect::TEvListNodes>());
             }
         }
 
@@ -141,7 +142,7 @@ namespace NKikimr::NStorage {
                     {"marker", "NWDCC03"},
                     {"peerNodeId", node.NodeId},
                     {"bridgePileId", pile->BridgePileId});
-                as->Send(new IEventHandle(TEvInterconnect::EvDisconnect, 0, as->InterconnectProxy(node.NodeId),
+                as->Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0, as->InterconnectProxy(node.NodeId),
                     {}, nullptr, 0));
             }
         }
@@ -214,7 +215,7 @@ namespace NKikimr::NStorage {
                 {"marker", "NWDCC08"},
                 {"peerNodeId", peerNodeId},
                 {"bridgeFeatureLevel", level});
-            TActivationContext::Send(new IEventHandle(TEvInterconnect::EvDisconnect, 0,
+            TActivationContext::Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0,
                 TActivationContext::InterconnectProxy(peerNodeId), {}, nullptr, 0));
         }
 
@@ -260,9 +261,9 @@ namespace NKikimr::NStorage {
                 {"outgoing", outgoing});
 
             if (error) {
-                Send(ev->Sender, new TEvInterconnect::TEvPrepareOutgoingConnectionResult(std::move(*error)), 0, ev->Cookie);
+                Send(ev->Sender, NActors::NewEvent<TEvInterconnect::TEvPrepareOutgoingConnectionResult>(std::move(*error)), 0, ev->Cookie);
             } else {
-                Send(ev->Sender, new TEvInterconnect::TEvPrepareOutgoingConnectionResult(CreateParams(outgoing)), 0, ev->Cookie);
+                Send(ev->Sender, NActors::NewEvent<TEvInterconnect::TEvPrepareOutgoingConnectionResult>(CreateParams(outgoing)), 0, ev->Cookie);
             }
         }
 
@@ -305,7 +306,7 @@ namespace NKikimr::NStorage {
                         {"marker", "NWDCC07"},
                         {"peerNodeId", peerNodeId});
                     RegisterPeer(peerNodeId, incoming);
-                    Send(ev->Sender, new TEvInterconnect::TEvCheckIncomingConnectionResult(std::nullopt, {}), 0,
+                    Send(ev->Sender, NActors::NewEvent<TEvInterconnect::TEvCheckIncomingConnectionResult>(std::nullopt, THashMap<TString, TString>{}), 0,
                         ev->Cookie);
                     return;
                 }
@@ -371,7 +372,7 @@ namespace NKikimr::NStorage {
                 RegisterPeer(peerNodeId, incoming);
             }
 
-            Send(ev->Sender, new TEvInterconnect::TEvCheckIncomingConnectionResult(std::move(error),
+            Send(ev->Sender, NActors::NewEvent<TEvInterconnect::TEvCheckIncomingConnectionResult>(std::move(error),
                 CreateParams(outgoing)), 0, ev->Cookie);
         }
 
@@ -422,7 +423,7 @@ namespace NKikimr::NStorage {
                     })) {
                 return;
             }
-            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenUpdateConfigFromPeer(
+            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvNodeWardenUpdateConfigFromPeer>(
                 incoming.GetStorageConfig(),
                 incoming.HasCommittedStorageConfig()
                     ? std::make_optional(incoming.GetCommittedStorageConfig())

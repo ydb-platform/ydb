@@ -128,7 +128,7 @@ TEST(TAarch64BacktraceTest, SignalContext)
             ~TSignalGuard()
             {
                 if (Installed) {
-                    sigaction(SIGTRAP, &OldAction, nullptr);
+                    sigaction(SIGTRAP, &OldAction, /*oldact*/ nullptr);
                 }
 
                 CurrentSignalCapture = nullptr;

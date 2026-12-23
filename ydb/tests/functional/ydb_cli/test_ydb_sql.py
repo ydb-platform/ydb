@@ -124,10 +124,17 @@ class TestExecuteSqlWithParams(BaseTestSqlWithDatabase):
         assert self.table_path in preview
         assert read_value() == [b"two"]
 
-        rejected = self.execute_ydb_cli_command(args + ["--explain", "--explain-analyze"], check_exit_code=False)
-        assert rejected.exit_code != 0
-        assert 'mutually exclusive options "Explain mode"' in rejected.stderr
-        assert read_value() == [b"two"]
+        # Mixing preview flags with options for execution must never run the UPDATE.
+        for flags, message in (
+            (["--explain", "--explain-analyze"], 'mutually exclusive options "Explain mode"'),
+            (["--explain-ast", "--explain-analyze"], "mutually exclusive options"),
+            (["--explain", "--stats", "full"], "has no effect in explain mode"),
+            (["--explain-analyze", "--stats", "full"], "has no effect in explain-analyze mode"),
+        ):
+            rejected = self.execute_ydb_cli_command(args + flags, check_exit_code=False)
+            assert rejected.exit_code != 0
+            assert message in rejected.stderr, rejected.stderr
+            assert read_value() == [b"two"]
 
         diagnostics_path = self.tmp_path / "update_diagnostics.json"
         analyzed = self.execute_ydb_cli_command_with_db(
@@ -139,40 +146,28 @@ class TestExecuteSqlWithParams(BaseTestSqlWithDatabase):
         assert diagnostics["stats"]
         assert read_value() == [b"updated"]
 
+    def test_result_sets_with_progress(self):
+        script = f"""
+            DECLARE $key AS Uint32;
+            SELECT value FROM `{self.table_path}` WHERE key = $key;
+            SELECT id FROM `{self.table_path}` WHERE key = $key + 1u;
+            SELECT key FROM `{self.table_path}` WHERE key > $key ORDER BY key DESC LIMIT 1;
+        """
+        args = [
+            "sql", "--syntax", "yql", "--script", script, "--param", "$key=3",
+            "--format", "json-unicode-array", "--progress", "tty",
+        ]
+        rejected = self.execute_ydb_cli_command(args, check_exit_code=False)
+        assert rejected.exit_code != 0
+        assert "statistics collection mode" in rejected.stderr
 
-class TestExecuteSqlWithFormats(BaseTestSqlWithDatabase):
-    @classmethod
-    def setup_class(cls):
-        BaseTestSqlWithDatabase.setup_class.__func__(cls)
-        cls.session = cls.driver.table_client.session().create()
-
-    @pytest.fixture(autouse=True, scope='function')
-    def init_test(self, tmp_path):
-        self.tmp_path = tmp_path
-        self.table_path = self.root_dir + "/" + self.tmp_path.name
-        create_table_with_data(self.session, self.table_path)
-
-    def execute_sql(self, format):
-        script = "SELECT * FROM `{path}` WHERE key < 4;" \
-            "SELECT id FROM `{path}` WHERE key = 4;" \
-            "SELECT value FROM `{path}` WHERE key > 5".format(path=self.table_path)
-        output = self.execute_ydb_cli_command_with_db(["sql", "-s", script, "--format", format])
-        return self.canonical_result(output, self.tmp_path)
-
-    def execute_sql_pretty(self):
-        return self.yql_script('pretty')
-
-    def execute_sql_json_base64(self):
-        return self.yql_script('json-base64')
-
-    def execute_sql_json_base64_array(self):
-        return self.yql_script('json-base64-array')
-
-    def execute_sql_json_unicode(self):
-        return self.yql_script('json-unicode')
-
-    def execute_sql_json_unicode_array(self):
-        return self.yql_script('json-unicode-array')
+        output = self.execute_ydb_cli_command_with_db(args + ["--stats", "basic"])
+        rows, stats = output.split("Statistics:", maxsplit=1)
+        # Each result set must remain a separate JSON array, including the empty middle one.
+        assert [json.loads(line) for line in rows.splitlines() if line] == [
+            [{"value": "three"}], [], [{"key": 7}],
+        ]
+        assert self.table_path in stats
 
 
 class TestExecuteSqlWithParamsFromJson(BaseTestSqlWithDatabase):
@@ -189,9 +184,11 @@ class TestExecuteSqlWithParamsFromJson(BaseTestSqlWithDatabase):
         script = "DECLARE $a AS Uint64; " \
                  "SELECT $a AS a; "
         self.write_data(script, str(self.tmp_path / "script.yql"))
-        output = self.execute_ydb_cli_command_with_db(
-            ["sql", "-f", str(self.tmp_path / "script.yql"), "--param", "$a=3"]
-        )
+        args = ["sql", "-f", str(self.tmp_path / "script.yql"), "--param", "$a=3"]
+        ambiguous = self.execute_ydb_cli_command(args + ["-s", "SELECT 42;"], check_exit_code=False)
+        assert ambiguous.exit_code != 0
+        assert "mutually exclusive" in ambiguous.stderr and "--file" in ambiguous.stderr
+        output = self.execute_ydb_cli_command_with_db(args)
         return self.canonical_result(output, self.tmp_path)
 
 
@@ -710,26 +707,43 @@ class TestExecuteSqlWithStdinDetection(BaseTestSqlWithDatabase):
         )
         assert "10" in output
 
+        # A shell can pass the bare name, but it refers to the same declaration.
+        help_text = yatest.common.execute([ydb_bin(), "sql", "-hh"]).std_out.decode("utf-8")
+        assert "'name=value' or '$name=value'" in " ".join(help_text.split())
+        for options, message in (
+            (["--param", "a"], "Parameter option should have equal sign"),
+            (["--param", "a=10", "--param", "$a=11"], "Parameter $a value found in more than one"),
+            (["--param", "b=10"], 'Query does not contain parameter "$b"'),
+        ):
+            rejected = self.execute_ydb_cli_command(["sql", "-s", script, *options], check_exit_code=False)
+            assert rejected.exit_code != 0 and message in rejected.stderr, rejected.stderr
+            assert not rejected.stdout
+
     def test_mixed_parameter_sources_should_fail(self):
-        """Test that CLI fails when both --param and stdin parameters are provided"""
+        """A stream of single objects needs batching to bind a list alongside a scalar."""
         script = "DECLARE $a AS Uint64; DECLARE $lines AS List<Struct<id:UInt64>>; SELECT $a, tl.id FROM AS_TABLE($lines) AS tl;"
         param_data = '{"id": 1}\n'
 
         self.write_data(param_data, str(self.tmp_path / "stdin_data.txt"))
 
-        with open(str(self.tmp_path / "stdin_data.txt"), "r") as stdin_file:
-            try:
-                self.execute_ydb_cli_command_with_db(
-                    ["sql", "-s", script, "--param", "$a=42", "--input-param-name", "lines",
-                     "--input-framing", "newline-delimited"],
-                    stdin=stdin_file
-                )
-                # This should fail because we're mixing parameter sources
-                assert False, "Expected error when mixing --param and stdin parameters"
-            except Exception as e:
-                # Expected to fail - check for any error about mixing sources or data type issues
-                error_msg = str(e).lower()
-                assert any(keyword in error_msg for keyword in ["parameter", "stdin", "input", "mix", "type", "array", "map"])
+        args = ["sql", "-s", script, "--param", "$a=42", "--input-param-name", "lines",
+                "--input-framing", "newline-delimited"]
+        with (self.tmp_path / "stdin_data.txt").open() as stdin:
+            rejected = self.execute_ydb_cli_command(args, stdin=stdin, check_exit_code=False)
+        assert rejected.exit_code != 0
+        assert "Wrong type for json value" in rejected.stderr, rejected.stderr
+
+        # Only the list comes from stdin. Supplying the scalar from both sources is ambiguous.
+        with (self.tmp_path / "stdin_data.txt").open() as stdin:
+            duplicate = self.execute_ydb_cli_command(
+                args + ["--input-param-name", "a"], stdin=stdin, check_exit_code=False,
+            )
+        assert duplicate.exit_code != 0
+        assert "Parameter $a value found in more than one source" in duplicate.stderr
+
+        with (self.tmp_path / "stdin_data.txt").open() as stdin:
+            output = self.execute_ydb_cli_command_with_db(args + ["--input-batch", "full", "--format", "csv"], stdin=stdin)
+        assert output.strip().splitlines()[-1] == "42,1", output
 
     def test_no_parameters_but_stdin_has_data_should_ignore(self):
         """Test that CLI handles stdin data when no parameter options are specified"""
@@ -821,8 +835,16 @@ class TestExecuteSqlWithStdinDetection(BaseTestSqlWithDatabase):
             "--param", '$warehouse="north"', "--format", "json-unicode",
         ]
         with query.open("rb") as stdin:
-            output = self.execute_ydb_cli_command_with_db(args, stdin=stdin)
-        assert [json.loads(line) for line in output.splitlines()] == [
+            conflict = self.execute_ydb_cli_command(
+                ["sql", "--file", "-", "--input-file", "-"], stdin=stdin, check_exit_code=False,
+            )
+        assert conflict.exit_code != 0
+        assert "Can't read both parameters and query text from stdin" in conflict.stderr
+
+        with query.open("rb") as stdin:
+            result = self.execute_ydb_cli_command(["-v", *args], stdin=stdin)
+        assert f'Reading parameters from file "{parameters}"' in result.stderr
+        assert [json.loads(line) for line in result.stdout.splitlines()] == [
             {"sku": "A-17", "quantity": 8, "warehouse": "north"},
             {"sku": "B-23", "quantity": 15, "warehouse": "north"},
         ]
@@ -835,6 +857,27 @@ class TestExecuteSqlWithStdinDetection(BaseTestSqlWithDatabase):
         assert duplicate.exit_code != 0
         assert "Parameter $quantity value found in more than one source" in duplicate.stderr
         assert not duplicate.stdout
+
+    def test_raw_sku_batch_from_stdin(self):
+        # The supplier sends one unquoted SKU per line, including punctuation and leading zeroes.
+        path = self.tmp_path / "skus.txt"
+        path.write_text("0001\nA,B\nkit=3\n")
+        script = "DECLARE $skus AS List<String>; SELECT $skus AS skus;"
+        args = ["sql", "-s", script, "--input-file", "-", "--input-format", "raw",
+                "--input-framing", "newline-delimited", "--format", "json-unicode"]
+        with path.open() as stdin:
+            missing = self.execute_ydb_cli_command(args, stdin=stdin, check_exit_code=False)
+        assert missing.exit_code != 0 and "--input-param-name" in missing.stderr
+
+        args += ["--input-param-name", "skus"]
+        with path.open() as stdin:
+            unbatched = self.execute_ydb_cli_command(args, stdin=stdin, check_exit_code=False)
+        assert unbatched.exit_code != 0 and 'Wrong type of parameter "$skus"' in unbatched.stderr
+
+        with path.open() as stdin:
+            result = self.execute_ydb_cli_command(["-v", *args, "--input-batch", "full"], stdin=stdin)
+        assert "Reading parameters from stdin" in result.stderr
+        assert json.loads(result.stdout) == {"skus": ["0001", "A,B", "kit=3"]}
 
     def test_csv_format_parameters(self):
         """Test CSV format parameters (from documentation)"""

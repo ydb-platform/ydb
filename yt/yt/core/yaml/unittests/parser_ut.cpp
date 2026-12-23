@@ -487,6 +487,22 @@ a: &foo bar
     }
 }
 
+TEST(TYamlParserTest, LongAliasesInsideAnchor)
+{
+    // The aliases are expanded from the recorded anchors while another anchor is being recorded into the same stream.
+    std::string value(600, 'x');
+    std::string aliases = "*a";
+    std::string values = value;
+    for (int index = 0; index < 15; ++index) {
+        aliases += ", *a";
+        values += ", " + value;
+    }
+
+    EXPECT_EQ(
+        ParseYaml("a: &a " + value + "\nb: &b [" + aliases + "]\nc: *b\n", EYsonType::Node),
+        ParseYaml("a: " + value + "\nb: [" + values + "]\nc: [" + values + "]\n", EYsonType::Node));
+}
+
 TEST(TYamlParserTest, Empty)
 {
     std::string yaml = "";

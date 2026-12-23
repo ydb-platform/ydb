@@ -2,19 +2,25 @@
 #include "public_events.h"
 #include "dst_alterer.h"
 #include "dst_remover.h"
+#include "mirror_reader_factory_ut.h"
 #include "stream_remover.h"
 #include "topic_mirror.h"
 
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/persqueue/common/proxy/actor_persqueue_client_iface.h>
 #include <ydb/core/persqueue/events/global.h>
+#include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
 #include <ydb/core/persqueue/public/constants.h>
+#include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/public/api/protos/draft/ydb_replication.pb.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
@@ -37,102 +43,6 @@ namespace NKikimr::NReplication::NController {
 namespace {
 using namespace NTestHelpers;
 
-class TMirrorReaderFactory : public NPQ::TPersQueueMirrorReaderFactory {
-    class TReadSession final: public NYdb::NTopic::IReadSession {
-        using TEvent = NYdb::NTopic::TReadSessionEvent::TEvent;
-        using TSettings = NYdb::NTopic::TReadSessionGetEventSettings;
-
-    public:
-        TReadSession(const TMirrorReaderFactory& factory, ui32 partition, std::shared_ptr<NYdb::NTopic::IReadSession> session)
-            : Factory(factory)
-            , Partition(partition)
-            , Session(std::move(session))
-        {}
-
-        NThreading::TFuture<void> WaitEvent() override {
-            TGuard<TMutex> guard(Factory.Mutex);
-            if (Factory.IsPaused(Partition)) {
-                return Factory.Resumed.GetFuture();
-            }
-            return Session->WaitEvent();
-        }
-
-        std::optional<TEvent> GetEvent(bool block, size_t maxByteSize) override {
-            TGuard<TMutex> guard(Factory.Mutex);
-            if (Factory.IsPaused(Partition)) {
-                return std::nullopt;
-            }
-            return Session->GetEvent(block, maxByteSize);
-        }
-
-        std::optional<TEvent> GetEvent(const TSettings& settings) override {
-            return Session->GetEvent(settings);
-        }
-
-        std::vector<TEvent> GetEvents(bool block, std::optional<size_t> maxEventsCount, size_t maxByteSize) override {
-            return Session->GetEvents(block, maxEventsCount, maxByteSize);
-        }
-
-        std::vector<TEvent> GetEvents(const TSettings& settings) override {
-            return Session->GetEvents(settings);
-        }
-
-        bool Close(TDuration timeout) override {
-            return Session->Close(timeout);
-        }
-
-        NYdb::NTopic::TReaderCounters::TPtr GetCounters() const override {
-            return Session->GetCounters();
-        }
-
-        std::string GetSessionId() const override {
-            return Session->GetSessionId();
-        }
-
-    private:
-        const TMirrorReaderFactory& Factory;
-        const ui32 Partition;
-        std::shared_ptr<NYdb::NTopic::IReadSession> Session;
-    };
-
-public:
-    std::shared_ptr<NYdb::NTopic::IReadSession> GetReadSession(
-            const NKikimrPQ::TMirrorPartitionConfig& config, ui32 partition,
-            std::shared_ptr<NYdb::ICredentialsProviderFactory> credentials,
-            ui64 maxMemoryUsageBytes, TMaybe<TLog> logger = Nothing()) const override
-    {
-        return std::make_shared<TReadSession>(*this, partition, TPersQueueMirrorReaderFactory::GetReadSession(
-            config, partition, std::move(credentials), maxMemoryUsageBytes, std::move(logger)));
-    }
-
-    void Pause(std::optional<ui32> partition = std::nullopt) {
-        TGuard<TMutex> guard(Mutex);
-        UNIT_ASSERT(!Resumed.Initialized());
-        PausedPartition = partition;
-        Resumed = NThreading::NewPromise<void>();
-    }
-
-    void Resume() {
-        NThreading::TPromise<void> resumed;
-        {
-            TGuard<TMutex> guard(Mutex);
-            resumed = std::exchange(Resumed, {});
-        }
-        if (resumed.Initialized()) {
-            resumed.SetValue();
-        }
-    }
-
-private:
-    bool IsPaused(ui32 partition) const {
-        return Resumed.Initialized() && (!PausedPartition || *PausedPartition == partition);
-    }
-
-    mutable TMutex Mutex;
-    std::optional<ui32> PausedPartition;
-    NThreading::TPromise<void> Resumed;
-};
-
 class TTopicMirroringFixture {
     static constexpr const char* Consumer = "application";
     static constexpr const char* SourceTopic = "/Root/src/topic";
@@ -143,6 +53,16 @@ class TTopicMirroringFixture {
         flags.FeatureFlags.SetEnableTopicReplication(true);
         flags.FeatureFlags.SetEnableTopicDiskSubDomainQuota(true);
         return flags;
+    }
+
+    static NKikimrPQ::TPQConfig SourcePqConfig(bool federated) {
+        NKikimrPQ::TPQConfig config;
+        config.SetRequireCredentialsInNewProtocol(false);
+        config.SetTopicsAreFirstClassCitizen(!federated);
+        if (federated) {
+            config.MutablePQDiscoveryConfig()->SetLbUserDatabaseRoot("/Root");
+        }
+        return config;
     }
 
     std::optional<TEnv<>> RemoteSource;
@@ -176,6 +96,7 @@ public:
     TEnv<> Destination;
     TEnv<>& Source;
     const ui64 SchemeShard = Destination.GetPathId("/Root").OwnerId;
+    TTestActorRuntime::TEventObserverHolder SourceClusterObserver;
 
     enum class EStart {
         Immediate,
@@ -185,16 +106,42 @@ public:
     // The simulated runtime installs a process-wide clock, so simulated tests use one cluster.
     explicit TTopicMirroringFixture(const TString& sourceHost = "localhost", bool stopBeforeCreateResult = false,
             TMirrorReaderFactory* mirrorReaderFactory = nullptr, const TString& sourceWriteMode = {},
-            EStart start = EStart::Immediate, ui32 partitionCount = 1)
-        : RemoteSource(stopBeforeCreateResult ? std::nullopt : std::optional<TEnv<>>(std::in_place, Flags()))
+            EStart start = EStart::Immediate, ui32 partitionCount = 1, bool federatedSource = false)
+        : RemoteSource(stopBeforeCreateResult ? std::nullopt : std::optional<TEnv<>>(
+            std::in_place, Flags(), true, ERuntimeMode::RealThreads, SourcePqConfig(federatedSource)))
         , Destination(Flags(), true, stopBeforeCreateResult ? ERuntimeMode::Simulated : ERuntimeMode::RealThreads)
         , Source(RemoteSource ? *RemoteSource : Destination)
     {
+        if (federatedSource) {
+            UNIT_ASSERT(RemoteSource);
+            using namespace NPQ::NClusterTracker;
+            auto* actorSystem = Source.GetRuntime().GetAnyNodeActorSystem();
+            SourceClusterObserver = Source.GetRuntime().AddObserver<TEvClusterTracker::TEvGetClustersList>(
+                [actorSystem](TEvClusterTracker::TEvGetClustersList::TPtr& ev) {
+                    auto clusters = MakeIntrusive<TClustersList>();
+                    clusters->Clusters.push_back({.Name = "source-dc", .IsLocal = true});
+                    clusters->LocalCluster = &clusters->Clusters.back();
+                    auto response = MakeHolder<TEvClusterTracker::TEvGetClustersListResponse>();
+                    response->Success = true;
+                    response->ClustersList = std::move(clusters);
+                    actorSystem->Send(new IEventHandle(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
+                    ev.Reset();
+                });
+        }
         Source.RunCall([&] {
             UNIT_ASSERT_VALUES_EQUAL(Source.MkDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
             auto topic = MakeTopicDescription({.Name = "topic"});
             topic->SetTotalGroupCount(partitionCount);
-            topic->MutablePQTabletConfig()->AddConsumers()->SetName(Consumer);
+            if (federatedSource) {
+                auto& config = *topic->MutablePQTabletConfig();
+                config.SetFederationAccount("src");
+                config.SetLocalDC(true);
+                config.SetDC("source-dc");
+                config.SetProducer("src");
+                config.SetTopic("topic");
+            } else {
+                topic->MutablePQTabletConfig()->AddConsumers()->SetName(Consumer);
+            }
             UNIT_ASSERT_VALUES_EQUAL(Source.CreateTopic("/Root/src", *topic), NMsgBusProxy::MSTATUS_OK);
         });
 
@@ -213,7 +160,7 @@ public:
         }
     }
 
-    void Start(const TString& sourceHost, bool stopBeforeCreateResult = false) {
+    void Start(const TString& sourceHost, bool stopBeforeCreateResult = false, const TString& consumerName = {}) {
         bool createResultBlocked = false;
         auto observer = Destination.GetRuntime().AddObserver([&](IEventHandle::TPtr& ev) {
             if (!stopBeforeCreateResult || ev->GetTypeRewrite() != TEvPrivate::EvCreateDstResult || !ev->HasEvent()) {
@@ -228,9 +175,11 @@ public:
             }
         });
         const auto endpoint = sourceHost + Source.GetEndpoint().substr(Source.GetEndpoint().rfind(':'));
+        const TString consumerOption = consumerName.empty()
+            ? TString() : Sprintf(", CONSUMER = '%s'", consumerName.c_str());
         Exec(Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/src/topic` AS `/Root/topic`
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
-                CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE);)", endpoint.c_str()));
+                CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE%s);)", endpoint.c_str(), consumerOption.c_str()));
         if (stopBeforeCreateResult) {
             Wait([&] { return createResultBlocked; });
             return;
@@ -293,8 +242,16 @@ public:
         const auto drop = Destination.Send<TEvSchemeShard::TEvModifySchemeTransactionResult>(SchemeShard, std::move(request));
         UNIT_ASSERT_VALUES_EQUAL(drop->Get()->Record.GetStatus(), NKikimrScheme::StatusNameConflict);
 
-        Destination.GetRuntime().Register(CreateDstRemover(Destination.GetSender(), SchemeShard, {}, 1, 1,
-            TReplication::ETargetKind::Topic, missing, Destination.GetPathId("/Root/replication")));
+        Destination.GetRuntime().Register(CreateDstRemover({
+            .Parent = Destination.GetSender(),
+            .SchemeShardId = SchemeShard,
+            .Proxy = TActorId(),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Topic,
+            .DstPathId = missing,
+            .ReplicationPathId = Destination.GetPathId("/Root/replication"),
+        }));
         const auto cleanup = Destination.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvDropDstResult>(Destination.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(cleanup->Get()->Status, NKikimrScheme::StatusSuccess);
     }
@@ -307,8 +264,14 @@ public:
         const auto dropped = client.DropTopic("/Root/topic").GetValueSync();
         UNIT_ASSERT_C(dropped.IsSuccess(), dropped.GetIssues().ToString());
         for (const auto state : {TReplication::EState::Ready, TReplication::EState::Done}) {
-            Destination.GetRuntime().Register(CreateDstTopicAlterer(Destination.GetSender(), SchemeShard,
-                1, 1, pathId, state, {}));
+            Destination.GetRuntime().Register(CreateDstTopicAlterer({
+                .Parent = Destination.GetSender(),
+                .SchemeShardId = SchemeShard,
+                .ReplicationId = 1,
+                .TargetId = 1,
+                .DstPathId = pathId,
+                .DesiredState = state,
+            }, {}));
             const auto result = Destination.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(Destination.GetSender());
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, state == TReplication::EState::Ready
                 ? NKikimrScheme::StatusPathDoesNotExist : NKikimrScheme::StatusSuccess);
@@ -627,12 +590,20 @@ private:
 
 class TConsumerRemovalFixture {
 public:
-    TConsumerRemovalFixture() {
+    explicit TConsumerRemovalFixture(const TString& identity = {}, bool cdc = false) {
         Runtime.Initialize(TAppPrepare().Unwrap());
         Parent = Runtime.AllocateEdgeActor();
         Proxy = Runtime.AllocateEdgeActor();
-        Remover = Runtime.Register(CreateStreamRemover(Parent, Proxy, 1, 1,
-            TReplication::ETargetKind::Topic, "/Root/topic", "consumer"));
+        Remover = Runtime.Register(CreateStreamRemover({
+            .Parent = Parent,
+            .Proxy = Proxy,
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Kind = cdc ? TReplication::ETargetKind::CdcTopic : TReplication::ETargetKind::Topic,
+            .SrcPath = cdc ? "/Root/table/feed" : "/Root/topic",
+            .StreamName = "consumer",
+            .SrcIdentity = identity,
+        }));
         Runtime.EnableScheduleForActor(Remover);
         Runtime.GrabEdgeEvent<TEvPrivate::TEvRequestDropStream>(Parent);
         Runtime.Send(Remover, Parent, new TEvPrivate::TEvAllowDropStream());
@@ -642,8 +613,16 @@ public:
         Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
         const auto start = Runtime.GetCurrentTime();
         Reply(NYdb::EStatus::UNAUTHORIZED);
+        Regrant();
         Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
         UNIT_ASSERT(Runtime.GetCurrentTime() - start >= TDuration::Seconds(10));
+    }
+
+    // A retry gives the permission back and asks for it again.
+    void Regrant() {
+        Runtime.GrabEdgeEvent<TEvPrivate::TEvCancelDropStream>(Parent);
+        Runtime.GrabEdgeEvent<TEvPrivate::TEvRequestDropStream>(Parent);
+        Runtime.Send(Remover, Parent, new TEvPrivate::TEvAllowDropStream());
     }
 
     void CheckAmbiguousAbsence() {
@@ -664,9 +643,122 @@ public:
             const auto start = Runtime.GetCurrentTime();
             Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvListDirectoryResponse(
                 NYdb::NScheme::TListDirectoryResult(NYdb::TStatus(status, {}), parent, std::move(children))));
+            Regrant();
             Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
             UNIT_ASSERT(Runtime.GetCurrentTime() - start >= TDuration::Seconds(10));
         }
+    }
+
+    enum class ECdcSource { MissingFeed, MissingTable, ReplacedTable };
+
+    void CheckCdcAbsence(ECdcSource source) {
+        auto describe = [&](NYdb::EStatus status, bool hasFeed) {
+            Reply(NYdb::EStatus::SCHEME_ERROR);
+            const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(Proxy);
+            UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(request->Get()->GetArgs()), "/Root/table");
+            Ydb::Table::DescribeTableResult description;
+            if (hasFeed) {
+                description.add_changefeeds()->set_name("feed");
+            }
+            Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+                NYdb::TStatus(status, {}), std::move(description), NYdb::NTable::TDescribeTableSettings()));
+        };
+        for (const auto status : {NYdb::EStatus::SUCCESS, NYdb::EStatus::UNAUTHORIZED}) {
+            const auto start = Runtime.GetCurrentTime();
+            describe(status, status == NYdb::EStatus::SUCCESS);
+            Regrant();
+            const auto retry = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
+            UNIT_ASSERT(Runtime.GetCurrentTime() - start >= TDuration::Seconds(10));
+            const auto& args = retry->Get()->GetArgs();
+            UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(args), "/Root/table/feed");
+            const auto& consumers = std::get<NYdb::NTopic::TAlterTopicSettings>(args).DropConsumers_;
+            UNIT_ASSERT_VALUES_EQUAL(consumers.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(consumers.front(), "consumer");
+        }
+
+        auto listParent = [&](std::vector<NYdb::NScheme::TSchemeEntry> children) {
+            describe(NYdb::EStatus::SCHEME_ERROR, false);
+            const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvListDirectoryRequest>(Proxy);
+            UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(request->Get()->GetArgs()), "/Root");
+            NYdb::NScheme::TSchemeEntry parent;
+            parent.Type = NYdb::NScheme::ESchemeEntryType::SubDomain;
+            Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvListDirectoryResponse(
+                NYdb::NScheme::TListDirectoryResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), parent, std::move(children))));
+        };
+
+        if (source == ECdcSource::MissingFeed) {
+            describe(NYdb::EStatus::SUCCESS, false);
+        } else if (source == ECdcSource::MissingTable) {
+            listParent({});
+        } else {
+            NYdb::NScheme::TSchemeEntry replacement;
+            replacement.Name = "table";
+            replacement.Type = NYdb::NScheme::ESchemeEntryType::Unknown;
+            listParent({replacement});
+            Regrant();
+            Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
+
+            replacement.Type = NYdb::NScheme::ESchemeEntryType::Topic;
+            listParent({replacement});
+        }
+        CheckFinished();
+    }
+
+    // Answers the describe that precedes a drop with the topic created by the given tx.
+    void DescribeTopic(ui64 txId) {
+        const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(request->Get()->GetArgs()), "/Root/topic");
+        Ydb::Topic::DescribeTopicResult proto;
+        proto.mutable_self()->mutable_created_at()->set_tx_id(txId);
+        proto.mutable_self()->mutable_created_at()->set_plan_step(1);
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+            NYdb::NTopic::TDescribeTopicResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(proto))));
+    }
+
+    // Answers the SchemeShard lookup of the topic path with the topic created by the given tx.
+    void DescribePath(ui64 txId) {
+        const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(request->Get()->GetArgs()), "/Root/topic");
+        NYdb::NScheme::TSchemeEntry topic;
+        topic.Name = "topic";
+        topic.Type = NYdb::NScheme::ESchemeEntryType::Topic;
+        topic.CreatedAt.TxId = txId;
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvDescribePathResponse(
+            NYdb::NScheme::TDescribePathResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), topic)));
+    }
+
+    void DenyDescribe() {
+        Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(Proxy);
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+            NYdb::NTopic::TDescribeTopicResult(NYdb::TStatus(NYdb::EStatus::SCHEME_ERROR, {}), {})));
+    }
+
+    // Answers the listing that confirms a topic with the one created by the given tx.
+    void ListTopic(ui64 txId) {
+        const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvListDirectoryRequest>(Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(request->Get()->GetArgs()), "/Root");
+        NYdb::NScheme::TSchemeEntry parent;
+        parent.Type = NYdb::NScheme::ESchemeEntryType::SubDomain;
+        NYdb::NScheme::TSchemeEntry topic;
+        topic.Name = "topic";
+        topic.Type = NYdb::NScheme::ESchemeEntryType::Topic;
+        topic.CreatedAt.TxId = txId;
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvListDirectoryResponse(
+            NYdb::NScheme::TListDirectoryResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), parent, {topic})));
+    }
+
+    void ExpectDrop() {
+        Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
+    }
+
+    void Deny() {
+        Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
+        Reply(NYdb::EStatus::UNAUTHORIZED);
+    }
+
+    void CheckFinished() {
+        const auto result = Runtime.GrabEdgeEvent<TEvPrivate::TEvDropStreamResult>(Parent);
+        UNIT_ASSERT(result->Get()->IsSuccess());
     }
 
     void FinishWithMissingConsumer() {
@@ -790,6 +882,137 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         }, "nested destination topic creation and mirroring setup");
     }
 
+    void CheckNamedConsumerLifecycle(const TString& requestedName, const TString& name) {
+        TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        test.Start("localhost", false, requestedName);
+
+        const auto config = test.Config();
+        UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionConfig().GetMirrorFrom().GetConsumer(), name);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetReplicationSourceConsumer(), name);
+        UNIT_ASSERT_VALUES_EQUAL(config.ConsumersSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetConsumers(0).GetName(), "application");
+
+        const auto source = test.Source.GetDescription("/Root/src/topic")
+            .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        const auto* consumer = NPQ::GetConsumer(source, name);
+        UNIT_ASSERT(consumer);
+        UNIT_ASSERT(consumer->GetImportant());
+        UNIT_ASSERT(consumer->GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+        test.WaitMirror(false);
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
+        test.WaitMirror(true);
+        UNIT_ASSERT_VALUES_EQUAL(test.Destination.GetDescription("/Root/replication")
+            .GetPathDescription().GetReplicationDescription().GetConfig().GetConsumerName(), requestedName);
+        UNIT_ASSERT_VALUES_EQUAL(test.Config().GetPartitionConfig().GetMirrorFrom().GetConsumer(), name);
+        test.WriteAndReadBack("named-consumer", 0);
+
+        test.Exec("DROP ASYNC REPLICATION `/Root/replication`;");
+        const auto remaining = test.Source.GetDescription("/Root/src/topic")
+            .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT_VALUES_EQUAL(remaining.ConsumersSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(remaining.GetConsumers(0).GetName(), "application");
+        UNIT_ASSERT(!test.Config().GetPartitionConfig().HasMirrorFrom());
+    }
+
+    Y_UNIT_TEST_TWIN(NamedConsumerLifecycle, dashedName) {
+        const TString name = dashedName ? "replication-reader" : "replication_reader";
+        CheckNamedConsumerLifecycle(name, name);
+    }
+
+    Y_UNIT_TEST_TWIN(NormalizedConsumerLifecycle, nestedName) {
+        CheckNamedConsumerLifecycle(
+            nestedName ? "/shared/account/replication-reader/" : "/shared/replication_reader/",
+            nestedName ? "account@replication-reader" : "replication_reader");
+    }
+
+    Y_UNIT_TEST_TWIN(FederatedConsumerCleanup, nestedName) {
+        // The requested spelling differs from both the stored and public names.
+        // Cover shared consumers and account-scoped consumers (stored with '@').
+        const TString requestedName = nestedName ? "/shared/account/reader/" : "/shared/reader/";
+        const TString storedName = nestedName ? "account@reader" : "reader";
+        const TString publicName = nestedName ? "account/reader" : "shared/reader";
+        TTopicMirroringFixture test("localhost", false, nullptr, {},
+            TTopicMirroringFixture::EStart::Deferred, 1, true);
+        UNIT_ASSERT(!test.Source.GetRuntime().GetAppData().PQConfig.GetTopicsAreFirstClassCitizen());
+
+        test.Start("localhost", false, requestedName);
+        UNIT_ASSERT_VALUES_EQUAL(test.Config().GetPartitionConfig().GetMirrorFrom().GetConsumer(), storedName);
+
+        const auto source = test.Source.GetDescription("/Root/src/topic")
+            .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT_VALUES_EQUAL(source.ConsumersSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(source.GetConsumers(0).GetName(), storedName);
+        UNIT_ASSERT(source.GetConsumers(0).GetImportant());
+        UNIT_ASSERT(source.GetConsumers(0).GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+
+        // Verify the source really exposes federated names through the Topic API.
+        NYdb::NTopic::TTopicClient client(test.Source.GetDriver());
+        const auto described = client.DescribeTopic("/Root/src/topic").GetValueSync();
+        UNIT_ASSERT_C(described.IsSuccess(), described.GetIssues().ToString());
+        const auto& consumers = described.GetTopicDescription().GetConsumers();
+        UNIT_ASSERT_VALUES_EQUAL(consumers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(consumers[0].GetConsumerName(), publicName);
+
+        // Pausing preserves the source consumer; dropping the replication must remove it.
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+        test.WaitMirror(false);
+        const auto paused = test.Source.GetDescription("/Root/src/topic")
+            .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT(NPQ::GetConsumer(paused, storedName));
+
+        // A successful DROP alone is insufficient: cleanup treats NOT_FOUND as success.
+        // Inspect the source config to catch an important consumer left behind.
+        test.Exec("DROP ASYNC REPLICATION `/Root/replication`;");
+        const auto remaining = test.Source.GetDescription("/Root/src/topic")
+            .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT_VALUES_EQUAL(remaining.ConsumersSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(test.Destination.GetDescription("/Root/replication").GetSchemeStatus(),
+            NKikimrScheme::StatusPathDoesNotExist);
+        UNIT_ASSERT(!test.Config().GetPartitionConfig().HasMirrorFrom());
+    }
+
+    Y_UNIT_TEST_TWIN(NamedConsumerRejectsExistingConsumer, normalizedName) {
+        TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        NYdb::NTopic::TTopicClient sourceClient(test.Source.GetDriver());
+        const auto added = sourceClient.AlterTopic("/Root/src/topic", NYdb::NTopic::TAlterTopicSettings()
+            .BeginAddConsumer("reader").EndAddConsumer()).GetValueSync();
+        UNIT_ASSERT_C(added.IsSuccess(), added.GetIssues().ToString());
+        const auto before = test.Source.GetDescription("/Root/src/topic")
+            .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        const auto* originalConsumer = NPQ::GetConsumer(before, "reader");
+        UNIT_ASSERT(originalConsumer);
+
+        const TString requestedName = normalizedName ? "/shared/reader/" : "reader";
+        test.Exec(Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/src/topic` AS `/Root/topic`
+            WITH (ENDPOINT = '%s', DATABASE = '/Root', TOKEN = 'root@builtin',
+                CONSISTENCY_LEVEL = 'ROW', CONSUMER = '%s');)",
+            test.Source.GetEndpoint().c_str(), requestedName.c_str()));
+        NYdb::NReplication::TReplicationClient client(test.Destination.GetDriver());
+        TString error;
+        test.Wait([&] {
+            const auto result = test.Destination.RunCall([&] {
+                return client.DescribeReplication("/Root/replication").ExtractValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const auto& description = result.GetReplicationDescription();
+            if (description.GetState() != NYdb::NReplication::TReplicationDescription::EState::Error) {
+                return false;
+            }
+            error = description.GetErrorState().GetIssues().ToString();
+            return true;
+        }, "consumer name conflict");
+        UNIT_ASSERT_STRING_CONTAINS(error, "already exists in the source topic");
+        test.Exec("DROP ASYNC REPLICATION `/Root/replication`;");
+        const auto source = test.Source.GetDescription("/Root/src/topic")
+            .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT_VALUES_EQUAL(source.ConsumersSize(), before.ConsumersSize());
+        const auto* remainingConsumer = NPQ::GetConsumer(source, "reader");
+        UNIT_ASSERT(remainingConsumer);
+        UNIT_ASSERT_VALUES_EQUAL(remainingConsumer->SerializeAsString(), originalConsumer->SerializeAsString());
+    }
+
     Y_UNIT_TEST(DoesNotInheritSourceWriteMode) {
         for (const auto* mode : {"unavailable", "prohibited"}) {
             TTopicMirroringFixture test("localhost", false, nullptr, mode);
@@ -812,6 +1035,43 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.DenyAndWaitForRetry();
         test.CheckAmbiguousAbsence();
         test.FinishWithMissingConsumer();
+    }
+
+    Y_UNIT_TEST(CdcConsumerCleanupRequiresProvenAbsence) {
+        using ESource = TConsumerRemovalFixture::ECdcSource;
+        for (auto source : {ESource::MissingFeed, ESource::MissingTable, ESource::ReplacedTable}) {
+            TConsumerRemovalFixture test({}, true);
+            test.DenyAndWaitForRetry();
+            test.CheckCdcAbsence(source);
+        }
+    }
+
+    // A replacement at the source path does not hold the consumer: a denied alter of it does not stall cleanup.
+    Y_UNIT_TEST(ConsumerCleanupSkipsReplacementTopic) {
+        TConsumerRemovalFixture test("20");
+        test.DescribeTopic(20);
+        test.Deny();
+        test.Regrant();
+        test.DescribeTopic(40);
+        test.DescribePath(40);
+        test.CheckFinished();
+    }
+
+    // A stale describe of the previous topic is not taken for the followed one being gone.
+    Y_UNIT_TEST(ConsumerCleanupConfirmsStaleDescribe) {
+        TConsumerRemovalFixture test("40");
+        test.DescribeTopic(20);
+        test.DescribePath(40);
+        test.ExpectDrop();
+        test.FinishWithMissingConsumer();
+    }
+
+    // A replacement this account cannot describe is told apart by the listing.
+    Y_UNIT_TEST(ConsumerCleanupListsWhenTopicCannotBeDescribed) {
+        TConsumerRemovalFixture test("20");
+        test.DenyDescribe();
+        test.ListTopic(40);
+        test.CheckFinished();
     }
 
     Y_UNIT_TEST(ConsumerCleanupCanBeCancelledAfterFailure) {
@@ -900,16 +1160,23 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.Wait([&] { return DescribeTopicLag(env, "/Root/replication", "/Root/topic").has_value(); },
             "first consumer lag measurement");
         const auto controller = env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription().GetControllerId();
-        auto request = MakeHolder<TEvController::TEvDescribeReplication>();
-        env.GetPathId("/Root/replication").ToProto(request->Record.MutablePathId());
-        request->Record.SetIncludeStats(true);
-
         NActors::TBlockEvents<TEvPrivate::TEvDescribeTargetsResult> pending(runtime, [](const auto& ev) {
             return ev->HasEvent() && dynamic_cast<TEvPrivate::TEvDescribeTargetsResult*>(ev->GetBase());
         });
-        env.SendAsync(controller, std::move(request));
-        runtime.WaitFor("consumer lag result", [&] { return !pending.empty(); });
-        const auto& stats = pending.front()->Get()->Result;
+        for (ui32 attempt = 0;; ++attempt) {
+            auto request = MakeHolder<TEvController::TEvDescribeReplication>();
+            env.GetPathId("/Root/replication").ToProto(request->Record.MutablePathId());
+            request->Record.SetIncludeStats(true);
+            env.SendAsync(controller, std::move(request));
+            runtime.WaitFor("consumer lag result", [&] { return !pending.empty(); });
+            if (!pending.front()->Get()->Result->empty() || attempt == 10) {
+                break;
+            }
+            // Simulated time can reach the describer deadline before the wall-time gRPC describe returns.
+            pending.Unblock();
+            runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(env.GetSender());
+        }
+        const auto& stats = *pending.front()->Get()->Result;
         UNIT_ASSERT_VALUES_EQUAL(stats.size(), 1);
         UNIT_ASSERT(std::get<TEvPrivate::TEvDescribeTargetsResult::TTopicLagMs>(stats.begin()->second).has_value());
 
@@ -1033,8 +1300,14 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             const auto alter = [&](TReplication::EState state) {
                 TTopicMirrorSettings settings;
                 settings.Config->SetConsumer("replicator");
-                runtime.Register(CreateDstTopicAlterer(env.GetSender(), env.GetSchemeshardId("/Root"),
-                    1, 1, env.GetPathId("/Root/topic"), state, std::move(settings)));
+                runtime.Register(CreateDstTopicAlterer({
+                    .Parent = env.GetSender(),
+                    .SchemeShardId = env.GetSchemeshardId("/Root"),
+                    .ReplicationId = 1,
+                    .TargetId = 1,
+                    .DstPathId = env.GetPathId("/Root/topic"),
+                    .DesiredState = state,
+                }, std::move(settings)));
                 const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(env.GetSender());
                 UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
                 return env.GetDescription("/Root/topic").GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
@@ -1082,8 +1355,14 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         TTopicMirrorSettings settings;
         settings.Config->SetConsumer("replicator");
         auto& runtime = env.GetRuntime();
-        runtime.Register(CreateDstTopicAlterer(env.GetSender(), env.GetSchemeshardId("/Root"),
-            1, 1, env.GetPathId("/Root/topic"), TReplication::EState::Removing, std::move(settings)));
+        runtime.Register(CreateDstTopicAlterer({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root"),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .DstPathId = env.GetPathId("/Root/topic"),
+            .DesiredState = TReplication::EState::Removing,
+        }, std::move(settings)));
         const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(env.GetSender());
         UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
         const auto restored = env.GetDescription("/Root/topic").GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
@@ -1106,8 +1385,16 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         const TPathId destination(1, 2);
         TTopicMirrorSettings mirror;
         mirror.Config->SetConsumer("mirror");
-        const auto alterer = runtime.Register(CreateDstTopicAlterer(parent, destination.OwnerId,
-            1, 1, destination, TReplication::EState::Ready, std::move(mirror), true, TPathId(1, 3)));
+        const auto alterer = runtime.Register(CreateDstTopicAlterer({
+            .Parent = parent,
+            .SchemeShardId = destination.OwnerId,
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .DstPathId = destination,
+            .DesiredState = TReplication::EState::Ready,
+            .Switchover = true,
+            .ReplicationPathId = TPathId(1, 3),
+        }, std::move(mirror)));
 
         runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(allocator);
         NTxProxy::TTxProxyServices services;
@@ -1144,6 +1431,68 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionStrategy().GetMaxPartitionCount(), NPQ::MAX_TOPIC_PARTITIONS);
         UNIT_ASSERT(prepared.GetPartitionStrategy().GetPartitionStrategyType() == (HasStrategy
             ? NKikimrPQ::TPQTabletConfig::CAN_SPLIT : NKikimrPQ::TPQTabletConfig::DISABLED));
+    }
+
+    // A partition increase refused by a quota is reported instead of retried forever.
+    Y_UNIT_TEST(PartitionIncreaseOverQuotaIsReported) {
+        TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        const auto parent = runtime.AllocateEdgeActor();
+        const auto allocator = runtime.AllocateEdgeActor();
+        const auto pipeCache = runtime.AllocateEdgeActor();
+        runtime.RegisterService(MakeTxProxyID(), allocator);
+
+        const TPathId destination(1, 2);
+        TTopicMirrorSettings mirror;
+        mirror.Config->SetConsumer("mirror");
+        const auto alterer = runtime.Register(CreateDstTopicAlterer({
+            .Parent = parent,
+            .SchemeShardId = destination.OwnerId,
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .DstPathId = destination,
+            .DesiredState = TReplication::EState::Ready,
+            .PartitionCount = 4,
+        }, std::move(mirror)));
+        runtime.EnableScheduleForActor(alterer);
+
+        ui64 txId = 100;
+        const auto attempt = [&](const TString& reason) {
+            runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(allocator);
+            NTxProxy::TTxProxyServices services;
+            services.LeaderPipeCache = pipeCache;
+            runtime.Send(alterer, allocator, new TEvTxUserProxy::TEvAllocateTxIdResult(++txId, services, {}));
+
+            const auto describe = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
+            auto response = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+            response->Record.SetStatus(NKikimrScheme::StatusSuccess);
+            response->Record.SetPath("/Root/topic");
+            auto& description = *response->Record.MutablePathDescription();
+            description.MutableSelf()->SetName("topic");
+            auto* topic = description.MutablePersQueueGroup();
+            topic->SetTotalGroupCount(1);
+            topic->AddPartitions()->SetPartitionId(0);
+            topic->MutablePQTabletConfig()->SetReplicationSourceConsumer("mirror");
+            runtime.Send(new IEventHandle(alterer, pipeCache, response.Release(), 0, describe->Cookie));
+
+            const auto next = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
+            const auto& proposal = static_cast<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction&>(*next->Get()->Ev);
+            UNIT_ASSERT_VALUES_EQUAL(proposal.Record.GetTransaction(0).GetAlterPersQueueGroup().GetTotalGroupCount(), 4);
+            runtime.Send(new IEventHandle(alterer, pipeCache, new NSchemeShard::TEvSchemeShard::TEvModifySchemeTransactionResult(
+                NKikimrScheme::StatusResourceExhausted, txId, destination.OwnerId, reason)));
+        };
+
+        // A full SchemeShard in-flight limit clears by waiting: keep retrying past the quota cap.
+        for (ui32 i = 0; i <= 30; ++i) {
+            attempt("the limit of operations with tx type TxAlterPQGroup has been exceeded, limit: 10");
+        }
+        for (ui32 i = 0; i <= 30; ++i) {
+            attempt("data stream shards limit exceeded, limit: 1");
+        }
+
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(parent);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrScheme::StatusResourceExhausted);
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "data stream shards limit exceeded");
     }
 
     Y_UNIT_TEST_TWIN(SwitchoverClaimsLegacyDetachedTopic, PausedOwner) {

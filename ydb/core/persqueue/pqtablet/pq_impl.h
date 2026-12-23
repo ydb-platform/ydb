@@ -400,7 +400,7 @@ private:
     THolder<NTabletPipe::IClientCache> PipeClientCache;
     TMap<ui64, TActorId> PartitionWriteQuoters;
 
-    bool SubDomainOutOfSpace = false;
+    NKikimrPQ::TEvSubDomainStatus SubDomainStatus;
 
     void BeginWriteTxs(const TActorContext& ctx);
     void EndWriteTxs(const NKikimrClient::TResponse& resp,

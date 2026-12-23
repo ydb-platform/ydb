@@ -53,7 +53,7 @@ namespace {
                 out << "Allow: GET, POST\r\n";
             }
             out << "Connection: close\r\n\r\n" << text;
-            Reply(new NMon::TEvHttpInfoRes(out.Str(), Ev->Get()->SubRequestId, NMon::TEvHttpInfoRes::Custom));
+            Reply(NActors::NewEvent<NMon::TEvHttpInfoRes>(out.Str(), Ev->Get()->SubRequestId, NMon::TEvHttpInfoRes::Custom));
         }
 
         void ReplyForm() {
@@ -138,7 +138,7 @@ namespace {
     });
 })();
 )JS" << "</script>";
-            auto* response = new NMon::TEvHttpInfoRes(out.Str(), Ev->Get()->SubRequestId);
+            auto* response = NActors::NewEvent<NMon::TEvHttpInfoRes>(out.Str(), Ev->Get()->SubRequestId);
             response->Nonce = nonce;
             Reply(response);
         }
@@ -206,7 +206,7 @@ namespace {
         }
 
         void PassAway() override {
-            Send(NotifyId, new TEvents::TEvGone);
+            Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
             TActorBootstrapped::PassAway();
         }
 
@@ -261,7 +261,7 @@ namespace {
                 Items.push_back(std::move(item));
             }
             Deadline = TActivationContext::Now() + TDuration::Seconds(timeout);
-            Become(&TThis::StateFunc, Deadline, new TEvents::TEvWakeup);
+            Become(&TThis::StateFunc, Deadline, NActors::NewEvent<TEvents::TEvWakeup>());
             SendNext();
         }
 

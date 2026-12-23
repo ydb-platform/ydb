@@ -11,6 +11,7 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/html/pcdata
     library/cpp/lwtrace
     library/cpp/lwtrace/mon
     ydb/core/base

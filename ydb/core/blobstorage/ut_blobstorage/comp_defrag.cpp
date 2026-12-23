@@ -68,36 +68,40 @@ struct TTetsEnvBase {
         });
     }
 
-    ui64 AggregateVDiskCounters(const TString& subsystem, const TString& counter, std::unordered_map<TString, TString> labels = {}) {
+    ui64 AggregateVDiskCounters(const TString& subsystem, const TString& counter,
+            std::unordered_map<TString, TString> labels = {}, const TString& service = "vdisks") {
         return Env.AggregateVDiskCounters(
             "test", Env.Settings.NodeCount,
             GroupInfo->GetTotalVDisksNum(), GroupInfo->GroupID.GetRawId(),
-            PdiskLayout, subsystem, counter, labels
+            PdiskLayout, subsystem, counter, labels, service
         );
     }
 
     TMetrics GetMetrics() {
         TMetrics metrics;
+        const TString extendedService = "vdisks_extended";
 
         metrics.CompactionBytesRead = AggregateVDiskCounters("lsmhull", "LsmCompactionBytesRead");
         metrics.CompactionBytesWritten = AggregateVDiskCounters("lsmhull", "LsmCompactionBytesWritten");
-        metrics.DefragBytesRewritten = AggregateVDiskCounters("defrag", "DefragBytesRewritten");
+        metrics.DefragBytesRewritten = AggregateVDiskCounters("defrag", "DefragBytesRewritten", {}, extendedService);
 
         metrics.Level0 = AggregateVDiskCounters("levels", "NumItems", {{"level", "0"}});
-        metrics.Level1 = AggregateVDiskCounters("levels", "NumItems", {{"level", "1..8"}})
-                        + AggregateVDiskCounters("levels", "NumItems", {{"level", "9..16"}});
-        metrics.Level2 = AggregateVDiskCounters("levels", "NumItems", {{"level", "17"}});
-        metrics.Level3 = AggregateVDiskCounters("levels", "NumItems", {{"level", "18"}});
+        for (ui32 level = 1; level <= 16; ++level) {
+            metrics.Level1 += AggregateVDiskCounters("levels", "NumItems", {{"level", ToString(level)}}, extendedService);
+        }
+        metrics.Level2 = AggregateVDiskCounters("levels", "NumItems", {{"level", "17"}}, extendedService);
+        metrics.Level3 = AggregateVDiskCounters("levels", "NumItems", {{"level", "18"}}, extendedService);
 
         metrics.HugeUsedChunks = AggregateVDiskCounters("outofspace", "HugeUsedChunks");
         metrics.HugeChunksCanBeFreed = AggregateVDiskCounters("outofspace", "HugeChunksCanBeFreed");
-        metrics.HugeLockedChunks = AggregateVDiskCounters("outofspace", "HugeLockedChunks");
+        metrics.HugeLockedChunks = AggregateVDiskCounters("outofspace", "HugeLockedChunks", {}, extendedService);
 
         metrics.DskSpaceCurInplacedData = AggregateVDiskCounters("outofspace", "DskSpaceCurInplacedData");
         metrics.DskUsedBytes = AggregateVDiskCounters("outofspace", "DskUsedBytes");
         metrics.DskTotalBytes = AggregateVDiskCounters("outofspace", "DskTotalBytes");
 
-        metrics.SpaceInHugeChunksCouldBeFreedViaCompaction = AggregateVDiskCounters("defrag", "SpaceInHugeChunksCouldBeFreedViaCompaction");
+        metrics.SpaceInHugeChunksCouldBeFreedViaCompaction = AggregateVDiskCounters(
+            "defrag", "SpaceInHugeChunksCouldBeFreedViaCompaction", {}, extendedService);
 
         return metrics;
     }
@@ -194,7 +198,7 @@ struct TTetsEnvCompThrottler : TTetsEnvBase {
         ui32 tabletId = 1;
         auto& data = Data;
         auto id = TLogoBlobID(tabletId, 1, index, 0, data.size(), 0);
-        return std::make_unique<TEvBlobStorage::TEvPut>(id, data, TInstant::Max());
+        return NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(id, data, TInstant::Max());
     }
 
     TString Data;
@@ -350,7 +354,7 @@ Y_UNIT_TEST_SUITE(CompactionThrottler) {
             for (ui32 i = 0; i < env.GroupInfo->GetTotalVDisksNum(); ++i) {
                 const TActorId& vdiskId = env.GroupInfo->GetActorId(i);
                 auto waitingCompactionActorId = env.Env.Runtime->AllocateEdgeActor(vdiskId.NodeId());
-                env.Env.Runtime->Send(new IEventHandle(vdiskId, waitingCompactionActorId, TEvCompactVDisk::Create(EHullDbType::LogoBlobs, TEvCompactVDisk::EMode::FULL)), vdiskId.NodeId());
+                env.Env.Runtime->Send(IEventHandle::Create(vdiskId, waitingCompactionActorId, TEvCompactVDisk::Create(EHullDbType::LogoBlobs, TEvCompactVDisk::EMode::FULL)), vdiskId.NodeId());
                 TTestActorSystem::TEdgeActor *waitingCompactionActor = dynamic_cast<TTestActorSystem::TEdgeActor*>(env.Env.Runtime->GetActor(waitingCompactionActorId));
                 waitingCompactionActor->WaitForEvent(&waitingCompactions[waitingCompactionActorId]);
             }
@@ -463,7 +467,7 @@ struct TTestEnvCompDefragIndependent : TTetsEnvBase {
         ui32 tabletId = index % 2 + 1;
         auto& data = index % 100 < 10 ? DataLarge : DataSmall;
         auto id = TLogoBlobID(tabletId, 1, index, 0, data.size(), 0);
-        return std::make_unique<TEvBlobStorage::TEvPut>(id, data, TInstant::Max());
+        return NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(id, data, TInstant::Max());
     }
 
     TString DataSmall, DataLarge;
@@ -487,7 +491,7 @@ void DeleteHugeBlobsOfTablet(TTetsEnvBase& env, ui32 N, ui32 tabletId) {
     env.Env.Runtime->WrapInActorContext(env.Sender, [&] {
         SendToBSProxy(
             env.Sender, env.GroupInfo->GroupID,
-            new TEvBlobStorage::TEvCollectGarbage(
+            NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(
                 tabletId, 1, 1,
                 0, true, 1, Max<ui32>(),
                 keep.release(), nullptr, TInstant::Max(), true
@@ -532,7 +536,7 @@ struct TTestEnvFullChunkObsoleteRefs : TTetsEnvBase {
 
     std::unique_ptr<TEvBlobStorage::TEvPut> GetData(ui32 index) const override {
         auto id = TLogoBlobID(1, 1, index, 0, Data.size(), 0);
-        return std::make_unique<TEvBlobStorage::TEvPut>(id, Data, TInstant::Max());
+        return NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(id, Data, TInstant::Max());
     }
 
     void PutBlob(ui32 index) {
@@ -540,7 +544,7 @@ struct TTestEnvFullChunkObsoleteRefs : TTetsEnvBase {
         const TVDiskID& vdiskId = GroupInfo->GetVDiskId(0);
         Env.WithQueueId(vdiskId, NKikimrBlobStorage::EVDiskQueueId::PutTabletLog, [&](TActorId queueId) {
             const TActorId& edge = Env.Runtime->AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
-            Env.Runtime->Send(new IEventHandle(queueId, edge, new TEvBlobStorage::TEvVPut(TLogoBlobID(id, 1),
+            Env.Runtime->Send(IEventHandle::Create(queueId, edge, new TEvBlobStorage::TEvVPut(TLogoBlobID(id, 1),
                 TRope(Data), vdiskId, false, nullptr, TInstant::Max(), NKikimrBlobStorage::EPutHandleClass::TabletLog,
                 false)), queueId.NodeId());
             auto res = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVPutResult>(edge);
@@ -567,7 +571,7 @@ struct TTestEnvFullChunkObsoleteRefs : TTetsEnvBase {
         Env.Runtime->WrapInActorContext(sender, [&] {
             SendToBSProxy(
                 sender, GroupInfo->GroupID,
-                new TEvBlobStorage::TEvCollectGarbage(
+                NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(
                     1, 1, ++CollectGeneration,
                     0, true, 1, Max<ui32>(),
                     new TVector<TLogoBlobID>(std::move(keep)), nullptr, TInstant::Max(), true
@@ -583,7 +587,7 @@ struct TTestEnvFullChunkObsoleteRefs : TTetsEnvBase {
         Env.Runtime->WrapInActorContext(sender, [&] {
             SendToBSProxy(
                 sender, GroupInfo->GroupID,
-                new TEvBlobStorage::TEvCollectGarbage(
+                NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(
                     1, 1, ++CollectGeneration,
                     0, false, 0, 0,
                     nullptr, new TVector<TLogoBlobID>(std::move(doNotKeep)), TInstant::Max(), true
@@ -646,7 +650,7 @@ struct TTestEnvCompBroker {
                 TLogoBlobID blobId(1 + groupIdx, 1, i, 0, data.size(), 0);
                 Env.Runtime->WrapInActorContext(sender, [&] {
                     SendToBSProxy(sender, groupInfo->GroupID, 
-                        new TEvBlobStorage::TEvPut(blobId, data, TInstant::Max()));
+                        NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max()));
                 });
                 
                 auto res = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(sender, false);
@@ -786,7 +790,7 @@ Y_UNIT_TEST_SUITE(CompDefrag) {
             // Tablet 2 survives the GC above; check one huge and one inline blob.
             for (ui32 index : {3, 13}) {
                 auto put = env.GetData(index);
-                env.SendToDsProxy(new TEvBlobStorage::TEvGet(put->Id, 0, 0, TInstant::Max(),
+                env.SendToDsProxy(NActors::NewEvent<TEvBlobStorage::TEvGet>(put->Id, 0, 0, TInstant::Max(),
                     NKikimrBlobStorage::FastRead));
                 auto get = env.Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(env.Sender, false);
                 UNIT_ASSERT_VALUES_EQUAL(get->Get()->Status, NKikimrProto::OK);
@@ -1057,7 +1061,7 @@ Y_UNIT_TEST_SUITE(CompDefrag) {
         env.CollectDoNotKeep(std::move(deleteFromTargetChunks));
 
         const TActorId sender = env.Env.Runtime->AllocateEdgeActor(env.VDiskActorId.NodeId(), __FILE__, __LINE__);
-        env.Env.Runtime->Send(new IEventHandle(env.VDiskActorId, sender,
+        env.Env.Runtime->Send(IEventHandle::Create(env.VDiskActorId, sender,
             new TEvBlobStorage::TEvVDefrag(env.GroupInfo->GetVDiskId(0), false)), env.VDiskActorId.NodeId());
         auto res = env.Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVDefragResult>(sender);
         UNIT_ASSERT_VALUES_EQUAL(res->Get()->Record.GetStatus(), NKikimrProto::OK);
@@ -1248,8 +1252,7 @@ Y_UNIT_TEST_SUITE(CompDefrag) {
             for (ui32 j = 0; j < batchSize; ++j) {
                 auto ev = env.GetData(i * batchSize + j);
                 auto nextGenId = TLogoBlobID::Make(ev->Id.TabletID(), ev->Id.Generation() + 1, ev->Id.Step(), ev->Id.Channel(), ev->Id.BlobSize(), ev->Id.Cookie(), ev->Id.CrcMode());
-                auto nextGenEv = std::make_unique<TEvBlobStorage::TEvPut>(nextGenId, TRope(ev->Buffer).ConvertToString(), TInstant::Max());
-                env.SendToDsProxy(nextGenEv.release());
+                env.SendToDsProxy(NActors::NewEvent<TEvBlobStorage::TEvPut>(nextGenId, TRope(ev->Buffer).ConvertToString(), TInstant::Max()));
             }
             for (ui32 j = 0; j < batchSize; ++j) {
                 auto res = env.Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(env.Sender, false);
@@ -1378,7 +1381,7 @@ Y_UNIT_TEST_SUITE(CompDefrag) {
             for (ui32 i = 0; i < groupInfo->GetTotalVDisksNum(); ++i) {
                 const TActorId& vdiskId = groupInfo->GetActorId(i);
                 auto waitingCompactionActorId = env.Env.Runtime->AllocateEdgeActor(vdiskId.NodeId());
-                env.Env.Runtime->Send(new IEventHandle(vdiskId, waitingCompactionActorId, 
+                env.Env.Runtime->Send(IEventHandle::Create(vdiskId, waitingCompactionActorId,
                     TEvCompactVDisk::Create(EHullDbType::LogoBlobs, TEvCompactVDisk::EMode::FULL)), vdiskId.NodeId());
                 TTestActorSystem::TEdgeActor *waitingCompactionActor = 
                     dynamic_cast<TTestActorSystem::TEdgeActor*>(env.Env.Runtime->GetActor(waitingCompactionActorId));
@@ -1445,7 +1448,7 @@ Y_UNIT_TEST_SUITE(CompDefrag) {
             for (ui32 i = 0; i < groupInfo->GetTotalVDisksNum(); ++i) {
                 const TActorId& vdiskId = groupInfo->GetActorId(i);
                 auto waitingCompactionActorId = env.Env.Runtime->AllocateEdgeActor(vdiskId.NodeId());
-                env.Env.Runtime->Send(new IEventHandle(vdiskId, waitingCompactionActorId, 
+                env.Env.Runtime->Send(IEventHandle::Create(vdiskId, waitingCompactionActorId,
                     TEvCompactVDisk::Create(EHullDbType::LogoBlobs, TEvCompactVDisk::EMode::FULL)), vdiskId.NodeId());
                 TTestActorSystem::TEdgeActor *waitingCompactionActor = 
                     dynamic_cast<TTestActorSystem::TEdgeActor*>(env.Env.Runtime->GetActor(waitingCompactionActorId));
@@ -1503,8 +1506,8 @@ Y_UNIT_TEST_SUITE(CompDefrag) {
         const TActorId brokerId = MakeBlobStorageCompBrokerID();
 
         auto request = [&](const TActorId& owner, TCompactionPriority priority) {
-            env.Env.Runtime->Send(new IEventHandle(brokerId, owner,
-                new TEvCompactionTokenRequest(pdiskId, groupId, vdiskId, priority)), owner.NodeId());
+            env.Env.Runtime->Send(IEventHandle::Create(brokerId, owner,
+                NActors::NewEvent<TEvCompactionTokenRequest>(pdiskId, groupId, vdiskId, priority)), owner.NodeId());
         };
         auto receive = [&](const TActorId& owner) {
             auto result = env.Env.WaitForEdgeActorEvent<TEvCompactionTokenResult>(
@@ -1513,8 +1516,8 @@ Y_UNIT_TEST_SUITE(CompDefrag) {
             return result->Get()->Token;
         };
         auto release = [&](const TActorId& owner, TCompactionTokenId token) {
-            env.Env.Runtime->Send(new IEventHandle(brokerId, owner,
-                new TEvReleaseCompactionToken(pdiskId, groupId, vdiskId, token)), owner.NodeId());
+            env.Env.Runtime->Send(IEventHandle::Create(brokerId, owner,
+                NActors::NewEvent<TEvReleaseCompactionToken>(pdiskId, groupId, vdiskId, token)), owner.NodeId());
         };
 
         // Occupy the only token while all competing requests enter the queue.
@@ -1602,7 +1605,7 @@ Y_UNIT_TEST_SUITE(CompDefrag) {
 
         // Start compaction on group0 vdisk0
         auto edge0 = env.Env.Runtime->AllocateEdgeActor(group0VDisk0ActorId.NodeId());
-        env.Env.Runtime->Send(new IEventHandle(group0VDisk0ActorId, edge0, 
+        env.Env.Runtime->Send(IEventHandle::Create(group0VDisk0ActorId, edge0,
             TEvCompactVDisk::Create(EHullDbType::LogoBlobs, TEvCompactVDisk::EMode::FULL)), 
             group0VDisk0ActorId.NodeId());
         
@@ -1616,7 +1619,7 @@ Y_UNIT_TEST_SUITE(CompDefrag) {
         UNIT_ASSERT(blockedCommits.size() == 1);
         
         // Stop group0 vdisk0 actor to release compaction token
-        env.Env.Runtime->Send(new IEventHandle(TEvents::TSystem::PoisonPill, 0, group0VDisk0ActorId, {}, nullptr, 0), 
+        env.Env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::PoisonPill, 0, group0VDisk0ActorId, {}, nullptr, 0),
             group0VDisk0ActorId.NodeId());
         env.Env.Runtime->DestroyActor(edge0);
         env.Env.Sim(TDuration::Seconds(15));
@@ -1626,7 +1629,7 @@ Y_UNIT_TEST_SUITE(CompDefrag) {
         
         // Start compaction on group1 vdisk0
         auto edge1 = env.Env.Runtime->AllocateEdgeActor(group1VDisk0ActorId.NodeId());
-        env.Env.Runtime->Send(new IEventHandle(group1VDisk0ActorId, edge1, 
+        env.Env.Runtime->Send(IEventHandle::Create(group1VDisk0ActorId, edge1,
             TEvCompactVDisk::Create(EHullDbType::LogoBlobs, TEvCompactVDisk::EMode::FULL)), 
             group1VDisk0ActorId.NodeId());
         
@@ -1676,7 +1679,7 @@ Y_UNIT_TEST_SUITE(CompDefrag) {
         };
 
         auto edge0 = env.Env.Runtime->AllocateEdgeActor(group0VDisk0ActorId.NodeId());
-        env.Env.Runtime->Send(new IEventHandle(group0VDisk0ActorId, edge0, 
+        env.Env.Runtime->Send(IEventHandle::Create(group0VDisk0ActorId, edge0,
             TEvCompactVDisk::Create(EHullDbType::LogoBlobs, TEvCompactVDisk::EMode::FULL)), 
             group0VDisk0ActorId.NodeId());
         
@@ -1715,21 +1718,21 @@ Y_UNIT_TEST_SUITE(CompDefrag) {
         const TActorId brokerId = MakeBlobStorageCompBrokerID();
 
         const TActorId deadOwner = env.Env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
-        env.Env.Runtime->Send(new IEventHandle(brokerId, deadOwner,
-            new TEvCompactionTokenRequest(pdiskId, groupId, vdiskId, TCompactionPriority{1.0, false})), deadOwner.NodeId());
+        env.Env.Runtime->Send(IEventHandle::Create(brokerId, deadOwner,
+            NActors::NewEvent<TEvCompactionTokenRequest>(pdiskId, groupId, vdiskId, TCompactionPriority{1.0, false})), deadOwner.NodeId());
         env.Env.Runtime->DestroyActor(deadOwner);
         env.Env.Sim(TDuration::Seconds(1));
 
         const TActorId nextOwner = env.Env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
-        env.Env.Runtime->Send(new IEventHandle(brokerId, nextOwner,
-            new TEvCompactionTokenRequest(pdiskId, groupId, vdiskId, TCompactionPriority{1.0, false})), nextOwner.NodeId());
+        env.Env.Runtime->Send(IEventHandle::Create(brokerId, nextOwner,
+            NActors::NewEvent<TEvCompactionTokenRequest>(pdiskId, groupId, vdiskId, TCompactionPriority{1.0, false})), nextOwner.NodeId());
 
         auto result = env.Env.WaitForEdgeActorEvent<TEvCompactionTokenResult>(
             nextOwner, false, env.Env.Now() + TDuration::Seconds(30));
         UNIT_ASSERT_C(result, "expected the next owner to receive the token after an undelivered result");
 
-        env.Env.Runtime->Send(new IEventHandle(brokerId, nextOwner,
-            new TEvReleaseCompactionToken(pdiskId, groupId, vdiskId, true)), nextOwner.NodeId());
+        env.Env.Runtime->Send(IEventHandle::Create(brokerId, nextOwner,
+            NActors::NewEvent<TEvReleaseCompactionToken>(pdiskId, groupId, vdiskId, true)), nextOwner.NodeId());
     }
 
     Y_UNIT_TEST(CompactionContinuesWhenCompBrokerIsUnavailable) {
@@ -1766,7 +1769,7 @@ Y_UNIT_TEST_SUITE(CompDefrag) {
             TActivationContext::ActorSystem()->RegisterLocalService(MakeBlobStorageCompBrokerID(), TActorId());
         });
 
-        env.Env.Runtime->Send(new IEventHandle(vdiskActorId, edge,
+        env.Env.Runtime->Send(IEventHandle::Create(vdiskActorId, edge,
             TEvCompactVDisk::Create(EHullDbType::LogoBlobs, TEvCompactVDisk::EMode::FULL)),
             vdiskActorId.NodeId());
 
@@ -1845,7 +1848,7 @@ Y_UNIT_TEST_SUITE(CompDefrag) {
                 for (ui32 i = 0; i < 300; ++i) {
                     const TLogoBlobID id(1 + groupIdx, 1 + round, i, 0, data.size(), 0);
                     env.Runtime->WrapInActorContext(writer, [&] {
-                        SendToBSProxy(writer, groupId, new TEvBlobStorage::TEvPut(id, data, TInstant::Max()));
+                        SendToBSProxy(writer, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max()));
                     });
                     auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(writer, false);
                     UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
@@ -1869,7 +1872,7 @@ Y_UNIT_TEST_SUITE(CompDefrag) {
             for (ui32 i = 0; i < info->GetTotalVDisksNum(); ++i) {
                 const TActorId vdiskActorId = info->GetActorId(i);
                 const TActorId edge = env.Runtime->AllocateEdgeActor(vdiskActorId.NodeId(), __FILE__, __LINE__);
-                env.Runtime->Send(new IEventHandle(vdiskActorId, edge,
+                env.Runtime->Send(IEventHandle::Create(vdiskActorId, edge,
                     TEvCompactVDisk::Create(EHullDbType::LogoBlobs, TEvCompactVDisk::EMode::FULL)), vdiskActorId.NodeId());
                 auto *edgeActor = dynamic_cast<TTestActorSystem::TEdgeActor*>(env.Runtime->GetActor(edge));
                 edgeActor->WaitForEvent(&waiting[edge]);

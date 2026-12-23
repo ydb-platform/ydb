@@ -46,7 +46,7 @@ TFuture<void> TSchemafulWriter::Close()
 
 bool TSchemafulWriter::Write(TRange<TUnversionedRow> rows)
 {
-    if (!Result_.IsSet() || !Result_.GetOrCrash().IsOK()) {
+    if (!Result_.IsSetOK()) {
         return false;
     }
 
@@ -127,7 +127,7 @@ bool TSchemafulWriter::Write(TRange<TUnversionedRow> rows)
         return false;
     }
 
-    return Result_.IsSet() && Result_.GetOrCrash().IsOK();
+    return Result_.IsSetOK();
 }
 
 TFuture<void> TSchemafulWriter::GetReadyEvent()

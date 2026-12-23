@@ -84,7 +84,7 @@ public:
     }
 };
 
-class TGranuleOptimizerLoading: public ITxReader {
+class TRegisterActivePortions: public ITxReader {
 private:
     using TBase = ITxReader;
     TGranuleMeta* Self = nullptr;
@@ -96,7 +96,7 @@ private:
     virtual bool DoExecute(NTabletFlatExecutor::TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) override;
 
 public:
-    TGranuleOptimizerLoading(const TString& name, TGranuleMeta* self)
+    TRegisterActivePortions(const TString& name, TGranuleMeta* self)
         : TBase(name)
         , Self(self)
     {

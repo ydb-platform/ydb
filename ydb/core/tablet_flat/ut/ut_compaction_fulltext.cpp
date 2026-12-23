@@ -5,6 +5,7 @@
 #include <ydb/core/tablet_flat/test/libs/rows/cook.h>
 
 #include <ydb/core/tablet_flat/flat_ops_compact.h>
+#include <ydb/core/tablet_flat/flat_part_iter.h>
 #include <ydb/core/tablet_flat/flat_scan_feed.h>
 
 #include <ydb/core/base/fulltext.h>
@@ -186,10 +187,11 @@ namespace {
             return EScan::Feed;
         }
 
-        EScan Feed(const TRow &row, ui64 txId) override {
-            auto res = Deltas.try_emplace(txId, row);
+        EScan Feed(const TRow &row, ui64 txId, ui32 savepointSeqNum) override {
+            const NTabletFlatExecutor::TCompactDeltaKey key(txId, savepointSeqNum);
+            auto res = Deltas.try_emplace(key, row);
             if (res.second) {
-                DeltasOrder.emplace_back(txId);
+                DeltasOrder.emplace_back(key);
             } else if (!res.first->second.IsFinalized()) {
                 res.first->second.Merge(row);
             }
@@ -236,8 +238,8 @@ namespace {
         TIntrusivePtr<TPartWriter> Writer;
         THolder<NTabletFlatExecutor::TCompactCfg> CompactCfg;
         std::unique_ptr<NTabletFlatExecutor::TFulltextCompact> FtState;
-        THashMap<ui64, TRow> Deltas;
-        TSmallVec<ui64> DeltasOrder;
+        THashMap<NTabletFlatExecutor::TCompactDeltaKey, TRow> Deltas;
+        TSmallVec<NTabletFlatExecutor::TCompactDeltaKey> DeltasOrder;
         bool IsLocked = false;
     };
 
@@ -312,6 +314,34 @@ namespace {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TFulltextCompaction) {
+
+    Y_UNIT_TEST(ReplayUncommittedSavepointDeltas) {
+        auto lay = MakeFulltextLayout();
+        const auto older = MakeSegment({1, 3});
+        const auto newer = MakeSegment({2, 3});
+        constexpr ui64 txId = 123;
+        auto part = TPartCook(lay, { false, 4096 })
+            .Delta(txId, 2).AddN(TString("hello"), 100_u64, 3_u64, true, newer)
+            .Delta(txId, 1).AddN(TString("hello"), 100_u64, 3_u64, true, older)
+            .Finish();
+
+        auto result = TFulltextCompaction(true).Do(part, TRowVersion::Min());
+        TTestEnv env;
+        TPartIter it(result.Lone().Get(), {TagSegment}, result.Scheme->Keys, &env);
+        auto checkDelta = [&](ui32 seqNum, const TString& segment) {
+            UNIT_ASSERT(it.IsDelta());
+            UNIT_ASSERT_VALUES_EQUAL(it.GetDeltaTxId(), txId);
+            UNIT_ASSERT_VALUES_EQUAL(it.GetDeltaSavepointSeqNum(), seqNum);
+            TRowState row(1);
+            it.ApplyDelta(row);
+            UNIT_ASSERT_VALUES_EQUAL(row.Get(0).AsBuf(), segment);
+        };
+        UNIT_ASSERT_VALUES_EQUAL(it.Seek(0), EReady::Data);
+        checkDelta(2, newer);
+        UNIT_ASSERT_VALUES_EQUAL(it.SkipDelta(), EReady::Data);
+        checkDelta(1, older);
+        UNIT_ASSERT_VALUES_EQUAL(it.SkipDelta(), EReady::Gone);
+    }
 
     Y_UNIT_TEST(NonFinalAddedOnly) {
         auto lay = MakeFulltextLayout();
@@ -854,12 +884,12 @@ Y_UNIT_TEST_SUITE(TFulltextCompaction) {
         auto segRemoved = MakeSegment({5});
         auto part1 = NTest::TPartCook(lay, { false, 4096 }, {}, TEpoch::FromIndex(1))
             .Ver({100, 1}).AddN(TString("hello"), 25_u64, 30_u64, false, segRemoved)
-            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 10_u64, true, seg1)
-            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 30_u64, true, seg2)
+            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>(), 10_u64, true, seg1)
+            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>(), 30_u64, true, seg2)
             .Finish();
         auto seg3 = MakeSegment({11, 20});
         auto part2 = NTest::TPartCook(lay, { false, 4096 }, {}, TEpoch::FromIndex(2))
-            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 20_u64, true, seg3)
+            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>(), 20_u64, true, seg3)
             .Finish();
 
         auto partial = TFulltextCompaction(false /* non-final */).Do(part1, {100, 1});
@@ -906,8 +936,8 @@ Y_UNIT_TEST_SUITE(TFulltextCompaction) {
         auto part = NTest::TPartCook(lay, { false, 4096 })
             // non-mergeable update, so only gen==max keys are left for the merge
             .Ver({101, 1}).AddN(TString("hello"), 40_u64, 20_u64, true, segDelta)
-            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 5_u64, true, seg1)
-            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 30_u64, true, seg2)
+            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>(), 5_u64, true, seg1)
+            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>(), 30_u64, true, seg2)
             .Finish();
 
         auto result = TFulltextCompaction(false /* non-final */).Do(part, {100, 1});
@@ -942,7 +972,7 @@ Y_UNIT_TEST_SUITE(TFulltextCompaction) {
         auto seg2 = MakeSegment({11, 20});
         auto part = NTest::TPartCook(lay, { false, 4096 })
             .Ver({100, 1}).AddN(TString("hello"), 30_u64, 20_u64, true, seg2)
-            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 10_u64, true, seg1)
+            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>(), 10_u64, true, seg1)
             .Finish();
 
         auto result = TFulltextCompaction(false /* non-final */).Do(part, {100, 1});
@@ -971,7 +1001,7 @@ Y_UNIT_TEST_SUITE(TFulltextCompaction) {
         auto part1 = NTest::TPartCook(lay, { false, 4096 }, {}, TEpoch::FromIndex(1))
             .Ver({100, 1}).AddN(TString("hello"), 20_u64, 3000_u64, true, segAdded)
             .Ver({100, 1}).AddN(TString("hello"), 30_u64, 40_u64, false, segRemoved)
-            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 40_u64, true, segBase)
+            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>(), 40_u64, true, segBase)
             .Finish();
 
         // MaxSegment = 3 mimics the production 10000-document split
@@ -999,7 +1029,7 @@ Y_UNIT_TEST_SUITE(TFulltextCompaction) {
         auto segDelta = MakeSegment({40});
         auto part2 = NTest::TPartCook(lay, { false, 4096 }, {}, TEpoch::FromIndex(2))
             .Ver({100, 1}).AddN(TString("hello"), 10_u64, 40_u64, true, segDelta)
-            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 1500_u64, true, segLate)
+            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>(), 1500_u64, true, segLate)
             .Finish();
 
         // After the import (KeepEraseMarkers is reset) a final compaction produces one consistent segment

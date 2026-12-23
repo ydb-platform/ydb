@@ -77,7 +77,7 @@ TString DoTestCase(TBlobStorageGroupType::EErasureSpecies erasure, const std::ve
     {
         TActorId edge = env.Runtime->AllocateEdgeActor(1);
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(id, data, TInstant::Max(),
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max(),
                 NKikimrBlobStorage::TabletLog, TEvBlobStorage::TEvPut::TacticMaxThroughput));
         });
         auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge);
@@ -95,7 +95,7 @@ TString DoTestCase(TBlobStorageGroupType::EErasureSpecies erasure, const std::ve
         ev->AddExtremeQuery(id, 0, 0);
         const TActorId& queueId = queues[i];
         const TActorId& edge = env.Runtime->AllocateEdgeActor(queueId.NodeId());
-        env.Runtime->Send(new IEventHandle(queueId, edge, ev.release()), queueId.NodeId());
+        env.Runtime->Send(IEventHandle::Create(queueId, edge, ev.release()), queueId.NodeId());
         const bool inserted = edges.insert(edge).second;
         Y_ABORT_UNLESS(inserted);
     }
@@ -132,7 +132,7 @@ TString DoTestCase(TBlobStorageGroupType::EErasureSpecies erasure, const std::ve
     {
         TActorId edge = env.Runtime->AllocateEdgeActor(1);
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvCollectGarbage(id.TabletID(), 1, 0, id.Channel(),
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(id.TabletID(), 1, 0, id.Channel(),
                 true, id.Generation(), Max<ui32>(), new TVector<TLogoBlobID>(1, id), nullptr, TInstant::Max(), false));
         });
         auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCollectGarbageResult>(edge);
@@ -142,7 +142,7 @@ TString DoTestCase(TBlobStorageGroupType::EErasureSpecies erasure, const std::ve
     auto checkBlob = [&] {
         TActorId edge = env.Runtime->AllocateEdgeActor(cleanNodeId);
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(),
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
                 NKikimrBlobStorage::EGetHandleClass::FastRead));
         });
         auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge);
@@ -165,7 +165,7 @@ TString DoTestCase(TBlobStorageGroupType::EErasureSpecies erasure, const std::ve
             auto query = std::make_unique<TEvBlobStorage::TEvVGetBarrier>(groupInfo->GetVDiskId(i), TKeyBarrier::First(),
                 TKeyBarrier::Inf(), nullptr, true);
             const TActorId& edge = env.Runtime->AllocateEdgeActor(queueId.NodeId());
-            env.Runtime->Send(new IEventHandle(queueId, edge, query.release()), edge.NodeId());
+            env.Runtime->Send(IEventHandle::Create(queueId, edge, query.release()), edge.NodeId());
             const bool inserted = edges.insert(edge).second;
             Y_ABORT_UNLESS(inserted);
         }
@@ -250,7 +250,7 @@ TString DoTestCase(TBlobStorageGroupType::EErasureSpecies erasure, const std::ve
 
     if (detainReplication) {
         ui64 vdisksWithStuckRepl = env.AggregateVDiskCounters(env.StoragePoolName, nodeCount, nodeCount,
-                groupId, pdiskLayout, "repl", "ReplMadeNoProgress", {}, false);
+                groupId, pdiskLayout, "repl", "ReplMadeNoProgress");
         UNIT_ASSERT_VALUES_UNEQUAL(vdisksWithStuckRepl, 0);
         env.Runtime->FilterFunction = {};
         for (auto& [nodeId, ev] : detainedMsgs) {
@@ -259,7 +259,7 @@ TString DoTestCase(TBlobStorageGroupType::EErasureSpecies erasure, const std::ve
         checkBlob();
         env.Sim(TDuration::Minutes(360));
         vdisksWithStuckRepl = env.AggregateVDiskCounters(env.StoragePoolName, nodeCount, nodeCount,
-                groupId, pdiskLayout, "repl", "ReplMadeNoProgress", {}, false);
+                groupId, pdiskLayout, "repl", "ReplMadeNoProgress");
         UNIT_ASSERT_VALUES_EQUAL(vdisksWithStuckRepl, 0);
     }
 
@@ -429,7 +429,7 @@ void DoPhantomWithOfflineDataCenterTest(EPhantomScenario scenario) {
         const TActorId queueId = env.CreateQueueActor(vdiskId, NKikimrBlobStorage::EVDiskQueueId::PutTabletLog, 0);
         const TActorId edge = env.Runtime->AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
         const ui32 partId = groupInfo->GetIdxInSubgroup(vdiskId, id.Hash()) + 1; // main replica stores its own part
-        env.Runtime->Send(new IEventHandle(queueId, edge, new TEvBlobStorage::TEvVPut(TLogoBlobID(id, partId),
+        env.Runtime->Send(IEventHandle::Create(queueId, edge, new TEvBlobStorage::TEvVPut(TLogoBlobID(id, partId),
             TRope(data), vdiskId, false, nullptr, TInstant::Max(), NKikimrBlobStorage::TabletLog, false)),
             edge.NodeId());
         auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVPutResult>(edge, false);
@@ -440,7 +440,7 @@ void DoPhantomWithOfflineDataCenterTest(EPhantomScenario scenario) {
     {
         const TActorId edge = env.Runtime->AllocateEdgeActor(readerNodeId, __FILE__, __LINE__);
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvCollectGarbage(id.TabletID(), 1, 0, id.Channel(),
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(id.TabletID(), 1, 0, id.Channel(),
                 true, id.Generation(), Max<ui32>(), new TVector<TLogoBlobID>(1, id), nullptr, TInstant::Max(), false));
         });
         auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCollectGarbageResult>(edge);
@@ -502,7 +502,7 @@ void DoPhantomWithOfflineDataCenterTest(EPhantomScenario scenario) {
     auto read = [&] {
         const TActorId edge = env.Runtime->AllocateEdgeActor(readerNodeId, __FILE__, __LINE__);
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(),
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
                 NKikimrBlobStorage::EGetHandleClass::FastRead));
         });
         auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge);
@@ -536,7 +536,7 @@ void DoPhantomWithOfflineDataCenterTest(EPhantomScenario scenario) {
             }
             // nothing is expected in response, so pipe notifications go to the sink
             const TActorId sink = env.Runtime->Register(new TEventSink, env.Settings.ControllerNodeId);
-            env.Runtime->SendToPipe(env.TabletId, sink, new TEvFeatureFlags::TEvChanged, 0,
+            env.Runtime->SendToPipe(env.TabletId, sink, NActors::NewEvent<TEvFeatureFlags::TEvChanged>(), 0,
                 TTestActorSystem::GetPipeConfigWithRetries());
         };
 
@@ -753,7 +753,7 @@ Y_UNIT_TEST_SUITE(ReplicationSpace) {
             double occupancy;
             bool isReplicated;
             ctx.Env->WithQueueId(vdiskId, NKikimrBlobStorage::EVDiskQueueId::PutTabletLog, [&](TActorId queueId) {
-                ctx.Env->Runtime->Send(new IEventHandle(queueId, ctx.Edge, new TEvBlobStorage::TEvVStatus()), queueId.NodeId());
+                ctx.Env->Runtime->Send(IEventHandle::Create(queueId, ctx.Edge, new TEvBlobStorage::TEvVStatus()), queueId.NodeId());
                 auto res = ctx.Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvVStatusResult>(ctx.Edge, false, TInstant::Max());
                 occupancy = 1 - res->Get()->Record.GetApproximateFreeSpaceShare();
                 isReplicated = res->Get()->Record.GetReplicated();

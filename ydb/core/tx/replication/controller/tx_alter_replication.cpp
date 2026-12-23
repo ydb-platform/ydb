@@ -30,7 +30,7 @@ bool HasRelevantTransferConfigChanges(
             != nextSpecific.GetBatching().GetFlushIntervalMilliSeconds();
 }
 
-void ApplyDesiredState(TReplication& replication, TReplication::EState desiredState) {
+std::optional<TString> ApplyDesiredState(TReplication& replication, TReplication::EState desiredState) {
     switch (desiredState) {
     case TReplication::EState::Ready:
         return replication.Resume();

@@ -7,6 +7,8 @@
 
 #include <util/generic/vector.h>
 
+#include <tuple>
+
 namespace NKikimr::NReplication::NController {
 
 Y_UNIT_TEST_SUITE(ReplicationStatus) {
@@ -22,7 +24,7 @@ Y_UNIT_TEST_SUITE(ReplicationStatus) {
             std::make_shared<TTargetTable::TTableConfig>("/Root/" + name, "/Root/replica_" + name)));
     }
 
-    Y_UNIT_TEST(ShouldFollowStateFields) {
+    Y_UNIT_TEST(ShouldRestoreFromStateFields) {
         struct TCase {
             EState State;
             EState DesiredState;
@@ -33,7 +35,7 @@ Y_UNIT_TEST_SUITE(ReplicationStatus) {
             {EState::Ready, EState::Ready, false, EStatus::Running},
             {EState::Ready, EState::Ready, true, EStatus::Running},
             {EState::Paused, EState::Ready, false, EStatus::Running},
-            {EState::Paused, EState::Ready, true, EStatus::Paused},
+            {EState::Paused, EState::Ready, true, EStatus::Running},
             {EState::Ready, EState::Paused, false, EStatus::PauseInitiated},
             {EState::Ready, EState::Paused, true, EStatus::PauseInitiated},
             {EState::Paused, EState::Paused, false, EStatus::Paused},
@@ -108,7 +110,7 @@ Y_UNIT_TEST_SUITE(ReplicationStatus) {
         UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), EStatus::Running);
     }
 
-    Y_UNIT_TEST(ShouldKeepRequestWhenRecoversFromFailure) {
+    Y_UNIT_TEST(ShouldAcceptCommandAfterRecoveryFromFailure) {
         // given
         const auto replication = MakeReplication();
         replication->Finish();
@@ -119,6 +121,7 @@ Y_UNIT_TEST_SUITE(ReplicationStatus) {
 
         // when
         replication->RecoverFromFailure();
+        replication->Finish();
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), EStatus::Finishing);
@@ -136,6 +139,55 @@ Y_UNIT_TEST_SUITE(ReplicationStatus) {
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), EStatus::Paused);
+    }
+
+    Y_UNIT_TEST(ShouldRejectPauseAndResumeAfterDone) {
+        for (const auto& [state, deferredAlter, status] : TVector<std::tuple<EState, bool, EStatus>>{
+            {EState::Ready, true, EStatus::DoneInitiated},
+            {EState::Ready, false, EStatus::Finishing},
+            {EState::Done, false, EStatus::Done},
+        }) {
+            // given
+            const auto replication = MakeReplication();
+            replication->Restore(state, EState::Done, deferredAlter, {});
+
+            // when, then
+            UNIT_ASSERT(replication->Pause());
+            UNIT_ASSERT(replication->Resume());
+            UNIT_ASSERT(!replication->Finish());
+            UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), status);
+        }
+    }
+
+    Y_UNIT_TEST(ShouldRejectEverythingWhileRemoving) {
+        // given
+        const auto replication = MakeReplication();
+        replication->Remove();
+
+        // when
+        const auto error = replication->RegisterFailure("failure");
+
+        // then
+        UNIT_ASSERT(error);
+        UNIT_ASSERT_VALUES_EQUAL(*error, "Cannot change replication status from Removing to Error");
+        UNIT_ASSERT(replication->RecoverFromFailure());
+        UNIT_ASSERT(replication->Pause());
+        UNIT_ASSERT(replication->Resume());
+        UNIT_ASSERT(replication->Finish());
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetStatus(), EStatus::Removing);
+    }
+
+    Y_UNIT_TEST(ShouldChangeStateFieldsEvenWhenStatusIsRejected) {
+        // given
+        const auto replication = MakeReplication();
+        replication->Remove();
+
+        // when
+        replication->RegisterFailure("failure");
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetState(), EState::Error);
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetIssue(), "failure");
     }
 
     Y_UNIT_TEST(ShouldForgetDeferredAlterWhenRemoved) {

@@ -225,16 +225,16 @@ public:
     const NKikimrReplication::TReplicationConfig& GetConfig() const;
 
     void Restore(EState state, EState desiredState, bool deferredAlter, const TString& issue);
-    void Pause();
-    void Resume();
-    void Finish();
+    std::optional<TString> Pause();
+    std::optional<TString> Resume();
+    std::optional<TString> Finish();
+    std::optional<TString> RegisterFailure(const TString& issue);
+    std::optional<TString> RecoverFromFailure();
+    std::optional<TString> RecoverPausedFromFailure();
     void Remove();
     void DeferAlter();
     void ResumeDeferredAlter();
     bool CompleteAlter();
-    void RegisterFailure(const TString& issue);
-    void RecoverFromFailure();
-    void RecoverPausedFromFailure();
 
     EStatus GetStatus() const;
     EState GetState() const;

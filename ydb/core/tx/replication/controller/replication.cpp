@@ -531,7 +531,6 @@ public:
     void SetState(EState state, TString issue = {}) {
         State = state;
         Issue = TruncatedIssue(issue);
-        UpdateStatus();
     }
 
     void SetDesiredState(EState state) {
@@ -541,33 +540,27 @@ public:
             ++CredentialsRevision;
         }
         DesiredState = state;
-        UpdateStatus();
     }
 
-    void SetDeferredAlter(bool value) {
-        DeferredAlter = value;
-        UpdateStatus();
-    }
-
-    bool CompleteAlter() {
-        if ((State != EState::Ready && State != EState::Paused) || !PendingAlterTargets.empty()) {
-            return false;
+    std::optional<TString> ChangeStatus(EStatus status, std::initializer_list<EStatus> allowedFrom) {
+        if (Status == status) {
+            return std::nullopt;
         }
-        SetState(DesiredState);
-        return true;
+        if (std::find(allowedFrom.begin(), allowedFrom.end(), Status) == allowedFrom.end()) {
+            return TStringBuilder() << "Cannot change replication status from " << Status << " to " << status;
+        }
+        Status = status;
+        return std::nullopt;
     }
 
-    void UpdateStatus() {
+    EStatus DetermineStatus() const {
         switch (State) {
         case EState::Done:
-            Status = EStatus::Done;
-            return;
+            return EStatus::Done;
         case EState::Removing:
-            Status = EStatus::Removing;
-            return;
+            return EStatus::Removing;
         case EState::Error:
-            Status = EStatus::Error;
-            return;
+            return EStatus::Error;
         case EState::Ready:
         case EState::Paused:
             break;
@@ -575,17 +568,34 @@ public:
 
         switch (DesiredState) {
         case EState::Done:
-            Status = DeferredAlter ? EStatus::DoneInitiated : EStatus::Finishing;
-            return;
+            return DeferredAlter ? EStatus::DoneInitiated : EStatus::Finishing;
         case EState::Paused:
-            Status = State == EState::Paused ? EStatus::Paused : EStatus::PauseInitiated;
-            return;
+            return State == EState::Paused ? EStatus::Paused : EStatus::PauseInitiated;
         case EState::Ready:
         case EState::Removing:
         case EState::Error:
-            Status = State == EState::Paused && DeferredAlter ? EStatus::Paused : EStatus::Running;
-            return;
+            break;
         }
+        return EStatus::Running;
+    }
+
+    std::optional<TString> RegisterFailure(const TString& issue) {
+        SetState(EState::Error, issue);
+        return ChangeStatus(EStatus::Error, {EStatus::Running, EStatus::PauseInitiated, EStatus::Paused,
+            EStatus::DoneInitiated, EStatus::Finishing});
+    }
+
+    bool CompleteAlter() {
+        if ((State != EState::Ready && State != EState::Paused) || !PendingAlterTargets.empty()) {
+            return false;
+        }
+        SetState(DesiredState);
+        if (Status == EStatus::PauseInitiated) {
+            Status = EStatus::Paused;
+        } else if (Status == EStatus::DoneInitiated || Status == EStatus::Finishing) {
+            Status = EStatus::Done;
+        }
+        return true;
     }
 
     static void KeepResourceId(
@@ -664,7 +674,7 @@ public:
     }
 
     void ErrorState(TString issue) {
-        SetState(EState::Error, issue);
+        RegisterFailure(issue);
     }
 
     void MarkLateTarget(ui64 targetId) {
@@ -918,52 +928,71 @@ const TString& TReplication::GetDatabase() const {
 void TReplication::Restore(EState state, EState desiredState, bool deferredAlter, const TString& issue) {
     Impl->SetState(state, issue);
     Impl->SetDesiredState(desiredState);
-    Impl->SetDeferredAlter(deferredAlter);
+    Impl->DeferredAlter = deferredAlter;
+    Impl->Status = Impl->DetermineStatus();
 }
 
-void TReplication::Pause() {
+std::optional<TString> TReplication::Pause() {
     Impl->SetDesiredState(EState::Paused);
+    if (Impl->Status == EStatus::Paused) {
+        return std::nullopt;
+    }
+    return Impl->ChangeStatus(EStatus::PauseInitiated, {EStatus::Running});
 }
 
-void TReplication::Resume() {
+std::optional<TString> TReplication::Resume() {
     Impl->SetDesiredState(EState::Ready);
+    return Impl->ChangeStatus(EStatus::Running, {EStatus::PauseInitiated, EStatus::Paused});
 }
 
-void TReplication::Finish() {
+std::optional<TString> TReplication::Finish() {
     Impl->SetDesiredState(EState::Done);
+    if (Impl->Status == EStatus::DoneInitiated || Impl->Status == EStatus::Done) {
+        return std::nullopt;
+    }
+    return Impl->ChangeStatus(EStatus::Finishing, {EStatus::Running, EStatus::PauseInitiated, EStatus::Paused});
+}
+
+std::optional<TString> TReplication::RegisterFailure(const TString& issue) {
+    return Impl->RegisterFailure(issue);
+}
+
+std::optional<TString> TReplication::RecoverFromFailure() {
+    if (Impl->State == EState::Error) {
+        Impl->SetState(EState::Ready);
+    }
+    return Impl->ChangeStatus(EStatus::Running, {EStatus::Error});
+}
+
+std::optional<TString> TReplication::RecoverPausedFromFailure() {
+    if (Impl->State == EState::Error) {
+        Impl->SetState(EState::Paused);
+    }
+    return Impl->ChangeStatus(EStatus::Paused, {EStatus::Error});
 }
 
 void TReplication::Remove() {
-    Impl->SetDeferredAlter(false);
+    Impl->DeferredAlter = false;
     Impl->SetState(EState::Removing);
+    Impl->Status = EStatus::Removing;
 }
 
 void TReplication::DeferAlter() {
-    Impl->SetDeferredAlter(true);
+    Impl->DeferredAlter = true;
+    if (Impl->Status == EStatus::Finishing) {
+        Impl->Status = EStatus::DoneInitiated;
+    }
 }
 
 void TReplication::ResumeDeferredAlter() {
-    Impl->SetDeferredAlter(false);
+    Impl->DeferredAlter = false;
+    if (Impl->Status == EStatus::DoneInitiated) {
+        Impl->Status = EStatus::Finishing;
+    }
 }
 
 bool TReplication::CompleteAlter() {
     return Impl->CompleteAlter();
-}
-
-void TReplication::RegisterFailure(const TString& issue) {
-    Impl->SetState(EState::Error, issue);
-}
-
-void TReplication::RecoverFromFailure() {
-    if (Impl->State == EState::Error) {
-        Impl->SetState(EState::Ready);
-    }
-}
-
-void TReplication::RecoverPausedFromFailure() {
-    if (Impl->State == EState::Error) {
-        Impl->SetState(EState::Paused);
-    }
 }
 
 TReplication::EStatus TReplication::GetStatus() const {

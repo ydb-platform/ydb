@@ -1,5 +1,6 @@
 # Change database owner
 
+<<<<<<< HEAD
 {% if feature_flags.enable_alter_database == false %}
 {% note warning "Experimental feature" %}
 
@@ -7,6 +8,9 @@ This feature is under development and is disabled by default by the [`enable_alt
 
 {% endnote %}
 {% endif %}
+=======
+{% include [alter-database-experimental-warning](../../../../_includes/alter-database-experimental-warning.md) %}
+>>>>>>> 7a81e42822b ([docs] add description about feature flag enable_alter_database (#64081))
 
 Changes the database owner. Only a database administrator can perform this operation.
 

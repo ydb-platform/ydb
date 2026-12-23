@@ -1,5 +1,6 @@
 # Изменение владельца базы данных
 
+<<<<<<< HEAD
 {% if feature_flags.enable_alter_database == false %}
 {% note warning "Экспериментальная функциональность" %}
 
@@ -7,6 +8,9 @@
 
 {% endnote %}
 {% endif %}
+=======
+{% include [alter-database-experimental-warning](../../../../_includes/alter-database-experimental-warning.md) %}
+>>>>>>> 7a81e42822b ([docs] add description about feature flag enable_alter_database (#64081))
 
 Изменяет владельца базы данных. Выполнить операцию может только администратор базы данных.
 

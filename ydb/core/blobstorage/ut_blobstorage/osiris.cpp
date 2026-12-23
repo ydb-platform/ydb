@@ -999,7 +999,11 @@ Y_UNIT_TEST_SUITE(Osiris) {
                 UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
                 UNIT_ASSERT(record.GetReplicated());
                 UNIT_ASSERT(record.HasDurabilityReplicated());
-                UNIT_ASSERT_VALUES_EQUAL(record.GetDurabilityReplicated(), durabilityReplicated);
+                // In stable INV2, self and the single unblocked legacy peer in the
+                // same realm already intersect every previous 2+2 write.
+                const bool legacyPair = withholdQuorum && states.State == NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2
+                    && disk.FailRealm == 1 && disk.FailDomain != 0;
+                UNIT_ASSERT_VALUES_EQUAL_C(record.GetDurabilityReplicated(), durabilityReplicated || legacyPair, disk);
             }
         };
         // NORMAL -> DC_FAILURE changes the metadata quorum, but keeps D=1+1+1.
@@ -1070,7 +1074,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
         applyStates();
         UNIT_ASSERT_VALUES_EQUAL(osirisDone, 6);
         UNIT_ASSERT_VALUES_EQUAL(replDone, 6);
-        // Completing INV2_PENDING changes the quorum from 3+2 to 2+2 without changing D.
+        // Completing INV2_PENDING permits a metadata quorum of two in one realm without changing D.
         states.State = NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2;
         withholdQuorum = true;
         applyStates();

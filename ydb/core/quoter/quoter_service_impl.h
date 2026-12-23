@@ -64,7 +64,7 @@ struct TResourceLeafId {
 struct TResource;
 struct TResourceLeaf;
 
-NMonitoring::IHistogramCollectorPtr GetLatencyHistogramBuckets();
+NMonitoring::IHistogramCollectorPtr GetLatencyHistogramBuckets(bool compact = false);
 
 struct TRequest {
     TActorId Source = TActorId();
@@ -205,8 +205,9 @@ struct TResource {
         const auto& counters = Counters.ResourceCounters;
         Counters.Consumed = counters->GetCounter(CONSUMED_COUNTER_NAME, true);
         Counters.Requested = counters->GetCounter(REQUESTED_COUNTER_NAME, true);
-        Counters.RequestQueueTime = counters->GetHistogram(REQUEST_QUEUE_TIME_SENSOR_NAME, GetLatencyHistogramBuckets());
-        Counters.RequestTime = counters->GetHistogram(REQUEST_TIME_SENSOR_NAME, GetLatencyHistogramBuckets());
+        const bool compact = AppData()->FeatureFlags.GetEnableCompactQuoterResourceHistograms();
+        Counters.RequestQueueTime = counters->GetHistogram(REQUEST_QUEUE_TIME_SENSOR_NAME, GetLatencyHistogramBuckets(compact));
+        Counters.RequestTime = counters->GetHistogram(REQUEST_TIME_SENSOR_NAME, GetLatencyHistogramBuckets(compact));
         Counters.RequestsCount = counters->GetCounter(REQUESTS_COUNT_SENSOR_NAME, true);
         Counters.ElapsedMicrosecInStarvation = counters->GetCounter(ELAPSED_MICROSEC_IN_STARVATION_SENSOR_NAME, true);
     }

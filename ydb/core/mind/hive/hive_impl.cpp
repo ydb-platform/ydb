@@ -548,7 +548,7 @@ static bool IsBackupPile(const TBridgeInfo::TPile& pile) {
     return !pile.IsFreeSlot && pile.Type == NKikimrBridge::BACKUP;
 }
 
-TVector<TTabletId> THive::UpdateStoragePool(TStoragePoolInfo& pool,
+std::unordered_set<TTabletId> THive::UpdateStoragePool(TStoragePoolInfo& pool,
         const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TGroupMetrics::TGroupParameters>& groups,
         ui64 replyRevision) {
     pool.RefreshRevision = replyRevision;

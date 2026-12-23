@@ -100,6 +100,7 @@ public:
             Self->SubActors.emplace_back(waitActor);
         }
 
+        TCompleteNotifications pendingCreates;
         THashMap<TString, TVector<TTabletId>> releasedByPool;
         for (TTabletId tabletId : ReleasedTablets) {
             auto* tablet = Self->FindTabletEvenInDeleting(tabletId);
@@ -107,6 +108,7 @@ public:
                 continue;
             }
             tablet->ParentReleaseState = EParentReleaseState::Released;
+            Self->RetryPendingCreates(tablet->Owner, pendingCreates);
             if (!tablet->IsDeleting()) {
                 if (!Self->InactiveGroupPools.empty()) {
                     for (const auto& channel : tablet->TabletStorageInfo->Channels) {
@@ -139,6 +141,7 @@ public:
                 }
             }
         }
+        pendingCreates.Send(ctx);
         for (const auto& [name, ids] : releasedByPool) {
             auto& pool = Self->GetStoragePool(name);
             if (!Self->ReassignInactiveGroups(pool, ids)) {

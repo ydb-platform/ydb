@@ -141,6 +141,17 @@ public:
                 {"tabletId", TabletId});
             return true;
         }
+        if (!ForcedReassign && Groups.empty()) {
+            if (tablet->SeizedByChild || tablet->IsWaitingForParentRelease() || tablet->ChannelProfileNewGroup.none()) {
+                return true;
+            }
+            // A refresh for a previous binding can arrive while a newly requested pool is still pending.
+            for (ui32 channel = 0; channel < tablet->GetChannelCount(); ++channel) {
+                if (tablet->ChannelProfileNewGroup.test(channel) && tablet->GetStoragePool(channel).TabletsWaiting.contains(TabletId)) {
+                    return true;
+                }
+            }
+        }
         auto& channelsToReassign = ForcedReassign ? forcedChannels : tablet->ChannelProfileNewGroup;
         const auto reassignReason = ForcedReassign ? ForcedReassign->Request.GetReassignReason() : tablet->ChannelProfileReassignReason;
         YDB_LOG_DEBUG("THive::TTxUpdateTabletGroups::Execute updating tablet groups",

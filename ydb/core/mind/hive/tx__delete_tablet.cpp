@@ -29,6 +29,7 @@ public:
                     {"tabletId", tabletId});
                 return;
             }
+            Self->PendingCreateTablets.erase(tablet->Owner);
             if (tablet->State != ETabletState::Deleting) {
                 if (tablet->IsStarting()) {
                     Self->UpdateCounterTabletsStarting(-1);
@@ -114,11 +115,6 @@ public:
                         {"ownerIdx", ownerIdx});
                 }
             }
-            if (Self->PendingCreateTablets.erase({owner, idx}) != 0) {
-                YDB_LOG_NOTICE("THive::TTxDeleteTablet cleared tablet from pending creates",
-                    {"logPrefix", GetLogPrefix()},
-                    {"ownerIdx", ownerIdx});
-            }
         }
         // checking for possible forwards
         NKikimrHive::TForwardRequest forwardRequest;
@@ -151,6 +147,9 @@ public:
                     return true; // abort transaction
                 }
             }
+        }
+        for (ui64 idx : rec.GetShardLocalIdx()) {
+            Self->PendingCreateTablets.erase({owner, idx});
         }
         NIceDb::TNiceDb db(txc.DB);
         for (TTabletId tabletId : tablets) {
@@ -200,11 +199,6 @@ public:
                 continue;
             }
             tablets.push_back(tabletId);
-            if (Self->PendingCreateTablets.erase(ownerIdx) != 0) {
-                YDB_LOG_NOTICE("THive::TTxDeleteOwnerTablets cleared tablet from pending creates",
-                    {"logPrefix", GetLogPrefix()},
-                    {"ownerIdx", ownerIdx});
-            }
         }
         // checking for possible migration
         for (TTabletId tabletId : tablets) {

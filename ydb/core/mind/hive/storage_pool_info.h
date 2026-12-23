@@ -72,7 +72,7 @@ struct TStoragePoolInfo {
     TInstant LastUpdate;
     ui64 RefreshRevision = 0;
     ui64 BackupPileAddedGeneration = 0;
-    TVector<TTabletId> TabletsWaiting;
+    std::unordered_set<TTabletId> TabletsWaiting;
     ui32 ConfigurationGeneration = 0; // used to discard cache across configuration changes
     std::unordered_set<TStorageGroupId> InactiveGroups; // persisted shrink decisions
     TVector<TStorageGroupId> GroupsToRemove; // inactive groups confirmed in this pool
@@ -125,7 +125,7 @@ struct TStoragePoolInfo {
     THolder<TEvControllerSelectGroups::TGroupParameters> BuildRefreshRequest() const;
     bool AddTabletToWait(TTabletId tabletId);
     bool SetShrinkRequest(TEvHive::TEvShrinkStoragePool::TPtr ev);
-    TVector<TTabletId> PullWaitingTablets();
+    std::unordered_set<TTabletId> PullWaitingTablets();
     template <NKikimrConfig::THiveConfig::EHiveStorageSelectStrategy Strategy>
     size_t SelectGroup(const TVector<double>& groupCandidateUsages);
     TStats GetStats() const;

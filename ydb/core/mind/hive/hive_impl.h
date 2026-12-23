@@ -605,7 +605,8 @@ protected:
         ui64 Cookie;
     };
 
-    std::unordered_map<std::pair<ui64, ui64>, TPendingCreateTablet> PendingCreateTablets;
+    std::unordered_map<TOwnerIdxType::TValueType, TVector<TPendingCreateTablet>> PendingCreateTablets;
+    void RetryPendingCreates(const TOwnerIdxType::TValueType& owner, TCompleteNotifications& notifications);
     std::deque<THolder<IEventHandle>> PendingOperations;
 
     ui64 UpdateTabletMetricsInProgress = 0;
@@ -1435,7 +1436,7 @@ protected:
             const TMetrics& after,
             const TTabletInfo* tablet);
     static void DivideMetrics(TMetrics& metrics, ui64 divider);
-    TVector<TTabletId> UpdateStoragePool(TStoragePoolInfo& pool,
+    std::unordered_set<TTabletId> UpdateStoragePool(TStoragePoolInfo& pool,
         const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TGroupMetrics::TGroupParameters>& groups,
         ui64 replyRevision);
     void InitDefaultChannelBind(TChannelBind& bind);

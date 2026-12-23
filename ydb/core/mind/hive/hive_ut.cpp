@@ -14181,7 +14181,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             std::swap(first, second);
         }
         UNIT_ASSERT_VALUES_EQUAL(waiting.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(waiting.front(), first);
+        UNIT_ASSERT(waiting.contains(first));
         const auto& listeners = hive->FindTablet(first)->ActorsToNotifyOnRestart;
         UNIT_ASSERT_VALUES_EQUAL(listeners.size(), 1);
         UNIT_ASSERT(hive->FindTablet(second)->ActorsToNotifyOnRestart.empty());
@@ -20432,6 +20432,23 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         const auto first = tablets[0].GetTabletID();
         const auto other = tablets[1].GetTabletID();
         UNIT_ASSERT_VALUES_EQUAL((TSet<ui64>{first, other}), (TSet<ui64>{test.TabletId, secondTablet}));
+        const auto ownerIdx = tablets[0].GetTabletOwner().GetOwnerIdx();
+        const auto rootSender = runtime.AllocateEdgeActor();
+        const auto tenantSender = runtime.AllocateEdgeActor();
+        auto alter = [&](NHive::THive* hive, TActorId sender, ui64 cookie, const TString& pool) {
+            auto msg = MakeHolder<TEvHive::TEvCreateTablet>(test.Owner, ownerIdx, TTabletTypes::Dummy,
+                TChannelsBindings(3, GetChannelBind(pool)));
+            runtime.Send(new IEventHandle(hive->SelfId(), sender, msg.Release(), 0, cookie));
+        };
+        auto getReply = [&](TActorId sender, ui64 cookie, NKikimrProto::EReplyStatus status) {
+            auto reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvCreateTabletReply>(sender, TDuration::Seconds(30));
+            UNIT_ASSERT(reply);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, cookie);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetTabletID(), first);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), status);
+            return reply;
+        };
+        alter(test.Hive, rootSender, 1, "def2");
         TBlockEvents<TEvHive::TEvSeizeTablets> nextBatch(runtime);
         auto initial = MakeHolder<TEvHive::TEvSeizeTabletsReply>();
         initial->Record.AddTablets()->CopyFrom(tablets[0]);
@@ -20448,6 +20465,14 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         };
         auto ack = releaseAtParent(1);
         UNIT_ASSERT(!test.Hive->FindTablet(first));
+        auto redirect = getReply(rootSender, 1, NKikimrProto::INVALID_OWNER);
+        UNIT_ASSERT_VALUES_EQUAL(redirect->Get()->Record.GetForwardRequest().GetHiveTabletId(), tenantId);
+
+        TBlockEvents<TEvHive::TEvCreateTabletReply> earlyReplies(runtime, [&](const auto& ev) {
+            return ev->Recipient == tenantSender;
+        });
+        const auto originalBindings = tenant->FindTablet(first)->BoundChannels;
+        alter(tenant, tenantSender, 2, "def2");
         TBlockEvents<TEvTablet::TEvCommitResult> commits(runtime, [&](const auto& ev) {
             return ev->GetRecipientRewrite() == tenant->ExecutorID()
                 && tenant->FindTablet(first)->ParentReleaseState == NHive::EParentReleaseState::Committing;
@@ -20455,11 +20480,25 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         send(tenantId, ack->Release().Release());
         runtime.WaitFor("tenant release awaiting commit", [&] { return !commits.empty(); }, TDuration::Seconds(30));
 
+        alter(tenant, tenantSender, 3, "def3");
         send(tenantId, batch->Release().Release());
         // Seeing the second tablet proves the replay transaction executed while the release was uncommitted.
         runtime.WaitFor("mixed seize batch imported", [&] { return tenant->FindTablet(other); }, TDuration::Seconds(30));
         UNIT_ASSERT(!tenant->FindTablet(first)->IsReadyToReassignTablet());
+        const auto& bindings = tenant->FindTablet(first)->BoundChannels;
+        UNIT_ASSERT_VALUES_EQUAL(bindings.size(), originalBindings.size());
+        for (size_t i = 0; i < bindings.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(bindings[i].GetStoragePoolName(), originalBindings[i].GetStoragePoolName());
+        }
+        UNIT_ASSERT(earlyReplies.empty());
+        earlyReplies.Stop();
         commits.Stop().Unblock();
+        getReply(tenantSender, 2, NKikimrProto::OK);
+        getReply(tenantSender, 3, NKikimrProto::OK);
+        runtime.WaitFor("last queued rebind assigned its pool", [&] {
+            return std::ranges::all_of(tenant->FindTablet(first)->TabletStorageInfo->Channels,
+                [](const auto& channel) { return channel.StoragePool == "def3"; });
+        }, TDuration::Seconds(30));
         auto repeatedAck = releaseAtParent(2);
         runtime.WaitFor("first release completed", [&] { return !tenant->FindTablet(first)->IsWaitingForParentRelease(); }, TDuration::Seconds(30));
         send(tenantId, repeatedAck->Release().Release());
@@ -20480,6 +20519,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             UNIT_ASSERT_C(!tablet->IsWaitingForParentRelease(), "recovered tablet " << id << " is still awaiting parent release");
         }
         UNIT_ASSERT(recoveryRelease.empty());
+        for (const auto& channel : tenant->FindTablet(first)->TabletStorageInfo->Channels) {
+            UNIT_ASSERT_VALUES_EQUAL(channel.StoragePool, "def3");
+        }
     }
 
     Y_UNIT_TEST(TestShrinkTracksImportedTabletHistory) {

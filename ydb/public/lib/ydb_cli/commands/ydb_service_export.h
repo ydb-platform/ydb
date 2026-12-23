@@ -1,5 +1,6 @@
 #pragma once
 
+#include "backup_type_filter.h"
 #include "ydb_command.h"
 #include "ydb_common.h"
 
@@ -58,6 +59,7 @@ public:
 
 protected:
     void ParseItems(TConfig& config, const TString& optionName);
+    bool ShouldExpandItems() const;
 
     struct TItemFields {
         TString Source;
@@ -67,6 +69,7 @@ protected:
 
     TVector<TItem> Items;
     TVector<TRegExMatch> ExclusionPatterns;
+    TBackupTypeFilter TypeFilter;
     TString Description;
     ui32 NumberOfRetries = 10;
     TString Compression;

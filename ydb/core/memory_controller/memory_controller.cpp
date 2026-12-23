@@ -28,7 +28,6 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/memory_pool.h>
 
-#include <library/cpp/malloc/api/malloc.h>
 #include <util/stream/format.h>
 
 #include <tcmalloc/malloc_extension.h>
@@ -302,7 +301,8 @@ public:
         : Interval(interval)
         , MemTables(std::make_shared<TMemTableMemoryConsumersCollection>(counters))
         , ProcessMemoryInfoProvider(std::move(processMemoryInfoProvider))
-        , HasAllocatorRetentionStats(TStringBuf(NMalloc::MallocInfo().Name).StartsWith("tc"))
+        , HasAllocatorRetentionStats(
+              tcmalloc::MallocExtension::GetNumericProperty("tcmalloc.page_heap_free").has_value())
         , Config(config)
         , ResourceBrokerSelfConfig(resourceBrokerConfig)
         , Counters(counters)
@@ -940,7 +940,7 @@ TResidentBudget GetResidentBudget(
 
     if (hasAllocatorRetentionStats) {
         static const float ResidentGrowthLimitPercent =
-            NKikimrConfig::TMemoryControllerConfig::default_instance().GetSoftLimitPercent();
+            NKikimrConfig::TMemoryControllerConfig().GetSoftLimitPercent();
         const ui64 anonRss = info.AnonRss.value_or(0);
         // Host-wide accounting already includes non-anonymous pages in external consumption
         const ui64 observedRss =

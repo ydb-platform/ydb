@@ -38,6 +38,45 @@ bool IReaderImplBase::IsAborted() const
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TTableReaderStatistics::TTiming& TTableReaderStatistics::TTiming::operator+=(const TTiming& other)
+{
+    auto addDataReadTiming = [] (TMaybe<TDataReadTiming>* sum, const TMaybe<TDataReadTiming>& timing) {
+        if (timing) {
+            auto& accumulated = sum->GetOrEmplace();
+            accumulated.ReadTime += timing->ReadTime;
+            accumulated.WaitTime += timing->WaitTime;
+            accumulated.IdleTime += timing->IdleTime;
+        }
+    };
+
+    if (other.Client) {
+        auto& client = Client.GetOrEmplace();
+        client.TotalTime += other.Client->TotalTime;
+        addDataReadTiming(&client.DataReadTiming, other.Client->DataReadTiming);
+    }
+
+    if (other.Remote) {
+        auto& remote = Remote.GetOrEmplace();
+        remote.TotalTime += other.Remote->TotalTime;
+        if (other.Remote->MasterFetchTime) {
+            remote.MasterFetchTime.GetOrEmplace() += *other.Remote->MasterFetchTime;
+        }
+        addDataReadTiming(&remote.DataReadTiming, other.Remote->DataReadTiming);
+        remote.EncodeTime += other.Remote->EncodeTime;
+        remote.WriteStallTime += other.Remote->WriteStallTime;
+        remote.WindowDrainedTime += other.Remote->WindowDrainedTime;
+    }
+
+    return *this;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TMaybe<TTableReaderStatistics> TRawTableReader::GetStatistics() const
+{
+    return Nothing();
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT

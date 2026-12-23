@@ -15,10 +15,11 @@ namespace NYT::NDetail {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-template <typename TResult>
+template <typename TResult, typename TSleep>
 TResult RequestWithRetry(
     IRequestRetryPolicyPtr retryPolicy,
-    std::function<TResult(TMutationId&)> func)
+    std::function<TResult(TMutationId&)> func,
+    TSleep sleepBeforeRetry)
 {
     bool useSameMutationId = false;
     TMutationId mutationId;
@@ -55,7 +56,7 @@ TResult RequestWithRetry(
 
             auto maybeRetryTimeout = retryPolicy->OnRetriableError(e);
             if (maybeRetryTimeout) {
-                TWaitProxy::Get()->Sleep(*maybeRetryTimeout);
+                sleepBeforeRetry(*maybeRetryTimeout);
             } else {
                 throw;
             }
@@ -72,7 +73,7 @@ TResult RequestWithRetry(
 
             auto maybeRetryTimeout = retryPolicy->OnGenericError(e);
             if (maybeRetryTimeout) {
-                TWaitProxy::Get()->Sleep(*maybeRetryTimeout);
+                sleepBeforeRetry(*maybeRetryTimeout);
             } else {
                 throw;
             }
@@ -81,6 +82,19 @@ TResult RequestWithRetry(
             mutationId = {};
         }
     }
+}
+
+template <typename TResult>
+TResult RequestWithRetry(
+    IRequestRetryPolicyPtr retryPolicy,
+    std::function<TResult(TMutationId&)> func)
+{
+    return RequestWithRetry<TResult>(
+        std::move(retryPolicy),
+        std::move(func),
+        [] (TDuration duration) {
+            TWaitProxy::Get()->Sleep(duration);
+        });
 }
 
 ////////////////////////////////////////////////////////////////////////////////

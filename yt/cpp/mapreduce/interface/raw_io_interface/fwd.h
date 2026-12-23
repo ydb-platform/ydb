@@ -6,6 +6,8 @@ namespace NYT {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+    struct TTableReaderStatistics;
+
     class TRawTableReader;
 
     using TRawTableReaderPtr = ::TIntrusivePtr<TRawTableReader>;

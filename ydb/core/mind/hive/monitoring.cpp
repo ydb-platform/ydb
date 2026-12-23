@@ -80,6 +80,10 @@ static bool ParseMonBool(const TCgiParameters& params, const TString& name, bool
     return false;
 }
 
+static bool ParseMonWait(const TCgiParameters& params, bool& wait) {
+    return !params.Has("wait") || TryFromString(params.Get("wait"), wait);
+}
+
 // These handlers answer through NMon::TEvRemoteJsonInfoRes instead of this helper:
 //   * TTxMonEvent_TabletAvailability
 //   * TTxMonEvent_ResetTablet
@@ -4593,7 +4597,7 @@ public:
     {
         auto cgi = GetParams(Event.Get());
         NodeId = FromStringWithDefault<TNodeId>(cgi.Get("node"), NodeId);
-        ValidWait = ParseMonBool(cgi, "wait", Wait);
+        ValidWait = ParseMonWait(cgi, Wait);
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_DRAIN_NODE; }
@@ -5171,8 +5175,8 @@ public:
         , Event(ev->Release())
         , Source(source)
     {
-        if (!ParseMonBool(GetParams(Event.Get()), "wait", Wait)) {
-            Error = "wait must be 0, 1, false or true when supplied";
+        if (!ParseMonWait(GetParams(Event.Get()), Wait)) {
+            Error = "wait must be a boolean when supplied";
         }
     }
 
@@ -5412,7 +5416,7 @@ public:
         auto cgi = GetParams(Event.Get());
         TabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), TabletId);
         NodeId = FromStringWithDefault<TNodeId>(cgi.Get("node"), NodeId);
-        ValidWait = ParseMonBool(cgi, "wait", Wait);
+        ValidWait = ParseMonWait(cgi, Wait);
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_MOVE_TABLET; }
@@ -5423,7 +5427,7 @@ public:
             return true;
         }
         if (!ValidWait) {
-            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"wait must be 0, 1, false or true when supplied"})"));
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"wait must be a boolean when supplied"})"));
             return true;
         }
         TLeaderTabletInfo* tablet = Self->FindTablet(TabletId);
@@ -5543,7 +5547,7 @@ public:
     {
         auto cgi = GetParams(Event.Get());
         TabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), TabletId);
-        ValidWait = ParseMonBool(cgi, "wait", Wait);
+        ValidWait = ParseMonWait(cgi, Wait);
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_STOP_TABLET; }
@@ -5554,7 +5558,7 @@ public:
             return true;
         }
         if (!ValidWait) {
-            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"wait must be 0, 1, false or true when supplied"})"));
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"wait must be a boolean when supplied"})"));
             return true;
         }
         TLeaderTabletInfo* tablet = Self->FindTablet(TabletId);
@@ -5714,7 +5718,7 @@ public:
     {
         auto cgi = GetParams(Event.Get());
         TabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), TabletId);
-        ValidWait = ParseMonBool(cgi, "wait", Wait);
+        ValidWait = ParseMonWait(cgi, Wait);
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_RESUME_TABLET; }
@@ -5725,7 +5729,7 @@ public:
             return true;
         }
         if (!ValidWait) {
-            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"wait must be 0, 1, false or true when supplied"})"));
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"wait must be a boolean when supplied"})"));
             return true;
         }
         TLeaderTabletInfo* tablet = Self->FindTablet(TabletId);
@@ -7622,38 +7626,11 @@ public:
                         if (data.MigrationFilter) {
                             try {
                                 const filter = JSON.parse(data.MigrationFilter);
-                                // Inspect numeric tokens before JSON.parse rounding can hide uint64 overflow.
-                                const tokens = data.MigrationFilter.matchAll(/"(?:\\.|[^"\\])*"|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g);
-                                for (const token of tokens) {
-                                    if (token[1] !== undefined && (!/^\d+$/.test(token[1]) || BigInt(token[1]) > 18446744073709551615n)) {
-                                        throw new Error('Numeric fields must be unsigned integers within uint64 range');
-                                    }
+                                if (!filter || typeof filter !== 'object' || Array.isArray(filter)) {
+                                    throw new Error('Expected object');
                                 }
-                                const domainSchema = {SchemeShard: 'uint64', PathId: 'uint64'};
-                                const filterSchema = {NewOwnerID: 'uint64', FilterDomain: domainSchema,
-                                    MaxTabletsToSeize: 'uint32', WaitForTabletsToRise: 'boolean'};
-                                function validate(value, schema, path) {
-                                    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-                                        throw new Error(path + ' must be a JSON object');
-                                    }
-                                    for (const [key, field] of Object.entries(value)) {
-                                        if (!Object.hasOwn(schema, key)) {
-                                            throw new Error('Unsupported field: ' + path + '.' + key);
-                                        }
-                                        const type = schema[key];
-                                        if (typeof type === 'object') {
-                                            validate(field, type, path + '.' + key);
-                                        } else if (type === 'boolean' ? typeof field !== 'boolean'
-                                            : typeof field !== 'number' || !Number.isInteger(field) || field < 0
-                                                || field > (type === 'uint32' ? 4294967295 : 18446744073709551615))
-                                        {
-                                            throw new Error('Invalid value for ' + path + '.' + key + ' (expected ' + type + ')');
-                                        }
-                                    }
-                                }
-                                validate(filter, filterSchema, 'MigrationFilter');
                             } catch (error) {
-                                alert('Invalid MigrationFilter: ' + error.message);
+                                alert('MigrationFilter must be a JSON object');
                                 return;
                             }
                             // Send the original JSON to preserve 64-bit tablet IDs.

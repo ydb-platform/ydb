@@ -11081,30 +11081,38 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
     Y_UNIT_TEST(DeleteDirectBlockGroupChunksWaitsForPersistentBufferMap) {
         using TDelete = NDDisk::TEvDeleteDirectBlockGroupChunks;
-        for (bool reclaim : {false, true}) {
+        enum class EScenario { Allocation, CutLog, Reclamation };
+        for (auto scenario : {EScenario::Allocation, EScenario::CutLog, EScenario::Reclamation}) {
             for (bool fail : {false, true}) {
                 TControlledDDisk f(false);
                 f.Initialize();
                 f.HoldLogs = true;
-                if (reclaim) {
+                if (scenario == EScenario::Reclamation) {
                     SendToDDisk(f.Ctx, f.Disk.ServiceId, new TDelete(f.Creds), 610);
                     f.Until([&] {
                         return f.Logs.size() == 1;
                     });
                 }
-                SendToDDisk(f.Ctx, f.Disk.ServiceId,
-                    NActors::NewEvent<NDDisk::TDDiskActor::TEvPrivate::TEvIssuePersistentBufferChunkAllocation>());
+                if (scenario == EScenario::CutLog) {
+                    // A cut writes data and PB maps without allocating log tickets.
+                    SendToDDisk(f.Ctx, f.Disk.ServiceId,
+                        NActors::NewEvent<NPDisk::TEvCutLog>(0, 0, Max<ui64>(), 0, 0, 0, 0));
+                } else {
+                    SendToDDisk(f.Ctx, f.Disk.ServiceId,
+                        NActors::NewEvent<NDDisk::TDDiskActor::TEvPrivate::TEvIssuePersistentBufferChunkAllocation>());
+                }
                 f.Until([&] {
-                    return f.Logs.size() == (reclaim ? 2 : 1);
+                    return f.Logs.size() == (scenario == EScenario::Allocation ? 1 : 2);
                 });
                 auto& pending = *f.Logs.back();
                 const auto& pb = *pending.Get<NPDisk::TEvLog>();
                 UNIT_ASSERT_VALUES_EQUAL(pb.Signature.GetUnmasked(),
                     static_cast<ui32>(TLogSignature::SignaturePersistentBufferChunkMap));
                 const size_t count = f.Logs.size();
-                if (reclaim) {
+                if (scenario != EScenario::Allocation) {
                     f.CompleteLog(*f.Logs.front());
-                } else {
+                }
+                if (scenario != EScenario::Reclamation) {
                     SendToDDisk(f.Ctx, f.Disk.ServiceId, new TDelete(f.Creds), 610);
                 }
                 f.Read(0, BlockSize, 611);

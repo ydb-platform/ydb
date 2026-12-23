@@ -749,19 +749,41 @@ namespace NKikimr::NDDisk {
         CommitChunkDeletion(tabletId, std::move(chunksToDelete));
     }
 
+    std::shared_ptr<TDDiskActor::TLogTicket> TDDiskActor::PendingPersistentBufferMap() {
+        auto it = LogWaiters.find(PersistentBufferChunkMapSnapshotLsn);
+        if (it == LogWaiters.end()) {
+            return {};
+        }
+        // A cut-log snapshot normally has no waiter. Attach one only when
+        // a deletion needs to use that starting point for FirstLsnToKeep.
+        auto& ticket = it->second.Ticket;
+        if (!ticket) {
+            ticket = std::make_shared<TLogTicket>();
+        }
+        return ticket;
+    }
+
     void TDDiskActor::CommitChunkDeletion(ui64 tabletId, TVector<TChunkIdx> chunksToDelete) {
         const bool scoped = ChunkDeletions.at(tabletId).Scope == EDeletionScope::DirectBlockGroup;
         enum class EPhase { Data, Integrity };
         for (auto phase : {EPhase::Data, EPhase::Integrity}) {
-            // At RED, PDisk may accept a deletion after rejecting an earlier
-            // allocation. Wait before detaching anything in either phase. A
-            // failed predecessor stops DDisk and rejects the admitted delete.
-            if (scoped && DataIncrementsInFlight) {
-                ++WaitingGroupSnapshots;
-                auto waiter = DataIncrementsDrained.Wait();
-                co_await NonCancellable(waiter);
-                if (!--WaitingGroupSnapshots) {
-                    GroupSnapshotsSubmitted.NotifyAll();
+            // At RED, PDisk may accept a deletion after rejecting an allocation.
+            // Both the surviving data mappings and the PB starting point used
+            // for log retention must be confirmed. Recheck both after each wait.
+            while (scoped) {
+                if (auto pb = PendingPersistentBufferMap()) {
+                    if (!(co_await WaitForLog(std::move(pb)))) {
+                        co_return;
+                    }
+                } else if (DataIncrementsInFlight) {
+                    ++WaitingGroupSnapshots;
+                    auto waiter = DataIncrementsDrained.Wait();
+                    co_await NonCancellable(waiter);
+                    if (!--WaitingGroupSnapshots) {
+                        GroupSnapshotsSubmitted.NotifyAll();
+                    }
+                } else {
+                    break;
                 }
                 if (Stopping || IsBroken()) {
                     co_return;

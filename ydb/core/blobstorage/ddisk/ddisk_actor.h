@@ -728,6 +728,7 @@ namespace NKikimr::NDDisk {
 
         bool DeletionBlocks(const TQueryCredentials& creds, std::optional<ui64> vChunkIndex = std::nullopt) const;
         void DeleteChunks(TChunkDeletion deletion);
+        std::shared_ptr<TLogTicket> PendingPersistentBufferMap();
         void CommitChunkDeletion(ui64 tabletId, TVector<TChunkIdx> chunksToDelete);
         void ReplyChunkDeletion(const TChunkDeletion& deletion, NKikimrBlobStorage::NDDisk::TReplyStatus::E status,
             const std::optional<TString>& reason = std::nullopt);

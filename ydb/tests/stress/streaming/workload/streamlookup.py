@@ -449,7 +449,6 @@ class StreamLookupWorkload:
         # ANY matches after recovery. Validate their contents and completeness,
         # without inferring SQL cardinality from physical topic record counts.
         self.probe()
-        self.workload.mark_time("final_probe_done")
         initial = self.completed_checkpoints()
         retries = self.retry_counts()
         assert len(retries) == len(SCENARIOS), retries
@@ -471,7 +470,6 @@ class StreamLookupWorkload:
                 self.validate_late_result(self.read_result())
             except TimeoutError:
                 pass
-        self.workload.mark_time("checkpoints_done")
         # Two barriers after receiving the probe carry its output through the
         # sink's checkpoint commit. Topic offsets include trailing extra rows
         # and SDK-prefetched messages, all of which still need validation.

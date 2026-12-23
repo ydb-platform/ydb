@@ -32,7 +32,7 @@ from ydb.tests.library.stability.utils.workload_logs import (
 
 _FAILED_RUN_RETRY_DELAY_SECONDS = 10
 # Allow CLI startup and shutdown, including the ~101s TPC-C terminal warmup.
-_WORKLOAD_TIMEOUT_GRACE_SECONDS = 180
+_WORKLOAD_TIMEOUT_GRACE_SECONDS = 300
 _PRE_POST_COMMAND_TIMEOUT_SECONDS = 3600
 
 
@@ -88,7 +88,6 @@ class StressRunExecutor:
         Supported variables:
         - {node_host} - node host
         - {bridge_pile_arg} - optional bridge pile argument of the target node
-        - {compute_monitoring_args} - monitoring endpoints of all database execution nodes
         - {slot_kafka_port} - kafka proxy port of a random compute slot on the same host
         - {iteration_num} - iteration number
         - {thread_id} - thread ID (usually node host)
@@ -134,14 +133,6 @@ class StressRunExecutor:
             # When the viewer omits the name, let NodeBroker resolve the implicit pile.
             pile = target_node.bridge_pile_name
             substitutions["{bridge_pile_arg}"] = "" if pile is None else f"--bridge-pile-name={shlex.quote(pile)}"
-
-        if "{compute_monitoring_args}" in command_args_template:
-            # Checkpoint coordinators and lookup actors can run on different slots.
-            compute = [node for node in self.nodes if node.role == YdbCluster.Node.Role.COMPUTE]
-            endpoints = sorted({f"http://{node.host}:{node.mon_port}" for node in compute or self.nodes if node.mon_port})
-            substitutions["{compute_monitoring_args}"] = " ".join(
-                f"--mon-endpoint {shlex.quote(endpoint)}" for endpoint in endpoints
-            )
 
         if "{slot_kafka_port}" in command_args_template:
             kafka_ports = [
@@ -249,9 +240,6 @@ class StressRunExecutor:
                             run_config_copy["iteration_num"] = current_iteration
                             run_config_copy["node_host"] = node_host
                             run_config_copy["duration"] = round(run_duration)
-                            for key in ("timeout_grace_seconds", "attach_timings"):
-                                if key in workload_config:
-                                    run_config_copy[key] = workload_config[key]
                             run_config_copy["node_role"] = node['node'].role
                             run_config_copy["database"] = self.database
                             run_config_copy["thread_id"] = (
@@ -602,10 +590,9 @@ class StressRunExecutor:
             log_id = make_log_id(run_name)
             first_attempt = run_config.get("iteration_num") == 0
             wrapped, stdout_path, stderr_path = build_redirected_workload_command(
-                cmd, log_id, include_failure_tail=first_attempt,
-                include_success_stdout=run_config.get("attach_timings", False),
+                cmd, log_id, include_failure_tail=first_attempt
             )
-            run_timeout = run_config["duration"] + run_config.get("timeout_grace_seconds", _WORKLOAD_TIMEOUT_GRACE_SECONDS)
+            run_timeout = run_config["duration"] + _WORKLOAD_TIMEOUT_GRACE_SECONDS
 
             execution_result = execute_command(
                 target_node.host,
@@ -637,10 +624,6 @@ class StressRunExecutor:
             execution_time = time_module.time() - run_start_time
             if success:
                 logging.info("%s completed in %.1fs", run_name, execution_time)
-                if run_config.get("attach_timings"):
-                    timings = [line for line in (execution_result.stderr or "").splitlines() if line.startswith("STABILITY_TIMING ")]
-                    if timings:
-                        allure.attach("\n".join(timings), f"{run_name} timings", allure.attachment_type.TEXT)
             else:
                 if first_attempt:
                     output = execution_result.stderr

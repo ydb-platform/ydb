@@ -26,7 +26,6 @@ class Workload:
         seed: int = 0,
         streamlookup: bool = False,
     ):
-        self.started_at = time.monotonic()
         self.database = database
         self.endpoint = endpoint
         self.driver = ydb.Driver(ydb.DriverConfig(endpoint, database))
@@ -231,7 +230,6 @@ class Workload:
                     logger.error(f"Failed to write into external topic: {e}")
 
         finally:
-            self.mark_time("input_stopped")
             for writer in writers:
                 writer.close(flush=False)
 
@@ -262,9 +260,6 @@ class Workload:
             if count < expected * 0.7:
                 raise Exception(f"Insufficient data in output table: expected ~{expected} messages, got {count}")
 
-    def mark_time(self, phase: str) -> None:
-        print(f"STABILITY_TIMING {phase} elapsed_s={time.monotonic() - self.started_at:.3f}", flush=True)
-
     def loop(self):
         self.create_topics()
         self.create_external_data_source()
@@ -276,22 +271,14 @@ class Workload:
         self.check_status()
         if self.slj is not None:
             self.slj.setup()
-        self.mark_time("write_start")
         self.write_to_input_topic()
-        self.mark_time("write_end")
         if self.slj is not None:
             self.slj.check_lookup_error()
-            self.mark_time("lookup_recovered")
             self.slj.finish()
-            self.mark_time("slj_drained")
             self.slj.check_sensors()
-            self.mark_time("sensors_checked")
         self.read_from_output_topic()
-        self.mark_time("output_read")
         self.check_output_tables()
-        self.mark_time("tables_checked")
         self.drop_topics()
-        self.mark_time("topics_dropped")
 
     def __enter__(self):
         return self
@@ -310,4 +297,3 @@ class Workload:
                 self.pool.stop()
             finally:
                 self.driver.stop()
-                self.mark_time("cleanup_done")

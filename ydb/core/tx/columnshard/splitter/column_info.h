@@ -131,10 +131,6 @@ public:
                 {"size", bigChunk->GetPackedSize()},
                 {"limit", sizeLimit},
                 {"rCount", bigChunk->GetRecordsCountVerified()});
-<<<<<<< HEAD
-            const auto predSplit = [sizeLimit, entityId, schema, counters](const std::shared_ptr<IPortionDataChunk>& chunkToSplit) {
-                AFL_VERIFY(chunkToSplit->IsSplittable());
-=======
             const auto cannotSplit = [sizeLimit, entityId](const std::shared_ptr<IPortionDataChunk>& chunk) {
                 return TConclusionStatus::Fail(TStringBuilder() << "entity " << entityId << ": " << chunk->GetPackedSize() << " bytes in "
                                                                 << chunk->GetRecordsCountVerified()
@@ -149,7 +145,6 @@ public:
                         {"pSize", chunkToSplit->GetPackedSize()});
                     return cannotSplit(chunkToSplit);
                 }
->>>>>>> dc8c3f8b0bb (8 Mb row limit (#63893))
                 counters->BySizeSplitter.OnTrashSerialized(chunkToSplit->GetPackedSize());
                 const ui32 countSplit = chunkToSplit->GetPackedSize() / sizeLimit + 1;
                 const ui32 sizeSplit = chunkToSplit->GetPackedSize() / countSplit;
@@ -192,10 +187,6 @@ public:
                 if (checkImpl->GetPackedSize() < sizeLimit) {
                     result.emplace_back(checkImpl);
                 } else {
-<<<<<<< HEAD
-                    AFL_VERIFY(checkImpl->IsSplittable())("p_size", checkImpl->GetPackedSize())("c_impl", checkImpl->GetRecordsCountVerified());
-=======
->>>>>>> dc8c3f8b0bb (8 Mb row limit (#63893))
                     auto parts = predSplit(checkImpl);
                     if (parts.IsFail()) {
                         return parts;

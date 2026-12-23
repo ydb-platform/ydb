@@ -17,40 +17,6 @@
 
 namespace NKikimr::NOlap {
 
-<<<<<<< HEAD
-=======
-namespace {
-
-using EReadMode = TEvColumnShard::TEvInternalScan::EReadMode;
-
-EReadMode GetInternalScanMode(const NEvWrite::EModificationType modificationType, const NArrow::TContainerWithIndexes<arrow::RecordBatch>& batch,
-    const TWritingContext& context) {
-    const auto rowsMode = context.GetNoTxWrite() ? EReadMode::RowsOnly : EReadMode::RowsAndConflicts;
-    switch (modificationType) {
-        case NEvWrite::EModificationType::Upsert:
-            if (!context.GetActualSchema()->GetAbsentFields(batch.GetContainer()->schema()).empty()) {
-                return rowsMode;
-            }
-            break;
-        case NEvWrite::EModificationType::Insert:
-        case NEvWrite::EModificationType::UpsertIncrement:
-        case NEvWrite::EModificationType::Increment:
-        case NEvWrite::EModificationType::Update:
-            return rowsMode;
-        case NEvWrite::EModificationType::Replace:
-        case NEvWrite::EModificationType::Delete:
-            break;
-    }
-
-    // A snapshot-isolated blind write must detect writes committed after its snapshot.
-    if (context.IsSnapshotIsolated()) {
-        return EReadMode::ConflictsOnly;
-    }
-    return EReadMode::NoScan;
-}
-
-}   // namespace
-
 ui64 GetMaxRowSizeBytes() {
     if (!HasAppData()) {
         return NKikimrConfig::TColumnShardConfig::default_instance().GetMaxRowSizeBytes();
@@ -91,7 +57,6 @@ TConclusionStatus CheckRowsSize(const std::shared_ptr<arrow::RecordBatch>& batch
     return TConclusionStatus::Success();
 }
 
->>>>>>> dc8c3f8b0bb (8 Mb row limit (#63893))
 void TBuildBatchesTask::ReplyError(const TString& message, const NColumnShard::TEvPrivate::TEvWriteBlobsResult::EErrorClass errorClass) {
     YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD, "",
         {"problem", "cannot build batch for insert"},
@@ -136,8 +101,6 @@ void TBuildBatchesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) {
         return;
     }
     auto batch = preparedConclusion.DetachResult();
-<<<<<<< HEAD
-=======
     const TConclusionStatus sizeConclusion = CheckRowsSize(batch.GetContainer(), GetMaxRowSizeBytes());
     if (sizeConclusion.IsFail()) {
         YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
@@ -147,17 +110,6 @@ void TBuildBatchesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) {
             NColumnShard::TEvPrivate::TEvWriteBlobsResult::EErrorClass::Request);
         return;
     }
-    if (Context.GetPassWriteGate()) {
-        NArrow::TSimpleRow minKey(
-            NArrow::TColumnOperator().VerifyIfAbsent().Extract(batch.GetContainer(), Context.GetActualSchema()->GetPKColumnNames()), 0);
-        const bool needsInternalScan = GetInternalScanMode(WriteData.GetWriteMeta().GetModificationType(), batch, Context) != EReadMode::NoScan;
-        TActorContext::AsActorContext().Send(Context.GetTabletActorId(),
-            new TEvPassWriteGate(std::move(WriteData), std::move(batch), Context, std::move(minKey), needsInternalScan));
-        return;
-    }
-    StartWritingPreparedBatch(std::move(WriteData), batch, Context);
-}
->>>>>>> dc8c3f8b0bb (8 Mb row limit (#63893))
 
     std::shared_ptr<IMerger> merger;
     bool readOnlyConflicts = false;

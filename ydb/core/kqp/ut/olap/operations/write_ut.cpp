@@ -14,13 +14,8 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/builder.h>
 #include <library/cpp/testing/unittest/registar.h>
 
-<<<<<<< HEAD
-=======
 #include <util/random/fast.h>
 
-#include <limits>
-
->>>>>>> dc8c3f8b0bb (8 Mb row limit (#63893))
 namespace NKikimr::NKqp {
 
 Y_UNIT_TEST_SUITE(KqpOlapWrite) {

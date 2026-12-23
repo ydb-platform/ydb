@@ -124,11 +124,7 @@ public:
 
     std::vector<TSplittedBlob> GroupChunksByBlobs(const NSplitter::TEntityGroups& groups) {
         std::vector<TSplittedBlob> blobs;
-<<<<<<< HEAD
-        AFL_VERIFY(GroupBlobs(blobs, groups));
-=======
         GroupBlobs(blobs, groups).Validate();
->>>>>>> dc8c3f8b0bb (8 Mb row limit (#63893))
         return blobs;
     }
 

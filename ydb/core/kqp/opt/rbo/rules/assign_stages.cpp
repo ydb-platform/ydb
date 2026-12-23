@@ -170,16 +170,15 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         }
         YQL_CLOG(TRACE, CoreDq) << "Assign stages join";
     } else if (input->Kind == EOperator::Filter || input->Kind == EOperator::Map) {
-        auto childOp = CastOperator<IUnaryOperator>(input)->GetInput().Get();
-        const auto prevStageId = *(childOp->Props.StageId);
-
-        if (childOp->Kind == EOperator::Replicate) {
-            auto& newStage = props.StageGraph.AddStage();
-            input->Props.StageId = newStage.Id();
-            props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*childOp), newStage, MakePortConnection(*childOp, OutputIndex(*childOp, props.StageGraph))));
+        auto& op = CastOperator<IUnaryOperator>(*input);
+        const auto& child = *op.GetInput();
+        if (TShareRowReadsStage::CanFuseWithInput(op, ctx, props)) {
+            op.Props.StageId = child.Props.StageId;
         } else {
-            // As in the old optimizer, a filter or a map runs in the stage of its input, the stage of a read included.
-            input->Props.StageId = prevStageId;
+            auto& newStage = props.StageGraph.AddStage();
+            op.Props.StageId = newStage.Id();
+            auto connection = MakePortConnection(child, OutputIndex(child, props.StageGraph));
+            props.BindStageInput(op, 0, props.StageGraph.Connect(props.GetStage(child), newStage, std::move(connection)));
         }
         YQL_CLOG(TRACE, CoreDq) << "Assign stages map/filter";
     } else if (input->Kind == EOperator::Sort) {

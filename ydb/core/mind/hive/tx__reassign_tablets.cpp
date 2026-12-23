@@ -26,7 +26,7 @@ TTxReassignTablets::TTxReassignTablets(TEvReassignTablets::TEvCreateRequest::TPt
 }
 
 bool TTxReassignTablets::TTabletFilter::operator()(const TLeaderTabletInfo* tablet) const {
-    if (tablet->IsDeleting()) {
+    if (!tablet->CanParticipateInReassign()) {
         return false;
     }
     if (auto* tabletId = std::get_if<TTabletId>(&TabletId); tabletId && *tabletId != tablet->Id) {
@@ -97,6 +97,8 @@ std::vector<TReassignOperation> TTxReassignTablets::SelectOperations() const {
             operations.emplace_back(tablet->Id, TabletChannels, ForcedGroupIds, Async);
         } else {
             operations.emplace_back(tablet->Id, channels, forcedGroupIds, Async);
+            operations.back().SourceGroupId = GroupId;
+            operations.back().SourceStoragePool = StoragePool;
         }
     };
 

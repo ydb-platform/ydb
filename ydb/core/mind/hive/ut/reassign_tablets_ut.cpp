@@ -13,6 +13,7 @@ public:
         auto& tablet = Tablets.emplace(std::piecewise_construct,
             std::tuple(id), std::tuple(id, std::ref(*this))).first->second;
         tablet.Type = TTabletTypes::DataShard;
+        tablet.State = ETabletState::ReadyToWork;
         tablet.TabletStorageInfo = new TTabletStorageInfo;
         for (ui32 channelId = 0; channelId < 3; ++channelId) {
             TTabletChannelInfo channel;
@@ -63,6 +64,29 @@ std::vector<TTabletId> TabletIds(const std::vector<TReassignOperation>& operatio
 } // namespace
 
 Y_UNIT_TEST_SUITE(TReassignTabletSelection) {
+    Y_UNIT_TEST(EligibilityInBothSelectionModes) {
+        TFixture f;
+        auto& tablet = f.Hive.AddTablet(1);
+        for (bool explicitId : {false, true}) {
+            if (explicitId) {
+                f.Selection.TabletFilter.TabletId = TTabletId(1);
+            }
+            for (auto state : {ETabletState::ReadyToWork, ETabletState::BlockStorage,
+                    ETabletState::GroupAssignment, ETabletState::Stopped, ETabletState::Deleting}) {
+                tablet.State = state;
+                const bool eligible = state == ETabletState::ReadyToWork
+                    || state == ETabletState::BlockStorage || state == ETabletState::GroupAssignment;
+                UNIT_ASSERT_VALUES_EQUAL(f.Selection.SelectOperations().size(), eligible ? 1 : 0);
+            }
+            tablet.State = ETabletState::ReadyToWork;
+            tablet.BootMode = NKikimrHive::TABLET_BOOT_MODE_EXTERNAL;
+            UNIT_ASSERT_VALUES_EQUAL(f.Selection.SelectOperations().size(), 1);
+            tablet.SeizedByChild = true;
+            UNIT_ASSERT(f.Selection.SelectOperations().empty());
+            tablet.SeizedByChild = false;
+        }
+    }
+
     Y_UNIT_TEST(ExplicitIdHitAndMiss) {
         TFixture f;
         for (TTabletId id = 1; id <= 100; ++id) {

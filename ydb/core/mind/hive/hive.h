@@ -573,6 +573,11 @@ struct TReassignOperation {
     TVector<ui32> TabletChannels;
     TVector<ui32> ForcedGroups;
     bool Async;
+    ui32 SourceGroupId = 0;
+    TString SourceStoragePool;
+
+    // Returns false when no queued channel still matches the source selector.
+    bool FilterChannels(const TTabletStorageInfo& storage);
 
     TReassignOperation(TTabletId tablet,
                        const TVector<ui32>& channels = {},

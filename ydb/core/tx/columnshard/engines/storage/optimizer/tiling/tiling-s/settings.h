@@ -91,4 +91,4 @@ struct TSnapshotTilingSettings {
 
 }   // namespace NKikimr::NOlap::NStorageOptimizer::NSnapshotTiling
 
-#include "settings.inl"
+#include "settings-inl.h"

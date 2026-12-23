@@ -267,4 +267,4 @@ private:
 
 }   // namespace NKikimr::NOlap::NStorageOptimizer::NSnapshotTiling
 
-#include "planner.inl"
+#include "planner-inl.h"

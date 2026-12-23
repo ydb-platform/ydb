@@ -175,4 +175,4 @@ private:
 
 }   // namespace NKikimr::NOlap::NStorageOptimizer::NSnapshotTiling
 
-#include "advance.inl"
+#include "advance-inl.h"

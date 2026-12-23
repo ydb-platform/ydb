@@ -125,4 +125,4 @@ private:
 
 }   // namespace NKikimr::NOlap::NStorageOptimizer::NSnapshotTiling
 
-#include "tasks.inl"
+#include "tasks-inl.h"

@@ -150,4 +150,4 @@ private:
 
 }   // namespace NKikimr::NOlap::NStorageOptimizer::NSnapshotTiling
 
-#include "layout.inl"
+#include "layout-inl.h"

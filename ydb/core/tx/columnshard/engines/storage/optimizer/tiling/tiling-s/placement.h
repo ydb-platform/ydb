@@ -73,4 +73,4 @@ private:
 
 }   // namespace NKikimr::NOlap::NStorageOptimizer::NSnapshotTiling
 
-#include "placement.inl"
+#include "placement-inl.h"

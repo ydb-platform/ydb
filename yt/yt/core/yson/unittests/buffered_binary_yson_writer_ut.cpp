@@ -6,6 +6,7 @@
 
 #include <util/stream/buffered.h>
 #include <util/stream/mem.h>
+
 #include <util/system/filemap.h>
 
 #include <functional>
@@ -31,13 +32,13 @@ public:
         std::vector<TOperation> operations;
 
         if (type == EYsonType::Node) {
-            GenerateNode(&operations, 0);
+            GenerateNode(&operations, /*depth*/ 0);
         } else if (type == EYsonType::ListFragment) {
             int count = Rng_() % 20;
 
             for (int index = 0; index < count; ++index) {
                 operations.push_back([] (IYsonConsumer* consumer) { consumer->OnListItem(); });
-                GenerateNode(&operations, 1);
+                GenerateNode(&operations, /*depth*/ 1);
             }
         } else {
             int count = Rng_() % 20;
@@ -45,7 +46,7 @@ public:
             for (int index = 0; index < count; ++index) {
                 auto key = GenerateString();
                 operations.push_back([key] (IYsonConsumer* consumer) { consumer->OnKeyedItem(key); });
-                GenerateNode(&operations, 1);
+                GenerateNode(&operations, /*depth*/ 1);
             }
         }
 

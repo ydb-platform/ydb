@@ -235,13 +235,15 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     modifyScheme.SetInternal(true);
 
     const TPath domainPath = TPath::Init(importInfo.DomainPathId, ss);
-    if (!domainPath.IsResolved() || domainPath.IsDeleted() || domainPath.IsUnderDeleting()) {
-        error = "Import destination database no longer exists";
-        return nullptr;
-    }
-    if (item.ValidatedColumns && !IsInLiveImportDatabase(ss, importInfo, item.DstPathName)) {
-        error = "Import destination no longer belongs to the validated database";
-        return nullptr;
+    if (item.ValidatedColumns) {
+        if (!domainPath.IsResolved() || domainPath.IsDeleted() || domainPath.IsUnderDeleting()) {
+            error = "Import destination database no longer exists";
+            return nullptr;
+        }
+        if (!IsInLiveImportDatabase(ss, importInfo, item.DstPathName)) {
+            error = "Import destination no longer belongs to the validated database";
+            return nullptr;
+        }
     }
 
     std::pair<TString, TString> wdAndPath;

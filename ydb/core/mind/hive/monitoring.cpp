@@ -7645,7 +7645,8 @@ public:
                                             validate(field, type, path + '.' + key);
                                         } else if (type === 'boolean' ? typeof field !== 'boolean'
                                             : typeof field !== 'number' || !Number.isInteger(field) || field < 0
-                                                || field > (type === 'uint32' ? 4294967295 : 18446744073709551615)) {
+                                                || field > (type === 'uint32' ? 4294967295 : 18446744073709551615))
+                                        {
                                             throw new Error('Invalid value for ' + path + '.' + key + ' (expected ' + type + ')');
                                         }
                                     }

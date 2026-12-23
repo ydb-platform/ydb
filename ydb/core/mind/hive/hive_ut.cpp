@@ -14881,7 +14881,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         TBlockEvents<TEvHive::TEvSeizeTablets> seize(test.Runtime);
         const TString before = test.ReadLog();
         for (const TString& body : {
-                "[]", "null", "{",
+                "[]",
+                "null",
+                "{",
                 R"({"FilterDomain":{}})",
                 R"({"MigrationFlter":{}})",
                 R"({"MigrationFilter":null})",
@@ -14945,10 +14947,24 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         const ui64 childHive = MakeTabletID(false, 123);
         CreateTestBootstrapper(test.Runtime, CreateTestTabletInfo(childHive, TTabletTypes::Hive), &CreateDefaultHive);
         MakeSureTabletIsUp(test.Runtime, childHive, 0);
-        for (const TString& command : {"StopTablet", "ResumeTablet", "MoveTablet", "DrainNode", "InitMigration"}) {
+        for (const TString& command : {
+                "StopTablet",
+                "ResumeTablet",
+                "MoveTablet",
+                "DrainNode",
+                "InitMigration",
+        }) {
             test.Target = command == "InitMigration" ? childHive : test.Tablet;
             const TString before = test.ReadLog();
-            for (const TString& invalid : {"truu", "", "2", "-1", "TRUE", " true", "false "}) {
+            for (const TString& invalid : {
+                    "truu",
+                    "",
+                    "2",
+                    "-1",
+                    "TRUE",
+                    " true",
+                    "false ",
+            }) {
                 const TString response = test.Request("page=" + command + target + "&wait=" + invalid);
                 UNIT_ASSERT_STRING_CONTAINS_C(response, "400 Bad Request", command + ": " + invalid);
                 UNIT_ASSERT_VALUES_EQUAL_C(test.ReadLog(), before, command + ": " + invalid);
@@ -14964,11 +14980,21 @@ Y_UNIT_TEST_SUITE(THiveTest) {
     }
 
     Y_UNIT_TEST(TestMonWaitAcceptedValues) {
-        for (const TString& suffix : {"", "&wait=true", "&wait=1", "&wait=false", "&wait=0"}) {
+        for (const TString& suffix : {
+                "",
+                "&wait=true",
+                "&wait=1",
+                "&wait=false",
+                "&wait=0",
+        }) {
             TMonOperationsLogTest test;
             const ui64 tablet = test.CreateTablet();
             const TString target = TStringBuilder() << "&tablet=" << tablet << "&node=" << test.Runtime.GetNodeId(0);
-            for (const TString& command : {"StopTablet", "ResumeTablet", "MoveTablet"}) {
+            for (const TString& command : {
+                    "StopTablet",
+                    "ResumeTablet",
+                    "MoveTablet",
+            }) {
                 const TString response = test.Request<NMon::TEvRemoteJsonInfoRes>("page=" + command + target + suffix);
                 UNIT_ASSERT_C(!response.empty(), command + suffix);
             }

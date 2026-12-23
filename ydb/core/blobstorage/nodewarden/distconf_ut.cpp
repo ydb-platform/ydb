@@ -6660,7 +6660,11 @@ selector_config: []
         Prepared, Unprepared, ConflictingCommit, OutstandingProposal, AfterProposal, AfterPublication, PartialProposal, DifferentProposal
     };
 
-    void CheckSingleDataCenterRecovery(EDataCenterRecoveryTest scenario) {
+    void CheckSingleDataCenterRecovery(EDataCenterRecoveryTest scenario,
+            EMirror3dcGroupState from = NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1) {
+        using G = NKikimrBlobStorage::TGroupState;
+        const auto solo = from == G::DC_FAILURE_INV2 ? G::DC_SOLO_INV2 :
+            from == G::DC_FAILURE_INV2_PENDING ? G::DC_SOLO_INV2_PENDING : G::DC_SOLO_INV1;
         using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
         using TRole = NKikimrBlobStorage::TDataCenterState;
         using TRead = NStorage::TEvNodeWardenReadMetadata;
@@ -6694,7 +6698,7 @@ selector_config: []
         published.MutableSelfManagementConfig()->SetAutomaticBootstrap(true);
         if (prepared) {
             NKikimrBlobStorage::TGroupInfo *group = published.MutableBlobStorageConfig()->MutableServiceSet()->MutableGroups(0);
-            group->SetMirror3dcState(NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1);
+            group->SetMirror3dcState(from);
             group->MutableRings(2)->SetState(TRole::EXCLUDED);
         }
         if (scenario == EDataCenterRecoveryTest::ConflictingCommit) {
@@ -6715,8 +6719,37 @@ selector_config: []
         bool afterPublication = scenario == EDataCenterRecoveryTest::AfterPublication;
         bool interruptWriteAck = scenario == EDataCenterRecoveryTest::AfterProposal || partial;
         bool resumed = false;
+        const bool checkQuorum = scenario == EDataCenterRecoveryTest::Prepared;
+        const ui32 required = from == G::DC_FAILURE_INV2 ? 2 : 3;
+        ui32 replies = 0;
+        bool allowTransition = !checkQuorum;
         runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
             SetMetadataDiskGuid(nodeId, *ev);
+            if (checkQuorum && ev->GetTypeRewrite() == TEvBlobStorage::EvVStatusResult) {
+                auto& status = ev->Get<TEvBlobStorage::TEvVStatusResult>()->Record;
+                const auto& id = status.GetVDiskID();
+                UNIT_ASSERT_VALUES_EQUAL(id.GetRing(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(id.GetGroupGeneration(),
+                    published.GetBlobStorageConfig().GetServiceSet().GetGroups(0).GetGroupGeneration());
+                // Rotate the missing confirmation across polls. Neither stale
+                // generations nor read-only disks may complete a fresh quorum.
+                const ui32 round = replies++ / 3;
+                status.SetDurabilityReplicated(id.GetDomain() < required);
+                if (!allowTransition && id.GetDomain() == round % required) {
+                    if (round == 0) {
+                        status.SetIsReadOnly(true);
+                    } else {
+                        status.MutableVDiskID()->SetGroupGeneration(id.GetGroupGeneration() - 1);
+                    }
+                }
+            }
+            if (ev->GetTypeRewrite() == TWrite::EventType) {
+                const auto& pending = ev->Get<TWrite>()->Record.GetProposedStorageConfig();
+                if (pending.GetGeneration() > published.GetGeneration() && pending.GetDataCenterStates().DataCenterSize() == 2) {
+                    UNIT_ASSERT(allowTransition);
+                    UNIT_ASSERT(pending.GetBlobStorageConfig().GetServiceSet().GetGroups(0).GetMirror3dcState() == solo);
+                }
+            }
             // Drive 3 is unreadable and could have supplied the deciding acknowledgement.
             if (partial && ev->GetTypeRewrite() == TWrite::EventType) {
                 const TWrite& write = *ev->Get<TWrite>();
@@ -6783,6 +6816,12 @@ selector_config: []
             }));
         }
         failSecondDc();
+        if (checkQuorum) {
+            UNIT_ASSERT(SimUntil(runtime, [&] { return replies >= 6 || result; }));
+            UNIT_ASSERT_C(!result, result->DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Metadata(1).GetCommittedStorageConfig().GetFingerprint(), published.GetFingerprint());
+            allowTransition = true;
+        }
         UNIT_ASSERT(SimUntil(runtime, [&] { return result.has_value(); }));
         UNIT_ASSERT(reads);
         if (scenario == EDataCenterRecoveryTest::AfterProposal && result->GetStatus() == TResult::RACE) {
@@ -6816,7 +6855,7 @@ selector_config: []
         UNIT_ASSERT(committed.GetSelfManagementConfig().GetAutomaticBootstrap());
         UNIT_ASSERT_VALUES_EQUAL(committed.GetDataCenterStates().DataCenterSize(), 2);
         const auto& group = committed.GetBlobStorageConfig().GetServiceSet().GetGroups(0);
-        UNIT_ASSERT(group.GetMirror3dcState() == NKikimrBlobStorage::TGroupState::DC_SOLO_INV1);
+        UNIT_ASSERT(group.GetMirror3dcState() == solo);
         UNIT_ASSERT(group.GetRings(1).GetState() == TRole::EXCLUDED);
         UNIT_ASSERT_VALUES_EQUAL(group.GetGroupGeneration(),
             published.GetBlobStorageConfig().GetServiceSet().GetGroups(0).GetGroupGeneration() + 1);
@@ -6834,6 +6873,14 @@ selector_config: []
 
     Y_UNIT_TEST(DataCenterFailoverRecoversStaleKeeperAndRetries) {
         CheckSingleDataCenterRecovery(EDataCenterRecoveryTest::Prepared);
+    }
+
+    Y_UNIT_TEST(DataCenterFailoverPendingNeedsThreeDurableDisks) {
+        CheckSingleDataCenterRecovery(EDataCenterRecoveryTest::Prepared, NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2_PENDING);
+    }
+
+    Y_UNIT_TEST(DataCenterFailoverStableInv2NeedsTwoDurableDisks) {
+        CheckSingleDataCenterRecovery(EDataCenterRecoveryTest::Prepared, NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2);
     }
 
     Y_UNIT_TEST(DataCenterFailoverRequiresPreparedConfiguration) {

@@ -2,9 +2,7 @@
 
 #include <ydb/library/actors/http/http.h>
 
-#include <openssl/evp.h>
 #include <openssl/hmac.h>
-#include <openssl/sha.h>
 
 #include <util/datetime/base.h>
 #include <util/generic/string.h>
@@ -14,6 +12,9 @@
 #include <util/string/builder.h>
 #include <util/string/hex.h>
 #include <util/string/split.h>
+
+#include <contrib/libs/openssl/include/openssl/evp.h>
+#include <contrib/libs/openssl/include/openssl/sha.h>
 
 namespace NYql {
 

@@ -4,7 +4,12 @@
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 
+#include <functional>
 #include <vector>
+
+namespace NYql {
+class TStructExprType;
+}
 
 namespace NYql::NDqFunction {
 
@@ -19,6 +24,10 @@ struct TDqFunctionDescription {
     TString Status;
     // Optional internal transform implementation, independent of the public function type.
     TString TransformType;
+
+    // Optional preparation-only check. Missing INPUT_TYPE or OUTPUT_TYPE is
+    // represented by nullptr. An empty diagnostic indicates success.
+    std::function<TString(const TStructExprType*, const TStructExprType*)> ValidateRowTypes;
 };
 
 struct TDqFunctionDescriptionHash {

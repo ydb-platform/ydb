@@ -398,6 +398,26 @@ def test_query_cancellation(client, services, yq_version):
 
 
 @yq_v1
+@pytest.mark.parametrize('original,replacement,diagnostic', [
+    ('score:Uint32', 'score:String', 'OUTPUT_TYPE'),
+    ('score:Uint32', 'score:Uint32?', 'OUTPUT_TYPE'),
+    ('score:Uint32', 'other:Uint32', 'OUTPUT_TYPE'),
+    ('name:Utf8,', '', 'OUTPUT_TYPE'),
+    ('id:Uint64', 'id:Uint32', 'INPUT_TYPE'),
+    ('id:Uint64,name:Utf8,score:Uint32', 'score:Uint32,id:Uint64,name:Utf8', None),
+])
+def test_validate_service_row_types(client, services, yq_version, original, replacement, diagnostic):
+    sql = query('profiles_http').replace('SELECT id, name, score FROM', 'SELECT * FROM').replace(original, replacement, 1)
+    if diagnostic == 'INPUT_TYPE':
+        sql = sql.replace('42ul AS id', '42u AS id')
+    query_id = client.create_query('wasm_validate', sql, mode=fq.ExecuteMode.VALIDATE).result.query_id
+    client.wait_query_status(query_id, fq.QueryMeta.FAILED if diagnostic else fq.QueryMeta.COMPLETED)
+    if diagnostic:
+        assert 'WASM service ' + diagnostic in str(client.describe_query(query_id).result.query.issue)
+    assert not services.requests
+
+
+@yq_v1
 def test_invalid_row_type_has_no_network_access(client, services, yq_version):
     sql = query('profiles_http').replace('score:Uint32', 'score:String')
     query_id = start(client, sql)

@@ -80,6 +80,11 @@ Omitting the setting or setting it to zero keeps the runtime default of 100 ms.
 Large responses may need more CPU time for decoding even within `MaxBatchBytes`.
 The separate `CallTimeoutMs` deadline includes network waits.
 
+During type annotation, including FQ `VALIDATE`, both `INPUT_TYPE` and
+`OUTPUT_TYPE` must match the resolved service method by field name and
+primitive type. Field order may differ. The worker repeats the check at
+transform creation to handle replacements in UDF Store.
+
 Service graphs use the sync DQ compute actor to wire the output transform,
 even if the configured default is async. HTTP and gRPC waits remain asynchronous.
 The transform reuses one argument buffer and keeps at most one deadline wakeup

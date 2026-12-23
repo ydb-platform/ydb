@@ -229,6 +229,27 @@ Y_UNIT_TEST(PropagatesUniversalDefinePredicate) {
 
 } // Y_UNIT_TEST_SUITE(TMatchRecognizeTypeAnnotation)
 
+Y_UNIT_TEST_SUITE(TExternalFunctionTypeAnnotation) {
+Y_UNIT_TEST(AnnotatesDeclaredTypesWithoutFunctionProvider) {
+    const auto ast = ParseAst(R"((
+        (let row (StructType '('"id" (DataType 'Uint64))))
+        (return (SqlExternalFunction (String 'provider) (String 'method)
+            '('('input_type row) '('output_type row))))
+    ))");
+    UNIT_ASSERT_C(ast.IsOk(), ast.Issues.ToString());
+
+    TExprContext ctx;
+    TExprNode::TPtr expr;
+    UNIT_ASSERT_C(CompileExpr(*ast.Root, expr, ctx, nullptr, nullptr), ctx.IssueManager.GetIssues().ToString());
+
+    TTypeAnnotationContext types;
+    UNIT_ASSERT_C(InstantAnnotateTypes(expr, ctx, /*wholeProgram=*/false, types), ctx.IssueManager.GetIssues().ToString());
+    const auto* callable = expr->GetTypeAnn()->Cast<TCallableExprType>();
+    UNIT_ASSERT_VALUES_EQUAL(callable->GetArguments().size(), 1);
+    UNIT_ASSERT(IsSameAnnotation(*callable->GetArguments().front().Type, *callable->GetReturnType()));
+}
+} // Y_UNIT_TEST_SUITE(TExternalFunctionTypeAnnotation)
+
 Y_UNIT_TEST_SUITE(TTypeAnnotationRestart) {
 Y_UNIT_TEST(VisitsSiblingsAndDefersSharedReplacement) {
     TExprContext ctx;

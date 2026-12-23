@@ -11,6 +11,7 @@ PEERDIR(
     ydb/core/fq/libs/wasm_services/manifest
     ydb/core/fq/libs/config/protos
     ydb/core/fq/libs/wasm_services
+    yql/essentials/ast
     ydb/library/actors/core
     ydb/library/yql/dq/actors/compute
     ydb/library/yql/providers/function/gateway

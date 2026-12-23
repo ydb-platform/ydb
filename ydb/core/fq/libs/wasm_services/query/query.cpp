@@ -23,6 +23,7 @@
 #include <util/generic/yexception.h>
 #include <util/stream/file.h>
 #include <util/string/builder.h>
+#include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_node_serialization.h>
 #include <yql/essentials/minikql/mkql_string_util.h>
@@ -69,6 +70,23 @@ void ValidateMethod(const TServiceMethod& method, ui32 bytes, ui32 rows, ui64 bu
     Y_ENSURE(bufferedBytes >= std::max(method.MaxInputRowBytes, method.MaxOutputRowBytes), "WASM service row cannot fit buffered byte limit");
 }
 
+ui32 Scheme(EValueType type);
+
+TString ValidateRowType(const NYql::TStructExprType* row, const TVector<TServiceField>& fields, TStringBuf setting) {
+    if (!row || row->GetSize() != fields.size()) {
+        return TStringBuilder() << "WASM service " << setting << " must match the manifest row shape";
+    }
+    for (const auto& field : fields) {
+        const auto index = row->FindItem(field.Name);
+        const auto* type = index ? row->GetItems()[*index]->GetItemType() : nullptr;
+        if (!type || type->GetKind() != NYql::ETypeAnnotationKind::Data ||
+            type->Cast<NYql::TDataExprType>()->GetSlot() != NUdf::GetDataSlot(Scheme(field.Type))) {
+            return TStringBuilder() << "WASM service " << setting << " field '" << field.Name << "' does not match the manifest";
+        }
+    }
+    return {};
+}
+
 class TServiceGateway final: public NYql::IDqFunctionGateway {
 public:
     TServiceGateway(std::shared_ptr<const TServiceManifest> manifest, TString alias, TString id, ui32 bytes, ui32 rows, ui64 bufferedBytes)
@@ -86,7 +104,12 @@ public:
         ValidateMethod(Manifest->Methods.at(name), Bytes, Rows, BufferedBytes);
         return NThreading::MakeFuture(NYql::NDqFunction::TDqFunctionDescription{
             .Type = Manifest->Name, .FunctionName = name, .Connection = Alias, .InvokeUrl = Invocation(Manifest->Name, name, Id),
-            .TransformType = TString(ServiceTransformType) });
+            .TransformType = TString(ServiceTransformType),
+            .ValidateRowTypes = [manifest = Manifest, name](const auto* input, const auto* output) {
+                const auto& method = manifest->Methods.at(name);
+                auto error = ValidateRowType(input, method.Input, "INPUT_TYPE");
+                return error.empty() ? ValidateRowType(output, method.Output, "OUTPUT_TYPE") : error;
+            } });
     }
 
 private:

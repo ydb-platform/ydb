@@ -30,6 +30,7 @@
 #include <yql/essentials/utils/log/log.h>
 #include <yql/essentials/public/udf/udf_data_type.h>
 #include <yql/essentials/public/langver/yql_langver.h>
+#include <yql/essentials/providers/common/provider/yql_provider_names.h>
 #include <yql/essentials/providers/common/schema/expr/yql_expr_schema.h>
 #include <yql/essentials/utils/utf8.h>
 
@@ -12663,8 +12664,7 @@ IGraphTransformer::TStatus SqlReduceWrapper(const TExprNode::TPtr& input, TExprN
 // 0 - function kind
 // 1 - function name
 // 2 - list of pair, settings ("key", value)
-IGraphTransformer::TStatus SqlExternalFunctionWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
-    Y_UNUSED(output);
+IGraphTransformer::TStatus SqlExternalFunctionWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
     if (!EnsureArgsCount(*input, 3, ctx.Expr)) {
         return IGraphTransformer::TStatus::Error;
     }
@@ -12768,6 +12768,15 @@ IGraphTransformer::TStatus SqlExternalFunctionWrapper(const TExprNode::TPtr& inp
     } else {
         // as writer
         nodeType = ctx.Expr.MakeType<TListExprType>(inputType);
+    }
+
+    // The core callable is handled before provider dispatch. Let the function
+    // provider validate the typed settings against its resolved metadata.
+    if (const auto* sink = ctx.Types.DataSinkMap.FindPtr(FunctionProviderName); sink && (*sink)->CanParse(*input)) {
+        const auto status = (*sink)->GetTypeAnnotationTransformer(true).Transform(input, output, ctx.Expr);
+        if (status != IGraphTransformer::TStatus::Ok) {
+            return status;
+        }
     }
 
     input->SetTypeAnn(nodeType);
@@ -16574,7 +16583,7 @@ TSyncFunctionsMap::TSyncFunctionsMap() {
     Functions["SqlProcess"] = &SqlProcessWrapper;
     Functions["SqlReduce"] = &SqlReduceWrapper;
     ExtFunctions["SqlCombine"] = &SqlCombineWrapper;
-    Functions["SqlExternalFunction"] = &SqlExternalFunctionWrapper;
+    ExtFunctions["SqlExternalFunction"] = &SqlExternalFunctionWrapper;
     Functions["SqlExtractKey"] = &SqlExtractKeyWrapper;
     Functions["SqlReduceUdf"] = &SqlReduceUdfWrapper;
     Functions["SqlCombineInput"] = &SqlCombineInputWrapper;

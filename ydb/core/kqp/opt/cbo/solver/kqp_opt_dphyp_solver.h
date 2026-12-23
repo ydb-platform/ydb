@@ -141,14 +141,27 @@ protected:
 template <typename TNodeSet>
 class TDPHypSolverShuffleElimination : public TDPHypSolverBase<TNodeSet, TDPHypSolverShuffleElimination<TNodeSet>> {
 public:
+    // graph defines the relations, join predicates and constraints on join order.
+    // ctx checks which join algorithms apply and estimates their costs.
+    // orderingFSM tracks which partitionings each candidate plan satisfies,
+    // including those implied by join key equalities.
+    //
+    // Suppose A and B are both hash-partitioned by id. For A JOIN B ON A.id = B.id,
+    // DPHyp can skip both shuffles if allowBothSides is true. Otherwise it plans
+    // to reshuffle the smaller input.
+    //
+    // hardTimeout limits join enumeration in Solve(). On timeout, the caller
+    // falls back to the original join order.
     TDPHypSolverShuffleElimination(
         TJoinHypergraph<TNodeSet>& graph,
         IProviderContext& ctx,
         TOrderingsStateMachine& orderingFSM,
+        bool allowBothSides,
         std::chrono::milliseconds hardTimeout = std::chrono::milliseconds(UINT32_MAX)
     )
         : TDPHypSolverBase<TNodeSet, TDPHypSolverShuffleElimination<TNodeSet>>(graph, ctx, *this, hardTimeout)
         , OrderingsFSM(orderingFSM)
+        , AllowBothSides_(allowBothSides)
     {}
 
     std::string Type() const {
@@ -245,6 +258,7 @@ public:
 
     THashMap<TNodeSet, std::vector<std::shared_ptr<IBaseOptimizerNode>>, std::hash<TNodeSet>> DpTable_;
     TOrderingsStateMachine& OrderingsFSM;
+    const bool AllowBothSides_;
 };
 
 template <typename TNodeSet>
@@ -816,8 +830,6 @@ template <typename TNodeSet> TBestJoin TDPHypSolverShuffleElimination<TNodeSet>:
     return {.Stats = std::move(bestJoinStats), .Algo = bestAlgo, .IsReversed = bestJoinIsReversed };
 }
 
-// TODO: this isn't used as of now (runtime needs to shuffle at least one side)
-//       i.e. beware, this is completely untested
 template <typename TNodeSet> std::shared_ptr<IBaseOptimizerNode> TDPHypSolverShuffleElimination<TNodeSet>::PickBestJoinBothSidesShuffled(
     const std::shared_ptr<IBaseOptimizerNode>& left,
     const std::shared_ptr<IBaseOptimizerNode>& right,
@@ -828,8 +840,7 @@ template <typename TNodeSet> std::shared_ptr<IBaseOptimizerNode> TDPHypSolverShu
 ) {
     auto bestJoin = PickBestJoin(left, right, edge, false, false, maybeCardHint, maybeJoinAlgoHint, maybeBytesHint);
 
-    // NOTE: Seems like there should be no difference between starting with left ordering and inducing right FDs
-    // or doing it the other way around in either case, so we just do it like in LeftSideShuffled
+    // Keep the physical left input's ordering even when the join equivalence is absent from the FSM.
     if (!bestJoin.IsReversed) {
         auto tree = MakeJoinInternal(std::move(bestJoin.Stats), left, right, edge.LeftJoinKeys, edge.RightJoinKeys, edge.JoinKind, bestJoin.Algo, edge.LeftAny, edge.RightAny, left->Stats.LogicalOrderings);
         tree->Stats.LogicalOrderings.InduceNewOrderings(edge.FDs | right->Stats.LogicalOrderings.GetFDs());
@@ -837,8 +848,8 @@ template <typename TNodeSet> std::shared_ptr<IBaseOptimizerNode> TDPHypSolverShu
         tree->ShuffleRightSideByOrderingIdx = TJoinOptimizerNodeInternal::DontShuffle;
         return tree;
     } else {
-        auto tree = MakeJoinInternal(std::move(bestJoin.Stats), right, left, edge.RightJoinKeys, edge.LeftJoinKeys, edge.JoinKind, bestJoin.Algo, edge.RightAny, edge.LeftAny, left->Stats.LogicalOrderings);
-        tree->Stats.LogicalOrderings.InduceNewOrderings(edge.FDs | right->Stats.LogicalOrderings.GetFDs());
+        auto tree = MakeJoinInternal(std::move(bestJoin.Stats), right, left, edge.RightJoinKeys, edge.LeftJoinKeys, edge.JoinKind, bestJoin.Algo, edge.RightAny, edge.LeftAny, right->Stats.LogicalOrderings);
+        tree->Stats.LogicalOrderings.InduceNewOrderings(edge.FDs | left->Stats.LogicalOrderings.GetFDs());
         tree->ShuffleRightSideByOrderingIdx = TJoinOptimizerNodeInternal::DontShuffle;
         tree->ShuffleLeftSideByOrderingIdx = TJoinOptimizerNodeInternal::DontShuffle;
         return tree;
@@ -1122,32 +1133,11 @@ template<typename TNodeSet> void TDPHypSolverShuffleElimination<TNodeSet>::EmitC
                 continue;
             }
 
-            i64 lhsHashFuncArgCnt = leftNode->Stats.LogicalOrderings.GetShuffleHashFuncArgsCount();
-            i64 rhsHashFuncArgCnt = rightNode->Stats.LogicalOrderings.GetShuffleHashFuncArgsCount();
-
-            bool lhsShuffled =
-                leftNode->Stats.LogicalOrderings.ContainsShuffle(csgCmpEdge->LeftJoinKeysShuffleOrderingIdx) &&
-                lhsHashFuncArgCnt == static_cast<std::int64_t>(csgCmpEdge->LeftJoinKeys.size());
-            bool rhsShuffled =
-                rightNode->Stats.LogicalOrderings.ContainsShuffle(csgCmpEdge->RightJoinKeysShuffleOrderingIdx) &&
-                rhsHashFuncArgCnt == static_cast<std::int64_t>(csgCmpEdge->RightJoinKeys.size());
-
-            // TODO: we can remove shuffle from here, joinkeys.size() == getshufflehashargscount() isn't nescesary condition. GetShuffleHashFuncArgsCount must be equal, otherwise we will reshuffle.
-            // bool sameHashFuncArgCount = (lhsHashFuncArgCnt == rhsHashFuncArgCnt);
-            if (lhsShuffled && rhsShuffled /* we don't support not shuffling two inputs in the execution, so we must shuffle at least one*/) {
-                if (leftNode->Stats.ByteSize < rightNode->Stats.ByteSize) {
-                    lhsShuffled = false;
-                } else {
-                    rhsShuffled = false;
-                }
-            }
-
-            // TODO: don't add shuffle, if it won't be used
-            /* if (lhsShuffled && rhsShuffled) { // we don't support not shuffling two inputs in the execution
-                ++bothSidesShuffled;
-                auto bestJoin = PickBestJoinBothSidesShuffled(leftNode, rightNode, *csgCmpEdge, maybeCardHint, maybeJoinAlgoHint);
-                AddNodeToDpTableEntries(std::move(bestJoin), DpTable_[joined]);
-            }  else */ if (!lhsShuffled && !rhsShuffled) {
+            const auto [lhsShuffled, rhsShuffled] = csgCmpEdge->GetShuffleReuse(leftNode->Stats, rightNode->Stats, AllowBothSides_);
+            if (lhsShuffled && rhsShuffled) {
+                auto tree = PickBestJoinBothSidesShuffled(leftNode, rightNode, *csgCmpEdge, maybeCardHint, maybeJoinAlgoHint, maybeBytesHint);
+                AddNodeToDpTableEntries(std::move(tree), this->DpTable_[joined]);
+            } else if (!lhsShuffled && !rhsShuffled) {
                 auto trees = PickBestJoinNoSidesShuffled(leftNode, rightNode, *csgCmpEdge, maybeCardHint, maybeJoinAlgoHint, maybeBytesHint);
                 for (std::size_t i = 0; i < trees.size() && trees[i] != nullptr; ++i) {
                     AddNodeToDpTableEntries(std::move(trees[i]), this->DpTable_[joined]);

@@ -9,6 +9,9 @@ namespace NKikimr::NTable {
 
     class ITableObserver : public TThrRefBase {
     public:
+        // Called once per point read (Select or SelectRowVersion), including misses.
+        virtual void OnPointLookup() {}
+
         /**
          * Called when a new update is applied to the table
          */

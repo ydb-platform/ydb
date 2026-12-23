@@ -358,6 +358,9 @@ private:
         if (prefix.ExpectedMaxPoints) {
             proto.SetExpectedMaxPoints(*prefix.ExpectedMaxPoints);
         }
+        if (prefix.Selectivity) {
+            proto.SetSelectivity(*prefix.Selectivity);
+        }
     }
 
     void WriteRead(TOpRead& read, NKikimrKqpRbo::TRead& proto) {
@@ -915,6 +918,9 @@ private:
         prefix.Columns.assign(proto.GetColumns().begin(), proto.GetColumns().end());
         if (proto.HasExpectedMaxPoints()) {
             prefix.ExpectedMaxPoints = proto.GetExpectedMaxPoints();
+        }
+        if (proto.HasSelectivity()) {
+            prefix.Selectivity = proto.GetSelectivity();
         }
         return prefix;
     }

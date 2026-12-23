@@ -1,4 +1,5 @@
 RECURSE_FOR_TESTS(
+    common/ut
     ut_audit
     ut_topic_cloud_events
     ut_background_cleaning
@@ -69,6 +70,7 @@ RECURSE_FOR_TESTS(
     ut_serverless
     ut_serverless_reboots
     ut_split_merge
+    ut_split_merge_bench
     ut_split_merge_reboots
     ut_secret
     ut_secret_reboots
@@ -241,6 +243,7 @@ SRCS(
     schemeshard__operation_side_effects.cpp
     schemeshard__operation_side_effects.h
     schemeshard__operation_split_merge.cpp
+    schemeshard__operation_split_merge.h
     schemeshard__operation_truncate_table.cpp
     schemeshard__operation_upgrade_subdomain.cpp
     schemeshard__pq_stats.cpp
@@ -286,6 +289,8 @@ SRCS(
     schemeshard_cdc_stream_scan.cpp
     schemeshard_continuous_backup_cleaner.cpp
     schemeshard_incremental_restore_scan.cpp
+    schemeshard_describe_scheme_result.cpp
+    schemeshard_describe_scheme_result.h
     schemeshard_domain_links.cpp
     schemeshard_domain_links.h
     schemeshard_effective_acl.cpp

@@ -176,8 +176,9 @@ public:
 
     bool IsIdle(const TLogoBlobID& collectionId) const {
         const auto* state = States.FindPtr(collectionId);
-        // The index association keeps the collection alive.
-        return !state || (!state->Run && !state->IndexCollectionId);
+        // The index association keeps both collections alive
+        return (!state || (!state->Run && !state->IndexCollectionId))
+            && !WalkCollectionsByIndex.contains(collectionId);
     }
 
     void EraseCollection(const TLogoBlobID& collectionId) {

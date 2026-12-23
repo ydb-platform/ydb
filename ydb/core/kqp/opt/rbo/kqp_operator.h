@@ -131,7 +131,7 @@ struct TPhysicalOpProps {
     std::optional<bool> UseBlockHashJoin;
     std::optional<double> Cost;
 
-    // CBO decision for this join's input edges.
+    // CBO chooses the input shuffles. The cast stage finalizes them before stage assignment.
     // std::nullopt means there was no explicit decision.
     // Empty vector means shuffle is eliminated.
     std::optional<TOrderedIUs<>> LeftShuffleBy;
@@ -484,7 +484,8 @@ public:
     TReplicate(const TReplicate&) = delete;
     TReplicate& operator=(const TReplicate&) = delete;
 
-    TIntrusivePtr<TOpReplicate> AddOutput();
+    // When replacing an existing branch, reuse its IDs for the corresponding input columns.
+    TIntrusivePtr<TOpReplicate> AddOutput(TSubstitutions rebindings = {});
     TIntrusivePtr<IOperator>& GetInput() Y_LIFETIME_BOUND { return Input_; }
     const TIntrusivePtr<IOperator>& GetInput() const Y_LIFETIME_BOUND { return Input_; }
     void SetInput(TIntrusivePtr<IOperator> input) {
@@ -627,6 +628,7 @@ public:
         const TStructExprType* PointsItemType = nullptr;
         TVector<TString> Columns;           // physical key columns pinned by the points
         TMaybe<size_t> ExpectedMaxPoints;   // Predicted from the read predicate while the points are not built
+        TMaybe<double> Selectivity;         // Share of the table's rows under the prefix, when the read is chosen by cost
         std::shared_ptr<TLazyPoints> Lazy;  // Shared by copies of the prefix, so the points are built once
         TExprNode::TPtr Predicate;          // The predicate the lazy points are built from
 
@@ -688,6 +690,14 @@ public:
 
     const TUnorderedIUs& GetColumns() const Y_LIFETIME_BOUND { return Columns_; }
     TUnorderedIUs& GetColumns() Y_LIFETIME_BOUND { return Columns_; }
+    // OriginalPredicate keeps range keys available for lookup rewrites. Once the range is final,
+    // a row source only returns columns used by the remaining plan. Diagnostic plans may lack liveness.
+    const TUnorderedIUs& GetSourceColumns() const Y_LIFETIME_BOUND {
+        if (StorageType == NYql::EStorageType::RowStorage && HasRanges() && Props.Analysis.LiveOut) {
+            return *Props.Analysis.LiveOut;
+        }
+        return Columns_;
+    }
     // Columns needed by embedded programs, independently of consumer liveness.
     // Inspect the OLAP program; never rewrite it as part of column pruning.
     TUnorderedIUs GetRequiredColumns(TExprContext& ctx) const;
@@ -1145,6 +1155,9 @@ public:
 
     bool IsMarkJoin() const { return MarkOutput.has_value(); }
 
+    // Effective keys for a physical input. An empty list means no shuffle.
+    TOrderedIUs<> GetInputShuffle(ui32 inputIndex) const;
+
     // The join keys, then the mark keys: the key order of the physical join.
     TJoinIUs::TPairs GetAllKeys() const;
 
@@ -1320,6 +1333,9 @@ public:
     TString GetExplainName() const override { return IsTopSort() ? "TopSort" : "Sort"; }
 
     std::optional<TExpression> LimitCond;
+    // The input yields the rows in the sort order within each task (an ordered index lookup stream). Once a merge
+    // connection orders the tasks, each task only has to apply the limit.
+    bool InputOrdered = false;
 
 protected:
     TIntrusivePtr<IOperator> CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const override;
@@ -1347,6 +1363,7 @@ public:
         TVector<TString> Columns; // Storage fields of the points tuple.
         TLookupKeys Equalities;
         TMaybe<size_t> ExpectedMaxPoints;
+        TMaybe<double> Selectivity; // Share of the table's rows under the prefix
     };
 
     TOpTableLookup(TIntrusivePtr<IOperator> input, TPositionHandle pos, const TExprNode::TPtr& table,
@@ -1431,6 +1448,7 @@ public:
 
     TString JoinKind;
     TJoinIUs JoinKeys;
+    const IOperator* SatisfiesTopSort = nullptr;
 };
 
 /***

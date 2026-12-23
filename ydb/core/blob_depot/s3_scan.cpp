@@ -70,7 +70,7 @@ namespace NKikimr::NBlobDepot {
                     return FinishWithError(std::move(*error));
                 }
 
-                Send(ParentId, new TEvScanFound(std::move(keysWithoutPrefix),
+                Send(ParentId, NActors::NewEvent<TEvScanFound>(std::move(keysWithoutPrefix),
                     result.GetIsTruncated() ? Listing.GetMarker() : TString(), std::nullopt));
                 PassAway();
             }
@@ -88,12 +88,12 @@ namespace NKikimr::NBlobDepot {
 
         void PassAway() override {
             // A live tablet shares this router with its agents. Drop any unresolved LIST owned by this scanner.
-            Send(WrapperId, new TEvents::TEvGone);
+            Send(WrapperId, NActors::NewEvent<TEvents::TEvGone>());
             TActorBootstrapped::PassAway();
         }
 
         void FinishWithError(TString error) {
-            Send(ParentId, new TEvScanFound({}, {}, std::move(error)));
+            Send(ParentId, NActors::NewEvent<TEvScanFound>(std::vector<std::tuple<TString, ui64>>{}, TString{}, std::move(error)));
             PassAway();
         }
 
@@ -155,7 +155,7 @@ namespace NKikimr::NBlobDepot {
         }
 
         void Finish(EProbeResult result) {
-            Send(Parent, new TEvProbeFinished(result, HeadIssuedAt));
+            Send(Parent, NActors::NewEvent<TEvProbeFinished>(result, HeadIssuedAt));
             PassAway();
         }
 

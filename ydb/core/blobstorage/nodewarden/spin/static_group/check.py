@@ -26,13 +26,34 @@ CASES = {
     "lost_transfer": ("geometry", "MIRROR REQUIRE_PROGRESS", "available"),
     "resume_on_destination": ("ballot", "WITNESS_TRANSFER", "partialTransfer"),
     "turnover": ("ballot", "", None),
+    "require_checkpoint": ("ballot", "REQUIRE_CHECKPOINT", "fresh.phase"),
+    "reject_replay": ("ballot", "REJECT_REPLAY", "fresh.phase"),
+    "check_base_only": ("ballot", "CHECK_BASE_ONLY", "latest>0 lastOK>0"),
     "ignore_accepted": ("ballot", "IGNORE_ACCEPTED", "!(chosen["),
     "lowest_ballot": ("ballot", "LOWEST_BALLOT", "!(chosen["),
     "late_accept": ("ballot", "STALE_WRITE", "!(chosen["),
     "late_commit": ("ballot", "STALE_COMMIT", "fresh.phase"),
     "early_apply": ("ballot", "EARLY_APPLY", "confirmed"),
-    "forget_child": ("ballot", "CLEAR_CHILD", "lastOK>0"),
-    "stale_fresh": ("ballot", "BLIND_FRESH", "lastOK>0"),
+    "forget_child": ("ballot", "CLEAR_CHILD", "inherited==lastOK"),
+    "stale_fresh": ("ballot", "BLIND_FRESH", "fresh.value>0 lastOK>0"),
+    "restore": ("restore", "", None),
+    "fresh_only": ("restore", "FRESH_ONLY", "votesX"),
+    "reuse_checkpoint": ("restore", "REUSE_CHECKPOINT", "votesX"),
+    "reuse_replay": ("restore", "REUSE_REPLAY", "votesX"),
+    "rollback": ("rollback", "", None),
+    "rollback_mixed_root": ("rollback", "MIXED", "base==2"),
+    "rollback_without_recovery": ("rollback", "SKIP_RECOVERY", "base+1"),
+    "rollback_on_accept": ("rollback", "EARLY_OK", "installed"),
+    "rollback_static_only": ("rollback", "STATIC_ONLY", "observed&7"),
+    "rollback_direct_downgrade": ("rollback", "DIRECT_DOWNGRADE", "reads&~(promises)"),
+    "rollback_with_promise": ("rollback", "KEEP_PROMISE", "observed promises"),
+    "rollback_prepare_only": ("rollback", "PREPARE_ONLY", "installed"),
+    "rollback_late_write": ("rollback", "LATE_WRITE", "observed installed"),
+    "rollback_after_expand": ("exit_after_expand", "", None),
+    "rollback_without_exit_check": ("exit_after_expand", "SKIP_EXIT_CHECK", "installed>"),
+    "rollback_catchup": ("catchup", "", None),
+    "rollback_without_fresh": ("catchup", "SKIP_FRESH", "target==5"),
+    "rollback_without_cas": ("catchup", "SKIP_CAS", "accepted==7"),
     "return": ("return", "", None),
     "stop_at_old_root": ("return", "LEGACY_GATE", "cycle"),
     "no_contact": ("return", "NO_CONTACT", "cycle"),
@@ -72,7 +93,7 @@ def check(directory, name, timeout):
             if expected == "cycle" and reason == "acceptance cycle" and "START OF CYCLE" in trace:
                 status = "EXPECTED_COUNTEREXAMPLE"
             elif expected and expected != "cycle" and any(
-                "text of failed assertion" in line and expected in line.replace(" ", "")
+                "text of failed assertion" in line and all(token in line.replace(" ", "") for token in expected.split())
                 for line in trace.splitlines()
             ):
                 status, reason = "EXPECTED_COUNTEREXAMPLE", expected

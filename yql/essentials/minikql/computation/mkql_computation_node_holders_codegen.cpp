@@ -2,6 +2,7 @@
 #include "mkql_computation_node_codegen.h" // Y_IGNORE
 #include "mkql_computation_node_pack.h"
 #include <yql/essentials/minikql/mkql_string_util.h>
+#include <util/generic/scope.h>
 
 namespace NKikimr::NMiniKQL {
 
@@ -220,12 +221,23 @@ public:
         : TBaseComputation(mutables, EValueRepresentation::Boxed)
         , ValueNodes_(std::move(valueNodes))
         , Cache_(mutables)
+        , DepthIndex_(mutables.CurValueIndex++)
     {
     }
 
     NUdf::TUnboxedValuePod DoCalculate(TComputationContext& ctx) const {
+        auto& counter = ctx.MutableValues[DepthIndex_];
+        const auto depth = counter.IsInvalid() ? 0ULL : counter.Get<ui64>();
+        counter = NUdf::TUnboxedValuePod(ui64(depth + 1));
+        Y_DEFER {
+            counter = NUdf::TUnboxedValuePod(ui64(depth));
+        };
+
         NUdf::TUnboxedValue* items = nullptr;
-        const auto result = Cache_.NewArray(ctx, ValueNodes_.size(), items);
+        // Only the outermost evaluation may reuse this node's cached arrays.
+        const auto result = depth
+                                ? ctx.HolderFactory.CreateDirectArrayHolder(ValueNodes_.size(), items)
+                                : Cache_.NewArray(ctx, ValueNodes_.size(), items);
         if (!ValueNodes_.empty()) {
             Y_ABORT_UNLESS(items);
             for (const auto& node : ValueNodes_) {
@@ -252,7 +264,35 @@ public:
         const auto itms = *Stateless_ || ctx.AlwaysInline
                               ? new AllocaInst(ptrType, 0U, "itms", &ctx.Func->getEntryBlock().back())
                               : new AllocaInst(ptrType, 0U, "itms", block);
-        const auto result = Cache_.GenNewArray(ValueNodes_.size(), itms, ctx, block);
+        const auto counterPtr = GetElementPtrInst::CreateInBounds(
+            valType, ctx.GetMutables(), {ConstantInt::get(idxType, DepthIndex_)}, "depth_ptr", block);
+        const auto rawDepth = new LoadInst(valType, counterPtr, "raw_depth", block);
+        const auto depth = SelectInst::Create(IsInvalid(rawDepth, block, context),
+                                              ConstantInt::get(Type::getInt64Ty(context), 0),
+                                              GetterFor<ui64>(rawDepth, context, block), "depth", block);
+        const auto nextDepth = BinaryOperator::CreateAdd(depth, ConstantInt::get(depth->getType(), 1), "next_depth", block);
+        new StoreInst(SetterFor<ui64>(nextDepth, context, block), counterPtr, block);
+
+        const auto cached = BasicBlock::Create(context, "cached_array", ctx.Func);
+        const auto fresh = BasicBlock::Create(context, "fresh_array", ctx.Func);
+        const auto fill = BasicBlock::Create(context, "fill_array", ctx.Func);
+        const auto topLevel = CmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_EQ,
+                                              depth, ConstantInt::get(depth->getType(), 0), "top_level", block);
+        BranchInst::Create(cached, fresh, topLevel, block);
+        const auto result = PHINode::Create(valType, 2, "array", fill);
+
+        block = cached;
+        const auto cachedArray = Cache_.GenNewArray(ValueNodes_.size(), itms, ctx, block);
+        result->addIncoming(cachedArray, block);
+        BranchInst::Create(fill, block);
+
+        block = fresh;
+        const auto freshArray = EmitFunctionCall<&THolderFactory::CreateDirectArrayHolder>(
+            valType, {ctx.GetFactory(), ConstantInt::get(Type::getInt64Ty(context), ValueNodes_.size()), itms}, ctx, block);
+        result->addIncoming(freshArray, block);
+        BranchInst::Create(fill, block);
+
+        block = fill;
         const auto itemsPtr = new LoadInst(ptrType, itms, "items", block);
 
         ui32 i = 0U;
@@ -262,6 +302,7 @@ public:
                 {ConstantInt::get(idxType, 0), ConstantInt::get(idxType, i++)}, "item", block);
             GetNodeValue(itemPtr, node, ctx, block);
         }
+        new StoreInst(SetterFor<ui64>(depth, context, block), counterPtr, block);
         return result;
     }
 #endif
@@ -272,6 +313,7 @@ private:
 
     const TComputationNodePtrVector ValueNodes_;
     const TContainerCacheOnContext Cache_;
+    const ui32 DepthIndex_;
 };
 
 class TVariantNode: public TMutableCodegeneratorNode<TVariantNode> {

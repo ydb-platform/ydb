@@ -1,0 +1,6 @@
+SELECT
+    Just(index) AS lhs,
+    0U AS table_index
+FROM
+    Input
+;

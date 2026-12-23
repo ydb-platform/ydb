@@ -98,11 +98,12 @@ TErrorOr<TStatisticPath> ParseStatisticPath(const TStatisticPathType& path)
     return TStatisticPath(path);
 }
 
-TErrorOr<TStatisticPath> SlashedStatisticPath(const TStatisticPathType& path)
+TStatisticPath ParseSlashedStatisticPath(const TStatisticPathType& path)
 {
     std::string copy;
     std::replace_copy(path.begin(), path.end(), std::back_inserter(copy), TChar('/'), Delimiter);
-    return ParseStatisticPath(copy);
+    return ParseStatisticPath(copy)
+        .ValueOrThrow();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -228,7 +229,7 @@ TStatisticPathLiteral operator""_L(const char* str, size_t len)
 
 TStatisticPath operator""_SP(const char* str, size_t len)
 {
-    return SlashedStatisticPath(TStatisticPathType(str, len)).ValueOrThrow();
+    return ParseSlashedStatisticPath(TStatisticPathType(str, len));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

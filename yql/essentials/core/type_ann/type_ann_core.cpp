@@ -13081,6 +13081,23 @@ IGraphTransformer::TStatus SqlProjectWrapper(const TExprNode::TPtr& input, TExpr
     return IGraphTransformer::TStatus::Ok;
 }
 
+IGraphTransformer::TStatus YqlColumnMapWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
+    Y_UNUSED(output);
+    if (!EnsureMinMaxArgsCount(*input, 2, 3, ctx.Expr) || !EnsureTupleOfAtoms(input->Head(), ctx.Expr)) {
+        return IGraphTransformer::TStatus::Error;
+    }
+    if (input->ChildrenSize() == 3 && !EnsureTupleOfAtoms(input->Tail(), ctx.Expr)) {
+        return IGraphTransformer::TStatus::Error;
+    }
+    bool isUniversal;
+    const auto status = ConvertToLambda(input->ChildRef(1), ctx.Expr, isUniversal, 1);
+    if (status.Level != IGraphTransformer::TStatus::Ok) {
+        return status;
+    }
+    input->SetTypeAnn(ctx.Expr.MakeType<TUnitExprType>());
+    return IGraphTransformer::TStatus::Ok;
+}
+
 IGraphTransformer::TStatus SqlProjectItemWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
     YQL_ENSURE(input->IsCallable({"SqlProjectItem", "SqlProjectStarItem"}));
     const bool isStar = input->IsCallable("SqlProjectStarItem");
@@ -16508,7 +16525,7 @@ TSyncFunctionsMap::TSyncFunctionsMap() {
     ExtFunctions["AggregationTraits"] = &AggregationTraitsWrapper;
     ExtFunctions["MultiAggregate"] = &MultiAggregateWrapper;
     Functions["AggOverState"] = &AggOverStateWrapper;
-    Functions["SqlAggregateAll"] = &SqlAggregateAllWrapper;
+    ExtFunctions["SqlAggregateAll"] = &SqlAggregateAllWrapper;
     Functions["CountedAggregateAll"] = &CountedAggregateAllWrapper;
     Functions["AggApply"] = &AggApplyWrapper;
     Functions["AggApplyState"] = &AggApplyWrapper;
@@ -16942,7 +16959,7 @@ TSyncFunctionsMap::TSyncFunctionsMap() {
     ColumnOrderFunctions["CalcOverWindow"] = &OrderForCalcOverWindow;
 
     ColumnOrderFunctions["RemovePrefixMembers"] = &OrderFromFirstAndOutputType;
-    ColumnOrderFunctions["Sort"] = ColumnOrderFunctions["Take"] = ColumnOrderFunctions["Skip"] =
+    ColumnOrderFunctions["Sort"] = ColumnOrderFunctions["Take"] = ColumnOrderFunctions["Skip"] = ColumnOrderFunctions["Reverse"] =
         ColumnOrderFunctions["Filter"] = ColumnOrderFunctions["OrderedFilter"] = &OrderFromFirst;
     ColumnOrderFunctions["AssumeSorted"] = ColumnOrderFunctions["Unordered"] =
         ColumnOrderFunctions["UnorderedSubquery"] = ColumnOrderFunctions["AssumeUniq"] = &OrderFromFirst;
@@ -16953,6 +16970,7 @@ TSyncFunctionsMap::TSyncFunctionsMap() {
     ExtFunctions["YqlSelect"] = &SqlSelectWrapper;
     ExtFunctions["YqlSetItem"] = &SqlSetItemWrapper;
     ExtFunctions["YqlResultItem"] = &SqlResultItemWrapper;
+    Functions["YqlColumnMap"] = &YqlColumnMapWrapper;
     ExtFunctions["YqlValuesList"] = &SqlValuesListWrapper;
     Functions["YqlColumnRef"] = &SqlColumnRefWrapper;
     Functions["YqlColumnRefOrType"] = &SqlColumnRefWrapper;

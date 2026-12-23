@@ -6,6 +6,7 @@
 
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/tx/replication/service/service.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
 
@@ -42,6 +43,84 @@ void SeedObjects(TSchemaSyncEnv& env, ui64 rid) {
     ))", rid, rid, rid));
 }
 
+// An added index kind that is not followed must not fail the whole replication.
+void CheckUnsupportedAddedIndex(const TString& kind, bool strict = false) {
+    auto flags = TSchemaSyncEnv::DefaultFlags();
+    flags.SetEnableAsyncIndexReplication(true);
+    TSchemaSyncEnv env(true, flags, {
+        "CREATE TABLE `/Root/src/a` (key Uint32, value Utf8, PRIMARY KEY (key));",
+        "CREATE TABLE `/Root/src/b` (key Uint32, value Utf8, PRIMARY KEY (key));",
+    });
+    if (strict) {
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(
+            NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
+    }
+    env.ExecData(env.Source, R"(
+        UPSERT INTO `/Root/src/a` (key, value) VALUES (1u, "a1"u);
+        UPSERT INTO `/Root/src/b` (key, value) VALUES (1u, "b1"u);
+    )");
+
+    const auto waitFor = [&](TStringBuf what, auto&& pred) {
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+            return pred(desc);
+        }, what);
+    };
+    const auto rows = [&](const TString& table, const TString& expected) {
+        return [&env, table, expected](const auto&) { return env.Read(env.Destination, table) == expected; };
+    };
+
+    waitFor("initial rows of a", rows("/Root/dst/a", R"([[[1u];["a1"]]])"));
+    waitFor("initial rows of b", rows("/Root/dst/b", R"([[[1u];["b1"]]])"));
+
+    const TString alter = TStringBuilder() << "ALTER TABLE `/Root/src/a` ADD INDEX by_value "
+        << kind << " ON (value);";
+    NYdb::NTable::TTableClient client(env.Source.GetDriver());
+    auto session = env.Source.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+    for (int i = 0;; ++i) {
+        // the table can still be under the changefeed's operation
+        const auto result = env.Source.RunCall([&] { return session.ExecuteSchemeQuery(alter).GetValueSync(); });
+        if (result.IsSuccess()) {
+            break;
+        }
+        UNIT_ASSERT_C(i < 100, result.GetIssues().ToString());
+        Sleep(TDuration::MilliSeconds(100));
+    }
+
+    env.ExecData(env.Source, R"(
+        UPSERT INTO `/Root/src/a` (key, value) VALUES (2u, "a2"u);
+        UPSERT INTO `/Root/src/b` (key, value) VALUES (2u, "b2"u);
+    )");
+    if (strict) {
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.GetState().HasError() && desc.ShortDebugString().Contains(kind == "GLOBAL SYNC"
+                ? "ADD SYNC INDEX replication requires global consistency"
+                : "ADD INDEX replication is not supported: by_value");
+        }, "replication error");
+        return;
+    }
+    waitFor("the index in not_replicated", [](const auto& desc) {
+        const auto& notReplicated = desc.GetSchemaSync().GetNotReplicatedObjects();
+        return notReplicated.size() == 1 && notReplicated[0].GetSrcPath() == "/Root/src/a/by_value"
+            && notReplicated[0].GetReason();
+    });
+    waitFor("post-DDL rows of a", rows("/Root/dst/a", R"([[[1u];["a1"]];[[2u];["a2"]]])"));
+    waitFor("post-DDL rows of b", rows("/Root/dst/b", R"([[[1u];["b1"]];[[2u];["b2"]]])"));
+
+    env.Exec(env.Source, "CREATE TABLE `/Root/src/c` (key Uint32, value Utf8, PRIMARY KEY (key));");
+    env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/c` (key, value) VALUES (3u, "c3"u);)");
+    waitFor("the new table", rows("/Root/dst/c", R"([[[3u];["c3"]]])"));
+
+    const auto dst = env.Destination.GetDescription("/Root/dst/a");
+    UNIT_ASSERT_VALUES_EQUAL(dst.GetPathDescription().GetTable().TableIndexesSize(), 0);
+    const auto desc = env.Describe();
+    for (const auto& target : desc.GetTargets()) {
+        UNIT_ASSERT_C(!TString(target.GetDstPath()).Contains("by_value"), desc.ShortDebugString());
+    }
+}
+
 ui64 CountRows(TSchemaSyncEnv& env, const TString& table, const TString& keyColumn, const TString& keyColumn2 = {}) {
     const TString range = keyColumn2
         ? Sprintf("'('%s (Null) (Void)) '('%s (Null) (Void))", keyColumn.c_str(), keyColumn2.c_str())
@@ -64,7 +143,9 @@ ui64 ReadSchemaObjectId(TSchemaSyncEnv& env, ui64 rid) {
 
 void WaitForNotReplicatedIndex(TSchemaSyncEnv& env) {
     env.WaitFor([&] {
-        return JoinSeq(",", env.Describe().GetSchemaSync().GetNotReplicated()) == "/Root/src/table/by_async";
+        const auto record = env.Describe();
+        return record.GetSchemaSync().NotReplicatedObjectsSize() == 1
+            && record.GetSchemaSync().GetNotReplicatedObjects(0).GetSrcPath() == "/Root/src/table/by_async";
     }, "the index in not_replicated");
 }
 
@@ -83,7 +164,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
             .SrcIdentity = "200", .State = ESchemaObjectState::Blocked, .Issue = "occupied",
             .Kind = TReplication::ETargetKind::Topic};
         state.Objects[3] = TSchemaObject{.Id = 3, .SrcPath = "/Root/src/c", .State = ESchemaObjectState::Pending};
-        state.NotReplicated.push_back("/Root/src/topic");
+        state.NotReplicatedObjects.push_back({"/Root/src/topic", "Topics are not followed", true});
 
         UNIT_ASSERT_VALUES_EQUAL(state.FindBySrcPath("/Root/src/b")->Id, 2);
         UNIT_ASSERT_VALUES_EQUAL(state.FindByDstPath("/Root/dst/a")->Id, 1);
@@ -108,7 +189,27 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         UNIT_ASSERT_VALUES_EQUAL(out.GetObjects(0).GetIssue(), "occupied");
         UNIT_ASSERT_VALUES_EQUAL(ui32(out.GetObjects(0).GetKind()), ui32(NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TOPIC));
         UNIT_ASSERT_VALUES_EQUAL(ui32(out.GetObjects(1).GetKind()), ui32(NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TABLE));
-        UNIT_ASSERT_VALUES_EQUAL(out.NotReplicatedSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(out.NotReplicatedObjectsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(out.GetNotReplicatedObjects(0).GetSrcPath(), "/Root/src/topic");
+        UNIT_ASSERT_VALUES_EQUAL(out.GetNotReplicatedObjects(0).GetReason(), "Topics are not followed");
+    }
+
+    Y_UNIT_TEST(TopicConsumerPublicNames) {
+        UNIT_ASSERT(IsTopicConsumerListed({"c1"}, "", "c1"));
+        UNIT_ASSERT(IsTopicConsumerListed({"c1"}, "other", "c1"));
+        UNIT_ASSERT(IsTopicConsumerListed({"other", "shared/c1"}, "shared/c1", "c1")); // federated
+        UNIT_ASSERT(IsTopicConsumerListed({"a/c1"}, "", "a/c1"));
+        UNIT_ASSERT(!IsTopicConsumerListed({"shared/c2", "c11", "other/c1"}, "shared/c2", "c1"));
+        UNIT_ASSERT(!IsTopicConsumerListed({}, "shared/c1", "c1"));
+        // first-class source: an application consumer shared/c1 is not c1
+        UNIT_ASSERT(!IsTopicConsumerListed({"shared/c1"}, "", "c1"));
+        UNIT_ASSERT(!IsTopicConsumerListed({"shared/c1", "r"}, "r", "c1"));
+        // prefixed only and unmarked: neither listed nor missing
+        UNIT_ASSERT(IsTopicConsumerUnmarked({"shared/c1"}, "", "c1"));
+        UNIT_ASSERT(IsTopicConsumerUnmarked({"shared/c1", "r"}, "r", "c1"));
+        UNIT_ASSERT(!IsTopicConsumerUnmarked({"shared/c1"}, "shared/c1", "c1"));
+        UNIT_ASSERT(!IsTopicConsumerUnmarked({"c1", "shared/c1"}, "", "c1"));
+        UNIT_ASSERT(!IsTopicConsumerUnmarked({"other"}, "", "c1"));
     }
 
     Y_UNIT_TEST(NotReplicatedIndexes) {
@@ -117,15 +218,83 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         object.Id = 1;
         object.SrcPath = "/Root/src/t";
         object.State = ESchemaObjectState::Active;
-        UNIT_ASSERT(SetNotReplicatedIndexes(object, TVector<TString>{"a", "b"}));
+        const TVector<TNotReplicatedObject> indexes{{"a", "ra"}, {"b", "rb"}};
+        UNIT_ASSERT(SetNotReplicatedIndexes(object, indexes));
         UNIT_ASSERT(!SetNotReplicatedIndexes(object, std::nullopt));
-        UNIT_ASSERT(!SetNotReplicatedIndexes(object, TVector<TString>{"a", "b"}));
+        UNIT_ASSERT(!SetNotReplicatedIndexes(object, indexes));
+        UNIT_ASSERT(SetNotReplicatedIndexes(object, TVector<TNotReplicatedObject>{{"a", "ra"}, {"b", "other"}}));
+        UNIT_ASSERT(SetNotReplicatedIndexes(object, indexes));
         NKikimrReplication::TSchemaSyncState out;
         state.Serialize(out);
-        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", out.GetNotReplicated()), "/Root/src/t/a,/Root/src/t/b");
+        UNIT_ASSERT_VALUES_EQUAL(out.NotReplicatedObjectsSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(out.GetNotReplicatedObjects(0).GetSrcPath(), "/Root/src/t/a");
+        UNIT_ASSERT_VALUES_EQUAL(out.GetNotReplicatedObjects(1).GetSrcPath(), "/Root/src/t/b");
+        UNIT_ASSERT_VALUES_EQUAL(out.GetNotReplicatedObjects(1).GetReason(), "rb");
 
-        UNIT_ASSERT(SetNotReplicatedIndexes(object, TVector<TString>{}));
+        UNIT_ASSERT(SetNotReplicatedIndexes(object, TVector<TNotReplicatedObject>{}));
         UNIT_ASSERT(object.NotReplicatedIndexes.empty());
+    }
+
+    Y_UNIT_TEST(NotReplicatedObjectsOrderIsCanonical) {
+        TSchemaSyncState state;
+        const TVector<TNotReplicatedObject> sorted = {{"/Root/src/a", "ra", true}, {"/Root/src/b", "rb", false}};
+        UNIT_ASSERT(SetNotReplicatedObjects(state, {sorted[1], sorted[0]}));
+        UNIT_ASSERT_VALUES_EQUAL(state.NotReplicatedObjects, sorted);
+        UNIT_ASSERT(!SetNotReplicatedObjects(state, sorted));
+        UNIT_ASSERT(!SetNotReplicatedObjects(state, {sorted[1], sorted[0]}));
+        UNIT_ASSERT(SetNotReplicatedObjects(state, {sorted[0]}));
+        UNIT_ASSERT(SetNotReplicatedObjects(state, {}));
+        UNIT_ASSERT(state.NotReplicatedObjects.empty());
+    }
+
+    Y_UNIT_TEST(NotReplicatedIndexColumnsRoundTrip) {
+        using TNames = TControllerSchema::SchemaObjects::NotReplicatedIndexes;
+        using TReasons = TControllerSchema::SchemaObjects::NotReplicatedReasons;
+        auto raw = [](const TRawTypeValue& value) {
+            return TString(static_cast<const char*>(value.Data()), value.Size());
+        };
+        const TVector<TNotReplicatedObject> entries = {{"x", "rx"}, {"y", ""}};
+        const auto names = NIceDb::TConvert<TNames, TRawTypeValue>::Convert(entries);
+        const auto reasons = NIceDb::TConvert<TReasons, TRawTypeValue>::Convert(entries);
+        UNIT_ASSERT_VALUES_EQUAL(raw(names), "x/y");
+        UNIT_ASSERT_VALUES_EQUAL(raw(reasons), "rx\n");
+        const TVector<TNotReplicatedObject> decoded = MergeNotReplicatedReasons(
+            NIceDb::TConvert<TNames, TNames::Type>::Convert(static_cast<const TRawTypeValue&>(names)),
+            NIceDb::TConvert<TReasons, TReasons::Type>::Convert(static_cast<const TRawTypeValue&>(reasons)));
+        UNIT_ASSERT_VALUES_EQUAL(decoded, (TVector<TNotReplicatedObject>{{"x", "rx"}, {"y", "Reason not recorded by an earlier version"}}));
+        // a row written before the reasons column
+        UNIT_ASSERT_VALUES_EQUAL(MergeNotReplicatedReasons(TNames::Decode("x/y"), {}),
+            (TVector<TNotReplicatedObject>{{"x", "Reason not recorded by an earlier version"},
+                {"y", "Reason not recorded by an earlier version"}}));
+    }
+
+    Y_UNIT_TEST(PersistNotReplicatedObjects) {
+        using Schema = TControllerSchema;
+        NTable::TDatabase database;
+        NIceDb::TNiceDb db(database);
+        ui64 stamp = 0;
+        auto run = [&](auto&& body) {
+            NTable::TDummyEnv env;
+            database.Begin(++stamp, env);
+            body();
+            database.Commit(stamp, true);
+        };
+        auto load = [&] {
+            TVector<TNotReplicatedObject> entries;
+            run([&] {
+                auto row = db.Table<Schema::SchemaSync>().Key(7).Select();
+                UNIT_ASSERT(row.IsReady() && row.IsValid());
+                entries = ParseNotReplicatedObjects(row.GetValueOrDefault<Schema::SchemaSync::NotReplicated>(TString()));
+            });
+            return entries;
+        };
+
+        run([&] { db.Materialize<Schema>(); });
+        const TVector<TNotReplicatedObject> entries = {{"/Root/src/topic", "Topics are not followed", true}, {"/Root/src/db", "", false}};
+        run([&] { PersistNotReplicatedObjects(db, 7, entries); });
+        UNIT_ASSERT_VALUES_EQUAL(load(), entries);
+        run([&] { PersistNotReplicatedObjects(db, 7, {}); });
+        UNIT_ASSERT(load().empty());
     }
 
     Y_UNIT_TEST(PersistAndErase) {
@@ -163,7 +332,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         state.NextObjectId = 3;
         state.Objects[1] = TSchemaObject{.Id = 1, .SrcPath = "/Root/src/a", .DstPath = "/Root/dst/a",
             .SrcIdentity = "100", .State = ESchemaObjectState::Dropping, .TargetId = 5, .MissingCount = 2, .Issue = "gone",
-            .NotReplicatedIndexes = {"x", "y"}, .Kind = TReplication::ETargetKind::Topic, .PartitionCount = 4};
+            .NotReplicatedIndexes = {{"x", "rx"}, {"y", ""}}, .Kind = TReplication::ETargetKind::Topic, .PartitionCount = 4};
         state.Objects[2] = TSchemaObject{.Id = 2, .SrcPath = "/Root/src/b", .DstPath = "/Root/dst/b"};
         run([&] {
             PersistSchemaSyncState(db, 7, state);
@@ -191,7 +360,9 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
             UNIT_ASSERT_VALUES_EQUAL(object.GetValue<Schema::SchemaObjects::TargetId>(), 5);
             UNIT_ASSERT_VALUES_EQUAL(object.GetValue<Schema::SchemaObjects::MissingCount>(), 2);
             UNIT_ASSERT_VALUES_EQUAL(object.GetValue<Schema::SchemaObjects::Issue>(), "gone");
-            UNIT_ASSERT_VALUES_EQUAL(object.GetValue<Schema::SchemaObjects::NotReplicatedIndexes>(), "x/y");
+            UNIT_ASSERT_VALUES_EQUAL(MergeNotReplicatedReasons(object.GetValue<Schema::SchemaObjects::NotReplicatedIndexes>(),
+                object.GetValue<Schema::SchemaObjects::NotReplicatedReasons>()),
+                (TVector<TNotReplicatedObject>{{"x", "rx"}, {"y", "Reason not recorded by an earlier version"}}));
             UNIT_ASSERT(object.GetValueOrDefault<Schema::SchemaObjects::Kind>() == TReplication::ETargetKind::Topic);
             UNIT_ASSERT_VALUES_EQUAL(object.GetValueOrDefault<Schema::SchemaObjects::PartitionCount>(), 4);
 
@@ -355,7 +526,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         UNIT_ASSERT(sync->Objects[0].State == EObjectState::Blocked);
         UNIT_ASSERT_VALUES_EQUAL(sync->Objects[0].Issues.Size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(sync->Objects[0].Issues.begin()->GetMessage(), "occupied");
-        UNIT_ASSERT(sync->NotReplicated.empty());
+        UNIT_ASSERT(sync->NotReplicatedObjects.empty());
     }
 
     Y_UNIT_TEST(PublicDescribeWithoutMode) {
@@ -390,7 +561,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
             const auto items = desc.GetItems();
             return items.size() == 1 && items[0].SrcChangefeedName;
         });
-        UNIT_ASSERT(PublicDescribe(env).GetReplicationDescription().GetSchemaSync()->NotReplicated.empty());
+        UNIT_ASSERT(PublicDescribe(env).GetReplicationDescription().GetSchemaSync()->NotReplicatedObjects.empty());
 
         NYdb::NTable::TTableClient client(env.Source.GetDriver());
         auto session = env.Source.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
@@ -406,8 +577,8 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
             Sleep(TDuration::MilliSeconds(100));
         }
         waitFor("the index in not_replicated", [&](const auto& desc) {
-            const auto& notReplicated = desc.GetSchemaSync()->NotReplicated;
-            return notReplicated.size() == 1 && notReplicated[0] == "/Root/src/table/by_async";
+            const auto& notReplicated = desc.GetSchemaSync()->NotReplicatedObjects;
+            return notReplicated.size() == 1 && notReplicated[0].SourcePath == "/Root/src/table/by_async";
         });
         const auto dst = env.Destination.GetDescription("/Root/dst/table");
         UNIT_ASSERT_C(dst.GetPathDescription().HasTable(), dst.ShortDebugString());
@@ -417,8 +588,8 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         env.RebootController();
         const auto isListed = [&] {
             const auto result = PublicDescribe(env);
-            const auto notReplicated = result.GetReplicationDescription().GetSchemaSync()->NotReplicated;
-            return notReplicated.size() == 1 && notReplicated[0] == "/Root/src/table/by_async";
+            const auto notReplicated = result.GetReplicationDescription().GetSchemaSync()->NotReplicatedObjects;
+            return notReplicated.size() == 1 && notReplicated[0].SourcePath == "/Root/src/table/by_async";
         };
         UNIT_ASSERT_C(isListed(), env.Describe().ShortDebugString());
         env.WaitRound();
@@ -437,8 +608,8 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
             const auto& desc = result.GetReplicationDescription();
             UNIT_ASSERT_C(desc.GetState() != NYdb::NReplication::TReplicationDescription::EState::Error,
                 desc.GetErrorState().GetIssues().ToString());
-            const auto& notReplicated = desc.GetSchemaSync()->NotReplicated;
-            if (notReplicated.size() == 1 && notReplicated[0] == "/Root/src/table/by_async") {
+            const auto& notReplicated = desc.GetSchemaSync()->NotReplicatedObjects;
+            if (notReplicated.size() == 1 && notReplicated[0].SourcePath == "/Root/src/table/by_async") {
                 break;
             }
             UNIT_ASSERT_C(i < 600, "Timed out waiting for the index in not_replicated: " << env.Describe().ShortDebugString());
@@ -450,8 +621,40 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
 
         env.RebootController();
         const auto rebooted = PublicDescribe(env);
-        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", rebooted.GetReplicationDescription().GetSchemaSync()->NotReplicated),
-            "/Root/src/table/by_async");
+        const auto& sync = rebooted.GetReplicationDescription().GetSchemaSync();
+        UNIT_ASSERT_VALUES_EQUAL(sync->NotReplicatedObjects.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sync->NotReplicatedObjects[0].SourcePath, "/Root/src/table/by_async");
+        UNIT_ASSERT_VALUES_EQUAL(sync->NotReplicatedObjects[0].Reason, "Async index replication is not enabled");
+    }
+
+    // YDBBUGS-1549: an excluded topic carries its reason in the public describe across rounds and a reboot.
+    Y_UNIT_TEST_TWIN(ExcludedTopicReasonInPublicDescribe, FlagOffAtRuntime) {
+        auto flags = FlagOffAtRuntime ? TSchemaSyncEnv::TopicFlags() : TSchemaSyncEnv::DefaultFlags();
+        TSchemaSyncEnv env(true, flags);
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        if (FlagOffAtRuntime) {
+            env.Destination.GetRuntime().GetAppData().FeatureFlags.SetEnableTopicReplication(false);
+        }
+        const TString reason = FlagOffAtRuntime ? "Topic replication is not enabled" : "Topics are not followed";
+        env.CreateTopic(env.Source, "/Root/src/topic");
+        const auto hasReason = [&] {
+            const auto result = PublicDescribe(env);
+            const auto& notReplicated = result.GetReplicationDescription().GetSchemaSync()->NotReplicatedObjects;
+            return notReplicated.size() == 1 && notReplicated[0].SourcePath == "/Root/src/topic"
+                && notReplicated[0].Reason == reason;
+        };
+        env.WaitFor(hasReason, "topic listed with its reason");
+        for (bool reboot : {false, true}) {
+            if (reboot) {
+                env.RebootController();
+                UNIT_ASSERT_C(hasReason(), env.Describe().ShortDebugString());
+            }
+            for (int i = 0; i < 3; ++i) {
+                env.WaitRound();
+                UNIT_ASSERT_C(hasReason(), env.Describe().ShortDebugString());
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 0);
     }
 
     Y_UNIT_TEST(ShouldWarnFromSchemaObjectWhenTargetHasNoNotReplicatedIndexes) {
@@ -503,6 +706,26 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         const auto record = env.Describe();
         UNIT_ASSERT_VALUES_EQUAL_C(record.TargetsSize(), 1, record.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(record.GetTargets(0).IssuesSize(), 0, record.ShortDebugString());
+    }
+
+    Y_UNIT_TEST(AddedUniqueIndexKeepsReplicationRunning) {
+        CheckUnsupportedAddedIndex("GLOBAL UNIQUE SYNC");
+    }
+
+    Y_UNIT_TEST(AddedAsyncIndexKeepsReplicationRunning) {
+        CheckUnsupportedAddedIndex("GLOBAL ASYNC");
+    }
+
+    Y_UNIT_TEST(AddedSyncIndexKeepsReplicationRunning) {
+        CheckUnsupportedAddedIndex("GLOBAL SYNC");
+    }
+
+    Y_UNIT_TEST(AddedUniqueIndexFailsReplicationUnderStrictPolicy) {
+        CheckUnsupportedAddedIndex("GLOBAL UNIQUE SYNC", true);
+    }
+
+    Y_UNIT_TEST(AddedSyncIndexFailsReplicationUnderStrictPolicy) {
+        CheckUnsupportedAddedIndex("GLOBAL SYNC", true);
     }
 }
 

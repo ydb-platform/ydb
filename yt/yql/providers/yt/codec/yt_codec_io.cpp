@@ -1,5 +1,9 @@
 #include "yt_codec_io.h"
 
+#include <yt/cpp/mapreduce/interface/io.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/errors.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
+
 #include <yql/essentials/public/result_format/yql_restricted_yson.h>
 #include <yql/essentials/public/udf/arrow/args_dechunker.h>
 #include <yql/essentials/providers/common/codec/arrow/yql_codec_buf_input_stream.h>
@@ -41,6 +45,7 @@
 #include <util/system/mutex.h>
 #include <util/system/thread.h>
 #include <util/stream/file.h>
+#include <util/stream/holder.h>
 
 #include <arrow/ipc/writer.h>
 #include <arrow/ipc/reader.h>
@@ -2439,11 +2444,47 @@ void TMkqlWriterImpl::Report() {
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+TMkqlInput::TMkqlInput(THolder<IInputStream> input)
+    : Input_(std::move(input))
+{
+    Y_ENSURE(Input_, "Missing MKQL input stream");
+}
+
+bool TMkqlInput::Retry(const TMaybe<ui32>&, const TMaybe<ui64>&, const std::exception_ptr&) {
+    return false;
+}
+
+void TMkqlInput::ResetRetries() {
+}
+
+bool TMkqlInput::HasRangeIndices() const {
+    return false;
+}
+
+void TMkqlInput::Abort() {
+    Aborted_ = true;
+}
+
+bool TMkqlInput::IsAborted() const {
+    return Aborted_;
+}
+
+size_t TMkqlInput::DoRead(void* buf, size_t len) {
+    if (IsAborted()) {
+        ythrow NYT::TInputStreamAbortedError() << "Stream was aborted";
+    }
+    const auto count = Input_->Read(buf, len);
+    if (IsAborted()) {
+        ythrow NYT::TInputStreamAbortedError() << "Stream was aborted";
+    }
+    return count;
+}
+
 THolder<IInputStream> MakeStringInput(const TString& str, bool decompress) {
     if (decompress) {
-        return MakeHolder<THoldingStream<TBrotliDecompress, TStringInput>>(MakeHolder<TStringInput>(str));
+        return MakeHolder<THoldingStream<TBrotliDecompress, TStringStream>>(MakeHolder<TStringStream>(str));
     } else {
-        return MakeHolder<TStringInput>(str);
+        return MakeHolder<TStringStream>(str);
     }
 }
 

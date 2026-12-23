@@ -204,6 +204,22 @@ Y_UNIT_TEST_SUITE(TTestProtoBufIO) {
         }
     }
 
+    Y_UNIT_TEST(TextFormatStringAndStream) {
+        const TString text = "Foo: 17\nBar: 2\n";
+        const auto options = EParseFromTextFormatOption::AllowUnknownField;
+        TStringStream streamWarnings, stringWarnings;
+        TStringInput input(text);
+        NProtobufUtilUt::TTextTest message;
+        const auto expected = ParseFromTextFormat<NProtobufUtilUt::TTextTest>(input, options, &streamWarnings);
+        UNIT_ASSERT(TryParseTextFormatFromString(text, message, options, &stringWarnings));
+        UNIT_ASSERT(NProtoBuf::IsEqual(expected, message));
+        UNIT_ASSERT_VALUES_EQUAL(streamWarnings.Str(), stringWarnings.Str());
+        UNIT_ASSERT(!TryParseTextFormatFromString(text, message));
+        UNIT_ASSERT(!message.HasFoo());
+        UNIT_ASSERT_EXCEPTION(ParseTextFormatFromString(text, message), yexception);
+        UNIT_ASSERT(!message.HasFoo());
+    }
+
     Y_UNIT_TEST(TestSerializeToTextFormatWithEnumId) {
         TTempDir tempDir;
         const TFsPath correctNameFileName = TFsPath{tempDir()} / "correct_name.pb.txt";

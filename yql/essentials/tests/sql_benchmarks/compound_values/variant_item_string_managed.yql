@@ -1,0 +1,5 @@
+SELECT
+    VariantItem(value) AS result
+FROM
+    Input
+;

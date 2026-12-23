@@ -22,6 +22,8 @@ struct TVDiskReplicationStatus {
     std::optional<bool> DurabilityReplicated = true;
     bool FailSecondRealm = false;
     bool OnlyFirstRealm = false;
+    bool ReadOnly = false;
+    ui32 StatusFlags = NKikimrBlobStorage::StatusIsValid;
 };
 
 class TGroupStateFixture {
@@ -58,9 +60,9 @@ public:
         for (TGroupReplicationInfo::TVDisk& disk : Info.VDisks) {
             disk.Id = TVDiskID(groupId, generation, disk.Id.FailRealm, disk.Id.FailDomain, 0);
         }
-        std::unique_ptr<TEvGroupState::TEvUpdate> event = std::make_unique<TEvGroupState::TEvUpdate>(groupId);
+        std::unique_ptr<TEvGroupState::TEvUpdate> event = NActors::MakeEventUnique<TEvGroupState::TEvUpdate>(groupId);
         event->Info = Info;
-        Runtime.Send(new IEventHandle(Actor, Controller, event.release()), 0, true);
+        Runtime.Send(IEventHandle::Create(Actor, Controller, event.release()), 0, true);
     }
 
     void ReplyRound(ui32 requests, const TVDiskReplicationStatus& status = {}) {
@@ -98,7 +100,8 @@ public:
         const bool replicated = status.Replicated && available && status.ReplicatingRealm != disk.FailRealm;
         const auto replyStatus = status.ErrorDisk == diskId ? NKikimrProto::ERROR : NKikimrProto::OK;
         std::unique_ptr<TEvBlobStorage::TEvVStatusResult> result =
-            std::make_unique<TEvBlobStorage::TEvVStatusResult>(replyStatus, disk, true, replicated, false, 1);
+            std::make_unique<TEvBlobStorage::TEvVStatusResult>(replyStatus, disk, true, replicated, status.ReadOnly, 1);
+        result->Record.SetStatusFlags(status.StatusFlags);
         if (status.DurabilityReplicated) {
             result->Record.SetDurabilityReplicated(*status.DurabilityReplicated && available);
         }
@@ -223,6 +226,15 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
         NGroupSyncer::TEvRunMirror3dcRepair::TPtr repair = fixture.GetRepair();
         fixture.AssertNoProposal();
         fixture.ReplyRepair(repair, NKikimrProto::OK);
+        // Repair can start before generation sync finishes, but promotion needs explicit confirmation.
+        fixture.ReplyRound(6, status);
+        fixture.Runtime.SimulateSleep(TDuration::Seconds(5));
+        fixture.AssertNoProposal();
+        status.DurabilityReplicated.reset();
+        fixture.ReplyRound(6, status);
+        fixture.Runtime.SimulateSleep(TDuration::Seconds(5));
+        fixture.AssertNoProposal();
+        status.DurabilityReplicated = true;
         // With an unhealthy disk in each Included realm, the next E=1+1 can still be hidden.
         status.ReplicatingRealm = 1;
         status.ErrorDisk.emplace(0, 0, 0);
@@ -237,6 +249,32 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
         UNIT_ASSERT(proposal.Realms[2] == TFailRealm::EXCLUDED);
     }
 
+    Y_UNIT_TEST(ReadOnlyVDiskCannotConfirmPromotionAfterRepair) {
+        using S = NKikimrBlobStorage::TGroupState;
+        TGroupStateFixture fixture;
+        fixture.Update(1, S::DC_FAILURE_INV2_PENDING, {TFailRealm::INCLUDED, TFailRealm::INCLUDED, TFailRealm::EXCLUDED});
+        fixture.ReplyRound(6);
+        fixture.ReplyRepair(fixture.GetRepair(), NKikimrProto::OK);
+
+        // One disk per realm is ready. Counting the extra disk would rule out a hidden 2+2 layout.
+        const TVDiskIdShort extraDisk(0, 1, 0);
+        auto replyPromotionRound = [&](bool readOnly) {
+            for (const auto& [disk, request] : fixture.CaptureStatusRound()) {
+                TVDiskReplicationStatus status;
+                status.DurabilityReplicated = disk.FailDomain == 0 || disk == extraDisk;
+                status.ReadOnly = readOnly && disk == extraDisk;
+                fixture.ReplyStatus(*request, status);
+            }
+        };
+        fixture.Runtime.SimulateSleep(TDuration::Seconds(6));
+        replyPromotionRound(true);
+        fixture.Runtime.SimulateSleep(TDuration::Seconds(5));
+        fixture.AssertNoProposal();
+        replyPromotionRound(false);
+        UNIT_ASSERT(fixture.GetProposal().State == S::DC_FAILURE_INV2);
+        fixture.AssertNoRepair();
+    }
+
     Y_UNIT_TEST(SoloRecoveryPendingWaitsForRecoveringVDiskStartup) {
         using S = NKikimrBlobStorage::TGroupState;
         const TVDiskIdShort included3(0, 2, 0);
@@ -247,7 +285,11 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
                 std::pair{S::DC_SOLO_RECOVERY_INV2_PENDING, S::DC_SOLO_RECOVERY_INV2}}) {
             TGroupStateFixture fixture;
             fixture.Update(3, pending, {TFailRealm::INCLUDED, TFailRealm::RECOVERING, TFailRealm::EXCLUDED});
+            TVDiskReplicationStatus syncing;
+            syncing.DurabilityReplicated = false;
+            fixture.ReplyRound(6, syncing);
             fixture.Runtime.SimulateSleep(TDuration::Seconds(6));
+            fixture.AssertNoProposal();
             auto first = fixture.CaptureStatusRound();
             // Every disk replies, but R3 has not finished replicating.
             for (const auto& [disk, request] : first) {
@@ -305,8 +347,8 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
             ui64 cookie = 0;
             UNIT_ASSERT(fixture.GetProposal(42, &cookie).State == ready);
             // The controller finishes the attempt without committing a new generation.
-            fixture.Runtime.Send(new IEventHandle(fixture.Actor, fixture.Controller,
-                new TEvGroupState::TEvProposalResult, 0, cookie), 0, true);
+            fixture.Runtime.Send(IEventHandle::Create(fixture.Actor, fixture.Controller,
+                NActors::NewEvent<TEvGroupState::TEvProposalResult>(), 0, cookie), 0, true);
 
             fixture.Runtime.SimulateSleep(TDuration::Seconds(6));
             fixture.AssertNoProposal();
@@ -416,8 +458,8 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
         fixture.Update(8, NKikimrBlobStorage::TGroupState::DC_SOLO_INV2_PENDING, {TFailRealm::INCLUDED, TFailRealm::EXCLUDED, TFailRealm::EXCLUDED});
         fixture.ReplyRound(3);
         NGroupSyncer::TEvRunMirror3dcRepair::TPtr repair = fixture.GetRepair();
-        fixture.Runtime.Send(new IEventHandle(fixture.Actor, {},
-            new TEvInterconnect::TEvNodeDisconnected(fixture.Warden.NodeId()), 0, repair->Cookie), 0, true);
+        fixture.Runtime.Send(IEventHandle::Create(fixture.Actor, {},
+            NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(fixture.Warden.NodeId()), 0, repair->Cookie), 0, true);
         NGroupSyncer::TEvRunMirror3dcRepair::TPtr cancel =
             fixture.Runtime.GrabEdgeEventRethrow<NGroupSyncer::TEvRunMirror3dcRepair>(fixture.Warden);
         UNIT_ASSERT(cancel->Get()->Record.GetCancel());
@@ -448,6 +490,38 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
         TGroupStateFixture fixture;
         fixture.Update(7, NKikimrBlobStorage::TGroupState::NORMAL, {TFailRealm::INCLUDED, TFailRealm::INCLUDED, TFailRealm::INCLUDED});
         fixture.AssertNoRequests();
+        fixture.AssertNoRepair();
+    }
+
+    Y_UNIT_TEST(RecoveryWaitsForSpaceEvenWithMetadataQuorum) {
+        using S = NKikimrBlobStorage::TGroupState;
+        TGroupStateFixture fixture;
+        fixture.Update(6, S::DC_RECOVERY_INV1, {TFailRealm::INCLUDED, TFailRealm::RECOVERING, TFailRealm::INCLUDED});
+        fixture.ReplyRound(9);
+        fixture.ReplyRepair(fixture.GetRepair(), NKikimrProto::OK);
+        fixture.Runtime.SimulateSleep(TDuration::Seconds(6));
+        auto reply = [&](std::optional<ui32> flags) {
+            for (const auto& [disk, request] : fixture.CaptureStatusRound()) {
+                TVDiskReplicationStatus status;
+                if (disk == TVDiskIdShort(1, 0, 0)) {
+                    if (!flags) {
+                        continue;
+                    }
+                    status.StatusFlags = *flags;
+                }
+                fixture.ReplyStatus(*request, status);
+            }
+        };
+        const ui32 valid = NKikimrBlobStorage::StatusIsValid;
+        for (std::optional<ui32> flags : std::array<std::optional<ui32>, 4>{
+                valid | NKikimrBlobStorage::StatusDiskSpaceRed, std::nullopt, 0u,
+                valid | NKikimrBlobStorage::StatusDiskSpaceBlack}) {
+            reply(flags);
+            fixture.Runtime.SimulateSleep(TDuration::Seconds(5));
+            fixture.AssertNoProposal();
+        }
+        reply(valid | NKikimrBlobStorage::StatusDiskSpaceOrange);
+        UNIT_ASSERT(fixture.GetProposal().State == S::NORMAL);
         fixture.AssertNoRepair();
     }
 

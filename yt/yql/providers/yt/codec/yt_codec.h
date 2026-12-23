@@ -8,7 +8,8 @@
 #include <yql/essentials/minikql/mkql_node.h>
 #include <yql/essentials/minikql/runtime_settings/runtime_settings.h>
 
-#include <yt/cpp/mapreduce/interface/io.h>
+#include <yt/cpp/mapreduce/interface/fwd.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/reader_impl_base.h>
 
 #include <library/cpp/yson/node/node.h>
 

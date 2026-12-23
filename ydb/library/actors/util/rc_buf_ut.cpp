@@ -90,6 +90,25 @@ Y_UNIT_TEST_SUITE(TRcBuf) {
         UNIT_ASSERT_EQUAL(::memcmp(data.GetData(), "test", 4), 0);
     }
 
+    Y_UNIT_TEST(GetDataMutSharedSliceWithHeadroom) {
+        TRcBuf source = TRcBuf::Copy("abcde", 5);
+        TRcBuf slice(TRcBuf::Piece, source.GetData() + 1, 3, source);
+        UNIT_ASSERT(!slice.IsPrivate());
+        UNIT_ASSERT(slice.GetData() == source.GetData() + 1);
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(slice), "bcd");
+
+        char* data = slice.GetDataMut(8, 5);
+        UNIT_ASSERT_C(data == slice.GetData(), "Writable pointer must address the logical beginning, not the reserved prefix");
+        UNIT_ASSERT(data != source.GetData() + 1);
+        UNIT_ASSERT_VALUES_EQUAL(slice.Headroom(), 8);
+        UNIT_ASSERT_VALUES_EQUAL(slice.Tailroom(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(slice.GetSize(), 3);
+
+        *data = 'X';
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(slice), "Xcd");
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(source), "abcde");
+    }
+
     Y_UNIT_TEST(DetachAndDestroySrc) {
         TRcBuf data = TRcBuf::Copy(TString("test"));
         TRcBuf data2 = data;
@@ -318,6 +337,35 @@ Y_UNIT_TEST_SUITE(TRcBuf) {
         TRcBuf same = payloadSibling.ExpandFront(0);
         UNIT_ASSERT_VALUES_EQUAL(same.GetSize(), payloadStr.size());
         UNIT_ASSERT(same.GetData() == payloadPtr);
+    }
+
+    Y_UNIT_TEST(InternalBackendDetachEmpty) {
+        NDetail::TRcBufInternalBackend empty;
+        UNIT_ASSERT(empty.Detach() == nullptr);
+    }
+
+    Y_UNIT_TEST(InternalBackendDetachPrivate) {
+        NDetail::TRcBufInternalBackend backend = NDetail::TRcBufInternalBackend::Copy("abc", 3);
+        char* payload = backend.mutable_data();
+        UNIT_ASSERT(backend.IsPrivate());
+        char* detached = backend.Detach();
+        UNIT_ASSERT_C(detached == payload, "Detach must return the payload of a private buffer");
+        UNIT_ASSERT_VALUES_EQUAL(backend.ToString(), "abc");
+    }
+
+    Y_UNIT_TEST(InternalBackendDetachShared) {
+        NDetail::TRcBufInternalBackend source = NDetail::TRcBufInternalBackend::Copy("abc", 3);
+        NDetail::TRcBufInternalBackend backend = source;
+        UNIT_ASSERT(backend.IsShared());
+        UNIT_ASSERT(backend.data() == source.data());
+        char* detached = backend.Detach();
+        UNIT_ASSERT_C(detached == backend.data(), "Detach must return the payload of the detached copy");
+        UNIT_ASSERT(detached != source.data());
+        UNIT_ASSERT(backend.IsPrivate());
+        UNIT_ASSERT_VALUES_EQUAL(backend.ToString(), "abc");
+        detached[0] = 'X';
+        UNIT_ASSERT_VALUES_EQUAL(backend.ToString(), "Xbc");
+        UNIT_ASSERT_VALUES_EQUAL(source.ToString(), "abc");
     }
 
     Y_UNIT_TEST(UninitializedAlignedZeroSize) {

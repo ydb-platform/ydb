@@ -10,6 +10,7 @@
 namespace NKikimr::NKqp {
 
 class TPreparedQueryHolder;
+struct TGenericPlan;
 
 struct TKqpCompileResult {
     using TConstPtr = std::shared_ptr<const TKqpCompileResult>;
@@ -59,6 +60,8 @@ struct TKqpCompileResult {
     TMaybe<TString> ReplayMessageUserView;
 
     std::shared_ptr<const TPreparedQueryHolder> PreparedQuery;
+    // Execution errors invalidate this exact template, even on its first execution.
+    std::weak_ptr<const TGenericPlan> GenericPlan;
     mutable std::atomic<ui64> UsageFrequency;
     TInstant CompiledAt = TInstant::Now();
     TDuration CompilationDuration;
@@ -74,6 +77,12 @@ struct TKqpStatsCompile {
     ui64 DurationUs = 0;
     ui64 CpuTimeUs = 0;
     bool UsedNewRbo = false;
+    // A generic hit already validated metadata. Only exact hits require a session recheck.
+    bool GenericPlanHit = false;
+
+    bool IsCacheHit() const {
+        return FromCache || GenericPlanHit;
+    }
 };
 } // namespace NKikimr::NKqp
 

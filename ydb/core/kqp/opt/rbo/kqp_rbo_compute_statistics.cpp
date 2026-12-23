@@ -459,9 +459,11 @@ void TOpIndexLookupJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planPro
     // As in the CBO, a cost-based lookup join costs the lookups of its left rows instead of reading the right side
     if (IsCostBasedLookupJoinSelectionEnabled(ctx.KqpCtx)) {
         const size_t prefixLen = probe.LookupKeys.Items().size() + (probe.Prefix ? probe.Prefix->Columns.size() : 0);
-        const double points = probe.Prefix && probe.Prefix->ExpectedMaxPoints ? static_cast<double>(*probe.Prefix->ExpectedMaxPoints) : 1.0;
+        const double lookupsPerLeftRow = probe.Prefix && probe.Prefix->ExpectedMaxPoints ? static_cast<double>(*probe.Prefix->ExpectedMaxPoints) : 1.0;
         const double costPerLeftRow = EstimateLookupCostPerLeftRow(probeMeta, GetMainTableMeta(probeMeta, ctx), lookups.size() == 1,
-                                                                   prefixLen, points, &ctx.TypeCtx);
+                                                                   prefixLen, lookupsPerLeftRow, &ctx.TypeCtx,
+                                                                   probe.Prefix ? probe.Prefix->Columns.size() : 0,
+                                                                   probe.Prefix ? probe.Prefix->Selectivity : Nothing());
         Props.Cost = EstimateLookupJoinCost(ctx.CBOCtx, *leftStats, *rightStats, CBOStats.Nrows, CBOStats.ByteSize, costPerLeftRow);
     }
 }
@@ -882,12 +884,7 @@ void TOpAggregate::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     Props.Statistics->EBytes = outputRowSize * Props.Statistics->ERows;
 }
 
-/**
- * Compute metadata for join operator
- * Currently we make use of current CBO method that computes statistics for joins
- */
 void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
-    Y_UNUSED(ctx);
     if (!GetLeftInput()->Props.Metadata.has_value() || !GetRightInput()->Props.Metadata.has_value()) {
         return;
     }
@@ -958,26 +955,19 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
         if (!rightSided) {
             Props.Metadata->ShuffledByColumns = GetLeftInput()->Props.Metadata->ShuffledByColumns;
         }
-    } else if (joinAlgo == NKqp::EJoinAlgoType::GraceJoin) {
-        // Use keys from a side whose rows are never NULL-padded.
-        // TODO: Store an ordering ID to retain equivalent keys after a projection.
-
-        // Describe the shuffle stage assignment performs: CBO's key order when it
-        // chose one (join key pairs have no order), the input's own distribution
-        // when that side's shuffle was eliminated.
-        const auto& shuffleBy = rightSided ? Props.RightShuffleBy : Props.LeftShuffleBy;
-        if (shuffleBy && shuffleBy->Items().empty()) {
-            Props.Metadata->ShuffledByColumns = (rightSided ? (*GetRightInput()) : (*GetLeftInput())).Props.Metadata->ShuffledByColumns;
-        } else if (shuffleBy) {
-            Props.Metadata->ShuffledByColumns = *shuffleBy;
-        } else {
-            for (const auto& [leftKey, rightKey, equalNulls] : JoinKeys.Items()) {
-                Props.Metadata->ShuffledByColumns.Append(rightSided ? rightKey : leftKey);
-            }
-        }
+        return;
     }
-    // Currently there are no other algos.
-    // If any other are added, leave ShuffledByColumns empty (unknown distribution) - the safest default.
+    if (JoinKeys.Items().empty() || (joinAlgo != EJoinAlgoType::GraceJoin && joinAlgo != EJoinAlgoType::ReverseBlockJoin)) {
+        return;
+    }
+
+    // Use keys from a side whose rows are never NULL-padded.
+    // TODO: Store an ordering ID to retain equivalent keys after a projection.
+    auto& distribution = Props.Metadata->ShuffledByColumns;
+    distribution = GetInputShuffle(rightSided ? 1 : 0);
+    if (distribution.Items().empty()) {
+        distribution = (rightSided ? GetRightInput() : GetLeftInput())->Props.Metadata->ShuffledByColumns;
+    }
 }
 
 void TOpJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {

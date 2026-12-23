@@ -119,7 +119,7 @@ void TMoveDataCoordinator::TryStartNextRequest(const TActorContext& ctx) {
     State->Request = std::move(Requests.front());
     Requests.pop_front();
     Self->Counters.GetCSCounters().OnMoveDataStarted();
-    Self->Executor()->StartMoveDataVacuumFromOwner();
+    Self->Executor()->StartMoveDataVacuumFromOwner(State->Request.Groups);
     if (State->Request.Groups.empty() || !Self->HasIndex()) {
         TransitToWaitingForGC(ctx);
         return;
@@ -236,7 +236,7 @@ void TMoveDataCoordinator::OnLocalDbVacuumCompleted(const TActorContext& ctx) {
     }
     State->LocalDbVacuumCompleted = true;
     if (State->Phase == EPhase::WaitingForLocalDbVacuum) {
-        // The executor clears its vacuum flag after this callback returns.
+        // Finish outside the executor callback before starting the next queued request.
         ctx.Send(Self->SelfId(), new TEvMoveData::TEvCheckLocalDbVacuumCompletion());
     }
 }

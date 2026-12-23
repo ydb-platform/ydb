@@ -164,8 +164,6 @@ void ExtractSessionWindowParams(TPositionHandle pos, TSessionWindowParams& sessi
 
 TExprNode::TPtr BuildKeySelector(TPositionHandle pos, const TStructExprType& rowType, const TExprNode::TPtr& keyColumns, TExprContext& ctx);
 
-template <bool Cannonize, bool EnableNewOptimizers = true>
-TExprNode::TPtr OptimizeIfPresent(const TExprNode::TPtr& node, TExprContext& ctx);
 TExprNode::TPtr OptimizeExists(const TExprNode::TPtr& node, TExprContext& ctx, TTypeAnnotationContext& typeCtx);
 
 bool WarnUnroderedSubquery(const TExprNode& unourderedSubquery, TExprContext& ctx);
@@ -262,5 +260,7 @@ bool CanFuseLambdas(const TExprNode& outer, const TExprNode& inner);
 bool IsEmitPruneKeysEnabled(const TTypeAnnotationContext* types);
 
 bool CanPushdownFiltersOverWindow(const TTypeAnnotationContext* types);
+
+bool IsIfPresentFixMultiusageEnabled(const TTypeAnnotationContext* types);
 
 } // namespace NYql

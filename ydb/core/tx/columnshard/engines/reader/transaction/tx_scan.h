@@ -1,6 +1,7 @@
 #pragma once
 #include "common.h"
 
+#include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/tablet_flat/tablet_flat_executor.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
@@ -60,6 +61,8 @@ public:
 private:
     TEvDataShard::TEvKqpScan::TPtr Ev;
     const TScanTarget Target;
+    const TInstant AdmittedAt = TAppData::TimeProvider->Now();
+    std::shared_ptr<NColumnShard::TLockSharingInfo> ScanLock;
 };
 
 TConclusion<TScanTarget> BuildScanTarget(

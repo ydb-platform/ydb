@@ -109,7 +109,7 @@ Y_UNIT_TEST_SUITE(TMoveDataTest) {
         queue.Add(portion, true);
         UNIT_ASSERT(queue.NextBatch(1).empty());
 
-        portion->SetCommitSnapshot(NOlap::TSnapshot(1, 1));
+        portion->Commit(NOlap::TSnapshot(1, 1));
         queue.OnPortionAdded(portion->GetPortionId());
         const auto batch = queue.NextBatch(1);
         UNIT_ASSERT_VALUES_EQUAL(batch.size(), 1u);

@@ -82,7 +82,7 @@ namespace {
     void SendSpaceReportRequest(TTestEnv& env, const TActorId& edge, bool forceRecalculation = false) {
         auto request = std::make_unique<TEvGetVDiskSpaceReportRequest>();
         request->Record.SetForceRecalculation(forceRecalculation);
-        env.GetRuntime()->Send(new IEventHandle(
+        env.GetRuntime()->Send(IEventHandle::Create(
             env.GetVDiskServiceId(), edge, request.release()), 1);
     }
 
@@ -423,7 +423,7 @@ Y_UNIT_TEST_SUITE(VDiskSpaceReportTests) {
         UNIT_ASSERT(GetSpaceReportCounters(env));
 
         const TActorId edge = env.GetRuntime()->AllocateEdgeActor(1);
-        env.GetRuntime()->Send(new IEventHandle(env.GetVDiskServiceId(), edge, new TEvents::TEvPoisonPill()), 1);
+        env.GetRuntime()->Send(IEventHandle::Create(env.GetVDiskServiceId(), edge, new TEvents::TEvPoisonPill()), 1);
         bool drained = false;
         env.GetRuntime()->Sim([&] {
             if (!drained) {

@@ -1,5 +1,6 @@
 #include <ydb/apps/bridge_skipper/http/http.h>
 #include <ydb/apps/bridge_skipper/http/page.h>
+#include <ydb/apps/bridge_skipper/runtime/diagnostics.h>
 #include <ydb/library/actors/http/http_proxy.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
 
@@ -196,6 +197,25 @@ double Sample(
 } // namespace
 
 Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
+    Y_UNIT_TEST(OperationIdAcceptsAnEncodedPathSegment) {
+        auto snapshot = Startup();
+        auto diagnostics = std::make_shared<TDiagnosticStore>("boot");
+        snapshot.Diagnostics = diagnostics;
+        NJson::TJsonValue operation(NJson::JSON_MAP);
+        operation["operation_id"] = "boot:operation:7";
+        diagnostics->Operation("boot:operation:7", operation, false);
+        const auto now = TMonotonic::Seconds(100);
+        const auto wallNow = TInstant::Seconds(100);
+
+        const auto raw = RouteHttpRequest("GET", "/api/operations/boot:operation:7", snapshot, now, wallNow);
+        const auto encoded = RouteHttpRequest("GET", "/api/operations/boot%3Aoperation%3A7?ignored=1", snapshot, now, wallNow);
+        const auto unknown = RouteHttpRequest("GET", "/api/operations/boot%3Aoperation%3A8", snapshot, now, wallNow);
+        UNIT_ASSERT_VALUES_EQUAL(raw.Status, 200);
+        UNIT_ASSERT_VALUES_EQUAL(encoded.Status, 200);
+        UNIT_ASSERT_VALUES_EQUAL(encoded.Body, raw.Body);
+        UNIT_ASSERT_VALUES_EQUAL(unknown.Status, 404);
+    }
+
     Y_UNIT_TEST(DatabaseStorageOwnersAndFreshness) {
         auto snapshot = Full();
         const auto now = TMonotonic::Seconds(100);
@@ -206,18 +226,27 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
         storage->Owners["/Root/shared"][TString("b")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
         snapshot.Databases.Storage = storage;
         TDatabaseCatalog catalog;
-        catalog["/Root/tenant"] = {TString("/Root/shared"), now, now + TDuration::Minutes(1)};
+        const auto ownerTtl = TDuration::Seconds(2);
+        catalog["/Root/tenant"] = {TString("/Root/shared"), now, now + ownerTtl};
         snapshot.Databases.Catalog = std::make_shared<TDatabaseDirectory>(catalog);
         snapshot.Databases.CatalogSentAt = now;
         const auto state = Json(RenderStateJson(snapshot, now, TInstant::Now()));
         const auto& status = state["database_status"];
         const auto revision = state["database_revision"].GetString();
-        UNIT_ASSERT_VALUES_EQUAL(state["database_expires_in_ms"].GetUInteger(), snapshot.EvidenceTtl.MilliSeconds());
+        UNIT_ASSERT_VALUES_EQUAL(state["database_expires_in_ms"].GetUInteger(), ownerTtl.MilliSeconds());
         const auto unchanged = Json(RouteHttpRequest("GET", "/api/state", snapshot, now + TDuration::Seconds(1),
             TInstant::Now(), revision).Body);
         UNIT_ASSERT(!unchanged.Has("database_status"));
         UNIT_ASSERT_VALUES_EQUAL(unchanged["database_expires_in_ms"].GetUInteger(),
-            (snapshot.EvidenceTtl - TDuration::Seconds(1)).MilliSeconds());
+            (ownerTtl - TDuration::Seconds(1)).MilliSeconds());
+        const auto ownerExpired = Json(RenderStateJson(snapshot, now + ownerTtl, TInstant::Now(), revision));
+        const auto& expiredOwnerStatus = ownerExpired["database_status"];
+        UNIT_ASSERT_VALUES_EQUAL(expiredOwnerStatus["without_full_bridge_protection"].GetUInteger(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(expiredOwnerStatus["unknown_bridge_protection"].GetUInteger(), 1);
+        UNIT_ASSERT(expiredOwnerStatus["coverage_issue"].GetString().empty());
+        UNIT_ASSERT(expiredOwnerStatus["databases"].GetArray().back()["incomplete"].GetBoolean());
+        UNIT_ASSERT_STRING_CONTAINS(RenderPage(snapshot, now + ownerTtl, TInstant::Now()),
+            "2 databases · 1 without full bridge protection · 1 with unknown bridge protection");
         const auto expired = Json(RenderStateJson(snapshot, now + snapshot.EvidenceTtl, TInstant::Now(), revision));
         UNIT_ASSERT(expired.Has("database_status"));
         const auto allExpired = Json(RenderStateJson(snapshot, now + TDuration::Minutes(1), TInstant::Now()));
@@ -232,6 +261,7 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
         UNIT_ASSERT_STRING_CONTAINS(page, "<span id=\"database-summary\">2 databases · 2 without full bridge protection");
         UNIT_ASSERT_STRING_CONTAINS(page, "<span id=\"database-observed\"> · Observed <time datetime=\"" + storage->ObservedAt.ToString() + "\">");
         UNIT_ASSERT_VALUES_EQUAL(status["without_full_bridge_protection"].GetUInteger(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(status["unknown_bridge_protection"].GetUInteger(), 0);
         const auto& tenant = status["databases"].GetArray().back();
         UNIT_ASSERT_VALUES_EQUAL(tenant["path"].GetString(), "/Root/tenant");
         UNIT_ASSERT_VALUES_EQUAL(tenant["copies"][0]["mode"].GetString(), "ORDINARY");
@@ -1013,8 +1043,8 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
             request->EnsureEnoughSpaceAvailable(wire.size());
             memcpy(request->Pos(), wire.data(), wire.size());
             request->Advance(wire.size());
-            runtime.Send(new NActors::IEventHandle(actor, sender,
-                new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)), 0, true);
+            runtime.Send(NActors::IEventHandle::Create(actor, sender,
+                NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)), 0, true);
             TAutoPtr<NActors::IEventHandle> event;
             const auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(event);
             UNIT_ASSERT_VALUES_EQUAL(response->Response->Status, status);

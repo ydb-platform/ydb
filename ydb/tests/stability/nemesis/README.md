@@ -14,6 +14,7 @@ DIR="$PWD/ydb/tests/stability/nemesis"
 NEMESIS="$DIR/nemesis"
 ```
 
+The orchestrator serves its UI directly from the binary.
 Choose one deployment mode. Use a dedicated test cluster and restrict access to
 the API and UI to trusted operators. Anyone with access can inject faults.
 
@@ -29,7 +30,7 @@ writable working directory to unpack its bundled YDB CLI.
   run_dir=$(mktemp -d)
   cd "$run_dir"
   echo "Run directory: $run_dir"
-  STATIC_LOCATION="$DIR/static" NEMESIS_INSTALL_ROOT="$run_dir" \
+  NEMESIS_INSTALL_ROOT="$run_dir" \
     "$NEMESIS" run --cluster-endpoint http://127.0.0.1:8765
 )
 ```
@@ -45,7 +46,7 @@ the same process. It cannot restart a terminated process.
 ### Distributed cluster
 
 Use the cluster YAML that describes the running YDB installation. You need SSH,
-rsync and non-interactive sudo on the target hosts. Keep `static/` beside the binary.
+rsync and non-interactive sudo on the target hosts.
 
 ```bash
 CLUSTER=/absolute/path/to/cluster.yaml

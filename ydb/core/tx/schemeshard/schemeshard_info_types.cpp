@@ -16,6 +16,7 @@
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/table_metrics_settings.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
@@ -358,12 +359,13 @@ bool TSubDomainInfo::CheckSmallBlobsQuotas(IQuotaCounters* counters) {
     return ApplyQuotaExceededStatus(combinedStatus, SmallBlobsQuotaExceeded, COUNTER_SMALL_BLOBS_QUOTA_EXCEEDED, counters);
 }
 
-bool TSubDomainInfo::ApplyStorageSpaceExhausted(bool value, IQuotaCounters* counters) {
-    if (StorageSpaceExhausted == value) {
+bool TSubDomainInfo::ApplyStorageSpaceState(bool exhausted, bool separateStorageSpaceErrors, IQuotaCounters* counters) {
+    if (StorageSpaceExhausted != exhausted) {
+        counters->ChangeSimpleCounter(COUNTER_STORAGE_SPACE_EXHAUSTED, exhausted ? +1 : -1);
+    } else if (!exhausted || SeparateStorageSpaceErrors == separateStorageSpaceErrors) {
         return false;
     }
-    StorageSpaceExhausted = value;
-    counters->ChangeSimpleCounter(COUNTER_STORAGE_SPACE_EXHAUSTED, value ? +1 : -1);
+    SetStorageSpaceState(exhausted, separateStorageSpaceErrors);
     ++DomainStateVersion;
     return true;
 }
@@ -1618,7 +1620,7 @@ bool TPartitionConfigMerger::ApplyChanges(
     NKikimrSchemeOp::TPartitionConfig &result,
     const NKikimrSchemeOp::TPartitionConfig &src, const NKikimrSchemeOp::TPartitionConfig &changes,
     const ::google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TColumnDescription>& columns,
-    const TAppData *appData, const bool isServerlessDomain, TString &errDescr)
+    const TAppData *appData, const bool isServerlessDomain, TString &errDescr, bool allowDisabledKeyWithPrefixes)
 {
     for (const auto& family : changes.GetColumnFamilies()) {
         if ((family.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecZSTD
@@ -1807,7 +1809,8 @@ bool TPartitionConfigMerger::ApplyChanges(
         result.MutablePipelineConfig()->CopyFrom(changes.GetPipelineConfig());
     }
 
-    if (changes.HasEnableFilterByKey() && !changes.GetEnableFilterByKey() &&
+    // A fresh table can declare physical prefixes independently of the full-key filter.
+    if (!allowDisabledKeyWithPrefixes && changes.HasEnableFilterByKey() && !changes.GetEnableFilterByKey() &&
         changes.ByKeyFilterPrefixesSize() > 0) {
         errDescr = "Cannot disable KEY_BLOOM_FILTER and add bloom filter prefixes in the same operation";
         return false;
@@ -1826,7 +1829,7 @@ bool TPartitionConfigMerger::ApplyChanges(
         TMap<ui32, double> prefixMap;
         for (const auto& p : result.GetByKeyFilterPrefixes()) {
             if (p.GetPrefixLength() > 0) {
-                double fpp = p.HasFalsePositiveProbability() ? p.GetFalsePositiveProbability() : NTable::DefaultBloomFilterFpp;
+                const double fpp = NTable::GetBloomFilterFpp(p);
                 if (fpp <= 0.0 || fpp >= 1.0) {
                     errDescr = TStringBuilder() << "Bloom filter FalsePositiveProbability " << fpp << " out of range (0, 1)";
                     return false;
@@ -1836,8 +1839,8 @@ bool TPartitionConfigMerger::ApplyChanges(
         }
         for (const auto& p : changes.GetByKeyFilterPrefixes()) {
             if (p.GetPrefixLength() > 0) {
-                double fpp = p.HasFalsePositiveProbability() ? p.GetFalsePositiveProbability() : NTable::DefaultBloomFilterFpp;
-                if (fpp <= 0.0 || fpp >= 1.0) {
+                const double fpp = NTable::GetBloomFilterFpp(p);
+                if (!NTable::IsValidBloomFilterFpp(fpp)) {
                     errDescr = TStringBuilder() << "Bloom filter FalsePositiveProbability " << fpp << " out of range (0, 1)";
                     return false;
                 }
@@ -3724,7 +3727,17 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitSettings& splitSettings,
     reason = TStringBuilder() << "shard with tabletId: " << tabletId
         << " " << shardMergeReason;
 
+    // The merge-group width is ICB-configurable (`MaxShardsToMerge`): the
+    // byte caps sum shard sizes, not shard counts, and cannot bound a stretch
+    // of empty or near-empty shards.
+    const ui64 maxShardsToMerge = splitSettings.MaxShardsToMerge;
+    bool widthCapped = false;
+
     for (i64 pi = partitionIdx - 1; pi >= 0; --pi) {
+        if (shardsToMerge.size() >= maxShardsToMerge) {
+            widthCapped = true;
+            break;
+        }
         if (!TryAddShardToMerge(splitSettings, forceShardSplitSettings, GetPartitions()[pi]->ShardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad)) {
             break;
         }
@@ -3733,6 +3746,10 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitSettings& splitSettings,
     Reverse(shardsToMerge.begin(), shardsToMerge.end());
 
     for (ui64 pi = partitionIdx + 1; pi < GetPartitions().size(); ++pi) {
+        if (shardsToMerge.size() >= maxShardsToMerge) {
+            widthCapped = true;
+            break;
+        }
         if (!TryAddShardToMerge(splitSettings, forceShardSplitSettings, GetPartitions()[pi]->ShardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad)) {
             break;
         }
@@ -3744,6 +3761,9 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitSettings& splitSettings,
         << ", sizeToMerge: " << GetSizeToMerge(forceShardSplitSettings)
         << ", totalLoad: " << totalLoad
         << ", loadThreshold: " << cpuMergeThreshold;
+    if (widthCapped) {
+        reason += ", width-capped";
+    }
 
     return shardsToMerge.size() > 1;
 }
@@ -4275,8 +4295,8 @@ NProtoBuf::Timestamp SecondsToProtoTimeStamp(ui64 sec) {
     return timestamp;
 }
 
-TImportInfo::TFillItemsFromSchemaMappingResult TImportInfo::FillItemsFromSchemaMapping(TSchemeShard* ss) {
-    TFillItemsFromSchemaMappingResult result;
+TImportInfo::TResolveItemsFromSchemaMappingResult TImportInfo::ResolveItemsFromSchemaMapping(TSchemeShard* ss) {
+    TResolveItemsFromSchemaMappingResult result;
 
     if (TString err; !CompileExcludeRegexps(err)) {
         result.AddError(err);
@@ -4308,9 +4328,15 @@ TImportInfo::TFillItemsFromSchemaMappingResult TImportInfo::FillItemsFromSchemaM
         item.SrcPrefix = TStringBuilder() << sourcePrefix << NBackup::NormalizeItemPrefix(schemaMappingItem.ExportPrefix);
         item.SrcPath = schemaMappingItem.ObjectPath;
         item.ExportItemIV = schemaMappingItem.IV;
+        item.ExportIndexIVs.Clear();
+        for (const auto& [path, indexIV] : schemaMappingItem.IndexIVs) {
+            (*item.ExportIndexIVs.MutableIVs())[path] = indexIV.GetBinaryString();
+        }
+        for (const auto& [path, prefix] : schemaMappingItem.IndexExportPrefixes) {
+            (*item.ExportIndexIVs.MutableExportPrefixes())[path] = prefix;
+        }
     };
 
-    TVector<TImportInfo::TItem> items;
     if (Items.empty()) { // Fill the whole list from schema mapping
         for (const auto& schemaMappingItem : SchemaMapping->Items) {
             if (IsExcludedFromImport(schemaMappingItem.ObjectPath)) {
@@ -4324,7 +4350,7 @@ TImportInfo::TFillItemsFromSchemaMappingResult TImportInfo::FillItemsFromSchemaM
                 continue;
             }
 
-            auto& item = items.emplace_back(dstPath);
+            auto& item = result.Items.emplace_back(dstPath);
             init(schemaMappingItem, item);
         }
     } else { // Take existing items from items list
@@ -4392,7 +4418,7 @@ TImportInfo::TFillItemsFromSchemaMappingResult TImportInfo::FillItemsFromSchemaM
                         continue;
                     }
 
-                    auto& item = items.emplace_back(dstPath);
+                    auto& item = result.Items.emplace_back(dstPath);
                     init(schemaMappingItem, item);
                 }
             } else {
@@ -4406,20 +4432,15 @@ TImportInfo::TFillItemsFromSchemaMappingResult TImportInfo::FillItemsFromSchemaM
         }
     }
 
-
-    if (items.empty()) {
+    if (result.Items.empty()) {
         // Schema mapping should not be empty
         result.AddError("no items to import");
-    }
-
-    if (result.Success) {
-        Items.swap(items);
     }
 
     return result;
 }
 
-void TImportInfo::TFillItemsFromSchemaMappingResult::AddError(const TString& err) {
+void TImportInfo::TResolveItemsFromSchemaMappingResult::AddError(const TString& err) {
     Success = false;
     if (++ErrorsCount > 30) {
         return;

@@ -701,6 +701,33 @@ Y_UNIT_TEST_SUITE(TestJsonParser) {
         UNIT_ASSERT_VALUES_EQUAL(replayMemory->Val(), reserved);
     }
 
+    Y_UNIT_TEST_F(SharedProjectionWidePlanFallback, TJsonParserFixture) {
+        auto fallbacks = Counters.ReadGroupSubgroup->GetCounter("JsonProjectionPlanBudgetFallbacks", true);
+        for (bool object : { false, true }) {
+            TStringBuilder type;
+            type << (object ? "[StructType; [" : "[TupleType; [");
+            for (size_t i = 0; i < 1024; ++i) {
+                if (object) {
+                    type << "[f" << i << ';';
+                }
+                type << "[OptionalType; [DataType; Int32]]";
+                if (object) {
+                    type << ']';
+                }
+                type << ';';
+            }
+            type << "]]";
+            const auto before = fallbacks->Val();
+            CheckSuccess(MakeParser({ { "v", type }, { "v", object ? "[DictType; [DataType; String]; [DataType; Int32]]"
+                                                                   : "[ListType; [DataType; Int32]]" } }, [](ui64 rows, auto) {
+                UNIT_ASSERT_VALUES_EQUAL(rows, 1);
+            }));
+            UNIT_ASSERT_VALUES_EQUAL(fallbacks->Val(), before + 1);
+            PushToParser(FIRST_OFFSET, object ? R"({"v":{}})" : R"({"v":[]})");
+            Parser.Reset();
+        }
+    }
+
     Y_UNIT_TEST_F(SharedProjectionBoundsMixedPlanExpansion, TJsonParserFixture) {
         auto manager = std::make_shared<TCountingQuotaManager>(32_MB, 32_MB);
         Config.MemoryQuotaManager = manager;

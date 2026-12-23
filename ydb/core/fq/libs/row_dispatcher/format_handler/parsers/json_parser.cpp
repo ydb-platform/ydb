@@ -1052,7 +1052,8 @@ class TSharedJsonProjection {
     };
 
 public:
-    TSharedJsonProjection(TParserVector<TColumnParser>& columns, const TParserVector<size_t>& ids, TJsonReplayState& replay, bool allowMixed)
+    TSharedJsonProjection(TParserVector<TColumnParser>& columns, const TParserVector<size_t>& ids, TJsonReplayState& replay, bool allowMixed,
+        const NMonitoring::TDynamicCounterPtr& counters)
         : AllowMixed(allowMixed)
         , Replay(replay)
     {
@@ -1064,6 +1065,7 @@ public:
         if (!Root) {
             // Mixed wildcard/indexed schemas can expand exponentially. Discard
             // the bounded speculative plan and replay the original projections.
+            counters->GetCounter("JsonProjectionPlanBudgetFallbacks", true)->Inc();
             MetadataSize = 0;
             Root = Compile(std::move(targets), true);
         }
@@ -1184,18 +1186,48 @@ private:
             node->Kind = TKind::Variant;
             return node;
         }
+        // Each distinct member/index needs a child, plus one for the wildcard.
+        // Count bindings before growing the tables, including wildcard fan-out.
+        size_t childNodes = maxCompiledNodes - CompiledNodes;
+        size_t childTargets = maxCompiledTargets - CompiledTargets;
+        if (objects || arrays) {
+            for (auto id : node->Typed) {
+                const auto type = node->Targets[id].Type;
+                if (type->GetKind() == TKind::Dict || type->GetKind() == TKind::List) {
+                    node->Wildcard.Bindings.push_back({ id, 0 });
+                }
+            }
+            if (!node->Wildcard.Bindings.empty()) {
+                if (!childNodes || node->Wildcard.Bindings.size() > childTargets) {
+                    return nullptr;
+                }
+                --childNodes;
+                childTargets -= node->Wildcard.Bindings.size();
+            }
+        }
+        const size_t wildcards = node->Wildcard.Bindings.size();
         if (objects) {
             node->Kind = TKind::Struct;
             for (auto id : node->Typed) {
                 const auto& target = node->Targets[id];
                 if (target.Type->GetKind() == TKind::Dict) {
-                    node->Wildcard.Bindings.push_back({ id, 0 });
-                } else {
-                    auto type = AS_TYPE(NKikimr::NMiniKQL::TStructType, target.Type);
-                    for (size_t slot = 0; slot < type->GetMembersCount(); ++slot) {
-                        const auto name = type->GetMemberName(slot);
-                        node->Members[std::string_view(name.data(), name.size())].Bindings.push_back({ id, slot });
+                    continue;
+                }
+                auto type = AS_TYPE(NKikimr::NMiniKQL::TStructType, target.Type);
+                if (type->GetMembersCount() > childNodes || type->GetMembersCount() > childTargets) {
+                    return nullptr;
+                }
+                childTargets -= type->GetMembersCount();
+                for (size_t slot = 0; slot < type->GetMembersCount(); ++slot) {
+                    const auto name = type->GetMemberName(slot);
+                    const std::string_view key(name.data(), name.size());
+                    if (!node->Members.contains(key)) {
+                        if (node->Members.size() == childNodes || wildcards > childTargets) {
+                            return nullptr;
+                        }
+                        childTargets -= wildcards;
                     }
+                    node->Members[key].Bindings.push_back({ id, slot });
                 }
             }
             for (auto& [name, edge] : node->Members) {
@@ -1213,11 +1245,17 @@ private:
             size_t tupleSize = 0;
             for (auto id : node->Typed) {
                 const auto& target = node->Targets[id];
-                if (target.Type->GetKind() == TKind::List) {
-                    node->Wildcard.Bindings.push_back({ id, 0 });
-                } else {
-                    tupleSize = std::max<size_t>(tupleSize, AS_TYPE(NKikimr::NMiniKQL::TTupleType, target.Type)->GetElementsCount());
+                if (target.Type->GetKind() == TKind::Tuple) {
+                    const size_t count = AS_TYPE(NKikimr::NMiniKQL::TTupleType, target.Type)->GetElementsCount();
+                    if (count > childNodes || count > childTargets) {
+                        return nullptr;
+                    }
+                    childTargets -= count;
+                    tupleSize = std::max(tupleSize, count);
                 }
+            }
+            if (tupleSize * wildcards > childTargets) {
+                return nullptr;
             }
             node->Elements.resize(tupleSize);
             for (size_t slot = 0; slot < tupleSize; ++slot) {
@@ -1620,7 +1658,7 @@ public:
                     if (!Replay) {
                         Replay = std::make_unique<TJsonReplayState>(Config.MemoryQuotaManager, ReadGroupCounters);
                     }
-                    auto plan = std::make_unique<TSharedJsonProjection>(Columns, ids, *Replay, Config.UseMixedProjections);
+                    auto plan = std::make_unique<TSharedJsonProjection>(Columns, ids, *Replay, Config.UseMixedProjections, ReadGroupCounters);
                     metadata += plan->GetMetadataSize() + sizeof(decltype(Projections)::value_type);
                     if (!ProjectionPlanMemory) {
                         ProjectionPlanMemory =
@@ -2184,8 +2222,8 @@ private:
         }
 
         HasAlternatives = std::any_of(ColumnsIndex.begin(), ColumnsIndex.end(), [](const auto& group) {
-                return group.second.size() > 1;
-            });
+            return group.second.size() > 1;
+        });
         if (!HasAlternatives) {
             Replay.reset();
         }

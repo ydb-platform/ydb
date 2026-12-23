@@ -110,7 +110,8 @@ TString GetUpdateAccessTimeQueryFromPath(const TString& path, ESourceIdTableGene
                    "DECLARE $AccessTime AS Uint64;\n"
                    "UPDATE `" << path << "` "
                    "SET AccessTime = $AccessTime "
-                   "WHERE Hash = $Hash AND Topic = $Topic AND ProducerId = $SourceId AND Partition = $Partition;";
+                   "WHERE Hash = $Hash AND Topic = $Topic AND ProducerId = $SourceId AND Partition = $Partition"
+                   << (returnPartition ? " RETURNING Partition;" : ";");
         default:
             YDB_LOG_ENSURE(false,
                 {"generation", static_cast<int>(generation)});

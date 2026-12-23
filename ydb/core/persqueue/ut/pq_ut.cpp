@@ -131,7 +131,8 @@ void CmdWriteKafkaBatch(
     TTestContext& tc,
     i64 offset = -1,
     NKafka::ECompressionType batchCompression = NKafka::ECompressionType::NONE,
-    const TVector<TString>& keys = {})
+    const TVector<TString>& keys = {},
+    NPersQueue::NErrorCode::EErrorCode expectedError = NPersQueue::NErrorCode::OK)
 {
     TAutoPtr<IEventHandle> handle;
     TEvPersQueue::TEvResponse* result = nullptr;
@@ -188,9 +189,11 @@ void CmdWriteKafkaBatch(
 
             UNIT_ASSERT_VALUES_EQUAL_C(
                 static_cast<ui32>(result->Record.GetErrorCode()),
-                static_cast<ui32>(NPersQueue::NErrorCode::OK),
+                static_cast<ui32>(expectedError),
                 result->Record.DebugString());
-            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetPartitionResponse().CmdWriteResultSize(), 1u);
+            if (expectedError == NPersQueue::NErrorCode::OK) {
+                UNIT_ASSERT_VALUES_EQUAL(result->Record.GetPartitionResponse().CmdWriteResultSize(), 1u);
+            }
             retriesLeft = 0;
         } catch (NActors::TSchedulingLimitReachedException) {
             UNIT_ASSERT_VALUES_EQUAL(retriesLeft, 2);
@@ -674,7 +677,9 @@ Y_UNIT_TEST(BatchedMessagesWriteWithoutFeatureFlagFails) {
 
     PQTabletPrepare({.partitions = 1, .writeSpeed = 50_MB}, {{"user1", true}}, tc);
 
-    CmdWriteBatched(0, "sourceid_batch_disabled", 1, TString(16, 'a'), 5, tc, -1, false, std::nullopt, NPersQueue::NErrorCode::BAD_REQUEST);
+    CmdWriteBatched(0, "sourceid_batch_disabled", 1, TString(16, 'a'), 5, tc, -1, false, 5, NPersQueue::NErrorCode::BAD_REQUEST);
+    CmdWriteKafkaBatch(0, "sourceid_single_batch_disabled", 1, {"value"}, tc, -1,
+        NKafka::ECompressionType::NONE, {}, NPersQueue::NErrorCode::BAD_REQUEST);
     PQGetPartInfo(0, 0, tc);
 }
 
@@ -744,7 +749,7 @@ Y_UNIT_TEST(BatchedMessagesWriteWithSparseSeqNoSucceeds) {
     PQGetPartInfo(0, 10, tc);
 }
 
-Y_UNIT_TEST(BatchedMessagesWriteWithPartialSeqNoOverlapFails) {
+Y_UNIT_TEST_TWIN(BatchedMessagesWriteWithPartialSeqNoOverlapFails, startsAtLastSeqNo) {
     TTestContext tc;
     tc.EnableDetailedPQLog = true;
     tc.Prepare();
@@ -757,10 +762,14 @@ Y_UNIT_TEST(BatchedMessagesWriteWithPartialSeqNoOverlapFails) {
     CmdWriteBatched(0, sourceId, 1, TString(16, 'a'), 5, tc);
     PQGetPartInfo(0, 5, tc);
 
-    CmdWriteBatched(0, sourceId, 5, TString(16, 'b'), 5, tc,
-        -1, false, std::nullopt, NPersQueue::NErrorCode::BAD_REQUEST);
+    const ui64 firstSeqNo = startsAtLastSeqNo ? 5 : 4;
+    CmdWriteBatched(0, sourceId, firstSeqNo, TString(16, 'b'), 5, tc,
+        -1, false, firstSeqNo + 4, NPersQueue::NErrorCode::BAD_REQUEST);
 
     PQGetPartInfo(0, 5, tc);
+
+    CmdWriteBatched(0, sourceId, 6, TString(16, 'c'), 2, tc);
+    PQGetPartInfo(0, 7, tc);
 }
 
 Y_UNIT_TEST(BatchedMessagesWriteWithInvalidBatchFieldsFails) {
@@ -2333,7 +2342,7 @@ TKey FindOrdinaryHeadKey(TTestContext& tc, ui64 offset, ui32 count) {
     return *found;
 }
 
-TString ReadOrdinaryStoredBlob(TTestContext& tc, const TKey& key) {
+TString ReadTabletValue(TTestContext& tc, const TKeyPrefix& key) {
     auto request = MakeHolder<TEvKeyValue::TEvRequest>();
     request->Record.AddCmdRead()->SetKey(key.ToString());
     tc.Runtime->SendToPipe(tc.TabletId, tc.Edge, request.Release(), 0, GetPipeConfigWithRetries());
@@ -2374,7 +2383,7 @@ void CheckPersistedMixedHeadCompaction(bool enableAfterFirstWrite, bool multipar
     const auto firstKey = FindOrdinaryHeadKey(tc, 100, 1);
     UNIT_ASSERT_VALUES_EQUAL(firstKey.HasOffsetDelta(), !enableAfterFirstWrite);
     UNIT_ASSERT_VALUES_EQUAL(firstKey.GetPartNo() > 0, multipart);
-    const TString firstBlob = ReadOrdinaryStoredBlob(tc, firstKey);
+    const TString firstBlob = ReadTabletValue(tc, firstKey);
     if (multipart) {
         bool hasBeginning = false;
         for (const auto& key : GetOrdinaryDataKeys(tc)) {
@@ -2406,7 +2415,7 @@ void CheckPersistedMixedHeadCompaction(bool enableAfterFirstWrite, bool multipar
         UNIT_ASSERT_VALUES_EQUAL(*mergedKey.GetOffsetDelta(), 2);
     }
     UNIT_ASSERT_VALUES_EQUAL(mergedKey.GetPartNo(), firstKey.GetPartNo());
-    const TString mergedBlob = ReadOrdinaryStoredBlob(tc, mergedKey);
+    const TString mergedBlob = ReadTabletValue(tc, mergedKey);
     // This is the path that copies packed head batches without rewriting them.
     UNIT_ASSERT(mergedBlob.StartsWith(firstBlob));
     bool hasOldHeader = false;
@@ -5768,6 +5777,78 @@ Y_UNIT_TEST(TestLegacyRetentionIdlePartition) {
 
 Y_UNIT_TEST(TestLegacyRetentionIdlePartitionSubDomainOutOfSpace) {
     TestLegacyRetentionIdlePartition(true);
+}
+
+Y_UNIT_TEST(TestLegacyFalseDoesNotPersistTopicQuotaClear) {
+    TTestContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    auto& runtime = *tc.Runtime;
+    runtime.SetScheduledLimit(5000);
+    auto& appData = runtime.GetAppData(0);
+    appData.FeatureFlags.SetEnableTopicDiskSubDomainQuota(true);
+    appData.PQConfig.MutableQuotingConfig()->SetQuotaWaitDurationMs(50);
+
+    PQTabletPrepare({.deleteTime = 1000, .partitions = 1,
+        .meteringMode = NKikimrPQ::TPQTabletConfig::METERING_MODE_REQUEST_UNITS,
+        .AddDefaultConsumer = false}, {}, tc);
+    CmdWrite(0, "producer", {{1, "first"}}, tc);
+
+    const auto sendStatus = [&](THolder<TEvPQ::TEvSubDomainStatus> status) {
+        runtime.SendToPipe(tc.TabletId, tc.Edge, status.Release(), 0, GetPipeConfigWithRetries());
+        TDispatchOptions options;
+        options.FinalEvents.emplace_back(TEvPQ::EvSubDomainStatus, 2);
+        runtime.DispatchEvents(options);
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+    };
+    const auto sendLegacyStatus = [&](bool outOfSpace) {
+        auto status = MakeHolder<TEvPQ::TEvSubDomainStatus>();
+        status->Record.SetSubDomainDiskQuotaExceeded(outOfSpace);
+        sendStatus(std::move(status));
+    };
+    const auto readPersistedQuota = [&] {
+        NKikimrPQ::TPartitionMeta meta;
+        UNIT_ASSERT(meta.ParseFromString(ReadTabletValue(tc, TKeyPrefix(TKeyPrefix::TypeMeta, TPartitionId(0)))));
+        return meta.GetSubDomainDiskQuotaExceeded();
+    };
+
+    sendStatus(MakeHolder<TEvPQ::TEvSubDomainStatus>(true, false));
+    UNIT_ASSERT(readPersistedQuota());
+
+    // A reconnect must reach the partition even before the first domain watch update.
+    runtime.SendToPipe(tc.TabletId, runtime.AllocateEdgeActor(),
+        new TEvPQ::TEvSubDomainStatus(false, false, /*spaceStatusKnown=*/false), 0, GetPipeConfigWithRetries());
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back(TEvPQ::EvReadBalancerChanged);
+    UNIT_ASSERT(runtime.DispatchEvents(options, TDuration::Seconds(5)));
+    UNIT_ASSERT(readPersistedQuota());
+
+    // An old balancer sends false on connection before its domain watch responds.
+    sendLegacyStatus(false);
+    PQTabletRestart(tc);
+    PQGetPartInfo(0, 1, tc);
+
+    const auto checkBlockedWrite = [&](TStringBuf reason) {
+        auto request = MakeHolder<TEvPersQueue::TEvRequest>();
+        auto* partition = request->Record.MutablePartitionRequest();
+        partition->SetPartition(0);
+        partition->SetIsDirectWrite(true);
+        auto* write = partition->AddCmdWrite();
+        write->SetData("second");
+        write->SetDisableDeduplication(true);
+        runtime.SendToPipe(tc.TabletId, tc.Edge, request.Release(), 0, GetPipeConfigWithRetries());
+        const auto response = runtime.GrabEdgeEvent<TEvPersQueue::TEvResponse>(TDuration::Seconds(5));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT_EQUAL(response->Record.GetErrorCode(), NPersQueue::NErrorCode::OVERLOAD);
+        UNIT_ASSERT_STRING_CONTAINS(response->Record.GetErrorReason(), reason);
+    };
+    checkBlockedWrite("database disk space quota exceeded");
+    sendLegacyStatus(true);
+    checkBlockedWrite("database size exceeded");
+
+    sendLegacyStatus(false);
+    sendStatus(MakeHolder<TEvPQ::TEvSubDomainStatus>(false, false));
+    UNIT_ASSERT(!readPersistedQuota());
 }
 
 Y_UNIT_TEST(TestRetentionDeletesLastBlobInFwz) {

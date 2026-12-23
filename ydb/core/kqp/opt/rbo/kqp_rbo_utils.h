@@ -34,6 +34,9 @@ bool CanEliminateAggregateShuffle(const TOpAggregate& aggregate, const TRBOConte
 bool JoinOutputsLeft(const TString& joinKind);
 bool JoinOutputsRight(const TString& joinKind);
 TString GetValidJoinKind(const TString& joinKind);
+EJoinAlgoType GetPhysicalJoinAlgo(const TOpJoin& join, const TRBOContext& ctx);
+// Filter inlining and stage assignment must agree on the physical implementation.
+bool CanUseBlockHashJoin(const TOpJoin& join, const TRBOContext& ctx);
 
 struct TJoinKeyTypes {
     const TTypeAnnotationNode* Left;

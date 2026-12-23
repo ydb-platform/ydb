@@ -14,6 +14,7 @@
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
@@ -589,7 +590,7 @@ private:
 
 class TConsumerRemovalFixture {
 public:
-    explicit TConsumerRemovalFixture(const TString& identity = {}) {
+    explicit TConsumerRemovalFixture(const TString& identity = {}, bool cdc = false) {
         Runtime.Initialize(TAppPrepare().Unwrap());
         Parent = Runtime.AllocateEdgeActor();
         Proxy = Runtime.AllocateEdgeActor();
@@ -598,8 +599,8 @@ public:
             .Proxy = Proxy,
             .ReplicationId = 1,
             .TargetId = 1,
-            .Kind = TReplication::ETargetKind::Topic,
-            .SrcPath = "/Root/topic",
+            .Kind = cdc ? TReplication::ETargetKind::CdcTopic : TReplication::ETargetKind::Topic,
+            .SrcPath = cdc ? "/Root/table/feed" : "/Root/topic",
             .StreamName = "consumer",
             .SrcIdentity = identity,
         }));
@@ -646,6 +647,61 @@ public:
             Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
             UNIT_ASSERT(Runtime.GetCurrentTime() - start >= TDuration::Seconds(10));
         }
+    }
+
+    enum class ECdcSource { MissingFeed, MissingTable, ReplacedTable };
+
+    void CheckCdcAbsence(ECdcSource source) {
+        auto describe = [&](NYdb::EStatus status, bool hasFeed) {
+            Reply(NYdb::EStatus::SCHEME_ERROR);
+            const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(Proxy);
+            UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(request->Get()->GetArgs()), "/Root/table");
+            Ydb::Table::DescribeTableResult description;
+            if (hasFeed) {
+                description.add_changefeeds()->set_name("feed");
+            }
+            Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+                NYdb::TStatus(status, {}), std::move(description), NYdb::NTable::TDescribeTableSettings()));
+        };
+        for (const auto status : {NYdb::EStatus::SUCCESS, NYdb::EStatus::UNAUTHORIZED}) {
+            const auto start = Runtime.GetCurrentTime();
+            describe(status, status == NYdb::EStatus::SUCCESS);
+            Regrant();
+            const auto retry = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
+            UNIT_ASSERT(Runtime.GetCurrentTime() - start >= TDuration::Seconds(10));
+            const auto& args = retry->Get()->GetArgs();
+            UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(args), "/Root/table/feed");
+            const auto& consumers = std::get<NYdb::NTopic::TAlterTopicSettings>(args).DropConsumers_;
+            UNIT_ASSERT_VALUES_EQUAL(consumers.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(consumers.front(), "consumer");
+        }
+
+        auto listParent = [&](std::vector<NYdb::NScheme::TSchemeEntry> children) {
+            describe(NYdb::EStatus::SCHEME_ERROR, false);
+            const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvListDirectoryRequest>(Proxy);
+            UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(request->Get()->GetArgs()), "/Root");
+            NYdb::NScheme::TSchemeEntry parent;
+            parent.Type = NYdb::NScheme::ESchemeEntryType::SubDomain;
+            Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvListDirectoryResponse(
+                NYdb::NScheme::TListDirectoryResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), parent, std::move(children))));
+        };
+
+        if (source == ECdcSource::MissingFeed) {
+            describe(NYdb::EStatus::SUCCESS, false);
+        } else if (source == ECdcSource::MissingTable) {
+            listParent({});
+        } else {
+            NYdb::NScheme::TSchemeEntry replacement;
+            replacement.Name = "table";
+            replacement.Type = NYdb::NScheme::ESchemeEntryType::Unknown;
+            listParent({replacement});
+            Regrant();
+            Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
+
+            replacement.Type = NYdb::NScheme::ESchemeEntryType::Topic;
+            listParent({replacement});
+        }
+        CheckFinished();
     }
 
     // Answers the describe that precedes a drop with the topic created by the given tx.
@@ -981,6 +1037,15 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.FinishWithMissingConsumer();
     }
 
+    Y_UNIT_TEST(CdcConsumerCleanupRequiresProvenAbsence) {
+        using ESource = TConsumerRemovalFixture::ECdcSource;
+        for (auto source : {ESource::MissingFeed, ESource::MissingTable, ESource::ReplacedTable}) {
+            TConsumerRemovalFixture test({}, true);
+            test.DenyAndWaitForRetry();
+            test.CheckCdcAbsence(source);
+        }
+    }
+
     // A replacement at the source path does not hold the consumer: a denied alter of it does not stall cleanup.
     Y_UNIT_TEST(ConsumerCleanupSkipsReplacementTopic) {
         TConsumerRemovalFixture test("20");
@@ -1095,15 +1160,22 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.Wait([&] { return DescribeTopicLag(env, "/Root/replication", "/Root/topic").has_value(); },
             "first consumer lag measurement");
         const auto controller = env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription().GetControllerId();
-        auto request = MakeHolder<TEvController::TEvDescribeReplication>();
-        env.GetPathId("/Root/replication").ToProto(request->Record.MutablePathId());
-        request->Record.SetIncludeStats(true);
-
         NActors::TBlockEvents<TEvPrivate::TEvDescribeTargetsResult> pending(runtime, [](const auto& ev) {
             return ev->HasEvent() && dynamic_cast<TEvPrivate::TEvDescribeTargetsResult*>(ev->GetBase());
         });
-        env.SendAsync(controller, std::move(request));
-        runtime.WaitFor("consumer lag result", [&] { return !pending.empty(); });
+        for (ui32 attempt = 0;; ++attempt) {
+            auto request = MakeHolder<TEvController::TEvDescribeReplication>();
+            env.GetPathId("/Root/replication").ToProto(request->Record.MutablePathId());
+            request->Record.SetIncludeStats(true);
+            env.SendAsync(controller, std::move(request));
+            runtime.WaitFor("consumer lag result", [&] { return !pending.empty(); });
+            if (!pending.front()->Get()->Result->empty() || attempt == 10) {
+                break;
+            }
+            // Simulated time can reach the describer deadline before the wall-time gRPC describe returns.
+            pending.Unblock();
+            runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(env.GetSender());
+        }
         const auto& stats = *pending.front()->Get()->Result;
         UNIT_ASSERT_VALUES_EQUAL(stats.size(), 1);
         UNIT_ASSERT(std::get<TEvPrivate::TEvDescribeTargetsResult::TTopicLagMs>(stats.begin()->second).has_value());

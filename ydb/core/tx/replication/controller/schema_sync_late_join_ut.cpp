@@ -506,6 +506,17 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         WaitBlockedAndClean(env, indexed);
     }
 
+    // DONE keeps the blocked join listed with its reason.
+    void CheckBlockedListedAtDone(const NKikimrReplication::TEvDescribeReplicationResult& desc) {
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 1, desc.ShortDebugString());
+        const auto object = desc.GetSchemaSync().GetObjects(0);
+        UNIT_ASSERT_VALUES_EQUAL(object.GetSrcPath(), "/Root/src/late");
+        UNIT_ASSERT_VALUES_EQUAL((int)object.GetState(), (int)NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED);
+        UNIT_ASSERT(!object.HasTargetId());
+        UNIT_ASSERT_STRING_CONTAINS(object.GetIssue(), "Not replicated: DONE before the object joined: ");
+    }
+
     void WaitTargetsGone(TSchemaSyncEnv& env) {
         NKikimrReplication::TEvDescribeReplicationResult desc;
         env.WaitFor([&] {
@@ -621,7 +632,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             return desc.GetState().HasDone();
         }, "done");
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        CheckBlockedListedAtDone(desc);
         UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late"), 0);
         UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 0);
     }
@@ -664,7 +675,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             return desc.GetState().HasDone();
         }, "done");
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        CheckBlockedListedAtDone(desc);
         UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 0);
     }
 
@@ -698,7 +709,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             return desc.GetState().HasDone();
         }, "done");
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        CheckBlockedListedAtDone(desc);
         UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/late"), "[]");
     }
 
@@ -802,7 +813,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             return desc.GetState().HasDone();
         }, "done");
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        CheckBlockedListedAtDone(desc);
     }
 
     // The real remover fails and exits: the retry of a later round must start a new one for the same stream.

@@ -182,7 +182,7 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
         if (!NumVGetsPending) {
             std::unique_ptr<TEvBlobStorage::TEvRangeResult> result;
             if (IsIndexOnly && !MustRestoreFirst) {
-                result.reset(new TEvBlobStorage::TEvRangeResult(NKikimrProto::OK, From, To, Info->GroupID));
+                result.reset(NActors::NewEvent<TEvBlobStorage::TEvRangeResult>(NKikimrProto::OK, From, To, Info->GroupID));
             }
 
             for (const auto& [blobId, tracker] : BlobStatus) {
@@ -251,7 +251,7 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
         Y_ABORT_UNLESS(query == queries.Get() + queryCount);
 
         // register query in wilson and send it to DS proxy
-        auto get = std::make_unique<TEvBlobStorage::TEvGet>(queries, queryCount, Deadline,
+        auto get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(queries, queryCount, Deadline,
                 NKikimrBlobStorage::EGetHandleClass::FastRead, MustRestoreFirst, IsIndexOnly,
                 TEvBlobStorage::TEvGet::TForceBlockTabletData(TabletId, ForceBlockedGeneration));
         get->IsInternal = true;
@@ -286,7 +286,7 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
             return;
         }
 
-        std::unique_ptr<TEvBlobStorage::TEvRangeResult> result(new TEvBlobStorage::TEvRangeResult(status, From, To, Info->GroupID));
+        auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvRangeResult>(status, From, To, Info->GroupID);
         result->Responses.reserve(getResult.ResponseSz);
         Y_ABORT_UNLESS(getResult.ResponseSz == BlobsToGet.size());
         for (ui32 i = 0; i < getResult.ResponseSz; ++i) {
@@ -316,8 +316,8 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
     }
 
     void ReplyAndDie(NKikimrProto::EReplyStatus status) override {
-        std::unique_ptr<TEvBlobStorage::TEvRangeResult> result(new TEvBlobStorage::TEvRangeResult(
-                    status, From, To, Info->GroupID));
+        auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvRangeResult>(
+                    status, From, To, Info->GroupID);
         result->ErrorReason = ErrorReason;
         DSP_LOG_LOG_S(NLog::PRI_NOTICE, "DSR06", "Result# " << result->Print(false));
         SendReply(std::move(result));
@@ -325,7 +325,7 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartRange;
-        auto ev = std::make_unique<TEvBlobStorage::TEvRange>(TabletId, From, To, MustRestoreFirst, Deadline, IsIndexOnly,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvRange>(TabletId, From, To, MustRestoreFirst, Deadline, IsIndexOnly,
             ForceBlockedGeneration);
         ev->RestartCounter = counter;
         ev->Decommission = Decommission;

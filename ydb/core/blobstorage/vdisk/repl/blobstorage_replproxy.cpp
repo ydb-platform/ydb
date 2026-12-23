@@ -46,7 +46,7 @@ namespace NKikimr {
         }
 
         void TVDiskProxy::SendNextRequest() {
-            TActorIdentity(ParentId).Send(ProxyId, new TEvReplProxyNext);
+            TActorIdentity(ParentId).Send(ProxyId, NActors::NewEvent<TEvReplProxyNext>());
         }
 
         void TVDiskProxy::HandleNext(TEvReplProxyNextResult::TPtr &ev) {
@@ -193,7 +193,7 @@ namespace NKikimr {
                     ++SendIdx;
                 }
 
-                if (Send(MakeBlobStorageReplBrokerID(), new TEvQueryReplMemToken(bytes), 0, getCookie)) {
+                if (Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvQueryReplMemToken>(bytes), 0, getCookie)) {
                     SchedulerRequestQ.push(std::move(req));
                 } else {
                     Send(ServiceId, req.release());
@@ -231,7 +231,7 @@ namespace NKikimr {
             void ProcessPendingRequests() {
                 // if there are unsatisfied requests, try to satisfy them as far as we have data in prefetch
                 if (RequestFromVDiskProxyPending && Prefetch.Valid()) {
-                    Send(Recipient, new TEvReplProxyNextResult(VDiskId, std::move(Prefetch), Stat, HasTransientErrors, BSQueueNotReady));
+                    Send(Recipient, NActors::NewEvent<TEvReplProxyNextResult>(VDiskId, std::move(Prefetch), Stat, HasTransientErrors, BSQueueNotReady));
                     Prefetch.Reset();
                     PrefetchDataSize = 0;
                     RequestFromVDiskProxyPending = false;
@@ -276,7 +276,7 @@ namespace NKikimr {
                 const ui64 actualBytes = ev->Get()->GetCachedByteSize();
                 const auto& record = ev->Get()->Record;
                 if (const auto it = RequestTokens.find(record.GetCookie()); it != RequestTokens.end()) {
-                    Send(MakeBlobStorageReplBrokerID(), new TEvUpdateReplMemToken(it->second, actualBytes));
+                    Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvUpdateReplMemToken>(it->second, actualBytes));
                 }
 
                 // limit bandwidth
@@ -287,7 +287,7 @@ namespace NKikimr {
                     : TDuration::Zero();
                 std::unique_ptr<TEvBlobStorage::TEvVGetResult> event(ev->Release().Release());
                 if (duration != TDuration::Zero()) {
-                    Schedule(duration, new TEvProcessDelayedEvent(std::move(event)));
+                    Schedule(duration, NActors::NewEvent<TEvProcessDelayedEvent>(std::move(event)));
                     auto deltaMicrosec = quoter->MergeThrottledIntervalAndGetDeltaMicrosec(now, duration);
                     ReplCtx->MonGroup.ReplNodeRequestThrottledMicroseconds() += deltaMicrosec;
                 } else {
@@ -335,7 +335,7 @@ namespace NKikimr {
                 if (RequestTokens) {
                     auto it = RequestTokens.find(cookie);
                     Y_VERIFY_S(it != RequestTokens.end(), ReplCtx->VCtx->VDiskLogPrefix);
-                    Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplMemToken(it->second));
+                    Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvReleaseReplMemToken>(it->second));
                     RequestTokens.erase(it);
                 }
             }
@@ -459,7 +459,7 @@ namespace NKikimr {
             void PassAway() override {
                 Y_VERIFY_S(!Terminated, ReplCtx->VCtx->VDiskLogPrefix);
                 Terminated = true;
-                Send(MakeBlobStorageReplBrokerID(), new TEvPruneQueue);
+                Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvPruneQueue>());
                 TActorBootstrapped::PassAway();
             }
 

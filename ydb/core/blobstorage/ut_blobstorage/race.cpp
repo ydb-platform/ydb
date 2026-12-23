@@ -324,7 +324,7 @@ Y_UNIT_TEST_SUITE(GroupReconfigurationRace) {
             };
             const TInstant deadline = env.Runtime->GetClock() + TDuration::Seconds(10);
             env.Runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(id, data, deadline,
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, deadline,
                     NKikimrBlobStorage::TabletLog, TEvBlobStorage::TEvPut::TacticMinLatency));
             });
             auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, true, deadline);
@@ -421,7 +421,7 @@ Y_UNIT_TEST_SUITE(GroupReconfigurationRace) {
 
         // Keep the second realm's successful writes in flight at BSQueue while the old VDisks shut down.
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut({
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
                 .BlobId = id,
                 .Buffer = TRope(data),
                 .Deadline = TInstant::Max(),
@@ -481,10 +481,10 @@ Y_UNIT_TEST_SUITE(GroupReconfigurationRace) {
         TActorId vdisk = info->GetActorId(0);
         TActorId edge = env.Runtime->AllocateEdgeActor(vdisk.NodeId());
         TActorId queue = env.CreateQueueActor(disk, NKikimrBlobStorage::PutTabletLog, 0, edge.NodeId());
-        env.Runtime->Send(new IEventHandle(queue, vdisk, new TEvBlobStorage::TEvVWindowChange(
+        env.Runtime->Send(IEventHandle::Create(queue, vdisk, new TEvBlobStorage::TEvVWindowChange(
             NKikimrBlobStorage::PutTabletLog, TEvBlobStorage::TEvVWindowChange::DropConnection)), edge.NodeId());
         auto putThroughQueue = [&](const TVDiskID& target) {
-            env.Runtime->Send(new IEventHandle(queue, edge, new TEvBlobStorage::TEvVPut(
+            env.Runtime->Send(IEventHandle::Create(queue, edge, new TEvBlobStorage::TEvVPut(
                 TLogoBlobID(1, 1, 1, 0, 16, 0, 1), TRope(TString(16, 'x')), target, false, nullptr,
                 TInstant::Max(), NKikimrBlobStorage::TabletLog, false)), edge.NodeId());
             return env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVPutResult>(edge, false);
@@ -519,7 +519,7 @@ Y_UNIT_TEST_SUITE(GroupReconfigurationRace) {
             return !(ev->Sender == queue && ev->GetTypeRewrite() == TRequest::EventType);
         };
         auto send = [&](const TVDiskID& target, ui64 cookie) {
-            env.Runtime->Send(new IEventHandle(queue, edge, makeRequest(target), 0, cookie), edge.NodeId());
+            env.Runtime->Send(IEventHandle::Create(queue, edge, makeRequest(target), 0, cookie), edge.NodeId());
         };
         auto expect = [&](ui64 cookie, NKikimrProto::EReplyStatus status) {
             typename TResult::TPtr reply = env.WaitForEdgeActorEvent<TResult>(edge, false,
@@ -531,10 +531,10 @@ Y_UNIT_TEST_SUITE(GroupReconfigurationRace) {
         };
 
         send(disk, 1);
-        env.Runtime->Send(new IEventHandle(queue, edge, new TEvVGenerationChange(next,
+        env.Runtime->Send(IEventHandle::Create(queue, edge, NActors::NewEvent<TEvVGenerationChange>(next,
             MakeIntrusive<TBlobStorageGroupInfo>(info, next, vdisk))), edge.NodeId());
         send(next, 2);
-        env.Runtime->Send(new IEventHandle(queue, vdisk, new TEvBlobStorage::TEvVWindowChange(
+        env.Runtime->Send(IEventHandle::Create(queue, vdisk, new TEvBlobStorage::TEvVWindowChange(
             queueId, TEvBlobStorage::TEvVWindowChange::DropConnection)), edge.NodeId());
         expect(1, NKikimrProto::RACE);
         expect(2, NKikimrProto::VDISK_ERROR_STATE);
@@ -641,7 +641,7 @@ Y_UNIT_TEST_SUITE(GroupReconfigurationRace) {
         };
 
         runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(id, data, TInstant::Max()));
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max()));
         });
         env.Sim(TDuration::Seconds(1));
         UNIT_ASSERT_C(!putResult, "the put finished before the reconfiguration, Status# "
@@ -695,7 +695,7 @@ Y_UNIT_TEST_SUITE(GroupReconfigurationRace) {
         UNIT_ASSERT_C(restartedPuts, "the put was not restarted");
 
         runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(),
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
                 NKikimrBlobStorage::FastRead));
         });
         const auto getResult = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge, false);

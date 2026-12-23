@@ -158,7 +158,7 @@ namespace NKikimr {
                 // We have chosen UserData as PutHandleClass on purpose.
                 // If VMovedPatch and Put were AsyncWrite, it would become a deadlock
                 // because the put subrequest may not send and the moved patch request will end by timeout.
-                std::unique_ptr<TEvBlobStorage::TEvPut> put = std::make_unique<TEvBlobStorage::TEvPut>(
+                std::unique_ptr<TEvBlobStorage::TEvPut> put = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(
                         TEvBlobStorage::TEvPut::TParameters{
                             .BlobId = PatchedId,
                             .Buffer = TRope(Buffer),
@@ -211,7 +211,7 @@ namespace NKikimr {
                     return;
                 }
 
-                std::unique_ptr<TEvBlobStorage::TEvGet> get = std::make_unique<TEvBlobStorage::TEvGet>(OriginalId, 0,
+                std::unique_ptr<TEvBlobStorage::TEvGet> get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(OriginalId, 0,
                         OriginalId.BlobSize(), Deadline, NKikimrBlobStorage::AsyncRead);
                 get->IsProxySubrequest = true;
                 get->Orbit = std::move(Event->Get()->Orbit);

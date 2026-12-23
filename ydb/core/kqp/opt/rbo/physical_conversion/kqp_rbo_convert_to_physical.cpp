@@ -350,7 +350,8 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
                 const bool pruneUnusedOutputs = !rboCtx.KqpCtx.Config->GetEnableNewRBOPhysicalStagePeephole();
                 currentStageBody = NPhysicalConvertionUtils::TransformStageOutput(currentStageBody, [&](const NPhysicalConvertionUtils::TStageBody& body) {
                     return TPhysicalAggregationBuilder(aggregate, ctx, op->Pos, names, pruneUnusedOutputs,
-                        rboCtx.KqpCtx.Config->GetDqHashOperatorsUseBlocks()).BuildPhysicalOp(body, memLimit);
+                        rboCtx.KqpCtx.Config->GetDqHashOperatorsUseBlocks(),
+                        rboCtx.KqpCtx.Config->GetDqHashAggregationDescriptorVersion()).BuildPhysicalOp(body, memLimit);
                 }, GetReplicateOutputIndex(aggregate), ctx);
 
                 stageBodies[opStageId] = currentStageBody;

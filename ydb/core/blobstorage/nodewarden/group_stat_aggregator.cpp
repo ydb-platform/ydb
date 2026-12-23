@@ -32,7 +32,7 @@ namespace {
         {}
 
         void Bootstrap() {
-            Become(&TThis::StateFunc, ReportPeriod, new TEvents::TEvWakeup);
+            Become(&TThis::StateFunc, ReportPeriod, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Handle(TEvGroupStatReport::TPtr& ev) {
@@ -74,7 +74,7 @@ namespace {
             CleanupExpiredPerNodeStat();
             const TActorId nodeWardenId = MakeBlobStorageNodeWardenID(SelfId().NodeId());
             Send(nodeWardenId, new TEvGroupStatReport(VDiskServiceId, GroupId, Accum));
-            Schedule(ReportPeriod, new TEvents::TEvWakeup);
+            Schedule(ReportPeriod, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         STRICT_STFUNC(StateFunc, {

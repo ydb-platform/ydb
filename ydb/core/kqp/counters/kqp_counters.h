@@ -103,6 +103,7 @@ protected:
     void ReportCompileRequestRejected();
     void ReportCompileRequestTimeout();
     void ReportCompileDurations(TDuration duration, TDuration cpuTime);
+    void ReportGenericPlanHit();
     void ReportCompileNewRBOSuccess();
     void ReportCompileNewRBOFailed();
     void ReportRecompileRequestGet();
@@ -201,6 +202,7 @@ protected:
 
     // Compile service
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueryCacheHits;
+    ::NMonitoring::TDynamicCounters::TCounterPtr GenericPlanHits;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueryCacheMisses;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileRequestsCompile;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileRequestsGet;
@@ -345,6 +347,7 @@ public:
     void ReportCompileRequestRejected(TKqpDbCountersPtr dbCounters);
     void ReportCompileRequestTimeout(TKqpDbCountersPtr dbCounters);
     void ReportCompileDurations(TKqpDbCountersPtr dbCounters, TDuration duration, TDuration cpuTime);
+    void ReportGenericPlanHit(TKqpDbCountersPtr dbCounters);
     void ReportCompileNewRBOSuccess(TKqpDbCountersPtr dbCounters);
     void ReportCompileNewRBOFailed(TKqpDbCountersPtr dbCounters);
     void ReportPreCboGraphAttempt(const TKqpDbCountersPtr& dbCounters);
@@ -388,6 +391,16 @@ public:
     ::NMonitoring::TDynamicCounters::TCounterPtr DataShardTxReplySizeExceededError;
 
     // Compile service
+    struct TPeepholeCacheCounters {
+        using TCounterPtr = ::NMonitoring::TDynamicCounters::TCounterPtr;
+        TCounterPtr Hits;
+        TCounterPtr Misses;
+        TCounterPtr Bytes;
+        TCounterPtr Entries;
+        TCounterPtr Evictions;
+        TCounterPtr RejectedTooLarge;
+    };
+    TPeepholeCacheCounters PeepholeCache;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueryCacheSize;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueryCacheBytes;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueryCacheEvicted;
@@ -476,6 +489,9 @@ public:
     ::NMonitoring::TDynamicCounters::TCounterPtr StreamLookupIteratorTotalQuotaBytesInFlight;
     ::NMonitoring::TDynamicCounters::TCounterPtr StreamLookupIteratorTotalQuotaBytesExceeded;
     ::NMonitoring::TDynamicCounters::TCounterPtr IteratorDeliveryProblems;
+    ::NMonitoring::TDynamicCounters::TCounterPtr VectorScoreRows;
+    ::NMonitoring::TDynamicCounters::TCounterPtr VectorScoreEmbeddingPayloadBytes;
+    ::NMonitoring::TDynamicCounters::TCounterPtr VectorScoreOmittedRows;
 
     // Lock counters
     ::NMonitoring::TDynamicCounters::TCounterPtr SentLocks;

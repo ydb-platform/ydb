@@ -230,6 +230,14 @@ public:
         return Nodes_;
     }
 
+    size_t GetNodeId(const TString& relation) const {
+        return NodeIdByRelationName_.at(relation);
+    }
+
+    const TVector<TEdge>& GetEdges() const {
+        return Edges_;
+    }
+
     inline TVector<TEdge>& GetEdges() {
         return Edges_;
     }

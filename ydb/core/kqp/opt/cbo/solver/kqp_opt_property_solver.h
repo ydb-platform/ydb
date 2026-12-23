@@ -25,6 +25,15 @@ class TPropertyJoinSolver {
         TCardinalityHints::TCardinalityHint* Rows = nullptr;
         TCardinalityHints::TCardinalityHint* Bytes = nullptr;
         TJoinAlgoHints::TJoinAlgoHint* Algorithm = nullptr;
+
+        void Apply(TOptimizerStatistics& stats) const {
+            if (Rows) {
+                stats.Nrows = Rows->ApplyHint(stats.Nrows);
+            }
+            if (Bytes) {
+                stats.ByteSize = Bytes->ApplyHint(stats.ByteSize);
+            }
+        }
     };
 
     struct TCut {
@@ -32,6 +41,7 @@ class TPropertyJoinSolver {
         THints Hints;
         bool Root;
         TJoinKeyBuffer::TKeys Keys;
+        std::optional<double> FilterSelectivity;
     };
 
 public:
@@ -61,13 +71,7 @@ public:
             set.set(i);
             Root_.set(i);
             const auto& leaf = Graph_.GetNodes()[i].RelationOptimizerNode;
-            const auto hint = GetHints(set);
-            if (hint.Rows) {
-                leaf->Stats.Nrows = hint.Rows->ApplyHint(leaf->Stats.Nrows);
-            }
-            if (hint.Bytes) {
-                leaf->Stats.ByteSize = hint.Bytes->ApplyHint(leaf->Stats.ByteSize);
-            }
+            GetHints(set).Apply(leaf->Stats);
             Memo_[set].Seed(leaf);
         }
 
@@ -95,14 +99,14 @@ private:
         }
     }
 
-    void Join(const TNodeSet& a, const TNodeSet& b, const TEdge& witness) {
+    void Join(const TNodeSet& a, const TNodeSet& b, const TEdge&) {
         CheckTimeout();
-        const TJoinCut inputs(Graph_, a, b, witness);
+        const TJoinCut inputs(Graph_, a, b);
         if (!inputs.Forward && !inputs.Reverse) {
             return;
         }
         const auto set = a | b;
-        const TCut cut{Memo_[set], GetHints(set), set == Root_, Keys_.Collect(inputs)};
+        const TCut cut{Memo_[set], GetHints(set), set == Root_, Keys_.Collect(inputs), inputs.FilterSelectivity(Graph_)};
         const bool flip = !inputs.Forward || (inputs.Reverse && inputs.Edges.front()->IsReversed);
         const auto forward = inputs.Orient(flip);
         const auto reverse = inputs.Orient(!flip);
@@ -173,15 +177,36 @@ private:
         if constexpr (sizeof...(rules) != 0) {
             CheckTimeout();
         }
+        const auto filter = cut.FilterSelectivity;
         auto stats = Provider_.ComputeJoinStatsV2(lhs->Stats, rhs->Stats, keys.Left, keys.Right,
-            algo, edge.JoinKind, cut.Hints.Rows, actions.ShuffleLeft.has_value(), actions.ShuffleRight.has_value(), cut.Hints.Bytes);
+            algo, edge.JoinKind, filter ? nullptr : cut.Hints.Rows, actions.ShuffleLeft.has_value(),
+            actions.ShuffleRight.has_value(), filter ? nullptr : cut.Hints.Bytes);
         (rules.Deliver(stats, lhs->Stats, rhs->Stats, actions), ...);
 
+        if (filter) {
+            // The join pays for its full output. Only its parent sees the
+            // filtered cardinality, with hints applied to the group result.
+            auto output = stats;
+            output.Nrows *= *filter;
+            output.ByteSize *= *filter;
+            output.Selectivity *= *filter;
+            cut.Hints.Apply(output);
+            Retain(cut, lhs, rhs, edge, algo, actions, output, &stats);
+        } else {
+            Retain(cut, lhs, rhs, edge, algo, actions, stats, nullptr);
+        }
+    }
+
+    void Retain(const TCut& cut, const TJoinPlan& lhs, const TJoinPlan& rhs, const TEdge& edge,
+                EJoinAlgoType algo, const TJoinActions& actions, TOptimizerStatistics& stats, TOptimizerStatistics* beforeFilter) {
         auto make = [&] {
             // Internal nodes borrow graph-owned keys. Completion restores
             // the remaining predicates on the selected tree.
             auto node = MakeJoinInternal(std::move(stats), lhs, rhs, edge.LeftJoinKeys, edge.RightJoinKeys,
                 edge.JoinKind, algo, edge.LeftAny, edge.RightAny, std::nullopt);
+            if (beforeFilter) {
+                node->StatsBeforeFilter = std::make_shared<TOptimizerStatistics>(std::move(*beforeFilter));
+            }
             actions.Apply(*node);
             return node;
         };

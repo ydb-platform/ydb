@@ -94,6 +94,7 @@ struct TJoinOptimizerNodeInternal : public IBaseOptimizerNode {
 
     std::shared_ptr<IBaseOptimizerNode> LeftArg;
     std::shared_ptr<IBaseOptimizerNode> RightArg;
+    std::shared_ptr<TOptimizerStatistics> StatsBeforeFilter;
     const TVector<TJoinColumn>& LeftJoinKeys;
     const TVector<TJoinColumn>& RightJoinKeys;
     EJoinKind JoinType;

@@ -191,7 +191,7 @@ public:
 
     void PostponeCreateTablet() {
         if (BatchReply) {
-            // The caller retries only the unfinished indices.
+            // Let the caller retry this index without queuing the entire batch.
             ReplyToSender(NKikimrProto::TRYLATER);
             return;
         }
@@ -257,7 +257,8 @@ public:
         return BatchIndices.empty() ? NHive::TXTYPE_CREATE_TABLET : NHive::TXTYPE_CREATE_TABLET_BATCH;
     }
 
-    // Compare the original channel bindings before Hive applied its defaults.
+    // Read stored parameters before modifying any tablet in the batch.
+    // In-memory channel bindings already include Hive defaults.
     bool ReadReplayParameters(NIceDb::TNiceDb& db) {
         ConflictingReplayParameters.clear();
         for (const ui64 index : BatchIndices) {
@@ -265,8 +266,7 @@ public:
             if (existing == Self->OwnerToTablet.end()) {
                 continue;
             }
-            // The on-disk category records what the caller supplied. A system tablet may
-            // also have a category assigned in memory from a changeable Hive default.
+            // A system tablet can have an implicit category even when the caller supplied none.
             auto stored = db.Table<Schema::Tablet>().Key(existing->second).Select<Schema::Tablet::Category, Schema::Tablet::BalancerPolicy>();
             if (!stored.IsReady()) {
                 return false;
@@ -527,8 +527,8 @@ public:
                 TTabletId tabletId = RequestData.GetTabletID();
                 if (Self->CheckForForwardTabletRequest(tabletId, ForwardRequest)) {
                     TabletId = tabletId;
-                    ReplyToSender(NKikimrProto::INVALID_OWNER); // actually this status from blob storage, but I think it fits this situation perfectly
-                    return; // abort transaction
+                    ReplyToSender(NKikimrProto::INVALID_OWNER);
+                    return;
                 }
             }
         }
@@ -536,7 +536,7 @@ public:
         if (BatchReply) {
             const auto released = Self->ReleasedTabletByOwner.find(ownerIdx);
             if (released != Self->ReleasedTabletByOwner.end()) {
-                // A retry can reach the old Hive with just the owner's key.
+                // Only a released key justifies a redirect. A tenant's BlobDepot can belong to the root Hive.
                 const auto hive = Self->Keeper.GetOwner(released->second);
                 if (hive != TSequencer::NO_OWNER && hive != Self->TabletID()) {
                     ForwardRequest.SetHiveTabletId(hive);
@@ -594,8 +594,7 @@ public:
         tablet.SetType((TTabletTypes::EType)TabletType);
         tablet.KnownGeneration = 0; // because we will increase it on start
         tablet.State = ETabletState::GroupAssignment;
-        // The batch reply acknowledges metadata. Only the legacy protocol also
-        // subscribes the caller to one creation notification per tablet.
+        // Batch callers receive one metadata reply and no per-tablet boot notifications.
         if (!BatchReply) {
             tablet.ActorsToNotify.push_back(Sender);
         }

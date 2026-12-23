@@ -581,6 +581,5 @@ message TFeatureFlags {
     // Enable only after all KQP nodes understand TEvStartKqpTasksRequest.StagePrograms.
     // TODO(KIKIMR-27292): when all older readers get updated, remove the flag.
     optional bool EnableKqpStageProgramSharing = 444 [default = false];
-    // Upgrade participating SchemeShards and Hives first. SchemeShard records this flag when creating an S3 export.
     optional bool EnablePacedBackupExport = 445 [default = false];
 }

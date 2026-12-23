@@ -312,7 +312,8 @@ struct Schema : NIceDb::Schema {
         struct Begin : Column<1, NScheme::NTypeIds::Uint64> {};
         struct End : Column<2, NScheme::NTypeIds::Uint64> {};
         struct OwnerId : Column<3, NScheme::NTypeIds::Uint64> {};
-        // Only a single-tablet range written by ReleaseTablets has a logical owner key.
+        // ReleaseTablets stores (Owner, OwnerIdx) on the single-tablet range
+        // so the old Hive can redirect batch retries without a TabletID.
         struct ReleasedTabletOwner : Column<4, Tablet::Owner::ColumnType> {};
 
         using TKey = TableKey<Begin, End>;

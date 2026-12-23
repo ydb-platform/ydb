@@ -74,7 +74,6 @@ public:
                 ui64 newOwnerId = request.GetNewOwnerID();
                 TSequencer::TSequence pointSeq(uniqPart);
 
-                // A lost batch reply leaves the caller with only (owner, index).
                 db.Table<Schema::TabletOwners>().Key(pointSeq.Begin, pointSeq.End).Update(
                     NIceDb::TUpdate<Schema::TabletOwners::OwnerId>(newOwnerId),
                     NIceDb::TUpdate<Schema::TabletOwners::ReleasedTabletOwner>(owner));

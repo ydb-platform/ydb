@@ -2548,7 +2548,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         if (objectDomain) {
             createTablet1->Record.MutableObjectDomain()->CopyFrom(objectDomain);
         }
-        // Match the SchemeShard backup request, including the empty OmitFollowers group.
+        // Simulate a lost batch reply by retrying without the tablet ID after migration.
         auto retry = createTablet1->Record;
         retry.SetOwnerIdx(2);
         retry.SetCount(1);
@@ -3843,8 +3843,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(implicitReply.GetResults(0).GetStatus(), NKikimrProto::OK);
         const auto implicitId = implicitReply.GetResults(0).GetTabletID();
 
-        // The owner omitted the resource defaults. Replaying its original parameters
-        // must still work after dynamic Hive configuration changes.
+        // Changing channel and category defaults must not invalidate an identical retry.
         auto config = runtime.GetAppData(0).HiveConfig;
         config.SetDefaultUnitIOPS(51);
         config.SetDefaultUnitSize(413);
@@ -3881,7 +3880,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(afterAdoption.GetResults(0).GetStatus(), NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(afterAdoption.GetResults(0).GetTabletID(), implicitId);
 
-        // The range reply may be lost after commit and before the caller persisted it.
+        // Both the adopted key and the original range must survive a Hive restart.
         RebootTablet(runtime, hive, sender);
         const auto rebootedImplicit = send(implicit);
         UNIT_ASSERT_VALUES_EQUAL(rebootedImplicit.ResultsSize(), 1);
@@ -3944,8 +3943,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             UNIT_ASSERT_VALUES_EQUAL(result.ResultsSize(), 0);
         };
         auto request = TEvHive::TEvCreateTablet(owner, 70, TTabletTypes::Dummy, BINDED_CHANNELS).Record;
-        // An upgraded Hive may receive a batch after the initiating SchemeShard
-        // enabled the feature, even while the local flag is still off.
+        // Hive accepts batches even when its local export flag is off.
         auto accepted = MakeHolder<TEvHive::TEvCreateTablet>();
         accepted->Record = request;
         accepted->Record.SetOwnerIdx(80);

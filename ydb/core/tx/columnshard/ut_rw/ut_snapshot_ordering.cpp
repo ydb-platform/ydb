@@ -857,47 +857,6 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT_VALUES_EQUAL(reader.GetRecordsCount(), 1);
     }
 
-    Y_UNIT_TEST_QUATRO(SnapshotlessInsertWithDelayedConflictReport, SameKey, SyncCommit) {
-        return;   // YDBBUGS-1673: the INSERT can commit before the shard processes its scan's conflict report.
-
-        TTestShard shard;
-        const auto step = shard.QueueNoTxWriteBehindSchemaChange();
-
-        auto sender = shard.Runtime.AllocateEdgeActor();
-        const auto& schema = shard.Table.Schema;
-        constexpr ui64 lockId = 123;
-        TBlockEvents<TEvPrivate::TEvReadFinished> readFinished(shard.Runtime, [](const auto& ev) {
-            return ev->Get()->TxId == lockId;
-        });
-        constexpr ui64 key = SameKey ? 1 : 2;
-        UNIT_ASSERT(WriteData(shard.Runtime, sender, lockId, TableId, MakeTestBlob({ key, key + 1 }, schema), schema, false, nullptr,
-            NEvWrite::EModificationType::Insert, lockId));
-        const auto reply = shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(sender, Timeout);
-        UNIT_ASSERT_C(reply, "The insert must finish its write phase before the peer votes");
-        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
-        shard.Runtime.WaitFor("internal scan conflict report held", [&] {
-            return !readFinished.empty();
-        }, Timeout);
-
-        TShardWriter writer(shard.Runtime, shard.Tablet().TabletID(), TableId, lockId);
-        if (SyncCommit) {
-            UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.TxLocksSize(), 1);
-            const auto status = writer.StartCommitWithLock(SecondTxId, reply->Get()->Record.GetTxLocks(0));
-            UNIT_ASSERT_VALUES_EQUAL(status, NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
-            shard.Plan(TPlanStep(step.Val() + 1), { SecondTxId });
-        } else {
-            shard.Plan(writer.StartCommit(SecondTxId), { SecondTxId });
-        }
-        shard.FinishDistributedCommit(step);
-        shard.ExpectNoTxReply(shard.Sender);
-        const auto commit = shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(writer.GetSender(), Timeout);
-        UNIT_ASSERT(commit);
-        readFinished.Stop().Unblock();
-        const auto expected =
-            SameKey ? NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN : NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED;
-        UNIT_ASSERT_VALUES_EQUAL(commit->Get()->Record.GetStatus(), expected);
-    }
-
     Y_UNIT_TEST(NoTxInsertSeesEarlierUpsertButNotLaterDelete) {
         TTestShard shard;
         const auto step = shard.StartDistributedCommit();

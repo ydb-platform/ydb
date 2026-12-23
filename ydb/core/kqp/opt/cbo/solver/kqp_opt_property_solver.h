@@ -11,9 +11,10 @@ namespace NKikimr::NKqp {
 
 class TDistributionProperty;
 
-// DPHyp decides which sets can join. Each enabled property defines dominance
-// (Covers) and binds a rule to each oriented algorithm. The rule describes
-// the relevant inputs, requests physical work and derives the output state.
+// DPHyp decides which sets can join. An enabled property seeds the leaves,
+// compares states (Covers) and binds zero or more rules to each algorithm.
+// Left and Right reject or subsume inputs before pairing them. Each rule
+// offers physical choices for each pair and derives its output state.
 template <class TNodeSet, class... TProperties>
 class TPropertyJoinSolver {
     using TGraph = TJoinHypergraph<TNodeSet>;

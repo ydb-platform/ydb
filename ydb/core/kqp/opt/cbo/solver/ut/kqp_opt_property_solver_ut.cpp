@@ -5,6 +5,7 @@
 #include <ydb/core/kqp/opt/cbo/bench/kqp_join_hypergraph_generator.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <array>
 #include <set>
 #include <unordered_set>
 
@@ -218,6 +219,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         struct TFilter {
             struct TState {};
             struct TInput {
+                bool Accepts(TState) const { return true; }
                 bool Covers(TState, TState) const { return true; }
             } Left, Right;
 
@@ -228,11 +230,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             }
             TState Seed(const TStats&) const { return {}; }
             bool Covers(TState, TState) const { return true; }
-            TStackVec<TJoinActions, 1> Choices(TState, TState, TJoinActions actions) const {
-                TStackVec<TJoinActions, 1> result;
-                result.push_back(actions);
-                return result;
-            }
+            auto Choices(TState, TState, TJoinActions actions) const { return std::array{actions}; }
             TState Deliver(TStats&, TState, TState, const TJoinActions&) const { return {}; }
         };
 
@@ -253,27 +251,21 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         struct TExclude {
             using TState = bool;
             struct TInput {
+                bool RejectMatch = false;
+                bool Accepts(bool match) const { return !RejectMatch || !match; }
                 bool Covers(bool a, bool b) const { return a == b; }
             } Left, Right;
             bool Match = false;
-            bool Final = false;
 
             bool Seed(const TOptimizerStatistics&) const { return false; }
             bool Covers(bool a, bool b) const { return a == b; }
 
             void Bind(const TJoinCut<TSet>::TOrientation& cut, EJoinAlgoType, std::function<void(const TExclude&)> visit) const {
-                visit({.Match = cut.Left() == TSet(3) && cut.Right() == TSet(4),
-                       .Final = cut.Left() == TSet(7) && cut.Right() == TSet(8)});
+                visit({.Left = {.RejectMatch = cut.Left() == TSet(7) && cut.Right() == TSet(8)},
+                       .Match = cut.Left() == TSet(3) && cut.Right() == TSet(4)});
             }
 
-            TStackVec<TJoinActions, 1> Choices(bool left, bool, TJoinActions actions) const {
-                TStackVec<TJoinActions, 1> result;
-                if (!(Final && left)) {
-                    result.push_back(actions);
-                }
-                return result;
-            }
-
+            auto Choices(bool, bool, TJoinActions actions) const { return std::array{actions}; }
             bool Deliver(TOptimizerStatistics&, bool, bool, const TJoinActions&) const { return Match; }
         };
 
@@ -290,8 +282,15 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         const TDistributionProperty distribution(fsm);
         const auto best = TPropertyJoinSolver(graph, provider, Timeout, distribution).Solve();
         UNIT_ASSERT_VALUES_EQUAL(Order(best), "(((a,b),c),d)");
-        for (const auto& plan : {TPropertyJoinSolver(graph, provider, Timeout, TExclude{}).Solve(),
-                                 TPropertyJoinSolver(graph, provider, Timeout, distribution, TExclude{}).Solve()}) {
+        struct TCheckInputs : TProvider {
+            bool IsJoinApplicable(const TJoinPlan& l, const TJoinPlan& r, const TJoinKeyList& left,
+                                  const TJoinKeyList& right, EJoinAlgoType algo, EJoinKind kind) override {
+                UNIT_ASSERT(Order(l) != "((a,b),c)");
+                return TProvider::IsJoinApplicable(l, r, left, right, algo, kind);
+            }
+        } checked;
+        for (const auto& plan : {TPropertyJoinSolver(graph, checked, Timeout, TExclude{}).Solve(),
+                                 TPropertyJoinSolver(graph, checked, Timeout, distribution, TExclude{}).Solve()}) {
             UNIT_ASSERT_VALUES_EQUAL(Order(plan), "((a,(b,c)),d)");
             UNIT_ASSERT_GT(plan->Stats.Cost, best->Stats.Cost);
         }

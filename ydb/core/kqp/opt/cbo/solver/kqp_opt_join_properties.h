@@ -52,6 +52,10 @@ public:
         return (requirements.Covers(Get<TProperties>(), other.Get<TProperties>()) && ...);
     }
 
+    bool Matches(const auto&... inputs) const {
+        return (inputs.Accepts(Get<TProperties>()) && ...);
+    }
+
     // A rule can reject this partial implementation, extend it once, or
     // offer alternatives. Only complete implementations reach the provider.
     template <size_t I = 0, class F, class... TRules>
@@ -127,11 +131,18 @@ public:
     template <class F, class... TRules>
     static Y_FORCE_INLINE void ForEachPair(const TJoinFrontier& left, const TJoinFrontier& right, F visit, const TRules&... rules) {
         if (sizeof...(rules) == 0 || (left.Plans_.size() == 1 && right.Plans_.size() == 1)) {
-            visit(left.Plans_.front(), right.Plans_.front());
+            const auto& a = left.Plans_.front();
+            const auto& b = right.Plans_.front();
+            if (a.States.Matches(rules.Left...) && b.States.Matches(rules.Right...)) {
+                visit(a, b);
+            }
             return;
         }
         TView lhs, rhs;
         left.Project(lhs, rules.Left...);
+        if (lhs.empty()) {
+            return;
+        }
         right.Project(rhs, rules.Right...);
         for (const TEntry& a : lhs) {
             for (const TEntry& b : rhs) {
@@ -169,6 +180,9 @@ private:
                 lhs.States.Covers(rhs.States, inputs...);
         };
         for (const auto& entry : Plans_) {
+            if (!entry.States.Matches(inputs...)) {
+                continue;
+            }
             if (Admit(result, entry.Rank(),
                     [&](const TEntry& e) { return covers(e, entry); },
                     [&](const TEntry& e) { return covers(entry, e); })) {

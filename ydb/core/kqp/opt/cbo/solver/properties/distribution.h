@@ -56,6 +56,9 @@ public:
         bool Preserve;
         bool UseFDs;
 
+        // A missing partition can always be supplied by an exchange.
+        bool Accepts(const TState&) const { return true; }
+
         bool Compatible(const TState& state) const {
             auto orderings = state.Orderings;
             return state.Arity == Arity && orderings.ContainsShuffle(Key);

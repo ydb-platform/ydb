@@ -969,7 +969,8 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
         auto reply = f.Env.WaitForEdgeActorEvent<TEvLoad::TEvNbsWriteResult>(
             f.Edge, false, f.Deadline(TDuration::Seconds(30)));
         UNIT_ASSERT(reply);
-        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NBSIO_QUORUM_LOST);
+        UNIT_ASSERT_C(reply->Get()->Record.GetStatus() == NBSIO_QUORUM_LOST,
+            reply->Get()->Record.DebugString());
         UNIT_ASSERT_STRING_CONTAINS(reply->Get()->Record.GetReason(), "write was not delivered");
         checkHalfFree();
 

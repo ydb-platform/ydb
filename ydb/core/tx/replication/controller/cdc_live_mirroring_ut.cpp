@@ -411,7 +411,12 @@ public:
     void SkipIncompatiblePartitions() {
         CheckTableReplicationWithoutChangefeed();
         CheckSourceConsumers();
-        Scheme(Destination, "DROP ASYNC REPLICATION `/Root/replication`;");
+        WaitForReplication(Destination, [&] {
+            return !DescribeReplication(Destination).GetManagesChangefeeds();
+        }, "last skipped changefeed unregistered");
+
+        Scheme(Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'CONSISTENT');");
+        UNIT_ASSERT(DescribeReplication(Destination).GetState().HasDone());
     }
 
     void DropAfterTableRemoval() {

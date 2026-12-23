@@ -296,16 +296,12 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
                 {"path", path.first});
 
             auto targets = ExpandTableTargets(path.first, path.second, result.GetTableDescription());
-            if (CdcOwner && AllowsTopicMirroring()) {
+            if (CanMirrorChangefeeds()) {
                 auto& streams = targets.front().CdcStreams;
                 streams = result.GetTableDescription().GetChangefeedDescriptions();
                 EraseIf(streams, [&](const auto& stream) {
                     return !ShouldMirrorChangefeed(path.first, stream);
                 });
-
-                if (!streams.empty() && Config.GetSrcConnectionParams().GetEndpoint().empty()) {
-                    return RejectTarget(ev->Cookie, "CDC mirroring requires a source endpoint");
-                }
 
                 if (AnyOf(streams, [](const auto& stream) {
                     return stream.GetState() == NYdb::NTable::EChangefeedState::InitialScan;
@@ -396,6 +392,10 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
         return consistency.HasRow() || (consistency.HasGlobal() && Config.GetAllowRowForTopicsInGlobal());
     }
 
+    bool CanMirrorChangefeeds() const {
+        return CdcOwner && AllowsTopicMirroring() && !Config.GetSrcConnectionParams().GetEndpoint().empty();
+    }
+
     void AddFailure(const TString& src, const TString& error) {
         NYdb::NIssue::TIssues issues;
         issues.AddIssue(error);
@@ -459,8 +459,7 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
             ValidateAndDeduplicateTargets();
         }
 
-        const bool registerChangefeeds = CdcOwner && AllowsTopicMirroring();
-        if (Failed.empty() && !Paths.empty() && registerChangefeeds) {
+        if (Failed.empty() && !Paths.empty() && CanMirrorChangefeeds()) {
             return AllocateTxId();
         }
         Reply();

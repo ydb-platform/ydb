@@ -398,6 +398,7 @@ public:
             Erase(parent->second, cdc);
             if (parent->second.empty()) {
                 CdcChildren.erase(parent);
+                CheckChangefeedRegistration = CdcChildren.empty();
             }
         }
 
@@ -515,9 +516,14 @@ public:
             }
             if (!Targets) {
                 return DiscoverTargets(ctx);
-            } else {
-                return ProgressTargets(ctx);
             }
+
+            // Reconcile after the last skipped feed is removed, also on recovery after that commit.
+            if (CheckChangefeedRegistration && Config.GetReplicateChangefeeds() && CdcChildren.empty()) {
+                CheckChangefeedRegistration = false;
+                ChangefeedReporter = ctx.Register(CreateChangefeedCleanupReporter(ReplicationId, PathId, ++DiscoveryRevision));
+            }
+            return ProgressTargets(ctx);
         case EState::Removing:
             if (!Targets) {
                 return (void)ctx.Send(ctx.SelfID, new TEvPrivate::TEvDropReplication(ReplicationId));
@@ -536,7 +542,7 @@ public:
             target->Shutdown(ctx);
         }
 
-        for (auto* x : TVector<TActorId*>{&SecretResolver, &ResourceIdResolver, &TargetDiscoverer, &SchemaPoller, &SchemaSyncReporter, &YdbProxy}) {
+        for (auto* x : TVector<TActorId*>{&SecretResolver, &ResourceIdResolver, &TargetDiscoverer, &SchemaPoller, &SchemaSyncReporter, &ChangefeedReporter, &YdbProxy}) {
             if (auto actorId = std::exchange(*x, {})) {
                 ctx.Send(actorId, new TEvents::TEvPoison());
             }
@@ -718,6 +724,8 @@ private:
     bool SchemaRoundScheduled = false;
     bool SchemaRoundRequested = false;
     TActorId SchemaSyncReporter;
+    TActorId ChangefeedReporter;
+    bool CheckChangefeedRegistration = true;
 
 }; // TImpl
 
@@ -815,6 +823,7 @@ void TReplication::FinishTargetDiscovery() {
     // An empty successful discovery must also be consumed: Progress must not
     // immediately launch another discoverer after retiring the replying actor.
     Impl->TargetDiscoveryComplete = true;
+    Impl->CheckChangefeedRegistration = false;
 }
 
 void TReplication::Shutdown(const TActorContext& ctx) {

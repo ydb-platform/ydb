@@ -220,15 +220,17 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         return table;
     }
 
-    Y_UNIT_TEST(LocalCdcMirroringRequiresEndpoint) {
+    Y_UNIT_TEST(LocalTableSkipsChangefeeds) {
         auto config = CreateConfig({{"/Root/Table", "/Root/Replica"}});
         config.MutableSrcConnectionParams()->ClearEndpoint();
         config.MutableConsistencySettings()->MutableRow();
 
         const auto result = DiscoverTable(TableWithChangefeed(), config, false);
-        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Failed.size(), 1);
-        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Failed.front().Error.GetIssues().ToOneLineString(),
-            "CDC mirroring requires a source endpoint");
+        UNIT_ASSERT(result->Get()->IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->ToAdd.size(), 1);
+        const auto& target = result->Get()->ToAdd.front();
+        UNIT_ASSERT(target.Kind == TReplication::ETargetKind::Table);
+        UNIT_ASSERT(target.CdcStreams.empty());
     }
 
     Y_UNIT_TEST_TWIN(GlobalCdcMirroringRequiresRowOptIn, AllowRow) {

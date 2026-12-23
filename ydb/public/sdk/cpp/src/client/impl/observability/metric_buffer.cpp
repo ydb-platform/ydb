@@ -20,6 +20,7 @@ namespace NYdb::inline Dev::NObservability {
 namespace {
 
 using NMetrics::ICounter;
+using NMetrics::IDeltaCounter;
 using NMetrics::IGauge;
 using NMetrics::IHistogram;
 using NMetrics::IMetricRegistry;
@@ -631,7 +632,9 @@ public:
     const std::shared_ptr<IMetricRegistry>& Underlying() const { return Underlying_; }
 };
 
-class TBufferedCounter : public ICounter {
+// An IDeltaCounter exactly when the underlying counter is one: the flush forwards Add(total) to it.
+template <class TBase>
+class TBufferedCounter final : public TBase {
 public:
     TBufferedCounter(std::shared_ptr<TMetricBufferCore> core, std::size_t id)
         : Core_(std::move(core)), Id_(id) {}
@@ -703,8 +706,13 @@ public:
         auto& slot = CounterWrappers_[key];
         if (!slot) {
             auto underlying = Core_->Underlying()->Counter(name, labels, description, unit);
+            const bool delta = dynamic_cast<IDeltaCounter*>(underlying.get()) != nullptr;
             const auto id = Core_->RegisterCounter(underlying);
-            slot = std::make_shared<TBufferedCounter>(Core_, id);
+            if (delta) {
+                slot = std::make_shared<TBufferedCounter<IDeltaCounter>>(Core_, id);
+            } else {
+                slot = std::make_shared<TBufferedCounter<ICounter>>(Core_, id);
+            }
         }
         return slot;
     }
@@ -762,6 +770,26 @@ private:
     std::unordered_map<std::string, std::shared_ptr<IHistogram>> HistogramWrappers_;
 };
 
+class TBufferedObservableMetricRegistry final : public TBufferedMetricRegistry,
+                                                public NMetrics::IObservableGaugeRegistry {
+public:
+    TBufferedObservableMetricRegistry(std::shared_ptr<TMetricBufferCore> core,
+                                      NMetrics::IObservableGaugeRegistry& underlying)
+        : TBufferedMetricRegistry(std::move(core))
+        , Underlying_(underlying) {}
+
+    // Observable callbacks are pulled by the collector; there is nothing to buffer.
+    std::shared_ptr<NMetrics::IObservableGauge> ObservableGauge(
+        const std::string& name, TObservableGaugeCallback callback, const TLabels& labels,
+        const std::string& description, const std::string& unit) override
+    {
+        return Underlying_.ObservableGauge(name, std::move(callback), labels, description, unit);
+    }
+
+private:
+    NMetrics::IObservableGaugeRegistry& Underlying_; // kept alive by the core
+};
+
 } // anonymous namespace
 
 std::shared_ptr<IMetricRegistry> CreateBufferedMetricRegistry(
@@ -771,9 +799,13 @@ std::shared_ptr<IMetricRegistry> CreateBufferedMetricRegistry(
     if (!underlying) {
         return nullptr;
     }
+    auto* observable = dynamic_cast<NMetrics::IObservableGaugeRegistry*>(underlying.get());
     auto core = std::make_shared<TMetricBufferCore>(std::move(underlying),
                                                     std::move(settings));
     core->Start();
+    if (observable) {
+        return std::make_shared<TBufferedObservableMetricRegistry>(std::move(core), *observable);
+    }
     return std::make_shared<TBufferedMetricRegistry>(std::move(core));
 }
 

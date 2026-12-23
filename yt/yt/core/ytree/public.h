@@ -183,6 +183,9 @@ DECLARE_REFCOUNTED_CLASS(TReadRequestComplexityLimiter)
 
 class TSize;
 
+template <class T>
+struct TAssociativeContainerKeyTraits;
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NYTree

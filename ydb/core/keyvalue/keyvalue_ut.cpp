@@ -1085,7 +1085,7 @@ void ExecuteConcat(TTestContext &tc, const TString &newKey, const TDeque<TString
 
 
 template <NKikimrKeyValue::Statuses::ReplyStatus ExpectedStatus = NKikimrKeyValue::Statuses::RSTATUS_OK>
-void ExecuteRead(TTestContext &tc, const TString &key, const TString &expectedValue, ui32 offset, ui32 size,
+void ExecuteRead(TTestContext &tc, const TString &key, const TString &expectedValue, ui64 offset, ui32 size,
         ui64 lock_generation, ui64 limit_bytes=0)
 {
     TDesiredPair<TEvKeyValue::TEvRead> dp;
@@ -1223,6 +1223,20 @@ Y_UNIT_TEST(TestBasicWriteRead) {
     });
 }
 
+Y_UNIT_TEST(TestBasicWriteReadWithOffset) {
+    TTestContext tc;
+    RunTestWithReboots(tc.TabletIds, [&]() {
+        return tc.InitialEventsFilter.Prepare();
+    }, [&](const TString &dispatchName, std::function<void(TTestActorRuntime&)> setup, bool &activeZone) {
+        TFinalizer finalizer(tc);
+        tc.Prepare(dispatchName, setup, activeZone);
+        ExecuteWrite(tc, {{"key", "value"}}, 0, 2, NKikimrKeyValue::Priorities::PRIORITY_REALTIME);
+        ExecuteRead(tc, "key", "lue", 2, 0, 0);
+        ExecuteRead(tc, "key", "al", 1, 2, 0);
+        ExecuteRead<NKikimrKeyValue::Statuses::RSTATUS_NOT_FOUND>(tc, "missing", "", (1ULL << 32) + 3, 0, 0);
+    });
+}
+
 Y_UNIT_TEST(TestBasicWriteReadOverrun) {
     TTestContext tc;
     RunTestWithReboots(tc.TabletIds, [&]() {
@@ -1238,6 +1252,23 @@ Y_UNIT_TEST(TestBasicWriteReadOverrun) {
                     + 1 + 1 // Status id, value
                     ;
         ExecuteRead<NKikimrKeyValue::Statuses::RSTATUS_OVERRUN>(tc, "key", "v", 0, 0, 0, limitBytes);
+    });
+}
+
+Y_UNIT_TEST(TestBasicWriteReadOverrunLimitBeyondRequest) {
+    TTestContext tc;
+    RunTestWithReboots(tc.TabletIds, [&]() {
+        return tc.InitialEventsFilter.Prepare();
+    }, [&](const TString &dispatchName, std::function<void(TTestActorRuntime&)> setup, bool &activeZone) {
+        TFinalizer finalizer(tc);
+        tc.Prepare(dispatchName, setup, activeZone);
+        ExecuteWrite(tc, {{"key", "value"}, {"empty", ""}}, 0, 2, NKikimrKeyValue::Priorities::PRIORITY_REALTIME);
+        // the limit covers the read result metadata and the requested data, but not the error message reservation
+        constexpr ui64 limitBytes = 64;
+        ExecuteRead<NKikimrKeyValue::Statuses::RSTATUS_OVERRUN>(tc, "key", "value", 0, 0, 0, limitBytes);
+        ExecuteRead<NKikimrKeyValue::Statuses::RSTATUS_OVERRUN>(tc, "key", "va", 0, 2, 0, limitBytes);
+        ExecuteRead<NKikimrKeyValue::Statuses::RSTATUS_OVERRUN>(tc, "empty", "", 0, 0, 0, limitBytes);
+        ExecuteRead(tc, "key", "value", 0, 0, 0);
     });
 }
 

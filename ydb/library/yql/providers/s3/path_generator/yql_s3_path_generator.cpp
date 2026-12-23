@@ -194,7 +194,7 @@ TDuration FromUnit(int64_t interval, IPathGenerator::EIntervalUnit unit) {
 
 TInstant DoAddMonths(TInstant current, i64 months) {
     NKikimr::NMiniKQL::TScopedAlloc alloc{ __LOCATION__ };
-    NKikimr::NMiniKQL::TMemoryUsageInfo memInfo("MemoryAddMonths");
+    NKikimr::NMiniKQL::TMemoryUsageHolder memInfo("MemoryAddMonths");
     NKikimr::NMiniKQL::THolderFactory holderFactory(alloc.Ref(), memInfo);
     NKikimr::NMiniKQL::TDefaultValueBuilder builder(holderFactory);
     return DateTime::DoAddMonths(current, months, builder.GetDateBuilder());
@@ -202,7 +202,7 @@ TInstant DoAddMonths(TInstant current, i64 months) {
 
 TInstant DoAddYears(TInstant current, i64 years) {
     NKikimr::NMiniKQL::TScopedAlloc alloc{ __LOCATION__ };
-    NKikimr::NMiniKQL::TMemoryUsageInfo memInfo("MemoryAddYears");
+    NKikimr::NMiniKQL::TMemoryUsageHolder memInfo("MemoryAddYears");
     NKikimr::NMiniKQL::THolderFactory holderFactory(alloc.Ref(), memInfo);
     NKikimr::NMiniKQL::TDefaultValueBuilder builder(holderFactory);
     return DateTime::DoAddYears(current, years, builder.GetDateBuilder());

@@ -95,7 +95,7 @@ TRunResult RunTestOverGraph(const TRunParams& params, const bool needsVerificati
 
     if (params.TestMode == ETestMode::GraphOnly || params.TestMode == ETestMode::Full) {
         long maxRssBefore = GetMaxRSS();
-        result.ResultTime = measureGraphTime(graphRun1);
+        result.Execution.emplace().ThreadTime = measureGraphTime(graphRun1);
         result.MaxRSSDelta = GetMaxRSSDelta(maxRssBefore);
 
         if (params.TestMode == ETestMode::GraphOnly) {

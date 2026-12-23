@@ -1,8 +1,39 @@
 #include "grpc_request.h"
 
+#include <ydb/public/api/protos/ydb_issue_message.pb.h>
+
+#include <google/rpc/error_details.pb.h>
+#include <google/rpc/status.pb.h>
+
 namespace NYdbGrpc {
 
 const char* GRPC_USER_AGENT_HEADER = "user-agent";
+
+grpc::Status MakeGrpcStatus(grpc::StatusCode code, const TString& message, const TGrpcErrorDetails& details) {
+    if (!details.IssueCode && !details.MinimalRetryDelay) {
+        return grpc::Status(code, message);
+    }
+
+    google::rpc::Status status;
+    status.set_code(code);
+    status.set_message(message);
+    if (details.MinimalRetryDelay) {
+        google::rpc::RetryInfo retryInfo;
+        auto* delay = retryInfo.mutable_retry_delay();
+        delay->set_seconds(details.MinimalRetryDelay->Seconds());
+        delay->set_nanos(details.MinimalRetryDelay->NanoSecondsOfSecond());
+        status.add_details()->PackFrom(retryInfo);
+    }
+    if (details.IssueCode) {
+        constexpr ui32 ErrorSeverity = 1;
+        Ydb::Issue::IssueMessage issue;
+        issue.set_issue_code(*details.IssueCode);
+        issue.set_severity(ErrorSeverity);
+        issue.set_message(message);
+        status.add_details()->PackFrom(issue);
+    }
+    return grpc::Status(code, message, status.SerializeAsString());
+}
 
 class TStreamAdaptor: public IStreamAdaptor {
 public:

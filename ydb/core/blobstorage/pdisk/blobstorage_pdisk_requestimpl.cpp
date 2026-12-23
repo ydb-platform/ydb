@@ -1,6 +1,10 @@
 #include "blobstorage_pdisk_requestimpl.h"
 #include "blobstorage_pdisk_completion_impl.h"
 
+#include <util/generic/hash_set.h>
+
+#include <vector>
+
 namespace NKikimr {
 namespace NPDisk {
 
@@ -67,6 +71,8 @@ TChunkWrite::TChunkWrite(const NPDisk::TEvChunkWrite &ev, const TActorId &sender
     SlackSize = Max<ui32>();
 }
 
+TChunkWrite::~TChunkWrite() = default;
+
 void TChunkWrite::AbortPiece(TActorSystem *actorSystem) {
     PieceAborted.store(true);
     if (PreformattedSectors && PreformattedPieceCount) {
@@ -94,7 +100,7 @@ void TChunkWrite::ReplyAborted(TActorSystem *actorSystem) {
         // with this write, unanswered a second time
         return;
     }
-    TCompletionChunkWrite *completion = Completion.Release();
+    TCompletionChunkWrite *completion = Completion.release();
     completion->ErrorReason = "TChunkWrite is being aborted";
     completion->Release(actorSystem); // replies CORRUPTED, as Abort does, and deletes itself
     IsReplied = true;
@@ -112,12 +118,11 @@ void TChunkRead::Abort(TActorSystem* actorSystem) {
         Y_VERIFY(!IsReplied);
         TStringStream error;
         error << "ReqId# " << ReqId << " ChunkRead is deleted because of PDisk stoppage";
-        THolder<NPDisk::TEvChunkReadResult> result = MakeHolder
-            <NPDisk::TEvChunkReadResult>(NKikimrProto::ERROR,
+        auto result = NActors::MakeEventUnique<NPDisk::TEvChunkReadResult>(NKikimrProto::ERROR,
                     ChunkIdx, Offset, Cookie,
                     NKikimrBlobStorage::StatusIsValid, error.Str());
         result->Data.SetDebugInfoGenerator(std::move(DebugInfoGenerator));
-        actorSystem->Send(Sender, result.Release());
+        actorSystem->Send(Sender, result.release());
         IsReplied = true;
     }
 }
@@ -151,6 +156,12 @@ void TChunkReadPiece::OnSuccessfulDestroy(TActorSystem* actorSystem) {
     }
 }
 
+void TChunkForget::DeduplicateChunks() {
+    if (ForgetChunks.size() > 1) {
+        THashSet<TChunkIdx> seen(ForgetChunks.size());
+        std::erase_if(ForgetChunks, [&seen](TChunkIdx chunkIdx) { return !seen.insert(chunkIdx).second; });
+    }
+}
 
 } // NPDisk
 } // NKikimr

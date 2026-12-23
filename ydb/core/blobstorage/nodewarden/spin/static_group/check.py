@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Check one static group, its bootstrap, reconfiguration and returning nodes."""
+
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from spin_runner import classify_search, execute
+
+
+# Each negative control must reach its own assertion or liveness cycle.
+CASES = {
+    "bootstrap": ("bootstrap", "", None),
+    "bootstrap_two_dcs": ("bootstrap", "WEAK_BOOTSTRAP", "surviving"),
+    "bootstrap_without_founders": ("bootstrap", "SELF_AUTHORIZE", "adopted"),
+    "block_4_2": ("geometry", "", None),
+    "mirror_3_dc": ("geometry", "MIRROR", None),
+    "target_only": ("geometry", "MIRROR TARGET_ONLY", "witnesses"),
+    "erased_voter": ("geometry", "MIRROR REUSE_PATH", "witnesses"),
+    "require_old_after_commit": ("geometry", "MIRROR REQUIRE_OLD", "available"),
+    "lost_transfer": ("geometry", "MIRROR REQUIRE_PROGRESS", "available"),
+    "resume_on_destination": ("ballot", "WITNESS_TRANSFER", "partialTransfer"),
+    "turnover": ("ballot", "", None),
+    "require_checkpoint": ("ballot", "REQUIRE_CHECKPOINT", "fresh.phase"),
+    "reject_replay": ("ballot", "REJECT_REPLAY", "fresh.phase"),
+    "check_base_only": ("ballot", "CHECK_BASE_ONLY", "latest>0 lastOK>0"),
+    "ignore_accepted": ("ballot", "IGNORE_ACCEPTED", "!(chosen["),
+    "lowest_ballot": ("ballot", "LOWEST_BALLOT", "!(chosen["),
+    "late_accept": ("ballot", "STALE_WRITE", "!(chosen["),
+    "late_commit": ("ballot", "STALE_COMMIT", "fresh.phase"),
+    "early_apply": ("ballot", "EARLY_APPLY", "confirmed"),
+    "forget_child": ("ballot", "CLEAR_CHILD", "inherited==lastOK"),
+    "stale_fresh": ("ballot", "BLIND_FRESH", "fresh.value>0 lastOK>0"),
+    "restore": ("restore", "", None),
+    "fresh_only": ("restore", "FRESH_ONLY", "votesX"),
+    "reuse_checkpoint": ("restore", "REUSE_CHECKPOINT", "votesX"),
+    "reuse_replay": ("restore", "REUSE_REPLAY", "votesX"),
+    "rollback": ("rollback", "", None),
+    "rollback_mixed_root": ("rollback", "MIXED", "base==2"),
+    "rollback_without_recovery": ("rollback", "SKIP_RECOVERY", "base+1"),
+    "rollback_on_accept": ("rollback", "EARLY_OK", "installed"),
+    "rollback_static_only": ("rollback", "STATIC_ONLY", "observed&7"),
+    "rollback_direct_downgrade": ("rollback", "DIRECT_DOWNGRADE", "reads&~(promises)"),
+    "rollback_with_promise": ("rollback", "KEEP_PROMISE", "observed promises"),
+    "rollback_prepare_only": ("rollback", "PREPARE_ONLY", "installed"),
+    "rollback_late_write": ("rollback", "LATE_WRITE", "observed installed"),
+    "rollback_after_expand": ("exit_after_expand", "", None),
+    "rollback_without_exit_check": ("exit_after_expand", "SKIP_EXIT_CHECK", "installed>"),
+    "rollback_catchup": ("catchup", "", None),
+    "rollback_without_fresh": ("catchup", "SKIP_FRESH", "target==5"),
+    "rollback_without_cas": ("catchup", "SKIP_CAS", "accepted==7"),
+    "return": ("return", "", None),
+    "stop_at_old_root": ("return", "LEGACY_GATE", "cycle"),
+    "no_contact": ("return", "NO_CONTACT", "cycle"),
+}
+
+
+def check(directory, name, timeout):
+    model, options, expected = CASES[name]
+    source = model + ".pml"
+    flags = ["-D" + option for option in options.split()]
+    directory.mkdir()
+    shutil.copyfile(Path(__file__).with_name(source), directory / source)
+    liveness = model == "return"
+    commands = [
+        ["spin", "-a", *flags, source],
+        ["cc", "-O1", "-DMEMLIM=512", "-o", "pan", "pan.c"],
+        ["./pan", "-b", "-m10000", "-w20", *(["-a"] if liveness else [])],
+    ]
+    result = {"case": name, "expected": expected, "stages": []}
+
+    def run(command, stage):
+        run_info, output = execute(command, directory, stage + ".log", timeout)
+        result["stages"].append(run_info)
+        return run_info, output
+
+    for command, stage in zip(commands, ("generate", "compile", "search")):
+        info, output = run(command, stage)
+        if info["timed_out"] or info["returncode"]:
+            return dict(result, status="INCOMPLETE", reason=stage)
+
+    status, reason, metrics = classify_search(info, output)
+    if status == "PASS" and expected:
+        status, reason = "CONTROL_FAILED", "expected counterexample missing"
+    elif status == "FAIL":
+        replay, trace = run(["spin", "-t", "-p", *flags, source], "trail")
+        if not replay["timed_out"] and not replay["returncode"]:
+            if expected == "cycle" and reason == "acceptance cycle" and "START OF CYCLE" in trace:
+                status = "EXPECTED_COUNTEREXAMPLE"
+            elif expected and expected != "cycle" and any(
+                "text of failed assertion" in line and all(token in line.replace(" ", "") for token in expected.split())
+                for line in trace.splitlines()
+            ):
+                status, reason = "EXPECTED_COUNTEREXAMPLE", expected
+                if name == "resume_on_destination":
+                    status = "WITNESS"
+    return dict(result, status=status, reason=reason, metrics=metrics)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", action="append", choices=CASES, dest="cases")
+    parser.add_argument("--timeout", type=int, default=90, help="Seconds per subprocess")
+    args = parser.parse_args()
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+    output = Path(tempfile.mkdtemp(prefix="distconf-static-group-"))
+    print(f"Artifacts: {output}", flush=True)
+    results = []
+    for name in dict.fromkeys(args.cases or CASES):
+        try:
+            result = check(output / name, name, args.timeout)
+        except OSError as error:
+            result = dict(case=name, status="SETUP_FAILED", reason=str(error))
+        results.append(result)
+        print(name, result["status"], result["reason"], flush=True)
+        (output / "summary.json").write_text(json.dumps(results, indent=2) + "\n")
+    counts = Counter(result["status"] for result in results)
+    print(dict(counts))
+    return int(bool(counts.keys() - {"PASS", "EXPECTED_COUNTEREXAMPLE", "WITNESS"}))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

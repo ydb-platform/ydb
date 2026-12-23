@@ -5,6 +5,7 @@ SRCS(
     test_events.h
     test_actors.h
     ic_test_cluster.h
+    session_debug.h
 )
 
 PEERDIR(

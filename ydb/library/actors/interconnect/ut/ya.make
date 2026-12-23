@@ -2,7 +2,7 @@ UNITTEST()
 
 FORK_SUBTESTS()
 SPLIT_FACTOR(8)
-REQUIREMENTS(cpu:2)
+REQUIREMENTS(cpu:6)
 IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
     INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
@@ -27,6 +27,8 @@ SRCS(
     dynamic_proxy_ut.cpp
     sticking_ut.cpp
     xdc_shuffle_ut.cpp
+    v2_compression_session_ut.cpp
+    v2_compression_ut.cpp
     v2_event_serializer_ut.cpp
     v2_io_buffers_ut.cpp
     v2_serialize_window_ut.cpp

@@ -219,8 +219,8 @@ Y_DECLARE_OUT_SPEC(, NKikimrSchemeOp::ECdcStreamState, stream, value) {
     stream << NKikimrSchemeOp::ECdcStreamState_Name(value);
 }
 
-Y_DECLARE_OUT_SPEC(, NKikimrSchemeOp::ECdcStreamHeartbeatMode, stream, value) {
-    stream << NKikimrSchemeOp::ECdcStreamHeartbeatMode_Name(value);
+Y_DECLARE_OUT_SPEC(, NKikimrSchemeOp::ECdcStreamPartitioningMode, stream, value) {
+    stream << NKikimrSchemeOp::ECdcStreamPartitioningMode_Name(value);
 }
 
 Y_DECLARE_OUT_SPEC(, NKikimrSchemeOp::TTableReplicationConfig::EReplicationMode, stream, value) {

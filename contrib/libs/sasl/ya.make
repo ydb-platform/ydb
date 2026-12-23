@@ -17,10 +17,12 @@ VERSION(2.1.28)
 ORIGINAL_SOURCE(https://github.com/cyrusimap/cyrus-sasl/archive/cyrus-sasl-2.1.28.tar.gz)
 
 PEERDIR(
+    contrib/libs/openldap/libraries/liblmdb
     contrib/libs/openssl
 )
 
 ADDINCL(
+    contrib/libs/openldap/libraries/liblmdb
     contrib/libs/sasl
     contrib/libs/sasl/common
     contrib/libs/sasl/include
@@ -62,7 +64,8 @@ SRCS(
     plugins/plain.c
     plugins/sasldb.c
     plugins/scram.c
-    sasldb/db_none.c
+    sasldb/allockey.c
+    sasldb/db_lmdb.c
 )
 
 END()

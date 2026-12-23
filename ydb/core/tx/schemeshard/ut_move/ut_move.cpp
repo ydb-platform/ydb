@@ -1991,8 +1991,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardMoveTest) {
                            {NLs::IsTable, NLs::IndexesCount(2)});
 
         auto preMoveDomainDesc = DescribePath(runtime, "/MyRoot");
-        // Wait until temporary index build tablets are actually deleted
-        const ui64 expectedDomainShards = 4;
+        // Wait until temporary index build tablets are actually deleted.
+        // 5 shards: main table + JSON index impl + 2 uniform shards of the auto-provisioned
+        // unique index over __ydb_row_id + root.
+        const ui64 expectedDomainShards = 5;
         for (int i = 0; i < 5; i++) {
             if (preMoveDomainDesc.GetPathDescription().GetDomainDescription().GetShardsInside() != expectedDomainShards) {
                 runtime.SimulateSleep(TDuration::Seconds(1));
@@ -2574,6 +2576,109 @@ Y_UNIT_TEST_SUITE(TSchemeShardMoveTest) {
                             NLs::IndexKeys({"value0"}),  // Index2 now has Index1's key columns
                             NLs::IndexState(NKikimrSchemeOp::EIndexState::EIndexStateReady)});
      }
+
+    Y_UNIT_TEST(MoveIndexWithStreamOnImplTable) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableMoveIndex(true).EnableChangefeedsOnIndexTables(true));
+        ui64 txId = 100;
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+              Name: "Table"
+              Columns { Name: "key"   Type: "Uint64" }
+              Columns { Name: "value0" Type: "Utf8" }
+              Columns { Name: "value1" Type: "Utf8" }
+              KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+              Name: "Index1"
+              KeyColumnNames: ["value0"]
+            }
+            IndexDescription {
+              Name: "Index2"
+              KeyColumnNames: ["value1"]
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot/Table/Index1", R"(
+            TableName: "indexImplTable"
+            StreamDescription {
+              Name: "Stream"
+              Mode: ECdcStreamModeKeysOnly
+              Format: ECdcStreamFormatProto
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestMoveIndex(runtime, ++txId, "/MyRoot/Table", "Index1", "Moved1", false, {{NKikimrScheme::StatusPreconditionFailed, "Cannot move index with cdc streams"}});
+        env.TestWaitNotification(runtime, txId);
+
+        TestMoveIndex(runtime, ++txId, "/MyRoot/Table", "Index2", "Index1", true, {{NKikimrScheme::StatusPreconditionFailed, "Cannot replace index with cdc streams"}});
+        env.TestWaitNotification(runtime, txId);
+
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Index1/indexImplTable/Stream"), {NLs::PathExist});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table/Index2"), {NLs::PathExist});
+
+        TestMoveIndex(runtime, ++txId, "/MyRoot/Table", "Index2", "Moved2", false);
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table/Moved2"), {NLs::PathExist});
+
+        TestDropCdcStream(runtime, ++txId, "/MyRoot/Table/Index1", R"(
+            TableName: "indexImplTable"
+            StreamName: "Stream"
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestMoveIndex(runtime, ++txId, "/MyRoot/Table", "Index1", "Moved1", false);
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table/Moved1"), {NLs::PathExist});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table/Index1"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(MoveTableWithStreamOnIndexImplTable) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableChangefeedsOnIndexTables(true));
+        ui64 txId = 100;
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+              Name: "Table"
+              Columns { Name: "key"   Type: "Uint64" }
+              Columns { Name: "value" Type: "Utf8" }
+              KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+              Name: "Index"
+              KeyColumnNames: ["value"]
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot/Table/Index", R"(
+            TableName: "indexImplTable"
+            StreamDescription {
+              Name: "Stream"
+              Mode: ECdcStreamModeKeysOnly
+              Format: ECdcStreamFormatProto
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestMoveTable(runtime, ++txId, "/MyRoot/Table", "/MyRoot/Moved", {{NKikimrScheme::StatusPreconditionFailed, "Cannot move table with cdc streams"}});
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Index/indexImplTable/Stream"), {NLs::PathExist});
+
+        TestDropCdcStream(runtime, ++txId, "/MyRoot/Table/Index", R"(
+            TableName: "indexImplTable"
+            StreamName: "Stream"
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestMoveTable(runtime, ++txId, "/MyRoot/Table", "/MyRoot/Moved");
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Moved/Index"), {NLs::PathExist});
+    }
 
     Y_UNIT_TEST(LocalIndexConflictDropAndMoveSameIndex) {
         TTestBasicRuntime runtime;

@@ -3,8 +3,10 @@
 namespace NKikimr {
 namespace NDataShard {
 
-TDirectTxUpload::TDirectTxUpload(TEvDataShard::TEvUploadRowsRequest::TPtr& ev)
+TDirectTxUpload::TDirectTxUpload(TEvDataShard::TEvUploadRowsRequest::TPtr& ev,
+        std::optional<TIndexBuildUploadTarget> indexBuildUploadTarget)
     : TCommonUploadOps(ev, true, !ev->Get()->Record.GetDisableChangeCollection())
+    , IndexBuildUploadTarget(indexBuildUploadTarget)
 {
 }
 
@@ -13,7 +15,7 @@ bool TDirectTxUpload::Execute(TDataShard* self, TTransactionContext& txc,
         absl::flat_hash_set<ui64>& volatileReadDependencies)
 {
     return TCommonUploadOps::Execute(self, txc, mvccVersion, globalTxId,
-            &volatileReadDependencies);
+            &volatileReadDependencies, IndexBuildUploadTarget);
 }
 
 TDirectTxResult TDirectTxUpload::GetResult(TDataShard* self) {

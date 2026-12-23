@@ -1,0 +1,5 @@
+SELECT
+    item XOR Opaque(TRUE) AS value
+FROM
+    Input
+;

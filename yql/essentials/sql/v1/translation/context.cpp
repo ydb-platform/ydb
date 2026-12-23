@@ -1,5 +1,7 @@
 #include "context.h"
 
+#include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
+
 #include <yql/essentials/sql/v1/proto_parser/reflection.h>
 
 #include <yql/essentials/core/langver/feature.gen.h>
@@ -150,6 +152,8 @@ TContext::TContext(TLexers lexers, TParsers parsers,
     , WarningPolicy(settings.IsReplay)
     , BlockEngineEnable(Settings.BlockDefaultAuto->Allow())
 {
+    StrictSqlPragmaArgsValidation = IsAvailable(NYql::NFeature::StrictSqlPragmaArgsValidation);
+
     if (IsAvailable(NYql::NFeature::GroupByExprAfterWhere)) {
         GroupByExprAfterWhere = true;
     }
@@ -217,6 +221,19 @@ TString TContext::ContextRecreationQuery() const {
 
 const NYql::TPosition& TContext::Pos() const {
     return Position_;
+}
+
+const TString& TContext::Token(const NSQLv1Generated::TToken& token) {
+    Position_.Row = token.GetLine();
+    Position_.Column = token.GetColumn() + 1;
+    return token.GetValue();
+}
+
+TPosition TContext::TokenPosition(const NSQLv1Generated::TToken& token) {
+    TPosition pos = Position_;
+    pos.Row = token.GetLine();
+    pos.Column = token.GetColumn() + 1;
+    return pos;
 }
 
 TString TContext::MakeName(const TString& name) {

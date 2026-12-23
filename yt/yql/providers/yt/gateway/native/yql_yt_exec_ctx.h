@@ -18,6 +18,7 @@
 #include <yql/essentials/providers/common/proto/gateways_config.pb.h>
 
 #include <yt/cpp/mapreduce/interface/common.h>
+#include <yt/cpp/mapreduce/interface/config.h>
 #include <yt/cpp/mapreduce/common/helpers.h>
 #include <library/cpp/yson/node/node.h>
 #include <library/cpp/retry/retry.h>
@@ -340,8 +341,6 @@ protected:
 
 private:
     void ExecPrepareSecureTmpFolder() {
-        YQL_ENSURE(!Session_->OperationOptions_.ProjectSlug, "Secure tmp for projects is not supported yet");
-
         auto secureTmpPath = NYT::AddPathPrefix(
             GetTablesTmpFolder(*Options_.Config(), Cluster_, Session_->UseSecureTmp_, Session_->OperationOptions_),
             NYT::TConfig::Get()->Prefix
@@ -365,6 +364,7 @@ private:
             /*maxTime=*/ TDuration::Max()
         );
 
+        const auto owner = GetSecureTmpOwner(Session_->OperationOptions_);
         bool accessRequested = false;
         bool hasAccess = DoWithRetryOnRetCode<bool>([&]() {
             auto checkReadWrite = [&](const TString& user) {
@@ -374,27 +374,37 @@ private:
             };
 
             YQL_ENSURE(Session_->OperationOptions_.AuthenticatedUser);
-            bool actualUserHasReadWrite = checkReadWrite(*Session_->OperationOptions_.AuthenticatedUser);
-            bool effectiveUserHasReadWrite = *Session_->OperationOptions_.AuthenticatedUser != entry->EffectiveUser
+            const auto& actualUser = *Session_->OperationOptions_.AuthenticatedUser;
+
+            bool ownerHasReadWrite = checkReadWrite(owner);
+            bool actualUserHasReadWrite = owner != actualUser
+                ? checkReadWrite(actualUser)
+                : true;
+            bool effectiveUserHasReadWrite = (entry->EffectiveUser != owner && entry->EffectiveUser != actualUser)
                 ? checkReadWrite(entry->EffectiveUser)
                 : true;
-            if (actualUserHasReadWrite && effectiveUserHasReadWrite) {
+            if (ownerHasReadWrite && actualUserHasReadWrite && effectiveUserHasReadWrite) {
                 YQL_CLOG(INFO, ProviderYt) << "Using secure tmp folder " << secureTmpPath;
                 return true;
             }
 
-            // Actual or effective user doesn't have permissions on secure tmp
+            // Someone doesn't have permissions on secure tmp
             if (!accessRequested) {
                 if constexpr (NPrivate::THasPublicId<TOptions>::value) {
                     SetNodeExecProgress("Waiting for secure temporary folder");
                 }
 
+                const auto accessPeriod = Options_.Config()->_SecureTmpAccessPeriod.Get().GetOrElse(DEFAULT_SECURE_TMP_ACCESS_PERIOD);
                 TVector<NThreading::TFuture<void>> requests;
+                if (!ownerHasReadWrite) {
+                    // For a project's secure tmp, permanent access is never granted, even to the query owner
+                    const auto ownerAccessPeriod = Session_->OperationOptions_.ProjectSlug ? MakeMaybe(accessPeriod) : Nothing();
+                    requests.push_back(RequestSecureTmpAccess(secureTmpPath, owner, ownerAccessPeriod));
+                }
                 if (!actualUserHasReadWrite) {
-                    requests.push_back(RequestSecureTmpAccess(secureTmpPath, *Session_->OperationOptions_.AuthenticatedUser));
+                    requests.push_back(RequestSecureTmpAccess(secureTmpPath, actualUser, accessPeriod));
                 }
                 if (!effectiveUserHasReadWrite) {
-                    auto accessPeriod = Options_.Config()->_SecureTmpTokenUsersAccessPeriod.Get().GetOrElse(DEFAULT_SECURE_TMP_TOKEN_USERS_ACCESS_PERIOD);
                     requests.push_back(RequestSecureTmpAccess(secureTmpPath, entry->EffectiveUser, accessPeriod));
                 }
 

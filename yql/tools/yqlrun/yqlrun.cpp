@@ -16,7 +16,7 @@
 #include <yql/essentials/parser/pg_wrapper/interface/parser.h>
 #include <yql/essentials/parser/pg_catalog/catalog.h>
 #include <yql/essentials/protos/pg_ext.pb.h>
-#include <yql/essentials/core/file_storage/file_storage.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/core/file_storage/proto/file_storage.pb.h>
 #include <yql/essentials/core/services/mounts/yql_mounts.h>
 #include <yql/essentials/core/facade/yql_facade.h>

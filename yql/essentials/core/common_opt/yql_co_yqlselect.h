@@ -12,7 +12,7 @@ TExprNode::TPtr ExpandYqlFlatten(
 TExprNode::TPtr BuildYqlAggregationTraits(
     const TExprNode::TPtr& node,
     TExprNode::TPtr type,
-    TExprNode::TPtr extractor,
+    TExprNode::TListType extractors,
     TExprContext& ctx,
     TOptimizeContext& optCtx);
 

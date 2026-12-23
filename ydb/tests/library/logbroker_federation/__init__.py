@@ -74,9 +74,15 @@ def _exec_queries(pool, queries):
 
 
 class LogbrokerFederation(object):
-    def __init__(self, ydb_cluster_names=("cluster_a", "cluster_b"), MockFederationDiscovery: bool = False):
+    def __init__(
+        self,
+        ydb_cluster_names=("cluster_a", "cluster_b"),
+        MockFederationDiscovery: bool = False,
+        preinstalled_accounts=PRE_INSTALLED_ACCOUNTS,
+    ):
         logger.info("Setup federation recipe")
         assert len(ydb_cluster_names) > 0
+        self.__preinstalled_accounts = tuple(preinstalled_accounts)
         self.__clusters = {}
         self.__cluster_ports = {}
         self.__port_allocators = {}
@@ -115,6 +121,15 @@ class LogbrokerFederation(object):
         cluster = self.__clusters[name]
         for node in list(cluster.slots.values()):
             node.start()
+        # Process startup does not mean that tenant endpoints are discoverable yet.
+        # Wait before returning so another scenario can safely reuse this cluster.
+        for account in self.__preinstalled_accounts + ("admin",):
+            with ydb.Driver(
+                endpoint=f"grpc://{self.ydb_cluster_endpoints[name]}",
+                database=f"/Root/logbroker-federation/{account}",
+                auth_token="root@builtin",
+            ) as driver:
+                driver.wait(timeout=60, fail_fast=False)
 
     @staticmethod
     def _forward_to_cm(method, request, context):
@@ -134,7 +149,7 @@ class LogbrokerFederation(object):
 
     def _start_mock_federation_discovery(self):
         federation = self
-        accounts = PRE_INSTALLED_ACCOUNTS + ("admin",)
+        accounts = self.__preinstalled_accounts + ("admin",)
 
         class DiscoveryService(ydb_discovery_v1_pb2_grpc.DiscoveryServiceServicer):
             def ListEndpoints(self, request, context):
@@ -235,7 +250,7 @@ class LogbrokerFederation(object):
         return cluster, grpc_port
 
     def _setup_ydb_cluster(self, name, cluster, grpc_port):
-        databases_to_create = list(PRE_INSTALLED_ACCOUNTS) + ["admin"]
+        databases_to_create = list(self.__preinstalled_accounts) + ["admin"]
         for account in databases_to_create:
             logger.info("Setup cluster {}, create database: {}".format(name, account))
             cluster.create_database(
@@ -247,7 +262,7 @@ class LogbrokerFederation(object):
                 count=1,
             )
 
-            if account in PRE_INSTALLED_ACCOUNTS:
+            if account in self.__preinstalled_accounts:
                 kafka_port = slots[0].kafka_api_port
                 _setenv("{}_{}_kafka_dynamic_port".format(name, account), str(kafka_port))
                 logger.info("YDB cluster {} {} slot started on kafka port {}".format(name, account, kafka_port))
@@ -321,7 +336,7 @@ class LogbrokerFederation(object):
                     scheme_client.make_directory(part)
                 except ydb.SchemeError:
                     pass  # already exists
-            for account in ('admin',) + PRE_INSTALLED_ACCOUNTS:
+            for account in ('admin',) + self.__preinstalled_accounts:
                 kesus_path = "/Root/PersQueue/System/Quoters/{}".format(account)
                 try:
                     driver.coordination_client.create_node(
@@ -352,7 +367,7 @@ class LogbrokerFederation(object):
                     prefetch_coefficient=-1.0,
                 )),
             ]
-            for account in ('admin',) + PRE_INSTALLED_ACCOUNTS:
+            for account in ('admin',) + self.__preinstalled_accounts:
                 kesus_path = "/Root/PersQueue/System/Quoters/{}".format(account)
                 account_resources = list(_resources)
                 for resource_path, drr in account_resources:
@@ -480,7 +495,7 @@ class LogbrokerFederation(object):
                          {now_ms}, {now_ms}, 'admin', 'admin');
                 """.format(now_ms=now_ms))
 
-                for account_name in ('admin',) + PRE_INSTALLED_ACCOUNTS:
+                for account_name in ('admin',) + self.__preinstalled_accounts:
                     pool.execute_with_retries("""
                         --!syntax_v1
                         UPSERT INTO `/Root/Accounts`
@@ -535,7 +550,7 @@ class LogbrokerFederation(object):
                     ))
 
                 all_quota_clusters = list(self.__cluster_ports.keys())
-                for account_name in ('admin',) + PRE_INSTALLED_ACCOUNTS:
+                for account_name in ('admin',) + self.__preinstalled_accounts:
                     for quota_cluster in all_quota_clusters:
                         pool.execute_with_retries("""
                             --!syntax_v1
@@ -569,7 +584,7 @@ class LogbrokerFederation(object):
         logger.info("Waiting for CM at {}".format(cm_endpoint))
         driver_config = ydb.DriverConfig(
             endpoint=cm_endpoint,
-            database="/Root/logbroker-federation/{}".format(PRE_INSTALLED_ACCOUNTS[0]),
+            database="/Root/logbroker-federation/{}".format((self.__preinstalled_accounts or ("admin",))[0]),
         )
 
         for cluster_name, cluster_port in cluster_ports.items():
@@ -587,7 +602,7 @@ class LogbrokerFederation(object):
         else:
             raise RuntimeError("CM did not become ready within 60s")
 
-        for account in PRE_INSTALLED_ACCOUNTS:
+        for account in self.__preinstalled_accounts:
             database = "/logbroker-federation/{}".format(account)
             driver_config = ydb.DriverConfig(endpoint=cm_endpoint, database=database)
             with ydb.Driver(driver_config) as driver:
@@ -606,7 +621,8 @@ class LogbrokerFederation(object):
                 else:
                     raise RuntimeError("Failed to create topic for account={}".format(account))
 
-        time.sleep(3)
+        if self.__preinstalled_accounts:
+            time.sleep(3)
         logger.info("Topics and consumers created, pqdiscovery populated")
 
     def _start_cm(self):
@@ -725,7 +741,7 @@ class LogbrokerFederation(object):
         pending = {
             (cluster_name, account)
             for cluster_name in self.__cluster_ports
-            for account in PRE_INSTALLED_ACCOUNTS
+            for account in self.__preinstalled_accounts
         }
         last_errors = {}
         drivers = {}

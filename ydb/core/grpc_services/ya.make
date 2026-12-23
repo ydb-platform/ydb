@@ -57,6 +57,7 @@ SRCS(
     rpc_rate_limiter_api.cpp
     rpc_read_columns.cpp
     rpc_read_rows.cpp
+    rpc_read_secret.cpp
     rpc_read_table.cpp
     rpc_remove_directory.cpp
     rpc_rename_tables.cpp
@@ -197,6 +198,7 @@ PEERDIR(
     ydb/core/discovery
     ydb/core/engine
     ydb/core/formats
+    ydb/core/fq/libs/audit
     ydb/core/fq/libs/control_plane_proxy/events
     ydb/core/fq/libs/events
     ydb/core/grpc_services/base
@@ -216,6 +218,7 @@ PEERDIR(
     ydb/core/local_indexes/bloom
     ydb/core/persqueue/deferred_publish
     ydb/core/protos
+    ydb/core/quoter/public
     ydb/core/scheme
     ydb/core/scheme/mkql
     ydb/core/security
@@ -279,12 +282,12 @@ RECURSE(
     local_grpc
     local_rpc
     tablet
-    ydb_over_fq
 )
 
 RECURSE_FOR_TESTS(
     grpc_request_check_actor_ut
     grpc_request_tracing_ut
     ut
+    ut_cms
     ut_read_rows_bench
 )

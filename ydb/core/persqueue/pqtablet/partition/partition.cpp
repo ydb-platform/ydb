@@ -135,6 +135,7 @@ static const ui32 MAX_WRITE_CYCLE_SIZE = 16_MB;
 
 TEvPQ::TMessageGroupsPtr CreateExplicitMessageGroups(const NKikimrPQ::TBootstrapConfig& bootstrapCfg,
                                                      const NKikimrPQ::TPartitions& partitionsData,
+                                                     const NKikimrPQ::TPQTabletConfig& tabletConfig,
                                                      const TPartitionGraph& graph,
                                                      ui32 partitionId);
 
@@ -353,9 +354,15 @@ void AddCheckDiskRequest(TEvKeyValue::TEvRequest *request, ui32 numChannels) {
     }
 }
 
+bool TPartition::HasSubDomainSpaceStatus() const {
+    // A clear from a legacy balancer may be a startup placeholder.
+    return SubDomainDiskQuotaExceeded || SubDomainStorageSpaceKnown;
+}
+
 TPartition::TPartition(ui64 tabletId, const TPartitionId& partition, const TActorId& tablet, ui32 tabletGeneration, const TActorId& blobCache,
                        const NPersQueue::TTopicConverterPtr& topicConverter, TString dcId, bool isServerless,
-                       const NKikimrPQ::TPQTabletConfig& tabletConfig, const std::shared_ptr<TTabletCountersBase>& counters, bool subDomainOutOfSpace, ui32 numChannels,
+                       const NKikimrPQ::TPQTabletConfig& tabletConfig, const std::shared_ptr<TTabletCountersBase>& counters,
+                       const NKikimrPQ::TEvSubDomainStatus& subDomainStatus, ui32 numChannels,
                        const TActorId& writeQuoterActorId,
                        const TActorId& batchProcessorActorId,
                        TIntrusivePtr<NJaegerTracing::TSamplingThrottlingControl> samplingControl,
@@ -384,7 +391,10 @@ TPartition::TPartition(ui64 tabletId, const TPartitionId& partition, const TActo
     , NewPartition(newPartition)
     , Subscriber(partition, TabletCounters, TabletActorId)
     , DiskIsFull(false)
-    , SubDomainOutOfSpace(subDomainOutOfSpace)
+    , SubDomainDiskQuotaExceeded(subDomainStatus.GetSubDomainDiskQuotaExceeded())
+    , SubDomainStorageSpaceExhausted(subDomainStatus.GetSubDomainStorageSpaceExhausted())
+    , SubDomainStorageSpaceKnown(subDomainStatus.HasSubDomainStorageSpaceExhausted())
+    , SubDomainSpaceStatusDirty(IsSubDomainOutOfSpace())
     , HasDataReqNum(0)
     , WriteQuotaTrackerActor(writeQuoterActorId)
     , BatchProcessorActor(batchProcessorActorId)
@@ -600,7 +610,8 @@ bool TPartition::CleanUpBlobsInEncoder(TPartitionBlobEncoder& encoder, bool isCo
                 return false;
             }
         } else {
-            PQ_ENSURE(nextKey)("topic", TopicName());
+            PQ_ENSURE(nextKey,
+                {"topic", TopicName()});
             if (ImportantConsumersNeedToKeepCurrentKey(firstKey, *nextKey, now)) {
                 return false;
             }
@@ -761,12 +772,13 @@ void TPartition::AddMetaKey(TEvKeyValue::TEvRequest* request) {
     meta.SetStartOffset(GetStartOffset());
     meta.SetEndOffset(GetEndOffset());
     meta.SetMirroredOffset(BlobEncoder.MirroredOffset);
-    meta.SetSubDomainOutOfSpace(SubDomainOutOfSpace);
+    meta.SetSubDomainDiskQuotaExceeded(SubDomainDiskQuotaExceeded);
+    if (SubDomainStorageSpaceKnown) {
+        meta.SetSubDomainStorageSpaceExhausted(SubDomainStorageSpaceExhausted);
+    }
+    SubDomainSpaceStatusDirty = false;
     meta.SetEndWriteTimestamp(PendingWriteTimestamp.MilliSeconds());
     meta.SetNextMessageIdDeduplicatorWAL(MessageIdDeduplicator.NextMessageIdDeduplicatorWAL);
-    if (!LastEmittedHeartbeat.IsMin()) {
-        LastEmittedHeartbeat.ToProto(meta.MutableLastEmittedHeartbeat());
-    }
 
     if (IsSupportive()) {
         auto* counterData = meta.MutableCounterData();
@@ -1479,6 +1491,8 @@ void TPartition::Handle(TEvPQ::TEvPartitionScaleStatusChanged::TPtr& ev, const T
             ScaleStatus = record.GetScaleStatus();
             PartitionScaleParticipants.ConstructInPlace();
             PartitionScaleParticipants->CopyFrom(record.GetParticipatingPartitions());
+            // Periodic status reports must carry the same boundary as the initial notification.
+            SplitBoundary = record.HasSplitBoundary() ? MakeMaybe(record.GetSplitBoundary()) : Nothing();
             ctx.Send(TabletActorId, ev->Release());
         } else {
             LOG_W(
@@ -1838,10 +1852,14 @@ void TPartition::ProcessPendingEvent(std::unique_ptr<TEvPQ::TEvTxCommit> ev, con
         }
     }
 
-    PQ_ENSURE(!TransactionsInflight.empty())("Step", ev->Step)("TxId",  ev->TxId);
+    PQ_ENSURE(!TransactionsInflight.empty(),
+        {"step", ev->Step},
+        {"txId", ev->TxId});
 
     auto txIter = TransactionsInflight.find(ev->TxId);
-    PQ_ENSURE(!txIter.IsEnd())("Step", ev->Step)("TxId",  ev->TxId);
+    PQ_ENSURE(!txIter.IsEnd(),
+        {"step", ev->Step},
+        {"txId", ev->TxId});
     auto& tx = txIter->second;
 
     PQ_ENSURE(tx->State == ECommitState::Pending);
@@ -2247,6 +2265,9 @@ void TPartition::ReplyToProposeOrPredicate(TSimpleSharedPtr<TTransaction>& tx, b
                 auto* m = result->Data.AddMessageGroup();
                 m->SetId(id);
                 m->SetSeqNo(v.SeqNo);
+                if (Config.GetSplitByPartitionKey() && v.KeyRange) {
+                    v.KeyRange->Serialize(*m->MutableKeyRange());
+                }
             }
         }
         Send(TabletActorId, result.Release());
@@ -2268,8 +2289,12 @@ void TPartition::Handle(TEvPQ::TEvGetMaxSeqNoRequest::TPtr& ev, const TActorCont
 
         auto info = SourceManager.Get(sourceId);
 
-        PQ_ENSURE(info.Offset <= (ui64)Max<i64>())("description", "Offset is too big")("offset", info.Offset);
-        PQ_ENSURE(info.SeqNo <= (ui64)Max<i64>())("description", "SeqNo is too big")("seqNo", info.SeqNo);
+        PQ_ENSURE(info.Offset <= (ui64)Max<i64>(),
+            {"description", "Offset is too big"},
+            {"offset", info.Offset});
+        PQ_ENSURE(info.SeqNo <= (ui64)Max<i64>(),
+            {"description", "SeqNo is too big"},
+            {"seqNo", info.SeqNo});
 
         protoInfo.SetSeqNo(info.SeqNo);
         protoInfo.SetOffset(info.Offset);
@@ -2758,7 +2783,8 @@ bool TPartition::UpdateCounters(const TActorContext& ctx, bool force) {
     }
 
     if (PartitionKeyCompactionCounters) {
-        PQ_ENSURE(Compacter)("topic", TopicName());
+        PQ_ENSURE(Compacter,
+            {"topic", TopicName()});
         auto counters = Compacter->GetCounters();
         SET_METRIC(PartitionKeyCompactionCounters, METRIC_UNCOMPACTED_SIZE_MAX, counters.UncompactedSize);
         SET_METRIC(PartitionKeyCompactionCounters, METRIC_UNCOMPACTED_SIZE_SUM, counters.UncompactedSize);
@@ -3328,7 +3354,7 @@ void TPartition::RunPersist() {
         && PersistRequest->Record.CmdWriteSize() == 0
         && PersistRequest->Record.CmdRenameSize() == 0;
 
-    if (haveChanges || !requestEmpty) {
+    if (haveChanges || !requestEmpty || (HasSubDomainSpaceStatus() && SubDomainSpaceStatusDirty)) {
         // EndOffset still describes the previous KV state: accepted messages may
         // already be buffered, including an incomplete multipart message at offset 0.
         const auto hasNoBufferedMessages = [](const TPartitionBlobEncoder& encoder) {
@@ -3621,7 +3647,11 @@ TPartition::EProcessResult TPartition::PreProcessUserActionOrTransaction(TSimple
         t->State = ECommitState::Committed;
         return EProcessResult::Break;
     }
-    AFL_ENSURE(false)("reason", "unreachable transaction kind")("tablet_id", TabletId)("partition_id", Partition)("topic", TopicName());
+    YDB_LOG_ENSURE(false,
+        {"reason", "unreachable transaction kind"},
+        {"tabletId", TabletId},
+        {"partitionId", Partition},
+        {"topic", TopicName()});
     return result;
 }
 
@@ -3679,7 +3709,8 @@ void TPartition::TryAppendStaleTxMetaWrites()
         return;
     }
 
-    PQ_ENSURE(StaleTxMetaInFlight.empty())("StaleTxMetaInFlight", StaleTxMetaInFlight.size());
+    PQ_ENSURE(StaleTxMetaInFlight.empty(),
+        {"staleTxMetaInFlight", StaleTxMetaInFlight.size()});
 
     while (!StaleTxMetaPending.empty()) {
         auto it = StaleTxMetaPending.begin();
@@ -3737,7 +3768,7 @@ void TPartition::AddCmdWritePersistStaleTxMeta(const TStaleTxMetaEntry& entry)
 
     const auto graph = MakePartitionGraph(*entry.TabletConfig);
     for (const auto& partition : entry.TabletConfig->GetPartitions()) {
-        const auto explicitMessageGroups = CreateExplicitMessageGroups(*entry.BootstrapConfig, *entry.PartitionsData, graph, partition.GetPartitionId());
+        const auto explicitMessageGroups = CreateExplicitMessageGroups(*entry.BootstrapConfig, *entry.PartitionsData, *entry.TabletConfig, graph, partition.GetPartitionId());
 
         TSourceIdWriter sourceIdWriter(ESourceIdFormat::Proto);
         for (const auto& [id, mg] : *explicitMessageGroups) {
@@ -4278,11 +4309,10 @@ void TPartition::OnProcessTxsAndUserActsWriteComplete(const TActorContext& ctx) 
     }
 
     if (replicationSessionEstablished || ctx.Now() - LastOffsetsSnapshotSentTime > GetOffsetsSnapshotSendInterval(ctx)) {
-        SendOffsetsToReplicationConsumer(ctx);
+        SendDataToReplicationConsumers(ctx);
         LastOffsetsSnapshotSentTime = ctx.Now();
     } else if (!changedUsers.empty()) {
-        SendOffsetsToReplicationConsumer(ctx, changedUsers);
-        LastOffsetsSnapshotSentTime = ctx.Now();
+        SendDataToReplicationConsumers(ctx, false, changedUsers);
     }
 
     ChangeConfigActs.clear();
@@ -4305,19 +4335,23 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
                                           NPersQueue::TTopicConverterPtr topicConverter,
                                           const TActorContext& ctx)
 {
-    bool autopartitioningChanged = SplitMergeEnabled(Config) != SplitMergeEnabled(config);
-
-    TVector<TString> consumersToResendOffsets;
-    for (const auto& consumer : config.GetConsumers()) {
-        const auto* previous = GetConsumer(Config, consumer.GetName());
-        if (previous && !previous->GetReplicateOffsets() && consumer.GetReplicateOffsets()) {
-            consumersToResendOffsets.push_back(consumer.GetName());
-        }
-    }
+    const bool autopartitioningChanged = SplitMergeEnabled(Config) != SplitMergeEnabled(config)
+        || MirroringEnabled(Config) != MirroringEnabled(config)
+        || Config.GetSplitByPartitionKey() != config.GetSplitByPartitionKey();
+    const bool metricsWereDisabled = Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
+    const bool metricsAreDisabled = config.HasMetricsLevel() && config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
 
     Config = std::move(config);
     PartitionConfig = GetPartitionConfig(Config);
     PartitionGraph = MakePartitionGraph(Config);
+
+    if (!IsActive()) {
+        for (const auto& w : PendingSchemaChangeResponses) {
+            ReplyError(ctx, w.GetCookie(), NPersQueue::NErrorCode::WRITE_ERROR_PARTITION_INACTIVE,
+                TStringBuilder() << "Write to inactive partition " << Partition.OriginalPartitionId);
+        }
+        PendingSchemaChangeResponses.clear();
+    }
 
     for (const auto& consumer : Config.GetConsumers()) {
         if (auto* userInfo = UsersInfoStorage->GetIfExists(consumer.GetName())) {
@@ -4335,6 +4369,15 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
 
     TopicConverter = topicConverter;
     NewPartition = false;
+
+    if (metricsWereDisabled != metricsAreDisabled && AppData(ctx)->Counters) {
+        if (AppData()->PQConfig.GetTopicsAreFirstClassCitizen()) {
+            SetupStreamCounters(ctx);
+        } else {
+            SetupTopicCounters(ctx);
+        }
+        UsersInfoStorage->SetupCounters(ctx);
+    }
 
     PQ_ENSURE(Config.GetPartitionConfig().GetTotalPartitions() > 0);
 
@@ -4359,17 +4402,13 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
     if (MirroringEnabled(Config)) {
         if (Mirrorer) {
             auto event = MakeHolder<TEvPQ::TEvChangePartitionConfig>(TopicConverter, Config);
-            event->ConsumersToResendOffsets = std::move(consumersToResendOffsets);
             ctx.Send(Mirrorer->Actor, event.Release());
         } else {
             ScaleStatus = NKikimrPQ::EScaleStatus::NORMAL;
             CreateMirrorerActor();
         }
     } else {
-        if (Mirrorer) {
-            ctx.Send(Mirrorer->Actor, new TEvents::TEvPoisonPill());
-            Mirrorer.Reset();
-        }
+        DestroyMirrorer();
     }
 
     if (SendChangeConfigReply) {
@@ -4393,6 +4432,8 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
     MonitoringProjectId = Config.GetMonitoringProjectId();
     SetupDetailedMetrics();
     UsersInfoStorage->SetupDetailedMetrics(ActorContext());
+
+    SendDataToReplicationConsumers(ctx);
 }
 
 
@@ -4428,8 +4469,10 @@ TPartition::EProcessResult TPartition::PreProcessImmediateTx(TTransaction& t,
             continue; //Write operation - handled separately via WriteInfo
         }
 
-        PQ_ENSURE(GetReadCommitOffsetsBegin(operation) <= (ui64)Max<i64>())("Unexpected begin offset", GetReadCommitOffsetsBegin(operation));
-        PQ_ENSURE(GetReadCommitOffsetsEnd(operation) <= (ui64)Max<i64>())("Unexpected end offset", GetReadCommitOffsetsEnd(operation));
+        PQ_ENSURE(GetReadCommitOffsetsBegin(operation) <= (ui64)Max<i64>(),
+            {"unexpectedBeginOffset", GetReadCommitOffsetsBegin(operation)});
+        PQ_ENSURE(GetReadCommitOffsetsEnd(operation) <= (ui64)Max<i64>(),
+            {"unexpectedEndOffset", GetReadCommitOffsetsEnd(operation)});
 
         const TString& user = GetReadConsumer(operation);
         if (TxAffectedConsumers.contains(user)) {
@@ -4489,8 +4532,10 @@ void TPartition::ExecImmediateTx(TTransaction& t)
             continue; //Write operation - handled separately via WriteInfo
         }
 
-        PQ_ENSURE(GetReadCommitOffsetsBegin(operation) <= (ui64)Max<i64>())("Unexpected begin offset", GetReadCommitOffsetsBegin(operation));
-        PQ_ENSURE(GetReadCommitOffsetsEnd(operation) <= (ui64)Max<i64>())("Unexpected end offset", GetReadCommitOffsetsEnd(operation));
+        PQ_ENSURE(GetReadCommitOffsetsBegin(operation) <= (ui64)Max<i64>(),
+            {"unexpectedBeginOffset", GetReadCommitOffsetsBegin(operation)});
+        PQ_ENSURE(GetReadCommitOffsetsEnd(operation) <= (ui64)Max<i64>(),
+            {"unexpectedEndOffset", GetReadCommitOffsetsEnd(operation)});
 
         const TString& user = GetReadConsumer(operation);
         if (!PendingUsersInfo.contains(user) && AffectedUsers.contains(user)) {
@@ -4586,8 +4631,6 @@ TPartition::EProcessResult TPartition::PreProcessUserActionOrTransaction(TMessag
         result = PreProcessRequest(msg.GetDeregisterMessageGroup(), affectedSourceIdsAndConsumers);
     } else if (msg.IsSplitMessageGroup()) {
         result = PreProcessRequest(msg.GetSplitMessageGroup(), affectedSourceIdsAndConsumers);
-    } else if (msg.IsEmitHeartbeat()) {
-        result = PreProcessRequest(msg.GetEmitHeartbeat(), affectedSourceIdsAndConsumers);
     } else {
         PQ_ENSURE(msg.IsOwnership());
     }
@@ -4617,8 +4660,6 @@ bool TPartition::ExecUserActionOrTransaction(TMessage& msg,
         ExecRequest(msg.GetDeregisterMessageGroup(), *Parameters);
     } else if (msg.IsSplitMessageGroup()) {
         ExecRequest(msg.GetSplitMessageGroup(), *Parameters);
-    } else if (msg.IsEmitHeartbeat()) {
-        ExecRequest(msg.GetEmitHeartbeat(), *Parameters, request);
     } else {
         PQ_ENSURE(msg.IsOwnership());
     }
@@ -4756,7 +4797,8 @@ void TPartition::CommitUserAct(TEvPQ::TEvSetClientInfo& act) {
         );
     }
 
-    PQ_ENSURE(offset <= (ui64)Max<i64>())("Offset is too big", offset);
+    PQ_ENSURE(offset <= (ui64)Max<i64>(),
+        {"tooBigOffset", offset});
 
     const ui64 maxOffset = act.ResetOffsetReply ? GetAcceptedEndOffset() : GetEndOffset();
     if (offset > maxOffset) {
@@ -4879,7 +4921,8 @@ void TPartition::EmulatePostProcessUserAct(const TEvPQ::TEvSetClientInfo& act,
             FailStaleSessionReadRequests(user, ctx);
         }
 
-        PQ_ENSURE(offset <= (ui64)Max<i64>())("Unexpected Offset", offset);
+        PQ_ENSURE(offset <= (ui64)Max<i64>(),
+            {"unexpectedOffset", offset});
         LOG_D(
             "Topic partition user is set to (startOffset session",
             {"topicName", TopicName()},
@@ -5340,6 +5383,13 @@ void TPartition::Handle(NQuoterEvents::TEvQuotaCountersUpdated::TPtr& ev, const 
     }
 }
 
+TActorId TPartition::GetActiveMirrorer() const {
+    if (Mirrorer && (!ChangeConfig || MirroringEnabled(ChangeConfig->Config))) {
+        return Mirrorer->Actor;
+    }
+    return {};
+}
+
 void TPartition::CreateMirrorerActor() {
     Mirrorer = MakeHolder<TMirrorerInfo>(
         RegisterWithSameMailbox(CreateMirrorer(TabletId, TabletActorId, SelfId(), TopicConverter, Partition.InternalPartitionId, IsLocalDC, GetEndOffset(), Config.GetPartitionConfig().GetMirrorFrom(), TabletCounters))
@@ -5348,6 +5398,8 @@ void TPartition::CreateMirrorerActor() {
 
 void TPartition::DestroyMirrorer() {
     if (Mirrorer) {
+        PendingReplicationData.reset();
+        ReplicationDataNeedsApply = false;
         Send(Mirrorer->Actor, new TEvents::TEvPoisonPill());
         Mirrorer.Reset();
     }
@@ -5359,6 +5411,12 @@ void TPartition::NotifyMirrorerPersistDone() {
     }
 }
 
+void TPartition::Handle(TEvPQ::TEvReadBalancerChanged::TPtr&, const TActorContext& ctx) {
+    if (Mirrorer) {
+        ctx.Send(Mirrorer->Actor, new TEvPQ::TEvReadBalancerChanged());
+    }
+}
+
 bool TPartition::IsQuotingEnabled() const
 {
     return NPQ::IsQuotingEnabled(AppData()->PQConfig,
@@ -5367,20 +5425,26 @@ bool TPartition::IsQuotingEnabled() const
 
 void TPartition::Handle(TEvPQ::TEvSubDomainStatus::TPtr& ev, const TActorContext& ctx)
 {
-    const TEvPQ::TEvSubDomainStatus& event = *ev->Get();
-
-    bool statusChanged = SubDomainOutOfSpace != event.SubDomainOutOfSpace();
-    SubDomainOutOfSpace = event.SubDomainOutOfSpace();
-
-    if (statusChanged) {
-        LOG_I(
-            "SubDomainOutOfSpace was changed. Topic",
+    const auto& status = ev->Get()->Record;
+    const bool quota = status.GetSubDomainDiskQuotaExceeded();
+    const bool storage = status.GetSubDomainStorageSpaceExhausted();
+    const bool storageKnown = status.HasSubDomainStorageSpaceExhausted();
+    const bool statusBecameKnown = storageKnown && !SubDomainStorageSpaceKnown;
+    const bool changed = SubDomainDiskQuotaExceeded != quota || SubDomainStorageSpaceExhausted != storage
+        || (quota && SubDomainStorageSpaceKnown != storageKnown);
+    SubDomainStorageSpaceKnown = storageKnown;
+    if (changed) {
+        SubDomainDiskQuotaExceeded = quota;
+        SubDomainStorageSpaceExhausted = storage;
+        SubDomainSpaceStatusDirty = true;
+        LOG_I("Topic subdomain space status changed",
             {"topicName", TopicName()},
-            {"subDomainOutOfSpace", SubDomainOutOfSpace}
-        );
+            {"status", status.ShortDebugString()});
+    }
 
-        if (!SubDomainOutOfSpace) {
-            ProcessTxsAndUserActs(ctx);
+    if (InitDone && (changed || (statusBecameKnown && SubDomainSpaceStatusDirty))) {
+        ProcessTxsAndUserActs(ctx);
+        if (changed && !quota && !storage) {
             ProcessReserveRequests(ctx);
         }
     }
@@ -5485,17 +5549,23 @@ void TPartition::AddCmdDeleteRangeForAllKeys(TEvKeyValue::TEvRequest& request)
 
 void TPartition::ScheduleNegativeReply(const TEvPQ::TEvSetClientInfo&)
 {
-    PQ_ENSURE(false)("reason", "The supportive partition does not accept read operations")("topic", TopicName());
+    PQ_ENSURE(false,
+        {"reason", "The supportive partition does not accept read operations"},
+        {"topic", TopicName()});
 }
 
 void TPartition::ScheduleNegativeReply(const TEvPersQueue::TEvProposeTransaction&)
 {
-    PQ_ENSURE(false)("reason", "The supportive partition does not accept immediate transactions")("topic", TopicName());
+    PQ_ENSURE(false,
+        {"reason", "The supportive partition does not accept immediate transactions"},
+        {"topic", TopicName()});
 }
 
 void TPartition::ScheduleNegativeReply(const TTransaction&)
 {
-    PQ_ENSURE(false)("reason", "The supportive partition does not accept distribute transactions")("topic", TopicName());
+    PQ_ENSURE(false,
+        {"reason", "The supportive partition does not accept distribute transactions"},
+        {"topic", TopicName()});
 }
 
 void TPartition::ScheduleNegativeReply(const TMessage& msg)
@@ -5562,10 +5632,14 @@ void TPartition::AttachPersistRequestSpan(NWilson::TSpan& span)
 }
 
 void TPartition::SendCompacterWriteRequest(THolder<TEvKeyValue::TEvRequest>&& request) {
-    AFL_ENSURE(!CompacterKvRequestInflight)
-        ("tablet_id", TabletId)("partition_id", Partition)("topic", TopicName());
-    AFL_ENSURE(!CompacterKvRequest)
-        ("tablet_id", TabletId)("partition_id", Partition)("topic", TopicName());
+    YDB_LOG_ENSURE(!CompacterKvRequestInflight,
+        {"tabletId", TabletId},
+        {"partitionId", Partition},
+        {"topic", TopicName()});
+    YDB_LOG_ENSURE(!CompacterKvRequest,
+        {"tabletId", TabletId},
+        {"partitionId", Partition},
+        {"topic", TopicName()});
     LOG_D(
         "Topic partition Acquire RW Lock",
         {"clientSideName", TopicConverter->GetClientsideName()});
@@ -5583,13 +5657,13 @@ void TPartition::Handle(TEvPQ::TEvExclusiveLockAcquired::TPtr&) {
 
 IActor* CreatePartitionActor(ui64 tabletId, const TPartitionId& partition, const TActorId& tablet, ui32 tabletGeneration,
     const TActorId& blobCache, const NPersQueue::TTopicConverterPtr& topicConverter, TString dcId, bool isServerless,
-    const NKikimrPQ::TPQTabletConfig& config, const std::shared_ptr<TTabletCountersBase>& counters, bool SubDomainOutOfSpace,
+    const NKikimrPQ::TPQTabletConfig& config, const std::shared_ptr<TTabletCountersBase>& counters, const NKikimrPQ::TEvSubDomainStatus& subDomainStatus,
     ui32 numChannels, const TActorId& writeQuoterActorId, const TActorId& batchProcessorActorId,
     TIntrusivePtr<NJaegerTracing::TSamplingThrottlingControl> samplingControl, bool newPartition
 ) {
 
     return new TPartition(tabletId, partition, tablet, tabletGeneration, blobCache, topicConverter, dcId, isServerless,
-        config, counters, SubDomainOutOfSpace, numChannels, writeQuoterActorId, batchProcessorActorId, samplingControl,
+        config, counters, subDomainStatus, numChannels, writeQuoterActorId, batchProcessorActorId, samplingControl,
         newPartition);
 }
 

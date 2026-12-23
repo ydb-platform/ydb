@@ -649,7 +649,7 @@ bool TPDisk::ReleaseUnusedLogChunks(TCompletionEventSender *completion) {
     // Case 1: Chunks to be deleted located at the start of LogChunks list
     } else if (!gapStart && gapEnd) {
         IsLogChunksReleaseInflight = true;
-        completion->Req = THolder<TRequestBase>(ReqCreator.CreateFromArgs<TReleaseChunks>(std::move(chunksToRelease)));
+        completion->Req.reset(ReqCreator.CreateFromArgs<TReleaseChunks>(std::move(chunksToRelease)));
         SysLogRecord.LogHeadChunkIdx = gapEnd->ChunkIdx;
         SysLogRecord.LogHeadChunkPreviousNonce = ChunkState[gapEnd->ChunkIdx].PreviousNonce;
         PrintLogChunksInfo("cut tail log");
@@ -658,7 +658,7 @@ bool TPDisk::ReleaseUnusedLogChunks(TCompletionEventSender *completion) {
     } else if (gapStart && gapEnd) {
         IsLogChunksReleaseInflight = true;
         Mon.SplicedLogChunks->Add(chunksToRelease.size());
-        completion->Req = THolder<TRequestBase>(ReqCreator.CreateFromArgs<TReleaseChunks>(*gapStart, *gapEnd, std::move(chunksToRelease)));
+        completion->Req.reset(ReqCreator.CreateFromArgs<TReleaseChunks>(*gapStart, *gapEnd, std::move(chunksToRelease)));
         PrintLogChunksInfo("log splice");
         return true;
     } else {
@@ -841,10 +841,10 @@ ui32 TPDisk::AskVDisksToCutLogs(TOwner ownerFilter, bool doForce) {
                         auto ownedLogChunks = cutLogInfo.FirstLogChunkNumber ? logChunkCount - cutLogInfo.FirstLogChunkNumber : 0;
 
                         TOwnerRound chunkOwnerRound = data.OwnerRound;
-                        THolder<NPDisk::TEvCutLog> cutLog(new NPDisk::TEvCutLog(chunkOwner, chunkOwnerRound, lsn,
+                        auto cutLog = NActors::MakeEventUnique<NPDisk::TEvCutLog>(chunkOwner, chunkOwnerRound, lsn,
                                     logChunkCount,
                                     cutLogInfo.FirstLogChunkNumber ? logChunkCount - cutLogInfo.FirstLogChunkNumber : 0,
-                                    (InsaneLogChunks + cutThreshold) / 2, InsaneLogChunks));
+                                    (InsaneLogChunks + cutThreshold) / 2, InsaneLogChunks);
                         YDB_LOG_P_LOG(PRI_DEBUG, "Send TEvCutLog",
                             {"marker", "BPD67"},
                             {"to", data.CutLogId},
@@ -854,7 +854,7 @@ ui32 TPDisk::AskVDisksToCutLogs(TOwner ownerFilter, bool doForce) {
                                 << " Send CutLog to# " << data.CutLogId.ToString().data()
                                 << " ownerId#" << ui32(chunkOwner)
                                 << " cutLog# " << cutLog->ToString());
-                        PCtx->ActorSystem->Send(new IEventHandle(data.CutLogId, PCtx->PDiskActor, cutLog.Release(),
+                        PCtx->ActorSystem->Send(IEventHandle::Create(data.CutLogId, PCtx->PDiskActor, cutLog.release(),
                                     IEventHandle::FlagTrackDelivery, 0));
                         data.AskedFreeUpToLsn = lsn;
                         data.AskedToCutLogAt = now;
@@ -888,10 +888,10 @@ ui32 TPDisk::AskVDisksToCutLogs(TOwner ownerFilter, bool doForce) {
                 if (data.CutLogId) {
                     auto ownedLogChunks = cutLogInfo.FirstLogChunkNumber ? logChunkCount - cutLogInfo.FirstLogChunkNumber : 0;
 
-                    THolder<NPDisk::TEvCutLog> cutLog(new NPDisk::TEvCutLog(ownerFilter, chunkOwnerRound, lsn,
+                    auto cutLog = NActors::MakeEventUnique<NPDisk::TEvCutLog>(ownerFilter, chunkOwnerRound, lsn,
                                 logChunkCount,
                                 ownedLogChunks,
-                                (InsaneLogChunks + cutThreshold) / 2, InsaneLogChunks));
+                                (InsaneLogChunks + cutThreshold) / 2, InsaneLogChunks);
                     YDB_LOG_P_LOG(PRI_DEBUG, "Send CutLog",
                         {"marker", "BPD68"},
                         {"to", data.CutLogId},
@@ -913,7 +913,7 @@ ui32 TPDisk::AskVDisksToCutLogs(TOwner ownerFilter, bool doForce) {
                                 << " cutLog# " << cutLog->ToString()
                                 << " LogChunks# " << str.Str());
                     }
-                    PCtx->ActorSystem->Send(new IEventHandle(data.CutLogId, PCtx->PDiskActor, cutLog.Release(),
+                    PCtx->ActorSystem->Send(IEventHandle::Create(data.CutLogId, PCtx->PDiskActor, cutLog.release(),
                                 IEventHandle::FlagTrackDelivery, 0));
                     data.AskedFreeUpToLsn = lsn;
                     data.AskedToCutLogAt = now;
@@ -999,7 +999,7 @@ void TPDisk::ChunkWritePiecePlain(TChunkWrite *evChunkWrite) {
 
     auto traceId = evChunkWrite->Span.GetTraceId();
     evChunkWrite->Completion->Orbit = std::move(evChunkWrite->Orbit);
-    BlockDevice->PwriteAsync(buff, newSize, diskOffset, comp.Release(), evChunkWrite->ReqId, &traceId);
+    BlockDevice->PwriteAsync(buff, newSize, diskOffset, comp.release(), evChunkWrite->ReqId, &traceId);
     evChunkWrite->IsReplied = true;
 }
 
@@ -1065,7 +1065,7 @@ bool TPDisk::ChunkWritePieceEncrypted(TChunkWrite *evChunkWrite, TChunkWriter& w
 
     auto traceId = evChunkWrite->Span.GetTraceId();
     evChunkWrite->Completion->Orbit = std::move(evChunkWrite->Orbit);
-    writer.Flush(evChunkWrite->ReqId, &traceId, evChunkWrite->Completion.Release());
+    writer.Flush(evChunkWrite->ReqId, &traceId, evChunkWrite->Completion.release());
 
     evChunkWrite->IsReplied = true;
     return true;
@@ -1175,7 +1175,7 @@ void TPDisk::SendChunkWriteError(TChunkWrite &chunkWrite, const TString &errorRe
     NPDisk::TStatusFlags flags = status == NKikimrProto::OUT_OF_SPACE
         ? NotEnoughDiskSpaceStatusFlags(chunkWrite.Owner, chunkWrite.OwnerGroupType)
         : GetStatusFlags(chunkWrite.Owner, chunkWrite.OwnerGroupType);
-    auto ev = std::make_unique<NPDisk::TEvChunkWriteResult>(status, chunkWrite.ChunkIdx, chunkWrite.Cookie, flags, errorReason);
+    auto ev = NActors::MakeEventUnique<NPDisk::TEvChunkWriteResult>(status, chunkWrite.ChunkIdx, chunkWrite.Cookie, flags, errorReason);
     ev->Orbit = std::move(chunkWrite.Orbit);
     PCtx->ActorSystem->Send(chunkWrite.Sender, ev.release());
     Mon.GetWriteCounter(chunkWrite.PriorityClass)->CountResponse();
@@ -1193,9 +1193,8 @@ void TPDisk::SendChunkReadError(const TIntrusivePtr<TChunkRead>& read, TStringSt
         {"marker", "BPD01"},
         {"reqId", read->ReqId});
 
-    THolder<NPDisk::TEvChunkReadResult> result = MakeHolder<NPDisk::TEvChunkReadResult>(status,
-            read->ChunkIdx, read->Offset, read->Cookie, GetStatusFlags(read->Owner, read->OwnerGroupType), error.Str());
-    PCtx->ActorSystem->Send(read->Sender, result.Release());
+    PCtx->ActorSystem->Send(read->Sender, NActors::NewEvent<NPDisk::TEvChunkReadResult>(status,
+            read->ChunkIdx, read->Offset, read->Cookie, GetStatusFlags(read->Owner, read->OwnerGroupType), error.Str()));
     read->IsReplied = true;
     Mon.GetReadCounter(read->PriorityClass)->CountResponse();
 }
@@ -1411,10 +1410,10 @@ std::unique_ptr<TEvChunkLockResult> TPDisk::ChunkLockFromQuota(TOwner owner, ui3
     errorReason << allocateError;
 
     if (chunks.empty()) {
-        result.reset(new NPDisk::TEvChunkLockResult(NKikimrProto::OUT_OF_SPACE,
-            {}, Keeper.GetFreeChunkCount(), errorReason.Str()));
+        result.reset(NActors::NewEvent<NPDisk::TEvChunkLockResult>(NKikimrProto::OUT_OF_SPACE,
+            TVector<NKikimr::TChunkIdx>{}, Keeper.GetFreeChunkCount(), errorReason.Str()));
     } else {
-        result.reset(new NPDisk::TEvChunkLockResult(NKikimrProto::OK,
+        result.reset(NActors::NewEvent<NPDisk::TEvChunkLockResult>(NKikimrProto::OK,
             std::move(chunks), Keeper.GetFreeChunkCount()));
     }
 
@@ -1429,8 +1428,8 @@ std::unique_ptr<TEvChunkLockResult> TPDisk::ChunkLockFromQuota(TOwner owner, NKi
         YDB_LOG_P_LOG(PRI_ERROR, "Can't lock chunks by color since this space color flag is already raised",
             {"marker", "BPD33"},
             {"color", TPDiskSpaceColor_Name(color)});
-        return std::unique_ptr<TEvChunkLockResult>(new NPDisk::TEvChunkLockResult(NKikimrProto::ERROR,
-            {}, Keeper.GetFreeChunkCount(), "Space color flag is already raised"));
+        return NActors::MakeEventUnique<NPDisk::TEvChunkLockResult>(NKikimrProto::ERROR,
+            TVector<NKikimr::TChunkIdx>{}, Keeper.GetFreeChunkCount(), "Space color flag is already raised");
     } else {
         return std::move(ChunkLockFromQuota(owner, number - used));
     }
@@ -1460,8 +1459,8 @@ void TPDisk::ChunkLock(TChunkLock &evChunkLock) {
         YDB_LOG_P_LOG(PRI_ERROR, str.Str(),
             {"marker", "BPD01"});
         guard.Release();
-        PCtx->ActorSystem->Send(evChunkLock.Sender, new NPDisk::TEvChunkLockResult(
-            NKikimrProto::ERROR, {}, Keeper.GetFreeChunkCount(), str.Str()));
+        PCtx->ActorSystem->Send(evChunkLock.Sender, NActors::NewEvent<NPDisk::TEvChunkLockResult>(
+            NKikimrProto::ERROR, TVector<NKikimr::TChunkIdx>{}, Keeper.GetFreeChunkCount(), str.Str()));
     };
 
     if (evChunkLock.LockFrom == TEvChunkLock::ELockFrom::COUNT) {
@@ -1507,7 +1506,7 @@ void TPDisk::ChunkLock(TChunkLock &evChunkLock) {
         {"ownerId", (ui32)owner});
 
     guard.Release();
-    PCtx->ActorSystem->Send(evChunkLock.Sender, new NPDisk::TEvChunkLockResult(NKikimrProto::OK, result->LockedChunks,
+    PCtx->ActorSystem->Send(evChunkLock.Sender, NActors::NewEvent<NPDisk::TEvChunkLockResult>(NKikimrProto::OK, result->LockedChunks,
         Keeper.GetFreeChunkCount()));
 }
 
@@ -1535,7 +1534,7 @@ void TPDisk::ChunkUnlock(TChunkUnlock &evChunkUnlock) {
         YDB_LOG_P_LOG(PRI_ERROR, str.Str(),
             {"marker", "BPD01"});
         guard.Release();
-        PCtx->ActorSystem->Send(evChunkUnlock.Sender, new NPDisk::TEvChunkUnlockResult(NKikimrProto::ERROR, 0, str.Str()));
+        PCtx->ActorSystem->Send(evChunkUnlock.Sender, NActors::NewEvent<NPDisk::TEvChunkUnlockResult>(NKikimrProto::ERROR, 0, str.Str()));
     };
 
     if (evChunkUnlock.LockFrom == TEvChunkLock::ELockFrom::LOG) {
@@ -1583,7 +1582,7 @@ void TPDisk::ChunkUnlock(TChunkUnlock &evChunkUnlock) {
         {"marker", "BPD01"},
         {"unlockedChunksCount", unlockedChunks},
         {"ownerId", ui32(owner)});
-    PCtx->ActorSystem->Send(evChunkUnlock.Sender, new NPDisk::TEvChunkUnlockResult(NKikimrProto::OK, unlockedChunks));
+    PCtx->ActorSystem->Send(evChunkUnlock.Sender, NActors::NewEvent<NPDisk::TEvChunkUnlockResult>(NKikimrProto::OK, unlockedChunks));
     return;
 }
 
@@ -1682,7 +1681,7 @@ void TPDisk::ChunkReserve(TChunkReserve &evChunkReserve) {
     TStringStream errorReason;
     TGuard<TMutex> guard(StateMutex);
 
-    THolder<NPDisk::TEvChunkReserveResult> result;
+    std::unique_ptr<NPDisk::TEvChunkReserveResult> result;
     TString allocateError;
     NKikimrBlobStorage::TPDiskSpaceColor::E estimatedColor = NKikimrBlobStorage::TPDiskSpaceColor::GREEN;
     TVector<TChunkIdx> chunks = AllocateChunkForOwner(&evChunkReserve, evChunkReserve.SizeChunks, allocateError,
@@ -1690,11 +1689,11 @@ void TPDisk::ChunkReserve(TChunkReserve &evChunkReserve) {
     errorReason << allocateError;
 
     if (chunks.empty()) {
-        result = MakeHolder<NPDisk::TEvChunkReserveResult>(NKikimrProto::OUT_OF_SPACE,
+        result = NActors::MakeEventUnique<NPDisk::TEvChunkReserveResult>(NKikimrProto::OUT_OF_SPACE,
                 NotEnoughDiskSpaceStatusFlags(evChunkReserve.Owner, evChunkReserve.OwnerGroupType),
                 errorReason.Str());
     } else {
-        result = MakeHolder<NPDisk::TEvChunkReserveResult>(NKikimrProto::OK, 0);
+        result = NActors::MakeEventUnique<NPDisk::TEvChunkReserveResult>(NKikimrProto::OK, 0);
         result->ChunkIds = std::move(chunks);
         if (!Format.IsPlainDataChunks()) {
             result->ChunkNonces.reserve(result->ChunkIds.size());
@@ -1710,7 +1709,7 @@ void TPDisk::ChunkReserve(TChunkReserve &evChunkReserve) {
     result->EstimatedColor = estimatedColor;
 
     guard.Release();
-    PCtx->ActorSystem->Send(evChunkReserve.Sender, result.Release(), 0, evChunkReserve.Cookie);
+    PCtx->ActorSystem->Send(evChunkReserve.Sender, result.release(), 0, evChunkReserve.Cookie);
     Mon.ChunkReserve.CountResponse();
 
 }
@@ -1780,19 +1779,22 @@ void TPDisk::ChunkForget(TChunkForget &evChunkForget) {
         }
         if (status != NKikimrProto::OK) {
             PCtx->ActorSystem->Send(evChunkForget.Sender,
-                new NPDisk::TEvChunkForgetResult(status, 0, errorReason.Str()), 0,
+                NActors::NewEvent<NPDisk::TEvChunkForgetResult>(status, 0, errorReason.Str()), 0,
                 evChunkForget.IsDDisk ? evChunkForget.Cookie : 0);
             Mon.ChunkForget.CountResponse();
             return;
         }
     }
-    THolder<NPDisk::TEvChunkForgetResult> result;
+
+    evChunkForget.DeduplicateChunks();
+
+    std::unique_ptr<NPDisk::TEvChunkForgetResult> result;
 
     bool isOk = true;
 
     for (ui32 chunkIdx : evChunkForget.ForgetChunks) {
         if (!ValidateForgetChunk(chunkIdx, evChunkForget.Owner, evChunkForget.IsDDisk, errorReason)) {
-            result = MakeHolder<NPDisk::TEvChunkForgetResult>(NKikimrProto::ERROR,
+            result = NActors::MakeEventUnique<NPDisk::TEvChunkForgetResult>(NKikimrProto::ERROR,
                     NotEnoughDiskSpaceStatusFlags(evChunkForget.Owner, evChunkForget.OwnerGroupType),
                     errorReason.Str());
             isOk = false;
@@ -1888,7 +1890,7 @@ void TPDisk::ChunkForget(TChunkForget &evChunkForget) {
                 }
             }
         }
-        result = MakeHolder<NPDisk::TEvChunkForgetResult>(NKikimrProto::OK, 0);
+        result = NActors::MakeEventUnique<NPDisk::TEvChunkForgetResult>(NKikimrProto::OK, 0);
         result->StatusFlags = GetStatusFlags(evChunkForget.Owner, evChunkForget.OwnerGroupType);
     }
     if (isDirtyMarked) {
@@ -1898,7 +1900,7 @@ void TPDisk::ChunkForget(TChunkForget &evChunkForget) {
     result->Headroom = Keeper.GetSpaceHeadroom(evChunkForget.Owner);
 
     guard.Release();
-    PCtx->ActorSystem->Send(evChunkForget.Sender, result.Release(), 0, evChunkForget.IsDDisk ? evChunkForget.Cookie : 0);
+    PCtx->ActorSystem->Send(evChunkForget.Sender, result.release(), 0, evChunkForget.IsDDisk ? evChunkForget.Cookie : 0);
     Mon.ChunkForget.CountResponse();
 }
 
@@ -1958,7 +1960,7 @@ void TPDisk::WhiteboardReport(TWhiteboardReport &whiteboardReport) {
             *Mon.SlotSizeBytes = ui64(Keeper.GetUserChunkPoolSize() / ExpectedSlotCount) * ui64(Format.ChunkSize);
         }
 
-        reportResult->DiskMetrics = MakeHolder<TEvBlobStorage::TEvControllerUpdateDiskStatus>();
+        reportResult->DiskMetrics = std::make_unique<TEvBlobStorage::TEvControllerUpdateDiskStatus>();
 
         for (const auto& [vdiskId, owner] : VDiskOwners) {
             const TOwnerData &data = OwnerData[owner];
@@ -2152,7 +2154,7 @@ void TPDisk::SendCompactionArbiterOutbox(TCompactionArbiter::TOutbox& out) {
             {"marker", "BPD100"},
             {"recipient", msg.Recipient},
             {"event", msg.Event->ToString()});
-        PCtx->ActorSystem->Send(new IEventHandle(msg.Recipient, PCtx->PDiskActor, msg.Event.release(),
+        PCtx->ActorSystem->Send(IEventHandle::Create(msg.Recipient, PCtx->PDiskActor, msg.Event.release(),
             IEventHandle::FlagTrackDelivery, 0));
     }
     out.clear();
@@ -2371,7 +2373,7 @@ void TPDisk::ReplyErrorYardInitResult(TYardInit &evYardInit, const TString &str,
     ui64 writeBlockSize = ForsetiOpPieceSizeCached;
     ui64 readBlockSize = ForsetiOpPieceSizeCached;
     bool isTinyDisk = (Format.DiskSize < NPDisk::TinyDiskSizeBoundary);
-    PCtx->ActorSystem->Send(evYardInit.Sender, new NPDisk::TEvYardInitResult(status,
+    PCtx->ActorSystem->Send(evYardInit.Sender, NActors::NewEvent<NPDisk::TEvYardInitResult>(status,
         DriveModel.SeekTimeNs() / 1000ull, DriveModel.Speed(TDriveModel::OP_TYPE_READ),
         DriveModel.Speed(TDriveModel::OP_TYPE_WRITE), readBlockSize, writeBlockSize,
         DriveModel.BulkWriteBlockSize(),
@@ -2505,7 +2507,7 @@ void TPDisk::CheckSharedUringRouter() {
     }
     SharedUringFailureReported = true;
     PCtx->ActorSystem->Send(PCtx->PDiskActor,
-        new TEvDeviceError("shared TUringRouter entered broken state"));
+        NActors::NewEvent<TEvDeviceError>("shared TUringRouter entered broken state"));
 #endif
 }
 
@@ -2640,13 +2642,13 @@ bool TPDisk::YardInitForKnownVDisk(TYardInit &evYardInit, TOwner owner) {
     ui32 ownerWeight = Cfg->GetOwnerWeight(evYardInit.GroupSizeInUnits);
     bool isTinyDisk = (Format.DiskSize < NPDisk::TinyDiskSizeBoundary);
 
-    THolder<NPDisk::TEvYardInitResult> result(new NPDisk::TEvYardInitResult(NKikimrProto::OK,
+    auto result = NActors::MakeEventUnique<NPDisk::TEvYardInitResult>(NKikimrProto::OK,
                 DriveModel.SeekTimeNs() / 1000ull, DriveModel.Speed(TDriveModel::OP_TYPE_READ),
                 DriveModel.Speed(TDriveModel::OP_TYPE_WRITE), readBlockSize, writeBlockSize,
                 DriveModel.BulkWriteBlockSize(), Format.GetUserAccessibleChunkSize(), Format.GetAppendBlockSize(), owner,
                 ownerRound, Cfg->SlotSizeInUnits,
                 GetStatusFlags(OwnerSystem, evYardInit.OwnerGroupType), ownedChunks,
-                Cfg->RetrieveDeviceType(), isTinyDisk, Format.SectorSize, ""));
+                Cfg->RetrieveDeviceType(), isTinyDisk, Format.SectorSize, "");
 
     GetStartingPoints(owner, result->StartingPoints);
     result->DiskFormat = MakeDiskFormatCopy(Format);
@@ -2676,7 +2678,7 @@ bool TPDisk::YardInitForKnownVDisk(TYardInit &evYardInit, TOwner owner) {
         {"ownerRound", ownerRound},
         {"groupSizeInUnits", evYardInit.GroupSizeInUnits});
 
-    PCtx->ActorSystem->Send(evYardInit.Sender, result.Release());
+    PCtx->ActorSystem->Send(evYardInit.Sender, result.release());
     Mon.YardInit.CountResponse();
     AskVDisksToCutLogs(owner, false);
     ProgressShredState();
@@ -2844,25 +2846,25 @@ void TPDisk::YardInitFinish(TYardInit &evYardInit) {
     ui64 readBlockSize = ForsetiOpPieceSizeCached;
     bool isTinyDisk = (Format.DiskSize < NPDisk::TinyDiskSizeBoundary);
 
-    THolder<NPDisk::TEvYardInitResult> result(new NPDisk::TEvYardInitResult(
+    auto result = NActors::MakeEventUnique<NPDisk::TEvYardInitResult>(
         NKikimrProto::OK,
         DriveModel.SeekTimeNs() / 1000ull, DriveModel.Speed(TDriveModel::OP_TYPE_READ),
         DriveModel.Speed(TDriveModel::OP_TYPE_WRITE), readBlockSize, writeBlockSize,
         DriveModel.BulkWriteBlockSize(), Format.GetUserAccessibleChunkSize(), Format.GetAppendBlockSize(), owner, ownerRound,
         Cfg->SlotSizeInUnits,
         GetStatusFlags(OwnerSystem, evYardInit.OwnerGroupType) | ui32(NKikimrBlobStorage::StatusNewOwner), TVector<TChunkIdx>(),
-        Cfg->RetrieveDeviceType(), isTinyDisk, Format.SectorSize, ""));
+        Cfg->RetrieveDeviceType(), isTinyDisk, Format.SectorSize, "");
 
     GetStartingPoints(result->PDiskParams->Owner, result->StartingPoints);
     result->DiskFormat = MakeDiskFormatCopy(Format);
     FillFormatContext(*result);
     AttachSharedUringRouter(evYardInit, *result);
     WriteSysLogRestorePoint(new TCompletionEventSender(
-        this, evYardInit.Sender, result.Release(), Mon.YardInit.Results), evYardInit.ReqId, {});
+        this, evYardInit.Sender, std::move(result), Mon.YardInit.Results), evYardInit.ReqId, {});
 
     if (ContinueShredsInFlight == 0) {
         ContinueShredsInFlight++;
-        PCtx->ActorSystem->Send(new IEventHandle(PCtx->PDiskActor, PCtx->PDiskActor, new TEvContinueShred(), 0, 0));
+        PCtx->ActorSystem->Send(IEventHandle::Create(PCtx->PDiskActor, PCtx->PDiskActor, NActors::NewEvent<TEvContinueShred>(), 0, 0));
     }
 }
 
@@ -2871,7 +2873,7 @@ void TPDisk::YardResize(TYardResize &ev) {
     NKikimrProto::EReplyStatus errStatus = CheckOwnerAndRound(&ev, errorReason);
     if (errStatus != NKikimrProto::OK) {
         Mon.YardResize.CountResponse();
-        PCtx->ActorSystem->Send(ev.Sender, new NPDisk::TEvYardResizeResult(errStatus, {}, errorReason.Str()));
+        PCtx->ActorSystem->Send(ev.Sender, NActors::NewEvent<NPDisk::TEvYardResizeResult>(errStatus, NPDisk::TStatusFlags{}, errorReason.Str()));
         return;
     }
 
@@ -2881,12 +2883,12 @@ void TPDisk::YardResize(TYardResize &ev) {
         Keeper.SetOwnerSettings(ev.Owner, GetOwnerWeight(ev.GroupSizeInUnits), ev.GroupSizeInUnits);
     }
 
-    auto result = std::make_unique<NPDisk::TEvYardResizeResult>(NKikimrProto::OK, GetStatusFlags(ev.Owner, ev.OwnerGroupType), TString());
+    auto result = NActors::MakeEventUnique<NPDisk::TEvYardResizeResult>(NKikimrProto::OK, GetStatusFlags(ev.Owner, ev.OwnerGroupType), TString());
     if (Cfg->ReadOnly) {
         Mon.YardResize.CountResponse();
         PCtx->ActorSystem->Send(ev.Sender, result.release());
     } else {
-        WriteSysLogRestorePoint(new TCompletionEventSender(this, ev.Sender, result.release(), Mon.YardResize.Results),
+        WriteSysLogRestorePoint(new TCompletionEventSender(this, ev.Sender, std::move(result), Mon.YardResize.Results),
             TReqId(TReqId::YardResize, 0), {});
     }
 }
@@ -2904,7 +2906,7 @@ void TPDisk::ProcessChangeExpectedSlotCount(TChangeExpectedSlotCount& request) {
         }
     }
 
-    auto result = std::make_unique<NPDisk::TEvChangeExpectedSlotCountResult>(NKikimrProto::OK, TString());
+    auto result = NActors::MakeEventUnique<NPDisk::TEvChangeExpectedSlotCountResult>(NKikimrProto::OK, TString());
     Mon.ChangeExpectedSlotCount.CountResponse();
     PCtx->ActorSystem->Send(request.Sender, result.release());
 }
@@ -2940,7 +2942,7 @@ void TPDisk::SchedulerConfigure(const TPDiskSchedulerConfig& cfg, ui32 ownerId) 
 
 void TPDisk::CheckSpace(TCheckSpace &evCheckSpace) {
     double occupancy;
-    auto result = std::make_unique<NPDisk::TEvCheckSpaceResult>(NKikimrProto::OK,
+    auto result = NActors::MakeEventUnique<NPDisk::TEvCheckSpaceResult>(NKikimrProto::OK,
                 GetStatusFlags(evCheckSpace.Owner, evCheckSpace.OwnerGroupType, &occupancy),
                 GetFreeChunks(evCheckSpace.Owner, evCheckSpace.OwnerGroupType),
                 GetTotalChunks(evCheckSpace.Owner, evCheckSpace.OwnerGroupType),
@@ -3159,7 +3161,7 @@ void TPDisk::KillOwner(TOwner owner, TOwnerRound killOwnerRound, TCompletionEven
 void TPDisk::Harakiri(THarakiri &evHarakiri) {
     KillOwner(evHarakiri.Owner, evHarakiri.OwnerRound,
             new TCompletionEventSender(this, evHarakiri.Sender,
-                new NPDisk::TEvHarakiriResult(NKikimrProto::OK,
+                NActors::MakeEventUnique<NPDisk::TEvHarakiriResult>(NKikimrProto::OK,
                     GetStatusFlags(evHarakiri.Owner, evHarakiri.OwnerGroupType), TString()),
                 Mon.Harakiri.Results));
 }
@@ -3178,11 +3180,10 @@ void TPDisk::Slay(TSlay &evSlay) {
                     << " as it has pending YardInit Marker# BPD48";
                 YDB_LOG_P_LOG(PRI_ERROR, str.Str(),
                     {"marker", "BPD48"});
-                THolder<NPDisk::TEvSlayResult> result(new NPDisk::TEvSlayResult(
+                PCtx->ActorSystem->Send(evSlay.Sender, NActors::NewEvent<NPDisk::TEvSlayResult>(
                     NKikimrProto::NOTREADY,
                     GetStatusFlags(evSlay.Owner, evSlay.OwnerGroupType), evSlay.VDiskId, evSlay.SlayOwnerRound,
                     evSlay.PDiskId, evSlay.VSlotId, str.Str()));
-                PCtx->ActorSystem->Send(evSlay.Sender, result.Release());
                 Mon.YardSlay.CountResponse();
                 return;
             }
@@ -3195,11 +3196,10 @@ void TPDisk::Slay(TSlay &evSlay) {
                 << " Marker# BPD31";
             YDB_LOG_P_LOG(PRI_ERROR, str.Str(),
                 {"marker", "BPD31"});
-            THolder<NPDisk::TEvSlayResult> result(new NPDisk::TEvSlayResult(
+            PCtx->ActorSystem->Send(evSlay.Sender, NActors::NewEvent<NPDisk::TEvSlayResult>(
                 NKikimrProto::ALREADY,
                 GetStatusFlags(evSlay.Owner, evSlay.OwnerGroupType), evSlay.VDiskId, evSlay.SlayOwnerRound,
                 evSlay.PDiskId, evSlay.VSlotId, str.Str()));
-            PCtx->ActorSystem->Send(evSlay.Sender, result.Release());
             Mon.YardSlay.CountResponse();
             return;
         }
@@ -3212,18 +3212,17 @@ void TPDisk::Slay(TSlay &evSlay) {
                 << " Marker# BPD32";
             YDB_LOG_P_LOG(PRI_ERROR, str.Str(),
                 {"marker", "BPD32"});
-            THolder<NPDisk::TEvSlayResult> result(new NPDisk::TEvSlayResult(
+            PCtx->ActorSystem->Send(evSlay.Sender, NActors::NewEvent<NPDisk::TEvSlayResult>(
                 NKikimrProto::RACE,
                 GetStatusFlags(evSlay.Owner, evSlay.OwnerGroupType), evSlay.VDiskId, evSlay.SlayOwnerRound,
                 evSlay.PDiskId, evSlay.VSlotId, str.Str()));
-            PCtx->ActorSystem->Send(evSlay.Sender, result.Release());
             Mon.YardSlay.CountResponse();
             return;
         }
 
         KillOwner(owner, evSlay.SlayOwnerRound,
                 new TCompletionEventSender(this, evSlay.Sender,
-                    new NPDisk::TEvSlayResult(NKikimrProto::OK,
+                    NActors::MakeEventUnique<NPDisk::TEvSlayResult>(NKikimrProto::OK,
                         GetStatusFlags(evSlay.Owner, evSlay.OwnerGroupType),
                         evSlay.VDiskId, evSlay.SlayOwnerRound,
                         evSlay.PDiskId, evSlay.VSlotId, ""), Mon.YardSlay.Results));
@@ -3454,9 +3453,9 @@ void TPDisk::ClearQuarantineChunks() {
     }
 
     if (haveChunksToRelease) {
-        THolder<TCompletionEventSender> completion(new TCompletionEventSender(this));
-        if (ReleaseUnusedLogChunks(completion.Get())) {
-            WriteSysLogRestorePoint(completion.Release(), TReqId(TReqId::KillOwnerSysLog, 0), {});
+        auto completion = std::make_unique<TCompletionEventSender>(this);
+        if (ReleaseUnusedLogChunks(completion.get())) {
+            WriteSysLogRestorePoint(completion.release(), TReqId(TReqId::KillOwnerSysLog, 0), {});
         }
     }
 }
@@ -3545,7 +3544,7 @@ void TPDisk::ProcessFastOperationsQueue() {
                 if (cfgReq.Sender) {
                     Mon.YardConfigureScheduler.CountResponse();
                     PCtx->ActorSystem->Send(cfgReq.Sender,
-                        new NPDisk::TEvConfigureSchedulerResult(NKikimrProto::OK, TString()));
+                        NActors::NewEvent<NPDisk::TEvConfigureSchedulerResult>(NKikimrProto::OK, TString()));
                 }
                 break;
             }
@@ -3572,13 +3571,11 @@ void TPDisk::ProcessFastOperationsQueue() {
                 MarkChunksAsReleased(static_cast<TReleaseChunks&>(*req));
                 break;
             case ERequestType::RequestReadMetadata:
-                ProcessReadMetadata(std::move(req));
+            case ERequestType::RequestWriteMetadata:
+                EnqueueMetadataRequest(std::move(req));
                 break;
             case ERequestType::RequestInitialReadMetadataResult:
                 ProcessInitialReadMetadataResult(static_cast<TInitialReadMetadataResult&>(*req));
-                break;
-            case ERequestType::RequestWriteMetadata:
-                ProcessWriteMetadata(std::move(req));
                 break;
             case ERequestType::RequestWriteMetadataResult:
                 ProcessWriteMetadataResult(static_cast<TWriteMetadataResult&>(*req));
@@ -3866,10 +3863,8 @@ bool TPDisk::Initialize() {
 //                                    FastOperation
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-NKikimrProto::EReplyStatus TPDisk::ValidateRequest(TLogWrite *logWrite, TStringStream& outErr) {
+NKikimrProto::EReplyStatus TPDisk::ValidateRequest(const TLogWrite *logWrite) const {
     if (logWrite->Signature.HasCommitRecord() && logWrite->CommitRecord.FirstLsnToKeep > logWrite->Lsn) {
-        outErr << " invalid commit record, CommitRecord.FirstLsnToKeep# " << logWrite->CommitRecord.FirstLsnToKeep
-            << " > Lsn# " << logWrite->Lsn << " Marker# BPD73";
         return NKikimrProto::ERROR;
     }
     if (logWrite->Result && logWrite->Result->Status != NKikimrProto::OK) {
@@ -3877,6 +3872,13 @@ NKikimrProto::EReplyStatus TPDisk::ValidateRequest(TLogWrite *logWrite, TStringS
     }
 
     return NKikimrProto::OK;
+}
+
+void TPDisk::PrintValidationError(const TLogWrite *logWrite, IOutputStream& outErr) const {
+    if (logWrite->Signature.HasCommitRecord() && logWrite->CommitRecord.FirstLsnToKeep > logWrite->Lsn) {
+        outErr << " invalid commit record, CommitRecord.FirstLsnToKeep# " << logWrite->CommitRecord.FirstLsnToKeep
+            << " > Lsn# " << logWrite->Lsn << " Marker# BPD73";
+    }
 }
 
 void TPDisk::PrepareLogError(TLogWrite *logWrite, TStringStream& err, NKikimrProto::EReplyStatus status) {
@@ -3890,34 +3892,53 @@ void TPDisk::PrepareLogError(TLogWrite *logWrite, TStringStream& err, NKikimrPro
     YDB_LOG_P_LOG(PRI_ERROR, err.Str(),
         {"marker", "BPD01"});
 
-    logWrite->Result.Reset(new NPDisk::TEvLogResult(status,
+    logWrite->Result.emplace(status,
         GetStatusFlags(logWrite->Owner, logWrite->OwnerGroupType), err.Str(),
-        Keeper.GetLogChunkCount()));
+        Keeper.GetLogChunkCount());
     logWrite->Result->Headroom = Keeper.GetSpaceHeadroom(logWrite->Owner);
-    logWrite->Result->Results.push_back(NPDisk::TEvLogResult::TRecord(logWrite->Lsn, logWrite->Cookie));
+    logWrite->Result->Results.emplace_back(logWrite->Lsn, logWrite->Cookie);
 }
 
-NKikimrProto::EReplyStatus TPDisk::CheckOwnerAndRound(TRequestBase* req, TStringStream& err) {
+NKikimrProto::EReplyStatus TPDisk::CheckOwnerAndRound(const TRequestBase* req) const {
     const auto& ownerData = OwnerData[req->Owner];
 
     if (!IsOwnerUser(req->Owner)) {
         if (req->Owner == OwnerUnallocated && req->OwnerRound == 0) {
             return NKikimrProto::OK;
         }
-        err << "  ownerId# " << req->Owner << " < Begin# " << (ui32)OwnerBeginUser
-            << " or >= End# " << (ui32)OwnerEndUser << " Marker# BPD72";
         return NKikimrProto::ERROR;
     } else if (ownerData.VDiskId == TVDiskID::InvalidId) {
-        err << " request from unregistered ownerId# " << req->Owner;
         return NKikimrProto::INVALID_OWNER;
     } else if (ownerData.OwnerRound != req->OwnerRound) {
-        err << " ownerId# " << req->Owner
-            << " invalid OwnerRound, got# " << req->OwnerRound
-            << " expected# " << ownerData.OwnerRound;
         return NKikimrProto::INVALID_ROUND;
     }
 
     return NKikimrProto::OK;
+}
+
+void TPDisk::PrintOwnerAndRoundError(const TRequestBase* req, IOutputStream& err) const {
+    const TOwnerData& ownerData = OwnerData[req->Owner];
+
+    if (!IsOwnerUser(req->Owner)) {
+        if (req->Owner != OwnerUnallocated || req->OwnerRound != 0) {
+            err << "  ownerId# " << req->Owner << " < Begin# " << (ui32)OwnerBeginUser
+                << " or >= End# " << (ui32)OwnerEndUser << " Marker# BPD72";
+        }
+    } else if (ownerData.VDiskId == TVDiskID::InvalidId) {
+        err << " request from unregistered ownerId# " << req->Owner;
+    } else if (ownerData.OwnerRound != req->OwnerRound) {
+        err << " ownerId# " << req->Owner
+            << " invalid OwnerRound, got# " << req->OwnerRound
+            << " expected# " << ownerData.OwnerRound;
+    }
+}
+
+NKikimrProto::EReplyStatus TPDisk::CheckOwnerAndRound(const TRequestBase* req, IOutputStream& err) const {
+    const NKikimrProto::EReplyStatus status = CheckOwnerAndRound(req);
+    if (status != NKikimrProto::OK) {
+        PrintOwnerAndRoundError(req, err);
+    }
+    return status;
 }
 
 // Checks request validity, responds to and deletes non-valid requests
@@ -3925,11 +3946,22 @@ NKikimrProto::EReplyStatus TPDisk::CheckOwnerAndRound(TRequestBase* req, TString
 // Must be called under StateMutex
 // Returns is request valid and should be processed further
 bool TPDisk::PreprocessRequest(TRequestBase *request) {
-    TStringStream err;
-    err << PCtx->PDiskLogPrefix;
-
     // Advisory check, further code may ignore results
-    NKikimrProto::EReplyStatus errStatus = CheckOwnerAndRound(request, err);
+    const NKikimrProto::EReplyStatus ownerStatus = CheckOwnerAndRound(request);
+    NKikimrProto::EReplyStatus errStatus = ownerStatus;
+
+    // Most requests are valid and never need the text, so the stream is created only when there is something to report
+    std::optional<TStringStream> errStream;
+    auto err = [&]() -> TStringStream& {
+        if (!errStream) {
+            errStream.emplace();
+            *errStream << PCtx->PDiskLogPrefix;
+            if (ownerStatus != NKikimrProto::OK) {
+                PrintOwnerAndRoundError(request, *errStream);
+            }
+        }
+        return *errStream;
+    };
 
     YDB_LOG_P_LOG(PRI_DEBUG, "PreprocessRequest",
         {"marker", "BPD01"},
@@ -3952,17 +3984,17 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
             TLogRead &evLog = *static_cast<TLogRead*>(request);
             TOwnerData &ownerData = OwnerData[evLog.Owner];
             if (ownerData.HasReadTheWholeLog) {
-                err << "Can't read log for ownerId# " << evLog.Owner
+                err() << "Can't read log for ownerId# " << evLog.Owner
                     << " ownerRound# " << evLog.OwnerRound << ", owner has already read the log!";
                 errStatus = NKikimrProto::ERROR; // -> NOT OK
             }
 
             if (errStatus != NKikimrProto::OK) {
-                YDB_LOG_P_LOG(PRI_ERROR, err.Str(),
+                YDB_LOG_P_LOG(PRI_ERROR, err().Str(),
                     {"marker", "BPD01"});
-                auto result = MakeHolder<NPDisk::TEvReadLogResult>(errStatus, evLog.Position, evLog.Position, true,
-                        GetStatusFlags(evLog.Owner, evLog.OwnerGroupType), err.Str(), evLog.Owner);
-                PCtx->ActorSystem->Send(evLog.Sender, result.Release());
+                PCtx->ActorSystem->Send(evLog.Sender,
+                    NActors::NewEvent<NPDisk::TEvReadLogResult>(errStatus, evLog.Position, evLog.Position, true,
+                            GetStatusFlags(evLog.Owner, evLog.OwnerGroupType), err().Str(), evLog.Owner));
                 Mon.LogRead.CountResponse();
                 delete request;
                 return false;
@@ -3985,36 +4017,36 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
             *Mon.QueueBytes -= read->Size;
 
             if (errStatus != NKikimrProto::OK) {
-                err << "ReqId# " << read->ReqId.Id;
-                SendChunkReadError(read, err, errStatus);
+                err() << "ReqId# " << read->ReqId.Id;
+                SendChunkReadError(read, err(), errStatus);
                 return false;
             }
             if (read->ChunkIdx >= ChunkState.size()) {
-                err << "chunkIdx is too large (total# " << ChunkState.size() << ")";
-                SendChunkReadError(read, err, NKikimrProto::ERROR);
+                err() << "chunkIdx is too large (total# " << ChunkState.size() << ")";
+                SendChunkReadError(read, err(), NKikimrProto::ERROR);
                 return false;
             }
             TChunkState &state = ChunkState[read->ChunkIdx];
             if (!IsOwnerUser(state.OwnerId)) {
-                err << "chunk owned by the system";
-                SendChunkReadError(read, err, NKikimrProto::ERROR);
+                err() << "chunk owned by the system";
+                SendChunkReadError(read, err(), NKikimrProto::ERROR);
                 return false;
             }
             if (state.OwnerId != read->Owner) {
-                err << "chunk's real ownerId# " << state.OwnerId;
-                SendChunkReadError(read, err, NKikimrProto::ERROR);
+                err() << "chunk's real ownerId# " << state.OwnerId;
+                SendChunkReadError(read, err(), NKikimrProto::ERROR);
                 return false;
             }
             if (!readableAndWritable(state)) {
-                err << "chunk has unexpected CommitState# " << state.CommitState;
-                SendChunkReadError(read, err, NKikimrProto::ERROR);
+                err() << "chunk has unexpected CommitState# " << state.CommitState;
+                SendChunkReadError(read, err(), NKikimrProto::ERROR);
                 return false;
             }
             ui64 offset = 0;
             if (!ParseSectorOffset(Format, PCtx->ActorSystem, PCtx->PDiskId, read->Offset, read->Size,
                         read->FirstSector, read->LastSector, offset, PCtx->PDiskLogPrefix)) {
-                err << "invalid size# " << read->Size << " and offset# " << read->Offset;
-                SendChunkReadError(read, err, NKikimrProto::ERROR);
+                err() << "invalid size# " << read->Size << " and offset# " << read->Offset;
+                SendChunkReadError(read, err(), NKikimrProto::ERROR);
                 return false;
             }
             TOwnerData &ownerData = OwnerData[request->Owner];
@@ -4061,36 +4093,36 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
             const ui32 size = ev.PartsPtr ? ev.PartsPtr->ByteSize() : 0;
             *Mon.QueueBytes -= size;
             if (errStatus != NKikimrProto::OK) {
-                SendChunkWriteError(ev, err.Str(), errStatus);
+                SendChunkWriteError(ev, err().Str(), errStatus);
                 delete request;
                 return false;
             }
             if (!ev.PartsPtr) {
-                err << Sprintf("Can't write chunkIdx# %" PRIu32 " with null PartsPtr for ownerId# %"
+                err() << Sprintf("Can't write chunkIdx# %" PRIu32 " with null PartsPtr for ownerId# %"
                         PRIu32, (ui32)ev.ChunkIdx, (ui32)ev.Owner);
-                SendChunkWriteError(ev, err.Str(), NKikimrProto::ERROR);
+                SendChunkWriteError(ev, err().Str(), NKikimrProto::ERROR);
                 delete request;
                 return false;
             }
             if (ev.Offset % Format.GetAppendBlockSize() != 0) {
-                err << Sprintf("Can't write chunkIdx# %" PRIu32 " with not aligned offset# %" PRIu32 " ownerId# %"
+                err() << Sprintf("Can't write chunkIdx# %" PRIu32 " with not aligned offset# %" PRIu32 " ownerId# %"
                         PRIu32, ev.ChunkIdx, ev.Offset, (ui32)ev.Owner);
-                SendChunkWriteError(ev, err.Str(), NKikimrProto::ERROR);
+                SendChunkWriteError(ev, err().Str(), NKikimrProto::ERROR);
                 delete request;
                 return false;
             }
             if (ev.ChunkIdx > ChunkState.size()) {
-                err << Sprintf("Can't write chunk: chunkIdx# %" PRIu32
+                err() << Sprintf("Can't write chunk: chunkIdx# %" PRIu32
                         " is too large (total# %" PRIu32 ") ownerId# %" PRIu32,
                         (ui32)ev.ChunkIdx, (ui32)ChunkState.size(), (ui32)ev.Owner);
-                SendChunkWriteError(ev, err.Str(), NKikimrProto::ERROR);
+                SendChunkWriteError(ev, err().Str(), NKikimrProto::ERROR);
                 delete request;
                 return false;
             }
             if (ev.ChunkIdx == 0 && ev.PreformattedSectors) {
-                err << "Can't write preformatted sectors to a chunk allocated by the write: its nonce is unknown"
+                err() << "Can't write preformatted sectors to a chunk allocated by the write: its nonce is unknown"
                     << " ownerId# " << (ui32)ev.Owner;
-                SendChunkWriteError(ev, err.Str(), NKikimrProto::ERROR);
+                SendChunkWriteError(ev, err().Str(), NKikimrProto::ERROR);
                 delete request;
                 return false;
             }
@@ -4101,8 +4133,8 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
                 TVector<TChunkIdx> chunks = AllocateChunkForOwner(request, 1, allocError, false,
                     NKikimrBlobStorage::TPDiskSpaceColor::BLACK, nullptr, EAllocationPurpose::System);
                  if (chunks.empty()) {
-                     err << allocError;
-                     SendChunkWriteError(ev, err.Str(), NKikimrProto::OUT_OF_SPACE);
+                     err() << allocError;
+                     SendChunkWriteError(ev, err().Str(), NKikimrProto::OUT_OF_SPACE);
                      delete request;
                      return false;
                  } else {
@@ -4112,26 +4144,26 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
             }
             TChunkState &state = ChunkState[ev.ChunkIdx];
             if (state.OwnerId != ev.Owner) {
-                err << "Can't write chunkIdx# " << ev.ChunkIdx
+                err() << "Can't write chunkIdx# " << ev.ChunkIdx
                     << " chunk is owner by another owner."
                     << " chunk's owner# " << state.OwnerId
                     << " request's owner# " << ev.Owner;
-                SendChunkWriteError(ev, err.Str(), NKikimrProto::ERROR);
+                SendChunkWriteError(ev, err().Str(), NKikimrProto::ERROR);
                 delete request;
                 return false;
             }
             if (!IsOwnerUser(state.OwnerId)) {
-                err << "Can't write chunkIdx# " << ev.ChunkIdx
+                err() << "Can't write chunkIdx# " << ev.ChunkIdx
                     << " destination chunk is owned by the system! ownerId# " << ev.Owner;
-                SendChunkWriteError(ev, err.Str(), NKikimrProto::ERROR);
+                SendChunkWriteError(ev, err().Str(), NKikimrProto::ERROR);
                 delete request;
                 return false;
             }
             if (!readableAndWritable(state)) {
-                err << "Can't write chunkIdx# " << ev.ChunkIdx
+                err() << "Can't write chunkIdx# " << ev.ChunkIdx
                     << " destination chunk has CommitState# " << state.CommitState
                     << " ownerId# " << ev.Owner;
-                SendChunkWriteError(ev, err.Str(), NKikimrProto::ERROR);
+                SendChunkWriteError(ev, err().Str(), NKikimrProto::ERROR);
                 delete request;
                 return false;
             }
@@ -4160,10 +4192,10 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
                     problem = "first sector nonce does not match the chunk";
                 }
                 if (problem) {
-                    err << "Can't write preformatted sectors to chunkIdx# " << ev.ChunkIdx
+                    err() << "Can't write preformatted sectors to chunkIdx# " << ev.ChunkIdx
                         << ": " << problem << " offset# " << ev.Offset << " size# " << part.second
                         << " firstSectorNonce# " << ev.FirstSectorNonce << " ownerId# " << (ui32)ev.Owner;
-                    SendChunkWriteError(ev, err.Str(), NKikimrProto::ERROR);
+                    SendChunkWriteError(ev, err().Str(), NKikimrProto::ERROR);
                     delete request;
                     return false;
                 }
@@ -4179,7 +4211,7 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
             request->JobKind = NSchLab::JobKindWrite;
             ev.ChunkEncrypted = !Format.IsPlainDataChunks();
 
-            auto result = std::make_unique<TEvChunkWriteResult>(NKikimrProto::OK, ev.ChunkIdx, ev.Cookie,
+            auto result = NActors::MakeEventUnique<TEvChunkWriteResult>(NKikimrProto::OK, ev.ChunkIdx, ev.Cookie,
                         GetStatusFlags(ev.Owner, ev.OwnerGroupType), TString());
             result->Headroom = Keeper.GetSpaceHeadroom(ev.Owner);
 
@@ -4189,7 +4221,7 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
                 --state.OperationsInProgress;
                 --inFlight->ChunkWrites;
             };
-            ev.Completion = MakeHolder<TCompletionChunkWrite>(ev.Sender, result.release(), &Mon, PCtx->PDiskId,
+            ev.Completion = std::make_unique<TCompletionChunkWrite>(ev.Sender, std::move(result), &Mon, PCtx->PDiskId,
                     ev.CreationTime, ev.TotalSize, ev.PriorityClass, std::move(onDestroy), ev.ReqId,
                     ev.Span.CreateChild(TWilson::PDiskBasic, "PDisk.CompletionChunkWrite"));
             ev.Completion->Parts = ev.PartsPtr;
@@ -4198,9 +4230,14 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
         }
         case ERequestType::RequestChunkReadRaw: {
             auto& ev = *static_cast<TChunkReadRaw*>(request);
+            if (errStatus != NKikimrProto::OK) {
+                PCtx->ActorSystem->Send(ev.Sender, NActors::NewEvent<TEvChunkReadRawResult>(errStatus, err().Str()), 0, ev.Cookie);
+                delete request;
+                return false;
+            }
 
             auto errorPrefix = [&] {
-                return std::ref(err
+                return std::ref(err()
                     << "Can't raw-read Owner# " << (int)ev.Owner
                     << " ChunkIdx# " << ev.ChunkIdx
                     << " Offset# " << ev.Offset
@@ -4214,6 +4251,8 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
                 errorPrefix() << "unaligned size";
             } else if (!ev.Size) {
                 errorPrefix() << "zero size";
+            } else if (ev.Offset > Format.ChunkSize || ev.Size > Format.ChunkSize - ev.Offset) {
+                errorPrefix() << "request goes past the end of the chunk";
             } else if (!ev.ChunkIdx || ChunkState.size() <= ev.ChunkIdx) {
                 errorPrefix() << "incorrect chunk index";
             } else if (TChunkState& state = ChunkState[ev.ChunkIdx]; state.OwnerId != ev.Owner) {
@@ -4240,15 +4279,20 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
                 return false;
             }
 
-            PCtx->ActorSystem->Send(ev.Sender, new TEvChunkReadRawResult(NKikimrProto::ERROR, err.Str()), ev.Cookie);
+            PCtx->ActorSystem->Send(ev.Sender, NActors::NewEvent<TEvChunkReadRawResult>(NKikimrProto::ERROR, err().Str()), 0, ev.Cookie);
             delete request;
             return false;
         }
         case ERequestType::RequestChunkWriteRaw: {
             auto& ev = *static_cast<TChunkWriteRaw*>(request);
+            if (errStatus != NKikimrProto::OK) {
+                PCtx->ActorSystem->Send(ev.Sender, NActors::NewEvent<TEvChunkWriteRawResult>(errStatus, err().Str()), 0, ev.Cookie);
+                delete request;
+                return false;
+            }
 
             auto errorPrefix = [&] {
-                return std::ref(err
+                return std::ref(err()
                     << "Can't raw-write Owner# " << (int)ev.Owner
                     << " ChunkIdx# " << ev.ChunkIdx
                     << " Offset# " << ev.Offset
@@ -4262,6 +4306,8 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
                 errorPrefix() << "unaligned size";
             } else if (!ev.Data.size()) {
                 errorPrefix() << "zero size";
+            } else if (ev.Offset > Format.ChunkSize || ev.Data.size() > Format.ChunkSize - ev.Offset) {
+                errorPrefix() << "request goes past the end of the chunk";
             } else if (!ev.ChunkIdx || ChunkState.size() <= ev.ChunkIdx) {
                 errorPrefix() << "incorrect chunk index";
             } else if (TChunkState& state = ChunkState[ev.ChunkIdx]; state.OwnerId != ev.Owner) {
@@ -4298,7 +4344,7 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
                 return false;
             }
 
-            PCtx->ActorSystem->Send(ev.Sender, new TEvChunkWriteRawResult(NKikimrProto::ERROR, err.Str()), ev.Cookie);
+            PCtx->ActorSystem->Send(ev.Sender, NActors::NewEvent<TEvChunkWriteRawResult>(NKikimrProto::ERROR, err().Str()), 0, ev.Cookie);
             delete request;
             return false;
         }
@@ -4320,11 +4366,14 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
             });
 
             if (errStatus == NKikimrProto::OK) {
-                errStatus = ValidateRequest(log, err);
+                errStatus = ValidateRequest(log);
+                if (errStatus != NKikimrProto::OK) {
+                    PrintValidationError(log, err());
+                }
             }
             if (errStatus != NKikimrProto::OK) {
                 log->SetOwnerGroupType(true);
-                PrepareLogError(log, err, errStatus);
+                PrepareLogError(log, err(), errStatus);
                 break; // Reply even for invalid TLogWrite should be sent from completion thread, so allow request to pass further
             }
 
@@ -4347,11 +4396,10 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
         {
             TCheckSpace &ev = *static_cast<TCheckSpace*>(request);
             if (errStatus != NKikimrProto::OK) {
-                YDB_LOG_P_LOG(PRI_ERROR, err.Str(),
+                YDB_LOG_P_LOG(PRI_ERROR, err().Str(),
                     {"marker", "BPD01"});
-                THolder<NPDisk::TEvCheckSpaceResult> result(new NPDisk::TEvCheckSpaceResult(errStatus,
-                            GetStatusFlags(ev.Owner, ev.OwnerGroupType), 0, 0, 0, 0, 0u, 0, err.Str()));
-                PCtx->ActorSystem->Send(ev.Sender, result.Release());
+                PCtx->ActorSystem->Send(ev.Sender, NActors::NewEvent<NPDisk::TEvCheckSpaceResult>(errStatus,
+                            GetStatusFlags(ev.Owner, ev.OwnerGroupType), 0, 0, 0, 0, 0u, 0, err().Str()));
                 Mon.CheckSpace.CountResponse();
                 delete request;
                 return false;
@@ -4363,9 +4411,8 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
         {
             THarakiri &ev = *static_cast<THarakiri*>(request);
             if (errStatus != NKikimrProto::OK) {
-                THolder<NPDisk::TEvHarakiriResult> result(new NPDisk::TEvHarakiriResult(errStatus,
-                            GetStatusFlags(ev.Owner, ev.OwnerGroupType), err.Str()));
-                PCtx->ActorSystem->Send(ev.Sender, result.Release());
+                PCtx->ActorSystem->Send(ev.Sender, NActors::NewEvent<NPDisk::TEvHarakiriResult>(errStatus,
+                            GetStatusFlags(ev.Owner, ev.OwnerGroupType), err().Str()));
                 Mon.Harakiri.CountResponse();
                 delete request;
                 return false;
@@ -4377,12 +4424,11 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
         {
             TSlay &ev = *static_cast<TSlay*>(request);
             if (ev.VDiskId == TVDiskID::InvalidId) {
-                YDB_LOG_P_LOG(PRI_ERROR, err.Str(),
+                YDB_LOG_P_LOG(PRI_ERROR, err().Str(),
                     {"marker", "BPD01"});
-                THolder<NPDisk::TEvSlayResult> result(new NPDisk::TEvSlayResult(NKikimrProto::ERROR,
+                PCtx->ActorSystem->Send(ev.Sender, NActors::NewEvent<NPDisk::TEvSlayResult>(NKikimrProto::ERROR,
                             GetStatusFlags(ev.Owner, ev.OwnerGroupType),
-                            ev.VDiskId, ev.SlayOwnerRound, ev.PDiskId, ev.VSlotId, err.Str()));
-                PCtx->ActorSystem->Send(ev.Sender, result.Release());
+                            ev.VDiskId, ev.SlayOwnerRound, ev.PDiskId, ev.VSlotId, err().Str()));
                 Mon.YardSlay.CountResponse();
                 delete request;
                 return false;
@@ -4394,11 +4440,10 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
             TChunkReserve &ev = *static_cast<TChunkReserve*>(request);
 
             if (errStatus != NKikimrProto::OK) {
-                YDB_LOG_P_LOG(PRI_ERROR, err.Str(),
+                YDB_LOG_P_LOG(PRI_ERROR, err().Str(),
                     {"marker", "BPD01"});
-                THolder<NPDisk::TEvChunkReserveResult> result(new NPDisk::TEvChunkReserveResult(errStatus,
-                            GetStatusFlags(ev.Owner, ev.OwnerGroupType), err.Str()));
-                PCtx->ActorSystem->Send(ev.Sender, result.Release(), 0, ev.Cookie);
+                PCtx->ActorSystem->Send(ev.Sender, NActors::NewEvent<NPDisk::TEvChunkReserveResult>(errStatus,
+                            GetStatusFlags(ev.Owner, ev.OwnerGroupType), err().Str()), 0, ev.Cookie);
                 Mon.ChunkReserve.CountResponse();
                 delete request;
                 return false;
@@ -4415,16 +4460,16 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
         {
             TYardControl &ev = *static_cast<TYardControl*>(request);
             if (ev.Action == NPDisk::TEvYardControl::ActionPause) {
-                PCtx->ActorSystem->Send(ev.Sender, new NPDisk::TEvYardControlResult(NKikimrProto::OK, ev.Cookie, TString()));
+                PCtx->ActorSystem->Send(ev.Sender, NActors::NewEvent<NPDisk::TEvYardControlResult>(NKikimrProto::OK, ev.Cookie, TString()));
                 Mon.YardControl.CountResponse();
                 IsQueuePaused = true;
                 delete request;
                 return false; // OK
             }
-            err << " Can't process yard control Action " << (ui32)ev.Action;
-            YDB_LOG_P_LOG(PRI_ERROR, err.Str(),
+            err() << " Can't process yard control Action " << (ui32)ev.Action;
+            YDB_LOG_P_LOG(PRI_ERROR, err().Str(),
                 {"marker", "BPD01"});
-            PCtx->ActorSystem->Send(ev.Sender, new NPDisk::TEvYardControlResult(NKikimrProto::ERROR, ev.Cookie, err.Str()));
+            PCtx->ActorSystem->Send(ev.Sender, NActors::NewEvent<NPDisk::TEvYardControlResult>(NKikimrProto::ERROR, ev.Cookie, err().Str()));
             Mon.YardControl.CountResponse();
             delete request;
             return false;
@@ -4705,14 +4750,14 @@ void TPDisk::ProcessPausedQueue() {
                 break;
             }
             if (ev->Action == NPDisk::TEvYardControl::ActionResume) {
-                PCtx->ActorSystem->Send(ev->Sender, new NPDisk::TEvYardControlResult(NKikimrProto::OK, ev->Cookie,
+                PCtx->ActorSystem->Send(ev->Sender, NActors::NewEvent<NPDisk::TEvYardControlResult>(NKikimrProto::OK, ev->Cookie,
                             TString()));
                 Mon.YardControl.CountResponse();
                 delete ev;
                 continue;
             }
             if (ev->Action == NPDisk::TEvYardControl::ActionStep) {
-                PCtx->ActorSystem->Send(ev->Sender, new NPDisk::TEvYardControlResult(NKikimrProto::OK, ev->Cookie,
+                PCtx->ActorSystem->Send(ev->Sender, NActors::NewEvent<NPDisk::TEvYardControlResult>(NKikimrProto::OK, ev->Cookie,
                             TString()));
                 Mon.YardControl.CountResponse();
                 delete ev;
@@ -4798,13 +4843,13 @@ void TPDisk::EnqueueAll() {
                         break;
                     case NPDisk::TEvYardControl::ActionStep:
                         PausedQueue.push_back(request);
-                        PCtx->ActorSystem->Send(evControl.Sender, new NPDisk::TEvYardControlResult(
+                        PCtx->ActorSystem->Send(evControl.Sender, NActors::NewEvent<NPDisk::TEvYardControlResult>(
                             NKikimrProto::OK, evControl.Cookie, TString()));
                         Mon.YardControl.CountResponse();
                         break;
                     case NPDisk::TEvYardControl::ActionResume:
                     {
-                        PCtx->ActorSystem->Send(evControl.Sender, new NPDisk::TEvYardControlResult(
+                        PCtx->ActorSystem->Send(evControl.Sender, NActors::NewEvent<NPDisk::TEvYardControlResult>(
                             NKikimrProto::OK, evControl.Cookie, TString()));
                         Mon.YardControl.CountResponse();
                         delete request;
@@ -5180,6 +5225,7 @@ bool TPDisk::HandleReadOnlyIfWrite(TRequestBase *request) {
         case ERequestType::RequestStopDevice:
         case ERequestType::RequestReadMetadata:
         case ERequestType::RequestInitialReadMetadataResult:
+        case ERequestType::RequestWriteMetadataResult:
         case ERequestType::RequestUndelivered:
         case ERequestType::RequestNop:
         case ERequestType::RequestConfigureScheduler:
@@ -5194,7 +5240,7 @@ bool TPDisk::HandleReadOnlyIfWrite(TRequestBase *request) {
         // Can't be processed in read-only mode.
         case ERequestType::RequestLogWrite: {
             TLogWrite &req = *static_cast<TLogWrite*>(request);
-            NPDisk::TEvLogResult* result = new NPDisk::TEvLogResult(NKikimrProto::CORRUPTED, 0, errorReason, 0);
+            NPDisk::TEvLogResult* result = NActors::NewEvent<NPDisk::TEvLogResult>(NKikimrProto::CORRUPTED, 0, errorReason, 0);
             result->Results.push_back(NPDisk::TEvLogResult::TRecord(req.Lsn, req.Cookie));
             PCtx->ActorSystem->Send(sender, result);
             req.Replied = true;
@@ -5206,38 +5252,40 @@ bool TPDisk::HandleReadOnlyIfWrite(TRequestBase *request) {
             return true;
         }
         case ERequestType::RequestChunkReserve:
-            PCtx->ActorSystem->Send(sender, new NPDisk::TEvChunkReserveResult(NKikimrProto::CORRUPTED, 0, errorReason), 0, request->Cookie);
+            PCtx->ActorSystem->Send(sender, NActors::NewEvent<NPDisk::TEvChunkReserveResult>(NKikimrProto::CORRUPTED, 0, errorReason), 0, request->Cookie);
             return true;
         case ERequestType::RequestChunkLock:
-            PCtx->ActorSystem->Send(sender, new NPDisk::TEvChunkLockResult(NKikimrProto::CORRUPTED, {}, 0, errorReason));
+            PCtx->ActorSystem->Send(sender, NActors::NewEvent<NPDisk::TEvChunkLockResult>(NKikimrProto::CORRUPTED, TVector<NKikimr::TChunkIdx>{}, 0, errorReason));
             return true;
         case ERequestType::RequestChunkUnlock:
-            PCtx->ActorSystem->Send(sender, new NPDisk::TEvChunkUnlockResult(NKikimrProto::CORRUPTED, 0, errorReason));
+            PCtx->ActorSystem->Send(sender, NActors::NewEvent<NPDisk::TEvChunkUnlockResult>(NKikimrProto::CORRUPTED, 0, errorReason));
             return true;
         case ERequestType::RequestChunkForget:
-            PCtx->ActorSystem->Send(sender, new NPDisk::TEvChunkForgetResult(NKikimrProto::CORRUPTED, 0, errorReason),
+            PCtx->ActorSystem->Send(sender, NActors::NewEvent<NPDisk::TEvChunkForgetResult>(NKikimrProto::CORRUPTED, 0, errorReason),
                 0, static_cast<TChunkForget*>(request)->IsDDisk ? request->Cookie : 0);
             return true;
         case ERequestType::RequestHarakiri:
-            PCtx->ActorSystem->Send(sender, new NPDisk::TEvHarakiriResult(NKikimrProto::CORRUPTED, 0, errorReason));
+            PCtx->ActorSystem->Send(sender, NActors::NewEvent<NPDisk::TEvHarakiriResult>(NKikimrProto::CORRUPTED, 0, errorReason));
             return true;
         case ERequestType::RequestYardSlay: {
             TSlay &req = *static_cast<TSlay*>(request);
             // We send NOTREADY, since BSController can't handle CORRUPTED or ERROR.
             // If for some reason the disk will become *not* read-only, the request will be retried and VDisk will be slain.
             // If not, we will be retrying the request until the disk is replaced during maintenance.
-            PCtx->ActorSystem->Send(sender, new NPDisk::TEvSlayResult(NKikimrProto::NOTREADY, 0,
+            PCtx->ActorSystem->Send(sender, NActors::NewEvent<NPDisk::TEvSlayResult>(NKikimrProto::NOTREADY, 0,
                         req.VDiskId, req.SlayOwnerRound, req.PDiskId, req.VSlotId, errorReason));
             return true;
         }
 
         case ERequestType::RequestChunkWriteRaw:
-            PCtx->ActorSystem->Send(sender, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::CORRUPTED, errorReason), 0,
+            PCtx->ActorSystem->Send(sender, NActors::NewEvent<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::CORRUPTED, errorReason), 0,
                 request->Cookie);
             return true;
 
         case ERequestType::RequestWriteMetadata:
-        case ERequestType::RequestWriteMetadataResult:
+            request->Abort(PCtx->ActorSystem);
+            return true;
+
         case ERequestType::RequestTryTrimChunk:
         case ERequestType::RequestReleaseChunks:
         case ERequestType::RequestChunkWritePiece:
@@ -5328,13 +5376,13 @@ void TPDisk::ProgressShredState() {
                 } else {
                     if (data.LastShredGeneration < ShredGeneration) {
                         std::vector<TChunkIdx> chunksToShred;
-                        THolder<TEvPreShredCompactVDisk> compactRequest(new TEvPreShredCompactVDisk(ShredGeneration));
+                        auto compactRequest = NActors::MakeEventUnique<TEvPreShredCompactVDisk>(ShredGeneration);
                         YDB_LOG_DEBUG_CTX_COMP(*PCtx->ActorSystem, NKikimrServices::BS_PDISK_SHRED, "Sends compact request",
                             {"PDisk", PCtx->PDiskId},
                             {"toVDisk", data.VDiskId},
                             {"ownerId", ownerId},
                             {"request", compactRequest->ToString()});
-                        PCtx->ActorSystem->Send(new IEventHandle(data.CutLogId, PCtx->PDiskActor, compactRequest.Release()));
+                        PCtx->ActorSystem->Send(IEventHandle::Create(data.CutLogId, PCtx->PDiskActor, compactRequest.release()));
                         data.LastShredGeneration = ShredGeneration;
                         data.ShredState = TOwnerData::VDISK_SHRED_STATE_COMPACT_REQUESTED;
                     }
@@ -5455,13 +5503,13 @@ void TPDisk::ProgressShredState() {
                         }
                     }
                     if (chunksToShred.size() > 0) {
-                            THolder<TEvShredVDisk> shredRequest(new TEvShredVDisk(ShredGeneration, chunksToShred));
+                            auto shredRequest = NActors::MakeEventUnique<TEvShredVDisk>(ShredGeneration, chunksToShred);
                             YDB_LOG_DEBUG_CTX_COMP(*PCtx->ActorSystem, NKikimrServices::BS_PDISK_SHRED, "Sends shred request",
                                 {"PDisk", PCtx->PDiskId},
                                 {"toVDisk", data.VDiskId},
                                 {"ownerId", ownerId},
                                 {"request", shredRequest->ToString()});
-                        PCtx->ActorSystem->Send(new IEventHandle(data.CutLogId, PCtx->PDiskActor, shredRequest.Release()));
+                        PCtx->ActorSystem->Send(IEventHandle::Create(data.CutLogId, PCtx->PDiskActor, shredRequest.release()));
                         data.ShredState = TOwnerData::VDISK_SHRED_STATE_SHRED_REQUESTED;
                         data.LastShredGeneration = ShredGeneration;
                     } else {
@@ -5531,15 +5579,16 @@ void TPDisk::ProgressShredState() {
                     {"shredGeneration", ShredGeneration},
                     {"shredState", (ui32)ShredState});
                 // Send/schedule a request to retry
-                THolder<TCompletionEventSender> completion(new TCompletionEventSender(this, PCtx->PDiskActor, new NPDisk::TEvContinueShred()));
-                if (ReleaseUnusedLogChunks(completion.Get())) {
+                auto completion = std::make_unique<TCompletionEventSender>(
+                    this, PCtx->PDiskActor, NActors::MakeEventUnique<NPDisk::TEvContinueShred>());
+                if (ReleaseUnusedLogChunks(completion.get())) {
                     ContinueShredsInFlight++;
-                    WriteSysLogRestorePoint(completion.Release(), TReqId(TReqId::ShredPDisk, 0), {});
+                    WriteSysLogRestorePoint(completion.release(), TReqId(TReqId::ShredPDisk, 0), {});
                 } else {
                     // No unused chunks released, try to continue
                     if (ContinueShredsInFlight == 0) {
                         ContinueShredsInFlight++;
-                        PCtx->ActorSystem->Send(new IEventHandle(PCtx->PDiskActor, PCtx->PDiskActor, new TEvContinueShred(), 0, 0));
+                        PCtx->ActorSystem->Send(IEventHandle::Create(PCtx->PDiskActor, PCtx->PDiskActor, NActors::NewEvent<TEvContinueShred>(), 0, 0));
                     }
                 }
                 return;
@@ -5578,7 +5627,7 @@ void TPDisk::ProgressShredState() {
                         {"shredGeneration", ShredGeneration});
                     ContinueShredsInFlight++;
                     PCtx->ActorSystem->Schedule(TDuration::MilliSeconds(50),
-                            new IEventHandle(PCtx->PDiskActor, PCtx->PDiskActor, new TEvContinueShred(), 0, 0));
+                            IEventHandle::Create(PCtx->PDiskActor, PCtx->PDiskActor, NActors::NewEvent<TEvContinueShred>(), 0, 0));
                     return;
                 }
             }
@@ -5596,7 +5645,7 @@ void TPDisk::ProgressShredState() {
             {"atPDisk", PCtx->PDiskId},
             {"shredGeneration", ShredGeneration});
         for (auto& [requester, cookie] : ShredRequesters) {
-            PCtx->ActorSystem->Send(new IEventHandle(requester, PCtx->PDiskActor, new TEvShredPDiskResult(
+            PCtx->ActorSystem->Send(IEventHandle::Create(requester, PCtx->PDiskActor, NActors::NewEvent<TEvShredPDiskResult>(
                 NKikimrProto::OK, ShredGeneration, ""), 0, cookie));
         }
         ShredRequesters.clear();
@@ -5622,7 +5671,7 @@ void TPDisk::ProcessShredPDisk(TShredPDisk& request) {
     TGuard<TMutex> guard(StateMutex);
     if (request.ShredGeneration < ShredGeneration) {
         guard.Release();
-        PCtx->ActorSystem->Send(new IEventHandle(request.Sender, PCtx->PDiskActor, new TEvShredPDiskResult(
+        PCtx->ActorSystem->Send(IEventHandle::Create(request.Sender, PCtx->PDiskActor, NActors::NewEvent<TEvShredPDiskResult>(
             NKikimrProto::RACE, request.ShredGeneration, "A shred request with a higher generation is already in progress"),
             0, request.Cookie));
         return;
@@ -5630,7 +5679,7 @@ void TPDisk::ProcessShredPDisk(TShredPDisk& request) {
     if (request.ShredGeneration == ShredGeneration) {
         if (ShredState != EShredStateFailed) {
             if (ShredState == EShredStateFinished) {
-                PCtx->ActorSystem->Send(new IEventHandle(request.Sender, PCtx->PDiskActor, new TEvShredPDiskResult(
+                PCtx->ActorSystem->Send(IEventHandle::Create(request.Sender, PCtx->PDiskActor, NActors::NewEvent<TEvShredPDiskResult>(
                     NKikimrProto::OK, request.ShredGeneration, "A shred request with this generation is already complete"), 0,
                     request.Cookie));
             }
@@ -5651,7 +5700,7 @@ void TPDisk::ProcessShredPDisk(TShredPDisk& request) {
     // ShredGeneration > request.ShredGeneration
     if (ShredRequesters.size() > 0) {
         for (auto& [requester, cookie] : ShredRequesters) {
-            PCtx->ActorSystem->Send(new IEventHandle(requester, PCtx->PDiskActor, new TEvShredPDiskResult(
+            PCtx->ActorSystem->Send(IEventHandle::Create(requester, PCtx->PDiskActor, NActors::NewEvent<TEvShredPDiskResult>(
                 NKikimrProto::RACE, request.ShredGeneration, "A shred request with a higher generation is received"), 0,
                 cookie));
         }
@@ -5716,7 +5765,7 @@ void TPDisk::ProcessPreShredCompactVDiskResult(TPreShredCompactVDiskResult& requ
                 << " replied with PreShredCompactVDiskResult status# " << request.Status
                 << " and ErrorReason# " << request.ErrorReason;
             YDB_LOG_ERROR_CTX_COMP(*PCtx->ActorSystem, NKikimrServices::BS_PDISK_SHRED, str.Str());
-            PCtx->ActorSystem->Send(new IEventHandle(requester, PCtx->PDiskActor, new TEvShredPDiskResult(
+            PCtx->ActorSystem->Send(IEventHandle::Create(requester, PCtx->PDiskActor, NActors::NewEvent<TEvShredPDiskResult>(
                 NKikimrProto::ERROR, request.ShredGeneration, str.Str()), 0, cookie));
         }
         ShredRequesters.clear();
@@ -5775,7 +5824,7 @@ void TPDisk::ProcessShredVDiskResult(TShredVDiskResult& request) {
                 << " replied with status# " << request.Status
                 << " and ErrorReason# " << request.ErrorReason;
             YDB_LOG_ERROR_CTX_COMP(*PCtx->ActorSystem, NKikimrServices::BS_PDISK_SHRED, str.Str());
-            PCtx->ActorSystem->Send(new IEventHandle(requester, PCtx->PDiskActor, new TEvShredPDiskResult(
+            PCtx->ActorSystem->Send(IEventHandle::Create(requester, PCtx->PDiskActor, NActors::NewEvent<TEvShredPDiskResult>(
                 NKikimrProto::ERROR, request.ShredGeneration, str.Str()), 0, cookie));
         }
         ShredRequesters.clear();

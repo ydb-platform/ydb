@@ -1,5 +1,9 @@
 #include "yt_codec_io.h"
 
+#include <yt/cpp/mapreduce/interface/io.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/errors.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
+
 #include <yql/essentials/public/result_format/yql_restricted_yson.h>
 #include <yql/essentials/public/udf/arrow/args_dechunker.h>
 #include <yql/essentials/providers/common/codec/arrow/yql_codec_buf_input_stream.h>
@@ -41,6 +45,7 @@
 #include <util/system/mutex.h>
 #include <util/system/thread.h>
 #include <util/stream/file.h>
+#include <util/stream/holder.h>
 
 #include <arrow/ipc/writer.h>
 #include <arrow/ipc/reader.h>
@@ -495,6 +500,11 @@ public:
     }
 
     void Finish() override {
+        if (OnRecordBoundaryCallback_) {
+            // TOutputBuf has flushed all bytes. An exact block boundary can leave
+            // the final Skiff row-end marker in an otherwise empty codec buffer.
+            OnRecordBoundaryCallback_();
+        }
         Target_.Finish();
         Finished_ = true;
     }
@@ -2216,7 +2226,8 @@ TMkqlWriterImpl::TOutput::TOutput(IOutputStream& stream, size_t blockCount, size
 {
 }
 
-TMkqlWriterImpl::TOutput::TOutput(NYT::TRawTableWriterPtr stream, size_t blockSize, NKikimr::NMiniKQL::TStatTimer& timerWrite)
+TMkqlWriterImpl::TOutput::TOutput(NYT::TRawTableWriterPtr stream, size_t blockSize,
+    NKikimr::NMiniKQL::TStatTimer& timerWrite)
     : Writer_(MakeBlockWriter(*stream, 0, blockSize))
     , Buf_(*Writer_, &timerWrite)
 {
@@ -2248,9 +2259,10 @@ TMkqlWriterImpl::TMkqlWriterImpl(const TVector<NYT::TRawTableWriterPtr>& streams
     }
 }
 
-TMkqlWriterImpl::TMkqlWriterImpl(NYT::TRawTableWriterPtr stream, size_t blockSize)
+TMkqlWriterImpl::TMkqlWriterImpl(NYT::TRawTableWriterPtr stream, size_t blockSize, ERawWriterMode mode)
     : TimerEncode_(OutputEncodeTime)
     , TimerWrite_(OutputWriteTime)
+    , RpcStream_(mode == ERawWriterMode::RpcSkiff ? stream : NYT::TRawTableWriterPtr{})
 {
     Outputs_.push_back(MakeHolder<TOutput>(stream, blockSize, TimerWrite_));
 }
@@ -2333,7 +2345,25 @@ void TMkqlWriterImpl::SetSpecs(const TMkqlIOSpecs& specs, const TVector<TString>
     }
 }
 
-void TMkqlWriterImpl::AddRow(const NUdf::TUnboxedValuePod row) {
+void TMkqlWriterImpl::CheckRpcWriteError() const {
+    if (RpcWriteError_) {
+        std::rethrow_exception(RpcWriteError_);
+    }
+}
+
+void TMkqlWriterImpl::AbortFailedRpcWrite() noexcept {
+    if (RpcStream_ && !RpcWriteError_) {
+        RpcWriteError_ = std::current_exception();
+        try {
+            RpcStream_->Abort();
+        } catch (...) {
+            // Keep the write error primary even though the raw interface can throw.
+        }
+    }
+}
+
+void TMkqlWriterImpl::AddRow(const NUdf::TUnboxedValuePod row) try {
+    CheckRpcWriteError();
     const auto guard = Guard<TStatTimer>(TimerEncode_);
     if (Encoders_.size() == 1U) {
         Encoders_.front()->EncodeNext(row);
@@ -2354,9 +2384,13 @@ void TMkqlWriterImpl::AddRow(const NUdf::TUnboxedValuePod row) {
             throw TMemoryLimitExceededException();
         }
     }
+} catch (...) {
+    AbortFailedRpcWrite();
+    throw;
 }
 
-void TMkqlWriterImpl::AddFlatRow(const NUdf::TUnboxedValuePod* row) {
+void TMkqlWriterImpl::AddFlatRow(const NUdf::TUnboxedValuePod* row) try {
+    CheckRpcWriteError();
     YQL_ENSURE(Encoders_.size() == 1U, "Expected single table.");
     const auto guard = Guard<TStatTimer>(TimerEncode_);
     Encoders_.front()->EncodeNext(row);
@@ -2369,13 +2403,20 @@ void TMkqlWriterImpl::AddFlatRow(const NUdf::TUnboxedValuePod* row) {
             throw TMemoryLimitExceededException();
         }
     }
+} catch (...) {
+    AbortFailedRpcWrite();
+    throw;
 }
 
-void TMkqlWriterImpl::Finish() {
+void TMkqlWriterImpl::Finish() try {
+    CheckRpcWriteError();
     if (!IsFinished_) {
         IsFinished_ = true;
         DoFinish(false);
     }
+} catch (...) {
+    AbortFailedRpcWrite();
+    throw;
 }
 
 void TMkqlWriterImpl::Abort() {
@@ -2403,11 +2444,47 @@ void TMkqlWriterImpl::Report() {
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+TMkqlInput::TMkqlInput(THolder<IInputStream> input)
+    : Input_(std::move(input))
+{
+    Y_ENSURE(Input_, "Missing MKQL input stream");
+}
+
+bool TMkqlInput::Retry(const TMaybe<ui32>&, const TMaybe<ui64>&, const std::exception_ptr&) {
+    return false;
+}
+
+void TMkqlInput::ResetRetries() {
+}
+
+bool TMkqlInput::HasRangeIndices() const {
+    return false;
+}
+
+void TMkqlInput::Abort() {
+    Aborted_ = true;
+}
+
+bool TMkqlInput::IsAborted() const {
+    return Aborted_;
+}
+
+size_t TMkqlInput::DoRead(void* buf, size_t len) {
+    if (IsAborted()) {
+        ythrow NYT::TInputStreamAbortedError() << "Stream was aborted";
+    }
+    const auto count = Input_->Read(buf, len);
+    if (IsAborted()) {
+        ythrow NYT::TInputStreamAbortedError() << "Stream was aborted";
+    }
+    return count;
+}
+
 THolder<IInputStream> MakeStringInput(const TString& str, bool decompress) {
     if (decompress) {
-        return MakeHolder<THoldingStream<TBrotliDecompress, TStringInput>>(MakeHolder<TStringInput>(str));
+        return MakeHolder<THoldingStream<TBrotliDecompress, TStringStream>>(MakeHolder<TStringStream>(str));
     } else {
-        return MakeHolder<TStringInput>(str);
+        return MakeHolder<TStringStream>(str);
     }
 }
 

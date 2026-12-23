@@ -4,10 +4,12 @@
 #include <ydb/core/persqueue/public/write_meta/write_meta.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/persqueue/counter_time_keeper/counter_time_keeper.h>
+#include <ydb/public/lib/base/msgbus_status.h>
 
 #include <utility>
 
 #include <util/generic/strbuf.h>
+#include <util/string/builder.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT Service
 
@@ -93,7 +95,7 @@ TConsumerBatchProcessor::TConsumerBatchProcessor(ui64 tabletId, const NActors::T
     , LogPrefix_(YDB_LOG_CREATE_MESSAGE(
         {"consumer", User}))
 {
-    BatchCutters.emplace(static_cast<int>(Ydb::Topic::CODEC_KAFKA_BATCH) - 1, MakeHolder<TKafkaBatchCutter>());
+    BatchCutters.emplace(static_cast<int>(Ydb::Topic::CODEC_BATCH_KAFKA) - 1, MakeHolder<TKafkaBatchCutter>());
 }
 
 const TStructuredMessage& TConsumerBatchProcessor::GetLogPrefix() const {
@@ -111,16 +113,17 @@ void TConsumerBatchProcessor::Handle(TEvProcessBatch::TPtr& ev, const NActors::T
     HasCurrentCPUUsagePartitionId = true;
 
     auto* event = context.Event.Get();
-    AFL_ENSURE(event)("description", "Unexpected empty event in TConsumerBatchProcessor");
-    AFL_ENSURE(event->Type() == TEvPQ::EvProxyResponse)
-        ("description", "Unexpected event type in TConsumerBatchProcessor")
-        ("eventType", event->Type());
+    YDB_LOG_ENSURE(event,
+        {"description", "Unexpected empty event in TConsumerBatchProcessor"});
+    YDB_LOG_ENSURE(event->Type() == TEvPQ::EvProxyResponse,
+        {"description", "Unexpected event type in TConsumerBatchProcessor"},
+        {"eventType", event->Type()});
 
     auto* nativeEvent = static_cast<TEvPQ::TEvProxyResponse*>(event);
-    AFL_ENSURE(nativeEvent->Response->HasPartitionResponse())
-        ("description", "Unexpected TEvProxyResponse without PartitionResponse in TConsumerBatchProcessor");
-    AFL_ENSURE(nativeEvent->Response->GetPartitionResponse().HasCmdReadResult())
-        ("description", "Unexpected TEvProxyResponse without CmdReadResult in TConsumerBatchProcessor");
+    YDB_LOG_ENSURE(nativeEvent->Response->HasPartitionResponse(),
+        {"description", "Unexpected TEvProxyResponse without PartitionResponse in TConsumerBatchProcessor"});
+    YDB_LOG_ENSURE(nativeEvent->Response->GetPartitionResponse().HasCmdReadResult(),
+        {"description", "Unexpected TEvProxyResponse without CmdReadResult in TConsumerBatchProcessor"});
 
     auto* readResult = nativeEvent->Response->MutablePartitionResponse()->MutableCmdReadResult();
     auto* results = readResult->MutableResult();
@@ -134,8 +137,9 @@ void TConsumerBatchProcessor::Handle(TEvProcessBatch::TPtr& ev, const NActors::T
     results->Clear();
 
     ui32 resultsCount = 0;
-    auto addResult = [&](TReadResult& result) {
-        if (result.GetOffset() < context.Offset) {
+    auto addResult = [&](TReadResult& result, bool keepBatch = false) {
+        if (result.GetOffset() < context.Offset &&
+            (!keepBatch || context.Offset - result.GetOffset() >= result.GetLogicalMessageCount())) {
             return false;
         }
         if (context.LastOffset != 0 && result.GetOffset() >= context.LastOffset) {
@@ -157,12 +161,27 @@ void TConsumerBatchProcessor::Handle(TEvProcessBatch::TPtr& ev, const NActors::T
             continue;
         }
 
-        auto it = BatchCutters.find(dataChunk.GetCodec());
-        if (it == BatchCutters.end()) {
-            if (addResult(originalResult)) {
+        if (dataChunk.HasCodec() && context.SupportedBatchCodecs.contains(dataChunk.GetCodec() + 1)) {
+            if (addResult(originalResult, true)) {
                 break;
             }
             continue;
+        }
+
+        auto it = BatchCutters.find(dataChunk.GetCodec());
+        if (it == BatchCutters.end()) {
+            const ui64 offset = originalResult.GetOffset();
+            if ((offset < context.Offset && context.Offset - offset >= originalResult.GetLogicalMessageCount())
+                || (context.LastOffset != 0 && offset >= context.LastOffset)) {
+                continue;
+            }
+            readResult->ClearResult();
+            nativeEvent->Response->SetStatus(NMsgBusProxy::MSTATUS_ERROR);
+            nativeEvent->Response->SetErrorCode(NPersQueue::NErrorCode::BAD_REQUEST);
+            nativeEvent->Response->SetErrorReason(TStringBuilder()
+                << "Unsupported batch codec " << (dataChunk.HasCodec() ? dataChunk.GetCodec() + 1 : 0)
+                << ": the client does not support it and the server cannot decode it");
+            break;
         }
 
         TBatchCutterData data(originalResult, std::move(dataChunk));

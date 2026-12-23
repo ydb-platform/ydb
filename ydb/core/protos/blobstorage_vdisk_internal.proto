@@ -310,11 +310,20 @@ message THugeKeeperEntryPoint {
     optional THugeKeeperStripeHeap StripeHeap = 3;
 }
 
+message TElectionState {
+    optional uint32 GroupId = 1;
+    optional uint32 GroupGeneration = 2;
+    optional uint64 CurrentTerm = 3;
+    optional NKikimrBlobStorage.TVDiskID VotedFor = 4;
+    optional fixed64 CandidateRunGuid = 5;
+}
+
 message TMetadataEntryPoint {
     reserved 1;
     optional uint32 HullCompLevel0MaxSstsAtOnce = 2;
     optional uint32 HullCompSortedPartsNum = 3;
     reserved 4;
+    optional TElectionState Election = 5;
 }
 
 message TChunkKeeperEntryPoint {

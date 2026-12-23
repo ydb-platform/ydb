@@ -987,6 +987,66 @@ Y_UNIT_TEST(TypeCheckBasicOk) {
     UNIT_ASSERT_C(res.Checks[0].Success, res.Checks[0].Issues.ToString());
 }
 
+Y_UNIT_TEST(TypeCheckQuotedCode) {
+    for (const TStringBuf program : {
+             "SELECT EvaluateCode(IF(TRUE, QuoteCode(0), QuoteCode(Unwrap(() -> (0)))));",
+             "SELECT EvaluateCode(IF(FALSE, QuoteCode(Unwrap(() -> (0))), QuoteCode(0)));",
+             "SELECT FormatCode(QuoteCode(() -> (0)));",
+             "SELECT FormatCode(QuoteCode(AsTuple()));",
+             "$function = ($value) -> ($value); SELECT FormatCode(QuoteCode($function()));",
+         }) {
+        TChecksRequest request;
+        request.Program = program;
+        request.ClusterMode = EClusterMode::Unknown;
+        request.Syntax = ESyntax::YQL;
+        request.Filters.ConstructInPlace();
+        request.Filters->push_back(TCheckFilter{.CheckNameGlob = "typecheck"});
+
+        const auto result = RunChecks(request);
+        UNIT_ASSERT_VALUES_EQUAL(result.Checks.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.Checks[0].CheckName, "typecheck");
+        UNIT_ASSERT_C(result.Checks[0].Success, result.Checks[0].Issues.ToString());
+        UNIT_ASSERT(result.Checks[0].Issues.Empty());
+    }
+}
+
+Y_UNIT_TEST(TypeCheckQuotedCodeDoesNotHideUnquotedErrors) {
+    for (const TStringBuf program : {
+             "SELECT Unwrap(() -> (0));",
+             "$value = Unwrap(() -> (0)); SELECT FormatCode(QuoteCode($value)), $value;",
+         }) {
+        TChecksRequest request;
+        request.Program = program;
+        request.ClusterMode = EClusterMode::Unknown;
+        request.Syntax = ESyntax::YQL;
+        request.Filters.ConstructInPlace();
+        request.Filters->push_back(TCheckFilter{.CheckNameGlob = "typecheck"});
+
+        const auto result = RunChecks(request);
+        UNIT_ASSERT_VALUES_EQUAL(result.Checks.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.Checks[0].CheckName, "typecheck");
+        UNIT_ASSERT(!result.Checks[0].Success);
+        const auto errors = result.Checks[0].Issues.ToString();
+        UNIT_ASSERT_C(errors.Contains("Expected computable data, but got lambda"), errors);
+    }
+}
+
+Y_UNIT_TEST(TypeCheckUnquotedApplyInFormatCode) {
+    TChecksRequest request;
+    request.Program = "$function = ($value) -> ($value); SELECT FormatCode($function());";
+    request.ClusterMode = EClusterMode::Unknown;
+    request.Syntax = ESyntax::YQL;
+    request.Filters.ConstructInPlace();
+    request.Filters->push_back(TCheckFilter{.CheckNameGlob = "typecheck"});
+
+    const auto result = RunChecks(request);
+    UNIT_ASSERT_VALUES_EQUAL(result.Checks.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(result.Checks[0].CheckName, "typecheck");
+    UNIT_ASSERT(!result.Checks[0].Success);
+    const auto errors = result.Checks[0].Issues.ToString();
+    UNIT_ASSERT_C(errors.Contains("Minimum arguments count: 1, maximum arguments count: 1, but provided 0"), errors);
+}
+
 Y_UNIT_TEST(TypeCheckSeqModeEvaluateIf) {
     TChecksRequest request;
     request.Program = R"sql(

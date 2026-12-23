@@ -10,6 +10,7 @@ namespace NKikimr::NBlobDepot {
     class TBlobDepot::TBlocksManager::TTxUpdateBlock : public NTabletFlatExecutor::TTransactionBase<TBlobDepot> {
         const TBlockRequest Request;
         const TWriteSource WriteSource;
+        const ui32 BridgeGeneration;
         const TInstant Timestamp;
         std::unique_ptr<IEventHandle> Response;
         bool ProcessBlock = false;
@@ -19,16 +20,27 @@ namespace NKikimr::NBlobDepot {
         TTxType GetTxType() const override { return NKikimrBlobDepot::TXTYPE_UPDATE_BLOCK; }
 
         TTxUpdateBlock(TBlobDepot *self, const TBlockRequest& request, TWriteSource writeSource,
-                TInstant timestamp, std::unique_ptr<IEventHandle> response)
+                ui32 bridgeGeneration, TInstant timestamp, std::unique_ptr<IEventHandle> response)
             : TTransactionBase(self)
             , Request(request)
             , WriteSource(writeSource)
+            , BridgeGeneration(bridgeGeneration)
             , Timestamp(timestamp)
             , Response(std::move(response))
         {}
 
         bool Execute(TTransactionContext& txc, const TActorContext&) override {
             auto& response = Response->Get<TEvBlobDepot::TEvBlockResult>()->Record;
+            if (Self->RecommissionClosing) {
+                response.SetStatus(NKikimrProto::ERROR);
+                response.SetErrorReason("group is switching to physical service");
+                return true;
+            }
+            if (!Self->CheckBridgeGeneration(BridgeGeneration)) {
+                response.SetStatus(NKikimrProto::RACE);
+                response.SetBridgeGroupGeneration(Self->Config.GetBridgeGroupGeneration());
+                return true;
+            }
             const bool raw = WriteSource == TWriteSource::SyncerMergeBlock;
             const bool versionRecord = raw && Request.TabletId >> 63;
             const ui64 tabletId = versionRecord ? ~Request.TabletId : Request.TabletId;
@@ -53,6 +65,7 @@ namespace NKikimr::NBlobDepot {
                         IsCompleteTabletDeletionBlock(Request.BlockedGeneration);
                     block.BlockedGeneration = Request.BlockedGeneration;
                     block.IssuerGuid = Request.IssuerGuid;
+                    ProcessBlock = true;
                     db.Table<Schema::Blocks>().Key(tabletId).Update(
                         NIceDb::TUpdate<Schema::Blocks::BlockedGeneration>(Request.BlockedGeneration),
                         NIceDb::TUpdate<Schema::Blocks::IssuerGuid>(Request.IssuerGuid),
@@ -89,6 +102,8 @@ namespace NKikimr::NBlobDepot {
                         NIceDb::TUpdate<Schema::Blocks::Version>(*Request.Version));
                 }
             }
+            Self->BlocksManager->IndexBridgeBlock(tabletId, block);
+            Self->TrackRecommissionBlock(tabletId);
             return true;
         }
 
@@ -119,20 +134,34 @@ namespace NKikimr::NBlobDepot {
         {}
 
         bool Execute(TTransactionContext&, const TActorContext&) override {
-            const TAgent *agent = Self->FindAgent(Request->Recipient);
+            TAgent *agent = Self->FindAgent(Request->Recipient);
             if (!agent) {
                 return true;
             }
 
-            const ui32 agentId = agent->Connection->NodeId;
-            const TMonotonic expirationTimestamp = TActivationContext::Monotonic() + BlockLeaseTime;
+            auto& connection = *agent->Connection;
+            const auto now = TActivationContext::Monotonic();
+            auto expirationTimestamp = now + BlockLeaseTime;
+            if (!connection.GuardedReads) {
+                if (Self->Config.GetPrepareRecommission()) {
+                    // An old registration may still be racing the revoke or may ignore it altogether.
+                    // Never extend its lease past the deadline already accounted for by preparation.
+                    expirationTimestamp = connection.BlockLeaseUntil;
+                    if (expirationTimestamp < now + TDuration::MilliSeconds(1)) {
+                        NTabletPipe::CloseServer(Self->SelfId(), Request->Recipient);
+                        return true;
+                    }
+                } else {
+                    connection.BlockLeaseUntil = expirationTimestamp;
+                }
+            }
             auto [response, responseRecord] = TEvBlobDepot::MakeResponseFor(*Request);
-            responseRecord->SetTimeToLiveMs(BlockLeaseTime.MilliSeconds());
+            responseRecord->SetTimeToLiveMs((expirationTimestamp - now).MilliSeconds());
 
             for (const ui64 tabletId : Request->Get()->Record.GetTabletIds()) {
                 auto& block = Self->BlocksManager->Blocks[tabletId];
                 responseRecord->AddBlockedGenerations(block.BlockedGeneration);
-                block.PerAgentInfo[agentId].ExpirationTimestamp = expirationTimestamp;
+                block.PerAgentInfo[connection.NodeId].ExpirationTimestamp = expirationTimestamp;
             }
 
             Response = std::move(response);
@@ -141,7 +170,11 @@ namespace NKikimr::NBlobDepot {
 
         void Complete(const TActorContext&) override {
             if (Response) {
-                TActivationContext::Send(Response.release());
+                // A new leader may have already accepted newer blocks if this one has been superseded.
+                Self->Executor()->ConfirmReadOnlyLease(
+                        [response = std::make_shared<std::unique_ptr<IEventHandle>>(std::move(Response))] {
+                    TActivationContext::Send(response->release());
+                });
             }
         }
     };
@@ -409,6 +442,18 @@ namespace NKikimr::NBlobDepot {
         void Finish() {
             DropPendingBlockNotifications();
             auto& record = Response->Get<TEvBlobDepot::TEvBlockResult>()->Record;
+            if (record.GetStatus() == NKikimrProto::OK) {
+                // A successful BLOCK also populates the agent cache without a QueryBlocks request.
+                auto* agent = Self->FindAgent(Response->Sender);
+                if (agent && !agent->Connection->GuardedReads && !Self->Config.GetPrepareRecommission() &&
+                        !Self->Config.HasBridgeGroupGeneration()) {
+                    auto& block = Self->BlocksManager->Blocks.at(Request.TabletId);
+                    const auto deadline = TActivationContext::Monotonic() + BlockLeaseTime;
+                    block.PerAgentInfo[Request.NodeId].ExpirationTimestamp = deadline;
+                    agent->Connection->BlockLeaseUntil = deadline;
+                    record.SetTimeToLiveMs(BlockLeaseTime.MilliSeconds());
+                }
+            }
             record.SetActualGeneration(Max(ActualGeneration, record.GetActualGeneration()));
             TActivationContext::Send(Response.release());
             PassAway();
@@ -428,6 +473,17 @@ namespace NKikimr::NBlobDepot {
         }
     };
 
+    void TBlobDepot::TBlocksManager::IndexBridgeBlock(ui64 tabletId, const TBlock& block) {
+        if (Self->Config.HasBridgeGroupGeneration()) {
+            if (block.BlockedGeneration) {
+                BridgeBlocks[tabletId] = block.BlockedGeneration;
+            }
+            if (block.Version) {
+                BridgeBlocks[~tabletId] = block.Version;
+            }
+        }
+    }
+
     void TBlobDepot::TBlocksManager::AddBlockOnLoad(ui64 tabletId, ui32 blockedGeneration, ui64 issuerGuid,
             ui32 version) {
         Blocks[tabletId] = {
@@ -435,6 +491,7 @@ namespace NKikimr::NBlobDepot {
             .IssuerGuid = issuerGuid,
             .Version = version,
         };
+        IndexBridgeBlock(tabletId, Blocks.at(tabletId));
         if (IsCompleteTabletDeletionBlock(blockedGeneration)) {
             // data is not loaded yet, so this only enqueues the tablet; OnDataLoaded starts the purge
             OnTabletDeleted(tabletId);
@@ -503,8 +560,7 @@ namespace NKikimr::NBlobDepot {
 
     void TBlobDepot::TBlocksManager::Handle(TEvBlobDepot::TEvBlock::TPtr ev) {
         const auto& record = ev->Get()->Record;
-        auto [response, responseRecord] = TEvBlobDepot::MakeResponseFor(*ev, NKikimrProto::OK,
-            std::nullopt, BlockLeaseTime.MilliSeconds());
+        auto [response, responseRecord] = TEvBlobDepot::MakeResponseFor(*ev, NKikimrProto::OK, std::nullopt, 0);
 
         const TWriteSource writeSource = WriteSourceFromProto(record.GetWriteSourceOp());
         const bool raw = writeSource == TWriteSource::SyncerMergeBlock;
@@ -522,8 +578,8 @@ namespace NKikimr::NBlobDepot {
                 .Version = record.HasVersion() ? std::optional<ui32>(record.GetVersion()) : std::nullopt,
                 .SkipBridgeAccountingForSubrequests = record.GetSkipBridgeAccountingForSubrequests(),
             };
-            Self->Execute(std::make_unique<TTxUpdateBlock>(Self, request, writeSource, TActivationContext::Now(),
-                std::move(response)));
+            Self->Execute(std::make_unique<TTxUpdateBlock>(Self, request, writeSource, record.GetBridgeGroupGeneration(),
+                TActivationContext::Now(), std::move(response)));
         }
 
         TActivationContext::Send(response.release()); // not sent if the request got processed and response now is nullptr

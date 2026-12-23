@@ -55,6 +55,31 @@ void AssertCounters(const THashMap<TString, i64>& counters, i64 input, i64 outpu
 
 } // namespace
 
+Y_UNIT_TEST_SUITE(TRetriableStartErrorTest) {
+    Y_UNIT_TEST(ReportsLatestRetriableError) {
+        TRetriableStartError error;
+        TOperationProgress progress("yt", 0, TOperationProgress::EState::InProgress);
+        error.AppendAlert(progress, "");
+        UNIT_ASSERT(progress.Alerts.empty());
+
+        for (const TString& status : {TString("Retriable error A"), TString("Retriable error B")}) {
+            progress.Alerts.clear();
+            error.AppendAlert(progress, status);
+            UNIT_ASSERT_VALUES_EQUAL(progress.Alerts.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(progress.Alerts.front().Type, "start_error");
+            UNIT_ASSERT_VALUES_EQUAL(progress.Alerts.front().Message, status);
+        }
+
+        progress.Alerts.clear();
+        error.AppendAlert(progress, "Waiting");
+        error.AppendAlert(progress);
+        UNIT_ASSERT_VALUES_EQUAL(progress.Alerts.size(), 2);
+        for (const auto& alert : progress.Alerts) {
+            UNIT_ASSERT_VALUES_EQUAL(alert.Message, "Retriable error B");
+        }
+    }
+}
+
 Y_UNIT_TEST_SUITE(TOperationProgressDataStatistics) {
     Y_UNIT_TEST(SumsAllOutputsAndRespectsJobState) {
         NYT::TNode node;

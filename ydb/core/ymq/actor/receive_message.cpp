@@ -207,7 +207,7 @@ private:
                 // Otherwise Compatibility with TopicCreated=false would hit a missing topic
                 // and surface as an error instead of an empty AWS-compatible receive.
                 if (FeatureFlags_.EnableSQSMigrationCompatibility_ && IsTopicCreated()) {
-                    if (FeatureFlags_.EnableSQSMigrationFinished_ || !IsFifo_) {
+                    if (FeatureFlags_.EnableSQSMigrationFinished_ || !IsFifoQueue()) {
                         return DoActionTopicImplementation();
                     } else {
                         Send(QueueLeader_, new TSqsEvents::TEvGetMessageGroups(RequestId_));
@@ -279,6 +279,10 @@ private:
     }
 
     void Handle(NPQ::NMLP::TEvReadResponse::TPtr& ev) {
+        if (ev->Get()->WaitDuration) {
+            TotalWaitDuration_ += ev->Get()->WaitDuration;
+            Retried_ = true;
+        }
         const auto status = ev->Get()->Status;
         if (status != Ydb::StatusIds::SUCCESS) {
             if (status == Ydb::StatusIds::SCHEME_ERROR) {

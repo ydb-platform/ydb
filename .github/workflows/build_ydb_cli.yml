@@ -67,7 +67,7 @@ jobs:
         with:
           version-change: ${{ inputs.version-change }}
           version-file: ydb/apps/ydb/version.txt
-          changelog-file: ydb/apps/ydb/CHANGELOG.md
+          changelog-dir: ydb/apps/ydb
           branch-prefix: "cli-release/"
           product-name: "YDB CLI"
           version-artifact-name: "cli-version"

@@ -39,6 +39,7 @@ namespace NKikimr::NBlobDepot {
                 agentIt->second.Connection.reset();
                 TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_AGENTS_CONNECTED] -= 1;
                 agentIt->second.ExpirationTimestamp = TActivationContext::Now() + ExpirationTimeout;
+                agentIt->second.ExpirationDeadline = TActivationContext::Monotonic() + ExpirationTimeout;
                 ScheduleCheckExpiredAgents();
             }
         }
@@ -54,6 +55,9 @@ namespace NKikimr::NBlobDepot {
         S3Manager->DropPendingPrepareWrites(agent.Connection->PipeServerId);
         DropHotWriteCredits(agent);
 
+        if (!agent.Connection->GuardedReads) {
+            UntrackedBlockLeaseUntil = Max(UntrackedBlockLeaseUntil, agent.Connection->BlockLeaseUntil);
+        }
         agent.InvalidateStepRequests.clear();
         agent.PushCallbacks.clear();
 
@@ -104,6 +108,7 @@ namespace NKikimr::NBlobDepot {
         };
         agent.LastConnectionSequence = it->second.ConnectionSequence;
         agent.ExpirationTimestamp = TInstant::Max();
+        agent.ExpirationDeadline = TMonotonic::Max();
         agent.LastPushedSpaceColor = SpaceMonitor->GetSpaceColor();
         agent.LastPushedApproximateFreeSpaceShare = SpaceMonitor->GetApproximateFreeSpaceShare();
 
@@ -116,10 +121,14 @@ namespace NKikimr::NBlobDepot {
         OnAgentConnect(agent);
 
         auto [response, record] = TEvBlobDepot::MakeResponseFor(*ev, Executor()->Generation());
+        if (Config.HasBridgeGroupGeneration()) {
+            record->SetBridgeGroupGeneration(Config.GetBridgeGroupGeneration());
+        }
         record->SetSpaceColor(agent.LastPushedSpaceColor);
         record->SetApproximateFreeSpaceShare(agent.LastPushedApproximateFreeSpaceShare);
         if (IsHotWriteAdmissionEnabled()) {
             record->SetHotWriteCreditEpoch(agent.LastConnectionSequence);
+            record->SetSupportsHotWriteCreditRefill(true);
         }
 
         for (const auto& [k, v] : ChannelKinds) {
@@ -134,6 +143,12 @@ namespace NKikimr::NBlobDepot {
 
         if (Config.GetIsDecommittingGroup()) {
             record->SetDecommitGroupId(Config.GetVirtualGroupId());
+            if (Config.HasRecommissionGeneration() && !Config.GetCancelRecommission()) {
+                agent.Connection->GuardedReads = true;
+                record->SetRecommissioning(true);
+                record->SetRecommissionAdmission(RecommissionSealed ? NKikimrBlobDepot::RECOMMISSION_SEALED :
+                    RecommissionAdmission);
+            }
         }
 
         if (Config.HasS3BackendSettings()) {
@@ -329,7 +344,7 @@ namespace NKikimr::NBlobDepot {
     void TBlobDepot::HandleCheckExpiredAgents() {
         CheckExpiredAgentsScheduled = false;
 
-        const TInstant now = TActivationContext::Now();
+        const TMonotonic now = TActivationContext::Monotonic();
         bool morePending = false;
 
         // Collected first and expired afterwards: ExpireAgent unblocks garbage collection, which walks Agents of
@@ -347,7 +362,7 @@ namespace NKikimr::NBlobDepot {
                 continue;
             }
 
-            if (agent.ExpirationTimestamp <= now) {
+            if (agent.ExpirationDeadline <= now) {
                 expired.push_back(nodeId);
             } else {
                 morePending = true;

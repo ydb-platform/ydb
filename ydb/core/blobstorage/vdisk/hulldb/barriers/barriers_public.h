@@ -8,10 +8,6 @@
 
 namespace NKikimr {
 
-    namespace NGcOpt {
-        class TBarriersEssence;
-    } // NGcOpt
-
     namespace NBarriers {
 
         using TBarriersSst = TLevelSegment<TKeyBarrier, TMemRecBarrier>;
@@ -34,12 +30,7 @@ namespace NKikimr {
 
         public:
             TIntrusivePtr<TBarriersEssence> CreateEssence(const THullCtxPtr &hullCtx) const;
-            TIntrusivePtr<TBarriersEssence> CreateEssence(
-                    const THullCtxPtr &hullCtx,
-                    ui64 firstTabletId,         // 0 -- first tabletId
-                    ui64 lastTabletId,          // Max<ui64>() -- last tabletId
-                    int debugLevel) const;      // 0 -- by default
-             TMemViewSnap GetMemViewSnap() const { return MemViewSnap; }
+            TMemViewSnap GetMemViewSnap() const { return MemViewSnap; }
 
         private:
             TMemViewSnap MemViewSnap;
@@ -71,6 +62,7 @@ namespace NKikimr {
             void UpdateMemView(const TBarriersSst &sst);
             TBarriersDsSnapshot GetSnapshot(TActorSystem *as);
             TBarriersDsSnapshot GetIndexSnapshot();
+            TMemViewSnap GetMemViewSnapshot();
 
         private:
             TString VDiskLogPrefix;

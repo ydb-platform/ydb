@@ -69,6 +69,8 @@ SRCS(
     types.cpp
     types.h
     v2_probes.cpp
+    v2_compression.cpp
+    v2_compression.h
     v2_event_serializer.cpp
     v2_event_serializer.h
     xdc_limits.h
@@ -97,6 +99,7 @@ PEERDIR(
     contrib/libs/libc_compat
     contrib/libs/openssl
     contrib/libs/xxhash
+    contrib/libs/zstd
     ydb/library/actors/core
     ydb/library/actors/dnsresolver
     ydb/library/actors/helpers

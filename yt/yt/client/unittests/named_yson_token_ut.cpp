@@ -64,8 +64,9 @@ TString CanonizeYson(TStringBuf yson)
     TString result;
     {
         TStringOutput out(result);
-        TYsonWriter writer(&out, EYsonFormat::Pretty, EYsonType::Node);
+        TBufferedYsonWriter writer(&out, EYsonFormat::Pretty, EYsonType::Node);
         ParseYsonStringBuffer(yson, EYsonType::Node, &writer);
+        writer.Flush();
     }
     return result;
 }
@@ -96,8 +97,9 @@ std::string ConvertYson(
         [&] (const TYsonServerToClientConverter& serverToClientConverter) {
             if (serverToClientConverter) {
                 TStringOutput out(convertedYson);
-                TYsonWriter writer(&out, EYsonFormat::Pretty);
+                TBufferedYsonWriter writer(&out, EYsonFormat::Pretty);
                 serverToClientConverter(MakeUnversionedStringValue(sourceYson), &writer);
+                writer.Flush();
             } else {
                 convertedYson = CanonizeYson(sourceYson);
             }
@@ -205,6 +207,8 @@ TEST(TNamedPositionalYsonConverterTest, VariantStruct)
     CHECK_BIDIRECTIONAL(IntStringVariant, "[1; foo]", "[string; foo]");
 
     CHECK_NAMED_TO_POSITIONAL_THROWS(IntStringVariant, "[str; foo]", "Unknown variant field");
+    CHECK_NAMED_TO_POSITIONAL_THROWS(IntStringVariant, "[int]", "while expecting a value");
+    CHECK_POSITIONAL_TO_NAMED_THROWS(IntStringVariant, "[0]", "while expecting a value");
 }
 
 TEST(TNamedPositionalYsonConverterTest, Optional)
@@ -249,6 +253,9 @@ TEST(TNamedPositionalYsonConverterTest, Tuple)
         Tuple(KeyValueStruct, IntStringVariant, Utf8()),
         "[[foo; bar]; [0; 5]; foo]",
         "[{key=foo; value=bar}; [int; 5]; foo;]");
+
+    CHECK_POSITIONAL_TO_NAMED_THROWS(Tuple(KeyValueStruct, Utf8()), "[[foo; bar];]", "while expecting a value");
+    CHECK_NAMED_TO_POSITIONAL_THROWS(Tuple(KeyValueStruct, Utf8()), "[{key=foo; value=bar};]", "while expecting a value");
 }
 
 TEST(TNamedPositionalYsonConverterTest, VariantTuple)
@@ -258,6 +265,9 @@ TEST(TNamedPositionalYsonConverterTest, VariantTuple)
     CHECK_BIDIRECTIONAL(type, "[0; [foo; #]]", "[0; {key=foo; value=#}]");
     CHECK_BIDIRECTIONAL(type, "[1; [1; bar]]", "[1; [string; bar]]");
     CHECK_BIDIRECTIONAL(type, "[2; qux]", "[2; qux]");
+
+    CHECK_POSITIONAL_TO_NAMED_THROWS(type, "[2]", "while expecting a value");
+    CHECK_NAMED_TO_POSITIONAL_THROWS(type, "[2]", "while expecting a value");
 }
 
 TEST(TNamedPositionalYsonConverterTest, Dict)
@@ -266,6 +276,9 @@ TEST(TNamedPositionalYsonConverterTest, Dict)
         Dict(KeyValueStruct, IntStringVariant),
         "[ [[foo; #]; [0; 0]] ; [[bar; qux;]; [1; baz;]]; ]",
         "[ [{key=foo; value=#}; [int; 0]] ; [{key=bar; value=qux;}; [string; baz;]] ]");
+
+    CHECK_POSITIONAL_TO_NAMED_THROWS(Dict(KeyValueStruct, Utf8()), "[[[foo; #]]]", "while expecting a value");
+    CHECK_NAMED_TO_POSITIONAL_THROWS(Dict(KeyValueStruct, Utf8()), "[[{key=foo; value=#}]]", "while expecting a value");
 }
 
 TEST(TNamedPositionalYsonConverterTest, StringDictAsYsonMap)

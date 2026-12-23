@@ -139,7 +139,7 @@ namespace {
                     auto result = ev->Get<TEvBlobStorage::TEvPut>()->MakeErrorResponse(status, "standby failure",
                         TGroupId::FromValue(piles[1]));
                     result->RacingGeneration = Max<ui32>();
-                    env.Runtime->Send(new IEventHandle(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nodeId);
+                    env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nodeId);
                     return false;
                 }
             }
@@ -370,7 +370,7 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
                         auto error = ev->Get<TGet>()->MakeErrorResponse(failure, "standby failure",
                             TGroupId::FromValue(piles[1]));
                         error->RacingGeneration = Max<ui32>();
-                        env.Runtime->Send(new IEventHandle(ev->Sender, ev->Recipient, error.release(), 0, ev->Cookie), nodeId);
+                        env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient, error.release(), 0, ev->Cookie), nodeId);
                         return false;
                     }
                     requiredReads += ev->Recipient == MakeBlobStorageProxyID(piles[0]) && ev->Get<TGet>()->ForceGroupGeneration;
@@ -464,7 +464,7 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
                 auto result = ev->Get<TEvBlobStorage::TEvPut>()->MakeErrorResponse(NKikimrProto::RACE, "lagging proxy",
                     TGroupId::FromValue(piles[1]));
                 result->RacingGeneration = 0;
-                env.Runtime->Send(new IEventHandle(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nodeId);
+                env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nodeId);
                 return false;
             }
             return true;
@@ -667,7 +667,7 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
         const auto edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
         auto collect = [&](ui32 counter, bool barrier, TVector<TLogoBlobID> *keep, TVector<TLogoBlobID> *doNotKeep) {
             env.Runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvCollectGarbage(a.TabletID(), 1, counter, 0, barrier,
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(a.TabletID(), 1, counter, 0, barrier,
                     1, barrier ? 10 : 0, keep, doNotKeep, TInstant::Max(), false));
             });
             const auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCollectGarbageResult>(edge, false);
@@ -888,6 +888,83 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
             "late background reply releases its budget", TDuration::Seconds(1), 10);
     }
 
+    Y_UNIT_TEST(ReplacedWardenPipeReceivesPendingStandbyFlush) {
+        TEnvironmentSetup env(MakeSettings());
+        constexpr ui32 writerNodeId = 8;
+        TActorId oldPipe;
+        TActorId newWarden;
+        ui32 targetGroupId = 0;
+        ui64 sealId = 0;
+        bool replacing = false;
+        std::unique_ptr<IEventHandle> oldDisconnect;
+        ui32 controllerNodeId = 0;
+        std::unique_ptr<IEventHandle> newReply;
+
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerRegisterNode &&
+                    ev->Get<TEvBlobStorage::TEvControllerRegisterNode>()->Record.GetNodeID() == writerNodeId) {
+                if (replacing) {
+                    UNIT_ASSERT_UNEQUAL(ev->Recipient, oldPipe);
+                    newWarden = ev->Sender;
+                } else {
+                    oldPipe = ev->Recipient;
+                }
+            }
+            if (replacing && ev->GetTypeRewrite() == TEvTabletPipe::EvServerDisconnected &&
+                    ev->Get<TEvTabletPipe::TEvServerDisconnected>()->ServerId == oldPipe) {
+                UNIT_ASSERT(!oldDisconnect);
+                oldDisconnect = std::move(ev);
+                controllerNodeId = nodeId;
+                return false;
+            }
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerNodeServiceSetUpdate &&
+                    ev->Recipient.NodeId() == writerNodeId && targetGroupId) {
+                auto& record = ev->Get<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>()->Record;
+                auto* seals = record.MutableStandbySeals();
+                for (int index = 0; index < seals->size(); ++index) {
+                    const auto& seal = seals->Get(index);
+                    if (seal.GetTargetGroupId() != targetGroupId) {
+                        continue;
+                    }
+                    if (!replacing) {
+                        // Leave the old writer pending until BSC has sent both the original seal and its flush.
+                        if (seal.GetFlush()) {
+                            sealId = seal.GetSealId();
+                        }
+                        seals->DeleteSubrange(index, 1);
+                        break;
+                    }
+                    if (ev->Recipient == newWarden) {
+                        UNIT_ASSERT_VALUES_EQUAL(seal.GetSealId(), sealId);
+                        UNIT_ASSERT(seal.GetFlush());
+                        UNIT_ASSERT(!newReply);
+                        newReply = std::move(ev);
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+
+        const ui32 groupId = PrepareStandby(env);
+        targetGroupId = GetPileGroups(env, groupId)[1];
+        env.Sim(TDuration::Minutes(2));
+        UNIT_ASSERT(oldPipe);
+
+        SwitchPileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1);
+        WaitUntil(env, [&] { return sealId != 0; }, "old pipe was sent a flush", TDuration::Seconds(1), 40);
+
+        replacing = true;
+        env.RestartNode(writerNodeId);
+        WaitUntil(env, [&] { return oldDisconnect && newWarden; }, "replacement registered before the disconnect");
+        WaitUntil(env, [&] { return bool(newReply); }, "replacement registration carries the pending flush");
+
+        env.Runtime->FilterFunction = {};
+        env.Runtime->Send(oldDisconnect.release(), controllerNodeId);
+        env.Runtime->Send(newReply.release(), writerNodeId);
+        WaitForPileState(env, 1, NKikimrBridge::TClusterState::SYNCHRONIZED);
+    }
+
     // The node BSC has lost may write to the standby without telling what it misses. The part reconciled since is not
     // taken for clean: the seal waits for the node, and then the part is reconciled after the fence.
     Y_UNIT_TEST(LostWriterIsReconciledAfterFence) {
@@ -991,7 +1068,7 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
         auto deliver = [&](const NKikimrBlobStorage::TEvControllerNodeServiceSetUpdate& record) {
             auto ev = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>();
             ev->Record = record;
-            env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), {}, ev.release()), nodeId);
+            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), {}, ev.release()), nodeId);
         };
         deliver(assignment);
         env.Sim(TDuration::Seconds(10));
@@ -1082,7 +1159,7 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
         };
         const auto edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvCollectGarbage(id.TabletID(), 1, 0, 0, true, 1, 10,
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(id.TabletID(), 1, 0, 0, true, 1, 10,
                 new TVector<TLogoBlobID>{id}, nullptr, TInstant::Max(), false));
         });
         const auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCollectGarbageResult>(edge, false,

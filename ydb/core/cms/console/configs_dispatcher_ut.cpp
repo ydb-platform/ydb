@@ -559,6 +559,54 @@ config:
         CheckLateCmsConfigSubscription(true);
     }
 
+    Y_UNIT_TEST(TestLateNameserviceSubscriptionUsesProtoWhenYamlEnabled) {
+        using TConfigItem = NKikimrConsole::TConfigItem;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        TAutoPtr<IEventHandle> handle;
+        InitConfigsDispatcher(runtime);
+
+        AddSubscriber(runtime, {TConfigItem::LogConfigItem});
+        runtime.GrabEdgeEventRethrow<TEvPrivate::TEvGotNotification>(handle);
+
+        NKikimrConfig::TAppConfig proto;
+        for (ui32 id : {1u, 2u}) {
+            const TString host = TStringBuilder() << "node" << id;
+            auto* node = proto.MutableNameserviceConfig()->AddNode();
+            node->SetNodeId(id);
+            node->SetHost(host);
+            node->SetInterconnectHost(host);
+            node->SetPort(19001);
+        }
+        CheckConfigure(runtime, Ydb::StatusIds::SUCCESS, MakeAddAction(MakeConfigItem(
+            TConfigItem::NameserviceConfigItem, proto, {}, {}, "", "", 1, TConfigItem::OVERWRITE, "")));
+
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, R"(
+metadata:
+  cluster: ""
+  version: 0
+config:
+  yaml_config_enabled: true
+  log_config:
+    cluster_name: nameservice-ready
+  nameservice_config:
+    node:
+      - node_id: 1
+        host: node1
+        interconnect_host: node1
+        port: 19001
+)");
+        // Wait until the dispatcher has applied the YAML before subscribing.
+        auto log = runtime.GrabEdgeEventRethrow<TEvPrivate::TEvGotNotification>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(log->Config.GetLogConfig().GetClusterName(), "nameservice-ready");
+
+        AddSubscriber(runtime, {TConfigItem::NameserviceConfigItem});
+        auto notification = runtime.GrabEdgeEventRethrow<TEvPrivate::TEvGotNotification>(handle);
+        const auto& nameservice = notification->Config.GetNameserviceConfig();
+        UNIT_ASSERT_VALUES_EQUAL(nameservice.NodeSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(nameservice.GetNode(0).GetNodeId(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(nameservice.GetNode(1).GetNodeId(), 2);
+    }
+
     Y_UNIT_TEST(TestSubscriptionNotification) {
         TTenantTestRuntime runtime(DefaultConsoleTestConfig());
         TAutoPtr<IEventHandle> handle;
@@ -1695,13 +1743,6 @@ Y_UNIT_TEST_SUITE(TConfigsDispatcherObservabilityTests) {
         return response->State;
     }
 
-    TString QueryStorageYaml(TTenantTestRuntime& runtime, TActorId dispatcherId) {
-        runtime.Send(new IEventHandle(dispatcherId, runtime.Sender, new TEvConfigsDispatcher::TEvGetStorageYamlRequest()));
-        TAutoPtr<IEventHandle> handle;
-        auto response = runtime.GrabEdgeEventRethrow<TEvConfigsDispatcher::TEvGetStorageYamlResponse>(handle);
-        return response->StorageYaml;
-    }
-
     TTenantTestConfig ConfigWithoutDispatcher() {
         TTenantTestConfig cfg = DefaultConsoleTestConfig();
         cfg.CreateConfigsDispatcher = false;
@@ -1926,25 +1967,12 @@ selector_config: []
         UNIT_ASSERT(state.SubscriptionsCount >= 0);
     }
 
-    Y_UNIT_TEST(TestGetStorageYamlRequestResponse) {
-        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
-        InitConfigsDispatcher(runtime);
-
-        TActorId dispatcherId = GetRuntimeDispatcherId(runtime);
-        TString storageYaml = QueryStorageYaml(runtime, dispatcherId);
-
-        UNIT_ASSERT(storageYaml.empty());
-    }
-
     Y_UNIT_TEST(TestSeedNodesInitialization) {
         NKikimrConfig::TAppConfig config;
-        TString storageYaml = "storage:\n  nodes:\n  - node1:2135\n  - node2:2135\n";
-        config.SetStartupStorageYaml(storageYaml);
 
         NConfig::TConfigsDispatcherInitInfo initInfo;
         initInfo.InitialConfig = config;
         initInfo.StartupConfigYaml = "config:\n  log_config:\n    cluster_name: test\n";
-        initInfo.StartupStorageYaml = storageYaml;
         initInfo.Labels["config_source"] = "seed_nodes";
         initInfo.DebugInfo = NConfig::TDebugInfo{};
 
@@ -1964,11 +1992,6 @@ selector_config: []
 
         UNIT_ASSERT_EQUAL(state.ConfigSource, EConfigSource::SeedNodes);
         UNIT_ASSERT_VALUES_EQUAL(state.ConfigSourceLabel, "seed_nodes");
-        UNIT_ASSERT(state.HasStorageYaml);
-        UNIT_ASSERT(state.StorageYamlSize > 0);
-
-        TString retrievedStorageYaml = QueryStorageYaml(runtime, dispatcherId);
-        UNIT_ASSERT_VALUES_EQUAL(retrievedStorageYaml, storageYaml);
     }
 
     Y_UNIT_TEST(TestDynamicConfigInitialization) {
@@ -1997,11 +2020,6 @@ selector_config: []
 
         UNIT_ASSERT_EQUAL(state.ConfigSource, EConfigSource::DynamicConfig);
         UNIT_ASSERT_VALUES_EQUAL(state.ConfigSourceLabel, "dynamic");
-        UNIT_ASSERT(!state.HasStorageYaml);
-        UNIT_ASSERT_VALUES_EQUAL(state.StorageYamlSize, 0);
-
-        TString retrievedStorageYaml = QueryStorageYaml(runtime, dispatcherId);
-        UNIT_ASSERT(retrievedStorageYaml.empty());
     }
 
     Y_UNIT_TEST(TestUnknownConfigSource) {
@@ -2028,7 +2046,6 @@ selector_config: []
 
         UNIT_ASSERT_EQUAL(state.ConfigSource, EConfigSource::DynamicConfig);
         UNIT_ASSERT(state.ConfigSourceLabel.empty());
-        UNIT_ASSERT(!state.HasStorageYaml);
     }
 
     // The dispatcher computes unknown/deprecated fields for the *resolved* config it
@@ -2160,7 +2177,6 @@ selector_config: []
                 }
             },
             "current_json_config": {},
-            "has_storage_yaml": false,
             "yaml_config": "",
             "unknown_fields": [],
             "initial_json_config": {

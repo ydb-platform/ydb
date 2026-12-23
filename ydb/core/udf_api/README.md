@@ -24,7 +24,10 @@ Upload accepts `--write-mode create-or-replace|create-only|replace-only`,
 `--create-only`, `--replace-only`, `--expected-uid`, and `--expected-md5`.
 The shortcuts cannot be combined with each other or with `--write-mode`.
 Every successful upload creates a new uid, including repeated identical content.
-Native is recognized but returns PRECONDITION_FAILED; no native data is published.
+The RPC rejects native uploads with `PRECONDITION_FAILED`. WASM modules with a
+nonempty `required_native_modules` list also receive `PRECONDITION_FAILED`
+unless [native host imports](../../services/udf_store/wasm/native_host.md)
+are explicitly enabled with `EnableWasmNativeHostImports` and the required store settings.
 
 As an alternative to `--file` plus `--manifest`, `--package` accepts ZIP, TAR,
 TAR.GZ, or TGZ. The archive root must contain exactly `manifest.json` and one

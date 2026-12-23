@@ -4,7 +4,7 @@
 #include "schemeshard_private.h"
 
 #include <ydb/core/base/appdata_fwd.h>
-#include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 
@@ -21,7 +21,7 @@ namespace NKikimr::NSchemeShard {
 
 class TSchemeQueryExecutor: public TActorBootstrapped<TSchemeQueryExecutor> {
 
-    std::unique_ptr<TEvKqp::TEvCompileRequest> BuildCompileRequest() {
+    std::unique_ptr<NPrivateEvents::TEvCompileRequest> BuildCompileRequest() {
         UserToken.Reset(MakeIntrusive<NACLib::TUserToken>(""));
 
         TKqpQuerySettings querySettings(NKikimrKqp::EQueryType::QUERY_TYPE_SQL_GENERIC_QUERY);
@@ -42,11 +42,10 @@ class TSchemeQueryExecutor: public TActorBootstrapped<TSchemeQueryExecutor> {
 
         // TO DO: get default query timeout from the app config
         auto deadline = TAppData::TimeProvider->Now() + TDuration::Minutes(1);
-        TKqpCounters kqpCounters(AppData()->Counters, &TlsActivationContext->AsActorContext());
         IsInterestedInResult = std::make_shared<std::atomic<bool>>(true);
         UserRequestContext.Reset(MakeIntrusive<TUserRequestContext>());
 
-        return std::make_unique<TEvKqp::TEvCompileRequest>(
+        return std::make_unique<NPrivateEvents::TEvCompileRequest>(
             UserToken, // user token
             "", // client address
             Nothing(), // query uid in query cache
@@ -54,7 +53,7 @@ class TSchemeQueryExecutor: public TActorBootstrapped<TSchemeQueryExecutor> {
             false, // keep in query cache
             true, // is query action prepare?
             deadline, // deadline
-            kqpCounters.GetDbCounters(Database), // db counters
+            nullptr, // db counters are supplied by the compile service
             GUCSettings, // GUC settings
             Nothing(), // application name
             IsInterestedInResult, // is still interested in result?
@@ -69,7 +68,7 @@ class TSchemeQueryExecutor: public TActorBootstrapped<TSchemeQueryExecutor> {
         Become(&TThis::StateExecute);
     }
 
-    void HandleCompileResponse(const TEvKqp::TEvCompileResponse::TPtr& ev) {
+    void HandleCompileResponse(const NPrivateEvents::TEvCompileResponse::TPtr& ev) {
         const auto* result = ev->Get()->CompileResult.get();
         if (!result) {
             return Finish(Ydb::StatusIds::GENERIC_ERROR, "empty compile response");
@@ -173,7 +172,7 @@ public:
 
     STATEFN(StateExecute) {
         switch (ev->GetTypeRewrite()) {
-            hFunc(TEvKqp::TEvCompileResponse, HandleCompileResponse);
+            hFunc(NPrivateEvents::TEvCompileResponse, HandleCompileResponse);
         default:
             return StateBase(ev);
         }

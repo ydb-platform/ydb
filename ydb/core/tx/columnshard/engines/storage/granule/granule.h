@@ -31,15 +31,16 @@ class TColumnEngineForLogs;
 
 class TGranuleMeta: TNonCopyable {
 private:
-    TMonotonic ModificationLastTime = TMonotonic::Now();
     THashMap<ui64, std::shared_ptr<TPortionInfo>> Portions;
+    // LocalDB metadata is erased, but the portion stays in memory until Complete.
+    THashSet<ui64> ErasingPortions;
     THashMap<TInsertWriteId, std::shared_ptr<TWrittenPortionInfo>> InsertedPortions;
     THashMap<ui64, std::shared_ptr<TWrittenPortionInfo>> InsertedPortionsById;
-    THashMap<TInsertWriteId, std::shared_ptr<TPortionDataAccessor>> InsertedAccessors;
     std::unique_ptr<PortionIntervalTree::TPortionIntervalTree> IntervalTree;
 
     mutable bool AllowInsertionFlag = false;
     const TInternalPathId PathId;
+    const ui32 FirstPKColumnId;
     std::shared_ptr<NDataAccessorControl::IDataAccessorsManager> DataAccessorsManager;
     const NColumnShard::TGranuleDataCounters Counters;
     std::shared_ptr<NColumnShard::TShardDataStats> DataStats;
@@ -52,8 +53,10 @@ private:
     NGranule::NPortionsIndex::TPortionsIndex PortionsIndex;
     TLoadedKeyRanges LoadedKeyRanges = TLoadedKeyRanges::BuildNothing();
 
-    void OnBeforeChangePortion(const std::shared_ptr<TPortionInfo> portionBefore);
-    void OnAfterChangePortion(const std::shared_ptr<TPortionInfo> portionAfter, const bool onLoad = false);
+    void OnAddCommittedPortion(const std::shared_ptr<TPortionInfo>& portion, const bool onLoad);
+    void OnRemoveCommittedPortion(const std::shared_ptr<TPortionInfo>& portion, const bool publishCounters = true);
+    void AddInsertedPortion(const std::shared_ptr<TWrittenPortionInfo>& portion, const bool onLoad);
+    std::shared_ptr<TWrittenPortionInfo> ExtractInsertedPortion(const TInsertWriteId insertWriteId);
 
     TConclusion<std::shared_ptr<TPortionInfo>> GetInnerPortion(const TPortionInfo::TConstPtr& portion) const {
         if (!portion) {
@@ -80,7 +83,6 @@ public:
     }
 
     std::shared_ptr<ITxReader> BuildLoader(const std::shared_ptr<IBlobGroupSelector>& dsGroupSelector, TColumnEngineForLogs& engine);
-    bool TestingLoad(IDbWrapper& db, TColumnEngineForLogs& engine);
 
     const std::shared_ptr<NDataAccessorControl::IDataAccessorsManager>& GetDataAccessorsManager() const {
         return DataAccessorsManager;
@@ -92,15 +94,16 @@ public:
     }
 
     template <class TModifier>
-    void ModifyPortionOnExecute(
-        IDbWrapper& wrapper, const TPortionDataAccessor& portion, const TModifier& modifier, const ui32 firstPKColumnId) const {
+    void ModifyPortionOnExecute(IDbWrapper& wrapper, const TPortionDataAccessor& portion, const TModifier& modifier) const {
         const auto innerPortion = GetInnerPortion(portion.GetPortionInfoPtr()).DetachResult();
         YDB_LOG_VERIFY((ui64)innerPortion.get() == (ui64)&portion.GetPortionInfo());
         auto copy = innerPortion->MakeCopy();
         modifier(*copy);
+        DataStats->RemovePortionOnExecute(*innerPortion);
+        DataStats->AddPortionOnExecute(*copy);
         if (!HasAppData() || AppDataVerified().ColumnShardConfig.GetColumnChunksV0Usage()) {
             auto accessorCopy = portion.SwitchPortionInfo(std::move(copy));
-            accessorCopy.SaveToDatabase(wrapper, firstPKColumnId, false);
+            accessorCopy.SaveToDatabase(wrapper, FirstPKColumnId, false);
         } else {
             wrapper.WritePortion(portion.GetBlobIds(), *copy);
         }
@@ -110,13 +113,12 @@ public:
     void ModifyPortionOnComplete(const TPortionInfo::TConstPtr& portion, const TModifier& modifier) {
         const auto innerPortion = GetInnerPortion(portion).DetachResult();
         YDB_LOG_VERIFY((ui64)innerPortion.get() == (ui64)portion.get());
-        OnBeforeChangePortion(innerPortion);
+        OnRemoveCommittedPortion(innerPortion, /*publishCounters=*/false);
         modifier(innerPortion);
-        OnAfterChangePortion(innerPortion);
+        OnAddCommittedPortion(innerPortion, /*onLoad=*/false);
     }
 
-    void InsertPortionOnExecute(
-        NTabletFlatExecutor::TTransactionContext& txc, const std::shared_ptr<TPortionDataAccessor>& portion, const ui64 firstPKColumnId) const;
+    void InsertPortionOnExecute(NTabletFlatExecutor::TTransactionContext& txc, const std::shared_ptr<TPortionDataAccessor>& portion) const;
     void InsertPortionOnComplete(const std::shared_ptr<TPortionDataAccessor>& portion, IColumnEngine& engine);
 
     void CommitPortionOnExecute(
@@ -138,15 +140,19 @@ public:
         it->second->SetCommitSnapshot(ssRemove);
         TDbWrapper wrapper(txc.DB, nullptr);
         it->second->CommitToDatabase(wrapper);
+        DataStats->CommitInsertedPortionOnExecute(*it->second);
     }
 
     void AbortPortionOnComplete(const TInsertWriteId insertWriteId, IColumnEngine& engine) {
         CommitPortionOnComplete(insertWriteId, engine);
     }
 
-    void CommitImmediateOnExecute(NTabletFlatExecutor::TTransactionContext& txc, const TSnapshot& snapshot, const TPortionDataAccessor& portion,
-        const ui64 firstPKColumnId) const;
-    void CommitImmediateOnComplete(const std::shared_ptr<TPortionInfo> portion, IColumnEngine& engine);
+    void CommitImmediateOnExecute(
+        NTabletFlatExecutor::TTransactionContext& txc, const TSnapshot& snapshot, const TPortionDataAccessor& portion) const;
+
+    // a committed portion: the output of compaction, TTL or eviction, or one received by data sharing
+    void AppendPortionOnExecute(IDbWrapper& db, const TPortionDataAccessor& portion) const;
+    void ErasePortionOnExecute(IDbWrapper& db, const TPortionDataAccessor& portion);
 
     std::vector<NStorageOptimizer::TTaskDescription> GetOptimizerTasksDescription() const {
         return OptimizerPlanner->GetTasksDescription();
@@ -235,7 +241,7 @@ public:
     }
 
     const NColumnShard::TDataStatsByStorage& GetDataStats() const;
-    void RefreshDataCounters() const;
+    void PublishTableCounters() const;
 
     NStorageOptimizer::TOptimizationPriority GetCompactionPriority() const {
         return OptimizerPlanner->GetUsefulMetric();
@@ -272,7 +278,7 @@ public:
     }
 
     void UpsertPortionOnLoad(const std::shared_ptr<TPortionInfo>& portion);
-    void AddPortionsToOptimizer(const std::vector<std::shared_ptr<TPortionInfo>>& activePortions);
+    void RegisterActivePortions(const std::vector<TPortionInfo::TPtr>& activePortions, bool onLoad);
     // One batch of deferred loading, in the order of the index; returns the committed portions it added
     std::vector<std::shared_ptr<TPortionInfo>> AddPortionsLoadedInBatch(
         const std::vector<std::shared_ptr<TPortionInfo>>& portions, TLoadedKeyRanges&& loadedKeyRanges);
@@ -324,6 +330,9 @@ public:
 
     void SetLoadedKeyRanges(TLoadedKeyRanges&& loadedKeyRanges) {
         LoadedKeyRanges = std::move(loadedKeyRanges);
+        if (LoadedKeyRanges.CoversAll()) {
+            PublishTableCounters();
+        }
     }
 
     const TPortionInfo& GetPortionVerified(const ui64 portion) const {
@@ -362,7 +371,14 @@ public:
         return it != InsertedPortionsById.end() ? it->second : nullptr;
     }
 
-    bool ErasePortion(const ui64 portion);
+    TPortionInfo::TConstPtr GetPortionForAccessorLoad(const ui64 portion) const {
+        if (ErasingPortions.contains(portion)) {
+            return nullptr;
+        }
+        return GetPortionOptional(portion, false);
+    }
+
+    bool ErasePortionOnComplete(const ui64 portion);
 
     explicit TGranuleMeta(const TInternalPathId pathId, const TGranulesStorage& owner, const NColumnShard::TGranuleDataCounters& counters,
         const TVersionedIndex& versionedIndex);

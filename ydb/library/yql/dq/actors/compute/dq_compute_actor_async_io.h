@@ -48,6 +48,7 @@ struct IMemoryQuotaManager {
     // isOptional == false: the caller fails without the memory.
     virtual bool AllocateQuota(ui64 memorySize, bool isOptional) = 0;
     virtual void FreeQuota(ui64 memorySize) = 0;
+    virtual void UpdateMemInfo(void* /* op */, ui64 /* extraMemory */, ui32 /* efficiency */) {}
     virtual ui64 GetCurrentQuota() const = 0;
     virtual ui64 GetMaxMemorySize() const = 0;
     // > 0: bytes that may still be requested, mandatory or optional;

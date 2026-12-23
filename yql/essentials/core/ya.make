@@ -24,6 +24,8 @@ SRCS(
     yql_expr_type_annotation.h
     yql_expr_type_annotation_pg.cpp
     yql_expr_type_annotation_pg.h
+    yql_flexible_stats_helpers.cpp
+    yql_flexible_stats_helpers.h
     yql_func_stack.cpp
     yql_func_stack.h
     yql_gc_transformer.cpp
@@ -34,6 +36,8 @@ SRCS(
     yql_holding_file_storage.h
     yql_join.cpp
     yql_join.h
+    yql_lazy_udf_secure_params_provider.cpp
+    yql_lazy_udf_secure_params_provider.h
     yql_module_helpers.cpp
     yql_library_compiler.cpp
     yql_linear_checker.cpp
@@ -96,6 +100,7 @@ SRCS(
 
 PEERDIR(
     yql/essentials/core/project_settings
+    yql/essentials/core/user_data
     library/cpp/enumbitset
     library/cpp/random_provider
     library/cpp/threading/future

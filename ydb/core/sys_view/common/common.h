@@ -12,5 +12,20 @@ enum class EProcessorMode {
 
 constexpr size_t TOP_PARTITIONS_COUNT = 10;
 
+class TSystemViewScanMode {
+public:
+    void SetEmptyScan() {
+        EmptyScan = true;
+    }
+
+protected:
+    bool IsEmptyScan() const {
+        return EmptyScan;
+    }
+
+private:
+    bool EmptyScan = false;
+};
+
 } // NSysView
 } // NKikimr

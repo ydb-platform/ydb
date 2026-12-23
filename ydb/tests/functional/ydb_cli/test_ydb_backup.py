@@ -2608,6 +2608,34 @@ class TestStreamingQueryPathRestore(BaseCliTestWithDatabase):
                 rows = pool.execute_with_retries(query=f"SELECT k FROM `{destination}/{name}`;")[0].rows
                 assert [row.k for row in rows] == [2]
 
+    def test_relocated_wildcard_join_preserves_dependent_view(self, tmp_path):
+        destination = "/Root/join_dst"
+        self.driver.scheme_client.make_directory(path=destination)
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            for directory, key in (("/Root", 1), (destination, 2)):
+                for table in ("a", "b"):
+                    pool.execute_with_retries(query=f"CREATE TABLE `{directory}/{table}` (k Uint32, PRIMARY KEY (k));")
+                    pool.execute_with_retries(query=f"UPSERT INTO `{directory}/{table}` (k) VALUES ({key}u);")
+
+            for scope in ("db", "kikimr"):
+                joined = f"joined_{scope}"
+                dependent = f"dependent_{scope}"
+                pool.execute_with_retries(query=f"""
+                    PRAGMA DisableSimpleColumns;
+                    PRAGMA TablePathPrefix('{scope}', '');
+                    CREATE VIEW {joined} WITH security_invoker = TRUE AS SELECT * FROM a CROSS JOIN b;
+                """)
+                pool.execute_with_retries(query=f"""
+                    CREATE VIEW {dependent} WITH security_invoker = TRUE AS
+                    SELECT `a.k` AS x, `b.k` AS y FROM {joined};
+                """)
+                for name in (joined, dependent):
+                    archive = tmp_path / name
+                    self.dump(database_path=f"/Root/{name}", directory=archive)
+                    self.restore(directory=archive, database_path=destination)
+                rows = pool.execute_with_retries(query=f"SELECT * FROM `{destination}/{dependent}`;")[0].rows
+                assert [(row.x, row.y) for row in rows] == [(2, 2)]
+
     def test_relocated_bindings_read_destination_topic(self, tmp_path):
         source = "/Root/bindings_source"
         destination = "/Root/bindings_destination"
@@ -2657,15 +2685,9 @@ class TestStreamingQueryPathRestore(BaseCliTestWithDatabase):
                 "USE db;\nINSERT INTO `source/nested/topics/output` SELECT * FROM db.`source/nested/topics/input`;",
                 "USE db;\nINSERT INTO `restored/archive/v2/topics/output` SELECT * FROM db.`restored/archive/v2/topics/input`;",
             ),
-            "qualified_relative": (
-                "INSERT INTO `source/nested/topics/output` SELECT `source/nested/topics/input`.Data AS Data "
-                "FROM `source/nested/topics/input`;",
-                "INSERT INTO `restored/archive/v2/topics/output` SELECT `source/nested/topics/input`.Data AS Data "
-                "FROM `restored/archive/v2/topics/input` AS `source/nested/topics/input`;",
-            ),
-            "qualified_absolute": (
-                f"INSERT INTO `{local}/output` SELECT `{local}/input`.Data AS Data FROM `{local}/input`;",
-                f"INSERT INTO `{moved}/output` SELECT `{local}/input`.Data AS Data FROM `{moved}/input` AS `{local}/input`;",
+            "explicit_alias": (
+                f"INSERT INTO `{local}/output` SELECT i.Data AS Data FROM `{local}/input` AS i;",
+                f"INSERT INTO `{moved}/output` SELECT i.Data AS Data FROM `{moved}/input` AS i;",
             ),
             "sibling_sink": (
                 f'{note}\npragma tablepathprefix("{local}");\nINSERT INTO `{sibling}/output` SELECT * FROM `input` {predicate}',

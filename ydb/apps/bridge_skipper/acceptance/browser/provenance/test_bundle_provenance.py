@@ -224,6 +224,16 @@ class BundleProvenanceTest(unittest.TestCase):
         self.assertEqual(manifest["platform"], PLATFORM)
         self.assertIn(BROWSER, manifest["files"])
 
+        archive, = args.output.glob("*.tar.gz")
+        external = json.loads((args.output / (archive.name + ".manifest.json")).read_text())
+        self.assertEqual(external, {**manifest, "archive_sha256": digest(archive)})
+        with tarfile.open(archive, "r:gz") as packed:
+            files = [member.name for member in packed if member.isfile()]
+            self.assertCountEqual(files, [*manifest["files"], "bundle.json"])
+            self.assertEqual(json.load(packed.extractfile("bundle.json")), manifest)
+            for name, expected in manifest["files"].items():
+                self.assertEqual(hashlib.sha256(packed.extractfile(name).read()).hexdigest(), expected, name)
+
     def test_preparation_rejects_tampered_pinned_archive(self):
         args, upstream = self.preparation()
         args.browser_archive.write_bytes(args.browser_archive.read_bytes() + b"tampered-archive")

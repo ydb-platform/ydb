@@ -73,6 +73,12 @@ constexpr bool DEFAULT_USE_RPC_WRITER_IN_DQ = false;
 constexpr bool DEFAULT_PASS_OPT_LLVM_TO_DQ_CODECS = false;
 constexpr size_t DEFAULT_RPC_READER_INFLIGHT = 1;
 constexpr TDuration DEFAULT_RPC_READER_TIMEOUT = TDuration::Seconds(120);
+constexpr TDuration DEFAULT_RPC_WRITER_TIMEOUT = TDuration::Seconds(120);
+
+constexpr TDuration DQ_RPC_TOTAL_TIMEOUT = TDuration::Hours(24);
+constexpr TDuration DQ_RPC_SERVER_STALL_TIMEOUT = TDuration::Seconds(300);
+constexpr TDuration DQ_RPC_WRITER_CLOSE_TIMEOUT = TDuration::Minutes(15);
+
 const TSet<TString> DEFAULT_BLOCK_READER_SUPPORTED_TYPES = {"pg", "tuple"};
 const TSet<NUdf::EDataSlot> DEFAULT_BLOCK_READER_SUPPORTED_DATA_TYPES =
     {

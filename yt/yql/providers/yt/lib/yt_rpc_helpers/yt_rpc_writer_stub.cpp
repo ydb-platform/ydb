@@ -15,7 +15,8 @@ NYT::TRawTableWriterPtr CreateRpcTableWriter(
     const TString& /*token*/,
     const NYT::TRichYPath& /*path*/,
     const NYT::TFormat& /*format*/,
-    const NYT::TNode& /*writerOptions*/)
+    const NYT::TNode& /*writerOptions*/,
+    const NYT::TNode& /*dqWriterOptions*/)
 {
     ythrow yexception() << "DQ RPC writer is supported only on Linux";
 }

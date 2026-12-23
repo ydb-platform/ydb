@@ -1,5 +1,7 @@
 #include "dq_yt_rpc_helpers.h"
 
+#include <yt/yql/providers/yt/common/yql_configuration.h>
+
 #include <yt/yql/providers/yt/lib/yt_rpc_helpers/yt_convert_helpers.h>
 
 #include <util/string/cast.h>
@@ -71,6 +73,7 @@ std::unique_ptr<TSettingsHolder> CreateInputStreams(bool isArrow, const TString&
     auto client = DynamicPointerCast<NYT::NApi::NRpcProxy::TClient>(connection->CreateClient(clientOptions));
     Y_ABORT_UNLESS(client);
     auto apiServiceProxy = client->CreateApiServiceProxy();
+    const auto readerTimeout = TDuration::MilliSeconds(timeout);
 
     TVector<NYT::NApi::NRpcProxy::TApiServiceProxy::TReqReadTablePtr> requests;
 
@@ -85,10 +88,11 @@ std::unique_ptr<TSettingsHolder> CreateInputStreams(bool isArrow, const TString&
         originalIndexes.emplace_back(inputIdx++);
 
         auto request = apiServiceProxy.ReadTable();
-        client->InitStreamingRequest(*request);
-        request->ServerAttachmentsStreamingParameters().WriteTimeout = TDuration::MilliSeconds(timeout);
-        request->ClientAttachmentsStreamingParameters().ReadTimeout = TDuration::MilliSeconds(timeout);
-        request->ClientAttachmentsStreamingParameters().WriteTimeout = TDuration::MilliSeconds(timeout);
+        request->SetTimeout(DQ_RPC_TOTAL_TIMEOUT);
+        request->ClientAttachmentsStreamingParameters().ReadTimeout = readerTimeout;
+        request->ClientAttachmentsStreamingParameters().WriteTimeout = readerTimeout;
+        request->ServerAttachmentsStreamingParameters().ReadTimeout = DQ_RPC_SERVER_STALL_TIMEOUT;
+        request->ServerAttachmentsStreamingParameters().WriteTimeout = readerTimeout;
 
         TString ppath;
         auto tableYPath = ConvertYPathFromOld(richYPath);

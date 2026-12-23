@@ -1,1 +1,0 @@
-With Distconf outside bridge mode, `ydb admin cluster config replace --force` takes priority over ordinary requests and skips BSC and Console validation with or without voting. The replacement still requires a matching cluster, the next YAML version and a quorum. Pass `--allow-unknown-fields` separately to accept unknown fields.

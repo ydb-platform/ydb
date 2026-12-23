@@ -655,6 +655,12 @@ public:
     /// @note @ref NYT::TApiUsageError will be thrown if any client's method is called after shutdown
     ///
     virtual void Shutdown() = 0;
+
+private:
+    template <typename T>
+    friend class TPatchableField;
+
+    virtual const TNode& GetCachedCypressValue(const TString& path) = 0;
 };
 
 /// Create a rpc client for particular cluster.

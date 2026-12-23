@@ -1797,6 +1797,29 @@ const TNode::TMapType& TClient::GetDynamicConfiguration(const TString& configPro
     return *ClusterConfig_;
 }
 
+const TNode& TClient::GetCachedCypressValue(const TString& path)
+{
+    auto guard = Guard(CypressValueCacheLock_);
+
+    auto iter = CypressValueCache_.find(path);
+    if (iter != CypressValueCache_.end()) {
+        return iter->second;
+    }
+
+    TNode value;
+    try {
+        value = Get(path, TGetOptions().ReadFrom(EMasterReadKind::Cache));
+    } catch (const TErrorResponse& error) {
+        if (!error.IsResolveError()) {
+            throw;
+        }
+        YT_TLOG_WARNING("Cypress path is missing; using field default")
+            .With("Path", path);
+    }
+
+    return CypressValueCache_.emplace(path, std::move(value)).first->second;
+}
+
 void SetupClusterContext(
     TClientContext& context,
     const TString& serverName)

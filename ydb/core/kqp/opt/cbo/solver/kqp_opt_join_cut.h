@@ -6,6 +6,9 @@
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 #include <util/generic/bitmap.h>
 
+#include <bit>
+#include <limits>
+
 namespace NKikimr::NKqp {
 
 inline bool ContainsCondition(const auto& conditions, const TJoinColumn& left, const TJoinColumn& right) {
@@ -25,8 +28,8 @@ struct TJoinCut {
     using TGraph = TJoinHypergraph<TNodeSet>;
     using TEdge = typename TGraph::TEdge;
 
-    const TNodeSet& Left;
-    const TNodeSet& Right;
+    const TNodeSet Left;
+    const TNodeSet Right;
     const TVector<TEdge>& All;
     TStackVec<const TEdge*, 8> Edges;
     TVector<std::pair<TJoinColumn, TJoinColumn>> Filters;
@@ -50,15 +53,46 @@ struct TJoinCut {
         : Left(left), Right(right), All(graph.GetEdges())
     {
         // Iterate the intersection without allocating a temporary bitmap.
-        for (size_t i = 0; i < std::min(lhs.GetChunkCount(), rhs.GetChunkCount()); ++i) {
+        constexpr size_t ChunkBits = std::numeric_limits<TDynBitMap::TChunk>::digits;
+        const size_t count = std::min(lhs.GetChunkCount(), rhs.GetChunkCount());
+        for (size_t i = 0; i < count; ++i) {
             auto bits = lhs.GetChunks()[i] & rhs.GetChunks()[i];
             while (bits) {
-                Add(All[i * 64 + std::countr_zero(bits)]);
+                Add(All[i * ChunkBits + std::countr_zero(bits)]);
                 bits &= bits - 1;
             }
         }
         Resolve(graph);
     }
+
+    std::optional<double> FilterSelectivity(const TGraph& graph) const {
+        if (Filters.empty()) {
+            return std::nullopt;
+        }
+        auto stats = [&](const TJoinColumn& key) -> const TOptimizerStatistics& {
+            return graph.GetNodes()[graph.GetNodeId(key.RelName)].RelationOptimizerNode->Stats;
+        };
+        double selectivity = 1.;
+        for (const auto& [left, right] : Filters) {
+            selectivity *= EstimateColumnEquality(stats(left), left.AttributeName, stats(right), right.AttributeName);
+        }
+        return selectivity;
+    }
+
+    struct TOrientation {
+        const TJoinCut& Cut;
+        bool Flipped;
+
+        const TNodeSet& Left() const { return Flipped ? Cut.Right : Cut.Left; }
+        const TNodeSet& Right() const { return Flipped ? Cut.Left : Cut.Right; }
+        size_t Size() const { return Cut.Edges.size(); }
+        const TEdge& Edge(size_t i = 0) const {
+            const auto& e = *Cut.Edges[i];
+            return Flipped ? Cut.All[e.ReversedEdgeId] : e;
+        }
+    };
+
+    TOrientation Orient(bool flip) const { return {*this, flip}; }
 
 private:
     void Add(const TEdge& edge) {
@@ -107,37 +141,6 @@ private:
         }
     }
 
-public:
-    std::optional<double> FilterSelectivity(const TGraph& graph) const {
-        if (Filters.empty()) {
-            return std::nullopt;
-        }
-        auto stats = [&](const TJoinColumn& key) -> const TOptimizerStatistics& {
-            return graph.GetNodes()[graph.GetNodeId(key.RelName)].RelationOptimizerNode->Stats;
-        };
-        double selectivity = 1.;
-        for (const auto& [left, right] : Filters) {
-            selectivity *= EstimateColumnEquality(stats(left), left.AttributeName, stats(right), right.AttributeName);
-        }
-        return selectivity;
-    }
-
-    struct TOrientation {
-        const TJoinCut& Cut;
-        bool Flipped;
-
-        const TNodeSet& Left() const { return Flipped ? Cut.Right : Cut.Left; }
-        const TNodeSet& Right() const { return Flipped ? Cut.Left : Cut.Right; }
-        size_t Size() const { return Cut.Edges.size(); }
-        const TEdge& Edge(size_t i = 0) const {
-            const auto& e = *Cut.Edges[i];
-            return Flipped ? Cut.All[e.ReversedEdgeId] : e;
-        }
-    };
-
-    TOrientation Orient(bool flip) const { return {*this, flip}; }
-
-private:
     static bool RemovableCross(const TEdge& e) {
         return e.JoinKind == Cross && e.LeftJoinKeys.empty() && e.IsCommutative && !e.LeftAny && !e.RightAny;
     }

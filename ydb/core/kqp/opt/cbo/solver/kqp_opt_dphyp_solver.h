@@ -118,11 +118,10 @@ private:
     void EmitPair(const TNodeSet& left, const TNodeSet& right) {
         // A representative can seed the search before the whole endpoint
         // is present. Require a real bridge before emitting the pair.
+        auto bridges = [&](const TEdge* edge) { return edge->Bridges(right, left); };
         for (TSetBitsIt<TNodeSet> bits(right); bits.HasNext();) {
             const auto& node = Nodes_[bits.Next()];
-            if (Overlaps(node.Simple, left) || AnyOf(node.Complex, [&](const TEdge* edge) {
-                    return edge->Bridges(right, left);
-                })) {
+            if (Overlaps(node.Simple, left) || AnyOf(node.Complex, bridges)) {
                 Sink_.Join(left, right);
                 return;
             }

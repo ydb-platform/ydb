@@ -19,6 +19,9 @@ class TPropertyJoinSolver {
     using TGraph = TJoinHypergraph<TNodeSet>;
     using TEdge = typename TGraph::TEdge;
     using TOrientation = typename TJoinCut<TNodeSet>::TOrientation;
+    using TFrontier = TJoinFrontier<TProperties...>;
+    using TEntry = typename TFrontier::TEntry;
+    using TStates = typename TFrontier::TStates;
     using TClock = std::chrono::steady_clock;
 
     struct THints {
@@ -37,12 +40,12 @@ class TPropertyJoinSolver {
     };
 
     struct TGroup {
-        TJoinFrontier Plans;
+        TFrontier Plans;
         TDynBitMap Incident;
     };
 
     struct TCut {
-        TJoinFrontier& Output;
+        TFrontier& Output;
         THints Hints;
         bool Root;
         TJoinKeys Keys;
@@ -77,7 +80,7 @@ public:
             Root_.set(i);
             const auto& leaf = Graph_.GetNodes()[i].RelationOptimizerNode;
             GetHints(set).Apply(leaf->Stats);
-            Memo_[set].Plans.Seed(leaf);
+            Memo_[set].Plans.Seed(leaf, std::get<TProperties>(Properties_)...);
         }
         // One bit per predicate. A cut only needs edges touching both
         // inputs. The full eligibility check still belongs to TJoinCut.
@@ -172,7 +175,7 @@ private:
     // A property can bind several rules, each with its own view of which
     // inputs are useful. Project the frontiers only after all rules are bound.
     template <class... TRules>
-    Y_FORCE_INLINE void TryAlgorithm(const TCut& cut, const TJoinFrontier& left, const TJoinFrontier& right,
+    Y_FORCE_INLINE void TryAlgorithm(const TCut& cut, const TFrontier& left, const TFrontier& right,
                                      const TOrientation& inputs, EJoinAlgoType algo, bool forced, const TRules&... rules) {
         if constexpr (sizeof...(rules) < sizeof...(TProperties)) {
             std::get<sizeof...(rules)>(Properties_).Bind(inputs, algo, [&](const auto& rule) {
@@ -183,67 +186,60 @@ private:
             const auto& keys = cut.Keys;
             const auto& lhsKeys = inputs.Flipped ? keys.Right : keys.Left;
             const auto& rhsKeys = inputs.Flipped ? keys.Left : keys.Right;
-            auto visit = [&](const TJoinPlan& lhs, const TJoinPlan& rhs, bool alternative) {
-                if (!forced && !Provider_.IsJoinApplicable(lhs, rhs, lhsKeys, rhsKeys, algo, edge.JoinKind)) {
+            auto visit = [&](const TEntry& lhs, const TEntry& rhs) {
+                if (!forced && !Provider_.IsJoinApplicable(lhs.Plan, rhs.Plan, lhsKeys, rhsKeys, algo, edge.JoinKind)) {
                     return;
                 }
                 auto cost = [&](const TJoinActions& actions) {
                     Cost(cut, lhs, rhs, edge, lhsKeys, rhsKeys, algo, actions, rules...);
                 };
-                TJoinActions{.Alternative = alternative}.ForEach(lhs->Stats, rhs->Stats, cost, rules...);
+                const TJoinActions actions{.Alternative = lhs.Alternative || rhs.Alternative};
+                TStates::ForEachChoice(lhs.States, rhs.States, actions, cost, rules...);
             };
-            TJoinFrontier::ForEachPair(left, right, visit, rules...);
+            TFrontier::ForEachPair(left, right, visit, rules...);
         }
     }
 
     template <class... TRules>
-    Y_FORCE_INLINE void Cost(const TCut& cut, const TJoinPlan& lhs, const TJoinPlan& rhs, const TEdge& edge,
+    Y_FORCE_INLINE void Cost(const TCut& cut, const TEntry& lhs, const TEntry& rhs, const TEdge& edge,
               const TJoinKeyList& leftKeys, const TJoinKeyList& rightKeys, EJoinAlgoType algo,
               const TJoinActions& actions, const TRules&... rules) {
         if constexpr (sizeof...(rules) != 0) {
             CheckTimeout();
         }
         const auto filter = cut.FilterSelectivity;
-        auto stats = Provider_.ComputeJoinStatsV2(lhs->Stats, rhs->Stats, leftKeys, rightKeys,
+        auto stats = Provider_.ComputeJoinStatsV2(lhs.Plan->Stats, rhs.Plan->Stats, leftKeys, rightKeys,
             algo, edge.JoinKind, filter ? nullptr : cut.Hints.Rows, actions.ShuffleLeft.has_value(),
             actions.ShuffleRight.has_value(), filter ? nullptr : cut.Hints.Bytes);
-        (rules.Deliver(stats, lhs->Stats, rhs->Stats, actions), ...);
 
+        // Charge the join for its full output. Only its parent sees the
+        // filtered cardinality, with hints applied to the group result.
+        const auto rows = stats.Nrows;
+        const auto bytes = stats.ByteSize;
+        const auto selectivity = stats.Selectivity;
         if (filter) {
-            // The join pays for its full output. Only its parent sees the
-            // filtered cardinality, with hints applied to the group result.
-            auto output = stats;
-            output.Nrows *= *filter;
-            output.ByteSize *= *filter;
-            output.Selectivity *= *filter;
-            cut.Hints.Apply(output);
-            Retain(cut, lhs, rhs, edge, algo, actions, output, &stats);
-        } else {
-            Retain(cut, lhs, rhs, edge, algo, actions, stats, nullptr);
+            stats.Nrows *= *filter;
+            stats.ByteSize *= *filter;
+            stats.Selectivity *= *filter;
+            cut.Hints.Apply(stats);
         }
-    }
-
-    void Retain(const TCut& cut, const TJoinPlan& lhs, const TJoinPlan& rhs, const TEdge& edge,
-                EJoinAlgoType algo, const TJoinActions& actions, TOptimizerStatistics& stats, TOptimizerStatistics* beforeFilter) {
+        TStates states{rules.Deliver(stats, lhs.States.template Get<TProperties>(),
+                                     rhs.States.template Get<TProperties>(), actions)...};
         auto make = [&] {
-            // Internal nodes borrow graph-owned keys. Completion restores
-            // the remaining predicates on the selected tree.
-            auto node = MakeJoinInternal(std::move(stats), lhs, rhs, edge.LeftJoinKeys, edge.RightJoinKeys,
+            // The winning tree gets the full predicates during completion.
+            auto node = MakeJoinInternal(std::move(stats), lhs.Plan, rhs.Plan, edge.LeftJoinKeys, edge.RightJoinKeys,
                 edge.JoinKind, algo, edge.LeftAny, edge.RightAny, std::nullopt);
-            if (beforeFilter) {
-                node->StatsBeforeFilter = std::make_shared<TOptimizerStatistics>(std::move(*beforeFilter));
+            if (filter) {
+                node->StatsBeforeFilter = std::make_shared<TOptimizerStatistics>(node->Stats);
+                node->StatsBeforeFilter->Nrows = rows;
+                node->StatsBeforeFilter->ByteSize = bytes;
+                node->StatsBeforeFilter->Selectivity = selectivity;
             }
             actions.Apply(*node);
             return node;
         };
-        // No parent can use a different property at the root.
-        if (cut.Root || sizeof...(TProperties) == 0) {
-            cut.Output.KeepCheapest(stats.Cost, actions.Alternative, make);
-        } else {
-            cut.Output.Insert(stats, actions.Alternative, [&](const auto& a, const auto& b) {
-                return (std::get<TProperties>(Properties_).Covers(a, b) && ...);
-            }, make);
-        }
+        cut.Output.Insert(stats.Cost, actions.Alternative, std::move(states), cut.Root, make,
+            std::get<TProperties>(Properties_)...);
     }
 
     TGraph& Graph_;

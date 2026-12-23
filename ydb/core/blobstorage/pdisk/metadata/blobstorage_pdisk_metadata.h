@@ -17,7 +17,7 @@ void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMet
 enum class ERecoveryMode { Propose, Commit };
 
 TString RecoverPDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMetadataRecord& source,
-    const TMainKey& mainKey, const TString& yaml, ERecoveryMode mode, bool dryRun, TStringBuf confirmations);
+    const TMainKey& mainKey, const TString& yaml, ERecoveryMode mode, bool dryRun);
 
 void CleanPDiskMetadata(const TString& path, const TMainKey& mainKey);
 

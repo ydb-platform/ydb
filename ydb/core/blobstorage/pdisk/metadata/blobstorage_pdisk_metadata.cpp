@@ -262,7 +262,7 @@ void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMet
 }
 
 TString RecoverPDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMetadataRecord& source,
-        const TMainKey& mainKey, const TString& yaml, ERecoveryMode mode, bool dryRun, TStringBuf confirmations) {
+        const TMainKey& mainKey, const TString& yaml, ERecoveryMode mode, bool dryRun) {
     using namespace NStorage;
     using TKeeper = TDistributedConfigKeeper;
     const auto& base = source.GetCommittedStorageConfig();
@@ -354,9 +354,8 @@ TString RecoverPDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDi
             << base.GetGeneration() << ". Check the published configuration after restart";
     }
 
-    const TString target = TStringBuilder() << " generation " << generation << " fingerprint "
-        << HexEncode(config.GetFingerprint()) << " voter ";
-    const TString result = TStringBuilder() << (dryRun ? "Validated" : "Stored") << target << *disk.Guid;
+    const TString result = TStringBuilder() << (dryRun ? "Validated" : "Stored") << " generation " << generation
+        << " fingerprint " << HexEncode(config.GetFingerprint()) << " voter " << *disk.Guid;
     if (disk.Metadata.HasPromisedBallot()) {
         *recovered.MutablePromisedBallot() = disk.Metadata.GetPromisedBallot();
     }
@@ -390,18 +389,6 @@ TString RecoverPDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDi
         check(source.GetProposedStorageConfig());
     }
     if (!dryRun) {
-        THashSet<TString> expected;
-        for (const auto& voter : voters.GetDisks()) {
-            expected.emplace(TStringBuilder() << "Validated" << target << voter.GetGuid());
-        }
-        while (confirmations) {
-            if (!expected.erase(TString(confirmations.NextTok('\n')))) {
-                ythrow yexception() << "Mismatched or duplicate --dry-run result in --confirm-voters";
-            }
-        }
-        if (!expected.empty()) {
-            ythrow yexception() << "Provide --confirm-voters with the --dry-run results from all stopped static group disks";
-        }
         StoreMetadata(path, recovered, mainKey, std::move(disk.Payload));
     }
     return result;

@@ -444,7 +444,6 @@ public:
     TString JsonFile;
     TString CommittedYamlPath;
     TString ProposedYamlPath;
-    TString ConfirmVotersPath;
     TVector<NPDisk::TKey> MainKeyTmp;
     NPDisk::TMainKey MainKey;
     bool ClearProposed = false;
@@ -463,8 +462,6 @@ public:
         config.Opts->AddLongOption("committed-yaml",
             "Write committed YAML. With voting enabled, keep all voters stopped. Acknowledged changes may be lost.")
             .Optional().RequiredArgument("PATH").StoreResult(&CommittedYamlPath);
-        config.Opts->AddLongOption("confirm-voters", "File containing one --dry-run output line per voter for --committed-yaml")
-            .Optional().RequiredArgument("PATH").StoreResult(&ConfirmVotersPath);
         config.Opts->AddLongOption("proposed-yaml",
             "YAML file for ProposedStorageConfig.ConfigComposite. With voting enabled, stage a forced Replace on one "
             "stopped voter using its own dump. On restart the root must still have the same base and obtain quorum")
@@ -519,12 +516,7 @@ public:
             return EXIT_FAILURE;
         }
 
-        const bool voting = NStorage::IsVotingConfig(rec.GetCommittedStorageConfig());
-        if (!ConfirmVotersPath.empty() && (!voting || CommittedYamlPath.empty() || DryRun)) {
-            Cerr << "--confirm-voters is only for writing --committed-yaml in voting mode" << Endl;
-            return EXIT_FAILURE;
-        }
-        if (voting && (!CommittedYamlPath.empty() || !ProposedYamlPath.empty())) {
+        if (NStorage::IsVotingConfig(rec.GetCommittedStorageConfig()) && (!CommittedYamlPath.empty() || !ProposedYamlPath.empty())) {
             if ((!CommittedYamlPath.empty() && !ProposedYamlPath.empty()) || ClearProposed || AutoPrev) {
                 Cerr << "Choose --proposed-yaml or --committed-yaml without other metadata edits" << Endl;
                 return EXIT_FAILURE;
@@ -533,8 +525,7 @@ public:
                 const bool propose = !ProposedYamlPath.empty();
                 const auto mode = propose ? NPDisk::ERecoveryMode::Propose : NPDisk::ERecoveryMode::Commit;
                 const auto yaml = TUnbufferedFileInput(propose ? ProposedYamlPath : CommittedYamlPath).ReadAll();
-                const auto confirmations = ConfirmVotersPath.empty() ? TString() : TUnbufferedFileInput(ConfirmVotersPath).ReadAll();
-                Cout << NPDisk::RecoverPDiskMetadata(Path, rec, MainKey, yaml, mode, DryRun, confirmations) << Endl;
+                Cout << NPDisk::RecoverPDiskMetadata(Path, rec, MainKey, yaml, mode, DryRun) << Endl;
                 return EXIT_SUCCESS;
             } catch (const std::exception& ex) {
                 Cerr << ex.what() << Endl;

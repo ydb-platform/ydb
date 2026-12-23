@@ -931,8 +931,7 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
         policy["automatic_state_storage_management"] = False
         edited.write_text(yaml.safe_dump(current))
         prefix = f"Validated generation {new_gen} fingerprint "
-        accepted_preview = preview(stale_path)
-        assert accepted_preview.startswith(prefix)
+        assert preview(stale_path).startswith(prefix)
         assert read(stale_path) == stale
 
         source.write_text(json.dumps(original))
@@ -941,40 +940,30 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
         assert summary.startswith(prefix), summary
         assert previews == [f"{summary} voter {disk['Guid']}" for disk in disks.values()]
         assert read(paths[0]) == original
-        reject(reason=b"--confirm-voters")
-        manifest = tmp_path / "voters.txt"
-        confirm = ["--confirm-voters", str(manifest)]
-        # A vote for the same generation with a different parent has a different fingerprint.
-        mixed = previews.copy()
-        mixed[paths.index(stale_path)] = accepted_preview
-        for invalid in (previews[:-1], mixed):
-            manifest.write_text("\n".join(invalid) + "\n")
-            reject(*confirm, reason=b"--confirm-voters")
-        manifest.write_text("\n".join(previews) + "\n")
 
         current["metadata"]["cluster"] = "foreign"
         edited.write_text(yaml.safe_dump(current))
-        reject(*confirm)
+        reject()
         current["metadata"]["cluster"] = self.metadata_section["cluster"]
         policy["enable_distconf_commit_barrier"] = False
         edited.write_text(yaml.safe_dump(current))
-        reject(*confirm)
+        reject()
         policy["enable_distconf_commit_barrier"] = True
         for invalid, reason in self._invalid_distconf_variants(current):
             edited.write_text(invalid)
             reject("--dry-run", reason=reason)
-            reject(*confirm, reason=reason)
+            reject(reason=reason)
         edited.write_text(yaml.safe_dump(current))
-        reject(*confirm, "--clear-proposed")
-        reject(*confirm, "--auto-prev")
+        reject("--clear-proposed")
+        reject("--auto-prev")
         changed = json.loads(source.read_text())
         changed["CommittedStorageConfig"]["Generation"] = str(new_gen)
         source.write_text(json.dumps(changed))
-        reject(*confirm)
+        reject()
         source.write_text(json.dumps(original))
 
         for path in [*paths, paths[0]]:
-            yatest.common.execute([*cli, "write", path, *write, *confirm])
+            yatest.common.execute([*cli, "write", path, *write])
         restored = read(paths[0])["CommittedStorageConfig"]
         assert int(restored["Generation"]) == new_gen
         assert base64.b64decode(restored["Fingerprint"]).hex() == summary[len(prefix):].lower()

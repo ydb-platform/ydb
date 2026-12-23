@@ -76,16 +76,9 @@ public:
 
     TWritingContext(const ui64 tabletId, const NActors::TActorId& tabletActorId, const std::shared_ptr<ISnapshotSchema>& actualSchema,
         const std::shared_ptr<IStoragesManager>& operators, const std::shared_ptr<NColumnShard::TSplitterCounters>& splitterCounters,
-<<<<<<< HEAD
-        const std::shared_ptr<NColumnShard::TWriteCounters>& writingCounters, const TSnapshot& applyToSnapshot,
-        const std::optional<ui64>& lockId, const std::optional<NKikimrDataEvents::ELockMode>& lockMode,
-        const std::shared_ptr<TActivityChecker>& activityChecker, const bool noTxWrite, const NActors::TActorId& bufferizationPortionsActorId,
-        const bool isBulk)
-=======
         const std::shared_ptr<NColumnShard::TWriteCounters>& writingCounters, const TSnapshot& applyToSnapshot, const ui64 lockId,
         const std::optional<NKikimrDataEvents::ELockMode>& lockMode, const std::shared_ptr<TActivityChecker>& activityChecker,
-        const bool noTxWrite, const NActors::TActorId& bufferizationPortionsActorId, const bool isBulk, const bool passWriteGate)
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
+        const bool noTxWrite, const NActors::TActorId& bufferizationPortionsActorId, const bool isBulk)
         : TabletId(tabletId)
         , BufferizationPortionsActorId(bufferizationPortionsActorId)
         , TabletActorId(tabletActorId)

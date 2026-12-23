@@ -1,5 +1,7 @@
 #include "columnshard_impl.h"
 
+#include "tablet/write_queue.h"
+
 namespace NKikimr::NColumnShard {
 
 class TAbortWriteTransaction: public NTabletFlatExecutor::TTransactionBase<TColumnShard> {
@@ -47,18 +49,8 @@ void TColumnShard::TransactionToAbort(const ui64 lockId) {
             return;
         }
         lock->SetNeedsAborting();
-<<<<<<< HEAD
-        MaybeAbortTransaction(lockId);
-=======
->>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
     }
-    TWriteGate::TWritesOfLock writes = GetWriteGate().ExtractWritesOfLock(lockId);
-    for (const TWriteTask& task : writes.QueuedWrites) {
-        task.Abort(this, "transaction is aborted", ActorContext(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
-    }
-    for (const NOlap::TEvPassWriteGate::TPtr& ev : writes.WaitingForLoadedPortions) {
-        FailStartedWrite(*ev->Get(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, "transaction is aborted", ActorContext());
-    }
+    WriteTasksQueue->AbortWrites(lockId, ActorContext());
     MaybeAbortTransaction(lockId);
 }
 

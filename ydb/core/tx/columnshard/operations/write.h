@@ -70,8 +70,7 @@ private:
     YDB_READONLY_FLAG(Bulk, false);
     const std::shared_ptr<NOlap::TActivityChecker> Activity = std::make_shared<NOlap::TActivityChecker>();
 
-    void PrepareAndPersist(
-        NTabletFlatExecutor::TTransactionContext& txc, const std::vector<TInsertWriteId>& insertWriteIds, const std::vector<ui64>& portionIds);
+    void PrepareAndPersist(NTabletFlatExecutor::TTransactionContext& txc, const std::vector<TInsertWriteId>& insertWriteIds);
 
 public:
     using TPtr = std::shared_ptr<TWriteOperation>;
@@ -91,12 +90,7 @@ public:
     void Start(TColumnShard& owner, const NEvWrite::IDataContainer::TPtr& data, const NActors::TActorId& source,
         const NOlap::TWritingContext& context, const std::shared_ptr<NLWTrace::TOrbit>& orbit, const ui64 txId,
         const TMonotonic orbitStartInstant);
-<<<<<<< HEAD
-    void OnWriteFinish(
-        NTabletFlatExecutor::TTransactionContext& txc, const std::vector<TInsertWriteId>& insertWriteIds, const bool ephemeralFlag);
-=======
     void PrepareImmediate();
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
     void CommitOnExecute(TColumnShard& owner, NTabletFlatExecutor::TTransactionContext& txc, const NOlap::TSnapshot& snapshot) const;
     void CommitOnComplete(TColumnShard& owner) const;
     void AbortOnExecute(TColumnShard& owner, NTabletFlatExecutor::TTransactionContext& txc) const;

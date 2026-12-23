@@ -462,48 +462,6 @@ Y_UNIT_TEST_SUITE(Normalizers) {
         TestNormalizerImpl<TPortionsCleaner>(TLocalNormalizerChecker());
     }
 
-<<<<<<< HEAD
-    Y_UNIT_TEST(InsertedPortionsCleanerNormalizer) {
-        class TLocalNormalizerChecker: public TNormalizerChecker {
-        public:
-            virtual ui64 RowCountAfterReboot() const override {
-                return 0;
-            }
-
-            virtual void CorrectFeatureFlagsOnStart(TFeatureFlags& /* featuresFlags */) const override {
-            }
-
-            virtual void CorrectConfigurationOnStart(NKikimrConfig::TColumnShardConfig& columnShardConfig) const override {
-                {
-                    auto* repair = columnShardConfig.MutableRepairs()->Add();
-                    repair->SetClassName("CleanInsertedPortions");
-                    repair->SetDescription("Removing inserted portions");
-                }
-            }
-        };
-
-        TestNormalizerImpl<TInsertedPortionsCleaner>(TLocalNormalizerChecker());
-    }
-
-    Y_UNIT_TEST_DUO(SchemaVersionsNormalizer, Standalone) {
-        class TLocalNormalizerChecker: public TNormalizerChecker {
-        public:
-            virtual void CorrectFeatureFlagsOnStart(TFeatureFlags& featuresFlags) const override {
-                featuresFlags.SetEnableWritePortionsOnInsert(true);
-            }
-
-            virtual void CorrectConfigurationOnStart(NKikimrConfig::TColumnShardConfig& columnShardConfig) const override {
-                auto* repair = columnShardConfig.MutableRepairs()->Add();
-                repair->SetClassName("SchemaVersionCleaner");
-                repair->SetDescription("Removing unused schema versions");
-            }
-        };
-
-        TestNormalizerImpl<TSchemaVersionsCleaner<Standalone>>(TLocalNormalizerChecker(), Standalone);
-    }
-
-=======
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
     Y_UNIT_TEST(CleanEmptyPortionsNormalizer) {
         class TLocalNormalizerChecker: public TNormalizerChecker {
         public:

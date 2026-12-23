@@ -52,6 +52,13 @@ public:
         return *Controller->GetTheOnlyShard();
     }
 
+    void RebootWithBlockedCoordinator(TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult>& replies) {
+        RebootTablet(Runtime, TTestTxConfig::TxTablet0, Sender);
+        Runtime.WaitFor("blocked coordinator reply", [&] {
+            return !replies.empty();
+        }, Timeout);
+    }
+
     void RestartAndWaitForMediator() {
         const ui64 step = Tablet().GetSnapshotOrdering().GetMaxObservedStep() + 10;
         RebootTablet(Runtime, TTestTxConfig::TxTablet0, Sender);
@@ -343,6 +350,72 @@ public:
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
+    Y_UNIT_TEST(ScanAtLastPlannedStepRunsDuringCatchUp) {
+        TTestShard shard;
+        const auto step = shard.StartDistributedCommit();
+        shard.FinishDistributedCommit(step);
+        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> replies(shard.Runtime);
+        shard.RebootWithBlockedCoordinator(replies);
+
+        TShardReader reader(shard.Runtime, TTestTxConfig::TxTablet0, TableId, NOlap::TSnapshot::MaxForPlanStep(step.Val()));
+        reader.SetReplyColumnIds(shard.Table.GetColumnIds({ "timestamp" }));
+        reader.StartScanner();
+        UNIT_ASSERT(reader.WaitScannerAnswer(Timeout));
+        reader.Ack();
+        reader.ContinueReadAll();
+        UNIT_ASSERT(reader.IsCorrectlyFinished());
+        UNIT_ASSERT_VALUES_EQUAL(reader.GetRecordsCount(), 1);
+    }
+
+    Y_UNIT_TEST(FutureScanRequestsPlanStepAfterCatchUp) {
+        TTestShard shard;
+        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> replies(shard.Runtime);
+        shard.RebootWithBlockedCoordinator(replies);
+
+        const ui64 step = shard.Tablet().GetSnapshotOrdering().GetMaxObservedStep() + 1000000;
+        TBlockEvents<TEvMediatorTimecast::TEvWaitPlanStep> waits(shard.Runtime);
+        TShardReader reader(shard.Runtime, TTestTxConfig::TxTablet0, TableId, NOlap::TSnapshot::MaxForPlanStep(step));
+        reader.SetReplyColumnIds(shard.Table.GetColumnIds({ "timestamp" }));
+        reader.StartScanner();
+        shard.WaitForScanQueuedBySnapshot();
+        UNIT_ASSERT(waits.empty());
+        replies.Unblock();
+        shard.Runtime.WaitFor("scan plan step request", [&] {
+            return !waits.empty();
+        }, Timeout);
+        UNIT_ASSERT_VALUES_EQUAL(waits.front()->Get()->PlanStep, step);
+    }
+
+    Y_UNIT_TEST(WriteWaitsForMediatorTime) {
+        TTestShard shard;
+        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> replies(shard.Runtime);
+        shard.RebootWithBlockedCoordinator(replies);
+
+        shard.SubmitNoTxWrite(42, NEvWrite::EModificationType::Upsert);
+        shard.ExpectNoReply(shard.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesInFly(), 1);
+        UNIT_ASSERT(shard.Tablet().GetIndexAs<NOlap::TColumnEngineForLogs>().GetTables().begin()->second->GetPortions().empty());
+
+        replies.Unblock();
+        shard.ExpectNoTxReply(shard.Sender);
+    }
+
+    Y_UNIT_TEST(WriteTimesOutDuringMediatorCatchUp) {
+        TTestShard shard;
+        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> replies(shard.Runtime);
+        shard.RebootWithBlockedCoordinator(replies);
+        shard.Runtime.EnableScheduleForActor(replies.front()->GetRecipientRewrite());
+
+        const auto sentAt = shard.Runtime.GetCurrentTime();
+        UNIT_ASSERT(WriteData(shard.Runtime, shard.Sender, TTestTxConfig::TxTablet0, 2, TableId, MakeTestBlob({ 42, 43 }, shard.Table.Schema),
+            shard.Table.Schema, nullptr, NEvWrite::EModificationType::Upsert, /*lockId=*/0, TDuration::Seconds(1)));
+        const auto result = shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(shard.Sender, Timeout);
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED);
+        UNIT_ASSERT_GE(shard.Runtime.GetCurrentTime() - sentAt, TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesInFly(), 0);
+    }
+
     Y_UNIT_TEST(ReadOwnWriteAfterAccessorEviction) {
         TTestShard shard;
         const auto cache = NOlap::NDataAccessorControl::TGeneralCache::MakeServiceId(shard.Runtime.GetNodeId(0));
@@ -669,6 +742,35 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         const auto& tables = shard.Tablet().GetIndexAs<NOlap::TColumnEngineForLogs>().GetTables();
         UNIT_ASSERT_VALUES_EQUAL(tables.begin()->second->GetPortions().begin()->second->GetRecordsCount(), 2);
         shard.FinishDistributedCommit(step);
+    }
+
+    Y_UNIT_TEST(QueuedNoTxAndPlannedWriteOnDifferentTablesHaveDistinctInsertIds) {
+        TTestShard shard;
+        const auto& table = shard.Table;
+        constexpr ui64 otherTableId = TableId + 1;
+        Y_UNUSED(SetupSchema(shard.Runtime, shard.Sender,
+            TTestSchema::CreateTableTxBody(otherTableId, table.Standalone, table.Schema, table.Pk, {}, 1), TxId - 1));
+        const auto step = shard.StartDistributedCommit();
+        UNIT_ASSERT(WriteData(shard.Runtime, shard.Sender, SecondTxId, otherTableId, MakeTestBlob({ 42, 43 }, table.Schema), table.Schema, false,
+            nullptr, NEvWrite::EModificationType::Delete, /*lockId=*/0));
+
+        const auto& tables = shard.Tablet().GetIndexAs<NOlap::TColumnEngineForLogs>().GetTables();
+        UNIT_ASSERT_VALUES_EQUAL(tables.size(), 2);
+        shard.Runtime.WaitFor("both writes installed", [&] {
+            for (const auto& [_, granule] : tables) {
+                if (granule->GetInsertedPortions().empty()) {
+                    return false;
+                }
+            }
+            return true;
+        }, Timeout);
+        std::set<NOlap::TInsertWriteId> ids;
+        for (const auto& [_, granule] : tables) {
+            ids.insert(granule->GetInsertedPortions().begin()->first);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(ids.size(), 2);
+        shard.FinishDistributedCommit(step);
+        shard.ExpectNoTxReply(shard.Sender);
     }
 
     Y_UNIT_TEST(NoTxDeleteWaitsForEarlierWriteToTheSameKey) {

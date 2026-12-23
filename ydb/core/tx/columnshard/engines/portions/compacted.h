@@ -49,7 +49,7 @@ public:
     }
 
     void SetRemoveSnapshot(const TSnapshot& snapshot) override {
-        YDB_LOG_ENSURE(!RemoveSnapshot.Has() && snapshot.Valid(), {"snapshot", snapshot});
+        AFL_ENSURE(!RemoveSnapshot.Has() && snapshot.Valid())("snapshot", snapshot);
         RemoveSnapshot.Set(snapshot);
     }
 

@@ -668,53 +668,10 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
     trackStart(rawPathId, arrowData->GetSize(), modificationType, isBulk);
     LWTRACK(WriteEnqueued, *orbit, rawPathId, TabletID(), record.GetTxId(), cookie, TMonotonic::Now() - receivedAt);
 
-<<<<<<< HEAD
     WriteTasksQueue->Enqueue(TWriteTask(arrowData, schema, source, ev->Recipient, granuleShardingVersionId, pathId, cookie, mvccSnapshot, lockId,
-        record.GetLockNodeId(), lockMode, *mType, behaviour, writeTimeout, record.GetTxId(), isBulk,
+        lockNodeId, lockMode, *mType, behaviour, writeTimeout, record.GetTxId(), isBulk,
         record.HasOverloadSubscribe() ? record.GetOverloadSubscribe() : std::optional<ui64>(), std::move(orbit), receivedAt));
     WriteTasksQueue->Drain(false, ctx);
-=======
-    GetWriteGate().AddToWriteQueue(TWriteTask(arrowData, schema, source, granuleShardingVersionId, pathId, cookie, mvccSnapshot, lockId,
-        lockNodeId, lockMode, *mType, behaviour, writeTimeout, record.GetTxId(), isBulk, std::move(orbit), receivedAt));
-    DrainWriteQueue(ctx);
-}
-
-void TColumnShard::DrainWriteQueue(const TActorContext& ctx, const bool isRetryWakeup) {
-    TWriteGate::TDrainedWrites drained = GetWriteGate().DrainWriteQueue(ctx, isRetryWakeup);
-    for (const TWriteTask& task : drained.TableDropped) {
-        task.Abort(this, "table is dropped", ctx, NKikimrDataEvents::TEvWriteResult::STATUS_SCHEME_CHANGED);
-    }
-    for (const TWriteTask& task : drained.LockAborted) {
-        task.Abort(this, "transaction is aborted", ctx, NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
-    }
-    for (const auto& [task, overload] : drained.TimedOut) {
-        if (overload != EOverloadStatus::None) {
-            task.FailByOverload(this, overload, ctx);
-        } else {
-            task.Abort(this, "timeout", ctx, NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED);
-        }
-    }
-    for (const NOlap::TEvPassWriteGate::TPtr& ev : drained.TimedOutWaitingForLoadedPortions) {
-        FailStartedWrite(*ev->Get(), NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED, "timeout", ctx);
-    }
-    for (const TWriteTask& task : drained.ToStart) {
-        task.Execute(this, ctx);
-    }
-}
-
-void TColumnShard::FailStartedWrite(const NOlap::TEvPassWriteGate& batch, const NKikimrDataEvents::TEvWriteResult::EStatus status,
-    const TString& reason, const TActorContext& ctx) {
-    const NEvWrite::TWriteData& writeData = batch.GetWriteData();
-    const NEvWrite::TWriteMeta& writeMeta = writeData.GetWriteMeta();
-    const TWriteOperation::TPtr operation = OperationsManager->GetOperationVerified((TOperationWriteId)writeMeta.GetWriteId());
-    Counters.GetWritesMonitor()->OnFinishWrite(writeData.GetSize(), 1);
-    TrackWriteFailed(writeMeta, "wait_loaded_portions", ToString(status), reason);
-    writeMeta.OnStage(NEvWrite::EWriteStage::Replied);
-    ctx.Send(writeMeta.GetSource(),
-        NEvents::TDataEvents::TEvWriteResult::BuildError(TabletID(), operation->GetErrorReplyTxId(writeMeta), status, reason).release(), 0,
-        operation->GetCookie());
-    writeMeta.OnStage(NEvWrite::EWriteStage::Aborted);
-    FinishFailedWrite(*operation);
 }
 
 void TColumnShard::FinishFailedWrite(const TWriteOperation& operation) {
@@ -724,24 +681,6 @@ void TColumnShard::FinishFailedWrite(const TWriteOperation& operation) {
     } else {
         MaybeAbortTransaction(operation.GetLockId());
     }
-}
-
-void TColumnShard::Handle(NOlap::TEvPassWriteGate::TPtr& ev, const TActorContext& ctx) {
-    switch (GetWriteGate().PassPreparedBatch(ev, ctx)) {
-        case TWriteGate::EBatchDecision::Pass:
-            NConveyorComposite::TInsertServiceOperator::SendTaskToExecute(std::make_shared<NOlap::TStartWritingPreparedBatchTask>(
-                std::move(ev->Get()->MutableWriteData()), ev->Get()->GetBatch(), ev->Get()->GetContext()));
-            return;
-        case TWriteGate::EBatchDecision::Hold:
-            return;
-        case TWriteGate::EBatchDecision::TableDropped:
-            FailStartedWrite(*ev->Get(), NKikimrDataEvents::TEvWriteResult::STATUS_SCHEME_CHANGED, "table is dropped", ctx);
-            return;
-        case TWriteGate::EBatchDecision::LockAborted:
-            FailStartedWrite(*ev->Get(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, "transaction is aborted", ctx);
-            return;
-    }
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
 }
 
 }   // namespace NKikimr::NColumnShard

@@ -9,11 +9,7 @@ class TCSInitialization: public TCommonCountersOwner {
 private:
     using TBase = TCommonCountersOwner;
 
-<<<<<<< HEAD
     const NMonitoring::THistogramPtr HistogramTabletInitializationMs;
-=======
-    const NMonitoring::THistogramPtr HistogramMediatorTimeInitializationDurationMs;
->>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
     const NMonitoring::THistogramPtr HistogramTxInitDurationMs;
     const NMonitoring::THistogramPtr HistogramTxUpdateSchemaDurationMs;
     const NMonitoring::THistogramPtr HistogramTxInitSchemaDurationMs;
@@ -22,10 +18,6 @@ private:
     const NMonitoring::THistogramPtr HistogramSwitchToWorkFromCreateDurationMs;
 
 public:
-    void OnMediatorTimeReady(const TDuration duration) const {
-        HistogramMediatorTimeInitializationDurationMs->Collect(duration.MilliSeconds());
-    }
-
     void OnTxInitFinished(const TDuration d) const {
         HistogramTxInitDurationMs->Collect(d.MilliSeconds());
     }
@@ -49,12 +41,7 @@ public:
 
     TCSInitialization(TCommonCountersOwner& owner)
         : TBase(owner, "stage", "initialization")
-<<<<<<< HEAD
         , HistogramTabletInitializationMs(TBase::GetHistogram("TabletInitializationMs", NMonitoring::ExponentialHistogram(15, 2, 32)))
-=======
-        , HistogramMediatorTimeInitializationDurationMs(
-              TBase::GetHistogram("MediatorTimeInitializationDurationMs", NMonitoring::ExponentialHistogram(20, 2, 1)))
->>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
         , HistogramTxInitDurationMs(TBase::GetHistogram("TxInitDurationMs", NMonitoring::ExponentialHistogram(15, 2, 32)))
         , HistogramTxUpdateSchemaDurationMs(TBase::GetHistogram("TxInitDurationMs", NMonitoring::ExponentialHistogram(15, 2, 32)))
         , HistogramTxInitSchemaDurationMs(TBase::GetHistogram("TxInitSchemaDurationMs", NMonitoring::ExponentialHistogram(15, 2, 32)))

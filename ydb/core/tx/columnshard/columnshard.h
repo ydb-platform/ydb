@@ -141,12 +141,8 @@ public:
         , LockId(lockId)
         , ReadMode(readMode)
     {
-<<<<<<< HEAD
         AFL_VERIFY(Snapshot.Valid());
-=======
-        YDB_LOG_VERIFY(Snapshot.Valid());
-        YDB_LOG_VERIFY(ReadMode != EReadMode::NoScan);
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
+        AFL_VERIFY(ReadMode != EReadMode::NoScan);
     }
 
     TString ToString() const {

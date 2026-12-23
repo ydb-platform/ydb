@@ -127,7 +127,6 @@ class TGranuleMeta: TNonCopyable {
 private:
     TMonotonic ModificationLastTime = TMonotonic::Now();
     THashMap<ui64, std::shared_ptr<TPortionInfo>> Portions;
-    TAtomic LastInsertWriteId = 1;
     THashMap<TInsertWriteId, std::shared_ptr<TWrittenPortionInfo>> InsertedPortions;
     THashMap<ui64, std::shared_ptr<TWrittenPortionInfo>> InsertedPortionsById;
     std::unique_ptr<PortionIntervalTree::TPortionIntervalTree> IntervalTree;
@@ -174,10 +173,6 @@ private:
 public:
     std::vector<TCSMetadataRequest> CollectMetadataRequests() {
         return ActualizationIndex->CollectMetadataRequests(Portions);
-    }
-
-    TInsertWriteId BuildNextInsertWriteId() {
-        return (TInsertWriteId)AtomicIncrement(LastInsertWriteId);
     }
 
     const NStorageOptimizer::IOptimizerPlanner& GetOptimizerPlanner() const {
@@ -231,22 +226,9 @@ public:
     void AbortPortionOnExecute(
         NTabletFlatExecutor::TTransactionContext& txc, const TInsertWriteId insertWriteId, const TSnapshot ssRemove) const {
         auto it = InsertedPortions.find(insertWriteId);
-<<<<<<< HEAD
         AFL_VERIFY(it != InsertedPortions.end());
         AFL_VERIFY(InsertedPortionsById.contains(it->second->GetPortionId()));
-        // it is better to set remove snapshot before the commit snapshot
-        // because otherwise concurrent readers may see the portion as just committed while
-        // the commit snapshot is already set, but the remove snapshot is not set yet.
-        // this problem should be addressed properly by a synchronized (or atomic) access
-        // to this part of the portion info state https://github.com/ydb-platform/ydb/issues/27205.
-        // until then, this workaround is better than nothing.
-        it->second->SetRemoveSnapshot(ssRemove);
-        it->second->SetCommitSnapshot(ssRemove);
-=======
-        YDB_LOG_VERIFY(it != InsertedPortions.end());
-        YDB_LOG_VERIFY(InsertedPortionsById.contains(it->second->GetPortionId()));
         it->second->Abort(ssRemove);
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
         TDbWrapper wrapper(txc.DB, nullptr);
         it->second->CommitToDatabase(wrapper);
     }

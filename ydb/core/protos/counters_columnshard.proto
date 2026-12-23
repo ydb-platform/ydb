@@ -52,8 +52,6 @@ enum ESimpleCounters {
     COUNTER_TX_COMPLETE_LAG = 42                            [(CounterOpts) = {Name: "TxCompleteLag"}];
     COUNTER_DATA_BYTES = 43                                 [(CounterOpts) = {Name: "DataBytes"}];
     COUNTER_INDEX_BYTES = 44                                [(CounterOpts) = {Name: "IndexBytes"}];
-<<<<<<< HEAD
-=======
     COUNTER_SCANS_WAITING_SNAPSHOT = 45                     [(CounterOpts) = {Name: "ScansWaitingSnapshot"}];
     COUNTER_SCANS_WAITING_LOADED_PORTIONS = 46              [(CounterOpts) = {Name: "ScansWaitingLoadedPortions"}];
     COUNTER_WRITES_WAITING_LOADED_PORTIONS = 47             [(CounterOpts) = {Name: "WritesWaitingLoadedPortions"}];
@@ -61,7 +59,6 @@ enum ESimpleCounters {
     COUNTER_NO_TX_WAITING_REPLY_REQUESTS = 49               [(CounterOpts) = {Name: "NoTx/WaitingReply/Requests"}];
     COUNTER_NO_TX_OLDEST_COMMIT_WAIT_MS = 50                [(CounterOpts) = {Name: "NoTx/WaitingCommit/OldestAgeMs"}];
     COUNTER_NO_TX_OLDEST_REPLY_WAIT_MS = 51                 [(CounterOpts) = {Name: "NoTx/WaitingReply/OldestAgeMs"}];
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
 }
 
 enum ECumulativeCounters {

@@ -225,22 +225,6 @@ public:
         return GetOperationVerified(it->second);
     }
 
-<<<<<<< HEAD
-    void LinkInsertWriteIdToOperationWriteId(const std::vector<TInsertWriteId>& insertions, const TOperationWriteId operationId) {
-        const auto op = GetOperationVerified(operationId);
-        AFL_VERIFY(op->GetInsertWriteIds() == insertions)("operation_data", JoinSeq(", ", op->GetInsertWriteIds()))(
-            "expected", JoinSeq(", ", insertions));
-        for (auto&& i : insertions) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
-                {"event", "add_write_id_to_operation_id"},
-                {"writeId", i},
-                {"operationId", operationId});
-            InsertWriteIdToOpWriteId.emplace(i, operationId);
-        }
-    }
-
-=======
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
     bool Load(NTabletFlatExecutor::TTransactionContext& txc);
 
     std::vector<ui64> GetLockIdsOfNotProposedTransactions() const;
@@ -306,8 +290,8 @@ public:
 
     TWriteOperation::TPtr CreateWriteOperation(const TUnifiedPathId& pathId, const ui64 lockId, const ui64 cookie,
         const std::optional<ui32> granuleShardingVersionId, const NEvWrite::EModificationType mType, const bool isBulk);
-    void PrepareAndPersistOperation(NTabletFlatExecutor::TTransactionContext& txc, TWriteOperation& owner,
-        const std::vector<TInsertWriteId>& insertWriteIds, const std::vector<ui64>& portionIds);
+    void PrepareAndPersistOperation(
+        NTabletFlatExecutor::TTransactionContext& txc, TWriteOperation& owner, const std::vector<TInsertWriteId>& insertWriteIds);
 
     ui64 AllocateNoTxLockId();
 

@@ -60,15 +60,9 @@ bool TOperationsManager::Load(NTabletFlatExecutor::TTransactionContext& txc) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_TX, "",
                 {"event", "register_operation_on_load"},
                 {"operationId", operation->GetWriteId()});
-<<<<<<< HEAD
             AFL_VERIFY(operation->GetStatus() != EOperationStatus::Draft);
             AFL_VERIFY(Operations.emplace(operation->GetWriteId(), operation).second);
-            LinkInsertWriteIdToOperationWriteId(operation->GetInsertWriteIds(), operation->GetWriteId());
-=======
-            YDB_LOG_VERIFY(operation->GetStatus() != EOperationStatus::Draft);
-            YDB_LOG_VERIFY(Operations.emplace(operation->GetWriteId(), operation).second);
             RegisterInsertWriteIds(*operation);
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
 
             auto& lock = GetOrCreateLock(lockId, 0);
             lock.AddWriteOperation(operation);
@@ -188,7 +182,7 @@ void TOperationsManager::BreakUnplannedLocksForTable(TColumnShard& owner, const 
 void TOperationsManager::CommitTransactionOnExecute(
     TColumnShard& owner, ui64 txId, ui64 lockId, NTabletFlatExecutor::TTransactionContext& txc, const NOlap::TSnapshot& snapshot) {
     auto& lock = GetLockVerified(lockId);
-    YDB_LOG_VERIFY(txId ? GetLockForTxVerified(txId) == lockId : !lock.IsTxIdAssigned());
+    AFL_VERIFY(txId ? GetLockForTxVerified(txId) == lockId : !lock.IsTxIdAssigned());
     YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_TX,
         {"commitTxId", txId},
         {"commitLockId", lock.GetLockId()});
@@ -306,7 +300,7 @@ void TOperationsManager::RemoveOperationOnComplete(const TWriteOperation::TPtr& 
 }
 
 ui64 TOperationsManager::AllocateNoTxLockId() {
-    YDB_LOG_ENSURE(LastNoTxLockId < FirstDistributedTxId - 1, {"lastNoTxLockId", LastNoTxLockId});
+    AFL_ENSURE(LastNoTxLockId < FirstDistributedTxId - 1)("lastNoTxLockId", LastNoTxLockId);
     return ++LastNoTxLockId;
 }
 
@@ -345,9 +339,9 @@ TWriteOperation::TPtr TOperationsManager::CreateWriteOperation(const TUnifiedPat
     return operation;
 }
 
-void TOperationsManager::PrepareAndPersistOperation(NTabletFlatExecutor::TTransactionContext& txc, TWriteOperation& owner,
-    const std::vector<TInsertWriteId>& insertWriteIds, const std::vector<ui64>& portionIds) {
-    owner.PrepareAndPersist(txc, insertWriteIds, portionIds);
+void TOperationsManager::PrepareAndPersistOperation(
+    NTabletFlatExecutor::TTransactionContext& txc, TWriteOperation& owner, const std::vector<TInsertWriteId>& insertWriteIds) {
+    owner.PrepareAndPersist(txc, insertWriteIds);
     RegisterInsertWriteIds(owner);
 }
 
@@ -441,21 +435,8 @@ TConclusion<EOperationBehaviour> TOperationsManager::GetBehaviour(const NEvents:
 TOperationsManager::TOperationsManager() {
 }
 
-<<<<<<< HEAD
-void TOperationsManager::AddEventForTx(
-    TColumnShard& owner, const ui64 txId, const std::shared_ptr<NOlap::NTxInteractions::ITxEventWriter>& writer) {
-    return AddEventForLock(owner, GetLockForTxVerified(txId), writer);
-}
-
-void TOperationsManager::AddEventForLock(
-    TColumnShard& /*owner*/, const ui64 lockId, const std::shared_ptr<NOlap::NTxInteractions::ITxEventWriter>& writer) {
-    AFL_VERIFY(writer);
-    NOlap::NTxInteractions::TTxConflicts txNotifications;
-    NOlap::NTxInteractions::TTxConflicts txConflicts;
-=======
 void TOperationsManager::AddEventForLock(ui64 lockId, const std::shared_ptr<NOlap::NTxInteractions::ITxEventWriter>& writer) {
-    YDB_LOG_VERIFY(writer);
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
+    AFL_VERIFY(writer);
     auto& txLock = GetLockVerified(lockId);
     for (const auto& [commitLockId, breakLockIds] : writer->GetConflicts(lockId, InteractionsContext)) {
         // if commitLockId not found, it means the conflicting tx is already committed or aborted

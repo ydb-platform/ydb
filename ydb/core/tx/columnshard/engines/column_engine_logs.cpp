@@ -417,8 +417,16 @@ std::shared_ptr<ITxReader> TColumnEngineForLogs::BuildLoader(const std::shared_p
 
 bool TColumnEngineForLogs::FinishLoading() {
     for (const auto& [pathId, spg] : GranulesStorage->GetTables()) {
+        // Older tablets allocated insert IDs per table and have no shard-wide counter.
+        for (const auto& [insertWriteId, _] : spg->GetInsertedPortions()) {
+            LastInsertWriteId = std::max(LastInsertWriteId, static_cast<ui64>(insertWriteId));
+        }
         for (const auto& [_, portionInfo] : spg->GetPortions()) {
             Counters->AddPortion(*portionInfo);
+            if (portionInfo->GetPortionType() == EPortionType::Written) {
+                const auto& written = static_cast<const TWrittenPortionInfo&>(*portionInfo);
+                LastInsertWriteId = std::max(LastInsertWriteId, static_cast<ui64>(written.GetInsertWriteId()));
+            }
             if (portionInfo->HasRemoveSnapshot()) {
                 AddCleanupPortion(portionInfo);
             }
@@ -869,6 +877,9 @@ bool TColumnEngineForLogs::TestingLoad(IDbWrapper& db) {
 bool TColumnEngineForLogs::LoadCounters(IDbWrapper& db) {
     auto callback = [&](ui32 id, ui64 value) {
         switch (id) {
+            case LAST_INSERT_WRITE_ID:
+                LastInsertWriteId = value;
+                break;
             case LAST_PORTION:
                 LastPortion = value;
                 break;

@@ -110,43 +110,6 @@ void TGranuleMeta::OnBeforeChangePortion(const std::shared_ptr<TPortionInfo> por
             g.RemovePortion(*portionBefore);
         }
     }
-<<<<<<< HEAD
-=======
-    if (publishCounters && LoadedKeyRanges.CoversAll()) {
-        PublishTableCounters();
-    }
-}
-
-void TGranuleMeta::PublishTableCounters() const {
-    const NColumnShard::TDataStatsByStorage& stats = GetDataStats();
-    Counters.OnPortionsDataRefresh(stats.GetWritten(), stats.GetCompacted());
-}
-
-void TGranuleMeta::AddInsertedPortion(const std::shared_ptr<TWrittenPortionInfo>& portion, const bool onLoad) {
-    YDB_LOG_VERIFY(!portion->IsCommitted(),
-        {"portion", portion->DebugString()});
-    YDB_LOG_VERIFY(InsertedPortions.emplace(portion->GetInsertWriteId(), portion).second);
-    YDB_LOG_VERIFY(InsertedPortionsById.emplace(portion->GetPortionId(), portion).second);
-    if (onLoad) {
-        DataStats->AddPortionOnLoad(portion);
-    } else {
-        DataStats->AddPortionOnComplete(portion);
-    }
-}
-
-std::shared_ptr<TWrittenPortionInfo> TGranuleMeta::ExtractInsertedPortion(const TInsertWriteId insertWriteId) {
-    auto it = InsertedPortions.find(insertWriteId);
-    YDB_LOG_VERIFY(it != InsertedPortions.end());
-    std::shared_ptr<TWrittenPortionInfo> portion = it->second;
-    InsertedPortions.erase(it);
-    YDB_LOG_VERIFY(InsertedPortionsById.erase(portion->GetPortionId()));
-    DataStats->RemoveUncommittedPortionOnComplete(portion);
-    return portion;
-}
-
-const NColumnShard::TDataStatsByStorage& TGranuleMeta::GetDataStats() const {
-    return DataStats->GetGranuleStats(PathId);
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
 }
 
 void TGranuleMeta::OnCompactionFinished() {
@@ -214,13 +177,6 @@ TGranuleMeta::TGranuleMeta(const TInternalPathId pathId, const TGranulesStorage&
 }
 
 void TGranuleMeta::UpsertPortionOnLoad(const std::shared_ptr<TPortionInfo>& portion) {
-    if (portion->GetPortionType() == EPortionType::Written) {
-        auto writtenPortion = std::static_pointer_cast<TWrittenPortionInfo>(portion);
-        const TInsertWriteId insertWriteId = writtenPortion->GetInsertWriteId();
-        if (AtomicGet(LastInsertWriteId) < (i64)insertWriteId) {
-            AtomicSet(LastInsertWriteId, (i64)insertWriteId);
-        }
-    }
     if (!portion->IsCommitted()) {
         const std::shared_ptr<TWrittenPortionInfo> portionImpl = std::static_pointer_cast<TWrittenPortionInfo>(portion);
         const TInsertWriteId insertWriteId = portionImpl->GetInsertWriteId();
@@ -371,26 +327,16 @@ void TGranuleMeta::InsertPortionOnComplete(const std::shared_ptr<TPortionDataAcc
     auto portionImpl = portion->MutablePortionInfoPtr();
     AFL_VERIFY(portionImpl->GetPortionType() == EPortionType::Written);
     auto writtenPortion = std::static_pointer_cast<TWrittenPortionInfo>(portionImpl);
-<<<<<<< HEAD
     AFL_VERIFY(InsertedPortions.emplace(writtenPortion->GetInsertWriteId(), writtenPortion).second);
     AFL_VERIFY(InsertedPortionsById.emplace(portionImpl->GetPortionId(), writtenPortion).second);
-    AFL_VERIFY(InsertedAccessors.emplace(writtenPortion->GetInsertWriteId(), portion).second);
-=======
-    AddInsertedPortion(writtenPortion, /*onLoad=*/false);
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
     DataAccessorsManager->AddPortion(portion);
 }
 
 void TGranuleMeta::CommitPortionOnExecute(
     NTabletFlatExecutor::TTransactionContext& txc, const TInsertWriteId insertWriteId, const TSnapshot& snapshot) const {
     auto it = InsertedPortions.find(insertWriteId);
-<<<<<<< HEAD
     AFL_VERIFY(it != InsertedPortions.end());
-    it->second->SetCommitSnapshot(snapshot);
-=======
-    YDB_LOG_VERIFY(it != InsertedPortions.end());
     it->second->Commit(snapshot);
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
     TDbWrapper wrapper(txc.DB, nullptr);
     it->second->CommitToDatabase(wrapper);
 }
@@ -401,12 +347,6 @@ void TGranuleMeta::CommitPortionOnComplete(const TInsertWriteId insertWriteId, I
     AFL_VERIFY(InsertedPortionsById.erase(it->second->GetPortionId()));
     (static_cast<TColumnEngineForLogs*>(&engine))->AppendPortion(it->second);
     InsertedPortions.erase(it);
-    {
-        auto it = InsertedAccessors.find(insertWriteId);
-        if (it != InsertedAccessors.end()) {
-            InsertedAccessors.erase(it);
-        }
-    }
 }
 
 void TGranuleMeta::CommitImmediateOnExecute(NTabletFlatExecutor::TTransactionContext& txc, const TSnapshot& snapshot,
@@ -415,13 +355,8 @@ void TGranuleMeta::CommitImmediateOnExecute(NTabletFlatExecutor::TTransactionCon
     AFL_VERIFY(portionImpl->GetPortionType() == EPortionType::Written);
     auto writtenPortion = std::static_pointer_cast<TWrittenPortionInfo>(portionImpl);
 
-<<<<<<< HEAD
     AFL_VERIFY(!InsertedPortions.contains(writtenPortion->GetInsertWriteId()));
-    writtenPortion->SetCommitSnapshot(snapshot);
-=======
-    YDB_LOG_VERIFY(!InsertedPortions.contains(writtenPortion->GetInsertWriteId()));
     writtenPortion->Commit(snapshot);
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
     TDbWrapper wrapper(txc.DB, nullptr);
     portion.SaveToDatabase(wrapper, firstPKColumnId, false);
 }

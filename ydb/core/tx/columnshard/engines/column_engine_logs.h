@@ -96,19 +96,11 @@ public:
         return &LastPortion;
     }
 
-<<<<<<< HEAD
-=======
-    ui64 BuildNextPortionId(IDbWrapper& db) {
-        db.WriteCounter(LAST_PORTION, ++LastPortion);
-        return LastPortion;
-    }
-
     TInsertWriteId BuildNextInsertWriteId(IDbWrapper& db) {
         db.WriteCounter(LAST_INSERT_WRITE_ID, ++LastInsertWriteId);
         return TInsertWriteId(LastInsertWriteId);
     }
 
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
     enum ETableIdx {
         GRANULES = 0,
     };
@@ -118,6 +110,7 @@ public:
         LAST_GRANULE,
         LAST_PLAN_STEP,
         LAST_TX_ID,
+        LAST_INSERT_WRITE_ID,
     };
 
     enum class EStatsUpdateType {
@@ -278,6 +271,7 @@ private:
     std::map<TInstant, std::vector<TPortionInfo::TConstPtr>> CleanupPortions;
     std::shared_ptr<NColumnShard::TPortionIndexStats> Counters;
     ui64 LastPortion;
+    ui64 LastInsertWriteId = 0;
     ui64 LastGranule;
     TSnapshot LastSnapshot = TSnapshot::Zero();
     bool Loaded = false;

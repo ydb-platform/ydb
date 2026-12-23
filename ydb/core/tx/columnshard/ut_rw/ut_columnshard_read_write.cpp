@@ -2474,227 +2474,71 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         TestWriteOverload(table);
     }
 
-<<<<<<< HEAD
-=======
-    // A shard with one standalone table on the given planner; the test sends the schemeshard's TEvCompactTable requests
-    // itself, see TColumnShard::Handle(TEvDataShard::TEvCompactTable::TPtr&).
     class TForcedCompactionTest {
+        static constexpr ui64 TableId = 1;
+        const std::vector<NArrow::NTest::TTestColumn> Schema = TTestSchema::YdbSchema();
+        ui64 WriteId = 0;
+        ui64 TxId = 100;
+
     public:
         using TResult = NKikimrTxDataShard::TEvCompactTableResult;
         using EBackground = NKikimr::NYDBTest::ICSController::EBackground;
 
-        // first: the observer and the controller below register with the runtime and must be destroyed before it
         TTestBasicRuntime Runtime;
-
-    private:
-        static constexpr ui64 TableId = 1;
-        const std::vector<NArrow::NTest::TTestColumn> Pk = TTestSchema::YdbPkSchema();
-        std::vector<NArrow::NTest::TTestColumn> Schema = TTestSchema::YdbSchema();   // of the current version
-        ui32 SchemaVersion = 1;
-        TTestSchema::TTableSpecials Specials;
-        ui64 WriteId = 0;
-        ui64 TxId = 100;
-        TTestActorRuntimeBase::TEventObserverHolder ReplyObserver;
-
-    public:
         NKikimr::NYDBTest::TControllers::TGuard<TDefaultTestsController> Controller;
         TActorId Sender;
-        TActorId OtherSender;   // a second requester: tells a replaced held request from a kept one
-        // the live portions' schema versions at the shard's last reply (background compaction may go on afterwards)
-        std::optional<std::set<ui64>> VersionsOnReply;
 
-        explicit TForcedCompactionTest(const TString& planner)
-            : Specials(TTestSchema::TTableSpecials().WithCompactionPlanner(planner))
-            , Controller(NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>())
+        TForcedCompactionTest()
+            : Controller(NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>())
         {
             TTester::Setup(Runtime);
             Controller->SetOverridePeriodicWakeupActivationPeriod(TDuration::Seconds(1));
-            Controller->SetOverrideTasksActualizationLag(TDuration::Zero());
+            Controller->DisableBackground(EBackground::Compaction);
             Sender = Runtime.AllocateEdgeActor();
-            OtherSender = Runtime.AllocateEdgeActor();
             CreateTestBootstrapper(Runtime, CreateTestTabletInfo(TTestTxConfig::TxTablet0, TTabletTypes::ColumnShard), &CreateColumnShard);
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot));
             Runtime.DispatchEvents(options);
-            Y_UNUSED(SetupSchema(Runtime, Sender, TTestSchema::CreateStandaloneTableTxBody(TableId, Schema, Pk, Specials), /*txId=*/10));
-            ReplyObserver = Runtime.AddObserver<TEvDataShard::TEvCompactTableResult>([this](TEvDataShard::TEvCompactTableResult::TPtr&) {
-                VersionsOnReply = PortionSchemaVersions();
-            });
+            const auto specials = TTestSchema::TTableSpecials().WithForcedCompaction(true);
+            const auto body = TTestSchema::CreateStandaloneTableTxBody(TableId, Schema, TTestSchema::YdbPkSchema(), specials);
+            Y_UNUSED(SetupSchema(Runtime, Sender, body, 10));
         }
 
-        void DisableBackground(const EBackground id) {
-            Controller->DisableBackground(id);
-        }
-
-        void EnableBackground(const EBackground id) {
-            Controller->EnableBackground(id);
-        }
-
-        // a batch of the given key range, written with the current schema
         void WriteBatch(const std::pair<ui64, ui64>& keys) {
             std::vector<ui64> writeIds;
-            UNIT_ASSERT(WriteData(Runtime, Sender, WriteId++, TableId, MakeTestBlob(keys, Schema), Schema, true, &writeIds,
-                NEvWrite::EModificationType::Upsert, /*lockId=*/1, SchemaVersion));
+            UNIT_ASSERT(WriteData(Runtime, Sender, WriteId++, TableId, MakeTestBlob(keys, Schema), Schema, true, &writeIds));
             const ui64 txId = ++TxId;
             const auto planStep = ProposeCommit(Runtime, Sender, txId, writeIds);
             PlanCommit(Runtime, Sender, planStep, txId);
-        }
-
-        // `count` batches of one and the same key range: with tiling++ they intersect until compaction merges them
-        void WriteOverlappingBatches(const ui32 count) {
-            for (ui32 i = 0; i < count; ++i) {
-                WriteBatch({ 0, 75 * 1000 });
-            }
-            Runtime.SimulateSleep(TDuration::Seconds(3));   // the writes become portions
-        }
-
-        // the next schema version: one more column, SCHEME_NEED_ACTUALIZATION off (the portions keep their version)
-        void AlterSchema() {
-            ++SchemaVersion;
-            Schema.emplace_back("extra" + ToString(SchemaVersion), TTypeInfo(NTypeIds::Uint64));
-            NKikimrTxColumnShard::TSchemaTxBody tx;
-            UNIT_ASSERT(tx.ParseFromString(TTestSchema::AlterTableTxBody(TableId, /*standalone=*/true, SchemaVersion, Schema, Pk, Specials)));
-            tx.MutableAlterTable()->MutableSchema()->SetVersion(SchemaVersion);
-            tx.MutableAlterTable()->MutableSchema()->MutableOptions()->SetSchemeNeedActualization(false);
-            Y_UNUSED(SetupSchema(Runtime, Sender, tx.SerializeAsString(), ++TxId));
-        }
-
-        // the schemeshard's request; `cascade` unset leaves the flag out of the message
-        void SendCompact(const ui64 forcedCompactionTxId, const std::optional<bool> cascade, const std::optional<TActorId>& from = {}) {
-            auto request = std::make_unique<TEvDataShard::TEvCompactTable>(/*ownerId=*/1, TableId);
-            request->Record.SetTxId(forcedCompactionTxId);
-            if (cascade) {
-                request->Record.SetCascade(*cascade);
-            }
-            Send(request.release(), from);
-        }
-
-        void SendCompactWithoutId(const std::optional<TActorId>& from = {}) {
-            Send(new TEvDataShard::TEvCompactTable(/*ownerId=*/1, TableId), from);
-        }
-
-        // drives the background loop (wakeup = EnqueueBackgroundActivities, sleep = async work) until the shard replies
-        TResult::EStatus WaitResult(const std::optional<TActorId>& to = {}) {
-            const TActorId requester = to.value_or(Sender);
-            TEvDataShard::TEvCompactTableResult::TPtr ev;
-            for (ui32 i = 0; i < 120 && !ev; ++i) {
-                RunBackground(1);
-                ev = GrabReply(requester);
-            }
-            UNIT_ASSERT_C(ev, "no reply");
-            UNIT_ASSERT(VersionsOnReply);
-            return ev->Get()->Record.GetStatus();
-        }
-
-        // a couple of background rounds without a reply: the request is held (or nobody is waiting)
-        void AssertNoReply(const TString& why) {
-            RunBackground(2);
-            for (const auto& requester : { Sender, OtherSender }) {
-                UNIT_ASSERT_C(!GrabReply(requester), why);
-            }
-        }
-
-        // tiling++: drives the background loop until every portion has settled into the last level
-        void WaitSettled() {
-            for (ui32 i = 0; i < 120; ++i) {
-                bool settled = true;
-                for (const auto& [_, granule] : Engine().GetTables()) {
-                    settled &= !granule->GetOptimizerPlanner().NeedCompaction();
-                }
-                if (settled) {
-                    return;
-                }
-                RunBackground(1);
-            }
-            UNIT_ASSERT_C(false, "the portions did not settle");
         }
 
         void Reboot() {
             RebootTablet(Runtime, TTestTxConfig::TxTablet0, Sender);
         }
 
-        // EnableCSSchemasCollapsing: drives the background loop until the shard has erased the schema version
-        void WaitSchemaVersionCollapsed(const ui64 version) {
-            for (ui32 i = 0; i < 30; ++i) {
-                if (!Engine().GetVersionedIndex().GetSchemaByVersion().contains(version)) {
-                    return;
-                }
-                RunBackground(1);
-            }
-            UNIT_ASSERT_C(false, "schema version " << version << " was not collapsed");
+        void SendCompact() {
+            ForwardToTablet(Runtime, TTestTxConfig::TxTablet0, Sender, new TEvDataShard::TEvCompactTable(1, TableId));
         }
 
-        // portions queued for the schema rewrite (counted by the test controller)
-        i64 QueuedForActualization() {
-            return Controller->GetNeedActualizationCount().Val();
+        TEvDataShard::TEvCompactTableResult::TPtr GrabReply() {
+            return Runtime.GrabEdgeEvent<TEvDataShard::TEvCompactTableResult>(Sender, TDuration::MilliSeconds(1));
         }
 
-        // live portions by schema version
-        std::map<ui64, i64> PortionsByVersion() {
-            std::map<ui64, i64> counts;
-            for (const auto& [_, granule] : Engine().GetTables()) {
-                for (const auto& [_, portion] : granule->GetPortions()) {
-                    if (!portion->HasRemoveSnapshot()) {
-                        ++counts[portion->GetSchemaVersion()];
-                    }
-                }
-            }
-            return counts;
-        }
-
-        std::set<ui64> PortionSchemaVersions() {
-            std::set<ui64> versions;
-            for (const auto& [version, _] : PortionsByVersion()) {
-                versions.emplace(version);
-            }
-            return versions;
-        }
-
-        void AssertVersions(const std::set<ui64>& expected) {
-            UNIT_ASSERT_EQUAL_C(PortionSchemaVersions(), expected, PortionVersionsString());
-        }
-
-        void AssertVersionsOnReply(const std::set<ui64>& expected) {
-            UNIT_ASSERT(VersionsOnReply);
-            UNIT_ASSERT_EQUAL_C(
-                *VersionsOnReply, expected, "on reply: " << JoinSeq(",", *VersionsOnReply) << "; now: " << PortionVersionsString());
-        }
-
-    private:
-        void Send(TEvDataShard::TEvCompactTable* request, const std::optional<TActorId>& from) {
-            VersionsOnReply.reset();
-            ForwardToTablet(Runtime, TTestTxConfig::TxTablet0, from.value_or(Sender), request);
-        }
-
-        TEvDataShard::TEvCompactTableResult::TPtr GrabReply(const TActorId& requester) {
-            return Runtime.GrabEdgeEvent<TEvDataShard::TEvCompactTableResult>(requester, TDuration::MilliSeconds(1));
-        }
-
-        void RunBackground(const ui32 rounds) {
-            for (ui32 i = 0; i < rounds; ++i) {
+        TResult::EStatus WaitResult() {
+            TEvDataShard::TEvCompactTableResult::TPtr ev;
+            for (ui32 i = 0; i < 120 && !ev; ++i) {
                 ForwardToTablet(Runtime, TTestTxConfig::TxTablet0, Sender, new NColumnShard::TEvPrivate::TEvPeriodicWakeup(true));
                 Runtime.SimulateSleep(TDuration::Seconds(1));
+                ev = GrabReply();
             }
-        }
-
-        const NOlap::TColumnEngineForLogs& Engine() {
-            return Controller->GetTheOnlyShard()->GetTablesManager().GetPrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>();
-        }
-
-        // "version:count,..." for the assertion messages
-        TString PortionVersionsString() {
-            TStringBuilder sb;
-            for (const auto& [version, count] : PortionsByVersion()) {
-                sb << (sb.empty() ? "" : ",") << version << ":" << count;
-            }
-            return TString(sb);
+            UNIT_ASSERT(ev);
+            return ev->Get()->Record.GetStatus();
         }
     };
 
     Y_UNIT_TEST(CompactionPublishesAfterScanSnapshot) {
-        TForcedCompactionTest t("tiling++");
-        t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
-        t.DisableBackground(TForcedCompactionTest::EBackground::Cleanup);
+        TForcedCompactionTest t;
+        t.Controller->DisableBackground(TForcedCompactionTest::EBackground::Cleanup);
         t.WriteBatch({ 0, 10 });
         t.WriteBatch({ 0, 10 });
         const auto scanSnapshot = NOlap::TSnapshot::MaxForPlanStep(t.Controller->GetTheOnlyShard()->GetSnapshotOrdering().GetMaxObservedStep());
@@ -2716,8 +2560,8 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
             return ev->Get()->GetPutStatus() == NKikimrProto::OK &&
                    dynamic_cast<const NOlap::TCompactColumnEngineChanges*>(ev->Get()->IndexChanges.get());
         });
-        t.EnableBackground(TForcedCompactionTest::EBackground::Compaction);
-        t.SendCompact(1, false);
+        t.Controller->EnableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.SendCompact();
         t.Runtime.WaitFor("compaction ready to publish", [&] {
             return !publication.empty();
         }, TDuration::Seconds(10));
@@ -2751,15 +2595,14 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
     }
 
     Y_UNIT_TEST(RestartDoesNotReuseCompactionSnapshotForNoTxWrite) {
-        TForcedCompactionTest t("tiling++");
-        t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
+        TForcedCompactionTest t;
         t.WriteBatch({ 0, 10 });
         t.WriteBatch({ 0, 10 });
         t.Reboot();
 
         const auto step = t.Controller->GetTheOnlyShard()->GetSnapshotOrdering().GetMaxObservedStep();
-        t.EnableBackground(TForcedCompactionTest::EBackground::Compaction);
-        t.SendCompact(1, false);
+        t.Controller->EnableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.SendCompact();
         UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
         t.Reboot();
 
@@ -2769,19 +2612,19 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
     }
 
     Y_UNIT_TEST(ForcedCompactionWaitsForMediatorTime) {
-        TForcedCompactionTest t("tiling++");
-        t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
-        t.WriteOverlappingBatches(2);
-        t.AlterSchema();
+        TForcedCompactionTest t;
+        t.WriteBatch({ 0, 75000 });
+        t.WriteBatch({ 0, 75000 });
         TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> coordinatorReplies(t.Runtime);
         t.Reboot();
         t.Runtime.WaitFor("blocked coordinator reply", [&] {
             return !coordinatorReplies.empty();
         }, TDuration::Seconds(10));
 
-        t.EnableBackground(TForcedCompactionTest::EBackground::Compaction);
-        t.SendCompact(1, true);
-        t.AssertNoReply("forced compaction waits for mediator time");
+        t.Controller->EnableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.SendCompact();
+        t.Runtime.SimulateSleep(TDuration::Seconds(2));
+        UNIT_ASSERT(!t.GrabReply());
         UNIT_ASSERT_VALUES_EQUAL(t.Controller->GetCompactionStartedCounter().Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(t.Controller->GetTTLStartedCounter().Val(), 0);
 
@@ -2792,26 +2635,8 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         }, TDuration::Seconds(10));
         periodicWakeups.Stop().Unblock();
         UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
-        t.AssertVersionsOnReply({ 2 });
     }
 
-    Y_UNIT_TEST(ForcedCompactionWaitsForPortionsToLoad) {
-        TForcedCompactionTest t("tiling++");
-        t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
-        t.WriteOverlappingBatches(2);
-        t.Runtime.GetAppData().ColumnShardConfig.MutableDeferredPortionLoadingSettings()->SetEnabled(true);
-        t.Controller->SetPortionBatchesLimit(0);
-        t.Reboot();
-
-        t.SendCompact(1, false);
-        t.AssertNoReply("unloaded portions can still need compaction");
-
-        t.EnableBackground(TForcedCompactionTest::EBackground::Compaction);
-        t.Controller->SetPortionBatchesLimit(std::nullopt);
-        UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
-    }
-
->>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
     Y_UNIT_TEST(ForcedCompactionColumnStoreRejected) {
         // Forced compaction (ALTER TABLE ... COMPACT) is not supported for tables that belong to a column
         // store: the shard replies FAILED even though the request is well-formed.

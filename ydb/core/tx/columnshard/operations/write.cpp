@@ -73,18 +73,12 @@ void TWriteOperation::CommitOnComplete(TColumnShard& owner) const {
     }
 }
 
-<<<<<<< HEAD
-void TWriteOperation::OnWriteFinish(
-    NTabletFlatExecutor::TTransactionContext& txc, const std::vector<TInsertWriteId>& insertWriteIds, const bool ephemeralFlag) {
-=======
 void TWriteOperation::PrepareImmediate() {
     Y_ABORT_UNLESS(Status == EOperationStatus::Started);
     Status = EOperationStatus::Prepared;
 }
 
-void TWriteOperation::PrepareAndPersist(
-    NTabletFlatExecutor::TTransactionContext& txc, const std::vector<TInsertWriteId>& insertWriteIds, const std::vector<ui64>& portionIds) {
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
+void TWriteOperation::PrepareAndPersist(NTabletFlatExecutor::TTransactionContext& txc, const std::vector<TInsertWriteId>& insertWriteIds) {
     Y_ABORT_UNLESS(Status == EOperationStatus::Started);
     Status = EOperationStatus::Prepared;
     InsertWriteIds = insertWriteIds;

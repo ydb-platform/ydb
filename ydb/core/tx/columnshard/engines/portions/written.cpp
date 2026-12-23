@@ -10,15 +10,9 @@ namespace NKikimr::NOlap {
 void TWrittenPortionInfo::DoSaveMetaToDatabase(const std::vector<TUnifiedBlobId>& blobIds, NIceDb::TNiceDb& db) const {
     auto metaProto = GetMeta().SerializeToProto(blobIds, NPortion::EProduced::INSERTED);
     using IndexPortions = NColumnShard::Schema::IndexPortions;
-<<<<<<< HEAD
-    const auto removeSnapshot = GetRemoveSnapshotOptional();
-    const auto commitSnapshot = GetCommitSnapshotOptional();
-    AFL_VERIFY(InsertWriteId);
-=======
     const auto state = GetState();
     const auto commit = state == EState::Uncommitted ? TSnapshot::Zero() : CommitSnapshot;
     const auto removed = HasRemoval(state) ? RemoveSnapshot : TSnapshot::Zero();
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
     db.Table<IndexPortions>()
         .Key(GetPathId().GetRawValue(), GetPortionId())
         .Update(NIceDb::TUpdate<IndexPortions::SchemaVersion>(GetSchemaVersionVerified()),
@@ -62,12 +56,7 @@ void TWrittenPortionInfo::FillDefaultColumn(NAssembling::TColumnAssemblingInfo& 
 }
 
 void TWrittenPortionInfo::CommitToDatabase(IDbWrapper& wrapper) {
-<<<<<<< HEAD
-    AFL_VERIFY(HasCommitSnapshot());
-    wrapper.CommitPortion(*this, CommitSnapshot.Get());
-=======
     wrapper.CommitPortion(*this, GetCommitSnapshotVerified());
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
 }
 
 }   // namespace NKikimr::NOlap

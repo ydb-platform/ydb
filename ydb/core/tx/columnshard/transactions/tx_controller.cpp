@@ -221,9 +221,9 @@ bool TTxController::CompleteOnCancel(const ui64 txId, const TActorContext& ctx) 
 }
 
 void TTxController::QueuePlannedTx(const NOlap::TSnapshot& snapshot) {
-    YDB_LOG_ENSURE(!NoTxQueue.contains(snapshot), {"snapshot", snapshot});
+    AFL_ENSURE(!NoTxQueue.contains(snapshot))("snapshot", snapshot);
     const auto [_, inserted] = PlanQueue.insert(snapshot);
-    YDB_LOG_ENSURE(inserted, {"snapshot", snapshot});
+    AFL_ENSURE(inserted)("snapshot", snapshot);
 }
 
 bool TTxController::MustQueueNoTxWrite(const NOlap::TSnapshot& snapshot, NEvWrite::EModificationType modificationType) const {
@@ -252,34 +252,34 @@ bool TTxController::MustQueueNoTxWrite(const NOlap::TSnapshot& snapshot, NEvWrit
 }
 
 void TTxController::ReserveNoTxSnapshot(const NOlap::TSnapshot& snapshot) {
-    YDB_LOG_ENSURE(!PlanQueue.contains(snapshot), {"snapshot", snapshot});
+    AFL_ENSURE(!PlanQueue.contains(snapshot))("snapshot", snapshot);
     const auto [_, inserted] = NoTxQueue.emplace(snapshot, nullptr);
-    YDB_LOG_ENSURE(inserted, {"snapshot", snapshot});
+    AFL_ENSURE(inserted)("snapshot", snapshot);
 }
 
 void TTxController::QueueNoTxWrite(const NOlap::TSnapshot& snapshot, std::shared_ptr<TQueuedNoTxWrite> write) {
     auto& slot = NoTxQueue.at(snapshot);
-    YDB_LOG_ENSURE(!slot && write, {"snapshot", snapshot});
+    AFL_ENSURE(!slot && write)("snapshot", snapshot);
     slot = std::move(write);
 }
 
 void TTxController::StartPlannedTx(const NOlap::TSnapshot& snapshot) {
-    YDB_LOG_ENSURE(!PlanQueue.empty() && *PlanQueue.begin() == snapshot, {"snapshot", snapshot});
+    AFL_ENSURE(!PlanQueue.empty() && *PlanQueue.begin() == snapshot)("snapshot", snapshot);
     const auto result = RunningPlannedTxs.insert(PlanQueue.extract(PlanQueue.begin()));
-    YDB_LOG_ENSURE(result.inserted, {"snapshot", snapshot});
+    AFL_ENSURE(result.inserted)("snapshot", snapshot);
 }
 
 std::shared_ptr<TQueuedNoTxWrite> TTxController::TryStartNoTxWrite(const NOlap::TSnapshot& snapshot) {
     const auto next = NoTxQueue.begin();
-    YDB_LOG_ENSURE(next != NoTxQueue.end(), {"snapshot", snapshot});
+    AFL_ENSURE(next != NoTxQueue.end())("snapshot", snapshot);
     const auto& [nextSnapshot, write] = *next;
-    YDB_LOG_ENSURE(nextSnapshot == snapshot, {"expected", snapshot}, {"actual", nextSnapshot});
+    AFL_ENSURE(nextSnapshot == snapshot)("expected", snapshot)("actual", nextSnapshot);
     if (!write) {
         return nullptr;
     }
 
     const auto [_, inserted] = RunningNoTxWrites.emplace(snapshot, write->GetEnqueuedAt());
-    YDB_LOG_ENSURE(inserted, {"snapshot", snapshot});
+    AFL_ENSURE(inserted)("snapshot", snapshot);
     return std::move(NoTxQueue.extract(next).mapped());
 }
 
@@ -293,20 +293,15 @@ void TTxController::ProgressOnExecute(const ui64 txId, NTabletFlatExecutor::TTra
     Schema::EraseTxInfo(db, txId);
 }
 
-<<<<<<< HEAD
-void TTxController::ProgressOnComplete(const TPlanQueueItem& txItem) {
-    OnTxCompleted(txItem.TxId);
-    AFL_VERIFY(RunningQueue.erase(txItem))("info", txItem.DebugString());
-=======
 void TTxController::CompletePlannedTx(const NOlap::TSnapshot& snapshot) {
     FinishTxOperator(snapshot.GetTxId());
     const auto erased = RunningPlannedTxs.erase(snapshot);
-    YDB_LOG_ENSURE(erased, {"snapshot", snapshot});
+    AFL_ENSURE(erased)("snapshot", snapshot);
 }
 
 void TTxController::CompleteNoTxWrite(const NOlap::TSnapshot& snapshot) {
     const auto erased = RunningNoTxWrites.erase(snapshot);
-    YDB_LOG_ENSURE(erased, {"snapshot", snapshot});
+    AFL_ENSURE(erased)("snapshot", snapshot);
 }
 
 void TTxController::OnWakeup(TMonotonic now) {
@@ -363,7 +358,6 @@ void TTxController::SendReadyNoTxReplies(const TActorContext& ctx) {
         }
         it = NoTxRepliesByStep.erase(it);
     }
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
 }
 
 TTxController::ITransactionOperator::TPtr TTxController::MoveOperatorToCompleting(const ui64 txId) {
@@ -377,14 +371,8 @@ TTxController::ITransactionOperator::TPtr TTxController::MoveOperatorToCompletin
     return op;
 }
 
-<<<<<<< HEAD
-void TTxController::OnTxCompleted(const ui64 txId) {
-    AFL_VERIFY(CompletingOperators.erase(txId))("tx_id", txId);
-=======
 void TTxController::FinishTxOperator(const ui64 txId) {
-    YDB_LOG_VERIFY(CompletingOperators.erase(txId),
-        {"txId", txId});
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
+    AFL_VERIFY(CompletingOperators.erase(txId))("txId", txId);
 }
 
 void TTxController::WriteTxOperatorInfo(NTabletFlatExecutor::TTransactionContext& txc, const ui64 txId, const TString& data) {

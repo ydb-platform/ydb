@@ -19,43 +19,10 @@ class TColumnShard;
 class TWriteBase;
 
 class TTxBlobsWritingFinished: public TExtendedTransactionBase {
-<<<<<<< HEAD
-private:
-    using TBase = TExtendedTransactionBase;
-    TInsertedPortions Pack;
-    const std::shared_ptr<NOlap::IBlobsWritingAction> WritingActions;
-    std::optional<NOlap::TSnapshot> CommitSnapshot;
-    TInstant StartTime;
-    TDuration TransactionTime;
-
-    class TReplyInfo {
-    private:
-        std::unique_ptr<NActors::IEventBase> Event;
-        TActorId DestinationForReply;
-        const ui64 Cookie;
-
-    public:
-        TReplyInfo(std::unique_ptr<NActors::IEventBase>&& ev, const TActorId& destinationForReply, const ui64 cookie)
-            : Event(std::move(ev))
-            , DestinationForReply(destinationForReply)
-            , Cookie(cookie)
-        {
-        }
-
-        void DoSendReply(const TActorContext& ctx) {
-            ctx.Send(DestinationForReply, Event.release(), 0, Cookie);
-        }
-    };
-
-    std::vector<TInsertWriteId> InsertWriteIds;
-    std::vector<TReplyInfo> Results;
-    std::optional<EOperationBehaviour> PackBehaviour;
-=======
     TInsertedPortions PortionsToInsert;
     std::shared_ptr<NOlap::IBlobsWritingAction> BlobWriteCompletion;
     const TInstant StartTime = TInstant::Now();
     std::unique_ptr<TWriteBase> Write;
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
 
 public:
     TTxBlobsWritingFinished(

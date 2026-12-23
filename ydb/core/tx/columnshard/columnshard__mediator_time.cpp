@@ -1,5 +1,7 @@
 #include "columnshard_impl.h"
 
+#include "tablet/write_queue.h"
+
 namespace NKikimr::NColumnShard {
 
 void TColumnShard::TryMakeMediatorTimeReady(const TActorContext& ctx) {
@@ -7,7 +9,6 @@ void TColumnShard::TryMakeMediatorTimeReady(const TActorContext& ctx) {
         return;
     }
     SnapshotOrdering.OnMediatorTimeReady();
-    StartupTimeline.OnMediatorTimeReady();
     if (CurrentStateFunc() == &TThis::StateWork) {
         OnMediatorTimeReady();
     }
@@ -39,7 +40,7 @@ void TColumnShard::OnMediatorTimeReady() {
     EnqueueBackgroundActivities();
 
     RescheduleWaitingReads();
-    DrainWriteQueue(ActorContext());
+    WriteTasksQueue->Drain(false, ActorContext());
 }
 
 void TColumnShard::OnPlanStepAdvanced(const TActorContext& ctx) {
@@ -65,7 +66,7 @@ void TColumnShard::WaitForScanPlanStep(ui64 step) {
 }
 
 bool TColumnShard::WaitForPlanStep(ui64 step, const TActorContext& ctx) {
-    YDB_LOG_VERIFY(MediatorTime.Ready());
+    AFL_VERIFY(MediatorTime.Ready());
     if (step <= SnapshotOrdering.GetMaxObservedStep()) {
         return false;
     }

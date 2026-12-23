@@ -157,10 +157,6 @@ public:
     using TBase::TBase;
 
     void SetAppearanceSnapshot(const TSnapshot snapshot) {
-<<<<<<< HEAD
-        AFL_VERIFY(!AppearanceSnapshot);
-=======
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
         AppearanceSnapshot = snapshot;
     }
 
@@ -217,21 +213,13 @@ public:
         return *InsertWriteId;
     }
 
-<<<<<<< HEAD
-    void SetCommitSnapshot(const TSnapshot& snap) {
-        AFL_VERIFY(!!InsertWriteId);
-        AFL_VERIFY(!CommitSnapshot);
-        AFL_VERIFY(snap.Valid());
-        CommitSnapshot = snap;
-=======
     bool HasCommitSnapshot() const {
         return CommitSnapshot.has_value();
     }
 
     void SetCommitSnapshot(const TSnapshot& snapshot) {
-        YDB_LOG_ENSURE(InsertWriteId && !CommitSnapshot && snapshot.Valid(), {"snapshot", snapshot});
+        AFL_ENSURE(InsertWriteId && !CommitSnapshot && snapshot.Valid())("snapshot", snapshot);
         CommitSnapshot = snapshot;
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
     }
 
     void SetInsertWriteId(const TInsertWriteId value) {

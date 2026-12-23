@@ -2,15 +2,11 @@
 #include "columnshard__scan.h"
 #include "columnshard_impl.h"
 
+#include "engines/predicate/filter.h"
 #include "engines/reader/transaction/tx_internal_scan.h"
 #include "engines/reader/transaction/tx_scan.h"
 
-<<<<<<< HEAD
-#include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/kqp/compute_actor/kqp_compute_events.h>
-=======
-#include <ydb/core/kqp/common/events/scan.h>
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
 #include <ydb/core/protos/kqp.pb.h>
 
 #include <ydb/library/actors/core/log.h>
@@ -56,17 +52,11 @@ void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContex
         {"readable", maxReadVersion},
         {"tabletID", TabletID()});
 
-<<<<<<< HEAD
-    if (maxReadVersion < readVersion) {
-        WaitingScans.emplace(readVersion, std::move(ev));
-        WaitPlanStep(readVersion.GetPlanStep());
-        return;
-    }
-
-=======
     // A copy has frozen data, but its path may be dropped by the requested snapshot.
     const auto& requiredSnapshot = std::max(requestedSnapshot, readVersion);
-    if (!ScanGate.PassReadableSnapshot(ev, requiredSnapshot, maxReadVersion)) {
+    if (requiredSnapshot > maxReadVersion) {
+        WaitingScans.emplace(requiredSnapshot, ev.Release());
+        Counters.GetTabletCounters()->SetCounter(COUNTER_SCANS_WAITING_SNAPSHOT, WaitingScans.size());
         WaitForScanPlanStep(requiredSnapshot.GetPlanStep());
         return;
     }
@@ -78,41 +68,31 @@ void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContex
         return;
     }
     NOlap::NReader::TScanTarget target = targetConclusion.DetachResult();
-    if (!ScanGate.PassLoadedPortions(ev, target)) {
-        return;
-    }
 
     SnapshotOrdering.OnScanAdmitted(readVersion);
-<<<<<<< HEAD
->>>>>>> bf65ab22f99 (CS: Snapshot ordering: refactoring, some fixes for scan snapshot selection (#62051))
-    ScanTxInFlight.insert({ txId, TAppData::TimeProvider->Now() });
-    Counters.GetTabletCounters()->SetCounter(COUNTER_SCAN_IN_FLY, ScanTxInFlight.size());
-    Execute(new NOlap::NReader::TTxScan(this, ev), ctx);
-=======
     Execute(new NOlap::NReader::TTxScan(this, ev, std::move(target)), ctx);
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
 }
 
 void TColumnShard::Handle(TEvColumnShard::TEvInternalScan::TPtr& ev, const TActorContext& ctx) {
-<<<<<<< HEAD
-    Execute(new NOlap::NReader::TTxInternalScan(this, ev), ctx);
-=======
     const auto& request = *ev->Get();
     const auto& readSnapshot = request.GetSnapshot();
-    if (!ScanGate.PassReadableSnapshot(ev, readSnapshot, SnapshotOrdering.GetMaxAllowedScanSnapshot(*ProgressTxController))) {
+    if (readSnapshot > SnapshotOrdering.GetMaxAllowedScanSnapshot(*ProgressTxController)) {
+        WaitingScans.emplace(readSnapshot, ev.Release());
+        Counters.GetTabletCounters()->SetCounter(COUNTER_SCANS_WAITING_SNAPSHOT, WaitingScans.size());
         WaitForScanPlanStep(readSnapshot.GetPlanStep());
         return;
     }
-    NOlap::NReader::TScanTarget target{ readSnapshot,
-        TablesManager.BuildTableMetadataAccessor(
-            "internal_request", request.GetPathId().GetInternalPathId(), request.GetPathId().GetSchemeShardLocalPathId(), readSnapshot),
-        request.RangesFilter ? request.RangesFilter : std::make_shared<NOlap::TPKRangesFilter>(NOlap::TPKRangesFilter::BuildEmpty()) };
-    if (!ScanGate.PassLoadedPortions(ev, target)) {
+    auto accessor = TablesManager.BuildTableMetadataAccessor(
+        "internal_request", request.GetPathId().GetInternalPathId(), request.GetPathId().GetSchemeShardLocalPathId(), readSnapshot);
+    if (accessor.IsFail()) {
+        NOlap::NReader::SendScanError(TabletID(), ev->Sender, 1, TStringBuilder() << request.GetPathId(), "cannot build table metadata accessor",
+            accessor.GetErrorMessage(), ctx);
         return;
     }
+    NOlap::NReader::TScanTarget target{ readSnapshot, accessor.DetachResult(),
+        request.RangesFilter ? request.RangesFilter : std::make_shared<NOlap::TPKRangesFilter>(NOlap::TPKRangesFilter::BuildEmpty()) };
     SnapshotOrdering.OnScanAdmitted(readSnapshot);
     Execute(new NOlap::NReader::TTxInternalScan(this, ev, std::move(target)), ctx);
->>>>>>> bf65ab22f99 (CS: Snapshot ordering: refactoring, some fixes for scan snapshot selection (#62051))
 }
 
 }   // namespace NKikimr::NColumnShard

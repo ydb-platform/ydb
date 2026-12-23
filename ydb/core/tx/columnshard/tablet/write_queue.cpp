@@ -71,8 +71,7 @@ bool TWriteTask::Execute(TColumnShard* owner, const TActorContext& ctx) const {
         }
     }
 
-    owner->OperationsManager->RegisterLock(LockId, owner->Generation());
-    owner->SubscribeLockIfNotAlready(LockId, LockNodeId);
+    owner->RegisterLock(LockId, LockNodeId);
     auto writeOperation =
         owner->OperationsManager->CreateWriteOperation(PathId, LockId, Cookie, GranuleShardingVersionId, ModificationType, IsBulk);
 
@@ -84,7 +83,9 @@ bool TWriteTask::Execute(TColumnShard* owner, const TActorContext& ctx) const {
 
     AFL_VERIFY(writeOperation);
     writeOperation->SetBehaviour(Behaviour);
-    const auto applyToMvccSnapshot = MvccSnapshot.Valid() ? MvccSnapshot : owner->GetMaxReadVersionForSchema(Schema->GetVersion());
+    const auto applyToMvccSnapshot = MvccSnapshot.Valid() ? MvccSnapshot : owner->SnapshotOrdering.GetReadSnapshotForSnapshotlessWrite(*Schema,
+                                                                               owner->TablesManager.GetPrimaryIndexSafe().GetVersionedIndex(),
+                                                                               owner->GetProgressTxController());
     NOlap::TWritingContext wContext(owner->TabletID(), owner->SelfId(), Schema, owner->StoragesManager,
         owner->Counters.GetIndexationCounters().SplitterCounters, owner->Counters.GetCSCounters().WritingCounters, applyToMvccSnapshot, LockId,
         LockMode, writeOperation->GetActivityChecker(), Behaviour == EOperationBehaviour::NoTxWrite, owner->BufferizationPortionsWriteActorId,
@@ -146,14 +147,19 @@ bool TWriteTasksQueue::Drain(const bool onWakeup, const TActorContext& ctx) {
     if (onWakeup) {
         WriteTasksOverloadCheckerScheduled = false;
     }
+    const bool mediatorReady = Owner->MediatorTime.Ready();
+    const auto queuedBefore = WriteTasks.size();
     ui32 countTasks = 0;
     bool compactionWait = false;
     const TMonotonic now = ctx.Monotonic();
     std::set<TInternalPathId> overloaded;
     for (auto it = WriteTasks.begin(); it != WriteTasks.end();) {
-        if (it->IsDeprecated(now)) {
+        if (!Owner->TablesManager.IsReadyForStartWrite(it->GetInternalPathId(), false)) {
+            it->Abort(Owner, "table is dropped", ctx, NKikimrDataEvents::TEvWriteResult::STATUS_SCHEME_CHANGED);
+            it = WriteTasks.erase(it);
+        } else if (it->IsDeprecated(now)) {
             // Waiting timed out: reply OVERLOADED with the concrete reason (SmallBlobs/Compaction/...) for graphs.
-            const auto overloadStatus = Owner->CheckOverloadedWait(it->GetInternalPathId());
+            const auto overloadStatus = mediatorReady ? Owner->CheckOverloadedWait(it->GetInternalPathId()) : EOverloadStatus::None;
             if (overloadStatus != EOverloadStatus::None) {
                 it->FailByOverload(Owner, overloadStatus, ctx);
             } else {
@@ -161,6 +167,9 @@ bool TWriteTasksQueue::Drain(const bool onWakeup, const TActorContext& ctx) {
             }
             Owner->Counters.GetCSCounters().WritingCounters->TimeoutRate->Inc();
             it = WriteTasks.erase(it);
+        } else if (!mediatorReady) {
+            ++countTasks;
+            ++it;
         } else if (!overloaded.contains(it->GetInternalPathId())) {
             const auto overloadStatus = Owner->CheckOverloadedWait(it->GetInternalPathId());
             if (overloadStatus != EOverloadStatus::None) {
@@ -201,12 +210,25 @@ bool TWriteTasksQueue::Drain(const bool onWakeup, const TActorContext& ctx) {
             {"event", "queue_on_write"},
             {"size", countTasks});
     }
-    Owner->Counters.GetCSCounters().WritingCounters->QueueWaitSize->Set(WriteTasks.size());
+    Owner->Counters.GetCSCounters().WritingCounters->QueueWaitSize->Sub(queuedBefore - WriteTasks.size());
     return !countTasks;
 }
 
 void TWriteTasksQueue::Enqueue(TWriteTask&& task) {
     WriteTasks.emplace(std::move(task));
+    Owner->Counters.GetCSCounters().WritingCounters->QueueWaitSize->Inc();
+}
+
+void TWriteTasksQueue::AbortWrites(ui64 lockId, const TActorContext& ctx) {
+    for (auto it = WriteTasks.begin(); it != WriteTasks.end();) {
+        if (it->GetLockId() != lockId) {
+            ++it;
+            continue;
+        }
+        it->Abort(Owner, "transaction is aborted", ctx, NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
+        it = WriteTasks.erase(it);
+        Owner->Counters.GetCSCounters().WritingCounters->QueueWaitSize->Dec();
+    }
 }
 
 TWriteTasksQueue::~TWriteTasksQueue() {

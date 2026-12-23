@@ -1,6 +1,6 @@
 #include <ydb/core/base/tablet.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
-#include <ydb/core/kqp/common/events/scan.h>
+#include <ydb/core/kqp/compute_actor/kqp_compute_events.h>
 #include <ydb/core/protos/long_tx_service_config.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
@@ -9,12 +9,9 @@
 #include <ydb/core/tx/columnshard/operations/events.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/columnshard/test_helper/shard_writer.h>
-<<<<<<< HEAD
-=======
 #include <ydb/core/tx/columnshard/test_helper/test_combinator.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/data_events/payload_helper.h>
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
 #include <ydb/core/tx/long_tx_service/public/events.h>
 #include <ydb/core/tx/long_tx_service/public/snapshot_registry.h>
 

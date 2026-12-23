@@ -115,10 +115,6 @@ public:
             {"progressTxId", GetTxId()},
             {"lockId", LockId},
             {"broken", IsTxBroken()});
-<<<<<<< HEAD
-        AFL_VERIFY(Version);
-=======
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
         if (IsTxBroken()) {
             owner.GetOperationsManager().AbortTransactionOnComplete(owner, GetTxId(), GetLockId());
             TrackCommitWriteResult(owner.TabletID(), GetTxId(), TxInfo.Cookie, TxInfo.Source.ToString(), false, "on_complete",

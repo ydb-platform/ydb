@@ -5,6 +5,12 @@
 
 namespace NKikimr::NOlap::NReader {
 
+struct TScanTarget {
+    TSnapshot Snapshot;
+    std::shared_ptr<ITableMetadataAccessor> TableMetadataAccessor;
+    std::shared_ptr<TPKRangesFilter> PKRangesFilter;
+};
+
 const TVersionedPresetSchemas& GetVersionedSchemas(NColumnShard::TColumnShard& shard);
 
 void RegisterScanReadRange(NColumnShard::TColumnShard& shard, ui64 lockId, const TScanTarget& target);

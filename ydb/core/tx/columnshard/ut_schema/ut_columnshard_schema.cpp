@@ -1,11 +1,7 @@
 #include <ydb/core/base/tablet.h>
 #include <ydb/core/base/tablet_pipecache.h>
-<<<<<<< HEAD
-#include <ydb/core/cms/console/configs_dispatcher.h>
-=======
 #include <ydb/core/base/tx_processing.h>
-#include <ydb/core/cms/console/events/configs_dispatcher.h>
->>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
+#include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/core/protos/long_tx_service_config.pb.h>
 #include <ydb/core/tx/columnshard/blobs_reader/actor.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>

@@ -7,14 +7,8 @@
 namespace NKikimr::NOlap::NDataLocks {
 
 std::shared_ptr<TManager::TGuard> TManager::RegisterLock(const std::shared_ptr<ILock>& lock) {
-<<<<<<< HEAD
     AFL_VERIFY(lock);
-    AFL_VERIFY(ProcessLocks.emplace(lock->GetLockName(), lock).second)("process_id", lock->GetLockName());
-=======
-    YDB_LOG_VERIFY(lock);
-    YDB_LOG_ENSURE(ProcessLocks.emplace(lock->GetLockName(), lock).second,
-        {"processId", lock->GetLockName()});
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
+    AFL_ENSURE(ProcessLocks.emplace(lock->GetLockName(), lock).second)("processId", lock->GetLockName());
     YDB_LOG_DEBUG("",
         {"event", "lock"},
         {"processId", lock->GetLockName()});

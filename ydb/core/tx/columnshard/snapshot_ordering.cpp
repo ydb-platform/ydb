@@ -74,14 +74,14 @@ void TSnapshotOrdering::OnMediatorTimeReady() {
 }
 
 NOlap::TSnapshot TSnapshotOrdering::GetSnapshotForNoTxWrite(const IPlannedTxs& plannedTxs) const {
-    YDB_LOG_VERIFY(MediatorTime.Ready());
+    AFL_VERIFY(MediatorTime.Ready());
     const ui64 observedStep = GetMaxObservedStep();
     const auto snapshot =
         plannedTxs.HasPendingTx() ? GetNoTxSnapshotWithPendingTxs(plannedTxs, observedStep) : GetNoTxSnapshotWithEmptyQueue(observedStep);
     // At an unobserved step a coordinator plan can still arrive. Local writes must sort before it.
     if (snapshot.GetPlanStep() > observedStep) {
-        YDB_LOG_ENSURE(snapshot.GetPlanStep() == observedStep + 1, {"snapshot", snapshot}, {"observedStep", observedStep});
-        YDB_LOG_ENSURE(snapshot.GetTxId() < FirstDistributedTxId, {"snapshot", snapshot});
+        AFL_ENSURE(snapshot.GetPlanStep() == observedStep + 1)("snapshot", snapshot)("observedStep", observedStep);
+        AFL_ENSURE(snapshot.GetTxId() < FirstDistributedTxId)("snapshot", snapshot);
     }
     return snapshot;
 }
@@ -126,7 +126,7 @@ bool TSnapshotOrdering::AdvanceNoTxCommitSnapshot(const NOlap::TSnapshot& snapsh
 }
 
 NOlap::TSnapshot TSnapshotOrdering::GetSnapshotForInternalModification(const IPlannedTxs& plannedTxs) const {
-    YDB_LOG_VERIFY(MediatorTime.Ready());
+    AFL_VERIFY(MediatorTime.Ready());
     if (const auto next = plannedTxs.GetNextTxToExecute()) {
         // Scans cannot see the next transaction yet. Compaction can share its snapshot, but must follow every written input.
         return std::max(next->Snapshot, NextValidSnapshot(MaxCommittedNoTxSnapshot));

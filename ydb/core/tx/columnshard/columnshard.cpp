@@ -84,11 +84,6 @@ void TColumnShard::TrySwitchToWork(const TActorContext& ctx) {
             {"reason", "db_reading_not_finished"});
         return;
     }
-<<<<<<< HEAD
-=======
-    YDB_LOG_VERIFY(!WriteGate);
-    WriteGate.emplace(*Executor(), TablesManager, *OperationsManager, *SpaceWatcher, MediatorTime, Counters, TabletID());
->>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
     ProgressTxController->OnTabletInit();
     AbortNotProposedTransactions();
     {
@@ -375,45 +370,8 @@ void TColumnShard::Handle(NActors::TEvents::TEvWakeup::TPtr& ev, const TActorCon
     }
 }
 
-<<<<<<< HEAD
-void TColumnShard::Handle(TEvMediatorTimecast::TEvRegisterTabletResult::TPtr& ev, const TActorContext&) {
-    const auto* msg = ev->Get();
-    Y_ABORT_UNLESS(msg->TabletId == TabletID());
-    MediatorTimeCastEntry = msg->Entry;
-    Y_ABORT_UNLESS(MediatorTimeCastEntry);
-    YDB_LOG_DEBUG_COMP(TX_COLUMNSHARD, "Registered with mediator time cast at tablet",
-        {"tabletId", TabletID()});
-
-    RescheduleWaitingReads();
-}
-
-void TColumnShard::Handle(TEvMediatorTimecast::TEvNotifyPlanStep::TPtr& ev, const TActorContext&) {
-    const auto* msg = ev->Get();
-    Y_ABORT_UNLESS(msg->TabletId == TabletID());
-
-    Y_ABORT_UNLESS(MediatorTimeCastEntry);
-    ui64 step = MediatorTimeCastEntry->Get(TabletID());
-    YDB_LOG_DEBUG_COMP(TX_COLUMNSHARD, "Notified by mediator time cast at tablet",
-        {"planStep", step},
-        {"tabletId", TabletID()});
-
-    for (auto it = MediatorTimeCastWaitingSteps.begin(); it != MediatorTimeCastWaitingSteps.end();) {
-        if (step < *it) {
-            break;
-        }
-        it = MediatorTimeCastWaitingSteps.erase(it);
-    }
-
-    RescheduleWaitingReads();
-    EnqueueBackgroundActivities(true);
-}
-
 void TColumnShard::UpdateIndexCounters() {
     if (!TablesManager.HasPrimaryIndex()) {
-=======
-void TColumnShard::PublishShardCounters() {
-    if (!TablesManager.HasPrimaryIndex() || !TablesManager.GetPrimaryIndexSafe().AreAllPortionsLoaded(std::nullopt)) {
->>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
         return;
     }
 
@@ -487,12 +445,11 @@ void TColumnShard::UpdateResourceMetrics(const TActorContext& ctx, const TUsage&
         return;
     }
 
-<<<<<<< HEAD
     ui64 storageBytes =
         Counters.GetTabletCounters()->GetValue(COUNTER_INSERTED_BYTES) + Counters.GetTabletCounters()->GetValue(COUNTER_COMPACTED_BYTES) +
         Counters.GetTabletCounters()->GetValue(COUNTER_SPLIT_COMPACTED_BYTES) + Counters.GetTabletCounters()->GetValue(COUNTER_INACTIVE_BYTES);
 
-    ui64 memory = MemoryUsage();
+    ui64 memory = GetMemoryUsage();
 
     TInstant now = TAppData::TimeProvider->Now();
     metrics->CPU.Increment(usage.CPUExecTime, now);
@@ -503,13 +460,6 @@ void TColumnShard::UpdateResourceMetrics(const TActorContext& ctx, const TUsage&
     //metrics->ReadThroughput
     //metrics->WriteThroughput
 
-=======
-    const TInstant now = TAppData::TimeProvider->Now();
-    metrics->CPU.Increment(0, now);
-    metrics->Network.Increment(0, now);
-    metrics->StorageUser.Set(DataStats->GetBlobStorageBytes());
-    metrics->Memory.Set(GetMemoryUsage());
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
     metrics->TryUpdate(ctx);
 }
 

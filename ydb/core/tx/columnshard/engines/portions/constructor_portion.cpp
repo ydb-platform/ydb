@@ -31,16 +31,7 @@ std::shared_ptr<TPortionInfo> TPortionInfoConstructor::Build() {
         result->PathId = PathId;
         result->PortionId = GetPortionIdVerified();
 
-<<<<<<< HEAD
-        if (RemoveSnapshot) {
-            AFL_VERIFY(RemoveSnapshot->Valid());
-            result->SetRemoveSnapshot(*RemoveSnapshot);
-        }
-
         AFL_VERIFY(SchemaVersion && *SchemaVersion);
-=======
-        YDB_LOG_VERIFY(SchemaVersion && *SchemaVersion);
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
         result->SchemaVersion = *SchemaVersion;
         result->ShardingVersion = ShardingVersion;
     }
@@ -76,26 +67,15 @@ std::shared_ptr<TPortionInfo> TWrittenPortionInfoConstructor::BuildPortionImpl(T
     if (RemoveSnapshot) {
         result->SetRemoveSnapshot(*RemoveSnapshot);
     }
-<<<<<<< HEAD
-    AFL_VERIFY(InsertWriteId);
-    result->InsertWriteId = *InsertWriteId;
-=======
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
     return result;
 }
 
 std::shared_ptr<TPortionInfo> TCompactedPortionInfoConstructor::BuildPortionImpl(TPortionMeta&& meta) {
-<<<<<<< HEAD
-    auto result = std::make_shared<TCompactedPortionInfo>(std::move(meta));
     AFL_VERIFY(AppearanceSnapshot);
-    result->AppearanceSnapshot = *AppearanceSnapshot;
-=======
-    YDB_LOG_VERIFY(AppearanceSnapshot);
     auto result = std::make_shared<TCompactedPortionInfo>(std::move(meta), *AppearanceSnapshot);
     if (RemoveSnapshot) {
         result->SetRemoveSnapshot(*RemoveSnapshot);
     }
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
     return result;
 }
 

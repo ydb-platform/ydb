@@ -440,13 +440,7 @@ public:
     }
 
 private:
-<<<<<<< HEAD
-=======
-    void DrainWriteQueue(const TActorContext& ctx, const bool isRetryWakeup = false);
-    void FailStartedWrite(const NOlap::TEvPassWriteGate& batch, const NKikimrDataEvents::TEvWriteResult::EStatus status, const TString& reason,
-        const TActorContext& ctx);
     void FinishFailedWrite(const TWriteOperation& operation);
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
     void OverloadWriteFail(const EOverloadStatus overloadReason, const NEvWrite::TWriteMeta& writeMeta, const ui64 writeSize, const ui64 cookie,
         std::unique_ptr<NActors::IEventBase>&& event, const TActorContext& ctx);
     TOverloadStatus ResourcesStatusToOverloadStatus(const NOverload::EResourcesStatus status) const;
@@ -542,7 +536,7 @@ private:
     ui64 InProgressTxId = 0;
     bool ProgressTxScheduled = false;
     THashMap<ui64, TInstant> ScanTxInFlight;
-    TMultiMap<NOlap::TSnapshot, TEvDataShard::TEvKqpScan::TPtr> WaitingScans;
+    TMultiMap<NOlap::TSnapshot, TAutoPtr<NActors::IEventHandle>> WaitingScans;
     TBackgroundController BackgroundController;
     std::unique_ptr<TFindEmptyHistoryIntervals> FindEmptyHistoryIntervals;
     TSettings Settings;
@@ -624,15 +618,9 @@ private:
     void SetupCleanupSchemas();
     void SetupGC();
 
-<<<<<<< HEAD
     void UpdateIndexCounters();
     void UpdateResourceMetrics(const TActorContext& ctx, const TUsage& usage);
-    ui64 MemoryUsage() const;
-=======
-    void PublishShardCounters();
-    void PublishTabletResourceUsage(const TActorContext& ctx);
     ui64 GetMemoryUsage() const override;
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
 
     void SendPeriodicStats(bool);
     void ScheduleBaseStatistics();

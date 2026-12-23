@@ -8,11 +8,7 @@ namespace NKikimr::NOlap {
 
 void TCompactedPortionInfo::DoSaveMetaToDatabase(const std::vector<TUnifiedBlobId>& blobIds, NIceDb::TNiceDb& db) const {
     auto metaProto = GetMeta().SerializeToProto(blobIds, NPortion::EProduced::SPLIT_COMPACTED);
-<<<<<<< HEAD
-    AFL_VERIFY(AppearanceSnapshot.Valid());
-=======
-    YDB_LOG_VERIFY(GetAppeared().Valid());
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
+    AFL_VERIFY(GetAppeared().Valid());
     auto* compactedProto = metaProto.MutableCompactedPortion();
     GetAppeared().SerializeToProto(*compactedProto->MutableAppearanceSnapshot());
     using IndexPortions = NColumnShard::Schema::IndexPortions;

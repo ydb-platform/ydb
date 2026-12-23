@@ -41,11 +41,15 @@ Y_UNIT_TEST_SUITE(TWrittenPortion) {
         std::shared_ptr<TPortionInfo> Load(const TPortionAddress& address) {
             std::shared_ptr<TPortionInfo> loaded;
             Tx.Begin();
-            UNIT_ASSERT(Wrapper.LoadPortionVerified(address, [&](auto constructor, const auto& meta) {
+            UNIT_ASSERT(Wrapper.LoadPortions([&](auto constructor, const auto& meta) {
+                UNIT_ASSERT(!loaded);
+                UNIT_ASSERT(constructor->GetAddress() == address);
                 TFakeGroupSelector groups;
                 UNIT_ASSERT(constructor->MutableMeta().LoadMetadata(meta, MakePortionTestIndexInfo(), groups));
                 loaded = constructor->Build();
+                return true;
             }));
+            UNIT_ASSERT(loaded);
             Tx.Commit();
             return loaded;
         }

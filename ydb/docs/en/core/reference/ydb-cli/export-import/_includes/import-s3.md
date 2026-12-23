@@ -16,7 +16,7 @@ Importing tables from an S3-compatible storage in other formats is possible usin
 
 {% include [conn_options_ref.md](../../commands/_includes/conn_options_ref.md) %}
 
-Unlike the [`tools restore` command](../tools-restore.md), the `import s3` command always creates objects entirely, so for it to succeed, none of the imported objects (neither directories nor tables) must exist.
+The `import s3` command creates each table from scratch, so the destination path for each table must be available. When directory import is enabled on the server (`EnableDirectoryImport`), the command creates missing directories, including empty ones. If the destination directory already exists, the command reuses it and preserves its current owner, permissions, and user attributes.
 
 If you need to load additional data into existing tables from S3, you can copy the S3 contents to a file system (for example, using [S3cmd](https://s3tools.org/s3cmd)) and use the [`tools restore` command](../tools-restore.md).
 
@@ -38,8 +38,8 @@ The S3 import command requires specifying [S3 connection parameters](../auth-s3.
 
 {% include [import-alternative-syntax.md](./import-alternative-syntax.md) %}
 
-- `source`, `src`, or `s` — the S3 key prefix with the imported directory or table.
-- `destination`, `dst`, or `d` — the path in the database for placing the imported directory or table. The final path element must not exist. All directories on the path will be created if they do not exist.
+- Use `source`, `src`, or `s` to specify the S3 key prefix of the directory or table to import.
+- Use `destination`, `dst`, or `d` to specify the destination path in the database. For example, if you import the `app` directory into an existing directory named `/Root/shop`, the command creates the `app/orders` table at `/Root/shop/orders`. This table path must be available.
 
 {% include [import-alternative-syntax-warning.md](./import-alternative-syntax-warning.md) %}
 

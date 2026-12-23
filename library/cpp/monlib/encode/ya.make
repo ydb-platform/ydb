@@ -4,6 +4,7 @@ SRCS(
     encoder.cpp
     encoder_state.cpp
     format.cpp
+    process_start_time.cpp
     varint.cpp
 )
 

@@ -2,6 +2,8 @@
 
 #include "yt_rpc_writer.h"
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/fwd.h>
+
 #include <yt/yt/client/api/options.h>
 #include <yt/yt/core/concurrency/async_stream.h>
 

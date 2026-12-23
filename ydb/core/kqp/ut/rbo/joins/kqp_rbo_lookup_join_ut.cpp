@@ -1412,6 +1412,34 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
               "[[[10u]];[[20u]];[[30u]]]", StreamLookup ? "/Root/src" : "/Root/dst", 3);
     }
 
+    Y_UNIT_TEST(RepeatedKeysSkipUnmatchableLookups) {
+        TKikimrRunner kikimr(StreamLookupSettings(/*streamLookup=*/true));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        AssertSuccessResult(session.ExecuteSchemeQuery(R"(
+            CREATE TABLE probes (id Uint32 NOT NULL, x Int32, y Int32, z Int32, PRIMARY KEY (id));
+            CREATE TABLE tenants (tenant Int32, seq Int32, PRIMARY KEY (tenant, seq));
+        )").GetValueSync());
+        AssertSuccessResult(session.ExecuteDataQuery(R"(
+            REPLACE INTO probes (id, x, y, z) VALUES
+                (1u, 1, 1, 1), (2u, 2, 2, 3), (3u, 3, 2, 2), (4u, 2, NULL, 2);
+            REPLACE INTO tenants (tenant, seq) VALUES (1, 10), (1, 11), (2, 20), (3, 30);
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync());
+
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto check = [&](TStringBuf joinKind, const TString& expected) {
+            const TString query = TStringBuilder() << "SELECT l.id FROM probes AS l " << joinKind << " tenants AS r "
+                << "ON l.x = r.tenant AND l.y = r.tenant AND l.z = r.tenant ORDER BY l.id";
+            const auto result = querySession.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)), query);
+            // Only tenant 1 is probed. Every possible probe for a disagreeing row also exists in the table.
+            AssertTableStats(result, "/Root/tenants", {.ExpectedReads = 2});
+        };
+        check("LEFT JOIN", "[[1u];[1u];[2u];[3u];[4u]]");
+        check("LEFT ONLY JOIN", "[[2u];[3u];[4u]]");
+    }
+
     // A lookup key of another type than its key column is cast to the column type when the cast keeps equality: an
     // integer to another integer, Utf8 to String. A value out of the range of the column must find no row, as a hash join
     // finds none. Other types fall back to a map join since a shuffle by different key types could lose matches.

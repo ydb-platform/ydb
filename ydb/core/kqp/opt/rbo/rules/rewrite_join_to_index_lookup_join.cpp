@@ -181,12 +181,13 @@ TIntrusivePtr<IOperator> PrepareLookupKeys(TIntrusivePtr<IOperator> leftInput, c
         }
 
         auto value = MakeColumnAccess(key.LeftIU, pos, &ctx, &props);
+        if (!key.EqualLeftKeys.empty()) {
+            value = GuardRepeatedKey(key, value, leftType->GetKind() == ETypeAnnotationKind::Optional, pos, ctx, props);
+        }
         if (needsCast) {
             // An out-of-range value must miss the lookup instead of wrapping to another key.
             const auto cast = ctx.NewCallable(pos, "SafeCast", {value.GetExpressionBody(), ExpandType(pos, *rightType, ctx)});
             value = TExpression(cast, &ctx, &props);
-        } else {
-            value = GuardRepeatedKey(key, value, leftType->GetKind() == ETypeAnnotationKind::Optional, pos, ctx, props);
         }
         const auto id = props.InfoUnitRegistry.AddGenerated(needsCast ? "lookup_key_cast" : "conditional_lookup_key");
         expressions.Add(id, std::move(value));
@@ -230,7 +231,7 @@ TJoinIUs ExtractRepeatedKeys(TKeyMatch& keys, const IOperator& left, const IOper
         auto it = std::ranges::find(keys.LookupKeys, key.RightIU, &TLookupKey::RightIU);
         const auto* type = StripOptional(right.GetIUType(key.RightIU, ctx));
         if (it != keys.LookupKeys.end() && type->GetKind() == ETypeAnnotationKind::Data
-            && StripOptional(left.GetIUType(it->LeftIU, ctx)) == type && StripOptional(left.GetIUType(key.LeftIU, ctx)) == type) {
+            && StripOptional(left.GetIUType(it->LeftIU, ctx)) == StripOptional(left.GetIUType(key.LeftIU, ctx))) {
             it->EqualLeftKeys.push_back(key.LeftIU);
         } else {
             residual.Add(key.LeftIU, key.RightIU);

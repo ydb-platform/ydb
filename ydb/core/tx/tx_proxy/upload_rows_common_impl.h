@@ -471,15 +471,6 @@ private:
             TString columnTypeName = NScheme::TypeName(ci.PType, ci.PTypeMod);
 
             const Ydb::Type& typeInProto = (*reqColumns)[pos].second;
-<<<<<<< HEAD
-=======
-            if (disablePgCompatibility && (typeInProto.has_pg_type() || ci.PType.GetTypeId() == NScheme::NTypeIds::Pg)) {
-                errorStatus = Ydb::StatusIds::BAD_REQUEST;
-                return TConclusionStatus::Fail(TStringBuilder() << "PostgreSQL compatibility is disabled for column '" << name << "'");
-            }
-
-            TString columnTypeName = NScheme::TypeName(ci.PType, ci.PTypeMod);
->>>>>>> 38478a8c8b4 (YDBBUGS-1464 [cs bulkupsert] [arrow] Fix node crash on duplicate Arrow field names (#63790))
 
             TString parseProtoError;
             NScheme::TTypeInfoMod inTypeInfoMod;
@@ -746,19 +737,6 @@ private:
             return ReplyWithError(entry.Status, ctx);
         }
 
-<<<<<<< HEAD
-=======
-        if (IndexBuildUploadFence.HasTargetTableId() &&
-                entry.TableId.PathId != TPathId::FromProto(IndexBuildUploadFence.GetTargetTableId())) {
-            return ReplyWithError(Ydb::StatusIds::PRECONDITION_FAILED, "Index build upload destination table changed", ctx);
-        }
-
-        // Admission resumed. The prepared upload schema belongs to the original table version.
-        if (WorkloadManager.IsAdmitted() && entry.TableId != ResolveNamesResult->ResultSet.front().TableId) {
-            return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, "Table changed during workload manager admission", ctx);
-        }
-
->>>>>>> 38478a8c8b4 (YDBBUGS-1464 [cs bulkupsert] [arrow] Fix node crash on duplicate Arrow field names (#63790))
         TableKind = entry.Kind;
         const bool isColumnTable = (TableKind == NSchemeCache::TSchemeCacheNavigate::KindColumnTable);
         IsIndexImplTable = (entry.TableKind != NSchemeCache::ETableKind::KindRegularTable);
@@ -784,9 +762,6 @@ private:
         if (!CheckAccess(errorMessage)) {
             return ReplyWithError(Ydb::StatusIds::UNAUTHORIZED, errorMessage, ctx);
         }
-        if (WorkloadManager.IsAdmitted()) {
-            return ContinueAfterResolve(ctx);
-        }
 
         if (!ValidateTable(errorMessage)) {
             return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, errorMessage, ctx);
@@ -800,50 +775,6 @@ private:
             }
         }
 
-<<<<<<< HEAD
-=======
-        auto error = WorkloadManager.StartBulkUpsert(ctx, {
-            .Database = GetDatabase(),
-            .Domain = entry.DomainInfo.Get(),
-            .GetBulkUpsertContext = [this] { return GetBulkUpsertContext(); },
-            .Span = Span,
-        });
-        if (error) {
-            return ReplyWithError(*error, ctx);
-        }
-        if (WorkloadManager.IsWaiting()) {
-            TBase::Become(&TThis::StateWaitWorkloadManagerAdmission);
-            return;
-        }
-        ContinueAfterResolve(ctx);
-    }
-
-    bool IsColumnTable() const {
-        return TableKind == NSchemeCache::TSchemeCacheNavigate::KindColumnTable;
-    }
-
-    void Handle(NWorkloadManager::TEvContinueRequest::TPtr& ev, const TActorContext& ctx) {
-        const auto& response = *ev->Get();
-        if (!WorkloadManager.OnReply(response)) {
-            for (const auto& issue : response.Issues) {
-                RaiseIssue(issue);
-            }
-            return ReplyWithResult(response.Status, ctx);
-        }
-
-        ResolveTable(GetTable(), ctx);
-    }
-
-    void HandleWorkloadManagerUndelivered(TEvents::TEvUndelivered::TPtr& ev, const TActorContext& ctx) {
-        if (WorkloadManager.OnUndelivered(*ev->Get(), ctx)) {
-            ResolveTable(GetTable(), ctx);
-        }
-    }
-
-    void ContinueAfterResolve(const TActorContext& ctx) {
-        Span && Span.Event("DataSerialization");
-        TString errorMessage;
->>>>>>> 38478a8c8b4 (YDBBUGS-1464 [cs bulkupsert] [arrow] Fix node crash on duplicate Arrow field names (#63790))
         switch (GetSourceType()) {
             case EUploadSource::ProtoValues:
             {

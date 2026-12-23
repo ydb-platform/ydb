@@ -184,12 +184,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
     }
 
-    Y_UNIT_TEST_TWIN(FailedTableDropWaitsForSiblingBeforeForget, Reboot) {
-        TTempDir tempDir;
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
-        runtime.GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
+    ui64 StartTwoTableExport(TTestBasicRuntime& runtime, TTestEnv& env, const TTempDir& tempDir) {
         ui64 txId = 100;
         for (const auto* name : {"Table1", "Table2"}) {
             TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
@@ -200,9 +195,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
             env.TestWaitNotification(runtime, txId);
         }
 
-        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drops(runtime, [](auto& ev) {
-            return ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropTable;
-        });
         const ui64 exportId = ++txId;
         TestExport(runtime, exportId, "/MyRoot", Sprintf(R"(
             ExportToFsSettings {
@@ -211,6 +203,41 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
                 items { source_path: "/MyRoot/Table2" destination_path: "backup/Table2" }
             }
         )", tempDir.Path().c_str()));
+        return exportId;
+    }
+
+    Y_UNIT_TEST(SiblingCancellationPreservesBackupError) {
+        TTempDir tempDir;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(false);
+        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> backups(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpBackup;
+        });
+        const auto exportId = StartTwoTableExport(runtime, env, tempDir);
+        runtime.WaitFor("two backup proposals", [&] { return backups.size() == 2; });
+        RejectProposal(runtime, backups.front(), "original backup error");
+        backups.pop_front();
+        backups.Stop().Unblock();
+        env.TestWaitNotification(runtime, exportId);
+        const auto result = TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        const auto& entry = result.GetResponse().GetEntry();
+        UNIT_ASSERT_VALUES_EQUAL(entry.IssuesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(entry.GetIssues(0).message(), "original backup error");
+    }
+
+    Y_UNIT_TEST_TWIN(FailedTableDropWaitsForSiblingBeforeForget, Reboot) {
+        TTempDir tempDir;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
+        runtime.GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
+        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drops(runtime, [](auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropTable;
+        });
+        const auto exportId = StartTwoTableExport(runtime, env, tempDir);
+        ui64 txId = exportId;
         runtime.WaitFor("two outstanding table drops", [&] { return drops.size() == 2; });
         RejectProposal(runtime, drops.front(), "table drop rejected");
         drops.pop_front();

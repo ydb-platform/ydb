@@ -720,6 +720,11 @@ public:
         const auto exportInfo = route != context.SS->TxIdToExport.end()
             ? context.SS->Exports.Value(route->second.first, nullptr)
             : nullptr;
+        // While cancellation is still in progress the export waits for
+        // proposal replies and cancels accepted tasks through TTxCancelAck.
+        if (!checksum && exportInfo && exportInfo->IsCancelling()) {
+            return true;
+        }
         if (exportInfo && exportInfo->IsWorking() && (!checksum || exportInfo->ShouldComputeTableChecksum(route->second.second))) {
             return true;
         }

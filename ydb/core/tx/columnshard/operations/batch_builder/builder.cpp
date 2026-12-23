@@ -48,7 +48,7 @@ ui64 GetMaxRowSizeBytes() {
 
 TConclusionStatus CheckRowsSize(const std::shared_ptr<arrow::RecordBatch>& batch, const ui64 limit) {
     // a row is not bigger than its batch
-    if (!limit || !batch || NArrow::GetBatchDataSize(batch) <= limit) {
+    if (!limit || NArrow::GetBatchDataSize(batch) <= limit) {
         return TConclusionStatus::Success();
     }
     ui64 fixedSize = 0;

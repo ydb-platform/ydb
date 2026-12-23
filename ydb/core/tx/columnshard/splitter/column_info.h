@@ -5,8 +5,10 @@
 
 #include <ydb/library/accessor/accessor.h>
 #include <ydb/library/actors/struct_log/log_stack.h>
+#include <ydb/library/conclusion/result.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
+#include <util/string/builder.h>
 
 namespace NKikimr::NOlap {
 
@@ -121,8 +123,8 @@ public:
             }
         }
 
-        // Parts of bigChunk under sizeLimit each. Nothing if there are no such parts: a row alone takes sizeLimit or more.
-        static std::optional<std::vector<std::shared_ptr<IPortionDataChunk>>> SplitToSize(const std::shared_ptr<IPortionDataChunk>& bigChunk,
+        // Parts of bigChunk under sizeLimit each. Fails if there are no such parts: a row alone takes sizeLimit or more.
+        static TConclusion<std::vector<std::shared_ptr<IPortionDataChunk>>> SplitToSize(const std::shared_ptr<IPortionDataChunk>& bigChunk,
             const ui32 sizeLimit, const NArrow::NSplitter::ISchemaDetailInfo::TPtr& schema,
             const std::shared_ptr<NColumnShard::TSplitterCounters>& counters) {
             const ui32 entityId = bigChunk->GetEntityId();
@@ -131,14 +133,19 @@ public:
                 {"size", bigChunk->GetPackedSize()},
                 {"limit", sizeLimit},
                 {"rCount", bigChunk->GetRecordsCountVerified()});
+            const auto cannotSplit = [sizeLimit, entityId](const std::shared_ptr<IPortionDataChunk>& chunk) {
+                return TConclusionStatus::Fail(TStringBuilder() << "entity " << entityId << ": " << chunk->GetPackedSize() << " bytes in "
+                                                                << chunk->GetRecordsCountVerified()
+                                                                << " row(s) cannot be split into parts under " << sizeLimit << " bytes");
+            };
             const auto predSplit =
-                [sizeLimit, entityId, schema, counters](
-                    const std::shared_ptr<IPortionDataChunk>& chunkToSplit) -> std::optional<std::vector<std::shared_ptr<IPortionDataChunk>>> {
+                [sizeLimit, entityId, schema, counters, cannotSplit](
+                    const std::shared_ptr<IPortionDataChunk>& chunkToSplit) -> TConclusion<std::vector<std::shared_ptr<IPortionDataChunk>>> {
                 if (!chunkToSplit->IsSplittable()) {
                     YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD, "",
                         {"event", "cannot_split_chunk"},
                         {"pSize", chunkToSplit->GetPackedSize()});
-                    return std::nullopt;
+                    return cannotSplit(chunkToSplit);
                 }
                 counters->BySizeSplitter.OnTrashSerialized(chunkToSplit->GetPackedSize());
                 const ui32 countSplit = chunkToSplit->GetPackedSize() / sizeLimit + 1;
@@ -151,7 +158,7 @@ public:
                         {"pSize", chunkToSplit->GetPackedSize()},
                         {"cImpl", chunkToSplit->GetRecordsCountVerified()},
                         {"parts", sizes.size()});
-                    return std::nullopt;
+                    return cannotSplit(chunkToSplit);
                 }
                 const std::vector<ui64> sizesUI64(sizes.begin(), sizes.end());
                 auto result = chunkToSplit->InternalSplit(schema->GetColumnSaver(entityId), counters, sizesUI64);
@@ -170,8 +177,8 @@ public:
             std::deque<std::shared_ptr<IPortionDataChunk>> dqParts;
             {
                 auto parts = predSplit(bigChunk);
-                if (!parts) {
-                    return std::nullopt;
+                if (parts.IsFail()) {
+                    return parts;
                 }
                 dqParts.insert(dqParts.end(), parts->begin(), parts->end());
             }
@@ -183,8 +190,8 @@ public:
                     result.emplace_back(checkImpl);
                 } else {
                     auto parts = predSplit(checkImpl);
-                    if (!parts) {
-                        return std::nullopt;
+                    if (parts.IsFail()) {
+                        return parts;
                     }
                     dqParts.insert(dqParts.begin(), parts->begin(), parts->end());
                 }
@@ -401,8 +408,8 @@ public:
         }
     };
 
-    // Nothing if a chunk has no split into parts under maxSize.
-    std::optional<std::vector<TBlobChunk>> BuildBlobChunks(const ui32 maxSize, const NArrow::NSplitter::ISchemaDetailInfo::TPtr& schema,
+    // Fails if a chunk has no split into parts under maxSize.
+    TConclusion<std::vector<TBlobChunk>> BuildBlobChunks(const ui32 maxSize, const NArrow::NSplitter::ISchemaDetailInfo::TPtr& schema,
         const std::shared_ptr<NColumnShard::TSplitterCounters>& counters, ui32& internalSplitsCount) {
         for (ui32 idx = 0; idx < Chunks.size(); ++idx) {
             Chunks[idx]->SetChunkIdx(idx);
@@ -412,8 +419,8 @@ public:
             for (auto&& i : eChunks) {
                 if (maxSize <= i->GetPackedSize()) {
                     const auto parts = TEntityChunk::SplitToSize(i, maxSize, schema, counters);
-                    if (!parts) {
-                        return std::nullopt;
+                    if (parts.IsFail()) {
+                        return parts.GetError();
                     }
                     SwitchChunk(i, *parts);
                     ++internalSplitsCount;

@@ -2740,8 +2740,12 @@ Y_UNIT_TEST_SUITE(EvWrite) {
         };
         const TString reason = "cannot split data for appropriate blobs size";
 
-        // a chunk of one row is not split
-        CheckWriteRejected(write({ { 1, 20000, 1 } }), reason);
+        // a chunk of one row is not split, the error tells the sizes
+        {
+            const auto result = write({ { 1, 20000, 1 } });
+            CheckWriteRejected(result, reason);
+            CheckWriteRejected(result, "in 1 row(s) cannot be split into parts under 10240 bytes");
+        }
         // a chunk of two rows is to be split into more parts than it has rows
         CheckWriteRejected(write({ { 1, 20000, 1 }, { 2, 20000, 1 } }), reason);
         // the chunk is split by rows, the part with the row 3 is too big still

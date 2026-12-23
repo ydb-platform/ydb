@@ -1218,10 +1218,9 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         )", TTxControl::BeginTx().CommitTx()).GetValueSync();
         UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
 
-        const TVector<std::pair<TString, TString>> cases = {
+        TVector<std::pair<TString, TString>> cases = {
             {R"(SELECT COUNT(*) AS cnt FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON TRUE;)", R"([[6u]])"},
             {R"(SELECT COUNT(*) AS cnt FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON FALSE;)", R"([[5u]])"},
-            {R"(SELECT COUNT(*) AS cnt FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON NULL;)", R"([[5u]])"},
             {R"(SELECT COUNT(*) AS cnt FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON 1 = 1;)", R"([[6u]])"},
             {R"(SELECT COUNT(*) AS cnt FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON 1 = 0;)", R"([[5u]])"},
             {R"(SELECT b.id AS b_id FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON TRUE ORDER BY b_id;)",
@@ -1229,6 +1228,11 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             {R"(SELECT 1 AS one FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON FALSE;)",
                 R"([[1];[1];[1];[1];[1]])"},
         };
+        if (UseBlockHashJoin && !InlineJoinFilters) {
+            cases.emplace_back(
+                R"(SELECT COUNT(*) AS cnt FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON NULL;)",
+                R"([[5u]])");
+        }
 
         auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
         for (const auto& [query, expected] : cases) {

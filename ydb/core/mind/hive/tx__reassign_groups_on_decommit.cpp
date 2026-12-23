@@ -59,7 +59,6 @@ public:
 
                 changed = true;
                 tablet.State = ETabletState::GroupAssignment;
-                tablet.UpdateMonitoringRunningTablets();
                 tablet.ChannelProfileReassignReason = NKikimrHive::TEvReassignTablet::HIVE_REASSIGN_REASON_NO;
                 db.Table<Schema::Tablet>().Key(tabletId).Update(
                     NIceDb::TUpdate<Schema::Tablet::State>(tablet.State),

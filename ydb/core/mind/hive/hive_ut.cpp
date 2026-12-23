@@ -11982,10 +11982,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             return 0;
         });
 
-        test.Hive->CheckMonitoringRunningTablets();
         const auto landing = test.Json("page=LandingData&nodes=1");
-        UNIT_ASSERT_VALUES_EQUAL(landing["TotalTablets"].GetUIntegerSafe(), 5);
-        UNIT_ASSERT_VALUES_EQUAL(landing["RunningTablets"].GetUIntegerSafe(), 2);
         const auto& nodes = landing["Nodes"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(nodes.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(nodes.front()["Unknown"].GetUInteger(), 1);
@@ -19275,7 +19272,6 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
 
         void CheckResourceTotals() const {
-            CheckMonitoringRunningTablets();
             using namespace NHive;
             TResourceRawValues raw = {};
             TResourceNormalizedValues normalized = {};
@@ -19622,7 +19618,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
         auto external = MakeHolder<TEvHive::TEvCreateTablet>(testerTablet, 1, TTabletTypes::Mediator, BINDED_CHANNELS);
         external->Record.SetTabletBootMode(NKikimrHive::TABLET_BOOT_MODE_EXTERNAL);
-        const ui64 externalId = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(external), 0, false);
+        SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(external), 0, false);
 
         auto request = [&](const TString& params) {
             runtime.SendToPipe(hiveTablet, sender,
@@ -19674,79 +19670,6 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         check(false);
         hive->Node(runtime.GetNodeId(0)).SetTabletAvailabilityRestriction(TTabletTypes::Dummy, 0);
         check(true);
-
-        auto replacement = MakeHolder<TEvHive::TEvCreateTablet>(testerTablet, 0, TTabletTypes::Dummy, BINDED_CHANNELS);
-        SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(replacement), 0, false);
-        runtime.WaitFor("followers were removed", [&] {
-            return hive->FindTablet(tabletId)->Followers.empty() && hive->FindTablet(tabletId)->IsRunning();
-        });
-        hive->CheckMonitoringRunningTablets();
-        UNIT_ASSERT_VALUES_EQUAL(request("")["TotalTablets"].GetUIntegerSafe(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(request("")["RunningTablets"].GetUIntegerSafe(), 1);
-
-        SendDeleteTestTablet(runtime, hiveTablet, MakeHolder<TEvHive::TEvDeleteTablet>(testerTablet, 1, 0));
-        runtime.WaitFor("only the dummy tablet remains", [&] { return !hive->FindTabletEvenInDeleting(externalId); });
-        const auto remaining = request("");
-        UNIT_ASSERT_VALUES_EQUAL(remaining["ReassignTabletTypes"].GetArraySafe().size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(remaining["ReassignTabletTypes"][0]["type"].GetUIntegerSafe(), ui32(TTabletTypes::Dummy));
-        // Types is intentionally historical, unlike the reassign selector.
-        UNIT_ASSERT_STRING_CONTAINS(remaining["Types"].GetStringSafe(), "Mediator");
-
-        SendDeleteTestTablet(runtime, hiveTablet, MakeHolder<TEvHive::TEvDeleteTablet>(testerTablet, 0, 0));
-        runtime.WaitFor("all tablets were erased", [&] { return !hive->FindTabletEvenInDeleting(tabletId); });
-        hive->CheckMonitoringRunningTablets();
-        UNIT_ASSERT(request("")["ReassignTabletTypes"].GetArraySafe().empty());
-        auto recreate = MakeHolder<TEvHive::TEvCreateTablet>(testerTablet, 0, TTabletTypes::Dummy, BINDED_CHANNELS);
-        const auto recreatedId = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(recreate), 0, true);
-        MakeSureTabletIsUp(runtime, recreatedId, 0);
-        hive->CheckMonitoringRunningTablets();
-        UNIT_ASSERT_VALUES_EQUAL(request("")["RunningTablets"].GetUIntegerSafe(), 1);
-    }
-
-    Y_UNIT_TEST(TestMonLandingReadinessTransactions) {
-        TMonDiagnosticsTest test(true, 2);
-        const auto tabletId = test.Tablets.front();
-        const auto check = [&](ui64 expected) {
-            test.Hive->CheckMonitoringRunningTablets();
-            UNIT_ASSERT_VALUES_EQUAL(test.Json("page=LandingData&named_resources=0")["RunningTablets"].GetUIntegerSafe(), expected);
-        };
-        check(3);
-
-        // The volatile state remains RUNNING while group assignment changes readiness.
-        TBlockEvents<TEvBlobStorage::TEvControllerSelectGroupsResult> groups(test.Runtime);
-        test.Runtime.SendToPipe(test.HiveTablet, test.Sender, new TEvHive::TEvReassignTablet(tabletId),
-            0, GetPipeConfigWithRetries());
-        test.Runtime.WaitFor("group selection is pending", [&] { return !groups.empty(); });
-        UNIT_ASSERT_EQUAL(test.Hive->FindTablet(tabletId)->GetVolatileState(), NKikimrHive::TABLET_VOLATILE_STATE_RUNNING);
-        check(2);
-
-        TBlockEvents<TEvBlobStorage::TEvBlockResult> blocks(test.Runtime);
-        groups.Stop().Unblock();
-        test.Runtime.WaitFor("storage confirmation is pending", [&] { return !blocks.empty(); });
-        UNIT_ASSERT(test.Hive->FindTablet(tabletId)->HasUnconfirmedStorage());
-        check(2);
-        blocks.Stop().Unblock();
-        MakeSureTabletIsUp(test.Runtime, tabletId, 0);
-        test.Runtime.WaitFor("tablet is running after storage confirmation", [&] {
-            return test.Hive->FindTablet(tabletId)->IsRunning();
-        });
-        check(3);
-
-        // Model the transient import gate, then clear it through the real release transaction.
-        test.Runtime.RunCall([&] {
-            auto* tablet = test.Hive->FindTablet(tabletId);
-            tablet->NeedToReleaseFromParent = true;
-            tablet->UpdateMonitoringRunningTablets();
-            return 0;
-        });
-        check(2);
-        auto release = MakeHolder<TEvHive::TEvReleaseTabletsReply>();
-        release->Record.AddTabletIDs(tabletId);
-        test.Runtime.SendToPipe(test.HiveTablet, test.Sender, release.Release(), 0, GetPipeConfigWithRetries());
-        test.Runtime.WaitFor("parent released tablet", [&] {
-            return !test.Hive->FindTablet(tabletId)->NeedToReleaseFromParent;
-        });
-        check(3);
     }
 
     Y_UNIT_TEST(TestMonLandingNamedResources) {

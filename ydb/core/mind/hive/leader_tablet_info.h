@@ -67,10 +67,6 @@ public:
     };
 
     TTabletId Id;
-    // The dashboard caches IsRunning() || IsLockedToActor(). Refresh it with
-    // UpdateMonitoringRunningTablets() after changing State, NeedToReleaseFromParent,
-    // BootMode, TabletStorageInfo (including Version), or ConfirmedStorageVersion.
-    // Change execution locks through SetLockedToActor(), which refreshes the count.
     ETabletState State;
     TTabletTypes::EType Type;
     TFullObjectId ObjectId;

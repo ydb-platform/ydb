@@ -2236,9 +2236,20 @@ public:
     }
 
     void RenderHTMLPage(IOutputStream &out) {
-        const ui64 runningTablets = Self->RunningTabletsForMonitoring;
+        ui64 runningTablets = 0;
         ui64 aliveNodes = 0;
 
+        for (const auto& pr : Self->Tablets) {
+            if (pr.second.IsRunning() || pr.second.IsLockedToActor()) {
+                ++runningTablets;
+            }
+            for (const auto& sl : pr.second.Followers) {
+                if (sl.IsRunning()){
+                    ++runningTablets;
+                }
+            }
+
+        }
         for (const auto& pr : Self->Nodes) {
             if (pr.second.IsAlive()) {
                 ++aliveNodes;
@@ -4245,13 +4256,23 @@ public:
 
     void RenderJSONPage(IOutputStream &out) {
         ui64 nodes = 0;
+        ui64 tablets = 0;
+        ui64 runningTablets = 0;
         ui64 aliveNodes = 0;
 
-        // The type metrics may also contain entries created by resource updates without a leader.
         TSet<TTabletTypes::EType> reassignTabletTypes;
-        for (const auto& [type, metrics] : Self->TabletTypeToTabletMetrics) {
-            if (metrics.Counter != 0) {
-                reassignTabletTypes.insert(type);
+
+        for (const auto& pr : Self->Tablets) {
+            reassignTabletTypes.insert(pr.second.Type);
+            ++tablets;
+            if (pr.second.IsRunning() || pr.second.IsLockedToActor()) {
+                ++runningTablets;
+            }
+            for (const auto& follower : pr.second.Followers) {
+                ++tablets;
+                if (follower.IsRunning()) {
+                    ++runningTablets;
+                }
             }
         }
 
@@ -4267,8 +4288,8 @@ public:
         NJson::TJsonValue jsonData;
         THive::THiveStats stats = Self->GetStats();
 
-        jsonData["TotalTablets"] = Self->TabletsTotal;
-        jsonData["RunningTablets"] = Self->RunningTabletsForMonitoring;
+        jsonData["TotalTablets"] = tablets;
+        jsonData["RunningTablets"] = runningTablets;
         jsonData["TotalNodes"] = nodes;
         jsonData["AliveNodes"] = aliveNodes;
         jsonData["ResourceTotal"] = GetResourceValuesJson(Self->TotalRawResourceValues);

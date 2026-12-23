@@ -163,7 +163,6 @@ TString TTabletInfo::FamilyString() const {
 }
 
 void TTabletInfo::ChangeVolatileState(EVolatileState state) {
-    const bool stateChanged = VolatileState != state;
     if (BootAttemptId && state != EVolatileState::TABLET_VOLATILE_STATE_STARTING) {
         Hive.ClearBootAttempt(*this);
     }
@@ -201,9 +200,6 @@ void TTabletInfo::ChangeVolatileState(EVolatileState state) {
     }
     VolatileState = state;
     VolatileStateChangeTime = TActivationContext::Now();
-    if (stateChanged) {
-        UpdateMonitoringRunningTablets();
-    }
 }
 
 bool TTabletInfo::IsReadyToWork() const {
@@ -236,25 +232,6 @@ bool TTabletInfo::IsStartingOnNode(TNodeId nodeId) const {
 
 bool TTabletInfo::IsRunning() const {
     return IsReadyToWork() && Node != nullptr && VolatileState == EVolatileState::TABLET_VOLATILE_STATE_RUNNING;
-}
-
-void TTabletInfo::UpdateMonitoringRunningTablets() {
-    const bool running = IsRunning() || (IsLeader() && AsLeader().IsLockedToActor());
-    if (running != CountedRunningForMonitoring) {
-        if (running) {
-            ++Hive.RunningTabletsForMonitoring;
-        } else {
-            --Hive.RunningTabletsForMonitoring;
-        }
-        CountedRunningForMonitoring = running;
-    }
-}
-
-void TTabletInfo::RemoveMonitoringRunningTablet() {
-    if (CountedRunningForMonitoring) {
-        --Hive.RunningTabletsForMonitoring;
-        CountedRunningForMonitoring = false;
-    }
 }
 
 bool TTabletInfo::IsBooting() const {
@@ -379,7 +356,6 @@ void TTabletInfo::ChangeNode(TNodeId nodeId) {
     }
     Node = Hive.FindNode(nodeId);
     Y_ABORT_UNLESS(Node != nullptr);
-    UpdateMonitoringRunningTablets();
 }
 
 bool TTabletInfo::BecomeStarting(TNodeId nodeId, EHiveEventReason reason) {

@@ -1,12 +1,10 @@
 #pragma once
 
-#include "hive_impl.h"
-
 #include <ydb/core/protos/counters_hive.pb.h>
 #include <ydb/core/protos/tablet_counters.pb.h>
 #include <ydb/core/testlib/tenant_runtime.h>
 
-#include <library/cpp/testing/unittest/registar.h>
+#include "hive_impl.h"
 
 #include <util/system/env.h>
 
@@ -39,17 +37,6 @@ public:
     void UpdateConfig(F func) {
         func(ClusterConfig);
         BuildCurrentConfig();
-    }
-
-    void CheckMonitoringRunningTablets() const {
-        ui64 running = 0;
-        for (const auto& [_, tablet] : Tablets) {
-            running += tablet.IsRunning() || tablet.IsLockedToActor();
-            for (const auto& follower : tablet.Followers) {
-                running += follower.IsRunning();
-            }
-        }
-        UNIT_ASSERT_VALUES_EQUAL(RunningTabletsForMonitoring, running);
     }
 
     TBootQueue& GetBootQueue() {

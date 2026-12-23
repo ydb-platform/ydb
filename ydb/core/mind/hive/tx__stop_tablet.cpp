@@ -91,7 +91,6 @@ public:
                 Self->RecordTabletEvent(*tablet, EHiveEventType::StopRequested, EHiveEventReason::OwnerRequest,
                     TStringBuilder() << "from=" << ETabletStateName(state) << " to=" << ETabletStateName(newState) << " byTenant=" << ByTenant);
                 tablet->State = newState;
-                tablet->UpdateMonitoringRunningTablets();
                 tablet->StoppedByTenant = ByTenant;
             }
             if (status != NKikimrProto::UNKNOWN) {

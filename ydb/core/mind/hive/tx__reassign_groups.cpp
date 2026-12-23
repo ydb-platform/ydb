@@ -62,7 +62,6 @@ public:
                     tablet->NotifyOnRestart("marked for reassign", SideEffects);
                 } else {
                     tablet->State = ETabletState::GroupAssignment;
-                    tablet->UpdateMonitoringRunningTablets();
                     db.Table<Schema::Tablet>().Key(tablet->Id).Update<Schema::Tablet::State>(ETabletState::GroupAssignment);
                     tablet->InitiateAssignTabletGroups();
                 }

@@ -93,7 +93,6 @@ public:
                     });
                     Y_ABORT_UNLESS(iter != followers.end());
                     auto& leader = tablet->GetLeader();
-                    tablet->RemoveMonitoringRunningTablet();
                     leader.Followers.erase(*iter);
                     followers.erase(iter);
                     Self->UpdateCounterTabletsTotal(-1);

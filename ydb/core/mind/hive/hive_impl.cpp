@@ -2072,10 +2072,6 @@ void THive::DeleteTablet(TTabletId tabletId) {
         const i64 tabletsTotalDiff = -1 - (tablet.Followers.size());
         UpdateCounterTabletsTotal(tabletsTotalDiff);
         UpdateDomainTabletsTotal(tablet.ObjectDomain, tabletsTotalDiff);
-        tablet.RemoveMonitoringRunningTablet();
-        for (auto& follower : tablet.Followers) {
-            follower.RemoveMonitoringRunningTablet();
-        }
         Tablets.erase(it);
     }
 }
@@ -4157,7 +4153,6 @@ void THive::CreateTabletFollowers(TLeaderTabletInfo& tablet, NIceDb::TNiceDb& db
         db.Table<Schema::Metrics>().Key(tablet.Id, follower.Id).Delete();
         follower.InitiateStop(sideEffects, EHiveEventReason::FollowerRemoved);
         UpdateCounterTabletsTotal(-1);
-        follower.RemoveMonitoringRunningTablet();
     }
     tablet.Followers.erase(tablet.Followers.begin(), endIt);
 }

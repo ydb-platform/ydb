@@ -112,7 +112,6 @@ protected:
     // (TBalancerRunStats::ETabletCounter) it was counted in, see MarkCountedByBalancerRun.
     ui32 BalancerRunId = 0;
     ui16 BalancerRunCounted = 0;
-    bool CountedRunningForMonitoring = false;
 
 public:
     static TString EVolatileStateName(EVolatileState value) {
@@ -247,11 +246,6 @@ public:
     bool IsStarting() const;
     bool IsStartingOnNode(TNodeId nodeId) const;
     bool IsRunning() const;
-
-    // Refresh after changing placement, volatile state, leader readiness or its execution lock.
-    void UpdateMonitoringRunningTablets();
-    // Remove the cached contribution before erasing a leader or follower.
-    void RemoveMonitoringRunningTablet();
     bool IsBooting() const;
     bool IsAlive() const;
     bool CanBeAlive() const; // IsAlive() + <Unknown>

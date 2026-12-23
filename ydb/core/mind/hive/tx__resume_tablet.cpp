@@ -74,7 +74,6 @@ public:
                     Self->RecordTabletEvent(*tablet, EHiveEventType::Resumed, EHiveEventReason::OwnerRequest,
                         TStringBuilder() << "from=" << ETabletStateName(State) << " to=" << ETabletStateName(NewState));
                     tablet->State = NewState;
-                    tablet->UpdateMonitoringRunningTablets();
                     tablet->StoppedByTenant = false;
                 }
                 if (tablet->IsReadyToBoot()) {

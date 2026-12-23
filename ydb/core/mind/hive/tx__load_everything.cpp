@@ -46,7 +46,6 @@ public:
         Self->NodeSegments.clear();
         Self->TabletCategories.clear();
         Self->Tablets.clear();
-        Self->RunningTabletsForMonitoring = 0;
         Self->BootAttempts.clear();
         Self->OwnerToTablet.clear();
         Self->ObjectToTabletMetrics.clear();
@@ -549,7 +548,6 @@ public:
                 }
                 tablet.BootMode = tabletRowset.GetValue<Schema::Tablet::BootMode>();
                 tablet.LockedToActor = tabletRowset.GetValueOrDefault<Schema::Tablet::LockedToActor>();
-                tablet.UpdateMonitoringRunningTablets();
                 tablet.LockedReconnectTimeout = TDuration::MilliSeconds(tabletRowset.GetValueOrDefault<Schema::Tablet::LockedReconnectTimeout>());
                 if (tablet.LockedToActor) {
                     if (tablet.NodeId != 0) {

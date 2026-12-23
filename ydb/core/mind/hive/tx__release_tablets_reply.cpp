@@ -98,7 +98,6 @@ public:
             TLeaderTabletInfo* tablet = Self->FindTablet(tabletId);
             if (tablet != nullptr) {
                 tablet->NeedToReleaseFromParent = false;
-                tablet->UpdateMonitoringRunningTablets();
                 if (tablet->IsReadyToAssignGroups()) {
                     tablet->InitiateAssignTabletGroups();
                 } else if (tablet->IsBootingSuppressed()) {

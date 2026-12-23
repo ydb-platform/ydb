@@ -9,6 +9,7 @@
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 #include <util/generic/bitops.h>
 #include <util/generic/deque.h>
+#include <util/generic/strbuf.h>
 #include <util/system/context.h>
 #include <util/system/filemap.h>
 #include <util/string/builder.h>
@@ -102,7 +103,7 @@ namespace NActors {
         TCoroutineChunkSerializer();
         ~TCoroutineChunkSerializer();
 
-        void SetSerializingEvent(const IEventBase *event, bool withCachedSizes);
+        void SetSerializingEvent(const IEventBase *event, bool withCachedSizes, bool withCord);
         void DiscardEvent() { Event = nullptr; };
         void Abort();
         std::span<TChunk> FeedBuf(void* data, size_t size,
@@ -129,6 +130,7 @@ namespace NActors {
 
         bool WriteRope(const TRope *rope) override;
         bool WriteString(const TString *s) override;
+        bool WriteCord(const y_absl::Cord& cord) override;
 
         NProtoBuf::io::CodedOutputStream *GetCodedOutputStream() override {
             if (!WithCachedSizes) {
@@ -140,10 +142,14 @@ namespace NActors {
             return CodedOutputStream.get();
         }
 
+        std::vector<y_absl::Cord>& GetCords() {
+            return Cords;
+        }
+
     protected:
         void DoRun() override;
         void Resume();
-        void Produce(const void* data, size_t size,
+        void Produce(const void* data, ssize_t size,
             const NInterconnect::NRdma::TMemRegion* memRegion);
         bool WriteAliasedRawImpl(const void* data, int size,
             const NInterconnect::NRdma::TMemRegion* memRegion);
@@ -156,6 +162,7 @@ namespace NActors {
         TMutableContiguousSpan Buffer;
         size_t TotalSizeRemain;
         std::vector<TChunk> Chunks;
+        TChunk LastChunk{nullptr, 0, nullptr};
         EAliasedMode AliasedMode = EAliasedMode::PassThrough;
         const IEventBase *Event = nullptr;
         bool CancelFlag = false;
@@ -163,7 +170,9 @@ namespace NActors {
         bool SerializationSuccess;
         bool Finished = false;
         bool WithCachedSizes = false;
+        bool WithCord = false;
         std::unique_ptr<NProtoBuf::io::CodedOutputStream> CodedOutputStream;
+        std::vector<y_absl::Cord> Cords;
     };
 
     struct TProtoArenaHolder : public TAtomicRefCount<TProtoArenaHolder> {
@@ -192,7 +201,8 @@ namespace NActors {
     void ParseExtendedFormatPayload(TRope::TConstIterator &iter, size_t &size, TVector<TRope> &payload, size_t &totalPayloadSize);
     bool SerializeToArcadiaStreamImpl(TChunkSerializer* chunker, const TVector<TRope> &payload);
     ui32 CalculateSerializedHeaderSizeImpl(const TVector<TRope> &payload);
-    std::optional<TRope> SerializeToRopeImpl(const google::protobuf::MessageLite& msg, const TVector<TRope>& payload, IRcBufAllocator* allocator);
+    std::optional<TRope> SerializeToRopeImpl(const google::protobuf::MessageLite& msg, const TVector<TRope>& payload,
+        IRcBufAllocator* allocator, TStringBuf preSerializedData = {});
     ui32 CalculateSerializedSizeImpl(const TVector<TRope> &payload, ssize_t recordSize);
     TEventSerializationInfo CreateSerializationInfoImpl(size_t preserializedSize, bool allowExternalDataChannel, const TVector<TRope> &payload, ssize_t recordSize, size_t payloadAlignment = 0, size_t payloadHeaderSize = 0);
 
@@ -502,6 +512,7 @@ namespace NActors {
                 copy.MergeFrom(base);
                 base.Swap(&copy);
                 PreSerializedData.clear();
+                TBase::InvalidateCachedByteSize(); // cached size may be incorrect now
             }
             return TBase::Record;
         }
@@ -537,16 +548,12 @@ namespace NActors {
             }
         }
 
+        std::optional<TRope> SerializeToRope(IRcBufAllocator* allocator) const override {
+            return NActors::SerializeToRopeImpl(Record, TBase::GetPayload(), allocator, PreSerializedData);
+        }
+
         ui32 CalculateSerializedSize() const override {
             return PreSerializedData.size() + TBase::CalculateSerializedSize();
-        }
-
-        size_t GetCachedByteSize() const {
-            return PreSerializedData.size() + TBase::GetCachedByteSize();
-        }
-
-        ui32 CalculateSerializedSizeCached() const override {
-            return GetCachedByteSize();
         }
 
         TEventSerializationInfo CreateSerializationInfo(bool allowExternalDataChannel) const override {

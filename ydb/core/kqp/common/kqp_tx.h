@@ -54,20 +54,27 @@ public:
         return DeferredEffects.end();
     }
 
+    bool HasWriteConflict(const TKqpPhyTxHolder& tx) const;
+
 private:
     [[nodiscard]]
     bool Add(const TKqpPhyTxHolder::TConstPtr& physicalTx, const TQueryData::TPtr& params, ui64 querySpanId = 0) {
         DeferredEffects.emplace_back(physicalTx, querySpanId);
         DeferredEffects.back().Params = params;
+        AddWrittenTables(*physicalTx);
         return true;
     }
 
+    void AddWrittenTables(const TKqpPhyTxHolder& tx);
+
     void Clear() {
         DeferredEffects.clear();
+        WrittenTables.clear();
     }
 
 private:
     TVector<TDeferredEffect> DeferredEffects;
+    THashSet<TPathId> WrittenTables;
 
     friend class TKqpTransactionContext;
 };
@@ -76,7 +83,7 @@ class TShardIdToTableInfo {
 public:
     const TTableInfo& Get(ui64 shardId) const {
         const auto* result = GetPtr(shardId);
-        AFL_ENSURE(result);
+        YDB_LOG_ENSURE(result);
         return *result;
     }
 
@@ -92,7 +99,7 @@ public:
         const TStringBuf pathBuf = *stringsIter;
         auto infoIter = ShardIdToInfo.find(shardId);
         if (infoIter != std::end(ShardIdToInfo)) {
-            AFL_ENSURE(infoIter->second.IsOlap == isOlap);
+            YDB_LOG_ENSURE(infoIter->second.IsOlap == isOlap);
             infoIter->second.Pathes.insert(pathBuf);
         } else {
             ShardIdToInfo.emplace(
@@ -154,11 +161,20 @@ public:
 
         FinishTime = TInstant::Now();
 
+        SnapshotHandle.Snapshot = IKqpGateway::TKqpSnapshot::InvalidSnapshot;
+        SnapshotHandle.Handle = NKqp::TSnapshotHandle();
+
         if (Implicit) {
             Reset();
         } else {
             Closed = true;
         }
+    }
+
+    void Invalidate() override {
+        SnapshotHandle.Snapshot = IKqpGateway::TKqpSnapshot::InvalidSnapshot;
+        SnapshotHandle.Handle = NKqp::TSnapshotHandle();
+        TKikimrTransactionContextBase::Invalidate();
     }
 
     void Touch() {
@@ -191,6 +207,7 @@ public:
         HasTableRead = false;
         NeedUncommittedChangesFlush = false;
         QueryTextCollector.Clear();
+        SchemaObjects.clear();
     }
 
     TKqpTransactionInfo GetInfo() const;
@@ -245,12 +262,17 @@ public:
         };
     }
 
-    bool ShouldExecuteDeferredEffects() const {
-        if (NeedUncommittedChangesFlush || HasOlapTable) {
+    bool ShouldFlushDeferredEffects() const {
+        return NeedUncommittedChangesFlush || HasOlapTable;
+    }
+
+    bool ShouldExecuteDeferredEffects(const TKqpPhyTxHolder::TConstPtr& tx) const {
+        if (ShouldFlushDeferredEffects()) {
             return !DeferredEffects.Empty() || HasUnflushedEffectsInBuffer;
         }
 
-        return false;
+        // RETURNING executes the whole physical tx, including ordinary sinks writing to other tables.
+        return tx && tx->GetHasEffects() && tx->ResultsSize() && DeferredEffects.HasWriteConflict(*tx);
     }
 
     void OnNewExecutor(bool isLiteral) {
@@ -335,6 +357,20 @@ public:
     IKqpTransactionManagerPtr TxManager = nullptr;
 
     TShardIdToTableInfoPtr ShardIdToTableInfo = std::make_shared<TShardIdToTableInfo>();
+
+    struct TSchemaIdentity {
+        NYql::TKikimrPathId PathId;
+        ui64 SchemaVersion = 0;
+
+        bool operator==(const TSchemaIdentity& other) const = default;
+    };
+
+    // A statement is compiled against one schema version of each object it uses, and every
+    // later statement of the transaction has to see that same version. This is what the
+    // earlier statements were compiled against.
+    // Keyed by path, not by path id: an object dropped and created anew under the same name is
+    // a different object, and the transaction must not read it as if nothing had changed.
+    THashMap<TString, TSchemaIdentity> SchemaObjects;
 
     NDataIntegrity::TQueryTextCollector QueryTextCollector;
 };
@@ -487,11 +523,8 @@ public:
 bool NeedSnapshot(const TKqpTransactionContext& txCtx, const NYql::TKikimrConfiguration& config, bool rollbackTx,
     bool commitTx, const NKqpProto::TKqpPhyQuery& physicalQuery);
 
-bool HasOlapTableReadInTx(const NKqpProto::TKqpPhyQuery& physicalQuery);
-bool HasOlapTableWriteInStage(const NKqpProto::TKqpPhyStage& stage);
-bool HasOlapTableWriteInTx(const NKqpProto::TKqpPhyQuery& physicalQuery);
-bool HasOltpTableReadInTx(const NKqpProto::TKqpPhyQuery& physicalQuery);
-bool HasOltpTableWriteInTx(const NKqpProto::TKqpPhyQuery& physicalQuery);
+// Whether the mode promises that all reads of a transaction observe the same state.
+bool GuaranteesRepeatableReads(NKqpProto::EIsolationLevel isolationLevel);
 
 }  // namespace NKikimr::NKqp
 

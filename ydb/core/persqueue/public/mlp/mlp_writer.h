@@ -20,6 +20,12 @@ public:
     void Bootstrap();
     void PassAway() override;
 
+protected:
+    TStructuredMessage BuildLogPrefix() const override {
+        return YDB_LOG_CREATE_MESSAGE(
+            {"topic", Settings.TopicName});
+    }
+
 private:
 
     void DoDescribe();
@@ -58,7 +64,9 @@ private:
         ui64 Offset = 0;
     };
     std::vector<TPendingMessage> PendingMessages;
-    NDescriber::EStatus DescribeStatus = NDescriber::EStatus::UNKNOWN_ERROR;
+    NDescriber::EStatus DescribeStatus = NDescriber::EStatus::UnknownError;
+    Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::SUCCESS;
+    TString ErrorDescription;
 };
 
 } // namespace NKikimr::NPQ::NMLP

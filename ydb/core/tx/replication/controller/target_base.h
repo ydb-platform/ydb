@@ -25,6 +25,8 @@ protected:
         return Replication;
     }
 
+    virtual IActor* MakeDstCreator(const TActorContext& ctx, bool probeOnly) const;
+
     bool HasWorkers() const;
     bool HasWorker(ui64 id) const;
     void RemoveWorkers(const TActorContext& ctx);
@@ -39,6 +41,7 @@ public:
         ETargetKind GetKind() const override;
         const TString& GetSrcPath() const override;
         const TString& GetDstPath() const override;
+        bool GetSrcIsImpl() const override;
 
     private:
         const ETargetKind Kind;
@@ -51,6 +54,8 @@ public:
 
     ui64 GetId() const override;
     ETargetKind GetKind() const override;
+    bool IsIndexBuild() const override { return IndexBuild; }
+    void SetIndexBuild(bool value) override { IndexBuild = value; }
 
     const IConfig::TPtr& GetConfig() const override;
     const TString& GetSrcPath() const override;
@@ -58,6 +63,10 @@ public:
 
     EDstState GetDstState() const override;
     void SetDstState(const EDstState value) override;
+
+    bool IsExpectedDstCreator(const TActorId& actorId) const override;
+    bool IsExpectedDstAlterer(const TActorId& actorId) const override;
+    bool IsExpectedWorkerRegistar(const TActorId& actorId) const override;
 
     const TPathId& GetDstPathId() const override;
     void SetDstPathId(const TPathId& value) override;
@@ -69,23 +78,44 @@ public:
 
     EStreamState GetStreamState() const override;
     void SetStreamState(EStreamState value) override;
+    const TReplication::TFinalScanProgress* GetFinalScanProgress(ui64 revision) const override;
+    void SetFinalScanProgress(ui64 revision, const TReplication::TFinalScanProgress& value) override;
+
+    std::optional<bool> GetStreamSchemaChanges() const override;
+    void SetStreamSchemaChanges(bool value) override;
 
     const TString& GetIssue() const override;
     void SetIssue(const TString& value) override;
+
+    const TVector<TString>& GetNotReplicatedIndexes() const override;
+    void SetNotReplicatedIndexes(const TVector<TString>& value) override;
 
     void AddWorker(ui64 id) override;
     void RemoveWorker(ui64 id) override;
     TVector<ui64> GetWorkers() const override;
     void UpdateLag(ui64 workerId, TDuration lag) override;
+    void InvalidateLag(ui64 workerId) override;
     const std::optional<TDuration> GetLag() const override;
 
     void Progress(const TActorContext& ctx) override;
     void Shutdown(const TActorContext& ctx) override;
+    void ResetWorkerRegistar() override;
+    void MarkWorkerRunRejected() override { WorkerRunRejected = true; }
+    bool IsWorkerRunRejected() const override { return WorkerRunRejected; }
     void Reset(TActorId& actorId);
 
     void UpdateConfig(const NKikimrReplication::TReplicationConfig&) override;
 
+    TString GetSrcIndexPath() const override;
+
+    bool HasOwnershipMark() const override { return true; }
+    bool RunsWorkers() const override { return true; }
+    bool CreatesDstWhilePaused() const override { return true; }
+    bool CleansDstBeforeStream() const override { return false; }
+
 private:
+    bool ShouldWaitForCdcBeforeAlter() const;
+
     TReplication* const Replication;
     const ETargetKind Kind;
     const ui64 Id;
@@ -95,12 +125,18 @@ private:
     TString StreamName;
     TString StreamConsumerName;
     EStreamState StreamState = EStreamState::Ready;
+    std::optional<std::pair<ui64, TReplication::TFinalScanProgress>> FinalScanProgress;
+    std::optional<bool> StreamSchemaChanges;
     TString Issue;
+    TVector<TString> NotReplicatedIndexes;
+    bool IndexBuild = false;
 
     TActorId DstCreator;
     TActorId DstAlterer;
     TActorId DstRemover;
     TActorId WorkerRegistar;
+    TActorId WorkerRegistarProxy;
+    bool WorkerRunRejected = false;
     THashMap<ui64, TWorker> Workers;
     bool PendingRemoveWorkers = false;
 

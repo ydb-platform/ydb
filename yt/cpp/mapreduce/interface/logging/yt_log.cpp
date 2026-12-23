@@ -48,14 +48,13 @@ public:
     void Enqueue(TLogEvent&& event) override
     {
         if (auto logger = GetLogger()) {
-            auto message = GetMessageFromTaggedPayload(std::get<TTaggedLogEventPayload>(event.Payload));
+            auto message = FormatTaggedPayload(std::get<TTaggedLogEventPayload>(event.Payload));
             LogMessage(
                 logger,
                 ToImplLevel(event.Level),
                 ::TSourceLocation(event.SourceFile, event.SourceLine),
-                "%.*s",
-                message.size(),
-                message.begin());
+                "%s",
+                message.c_str());
         } else if (auto* defaultLogManager = GetDefaultLogManager()) {
             defaultLogManager->Enqueue(std::move(event));
         }
@@ -97,11 +96,11 @@ private:
         }
     }
 
-    static void LogMessage(const ILoggerPtr& /* logger */, ILogger::ELevel level, const ::TSourceLocation& sourceLocation, const char* format, ...)
+    static void LogMessage(const ILoggerPtr& logger, ILogger::ELevel level, const ::TSourceLocation& sourceLocation, const char* format, ...)
     {
         va_list args;
         va_start(args, format);
-        GetLogger()->Log(level, sourceLocation, format, args);
+        logger->Log(level, sourceLocation, format, args);
         va_end(args);
     }
 

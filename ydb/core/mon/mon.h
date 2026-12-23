@@ -13,14 +13,23 @@
 
 #include <ydb/library/actors/core/mon.h>
 #include <ydb/library/actors/http/http.h>
+#include <ydb/library/actors/http/http_proxy.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status/status.h>
+
+#include <ydb/core/grpc_services/counters/proxy_counters.h>
 
 namespace NKikimr {
     struct TAppData;
 }
 
+namespace NKikimr::NPathAliasing {
+    class TPathNormalizer;
+}
+
 namespace NActors {
+
+TString GetRelativeRoot(TStringBuf path);
 
 void MakeJsonErrorReply(NJson::TJsonValue& jsonResponse, TString& message, const NYdb::TStatus& status);
 void MakeJsonErrorReply(NJson::TJsonValue& jsonResponse, TString& message, const NYql::TIssues& issues, NYdb::EStatus status);
@@ -34,9 +43,9 @@ public:
                   // Do not enforce monitoring AllowedSIDs or reject on auth-RPC failure here.
     };
 
-    using TRequestAuthorizer = std::function<IEventHandle*(const TActorId& owner, NHttp::THttpIncomingRequest* request)>;
+    using TRequestAuthorizer = std::function<IEventHandle*(const TActorId& owner, NHttp::TEvHttpProxy::TEvHttpIncomingRequest* event)>;
 
-    static IEventHandle* DefaultAuthorizer(const TActorId& owner, NHttp::THttpIncomingRequest* request);
+    static IEventHandle* DefaultAuthorizer(const TActorId& owner, NHttp::TEvHttpProxy::TEvHttpIncomingRequest* event);
 
     struct TConfig {
         ui16 Port = 0;
@@ -76,6 +85,7 @@ public:
 
     std::future<void> Start(TActorSystem* actorSystem); // signals when monitoring is ready
     void Stop();
+    void UpdatePathNormalizer(std::shared_ptr<const NKikimr::NPathAliasing::TPathNormalizer> normalizer);
 
     void Register(NMonitoring::IMonPage* page);
     NMonitoring::TIndexMonPage* RegisterIndexPage(const TString& path, const TString& title);
@@ -105,6 +115,7 @@ public:
         TActorId Handler;
         EAuthMode AuthMode = EAuthMode::Enforce;
         TVector<TString> AllowedSIDs;
+        bool ExtractDatabaseUserToken = false;
     };
 
     void RegisterActorHandler(const TRegisterHandlerFields& fields);
@@ -131,6 +142,7 @@ protected:
     TActorId CountersServiceActorId;
     TActorId PingServiceActorId;
     TIntrusivePtr<NMonitoring::TDynamicCountersPage> CountersMonPage;
+    NKikimr::NGRpcService::IGRpcProxyCounters::TPtr GrpcProxyCounters;
 
     struct TActorMonPageInfo {
         NMonitoring::TMonPagePtr Page;
@@ -139,6 +151,7 @@ protected:
     };
 
     TMutex Mutex;
+    std::optional<std::shared_ptr<const std::function<TString(TStringBuf)>>> PathNormalizer;
     std::vector<TActorMonPageInfo> ActorMonPages;
     THashMap<TString, TActorId> ActorServices;
     std::shared_ptr<NMonitoring::IMetricFactory> Metrics;

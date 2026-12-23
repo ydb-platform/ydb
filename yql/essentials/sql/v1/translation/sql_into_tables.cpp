@@ -1,5 +1,8 @@
 #include "sql_into_tables.h"
+#include "sql_select_yql.h"
 #include "sql_values.h"
+
+#include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
 
 #include <yql/essentials/core/langver/feature.gen.h>
 
@@ -200,10 +203,21 @@ TNodePtr TSqlIntoTable::Build(const TRule_into_table_stmt& node) {
 
     Ctx_.IncrementMonCounter("sql_insert_clusters", table.Cluster.GetLiteral() ? *table.Cluster.GetLiteral() : "unknown");
 
-    auto values = TSqlIntoValues(*this).Build(node.GetRule_into_values_source4(), SqlIntoUserModeStr_);
+    const auto& rule = node.GetRule_into_values_source4();
+    TNodePtr valuesNode = YqlSelectOrLegacy(
+        [&]() -> TNodeResult {
+            return ToNode(BuildYqlSelect(*this, rule));
+        },
+        [&]() -> TNodePtr {
+            TSqlIntoValues x(*this);
+            return Unwrap(ToNode(x.Build(rule, SqlIntoUserModeStr_)));
+        },
+        pos);
+    TSourcePtr values = MoveOutIfSource(valuesNode);
     if (!values) {
         return nullptr;
     }
+
     if (!ValidateServiceName(node, table, SqlIntoMode, GetPos(modeTokens[0]))) {
         return nullptr;
     }
@@ -230,7 +244,6 @@ bool TSqlIntoTable::ValidateServiceName(const TRule_into_table_stmt& node, const
 
     const bool isMapReduce = serviceName == YtProviderName;
     const bool isKikimr = serviceName == KikimrProviderName || serviceName == YdbProviderName;
-    const bool isRtmr = serviceName == RtmrProviderName;
     const bool isStat = serviceName == StatProviderName;
 
     if (!isKikimr) {
@@ -254,12 +267,6 @@ bool TSqlIntoTable::ValidateServiceName(const TRule_into_table_stmt& node, const
     } else if (isKikimr) {
         if (mode == ESQLWriteColumnMode::InsertIntoWithTruncate) {
             Ctx_.Error(pos) << "INSERT INTO WITH TRUNCATE is not supported for " << serviceName << " tables";
-            Ctx_.IncrementMonCounter("sql_errors", TStringBuilder() << SqlIntoUserModeStr_ << "UnsupportedFor" << serviceName);
-            return false;
-        }
-    } else if (isRtmr) {
-        if (mode != ESQLWriteColumnMode::InsertInto) {
-            Ctx_.Error(pos) << SqlIntoUserModeStr_ << " is unsupported for " << serviceName;
             Ctx_.IncrementMonCounter("sql_errors", TStringBuilder() << SqlIntoUserModeStr_ << "UnsupportedFor" << serviceName);
             return false;
         }

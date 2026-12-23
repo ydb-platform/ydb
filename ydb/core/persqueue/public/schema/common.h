@@ -7,7 +7,7 @@
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
 #include <ydb/core/persqueue/public/describer/describer.h>
-#include <ydb/services/lib/actors/consumers_advanced_monitoring_settings.h>
+#include <ydb/core/persqueue/public/schema/consumers_advanced_monitoring_settings.h>
 
 #include <expected>
 #include <map>
@@ -48,7 +48,8 @@ TClientServiceTypes GetSupportedClientServiceTypes();
 TResult ValidatePartitionStrategy(const NKikimrPQ::TPQTabletConfig& config);
 TResult ValidateConfig(
     const NKikimrPQ::TPQTabletConfig& config,
-    const EOperation operation
+    const EOperation operation,
+    const NKikimrPQ::TPQTabletConfig* oldConfig = nullptr
 );
 
 TResult ValidateConsumersConfig(
@@ -61,6 +62,7 @@ ui32 ConvertDurationToMs32(const google::protobuf::Duration& duration);
 
 std::expected<TDuration, TString> ConvertPositiveDuration(const google::protobuf::Duration& duration);
 std::expected<i32, TString> CheckRetentionPeriod(i64 seconds);
+TResult ValidateTopicPartitionCount(i64 count, TStringBuf what);
 std::expected<std::optional<TDuration>, TResult> ConvertConsumerAvailabilityPeriod(
     const google::protobuf::Duration& duration,
     std::string_view consumerName
@@ -78,6 +80,13 @@ TResult ProcessTopicAttributes(
     const EOperation operation,
     const bool topicsAreFirstClassCitizen,
     NGRpcProxy::V1::TConsumersAdvancedMonitoringSettings& consumersAdvancedMonitoringSettings // out parameter
+);
+
+// Apply after rebuilding consumers. An absent attribute preserves existing types;
+// an empty value removes the replication consumer designation.
+TResult ApplyReplicationConsumerAttribute(
+    const ::google::protobuf::Map<TProtoStringType, TProtoStringType>& attributes,
+    NKikimrPQ::TPQTabletConfig& config
 );
 
 TResult AddConsumer(
@@ -133,6 +142,9 @@ TResult ProcessConsumerType(
         }
 
         if (deadLetterPolicy.has_move_action()) {
+            if (deadLetterPolicy.move_action().dead_letter_queue().empty()) {
+                return {Ydb::StatusIds::BAD_REQUEST, "Dead letter queue cannot be empty"};
+            }
             consumer->SetDeadLetterPolicy(::NKikimrPQ::TPQTabletConfig::DEAD_LETTER_POLICY_MOVE);
             consumer->SetDeadLetterQueue(deadLetterPolicy.move_action().dead_letter_queue());
         } else if (deadLetterPolicy.has_delete_action()) {

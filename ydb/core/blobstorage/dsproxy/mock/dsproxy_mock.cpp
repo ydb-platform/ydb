@@ -1,9 +1,8 @@
 #include "dsproxy_mock.h"
 #include "model.h"
 #include <ydb/core/base/blobstorage.h>
-#include <ydb/core/blobstorage/dsproxy/dsproxy.h>
-#include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
-#include <ydb/core/util/stlog.h>
+#include <ydb/core/blobstorage/base/dsproxy_events.h>
+#include <ydb/library/actors/core/log.h>
 #include <util/random/fast.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_PROXY
@@ -20,79 +19,90 @@ namespace NKikimr {
             void Handle(TEvBlobStorage::TEvPut::TPtr& ev) {
                 YDB_LOG_DEBUG("TEvPut",
                     {"marker", "BSPM01"},
-                    {"msg", ev->Get()->ToString()});
+                    {"msg", ev->Get()->ToString()},
+                    {"group_id", Model->GetGroupId()});
                 Send(ev->Sender, CopyExecutionRelay(ev->Get(), Model->Handle(ev->Get())), 0, ev->Cookie);
             }
 
             void Handle(TEvBlobStorage::TEvGet::TPtr& ev) {
                 YDB_LOG_DEBUG("TEvGet",
                     {"marker", "BSPM02"},
-                    {"msg", ev->Get()->ToString()});
+                    {"msg", ev->Get()->ToString()},
+                    {"group_id", Model->GetGroupId()});
                 Send(ev->Sender, CopyExecutionRelay(ev->Get(), Model->Handle(ev->Get())), 0, ev->Cookie);
             }
 
             void Handle(TEvBlobStorage::TEvBlock::TPtr& ev) {
                 YDB_LOG_DEBUG("TEvBlock",
                     {"marker", "BSPM03"},
-                    {"msg", ev->Get()->ToString()});
+                    {"msg", ev->Get()->ToString()},
+                    {"group_id", Model->GetGroupId()});
                 Send(ev->Sender, CopyExecutionRelay(ev->Get(), Model->Handle(ev->Get())), 0, ev->Cookie);
             }
 
             void Handle(TEvBlobStorage::TEvDiscover::TPtr& ev) {
                 YDB_LOG_DEBUG("TEvDiscover",
                     {"marker", "BSPM04"},
-                    {"msg", ev->Get()->ToString()});
+                    {"msg", ev->Get()->ToString()},
+                    {"group_id", Model->GetGroupId()});
                 Send(ev->Sender, CopyExecutionRelay(ev->Get(), Model->Handle(ev->Get())), 0, ev->Cookie);
             }
 
             void Handle(TEvBlobStorage::TEvRange::TPtr& ev) {
                 YDB_LOG_DEBUG("TEvRange",
                     {"marker", "BSPM05"},
-                    {"msg", ev->Get()->ToString()});
+                    {"msg", ev->Get()->ToString()},
+                    {"group_id", Model->GetGroupId()});
                 Send(ev->Sender, CopyExecutionRelay(ev->Get(), Model->Handle(ev->Get())), 0, ev->Cookie);
             }
 
             void Handle(TEvBlobStorage::TEvCollectGarbage::TPtr& ev) {
                 YDB_LOG_DEBUG("TEvCollectGarbage",
                     {"marker", "BSPM06"},
-                    {"msg", ev->Get()->ToString()});
+                    {"msg", ev->Get()->ToString()},
+                    {"group_id", Model->GetGroupId()});
                 Send(ev->Sender, CopyExecutionRelay(ev->Get(), Model->Handle(ev->Get())), 0, ev->Cookie);
             }
 
             void Handle(TEvBlobStorage::TEvStatus::TPtr& ev) {
                 YDB_LOG_DEBUG("TEvStatus",
                     {"marker", "BSPM07"},
-                    {"msg", ev->Get()->ToString()});
-                Send(ev->Sender, CopyExecutionRelay(ev->Get(), new TEvBlobStorage::TEvStatusResult(NKikimrProto::OK,
+                    {"msg", ev->Get()->ToString()},
+                    {"group_id", Model->GetGroupId()});
+                Send(ev->Sender, CopyExecutionRelay(ev->Get(), NActors::NewEvent<TEvBlobStorage::TEvStatusResult>(NKikimrProto::OK,
                     Model->GetStorageStatusFlags())), 0, ev->Cookie);
             }
 
             void Handle(TEvBlobStorage::TEvAssimilate::TPtr& ev) {
                 YDB_LOG_DEBUG("TEvAssimilate",
                     {"marker", "BSPM09"},
-                    {"msg", ev->Get()->ToString()});
-                Send(ev->Sender, CopyExecutionRelay(ev->Get(), new TEvBlobStorage::TEvAssimilateResult(NKikimrProto::ERROR,
+                    {"msg", ev->Get()->ToString()},
+                    {"group_id", Model->GetGroupId()});
+                Send(ev->Sender, CopyExecutionRelay(ev->Get(), NActors::NewEvent<TEvBlobStorage::TEvAssimilateResult>(NKikimrProto::ERROR,
                     "not implemented")), 0, ev->Cookie);
             }
 
             void Handle(TEvBlobStorage::TEvPatch::TPtr& ev) {
                 YDB_LOG_DEBUG("TEvPatch",
                     {"marker", "BSPM10"},
-                    {"msg", ev->Get()->ToString()});
+                    {"msg", ev->Get()->ToString()},
+                    {"group_id", Model->GetGroupId()});
                 Send(ev->Sender, CopyExecutionRelay(ev->Get(), Model->Handle(ev->Get())), 0, ev->Cookie);
             }
 
             void Handle(TEvBlobStorage::TEvGetBlock::TPtr& ev) {
                 YDB_LOG_DEBUG("TEvGetBlock",
                     {"marker", "BSPM11"},
-                    {"msg", ev->Get()->ToString()});
+                    {"msg", ev->Get()->ToString()},
+                    {"group_id", Model->GetGroupId()});
                 Send(ev->Sender, CopyExecutionRelay(ev->Get(), Model->Handle(ev->Get())), 0, ev->Cookie);
             }
 
             void Handle(TEvBlobStorage::TEvCheckIntegrity::TPtr& ev) {
                 YDB_LOG_DEBUG("TEvCheckIntegrity",
                     {"marker", "BSPM12"},
-                    {"msg", ev->Get()->ToString()});
+                    {"msg", ev->Get()->ToString()},
+                    {"group_id", Model->GetGroupId()});
                 Send(ev->Sender, CopyExecutionRelay(ev->Get(), Model->Handle(ev->Get())), 0, ev->Cookie);
             }
 
@@ -105,12 +115,8 @@ namespace NKikimr {
             void HandlePoison(TEvents::TEvPoisonPill::TPtr& ev) {
                 YDB_LOG_DEBUG("TEvPoisonPill",
                     {"marker", "BSPM08"});
-                Send(ev->Sender, new TEvents::TEvPoisonTaken);
+                Send(ev->Sender, NActors::NewEvent<TEvents::TEvPoisonTaken>());
                 PassAway();
-            }
-
-            void Handle(TEvBlobStorage::TEvConfigureProxy::TPtr&/* ev*/) {
-                //  do nothing, Model has neither monitoring counters nor Topology
             }
 
             STATEFN(StateFunc) {
@@ -127,7 +133,9 @@ namespace NKikimr {
                     hFunc(TEvBlobStorage::TEvCheckIntegrity, Handle);
 
                     hFunc(TEvents::TEvPoisonPill, HandlePoison);
-                    hFunc(TEvBlobStorage::TEvConfigureProxy, Handle);
+                    case TEvBlobStorage::EvConfigureProxy:
+                        // The model has neither monitoring counters nor topology.
+                        break;
 
                     default:
                         Y_ABORT("unexpected event 0x%08" PRIx32, type);

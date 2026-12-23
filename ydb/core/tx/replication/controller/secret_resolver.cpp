@@ -14,6 +14,8 @@
 
 #include <util/generic/ptr.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
+
 namespace NKikimr::NReplication::NController {
 
 class TSecretResolver: public TActorBootstrapped<TSecretResolver> {
@@ -27,15 +29,16 @@ class TSecretResolver: public TActorBootstrapped<TSecretResolver> {
         Y_ABORT_UNLESS(response->ResultSet.size() == 1);
         const auto& entry = response->ResultSet.front();
 
-        LOG_T("Handle " << ev->Get()->ToString()
-            << ": entry# " << entry.ToString());
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()},
+            {"entry", entry});
 
         switch (entry.Status) {
         case NSchemeCache::TSchemeCacheNavigate::EStatus::Ok:
             break;
         default:
-            LOG_W("Unexpected status"
-                << ": entry# " << entry.ToString());
+            YDB_LOG_WARN("Unexpected status",
+                {"entry", entry});
             return Schedule(RetryInterval, new TEvents::TEvWakeup);
         }
 
@@ -56,14 +59,14 @@ class TSecretResolver: public TActorBootstrapped<TSecretResolver> {
                 userToken,
                 Database,
                 actorSystem,
-                {.RetryPolicy = NSecret::MakeLongRetryPolicy()});
+                {.RetryPolicy = NSecret::ERetryPolicy::LongRetries});
             future.Subscribe([actorSystem, replyActorId](const NThreading::TFuture<NKqp::TEvDescribeSecretsResponse::TDescription>& result) {
                 actorSystem->Send(replyActorId, new NKqp::TEvDescribeSecretsResponse(result.GetValue()));
             });
-        } else if (AppData()->FeatureFlags.GetDisableOldSecrets()) {
-            // Just in case - when we disable old secrets, we'll make sure they are not needed any more
+        } else if (AppData()->FeatureFlags.GetDisableOldSecrets() && !ForRemove) {
             return Reply(false, "Usage of old secrets is disabled now. Please use new secrets");
         } else {
+            // Existing replications still need their source credentials to remove changefeeds on DROP.
             Send(NMetadata::NProvider::MakeServiceId(SelfId().NodeId()),
                 new NMetadata::NProvider::TEvAskSnapshot(SnapshotFetcher()));
         }
@@ -106,18 +109,21 @@ public:
             const TPathId& pathId,
             const TString& secretName,
             const ui64 cookie,
-            const TString& database)
+            const TString& database,
+            const bool forRemove)
         : Parent(parent)
         , ReplicationId(rid)
         , PathId(pathId)
         , SecretName(secretName)
         , Cookie(cookie)
         , Database(database)
-        , LogPrefix("SecretResolver", ReplicationId)
+        , ForRemove(forRemove)
+        , LogPrefix(CreateActorLogPrefix("SecretResolver", ReplicationId))
     {
     }
 
     void Bootstrap() {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix);
         if (!NMetadata::NProvider::TServiceOperator::IsEnabled()) {
             return Reply(false, "Metadata service is not active");
         }
@@ -136,6 +142,8 @@ public:
     }
 
     STATEFN(StateWork) {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix,
+            {"actorState", "StateWork"});
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
             hFunc(NMetadata::NProvider::TEvRefreshSubscriberData, Handle);
@@ -152,7 +160,8 @@ private:
     const TString SecretName;
     const ui64 Cookie;
     const TString Database;
-    const TActorLogPrefix LogPrefix;
+    const bool ForRemove;
+    const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     static constexpr auto RetryInterval = TDuration::Seconds(1);
     NMetadata::NSecret::TSecretId SecretId;
@@ -160,9 +169,95 @@ private:
 }; // TSecretResolver
 
 IActor* CreateSecretResolver(const TActorId& parent, ui64 rid,
-        const TPathId& pathId, const TString& secretName, const ui64 cookie, const TString& database)
+        const TPathId& pathId, const TString& secretName, const ui64 cookie, const TString& database, const bool forRemove)
 {
-    return new TSecretResolver(parent, rid, pathId, secretName, cookie, database);
+    return new TSecretResolver(parent, rid, pathId, secretName, cookie, database, forRemove);
+}
+
+
+class TSecretsResolver: public TActorBootstrapped<TSecretsResolver> {
+    void Handle(TEvPrivate::TEvResolveSecretResult::TPtr& ev) {
+        const auto i = ev->Cookie;
+        Y_ABORT_UNLESS(i < Resolvers.size() && Resolvers[i]);
+        Resolvers[i] = {};
+
+        auto& msg = *ev->Get();
+        if (!msg.IsSuccess()) {
+            return Reply(new TEvPrivate::TEvResolveSecretsResult(ReplicationId, false, msg.Error));
+        }
+
+        Values[i] = msg.Value;
+        if (++Resolved == Values.size()) {
+            Reply(new TEvPrivate::TEvResolveSecretsResult(ReplicationId, std::move(Values)));
+        }
+    }
+
+    void Reply(IEventBase* ev) {
+        Send(Parent, ev, 0, Cookie);
+        PassAway();
+    }
+
+    void PassAway() override {
+        for (const auto& resolver : Resolvers) {
+            if (resolver) {
+                Send(resolver, new TEvents::TEvPoison());
+            }
+        }
+        TActorBootstrapped::PassAway();
+    }
+
+public:
+    static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
+        return NKikimrServices::TActivity::REPLICATION_CONTROLLER_SECRET_RESOLVER;
+    }
+
+    explicit TSecretsResolver(const TActorId& parent, ui64 rid, const TPathId& pathId,
+            const TVector<TString>& secretNames, const ui64 cookie, const TString& database, const bool forRemove)
+        : Parent(parent)
+        , ReplicationId(rid)
+        , PathId(pathId)
+        , SecretNames(secretNames)
+        , Cookie(cookie)
+        , Database(database)
+        , ForRemove(forRemove)
+        , Values(secretNames.size())
+    {
+        Y_ABORT_UNLESS(!SecretNames.empty());
+    }
+
+    void Bootstrap() {
+        for (ui64 i = 0; i < SecretNames.size(); ++i) {
+            Resolvers.push_back(Register(CreateSecretResolver(SelfId(), ReplicationId, PathId,
+                SecretNames[i], i, Database, ForRemove)));
+        }
+        Become(&TThis::StateWork);
+    }
+
+    STATEFN(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvPrivate::TEvResolveSecretResult, Handle);
+            sFunc(TEvents::TEvPoison, PassAway);
+        }
+    }
+
+private:
+    const TActorId Parent;
+    const ui64 ReplicationId;
+    const TPathId PathId;
+    const TVector<TString> SecretNames;
+    const ui64 Cookie;
+    const TString Database;
+    const bool ForRemove;
+    TVector<TString> Values;
+    TVector<TActorId> Resolvers;
+    size_t Resolved = 0;
+
+}; // TSecretsResolver
+
+IActor* CreateSecretsResolver(const TActorId& parent, ui64 rid,
+        const TPathId& pathId, const TVector<TString>& secretNames, const ui64 cookie, const TString& database, const bool forRemove)
+{
+    return new TSecretsResolver(parent, rid, pathId, secretNames, cookie, database, forRemove);
 }
 
 }

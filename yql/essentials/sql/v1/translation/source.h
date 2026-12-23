@@ -28,10 +28,12 @@ struct TTableRef {
 using TTableList = TVector<TTableRef>;
 
 class IJoin;
+class TCompositeSelect;
 class ISource: public INode {
 public:
     ~ISource() override;
 
+    ISource* GetSource() override;
     virtual bool IsFake() const;
     virtual void AllColumns();
     virtual const TColumns* GetColumns() const;
@@ -73,7 +75,7 @@ public:
     virtual TWriteSettings GetWriteSettings() const;
     TNodePtr PrepareSamplingRate(TPosition pos, ESampleClause clause, TNodePtr samplingRate);
     virtual bool SetSamplingOptions(TContext& ctx, TPosition pos, ESampleClause clause, ESampleMode mode, TNodePtr samplingRate, TNodePtr samplingSeed);
-    virtual bool SetTableHints(TContext& ctx, TPosition pos, const TTableHints& hints, const TTableHints& contextHints);
+    virtual bool SetTableHints(TContext& ctx, TPosition pos, const TTableHints& hints, const TTableHints& contextHints, const TMap<TString, TPosition>& hintPositions = {});
     virtual bool AddGrouping(TContext& ctx, const TVector<TString>& columns, TString& groupingColumn);
     virtual size_t GetGroupingColumnsCount() const;
     virtual TNodePtr BuildFilter(TContext& ctx, const TString& label);
@@ -92,6 +94,7 @@ public:
     virtual bool SetSamplingRate(TContext& ctx, ESampleClause clause, TNodePtr samplingRate);
     virtual IJoin* GetJoin();
     virtual ISource* GetCompositeSource();
+    virtual void SetCompositeSelect(TCompositeSelect* composite);
     bool IsSelect() const override;
     virtual bool IsTableSource() const;
     virtual bool ShouldUseSourceAsColumn(const TString& source) const;
@@ -151,6 +154,28 @@ protected:
     TNodePtr SamplingRate_;
     TMatchRecognizeBuilderPtr MatchRecognizeBuilder_;
 };
+
+// Binds the DEFAULT lambda's row parameter without exposing table columns during DDL.
+class TDefaultExpressionSource final: public ISource {
+public:
+    explicit TDefaultExpressionSource(TNodePtr expr);
+
+    bool AddAggregation(TContext& ctx, TAggregationPtr aggr) override;
+    TNodePtr Build(TContext& ctx) override;
+
+private:
+    TNodePtr DoClone() const override;
+
+    TNodePtr Expr_;
+};
+
+using TSourceResult = TSQLResult<TNonNull<TSourcePtr>>;
+
+TSourceResult Wrap(TSourcePtr source);
+
+TSourcePtr Unwrap(TSourceResult result);
+
+TNodeResult ToNode(TSourceResult x);
 
 template <>
 inline TVector<TSourcePtr> CloneContainer<TSourcePtr>(const TVector<TSourcePtr>& args) {
@@ -244,7 +269,6 @@ private:
     TString GetOpName() const override;
     TNodePtr ProcessIntervalParam(const TNodePtr& val) const;
 
-private:
     TVector<TNodePtr> Args_;
     TSourcePtr FakeSource_;
     TNodePtr TimeExtractor_;
@@ -352,9 +376,10 @@ TNodePtr BuildAlterTable(TPosition pos, const TTableRef& tr, const TAlterTablePa
 TNodePtr BuildAlterDatabase(TPosition pos, const TString& service, const TDeferredAtom& cluster, const TAlterDatabaseParameters& params, TScopedStatePtr scoped);
 TNodePtr BuildTableKey(TPosition pos, const TString& service, const TDeferredAtom& cluster, const TDeferredAtom& name, const TViewDescription& view);
 TNodePtr BuildTableKeys(TPosition pos, const TString& service, const TDeferredAtom& cluster, const TString& func, const TVector<TTableArg>& args);
-TNodePtr BuildTopicKey(TPosition pos, const TDeferredAtom& cluster, const TDeferredAtom& name);
-TNodePtr BuildInputOptions(TPosition pos, const TTableHints& hints);
-TNodePtr BuildInputTables(TPosition pos, const TTableList& tables, bool inSubquery, TScopedStatePtr scoped);
+TNodePtr BuildInputOptions(TPosition pos, const TTableHints& hints, const TMap<TString, TPosition>& hintPositions = {});
+TNodePtr BuildInputTables(
+    TPosition pos, const TTableList& tables, bool inSubquery, TScopedStatePtr scoped,
+    bool emitToCurrentBlock = false);
 TNodePtr BuildCreateTable(TPosition pos, const TTableRef& tr, bool existingOk, bool replaceIfExists, const TCreateTableParameters& params, TSourcePtr source, TScopedStatePtr scoped);
 
 TNodePtr BuildDropTable(TPosition pos, const TTableRef& table, bool missingOk, ETableType tableType, TScopedStatePtr scoped);
@@ -366,6 +391,7 @@ TNodePtr BuildAlterSequence(TPosition pos, const TString& service, const TDeferr
 TSourcePtr TryMakeSourceFromExpression(TPosition pos, TContext& ctx, const TString& currService, const TDeferredAtom& currCluster,
                                        TNodePtr node, const TString& view = {});
 void MakeTableFromExpression(TPosition pos, TContext& ctx, TNodePtr node, TDeferredAtom& table, const TString& prefix = {});
+void MakeRuntimeTableFromExpression(TPosition pos, TContext& ctx, TNodePtr node, TDeferredAtom& table, const TString& prefix = {});
 TDeferredAtom MakeAtomFromExpression(TPosition pos, TContext& ctx, TNodePtr node, const TString& prefix = {});
 TString NormalizeTypeString(const TString& str);
 } // namespace NSQLTranslationV1

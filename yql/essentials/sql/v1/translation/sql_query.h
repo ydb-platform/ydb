@@ -9,6 +9,10 @@ namespace NSQLTranslationV1 {
 
 using namespace NSQLv1Generated;
 
+bool NeedUseForAllStatements(const NSQLv1Generated::TRule_sql_stmt_core::AltCase& subquery);
+
+NYql::TProjectSettings FilterScopedProjectSettings(const NYql::TProjectSettings& settings);
+
 class TSqlQuery: public TSqlTranslation {
 public:
     TSqlQuery(TContext& ctx, NSQLTranslation::ESqlMode mode, bool topLevel, bool allowTopLevelPragmas = false)
@@ -21,7 +25,11 @@ public:
     TNodePtr Build(const TSQLv1ParserAST& ast);
     TNodePtr Build(const std::vector<::NSQLv1Generated::TRule_sql_stmt_core>& statements);
 
-    bool Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& core, size_t statementNumber);
+    bool Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& core, const TTokenIndexRange& range);
+
+    bool HasSqlStatements() const {
+        return HasSqlStatements_;
+    }
 
 private:
     bool DeclareStatement(const TRule_declare_stmt& stmt);
@@ -50,11 +58,16 @@ private:
     bool AlterTableAlterIndex(const TRule_alter_table_alter_index& node, TAlterTableParameters& params);
     bool AlterSequenceAction(const TRule_alter_sequence_action& node, TSequenceParameters& params);
     TMaybe<TNodePtr> PragmaStatement(const TRule_pragma_stmt& stmt);
+    TMaybe<TNodePtr> ApplyPragma(const TString& prefix, const TString& pragma, const TString& normalizedPragma,
+                                 TVector<TDeferredAtom>& values, bool pragmaValueDefault, bool allowTopLevelPragmas, bool hasLexicalScope, bool failOnUnknownPragma = true);
+    bool DeclareExternalParameters();
+    bool ApplyProjectSettings(TVector<TNodePtr>& blocks);
     void AddStatementToBlocks(TVector<TNodePtr>& blocks, TNodePtr node);
     bool ParseTableStoreFeatures(std::map<TString, TDeferredAtom>& result, const TRule_alter_table_store_action& actions);
     bool AlterTableAlterColumnDropNotNull(const TRule_alter_table_alter_column_drop_not_null& node, TAlterTableParameters& params);
     bool AlterTableAlterColumnSetNotNull(const TRule_alter_table_alter_column_set_not_null& node, TAlterTableParameters& params);
     bool AlterTableAlterColumnSetCompression(const TRule_alter_table_alter_column_set_compression& node, TAlterTableParameters& params);
+    bool AlterTableRebuildIndex(const TRule_alter_table_rebuild_index& node, TAlterTableParameters& params);
     bool AlterTableCompact(const TRule_alter_table_compact& node, TAlterTableParameters& params);
     bool AlterTableAlterColumnSetDefault(const TRule_alter_table_alter_column_set_default& node, TAlterTableParameters& params);
     bool AlterTableAlterColumnDropDefault(const TRule_alter_table_alter_column_drop_default& node, TAlterTableParameters& params);
@@ -70,11 +83,19 @@ private:
 
     const bool TopLevel_;
     const bool AllowTopLevelPragmas_;
+    bool HasSqlStatements_ = false;
 };
 
 bool IsYqlSelectCompatiblePragma(TStringBuf prefix, TStringBuf pragma);
 
-void EnumeratePragmas(std::function<void(std::string_view)> callback);
+bool AcceptsSqlProjectSetting(const NYql::TProjectSettings::TPragma& pragma);
+
+struct TPragmaMeta {
+    ui32 MinValues;
+    ui32 MaxValues;
+};
+
+void EnumeratePragmas(std::function<void(std::string_view, TPragmaMeta)> callback);
 void EnumerateStmtContexts(std::function<void(std::string_view)> callback);
 
 } // namespace NSQLTranslationV1

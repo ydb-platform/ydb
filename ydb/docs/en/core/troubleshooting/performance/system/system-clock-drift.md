@@ -8,6 +8,8 @@ It is important to keep system clocks on the {{ ydb-short-name }} servers in syn
 
 {% endnote %}
 
+For clock skew on client application hosts and related authentication errors, see [{#T}](../../client-clock-skew.md).
+
 ## Symptoms and thresholds {#symptoms-thresholds}
 
 Typical symptoms of clock skew across nodes:
@@ -32,9 +34,9 @@ Furthermore, if the system clock drift exceeds 30 seconds, {{ ydb-short-name }} 
 
 To diagnose system clock drift on {{ ydb-short-name }} servers, use the following methods:
 
-1. Use **Healthcheck** in the [Embedded UI](../../../reference/embedded-ui/index.md):
+1. Use **Healthcheck** in the [{{ ydb-ui-name }}](../../../reference/ydb-ui/index.md):
 
-    1. In the [Embedded UI](../../../reference/embedded-ui/index.md), go to the **Databases** tab and click on the database.
+    1. In the [{{ ydb-ui-name }}](../../../reference/ydb-ui/index.md), go to the **Databases** tab and click on the database.
 
     1. On the **Navigation** tab, ensure the required database is selected.
 
@@ -57,11 +59,11 @@ To diagnose system clock drift on {{ ydb-short-name }} servers, use the followin
     {% endnote %}
 
 
-1. Open the [Interconnect overview](../../../reference/embedded-ui/interconnect-overview.md) page in the [Embedded UI](../../../reference/embedded-ui/index.md). Interconnect metrics (including indicators related to clock skew across nodes) help assess the scope of the issue alongside the overall picture of connectivity latency and errors.
+1. Open the [Interconnect overview](../../../reference/ydb-ui/interconnect-overview.md) page in the [{{ ydb-ui-name }}](../../../reference/ydb-ui/index.md). Interconnect metrics (including indicators related to clock skew across nodes) help assess the scope of the issue alongside the overall picture of connectivity latency and errors.
 
     {% note info %}
 
-    An increase in system clock skew according to interconnect monitoring (as shown in the Embedded UI and collected via cluster metrics) may be caused by actual clock drift, exhaustion of resources in the interconnect CPU pool, or network equipment overload.
+    An increase in system clock skew according to interconnect monitoring (as shown in the {{ ydb-ui-name }} and collected via cluster metrics) may be caused by actual clock drift, exhaustion of resources in the interconnect CPU pool, or network equipment overload.
 
     {% endnote %}
 
@@ -110,7 +112,7 @@ local stratum 10
 
 ### Monitoring and alerting {#monitoring}
 
-Configure alerts on clock skew between nodes and related symptoms (including Embedded UI data and external monitoring). See [Symptoms and thresholds](#symptoms-thresholds) for threshold guidance.
+Configure alerts on clock skew between nodes and related symptoms (including {{ ydb-ui-name }} data and external monitoring). See [Symptoms and thresholds](#symptoms-thresholds) for threshold guidance.
 
 ### Emergency recovery {#emergency}
 

@@ -85,7 +85,7 @@ public:
 
                 tableInfo = DataShard.AlterTableAddCdcStream(ctx, txc, pathId, schemaVersion, streamDesc);
 
-                AddCdcStream(txc, pathId, streamId, streamDesc,
+                AddCdcStream(txc, pathId, streamId, streamDesc, *tableInfo,
                     notice.HasSnapshotName() ? notice.GetSnapshotName() : TString(),
                     op->GetStep(), op->GetTxId());
             }
@@ -103,7 +103,7 @@ public:
 
             tableInfo = DataShard.AlterTableAddCdcStream(ctx, txc, pathId, schemaVersion, streamDesc);
 
-            AddCdcStream(txc, pathId, streamPathId, streamDesc,
+            AddCdcStream(txc, pathId, streamPathId, streamDesc, *tableInfo,
                 params.HasSnapshotName() ? params.GetSnapshotName() : TString(),
                 op->GetStep(), op->GetTxId());
         }
@@ -111,7 +111,7 @@ public:
         Y_ENSURE(tableInfo, "Table info must be initialized by Drop or Create action");
 
         TDataShardLocksDb locksDb(DataShard, txc);
-        DataShard.AddUserTable(pathId, tableInfo, &locksDb);
+        DataShard.ReplaceUserTable(pathId, tableInfo, locksDb);
 
         if (tableInfo->NeedSchemaSnapshots()) {
             DataShard.AddSchemaSnapshot(pathId, schemaVersion, op->GetStep(), op->GetTxId(), txc, ctx);

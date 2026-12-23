@@ -10,6 +10,7 @@
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 #include <yql/essentials/ast/yql_expr.h>
+#include <yql/essentials/providers/common/codec/type_flags/yql_codec_type_flags.h>
 
 #include <util/generic/string.h>
 #include <util/generic/strbuf.h>
@@ -20,6 +21,10 @@
 namespace NYql {
 
 constexpr TStringBuf YtUnspecifiedCluster = "$runtime";
+
+TString GetTypeV3String(const TTypeAnnotationNode& type, ui64 nativeTypeCompatibility = NTCF_ALL);
+
+bool ValidateNilePermissions(const TExprNode& node, const TYtState& state, TExprContext& ctx);
 
 // Equivalent to Derive* with mode=Auto
 TString GetClusterFromSection(const NNodes::TYtSection& section);
@@ -127,6 +132,11 @@ NNodes::TYtSectionList RemoveYtQLFilters(NNodes::TYtSectionList sections, TExprC
 
 NNodes::TYtOutputOpBase GetOutputOp(NNodes::TYtOutput output, bool takeFirstInHybrid = false);
 
+// Column names with the SystemMemberPrefix are reserved for YQL internals (auxiliary sort columns,
+// system columns), so user data must neither expose nor accept them. Returns the first such column of
+// rowType, or Nothing() if there are none or the ban is not yet active for the current language version.
+TMaybe<TStringBuf> FindReservedColumnName(const TTypeAnnotationNode& rowType, const TYtState& state);
+
 inline bool IsUnorderedOutput(NNodes::TYtOutput out) {
     return out.Mode() && FromString<EYtSettingType>(out.Mode().Cast().Value()) == EYtSettingType::Unordered;
 }
@@ -155,6 +165,7 @@ NNodes::TYtReadTable ConvertContentInputToRead(NNodes::TExprBase input, NNodes::
 size_t GetMapDirectOutputsCount(const NNodes::TYtMapReduce& mapReduce);
 
 bool HasYtRowNumber(const TExprNode& node);
+bool HasYtTableIndex(const TExprNode& node);
 
 bool IsYtTableSuitableForArrowInput(NNodes::TExprBase table, std::function<void(const TString&)> unsupportedHandler);
 
@@ -166,5 +177,11 @@ TMaybe<TVector<TString>> BuildLayersPaths(const TExprNode::TPtr& input, const TS
 bool CanReplaceParentOutputHash(const TExprNode& node);
 
 ui64 GetNativeYtTypeCompatibility(const TString& cluster, const TYtSettings& config);
+
+NYT::TNode MakeYtDqWriteOutputSpec(const TYqlRowSpecInfo& rowSpec, ui64 nativeTypeCompatibility);
+
+// Reports strict (non optional) Yson columns, which cannot be written with native YT types.
+// rowType is expected to have at least one such column
+void ReportNonWritableBareYsonError(const TPosition& pos, const TStructExprType& rowType, TExprContext& ctx);
 
 };

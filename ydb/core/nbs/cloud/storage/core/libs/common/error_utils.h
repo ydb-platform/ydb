@@ -12,6 +12,8 @@ constexpr TStringBuf DestroyErrorMessage =
     "TICStorageTransportActor is destroyed";
 constexpr TStringBuf CantAcquireDataErrorMessage = "can't acquire data";
 constexpr TStringBuf UndeliveryErrorMessage = "Undelivered";
+constexpr TStringBuf CoordinatorFailedErrorMessage =
+    "Indirect write coordinator failed";
 constexpr TStringBuf SessionBrokenErrorMessage = "Session broken";
 constexpr TStringBuf TabletGenerationBlockedErrorMessage =
     "Tablet generation blocked";
@@ -69,6 +71,18 @@ void SetCantAcquireStatus(T& record)
 {
     record.SetStatus(NKikimrBlobStorage::NDDisk::TReplyStatus::UNKNOWN);
     record.SetErrorReason(TString(CantAcquireDataErrorMessage));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+template <typename T>
+void SetErrorStatus(
+    NKikimrBlobStorage::NDDisk::TReplyStatus_E status,
+    TStringBuf reason,
+    T& record)
+{
+    record.SetStatus(status);
+    record.SetErrorReason(TString(reason));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

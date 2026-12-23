@@ -106,7 +106,7 @@ namespace NKikimr {
         void QueryToken(const TActorContext& ctx) {
             Y_ABORT_UNLESS(!LocalRecoveryTokenRequested);
             ctx.Send(MakeBlobStorageLocalRecoveryBrokerID(),
-                new TEvAcquireVDiskOperationToken(MakeBlobStorageVDiskID(
+                NActors::NewEvent<TEvAcquireVDiskOperationToken>(MakeBlobStorageVDiskID(
                     SkeletonId.NodeId(), Config->BaseInfo.PDiskId, Config->BaseInfo.VDiskSlotId),
                     Config->BaseInfo.PDiskId),
                 IEventHandle::FlagTrackDelivery);
@@ -116,7 +116,7 @@ namespace NKikimr {
         void ReleaseToken(const TActorContext& ctx) {
             if (LocalRecoveryTokenRequested) {
                 ctx.Send(MakeBlobStorageLocalRecoveryBrokerID(),
-                    new TEvReleaseVDiskOperationToken(MakeBlobStorageVDiskID(
+                    NActors::NewEvent<TEvReleaseVDiskOperationToken>(MakeBlobStorageVDiskID(
                         SkeletonId.NodeId(), Config->BaseInfo.PDiskId, Config->BaseInfo.VDiskSlotId),
                         Config->BaseInfo.PDiskId));
                 LocalRecoveryTokenRequested = false;
@@ -127,7 +127,7 @@ namespace NKikimr {
             LocRecCtx->RecovInfo->SuccessfulRecovery = false;
             VDiskMonGroup.VDiskLocalRecoveryState() = TDbMon::TDbLocalRecovery::Error;
             YDB_LOG_CRIT_CTX_COMP(ctx, BS_LOCALRECOVERY, VDISKP(LocRecCtx->VCtx->VDiskLogPrefix, "LocalRecovery FINISHED: %s reason# %s status# %s;" "VDISK LOCAL RECOVERY FAILURE DUE TO LOGICAL ERROR", LocRecCtx->RecovInfo->ToString().data(), reason.data(), NKikimrProto::EReplyStatus_Name(status).data()));
-            ctx.Send(SkeletonId, new TEvBlobStorage::TEvLocalRecoveryDone(
+            ctx.Send(SkeletonId, NActors::NewEvent<TEvBlobStorage::TEvLocalRecoveryDone>(
                                                 status,
                                                 LocRecCtx->RecovInfo,
                                                 (LocRecCtx->SyncLogRecovery ?
@@ -142,9 +142,9 @@ namespace NKikimr {
                                                 LocRecCtx->RecovInfo,
                                                 nullptr,
                                                 VDiskIncarnationGuid,
-                                                {},
+                                                NKikimrVDiskData::TScrubEntrypoint{},
                                                 0,
-                                                {},
+                                                NKikimrVDiskData::TMetadataEntryPoint{},
                                                 nullptr,
                                                 false));
             ReleaseToken(ctx);
@@ -165,7 +165,7 @@ namespace NKikimr {
             VDiskMonGroup.VDiskLocalRecoveryState() = TDbMon::TDbLocalRecovery::Done;
             YDB_LOG_NOTICE_CTX_COMP(ctx, BS_LOCALRECOVERY, VDISKP(LocRecCtx->VCtx->VDiskLogPrefix, "LocalRecovery FINISHED: %s", LocRecCtx->RecovInfo->ToString().data()));
             ctx.Send(SkeletonId,
-                     new TEvBlobStorage::TEvLocalRecoveryDone(NKikimrProto::OK,
+                     NActors::NewEvent<TEvBlobStorage::TEvLocalRecoveryDone>(NKikimrProto::OK,
                                                               LocRecCtx->RecovInfo,
                                                               LocRecCtx->SyncLogRecovery->ReleaseRepaired(),
                                                               LocRecCtx->RepairedHuge,
@@ -217,36 +217,10 @@ namespace NKikimr {
             Become(&TThis::StateLoadBulkFormedSegments);
             VDiskMonGroup.VDiskLocalRecoveryState() = TDbMon::TDbLocalRecovery::LoadBulkFormedSegments;
 
-            // find all the huge blobs and track their slot size
-            {
-                TIntrusivePtr<TLogoBlobsDs>& logoBlobs = LocRecCtx->HullDbRecovery->GetHullDs()->LogoBlobs;
-                TLevelSlice<TKeyLogoBlob, TMemRecLogoBlob>::TSstIterator iter(logoBlobs->CurSlice.Get(),
-                    logoBlobs->CurSlice->Level0CurSstsNum());
-
-                for (iter.SeekToFirst(); iter.Valid(); iter.Next()) {
-                    struct TMerger {
-                        TThis* const Self;
-
-                        void AddFromSegment(const TMemRecLogoBlob& memRec, const TDiskPart *outbound,
-                                const TKeyLogoBlob& /*key*/, ui64 /*circaLsn*/, const void* /*sst*/) {
-                            if (memRec.GetType() == TBlobType::HugeBlob || memRec.GetType() == TBlobType::ManyHugeBlobs) {
-                                TDiskDataExtractor extr;
-                                memRec.GetDiskData(&extr, outbound);
-                                for (const TDiskPart *location = extr.Begin; location != extr.End; ++location) {
-                                    if (location->ChunkIdx && location->Size) {
-                                        Self->LocRecCtx->RepairedHuge->RegisterBlob(*location);
-                                    }
-                                }
-                            }
-                        }
-                    } merger{this};
-
-                    TLevelSegment<TKeyLogoBlob, TMemRecLogoBlob>::TMemIterator blobIter(iter.Get().SstPtr.Get());
-                    for (blobIter.SeekToFirst(); blobIter.Valid(); blobIter.Next()) {
-                        blobIter.PutToMerger(&merger);
-                    }
-                }
-            }
+            // NOTE: huge blobs are registered with the keeper only once the recovery log has been replayed. Telling a
+            // slot address from a stripe address means asking which heap owns the chunk, and a chunk that became a
+            // stripe chunk after the keeper's last entry point is only claimed back by replaying the log -- so at this
+            // point a stripe address would be misread as a slot one. See TRecoveryLogReplayer::RegisterHugeBlobs.
 
             // start loading bulk-formed segments that are already not in index, but still required to recover SyncLog
             auto aid = ctx.Register(LocRecCtx->HullDbRecovery->GetHullDs()->LogoBlobs->CurSlice->BulkFormedSegments.CreateLoaderActor(
@@ -491,6 +465,7 @@ namespace NKikimr {
             } else {
                 // read existing one
                 LocRecCtx->RecovInfo->EmptySyncer = false;
+                LocRecCtx->SyncerEntryPointLsn = it->second.Lsn;
                 const TRcBuf &entryPoint = it->second.Data;
                 TString errorReason;
                 if (!TSyncerData::CheckEntryPoint(LocRecCtx->VCtx->VDiskLogPrefix, SkeletonId,
@@ -573,8 +548,10 @@ namespace NKikimr {
                             Config->GarbageThresholdToRunFullCompactionPerMille,
                             logFunc);
             }
+            LocRecCtx->RepairedHuge->StripeAllocatorEnabled = Config->UseHeapAllocator;
             HugeBlobCtx = std::make_shared<THugeBlobCtx>(LocRecCtx->VCtx->VDiskLogPrefix,
-                LocRecCtx->RepairedHuge->Heap->BuildHugeSlotsMap(), Config->BlobHeaderMode);
+                LocRecCtx->RepairedHuge->Heap->BuildHugeSlotsMap(), Config->BlobHeaderMode,
+                LocRecCtx->PDiskCtx->Dsk->ChunkSize);
             HugeKeeperInitialized = true;
             return true;
         }
@@ -620,7 +597,8 @@ namespace NKikimr {
                     IsTinyDisk = m->PDiskParams->IsTinyDisk;
                 }
 
-                LocRecCtx->PDiskCtx = TPDiskCtx::Create(m->PDiskParams, Config);
+                LocRecCtx->PDiskCtx = TPDiskCtx::Create(m->PDiskParams, Config, m->ChunkNonces);
+                LocRecCtx->PDiskCtx->FormatContext = m->FormatContext;
 
                 YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_VDISK_CHUNKS, VDISKP(LocRecCtx->VCtx->VDiskLogPrefix, "INIT: TEvYardInit OK PDiskId# %s", LocRecCtx->PDiskCtx->PDiskIdString.data()));
 
@@ -641,7 +619,11 @@ namespace NKikimr {
                         Config->HullCompStorageRatioCalcPeriod,
                         Config->HullCompStorageRatioMaxCalcDuration,
                         Config->HullCompLevel0MaxSstsAtOnce,
-                        Config->HullCompSortedPartsNum);
+                        Config->HullCompSortedPartsNum,
+                        AppData(ctx)->FeatureFlags.GetEnableVDiskFreshSpaceProjection()
+                            && Config->FreshCompaction && !Config->BaseInfo.ReadOnly,
+                        LocRecCtx->PDiskCtx->Dsk->AppendBlockSize,
+                        AppData(ctx)->FeatureFlags.GetEnableCollectByCompleteDeletionBlock());
 
                 // create THullDbRecovery, which creates THullDs
                 LocRecCtx->HullDbRecovery = std::make_shared<THullDbRecovery>(hullCtx);
@@ -656,7 +638,7 @@ namespace NKikimr {
                     if (trueMediaType != NPDisk::DEVICE_TYPE_UNKNOWN) {
                         LocRecCtx->HullCtx->VCtx->CostTracker.reset(new TBsCostTracker(
                                 LocRecCtx->HullCtx->VCtx->Top->GType, trueMediaType,
-                                LocRecCtx->HullCtx->VCtx->VDiskCounters,
+                                LocRecCtx->HullCtx->VCtx->VDiskCounters.Regular,
                                 Config->CostMetricsParametersByMedia[trueMediaType]
                         ));
                     }
@@ -721,15 +703,15 @@ namespace NKikimr {
         }
 
         void SendYardInit(const TActorContext &ctx, TDuration yardInitDelay) {
-            auto ev = std::make_unique<NPDisk::TEvYardInit>(Config->BaseInfo.InitOwnerRound, SelfVDiskId,
-                Config->BaseInfo.PDiskGuid, SkeletonId, SkeletonFrontId,
-                Config->BaseInfo.VDiskSlotId, Config->GroupSizeInUnits);
-            auto handle = std::make_unique<IEventHandle>(Config->BaseInfo.PDiskActorID, SelfId(), ev.release(),
+            auto handle = IEventHandle::CreateUnique(Config->BaseInfo.PDiskActorID, SelfId(),
+                NActors::NewEvent<NPDisk::TEvYardInit>(Config->BaseInfo.InitOwnerRound, SelfVDiskId,
+                    Config->BaseInfo.PDiskGuid, SkeletonId, SkeletonFrontId,
+                    Config->BaseInfo.VDiskSlotId, Config->GroupSizeInUnits),
                 IEventHandle::FlagTrackDelivery);
             if (yardInitDelay != TDuration::Zero()) {
-                TActivationContext::Schedule(yardInitDelay, handle.release());
+                TActivationContext::Schedule(yardInitDelay, std::move(handle));
             } else {
-                ctx.Send(handle.release());
+                ctx.Send(std::move(handle));
             }
 
             YDB_LOG_DEBUG_CTX_COMP(ctx, BS_LOCALRECOVERY, VDISKP(LocRecCtx->VCtx->VDiskLogPrefix, "Sending TEvYardInit: pdiskGuid# %" PRIu64 " skeletonid# %s selfid# %s delay %lf sec", ui64(Config->BaseInfo.PDiskGuid), SkeletonId.ToString().data(), ctx.SelfID.ToString().data(), yardInitDelay.SecondsFloat()));
@@ -798,7 +780,7 @@ namespace NKikimr {
             Y_DEBUG_ABORT_UNLESS(ev->Get()->SubRequestId == TDbMon::LocalRecovInfoId);
             TStringStream str;
             LocRecCtx->RecovInfo->OutputHtml(str);
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), TDbMon::LocalRecovInfoId));
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), TDbMon::LocalRecovInfoId));
         }
 
 

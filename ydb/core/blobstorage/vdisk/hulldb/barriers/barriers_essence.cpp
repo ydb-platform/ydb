@@ -11,27 +11,9 @@ namespace NKikimr {
         {}
 
         TIntrusivePtr<TBarriersEssence> TBarriersEssence::Create(const THullCtxPtr &hullCtx,
-                const NBarriers::TBarriersDsSnapshot &snapshot)
+                NBarriers::TMemViewSnap snapshot)
         {
-            return MakeIntrusive<TBarriersEssence>(snapshot.GetMemViewSnap(), hullCtx->VCtx->Top->GType);
-        }
-
-        TIntrusivePtr<TBarriersEssence> TBarriersEssence::Create(const THullCtxPtr &hullCtx,
-                const NBarriers::TBarriersDsSnapshot &snapshot,
-                ui64 /*firstTabletId*/,
-                ui64 /*lastTabletId*/,
-                int /*debugLevel*/)
-        {
-            return Create(hullCtx, snapshot);
-        }
-
-        void TBarriersEssence::FindBarrier(
-                ui64 tabletId,
-                ui8 channel,
-                TMaybe<NBarriers::TCurrentBarrier> &soft,
-                TMaybe<NBarriers::TCurrentBarrier> &hard) const
-        {
-            MemViewSnap.GetBarrier(tabletId, channel, soft, hard);
+            return MakeIntrusive<TBarriersEssence>(std::move(snapshot), hullCtx->VCtx->Top->GType);
         }
 
         void TBarriersEssence::Output(IOutputStream &str) const {
@@ -45,6 +27,10 @@ namespace NKikimr {
         }
 
         NGc::TKeepStatus TBarriersEssence::KeepBarrier(const TKeyBarrier &key) const {
+            if (MemViewSnap.CanDropBarriers(key.TabletId)) {
+                return false;
+            }
+
             TMaybe<NBarriers::TCurrentBarrier> soft;
             TMaybe<NBarriers::TCurrentBarrier> hard;
             MemViewSnap.GetBarrier(key.TabletId, key.Channel, soft, hard);
@@ -66,6 +52,12 @@ namespace NKikimr {
         {
             if (!allowGarbageCollection) {
                 return {true};
+            }
+
+            if (MemViewSnap.IsTabletDeleted(id.TabletID())) {
+                // Max generation block is the tombstone; none of the tablet's data is needed any
+                // more, on any channel, and no barrier has to be issued to say so.
+                return false;
             }
 
             // extract gen and step

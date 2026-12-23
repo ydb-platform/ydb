@@ -1,4 +1,5 @@
 #include "cluster_info.h"
+#include "config.h"
 #include "ut_helpers.h"
 
 #include <ydb/core/base/statestorage.h>
@@ -238,6 +239,48 @@ void CheckScheduledLocks(const TLockableItem &item, Ts... locks)
 }
 
 Y_UNIT_TEST_SUITE(TClusterInfoTest) {
+
+    Y_UNIT_TEST(StateStorageRestartCooldown) {
+        NCms::TCmsConfig config;
+        UNIT_ASSERT_VALUES_EQUAL(config.StateStorageRestartCooldown, TDuration::Minutes(2));
+
+        TNodeInfoPtr node = MakeIntrusive<TNodeInfo>();
+        node->State = UP;
+        node->StartTime = TInstant::Seconds(1000);
+        TStateStorageRingInfo ring;
+        ring.AddNode(node);
+        auto stateAfter = [&](TDuration elapsed) {
+            return ring.CountState(node->StartTime + elapsed, TDuration::Seconds(1),
+                                   TDuration::Seconds(1), "request", config.StateStorageRestartCooldown);
+        };
+        UNIT_ASSERT_VALUES_EQUAL(
+            static_cast<int>(stateAfter(TDuration::Seconds(2))),
+            static_cast<int>(TStateStorageRingInfo::Locked));
+        UNIT_ASSERT_VALUES_EQUAL(
+            static_cast<int>(stateAfter(TDuration::Minutes(2))),
+            static_cast<int>(TStateStorageRingInfo::Locked));
+        UNIT_ASSERT_VALUES_EQUAL(
+            static_cast<int>(stateAfter(TDuration::Minutes(2) + TDuration::MicroSeconds(1))),
+            static_cast<int>(TStateStorageRingInfo::Ok));
+
+        NKikimrCms::TCmsConfig proto;
+        proto.SetStateStorageRestartCooldown(1000000);
+        config.Deserialize(proto);
+        NKikimrCms::TCmsConfig serialized;
+        config.Serialize(serialized);
+        UNIT_ASSERT_VALUES_EQUAL(serialized.GetStateStorageRestartCooldown(), 1000000);
+        UNIT_ASSERT_VALUES_EQUAL(
+            static_cast<int>(stateAfter(TDuration::Seconds(1))),
+            static_cast<int>(TStateStorageRingInfo::Locked));
+        UNIT_ASSERT_VALUES_EQUAL(
+            static_cast<int>(stateAfter(TDuration::Seconds(2))),
+            static_cast<int>(TStateStorageRingInfo::Ok));
+
+        node->State = DOWN;
+        UNIT_ASSERT_VALUES_EQUAL(
+            static_cast<int>(stateAfter(TDuration::Seconds(2))),
+            static_cast<int>(TStateStorageRingInfo::Restart));
+    }
     Y_UNIT_TEST(DeviceId) {
         UNIT_ASSERT(!TPDiskInfo::IsDeviceName("pdisk"));
         UNIT_ASSERT(!TPDiskInfo::IsDeviceName("disk-1"));
@@ -521,14 +564,15 @@ Y_UNIT_TEST_SUITE(TClusterInfoTest) {
         const auto retry = TDuration::Seconds(1);
         const auto duration = TDuration::Minutes(1);
         const TString requestId = "test-request";
+        const auto restartCooldown = NCms::TCmsConfig().StateStorageRestartCooldown;
         UNIT_ASSERT_VALUES_EQUAL(
-            static_cast<int>(ring0.CountState(now, retry, duration, requestId)),
+            static_cast<int>(ring0.CountState(now, retry, duration, requestId, restartCooldown)),
             static_cast<int>(TStateStorageRingInfo::Ok));
         UNIT_ASSERT_VALUES_EQUAL(
-            static_cast<int>(ring1.CountState(now, retry, duration, requestId)),
+            static_cast<int>(ring1.CountState(now, retry, duration, requestId, restartCooldown)),
             static_cast<int>(TStateStorageRingInfo::Restart));
         UNIT_ASSERT_VALUES_EQUAL(
-            static_cast<int>(ring2.CountState(now, retry, duration, requestId)),
+            static_cast<int>(ring2.CountState(now, retry, duration, requestId, restartCooldown)),
             static_cast<int>(TStateStorageRingInfo::Restart));
 
         UNIT_ASSERT(cluster->IsStateStorageReplicaNode(1));
@@ -539,9 +583,178 @@ Y_UNIT_TEST_SUITE(TClusterInfoTest) {
         UNIT_ASSERT(!cluster->HasNode(42));
         UNIT_ASSERT(!cluster->HasNode(99));
 
-        UNIT_ASSERT_VALUES_EQUAL(cluster->GetRingId(1), 0);
-        UNIT_ASSERT_VALUES_EQUAL(cluster->GetRingId(2), 0);
-        UNIT_ASSERT_VALUES_EQUAL(cluster->GetRingId(3), 1);
+        UNIT_ASSERT((*cluster->FindStateStorageReplicaRings(1) == TClusterInfo::TStateStorageReplicaRings{{0, 0}}));
+        UNIT_ASSERT((*cluster->FindStateStorageReplicaRings(2) == TClusterInfo::TStateStorageReplicaRings{{0, 0}}));
+        UNIT_ASSERT((*cluster->FindStateStorageReplicaRings(3) == TClusterInfo::TStateStorageReplicaRings{{0, 1}}));
+    }
+
+    Y_UNIT_TEST(SysTabletNonActiveStateIgnored) {
+        TEvInterconnect::TNodeInfo nodeInfo = { 1, "::1", "test1", "test1", 1, TNodeLocation() };
+        const ui64 tabletId = MakeBSControllerID();
+
+        auto makeCluster = [&]() {
+            TClusterInfoPtr cluster(new TClusterInfo);
+            cluster->AddNode(nodeInfo, nullptr);
+            auto &t = *cluster->BootstrapConfig.AddTablet();
+            t.SetType(NKikimrConfig::TBootstrap::FLAT_BS_CONTROLLER);
+            t.AddNode(1);
+            return cluster;
+        };
+
+        // Dead leader — not running
+        {
+            auto cluster = makeCluster();
+            cluster->AddTablet(1, MakeTabletInfo(tabletId, TTabletTypes::BSController, TTabletStateInfo::Dead, true));
+            UNIT_ASSERT(!cluster->NodeHasRunningSystemTablet(1));
+        }
+
+        // Created leader — not running
+        {
+            auto cluster = makeCluster();
+            cluster->AddTablet(1, MakeTabletInfo(tabletId, TTabletTypes::BSController, TTabletStateInfo::Created, true));
+            UNIT_ASSERT(!cluster->NodeHasRunningSystemTablet(1));
+        }
+
+        // Active leader — running
+        {
+            auto cluster = makeCluster();
+            cluster->AddTablet(1, MakeTabletInfo(tabletId, TTabletTypes::BSController, TTabletStateInfo::Active, true));
+            UNIT_ASSERT(cluster->NodeHasRunningSystemTablet(1));
+        }
+    }
+
+    Y_UNIT_TEST(SysTabletMultipleTypesOnSameNode) {
+        TEvInterconnect::TNodeInfo nodeInfo = { 1, "::1", "test1", "test1", 1, TNodeLocation() };
+        const ui64 bscTabletId = MakeBSControllerID();
+        const ui64 ssTabletId = 201;
+
+        TClusterInfoPtr cluster(new TClusterInfo);
+        cluster->AddNode(nodeInfo, nullptr);
+        auto &bscTab = *cluster->BootstrapConfig.AddTablet();
+        bscTab.SetType(NKikimrConfig::TBootstrap::FLAT_BS_CONTROLLER);
+        bscTab.AddNode(1);
+        auto &ssTab = *cluster->BootstrapConfig.AddTablet();
+        ssTab.SetType(NKikimrConfig::TBootstrap::FLAT_SCHEMESHARD);
+        ssTab.AddNode(1);
+        cluster->AddTablet(1, MakeTabletInfo(bscTabletId, TTabletTypes::BSController, TTabletStateInfo::Active, true));
+        cluster->AddTablet(1, MakeTabletInfo(ssTabletId, TTabletTypes::SchemeShard, TTabletStateInfo::Active, true));
+        UNIT_ASSERT(cluster->NodeHasRunningSystemTablet(1));
+
+        cluster->AddTablet(1, MakeTabletInfo(bscTabletId, TTabletTypes::BSController, TTabletStateInfo::Dead, true));
+        UNIT_ASSERT(cluster->NodeHasRunningSystemTablet(1));
+
+        cluster->AddTablet(1, MakeTabletInfo(ssTabletId, TTabletTypes::SchemeShard, TTabletStateInfo::Dead, true));
+        UNIT_ASSERT(!cluster->NodeHasRunningSystemTablet(1));
+
+        cluster->AddTablet(1, MakeTabletInfo(bscTabletId, TTabletTypes::BSController, TTabletStateInfo::Active, true));
+        UNIT_ASSERT(cluster->NodeHasRunningSystemTablet(1));
+    }
+
+    Y_UNIT_TEST(SysTabletMigratedLeaderOnDifferentNodes) {
+        const TEvInterconnect::TNodeInfo node1 = { 1, "::1", "test1", "test1", 1, TNodeLocation() };
+        const TEvInterconnect::TNodeInfo node2 = { 2, "::2", "test2", "test2", 2, TNodeLocation() };
+        const ui64 tabletId = MakeBSControllerID();
+        const auto active = MakeTabletInfo(tabletId, TTabletTypes::BSController, TTabletStateInfo::Active, true);
+        const auto dead = MakeTabletInfo(tabletId, TTabletTypes::BSController, TTabletStateInfo::Dead, true);
+
+        for (const bool activeReportFirst : {true, false}) {
+            TClusterInfoPtr cluster(new TClusterInfo);
+            cluster->AddNode(node1, nullptr);
+            cluster->AddNode(node2, nullptr);
+
+            if (activeReportFirst) {
+                cluster->AddTablet(1, active);
+                cluster->AddTablet(2, dead);
+            } else {
+                cluster->AddTablet(2, dead);
+                cluster->AddTablet(1, active);
+            }
+
+            UNIT_ASSERT_C(cluster->NodeHasRunningSystemTablet(1), activeReportFirst);
+            UNIT_ASSERT_C(!cluster->NodeHasRunningSystemTablet(2), activeReportFirst);
+        }
+    }
+
+    Y_UNIT_TEST(SysTabletClearNodeKeepsOtherNodeState) {
+        TClusterInfoPtr cluster(new TClusterInfo);
+        const TEvInterconnect::TNodeInfo node1 = { 1, "::1", "test1", "test1", 1, TNodeLocation() };
+        const TEvInterconnect::TNodeInfo node2 = { 2, "::2", "test2", "test2", 2, TNodeLocation() };
+        cluster->AddNode(node1, nullptr);
+        cluster->AddNode(node2, nullptr);
+
+        const ui64 tabletId = MakeBSControllerID();
+        cluster->AddTablet(1, MakeTabletInfo(tabletId, TTabletTypes::BSController,
+                                             TTabletStateInfo::Active, true));
+        cluster->AddTablet(2, MakeTabletInfo(tabletId, TTabletTypes::BSController,
+                                             TTabletStateInfo::Dead, true));
+        cluster->AddTablet(2, MakeTabletInfo(201, TTabletTypes::SchemeShard,
+                                             TTabletStateInfo::Active, true));
+        UNIT_ASSERT(cluster->NodeHasRunningSystemTablet(1));
+        UNIT_ASSERT(cluster->NodeHasRunningSystemTablet(2));
+
+        cluster->ClearNode(2);
+        UNIT_ASSERT(cluster->NodeHasRunningSystemTablet(1));
+        UNIT_ASSERT(!cluster->NodeHasRunningSystemTablet(2));
+
+        cluster->ClearNode(1);
+        UNIT_ASSERT(!cluster->NodeHasRunningSystemTablet(1));
+
+        cluster->AddTablet(1, MakeTabletInfo(tabletId, TTabletTypes::BSController,
+                                             TTabletStateInfo::Active, true));
+        UNIT_ASSERT(cluster->NodeHasRunningSystemTablet(1));
+    }
+
+    Y_UNIT_TEST(SysTabletTypesAreClassifiedExplicitly) {
+        const TEvInterconnect::TNodeInfo nodeInfo = { 1, "::1", "test1", "test1", 1, TNodeLocation() };
+
+        for (const auto type : {
+                TTabletTypes::Coordinator,
+                TTabletTypes::Mediator,
+                TTabletTypes::Hive,
+                TTabletTypes::BSController,
+                TTabletTypes::SchemeShard,
+                TTabletTypes::Cms,
+                TTabletTypes::NodeBroker,
+                TTabletTypes::TxAllocator,
+                TTabletTypes::TenantSlotBroker,
+                TTabletTypes::Console,
+                TTabletTypes::SysViewProcessor,
+                TTabletTypes::StatisticsAggregator,
+                TTabletTypes::GraphShard,
+                TTabletTypes::BackupController,
+                TTabletTypes::DbsController,
+                TTabletTypes::WasmCompileController,
+            })
+        {
+            TClusterInfoPtr cluster(new TClusterInfo);
+            cluster->AddNode(nodeInfo, nullptr);
+            cluster->AddTablet(1, MakeTabletInfo(1000 + type, type, TTabletStateInfo::Active, true));
+            UNIT_ASSERT_C(cluster->NodeHasRunningSystemTablet(1), "tablet type " << type);
+        }
+
+        for (const auto type : {
+                TTabletTypes::DataShard,
+                TTabletTypes::KeyValue,
+                TTabletTypes::PersQueue,
+                TTabletTypes::Kesus,
+                TTabletTypes::ColumnShard,
+                TTabletTypes::SequenceShard,
+                TTabletTypes::ReplicationController,
+                TTabletTypes::BlobDepot,
+                // New tablet types are introduced by renaming one of these
+                // reserved values, which must force this classification test
+                // to be updated.
+                TTabletTypes::Reserved48,
+                TTabletTypes::Reserved49,
+                TTabletTypes::Reserved50,
+                TTabletTypes::Reserved51,
+            })
+        {
+            TClusterInfoPtr cluster(new TClusterInfo);
+            cluster->AddNode(nodeInfo, nullptr);
+            cluster->AddTablet(1, MakeTabletInfo(1000 + type, type, TTabletStateInfo::Active, true));
+            UNIT_ASSERT_C(!cluster->NodeHasRunningSystemTablet(1), "tablet type " << type);
+        }
     }
 
     void CheckNodeRoles(TClusterInfo &cluster, ui32 nodeId,

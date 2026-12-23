@@ -1,5 +1,6 @@
 #pragma once
 
+#include "analyze_scan_budget.h"
 #include "column_statistic_eval.h"
 #include "select_builder.h"
 
@@ -10,19 +11,32 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/actorid.h>
 
+#include <memory>
+#include <optional>
 #include <queue>
 
 namespace NKikimr::NStat {
 
+TVector<ui64> SelectAnalyzeSample(TVector<ui64> tablets, double rate, ui64 seed);
+
 class TAnalyzeActor : public NActors::TActorBootstrapped<TAnalyzeActor> {
 public:
+    static constexpr ui64 MaxStatisticSize = 8ull << 20;
+    static constexpr ui32 MaxHistogramOversampleFactor = 256;
+
     struct TConfig {
-        ui64 MaxTotalScanActorsInFlight = 100;
-        i64 MaxPerNodeScanActorsInFlight = 1;
+        ui64 ColumnTableWholeTableScanMaxBytes = 10ULL << 30; // 10 GiB
+        ui64 RowTableWholeTableScanMaxBytes = 10ULL << 30; // 10 GiB
+        std::optional<ui64> TableBytesSize;
+        bool CollectPrimaryKeyHistogram = false;
+        ui32 HistogramOversampleFactor = 8;
+        ui64 HistogramMaxStateBytes = 4u << 20;
+        double SampleRate = 1.0;
     };
 
 private:
     TActorId Parent;
+    TActorId ScanBudget;
     TString OperationId;
     TString DatabaseName;
     TPathId PathId;
@@ -94,9 +108,22 @@ private:
 
     TString TableName;
     bool IsColumnTable = false;
+
+    enum class EScanMode : ui8 {
+        WholeTable,
+        PerShard,
+        PerRange,
+    };
+    EScanMode ScanMode = EScanMode::WholeTable;
+
+    bool IsPartitionedScan() const {
+        return ScanMode != EScanMode::WholeTable;
+    }
+
     TVector<TColumnDesc> Columns;
     TVector<TMultiColumnStatDesc> MultiColumnStatDescs;
     TVector<NScheme::TTypeInfo> KeyColumnTypes;
+    TVector<TString> KeyColumnNames;
     ui64 HiveId = 0;
 
     ui32 ScansCompletedTotal = 0;
@@ -106,6 +133,12 @@ private:
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev);
     void Handle(TEvTxProxySchemeCache::TEvResolveKeySetResult::TPtr& ev);
 
+    bool ResolvingDatabase = false;
+    THashMap<ui32, TSysTables::TTableColumnInfo> NavigateColumns;
+    TVector<NKikimrSchemeOp::TMultiColumnStatisticsDescription> NavigateMultiColumnStatistics;
+    void HandleNavigateResult();
+    void HandleResolveDatabase(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry);
+
     // StateLocateTablets
 
     // In this stage tablet -> node correspondence is resolved. Currently this is only needed
@@ -113,6 +146,22 @@ private:
 
     THashSet<ui64> TabletIdsToLocate;
     THashMap<ui64, ui32> TabletId2NodeId;
+
+    struct TScanWorkItem {
+        ui64 TabletId = 0;
+        TSerializedTableRange Range;
+    };
+    TVector<TScanWorkItem> RangeWorkItems;
+
+    bool SamplingRequested() const { return Config.SampleRate < 1.0; }
+    ui64 EligibleUnits = 0;
+    ui64 SamplingSeed = 0;
+
+    ui32 PartitionedScanCount() const {
+        return ScanMode == EScanMode::PerRange
+            ? static_cast<ui32>(RangeWorkItems.size())
+            : static_cast<ui32>(TabletId2NodeId.size());
+    }
 
     size_t HiveRetryCount = 0;
     static constexpr size_t MaxHiveRetryCount = 3;
@@ -153,30 +202,33 @@ private:
 
     std::queue<TColumnStatEvalTask> PendingTasks;
 
-    std::optional<TSelectBuilder> SelectBuilder;
-    std::optional<ui32> CountSeq;
+    // Bound this table's submitted work, including scans waiting at the shared budget.
+    std::optional<TAnalyzeScanLimits> SubmissionLimits;
+    std::shared_ptr<const TSelectBuilder> SelectBuilder;
+    ui32 CountSeq = 0;
     std::vector<TColumnStatEvalTask> InProgressTasks;
 
     struct TNodeState {
         ui32 Id = 0;
         i64 TabletsInFlight = 0;
-        TVector<ui64> PendingTablets;
+        TVector<TScanWorkItem> PendingScans;
 
         explicit TNodeState(ui32 id) : Id(id) {}
     };
     THashMap<ui32, TNodeState> NodeId2State;
 
-    struct TScanActorInfo {
-        ui32 TabletNodeId = 0;
-    };
-    THashMap<TActorId, TScanActorInfo> ScanActorsInFlight;
+    // Includes work waiting for admission and workers executing a query.
+    ui64 NextScanId = 0;
+    THashMap<ui64, ui32> OutstandingScans;
 
-    std::optional<ui64> RowCount;
+    ui64 RowCount = 0;
+    bool FirstScan = true;
 
     class TScanActor;
 
     void StartColumnStatEvalTasks();
-    void DispatchSomeScanActors();
+    bool DispatchSomeScanActors();
+    void Handle(TEvAnalyzeScanBudget::TEvConfigure::TPtr& ev);
 
     void HandleImpl(TEvPrivate::TEvAnalyzeScanResult::TPtr& ev);
     void Handle(TEvPrivate::TEvAnalyzeScanResult::TPtr& ev);
@@ -188,8 +240,10 @@ public:
         TString databaseName,
         TPathId pathId,
         TVector<ui32> columnTags,
-        const TConfig& config)
+        const TConfig& config,
+        TActorId scanBudget)
     : Parent(parent)
+    , ScanBudget(scanBudget)
     , OperationId(std::move(operationId))
     , DatabaseName(std::move(databaseName))
     , PathId(std::move(pathId))
@@ -219,6 +273,7 @@ public:
 
     STFUNC(StateScan) {
         switch (ev->GetTypeRewrite()) {
+            hFunc(TEvAnalyzeScanBudget::TEvConfigure, Handle);
             hFunc(TEvPrivate::TEvAnalyzeScanResult, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
         }

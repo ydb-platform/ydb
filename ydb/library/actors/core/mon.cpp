@@ -2,6 +2,7 @@
 
 #include <ydb/library/actors/protos/actors.pb.h>
 
+#include <google/protobuf/io/coded_stream.h>
 #include <library/cpp/string_utils/base64/base64.h>
 #include <util/generic/guid.h>
 
@@ -108,15 +109,14 @@ namespace NActors::NMon {
 
     bool TEvRemoteHttpInfoRes::SerializeToArcadiaStream(TChunkSerializer *serializer) const {
         if (Nonce) {
-            // Extended format: \0 + 4-byte nonce length + nonce + html
-            TString packed;
-            packed.reserve(1 + sizeof(ui32) + Nonce.size() + Html.size());
-            packed.append('\0');
-            ui32 nonceLen = Nonce.size();
-            packed.append(reinterpret_cast<const char*>(&nonceLen), sizeof(nonceLen));
-            packed.append(Nonce);
-            packed.append(Html);
-            return serializer->WriteString(&packed);
+            NProtoBuf::io::CodedOutputStream prefix(serializer);
+            const ui32 nonceLen = Nonce.size();
+            prefix.WriteRaw("\0", 1);
+            prefix.WriteRaw(&nonceLen, sizeof(nonceLen));
+            prefix.WriteString(Nonce);
+            if (prefix.HadError()) {
+                return false;
+            }
         }
         return serializer->WriteString(&Html);
     }

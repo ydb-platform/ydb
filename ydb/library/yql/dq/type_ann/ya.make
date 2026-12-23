@@ -1,6 +1,7 @@
-LIBRARY()
+YQL_LIBRARY()
 
 PEERDIR(
+    ydb/library/yql/dq/common
     ydb/library/yql/dq/expr_nodes
     ydb/library/yql/dq/proto
     yql/essentials/ast
@@ -11,10 +12,9 @@ PEERDIR(
 )
 
 SRCS(
+    dq_native_aggregation.cpp
     dq_type_ann.cpp
 )
-
-YQL_LAST_ABI_VERSION()
 
 GENERATE_ENUM_SERIALIZATION(dq_type_ann.h)
 

@@ -143,7 +143,7 @@ TErrorOr<TTabletInfoPtr> TTableMountInfo::GetRandomMountedTablet() const
             IsHunkStorage() ? PhysicalPath : Path);
         if (!Tablets.empty()) {
             // NB: For cache invalidation.
-            error <<= TErrorAttribute("tablet_id", Tablets[0]->TabletId);
+            error.Add("tablet_id", Tablets[0]->TabletId);
         }
 
         return error;
@@ -199,6 +199,11 @@ void TTableMountInfo::ValidateReplicationLog() const
     if (!IsReplicationLog()) {
         THROW_ERROR_EXCEPTION("Table %v is not replication log", Path);
     }
+}
+
+bool TTableMountInfo::IsUsingHunkStorage() const
+{
+    return HunkStorageId && (IsOrdered() || IsPhysicallyLog());
 }
 
 TTableMountInfoPtr TTableMountInfo::Clone() const

@@ -1,7 +1,7 @@
 RECURSE_FOR_TESTS(
 )
 
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     build_index__cancel.cpp
@@ -34,6 +34,7 @@ SRCS(
     operation_move_index.cpp
     operation_move_table_index.cpp
     operation_prepare_index_validation.cpp
+    operation_prepare_vector_index.cpp
 )
 
 GENERATE_ENUM_SERIALIZATION(index_build_info.h)
@@ -44,11 +45,10 @@ PEERDIR(
     ydb/core/base
     ydb/core/protos
     ydb/core/scheme
+    ydb/core/statistics
     ydb/core/tablet_flat
     ydb/core/tx
     ydb/core/tx/datashard
 )
-
-YQL_LAST_ABI_VERSION()
 
 END()

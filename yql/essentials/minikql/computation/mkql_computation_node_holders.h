@@ -26,8 +26,6 @@
 
 namespace NKikimr::NMiniKQL {
 
-class TMemoryUsageInfo;
-
 const ui32 CodegenArraysFallbackLimit = 1000U;
 
 template <typename Type, EMemorySubPool MemoryPool = EMemorySubPool::Default>
@@ -228,13 +226,14 @@ private:
         using TReturn = typename std::result_of<TFunc(TValue*, ui32)>::type;
 
         auto currTop = parent->Values_.begin();
+        const size_t valueOffset = parent->RowOffset_ * parent->Width_;
 
-        Y_DEBUG_ABORT_UNLESS(parent->PageSize_ > parent->RowOffset_);
-        Y_DEBUG_ABORT_UNLESS(parent->Width_ == 0 || (parent->PageSize_ - parent->RowOffset_) % parent->Width_ == 0);
+        Y_DEBUG_ABORT_UNLESS(parent->PageSize_ > valueOffset);
+        Y_DEBUG_ABORT_UNLESS(parent->Width_ == 0 || (parent->PageSize_ - valueOffset) % parent->Width_ == 0);
 
-        size_t valuesOnPage = parent->PageSize_ - parent->RowOffset_;
+        size_t valuesOnPage = parent->PageSize_ - valueOffset;
 
-        TValue* values = (parent->Width_ && parent->RowCount_) ? currTop->data() + parent->RowOffset_ : nullptr;
+        TValue* values = (parent->Width_ && parent->RowCount_) ? currTop->data() + valueOffset : nullptr;
         for (size_t i = 0; i < parent->RowCount_; ++i) {
             if constexpr (std::is_same_v<TReturn, bool>) {
                 if (!cb(values, parent->Width_)) {
@@ -246,7 +245,7 @@ private:
             }
             values += parent->Width_;
             valuesOnPage -= parent->Width_;
-            if (!valuesOnPage) {
+            if (!valuesOnPage && i + 1 < parent->RowCount_) {
                 valuesOnPage = parent->PageSize_;
                 ++currTop;
                 values = currTop->data();
@@ -694,6 +693,10 @@ public:
         return (NUdf::TUnboxedValue*)(this + 1);
     }
 
+    static consteval ui64 GetMaxSize() {
+        return (std::numeric_limits<ui64>::max() - sizeof(TDirectArrayHolderInplace)) / sizeof(NUdf::TUnboxedValue);
+    }
+
 private:
     class TIterator: public TTemporaryComputationValue<TIterator> {
     public:
@@ -1107,7 +1110,7 @@ public:
         }
     }
 
-public: // unavailable getters may be eliminated at compile time, but it'd make code much less readable
+    // unavailable getters may be eliminated at compile time, but it'd make code much less readable
     TValueEqual GetValueEqual() const {
         Y_ABORT_UNLESS(SupportEqual);
         return TValueEqual(KeyTypes_, IsTuple_, Equate_.Get());

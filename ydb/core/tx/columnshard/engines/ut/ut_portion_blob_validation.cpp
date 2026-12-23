@@ -1,10 +1,8 @@
-#include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/tx/columnshard/counters/indexation.h>
 #include <ydb/core/tx/columnshard/engines/portions/common.h>
 #include <ydb/core/tx/columnshard/engines/portions/write_with_blobs.h>
 #include <ydb/core/tx/columnshard/engines/portions/written.h>
 #include <ydb/core/tx/columnshard/engines/scheme/versions/snapshot_scheme.h>
-#include <ydb/core/tx/columnshard/engines/storage/chunks/column.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/bits_storage/abstract.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/bloom/const.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/bloom/meta.h>
@@ -38,13 +36,10 @@ ISnapshotSchema::TPtr MakeSchemaWithBlobBloom() {
     *proto.MutableColumns()->Add() = columns[1].CreateColumn(ValueColumnId);
     proto.AddKeyColumnNames("pk");
     proto.SetVersion(1);
-    proto.MutableOptions()->MutableCompactionPlannerConstructor()->SetClassName("l-buckets");
-    *proto.MutableOptions()->MutableCompactionPlannerConstructor()->MutableLBuckets() =
-        NKikimrSchemeOp::TCompactionPlannerConstructorContainer::TLOptimizer();
 
     NIndexes::TRequestSettings bloomRequest;
     bloomRequest.FalsePositiveProbability = NIndexes::NDefaults::FalsePositiveProbability;
-    // Store bloom in default blob storage together with columns (not inplace metadata).
+    // Store bloom in default blob storages together with columns (not inplace metadata).
     *proto.AddIndexes() = NIndexes::TIndexMetaContainer(
         std::make_shared<NIndexes::TBloomIndexMeta>(BloomIndexId, "bloom_value", IStoragesManager::DefaultStorageId, false, ValueColumnId,
             bloomRequest, NIndexes::TReadDataExtractorContainer(std::make_shared<NIndexes::TDefaultDataExtractor>()),
@@ -53,7 +48,7 @@ ISnapshotSchema::TPtr MakeSchemaWithBlobBloom() {
 
     auto indexInfoOpt = TIndexInfo::BuildFromProto(1, proto, storages, cache);
     UNIT_ASSERT(indexInfoOpt);
-    return std::make_shared<TSnapshotSchema>(cache->UpsertIndexInfo(std::move(*indexInfoOpt)), TSnapshot(1, 1));
+    return std::make_shared<TSnapshotSchema>(cache->GetOrInsertIndexInfo(std::move(*indexInfoOpt)), TSnapshot(1, 1));
 }
 
 std::shared_ptr<arrow::RecordBatch> MakeBatch() {
@@ -63,19 +58,6 @@ std::shared_ptr<arrow::RecordBatch> MakeBatch() {
     UNIT_ASSERT(valueBuilder.AppendValues({ 10, 20, 30, 40, 50 }).ok());
     auto schema = arrow::schema({ arrow::field("pk", arrow::uint64()), arrow::field("value", arrow::int32()) });
     return arrow::RecordBatch::Make(schema, 5, { pkBuilder.Finish().ValueOrDie(), valueBuilder.Finish().ValueOrDie() });
-}
-
-std::shared_ptr<NChunks::TChunkPreparation> BuildColumnChunkFromArray(
-    const ISnapshotSchema& schema, const ui32 columnId, const std::shared_ptr<arrow::Array>& column) {
-    auto loader = schema.GetIndexInfo().GetColumnLoaderVerified(columnId);
-    const auto& columnFeatures = schema.GetIndexInfo().GetColumnFeaturesVerified(columnId);
-    const auto& accessorConstructor = loader->GetAccessorConstructor();
-    auto accessor = std::make_shared<NArrow::NAccessor::TTrivialArray>(column);
-    const auto loadContext = loader->BuildAccessorContext(accessor->GetRecordsCount());
-    auto arrToWrite = accessorConstructor->Construct(accessor, loadContext);
-    UNIT_ASSERT(arrToWrite.IsSuccess());
-    return std::make_shared<NChunks::TChunkPreparation>(
-        accessorConstructor->SerializeToString(*arrToWrite, loadContext), *arrToWrite, TChunkAddress(columnId, 0), columnFeatures);
 }
 
 }   // namespace
@@ -89,6 +71,29 @@ Y_UNIT_TEST_SUITE(TPortionBlobValidation) {
         UNIT_ASSERT_VALUES_UNEQUAL(hash11, hash20);
         UNIT_ASSERT_VALUES_EQUAL(hash11, (((ui64)1) << 16) + 1);
         UNIT_ASSERT_VALUES_EQUAL(hash20, (((ui64)2) << 16) + 0);
+    }
+
+    Y_UNIT_TEST(BlobBuilderSurvivesBlobsReallocation) {
+        const auto schema = MakeSchemaWithBlobBloom();
+        auto storages = TTestStoragesManager::GetInstance();
+        auto constructor = TWritePortionInfoWithBlobsConstructor::BuildByBlobs({}, {}, TInternalPathId::FromRawValue(1), schema->GetVersion(),
+            schema->GetSnapshot(), storages, EPortionType::Written, schema->GetIndexInfo());
+        auto storage = storages->GetOperatorVerified(IStoragesManager::DefaultStorageId);
+        auto& blobs = constructor.GetBlobs();
+        blobs.emplace_back(storage);
+        TWritePortionInfoWithBlobsConstructor::TBlobInfo::TBuilder builder(constructor, 0);
+
+        const auto capacity = blobs.capacity();
+        while (blobs.capacity() == capacity) {
+            blobs.emplace_back(storage);
+        }
+
+        const auto batch = MakeBatch();
+        const auto chunk = BuildColumnChunkFromArray(*schema, PkColumnId, batch->column(0));
+        chunk->SetChunkIdx(0);
+        builder.AddChunk(chunk);
+        UNIT_ASSERT_VALUES_EQUAL(blobs.front().GetSize(), chunk->GetData().size());
+        UNIT_ASSERT(blobs.front().GetChunks().contains(chunk->GetChunkAddressVerified()));
     }
 
     // Smoke test for the mixed column+index blob path that failed in #47860:

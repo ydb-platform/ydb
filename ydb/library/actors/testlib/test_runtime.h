@@ -176,6 +176,7 @@ namespace NActors {
         void PushFront(TEventsList& evList);
         void CaptureScheduled(TScheduledEventsList& evList);
         void PushScheduled(TScheduledEventsList& evList);
+        void AdjustDeadlines(TInstant oldTime, TInstant newTime);
         bool IsActive(const TInstant& currentTime) const;
         void Freeze(const TInstant& deadline);
         TInstant GetInactiveUntil() const;
@@ -219,7 +220,11 @@ namespace NActors {
     template<class TEvType>
     struct TTestEventObserverTraits {
         static bool Match(IEventHandle::TPtr& ev) noexcept {
-            return ev->GetTypeRewrite() == TEvType::EventType;
+            if (ev->GetTypeRewrite() != TEvType::EventType) {
+                return false;
+            }
+            // Private event ids collide across components, so check the local event's real type
+            return !ev->HasEvent() || dynamic_cast<TEvType*>(ev->StaticCastAsLocal<IEventBase>()) != nullptr;
         }
 
         static typename TEvType::TPtr& Convert(IEventHandle::TPtr& ev) noexcept {
@@ -303,6 +308,11 @@ namespace NActors {
         static bool IsVerbose();
         static void SetVerbose(bool verbose);
         TDuration SetDispatchTimeout(TDuration timeout);
+        // Skip real waits before inspecting simulated timers and frozen mailboxes.
+        // Disable for tests that need external work to arrive before simulated time
+        // advances. Idle waits, Quiet dispatch and real-thread runtimes are unchanged.
+        // Skipped waits still count towards DispatchTimeout.
+        bool SetFastSimulatedTime(bool enabled);
         void SetDispatchedEventsLimit(ui64 limit) {
             DispatchedEventsLimit = limit;
         }
@@ -316,11 +326,13 @@ namespace NActors {
         TMonotonic GetCurrentMonotonicTime() const;
         /**
          * When `rewind` is true allows time to go backwards. This is unsafe,
-         * since both wallclock and monotonic times are currently linked and
-         * both go backwards, but it may be necessary for testing wallclock
-         * time oddities.
+         * since both wallclock and monotonic times go backwards, but it may
+         * be necessary for testing wallclock time oddities.
          */
         void UpdateCurrentTime(TInstant newTime, bool rewind = false);
+        // Step one clock while keeping timer delays relative to monotonic time.
+        void UpdateCurrentWallTime(TInstant newTime);
+        void UpdateCurrentMonotonicTime(TMonotonic newTime);
         void AdvanceCurrentTime(TDuration duration);
         void AddLocalService(const TActorId& actorId, TActorSetupCmd cmd, ui32 nodeIndex = 0);
         virtual void Initialize();
@@ -472,10 +484,9 @@ namespace NActors {
         template <typename TEvent>
         TEvent* GrabEdgeEventIf(TAutoPtr<IEventHandle>& handle, std::function<bool(const TEvent&)> predicate, TDuration simTimeout = TDuration::Max()) {
             handle.Destroy();
-            const ui32 eventType = TEvent::EventType;
             WaitForEdgeEvents([&](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event) {
                 Y_UNUSED(runtime);
-                if (event->GetTypeRewrite() != eventType)
+                if (!TTestEventObserverTraits<TEvent>::Match(event))
                     return false;
 
                 TEvent* typedEvent = event->Get<TEvent>();
@@ -651,11 +662,14 @@ namespace NActors {
         const TVector<ui64>& GetTxAllocatorTabletIds() const { return TxAllocatorTabletIds; }
         void SetTxAllocatorTabletIds(const TVector<ui64>& ids) { TxAllocatorTabletIds = ids; }
 
+        // both are read only while the actor systems are built
         void SetUseRealInterconnect() {
+            Y_ABORT_UNLESS(!IsInitialized, "SetUseRealInterconnect() after the runtime is initialized has no effect");
             UseRealInterconnect = true;
         }
 
         void SetICCommonSetupper(std::function<void(ui32, TIntrusivePtr<TInterconnectProxyCommon>)>&& icCommonSetupper) {
+            Y_ABORT_UNLESS(!IsInitialized, "SetICCommonSetupper() after the runtime is initialized has no effect");
             ICCommonSetupper = std::move(icCommonSetupper);
         }
 
@@ -709,6 +723,9 @@ namespace NActors {
             auto edgeEvent = GrabEdgeEvent<TEvents::TEvWakeup>(edgeActor);
             return future.ExtractValue();
         }
+
+        // Called with the node index before constructing each node actor system.
+        std::function<void(ui32, TActorSystemSetup*)> SetupNodeSubSystems;
 
     protected:
         struct TNodeDataBase;
@@ -860,9 +877,11 @@ namespace NActors {
         TProgramShouldContinue ShouldContinue;
         TMap<ui32, TIntrusivePtr<TNodeDataBase>> Nodes;
         ui64 CurrentTimestamp;
+        TMonotonic CurrentMonotonicTime = TMonotonic::Zero();
         TSet<TActorId> EdgeActors;
         THashMap<TEventMailboxId, TActorId, TEventMailboxId::THash> EdgeActorByMailbox;
         TDuration DispatchTimeout;
+        bool FastSimulatedTime = true;
         TDuration ReschedulingDelay;
         TEventObserver ObserverFunc;
         TEventObserverCollection ObserverFuncs;

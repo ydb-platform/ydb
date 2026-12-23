@@ -100,6 +100,11 @@ namespace NKikimr {
 
         void TPeerGuidInfo::Parse(const NKikimrVDiskData::TSyncerVDiskEntry &pb) {
             Info = pb.GetSyncGuidInfo();
+            if (Info.GetState() == NKikimrBlobStorage::TSyncGuidInfo::Final) {
+                FinalGuidForReply = Info.GetGuid();
+            } else {
+                FinalGuidForReply = 0;
+            }
         }
 
         TString TPeerGuidInfo::ToString() const {
@@ -219,15 +224,13 @@ namespace NKikimr {
     void TSyncNeighbors::ApplyChanges(
             const TVDiskID& vDiskId,
             const NSyncer::TPeerSyncState& peerSyncState,
+            TInstant now,
+            TMonotonic monotonicNow,
             TDuration syncTimeInterval) {
-        TInstant schTime = TAppData::TimeProvider->Now() + syncTimeInterval;
         NSyncer::TPeerSyncState &ref = Neighbors[vDiskId].Get().PeerSyncState;
         ref = peerSyncState;
-        ref.SchTime = schTime;
-    }
-
-    void TSyncNeighbors::RecoverLocally(const TVDiskIdShort &vdisk, const TSyncState &syncState) {
-        Neighbors[vdisk].Get().PeerSyncState.SyncState = syncState;
+        ref.SchTime = now + syncTimeInterval;
+        ref.SchTimeMonotonic = monotonicNow + syncTimeInterval;
     }
 
     ////////////////////////////////////////////////////////////////////////////
@@ -466,9 +469,12 @@ namespace NKikimr {
         }
     }
 
-    // we call this func during local recovery to apply last changes from recovery log
-    void TSyncerData::PutFromRecoveryLog(const TVDiskIdShort &vdisk, const TSyncState &syncState) {
-        Neighbors->RecoverLocally(vdisk, syncState);
+    void TSyncerData::PutFromRecoveryLog(const TVDiskIdShort& vdisk, const TSyncState& syncState, bool afterEntryPoint) {
+        auto& current = (*Neighbors)[vdisk].Get().PeerSyncState.SyncState;
+        // An unrelated entry point can lag an in-flight incremental write. Older FullSync pages can carry its previous cursor.
+        if (afterEntryPoint || (syncState.Guid == current.Guid && syncState.SyncedLsn > current.SyncedLsn)) {
+            current = syncState;
+        }
     }
 
 } // NKikimr

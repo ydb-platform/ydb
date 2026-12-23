@@ -17,10 +17,12 @@ namespace NTable {
         using TDataPage = NPage::TDataPage;
         using TGroupId = NPage::TGroupId;
 
-        TChargeFlatIndex(IPages *env, const TPart &part, TTagsRef tags, bool includeHistory)
+        TChargeFlatIndex(IPages *env, const TPart &part, TTagsRef tags, bool includeHistory, ui64 flags = 0)
             : Env(env)
             , Part(&part)
             , Scheme(*Part->Scheme)
+            , FirstSliceOnly(flags & EHint::FirstSliceOnly)
+            , StartSeek(flags & EHint::ExclusiveStart ? ESeek::Upper : ESeek::Lower)
             , Index(Part, Env, TGroupId())
         {
             if (includeHistory && Part->HistoricGroupsCount) {
@@ -85,7 +87,7 @@ namespace NTable {
             TIter key1Page;
             if (key1) {
                 // First page to precharge (may contain key >= key1)
-                key1Page = index->LookupKey(key1, Scheme.Groups[0], ESeek::Lower, &keyDefaults);
+                key1Page = index->LookupKey(key1, Scheme.Groups[0], StartSeek, &keyDefaults);
                 if (!key1Page || key1Page > last) {
                     // The first key is outside of bounds
                     return {
@@ -176,7 +178,7 @@ namespace NTable {
             TIter key1Page;
             if (key1) {
                 // First page to precharge (may contain key <= key1)
-                key1Page = index->LookupKeyReverse(key1, Scheme.Groups[0], ESeek::Lower, &keyDefaults);
+                key1Page = index->LookupKeyReverse(key1, Scheme.Groups[0], StartSeek, &keyDefaults);
                 if (!key1Page || key1Page < last) {
                     // The first key is outside of bounds
                     return {
@@ -245,7 +247,7 @@ namespace NTable {
                 Y_DEBUG_ABORT_UNLESS(!key1Page || key1Page == first);
 
                 std::optional<std::pair<TRowId, TRowId>> prechargedRowsRange;
-                bool needExactBounds = Groups || HistoryIndex;
+                const bool needExactBounds = FirstSliceOnly || Groups || HistoryIndex;
 
                 for (auto current = first;
                         current && current <= last && !LimitExceeded(items, itemsLimit) && !LimitExceeded(bytes, bytesLimit);
@@ -254,9 +256,10 @@ namespace NTable {
                     auto currentFirstRowId = current->GetRowId();
                     auto currentLastRowId = currentExt ? (currentExt->GetRowId() - 1) : Max<TRowId>();
 
-                    auto page = Env->TryGetPage(Part, current->GetPageId(), {});
+                    auto location = Part->GetPageLocation(current->GetPageId(), {});
+                    auto page = Env->TryGetPage(Part, location, {});
                     if (bytesLimit) {
-                        bytes += Part->GetPageSize(current->GetPageId(), {});
+                        bytes += location.Size;
                     }
                     ready &= bool(page);
 
@@ -264,8 +267,11 @@ namespace NTable {
                     auto prechargeCurrentLastRowId = Min(currentLastRowId, endRowId);
 
                     if (key1Page && key1Page == current) {
+                        if (FirstSliceOnly && !page) {
+                            break; // The seek page may already contain the entire window.
+                        }
                         if (needExactBounds && page) {
-                            auto key1RowId = LookupRowId(key1, page, Scheme.Groups[0], ESeek::Lower, keyDefaults);
+                            auto key1RowId = LookupRowId(key1, page, Scheme.Groups[0], StartSeek, keyDefaults);
                             prechargeCurrentFirstRowId = Max(prechargeCurrentFirstRowId, key1RowId);
                         } else {
                             prechargeCurrentFirstRowId = Max<TRowId>(); // no precharge
@@ -347,7 +353,7 @@ namespace NTable {
                 Y_DEBUG_ABORT_UNLESS(!key1Page || key1Page == first);
 
                 std::optional<std::pair<TRowId, TRowId>> prechargedRowsRange;
-                bool needExactBounds = Groups || HistoryIndex;
+                const bool needExactBounds = FirstSliceOnly || Groups || HistoryIndex;
 
                 for (auto current = first;
                         current >= last && !LimitExceeded(items, itemsLimit) && !LimitExceeded(bytes, bytesLimit);
@@ -356,9 +362,10 @@ namespace NTable {
                     auto currentFirstRowId = currentExt ? (currentExt->GetRowId() - 1) : Max<TRowId>();
                     auto currentLastRowId = current->GetRowId();
 
-                    auto page = Env->TryGetPage(Part, current->GetPageId(), {});
+                    auto location = Part->GetPageLocation(current->GetPageId(), {});
+                    auto page = Env->TryGetPage(Part, location, {});
                     if (bytesLimit) {
-                        bytes += Part->GetPageSize(current->GetPageId(), {});
+                        bytes += location.Size;
                     }
                     ready &= bool(page);
 
@@ -366,8 +373,11 @@ namespace NTable {
                     auto prechargeCurrentLastRowId = Max(currentLastRowId, endRowId);
 
                     if (key1Page && key1Page == current) {
+                        if (FirstSliceOnly && !page) {
+                            break; // The seek page may already contain the entire window.
+                        }
                         if (needExactBounds && page) {
-                            auto key1RowId = LookupRowIdReverse(key1, page, Scheme.Groups[0], ESeek::Lower, keyDefaults);
+                            auto key1RowId = LookupRowIdReverse(key1, page, Scheme.Groups[0], StartSeek, keyDefaults);
                             if (key1RowId != Max<TRowId>()) { // Max<TRowId>() means that lower bound is before current page, so doesn't charge current page
                                 prechargeCurrentFirstRowId = Min(prechargeCurrentFirstRowId, key1RowId);
                             } else {
@@ -482,7 +492,7 @@ namespace NTable {
             TRowId prechargedFirstRowId, prechargedLastRowId;
 
             for (auto current = first; current && current <= last; current++) {
-                auto page = Env->TryGetPage(Part, current->GetPageId(), NPage::TGroupId(0, true));
+                auto page = Env->TryGetPage(Part, Part->GetPageLocation(current->GetPageId(), NPage::TGroupId(0, true)), NPage::TGroupId(0, true));
                 ready &= bool(page);
 
                 if (!HistoryGroups) {
@@ -578,9 +588,10 @@ namespace NTable {
                 }
                 group.LastRowId = groupIndex->GetLastRowId(group.Index);
                 auto pageId = group.Index->GetPageId();
-                ready &= bool(Env->TryGetPage(Part, pageId, group.GroupId));
+                auto loc = Part->GetPageLocation(pageId, group.GroupId);
+                ready &= bool(Env->TryGetPage(Part, loc, group.GroupId));
                 if (bytesLimit) {
-                    bytes += Part->GetPageSize(pageId, group.GroupId);
+                    bytes += loc.Size;
                 }
             }
 
@@ -592,9 +603,10 @@ namespace NTable {
                 }
                 group.LastRowId = groupIndex->GetLastRowId(group.Index);
                 auto pageId = group.Index->GetPageId();
-                ready &= bool(Env->TryGetPage(Part, pageId, group.GroupId));
+                auto loc = Part->GetPageLocation(pageId, group.GroupId);
+                ready &= bool(Env->TryGetPage(Part, loc, group.GroupId));
                 if (bytesLimit) {
-                    bytes += Part->GetPageSize(pageId, group.GroupId);
+                    bytes += loc.Size;
                 }
             }
 
@@ -625,9 +637,10 @@ namespace NTable {
                 }
                 group.LastRowId = groupIndex->GetLastRowId(group.Index);
                 auto pageId = group.Index->GetPageId();
-                ready &= bool(Env->TryGetPage(Part, pageId, group.GroupId));
+                auto loc = Part->GetPageLocation(pageId, group.GroupId);
+                ready &= bool(Env->TryGetPage(Part, loc, group.GroupId));
                 if (bytesLimit) {
-                    bytes += Part->GetPageSize(pageId, group.GroupId);
+                    bytes += loc.Size;
                 }
             }
 
@@ -639,9 +652,10 @@ namespace NTable {
                 group.LastRowId = group.Index->GetRowId() - 1;
                 --group.Index;
                 auto pageId = group.Index->GetPageId();
-                ready &= bool(Env->TryGetPage(Part, pageId, group.GroupId));
+                auto loc = Part->GetPageLocation(pageId, group.GroupId);
+                ready &= bool(Env->TryGetPage(Part, loc, group.GroupId));
                 if (bytesLimit) {
-                    bytes += Part->GetPageSize(pageId, group.GroupId);
+                    bytes += loc.Size;
                 }
             }
 
@@ -677,6 +691,8 @@ namespace NTable {
         IPages * const Env = nullptr;
         const TPart * const Part = nullptr;
         const TPartScheme &Scheme;
+        const bool FirstSliceOnly;
+        const ESeek StartSeek;
         mutable TPartGroupFlatIndexIter Index;
         mutable std::optional<TPartGroupFlatIndexIter> HistoryIndex;
         mutable TSmallVec<TGroupState> Groups;

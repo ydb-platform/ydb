@@ -12,8 +12,10 @@
 #include <yt/yt/core/concurrency/thread_affinity.h>
 #include <yt/yt/core/concurrency/context_switch.h>
 
-#include <library/cpp/yt/threading/event_count.h>
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/cpu_clock/clock.h>
+
+#include <library/cpp/yt/system/event_count.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 #include <library/cpp/yt/compact_containers/compact_vector.h>
 
@@ -39,7 +41,7 @@ class TFiberCanceledException
 } // namespace NConcurrency
 
 // Forward declaration from invoker_util.h.
-IInvokerPtr GetSyncInvoker();
+const IInvokerPtr& GetSyncInvoker();
 
 namespace NDetail {
 
@@ -59,8 +61,9 @@ auto RunFutureHandler(F&& functor, As&&... args) noexcept -> decltype(functor(st
 
 inline TError WrapIntoCancelationError(const TError& error)
 {
+    // Cancel may be passed an OK error.
     return TError(NYT::EErrorCode::Canceled, "Operation canceled")
-        << error;
+        .WithIf(!error.IsOK(), error);
 }
 
 inline TError TryExtractCancelationError()
@@ -74,7 +77,8 @@ inline TError TryExtractCancelationError()
         // rely on their cancelation error to never be wrapped
         // into anything with a different error code.
         const auto& tokenError = GetCancelationError(currentToken);
-        return TError(tokenError.GetCode(), "Promise abandoned") << tokenError;
+        return TError(tokenError.GetCode(), "Promise abandoned")
+            .WithIf(!tokenError.IsOK(), tokenError);
     }
 
     return TError(NYT::EErrorCode::Canceled, "Promise abandoned");
@@ -295,6 +299,11 @@ public:
         return Set_ || AbandonedUnset_;
     }
 
+    bool IsSetOK() const
+    {
+        return Set_ && ResultError_.IsOK();
+    }
+
     bool IsCanceled() const
     {
         return Canceled_;
@@ -316,7 +325,7 @@ protected:
     std::atomic<int> FutureRefCount_;
 
     //! Protects the following section of members.
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, SpinLock_);
     std::atomic<bool> Canceled_ = false;
     std::atomic<bool> Set_;
     std::atomic<bool> AbandonedUnset_ = false;
@@ -325,7 +334,7 @@ protected:
     TError ResultError_;
     TVoidResultHandlers VoidResultHandlers_;
     TCancelHandlers CancelHandlers_;
-    mutable std::unique_ptr<NThreading::TEvent> ReadyEvent_;
+    mutable std::unique_ptr<TEvent> ReadyEvent_;
 
     explicit constexpr TFutureState(TOKFutureTag)
         : TCancelableStateBase(TOKFutureTag())
@@ -355,10 +364,10 @@ protected:
     virtual void ResetResult();
     virtual void SetResultError(const TError& error);
     virtual bool TrySetError(const TError& error);
-    virtual void SetErrorGuarded(const TError& error, TGuard<NThreading::TSpinLock>&& guard);
+    virtual void SetErrorGuarded(const TError& error, TGuard<TSpinLock>&& guard);
 
     template <bool MustSet, class F>
-    bool DoRunSetter(F setter, TGuard<NThreading::TSpinLock>&& guard)
+    bool DoRunSetter(F setter, TGuard<TSpinLock>&& guard)
     {
         YT_ASSERT_SPINLOCK_AFFINITY(*guard.GetMutex());
         YT_ASSERT(!AbandonedUnset_);
@@ -371,7 +380,7 @@ protected:
         Set_ = true;
 
         bool canceled = Canceled_;
-        NThreading::TEvent* readyEvent = ReadyEvent_.get();
+        TEvent* readyEvent = ReadyEvent_.get();
 
         guard.Release();
 
@@ -391,7 +400,7 @@ protected:
     }
 
     template <bool MustSet>
-    bool DoTrySet(const TError& error, TGuard<NThreading::TSpinLock>&& guard)
+    bool DoTrySet(const TError& error, TGuard<TSpinLock>&& guard)
     {
         // Calling subscribers may release the last reference to this.
         TIntrusivePtr<TFutureState<void>> this_(this);
@@ -403,7 +412,7 @@ protected:
             std::move(guard));
     }
 
-    virtual bool DoUnsubscribe(TFutureCallbackCookie cookie, TGuard<NThreading::TSpinLock>* guard);
+    virtual bool DoUnsubscribe(TFutureCallbackCookie cookie, TGuard<TSpinLock>* guard);
 
     void WaitUntilSet() const;
     bool CheckIfSet() const;
@@ -432,7 +441,7 @@ protected:
         TFutureCallbackMap<T>* map,
         TFutureCallbackCookie cookie,
         ui32 base,
-        TGuard<NThreading::TSpinLock>* guard)
+        TGuard<TSpinLock>* guard)
     {
         auto index = TryDecodeFutureCallbackCookie(cookie, base);
         if (index == InvalidSlotMapIndex) {
@@ -491,7 +500,7 @@ private:
     }
 
     template <bool MustSet, class U>
-    bool DoTrySet(U&& value, TGuard<NThreading::TSpinLock>&& guard) noexcept
+    bool DoTrySet(U&& value, TGuard<TSpinLock>&& guard) noexcept
     {
         // Calling subscribers may release the last reference to this.
         TIntrusivePtr<TFutureState<void>> this_(this);
@@ -551,7 +560,7 @@ private:
         return TrySet(error);
     }
 
-    void SetErrorGuarded(const TError& error, TGuard<NThreading::TSpinLock>&& guard) override
+    void SetErrorGuarded(const TError& error, TGuard<TSpinLock>&& guard) override
     {
         DoTrySet<true>(error, std::move(guard));
     }
@@ -568,7 +577,7 @@ private:
         Result_.emplace(error);
     }
 
-    bool DoUnsubscribe(TFutureCallbackCookie cookie, TGuard<NThreading::TSpinLock>* guard) override
+    bool DoUnsubscribe(TFutureCallbackCookie cookie, TGuard<TSpinLock>* guard) override
     {
         YT_ASSERT_SPINLOCK_AFFINITY(SpinLock_);
         return
@@ -611,7 +620,7 @@ public:
                 return GetUniqueResult();
             }
             if (!ReadyEvent_) {
-                ReadyEvent_.reset(new NThreading::TEvent());
+                ReadyEvent_.reset(new TEvent());
             }
         }
 
@@ -918,10 +927,27 @@ TFuture<R> ApplyUniqueHelper(const TIntrusivePtr<TFutureState<T>>& impl, TCallba
     return promise;
 }
 
-template <class T, class D>
+template <class TTimeoutOrDeadline>
+TError MakeFutureTimeoutError(TTimeoutOrDeadline timeoutOrDeadline, const TFutureTimeoutOptions& options)
+{
+    auto error = TError(EErrorCode::Timeout, "Operation timed out");
+    if constexpr (std::is_same_v<TTimeoutOrDeadline, TDuration>) {
+        error.Add("timeout", timeoutOrDeadline);
+    }
+    if constexpr (std::is_same_v<TTimeoutOrDeadline, TInstant>) {
+        error.Add("deadline", timeoutOrDeadline);
+    }
+    if (!options.Error.IsOK()) {
+        error = options.Error.With(std::move(error));
+    }
+
+    return error;
+}
+
+template <class T, class TTimeoutOrDeadline>
 TFuture<T> ApplyTimeoutHelper(
     const TFutureBase<T>& this_,
-    D timeoutOrDeadline,
+    TTimeoutOrDeadline timeoutOrDeadline,
     TFutureTimeoutOptions options)
 {
     auto promise = NewPromise<T>();
@@ -931,17 +957,11 @@ TFuture<T> ApplyTimeoutHelper(
             TError error;
             if (aborted) {
                 error = TError(NYT::EErrorCode::Canceled, "Operation aborted");
+                if (!options.Error.IsOK()) {
+                    error = options.Error.With(std::move(error));
+                }
             } else {
-                error = TError(NYT::EErrorCode::Timeout, "Operation timed out");
-                if constexpr (std::is_same_v<D, TDuration>) {
-                    error = error << TErrorAttribute("timeout", timeoutOrDeadline);
-                }
-                if constexpr (std::is_same_v<D, TInstant>) {
-                    error = error << TErrorAttribute("deadline", timeoutOrDeadline);
-                }
-            }
-            if (!options.Error.IsOK()) {
-                error = options.Error << std::move(error);
+                error = MakeFutureTimeoutError(timeoutOrDeadline, options);
             }
             promise.TrySet(error);
             cancelable.Cancel(error);
@@ -1100,6 +1120,13 @@ bool TFutureBase<T>::IsSet() const
 }
 
 template <class T>
+bool TFutureBase<T>::IsSetOK() const
+{
+    YT_ASSERT(Impl_);
+    return Impl_->IsSetOK();
+}
+
+template <class T>
 const TErrorOr<T>& TFutureBase<T>::BlockingGet() const
 {
     YT_ASSERT(Impl_);
@@ -1205,11 +1232,40 @@ TFuture<T> TFutureBase<T>::WithDeadline(
 {
     YT_ASSERT(Impl_);
 
+    if (deadline <= GetInstant()) {
+        if (IsSet()) {
+            if (GetOrCrash().IsOK()) {
+                return MakeFuture<T>(NDetail::MakeFutureTimeoutError(deadline, options));
+            }
+
+            return TFuture<T>(Impl_);
+        }
+
+        auto error = NDetail::MakeFutureTimeoutError(deadline, options);
+        if (options.Invoker) {
+            options.Invoker->Invoke(BIND_NO_PROPAGATE([cancelable = AsCancelable(), error] {
+                cancelable.Cancel(error);
+            }));
+        } else {
+            Cancel(error);
+        }
+
+        return MakeFuture<T>(std::move(error));
+    }
+
     if (IsSet()) {
         return TFuture<T>(Impl_);
     }
 
     return NYT::NDetail::ApplyTimeoutHelper(*this, deadline, std::move(options));
+}
+
+template <class T>
+TFuture<T> TFutureBase<T>::WithDeadline(
+    std::optional<TInstant> deadline,
+    TFutureTimeoutOptions options) const
+{
+    return deadline ? WithDeadline(*deadline, std::move(options)) : TFuture<T>(Impl_);
 }
 
 template <class T>
@@ -1406,6 +1462,12 @@ TFuture<R> TFuture<void>::Apply(TCallback<R()> callback) const
 }
 
 template <class R>
+TFuture<R> TFuture<void>::Apply(TCallback<TErrorOr<R>()> callback) const
+{
+    return NYT::NDetail::ApplyHelper<R>(this->Impl_, callback);
+}
+
+template <class R>
 TFuture<R> TFuture<void>::Apply(TCallback<TFuture<R>()> callback) const
 {
     return NYT::NDetail::ApplyHelper<R>(this->Impl_, callback);
@@ -1512,6 +1574,12 @@ TFuture<R> TUniqueFuture<void>::Apply(TCallback<R()> callback) const
 }
 
 template <class R>
+TFuture<R> TUniqueFuture<void>::Apply(TCallback<TErrorOr<R>()> callback) const
+{
+    return NYT::NDetail::ApplyUniqueHelper<R>(this->Impl_, callback);
+}
+
+template <class R>
 TFuture<R> TUniqueFuture<void>::Apply(TCallback<TFuture<R>()> callback) const
 {
     return NYT::NDetail::ApplyUniqueHelper<R>(this->Impl_, callback);
@@ -1542,6 +1610,13 @@ bool TPromiseBase<T>::IsSet() const
 {
     YT_ASSERT(Impl_);
     return Impl_->IsSet();
+}
+
+template <class T>
+bool TPromiseBase<T>::IsSetOK() const
+{
+    YT_ASSERT(Impl_);
+    return Impl_->IsSetOK();
 }
 
 template <class T>
@@ -1668,6 +1743,12 @@ TPromiseBase<T>::operator TFuture<T>() const
 }
 
 template <class T>
+TPromiseBase<T>::operator TUniqueFuture<T>() const
+{
+    return TFuture<T>(Impl_).AsUnique();
+}
+
+template <class T>
 TPromiseBase<T>::TPromiseBase(TIntrusivePtr<NYT::NDetail::TPromiseState<T>> impl)
     : Impl_(std::move(impl))
 { }
@@ -1771,8 +1852,9 @@ template <class R, class... TArgs>
 struct TAsyncViaHelper<R(TArgs...)>
 {
     using TUnderlying = typename TFutureTraits<R>::TUnderlying;
+    using TWrapped = typename TFutureTraits<R>::TWrapped;
     using TSourceCallback = TExtendedCallback<R(TArgs...)>;
-    using TTargetCallback = TExtendedCallback<TFuture<TUnderlying>(TArgs...)>;
+    using TTargetCallback = TExtendedCallback<TWrapped(TArgs...)>;
 
     static void Inner(
         const TSourceCallback& this_,
@@ -1794,7 +1876,7 @@ struct TAsyncViaHelper<R(TArgs...)>
         NYT::NDetail::TPromiseSetter<TUnderlying, R(TArgs...)>::Do(promise, this_, std::forward<TArgs>(args)...);
     }
 
-    static TFuture<TUnderlying> Outer(
+    static TWrapped Outer(
         TSourceCallback this_,
         const IInvokerPtr& invoker,
         TArgs... args)
@@ -1822,10 +1904,10 @@ struct TAsyncViaHelper<R(TArgs...)>
             BIND_NO_PROPAGATE([promise] {
                 promise.Set(TryExtractCancelationError());
             })));
-        return promise;
+        return TWrapped(promise);
     }
 
-    static TFuture<TUnderlying> OuterGuarded(
+    static TWrapped OuterGuarded(
         TSourceCallback this_,
         const IInvokerPtr& invoker,
         TError cancellationError,
@@ -1851,7 +1933,7 @@ struct TAsyncViaHelper<R(TArgs...)>
             BIND_NO_PROPAGATE([promise, cancellationError = std::move(cancellationError)] {
                 promise.Set(std::move(cancellationError));
             })));
-        return promise;
+        return TWrapped(promise);
     }
 
     static TTargetCallback Do(
@@ -2116,10 +2198,13 @@ class TFutureCombinerBase
     : public TRefCounted
 {
 protected:
+    //! Repeated futures occupy distinct input slots.
     const std::vector<TFuture<T>> Futures_;
+    const bool CancelInputOnShortcut_;
 
-    explicit TFutureCombinerBase(std::vector<TFuture<T>> futures)
+    TFutureCombinerBase(std::vector<TFuture<T>> futures, bool cancelInputOnShortcut)
         : Futures_(std::move(futures))
+        , CancelInputOnShortcut_(cancelInputOnShortcut)
     { }
 
     void CancelFutures(const TError& error)
@@ -2129,76 +2214,154 @@ protected:
         }
     }
 
-    bool TryAcquireFuturesCancelLatch()
+    bool TryAcquireCancelationLatch()
     {
-        return !FuturesCancelLatch_.exchange(true);
+        return !CancelationLatch_.exchange(true);
     }
 
     void OnCanceled(const TError& error)
     {
-        if (TryAcquireFuturesCancelLatch()) {
+        if (TryAcquireCancelationLatch()) {
             CancelFutures(error);
         }
     }
 
-private:
-    std::atomic<bool> FuturesCancelLatch_ = false;
-};
+    template <class TResult, class TOnResult>
+    TFuture<TResult> RunWithTimeout(
+        const TPromise<TResult>& promise,
+        const TFutureCombinerOptions& options,
+        TOnResult onResult)
+    {
+        ResultLatches_ = std::make_unique<std::atomic<bool>[]>(Futures_.size());
+        SubscriptionCookies_.resize(Futures_.size(), NullFutureCallbackCookie);
+        for (int index = 0; index < std::ssize(Futures_) && !promise.IsSet(); ++index) {
+            SubscriptionCookies_[index] = Futures_[index].Subscribe(BIND_NO_PROPAGATE(
+                [this_ = MakeStrong(this), index, onResult] (const TErrorOr<T>& result) {
+                    if (this_->TryAcquireResultLatch(index)) {
+                        onResult(index, result);
+                    }
+                }));
+        }
 
-template <class T>
-class TFutureCombinerWithSubscriptionBase
-    : public TFutureCombinerBase<T>
-{
-protected:
-    using TFutureCombinerBase<T>::TFutureCombinerBase;
+        bool propagateCancelation = options.PropagateCancelationToInput;
+        if (propagateCancelation) {
+            promise.OnCanceled(BIND_NO_PROPAGATE(&TFutureCombinerBase::OnCanceled, MakeWeak(this)));
+        }
+
+        // Lock the combiner before accessing its promise or calling onResult.
+        auto cookie = NConcurrency::TDelayedExecutor::Submit(
+            BIND_NO_PROPAGATE([weakThis = MakeWeak(this), &promise, onResult, propagateCancelation] (bool aborted) {
+                auto this_ = weakThis.Lock();
+                if (!this_ || promise.IsSet()) {
+                    return;
+                }
+
+                if (aborted) {
+                    auto error = TError(NYT::EErrorCode::Canceled, "Combiner timeout aborted");
+                    if (promise.TrySet(error) && this_->CancelInputOnShortcut_ && this_->TryAcquireCancelationLatch()) {
+                        this_->CancelFutures(error);
+                    }
+                    return;
+                }
+
+                // Defer shortcut cancelation until repeated inputs have received their timeouts.
+                bool cancel = false;
+                auto error = TError(NYT::EErrorCode::Timeout, "Operation timed out");
+                for (int index = 0; index < std::ssize(this_->Futures_) && !promise.IsSet(); ++index) {
+                    if (this_->TryAcquireResultLatch(index)) {
+                        if (this_->CancelInputOnShortcut_ && !cancel) {
+                            cancel = this_->TryAcquireCancelationLatch();
+                        }
+                        onResult(index, error);
+                    }
+                }
+                if (cancel && (propagateCancelation || !promise.IsCanceled())) {
+                    this_->CancelFutures(error);
+                }
+            }),
+            *options.Timeout,
+            options.TimeoutInvoker);
+
+        promise.ToFuture().AsVoid().Subscribe(BIND_NO_PROPAGATE([this_ = MakeStrong(this), cookie] (const TError& /*error*/) {
+            NConcurrency::TDelayedExecutor::Cancel(cookie);
+            this_->UnsubscribeFromFutures();
+        }));
+        return promise;
+    }
 
     void RegisterSubscriptionCookies(std::vector<TFutureCallbackCookie>&& cookies)
     {
         SubscriptionCookies_ = std::move(cookies);
-        YT_ASSERT(this->Futures_.size() == SubscriptionCookies_.size());
+        YT_ASSERT(Futures_.size() == SubscriptionCookies_.size());
         MaybeUnsubscribeFromFutures();
     }
 
     void OnCombinerFinished()
     {
-        MaybeUnsubscribeFromFutures();
+        // Timed combiners unsubscribe via the promise, including on external cancelation.
+        if (!ResultLatches_) {
+            MaybeUnsubscribeFromFutures();
+        }
     }
 
 private:
+    //! Only one of caller cancelation, shortcut, and timeout may cancel the inputs.
+    std::atomic<bool> CancelationLatch_ = false;
+    //! With a timeout, the timer and the input callback compete to deliver each slot once.
+    std::unique_ptr<std::atomic<bool>[]> ResultLatches_;
+    //! Indexed like Futures_, with a null cookie for slots without a subscription.
     std::vector<TFutureCallbackCookie> SubscriptionCookies_;
-    std::atomic<int> SubscriptionLatch_ = 0;
+    //! Without a timeout, cleanup waits for both cookie registration and combiner completion.
+    std::atomic<int> UnsubscribeLatch_ = 0;
+
+    bool TryAcquireResultLatch(int index)
+    {
+        return !ResultLatches_[index].exchange(true);
+    }
 
     void MaybeUnsubscribeFromFutures()
     {
-        if (++SubscriptionLatch_ != 2) {
-            return;
+        if (++UnsubscribeLatch_ == 2) {
+            UnsubscribeFromFutures();
         }
-        for (size_t index = 0; index < this->Futures_.size(); ++index) {
-            this->Futures_[index].Unsubscribe(SubscriptionCookies_[index]);
+    }
+
+    void UnsubscribeFromFutures()
+    {
+        for (int index = 0; index < std::ssize(Futures_); ++index) {
+            Futures_[index].Unsubscribe(SubscriptionCookies_[index]);
         }
     }
 };
 
 template <class T>
 class TAnyFutureCombiner
-    : public TFutureCombinerWithSubscriptionBase<T>
+    : public TFutureCombinerBase<T>
 {
 public:
     TAnyFutureCombiner(
         std::vector<TFuture<T>> futures,
         bool skipErrors,
-        TFutureCombinerOptions options)
-        : TFutureCombinerWithSubscriptionBase<T>(std::move(futures))
+        bool cancelInputOnShortcut)
+        : TFutureCombinerBase<T>(std::move(futures), cancelInputOnShortcut)
         , SkipErrors_(skipErrors)
-        , Options_(options)
     { }
 
-    TFuture<T> Run()
+    TFuture<T> Run(const TFutureCombinerOptions& options)
     {
         if (this->Futures_.empty()) {
             return MakeFuture<T>(TError(
                 NYT::EErrorCode::FutureCombinerFailure,
                 "Any-of combiner failure: empty input"));
+        }
+
+        if (options.Timeout) {
+            return this->RunWithTimeout(
+                Promise_,
+                options,
+                [this] (int /*index*/, const TErrorOr<T>& result) {
+                    OnFutureSet(result);
+                });
         }
 
         std::vector<TFutureCallbackCookie> subscriptionCookies;
@@ -2215,7 +2378,7 @@ public:
         }
         this->RegisterSubscriptionCookies(std::move(subscriptionCookies));
 
-        if (Options_.PropagateCancelationToInput) {
+        if (options.PropagateCancelationToInput) {
             Promise_.OnCanceled(BIND_NO_PROPAGATE(&TAnyFutureCombiner::OnCanceled, MakeWeak(this)));
         }
 
@@ -2224,10 +2387,9 @@ public:
 
 private:
     const bool SkipErrors_;
-    const TFutureCombinerOptions Options_;
     const TPromise<T> Promise_ = NewPromise<T>();
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, ErrorsLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, ErrorsLock_);
     std::vector<TError> Errors_;
 
     void OnFutureSet(const TErrorOr<T>& result)
@@ -2241,9 +2403,9 @@ private:
             this->OnCombinerFinished();
         }
 
-        if (Options_.CancelInputOnShortcut &&
+        if (this->CancelInputOnShortcut_ &&
             this->Futures_.size() > 1 &&
-            this->TryAcquireFuturesCancelLatch())
+            this->TryAcquireCancelationLatch())
         {
             this->CancelFutures(TError(
                 NYT::EErrorCode::FutureCombinerShortcut,
@@ -2264,7 +2426,7 @@ private:
         auto combinerError = TError(
             NYT::EErrorCode::FutureCombinerFailure,
             "Any-of combiner failure: all responses have failed")
-            << Errors_;
+            .With(Errors_);
 
         guard.Release();
 
@@ -2276,25 +2438,33 @@ private:
 
 template <class T, CAnySetMatchingPredicate<T> TPredicate>
 class TAnySetMatchingFutureCombiner
-    : public TFutureCombinerWithSubscriptionBase<T>
+    : public TFutureCombinerBase<T>
 {
 public:
     TAnySetMatchingFutureCombiner(
         std::vector<TFuture<T>> futures,
         TPredicate isMatching,
-        TFutureCombinerOptions options)
-        : TFutureCombinerWithSubscriptionBase<T>(std::move(futures))
+        bool cancelInputOnShortcut)
+        : TFutureCombinerBase<T>(std::move(futures), cancelInputOnShortcut)
         , IsMatching_(std::move(isMatching))
-        , Options_(options)
         , Results_(this->Futures_.size())
     { }
 
-    TFuture<TAnySetMatchingResult<T>> Run()
+    TFuture<TAnySetMatchingResult<T>> Run(const TFutureCombinerOptions& options)
     {
         if (this->Futures_.empty()) {
             return MakeFuture<TAnySetMatchingResult<T>>(TError(
                 NYT::EErrorCode::FutureCombinerFailure,
                 "Any-set-matching combiner failure: empty input"));
+        }
+
+        if (options.Timeout) {
+            return this->RunWithTimeout(
+                Promise_,
+                options,
+                [this] (int index, const TErrorOr<T>& result) {
+                    OnFutureSet(index, result);
+                });
         }
 
         std::vector<TFutureCallbackCookie> subscriptionCookies;
@@ -2313,7 +2483,7 @@ public:
         }
         this->RegisterSubscriptionCookies(std::move(subscriptionCookies));
 
-        if (Options_.PropagateCancelationToInput) {
+        if (options.PropagateCancelationToInput) {
             Promise_.OnCanceled(BIND_NO_PROPAGATE(&TAnySetMatchingFutureCombiner::OnCanceled, MakeWeak(this)));
         }
 
@@ -2322,19 +2492,18 @@ public:
 
 private:
     const TPredicate IsMatching_;
-    const TFutureCombinerOptions Options_;
     const TPromise<TAnySetMatchingResult<T>> Promise_ = NewPromise<TAnySetMatchingResult<T>>();
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, SpinLock_);
     std::vector<std::optional<TErrorOr<T>>> Results_;
     int ResponseCount_ = 0;
     std::atomic<bool> ResultObtained_ = false;
 
     void OnFutureSet(int index, const TErrorOr<T>& result) noexcept
     {
+        // NB: Relaxed ordering is sufficient since this flag is only a best-effort fast path;
+        // SpinLock_ synchronizes access to Results_ and ResponseCount_.
         if (ResultObtained_.load(std::memory_order::relaxed)) {
-            // NB: Relaxed ordering is sufficient since this flag is only a best-effort fast path;
-            // ResultsLock_ synchronizes access to Results_ and ResponseCount_.
             return;
         }
 
@@ -2369,9 +2538,9 @@ private:
         }
 
         if (ResponseCount_ != std::ssize(this->Futures_) &&
-            Options_.CancelInputOnShortcut &&
+            this->CancelInputOnShortcut_ &&
             this->Futures_.size() > 1 &&
-            this->TryAcquireFuturesCancelLatch())
+            this->TryAcquireCancelationLatch())
         {
             this->CancelFutures(TError(
                 NYT::EErrorCode::FutureCombinerShortcut,
@@ -2387,16 +2556,24 @@ class TAllFutureCombiner
 public:
     TAllFutureCombiner(
         std::vector<TFuture<T>> futures,
-        TFutureCombinerOptions options)
-        : TFutureCombinerBase<T>(std::move(futures))
-        , Options_(options)
+        bool cancelInputOnShortcut)
+        : TFutureCombinerBase<T>(std::move(futures), cancelInputOnShortcut)
         , ResultHolder_(this->Futures_.size())
     { }
 
-    TFuture<typename TResultHolder::TResult> Run()
+    TFuture<typename TResultHolder::TResult> Run(const TFutureCombinerOptions& options)
     {
         if (this->Futures_.empty()) {
             return MakeFuture<typename TResultHolder::TResult>({});
+        }
+
+        if (options.Timeout) {
+            return this->RunWithTimeout(
+                Promise_,
+                options,
+                [this] (int index, const TErrorOr<T>& result) {
+                    OnFutureSet(index, result);
+                });
         }
 
         for (int index = 0; index < std::ssize(this->Futures_); ++index) {
@@ -2408,7 +2585,7 @@ public:
             }
         }
 
-        if (Options_.PropagateCancelationToInput) {
+        if (options.PropagateCancelationToInput) {
             Promise_.OnCanceled(BIND_NO_PROPAGATE(&TAllFutureCombiner::OnCanceled, MakeWeak(this)));
         }
 
@@ -2416,7 +2593,6 @@ public:
     }
 
 private:
-    const TFutureCombinerOptions Options_;
     const TPromise<typename TResultHolder::TResult> Promise_ = NewPromise<typename TResultHolder::TResult>();
 
     TResultHolder ResultHolder_;
@@ -2429,14 +2605,14 @@ private:
             TError error(result);
             Promise_.TrySet(error);
 
-            if (Options_.CancelInputOnShortcut &&
+            if (this->CancelInputOnShortcut_ &&
                 this->Futures_.size() > 1 &&
-                this->TryAcquireFuturesCancelLatch())
+                this->TryAcquireCancelationLatch())
             {
                 this->CancelFutures(TError(
                     NYT::EErrorCode::FutureCombinerShortcut,
                     "All-of combiner shortcut: some response failed")
-                    << error);
+                    .With(error));
             }
 
             return;
@@ -2450,16 +2626,15 @@ private:
 
 template <class T, class TResultHolder>
 class TAnyNFutureCombiner
-    : public TFutureCombinerWithSubscriptionBase<T>
+    : public TFutureCombinerBase<T>
 {
 public:
     TAnyNFutureCombiner(
         std::vector<TFuture<T>> futures,
         int n,
         bool skipErrors,
-        TFutureCombinerOptions options)
-        : TFutureCombinerWithSubscriptionBase<T>(std::move(futures))
-        , Options_(options)
+        bool cancelInputOnShortcut)
+        : TFutureCombinerBase<T>(std::move(futures), cancelInputOnShortcut)
         , N_(n)
         , SkipErrors_(skipErrors)
         , ResultHolder_(n)
@@ -2467,10 +2642,10 @@ public:
         YT_VERIFY(N_ >= 0);
     }
 
-    TFuture<typename TResultHolder::TResult> Run()
+    TFuture<typename TResultHolder::TResult> Run(const TFutureCombinerOptions& options)
     {
         if (N_ == 0) {
-            if (Options_.CancelInputOnShortcut && !this->Futures_.empty()) {
+            if (this->CancelInputOnShortcut_ && !this->Futures_.empty()) {
                 this->CancelFutures(TError(
                     NYT::EErrorCode::FutureCombinerShortcut,
                     "Any-N-of combiner shortcut: no responses needed"));
@@ -2480,7 +2655,7 @@ public:
         }
 
         if (std::ssize(this->Futures_) < N_) {
-            if (Options_.CancelInputOnShortcut) {
+            if (this->CancelInputOnShortcut_) {
                 this->CancelFutures(TError(
                     NYT::EErrorCode::FutureCombinerShortcut,
                     "Any-N-of combiner shortcut: too few inputs given"));
@@ -2491,6 +2666,15 @@ public:
                 "Any-N-of combiner failure: %v responses needed, %v inputs given",
                 N_,
                 this->Futures_.size()));
+        }
+
+        if (options.Timeout) {
+            return this->RunWithTimeout(
+                Promise_,
+                options,
+                [this] (int index, const TErrorOr<T>& result) {
+                    OnFutureSet(index, result);
+                });
         }
 
         std::vector<TFutureCallbackCookie> subscriptionCookies;
@@ -2509,7 +2693,7 @@ public:
         }
         this->RegisterSubscriptionCookies(std::move(subscriptionCookies));
 
-        if (Options_.PropagateCancelationToInput) {
+        if (options.PropagateCancelationToInput) {
             Promise_.OnCanceled(BIND_NO_PROPAGATE(&TAnyNFutureCombiner::OnCanceled, MakeWeak(this)));
         }
 
@@ -2517,7 +2701,6 @@ public:
     }
 
 private:
-    const TFutureCombinerOptions Options_;
     const int N_;
     const bool SkipErrors_;
     const TPromise<typename TResultHolder::TResult> Promise_ = NewPromise<typename TResultHolder::TResult>();
@@ -2527,7 +2710,7 @@ private:
     std::atomic<int> ResponseCount_ = 0;
     std::atomic<int> FillCount_ = 0;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, ErrorsLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, ErrorsLock_);
     std::vector<TError> Errors_;
 
     void OnFutureSet(int /*index*/, const TErrorOr<T>& result)
@@ -2548,9 +2731,9 @@ private:
                 this->OnCombinerFinished();
             }
 
-            if (Options_.CancelInputOnShortcut &&
+            if (this->CancelInputOnShortcut_ &&
                 this->Futures_.size() > 1 &&
-                this->TryAcquireFuturesCancelLatch())
+                this->TryAcquireCancelationLatch())
             {
                 this->CancelFutures(TError(
                     NYT::EErrorCode::FutureCombinerShortcut,
@@ -2567,9 +2750,9 @@ private:
                 this->OnCombinerFinished();
             }
 
-            if (Options_.CancelInputOnShortcut &&
+            if (this->CancelInputOnShortcut_ &&
                 N_ < std::ssize(this->Futures_) &&
-                this->TryAcquireFuturesCancelLatch())
+                this->TryAcquireCancelationLatch())
             {
                 this->CancelFutures(TError(
                     NYT::EErrorCode::FutureCombinerShortcut,
@@ -2596,7 +2779,7 @@ private:
             N_,
             failedCount,
             totalCount)
-            << Errors_;
+            .With(Errors_);
 
         guard.Release();
 
@@ -2604,13 +2787,13 @@ private:
             this->OnCombinerFinished();
         }
 
-        if (Options_.CancelInputOnShortcut &&
-            this->TryAcquireFuturesCancelLatch())
+        if (this->CancelInputOnShortcut_ &&
+            this->TryAcquireCancelationLatch())
         {
             this->CancelFutures(TError(
                 NYT::EErrorCode::FutureCombinerShortcut,
                 "Any-N-of combiner shortcut: one of responses failed")
-                << error);
+                .With(error));
         }
     }
 };
@@ -2622,11 +2805,11 @@ TFuture<T> AnySucceeded(
     std::vector<TFuture<T>> futures,
     TFutureCombinerOptions options)
 {
-    if (futures.size() == 1) {
+    if (futures.size() == 1 && !options.Timeout) {
         return std::move(futures[0]);
     }
-    return New<NYT::NDetail::TAnyFutureCombiner<T>>(std::move(futures), true, options)
-        ->Run();
+    return New<NYT::NDetail::TAnyFutureCombiner<T>>(std::move(futures), /*skipErrors*/ true, options.CancelInputOnShortcut)
+        ->Run(options);
 }
 
 template <class T>
@@ -2634,8 +2817,8 @@ TFuture<T> AnySet(
     std::vector<TFuture<T>> futures,
     TFutureCombinerOptions options)
 {
-    return New<NYT::NDetail::TAnyFutureCombiner<T>>(std::move(futures), false, options)
-        ->Run();
+    return New<NYT::NDetail::TAnyFutureCombiner<T>>(std::move(futures), /*skipErrors*/ false, options.CancelInputOnShortcut)
+        ->Run(options);
 }
 
 template <class T, CAnySetMatchingPredicate<T> TPredicate>
@@ -2647,8 +2830,8 @@ TFuture<TAnySetMatchingResult<T>> AnySetMatching(
     return New<NYT::NDetail::TAnySetMatchingFutureCombiner<T, TPredicate>>(
         std::move(futures),
         std::move(isMatching),
-        options)
-        ->Run();
+        options.CancelInputOnShortcut)
+        ->Run(options);
 }
 
 template <class T>
@@ -2661,13 +2844,13 @@ TFuture<typename TFutureCombinerTraits<T>::TCombinedVector> AllSucceeded(
         if (size == 0) {
             return OKFuture;
         }
-        if (size == 1) {
+        if (size == 1 && !options.Timeout) {
             return std::move(futures[0]);
         }
     }
     using TResultHolder = NYT::NDetail::TFutureCombinerResultHolder<T>;
-    return New<NYT::NDetail::TAllFutureCombiner<T, TResultHolder>>(std::move(futures), options)
-        ->Run();
+    return New<NYT::NDetail::TAllFutureCombiner<T, TResultHolder>>(std::move(futures), options.CancelInputOnShortcut)
+        ->Run(options);
 }
 
 template <class T>
@@ -2676,8 +2859,8 @@ TFuture<std::vector<TErrorOr<T>>> AllSet(
     TFutureCombinerOptions options)
 {
     using TResultHolder = NYT::NDetail::TFutureCombinerResultHolder<TErrorOr<T>>;
-    return New<NYT::NDetail::TAllFutureCombiner<T, TResultHolder>>(std::move(futures), options)
-        ->Run();
+    return New<NYT::NDetail::TAllFutureCombiner<T, TResultHolder>>(std::move(futures), options.CancelInputOnShortcut)
+        ->Run(options);
 }
 
 template <class T>
@@ -2687,45 +2870,11 @@ TFuture<std::vector<TErrorOr<T>>> AllSetWithTimeout(
     TFutureCombinerOptions options,
     IInvokerPtr invoker)
 {
-    std::vector<TPromise<T>> promises(futures.size());
-    for (int index = 0; index < std::ssize(futures); ++index) {
-        auto promise = NewPromise<T>();
-        futures[index].Subscribe(BIND_NO_PROPAGATE([promise] (const TErrorOr<T>& value) {
-            promise.TrySet(value);
-        }));
-        if (options.PropagateCancelationToInput) {
-            promise.OnCanceled(BIND_NO_PROPAGATE([future = futures[index]] (const TError& error) {
-                future.Cancel(error);
-            }));
-        }
-        promises[index] = promise;
+    options.Timeout = timeout;
+    if (invoker) {
+        options.TimeoutInvoker = std::move(invoker);
     }
-
-    std::vector<TFuture<T>> wrappedFutures(promises.size());
-    std::transform(promises.begin(), promises.end(), wrappedFutures.begin(), [] (const TPromise<T>& promise) {
-        return promise.ToFuture();
-    });
-
-    auto combinedFuture = AllSet(wrappedFutures, options);
-
-    auto cookie = NConcurrency::TDelayedExecutor::Submit(
-        BIND_NO_PROPAGATE([promises, futures, cancelFuture = options.CancelInputOnShortcut] {
-            for (int index = 0; index < std::ssize(futures); ++index) {
-                auto error = TError(NYT::EErrorCode::Timeout, "Operation timed out");
-                promises[index].TrySet(error);
-                if (cancelFuture) {
-                    futures[index].Cancel(error);
-                }
-            }
-        }),
-        timeout,
-        std::move(invoker));
-
-    combinedFuture.AsVoid().Subscribe(BIND_NO_PROPAGATE([cookie] (const TError& /*error*/) {
-        NConcurrency::TDelayedExecutor::Cancel(cookie);
-    }));
-
-    return combinedFuture;
+    return AllSet(std::move(futures), std::move(options));
 }
 
 template <class T>
@@ -2736,13 +2885,13 @@ TFuture<typename TFutureCombinerTraits<T>::TCombinedVector> AnyNSucceeded(
 {
     auto size = futures.size();
     if constexpr (std::is_same_v<T, void>) {
-        if (size == 1 && n == 1) {
+        if (size == 1 && n == 1 && !options.Timeout) {
             return std::move(futures[0]);
         }
     }
     using TResultHolder = NYT::NDetail::TFutureCombinerResultHolder<T>;
-    return New<NYT::NDetail::TAnyNFutureCombiner<T, TResultHolder>>(std::move(futures), n, true, options)
-        ->Run();
+    return New<NYT::NDetail::TAnyNFutureCombiner<T, TResultHolder>>(std::move(futures), n, /*skipErrors*/ true, options.CancelInputOnShortcut)
+        ->Run(options);
 }
 
 template <class T>
@@ -2752,8 +2901,8 @@ TFuture<std::vector<TErrorOr<T>>> AnyNSet(
     TFutureCombinerOptions options)
 {
     using TResultHolder = NYT::NDetail::TFutureCombinerResultHolder<TErrorOr<T>>;
-    return New<NYT::NDetail::TAnyNFutureCombiner<T, TResultHolder>>(std::move(futures), n, false, options)
-        ->Run();
+    return New<NYT::NDetail::TAnyNFutureCombiner<T, TResultHolder>>(std::move(futures), n, /*skipErrors*/ false, options.CancelInputOnShortcut)
+        ->Run(options);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2807,7 +2956,7 @@ private:
     const int ConcurrencyLimit_;
     const TPromise<std::vector<TErrorOr<T>>> Promise_ = NewPromise<std::vector<TErrorOr<T>>>();
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, SpinLock_);
     std::optional<TError> Error_;
     std::vector<TFuture<void>> Futures_;
     std::vector<TErrorOr<T>> Results_;
@@ -2906,7 +3055,7 @@ private:
     void OnCanceled(const TError& error)
     {
         auto wrappedError = TError(NYT::EErrorCode::Canceled, "Canceled")
-            << error;
+            .With(error);
 
         OnError(wrappedError);
     }

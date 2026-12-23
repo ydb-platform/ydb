@@ -12,6 +12,7 @@ pkgs: attrs: with pkgs; with attrs; rec {
 
   buildInputs = [
     openssl
+    lmdb
     libxcrypt
     pam
   ];
@@ -24,5 +25,6 @@ pkgs: attrs: with pkgs; with attrs; rec {
     "--with-saslauthd=/run/saslauthd"
     "--with-devrandom=/dev/urandom"
     "--with-openssl=${openssl.dev}"
+    "--with-dblib=lmdb"
   ];
 }

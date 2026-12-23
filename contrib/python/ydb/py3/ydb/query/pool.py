@@ -27,7 +27,7 @@ from ..retries import (
 from .. import issues
 from .. import convert
 from ..settings import BaseRequestSettings
-from ..observability.metrics import QuerySessionPoolMetrics
+from ..observability.metrics import create_query_session_pool_metrics
 from .._grpc.grpcwrapper import ydb_query_public_types as _ydb_query_public
 
 if TYPE_CHECKING:
@@ -66,7 +66,7 @@ class QuerySessionPool:
         self._should_stop = threading.Event()
         self._lock = threading.RLock()
         self._query_client_settings = query_client_settings
-        self._metrics = QuerySessionPoolMetrics(name, driver, self._size)
+        self._metrics = create_query_session_pool_metrics(name, driver, self._size)
 
     def _create_new_session(self, timeout: Optional[float]):
         session = QuerySession(self._driver, settings=self._query_client_settings)
@@ -243,6 +243,7 @@ class QuerySessionPool:
         parameters: Optional[dict] = None,
         retry_settings: Optional[RetrySettings] = None,
         *args,
+        pool_id: Optional[str] = None,
         **kwargs,
     ) -> List[convert.ResultSet]:
         """Special interface to execute a one-shot queries in a safe, retriable way.
@@ -252,6 +253,7 @@ class QuerySessionPool:
         :param query: A query, yql or sql text.
         :param parameters: dict with parameters and YDB types;
         :param retry_settings: RetrySettings object.
+        :param pool_id: Optional resource pool ID for routing the query to a specific compute pool.
 
         :return: Result sets or exception in case of execution errors.
         """
@@ -263,7 +265,7 @@ class QuerySessionPool:
 
         def wrapped_callee():
             with self.checkout(timeout=retry_settings.max_session_acquire_timeout) as session:
-                it = session.execute(query, parameters, *args, **kwargs)
+                it = session.execute(query, parameters, *args, pool_id=pool_id, **kwargs)
                 return convert.aggregate_result_sets_by_index(it)
 
         return retry_operation_sync(wrapped_callee, retry_settings)
@@ -274,6 +276,7 @@ class QuerySessionPool:
         parameters: Optional[dict] = None,
         retry_settings: Optional[RetrySettings] = None,
         *args,
+        pool_id: Optional[str] = None,
         **kwargs,
     ) -> futures.Future:
         """Asynchronously execute a query with retries."""
@@ -287,6 +290,7 @@ class QuerySessionPool:
             parameters,
             retry_settings,
             *args,
+            pool_id=pool_id,
             **kwargs,
         )
 
@@ -322,6 +326,7 @@ class QuerySessionPool:
             while True:
                 try:
                     session = self._queue.get_nowait()
+                    session._session_metrics.count_closed("pool_graceful_shutdown")
                     session.delete()
                 except queue.Empty:
                     break

@@ -4,6 +4,8 @@
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_set_column_constraint.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
+
 namespace NKikimr {
 namespace NSchemeShard {
 
@@ -17,7 +19,9 @@ public:
 
     bool DoExecute(TTransactionContext& txc, const TActorContext&) override {
         const auto& record = Request->Get()->Record;
-        LOG_D("TTxCancelSetColumnConstraint::DoExecute " << record.ShortDebugString());
+        YDB_LOG_DEBUG("TTxCancelSetColumnConstraint::DoExecute",
+            {"record", record.ShortDebugString()},
+        );
 
         Response = MakeHolder<TEvSetColumnConstraint::TEvCancelResponse>(record.GetTxId());
 
@@ -86,7 +90,10 @@ public:
         // This is not a practical concern because Validating is by far the longest-running
         // stage of this metadata operation, and it is also the very reason a user would want
         // to cancel a SET NOT NULL metadata operation in the first place.
-        if (operationInfo.OperationState == TSetColumnConstraintOperationInfo::EOperationState::Validating) {
+        if (operationInfo.IsBroken) {
+            ChangeState(BuildId, TSetColumnConstraintOperationInfo::EOperationState::Done);
+            Progress(BuildId);
+        } else if (operationInfo.OperationState == TSetColumnConstraintOperationInfo::EOperationState::Validating) {
             Progress(BuildId);
         }
 
@@ -102,3 +109,5 @@ ITransaction* TSchemeShard::CreateTxCancelSetColumnConstraint(TEvSetColumnConstr
 
 } // NSchemeShard
 } // NKikimr
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

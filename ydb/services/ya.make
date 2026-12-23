@@ -5,9 +5,11 @@ RECURSE(
     bridge
     cms
     config
+    database_management
     datastreams
     deprecated/persqueue_v0
     discovery
+    distributed_storage
     dynamic_config
     fq
     kesus

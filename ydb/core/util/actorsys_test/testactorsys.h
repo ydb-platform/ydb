@@ -62,7 +62,7 @@ class TTestActorSystem {
         }
 
         void AdjustClock(TInstant clock) {
-            *CurrentTimestampPtr = clock.MicroSeconds();
+            *CurrentTimestampPtr = (clock + Context->WallClockOffset).MicroSeconds();
             *CurrentMonotonicPtr = clock.MicroSeconds();
         }
 
@@ -131,6 +131,7 @@ class TTestActorSystem {
     const ui32 MaxNodeId;
     std::map<TInstant, std::deque<TScheduleItem>> ScheduleQ;
     TInstant Clock = TInstant::Zero();
+    TDuration WallClockOffset = TDuration::Zero();
     ui64 ActorLocalId = 1;
     std::unordered_map<TMailboxId, TMailboxInfo, THash<std::tuple<ui32, ui32, ui32>>> Mailboxes;
     TProgramShouldContinue ProgramShouldContinue;
@@ -209,6 +210,8 @@ public:
 public:
     std::function<bool(ui32, std::unique_ptr<IEventHandle>&)> FilterFunction;
     std::function<bool(ui32, std::unique_ptr<IEventHandle>&, ISchedulerCookie*, TInstant)> FilterEnqueue;
+    // Invoked for every new node actor system, including after StopNode.
+    std::function<void(ui32, TActorSystemSetup*)> SetupNodeSubSystems;
     IOutputStream *LogStream = &Cerr;
     std::function<TIntrusivePtr<TStateStorageInfo>(std::function<TActorId(ui32, ui32)>, ui32)> StateStorageInfoGenerator
         = [](std::function<TActorId(ui32, ui32)> generateId, ui32 stateStorageNodeId) {
@@ -331,6 +334,9 @@ public:
             }
         }
 
+        if (SetupNodeSubSystems) {
+            SetupNodeSubSystems(nodeId, setup.Get());
+        }
         info.AppData = std::move(MakeAppData());
         info.ActorSystem = std::make_unique<TActorSystem>(setup, info.AppData.get(), LoggerSettings_);
         info.MailboxTable = std::make_unique<TMailboxTable>();
@@ -635,6 +641,10 @@ public:
         GetNode(nodeId)->ActorSystem->RegisterLocalService(serviceId, actorId);
     }
 
+    void ReconnectNodes(ui32 nodeId, ui32 peerNodeId) {
+        InterconnectMock.Reconnect(nodeId, peerNodeId);
+    }
+
     bool HasImmediateEvents() const {
         for (const auto& [timestamp, items] : ScheduleQ) {
             if (!items.empty()) {
@@ -904,6 +914,10 @@ public:
     }
 
     TInstant GetClock() const { return Clock; }
+
+    // Shift actor wall time without changing the simulated scheduler clock.
+    void SetWallClockOffset(TDuration offset) { WallClockOffset = offset; }
+
     ui64 GetEventsProcessed() const { return EventsProcessed; }
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

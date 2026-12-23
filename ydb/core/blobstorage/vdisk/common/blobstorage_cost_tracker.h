@@ -7,11 +7,11 @@
 #include "vdisk_mongroups.h"
 #include "vdisk_performance_params.h"
 
-#include <library/cpp/bucket_quoter/bucket_quoter.h>
-#include <ydb/library/lockfree_bucket/lockfree_bucket.h>
-#include <util/system/compiler.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
-#include <ydb/core/util/light.h>
+#include <ydb/library/lockfree_bucket/light_bucket.h>
+
+#include <concepts>
+#include <type_traits>
 
 namespace NKikimr {
 
@@ -272,52 +272,56 @@ public:
     ui64 GetCost(const NPDisk::TEvChunkWrite& ev) const;
 };
 
-struct TFailTimer {
-    using TTime = TInstant;
-    static TTime Now() {
-        Y_FAIL();
-    }
-};
-
-template<class TBackupTimer = TFailTimer>
-struct TAppDataTimerMs {
-    using TTime = TInstant;
-    static constexpr ui64 Resolution = 1000ull; // milliseconds
-    static TTime Now() {
-        if (NKikimr::TAppData::TimeProvider) {
-            return NKikimr::TAppData::TimeProvider->Now();
-        } else {
-            return TBackupTimer::Now();
-        }
-    }
-    static ui64 Duration(TTime from, TTime to) {
-        return (to - from).MilliSeconds();
-    }
-};
-
 using TBsCostModelErasureNone = TBsCostModelBase;
 class TBsCostModelMirror3dc;
 class TBsCostModel4Plus2Block;
 class TBsCostModelMirror3of4;
 
+template<class TEvent>
+concept CReadDiskOperation =
+    std::same_as<std::decay_t<TEvent>, TEvBlobStorage::TEvVGet>
+    || std::same_as<std::decay_t<TEvent>, TEvBlobStorage::TEvVGetBlock>
+    || std::same_as<std::decay_t<TEvent>, TEvBlobStorage::TEvVGetBarrier>
+    || std::same_as<std::decay_t<TEvent>, NPDisk::TEvChunkRead>;
+
+template<class TEvent>
+concept CWriteDiskOperation =
+    std::same_as<std::decay_t<TEvent>, TEvBlobStorage::TEvVBlock>
+    || std::same_as<std::decay_t<TEvent>, TEvBlobStorage::TEvVCollectGarbage>
+    || std::same_as<std::decay_t<TEvent>, TEvBlobStorage::TEvVPut>
+    || std::same_as<std::decay_t<TEvent>, TEvBlobStorage::TEvVMultiPut>
+    || std::same_as<std::decay_t<TEvent>, TEvBlobStorage::TEvVPatchStart>
+    || std::same_as<std::decay_t<TEvent>, TEvBlobStorage::TEvVPatchDiff>
+    || std::same_as<std::decay_t<TEvent>, TEvBlobStorage::TEvVPatchXorDiff>
+    || std::same_as<std::decay_t<TEvent>, TEvBlobStorage::TEvVMovedPatch>
+    || std::same_as<std::decay_t<TEvent>, NPDisk::TEvChunkWrite>;
+
+template<class TEvent>
+concept CDiskOperation = CReadDiskOperation<TEvent> || CWriteDiskOperation<TEvent>;
+
 class TBsCostTracker {
 private:
+    template<CReadDiskOperation TEvent>
+    NMonGroup::TCostTrackerGroup::TDiskCostGroup& GetDiskCostGroup() {
+        return MonGroup->ReadDiskCost;
+    }
+
+    template<CWriteDiskOperation TEvent>
+    NMonGroup::TCostTrackerGroup::TDiskCostGroup& GetDiskCostGroup() {
+        return MonGroup->WriteDiskCost;
+    }
+
     TBlobStorageGroupType GroupType;
     std::unique_ptr<TBsCostModelBase> CostModel;
-    TIntrusivePtr<::NMonitoring::TDynamicCounters> CostCounters;
     std::shared_ptr<NMonGroup::TCostTrackerGroup> MonGroup;
-
-    const double BucketRelativeMinimum = 2;
-    std::atomic<i64> BucketUpperLimit = 1'000'000'000;  // 10^9 nsec
-    std::atomic<i64> BucketLowerLimit = 1'000'000'000 * -BucketRelativeMinimum;
-    std::atomic<ui64> DiskTimeAvailable = 1'000'000'000;
-
-    TLockFreeBucket<TAppDataTimerMs<TInstantTimerMs>> Bucket;
-    TLight BurstDetector;
-    std::atomic<ui64> SeqnoBurstDetector = 0;
 
     TControlWrapper BurstThresholdNs;
     TControlWrapper DiskTimeAvailableScale;
+    TLockFreeLightBucket Bucket;
+
+    // Only the burst-counter publisher updates these totals.
+    ui64 PublishedGreenMs = 0;
+    ui64 PublishedRedMs = 0;
 
 public:
     TBsCostTracker(const TBlobStorageGroupType& groupType, NPDisk::EDeviceType diskType,
@@ -342,80 +346,60 @@ public:
         }
     }
 
-    void CountRequest(ui64 cost) {
-        i64 bucketCapacity = GetDiskTimeAvailableScale() * BurstThresholdNs;
-        BucketUpperLimit.store(bucketCapacity);
-        BucketLowerLimit.store(bucketCapacity * -BucketRelativeMinimum);
-        Bucket.FillAndTake(cost);
-        BurstDetector.Set(Bucket.IsEmpty(), SeqnoBurstDetector.fetch_add(1));
-    }
-
-    void UpdatePDiskParameters(ui32 numSlots, ui32 expectedSlotCount) {
-        ui64 totalTime = 1'000'000'000 * GetDiskTimeAvailableScale();
-        ui64 diskTimeAvailable = totalTime / numSlots;
-        DiskTimeAvailable.store(diskTimeAvailable);
-        MonGroup->DiskTimeAvailableCtr() = diskTimeAvailable;
-
-        if (expectedSlotCount > 0) {
-            ui64 diskTimeFairShare = totalTime / expectedSlotCount;
-            MonGroup->DiskTimeFairShareNs() = diskTimeFairShare;
-        }
-    }
+    void CountRequest(ui64 cost);
+    void UpdatePDiskParameters(ui32 numOwners, ui32 expectedSlotCount);
+    void PublishBurstCounters();
 
 public:
-    template<class TEvent>
+    template<CDiskOperation TEvent>
     void CountUserRequest(const TEvent& ev) {
         ui64 cost = GetCost(ev);
-        MonGroup->UserDiskCost() += cost;
+        GetDiskCostGroup<TEvent>().UserDiskCost() += cost;
         CountRequest(cost);
     }
 
+    template<CDiskOperation TEvent>
     void CountUserCost(ui64 cost) {
-        MonGroup->UserDiskCost() += cost;
+        GetDiskCostGroup<TEvent>().UserDiskCost() += cost;
         CountRequest(cost);
     }
 
-    template<class TEvent>
+    template<CDiskOperation TEvent>
     void CountCompactionRequest(const TEvent& ev) {
         ui64 cost = GetCost(ev);
-        MonGroup->CompactionDiskCost() += cost;
+        GetDiskCostGroup<TEvent>().CompactionDiskCost() += cost;
         CountRequest(cost);
     }
 
-    template<class TEvent>
+    template<CDiskOperation TEvent>
     void CountScrubRequest(const TEvent& ev) {
         ui64 cost = GetCost(ev);
-        MonGroup->ScrubDiskCost() += cost;
+        GetDiskCostGroup<TEvent>().ScrubDiskCost() += cost;
         CountRequest(cost);
     }
 
-    template<class TEvent>
+    template<CReadDiskOperation TEvent>
     void CountDefragRequest(const TEvent& ev) {
         ui64 cost = GetCost(ev);
-        MonGroup->DefragDiskCost() += cost;
+        GetDiskCostGroup<TEvent>().DefragDiskCost() += cost;
         CountRequest(cost);
     }
 
-    template<class TEvent>
+    template<CDiskOperation TEvent>
     void CountInternalRequest(const TEvent& ev) {
         ui64 cost = GetCost(ev);
-        MonGroup->InternalDiskCost() += cost;
+        GetDiskCostGroup<TEvent>().InternalDiskCost() += cost;
         CountRequest(cost);
     }
 
+    template<CDiskOperation TEvent>
     void CountInternalCost(ui64 cost) {
-        MonGroup->InternalDiskCost() += cost;
+        GetDiskCostGroup<TEvent>().InternalDiskCost() += cost;
         CountRequest(cost);
-    }
-
-    void CountPDiskResponse() {
-        BurstDetector.Set(Bucket.IsEmpty(), SeqnoBurstDetector.fetch_add(1));
     }
 
 private:
-    float GetDiskTimeAvailableScale() {
-        return 0.001 * DiskTimeAvailableScale;
-    }
+    ui64 GetBucketCapacity() const;
 };
 
 } // NKikimr

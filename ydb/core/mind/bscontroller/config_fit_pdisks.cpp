@@ -1,5 +1,7 @@
 #include "config.h"
 
+#include <ydb/core/util/pb.h>
+
 #include <util/generic/string.h>
 #include <util/system/types.h>
 
@@ -104,15 +106,11 @@ namespace NKikimr {
                     }
                 }
                 // run ExtractConfig as the very last step
-                const ui32 oldSlotSizeInUnits = pdiskInfo->SlotSizeInUnits;
-                const bool oldHasFixedSlotSize = pdiskInfo->GetEffectiveExpectedSlotSize() != 0;
+                const ui32 oldSlotSizeInUnits = pdiskInfo->GetEffectiveSlotSizeInUnits();
                 pdiskInfo->ExtractConfig(defaultMaxSlots);
-                // NumActiveSlots is a sum of owner weights, so it must be recomputed when the
-                // config change affects the weight inputs: SlotSizeInUnits or the effective
-                // expected slot size being set/unset
-                if (pdiskInfo->SlotSizeInUnits != oldSlotSizeInUnits ||
-                        (pdiskInfo->GetEffectiveExpectedSlotSize() != 0) != oldHasFixedSlotSize) {
-                    pdiskInfo->NumActiveSlots = pdiskInfo->ComputeNumActiveSlots([&](TGroupId groupId) {
+                // Slot weights depend on SlotSizeInUnits, independently of quota calculation.
+                if (pdiskInfo->GetEffectiveSlotSizeInUnits() != oldSlotSizeInUnits) {
+                    pdiskInfo->NumActiveDynamicSlots = pdiskInfo->ComputeNumActiveDynamicSlots([&](TGroupId groupId) {
                         return state.Groups.Find(groupId);
                     });
                 }

@@ -7,6 +7,7 @@
 
 #include <library/cpp/json/writer/json_value.h>
 
+#include <functional>
 #include <optional>
 #include <utility>
 #include <util/generic/hash.h>
@@ -28,6 +29,8 @@ class IFunctionRegistry;
 
 namespace NKikimr::NKqp {
 
+class TCompileTrace;
+
 class TRBOContext {
 public:
     TRBOContext(NOpt::TKqpOptimizeContext& kqpCtx, NYql::TExprContext& ctx, NYql::TTypeAnnotationContext& typeCtx,
@@ -36,6 +39,8 @@ public:
     bool NeedToLog() const {
         return TraceLog.NeedToLog();
     }
+
+    TCompileTrace* GetCompileTrace() const;
 
     template <typename TEnricher>
     void EnrichRuleLog(TEnricher&& enricher) {
@@ -63,4 +68,11 @@ public:
     TRBOTraceLog TraceLog;
 };
 
+namespace NTesting {
+
+// Cache service tests inject optimizer outcomes and races in a single-threaded runtime.
+using TRboCacheHook = std::function<void(const TOptimizerInput&, TOptimizerCacheOutput&)>;
+inline thread_local const TRboCacheHook* RboCacheHook = nullptr;
+
+} // namespace NTesting
 } // namespace NKikimr::NKqp

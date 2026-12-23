@@ -1,9 +1,12 @@
+#include <google/protobuf/util/message_differencer.h>
+#include <ydb/core/base/services/blobstorage_service_id.h>
 #include "events.h"
 #include "nbs_dbg_like_load_service.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/blobstorage.h>
 #include <ydb/core/base/domain.h>
+#include <ydb/core/base/storage_pool_kinds.h>
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/services/blobstorage_service_id.h>
@@ -15,6 +18,8 @@
 #include <ydb/core/protos/load_test.pb.h>
 #include <ydb/core/protos/tablet.pb.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+
+#include <ydb/public/lib/base/msgbus.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
@@ -35,12 +40,9 @@
 #include <util/string/strip.h>
 #include <util/generic/algorithm.h>
 
-namespace NKikimr::NNbsDbgLike {
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_LOAD_TEST
 
-#define LOG_E(stream) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] " << stream)
-#define LOG_N(stream) LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] " << stream)
-#define LOG_I(stream) LOG_INFO_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] " << stream)
-#define LOG_D(stream) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] " << stream)
+namespace NKikimr::NNbsDbgLike {
 
 namespace {
 
@@ -80,9 +82,33 @@ TString NbsTabletHtmlEscape(TStringBuf in) {
 
 struct TNbsHiveListAccumRow {
     NKikimrHive::TTabletInfo Hive;
+    NKikimr::TEvNbsLoadTabletGetSummaryResult Summary;
+    std::vector<TString> ChannelPools;
     TString PoolCell = "-";
     TString NumDbgCell = "-";
 };
+
+// Storage info contains the assigned pools. Channel history in HiveInfo does not.
+bool ExtractChannelPools(const NKikimrHive::TEvGetTabletStorageInfoResult& result,
+    ui64 tabletId, std::vector<TString>& pools)
+{
+    if (result.GetTabletID() != tabletId || result.GetStatus() != NKikimrProto::OK
+        || !result.HasInfo() || result.GetInfo().GetTabletID() != tabletId) {
+        return false;
+    }
+    std::vector<std::pair<ui32, TString>> ordered;
+    for (const auto& channel : result.GetInfo().GetChannels()) {
+        ordered.emplace_back(channel.GetChannel(), channel.GetStoragePool());
+    }
+    Sort(ordered.begin(), ordered.end());
+    if (ordered.empty()) { return false; }
+    for (ui32 index = 0; index < ordered.size(); ++index) {
+        if (ordered[index].first != index || ordered[index].second.empty()) { return false; }
+    }
+    pools.clear();
+    for (const auto& [channel, pool] : ordered) { pools.push_back(pool); }
+    return true;
+}
 
 class TNbsLoadTabletListPageActor : public TActorBootstrapped<TNbsLoadTabletListPageActor> {
 public:
@@ -95,9 +121,13 @@ public:
         , HttpRequestId(httpRequestId)
     {}
 
+    TNbsLoadTabletListPageActor(const NKikimrClient::TNbsDbgLikeLoadControl& request, TActorId parent, ui64 cookie,
+            TDuration timeout)
+        : ControlCookie(cookie), Typed(true), ControlRequest(request), Timeout(timeout), Parent(parent) {}
+
     void Bootstrap() {
         Become(&TThis::StateWork);
-        Schedule(TDuration::Seconds(45), new TEvents::TEvWakeup);
+        Schedule(Timeout, new TEvents::TEvWakeup);
         ResolveTenantDomainAndProceed();
     }
 
@@ -124,7 +154,7 @@ private:
             HiveTabletId = *domainsInfo->HiveTabletId;
             DomainSchemeShard = domainsInfo->Domain->SchemeRoot;
             DomainPathId = 1;
-            FilterByObjectDomain = false;
+            FilterByObjectDomain = Typed;
             OpenHivePipe();
             return;
         }
@@ -176,6 +206,7 @@ private:
     }
 
     void FinishError(const TString& msg) {
+        ControlError = msg;
         TStringStream html;
         html << "<div class='alert alert-danger'>" << NbsTabletHtmlEscape(msg) << "</div>";
         SendDone(html.Str());
@@ -190,6 +221,23 @@ private:
             NTabletPipe::CloseClient(SelfId(), SummaryPipe);
             SummaryPipe = {};
         }
+        if (Typed) {
+            auto response = std::make_unique<TEvLoad::TEvNbsDbgLikeLoadControlResponse>();
+            auto& r = response->Record;
+            r.SetStatus(ControlError.empty() ? NMsgBusProxy::MSTATUS_OK : NMsgBusProxy::MSTATUS_ERROR);
+            r.SetError(ControlError);
+            for (const auto& row : Accum) {
+                auto* tablet = r.AddTablets();
+                tablet->SetTabletId(row.Hive.GetTabletID());
+                tablet->SetOwnerIndex(row.Hive.GetTabletOwner().GetOwnerIdx());
+                tablet->SetNodeId(row.Hive.GetNodeID());
+                *tablet->MutableSummary() = row.Summary;
+                for (const auto& pool : row.ChannelPools) { tablet->AddChannelPools(pool); }
+            }
+            Send(Parent, response.release(), 0, ControlCookie);
+            PassAway();
+            return;
+        }
         auto ev = std::make_unique<TEvLoad::TEvNbsTabletListPageReady>();
         ev->HttpRequestId = HttpRequestId;
         ev->HtmlFragment = html;
@@ -198,6 +246,9 @@ private:
     }
 
     void FinalizeTableHtml() {
+        if (Typed) {
+            return SendDone({});
+        }
         Sort(Accum.begin(), Accum.end(), [](const TNbsHiveListAccumRow& a, const TNbsHiveListAccumRow& b) {
             const ui64 oa = a.Hive.GetTabletOwner().GetOwnerIdx();
             const ui64 ob = b.Hive.GetTabletOwner().GetOwnerIdx();
@@ -273,7 +324,8 @@ private:
 
     void ProceedSummary() {
         while (SummaryIndex < Accum.size()) {
-            if (!ShouldQuerySummary(Accum[SummaryIndex].Hive)) {
+            if ((Typed && ControlRequest.GetOperation() == NKikimrClient::TNbsDbgLikeLoadControl_EOperation_DELETE)
+                || !ShouldQuerySummary(Accum[SummaryIndex].Hive)) {
                 ++SummaryIndex;
                 continue;
             }
@@ -282,7 +334,18 @@ private:
             SummaryPipe = Register(NTabletPipe::CreateClient(SelfId(), SummaryTabletId, pipeConfig));
             return;
         }
+        if (Typed && (ControlRequest.GetOperation() == NKikimrClient::TNbsDbgLikeLoadControl::LIST
+            || ControlRequest.GetOperation() == NKikimrClient::TNbsDbgLikeLoadControl::DESCRIBE)) {
+            SummaryIndex = 0;
+            return ProceedStorageInfo();
+        }
         FinalizeTableHtml();
+    }
+
+    void ProceedStorageInfo() {
+        if (SummaryIndex >= Accum.size()) { return FinalizeTableHtml(); }
+        NTabletPipe::SendData(SelfId(), HivePipe,
+            new TEvHive::TEvGetTabletStorageInfo(Accum[SummaryIndex].Hive.GetTabletID()));
     }
 
     STRICT_STFUNC(StateWork,
@@ -290,6 +353,8 @@ private:
         hFunc(TEvTabletPipe::TEvClientConnected, HandlePipeConnected)
         hFunc(TEvTabletPipe::TEvClientDestroyed, HandlePipeDestroyed)
         hFunc(TEvHive::TEvResponseHiveInfo, HandleHiveInfo)
+        hFunc(TEvHive::TEvGetTabletStorageInfoResult, HandleStorageInfo)
+        hFunc(TEvHive::TEvGetTabletStorageInfoRegistered, HandleStorageRegistered)
         hFunc(TEvLoad::TEvNbsLoadTabletGetSummaryResult, HandleSummaryResult)
         hFunc(TEvents::TEvWakeup, HandleTimeout)
     )
@@ -360,6 +425,7 @@ private:
             if (t.GetTabletType() != NKikimrTabletBase::TTabletTypes::NbsLoadTablet) {
                 continue;
             }
+            if (Typed && !MatchesControlRequest(t)) { continue; }
             TNbsHiveListAccumRow row;
             row.Hive = t;
             Accum.push_back(std::move(row));
@@ -368,9 +434,26 @@ private:
         ProceedSummary();
     }
 
+    bool MatchesControlRequest(const NKikimrHive::TTabletInfo& tablet) const {
+        const auto op = ControlRequest.GetOperation();
+        if (op == NKikimrClient::TNbsDbgLikeLoadControl::LIST) { return true; }
+        if (op == NKikimrClient::TNbsDbgLikeLoadControl::START) {
+            const auto& load = ControlRequest.GetLoad().GetNbsDbgLikeLoad();
+            if (load.GetNbsDbgLikeTabletId() == tablet.GetTabletID()) { return true; }
+            for (const auto& target : load.GetTargets()) {
+                if (target.GetTabletId() == tablet.GetTabletID()) { return true; }
+            }
+            return false;
+        }
+        return (ControlRequest.HasTabletId() && ControlRequest.GetTabletId() == tablet.GetTabletID())
+            || (ControlRequest.HasOwnerIndex()
+                && ControlRequest.GetOwnerIndex() == tablet.GetTabletOwner().GetOwnerIdx());
+    }
+
     void HandleSummaryResult(TEvLoad::TEvNbsLoadTabletGetSummaryResult::TPtr& ev) {
         const auto& r = ev->Get()->Record;
         if (SummaryIndex < Accum.size() && Accum[SummaryIndex].Hive.GetTabletID() == SummaryTabletId) {
+            Accum[SummaryIndex].Summary = r;
             if (r.GetStatus() == NBSLT_OK) {
                 TStringStream pools;
                 pools << r.GetDDiskPoolName();
@@ -384,13 +467,47 @@ private:
         }
         if (SummaryPipe) {
             NTabletPipe::CloseClient(SelfId(), SummaryPipe);
+            SummaryPipe = {};
         }
+        ++SummaryIndex;
+        ProceedSummary();
     }
 
-    void HandleTimeout(TEvents::TEvWakeup::TPtr&) {
-        FinishError("tablet list request timed out");
+    void HandleStorageRegistered(TEvHive::TEvGetTabletStorageInfoRegistered::TPtr& ev) {
+        if (SummaryIndex < Accum.size()
+            && ev->Get()->Record.GetTabletID() != Accum[SummaryIndex].Hive.GetTabletID()) {
+            return FinishError("storage information tablet identity mismatch");
+        }
+        // Hive sends the final result after group assignment.
     }
 
+    void HandleStorageInfo(TEvHive::TEvGetTabletStorageInfoResult::TPtr& ev) {
+        if (SummaryIndex >= Accum.size()) { return; }
+        auto& row = Accum[SummaryIndex];
+        if (ev->Get()->Record.GetTabletID() != row.Hive.GetTabletID()) {
+            return FinishError("storage information tablet identity mismatch");
+        }
+        if (!ExtractChannelPools(ev->Get()->Record, row.Hive.GetTabletID(), row.ChannelPools)) {
+            if (ev->Get()->Record.GetStatus() == NKikimrProto::OK) {
+                Schedule(TDuration::MilliSeconds(200), new TEvents::TEvWakeup(1));
+                return;
+            }
+            return FinishError("tablet channel storage information unavailable");
+        }
+        ++SummaryIndex;
+        ProceedStorageInfo();
+    }
+
+    void HandleTimeout(TEvents::TEvWakeup::TPtr& ev) {
+        if (ev->Get()->Tag == 1) { return ProceedStorageInfo(); }
+        FinishError("tablet list or channel assignment deadline expired");
+    }
+
+    ui64 ControlCookie = 0;
+    bool Typed = false;
+    NKikimrClient::TNbsDbgLikeLoadControl ControlRequest;
+    TString ControlError;
+    TDuration Timeout = NbsDbgLikeListControlTimeout;
     TActorId Parent;
     ui32 HttpRequestId = 0;
 
@@ -447,15 +564,37 @@ public:
         , StoragePoolNames(SplitStoragePools(storagePoolsText))
     {}
 
+    TNbsLoadTabletRequestActor(const NKikimrClient::TNbsDbgLikeLoadControl& request, TActorId origin, ui64 cookie)
+        : Op(request.GetOperation() == NKikimrClient::TNbsDbgLikeLoadControl::CREATE ? EOp::Create : EOp::Delete)
+        , OwnerIdx(request.GetOwnerIndex())
+        , Origin(origin)
+        , SubRequestId(0)
+        , StoragePoolNames(request.GetAllocation().GetTabletStoragePools().begin(), request.GetAllocation().GetTabletStoragePools().end())
+        , Typed(true)
+        , ControlCookie(cookie)
+        , Allocation(request.GetAllocation())
+    {}
+
     void Bootstrap() {
         Become(&TThis::StateWork);
 
         const TDuration timeout = kHelperBaseTimeout;
         Schedule(timeout, new TEvents::TEvWakeup);
-        LOG_I("Bootstrap Op# " << OpName(Op)
-            << " OwnerIdx# " << OwnerIdx
-            << " Timeout# " << timeout
-            << " Origin# " << Origin);
+        YDB_LOG_INFO("[NbsLoadTabletHttp] Bootstrap",
+            {"op", OpName(Op)},
+            {"ownerIdx", OwnerIdx},
+            {"timeout", timeout},
+            {"origin", Origin});
+        if (Op == EOp::Create) {
+            if (!Typed && !google::protobuf::TextFormat::ParseFromString(ConfigText, &Allocation)) {
+                return ReplyError(400, "failed to parse AllocConfig text-proto");
+            }
+            if (!Allocation.GetNumDirectBlockGroups() || !Allocation.GetTargetNumVChunks()
+                || !Allocation.GetVChunkSizeBytes() || Allocation.GetVChunkSizeBytes() % 4096
+                || Allocation.GetHostsPerDbg() < 3 || Allocation.GetHostsPerDbg() > 5) {
+                return ReplyError(400, "invalid allocation geometry");
+            }
+        }
         ResolveTenantDomainAndProceed();
     }
 
@@ -488,10 +627,12 @@ private:
             for (const auto& [poolName, _] : domainsInfo->Domain->StoragePoolTypes) {
                 TenantStoragePools.push_back(poolName);
             }
-            LOG_D("Resolved root domain for Op# " << OpName(Op)
-                << " Tenant# " << (TenantName.empty() ? "<root>" : TenantName)
-                << " HiveTabletId# " << HiveTabletId
-                << " Domain# " << DomainSchemeShard << ":" << DomainPathId);
+            YDB_LOG_DEBUG("[NbsLoadTabletHttp] Resolved root domain",
+                {"op", OpName(Op)},
+                {"tenant", (TenantName.empty() ? "<root>" : TenantName)},
+                {"hiveTabletId", HiveTabletId},
+                {"domain", DomainSchemeShard},
+                {"domainPathId", DomainPathId});
             OpenHivePipeAndSendRequest();
             return;
         }
@@ -502,8 +643,9 @@ private:
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
         entry.Path = SplitPath(TenantName);
 
-        LOG_D("Resolving tenant domain Op# " << OpName(Op)
-            << " Tenant# " << TenantName);
+        YDB_LOG_DEBUG("[NbsLoadTabletHttp] Resolving tenant domain",
+            {"op", OpName(Op)},
+            {"tenant", TenantName});
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
     }
 
@@ -544,10 +686,12 @@ private:
                 TenantStoragePools.push_back(pool.GetName());
             }
         }
-        LOG_D("Resolved tenant domain for Op# " << OpName(Op)
-            << " Tenant# " << TenantName
-            << " HiveTabletId# " << HiveTabletId
-            << " Domain# " << DomainSchemeShard << ":" << DomainPathId);
+        YDB_LOG_DEBUG("[NbsLoadTabletHttp] Resolved tenant domain",
+            {"op", OpName(Op)},
+            {"tenant", TenantName},
+            {"hiveTabletId", HiveTabletId},
+            {"domain", DomainSchemeShard},
+            {"domainPathId", DomainPathId});
         OpenHivePipeAndSendRequest();
     }
 
@@ -555,11 +699,21 @@ private:
         NTabletPipe::TClientConfig pipeConfig{
             .RetryPolicy = {.RetryLimitCount = kPipeRetryLimit}};
         HivePipe = Register(NTabletPipe::CreateClient(SelfId(), HiveTabletId, pipeConfig));
-        LOG_D("Opened Hive pipe Op# " << OpName(Op)
-            << " Tenant# " << (TenantName.empty() ? "<root>" : TenantName)
-            << " HiveTabletId# " << HiveTabletId
-            << " HivePipe# " << HivePipe);
+        YDB_LOG_DEBUG("[NbsLoadTabletHttp] Opened Hive pipe",
+            {"op", OpName(Op)},
+            {"tenant", (TenantName.empty() ? "<root>" : TenantName)},
+            {"hiveTabletId", HiveTabletId},
+            {"hivePipe", HivePipe});
 
+        if (Typed) {
+            if (Op == EOp::Create && EffectivePools().empty()) {
+                return ReplyError(400, "explicit TabletStoragePools required when database has no default channel pools");
+            }
+            auto request = std::make_unique<TEvHive::TEvRequestHiveInfo>();
+            request->Record.SetTabletType(NKikimrTabletBase::TTabletTypes::NbsLoadTablet);
+            NTabletPipe::SendData(SelfId(), HivePipe, request.release());
+            return;
+        }
         switch (Op) {
             case EOp::Create:
                 SendCreate();
@@ -570,10 +724,108 @@ private:
         }
     }
 
+    void HandleHiveInfo(TEvHive::TEvResponseHiveInfo::TPtr& ev) {
+        if (ev->Get()->Record.HasForwardRequest()) {
+            return ReplyError(409, "Hive forwarded lifecycle lookup");
+        }
+        for (const auto& tablet : ev->Get()->Record.GetTablets()) {
+            if (tablet.GetFollowerID() || tablet.GetTabletOwner().GetOwner() != kLoadOwner
+                || tablet.GetTabletOwner().GetOwnerIdx() != OwnerIdx) {
+                continue;
+            }
+            TabletId = tablet.GetTabletID();
+            if (tablet.GetObjectDomain().GetSchemeShard() != DomainSchemeShard
+                || tablet.GetObjectDomain().GetPathId() != DomainPathId) {
+                return ReplyError(409, "owner index belongs to a different database");
+            }
+            if (Op == EOp::Create) {
+                Existing = true;
+                return RequestStorageInfo();
+            }
+            OpenTabletPipe();
+            return;
+        }
+        if (Op == EOp::Delete) {
+            return ReplyOk("tablet already absent");
+        }
+        SendCreate();
+    }
+
+    std::vector<TString> EffectivePools() const {
+        auto pools = StoragePoolNames;
+        if (pools.empty() && !TenantStoragePools.empty()) {
+            for (ui32 i = 0; i < kDefaultChannelCount; ++i) {
+                pools.push_back(TenantStoragePools[i % TenantStoragePools.size()]);
+            }
+        }
+        return pools;
+    }
+
+    void RequestStorageInfo() {
+        WaitingForStorageInfo = true;
+        NTabletPipe::SendData(SelfId(), HivePipe, new TEvHive::TEvGetTabletStorageInfo(TabletId));
+    }
+
+    void HandleStorageRegistered(TEvHive::TEvGetTabletStorageInfoRegistered::TPtr& ev) {
+        if (ev->Get()->Record.GetTabletID() != TabletId) {
+            ReplyError(409, "storage information tablet identity mismatch");
+        }
+        // Hive sends a final result after assignment; the helper deadline still applies.
+    }
+
+    void HandleStorageInfo(TEvHive::TEvGetTabletStorageInfoResult::TPtr& ev) {
+        const auto& result = ev->Get()->Record;
+        if (result.GetTabletID() != TabletId || (result.HasInfo() && result.GetInfo().GetTabletID() != TabletId)) {
+            return ReplyError(409, "storage information tablet identity mismatch");
+        }
+        std::vector<TString> actual;
+        if (!ExtractChannelPools(result, TabletId, actual)) {
+            if (result.GetStatus() == NKikimrProto::OK) {
+                Schedule(TDuration::MilliSeconds(200), new TEvents::TEvWakeup(1));
+                return;
+            }
+            return ReplyError(503, "tablet channel storage information unavailable");
+        }
+        if (actual != EffectivePools()) {
+            return ReplyError(409, "ordered channel storage pools conflict with existing tablet");
+        }
+        WaitingForStorageInfo = false;
+        OpenTabletPipe();
+    }
+
+    void HandleSummary(TEvLoad::TEvNbsLoadTabletGetSummaryResult::TPtr& ev) {
+        const auto& summary = ev->Get()->Record;
+        if (summary.HasAllocation()) {
+            auto actual = summary.GetAllocation();
+            auto expected = Allocation;
+            actual.ClearTabletId();
+            expected.ClearTabletId();
+            // The assigned channel pools were checked through storage info.
+            actual.ClearTabletStoragePools();
+            expected.ClearTabletStoragePools();
+            if (!google::protobuf::util::MessageDifferencer::Equivalent(actual, expected)) {
+                return ReplyError(409, "allocation conflicts with existing tablet");
+            }
+        }
+        if (summary.GetStatus() == NBSLT_NOT_INITIALIZED) {
+            Existing = false;
+            auto request = std::make_unique<TEvLoad::TEvNbsLoadTabletAllocateGroups>();
+            *request->Record.MutableAllocConfig() = Allocation;
+            NTabletPipe::SendData(SelfId(), TabletPipe, request.release());
+            return;
+        }
+        if (summary.GetStatus() != NBSLT_OK || !summary.HasAllocation()) {
+            return ReplyError(409, "existing tablet cannot report allocation; retry after readiness");
+        }
+        ReplyOk("matching tablet already exists");
+    }
+
     void SendCreate() {
-        LOG_D("Send create to Hive OwnerIdx# " << OwnerIdx
-            << " Tenant# " << (TenantName.empty() ? "<root>" : TenantName)
-            << " Domain# " << DomainSchemeShard << ":" << DomainPathId);
+        YDB_LOG_DEBUG("[NbsLoadTabletHttp] Send create to Hive",
+            {"ownerIdx", OwnerIdx},
+            {"tenant", (TenantName.empty() ? "<root>" : TenantName)},
+            {"domain", DomainSchemeShard},
+            {"domainPathId", DomainPathId});
         auto req = std::make_unique<TEvHive::TEvCreateTablet>();
         auto& rec = req->Record;
         rec.SetOwner(kLoadOwner);
@@ -583,13 +835,15 @@ private:
         auto* domain = rec.AddAllowedDomains();
         domain->SetSchemeShard(DomainSchemeShard);
         domain->SetPathId(DomainPathId);
+        if (Typed) { *rec.MutableObjectDomain() = *domain; }
         std::vector<TString> effectivePoolNames = StoragePoolNames;
         if (effectivePoolNames.empty() && !TenantStoragePools.empty()) {
             for (ui32 i = 0; i < kDefaultChannelCount; ++i) {
                 effectivePoolNames.push_back(TenantStoragePools[i % TenantStoragePools.size()]);
             }
-            LOG_D("Using tenant storage pools for create OwnerIdx# " << OwnerIdx
-                << " Pools# " << JoinSeq(",", effectivePoolNames));
+            YDB_LOG_DEBUG("[NbsLoadTabletHttp] Using tenant storage pools for create",
+                {"ownerIdx", OwnerIdx},
+                {"pools", JoinSeq(",", effectivePoolNames)});
         }
         if (effectivePoolNames.empty()) {
             // Last-resort fallback: let Hive pick default bindings.
@@ -604,10 +858,12 @@ private:
     }
 
     void SendLookup() {
-        LOG_D("Send lookup to Hive Op# " << OpName(Op)
-            << " OwnerIdx# " << OwnerIdx
-            << " Tenant# " << (TenantName.empty() ? "<root>" : TenantName)
-            << " Domain# " << DomainSchemeShard << ":" << DomainPathId);
+        YDB_LOG_DEBUG("[NbsLoadTabletHttp] Send lookup to Hive",
+            {"op", OpName(Op)},
+            {"ownerIdx", OwnerIdx},
+            {"tenant", (TenantName.empty() ? "<root>" : TenantName)},
+            {"domain", DomainSchemeShard},
+            {"domainPathId", DomainPathId});
         auto req = std::make_unique<TEvHive::TEvLookupTablet>();
         auto& rec = req->Record;
         rec.SetOwner(kLoadOwner);
@@ -618,13 +874,15 @@ private:
     void Handle(TEvHive::TEvCreateTabletReply::TPtr& ev) {
         const auto& rec = ev->Get()->Record;
         const auto status = rec.GetStatus();
-        LOG_D("Hive reply Op# " << OpName(Op)
-            << " Status# " << NKikimrProto::EReplyStatus_Name(status)
-            << " TabletId# " << rec.GetTabletID());
+        YDB_LOG_DEBUG("[NbsLoadTabletHttp] Hive reply",
+            {"op", OpName(Op)},
+            {"status", NKikimrProto::EReplyStatus_Name(status)},
+            {"tabletId", rec.GetTabletID()});
 
         // For Lookup (Run/Delete), Hive replies NODATA when the OwnerIdx is
         // unknown (hive_impl.cpp:2236-2245).
         if (Op != EOp::Create && status == NKikimrProto::NODATA) {
+            if (Typed) { return ReplyOk("tablet already absent"); }
             return ReplyError(404, "tablet not found in Hive");
         }
         if (status != NKikimrProto::OK && status != NKikimrProto::ALREADY) {
@@ -634,14 +892,19 @@ private:
         TabletId = rec.GetTabletID();
 
         if (Op == EOp::Create) {
+            if (Typed) {
+                WaitingForTabletCreation = false;
+                return RequestStorageInfo();
+            }
             if (status == NKikimrProto::ALREADY) {
                 // Tablet was previously created by Hive but we don't know whether
                 // its TEvNbsLoadTabletAllocateGroups succeeded. Bypass TEvTabletCreationResult
                 // (Hive only sends that on first boot) and try the idempotent
-                // tablet handler directly. Phase 1.2 spec §23.10 case 1.
+                // tablet handler directly.
                 WaitingForTabletCreation = false;
-                LOG_N("Tablet already exists OwnerIdx# " << OwnerIdx
-                    << " TabletId# " << TabletId);
+                YDB_LOG_NOTICE("[NbsLoadTabletHttp] Tablet already exists",
+                    {"ownerIdx", OwnerIdx},
+                    {"tabletId", TabletId});
                 OpenTabletPipe();
                 return;
             }
@@ -649,7 +912,8 @@ private:
             // back to this helper actor (e.g. routing nuances), so proceed
             // immediately with the idempotent tablet Create request.
             WaitingForTabletCreation = false;
-            LOG_D("Hive create OK, opening tablet pipe immediately TabletId# " << TabletId);
+            YDB_LOG_DEBUG("[NbsLoadTabletHttp] Hive create OK, opening tablet pipe immediately",
+                {"tabletId", TabletId});
             OpenTabletPipe();
             return;
         }
@@ -660,8 +924,9 @@ private:
 
     void Handle(TEvHive::TEvTabletCreationResult::TPtr& ev) {
         if (Op != EOp::Create || !WaitingForTabletCreation) {
-            LOG_D("Ignoring late tablet creation result Op# " << OpName(Op)
-                << " WaitingForTabletCreation# " << (WaitingForTabletCreation ? "true" : "false"));
+            YDB_LOG_DEBUG("[NbsLoadTabletHttp] Ignoring late tablet creation result",
+                {"op", OpName(Op)},
+                {"waitingForTabletCreation", (WaitingForTabletCreation ? "true" : "false")});
             return;
         }
         const auto& rec = ev->Get()->Record;
@@ -670,8 +935,9 @@ private:
                 << NKikimrProto::EReplyStatus_Name(rec.GetStatus()));
         }
         WaitingForTabletCreation = false;
-        LOG_N("Tablet created successfully OwnerIdx# " << OwnerIdx
-            << " TabletId# " << TabletId);
+        YDB_LOG_NOTICE("[NbsLoadTabletHttp] Tablet created successfully",
+            {"ownerIdx", OwnerIdx},
+            {"tabletId", TabletId});
         OpenTabletPipe();
     }
 
@@ -679,24 +945,27 @@ private:
         NTabletPipe::TClientConfig pipeConfig{
             .RetryPolicy = {.RetryLimitCount = kPipeRetryLimit}};
         TabletPipe = Register(NTabletPipe::CreateClient(SelfId(), TabletId, pipeConfig));
-        LOG_D("Opened tablet pipe Op# " << OpName(Op)
-            << " TabletId# " << TabletId
-            << " TabletPipe# " << TabletPipe);
+        YDB_LOG_DEBUG("[NbsLoadTabletHttp] Opened tablet pipe",
+            {"op", OpName(Op)},
+            {"tabletId", TabletId},
+            {"tabletPipe", TabletPipe});
+        if (Typed && Existing) {
+            NTabletPipe::SendData(SelfId(), TabletPipe, new TEvLoad::TEvNbsLoadTabletGetSummary);
+            return;
+        }
         switch (Op) {
             case EOp::Create: {
                 auto ev = std::make_unique<TEvLoad::TEvNbsLoadTabletAllocateGroups>();
-                NKikimr::TEvLoadTestRequest::TNbsDbgLikeLoad::TAllocConfig cfg;
-                if (!google::protobuf::TextFormat::ParseFromString(ConfigText, &cfg)) {
-                    return ReplyError(400, "failed to parse AllocConfig text-proto");
-                }
-                *ev->Record.MutableAllocConfig() = std::move(cfg);
-                LOG_D("Dispatch tablet create request TabletId# " << TabletId);
+                *ev->Record.MutableAllocConfig() = Allocation;
+                YDB_LOG_DEBUG("[NbsLoadTabletHttp] Dispatch tablet create request",
+                    {"tabletId", TabletId});
                 NTabletPipe::SendData(SelfId(), TabletPipe, ev.release());
                 break;
             }
             case EOp::Delete: {
                 auto ev = std::make_unique<TEvLoad::TEvNbsLoadTabletDelete>();
-                LOG_D("Dispatch tablet delete request TabletId# " << TabletId);
+                YDB_LOG_DEBUG("[NbsLoadTabletHttp] Dispatch tablet delete request",
+                    {"tabletId", TabletId});
                 NTabletPipe::SendData(SelfId(), TabletPipe, ev.release());
                 break;
             }
@@ -706,11 +975,17 @@ private:
     void Handle(TEvLoad::TEvNbsLoadTabletAllocateGroupsResult::TPtr& ev) {
         const auto& rec = ev->Get()->Record;
         if (rec.GetStatus() == NBSLT_OK) {
-            LOG_N("Tablet create completed TabletId# " << TabletId);
+            YDB_LOG_NOTICE("[NbsLoadTabletHttp] Tablet create completed",
+                {"tabletId", TabletId});
             return ReplyOk("Tablet created");
         }
+        if (Typed && rec.GetStatus() == NBSLT_ALREADY_INITIALIZED) {
+            NTabletPipe::SendData(SelfId(), TabletPipe, new TEvLoad::TEvNbsLoadTabletGetSummary);
+            return;
+        }
         if (rec.GetStatus() == NBSLT_ALREADY_INITIALIZED) {
-            LOG_N("Tablet already initialized TabletId# " << TabletId);
+            YDB_LOG_NOTICE("[NbsLoadTabletHttp] Tablet already initialized",
+                {"tabletId", TabletId});
             return ReplyAlready("Tablet was already initialized");
         }
         ReplyError(409, TStringBuilder()
@@ -726,7 +1001,8 @@ private:
                 << " " << rec.GetErrorReason());
         }
         // Now ask Hive to delete the tablet.
-        LOG_D("Tablet delete acknowledged, requesting Hive delete TabletId# " << TabletId);
+        YDB_LOG_DEBUG("[NbsLoadTabletHttp] Tablet delete acknowledged, requesting Hive delete",
+            {"tabletId", TabletId});
         auto del = std::make_unique<TEvHive::TEvDeleteTablet>();
         auto& rec2 = del->Record;
         rec2.SetShardOwnerId(kLoadOwner);
@@ -740,8 +1016,9 @@ private:
             return ReplyError(500, TStringBuilder() << "Hive delete failed: "
                 << NKikimrProto::EReplyStatus_Name(rec.GetStatus()));
         }
-        LOG_N("Hive delete completed OwnerIdx# " << OwnerIdx
-            << " TabletId# " << TabletId);
+        YDB_LOG_NOTICE("[NbsLoadTabletHttp] Hive delete completed",
+            {"ownerIdx", OwnerIdx},
+            {"tabletId", TabletId});
         ReplyOk("Tablet deleted");
     }
 
@@ -755,11 +1032,13 @@ private:
 
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr&) {}
 
-    void HandleTimeout(TEvents::TEvWakeup::TPtr&) {
-        LOG_E("Operation timeout Op# " << OpName(Op)
-            << " OwnerIdx# " << OwnerIdx
-            << " TabletId# " << TabletId);
-        ReplyError(504, "operation timeout");
+    void HandleTimeout(TEvents::TEvWakeup::TPtr& ev) {
+        if (ev->Get()->Tag == 1) { return RequestStorageInfo(); }
+        YDB_LOG_ERROR("[NbsLoadTabletHttp] Operation timeout",
+            {"op", OpName(Op)},
+            {"ownerIdx", OwnerIdx},
+            {"tabletId", TabletId});
+        ReplyError(504, WaitingForStorageInfo ? "channel assignment deadline expired" : "operation timeout");
     }
 
     static TString FormatBytes(ui64 bytes) {
@@ -798,6 +1077,7 @@ private:
     }
 
     void ReplyOk(const TString& message) {
+        if (Typed) { return ReplyControl(NMsgBusProxy::MSTATUS_OK, {}); }
         TStringStream html;
         html << "<div class='alert alert-success'>"
              << "<strong>" << HtmlEscape(message) << "</strong>";
@@ -807,6 +1087,10 @@ private:
     }
 
     void ReplyAlready(const TString& message) {
+        if (Typed) {
+            return ReplyControl(NMsgBusProxy::MSTATUS_ERROR,
+                "allocation already exists; inspect and retry matching configuration");
+        }
         TStringStream html;
         html << "<div class='alert alert-warning'>"
              << "<strong>" << HtmlEscape(message) << "</strong>";
@@ -816,9 +1100,11 @@ private:
     }
 
     void ReplyError(ui32 httpStatus, const TString& msg) {
-        LOG_E("Reply error Op# " << OpName(Op)
-            << " HttpStatus# " << httpStatus
-            << " Reason# " << msg);
+        if (Typed) { return ReplyControl(NMsgBusProxy::MSTATUS_ERROR, msg); }
+        YDB_LOG_ERROR("[NbsLoadTabletHttp] Reply error",
+            {"op", OpName(Op)},
+            {"httpStatus", httpStatus},
+            {"reason", msg});
         TStringStream html;
         html << "<div class='alert alert-danger'>"
              << "<strong>Error " << httpStatus << "</strong> &nbsp; "
@@ -826,6 +1112,19 @@ private:
         if (TabletId) html << " &nbsp; (TabletId=" << TabletId << ")";
         html << "</div>";
         ReplyHtml(httpStatus, html.Str());
+    }
+
+    void ReplyControl(ui32 status, const TString& error) {
+        auto response = std::make_unique<TEvLoad::TEvNbsDbgLikeLoadControlResponse>();
+        response->Record.SetStatus(status);
+        response->Record.SetError(error);
+        if (TabletId) {
+            auto* tablet = response->Record.AddTablets();
+            tablet->SetTabletId(TabletId);
+            tablet->SetOwnerIndex(OwnerIdx);
+        }
+        Send(Origin, response.release(), 0, ControlCookie);
+        Cleanup();
     }
 
     void ReplyHtml(ui32 httpStatus, const TString& body) {
@@ -844,10 +1143,11 @@ private:
     }
 
     void Cleanup() {
-        LOG_D("Cleanup Op# " << OpName(Op)
-            << " TabletId# " << TabletId
-            << " HivePipe# " << HivePipe
-            << " TabletPipe# " << TabletPipe);
+        YDB_LOG_DEBUG("[NbsLoadTabletHttp] Cleanup",
+            {"op", OpName(Op)},
+            {"tabletId", TabletId},
+            {"hivePipe", HivePipe},
+            {"tabletPipe", TabletPipe});
         if (HivePipe) {
             NTabletPipe::CloseClient(SelfId(), HivePipe);
             HivePipe = TActorId();
@@ -862,6 +1162,10 @@ private:
     STRICT_STFUNC(StateWork,
         hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle)
         hFunc(TEvHive::TEvCreateTabletReply, Handle)
+        hFunc(TEvHive::TEvResponseHiveInfo, HandleHiveInfo)
+        hFunc(TEvHive::TEvGetTabletStorageInfoResult, HandleStorageInfo)
+        hFunc(TEvHive::TEvGetTabletStorageInfoRegistered, HandleStorageRegistered)
+        hFunc(TEvLoad::TEvNbsLoadTabletGetSummaryResult, HandleSummary)
         hFunc(TEvHive::TEvTabletCreationResult, Handle)
         hFunc(TEvHive::TEvDeleteTabletReply, Handle)
         hFunc(TEvLoad::TEvNbsLoadTabletAllocateGroupsResult, Handle)
@@ -887,6 +1191,11 @@ private:
     const ui32 SubRequestId;
     const std::vector<TString> StoragePoolNames;
 
+    bool Existing = false;
+    bool WaitingForStorageInfo = false;
+    bool Typed = false;
+    ui64 ControlCookie = 0;
+    NKikimr::TEvLoadTestRequest::TNbsDbgLikeLoad::TAllocConfig Allocation;
     TActorId HivePipe;
     TActorId TabletPipe;
     TString TenantName;
@@ -898,7 +1207,60 @@ private:
     bool WaitingForTabletCreation = false;
 };
 
+class TNbsDbgLikeLoadServiceProbe : public TActorBootstrapped<TNbsDbgLikeLoadServiceProbe> {
+    NKikimrClient::TNbsDbgLikeLoadControl Request;
+    TActorId Origin;
+    ui64 Cookie;
+    TDuration Timeout;
+public:
+    TNbsDbgLikeLoadServiceProbe(const NKikimrClient::TNbsDbgLikeLoadControl& request, TActorId origin, ui64 cookie,
+            TDuration timeout)
+        : Request(request), Origin(origin), Cookie(cookie), Timeout(timeout) {}
+    void Bootstrap() {
+        Become(&TThis::StateWork);
+        auto event = std::make_unique<TEvLoad::TEvNbsDbgLikeLoadControl>();
+        event->Record = Request;
+        Send(MakeLoadServiceID(Request.GetCoordinatorNodeId()), event.release(), IEventHandle::FlagTrackDelivery);
+        Schedule(Timeout, new TEvents::TEvWakeup);
+    }
+    void Handle(TEvLoad::TEvNbsDbgLikeLoadControlResponse::TPtr& ev) {
+        auto event = std::make_unique<TEvLoad::TEvNbsDbgLikeLoadControlResponse>();
+        event->Record = ev->Get()->Record;
+        Send(Origin, event.release(), 0, Cookie);
+        PassAway();
+    }
+    void Fail() {
+        auto event = std::make_unique<TEvLoad::TEvNbsDbgLikeLoadControlResponse>();
+        event->Record.SetStatus(NMsgBusProxy::MSTATUS_ERROR);
+        event->Record.SetError("remote load service unavailable or capability deadline exceeded");
+        Send(Origin, event.release(), 0, Cookie);
+        PassAway();
+    }
+    STRICT_STFUNC(StateWork,
+        hFunc(TEvLoad::TEvNbsDbgLikeLoadControlResponse, Handle)
+        cFunc(TEvents::TSystem::Undelivered, Fail)
+        cFunc(TEvents::TSystem::Wakeup, Fail)
+    )
+};
+
 } // anonymous namespace
+
+NActors::IActor* CreateNbsDbgLikeLoadServiceProbe(const NKikimrClient::TNbsDbgLikeLoadControl& request, TActorId origin,
+    ui64 cookie, TDuration timeout)
+{
+    return new TNbsDbgLikeLoadServiceProbe(request, origin, cookie, timeout);
+}
+
+NActors::IActor* CreateNbsDbgLikeLoadTabletControl(
+    const NKikimrClient::TNbsDbgLikeLoadControl& request, TActorId origin, ui64 cookie)
+{
+    return new TNbsLoadTabletRequestActor(request, origin, cookie);
+}
+
+NActors::IActor* CreateNbsDbgLikeLoadTabletListControl(const NKikimrClient::TNbsDbgLikeLoadControl& request,
+    TActorId origin, ui64 cookie, TDuration timeout) {
+    return new TNbsLoadTabletListPageActor(request, origin, cookie, timeout);
+}
 
 NActors::IActor* CreateNbsDbgLikeLoadTabletHttpRequest(
     ENbsLoadTabletOp op, ui64 ownerIdx, TString configText,
@@ -1216,7 +1578,7 @@ void RenderTabletForm(IOutputStream& str, const TString& nbsTabletListHtml) {
                         "<input id='" + p + "trials' class='form-control' type='number' min='1' step='2' value='1' />" +
                         "<p class='help-block'>1 = single run. Values &gt; 1 must be odd.</p></div></div>" +
                       "<div class='col-sm-4'><div class='form-group'><label>MaxInFlight" + perTablet + " (single run):</label>" +
-                        "<input id='" + p + "max-inflight' class='form-control' type='number' min='1' step='1' value='32' /></div></div>" +
+                        "<input id='" + p + "max-inflight' class='form-control' type='number' min='1' step='1' value='2048' /></div></div>" +
                     "</div>" +
                     "<div class='row'>" +
                       "<div class='col-sm-4'><div class='form-group'><label>InFlightFrom" + perTablet + " (sweep start):</label>" +
@@ -1237,10 +1599,13 @@ void RenderTabletForm(IOutputStream& str, const TString& nbsTabletListHtml) {
                       "<div class='col-sm-4'><div class='form-group'><label>MaxInflightLsns:</label>" +
                         "<div class='input-group'>" +
                           "<span class='input-group-btn'><button type='button' class='btn btn-default' onclick='nbsRunScaleLsns(\"" + inst + "\",0.5)' title='Halve'>&divide;2</button></span>" +
-                          "<input id='" + p + "max-inflight-lsns' class='form-control' type='number' min='1' step='1' value='4096' />" +
+                          "<input id='" + p + "max-inflight-lsns' class='form-control' type='number' min='1' step='1' value='65536' />" +
                           "<span class='input-group-btn'><button type='button' class='btn btn-default' onclick='nbsRunScaleLsns(\"" + inst + "\",2)' title='Double'>&times;2</button></span>" +
                         "</div></div></div>" +
                     "</div>" +
+                    "<div class='form-group'><div class='checkbox'><label>" +
+                      "<input id='" + p + "enable-checksums' type='checkbox' checked /> Enable checksums" +
+                    "</label></div></div>" +
                     "<div class='form-group'><div class='checkbox'><label>" +
                       "<input id='" + p + "sequential' type='checkbox' /> Sequential (round-robin address space instead of random)" +
                     "</label></div></div>" +
@@ -1387,7 +1752,8 @@ void RenderTabletForm(IOutputStream& str, const TString& nbsTabletListHtml) {
                         read_write_size_kib:     ctx.val("size-kib") || "4",
                         sequential:              ctx.checked("sequential") ? "1" : "0",
                         num_dbg_to_use:          ctx.val("num-dbg") || "0",
-                        max_inflight_lsns:       ctx.val("max-inflight-lsns") || "4096",
+                        max_inflight_lsns:       ctx.val("max-inflight-lsns") || "65536",
+                        enable_checksums:        ctx.checked("enable-checksums") ? "1" : "0",
                         disable_replication:     disableRepl ? "1" : "0"
                     };
                     // Route every run (single- and multi-tablet) through the
@@ -2312,7 +2678,7 @@ void RenderTabletForm(IOutputStream& str, const TString& nbsTabletListHtml) {
 
                 const fromVal = ctx.val("inflight-from");
                 const toVal   = ctx.val("inflight-to");
-                const single  = ctx.val("max-inflight") || "32";
+                const single  = ctx.val("max-inflight") || "2048";
                 const sweepValues = nbsTabletBuildSweepValues(fromVal, toVal, single);
 
                 const durationSec = parseInt(ctx.val("duration")) || 0;
@@ -2504,7 +2870,7 @@ void RenderTabletForm(IOutputStream& str, const TString& nbsTabletListHtml) {
                                 </div>
                                 <div class='form-group'>
                                     <label for='nbs-tablet-create-num-dbg'>NumDirectBlockGroups:</label>
-                                    <input id='nbs-tablet-create-num-dbg' class='form-control nbs-tablet-builder' type='number' min='1' step='1' value='1' />
+                                    <input id='nbs-tablet-create-num-dbg' class='form-control nbs-tablet-builder' type='number' min='1' step='1' value='32' />
                                 </div>
                                 <div class='form-group'>
                                     <label for='nbs-tablet-create-hosts-per-dbg'>HostsPerDbg:</label>

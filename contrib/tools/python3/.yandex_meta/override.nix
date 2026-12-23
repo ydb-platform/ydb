@@ -1,11 +1,11 @@
 pkgs: attrs: with pkgs; with attrs; rec {
-  version = "3.13.14";
+  version = "3.13.18";
 
   src = fetchFromGitHub {
     owner = "python";
     repo = "cpython";
     rev = "v${version}";
-    hash = "sha256-jqvOlqpH9gZtYhyLn+BeWeWj/YHZX3ine6X4NPc59fY=";
+    hash = "sha256-9QLZXycCGcRkY+qf+bC9QapZfNo97NMi4yDxbenu48s=";
   };
 
   patches = [];

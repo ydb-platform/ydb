@@ -51,6 +51,8 @@ using namespace NYT::NConcurrency;
 //   - "session_timeout"
 [[maybe_unused]] const TDuration TableReaderTimeout = TDuration::Minutes(35);
 
+constexpr ssize_t AttachmentChunkSize = 4_MB;
+
 ////////////////////////////////////////////////////////////////////////////////
 
 ESecurityAction FromApiSecurityAction(NSecurityClient::ESecurityAction action)
@@ -193,6 +195,16 @@ NYTree::INodePtr ToApiNode(const TNode& node)
     return NYTree::ConvertToNode(NYson::TYsonString(NodeToYsonString(node, NYson::EYsonFormat::Binary)));
 }
 
+// Write data in small chunks to avoid generating large RPC attachments.
+void WriteInChunks(const void* buf, ssize_t len, ssize_t maxChunkSize, const NApi::IFileWriterPtr& writer)
+{
+    auto data = TSharedRef::MakeCopy<TDefaultSharedBlobTag>(TRef(buf, len));
+    for (ssize_t offset = 0; offset < std::ssize(data); offset += maxChunkSize) {
+        auto chunk = data.Slice(offset, Min(offset + maxChunkSize, std::ssize(data)));
+        WaitAndProcess(writer->Write(std::move(chunk)));
+    }
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 class TSyncRpcInputStream
@@ -213,9 +225,7 @@ public:
         return Underlying_->IsAborted();
     }
 
-private:
-    const std::unique_ptr<IAbortableInputStream> Underlying_;
-
+protected:
     size_t DoRead(void* buf, size_t len) override
     {
         try {
@@ -224,7 +234,44 @@ private:
             throw ToErrorResponse(std::move(ex));
         }
     }
+
+private:
+    const std::unique_ptr<IAbortableInputStream> Underlying_;
 };
+
+class TSyncRpcTableInputStream
+    : public TSyncRpcInputStream
+{
+public:
+    TSyncRpcTableInputStream(
+        std::unique_ptr<IAbortableInputStream> stream,
+        NApi::IFormattedTableReaderPtr reader,
+        TYPath path)
+        : TSyncRpcInputStream(std::move(stream))
+        , Reader_(std::move(reader))
+        , Path_(std::move(path))
+    { }
+
+private:
+    const NApi::IFormattedTableReaderPtr Reader_;
+    const TYPath Path_;
+    bool TimingLogged_ = false;
+
+    size_t DoRead(void* buf, size_t len) override
+    {
+        auto bytesRead = TSyncRpcInputStream::DoRead(buf, len);
+        if (bytesRead == 0 && len > 0 && !TimingLogged_) {
+            TimingLogged_ = true;
+
+            YT_TLOG_DEBUG("RPC table read finished")
+                .With("Path", Path_)
+                .With("TimingStatistics", Reader_->GetTimingStatistics());
+        }
+        return bytesRead;
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
 
 class TSyncRpcOutputStream
     : public IOutputStream
@@ -474,7 +521,7 @@ TNodeId TRpcRawClient::Link(
     return UtilGuidFromYtGuid(result);
 }
 
-TLockId TRpcRawClient::Lock(
+TRawLockResult TRpcRawClient::Lock(
     TMutationId& mutationId,
     const TTransactionId& transactionId,
     const TYPath& path,
@@ -486,7 +533,10 @@ TLockId TRpcRawClient::Lock(
     auto newPath = AddPathPrefix(path, Config_->Prefix);
     auto future = Clients_.Light->LockNode(newPath, ToApiLockMode(mode), SerializeOptionsForLock(mutationId, transactionId, options));
     auto result = WaitAndProcess(future);
-    return UtilGuidFromYtGuid(result.LockId);
+    return {
+        .LockId = UtilGuidFromYtGuid(result.LockId),
+        .NodeId = UtilGuidFromYtGuid(result.NodeId),
+    };
 }
 
 void TRpcRawClient::Unlock(
@@ -658,7 +708,12 @@ TOperationAttributes ParseOperationAttributes(const NApi::TOperation& operation)
             buildTime = TInstant::ParseIso8601(buildTimeNode->AsString());
         }
         TJobStatistics jobStatistics;
-        if (auto jobStatisticsNode = progressMap.FindPtr("job_statistics")) {
+        // The controller may publish empty v2 after a statistics merge failure.
+        if (auto jobStatisticsNode = progressMap.FindPtr("job_statistics_v2");
+            jobStatisticsNode && !jobStatisticsNode->AsMap().empty())
+        {
+            jobStatistics = TJobStatistics(*jobStatisticsNode);
+        } else if (auto jobStatisticsNode = progressMap.FindPtr("job_statistics")) {
             jobStatistics = TJobStatistics(*jobStatisticsNode);
         }
         TJobCounters jobCounters;
@@ -1044,6 +1099,20 @@ std::unique_ptr<IAbortableInputStream> TRpcRawClient::ReadFile(
     return std::make_unique<TSyncRpcInputStream>(std::move(stream));
 }
 
+std::unique_ptr<IAbortableInputStream> TRpcRawClient::ReadFilePartition(
+    const TString& cookie,
+    const TFilePartitionReaderOptions& options)
+{
+    auto traceContextGuard = CreateTraceContext("RpcRawClient.ReadFilePartition");
+
+    auto apiCookie = NYTree::ConvertTo<NApi::TFilePartitionCookiePtr>(NYson::TYsonString(cookie));
+
+    auto future = Clients_.Heavy->CreateFilePartitionReader(apiCookie, SerializeOptionsForReadFilePartition(options));
+    auto reader = WaitAndProcess(future);
+    auto stream = CreateAbortableInputStreamAdapter(CreateCopyingAdapter(reader));
+    return std::make_unique<TSyncRpcInputStream>(std::move(stream));
+}
+
 class TRpcWriteFileRequestStream
     : public IOutputStream
 {
@@ -1057,7 +1126,7 @@ public:
 private:
     void DoWrite(const void* buf, size_t len) override
     {
-        WaitAndProcess(Writer_->Write(TSharedRef::MakeCopy<TDefaultSharedBlobTag>(TRef(buf, len))));
+        WriteInChunks(buf, len, AttachmentChunkSize, Writer_);
     }
 
     void DoFinish() override
@@ -1334,6 +1403,7 @@ std::unique_ptr<IOutputStream> TRpcRawClient::WriteTable(
 
     auto stream = WaitAndProcess(future);
     auto rowStream = New<TSerializingRowStream>(std::move(stream));
+
     return std::make_unique<TSyncRpcOutputStream>(std::move(rowStream));
 }
 
@@ -1353,12 +1423,12 @@ std::unique_ptr<IAbortableInputStream> TRpcRawClient::ReadTable(
 
     auto formatStream = WaitAndProcess(future);
 
-    auto asyncStream = CreateCopyingAdapter(std::move(formatStream));
+    auto asyncStream = CreateCopyingAdapter(formatStream);
     if (TConfig::Get()->UseHaltingResponse) {
         asyncStream = NYT::NDetail::CreateHaltingAsyncStream(std::move(asyncStream), TConfig::Get()->HaltingResponseBytesLimit);
     }
     auto stream = CreateAbortableInputStreamAdapter(std::move(asyncStream));
-    return std::make_unique<TSyncRpcInputStream>(std::move(stream));
+    return std::make_unique<TSyncRpcTableInputStream>(std::move(stream), std::move(formatStream), path.Path_);
 }
 
 std::unique_ptr<IAbortableInputStream> TRpcRawClient::ReadTablePartition(
@@ -1644,6 +1714,10 @@ std::unique_ptr<IOutputStreamWithResponse> TRpcRawClient::WriteTableFragment(
 
     req->set_signed_cookie(NYson::TYsonString(NodeToYsonString(cookie.Underlying(), NYson::EYsonFormat::Text)).ToString());
 
+    if (!Config_->TableWriter.Empty()) {
+        req->set_config(NodeToYsonString(Config_->TableWriter, NYson::EYsonFormat::Binary));
+    }
+
     if (format) {
         req->set_format(NYson::TYsonString(NodeToYsonString(format->Config, NYson::EYsonFormat::Text)).ToString());
     }
@@ -1768,7 +1842,7 @@ private:
 
     void DoWrite(const void* buf, size_t len) override
     {
-        WaitAndProcess(Underlying_->Write(TSharedRef::MakeCopy<TDefaultSharedBlobTag>(TRef(buf, len))));
+        WriteInChunks(buf, len, AttachmentChunkSize, Underlying_);
     }
 
     void DoFinish() override
@@ -1829,7 +1903,7 @@ TVector<TTabletInfo> TRpcRawClient::GetTabletInfos(
         result.push_back(TTabletInfo{
             .TotalRowCount = info.TotalRowCount,
             .TrimmedRowCount = info.TrimmedRowCount,
-            .BarrierTimestamp = info.BarrierTimestamp,
+            .BarrierTimestamp = info.BarrierTimestamp.Underlying(),
         });
     }
     return result;
@@ -1923,6 +1997,31 @@ TMultiTablePartitions TRpcRawClient::GetTablePartitions(
     return result;
 }
 
+TFilePartitions TRpcRawClient::GetFilePartitions(
+    const TTransactionId& transactionId,
+    const TYPath& path,
+    const TVector<TFileReadRange>& ranges,
+    const TGetFilePartitionsOptions& options)
+{
+    auto traceContextGuard = CreateTraceContext("RpcRawClient.GetFilePartitions");
+
+    auto future = Clients_.Light->PartitionFile(
+        path,
+        SerializeFileReadRanges(ranges),
+        SerializeOptionsForGetFilePartitions(transactionId, options));
+    auto filePartitions = WaitAndProcess(future);
+
+    TFilePartitions result;
+    result.Partitions.reserve(filePartitions.Partitions.size());
+    for (const auto& entry : filePartitions.Partitions) {
+        result.Partitions.push_back(TFilePartition{
+            .Cookie = NYson::ConvertToYsonString(entry.Cookie).ToString(),
+            .Length = entry.Length,
+        });
+    }
+    return result;
+}
+
 void TRpcRawClient::CheckClusterLiveness(const TCheckClusterLivenessOptions& options)
 {
     auto traceContextGuard = CreateTraceContext("RpcRawClient.CheckClusterLiveness");
@@ -1938,7 +2037,7 @@ ui64 TRpcRawClient::GenerateTimestamp()
 
     auto future = Clients_.Light->GetTimestampProvider()->GenerateTimestamps();
     auto result = WaitAndProcess(future);
-    return result;
+    return result.Underlying();
 }
 
 IRawBatchRequestPtr TRpcRawClient::CreateRawBatchRequest()

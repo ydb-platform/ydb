@@ -62,6 +62,48 @@ Y_UNIT_TEST_SUITE(KqpQueryServiceScripts) {
         CheckScriptResults(scriptExecutionOperation, readyOp, db);
     }
 
+    Y_UNIT_TEST(DdlExecuteScript) {
+        auto setting = NKikimrKqp::TKqpSetting();
+        auto serverSettings = TKikimrSettings()
+            .SetKqpSettings({setting})
+            .SetEnableScriptExecutionOperations(true);
+
+        TKikimrRunner kikimr(serverSettings);
+        auto db = kikimr.GetQueryClient();
+
+        const TString sql = R"sql(
+            CREATE TABLE TestDdlExecuteScript (
+                Key Uint64,
+                Value String,
+                PRIMARY KEY (Key)
+            );
+        )sql";
+
+        auto scriptExecutionOperation = db.ExecuteScript(sql).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(scriptExecutionOperation.Status().GetStatus(), EStatus::SUCCESS,
+            scriptExecutionOperation.Status().GetIssues().ToString());
+        UNIT_ASSERT(!scriptExecutionOperation.Metadata().ExecutionId.empty());
+
+        auto readyOp = WaitScriptExecutionOperation(scriptExecutionOperation.Id(), kikimr.GetDriver());
+        UNIT_ASSERT_C(readyOp.Status().IsSuccess(), readyOp.Status().GetIssues().ToString());
+        UNIT_ASSERT_EQUAL_C(readyOp.Metadata().ExecStatus, EExecStatus::Completed, readyOp.Status().GetIssues().ToString());
+    }
+
+    Y_UNIT_TEST(ExecuteScriptOnlyCommentsRejected) {
+        auto kikimr = DefaultKikimrRunner();
+        auto db = kikimr.GetQueryClient();
+
+        for (const auto& query : {"-- empty query", "/* Multi-line\n   comment */"}) {
+            auto operation = db.ExecuteScript(query).ExtractValueSync();
+            UNIT_ASSERT_C(operation.Status().IsSuccess(), query << ": " << operation.Status().GetIssues().ToString());
+
+            auto readyOp = WaitScriptExecutionOperation(operation.Id(), kikimr.GetDriver());
+            UNIT_ASSERT_C(!readyOp.Status().IsSuccess(), query << ": " << readyOp.Status().GetIssues().ToString());
+            UNIT_ASSERT_C(HasIssue(readyOp.Status().GetIssues(), NYql::TIssuesIds::YQL_NO_STATEMENTS),
+                query << ": " << readyOp.Status().GetIssues().ToString());
+        }
+    }
+
     Y_UNIT_TEST(ExecuteMultiScript) {
         auto kikimr = DefaultKikimrRunner();
         auto db = kikimr.GetQueryClient();
@@ -96,6 +138,30 @@ Y_UNIT_TEST_SUITE(KqpQueryServiceScripts) {
             UNIT_ASSERT(resultSet.TryNextRow());
             UNIT_ASSERT_VALUES_EQUAL(resultSet.ColumnParser(0).GetInt32(), 101);
         }
+    }
+
+    Y_UNIT_TEST(SyntaxV0Rejected) {
+        auto kikimr = DefaultKikimrRunner();
+        auto db = kikimr.GetQueryClient();
+
+        auto scriptExecutionOperation = db.ExecuteScript(R"(
+            --!syntax_v0
+            SELECT 42;
+        )").ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            scriptExecutionOperation.Status().GetStatus(),
+            EStatus::SUCCESS,
+            scriptExecutionOperation.Status().GetIssues().ToString());
+
+        auto readyOp = WaitScriptExecutionOperation(scriptExecutionOperation.Id(), kikimr.GetDriver());
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            readyOp.Status().GetStatus(),
+            EStatus::GENERIC_ERROR,
+            readyOp.Status().GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS_C(
+            readyOp.Status().GetIssues().ToString(),
+            "V0 syntax is disabled",
+            readyOp.Status().GetIssues().ToString());
     }
 
     void ValidatePlan(const std::optional<std::string>& plan) {
@@ -289,6 +355,15 @@ Y_UNIT_TEST_SUITE(KqpQueryServiceScripts) {
         }
         UNIT_ASSERT_VALUES_EQUAL(listed, ScriptExecutionsCount);
         UNIT_ASSERT_EQUAL(ops, listedOps);
+    }
+
+    Y_UNIT_TEST(ListScriptExecutionsInvalidPageToken) {
+        auto kikimr = DefaultKikimrRunner();
+
+        NYdb::NOperation::TOperationClient client(kikimr.GetDriver());
+        auto list = client.List<NYdb::NQuery::TScriptExecutionOperation>(42, "invalid-page-token").ExtractValueSync();
+
+        UNIT_ASSERT_VALUES_EQUAL_C(list.GetStatus(), EStatus::BAD_REQUEST, list.GetIssues().ToString());
     }
 
     Y_UNIT_TEST(ForgetScriptExecution) {

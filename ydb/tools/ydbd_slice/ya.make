@@ -1,5 +1,6 @@
 RECURSE(
     bin
+    ut
 )
 
 PY3_LIBRARY(ydbd_slice)
@@ -8,6 +9,7 @@ PY_SRCS(
     __init__.py
     cluster_description.py
     yaml_configurator.py
+    process_profiles.py
     config_client.py
     blobstorage_init.py
     kube/__init__.py
@@ -26,6 +28,7 @@ PY_SRCS(
 
 PEERDIR(
     ydb/tools/cfg
+    ydb/tools/cfg/config_yaml
     ydb/public/sdk/python
     ydb/public/sdk/python/enable_v3_new_behavior
     contrib/python/PyYAML

@@ -27,6 +27,7 @@ public:
     };
 
     using TCheckerFactory = std::function<IActor*(ui32)>;
+    using TLocationProvider = TNode::TLocationProvider;
 
 private:
     const ui32 NumNodes;
@@ -40,13 +41,16 @@ private:
     NInterconnectTest::IPortManager::TPtr PortManager;
     TIntrusivePtr<NLog::TSettings> LoggerSettings;
     TNode::TLogBackendFactory LogBackendFactory;
+    const ui32 NumThreads;
 
 public:
     TTestICCluster(ui32 numNodes = 1, NActors::TChannelsConfig channelsConfig = NActors::TChannelsConfig(),
                    TTrafficInterrupterSettings* tiSettings = nullptr, TIntrusivePtr<NLog::TSettings> loggerSettings = nullptr, Flags flags = EMPTY,
                    TCheckerFactory checkerFactory = {}, TDuration deadPeerTimeout = TDuration::Seconds(2), ui32 inflight = TNode::DefaultInflight(),
                    std::function<void(ui32, NActors::TInterconnectSettings&)> settingsCustomizer = {},
-                   TNode::TLogBackendFactory logBackendFactory = {})
+                   TNode::TLogBackendFactory logBackendFactory = {}, ui32 numThreads = 1,
+                   TVector<ui32> interconnectSessionPoolIds = {0},
+                   TLocationProvider locationProvider = {})
         : NumNodes(numNodes)
         , DeadPeerTimeout(deadPeerTimeout)
         , Counters(new NMonitoring::TDynamicCounters)
@@ -54,6 +58,7 @@ public:
         , PortManager(NInterconnectTest::CreatePortmanager())
         , LoggerSettings(loggerSettings)
         , LogBackendFactory(std::move(logBackendFactory))
+        , NumThreads(numThreads)
     {
         THashMap<ui32, ui16> nodeToPortMap;
         THashMap<ui32, THashMap<ui32, ui16>> specificNodePortMap;
@@ -83,12 +88,14 @@ public:
         for (ui32 i = 1; i <= NumNodes; ++i) {
             auto& portMap = tiSettings ? specificNodePortMap[i] : nodeToPortMap;
             Nodes.emplace(i, MakeHolder<TNode>(i, NumNodes, portMap, Address, Counters, DeadPeerTimeout, ChannelsConfig,
-                /*numDynamicNodes=*/0, /*numThreads=*/1, LoggerSettings, inflight,
+                /*numDynamicNodes=*/0, NumThreads, LoggerSettings, inflight,
                 flags & USE_ZC ? ESocketSendOptimization::IC_MSG_ZEROCOPY : ESocketSendOptimization::DISABLED,
                 flags & USE_TLS, checkerFactory, flags & RDMA_POLLING_CQ ? NInterconnect::NRdma::ECqMode::POLLING : NInterconnect::NRdma::ECqMode::EVENT,
                 !(flags & DISABLE_RDMA),
                 settingsCustomizer,
-                LogBackendFactory));
+                LogBackendFactory,
+                interconnectSessionPoolIds,
+                locationProvider));
         }
     }
 
@@ -170,12 +177,16 @@ public:
 
 struct TPatternNotFound : public yexception {};
 
-inline TString ExtractPattern(TTestICCluster& testCluster, ui32 me, ui32 peer, TString patternStart, TString patternEnd) {
-    auto httpResp = testCluster.GetSessionDbg(me, peer);
-    if (!httpResp.Wait(TDuration::Seconds(2))) {
-        ythrow TPatternNotFound() << "session debug page request timed out";
+inline TString GetSessionPage(TTestICCluster& cluster, ui32 me, ui32 peer, TDuration timeout = TDuration::Seconds(5)) {
+    auto response = cluster.GetSessionDbg(me, peer);
+    if (!response.Wait(timeout)) {
+        ythrow TPatternNotFound() << "timed out reading the session debug page of node " << me << " -> " << peer;
     }
-    const TString& resp = httpResp.GetValueSync();
+    return response.GetValueSync();
+}
+
+inline TString ExtractPattern(TTestICCluster& testCluster, ui32 me, ui32 peer, TString patternStart, TString patternEnd) {
+    const TString resp = GetSessionPage(testCluster, me, peer, TDuration::Seconds(2));
     auto pos = resp.find(patternStart);
     if (pos == std::string::npos) {
         ythrow TPatternNotFound() << "pattern was not found";

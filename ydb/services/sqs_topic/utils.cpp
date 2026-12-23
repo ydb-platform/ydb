@@ -1,10 +1,12 @@
 #include "utils.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/grpc_services/base/iface.h>
 #include <ydb/library/persqueue/topic_parser/topic_parser.h>
+#include <ydb/core/persqueue/public/metrics/metrics.h>
 #include <ydb/core/persqueue/public/mlp/mlp.h>
 #include <ydb/core/protos/config.pb.h>
-#include <ydb/core/protos/http_config.pb.h>
+#include <ydb/services/sqs_topic/queue_url/utils.h>
 
 #include <library/cpp/digest/md5/md5.h>
 
@@ -15,14 +17,6 @@
 
 namespace NKikimr::NSqsTopic {
 
-    namespace {
-
-        TString ConvertOldConsumerName(const TString& consumer) {
-            return NPersQueue::ConvertOldConsumerName(consumer, AppData()->PQConfig);
-        }
-
-    } // namespace
-
     TQueueNameWithConsumer SplitExtendedQueueName(TStringBuf queueNameExt) {
         TQueueNameWithConsumer result;
         if (!queueNameExt.TryRSplit('@', result.QueueName, result.Consumer)) {
@@ -31,17 +25,24 @@ namespace NKikimr::NSqsTopic {
         return result;
     }
 
-    TString GetEndpoint(const NKikimrConfig::TSqsConfig& config) {
-        const TString& endpoint = config.GetEndpoint();
-        if (endpoint) {
-            return endpoint;
-        } else {
-            return TStringBuilder() << "http://" << FQDNHostName() << ":" << config.GetHttpServerConfig().GetPort();
-        }
-    }
-
     const NKikimrConfig::TSqsConfig& Cfg() {
         return AppData()->SqsConfig;
+    }
+
+    TString MakeQueueUrl(const TRichQueueUrl& queueUrl, const NGRpcService::IRequestCtxBaseMtSafe* request) {
+        TString requestEndpoint;
+        if (request) {
+            if (const auto value = request->GetPeerMetaValues(TString{REQUEST_ENDPOINT_METADATA_KEY})) {
+                requestEndpoint = *value;
+            }
+        }
+        const auto& httpProxyConfig = AppData()->HttpProxyConfig;
+        return MakeQueueUrl(
+            queueUrl,
+            requestEndpoint,
+            FQDNHostName(),
+            static_cast<ui16>(httpProxyConfig.GetPort()),
+            httpProxyConfig.GetSecure());
     }
 
     TString GenerateMessageId(const TString& database, const TString& topicPath, const NPQ::NMLP::TMessageId& pos) {
@@ -74,7 +75,11 @@ namespace NKikimr::NSqsTopic {
         const TString& topicPath,
         const TString& consumerName,
         const TString& method,
-        TVector<std::pair<TString, TString>>&& labels
+        TVector<std::pair<TString, TString>>&& labels,
+        const TString& databaseId,
+        const TString& cloudId,
+        const TString& folderId,
+        const NKikimrPQ::TPQConfig* pqConfig
     ) {
         TString fullDatabasePath = databasePath + "/";
         TString adjustedTopicPath;
@@ -86,10 +91,19 @@ namespace NKikimr::NSqsTopic {
 
         TVector<std::pair<TString, TString>> common{
             {"database", databasePath},
-            {"method", method},
-            {"topic", adjustedTopicPath},
-            {"consumer", ConvertOldConsumerName(consumerName)},
+            {"database_id", databaseId},
         };
+        if (!cloudId.empty() || !folderId.empty()) {
+            common.emplace_back("cloud_id", cloudId);
+            common.emplace_back("folder_id", folderId);
+        }
+        common.emplace_back("method", method);
+        common.emplace_back("topic", adjustedTopicPath);
+        // QueueUrl stores the path form. MetricsConsumerName converts the config name,
+        // so restore that name before applying the label function.
+        const auto& resolvedPqConfig = pqConfig ? *pqConfig : AppData()->PQConfig;
+        common.emplace_back("consumer", NPQ::MetricsConsumerName(
+            NPersQueue::ConvertNewConsumerName(consumerName, resolvedPqConfig), resolvedPqConfig));
         std::move(labels.begin(), labels.end(), std::back_inserter(common));
         return common;
     }
@@ -98,7 +112,8 @@ namespace NKikimr::NSqsTopic {
         const TString& databasePath,
         const TString& topicPath,
         const TString& consumer,
-        const TString& method
+        const TString& method,
+        const NKikimrPQ::TPQConfig* pqConfig
     ) {
         return GetMetricsLabels(
             databasePath,
@@ -107,7 +122,11 @@ namespace NKikimr::NSqsTopic {
             method,
             {
                 {"name", "api.sqs.request.message_count"}
-            }
+            },
+            {},
+            {},
+            {},
+            pqConfig
         );
     }
 
@@ -116,7 +135,8 @@ namespace NKikimr::NSqsTopic {
         const TString& topicPath,
         const TString& consumer,
         const TString& method,
-        const TString& status
+        const TString& status,
+        const NKikimrPQ::TPQConfig* pqConfig
     ) {
         return GetMetricsLabels(
             databasePath,
@@ -126,7 +146,11 @@ namespace NKikimr::NSqsTopic {
             {
                 {"name", "api.sqs.response.message_count"},
                 {"status", status}
-            }
+            },
+            {},
+            {},
+            {},
+            pqConfig
         );
     }
 
@@ -134,7 +158,8 @@ namespace NKikimr::NSqsTopic {
         const TString& databasePath,
         const TString& topicPath,
         const TString& consumer,
-        const TString& method
+        const TString& method,
+        const NKikimrPQ::TPQConfig* pqConfig
     ) {
         return GetMetricsLabels(
             databasePath,
@@ -143,7 +168,11 @@ namespace NKikimr::NSqsTopic {
             method,
             {
                 {"name", "api.sqs.response.empty_count"}
-            }
+            },
+            {},
+            {},
+            {},
+            pqConfig
         );
     }
 
@@ -151,7 +180,8 @@ namespace NKikimr::NSqsTopic {
         const TString& databasePath,
         const TString& topicPath,
         const TString& consumer,
-        const TString& method
+        const TString& method,
+        const NKikimrPQ::TPQConfig* pqConfig
     ) {
         return GetMetricsLabels(
             databasePath,
@@ -160,7 +190,11 @@ namespace NKikimr::NSqsTopic {
             method,
             {
                 {"name", "api.sqs.request.bytes"}
-            }
+            },
+            {},
+            {},
+            {},
+            pqConfig
         );
     }
 

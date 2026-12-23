@@ -1,6 +1,5 @@
 #include "yql_yt_io_discovery_walk_folders.h"
 
-#include <yt/yql/providers/yt/gateway/native/yql_yt_native_folders.h>
 #include <yt/yql/providers/yt/provider/yql_yt_gateway.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_pack.h>
 #include <yql/essentials/utils/log/log.h>
@@ -363,7 +362,7 @@ void ParseNameAttributesPickledList(TStringBuf pickledTupleList, std::function<v
 
     TScopedAlloc alloc(__LOCATION__);
     TTypeEnvironment env(alloc);
-    TMemoryUsageInfo memInfo("Yt WalkFolders");
+    TMemoryUsageHolder memInfo("Yt WalkFolders");
     THolderFactory holderFactory(alloc.Ref(), memInfo);
 
     TSmallVec<TType*> nodeToResolveWithAttrListTypes;
@@ -540,9 +539,9 @@ IGraphTransformer::TStatus TWalkFoldersImpl::PostHandleVisitedInSingleFolder(TEx
 
     }
 
-    const auto folderListExpr = BuildFolderListExpr(ctx, PosHandle_, folderListItems);
-
-    const auto makeNextUserState = [&] (const TExprBase& userStateUnpickled) {
+    const auto makeNextUserState = [this, &ctx,
+                                    folderListExpr = BuildFolderListExpr(ctx, PosHandle_, folderListItems),
+                                    folderLevel = folder.Level] (const TExprBase& userStateUnpickled) {
         return Build<TCoApply>(ctx, PosHandle_)
             .Callable(PostHandler_.GetRef())
             .FreeArgs()
@@ -550,7 +549,7 @@ IGraphTransformer::TStatus TWalkFoldersImpl::PostHandleVisitedInSingleFolder(TEx
                 .Add(userStateUnpickled)
                 .Add<TCoInt64>()
                     .Literal()
-                        .Value(ToString(folder.Level))
+                        .Value(ToString(folderLevel))
                     .Build()
                 .Build()
             .Build()

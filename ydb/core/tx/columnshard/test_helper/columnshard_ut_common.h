@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/core/formats/arrow/arrow_batch_builder.h>
+#include <ydb/core/formats/arrow/rows/view.h>
 #include <ydb/core/protos/tx_columnshard.pb.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
@@ -43,7 +44,7 @@ class TTester: public TNonCopyable {
 public:
     static constexpr const ui64 FAKE_SCHEMESHARD_TABLET_ID = 4200;
 
-    static void Setup(TTestActorRuntime& runtime);
+    static void Setup(TTestActorRuntime& runtime, TVector<TIntrusivePtr<NFake::TProxyDS>> dsProxies = {});
 };
 
 // Installs, on every node of the runtime, a stand-in snapshot registry whose OldestCollectionTime tracks
@@ -136,7 +137,7 @@ struct TTestSchema {
     public:
         std::vector<TStorageTier> Tiers;
         bool WaitEmptyAfter = false;
-        bool UseForcedCompaction = false;
+        std::optional<TString> CompactionPlanner;   // the planner class of the table; the node default when not set
 
         TTableSpecials() noexcept = default;
 
@@ -153,7 +154,7 @@ struct TTestSchema {
         }
 
         bool GetUseForcedCompaction() const {
-            return UseForcedCompaction;
+            return CompactionPlanner == "tiling++";
         }
 
         TTableSpecials WithCodec(const TString& codec) const {
@@ -162,9 +163,14 @@ struct TTestSchema {
             return out;
         }
 
+        // tiling++: the planner whose end state a forced compaction waits for
         TTableSpecials WithForcedCompaction(bool forced) const {
+            return WithCompactionPlanner(forced ? std::optional<TString>("tiling++") : std::nullopt);
+        }
+
+        TTableSpecials WithCompactionPlanner(const std::optional<TString>& className) const {
             TTableSpecials out = *this;
-            out.UseForcedCompaction = forced;
+            out.CompactionPlanner = className;
             return out;
         }
 
@@ -215,7 +221,7 @@ struct TTestSchema {
                     break;
                 }
             }
-            AFL_VERIFY(found);
+            YDB_LOG_VERIFY(found);
         }
         return result;
     }
@@ -289,15 +295,16 @@ struct TTestSchema {
         return true;
     }
 
-    static TString CreateTableTxBody(ui64 pathId, const std::vector<NArrow::NTest::TTestColumn>& columns,
+    static TString CreateTableTxBody(ui64 pathId, bool standalone, const std::vector<NArrow::NTest::TTestColumn>& columns,
         const std::vector<NArrow::NTest::TTestColumn>& pk, const TTableSpecials& specialsExt = {}, ui64 generation = 0) {
         auto specials = specialsExt;
         NKikimrTxColumnShard::TSchemaTxBody tx;
         tx.MutableSeqNo()->SetGeneration(generation);
         auto* table = tx.MutableEnsureTables()->AddTables();
         NColumnShard::TSchemeShardLocalPathId::FromRawValue(pathId).ToProto(*table);
-
-        {   // preset
+        if (standalone) {
+            InitSchema(columns, pk, specials, table->MutableSchema());
+        } else {
             auto* preset = table->MutableSchemaPreset();
             preset->SetId(1);
             preset->SetName("default");
@@ -315,15 +322,16 @@ struct TTestSchema {
         return out;
     }
 
-    static TString CreateInitShardTxBody(ui64 pathId, const std::vector<NArrow::NTest::TTestColumn>& columns,
+    static TString CreateInitShardTxBody(ui64 pathId, bool standalone, const std::vector<NArrow::NTest::TTestColumn>& columns,
         const std::vector<NArrow::NTest::TTestColumn>& pk, const TTableSpecials& specials = {}, const TString& ownerPath = "/Root/olap") {
         NKikimrTxColumnShard::TSchemaTxBody tx;
         auto* table = tx.MutableInitShard()->AddTables();
         tx.MutableInitShard()->SetOwnerPath(ownerPath);
         tx.MutableInitShard()->SetOwnerPathId(pathId);
         NColumnShard::TSchemeShardLocalPathId::FromRawValue(pathId).ToProto(*table);
-
-        {   // preset
+        if (standalone) {
+            InitSchema(columns, pk, specials, table->MutableSchema());
+        } else {
             auto* preset = table->MutableSchemaPreset();
             preset->SetId(1);
             preset->SetName("default");
@@ -360,18 +368,21 @@ struct TTestSchema {
         return out;
     }
 
-    static TString AlterTableTxBody(ui64 pathId, ui32 version, const std::vector<NArrow::NTest::TTestColumn>& columns,
+    static TString AlterTableTxBody(ui64 pathId, bool standalone, ui32 version, const std::vector<NArrow::NTest::TTestColumn>& columns,
         const std::vector<NArrow::NTest::TTestColumn>& pk, const TTableSpecials& specials) {
         NKikimrTxColumnShard::TSchemaTxBody tx;
         auto* table = tx.MutableAlterTable();
         NColumnShard::TSchemeShardLocalPathId::FromRawValue(pathId).ToProto(*table);
         tx.MutableSeqNo()->SetRound(version);
-
-        auto* preset = table->MutableSchemaPreset();
-        preset->SetId(1);
-        preset->SetName("default");
-        InitSchema(columns, pk, specials, preset->MutableSchema());
-        preset->MutableSchema()->SetVersion(version);
+        if (standalone) {
+            InitSchema(columns, pk, specials, table->MutableSchema());
+        } else {
+            auto* preset = table->MutableSchemaPreset();
+            preset->SetId(1);
+            preset->SetName("default");
+            InitSchema(columns, pk, specials, preset->MutableSchema());
+            preset->MutableSchema()->SetVersion(version);
+        }
 
         auto* ttlSettings = table->MutableTtlSettings();
         if (!InitTiersAndTtl(specials, ttlSettings)) {
@@ -474,7 +485,7 @@ bool WriteData(TTestBasicRuntime& runtime, TActorId& sender, const ui64 shardId,
 
 bool WriteData(TTestBasicRuntime& runtime, TActorId& sender, const ui64 writeId, const ui64 tableId, const TString& data,
     const std::vector<NArrow::NTest::TTestColumn>& ydbSchema, bool waitResult = true, std::vector<ui64>* writeIds = nullptr,
-    const NEvWrite::EModificationType mType = NEvWrite::EModificationType::Upsert, const ui64 lockId = 1);
+    const NEvWrite::EModificationType mType = NEvWrite::EModificationType::Upsert, const ui64 lockId = 1, const ui64 schemaVersion = 1);
 
 ui32 WaitWriteResult(TTestBasicRuntime& runtime, ui64 shardId, std::vector<ui64>* writeIds = nullptr);
 
@@ -486,6 +497,8 @@ void ProposeCommitFail(
     TTestBasicRuntime& runtime, TActorId& sender, ui64 shardId, ui64 txId, const std::vector<ui64>& writeIds, const ui64 lockId = 1);
 [[nodiscard]] TPlanStep ProposeCommit(
     TTestBasicRuntime& runtime, TActorId& sender, const ui64 txId, const std::vector<ui64>& writeIds, const ui64 lockId = 1);
+[[nodiscard]] std::optional<TPlanStep> TryProposeCommit(
+    TTestBasicRuntime& runtime, TActorId& sender, const ui64 txId, const std::vector<ui64>& writeIds, const ui64 lockId);
 
 void PlanCommit(TTestBasicRuntime& runtime, TActorId& sender, ui64 shardId, TPlanStep planStep, const TSet<ui64>& txIds);
 void PlanCommit(TTestBasicRuntime& runtime, TActorId& sender, TPlanStep planStep, const TSet<ui64>& txIds);
@@ -496,10 +509,25 @@ inline void PlanCommit(TTestBasicRuntime& runtime, TActorId& sender, TPlanStep p
     PlanCommit(runtime, sender, planStep, ids);
 }
 
+inline void PlanCommit(TTestBasicRuntime& runtime, TActorId& sender, const NOlap::TSnapshot& snapshot) {
+    PlanCommit(runtime, sender, TPlanStep{ snapshot.GetPlanStep() }, snapshot.GetTxId());
+}
+
+void AdvanceMediatorTime(TTestBasicRuntime& runtime, const TActorId& sender, ui64 step);
 void Wakeup(TTestBasicRuntime& runtime, const TActorId& sender, const ui64 shardId);
 
 ui64 CountLocalDbTableRows(
     TTestBasicRuntime& runtime, ui64 tabletId, const TString& tableName, const TString& rangeSpec, const TString& fieldsSpec);
+// asserts IndexPortionsByLastKey has exactly the (PathId, PortionId) of IndexPortions; returns the number of portions
+ui64 AssertIndexMatchesPortions(TTestBasicRuntime& runtime, ui64 tabletId, const std::vector<NArrow::NTest::TTestColumn>& pk);
+void EraseLocalDbTableRow(TTestBasicRuntime& runtime, ui64 tabletId, const TString& tableName, const TString& keySpec);
+void UpdateLocalDbTableRow(
+    TTestBasicRuntime& runtime, ui64 tabletId, const TString& tableName, const TString& keySpec, const TString& valuesSpec);
+std::vector<NKikimrTxColumnShard::TSchemaPresetVersionInfo> ReadSchemaPresetVersions(TTestBasicRuntime& runtime, ui64 tabletId);
+
+ui64 CountTxInfoRows(TTestBasicRuntime& runtime, ui64 tabletId = TTestTxConfig::TxTablet0);
+// nullopt when the counter row does not exist
+std::optional<ui64> ReadIndexCounter(TTestBasicRuntime& runtime, ui64 tabletId, ui32 counterId);
 
 void VerifyNoBackupOrRestoreArtifacts(
     TTestBasicRuntime& runtime, const NYDBTest::NColumnShard::TController* csController, ui64 tabletId = TTestTxConfig::TxTablet0);
@@ -513,8 +541,12 @@ struct TTestBlobOptions {
 TCell MakeTestCell(const TTypeInfo& typeInfo, ui32 value, std::vector<TString>& mem);
 TString MakeTestBlob(std::pair<ui64, ui64> range, const std::vector<NArrow::NTest::TTestColumn>& columns, const TTestBlobOptions& options = {},
     const std::set<std::string>& notNullColumns = {});
+TString MakeTestBlobValues(const std::vector<ui64>& values, const std::vector<NArrow::NTest::TTestColumn>& columns,
+    const TTestBlobOptions& options = {}, const std::set<std::string>& notNullColumns = {});
 TSerializedTableRange MakeTestRange(
     std::pair<ui64, ui64> range, bool inclusiveFrom, bool inclusiveTo, const std::vector<NArrow::NTest::TTestColumn>& columns);
+// The key MakeTestBlob gives to the row of this value.
+NArrow::TSimpleRow MakeTestKey(const ui64 value, const std::vector<NArrow::NTest::TTestColumn>& pk);
 
 }   // namespace NKikimr::NTxUT
 
@@ -638,7 +670,7 @@ NOlap::TIndexInfo BuildTableInfo(const std::vector<NArrow::NTest::TTestColumn>& 
 struct TestTableDescription {
     std::vector<NArrow::NTest::TTestColumn> Schema = NTxUT::TTestSchema::YdbSchema();
     std::vector<NArrow::NTest::TTestColumn> Pk = NTxUT::TTestSchema::YdbPkSchema();
-    bool InStore = true;
+    bool Standalone = true;
 
     std::vector<ui32> GetColumnIds(const std::vector<TString>& names) const {
         return NTxUT::TTestSchema::GetColumnIds(Schema, names);
@@ -649,8 +681,8 @@ struct TestTableDescription {
     TString codec = "none", const ui64 txId = 10);
 [[nodiscard]] NTxUT::TPlanStep SetupSchema(TTestBasicRuntime& runtime, TActorId& sender, const TString& txBody, const ui64 txId);
 
-[[nodiscard]] NTxUT::TPlanStep PrepareTablet(
-    TTestBasicRuntime& runtime, const ui64 tableId, const std::vector<NArrow::NTest::TTestColumn>& schema, const ui32 keySize = 1);
+[[nodiscard]] NTxUT::TPlanStep PrepareTablet(TTestBasicRuntime& runtime, const ui64 tableId,
+    const std::vector<NArrow::NTest::TTestColumn>& schema, const ui32 keySize = 1, const bool standalone = true);
 
 std::shared_ptr<arrow::RecordBatch> ReadAllAsBatch(
     TTestBasicRuntime& runtime, const ui64 tableId, const NOlap::TSnapshot& snapshot, const std::vector<NArrow::NTest::TTestColumn>& schema);

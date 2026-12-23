@@ -2,6 +2,7 @@
 
 #include "public.h"
 
+#include <ydb/core/nbs/cloud/blockstore/libs/common/block_range/pbuffer_key.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/diagnostics/trace_helpers.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/service/public.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/service/request.h>
@@ -16,11 +17,9 @@ namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 struct TWriteRequestResponse
 {
     NProto::TError Error;
-    ui64 Lsn = 0;
-    // The PBuffer hosts where the attempt was made to write the data.
-    THostMask RequestedWrites;
-    // The PBuffer hosts where exactly the data was written and confirmed.
-    THostMask CompletedWrites;
+    TPBufferKey PBufferKey;
+    // The PBuffer hosts of the write as of the reply.
+    TWriteHostsState Hosts;
 };
 
 // The class is designed to store the state during the execution of a write
@@ -37,15 +36,12 @@ public:
         std::shared_ptr<TWriteBlocksLocalRequest> request,
         const NWilson::TTraceId& traceId,
         TCallContextPtr callContext,
-        TBlockRange64 vchunkRange);
+        TBlockRange16 vchunkRange);
 
     // Respond via WriteClient to VChunk.
-    void Reply(
-        NProto::TError error,
-        THostMask requestedWrites,
-        THostMask completedWrites);
-    // Notify VChunk about belated writes.
-    void NotifyBelated(THostMask hosts);
+    void Reply(NProto::TError error, TWriteHostsState hosts);
+    // Reports hosts whose last write request answered after the client reply.
+    void NotifyBelated(TWriteHostsState hosts);
 
     // Respond via Promise to FastPathService.
     void SendFinalReply(TWriteBlocksLocalResponse response);
@@ -53,18 +49,21 @@ public:
     NThreading::TFuture<TWriteBlocksLocalResponse> GetFuture();
     NWilson::TSpan& GetSpan();
     TBlockRange64 GetRange() const;
-    TBlockRange64 GetVChunkRange() const;
-    void SetLsn(ui64 lsn);
-    ui64 GetLsn() const;
+    TBlockRange16 GetVChunkRange() const;
+    void SetPBufferKey(TPBufferKey pBufferKey);
+    TPBufferKey GetPBufferKey() const;
     TGuardedSgList& GetSgList();
+    // TWriteBlocksLocalRequest::Checksums for this request.
+    const TBlockChecksums& GetChecksums() const;
 
 private:
     IWriteClientWeakPtr WriteClient;
     std::shared_ptr<TWriteBlocksLocalRequest> Request;
+    TGuardedSgList SgList;
     NWilson::TSpan Span;
     TCallContextPtr CallContext;
-    TBlockRange64 VChunkRange;
-    ui64 Lsn = 0;
+    TBlockRange16 VChunkRange;
+    TPBufferKey PBufferKey;
 
     NThreading::TPromise<TWriteBlocksLocalResponse> Promise;
 };
@@ -79,7 +78,7 @@ struct IWriteClient
 
     virtual void OnBelatedWriteBlocksResponse(
         std::shared_ptr<TWriteRequestBundle> bundle,
-        THostMask hosts) = 0;
+        TWriteHostsState hosts) = 0;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

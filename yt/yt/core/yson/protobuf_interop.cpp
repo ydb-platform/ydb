@@ -37,7 +37,7 @@
 #include <library/cpp/yt/string/stream.h>
 #include <library/cpp/yt/string/string.h>
 
-#include <library/cpp/yt/threading/fork_aware_spin_lock.h>
+#include <library/cpp/yt/system/fork_aware_spin_lock.h>
 
 #include <library/cpp/yt/coding/varint.h>
 #include <library/cpp/yt/coding/zig_zag.h>
@@ -77,6 +77,7 @@ using TProtobufCustomFieldConverter = std::variant<
 static constexpr int AttributeDictionaryAttributeFieldNumber = 1;
 static constexpr int ProtobufMapKeyFieldNumber = 1;
 static constexpr int ProtobufMapValueFieldNumber = 2;
+static constexpr int YsonListFieldNumber = 1;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -84,7 +85,7 @@ namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-YT_DEFINE_GLOBAL(const NLogging::TLogger, Logger, "ProtobufInterop");
+YT_DEFINE_LEAKY_GLOBAL(const NLogging::TLogger, Logger, "ProtobufInterop");
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -216,6 +217,9 @@ NYson::TProtobufElementType GetProtobufElementType(const TProtobufElement& proto
             return TProtobufElementType{FieldDescriptor::TYPE_MESSAGE};
         },
         [] (const TProtobufRepeatedElement& element) {
+            if (element.YsonListMessage) {
+                return TProtobufElementType{FieldDescriptor::TYPE_MESSAGE};
+            }
             return GetProtobufElementType(element.Element);
         },
         [] (const TProtobufMapElement& /*element*/) {
@@ -266,7 +270,7 @@ NYTree::ENodeType GetNodeTypeByProtobufScalarElement(const TProtobufScalarElemen
     }
 
     THROW_ERROR_EXCEPTION("Encountered non-scalar field type for scalar protobuf element")
-        << TErrorAttribute("fieldType", scalarElement.Type.Underlying());
+        .With("field_type", scalarElement.Type.Underlying());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -811,10 +815,27 @@ public:
         : Registry_(registry)
         , Underlying_(descriptor)
         , AttributeDictionary_(descriptor->options().GetExtension(NYson::NProto::attribute_dictionary))
+        , YsonList_(descriptor->options().GetExtension(NYson::NProto::yson_list))
         , UnknownFieldNumber_(descriptor->options().GetExtension(NYson::NProto::unknown_yson_field_number))
         , FullName_(FromProto<std::string>(Underlying_->full_name()))
         , Converter_(registry->FindMessageTypeConverter(descriptor))
-    { }
+    {
+        if (IsYsonList()) {
+            auto* field = Underlying_->FindFieldByNumber(YsonListFieldNumber);
+            THROW_ERROR_EXCEPTION_UNLESS(field &&
+                    field->is_repeated() &&
+                    Underlying_->field_count() == 1 &&
+                    Underlying_->extension_range_count() == 0,
+                "Message %Qv with \"yson_list\" option must have exactly one repeated field "
+                "with number %v and must not declare extension ranges",
+                GetFullName(),
+                YsonListFieldNumber);
+            THROW_ERROR_EXCEPTION_IF(field->options().HasExtension(NYson::NProto::yson_map) ||
+                field->options().HasExtension(NYson::NProto::required),
+                "Repeated field of message %Qv with \"yson_list\" must not have \"required\" or \"yson_map\" options",
+                GetFullName());
+        }
+    }
 
     void Build()
     {
@@ -848,6 +869,18 @@ public:
     int GetUnknownFieldNumber() const
     {
         return UnknownFieldNumber_;
+    }
+
+    bool IsYsonList() const
+    {
+        return YsonList_;
+    }
+
+    const TProtobufField* GetYsonListField() const
+    {
+        return IsYsonList()
+            ? GetFieldByNumber(YsonListFieldNumber)
+            : nullptr;
     }
 
     const std::string& GetFullName() const
@@ -904,6 +937,12 @@ public:
 
     TProtobufElement GetElement() const
     {
+        if (const auto* field = GetYsonListField()) {
+            return std::make_unique<TProtobufRepeatedElement>(TProtobufRepeatedElement{
+                .Element = field->GetElement(/*insideRepeated*/ true),
+                .YsonListMessage = this,
+            });
+        }
         if (IsAttributeDictionary()) {
             return std::make_unique<TProtobufAttributeDictionaryElement>(TProtobufAttributeDictionaryElement{
                 this,
@@ -917,6 +956,10 @@ public:
 
     void WriteSchema(IYsonConsumer* consumer, const TYsonStructWriteSchemaOptions& options) const
     {
+        if (const auto* field = GetYsonListField()) {
+            field->WriteTypeSchema(consumer, options);
+            return;
+        }
         BuildYsonFluently(consumer).BeginMap()
             .Item("type_name").Value("struct")
             .DoIf(options.AddCppTypeNames, [&] (auto fluent) {
@@ -941,6 +984,7 @@ private:
     TProtobufTypeRegistry* const Registry_;
     const Descriptor* const Underlying_;
     const bool AttributeDictionary_;
+    const bool YsonList_;
     const int UnknownFieldNumber_;
 
     const std::string FullName_;
@@ -1227,12 +1271,12 @@ protected:
             if (!std::binary_search(numbers.begin(), numbers.end(), number)) {
                 const auto* field = type->FindFieldByNumber(number);
                 YT_VERIFY(field);
-                YPathStack_.PushLiteral(std::string(field->GetYsonName()));
+                YPathStack_.Push(field->GetYsonName());
                 THROW_ERROR_EXCEPTION("Missing required field %v",
                     YPathStack_.GetHumanReadablePath())
-                    << TErrorAttribute("ypath", YPathStack_.GetPath())
-                    << TErrorAttribute("proto_type", type->GetFullName())
-                    << TErrorAttribute("proto_field", field->GetFullName());
+                    .With("ypath", YPathStack_.GetPath())
+                    .With("proto_type", type->GetFullName())
+                    .With("proto_field", field->GetFullName());
             }
         }
 
@@ -1244,11 +1288,11 @@ protected:
         for (auto index = 0; index + 1 < std::ssize(numbers); ++index) {
             if (numbers[index] == numbers[index + 1]) {
                 const auto* field = type->GetFieldByNumber(numbers[index]);
-                YPathStack_.PushLiteral(std::string(field->GetYsonName()));
+                YPathStack_.Push(field->GetYsonName());
                 THROW_ERROR_EXCEPTION("Duplicate field %v",
                     YPathStack_.GetHumanReadablePath())
-                    << TErrorAttribute("ypath", YPathStack_.GetPath())
-                    << TErrorAttribute("proto_type", type->GetFullName());
+                    .With("ypath", YPathStack_.GetPath())
+                    .With("proto_type", type->GetFullName());
             }
         }
     }
@@ -1264,16 +1308,16 @@ protected:
             case EUtf8Check::Disable:
                 return;
             case EUtf8Check::LogOnFail:
-                YT_LOG_WARNING("String field got non UTF-8 value (Path: %v, Value: %v)",
-                    YPathStack_.GetHumanReadablePath(),
-                    data);
+                YT_TLOG_WARNING("String field got non UTF-8 value")
+                    .With("Path", YPathStack_.GetHumanReadablePath())
+                    .With("Value", data);
                 return;
             case EUtf8Check::ThrowOnFail:
                 THROW_ERROR_EXCEPTION("Non UTF-8 value in string field %v",
                     YPathStack_.GetHumanReadablePath())
-                    << TErrorAttribute("non_utf8_string", data)
-                    << TErrorAttribute("ypath", YPathStack_.GetPath())
-                    << TErrorAttribute("proto_field", fieldFullName);
+                    .With("non_utf8_string", data)
+                    .With("ypath", YPathStack_.GetPath())
+                    .With("proto_field", fieldFullName);
         }
     }
 
@@ -1284,7 +1328,8 @@ private:
 ////////////////////////////////////////////////////////////////////////////////
 
 class TProtobufWriter
-    : public TProtobufTranscoderBase
+    : public IProtobufWriter
+    , public TProtobufTranscoderBase
     , public TForwardingYsonConsumer
 {
 public:
@@ -1307,6 +1352,46 @@ public:
         , TreeBuilder_(CreateBuilderFromFactory(GetEphemeralNodeFactory()))
     { }
 
+    bool TryOnProtobufMessage(TRange<TStringBuf> parts) override
+    {
+        if (!State_.ForwardingConsumers.empty()) {
+            return false;
+        }
+        if (TypeStack_.empty()) {
+            CodedOutputStream output(OutputStream_);
+            for (auto part : parts) {
+                output.WriteRaw(part.data(), part.size());
+            }
+            return true;
+        }
+
+        const auto* field = FieldStack_.back().Field;
+        if (!field || field->GetType() != FieldDescriptor::TYPE_MESSAGE) {
+            return false;
+        }
+
+        if (field->IsRepeated() && !FieldStack_.back().ParsingList) {
+            for (auto part : parts) {
+                WriteTag();
+                BodyCodedStream_.WriteVarint64(part.size());
+                BodyCodedStream_.WriteRaw(part.data(), part.size());
+            }
+        } else {
+            ui64 size = 0;
+            for (auto part : parts) {
+                size += part.size();
+            }
+            WriteTag();
+            BodyCodedStream_.WriteVarint64(size);
+            for (auto part : parts) {
+                BodyCodedStream_.WriteRaw(part.data(), part.size());
+            }
+        }
+        FieldStack_.pop_back();
+        YPathStack_.Pop();
+        return true;
+    }
+
 private:
     ZeroCopyOutputStream* const OutputStream_;
     const TProtobufMessageType* const RootType_;
@@ -1326,6 +1411,7 @@ private:
         TFieldNumberList RequiredFieldNumbers;
         TFieldNumberList NonRequiredFieldNumbers;
         int CurrentMapIndex = 0;
+        bool ParsingYsonList = false;
     };
     std::vector<TTypeEntry> TypeStack_;
 
@@ -1399,8 +1485,8 @@ private:
                         THROW_ERROR_EXCEPTION("Field %v cannot have value %Qv",
                             YPathStack_.GetHumanReadablePath(),
                             value)
-                            << TErrorAttribute("ypath", YPathStack_.GetPath())
-                            << TErrorAttribute("proto_type", enumType->GetFullName());
+                            .With("ypath", YPathStack_.GetPath())
+                            .With("proto_type", enumType->GetFullName());
                     }
                     if (field->IsPacked()) {
                         BodyCodedStream_.WriteVarint64(BodyCodedStream_.VarintSize32SignExtended(*optionalValue));
@@ -1412,8 +1498,8 @@ private:
                 default:
                     THROW_ERROR_EXCEPTION("Field %v cannot be parsed from \"string\" values",
                         YPathStack_.GetHumanReadablePath())
-                        << TErrorAttribute("ypath", YPathStack_.GetPath())
-                        << TErrorAttribute("proto_field", field->GetFullName());
+                        .With("ypath", YPathStack_.GetPath())
+                        .With("proto_field", field->GetFullName());
             }
         });
     }
@@ -1454,8 +1540,8 @@ private:
                 default:
                     THROW_ERROR_EXCEPTION("Field %v cannot be parsed from \"double\" values",
                         YPathStack_.GetHumanReadablePath())
-                        << TErrorAttribute("ypath", YPathStack_.GetPath())
-                        << TErrorAttribute("proto_field", field->GetFullName());
+                        .With("ypath", YPathStack_.GetPath())
+                        .With("proto_field", field->GetFullName());
             }
         });
     }
@@ -1468,8 +1554,8 @@ private:
             if (type != FieldDescriptor::TYPE_BOOL) {
                 THROW_ERROR_EXCEPTION("Field %v cannot be parsed from \"boolean\" values",
                     YPathStack_.GetHumanReadablePath())
-                    << TErrorAttribute("ypath", YPathStack_.GetPath())
-                    << TErrorAttribute("proto_field", field->GetFullName());
+                    .With("ypath", YPathStack_.GetPath())
+                    .With("proto_field", field->GetFullName());
             }
             if (field->IsPacked()) {
                 BodyCodedStream_.WriteVarint64(1);
@@ -1490,6 +1576,13 @@ private:
 
     void OnMyBeginList() override
     {
+        if (const auto* type = GetCurrentMessageType(); type && type->IsYsonList()) {
+            BeginMessage();
+            TypeStack_.back().ParsingYsonList = true;
+            FieldStack_.emplace_back(type->GetYsonListField());
+            return;
+        }
+
         ValidateNotRoot();
 
         const auto* field = FieldStack_.back().Field;
@@ -1515,10 +1608,36 @@ private:
     {
         YT_ASSERT(!TypeStack_.empty());
         FieldStack_.pop_back();
-        YPathStack_.Pop();
+        if (TypeStack_.back().ParsingYsonList) {
+            EndMessage();
+        } else {
+            YPathStack_.Pop();
+        }
     }
 
     void OnMyBeginMap() override
+    {
+        const auto* type = GetCurrentMessageType();
+        THROW_ERROR_EXCEPTION_IF(type && type->IsYsonList() && !GetProtobufInteropConfig()->AllowYsonListFromMap,
+            "Message %Qv with \"yson_list\" option cannot be parsed from \"map\" values",
+            type->GetFullName())
+            .With("ypath", YPathStack_.GetPath());
+
+        BeginMessage();
+    }
+
+    const TProtobufMessageType* GetCurrentMessageType() const
+    {
+        if (FieldStack_.empty()) {
+            return RootType_;
+        }
+        const auto& entry = FieldStack_.back();
+        return entry.Field && (!entry.Field->IsRepeated() || entry.ParsingList)
+            ? entry.Field->GetMessageType()
+            : nullptr;
+    }
+
+    void BeginMessage()
     {
         if (TypeStack_.empty()) {
             TypeStack_.emplace_back(RootType_);
@@ -1533,8 +1652,8 @@ private:
             if (field->GetType() != FieldDescriptor::TYPE_MESSAGE) {
                 THROW_ERROR_EXCEPTION("Field %v cannot be parsed from \"map\" values",
                     YPathStack_.GetHumanReadablePath())
-                    << TErrorAttribute("ypath", YPathStack_.GetPath())
-                    << TErrorAttribute("proto_field", field->GetFullName());
+                    .With("ypath", YPathStack_.GetPath())
+                    .With("proto_field", field->GetFullName());
             }
 
             ValidateNotRepeated();
@@ -1593,8 +1712,8 @@ private:
                     THROW_ERROR_EXCEPTION("Cannot parse a signed integral key of map %v from %Qv",
                         YPathStack_.GetHumanReadablePath(),
                         key)
-                        << TErrorAttribute("ypath", YPathStack_.GetPath())
-                        << TErrorAttribute("proto_field", field->GetFullName());
+                        .With("ypath", YPathStack_.GetPath())
+                        .With("proto_field", field->GetFullName());
                 }
                 WriteIntegerScalar(keyField, keyValue);
                 break;
@@ -1609,8 +1728,8 @@ private:
                     THROW_ERROR_EXCEPTION("Cannot parse an unsigned integral key of map %v from %Qv",
                         YPathStack_.GetHumanReadablePath(),
                         key)
-                        << TErrorAttribute("ypath", YPathStack_.GetPath())
-                        << TErrorAttribute("proto_field", field->GetFullName());
+                        .With("ypath", YPathStack_.GetPath())
+                        .With("proto_field", field->GetFullName());
                 }
                 WriteIntegerScalar(keyField, keyValue);
                 break;
@@ -1688,8 +1807,8 @@ private:
             THROW_ERROR_EXCEPTION("Unknown field %Qv at %v",
                 key,
                 YPathStack_.GetHumanReadablePath())
-                << TErrorAttribute("ypath", YPathStack_.GetPath())
-                << TErrorAttribute("proto_type", type->GetFullName());
+                .With("ypath", YPathStack_.GetPath())
+                .With("proto_type", type->GetFullName());
         }
 
         auto number = field->GetNumber();
@@ -1700,21 +1819,9 @@ private:
             typeEntry.NonRequiredFieldNumbers.push_back(number);
         }
         FieldStack_.emplace_back(field);
-        YPathStack_.PushLiteral(std::string(field->GetYsonName()));
+        YPathStack_.Push(field->GetYsonName());
 
-        if (field->IsYsonString()) {
-            YsonString_.clear();
-            Forward(&YsonStringWriter_, [this] {
-                YsonStringWriter_.Flush();
-
-                WriteScalar([this] {
-                    BodyCodedStream_.WriteVarint64(YsonString_.length());
-                    BodyCodedStream_.WriteRaw(YsonString_.data(), static_cast<int>(YsonString_.length()));
-                });
-            });
-        } else {
-            TryWriteCustomlyConvertibleType();
-        }
+        TryWriteCustomlyConvertibleType();
     }
 
     void OnMyKeyedItemAttributeDictionary(TStringBuf key)
@@ -1729,6 +1836,17 @@ private:
     }
 
     void OnMyEndMap() override
+    {
+        const auto* type = TypeStack_.back().Type;
+        THROW_ERROR_EXCEPTION_IF(TypeStack_.back().ParsingYsonList,
+            "Unexpected end of map while parsing YSON list message %Qv",
+            type->GetFullName())
+            .With("ypath", YPathStack_.GetPath());
+
+        EndMessage();
+    }
+
+    void EndMessage()
     {
         auto& typeEntry = TypeStack_.back();
         const auto* type = typeEntry.Type;
@@ -1767,7 +1885,7 @@ private:
     void ThrowAttributesNotSupported()
     {
         THROW_ERROR_EXCEPTION("Attributes are not supported")
-            << TErrorAttribute("ypath", YPathStack_.GetPath());
+            .With("ypath", YPathStack_.GetPath());
     }
 
     void OnMyBeginAttributes() override
@@ -1891,8 +2009,8 @@ private:
     {
         if (FieldStack_.empty()) {
             THROW_ERROR_EXCEPTION("Protobuf message can only be parsed from \"map\" values")
-                << TErrorAttribute("ypath", YPathStack_.GetPath())
-                << TErrorAttribute("proto_type", RootType_->GetFullName());
+                .With("ypath", YPathStack_.GetPath())
+                .With("proto_type", RootType_->GetFullName());
         }
     }
 
@@ -1905,14 +2023,14 @@ private:
         if (field->IsYsonMap()) {
             THROW_ERROR_EXCEPTION("Map %v cannot be parsed from scalar values",
                 YPathStack_.GetHumanReadablePath())
-                << TErrorAttribute("ypath", YPathStack_.GetPath())
-                << TErrorAttribute("proto_field", field->GetFullName());
+                .With("ypath", YPathStack_.GetPath())
+                .With("proto_field", field->GetFullName());
         }
         if (field->IsRepeated()) {
             THROW_ERROR_EXCEPTION("Field %v is repeated and cannot be parsed from scalar values",
                 YPathStack_.GetHumanReadablePath())
-                << TErrorAttribute("ypath", YPathStack_.GetPath())
-                << TErrorAttribute("proto_field", field->GetFullName());
+                .With("ypath", YPathStack_.GetPath())
+                .With("proto_field", field->GetFullName());
         }
     }
 
@@ -1921,15 +2039,15 @@ private:
         if (FieldStack_.back().ParsingList) {
             THROW_ERROR_EXCEPTION("Items of list %v cannot be lists themselves",
                 YPathStack_.GetHumanReadablePath())
-                << TErrorAttribute("ypath", YPathStack_.GetPath());
+                .With("ypath", YPathStack_.GetPath());
         }
 
         const auto* field = FieldStack_.back().Field;
         if (!field->IsRepeated()) {
             THROW_ERROR_EXCEPTION("Field %v is not repeated and cannot be parsed from \"list\" values",
                 YPathStack_.GetHumanReadablePath())
-                << TErrorAttribute("ypath", YPathStack_.GetPath())
-                << TErrorAttribute("proto_field", field->GetFullName());
+                .With("ypath", YPathStack_.GetPath())
+                .With("proto_field", field->GetFullName());
         }
     }
 
@@ -2083,8 +2201,8 @@ private:
                     THROW_ERROR_EXCEPTION("Unknown value %v for field %v",
                         i32Value,
                         YPathStack_.GetHumanReadablePath())
-                        << TErrorAttribute("ypath", YPathStack_.GetPath())
-                        << TErrorAttribute("proto_field", field->GetFullName());
+                        .With("ypath", YPathStack_.GetPath())
+                        .With("proto_field", field->GetFullName());
                 }
                 if (field->IsPacked()) {
                     BodyCodedStream_.WriteVarint64(BodyCodedStream_.VarintSize32SignExtended(i32Value));
@@ -2114,8 +2232,8 @@ private:
             default:
                 THROW_ERROR_EXCEPTION("Field %v cannot be parsed from integer values",
                     YPathStack_.GetHumanReadablePath())
-                    << TErrorAttribute("ypath", YPathStack_.GetPath())
-                    << TErrorAttribute("proto_field", field->GetFullName());
+                    .With("ypath", YPathStack_.GetPath())
+                    .With("proto_field", field->GetFullName());
         }
     }
 
@@ -2128,8 +2246,8 @@ private:
                 value,
                 YPathStack_.GetHumanReadablePath(),
                 toTypeName)
-                << TErrorAttribute("ypath", YPathStack_.GetPath())
-                << TErrorAttribute("proto_field", field->GetFullName());
+                .With("ypath", YPathStack_.GetPath())
+                .With("proto_field", field->GetFullName());
         }
         return *result;
     }
@@ -2141,8 +2259,20 @@ private:
         }
 
         const auto* field = FieldStack_.back().Field;
-        const auto* converter = field->GetCustomFieldConverter<TProtobufMessageBytesFieldConverter>();
-        if (converter) {
+        if (field->IsYsonString()) {
+            if (field->IsRepeated() && !FieldStack_.back().ParsingList) {
+                return;
+            }
+            YsonString_.clear();
+            Forward(&YsonStringWriter_, [this] {
+                YsonStringWriter_.Flush();
+
+                WriteScalar([this] {
+                    BodyCodedStream_.WriteVarint64(YsonString_.length());
+                    BodyCodedStream_.WriteRaw(YsonString_.data(), static_cast<int>(YsonString_.length()));
+                });
+            });
+        } else if (const auto* converter = field->GetCustomFieldConverter<TProtobufMessageBytesFieldConverter>()) {
             if (field->IsRepeated() && !FieldStack_.back().ParsingList) {
                 return;
             }
@@ -2176,7 +2306,7 @@ private:
     }
 };
 
-std::unique_ptr<IYsonConsumer> CreateProtobufWriter(
+std::unique_ptr<IProtobufWriter> CreateProtobufWriter(
     ZeroCopyOutputStream* outputStream,
     const TProtobufMessageType* rootType,
     TProtobufWriterOptions options)
@@ -2205,7 +2335,7 @@ public:
     void Parse()
     {
         TypeStack_.emplace_back(RootType_);
-        Consumer_->OnBeginMap();
+        OnBeginMessage();
 
         while (true) {
             auto& typeEntry = TypeStack_.back();
@@ -2221,7 +2351,7 @@ public:
             }
 
             if (!flag) {
-                if (typeEntry.RepeatedField) {
+                if (typeEntry.RepeatedField && !type->IsYsonList()) {
                     if (typeEntry.RepeatedField->IsYsonMap()) {
                         OnEndMap();
                     } else {
@@ -2246,10 +2376,11 @@ public:
                 if (IsYsonMapEntry()) {
                     if (typeEntry.RequiredFieldNumbers.size() != 2) {
                         THROW_ERROR_EXCEPTION("Incomplete entry in protobuf map")
-                            << TErrorAttribute("ypath", YPathStack_.GetPath());
+                            .With("ypath", YPathStack_.GetPath());
                     }
                 } else {
-                    OnEndMap();
+                    OnEndMessage();
+                    YPathStack_.Pop();
                 }
                 TypeStack_.pop_back();
 
@@ -2259,7 +2390,7 @@ public:
             }
         }
 
-        Consumer_->OnEndMap();
+        OnEndMessage();
         TypeStack_.pop_back();
 
         YT_VERIFY(TypeStack_.empty());
@@ -2279,6 +2410,7 @@ private:
     {
         explicit TTypeEntry(const TProtobufMessageType* type)
             : Type(type)
+            , RepeatedField(type->GetYsonListField())
         { }
 
         const TProtobufMessageType* Type;
@@ -2315,6 +2447,24 @@ private:
     std::vector<char> PooledKey_;
     std::vector<char> PooledValue_;
 
+    void OnBeginMessage()
+    {
+        if (TypeStack_.back().Type->IsYsonList()) {
+            Consumer_->OnBeginList();
+        } else {
+            Consumer_->OnBeginMap();
+        }
+    }
+
+    void OnEndMessage()
+    {
+        if (TypeStack_.back().Type->IsYsonList()) {
+            Consumer_->OnEndList();
+        } else {
+            Consumer_->OnEndMap();
+        }
+    }
+
     void OnBeginMap()
     {
         Consumer_->OnBeginMap();
@@ -2323,7 +2473,7 @@ private:
     void OnKeyedItem(const TProtobufField* field)
     {
         Consumer_->OnKeyedItem(field->GetYsonName());
-        YPathStack_.PushLiteral(std::string(field->GetYsonName()));
+        YPathStack_.Push(field->GetYsonName());
     }
 
     void OnKeyedItem(TStringBuf key)
@@ -2398,7 +2548,7 @@ private:
             case ProtobufMapKeyFieldNumber: {
                 if (typeEntry.RequiredFieldNumbers.size() != 1) {
                     THROW_ERROR_EXCEPTION("Out-of-order protobuf map key")
-                        << TErrorAttribute("ypath", YPathStack_.GetPath());
+                        .With("ypath", YPathStack_.GetPath());
                 }
 
                 const auto* field = type->GetFieldByNumber(fieldNumber);
@@ -2407,8 +2557,8 @@ private:
                         ui64 keyValue;
                         if (!CodedStream_.ReadVarint64(&keyValue)) {
                             THROW_ERROR_EXCEPTION("Error reading \"varint\" value for protobuf map key")
-                                << TErrorAttribute("ypath", YPathStack_.GetPath())
-                                << TErrorAttribute("proto_field", field->GetFullName());
+                                .With("ypath", YPathStack_.GetPath())
+                                .With("proto_field", field->GetFullName());
                         }
 
                         switch (field->GetType()) {
@@ -2442,8 +2592,8 @@ private:
                         ui32 keyValue;
                         if (!CodedStream_.ReadRaw(&keyValue, sizeof(keyValue))) {
                             THROW_ERROR_EXCEPTION("Error reading \"fixed32\" value for protobuf map key")
-                                << TErrorAttribute("ypath", YPathStack_.GetPath())
-                                << TErrorAttribute("proto_field", field->GetFullName());
+                                .With("ypath", YPathStack_.GetPath())
+                                .With("proto_field", field->GetFullName());
                         }
 
                         if (IsSignedIntegralType(field->GetType())) {
@@ -2458,8 +2608,8 @@ private:
                         ui64 keyValue;
                         if (!CodedStream_.ReadRaw(&keyValue, sizeof(keyValue))) {
                             THROW_ERROR_EXCEPTION("Error reading \"fixed64\" value for protobuf map key")
-                                << TErrorAttribute("ypath", YPathStack_.GetPath())
-                                << TErrorAttribute("proto_field", field->GetFullName());
+                                .With("ypath", YPathStack_.GetPath())
+                                .With("proto_field", field->GetFullName());
                         }
 
                         if (IsSignedIntegralType(field->GetType())) {
@@ -2474,24 +2624,24 @@ private:
                         ui64 keyLength;
                         if (!CodedStream_.ReadVarint64(&keyLength)) {
                             THROW_ERROR_EXCEPTION("Error reading \"varint\" value for protobuf map key length")
-                                << TErrorAttribute("ypath", YPathStack_.GetPath())
-                                << TErrorAttribute("proto_field", field->GetFullName());
+                                .With("ypath", YPathStack_.GetPath())
+                                .With("proto_field", field->GetFullName());
                         }
 
                         constexpr ui64 MaxMapKeyLength = 1_MB;
                         if (keyLength > MaxMapKeyLength) {
                             THROW_ERROR_EXCEPTION("Protobuf map key length exceeds limit")
-                                << TErrorAttribute("ypath", YPathStack_.GetPath())
-                                << TErrorAttribute("proto_field", field->GetFullName())
-                                << TErrorAttribute("key_length", keyLength)
-                                << TErrorAttribute("limit", MaxMapKeyLength);
+                                .With("ypath", YPathStack_.GetPath())
+                                .With("proto_field", field->GetFullName())
+                                .With("key_length", keyLength)
+                                .With("limit", MaxMapKeyLength);
                         }
 
                         PooledString_.resize(keyLength);
                         if (!CodedStream_.ReadRaw(PooledString_.data(), keyLength)) {
                             THROW_ERROR_EXCEPTION("Error reading \"string\" value for protobuf map key")
-                                << TErrorAttribute("ypath", YPathStack_.GetPath())
-                                << TErrorAttribute("proto_field", field->GetFullName());
+                                .With("ypath", YPathStack_.GetPath())
+                                .With("proto_field", field->GetFullName());
                         }
                         break;
                     }
@@ -2499,8 +2649,8 @@ private:
                     default:
                         THROW_ERROR_EXCEPTION("Unexpected wire type tag %x for protobuf map key",
                             tag)
-                            << TErrorAttribute("ypath", YPathStack_.GetPath())
-                            << TErrorAttribute("proto_field", field->GetFullName());
+                            .With("ypath", YPathStack_.GetPath())
+                            .With("proto_field", field->GetFullName());
                 }
 
                 OnKeyedItem(TStringBuf(PooledString_.data(), PooledString_.size()));
@@ -2510,7 +2660,7 @@ private:
             case ProtobufMapValueFieldNumber: {
                 if (typeEntry.RequiredFieldNumbers.size() != 2) {
                     THROW_ERROR_EXCEPTION("Out-of-order protobuf map value")
-                        << TErrorAttribute("ypath", YPathStack_.GetPath());
+                        .With("ypath", YPathStack_.GetPath());
                 }
 
                 const auto* field = type->GetFieldByNumber(fieldNumber);
@@ -2521,7 +2671,7 @@ private:
             default:
                 THROW_ERROR_EXCEPTION("Unexpected field number %v in protobuf map",
                     fieldNumber)
-                    << TErrorAttribute("ypath", YPathStack_.GetPath());
+                    .With("ypath", YPathStack_.GetPath());
         }
 
         return true;
@@ -2556,12 +2706,12 @@ private:
         // NB: If field with number equal to `UnknownFieldNumber` exists, treat it just like every other field.
         // Serialization layer already disallows such mismatches.
         if (!field) {
-            if (fieldNumber == type->GetUnknownFieldNumber()) {
+            if (fieldNumber == type->GetUnknownFieldNumber() && !type->IsYsonList()) {
                 if (wireType != WireFormatLite::WIRETYPE_LENGTH_DELIMITED) {
                     THROW_ERROR_EXCEPTION("Invalid wire type %v while parsing unknown field at %v",
                         static_cast<int>(wireType),
                         YPathStack_.GetHumanReadablePath())
-                        << TErrorAttribute("ypath", YPathStack_.GetPath());
+                        .With("ypath", YPathStack_.GetPath());
                 }
 
                 handleRepeated();
@@ -2575,7 +2725,7 @@ private:
                         if (!CodedStream_.ReadVarint64(&unsignedValue)) {
                             THROW_ERROR_EXCEPTION("Error reading \"varint\" value for unknown field %v",
                                 fieldNumber)
-                                << TErrorAttribute("ypath", YPathStack_.GetPath());
+                                .With("ypath", YPathStack_.GetPath());
                         }
                         break;
                     }
@@ -2585,7 +2735,7 @@ private:
                         if (!CodedStream_.ReadLittleEndian32(&unsignedValue)) {
                             THROW_ERROR_EXCEPTION("Error reading \"fixed32\" value for unknown field %v",
                                 fieldNumber)
-                                << TErrorAttribute("ypath", YPathStack_.GetPath());
+                                .With("ypath", YPathStack_.GetPath());
                         }
                         break;
                     }
@@ -2595,7 +2745,7 @@ private:
                         if (!CodedStream_.ReadLittleEndian64(&unsignedValue)) {
                             THROW_ERROR_EXCEPTION("Error reading \"fixed64\" value for unknown field %v",
                                 fieldNumber)
-                                << TErrorAttribute("ypath", YPathStack_.GetPath());
+                                .With("ypath", YPathStack_.GetPath());
                         }
                         break;
                     }
@@ -2605,18 +2755,18 @@ private:
                         if (!CodedStream_.ReadVarint64(&length)) {
                             THROW_ERROR_EXCEPTION("Error reading \"varint\" value for unknown field %v",
                                 fieldNumber)
-                                << TErrorAttribute("ypath", YPathStack_.GetPath());
+                                .With("ypath", YPathStack_.GetPath());
                         }
                         if (length > std::numeric_limits<int>::max()) {
                             THROW_ERROR_EXCEPTION("Invalid length %v for unknown field %v",
                                 length,
                                 fieldNumber)
-                                << TErrorAttribute("ypath", YPathStack_.GetPath());
+                                .With("ypath", YPathStack_.GetPath());
                         }
                         if (!CodedStream_.Skip(static_cast<int>(length))) {
                             THROW_ERROR_EXCEPTION("Error skipping unknown length-delimited field %v",
                                 fieldNumber)
-                                << TErrorAttribute("ypath", YPathStack_.GetPath());
+                                .With("ypath", YPathStack_.GetPath());
                         }
                         break;
                     }
@@ -2625,15 +2775,15 @@ private:
                         THROW_ERROR_EXCEPTION("Unexpected wire type tag %x for unknown field %v",
                             tag,
                             fieldNumber)
-                            << TErrorAttribute("ypath", YPathStack_.GetPath());
+                            .With("ypath", YPathStack_.GetPath());
                 }
                 return true;
             }
             THROW_ERROR_EXCEPTION("Unknown field number %v at %v",
                 fieldNumber,
                 YPathStack_.GetHumanReadablePath())
-                << TErrorAttribute("ypath", YPathStack_.GetPath())
-                << TErrorAttribute("proto_type", type->GetFullName());
+                .With("ypath", YPathStack_.GetPath())
+                .With("proto_type", type->GetFullName());
         }
 
         if (typeEntry.RepeatedField == field) {
@@ -2676,8 +2826,8 @@ private:
                 YPathStack_.GetHumanReadablePath(),
                 length,
                 sizeof(T))
-                << TErrorAttribute("ypath", YPathStack_.GetPath())
-                << TErrorAttribute("proto_field", field->GetFullName());
+                .With("ypath", YPathStack_.GetPath())
+                .With("proto_field", field->GetFullName());
         }
         for (auto index = 0u; index < length / sizeof(T); ++index) {
             T unsignedValue;
@@ -2691,8 +2841,8 @@ private:
                 THROW_ERROR_EXCEPTION("Error reading %Qv value from field %v",
                     field->GetTypeName(),
                     YPathStack_.GetHumanReadablePath())
-                    << TErrorAttribute("ypath", YPathStack_.GetPath())
-                    << TErrorAttribute("proto_field", field->GetFullName());
+                    .With("ypath", YPathStack_.GetPath())
+                    .With("proto_field", field->GetFullName());
             }
             if (index > 0) {
                 YT_ASSERT(field->IsRepeated());
@@ -2714,8 +2864,8 @@ private:
                 YPathStack_.GetHumanReadablePath(),
                 length,
                 size)
-                << TErrorAttribute("ypath", YPathStack_.GetPath())
-                << TErrorAttribute("proto_field", field->GetFullName());
+                .With("ypath", YPathStack_.GetPath())
+                .With("proto_field", field->GetFullName());
         }
         ArrayInputStream array(data, length);
         CodedInputStream in(&array);
@@ -2732,8 +2882,8 @@ private:
                 THROW_ERROR_EXCEPTION("Error reading \"%v\" value for field %v",
                     field->GetTypeName(),
                     YPathStack_.GetHumanReadablePath())
-                    << TErrorAttribute("ypath", YPathStack_.GetPath())
-                    << TErrorAttribute("proto_field", field->GetFullName());
+                    .With("ypath", YPathStack_.GetPath())
+                    .With("proto_field", field->GetFullName());
             }
             if (index > 0) {
                 YT_ASSERT(field->IsRepeated());
@@ -2761,8 +2911,8 @@ private:
                 static_cast<int>(wireType),
                 YPathStack_.GetHumanReadablePath(),
                 static_cast<int>(canonicalWireType))
-                << TErrorAttribute("ypath", YPathStack_.GetPath())
-                << TErrorAttribute("proto_field", field->GetFullName());
+                .With("ypath", YPathStack_.GetPath())
+                .With("proto_field", field->GetFullName());
         }
 
         auto storeEnumAsInt = [this, field] (auto value) {
@@ -2771,8 +2921,8 @@ private:
                 THROW_ERROR_EXCEPTION("Unknown value %v for field %v",
                     value,
                     YPathStack_.GetHumanReadablePath())
-                    << TErrorAttribute("ypath", YPathStack_.GetPath())
-                    << TErrorAttribute("proto_field", field->GetFullName());
+                    .With("ypath", YPathStack_.GetPath())
+                    .With("proto_field", field->GetFullName());
             }
             Consumer_->OnInt64Scalar(value);
         };
@@ -2784,8 +2934,8 @@ private:
                 THROW_ERROR_EXCEPTION("Unknown value %v for field %v",
                     signedValue,
                     YPathStack_.GetHumanReadablePath())
-                    << TErrorAttribute("ypath", YPathStack_.GetPath())
-                    << TErrorAttribute("proto_field", field->GetFullName());
+                    .With("ypath", YPathStack_.GetPath())
+                    .With("proto_field", field->GetFullName());
             }
             Consumer_->OnStringScalar(literal);
         };
@@ -2796,8 +2946,8 @@ private:
                 if (!CodedStream_.ReadVarint64(&unsignedValue)) {
                     THROW_ERROR_EXCEPTION("Error reading \"varint\" value for field %v",
                         YPathStack_.GetHumanReadablePath())
-                        << TErrorAttribute("ypath", YPathStack_.GetPath())
-                        << TErrorAttribute("proto_field", field->GetFullName());
+                        .With("ypath", YPathStack_.GetPath())
+                        .With("proto_field", field->GetFullName());
                 }
 
                 switch (field->GetType()) {
@@ -2862,8 +3012,8 @@ private:
                     default:
                         THROW_ERROR_EXCEPTION("Unexpected \"varint\" value for field %v",
                             YPathStack_.GetHumanReadablePath())
-                            << TErrorAttribute("ypath", YPathStack_.GetPath())
-                            << TErrorAttribute("proto_field", field->GetFullName());
+                            .With("ypath", YPathStack_.GetPath())
+                            .With("proto_field", field->GetFullName());
                 }
                 break;
             }
@@ -2873,8 +3023,8 @@ private:
                 if (!CodedStream_.ReadLittleEndian32(&unsignedValue)) {
                     THROW_ERROR_EXCEPTION("Error reading \"fixed32\" value for field %v",
                         YPathStack_.GetHumanReadablePath())
-                        << TErrorAttribute("ypath", YPathStack_.GetPath())
-                        << TErrorAttribute("proto_field", field->GetFullName());
+                        .With("ypath", YPathStack_.GetPath())
+                        .With("proto_field", field->GetFullName());
                 }
 
                 switch (field->GetType()) {
@@ -2913,8 +3063,8 @@ private:
                     default:
                         THROW_ERROR_EXCEPTION("Unexpected \"fixed32\" value for field %v",
                             YPathStack_.GetHumanReadablePath())
-                            << TErrorAttribute("ypath", YPathStack_.GetPath())
-                            << TErrorAttribute("proto_field", field->GetFullName());
+                            .With("ypath", YPathStack_.GetPath())
+                            .With("proto_field", field->GetFullName());
                 }
                 break;
             }
@@ -2924,8 +3074,8 @@ private:
                 if (!CodedStream_.ReadLittleEndian64(&unsignedValue)) {
                     THROW_ERROR_EXCEPTION("Error reading \"fixed64\" value for field %v",
                         YPathStack_.GetHumanReadablePath())
-                        << TErrorAttribute("ypath", YPathStack_.GetPath())
-                        << TErrorAttribute("proto_field", field->GetFullName());
+                        .With("ypath", YPathStack_.GetPath())
+                        .With("proto_field", field->GetFullName());
                 }
 
                 switch (field->GetType()) {
@@ -2964,8 +3114,8 @@ private:
                     default:
                         THROW_ERROR_EXCEPTION("Unexpected \"fixed64\" value for field %v",
                             YPathStack_.GetHumanReadablePath())
-                            << TErrorAttribute("ypath", YPathStack_.GetPath())
-                            << TErrorAttribute("proto_field", field->GetFullName());
+                            .With("ypath", YPathStack_.GetPath())
+                            .With("proto_field", field->GetFullName());
                 }
                 break;
             }
@@ -2975,8 +3125,8 @@ private:
                 if (!CodedStream_.ReadVarint64(&length)) {
                     THROW_ERROR_EXCEPTION("Error reading \"varint\" value for field %v",
                         YPathStack_.GetHumanReadablePath())
-                        << TErrorAttribute("ypath", YPathStack_.GetPath())
-                        << TErrorAttribute("proto_field", field->GetFullName());
+                        .With("ypath", YPathStack_.GetPath())
+                        .With("proto_field", field->GetFullName());
                 }
 
                 switch (field->GetType()) {
@@ -2986,8 +3136,8 @@ private:
                         if (!CodedStream_.ReadRaw(PooledString_.data(), length)) {
                             THROW_ERROR_EXCEPTION("Error reading \"string\" value for field %v",
                                 YPathStack_.GetHumanReadablePath())
-                                << TErrorAttribute("ypath", YPathStack_.GetPath())
-                                << TErrorAttribute("proto_field", field->GetFullName());
+                                .With("ypath", YPathStack_.GetPath())
+                                .With("proto_field", field->GetFullName());
                         }
                         TStringBuf data(PooledString_.data(), length);
                         if (field->GetType() == FieldDescriptor::TYPE_STRING) {
@@ -3020,7 +3170,7 @@ private:
                             LimitStack_.push_back(CodedStream_.PushLimit(static_cast<int>(length)));
                             TypeStack_.emplace_back(field->GetMessageType());
                             if (!IsYsonMapEntry()) {
-                                OnBeginMap();
+                                OnBeginMessage();
                             }
                         }
                         break;
@@ -3157,8 +3307,8 @@ private:
                     default:
                         THROW_ERROR_EXCEPTION("Unexpected \"length-delimited\" value for field %v",
                             YPathStack_.GetHumanReadablePath())
-                            << TErrorAttribute("ypath", YPathStack_.GetPath())
-                            << TErrorAttribute("proto_field", field->GetFullName());
+                            .With("ypath", YPathStack_.GetPath())
+                            .With("proto_field", field->GetFullName());
                 }
                 break;
             }
@@ -3166,8 +3316,8 @@ private:
             default:
                 THROW_ERROR_EXCEPTION("Unexpected wire type tag %x",
                     tag)
-                    << TErrorAttribute("ypath", YPathStack_.GetPath())
-                    << TErrorAttribute("proto_field", field->GetFullName());
+                    .With("ypath", YPathStack_.GetPath())
+                    .With("proto_field", field->GetFullName());
         }
     }
 
@@ -3177,7 +3327,7 @@ private:
             THROW_ERROR_EXCEPTION("Invalid wire type %v while parsing attribute dictionary %v",
                 static_cast<int>(actualWireType),
                 YPathStack_.GetHumanReadablePath())
-                << TErrorAttribute("ypath", YPathStack_.GetPath());
+                .With("ypath", YPathStack_.GetPath());
         };
 
         auto expectWireType = [&] (WireFormatLite::WireType actualWireType, WireFormatLite::WireType expectedWireType) {
@@ -3190,7 +3340,7 @@ private:
             THROW_ERROR_EXCEPTION("Invalid field number %v while parsing attribute dictionary %v",
                 actualFieldNumber,
                 YPathStack_.GetHumanReadablePath())
-                << TErrorAttribute("ypath", YPathStack_.GetPath());
+                .With("ypath", YPathStack_.GetPath());
         };
 
         auto expectFieldNumber = [&] (int actualFieldNumber, int expectedFieldNumber) {
@@ -3218,7 +3368,7 @@ private:
             THROW_ERROR_EXCEPTION("Invalid wire type %v while parsing key-value pair at %v",
                 static_cast<int>(actualWireType),
                 YPathStack_.GetHumanReadablePath())
-                << TErrorAttribute("ypath", YPathStack_.GetPath());
+                .With("ypath", YPathStack_.GetPath());
         };
 
         auto expectWireType = [&] (WireFormatLite::WireType actualWireType, WireFormatLite::WireType expectedWireType) {
@@ -3231,7 +3381,7 @@ private:
             THROW_ERROR_EXCEPTION("Invalid field number %v while parsing key-value pair at %v",
                 actualFieldNumber,
                 YPathStack_.GetHumanReadablePath())
-                << TErrorAttribute("ypath", YPathStack_.GetPath());
+                .With("ypath", YPathStack_.GetPath());
         };
 
         auto readVarint64 = [&] {
@@ -3239,7 +3389,7 @@ private:
             if (!CodedStream_.ReadVarint64(&value)) {
                 THROW_ERROR_EXCEPTION("Error reading \"varint\" value while parsing key-value pair at %v",
                     YPathStack_.GetHumanReadablePath())
-                    << TErrorAttribute("ypath", YPathStack_.GetPath());
+                    .With("ypath", YPathStack_.GetPath());
             }
             return value;
         };
@@ -3250,7 +3400,7 @@ private:
             if (!CodedStream_.ReadRaw(pool->data(), length)) {
                 THROW_ERROR_EXCEPTION("Error reading \"string\" value while parsing key-value pair at %v",
                     YPathStack_.GetHumanReadablePath())
-                    << TErrorAttribute("ypath", YPathStack_.GetPath());
+                    .With("ypath", YPathStack_.GetPath());
             }
             return TStringBuf(pool->data(), length);
         };
@@ -3273,7 +3423,7 @@ private:
                     if (key) {
                         THROW_ERROR_EXCEPTION("Duplicate key found while parsing key-value pair at%v",
                             YPathStack_.GetHumanReadablePath())
-                            << TErrorAttribute("ypath", YPathStack_.GetPath());
+                            .With("ypath", YPathStack_.GetPath());
                     }
                     key = readString(&PooledKey_);
                     break;
@@ -3284,7 +3434,7 @@ private:
                     if (value) {
                         THROW_ERROR_EXCEPTION("Duplicate value found while parsing key-value pair at %v",
                             YPathStack_.GetHumanReadablePath())
-                            << TErrorAttribute("ypath", YPathStack_.GetPath());
+                            .With("ypath", YPathStack_.GetPath());
                     }
                     value = readString(&PooledValue_);
                     break;
@@ -3299,12 +3449,12 @@ private:
         if (!key) {
             THROW_ERROR_EXCEPTION("Missing key while parsing key-value pair at %v",
                 YPathStack_.GetHumanReadablePath())
-                << TErrorAttribute("ypath", YPathStack_.GetPath());
+                .With("ypath", YPathStack_.GetPath());
         }
         if (!value) {
             THROW_ERROR_EXCEPTION("Missing value while parsing key-value pair %v",
                 YPathStack_.GetHumanReadablePath())
-                << TErrorAttribute("ypath", YPathStack_.GetPath());
+                .With("ypath", YPathStack_.GetPath());
         }
 
         Consumer_->OnKeyedItem(*key);
@@ -3361,8 +3511,8 @@ TProtobufElementResolveResult GetProtobufElementFromField(
     if (std::holds_alternative<std::unique_ptr<TProtobufScalarElement>>(element) && !tokenizer.GetSuffix().empty()) {
         THROW_ERROR_EXCEPTION("Field %v is scalar and does not support nested access",
             FormatYPath(tokenizer.GetPrefixPlusToken()))
-            << TErrorAttribute("ypath", tokenizer.GetPrefixPlusToken())
-            << TErrorAttribute("proto_field", field->GetFullName());
+            .With("ypath", tokenizer.GetPrefixPlusToken())
+            .With("proto_field", field->GetFullName());
     }
     return TProtobufElementResolveResult{
         std::move(element),
@@ -3417,6 +3567,18 @@ TProtobufElementResolveResult ResolveProtobufElementByYPath(
             return makeResult(std::make_unique<TProtobufAnyElement>());
         }
 
+        if (const auto* field = currentType->GetYsonListField()) {
+            tokenizer.Advance();
+            if (!options.AllowAsterisks || tokenizer.GetType() != NYPath::ETokenType::Asterisk) {
+                tokenizer.ExpectListIndex();
+            }
+            if (!field->IsMessage()) {
+                return GetProtobufElementFromField(field, /*insideRepeated*/ true, tokenizer);
+            }
+            currentType = field->GetMessageType();
+            continue;
+        }
+
         tokenizer.Advance();
         if (options.AllowAsterisks && tokenizer.GetType() == NYPath::ETokenType::Asterisk) {
             tokenizer.Advance();
@@ -3433,8 +3595,8 @@ TProtobufElementResolveResult ResolveProtobufElementByYPath(
             }
             THROW_ERROR_EXCEPTION("No such field %v",
                 FormatYPath(tokenizer.GetPrefixPlusToken()))
-                << TErrorAttribute("ypath", tokenizer.GetPrefixPlusToken())
-                << TErrorAttribute("message_type", currentType->GetFullName());
+                .With("ypath", tokenizer.GetPrefixPlusToken())
+                .With("message_type", currentType->GetFullName());
         }
 
         if (!field->IsMessage()) {

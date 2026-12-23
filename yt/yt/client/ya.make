@@ -8,7 +8,7 @@ PROTO_NAMESPACE(yt)
 
 SRCS(
     api/config.cpp
-    api/chaos_lease_base.cpp
+    api/chaos_lease.cpp
     api/client.cpp
     api/client_common.cpp
     api/client_cache.cpp
@@ -19,6 +19,8 @@ SRCS(
     api/distributed_file_session.cpp
     api/distributed_file_client.cpp
     api/etc_client.cpp
+    api/file_client.cpp
+    api/flow_client.cpp
     api/journal_client.cpp
     api/not_implemented_client.cpp
     api/operation_client.cpp
@@ -38,10 +40,10 @@ SRCS(
     api/options.cpp
     api/shuffle_client.cpp
     api/table_partition_reader.cpp
+    api/table_reader.cpp
     api/private.cpp
 
     api/rpc_proxy/address_helpers.cpp
-    api/rpc_proxy/chaos_lease.cpp
     api/rpc_proxy/client_base.cpp
     api/rpc_proxy/client_impl.cpp
     api/rpc_proxy/cluster_directory.cpp
@@ -54,6 +56,7 @@ SRCS(
     api/rpc_proxy/journal_reader.cpp
     api/rpc_proxy/journal_writer.cpp
     api/rpc_proxy/public.cpp
+    api/rpc_proxy/request_tags.cpp
     api/rpc_proxy/row_batch_reader.cpp
     api/rpc_proxy/row_batch_writer.cpp
     api/rpc_proxy/row_stream.cpp
@@ -90,11 +93,13 @@ SRCS(
     chunk_client/public.cpp
     chunk_client/read_limit.cpp
     chunk_client/ready_event_reader_base.cpp
+    chunk_client/timing_statistics.cpp
 
     file_client/config.cpp
 
     journal_client/public.cpp
     journal_client/config.cpp
+    journal_client/helpers.cpp
 
     cypress_client/public.cpp
 
@@ -163,6 +168,7 @@ SRCS(
     table_client/versioned_io_options.cpp
     table_client/composite_compare.cpp
     table_client/columnar.cpp
+    table_client/columnar_data_weight.cpp
     table_client/record_codegen_cpp.cpp
     table_client/record_helpers.cpp
 
@@ -180,6 +186,7 @@ SRCS(
     queue_client/helpers.cpp
     queue_client/partition_reader.cpp
     queue_client/producer_client.cpp
+    queue_client/queue_export.cpp
     queue_client/queue_rowset.cpp
 
     ypath/rich_constrained.cpp
@@ -202,6 +209,7 @@ SRCS(
 
     query_client/query_builder.cpp
     query_client/query_statistics.cpp
+    query_client/table_hint.cpp
 
     complex_types/check_yson_token.cpp
     complex_types/check_type_compatibility.cpp

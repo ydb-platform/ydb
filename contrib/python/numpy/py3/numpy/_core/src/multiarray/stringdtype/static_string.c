@@ -17,9 +17,6 @@
 #define NPY_NO_DEPRECATED_API NPY_API_VERSION
 #define _MULTIARRAYMODULE
 
-// work around Python 3.10 and earlier issue, see
-// the commit message of 82fd2b8 for more details
-// also needed for the allocator mutex
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
@@ -131,7 +128,11 @@ struct npy_string_allocator {
     npy_string_free_func free;
     npy_string_realloc_func realloc;
     npy_string_arena arena;
+#if PY_VERSION_HEX < 0x30d00b3
     PyThread_type_lock *allocator_lock;
+#else
+    PyMutex allocator_lock;
+#endif
 };
 
 static void
@@ -154,8 +155,6 @@ vstring_buffer(npy_string_arena *arena, _npy_static_string_u *string)
     return (char *)((size_t)arena->buffer + string->vstring.offset);
 }
 
-#define ARENA_EXPAND_FACTOR 1.25
-
 static char *
 arena_malloc(npy_string_arena *arena, npy_string_realloc_func r, size_t size)
 {
@@ -167,24 +166,17 @@ arena_malloc(npy_string_arena *arena, npy_string_realloc_func r, size_t size)
     else {
         string_storage_size = size + sizeof(size_t);
     }
-    if ((arena->size - arena->cursor) <= string_storage_size) {
-        // realloc the buffer so there is enough room
-        // first guess is to double the size of the buffer
-        size_t newsize;
-        if (arena->size == 0) {
-            newsize = string_storage_size;
+    if ((arena->size - arena->cursor) < string_storage_size) {
+        size_t minsize = arena->cursor + string_storage_size;
+        if (minsize < arena->cursor) {
+            return NULL;  // overflow means out of memory
         }
-        else if (((ARENA_EXPAND_FACTOR * arena->size) - arena->cursor) >
-                 string_storage_size) {
-            newsize = ARENA_EXPAND_FACTOR * arena->size;
+        // Allocate 25% more than needed for this string.
+        size_t newsize = minsize + minsize / 4;
+        if (newsize < minsize) {
+            return NULL;  // overflow means out of memory
         }
-        else {
-            newsize = arena->size + string_storage_size;
-        }
-        if ((arena->cursor + size) >= newsize) {
-            // need extra room beyond the expansion factor, leave some padding
-            newsize = ARENA_EXPAND_FACTOR * (arena->cursor + size);
-        }
+
         // passing a NULL buffer to realloc is the same as malloc
         char *newbuf = r(arena->buffer, newsize);
         if (newbuf == NULL) {
@@ -245,18 +237,22 @@ NpyString_new_allocator(npy_string_malloc_func m, npy_string_free_func f,
     if (allocator == NULL) {
         return NULL;
     }
+#if PY_VERSION_HEX < 0x30d00b3
     PyThread_type_lock *allocator_lock = PyThread_allocate_lock();
     if (allocator_lock == NULL) {
         f(allocator);
         PyErr_SetString(PyExc_MemoryError, "Unable to allocate thread lock");
         return NULL;
     }
+    allocator->allocator_lock = allocator_lock;
+#else
+    memset(&allocator->allocator_lock, 0, sizeof(PyMutex));
+#endif
     allocator->malloc = m;
     allocator->free = f;
     allocator->realloc = r;
     // arena buffer gets allocated in arena_malloc
     allocator->arena = NEW_ARENA;
-    allocator->allocator_lock = allocator_lock;
 
     return allocator;
 }
@@ -269,9 +265,11 @@ NpyString_free_allocator(npy_string_allocator *allocator)
     if (allocator->arena.buffer != NULL) {
         f(allocator->arena.buffer);
     }
+#if PY_VERSION_HEX < 0x30d00b3
     if (allocator->allocator_lock != NULL) {
         PyThread_free_lock(allocator->allocator_lock);
     }
+#endif
 
     f(allocator);
 }
@@ -288,9 +286,13 @@ NpyString_free_allocator(npy_string_allocator *allocator)
 NPY_NO_EXPORT npy_string_allocator *
 NpyString_acquire_allocator(const PyArray_StringDTypeObject *descr)
 {
+#if PY_VERSION_HEX < 0x30d00b3
     if (!PyThread_acquire_lock(descr->allocator->allocator_lock, NOWAIT_LOCK)) {
         PyThread_acquire_lock(descr->allocator->allocator_lock, WAIT_LOCK);
     }
+#else
+    PyMutex_Lock(&descr->allocator->allocator_lock);
+#endif
     return descr->allocator;
 }
 
@@ -358,7 +360,11 @@ NpyString_acquire_allocators(size_t n_descriptors,
 NPY_NO_EXPORT void
 NpyString_release_allocator(npy_string_allocator *allocator)
 {
+#if PY_VERSION_HEX < 0x30d00b3
     PyThread_release_lock(allocator->allocator_lock);
+#else
+    PyMutex_Unlock(&allocator->allocator_lock);
+#endif
 }
 
 /*NUMPY_API
@@ -389,7 +395,7 @@ NpyString_release_allocators(size_t length, npy_string_allocator *allocators[])
     }
 }
 
-static const char * const EMPTY_STRING = "";
+static const char EMPTY_STRING[] = "";
 
 /*NUMPY_API
  * Extract the packed contents of *packed_string* into *unpacked_string*.
@@ -463,7 +469,7 @@ heap_or_arena_allocate(npy_string_allocator *allocator,
         if (*flags == 0) {
             // string isn't previously allocated, so add to existing arena allocation
             char *ret = arena_malloc(arena, allocator->realloc, sizeof(char) * size);
-            if (size < NPY_MEDIUM_STRING_MAX_SIZE) {
+            if (size <= NPY_MEDIUM_STRING_MAX_SIZE) {
                 *flags = NPY_STRING_INITIALIZED;
             }
             else {

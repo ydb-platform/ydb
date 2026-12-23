@@ -1,5 +1,6 @@
 #include "predicate_collector.h"
 
+#include <yql/essentials/core/sql_types/yql_atom_enums.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/utils/log/log.h>
@@ -88,6 +89,38 @@ bool IsMemberColumn(const TExprBase& node, const TExprNode* lambdaArg) {
     return false;
 }
 
+bool HasExternalArgs(const TExprBase& expr, const TPushdownOptions& options) {
+    if (!options.ExternalArgs) {
+        return false;
+    }
+    return !!FindNode(expr.Ptr(), [&options](const TExprNode::TPtr& node) { return options.IsExternalArg(*node); });
+}
+
+// Whether the expression reads the row: the lambda argument itself or an external argument computed from it.
+bool IsRowDependent(const TExprBase& expr, const TExprNode* lambdaArg, const TPushdownOptions& options) {
+    return !!FindNode(expr.Ptr(), [lambdaArg, &options](const TExprNode::TPtr& node) {
+        return node.Get() == lambdaArg || options.IsExternalArg(*node);
+    });
+}
+
+// A row-independent predicate that survives constant folding (e.g. a comparison of parameters)
+// is a single value for the whole scan. The column shard evaluates it to a scalar; a scalar as the filter itself
+// (YDBBUGS-1424) or as an operand of `And`/`Or` (the short-circuit processors of the column shard materialize their
+// result in the row space of the scalar, i.e. a single row; YDBBUGS-1427 and the nested CASE over a parameter) breaks
+// the row space of the filter program. Such a predicate must not be pushed as a separate filter or native operand.
+// It can still be evaluated inside a row-dependent `KqpOlapApply` lambda, which produces one result per input row.
+// Operands of the ordinary kernels (e.g. the condition of `If`, `Not`) are fine: the kernel broadcasts the scalar.
+void RejectRowIndependentPredicate(const TExprBase& predicate, TOLAPPredicateNode& predicateTree, const TExprNode* lambdaArg,
+                                   const TPushdownOptions& options) {
+    if ((predicateTree.CanBePushed || predicateTree.CanBePushedApply) && !IsRowDependent(predicate, lambdaArg, options)) {
+        predicateTree.CanBePushed = false;
+        predicateTree.CanBePushedApply = false;
+    }
+}
+
+void CollectPredicatesImpl(const TExprBase& predicate, TOLAPPredicateNode& predicateTree, const TExprNode* lambdaArg,
+                           const TTypeAnnotationNode* inputType, const TPushdownOptions& options);
+
 bool IsGoodTypeForUnaryArithmeticPushdown(const TTypeAnnotationNode& type, bool allowOlapApply) {
     const auto features = NUdf::GetDataTypeInfo(RemoveOptionality(type).Cast<TDataExprType>()->GetSlot()).Features;
     return ((NUdf::EDataTypeFeatures::NumericType) & features)
@@ -127,6 +160,7 @@ bool CanPushdownStringUdf(const TExprNode& udf, bool pushdownSubstring) {
 
         "String.Contains",
         "String._yql_AsciiContainsIgnoreCase",
+        "OlapKernels._yql_AsciiContainsIgnoreCase",
         "String.StartsWith",
         "String._yql_AsciiStartsWithIgnoreCase",
         "String.EndsWith",
@@ -164,9 +198,13 @@ bool AbstractTreeCanBePushed(const TExprBase& expr, const TPushdownOptions& push
             return false;
         }
 
-        // Pushdonw only SQL LIKE or ILIKE.
+        // By default push down only SQL LIKE or ILIKE (Re2 pattern built from Re2.PatternFromLike).
+        // When OptEnableOlapPushdownRegexp is enabled, also allow plain REGEXP (Re2.Match / Re2.Grep)
+        // with a constant/parameter pattern to be pushed down to the column shard.
         constexpr auto like = "Re2.PatternFromLike"sv;
-        if (udfName.Content().starts_with("Re2.") && !udfName.IsAtom({like, "Re2.Options"}) &&
+        if (udfName.Content().starts_with("Re2.") &&
+            !udfName.IsAtom({like, "Re2.Options"}) &&
+            !(pushdownOptions.PushdownRegexp && (udfName.IsAtom("Re2.Match") || udfName.IsAtom("Re2.Grep"))) &&
             !FindNode(udf.ChildPtr(1U), [like] (const TExprNode::TPtr& node) { return node->IsCallable("Udf") && node->Head().IsAtom(like); })) {
             return false;
         }
@@ -179,7 +217,9 @@ bool AbstractTreeCanBePushed(const TExprBase& expr, const TPushdownOptions& push
         return !FindNode(ifPresent.PresentHandler().Ptr(), hasToDict);
     }
 
-    return !applies.empty();
+    // External arguments (e.g. `KqpOlapJsonValue`) replace UDF applies (e.g. `Json2.SqlValue*`) computed by the column shard,
+    // so the tree is still worth being pushed as `KqpOlapApply` even if it has no other UDF applies.
+    return !applies.empty() || HasExternalArgs(expr, pushdownOptions);
 }
 
 bool CanBePushedAsBlockKernel(const TExprBase &node) {
@@ -206,9 +246,10 @@ bool CheckExpressionNodeForPushdown(const TExprBase& node, const TExprNode* lamb
         return IsSupportedDataType(maybeData.Cast(), options.AllowOlapApply);
     } else if (const auto maybeMember = node.Maybe<TCoMember>()) {
         return IsMemberColumn(maybeMember.Cast(), lambdaArg);
+    } else if (options.IsExternalArg(node.Ref())) {
+        return true;
     } else if (const auto maybeJsonValue = node.Maybe<TCoJsonValue>()) {
-        const auto jsonOp = maybeJsonValue.Cast();
-        return jsonOp.Json().Maybe<TCoMember>() && jsonOp.JsonPath().Maybe<TCoUtf8>();
+        return CanBePushedAsOlapJsonValue(maybeJsonValue.Cast(), lambdaArg);
     } else if (node.Maybe<TCoNull>() || node.Maybe<TCoParameter>() || node.Maybe<TCoJust>()) {
         return true;
     }
@@ -426,6 +467,7 @@ void CollectChildrenPredicates(const TExprNode& opNode, TOLAPPredicateNode& pred
     predicateTree.CanBePushed = true;
     predicateTree.CanBePushedApply = true;
 
+    const bool isShortCircuitOp = opNode.IsCallable({"And", "Or"});
     for (const auto& childNodePtr : opNode.Children()) {
         TOLAPPredicateNode child;
         child.ExprNode = childNodePtr;
@@ -433,26 +475,69 @@ void CollectChildrenPredicates(const TExprNode& opNode, TOLAPPredicateNode& pred
             child.CanBePushed = IsSupportedDataType(maybeCtor.Cast(), false);
             child.CanBePushedApply = IsSupportedDataType(maybeCtor.Cast(), true);
         } else {
-            CollectPredicates(TExprBase(child.ExprNode), child, lambdaArg, inputType, options);
+            CollectPredicatesImpl(TExprBase(child.ExprNode), child, lambdaArg, inputType, options);
+        }
+        // Check support for the whole lambda before rejecting scalar children as standalone filters.
+        // Scalar operands are safe inside `KqpOlapApply`, but not in the native short-circuit processors.
+        predicateTree.CanBePushedApply &= child.CanBePushedApply;
+        if (isShortCircuitOp && !TCoDataCtor::Match(child.ExprNode.Get())) {
+            RejectRowIndependentPredicate(TExprBase(child.ExprNode), child, lambdaArg, options);
         }
         predicateTree.Children.emplace_back(child);
         predicateTree.CanBePushed &= child.CanBePushed;
-        predicateTree.CanBePushedApply &= child.CanBePushedApply;
     }
 }
 
 } // namespace
 
-void CollectPredicates(const TExprBase& predicate, TOLAPPredicateNode& predicateTree, const TExprNode* lambdaArg, const TTypeAnnotationNode* inputType,
-                       const TPushdownOptions& options) {
+bool CanBePushedAsOlapJsonValue(const TCoJsonValue& jsonValue, const TExprNode* lambdaArg) {
+    // Currently we support only simple columns of the row and constant paths in pushdown.
+    if (!IsMemberColumn(jsonValue.Json(), lambdaArg) || !jsonValue.JsonPath().Maybe<TCoUtf8>()) {
+        return false;
+    }
+
+    // `KqpOlapJsonValue` kernel matches `JsonValue` semantics only without RETURNING (lenient `SqlValueConvertToUtf8`).
+    // With an explicit RETURNING type `JsonValue` is stricter (e.g. `SqlValueUtf8` returns NULL for a JSON number even for
+    // RETURNING Utf8, `SqlValueNumber` + cast is used for numeric types) and date types are not supported by the kernel at all.
+    // Such JSON_VALUE is computed by `KqpOlapApply` (or by KQP) over the whole JSON column via `Json2` UDFs.
+    if (jsonValue.ReturningType()) {
+        return false;
+    }
+
+    // `KqpOlapJsonValue` returns NULL both on empty result and on error (default modes of JSON_VALUE).
+    const auto isDefaultNull = [](const TCoAtom& mode, const TExprBase& value) {
+        return mode.Value() == ToString(EJsonValueHandlerMode::DefaultValue) && value.Maybe<TCoNull>();
+    };
+    if (!isDefaultNull(jsonValue.OnEmptyMode(), jsonValue.OnEmpty()) || !isDefaultNull(jsonValue.OnErrorMode(), jsonValue.OnError())) {
+        return false;
+    }
+
+    // PASSING variables are not supported by `KqpOlapJsonValue`. Before the common optimizer they are `JsonVariables`
+    // (always typed as `Dict<Utf8, Resource<'JsonNode'>>` even when empty), after it `AsDict` (typed as `EmptyDict` when empty).
+    const auto& variables = jsonValue.Variables().Ref();
+    if (variables.IsCallable({"JsonVariables", "AsDict"})) {
+        return variables.ChildrenSize() == 0;
+    }
+    const auto variablesType = variables.GetTypeAnn();
+    return variablesType && variablesType->GetKind() == ETypeAnnotationKind::EmptyDict;
+}
+
+bool CanBePushedAsOlapJsonExists(const TCoJsonExists& jsonExists, const TExprNode* lambdaArg) {
+    return JsonExistsCanBePushed(jsonExists, lambdaArg);
+}
+
+namespace {
+
+void CollectPredicatesImpl(const TExprBase& predicate, TOLAPPredicateNode& predicateTree, const TExprNode* lambdaArg,
+                           const TTypeAnnotationNode* inputType, const TPushdownOptions& options) {
     if (predicate.Maybe<TCoNot>() || predicate.Maybe<TCoAnd>() || predicate.Maybe<TCoOr>() || predicate.Maybe<TCoXor>()) {
         CollectChildrenPredicates(predicate.Ref(), predicateTree, lambdaArg, inputType, options);
     } else if (const auto maybeCoalesce = predicate.Maybe<TCoCoalesce>()) {
-        predicateTree.CanBePushed = CoalesceCanBePushed(maybeCoalesce.Cast(), lambdaArg, inputType, {false, options.PushdownSubstring});
-        predicateTree.CanBePushedApply = CoalesceCanBePushed(maybeCoalesce.Cast(), lambdaArg, inputType, {true, options.PushdownSubstring});
+        predicateTree.CanBePushed = CoalesceCanBePushed(maybeCoalesce.Cast(), lambdaArg, inputType, options.WithAllowOlapApply(false));
+        predicateTree.CanBePushedApply = CoalesceCanBePushed(maybeCoalesce.Cast(), lambdaArg, inputType, options.WithAllowOlapApply(true));
     } else if (const auto maybeCompare = predicate.Maybe<TCoCompare>()) {
-        predicateTree.CanBePushed = CompareCanBePushed(maybeCompare.Cast(), lambdaArg, inputType, {false, options.PushdownSubstring});
-        predicateTree.CanBePushedApply = CompareCanBePushed(maybeCompare.Cast(), lambdaArg, inputType, {true, options.PushdownSubstring});
+        predicateTree.CanBePushed = CompareCanBePushed(maybeCompare.Cast(), lambdaArg, inputType, options.WithAllowOlapApply(false));
+        predicateTree.CanBePushedApply = CompareCanBePushed(maybeCompare.Cast(), lambdaArg, inputType, options.WithAllowOlapApply(true));
     } else if (const auto maybeExists = predicate.Maybe<TCoExists>()) {
         predicateTree.CanBePushed = ExistsCanBePushed(maybeExists.Cast(), lambdaArg);
         predicateTree.CanBePushedApply = predicateTree.CanBePushed;
@@ -463,11 +548,19 @@ void CollectPredicates(const TExprBase& predicate, TOLAPPredicateNode& predicate
 
     if (options.AllowOlapApply && !predicateTree.CanBePushedApply){
         if (predicate.Maybe<TCoIf>() || predicate.Maybe<TCoJust>() || predicate.Maybe<TCoCoalesce>()) {
-            CollectChildrenPredicates(predicate.Ref(), predicateTree, lambdaArg, inputType, {true, options.PushdownSubstring});
+            CollectChildrenPredicates(predicate.Ref(), predicateTree, lambdaArg, inputType, options.WithAllowOlapApply(true));
         }
         if (!predicateTree.CanBePushedApply) {
             predicateTree.CanBePushedApply = AbstractTreeCanBePushed(predicate, options);
         }
     }
+}
+
+} // namespace
+
+void CollectPredicates(const TExprBase& predicate, TOLAPPredicateNode& predicateTree, const TExprNode* lambdaArg, const TTypeAnnotationNode* inputType,
+                       const TPushdownOptions& options) {
+    CollectPredicatesImpl(predicate, predicateTree, lambdaArg, inputType, options);
+    RejectRowIndependentPredicate(predicate, predicateTree, lambdaArg, options);
 }
 } //namespace NKikimr::NKqp::NOpt

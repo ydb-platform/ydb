@@ -62,9 +62,7 @@ maintainer email:  oliphant.travis@ieee.org
 
 #include "binop_override.h"
 #include "array_coercion.h"
-
-
-NPY_NO_EXPORT npy_bool numpy_warn_if_no_mem_policy = 0;
+#include "multiarraymodule.h"
 
 /*NUMPY_API
   Compute the size of an array (in number of items)
@@ -251,7 +249,7 @@ PyArray_CopyObject(PyArrayObject *dest, PyObject *src_object)
      */
     ndim = PyArray_DiscoverDTypeAndShape(src_object,
             PyArray_NDIM(dest), dims, &cache,
-            NPY_DTYPE(PyArray_DESCR(dest)), PyArray_DESCR(dest), &dtype, 1);
+            NPY_DTYPE(PyArray_DESCR(dest)), PyArray_DESCR(dest), &dtype, -1, NULL);
     if (ndim < 0) {
         return -1;
     }
@@ -429,7 +427,7 @@ array_dealloc(PyArrayObject *self)
             }
         }
         if (fa->mem_handler == NULL) {
-            if (numpy_warn_if_no_mem_policy) {
+            if (npy_thread_unsafe_state.warn_if_no_mem_policy) {
                 char const *msg = "Trying to dealloc data, but a memory policy "
                     "is not set. If you take ownership of the data, you must "
                     "set a base owning the data (e.g. a PyCapsule).";
@@ -927,7 +925,8 @@ array_richcompare(PyArrayObject *self, PyObject *other, int cmp_op)
      */
     if (result == NULL
             && (cmp_op == Py_EQ || cmp_op == Py_NE)
-            && PyErr_ExceptionMatches(npy_UFuncNoLoopError)) {
+            && PyErr_ExceptionMatches(
+                    npy_static_pydata._UFuncNoLoopError)) {
         PyErr_Clear();
 
         PyArrayObject *array_other = (PyArrayObject *)PyArray_FROM_O(other);
@@ -941,13 +940,17 @@ array_richcompare(PyArrayObject *self, PyObject *other, int cmp_op)
         }
 
         if (PyArray_NDIM(self) == 0 && PyArray_NDIM(array_other) == 0) {
-            /*
-             * (seberg) not sure that this is best, but we preserve Python
-             * bool result for "scalar" inputs for now by returning
-             * `NotImplemented`.
-             */
+            // we have scalar arrays with different types
+            // we return a numpy bool directly instead of NotImplemented,
+            // which would mean a fallback to the python default __eq__/__neq__
+            // see gh-27271
             Py_DECREF(array_other);
-            Py_RETURN_NOTIMPLEMENTED;
+            if (cmp_op == Py_EQ) {
+                return Py_NewRef(PyArrayScalar_False);
+            }
+            else {
+                return Py_NewRef(PyArrayScalar_True);
+            }
         }
 
         /* Hack warning: using NpyIter to allocate broadcasted result. */

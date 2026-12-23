@@ -2,6 +2,7 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/grpc_services/rpc_deferrable.h>
+#include <ydb/core/persqueue/public/utils.h>
 
 namespace NKikimr::NGRpcProxy::V1 {
 
@@ -21,8 +22,6 @@ inline Ydb::PersQueue::ErrorCode::ErrorCode AsIssueCode(Ydb::StatusIds::StatusCo
             return Ydb::PersQueue::ErrorCode::BAD_REQUEST;
     }
 }
-    
-    
 
 template<class TDerived, class TRequest>
 class TGrpcProxyActor : public NGRpcService::TRpcOperationRequestActor<TDerived, TRequest> {
@@ -39,7 +38,10 @@ public:
         NGRpcService::TRpcOperationRequestActor<TDerived, TRequest>::Bootstrap(ctx);
 
         if (this->Request_->GetSerializedToken().empty()) {
-            if (AppData(ctx)->EnforceUserTokenRequirement || AppData(ctx)->PQConfig.GetRequireCredentialsInNewProtocol()) {
+            const bool internalRequest = !!dynamic_cast<NGRpcService::IInternalRequestCtx*>(this->Request_.get());
+            if (!internalRequest &&
+                (AppData(ctx)->EnforceUserTokenRequirement || AppData(ctx)->PQConfig.GetRequireCredentialsInNewProtocol()))
+            {
                 return ReplyWithError(Ydb::StatusIds::UNAUTHORIZED,
                                       "Unauthenticated access is forbidden, please provide credentials");
             }
@@ -49,13 +51,30 @@ public:
     }
 
 protected:
-
     TIntrusiveConstPtr<NACLib::TUserToken> GetUserToken() const {
         return this->Request_->GetSerializedToken().empty() ? nullptr : new NACLib::TUserToken(this->Request_->GetSerializedToken());
     }
 
     TString GetDatabase() const {
         return CanonizePath(this->Request_->GetDatabaseName().GetOrElse(""));
+    }
+
+    TString NormalizeTopicPath(TStringBuf path) const {
+        return AppData()->PQConfig.GetTopicsAreFirstClassCitizen() && !path.StartsWith("sqs://")
+            ? this->Request_->NormalizePath(path)
+            : TString(path);
+    }
+
+    bool ResolveDeadLetterQueuePath(TString& path) {
+        if (!path.StartsWith("sqs://")) {
+            path = NormalizeTopicPath(path);
+            if (AppData()->PQConfig.GetTopicsAreFirstClassCitizen() && AppData()->FeatureFlags.GetEnableRelativePaths()
+                && NPQ::NormalizeDlqTopicPath(path, GetDatabase()) != CanonizePath(path)) {
+                ReplyWithError(Ydb::StatusIds::BAD_REQUEST, "Dead letter queue must belong to the topic database");
+                return false;
+            }
+        }
+        return true;
     }
 
     void ReplyWithError(Ydb::StatusIds::StatusCode status, const TString& messageText) {

@@ -1,5 +1,8 @@
 #include "yql_facade.h"
 
+#include <yql/essentials/core/project_settings/convert/convert.h>
+
+#include <yql/essentials/core/layers/impl/layers.h>
 #include <yql/essentials/core/yql_execution.h>
 #include <yql/essentials/core/yql_expr_csee.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
@@ -8,6 +11,7 @@
 #include <yql/essentials/core/yql_opt_proposed_by_data.h>
 #include <yql/essentials/core/yql_gc_transformer.h>
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
+#include <yql/essentials/core/type_ann/type_ann_partial.h>
 #include <yql/essentials/core/services/yql_plan.h>
 #include <yql/essentials/core/services/yql_eval_params.h>
 #include <yql/essentials/core/langver/yql_core_langver.h>
@@ -31,8 +35,8 @@
 #include <yql/essentials/providers/common/udf_resolve/yql_udf_resolver_with_index.h>
 #include <yql/essentials/providers/common/udf_resolve/yql_udf_resolver_logger.h>
 #include <yql/essentials/providers/common/arrow_resolve/yql_simple_arrow_resolver.h>
+#include <yql/essentials/providers/common/config/yql_activation_groups.h>
 #include <yql/essentials/providers/common/config/yql_setting.h>
-#include <yql/essentials/providers/common/activation/yql_activation.h>
 #include <yql/essentials/core/qplayer/udf_resolver/yql_qplayer_udf_resolver.h>
 #include <yql/essentials/core/qplayer/url_lister/qplayer_url_lister_manager.h>
 
@@ -44,7 +48,6 @@
 #include <util/stream/file.h>
 #include <util/stream/null.h>
 #include <util/string/cast.h>
-#include <util/string/join.h>
 #include <util/string/split.h>
 #include <util/generic/guid.h>
 #include <util/system/rusage.h>
@@ -66,14 +69,28 @@ const TString LangVerLabel = "LangVer";
 const TString GatewaysLabel = "Gateways";
 const TString ParametersLabel = "Parameters";
 const TString TranslationLabel = "Translation";
+const TString ProjectSettingsLabel = "ProjectSettings";
 const TString StaticUserFilesLabel = "UserFiles";
 const TString DynamicUserFilesLabel = "DynamicUserFiles";
 const TString StaticCredentialsLabel = "Credentials";
 const TString DynamicCredentialsLabel = "DynamicCredentials";
 const TString FullCaptureLabel = "FullCapture";
+const TString FlexibleStatsLabel = "FlexibleStats";
+const TString IsDqFallbackLabel = "IsDqFallback";
 
 const TString GeneralInfoComponent = "GeneralInfo";
 const TString StartTimeLabel = "StartTime";
+
+TProjectSettings HandleProjectSettings(TProjectSettings settings, const TQContext& qContext) {
+    if (qContext.CanWrite()) {
+        qContext.GetWriter()->Put({.Component = FacadeComponent, .Label = ProjectSettingsLabel},
+                                  NYT::NodeToYsonString(ProjectSettingsToYson(settings), NYT::NYson::EYsonFormat::Binary))
+            .GetValueSync();
+    } else if (qContext.CanRead()) {
+        settings = ProjectSettingsFromQContext(qContext);
+    }
+    return settings;
+}
 
 class TUrlLoader: public IUrlLoader {
 public:
@@ -156,7 +173,47 @@ TGatewaySQLFlags SQLFlagsFromYson(const NYT::TNode& node) {
     return flags;
 }
 
+void WriteEvaluationStatistics(NYson::TYsonWriter& writer, const TEvaluationStats& stats) {
+    writer.OnKeyedItem("Evaluation");
+    writer.OnBeginMap();
+
+    writer.OnKeyedItem("Count");
+    writer.OnBeginMap();
+    writer.OnKeyedItem("count");
+    writer.OnInt64Scalar(stats.Count);
+    writer.OnEndMap();
+
+    writer.OnKeyedItem("CacheHits");
+    writer.OnBeginMap();
+    writer.OnKeyedItem("count");
+    writer.OnInt64Scalar(stats.CacheHits);
+    writer.OnEndMap();
+
+    writer.OnKeyedItem("CalcProviderCalls");
+    writer.OnBeginMap();
+    writer.OnKeyedItem("count");
+    writer.OnInt64Scalar(stats.CalcProviderCalls);
+    writer.OnEndMap();
+
+    writer.OnKeyedItem("CalcProviderDurationUs");
+    writer.OnBeginMap();
+    writer.OnKeyedItem("sum");
+    writer.OnInt64Scalar(stats.CalcProviderDurationSum.MicroSeconds());
+    writer.OnEndMap();
+
+    writer.OnEndMap();
+}
+
 } // namespace
+
+TProjectSettings ProjectSettingsFromQContext(const TQContext& context) {
+    YQL_ENSURE(context.CanRead());
+    auto item = context.GetReader()->Get({.Component = FacadeComponent, .Label = ProjectSettingsLabel}).GetValueSync();
+    if (item) {
+        return ProjectSettingsFromYson(NYT::NodeFromYsonString(item->Value));
+    }
+    return {};
+}
 
 TGatewaySQLFlags SQLFlagsFromQContext(const TQContext& context) {
     YQL_ENSURE(context.CanRead());
@@ -250,6 +307,10 @@ void TProgramFactory::AddRemoteLayersProvider(const TString& alias, NLayers::IRe
     RemoteLayersProviders_.emplace(alias, std::move(provider));
 }
 
+void TProgramFactory::SetTranslatorsRegistry(NSQLTranslation::TTranslatorsRegistry translatorsRegistry) {
+    TranslatorsRegistry_ = std::move(translatorsRegistry);
+}
+
 void TProgramFactory::SetGatewaysConfig(const TGatewaysConfig* gatewaysConfig) {
     GatewaysConfig_ = gatewaysConfig;
 }
@@ -283,6 +344,10 @@ void TProgramFactory::SetUdfResolverLogfile(const TString& path) {
     UdfResolverLogfile_ = path;
 }
 
+void TProgramFactory::SetUdfBridgeBinaryPath(const TString& path) {
+    BridgeBinaryPath_ = path;
+}
+
 void TProgramFactory::SetUrlListerManager(IUrlListerManagerPtr urlListerManager) {
     UrlListerManager_ = std::move(urlListerManager);
 }
@@ -309,6 +374,10 @@ TProgramPtr TProgramFactory::Create(
     TUdfIndex::TPtr udfIndex = UdfIndex_ ? UdfIndex_->Clone() : nullptr;
     TUdfIndexPackageSet::TPtr udfIndexPackageSet = (UdfIndexPackageSet_ && hiddenMode == EHiddenMode::Disable) ? UdfIndexPackageSet_->Clone() : nullptr;
     IModuleResolver::TPtr moduleResolver = Modules_ ? Modules_->CreateMutableChild() : nullptr;
+    auto projectSettings = HandleProjectSettings(ProjectSettings_, qContext);
+    if (moduleResolver) {
+        moduleResolver->SetProjectSettings(std::make_shared<const TProjectSettings>(projectSettings));
+    }
     IUrlListerManagerPtr urlListerManager = UrlListerManager_ ? UrlListerManager_->Clone() : nullptr;
 
     auto udfResolver = UdfResolver_;
@@ -321,8 +390,14 @@ TProgramPtr TProgramFactory::Create(
     return new TProgram(IssueReportTarget_, FunctionRegistry_, randomProvider, timeProvider, NextUniqueId_, DataProvidersInit_,
                         LangVer_, MaxLangVer_, VolatileResults_, UserDataTable_, Credentials_, moduleResolver, urlListerManager,
                         udfResolver, udfIndex, udfIndexPackageSet, FileStorage_, UrlPreprocessing_,
-                        GatewaysConfig_, filename, sourceCode, sessionId, Runner_, EnableRangeComputeFor_, AutoUseYqlLibs_, ArrowResolver_, hiddenMode,
-                        qContext, RemoteLayersProviders_);
+                        GatewaysConfig_ ? MakeHolder<TGatewaysConfig>(*GatewaysConfig_) : nullptr,
+                        filename, sourceCode, sessionId, Runner_, EnableRangeComputeFor_, AutoUseYqlLibs_, ArrowResolver_, hiddenMode,
+                        qContext, RemoteLayersProviders_, BridgeBinaryPath_, TranslatorsRegistry_, std::move(projectSettings));
+}
+
+void TProgramFactory::SetProjectSettings(TProjectSettings settings) {
+    settings.ValidateParameters();
+    ProjectSettings_ = std::move(settings);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -347,7 +422,7 @@ TProgram::TProgram(
     TUdfIndexPackageSet::TPtr udfIndexPackageSet,
     const TFileStoragePtr& fileStorage,
     const IUrlPreprocessing::TPtr& urlPreprocessing,
-    const TGatewaysConfig* gatewaysConfig,
+    THolder<TGatewaysConfig> gatewaysConfig,
     TString filename,
     TString sourceCode,
     TString sessionId,
@@ -357,7 +432,10 @@ TProgram::TProgram(
     IArrowResolver::TPtr arrowResolver,
     EHiddenMode hiddenMode,
     const TQContext& qContext,
-    THashMap<TString, NLayers::IRemoteLayerProviderPtr> remoteLayersProviders)
+    THashMap<TString, NLayers::IRemoteLayerProviderPtr> remoteLayersProviders,
+    TString bridgeBinaryPath,
+    NSQLTranslation::TTranslatorsRegistry translatorsRegistry,
+    TProjectSettings projectSettings)
     : IssueReportTarget_(std::move(issueReportTarget))
     , FunctionRegistry_(functionRegistry)
     , RandomProvider_(std::move(randomProvider))
@@ -377,7 +455,7 @@ TProgram::TProgram(
     , FileStorage_(fileStorage)
     , UrlPreprocessing_(urlPreprocessing)
     , SavedUserDataTable_(std::move(userDataTable))
-    , GatewaysConfig_(gatewaysConfig)
+    , GatewaysConfig_(std::move(gatewaysConfig))
     , Filename_(std::move(filename))
     , SourceCode_(std::move(sourceCode))
     , SourceSyntax_(ESourceSyntax::Unknown)
@@ -387,12 +465,18 @@ TProgram::TProgram(
     , ResultType_(IDataProvider::EResultFormat::Yson)
     , ResultFormat_(NYson::EYsonFormat::Binary)
     , OutputFormat_(NYson::EYsonFormat::Pretty)
+    , ProjectSettings_(std::move(projectSettings))
+    , BridgeBinaryPath_(std::move(bridgeBinaryPath))
     , EnableRangeComputeFor_(enableRangeComputeFor)
     , ArrowResolver_(std::move(arrowResolver))
     , HiddenMode_(hiddenMode)
     , QContext_(qContext)
     , RemoteLayersProviders_(std::move(remoteLayersProviders))
+    , TranslatorsRegistry_(std::move(translatorsRegistry))
 {
+    if (!ProjectSettings_.Attributes.AsMap().empty()) {
+        SetOperationAttrsYson({});
+    }
     if (SessionId_.empty()) {
         SessionId_ = CreateGuidAsString();
     }
@@ -446,13 +530,19 @@ TProgram::TProgram(
         }
     }
 
-    for (auto& [key, block] : SavedUserDataTable_) {
-        if (autoUseYqlLibs && key.Alias().StartsWith(NYql::GetDefaultFilePrefix() + "yql_libs/")) {
-            block.Usage.Set(EUserDataBlockUsage::Library, /*val=*/true); // See YQL-21401
+    auto projectData = ProjectFilesToUserDataTable(ProjectSettings_);
+    if (autoUseYqlLibs) {
+        const auto libraryPrefix = GetDefaultFilePrefix() + "yql_libs/";
+        for (auto* data : {&SavedUserDataTable_, &projectData}) {
+            for (auto& [key, block] : *data) {
+                if (key.Alias().StartsWith(libraryPrefix)) {
+                    block.Usage.Set(EUserDataBlockUsage::Library, /*val=*/true);
+                }
+            }
         }
     }
 
-    UserDataStorage_ = MakeIntrusive<TUserDataStorage>(fileStorage, SavedUserDataTable_, udfResolver, udfIndex);
+    UserDataStorage_ = MakeIntrusive<TUserDataStorage>(fileStorage, SavedUserDataTable_, udfResolver, udfIndex, std::move(projectData));
     if (auto modules = dynamic_cast<TModuleResolver*>(Modules_.get())) {
         modules->AttachUserData(UserDataStorage_);
         modules->SetUrlLoader(new TUrlLoader(FileStorage_));
@@ -470,6 +560,11 @@ TProgram::TProgram(
     OperationOptions_.Runner = runner;
     UserDataStorage_->SetUrlPreprocessor(urlPreprocessing);
 
+    if (!ProjectSettings_.Parameters.AsMap().empty()) {
+        auto values = NYT::TNode::CreateMap();
+        ProjectSettings_.AddParameterDefaults(values);
+        ApplyParameters(values);
+    }
     if (QContext_) {
         if (UrlListerManager_) {
             UrlListerManager_ = NCommon::WrapUrlListerManagerWithQContext(UrlListerManager_, qContext);
@@ -516,6 +611,21 @@ void TProgram::SetUseTableMetaFromGraph(bool use) {
     UseTableMetaFromGraph_ = use;
 }
 
+void TProgram::SetStrictConfigValidation(bool strict) {
+    Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
+    StrictConfigValidation_ = strict;
+}
+
+void TProgram::SetOperationTitle(const TString& title) {
+    Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
+    if (title.Contains("YQL")) {
+        OperationOptions_.Title = title;
+        return;
+    }
+
+    OperationOptions_.Title = (title.empty() ? "" : title + " ") + "[Powered by YQL]";
+}
+
 TTypeAnnotationContextPtr TProgram::GetAnnotationContext() const {
     Y_ENSURE(TypeCtx_, "TypeCtx_ is not created");
     return TypeCtx_;
@@ -528,6 +638,7 @@ TTypeAnnotationContextPtr TProgram::ProvideAnnotationContext(const TString& user
         TypeCtx_->ValidateMode = ValidateMode_;
         TypeCtx_->DisableNativeUdfSupport = DisableNativeUdfSupport_;
         TypeCtx_->UseTableMetaFromGraph = UseTableMetaFromGraph_;
+        TypeCtx_->UdfBridgeBinaryPath = BridgeBinaryPath_;
     }
 
     return TypeCtx_;
@@ -582,25 +693,29 @@ void TProgram::SetParametersYson(const TString& parameters) {
         if (!node.IsMap()) {
             throw TErrorException(0) << "Invalid parameters: expected Map at first level";
         }
-
-        for (const auto& x : node.AsMap()) {
-            if (!x.second.IsMap()) {
-                throw TErrorException(0) << "Invalid parameters: expected Map at second level";
+        for (const auto& [name, value] : node.AsMap()) {
+            if (!value.IsMap()) {
+                throw TErrorException(0) << "expected Map at second level for parameter " << name;
             }
-
-            if (!x.second.HasKey("Data")) {
-                throw TErrorException(0) << "Invalid parameters: expected Data key";
+            if (!value.HasKey("Data")) {
+                throw TErrorException(0) << "expected Data key for parameter " << name;
             }
-
-            if (x.second.Size() != 1) {
-                throw TErrorException(0) << "Invalid parameters: expected Map with single element";
+            if (value.Size() != 1) {
+                throw TErrorException(0) << "expected Map with single element for parameter " << name;
             }
         }
+        ProjectSettings_.AddParameterDefaults(node);
     } catch (const std::exception& e) {
         ParametersIssue_ = ExceptionToIssue(e);
         return;
     }
+    ApplyParameters(node);
+    if (QContext_.CanWrite()) {
+        QContext_.GetWriter()->Put({.Component = FacadeComponent, .Label = ParametersLabel}, parameters).GetValueSync();
+    }
+}
 
+void TProgram::ApplyParameters(const NYT::TNode& node) {
     OperationOptions_.ParametersYson = node;
     if (auto modules = dynamic_cast<TModuleResolver*>(Modules_.get())) {
         modules->SetParameters(node);
@@ -608,10 +723,6 @@ void TProgram::SetParametersYson(const TString& parameters) {
 
     if (UrlListerManager_) {
         UrlListerManager_->SetParameters(node);
-    }
-
-    if (QContext_.CanWrite()) {
-        QContext_.GetWriter()->Put({.Component = FacadeComponent, .Label = ParametersLabel}, parameters).GetValueSync();
     }
 }
 
@@ -663,6 +774,22 @@ TString TProgram::GetSessionId() const {
     }
 }
 
+void TProgram::SetOperationAttrsYson(const TString& attrs) {
+    Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
+    if (ProjectSettings_.Attributes.AsMap().empty()) {
+        OperationOptions_.AttrsYson = attrs;
+        return;
+    }
+    auto merged = ProjectSettings_.Attributes;
+    if (!attrs.empty()) {
+        const auto operationAttrs = NYT::NodeFromYsonString(attrs);
+        for (const auto& [key, value] : operationAttrs.AsMap()) {
+            merged[key] = value;
+        }
+    }
+    OperationOptions_.AttrsYson = NYT::NodeToYsonString(merged, NYT::NYson::EYsonFormat::Binary);
+}
+
 void TProgram::SetLanguageVersion(TLangVersion version) {
     LangVer_ = version;
 }
@@ -698,6 +825,11 @@ void TProgram::AddCredentials(const TVector<std::pair<TString, TCredential>>& cr
     if (UrlListerManager_) {
         UrlListerManager_->SetCredentials(Credentials_);
     }
+}
+
+void TProgram::SetUserCredentials(const TUserCredentials& userCredentials) {
+    Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
+    Credentials_->SetUserCredentials(userCredentials);
 }
 
 void TProgram::ClearCredentials() {
@@ -802,6 +934,12 @@ bool TProgram::CheckParameters() {
         return false;
     }
 
+    if (StrictConfigValidation_ && !ProjectSettings_.Parameters.AsMap().empty()) {
+        if (!ExprCtx_) {
+            ExprCtx_.Reset(new TExprContext(NextUniqueId_));
+        }
+        return ValidateProjectParameterDefaults(ProjectSettings_.Parameters, *ExprCtx_, *FunctionRegistry_);
+    }
     return true;
 }
 
@@ -822,7 +960,7 @@ bool TProgram::ValidateLangVersion() {
     }
 
     TMaybe<TIssue> issue;
-    auto ret = CheckLangVersion(LangVer_, MaxLangVer_, issue);
+    const auto ret = CheckLangVersion(LangVer_, MaxLangVer_, issue);
     if (issue) {
         if (!ExprCtx_) {
             ExprCtx_.Reset(new TExprContext(NextUniqueId_));
@@ -879,6 +1017,18 @@ bool TProgram::ParseSql(const NSQLTranslation::TTranslationSettings& settings)
     NYql::TWarningRules warningRules;
     HandleSourceCode();
     NSQLTranslation::TTranslationSettings currentSettings = settings;
+    currentSettings.ProjectSettings = ProjectSettings_;
+    if (!ProjectSettings_.DefaultCluster.empty()) {
+        currentSettings.DefaultCluster = ProjectSettings_.DefaultCluster;
+    }
+    if (currentSettings.StrictConfigValidation) {
+        for (const auto& flag : currentSettings.Flags) {
+            if (!NSQLTranslationV1::IsKnownSimpleFlag(flag)) {
+                throw TErrorException(EYqlIssueCode::TIssuesIds_EIssueCode_DEFAULT_ERROR) << "Unknown SQL flag: " << flag;
+            }
+        }
+    }
+    currentSettings.StrictConfigValidation = false;
     if (QContext_) {
         HandleTranslationSettings(currentSettings);
     }
@@ -902,7 +1052,23 @@ bool TProgram::ParseSql(const NSQLTranslation::TTranslationSettings& settings)
     NSQLTranslation::TTranslators translators(
         nullptr,
         NSQLTranslationV1::MakeTranslator(lexers, parsers),
-        NSQLTranslationPG::MakeTranslator());
+        NSQLTranslationPG::MakeTranslator(),
+        TranslatorsRegistry_);
+
+    if (StrictConfigValidation_ && !ProjectSettings_.Pragmas.empty()) {
+        TVector<NSQLTranslation::TTranslatorPtr> projectSettingsTranslators = {translators.V1, translators.PG};
+        for (const auto& [syntax, factory] : TranslatorsRegistry_) {
+            projectSettingsTranslators.push_back(factory());
+        }
+        for (const auto& pragma : ProjectSettings_.Pragmas) {
+            for (const auto& translator : projectSettingsTranslators) {
+                if (translator && translator->AcceptsProjectSetting(pragma)) {
+                    AcceptedSqlProjectSettings_.insert(pragma.Name);
+                    break;
+                }
+            }
+        }
+    }
 
     return FillParseResult(SqlToYql(translators, SourceCode_, currentSettings, &warningRules), &warningRules);
 }
@@ -912,11 +1078,15 @@ TProgram::TStatus TProgram::TestPartialTypecheck() {
 
     Y_ENSURE(AstRoot_ || ExprCtx_, "Program not parsed or compiled yet");
 
+    const TPartialAnnotationConfig config = {
+        .LangVer = LangVer_,
+        .ConfigProviderFactory = [](TTypeAnnotationContext& newTypeCtx) {
+            return CreateConfigProvider(newTypeCtx, /*config=*/nullptr, "", {}, /*forPartialTypeCheck=*/true);
+        },
+    };
+
     TIssues issues;
-    auto ret = PartialAnnonateTypes(AstRoot_, /*isLibrary=*/false, LangVer_, /*udfMeta=*/nullptr, issues, [&](TTypeAnnotationContext& newTypeCtx) {
-        return CreateConfigProvider(newTypeCtx, /*config=*/nullptr, "", {}, /*forPartialTypeCheck=*/true);
-    },
-                                    /*typeParser=*/{}, /*typeWriter=*/{})
+    auto ret = PartiallyAnnotateTypes(AstRoot_, issues, config)
                    ? TProgram::TStatus::Ok
                    : TProgram::TStatus::Error;
     ExprCtx_->IssueManager.AddIssues(issues);
@@ -936,6 +1106,9 @@ bool TProgram::Compile(const TString& username, bool skipLibraries) {
     }
     TypeCtx_->IsReadOnly = true;
     if (!skipLibraries && Modules_.get()) {
+        if (auto* modules = dynamic_cast<TModuleResolver*>(Modules_.get())) {
+            modules->SetQueryLangVer(TypeCtx_->LangVer);
+        }
         auto libs = UserDataStorage_->GetLibraries();
         for (auto lib : libs) {
             if (!Modules_->AddFromFile(lib, *ExprCtx_, SyntaxVersion_, 0)) {
@@ -1642,6 +1815,10 @@ TFuture<IGraphTransformer::TStatus> TProgram::AsyncTransformWithFallback(bool ap
             ExprCtx_->IssueManager.AddIssues({info});
 
             ++FallbackCounter_;
+            TypeCtx_->IsDqFallback = true;
+            if (QContext_.CanWrite()) {
+                QContext_.GetWriter()->Put({.Component = FacadeComponent, .Label = IsDqFallbackLabel}, "1").GetValueSync();
+            }
             // don't execute recapture again
             ExprCtx_->Step.Done(TExprStep::Recapture);
             AbortHidden_();
@@ -1649,6 +1826,13 @@ TFuture<IGraphTransformer::TStatus> TProgram::AsyncTransformWithFallback(bool ap
         }
         if (status == IGraphTransformer::TStatus::Error && (TypeCtx_->DqFallbackPolicy == EFallbackPolicy::Never || TypeCtx_->ForceDq)) {
             YQL_LOG(INFO) << "Fallback skipped due to per query policy";
+        }
+        if (status == IGraphTransformer::TStatus::Ok && TypeCtx_->HasLineageReplayMismatch) {
+            if (!TypeCtx_->IsDqFallback) {
+                ExprCtx_->IssueManager.RaiseIssue(TIssue("Lineage in replay is different"));
+                return NThreading::MakeFuture<IGraphTransformer::TStatus>(IGraphTransformer::TStatus::Error);
+            }
+            YQL_LOG(INFO) << "Skip deferred lineage replay mismatch after DQ fallback";
         }
         return res;
     });
@@ -1790,6 +1974,22 @@ TMaybe<TString> TProgram::GetTasksInfo() {
     }
 }
 
+void TProgram::SaveFlexibleStats() const {
+    if (!QContext_.CanWrite() && !FlexibleStatsOutput_) {
+        return;
+    }
+
+    static const auto EmptyStats = NYT::TNode::CreateMap();
+    const auto& stats = TypeCtx_ ? TypeCtx_->FlexibleStats : EmptyStats;
+    if (QContext_.CanWrite()) {
+        const auto binary = NYT::NodeToYsonString(stats, NYson::EYsonFormat::Binary);
+        QContext_.GetWriter()->Put({.Component = FacadeComponent, .Label = FlexibleStatsLabel}, binary).GetValueSync();
+    }
+    if (FlexibleStatsOutput_) {
+        NYT::NodeToYsonStream(stats, FlexibleStatsOutput_, FlexibleStatsOutputFormat_);
+    }
+}
+
 TMaybe<TString> TProgram::GetStatistics(bool totalOnly, THashMap<TString, TStringBuf> extraYsons) {
     if (!TypeCtx_) {
         return Nothing();
@@ -1850,6 +2050,10 @@ TMaybe<TString> TProgram::GetStatistics(bool totalOnly, THashMap<TString, TStrin
     }
 
     writer.OnEndMap(); // system
+
+    if (TypeCtx_->EvaluationStats.Count > 0) {
+        WriteEvaluationStatistics(writer, TypeCtx_->EvaluationStats);
+    }
 
     if (TypeCtx_->Modules) {
         writer.OnKeyedItem("moduleResolver");
@@ -1959,7 +2163,6 @@ TIssues TProgram::Issues() const {
     if (ExprCtx_) {
         result.AddIssues(ExprCtx_->IssueManager.GetIssues());
     }
-    result.AddIssues(FinalIssues_);
     CheckFatalIssues(result, IssueReportTarget_);
     return result;
 }
@@ -1969,33 +2172,8 @@ TIssues TProgram::CompletedIssues() const {
     if (ExprCtx_) {
         result.AddIssues(ExprCtx_->IssueManager.GetCompletedIssues());
     }
-    result.AddIssues(FinalIssues_);
     CheckFatalIssues(result, IssueReportTarget_);
     return result;
-}
-
-TIssue MakeNoBlocksInfoIssue(const TVector<TString>& names, bool isTypes) {
-    TIssue result;
-    TString msg = TStringBuilder() << "Most frequent " << (isTypes ? "types " : "callables ")
-                                   << "which do not support block mode: " << JoinRange(", ", names.begin(), names.end());
-    result.SetMessage(msg);
-    result.SetCode(isTypes ? TIssuesIds::CORE_TOP_UNSUPPORTED_BLOCK_TYPES : TIssuesIds::CORE_TOP_UNSUPPORTED_BLOCK_CALLABLES, TSeverityIds::S_INFO);
-    return result;
-}
-
-void TProgram::FinalizeIssues() {
-    FinalIssues_.Clear();
-    if (TypeCtx_) {
-        constexpr size_t TopCount = 10;
-        auto noBlockTypes = TypeCtx_->GetTopNoBlocksTypes(TopCount);
-        if (!noBlockTypes.empty()) {
-            FinalIssues_.AddIssue(MakeNoBlocksInfoIssue(noBlockTypes, /*isTypes=*/true));
-        }
-        auto noBlockCallables = TypeCtx_->GetTopNoBlocksCallables(TopCount);
-        if (!noBlockCallables.empty()) {
-            FinalIssues_.AddIssue(MakeNoBlocksInfoIssue(noBlockCallables, /*isTypes=*/false));
-        }
-    }
 }
 
 NThreading::TFuture<void> TProgram::CleanupLastSession() {
@@ -2091,6 +2269,11 @@ TString TProgram::ResultsAsString() const {
 
 TTypeAnnotationContextPtr TProgram::BuildTypeAnnotationContext(const TString& username) {
     auto typeAnnotationContext = MakeIntrusive<TTypeAnnotationContext>();
+    typeAnnotationContext->LayersRegistryFactory = NLayers::MakeLayersRegistry;
+
+    const auto activatedGroups = GatewaysConfig_
+                                     ? NCommon::ApplyActivationGroupsInplace(*GatewaysConfig_, username, Credentials_, QContext_)
+                                     : TVector<TString>{};
 
     typeAnnotationContext->LangVer = LangVer_;
     typeAnnotationContext->UseTypeDiffForConvertToError = true;
@@ -2109,10 +2292,17 @@ TTypeAnnotationContextPtr TProgram::BuildTypeAnnotationContext(const TString& us
     typeAnnotationContext->ArrowResolver = ArrowResolver_;
     typeAnnotationContext->FileStorage = FileStorage_;
     typeAnnotationContext->QContext = QContext_;
+    if (QContext_.CanRead()) {
+        const auto fallback = QContext_.GetReader()->Get({.Component = FacadeComponent, .Label = IsDqFallbackLabel}).GetValueSync();
+        typeAnnotationContext->IsDqFallback = fallback && fallback->Value == "1";
+    }
     typeAnnotationContext->HiddenMode = HiddenMode_;
     typeAnnotationContext->SqlFlags = SqlFlags_;
     typeAnnotationContext->FuzzUntypedLambda = FuzzUntypedLambda_;
     typeAnnotationContext->FuzzUniversal = FuzzUniversal_;
+    typeAnnotationContext->StrictConfigValidation = StrictConfigValidation_;
+    typeAnnotationContext->ProjectSettings = ProjectSettings_;
+    typeAnnotationContext->AcceptedSqlProjectSettings = AcceptedSqlProjectSettings_;
     for (auto& [alias, provider] : RemoteLayersProviders_) {
         typeAnnotationContext->AddRemoteLayersProvider(alias, provider);
     }
@@ -2130,7 +2320,7 @@ TTypeAnnotationContextPtr TProgram::BuildTypeAnnotationContext(const TString& us
         auto dp = dpi(
             username,
             SessionId_,
-            GatewaysConfig_,
+            GatewaysConfig_.Get(),
             FunctionRegistry_,
             RandomProvider_,
             typeAnnotationContext,
@@ -2172,10 +2362,6 @@ TTypeAnnotationContextPtr TProgram::BuildTypeAnnotationContext(const TString& us
         resultProviderDataSources.push_back(TString(KikimrProviderName));
     }
 
-    if (providerNames.contains(RtmrProviderName)) {
-        resultProviderDataSources.push_back(TString(RtmrProviderName));
-    }
-
     if (providerNames.contains(PqProviderName)) {
         resultProviderDataSources.push_back(TString(PqProviderName));
     }
@@ -2211,7 +2397,13 @@ TTypeAnnotationContextPtr TProgram::BuildTypeAnnotationContext(const TString& us
     }
 
     {
-        auto configProvider = CreateConfigProvider(*typeAnnotationContext, GatewaysConfig_, username);
+        auto configProvider = CreateConfigProvider(
+            *typeAnnotationContext,
+            GatewaysConfig_.Get(),
+            username,
+            {},
+            /*forPartialTypeCheck=*/false,
+            activatedGroups);
         typeAnnotationContext->AddDataSource(ConfigProviderName, configProvider);
     }
 

@@ -11,6 +11,7 @@
 #include <ydb/library/yql/dq/runtime/dq_transport.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/utils/resetable_setting.h>
+#include <ydb/core/external_sources/external_source.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 #include <ydb/services/metadata/abstract/kqp_common.h>
 #include <ydb/services/metadata/manager/abstract.h>
@@ -22,11 +23,14 @@
 #include <ydb/core/kqp/query_data/kqp_query_data.h>
 #include <ydb/core/persqueue/public/schema/schema.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/kqp_tablemetadata.pb.h>
 #include <ydb/core/protos/kqp.pb.h>
 #include <ydb/core/protos/kqp_stats.pb.h>
+#include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/subdomains.pb.h>
 #include <ydb/core/protos/sys_view_types.pb.h>
+#include <ydb/core/protos/table_metrics_settings.pb.h>
 #include <ydb/core/protos/yql_translation_settings.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 
@@ -122,6 +126,7 @@ public:
         GlobalFulltextCompact = 10,
         GlobalFulltextCompactRelevance = 11,
         GlobalJsonCompact = 12,
+        GlobalSyncHnsw = 13,
     };
 
     // Index states here must be in sync with NKikimrSchemeOp::EIndexState protobuf
@@ -131,6 +136,18 @@ public:
         NotReady = 2, // index is visible but not ready to use
         WriteOnly = 3 // index is visible only write operations to index are allowed
     };
+
+    static bool IsVectorIndex(EType type) {
+        return type == EType::GlobalSyncVectorKMeansTree
+            || type == EType::GlobalSyncHnsw;
+    }
+
+    static bool NeedsWritePrecompute(EType type) {
+        return IsVectorIndex(type)
+            || type == EType::GlobalFulltextPlain
+            || type == EType::GlobalFulltextRelevance
+            || type == EType::GlobalJson;
+    }
 
     const TString Name;
     const TVector<TString> KeyColumns;
@@ -181,9 +198,12 @@ public:
                 // no specialized index description
                 YQL_ENSURE(index.GetSpecializedIndexDescriptionCase() == NKikimrSchemeOp::TIndexDescription::SPECIALIZEDINDEXDESCRIPTION_NOT_SET);
                 break;
-            case EType::GlobalSyncVectorKMeansTree: {
+            case EType::GlobalSyncVectorKMeansTree:
+            case EType::GlobalSyncHnsw: {
                 NKikimrKqp::TVectorIndexKmeansTreeDescription vectorIndexDescription;
-                *vectorIndexDescription.MutableSettings() = index.GetVectorIndexKmeansTreeDescription().GetSettings();
+                *vectorIndexDescription.MutableSettings() = Type == EType::GlobalSyncHnsw
+                    ? index.GetHnswIndexDescription().GetSettings()
+                    : index.GetVectorIndexKmeansTreeDescription().GetSettings();
                 SpecializedIndexDescription = std::move(vectorIndexDescription);
                 break;
             }
@@ -253,6 +273,7 @@ public:
                 }
                 break;
             case EType::GlobalSyncVectorKMeansTree:
+            case EType::GlobalSyncHnsw:
                 SpecializedIndexDescription = message->GetVectorIndexKmeansTreeDescription();
                 break;
             case EType::GlobalFulltextPlain:
@@ -290,6 +311,8 @@ public:
                 return TIndexDescription::EType::GlobalSyncUnique;
             case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalVectorKmeansTree:
                 return TIndexDescription::EType::GlobalSyncVectorKMeansTree;
+            case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalHnsw:
+                return TIndexDescription::EType::GlobalSyncHnsw;
             case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalFulltextPlain:
                 return TIndexDescription::EType::GlobalFulltextPlain;
             case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalFulltextRelevance:
@@ -323,6 +346,8 @@ public:
                 return NKikimrSchemeOp::EIndexType::EIndexTypeGlobalUnique;
             case NYql::TIndexDescription::EType::GlobalSyncVectorKMeansTree:
                 return NKikimrSchemeOp::EIndexType::EIndexTypeGlobalVectorKmeansTree;
+            case NYql::TIndexDescription::EType::GlobalSyncHnsw:
+                return NKikimrSchemeOp::EIndexType::EIndexTypeGlobalHnsw;
             case NYql::TIndexDescription::EType::GlobalFulltextPlain:
                 return NKikimrSchemeOp::EIndexType::EIndexTypeGlobalFulltextPlain;
             case NYql::TIndexDescription::EType::GlobalFulltextRelevance:
@@ -384,6 +409,9 @@ public:
                 }
                 break;
             case EType::GlobalSyncVectorKMeansTree:
+            case EType::GlobalSyncHnsw:
+                // Internal KQP metadata shares the routing/settings wrapper.
+                // Type distinguishes HNSW; native SchemeShard metadata uses THnswIndexDescription.
                 *message->MutableVectorIndexKmeansTreeDescription() = std::get<NKikimrKqp::TVectorIndexKmeansTreeDescription>(SpecializedIndexDescription);
                 break;
             case EType::GlobalFulltextPlain:
@@ -416,12 +444,20 @@ public:
                 return true;
             case EType::GlobalAsync:
                 return false;
-            case EType::GlobalSyncVectorKMeansTree:
-                if (State != EIndexState::Ready) {
-                    // Do not try to update vector indexes until their build is finished
+            case EType::GlobalSyncHnsw:
+            case EType::GlobalSyncVectorKMeansTree: {
+                // A vector index accepts updates once all levels are built and the
+                // main table snapshot for the delta scan has been taken (WriteOnly).
+                // The legacy build keeps the index in WriteOnly from the start, so
+                // writes into it are allowed only with the consistent-build flag.
+                const bool allowWriteOnly = NKikimr::HasAppData() &&
+                    NKikimr::AppData()->FeatureFlags.GetEnableConsistentVectorIndexBuild();
+                if (State != EIndexState::Ready && !(allowWriteOnly && State == EIndexState::WriteOnly)) {
                     return false;
                 }
-                return true;
+                const auto& settings = std::get<NKikimrKqp::TVectorIndexKmeansTreeDescription>(SpecializedIndexDescription).GetSettings();
+                return !settings.has_autoupdate() || settings.autoupdate();
+            }
             case EType::GlobalFulltextPlain:
             case EType::GlobalFulltextRelevance:
             case EType::GlobalJson:
@@ -436,12 +472,29 @@ public:
         }
     }
 
+    bool IsCompact() const {
+        switch (Type) {
+            case EType::GlobalFulltextCompact:
+            case EType::GlobalFulltextCompactRelevance:
+            case EType::GlobalJsonCompact:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    bool IsWrittenBySink(bool enableIndexStreamWrite) const {
+        return IsCompact() || enableIndexStreamWrite &&
+            (Type == EType::GlobalSync || Type == EType::GlobalSyncUnique);
+    }
+
     std::span<const std::string_view> GetImplTables() const {
         switch (Type) {
             case EType::GlobalSync:
             case EType::GlobalSyncUnique:
             case EType::GlobalAsync:
             case EType::GlobalSyncVectorKMeansTree:
+            case EType::GlobalSyncHnsw:
             case EType::GlobalFulltextPlain:
             case EType::GlobalFulltextRelevance:
             case EType::GlobalJson:
@@ -476,6 +529,9 @@ struct TMultiColumnStatisticsDescription {
                 case NKikimrSchemeOp::EMultiColumnStatisticsType::COUNT_MIN_SKETCH:
                     Types.push_back("COUNT_MIN_SKETCH");
                     break;
+                case NKikimrSchemeOp::EMultiColumnStatisticsType::EQ_HEIGHT_HISTOGRAM:
+                    Types.push_back("EQ_HEIGHT_HISTOGRAM");
+                    break;
                 default:
                     break;
             }
@@ -489,12 +545,19 @@ void FillLocalBloomFilterSetting(TIndexDescription::TLocalBloomFilterDescription
 void FillLocalBloomNgramFilterSetting(TIndexDescription::TLocalBloomNgramFilterDescription& desc,
     const TString& name, const TString& value, TString& error);
 
-struct TColumnFamily {
+struct TDataPlacementSettings {
     TString Name;
     TMaybe<TString> Data;
     TMaybe<TString> Compression;
     TMaybe<i32> CompressionLevel;
     TMaybe<TString> CacheMode;
+};
+
+struct TColumnFamily : TDataPlacementSettings {};
+
+struct TTier : TDataPlacementSettings {
+    TMaybe<bool> KeyIndexInDescriptor;
+    TMaybe<bool> GroupIndexesInDescriptor;
 };
 
 struct TTtlSettings {
@@ -508,6 +571,7 @@ struct TTtlSettings {
     struct TTier {
         TDuration ApplyAfter;
         std::optional<TString> StorageName;
+        std::optional<TString> ObjectKeyPrefix;
     };
 
     TString ColumnName;
@@ -533,6 +597,7 @@ struct TTableSettings {
     TMaybe<TString> PartitionByHashFunction;
     TMaybe<TString> StoreExternalBlobs;
     TMaybe<ui64> ExternalDataChannelsCount;
+    TMaybe<Ydb::Table::MetricsSettings::MetricsLevel> MetricsLevel;
 
     // These parameters are only used for external sources
     TMaybe<TString> DataSourcePath;
@@ -604,11 +669,17 @@ struct TColumnEncoding {
 using TColumnEncodingsList = TVector<TColumnEncoding>;
 
 struct TDefaultExpressionColumnInfo {
+    static constexpr ui32 CurrentExprTextVersion = 1;
+
     TString ExprText;
-    NYql::TExprNode::TPtr Expr; // Compiled ExprText
-    TString Context;
+    ui32 ExprTextVersion = CurrentExprTextVersion;
     TVector<TString> Dependencies;
     bool Stored = false;
+    bool Writable = false;
+
+    bool IsGenerated() const {
+        return !Writable;
+    }
 };
 
 struct TKikimrColumnMetadata {
@@ -696,11 +767,12 @@ struct TKikimrColumnMetadata {
         }
 
         if (IsDefaultFromExpression()) {
-            const auto& defaultExpression = message->GetDefaultExpression();
+            const auto& defaultExpression = message->GetDefaultFromExpression();
             DefaultExpression = TDefaultExpressionColumnInfo{};
             DefaultExpression->ExprText = defaultExpression.GetExprText();
-            DefaultExpression->Context = defaultExpression.GetContext();
+            DefaultExpression->ExprTextVersion = defaultExpression.GetExprTextVersion();
             DefaultExpression->Stored = defaultExpression.GetStored();
+            DefaultExpression->Writable = defaultExpression.GetWritable();
             DefaultExpression->Dependencies.assign(defaultExpression.GetDependencies().begin(), defaultExpression.GetDependencies().end());
         }
     }
@@ -748,10 +820,11 @@ struct TKikimrColumnMetadata {
         message->MutableDefaultFromLiteral()->CopyFrom(DefaultFromLiteral);
         message->SetIsBuildInProgress(IsBuildInProgress);
         if (DefaultExpression) {
-            auto& defaultExpression = *message->MutableDefaultExpression();
+            auto& defaultExpression = *message->MutableDefaultFromExpression();
             defaultExpression.SetExprText(DefaultExpression->ExprText);
-            defaultExpression.SetContext(DefaultExpression->Context);
+            defaultExpression.SetExprTextVersion(DefaultExpression->ExprTextVersion);
             defaultExpression.SetStored(DefaultExpression->Stored);
+            defaultExpression.SetWritable(DefaultExpression->Writable);
             for (const auto& dep : DefaultExpression->Dependencies) {
                 defaultExpression.AddDependencies(dep);
             }
@@ -823,31 +896,167 @@ enum class EStoreType : ui32 {
     Column = 1
 };
 
-enum class ESourceType : ui32 {
-    Unknown = 0,
-    ExternalTable = 1,
-    ExternalDataSource = 2
-};
 
 struct TKikimrTableMetadata;
 typedef TIntrusivePtr<TKikimrTableMetadata> TKikimrTableMetadataPtr;
 
-struct TExternalSource {
-    ESourceType SourceType = ESourceType::Unknown;
-    TString Type;
-    TString TableLocation;
-    TString TableContent;
+// Config holds secret references; SecretValue holds resolved values.
+class TExternalSourceAuth {
+private:
+    struct TValueLess {};
+
+    struct TServiceAccountSecret {
+        TString Signature;
+    };
+    struct TBasicSecret {
+        TString Password;
+    };
+    struct TMdbBasicSecrets {
+        TString Signature;
+        TString Password;
+    };
+    struct TAwsSecrets {
+        TString AccessKeyId;
+        TString SecretAccessKey;
+    };
+    struct TTokenSecret {
+        TString Token;
+    };
+
+    NKikimrSchemeOp::TAuth Config;
+    std::variant<std::monostate, TValueLess, TServiceAccountSecret,
+        TBasicSecret, TMdbBasicSecrets, TAwsSecrets, TTokenSecret> SecretValue;
+
+    template <typename T>
+    const T& GetSecretValue() const {
+        Y_ENSURE(std::holds_alternative<T>(SecretValue),
+            "TExternalSourceAuth: requested secret value is not set or has unexpected type");
+        return std::get<T>(SecretValue);
+    }
+
+public:
+    explicit TExternalSourceAuth(const NKikimrSchemeOp::TAuth& config)
+        : Config(config)
+    {
+    }
+
+    // A second call is an invariant violation, even if validation failed.
+    void InitSecretValues(const std::vector<TString>& secretValues);
+
+    bool IsAws() const { return Config.has_aws(); }
+
+    THashMap<TString, TString> BuildAuthProperties() const;
+
+    TString ComposeStructuredTokenJson() const;
+
+    NKikimr::NExternalSource::TAuth MakeExternalSourceAuth() const;
+};
+
+class TExternalDataSource {
+public:
+    enum class EKind {
+        Unknown,
+        Table,
+        MessageStream,
+    };
+
+private:
+    std::optional<EDatabaseType> DatabaseType;
+    EKind Kind = EKind::Unknown;
+    TString Location;
+    TString Installation;
     TString DataSourcePath;
-    TString DataSourceLocation;
-    TString DataSourceInstallation;
-    TString ServiceAccountIdSignature;
-    TString Password;
-    TString AwsAccessKeyId;
-    TString AwsSecretAccessKey;
-    TString Token;
-    NKikimrSchemeOp::TAuth DataSourceAuth;
+    TExternalSourceAuth Auth;
     NKikimrSchemeOp::TExternalDataSourceProperties Properties;
-    TKikimrTableMetadataPtr UnderlyingExternalSourceMetadata;
+
+    TExternalDataSource(
+        const NKikimrSchemeOp::TExternalDataSourceDescription& description,
+        const TString& dataSourcePath);
+
+public:
+    static TExternalDataSource CreateFromDescription(
+        const NKikimrSchemeOp::TExternalDataSourceDescription& description,
+        const TString& dataSourcePath,
+        EKind kind = EKind::Unknown);
+
+    static TExternalDataSource CreateForLocalTopic(const TString& cluster,
+        const TString& database, const TString& transientToken);
+
+    void InitSecretValues(const std::vector<TString>& secretValues) {
+        Auth.InitSecretValues(secretValues);
+    }
+
+    void ApplyInferredMetadata(const TString& type, const TString& dataSourcePath);
+    void InitObjectKind(EKind kind);
+
+    bool IsYdb() const;
+    bool IsMessageStream() const;
+
+    const std::optional<EDatabaseType>& GetDatabaseType() const { return DatabaseType; }
+    const TString& GetLocation() const { return Location; }
+    const TString& GetDataSourcePath() const { return DataSourcePath; }
+    TString ComposeStructuredTokenJson() const {
+        return Auth.ComposeStructuredTokenJson();
+    }
+
+    // Resolve the provider name using the connection type and the resolved object kind.
+    TString GetProviderName(const NKikimr::NExternalSource::IExternalSourceFactory::TPtr& externalSourceFactory) const;
+
+    TString GetDatabaseName() const;
+    bool IsTlsEnabled() const;
+
+    THashMap<TString, TString> BuildConnectorProperties() const;
+    NKikimr::NExternalSource::TMetadata MakeExternalSourceMetadata() const;
+
+};
+
+class TExternalTable {
+private:
+    struct TUnresolved {
+        std::optional<EDatabaseType> DatabaseType;
+        TString DataSourcePath;
+    };
+
+    struct TResolved {
+        TKikimrTableMetadataPtr Metadata;
+    };
+
+    TString Location;
+    TString Content;
+    std::variant<TUnresolved, TResolved> State;
+
+    TExternalTable() = default;
+
+public:
+    static TExternalTable CreateFromDescription(const NKikimrSchemeOp::TExternalTableDescription& description);
+
+    // Allowed only once for an underlying source of the same type.
+    void InitExternalDataSource(const TKikimrTableMetadataPtr& metadata);
+
+    const std::optional<EDatabaseType>& GetDatabaseType() const {
+        if (const auto* unresolved = std::get_if<TUnresolved>(&State)) {
+            return unresolved->DatabaseType;
+        }
+        return GetUnderlyingDataSource().GetDatabaseType();
+    }
+
+    const TString& GetLocation() const { return Location; }
+    const TString& GetContent() const { return Content; }
+
+    const TString& GetDataSourcePath() const {
+        if (const auto* unresolved = std::get_if<TUnresolved>(&State)) {
+            return unresolved->DataSourcePath;
+        }
+        return GetUnderlyingDataSource().GetDataSourcePath();
+    }
+
+    const TKikimrTableMetadataPtr& GetUnderlyingDataSourceMetadata() const {
+        Y_ENSURE(std::holds_alternative<TResolved>(State), "TExternalTable: underlying data source is not initialized");
+        return std::get<TResolved>(State).Metadata;
+    }
+
+    const TExternalDataSource& GetUnderlyingDataSource() const;
+
 };
 
 enum EMetaSerializationType : ui64 {
@@ -902,10 +1111,40 @@ struct TKikimrTableMetadata : public TThrRefBase {
     TVector<TMultiColumnStatisticsDescription> MultiColumnStatistics;
 
     TVector<TColumnFamily> ColumnFamilies;
+    TVector<TTier> Tiers;
     TTableSettings TableSettings;
 
-    TExternalSource ExternalSource;
+    std::variant<std::monostate, TExternalTable, TExternalDataSource> ExternalSource;
     TViewPersistedData ViewPersistedData;
+
+    bool IsExternalTable() const { return std::holds_alternative<TExternalTable>(ExternalSource); }
+    bool IsExternalDataSource() const { return std::holds_alternative<TExternalDataSource>(ExternalSource); }
+
+    TExternalTable& ExternalTable() {
+        YQL_ENSURE(IsExternalTable(), "Metadata does not hold an external table");
+        return std::get<TExternalTable>(ExternalSource);
+    }
+
+    TExternalDataSource& ExternalDataSource() {
+        YQL_ENSURE(IsExternalDataSource(), "Metadata does not hold an external data source");
+        return std::get<TExternalDataSource>(ExternalSource);
+    }
+
+    const std::optional<EDatabaseType>& GetExternalSourceDatabaseType() const {
+        if (const auto* dataSource = std::get_if<TExternalDataSource>(&ExternalSource)) {
+            return dataSource->GetDatabaseType();
+        }
+        YQL_ENSURE(IsExternalTable(), "Metadata does not hold an external source");
+        return std::get<TExternalTable>(ExternalSource).GetDatabaseType();
+    }
+
+    const TExternalDataSource& GetResolvedExternalDataSource() const {
+        if (const auto* dataSource = std::get_if<TExternalDataSource>(&ExternalSource)) {
+            return *dataSource;
+        }
+        YQL_ENSURE(IsExternalTable(), "Metadata does not hold an external source");
+        return std::get<TExternalTable>(ExternalSource).GetUnderlyingDataSource();
+    }
 
     TVector<TString> PartitionedByColumns;
 
@@ -1077,10 +1316,12 @@ struct TAlterDatabaseSettings {
     TString DatabasePath;
     std::optional<TString> Owner;
     std::optional<NKikimrSubDomains::TSchemeLimits> SchemeLimits;
+    std::optional<NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel> TablesMetricsLevel;
 };
 
 struct TTruncateTableSettings {
     TString TablePath;
+    bool Unsafe = false;
 };
 
 struct TCreateUserSettings {
@@ -1153,6 +1394,7 @@ struct TCreateTableStoreSettings {
     TVector<TString> ColumnOrder;
     TVector<TIndexDescription> Indexes;
     TVector<TColumnFamily> ColumnFamilies;
+    TVector<TTier> Tiers;
 };
 
 struct TAlterTableStoreSettings {
@@ -1330,6 +1572,10 @@ struct TReplicationSettings : public TReplicationSettingsBase {
 
     TMaybe<TRowConsistency> RowConsistency;
     TMaybe<TGlobalConsistency> GlobalConsistency;
+    TMaybe<bool> InitialScan;
+    TMaybe<TString> ConsumerName;
+    TMaybe<TString> Bootstrap;
+    TMaybe<NKikimrReplication::TAvailabilityPeriod> AvailabilityPeriod;
 
     TRowConsistency& EnsureRowConsistency() {
         if (!RowConsistency) {
@@ -1362,6 +1608,7 @@ struct TAlterReplicationSettings {
 struct TDropReplicationSettings {
     TString Name;
     bool Cascade = false;
+    NKikimrReplication::ESourceCleanupPolicy SourceCleanup = NKikimrReplication::SOURCE_CLEANUP_POLICY_DROP;
 };
 
 struct TTransferSettings : public TReplicationSettingsBase {
@@ -1405,6 +1652,7 @@ struct TDropTransferSettings {
 struct TAnalyzeSettings {
     TString TablePath;
     TVector<TString> Columns;
+    double SampleRate = 1.0;
 };
 
 struct TBackupCollectionSettings {
@@ -1531,6 +1779,7 @@ public:
         TString QueryPlan;
         TIntrusivePtr<NActors::TProtoArenaHolder> ProtobufArenaPtr;
         TMaybe<ui16> SqlVersion;
+        std::optional<TString> PreCboSnapshot;
         google::protobuf::RepeatedPtrField<NKqpProto::TResultSetMeta> ResultSetsMeta;
         bool NeedToSplit = false;
         bool AllowCache = true;
@@ -1628,7 +1877,7 @@ public:
         const TMaybe<TString>& requestType,
         const std::shared_ptr<const NKikimr::NKqp::TKqpPhyTxHolder> &phyTx) = 0;
 
-    virtual NThreading::TFuture<TGenericResult> AlterTable(const TString& cluster, Ydb::Table::AlterTableRequest&& req,
+    virtual NThreading::TFuture<TGenericResult> AlterTable(const TString& cluster, NKikimrKqp::TKqpAlterTableRequest&& req,
         const TMaybe<TString>& requestType, ui64 flags, NKikimrIndexBuilder::TIndexBuildSettings&& buildSettings) = 0;
 
     virtual NThreading::TFuture<TGenericResult> RenameTable(const TString& src, const TString& dst, const TString& cluster) = 0;
@@ -1685,6 +1934,9 @@ public:
 
     virtual NThreading::TFuture<TGenericResult> DropObject(const TString& cluster, const TDropObjectSettings& settings) = 0;
 
+    virtual NThreading::TFuture<TGenericResult> KillSession(const TString& cluster,
+        const TString& sessionId, bool isParameter) = 0;
+
     virtual NThreading::TFuture<TGenericResult> CreateGroup(const TString& cluster, const TCreateGroupSettings& settings) = 0;
 
     virtual NThreading::TFuture<TGenericResult> AlterGroup(const TString& cluster, TAlterGroupSettings& settings) = 0;
@@ -1703,7 +1955,7 @@ public:
     virtual NThreading::TFuture<TGenericResult> CreateColumnTable(
         TKikimrTableMetadataPtr metadata, bool createDir, bool existingOk = false) = 0;
 
-    virtual NThreading::TFuture<TGenericResult> AlterColumnTable(const TString& cluster, Ydb::Table::AlterTableRequest&& req) = 0;
+    virtual NThreading::TFuture<TGenericResult> AlterColumnTable(const TString& cluster, NKikimrKqp::TKqpAlterTableRequest&& req) = 0;
 
     virtual NThreading::TFuture<TGenericResult> CreateTableStore(const TString& cluster,
         const TCreateTableStoreSettings& settings, bool existingOk = false) = 0;
@@ -1740,9 +1992,12 @@ EYqlIssueCode YqlStatusFromYdbStatus(ui32 ydbStatus);
 Ydb::FeatureFlag::Status GetFlagValue(const TMaybe<bool>& value);
 
 bool SetColumnType(const TTypeAnnotationNode* typeNode, bool notNull, Ydb::Type& protoType, TString& error);
+bool SetColumnType(const TTypeAnnotationNode* typeNode, bool notNull, NKikimrKqp::TKqpColumnMetadataProto& column, TString& error);
 bool ConvertReadReplicasSettingsToProto(const TString settings, Ydb::Table::ReadReplicasSettings& proto,
     Ydb::StatusIds::StatusCode& code, TString& error);
 void ConvertTtlSettingsToProto(const NYql::TTtlSettings& settings, Ydb::Table::TtlSettings& proto);
+bool ParseTablesMetricsLevel(TStringBuf raw, Ydb::Table::MetricsSettings::MetricsLevel& out, TString& error);
+bool ParseDatabaseTablesMetricsLevel(TStringBuf raw, NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel& out, TString& error);
 
 } // namespace NYql
 

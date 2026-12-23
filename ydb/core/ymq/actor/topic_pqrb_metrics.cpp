@@ -25,6 +25,7 @@ public:
     void Bootstrap() {
         NPQ::NDescriber::TDescribeSettings settings = {
             .AccessRights = NACLib::EAccessRights::DescribeSchema,
+            .EnableRelativePaths = false,
         };
         DescriberActorId_ = RegisterWithSameMailbox(
             NPQ::NDescriber::CreateDescriberActor(SelfId(), DatabasePath_, {TopicPath_}, settings)
@@ -48,7 +49,7 @@ private:
         DescriberActorId_ = {};
 
         const auto it = ev->Get()->Topics.find(TopicPath_);
-        if (it == ev->Get()->Topics.end() || it->second.Status != NPQ::NDescriber::EStatus::SUCCESS || !it->second.Info) {
+        if (it == ev->Get()->Topics.end() || it->second.Status != NPQ::NDescriber::EStatus::Success || !it->second.Info) {
             PassAway();
             return;
         }

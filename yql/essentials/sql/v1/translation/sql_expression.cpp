@@ -222,6 +222,19 @@ bool ChangefeedSettingsEntry(const TRule_changefeed_settings_entry& node, TSqlEx
             return false;
         }
         settings.Format = exprNode;
+    } else if (to_lower(id.Name) == "compression") {
+        if (!exprNode->IsLiteral() || exprNode->GetLiteralType() != "String") {
+            ctx.Context().Error() << "Literal of String type is expected for " << id.Name;
+            return false;
+        }
+
+        settings.Compression = exprNode;
+    } else if (to_lower(id.Name) == "compression_level") {
+        if (!exprNode->IsIntegerLiteral()) {
+            ctx.Context().Error() << "Literal of integer type is expected for " << id.Name;
+            return false;
+        }
+        settings.CompressionLevel = exprNode;
     } else if (to_lower(id.Name) == "initial_scan") {
         if (!exprNode->IsLiteral() || exprNode->GetLiteralType() != "Bool") {
             ctx.Context().Error() << "Literal of Bool type is expected for " << id.Name;
@@ -337,7 +350,7 @@ TSQLStatus ExprList(TSqlExpression& sqlExpr, TVector<TNodePtr>& exprNodes, const
         return std::unexpected(status.error());
     }
 
-    for (auto b : node.GetBlock2()) {
+    for (const auto& b : node.GetBlock2()) {
         sqlExpr.Token(b.GetToken1());
         if (auto status = Expr(sqlExpr, exprNodes, b.GetRule_expr2()); !status) {
             return std::unexpected(status.error());
@@ -520,7 +533,7 @@ TMaybe<TExprOrIdent> TSqlExpression::LiteralExpr(const TRule_literal_value& node
             break;
         }
         case TRule_literal_value::kAltLiteralValue10: {
-            result.Expr = BuildEmptyAction(Ctx_.Pos());
+            result.Expr = BuildEmptyAction(Ctx_.Position(node));
             break;
         }
         case TRule_literal_value::ALT_NOT_SET:
@@ -733,7 +746,7 @@ void TSqlExpression::AddJsonValueCaseHandlers(const TRule_json_value& node, TVec
     TNodePtr onError;
     EJsonValueHandlerMode onErrorMode = EJsonValueHandlerMode::DefaultValue;
     for (size_t i = 0; i < node.Block5Size(); i++) {
-        const auto block = node.GetBlock5(i);
+        const auto& block = node.GetBlock5(i);
         const bool isEmptyClause = to_lower(block.GetToken3().GetValue()) == "empty";
 
         if (isEmptyClause && onEmpty != nullptr) {
@@ -1151,7 +1164,7 @@ TNodeResult TSqlExpression::UnaryCasualExpr(const TUnaryCasualExprRule& node, co
 
         TNodePtr id;
         if (IsYqlSelectProduced_) {
-            id = BuildYqlColumnRef(Ctx_.Pos());
+            id = BuildYqlColumnRef(Ctx_.Pos(), columnOrType);
         } else if (columnOrType) {
             id = BuildColumnOrType(Ctx_.Pos());
         } else {
@@ -1195,13 +1208,13 @@ TNodeResult TSqlExpression::UnaryCasualExpr(const TUnaryCasualExprRule& node, co
                     call.InitExpr(lastExpr);
                 }
 
-                bool initRet = call.Init(b.GetAlt2().GetRule_invoke_expr1());
+                TSQLStatus initRet = call.Init(b.GetAlt2().GetRule_invoke_expr1());
                 if (initRet) {
                     call.IncCounters();
                 }
 
                 if (!initRet) {
-                    return std::unexpected(ESQLError::Basic);
+                    return std::unexpected(initRet.error());
                 }
 
                 if (auto result = call.BuildCall()) {
@@ -1249,8 +1262,34 @@ TNodeResult TSqlExpression::UnaryCasualExpr(const TUnaryCasualExprRule& node, co
                     case TRule_unary_subexpr_suffix_TBlock1_TBlock1_TAlt3_TBlock2::ALT_NOT_SET:
                         YQL_ENSURE(false, "Unreachable");
                 }
-
-                if (lastExpr) {
+                if (IsYqlSelectProduced_ && isColumnRef && isFirstElem &&
+                    (!YqlSelectSourceAliases_ || !YqlSelectSourceAliases_->contains(name))) {
+                    const auto& member = ids.back();
+                    TNodePtr key = member.Expr
+                                       ? new TCallNodeImpl(pos, "EvaluateAtom", {member.Expr})
+                                       : BuildQuotedAtom(pos, member.Name);
+                    TVector<TNodePtr> options;
+                    if (Ctx_.PragmaYsonAutoConvert) {
+                        options.push_back(BuildQuotedAtom(pos, "yson_auto_convert"));
+                    }
+                    if (Ctx_.PragmaYsonStrict) {
+                        options.push_back(BuildQuotedAtom(pos, "yson_strict"));
+                    }
+                    if (Ctx_.PragmaYsonFast) {
+                        options.push_back(BuildQuotedAtom(pos, "yson_fast"));
+                    }
+                    TVector<TNodePtr> args = {new TCallNodeImpl(pos, "Void", {}), BuildQuotedAtom(pos, name), key,
+                                              BuildQuote(pos, BuildList(pos, std::move(options)))};
+                    const bool shortAccess = suffix.GetBlock1().size() == 1 ||
+                                             suffix.GetBlock1()[1].GetBlock1().Alt_case() == TRule_unary_subexpr_suffix::TBlock1::TBlock1::kAlt1;
+                    if (member.Expr && shortAccess && !YqlSelectIsJoin_) {
+                        // Legacy TColumnNode keeps ColumnExpr_ for x.$a on a single source,
+                        // but TJoinBase::AddColumn resets it. Preserve the same base column.
+                        args.push_back(key);
+                    }
+                    lastExpr = new TCallNodeImpl(pos, "YqlColumnOrAccess", args);
+                    ids.clear();
+                } else if (lastExpr) {
                     lastExpr = BuildAccess(pos, ids, /*isLookup=*/false);
                     ids.clear();
                 }
@@ -1329,7 +1368,7 @@ TNodeResult TSqlExpression::LambdaRule(const TRule_lambda& rule) {
     if (!SqlLambdaParams(parenthesis, args, optionalArgumentsCount)) {
         return std::unexpected(ESQLError::Basic);
     }
-    auto bodyBlock = alt.GetBlock2();
+    const auto& bodyBlock = alt.GetBlock2();
     Token(bodyBlock.GetToken1());
     TPosition pos(Ctx_.Pos());
     TVector<TNodePtr> exprSeq;
@@ -1610,7 +1649,11 @@ TSQLResult<TExprOrIdent> TSqlExpression::AtomExpr(const TRule_atom_expr& node, c
             result.Expr = DictLiteral(node.GetAlt_atom_expr11().GetRule_dict_literal1());
             break;
         case TRule_atom_expr::kAltAtomExpr12:
-            result.Expr = StructLiteral(node.GetAlt_atom_expr12().GetRule_struct_literal1());
+            if (auto expected = StructLiteral(node.GetAlt_atom_expr12().GetRule_struct_literal1())) {
+                result.Expr = std::move(*expected);
+            } else {
+                return std::unexpected(expected.error());
+            }
             break;
         case TRule_atom_expr::ALT_NOT_SET:
             YQL_ENSURE(false, "Unreachable");
@@ -1711,7 +1754,11 @@ TSQLResult<TExprOrIdent> TSqlExpression::InAtomExpr(const TRule_in_atom_expr& no
             result.Expr = DictLiteral(node.GetAlt_in_atom_expr10().GetRule_dict_literal1());
             break;
         case TRule_in_atom_expr::kAltInAtomExpr11:
-            result.Expr = StructLiteral(node.GetAlt_in_atom_expr11().GetRule_struct_literal1());
+            if (auto expected = StructLiteral(node.GetAlt_in_atom_expr11().GetRule_struct_literal1())) {
+                result.Expr = std::move(*expected);
+            } else {
+                return std::unexpected(expected.error());
+            }
             break;
         case TRule_in_atom_expr::ALT_NOT_SET:
             YQL_ENSURE(false, "Unreachable");
@@ -2103,7 +2150,7 @@ TNodeResult TSqlExpression::SubExpr(const TRule_xor_subexpr& node, const TTraili
             }
             case TRule_cond_expr::kAltCondExpr2: {
                 // | NOT? IN COMPACT? in_expr
-                auto altInExpr = cond.GetAlt_cond_expr2();
+                const auto& altInExpr = cond.GetAlt_cond_expr2();
 
                 if (IsYqlSelectProduced_) {
                     return YqlXorSubExpr(std::move(*res), altInExpr, tail);
@@ -2152,7 +2199,7 @@ TNodeResult TSqlExpression::SubExpr(const TRule_xor_subexpr& node, const TTraili
                 return Wrap((notNoll && isNull) ? isNull->ApplyUnaryOp(Ctx_, pos, "Not") : isNull);
             }
             case TRule_cond_expr::kAltCondExpr4: {
-                auto alt = cond.GetAlt_cond_expr4();
+                const auto& alt = cond.GetAlt_cond_expr4();
                 const bool symmetric = alt.HasBlock3() && IS_TOKEN(alt.GetBlock3().GetToken1().GetId(), SYMMETRIC);
                 const bool negation = alt.HasBlock1();
 
@@ -2210,7 +2257,7 @@ TNodeResult TSqlExpression::SubExpr(const TRule_xor_subexpr& node, const TTraili
                 }
             }
             case TRule_cond_expr::kAltCondExpr5: {
-                auto alt = cond.GetAlt_cond_expr5();
+                const auto& alt = cond.GetAlt_cond_expr5();
                 auto getNode = [](const TRule_cond_expr::TAlt5::TBlock1& b) -> const TRule_eq_subexpr& { return b.GetRule_eq_subexpr2(); };
                 return BinOpList(node.GetRule_eq_subexpr1(), getNode, alt.GetBlock1().begin(), alt.GetBlock1().end(), tail);
             }
@@ -2692,7 +2739,7 @@ TNodeResult TSqlExpression::SelectSubExpr(const TRule_select_subexpr& node) {
                                   .GetRule_select_subexpr_intersect1()
                                   .GetRule_select_or_expr1());
     } else {
-        result = Wrap(TSqlSelect(*this).BuildSubSelect(node));
+        result = ToNode(Wrap(TSqlSelect(*this).BuildSubSelect(node)));
     }
 
     if (!result) {
@@ -2714,7 +2761,7 @@ TNodeResult TSqlExpression::SelectOrExpr(const TRule_select_or_expr& node) {
     switch (node.Alt_case()) {
         case NSQLv1Generated::TRule_select_or_expr::kAltSelectOrExpr1: {
             const auto& select_kind = node.GetAlt_select_or_expr1().GetRule_select_kind_partial1();
-            return Wrap(TSqlSelect(*this).BuildSubSelect(select_kind));
+            return ToNode(Wrap(TSqlSelect(*this).BuildSubSelect(select_kind)));
         }
         case NSQLv1Generated::TRule_select_or_expr::kAltSelectOrExpr2:
             return TupleOrExpr(node.GetAlt_select_or_expr2().GetRule_tuple_or_expr1());

@@ -23,6 +23,15 @@ static NKikimrConfig::TAppConfig GetAppConfig(bool scanSourceRead = false, bool 
     return app;
 }
 
+static NKikimrConfig::TAppConfig GetIndexLookupConfig(bool newRbo) {
+    auto app = GetAppConfig(true, false);
+    auto* config = app.MutableTableServiceConfig();
+    config->SetEnableNewRBO(newRbo);
+    config->SetEnableFallbackOnRowTables(false);
+    config->SetEnableFallbackToYqlOptimizer(false);
+    return app;
+}
+
 static NYdb::NTable::TExecDataQuerySettings GetDataQuerySettings() {
     NYdb::NTable::TExecDataQuerySettings execSettings;
     execSettings.CollectQueryStats(ECollectQueryStatsMode::Full);
@@ -111,8 +120,8 @@ Y_UNIT_TEST_SUITE(KqpCost) {
         //runtime->SetLogPriority(NKikimrServices::GRPC_SERVER, NActors::NLog::PRI_DEBUG);
     }
 
-    Y_UNIT_TEST(IndexLookup) {
-        TKikimrRunner kikimr(GetAppConfig(true, false));
+    Y_UNIT_TEST_TWIN(IndexLookup, NewRbo) {
+        TKikimrRunner kikimr(GetIndexLookupConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -174,6 +183,14 @@ Y_UNIT_TEST_SUITE(KqpCost) {
 
         UNIT_ASSERT_VALUES_EQUAL(readsByTable.at("/Root/SecondaryKeys/Index/indexImplTable").first, 1);
         UNIT_ASSERT_VALUES_EQUAL(readsByTable.at("/Root/SecondaryKeys/Index/indexImplTable").second, 8);
+
+        // Keep the index column when it is projected and the base column used only by the residual filter.
+        auto projected = session.ExecuteDataQuery(Q_(R"(
+            SELECT Fk, Value FROM `/Root/SecondaryKeys` VIEW Index
+            WHERE Fk BETWEEN 1 AND 2 AND ValueInt = 200;
+        )"), TTxControl::BeginTx().CommitTx(), GetDataQuerySettings()).ExtractValueSync();
+        UNIT_ASSERT_C(projected.IsSuccess(), projected.GetIssues().ToString());
+        CompareYson(R"([[[2];["Payload2"]]])", NYdb::FormatResultSetYson(projected.GetResultSet(0)));
     }
 
     Y_UNIT_TEST(IndexLookupAtLeast8BytesInStorage) {
@@ -242,8 +259,8 @@ Y_UNIT_TEST_SUITE(KqpCost) {
         UNIT_ASSERT_VALUES_EQUAL(readsByTable.at("/Root/SecondaryKeys/Index/indexImplTable").second, 8);
     }
 
-    Y_UNIT_TEST(IndexLookupAndTake) {
-        TKikimrRunner kikimr(GetAppConfig(true, false));
+    Y_UNIT_TEST_TWIN(IndexLookupAndTake, NewRbo) {
+        TKikimrRunner kikimr(GetIndexLookupConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -307,8 +324,10 @@ Y_UNIT_TEST_SUITE(KqpCost) {
         UNIT_ASSERT_VALUES_EQUAL(readsByTable.at("/Root/SecondaryKeys/Index/indexImplTable").second, 16);
     }
 
-    Y_UNIT_TEST(VectorIndexLookup) {
-        TKikimrRunner kikimr(GetAppConfig(true, false));
+    Y_UNIT_TEST_TWIN(VectorIndexLookup, EnableVectorSearchActor) {
+        auto appConfig = GetAppConfig(true, false);
+        appConfig.MutableTableServiceConfig()->SetEnableVectorSearchActor(EnableVectorSearchActor);
+        TKikimrRunner kikimr(appConfig);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -525,8 +544,10 @@ Y_UNIT_TEST_SUITE(KqpCost) {
         }
     }
 
-    Y_UNIT_TEST(VectorIndexAutoSearchTopSize) {
-        TKikimrRunner kikimr(GetAppConfig(true, false));
+    Y_UNIT_TEST_TWIN(VectorIndexAutoSearchTopSize, EnableVectorSearchActor) {
+        auto appConfig = GetAppConfig(true, false);
+        appConfig.MutableTableServiceConfig()->SetEnableVectorSearchActor(EnableVectorSearchActor);
+        TKikimrRunner kikimr(appConfig);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -1669,14 +1690,17 @@ Y_UNIT_TEST_SUITE(KqpCost) {
 
             Cerr << stats.DebugString() << Endl;
 
+            // Other INSERT may ack before the failure.
+            const size_t writes = FromProto(stats).Writes;
+            UNIT_ASSERT_C(writes <= 1, writes);
             Check(
                 FromProto(stats),
                 TTotalStats{
-                    .Writes = 0,
+                    .Writes = writes,
                     .Reads = 1,
                     .Deletes = 0,
 
-                    .WriteBytes = 0,
+                    .WriteBytes = writes * 20,
                     .ReadBytes = 8,
                     .DeleteBytes = 0,
                 });
@@ -1698,14 +1722,16 @@ Y_UNIT_TEST_SUITE(KqpCost) {
 
             Cerr << stats.DebugString() << Endl;
 
+            const size_t writes = FromProto(stats).Writes;
+            UNIT_ASSERT_C(writes <= 1, writes);
             Check(
                 FromProto(stats),
                 TTotalStats{
-                    .Writes = 0,
+                    .Writes = writes,
                     .Reads = 1,
                     .Deletes = 0,
 
-                    .WriteBytes = 0,
+                    .WriteBytes = writes * 20,
                     .ReadBytes = 8,
                     .DeleteBytes = 0,
                 });
@@ -1969,19 +1995,18 @@ Y_UNIT_TEST_SUITE(KqpCost) {
 
             Cerr << stats.DebugString() << Endl;
             UNIT_ASSERT_VALUES_EQUAL(stats.query_phases_size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).updates().rows(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).updates().bytes(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).reads().rows(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).reads().bytes(), 8);
 
+            // Other INSERT may ack before the failure.
+            const size_t writes = FromProto(stats).Writes;
+            UNIT_ASSERT_C(writes <= 1, writes);
             Check(
                 FromProto(stats),
                 TTotalStats{
-                    .Writes = 0,
+                    .Writes = writes,
                     .Reads = 1,
                     .Deletes = 0,
 
-                    .WriteBytes = 0,
+                    .WriteBytes = writes * 20,
                     .ReadBytes = 8,
                     .DeleteBytes = 0,
                 });
@@ -2003,21 +2028,17 @@ Y_UNIT_TEST_SUITE(KqpCost) {
 
             Cerr << stats.DebugString() << Endl;
             UNIT_ASSERT_VALUES_EQUAL(stats.query_phases_size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access_size(), 1);
 
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).updates().rows(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).updates().bytes(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).reads().rows(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).reads().bytes(), 8);
-
+            const size_t writes = FromProto(stats).Writes;
+            UNIT_ASSERT_C(writes <= 1, writes);
             Check(
                 FromProto(stats),
                 TTotalStats{
-                    .Writes = 0,
+                    .Writes = writes,
                     .Reads = 1,
                     .Deletes = 0,
 
-                    .WriteBytes = 0,
+                    .WriteBytes = writes * 20,
                     .ReadBytes = 8,
                     .DeleteBytes = 0,
                 });

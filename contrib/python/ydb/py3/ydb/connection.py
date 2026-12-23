@@ -3,8 +3,10 @@ import logging
 import copy
 from concurrent import futures
 import uuid
+import weakref
 import threading
 import collections
+import time
 from typing import (
     Any,
     Callable,
@@ -99,6 +101,8 @@ def _rpc_error_handler(
         elif rpc_error.code() == grpc.StatusCode.UNIMPLEMENTED:
             return issues.Unimplemented("Method or feature is not implemented on server!")
         elif rpc_error.code() == grpc.StatusCode.CANCELLED:
+            if isinstance(rpc_state, _RpcState) and rpc_state.channel_retired:
+                return issues.ConnectionLost("Endpoint removed by discovery")
             return issues.Cancelled(rpc_error.details())
         elif rpc_error.code() == grpc.StatusCode.RESOURCE_EXHAUSTED:
             if "Sent message larger than max" in rpc_error.details():
@@ -154,8 +158,8 @@ def _on_response_callback(rpc_state, call_state_unref, wrap_result=None, on_disc
     except Exception as e:
         logger.error("%s: received exception, %s", rpc_state, str(e))
         rpc_state.result_future.set_exception(issues.ConnectionLost(str(e)))
-
-    call_state_unref()
+    finally:
+        call_state_unref()
 
 
 def _construct_metadata(driver_config, settings):
@@ -239,6 +243,8 @@ def _construct_channel_options(driver_config, endpoint_options=None):
     )
 
     if endpoint_options is not None:
+        # A replacement channel must not reuse a retired channel's transport.
+        _default_connect_options.append(("grpc.use_local_subchannel_pool", 1))
         if endpoint_options.ssl_target_name_override:
             _default_connect_options.append(
                 (
@@ -265,6 +271,8 @@ class _RpcState:
         "rendezvous",
         "metadata_kv",
         "endpoint_key",
+        "channel_retired",
+        "streaming",
     )
 
     rpc: Any
@@ -285,6 +293,8 @@ class _RpcState:
         self.rendezvous = None
         self.metadata_kv = None
         self.endpoint_key = endpoint_key
+        self.channel_retired = False
+        self.streaming = False
 
     def __str__(self) -> str:
         return "RpcState(%s, %s, %s)" % (self.rpc_name, self.request_id, self.endpoint)
@@ -292,11 +302,19 @@ class _RpcState:
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Execute a RPC."""
         try:
-            response, rendezvous = self.rpc.with_call(*args, **kwargs)
+            response, rendezvous = self._start_rpc(self.rpc.with_call, *args, **kwargs)
             self.rendezvous = rendezvous
             return response
         except AttributeError:
-            return self.rpc(*args, **kwargs)
+            return self._start_rpc(self.rpc, *args, **kwargs)
+
+    def _start_rpc(self, start: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        try:
+            return start(*args, **kwargs)
+        except ValueError as error:
+            if self.channel_retired:
+                raise issues.ConnectionLost("Endpoint removed by discovery") from error
+            raise
 
     def trailing_metadata(self) -> Dict[str, set]:
         """Trailing metadata of the call."""
@@ -308,7 +326,7 @@ class _RpcState:
         return self.metadata_kv
 
     def future(self, *args: Any, **kwargs: Any) -> Tuple[Any, "futures.Future[Any]"]:
-        self.rendezvous = self.rpc.future(*args, **kwargs)
+        self.rendezvous = self._start_rpc(self.rpc.future, *args, **kwargs)
         self.result_future = futures.Future()
 
         def _cancel_callback(f: Any) -> None:
@@ -374,27 +392,40 @@ class EndpointKey(object):
 
 
 class _SafeSyncIterator:
-    def __init__(self, resp, rpc_state, on_disconnected_callback):
+    def __init__(self, resp, rpc_state, on_disconnected_callback, on_finished=None):
         self.resp = resp
-        self.it = resp.__iter__()
+        self.it = iter(resp)
         self.rpc_state = rpc_state
         self.on_disconnected_callback = on_disconnected_callback
+        self._finish = weakref.finalize(self, on_finished) if on_finished is not None else None
 
     def cancel(self):
-        self.resp.cancel()
+        cancel = getattr(self.resp, "cancel", None) or self.resp.close
+        cancel()
+        if self._finish is not None:
+            self._finish()
         return self
+
+    def close(self):
+        self.cancel()
 
     def __iter__(self):
         return self
 
     def __next__(self):
         try:
-            return self.it.__next__()
-        except grpc.RpcError as rpc_error:
-            ydb_error = _rpc_error_handler(self.rpc_state, rpc_error, use_unavailable=True)
-            if _is_disconnect_needed(ydb_error):
-                self.on_disconnected_callback()
-            raise ydb_error
+            return next(self.it)
+        except BaseException as error:
+            if self._finish is not None:
+                self._finish()
+            if isinstance(error, ValueError) and self.rpc_state.channel_retired:
+                raise issues.ConnectionLost("Endpoint removed by discovery") from error
+            if isinstance(error, grpc.RpcError):
+                ydb_error = _rpc_error_handler(self.rpc_state, error, use_unavailable=True)
+                if _is_disconnect_needed(ydb_error) and not self.rpc_state.channel_retired:
+                    self.on_disconnected_callback()
+                raise ydb_error
+            raise
 
     def __getattr__(self, item):
         return getattr(self.resp, item)
@@ -404,14 +435,14 @@ class Connection(object):
     __slots__ = (
         "endpoint",
         "_channel",
-        "_call_states",
+        "_active_calls",
         "_stub_instances",
         "_driver_config",
         "_cleanup_callbacks",
         "__weakref__",
         "lock",
-        "calls",
         "closing",
+        "_retiring",
         "endpoint_key",
         "node_id",
         "peer_address",
@@ -439,15 +470,15 @@ class Connection(object):
         self.endpoint_key = EndpointKey(endpoint, getattr(endpoint_options, "node_id", None))
         self._channel = channel_factory(self.endpoint, driver_config, endpoint_options=endpoint_options)
         self._driver_config = driver_config
-        self._call_states: Dict[Any, "_RpcState"] = {}
+        self._active_calls: set[_RpcState] = set()
         self._stub_instances: Dict[Any, Any] = {}
         self._cleanup_callbacks: List[Callable[["Connection"], None]] = []
         # pre-initialize stubs
         for stub in _stubs_list:
             self._stub_instances[stub] = stub(self._channel)
-        self.lock = threading.RLock()
-        self.calls = 0
+        self.lock = threading.Condition()
         self.closing = False
+        self._retiring = False
 
     def _prepare_stub_instance(self, stub):
         if stub not in self._stub_instances:
@@ -459,26 +490,36 @@ class Connection(object):
     def _prepare_call(self, stub, rpc_name, request, settings):
         timeout, metadata = _get_request_timeout(settings), _construct_metadata(self._driver_config, settings)
         _set_server_timeouts(request, settings, timeout)
-        self._prepare_stub_instance(stub)
-        rpc_state = _RpcState(self._stub_instances[stub], rpc_name, self.endpoint, self.endpoint_key)
-        logger.debug("%s: creating call state", rpc_state)
         with self.lock:
             if self.closing:
                 raise issues.ConnectionLost("Couldn't start call")
-            self.calls += 1
-            self._call_states[rpc_state.request_id] = rpc_state
+            self._prepare_stub_instance(stub)
+            rpc_state = _RpcState(self._stub_instances[stub], rpc_name, self.endpoint, self.endpoint_key)
+            logger.debug("%s: creating call state", rpc_state)
+            self._active_calls.add(rpc_state)
         # Call successfully prepared and registered
         _log_request(rpc_state, request)
         return rpc_state, timeout, metadata
 
-    def _finish_call(self, call_state):
+    def _finish_call(self, state: _RpcState, *, streaming: bool = False) -> None:
         with self.lock:
-            self.calls -= 1
-            self._call_states.pop(call_state.request_id, None)
-            # Call successfully finished
-            if self.closing and self.calls == 0:
-                # Channel is closing and we have to destroy channel
-                self.destroy()
+            state.streaming = streaming
+            if not streaming:
+                self._active_calls.discard(state)
+            self.lock.notify_all()
+            close_channel = self.closing and not self._retiring and all(call.streaming for call in self._active_calls)
+        if close_channel:
+            self.destroy()
+
+    def _wrap_stream(self, response, state, on_disconnected):
+        def done():
+            self._finish_call(state)
+
+        if isinstance(response, grpc.Call):
+            if not response.add_callback(done):
+                done()
+            return _SafeSyncIterator(response, state, on_disconnected)
+        return _SafeSyncIterator(response, state, on_disconnected, on_finished=done)
 
     def future(
         self,
@@ -503,12 +544,16 @@ class Connection(object):
         :return: A future of computation
         """
         rpc_state, timeout, metadata = self._prepare_call(stub, rpc_name, request, settings)
-        rendezvous, result_future = rpc_state.future(
-            request,
-            timeout,
-            metadata,
-            compression=getattr(settings, "compression", None),
-        )
+        try:
+            rendezvous, result_future = rpc_state.future(
+                request,
+                timeout,
+                metadata,
+                compression=getattr(settings, "compression", None),
+            )
+        except BaseException:
+            self._finish_call(rpc_state)
+            raise
         rendezvous.add_done_callback(
             lambda resp_future: _on_response_callback(
                 rpc_state,
@@ -543,6 +588,7 @@ class Connection(object):
         :return: A result of computation
         """
         rpc_state, timeout, metadata = self._prepare_call(stub, rpc_name, request, settings)
+        streaming = False
         try:
             response = rpc_state(
                 request,
@@ -552,15 +598,17 @@ class Connection(object):
             )
             _log_response(rpc_state, response)
 
-            if hasattr(response, "__iter__"):
-                # NOTE(vgvoleg): for stream results we should also be able to handle disconnects
+            if hasattr(response, "__next__"):
+                response = self._wrap_stream(response, rpc_state, on_disconnected)
+                streaming = True
+            elif hasattr(response, "__iter__"):
                 response = _SafeSyncIterator(response, rpc_state, on_disconnected)
 
             return response if wrap_result is None else wrap_result(rpc_state, response, *wrap_args)
         except grpc.RpcError as rpc_error:
             raise _rpc_error_handler(rpc_state, rpc_error, on_disconnected)
         finally:
-            self._finish_call(rpc_state)
+            self._finish_call(rpc_state, streaming=streaming)
 
     @classmethod
     def ready_factory(cls, endpoint, driver_config, ready_timeout=10, endpoint_options=None):
@@ -584,32 +632,46 @@ class Connection(object):
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.close()
 
-    def close(self):
-        """
-        Closes the underlying gRPC channel
-        :return: None
-        """
-        logger.debug("Closing channel for endpoint %s", self.endpoint)
+    def _start_close(self, *, retiring: bool = False) -> bool:
         with self.lock:
+            if self.closing:
+                return False
             self.closing = True
+            self._retiring = retiring
+            logger.debug("Closing channel for endpoint %s", self.endpoint)
 
-            for callback in self._cleanup_callbacks:
-                callback(self)
+        for callback in self._cleanup_callbacks:
+            callback(self)
+        return True
 
-            # potentially we should cancel in-flight calls here but currently
-            # it is not required since gRPC can successfully cancel these calls manually.
-
-            if self.calls == 0:
-                # everything is cancelled/completed and channel can be destroyed
+    def close(self):
+        if self._start_close():
+            with self.lock:
+                idle = all(call.streaming for call in self._active_calls)
+            if idle:
                 self.destroy()
 
+    def begin_retirement(self) -> bool:
+        return self._start_close(retiring=True)
+
+    def finish_retirement(self, deadline: float) -> None:
+        with self.lock:
+            self.lock.wait_for(
+                lambda: self._channel is None or not self._active_calls,
+                timeout=max(0, deadline - time.monotonic()),
+            )
+        self.destroy()
+
     def destroy(self):
-        channel = getattr(self, "_channel", None)
+        with self.lock:
+            channel, self._channel = self._channel, None
+            if channel is not None and self._retiring:
+                for rpc_state in self._active_calls:
+                    rpc_state.channel_retired = True
+            self._stub_instances.clear()
+            self.lock.notify_all()
         if channel is not None and hasattr(channel, "close"):
             channel.close()
-
-        self._stub_instances.clear()
-        self._channel = None
 
     def ready_future(self):
         """

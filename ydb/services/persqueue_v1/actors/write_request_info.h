@@ -2,8 +2,9 @@
 
 #include "helpers.h"
 
-#include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/core/persqueue/deferred_publish/constants.h>
+#include <ydb/core/persqueue/writer/writer.h>
+#include <ydb/library/wilson_ids/wilson.h>
 
 namespace NKikimr::NGRpcProxy::V1 {
 
@@ -57,7 +58,7 @@ struct TWriteRequestInfoImpl : public TSimpleRefCount<TWriteRequestInfoImpl<TEvW
 template<class TEvWrite>
 std::pair<TString, TString> TWriteRequestInfoImpl<TEvWrite>::GetTransactionId() const
 {
-    AFL_ENSURE(!UserWriteRequests.empty());
+    YDB_LOG_ENSURE(!UserWriteRequests.empty());
 
     static constexpr EProtocol Protocol = std::is_same_v<TEvWrite, TEvPQProxy::TEvTopicWrite> ? EProtocol::Topic : EProtocol::PQv1;
 
@@ -79,7 +80,7 @@ std::pair<TString, TString> TWriteRequestInfoImpl<TEvWrite>::GetTransactionId() 
 template<class TEvWrite>
 TMaybe<NPQ::TDeferredPublishWriterOpts> TWriteRequestInfoImpl<TEvWrite>::GetDeferredPublishOpts() const
 {
-    AFL_ENSURE(!UserWriteRequests.empty());
+    YDB_LOG_ENSURE(!UserWriteRequests.empty());
 
     static constexpr EProtocol Protocol = std::is_same_v<TEvWrite, TEvPQProxy::TEvTopicWrite> ? EProtocol::Topic : EProtocol::PQv1;
 

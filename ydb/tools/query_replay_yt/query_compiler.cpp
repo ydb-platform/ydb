@@ -17,8 +17,10 @@
 #include <library/cpp/json/json_value.h>
 #include <library/cpp/json/json_reader.h>
 #include <ydb/core/client/minikql_compile/mkql_compile_service.h>
+#include <util/string/builder.h>
 #include <util/string/escape.h>
 #include <util/string/strip.h>
+#include <util/system/env.h>
 
 #include <ydb/core/client/scheme_cache_lib/yql_db_scheme_resolver.h>
 
@@ -31,6 +33,18 @@ using namespace NYql::NDq;
 using namespace NKikimr;
 using namespace NKikimr::NKqp;
 
+// Opt-in UT diagnostic only (YDB_QUERY_REPLAY_DUMP_GUC=1). Off by default:
+// real captures can contain ydb_user / session identity.
+static void MaybeDumpReplayGuc(const TGUCSettings& gucSettings, const NJson::TJsonValue& replayDetails) {
+    if (GetEnv("YDB_QUERY_REPLAY_DUMP_GUC") != "1") {
+        return;
+    }
+    // One write so concurrent --query actors cannot interleave prefix/payload.
+    const TString line = TStringBuilder()
+        << "Replay GUC: query_id=" << replayDetails["query_id"].GetStringSafe() << ' '
+        << gucSettings.SerializeToString() << '\n';
+    Cerr << line;
+}
 
 struct TMetadataInfoHolder {
     const THashMap<TString, NYql::TKikimrTableMetadataPtr> TableMetadata;
@@ -41,7 +55,11 @@ struct TMetadataInfoHolder {
     {
         for (auto& [name, ptr] : TableMetadata) {
             for (auto implTable : ptr->ImplTables) {
-                YQL_ENSURE(implTable);
+                // Local indexes (e.g. column-store bloom / bloom-ngram / min-max) have no impl
+                // tables, so their ImplTables slot is null (see TKikimrTableMetadata ctor).
+                if (!implTable) {
+                    continue;
+                }
                 do {
                     auto nextImplTable = implTable->Next;
                     Indexes.emplace(implTable->Name, std::move(implTable));
@@ -203,12 +221,10 @@ public:
         NYql::IHTTPGateway::TPtr httpGateway, bool antlr4ParserIsAmbiguityError)
         : ModuleResolverState(moduleResolverState)
         , KqpSettings()
-        , Config(MakeIntrusive<TKikimrConfiguration>())
         , FunctionRegistry(functionRegistry)
         , HttpGateway(std::move(httpGateway))
-    {
-        Config->SetAntlr4ParserIsAmbiguityError(antlr4ParserIsAmbiguityError);
-    }
+        , Antlr4ParserIsAmbiguityError(antlr4ParserIsAmbiguityError)
+    {}
 
     void Bootstrap() {
         Become(&TThis::StateInit);
@@ -227,7 +243,7 @@ private:
                     Reply(Ydb::StatusIds::INTERNAL_ERROR, "Unexpected event in StateInit");
             }
         } catch (const yexception& e) {
-            Reply(Ydb::StatusIds::INTERNAL_ERROR, e.what());
+            ReplyInternalError(e.what());
         }
     }
     STATEFN(StateCompile) {
@@ -239,21 +255,50 @@ private:
                     Reply(Ydb::StatusIds::INTERNAL_ERROR, "Unexpected event in CompileState");
             }
         } catch (const yexception& e) {
-            Reply(Ydb::StatusIds::INTERNAL_ERROR, e.what());
+            ReplyInternalError(e.what());
         }
     }
 
 private:
 
     TKqpQueryRef MakeQueryRef() {
-        return TKqpQueryRef(Query->Text, Query->QueryParameterTypes);
+        return TKqpQueryRef(Query->Text(), Query->QueryParameterTypes());
     }
 
-    void StartCompilation() {
+    void StartCompilation(bool useLegacyOptimizer = false) {
+        Config = MakeIntrusive<TKikimrConfiguration>();
+        Config->SetAntlr4ParserIsAmbiguityError(Antlr4ParserIsAmbiguityError);
+        Config->Init(KqpSettings.DefaultSettings.GetDefaultSettings(), ReplayDetails["query_cluster"].GetStringSafe(), KqpSettings.Settings, false);
+        if (!Query->Database().empty()) {
+            Config->_KqpTablePathPrefix = ReplayDetails["query_database"].GetStringSafe();
+        }
+        if (useLegacyOptimizer) {
+            Config->SetEnableNewRBO(false);
+        }
+        Config->FreezeDefaults();
+
+        MetadataLoader = make_shared<TStaticTableMetadataLoader>(TlsActivationContext->ActorSystem(), TableMetadata);
+
+        auto c = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        auto counters = MakeIntrusive<TKqpRequestCounters>();
+        counters->Counters = new TKqpCounters(c);
+        counters->TxProxyMon = new NTxProxy::TTxProxyMon(c);
+
+        Gateway = CreateKikimrIcGateway(TString(Query->Cluster()), Query->Settings().QueryType, TString(Query->Database()),
+            TString(Query->DatabaseId()), MetadataLoader, TActivationContext::ActorSystem(), SelfId().NodeId(), counters);
+        auto federatedQuerySetup = std::make_optional<TKqpFederatedQuerySetup>(TKqpFederatedQuerySetup{
+            .HttpGateway = HttpGateway,
+        });
+        auto gucSettings = std::make_shared<TGUCSettings>();
+        gucSettings->ImportFromJson(ReplayDetails);
+        KqpHost = CreateKqpHost(Gateway, TString(Query->Cluster()), TString(Query->Database()), Config, ModuleResolverState->ModuleResolver,
+            federatedQuerySetup, nullptr, gucSettings, NKikimrConfig::TQueryServiceConfig(), Nothing(), FunctionRegistry, false);
+        MaybeDumpReplayGuc(*gucSettings, ReplayDetails);
+
         IKqpHost::TPrepareSettings prepareSettings;
         prepareSettings.DocumentApiRestricted = false;
 
-        switch (Query->Settings.QueryType) {
+        switch (Query->Settings().QueryType) {
             case NKikimrKqp::QUERY_TYPE_SQL_DML:
                 AsyncCompileResult = KqpHost->PrepareDataQuery(MakeQueryRef(), prepareSettings);
                 break;
@@ -280,8 +325,10 @@ private:
             }
 
             default:
-                YQL_ENSURE(false, "Unexpected query type: " << Query->Settings.QueryType);
+                YQL_ENSURE(false, "Unexpected query type: " << Query->Settings().QueryType);
         }
+
+        Continue();
     }
     void Continue() {
         TActorSystem* actorSystem = TActivationContext::ActorSystem();
@@ -474,13 +521,28 @@ private:
         Reply(status, {issue});
     }
 
+    // Aborts of the replay tool itself (YQL_ENSURE / yexception caught in a STATEFN)
+    // must not be classified as product compile errors. Product failures arrive as a
+    // result status via TEvContinueProcess, never as an exception.
+    void ReplyInternalError(const TString& message) {
+        auto ev = std::make_unique<TQueryReplayEvents::TEvCompileResponse>(false);
+        ev->Status = TQueryReplayEvents::QrInternalError;
+        ev->Message = message;
+        Cerr << "Query replay internal error: " << ev->Message << Endl;
+        WriteJsonData("-repro.txt", ReplayDetails);
+        Send(Owner, ev.release());
+        PassAway();
+    }
+
     void Reply(const Ydb::StatusIds::StatusCode& status, const TIssues& issues, const std::optional<TString>& queryPlan = std::nullopt) {
         std::unique_ptr<TQueryReplayEvents::TEvCompileResponse> ev = std::make_unique<TQueryReplayEvents::TEvCompileResponse>(true);
         Y_UNUSED(queryPlan);
         if (status != Ydb::StatusIds::SUCCESS) {
             ev->Success = false;
             if (!MetadataLoader) {
-                ev->Status = TQueryReplayEvents::UncategorizedFailure;
+                // Metadata loader is created at the very end of request handling; a failure
+                // before that point is an internal problem of the tool, not of the product.
+                ev->Status = TQueryReplayEvents::QrInternalError;
             } else if (MetadataLoader->HasMissingTableMetadata()) {
                 ev->Status = TQueryReplayEvents::MissingTableMetadata;
             } else if (status == Ydb::StatusIds::TIMEOUT) {
@@ -547,39 +609,9 @@ private:
             !queryParameterTypes.empty()
                 ? std::make_shared<std::map<TString, Ydb::Type>>(std::move(queryParameterTypes))
                 : nullptr,
-            GUCSettings ? *GUCSettings : TGUCSettings());
-
-        GUCSettings->ImportFromJson(ReplayDetails);
-
-        Config->Init(KqpSettings.DefaultSettings.GetDefaultSettings(), ReplayDetails["query_cluster"].GetStringSafe(), KqpSettings.Settings, false);
-        if (!Query->Database.empty()) {
-            Config->_KqpTablePathPrefix = ReplayDetails["query_database"].GetStringSafe();
-        }
-
-        ui32 syntax = (ReplayDetails["query_syntax"].GetStringSafe() == "1") ? 1 : 0;
-        if (queryType == NKikimrKqp::QUERY_TYPE_SQL_SCAN) {
-            syntax = 1;
-        }
-	    Config->SetSqlVersion(syntax);
-        Config->FreezeDefaults();
-
-        MetadataLoader = make_shared<TStaticTableMetadataLoader>(TlsActivationContext->ActorSystem(), TableMetadata);
-        std::shared_ptr<NYql::IKikimrGateway::IKqpTableMetadataLoader> loader = MetadataLoader;
-
-        auto c = MakeIntrusive<NMonitoring::TDynamicCounters>();
-        auto counters = MakeIntrusive<TKqpRequestCounters>();
-        counters->Counters = new TKqpCounters(c);
-        counters->TxProxyMon = new NTxProxy::TTxProxyMon(c);
-
-        Gateway = CreateKikimrIcGateway(Query->Cluster, queryType, Query->Database, Query->DatabaseId, std::move(loader),
-            TActivationContext::ActorSystem(), SelfId().NodeId(), counters);
-        auto federatedQuerySetup = std::make_optional<TKqpFederatedQuerySetup>({nullptr, HttpGateway, nullptr, nullptr, nullptr, {}, {}, {}, nullptr, {}, nullptr, {}, nullptr, {}, nullptr, nullptr});
-        KqpHost = CreateKqpHost(Gateway, Query->Cluster, Query->Database, Config, ModuleResolverState->ModuleResolver,
-            federatedQuerySetup, nullptr, GUCSettings, NKikimrConfig::TQueryServiceConfig(), Nothing(), FunctionRegistry, false);
+            TGUCSettings());
 
         StartCompilation();
-        Continue();
-
         Schedule(TDuration::Seconds(60), new TEvents::TEvWakeup());
         Become(&TThis::StateCompile);
     }
@@ -594,6 +626,18 @@ private:
 
         auto kqpResult = AsyncCompileResult->GetResult();
         auto status = GetYdbStatus(kqpResult);
+
+        const bool fallbackEnabled = Config->GetEnableFallbackToYqlOptimizer()
+            || Config->GetEnableFallbackOnDML()
+            || Config->GetEnableFallbackOnMultipleStatements()
+            || Config->GetEnableFallbackOnRowTables()
+            || Config->OptFallbackToLegacyOptimizer.Get().GetOrElse(false);
+        if (status != Ydb::StatusIds::SUCCESS && !kqpResult.NeedToSplit && Config->GetEnableNewRBO() && fallbackEnabled) {
+            // Release the result before replacing its host and expression context.
+            AsyncCompileResult.Reset();
+            StartCompilation(/* useLegacyOptimizer */ true);
+            return;
+        }
 
         std::optional<TString> queryPlan;
 
@@ -613,7 +657,6 @@ private:
     TIntrusivePtr<TModuleResolverState> ModuleResolverState;
     TString QueryId;
     std::unique_ptr<TKqpQueryId> Query;
-    TGUCSettings::TPtr GUCSettings = std::make_shared<TGUCSettings>();
     TKqpSettings KqpSettings;
     TKikimrConfiguration::TPtr Config;
     TIntrusivePtr<IKqpGateway> Gateway;
@@ -625,6 +668,7 @@ private:
     NJson::TJsonValue ReplayDetails;
     std::shared_ptr<TStaticTableMetadataLoader> MetadataLoader;
     NYql::IHTTPGateway::TPtr HttpGateway;
+    const bool Antlr4ParserIsAmbiguityError;
 };
 
 IActor* CreateQueryCompiler(TIntrusivePtr<TModuleResolverState> moduleResolverState,

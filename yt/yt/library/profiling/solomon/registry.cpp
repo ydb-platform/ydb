@@ -53,6 +53,14 @@ void TSolomonRegistry::Configure(const TSolomonRegistryConfigPtr& config)
     RseqEnabled_.store(enabled, std::memory_order::relaxed);
 }
 
+void TSolomonRegistry::ReconfigureWindowSize(int newWindowSize)
+{
+    WindowSize_ = newWindowSize;
+    for (auto& [_, set] : Sensors_) {
+        set.ReconfigureWindowSize(newWindowSize);
+    }
+}
+
 bool TSolomonRegistry::IsRseqEnabled() const
 {
     return RseqEnabled_.load(std::memory_order::relaxed);
@@ -496,7 +504,7 @@ void TSolomonRegistry::ReadRecentSensorValues(
     if (it == Sensors_.end()) {
         THROW_ERROR_EXCEPTION(NYTree::EErrorCode::ResolveError,
             "No such sensor")
-                << TErrorAttribute("name", name);
+                .With("name", name);
     }
 
     const auto& sensorSet = it->second;
@@ -539,14 +547,14 @@ void TSolomonRegistry::ReadRecentSensorValues(
         if (valuesRead == 0) {
             THROW_ERROR_EXCEPTION(NYTree::EErrorCode::ResolveError,
                 "Projection not found for sensor")
-                    << TErrorAttribute("name", name)
-                    << TErrorAttribute("tags", tags);
+                    .With("name", name)
+                    .With("tags", tags);
         } else if (valuesRead > 1) {
             THROW_ERROR_EXCEPTION(NYTree::EErrorCode::ResolveError,
                 "More than one projection found for sensor")
-                    << TErrorAttribute("name", name)
-                    << TErrorAttribute("tags", tags)
-                    << TErrorAttribute("values_read", valuesRead);
+                    .With("name", name)
+                    .With("tags", tags)
+                    .With("values_read", valuesRead);
         }
     } else if (valuesRead == 0) {
         fluent.BeginList().EndList();
@@ -578,7 +586,12 @@ TSensorSet* TSolomonRegistry::FindSet(TStringBuf name, const TSensorOptions& opt
             gridFactor = GridFactor_(name);
         }
 
-        it = Sensors_.emplace(name, TSensorSet{options, Iteration_ / gridFactor, GetWindowSize(), gridFactor}).first;
+        it = Sensors_.try_emplace(
+            std::string(name),
+            options,
+            Iteration_ / gridFactor,
+            GetWindowSize(),
+            gridFactor).first;
         it->second.Profile(SelfProfiler_.WithTag("metric_name", name));
         SensorCount_.Update(Sensors_.size());
         return &it->second;

@@ -1,38 +1,147 @@
 #pragma once
 #include "defs.h"
 #include "flat_exec_seat.h"
+#include "flat_transaction_pages.h"
 #include "flat_table_misc.h"
 #include "flat_part_store.h"
-#include "flat_store_hotdog.h"
-#include "flat_store_solid.h"
 #include "flat_sausagecache.h"
 #include "tablet_flat_executor.h"
 #include "flat_executor_snapshot.h"
 #include "flat_direct_part_writer.h"
-#include <ydb/core/util/pb.h>
+#include "flat_store_hotdog.h"
+#include "flat_store_solid.h"
 #include <util/generic/hash_set.h>
-#include <ydb/core/tablet_flat/flat_executor.pb.h>
+#include <ydb/core/util/pb.h>
+#include <ydb/core/tablet_flat/protos/flat_executor.pb.h>
+#include <optional>
 
 namespace NKikimr {
 namespace NTabletFlatExecutor {
 
-    struct TPageCollectionReadEnv : public NTable::IPages {
-        TPageCollectionReadEnv(TPrivatePageCache& cache, TSeat& seat)
-            : Cache(cache)
-            , Seat(seat)
-        { }
+    struct TPrivateSeat final : public TSeat {
+        using TSeat::TSeat;
+        using TPinnedPageMap = THashMap<TPageOffset, TPrivatePageCache::TPinnedPage>;
 
+        TPinnedPageMap& GetPinnedCollection(const TLogoBlobID& id) {
+            if (!LastPinnedCollection || LastPinnedCollection->first != id) {
+                LastPinnedCollection = &*Pinned.try_emplace(id).first;
+            }
+            return LastPinnedCollection->second;
+        }
+
+        void ResetPinnedCollectionHint() noexcept {
+            LastPinnedCollection = nullptr;
+        }
+
+        void ClearPins() {
+            ResetPinnedCollectionHint();
+            Pinned.clear();
+        }
+
+        const auto& GetPinnedPages() const noexcept {
+            return Pinned;
+        }
+
+    private:
+        using TPinnedCollections = THashMap<TLogoBlobID, TPinnedPageMap>;
+
+        TPinnedCollections Pinned;
+        // THashMap keeps node addresses stable across rehashes
+        TPinnedCollections::value_type* LastPinnedCollection = nullptr;
+    };
+
+    struct TPrivatePageCacheAccess {
+        using TBackend = TPrivatePageCache;
+        using TSeat = TPrivateSeat;
         using TPageCollection = TPrivatePageCache::TPageCollection;
 
-        struct TStats {
-            size_t NewlyPinnedPages = 0;
-            ui64 NewlyPinnedBytes = 0;
-    
-            size_t ToLoadPages = 0;
-            ui64 ToLoadBytes = 0;
-        };
+        TPrivatePageCacheAccess(TPrivatePageCache& cache, TSeat& seat)
+            : Cache(cache)
+            , Seat(seat)
+        {
+            Seat.ResetPinnedCollectionHint();
+        }
 
-        const TStats& GetStats() const { return Stats; }
+        static TPageCollection* Locate(const NTable::TPartStore* partStore, NTable::ELargeObj lob, ui64 ref) {
+            return CheckedCast<const NTable::TPrivatePartStore*>(partStore)->Locate(lob, ref);
+        }
+
+        static TPageCollection* GetPageCollection(const NTable::TPartStore* partStore, ui32 slot) {
+            return CheckedCast<const NTable::TPrivatePartStore*>(partStore)->PageCollections.at(slot).Get();
+        }
+
+        static const TLogoBlobID& GetCollectionId(const TPageCollection* pageCollection) noexcept {
+            return pageCollection->Id;
+        }
+
+        static void CheckMissingPage(
+            const NTable::TPageLocation& location, const TPageCollection* pageCollection) noexcept {
+            Y_ASSERT(!pageCollection->IsStickyPage(location.Offset));
+        }
+
+        template <class TEnv>
+        const TSharedData* TryGetPage(
+            const NTable::TPageLocation& location, TPageCollection* pageCollection, TEnv& env)
+        {
+            return TryGetPage(
+                location.Offset, pageCollection, env, [&]() -> const NTable::TPageLocation& {
+                    return location;
+                });
+        }
+
+        template <class TEnv, class TResolveLocation>
+        const TSharedData* TryGetPage(
+            NTable::TPageOffset offset,
+            TPageCollection* pageCollection,
+            TEnv& env,
+            TResolveLocation&& resolveLocation)
+        {
+            auto& pinnedCollection = Seat.GetPinnedCollection(pageCollection->Id);
+            TSeat::TPinnedPageMap::insert_ctx ctx;
+            auto pinnedPage = pinnedCollection.find(offset, ctx);
+            if (pinnedPage != pinnedCollection.end()) {
+                // pinned pages do not need to be counted again
+                return &pinnedPage->second.PinnedBody;
+            }
+
+            auto sharedBody = Cache.TryGetPage(offset, pageCollection);
+
+            if (!sharedBody) {
+                env.ToLoadPage(resolveLocation(), pageCollection);
+                return nullptr;
+            }
+
+            sharedBody.IncrementFrequency();
+            pinnedPage = pinnedCollection.emplace_direct(
+                ctx, offset, TPrivatePageCache::TPinnedPage(std::move(sharedBody)));
+            auto& pinnedBody = pinnedPage->second.PinnedBody;
+
+            env.Stats.NewlyPinnedPages++;
+            if (!pageCollection->IsStickyPage(offset)) {
+                env.Stats.NewlyPinnedBytes += pinnedBody.size();
+            }
+
+            return &pinnedBody;
+        }
+
+    private:
+        TPrivatePageCache& Cache;
+        TSeat& Seat;
+    };
+
+    template <class TPageAccess>
+    struct TPageCollectionReadEnvImpl : public ITransactionPages {
+        TPageCollectionReadEnvImpl(typename TPageAccess::TBackend& cache, typename TPageAccess::TSeat& seat)
+            : Cache(cache, seat)
+        {}
+
+        using TPageCollection = typename TPageAccess::TPageCollection;
+
+        using TStats = TPageReadStats;
+
+        const TStats& GetStats() const override {
+            return Stats;
+        }
 
     protected: /* NTable::IPages, page collection backend implementation */
         TResult Locate(const TMemTable *memTable, ui64 ref, ui32 tag) override
@@ -44,7 +153,8 @@ namespace NTabletFlatExecutor {
         {
             auto *partStore = CheckedCast<const NTable::TPartStore*>(part);
 
-            const TSharedData* page = TryGetPage(ref, partStore->Locate(lob, ref));
+            auto *info = Cache.Locate(partStore, lob, ref);
+            const TSharedData* page = TryGetPage(info->GetLocation(ref), info);
 
             if (!page && ReadMissingReferences) {
                 MissingReferencesSize_ += Max<ui64>(1, part->GetPageSize(lob, ref));
@@ -53,70 +163,108 @@ namespace NTabletFlatExecutor {
             return { !ReadMissingReferences, page };
         }
 
-        const TSharedData* TryGetPage(const TPart* part, TPageId pageId, TGroupId groupId) override
+        const TSharedData* TryGetPage(const TPart* part, const TPageLocation& location, TGroupId groupId) override
         {
+            CheckPageKind(location, false);
+
             auto *partStore = CheckedCast<const NTable::TPartStore*>(part);
 
-            return TryGetPage(pageId, partStore->PageCollections.at(groupId.Index).Get());
+            return TryGetPage(location, Cache.GetPageCollection(partStore, part->DataSlot(groupId)));
         }
 
-        void EnableReadMissingReferences() {
+        const TSharedData* TryGetPageById(
+            const TPart* part, TPageId pageId, TGroupId groupId) override
+        {
+            auto* partStore = CheckedCast<const NTable::TPartStore*>(part);
+            return TryGetPageById(
+                pageId, Cache.GetPageCollection(partStore, part->DataSlot(groupId)), false);
+        }
+
+        const TSharedData* TryGetIndexPage(const TPart* part, const TPageLocation& location, TGroupId groupId) override
+        {
+            CheckPageKind(location, true);
+
+            auto *partStore = CheckedCast<const NTable::TPartStore*>(part);
+
+            return TryGetPage(location, Cache.GetPageCollection(partStore, part->IndexSlot(groupId)));
+        }
+
+        const TSharedData* TryGetIndexPageById(
+            const TPart* part, TPageId pageId, TGroupId groupId) override
+        {
+            auto* partStore = CheckedCast<const NTable::TPartStore*>(part);
+            return TryGetPageById(
+                pageId, Cache.GetPageCollection(partStore, part->IndexSlot(groupId)), true);
+        }
+
+        void EnableReadMissingReferences() override {
             ReadMissingReferences = true;
         }
 
-        void DisableReadMissingReferences() {
+        void DisableReadMissingReferences() override {
             ReadMissingReferences = false;
             MissingReferencesSize_ = 0;
         }
 
-        ui64 MissingReferencesSize() const
-        { 
+        ui64 MissingReferencesSize() const override
+        {
             return MissingReferencesSize_;
         }
 
     private:
-        void ToLoadPage(TPageId pageId, TPageCollection *pageCollection) {
-            if (ToLoad[pageCollection->Id].insert(pageId).second) {
+        using THashSetOfLocation = THashSet<TPageLocation, NTable::NPage::TPageLocationByOffsetHash>;
+
+        static bool IsExpectedPageKind(NTable::NPage::EPage type, bool index) noexcept {
+            const bool isIndex = NTable::NPage::IsIndexPage(type);
+            return index ? isIndex || type == NTable::NPage::EPage::Undef : !isIndex;
+        }
+
+        static void CheckPageKind(const TPageLocation& location, bool index) {
+            Y_ENSURE(
+                IsExpectedPageKind(location.Type, index),
+                (index ? "Page " : "Index page ") << location
+                    << (index ? " is requested as an index page" : " is requested as a data page"));
+        }
+
+        void ToLoadPage(const TPageLocation& location, TPageCollection *pageCollection) {
+            auto res = ToLoad[Cache.GetCollectionId(pageCollection)].insert(location);
+            if (res.second) {
                 Stats.ToLoadPages++;
-                Y_ASSERT(!pageCollection->IsStickyPage(pageId));
-                Stats.ToLoadBytes += pageCollection->GetPageSize(pageId);
+                Cache.CheckMissingPage(location, pageCollection);
+                Stats.ToLoadBytes += location.Size;
+            } else {
+                Y_ASSERT(res.first->Type == location.Type && res.first->Size == location.Size && res.first->Crc32 == location.Crc32);
             }
         }
 
-        const TSharedData* TryGetPage(TPageId pageId, TPageCollection *pageCollection)
+        const TSharedData* TryGetPage(const TPageLocation& location, TPageCollection *pageCollection)
         {
-            auto& pinnedCollection = Seat.Pinned[pageCollection->Id];
-            auto* pinnedPage = pinnedCollection.FindPtr(pageId);
-            if (pinnedPage) {
-                // pinned pages do not need to be counted again
-                return &pinnedPage->PinnedBody;
-            }
+            return Cache.TryGetPage(location, pageCollection, *this);
+        }
 
-            auto sharedBody = Cache.TryGetPage(pageId, pageCollection);
-
-            if (!sharedBody) {
-                ToLoadPage(pageId, pageCollection);
-                return nullptr;
-            }
-
-            sharedBody.IncrementFrequency();
-            auto emplaced = pinnedCollection.emplace(pageId, TPrivatePageCache::TPinnedPage(std::move(sharedBody)));
-            Y_ENSURE(emplaced.second);
-            auto& pinnedBody = emplaced.first->second.PinnedBody;
-
-            Stats.NewlyPinnedPages++;
-            if (!pageCollection->IsStickyPage(pageId)) {
-                Stats.NewlyPinnedBytes += pinnedBody.size();
-            }
-            
-            return &pinnedBody;
+        const TSharedData* TryGetPageById(
+            TPageId pageId, TPageCollection* pageCollection, bool index)
+        {
+            const auto [offset, type] =
+                pageCollection->PageCollection->GetPageOffsetAndType(pageId);
+            const auto* page = Cache.TryGetPage(offset, pageCollection, *this, [&] {
+                auto location =
+                    pageCollection->PageCollection->CompleteLocation(pageId, offset, type);
+                CheckPageKind(location, index);
+                return location;
+            });
+            Y_DEBUG_ABORT_UNLESS(
+                !page || IsExpectedPageKind(type, index),
+                "Page %u has type %u and was requested as %s page", pageId,
+                static_cast<unsigned>(type), index ? "an index" : "a data");
+            return page;
         }
 
     public:
-        auto ObtainToLoad() {
-            THashMap<TLogoBlobID, TVector<TPageId>> result;
+        TPageRequests ObtainToLoad() override {
+            THashMap<TLogoBlobID, TVector<TPageLocation>> result;
             for (auto& [pageCollectionId, pages_] : ToLoad) {
-                TVector<TPageId> pages(pages_.begin(), pages_.end());
+                TVector<TPageLocation> pages(pages_.begin(), pages_.end());
                 std::sort(pages.begin(), pages.end());
                 result.emplace(pageCollectionId, std::move(pages));
             }
@@ -124,23 +272,28 @@ namespace NTabletFlatExecutor {
             return result;
         }
 
-    private:
-        TPrivatePageCache& Cache;
-        TSeat& Seat;
+    protected:
+        TPageAccess Cache;
 
-        THashMap<TLogoBlobID, THashSet<TPageId>> ToLoad;
-    
+    private:
+        friend TPageAccess;
+
+        THashMap<TLogoBlobID, THashSetOfLocation> ToLoad;
+
         bool ReadMissingReferences = false;
         ui64 MissingReferencesSize_ = 0;
 
         TStats Stats;
     };
 
-    struct TPageCollectionTxEnv : public TPageCollectionReadEnv, public IExecuting {
-        TPageCollectionTxEnv(NTable::TDatabase& db, TPrivatePageCache& cache, TSeat& seat)
-            : TPageCollectionReadEnv(cache, seat)
-            , DB(db)
-        { }
+    struct TPageCollectionReadEnv : public TPageCollectionReadEnvImpl<TPrivatePageCacheAccess> {
+        using TPageCollectionReadEnvImpl<TPrivatePageCacheAccess>::TPageCollectionReadEnvImpl;
+    };
+
+    struct TTransactionEnv : public IExecuting {
+        TTransactionEnv(NTable::TDatabase& db)
+            : DB(db)
+        {}
 
         using TLogoId = TLogoBlobID;
 
@@ -196,8 +349,6 @@ namespace NTabletFlatExecutor {
             std::optional<NTable::TEpoch> Epoch;
         };
 
-        using TPageCollectionReadEnv::TPageCollectionReadEnv;
-
         bool HasChanges() const
         {
             return
@@ -210,8 +361,7 @@ namespace NTabletFlatExecutor {
                 || AttachedParts;
         }
 
-    protected:
-        void OnRollbackChanges() override {
+        void Clear() {
             MakeSnap.clear();
             DropSnap.Reset();
             BorrowUpdates.clear();
@@ -282,20 +432,6 @@ namespace NTabletFlatExecutor {
             LoanConfirmation.insert(std::make_pair(bundle, TLoanConfirmation{borrow}));
         }
 
-        void EnableReadMissingReferences() override
-        {
-            TPageCollectionReadEnv::EnableReadMissingReferences();
-        }
-
-        void DisableReadMissingReferences() override
-        {
-            TPageCollectionReadEnv::DisableReadMissingReferences();
-        }
-
-        ui64 MissingReferencesSize() const override
-        {
-            return TPageCollectionReadEnv::MissingReferencesSize();
-        }
     protected:
         NTable::TDatabase& DB;
 
@@ -319,6 +455,35 @@ namespace NTabletFlatExecutor {
             THolder<TDirectPartResult> Result;
         };
         TVector<TAttachedPart> AttachedParts;
+    };
+
+    struct TPageCollectionTxEnv : public TPageCollectionReadEnv, public TTransactionEnv {
+        TPageCollectionTxEnv(NTable::TDatabase& db, TPrivatePageCache& cache, TPrivateSeat& seat)
+            : TPageCollectionReadEnv(cache, seat)
+            , TTransactionEnv(db)
+        {}
+
+        using TPageCollectionReadEnv::TPageCollectionReadEnv;
+
+    protected:
+        void OnRollbackChanges() override {
+            Clear();
+        }
+
+        void EnableReadMissingReferences() override
+        {
+            TPageCollectionReadEnv::EnableReadMissingReferences();
+        }
+
+        void DisableReadMissingReferences() override
+        {
+            TPageCollectionReadEnv::DisableReadMissingReferences();
+        }
+
+        ui64 MissingReferencesSize() const override
+        {
+            return TPageCollectionReadEnv::MissingReferencesSize();
+        }
     };
 
 }

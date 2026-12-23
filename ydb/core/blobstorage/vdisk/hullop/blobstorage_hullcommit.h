@@ -64,6 +64,7 @@ namespace NKikimr {
             TVector<ui32>    DeleteChunks;      // chunks to delete
             TDiskPartVec     RemovedHugeBlobs;  // freed huge blobs
             TDiskPartVec     AllocatedHugeBlobs;
+            TDiskPartVec     AllocatedStripeBlobs;
             TLevelSegmentPtr ReplSst;           // pointer to replicated SST
             ui32             NumRecoveredBlobs; // number of blobs in this SST (valid only for replicated tables)
             bool             DeleteToDecommitted;
@@ -73,11 +74,13 @@ namespace NKikimr {
                             TVector<ui32>&& chunksDeleted,
                             TDiskPartVec&&  removedHugeBlobs,
                             TDiskPartVec&&  allocatedHugeBlobs,
-                            bool            prevSliceActive)
+                            bool            prevSliceActive,
+                            TDiskPartVec&&  allocatedStripeBlobs = {})
                 : CommitChunks(std::move(chunksAdded))
                 , DeleteChunks(std::move(chunksDeleted))
                 , RemovedHugeBlobs(std::move(removedHugeBlobs))
                 , AllocatedHugeBlobs(std::move(allocatedHugeBlobs))
+                , AllocatedStripeBlobs(std::move(allocatedStripeBlobs))
                 , NumRecoveredBlobs(0)
                 , DeleteToDecommitted(prevSliceActive)
             {}
@@ -141,6 +144,7 @@ namespace NKikimr {
 
             // notify delayed deleter when log record is actually written; we MUST ensure that updates are coming in
             // order of increasing LSN's; this is achieved automatically as all actors reside on the same mailbox
+            Metadata.AllocatedHugeBlobs.Append(Metadata.AllocatedStripeBlobs.Vec);
             LevelIndex->DelayedCompactionDeleterInfo->Update(LsnSeg.Last, std::move(Metadata.RemovedHugeBlobs),
                 std::move(Metadata.AllocatedHugeBlobs), CommitRecord.DeleteToDecommitted ? CommitRecord.DeleteChunks :
                 TVector<TChunkIdx>(), PDiskSignatureForHullDbKey<TKey>(), WId, ctx, Ctx->HugeKeeperId, Ctx->SkeletonId,
@@ -163,7 +167,7 @@ namespace NKikimr {
             LevelIndex->CurEntryPointLsn = LsnSeg.Last;
 
             if (CommitRecord.DeleteChunks) {
-                ctx.Send(Ctx->SkeletonId, new TEvNotifyChunksDeleted(LsnSeg.Last, CommitRecord.DeleteChunks));
+                ctx.Send(Ctx->SkeletonId, NActors::NewEvent<TEvNotifyChunksDeleted>(LsnSeg.Last, CommitRecord.DeleteChunks));
             }
 
             Finish(ctx);
@@ -229,6 +233,7 @@ namespace NKikimr {
             LevelIndex->SerializeToProto(*pb.MutableLevelIndex());
             Metadata.RemovedHugeBlobs.SerializeToProto(*pb.MutableRemovedHugeBlobs());
             Metadata.AllocatedHugeBlobs.SerializeToProto(*pb.MutableAllocatedHugeBlobs());
+            Metadata.AllocatedStripeBlobs.SerializeToProto(*pb.MutableAllocatedStripeBlobs());
             pb.SetHullCompLevel0MaxSstsAtOnce(Ctx->HullCtx->HullCompLevel0MaxSstsAtOnce);
             pb.SetHullCompSortedPartsNum(Ctx->HullCtx->HullCompSortedPartsNum);
             return THullDbSignatureRoutines::Serialize(pb);
@@ -276,7 +281,7 @@ namespace NKikimr {
                     DebugMessage << " caller# " << CallerInfo;
                 }
                 TRcBuf data = TRcBuf(GenerateEntryPointData());
-                CommitMsg = std::make_unique<NPDisk::TEvLog>(Ctx->PDiskCtx->Dsk->Owner, Ctx->PDiskCtx->Dsk->OwnerRound,
+                CommitMsg = NActors::MakeEventUnique<NPDisk::TEvLog>(Ctx->PDiskCtx->Dsk->Owner, Ctx->PDiskCtx->Dsk->OwnerRound,
                     PDiskSignatureForHullDbKey<TKey>(), CommitRecord, data, LsnSeg, nullptr, TWriteSource::HullDbCommit, NPDisk::TEvLog::TCallback());
             }
         }
@@ -313,7 +318,8 @@ namespace NKikimr {
             , CallerInfo(callerInfo)
             , WId(wId)
         {
-            Y_VERIFY_S(!WId == (Metadata.RemovedHugeBlobs.Empty() && Metadata.AllocatedHugeBlobs.Empty()),
+            Y_VERIFY_S(!WId == (Metadata.RemovedHugeBlobs.Empty() && Metadata.AllocatedHugeBlobs.Empty()
+                && Metadata.AllocatedStripeBlobs.Empty()),
                 HullLogCtx->VCtx->VDiskLogPrefix);
             // we create commit message in the constructor to avoid race condition
             GenerateCommitMessage();
@@ -372,14 +378,16 @@ namespace NKikimr {
                 TDiskPartVec&& removedHugeBlobs,
                 TDiskPartVec&& allocatedHugeBlobs,
                 const TString &callerInfo,
-                ui64 wId)
+                ui64 wId,
+                TDiskPartVec&& allocatedStripeBlobs = {})
             : TBase(std::move(hullLogCtx),
                     std::move(ctx),
                     std::move(levelIndex),
                     notifyID,
                     TActorId(),
                     nullptr,
-                    {std::move(chunksAdded), std::move(chunksDeleted), std::move(removedHugeBlobs), std::move(allocatedHugeBlobs), false},
+                    {std::move(chunksAdded), std::move(chunksDeleted), std::move(removedHugeBlobs),
+                        std::move(allocatedHugeBlobs), false, std::move(allocatedStripeBlobs)},
                     callerInfo,
                     wId)
         {}
@@ -405,14 +413,16 @@ namespace NKikimr {
                 TVector<ui32>&& chunksDeleted,
                 TDiskPartVec&& removedHugeBlobs,
                 TDiskPartVec&& allocatedHugeBlobs,
-                ui64 wId)
+                ui64 wId,
+                TDiskPartVec&& allocatedStripeBlobs = {})
             : TBase(std::move(hullLogCtx),
                     std::move(ctx),
                     std::move(levelIndex),
                     notifyID,
                     TActorId(),
                     nullptr,
-                    {std::move(chunksAdded), std::move(chunksDeleted), std::move(removedHugeBlobs), std::move(allocatedHugeBlobs), true},
+                    {std::move(chunksAdded), std::move(chunksDeleted), std::move(removedHugeBlobs),
+                        std::move(allocatedHugeBlobs), true, std::move(allocatedStripeBlobs)},
                     TString(),
                     wId)
         {}
@@ -445,7 +455,7 @@ namespace NKikimr {
                     std::move(levelIndex),
                     notifyID,
                     secondNotifyID,
-                    std::move(std::unique_ptr<IEventBase>(new TEvAddBulkSstResult)),
+                    NActors::MakeEventUnique<TEvAddBulkSstResult>(),
                     {std::move(chunksAdded), std::move(chunksDeleted), std::move(replSst), numRecoveredBlobs},
                     TString(),
                     0)
@@ -476,7 +486,7 @@ namespace NKikimr {
                     std::move(levelIndex),
                     notifyID,
                     secondNotifyID,
-                    std::move(std::unique_ptr<IEventBase>(new TEvAddFullSyncSstsResult)),
+                    NActors::MakeEventUnique<TEvAddFullSyncSstsResult>(),
                     std::move(chunksAdded),
                     TString(),
                     0)

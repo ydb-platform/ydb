@@ -114,14 +114,18 @@ protected:
     bool UseWorkerPool_;
     TLangVersion LangVer_;
     NYql::TRuntimeSettings::TConstPtr RuntimeSettings_;
-    TVector<THolder<IWorker>> WorkerPool_;
+    struct TDestroyWorker {
+        static void Destroy(TWorker* worker) noexcept {
+            worker->Destroy();
+        }
+    };
+    TVector<THolder<TWorker, TDestroyWorker>> WorkerPool_;
     const TString IssueReportTarget_;
     bool RemoveUnsupportedPragmas_;
 
 public:
     TWorkerFactory(TWorkerFactoryOptions, EProcessorMode);
 
-public:
     NYT::TNode MakeInputSchema(ui32) const override;
     NYT::TNode MakeInputSchema() const override;
     NYT::TNode MakeOutputSchema() const override;
@@ -134,7 +138,7 @@ public:
     TString GetCompiledProgram() override;
 
 protected:
-    void ReturnWorker(IWorker* worker) override;
+    void ReturnWorker(TWorker* worker) override;
 
 private:
     void HandleInternalSettings(const TInternalProgramSettings& settings);
@@ -158,7 +162,6 @@ public:
     {
     }
 
-public:
     TWorkerHolder<IPullStreamWorker> MakeWorker() override;
 };
 
@@ -169,7 +172,6 @@ public:
     {
     }
 
-public:
     TWorkerHolder<IPullListWorker> MakeWorker() override;
 };
 
@@ -180,7 +182,6 @@ public:
     {
     }
 
-public:
     TWorkerHolder<IPushStreamWorker> MakeWorker() override;
 };
 } // namespace NYql::NPureCalc

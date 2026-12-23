@@ -20,6 +20,10 @@ struct ibv_mr {
 
 #endif
 
+#if !defined(PLATFORM_CACHE_LINE)
+    #define PLATFORM_CACHE_LINE 64
+#endif
+
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 
 #include <util/thread/lfstack.h>
@@ -116,6 +120,8 @@ namespace NInterconnect::NRdma {
     TChunk(std::vector<ibv_mr*>&& mrs, IMemPool* pool) noexcept
         : MRs(std::move(mrs))
         , MemPool(pool)
+        , SlotSize(0)
+        , MaxUseCount(0)
     {
     }
 
@@ -151,7 +157,9 @@ namespace NInterconnect::NRdma {
     }
 
     bool TryAcquire(ui64 expGeneration) noexcept {
-        return ReclaimSemaphore.TryAcquire(expGeneration);
+        ui32 useCount = ReclaimSemaphore.TryAcquire(expGeneration);
+        TrackMaxUseCount(useCount);
+        return useCount;
     }
 
     ui64 GetGeneration() const noexcept {
@@ -163,10 +171,23 @@ namespace NInterconnect::NRdma {
         return MRs[0]->length;
     }
 
+    void SetSlotSize(ui32 sz) noexcept {
+        SlotSize.store(sz, std::memory_order_relaxed);
+    }
+
+    //Only for monitoring purpose
+    ui64 ExtractMaxAllocatedSz() noexcept {
+        ui32 curUseCount = ReclaimSemaphore.GetUseCount();
+        ui32 useCnt = MaxUseCount.exchange(curUseCount, std::memory_order_acq_rel);
+        return useCnt * SlotSize.load(std::memory_order_relaxed);
+    }
+
     private:
         std::vector<ibv_mr*> MRs;
         IMemPool* MemPool;
-        class TChunkUseLock {
+        std::atomic<ui32> SlotSize;
+        std::atomic<ui32> MaxUseCount; //For monitoring and stats
+        class alignas(PLATFORM_CACHE_LINE) TChunkUseLock {
             // Prevent reclaming just after new chunk allocation
             std::atomic<ui64> Lock = ReclaimingBitMask;
             static constexpr ui64 ReclaimingBitMask = 1ull << 63;
@@ -177,11 +198,14 @@ namespace NInterconnect::NRdma {
             void Release() noexcept {
                 //TODO: remove this verify it is a bit expensive
                 Y_ABORT_UNLESS(static_cast<i64>(Lock.load() & UseCountMask) > 0);
-                //Just decrease use count, no need to be synchronized with other threads
-                Lock.fetch_sub(1, std::memory_order_relaxed);
+                // Order prior slot accesses before the chunk is reused. The next generation's
+                // TryAcquire() synchronizes with this release through the release sequence on Lock,
+                // which includes the reclaim CAS.
+                Lock.fetch_sub(1, std::memory_order_release);
             }
 
-            bool TryAcquire(ui64 expectedGeneration) noexcept {
+            //Return 0 in case of failure or last UseCount
+            ui32 TryAcquire(ui64 expectedGeneration) noexcept {
                 ui64 x = Lock.fetch_add(1, std::memory_order_acq_rel);
                 Y_ABORT_UNLESS((x & UseCountMask) < UseCountMask);
                 if (Y_LIKELY(((x & (~ReclaimingBitMask)) >> UseCountBits) == expectedGeneration)) {
@@ -205,10 +229,10 @@ namespace NInterconnect::NRdma {
                                 x = (x & (~UseCountMask)) | 1ul; // It is what we expect in the memory
                             }
                     }
-                    return true;
+                    return (x & UseCountMask) + 1;
                 } else {
                     Lock.fetch_sub(1, std::memory_order_release);
-                    return false;
+                    return 0;
                 }
             }
 
@@ -240,7 +264,18 @@ namespace NInterconnect::NRdma {
             ui64 GetGeneration() const noexcept {
                 return (Lock.load(std::memory_order_relaxed) & ~ReclaimingBitMask) >> UseCountBits;
             }
+
+            ui32 GetUseCount() const noexcept {
+                return Lock.load(std::memory_order_relaxed) & UseCountMask;
+            }
         } ReclaimSemaphore;
+    private:
+        void TrackMaxUseCount(ui32 newUseCount) noexcept {
+            ui32 maxUseCount = MaxUseCount.load(std::memory_order_relaxed);
+            while (maxUseCount < newUseCount && !MaxUseCount.compare_exchange_weak(maxUseCount, newUseCount,
+                std::memory_order_relaxed, std::memory_order_relaxed))
+            {}
+        }
     };
 
     TMemRegion::TMemRegion(TChunkPtr chunk, uint32_t offset, uint32_t size) noexcept
@@ -458,11 +493,13 @@ namespace NInterconnect::NRdma {
     }
 
     std::optional<TRcBuf> IMemPool::AllocRcBuf(int size, ui32 flags) noexcept {
-        TIntrusivePtr<TMemRegion>  region = AllocImpl(size, flags);
+        IContiguousChunk::TPtr region = AllocImpl(size, flags);
         if (!region) {
             return {};
         }
-        return TRcBuf(region);
+        // The one-argument TRcBuf constructor copies the intrusive pointer when delegating.
+        const auto data = region->GetData();
+        return TRcBuf(std::move(region), data);
     }
 
     static NMonitoring::TDynamicCounterPtr MakeCounters(TDynamicCounters* counters) {
@@ -485,7 +522,6 @@ namespace NInterconnect::NRdma {
             , MaxChunk(maxChunk)
             , Alignment(NSystemInfo::GetPageSize())
         {
-            AllocatedCounter = counter->GetCounter("RdmaPoolAllocatedUserBytes", false);
             AllocatedChunksCounter = counter->GetCounter("RdmaPoolAllocatedChunks", false);
             MaxAllocated.Counter = counter->GetCounter("RdmaPoolAllocatedUserMaxBytes", false);
             ReclaimationRunCounter = counter->GetCounter("RdmaPoolReclaimationRunCounter", true);
@@ -563,19 +599,17 @@ namespace NInterconnect::NRdma {
             freeMemory(addr);
             mrs.clear();
         }
-
-        void TrackPeakAlloc(i64 newVal) noexcept {
-            i64 curVal = MaxAllocated.Val.load(std::memory_order_relaxed);
-            while (newVal > curVal) {
-                if (MaxAllocated.Val.compare_exchange_weak(curVal, newVal,
-                    std::memory_order_release, std::memory_order_relaxed)) {
-                    break;
-                }
-            }
-        }
     private:
+        // must be called with lock
         TChunkPtr TryReclaim(size_t size) noexcept {
             ReclaimationRunCounter->Inc();
+
+            {
+                // Updated monitoring before chunk reclaim. Oterwice we can lost last max
+                ui64 prevMax = MaxAllocated.Counter->Val();
+                ui64 maxAllocated = ExtractMaxAllocatedForAllChunks();
+                MaxAllocated.Counter->Set(std::max(maxAllocated, prevMax));
+            }
 
             auto it = ReclaimIt;
 
@@ -600,18 +634,39 @@ namespace NInterconnect::NRdma {
             return nullptr;
         }
 
+        // must be called with lock
+        ui64 ExtractMaxAllocatedForAllChunks() {
+            ui64 maxAllocated = 0;
+            for (TChunk& chunk : Chunks) {
+                maxAllocated += chunk.ExtractMaxAllocatedSz();
+            }
+            return maxAllocated;
+        }
+
+        void Tick(NMonotonic::TMonotonic time) noexcept override {
+            constexpr TDuration holdTime = TDuration::Seconds(15);
+
+            const std::lock_guard<std::mutex> lock(Mutex);
+            ui64 prevMax = MaxAllocated.Counter->Val();
+            ui64 maxAllocated = ExtractMaxAllocatedForAllChunks();
+
+            if (time - MaxAllocated.Time > holdTime) {
+                MaxAllocated.Counter->Set(maxAllocated);
+                MaxAllocated.Time = time;
+            } else {
+                MaxAllocated.Counter->Set(std::max(maxAllocated, prevMax));
+            }
+        }
     protected:
 
         const NInterconnect::NRdma::NLinkMgr::TCtxsMap Ctxs;
         const size_t MaxChunk;
         const size_t Alignment;
-        ::NMonitoring::TDynamicCounters::TCounterPtr AllocatedCounter;
         ::NMonitoring::TDynamicCounters::TCounterPtr AllocatedChunksCounter;
         ::NMonitoring::TDynamicCounters::TCounterPtr ReclaimationRunCounter;
         ::NMonitoring::TDynamicCounters::TCounterPtr ReclaimationFailCounter;
         struct {
            NMonotonic::TMonotonic Time;
-           std::atomic<i64> Val = 0;
            ::NMonitoring::TDynamicCounters::TCounterPtr Counter;
         } MaxAllocated;
         std::atomic<size_t> AllocatedChunks = 0;
@@ -619,16 +674,6 @@ namespace NInterconnect::NRdma {
         std::mutex Mutex;
         TIntrusiveList<TChunk> Chunks;
         TIntrusiveList<TChunk>::TIterator ReclaimIt;
-
-        void Tick(NMonotonic::TMonotonic time) noexcept override {
-            constexpr TDuration holdTime = TDuration::Seconds(15);
-
-            if (time - MaxAllocated.Time > holdTime) {
-                MaxAllocated.Counter->Set(MaxAllocated.Val.load());
-                MaxAllocated.Val.store(AllocatedCounter->Val());
-                MaxAllocated.Time = time;
-            }
-        }
     };
 
     class TDummyMemPool: public TMemPoolBase {
@@ -676,37 +721,36 @@ namespace NInterconnect::NRdma {
             TMemRegionPtr TryGetSlot() noexcept {
                 while (!Slots.empty()) {
                     auto it = Slots.begin();
-                    TIntrusivePtr<TMemRegion> slot = *it;
+                    const auto& slot = *it;
                     const TChunk* const curChunkPtr = slot->Chunk.Get();
                     const ui64 curGeneration = slot->Generation;
                     if (Y_LIKELY(slot->Chunk->TryAcquire(curGeneration))) {
-                        Slots.erase(it);
-                        return slot;
+                        auto node = Slots.extract(it);
+                        return std::move(node.value());
                     } else {
                         // Search for slots with same chunk and same (important!) generation to remove it from local cache
                         // The generation check is mandatory here because the cache can contain slots with same parent chunk but with different generation
                         // we need to delete only slots with generation we check in TryAcquire
                         while ((it != Slots.end()) && ((*it)->Chunk.Get() == curChunkPtr) && ((*it)->Generation == curGeneration)) {
-                            TIntrusivePtr<TMemRegion> stale = *it;
-                            it = Slots.erase(it);
-                            stale->Chunk.Reset();
+                            auto stale = Slots.extract(it++);
+                            stale.value()->Chunk.Reset();
                         }
                     }
                 }
                 return nullptr;
             }
             void PutSlot(TIntrusivePtr<TMemRegion> slot) noexcept {
-                Slots.insert(slot);
+                Slots.insert(std::move(slot));
             }
             TMemRegcontainer::iterator PutSlot(TIntrusivePtr<TMemRegion> slot, TMemRegcontainer::iterator hint) noexcept {
-                return Slots.insert(hint, slot);
+                return Slots.insert(hint, std::move(slot));
             }
             TMemRegcontainer::iterator FindHint(const TChunkPtr& p) noexcept {
                 return Slots.find(p);
             }
             void PutSlotsBatch(std::list<TIntrusivePtr<TMemRegion>>&& slots) noexcept {
                 for (auto& x : slots) {
-                    PutSlot(x);
+                    PutSlot(std::move(x));
                 }
             }
             std::list<TIntrusivePtr<TMemRegion>> GetSlotsBatch(ui32 batchSize) {
@@ -714,8 +758,9 @@ namespace NInterconnect::NRdma {
                 std::list<TIntrusivePtr<TMemRegion>> res;
                 auto it = Slots.begin();
                 for (size_t i = 0; i < batchSize; i++) {
-                    res.insert(res.end(), *it);
-                    it = Slots.erase(it);
+                    res.emplace_back();
+                    auto node = Slots.extract(it++);
+                    res.back() = std::move(node.value());
                 }
                 return res;
             }
@@ -818,13 +863,14 @@ namespace NInterconnect::NRdma {
                     return false;
                 }
                 TChain::TMemRegcontainer::iterator it = chain.FindHint(chunk);
+                chunk->SetSlotSize(chain.SlotSize);
                 const ui64 generation = chunk->GetGeneration();
                 for (ui32 i = 0; i < chain.SlotsInBatch; ++i) {
                     auto x = MakeIntrusive<TMemRegion>(chunk, i * chain.SlotSize, chain.SlotSize);
                     //TODO: Use Y_DEBUG_ABORT_UNLESS instead
                     Y_ABORT_UNLESS(generation == chunk->GetGeneration());
                     x->Generation = generation;
-                    it = chain.PutSlot(x, it);
+                    it = chain.PutSlot(std::move(x), it);
                 }
                 return true;
             }
@@ -841,8 +887,8 @@ namespace NInterconnect::NRdma {
                 Y_ABORT_UNLESS(chainIndex < ChainsNum, "Invalid chain index: %u", chainIndex);
                 // Try to get slot from local cache
                 auto& localChain = Chains[chainIndex];
-                TMemRegionPtr slot = localChain.TryGetSlot();
-                if (slot) {
+
+                if (auto slot= localChain.TryGetSlot()) {
                     return slot;
                 }
 
@@ -853,8 +899,9 @@ namespace NInterconnect::NRdma {
                     auto batch = pool.Chains[chainIndex].GetSlotsBatch(allChunksAllocated);
                     if (batch) {
                         localChain.PutSlotsBatch(std::move(*batch));
-                        if (auto memRegion = localChain.TryGetSlot()) {
-                            return memRegion;
+                        auto slot = localChain.TryGetSlot();
+                        if (slot) {
+                            return slot;
                         }
                     } else {
                         break;
@@ -865,7 +912,11 @@ namespace NInterconnect::NRdma {
                     return nullptr;
                 }
 
-                return localChain.TryGetSlot();
+                auto slot = localChain.TryGetSlot();
+                if (slot) {
+                    return slot;
+                }
+                return nullptr;
             }
 
             void Free(TMemRegion&& mr, TSlotMemPool& pool) noexcept {
@@ -943,16 +994,11 @@ namespace NInterconnect::NRdma {
         TMemRegionPtr AllocImpl(int size, ui32 flags) noexcept override {
             if (auto memReg = LocalCache.AllocImpl(size, flags, *this)) {
                 memReg->Resize(size);
-                i64 newVal = AllocatedCounter->Add(size);
-
-                TrackPeakAlloc(newVal);
-
                 return memReg;
             }
             return nullptr;
         }
         void Free(TMemRegion&& mr, TChunk&) noexcept override {
-            AllocatedCounter->Sub(mr.GetSize());
             LocalCache.Free(std::move(mr), *this);
         }
 

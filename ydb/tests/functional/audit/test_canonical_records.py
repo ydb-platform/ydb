@@ -1,16 +1,27 @@
 # -*- coding: utf-8 -*-
 import logging
 import json
+from contextlib import closing
 
 from ydb import Driver, DriverConfig, SessionPool, TableClient, TableDescription, Column, OptionalType, PrimitiveType
 from ydb.topic import TopicClient, TopicAlterConsumer
 from ydb.issues import Unauthorized, SchemeError
 from ydb.draft import DynamicConfigClient
 from ydb.query import QuerySessionPool
+from ydb.public.api.protos.draft.ydb_bridge_pb2 import SetBackupCredentialsRequest
+from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
+from ydb.tests.library.clients.kikimr_bridge_client import BridgeClient
 from ydb.tests.library.harness.util import LogLevels
 
 import http_helpers
-from helpers import cluster_endpoint, make_test_file_with_content, execute_ydbd, execute_dstool_grpc, execute_dstool_http, CanonicalCaptureAuditFileOutput
+from helpers import (
+    CanonicalCaptureAuditFileOutput,
+    capture_dstool_evict_vdisk_audit,
+    cluster_endpoint,
+    execute_dstool_http,
+    execute_ydbd,
+    make_test_file_with_content,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +56,7 @@ CLUSTER_CONFIG = dict(
     },
     enable_audit_log=True,
     extra_feature_flags=['enable_column_statistics'],
+    extra_grpc_services=['distributed_storage', 'bridge'],
     audit_log_config={
         'file_backend': {
             'format': 'json',
@@ -214,18 +226,18 @@ def test_dml(ydb_cluster):
     with Driver(DriverConfig(cluster_endpoint(ydb_cluster), DATABASE, auth_token=TOKEN)) as right_driver, \
          Driver(DriverConfig(cluster_endpoint(ydb_cluster), DATABASE, auth_token=OTHER_TOKEN)) as wrong_driver:
 
-        right_pool = QuerySessionPool(right_driver)
-        wrong_pool = QuerySessionPool(wrong_driver)
-        with capture_audit:
-            right_pool.execute_with_retries(create_table_sql)
-            right_pool.execute_with_retries(insert_sql)
-            right_pool.retry_operation_sync(select)
+        with QuerySessionPool(right_driver) as right_pool, \
+             QuerySessionPool(wrong_driver) as wrong_pool:
+            with capture_audit:
+                right_pool.execute_with_retries(create_table_sql)
+                right_pool.execute_with_retries(insert_sql)
+                right_pool.retry_operation_sync(select)
 
-            # Request with error
-            try:
-                wrong_pool.execute_with_retries(insert_sql)
-            except SchemeError:
-                pass
+                # Request with error
+                try:
+                    wrong_pool.execute_with_retries(insert_sql)
+                except SchemeError:
+                    pass
 
     return capture_audit.canonize()
 
@@ -365,15 +377,26 @@ def test_execute_minikql(ydb_cluster):
 
 
 def test_dstool_evict_vdisk_grpc(ydb_cluster):
-    list_result = json.loads(execute_dstool_grpc(ydb_cluster, TOKEN, ['vdisk', 'list', '--format', 'json']))
-    assert len(list_result) > 0
-    vdisk_id = list_result[0]["VDiskId"]
-    assert vdisk_id
+    return capture_dstool_evict_vdisk_audit(ydb_cluster, TOKEN)
 
-    capture_audit = CanonicalCaptureAuditFileOutput(ydb_cluster.config.audit_file_path)
-    with capture_audit:
-        execute_dstool_grpc(ydb_cluster, TOKEN, ['vdisk', 'evict', '--vdisk-ids', vdisk_id, '--ignore-degraded-group-check', '--ignore-failure-model-group-check'])
-    return capture_audit.canonize()
+
+def test_backup_credentials_audit(ydb_cluster):
+    node = ydb_cluster.nodes[1]
+    request = SetBackupCredentialsRequest(
+        pile_name='archive', access_key='audit-test-access', secret_key='audit-test-secret')
+    capture = CanonicalCaptureAuditFileOutput(ydb_cluster.config.audit_file_path, components=['grpc-proxy'])
+    with closing(BridgeClient(node.host, node.grpc_port)) as client:
+        client.set_auth_token(TOKEN)
+        client.set_database(DATABASE)
+        with capture:
+            response = client.invoke(request, 'SetBackupCredentials')
+    # This cluster has no bridge configuration.
+    assert response.operation.status == StatusIds.PRECONDITION_FAILED
+    records = (json.loads(line) for line in capture.captured.splitlines())
+    completed = [r for r in records if r['operation'] == 'SetBackupCredentialsRequest' and 'end_time' in r]
+    assert [r.get('pile_name') for r in completed] == [request.pile_name]
+    assert request.access_key not in capture.captured
+    assert request.secret_key not in capture.captured
 
 
 def test_dstool_add_group_http(ydb_cluster):

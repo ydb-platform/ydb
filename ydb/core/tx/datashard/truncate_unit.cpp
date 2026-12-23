@@ -1,7 +1,6 @@
 #include "datashard_impl.h"
 #include "datashard_pipeline.h"
 #include "execution_unit_ctors.h"
-#include "setup_sys_locks.h"
 #include "datashard_locks_db.h"
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
@@ -67,15 +66,24 @@ EExecutionStatus TTruncateUnit::Execute(
         {"localTid", localTid},
         {"txId", op->GetTxId()});
 
-    // break locks
     TDataShardLocksDb locksDb(DataShard, txc);
 
-    TSetupSysLocks guardLocks(op, DataShard, &locksDb);
-    const TTableId fullTableId(pathId.OwnerId, tableId);
-    DataShard.SysLocksTable().BreakAllLocks(fullTableId);
     DataShard.GetConflictsCache().GetTableCache(localTid).RemoveAllUncommittedWrites(txc.DB);
 
     txc.DB.Truncate(localTid);
+    if (!DataShard.GetUserTables().at(tableId)->HnswIndexes.empty()) {
+        txc.DB.OnCommit([self = &DataShard, localTid] { self->InvalidateHnswTable(localTid); });
+    }
+
+    // Retained points can exist below the old low watermark. Record their
+    // destruction too, so a registry entry cannot make them readable again.
+    const auto truncateVersion = DataShard.GetMvccVersion(op.Get());
+    txc.DB.RemoveRowVersions(localTid, TRowVersion::Min(), truncateVersion);
+
+    // Truncate drops every row version, so nothing below this operation can be read any more.
+    // Advancing the low watermark keeps a stale snapshot read failing loudly instead of silently
+    // returning no rows.
+    DataShard.GetSnapshotManager().AdvanceWatermark(txc.DB, truncateVersion);
 
     auto userTable = DataShard.AlterTableSchemaVersion(actorCtx, txc, pathId, version);
 
@@ -97,7 +105,8 @@ EExecutionStatus TTruncateUnit::Execute(
     userTable->StatsUpdateInProgress = false;
     userTable->StatsNeedUpdate = true;
 
-    DataShard.AddUserTable(pathId, userTable, &locksDb);
+    // Passing locksDb invalidates every lock of this shard, like any other schema change does.
+    DataShard.ReplaceUserTable(pathId, userTable, locksDb);
     if (userTable->NeedSchemaSnapshots()) {
         DataShard.AddSchemaSnapshot(pathId, version, op->GetStep(), op->GetTxId(), txc, actorCtx);
     }
@@ -105,9 +114,6 @@ EExecutionStatus TTruncateUnit::Execute(
     txc.DB.NoMoreReadsForTx();
     BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);
     op->Result()->SetStepOrderId(op->GetStepOrder().ToPair());
-
-    DataShard.SysLocksTable().ApplyLocks();
-    DataShard.SubscribeNewLocks(actorCtx);
 
     YDB_LOG_DEBUG_CTX(actorCtx, "TTruncateUnit::Execute: finished successfully",
         {"tableId", tableId},
@@ -127,3 +133,7 @@ THolder<TExecutionUnit> CreateTruncateUnit(TDataShard &dataShard, TPipeline &pip
 
 } // namespace NDataShard
 } // namespace NKikimr
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT
+

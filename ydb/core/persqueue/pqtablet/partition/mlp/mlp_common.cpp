@@ -1,8 +1,21 @@
 #include "mlp_common.h"
 
+#include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <ydb/public/lib/base/msgbus_status.h>
 
+#include <cmath>
+
 namespace NKikimr::NPQ::NMLP {
+
+size_t EstimateFetchCountForNewGroups(size_t inflightMessageCount, size_t inflightGroupCount, size_t desiredNewGroups) {
+    if (inflightMessageCount == 0 || desiredNewGroups == 0 || inflightGroupCount == 0 || inflightMessageCount <= inflightGroupCount) {
+        return desiredNewGroups;
+    }
+    const float messagesPerGroup = static_cast<float>(inflightMessageCount) / inflightGroupCount;
+    const float messages = desiredNewGroups * messagesPerGroup;
+    const size_t result = std::ceil(messages);
+    return result;
+}
 
 std::unique_ptr<TEvPersQueue::TEvRequest> MakeEvPQRead(
     const TString& consumerName,
@@ -18,7 +31,7 @@ std::unique_ptr<TEvPersQueue::TEvRequest> MakeEvPQRead(
     read->SetClientId(consumerName);
     read->SetOffset(startOffset);
     read->SetTimeoutMs(0);
-    read->SetCanReadBatches(true);
+    read->AddSupportedBatchCodecs(Ydb::Topic::CODEC_BATCH_KAFKA);
     if (count) {
         read->SetCount(count.value());
     }

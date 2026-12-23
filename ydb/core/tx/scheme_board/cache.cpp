@@ -15,11 +15,14 @@
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/sys_view/common/path.h>
 #include <ydb/core/sys_view/common/resolver.h>
 #include <ydb/core/tx/locks/sys_tables.h>
+#include <ydb/core/formats/arrow/arrow_helpers.h>
+#include <ydb/core/tx/columnshard/engines/scheme/defaults/common/scalar.h>
 #include <ydb/core/tx/schemeshard/schemeshard_types.h>
 #include <ydb/core/tx/sharding/sharding.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -756,6 +759,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
             NotNullColumns.clear();
             SetNotNullInProgressColumns.clear();
             Indexes.clear();
+            MultiColumnStatistics.clear();
             Sequences.clear();
             CdcStreams.clear();
             Partitioning = std::make_shared<TPartitioning>();
@@ -811,11 +815,13 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
                     const auto& generated = columnDesc.GetDefaultFromExpression();
                     column.DefaultExpression.ConstructInPlace();
                     column.DefaultExpression->ExprText = generated.GetExprText();
-                    column.DefaultExpression->Context = generated.GetContext();
+                    column.DefaultExpression->ExprTextVersion = generated.GetExprTextVersion();
                     column.DefaultExpression->Stored = generated.GetStored();
                     column.DefaultExpression->Dependencies.assign(
                         generated.GetDependencyColumnNames().begin(),
                         generated.GetDependencyColumnNames().end());
+
+                    column.DefaultExpression->Writable = generated.GetWritable();
                 }
 
                 if (columnDesc.GetNotNull()) {
@@ -870,7 +876,9 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
                     partition.ShardId = src.GetDatashardId();
                 }
 
-                Partitioning = std::make_shared<TPartitioning>(std::move(partitions));
+                Y_ABORT_UNLESS(Self);
+                Partitioning = std::make_shared<TPartitioning>(std::move(partitions),
+                    Self->Info.GetVersion().GetTablePartitionVersion());
             }
 
             if (pathDesc.HasDomainDescription()) {
@@ -901,6 +909,20 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
                 if (columnDesc.GetNotNull()) {
                     NotNullColumns.insert(columnDesc.GetName());
                 }
+                if (columnDesc.HasDefaultValue() && columnDesc.GetDefaultValue().HasScalar()) {
+                    NOlap::TColumnDefaultScalarValue scalar;
+                    if (scalar.DeserializeFromProto(columnDesc.GetDefaultValue()).IsSuccess()) {
+                        const auto arrowType = NArrow::GetArrowType(column.PType);
+                        if (arrowType.ok()) {
+                            scalar.AlignToColumnType(*arrowType);
+                        }
+                        auto typed = scalar.SerializeToTypedValue(column.PType);
+                        if (typed.IsSuccess()) {
+                            column.SetDefaultFromLiteral();
+                            column.DefaultFromLiteral = typed.GetResult();
+                        }
+                    }
+                }
             }
 
             SchemaVersion = schemaDesc.GetVersion();
@@ -925,7 +947,14 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
         }
 
         void FillSystemViewInfo(const NKikimrSchemeOp::TPathDescription& pathDesc) {
-            if (auto schema = NSysView::GetSystemViewResolver().GetSystemViewSchema(pathDesc.GetSysViewDescription().GetType())) {
+            const auto sysViewType = pathDesc.GetSysViewDescription().GetType();
+            if (!NKikimrSysView::ESysViewType_IsValid(sysViewType)) {
+                return;
+            }
+
+            if (auto schema = NSysView::GetSystemViewResolver()
+                                .GetSystemViewSchema(static_cast<NKikimrSysView::ESysViewType>(sysViewType)))
+            {
                 Columns = std::move(schema->Columns);
                 KeyColumnTypes = std::move(schema->KeyColumnTypes);
                 for (const auto& [id, column] : Columns) {
@@ -1000,6 +1029,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
         std::shared_ptr<const TPartitioning> FillRangePartitioning(const TTableRange& range) const {
             Y_ABORT_UNLESS(Partitioning);
             Y_ABORT_UNLESS(!Partitioning->Empty());
+            const auto version = Partitioning->GetVersion();
 
             if (range.IsFullRange(KeyColumnTypes.size())) {
                 return Partitioning;
@@ -1011,7 +1041,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
             // so that it can handle readset logic (send empty result to other tx participants etc.)
             if (range.IsEmptyRange(KeyColumnTypes)) {
                 partitions.push_back(*Partitioning->begin());
-                return std::make_shared<TPartitioning>(std::move(partitions));
+                return std::make_shared<TPartitioning>(std::move(partitions), version);
             }
 
             TVector<TKeyDesc::TPartitionInfo>::const_iterator low = LowerBound(
@@ -1033,7 +1063,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
                 partitions.push_back(*low);
 
                 if (range.Point) {
-                    return std::make_shared<TPartitioning>(std::move(partitions));
+                    return std::make_shared<TPartitioning>(std::move(partitions), version);
                 }
 
                 const int prevComp = CompareBorders<true, true>(
@@ -1043,12 +1073,12 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
                 );
 
                 if (prevComp >= 0) {
-                    return std::make_shared<TPartitioning>(std::move(partitions));
+                    return std::make_shared<TPartitioning>(std::move(partitions), version);
                 }
 
             } while (++low != Partitioning->end());
 
-            return std::make_shared<TPartitioning>(std::move(partitions));
+            return std::make_shared<TPartitioning>(std::move(partitions), version);
         }
 
         static void FillTopicPartitioning(
@@ -1058,7 +1088,8 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
         {
             const auto& pqConfig = pqDesc.GetPQTabletConfig();
 
-            if (::NKikimrPQ::TPQTabletConfig::TPartitionStrategyType::TPQTabletConfig_TPartitionStrategyType_DISABLED != pqConfig.GetPartitionStrategy().GetPartitionStrategyType()) {
+            if (::NKikimrPQ::TPQTabletConfig::TPartitionStrategyType::TPQTabletConfig_TPartitionStrategyType_DISABLED != pqConfig.GetPartitionStrategy().GetPartitionStrategyType()
+                && !pqConfig.GetSplitByPartitionKey()) {
                 partitioning.reserve(pqDesc.GetPartitions().size());
                 for (const auto& partition : pqDesc.GetPartitions()) {
                     if (NKikimrPQ::ETopicPartitionStatus::Active == partition.GetStatus()) {
@@ -1073,15 +1104,14 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
                 return;
             }
 
-            schema.reserve(pqConfig.PartitionKeySchemaSize());
-            for (const auto& keySchema : pqConfig.GetPartitionKeySchema()) {
-                auto typeInfoMod = NScheme::TypeInfoModFromProtoColumnType(keySchema.GetTypeId(),
-                    keySchema.HasTypeInfo() ? &keySchema.GetTypeInfo() : nullptr);
-                schema.push_back(NScheme::TTypeInfo(typeInfoMod.TypeInfo));
-            }
+            schema = NPQ::MakePartitionKeyTypes(pqConfig);
 
             partitioning.reserve(pqDesc.PartitionsSize());
             for (const auto& partition : pqDesc.GetPartitions()) {
+                if (NKikimrPQ::ETopicPartitionStatus::Active != partition.GetStatus()) {
+                    continue;
+                }
+
                 auto keyRange = NPQ::TPartitionKeyRange::Parse(partition.GetKeyRange());
                 Y_ABORT_UNLESS(!keyRange.FromBound || keyRange.FromBound->GetCells().size() == schema.size());
                 Y_ABORT_UNLESS(!keyRange.ToBound || keyRange.ToBound->GetCells().size() == schema.size());
@@ -2188,7 +2218,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
                         partitions.push_back(TKeyDesc::TPartitionInfo(columnShard));
                         partitions.back().Range = TKeyDesc::TPartitionRangeInfo();
                     }
-                    keyDesc.Partitioning = std::make_shared<TPartitioning>(std::move(partitions));
+                    keyDesc.Partitioning = std::make_shared<TPartitioning>(std::move(partitions), 0);
                     return;
                 } else if (Kind == TNavigate::KindColumnTable) {
                     FillSystemViewEntry(context, entry, NSysView::ISystemViewResolver::ESource::ColumnTable);
@@ -2202,7 +2232,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
                         partitions.push_back(TKeyDesc::TPartitionInfo(columnShard));
                         partitions.back().Range = TKeyDesc::TPartitionRangeInfo();
                     }
-                    keyDesc.Partitioning = std::make_shared<TPartitioning>(std::move(partitions));
+                    keyDesc.Partitioning = std::make_shared<TPartitioning>(std::move(partitions), 0);
                     return;
                 }
 
@@ -2234,7 +2264,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
                     if (ok) {
                         TVector<TKeyDesc::TPartitionInfo> partitions;
                         partitions.push_back(TKeyDesc::TPartitionInfo(shard));
-                        keyDesc.Partitioning = std::make_shared<TPartitioning>(std::move(partitions));
+                        keyDesc.Partitioning = std::make_shared<TPartitioning>(std::move(partitions), 0);
                     } else {
                         keyDesc.Status = TKeyDesc::EStatus::OperationNotSupported;
                         ++context->Request->ErrorCount;
@@ -2247,7 +2277,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
                     partitions.push_back(TKeyDesc::TPartitionInfo(columnShard));
                     partitions.back().Range = TKeyDesc::TPartitionRangeInfo();
                 }
-                keyDesc.Partitioning = std::make_shared<TPartitioning>(std::move(partitions));
+                keyDesc.Partitioning = std::make_shared<TPartitioning>(std::move(partitions), 0);
             } else {
                 if (Partitioning && !Partitioning->Empty()) {
                     keyDesc.Partitioning = FillRangePartitioning(keyDesc.Range);

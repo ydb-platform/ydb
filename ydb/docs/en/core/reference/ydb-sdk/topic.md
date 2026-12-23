@@ -1114,6 +1114,34 @@ Currently, only connections with matching [source and message group](../../conce
     ```
 
   {% endlist %}
+
+  To write by key to multiple partitions, use `topic_client.multiwriter()` (Python SDK 3.37.0 or later). Pass a string key in the `key` parameter of each message. The SDK selects the partition by key and preserves the order of messages with the same key.
+
+  {% list tabs %}
+
+  - Native SDK
+
+    ```python
+    with driver.topic_client.multiwriter(topic_path) as writer:
+        writer.write(ydb.TopicWriterMessage(data="order-created", key="user-42"))
+    ```
+
+  - Native SDK (Asyncio)
+
+    ```python
+    async with driver.topic_client.multiwriter(topic_path) as writer:
+        await writer.write(ydb.TopicWriterMessage(data="order-created", key="user-42"))
+    ```
+
+  {% endlist %}
+
+  The regular `topic_client.writer()` rejects keyed messages.
+
+  To select a routing strategy explicitly, pass it to `multiwriter()` using the `partition_chooser` parameter, for example `partition_chooser=ydb.TopicWriterPartitionByKeyBound()`.
+
+  - `ydb.TopicWriterPartitionByKeyBound()` selects the partition whose key range contains the hashed key. The SDK uses this strategy by default when auto-partitioning is enabled or the topic description includes key ranges.
+  - `ydb.TopicWriterPartitionByKeyKafka()` uses a Kafka-compatible key hash modulo the partition count. This is the default for topics with a fixed partition count and no key ranges. This strategy rejects partitions with key ranges. For topics with auto-partitioning, use `ydb.TopicWriterPartitionByKeyBound()`.
+
 - Java
 
   {% list tabs %}
@@ -3758,6 +3786,19 @@ In case of a *hard interrupt*, the client receives a notification that it can no
 {% endlist %}
 
 ### Auto-scaling support for topics {#autoscaling}
+
+{% note warning %}
+
+`min_active_partitions` and `max_active_partitions` do not enable topic
+autoscaling by themselves. If `auto_partitioning_settings` is omitted, the
+strategy remains `DISABLED` and the topic has a fixed number of active
+partitions. In YDB 26.2, `describe_topic()` then reports the effective
+`max_active_partitions` as equal to `min_active_partitions`.
+
+To configure different minimum and maximum limits, also set the strategy to
+`TopicAutoPartitioningStrategy.SCALE_UP`, as shown below.
+
+{% endnote %}
 
 {% list tabs group=lang %}
 

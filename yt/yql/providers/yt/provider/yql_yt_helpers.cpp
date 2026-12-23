@@ -3,21 +3,28 @@
 #include "yql_yt_op_hash.h"
 #include "yql_yt_optimize.h"
 
+#include <functional>
+
 #include <yt/yql/providers/yt/lib/mkql_helpers/mkql_helpers.h>
+#include <yt/yql/providers/yt/lib/schema/schema.h>
+#include <yql/essentials/providers/common/schema/expr/yql_expr_schema.h>
 #include <yt/yql/providers/yt/provider/yql_yt_layers_integration.h>
 #include <yt/yql/providers/yt/common/yql_configuration.h>
 #include <yt/yql/providers/yt/opt/yql_yt_key_selector.h>
 #include <yql/essentials/providers/common/provider/yql_provider.h>
-#include <yql/essentials/providers/common/codec/yql_codec_type_flags.h>
+#include <yql/essentials/providers/common/config/yql_setting.h>
+#include <yql/essentials/providers/common/codec/type_flags/yql_codec_type_flags.h>
 #include <yql/essentials/providers/common/codec/yql_codec.h>
 #include <yql/essentials/core/dq_expr_nodes/dq_expr_nodes.h>
 #include <yql/essentials/core/dqs_expr_nodes/dqs_expr_nodes.h>
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
+#include <yql/essentials/core/langver/feature.gen.h>
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/core/type_ann/type_ann_core.h>
 #include <yql/essentials/public/issue/protos/issue_id.pb.h>
 #include <yql/essentials/core/peephole_opt/yql_opt_peephole_physical.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
+#include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_expr_constraint.h>
 #include <yql/essentials/core/yql_expr_csee.h>
 #include <yql/essentials/core/yql_graph_transformer.h>
@@ -27,8 +34,10 @@
 #include <yql/essentials/utils/log/log.h>
 
 #include <library/cpp/yson/node/node_io.h>
+#include <library/cpp/yson/node/node_builder.h>
 
 #include <util/string/cast.h>
+#include <util/string/builder.h>
 #include <util/string/hex.h>
 #include <util/generic/xrange.h>
 #include <util/generic/utility.h>
@@ -40,7 +49,24 @@ namespace NYql {
 using namespace NNodes;
 using namespace NNodes::NDq;
 
+TString GetTypeV3String(const TTypeAnnotationNode& type, ui64 nativeTypeCompatibility) {
+    NYT::TNode typeNode;
+    NYT::TNodeBuilder nodeBuilder(&typeNode);
+    NCommon::WriteTypeToYson(nodeBuilder, &type);
+    return NYT::NodeToCanonicalYsonString(RowSpecYqlTypeToYtComplexType(typeNode, nativeTypeCompatibility));
+}
+
 namespace {
+
+TString BuildNileDeprecationMessage(TStringBuf cluster, TStringBuf userName) {
+    return TStringBuilder() << "Nile is deprecated on cluster " << cluster
+                            << ". Please migrate to YQL, Wile, or another supported tool. "
+                               "If you urgently need to run Nile before migrating, please contact the Nile team "
+                               "(chat: https://telemost.360.yandex.ru/join#148ea32c-d3ff-49be-bdd8-1aa752301f0e, "
+                               "backup: @alekseikalin) to be added to the whitelist. "
+                               "Include the following information: cluster: "
+                            << cluster << ", user: " << userName;
+}
 
 void ScanWorlds(const TExprNode::TPtr& node, TSyncMap& syncList) {
     VisitExpr(node, [&syncList](const TExprNode::TPtr& n) {
@@ -173,7 +199,7 @@ bool IsYtIsolatedLambdaImpl(const TExprNode& lambdaBody, TSyncMap& syncList, TSt
 
     if (lambdaBody.IsCallable("WithWorld")) {
         syncList.emplace(lambdaBody.ChildPtr(1), syncList.size());
-        return true;
+        return IsYtIsolatedLambdaImpl(lambdaBody.Head(), syncList, usedCluster, supportsDq, mode, visited);
     }
 
     if (!lambdaBody.GetTypeAnn()->IsComposable()) {
@@ -219,7 +245,8 @@ IGraphTransformer::TStatus EstimateDataSize(IYtGateway::TPathStatResult& result,
             }
         }
 
-        if (useColumnarStat) {
+        const bool hasRLS = pathInfo->Table->Meta && pathInfo->Table->Meta->HasRLS;
+        if (useColumnarStat && !hasRLS) {
             TMaybe<TVector<TString>> overrideColumns;
             if (columns && pathInfo->Table->RowSpec && (pathInfo->Table->RowSpec->StrictSchema || nullptr == FindPtr(*columns, YqlOthersColumnName))) {
                 overrideColumns = columns;
@@ -446,6 +473,22 @@ TExprNode::TListType GetNodesToCalculateImpl(const TExprNode::TPtr& input, bool 
                 }
             }
         }
+        else if (auto maybePublish = TMaybeNode<TYtPublish>(node)) {
+            TYtPublish publish = maybePublish.Cast();
+            for (auto setting: publish.Settings()) {
+                switch (FromString<EYtSettingType>(setting.Name().Value())) {
+                case EYtSettingType::UserAttrs:
+                    if (uniqNodes.insert(setting.Value().Cast().Raw()).second) {
+                        if (NeedCalc(setting.Value().Cast())) {
+                            needCalc.push_back(setting.Value().Cast().Ptr());
+                        }
+                    }
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
         else if (auto maybeSection = TMaybeNode<TYtSection>(node)) {
             TYtSection section = maybeSection.Cast();
             for (auto setting: section.Settings()) {
@@ -503,6 +546,29 @@ TExprNode::TListType GetNodesToCalculateImpl(const TExprNode::TPtr& input, bool 
 }
 
 } // unnamed
+
+bool ValidateNilePermissions(const TExprNode& node, const TYtState& state, TExprContext& ctx) {
+    if (!state.NileAllowedClusters) {
+        return true;
+    }
+    if (!node.Child(1)->IsAtom()) {
+        if (!ctx.Step.IsDone(TExprStep::ExprEval)) {
+            return true;
+        }
+        ctx.AddError(TIssue(ctx.GetPosition(node.Pos()), "Nile operation cluster is unresolved after expression evaluation"));
+        return false;
+    }
+    const auto cluster = node.Child(1)->Content();
+    if (node.IsCallable("DataSource") && cluster == NCommon::ALL_CLUSTERS) {
+        return true;
+    }
+    if (state.NileAllowedClusters->contains(cluster)) {
+        return true;
+    }
+    ctx.AddError(TIssue(ctx.GetPosition(node.Pos()),
+                       BuildNileDeprecationMessage(cluster, state.Types->OperationOptions.AuthenticatedUser.GetOrElse(TString()))));
+    return false;
+}
 
 TString GetClusterFromSection(const NNodes::TYtSection& section) {
     auto result = DeriveClusterFromSection(section, ERuntimeClusterSelectionMode::Auto);
@@ -598,7 +664,7 @@ TExprNode::TPtr YtCleanupWorld(const TExprNode::TPtr& input, TExprContext& ctx, 
     TExprNode::TPtr output = input;
 
     TNodeOnNodeOwnedMap remaps;
-    VisitExpr(output, [&remaps, &ctx](const TExprNode::TPtr& node) {
+    std::function<bool(const TExprNode::TPtr&)> visitor = [&remaps, &ctx, &visitor](const TExprNode::TPtr& node) -> bool {
         if (TYtLength::Match(node.Get())) {
             return false;
         }
@@ -621,7 +687,10 @@ TExprNode::TPtr YtCleanupWorld(const TExprNode::TPtr& input, TExprContext& ctx, 
         }
 
         if (node->IsCallable("WithWorld")) {
-            remaps[node.Get()] = node->HeadPtr();
+            const auto head = node->HeadPtr();
+            VisitExpr(head, visitor);
+            const auto it = remaps.find(head.Get());
+            remaps[node.Get()] = it == remaps.end() ? head : it->second;
             return false;
         }
 
@@ -669,7 +738,8 @@ TExprNode::TPtr YtCleanupWorld(const TExprNode::TPtr& input, TExprContext& ctx, 
         }
 
         return true;
-    });
+    };
+    VisitExpr(output, visitor);
 
     if (output->IsLambda() && TYtOutput::Match(output->Child(1))) {
         remaps[output->Child(1)] = Build<TYtTableContent>(ctx, output->Child(1)->Pos())
@@ -751,6 +821,26 @@ TYtOutputOpBase GetOutputOp(TYtOutput output, bool takeFirstInHybrid) {
         return tr.Cast().Second();
     }
     return output.Operation().Cast<TYtOutputOpBase>();
+}
+
+TMaybe<TStringBuf> FindReservedColumnName(const TTypeAnnotationNode& rowType, const TYtState& state) {
+    if (rowType.GetKind() != ETypeAnnotationKind::Struct) {
+        return Nothing();
+    }
+
+    const bool defaultForbid = IsAvailableLangVersion(NFeature::YtReservedColumnPrefix.MinLangVer, state.Types->LangVer);
+    const bool forbid = state.Configuration->_ForbidReservedColumns.Get().GetOrElse(defaultForbid);
+    if (!forbid) {
+        return Nothing();
+    }
+
+    for (auto item: rowType.Cast<TStructExprType>()->GetItems()) {
+        if (IsSystemMember(item->GetName())) {
+            return item->GetName();
+        }
+    }
+
+    return Nothing();
 }
 
 TVector<TYtTableBaseInfo::TPtr> GetInputTableInfos(TExprBase input) {
@@ -911,6 +1001,8 @@ std::pair<IGraphTransformer::TStatus, TAsyncTransformCallbackFuture> CalculateNo
             .RuntimeLogLevel(state->Types->RuntimeLogLevel)
             .LangVer(state->Types->LangVer)
             .RuntimeSettings(state->Types->RuntimeSettings)
+            .BridgeMode(state->Types->BridgeMode)
+            .BridgeBinaryPath(state->Types->UdfBridgeBinaryPath)
         );
     return WrapFutureCallback(future, [state, calcNodes](const IYtGateway::TCalcResult& res, const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
         YQL_ENSURE(res.Data.size() == calcNodes.size());
@@ -1567,6 +1659,7 @@ TYtPath CopyOrTrivialMap(TPositionHandle pos, TExprBase world, TYtDSink dataSink
         TYtPathInfo pathInfo(path);
         const bool hasRowSpec = !!pathInfo.Table->RowSpec;
         const bool tableHasAux = hasRowSpec && pathInfo.Table->RowSpec->HasAuxColumns();
+        const bool tableHasNonNativeDescSort = hasRowSpec && pathInfo.Table->RowSpec->HasNonNativeDescendingSort();
         TMaybe<NYT::TNode> currentNativeType;
         if (hasRowSpec) {
             currentNativeType = pathInfo.GetNativeYtType();
@@ -1577,7 +1670,8 @@ TYtPath CopyOrTrivialMap(TPositionHandle pos, TExprBase world, TYtDSink dataSink
         }
         const bool needTableMap = pathInfo.RequiresRemap() || bool(sysColumns)
             || outTable.RowSpec->GetNativeYtTypeFlags() != pathInfo.GetNativeYtTypeFlags()
-            || currentNativeType != outNativeType;
+            || currentNativeType != outNativeType
+            || (tableHasNonNativeDescSort && useNativeDescSort);
         useExplicitColumns = useExplicitColumns || !pathInfo.Table->IsTemp || (tableHasAux && pathInfo.HasColumns());
         needMap = needMap || needTableMap;
         hasAux = hasAux || tableHasAux;
@@ -1618,7 +1712,7 @@ TYtPath CopyOrTrivialMap(TPositionHandle pos, TExprBase world, TYtDSink dataSink
                 }
                 sortIsChanged = outTable.RowSpec->CopySortness(ctx, *rowSpecs[i].first, useNativeYtDefaultColumnOrder, mode);
             } else {
-                sortIsChanged = outTable.RowSpec->MakeCommonSortness(ctx, *rowSpecs[i].first) || sortIsChanged;
+                sortIsChanged = outTable.RowSpec->MakeCommonSortness(ctx, *rowSpecs[i].first, useNativeDescSort) || sortIsChanged;
                 if (rowSpecs[i].second && !sortConstraintEnabled) {
                     sortIsChanged = outTable.RowSpec->KeepPureSortOnly(ctx) || sortIsChanged;
                 }
@@ -1845,7 +1939,8 @@ TYtPath CopyOrTrivialMap(TPositionHandle pos, TExprBase world, TYtDSink dataSink
         for (auto item: outTable.RowSpec->GetType()->GetItems()) {
             columns.insert(item->GetName());
         }
-        for (auto item: outTable.RowSpec->GetAuxColumns()) {
+        const auto auxColumns = outTable.RowSpec->GetAuxColumns();
+        for (const auto& item : auxColumns) {
             columns.insert(item.first);
         }
 
@@ -2403,6 +2498,19 @@ bool HasYtRowNumber(const TExprNode& node) {
     return hasRowNumber;
 }
 
+bool HasYtTableIndex(const TExprNode& node) {
+    bool hasTableIndex = false;
+    VisitExpr(node, [&hasTableIndex](const TExprNode& n) {
+        if (TYtTableIndex::Match(&n)) {
+            hasTableIndex = true;
+        } else if (TYtOutput::Match(&n)) {
+            return false;
+        }
+        return !hasTableIndex;
+    });
+    return hasTableIndex;
+}
+
 bool IsYtTableSuitableForArrowInput(NNodes::TExprBase tableNode, std::function<void(const TString&)> unsupportedHandler) {
     auto meta = TYtTableBaseInfo::GetMeta(tableNode);
     if (meta->InferredScheme) {
@@ -2543,6 +2651,37 @@ ui64 GetNativeYtTypeCompatibility(const TString& cluster, const TYtSettings& con
     const auto useNativeYtTypes = config.UseNativeYtTypes.Get().GetOrElse(DEFAULT_USE_NATIVE_YT_TYPES);
     const auto nativeTypeCompatibility = config.NativeYtTypeCompatibility.Get(cluster).GetOrElse(NTCF_LEGACY);
     return useNativeYtTypes ? nativeTypeCompatibility : NTCF_NONE;
+}
+
+NYT::TNode MakeYtDqWriteOutputSpec(const TYqlRowSpecInfo& rowSpec, ui64 nativeTypeCompatibility) {
+    NYT::TNode spec;
+    auto& codecSpec = spec[YqlRowSpecAttribute];
+    rowSpec.FillCodecNode(codecSpec);
+    // RowSpecToYTSchema uses cluster compatibility for auxiliary sort columns.
+    // The DQ writer must use the same encoding for these physical fields.
+    ui64 auxColumnsNativeTypeFlags = 0;
+    for (const auto& [_, type] : rowSpec.GetAuxColumns()) {
+        auxColumnsNativeTypeFlags |= GetItemNativeYtTypeFlags(*type);
+    }
+    codecSpec[RowSpecAttrNativeYtTypeFlags] = codecSpec[RowSpecAttrNativeYtTypeFlags].AsUint64()
+        | (auxColumnsNativeTypeFlags & nativeTypeCompatibility);
+    return NYT::TNode::CreateMap()(TString{YqlIOSpecTables}, NYT::TNode::CreateList().Add(spec));
+}
+
+void ReportNonWritableBareYsonError(const TPosition& pos, const TStructExprType& rowType, TExprContext& ctx) {
+    TStringBuilder columns;
+    for (auto item: rowType.GetItems()) {
+        if (!item->GetItemType()->HasBareYson()) {
+            continue;
+        }
+        if (!columns.empty()) {
+            columns << ", ";
+        }
+        columns << TString{item->GetName()}.Quote() << ": " << *item->GetItemType();
+    }
+    YQL_ENSURE(!columns.empty(), "Expected at least one column with strict Yson, but got " << static_cast<const TTypeAnnotationNode&>(rowType));
+    ctx.AddError(TIssue(pos, TStringBuilder()
+        << "Strict Yson type is not allowed to write, please use Optional<Yson> for column(s): " << columns));
 }
 
 } // NYql

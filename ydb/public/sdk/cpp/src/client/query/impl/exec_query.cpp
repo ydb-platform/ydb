@@ -68,6 +68,10 @@ public:
         StreamProcessor_->Cancel();
     }
 
+    void Cancel() {
+        StreamProcessor_->Cancel();
+    }
+
     bool IsFinished() const {
         return Finished_;
     }
@@ -149,6 +153,12 @@ TAsyncExecuteQueryPart TExecuteQueryIterator::ReadNext() {
     }
 
     return ReaderImpl_->ReadNext(ReaderImpl_);
+}
+
+void TExecuteQueryIterator::Cancel() {
+    if (ReaderImpl_) {
+        ReaderImpl_->Cancel();
+    }
 }
 
 using TExecuteQueryProcessorPtr = TExecuteQueryIterator::TReaderImpl::TStreamProcessorPtr;
@@ -322,6 +332,7 @@ public:
         auto request = MakeRequest<Ydb::Query::ExecuteQueryRequest>();
         request.set_exec_mode(::Ydb::Query::ExecMode(settings.ExecMode_));
         request.set_stats_mode(::Ydb::Query::StatsMode(settings.StatsMode_));
+        request.set_collect_affected_rows(settings.CollectAffectedRows_);
         request.set_pool_id(TStringType{settings.ResourcePool_});
         request.mutable_query_content()->set_text(TStringType{query});
         request.mutable_query_content()->set_syntax(::Ydb::Query::Syntax(settings.Syntax_));

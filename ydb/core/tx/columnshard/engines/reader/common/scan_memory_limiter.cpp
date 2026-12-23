@@ -18,7 +18,7 @@ std::shared_ptr<NGroupedMemoryManager::TProcessGuard> BuildScanProcessGuard(ESca
     const ui64 externalProcessId, const std::vector<std::shared_ptr<NGroupedMemoryManager::TStageFeatures>>& stages) {
     switch (operatorType) {
         case EScanGroupedMemoryLimiterOperator::Deduplication:
-            return NGroupedMemoryManager::TDeduplicationMemoryLimiterOperator::BuildProcessGuard(externalProcessId, stages);
+            return NGroupedMemoryManager::TDeduplicationMemoryLimiterOperator::BuildProcessGuard(externalProcessId, stages, true);
         case EScanGroupedMemoryLimiterOperator::Scan:
             return NGroupedMemoryManager::TScanMemoryLimiterOperator::BuildProcessGuard(externalProcessId, stages);
     }
@@ -32,6 +32,16 @@ bool SendScanToAllocation(EScanGroupedMemoryLimiterOperator operatorType, const 
         case EScanGroupedMemoryLimiterOperator::Scan:
             return NGroupedMemoryManager::TScanMemoryLimiterOperator::SendToAllocation(processId, scopeId, groupId, tasks, stageIdx);
     }
+}
+
+bool IsScanMemoryLimiterEnabled(EScanGroupedMemoryLimiterOperator operatorType) {
+    switch (operatorType) {
+        case EScanGroupedMemoryLimiterOperator::Deduplication:
+            return NGroupedMemoryManager::TDeduplicationMemoryLimiterOperator::IsEnabled();
+        case EScanGroupedMemoryLimiterOperator::Scan:
+            return NGroupedMemoryManager::TScanMemoryLimiterOperator::IsEnabled();
+    }
+    Y_ABORT("Unexpected EScanGroupedMemoryLimiterOperator");
 }
 
 }   // namespace NKikimr::NOlap::NReader

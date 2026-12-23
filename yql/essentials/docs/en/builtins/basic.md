@@ -822,6 +822,28 @@ Getting the entire table row as a structure. No arguments. `JoinTableRow` in cas
 SELECT TableRow() FROM my_table;
 ```
 
+## DynamicImport {#dynamicimport}
+
+The `DynamicImport("moduleName", "symbol")` function returns a symbol exported by a library registered with [PRAGMA DynamicLibrary](../syntax/pragma/file.md#dynamiclibrary).
+
+Binding is deferred until the imported expression is processed. Calls to `DynamicImport` inside a library are not resolved when the library is registered. This also applies to imports generated with `EvaluateCode` and `FuncCode`: the referenced module and symbol must exist when the generated import is resolved, or the query fails.
+
+Both arguments must be nonempty string literals. Specify the module name without the `/dynlib/` prefix; it must not contain `/`. The symbol name must match the exported name exactly, including `$` for SQL exports.
+
+You can assign the function's result to a named expression. Invoke imported lambdas with `$function(...)`, actions with `DO $action(...)`, and subquery templates with `SELECT ... FROM $query(...)`.
+
+#### Example
+
+```yql
+$content = @@
+    $twice = ($x) -> { RETURN $x * 2; };
+    EXPORT $twice;
+@@;
+PRAGMA DynamicLibrary("example", $content);
+$twice = DynamicImport("example", "$twice");
+SELECT $twice(21);
+```
+
 ## FileContent and FilePath {#file-content-path}
 
 The `FileContent` and `FilePath` argument is a string with an alias.
@@ -1000,6 +1022,45 @@ LinearDestroy(T, [Linear<U1>...])->T
 This function is available since version [2025.05](../changelog/2025.05.md).
 The function returns its first argument, consuming zero or more values ​​of the [linear](../types/linear.md) types listed after the first argument.
 
+## AsErased, PeekErased {#type_erasure}
+
+#### Signature
+
+```yql
+AsErased(T)->Resource<_Erased>
+PeekErased(Resource<_Erased>, type U)->Optional<U>
+```
+
+Functions are available since version [2026.02](../changelog/2026.02.md).
+
+The `AsErased` function erases the value type, converting any input type to a fixed type. Passing a [Linear](../types/linear.md) type to `AsErased` is prohibited (but `DynamicLinear` type can be used).
+The `PeekErased` function checks whether the original type strictly matches the specified one. If the types do not match, an empty `Optional` is returned; otherwise, the filled-in value of the original type is returned.
+
+A typical use for these functions is to construct recursive functions and/or data. For example, a tree node type and its creation function might look like this:
+
+```yql
+$erased = TypeOf(AsErased(NULL));
+$nodeType = Struct<value: String, left: Optional<$erased>, right: Optional<$erased>>;
+
+$makeNode = ($value, $left, $right) -> {
+    RETURN CAST(
+        <|
+            value: $value,
+            left: if($left IS NOT NULL, AsErased($left)),
+            right: if($right IS NOT NULL, AsErased($right))
+        |> AS $nodeType
+    );
+};
+```
+
+#### Example
+
+```yql
+$e = AsErased(1);
+SELECT PeekErased($e, Int32), -- 1
+       PeekErased($e, String) -- NULL
+```
+
 ## Block
 
 #### Signature
@@ -1150,17 +1211,23 @@ Arguments:
 
 `TestBit` returns `true/false`. The other functions return a copy of their first argument with the corresponding conversion.
 
-`TestBit` works the following way for the string argument:
+#### String arguments to TestBit {#testbit-strings}
 
-1. For the second argument (the number of the bit) the corresponding byte **from the beginning of the string** is chosen.
-2. Next, for the given byte the corresponding LSB is chosen.
+1. The second argument gives the bit index, which selects a byte from the start of the string.
+2. Within that byte, the bit is selected by counting from the least significant bit.
+
+By default, `TestBit` returns `Bool?` for `String` and `Utf8` arguments before language version 2026.03 and `Bool` starting with 2026.03.
+
+For missing `String?` and `Utf8?` values, the default result is `Just(false)` before 2026.03 and `NULL` starting with 2026.03.
+
+The [TestBitStringSemantics](../syntax/pragma/global.md#testbitstringsemantics) pragma overrides these defaults for string arguments.
 
 #### Examples
 
 ```yql
 SELECT
     TestBit(1u, 0), -- true
-    TestBit('ax', 12) -- true (second byte, fourth bit)
+    TestBit('ax', 12), -- true (second byte, fourth bit)
     SetBit(8u, 0); -- 9
 ```
 

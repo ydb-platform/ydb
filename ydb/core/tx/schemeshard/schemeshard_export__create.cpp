@@ -7,7 +7,11 @@
 #include "schemeshard_xxport__helpers.h"
 #include "schemeshard_xxport__tx_base.h"
 
+#include <ydb/core/backup/common/index_metadata_scheme.h>
+#include <ydb/core/backup/common/omit_backup.h>
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/tx/datashard/export_data_format.h>
+#include <ydb/core/ydb_convert/table_description.h>
 
 #include <ydb/public/api/protos/ydb_export.pb.h>
 #include <ydb/public/api/protos/ydb_issue_message.pb.h>
@@ -16,13 +20,20 @@
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/feature_flags.h>
 #include <ydb/core/backup/common/fields_wrappers.h>
+#include <ydb/core/backup/common/metadata.h>
+#include <ydb/core/base/path.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
+#include <util/generic/map.h>
 #include <util/generic/ptr.h>
 #include <util/generic/xrange.h>
 #include <util/string/builder.h>
 
 #include <utility>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::EXPORT
 
 namespace {
 
@@ -42,11 +53,13 @@ bool IsPathTypeSchemeObject(const NKikimr::NSchemeShard::TExportInfo::TItem& ite
     switch (item.SourcePathType) {
     case NKikimrSchemeOp::EPathTypeView:
     case NKikimrSchemeOp::EPathTypePersQueueGroup:
+    case NKikimrSchemeOp::EPathTypeKesus:
     case NKikimrSchemeOp::EPathTypeReplication:
     case NKikimrSchemeOp::EPathTypeTransfer:
     case NKikimrSchemeOp::EPathTypeExternalDataSource:
     case NKikimrSchemeOp::EPathTypeExternalTable:
     case NKikimrSchemeOp::EPathTypeSysView:
+    case NKikimrSchemeOp::EPathTypeSecret:
         return true;
     default:
         return false;
@@ -58,6 +71,11 @@ concept HasIncludeIndexData = requires(const T& t) {
     { t.include_index_data() } -> std::same_as<bool>;
 };
 
+template <typename T>
+concept HasEncryptionSettings = requires(const T& t) {
+    { t.has_encryption_settings() } -> std::same_as<bool>;
+};
+
 }
 
 namespace NKikimr {
@@ -65,6 +83,46 @@ namespace NSchemeShard {
 
 using namespace NTabletFlatExecutor;
 using namespace NBackup::NFieldsWrappers;
+namespace {
+
+TString GetExportObjectPath(TString sourcePath, const TString& sourceRoot) {
+    if (sourcePath.StartsWith(sourceRoot + '/')) {
+        sourcePath = sourcePath.substr(sourceRoot.size() + 1);
+    }
+    return NBackup::NormalizeItemPath(sourcePath);
+}
+
+template <typename TSettings>
+bool ValidateExportSourcePaths(const TSettings& settings, const TString& databaseRoot, TString& issues) {
+    if (GetCommonDestination(settings).empty()) {
+        return true;
+    }
+    const TString sourceRoot = settings.source_path().empty()
+        ? databaseRoot
+        : CanonizePath(settings.source_path());
+    THashMap<TString, TString> sourcesByObjectPath;
+    for (const auto& item : settings.items()) {
+        const TString sourcePath = CanonizePath(item.source_path());
+        if (sourcePath == sourceRoot) {
+            issues = TStringBuilder() << "Cannot export object " << sourceRoot.Quote()
+                << " because its path equals the export source_path. "
+                << "Set source_path to the object's parent directory and select the object in items.";
+            return false;
+        }
+        const TString objectPath = GetExportObjectPath(sourcePath, sourceRoot);
+        const auto [it, inserted] = sourcesByObjectPath.emplace(objectPath, sourcePath);
+        if (!inserted) {
+            issues = TStringBuilder() << "Cannot export objects " << it->second.Quote()
+                << " and " << sourcePath.Quote() << " because both map to backup path " << objectPath.Quote()
+                << ". Set source_path to a common parent directory of the objects.";
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 // Erases encryption key from settings, if settings type supports it
 // Returns true if settings changed
 template <class TSettings, class = decltype(std::declval<TSettings>().encryption_settings())> // Function for TSettings that have encryption_settings()
@@ -121,8 +179,10 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
     bool DoExecute(TTransactionContext& txc, const TActorContext&) override {
         const auto& request = Request->Get()->Record;
 
-        LOG_D("TExport::TTxCreate: DoExecute");
-        LOG_T("Message:\n" << request.ShortDebugString());
+        YDB_LOG_DEBUG("TExport::TTxCreate: DoExecute");
+        YDB_LOG_TRACE("Message",
+            {"message", request.ShortDebugString()},
+        );
 
         auto response = MakeHolder<TEvExport::TEvCreateExportResponse>(request.GetTxId());
 
@@ -152,6 +212,9 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
         }
 
         const TPath domainPath = TPath::Resolve(request.GetDatabaseName(), Self);
+        if (domainPath.IsResolved() && Self->IsDatabaseFreezeBlocking(domainPath.Base()->PathId)) {
+            return Reply(std::move(response), Ydb::StatusIds::PRECONDITION_FAILED, "Database is frozen for exports");
+        }
         {
             TPath::TChecker checks = domainPath.Check();
             checks
@@ -215,11 +278,19 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
                     }
                 }
             }
+            if constexpr (!std::is_same_v<TSettings, Ydb::Export::ExportToYtSettings>) {
+                TString issues;
+                if (!ValidateExportSourcePaths(settings, CanonizePath(Self->RootPathElements), issues)) {
+                    return Reply(std::move(response), Ydb::StatusIds::BAD_REQUEST, issues);
+                }
+            }
             exportInfo = new TExportInfo(id, uid, kind, settings, domainPath.Base()->PathId, request.GetPeerName());
             if constexpr (HasIncludeIndexData<TSettings>) {
                 exportInfo->IncludeIndexData = settings.include_index_data();
             }
             if (enableFeatureFlags) {
+                exportInfo->EnableBackupTableChecksum =
+                    AppData()->FeatureFlags.GetEnableBackupTableChecksum();
                 exportInfo->EnableChecksums = AppData()->FeatureFlags.GetEnableChecksumsExport();
                 exportInfo->EnablePermissions = AppData()->FeatureFlags.GetEnablePermissionsExport();
             }
@@ -230,6 +301,28 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
                     Ydb::StatusIds::BAD_REQUEST,
                     TStringBuilder() << "Failed item check: " << explain
                 );
+            }
+            if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToS3Settings>
+                    || std::is_same_v<TSettings, Ydb::Export::ExportToFsSettings>)
+            {
+                for (const auto& item : exportInfo->Items) {
+                    const auto table = Self->Tables.find(item.SourcePathId);
+                    if (table != Self->Tables.end()
+                            && HasDataTieringSettings(table->second->PartitionConfig(), table->second->TTLSettings()))
+                    {
+                        return Reply(std::move(response), Ydb::StatusIds::UNSUPPORTED,
+                            TStringBuilder() << "Cannot export table '" << item.SourcePathName
+                                << "': exporting tables with data tiering settings is not supported");
+                    }
+                }
+            }
+            if (const auto* secret = FindIfPtr(exportInfo->Items, [](const auto& item) {
+                return item.SourcePathType == NKikimrSchemeOp::EPathTypeSecret;
+            })) {
+                if (!exportInfo->EnablePermissions) {
+                    return Reply(std::move(response), Ydb::StatusIds::PRECONDITION_FAILED,
+                        TStringBuilder() << secret->SourcePathName << ": Secrets export requires EnablePermissionsExport");
+                }
             }
             return false;
         };
@@ -283,7 +376,7 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
     }
 
     void DoComplete(const TActorContext& ctx) override {
-        LOG_D("TExport::TTxCreate: DoComplete");
+        YDB_LOG_DEBUG("TExport::TTxCreate: DoComplete");
 
         if (Progress) {
             const ui64 id = Request->Get()->Record.GetTxId();
@@ -297,10 +390,13 @@ private:
         const Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS,
         const TString& errorMessage = TString()
     ) {
-        LOG_D("TExport::TTxCreate: Reply"
-            << ": status# " << status
-            << ", error# " << errorMessage);
-        LOG_T("Message:\n" << response->Record.ShortDebugString());
+        YDB_LOG_DEBUG("TExport::TTxCreate: Reply",
+            {"status", status},
+            {"error", errorMessage},
+        );
+        YDB_LOG_TRACE("Message",
+            {"message", response->Record.ShortDebugString()},
+        );
 
         auto& exprt = *response->Record.MutableResponse()->MutableEntry();
         exprt.SetStatus(status);
@@ -345,26 +441,65 @@ private:
                     explain = checks.GetError();
                     return false;
                 }
+
+                // The gRPC layer drops omitted paths it expanded itself; an
+                // item that still arrives here was named explicitly.
+                if (::NKikimr::NBackup::IsOmittedFromBackup(path.Base()->UserAttrs->Attrs)) {
+                    explain = TStringBuilder() << "path '" << item.source_path()
+                        << "' is marked with " << ::NKikimr::NBackup::OMIT_BACKUP_ATTRIBUTE << " and cannot be exported";
+                    return false;
+                }
+            }
+
+            if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToYtSettings>) {
+                if (path.Base()->IsSecret()) {
+                    explain = "Schema secret export to YT is not supported";
+                    return false;
+                }
+                if (path.Base()->IsKesus()) {
+                    explain = "Coordination node export to YT is not supported";
+                    return false;
+                }
             }
 
             exportInfo.Items.emplace_back(item.source_path(), path.Base()->PathId, path->PathType);
             exportInfo.PendingItems.push_back(exportInfo.Items.size() - 1);
 
             if (exportInfo.IncludeIndexData && path.Base()->IsTable()) {
-                for (const auto& [childName, childPathId] : path.Base()->GetChildren()) {
-                    TVector<TString> childParts;
-                    childParts.push_back(childName);
+                bool encrypted = false;
+                if constexpr (HasEncryptionSettings<TSettings>) {
+                    encrypted = settings.has_encryption_settings();
+                }
 
+                const auto indexes = PrepareIndexExportMetadata(Self, path.Base()->PathId, encrypted);
+                if (!indexes) {
+                    explain = indexes.GetErrorMessage();
+                    return false;
+                }
+
+                // Encrypted index items must have a matching anonymized prefix in the table metadata.
+                THashSet<TString> listedImplTables;
+                for (const auto& index : indexes.GetResult()) {
+                    listedImplTables.insert(index.ImplTablePrefix);
+                }
+
+                for (const auto& [childName, childPathId] : path.Base()->GetChildren()) {
                     auto childPath = path.Child(childName);
                     if (childPath.IsDeleted() || !childPath.IsTableIndex()) {
                         continue;
                     }
+                    if (NBackup::RequiresIndexRebuild(Self->Indexes.at(childPathId)->Type)) {
+                        continue;
+                    }
                     for (const auto& [implTableName, implTablePathId] : childPath.Base()->GetChildren()) {
                         auto implTablePath = childPath.Child(implTableName);
-                        if (implTablePath.IsDeleted()) {
+                        if (implTablePath.IsDeleted() || NTableIndex::IsBuildImplTable(implTableName)) {
                             continue;
                         }
-                        const auto implTableRelPath = JoinPath(ChildPath(childParts, implTableName));
+                        const auto implTableRelPath = JoinPath({childName, implTableName});
+                        if (encrypted && !listedImplTables.contains(implTableRelPath)) {
+                            continue;
+                        }
                         indexItems.emplace_back(implTableRelPath, implTablePathId, childPath->PathType, itemIdx);
                     }
                 }
@@ -394,6 +529,7 @@ struct TSchemeShard::TExport::TTxProgress: public TSchemeShard::TXxport::TTxBase
     TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr ModifyResult = nullptr;
     TEvPrivate::TEvExportSchemeUploadResult::TPtr SchemeUploadResult = nullptr;
     TEvPrivate::TEvExportUploadMetadataResult::TPtr UploadMetadataResult = nullptr;
+    TEvPrivate::TEvExportCompletionUploadResult::TPtr CompletionUploadResult = nullptr;
     TTxId CompletedTxId = InvalidTxId;
 
     explicit TTxProgress(TSelf* self, ui64 id)
@@ -432,21 +568,29 @@ struct TSchemeShard::TExport::TTxProgress: public TSchemeShard::TXxport::TTxBase
     {
     }
 
+    explicit TTxProgress(TSelf* self, TEvPrivate::TEvExportCompletionUploadResult::TPtr& ev)
+        : TXxport::TTxBase(self)
+        , CompletionUploadResult(ev)
+    {
+    }
+
     TTxType GetTxType() const override {
         return TXTYPE_EXPORT_PROGRESS;
     }
 
     bool DoExecute(TTransactionContext& txc, const TActorContext& ctx) override {
-        LOG_D("TExport::TTxProgress: DoExecute");
+        YDB_LOG_DEBUG("TExport::TTxProgress: DoExecute");
 
         if (AllocateResult) {
-            OnAllocateResult();
+            OnAllocateResult(txc);
         } else if (ModifyResult) {
             OnModifyResult(txc, ctx);
         } else if (SchemeUploadResult) {
-            OnSchemeUploadResult(txc);
+            OnSchemeUploadResult(txc, ctx);
         } else if (UploadMetadataResult) {
             OnUploadMetadataResult(txc, ctx);
+        } else if (CompletionUploadResult) {
+            OnCompletionUploadResult(txc, ctx);
         } else if (CompletedTxId) {
             OnNotifyResult(txc, ctx);
         } else {
@@ -457,42 +601,50 @@ struct TSchemeShard::TExport::TTxProgress: public TSchemeShard::TXxport::TTxBase
     }
 
     void DoComplete(const TActorContext&) override {
-        LOG_D("TExport::TTxProgress: DoComplete");
+        YDB_LOG_DEBUG("TExport::TTxProgress: DoComplete");
     }
 
 private:
     void MkDir(const TExportInfo& exportInfo, TTxId txId) {
-        LOG_I("TExport::TTxProgress: MkDir propose"
-            << ": info# " << exportInfo.ToString()
-            << ", txId# " << txId);
+        YDB_LOG_INFO("TExport::TTxProgress: MkDir propose",
+            {"info", exportInfo.ToString()},
+            {"txId", txId},
+        );
 
         Y_ABORT_UNLESS(exportInfo.WaitTxId == InvalidTxId);
         Send(Self->SelfId(), MkDirPropose(Self, txId, exportInfo));
     }
 
     void CopyTables(const TExportInfo& exportInfo, TTxId txId) {
-        LOG_I("TExport::TTxProgress: CopyTables propose"
-            << ": info# " << exportInfo.ToString()
-            << ", txId# " << txId);
+        YDB_LOG_INFO("TExport::TTxProgress: CopyTables propose",
+            {"info", exportInfo.ToString()},
+            {"txId", txId},
+        );
 
         Y_ABORT_UNLESS(exportInfo.WaitTxId == InvalidTxId);
         Send(Self->SelfId(), CopyTablesPropose(Self, txId, exportInfo));
     }
 
-    void TransferData(TExportInfo& exportInfo, ui32 itemIdx, TTxId txId) {
+    bool TransferData(TExportInfo& exportInfo, ui32 itemIdx, TTxId txId, TString& error) {
         Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
         auto& item = exportInfo.Items[itemIdx];
 
+        auto propose = BackupPropose(Self, txId, exportInfo, itemIdx, error);
+        if (!propose) {
+            return false;
+        }
+
         item.SubState = ESubState::Proposed;
 
-        LOG_I("TExport::TTxProgress: Backup propose"
-            << ": info# " << exportInfo.ToString()
-            << ", item# " << item.ToString(itemIdx)
-            << ", txId# " << txId
+        YDB_LOG_INFO("TExport::TTxProgress: Backup propose",
+            {"info", exportInfo.ToString()},
+            {"item", item.ToString(itemIdx)},
+            {"txId", txId},
         );
 
         Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
-        Send(Self->SelfId(), BackupPropose(Self, txId, exportInfo, itemIdx));
+        Send(Self->SelfId(), std::move(propose));
+        return true;
     }
 
     template <typename Func>
@@ -509,15 +661,50 @@ private:
         }
     }
 
-    bool FillExportMetadata(TExportInfo& exportInfo, TString& issues) {
+    bool RequiresSavedBackupTxId(TExportInfo& exportInfo, ui32 itemIdx) {
+        if (exportInfo.ShouldComputeTableChecksum(itemIdx)) {
+            return true;
+        }
         return DispatchByExportKind([&]<typename TSettings>() {
-            return FillExportMetadata<TSettings>(exportInfo, issues);
+            if constexpr (requires(const TSettings& settings) { settings.has_encryption_settings(); }) {
+                TSettings settings;
+                return !settings.ParseFromString(exportInfo.Settings)
+                    || !settings.compression().empty()
+                    || settings.has_encryption_settings();
+            }
+            return false;
         }, exportInfo);
     }
 
-    void UploadScheme(TExportInfo& exportInfo, ui32 itemIdx, const TActorContext& ctx) {
+    bool FillExportMetadata(TExportInfo& exportInfo, ui64 metadataBudget, TString& issues) {
+        return DispatchByExportKind([&]<typename TSettings>() {
+            return FillExportMetadata<TSettings>(exportInfo, metadataBudget, issues);
+        }, exportInfo);
+    }
+
+    void UploadSchemes(TExportInfo& exportInfo, const auto& itemIndices, const TActorContext& ctx) {
+        if (itemIndices.begin() == itemIndices.end()) {
+            return;
+        }
+
         DispatchByExportKind([&]<typename TSettings>() {
-            return UploadScheme<TSettings>(exportInfo, itemIdx, ctx);
+            const auto settings = ParseSettings<TSettings>(exportInfo.Settings);
+            for (ui32 itemIdx : itemIndices) {
+                auto& item = exportInfo.Items.at(itemIdx);
+                item.SubState = ESubState::Proposed;
+
+                YDB_LOG_INFO("TExport::TTxProgress: UploadScheme",
+                    {"info", exportInfo.ToString()},
+                    {"item", item.ToString(itemIdx)},
+                );
+
+                Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
+                if constexpr (!std::is_same_v<TSettings, Ydb::Export::ExportToYtSettings>) {
+                    if (IsPathTypeSchemeObject(item)) {
+                        UploadScheme(exportInfo, itemIdx, settings, ctx);
+                    }
+                }
+            }
         }, exportInfo);
     }
 
@@ -528,59 +715,47 @@ private:
     }
 
     template <typename TSettings>
-    void UploadScheme(TExportInfo& exportInfo, ui32 itemIdx, const TActorContext& ctx) {
-        Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
+    void UploadScheme(TExportInfo& exportInfo, ui32 itemIdx, const TSettings& exportSettings, const TActorContext& ctx) {
         auto& item = exportInfo.Items[itemIdx];
-        UploadScheme<Ydb::Export::ExportToYtSettings>(exportInfo, itemIdx, ctx); // Common code for all types of storage
+        const auto databaseRoot = CanonizePath(Self->RootPathElements);
 
-        if (IsPathTypeSchemeObject(item)) {
-            TSettings exportSettings;
-            Y_ABORT_UNLESS(exportSettings.ParseFromString(exportInfo.Settings));
-            const auto databaseRoot = CanonizePath(Self->RootPathElements);
+        NBackup::TMetadata metadata;
+        metadata.SetVersion(exportInfo.EnableChecksums ? 1 : 0);
+        metadata.SetEnablePermissions(exportInfo.EnablePermissions);
 
-            NBackup::TMetadata metadata;
-            metadata.SetVersion(exportInfo.EnableChecksums ? 1 : 0);
-            metadata.SetEnablePermissions(exportInfo.EnablePermissions);
-
-            TMaybe<NBackup::TEncryptionIV> iv;
-            if (exportSettings.has_encryption_settings()) {
-                iv = NBackup::TEncryptionIV::FromBinaryString(exportInfo.ExportMetadata.GetSchemaMapping(itemIdx).GetIV());
-            }
-
-            item.SchemeUploader = ctx.Register(CreateSchemeUploader(
-                Self->SelfId(), exportInfo.Id, itemIdx, item.SourcePathId,
-                exportSettings, databaseRoot, metadata.Serialize(),
-                exportInfo.EnablePermissions, exportInfo.EnableChecksums,
-                iv
-            ));
-            Self->RunningExportSchemeUploaders.emplace(item.SchemeUploader);
+        TMaybe<NBackup::TEncryptionIV> iv;
+        if (exportSettings.has_encryption_settings()) {
+            iv = NBackup::TEncryptionIV::FromBinaryString(exportInfo.ExportMetadata.GetSchemaMapping(itemIdx).GetIV());
         }
-    }
 
-    template <>
-    void UploadScheme<Ydb::Export::ExportToYtSettings>(TExportInfo& exportInfo, ui32 itemIdx, const TActorContext& ctx) {
-        Y_UNUSED(ctx);
-        Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
-        auto& item = exportInfo.Items[itemIdx];
+        if (item.SourcePathType == NKikimrSchemeOp::EPathTypeSecret) {
+            // Audit each secret separately.
+            AuditLogExportSecret(exportInfo, item.SourcePathName, Self);
+        }
 
-        item.SubState = ESubState::Proposed;
-
-        LOG_I("TExport::TTxProgress: UploadScheme"
-            << ": info# " << exportInfo.ToString()
-            << ", item# " << item.ToString(itemIdx)
-        );
-
-        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
+        item.SchemeUploader = ctx.Register(CreateSchemeUploader(
+            Self->SelfId(), exportInfo.Id, itemIdx, item.SourcePathId,
+            item.SourcePathType,
+            exportSettings, databaseRoot, std::move(metadata),
+            exportInfo.EnablePermissions, exportInfo.EnableChecksums,
+            iv
+        ));
+        Self->RunningExportSchemeUploaders.emplace(item.SchemeUploader);
     }
 
     template <typename TSettings>
-    bool FillExportMetadata(TExportInfo& exportInfo, TString& issues) {
+    bool FillExportMetadata(TExportInfo& exportInfo, ui64 metadataBudget, TString& issues) {
         TSettings exportSettings;
         Y_ABORT_UNLESS(exportSettings.ParseFromString(exportInfo.Settings));
 
         const TString& destination = GetCommonDestination(exportSettings);
         if (destination.empty()) { // No place to save backup metadata
             return true;
+        }
+
+        // Also validate operations persisted before this check was introduced.
+        if (!ValidateExportSourcePaths(exportSettings, CanonizePath(Self->RootPathElements), issues)) {
+            return false;
         }
 
         TString commonDestinationPrefix;
@@ -590,29 +765,25 @@ private:
             commonDestinationPrefix = NBackup::NormalizeExportPrefix(destination);
         }
 
+        NKikimrSchemeOp::TExportMetadata metadata;
         TMaybe<NBackup::TEncryptionIV> iv;
         if (exportSettings.has_encryption_settings()) {
             iv = NBackup::TEncryptionIV::Generate();
-            exportInfo.ExportMetadata.SetIV(iv->GetBinaryString());
-            exportInfo.ExportMetadata.SetEncryptionAlgorithm(NBackup::NormalizeEncryptionAlgorithmName(exportSettings.encryption_settings().encryption_algorithm()));
+            metadata.SetIV(iv->GetBinaryString());
+            metadata.SetEncryptionAlgorithm(NBackup::NormalizeEncryptionAlgorithmName(exportSettings.encryption_settings().encryption_algorithm()));
         }
 
         if (!exportSettings.compression().empty()) {
-            exportInfo.ExportMetadata.SetCompressionAlgorithm(exportSettings.compression());
+            metadata.SetCompressionAlgorithm(exportSettings.compression());
         }
 
         const TString sourcePathRoot = exportSettings.source_path().empty() ? CanonizePath(Self->RootPathElements) : CanonizePath(exportSettings.source_path());
 
         for (ui32 itemIndex = 1; itemIndex <= static_cast<ui32>(exportSettings.items_size()); ++itemIndex) {
             auto& exportItem = *exportSettings.mutable_items(itemIndex - 1);
-            NKikimrSchemeOp::TExportMetadata::TSchemaMappingItem& schemaMappingItem = *exportInfo.ExportMetadata.AddSchemaMapping();
+            NKikimrSchemeOp::TExportMetadata::TSchemaMappingItem& schemaMappingItem = *metadata.AddSchemaMapping();
 
-            // remove source path prefix
-            TString exportPath = CanonizePath(exportItem.source_path());
-            if (exportPath.StartsWith(sourcePathRoot)) {
-                exportPath = exportPath.substr(sourcePathRoot.size() + 1); // cut all prefix + '/'
-            }
-            exportPath = NBackup::NormalizeItemPath(exportPath); // Path without leading slash
+            const TString exportPath = GetExportObjectPath(CanonizePath(exportItem.source_path()), sourcePathRoot);
             schemaMappingItem.SetSourcePath(exportPath);
 
             TString destinationPrefix;
@@ -640,17 +811,54 @@ private:
                 schemaMappingItem.SetIV(NBackup::TEncryptionIV::Combine(*iv, NBackup::EBackupFileType::Metadata, itemIndex, 0).GetBinaryString());
             }
         }
+        if (iv && exportInfo.IncludeIndexData) {
+            for (ui32 indexIdx : xrange(exportInfo.Items.size())) {
+                const auto& indexItem = exportInfo.Items[indexIdx];
+                if (indexItem.ParentIdx != Max<ui32>()) {
+                    auto& parent = *metadata.MutableSchemaMapping(indexItem.ParentIdx);
+                    (*parent.MutableIndexIVs()->MutableIVs())[indexItem.SourcePathName] =
+                        MakeExportIndexItemIV(*iv, indexIdx).GetBinaryString();
+                }
+            }
+
+            bool hasIndexItems = false;
+            for (ui32 parentIdx : xrange(metadata.SchemaMappingSize())) {
+                auto& mapping = *metadata.MutableSchemaMapping(parentIdx);
+                if (!mapping.HasIndexIVs()) {
+                    continue;
+                }
+                hasIndexItems = true;
+                const auto& parentItem = exportInfo.Items.at(parentIdx);
+                auto& prefixes = *mapping.MutableIndexExportPrefixes();
+                const auto indexes = PrepareIndexExportMetadata(Self, parentItem.SourcePathId, true);
+                if (!indexes) {
+                    issues = indexes.GetErrorMessage();
+                    return false;
+                }
+                for (const auto& index : indexes.GetResult()) {
+                    if (mapping.GetIndexIVs().GetIVs().contains(index.ImplTablePrefix)) {
+                        auto& entry = *prefixes.AddIndexes();
+                        entry.SetImplTablePrefix(index.ImplTablePrefix);
+                        entry.SetExportPrefix(index.ExportPrefix);
+                    }
+                }
+            }
+            if (hasIndexItems && metadata.ByteSizeLong() + exportSettings.ByteSizeLong() >= metadataBudget) {
+                issues = "Encrypted index export metadata exceeds the maximum SchemeShard commit size";
+                return false;
+            }
+        }
         if (!exportSettings.SerializeToString(&exportInfo.Settings)) {
             issues = "Failed to serialize settings";
             return false;
         }
+        exportInfo.ExportMetadata.Swap(&metadata);
         return true;
     }
 
     template <>
-    bool FillExportMetadata<Ydb::Export::ExportToYtSettings>(TExportInfo& exportInfo, TString& issues) {
-        Y_UNUSED(exportInfo);
-        Y_UNUSED(issues);
+    bool FillExportMetadata<Ydb::Export::ExportToYtSettings>(TExportInfo& exportInfo, ui64 metadataBudget, TString& issues) {
+        Y_UNUSED(exportInfo, metadataBudget, issues);
         return true;
     }
 
@@ -690,9 +898,10 @@ private:
 
         exportInfo.State = EState::Cancellation;
 
-        LOG_I("TExport::TTxProgress: cancel backup's tx"
-            << ": info# " << exportInfo.ToString()
-            << ", item# " << item.ToString(itemIdx));
+        YDB_LOG_INFO("TExport::TTxProgress: cancel backup's tx",
+            {"info", exportInfo.ToString()},
+            {"item", item.ToString(itemIdx)},
+        );
 
         Send(Self->SelfId(), CancelPropose(exportInfo, item.WaitTxId), 0, exportInfo.Id);
         return true;
@@ -702,27 +911,30 @@ private:
         Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
         const auto& item = exportInfo.Items.at(itemIdx);
 
-        LOG_I("TExport::TTxProgress: Drop propose"
-            << ": info# " << exportInfo.ToString()
-            << ", item# " << item.ToString(itemIdx)
-            << ", txId# " << txId);
+        YDB_LOG_INFO("TExport::TTxProgress: Drop propose",
+            {"info", exportInfo.ToString()},
+            {"item", item.ToString(itemIdx)},
+            {"txId", txId},
+        );
 
         Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
         Send(Self->SelfId(), DropPropose(Self, txId, exportInfo, itemIdx));
     }
 
     void DropDir(const TExportInfo& exportInfo, TTxId txId) {
-        LOG_I("TExport::TTxProgress: Drop propose"
-            << ": info# " << exportInfo.ToString()
-            << ", txId# " << txId);
+        YDB_LOG_INFO("TExport::TTxProgress: Drop propose",
+            {"info", exportInfo.ToString()},
+            {"txId", txId},
+        );
 
         Y_ABORT_UNLESS(exportInfo.WaitTxId == InvalidTxId);
         Send(Self->SelfId(), DropPropose(Self, txId, exportInfo));
     }
 
     void AllocateTxId(const TExportInfo& exportInfo) {
-        LOG_I("TExport::TTxProgress: Allocate txId"
-            << ": info# " << exportInfo.ToString());
+        YDB_LOG_INFO("TExport::TTxProgress: Allocate txId",
+            {"info", exportInfo.ToString()},
+        );
 
         Y_ABORT_UNLESS(exportInfo.WaitTxId == InvalidTxId);
         Send(Self->TxAllocatorClient, new TEvTxAllocatorClient::TEvAllocate(), 0, exportInfo.Id);
@@ -734,9 +946,10 @@ private:
 
         item.SubState = ESubState::AllocateTxId;
 
-        LOG_I("TExport::TTxProgress: Allocate txId"
-            << ": info# " << exportInfo.ToString()
-            << ", item# " << item.ToString(itemIdx));
+        YDB_LOG_INFO("TExport::TTxProgress: Allocate txId",
+            {"info", exportInfo.ToString()},
+            {"item", item.ToString(itemIdx)},
+        );
 
         Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
         Send(Self->TxAllocatorClient, new TEvTxAllocatorClient::TEvAllocate(), 0, exportInfo.Id);
@@ -754,13 +967,175 @@ private:
         }
     }
 
+    void UploadCompletion(
+        TExportInfo& exportInfo,
+        ui32 itemIdx,
+        NIceDb::TNiceDb& db,
+        const TActorContext& ctx,
+        TStringBuf tableDigest = {})
+    {
+        const bool operationMarker = itemIdx == Max<ui32>();
+        auto& uploader = operationMarker
+            ? exportInfo.ExportMetadataUploader
+            : exportInfo.Items.at(itemIdx).SchemeUploader;
+
+        if (uploader) {
+            return;
+        }
+
+        const auto actor = CreateCompletionUploader(exportInfo, itemIdx, tableDigest);
+        if (!actor) {
+            auto& item = exportInfo.Items.at(itemIdx);
+            Self->TxIdToExport.erase(item.WaitTxId);
+            item.WaitTxId = InvalidTxId;
+            item.State = EState::Cancelled;
+            item.Issue = actor.GetErrorMessage();
+            Self->PersistExportItemState(db, exportInfo, itemIdx);
+            CancelAndPersistExport(Self->Exports.at(exportInfo.Id), itemIdx, "invalid index description", db);
+            return;
+        }
+
+        uploader = ctx.Register(actor.GetResult());
+        Self->RunningExportSchemeUploaders.emplace(uploader);
+        // Bootstrap waits for this event: no S3 request is issued before commit.
+        Send(uploader, new TEvents::TEvWakeup());
+    }
+
+    void CompleteTransfer(const TExportInfo::TPtr& exportInfo, NIceDb::TNiceDb& db) {
+        if (AppData()->FeatureFlags.GetEnableExportAutoDropping()) {
+            PrepareAutoDropping(Self, *exportInfo, db);
+        } else {
+            EndExport(exportInfo, EState::Done, db);
+        }
+    }
+
+    void MaybeFinishTransfer(const TExportInfo::TPtr& exportInfo, NIceDb::TNiceDb& db, const TActorContext& ctx) {
+        if (!AllOf(exportInfo->Items, &TExportInfo::TItem::IsDone)) {
+            return;
+        }
+
+        if (exportInfo->Kind == TExportInfo::EKind::S3) {
+            UploadCompletion(*exportInfo, Max<ui32>(), db, ctx);
+        } else {
+            CompleteTransfer(exportInfo, db);
+        }
+    }
+
+    struct TCompletionChecksum {
+        TString Json;
+        TMaybe<NBackup::TEncryptionIV> IV;
+    };
+
+    TCompletionChecksum BuildCompletionChecksum(
+        const TExportInfo& exportInfo,
+        ui32 itemIdx,
+        TStringBuf tableDigest)
+    {
+        if (tableDigest.empty()) {
+            return {};
+        }
+
+        const auto digest = NYql::NDigest::TState::Deserialize(tableDigest);
+        TCompletionChecksum checksum;
+        checksum.Json = NBackup::SerializeTableChecksumFile(ToTableChecksum(digest));
+        if (const auto iv = GetExportItemIV(exportInfo, itemIdx); iv) {
+            checksum.IV = NBackup::TEncryptionIV::FromBinaryString(iv);
+        }
+        return checksum;
+    }
+
+    TConclusion<NActors::IActor*> CreateCompletionUploader(
+        const TExportInfo& exportInfo,
+        ui32 itemIdx,
+        TStringBuf tableDigest)
+    {
+        const auto [checksumJson, iv] = BuildCompletionChecksum(exportInfo, itemIdx, tableDigest);
+        if (exportInfo.Kind == TExportInfo::EKind::FS) {
+            Ydb::Export::ExportToFsSettings settings;
+            Y_ABORT_UNLESS(settings.ParseFromString(exportInfo.Settings));
+            const auto destination =
+                ExportItemDestinationPrefix(Self, exportInfo, itemIdx, settings);
+            if (!destination) {
+                return destination.GetError();
+            }
+            const TString prefix = CanonizePath(
+                TStringBuilder() << settings.base_path() << '/' << destination.GetResult());
+            return CreateExportCompletionUploader(
+                Self->SelfId(), exportInfo.Id, itemIdx, settings, prefix, checksumJson,
+                exportInfo.EnableChecksums, iv);
+        }
+
+        Ydb::Export::ExportToS3Settings settings;
+        Y_ABORT_UNLESS(settings.ParseFromString(exportInfo.Settings));
+        const auto prefix = itemIdx == Max<ui32>()
+            ? TConclusion<TString>(NBackup::GetExportCompletionPrefix(settings))
+            : ExportItemDestinationPrefix(Self, exportInfo, itemIdx, settings);
+        if (!prefix) {
+            return prefix.GetError();
+        }
+        return CreateExportCompletionUploader(
+            Self->SelfId(), exportInfo.Id, itemIdx, settings, prefix.GetResult(), checksumJson,
+            exportInfo.EnableChecksums, iv);
+    }
+
+    void OnCompletionUploadResult(TTransactionContext& txc, const TActorContext& ctx) {
+        const auto& result = *CompletionUploadResult->Get();
+        auto exportInfo = Self->Exports.Value(result.ExportId, nullptr);
+        if (!exportInfo || !exportInfo->IsWorking()) {
+            return;
+        }
+
+        const bool operationMarker = result.ItemIdx == Max<ui32>();
+        if (!operationMarker && result.ItemIdx >= exportInfo->Items.size()) {
+            return;
+        }
+
+        auto& uploader = operationMarker
+            ? exportInfo->ExportMetadataUploader
+            : exportInfo->Items.at(result.ItemIdx).SchemeUploader;
+        if (!uploader || uploader != CompletionUploadResult->Sender) {
+            return;
+        }
+
+        Self->RunningExportSchemeUploaders.erase(std::exchange(uploader, {}));
+
+        NIceDb::TNiceDb db(txc.DB);
+        if (operationMarker) {
+            if (!result.Success) {
+                exportInfo->Issue = result.Error;
+                EndExport(exportInfo, EState::Cancelled, db);
+            } else {
+                CompleteTransfer(exportInfo, db);
+            }
+            return;
+        }
+
+        auto& item = exportInfo->Items.at(result.ItemIdx);
+        if (item.State != EState::Transferring) {
+            return;
+        }
+
+        Self->TxIdToExport.erase(item.WaitTxId);
+        item.WaitTxId = InvalidTxId;
+        item.State = result.Success ? EState::Done : EState::Cancelled;
+        item.Issue = result.Error;
+        Self->PersistExportItemState(db, *exportInfo, result.ItemIdx);
+
+        if (!result.Success) {
+            CancelAndPersistExport(exportInfo, result.ItemIdx, "unsuccessful completion marker upload", db);
+        } else {
+            MaybeFinishTransfer(exportInfo, db, ctx);
+        }
+    }
+
     void SubscribeTx(TTxId txId) {
         Send(Self->SelfId(), new TEvSchemeShard::TEvNotifyTxCompletion(ui64(txId)));
     }
 
     void SubscribeTx(const TExportInfo& exportInfo) {
-        LOG_I("TExport::TTxProgress: Wait for completion"
-            << ": info# " << exportInfo.ToString());
+        YDB_LOG_INFO("TExport::TTxProgress: Wait for completion",
+            {"info", exportInfo.ToString()},
+        );
 
         Y_ABORT_UNLESS(exportInfo.WaitTxId != InvalidTxId);
         SubscribeTx(exportInfo.WaitTxId);
@@ -772,9 +1147,10 @@ private:
 
         item.SubState = ESubState::Subscribed;
 
-        LOG_I("TExport::TTxProgress: Wait for completion"
-            << ": info# " << exportInfo.ToString()
-            << ", item# " << item.ToString(itemIdx));
+        YDB_LOG_INFO("TExport::TTxProgress: Wait for completion",
+            {"info", exportInfo.ToString()},
+            {"item", item.ToString(itemIdx)},
+        );
 
         Y_ABORT_UNLESS(item.WaitTxId != InvalidTxId);
         SubscribeTx(item.WaitTxId);
@@ -840,20 +1216,18 @@ private:
         return path->LastTxId;
     }
 
-    void KillChildActors(TExportInfo::TItem& item) {
-        if (auto schemeUploader = std::exchange(item.SchemeUploader, {})) {
-            Send(schemeUploader, new TEvents::TEvPoisonPill());
-            Self->RunningExportSchemeUploaders.erase(schemeUploader);
-        }
-    }
-
-    void Cancel(TExportInfo& exportInfo, ui32 itemIdx, TStringBuf marker) {
+    void Cancel(TExportInfo& exportInfo, ui32 itemIdx, TStringBuf marker, NIceDb::TNiceDb& db) {
         Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
         const auto& item = exportInfo.Items.at(itemIdx);
 
-        LOG_N("TExport::TTxProgress: " << marker << ", cancelling"
-            << ", info# " << exportInfo.ToString()
-            << ", item# " << item.ToString(itemIdx));
+        if (exportInfo.Issue.empty()) {
+            exportInfo.Issue = item.Issue;
+        }
+
+        YDB_LOG_NOTICE(TStringBuilder() << "TExport::TTxProgress: " << marker << ", cancelling",
+            {"info", exportInfo.ToString()},
+            {"item", item.ToString(itemIdx)},
+        );
 
         exportInfo.State = EState::Cancelled;
 
@@ -863,7 +1237,7 @@ private:
         }
 
         for (ui32 i : xrange(exportInfo.Items.size())) {
-            KillChildActors(exportInfo.Items[i]);
+            CancelExportItemPublication(db, exportInfo, i);
             if (i == itemIdx) {
                 continue;
             }
@@ -880,7 +1254,26 @@ private:
         }
     }
 
-    TMaybe<TString> GetIssues(const TExportInfo& exportInfo, TTxId backupTxId, ui32 itemIdx) {
+    void PersistExportStateAndNotify(const TExportInfo::TPtr& exportInfo, NIceDb::TNiceDb& db) {
+        Self->PersistExportState(db, *exportInfo);
+        Self->EraseEncryptionKey(db, *exportInfo);
+        SendNotificationsIfFinished(exportInfo);
+    }
+
+    void CancelAndPersistExport(const TExportInfo::TPtr& exportInfo, ui32 itemIdx, TStringBuf marker, NIceDb::TNiceDb& db) {
+        Cancel(*exportInfo, itemIdx, marker, db);
+        PersistExportStateAndNotify(exportInfo, db);
+        if (exportInfo->IsFinished()) {
+            AuditLogExportEnd(*exportInfo, Self);
+        }
+    }
+
+    TMaybe<TString> GetIssues(
+        const TExportInfo& exportInfo,
+        TTxId backupTxId,
+        ui32 itemIdx,
+        TStringBuf* tableDigest)
+    {
         Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
         const auto& item = exportInfo.Items[itemIdx];
 
@@ -891,7 +1284,7 @@ private:
             }
 
             TColumnTableInfo::TPtr table = Self->ColumnTables.at(itemPathId).GetPtr();
-            return GetIssues(table, itemPathId, backupTxId);
+            return GetIssues(table, itemPathId, backupTxId, tableDigest);
         }
 
         if (!Self->Tables.contains(itemPathId)) {
@@ -899,24 +1292,32 @@ private:
         }
 
         TTableInfo::TPtr table = Self->Tables.at(itemPathId);
-        return GetIssues(table, itemPathId, backupTxId);
+        return GetIssues(table, itemPathId, backupTxId, tableDigest);
     }
 
     template <typename TTable>
-    TMaybe<TString> GetIssues(const TTable& table, const TPathId& itemPathId, TTxId backupTxId) {
-        if (!table->BackupHistory.contains(backupTxId)) {
+    TMaybe<TString> GetIssues(
+        const TTable& table,
+        const TPathId& itemPathId,
+        TTxId backupTxId,
+        TStringBuf* tableDigest)
+    {
+        const auto* result = table->BackupHistory.FindPtr(backupTxId);
+        if (!result) {
             return TStringBuilder() << "Cannot find backup: " << backupTxId << " for table: " << itemPathId;
         }
 
-        const auto& result = table->BackupHistory.at(backupTxId);
-        if (result.TotalShardCount == result.SuccessShardCount) {
+        if (result->TotalShardCount == result->SuccessShardCount) {
+            if (tableDigest) {
+                *tableDigest = result->TableDigest;
+            }
             return Nothing();
         }
 
         TStringBuilder output;
         bool first = true;
 
-        for (const auto& [shardId, status] : result.ShardStatuses) {
+        for (const auto& [shardId, status] : result->ShardStatuses) {
             if (status.Success) {
                 continue;
             }
@@ -941,8 +1342,9 @@ private:
         Y_ABORT_UNLESS(Self->Exports.contains(Id));
         TExportInfo::TPtr exportInfo = Self->Exports.at(Id);
 
-        LOG_D("TExport::TTxProgress: Resume"
-            << ": id# " << Id);
+        YDB_LOG_DEBUG("TExport::TTxProgress: Resume",
+            {"id", Id},
+        );
 
         NIceDb::TNiceDb db(txc.DB);
 
@@ -961,20 +1363,31 @@ private:
             break;
 
         case EState::Transferring: {
+            const bool allItemsDone = AllOf(exportInfo->Items, &TExportInfo::TItem::IsDone);
+            if (exportInfo->Kind == TExportInfo::EKind::S3 && allItemsDone) {
+                UploadCompletion(*exportInfo, Max<ui32>(), db, ctx);
+                break;
+            }
+            TVector<ui32> schemeItems;
             TDeque<ui32> pendingTables;
             for (ui32 itemIdx : xrange(exportInfo->Items.size())) {
                 const auto& item = exportInfo->Items.at(itemIdx);
+
+                if (item.State == EState::Done || item.State == EState::Cancelled) {
+                    continue;
+                }
 
                 if (item.WaitTxId == InvalidTxId) {
                     if (IsPathTypeTransferrable(item) && item.State <= EState::Transferring) {
                         pendingTables.emplace_back(itemIdx);
                     } else {
-                        UploadScheme(*exportInfo, itemIdx, ctx);
+                        schemeItems.push_back(itemIdx);
                     }
                 } else {
                     SubscribeTx(*exportInfo, itemIdx);
                 }
             }
+            UploadSchemes(*exportInfo, schemeItems, ctx);
             exportInfo->PendingItems = std::move(pendingTables);
             for (ui32 itemIdx : exportInfo->PendingItems) {
                 AllocateTxId(*exportInfo, itemIdx);
@@ -1010,9 +1423,7 @@ private:
                 exportInfo->EndTime = TAppData::TimeProvider->Now();
             }
 
-            Self->PersistExportState(db, *exportInfo);
-            Self->EraseEncryptionKey(db, *exportInfo);
-            SendNotificationsIfFinished(exportInfo);
+            PersistExportStateAndNotify(exportInfo, db);
             break;
 
         case EState::AutoDropping:
@@ -1050,25 +1461,25 @@ private:
         exportInfo->State = finalState;
         exportInfo->EndTime = TAppData::TimeProvider->Now();
 
-        Self->PersistExportState(db, *exportInfo);
-        Self->EraseEncryptionKey(db, *exportInfo);
-        SendNotificationsIfFinished(exportInfo);
+        PersistExportStateAndNotify(exportInfo, db);
         AuditLogExportEnd(*exportInfo, Self);
     }
 
-    void OnAllocateResult() {
+    void OnAllocateResult(TTransactionContext& txc) {
         Y_ABORT_UNLESS(AllocateResult);
 
         const auto txId = TTxId(AllocateResult->Get()->TxIds.front());
         const ui64 id = AllocateResult->Cookie;
 
-        LOG_D("TExport::TTxProgress: OnAllocateResult"
-            << ": txId# " << txId
-            << ", id# " << id);
+        YDB_LOG_DEBUG("TExport::TTxProgress: OnAllocateResult",
+            {"txId", txId},
+            {"id", id},
+        );
 
         if (!Self->Exports.contains(id)) {
-            LOG_E("TExport::TTxProgress: OnAllocateResult received unknown id"
-                << ": id# " << id);
+            YDB_LOG_ERROR("TExport::TTxProgress: OnAllocateResult received unknown id",
+                {"id", id},
+            );
             return;
         }
 
@@ -1090,12 +1501,21 @@ private:
             }
             itemIdx = PopFront(exportInfo->PendingItems);
             if (IsPathTypeTransferrable(exportInfo->Items.at(itemIdx))) {
-                TransferData(*exportInfo, itemIdx, txId);
+                TString error;
+                if (!TransferData(*exportInfo, itemIdx, txId, error)) {
+                    NIceDb::TNiceDb db(txc.DB);
+                    auto& item = exportInfo->Items.at(itemIdx);
+                    item.State = EState::Cancelled;
+                    item.Issue = std::move(error);
+                    Self->PersistExportItemState(db, *exportInfo, itemIdx);
+                    CancelAndPersistExport(exportInfo, itemIdx, "cannot prepare backup proposal", db);
+                    return;
+                }
             } else {
-                LOG_W("TExport::TTxProgress: OnAllocateResult allocated a needless txId for an item transferring"
-                    << ": id# " << id
-                    << ", itemIdx# " << itemIdx
-                    << ", type# " << exportInfo->Items.at(itemIdx).SourcePathType
+                YDB_LOG_WARN("TExport::TTxProgress: OnAllocateResult allocated a needless txId for an item transferring",
+                    {"id", id},
+                    {"itemIdx", itemIdx},
+                    {"type", exportInfo->Items.at(itemIdx).SourcePathType},
                 );
                 return;
             }
@@ -1123,15 +1543,19 @@ private:
         Y_ABORT_UNLESS(ModifyResult);
         const auto& record = ModifyResult->Get()->Record;
 
-        LOG_D("TExport::TTxProgress: OnModifyResult"
-            << ": txId# " << record.GetTxId()
-            << ", status# " << record.GetStatus());
-        LOG_T("Message:\n" << record.ShortDebugString());
+        YDB_LOG_DEBUG("TExport::TTxProgress: OnModifyResult",
+            {"txId", record.GetTxId()},
+            {"status", record.GetStatus()},
+        );
+        YDB_LOG_TRACE("Message",
+            {"message", record.ShortDebugString()},
+        );
 
         auto txId = TTxId(record.GetTxId());
         if (!Self->TxIdToExport.contains(txId)) {
-            LOG_E("TExport::TTxProgress: OnModifyResult received unknown txId"
-                << ": txId# " << txId);
+            YDB_LOG_ERROR("TExport::TTxProgress: OnModifyResult received unknown txId",
+                {"txId", txId},
+            );
             return;
         }
 
@@ -1139,8 +1563,9 @@ private:
         ui32 itemIdx;
         std::tie(id, itemIdx) = Self->TxIdToExport.at(txId);
         if (!Self->Exports.contains(id)) {
-            LOG_E("TExport::TTxProgress: OnModifyResult received unknown id"
-                << ": id# " << id);
+            YDB_LOG_ERROR("TExport::TTxProgress: OnModifyResult received unknown id",
+                {"id", id},
+            );
             return;
         }
 
@@ -1171,6 +1596,11 @@ private:
             case EState::Transferring:
                 if (isMultipleMods) {
                     txId = GetActiveBackupTxId(*exportInfo, itemIdx);
+                    if (RequiresSavedBackupTxId(*exportInfo, itemIdx)
+                        && txId != exportInfo->Items.at(itemIdx).WaitTxId)
+                    {
+                        txId = InvalidTxId;
+                    }
                 }
                 break;
 
@@ -1219,7 +1649,7 @@ private:
                         return;
                     }
 
-                    Cancel(*exportInfo, itemIdx, "unhappy propose");
+                    Cancel(*exportInfo, itemIdx, "unhappy propose", db);
                     Self->EraseEncryptionKey(db, *exportInfo);
                 } else {
                     if (!exportInfo->IsInProgress()) {
@@ -1312,39 +1742,40 @@ private:
             return; // no need to wait notification
         }
 
-        LOG_I("TExport::TTxProgress: Wait for completion"
-            << ": info# " << exportInfo->ToString()
-            << ", itemIdx# " << itemIdx
-            << ", txId# " << txId);
+        YDB_LOG_INFO("TExport::TTxProgress: Wait for completion",
+            {"info", exportInfo->ToString()},
+            {"itemIdx", itemIdx},
+            {"txId", txId},
+        );
         SubscribeTx(txId);
     }
 
-    void OnSchemeUploadResult(TTransactionContext& txc) {
+    void OnSchemeUploadResult(TTransactionContext& txc, const TActorContext& ctx) {
         Y_ABORT_UNLESS(SchemeUploadResult);
         const auto& result = *SchemeUploadResult.Get()->Get();
 
-        LOG_D("TExport::TTxProgress: OnSchemeUploadResult"
-            << ": id# " << result.ExportId
-            << ", itemIdx# " << result.ItemIdx
-            << ", success# " << result.Success
-            << ", error# " << result.Error
+        YDB_LOG_DEBUG("TExport::TTxProgress: OnSchemeUploadResult",
+            {"id", result.ExportId},
+            {"itemIdx", result.ItemIdx},
+            {"success", result.Success},
+            {"error", result.Error},
         );
 
         const auto exportId = result.ExportId;
         auto exportInfo = Self->Exports.Value(exportId, nullptr);
         if (!exportInfo) {
-            LOG_E("TExport::TTxProgress: OnSchemeUploadResult received unknown export id"
-                << ": id# " << exportId
+            YDB_LOG_ERROR("TExport::TTxProgress: OnSchemeUploadResult received unknown export id",
+                {"id", exportId},
             );
             return;
         }
 
         ui32 itemIdx = result.ItemIdx;
         if (itemIdx >= exportInfo->Items.size()) {
-            LOG_E("TExport::TTxProgress: OnSchemeUploadResult item index out of range"
-                << ": id# " << exportId
-                << ", item index# " << itemIdx
-                << ", number of items# " << exportInfo->Items.size()
+            YDB_LOG_ERROR("TExport::TTxProgress: OnSchemeUploadResult item index out of range",
+                {"id", exportId},
+                {"itemIdx", itemIdx},
+                {"itemsCount", exportInfo->Items.size()},
             );
             return;
         }
@@ -1352,6 +1783,9 @@ private:
         NIceDb::TNiceDb db(txc.DB);
 
         auto& item = exportInfo->Items[itemIdx];
+        if (!item.SchemeUploader || item.SchemeUploader != SchemeUploadResult->Sender) {
+            return;
+        }
         Self->RunningExportSchemeUploaders.erase(std::exchange(item.SchemeUploader, {}));
 
         if (!result.Success) {
@@ -1363,24 +1797,16 @@ private:
                 return;
             }
 
-            Cancel(*exportInfo, itemIdx, "unsuccessful scheme upload");
+            Cancel(*exportInfo, itemIdx, "unsuccessful scheme upload", db);
 
-            Self->PersistExportState(db, *exportInfo);
-            Self->EraseEncryptionKey(db, *exportInfo);
-            return SendNotificationsIfFinished(exportInfo);
+            return PersistExportStateAndNotify(exportInfo, db);
         }
 
         if (exportInfo->State == EState::Transferring) {
             item.State = EState::Done;
             Self->PersistExportItemState(db, *exportInfo, itemIdx);
 
-            if (AllOf(exportInfo->Items, &TExportInfo::TItem::IsDone)) {
-                if (!AppData()->FeatureFlags.GetEnableExportAutoDropping()) {
-                    EndExport(exportInfo, EState::Done, db);
-                } else {
-                    PrepareAutoDropping(Self, *exportInfo, db);
-                }
-            }
+            MaybeFinishTransfer(exportInfo, db, ctx);
         } else if (exportInfo->State == EState::Cancellation) {
             item.State = EState::Cancelled;
             Self->PersistExportItemState(db, *exportInfo, itemIdx);
@@ -1398,17 +1824,17 @@ private:
         Y_ABORT_UNLESS(UploadMetadataResult);
         const auto& result = *UploadMetadataResult.Get()->Get();
 
-        LOG_D("TExport::TTxProgress: OnUploadMetadataResult"
-            << ": id# " << result.ExportId
-            << ", success# " << result.Success
-            << ", error# " << result.Error
+        YDB_LOG_DEBUG("TExport::TTxProgress: OnUploadMetadataResult",
+            {"id", result.ExportId},
+            {"success", result.Success},
+            {"error", result.Error},
         );
 
         const auto exportId = result.ExportId;
         auto exportInfo = Self->Exports.Value(exportId, nullptr);
         if (!exportInfo) {
-            LOG_E("TExport::TTxProgress: OnUploadMetadataResult received unknown export id"
-                << ": id# " << exportId
+            YDB_LOG_ERROR("TExport::TTxProgress: OnUploadMetadataResult received unknown export id",
+                {"id", exportId},
             );
             return;
         }
@@ -1416,10 +1842,11 @@ private:
         Self->RunningExportSchemeUploaders.erase(std::exchange(exportInfo->ExportMetadataUploader, {}));
 
         if (!exportInfo->IsInProgress()) {
-            LOG_D("TExport::TTxProgress: IsInProgress"
-                << ": id# " << result.ExportId
-                << ", success# " << result.Success
-                << ", error# " << result.Error);
+            YDB_LOG_DEBUG("TExport::TTxProgress: IsInProgress",
+                {"id", result.ExportId},
+                {"success", result.Success},
+                {"error", result.Error},
+            );
             return;
         }
 
@@ -1430,9 +1857,7 @@ private:
             exportInfo->EndTime = TAppData::TimeProvider->Now();
             exportInfo->Issue = result.Error;
 
-            Self->PersistExportState(db, *exportInfo);
-            Self->EraseEncryptionKey(db, *exportInfo);
-            return SendNotificationsIfFinished(exportInfo);
+            return PersistExportStateAndNotify(exportInfo, db);
         }
 
         Y_ABORT_UNLESS(exportInfo->State == EState::UploadExportMetadata);
@@ -1444,9 +1869,8 @@ private:
             for (ui32 i : xrange(exportInfo->Items.size())) {
                 exportInfo->Items[i].State = EState::Transferring;
                 Self->PersistExportItemState(db, *exportInfo, i);
-
-                UploadScheme(*exportInfo, i, ctx);
             }
+            UploadSchemes(*exportInfo, xrange(exportInfo->Items.size()), ctx);
 
             exportInfo->State = EState::Transferring;
             exportInfo->PendingItems.clear();
@@ -1457,13 +1881,15 @@ private:
 
     void OnNotifyResult(TTransactionContext& txc, const TActorContext& ctx) {
         Y_ABORT_UNLESS(CompletedTxId);
-        LOG_D("TExport::TTxProgress: OnNotifyResult"
-            << ": txId# " << CompletedTxId);
+        YDB_LOG_DEBUG("TExport::TTxProgress: OnNotifyResult",
+            {"txId", CompletedTxId},
+        );
 
         const auto txId = CompletedTxId;
         if (!Self->TxIdToExport.contains(txId) && !Self->TxIdToDependentExport.contains(txId)) {
-            LOG_E("TExport::TTxProgress: OnNotifyResult received unknown txId"
-                << ": txId# " << txId);
+            YDB_LOG_ERROR("TExport::TTxProgress: OnNotifyResult received unknown txId",
+                {"txId", txId},
+            );
             return;
         }
 
@@ -1486,14 +1912,16 @@ private:
     }
 
     void OnNotifyResult(TTxId txId, ui64 id, ui32 itemIdx, TTransactionContext& txc, const TActorContext& ctx) {
-        LOG_D("TExport::TTxProgress: OnNotifyResult"
-            << ": txId# " << txId
-            << ", id# " << id
-            << ", itemIdx# " << itemIdx);
+        YDB_LOG_DEBUG("TExport::TTxProgress: OnNotifyResult",
+            {"txId", txId},
+            {"id", id},
+            {"itemIdx", itemIdx},
+        );
 
         if (!Self->Exports.contains(id)) {
-            LOG_E("TExport::TTxProgress: OnNotifyResult received unknown id"
-                << ": id# " << id);
+            YDB_LOG_ERROR("TExport::TTxProgress: OnNotifyResult received unknown id",
+                {"id", id},
+            );
             return;
         }
 
@@ -1505,7 +1933,10 @@ private:
             exportInfo->WaitTxId = InvalidTxId;
 
             const bool supportExportFiltering = NBackup::IsExportFilteringEnabled(*AppData());
-            if (TString issues; supportExportFiltering && !FillExportMetadata(*exportInfo, issues)) {
+            // Leave the same 1 MiB margin as IsCommitRedoSizeOverLimit for the remaining writes.
+            const ui64 limit = (ui64(Self->MaxCommitRedoMB) - 1) << 20;
+            const ui64 metadataBudget = limit - Min<ui64>(limit, txc.DB.GetCommitRedoBytes());
+            if (TString issues; supportExportFiltering && !FillExportMetadata(*exportInfo, metadataBudget, issues)) {
                 exportInfo->State = EState::Cancelled;
                 exportInfo->EndTime = TAppData::TimeProvider->Now();
                 exportInfo->Issue = issues;
@@ -1526,9 +1957,8 @@ private:
                 for (ui32 i : xrange(exportInfo->Items.size())) {
                     exportInfo->Items[i].State = EState::Transferring;
                     Self->PersistExportItemState(db, *exportInfo, i);
-
-                    UploadScheme(*exportInfo, i, ctx);
                 }
+                UploadSchemes(*exportInfo, xrange(exportInfo->Items.size()), ctx);
 
                 exportInfo->State = EState::Transferring;
                 exportInfo->PendingItems.clear();
@@ -1547,6 +1977,7 @@ private:
 
             exportInfo->State = EState::Transferring;
             exportInfo->WaitTxId = InvalidTxId;
+            TVector<ui32> schemeItems;
             TDeque<ui32> tables;
             for (ui32 itemIdx : xrange(exportInfo->Items.size())) {
                 auto& item = exportInfo->Items[itemIdx];
@@ -1556,9 +1987,10 @@ private:
                 if (IsPathTypeTransferrable(item)) {
                     tables.emplace_back(itemIdx);
                 } else {
-                    UploadScheme(*exportInfo, itemIdx, ctx);
+                    schemeItems.push_back(itemIdx);
                 }
             }
+            UploadSchemes(*exportInfo, schemeItems, ctx);
             exportInfo->PendingItems = std::move(tables);
             for (ui32 itemIdx : exportInfo->PendingItems) {
                 AllocateTxId(*exportInfo, itemIdx);
@@ -1570,30 +2002,50 @@ private:
             Y_ABORT_UNLESS(itemIdx < exportInfo->Items.size());
             auto& item = exportInfo->Items.at(itemIdx);
 
+            if (item.State != EState::Transferring) {
+                return;
+            }
+
+            const bool needsTableChecksum = exportInfo->ShouldComputeTableChecksum(itemIdx);
+            const bool needsCompletionUpload =
+                exportInfo->Kind == TExportInfo::EKind::S3 || needsTableChecksum;
+            TStringBuf tableDigest;
+            if (IsPathTypeTransferrable(item)) {
+                const auto issue = item.Issue
+                    ? TMaybe<TString>(item.Issue)
+                    : GetIssues(
+                          *exportInfo, txId, itemIdx, needsTableChecksum ? &tableDigest : nullptr);
+                if (issue) {
+                    item.State = needsCompletionUpload ? EState::Cancelled : EState::Done;
+                    item.WaitTxId = InvalidTxId;
+                    item.Issue = *issue;
+                    Self->PersistExportItemState(db, *exportInfo, itemIdx);
+                    CancelAndPersistExport(exportInfo, itemIdx, "issues during backing up", db);
+                    return;
+                }
+            }
+
+            if (needsTableChecksum && (item.WaitTxId != txId || tableDigest.empty())) {
+                item.Issue = "table checksum result unavailable";
+                item.State = EState::Cancelled;
+                item.WaitTxId = InvalidTxId;
+                Self->PersistExportItemState(db, *exportInfo, itemIdx);
+                CancelAndPersistExport(exportInfo, itemIdx, "table checksum export failed", db);
+                return;
+            }
+
+            if (needsCompletionUpload) {
+                // Keep the durable backup tx id until the marker is acknowledged.
+                // Recovery can recheck BackupHistory and safely repeat the PUT.
+                UploadCompletion(*exportInfo, itemIdx, db, ctx, tableDigest);
+                return;
+            }
+
             item.State = EState::Done;
             item.WaitTxId = InvalidTxId;
-
-            bool itemHasIssues = false;
-            if (IsPathTypeTransferrable(item)) {
-                if (const auto issue = GetIssues(*exportInfo, txId, itemIdx)) {
-                    item.Issue = *issue;
-                    Cancel(*exportInfo, itemIdx, "issues during backing up");
-                    Self->EraseEncryptionKey(db, *exportInfo);
-                    itemHasIssues = true;
-                }
-            }
-            if (!itemHasIssues && AllOf(exportInfo->Items, &TExportInfo::TItem::IsDone)) {
-                if (!AppData()->FeatureFlags.GetEnableExportAutoDropping()) {
-                    exportInfo->State = EState::Done;
-                    exportInfo->EndTime = TAppData::TimeProvider->Now();
-                    Self->EraseEncryptionKey(db, *exportInfo);
-                } else {
-                    PrepareAutoDropping(Self, *exportInfo, db);
-                }
-            }
-
             Self->PersistExportItemState(db, *exportInfo, itemIdx);
-            break;
+            MaybeFinishTransfer(exportInfo, db, ctx);
+            return;
         }
 
         case EState::AutoDropping:
@@ -1658,9 +2110,15 @@ ITransaction* TSchemeShard::CreateTxProgressExport(TEvPrivate::TEvExportUploadMe
     return new TExport::TTxProgress(this, ev);
 }
 
+ITransaction* TSchemeShard::CreateTxProgressExport(TEvPrivate::TEvExportCompletionUploadResult::TPtr& ev) {
+    return new TExport::TTxProgress(this, ev);
+}
+
 ITransaction* TSchemeShard::CreateTxProgressExport(TTxId completedTxId) {
     return new TExport::TTxProgress(this, completedTxId);
 }
 
 } // NSchemeShard
 } // NKikimr
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

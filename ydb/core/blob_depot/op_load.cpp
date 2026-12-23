@@ -1,5 +1,6 @@
 #include "blob_depot_tablet.h"
 #include "schema.h"
+#include "s3.h"
 #include "blocks.h"
 #include "data.h"
 #include "garbage_collection.h"
@@ -37,7 +38,18 @@ namespace NKikimr::NBlobDepot {
                         if (table.HaveValue<Schema::Config::ConfigProtobuf>()) {
                             Self->Configured = Self->Config.ParseFromString(table.GetValue<Schema::Config::ConfigProtobuf>());
                             Y_ABORT_UNLESS(Self->Configured);
+                            Self->RecommissionConfigGeneration = Self->Config.GetRecommissionGeneration();
+                            if (Self->RecommissionConfigGeneration && !Self->Config.GetCancelRecommission() &&
+                                    !Self->Config.GetPrepareRecommission()) {
+                                Self->RecommissionSealed = Self->RecommissionConfigGeneration ==
+                                    table.GetValueOrDefault<Schema::Config::RecommissionedGeneration>();
+                                Self->RecommissionClosing = Self->RecommissionSealed;
+                            }
                         }
+                        auto& s3 = *Self->S3Manager;
+                        s3.SetNumPutWatches(table.GetValueOrDefault<Schema::Config::NumPutWatches>());
+                        s3.NextOrphanScan = table.GetValueOrDefault<Schema::Config::NextOrphanScan>();
+                        s3.ScanMarker = table.GetValueOrDefault<Schema::Config::OrphanScanMarker>();
                         Self->DecommitState = table.GetValueOrDefault<Schema::Config::DecommitState>();
                         if (table.HaveValue<Schema::Config::AssimilatorState>()) {
                             Self->AssimilatorState.emplace(table.GetValue<Schema::Config::AssimilatorState>());
@@ -57,8 +69,9 @@ namespace NKikimr::NBlobDepot {
                     while (table.IsValid()) {
                         Self->BlocksManager->AddBlockOnLoad(
                             table.GetValue<Schema::Blocks::TabletId>(),
-                            table.GetValue<Schema::Blocks::BlockedGeneration>(),
-                            table.GetValue<Schema::Blocks::IssuerGuid>()
+                            table.GetValueOrDefault<Schema::Blocks::BlockedGeneration>(),
+                            table.GetValueOrDefault<Schema::Blocks::IssuerGuid>(),
+                            table.GetValueOrDefault<Schema::Blocks::Version>()
                         );
                         if (!table.Next()) {
                             return false;
@@ -128,6 +141,8 @@ namespace NKikimr::NBlobDepot {
                 Self->OnUpdateDecommitState();
 
                 if (Self->Configured) {
+                    // We cannot identify holders of leases granted before this tablet restarted.
+                    Self->UntrackedBlockLeaseUntil = TActivationContext::Monotonic() + TBlocksManager::BlockLeaseTime;
                     Self->StartOperation();
                 }
 

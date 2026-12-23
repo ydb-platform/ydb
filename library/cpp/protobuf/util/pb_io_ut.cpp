@@ -204,6 +204,22 @@ Y_UNIT_TEST_SUITE(TTestProtoBufIO) {
         }
     }
 
+    Y_UNIT_TEST(TextFormatStringAndStream) {
+        const TString text = "Foo: 17\nBar: 2\n";
+        const auto options = EParseFromTextFormatOption::AllowUnknownField;
+        TStringStream streamWarnings, stringWarnings;
+        TStringInput input(text);
+        NProtobufUtilUt::TTextTest message;
+        const auto expected = ParseFromTextFormat<NProtobufUtilUt::TTextTest>(input, options, &streamWarnings);
+        UNIT_ASSERT(TryParseTextFormatFromString(text, message, options, &stringWarnings));
+        UNIT_ASSERT(NProtoBuf::IsEqual(expected, message));
+        UNIT_ASSERT_VALUES_EQUAL(streamWarnings.Str(), stringWarnings.Str());
+        UNIT_ASSERT(!TryParseTextFormatFromString(text, message));
+        UNIT_ASSERT(!message.HasFoo());
+        UNIT_ASSERT_EXCEPTION(ParseTextFormatFromString(text, message), yexception);
+        UNIT_ASSERT(!message.HasFoo());
+    }
+
     Y_UNIT_TEST(TestSerializeToTextFormatWithEnumId) {
         TTempDir tempDir;
         const TFsPath correctNameFileName = TFsPath{tempDir()} / "correct_name.pb.txt";
@@ -255,6 +271,45 @@ Y_UNIT_TEST_SUITE(TTestProtoBufIO) {
             TStringStream out;
             UNIT_ASSERT_NO_EXCEPTION(SerializeToTextFormatWithEnumId(original, out));
             UNIT_ASSERT_VALUES_EQUAL(out.Str(), CORRECT_ENUM_ID_MESSAGE);
+        }
+    }
+
+    Y_UNIT_TEST(TestSerializeToTextFormatString) {
+        {
+            UNIT_ASSERT_VALUES_EQUAL(SerializeToTextFormatString(GetCorrectMessage()), CORRECT_MESSAGE);
+        }
+        {
+            // Foo: 42 followed by unknown varint field 2 with value 7
+            NProtobufUtilUt::TTextTest message;
+            UNIT_ASSERT(message.ParseFromString(TString("\x08\x2a\x10\x07", 4)));
+
+            UNIT_ASSERT_VALUES_EQUAL(SerializeToTextFormatString(message), CORRECT_MESSAGE);
+            UNIT_ASSERT_VALUES_EQUAL(
+                SerializeToTextFormatString(message, ESerializeToTextFormatOption::PrintUnknownFields),
+                "Foo: 42\n2: 7\n");
+        }
+        {
+            NProtobufUtilUt::TTextAnyTest message;
+            message.MutableAny()->PackFrom(GetCorrectMessage());
+
+            UNIT_ASSERT_VALUES_EQUAL(
+                SerializeToTextFormatString(message),
+                "Any {\n"
+                "  type_url: \"type.googleapis.com/NProtobufUtilUt.TTextTest\"\n"
+                "  value: \"\\010*\"\n"
+                "}\n");
+            UNIT_ASSERT_VALUES_EQUAL(
+                SerializeToTextFormatString(message, ESerializeToTextFormatOption::ExpandAny),
+                "Any {\n"
+                "  [type.googleapis.com/NProtobufUtilUt.TTextTest] {\n"
+                "    Foo: 42\n"
+                "  }\n"
+                "}\n");
+
+            NProtobufUtilUt::TTextAnyTest parsed;
+            UNIT_ASSERT_NO_EXCEPTION(ParseTextFormatFromString(
+                SerializeToTextFormatString(message, ESerializeToTextFormatOption::ExpandAny), parsed));
+            UNIT_ASSERT(NProtoBuf::IsEqual(message, parsed));
         }
     }
 

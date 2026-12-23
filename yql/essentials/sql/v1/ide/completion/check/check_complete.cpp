@@ -6,7 +6,6 @@
 #include <yql/essentials/sql/v1/ide/completion/name/object/simple/static/schema.h>
 #include <yql/essentials/sql/v1/ide/completion/name/service/cluster/name_service.h>
 #include <yql/essentials/sql/v1/ide/completion/name/service/schema/name_service.h>
-#include <yql/essentials/sql/v1/ide/completion/name/service/static/name_service.h>
 #include <yql/essentials/sql/v1/ide/completion/name/service/union/name_service.h>
 
 #include <yql/essentials/sql/v1/lexer/antlr4_pure/lexer.h>
@@ -79,10 +78,10 @@ bool CheckComplete(TStringBuf query, TYqlContext ctx) {
             continue;
         }
 
-        TCompletionInput input = {
+        TCompletionInput input = {{
             .Text = query,
             .CursorPosition = pos,
-        };
+        }};
 
         auto output = engine->Complete(input).ExtractValueSync();
         Y_DO_NOT_OPTIMIZE_AWAY(output);

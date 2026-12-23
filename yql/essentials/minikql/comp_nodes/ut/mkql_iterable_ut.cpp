@@ -1,5 +1,6 @@
 #include "mkql_computation_node_ut.h"
-#include <yql/essentials/minikql/comp_nodes/ut/mkql_program_builder_test_utils.h>
+
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_program_builder_test_utils.h>
 
 namespace NKikimr::NMiniKQL {
 
@@ -22,7 +23,7 @@ Y_UNIT_TEST_LLVM(TestEmptyIterable) {
     };
     const auto root = pb.SqueezeToHashedDict(
         pb.ToFlow(pb.Iterable(lambda), {}),
-        /* isMany = */ true,
+        /*all=*/true,
         [&pb](TRuntimeNode node) { return pb.Member(node, "a"); },
         [](TRuntimeNode node) { return node; },
         /* isCompact = */ true);

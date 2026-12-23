@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     view.cpp
@@ -7,6 +7,7 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/library/conclusion/verify
     ydb/library/conclusion
     contrib/libs/apache/arrow
     ydb/library/actors/core

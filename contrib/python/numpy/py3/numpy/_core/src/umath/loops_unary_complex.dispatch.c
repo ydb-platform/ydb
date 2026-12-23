@@ -8,13 +8,6 @@
  */
 
 #line 1
-/*@targets
- ** $maxopt baseline
- ** sse2 (avx2 fma3) avx512f
- ** neon asimd
- ** vsx2 vsx3
- ** vx vxe
- **/
 #define _UMATHMODULE
 #define _MULTIARRAYMODULE
 #define NPY_NO_DEPRECATED_API NPY_API_VERSION
@@ -26,7 +19,7 @@
 // Provides the various *_LOOP macros
 #include "fast_loop_macros.h"
 
-#line 30
+#line 23
 #if NPY_SIMD_F32
 NPY_FINLINE npyv_f32
 simd_cabsolute_f32(npyv_f32 re, npyv_f32 im)
@@ -70,7 +63,7 @@ simd_cabsolute_f32(npyv_f32 re, npyv_f32 im)
 }
 #endif // VECTOR
 
-#line 30
+#line 23
 #if NPY_SIMD_F64
 NPY_FINLINE npyv_f64
 simd_cabsolute_f64(npyv_f64 re, npyv_f64 im)
@@ -118,20 +111,20 @@ simd_cabsolute_f64(npyv_f64 re, npyv_f64 im)
 /********************************************************************************
  ** Defining ufunc inner functions
  ********************************************************************************/
-#line 86
+#line 79
 NPY_NO_EXPORT void NPY_CPU_DISPATCH_CURFX(CFLOAT_absolute)
 (char **args, npy_intp const *dimensions, npy_intp const *steps, void *NPY_UNUSED(func))
 {
 #if NPY_SIMD_F32
     npy_intp len = dimensions[0];
-    npy_intp ssrc = steps[0] / sizeof(npy_float);
-    npy_intp sdst = steps[1] / sizeof(npy_float);
 
     if (!is_mem_overlap(args[0], steps[0], args[1], steps[1], len) &&
-        npyv_loadable_stride_f32(ssrc) && npyv_storable_stride_f32(sdst)
-        && steps[0] % sizeof(npy_float) == 0
-        && steps[1] % sizeof(npy_float) == 0
+        npyv_loadable_stride_f32(steps[0]) &&
+        npyv_storable_stride_f32(steps[1])
     ) {
+        npy_intp ssrc = steps[0] / sizeof(npy_float);
+        npy_intp sdst = steps[1] / sizeof(npy_float);
+
         const npy_float *src = (npy_float*)args[0];
               npy_float *dst = (npy_float*)args[1];
 
@@ -173,20 +166,20 @@ NPY_NO_EXPORT void NPY_CPU_DISPATCH_CURFX(CFLOAT_absolute)
     }
 }
 
-#line 86
+#line 79
 NPY_NO_EXPORT void NPY_CPU_DISPATCH_CURFX(CDOUBLE_absolute)
 (char **args, npy_intp const *dimensions, npy_intp const *steps, void *NPY_UNUSED(func))
 {
 #if NPY_SIMD_F64
     npy_intp len = dimensions[0];
-    npy_intp ssrc = steps[0] / sizeof(npy_double);
-    npy_intp sdst = steps[1] / sizeof(npy_double);
 
     if (!is_mem_overlap(args[0], steps[0], args[1], steps[1], len) &&
-        npyv_loadable_stride_f64(ssrc) && npyv_storable_stride_f64(sdst)
-        && steps[0] % sizeof(npy_double) == 0
-        && steps[1] % sizeof(npy_double) == 0
+        npyv_loadable_stride_f64(steps[0]) &&
+        npyv_storable_stride_f64(steps[1])
     ) {
+        npy_intp ssrc = steps[0] / sizeof(npy_double);
+        npy_intp sdst = steps[1] / sizeof(npy_double);
+
         const npy_double *src = (npy_double*)args[0];
               npy_double *dst = (npy_double*)args[1];
 

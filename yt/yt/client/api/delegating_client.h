@@ -89,7 +89,7 @@ public:
         (path, options))
 
     // Queues
-    DELEGATE_METHOD(TFuture<NQueueClient::IQueueRowsetPtr>, PullQueue, (
+    DELEGATE_METHOD(TFuture<TPullQueueResult>, PullQueue, (
         const NYPath::TRichYPath& queuePath,
         i64 offset,
         int partitionIndex,
@@ -97,7 +97,7 @@ public:
         const TPullQueueOptions& options),
         (queuePath, offset, partitionIndex, rowBatchReadOptions, options))
 
-    DELEGATE_METHOD(TFuture<NQueueClient::IQueueRowsetPtr>, PullQueueConsumer, (
+    DELEGATE_METHOD(TFuture<TPullQueueResult>, PullQueueConsumer, (
         const NYPath::TRichYPath& consumerPath,
         const NYPath::TRichYPath& queuePath,
         std::optional<i64> offset,
@@ -219,11 +219,6 @@ public:
         const TExternalizeNodeOptions& options),
         (path, cellTag, options))
 
-    DELEGATE_METHOD(TFuture<void>, InternalizeNode, (
-        const NYPath::TYPath& path,
-        const TInternalizeNodeOptions& options),
-        (path, options))
-
     // Objects
     DELEGATE_METHOD(TFuture<NObjectClient::TObjectId>, CreateObject, (
         NObjectClient::EObjectType type,
@@ -339,6 +334,11 @@ public:
     DELEGATE_METHOD(TFuture<IPrerequisitePtr>, AttachChaosLease, (
         NChaosClient::TChaosLeaseId chaosLeaseId,
         const TChaosLeaseAttachOptions& options),
+        (chaosLeaseId, options));
+
+    DELEGATE_METHOD(TFuture<void>, PingChaosLease, (
+        NChaosClient::TChaosLeaseId chaosLeaseId,
+        const TChaosLeasePingOptions& options),
         (chaosLeaseId, options));
 
     DELEGATE_METHOD(TFuture<void>, SetUserBanned, (
@@ -458,6 +458,17 @@ public:
         const std::string& expectedMD5,
         const TPutFileToCacheOptions& options),
         (path, expectedMD5, options))
+
+    DELEGATE_METHOD(TFuture<TFilePartitions>, PartitionFile, (
+        const NYPath::TYPath& path,
+        const std::vector<TFileReadRange>& ranges,
+        const TPartitionFileOptions& options),
+        (path, ranges, options))
+
+    DELEGATE_METHOD(TFuture<IFileReaderPtr>, CreateFilePartitionReader, (
+        const TFilePartitionCookiePtr& cookie,
+        const TReadFilePartitionOptions& options),
+        (cookie, options))
 
     // Security
     DELEGATE_METHOD(TFuture<void>, AddMember, (
@@ -1030,16 +1041,16 @@ public:
     DELEGATE_METHOD(TFuture<IRowBatchReaderPtr>, CreateShuffleReader, (
         const TSignedShuffleHandlePtr& shuffleHandle,
         int partitionIndex,
-        std::optional<std::pair<int, int>> writerIndexRange,
+        std::optional<std::pair<int, int>> logicalWriterIndexRange,
         const TShuffleReaderOptions& options),
-        (shuffleHandle, partitionIndex, writerIndexRange, options))
+        (shuffleHandle, partitionIndex, logicalWriterIndexRange, options))
 
     DELEGATE_METHOD(TFuture<IRowBatchWriterPtr>, CreateShuffleWriter, (
         const TSignedShuffleHandlePtr& shuffleHandle,
         const std::string& partitionColumn,
-        std::optional<int> writerIndex,
+        std::optional<int> logicalWriterIndex,
         const TShuffleWriterOptions& options),
-        (shuffleHandle, partitionColumn, writerIndex, options))
+        (shuffleHandle, partitionColumn, logicalWriterIndex, options))
 
     #undef DELEGATE_METHOD
 

@@ -1,3 +1,4 @@
+#include "generated_columns/generated_column_constraint.h"
 #include "yql_kikimr_provider_impl.h"
 
 #include <ydb/core/base/fulltext.h>
@@ -6,11 +7,13 @@
 #include <ydb/core/kqp/gateway/utils/scheme_helpers.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/core/kqp/provider/yql_kikimr_results.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/index_builder.pb.h>
 #include <ydb/core/local_indexes/bloom/const.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/helper/index_defaults.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/misc/misc.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
+#include <ydb/core/util/proto_duration.h>
 #include <ydb/library/ydb_issue/proto/issue_id.pb.h>
 #include <ydb/library/yql/dq/tasks/dq_task_program.h>
 #include <ydb/public/api/protos/ydb_topic.pb.h>
@@ -28,6 +31,8 @@
 #include <yql/essentials/providers/result/expr_nodes/yql_res_expr_nodes.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 #include <yql/essentials/utils/log/log.h>
+
+#include <type_traits>
 
 namespace NYql {
 
@@ -158,6 +163,13 @@ namespace {
                 }
                 schemeLimits->SetMaxChildrenInDir(value);
             }
+            if (name == "TABLES_METRICS_LEVEL") {
+                NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel metricsLevel;
+                TString error;
+                YQL_ENSURE(ParseDatabaseTablesMetricsLevel(
+                    setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value(), metricsLevel, error), << error);
+                alterDatabaseSettings.TablesMetricsLevel = metricsLevel;
+            }
         }
 
         return alterDatabaseSettings;
@@ -166,6 +178,12 @@ namespace {
     TTruncateTableSettings ParseTruncateTableSettings(TKiTruncateTable truncateTable) {
         TTruncateTableSettings truncateTableSettings;
         truncateTableSettings.TablePath = truncateTable.TablePath().Value();
+        for (const auto& setting : truncateTable.Settings()) {
+            if (setting.Name().Value() == "UNSAFE") {
+                truncateTableSettings.Unsafe =
+                    setting.Value().Cast<TCoBool>().Literal().Value() == "true";
+            }
+        }
         return truncateTableSettings;
     }
 
@@ -268,57 +286,15 @@ namespace {
         return dropGroupSettings;
     }
 
-    TCreateTableStoreSettings ParseCreateTableStoreSettings(
-        TKiCreateTable create, const TTableSettings& settings, const TVector<TColumnFamily>& columnFamilies) {
+    TCreateTableStoreSettings ParseCreateTableStoreSettings(TKiCreateTable create, const TKikimrTableMetadata& meta) {
         TCreateTableStoreSettings out;
         out.TableStore = TString(create.Table());
-        out.ShardsCount = settings.MinPartitions ? *settings.MinPartitions : 0;
-
-        for (auto atom : create.PrimaryKey()) {
-            out.KeyColumnNames.emplace_back(atom.Value());
-        }
-
-        for (auto item : create.Columns()) {
-            auto columnTuple = item.Cast<TExprList>();
-            auto nameNode = columnTuple.Item(0).Cast<TCoAtom>();
-            auto typeNode = columnTuple.Item(1);
-
-            auto columnName = TString(nameNode.Value());
-            auto columnType = typeNode.Ref().GetTypeAnn();
-            YQL_ENSURE(columnType && columnType->GetKind() == ETypeAnnotationKind::Type);
-
-            const auto type = columnType->Cast<TTypeExprType>()->GetType();
-            TKikimrColumnMetadata columnMeta;
-            columnMeta.Name = columnName;
-            if (ETypeAnnotationKind::Pg == type->GetKind()) {
-                const auto pgType = type->Cast<TPgExprType>();
-                columnMeta.Type = TString("pg") += pgType->GetName();
-                columnMeta.NotNull = false;
-            } else {
-                const auto notNull = type->GetKind() != ETypeAnnotationKind::Optional;
-                const auto actualType = notNull ? type : type->Cast<TOptionalExprType>()->GetItemType();
-                const auto dataType = actualType->Cast<TDataExprType>();
-                columnMeta.Type = dataType->GetName();
-                columnMeta.NotNull = notNull;
-            }
-
-            if (columnTuple.Size() > 3) {
-                auto families = columnTuple.Item(3).Cast<TCoAtomList>();
-                for (auto family : families) {
-                    columnMeta.Families.push_back(TString(family.Value()));
-                }
-            }
-
-            out.ColumnOrder.push_back(columnName);
-            out.Columns.insert(std::make_pair(columnName, columnMeta));
-        }
-#if 0 // TODO
-        for (const auto& index : create.Indexes()) {
-            TIndexDescription indexDesc;
-            out.Indexes.push_back(indexDesc);
-        }
-#endif
-        out.ColumnFamilies = columnFamilies;
+        out.ShardsCount = meta.TableSettings.MinPartitions ? *meta.TableSettings.MinPartitions : 0;
+        out.Columns = meta.Columns;
+        out.ColumnOrder = meta.ColumnOrder;
+        out.KeyColumnNames = meta.KeyColumnNames;
+        out.ColumnFamilies = meta.ColumnFamilies;
+        out.Tiers = meta.Tiers;
         return out;
     }
 
@@ -383,7 +359,10 @@ namespace {
 
         return TAnalyzeSettings{
             .TablePath = TString(analyze.Table()),
-            .Columns = std::move(columns)
+            .Columns = std::move(columns),
+            .SampleRate = analyze.SampleRate()
+                ? FromString<double>(analyze.SampleRate().Cast<TCoDouble>().Literal().Value())
+                : 1.0,
         };
     }
 
@@ -534,6 +513,8 @@ namespace {
 
             if (name == "important") {
                 protoConsumer->set_important(GetBoolValue(setting));
+            } else if (name == "replicate_offsets") {
+                protoConsumer->set_replicate_offsets(GetBoolValue(setting));
             } else if (name == "setAvailabilityPeriod"sv) {
                 auto period = GetIntervalValue(setting);
                 protoConsumer->mutable_availability_period()->set_seconds(period.Seconds());
@@ -662,6 +643,8 @@ namespace {
             auto name = setting.Name().Value();
             if (name == "important") {
                 protoConsumer->set_set_important(GetBoolValue(setting));
+            } else if (name == "replicate_offsets") {
+                protoConsumer->set_set_replicate_offsets(GetBoolValue(setting));
             } else if (name == "setAvailabilityPeriod"sv) {
                 auto period = GetIntervalValue(setting);
                 protoConsumer->mutable_set_availability_period()->set_seconds(period.Seconds());
@@ -738,13 +721,19 @@ namespace {
         for (const auto& setting : topicSettings) {
             auto name = setting.Name().Value();
             if (name == "setMinPartitions") {
-                request->mutable_partitioning_settings()->set_min_active_partitions(
-                        FromString<ui32>(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value())
-                );
+                ui32 value = 0;
+                const auto literal = setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value();
+                if (!TryFromString<ui32>(literal, value)) {
+                    ythrow yexception() << "min_active_partitions value is out of Uint32 range: " << literal;
+                }
+                request->mutable_partitioning_settings()->set_min_active_partitions(value);
             } else if (name == "setMaxPartitions") {
-                request->mutable_partitioning_settings()->set_max_active_partitions(
-                        FromString<ui32>(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value())
-                );
+                ui32 value = 0;
+                const auto literal = setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value();
+                if (!TryFromString<ui32>(literal, value)) {
+                    ythrow yexception() << "max_active_partitions value is out of Uint32 range: " << literal;
+                }
+                request->mutable_partitioning_settings()->set_max_active_partitions(value);
             } else if (name == "setRetentionPeriod") {
                 auto microValue = FromString<ui64>(setting.Value().Cast<TCoInterval>().Literal().Value());
                 request->mutable_retention_period()->set_seconds(
@@ -802,22 +791,30 @@ namespace {
             } else if (name == "setMetricsLevel") {
                 auto metricsLevel = FromString<i32>(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
                 request->set_metrics_level(metricsLevel);
+            } else if (name == "setContentBasedDeduplication") {
+                auto value = FromString<bool>(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+                request->set_content_based_deduplication(value);
             }
         }
     }
 
     void AddAlterTopicSettingsToRequest(Ydb::Topic::AlterTopicRequest* request, const TCoNameValueTupleList& topicSettings) {
-    //ToDo [RESET]: Add reset options once supported.
         for (const auto& setting : topicSettings) {
             auto name = setting.Name().Value();
             if (name == "setMinPartitions") {
-                request->mutable_alter_partitioning_settings()->set_set_min_active_partitions(
-                        FromString<ui32>(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value())
-                );
+                ui32 value = 0;
+                const auto literal = setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value();
+                if (!TryFromString<ui32>(literal, value)) {
+                    ythrow yexception() << "min_active_partitions value is out of Uint32 range: " << literal;
+                }
+                request->mutable_alter_partitioning_settings()->set_set_min_active_partitions(value);
             } else if (name == "setMaxPartitions") {
-                request->mutable_alter_partitioning_settings()->set_set_max_active_partitions(
-                        FromString<ui32>(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value())
-                );
+                ui32 value = 0;
+                const auto literal = setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value();
+                if (!TryFromString<ui32>(literal, value)) {
+                    ythrow yexception() << "max_active_partitions value is out of Uint32 range: " << literal;
+                }
+                request->mutable_alter_partitioning_settings()->set_set_max_active_partitions(value);
             } else if (name == "setRetentionPeriod") {
                 auto microValue = FromString<ui64>(setting.Value().Cast<TCoInterval>().Literal().Value());
                 request->mutable_set_retention_period()->set_seconds(
@@ -877,6 +874,30 @@ namespace {
                 request->set_set_metrics_level(metricsLevel);
             } else if (name == "resetMetricsLevel") {
                 request->mutable_reset_metrics_level();
+            } else if (name == "resetRetentionPeriod") {
+                request->mutable_set_retention_period()->set_seconds(TDuration::Days(1).Seconds());
+            } else if (name == "resetRetentionStorage") {
+                request->set_set_retention_storage_mb(0);
+            } else if (name == "resetPartitionWriteSpeed") {
+                request->set_set_partition_write_speed_bytes_per_second(0);
+            } else if (name == "resetPartitionWriteBurstSpeed") {
+                request->set_set_partition_write_burst_bytes(0);
+            } else if (name == "resetSupportedCodecs") {
+                request->mutable_set_supported_codecs();
+            } else if (name == "resetAutoPartitioningStabilizationWindow") {
+                request->mutable_alter_partitioning_settings()->mutable_alter_auto_partitioning_settings()
+                    ->mutable_set_partition_write_speed()->mutable_set_stabilization_window()->set_seconds(300);
+            } else if (name == "resetAutoPartitioningUpUtilizationPercent") {
+                request->mutable_alter_partitioning_settings()->mutable_alter_auto_partitioning_settings()
+                    ->mutable_set_partition_write_speed()->set_set_up_utilization_percent(90);
+            } else if (name == "resetAutoPartitioningDownUtilizationPercent") {
+                request->mutable_alter_partitioning_settings()->mutable_alter_auto_partitioning_settings()
+                    ->mutable_set_partition_write_speed()->set_set_down_utilization_percent(30);
+            } else if (name == "setContentBasedDeduplication") {
+                auto value = FromString<bool>(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+                request->set_set_content_based_deduplication(value);
+            } else if (name == "resetContentBasedDeduplication") {
+                request->set_set_content_based_deduplication(false);
             }
         }
     }
@@ -1149,13 +1170,53 @@ namespace {
                     setting.Value().Cast<TCoInterval>().Literal().Value()
                 );
 
-                if (value <= 0) {
+                if (value < static_cast<i64>(TDuration::Seconds(1).MicroSeconds())) {
                     ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
-                        TStringBuilder() << name << " must be positive"));
+                        TStringBuilder() << name << " must be at least 1 second"));
                     return false;
                 }
 
                 dstSettings.EnsureGlobalConsistency().CommitInterval = TDuration::FromValue(value);
+            } else if (name == "availability_period") {
+                dstSettings.AvailabilityPeriod = NKikimrReplication::TAvailabilityPeriod();
+                auto& period = *dstSettings.AvailabilityPeriod;
+                if (const auto interval = setting.Value().Maybe<TCoInterval>()) {
+                    const auto value = FromString<i64>(interval.Cast().Literal().Value());
+                    if (value <= 0) {
+                        ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()), "Availability period must be positive"));
+                        return false;
+                    }
+                    NKikimr::SetDuration(TDuration::FromValue(value), *period.MutableDuration());
+                } else if (const auto value = setting.Value().Maybe<TCoString>();
+                    value && to_lower(TString(value.Cast().Literal().Value())) == "unlimited")
+                {
+                    period.MutableUnlimited();
+                } else {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()), "Invalid availability period"));
+                    return false;
+                }
+            } else if (name == "initial_scan") {
+                YQL_ENSURE(setting.Value().Maybe<TCoBool>());
+                dstSettings.InitialScan = FromString<bool>(setting.Value().Cast<TCoBool>().Literal().Value());
+            } else if (name == "consumer") {
+                if (!setting.Value().Maybe<TCoString>() && !setting.Value().Maybe<TCoUtf8>()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()), "CONSUMER must be a string literal"));
+                    return false;
+                }
+                dstSettings.ConsumerName = setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().StringValue();
+                if (dstSettings.ConsumerName->empty()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()), "CONSUMER must not be empty"));
+                    return false;
+                }
+            } else if (name == "bootstrap") {
+                auto value = ToString(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+                const auto mode = to_lower(value);
+                if (mode != "scan" && mode != "import" && mode != "switchover") {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                        TStringBuilder() << "Unknown bootstrap mode: " << value));
+                    return false;
+                }
+                dstSettings.Bootstrap = mode;
             }
         }
 
@@ -1315,6 +1376,14 @@ private:
             return peepHoleStatus;
         }
 
+        if (const auto parameter = FindNode(node, [](const TExprNode::TPtr& node) {
+            return node->IsCallable("Parameter");
+        })) {
+            ctx.AddError(TIssue(ctx.GetPosition(parameter->Pos()), TStringBuilder()
+                << "Cannot evaluate expression that depends on query parameter: " << parameter->Head().Content()));
+            return IGraphTransformer::TStatus::Error;
+        }
+
         auto guard = Guard(*SessionCtx->Query().QueryData->GetAllocState()->Alloc);
 
         auto input = Build<TDqPhyStage>(ctx, pos)
@@ -1442,7 +1511,7 @@ public:
                     value = TString(configure.Arg(4).Cast<TCoAtom>().Value());
                 }
 
-                if (!SessionCtx->Config().Dispatch(clusterName, name, value, NCommon::TSettingDispatcher::EStage::RUNTIME, NCommon::TSettingDispatcher::GetErrorCallback(input->Pos(), ctx))) {
+                if (!SessionCtx->Config().Dispatch(clusterName, name, value, NCommon::ISettingDispatcher::EStage::RUNTIME, NCommon::GetErrorCallback(input->Pos(), ctx))) {
                     return SyncError();
                 };
             }
@@ -1726,10 +1795,10 @@ public:
 
 bool ParseCompressionSettings(
     const TExprList& columnSource,
-    Ydb::Table::ColumnMeta* columnDest,
+    NKikimrKqp::TKqpColumnMetadataProto* columnDest,
     TExprContext& ctx) {
 
-    auto compression = columnDest->mutable_compression();
+    auto compression = columnDest->MutableCompression();
     const auto settings = columnSource.Item(1).Cast<TExprList>();
     for (const auto setting : settings) {
         const auto sKV = setting.Cast<TExprList>();
@@ -1737,29 +1806,24 @@ bool ParseCompressionSettings(
         const auto& settingVal = sKV.Item(1).Ref();
         if (key == "algorithm" && settingVal.IsCallable("String")) {
             const auto algoVal = settingVal.Child(0)->Content();
-            if (algoVal == "lz4") {
-                compression->set_algorithm(Ydb::Table::ColumnCompression::ALGORITHM_LZ4);
-            } else if (algoVal == "zstd") {
-                compression->set_algorithm(Ydb::Table::ColumnCompression::ALGORITHM_ZSTD);
-            } else if (algoVal == "off") {
-                compression->set_algorithm(Ydb::Table::ColumnCompression::ALGORITHM_OFF);
-            } else {
+            if (algoVal != "lz4" && algoVal != "zstd" && algoVal != "off") {
                 ctx.AddError(TIssue(ctx.GetPosition(settingVal.Pos()), TStringBuilder()
                     << "Unknown compression algorithm: " << algoVal));
                 return false;
             }
+            compression->SetAlgorithm(TString(algoVal));
         } else if (key == "level" && (settingVal.IsCallable("Uint64") || settingVal.IsCallable("Int64"))) {
-            compression->set_compression_level(FromString<i64>(settingVal.Child(0)->Content()));
+            compression->SetLevel(FromString<i64>(settingVal.Child(0)->Content()));
         } else {
             ctx.AddError(TIssue(ctx.GetPosition(sKV.Pos()), TStringBuilder()
-                << " Column: \"" << columnDest->name()
+                << " Column: \"" << columnDest->GetName()
                 << "\". Setting: \"" << key
                 << "\". Only algorithm and level settings supported for column COMPRESSION"));
             return false;
         }
     }
 
-    if (compression->has_compression_level() && !compression->has_algorithm()) {
+    if (compression->HasLevel() && !compression->HasAlgorithm()) {
         ctx.AddError(TIssue(ctx.GetPosition(settings.Pos()), TStringBuilder()
             << "compression level specified without an algorithm"));
         return false;
@@ -1891,8 +1955,7 @@ public:
                             TStringBuilder() << "TABLESTORE with not COLUMN store"));
                         return SyncError();
                     }
-                    future = Gateway->CreateTableStore(cluster, ParseCreateTableStoreSettings(maybeCreate.Cast(), table.Metadata->TableSettings,
-                                                                    table.Metadata->ColumnFamilies), existingOk);
+                    future = Gateway->CreateTableStore(cluster, ParseCreateTableStoreSettings(maybeCreate.Cast(), *table.Metadata), existingOk);
                     break;
                 }
                 case ETableType::Table:
@@ -1994,11 +2057,12 @@ public:
             }
 
             ui64 alterTableFlags = 0; //additional flags to pass options without public api modification
-            Ydb::Table::AlterTableRequest alterTableRequest;
+            NKikimrKqp::TKqpAlterTableRequest alterTableRequest;
             alterTableRequest.set_path(table.Metadata->Name);
 
             NKikimrIndexBuilder::TIndexBuildSettings indexBuildSettings;
             indexBuildSettings.set_source_path(table.Metadata->Name);
+            bool hasGeneratedColumns = false;
 
             auto applyLocalBloomNgramFilterIndex = [](Ydb::Table::LocalBloomNgramFilterIndex* proto,
                                                            const TIndexDescription::TLocalBloomNgramFilterDescription& desc) -> decltype(auto) {
@@ -2033,26 +2097,27 @@ public:
                         auto item = listNode.Item(i);
                         auto columnTuple = item.Cast<TExprList>();
                         auto columnName = columnTuple.Item(0).Cast<TCoAtom>();
-                        add_column->set_name(TString(columnName));
+                        add_column->SetName(TString(columnName));
 
                         auto typeNode = columnTuple.Item(1);
                         auto columnType = typeNode.Ref().GetTypeAnn();
                         auto type = columnType->Cast<TTypeExprType>()->GetType();
-                        auto notNull = type->GetKind() != ETypeAnnotationKind::Optional
+                        const bool isNonOptionalType = type->GetKind() != ETypeAnnotationKind::Optional
                             && type->GetKind() != ETypeAnnotationKind::Pg; // pg types always optional
                         auto actualType = type->GetKind() == ETypeAnnotationKind::Optional
                             ? type->Cast<TOptionalExprType>()->GetItemType()
                             : type;
 
                         TString error;
-                        if (!SetColumnType(actualType, notNull, *add_column->mutable_type(), error)) {
+                        if (!SetColumnType(actualType, isNonOptionalType, *add_column, error)) {
                             ctx.AddError(TIssue(ctx.GetPosition(columnName.Pos()), error));
                             return SyncError();
                         }
 
                         ::NKikimrIndexBuilder::TColumnBuildSetting* columnBuild = nullptr;
                         bool hasDefaultValue = false;
-                        bool hasNotNull = false;
+                        bool hasNotNullConstraint = false;
+
                         if (columnTuple.Size() > 2) {
                             auto columnConstraints = columnTuple.Item(2).Cast<TCoNameValueTuple>();
                             for (const auto& constraint: columnConstraints.Value().Cast<TCoNameValueTupleList>()) {
@@ -2061,14 +2126,47 @@ public:
                                         "Column addition with serial data type is unsupported"));
                                     return SyncError();
                                 } else if (constraint.Name().Value() == "generated") {
-                                    ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
-                                        "Column addition with a GENERATED ALWAYS AS expression is not supported"));
-                                    return SyncError();
-                                } else if (constraint.Name().Value() == "default") {
-                                    if (table.Metadata->Kind == EKikimrTableKind::Olap) {
-                                        ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
-                                            "Default values are not supported in column tables"));
+                                    const TGeneratedColumnConstraint value(constraint.Value().Cast().Ref());
+                                    if (!value.HasDependencies()) {
+                                        ctx.AddError(YqlIssue(ctx.GetPosition(constraint.Pos()), TIssuesIds::KIKIMR_BAD_REQUEST,
+                                            "Missing validated dependencies for the generated column"));
                                         return SyncError();
+                                    }
+                                    if (value.IsStored()) {
+                                        ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
+                                            "Adding STORED GENERATED columns is not supported"));
+                                        return SyncError();
+                                    }
+
+                                    hasGeneratedColumns = true;
+                                    add_column->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
+                                    auto& generated = *add_column->MutableDefaultFromExpression();
+                                    generated.SetExprText(TString(value.Expression()));
+                                    generated.SetExprTextVersion(TDefaultExpressionColumnInfo::CurrentExprTextVersion);
+                                    generated.SetStored(false);
+                                    generated.SetWritable(false);
+                                    for (const auto& dependency : value.Dependencies()) {
+                                        generated.AddDependencies(TString(dependency->Content()));
+                                    }
+                                } else if (constraint.Name().Value() == "default") {
+                                    if (IsYqlNullExprNode(constraint.Value().Cast())) {
+                                        continue;
+                                    }
+
+                                    if (table.Metadata->Kind == EKikimrTableKind::Olap) {
+                                        if (!NKikimr::AppData()->FeatureFlags.GetEnableCsDefaultValues()) {
+                                            ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
+                                                "Default values for column tables are disabled"));
+                                            return SyncError();
+                                        }
+                                        auto err = FillLiteralProto(constraint.Value().Cast(), actualType, *add_column->MutableDefaultFromLiteral());
+                                        if (err) {
+                                            ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()), err.value()));
+                                            return SyncError();
+                                        }
+                                        add_column->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_LITERAL);
+                                        hasDefaultValue = true;
+                                        continue;
                                     }
 
                                     if (columnBuild == nullptr) {
@@ -2085,14 +2183,17 @@ public:
                                     hasDefaultValue = true;
 
                                 } else if (constraint.Name().Value() == "not_null") {
-                                    if (columnBuild == nullptr) {
-                                        columnBuild = indexBuildSettings.mutable_column_build_operation()->add_column();
-                                    }
-
-                                    columnBuild->SetNotNull(true);
-                                    hasNotNull = true;
+                                    hasNotNullConstraint = true;
                                 }
                             }
+                        }
+
+                        const bool isGenerated = add_column->HasDefaultFromExpression();
+                        if (hasNotNullConstraint && !isGenerated && !table.Metadata->IsOlap()) {
+                            if (columnBuild == nullptr) {
+                                columnBuild = indexBuildSettings.mutable_column_build_operation()->add_column();
+                            }
+                            columnBuild->SetNotNull(true);
                         }
 
                         // Auto-bind ALTER ADD COLUMN __ydb_row_id Uint64 NOT NULL to a server-side
@@ -2100,7 +2201,7 @@ public:
                         // opt-in (NFulltext::RowIdColumn). The schemeshard creates the sequence,
                         // backfills existing rows via the column-build scan, and bit-reverses
                         // each value to spread inserts across posting-table shards.
-                        if (hasNotNull && !hasDefaultValue
+                        if (hasNotNullConstraint && !hasDefaultValue && !isGenerated
                             && TString(columnName.Value()) == NKikimr::NTableIndex::NFulltext::RowIdColumn
                             && actualType->GetKind() == ETypeAnnotationKind::Data
                             && actualType->Cast<TDataExprType>()->GetName() == "Uint64")
@@ -2108,8 +2209,7 @@ public:
                             if (columnBuild == nullptr) {
                                 columnBuild = indexBuildSettings.mutable_column_build_operation()->add_column();
                             }
-                            // The not_null branch above creates columnBuild without a name; set it
-                            // unconditionally here so the schemeshard build pipeline can identify the column.
+                            // Name the column even if an earlier constraint allocated the build setting.
                             columnBuild->SetColumnName(TString(columnName));
                             columnBuild->SetNotNull(true);
                             columnBuild->set_default_from_sequence(
@@ -2119,12 +2219,27 @@ public:
                             hasDefaultValue = true;
                         }
 
-                        if (hasNotNull && !hasDefaultValue) {
+                        if (isGenerated) {
+                            add_column->SetNotNull(hasNotNullConstraint || isNonOptionalType);
+                        }
+
+                        if (hasNotNullConstraint && !hasDefaultValue && !isGenerated) {
                             ctx.AddError(
                                 YqlIssue(ctx.GetPosition(columnTuple.Pos()),
                                     TIssuesIds::KIKIMR_BAD_REQUEST,
                                     "Cannot add not null column without default value"));
                             return SyncError();
+                        }
+
+                        if (hasNotNullConstraint && hasDefaultValue) {
+                            const Ydb::TypedValue& literal = columnBuild
+                                ? columnBuild->default_from_literal()
+                                : add_column->GetDefaultFromLiteral();
+                            if (literal.value().has_null_flag_value()) {
+                                ctx.AddError(YqlIssue(ctx.GetPosition(columnTuple.Pos()), TIssuesIds::KIKIMR_BAD_REQUEST,
+                                    "Cannot add not null column with NULL default value"));
+                                return SyncError();
+                            }
                         }
 
                         for (size_t itemIdx = 3; itemIdx < columnTuple.Size(); ++itemIdx) {
@@ -2155,7 +2270,7 @@ public:
                                 }
 
                                 for (auto family : families) {
-                                    add_column->set_family(TString(family.Value()));
+                                    add_column->AddFamily(TString(family.Value()));
                                 }
 
                                 if (columnBuild) {
@@ -2180,7 +2295,7 @@ public:
                     THashSet<TString> generatedDependencyColumns;
 
                     for (const auto& [genName, genMeta] : table.Metadata->Columns) {
-                        if (!genMeta.IsDefaultFromExpression()) {
+                        if (!genMeta.IsDefaultFromExpression() || !genMeta.DefaultExpression->IsGenerated()) {
                             continue;
                         }
 
@@ -2202,7 +2317,7 @@ public:
                         auto alterColumnAction = TString(alterColumnList.Item(0).Cast<TCoAtom>());
 
                         auto alter_columns = alterTableRequest.add_alter_columns();
-                        alter_columns->set_name(TString(columnName));
+                        alter_columns->SetName(TString(columnName));
 
                         const TString columnNameStr(columnName.Value());
                         const bool isGenerated = generatedColumns.contains(columnNameStr);
@@ -2241,7 +2356,7 @@ public:
                                         TStringBuilder() << "Unsupported value to set default: " << defaultExpr));
                                     return SyncError();
                                 }
-                                alter_columns->set_empty_default(google::protobuf::NullValue());
+                                alter_columns->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_NULL);
                             } else {
                                 auto func = TString(setDefault.Item(0).Cast<TCoAtom>());
                                 auto arg = TString(setDefault.Item(1).Cast<TCoAtom>());
@@ -2250,8 +2365,8 @@ public:
                                         TStringBuilder() << "Unsupported function to set default: " << func));
                                     return SyncError();
                                 }
-                                auto fromSequence = alter_columns->mutable_from_sequence();
-                                fromSequence->set_name(arg);
+                                alter_columns->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_SEQUENCE);
+                                alter_columns->SetDefaultFromSequence(arg);
                             }
                         } else if (alterColumnAction == "setFamily") {
                             if (table.Metadata->IsOlap()) {
@@ -2266,7 +2381,7 @@ public:
                                 return SyncError();
                             }
                             for (auto family : families) {
-                                alter_columns->set_family(TString(family.Value()));
+                                alter_columns->AddFamily(TString(family.Value()));
                             }
                         } else if (alterColumnAction == "changeColumnConstraints") {
                             auto constraintsList = alterColumnList.Item(1).Cast<TExprList>();
@@ -2288,7 +2403,7 @@ public:
                             auto value = constraint.Item(0).Cast<TCoAtom>();
 
                             if (value == "drop_not_null") {
-                                alter_columns->set_not_null(false);
+                                alter_columns->SetNotNull(false);
                             } else if (value == "set_not_null") {
                                 if (!SessionCtx->Config().FeatureFlags.GetEnableSetColumnConstraint()) {
                                     ctx.AddError(TIssue(ctx.GetPosition(constraintsList.Pos()), TStringBuilder()
@@ -2304,36 +2419,64 @@ public:
                                 return SyncError();
                             }
                         } else if (alterColumnAction == "setDefaultValue") {
-                            if (table.Metadata->Kind == EKikimrTableKind::Olap) {
+                            if (table.Metadata->Kind == EKikimrTableKind::Olap && !NKikimr::AppData()->FeatureFlags.GetEnableCsDefaultValues()) {
                                 ctx.AddError(TIssue(ctx.GetPosition(alterColumnList.Pos()),
-                                    "Default values are not supported in column tables"));
+                                    "Default values for column tables are disabled"));
                                 return SyncError();
                             }
-
-                            auto defaultExpr = TExprBase(alterColumnList.Item(1));
-
-                            if (auto maybeJust = defaultExpr.Maybe<TCoJust>()) {
-                                defaultExpr = maybeJust.Cast().Input();
+                            if (table.Metadata->Kind == EKikimrTableKind::Olap) {
+                                const auto* column = table.Metadata->Columns.FindPtr(columnNameStr);
+                                if (!column) {
+                                    ctx.AddError(TIssue(ctx.GetPosition(columnName.Pos()), TStringBuilder()
+                                        << "Column " << columnNameStr << " does not exist"));
+                                    return SyncError();
+                                }
+                                alter_columns->SetType(column->Type);
+                                auto columnType = NKikimr::NScheme::ProtoColumnTypeFromTypeInfoMod(column->TypeInfo, column->TypeMod);
+                                alter_columns->SetTypeId(columnType.TypeId);
+                                if (columnType.TypeInfo) {
+                                    *alter_columns->MutableTypeInfo() = *columnType.TypeInfo;
+                                }
                             }
 
-                            bool isNull = defaultExpr.Maybe<TCoNull>().IsValid() || IsPgNullExprNode(defaultExpr);
-                            if (isNull) {
-                                alter_columns->set_empty_default(google::protobuf::NullValue());
+                            const auto setDefault = alterColumnList.Cast<TKiSetDefaultValue>();
+                            auto defaultExpr = setDefault.Expression();
+
+                            if (IsYqlNullExprNode(defaultExpr)) {
+                                alter_columns->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_NULL);
+                                alter_columns->ClearDefaultFromLiteral();
                             } else {
-                                auto err = FillLiteralProto(defaultExpr, nullptr, *alter_columns->mutable_from_literal());
-                                if (err) {
-                                    ctx.AddError(TIssue(ctx.GetPosition(defaultExpr.Pos()), *err));
-                                    return SyncError();
+                                if (auto maybeJust = defaultExpr.Maybe<TCoJust>()) {
+                                    defaultExpr = maybeJust.Cast().Input();
+                                }
+
+                                if (!IsLiteralDefaultValue(defaultExpr)) {
+                                    YQL_ENSURE(setDefault.SqlText());
+
+                                    alter_columns->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
+                                    auto* expression = alter_columns->MutableDefaultFromExpression();
+                                    expression->SetExprText(TString(setDefault.SqlText().Cast().Value()));
+                                    expression->SetExprTextVersion(TDefaultExpressionColumnInfo::CurrentExprTextVersion);
+                                    expression->SetStored(true);
+                                    expression->SetWritable(true);
+                                } else {
+                                    alter_columns->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_LITERAL);
+                                    const auto& literalType = RemoveOptionality(*defaultExpr.Ref().GetTypeAnn());
+                                    auto err = FillLiteralProto(defaultExpr, &literalType, *alter_columns->MutableDefaultFromLiteral());
+                                    if (err) {
+                                        ctx.AddError(TIssue(ctx.GetPosition(defaultExpr.Pos()), *err));
+                                        return SyncError();
+                                    }
                                 }
                             }
                         } else if (alterColumnAction == "dropDefault") {
-                            if (table.Metadata->Kind == EKikimrTableKind::Olap) {
+                            if (table.Metadata->Kind == EKikimrTableKind::Olap && !NKikimr::AppData()->FeatureFlags.GetEnableCsDefaultValues()) {
                                 ctx.AddError(TIssue(ctx.GetPosition(alterColumnList.Pos()),
-                                    "Default values are not supported in column tables"));
+                                    "Default values for column tables are disabled"));
                                 return SyncError();
                             }
 
-                            alter_columns->set_empty_default(google::protobuf::NullValue());
+                            alter_columns->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_NULL);
                         } else if (alterColumnAction == "changeCompression") {
                             if (!ParseCompressionSettings(alterColumnList, alter_columns, ctx)) {
                                 return SyncError();
@@ -2377,61 +2520,27 @@ public:
                                 alterTableRequest.add_add_column_families() :
                                 alterTableRequest.add_alter_column_families();
 
-                            for (auto familySetting : maybeTupleList.Cast()) {
-                                auto name = familySetting.Name().Value();
-                                if (name == "name") {
-                                    f->set_name(TString(familySetting.Value().Cast<TCoAtom>().Value()));
-                                } else if (name == "data") {
-                                    auto data = TString(
-                                                familySetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>()
-                                                    .Value());
-                                    f->mutable_data()->set_media(data);
-                                } else if (name == "compression") {
-                                    auto comp = TString(
-                                        familySetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>()
-                                            .Value()
-                                    );
-                                    if (to_lower(comp) == "off") {
-                                        f->set_compression(Ydb::Table::ColumnFamily::COMPRESSION_NONE);
-                                    } else if (to_lower(comp) == "lz4") {
-                                        f->set_compression(Ydb::Table::ColumnFamily::COMPRESSION_LZ4);
-                                    } else if (to_lower(comp) == "zstd") {
-                                        f->set_compression(Ydb::Table::ColumnFamily::COMPRESSION_ZSTD);
-                                    } else {
-                                        auto errText = TStringBuilder() << "Unknown compression '" << comp
-                                            << "' for a column family";
-                                        ctx.AddError(TIssue(ctx.GetPosition(familySetting.Name().Pos()),
-                                            errText));
-                                        return SyncError();
-                                    }
+                            if (!ParseDataPlacementSettings(maybeTupleList.Cast(), f, "column family", ctx)) {
+                                return SyncError();
+                            }
+                        }
+                    }
+                } else if (name == "addTiers" || name == "alterTiers") {
+                    if (table.Metadata->IsOlap()) {
+                        ctx.AddError(TIssue(ctx.GetPosition(action.Name().Pos()),
+                            "TIER is not supported for column tables"));
+                        return SyncError();
+                    }
+                    auto listNode = action.Value().Cast<TExprList>();
+                    for (size_t i = 0; i < listNode.Size(); ++i) {
+                        auto item = listNode.Item(i);
+                        if (auto maybeTupleList = item.Maybe<TCoNameValueTupleList>()) {
+                            auto f = (name == "addTiers") ?
+                                alterTableRequest.add_add_tiers() :
+                                alterTableRequest.add_alter_tiers();
 
-                                } else if (name == "compression_level") {
-                                    auto level = FromString<i32>(familySetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
-                                    f->set_compression_level(level);
-                                } else if (name == "cache_mode") {
-                                    if (!SessionCtx->Config().FeatureFlags.GetEnableTableCacheModes()) {
-                                        ctx.AddError(TIssue(ctx.GetPosition(familySetting.Name().Pos()),
-                                            TStringBuilder() << "Setting cache_mode is not allowed"));
-                                        return SyncError();
-                                    }
-                                    auto cacheMode = TString(
-                                        familySetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
-                                    );
-                                    if (to_lower(cacheMode) == "regular") {
-                                        f->set_cache_mode(Ydb::Table::ColumnFamily::CACHE_MODE_REGULAR);
-                                    } else if (to_lower(cacheMode) == "in_memory") {
-                                        f->set_cache_mode(Ydb::Table::ColumnFamily::CACHE_MODE_IN_MEMORY);
-                                    } else {
-                                        ctx.AddError(TIssue(ctx.GetPosition(familySetting.Name().Pos()),
-                                            TStringBuilder() << "Unknown cache mode '" << cacheMode
-                                                << "' for a column family"));
-                                        return SyncError();
-                                    }
-                                } else {
-                                    ctx.AddError(TIssue(ctx.GetPosition(familySetting.Name().Pos()),
-                                        TStringBuilder() << "Unknown column family setting name: " << name));
-                                    return SyncError();
-                                }
+                            if (!ParseDataPlacementSettings(maybeTupleList.Cast(), f, "tier", ctx)) {
+                                return SyncError();
                             }
                         }
                     }
@@ -2483,6 +2592,24 @@ public:
                             ConvertTtlSettingsToProto(ttlSettings, *alterTableRequest.mutable_set_ttl_settings());
                         } else if (name == "resetTtlSettings") {
                             alterTableRequest.mutable_drop_ttl_settings();
+                        } else if (name == "setMetricsLevel" || name == "resetMetricsLevel") {
+                            if (!SessionCtx->Config().FeatureFlags.GetEnableDataShardDetailedMetrics()) {
+                                ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                                    TStringBuilder() << "METRICS_LEVEL is not supported: EnableDataShardDetailedMetrics is off"));
+                                return SyncError();
+                            }
+                            if (name == "resetMetricsLevel") {
+                                alterTableRequest.mutable_drop_metrics_settings();
+                            } else {
+                                auto raw = TString(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+                                Ydb::Table::MetricsSettings::MetricsLevel level;
+                                TString error;
+                                if (!ParseTablesMetricsLevel(raw, level, error)) {
+                                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()), error));
+                                    return SyncError();
+                                }
+                                alterTableRequest.mutable_set_metrics_settings()->set_metrics_level(level);
+                            }
                         } else {
                             ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
                                 TStringBuilder() << "Unknown table profile setting: " << name));
@@ -2509,6 +2636,18 @@ public:
                                 add_index->mutable_global_async_index();
                             } else if (type == "globalVectorKmeansTree") {
                                 add_index->mutable_global_vector_kmeans_tree_index();
+                            } else if (type == "globalHnsw") {
+                                if (!SessionCtx->Config().FeatureFlags.GetEnableHnswIndex()) {
+                                    ctx.AddError(TIssue(ctx.GetPosition(columnTuple.Item(1).Cast<TCoAtom>().Pos()),
+                                        "HNSW index support is disabled (EnableHnswIndex)"));
+                                    return SyncError();
+                                }
+                                if (table.Metadata->StoreType == EStoreType::Column) {
+                                    ctx.AddError(TIssue(ctx.GetPosition(columnTuple.Item(1).Cast<TCoAtom>().Pos()),
+                                        "HNSW indexes require STORE = ROW"));
+                                    return SyncError();
+                                }
+                                add_index->mutable_global_hnsw_index();
                             } else if (type == "globalFulltextPlain") {
                                 if (!SessionCtx->Config().FeatureFlags.GetEnableFulltextIndex()) {
                                     ctx.AddError(TIssue(ctx.GetPosition(columnTuple.Item(1).Cast<TCoAtom>().Pos()),
@@ -2629,6 +2768,12 @@ public:
                                                 name, value.StringValue(), error);
                                             break;
                                         }
+                                        case Ydb::Table::TableIndex::kGlobalHnswIndex: {
+                                            NKikimr::NKMeans::FillHnswSetting(
+                                                *add_index->mutable_global_hnsw_index()->mutable_vector_settings(),
+                                                name, value.StringValue(), error);
+                                            break;
+                                        }
                                         case Ydb::Table::TableIndex::kGlobalFulltextPlainIndex: {
                                             NKikimr::NFulltext::FillSetting(
                                                 *add_index->mutable_global_fulltext_plain_index()->mutable_fulltext_settings(),
@@ -2706,6 +2851,14 @@ public:
                         case Ydb::Table::TableIndex::kGlobalVectorKmeansTreeIndex: {
                             TString error;
                             if (!NKikimr::NKMeans::ValidateSettingsPartial(add_index->global_vector_kmeans_tree_index().vector_settings(), error)) {
+                                ctx.AddError(TIssue(ctx.GetPosition(action.Pos()), error));
+                                return SyncError();
+                            }
+                            break;
+                        }
+                        case Ydb::Table::TableIndex::kGlobalHnswIndex: {
+                            TString error;
+                            if (!NKikimr::NKMeans::ValidateHnswSettingsPartial(add_index->global_hnsw_index().vector_settings(), error)) {
                                 ctx.AddError(TIssue(ctx.GetPosition(action.Pos()), error));
                                 return SyncError();
                             }
@@ -3009,6 +3162,8 @@ public:
                                 const auto typeName = to_upper(TString(type.Value()));
                                 if (typeName == "COUNT_MIN_SKETCH") {
                                     add_statistics->add_types(Ydb::Table::TableMultiColumnStatistics::COUNT_MIN_SKETCH);
+                                } else if (typeName == "EQ_HEIGHT_HISTOGRAM") {
+                                    add_statistics->add_types(Ydb::Table::TableMultiColumnStatistics::EQ_HEIGHT_HISTOGRAM);
                                 } else {
                                     ctx.AddError(TIssue(ctx.GetPosition(type.Pos()),
                                         TStringBuilder() << "Unknown statistic type: " << TString(type.Value())));
@@ -3078,6 +3233,38 @@ public:
                                             TStringBuilder() << "Unknown changefeed format: " << format));
                                         return SyncError();
                                     }
+                                } else if (name == "compression") {
+                                    auto compression = to_lower(TString(
+                                        setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
+                                    ));
+
+                                    if (compression == "none") {
+                                        add_changefeed->mutable_compression()->mutable_none();
+                                    } else if (compression == "zstd") {
+                                        add_changefeed->mutable_compression()->mutable_zstd();
+                                    } else {
+                                        ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                                            TStringBuilder() << "Unknown changefeed compression codec: " << compression));
+                                        return SyncError();
+                                    }
+                                } else if (name == "compression_level") {
+                                    if (!add_changefeed->has_compression()
+                                            || !add_changefeed->compression().has_zstd()) {
+                                        ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                                            "Changefeed compression level requires ZSTD compression"));
+                                        return SyncError();
+                                    }
+
+                                    auto value = TString(
+                                        setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
+                                    );
+                                    i32 level;
+                                    if (!TryFromString(value, level)) {
+                                        ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                                            "Changefeed compression level must be a 32-bit integer"));
+                                        return SyncError();
+                                    }
+                                    add_changefeed->mutable_compression()->mutable_zstd()->set_level(level);
                                 } else if (name == "initial_scan") {
                                     auto value = TString(
                                         setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
@@ -3108,9 +3295,9 @@ public:
                                         setting.Value().Cast<TCoInterval>().Literal().Value()
                                     );
 
-                                    if (value <= 0) {
+                                    if (value < static_cast<i64>(TDuration::Seconds(1).MicroSeconds())) {
                                         ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
-                                            TStringBuilder() << name << " must be positive"));
+                                            TStringBuilder() << name << " must be at least 1 second"));
                                         return SyncError();
                                     }
 
@@ -3225,6 +3412,140 @@ public:
                             return SyncError();
                         }
                     }
+                } else if (name == "rebuildIndex") {
+                    auto listNode = action.Value().Cast<TExprList>();
+                    auto add_index = alterTableRequest.add_add_indexes();
+                    TString rebuildIndexName;
+                    bool hasUserColumns = false;
+
+                    // Parse the same way as addIndex
+                    for (size_t i = 0; i < listNode.Size(); ++i) {
+                        auto item = listNode.Item(i);
+                        auto columnTuple = item.Cast<TExprList>();
+                        auto nameNode = columnTuple.Item(0).Cast<TCoAtom>();
+                        auto n = TString(nameNode.Value());
+                        if (n == "indexName") {
+                            rebuildIndexName = TString(columnTuple.Item(1).Cast<TCoAtom>().Value());
+                            add_index->set_name(rebuildIndexName);
+                        } else if (n == "indexType") {
+                            // Will be resolved from existing index below
+                        } else if (n == "indexColumns") {
+                            auto columnList = columnTuple.Item(1).Cast<TCoAtomList>();
+                            for (auto column : columnList) {
+                                add_index->add_index_columns(TString(column.Value()));
+                            }
+                            hasUserColumns = columnList.Size() > 0;
+                        } else if (n == "dataColumns") {
+                            auto columnList = columnTuple.Item(1).Cast<TCoAtomList>();
+                            for (auto column : columnList) {
+                                add_index->add_data_columns(TString(column.Value()));
+                            }
+                        } else if (n == "indexSettings") {
+                            // Defer settings parsing until after we resolve the index type
+                        }
+                    }
+
+                    // Find existing index in table metadata
+                    const NYql::TIndexDescription* existingIndex = nullptr;
+                    for (const auto& idx : table.Metadata->Indexes) {
+                        if (idx.Name == rebuildIndexName) {
+                            existingIndex = &idx;
+                            break;
+                        }
+                    }
+
+                    if (!existingIndex) {
+                        ctx.AddError(TIssue(ctx.GetPosition(action.Pos()),
+                            TStringBuilder() << "Index '" << rebuildIndexName << "' not found"));
+                        return SyncError();
+                    }
+
+                    if (!NYql::TIndexDescription::IsVectorIndex(existingIndex->Type)) {
+                        ctx.AddError(TIssue(ctx.GetPosition(action.Pos()),
+                            TStringBuilder() << "REBUILD INDEX is only supported for vector indexes"));
+                        return SyncError();
+                    }
+
+                    Ydb::Table::GlobalVectorKMeansTreeIndex* vectorIndex = nullptr;
+                    if (existingIndex->Type == NYql::TIndexDescription::EType::GlobalSyncHnsw) {
+                        if (!SessionCtx->Config().FeatureFlags.GetEnableHnswIndex()) {
+                            ctx.AddError(TIssue(ctx.GetPosition(action.Pos()),
+                                "HNSW index support is disabled (EnableHnswIndex)"));
+                            return SyncError();
+                        }
+                        vectorIndex = add_index->mutable_global_hnsw_index();
+                    } else {
+                        vectorIndex = add_index->mutable_global_vector_kmeans_tree_index();
+                    }
+
+                    // If user didn't provide ON columns, inherit from existing index
+                    if (!hasUserColumns) {
+                        for (const auto& col : existingIndex->KeyColumns) {
+                            add_index->add_index_columns(col);
+                        }
+                    }
+                    // Inherit data columns if user didn't provide any
+                    if (add_index->data_columns().empty()) {
+                        for (const auto& col : existingIndex->DataColumns) {
+                            add_index->add_data_columns(col);
+                        }
+                    }
+
+                    // Parse user-provided index settings (don't pre-populate with existing;
+                    // schemeshard will merge with existing settings in Prepare)
+                    auto* vectorSettings = vectorIndex->mutable_vector_settings();
+                    for (size_t i = 0; i < listNode.Size(); ++i) {
+                        auto item = listNode.Item(i);
+                        auto columnTuple = item.Cast<TExprList>();
+                        auto nameNode = columnTuple.Item(0).Cast<TCoAtom>();
+                        auto n = TString(nameNode.Value());
+                        if (n == "indexSettings") {
+                            auto indexSettings = columnTuple.Item(1).Cast<TCoAtomList>();
+                            for (const auto& indexSetting : indexSettings.Cast<TCoNameValueTupleList>()) {
+                                YQL_ENSURE(indexSetting.Value().Maybe<TCoAtom>());
+                                const auto& settingName = to_lower(indexSetting.Name().StringValue());
+                                const auto& value = indexSetting.Value().Cast<TCoAtom>();
+
+                                if (settingName == "distance" || settingName == "similarity"
+                                    || settingName == "vector_type" || settingName == "vector_dimension")
+                                {
+                                    ctx.AddError(TIssue(ctx.GetPosition(value.Pos()),
+                                        "Can't override parameters distance, similarity, vector_type or vector_dimension on index rebuild"));
+                                    return SyncError();
+                                }
+
+                                TString error;
+                                if (settingName == "parallel") {
+                                    ui32 result = 0;
+                                    if (TryFromString(value.StringValue(), result) && result > 0) {
+                                        add_index->set_parallel(result);
+                                    } else {
+                                        error = TStringBuilder() << "Invalid " << settingName << ": " << value.StringValue();
+                                    }
+                                } else {
+                                    const auto fillSetting = add_index->type_case() == Ydb::Table::TableIndex::kGlobalHnswIndex
+                                        ? NKikimr::NKMeans::FillHnswSetting : NKikimr::NKMeans::FillSetting;
+                                    fillSetting(*vectorSettings, settingName, value.StringValue(), error);
+                                }
+                                if (error) {
+                                    ctx.AddError(TIssue(ctx.GetPosition(value.Pos()), error));
+                                    return SyncError();
+                                }
+                            }
+                        }
+                    }
+
+                    // NB: don't run ValidateSettingsPartial here. On rebuild the nested
+                    // VectorIndexSettings (metric/vector_type/vector_dimension) is inherited
+                    // from the existing index and cannot be provided by the user, so it is
+                    // always empty at this point and the check would spuriously fail with
+                    // "vector index settings should be set". levels/clusters are already
+                    // bounds-checked in FillSetting, and full validation runs on the
+                    // schemeshard side after merging with the existing index settings.
+
+                    // Mark as rebuild via flags
+                    alterTableFlags |= NKqpProto::TKqpSchemeOperation::FLAG_REBUILD_INDEX;
+
                 } else if (name == "compact") {
                     if (table.Metadata->StoreType == EStoreType::Row && !SessionCtx->Config().FeatureFlags.GetEnableForcedCompactions()) {
                         ctx.AddError(TIssue(ctx.GetPosition(action.Name().Pos()),
@@ -3277,20 +3598,27 @@ public:
             bool isColumn = (table.Metadata->StoreType == EStoreType::Column);
 
             if (isTableStore) {
-                AFL_VERIFY(false);
+                YDB_LOG_VERIFY(false);
                 if (!isColumn) {
                     ctx.AddError(TIssue(ctx.GetPosition(input->Pos()),
                         TStringBuilder() << "TABLESTORE with not COLUMN store"));
                     return SyncError();
                 }
                 future = Gateway->AlterTableStore(cluster, ParseAlterTableStoreSettings(maybeAlter.Cast()));
-            } else if (isColumn) {
+            } else if (isColumn && !hasGeneratedColumns) {
                 future = Gateway->AlterColumnTable(cluster, std::move(alterTableRequest));
             } else {
                 TMaybe<TString> requestType;
                 if (!SessionCtx->Query().DocumentApiRestricted) {
                     requestType = NKikimr::NDocApi::RequestType;
                 }
+
+                if (hasGeneratedColumns && indexBuildSettings.has_column_build_operation()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(input->Pos()),
+                        "Adding VIRTUAL GENERATED columns together with columns requiring a build is not supported"));
+                    return SyncError();
+                }
+
                 future = Gateway->AlterTable(cluster, std::move(alterTableRequest), requestType, alterTableFlags, std::move(indexBuildSettings));
             }
 
@@ -3559,6 +3887,11 @@ public:
             TDropReplicationSettings settings;
             settings.Name = TString(dropReplication.Replication());
             settings.Cascade = (dropReplication.Cascade().Value() == "1");
+            if (const auto cleanup = dropReplication.SourceCleanup()) {
+                settings.SourceCleanup = cleanup.Cast().Value() == "abandon"
+                    ? NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON
+                    : NKikimrReplication::SOURCE_CLEANUP_POLICY_DROP;
+            }
 
             auto cluster = TString(dropReplication.DataSink().Cluster());
             auto future = Gateway->DropReplication(cluster, settings);
@@ -3781,6 +4114,24 @@ public:
 
         if (auto kiObject = TMaybeNode<TKiDropObject>(input)) {
             return TDropObjectTransformer("DROP OBJECT", Gateway, SessionCtx).Execute(kiObject.Cast(), input, ctx);
+        }
+
+        if (auto killSession = TMaybeNode<TKiKillSession>(input)) {
+            auto requireStatus = RequireChild(*input, TKiKillSession::idx_World);
+            if (requireStatus.Level != TStatus::Ok) {
+                return SyncStatus(requireStatus);
+            }
+
+            const auto node = killSession.Cast();
+            const auto parameter = node.SessionId().Maybe<TCoParameter>();
+            const TString target = parameter
+                ? parameter.Cast().Name().StringValue()
+                : node.SessionId().Cast<TCoUtf8>().Literal().StringValue();
+            auto future = Gateway->KillSession(TString(node.DataSink().Cluster()), target, bool(parameter));
+            return WrapFuture(future,
+                [](const IKikimrGateway::TGenericResult&, const TExprNode::TPtr& input, TExprContext& ctx) {
+                    return ctx.NewWorld(input->Pos());
+                }, "Preparing KILL SESSION");
         }
 
         if (auto maybeCreateGroup = TMaybeNode<TKiCreateGroup>(input)) {
@@ -4079,6 +4430,69 @@ public:
     }
 
 private:
+    template <typename TProto>
+    bool ParseDataPlacementSettings(TCoNameValueTupleList settings, TProto* proto, TStringBuf entity, TExprContext& ctx)
+    {
+        for (auto setting : settings) {
+            const auto name = setting.Name().Value();
+            if constexpr (std::is_same_v<TProto, Ydb::Table::Tier>) {
+                if (name == "key_index_in_descriptor" || name == "group_indexes_in_descriptor") {
+                    const bool value = FromString<bool>(setting.Value().Cast<TCoBool>().Literal().Value());
+                    if (name == "key_index_in_descriptor") {
+                        proto->set_key_index_in_descriptor(value);
+                    } else {
+                        proto->set_group_indexes_in_descriptor(value);
+                    }
+                    continue;
+                }
+            }
+            if (name == "name") {
+                proto->set_name(TString(setting.Value().Cast<TCoAtom>().Value()));
+            } else if (name == "data") {
+                const auto data = TString(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+                proto->mutable_data()->set_media(data);
+            } else if (name == "compression") {
+                const auto compression = TString(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+                const auto normalized = to_lower(compression);
+                if (normalized == "off") {
+                    proto->set_compression(TProto::COMPRESSION_NONE);
+                } else if (normalized == "lz4") {
+                    proto->set_compression(TProto::COMPRESSION_LZ4);
+                } else if (normalized == "zstd") {
+                    proto->set_compression(TProto::COMPRESSION_ZSTD);
+                } else {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                        TStringBuilder() << "Unknown compression '" << compression << "' for a " << entity));
+                    return false;
+                }
+            } else if (name == "compression_level") {
+                const auto level = FromString<i32>(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+                proto->set_compression_level(level);
+            } else if (name == "cache_mode") {
+                if (!SessionCtx->Config().FeatureFlags.GetEnableTableCacheModes()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()), "Setting cache_mode is not allowed"));
+                    return false;
+                }
+                const auto cacheMode = TString(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+                const auto normalized = to_lower(cacheMode);
+                if (normalized == "regular") {
+                    proto->set_cache_mode(TProto::CACHE_MODE_REGULAR);
+                } else if (normalized == "in_memory") {
+                    proto->set_cache_mode(TProto::CACHE_MODE_IN_MEMORY);
+                } else {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                        TStringBuilder() << "Unknown cache mode '" << cacheMode << "' for a " << entity));
+                    return false;
+                }
+            } else {
+                ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                    TStringBuilder() << "Unknown " << entity << " setting name: " << name));
+                return false;
+            }
+        }
+        return true;
+    }
+
     using TExecuteRunFunc = std::function<TIntrusivePtr<IKikimrQueryExecutor::TAsyncQueryResult>(
         const IKikimrQueryExecutor::TExecuteSettings& settings)>;
     using TExecuteFinalizeFunc = std::function<void(TExprBase node, const IKikimrQueryExecutor::TQueryResult& result,
@@ -4255,7 +4669,7 @@ private:
 
     bool ParseEncodingSettings(
         const TExprList& alterColumnList,
-        Ydb::Table::ColumnMeta* columnDest,
+        NKikimrKqp::TKqpColumnMetadataProto* columnDest,
         TExprContext& ctx,
         EKikimrTableKind tableKind)
     {
@@ -4266,7 +4680,7 @@ private:
         }
 
         if (encodingList.Empty()) {
-            columnDest->add_encoding();
+            columnDest->AddEncoding();
             return true;
         } else if (encodingList.Size() > 1) {
             ctx.AddError(TIssue(ctx.GetPosition(encodingList.Pos()), "Invalid column encoding parameters"));
@@ -4294,9 +4708,9 @@ private:
                     << "ENCODING(DICT) is disabled."));
                 return false;
             }
-            columnDest->add_encoding()->mutable_dictionary();
+            columnDest->AddEncoding()->MutableDictionary();
         } else if (encodingName == "off") {
-            columnDest->add_encoding()->mutable_off();
+            columnDest->AddEncoding()->MutablePlain();
         } else {
             ctx.AddError(TIssue(ctx.GetPosition(encodingList.Pos()), "Invalid column encoding parameters"));
             return false;

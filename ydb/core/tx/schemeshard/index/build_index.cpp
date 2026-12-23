@@ -15,6 +15,25 @@ void TSchemeShard::Handle(TEvIndexBuilder::TEvGetRequest::TPtr& ev, const TActor
     Execute(CreateTxGet(ev), ctx);
 }
 
+void TSchemeShard::Handle(TEvIndexBuilder::TEvCheckHnswBuildGate::TPtr& ev, const TActorContext& ctx) {
+    const auto& request = ev->Get()->Record;
+    const auto buildId = TIndexBuildId(request.GetIndexBuildId());
+    if (buildId == InvalidIndexBuildId || !request.GetTableLocalId()) {
+        return;
+    }
+    if (const auto* build = IndexBuilds.FindPtr(buildId); build &&
+            (*build)->IndexType == NKikimrSchemeOp::EIndexTypeGlobalHnsw &&
+            (*build)->State == TIndexBuildInfo::EState::Applying) {
+        return;
+    }
+    // A legacy shard may have persisted the gate but been unable to clear it
+    // during release. The DataShard applies this command only to a matching gate.
+    auto release = MakeHolder<TEvDataShard::TEvGetTableStats>(request.GetTableLocalId());
+    release->Record.SetHnswIndexBuildId(ui64(buildId));
+    release->Record.SetHnswReleaseBuild(true);
+    ctx.Send(ev->Sender, release.Release());
+}
+
 void TSchemeShard::Handle(TEvIndexBuilder::TEvCancelRequest::TPtr& ev, const TActorContext& ctx) {
     Execute(CreateTxCancel(ev), ctx);
 }
@@ -51,6 +70,10 @@ void TSchemeShard::Handle(TEvDataShard::TEvLocalKMeansResponse::TPtr& ev, const 
     Execute(CreateTxReply(ev), ctx);
 }
 
+void TSchemeShard::Handle(TEvDataShard::TEvDeltaKMeansResponse::TPtr& ev, const TActorContext& ctx) {
+    Execute(CreateTxReply(ev), ctx);
+}
+
 void TSchemeShard::Handle(TEvDataShard::TEvPrefixKMeansResponse::TPtr& ev, const TActorContext& ctx) {
     Execute(CreateTxReply(ev), ctx);
 }
@@ -71,8 +94,40 @@ void TSchemeShard::Handle(TEvDataShard::TEvBuildFulltextDictResponse::TPtr& ev, 
     Execute(CreateTxReply(ev), ctx);
 }
 
+void TSchemeShard::Handle(TEvIndexBuilder::TEvGetIndexStatsResponse::TPtr& ev, const TActorContext& ctx) {
+    Execute(CreateTxReply(ev), ctx);
+}
+
+void TSchemeShard::ClearHnswProbeAlias(TIndexBuildInfo& buildInfo) {
+    if (buildInfo.HnswProbeReplyTo) {
+        HnswProbeAliases.erase(buildInfo.HnswProbeReplyTo);
+        UnregisterAlias(buildInfo.HnswProbeReplyTo);
+        buildInfo.HnswProbeReplyTo = {};
+    }
+}
+
+void TSchemeShard::Handle(TEvPrivate::TEvProgressHnswIndexBuild::TPtr& ev, const TActorContext& ctx) {
+    if (const auto* build = IndexBuilds.FindPtr(TIndexBuildId(ev->Get()->BuildId))) {
+        (*build)->HnswProgressScheduled = false;
+        Execute(CreateTxProgress((*build)->Id), ctx);
+    }
+}
+
 void TSchemeShard::Handle(TEvPrivate::TEvIndexBuildingMakeABill::TPtr& ev, const TActorContext& ctx) {
     Execute(CreateTxBilling(ev), ctx);
+}
+
+NKikimrIndexBuilder::TIndexBuildScanSettings TSchemeShard::ResolveIndexBuildScanSettings(
+    const NKikimrIndexBuilder::TIndexBuildScanSettings& requested, bool isColumnBuild) const
+{
+    auto settings = requested;
+    if (!settings.HasMaxBatchRows()) {
+        settings.SetMaxBatchRows(isColumnBuild ? BuildColumnsMaxBatchRows : BuildIndexMaxBatchRows);
+    }
+    if (!settings.HasMaxBatchBytes()) {
+        settings.SetMaxBatchBytes(isColumnBuild ? BuildColumnsMaxBatchBytes : BuildIndexMaxBatchBytes);
+    }
+    return settings;
 }
 
 void TSchemeShard::PersistCreateBuildIndex(NIceDb::TNiceDb& db, const TIndexBuildInfo& info) {
@@ -96,6 +151,12 @@ void TSchemeShard::PersistCreateBuildIndex(NIceDb::TNiceDb& db, const TIndexBuil
     if (info.UserSID) {
         persistedBuildIndex.Update(
             NIceDb::TUpdate<Schema::IndexBuild::UserSID>(*info.UserSID)
+        );
+    }
+    if (info.IsRebuild) {
+        persistedBuildIndex.Update(
+            NIceDb::TUpdate<Schema::IndexBuild::IsRebuild>(true),
+            NIceDb::TUpdate<Schema::IndexBuild::RebuildIndexName>(info.RebuildIndexName)
         );
     }
     // Persist details of the index build operation: ImplTableDescriptions and SpecializedIndexDescription.
@@ -129,6 +190,10 @@ void TSchemeShard::PersistCreateBuildIndex(NIceDb::TNiceDb& db, const TIndexBuil
             case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
                 *serializableRepresentation.MutableVectorIndexKmeansTreeDescription() =
                     std::get<NKikimrSchemeOp::TVectorIndexKmeansTreeDescription>(info.SpecializedIndexDescription);
+                break;
+            case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
+                *serializableRepresentation.MutableHnswIndexDescription() =
+                    std::get<NKikimrSchemeOp::THnswIndexDescription>(info.SpecializedIndexDescription);
                 break;
             case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
             case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
@@ -186,6 +251,10 @@ void TSchemeShard::PersistBuildIndexSpecializedDescription(NIceDb::TNiceDb& db, 
         case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
             *serializableRepresentation.MutableVectorIndexKmeansTreeDescription() =
                 std::get<NKikimrSchemeOp::TVectorIndexKmeansTreeDescription>(info.SpecializedIndexDescription);
+            break;
+        case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
+            *serializableRepresentation.MutableHnswIndexDescription() =
+                std::get<NKikimrSchemeOp::THnswIndexDescription>(info.SpecializedIndexDescription);
             break;
         default:
             break;
@@ -331,7 +400,13 @@ void TSchemeShard::PersistBuildIndexShardStatusFulltext(NIceDb::TNiceDb& db, TIn
         NIceDb::TUpdate<Schema::IndexBuildShardStatus::FirstToken>(shardStatus.FirstToken),
         NIceDb::TUpdate<Schema::IndexBuildShardStatus::LastToken>(shardStatus.LastToken),
         NIceDb::TUpdate<Schema::IndexBuildShardStatus::FirstTokenRows>(shardStatus.FirstTokenRows),
-        NIceDb::TUpdate<Schema::IndexBuildShardStatus::LastTokenRows>(shardStatus.LastTokenRows)
+        NIceDb::TUpdate<Schema::IndexBuildShardStatus::LastTokenRows>(shardStatus.LastTokenRows),
+        NIceDb::TUpdate<Schema::IndexBuildShardStatus::FirstPrefix>(shardStatus.FirstPrefix),
+        NIceDb::TUpdate<Schema::IndexBuildShardStatus::FirstPrefixDocCount>(shardStatus.FirstPrefixDocCount),
+        NIceDb::TUpdate<Schema::IndexBuildShardStatus::FirstPrefixSumDocLength>(shardStatus.FirstPrefixSumDocLength),
+        NIceDb::TUpdate<Schema::IndexBuildShardStatus::LastPrefix>(shardStatus.LastPrefix),
+        NIceDb::TUpdate<Schema::IndexBuildShardStatus::LastPrefixDocCount>(shardStatus.LastPrefixDocCount),
+        NIceDb::TUpdate<Schema::IndexBuildShardStatus::LastPrefixSumDocLength>(shardStatus.LastPrefixSumDocLength)
     );
 }
 
@@ -361,7 +436,13 @@ void TSchemeShard::PersistBuildIndexShardStatusReset(NIceDb::TNiceDb& db, TIndex
         NIceDb::TUpdate<Schema::IndexBuildShardStatus::FirstToken>(""),
         NIceDb::TUpdate<Schema::IndexBuildShardStatus::LastToken>(""),
         NIceDb::TUpdate<Schema::IndexBuildShardStatus::FirstTokenRows>(0),
-        NIceDb::TUpdate<Schema::IndexBuildShardStatus::LastTokenRows>(0)
+        NIceDb::TUpdate<Schema::IndexBuildShardStatus::LastTokenRows>(0),
+        NIceDb::TUpdate<Schema::IndexBuildShardStatus::FirstPrefix>(""),
+        NIceDb::TUpdate<Schema::IndexBuildShardStatus::FirstPrefixDocCount>(0),
+        NIceDb::TUpdate<Schema::IndexBuildShardStatus::FirstPrefixSumDocLength>(0),
+        NIceDb::TUpdate<Schema::IndexBuildShardStatus::LastPrefix>(""),
+        NIceDb::TUpdate<Schema::IndexBuildShardStatus::LastPrefixDocCount>(0),
+        NIceDb::TUpdate<Schema::IndexBuildShardStatus::LastPrefixSumDocLength>(0)
     );
 }
 
@@ -466,6 +547,13 @@ void TSchemeShard::PersistBuildIndexClustersToSample(NIceDb::TNiceDb& db, TIndex
     }
 }
 
+void TSchemeShard::PersistBuildIndexClusterSize(NIceDb::TNiceDb& db, const TIndexBuildInfo& info, ui32 i) {
+    auto& sizes = info.Clusters->GetClusterSizes();
+    db.Table<Schema::KMeansTreeClusters>().Key(info.Id, i).Update(
+        NIceDb::TUpdate<Schema::KMeansTreeClusters::OldSize>(sizes[i])
+    );
+}
+
 void TSchemeShard::PersistBuildIndexClustersUpdate(NIceDb::TNiceDb& db, const TIndexBuildInfo& info) {
     auto& newClusters = info.Clusters->GetClusters();
     auto& newSizes = info.Clusters->GetNextClusterSizes();
@@ -512,6 +600,7 @@ bool TSchemeShard::PersistBuildIndexForget(NIceDb::TNiceDb& db, const TIndexBuil
         if (!PersistBuildIndexSampleForgetAll(db, info)) {
             return false;
         }
+        info.KMeans.EraseStoredCompactFilterBorders(db, info.Id);
         PersistBuildIndexClustersForget(db, info);
     }
     return true;

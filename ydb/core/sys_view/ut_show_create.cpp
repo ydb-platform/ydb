@@ -6,6 +6,10 @@
 #include <ydb/library/testlib/common/test_utils.h>
 
 #include <ydb/public/lib/ydb_cli/dump/util/query_utils.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
+
+#include <yql/essentials/sql/v1/lexer/antlr4/lexer.h>
+#include <yql/essentials/sql/v1/lexer/lexer.h>
 
 #include <util/string/cast.h>
 #include <util/string/subst.h>
@@ -18,6 +22,47 @@ using namespace NYdb::NDump;
 
 namespace {
 
+struct TChangefeedTopicSettings {
+    TDuration RetentionPeriod;
+    ui64 MinActivePartitions = 0;
+    ui64 MaxActivePartitions = 0;
+    NTopic::EAutoPartitioningStrategy AutoPartitioningStrategy = NTopic::EAutoPartitioningStrategy::Unspecified;
+    TDuration AutoPartitioningStabilizationWindow;
+    ui32 AutoPartitioningUpUtilizationPercent = 0;
+    ui32 AutoPartitioningDownUtilizationPercent = 0;
+    std::optional<size_t> InitialPartitionCount;
+
+    bool operator==(const TChangefeedTopicSettings& other) const {
+        return RetentionPeriod == other.RetentionPeriod
+            && MinActivePartitions == other.MinActivePartitions
+            && MaxActivePartitions == other.MaxActivePartitions
+            && AutoPartitioningStrategy == other.AutoPartitioningStrategy
+            && AutoPartitioningStabilizationWindow == other.AutoPartitioningStabilizationWindow
+            && AutoPartitioningUpUtilizationPercent == other.AutoPartitioningUpUtilizationPercent
+            && AutoPartitioningDownUtilizationPercent == other.AutoPartitioningDownUtilizationPercent
+            && InitialPartitionCount == other.InitialPartitionCount;
+    }
+
+    TString DebugString() const {
+        return TStringBuilder()
+            << "{ retention_us: " << RetentionPeriod.MicroSeconds()
+            << ", min_active_partitions: " << MinActivePartitions
+            << ", max_active_partitions: " << MaxActivePartitions
+            << ", auto_partitioning_strategy: " << static_cast<ui32>(AutoPartitioningStrategy)
+            << ", auto_partitioning_stabilization_window_us: " << AutoPartitioningStabilizationWindow.MicroSeconds()
+            << ", auto_partitioning_up_utilization_percent: " << AutoPartitioningUpUtilizationPercent
+            << ", auto_partitioning_down_utilization_percent: " << AutoPartitioningDownUtilizationPercent
+            << ", initial_partition_count: "
+            << (InitialPartitionCount ? ToString(*InitialPartitionCount) : TString("not compared"))
+            << " }";
+    }
+};
+
+struct TChangefeedRoundTripSpec {
+    TString Name;
+    bool CompareInitialPartitionCount = true;
+};
+
 class TShowCreateChecker {
 public:
 
@@ -27,11 +72,13 @@ public:
         , QueryClient(NQuery::TQueryClient(Env.GetDriver()))
         , Session(QueryClient.GetSession().GetValueSync().GetSession())
     {
+        Runtime.GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        Runtime.GetAppData().FeatureFlags.SetDisableOldSecrets(false);
         CreateTier("tier1");
         CreateTier("tier2");
     }
 
-    void WaitForCdcStreamReady(const std::string& streamPath) {
+    void WaitForCdcStreamReady(const TString& streamPath) {
         for (int i = 0; i < 60; ++i) {
             auto pathDesc = DescribePath(Runtime, TString(streamPath));
             if (pathDesc.HasCdcStreamDescription()
@@ -50,6 +97,10 @@ public:
 
     std::string ShowCreateExternalDataSource(NQuery::TSession& session, const std::string& dataSourceName) {
         return ShowCreate(session, "EXTERNAL DATA SOURCE", dataSourceName);
+    }
+
+    std::string ShowCreateExternalTable(NQuery::TSession& session, const std::string& tableName) {
+        return ShowCreate(session, "EXTERNAL TABLE", tableName);
     }
 
     void CheckShowCreateTable(const std::string& query, const std::string& tableName, TString formatQuery = "", bool temporary = false, bool initialScan = false) {
@@ -89,6 +140,63 @@ public:
         CompareDescriptions(describeResultOrig, describeResultNew, showCreateTableQuery);
     }
 
+    void CheckChangefeedRoundTrip(const std::string& query, const std::string& tableName,
+            const std::string& changefeedName, const std::string& alterTopicQuery = {},
+            bool compareInitialPartitionCount = true)
+    {
+        CheckChangefeedsRoundTrip(query, tableName,
+            {{TString(changefeedName), compareInitialPartitionCount}}, alterTopicQuery);
+    }
+
+    void CheckChangefeedsRoundTrip(const std::string& query, const std::string& tableName,
+            const TVector<TChangefeedRoundTripSpec>& changefeeds,
+            const std::string& alterTopicQuery = {})
+    {
+        ExecuteQuery(Session, query);
+
+        for (const auto& changefeed : changefeeds) {
+            WaitForCdcStreamReady(TStringBuilder() << "/Root/" << tableName << "/" << changefeed.Name);
+        }
+
+        if (!alterTopicQuery.empty()) {
+            ExecuteQuery(Session, alterTopicQuery);
+        }
+
+        const auto originalTableDescription = DescribeTable(tableName);
+        TVector<TChangefeedTopicSettings> originalTopicSettings;
+        originalTopicSettings.reserve(changefeeds.size());
+        for (const auto& changefeed : changefeeds) {
+            const TString topicPath = TStringBuilder() << "/Root/" << tableName << "/" << changefeed.Name;
+            originalTopicSettings.push_back(
+                DescribeTopicSettings(topicPath, changefeed.CompareInitialPartitionCount));
+        }
+        const auto showCreateTableQuery = ShowCreateTable(Session, tableName);
+
+        DropTable(Session, tableName);
+        ExecuteDdlStatements(TString(showCreateTableQuery));
+        for (const auto& changefeed : changefeeds) {
+            WaitForCdcStreamReady(TStringBuilder() << "/Root/" << tableName << "/" << changefeed.Name);
+        }
+
+        const auto recreatedTableDescription = DescribeTable(tableName);
+
+        CompareDescriptions(originalTableDescription, recreatedTableDescription, showCreateTableQuery);
+        for (size_t i = 0; i < changefeeds.size(); ++i) {
+            const auto& changefeed = changefeeds[i];
+            const TString topicPath = TStringBuilder() << "/Root/" << tableName << "/" << changefeed.Name;
+            const auto recreatedTopicSettings =
+                DescribeTopicSettings(topicPath, changefeed.CompareInitialPartitionCount);
+            UNIT_ASSERT_C(originalTopicSettings[i] == recreatedTopicSettings,
+                "Changefeed topic settings differ after SHOW CREATE TABLE round-trip"
+                << "\nChangefeed: " << changefeed.Name
+                << "\nOriginal: " << originalTopicSettings[i].DebugString()
+                << "\nRecreated: " << recreatedTopicSettings.DebugString()
+                << "\nDDL:\n" << showCreateTableQuery);
+        }
+
+        DropTable(Session, tableName);
+    }
+
     // Checks that the view created from the description provided by the `SHOW CREATE VIEW` statement
     // can be used to create a view with a description equal to the original.
     void CheckShowCreateView(const std::string& query, const std::string& viewName, const std::string& formatQuery = "") {
@@ -113,6 +221,21 @@ public:
     }
 
 private:
+
+    void ExecuteDdlStatements(const TString& query) {
+        NSQLTranslationV1::TLexers lexers;
+        lexers.Antlr4 = NSQLTranslationV1::MakeAntlr4LexerFactory();
+
+        TVector<TString> statements;
+        NYql::TIssues issues;
+        UNIT_ASSERT_C(NSQLTranslationV1::SplitQueryToStatements(
+            query, NSQLTranslationV1::MakeLexer(lexers, false), statements, issues), issues.ToString());
+        UNIT_ASSERT(!statements.empty());
+
+        for (const auto& statement : statements) {
+            ExecuteQuery(Session, statement);
+        }
+    }
 
     void CreateTier(const std::string& tierName) {
         ExecuteQuery(Session, std::format(R"(
@@ -157,6 +280,29 @@ private:
         auto tableDesc = describeTable(std::move(tablePath));
 
         return tableDesc;
+    }
+
+    TChangefeedTopicSettings DescribeTopicSettings(const TString& topicPath, bool includeInitialPartitionCount) {
+        NTopic::TTopicClient topicClient(Env.GetDriver(), NTopic::TTopicClientSettings().Database("/Root"));
+        auto result = topicClient.DescribeTopic(topicPath).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        const auto& description = result.GetTopicDescription();
+        const auto& partitioningSettings = description.GetPartitioningSettings();
+
+        TChangefeedTopicSettings settings;
+        settings.RetentionPeriod = description.GetRetentionPeriod();
+        settings.MinActivePartitions = partitioningSettings.GetMinActivePartitions();
+        settings.MaxActivePartitions = partitioningSettings.GetMaxActivePartitions();
+        const auto& autoPartitioningSettings = partitioningSettings.GetAutoPartitioningSettings();
+        settings.AutoPartitioningStrategy = autoPartitioningSettings.GetStrategy();
+        settings.AutoPartitioningStabilizationWindow = autoPartitioningSettings.GetStabilizationWindow();
+        settings.AutoPartitioningUpUtilizationPercent = autoPartitioningSettings.GetUpUtilizationPercent();
+        settings.AutoPartitioningDownUtilizationPercent = autoPartitioningSettings.GetDownUtilizationPercent();
+        if (includeInitialPartitionCount) {
+            settings.InitialPartitionCount = description.GetPartitions().size();
+        }
+        return settings;
     }
 
     NKikimrSchemeOp::TViewDescription DescribeView(const std::string& viewName) {
@@ -275,6 +421,7 @@ private:
         FillPartitioningSettings(scheme, tableDesc);
         FillKeyBloomFilter(scheme, tableDesc);
         FillReadReplicasSettings(scheme, tableDesc);
+        FillMetricsSettings(scheme, tableDesc);
 
         TString error;
         Ydb::StatusIds::StatusCode status;
@@ -778,6 +925,46 @@ Y_UNIT_TEST(TableWithMultiColumnStatistics) {
     );
 }
 
+Y_UNIT_TEST(TableWithEqHeightHistogram) {
+    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true});
+
+    TShowCreateChecker checker(env);
+
+    checker.CheckShowCreateTable(
+        R"(
+            CREATE TABLE test_show_create (
+                Key Uint64,
+                a Uint64,
+                b Utf8,
+                PRIMARY KEY (Key),
+                STATISTICS s ON (a, b) WITH (EQ_HEIGHT_HISTOGRAM)
+            );
+        )", "test_show_create",
+        R"(
+            CREATE TABLE `test_show_create` (
+                `Key` Uint64,
+                `a` Uint64,
+                `b` Utf8,
+                STATISTICS `s` ON (`a`, `b`) WITH (EQ_HEIGHT_HISTOGRAM),
+                PRIMARY KEY (`Key`)
+            );
+        )"
+    );
+
+    checker.CheckShowCreateTable(
+        R"(
+            CREATE TABLE test_show_create (
+                Key Uint64 NOT NULL,
+                a Uint64,
+                b Utf8,
+                PRIMARY KEY (Key),
+                STATISTICS s ON (a, b) WITH (EQ_HEIGHT_HISTOGRAM)
+            )
+            WITH (STORE = COLUMN);
+        )", "test_show_create"
+    );
+}
+
 Y_UNIT_TEST(TableWithMultiColumnStatisticsWithoutWith) {
     TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true});
 
@@ -1092,6 +1279,210 @@ Y_UNIT_TEST(TableReadReplicas) {
     );
 }
 
+Y_UNIT_TEST(TableMetricsLevel) {
+    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true, .EnableDetailedMetrics = true});
+
+    env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_EXECUTER, NActors::NLog::PRI_DEBUG);
+    env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_COMPILE_SERVICE, NActors::NLog::PRI_DEBUG);
+    env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_TRACE);
+    env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::SYSTEM_VIEWS, NActors::NLog::PRI_DEBUG);
+
+    TShowCreateChecker checker(env);
+
+    checker.CheckShowCreateTable(
+        R"(
+            CREATE TABLE test_show_create (
+                Key Uint64 NOT NULL,
+                Value String NOT NULL,
+                PRIMARY KEY (Key)
+            )
+            WITH (
+                METRICS_LEVEL = "TABLE"
+            );
+        )", "test_show_create"
+    );
+
+    checker.CheckShowCreateTable(
+        R"(
+            CREATE TABLE test_show_create (
+                Key Uint64 NOT NULL,
+                Value String NOT NULL,
+                PRIMARY KEY (Key)
+            )
+            WITH (
+                METRICS_LEVEL = "PARTITION"
+            );
+        )", "test_show_create",
+        R"(
+            CREATE TABLE `test_show_create` (
+                `Key` Uint64 NOT NULL,
+                `Value` String NOT NULL,
+                PRIMARY KEY (`Key`)
+            )
+            WITH (METRICS_LEVEL = 'PARTITION');
+        )"
+    );
+
+    checker.CheckShowCreateTable(
+        R"(
+            CREATE TABLE test_show_create (
+                Key Uint64 NOT NULL,
+                Value String NOT NULL,
+                PRIMARY KEY (Key)
+            )
+            WITH (
+                METRICS_LEVEL = "DATABASE"
+            );
+        )", "test_show_create",
+        R"(
+            CREATE TABLE `test_show_create` (
+                `Key` Uint64 NOT NULL,
+                `Value` String NOT NULL,
+                PRIMARY KEY (`Key`)
+            )
+            WITH (METRICS_LEVEL = 'DATABASE');
+        )"
+    );
+}
+
+Y_UNIT_TEST(TableMetricsLevelAfterAlter) {
+    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true, .EnableDetailedMetrics = true});
+    TShowCreateChecker checker(env);
+
+    // RESET leaves no METRICS_LEVEL, and with nothing else set, no WITH at all.
+    checker.CheckShowCreateTable(
+        R"(
+            CREATE TABLE test_show_create (
+                Key Uint64 NOT NULL,
+                Value String NOT NULL,
+                PRIMARY KEY (Key)
+            )
+            WITH (
+                METRICS_LEVEL = "TABLE"
+            );
+            ALTER TABLE test_show_create RESET (METRICS_LEVEL);
+        )", "test_show_create",
+        R"(
+            CREATE TABLE `test_show_create` (
+                `Key` Uint64 NOT NULL,
+                `Value` String NOT NULL,
+                PRIMARY KEY (`Key`)
+            );
+        )"
+    );
+
+    const std::string createWithOtherSettings = R"(
+        CREATE TABLE test_show_create (
+            Key Uint64 NOT NULL,
+            Value String NOT NULL,
+            Ts Timestamp,
+            PRIMARY KEY (Key)
+        )
+        WITH (
+            AUTO_PARTITIONING_BY_SIZE = ENABLED,
+            AUTO_PARTITIONING_PARTITION_SIZE_MB = 1000,
+            AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 2,
+            READ_REPLICAS_SETTINGS = "PER_AZ:1",
+            METRICS_LEVEL = "PARTITION",
+            KEY_BLOOM_FILTER = ENABLED,
+            TTL = Interval("P1D") ON Ts
+        );
+    )";
+
+    checker.CheckShowCreateTable(createWithOtherSettings, "test_show_create",
+        R"(
+            CREATE TABLE `test_show_create` (
+                `Key` Uint64 NOT NULL,
+                `Value` String NOT NULL,
+                `Ts` Timestamp,
+                PRIMARY KEY (`Key`)
+            )
+            WITH (
+                AUTO_PARTITIONING_BY_SIZE = ENABLED,
+                AUTO_PARTITIONING_PARTITION_SIZE_MB = 1000,
+                AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 2,
+                READ_REPLICAS_SETTINGS = 'PER_AZ:1',
+                METRICS_LEVEL = 'PARTITION',
+                KEY_BLOOM_FILTER = ENABLED,
+                TTL = INTERVAL('P1D') DELETE ON Ts
+            );
+        )"
+    );
+
+    // RESET drops only METRICS_LEVEL, the other settings stay.
+    checker.CheckShowCreateTable(createWithOtherSettings + R"(
+            ALTER TABLE test_show_create RESET (METRICS_LEVEL);
+        )", "test_show_create",
+        R"(
+            CREATE TABLE `test_show_create` (
+                `Key` Uint64 NOT NULL,
+                `Value` String NOT NULL,
+                `Ts` Timestamp,
+                PRIMARY KEY (`Key`)
+            )
+            WITH (
+                AUTO_PARTITIONING_BY_SIZE = ENABLED,
+                AUTO_PARTITIONING_PARTITION_SIZE_MB = 1000,
+                AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 2,
+                READ_REPLICAS_SETTINGS = 'PER_AZ:1',
+                KEY_BLOOM_FILTER = ENABLED,
+                TTL = INTERVAL('P1D') DELETE ON Ts
+            );
+        )"
+    );
+
+    // SET together with another setting in one ALTER.
+    checker.CheckShowCreateTable(createWithOtherSettings + R"(
+            ALTER TABLE test_show_create SET (METRICS_LEVEL = "TABLE", AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 3);
+        )", "test_show_create",
+        R"(
+            CREATE TABLE `test_show_create` (
+                `Key` Uint64 NOT NULL,
+                `Value` String NOT NULL,
+                `Ts` Timestamp,
+                PRIMARY KEY (`Key`)
+            )
+            WITH (
+                AUTO_PARTITIONING_BY_SIZE = ENABLED,
+                AUTO_PARTITIONING_PARTITION_SIZE_MB = 1000,
+                AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 3,
+                READ_REPLICAS_SETTINGS = 'PER_AZ:1',
+                METRICS_LEVEL = 'TABLE',
+                KEY_BLOOM_FILTER = ENABLED,
+                TTL = INTERVAL('P1D') DELETE ON Ts
+            );
+        )"
+    );
+}
+
+Y_UNIT_TEST(TableMetricsLevelIndexedCreate) {
+    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true, .EnableDetailedMetrics = true});
+    TShowCreateChecker checker(env);
+
+    checker.CheckShowCreateTable(
+        R"(
+            CREATE TABLE test_show_create (
+                Key Uint64 NOT NULL,
+                Value String NOT NULL,
+                INDEX idx GLOBAL ON (Value),
+                PRIMARY KEY (Key)
+            )
+            WITH (
+                METRICS_LEVEL = "PARTITION"
+            );
+        )", "test_show_create",
+        R"(
+            CREATE TABLE `test_show_create` (
+                `Key` Uint64 NOT NULL,
+                `Value` String NOT NULL,
+                INDEX `idx` GLOBAL SYNC ON (`Value`),
+                PRIMARY KEY (`Key`)
+            )
+            WITH (METRICS_LEVEL = 'PARTITION');
+        )"
+    );
+}
+
 Y_UNIT_TEST(TableKeyBloomFilter) {
     TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true});
 
@@ -1135,6 +1526,23 @@ Y_UNIT_TEST(TableKeyBloomFilter) {
             WITH (KEY_BLOOM_FILTER = DISABLED);
         )"
     );
+}
+
+Y_UNIT_TEST(TableTtlObjectKeyPrefix) {
+    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true});
+    env.GetServer().GetRuntime()->GetAppData().FeatureFlags.SetEnableTieringObjectKeyTree(true);
+    TShowCreateChecker checker(env);
+    checker.CheckShowCreateTable(R"(
+        CREATE TABLE test_show_create (
+            ts Timestamp NOT NULL,
+            PRIMARY KEY(ts)
+        ) WITH (
+            STORE = COLUMN,
+            TTL = Interval("P1D") TO EXTERNAL DATA SOURCE `/Root/tier1`.`archive//2026:09``utc`,
+                  Interval("P2D") TO EXTERNAL DATA SOURCE `/Root/tier1`.`cold`,
+                  Interval("P3D") DELETE ON ts
+        );
+    )", "test_show_create");
 }
 
 Y_UNIT_TEST(TableTtlSettings) {
@@ -1294,7 +1702,13 @@ Y_UNIT_TEST(TableTemporary) {
 }
 
 Y_UNIT_TEST(Table) {
-    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true, .EnableFulltextIndex = true});
+    TTestEnv env(1, 4, {
+        .StoragePools = 3,
+        .ShowCreateTable = true,
+        .EnablePgCompatibility = true,
+        .EnableFulltextIndex = true,
+        .EnableSuperLemmer = true,
+    });
 
     env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_EXECUTER, NActors::NLog::PRI_DEBUG);
     env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_COMPILE_SERVICE, NActors::NLog::PRI_DEBUG);
@@ -1326,6 +1740,17 @@ Y_UNIT_TEST(Table) {
     checker.CheckShowCreateTable(
         R"(
             CREATE TABLE test_show_create (
+                Key Uint64,
+                Text String,
+                PRIMARY KEY (Key),
+                INDEX fulltext_idx GLOBAL USING fulltext_plain ON (Text) WITH (tokenizer=standard, language="russian,english", use_filter_superlemmer=true)
+            );
+        )", "test_show_create"
+    );
+
+    checker.CheckShowCreateTable(
+        R"(
+            CREATE TABLE test_show_create (
                 Key1 Int64 NOT NULL,
                 Key2 Utf8 NOT NULL,
                 Key3 PgInt2 NOT NULL,
@@ -1347,6 +1772,19 @@ Y_UNIT_TEST(Table) {
                 Data String,
                 PRIMARY KEY (Key),
                 INDEX fulltext_idx GLOBAL USING fulltext_plain ON (Text) WITH (tokenizer=standard, use_filter_lowercase=true, use_filter_length=true, filter_length_min=3)
+            );
+            ALTER TABLE test_show_create ADD INDEX Index2 GLOBAL SYNC ON (Data);
+        )", "test_show_create"
+    );
+
+    checker.CheckShowCreateTable(
+        R"(
+            CREATE TABLE test_show_create (
+                Key Uint64,
+                Text String,
+                Data String,
+                PRIMARY KEY (Key),
+                INDEX fulltext_idx GLOBAL USING fulltext_relevance ON (Text) WITH (tokenizer=alphanumeric, use_filter_snowball=true, language="russian")
             );
             ALTER TABLE test_show_create ADD INDEX Index2 GLOBAL SYNC ON (Data);
         )", "test_show_create"
@@ -1747,6 +2185,217 @@ Y_UNIT_TEST(TableChangefeeds) {
     );
 }
 
+Y_UNIT_TEST(TableChangefeedSettingsRoundTrip) {
+    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true});
+    TShowCreateChecker checker(env);
+
+    checker.CheckChangefeedRoundTrip(R"(
+        CREATE TABLE show_create_settings (
+            Key Uint64,
+            Value String,
+            PRIMARY KEY (Key)
+        );
+        ALTER TABLE show_create_settings
+            ADD CHANGEFEED `feed` WITH (
+                MODE = 'UPDATES',
+                FORMAT = 'JSON',
+                VIRTUAL_TIMESTAMPS = TRUE,
+                BARRIERS_INTERVAL = INTERVAL('PT1S'),
+                RETENTION_PERIOD = INTERVAL('PT12H'),
+                TOPIC_AUTO_PARTITIONING = 'ENABLED',
+                TOPIC_MIN_ACTIVE_PARTITIONS = 2,
+                TOPIC_MAX_ACTIVE_PARTITIONS = 4
+            );
+    )", "show_create_settings", "feed");
+
+    checker.CheckChangefeedRoundTrip(R"(
+        CREATE TABLE show_create_settings_altered (
+            Key Uint64,
+            Value String,
+            PRIMARY KEY (Key)
+        );
+        ALTER TABLE show_create_settings_altered
+            ADD CHANGEFEED `feed` WITH (
+                MODE = 'UPDATES',
+                FORMAT = 'JSON',
+                BARRIERS_INTERVAL = INTERVAL('PT1S'),
+                RETENTION_PERIOD = INTERVAL('PT12H'),
+                TOPIC_AUTO_PARTITIONING = 'ENABLED',
+                TOPIC_MIN_ACTIVE_PARTITIONS = 2,
+                TOPIC_MAX_ACTIVE_PARTITIONS = 4
+            );
+    )", "show_create_settings_altered", "feed", R"(
+        ALTER TOPIC `/Root/show_create_settings_altered/feed` SET (
+            retention_period = INTERVAL('PT6H'),
+            min_active_partitions = 3,
+            max_active_partitions = 8,
+            auto_partitioning_strategy = 'scale_up_and_down',
+            auto_partitioning_stabilization_window = INTERVAL('PT15M'),
+            auto_partitioning_up_utilization_percent = 70,
+            auto_partitioning_down_utilization_percent = 25
+        );
+    )", false);
+
+    checker.CheckChangefeedRoundTrip(R"(
+        CREATE TABLE show_create_settings_fixed (
+            Key Uint64,
+            Value String,
+            PRIMARY KEY (Key)
+        );
+        ALTER TABLE show_create_settings_fixed
+            ADD CHANGEFEED `feed` WITH (
+                MODE = 'KEYS_ONLY',
+                FORMAT = 'JSON',
+                RETENTION_PERIOD = INTERVAL('PT3H'),
+                TOPIC_AUTO_PARTITIONING = 'DISABLED',
+                TOPIC_MIN_ACTIVE_PARTITIONS = 3
+            );
+    )", "show_create_settings_fixed", "feed");
+
+    checker.CheckChangefeedRoundTrip(R"(
+        CREATE TABLE show_create_settings_paused (
+            Key Uint64,
+            Value String,
+            PRIMARY KEY (Key)
+        );
+        ALTER TABLE show_create_settings_paused
+            ADD CHANGEFEED `feed` WITH (
+                MODE = 'KEYS_ONLY',
+                FORMAT = 'JSON',
+                RETENTION_PERIOD = INTERVAL('PT2H'),
+                TOPIC_AUTO_PARTITIONING = 'ENABLED',
+                TOPIC_MIN_ACTIVE_PARTITIONS = 2,
+                TOPIC_MAX_ACTIVE_PARTITIONS = 4
+            );
+    )", "show_create_settings_paused", "feed", R"(
+        ALTER TOPIC `/Root/show_create_settings_paused/feed`
+            SET (auto_partitioning_strategy = 'paused');
+    )");
+}
+
+Y_UNIT_TEST(TableChangefeedStringKeyPartitionSettingsRoundTrip) {
+    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true});
+    TShowCreateChecker checker(env);
+
+    checker.CheckChangefeedRoundTrip(R"(
+        CREATE TABLE show_create_string_key_settings (
+            Key Utf8,
+            Value String,
+            PRIMARY KEY (Key)
+        );
+        ALTER TABLE show_create_string_key_settings
+            ADD CHANGEFEED `feed` WITH (
+                MODE = 'UPDATES',
+                FORMAT = 'JSON',
+                TOPIC_AUTO_PARTITIONING = 'ENABLED',
+                TOPIC_MAX_ACTIVE_PARTITIONS = 4
+            );
+    )", "show_create_string_key_settings", "feed", R"(
+        ALTER TOPIC `/Root/show_create_string_key_settings/feed` SET (
+            min_active_partitions = 3,
+            max_active_partitions = 4
+        );
+    )", false);
+}
+
+Y_UNIT_TEST(TableMultipleAutoPartitionedChangefeedsRoundTrip) {
+    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true});
+    TShowCreateChecker checker(env);
+
+    checker.CheckChangefeedsRoundTrip(R"(
+        CREATE TABLE show_create_multiple_auto_changefeeds (
+            Key Uint64,
+            Value String,
+            PRIMARY KEY (Key)
+        );
+        ALTER TABLE show_create_multiple_auto_changefeeds
+            ADD CHANGEFEED `feed_scale_up` WITH (
+                MODE = 'UPDATES',
+                FORMAT = 'JSON',
+                RETENTION_PERIOD = INTERVAL('PT2H'),
+                TOPIC_AUTO_PARTITIONING = 'ENABLED',
+                TOPIC_MIN_ACTIVE_PARTITIONS = 2,
+                TOPIC_MAX_ACTIVE_PARTITIONS = 4
+            );
+        ALTER TABLE show_create_multiple_auto_changefeeds
+            ADD CHANGEFEED `feed_paused` WITH (
+                MODE = 'KEYS_ONLY',
+                FORMAT = 'JSON',
+                RETENTION_PERIOD = INTERVAL('PT3H'),
+                TOPIC_AUTO_PARTITIONING = 'ENABLED',
+                TOPIC_MIN_ACTIVE_PARTITIONS = 3,
+                TOPIC_MAX_ACTIVE_PARTITIONS = 6
+            );
+    )", "show_create_multiple_auto_changefeeds", {
+        {.Name = "feed_scale_up"},
+        {.Name = "feed_paused"},
+    }, R"(
+        ALTER TOPIC `/Root/show_create_multiple_auto_changefeeds/feed_scale_up` SET (
+            max_active_partitions = 5,
+            auto_partitioning_stabilization_window = INTERVAL('PT10M'),
+            auto_partitioning_up_utilization_percent = 75,
+            auto_partitioning_down_utilization_percent = 20
+        );
+        ALTER TOPIC `/Root/show_create_multiple_auto_changefeeds/feed_paused` SET (
+            max_active_partitions = 9,
+            auto_partitioning_strategy = 'paused',
+            auto_partitioning_stabilization_window = INTERVAL('PT20M'),
+            auto_partitioning_up_utilization_percent = 80,
+            auto_partitioning_down_utilization_percent = 30
+        );
+    )");
+}
+
+Y_UNIT_TEST(TableChangefeedSettingsWithAdditionalDdlRoundTrip) {
+    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true});
+    TShowCreateChecker checker(env);
+
+    checker.CheckChangefeedRoundTrip(R"(
+        CREATE TABLE show_create_settings_with_ddl (
+            Key Uint64,
+            Seq BigSerial,
+            IndexedValue Uint64,
+            Value String,
+            ObsoleteValue String,
+            INDEX ValueIndex GLOBAL ASYNC ON (IndexedValue) COVER (Value),
+            PRIMARY KEY (Key)
+        ) WITH (
+            AUTO_PARTITIONING_BY_SIZE = ENABLED,
+            AUTO_PARTITIONING_PARTITION_SIZE_MB = 1000,
+            AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 2
+        );
+        ALTER TABLE show_create_settings_with_ddl
+            ADD COLUMN AddedValue Utf8;
+        ALTER TABLE show_create_settings_with_ddl
+            DROP COLUMN ObsoleteValue;
+        ALTER TABLE show_create_settings_with_ddl
+            SET (AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 3);
+        ALTER TABLE show_create_settings_with_ddl ALTER INDEX ValueIndex SET (
+            AUTO_PARTITIONING_BY_LOAD = ENABLED,
+            AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 2,
+            AUTO_PARTITIONING_MAX_PARTITIONS_COUNT = 10
+        );
+        ALTER SEQUENCE IF EXISTS `/Root/show_create_settings_with_ddl/_serial_column_Seq`
+            START WITH 50
+            INCREMENT BY 11;
+        ALTER SEQUENCE IF EXISTS `/Root/show_create_settings_with_ddl/_serial_column_Seq`
+            RESTART WITH 72;
+        ALTER TABLE show_create_settings_with_ddl
+            ADD CHANGEFEED `feed` WITH (
+                MODE = 'UPDATES',
+                FORMAT = 'JSON',
+                BARRIERS_INTERVAL = INTERVAL('PT1S'),
+                RETENTION_PERIOD = INTERVAL('PT12H'),
+                TOPIC_AUTO_PARTITIONING = 'ENABLED',
+                TOPIC_MIN_ACTIVE_PARTITIONS = 2,
+                TOPIC_MAX_ACTIVE_PARTITIONS = 4
+            );
+    )", "show_create_settings_with_ddl", "feed", R"(
+        ALTER TOPIC `/Root/show_create_settings_with_ddl/feed`
+            SET (auto_partitioning_strategy = 'paused');
+    )");
+}
+
 Y_UNIT_TEST(TableChangefeedAfterInitialScan) {
     TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true});
 
@@ -1884,7 +2533,7 @@ Y_UNIT_TEST(TableSequences) {
 }
 
 Y_UNIT_TEST(TablePartitionPolicyIndexTable) {
-    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true});
+    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true, .EnablePgCompatibility = true});
 
     env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_EXECUTER, NActors::NLog::PRI_DEBUG);
     env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_COMPILE_SERVICE, NActors::NLog::PRI_DEBUG);
@@ -2048,7 +2697,7 @@ Y_UNIT_TEST(TablePartitionPolicyIndexTable) {
 }
 
 void CheckAlterColumnShowCreate(double dictionaryUniqueFraction, bool enableNativeColumns) {
-    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true, .AlterObjectEnabled = true, .EnableSparsedColumns = true, .EnableOlapCompression = true, .EnableCsDictionaryEncoding = true});
+    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true, .AlterObjectEnabled = true, .EnableSparsedColumns = true, .EnableCsDefaultValues = true, .EnableOlapCompression = true, .EnableCsDictionaryEncoding = true});
 
     env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_EXECUTER, NActors::NLog::PRI_DEBUG);
     env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_COMPILE_SERVICE, NActors::NLog::PRI_DEBUG);
@@ -2071,7 +2720,7 @@ void CheckAlterColumnShowCreate(double dictionaryUniqueFraction, bool enableNati
             )
             PARTITION BY HASH(Col1)
             WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 2);
-            ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `FORCE_SIMD_PARSING`=`true`, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`, `OTHERS_ALLOWED_FRACTION`=`0.5`, `DICTIONARY_UNIQUE_FRACTION`=`%s`, `ENABLE_NATIVE_COLUMNS`=`%s`);
+            ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `FORCE_SIMD_PARSING`=`true`, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`, `OTHERS_ALLOWED_FRACTION`=`0.5`, `DICTIONARY_UNIQUE_FRACTION`=`%s`, `ENABLE_NATIVE_COLUMNS`=`%s`, `DENSE_ENCODING_VERSION`=`1`);
             ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col3, `DEFAULT_VALUE`=`5`);
             ALTER TABLE `/Root/test_show_create` ALTER COLUMN Col2 SET COMPRESSION (algorithm=zstd, level=4);
             ALTER TABLE `/Root/test_show_create` ALTER COLUMN Col3 SET ENCODING (DICT);
@@ -2084,7 +2733,7 @@ void CheckAlterColumnShowCreate(double dictionaryUniqueFraction, bool enableNati
             CREATE TABLE `test_show_create` (
                 `Col1` Uint64 NOT NULL,
                 `Col2` JsonDocument COMPRESSION (algorithm = zstd, level = 4),
-                `Col3` Uint32 ENCODING (DICT),
+                `Col3` Uint32 DEFAULT 5 ENCODING (DICT),
                 `Col4` Uint32,
                 `Col5` Uint32 ENCODING (OFF),
                 PRIMARY KEY (`Col1`)
@@ -2095,9 +2744,7 @@ void CheckAlterColumnShowCreate(double dictionaryUniqueFraction, bool enableNati
                 AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 2
             );
 
-            ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION = ALTER_COLUMN, NAME = Col2, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME` = `SUB_COLUMNS`, `SPARSED_DETECTOR_KFF` = `20`, `COLUMNS_LIMIT` = `1024`, `MEM_LIMIT_CHUNK` = `52428800`, `OTHERS_ALLOWED_FRACTION` = `0.5`, `DICTIONARY_UNIQUE_FRACTION` = `%s`, `ENABLE_NATIVE_COLUMNS` = `%s`, `DATA_EXTRACTOR_CLASS_NAME` = `JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY` = `false`, `FORCE_SIMD_PARSING` = `true`);
-
-            ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION = ALTER_COLUMN, NAME = Col3, `DEFAULT_VALUE` = `5`);
+            ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION = ALTER_COLUMN, NAME = Col2, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME` = `SUB_COLUMNS`, `SPARSED_DETECTOR_KFF` = `20`, `COLUMNS_LIMIT` = `1024`, `MEM_LIMIT_CHUNK` = `52428800`, `OTHERS_ALLOWED_FRACTION` = `0.5`, `DICTIONARY_UNIQUE_FRACTION` = `%s`, `ENABLE_NATIVE_COLUMNS` = `%s`, `DENSE_ENCODING_VERSION` = `1`, `DATA_EXTRACTOR_CLASS_NAME` = `JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY` = `false`, `FORCE_SIMD_PARSING` = `true`);
         )", fractionStr.c_str(), nativeColumnsStr.c_str());
 
     checker.CheckShowCreateTable(query.c_str(), "test_show_create", expected);
@@ -2132,6 +2779,7 @@ Y_UNIT_TEST(TableColumnUpsertOptions) {
             WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 2);
             ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, `INSERT_OPTIONS.BUILD_INDEXES_MIN_BLOB_BYTES`=`1048576`, `INSERT_OPTIONS.BUILD_INDEXES_ENABLED`=`true`);
             ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, `SCAN_READER_POLICY_NAME`=`SIMPLE`);
+            ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, `DEDUPLICATION_ENABLED`=`false`);
             ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, `COMPACTION_PLANNER.CLASS_NAME`=`lc-buckets`,
                 `COMPACTION_PLANNER.FEATURES`=`{"levels" : [{"class_name" : "Zero", "portions_live_duration" : "5s", "expected_blobs_size" : 1000000000000, "portions_count_available" : 2},
                                 {"class_name" : "Zero"}]}`);
@@ -2150,7 +2798,80 @@ Y_UNIT_TEST(TableColumnUpsertOptions) {
                 AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 2
             );
 
-            ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION = UPSERT_OPTIONS, `INSERT_OPTIONS.BUILD_INDEXES_ENABLED` = `true`, `INSERT_OPTIONS.BUILD_INDEXES_MIN_BLOB_BYTES` = `1048576`, `SCAN_READER_POLICY_NAME` = 'SIMPLE', `COMPACTION_PLANNER.CLASS_NAME` = 'lc-buckets', `COMPACTION_PLANNER.FEATURES` = `{"levels":[{"portions_count_available":2,"portions_live_duration":"5.000000s","class_name":"Zero","expected_blobs_size":1000000000000},{"class_name":"Zero"}]}`, `METADATA_MEMORY_MANAGER.CLASS_NAME` = 'local_db', `METADATA_MEMORY_MANAGER.FEATURES` = `{"memory_cache_size":0,"fetch_on_start":false}`);
+            ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION = UPSERT_OPTIONS, `INSERT_OPTIONS.BUILD_INDEXES_ENABLED` = `true`, `INSERT_OPTIONS.BUILD_INDEXES_MIN_BLOB_BYTES` = `1048576`, `SCAN_READER_POLICY_NAME` = 'SIMPLE', `DEDUPLICATION_ENABLED` = `false`, `COMPACTION_PLANNER.CLASS_NAME` = 'lc-buckets', `COMPACTION_PLANNER.FEATURES` = `{"levels":[{"portions_count_available":2,"portions_live_duration":"5.000000s","class_name":"Zero","expected_blobs_size":1000000000000},{"class_name":"Zero"}]}`, `METADATA_MEMORY_MANAGER.CLASS_NAME` = 'local_db', `METADATA_MEMORY_MANAGER.FEATURES` = `{"memory_cache_size":0,"fetch_on_start":false}`);
+        )"
+    );
+}
+
+Y_UNIT_TEST(TableColumnCacheBlobsAfterWrite) {
+    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true, .AlterObjectEnabled = true});
+
+    env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_EXECUTER, NActors::NLog::PRI_DEBUG);
+    env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_COMPILE_SERVICE, NActors::NLog::PRI_DEBUG);
+    env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_TRACE);
+    env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::SYSTEM_VIEWS, NActors::NLog::PRI_DEBUG);
+
+    TShowCreateChecker checker(env);
+
+    checker.CheckShowCreateTable(
+        R"(
+            CREATE TABLE `/Root/test_show_create` (
+                Col1 Uint64 NOT NULL,
+                Col2 Utf8,
+                PRIMARY KEY (Col1)
+            )
+            PARTITION BY HASH(Col1)
+            WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);
+            ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, `CACHE_BLOBS_AFTER_WRITE`=`true`);
+        )", "test_show_create",
+        R"(
+            CREATE TABLE `test_show_create` (
+                `Col1` Uint64 NOT NULL,
+                `Col2` Utf8,
+                PRIMARY KEY (`Col1`)
+            )
+            PARTITION BY HASH (`Col1`)
+            WITH (
+                STORE = COLUMN,
+                AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1
+            );
+
+            ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION = UPSERT_OPTIONS, `CACHE_BLOBS_AFTER_WRITE` = `true`);
+        )"
+    );
+}
+
+Y_UNIT_TEST(TableColumnCacheBlobsAfterWriteDefault) {
+    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true, .AlterObjectEnabled = true});
+
+    env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_EXECUTER, NActors::NLog::PRI_DEBUG);
+    env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_COMPILE_SERVICE, NActors::NLog::PRI_DEBUG);
+    env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_TRACE);
+    env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::SYSTEM_VIEWS, NActors::NLog::PRI_DEBUG);
+
+    TShowCreateChecker checker(env);
+
+    checker.CheckShowCreateTable(
+        R"(
+            CREATE TABLE `/Root/test_show_create` (
+                Col1 Uint64 NOT NULL,
+                Col2 Utf8,
+                PRIMARY KEY (Col1)
+            )
+            PARTITION BY HASH(Col1)
+            WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);
+        )", "test_show_create",
+        R"(
+            CREATE TABLE `test_show_create` (
+                `Col1` Uint64 NOT NULL,
+                `Col2` Utf8,
+                PRIMARY KEY (`Col1`)
+            )
+            PARTITION BY HASH (`Col1`)
+            WITH (
+                STORE = COLUMN,
+                AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1
+            );
         )"
     );
 }
@@ -2180,10 +2901,9 @@ Y_UNIT_TEST(TableColumnUpsertIndex) {
             ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=bloom_ngramm_filter_index, TYPE=BLOOM_NGRAMM_FILTER,
                 FEATURES=`{"column_name" : "Col3", "ngramm_size" : 3,
                         "false_positive_probability" : 0.01, "case_sensitive" : false,
-                        "data_extractor" : {"class_name" : "SUB_COLUMN", "sub_column_name" : '"b.c.d"'}}`);
+                        "data_extractor" : {"class_name" : "SUB_COLUMN", "sub_column_name" : '"b.c.\x60\x60d"'}}`);
             ALTER OBJECT `Root/test_show_create` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=bloom_filter_index, TYPE=BLOOM_FILTER,
                     FEATURES=`{"column_name" : "Col2", "false_positive_probability" : 0.01, "bits_storage_type": "BITSET"}`);
-            ALTER OBJECT `Root/test_show_create` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=max_index, TYPE=MAX, FEATURES=`{"column_name": "Col2"}`);
         )", "test_show_create",
         R"(
             CREATE TABLE `test_show_create` (
@@ -2198,11 +2918,9 @@ Y_UNIT_TEST(TableColumnUpsertIndex) {
                 AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 2
             );
 
-            ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION = UPSERT_INDEX, NAME = max_index, TYPE = MAX, FEATURES = `{"column_name":"Col2"}`);
-
             ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION = UPSERT_INDEX, NAME = count_min_sketch_index, TYPE = COUNT_MIN_SKETCH, FEATURES = `{"column_names":["Col2"]}`);
 
-            ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION = UPSERT_INDEX, NAME = bloom_ngramm_filter_index, TYPE = BLOOM_NGRAMM_FILTER, FEATURES = `{"false_positive_probability":0.01,"case_sensitive":false,"ngramm_size":3,"data_extractor":{"class_name":"SUB_COLUMN","sub_column_name":"\\\"b.c.d\\\""},"bits_storage_type":"SIMPLE_STRING","column_name":"Col3"}`);
+            ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION = UPSERT_INDEX, NAME = bloom_ngramm_filter_index, TYPE = BLOOM_NGRAMM_FILTER, FEATURES = `{"false_positive_probability":0.01,"case_sensitive":false,"ngramm_size":3,"data_extractor":{"class_name":"SUB_COLUMN","sub_column_name":"\\\"b.c.````d\\\""},"bits_storage_type":"SIMPLE_STRING","column_name":"Col3"}`);
 
             ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION = UPSERT_INDEX, NAME = bloom_filter_index, TYPE = BLOOM_FILTER, FEATURES = `{"false_positive_probability":0.01,"data_extractor":{"class_name":"DEFAULT"},"bits_storage_type":"BITSET","column_name":"Col2"}`);
         )"
@@ -2210,7 +2928,7 @@ Y_UNIT_TEST(TableColumnUpsertIndex) {
 }
 
 Y_UNIT_TEST(TableColumnAlterObject) {
-    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true, .AlterObjectEnabled = true, .EnableSparsedColumns = true, .EnableOlapCompression = true, .EnableLocalIndexAsSchemeObject = false});
+    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true, .AlterObjectEnabled = true, .EnableSparsedColumns = true, .EnableCsDefaultValues = true, .EnableOlapCompression = true, .EnableLocalIndexAsSchemeObject = false});
 
     env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_EXECUTER, NActors::NLog::PRI_DEBUG);
     env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_COMPILE_SERVICE, NActors::NLog::PRI_DEBUG);
@@ -2237,7 +2955,6 @@ Y_UNIT_TEST(TableColumnAlterObject) {
                         "data_extractor" : {"class_name" : "SUB_COLUMN", "sub_column_name" : "a"}}`);
             ALTER OBJECT `Root/test_show_create` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=bloom_filter_index, TYPE=BLOOM_FILTER,
                 FEATURES=`{"column_name" : "Col2", "false_positive_probability" : 0.01}`);
-            ALTER OBJECT `Root/test_show_create` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=max_index, TYPE=MAX, FEATURES=`{"column_name": "Col2"}`);
             ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, `SCAN_READER_POLICY_NAME`=`SIMPLE`);
             ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, `COMPACTION_PLANNER.CLASS_NAME`=`lc-buckets`,
                 `COMPACTION_PLANNER.FEATURES`=`{"levels" : [{"class_name" : "Zero", "portions_live_duration" : "180s", "expected_blobs_size" : 2048000},
@@ -2250,7 +2967,7 @@ Y_UNIT_TEST(TableColumnAlterObject) {
         R"(
             CREATE TABLE `test_show_create` (
                 `Col1` Uint64 NOT NULL,
-                `Col2` Uint32 NOT NULL,
+                `Col2` Uint32 NOT NULL DEFAULT 100,
                 `Col3` JsonDocument,
                 PRIMARY KEY (`Col1`)
             )
@@ -2260,11 +2977,7 @@ Y_UNIT_TEST(TableColumnAlterObject) {
                 AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 2
             );
 
-            ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION = ALTER_COLUMN, NAME = Col2, `DEFAULT_VALUE` = `100`);
-
             ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION = ALTER_COLUMN, NAME = Col3, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME` = `SUB_COLUMNS`, `SPARSED_DETECTOR_KFF` = `20`, `COLUMNS_LIMIT` = `1024`, `MEM_LIMIT_CHUNK` = `52428800`, `OTHERS_ALLOWED_FRACTION` = `0.5`, `DATA_EXTRACTOR_CLASS_NAME` = `JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY` = `false`, `FORCE_SIMD_PARSING` = `true`);
-
-            ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION = UPSERT_INDEX, NAME = max_index, TYPE = MAX, FEATURES = `{"column_name":"Col2"}`);
 
             ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION = UPSERT_INDEX, NAME = count_min_sketch_index, TYPE = COUNT_MIN_SKETCH, FEATURES = `{"column_names":["Col2"]}`);
 
@@ -2913,6 +3626,138 @@ Y_UNIT_TEST(ExternalDataSource) {
         UNIT_ASSERT_C(noAuthRecreated.find(expected) != std::string::npos,
             "recreated eds_none is missing '" << expected << "': " << noAuthRecreated);
     }
+}
+
+Y_UNIT_TEST(ExternalTable) {
+    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true});
+
+    env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::SYSTEM_VIEWS, NActors::NLog::PRI_DEBUG);
+
+    TShowCreateChecker checker(env);
+
+    auto session = NQuery::TQueryClient(env.GetDriver()).GetSession().GetValueSync().GetSession();
+
+    // `tier1` is created by the checker's constructor as an ObjectStorage
+    // external data source.
+    ExecuteQuery(session, R"(
+        CREATE EXTERNAL TABLE `ext_table` (
+            Key Uint64 NOT NULL,
+            Value Utf8,
+            Year Int32 NOT NULL
+        ) WITH (
+            DATA_SOURCE = "tier1",
+            LOCATION = "/folder1/",
+            FORMAT = "csv_with_names",
+            COMPRESSION = "gzip",
+            PARTITIONED_BY = "['Year']"
+        );
+    )");
+
+    auto query = checker.ShowCreateExternalTable(session, "ext_table");
+    UNIT_ASSERT_C(query.find("CREATE EXTERNAL TABLE") != std::string::npos, query);
+    // The data source is referenced by its absolute path, the same way
+    // SHOW CREATE TABLE reports external data sources used for tiering.
+    for (const auto& expected : {
+             "`Key` Uint64 NOT NULL",
+             "`Value` Utf8",
+             "`Year` Int32 NOT NULL",
+             "DATA_SOURCE = '/Root/tier1'",
+             "LOCATION = '/folder1/'",
+             "FORMAT = 'csv_with_names'",
+             "COMPRESSION = 'gzip'",
+             "PARTITIONED_BY = '[\"Year\"]'",
+         }) {
+        UNIT_ASSERT_C(query.find(expected) != std::string::npos,
+            "ext_table is missing '" << expected << "': " << query);
+    }
+
+    // Round-trip: drop the external table, recreate it from the SHOW CREATE
+    // output and confirm every column and setting survived. (Full-string
+    // equality is not stable — WITH-clause property order in the formatted
+    // output is not deterministic.)
+    ExecuteQuery(session, "DROP EXTERNAL TABLE `ext_table`;");
+    ExecuteQuery(session, query);
+    auto recreated = checker.ShowCreateExternalTable(session, "ext_table");
+    for (const auto& expected : {
+             "`Key` Uint64 NOT NULL",
+             "`Value` Utf8",
+             "`Year` Int32 NOT NULL",
+             "DATA_SOURCE = '/Root/tier1'",
+             "LOCATION = '/folder1/'",
+             "FORMAT = 'csv_with_names'",
+             "COMPRESSION = 'gzip'",
+             "PARTITIONED_BY = '[\"Year\"]'",
+         }) {
+        UNIT_ASSERT_C(recreated.find(expected) != std::string::npos,
+            "recreated ext_table is missing '" << expected << "': " << recreated);
+    }
+
+    // A minimal external table: no optional settings beyond the mandatory ones.
+    ExecuteQuery(session, R"(
+        CREATE EXTERNAL TABLE `ext_table_minimal` (
+            Key Utf8 NOT NULL
+        ) WITH (
+            DATA_SOURCE = "tier1",
+            LOCATION = "obj",
+            FORMAT = "json_each_row"
+        );
+    )");
+    auto minimalQuery = checker.ShowCreateExternalTable(session, "ext_table_minimal");
+    UNIT_ASSERT_C(minimalQuery.find("`Key` Utf8 NOT NULL") != std::string::npos, minimalQuery);
+    UNIT_ASSERT_C(minimalQuery.find("DATA_SOURCE = '/Root/tier1'") != std::string::npos, minimalQuery);
+    UNIT_ASSERT_C(minimalQuery.find("LOCATION = 'obj'") != std::string::npos, minimalQuery);
+
+    ExecuteQuery(session, "DROP EXTERNAL TABLE `ext_table_minimal`;");
+    ExecuteQuery(session, minimalQuery);
+    auto minimalRecreated = checker.ShowCreateExternalTable(session, "ext_table_minimal");
+    UNIT_ASSERT_C(minimalRecreated.find("`Key` Utf8 NOT NULL") != std::string::npos, minimalRecreated);
+    UNIT_ASSERT_C(minimalRecreated.find("FORMAT = 'json_each_row'") != std::string::npos, minimalRecreated);
+
+    // Several partition columns: the list keeps its declared order and stays a
+    // JSON list. `ext_table` above covers the one-column case, where the array
+    // must not collapse into a scalar.
+    ExecuteQuery(session, R"(
+        CREATE EXTERNAL TABLE `ext_table_multi_partition` (
+            Key Uint64 NOT NULL,
+            Year Int32 NOT NULL,
+            Month Int32 NOT NULL
+        ) WITH (
+            DATA_SOURCE = "tier1",
+            LOCATION = "/folder2/",
+            FORMAT = "csv_with_names",
+            PARTITIONED_BY = "['Year', 'Month']"
+        );
+    )");
+    auto multiQuery = checker.ShowCreateExternalTable(session, "ext_table_multi_partition");
+    UNIT_ASSERT_C(multiQuery.find("PARTITIONED_BY = '[\"Year\", \"Month\"]'") != std::string::npos, multiQuery);
+
+    ExecuteQuery(session, "DROP EXTERNAL TABLE `ext_table_multi_partition`;");
+    ExecuteQuery(session, multiQuery);
+    auto multiRecreated = checker.ShowCreateExternalTable(session, "ext_table_multi_partition");
+    for (const auto& expected : {
+             "`Key` Uint64 NOT NULL",
+             "`Year` Int32 NOT NULL",
+             "`Month` Int32 NOT NULL",
+             "LOCATION = '/folder2/'",
+             "PARTITIONED_BY = '[\"Year\", \"Month\"]'",
+         }) {
+        UNIT_ASSERT_C(multiRecreated.find(expected) != std::string::npos,
+            "recreated ext_table_multi_partition is missing '" << expected << "': " << multiRecreated);
+    }
+
+    // A path type mismatch must be reported instead of silently formatting the
+    // wrong kind of object: `tier1` is an external data source, not an
+    // external table.
+    auto mismatch = session.ExecuteQuery(
+        "SHOW CREATE EXTERNAL TABLE `tier1`;", NQuery::TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_VALUES_UNEQUAL_C(mismatch.GetStatus(), EStatus::SUCCESS, "expected SHOW CREATE EXTERNAL TABLE to fail on an external data source");
+    UNIT_ASSERT_STRING_CONTAINS(mismatch.GetIssues().ToString(), "Path type mismatch");
+
+    // And the other way round: an external table is not a table.
+    auto reverseMismatch = session.ExecuteQuery(
+        "SHOW CREATE TABLE `ext_table`;", NQuery::TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_VALUES_UNEQUAL_C(reverseMismatch.GetStatus(), EStatus::SUCCESS, "expected SHOW CREATE TABLE to fail on an external table");
+    UNIT_ASSERT_STRING_CONTAINS(reverseMismatch.GetIssues().ToString(), "Path type mismatch");
 }
 
 Y_UNIT_TEST(TableColumnLocalBloomNgramFilterIndex) {

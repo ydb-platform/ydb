@@ -1157,6 +1157,11 @@
         ],
         "ColumnsAdded": [
             {
+                "ColumnId": 17,
+                "ColumnName": "IndexExportPrefixes",
+                "ColumnType": "String"
+            },
+            {
                 "ColumnId": 1,
                 "ColumnName": "PathId",
                 "ColumnType": "Uint64"
@@ -1225,12 +1230,23 @@
                 "ColumnId": 14,
                 "ColumnName": "FSSettings",
                 "ColumnType": "String"
+            },
+            {
+                "ColumnId": 15,
+                "ColumnName": "EncryptionSettings",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 16,
+                "ColumnName": "Compression",
+                "ColumnType": "String"
             }
         ],
         "ColumnsDropped": [],
         "ColumnFamilies": {
             "0": {
                 "Columns": [
+                    17,
                     1,
                     2,
                     3,
@@ -1244,7 +1260,9 @@
                     11,
                     12,
                     13,
-                    14
+                    14,
+                    15,
+                    16
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -1323,6 +1341,11 @@
                 "ColumnId": 10,
                 "ColumnName": "Kind",
                 "ColumnType": "Byte"
+            },
+            {
+                "ColumnId": 11,
+                "ColumnName": "TableDigest",
+                "ColumnType": "String"
             }
         ],
         "ColumnsDropped": [],
@@ -1338,7 +1361,8 @@
                     7,
                     8,
                     9,
-                    10
+                    10,
+                    11
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -1581,6 +1605,26 @@
                 "ColumnId": 33,
                 "ColumnName": "SmallBlobsQuotaExceeded",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 34,
+                "ColumnName": "TablesMetricsLevel",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 35,
+                "ColumnName": "StorageSpaceExhausted",
+                "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 36,
+                "ColumnName": "TiersLimit",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 37,
+                "ColumnName": "SeparateStorageSpaceErrors",
+                "ColumnType": "Bool"
             }
         ],
         "ColumnsDropped": [],
@@ -1619,7 +1663,11 @@
                     30,
                     31,
                     32,
-                    33
+                    33,
+                    34,
+                    35,
+                    36,
+                    37
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -2329,11 +2377,6 @@
         ],
         "ColumnsAdded": [
             {
-                "ColumnId": 29,
-                "ColumnName": "ColumnTableColumnsLimit",
-                "ColumnType": "Uint64"
-            },
-            {
                 "ColumnId": 1,
                 "ColumnName": "PathId",
                 "ColumnType": "Uint64"
@@ -2472,13 +2515,27 @@
                 "ColumnId": 28,
                 "ColumnName": "ImportsLimit",
                 "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 29,
+                "ColumnName": "ColumnTableColumnsLimit",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 30,
+                "ColumnName": "TablesMetricsLevel",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 31,
+                "ColumnName": "TiersLimit",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
         "ColumnFamilies": {
             "0": {
                 "Columns": [
-                    29,
                     1,
                     2,
                     3,
@@ -2506,7 +2563,10 @@
                     25,
                     26,
                     27,
-                    28
+                    28,
+                    29,
+                    30,
+                    31
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -2961,11 +3021,6 @@
         ],
         "ColumnsAdded": [
             {
-                "ColumnId": 17,
-                "ColumnName": "NeedSyncHive",
-                "ColumnType": "Bool"
-            },
-            {
                 "ColumnId": 1,
                 "ColumnName": "TxId",
                 "ColumnType": "Uint64"
@@ -3044,13 +3099,22 @@
                 "ColumnId": 16,
                 "ColumnName": "NeedUpdateObject",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 17,
+                "ColumnName": "NeedSyncHive",
+                "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 18,
+                "ColumnName": "LoadSplitLineage",
+                "ColumnType": "Bool"
             }
         ],
         "ColumnsDropped": [],
         "ColumnFamilies": {
             "0": {
                 "Columns": [
-                    17,
                     1,
                     2,
                     3,
@@ -3066,7 +3130,9 @@
                     13,
                     14,
                     15,
-                    16
+                    16,
+                    17,
+                    18
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -3315,6 +3381,16 @@
                 "ColumnId": 21,
                 "ColumnName": "IncludeIndexData",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 22,
+                "ColumnName": "CancelRequestedBy",
+                "ColumnType": "Utf8"
+            },
+            {
+                "ColumnId": 23,
+                "ColumnName": "EnableTableChecksum",
+                "ColumnType": "Bool"
             }
         ],
         "ColumnsDropped": [],
@@ -3341,7 +3417,9 @@
                     18,
                     19,
                     20,
-                    21
+                    21,
+                    22,
+                    23
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -4803,6 +4881,21 @@
                 "ColumnId": 15,
                 "ColumnName": "FSSettings",
                 "ColumnType": "String"
+            },
+            {
+                "ColumnId": 16,
+                "ColumnName": "EncryptionSettings",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 17,
+                "ColumnName": "Compression",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 18,
+                "ColumnName": "IndexExportPrefixes",
+                "ColumnType": "String"
             }
         ],
         "ColumnsDropped": [],
@@ -4823,7 +4916,10 @@
                     12,
                     13,
                     14,
-                    15
+                    15,
+                    16,
+                    17,
+                    18
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -4908,6 +5004,11 @@
                 "ColumnId": 12,
                 "ColumnName": "Kind",
                 "ColumnType": "Byte"
+            },
+            {
+                "ColumnId": 13,
+                "ColumnName": "TableDigest",
+                "ColumnType": "String"
             }
         ],
         "ColumnsDropped": [],
@@ -4924,7 +5025,8 @@
                     9,
                     10,
                     11,
-                    12
+                    12,
+                    13
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -5420,6 +5522,31 @@
                 "ColumnId": 58,
                 "ColumnName": "ParentBuildId",
                 "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 59,
+                "ColumnName": "IsRebuild",
+                "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 60,
+                "ColumnName": "RebuildIndexName",
+                "ColumnType": "Utf8"
+            },
+            {
+                "ColumnId": 61,
+                "ColumnName": "HnswWaitStartedAt",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 62,
+                "ColumnName": "HnswPhase",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 63,
+                "ColumnName": "HnswProbeRound",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
@@ -5483,7 +5610,12 @@
                     55,
                     56,
                     57,
-                    58
+                    58,
+                    59,
+                    60,
+                    61,
+                    62,
+                    63
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -5811,6 +5943,36 @@
                 "ColumnId": 19,
                 "ColumnName": "LastTokenRows",
                 "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 20,
+                "ColumnName": "FirstPrefix",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 21,
+                "ColumnName": "FirstPrefixDocCount",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 22,
+                "ColumnName": "FirstPrefixSumDocLength",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 23,
+                "ColumnName": "LastPrefix",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 24,
+                "ColumnName": "LastPrefixDocCount",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 25,
+                "ColumnName": "LastPrefixSumDocLength",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
@@ -5835,7 +5997,13 @@
                     16,
                     17,
                     18,
-                    19
+                    19,
+                    20,
+                    21,
+                    22,
+                    23,
+                    24,
+                    25
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -6498,6 +6666,16 @@
                 "ColumnId": 14,
                 "ColumnName": "SanitizedToken",
                 "ColumnType": "Utf8"
+            },
+            {
+                "ColumnId": 15,
+                "ColumnName": "CanRestoreRateLimiterMetering",
+                "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 16,
+                "ColumnName": "EnableTableChecksum",
+                "ColumnType": "Bool"
             }
         ],
         "ColumnsDropped": [],
@@ -6517,7 +6695,9 @@
                     11,
                     12,
                     13,
-                    14
+                    14,
+                    15,
+                    16
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -6655,6 +6835,21 @@
                 "ColumnId": 22,
                 "ColumnName": "SysView",
                 "ColumnType": "String"
+            },
+            {
+                "ColumnId": 23,
+                "ColumnName": "ReplicationConfig",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 24,
+                "ColumnName": "Kesus",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 25,
+                "ColumnName": "IndexIVs",
+                "ColumnType": "String"
             }
         ],
         "ColumnsDropped": [],
@@ -6682,7 +6877,10 @@
                     19,
                     20,
                     21,
-                    22
+                    22,
+                    23,
+                    24,
+                    25
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -6713,11 +6911,6 @@
         ],
         "ColumnsAdded": [
             {
-                "ColumnId": 7,
-                "ColumnName": "RowsProcessed",
-                "ColumnType": "Uint64"
-            },
-            {
                 "ColumnId": 1,
                 "ColumnName": "TxId",
                 "ColumnType": "Uint64"
@@ -6746,19 +6939,30 @@
                 "ColumnId": 6,
                 "ColumnName": "BytesProcessed",
                 "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 7,
+                "ColumnName": "RowsProcessed",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 8,
+                "ColumnName": "DataDigest",
+                "ColumnType": "String"
             }
         ],
         "ColumnsDropped": [],
         "ColumnFamilies": {
             "0": {
                 "Columns": [
-                    7,
                     1,
                     2,
                     3,
                     4,
                     5,
-                    6
+                    6,
+                    7,
+                    8
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -7299,6 +7503,21 @@
                 "ColumnId": 12,
                 "ColumnName": "TraceIds",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 13,
+                "ColumnName": "Compression",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 14,
+                "ColumnName": "CompressionLevel",
+                "ColumnType": "Int32"
+            },
+            {
+                "ColumnId": 15,
+                "ColumnName": "PartitioningMode",
+                "ColumnType": "Uint32"
             }
         ],
         "ColumnsDropped": [],
@@ -7316,7 +7535,10 @@
                     9,
                     10,
                     11,
-                    12
+                    12,
+                    13,
+                    14,
+                    15
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -7404,6 +7626,21 @@
                 "ColumnId": 12,
                 "ColumnName": "TraceIds",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 13,
+                "ColumnName": "Compression",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 14,
+                "ColumnName": "CompressionLevel",
+                "ColumnType": "Int32"
+            },
+            {
+                "ColumnId": 15,
+                "ColumnName": "PartitioningMode",
+                "ColumnType": "Uint32"
             }
         ],
         "ColumnsDropped": [],
@@ -7421,7 +7658,10 @@
                     9,
                     10,
                     11,
-                    12
+                    12,
+                    13,
+                    14,
+                    15
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -9523,6 +9763,11 @@
                 "ColumnId": 4,
                 "ColumnName": "Properties",
                 "ColumnType": "String"
+            },
+            {
+                "ColumnId": 5,
+                "ColumnName": "OperationOwnerActorId",
+                "ColumnType": "ActorID"
             }
         ],
         "ColumnsDropped": [],
@@ -9532,7 +9777,8 @@
                     1,
                     2,
                     3,
-                    4
+                    4,
+                    5
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -10351,6 +10597,11 @@
         ],
         "ColumnsAdded": [
             {
+                "ColumnId": 17,
+                "ColumnName": "DomainLocalId",
+                "ColumnType": "Uint64"
+            },
+            {
                 "ColumnId": 1,
                 "ColumnName": "OperationId",
                 "ColumnType": "Uint64"
@@ -10424,12 +10675,18 @@
                 "ColumnId": 15,
                 "ColumnName": "CancellationReason",
                 "ColumnType": "Utf8"
+            },
+            {
+                "ColumnId": 16,
+                "ColumnName": "DomainOwnerId",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
         "ColumnFamilies": {
             "0": {
                 "Columns": [
+                    17,
                     1,
                     2,
                     3,
@@ -10444,7 +10701,8 @@
                     12,
                     13,
                     14,
-                    15
+                    15,
+                    16
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -10565,6 +10823,128 @@
                     2,
                     3,
                     4
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 141,
+        "TableName": "DatabaseFreezes",
+        "TableKey": [
+            1
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "PathId",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 2,
+                "ColumnName": "State",
+                "ColumnType": "String"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1,
+                    2
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 142,
+        "TableName": "KMeansFilterBorders",
+        "TableKey": [
+            1,
+            2,
+            3,
+            4,
+            5
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 7,
+                "ColumnName": "LastPart",
+                "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 1,
+                "ColumnName": "Id",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 2,
+                "ColumnName": "Level",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 3,
+                "ColumnName": "ShardOwnerId",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 4,
+                "ColumnName": "ShardLocalId",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 5,
+                "ColumnName": "Part",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 6,
+                "ColumnName": "Data",
+                "ColumnType": "String"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    7,
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6
                 ],
                 "RoomID": 0,
                 "Codec": 0,

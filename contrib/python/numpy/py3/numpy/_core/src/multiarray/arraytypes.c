@@ -52,6 +52,7 @@
 #include "arraytypes.h"
 
 #include "umathmodule.h"
+#include "npy_static_data.h"
 
 /*
  * Define a stack allocated dummy array with only the minimum information set:
@@ -167,7 +168,7 @@ convert_to_scalar_and_retry(PyObject *op, void *ov, void *vap,
 }
 
 
-#line 165
+#line 166
 static npy_long
 MyPyLong_AsLong (PyObject *obj)
 {
@@ -190,7 +191,7 @@ MyPyLong_AsLongWithWrap(PyObject *obj, int *wraparound)
 }
 
 
-#line 165
+#line 166
 static npy_longlong
 MyPyLong_AsLongLong (PyObject *obj)
 {
@@ -214,7 +215,7 @@ MyPyLong_AsLongLongWithWrap(PyObject *obj, int *wraparound)
 
 
 
-#line 193
+#line 194
 static npy_ulong
 MyPyLong_AsUnsignedLongWithWrap(PyObject *obj, int *wraparound)
 {
@@ -244,7 +245,7 @@ MyPyLong_AsUnsignedLong(PyObject *obj)
 
 
 
-#line 193
+#line 194
 static npy_ulonglong
 MyPyLong_AsUnsignedLongLongWithWrap(PyObject *obj, int *wraparound)
 {
@@ -289,7 +290,7 @@ MyPyLong_AsUnsignedLongLong(PyObject *obj)
 #endif
 
 
-#line 251
+#line 252
 
 /*
  * Helper for conversion from Python integers.  This uses the same conversion
@@ -316,47 +317,16 @@ BYTE_safe_pyint_setitem(PyObject *obj, npy_byte *result)
 #endif
             ) {
         PyArray_Descr *descr = PyArray_DescrFromType(NPY_BYTE);
-
-        if (npy_promotion_state == NPY_USE_LEGACY_PROMOTION || (
-                    npy_promotion_state == NPY_USE_WEAK_PROMOTION_AND_WARN
-                        && !npy_give_promotion_warnings())) {
-            /*
-             * This path will be taken both for the "promotion" case such as
-             * `uint8_arr + 123` as well as the assignment case.
-             * The "legacy" path should only ever be taken for assignment
-             * (legacy promotion will prevent overflows by promoting up)
-             * so a normal deprecation makes sense.
-             * When weak promotion is active, we use "future" behavior unless
-             * warnings were explicitly opt-in.
-             */
-            if (PyErr_WarnFormat(PyExc_DeprecationWarning, 1,
-                    "NumPy will stop allowing conversion of out-of-bound "
-                    "Python integers to integer arrays.  The conversion "
-                    "of %.100R to %S will fail in the future.\n"
-                    "For the old behavior, usually:\n"
-                    "    np.array(value).astype(dtype)\n"
-                    "will give the desired result (the cast overflows).",
-                    obj, descr) < 0) {
-                Py_DECREF(descr);
-                return -1;
-            }
-            Py_DECREF(descr);
-            return 0;
-        }
-        else {
-            /* Live in the future, outright error: */
-            PyErr_Format(PyExc_OverflowError,
-                    "Python integer %R out of bounds for %S", obj, descr);
-            Py_DECREF(descr);
-            return -1;
-            }
-        assert(0);
+        PyErr_Format(PyExc_OverflowError,
+                "Python integer %R out of bounds for %S", obj, descr);
+        Py_DECREF(descr);
+        return -1;
     }
     return 0;
 }
 
 
-#line 251
+#line 252
 
 /*
  * Helper for conversion from Python integers.  This uses the same conversion
@@ -383,47 +353,16 @@ SHORT_safe_pyint_setitem(PyObject *obj, npy_short *result)
 #endif
             ) {
         PyArray_Descr *descr = PyArray_DescrFromType(NPY_SHORT);
-
-        if (npy_promotion_state == NPY_USE_LEGACY_PROMOTION || (
-                    npy_promotion_state == NPY_USE_WEAK_PROMOTION_AND_WARN
-                        && !npy_give_promotion_warnings())) {
-            /*
-             * This path will be taken both for the "promotion" case such as
-             * `uint8_arr + 123` as well as the assignment case.
-             * The "legacy" path should only ever be taken for assignment
-             * (legacy promotion will prevent overflows by promoting up)
-             * so a normal deprecation makes sense.
-             * When weak promotion is active, we use "future" behavior unless
-             * warnings were explicitly opt-in.
-             */
-            if (PyErr_WarnFormat(PyExc_DeprecationWarning, 1,
-                    "NumPy will stop allowing conversion of out-of-bound "
-                    "Python integers to integer arrays.  The conversion "
-                    "of %.100R to %S will fail in the future.\n"
-                    "For the old behavior, usually:\n"
-                    "    np.array(value).astype(dtype)\n"
-                    "will give the desired result (the cast overflows).",
-                    obj, descr) < 0) {
-                Py_DECREF(descr);
-                return -1;
-            }
-            Py_DECREF(descr);
-            return 0;
-        }
-        else {
-            /* Live in the future, outright error: */
-            PyErr_Format(PyExc_OverflowError,
-                    "Python integer %R out of bounds for %S", obj, descr);
-            Py_DECREF(descr);
-            return -1;
-            }
-        assert(0);
+        PyErr_Format(PyExc_OverflowError,
+                "Python integer %R out of bounds for %S", obj, descr);
+        Py_DECREF(descr);
+        return -1;
     }
     return 0;
 }
 
 
-#line 251
+#line 252
 
 /*
  * Helper for conversion from Python integers.  This uses the same conversion
@@ -450,47 +389,16 @@ INT_safe_pyint_setitem(PyObject *obj, npy_int *result)
 #endif
             ) {
         PyArray_Descr *descr = PyArray_DescrFromType(NPY_INT);
-
-        if (npy_promotion_state == NPY_USE_LEGACY_PROMOTION || (
-                    npy_promotion_state == NPY_USE_WEAK_PROMOTION_AND_WARN
-                        && !npy_give_promotion_warnings())) {
-            /*
-             * This path will be taken both for the "promotion" case such as
-             * `uint8_arr + 123` as well as the assignment case.
-             * The "legacy" path should only ever be taken for assignment
-             * (legacy promotion will prevent overflows by promoting up)
-             * so a normal deprecation makes sense.
-             * When weak promotion is active, we use "future" behavior unless
-             * warnings were explicitly opt-in.
-             */
-            if (PyErr_WarnFormat(PyExc_DeprecationWarning, 1,
-                    "NumPy will stop allowing conversion of out-of-bound "
-                    "Python integers to integer arrays.  The conversion "
-                    "of %.100R to %S will fail in the future.\n"
-                    "For the old behavior, usually:\n"
-                    "    np.array(value).astype(dtype)\n"
-                    "will give the desired result (the cast overflows).",
-                    obj, descr) < 0) {
-                Py_DECREF(descr);
-                return -1;
-            }
-            Py_DECREF(descr);
-            return 0;
-        }
-        else {
-            /* Live in the future, outright error: */
-            PyErr_Format(PyExc_OverflowError,
-                    "Python integer %R out of bounds for %S", obj, descr);
-            Py_DECREF(descr);
-            return -1;
-            }
-        assert(0);
+        PyErr_Format(PyExc_OverflowError,
+                "Python integer %R out of bounds for %S", obj, descr);
+        Py_DECREF(descr);
+        return -1;
     }
     return 0;
 }
 
 
-#line 251
+#line 252
 
 /*
  * Helper for conversion from Python integers.  This uses the same conversion
@@ -517,47 +425,16 @@ LONG_safe_pyint_setitem(PyObject *obj, npy_long *result)
 #endif
             ) {
         PyArray_Descr *descr = PyArray_DescrFromType(NPY_LONG);
-
-        if (npy_promotion_state == NPY_USE_LEGACY_PROMOTION || (
-                    npy_promotion_state == NPY_USE_WEAK_PROMOTION_AND_WARN
-                        && !npy_give_promotion_warnings())) {
-            /*
-             * This path will be taken both for the "promotion" case such as
-             * `uint8_arr + 123` as well as the assignment case.
-             * The "legacy" path should only ever be taken for assignment
-             * (legacy promotion will prevent overflows by promoting up)
-             * so a normal deprecation makes sense.
-             * When weak promotion is active, we use "future" behavior unless
-             * warnings were explicitly opt-in.
-             */
-            if (PyErr_WarnFormat(PyExc_DeprecationWarning, 1,
-                    "NumPy will stop allowing conversion of out-of-bound "
-                    "Python integers to integer arrays.  The conversion "
-                    "of %.100R to %S will fail in the future.\n"
-                    "For the old behavior, usually:\n"
-                    "    np.array(value).astype(dtype)\n"
-                    "will give the desired result (the cast overflows).",
-                    obj, descr) < 0) {
-                Py_DECREF(descr);
-                return -1;
-            }
-            Py_DECREF(descr);
-            return 0;
-        }
-        else {
-            /* Live in the future, outright error: */
-            PyErr_Format(PyExc_OverflowError,
-                    "Python integer %R out of bounds for %S", obj, descr);
-            Py_DECREF(descr);
-            return -1;
-            }
-        assert(0);
+        PyErr_Format(PyExc_OverflowError,
+                "Python integer %R out of bounds for %S", obj, descr);
+        Py_DECREF(descr);
+        return -1;
     }
     return 0;
 }
 
 
-#line 251
+#line 252
 
 /*
  * Helper for conversion from Python integers.  This uses the same conversion
@@ -584,47 +461,16 @@ LONGLONG_safe_pyint_setitem(PyObject *obj, npy_longlong *result)
 #endif
             ) {
         PyArray_Descr *descr = PyArray_DescrFromType(NPY_LONGLONG);
-
-        if (npy_promotion_state == NPY_USE_LEGACY_PROMOTION || (
-                    npy_promotion_state == NPY_USE_WEAK_PROMOTION_AND_WARN
-                        && !npy_give_promotion_warnings())) {
-            /*
-             * This path will be taken both for the "promotion" case such as
-             * `uint8_arr + 123` as well as the assignment case.
-             * The "legacy" path should only ever be taken for assignment
-             * (legacy promotion will prevent overflows by promoting up)
-             * so a normal deprecation makes sense.
-             * When weak promotion is active, we use "future" behavior unless
-             * warnings were explicitly opt-in.
-             */
-            if (PyErr_WarnFormat(PyExc_DeprecationWarning, 1,
-                    "NumPy will stop allowing conversion of out-of-bound "
-                    "Python integers to integer arrays.  The conversion "
-                    "of %.100R to %S will fail in the future.\n"
-                    "For the old behavior, usually:\n"
-                    "    np.array(value).astype(dtype)\n"
-                    "will give the desired result (the cast overflows).",
-                    obj, descr) < 0) {
-                Py_DECREF(descr);
-                return -1;
-            }
-            Py_DECREF(descr);
-            return 0;
-        }
-        else {
-            /* Live in the future, outright error: */
-            PyErr_Format(PyExc_OverflowError,
-                    "Python integer %R out of bounds for %S", obj, descr);
-            Py_DECREF(descr);
-            return -1;
-            }
-        assert(0);
+        PyErr_Format(PyExc_OverflowError,
+                "Python integer %R out of bounds for %S", obj, descr);
+        Py_DECREF(descr);
+        return -1;
     }
     return 0;
 }
 
 
-#line 251
+#line 252
 
 /*
  * Helper for conversion from Python integers.  This uses the same conversion
@@ -651,47 +497,16 @@ UBYTE_safe_pyint_setitem(PyObject *obj, npy_ubyte *result)
 #endif
             ) {
         PyArray_Descr *descr = PyArray_DescrFromType(NPY_UBYTE);
-
-        if (npy_promotion_state == NPY_USE_LEGACY_PROMOTION || (
-                    npy_promotion_state == NPY_USE_WEAK_PROMOTION_AND_WARN
-                        && !npy_give_promotion_warnings())) {
-            /*
-             * This path will be taken both for the "promotion" case such as
-             * `uint8_arr + 123` as well as the assignment case.
-             * The "legacy" path should only ever be taken for assignment
-             * (legacy promotion will prevent overflows by promoting up)
-             * so a normal deprecation makes sense.
-             * When weak promotion is active, we use "future" behavior unless
-             * warnings were explicitly opt-in.
-             */
-            if (PyErr_WarnFormat(PyExc_DeprecationWarning, 1,
-                    "NumPy will stop allowing conversion of out-of-bound "
-                    "Python integers to integer arrays.  The conversion "
-                    "of %.100R to %S will fail in the future.\n"
-                    "For the old behavior, usually:\n"
-                    "    np.array(value).astype(dtype)\n"
-                    "will give the desired result (the cast overflows).",
-                    obj, descr) < 0) {
-                Py_DECREF(descr);
-                return -1;
-            }
-            Py_DECREF(descr);
-            return 0;
-        }
-        else {
-            /* Live in the future, outright error: */
-            PyErr_Format(PyExc_OverflowError,
-                    "Python integer %R out of bounds for %S", obj, descr);
-            Py_DECREF(descr);
-            return -1;
-            }
-        assert(0);
+        PyErr_Format(PyExc_OverflowError,
+                "Python integer %R out of bounds for %S", obj, descr);
+        Py_DECREF(descr);
+        return -1;
     }
     return 0;
 }
 
 
-#line 251
+#line 252
 
 /*
  * Helper for conversion from Python integers.  This uses the same conversion
@@ -718,47 +533,16 @@ USHORT_safe_pyint_setitem(PyObject *obj, npy_ushort *result)
 #endif
             ) {
         PyArray_Descr *descr = PyArray_DescrFromType(NPY_USHORT);
-
-        if (npy_promotion_state == NPY_USE_LEGACY_PROMOTION || (
-                    npy_promotion_state == NPY_USE_WEAK_PROMOTION_AND_WARN
-                        && !npy_give_promotion_warnings())) {
-            /*
-             * This path will be taken both for the "promotion" case such as
-             * `uint8_arr + 123` as well as the assignment case.
-             * The "legacy" path should only ever be taken for assignment
-             * (legacy promotion will prevent overflows by promoting up)
-             * so a normal deprecation makes sense.
-             * When weak promotion is active, we use "future" behavior unless
-             * warnings were explicitly opt-in.
-             */
-            if (PyErr_WarnFormat(PyExc_DeprecationWarning, 1,
-                    "NumPy will stop allowing conversion of out-of-bound "
-                    "Python integers to integer arrays.  The conversion "
-                    "of %.100R to %S will fail in the future.\n"
-                    "For the old behavior, usually:\n"
-                    "    np.array(value).astype(dtype)\n"
-                    "will give the desired result (the cast overflows).",
-                    obj, descr) < 0) {
-                Py_DECREF(descr);
-                return -1;
-            }
-            Py_DECREF(descr);
-            return 0;
-        }
-        else {
-            /* Live in the future, outright error: */
-            PyErr_Format(PyExc_OverflowError,
-                    "Python integer %R out of bounds for %S", obj, descr);
-            Py_DECREF(descr);
-            return -1;
-            }
-        assert(0);
+        PyErr_Format(PyExc_OverflowError,
+                "Python integer %R out of bounds for %S", obj, descr);
+        Py_DECREF(descr);
+        return -1;
     }
     return 0;
 }
 
 
-#line 251
+#line 252
 
 /*
  * Helper for conversion from Python integers.  This uses the same conversion
@@ -785,47 +569,16 @@ UINT_safe_pyint_setitem(PyObject *obj, npy_uint *result)
 #endif
             ) {
         PyArray_Descr *descr = PyArray_DescrFromType(NPY_UINT);
-
-        if (npy_promotion_state == NPY_USE_LEGACY_PROMOTION || (
-                    npy_promotion_state == NPY_USE_WEAK_PROMOTION_AND_WARN
-                        && !npy_give_promotion_warnings())) {
-            /*
-             * This path will be taken both for the "promotion" case such as
-             * `uint8_arr + 123` as well as the assignment case.
-             * The "legacy" path should only ever be taken for assignment
-             * (legacy promotion will prevent overflows by promoting up)
-             * so a normal deprecation makes sense.
-             * When weak promotion is active, we use "future" behavior unless
-             * warnings were explicitly opt-in.
-             */
-            if (PyErr_WarnFormat(PyExc_DeprecationWarning, 1,
-                    "NumPy will stop allowing conversion of out-of-bound "
-                    "Python integers to integer arrays.  The conversion "
-                    "of %.100R to %S will fail in the future.\n"
-                    "For the old behavior, usually:\n"
-                    "    np.array(value).astype(dtype)\n"
-                    "will give the desired result (the cast overflows).",
-                    obj, descr) < 0) {
-                Py_DECREF(descr);
-                return -1;
-            }
-            Py_DECREF(descr);
-            return 0;
-        }
-        else {
-            /* Live in the future, outright error: */
-            PyErr_Format(PyExc_OverflowError,
-                    "Python integer %R out of bounds for %S", obj, descr);
-            Py_DECREF(descr);
-            return -1;
-            }
-        assert(0);
+        PyErr_Format(PyExc_OverflowError,
+                "Python integer %R out of bounds for %S", obj, descr);
+        Py_DECREF(descr);
+        return -1;
     }
     return 0;
 }
 
 
-#line 251
+#line 252
 
 /*
  * Helper for conversion from Python integers.  This uses the same conversion
@@ -852,47 +605,16 @@ ULONG_safe_pyint_setitem(PyObject *obj, npy_ulong *result)
 #endif
             ) {
         PyArray_Descr *descr = PyArray_DescrFromType(NPY_ULONG);
-
-        if (npy_promotion_state == NPY_USE_LEGACY_PROMOTION || (
-                    npy_promotion_state == NPY_USE_WEAK_PROMOTION_AND_WARN
-                        && !npy_give_promotion_warnings())) {
-            /*
-             * This path will be taken both for the "promotion" case such as
-             * `uint8_arr + 123` as well as the assignment case.
-             * The "legacy" path should only ever be taken for assignment
-             * (legacy promotion will prevent overflows by promoting up)
-             * so a normal deprecation makes sense.
-             * When weak promotion is active, we use "future" behavior unless
-             * warnings were explicitly opt-in.
-             */
-            if (PyErr_WarnFormat(PyExc_DeprecationWarning, 1,
-                    "NumPy will stop allowing conversion of out-of-bound "
-                    "Python integers to integer arrays.  The conversion "
-                    "of %.100R to %S will fail in the future.\n"
-                    "For the old behavior, usually:\n"
-                    "    np.array(value).astype(dtype)\n"
-                    "will give the desired result (the cast overflows).",
-                    obj, descr) < 0) {
-                Py_DECREF(descr);
-                return -1;
-            }
-            Py_DECREF(descr);
-            return 0;
-        }
-        else {
-            /* Live in the future, outright error: */
-            PyErr_Format(PyExc_OverflowError,
-                    "Python integer %R out of bounds for %S", obj, descr);
-            Py_DECREF(descr);
-            return -1;
-            }
-        assert(0);
+        PyErr_Format(PyExc_OverflowError,
+                "Python integer %R out of bounds for %S", obj, descr);
+        Py_DECREF(descr);
+        return -1;
     }
     return 0;
 }
 
 
-#line 251
+#line 252
 
 /*
  * Helper for conversion from Python integers.  This uses the same conversion
@@ -919,41 +641,10 @@ ULONGLONG_safe_pyint_setitem(PyObject *obj, npy_ulonglong *result)
 #endif
             ) {
         PyArray_Descr *descr = PyArray_DescrFromType(NPY_ULONGLONG);
-
-        if (npy_promotion_state == NPY_USE_LEGACY_PROMOTION || (
-                    npy_promotion_state == NPY_USE_WEAK_PROMOTION_AND_WARN
-                        && !npy_give_promotion_warnings())) {
-            /*
-             * This path will be taken both for the "promotion" case such as
-             * `uint8_arr + 123` as well as the assignment case.
-             * The "legacy" path should only ever be taken for assignment
-             * (legacy promotion will prevent overflows by promoting up)
-             * so a normal deprecation makes sense.
-             * When weak promotion is active, we use "future" behavior unless
-             * warnings were explicitly opt-in.
-             */
-            if (PyErr_WarnFormat(PyExc_DeprecationWarning, 1,
-                    "NumPy will stop allowing conversion of out-of-bound "
-                    "Python integers to integer arrays.  The conversion "
-                    "of %.100R to %S will fail in the future.\n"
-                    "For the old behavior, usually:\n"
-                    "    np.array(value).astype(dtype)\n"
-                    "will give the desired result (the cast overflows).",
-                    obj, descr) < 0) {
-                Py_DECREF(descr);
-                return -1;
-            }
-            Py_DECREF(descr);
-            return 0;
-        }
-        else {
-            /* Live in the future, outright error: */
-            PyErr_Format(PyExc_OverflowError,
-                    "Python integer %R out of bounds for %S", obj, descr);
-            Py_DECREF(descr);
-            return -1;
-            }
-        assert(0);
+        PyErr_Format(PyExc_OverflowError,
+                "Python integer %R out of bounds for %S", obj, descr);
+        Py_DECREF(descr);
+        return -1;
     }
     return 0;
 }
@@ -961,7 +652,7 @@ ULONGLONG_safe_pyint_setitem(PyObject *obj, npy_ulonglong *result)
 
 
 
-#line 339
+#line 309
 static PyObject *
 BOOL_getitem(void *input, void *vap)
 {
@@ -1046,7 +737,7 @@ BOOL_setitem(PyObject *op, void *ov, void *vap)
 }
 
 
-#line 339
+#line 309
 static PyObject *
 BYTE_getitem(void *input, void *vap)
 {
@@ -1131,7 +822,7 @@ BYTE_setitem(PyObject *op, void *ov, void *vap)
 }
 
 
-#line 339
+#line 309
 static PyObject *
 UBYTE_getitem(void *input, void *vap)
 {
@@ -1216,7 +907,7 @@ UBYTE_setitem(PyObject *op, void *ov, void *vap)
 }
 
 
-#line 339
+#line 309
 static PyObject *
 SHORT_getitem(void *input, void *vap)
 {
@@ -1301,7 +992,7 @@ SHORT_setitem(PyObject *op, void *ov, void *vap)
 }
 
 
-#line 339
+#line 309
 static PyObject *
 USHORT_getitem(void *input, void *vap)
 {
@@ -1386,7 +1077,7 @@ USHORT_setitem(PyObject *op, void *ov, void *vap)
 }
 
 
-#line 339
+#line 309
 static PyObject *
 INT_getitem(void *input, void *vap)
 {
@@ -1471,7 +1162,7 @@ INT_setitem(PyObject *op, void *ov, void *vap)
 }
 
 
-#line 339
+#line 309
 static PyObject *
 LONG_getitem(void *input, void *vap)
 {
@@ -1556,7 +1247,7 @@ LONG_setitem(PyObject *op, void *ov, void *vap)
 }
 
 
-#line 339
+#line 309
 static PyObject *
 UINT_getitem(void *input, void *vap)
 {
@@ -1641,7 +1332,7 @@ UINT_setitem(PyObject *op, void *ov, void *vap)
 }
 
 
-#line 339
+#line 309
 static PyObject *
 ULONG_getitem(void *input, void *vap)
 {
@@ -1726,7 +1417,7 @@ ULONG_setitem(PyObject *op, void *ov, void *vap)
 }
 
 
-#line 339
+#line 309
 static PyObject *
 LONGLONG_getitem(void *input, void *vap)
 {
@@ -1811,7 +1502,7 @@ LONGLONG_setitem(PyObject *op, void *ov, void *vap)
 }
 
 
-#line 339
+#line 309
 static PyObject *
 ULONGLONG_getitem(void *input, void *vap)
 {
@@ -1896,7 +1587,7 @@ ULONGLONG_setitem(PyObject *op, void *ov, void *vap)
 }
 
 
-#line 339
+#line 309
 static PyObject *
 HALF_getitem(void *input, void *vap)
 {
@@ -1981,7 +1672,7 @@ HALF_setitem(PyObject *op, void *ov, void *vap)
 }
 
 
-#line 339
+#line 309
 static PyObject *
 FLOAT_getitem(void *input, void *vap)
 {
@@ -2066,7 +1757,7 @@ FLOAT_setitem(PyObject *op, void *ov, void *vap)
 }
 
 
-#line 339
+#line 309
 static PyObject *
 DOUBLE_getitem(void *input, void *vap)
 {
@@ -2153,7 +1844,7 @@ DOUBLE_setitem(PyObject *op, void *ov, void *vap)
 
 
 
-#line 430
+#line 400
 static PyObject *
 CFLOAT_getitem(void *input, void *vap)
 {
@@ -2176,7 +1867,7 @@ CFLOAT_getitem(void *input, void *vap)
 }
 
 
-#line 430
+#line 400
 static PyObject *
 CDOUBLE_getitem(void *input, void *vap)
 {
@@ -2202,7 +1893,7 @@ CDOUBLE_getitem(void *input, void *vap)
 
 
 
-#line 463
+#line 433
 NPY_NO_EXPORT int
 CFLOAT_setitem(PyObject *op, void *ov, void *vap)
 {
@@ -2283,7 +1974,7 @@ CFLOAT_setitem(PyObject *op, void *ov, void *vap)
 }
 
 
-#line 463
+#line 433
 NPY_NO_EXPORT int
 CDOUBLE_setitem(PyObject *op, void *ov, void *vap)
 {
@@ -2364,7 +2055,7 @@ CDOUBLE_setitem(PyObject *op, void *ov, void *vap)
 }
 
 
-#line 463
+#line 433
 NPY_NO_EXPORT int
 CLONGDOUBLE_setitem(PyObject *op, void *ov, void *vap)
 {
@@ -2567,10 +2258,33 @@ UNICODE_getitem(void *ip, void *vap)
 {
     PyArrayObject *ap = vap;
     Py_ssize_t size = PyArray_ITEMSIZE(ap);
+    Py_ssize_t ucs4len = size / sizeof(npy_ucs4);
     int swap = PyArray_ISBYTESWAPPED(ap);
     int align = !PyArray_ISALIGNED(ap);
+    npy_ucs4 const *src = (npy_ucs4 const*)ip;
+    npy_ucs4 *buf = NULL;
 
-    return (PyObject *)PyUnicode_FromUCS4(ip, size, swap, align);
+    /* swap and align if needed */
+    if (swap || align) {
+        buf = (npy_ucs4 *)malloc(size);
+        if (buf == NULL) {
+            PyErr_NoMemory();
+            return NULL;
+        }
+        memcpy(buf, src, size);
+        if (swap) {
+            byte_swap_vector(buf, ucs4len, sizeof(npy_ucs4));
+        }
+        src = buf;
+    }
+
+    /* trim trailing zeros */
+    while (ucs4len > 0 && src[ucs4len - 1] == 0) {
+        ucs4len--;
+    }
+    PyObject *ret = PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, src, ucs4len);
+    free(buf);
+    return ret;
 }
 
 static int
@@ -3205,9 +2919,9 @@ TIMEDELTA_setitem(PyObject *op, void *ov, void *vap)
 /* Assumes contiguous, and aligned, from and to */
 
 
-#line 1308
+#line 1301
 
-#line 1320
+#line 1313
 static void
 BYTE_to_DATETIME(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -3257,7 +2971,7 @@ DATETIME_to_BYTE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 UBYTE_to_DATETIME(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -3307,7 +3021,7 @@ DATETIME_to_UBYTE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 SHORT_to_DATETIME(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -3357,7 +3071,7 @@ DATETIME_to_SHORT(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 USHORT_to_DATETIME(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -3407,7 +3121,7 @@ DATETIME_to_USHORT(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 INT_to_DATETIME(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -3457,7 +3171,7 @@ DATETIME_to_INT(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 UINT_to_DATETIME(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -3507,7 +3221,7 @@ DATETIME_to_UINT(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 LONG_to_DATETIME(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -3557,7 +3271,7 @@ DATETIME_to_LONG(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 ULONG_to_DATETIME(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -3607,7 +3321,7 @@ DATETIME_to_ULONG(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 LONGLONG_to_DATETIME(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -3657,7 +3371,7 @@ DATETIME_to_LONGLONG(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 ULONGLONG_to_DATETIME(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -3707,7 +3421,7 @@ DATETIME_to_ULONGLONG(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 FLOAT_to_DATETIME(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -3757,7 +3471,7 @@ DATETIME_to_FLOAT(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 DOUBLE_to_DATETIME(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -3807,7 +3521,7 @@ DATETIME_to_DOUBLE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 LONGDOUBLE_to_DATETIME(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -3857,7 +3571,7 @@ DATETIME_to_LONGDOUBLE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 CFLOAT_to_DATETIME(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -3907,7 +3621,7 @@ DATETIME_to_CFLOAT(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 CDOUBLE_to_DATETIME(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -3957,7 +3671,7 @@ DATETIME_to_CDOUBLE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 CLONGDOUBLE_to_DATETIME(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4008,7 +3722,7 @@ DATETIME_to_CLONGDOUBLE(void *input, void *output, npy_intp n,
 
 
 
-#line 1374
+#line 1367
 
 static void
 DATETIME_to_TIMEDELTA(void *input, void *output, npy_intp n,
@@ -4024,7 +3738,7 @@ DATETIME_to_TIMEDELTA(void *input, void *output, npy_intp n,
 }
 
 
-#line 1374
+#line 1367
 
 static void
 DATETIME_to_DATETIME(void *input, void *output, npy_intp n,
@@ -4041,9 +3755,9 @@ DATETIME_to_DATETIME(void *input, void *output, npy_intp n,
 
 
 
-#line 1308
+#line 1301
 
-#line 1320
+#line 1313
 static void
 BYTE_to_TIMEDELTA(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4093,7 +3807,7 @@ TIMEDELTA_to_BYTE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 UBYTE_to_TIMEDELTA(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4143,7 +3857,7 @@ TIMEDELTA_to_UBYTE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 SHORT_to_TIMEDELTA(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4193,7 +3907,7 @@ TIMEDELTA_to_SHORT(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 USHORT_to_TIMEDELTA(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4243,7 +3957,7 @@ TIMEDELTA_to_USHORT(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 INT_to_TIMEDELTA(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4293,7 +4007,7 @@ TIMEDELTA_to_INT(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 UINT_to_TIMEDELTA(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4343,7 +4057,7 @@ TIMEDELTA_to_UINT(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 LONG_to_TIMEDELTA(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4393,7 +4107,7 @@ TIMEDELTA_to_LONG(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 ULONG_to_TIMEDELTA(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4443,7 +4157,7 @@ TIMEDELTA_to_ULONG(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 LONGLONG_to_TIMEDELTA(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4493,7 +4207,7 @@ TIMEDELTA_to_LONGLONG(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 ULONGLONG_to_TIMEDELTA(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4543,7 +4257,7 @@ TIMEDELTA_to_ULONGLONG(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 FLOAT_to_TIMEDELTA(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4593,7 +4307,7 @@ TIMEDELTA_to_FLOAT(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 DOUBLE_to_TIMEDELTA(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4643,7 +4357,7 @@ TIMEDELTA_to_DOUBLE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 LONGDOUBLE_to_TIMEDELTA(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4693,7 +4407,7 @@ TIMEDELTA_to_LONGDOUBLE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 CFLOAT_to_TIMEDELTA(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4743,7 +4457,7 @@ TIMEDELTA_to_CFLOAT(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 CDOUBLE_to_TIMEDELTA(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4793,7 +4507,7 @@ TIMEDELTA_to_CDOUBLE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1320
+#line 1313
 static void
 CLONGDOUBLE_to_TIMEDELTA(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4844,7 +4558,7 @@ TIMEDELTA_to_CLONGDOUBLE(void *input, void *output, npy_intp n,
 
 
 
-#line 1374
+#line 1367
 
 static void
 TIMEDELTA_to_TIMEDELTA(void *input, void *output, npy_intp n,
@@ -4860,7 +4574,7 @@ TIMEDELTA_to_TIMEDELTA(void *input, void *output, npy_intp n,
 }
 
 
-#line 1374
+#line 1367
 
 static void
 TIMEDELTA_to_DATETIME(void *input, void *output, npy_intp n,
@@ -4880,7 +4594,7 @@ TIMEDELTA_to_DATETIME(void *input, void *output, npy_intp n,
 
 #define DATETIME_TO_DATETIME NULL
 
-#line 1398
+#line 1391
 
 static void
 DATETIME_to_HALF(void *input, void *output, npy_intp n,
@@ -4916,7 +4630,7 @@ HALF_to_DATETIME(void *input, void *output, npy_intp n,
 }
 
 
-#line 1398
+#line 1391
 
 static void
 TIMEDELTA_to_HALF(void *input, void *output, npy_intp n,
@@ -4954,7 +4668,7 @@ HALF_to_TIMEDELTA(void *input, void *output, npy_intp n,
 
 
 
-#line 1440
+#line 1433
 static void
 DATETIME_to_BOOL(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4967,7 +4681,7 @@ DATETIME_to_BOOL(void *input, void *output, npy_intp n,
     }
 }
 
-#line 1440
+#line 1433
 static void
 TIMEDELTA_to_BOOL(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4982,7 +4696,7 @@ TIMEDELTA_to_BOOL(void *input, void *output, npy_intp n,
 
 
 
-#line 1458
+#line 1451
 static void
 BOOL_to_DATETIME(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -4995,7 +4709,7 @@ BOOL_to_DATETIME(void *input, void *output, npy_intp n,
     }
 }
 
-#line 1458
+#line 1451
 static void
 BOOL_to_TIMEDELTA(void *input, void *output, npy_intp n,
         void *NPY_UNUSED(aip), void *NPY_UNUSED(aop))
@@ -5010,1878 +4724,1878 @@ BOOL_to_TIMEDELTA(void *input, void *output, npy_intp n,
 
 
 
-#line 1480
-#line 1488
+#line 1473
+#line 1481
 
 #define BOOL_to_BOOL NULL
 
 
-#line 1488
+#line 1481
 
 #define BYTE_to_BOOL NULL
 
 
-#line 1488
+#line 1481
 
 #define UBYTE_to_BOOL NULL
 
 
-#line 1488
+#line 1481
 
 #define SHORT_to_BOOL NULL
 
 
-#line 1488
+#line 1481
 
 #define USHORT_to_BOOL NULL
 
 
-#line 1488
+#line 1481
 
 #define INT_to_BOOL NULL
 
 
-#line 1488
+#line 1481
 
 #define UINT_to_BOOL NULL
 
 
-#line 1488
+#line 1481
 
 #define LONG_to_BOOL NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONG_to_BOOL NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGLONG_to_BOOL NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONGLONG_to_BOOL NULL
 
 
-#line 1488
+#line 1481
 
 #define HALF_to_BOOL NULL
 
 
-#line 1488
+#line 1481
 
 #define FLOAT_to_BOOL NULL
 
 
-#line 1488
+#line 1481
 
 #define DOUBLE_to_BOOL NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGDOUBLE_to_BOOL NULL
 
 
-#line 1488
+#line 1481
 
 #define CFLOAT_to_BOOL NULL
 
 
-#line 1488
+#line 1481
 
 #define CDOUBLE_to_BOOL NULL
 
 
-#line 1488
+#line 1481
 
 #define CLONGDOUBLE_to_BOOL NULL
 
 
-#line 1488
+#line 1481
 
 #define OBJECT_to_BOOL NULL
 
 
 
-#line 1480
-#line 1488
+#line 1473
+#line 1481
 
 #define BOOL_to_BYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define BYTE_to_BYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define UBYTE_to_BYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define SHORT_to_BYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define USHORT_to_BYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define INT_to_BYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define UINT_to_BYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define LONG_to_BYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONG_to_BYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGLONG_to_BYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONGLONG_to_BYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define HALF_to_BYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define FLOAT_to_BYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define DOUBLE_to_BYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGDOUBLE_to_BYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define CFLOAT_to_BYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define CDOUBLE_to_BYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define CLONGDOUBLE_to_BYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define OBJECT_to_BYTE NULL
 
 
 
-#line 1480
-#line 1488
+#line 1473
+#line 1481
 
 #define BOOL_to_UBYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define BYTE_to_UBYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define UBYTE_to_UBYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define SHORT_to_UBYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define USHORT_to_UBYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define INT_to_UBYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define UINT_to_UBYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define LONG_to_UBYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONG_to_UBYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGLONG_to_UBYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONGLONG_to_UBYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define HALF_to_UBYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define FLOAT_to_UBYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define DOUBLE_to_UBYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGDOUBLE_to_UBYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define CFLOAT_to_UBYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define CDOUBLE_to_UBYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define CLONGDOUBLE_to_UBYTE NULL
 
 
-#line 1488
+#line 1481
 
 #define OBJECT_to_UBYTE NULL
 
 
 
-#line 1480
-#line 1488
+#line 1473
+#line 1481
 
 #define BOOL_to_SHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define BYTE_to_SHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define UBYTE_to_SHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define SHORT_to_SHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define USHORT_to_SHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define INT_to_SHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define UINT_to_SHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONG_to_SHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONG_to_SHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGLONG_to_SHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONGLONG_to_SHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define HALF_to_SHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define FLOAT_to_SHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define DOUBLE_to_SHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGDOUBLE_to_SHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define CFLOAT_to_SHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define CDOUBLE_to_SHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define CLONGDOUBLE_to_SHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define OBJECT_to_SHORT NULL
 
 
 
-#line 1480
-#line 1488
+#line 1473
+#line 1481
 
 #define BOOL_to_USHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define BYTE_to_USHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define UBYTE_to_USHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define SHORT_to_USHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define USHORT_to_USHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define INT_to_USHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define UINT_to_USHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONG_to_USHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONG_to_USHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGLONG_to_USHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONGLONG_to_USHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define HALF_to_USHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define FLOAT_to_USHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define DOUBLE_to_USHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGDOUBLE_to_USHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define CFLOAT_to_USHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define CDOUBLE_to_USHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define CLONGDOUBLE_to_USHORT NULL
 
 
-#line 1488
+#line 1481
 
 #define OBJECT_to_USHORT NULL
 
 
 
-#line 1480
-#line 1488
+#line 1473
+#line 1481
 
 #define BOOL_to_INT NULL
 
 
-#line 1488
+#line 1481
 
 #define BYTE_to_INT NULL
 
 
-#line 1488
+#line 1481
 
 #define UBYTE_to_INT NULL
 
 
-#line 1488
+#line 1481
 
 #define SHORT_to_INT NULL
 
 
-#line 1488
+#line 1481
 
 #define USHORT_to_INT NULL
 
 
-#line 1488
+#line 1481
 
 #define INT_to_INT NULL
 
 
-#line 1488
+#line 1481
 
 #define UINT_to_INT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONG_to_INT NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONG_to_INT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGLONG_to_INT NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONGLONG_to_INT NULL
 
 
-#line 1488
+#line 1481
 
 #define HALF_to_INT NULL
 
 
-#line 1488
+#line 1481
 
 #define FLOAT_to_INT NULL
 
 
-#line 1488
+#line 1481
 
 #define DOUBLE_to_INT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGDOUBLE_to_INT NULL
 
 
-#line 1488
+#line 1481
 
 #define CFLOAT_to_INT NULL
 
 
-#line 1488
+#line 1481
 
 #define CDOUBLE_to_INT NULL
 
 
-#line 1488
+#line 1481
 
 #define CLONGDOUBLE_to_INT NULL
 
 
-#line 1488
+#line 1481
 
 #define OBJECT_to_INT NULL
 
 
 
-#line 1480
-#line 1488
+#line 1473
+#line 1481
 
 #define BOOL_to_UINT NULL
 
 
-#line 1488
+#line 1481
 
 #define BYTE_to_UINT NULL
 
 
-#line 1488
+#line 1481
 
 #define UBYTE_to_UINT NULL
 
 
-#line 1488
+#line 1481
 
 #define SHORT_to_UINT NULL
 
 
-#line 1488
+#line 1481
 
 #define USHORT_to_UINT NULL
 
 
-#line 1488
+#line 1481
 
 #define INT_to_UINT NULL
 
 
-#line 1488
+#line 1481
 
 #define UINT_to_UINT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONG_to_UINT NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONG_to_UINT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGLONG_to_UINT NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONGLONG_to_UINT NULL
 
 
-#line 1488
+#line 1481
 
 #define HALF_to_UINT NULL
 
 
-#line 1488
+#line 1481
 
 #define FLOAT_to_UINT NULL
 
 
-#line 1488
+#line 1481
 
 #define DOUBLE_to_UINT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGDOUBLE_to_UINT NULL
 
 
-#line 1488
+#line 1481
 
 #define CFLOAT_to_UINT NULL
 
 
-#line 1488
+#line 1481
 
 #define CDOUBLE_to_UINT NULL
 
 
-#line 1488
+#line 1481
 
 #define CLONGDOUBLE_to_UINT NULL
 
 
-#line 1488
+#line 1481
 
 #define OBJECT_to_UINT NULL
 
 
 
-#line 1480
-#line 1488
+#line 1473
+#line 1481
 
 #define BOOL_to_LONG NULL
 
 
-#line 1488
+#line 1481
 
 #define BYTE_to_LONG NULL
 
 
-#line 1488
+#line 1481
 
 #define UBYTE_to_LONG NULL
 
 
-#line 1488
+#line 1481
 
 #define SHORT_to_LONG NULL
 
 
-#line 1488
+#line 1481
 
 #define USHORT_to_LONG NULL
 
 
-#line 1488
+#line 1481
 
 #define INT_to_LONG NULL
 
 
-#line 1488
+#line 1481
 
 #define UINT_to_LONG NULL
 
 
-#line 1488
+#line 1481
 
 #define LONG_to_LONG NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONG_to_LONG NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGLONG_to_LONG NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONGLONG_to_LONG NULL
 
 
-#line 1488
+#line 1481
 
 #define HALF_to_LONG NULL
 
 
-#line 1488
+#line 1481
 
 #define FLOAT_to_LONG NULL
 
 
-#line 1488
+#line 1481
 
 #define DOUBLE_to_LONG NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGDOUBLE_to_LONG NULL
 
 
-#line 1488
+#line 1481
 
 #define CFLOAT_to_LONG NULL
 
 
-#line 1488
+#line 1481
 
 #define CDOUBLE_to_LONG NULL
 
 
-#line 1488
+#line 1481
 
 #define CLONGDOUBLE_to_LONG NULL
 
 
-#line 1488
+#line 1481
 
 #define OBJECT_to_LONG NULL
 
 
 
-#line 1480
-#line 1488
+#line 1473
+#line 1481
 
 #define BOOL_to_ULONG NULL
 
 
-#line 1488
+#line 1481
 
 #define BYTE_to_ULONG NULL
 
 
-#line 1488
+#line 1481
 
 #define UBYTE_to_ULONG NULL
 
 
-#line 1488
+#line 1481
 
 #define SHORT_to_ULONG NULL
 
 
-#line 1488
+#line 1481
 
 #define USHORT_to_ULONG NULL
 
 
-#line 1488
+#line 1481
 
 #define INT_to_ULONG NULL
 
 
-#line 1488
+#line 1481
 
 #define UINT_to_ULONG NULL
 
 
-#line 1488
+#line 1481
 
 #define LONG_to_ULONG NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONG_to_ULONG NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGLONG_to_ULONG NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONGLONG_to_ULONG NULL
 
 
-#line 1488
+#line 1481
 
 #define HALF_to_ULONG NULL
 
 
-#line 1488
+#line 1481
 
 #define FLOAT_to_ULONG NULL
 
 
-#line 1488
+#line 1481
 
 #define DOUBLE_to_ULONG NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGDOUBLE_to_ULONG NULL
 
 
-#line 1488
+#line 1481
 
 #define CFLOAT_to_ULONG NULL
 
 
-#line 1488
+#line 1481
 
 #define CDOUBLE_to_ULONG NULL
 
 
-#line 1488
+#line 1481
 
 #define CLONGDOUBLE_to_ULONG NULL
 
 
-#line 1488
+#line 1481
 
 #define OBJECT_to_ULONG NULL
 
 
 
-#line 1480
-#line 1488
+#line 1473
+#line 1481
 
 #define BOOL_to_LONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define BYTE_to_LONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define UBYTE_to_LONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define SHORT_to_LONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define USHORT_to_LONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define INT_to_LONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define UINT_to_LONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define LONG_to_LONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONG_to_LONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGLONG_to_LONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONGLONG_to_LONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define HALF_to_LONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define FLOAT_to_LONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define DOUBLE_to_LONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGDOUBLE_to_LONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define CFLOAT_to_LONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define CDOUBLE_to_LONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define CLONGDOUBLE_to_LONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define OBJECT_to_LONGLONG NULL
 
 
 
-#line 1480
-#line 1488
+#line 1473
+#line 1481
 
 #define BOOL_to_ULONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define BYTE_to_ULONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define UBYTE_to_ULONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define SHORT_to_ULONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define USHORT_to_ULONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define INT_to_ULONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define UINT_to_ULONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define LONG_to_ULONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONG_to_ULONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGLONG_to_ULONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONGLONG_to_ULONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define HALF_to_ULONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define FLOAT_to_ULONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define DOUBLE_to_ULONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGDOUBLE_to_ULONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define CFLOAT_to_ULONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define CDOUBLE_to_ULONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define CLONGDOUBLE_to_ULONGLONG NULL
 
 
-#line 1488
+#line 1481
 
 #define OBJECT_to_ULONGLONG NULL
 
 
 
-#line 1480
-#line 1488
+#line 1473
+#line 1481
 
 #define BOOL_to_HALF NULL
 
 
-#line 1488
+#line 1481
 
 #define BYTE_to_HALF NULL
 
 
-#line 1488
+#line 1481
 
 #define UBYTE_to_HALF NULL
 
 
-#line 1488
+#line 1481
 
 #define SHORT_to_HALF NULL
 
 
-#line 1488
+#line 1481
 
 #define USHORT_to_HALF NULL
 
 
-#line 1488
+#line 1481
 
 #define INT_to_HALF NULL
 
 
-#line 1488
+#line 1481
 
 #define UINT_to_HALF NULL
 
 
-#line 1488
+#line 1481
 
 #define LONG_to_HALF NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONG_to_HALF NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGLONG_to_HALF NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONGLONG_to_HALF NULL
 
 
-#line 1488
+#line 1481
 
 #define HALF_to_HALF NULL
 
 
-#line 1488
+#line 1481
 
 #define FLOAT_to_HALF NULL
 
 
-#line 1488
+#line 1481
 
 #define DOUBLE_to_HALF NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGDOUBLE_to_HALF NULL
 
 
-#line 1488
+#line 1481
 
 #define CFLOAT_to_HALF NULL
 
 
-#line 1488
+#line 1481
 
 #define CDOUBLE_to_HALF NULL
 
 
-#line 1488
+#line 1481
 
 #define CLONGDOUBLE_to_HALF NULL
 
 
-#line 1488
+#line 1481
 
 #define OBJECT_to_HALF NULL
 
 
 
-#line 1480
-#line 1488
+#line 1473
+#line 1481
 
 #define BOOL_to_FLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define BYTE_to_FLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define UBYTE_to_FLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define SHORT_to_FLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define USHORT_to_FLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define INT_to_FLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define UINT_to_FLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONG_to_FLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONG_to_FLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGLONG_to_FLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONGLONG_to_FLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define HALF_to_FLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define FLOAT_to_FLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define DOUBLE_to_FLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGDOUBLE_to_FLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define CFLOAT_to_FLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define CDOUBLE_to_FLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define CLONGDOUBLE_to_FLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define OBJECT_to_FLOAT NULL
 
 
 
-#line 1480
-#line 1488
+#line 1473
+#line 1481
 
 #define BOOL_to_DOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define BYTE_to_DOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define UBYTE_to_DOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define SHORT_to_DOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define USHORT_to_DOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define INT_to_DOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define UINT_to_DOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define LONG_to_DOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONG_to_DOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGLONG_to_DOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONGLONG_to_DOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define HALF_to_DOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define FLOAT_to_DOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define DOUBLE_to_DOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGDOUBLE_to_DOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define CFLOAT_to_DOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define CDOUBLE_to_DOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define CLONGDOUBLE_to_DOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define OBJECT_to_DOUBLE NULL
 
 
 
-#line 1480
-#line 1488
+#line 1473
+#line 1481
 
 #define BOOL_to_LONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define BYTE_to_LONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define UBYTE_to_LONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define SHORT_to_LONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define USHORT_to_LONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define INT_to_LONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define UINT_to_LONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define LONG_to_LONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONG_to_LONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGLONG_to_LONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONGLONG_to_LONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define HALF_to_LONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define FLOAT_to_LONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define DOUBLE_to_LONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGDOUBLE_to_LONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define CFLOAT_to_LONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define CDOUBLE_to_LONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define CLONGDOUBLE_to_LONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define OBJECT_to_LONGDOUBLE NULL
 
 
 
-#line 1480
-#line 1488
+#line 1473
+#line 1481
 
 #define BOOL_to_CFLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define BYTE_to_CFLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define UBYTE_to_CFLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define SHORT_to_CFLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define USHORT_to_CFLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define INT_to_CFLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define UINT_to_CFLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONG_to_CFLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONG_to_CFLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGLONG_to_CFLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONGLONG_to_CFLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define HALF_to_CFLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define FLOAT_to_CFLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define DOUBLE_to_CFLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGDOUBLE_to_CFLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define CFLOAT_to_CFLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define CDOUBLE_to_CFLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define CLONGDOUBLE_to_CFLOAT NULL
 
 
-#line 1488
+#line 1481
 
 #define OBJECT_to_CFLOAT NULL
 
 
 
-#line 1480
-#line 1488
+#line 1473
+#line 1481
 
 #define BOOL_to_CDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define BYTE_to_CDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define UBYTE_to_CDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define SHORT_to_CDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define USHORT_to_CDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define INT_to_CDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define UINT_to_CDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define LONG_to_CDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONG_to_CDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGLONG_to_CDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONGLONG_to_CDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define HALF_to_CDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define FLOAT_to_CDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define DOUBLE_to_CDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGDOUBLE_to_CDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define CFLOAT_to_CDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define CDOUBLE_to_CDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define CLONGDOUBLE_to_CDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define OBJECT_to_CDOUBLE NULL
 
 
 
-#line 1480
-#line 1488
+#line 1473
+#line 1481
 
 #define BOOL_to_CLONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define BYTE_to_CLONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define UBYTE_to_CLONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define SHORT_to_CLONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define USHORT_to_CLONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define INT_to_CLONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define UINT_to_CLONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define LONG_to_CLONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONG_to_CLONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGLONG_to_CLONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONGLONG_to_CLONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define HALF_to_CLONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define FLOAT_to_CLONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define DOUBLE_to_CLONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGDOUBLE_to_CLONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define CFLOAT_to_CLONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define CDOUBLE_to_CLONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define CLONGDOUBLE_to_CLONGDOUBLE NULL
 
 
-#line 1488
+#line 1481
 
 #define OBJECT_to_CLONGDOUBLE NULL
 
 
 
-#line 1480
-#line 1488
+#line 1473
+#line 1481
 
 #define BOOL_to_OBJECT NULL
 
 
-#line 1488
+#line 1481
 
 #define BYTE_to_OBJECT NULL
 
 
-#line 1488
+#line 1481
 
 #define UBYTE_to_OBJECT NULL
 
 
-#line 1488
+#line 1481
 
 #define SHORT_to_OBJECT NULL
 
 
-#line 1488
+#line 1481
 
 #define USHORT_to_OBJECT NULL
 
 
-#line 1488
+#line 1481
 
 #define INT_to_OBJECT NULL
 
 
-#line 1488
+#line 1481
 
 #define UINT_to_OBJECT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONG_to_OBJECT NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONG_to_OBJECT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGLONG_to_OBJECT NULL
 
 
-#line 1488
+#line 1481
 
 #define ULONGLONG_to_OBJECT NULL
 
 
-#line 1488
+#line 1481
 
 #define HALF_to_OBJECT NULL
 
 
-#line 1488
+#line 1481
 
 #define FLOAT_to_OBJECT NULL
 
 
-#line 1488
+#line 1481
 
 #define DOUBLE_to_OBJECT NULL
 
 
-#line 1488
+#line 1481
 
 #define LONGDOUBLE_to_OBJECT NULL
 
 
-#line 1488
+#line 1481
 
 #define CFLOAT_to_OBJECT NULL
 
 
-#line 1488
+#line 1481
 
 #define CDOUBLE_to_OBJECT NULL
 
 
-#line 1488
+#line 1481
 
 #define CLONGDOUBLE_to_OBJECT NULL
 
 
-#line 1488
+#line 1481
 
 #define OBJECT_to_OBJECT NULL
 
 
 
 
-#line 1497
+#line 1490
 #define OBJECT_to_VOID NULL
 #define VOID_to_OBJECT NULL
 
 
-#line 1497
+#line 1490
 #define OBJECT_to_STRING NULL
 #define STRING_to_OBJECT NULL
 
 
-#line 1497
+#line 1490
 #define OBJECT_to_UNICODE NULL
 #define UNICODE_to_OBJECT NULL
 
 
-#line 1497
+#line 1490
 #define OBJECT_to_DATETIME NULL
 #define DATETIME_to_OBJECT NULL
 
 
-#line 1497
+#line 1490
 #define OBJECT_to_TIMEDELTA NULL
 #define TIMEDELTA_to_OBJECT NULL
 
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_BOOL(void *input, void *output, npy_intp n,
@@ -6910,7 +6624,7 @@ STRING_to_BOOL(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_BYTE(void *input, void *output, npy_intp n,
@@ -6939,7 +6653,7 @@ STRING_to_BYTE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_UBYTE(void *input, void *output, npy_intp n,
@@ -6968,7 +6682,7 @@ STRING_to_UBYTE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_SHORT(void *input, void *output, npy_intp n,
@@ -6997,7 +6711,7 @@ STRING_to_SHORT(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_USHORT(void *input, void *output, npy_intp n,
@@ -7026,7 +6740,7 @@ STRING_to_USHORT(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_INT(void *input, void *output, npy_intp n,
@@ -7055,7 +6769,7 @@ STRING_to_INT(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_UINT(void *input, void *output, npy_intp n,
@@ -7084,7 +6798,7 @@ STRING_to_UINT(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_LONG(void *input, void *output, npy_intp n,
@@ -7113,7 +6827,7 @@ STRING_to_LONG(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_ULONG(void *input, void *output, npy_intp n,
@@ -7142,7 +6856,7 @@ STRING_to_ULONG(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_LONGLONG(void *input, void *output, npy_intp n,
@@ -7171,7 +6885,7 @@ STRING_to_LONGLONG(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_ULONGLONG(void *input, void *output, npy_intp n,
@@ -7200,7 +6914,7 @@ STRING_to_ULONGLONG(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_HALF(void *input, void *output, npy_intp n,
@@ -7229,7 +6943,7 @@ STRING_to_HALF(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_FLOAT(void *input, void *output, npy_intp n,
@@ -7258,7 +6972,7 @@ STRING_to_FLOAT(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_DOUBLE(void *input, void *output, npy_intp n,
@@ -7287,7 +7001,7 @@ STRING_to_DOUBLE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_LONGDOUBLE(void *input, void *output, npy_intp n,
@@ -7316,7 +7030,7 @@ STRING_to_LONGDOUBLE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_CFLOAT(void *input, void *output, npy_intp n,
@@ -7345,7 +7059,7 @@ STRING_to_CFLOAT(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_CDOUBLE(void *input, void *output, npy_intp n,
@@ -7374,7 +7088,7 @@ STRING_to_CDOUBLE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_CLONGDOUBLE(void *input, void *output, npy_intp n,
@@ -7403,7 +7117,7 @@ STRING_to_CLONGDOUBLE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_STRING(void *input, void *output, npy_intp n,
@@ -7432,7 +7146,7 @@ STRING_to_STRING(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_UNICODE(void *input, void *output, npy_intp n,
@@ -7461,7 +7175,7 @@ STRING_to_UNICODE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_VOID(void *input, void *output, npy_intp n,
@@ -7490,7 +7204,7 @@ STRING_to_VOID(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_DATETIME(void *input, void *output, npy_intp n,
@@ -7519,7 +7233,7 @@ STRING_to_DATETIME(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 STRING_to_TIMEDELTA(void *input, void *output, npy_intp n,
@@ -7548,7 +7262,7 @@ STRING_to_TIMEDELTA(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_BOOL(void *input, void *output, npy_intp n,
@@ -7577,7 +7291,7 @@ UNICODE_to_BOOL(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_BYTE(void *input, void *output, npy_intp n,
@@ -7606,7 +7320,7 @@ UNICODE_to_BYTE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_UBYTE(void *input, void *output, npy_intp n,
@@ -7635,7 +7349,7 @@ UNICODE_to_UBYTE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_SHORT(void *input, void *output, npy_intp n,
@@ -7664,7 +7378,7 @@ UNICODE_to_SHORT(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_USHORT(void *input, void *output, npy_intp n,
@@ -7693,7 +7407,7 @@ UNICODE_to_USHORT(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_INT(void *input, void *output, npy_intp n,
@@ -7722,7 +7436,7 @@ UNICODE_to_INT(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_UINT(void *input, void *output, npy_intp n,
@@ -7751,7 +7465,7 @@ UNICODE_to_UINT(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_LONG(void *input, void *output, npy_intp n,
@@ -7780,7 +7494,7 @@ UNICODE_to_LONG(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_ULONG(void *input, void *output, npy_intp n,
@@ -7809,7 +7523,7 @@ UNICODE_to_ULONG(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_LONGLONG(void *input, void *output, npy_intp n,
@@ -7838,7 +7552,7 @@ UNICODE_to_LONGLONG(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_ULONGLONG(void *input, void *output, npy_intp n,
@@ -7867,7 +7581,7 @@ UNICODE_to_ULONGLONG(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_HALF(void *input, void *output, npy_intp n,
@@ -7896,7 +7610,7 @@ UNICODE_to_HALF(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_FLOAT(void *input, void *output, npy_intp n,
@@ -7925,7 +7639,7 @@ UNICODE_to_FLOAT(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_DOUBLE(void *input, void *output, npy_intp n,
@@ -7954,7 +7668,7 @@ UNICODE_to_DOUBLE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_LONGDOUBLE(void *input, void *output, npy_intp n,
@@ -7983,7 +7697,7 @@ UNICODE_to_LONGDOUBLE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_CFLOAT(void *input, void *output, npy_intp n,
@@ -8012,7 +7726,7 @@ UNICODE_to_CFLOAT(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_CDOUBLE(void *input, void *output, npy_intp n,
@@ -8041,7 +7755,7 @@ UNICODE_to_CDOUBLE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_CLONGDOUBLE(void *input, void *output, npy_intp n,
@@ -8070,7 +7784,7 @@ UNICODE_to_CLONGDOUBLE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_STRING(void *input, void *output, npy_intp n,
@@ -8099,7 +7813,7 @@ UNICODE_to_STRING(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_UNICODE(void *input, void *output, npy_intp n,
@@ -8128,7 +7842,7 @@ UNICODE_to_UNICODE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_VOID(void *input, void *output, npy_intp n,
@@ -8157,7 +7871,7 @@ UNICODE_to_VOID(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_DATETIME(void *input, void *output, npy_intp n,
@@ -8186,7 +7900,7 @@ UNICODE_to_DATETIME(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 UNICODE_to_TIMEDELTA(void *input, void *output, npy_intp n,
@@ -8215,7 +7929,7 @@ UNICODE_to_TIMEDELTA(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_BOOL(void *input, void *output, npy_intp n,
@@ -8244,7 +7958,7 @@ VOID_to_BOOL(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_BYTE(void *input, void *output, npy_intp n,
@@ -8273,7 +7987,7 @@ VOID_to_BYTE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_UBYTE(void *input, void *output, npy_intp n,
@@ -8302,7 +8016,7 @@ VOID_to_UBYTE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_SHORT(void *input, void *output, npy_intp n,
@@ -8331,7 +8045,7 @@ VOID_to_SHORT(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_USHORT(void *input, void *output, npy_intp n,
@@ -8360,7 +8074,7 @@ VOID_to_USHORT(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_INT(void *input, void *output, npy_intp n,
@@ -8389,7 +8103,7 @@ VOID_to_INT(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_UINT(void *input, void *output, npy_intp n,
@@ -8418,7 +8132,7 @@ VOID_to_UINT(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_LONG(void *input, void *output, npy_intp n,
@@ -8447,7 +8161,7 @@ VOID_to_LONG(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_ULONG(void *input, void *output, npy_intp n,
@@ -8476,7 +8190,7 @@ VOID_to_ULONG(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_LONGLONG(void *input, void *output, npy_intp n,
@@ -8505,7 +8219,7 @@ VOID_to_LONGLONG(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_ULONGLONG(void *input, void *output, npy_intp n,
@@ -8534,7 +8248,7 @@ VOID_to_ULONGLONG(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_HALF(void *input, void *output, npy_intp n,
@@ -8563,7 +8277,7 @@ VOID_to_HALF(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_FLOAT(void *input, void *output, npy_intp n,
@@ -8592,7 +8306,7 @@ VOID_to_FLOAT(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_DOUBLE(void *input, void *output, npy_intp n,
@@ -8621,7 +8335,7 @@ VOID_to_DOUBLE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_LONGDOUBLE(void *input, void *output, npy_intp n,
@@ -8650,7 +8364,7 @@ VOID_to_LONGDOUBLE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_CFLOAT(void *input, void *output, npy_intp n,
@@ -8679,7 +8393,7 @@ VOID_to_CFLOAT(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_CDOUBLE(void *input, void *output, npy_intp n,
@@ -8708,7 +8422,7 @@ VOID_to_CDOUBLE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_CLONGDOUBLE(void *input, void *output, npy_intp n,
@@ -8737,7 +8451,7 @@ VOID_to_CLONGDOUBLE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_STRING(void *input, void *output, npy_intp n,
@@ -8766,7 +8480,7 @@ VOID_to_STRING(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_UNICODE(void *input, void *output, npy_intp n,
@@ -8795,7 +8509,7 @@ VOID_to_UNICODE(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_VOID(void *input, void *output, npy_intp n,
@@ -8824,7 +8538,7 @@ VOID_to_VOID(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_DATETIME(void *input, void *output, npy_intp n,
@@ -8853,7 +8567,7 @@ VOID_to_DATETIME(void *input, void *output, npy_intp n,
 
 
 
-#line 1526
+#line 1519
 
 static void
 VOID_to_TIMEDELTA(void *input, void *output, npy_intp n,
@@ -8884,7 +8598,7 @@ VOID_to_TIMEDELTA(void *input, void *output, npy_intp n,
 
 
 
-#line 1573
+#line 1566
 static void
 BOOL_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -8913,7 +8627,7 @@ BOOL_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 BYTE_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -8942,7 +8656,7 @@ BYTE_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 UBYTE_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -8971,7 +8685,7 @@ UBYTE_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 SHORT_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9000,7 +8714,7 @@ SHORT_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 USHORT_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9029,7 +8743,7 @@ USHORT_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 INT_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9058,7 +8772,7 @@ INT_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 UINT_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9087,7 +8801,7 @@ UINT_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 LONG_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9116,7 +8830,7 @@ LONG_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 ULONG_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9145,7 +8859,7 @@ ULONG_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 LONGLONG_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9174,7 +8888,7 @@ LONGLONG_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 ULONGLONG_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9203,7 +8917,7 @@ ULONGLONG_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 HALF_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9232,7 +8946,7 @@ HALF_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 FLOAT_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9261,7 +8975,7 @@ FLOAT_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 DOUBLE_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9290,7 +9004,7 @@ DOUBLE_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 LONGDOUBLE_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9319,7 +9033,7 @@ LONGDOUBLE_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 CFLOAT_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9348,7 +9062,7 @@ CFLOAT_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 CDOUBLE_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9377,7 +9091,7 @@ CDOUBLE_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 CLONGDOUBLE_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9406,7 +9120,7 @@ CLONGDOUBLE_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 DATETIME_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9435,7 +9149,7 @@ DATETIME_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 TIMEDELTA_to_STRING(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9464,7 +9178,7 @@ TIMEDELTA_to_STRING(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 BOOL_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9493,7 +9207,7 @@ BOOL_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 BYTE_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9522,7 +9236,7 @@ BYTE_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 UBYTE_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9551,7 +9265,7 @@ UBYTE_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 SHORT_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9580,7 +9294,7 @@ SHORT_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 USHORT_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9609,7 +9323,7 @@ USHORT_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 INT_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9638,7 +9352,7 @@ INT_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 UINT_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9667,7 +9381,7 @@ UINT_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 LONG_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9696,7 +9410,7 @@ LONG_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 ULONG_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9725,7 +9439,7 @@ ULONG_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 LONGLONG_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9754,7 +9468,7 @@ LONGLONG_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 ULONGLONG_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9783,7 +9497,7 @@ ULONGLONG_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 HALF_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9812,7 +9526,7 @@ HALF_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 FLOAT_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9841,7 +9555,7 @@ FLOAT_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 DOUBLE_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9870,7 +9584,7 @@ DOUBLE_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 LONGDOUBLE_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9899,7 +9613,7 @@ LONGDOUBLE_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 CFLOAT_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9928,7 +9642,7 @@ CFLOAT_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 CDOUBLE_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9957,7 +9671,7 @@ CDOUBLE_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 CLONGDOUBLE_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -9986,7 +9700,7 @@ CLONGDOUBLE_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 DATETIME_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10015,7 +9729,7 @@ DATETIME_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 TIMEDELTA_to_UNICODE(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10044,7 +9758,7 @@ TIMEDELTA_to_UNICODE(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 BOOL_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10073,7 +9787,7 @@ BOOL_to_VOID(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 BYTE_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10102,7 +9816,7 @@ BYTE_to_VOID(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 UBYTE_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10131,7 +9845,7 @@ UBYTE_to_VOID(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 SHORT_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10160,7 +9874,7 @@ SHORT_to_VOID(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 USHORT_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10189,7 +9903,7 @@ USHORT_to_VOID(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 INT_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10218,7 +9932,7 @@ INT_to_VOID(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 UINT_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10247,7 +9961,7 @@ UINT_to_VOID(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 LONG_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10276,7 +9990,7 @@ LONG_to_VOID(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 ULONG_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10305,7 +10019,7 @@ ULONG_to_VOID(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 LONGLONG_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10334,7 +10048,7 @@ LONGLONG_to_VOID(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 ULONGLONG_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10363,7 +10077,7 @@ ULONGLONG_to_VOID(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 HALF_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10392,7 +10106,7 @@ HALF_to_VOID(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 FLOAT_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10421,7 +10135,7 @@ FLOAT_to_VOID(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 DOUBLE_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10450,7 +10164,7 @@ DOUBLE_to_VOID(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 LONGDOUBLE_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10479,7 +10193,7 @@ LONGDOUBLE_to_VOID(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 CFLOAT_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10508,7 +10222,7 @@ CFLOAT_to_VOID(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 CDOUBLE_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10537,7 +10251,7 @@ CDOUBLE_to_VOID(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 CLONGDOUBLE_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10566,7 +10280,7 @@ CLONGDOUBLE_to_VOID(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 DATETIME_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10595,7 +10309,7 @@ DATETIME_to_VOID(void *input, void *output, npy_intp n,
 }
 
 
-#line 1573
+#line 1566
 static void
 TIMEDELTA_to_VOID(void *input, void *output, npy_intp n,
         void *vaip, void *vaop)
@@ -10638,7 +10352,7 @@ TIMEDELTA_to_VOID(void *input, void *output, npy_intp n,
  * Should be removed when the API version is bumped up.
  */
 
-#line 1623
+#line 1616
 static int
 SHORT_scan(FILE *fp, npy_short *ip, void *NPY_UNUSED(ignore),
         PyArray_Descr *NPY_UNUSED(ignored))
@@ -10646,7 +10360,7 @@ SHORT_scan(FILE *fp, npy_short *ip, void *NPY_UNUSED(ignore),
     return fscanf(fp, "%""hd", ip);
 }
 
-#line 1623
+#line 1616
 static int
 USHORT_scan(FILE *fp, npy_ushort *ip, void *NPY_UNUSED(ignore),
         PyArray_Descr *NPY_UNUSED(ignored))
@@ -10654,7 +10368,7 @@ USHORT_scan(FILE *fp, npy_ushort *ip, void *NPY_UNUSED(ignore),
     return fscanf(fp, "%""hu", ip);
 }
 
-#line 1623
+#line 1616
 static int
 INT_scan(FILE *fp, npy_int *ip, void *NPY_UNUSED(ignore),
         PyArray_Descr *NPY_UNUSED(ignored))
@@ -10662,7 +10376,7 @@ INT_scan(FILE *fp, npy_int *ip, void *NPY_UNUSED(ignore),
     return fscanf(fp, "%""d", ip);
 }
 
-#line 1623
+#line 1616
 static int
 UINT_scan(FILE *fp, npy_uint *ip, void *NPY_UNUSED(ignore),
         PyArray_Descr *NPY_UNUSED(ignored))
@@ -10670,7 +10384,7 @@ UINT_scan(FILE *fp, npy_uint *ip, void *NPY_UNUSED(ignore),
     return fscanf(fp, "%""u", ip);
 }
 
-#line 1623
+#line 1616
 static int
 LONG_scan(FILE *fp, npy_long *ip, void *NPY_UNUSED(ignore),
         PyArray_Descr *NPY_UNUSED(ignored))
@@ -10678,7 +10392,7 @@ LONG_scan(FILE *fp, npy_long *ip, void *NPY_UNUSED(ignore),
     return fscanf(fp, "%""ld", ip);
 }
 
-#line 1623
+#line 1616
 static int
 ULONG_scan(FILE *fp, npy_ulong *ip, void *NPY_UNUSED(ignore),
         PyArray_Descr *NPY_UNUSED(ignored))
@@ -10686,7 +10400,7 @@ ULONG_scan(FILE *fp, npy_ulong *ip, void *NPY_UNUSED(ignore),
     return fscanf(fp, "%""lu", ip);
 }
 
-#line 1623
+#line 1616
 static int
 LONGLONG_scan(FILE *fp, npy_longlong *ip, void *NPY_UNUSED(ignore),
         PyArray_Descr *NPY_UNUSED(ignored))
@@ -10694,7 +10408,7 @@ LONGLONG_scan(FILE *fp, npy_longlong *ip, void *NPY_UNUSED(ignore),
     return fscanf(fp, "%"NPY_LONGLONG_FMT, ip);
 }
 
-#line 1623
+#line 1616
 static int
 ULONGLONG_scan(FILE *fp, npy_ulonglong *ip, void *NPY_UNUSED(ignore),
         PyArray_Descr *NPY_UNUSED(ignored))
@@ -10703,7 +10417,7 @@ ULONGLONG_scan(FILE *fp, npy_ulonglong *ip, void *NPY_UNUSED(ignore),
 }
 
 
-#line 1635
+#line 1628
 static int
 FLOAT_scan(FILE *fp, npy_float *ip, void *NPY_UNUSED(ignore),
         PyArray_Descr *NPY_UNUSED(ignored))
@@ -10716,7 +10430,7 @@ FLOAT_scan(FILE *fp, npy_float *ip, void *NPY_UNUSED(ignore),
     return ret;
 }
 
-#line 1635
+#line 1628
 static int
 DOUBLE_scan(FILE *fp, npy_double *ip, void *NPY_UNUSED(ignore),
         PyArray_Descr *NPY_UNUSED(ignored))
@@ -10754,7 +10468,7 @@ HALF_scan(FILE *fp, npy_half *ip, void *NPY_UNUSED(ignore),
     return ret;
 }
 
-#line 1678
+#line 1671
 static int
 BYTE_scan(FILE *fp, npy_byte *ip, void *NPY_UNUSED(ignore),
         PyArray_Descr *NPY_UNUSED(ignore2))
@@ -10767,7 +10481,7 @@ BYTE_scan(FILE *fp, npy_byte *ip, void *NPY_UNUSED(ignore),
     return num;
 }
 
-#line 1678
+#line 1671
 static int
 UBYTE_scan(FILE *fp, npy_ubyte *ip, void *NPY_UNUSED(ignore),
         PyArray_Descr *NPY_UNUSED(ignore2))
@@ -10793,7 +10507,7 @@ BOOL_scan(FILE *fp, npy_bool *ip, void *NPY_UNUSED(ignore),
     return ret;
 }
 
-#line 1708
+#line 1701
 static int
 CFLOAT_scan(FILE *fp, npy_cfloat *ip, void *NPY_UNUSED(ignore),
              PyArray_Descr *NPY_UNUSED(ignored))
@@ -10839,7 +10553,7 @@ CFLOAT_scan(FILE *fp, npy_cfloat *ip, void *NPY_UNUSED(ignore),
     return ret_real;
 }
 
-#line 1708
+#line 1701
 static int
 CDOUBLE_scan(FILE *fp, npy_cdouble *ip, void *NPY_UNUSED(ignore),
              PyArray_Descr *NPY_UNUSED(ignored))
@@ -10887,37 +10601,37 @@ CDOUBLE_scan(FILE *fp, npy_cdouble *ip, void *NPY_UNUSED(ignore),
 
 
 
-#line 1760
+#line 1753
 
 #define CLONGDOUBLE_scan NULL
 
 
-#line 1760
+#line 1753
 
 #define OBJECT_scan NULL
 
 
-#line 1760
+#line 1753
 
 #define STRING_scan NULL
 
 
-#line 1760
+#line 1753
 
 #define UNICODE_scan NULL
 
 
-#line 1760
+#line 1753
 
 #define VOID_scan NULL
 
 
-#line 1760
+#line 1753
 
 #define DATETIME_scan NULL
 
 
-#line 1760
+#line 1753
 
 #define TIMEDELTA_scan NULL
 
@@ -10931,7 +10645,7 @@ CDOUBLE_scan(FILE *fp, npy_cdouble *ip, void *NPY_UNUSED(ignore),
  */
 
 
-#line 1785
+#line 1778
 static int
 BYTE_fromstr(char *str, void *ip, char **endptr,
         PyArray_Descr *NPY_UNUSED(ignore))
@@ -10943,7 +10657,7 @@ BYTE_fromstr(char *str, void *ip, char **endptr,
     return 0;
 }
 
-#line 1785
+#line 1778
 static int
 UBYTE_fromstr(char *str, void *ip, char **endptr,
         PyArray_Descr *NPY_UNUSED(ignore))
@@ -10955,7 +10669,7 @@ UBYTE_fromstr(char *str, void *ip, char **endptr,
     return 0;
 }
 
-#line 1785
+#line 1778
 static int
 SHORT_fromstr(char *str, void *ip, char **endptr,
         PyArray_Descr *NPY_UNUSED(ignore))
@@ -10967,7 +10681,7 @@ SHORT_fromstr(char *str, void *ip, char **endptr,
     return 0;
 }
 
-#line 1785
+#line 1778
 static int
 USHORT_fromstr(char *str, void *ip, char **endptr,
         PyArray_Descr *NPY_UNUSED(ignore))
@@ -10979,7 +10693,7 @@ USHORT_fromstr(char *str, void *ip, char **endptr,
     return 0;
 }
 
-#line 1785
+#line 1778
 static int
 INT_fromstr(char *str, void *ip, char **endptr,
         PyArray_Descr *NPY_UNUSED(ignore))
@@ -10991,7 +10705,7 @@ INT_fromstr(char *str, void *ip, char **endptr,
     return 0;
 }
 
-#line 1785
+#line 1778
 static int
 UINT_fromstr(char *str, void *ip, char **endptr,
         PyArray_Descr *NPY_UNUSED(ignore))
@@ -11003,7 +10717,7 @@ UINT_fromstr(char *str, void *ip, char **endptr,
     return 0;
 }
 
-#line 1785
+#line 1778
 static int
 LONG_fromstr(char *str, void *ip, char **endptr,
         PyArray_Descr *NPY_UNUSED(ignore))
@@ -11015,7 +10729,7 @@ LONG_fromstr(char *str, void *ip, char **endptr,
     return 0;
 }
 
-#line 1785
+#line 1778
 static int
 ULONG_fromstr(char *str, void *ip, char **endptr,
         PyArray_Descr *NPY_UNUSED(ignore))
@@ -11027,7 +10741,7 @@ ULONG_fromstr(char *str, void *ip, char **endptr,
     return 0;
 }
 
-#line 1785
+#line 1778
 static int
 LONGLONG_fromstr(char *str, void *ip, char **endptr,
         PyArray_Descr *NPY_UNUSED(ignore))
@@ -11039,7 +10753,7 @@ LONGLONG_fromstr(char *str, void *ip, char **endptr,
     return 0;
 }
 
-#line 1785
+#line 1778
 static int
 ULONGLONG_fromstr(char *str, void *ip, char **endptr,
         PyArray_Descr *NPY_UNUSED(ignore))
@@ -11051,7 +10765,7 @@ ULONGLONG_fromstr(char *str, void *ip, char **endptr,
     return 0;
 }
 
-#line 1785
+#line 1778
 static int
 DATETIME_fromstr(char *str, void *ip, char **endptr,
         PyArray_Descr *NPY_UNUSED(ignore))
@@ -11063,7 +10777,7 @@ DATETIME_fromstr(char *str, void *ip, char **endptr,
     return 0;
 }
 
-#line 1785
+#line 1778
 static int
 TIMEDELTA_fromstr(char *str, void *ip, char **endptr,
         PyArray_Descr *NPY_UNUSED(ignore))
@@ -11076,7 +10790,7 @@ TIMEDELTA_fromstr(char *str, void *ip, char **endptr,
 }
 
 
-#line 1802
+#line 1795
 static int
 FLOAT_fromstr(char *str, void *ip, char **endptr,
         PyArray_Descr *NPY_UNUSED(ignore))
@@ -11088,7 +10802,7 @@ FLOAT_fromstr(char *str, void *ip, char **endptr,
     return 0;
 }
 
-#line 1802
+#line 1795
 static int
 DOUBLE_fromstr(char *str, void *ip, char **endptr,
         PyArray_Descr *NPY_UNUSED(ignore))
@@ -11134,7 +10848,7 @@ BOOL_fromstr(char *str, void *ip, char **endptr,
     return 0;
 }
 
-#line 1852
+#line 1845
 static int
 CFLOAT_fromstr(char *str, void *ip, char **endptr,
         PyArray_Descr *NPY_UNUSED(ignore))
@@ -11182,7 +10896,7 @@ CFLOAT_fromstr(char *str, void *ip, char **endptr,
     return 0;
 }
 
-#line 1852
+#line 1845
 static int
 CDOUBLE_fromstr(char *str, void *ip, char **endptr,
         PyArray_Descr *NPY_UNUSED(ignore))
@@ -11232,27 +10946,27 @@ CDOUBLE_fromstr(char *str, void *ip, char **endptr,
 
 
 
-#line 1905
+#line 1898
 
 #define CLONGDOUBLE_fromstr NULL
 
 
-#line 1905
+#line 1898
 
 #define OBJECT_fromstr NULL
 
 
-#line 1905
+#line 1898
 
 #define STRING_fromstr NULL
 
 
-#line 1905
+#line 1898
 
 #define UNICODE_fromstr NULL
 
 
-#line 1905
+#line 1898
 
 #define VOID_fromstr NULL
 
@@ -11290,7 +11004,7 @@ _basic_copy(void *dst, void *src, int elsize) {
 }
 
 
-#line 1957
+#line 1950
 static void
 SHORT_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
                    npy_intp n, int swap, void *NPY_UNUSED(arr))
@@ -11367,7 +11081,7 @@ SHORT_copyswap (void *dst, void *src, int swap, void *NPY_UNUSED(arr))
 }
 
 
-#line 1957
+#line 1950
 static void
 USHORT_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
                    npy_intp n, int swap, void *NPY_UNUSED(arr))
@@ -11444,7 +11158,7 @@ USHORT_copyswap (void *dst, void *src, int swap, void *NPY_UNUSED(arr))
 }
 
 
-#line 1957
+#line 1950
 static void
 INT_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
                    npy_intp n, int swap, void *NPY_UNUSED(arr))
@@ -11521,7 +11235,7 @@ INT_copyswap (void *dst, void *src, int swap, void *NPY_UNUSED(arr))
 }
 
 
-#line 1957
+#line 1950
 static void
 UINT_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
                    npy_intp n, int swap, void *NPY_UNUSED(arr))
@@ -11598,7 +11312,7 @@ UINT_copyswap (void *dst, void *src, int swap, void *NPY_UNUSED(arr))
 }
 
 
-#line 1957
+#line 1950
 static void
 LONG_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
                    npy_intp n, int swap, void *NPY_UNUSED(arr))
@@ -11675,7 +11389,7 @@ LONG_copyswap (void *dst, void *src, int swap, void *NPY_UNUSED(arr))
 }
 
 
-#line 1957
+#line 1950
 static void
 ULONG_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
                    npy_intp n, int swap, void *NPY_UNUSED(arr))
@@ -11752,7 +11466,7 @@ ULONG_copyswap (void *dst, void *src, int swap, void *NPY_UNUSED(arr))
 }
 
 
-#line 1957
+#line 1950
 static void
 LONGLONG_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
                    npy_intp n, int swap, void *NPY_UNUSED(arr))
@@ -11829,7 +11543,7 @@ LONGLONG_copyswap (void *dst, void *src, int swap, void *NPY_UNUSED(arr))
 }
 
 
-#line 1957
+#line 1950
 static void
 ULONGLONG_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
                    npy_intp n, int swap, void *NPY_UNUSED(arr))
@@ -11906,7 +11620,7 @@ ULONGLONG_copyswap (void *dst, void *src, int swap, void *NPY_UNUSED(arr))
 }
 
 
-#line 1957
+#line 1950
 static void
 HALF_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
                    npy_intp n, int swap, void *NPY_UNUSED(arr))
@@ -11983,7 +11697,7 @@ HALF_copyswap (void *dst, void *src, int swap, void *NPY_UNUSED(arr))
 }
 
 
-#line 1957
+#line 1950
 static void
 FLOAT_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
                    npy_intp n, int swap, void *NPY_UNUSED(arr))
@@ -12060,7 +11774,7 @@ FLOAT_copyswap (void *dst, void *src, int swap, void *NPY_UNUSED(arr))
 }
 
 
-#line 1957
+#line 1950
 static void
 DOUBLE_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
                    npy_intp n, int swap, void *NPY_UNUSED(arr))
@@ -12137,7 +11851,7 @@ DOUBLE_copyswap (void *dst, void *src, int swap, void *NPY_UNUSED(arr))
 }
 
 
-#line 1957
+#line 1950
 static void
 LONGDOUBLE_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
                    npy_intp n, int swap, void *NPY_UNUSED(arr))
@@ -12214,7 +11928,7 @@ LONGDOUBLE_copyswap (void *dst, void *src, int swap, void *NPY_UNUSED(arr))
 }
 
 
-#line 1957
+#line 1950
 static void
 DATETIME_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
                    npy_intp n, int swap, void *NPY_UNUSED(arr))
@@ -12291,7 +12005,7 @@ DATETIME_copyswap (void *dst, void *src, int swap, void *NPY_UNUSED(arr))
 }
 
 
-#line 1957
+#line 1950
 static void
 TIMEDELTA_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
                    npy_intp n, int swap, void *NPY_UNUSED(arr))
@@ -12369,7 +12083,7 @@ TIMEDELTA_copyswap (void *dst, void *src, int swap, void *NPY_UNUSED(arr))
 
 
 
-#line 2041
+#line 2034
 static void
 BOOL_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
         npy_intp n, int NPY_UNUSED(swap), void *NPY_UNUSED(arr))
@@ -12389,7 +12103,7 @@ BOOL_copyswap (void *dst, void *src, int NPY_UNUSED(swap),
 }
 
 
-#line 2041
+#line 2034
 static void
 BYTE_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
         npy_intp n, int NPY_UNUSED(swap), void *NPY_UNUSED(arr))
@@ -12409,7 +12123,7 @@ BYTE_copyswap (void *dst, void *src, int NPY_UNUSED(swap),
 }
 
 
-#line 2041
+#line 2034
 static void
 UBYTE_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
         npy_intp n, int NPY_UNUSED(swap), void *NPY_UNUSED(arr))
@@ -12432,7 +12146,7 @@ UBYTE_copyswap (void *dst, void *src, int NPY_UNUSED(swap),
 
 
 
-#line 2069
+#line 2062
 static void
 CFLOAT_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
         npy_intp n, int swap, void *NPY_UNUSED(arr))
@@ -12550,7 +12264,7 @@ CFLOAT_copyswap (void *dst, void *src, int swap, void *NPY_UNUSED(arr))
 }
 
 
-#line 2069
+#line 2062
 static void
 CDOUBLE_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
         npy_intp n, int swap, void *NPY_UNUSED(arr))
@@ -12668,7 +12382,7 @@ CDOUBLE_copyswap (void *dst, void *src, int swap, void *NPY_UNUSED(arr))
 }
 
 
-#line 2069
+#line 2062
 static void
 CLONGDOUBLE_copyswapn (void *dst, npy_intp dstride, void *src, npy_intp sstride,
         npy_intp n, int swap, void *NPY_UNUSED(arr))
@@ -13104,7 +12818,7 @@ UNICODE_copyswap (char *dst, char *src, int swap, PyArrayObject *arr)
 
 #define _NONZERO(a) ((a) != 0)
 
-#line 2519
+#line 2512
 static npy_bool
 BOOL_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13129,7 +12843,7 @@ BOOL_nonzero (char *ip, PyArrayObject *ap)
     }
 }
 
-#line 2519
+#line 2512
 static npy_bool
 BYTE_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13154,7 +12868,7 @@ BYTE_nonzero (char *ip, PyArrayObject *ap)
     }
 }
 
-#line 2519
+#line 2512
 static npy_bool
 UBYTE_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13179,7 +12893,7 @@ UBYTE_nonzero (char *ip, PyArrayObject *ap)
     }
 }
 
-#line 2519
+#line 2512
 static npy_bool
 SHORT_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13204,7 +12918,7 @@ SHORT_nonzero (char *ip, PyArrayObject *ap)
     }
 }
 
-#line 2519
+#line 2512
 static npy_bool
 USHORT_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13229,7 +12943,7 @@ USHORT_nonzero (char *ip, PyArrayObject *ap)
     }
 }
 
-#line 2519
+#line 2512
 static npy_bool
 INT_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13254,7 +12968,7 @@ INT_nonzero (char *ip, PyArrayObject *ap)
     }
 }
 
-#line 2519
+#line 2512
 static npy_bool
 UINT_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13279,7 +12993,7 @@ UINT_nonzero (char *ip, PyArrayObject *ap)
     }
 }
 
-#line 2519
+#line 2512
 static npy_bool
 LONG_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13304,7 +13018,7 @@ LONG_nonzero (char *ip, PyArrayObject *ap)
     }
 }
 
-#line 2519
+#line 2512
 static npy_bool
 ULONG_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13329,7 +13043,7 @@ ULONG_nonzero (char *ip, PyArrayObject *ap)
     }
 }
 
-#line 2519
+#line 2512
 static npy_bool
 LONGLONG_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13354,7 +13068,7 @@ LONGLONG_nonzero (char *ip, PyArrayObject *ap)
     }
 }
 
-#line 2519
+#line 2512
 static npy_bool
 ULONGLONG_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13379,7 +13093,7 @@ ULONGLONG_nonzero (char *ip, PyArrayObject *ap)
     }
 }
 
-#line 2519
+#line 2512
 static npy_bool
 HALF_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13404,7 +13118,7 @@ HALF_nonzero (char *ip, PyArrayObject *ap)
     }
 }
 
-#line 2519
+#line 2512
 static npy_bool
 FLOAT_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13429,7 +13143,7 @@ FLOAT_nonzero (char *ip, PyArrayObject *ap)
     }
 }
 
-#line 2519
+#line 2512
 static npy_bool
 DOUBLE_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13454,7 +13168,7 @@ DOUBLE_nonzero (char *ip, PyArrayObject *ap)
     }
 }
 
-#line 2519
+#line 2512
 static npy_bool
 LONGDOUBLE_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13479,7 +13193,7 @@ LONGDOUBLE_nonzero (char *ip, PyArrayObject *ap)
     }
 }
 
-#line 2519
+#line 2512
 static npy_bool
 DATETIME_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13504,7 +13218,7 @@ DATETIME_nonzero (char *ip, PyArrayObject *ap)
     }
 }
 
-#line 2519
+#line 2512
 static npy_bool
 TIMEDELTA_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13530,7 +13244,224 @@ TIMEDELTA_nonzero (char *ip, PyArrayObject *ap)
 }
 
 
-#line 2550
+#line 2543
+static npy_intp
+count_nonzero_trivial_BOOL(npy_intp count, const char *data, npy_int stride)
+{
+    npy_intp nonzero_count = 0;
+    while (count--) {
+        npy_bool *ptmp = (npy_bool *)data;
+        nonzero_count += (npy_bool) _NONZERO(*ptmp);
+        data += stride;
+    }
+    return nonzero_count;
+}
+
+#line 2543
+static npy_intp
+count_nonzero_trivial_BYTE(npy_intp count, const char *data, npy_int stride)
+{
+    npy_intp nonzero_count = 0;
+    while (count--) {
+        npy_byte *ptmp = (npy_byte *)data;
+        nonzero_count += (npy_bool) _NONZERO(*ptmp);
+        data += stride;
+    }
+    return nonzero_count;
+}
+
+#line 2543
+static npy_intp
+count_nonzero_trivial_UBYTE(npy_intp count, const char *data, npy_int stride)
+{
+    npy_intp nonzero_count = 0;
+    while (count--) {
+        npy_byte *ptmp = (npy_byte *)data;
+        nonzero_count += (npy_bool) _NONZERO(*ptmp);
+        data += stride;
+    }
+    return nonzero_count;
+}
+
+#line 2543
+static npy_intp
+count_nonzero_trivial_USHORT(npy_intp count, const char *data, npy_int stride)
+{
+    npy_intp nonzero_count = 0;
+    while (count--) {
+        npy_uint16 *ptmp = (npy_uint16 *)data;
+        nonzero_count += (npy_bool) _NONZERO(*ptmp);
+        data += stride;
+    }
+    return nonzero_count;
+}
+
+#line 2543
+static npy_intp
+count_nonzero_trivial_SHORT(npy_intp count, const char *data, npy_int stride)
+{
+    npy_intp nonzero_count = 0;
+    while (count--) {
+        npy_int16 *ptmp = (npy_int16 *)data;
+        nonzero_count += (npy_bool) _NONZERO(*ptmp);
+        data += stride;
+    }
+    return nonzero_count;
+}
+
+#line 2543
+static npy_intp
+count_nonzero_trivial_UINT(npy_intp count, const char *data, npy_int stride)
+{
+    npy_intp nonzero_count = 0;
+    while (count--) {
+        npy_uint32 *ptmp = (npy_uint32 *)data;
+        nonzero_count += (npy_bool) _NONZERO(*ptmp);
+        data += stride;
+    }
+    return nonzero_count;
+}
+
+#line 2543
+static npy_intp
+count_nonzero_trivial_INT(npy_intp count, const char *data, npy_int stride)
+{
+    npy_intp nonzero_count = 0;
+    while (count--) {
+        npy_int32 *ptmp = (npy_int32 *)data;
+        nonzero_count += (npy_bool) _NONZERO(*ptmp);
+        data += stride;
+    }
+    return nonzero_count;
+}
+
+#line 2543
+static npy_intp
+count_nonzero_trivial_ULONG(npy_intp count, const char *data, npy_int stride)
+{
+    npy_intp nonzero_count = 0;
+    while (count--) {
+        npy_uint64 *ptmp = (npy_uint64 *)data;
+        nonzero_count += (npy_bool) _NONZERO(*ptmp);
+        data += stride;
+    }
+    return nonzero_count;
+}
+
+#line 2543
+static npy_intp
+count_nonzero_trivial_LONG(npy_intp count, const char *data, npy_int stride)
+{
+    npy_intp nonzero_count = 0;
+    while (count--) {
+        npy_int64 *ptmp = (npy_int64 *)data;
+        nonzero_count += (npy_bool) _NONZERO(*ptmp);
+        data += stride;
+    }
+    return nonzero_count;
+}
+
+#line 2543
+static npy_intp
+count_nonzero_trivial_FLOAT(npy_intp count, const char *data, npy_int stride)
+{
+    npy_intp nonzero_count = 0;
+    while (count--) {
+        npy_float *ptmp = (npy_float *)data;
+        nonzero_count += (npy_bool) _NONZERO(*ptmp);
+        data += stride;
+    }
+    return nonzero_count;
+}
+
+#line 2543
+static npy_intp
+count_nonzero_trivial_DOUBLE(npy_intp count, const char *data, npy_int stride)
+{
+    npy_intp nonzero_count = 0;
+    while (count--) {
+        npy_double *ptmp = (npy_double *)data;
+        nonzero_count += (npy_bool) _NONZERO(*ptmp);
+        data += stride;
+    }
+    return nonzero_count;
+}
+
+
+NPY_NO_EXPORT npy_intp
+count_nonzero_trivial_dispatcher(npy_intp count, const char* data, npy_intp stride, int dtype_num) { 
+    switch(dtype_num) {
+        #line 2564
+        case NPY_BOOL:
+        {
+            return count_nonzero_trivial_BOOL(count, data, stride);
+        }
+        
+#line 2564
+        case NPY_UINT8:
+        {
+            return count_nonzero_trivial_BYTE(count, data, stride);
+        }
+        
+#line 2564
+        case NPY_INT8:
+        {
+            return count_nonzero_trivial_UBYTE(count, data, stride);
+        }
+        
+#line 2564
+        case NPY_UINT16:
+        {
+            return count_nonzero_trivial_USHORT(count, data, stride);
+        }
+        
+#line 2564
+        case NPY_INT16:
+        {
+            return count_nonzero_trivial_SHORT(count, data, stride);
+        }
+        
+#line 2564
+        case NPY_UINT32:
+        {
+            return count_nonzero_trivial_UINT(count, data, stride);
+        }
+        
+#line 2564
+        case NPY_INT32:
+        {
+            return count_nonzero_trivial_INT(count, data, stride);
+        }
+        
+#line 2564
+        case NPY_UINT64:
+        {
+            return count_nonzero_trivial_ULONG(count, data, stride);
+        }
+        
+#line 2564
+        case NPY_INT64:
+        {
+            return count_nonzero_trivial_LONG(count, data, stride);
+        }
+        
+#line 2564
+        case NPY_FLOAT32:
+        {
+            return count_nonzero_trivial_FLOAT(count, data, stride);
+        }
+        
+#line 2564
+        case NPY_FLOAT64:
+        {
+            return count_nonzero_trivial_DOUBLE(count, data, stride);
+        }
+        
+    }
+    return -1;
+}
+
+#line 2579
 static npy_bool
 CFLOAT_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13546,7 +13477,7 @@ CFLOAT_nonzero (char *ip, PyArrayObject *ap)
     }
 }
 
-#line 2550
+#line 2579
 static npy_bool
 CDOUBLE_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13562,7 +13493,7 @@ CDOUBLE_nonzero (char *ip, PyArrayObject *ap)
     }
 }
 
-#line 2550
+#line 2579
 static npy_bool
 CLONGDOUBLE_nonzero (char *ip, PyArrayObject *ap)
 {
@@ -13724,7 +13655,7 @@ BOOL_compare(npy_bool *ip1, npy_bool *ip2, PyArrayObject *NPY_UNUSED(ap))
 
 /* integer types */
 
-#line 2717
+#line 2746
 
 static int
 BYTE_compare (npy_byte *pa, npy_byte *pb, PyArrayObject *NPY_UNUSED(ap))
@@ -13736,7 +13667,7 @@ BYTE_compare (npy_byte *pa, npy_byte *pb, PyArrayObject *NPY_UNUSED(ap))
 }
 
 
-#line 2717
+#line 2746
 
 static int
 UBYTE_compare (npy_ubyte *pa, npy_ubyte *pb, PyArrayObject *NPY_UNUSED(ap))
@@ -13748,7 +13679,7 @@ UBYTE_compare (npy_ubyte *pa, npy_ubyte *pb, PyArrayObject *NPY_UNUSED(ap))
 }
 
 
-#line 2717
+#line 2746
 
 static int
 SHORT_compare (npy_short *pa, npy_short *pb, PyArrayObject *NPY_UNUSED(ap))
@@ -13760,7 +13691,7 @@ SHORT_compare (npy_short *pa, npy_short *pb, PyArrayObject *NPY_UNUSED(ap))
 }
 
 
-#line 2717
+#line 2746
 
 static int
 USHORT_compare (npy_ushort *pa, npy_ushort *pb, PyArrayObject *NPY_UNUSED(ap))
@@ -13772,7 +13703,7 @@ USHORT_compare (npy_ushort *pa, npy_ushort *pb, PyArrayObject *NPY_UNUSED(ap))
 }
 
 
-#line 2717
+#line 2746
 
 static int
 INT_compare (npy_int *pa, npy_int *pb, PyArrayObject *NPY_UNUSED(ap))
@@ -13784,7 +13715,7 @@ INT_compare (npy_int *pa, npy_int *pb, PyArrayObject *NPY_UNUSED(ap))
 }
 
 
-#line 2717
+#line 2746
 
 static int
 UINT_compare (npy_uint *pa, npy_uint *pb, PyArrayObject *NPY_UNUSED(ap))
@@ -13796,7 +13727,7 @@ UINT_compare (npy_uint *pa, npy_uint *pb, PyArrayObject *NPY_UNUSED(ap))
 }
 
 
-#line 2717
+#line 2746
 
 static int
 LONG_compare (npy_long *pa, npy_long *pb, PyArrayObject *NPY_UNUSED(ap))
@@ -13808,7 +13739,7 @@ LONG_compare (npy_long *pa, npy_long *pb, PyArrayObject *NPY_UNUSED(ap))
 }
 
 
-#line 2717
+#line 2746
 
 static int
 ULONG_compare (npy_ulong *pa, npy_ulong *pb, PyArrayObject *NPY_UNUSED(ap))
@@ -13820,7 +13751,7 @@ ULONG_compare (npy_ulong *pa, npy_ulong *pb, PyArrayObject *NPY_UNUSED(ap))
 }
 
 
-#line 2717
+#line 2746
 
 static int
 LONGLONG_compare (npy_longlong *pa, npy_longlong *pb, PyArrayObject *NPY_UNUSED(ap))
@@ -13832,7 +13763,7 @@ LONGLONG_compare (npy_longlong *pa, npy_longlong *pb, PyArrayObject *NPY_UNUSED(
 }
 
 
-#line 2717
+#line 2746
 
 static int
 ULONGLONG_compare (npy_ulonglong *pa, npy_ulonglong *pb, PyArrayObject *NPY_UNUSED(ap))
@@ -13864,7 +13795,7 @@ ULONGLONG_compare (npy_ulonglong *pa, npy_ulonglong *pb, PyArrayObject *NPY_UNUS
  *  imaginary parts.
  */
 
-#line 2753
+#line 2782
 
 #define LT(a,b) ((a) < (b) || ((b) != (b) && (a) ==(a)))
 
@@ -13937,7 +13868,7 @@ CFLOAT_compare(npy_float *pa, npy_float *pb, PyArrayObject *NPY_UNUSED(ap))
 #undef LT
 
 
-#line 2753
+#line 2782
 
 #define LT(a,b) ((a) < (b) || ((b) != (b) && (a) ==(a)))
 
@@ -14010,7 +13941,7 @@ CDOUBLE_compare(npy_double *pa, npy_double *pb, PyArrayObject *NPY_UNUSED(ap))
 #undef LT
 
 
-#line 2753
+#line 2782
 
 #define LT(a,b) ((a) < (b) || ((b) != (b) && (a) ==(a)))
 
@@ -14084,7 +14015,7 @@ CLONGDOUBLE_compare(npy_longdouble *pa, npy_longdouble *pb, PyArrayObject *NPY_U
 
 
 
-#line 2830
+#line 2859
 
 static int
 DATETIME_compare(npy_datetime *pa, npy_datetime *pb, PyArrayObject *NPY_UNUSED(ap))
@@ -14111,7 +14042,7 @@ DATETIME_compare(npy_datetime *pa, npy_datetime *pb, PyArrayObject *NPY_UNUSED(a
 }
 
 
-#line 2830
+#line 2859
 
 static int
 TIMEDELTA_compare(npy_timedelta *pa, npy_timedelta *pb, PyArrayObject *NPY_UNUSED(ap))
@@ -14369,7 +14300,7 @@ finish:
 
 #define _LESS_THAN_OR_EQUAL(a,b) ((a) <= (b))
 
-#line 3100
+#line 3129
 static int
 HALF_argmax(npy_half *ip, npy_intp n, npy_intp *max_ind,
         PyArrayObject *NPY_UNUSED(aip))
@@ -14442,7 +14373,7 @@ HALF_argmax(npy_half *ip, npy_intp n, npy_intp *max_ind,
 }
 
 
-#line 3100
+#line 3129
 static int
 CFLOAT_argmax(npy_float *ip, npy_intp n, npy_intp *max_ind,
         PyArrayObject *NPY_UNUSED(aip))
@@ -14515,7 +14446,7 @@ CFLOAT_argmax(npy_float *ip, npy_intp n, npy_intp *max_ind,
 }
 
 
-#line 3100
+#line 3129
 static int
 CDOUBLE_argmax(npy_double *ip, npy_intp n, npy_intp *max_ind,
         PyArrayObject *NPY_UNUSED(aip))
@@ -14588,7 +14519,7 @@ CDOUBLE_argmax(npy_double *ip, npy_intp n, npy_intp *max_ind,
 }
 
 
-#line 3100
+#line 3129
 static int
 CLONGDOUBLE_argmax(npy_longdouble *ip, npy_intp n, npy_intp *max_ind,
         PyArrayObject *NPY_UNUSED(aip))
@@ -14661,7 +14592,7 @@ CLONGDOUBLE_argmax(npy_longdouble *ip, npy_intp n, npy_intp *max_ind,
 }
 
 
-#line 3100
+#line 3129
 static int
 DATETIME_argmax(npy_datetime *ip, npy_intp n, npy_intp *max_ind,
         PyArrayObject *NPY_UNUSED(aip))
@@ -14734,7 +14665,7 @@ DATETIME_argmax(npy_datetime *ip, npy_intp n, npy_intp *max_ind,
 }
 
 
-#line 3100
+#line 3129
 static int
 TIMEDELTA_argmax(npy_timedelta *ip, npy_intp n, npy_intp *max_ind,
         PyArrayObject *NPY_UNUSED(aip))
@@ -14822,7 +14753,7 @@ BOOL_argmin(npy_bool *ip, npy_intp n, npy_intp *min_ind,
     return 0;
 }
 
-#line 3200
+#line 3229
 static int
 HALF_argmin(npy_half *ip, npy_intp n, npy_intp *min_ind,
         PyArrayObject *NPY_UNUSED(aip))
@@ -14895,7 +14826,7 @@ HALF_argmin(npy_half *ip, npy_intp n, npy_intp *min_ind,
 }
 
 
-#line 3200
+#line 3229
 static int
 CFLOAT_argmin(npy_float *ip, npy_intp n, npy_intp *min_ind,
         PyArrayObject *NPY_UNUSED(aip))
@@ -14968,7 +14899,7 @@ CFLOAT_argmin(npy_float *ip, npy_intp n, npy_intp *min_ind,
 }
 
 
-#line 3200
+#line 3229
 static int
 CDOUBLE_argmin(npy_double *ip, npy_intp n, npy_intp *min_ind,
         PyArrayObject *NPY_UNUSED(aip))
@@ -15041,7 +14972,7 @@ CDOUBLE_argmin(npy_double *ip, npy_intp n, npy_intp *min_ind,
 }
 
 
-#line 3200
+#line 3229
 static int
 CLONGDOUBLE_argmin(npy_longdouble *ip, npy_intp n, npy_intp *min_ind,
         PyArrayObject *NPY_UNUSED(aip))
@@ -15114,7 +15045,7 @@ CLONGDOUBLE_argmin(npy_longdouble *ip, npy_intp n, npy_intp *min_ind,
 }
 
 
-#line 3200
+#line 3229
 static int
 DATETIME_argmin(npy_datetime *ip, npy_intp n, npy_intp *min_ind,
         PyArrayObject *NPY_UNUSED(aip))
@@ -15187,7 +15118,7 @@ DATETIME_argmin(npy_datetime *ip, npy_intp n, npy_intp *min_ind,
 }
 
 
-#line 3200
+#line 3229
 static int
 TIMEDELTA_argmin(npy_timedelta *ip, npy_intp n, npy_intp *min_ind,
         PyArrayObject *NPY_UNUSED(aip))
@@ -15295,7 +15226,7 @@ OBJECT_argmax(PyObject **ip, npy_intp n, npy_intp *max_ind,
     return 0;
 }
 
-#line 3312
+#line 3341
 static int
 STRING_argmax(npy_char *ip, npy_intp n, npy_intp *max_ind, PyArrayObject *aip)
 {
@@ -15320,7 +15251,7 @@ STRING_argmax(npy_char *ip, npy_intp n, npy_intp *max_ind, PyArrayObject *aip)
 }
 
 
-#line 3312
+#line 3341
 static int
 UNICODE_argmax(npy_ucs4 *ip, npy_intp n, npy_intp *max_ind, PyArrayObject *aip)
 {
@@ -15380,7 +15311,7 @@ OBJECT_argmin(PyObject **ip, npy_intp n, npy_intp *min_ind,
     return 0;
 }
 
-#line 3376
+#line 3405
 static int
 STRING_argmin(npy_char *ip, npy_intp n, npy_intp *min_ind, PyArrayObject *aip)
 {
@@ -15403,7 +15334,7 @@ STRING_argmin(npy_char *ip, npy_intp n, npy_intp *min_ind, PyArrayObject *aip)
 }
 
 
-#line 3376
+#line 3405
 static int
 UNICODE_argmin(npy_ucs4 *ip, npy_intp n, npy_intp *min_ind, PyArrayObject *aip)
 {
@@ -15444,7 +15375,7 @@ UNICODE_argmin(npy_ucs4 *ip, npy_intp n, npy_intp *min_ind, PyArrayObject *aip)
 /************************** MAYBE USE CBLAS *********************************/
 
 
-#line 3422
+#line 3451
 NPY_NO_EXPORT void
 FLOAT_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op,
            npy_intp n, void *NPY_UNUSED(ignore))
@@ -15486,7 +15417,7 @@ FLOAT_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op,
     }
 }
 
-#line 3422
+#line 3451
 NPY_NO_EXPORT void
 DOUBLE_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op,
            npy_intp n, void *NPY_UNUSED(ignore))
@@ -15529,7 +15460,7 @@ DOUBLE_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op,
 }
 
 
-#line 3471
+#line 3500
 NPY_NO_EXPORT void
 CFLOAT_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2,
            char *op, npy_intp n, void *NPY_UNUSED(ignore))
@@ -15579,7 +15510,7 @@ CFLOAT_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2,
 }
 
 
-#line 3471
+#line 3500
 NPY_NO_EXPORT void
 CDOUBLE_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2,
            char *op, npy_intp n, void *NPY_UNUSED(ignore))
@@ -15654,7 +15585,7 @@ BOOL_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n,
  */
 #define DATETIME_dot NULL
 
-#line 3557
+#line 3586
 NPY_NO_EXPORT void
 BYTE_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n,
            void *NPY_UNUSED(ignore))
@@ -15669,7 +15600,7 @@ BYTE_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n,
     *((npy_byte *)op) = (npy_byte) tmp;
 }
 
-#line 3557
+#line 3586
 NPY_NO_EXPORT void
 UBYTE_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n,
            void *NPY_UNUSED(ignore))
@@ -15684,7 +15615,7 @@ UBYTE_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n
     *((npy_ubyte *)op) = (npy_ubyte) tmp;
 }
 
-#line 3557
+#line 3586
 NPY_NO_EXPORT void
 SHORT_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n,
            void *NPY_UNUSED(ignore))
@@ -15699,7 +15630,7 @@ SHORT_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n
     *((npy_short *)op) = (npy_short) tmp;
 }
 
-#line 3557
+#line 3586
 NPY_NO_EXPORT void
 USHORT_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n,
            void *NPY_UNUSED(ignore))
@@ -15714,7 +15645,7 @@ USHORT_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp 
     *((npy_ushort *)op) = (npy_ushort) tmp;
 }
 
-#line 3557
+#line 3586
 NPY_NO_EXPORT void
 INT_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n,
            void *NPY_UNUSED(ignore))
@@ -15729,7 +15660,7 @@ INT_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n,
     *((npy_int *)op) = (npy_int) tmp;
 }
 
-#line 3557
+#line 3586
 NPY_NO_EXPORT void
 UINT_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n,
            void *NPY_UNUSED(ignore))
@@ -15744,7 +15675,7 @@ UINT_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n,
     *((npy_uint *)op) = (npy_uint) tmp;
 }
 
-#line 3557
+#line 3586
 NPY_NO_EXPORT void
 LONG_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n,
            void *NPY_UNUSED(ignore))
@@ -15759,7 +15690,7 @@ LONG_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n,
     *((npy_long *)op) = (npy_long) tmp;
 }
 
-#line 3557
+#line 3586
 NPY_NO_EXPORT void
 ULONG_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n,
            void *NPY_UNUSED(ignore))
@@ -15774,7 +15705,7 @@ ULONG_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n
     *((npy_ulong *)op) = (npy_ulong) tmp;
 }
 
-#line 3557
+#line 3586
 NPY_NO_EXPORT void
 LONGLONG_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n,
            void *NPY_UNUSED(ignore))
@@ -15789,7 +15720,7 @@ LONGLONG_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_int
     *((npy_longlong *)op) = (npy_longlong) tmp;
 }
 
-#line 3557
+#line 3586
 NPY_NO_EXPORT void
 ULONGLONG_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n,
            void *NPY_UNUSED(ignore))
@@ -15804,7 +15735,7 @@ ULONGLONG_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_in
     *((npy_ulonglong *)op) = (npy_ulonglong) tmp;
 }
 
-#line 3557
+#line 3586
 NPY_NO_EXPORT void
 LONGDOUBLE_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n,
            void *NPY_UNUSED(ignore))
@@ -15819,7 +15750,7 @@ LONGDOUBLE_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_i
     *((npy_longdouble *)op) = (npy_longdouble) tmp;
 }
 
-#line 3557
+#line 3586
 NPY_NO_EXPORT void
 TIMEDELTA_dot(char *ip1, npy_intp is1, char *ip2, npy_intp is2, char *op, npy_intp n,
            void *NPY_UNUSED(ignore))
@@ -15970,7 +15901,7 @@ finish:
     return retval;
 }
 
-#line 3718
+#line 3747
 static int
 BYTE_fill(npy_byte *buffer, npy_intp length, void *NPY_UNUSED(ignored))
 {
@@ -15985,7 +15916,7 @@ BYTE_fill(npy_byte *buffer, npy_intp length, void *NPY_UNUSED(ignored))
     return 0;
 }
 
-#line 3718
+#line 3747
 static int
 UBYTE_fill(npy_ubyte *buffer, npy_intp length, void *NPY_UNUSED(ignored))
 {
@@ -16000,7 +15931,7 @@ UBYTE_fill(npy_ubyte *buffer, npy_intp length, void *NPY_UNUSED(ignored))
     return 0;
 }
 
-#line 3718
+#line 3747
 static int
 SHORT_fill(npy_short *buffer, npy_intp length, void *NPY_UNUSED(ignored))
 {
@@ -16015,7 +15946,7 @@ SHORT_fill(npy_short *buffer, npy_intp length, void *NPY_UNUSED(ignored))
     return 0;
 }
 
-#line 3718
+#line 3747
 static int
 USHORT_fill(npy_ushort *buffer, npy_intp length, void *NPY_UNUSED(ignored))
 {
@@ -16030,7 +15961,7 @@ USHORT_fill(npy_ushort *buffer, npy_intp length, void *NPY_UNUSED(ignored))
     return 0;
 }
 
-#line 3718
+#line 3747
 static int
 INT_fill(npy_int *buffer, npy_intp length, void *NPY_UNUSED(ignored))
 {
@@ -16045,7 +15976,7 @@ INT_fill(npy_int *buffer, npy_intp length, void *NPY_UNUSED(ignored))
     return 0;
 }
 
-#line 3718
+#line 3747
 static int
 UINT_fill(npy_uint *buffer, npy_intp length, void *NPY_UNUSED(ignored))
 {
@@ -16060,7 +15991,7 @@ UINT_fill(npy_uint *buffer, npy_intp length, void *NPY_UNUSED(ignored))
     return 0;
 }
 
-#line 3718
+#line 3747
 static int
 LONG_fill(npy_long *buffer, npy_intp length, void *NPY_UNUSED(ignored))
 {
@@ -16075,7 +16006,7 @@ LONG_fill(npy_long *buffer, npy_intp length, void *NPY_UNUSED(ignored))
     return 0;
 }
 
-#line 3718
+#line 3747
 static int
 ULONG_fill(npy_ulong *buffer, npy_intp length, void *NPY_UNUSED(ignored))
 {
@@ -16090,7 +16021,7 @@ ULONG_fill(npy_ulong *buffer, npy_intp length, void *NPY_UNUSED(ignored))
     return 0;
 }
 
-#line 3718
+#line 3747
 static int
 LONGLONG_fill(npy_longlong *buffer, npy_intp length, void *NPY_UNUSED(ignored))
 {
@@ -16105,7 +16036,7 @@ LONGLONG_fill(npy_longlong *buffer, npy_intp length, void *NPY_UNUSED(ignored))
     return 0;
 }
 
-#line 3718
+#line 3747
 static int
 ULONGLONG_fill(npy_ulonglong *buffer, npy_intp length, void *NPY_UNUSED(ignored))
 {
@@ -16120,7 +16051,7 @@ ULONGLONG_fill(npy_ulonglong *buffer, npy_intp length, void *NPY_UNUSED(ignored)
     return 0;
 }
 
-#line 3718
+#line 3747
 static int
 FLOAT_fill(npy_float *buffer, npy_intp length, void *NPY_UNUSED(ignored))
 {
@@ -16135,7 +16066,7 @@ FLOAT_fill(npy_float *buffer, npy_intp length, void *NPY_UNUSED(ignored))
     return 0;
 }
 
-#line 3718
+#line 3747
 static int
 DOUBLE_fill(npy_double *buffer, npy_intp length, void *NPY_UNUSED(ignored))
 {
@@ -16150,7 +16081,7 @@ DOUBLE_fill(npy_double *buffer, npy_intp length, void *NPY_UNUSED(ignored))
     return 0;
 }
 
-#line 3718
+#line 3747
 static int
 LONGDOUBLE_fill(npy_longdouble *buffer, npy_intp length, void *NPY_UNUSED(ignored))
 {
@@ -16165,7 +16096,7 @@ LONGDOUBLE_fill(npy_longdouble *buffer, npy_intp length, void *NPY_UNUSED(ignore
     return 0;
 }
 
-#line 3718
+#line 3747
 static int
 DATETIME_fill(npy_datetime *buffer, npy_intp length, void *NPY_UNUSED(ignored))
 {
@@ -16180,7 +16111,7 @@ DATETIME_fill(npy_datetime *buffer, npy_intp length, void *NPY_UNUSED(ignored))
     return 0;
 }
 
-#line 3718
+#line 3747
 static int
 TIMEDELTA_fill(npy_timedelta *buffer, npy_intp length, void *NPY_UNUSED(ignored))
 {
@@ -16210,7 +16141,7 @@ HALF_fill(npy_half *buffer, npy_intp length, void *NPY_UNUSED(ignored))
     return 0;
 }
 
-#line 3753
+#line 3782
 static int
 CFLOAT_fill(npy_cfloat *buffer, npy_intp length, void *NPY_UNUSED(ignore))
 {
@@ -16231,7 +16162,7 @@ CFLOAT_fill(npy_cfloat *buffer, npy_intp length, void *NPY_UNUSED(ignore))
     return 0;
 }
 
-#line 3753
+#line 3782
 static int
 CDOUBLE_fill(npy_cdouble *buffer, npy_intp length, void *NPY_UNUSED(ignore))
 {
@@ -16252,7 +16183,7 @@ CDOUBLE_fill(npy_cdouble *buffer, npy_intp length, void *NPY_UNUSED(ignore))
     return 0;
 }
 
-#line 3753
+#line 3782
 static int
 CLONGDOUBLE_fill(npy_clongdouble *buffer, npy_intp length, void *NPY_UNUSED(ignore))
 {
@@ -16288,7 +16219,7 @@ OBJECT_fillwithscalar(PyObject **buffer, npy_intp length, PyObject **value,
         buffer[i] = val;
     }
 }
-#line 3793
+#line 3822
 static void
 BOOL_fillwithscalar(npy_bool *buffer, npy_intp length, npy_bool *value,
         void *NPY_UNUSED(ignored))
@@ -16296,7 +16227,7 @@ BOOL_fillwithscalar(npy_bool *buffer, npy_intp length, npy_bool *value,
     memset(buffer, *value, length);
 }
 
-#line 3793
+#line 3822
 static void
 BYTE_fillwithscalar(npy_byte *buffer, npy_intp length, npy_byte *value,
         void *NPY_UNUSED(ignored))
@@ -16304,7 +16235,7 @@ BYTE_fillwithscalar(npy_byte *buffer, npy_intp length, npy_byte *value,
     memset(buffer, *value, length);
 }
 
-#line 3793
+#line 3822
 static void
 UBYTE_fillwithscalar(npy_ubyte *buffer, npy_intp length, npy_ubyte *value,
         void *NPY_UNUSED(ignored))
@@ -16313,7 +16244,7 @@ UBYTE_fillwithscalar(npy_ubyte *buffer, npy_intp length, npy_ubyte *value,
 }
 
 
-#line 3814
+#line 3843
 static void
 SHORT_fillwithscalar(npy_short *buffer, npy_intp length, npy_short *value,
         void *NPY_UNUSED(ignored))
@@ -16326,7 +16257,7 @@ SHORT_fillwithscalar(npy_short *buffer, npy_intp length, npy_short *value,
     }
 }
 
-#line 3814
+#line 3843
 static void
 USHORT_fillwithscalar(npy_ushort *buffer, npy_intp length, npy_ushort *value,
         void *NPY_UNUSED(ignored))
@@ -16339,7 +16270,7 @@ USHORT_fillwithscalar(npy_ushort *buffer, npy_intp length, npy_ushort *value,
     }
 }
 
-#line 3814
+#line 3843
 static void
 INT_fillwithscalar(npy_int *buffer, npy_intp length, npy_int *value,
         void *NPY_UNUSED(ignored))
@@ -16352,7 +16283,7 @@ INT_fillwithscalar(npy_int *buffer, npy_intp length, npy_int *value,
     }
 }
 
-#line 3814
+#line 3843
 static void
 UINT_fillwithscalar(npy_uint *buffer, npy_intp length, npy_uint *value,
         void *NPY_UNUSED(ignored))
@@ -16365,7 +16296,7 @@ UINT_fillwithscalar(npy_uint *buffer, npy_intp length, npy_uint *value,
     }
 }
 
-#line 3814
+#line 3843
 static void
 LONG_fillwithscalar(npy_long *buffer, npy_intp length, npy_long *value,
         void *NPY_UNUSED(ignored))
@@ -16378,7 +16309,7 @@ LONG_fillwithscalar(npy_long *buffer, npy_intp length, npy_long *value,
     }
 }
 
-#line 3814
+#line 3843
 static void
 ULONG_fillwithscalar(npy_ulong *buffer, npy_intp length, npy_ulong *value,
         void *NPY_UNUSED(ignored))
@@ -16391,7 +16322,7 @@ ULONG_fillwithscalar(npy_ulong *buffer, npy_intp length, npy_ulong *value,
     }
 }
 
-#line 3814
+#line 3843
 static void
 LONGLONG_fillwithscalar(npy_longlong *buffer, npy_intp length, npy_longlong *value,
         void *NPY_UNUSED(ignored))
@@ -16404,7 +16335,7 @@ LONGLONG_fillwithscalar(npy_longlong *buffer, npy_intp length, npy_longlong *val
     }
 }
 
-#line 3814
+#line 3843
 static void
 ULONGLONG_fillwithscalar(npy_ulonglong *buffer, npy_intp length, npy_ulonglong *value,
         void *NPY_UNUSED(ignored))
@@ -16417,7 +16348,7 @@ ULONGLONG_fillwithscalar(npy_ulonglong *buffer, npy_intp length, npy_ulonglong *
     }
 }
 
-#line 3814
+#line 3843
 static void
 HALF_fillwithscalar(npy_half *buffer, npy_intp length, npy_half *value,
         void *NPY_UNUSED(ignored))
@@ -16430,7 +16361,7 @@ HALF_fillwithscalar(npy_half *buffer, npy_intp length, npy_half *value,
     }
 }
 
-#line 3814
+#line 3843
 static void
 FLOAT_fillwithscalar(npy_float *buffer, npy_intp length, npy_float *value,
         void *NPY_UNUSED(ignored))
@@ -16443,7 +16374,7 @@ FLOAT_fillwithscalar(npy_float *buffer, npy_intp length, npy_float *value,
     }
 }
 
-#line 3814
+#line 3843
 static void
 DOUBLE_fillwithscalar(npy_double *buffer, npy_intp length, npy_double *value,
         void *NPY_UNUSED(ignored))
@@ -16456,7 +16387,7 @@ DOUBLE_fillwithscalar(npy_double *buffer, npy_intp length, npy_double *value,
     }
 }
 
-#line 3814
+#line 3843
 static void
 LONGDOUBLE_fillwithscalar(npy_longdouble *buffer, npy_intp length, npy_longdouble *value,
         void *NPY_UNUSED(ignored))
@@ -16469,7 +16400,7 @@ LONGDOUBLE_fillwithscalar(npy_longdouble *buffer, npy_intp length, npy_longdoubl
     }
 }
 
-#line 3814
+#line 3843
 static void
 CFLOAT_fillwithscalar(npy_cfloat *buffer, npy_intp length, npy_cfloat *value,
         void *NPY_UNUSED(ignored))
@@ -16482,7 +16413,7 @@ CFLOAT_fillwithscalar(npy_cfloat *buffer, npy_intp length, npy_cfloat *value,
     }
 }
 
-#line 3814
+#line 3843
 static void
 CDOUBLE_fillwithscalar(npy_cdouble *buffer, npy_intp length, npy_cdouble *value,
         void *NPY_UNUSED(ignored))
@@ -16495,7 +16426,7 @@ CDOUBLE_fillwithscalar(npy_cdouble *buffer, npy_intp length, npy_cdouble *value,
     }
 }
 
-#line 3814
+#line 3843
 static void
 CLONGDOUBLE_fillwithscalar(npy_clongdouble *buffer, npy_intp length, npy_clongdouble *value,
         void *NPY_UNUSED(ignored))
@@ -16508,7 +16439,7 @@ CLONGDOUBLE_fillwithscalar(npy_clongdouble *buffer, npy_intp length, npy_clongdo
     }
 }
 
-#line 3814
+#line 3843
 static void
 DATETIME_fillwithscalar(npy_datetime *buffer, npy_intp length, npy_datetime *value,
         void *NPY_UNUSED(ignored))
@@ -16521,7 +16452,7 @@ DATETIME_fillwithscalar(npy_datetime *buffer, npy_intp length, npy_datetime *val
     }
 }
 
-#line 3814
+#line 3843
 static void
 TIMEDELTA_fillwithscalar(npy_timedelta *buffer, npy_intp length, npy_timedelta *value,
         void *NPY_UNUSED(ignored))
@@ -16571,7 +16502,7 @@ small_correlate(const char * d_, npy_intp dstride,
     }
 
     switch (dtype) {
-#line 3868
+#line 3897
         case NPY_FLOAT:
             {
                 npy_intp i;
@@ -16583,70 +16514,70 @@ small_correlate(const char * d_, npy_intp dstride,
                 ostride /= sizeof(npy_float);
                 /* unroll inner loop to optimize register usage of the kernel*/
                 switch (nk) {
-#line 3881
+#line 3910
                     case 1:
                     {
-#line 3885
+#line 3914
 #if 1 <= 1
                         /* load kernel */
                         const npy_float k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 1
                         /* load kernel */
                         const npy_float k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 1
                         /* load kernel */
                         const npy_float k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 1
                         /* load kernel */
                         const npy_float k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 1
                         /* load kernel */
                         const npy_float k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 1
                         /* load kernel */
                         const npy_float k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 1
                         /* load kernel */
                         const npy_float k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 1
                         /* load kernel */
                         const npy_float k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 1
                         /* load kernel */
                         const npy_float k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 1
                         /* load kernel */
                         const npy_float k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 1
                         /* load kernel */
                         const npy_float k11 = k[(11 - 1) * kstride];
@@ -16654,57 +16585,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_float s = 0;
-#line 3894
+#line 3923
 #if 1 <= 1
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 1
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 1
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 1
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 1
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 1
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 1
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 1
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 1
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 1
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 1
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -16714,70 +16645,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 2:
                     {
-#line 3885
+#line 3914
 #if 1 <= 2
                         /* load kernel */
                         const npy_float k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 2
                         /* load kernel */
                         const npy_float k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 2
                         /* load kernel */
                         const npy_float k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 2
                         /* load kernel */
                         const npy_float k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 2
                         /* load kernel */
                         const npy_float k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 2
                         /* load kernel */
                         const npy_float k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 2
                         /* load kernel */
                         const npy_float k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 2
                         /* load kernel */
                         const npy_float k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 2
                         /* load kernel */
                         const npy_float k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 2
                         /* load kernel */
                         const npy_float k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 2
                         /* load kernel */
                         const npy_float k11 = k[(11 - 1) * kstride];
@@ -16785,57 +16716,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_float s = 0;
-#line 3894
+#line 3923
 #if 1 <= 2
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 2
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 2
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 2
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 2
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 2
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 2
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 2
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 2
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 2
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 2
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -16845,70 +16776,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 3:
                     {
-#line 3885
+#line 3914
 #if 1 <= 3
                         /* load kernel */
                         const npy_float k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 3
                         /* load kernel */
                         const npy_float k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 3
                         /* load kernel */
                         const npy_float k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 3
                         /* load kernel */
                         const npy_float k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 3
                         /* load kernel */
                         const npy_float k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 3
                         /* load kernel */
                         const npy_float k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 3
                         /* load kernel */
                         const npy_float k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 3
                         /* load kernel */
                         const npy_float k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 3
                         /* load kernel */
                         const npy_float k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 3
                         /* load kernel */
                         const npy_float k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 3
                         /* load kernel */
                         const npy_float k11 = k[(11 - 1) * kstride];
@@ -16916,57 +16847,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_float s = 0;
-#line 3894
+#line 3923
 #if 1 <= 3
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 3
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 3
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 3
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 3
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 3
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 3
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 3
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 3
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 3
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 3
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -16976,70 +16907,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 4:
                     {
-#line 3885
+#line 3914
 #if 1 <= 4
                         /* load kernel */
                         const npy_float k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 4
                         /* load kernel */
                         const npy_float k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 4
                         /* load kernel */
                         const npy_float k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 4
                         /* load kernel */
                         const npy_float k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 4
                         /* load kernel */
                         const npy_float k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 4
                         /* load kernel */
                         const npy_float k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 4
                         /* load kernel */
                         const npy_float k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 4
                         /* load kernel */
                         const npy_float k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 4
                         /* load kernel */
                         const npy_float k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 4
                         /* load kernel */
                         const npy_float k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 4
                         /* load kernel */
                         const npy_float k11 = k[(11 - 1) * kstride];
@@ -17047,57 +16978,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_float s = 0;
-#line 3894
+#line 3923
 #if 1 <= 4
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 4
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 4
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 4
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 4
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 4
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 4
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 4
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 4
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 4
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 4
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -17107,70 +17038,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 5:
                     {
-#line 3885
+#line 3914
 #if 1 <= 5
                         /* load kernel */
                         const npy_float k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 5
                         /* load kernel */
                         const npy_float k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 5
                         /* load kernel */
                         const npy_float k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 5
                         /* load kernel */
                         const npy_float k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 5
                         /* load kernel */
                         const npy_float k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 5
                         /* load kernel */
                         const npy_float k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 5
                         /* load kernel */
                         const npy_float k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 5
                         /* load kernel */
                         const npy_float k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 5
                         /* load kernel */
                         const npy_float k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 5
                         /* load kernel */
                         const npy_float k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 5
                         /* load kernel */
                         const npy_float k11 = k[(11 - 1) * kstride];
@@ -17178,57 +17109,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_float s = 0;
-#line 3894
+#line 3923
 #if 1 <= 5
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 5
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 5
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 5
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 5
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 5
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 5
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 5
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 5
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 5
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 5
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -17238,70 +17169,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 6:
                     {
-#line 3885
+#line 3914
 #if 1 <= 6
                         /* load kernel */
                         const npy_float k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 6
                         /* load kernel */
                         const npy_float k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 6
                         /* load kernel */
                         const npy_float k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 6
                         /* load kernel */
                         const npy_float k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 6
                         /* load kernel */
                         const npy_float k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 6
                         /* load kernel */
                         const npy_float k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 6
                         /* load kernel */
                         const npy_float k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 6
                         /* load kernel */
                         const npy_float k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 6
                         /* load kernel */
                         const npy_float k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 6
                         /* load kernel */
                         const npy_float k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 6
                         /* load kernel */
                         const npy_float k11 = k[(11 - 1) * kstride];
@@ -17309,57 +17240,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_float s = 0;
-#line 3894
+#line 3923
 #if 1 <= 6
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 6
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 6
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 6
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 6
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 6
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 6
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 6
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 6
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 6
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 6
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -17369,70 +17300,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 7:
                     {
-#line 3885
+#line 3914
 #if 1 <= 7
                         /* load kernel */
                         const npy_float k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 7
                         /* load kernel */
                         const npy_float k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 7
                         /* load kernel */
                         const npy_float k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 7
                         /* load kernel */
                         const npy_float k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 7
                         /* load kernel */
                         const npy_float k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 7
                         /* load kernel */
                         const npy_float k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 7
                         /* load kernel */
                         const npy_float k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 7
                         /* load kernel */
                         const npy_float k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 7
                         /* load kernel */
                         const npy_float k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 7
                         /* load kernel */
                         const npy_float k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 7
                         /* load kernel */
                         const npy_float k11 = k[(11 - 1) * kstride];
@@ -17440,57 +17371,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_float s = 0;
-#line 3894
+#line 3923
 #if 1 <= 7
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 7
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 7
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 7
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 7
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 7
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 7
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 7
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 7
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 7
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 7
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -17500,70 +17431,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 8:
                     {
-#line 3885
+#line 3914
 #if 1 <= 8
                         /* load kernel */
                         const npy_float k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 8
                         /* load kernel */
                         const npy_float k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 8
                         /* load kernel */
                         const npy_float k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 8
                         /* load kernel */
                         const npy_float k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 8
                         /* load kernel */
                         const npy_float k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 8
                         /* load kernel */
                         const npy_float k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 8
                         /* load kernel */
                         const npy_float k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 8
                         /* load kernel */
                         const npy_float k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 8
                         /* load kernel */
                         const npy_float k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 8
                         /* load kernel */
                         const npy_float k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 8
                         /* load kernel */
                         const npy_float k11 = k[(11 - 1) * kstride];
@@ -17571,57 +17502,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_float s = 0;
-#line 3894
+#line 3923
 #if 1 <= 8
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 8
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 8
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 8
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 8
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 8
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 8
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 8
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 8
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 8
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 8
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -17631,70 +17562,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 9:
                     {
-#line 3885
+#line 3914
 #if 1 <= 9
                         /* load kernel */
                         const npy_float k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 9
                         /* load kernel */
                         const npy_float k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 9
                         /* load kernel */
                         const npy_float k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 9
                         /* load kernel */
                         const npy_float k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 9
                         /* load kernel */
                         const npy_float k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 9
                         /* load kernel */
                         const npy_float k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 9
                         /* load kernel */
                         const npy_float k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 9
                         /* load kernel */
                         const npy_float k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 9
                         /* load kernel */
                         const npy_float k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 9
                         /* load kernel */
                         const npy_float k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 9
                         /* load kernel */
                         const npy_float k11 = k[(11 - 1) * kstride];
@@ -17702,57 +17633,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_float s = 0;
-#line 3894
+#line 3923
 #if 1 <= 9
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 9
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 9
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 9
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 9
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 9
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 9
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 9
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 9
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 9
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 9
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -17762,70 +17693,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 10:
                     {
-#line 3885
+#line 3914
 #if 1 <= 10
                         /* load kernel */
                         const npy_float k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 10
                         /* load kernel */
                         const npy_float k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 10
                         /* load kernel */
                         const npy_float k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 10
                         /* load kernel */
                         const npy_float k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 10
                         /* load kernel */
                         const npy_float k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 10
                         /* load kernel */
                         const npy_float k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 10
                         /* load kernel */
                         const npy_float k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 10
                         /* load kernel */
                         const npy_float k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 10
                         /* load kernel */
                         const npy_float k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 10
                         /* load kernel */
                         const npy_float k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 10
                         /* load kernel */
                         const npy_float k11 = k[(11 - 1) * kstride];
@@ -17833,57 +17764,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_float s = 0;
-#line 3894
+#line 3923
 #if 1 <= 10
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 10
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 10
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 10
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 10
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 10
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 10
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 10
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 10
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 10
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 10
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -17893,70 +17824,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 11:
                     {
-#line 3885
+#line 3914
 #if 1 <= 11
                         /* load kernel */
                         const npy_float k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 11
                         /* load kernel */
                         const npy_float k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 11
                         /* load kernel */
                         const npy_float k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 11
                         /* load kernel */
                         const npy_float k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 11
                         /* load kernel */
                         const npy_float k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 11
                         /* load kernel */
                         const npy_float k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 11
                         /* load kernel */
                         const npy_float k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 11
                         /* load kernel */
                         const npy_float k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 11
                         /* load kernel */
                         const npy_float k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 11
                         /* load kernel */
                         const npy_float k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 11
                         /* load kernel */
                         const npy_float k11 = k[(11 - 1) * kstride];
@@ -17964,57 +17895,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_float s = 0;
-#line 3894
+#line 3923
 #if 1 <= 11
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 11
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 11
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 11
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 11
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 11
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 11
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 11
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 11
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 11
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 11
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -18029,7 +17960,7 @@ small_correlate(const char * d_, npy_intp dstride,
                 }
             }
 
-#line 3868
+#line 3897
         case NPY_DOUBLE:
             {
                 npy_intp i;
@@ -18041,70 +17972,70 @@ small_correlate(const char * d_, npy_intp dstride,
                 ostride /= sizeof(npy_double);
                 /* unroll inner loop to optimize register usage of the kernel*/
                 switch (nk) {
-#line 3881
+#line 3910
                     case 1:
                     {
-#line 3885
+#line 3914
 #if 1 <= 1
                         /* load kernel */
                         const npy_double k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 1
                         /* load kernel */
                         const npy_double k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 1
                         /* load kernel */
                         const npy_double k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 1
                         /* load kernel */
                         const npy_double k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 1
                         /* load kernel */
                         const npy_double k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 1
                         /* load kernel */
                         const npy_double k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 1
                         /* load kernel */
                         const npy_double k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 1
                         /* load kernel */
                         const npy_double k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 1
                         /* load kernel */
                         const npy_double k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 1
                         /* load kernel */
                         const npy_double k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 1
                         /* load kernel */
                         const npy_double k11 = k[(11 - 1) * kstride];
@@ -18112,57 +18043,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_double s = 0;
-#line 3894
+#line 3923
 #if 1 <= 1
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 1
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 1
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 1
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 1
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 1
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 1
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 1
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 1
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 1
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 1
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -18172,70 +18103,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 2:
                     {
-#line 3885
+#line 3914
 #if 1 <= 2
                         /* load kernel */
                         const npy_double k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 2
                         /* load kernel */
                         const npy_double k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 2
                         /* load kernel */
                         const npy_double k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 2
                         /* load kernel */
                         const npy_double k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 2
                         /* load kernel */
                         const npy_double k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 2
                         /* load kernel */
                         const npy_double k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 2
                         /* load kernel */
                         const npy_double k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 2
                         /* load kernel */
                         const npy_double k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 2
                         /* load kernel */
                         const npy_double k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 2
                         /* load kernel */
                         const npy_double k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 2
                         /* load kernel */
                         const npy_double k11 = k[(11 - 1) * kstride];
@@ -18243,57 +18174,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_double s = 0;
-#line 3894
+#line 3923
 #if 1 <= 2
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 2
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 2
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 2
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 2
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 2
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 2
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 2
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 2
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 2
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 2
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -18303,70 +18234,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 3:
                     {
-#line 3885
+#line 3914
 #if 1 <= 3
                         /* load kernel */
                         const npy_double k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 3
                         /* load kernel */
                         const npy_double k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 3
                         /* load kernel */
                         const npy_double k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 3
                         /* load kernel */
                         const npy_double k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 3
                         /* load kernel */
                         const npy_double k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 3
                         /* load kernel */
                         const npy_double k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 3
                         /* load kernel */
                         const npy_double k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 3
                         /* load kernel */
                         const npy_double k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 3
                         /* load kernel */
                         const npy_double k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 3
                         /* load kernel */
                         const npy_double k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 3
                         /* load kernel */
                         const npy_double k11 = k[(11 - 1) * kstride];
@@ -18374,57 +18305,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_double s = 0;
-#line 3894
+#line 3923
 #if 1 <= 3
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 3
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 3
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 3
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 3
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 3
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 3
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 3
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 3
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 3
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 3
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -18434,70 +18365,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 4:
                     {
-#line 3885
+#line 3914
 #if 1 <= 4
                         /* load kernel */
                         const npy_double k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 4
                         /* load kernel */
                         const npy_double k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 4
                         /* load kernel */
                         const npy_double k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 4
                         /* load kernel */
                         const npy_double k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 4
                         /* load kernel */
                         const npy_double k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 4
                         /* load kernel */
                         const npy_double k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 4
                         /* load kernel */
                         const npy_double k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 4
                         /* load kernel */
                         const npy_double k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 4
                         /* load kernel */
                         const npy_double k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 4
                         /* load kernel */
                         const npy_double k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 4
                         /* load kernel */
                         const npy_double k11 = k[(11 - 1) * kstride];
@@ -18505,57 +18436,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_double s = 0;
-#line 3894
+#line 3923
 #if 1 <= 4
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 4
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 4
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 4
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 4
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 4
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 4
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 4
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 4
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 4
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 4
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -18565,70 +18496,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 5:
                     {
-#line 3885
+#line 3914
 #if 1 <= 5
                         /* load kernel */
                         const npy_double k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 5
                         /* load kernel */
                         const npy_double k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 5
                         /* load kernel */
                         const npy_double k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 5
                         /* load kernel */
                         const npy_double k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 5
                         /* load kernel */
                         const npy_double k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 5
                         /* load kernel */
                         const npy_double k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 5
                         /* load kernel */
                         const npy_double k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 5
                         /* load kernel */
                         const npy_double k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 5
                         /* load kernel */
                         const npy_double k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 5
                         /* load kernel */
                         const npy_double k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 5
                         /* load kernel */
                         const npy_double k11 = k[(11 - 1) * kstride];
@@ -18636,57 +18567,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_double s = 0;
-#line 3894
+#line 3923
 #if 1 <= 5
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 5
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 5
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 5
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 5
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 5
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 5
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 5
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 5
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 5
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 5
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -18696,70 +18627,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 6:
                     {
-#line 3885
+#line 3914
 #if 1 <= 6
                         /* load kernel */
                         const npy_double k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 6
                         /* load kernel */
                         const npy_double k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 6
                         /* load kernel */
                         const npy_double k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 6
                         /* load kernel */
                         const npy_double k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 6
                         /* load kernel */
                         const npy_double k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 6
                         /* load kernel */
                         const npy_double k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 6
                         /* load kernel */
                         const npy_double k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 6
                         /* load kernel */
                         const npy_double k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 6
                         /* load kernel */
                         const npy_double k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 6
                         /* load kernel */
                         const npy_double k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 6
                         /* load kernel */
                         const npy_double k11 = k[(11 - 1) * kstride];
@@ -18767,57 +18698,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_double s = 0;
-#line 3894
+#line 3923
 #if 1 <= 6
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 6
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 6
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 6
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 6
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 6
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 6
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 6
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 6
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 6
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 6
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -18827,70 +18758,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 7:
                     {
-#line 3885
+#line 3914
 #if 1 <= 7
                         /* load kernel */
                         const npy_double k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 7
                         /* load kernel */
                         const npy_double k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 7
                         /* load kernel */
                         const npy_double k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 7
                         /* load kernel */
                         const npy_double k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 7
                         /* load kernel */
                         const npy_double k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 7
                         /* load kernel */
                         const npy_double k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 7
                         /* load kernel */
                         const npy_double k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 7
                         /* load kernel */
                         const npy_double k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 7
                         /* load kernel */
                         const npy_double k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 7
                         /* load kernel */
                         const npy_double k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 7
                         /* load kernel */
                         const npy_double k11 = k[(11 - 1) * kstride];
@@ -18898,57 +18829,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_double s = 0;
-#line 3894
+#line 3923
 #if 1 <= 7
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 7
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 7
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 7
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 7
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 7
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 7
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 7
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 7
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 7
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 7
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -18958,70 +18889,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 8:
                     {
-#line 3885
+#line 3914
 #if 1 <= 8
                         /* load kernel */
                         const npy_double k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 8
                         /* load kernel */
                         const npy_double k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 8
                         /* load kernel */
                         const npy_double k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 8
                         /* load kernel */
                         const npy_double k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 8
                         /* load kernel */
                         const npy_double k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 8
                         /* load kernel */
                         const npy_double k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 8
                         /* load kernel */
                         const npy_double k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 8
                         /* load kernel */
                         const npy_double k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 8
                         /* load kernel */
                         const npy_double k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 8
                         /* load kernel */
                         const npy_double k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 8
                         /* load kernel */
                         const npy_double k11 = k[(11 - 1) * kstride];
@@ -19029,57 +18960,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_double s = 0;
-#line 3894
+#line 3923
 #if 1 <= 8
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 8
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 8
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 8
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 8
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 8
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 8
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 8
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 8
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 8
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 8
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -19089,70 +19020,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 9:
                     {
-#line 3885
+#line 3914
 #if 1 <= 9
                         /* load kernel */
                         const npy_double k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 9
                         /* load kernel */
                         const npy_double k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 9
                         /* load kernel */
                         const npy_double k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 9
                         /* load kernel */
                         const npy_double k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 9
                         /* load kernel */
                         const npy_double k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 9
                         /* load kernel */
                         const npy_double k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 9
                         /* load kernel */
                         const npy_double k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 9
                         /* load kernel */
                         const npy_double k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 9
                         /* load kernel */
                         const npy_double k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 9
                         /* load kernel */
                         const npy_double k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 9
                         /* load kernel */
                         const npy_double k11 = k[(11 - 1) * kstride];
@@ -19160,57 +19091,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_double s = 0;
-#line 3894
+#line 3923
 #if 1 <= 9
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 9
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 9
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 9
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 9
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 9
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 9
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 9
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 9
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 9
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 9
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -19220,70 +19151,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 10:
                     {
-#line 3885
+#line 3914
 #if 1 <= 10
                         /* load kernel */
                         const npy_double k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 10
                         /* load kernel */
                         const npy_double k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 10
                         /* load kernel */
                         const npy_double k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 10
                         /* load kernel */
                         const npy_double k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 10
                         /* load kernel */
                         const npy_double k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 10
                         /* load kernel */
                         const npy_double k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 10
                         /* load kernel */
                         const npy_double k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 10
                         /* load kernel */
                         const npy_double k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 10
                         /* load kernel */
                         const npy_double k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 10
                         /* load kernel */
                         const npy_double k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 10
                         /* load kernel */
                         const npy_double k11 = k[(11 - 1) * kstride];
@@ -19291,57 +19222,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_double s = 0;
-#line 3894
+#line 3923
 #if 1 <= 10
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 10
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 10
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 10
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 10
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 10
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 10
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 10
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 10
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 10
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 10
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -19351,70 +19282,70 @@ small_correlate(const char * d_, npy_intp dstride,
                         return 1;
                     }
 
-#line 3881
+#line 3910
                     case 11:
                     {
-#line 3885
+#line 3914
 #if 1 <= 11
                         /* load kernel */
                         const npy_double k1 = k[(1 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 2 <= 11
                         /* load kernel */
                         const npy_double k2 = k[(2 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 3 <= 11
                         /* load kernel */
                         const npy_double k3 = k[(3 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 4 <= 11
                         /* load kernel */
                         const npy_double k4 = k[(4 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 5 <= 11
                         /* load kernel */
                         const npy_double k5 = k[(5 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 6 <= 11
                         /* load kernel */
                         const npy_double k6 = k[(6 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 7 <= 11
                         /* load kernel */
                         const npy_double k7 = k[(7 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 8 <= 11
                         /* load kernel */
                         const npy_double k8 = k[(8 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 9 <= 11
                         /* load kernel */
                         const npy_double k9 = k[(9 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 10 <= 11
                         /* load kernel */
                         const npy_double k10 = k[(10 - 1) * kstride];
 #endif
 
-#line 3885
+#line 3914
 #if 11 <= 11
                         /* load kernel */
                         const npy_double k11 = k[(11 - 1) * kstride];
@@ -19422,57 +19353,57 @@ small_correlate(const char * d_, npy_intp dstride,
 
                         for (i = 0; i < nd; i++) {
                             npy_double s = 0;
-#line 3894
+#line 3923
 #if 1 <= 11
                             s += d[(i + 1 - 1) * dstride] * k1;
 #endif
 
-#line 3894
+#line 3923
 #if 2 <= 11
                             s += d[(i + 2 - 1) * dstride] * k2;
 #endif
 
-#line 3894
+#line 3923
 #if 3 <= 11
                             s += d[(i + 3 - 1) * dstride] * k3;
 #endif
 
-#line 3894
+#line 3923
 #if 4 <= 11
                             s += d[(i + 4 - 1) * dstride] * k4;
 #endif
 
-#line 3894
+#line 3923
 #if 5 <= 11
                             s += d[(i + 5 - 1) * dstride] * k5;
 #endif
 
-#line 3894
+#line 3923
 #if 6 <= 11
                             s += d[(i + 6 - 1) * dstride] * k6;
 #endif
 
-#line 3894
+#line 3923
 #if 7 <= 11
                             s += d[(i + 7 - 1) * dstride] * k7;
 #endif
 
-#line 3894
+#line 3923
 #if 8 <= 11
                             s += d[(i + 8 - 1) * dstride] * k8;
 #endif
 
-#line 3894
+#line 3923
 #if 9 <= 11
                             s += d[(i + 9 - 1) * dstride] * k9;
 #endif
 
-#line 3894
+#line 3923
 #if 10 <= 11
                             s += d[(i + 10 - 1) * dstride] * k10;
 #endif
 
-#line 3894
+#line 3923
 #if 11 <= 11
                             s += d[(i + 11 - 1) * dstride] * k11;
 #endif
@@ -19545,7 +19476,7 @@ _create_datetime_metadata(NPY_DATETIMEUNIT base, int num)
  *****************************************************************************
  */
 
-#line 3976
+#line 4005
 static PyArray_ArrFuncs _PyVoid_ArrFuncs = {
     {
         VOID_to_BOOL,
@@ -19626,7 +19557,7 @@ static _PyArray_LegacyDescr VOID_Descr = {
 };
 
 
-#line 3976
+#line 4005
 static PyArray_ArrFuncs _PyString_ArrFuncs = {
     {
         STRING_to_BOOL,
@@ -19707,7 +19638,7 @@ static _PyArray_LegacyDescr STRING_Descr = {
 };
 
 
-#line 3976
+#line 4005
 static PyArray_ArrFuncs _PyUnicode_ArrFuncs = {
     {
         UNICODE_to_BOOL,
@@ -19789,7 +19720,7 @@ static _PyArray_LegacyDescr UNICODE_Descr = {
 
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyBool_ArrFuncs = {
     {
@@ -19881,7 +19812,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr BOOL_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyByte_ArrFuncs = {
     {
@@ -19973,7 +19904,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr BYTE_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyUByte_ArrFuncs = {
     {
@@ -20065,7 +19996,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr UBYTE_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyShort_ArrFuncs = {
     {
@@ -20157,7 +20088,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr SHORT_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyUShort_ArrFuncs = {
     {
@@ -20249,7 +20180,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr USHORT_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyInt_ArrFuncs = {
     {
@@ -20341,7 +20272,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr INT_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyUInt_ArrFuncs = {
     {
@@ -20433,7 +20364,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr UINT_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyLong_ArrFuncs = {
     {
@@ -20525,7 +20456,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr LONG_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyULong_ArrFuncs = {
     {
@@ -20617,7 +20548,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr ULONG_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyLongLong_ArrFuncs = {
     {
@@ -20709,7 +20640,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr LONGLONG_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyULongLong_ArrFuncs = {
     {
@@ -20801,7 +20732,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr ULONGLONG_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyHalf_ArrFuncs = {
     {
@@ -20893,7 +20824,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr HALF_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyFloat_ArrFuncs = {
     {
@@ -20985,7 +20916,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr FLOAT_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyDouble_ArrFuncs = {
     {
@@ -21077,7 +21008,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr DOUBLE_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyLongDouble_ArrFuncs = {
     {
@@ -21169,7 +21100,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr LONGDOUBLE_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyCFloat_ArrFuncs = {
     {
@@ -21261,7 +21192,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr CFLOAT_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyCDouble_ArrFuncs = {
     {
@@ -21353,7 +21284,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr CDOUBLE_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyCLongDouble_ArrFuncs = {
     {
@@ -21445,7 +21376,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr CLONGDOUBLE_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyObject_ArrFuncs = {
     {
@@ -21537,7 +21468,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr OBJECT_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyDatetime_ArrFuncs = {
     {
@@ -21629,7 +21560,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr DATETIME_Descr = {
 };
 
 
-#line 4094
+#line 4123
 
 static PyArray_ArrFuncs _PyTimedelta_ArrFuncs = {
     {
@@ -21724,8 +21655,7 @@ NPY_NO_EXPORT _PyArray_LegacyDescr TIMEDELTA_Descr = {
 
 /* The smallest type number is ?, the largest bounded by 'z'. */
 #define _MAX_LETTER ('z' + 1)
-static npy_int16 _letter_to_num[_MAX_LETTER - '?'];
-#define LETTER_TO_NUM(letter) _letter_to_num[letter - '?']
+#define LETTER_TO_NUM(letter) npy_static_cdata._letter_to_num[letter - '?']
 
 static _PyArray_LegacyDescr *_builtin_descrs[] = {
     &BOOL_Descr,
@@ -21848,18 +21778,16 @@ set_typeinfo(PyObject *dict)
     PyObject *cobj, *key;
 
     // SIMD runtime dispatching
-    #ifndef NPY_DISABLE_OPTIMIZATION
-        #include "argfunc.dispatch.h"
-    #endif
-    #line 4323
-    #line 4326
+    #include "argfunc.dispatch.h"
+    #line 4349
+    #line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyByte_ArrFuncs.argmax = (PyArray_ArgFunc*)BYTE_argmax);
     {
         char sig[2] = {NPY_BYTELTR , '\0'};
         NPY_CPU_DISPATCH_TRACE("argmax", sig);
     }
     
-#line 4326
+#line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyByte_ArrFuncs.argmin = (PyArray_ArgFunc*)BYTE_argmin);
     {
         char sig[2] = {NPY_BYTELTR , '\0'};
@@ -21867,15 +21795,15 @@ set_typeinfo(PyObject *dict)
     }
     
     
-#line 4323
-    #line 4326
+#line 4349
+    #line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyUByte_ArrFuncs.argmax = (PyArray_ArgFunc*)UBYTE_argmax);
     {
         char sig[2] = {NPY_UBYTELTR , '\0'};
         NPY_CPU_DISPATCH_TRACE("argmax", sig);
     }
     
-#line 4326
+#line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyUByte_ArrFuncs.argmin = (PyArray_ArgFunc*)UBYTE_argmin);
     {
         char sig[2] = {NPY_UBYTELTR , '\0'};
@@ -21883,15 +21811,15 @@ set_typeinfo(PyObject *dict)
     }
     
     
-#line 4323
-    #line 4326
+#line 4349
+    #line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyShort_ArrFuncs.argmax = (PyArray_ArgFunc*)SHORT_argmax);
     {
         char sig[2] = {NPY_SHORTLTR , '\0'};
         NPY_CPU_DISPATCH_TRACE("argmax", sig);
     }
     
-#line 4326
+#line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyShort_ArrFuncs.argmin = (PyArray_ArgFunc*)SHORT_argmin);
     {
         char sig[2] = {NPY_SHORTLTR , '\0'};
@@ -21899,15 +21827,15 @@ set_typeinfo(PyObject *dict)
     }
     
     
-#line 4323
-    #line 4326
+#line 4349
+    #line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyUShort_ArrFuncs.argmax = (PyArray_ArgFunc*)USHORT_argmax);
     {
         char sig[2] = {NPY_USHORTLTR , '\0'};
         NPY_CPU_DISPATCH_TRACE("argmax", sig);
     }
     
-#line 4326
+#line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyUShort_ArrFuncs.argmin = (PyArray_ArgFunc*)USHORT_argmin);
     {
         char sig[2] = {NPY_USHORTLTR , '\0'};
@@ -21915,15 +21843,15 @@ set_typeinfo(PyObject *dict)
     }
     
     
-#line 4323
-    #line 4326
+#line 4349
+    #line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyInt_ArrFuncs.argmax = (PyArray_ArgFunc*)INT_argmax);
     {
         char sig[2] = {NPY_INTLTR , '\0'};
         NPY_CPU_DISPATCH_TRACE("argmax", sig);
     }
     
-#line 4326
+#line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyInt_ArrFuncs.argmin = (PyArray_ArgFunc*)INT_argmin);
     {
         char sig[2] = {NPY_INTLTR , '\0'};
@@ -21931,15 +21859,15 @@ set_typeinfo(PyObject *dict)
     }
     
     
-#line 4323
-    #line 4326
+#line 4349
+    #line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyUInt_ArrFuncs.argmax = (PyArray_ArgFunc*)UINT_argmax);
     {
         char sig[2] = {NPY_UINTLTR , '\0'};
         NPY_CPU_DISPATCH_TRACE("argmax", sig);
     }
     
-#line 4326
+#line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyUInt_ArrFuncs.argmin = (PyArray_ArgFunc*)UINT_argmin);
     {
         char sig[2] = {NPY_UINTLTR , '\0'};
@@ -21947,15 +21875,15 @@ set_typeinfo(PyObject *dict)
     }
     
     
-#line 4323
-    #line 4326
+#line 4349
+    #line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyLong_ArrFuncs.argmax = (PyArray_ArgFunc*)LONG_argmax);
     {
         char sig[2] = {NPY_LONGLTR , '\0'};
         NPY_CPU_DISPATCH_TRACE("argmax", sig);
     }
     
-#line 4326
+#line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyLong_ArrFuncs.argmin = (PyArray_ArgFunc*)LONG_argmin);
     {
         char sig[2] = {NPY_LONGLTR , '\0'};
@@ -21963,15 +21891,15 @@ set_typeinfo(PyObject *dict)
     }
     
     
-#line 4323
-    #line 4326
+#line 4349
+    #line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyULong_ArrFuncs.argmax = (PyArray_ArgFunc*)ULONG_argmax);
     {
         char sig[2] = {NPY_ULONGLTR , '\0'};
         NPY_CPU_DISPATCH_TRACE("argmax", sig);
     }
     
-#line 4326
+#line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyULong_ArrFuncs.argmin = (PyArray_ArgFunc*)ULONG_argmin);
     {
         char sig[2] = {NPY_ULONGLTR , '\0'};
@@ -21979,15 +21907,15 @@ set_typeinfo(PyObject *dict)
     }
     
     
-#line 4323
-    #line 4326
+#line 4349
+    #line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyLongLong_ArrFuncs.argmax = (PyArray_ArgFunc*)LONGLONG_argmax);
     {
         char sig[2] = {NPY_LONGLONGLTR , '\0'};
         NPY_CPU_DISPATCH_TRACE("argmax", sig);
     }
     
-#line 4326
+#line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyLongLong_ArrFuncs.argmin = (PyArray_ArgFunc*)LONGLONG_argmin);
     {
         char sig[2] = {NPY_LONGLONGLTR , '\0'};
@@ -21995,15 +21923,15 @@ set_typeinfo(PyObject *dict)
     }
     
     
-#line 4323
-    #line 4326
+#line 4349
+    #line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyULongLong_ArrFuncs.argmax = (PyArray_ArgFunc*)ULONGLONG_argmax);
     {
         char sig[2] = {NPY_ULONGLONGLTR , '\0'};
         NPY_CPU_DISPATCH_TRACE("argmax", sig);
     }
     
-#line 4326
+#line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyULongLong_ArrFuncs.argmin = (PyArray_ArgFunc*)ULONGLONG_argmin);
     {
         char sig[2] = {NPY_ULONGLONGLTR , '\0'};
@@ -22011,15 +21939,15 @@ set_typeinfo(PyObject *dict)
     }
     
     
-#line 4323
-    #line 4326
+#line 4349
+    #line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyFloat_ArrFuncs.argmax = (PyArray_ArgFunc*)FLOAT_argmax);
     {
         char sig[2] = {NPY_FLOATLTR , '\0'};
         NPY_CPU_DISPATCH_TRACE("argmax", sig);
     }
     
-#line 4326
+#line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyFloat_ArrFuncs.argmin = (PyArray_ArgFunc*)FLOAT_argmin);
     {
         char sig[2] = {NPY_FLOATLTR , '\0'};
@@ -22027,15 +21955,15 @@ set_typeinfo(PyObject *dict)
     }
     
     
-#line 4323
-    #line 4326
+#line 4349
+    #line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyDouble_ArrFuncs.argmax = (PyArray_ArgFunc*)DOUBLE_argmax);
     {
         char sig[2] = {NPY_DOUBLELTR , '\0'};
         NPY_CPU_DISPATCH_TRACE("argmax", sig);
     }
     
-#line 4326
+#line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyDouble_ArrFuncs.argmin = (PyArray_ArgFunc*)DOUBLE_argmin);
     {
         char sig[2] = {NPY_DOUBLELTR , '\0'};
@@ -22043,15 +21971,15 @@ set_typeinfo(PyObject *dict)
     }
     
     
-#line 4323
-    #line 4326
+#line 4349
+    #line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyLongDouble_ArrFuncs.argmax = (PyArray_ArgFunc*)LONGDOUBLE_argmax);
     {
         char sig[2] = {NPY_LONGDOUBLELTR , '\0'};
         NPY_CPU_DISPATCH_TRACE("argmax", sig);
     }
     
-#line 4326
+#line 4352
     NPY_CPU_DISPATCH_CALL_XB(_PyLongDouble_ArrFuncs.argmin = (PyArray_ArgFunc*)LONGDOUBLE_argmin);
     {
         char sig[2] = {NPY_LONGDOUBLELTR , '\0'};
@@ -22066,7 +21994,7 @@ set_typeinfo(PyObject *dict)
      * should be defined on the class and inherited to the scalar.
      * (NPY_HALF is the largest builtin one.)
      */
-    #line 4362
+    #line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_BOOL],
             &_PyBool_ArrFuncs,
@@ -22082,7 +22010,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_BYTE],
             &_PyByte_ArrFuncs,
@@ -22098,7 +22026,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_UBYTE],
             &_PyUByte_ArrFuncs,
@@ -22114,7 +22042,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_SHORT],
             &_PyShort_ArrFuncs,
@@ -22130,7 +22058,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_USHORT],
             &_PyUShort_ArrFuncs,
@@ -22146,7 +22074,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_INT],
             &_PyInt_ArrFuncs,
@@ -22162,7 +22090,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_UINT],
             &_PyUInt_ArrFuncs,
@@ -22178,7 +22106,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_LONG],
             &_PyLong_ArrFuncs,
@@ -22194,7 +22122,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_ULONG],
             &_PyULong_ArrFuncs,
@@ -22210,7 +22138,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_LONGLONG],
             &_PyLongLong_ArrFuncs,
@@ -22226,7 +22154,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_ULONGLONG],
             &_PyULongLong_ArrFuncs,
@@ -22242,7 +22170,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_HALF],
             &_PyHalf_ArrFuncs,
@@ -22258,7 +22186,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_FLOAT],
             &_PyFloat_ArrFuncs,
@@ -22274,7 +22202,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_DOUBLE],
             &_PyDouble_ArrFuncs,
@@ -22290,7 +22218,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_LONGDOUBLE],
             &_PyLongDouble_ArrFuncs,
@@ -22306,7 +22234,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_CFLOAT],
             &_PyCFloat_ArrFuncs,
@@ -22322,7 +22250,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_CDOUBLE],
             &_PyCDouble_ArrFuncs,
@@ -22338,7 +22266,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_CLONGDOUBLE],
             &_PyCLongDouble_ArrFuncs,
@@ -22354,7 +22282,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_OBJECT],
             &_PyObject_ArrFuncs,
@@ -22370,7 +22298,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_STRING],
             &_PyString_ArrFuncs,
@@ -22386,7 +22314,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_UNICODE],
             &_PyUnicode_ArrFuncs,
@@ -22402,7 +22330,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_VOID],
             &_PyVoid_ArrFuncs,
@@ -22418,7 +22346,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_DATETIME],
             &_PyDatetime_ArrFuncs,
@@ -22434,7 +22362,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4362
+#line 4388
     if (dtypemeta_wrap_legacy_descriptor(
             _builtin_descrs[NPY_TIMEDELTA],
             &_PyTimedelta_ArrFuncs,
@@ -22458,9 +22386,9 @@ set_typeinfo(PyObject *dict)
      */
 
     PyArray_ArrFuncs *arrfuncs;
-    #line 4395
+    #line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_BOOL];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -22491,7 +22419,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_BOOL];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -22522,7 +22450,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_BOOL];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -22555,9 +22483,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_BYTE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -22588,7 +22516,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_BYTE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -22619,7 +22547,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_BYTE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -22652,9 +22580,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_UBYTE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -22685,7 +22613,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_UBYTE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -22716,7 +22644,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_UBYTE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -22749,9 +22677,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_SHORT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -22782,7 +22710,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_SHORT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -22813,7 +22741,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_SHORT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -22846,9 +22774,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_USHORT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -22879,7 +22807,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_USHORT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -22910,7 +22838,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_USHORT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -22943,9 +22871,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_INT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -22976,7 +22904,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_INT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23007,7 +22935,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_INT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23040,9 +22968,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_UINT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23073,7 +23001,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_UINT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23104,7 +23032,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_UINT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23137,9 +23065,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_LONG];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23170,7 +23098,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_LONG];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23201,7 +23129,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_LONG];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23234,9 +23162,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_ULONG];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23267,7 +23195,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_ULONG];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23298,7 +23226,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_ULONG];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23331,9 +23259,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_LONGLONG];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23364,7 +23292,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_LONGLONG];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23395,7 +23323,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_LONGLONG];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23428,9 +23356,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_ULONGLONG];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23461,7 +23389,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_ULONGLONG];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23492,7 +23420,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_ULONGLONG];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23525,9 +23453,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_HALF];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23558,7 +23486,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_HALF];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23589,7 +23517,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_HALF];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23622,9 +23550,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_FLOAT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23655,7 +23583,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_FLOAT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23686,7 +23614,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_FLOAT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23719,9 +23647,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_DOUBLE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23752,7 +23680,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_DOUBLE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23783,7 +23711,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_DOUBLE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23816,9 +23744,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_LONGDOUBLE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23849,7 +23777,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_LONGDOUBLE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23880,7 +23808,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_LONGDOUBLE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23913,9 +23841,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_CFLOAT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23946,7 +23874,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_CFLOAT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -23977,7 +23905,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_CFLOAT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24010,9 +23938,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_CDOUBLE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24043,7 +23971,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_CDOUBLE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24074,7 +24002,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_CDOUBLE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24107,9 +24035,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_CLONGDOUBLE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24140,7 +24068,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_CLONGDOUBLE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24171,7 +24099,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_CLONGDOUBLE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24204,9 +24132,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_OBJECT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24237,7 +24165,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_OBJECT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24268,7 +24196,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_OBJECT];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24301,9 +24229,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_STRING];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24334,7 +24262,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_STRING];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24365,7 +24293,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_STRING];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24398,9 +24326,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_UNICODE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24431,7 +24359,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_UNICODE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24462,7 +24390,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_UNICODE];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24495,9 +24423,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_VOID];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24528,7 +24456,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_VOID];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24559,7 +24487,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_VOID];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24592,9 +24520,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_DATETIME];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24625,7 +24553,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_DATETIME];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24656,7 +24584,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_DATETIME];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24689,9 +24617,9 @@ set_typeinfo(PyObject *dict)
     
 
     
-#line 4395
+#line 4421
 
-    #line 4400
+    #line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_TIMEDELTA];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24722,7 +24650,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_TIMEDELTA];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24753,7 +24681,7 @@ set_typeinfo(PyObject *dict)
 #endif  /* Legacy cast is used */
 
     
-#line 4400
+#line 4426
 
     dtype = (_PyArray_LegacyDescr *)_builtin_descrs[NPY_TIMEDELTA];
     arrfuncs = PyDataType_GetArrFuncs((PyArray_Descr *)dtype);
@@ -24802,122 +24730,122 @@ set_typeinfo(PyObject *dict)
         LETTER_TO_NUM(i) = -1;
     }
 
-    #line 4458
+    #line 4484
 
     LETTER_TO_NUM(NPY_BOOLLTR) = NPY_BOOL;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_BYTELTR) = NPY_BYTE;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_UBYTELTR) = NPY_UBYTE;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_SHORTLTR) = NPY_SHORT;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_USHORTLTR) = NPY_USHORT;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_INTLTR) = NPY_INT;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_UINTLTR) = NPY_UINT;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_LONGLTR) = NPY_LONG;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_ULONGLTR) = NPY_ULONG;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_LONGLONGLTR) = NPY_LONGLONG;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_ULONGLONGLTR) = NPY_ULONGLONG;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_HALFLTR) = NPY_HALF;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_FLOATLTR) = NPY_FLOAT;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_DOUBLELTR) = NPY_DOUBLE;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_LONGDOUBLELTR) = NPY_LONGDOUBLE;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_CFLOATLTR) = NPY_CFLOAT;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_CDOUBLELTR) = NPY_CDOUBLE;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_CLONGDOUBLELTR) = NPY_CLONGDOUBLE;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_OBJECTLTR) = NPY_OBJECT;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_STRINGLTR) = NPY_STRING;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_UNICODELTR) = NPY_UNICODE;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_VOIDLTR) = NPY_VOID;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_DATETIMELTR) = NPY_DATETIME;
 
     
-#line 4458
+#line 4484
 
     LETTER_TO_NUM(NPY_TIMEDELTALTR) = NPY_TIMEDELTA;
 
@@ -24937,139 +24865,139 @@ set_typeinfo(PyObject *dict)
 
     LETTER_TO_NUM('T') = NPY_VSTRING;
 
-    #line 4486
+    #line 4512
 
     BOOL_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     BYTE_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     UBYTE_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     SHORT_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     USHORT_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     INT_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     UINT_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     LONG_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     ULONG_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     LONGLONG_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     ULONGLONG_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     HALF_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     FLOAT_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     DOUBLE_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     LONGDOUBLE_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     CFLOAT_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     CDOUBLE_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     CLONGDOUBLE_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     OBJECT_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     STRING_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     UNICODE_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     VOID_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     DATETIME_Descr.fields = Py_None;
 
     
-#line 4486
+#line 4512
 
     TIMEDELTA_Descr.fields = Py_None;
 
     
 
 
-    #line 4495
+    #line 4521
 
     PyDataType_MAKEUNSIZED(&STRING_Descr);
 
     
-#line 4495
+#line 4521
 
     PyDataType_MAKEUNSIZED(&UNICODE_Descr);
 
     
-#line 4495
+#line 4521
 
     PyDataType_MAKEUNSIZED(&VOID_Descr);
 
@@ -25080,7 +25008,7 @@ set_typeinfo(PyObject *dict)
     if (infodict == NULL) return -1;
 
     int ret;
-    #line 4522
+    #line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25112,7 +25040,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25144,7 +25072,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25176,7 +25104,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25208,7 +25136,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25240,7 +25168,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25272,7 +25200,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25304,7 +25232,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25336,7 +25264,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25368,7 +25296,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25400,7 +25328,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25432,7 +25360,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25464,7 +25392,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25496,7 +25424,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25528,7 +25456,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25560,7 +25488,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25592,7 +25520,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25624,7 +25552,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25656,7 +25584,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25688,7 +25616,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25720,7 +25648,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25752,7 +25680,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25784,7 +25712,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)
@@ -25816,7 +25744,7 @@ set_typeinfo(PyObject *dict)
     }
 
     
-#line 4522
+#line 4548
 
     /*
      * Add the scalar dtypes with their names and aliases (integers have them)

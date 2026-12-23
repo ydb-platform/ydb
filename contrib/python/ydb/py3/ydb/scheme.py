@@ -37,6 +37,7 @@ class SchemeEntryType(enum.IntEnum):
     TRANSFER = 23
     SYS_VIEW = 24
     SECRET = 25
+    STREAMING_QUERY = 26
 
     @classmethod
     def _missing_(cls, value):
@@ -172,6 +173,14 @@ class SchemeEntryType(enum.IntEnum):
         """
         return entry == SchemeEntryType.SECRET
 
+    @staticmethod
+    def is_streaming_query(entry):
+        """
+        :param entry: A scheme entry to check
+        :return: True if scheme entry is a streaming query and False otherwise
+        """
+        return entry == SchemeEntryType.STREAMING_QUERY
+
 
 class SchemeEntry(object):
     __slots__ = (
@@ -181,9 +190,21 @@ class SchemeEntry(object):
         "effective_permissions",
         "permissions",
         "size_bytes",
+        "interrupt_permission_inheritance",
     )
 
-    def __init__(self, name, owner, type, effective_permissions, permissions, size_bytes, *args, **kwargs):
+    def __init__(
+        self,
+        name,
+        owner,
+        type,
+        effective_permissions,
+        permissions,
+        size_bytes,
+        *args,
+        interrupt_permission_inheritance=False,
+        **kwargs
+    ):
         """
         Represents a scheme entry.
         :param name: A name of a scheme entry
@@ -192,6 +213,7 @@ class SchemeEntry(object):
         :param effective_permissions: A list of effective permissions applied to this scheme entry
         :param permissions: A list of permissions applied to this scheme entry
         :param size_bytes: Size of entry in bytes
+        :param interrupt_permission_inheritance: True if this scheme entry does not inherit permissions from its parents
         """
         self.name = name
         self.owner = owner
@@ -199,6 +221,7 @@ class SchemeEntry(object):
         self.effective_permissions = effective_permissions
         self.permissions = permissions
         self.size_bytes = size_bytes
+        self.interrupt_permission_inheritance = interrupt_permission_inheritance
 
     def is_directory(self):
         """
@@ -290,6 +313,12 @@ class SchemeEntry(object):
         """
         return SchemeEntryType.is_secret(self.type)
 
+    def is_streaming_query(self):
+        """
+        :return: True if scheme entry is a streaming query and False otherwise
+        """
+        return SchemeEntryType.is_streaming_query(self.type)
+
 
 class Directory(SchemeEntry):
     __slots__ = ("children",)
@@ -304,7 +333,7 @@ class Directory(SchemeEntry):
         :param permissions: A list of permissions applied to this scheme entry
         :param children: A list of children
         """
-        super(Directory, self).__init__(name, owner, type, effective_permissions, permissions, 0)
+        super(Directory, self).__init__(name, owner, type, effective_permissions, permissions, 0, **kwargs)
         self.children = children
 
 
@@ -432,7 +461,7 @@ def _wrap_scheme_entry(entry_pb, scheme_entry_cls=None, *args, **kwargs):
     by default that is generic SchemeEntry)
     :param args: A list of optional arguments
     :param kwargs: A dictionary of with optional arguments
-    :return: A native Python reprensentation of scheme entry
+    :return: A native Python representation of scheme entry
     """
     scheme_entry_cls = SchemeEntry if scheme_entry_cls is None else scheme_entry_cls
     return scheme_entry_cls(
@@ -443,6 +472,7 @@ def _wrap_scheme_entry(entry_pb, scheme_entry_cls=None, *args, **kwargs):
         _wrap_permissions(entry_pb.permissions),
         entry_pb.size_bytes,
         *args,
+        interrupt_permission_inheritance=entry_pb.interrupt_permission_inheritance,
         **kwargs
     )
 
@@ -471,6 +501,7 @@ def _wrap_list_directory_response(rpc_state, response):
         _wrap_permissions(message.self.effective_permissions),
         _wrap_permissions(message.self.permissions),
         tuple(children),
+        interrupt_permission_inheritance=message.self.interrupt_permission_inheritance,
     )
 
 

@@ -4,6 +4,7 @@
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/codecs.h>
+#include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 #include <ydb/services/lib/auth/auth_helpers.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::VIEWER
@@ -126,7 +127,7 @@ void TTopicData::SendPQReadRequest() {
 
     cmdRead->SetTimeoutMs(READ_TIMEOUT_MS);
     cmdRead->SetExternalOperation(true);
-    cmdRead->SetCanReadBatches(true);
+    cmdRead->AddSupportedBatchCodecs(Ydb::Topic::CODEC_BATCH_KAFKA);
 
     auto req = MakeHolder<TEvPersQueue::TEvRequest>();
     req->Record.Swap(&request);
@@ -251,7 +252,7 @@ void TTopicData::FillProtoResponse(ui64 maxTotalSize) {
                     if (msg.Meta) {
                         offset = r.GetOffset() + static_cast<ui64>(msg.Meta->OffsetDelta);
                         seqNo = static_cast<ui64>(*decompressed.BatchBaseSequence) + static_cast<ui64>(msg.Meta->SequenceDelta);
-                        createTs = *decompressed.BatchBaseTimestampMs + msg.Meta->TimestampDelta;
+                        createTs = NKafka::GetRecordTimestamp(*decompressed.BatchBaseTimestampMs, msg.Meta->TimestampDelta);
                     }
 
                     if (offset < Offset) {
@@ -311,7 +312,7 @@ NYdb::NTopic::ICodec* TTopicData::GetCodec(NPersQueueCommon::ECodec codec) {
     if (iter != Codecs.end()) {
         return iter->second.Get();
     }
-    if (codecId == static_cast<ui32>(Ydb::Topic::CODEC_KAFKA_BATCH) - 1) {
+    if (codecId == static_cast<ui32>(Ydb::Topic::CODEC_BATCH_KAFKA) - 1) {
         auto [iterator, ins] = Codecs.emplace(codecId, MakeHolder<NYdb::NTopic::TKafkaBatchCodec>());
         return iterator->second.Get();
     }
@@ -345,7 +346,7 @@ void TTopicData::Bootstrap() {
     if (!Database.empty() && TBase::NeedToRedirect()) {
         return;
     }
-    const auto& params(Event->Get()->Request.GetParams());
+    const auto& params = Params;
     Timeout = TDuration::Seconds(std::min((ui32)Timeout.Seconds(), 30u));
 
     TruncateLongMessages = FromStringWithDefault<bool>(params.Get("truncate"), true);

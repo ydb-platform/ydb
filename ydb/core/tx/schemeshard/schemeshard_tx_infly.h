@@ -7,10 +7,13 @@
 
 #include <ydb/library/actors/core/actorid.h>
 #include <ydb/core/base/tablet_types.h>
+#include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/tx/message_seqno.h>
+#include <ydb/library/table_digest/aggregate.h>
 
 #include "schemeshard_identificators.h"  // for TStepId, TTxId, TShardIdx
+#include "schemeshard_path_db_ref.h"  // for TPathDbRef
 #include "schemeshard_subop_types.h"  // for ETxType
 #include "schemeshard_subop_state_types.h"  // for ETxState
 
@@ -45,14 +48,21 @@ struct TTxState {
         TString Error;
         ui64 BytesProcessed = 0;
         ui64 RowsProcessed = 0;
+        TString DataDigest;
 
         TShardStatus() = default;
 
-        explicit TShardStatus(bool success, const TString& error, ui64 bytes, ui64 rows)
+        explicit TShardStatus(
+                bool success,
+                TString error,
+                ui64 bytes,
+                ui64 rows,
+                TString dataDigest = {})
             : Success(success)
-            , Error(error)
+            , Error(std::move(error))
             , BytesProcessed(bytes)
             , RowsProcessed(rows)
+            , DataDigest(std::move(dataDigest))
         {
         }
 
@@ -60,6 +70,10 @@ struct TTxState {
             : TShardStatus(false, error, 0, 0)
         {
         }
+
+        NYql::NDigest::TState GetValidatedDataDigest(
+            TStringBuf algorithm,
+            bool validateRowCount) const;
     };
 
     using ETxType = NKikimr::NSchemeShard::ETxType;
@@ -86,16 +100,28 @@ struct TTxState {
     // uses ExtraData through proto
     TPathId CdcPathId = InvalidPathId;
     TMaybe<NKikimrSchemeOp::EPathState> TargetPathTargetState;
+    // Persisted in TxInFlightV2::ExtraBytes for DROP replay.
+    NKikimrReplication::ESourceCleanupPolicy ReplicationSourceCleanup = NKikimrReplication::SOURCE_CLEANUP_POLICY_DROP;
 
     // persist - TxShards:
     TVector<TShardOperation> Shards; // shards + operations on them
     bool NeedUpdateObject = false;
     bool NeedSyncHive = false;
     // not persist:
+    // DbRefCount references on TargetPathId/SourcePathId. Holding the handle
+    // is holding the reference: acquired via AcquirePathRefs by both
+    // TSchemeShard::CreateTx and TTxInit restore, released automatically when
+    // the tx state is erased from TxInFlight, wherever that happens.
+    TPathDbRef TargetPathRef;
+    TPathDbRef SourcePathRef;
     THashSet<TShardIdx> ShardsInProgress; // indexes of datashards or pqs that operation waits for
     THashMap<TShardIdx, std::pair<TActorId, ui32>> SchemeChangeNotificationReceived;
     bool ReadyForNotifications = false;
     std::shared_ptr<NKikimrTxDataShard::TSplitMergeDescription> SplitDescription;
+    // Split/merge ops only: whether this op deepens the by-load split lineage
+    // (propagates LoadSplitLineageDepth at op completion). Set once at Propose from
+    // the request; persisted in TxInFlightV2 so it survives schemeshard restarts.
+    bool LoadSplitLineage = false;
     bool TxShardsListFinalized = false;
     TTxId BuildIndexId;
     std::shared_ptr<NKikimrSchemeOp::TBuildIndexOutcome> BuildIndexOutcome;
@@ -119,6 +145,19 @@ struct TTxState {
         , State(Waiting)
         , StartTime(::Now())
     {}
+
+    void AcquirePathRefs(TSchemeShard* ss) {
+        Y_ABORT_UNLESS(!TargetPathRef && !SourcePathRef);
+        TargetPathRef.Reset(ss, TargetPathId, "transaction target path");
+        if (SourcePathId) {
+            SourcePathRef.Reset(ss, SourcePathId, "transaction source path");
+        }
+    }
+
+    void DisarmPathRefs() {
+        TargetPathRef.DetachWithoutRelease();
+        SourcePathRef.DetachWithoutRelease();
+    }
 
     void AcceptPendingSchemeNotification() {
         ReadyForNotifications = true;
@@ -153,5 +192,9 @@ struct TTxState {
         return NKikimr::NSchemeShard::CanDeleteParts(TxType);
     }
 };
+
+// Non-copyable via the TPathDbRef members: assigning over a live tx state drops its refs.
+static_assert(!std::is_copy_assignable_v<TTxState>);
+static_assert(std::is_move_assignable_v<TTxState>);
 
 }  // namespace NKikimr::NSchemeShard

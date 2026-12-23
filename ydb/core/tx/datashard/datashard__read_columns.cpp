@@ -2,6 +2,8 @@
 #include <ydb/core/formats/factory.h>
 #include <util/string/vector.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
+
 namespace NKikimr {
 namespace NDataShard {
 
@@ -16,7 +18,8 @@ public:
         , SnapshotKey(snapshotKey)
     {}
 
-    TTxType GetTxType() const override { return TXTYPE_READ_COLUMNS; }
+    TTxType GetTxType() const override { return TXTYPE_RELEASE_SNAPSHOT_REFERENCE; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         Self->GetSnapshotManager().ReleaseReference(SnapshotKey, txc.DB, ctx.Now());
@@ -140,14 +143,18 @@ public:
             Result->Record.SetLastKeyInclusive(ShardFinished ? ShardEnd.Inclusive : true);
             Result->Record.SetEndOfShard(ShardFinished);
 
-            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD, TabletId
-                        << " Read columns scan result for table [" << TableName << "]: "
-                        << Rows << " rows, " << Bytes << " bytes (event size "
-                        << Result->Record.GetBlocks().size() << ") shardFinished: " << ShardFinished);
+            YDB_LOG_DEBUG("Read columns scan result",
+                {"tabletId", TabletId},
+                {"tableName", TableName},
+                {"rows", Rows},
+                {"bytes", Bytes},
+                {"eventsSize", Result->Record.GetBlocks().size()},
+                {"shardFinished", ShardFinished});
         } else {
-            LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD, TabletId
-                        << " Read columns scan failed for table [" << TableName << "]"
-                        << ", status: " << status);
+            YDB_LOG_NOTICE("Read columns scan failed for table",
+                {"tabletId", TabletId},
+                {"tableName", TableName},
+                {"status", status});
 
             Result->Record.SetStatus(NKikimrTxDataShard::TError::WRONG_SHARD_STATE);
             Result->Record.SetErrorDescription(TStringBuilder() << "Scan finished unsuccessfully with status " << status);
@@ -199,6 +206,7 @@ public:
     }
 
     TTxType GetTxType() const override { return TXTYPE_READ_COLUMNS; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext&, const TActorContext& ctx) override {
         // FIXME: we need to transform HEAD into some non-repeatable snapshot here
@@ -221,7 +229,9 @@ public:
             return true;
         }
 
-        LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD, Self->TabletID() << " Read columns: " << Ev->Get()->Record);
+        YDB_LOG_DEBUG_CTX(ctx, "Read columns",
+            {"tabletId", Self->TabletID()},
+            {"record", Ev->Get()->Record});
 
         if (Self->State != TShardState::Ready &&
             Self->State != TShardState::Readonly)
@@ -266,6 +276,9 @@ public:
         const ui32 localTableId = tableInfo.LocalTid;
         THashMap<TString, ui32> columnsByName;
         for (const auto& col : tableInfo.Columns) {
+            if (col.second.IsBuildInProgress) {
+                continue;
+            }
             columnsByName[col.second.Name] = col.first;
         }
 
@@ -379,3 +392,7 @@ void TDataShard::Handle(TEvDataShard::TEvReadColumnsRequest::TPtr& ev, const TAc
 }
 
 }}
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT
+

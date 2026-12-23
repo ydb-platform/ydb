@@ -70,6 +70,7 @@ extern "C" {
 extern __thread Latch LocalLatchData;
 extern void destroy_timezone_hashtable();
 extern void destroy_typecache_hashtable();
+extern void destroy_collation_cache();
 extern void free_current_locale_conv();
 extern void RE_cleanup_cache();
 const char *progname;
@@ -293,25 +294,19 @@ TString GetCommandName(Node* node) {
 extern "C" void setup_pg_thread_cleanup() {
     class TThreadCleanup {
     public:
-        TThreadCleanup() {
-            Registry_ = NYql::TExtensionsRegistry::InstanceShared();
-        }
         ~TThreadCleanup() {
-            if (auto registryStrong = Registry_.lock()) {
-                registryStrong->CleanupThread();
-            }
+            NYql::TExtensionsRegistry::CleanupThread();
 
             destroy_timezone_hashtable();
             destroy_typecache_hashtable();
             RE_cleanup_cache();
+            destroy_collation_cache();
 
             free_current_locale_conv();
             ResourceOwnerDelete(CurrentResourceOwner);
             MemoryContextDelete(TopMemoryContext);
             free(MyProc);
         }
-    private:
-        std::weak_ptr<NYql::TExtensionsRegistry> Registry_;
     };
 
     FastTlsSingleton<TThreadCleanup>();
@@ -329,7 +324,7 @@ extern "C" void setup_pg_thread_cleanup() {
     MyStartTimestamp = GetCurrentTimestamp();
     MyStartTime = timestamptz_to_time_t(MyStartTimestamp);
 
-    InitializeLatchSupport();
+    InitializeLatchSupport(false);
     MyLatch = &LocalLatchData;
     InitLatch(MyLatch);
     InitializeLatchWaitSet();

@@ -2,7 +2,9 @@ RECURSE(
     common
     diagnostics
     kikimr
+    nbs_frontend
     service
     storage
+    throttling
     vhost
 )

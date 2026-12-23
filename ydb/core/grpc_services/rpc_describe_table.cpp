@@ -1,6 +1,7 @@
 #include "rpc_scheme_base.h"
 #include "service_table.h"
 
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/grpc_services/base/base.h>
@@ -10,6 +11,10 @@
 #include <ydb/core/kqp/executer_actor/shards_resolver/kqp_shards_resolver_events.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
+
+#include <util/string/builder.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::GRPC_SERVER
 
 namespace NKikimr {
 namespace NGRpcService {
@@ -23,6 +28,8 @@ using TEvDescribeTableRequest = TGrpcRequestOperationCall<Ydb::Table::DescribeTa
 class TDescribeTableRPC : public TRpcSchemeRequestActor<TDescribeTableRPC, TEvDescribeTableRequest> {
     using TBase = TRpcSchemeRequestActor<TDescribeTableRPC, TEvDescribeTableRequest>;
 
+    TString LogicalPath;
+    const TString TablePath;
     TString OverrideName;
     NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr PendingDescribeResult;
     TActorId ShardsResolverId;
@@ -45,14 +52,15 @@ class TDescribeTableRPC : public TRpcSchemeRequestActor<TDescribeTableRPC, TEvDe
 
 public:
     TDescribeTableRPC(IRequestOpCtx* msg)
-        : TBase(msg) {}
+        : TBase(msg)
+        , TablePath(Request_->NormalizePath(GetProtoRequest()->path(), {}, &LogicalPath))
+    {}
 
     void Bootstrap(const TActorContext &ctx) {
         TBase::Bootstrap(ctx);
 
         const auto request = GetProtoRequest();
-        const auto& path = request->path();
-        const auto paths = NKikimr::SplitPath(path);
+        const auto paths = NKikimr::SplitPath(TablePath);
         if (paths.empty()) {
             Request_->RaiseIssue(NYql::TIssue("Invalid path"));
             return Reply(Ydb::StatusIds::BAD_REQUEST, ctx);
@@ -64,7 +72,7 @@ public:
         entry.Path = paths;
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpList;
         entry.SyncVersion = true;
-        entry.ShowPrivatePath = ShowPrivatePath(path);
+        entry.ShowPrivatePath = ShowPrivatePath(TablePath);
         NeedResolveShards = request->include_shard_nodes_info()
             && request->include_partition_stats()
             && request->include_table_stats();
@@ -108,7 +116,7 @@ private:
             OverrideName = entry.Path.back();
             SendProposeRequest(CanonizePath(ChildPath(entry.Path, list->Children.at(0).Name)), ctx);
         } else {
-            SendProposeRequest(GetProtoRequest()->path(), ctx);
+            SendProposeRequest(TablePath, ctx);
         }
     }
 
@@ -140,17 +148,27 @@ private:
                 if (OverrideName) {
                     selfEntry->set_name(OverrideName);
                 }
+                if (TablePath != GetProtoRequest()->path()) {
+                    const auto parts = NKikimr::SplitPath(LogicalPath);
+                    selfEntry->set_name(parts.empty() ? TString("/") : parts.back());
+                }
+
+                FillAttributes(describeTableResult, pathDescription);
 
                 if (pathDescription.HasColumnTableDescription()) {
                     const auto& tableDescription = pathDescription.GetColumnTableDescription();
                     FillColumnDescription(describeTableResult, tableDescription);
 
+                    // The actual number of partitions is always available,
+                    // no need to request shard boundaries or table stats
+                    const auto shardCount = tableDescription.GetSharding().GetColumnShards().size();
+                    describeTableResult.set_partition_count(shardCount);
+
                     try {
                         if (GetProtoRequest()->include_table_stats()) {
                             FillTableStats(describeTableResult, pathDescription, false, {});
 
-                            describeTableResult.mutable_table_stats()->set_partitions(
-                                tableDescription.GetColumnShardCount());
+                            describeTableResult.mutable_table_stats()->set_partitions(shardCount);
                         }
                     } catch (const std::exception& ex) {
                         return ReplyOnException(ex, "Unable to fill table stats");
@@ -160,6 +178,28 @@ private:
                 }
 
                 const auto& tableDescription = pathDescription.GetTable();
+                const TString requestType = Request_->GetRequestType().GetOrElse("");
+                if (requestType == "dump" && HasDataTieringSettings(tableDescription)) {
+                    Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
+                        << "Cannot dump table " << TablePath.Quote()
+                        << ": exporting tables with data tiering settings is not supported"));
+                    return Reply(Ydb::StatusIds::UNSUPPORTED, ctx);
+                }
+                // Neither the dump schema nor replication's public schema can represent expressions.
+                const bool replication = requestType == "replication";
+                if (requestType == "dump" || replication) {
+                    for (const auto& column : tableDescription.GetColumns()) {
+                        if (column.HasDefaultFromExpression()) {
+                            Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
+                                << "Cannot " << (replication ? "replicate" : "dump") << " table " << TablePath.Quote()
+                                << ": " << (replication ? "replicating" : "exporting") << " tables with "
+                                << (column.GetDefaultFromExpression().GetWritable()
+                                    ? "DEFAULT expressions" : "generated columns") << " is not supported"));
+                            return Reply(replication ? Ydb::StatusIds::BAD_REQUEST : Ydb::StatusIds::UNSUPPORTED, ctx);
+                        }
+                    }
+                }
+
                 NKikimrMiniKQL::TType splitKeyType;
 
                 try {
@@ -171,12 +211,21 @@ private:
                 StatusIds::StatusCode code = StatusIds::SUCCESS;
                 TString error;
                 if (!FillSequenceDescription(describeTableResult, tableDescription, code, error)) {
-                    LOG_ERROR(ctx, NKikimrServices::GRPC_SERVER, "Unable to fill sequence description: %s", error.c_str());
+                    YDB_LOG_ERROR_CTX(ctx, "Unable to fill sequence description",
+                        {"error", error});
                     Request_->RaiseIssue(NYql::TIssue(error));
                     return Reply(Ydb::StatusIds::INTERNAL_ERROR, ctx);
                 }
 
                 describeTableResult.mutable_primary_key()->CopyFrom(tableDescription.GetKeyColumnNames());
+
+                // Fallback to the partitions list keeps compatibility
+                // with an older schemeshard that does not fill the field yet.
+                if (tableDescription.HasPartitionCount()) {
+                    describeTableResult.set_partition_count(tableDescription.GetPartitionCount());
+                } else {
+                    describeTableResult.set_partition_count(pathDescription.TablePartitionsSize());
+                }
 
                 try {
                     FillTableBoundary(describeTableResult, tableDescription, splitKeyType);
@@ -185,7 +234,9 @@ private:
                 }
 
                 try {
-                    FillIndexDescription(describeTableResult, tableDescription);
+                    const bool physicalBloomOnly = (requestType == "dump" || replication)
+                        && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
+                    FillIndexDescription(describeTableResult, tableDescription, physicalBloomOnly);
                 } catch (const std::exception& ex) {
                     return ReplyOnException(ex, "Unable to fill index description");
                 }
@@ -209,10 +260,10 @@ private:
 
                 FillStorageSettings(describeTableResult, tableDescription);
                 FillColumnFamilies(describeTableResult, tableDescription);
-                FillAttributes(describeTableResult, pathDescription);
                 FillPartitioningSettings(describeTableResult, tableDescription);
                 FillKeyBloomFilter(describeTableResult, tableDescription);
                 FillReadReplicasSettings(describeTableResult, tableDescription);
+                FillMetricsSettings(describeTableResult, tableDescription);
 
                 return ReplyWithResult(Ydb::StatusIds::SUCCESS, describeTableResult, ctx);
             }
@@ -296,7 +347,9 @@ private:
 
     void ReplyOnException(const std::exception& ex, const char* logPrefix) noexcept {
         auto& ctx = TlsActivationContext->AsActorContext();
-        LOG_ERROR(ctx, NKikimrServices::GRPC_SERVER, "%s: %s", logPrefix, ex.what());
+        YDB_LOG_ERROR_CTX(ctx, "Reply on exception",
+            {"logPrefix", logPrefix},
+            {"exception", ex.what()});
         Request_->RaiseIssue(NYql::ExceptionToIssue(ex));
         return Reply(Ydb::StatusIds::INTERNAL_ERROR, ctx);
     }

@@ -22,41 +22,6 @@ struct TReqJsonEntry {
     TString Priority;  // "DEBUG" | "WARN" | ...
 };
 
-// The test backend writes records into one continuous blob without `\n`
-// separators, so we extract each [REQ_JSON] object by tracking brace balance
-// with proper string-escape handling.
-size_t FindJsonObjectEnd(TStringBuf data, size_t start) {
-    int depth = 0;
-    bool inStr = false;
-    bool esc = false;
-    for (size_t i = start; i < data.size(); ++i) {
-        const char c = data[i];
-        if (esc) {
-            esc = false;
-            continue;
-        }
-        if (inStr) {
-            if (c == '\\') {
-                esc = true;
-            } else if (c == '"') {
-                inStr = false;
-            }
-            continue;
-        }
-        if (c == '"') {
-            inStr = true;
-        } else if (c == '{') {
-            ++depth;
-        } else if (c == '}') {
-            --depth;
-            if (depth == 0) {
-                return i + 1;
-            }
-        }
-    }
-    return TStringBuf::npos;
-}
-
 // Scan back from `markerPos` to the preceding ":KQP_REQUEST <PRIO>:" token.
 TString ExtractPriority(TStringBuf blob, size_t markerPos) {
     constexpr size_t WINDOW = 256;
@@ -83,20 +48,20 @@ TVector<TReqJsonEntry> CollectReqJson(TStringBuf blob) {
         if (markerPos == TStringBuf::npos) {
             break;
         }
-        const size_t jsonStart = blob.find('{', markerPos + REQ_JSON_MARKER.size());
+        size_t jsonStart = blob.find("=\"{", markerPos + REQ_JSON_MARKER.size());
         if (jsonStart == TStringBuf::npos) {
             break;
         }
-        const size_t jsonEnd = FindJsonObjectEnd(blob, jsonStart);
-        if (jsonEnd == TStringBuf::npos) {
+        jsonStart++;
+        auto extractedJsonStr = NActors::NStructuredLog::TTextWriter::UnescapeFieldValue(TString(blob), jsonStart);
+        if (extractedJsonStr.Empty()) {
             break;
         }
+        pos = jsonStart + 1;
 
         TReqJsonEntry entry;
-        const TStringBuf jsonView = blob.SubStr(jsonStart, jsonEnd - jsonStart);
-        const TString jsonStr(jsonView);
-        if (NJson::ReadJsonTree(jsonStr, &entry.Json, /*throwOnError=*/false)) {
-            entry.RawLine = TString(blob.SubStr(markerPos, jsonEnd - markerPos));
+        if (NJson::ReadJsonTree(extractedJsonStr.GetRef(), &entry.Json, /*throwOnError=*/false)) {
+            entry.RawLine = TString(blob.SubStr(markerPos, jsonStart - markerPos));
             entry.Priority = ExtractPriority(blob, markerPos);
             const auto& req = entry.Json["request"];
             entry.Event = req["event"].GetStringSafe("");
@@ -105,7 +70,6 @@ TVector<TReqJsonEntry> CollectReqJson(TStringBuf blob) {
             entry.Total = entry.Json["total"].GetIntegerSafe(0);
             entries.push_back(std::move(entry));
         }
-        pos = jsonEnd;
     }
     return entries;
 }
@@ -140,9 +104,9 @@ const TReqJsonEntry* FindCompleted(const TVector<TReqJsonEntry>& entries) {
     return nullptr;
 }
 
-TKikimrSettings MakeStreamSettings(TStringStream& logStream) {
+TKikimrSettings MakeStreamSettings(const TCapturedLog& logStream) {
     TKikimrSettings settings;
-    settings.LogStream = &logStream;
+    settings.LogCapture = logStream;
     return settings;
 }
 
@@ -155,7 +119,8 @@ void SetKqpRequestLevel(TKikimrRunner& kikimr, NLog::EPriority prio) {
 void SendKqpQueryAsUser(TTestActorRuntime& runtime,
                        const TActorId& edge,
                        const TString& userSid,
-                       const TString& query) {
+                       const TString& query,
+                       bool isStreamingQuery = false) {
     auto ev = std::make_unique<NKqp::TEvKqp::TEvQueryRequest>();
     ev->Record.SetUserToken(NACLib::TUserToken(userSid, {}).SerializeAsString());
     ActorIdToProto(edge, ev->Record.MutableRequestActorId());
@@ -168,6 +133,12 @@ void SendKqpQueryAsUser(TTestActorRuntime& runtime,
     txControl->mutable_begin_tx()->mutable_serializable_read_write();
     txControl->set_commit_tx(true);
 
+    if (isStreamingQuery) {
+        auto userCtx = MakeIntrusive<TUserRequestContext>("", "/Root", "");
+        userCtx->IsStreamingQuery = true;
+        ev->SetUserRequestContext(std::move(userCtx));
+    }
+
     runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId(0)), edge, ev.release()));
     auto reply = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(edge);
     UNIT_ASSERT_C(reply, "no TEvQueryResponse for metadata-user query");
@@ -178,7 +149,7 @@ Y_UNIT_TEST_SUITE(KqpQueryEventLog) {
 // At KQP_REQUEST=DEBUG a successful query emits one completed envelope at
 // DEBUG with the full per-query field set.
 Y_UNIT_TEST(ExecuteSuccessAtDebugLogsCompleted) {
-    TStringStream logStream;
+    TCapturedLog logStream;
     {
         TKikimrRunner kikimr(MakeStreamSettings(logStream));
         SetKqpRequestLevel(kikimr, NLog::EPriority::PRI_DEBUG);
@@ -189,7 +160,7 @@ Y_UNIT_TEST(ExecuteSuccessAtDebugLogsCompleted) {
             NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
-    const auto fullLog = logStream.Str();
+    const auto fullLog = logStream.Snapshot();
     const auto entries = CollectReqJson(fullLog);
     DumpEntries("ExecuteSuccessAtDebug", entries, fullLog);
     UNIT_ASSERT_C(!entries.empty(), "expected REQ_JSON entries on DEBUG");
@@ -219,12 +190,140 @@ Y_UNIT_TEST(ExecuteSuccessAtDebugLogsCompleted) {
     UNIT_ASSERT_C(req.Has("database"), "database field");
     UNIT_ASSERT_C(req.Has("trace_id"), "trace_id field");
     UNIT_ASSERT_C(req.Has("started_at_us"), "started_at_us field");
+    UNIT_ASSERT_C(req.Has("is_streaming"), "is_streaming field");
+    UNIT_ASSERT_VALUES_EQUAL(req["is_streaming"].GetBooleanSafe(true), false);
+    UNIT_ASSERT_C(req.Has("used_new_rbo"), "used_new_rbo field");
+}
+
+Y_UNIT_TEST(StreamingQueryIsMarked) {
+    TCapturedLog logStream;
+    {
+        TKikimrRunner kikimr(MakeStreamSettings(logStream));
+        SetKqpRequestLevel(kikimr, NLog::EPriority::PRI_WARN);
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        SendKqpQueryAsUser(runtime, edge, "streaming-user@domain", "SELECT FROM broken_stream", true);
+    }
+
+    const auto fullLog = logStream.Snapshot();
+    const auto entries = CollectReqJson(fullLog);
+    DumpEntries("StreamingQueryIsMarked", entries, fullLog);
+
+    bool found = false;
+    for (const auto& e : entries) {
+        if (e.Event != "completed" || e.Part != 1 ||
+            e.Json["user"].GetStringSafe("") != "streaming-user@domain") {
+            continue;
+        }
+        const auto& req = e.Json["request"];
+        UNIT_ASSERT_C(req.Has("is_streaming"), e.RawLine);
+        UNIT_ASSERT_VALUES_EQUAL_C(req["is_streaming"].GetBooleanSafe(false), true, e.RawLine);
+        found = true;
+    }
+    UNIT_ASSERT_C(found, "expected completed streaming query log entry");
+}
+
+Y_UNIT_TEST(ExecutePreparedLogsOriginalQueryText) {
+    constexpr TStringBuf queryText = "SELECT 42 AS prepared_query_log_marker";
+
+    TCapturedLog logStream;
+    {
+        TKikimrRunner kikimr(MakeStreamSettings(logStream));
+        SetKqpRequestLevel(kikimr, NLog::EPriority::PRI_DEBUG);
+
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        auto prepareResult = session.PrepareDataQuery(TString(queryText)).GetValueSync();
+        UNIT_ASSERT_C(prepareResult.IsSuccess(), prepareResult.GetIssues().ToString());
+
+        auto result = prepareResult.GetQuery()
+            .Execute(NYdb::NTable::TTxControl::BeginTx().CommitTx())
+            .GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
+    const auto fullLog = logStream.Snapshot();
+    const auto entries = CollectReqJson(fullLog);
+    DumpEntries("ExecutePreparedLogsOriginalQueryText", entries, fullLog);
+
+    bool found = false;
+    for (const auto& e : entries) {
+        if (e.Event != "completed" || e.Part != 1) {
+            continue;
+        }
+        const auto& req = e.Json["request"];
+        if (req["action"].GetStringSafe("") != "QUERY_ACTION_EXECUTE_PREPARED") {
+            continue;
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(req["data"].GetStringSafe(""), queryText, e.RawLine);
+        UNIT_ASSERT_VALUES_EQUAL_C(req["query_len"].GetUIntegerSafe(0), queryText.size(), e.RawLine);
+        found = true;
+    }
+    UNIT_ASSERT_C(found, "expected completed EXECUTE_PREPARED log entry");
+}
+
+Y_UNIT_TEST(TransactionControlMarksQueryTextAsNotApplicable) {
+    TCapturedLog logStream;
+    {
+        TKikimrRunner kikimr(MakeStreamSettings(logStream));
+        SetKqpRequestLevel(kikimr, NLog::EPriority::PRI_DEBUG);
+
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        auto beginResult = session.BeginTransaction(NYdb::NTable::TTxSettings::SerializableRW())
+            .GetValueSync();
+        UNIT_ASSERT_C(beginResult.IsSuccess(), beginResult.GetIssues().ToString());
+        auto tx = beginResult.GetTransaction();
+        auto rollbackResult = tx.Rollback().GetValueSync();
+        UNIT_ASSERT_C(rollbackResult.IsSuccess(), rollbackResult.GetIssues().ToString());
+
+        auto secondBeginResult = session.BeginTransaction(NYdb::NTable::TTxSettings::SerializableRW())
+            .GetValueSync();
+        UNIT_ASSERT_C(secondBeginResult.IsSuccess(), secondBeginResult.GetIssues().ToString());
+        auto secondTx = secondBeginResult.GetTransaction();
+        auto commitResult = secondTx.Commit().GetValueSync();
+        UNIT_ASSERT_C(commitResult.IsSuccess(), commitResult.GetIssues().ToString());
+    }
+
+    const auto fullLog = logStream.Snapshot();
+    const auto entries = CollectReqJson(fullLog);
+    DumpEntries("TransactionControlMarksQueryTextAsNotApplicable", entries, fullLog);
+
+    size_t beginFound = 0;
+    size_t rollbackFound = 0;
+    size_t commitFound = 0;
+    for (const auto& e : entries) {
+        if (e.Event != "completed" || e.Part != 1) {
+            continue;
+        }
+        const auto& req = e.Json["request"];
+        const auto action = req["action"].GetStringSafe("");
+        if (action != "QUERY_ACTION_BEGIN_TX" &&
+            action != "QUERY_ACTION_ROLLBACK_TX" &&
+            action != "QUERY_ACTION_COMMIT_TX") {
+            continue;
+        }
+        UNIT_ASSERT_C(!req.Has("data"), e.RawLine);
+        UNIT_ASSERT_C(req.Has("query_text_expected"), e.RawLine);
+        UNIT_ASSERT_VALUES_EQUAL_C(req["query_text_expected"].GetBooleanSafe(true), false, e.RawLine);
+        if (action == "QUERY_ACTION_BEGIN_TX") {
+            ++beginFound;
+        } else if (action == "QUERY_ACTION_ROLLBACK_TX") {
+            ++rollbackFound;
+        } else {
+            ++commitFound;
+        }
+    }
+    UNIT_ASSERT_VALUES_EQUAL_C(beginFound, 2, "expected two BEGIN_TX log entries");
+    UNIT_ASSERT_VALUES_EQUAL_C(rollbackFound, 1, "expected one ROLLBACK_TX log entry");
+    UNIT_ASSERT_VALUES_EQUAL_C(commitFound, 1, "expected one COMMIT_TX log entry");
 }
 
 // At KQP_REQUEST=WARN successful completed is silent but failures still
 // emit the full envelope at WARN.
 Y_UNIT_TEST(SuccessSilentAtWarnButFailureLogged) {
-    TStringStream logStream;
+    TCapturedLog logStream;
     {
         TKikimrRunner kikimr(MakeStreamSettings(logStream));
         SetKqpRequestLevel(kikimr, NLog::EPriority::PRI_WARN);
@@ -243,7 +342,7 @@ Y_UNIT_TEST(SuccessSilentAtWarnButFailureLogged) {
             UNIT_ASSERT_C(!bad.IsSuccess(), "syntax-broken query must fail");
         }
     }
-    const auto fullLog = logStream.Str();
+    const auto fullLog = logStream.Snapshot();
     const auto entries = CollectReqJson(fullLog);
     DumpEntries("SuccessSilentAtWarn", entries, fullLog);
 
@@ -268,7 +367,7 @@ Y_UNIT_TEST(SuccessSilentAtWarnButFailureLogged) {
 
 // WARN failure with empty query text must still carry issues (dataChunks==0 path).
 Y_UNIT_TEST(FailureWithEmptyQueryTextLogsIssuesAtWarn) {
-    TStringStream logStream;
+    TCapturedLog logStream;
     {
         TKikimrRunner kikimr(MakeStreamSettings(logStream));
         SetKqpRequestLevel(kikimr, NLog::EPriority::PRI_WARN);
@@ -277,7 +376,7 @@ Y_UNIT_TEST(FailureWithEmptyQueryTextLogsIssuesAtWarn) {
         const auto edge = runtime.AllocateEdgeActor();
         SendKqpQueryAsUser(runtime, edge, "user@domain", "");
     }
-    const auto fullLog = logStream.Str();
+    const auto fullLog = logStream.Snapshot();
     const auto entries = CollectReqJson(fullLog);
     DumpEntries("FailureWithEmptyQueryTextLogsIssuesAtWarn", entries, fullLog);
 
@@ -309,7 +408,7 @@ Y_UNIT_TEST(FailureWithEmptyQueryTextLogsIssuesAtWarn) {
 // TRACE (not DEBUG), the SQL is not truncated, and the per-query extra
 // fields appear only in part=1.
 Y_UNIT_TEST(ExtraFieldsOnlyInFirstPart) {
-    TStringStream logStream;
+    TCapturedLog logStream;
     {
         TKikimrRunner kikimr(MakeStreamSettings(logStream));
         SetKqpRequestLevel(kikimr, NLog::EPriority::PRI_TRACE);
@@ -328,7 +427,7 @@ Y_UNIT_TEST(ExtraFieldsOnlyInFirstPart) {
             NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
-    const auto fullLog = logStream.Str();
+    const auto fullLog = logStream.Snapshot();
     const auto entries = CollectReqJson(fullLog);
     DumpEntries("ExtraFieldsOnlyInFirstPart", entries, fullLog);
 
@@ -391,7 +490,7 @@ Y_UNIT_TEST(ExtraFieldsOnlyInFirstPart) {
 
 // Multi-part FAILURE keeps issues in part==1 only — no per-chunk duplication.
 Y_UNIT_TEST(IssuesOnlyInFirstPartOnFailure) {
-    TStringStream logStream;
+    TCapturedLog logStream;
     {
         TKikimrRunner kikimr(MakeStreamSettings(logStream));
         SetKqpRequestLevel(kikimr, NLog::EPriority::PRI_TRACE);
@@ -410,7 +509,7 @@ Y_UNIT_TEST(IssuesOnlyInFirstPartOnFailure) {
             NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         UNIT_ASSERT_C(!bad.IsSuccess(), "syntax-broken query must fail");
     }
-    const auto fullLog = logStream.Str();
+    const auto fullLog = logStream.Snapshot();
     const auto entries = CollectReqJson(fullLog);
     DumpEntries("IssuesOnlyInFirstPartOnFailure", entries, fullLog);
 
@@ -459,7 +558,7 @@ Y_UNIT_TEST(IssuesOnlyInFirstPartOnFailure) {
 
 // Long issues span multiple chunks instead of being silently truncated to 1 KB.
 Y_UNIT_TEST(LongIssuesChunkedAcrossPartsOnFailure) {
-    TStringStream logStream;
+    TCapturedLog logStream;
     {
         TKikimrRunner kikimr(MakeStreamSettings(logStream));
         SetKqpRequestLevel(kikimr, NLog::EPriority::PRI_TRACE);
@@ -473,7 +572,7 @@ Y_UNIT_TEST(LongIssuesChunkedAcrossPartsOnFailure) {
             sql, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         UNIT_ASSERT_C(!fail.IsSuccess(), "missing-table query must fail");
     }
-    const auto fullLog = logStream.Str();
+    const auto fullLog = logStream.Snapshot();
     const auto entries = CollectReqJson(fullLog);
     DumpEntries("LongIssuesChunkedAcrossPartsOnFailure", entries, fullLog);
 
@@ -509,7 +608,7 @@ Y_UNIT_TEST(LongIssuesChunkedAcrossPartsOnFailure) {
 
 // At WARN long issues are truncated to 1 KB inside a single envelope — no multi-part.
 Y_UNIT_TEST(LongIssuesTruncatedAtWarn) {
-    TStringStream logStream;
+    TCapturedLog logStream;
     {
         TKikimrRunner kikimr(MakeStreamSettings(logStream));
         SetKqpRequestLevel(kikimr, NLog::EPriority::PRI_WARN);
@@ -523,7 +622,7 @@ Y_UNIT_TEST(LongIssuesTruncatedAtWarn) {
             sql, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         UNIT_ASSERT_C(!fail.IsSuccess(), "missing-table query must fail");
     }
-    const auto fullLog = logStream.Str();
+    const auto fullLog = logStream.Snapshot();
     const auto entries = CollectReqJson(fullLog);
     DumpEntries("LongIssuesTruncatedAtWarn", entries, fullLog);
 
@@ -559,7 +658,7 @@ Y_UNIT_TEST(LongIssuesTruncatedAtWarn) {
 Y_UNIT_TEST(LongQueryTruncatedAtDebug) {
     constexpr size_t QUERY_TEXT_LIMIT = 6 * 1024;
 
-    TStringStream logStream;
+    TCapturedLog logStream;
     {
         TKikimrRunner kikimr(MakeStreamSettings(logStream));
         SetKqpRequestLevel(kikimr, NLog::EPriority::PRI_DEBUG);
@@ -579,7 +678,7 @@ Y_UNIT_TEST(LongQueryTruncatedAtDebug) {
             NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
-    const auto fullLog = logStream.Str();
+    const auto fullLog = logStream.Snapshot();
     const auto entries = CollectReqJson(fullLog);
     DumpEntries("LongQueryTruncatedAtDebug", entries, fullLog);
 
@@ -607,7 +706,7 @@ Y_UNIT_TEST(LongQueryTruncatedAtDebug) {
 }
 
 Y_UNIT_TEST(MetadataSystemUserSuccessSilentButFailureLogged) {
-    TStringStream logStream;
+    TCapturedLog logStream;
     {
         TKikimrRunner kikimr(MakeStreamSettings(logStream));
         SetKqpRequestLevel(kikimr, NLog::EPriority::PRI_DEBUG);
@@ -628,7 +727,7 @@ Y_UNIT_TEST(MetadataSystemUserSuccessSilentButFailureLogged) {
             NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         UNIT_ASSERT_C(control.IsSuccess(), control.GetIssues().ToString());
     }
-    const auto fullLog = logStream.Str();
+    const auto fullLog = logStream.Snapshot();
     const auto entries = CollectReqJson(fullLog);
     DumpEntries("MetadataSystemUserSuccessSilentButFailureLogged", entries, fullLog);
 
@@ -667,7 +766,7 @@ Y_UNIT_TEST(MetadataSystemUserSuccessSilentButFailureLogged) {
 // Streaming query over real tables must report results_size > 0 — bytes
 // pushed to the client are accounted, not just the empty ExecuteQuery payload.
 Y_UNIT_TEST(StreamingBigResultReportsResultsSize) {
-    TStringStream logStream;
+    TCapturedLog logStream;
     {
         TKikimrRunner kikimr(MakeStreamSettings(logStream));
         SetKqpRequestLevel(kikimr, NLog::EPriority::PRI_DEBUG);
@@ -684,7 +783,7 @@ Y_UNIT_TEST(StreamingBigResultReportsResultsSize) {
         auto streamPart = it.ReadNext().GetValueSync();
         UNIT_ASSERT_C(streamPart.IsSuccess(), streamPart.GetIssues().ToString());
     }
-    const auto fullLog = logStream.Str();
+    const auto fullLog = logStream.Snapshot();
     const auto entries = CollectReqJson(fullLog);
     DumpEntries("StreamingBigResultReportsResultsSize", entries, fullLog);
 

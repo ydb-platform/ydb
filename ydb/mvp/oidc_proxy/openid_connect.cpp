@@ -16,6 +16,8 @@
 
 #include <util/string/builder.h>
 #include <util/string/hex.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT EService::MVP
 namespace NMVP::NOIDC {
 
 TRestoreOidcContextResult::TRestoreOidcContextResult(const TStatus& status, const TContext& context)
@@ -67,6 +69,13 @@ void SetCORS(const NHttp::THttpIncomingRequestPtr& request, NHttp::THeadersBuild
     headers->Set("Access-Control-Expose-Headers", "traceresponse,X-Worker-Name,X-Request-Id");
     headers->Set("Access-Control-Allow-Methods", "OPTIONS,GET,POST,PUT,DELETE");
     headers->Set("Allow", "OPTIONS,GET,POST,PUT,DELETE");
+}
+
+NHttp::THttpOutgoingResponsePtr CreateOptionsResponse(const NHttp::THttpIncomingRequestPtr& request) {
+    NHttp::THeadersBuilder headers;
+    SetCORS(request, &headers);
+    SetRequestIdHeader(headers, CreateMvpLogContext(request).GetRequestId());
+    return request->CreateResponse("204", "No Content", headers);
 }
 
 TString HmacSHA256(TStringBuf key, TStringBuf data) {
@@ -261,7 +270,10 @@ TString DecodeToken(const TStringBuf& cookie) {
     try {
         Base64StrictDecode(cookie, token);
     } catch (std::exception& e) {
-        BLOG_D("Base64Decode " << NKikimr::MaskTicket(cookie) << " cookie: " << e.what());
+        YDB_LOG_DEBUG("Base64Decode",
+            {"logPrefix", GetLogPrefix()},
+            {"cookie", NKikimr::MaskTicket(cookie)},
+            {"ex", e.what()});
         token.clear();
     }
     return token;
@@ -273,7 +285,10 @@ TStringBuf GetCookie(const NHttp::TCookies& cookies, const TString& cookieName) 
     }
     TStringBuf cookieValue = cookies.Get(cookieName);
     if (!cookieValue.Empty()) {
-        BLOG_D("Using cookie (" << cookieName << ": " << NKikimr::MaskTicket(cookieValue) << ")");
+        YDB_LOG_DEBUG("Using cookie",
+            {"logPrefix", GetLogPrefix()},
+            {"cookieName", cookieName},
+            {"cookieValue", NKikimr::MaskTicket(cookieValue)});
     }
     return cookieValue;
 }
@@ -327,12 +342,15 @@ TString MakeXForwardedFor(const TProxiedRequestParams& params) {
 }
 
 NHttp::THttpOutgoingRequestPtr CreateProxiedRequest(const TProxiedRequestParams& params) {
-    auto outRequest = NHttp::THttpOutgoingRequest::CreateRequest(params.Request->Method, params.ProtectedPage.Url);
+    NHttp::THttpOutgoingRequestPtr outRequest = new NHttp::THttpOutgoingRequest(params.Request->Method, params.ProtectedPage.Url, "HTTP", "1.1");
     NHttp::THeaders headers(params.Request->Headers);
     for (const auto& header : params.Settings.REQUEST_HEADERS_WHITE_LIST) {
         if (headers.Has(header)) {
             outRequest->Set(header, headers.Get(header));
         }
+    }
+    if (!headers.Has("Accept")) {
+        outRequest->Set("Accept", "*/*");
     }
     outRequest->Set("Accept-Encoding", "deflate");
 

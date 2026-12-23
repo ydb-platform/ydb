@@ -36,13 +36,14 @@
 
 #include <library/cpp/streams/zstd/zstd.h>
 
-#include <library/cpp/yt/misc/global.h>
+#include <library/cpp/yt/misc/leaky_global.h>
 #include <library/cpp/yt/misc/range_formatters.h>
 
 #include <library/cpp/yt/string/string_builder.h>
 
 #include <util/stream/zlib.h>
 
+#include <util/system/file.h>
 #include <util/system/fs.h>
 #include <util/system/tempfile.h>
 
@@ -76,19 +77,21 @@ void WriteMessage(TTaggedPayloadWriter* writer, TStringBuf message)
 
 void WriteTag(TTaggedPayloadWriter* writer, TStringBuf key, TStringBuf value)
 {
-    writer->BeginTag(key)->AppendString(value);
-    writer->EndTag();
+    writer->AppendTag(key, [&] (TStringBuilderBase* builder) {
+        builder->AppendString(value);
+    });
 }
 
 void WriteWellKnownTag(TTaggedPayloadWriter* writer, TStringBuf key, TStringBuf value)
 {
-    writer->BeginWellKnownTag(key)->AppendString(value);
-    writer->EndTag();
+    writer->AppendWellKnownTag(key, [&] (TStringBuilderBase* builder) {
+        builder->AppendString(value);
+    });
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 
-YT_DEFINE_GLOBAL(NLogging::TLogger, Logger, "Test");
+YT_DEFINE_LEAKY_GLOBAL(NLogging::TLogger, Logger, "Test");
 
 std::string GenerateLogFileName()
 {
@@ -100,14 +103,17 @@ class TLoggingTestBase
 protected:
     const int DateLength = ToString("2014-04-24 23:41:09,804000").length();
 
-    IMapNodePtr DeserializeStructuredEvent(const std::string& source, ELogFormat format)
+    IMapNodePtr DeserializeStructuredEvent(
+        const std::string& source,
+        ELogFormat format,
+        TJsonFormatConfigPtr jsonConfig = nullptr)
     {
         switch (format) {
             case ELogFormat::Json: {
                 auto builder = CreateBuilderFromFactory(GetEphemeralNodeFactory());
                 builder->BeginTree();
                 TStringStream stream{TString(source)};
-                ParseJson(&stream, builder.get());
+                ParseJson(&stream, builder.get(), std::move(jsonConfig));
                 return builder->EndTree()->AsMap();
             }
             case ELogFormat::Yson: {
@@ -279,7 +285,7 @@ TEST_F(TLoggingTest, ReloadOnSighup)
 
     WaitForPredicate([&] {
         std::string message("Message1");
-        YT_LOG_INFO(message);
+        YT_TLOG_INFO(message);
         return CheckPlainTextLogFileContains(logFile.Name(), message);
     });
 
@@ -295,7 +301,7 @@ TEST_F(TLoggingTest, ReloadOnSighup)
 
     WaitForPredicate([&] {
         std::string message("Message2");
-        YT_LOG_INFO(message);
+        YT_TLOG_INFO(message);
         return CheckPlainTextLogFileContains(logFile.Name(), message);
     });
 
@@ -329,7 +335,7 @@ TEST_F(TLoggingTest, ReloadOnRename)
 
     WaitForPredicate([&] {
         std::string message("Message1");
-        YT_LOG_INFO(message);
+        YT_TLOG_INFO(message);
         return CheckPlainTextLogFileContains(logFile.Name(), message);
     });
 
@@ -341,7 +347,7 @@ TEST_F(TLoggingTest, ReloadOnRename)
 
     WaitForPredicate([&] {
         std::string message("Message2");
-        YT_LOG_INFO(message);
+        YT_TLOG_INFO(message);
         return CheckPlainTextLogFileContains(logFile.Name(), message);
     });
 
@@ -382,6 +388,80 @@ TEST_F(TLoggingTest, FileWriter)
         ExpectPlainTextEvent(lines[1]);
     }
 }
+
+#ifdef _linux_
+
+TEST_F(TLoggingTest, TryEvictPageCacheOnFileClose)
+{
+    const std::string message(60_KB, 'x');
+
+    for (auto compressionMethod : {
+        std::optional<ECompressionMethod>{},
+        std::optional<ECompressionMethod>{ECompressionMethod::Gzip},
+        std::optional<ECompressionMethod>{ECompressionMethod::Zstd},
+    }) {
+        SCOPED_TRACE(compressionMethod ? ToString(*compressionMethod) : "none");
+
+        TTempFile logFile(GenerateLogFileName());
+        TTempFile rotatedLogFile(logFile.Name() + ".1");
+        auto writerConfig = New<TFileLogWriterConfig>();
+        writerConfig->FileName = logFile.Name();
+        writerConfig->TryEvictPageCacheOnFileClose = true;
+        writerConfig->RotationPolicy->MaxSegmentSize = 1;
+        if (compressionMethod) {
+            writerConfig->EnableCompression = true;
+            writerConfig->CompressionMethod = *compressionMethod;
+        }
+
+        auto writer = CreateFileLogWriter(
+            std::make_unique<TPlainTextLogFormatter>(),
+            CreateDefaultSystemLogEventProvider(writerConfig),
+            "test_writer",
+            writerConfig,
+            this);
+
+        TFile cacheInspector(logFile.Name(), OpenExisting | RdWr | NoReadAhead);
+
+        TLogEvent event{
+            .Category = Logger().GetCategory(),
+            .Level = ELogLevel::Debug,
+            .Family = ELogFamily::PlainText,
+            .Payload = MakeTaggedPayloadFromMessage(message),
+            .ThreadId = 0xba,
+        };
+        writer->Write(event);
+        writer->Flush();
+        writer->Write(event);
+
+        cacheInspector.PrefetchCache();
+        ASSERT_GT(cacheInspector.CountCache(), 0);
+        writer->MaybeRotate();
+        i64 cachedAfterRotation = cacheInspector.CountCache();
+        ASSERT_GE(cachedAfterRotation, 0);
+        // Eviction is best effort, so compare with the underlying file operation.
+        cacheInspector.FlushCache();
+        cacheInspector.EvictCache();
+        i64 cachedAfterEviction = cacheInspector.CountCache();
+        ASSERT_GE(cachedAfterEviction, 0);
+        // Eviction is best effort: the writer's close-time eviction may be
+        // a no-op if kernel writeback is still in flight for the file's pages,
+        // so only require that our own eviction does not increase the cache.
+        EXPECT_LE(cachedAfterEviction, cachedAfterRotation);
+
+        auto lines = ReadPlainTextEvents(rotatedLogFile.Name(), compressionMethod);
+        ASSERT_EQ(2, std::ssize(lines));
+        for (const auto& line : lines) {
+            EXPECT_EQ(
+                Format("\tD\t%v\t%v\t%v\t\t\n",
+                    Logger().GetCategory()->Name,
+                    message,
+                    "ba"),
+                line.substr(DateLength));
+        }
+    }
+}
+
+#endif
 
 TEST_F(TLoggingTest, GzipCompression)
 {
@@ -503,9 +583,9 @@ TEST_F(TLoggingTest, LogManager)
         };
     })", errorFile.Name(), infoFile.Name()));
 
-    YT_LOG_DEBUG("Debug message");
-    YT_LOG_INFO("Info message");
-    YT_LOG_ERROR("Error message");
+    YT_TLOG_DEBUG("Debug message");
+    YT_TLOG_INFO("Info message");
+    YT_TLOG_ERROR("Error message");
 
     TLogManager::Get()->Synchronize();
 
@@ -539,11 +619,11 @@ TEST_F(TLoggingTest, ThreadMinLogLevel)
         };
     })", debugFile.Name()));
 
-    YT_LOG_DEBUG("Debug message 1");
+    YT_TLOG_DEBUG("Debug message 1");
 
     SetThreadMinLogLevel(ELogLevel::Info);
-    YT_LOG_DEBUG("Debug message 2");
-    YT_LOG_INFO("Info message 1");
+    YT_TLOG_DEBUG("Debug message 2");
+    YT_TLOG_INFO("Info message 1");
 
     TLogManager::Get()->Synchronize();
 
@@ -562,6 +642,7 @@ TEST_F(TLoggingTest, PlainTextLoggingStructuredFormatter)
         .Payload = MakeTaggedPayloadFromMessage("test_message"),
         .FiberId = 31,
         .TraceId = TTraceId(1, 2, 3, 4),
+        .SpanId = 0x1234abcd,
         .SourceFile = "a/b.cpp",
         .SourceLine = 123,
     };
@@ -592,6 +673,7 @@ TEST_F(TLoggingTest, PlainTextLoggingStructuredFormatter)
             EXPECT_EQ(message->GetChildOrThrow("category")->AsString()->GetValue(), Logger().GetCategory()->Name);
             EXPECT_EQ(message->GetChildOrThrow("fiber_id")->AsString()->GetValue(), "1f");
             EXPECT_EQ(message->GetChildOrThrow("trace_id")->AsString()->GetValue(), "4-3-2-1");
+            EXPECT_EQ(message->FindChild("span_id"), nullptr);
 
             if (enableSourceLocation) {
                 EXPECT_EQ(message->GetChildOrThrow("source_file")->AsString()->GetValue(), "b.cpp:123");
@@ -599,6 +681,42 @@ TEST_F(TLoggingTest, PlainTextLoggingStructuredFormatter)
                 EXPECT_EQ(message->FindChild("source_file"), nullptr);
             }
         }
+    }
+}
+
+TEST_F(TLoggingTest, StructuredFormatterSpanIdField)
+{
+    TLogEvent event{
+        .Category = Logger().GetCategory(),
+        .Level = ELogLevel::Debug,
+        .Family = ELogFamily::PlainText,
+        .Payload = MakeTaggedPayloadFromMessage("test_message"),
+        .TraceId = TTraceId(1, 2, 3, 4),
+        .SpanId = 0x1234abcd,
+    };
+
+    for (auto format : {ELogFormat::Yson, ELogFormat::Json}) {
+        TTempFile logFile(GenerateLogFileName());
+
+        auto writerConfig = New<TFileLogWriterConfig>();
+        writerConfig->FileName = logFile.Name();
+
+        auto writer = CreateFileLogWriter(
+            std::make_unique<TStructuredLogFormatter>(TStructuredLogFormatterOptions{.Format = format, .EnableSpanIdField = true}),
+            CreateDefaultSystemLogEventProvider(writerConfig),
+            "test_writer",
+            writerConfig,
+            this);
+
+        WriteEvent(writer, event);
+        TLogManager::Get()->Synchronize();
+
+        auto lines = ReadPlainTextEvents(logFile.Name());
+        EXPECT_EQ(1, std::ssize(lines));
+
+        auto message = DeserializeStructuredEvent(lines[0], format);
+        EXPECT_EQ(message->GetChildOrThrow("trace_id")->AsString()->GetValue(), "4-3-2-1");
+        EXPECT_EQ(message->GetChildOrThrow("span_id")->AsString()->GetValue(), "000000001234abcd");
     }
 }
 
@@ -613,6 +731,7 @@ TEST_F(TLoggingTest, StructuredLogging)
             .Finish()),
         .FiberId = 31,
         .TraceId = TTraceId(1, 2, 3, 4),
+        .SpanId = 0x1234abcd,
     };
 
     for (auto format : {ELogFormat::Yson, ELogFormat::Json}) {
@@ -641,6 +760,7 @@ TEST_F(TLoggingTest, StructuredLogging)
 
         EXPECT_EQ(message->FindChild("fiber_id"), nullptr);
         EXPECT_EQ(message->FindChild("trace_id"), nullptr);
+        EXPECT_EQ(message->FindChild("span_id"), nullptr);
     }
 }
 
@@ -675,6 +795,46 @@ TEST_F(TLoggingTest, StructuredLoggingBinaryYson)
     EXPECT_EQ(message->GetChildOrThrow("number")->AsInt64()->GetValue(), 1'000'000);
     EXPECT_EQ(message->GetChildOrThrow("level")->AsString()->GetValue(), "info");
     EXPECT_EQ(message->GetChildOrThrow("category")->AsString()->GetValue(), Logger().GetCategory()->Name);
+}
+
+TEST_F(TLoggingTest, StructuredLogBatcherRolloverAndFinalTail)
+{
+    TTempFile logFile(GenerateLogFileName());
+    Configure(Format(R"({
+        rules = [
+            {
+                min_level = info;
+                writers = [ test ];
+            };
+        ];
+        writers = {
+            test = {
+                format = yson;
+                file_name = "%v";
+                type = "file";
+            };
+        };
+    })", logFile.Name()));
+
+    {
+        TStructuredLogBatcher batcher(Logger(), 1);
+        batcher.AddItemFluently().Value(11);
+        batcher.AddItemFluently().Value(22);
+
+        TLogManager::Get()->Synchronize();
+
+        auto lines = ReadPlainTextEvents(logFile.Name());
+        ASSERT_EQ(1, std::ssize(lines));
+        auto event = DeserializeStructuredEvent(lines[0], ELogFormat::Yson);
+        EXPECT_EQ(ConvertTo<std::vector<int>>(event->GetChildOrThrow("batch")), std::vector<int>{11});
+    }
+
+    TLogManager::Get()->Synchronize();
+
+    auto lines = ReadPlainTextEvents(logFile.Name());
+    ASSERT_EQ(2, std::ssize(lines));
+    auto event = DeserializeStructuredEvent(lines[1], ELogFormat::Yson);
+    EXPECT_EQ(ConvertTo<std::vector<int>>(event->GetChildOrThrow("batch")), std::vector<int>{22});
 }
 
 TEST_F(TLoggingTest, SlogMacroLogging)
@@ -835,6 +995,62 @@ TEST_F(TLoggingTest, StructuredLoggingJsonFormat)
     EXPECT_EQ(message->GetChildOrThrow("long_string_value")->AsString()->GetValue(), longStringPrefix);
     EXPECT_EQ(message->GetChildOrThrow("level")->AsString()->GetValue(), FormatEnum(ELogLevel::Debug));
     EXPECT_EQ(message->GetChildOrThrow("category")->AsString()->GetValue(), Logger().GetCategory()->Name);
+}
+
+TEST_F(TLoggingTest, ReplaceInvalidUtf8InJsonLog)
+{
+    auto jsonFormat = ConvertTo<TJsonFormatConfigPtr>(TYsonStringBuf(R"({
+        encode_utf8 = %false;
+        replace_invalid_utf8 = %true;
+    })"));
+
+    TTempFile logFile(GenerateLogFileName());
+
+    auto writerConfig = New<TFileLogWriterConfig>();
+    writerConfig->FileName = logFile.Name();
+    writerConfig->Format = ELogFormat::Json;
+
+    auto writer = CreateFileLogWriter(
+        std::make_unique<TStructuredLogFormatter>(TStructuredLogFormatterOptions{
+            .Format = ELogFormat::Json,
+            .JsonFormat = jsonFormat,
+        }),
+        CreateDefaultSystemLogEventProvider(writerConfig),
+        "test_writer",
+        writerConfig,
+        this);
+
+    constexpr TStringBuf malformedMessage = "до\xff\xc0\xafпосле";
+
+    for (TStringBuf message : {TStringBuf("before"), malformedMessage, TStringBuf("after")}) {
+        auto payload = BuildYsonStringFluently<EYsonType::MapFragment>()
+            .Item("message").Value(message)
+            .DoIf(
+                message == malformedMessage,
+                [] (auto fluent) {
+                    fluent.Item("truncated").Value("value\xf0\x9f");
+                })
+            .Finish();
+        const TLogEvent event{
+            .Category = Logger().GetCategory(),
+            .Level = ELogLevel::Debug,
+            .Family = ELogFamily::Structured,
+            .Payload = MakeStructuredPayloadFromYson(payload),
+        };
+        WriteEvent(writer, event);
+    }
+
+    TLogManager::Get()->Synchronize();
+
+    auto lines = ReadPlainTextEvents(logFile.Name());
+    ASSERT_EQ(3, std::ssize(lines));
+    auto before = DeserializeStructuredEvent(lines[0], ELogFormat::Json, jsonFormat);
+    auto repaired = DeserializeStructuredEvent(lines[1], ELogFormat::Json, jsonFormat);
+    auto after = DeserializeStructuredEvent(lines[2], ELogFormat::Json, jsonFormat);
+    EXPECT_EQ("before", before->GetChildOrThrow("message")->AsString()->GetValue());
+    EXPECT_EQ("до���после", repaired->GetChildOrThrow("message")->AsString()->GetValue());
+    EXPECT_EQ("value��", repaired->GetChildOrThrow("truncated")->AsString()->GetValue());
+    EXPECT_EQ("after", after->GetChildOrThrow("message")->AsString()->GetValue());
 }
 
 TEST_F(TLoggingTest, StructuredLoggingWithLoggerTags)
@@ -1078,27 +1294,27 @@ TEST_F(TLoggingTest, WithMinLevel)
     {
         auto Logger = TLogger("Test").WithMinLevel(ELogLevel::Trace);
 
-        YT_LOG_TRACE("Message 1");
-        YT_LOG_DEBUG("Message 2");
-        YT_LOG_INFO("Message 3");
+        YT_TLOG_TRACE("Message 1");
+        YT_TLOG_DEBUG("Message 2");
+        YT_TLOG_INFO("Message 3");
         ASSERT_EQ(getNewLogLinesCount(), 3);
     }
 
     {
         auto Logger = TLogger("Test").WithMinLevel(ELogLevel::Debug);
 
-        YT_LOG_TRACE("Message 4");
-        YT_LOG_DEBUG("Message 5");
-        YT_LOG_INFO("Message 6");
+        YT_TLOG_TRACE("Message 4");
+        YT_TLOG_DEBUG("Message 5");
+        YT_TLOG_INFO("Message 6");
         ASSERT_EQ(getNewLogLinesCount(), 2);
     }
 
     {
         auto Logger = TLogger("Test").WithMinLevel(ELogLevel::Info);
 
-        YT_LOG_TRACE("Message 7");
-        YT_LOG_DEBUG("Message 8");
-        YT_LOG_INFO("Message 9");
+        YT_TLOG_TRACE("Message 7");
+        YT_TLOG_DEBUG("Message 8");
+        YT_TLOG_INFO("Message 9");
         ASSERT_EQ(getNewLogLinesCount(), 1);
     }
 }
@@ -1172,7 +1388,7 @@ TEST_P(TBuiltinRotationTest, All)
         Cerr << "[RotationTest] Waiting for message in file (Iter: " << index << ")" << Endl;
         // Wait until the message hits the file.
         WaitForPredicate([&] {
-            YT_LOG_INFO(message);
+            YT_TLOG_INFO(message);
             auto files = ListLogFiles(logFileNamePrefix, useTimestampSuffix, useLogrotateCompatibleTimestampSuffix);
             if (files.empty()) {
                 return false;
@@ -1441,15 +1657,16 @@ TEST_F(TLoggingTest, LogFatalIsSafe)
         };
     })", logFile.Name()));
 
-    YT_LOG_INFO("Info message");
+    YT_TLOG_INFO("Info message");
 
     struct TCoreDumper
         : public ICoreDumper
     {
         bool SafeCoreDumped = false;
 
-        // TODO(babenko): migrate to std::string
-        TCoreDump WriteCoreDump(const std::vector<TString>& /*notes*/, const TString& /*reason*/) override
+        TCoreDump WriteCoreDump(
+            const std::vector<std::string>& /*notes*/,
+            TStringBuf /*reason*/) override
         {
             SafeCoreDumped = true;
             return TCoreDump{
@@ -1482,6 +1699,20 @@ TEST_F(TLoggingTest, LogFatalIsSafe)
 
     EXPECT_THAT(*exceptionExpression, testing::HasSubstr("YT_LOG_FATAL(Fatal message)"));
     EXPECT_TRUE(coreDumper->SafeCoreDumped);
+
+    // The trap text carries the tags as well.
+    exceptionExpression.reset();
+
+    try {
+        YT_TLOG_FATAL("Fatal message")
+            .With("Arg1", 1);
+    } catch (const TAssertionFailedException& ex) {
+        exceptionExpression = ex.GetExpression();
+    }
+
+    ASSERT_TRUE(exceptionExpression.has_value());
+
+    EXPECT_THAT(*exceptionExpression, testing::HasSubstr("YT_LOG_FATAL(Fatal message (Arg1: 1))"));
 }
 
 // Windows does not support request tracing for now.
@@ -1512,12 +1743,12 @@ TEST_F(TLoggingTest, SupressedRequests)
         traceContext->SetRequestId(requestId);
         NTracing::TTraceContextGuard guard(traceContext);
 
-        YT_LOG_INFO("Traced message");
+        YT_TLOG_INFO("Traced message");
 
         TLogManager::Get()->SuppressRequest(requestId);
     }
 
-    YT_LOG_INFO("Info message");
+    YT_TLOG_INFO("Info message");
 
     TLogManager::Get()->Synchronize();
 
@@ -1547,9 +1778,9 @@ TEST_F(TLoggingTest, SuppressedMessages)
         suppressed_messages = ["Suppressed message"];
     })", logFile.Name()));
 
-    YT_LOG_INFO("Suppressed message 1");
-    YT_LOG_INFO("Suppressed message 2");
-    YT_LOG_INFO("Good message");
+    YT_TLOG_INFO("Suppressed message 1");
+    YT_TLOG_INFO("Suppressed message 2");
+    YT_TLOG_INFO("Good message");
 
     TLogManager::Get()->Synchronize();
 
@@ -1580,9 +1811,9 @@ TEST_F(TLoggingTest, MessageLevelOverride)
         };
     })", logFile.Name()));
 
-    YT_LOG_INFO("Overridden message 1");
-    YT_LOG_TRACE("Overridden message 2");
-    YT_LOG_INFO("Good message");
+    YT_TLOG_INFO("Overridden message 1");
+    YT_TLOG_TRACE("Overridden message 2");
+    YT_TLOG_INFO("Good message");
 
     TLogManager::Get()->Synchronize();
 
@@ -1609,8 +1840,9 @@ TEST_P(TLoggingTagsTest, All)
     auto expected = std::get<4>(GetParam());
 
     auto loggingContext = NLogging::GetLoggingContext();
+    auto traceTags = TLoggingTagList().With("TraceContextTag", 1);
     if (hasTraceContext) {
-        loggingContext.TraceLoggingTag = "TraceContextTag: 1";
+        loggingContext.TraceLoggingTags = NLogging::AsView(traceTags.GetPayload());
     }
 
     auto logger = TLogger("Test");
@@ -1699,7 +1931,8 @@ protected:
     void LogLongMessages()
     {
         for (int i = 0; i < N; ++i) {
-            YT_LOG_INFO("%v", TRange(Chunks_.data(), Chunks_.data() + i));
+            YT_TLOG_INFO("Long message")
+                .With("Chunks", TRange(Chunks_.data(), Chunks_.data() + i));
         }
     }
 
@@ -1898,6 +2131,38 @@ TEST_F(TCustomWriterTest, WriterConfigValidation)
         "Expected >= 0, found -10");
 }
 
+TEST_F(TCustomWriterTest, UnknownWriterInDynamicRule)
+{
+    auto config = ConvertTo<TLogManagerConfigPtr>(TYsonString(Format(R"({
+        rules = [{min_level = info; writers = [custom];}];
+        writers = {custom = {type = "%v"; padding = 0;};};
+    })", CustomWriterType)));
+    auto* logManager = TLogManager::Get();
+    auto dynamicConfig = New<TLogManagerDynamicConfig>();
+    auto unknownWriterRule = New<TRuleConfig>();
+    unknownWriterRule->Writers = {"debug"};
+    auto mixedWriterRule = New<TRuleConfig>();
+    mixedWriterRule->Writers = {"custom", "debug"};
+    mixedWriterRule->MaxLevel = ELogLevel::Debug;
+    dynamicConfig->Rules = std::vector<TRuleConfigPtr>{
+        unknownWriterRule,
+        mixedWriterRule,
+        config->Rules.front(),
+    };
+    logManager->Configure(config->ApplyDynamic(dynamicConfig), /*sync*/ true);
+    auto writer = WriterFactory_->GetWriter();
+
+    SetThreadMinLogLevel(ELogLevel::Minimum);
+    YT_TLOG_DEBUG("Valid writer in a mixed rule still works");
+    YT_TLOG_INFO("Valid logging rule still works");
+    logManager->Synchronize();
+
+    const auto& messages = writer->GetMessages();
+    ASSERT_EQ(2, std::ssize(messages));
+    EXPECT_EQ("Valid writer in a mixed rule still works", messages[0]);
+    EXPECT_EQ("Valid logging rule still works", messages[1]);
+}
+
 TEST_F(TCustomWriterTest, Write)
 {
     Configure(Format(R"({
@@ -1915,9 +2180,9 @@ TEST_F(TCustomWriterTest, Write)
         };
     })", CustomWriterType));
 
-    YT_LOG_INFO("first");
-    YT_LOG_INFO("second");
-    YT_LOG_INFO("third");
+    YT_TLOG_INFO("first");
+    YT_TLOG_INFO("second");
+    YT_TLOG_INFO("third");
 
     TLogManager::Get()->Synchronize();
 

@@ -12,7 +12,7 @@
 #include <ydb/core/tx/tx_proxy/mon.h>
 
 #include <yql/essentials/minikql/aligned_page_pool.h>
-#include <ydb/library/yql/dq/actors/spilling/spilling_counters.h>
+#include <ydb/library/yql/dq/actors/spilling/counters/spilling_counters.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
 #include <util/system/spinlock.h>
@@ -103,8 +103,7 @@ protected:
     void ReportCompileRequestRejected();
     void ReportCompileRequestTimeout();
     void ReportCompileDurations(TDuration duration, TDuration cpuTime);
-    void ReportCompileEnforceConfigSuccess();
-    void ReportCompileEnforceConfigFailed();
+    void ReportGenericPlanHit();
     void ReportCompileNewRBOSuccess();
     void ReportCompileNewRBOFailed();
     void ReportRecompileRequestGet();
@@ -130,7 +129,6 @@ protected:
     ::NMonitoring::TDynamicCounters::TCounterPtr ParametersBytes;
     ::NMonitoring::TDynamicCounters::TCounterPtr YdbParametersBytes;
 
-    ::NMonitoring::TDynamicCounters::TCounterPtr SqlV0Translations;
     ::NMonitoring::TDynamicCounters::TCounterPtr SqlV1Translations;
     ::NMonitoring::TDynamicCounters::TCounterPtr SqlUnknownTranslations;
 
@@ -204,6 +202,7 @@ protected:
 
     // Compile service
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueryCacheHits;
+    ::NMonitoring::TDynamicCounters::TCounterPtr GenericPlanHits;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueryCacheMisses;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileRequestsCompile;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileRequestsGet;
@@ -214,10 +213,13 @@ protected:
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileTotal;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileErrors;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileActive;
-    ::NMonitoring::TDynamicCounters::TCounterPtr CompileEnforceConfigSuccess;
-    ::NMonitoring::TDynamicCounters::TCounterPtr CompileEnforceConfigFailed;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileNewRBOSuccess;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileNewRBOFailed;
+    // Attempts count compile actors given an input graph. A fallback or interruption can leave
+    // the attempt without a resumed plan or an explicit rejection by RBO.
+    ::NMonitoring::TDynamicCounters::TCounterPtr PreCboGraphAttempts;
+    ::NMonitoring::TDynamicCounters::TCounterPtr PreCboGraphResumed;
+    ::NMonitoring::TDynamicCounters::TCounterPtr PreCboGraphRejected;
     NMonitoring::THistogramPtr CompileCpuTime;
     NMonitoring::THistogramPtr YdbCompileDuration;
 };
@@ -345,12 +347,16 @@ public:
     void ReportCompileRequestRejected(TKqpDbCountersPtr dbCounters);
     void ReportCompileRequestTimeout(TKqpDbCountersPtr dbCounters);
     void ReportCompileDurations(TKqpDbCountersPtr dbCounters, TDuration duration, TDuration cpuTime);
-    void ReportCompileEnforceConfigSuccess(TKqpDbCountersPtr dbCounters);
-    void ReportCompileEnforceConfigFailed(TKqpDbCountersPtr dbCounters);
+    void ReportGenericPlanHit(TKqpDbCountersPtr dbCounters);
     void ReportCompileNewRBOSuccess(TKqpDbCountersPtr dbCounters);
     void ReportCompileNewRBOFailed(TKqpDbCountersPtr dbCounters);
+    void ReportPreCboGraphAttempt(const TKqpDbCountersPtr& dbCounters);
+    void ReportPreCboGraphResumed(const TKqpDbCountersPtr& dbCounters);
+    void ReportPreCboGraphRejected(const TKqpDbCountersPtr& dbCounters);
     void ReportRecompileRequestGet(TKqpDbCountersPtr dbCounters);
     void ReportCompileQueueWaitTime(const TDuration& duration);
+    void ReportColumnExpressionValidationQueueWaitTime(const TDuration& duration);
+    void ReportColumnExpressionValidationStatus(Ydb::StatusIds::StatusCode status);
 
     const ::NMonitoring::TDynamicCounters::TCounterPtr RecompileRequestGet() const;
     ::NMonitoring::TDynamicCounterPtr GetRootCounters() const;
@@ -385,11 +391,36 @@ public:
     ::NMonitoring::TDynamicCounters::TCounterPtr DataShardTxReplySizeExceededError;
 
     // Compile service
+    struct TPeepholeCacheCounters {
+        using TCounterPtr = ::NMonitoring::TDynamicCounters::TCounterPtr;
+        TCounterPtr Hits;
+        TCounterPtr Misses;
+        TCounterPtr Bytes;
+        TCounterPtr Entries;
+        TCounterPtr Evictions;
+        TCounterPtr RejectedTooLarge;
+    };
+    TPeepholeCacheCounters PeepholeCache;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueryCacheSize;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueryCacheBytes;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueryCacheEvicted;
+    ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueryCacheVersion;
+    ::NMonitoring::TDynamicCounters::TCounterPtr PreCboGraphEnabled;
+    ::NMonitoring::TDynamicCounters::TCounterPtr PreCboGraphs;
+    ::NMonitoring::TDynamicCounters::TCounterPtr PreCboGraphBytes;
+    ::NMonitoring::TDynamicCounters::TCounterPtr PreCboGraphBudgetBytes;
+    ::NMonitoring::TDynamicCounters::TCounterPtr PreCboGraphStored;
+    ::NMonitoring::TDynamicCounters::TCounterPtr PreCboGraphBudgetRejected;
+    ::NMonitoring::THistogramPtr PreCboGraphDuration;
+    ::NMonitoring::THistogramPtr WithoutPreCboGraphDuration;
+    ::NMonitoring::TDynamicCounters::TCounterPtr PreCboGraphCpuTimeUs;
+    ::NMonitoring::TDynamicCounters::TCounterPtr WithoutPreCboGraphCpuTimeUs;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueueSize;
     ::NMonitoring::THistogramPtr CompileQueueWaitTime;
+    ::NMonitoring::TDynamicCounters::TCounterPtr ColumnExpressionValidationQueueSize;
+    ::NMonitoring::THistogramPtr ColumnExpressionValidationQueueWaitTime;
+    ::NMonitoring::TDynamicCounters::TCounterPtr ColumnExpressionValidationRejected;
+    ::NMonitoring::TDynamicCounters::TCounterPtr ColumnExpressionValidationTimeout;
 
     // Warmup
     ::NMonitoring::TDynamicCounters::TCounterPtr WarmupQueriesFetched;
@@ -414,12 +445,21 @@ public:
     ::NMonitoring::TDynamicCounters::TCounterPtr RmMemory;
     ::NMonitoring::TDynamicCounters::TCounterPtr RmExternalMemory;
     ::NMonitoring::TDynamicCounters::TCounterPtr RmNotEnoughMemory;
+    ::NMonitoring::TDynamicCounters::TCounterPtr RmOptionalMemoryRefused; // optional Memory refused at the spilling threshold
     ::NMonitoring::TDynamicCounters::TCounterPtr RmNotEnoughComputeActors;
     ::NMonitoring::TDynamicCounters::TCounterPtr RmExtraMemAllocs;
     ::NMonitoring::TDynamicCounters::TCounterPtr RmOnStartAllocs;
     ::NMonitoring::TDynamicCounters::TCounterPtr RmExtraMemFree;
     ::NMonitoring::TDynamicCounters::TCounterPtr RmOnCompleteFree;
     ::NMonitoring::TDynamicCounters::TCounterPtr RmInternalError;
+    // Memory arena (see TKqpResourceManager::ResizeArenaLocked)
+    ::NMonitoring::TDynamicCounters::TCounterPtr RmArenaSize;
+    ::NMonitoring::TDynamicCounters::TCounterPtr RmArenaUsed;
+    ::NMonitoring::TDynamicCounters::TCounterPtr RmArenaDeficit;
+    ::NMonitoring::TDynamicCounters::TCounterPtr RmArenaGrows;
+    ::NMonitoring::TDynamicCounters::TCounterPtr RmArenaShrinks;
+    ::NMonitoring::TDynamicCounters::TCounterPtr RmArenaGrowFailures;
+    ::NMonitoring::TDynamicCounters::TCounterPtr RmArenaBurstGrows; // growth rounds made by AllocateResources itself
     NMonitoring::THistogramPtr RmSnapshotLatency;
     NMonitoring::THistogramPtr NodeServiceStartEventDelivery;
     NMonitoring::THistogramPtr NodeServiceProcessTime;
@@ -449,6 +489,9 @@ public:
     ::NMonitoring::TDynamicCounters::TCounterPtr StreamLookupIteratorTotalQuotaBytesInFlight;
     ::NMonitoring::TDynamicCounters::TCounterPtr StreamLookupIteratorTotalQuotaBytesExceeded;
     ::NMonitoring::TDynamicCounters::TCounterPtr IteratorDeliveryProblems;
+    ::NMonitoring::TDynamicCounters::TCounterPtr VectorScoreRows;
+    ::NMonitoring::TDynamicCounters::TCounterPtr VectorScoreEmbeddingPayloadBytes;
+    ::NMonitoring::TDynamicCounters::TCounterPtr VectorScoreOmittedRows;
 
     // Lock counters
     ::NMonitoring::TDynamicCounters::TCounterPtr SentLocks;
@@ -471,6 +514,9 @@ public:
 
     ::NMonitoring::TDynamicCounters::TCounterPtr WriteActorWriteOnlyOperations;
     ::NMonitoring::TDynamicCounters::TCounterPtr WriteActorReadWriteOperations;
+
+    ::NMonitoring::TDynamicCounters::TCounterPtr WriteActorLocalShardWrites;
+    ::NMonitoring::TDynamicCounters::TCounterPtr WriteActorRemoteShardWrites;
 
     ::NMonitoring::TDynamicCounters::TCounterPtr BufferActorFlushes;
     ::NMonitoring::TDynamicCounters::TCounterPtr BufferActorImmediateCommits;

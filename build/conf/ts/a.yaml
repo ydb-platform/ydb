@@ -1,5 +1,5 @@
 service: frontend_build_platform
-title: Frontend build platform build/conf/ts
+title: ts conf
 
 arcanum:
   review:
@@ -21,12 +21,15 @@ arcanum:
           - name: fbp_team
             assign: 999
             ship: 0
+            ignore_self_ship: false
       # Если изменения от кого-то стороннего, то ревью на FBP
       - authors: "!ya_make:developer"
         reviewers:
           name: fbp_team
           assign: 999
           ship: 1
+          neuroship: allow
+          ignore_self_ship: false
 
 
 ci:

@@ -3,6 +3,11 @@
 #include "setup_sys_locks.h"
 
 #include <ydb/library/actors/async/continuation.h>
+#include <ydb/library/wilson_ids/wilson.h>
+
+#include <util/generic/size_literals.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
 namespace NKikimr::NDataShard {
 
@@ -19,8 +24,9 @@ class TDataShard::TTxLockRows
     : public NTabletFlatExecutor::ITransaction
 {
 public:
-    TTxLockRows(TAsyncContinuation<void> continuation, std::function<ETxLockRows(TTransactionContext&)> lambda)
-        : Continuation(std::move(continuation))
+    TTxLockRows(NWilson::TTraceId traceId, TAsyncContinuation<void> continuation, std::function<ETxLockRows(TTransactionContext&)> lambda)
+        : ITransaction(std::move(traceId))
+        , Continuation(std::move(continuation))
         , Lambda(std::move(lambda))
     {}
 
@@ -56,9 +62,9 @@ public:
     }
 
     template<class TCallback>
-    static async<void> Run(TDataShard* self, const TCallback& callback) {
+    static async<void> Run(TDataShard* self, NWilson::TTraceId traceId, const TCallback& callback) {
         co_await WithAsyncContinuation<void>([&](TAsyncContinuation<void> continuation) {
-            self->Execute(new TTxLockRows(std::move(continuation), [&callback](TTransactionContext& txc) {
+            self->Execute(new TTxLockRows(std::move(traceId), std::move(continuation), [&callback](TTransactionContext& txc) {
                 return callback(txc);
             }));
         });
@@ -76,19 +82,28 @@ public:
     // If we have to wait for another lock to be released, ignore them, the conflicts will be
     // re-checked when we retry.
     TVector<ui64> ReadConflicts;
+    const ui64 LockId;
+    // Set when we skip an uncommitted delta written by our own lock. This may happen
+    // when earlier in this transaction we wrote a key without acquiring pessimistic
+    // locks first (e.g. writes with KqpDisablePessimisticLocks pragma). Such keys
+    // must not be treated as absent when skipping absent rows.
+    bool OwnUncommitted = false;
 
-    TLockRowsTxObserver(TDataShard& self)
-        : Self(self)
+    TLockRowsTxObserver(TDataShard& self, ui64 lockId)
+        : LockId(lockId)
+        , Self(self)
     {}
 
     void OnSkipUncommitted(ui64 txId) override {
         if (auto* info = Self.GetVolatileTxManager().FindByCommitTxId(txId)) {
             if (info->State != EVolatileTxState::Aborting) {
                 VolatileVersion = Max(VolatileVersion, info->Version);
-                Self.SysLocksTable().AddVolatileDependency(txId);
+                Self.SysLocksTable().AddVolatileDependency(info->TxId);
             }
-        } else {
+        } else if (txId != LockId) {
             ReadConflicts.push_back(txId);
+        } else {
+            OwnUncommitted = true;
         }
     }
 
@@ -225,9 +240,15 @@ bool TDataShard::CheckLockRowsReject(TLockRowsRequestState& state) {
 }
 
 TLockInfo::TPtr TDataShard::FindValidLockOwner(ui64 lockId) {
+    // TEvLockRows uses this for single-row and MultiTxId owners when deciding
+    // whether a conflicting lock requires waiting or prevents a lock upgrade.
     auto lock = SysLocksTable().GetRawLock(lockId);
     if (!lock) {
-        // When lock is removed it implicitly unlocks all locks
+        // When lock is removed it implicitly unlocks all locks.
+        return nullptr;
+    }
+    if (lock->IsTrackingOnly()) {
+        // A tracking record cannot own local row locks.
         return nullptr;
     }
 
@@ -247,14 +268,31 @@ TLockInfo::TPtr TDataShard::FindValidLockOwner(ui64 lockId) {
 
 void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr ev) {
     auto* msg = ev->Get();
-    LOG_TRACE_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD,
-        "Handle TEvLockRows: at tablet# " << TabletID()
-        << ", sender: " << ev->Sender
-        << ", RequestId: " << msg->Record.GetRequestId()
-        << ", LockId: " << msg->Record.GetLockId()
-        << ", LockNode: " << msg->Record.GetLockNodeId());
+    YDB_LOG_TRACE("Handle TEvLockRows",
+        {"tabletId", TabletID()},
+        {"sender", ev->Sender},
+        {"requestId", msg->Record.GetRequestId()},
+        {"lockId", msg->Record.GetLockId()},
+        {"lockNode", msg->Record.GetLockNodeId()});
 
     TLockRowsRequestId requestId(ev->Sender, msg->Record.GetRequestId());
+    NWilson::TSpan lockSpan(TWilsonTablet::TabletTopLevel, std::move(ev->TraceId), "Datashard.LockRows", NWilson::EFlags::AUTO_END);
+    if (lockSpan) {
+        lockSpan.Attribute("Shard", std::to_string(TabletID()));
+        lockSpan.Attribute("ydb.request_id", static_cast<i64>(requestId.RequestId));
+    }
+
+    auto sendResult = [&](std::unique_ptr<NEvents::TDataEvents::TEvLockRowsResult> result) {
+        if (lockSpan) {
+            const auto status = result->Record.GetStatus();
+            if (status == NKikimrDataEvents::TEvLockRowsResult::STATUS_SUCCESS) {
+                lockSpan.EndOk();
+            } else {
+                lockSpan.EndError(NKikimrDataEvents::TEvLockRowsResult::EStatus_Name(status));
+            }
+        }
+        Send(ev->Sender, result.release(), 0, ev->Cookie, lockSpan.GetTraceId());
+    };
 
     auto makeError = [&](NKikimrDataEvents::TEvLockRowsResult::EStatus status, TString errorMsg) {
         return std::make_unique<NEvents::TDataEvents::TEvLockRowsResult>(
@@ -262,7 +300,7 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
     };
 
     auto sendError = [&](NKikimrDataEvents::TEvLockRowsResult::EStatus status, TString errorMsg) {
-        Send(ev->Sender, makeError(status, std::move(errorMsg)).release(), 0, ev->Cookie);
+        sendResult(makeError(status, std::move(errorMsg)));
     };
 
     if (auto it = LockRowsRequests.find(requestId); it != LockRowsRequests.end()) {
@@ -369,7 +407,9 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
     // Make sure we send any pending result before going away
     Y_DEFER {
         if (state.Result && TlsActivationContext) {
-            Send(ev->Sender, state.Result.release(), 0, ev->Cookie);
+            sendResult(std::move(state.Result));
+        } else if (lockSpan) {
+            lockSpan.EndError("Cancelled");
         }
     };
 
@@ -416,12 +456,7 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
         setWaiting(true);
         const auto& protoSnapshot = msg->Record.GetSnapshot();
         snapshot = TRowVersion(protoSnapshot.GetStep(), protoSnapshot.GetTxId());
-        bool success = co_await Pipeline.WaitForSnapshot(snapshot);
-        if (!success) {
-            sendError(NKikimrDataEvents::TEvLockRowsResult::STATUS_OVERLOADED, TStringBuilder()
-                << "Shard " << TabletID() << " has too many concurrent requests");
-            co_return;
-        }
+        co_await Pipeline.WaitForSnapshot(snapshot);
     }
 
     setWaiting(false);
@@ -508,8 +543,12 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
         auto existingLockId = protoLock.GetLockId();
         auto existingLock = SysLocksTable().GetRawLock(existingLockId);
 
+        // ExistingLocks are previously acquired logical locks. TrackingOnly
+        // only tracks transaction lifetime, so it cannot validate that promise.
+        // Report the missing logical lock without marking the tracker broken.
         bool isBroken = (
             !existingLock ||
+            existingLock->IsTrackingOnly() ||
             existingLock->IsBroken() ||
             existingLock->GetGeneration() != protoLock.GetGeneration() ||
             existingLock->GetCounter() != protoLock.GetCounter());
@@ -536,8 +575,9 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
     TRuntimeLockHolder runtimeLock;
     TVector<TRawTypeValue> typedKey;
     size_t processedKeys = 0;
+    TRowVersion maxVersionOfLockedRow = TRowVersion::Min();
 
-    auto success = std::make_unique<NEvents::TDataEvents::TEvLockRowsResult>(
+    auto pendingResult = std::make_unique<NEvents::TDataEvents::TEvLockRowsResult>(
             TabletID(), requestId.RequestId, NKikimrDataEvents::TEvLockRowsResult::STATUS_SUCCESS);
 
     ui64 globalTxId = 0;
@@ -553,10 +593,11 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
     while (!state.Result) {
         bool reschedule = false;
         bool needGlobalTxId = false;
+        bool pendingResultReady = false;
         TLockInfo::TPtr waitForLock;
 
         // We need to run each iteration in a transaction
-        co_await TTxLockRows::Run(this, [&](TTransactionContext& txc) {
+        co_await TTxLockRows::Run(this, lockSpan.GetTraceId(), [&](TTransactionContext& txc) {
             if (lock && lock->IsBroken()) {
                 state.Result = makeError(NKikimrDataEvents::TEvLockRowsResult::STATUS_LOCKS_BROKEN, TStringBuilder()
                     << "Lock " << lockId << " is broken at shard " << TabletID());
@@ -616,6 +657,18 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
                         Y_ENSURE(false, "unreachable");
             }
 
+            auto fillTypedKey = [&](TConstArrayRef<TCell> cells) {
+                typedKey.clear();
+                for (size_t i = 0; i < cells.size(); ++i) {
+                    if (cells[i].IsNull()) {
+                        typedKey.emplace_back();
+                    } else {
+                        auto typeId = tableInfo.Columns.at(columnIds[i]).PType.GetTypeId();
+                        typedKey.emplace_back(cells[i].Data(), cells[i].Size(), typeId);
+                    }
+                }
+            };
+
             bool advanced = false;
 
             while (processedKeys < matrix.GetRowCount()) {
@@ -629,7 +682,7 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
 
                 // This observer will detect conflicts with uncommitted
                 // changes, including undecided volatile transactions.
-                auto observer = MakeIntrusive<TLockRowsTxObserver>(*this);
+                auto observer = MakeIntrusive<TLockRowsTxObserver>(*this, lockId);
 
                 ui32 uniqueColumnCount = userTablePtr->UniqueIndexKeySize;
                 TConstArrayRef<TCell> uniqueKey = GetUniqueIndexKey(key, uniqueColumnCount);
@@ -647,6 +700,29 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
                         return ETxLockRows::CommitAsync;
                     }
 
+                    // Match the default KQP read quotas. A cold index may report zero
+                    // precharged bytes, so bound the number of probes independently.
+                    constexpr size_t MaxPrechargeKeys = 32767;
+                    constexpr ui64 MaxPrechargeBytes = 5_MB;
+                    const size_t prechargeEnd = Min<size_t>(matrix.GetRowCount(), processedKeys + MaxPrechargeKeys);
+                    ui64 bytesLeft = MaxPrechargeBytes;
+                    TVector<TRawTypeValue> minKey;
+                    for (size_t i = processedKeys; i < prechargeEnd; ++i) {
+                        fillTypedKey(GetUniqueIndexKey(matrix.GetRow(i), uniqueColumnCount));
+                        NTable::TRawVals from = typedKey;
+                        if (typedKey.size() < columnIds.size()) {
+                            // A unique prefix covers all PK suffixes, from NULL to +inf.
+                            minKey = typedKey;
+                            minKey.resize(columnIds.size());
+                            from = minKey;
+                        }
+                        const auto result = txc.DB.Precharge(localTid, from, typedKey, {}, 0, Max<ui64>(), bytesLeft);
+                        // Precharge works in whole pages and may exceed the remaining budget.
+                        if (result.BytesPrecharged >= bytesLeft) {
+                            break;
+                        }
+                        bytesLeft -= result.BytesPrecharged;
+                    }
                     return ETxLockRows::Restart;
                 }
 
@@ -656,15 +732,7 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
                 const bool modified = row.RowVersion > snapshot || observer->VolatileVersion > snapshot;
 
                 auto setLockMode = [&](NTable::ELockMode newLockMode, ui64 txId) {
-                    typedKey.clear();
-                    for (size_t i = 0; i < columnIds.size(); ++i) {
-                        if (key[i].IsNull()) {
-                            typedKey.emplace_back();
-                        } else {
-                            auto typeId = tableInfo.Columns.at(columnIds[i]).PType.GetTypeId();
-                            typedKey.emplace_back(key[i].Data(), key[i].Size(), typeId);
-                        }
-                    }
+                    fillTypedKey(key);
                     GetConflictsCache().GetTableCache(localTid).AddUncommittedWrite(key, txId, txc.DB);
                     txc.DB.LockRowTx(localTid, newLockMode, typedKey, txId);
                     SysLocksTable().SetWriteLock(tableId, uniqueKey);
@@ -675,16 +743,18 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
                     for (ui64 txId : observer->ReadConflicts) {
                         SysLocksTable().AddReadConflict(txId);
                     }
-                    success->Record.AddLockedKeys(processedKeys);
+                    pendingResult->Record.AddLockedKeys(processedKeys);
                     if (modified) {
-                        success->Record.AddModifiedKeys(processedKeys);
+                        pendingResult->Record.AddModifiedKeys(processedKeys);
                     }
+                    maxVersionOfLockedRow = std::max(maxVersionOfLockedRow, row.RowVersion);
+                    maxVersionOfLockedRow = std::max(maxVersionOfLockedRow, observer->VolatileVersion);
                     runtimeLock.Reset();
                     ++processedKeys;
                 };
 
                 auto finishSkippedLocked = [&]() {
-                    success->Record.AddSkippedLockedKeys(processedKeys);
+                    pendingResult->Record.AddSkippedLockedKeys(processedKeys);
                     runtimeLock.Reset();
                     ++processedKeys;
                 };
@@ -775,8 +845,13 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
                 // is not there. If we already locked the key, this means that previously in this
                 // transaction we inserted the row, so it should be able to do other operations
                 // to it, and we shouldn't skip even if no committed row exists.
-                if (skipAbsent && (row.Ready == NTable::EReady::Gone || row.RowOp == NTable::ERowOp::Erase)) {
-                    success->Record.AddSkippedAbsentKeys(processedKeys);
+                // Note: we also don't skip rows that have uncommitted changes written by our own
+                // lock. Previously in this transaction we wrote this key (e.g. an INSERT with
+                // disabled pessimistic locks), so we need to lock it and let the caller process it.
+                if (skipAbsent && !observer->OwnUncommitted &&
+                    (row.Ready == NTable::EReady::Gone || row.RowOp == NTable::ERowOp::Erase))
+                {
+                    pendingResult->Record.AddSkippedAbsentKeys(processedKeys);
                     runtimeLock.Reset();
                     ++processedKeys;
                     continue;
@@ -880,15 +955,30 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
             applyLocks();
 
             for (const auto& lock : takenLocks) {
-                success->AddLock(lock.LockId, lock.DataShard, lock.Generation, lock.Counter,
-                                lock.SchemeShard, lock.PathId, lock.HasWrites);
+                pendingResult->AddLock(
+                    lock.LockId, lock.DataShard, lock.Generation, lock.Counter,
+                    lock.SchemeShard, lock.PathId, lock.HasWrites);
                 if (lock.IsError()) {
-                    success->Record.SetStatus(NKikimrDataEvents::TEvLockRowsResult::STATUS_LOCKS_BROKEN);
+                    pendingResult->Record.SetStatus(NKikimrDataEvents::TEvLockRowsResult::STATUS_LOCKS_BROKEN);
                 }
             }
-            state.Result = std::move(success);
+            pendingResultReady = true;
             return ETxLockRows::CommitSync;
         });
+
+        if (pendingResultReady) {
+            if (pendingResult->Record.GetStatus() == NKikimrDataEvents::TEvLockRowsResult::STATUS_SUCCESS) {
+                // We may have encountered rows committed by immediate writes "in the future"
+                // relative to the mediator time. For any external observer those rows are still
+                // invisible and datashard will delay sending confirmations for those writes
+                // (see also: ImmediateWriteEdgeReplied version). If the current request encountered
+                // such rows and locked the corresponding keys, we must delay sending the successful
+                // response as well until the corresponding version is visible to head reads.
+                setWaiting(true);
+                co_await Pipeline.WaitForSnapshot(maxVersionOfLockedRow);
+            }
+            state.Result = std::move(pendingResult);
+        }
 
         if (state.Result) {
             break;
@@ -907,13 +997,25 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
         }
 
         if (runtimeLock.IsValid()) {
+            NWilson::TSpan waitSpan;
+            // Cancellation destroys the suspended coroutine before EndOk() can run.
+            Y_DEFER {
+                if (waitSpan && state.Result) {
+                    waitSpan.EndError(NKikimrDataEvents::TEvLockRowsResult::EStatus_Name(state.Result->Record.GetStatus()));
+                }
+            };
+            auto onWait = [&] {
+                setWaiting(true);
+                // Keep one span across changes of the runtime lock predecessor.
+                if (!waitSpan && lockSpan && lockSpan.GetTraceId().GetVerbosity() >= TWilsonTablet::TabletBasic) {
+                    waitSpan = lockSpan.CreateChild(TWilsonTablet::TabletBasic, "Wait for pessimistic lock", NWilson::EFlags::AUTO_END);
+                }
+            };
+
             while (!runtimeLock.IsOwner()) {
                 // Notify long tx service about waiting for the predecessor
                 TLockRowsNotifyWaitGuard waitGuard(*this, state, lock, runtimeLock.Predecessor().GetLock());
-                // Wait until lock predecessor changes
-                co_await runtimeLock.OnChangedEvent.Wait([&]{
-                    setWaiting(true);
-                });
+                co_await runtimeLock.OnChangedEvent.Wait(onWait);
             }
 
             if (waitForLock) {
@@ -922,12 +1024,11 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
                     // Notify long tx service abour waiting for the predecessor
                     TLockRowsNotifyWaitGuard waitGuard(*this, state, lock, waitForLock);
                     // Wake up when current row owner is broken (removing it also breaks)
-                    co_await waitForLock->OnBrokenEvent.Wait([&]{
-                        setWaiting(true);
-                    });
+                    co_await waitForLock->OnBrokenEvent.Wait(onWait);
                 }
                 waitForLock.Reset();
             }
+            waitSpan.EndOk();
         }
 
         setWaiting(false);
@@ -936,7 +1037,7 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
         co_await LowPriorityQueue.Next();
     }
 
-    Send(ev->Sender, state.Result.release(), 0, ev->Cookie);
+    sendResult(std::move(state.Result));
 }
 
 void TDataShard::HandleLockRowsCancel(NEvents::TDataEvents::TEvLockRowsCancel::TPtr& ev) {
@@ -1023,3 +1124,7 @@ TConstArrayRef<TCell> GetUniqueIndexKey(TConstArrayRef<TCell> cells, ui32 count)
 }
 
 } // namespace NKikimr::NDataShard
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT
+

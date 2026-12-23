@@ -1,15 +1,17 @@
 #include "proxy.h"
 #include "resolvereq.h"
 
-#include <ydb/core/tx/long_tx_service/public/events.h>
-#include <ydb/core/tx/datashard/datashard.h>
-
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/protos/change_exchange.pb.h>
+#include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/long_tx_service/public/events.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_PROXY
 
 namespace NKikimr {
 namespace NTxProxy {
@@ -147,10 +149,10 @@ public:
             ? TDuration::MilliSeconds(record.GetExecTimeoutPeriod())
             : TDuration::MilliSeconds(DefaultTimeoutMs);
         if (ExecTimeoutPeriod.Minutes() > 60) {
-            LOG_WARN_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-                            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-                            << " huge ExecTimeoutPeriod requested " << ExecTimeoutPeriod.ToString()
-                            << ", trimming to 30 min");
+            YDB_LOG_WARN_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Huge ExecTimeoutPeriod requested trimming to 30 min",
+                {"selfId", ctx.SelfID},
+                {"txId", TxId},
+                {"execTimeoutPeriod", ExecTimeoutPeriod});
             ExecTimeoutPeriod = TDuration::Minutes(30);
         }
 
@@ -195,27 +197,27 @@ public:
     }
 
     void HandleResolveTimeout(const TActorContext& ctx) {
-        LOG_ERROR_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " HANDLE ResolveTimeout TCreateSnapshotReq");
+        YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "HANDLE ResolveTimeout TCreateSnapshotReq",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId});
         ctx.Send(ResolveActorID, new TEvents::TEvPoison());
         ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecTimeout, NKikimrIssues::TStatusIds::TIMEOUT, true, ctx);
         return Die(ctx);
     }
 
     void HandleExecTimeout(const TActorContext& ctx) {
-        LOG_ERROR_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " HANDLE ExecTimeout TCreateSnapshotReq");
+        YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "HANDLE ExecTimeout TCreateSnapshotReq",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId});
         // TODO: should cancel any active transaction proposals
         ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecTimeout, NKikimrIssues::TStatusIds::TIMEOUT, true, ctx);
         return Die(ctx);
     }
 
     void HandleLongTxSnaphotTimeout(const TActorContext& ctx) {
-        LOG_ERROR_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " HANDLE LongTxSnaphotTimeout TCreateSnapshotReq");
+        YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "HANDLE LongTxSnaphotTimeout TCreateSnapshotReq",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId});
         ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecTimeout, NKikimrIssues::TStatusIds::TIMEOUT, true, ctx);
         return Die(ctx);
     }
@@ -268,10 +270,22 @@ public:
 
         TxProxyMon->TxPrepareResolveHgram->Collect((WallClockResolved - WallClockResolveStarted).MicroSeconds());
 
+        const auto& params = Request->Record.GetTransaction().GetCreateVolatileSnapshot();
         bool hasColumnTable = false;
         for (const auto& entry : msg->Tables) {
             // N.B. we create all keys as a read operation
             ui32 access = 0;
+            if (params.HasChecksumCheckpoint()) {
+                const auto& meta = params.GetChecksumCheckpoint().GetMeta();
+                if (!AppData(ctx)->FeatureFlags.GetEnableAsyncReplicationChecksumCheck() || params.TablesSize() != 1 ||
+                    params.GetTables(0).HasKeyRange() || entry.Kind != NSchemeCache::TSchemeCacheNavigate::KindTable ||
+                    TPathId::FromProto(meta.GetTableId()) != entry.KeyDescription->TableId.PathId) {
+                    IssueManager.RaiseIssue(MakeIssue(NKikimrIssues::TIssuesIds::GENERIC_RESOLVE_ERROR, "Invalid checksum publication target"));
+                    ReportStatus(TEvTxUserProxy::TResultStatus::ResolveError, NKikimrIssues::TStatusIds::SCHEME_ERROR, true, ctx);
+                    return Die(ctx);
+                }
+                access = NACLib::DescribeSchema | NACLib::SelectRow | NACLib::AlterSchema;
+            }
             switch (entry.KeyDescription->RowOperation) {
                 case TKeyDesc::ERowOperation::Update:
                     access |= NACLib::EAccessRights::UpdateRow;
@@ -306,7 +320,8 @@ public:
                 const TString explanation = TStringBuilder()
                     << "Cannot create snapshot for system tableId# "
                     << entry.KeyDescription->TableId;
-                LOG_ERROR_S(ctx, NKikimrServices::TX_PROXY, explanation);
+                YDB_LOG_ERROR_CTX(ctx, "Error",
+                    {"error", explanation});
                 IssueManager.RaiseIssue(MakeIssue(NKikimrIssues::TIssuesIds::GENERIC_RESOLVE_ERROR, explanation));
                 UnresolvedKeys.push_back(explanation);
                 ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ResolveError, NKikimrIssues::TStatusIds::SCHEME_ERROR, true, ctx);
@@ -325,7 +340,8 @@ public:
                     << " with access " << NACLib::AccessRightsToString(access)
                     << " to tableId# " << entry.KeyDescription->TableId;
 
-                LOG_ERROR_S(ctx, NKikimrServices::TX_PROXY, explanation.Str());
+                YDB_LOG_ERROR_CTX(ctx, "Error",
+                    {"error", explanation.Str()});
                 IssueManager.RaiseIssue(MakeIssue(NKikimrIssues::TIssuesIds::ACCESS_DENIED, explanation.Str()));
                 ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::AccessDenied, NKikimrIssues::TStatusIds::ACCESS_DENIED, true, ctx);
                 return Die(ctx);
@@ -365,8 +381,6 @@ public:
 
         SelectedCoordinator = SelectCoordinator(msg->FindDomainInfo(), ctx);
 
-        const auto& params = Request->Record.GetTransaction().GetCreateVolatileSnapshot();
-
         for (auto& kv : PerShardStates) {
             ui64 shardId = kv.first;
             auto& state = kv.second;
@@ -379,24 +393,29 @@ public:
             auto path = tableId.PathId;
 
             NKikimrTxDataShard::TSnapshotTransaction tx;
-            auto* op = tx.MutableCreateVolatileSnapshot();
-            op->SetOwnerId(path.OwnerId);
-            op->SetPathId(path.LocalPathId);
-            if (params.HasName()) {
-                op->SetName(params.GetName());
-            }
-            if (params.HasTimeoutMs()) {
-                op->SetTimeoutMs(params.GetTimeoutMs());
+            if (params.HasChecksumCheckpoint()) {
+                *tx.MutableChecksumCheckpoint() = params.GetChecksumCheckpoint();
+                state.AffectedFlags |= TPerShardState::AffectedWrite;
+            } else {
+                auto* op = tx.MutableCreateVolatileSnapshot();
+                op->SetOwnerId(path.OwnerId);
+                op->SetPathId(path.LocalPathId);
+                if (params.HasName()) {
+                    op->SetName(params.GetName());
+                }
+                if (params.HasTimeoutMs()) {
+                    op->SetTimeoutMs(params.GetTimeoutMs());
+                }
             }
 
             const TString txBody = tx.SerializeAsString();
 
-            LOG_DEBUG_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-                "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-                << " SEND TEvProposeTransaction to datashard " << shardId
-                << " with create snapshot request"
-                << " affected shards " << PerShardStates.size()
-                << " marker# P3");
+            YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "SEND TEvProposeTransaction to datashard with create snapshot request affected shards",
+                {"selfId", ctx.SelfID},
+                {"txId", TxId},
+                {"shardId", shardId},
+                {"perShardStatesSize", PerShardStates.size()},
+                {"marker", "P3"});
 
             Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(
                     new TEvDataShard::TEvProposeTransaction(NKikimrTxDataShard::TX_KIND_SNAPSHOT,
@@ -447,17 +466,15 @@ public:
         Y_VERIFY_S(state.Status != TPerShardState::EStatus::Unknown,
             "Received TEvProposeTransactionResult from unexpected shard " << shardId);
 
-        LOG_LOG_S_SAMPLED_BY(ctx,
-            (msg->GetStatus() != NKikimrTxDataShard::TEvProposeTransactionResult::ERROR
+        YDB_LOG_CTX_COMP_SAMPLED_BY(ctx, (msg->GetStatus() != NKikimrTxDataShard::TEvProposeTransactionResult::ERROR
                 ? NActors::NLog::PRI_DEBUG
-                : NActors::NLog::PRI_ERROR),
-            NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " HANDLE Prepare TEvProposeTransactionResult TCreateSnapshotReq"
-            << " ShardStatus# " << state.Status
-            << " ResultStatus# " << msg->GetStatus()
-            << " shard id " << shardId
-            << " marker# P4");
+                : NActors::NLog::PRI_ERROR), NKikimrServices::TX_PROXY, TxId, "HANDLE Prepare TEvProposeTransactionResult TCreateSnapshotReq shard id",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"shardStatus", state.Status},
+            {"resultStatus", msg->GetStatus()},
+            {"shardId", shardId},
+            {"marker", "P4"});
 
         // TODO: latencies, counters
 
@@ -508,12 +525,11 @@ public:
 
                     TxProxyMon->TxResultAborted->Inc();
 
-                    LOG_ERROR_S(ctx, NKikimrServices::TX_PROXY,
-                        "HANDLE Prepare TEvProposeTransactionResult TCreateSnapshotReq "
-                        << explanation
-                        << ", actorId: " << ctx.SelfID.ToString()
-                        << ", coordinator selected at resolve keys state: " << SelectedCoordinator
-                        << ", coordinator selected at propose result state: " << privateCoordinator);
+                    YDB_LOG_ERROR_CTX(ctx, "Handle Prepare TEvProposeTransactionResult TCreateSnapshotReq",
+                        {"error", explanation},
+                        {"selfId", ctx.SelfID},
+                        {"selectedCoordinator", SelectedCoordinator},
+                        {"privateCoordinator", privateCoordinator});
 
                     return Die(ctx);
                 }
@@ -534,7 +550,8 @@ public:
                 IssueManager.RaiseIssue(MakeIssue(NKikimrIssues::TIssuesIds::GENERIC_TXPROXY_ERROR, explanation));
                 ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecError,
                         NKikimrIssues::TStatusIds::INTERNAL_ERROR, true, ctx);
-                LOG_ERROR_S(ctx, NKikimrServices::TX_PROXY, explanation);
+                YDB_LOG_ERROR_CTX(ctx, "Error",
+                    {"error", explanation});
                 TxProxyMon->TxResultComplete->Inc();
                 return Die(ctx);
             }
@@ -583,6 +600,7 @@ public:
                 TxProxyMon->TxResultCancelled->Inc();
                 return Die(ctx);
             case NKikimrTxDataShard::TEvProposeTransactionResult::BAD_REQUEST:
+                CancelProposal();
                 state.Status = TPerShardState::EStatus::Error;
                 ExtractDatashardErrors(record);
                 ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::WrongRequest, NKikimrIssues::TStatusIds::BAD_REQUEST, true, ctx);
@@ -662,16 +680,13 @@ public:
         Y_VERIFY_S(state.Status != TPerShardState::EStatus::Unknown,
             "Received TEvProposeTransactionResult from unexpected shard " << shardId);
 
-        LOG_LOG_S_SAMPLED_BY(ctx,
-            (msg->GetStatus() != NKikimrTxDataShard::TEvProposeTransactionResult::ERROR
+        YDB_LOG_CTX_COMP_SAMPLED_BY(ctx, (msg->GetStatus() != NKikimrTxDataShard::TEvProposeTransactionResult::ERROR
                 ? NActors::NLog::PRI_DEBUG
-                : NActors::NLog::PRI_ERROR),
-            NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString()
-            << " txid# " << TxId
-            << " HANDLE PrepareErrors TEvProposeTransactionResult TCreateSnapshotReq"
-            << " ShardStatus# " << state.Status
-            << " shard id " << shardId);
+                : NActors::NLog::PRI_ERROR), NKikimrServices::TX_PROXY, TxId, "HANDLE PrepareErrors TEvProposeTransactionResult TCreateSnapshotReq shard id",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"shardStatus", state.Status},
+            {"shardId", shardId});
 
         if (state.Status != TPerShardState::EStatus::Wait) {
             return;
@@ -707,12 +722,10 @@ public:
             return;
         }
 
-        LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_ERROR,
-            NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString()
-            << " txid# " << TxId
-            << " shard " << msg->TabletId
-            << " delivery problem");
+        YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Shard delivery problem",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"tabletId", msg->TabletId});
 
         return MarkShardPrepareError(msg->TabletId, state, true, ctx);
     }
@@ -741,9 +754,11 @@ public:
             x->SetFlags(state.AffectedFlags);
         }
 
-        LOG_DEBUG_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " SEND EvProposeTransaction to# " << SelectedCoordinator << " Coordinator marker# P5");
+        YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "SEND EvProposeTransaction Coordinator",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"to", SelectedCoordinator},
+            {"marker", "P5"});
 
         Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(req.Release(), SelectedCoordinator, true));
         Become(&TThis::StateWaitPlan);
@@ -757,32 +772,40 @@ public:
         case TEvTxProxy::TEvProposeTransactionStatus::EStatus::StatusAccepted:
             TxProxyMon->ClientTxStatusAccepted->Inc();
             // nop
-            LOG_DEBUG_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-                "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-                << " HANDLE TEvProposeTransactionStatus TCreateSnapshotReq marker# P6 Status# " <<  msg->GetStatus());
+            YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "HANDLE TEvProposeTransactionStatus TCreateSnapshotReq",
+                {"selfId", ctx.SelfID},
+                {"txId", TxId},
+                {"status", msg->GetStatus()},
+                {"marker", "P6"});
             break;
         case TEvTxProxy::TEvProposeTransactionStatus::EStatus::StatusProcessed:
             TxProxyMon->ClientTxStatusProcessed->Inc();
             // nop
-            LOG_DEBUG_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-                "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-                << " HANDLE TEvProposeTransactionStatus TCreateSnapshotReq marker# P6 Status# " <<  msg->GetStatus());
+            YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "HANDLE TEvProposeTransactionStatus TCreateSnapshotReq",
+                {"selfId", ctx.SelfID},
+                {"txId", TxId},
+                {"status", msg->GetStatus()},
+                {"marker", "P6"});
             break;
         case TEvTxProxy::TEvProposeTransactionStatus::EStatus::StatusConfirmed:
             TxProxyMon->ClientTxStatusConfirmed->Inc();
             // nop
-            LOG_DEBUG_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-                "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-                << " HANDLE TEvProposeTransactionStatus TCreateSnapshotReq marker# P6 Status# " <<  msg->GetStatus());
+            YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "HANDLE TEvProposeTransactionStatus TCreateSnapshotReq",
+                {"selfId", ctx.SelfID},
+                {"txId", TxId},
+                {"status", msg->GetStatus()},
+                {"marker", "P6"});
             break;
         case TEvTxProxy::TEvProposeTransactionStatus::EStatus::StatusPlanned:
             WallClockPlanned = Now();
             TxProxyMon->ClientTxStatusPlanned->Inc();
             PlanStep = record.GetStepId();
             // ok
-            LOG_DEBUG_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-                "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-                << " HANDLE TEvProposeTransactionStatus TCreateSnapshotReq marker# P6 Status# " << msg->GetStatus());
+            YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "HANDLE TEvProposeTransactionStatus TCreateSnapshotReq",
+                {"selfId", ctx.SelfID},
+                {"txId", TxId},
+                {"status", msg->GetStatus()},
+                {"marker", "P6"});
             if (ProxyFlags & TEvTxUserProxy::TEvProposeTransaction::ProxyReportPlanned) {
                 ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::CoordinatorPlanned, NKikimrIssues::TStatusIds::TRANSIENT, false, ctx);
             }
@@ -797,9 +820,11 @@ public:
         default:
             TxProxyMon->ClientTxStatusCoordinatorDeclined->Inc();
             // smth goes wrong
-            LOG_ERROR_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-                "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-                << " HANDLE TEvProposeTransactionStatus TCreateSnapshotReq marker# P6 Status# " << msg->GetStatus());
+            YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "HANDLE TEvProposeTransactionStatus TCreateSnapshotReq",
+                {"selfId", ctx.SelfID},
+                {"txId", TxId},
+                {"status", msg->GetStatus()},
+                {"marker", "P6"});
             ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::CoordinatorDeclined, NKikimrIssues::TStatusIds::REJECTED, true, ctx);
             return Die(ctx);
         }
@@ -809,18 +834,16 @@ public:
         const auto* msg = ev->Get();
         const auto& record = msg->Record;
 
-        LOG_LOG_S_SAMPLED_BY(ctx,
-            ((msg->GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE ||
+        YDB_LOG_CTX_COMP_SAMPLED_BY(ctx, ((msg->GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE ||
               msg->GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::ABORTED ||
               msg->GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::RESPONSE_DATA)
                 ? NActors::NLog::PRI_DEBUG
-                : NActors::NLog::PRI_ERROR),
-            NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " HANDLE Plan TEvProposeTransactionResult TCreateSnapshotReq"
-            << " GetStatus# " << msg->GetStatus()
-            << " shard id " << msg->GetOrigin()
-            << " marker# P7");
+                : NActors::NLog::PRI_ERROR), NKikimrServices::TX_PROXY, TxId, "HANDLE Plan TEvProposeTransactionResult TCreateSnapshotReq shard id",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"getStatus", msg->GetStatus()},
+            {"origin", msg->GetOrigin()},
+            {"marker", "P7"});
 
         if (!PlanStep) {
             PlanStep = record.GetStep();
@@ -862,11 +885,11 @@ public:
 
         if (msg->TabletId == SelectedCoordinator) {
             if (msg->NotDelivered) {
-                LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_ERROR,
-                    NKikimrServices::TX_PROXY, TxId,
-                    "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-                    << " not delivered to coordinator"
-                    << " coordinator id " << msg->TabletId << " marker# P8");
+                YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Not delivered to coordinator coordinator id",
+                    {"selfId", ctx.SelfID},
+                    {"txId", TxId},
+                    {"tabletId", msg->TabletId},
+                    {"marker", "P8"});
 
                 const TString explanation = TStringBuilder()
                     << "tx failed to plan with txid#" << TxId;
@@ -874,11 +897,11 @@ public:
                 ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::CoordinatorDeclined, NKikimrIssues::TStatusIds::REJECTED, true, ctx);
                 TxProxyMon->PlanCoordinatorDeclined->Inc();
             } else {
-                LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_ERROR,
-                    NKikimrServices::TX_PROXY, TxId,
-                    "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-                    << " delivery problem to coordinator"
-                    << " coordinator id " << msg->TabletId << " marker# P8b");
+                YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Delivery problem to coordinator coordinator id",
+                    {"selfId", ctx.SelfID},
+                    {"txId", TxId},
+                    {"tabletId", msg->TabletId},
+                    {"marker", "P8b"});
 
                 const TString explanation = TStringBuilder()
                     << "tx state unknown, lost pipe with selected tx coordinator with txid#" << TxId;
@@ -891,11 +914,10 @@ public:
         }
 
         if (PerShardStates.contains(msg->TabletId)) {
-            LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_ERROR,
-                NKikimrServices::TX_PROXY, TxId,
-                "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-                << " shard " << msg->TabletId
-                << " lost pipe while waiting for reply");
+            YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Shard lost pipe while waiting for reply",
+                {"selfId", ctx.SelfID},
+                {"txId", TxId},
+                {"tabletId", msg->TabletId});
 
             ComplainingDatashards.push_back(msg->TabletId);
 
@@ -908,10 +930,9 @@ public:
             return Die(ctx);
         }
 
-        LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_ERROR,
-            NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " lost pipe with unknown endpoint, ignoring");
+        YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Lost pipe with unknown endpoint, ignoring",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId});
     }
 
     void MergeResult(TEvDataShard::TEvProposeTransactionResult::TPtr& ev, const TActorContext& ctx) {
@@ -941,11 +962,9 @@ public:
 
         // no tablets keys are found in requests keys
         // it take place when a transaction have only checks locks
-        LOG_DEBUG_S(ctx, NKikimrServices::TX_PROXY,
-                    "Actor# " << ctx.SelfID.ToString() <<
-                    " txid# " << TxId <<
-                    " SelectCoordinator unable to choose coordinator from resolved keys," <<
-                    " will try to pick it from TEvProposeTransactionResult from datashard");
+        YDB_LOG_DEBUG_CTX(ctx, "SelectCoordinator unable to choose coordinator from resolved keys, will try to pick it from TEvProposeTransactionResult from datashard",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId});
         return 0;
     }
 
@@ -967,10 +986,11 @@ public:
         ++TabletErrors;
         Y_DEBUG_ABORT_UNLESS(TabletsToPrepare > 0);
         if (!--TabletsToPrepare) {
-            LOG_ERROR_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-                "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-                << " invalidateDistCache: " << invalidateDistCache
-                << " DIE TCreateSnapshotReq MarkShardPrepareError TabletErrors# " << TabletErrors);
+            YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "DIE TCreateSnapshotReq MarkShardPrepareError",
+                {"selfId", ctx.SelfID},
+                {"txId", TxId},
+                {"invalidateDistCache", invalidateDistCache},
+                {"tabletErrors", TabletErrors});
             TxProxyMon->MarkShardError->Inc();
             return Die(ctx);
         }
@@ -1182,10 +1202,9 @@ public:
             ? TDuration::MilliSeconds(record.GetExecTimeoutPeriod())
             : TDuration::MilliSeconds(DefaultTimeoutMs);
         if (ExecTimeoutPeriod.Minutes() > 60) {
-            LOG_WARN_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, ctx.SelfID.LocalId(),
-                            "Actor# " << ctx.SelfID.ToString()
-                            << " huge ExecTimeoutPeriod requested " << ExecTimeoutPeriod.ToString()
-                            << ", trimming to 30 min");
+            YDB_LOG_WARN_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, ctx.SelfID.LocalId(), "Huge ExecTimeoutPeriod requested trimming to 30 min",
+                {"selfId", ctx.SelfID},
+                {"execTimeoutPeriod", ExecTimeoutPeriod});
             ExecTimeoutPeriod = TDuration::Minutes(30);
         }
 
@@ -1252,18 +1271,16 @@ public:
     }
 
     void HandleResolveTimeout(const TActorContext& ctx) {
-        LOG_ERROR_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, ctx.SelfID.LocalId(),
-            "Actor# " << ctx.SelfID.ToString()
-            << " HANDLE ResolveTimeout TRefreshDiscardSnapshotReq");
+        YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, ctx.SelfID.LocalId(), "HANDLE ResolveTimeout TRefreshDiscardSnapshotReq",
+            {"selfId", ctx.SelfID});
         ctx.Send(ResolveActorID, new TEvents::TEvPoison());
         ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecTimeout, NKikimrIssues::TStatusIds::TIMEOUT, true, ctx);
         return Die(ctx);
     }
 
     void HandleExecTimeout(const TActorContext& ctx) {
-        LOG_ERROR_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, ctx.SelfID.LocalId(),
-            "Actor# " << ctx.SelfID.ToString()
-            << " HANDLE ExecTimeout TRefreshDiscardSnapshotReq");
+        YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, ctx.SelfID.LocalId(), "HANDLE ExecTimeout TRefreshDiscardSnapshotReq",
+            {"selfId", ctx.SelfID});
         ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecTimeout, NKikimrIssues::TStatusIds::TIMEOUT, true, ctx);
         return Die(ctx);
     }
@@ -1331,7 +1348,8 @@ public:
                 const TString explanation = TStringBuilder()
                     << "Cannot refresh/discard snapshot for system tableId# "
                     << entry.KeyDescription->TableId;
-                LOG_ERROR_S(ctx, NKikimrServices::TX_PROXY, explanation);
+                YDB_LOG_ERROR_CTX(ctx, "Error",
+                    {"error", explanation});
                 IssueManager.RaiseIssue(MakeIssue(NKikimrIssues::TIssuesIds::GENERIC_RESOLVE_ERROR, explanation));
                 UnresolvedKeys.push_back(explanation);
                 ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ResolveError, NKikimrIssues::TStatusIds::SCHEME_ERROR, true, ctx);
@@ -1366,7 +1384,8 @@ public:
                     << " with access " << NACLib::AccessRightsToString(access)
                     << " to tableId# " << entry.KeyDescription->TableId;
 
-                LOG_ERROR_S(ctx, NKikimrServices::TX_PROXY, explanation.Str());
+                YDB_LOG_ERROR_CTX(ctx, "Error",
+                    {"error", explanation.Str()});
                 IssueManager.RaiseIssue(MakeIssue(NKikimrIssues::TIssuesIds::ACCESS_DENIED, explanation.Str()));
                 ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::AccessDenied, NKikimrIssues::TStatusIds::ACCESS_DENIED, true, ctx);
                 return Die(ctx);
@@ -1444,10 +1463,11 @@ public:
             }
         }
 
-        LOG_DEBUG_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, ctx.SelfID.LocalId(),
-            "Actor# " << ctx.SelfID.ToString()
-            << " SEND " << reqname << " to datashard " << shardId
-            << " marker# P3");
+        YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, ctx.SelfID.LocalId(), "SEND to datashard",
+            {"selfId", ctx.SelfID},
+            {"reqname", reqname},
+            {"shardId", shardId},
+            {"marker", "P3"});
 
         Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(tosend.Release(), shardId, true));
     }

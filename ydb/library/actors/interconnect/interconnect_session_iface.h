@@ -15,6 +15,12 @@ namespace NActors {
     // synchronous (same-mailbox) calls through it. Implementations are also actors; SessionActor()
     // provides the bridge required by IActor::InvokeOtherActor.
     struct IInterconnectSession {
+        enum class ERdmaState {
+            None,
+            Present,
+            Active,
+        };
+
         virtual ~IInterconnectSession() = default;
 
         // bridge to the underlying actor object (both implementations derive from TActor<>)
@@ -28,12 +34,14 @@ namespace NActors {
         virtual void StartHandshake() = 0;
         virtual void ReestablishConnectionWithHandshake(TDisconnectReason reason) = 0;
         virtual void CloseInputSession() = 0;
-        virtual bool IsRdmaInUse() = 0;
-        virtual bool HasRdmaState() const = 0;
+        virtual ERdmaState GetRdmaState() const = 0;
 
         // Whether this session type supports resuming over consecutive TCP connections (continuation).
         // TInterconnectSessionTCP returns true; TInterconnectSessionTCPv2 returns false.
         virtual bool SupportsContinuation() const = 0;
+
+        // V1 for TInterconnectSessionTCP, V2 for TInterconnectSessionTCPv2.
+        virtual EInterconnectSessionVersion GetSessionVersion() const = 0;
 
         // field-like accessors used by the proxy (replacing former direct member access)
         virtual const TSessionParams& GetParams() const = 0;

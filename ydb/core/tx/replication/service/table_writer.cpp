@@ -24,6 +24,38 @@ public:
             .WithSchema(Schema)
             .Build();
     }
+
+    ESchemaChangeResult ParseSchemaChange(const NChangeExchange::IChangeRecord& record,
+            NKikimrReplication::TSchemaChange& schema, TString& error) const override
+    {
+        const auto& jsonRecord = static_cast<const TChangeRecord&>(record);
+
+        if (!jsonRecord.IsValidJson(error)) {
+            return ESchemaChangeResult::Error;
+        }
+
+        if (!IsControlRecord(jsonRecord.GetKind())) {
+            return ESchemaChangeResult::NotSchemaChange;
+        }
+
+        if (!jsonRecord.TryGetSchemaChange(schema, error)) {
+            return ESchemaChangeResult::Error;
+        }
+
+        return ESchemaChangeResult::SchemaChange;
+    }
+
+private:
+    static bool IsControlRecord(TChangeRecord::EKind kind) {
+        switch (kind) {
+            case TChangeRecord::EKind::CdcSchemaChange:
+            case TChangeRecord::EKind::CdcChecksumCheckpoint:
+            case TChangeRecord::EKind::CdcChecksumResult:
+                return true;
+            default:
+                return false;
+        }
+    }
 };
 
 class TSerializer: public IChangeRecordSerializer {
@@ -58,6 +90,7 @@ public:
     void Serialize(TChangeRecord::TPtr in, NKikimrTxDataShard::TEvApplyReplicationChanges::TChange& out) override {
         TVisitor visitor(MemoryPool, out);
         in->Accept(visitor);
+        MemoryPool.Clear();
     }
 };
 
@@ -76,12 +109,12 @@ private:
     const NKikimr::TKeyDesc& KeyDesc;
 };
 
-IActor* CreateLocalTableWriter(const TString& database, const TPathId& tablePathId, EWriteMode mode) {
+IActor* CreateLocalTableWriter(const TString& database, const TPathId& tablePathId, EWriteMode mode, const NKikimrReplication::TLocalTableWriterSettings* settings) {
     auto createResolverFn = [](const NKikimr::TKeyDesc& keyDesc) {
         return new TPartitionResolver(keyDesc);
     };
 
-    return CreateLocalTableWriter(database, tablePathId, MakeHolder<TParser>(), MakeHolder<TSerializer>(), createResolverFn, mode);
+    return CreateLocalTableWriter(database, tablePathId, MakeHolder<TParser>(), MakeHolder<TSerializer>(), createResolverFn, mode, settings);
 }
 
 } // namespace NKikimr::NReplication::NService

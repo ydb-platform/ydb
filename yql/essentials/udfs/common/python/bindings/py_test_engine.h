@@ -244,8 +244,7 @@ private:
         return PyObject_CallObject(function.Get(), args);
     }
 
-private:
-    TMemoryUsageInfo MemInfo_;
+    TMemoryUsageHolder MemInfo_;
     TScopedAlloc Alloc_;
     TTypeEnvironment Env_;
     const NUdf::ITypeInfoHelper::TPtr TypeInfoHelper_;

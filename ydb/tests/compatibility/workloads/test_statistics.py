@@ -269,6 +269,12 @@ class TestAnalyzeRollingUpdate(RollingUpgradeAndDowngradeFixture):
             additional_log_configs={
                 'STATISTICS': LogLevels.DEBUG,
             },
+            column_shard_config={
+                "statistics": {
+                    "report_base_statistics_period_ms": 1000,
+                    "report_executor_statistics_period_ms": 1000,
+                },
+            },
         )
 
     def create_tables(self):
@@ -282,7 +288,8 @@ class TestAnalyzeRollingUpdate(RollingUpgradeAndDowngradeFixture):
                     STATISTICS cms_multi ON (str_val, int_val) WITH (COUNT_MIN_SKETCH)
                 )"""
             if is_column:
-                ret += "WITH (STORE=COLUMN)"
+                # Keep per-shard ANALYZE on 26.3 fast while covering multiple shards.
+                ret += "WITH (STORE=COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=4)"
             return ret
 
         with ydb.QuerySessionPool(self.driver) as session_pool:

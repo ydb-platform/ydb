@@ -1,18 +1,22 @@
 #include "cluster_balancing.h"
-
-#include <ydb/library/actors/core/actor_bootstrapped.h>
-#include <ydb/library/actors/core/events.h>
-#include <ydb/library/actors/core/hfunc.h>
+#include "impl.h"
 
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/mind/bscontroller/types.h>
 #include <ydb/core/protos/blobstorage_config.pb.h>
+#include <ydb/core/protos/config.pb.h>
 #include <ydb/core/sys_view/common/events.h>
+
+#include <ydb/library/actors/core/actor_coroutine.h>
+#include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <ydb/library/actors/core/events.h>
+#include <ydb/library/actors/core/hfunc.h>
 
 #include <algorithm>
 #include <limits>
 #include <map>
 #include <memory>
+#include <set>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -42,8 +46,8 @@ namespace NKikimr::NBsController {
         const TClusterBalancingSettings Settings;
 
         struct TPDiskUsage {
-            ui32 NumSlots = 0;
-            ui32 MaxSlots = 1;
+            ui32 NumVDisks = 0;
+            ui32 ExpectedSlotCount = 1;
         };
 
         struct TPoolKey {
@@ -54,6 +58,8 @@ namespace NKikimr::NBsController {
                 return std::tie(left.BoxId, left.StoragePoolId) < std::tie(right.BoxId, right.StoragePoolId);
             }
         };
+
+        std::set<std::tuple<ui64, ui64, TString>> InvalidFilters;
 
         struct TStorageInfo {
             std::unordered_set<TGroupId> MovableGroups;
@@ -80,8 +86,8 @@ namespace NKikimr::NBsController {
         // Compare PDisks by their occupied-slot ratio without rounding. This keeps
         // balancing fair when PDisks in the same pool have different expected sizes.
         static int CompareUsage(const TPDiskUsage& left, const TPDiskUsage& right) {
-            const ui64 leftProduct = ui64(left.NumSlots) * right.MaxSlots;
-            const ui64 rightProduct = ui64(right.NumSlots) * left.MaxSlots;
+            const ui64 leftProduct = ui64(left.NumVDisks) * right.ExpectedSlotCount;
+            const ui64 rightProduct = ui64(right.NumVDisks) * left.ExpectedSlotCount;
             if (leftProduct < rightProduct) {
                 return -1;
             } else if (leftProduct > rightProduct) {
@@ -95,7 +101,7 @@ namespace NKikimr::NBsController {
         }
 
         static bool CanImproveByMovingFrom(const TPDiskUsage& source, const TPDiskUsage& bestTargetUsageAfterMove) {
-            return source.NumSlots && CompareUsage(source, bestTargetUsageAfterMove) > 0;
+            return source.NumVDisks && CompareUsage(source, bestTargetUsageAfterMove) > 0;
         }
 
         struct TPDiskUsageGreater {
@@ -104,61 +110,14 @@ namespace NKikimr::NBsController {
             }
         };
 
-        static bool MatchTriStateBool(NKikimrBlobStorage::ETriStateBool actual, bool expected) {
-            return expected
-                ? actual == NKikimrBlobStorage::ETriStateBool::kTrue
-                : actual == NKikimrBlobStorage::ETriStateBool::kFalse;
-        }
+        using TStoragePool = TBlobStorageController::TStoragePoolInfo;
 
-        static bool MatchPDiskFilter(
-            const NKikimrBlobStorage::TPDiskFilter& filter,
-            const NKikimrBlobStorage::TBaseConfig_TPDisk& pdisk
-        ) {
-            for (const auto& property : filter.GetProperty()) {
-                switch (property.GetPropertyCase()) {
-                    case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kType:
-                        if (property.GetType() != pdisk.GetType()) {
-                            return false;
-                        }
-                        break;
-                    case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kSharedWithOs:
-                        if (!MatchTriStateBool(pdisk.GetSharedWithOs(), property.GetSharedWithOs())) {
-                            return false;
-                        }
-                        break;
-                    case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kReadCentric:
-                        if (!MatchTriStateBool(pdisk.GetReadCentric(), property.GetReadCentric())) {
-                            return false;
-                        }
-                        break;
-                    case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kKind:
-                        if (property.GetKind() != pdisk.GetKind()) {
-                            return false;
-                        }
-                        break;
-                    case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::PROPERTY_NOT_SET:
-                        return false;
-                }
+        static TMaybe<bool> GetOptionalBool(NKikimrBlobStorage::ETriStateBool value) {
+            switch (value) {
+                case NKikimrBlobStorage::kTrue: return true;
+                case NKikimrBlobStorage::kFalse: return false;
+                default: return Nothing();
             }
-
-            return true;
-        }
-
-        static bool MatchStoragePool(
-            const NKikimrBlobStorage::TDefineStoragePool& pool,
-            const NKikimrBlobStorage::TBaseConfig_TPDisk& pdisk
-        ) {
-            if (!pool.HasBoxId() || pool.GetBoxId() != pdisk.GetBoxId()) {
-                return false;
-            }
-
-            for (const auto& filter : pool.GetPDiskFilter()) {
-                if (MatchPDiskFilter(filter, pdisk)) {
-                    return true;
-                }
-            }
-
-            return false;
         }
 
         std::map<TPoolKey, TPDiskUsage> BuildImprovablePoolTargets(
@@ -167,15 +126,33 @@ namespace NKikimr::NBsController {
             const TStorageInfo& storageInfo
         ) {
             std::map<TPoolKey, TPoolUsageSummary> poolUsageSummaries;
+            std::unordered_map<ui32, TNodeLocation> nodeLocations;
+            for (const auto& node : config.GetNode()) {
+                nodeLocations.emplace(node.GetNodeId(), TNodeLocation(node.GetLocation()));
+            }
 
-            std::unordered_map<ui64, std::vector<const NKikimrBlobStorage::TDefineStoragePool*>> storagePoolsByBox;
+            std::unordered_map<ui64, std::vector<std::pair<ui64, TStoragePool::TPlacementFilters>>> storagePoolsByBox;
+            decltype(InvalidFilters) invalidFilters;
             for (const auto& pool : storagePoolsStatus.GetStoragePool()) {
                 if (!pool.HasBoxId()) {
                     continue;
                 }
-                storagePoolsByBox[pool.GetBoxId()].push_back(&pool);
+                const auto onError = [&](const NKikimrBlobStorage::TPDiskFilter& filter, const yexception& ex) {
+                    const auto key = std::make_tuple(pool.GetBoxId(), pool.GetStoragePoolId(), filter.SerializeAsString());
+                    if (invalidFilters.insert(key).second && !InvalidFilters.contains(key)) {
+                        YDB_LOG_WARN("Skipping invalid PDisk filter in cluster balancing",
+                            {"marker", "BSCB18"},
+                            {"BoxId", pool.GetBoxId()},
+                            {"StoragePoolId", pool.GetStoragePoolId()},
+                            {"error", ex.what()});
+                    }
+                };
+                storagePoolsByBox[pool.GetBoxId()].emplace_back(pool.GetStoragePoolId(), TStoragePool::GetPlacementFilters(pool, onError));
             }
 
+            InvalidFilters = std::move(invalidFilters);
+
+            const TNodeLocation emptyLocation;
             for (const auto& pdisk : config.GetPDisk()) {
                 const auto poolsIt = storagePoolsByBox.find(pdisk.GetBoxId());
                 if (poolsIt == storagePoolsByBox.end()) {
@@ -190,28 +167,28 @@ namespace NKikimr::NBsController {
 
                 const TPDiskUsage& usage = usageIt->second;
 
-                for (const auto* pool : poolsIt->second) {
-                    if (!MatchStoragePool(*pool, pdisk)) {
+                const auto nodeIt = nodeLocations.find(pdisk.GetNodeId());
+                const auto& location = nodeIt != nodeLocations.end() ? nodeIt->second : emptyLocation;
+                const TMaybe<bool> sharedWithOs = GetOptionalBool(pdisk.GetSharedWithOs());
+                const TMaybe<bool> readCentric = GetOptionalBool(pdisk.GetReadCentric());
+                for (const auto& [poolId, filters] : poolsIt->second) {
+                    if (!filters.Matches(pdisk.GetType(), pdisk.GetKind(), sharedWithOs, readCentric, location)) {
                         continue;
                     }
 
-                    const TPoolKey poolKey{
-                        .BoxId = pool->GetBoxId(),
-                        .StoragePoolId = pool->GetStoragePoolId(),
-                    };
-
+                    const TPoolKey poolKey{pdisk.GetBoxId(), poolId};
                     TPoolUsageSummary& summary = poolUsageSummaries[poolKey];
-                    if (usage.NumSlots && (!summary.HasMaxSourceUsage || IsUsageLess(summary.MaxSourceUsage, usage))) {
+                    if (usage.NumVDisks && (!summary.HasMaxSourceUsage || IsUsageLess(summary.MaxSourceUsage, usage))) {
                         summary.MaxSourceUsage = usage;
                         summary.HasMaxSourceUsage = true;
                     }
-                    if (usage.NumSlots < usage.MaxSlots) {
+                    if (usage.NumVDisks < usage.ExpectedSlotCount) {
                         // Targets are evaluated in the state they would have after
                         // accepting one VDisk; otherwise a move to an almost-full
                         // PDisk could look better than it actually is.
                         const TPDiskUsage usageAfterMove{
-                            .NumSlots = usage.NumSlots + 1,
-                            .MaxSlots = usage.MaxSlots,
+                            .NumVDisks = usage.NumVDisks + 1,
+                            .ExpectedSlotCount = usage.ExpectedSlotCount,
                         };
                         if (!summary.HasBestTargetUsageAfterMove || IsUsageLess(usageAfterMove, summary.BestTargetUsageAfterMove)) {
                             summary.BestTargetUsageAfterMove = usageAfterMove;
@@ -244,9 +221,13 @@ namespace NKikimr::NBsController {
             // First, iterate over PDisk and initialize the map.
             for (const auto& pdisk : config.GetPDisk()) {
                 TPDiskId pdiskId(pdisk.GetNodeId(), pdisk.GetPDiskId());
+                const auto& metrics = pdisk.GetPDiskMetrics();
+                const ui32 expectedSlotCount = metrics.HasExpectedSlotCount()
+                    ? metrics.GetExpectedSlotCount()
+                    : std::max<ui32>(pdisk.GetExpectedSlotCount(), 1);
                 storageInfo.PDiskUsageMap[pdiskId] = {
-                    .NumSlots = pdisk.GetNumStaticSlots(), // initialize with static groups
-                    .MaxSlots = std::max<ui32>(pdisk.GetExpectedSlotCount(), 1),
+                    .NumVDisks = pdisk.GetNumStaticSlots(), // initialize with static groups
+                    .ExpectedSlotCount = expectedSlotCount,
                 };
             }
 
@@ -265,25 +246,27 @@ namespace NKikimr::NBsController {
                 }
 
                 const auto& statusStr = vslot.GetStatus();
-                NKikimrBlobStorage::EVDiskStatus status;
-                NKikimrBlobStorage::EVDiskStatus_Parse(statusStr, &status);
-
-                switch (status) {
-                    case NKikimrBlobStorage::ERROR:
-                    case NKikimrBlobStorage::READY:
-                        break;
-                    case NKikimrBlobStorage::INIT_PENDING:
-                    case NKikimrBlobStorage::REPLICATING:
-                        pdisksWithReplicatingVDisks.insert(pdiskId);
-                        replicatingVDisks++;
-                        break;
+                // Empty/unknown Status: Parse leaves value untouched; treat as ERROR
+                // (same as TVSlotInfo::GetStatus / value_or(ERROR)).
+                NKikimrBlobStorage::EVDiskStatus status = NKikimrBlobStorage::ERROR;
+                if (NKikimrBlobStorage::EVDiskStatus_Parse(statusStr, &status)) {
+                    switch (status) {
+                        case NKikimrBlobStorage::ERROR:
+                        case NKikimrBlobStorage::READY:
+                            break;
+                        case NKikimrBlobStorage::INIT_PENDING:
+                        case NKikimrBlobStorage::REPLICATING:
+                            pdisksWithReplicatingVDisks.insert(pdiskId);
+                            replicatingVDisks++;
+                            break;
+                    }
                 }
 
                 auto it = storageInfo.PDiskUsageMap.find(pdiskId);
                 if (it == storageInfo.PDiskUsageMap.end()) {
                     continue;
                 }
-                it->second.NumSlots += 1;
+                it->second.NumVDisks += 1;
             }
 
             storageInfo.PDisksWithReplicatingVDisks = pdisksWithReplicatingVDisks.size();

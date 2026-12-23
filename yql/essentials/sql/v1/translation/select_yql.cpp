@@ -1,11 +1,131 @@
 #include "select_yql.h"
 
 #include "context.h"
+#include "source.h"
 
+#include <util/generic/algorithm.h>
+#include <util/generic/array_ref.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/overloaded.h>
 #include <util/generic/scope.h>
+#include <util/stream/output.h>
 
 namespace NSQLTranslationV1 {
+
+class IYqlSource: public ISource {
+public:
+    explicit IYqlSource(TPosition position)
+        : ISource(std::move(position))
+    {
+    }
+
+    TAstNode* Translate(TContext& ctx) const override {
+        return Node_->Translate(ctx);
+    }
+
+    TNodePtr Build(TContext& ctx) override {
+        Y_UNUSED(ctx);
+        return Node_;
+    }
+
+    TMaybe<bool> AddColumn(TContext& ctx, TColumnNode& column) final {
+        Y_UNUSED(ctx, column);
+        return true;
+    }
+
+    ISource* GetSource() final {
+        return this;
+    }
+
+protected:
+    TNodePtr Node_;
+};
+
+class TYqlFlattenNodeBase: public IYqlSource {
+public:
+    using IYqlSource::IYqlSource;
+
+protected:
+    TNodePtr BuildBlockLambda(TNodePtr body) const {
+        return BuildLambda(Pos_, Y("row"), std::move(body), "res");
+    }
+};
+
+class TYqlFlattenColumnsNode final: public TYqlFlattenNodeBase {
+public:
+    explicit TYqlFlattenColumnsNode(TPosition position)
+        : TYqlFlattenNodeBase(std::move(position))
+    {
+    }
+
+    bool DoInit(TContext& ctx, ISource* src) override {
+        Y_UNUSED(ctx, src);
+        Node_ = Q(Y(Q("flatten_columns"), Y("YqlFlattenColumns", BuildBlockLambda(BuildFlattenColumns("row")))));
+        return true;
+    }
+
+    TNodePtr DoClone() const override {
+        return new TYqlFlattenColumnsNode(*this);
+    }
+};
+
+class TYqlFlattenByNode final: public TYqlFlattenNodeBase {
+public:
+    TYqlFlattenByNode(
+        TPosition position,
+        TString mode,
+        TFlattenByArgs&& args)
+        : TYqlFlattenNodeBase(std::move(position))
+        , Mode_(std::move(mode))
+        , Args_(std::move(args))
+    {
+    }
+
+    bool DoInit(TContext& ctx, ISource* src) override {
+        if (!InitFlattenBy(ctx, src)) {
+            return false;
+        }
+
+        TNodePtr preFlatten = Y("Void");
+        if (IsFlattenByExprs()) {
+            preFlatten = BuildLambda(Pos_, Y("row"), BuildPreFlattenMap(ctx));
+        }
+        TNodePtr flatten = BuildBlockLambda(BuildFlattenByColumns("row"));
+        Node_ = Q(Y(Q("flatten_by"), Y("YqlFlattenBy", std::move(preFlatten), std::move(flatten))));
+        return true;
+    }
+
+    TNodePtr DoClone() const override {
+        return new TYqlFlattenByNode(*this);
+    }
+
+private:
+    bool InitFlattenBy(TContext& ctx, ISource* src) {
+        TVector<TNodePtr> columns;
+        TVector<TNodePtr> expressions;
+        for (const auto& argument : Args_.Arguments) {
+            columns.push_back(argument.Column);
+            if (argument.Expression) {
+                expressions.push_back(argument.Expression);
+            }
+        }
+
+        if (!AddExpressions(ctx, columns, EExprSeat::FlattenBy) ||
+            !AddExpressions(ctx, expressions, EExprSeat::FlattenByExpr)) {
+            return false;
+        }
+
+        SetFlattenByMode(Mode_);
+        if (!ISource::DoInit(ctx, src)) {
+            return false;
+        }
+        const ISource& source = *this;
+        return NSQLTranslationV1::Init(ctx, this, source.Expressions(EExprSeat::FlattenByExpr));
+    }
+
+    TString Mode_;
+    TFlattenByArgs Args_;
+};
 
 class TYqlTableRefNode final: public INode, private TYqlTableRefArgs {
 public:
@@ -19,7 +139,7 @@ public:
         TNodePtr source = BuildDataSource();
         TNodePtr key = BuildKey(ctx);
 
-        if (!source->Init(ctx, src) || !key->Init(ctx, src)) {
+        if (!key || !source->Init(ctx, src) || !key->Init(ctx, src)) {
             return false;
         }
 
@@ -57,6 +177,10 @@ private:
 
         auto cluster = ToDeferredAtom(Cluster, ctx);
         auto key = ToDeferredAtom(Key, ctx);
+        if (!View.empty()) {
+            TNodePtr tableKey = BuildTableKey(Pos_, Service, cluster, key, View);
+            return tableKey->GetTableKeys()->BuildKeys(ctx, ITableKeys::EBuildKeysMode::INPUT);
+        }
 
         TNodePtr prefixed = ctx.GetPrefixedPath(Service, cluster, key);
         YQL_ENSURE(prefixed);
@@ -82,10 +206,10 @@ private:
     TNodePtr Node_;
 };
 
-class TYqlValuesNode final: public INode, private TYqlValuesArgs {
+class TYqlValuesNode final: public IYqlSource, private TYqlValuesArgs {
 public:
     TYqlValuesNode(TPosition position, TYqlValuesArgs&& args)
-        : INode(std::move(position))
+        : IYqlSource(std::move(position))
         , TYqlValuesArgs(std::move(args))
     {
     }
@@ -108,15 +232,22 @@ public:
     }
 
     TAstNode* Translate(TContext& ctx) const override {
-        TNodePtr node =
-            Y("YqlSelect",
-              Q(Y(Q(Y(Q("set_items"),
-                      Q(Y(Y("YqlSetItem",
-                            Q(Y(Q(Y(Q("values"),
-                                    Q(BuildColumnList()),
-                                    Values_))))))))),
-                  Q(Y(Q("set_ops"), Q(Y(Q("push"))))))));
-        return node->Translate(ctx);
+        return Build(ctx)->Translate(ctx);
+    }
+
+    TNodePtr Build(TContext& ctx) const {
+        Y_UNUSED(ctx);
+        return Y("YqlSelect",
+                 Q(Y(Q(Y(Q("set_items"),
+                         Q(Y(Y("YqlSetItem",
+                               Q(Y(Q(Y(Q("values"),
+                                       Q(BuildColumnList()),
+                                       Values_))))))))),
+                     Q(Y(Q("set_ops"), Q(Y(Q("push"))))))));
+    }
+
+    TNodePtr Build(TContext& ctx) final {
+        return static_cast<const TYqlValuesNode*>(this)->Build(ctx);
     }
 
     TNodePtr DoClone() const override {
@@ -190,10 +321,10 @@ private:
     TMaybe<TVector<TYqlColumnRef>> Columns_;
 };
 
-class TYqlSelectLikeNode: public INode {
+class TYqlSelectLikeNode: public IYqlSource {
 public:
     explicit TYqlSelectLikeNode(TPosition position)
-        : INode(std::move(position))
+        : IYqlSource(std::move(position))
     {
     }
 
@@ -227,11 +358,6 @@ protected:
 };
 
 class TYqlSetItemNode final: public TYqlSelectLikeNode, private TYqlSetItemArgs {
-    struct TProjectionItem {
-        TNodePtr Term;
-        bool IsAliasSynthetic = false;
-    };
-
 public:
     explicit TYqlSetItemNode(TYqlSetItemArgs&& args)
         : TYqlSelectLikeNode(args.Position)
@@ -240,9 +366,8 @@ public:
     }
 
     bool DoInit(TContext& ctx, ISource* src) override {
-        auto projection = InitProjection(ctx, src);
-
-        if (!projection ||
+        if (!InitProjection(ctx, src) ||
+            !InitWithout(ctx) ||
             !InitSource(ctx, src) ||
             (Where && !Where->GetRef().Init(ctx, src)) ||
             (GroupBy && !Init(ctx, src, *GroupBy)) ||
@@ -256,13 +381,14 @@ public:
         }
 
         TNodePtr item = Y();
-        {
-            TNodePtr items = BuildYqlResultItems(*projection);
-            if (!items) {
-                return false;
-            }
+        item->Add(Q(Y(Q("result"), Q(BuildYqlResultItems(ctx)))));
 
-            item->Add(Q(Y(Q("result"), Q(std::move(items)))));
+        if (Without) {
+            TNodePtr setting = Y(Q("without"), Q(BuildWithoutColumns(Without->Columns)));
+            if (Without->IsIfExists) {
+                setting->Add(Q("if_exists"));
+            }
+            item->Add(Q(std::move(setting)));
         }
 
         if (Distinct) {
@@ -279,7 +405,7 @@ public:
                     << Source->Sources.size() << " != " << Source->Constraints.size());
 
             TNodePtr from = Y();
-            for (const auto& source : Source->Sources) {
+            for (const TYqlSource& source : Source->Sources) {
                 if (auto element = BuildFromElement(ctx, source)) {
                     from->Add(std::move(*element));
                 } else {
@@ -309,6 +435,12 @@ public:
 
         if (GroupBy) {
             item->Add(Q(Y(Q("group_by"), Q(BuildGroupBy(*GroupBy)))));
+            if (Where && !ctx.GroupByExprAfterWhere) {
+                item->Add(Q(Y(Q("group_by_expr_before_where"))));
+            }
+            if (GroupBy->IsCompact) {
+                item->Add(Q(Y(Q("group_by_compact"))));
+            }
         }
 
         if (Having) {
@@ -336,72 +468,61 @@ public:
         return true;
     }
 
-    TAstNode* Translate(TContext& ctx) const override {
-        return Node_->Translate(ctx);
-    }
-
     TNodePtr DoClone() const override {
         return new TYqlSetItemNode(*this);
+    }
+
+    TMaybe<TOrderBy> ExtractOrderBy() {
+        return std::exchange(OrderBy, Nothing());
     }
 
     bool IsOrdered() const {
         return OrderBy.Defined();
     }
 
-    TMaybe<TVector<TString>> Columns() const {
-        return std::visit(
-            TOverloaded{
-                [&](const TVector<TNodePtr>& terms) -> TMaybe<TVector<TString>> {
-                    TVector<TString> columns(Reserve(terms.size()));
-                    for (const auto& term : terms) {
-                        columns.emplace_back(term->GetLabel());
-                    }
-                    return columns;
-                },
-                [](const TPlainAsterisk&) -> TMaybe<TVector<TString>> {
-                    return Nothing();
-                },
-            }, Projection);
+    TMaybe<TNodePtr> ExtractLimit() {
+        return std::exchange(Limit, Nothing());
+    }
+
+    TMaybe<TNodePtr> ExtractOffset() {
+        return std::exchange(Offset, Nothing());
     }
 
 private:
-    TMaybe<TVector<TProjectionItem>> InitProjection(TContext& ctx, ISource* src) const {
-        return std::visit(
-            TOverloaded{
-                [&](const TVector<TNodePtr>& terms) {
-                    YQL_ENSURE(!terms.empty());
-                    return InitTerms(ctx, src, terms);
-                },
-                [&](const TPlainAsterisk&) -> TMaybe<TVector<TProjectionItem>> {
-                    return TVector<TProjectionItem>{};
-                },
-            }, Projection);
+    bool InitWithout(TContext& ctx) const {
+        if (!Without || !IsJoin()) {
+            return true;
+        }
+        bool valid = true;
+        for (const auto& column : Without->Columns) {
+            if (column.Source.empty()) {
+                ctx.Error(column.Position) << "Expected correlation name for WITHOUT in JOIN";
+                valid = false;
+            }
+        }
+        return valid;
     }
 
-    TMaybe<TVector<TProjectionItem>>
-    InitTerms(TContext& ctx, ISource* src, const TVector<TNodePtr>& terms) const {
-        THashSet<TString> used = UsedLabels(terms);
-
-        TVector<TProjectionItem> items(Reserve(terms.size()));
-        for (size_t i = 0; i < terms.size(); ++i) {
-            const TNodePtr& term = terms[i];
-
-            auto [label, isSyntheticA] = TermAlias(term, i, used);
-            used.emplace(label);
-
-            term->SetLabel(label);
-
-            items.push_back({
-                .Term = term,
-                .IsAliasSynthetic = isSyntheticA,
-            });
+    TNodePtr BuildWithoutColumns(const TVector<TYqlWithout::TColumn>& withoutColumns) const {
+        TNodePtr columns = Y();
+        for (const auto& column : withoutColumns) {
+            columns->Add(Q(Y(
+                BuildQuotedAtom(column.Position, column.Source),
+                BuildQuotedAtom(column.Position, column.Name))));
         }
+        return columns;
+    }
 
-        if (!::NSQLTranslationV1::Init(ctx, src, terms)) {
-            return Nothing();
+    bool InitProjection(TContext& ctx, ISource* src) const {
+        YQL_ENSURE(!Projection.empty());
+        for (const auto& term : Projection) {
+            if (!term->IsAsterisk() && term->GetLabel().empty()) {
+                if (auto alias = ColumnAlias(term)) {
+                    term->SetLabel(*alias);
+                }
+            }
         }
-
-        return items;
+        return NSQLTranslationV1::Init(ctx, src, Projection);
     }
 
     bool InitSource(TContext& ctx, ISource* src) const {
@@ -413,10 +534,20 @@ private:
             if (!source.Node->Init(ctx, src)) {
                 return false;
             }
+
+            if (source.Flatten && !source.Flatten->Init(ctx, src)) {
+                return false;
+            }
         }
 
         for (const auto& constraint : Source->Constraints) {
-            if (constraint.Condition && !constraint.Condition->Init(ctx, src)) {
+            if (!std::visit(TOverloaded{
+                                [](std::monostate) { return true; },
+                                [&](const TNonNull<TNodePtr>& condition) { return condition->Init(ctx, src); },
+                                [&](const TYqlJoinConstraint::TUsingColumns& columns) {
+                                    return NSQLTranslationV1::Init(ctx, src, columns, &TDeferredAtom::Build);
+                                },
+                            }, constraint.Condition)) {
                 return false;
             }
         }
@@ -480,49 +611,19 @@ private:
         return true;
     }
 
-    THashSet<TString> UsedLabels(const TVector<TNodePtr>& terms) const {
-        THashSet<TString> used(terms.size());
-        for (const TNodePtr& term : terms) {
-            used.emplace(term->GetLabel());
-        }
-        return used;
-    }
-
-    std::pair<TString, /*isSynthetic=*/bool>
-    TermAlias(const TNodePtr& term, size_t i, const THashSet<TString>& used) const {
-        if (const TString& label = term->GetLabel(); !label.empty()) {
-            return {label, false};
-        }
-
-        if (TMaybe<TString> alias = ColumnAlias(term)) {
-            return {std::move(*alias), false};
-        }
-
-        for (;; ++i) {
-            TString alias = TStringBuilder() << "column" << i;
-            if (!used.contains(alias)) {
-                return {alias, true};
-            }
-        }
-    }
-
-    TNodePtr BuildYqlResultItems(const TVector<TProjectionItem>& projection) const {
-        if (projection.empty()) {
-            return BuildYqlResultItems(TPlainAsterisk());
-        }
-
+    TNodePtr BuildYqlResultItems(TContext& ctx) const {
         TNodePtr items = Y();
-        for (const auto& [term, isSynthetic] : projection) {
-            items->Add(BuildYqlResultItem(term->GetLabel(), isSynthetic, term));
+        for (const auto& term : Projection) {
+            items->Add(BuildYqlResultItem(term, ctx));
         }
         return items;
     }
 
-    TNodePtr BuildYqlResultItems(const TPlainAsterisk&) const {
-        return Y(BuildYqlResultItem(/*name=*/"", /*isSynthetic=*/false, Y("YqlStar")));
-    }
+    TNodePtr BuildYqlResultItem(TNodePtr term, TContext& ctx) const {
+        const TString& name = term->GetLabel();
+        const bool isSynthetic = name.empty() && !term->IsAsterisk();
+        const bool isImplicitlyLabeled = term->IsImplicitLabel();
 
-    TNodePtr BuildYqlResultItem(TString name, bool isSynthetic, TNodePtr term) const {
         TNodePtr nameAtom = BuildQuotedAtom(Pos_, name);
 
         TNodePtr item = Y("YqlResultItem");
@@ -530,6 +631,9 @@ private:
         item = L(std::move(item), Y("Void"));
         if (isSynthetic) {
             item = L(std::move(item), Q(Y(Q(Y(Q("synthetic"))))));
+        }
+        if (isImplicitlyLabeled && ctx.WarnOnAnsiAliasShadowing) {
+            item = L(std::move(item), Q(Y(Q(Y(Q("warnShadow"))))));
         }
         item = L(std::move(item), Y("lambda", Q(Y()), std::move(term)));
         return item;
@@ -543,20 +647,24 @@ private:
         TString name = *term->GetColumnName();
 
         if (const auto* source = term->GetSourceName();
-            source && !source->empty() &&
-            Source && 1 < Source->Sources.size()) {
+            source && !source->empty() && IsJoin()) {
             name.prepend(".").prepend(*source);
         }
 
         return name;
     }
 
-    TMaybe<TNodePtr> BuildFromElement(TContext& ctx, const TYqlSource& source) const {
-        const auto build = [this](TNodePtr node,
-                                  TString name,
-                                  const TVector<TYqlColumnRef>& columns,
-                                  bool isCTE = false)
+    TMaybe<TNodePtr> BuildFromElement(TContext& ctx, TYqlSource source) const {
+        const auto build = [this, &ctx, &source](
+                               TNodePtr node,
+                               TString name,
+                               const TVector<TYqlColumnRef>& columns,
+                               TYqlSourceAlias::EKind kind = TYqlSourceAlias::EKind::Subquery)
         {
+            if (auto x = MoveOutIfSource(node)) {
+                node = x->Build(ctx);
+            }
+
             YQL_ENSURE(!name.empty(), "An empty source name is unsupported");
 
             TNodePtr nameAtom = BuildQuotedAtom(Pos_, name);
@@ -570,38 +678,93 @@ private:
             x = L(std::move(x), std::move(node));
             x = L(std::move(x), std::move(nameAtom));
             x = L(std::move(x), Q(std::move(columnList)));
-            if (isCTE) {
-                x = L(std::move(x), Q(Y(Q(Y(Q("cte"))))));
+
+            TNodePtr settings = Y();
+            switch (kind) {
+                case TYqlSourceAlias::EKind::Subquery:
+                    break;
+                case TYqlSourceAlias::EKind::CTE:
+                    settings->Add(Q(Y(Q("cte"))));
+                    break;
+                case TYqlSourceAlias::EKind::IntoValues:
+                    settings->Add(Q(Y(Q("into_values"))));
+                    break;
             }
+            if (source.Flatten) {
+                settings->Add(source.Flatten);
+            }
+            if (source.Flatten || kind != TYqlSourceAlias::EKind::Subquery) {
+                x = L(std::move(x), Q(std::move(settings)));
+            }
+
             return Q(std::move(x));
         };
+
+        if (ISource* x = source.Node->GetSource()) {
+            TTableList tableList;
+            x->GetInputTables(tableList);
+
+            TNodePtr block = BuildInputTables(
+                x->GetPos(),
+                tableList,
+                /*inSubquery=*/false,
+                ctx.Scoped,
+                /*emitToCurrentBlock=*/true);
+
+            if (!block->Init(ctx, /*src=*/nullptr)) {
+                return Nothing();
+            }
+        }
 
         if (!source.Alias) {
             return build(source.Node, ctx.MakeName("_yql_source_"), /*columns=*/{});
         }
 
+        const auto kind = source.Alias->Kind;
+        const auto& columns = source.Alias->Columns;
+
+        if (auto* values = dynamic_cast<TYqlValuesNode*>(source.Node.Get())) {
+            if (kind == TYqlSourceAlias::EKind::IntoValues && columns.empty()) {
+                ctx.Error(source.Alias->Position)
+                    << "INTO VALUES requires specification of table columns";
+                return Nothing();
+            }
+
+            if (!values->SetColumns(columns, ctx)) {
+                return Nothing();
+            }
+
+            return build(source.Node, source.Alias->Name, /*columns=*/{});
+        }
+
         if (auto& columns = source.Alias->Columns) {
-            if (auto* values = dynamic_cast<TYqlValuesNode*>(source.Node.Get())) {
-                if (!values->SetColumns(columns, ctx)) {
+            switch (kind) {
+                case TYqlSourceAlias::EKind::Subquery:
+                    ctx.Error() << "Qualified by column names source alias "
+                                << "is viable only for VALUES statement at subquery";
                     return Nothing();
-                }
-
-                return build(source.Node, source.Alias->Name, /*columns=*/{});
+                case TYqlSourceAlias::EKind::CTE:
+                case TYqlSourceAlias::EKind::IntoValues:
+                    return build(source.Node, source.Alias->Name, columns, kind);
             }
-
-            if (source.Alias->Kind == TYqlSourceAlias::EKind::CTE) {
-                return build(source.Node, source.Alias->Name, columns, /*isCTE=*/true);
-            }
-
-            ctx.Error() << "Qualified by column names source alias "
-                        << "is viable only for VALUES statement";
-            return Nothing();
         }
 
         return build(source.Node, source.Alias->Name, /*columns=*/{});
     }
 
+    TNodePtr BuildJoinConstraint(const TYqlJoinConstraint::TUsingColumns& constraint) const {
+        auto columns = Y();
+        for (const auto& column : constraint) {
+            columns->Add(column.GetLiteral() ? column.Build() : Y("EvaluateAtom", column.Build()));
+        }
+        return Q(std::move(columns));
+    }
+
     TNodePtr BuildJoinConstraint(const TYqlJoinConstraint& constraint) const {
+        if (const auto* usingColumns = std::get_if<TYqlJoinConstraint::TUsingColumns>(&constraint.Condition)) {
+            return Q(Y(Q(ToString(constraint.Kind)), Q("using"), BuildJoinConstraint(*usingColumns)));
+        }
+
         // YQL has no IMPLICIT CROSS JOIN (COMMA) over JOIN precedence.
         // Consider the following query:
         // FROM       (VALUES (01)      ) AS a(a)
@@ -613,9 +776,12 @@ private:
             kind = EYqlJoinKind::Inner;
         }
 
-        TNodePtr condition = constraint.Condition;
+        TNodePtr condition;
         if (constraint.Kind == EYqlJoinKind::Cross) {
+            YQL_ENSURE(std::holds_alternative<std::monostate>(constraint.Condition));
             condition = Y("Bool", Q("true"));
+        } else {
+            condition = std::get<TNonNull<TNodePtr>>(constraint.Condition);
         }
 
         return Q(Y(
@@ -635,43 +801,61 @@ private:
         return std::visit(
             TOverloaded{
                 [&](const TNodePtr& key) {
-                    return BuildYqlGroup(key);
+                    TNodePtr alias;
+                    if (const TString& label = key->GetLabel(); !label.empty()) {
+                        TPosition pos = key->GetLabelPos().GetOrElse(key->GetPos());
+                        alias = BuildQuotedAtom(std::move(pos), label);
+                    }
+
+                    return BuildYqlGroup(key, std::move(alias));
                 },
                 [&](const TGroupingSets::TRollup& rollup) {
-                    return BuildGroupingSet("rollup", rollup.Expressions);
+                    return BuildGroupingSet("rollup", {&rollup.Expressions, 1});
                 },
                 [&](const TGroupingSets::TCube& cube) {
-                    return BuildGroupingSet("cube", cube.Expressions);
+                    return BuildGroupingSet("cube", {&cube.Expressions, 1});
                 },
                 [&](const TGroupingSets& groupingSets) {
-                    return BuildGroupingSet(groupingSets);
+                    return BuildGroupingSet("sets", groupingSets.Sets);
                 },
             },
             element);
     }
 
-    TNodePtr BuildGroupingSet(const TGroupingSets& groupingSet) const {
-        TNodePtr node = Y("YqlGroupingSet", Q("sets"));
-        for (const TVector<TNodePtr>& set : groupingSet.Sets) {
-            node = L(std::move(node), Q(BuildList(set)));
+    TNodePtr BuildGroupingSet(const TString& kind, TArrayRef<const TVector<TNodePtr>> sets) const {
+        const bool hasAlias = AnyOf(sets, [](const auto& set) {
+            return AnyOf(set, [](const TNodePtr& key) { return !key->GetLabel().empty(); });
+        });
+
+        TNodePtr node = Y("YqlGroupingSet", Q(kind));
+        TNodePtr aliases = hasAlias ? Y(Q(kind)) : nullptr;
+        for (const auto& set : sets) {
+            TNodePtr keys = Y();
+            TNodePtr names = hasAlias ? Y() : nullptr;
+            for (const TNodePtr& key : set) {
+                keys = L(std::move(keys), key);
+                if (hasAlias) {
+                    TPosition pos = key->GetLabelPos().GetOrElse(key->GetPos());
+                    names = L(std::move(names), BuildQuotedAtom(std::move(pos), key->GetLabel()));
+                }
+            }
+
+            node = L(std::move(node), Q(std::move(keys)));
+            if (hasAlias) {
+                aliases = L(std::move(aliases), Q(std::move(names)));
+            }
         }
-        return BuildYqlGroup(std::move(node));
+
+        return BuildYqlGroup(std::move(node), hasAlias ? Q(std::move(aliases)) : nullptr);
     }
 
-    TNodePtr BuildGroupingSet(TString kind, const TVector<TNodePtr>& exprs) const {
-        return BuildYqlGroup(Y("YqlGroupingSet", Q(std::move(kind)), Q(BuildList(exprs))));
-    }
-
-    TNodePtr BuildList(const TVector<TNodePtr>& exprs) const {
-        TNodePtr list = Y();
-        for (TNodePtr e : exprs) {
-            list = L(std::move(list), std::move(e));
+    TNodePtr BuildYqlGroup(TNodePtr node, TNodePtr aliases = {}) const {
+        TNodePtr group = Y("YqlGroup", Y("Void"), Y("lambda", Q(Y()), std::move(node)));
+        if (aliases) {
+            group = L(std::move(group), std::move(aliases));
         }
-        return list;
-    }
 
-    TNodePtr BuildYqlGroup(TNodePtr node) const {
-        return Y("YqlGroup", Y("Void"), Y("lambda", Q(Y()), std::move(node)));
+        return group;
     }
 
     TNodePtr BuildWindows(const TMap<TString, TWindow>& windows) const {
@@ -784,7 +968,9 @@ private:
         }
     }
 
-    TNodePtr Node_;
+    bool IsJoin() const {
+        return Source && 1 < Source->Sources.size();
+    }
 };
 
 class TYqlSelectNode final: public TYqlSelectLikeNode, private TYqlSelectArgs {
@@ -837,12 +1023,20 @@ public:
         return true;
     }
 
-    TAstNode* Translate(TContext& ctx) const override {
-        return Node_->Translate(ctx);
-    }
-
     TNodePtr DoClone() const override {
         return new TYqlSelectNode(*this);
+    }
+
+    EOrderKind GetOrderKind() const override {
+        return IsOrdered() ? EOrderKind::Sort : EOrderKind::None;
+    }
+
+    TMaybe<TOrderBy> ExtractOrderBy() {
+        YQL_ENSURE(!SetItems.empty());
+        if (1 < SetItems.size()) {
+            return std::exchange(OrderBy, Nothing());
+        }
+        return GetSingleSetItem().ExtractOrderBy();
     }
 
     bool IsOrdered() const {
@@ -853,12 +1047,31 @@ public:
         return GetSingleSetItem().IsOrdered();
     }
 
-    TMaybe<TVector<TString>> Columns() const {
+    TMaybe<TNodePtr> ExtractLimit() {
         YQL_ENSURE(!SetItems.empty());
         if (1 < SetItems.size()) {
-            return Nothing();
+            return std::exchange(Limit, Nothing());
         }
-        return GetSingleSetItem().Columns();
+        return GetSingleSetItem().ExtractLimit();
+    }
+
+    TMaybe<TNodePtr> ExtractOffset() {
+        YQL_ENSURE(!SetItems.empty());
+        if (1 < SetItems.size()) {
+            return std::exchange(Offset, Nothing());
+        }
+        return GetSingleSetItem().ExtractOffset();
+    }
+
+    bool HasStarInProjection() const {
+        for (const auto& arm : SetItems) {
+            for (const auto& term : arm.Projection) {
+                if (term->IsAsterisk()) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     const TYqlSelectArgs& Args() const {
@@ -874,7 +1087,14 @@ private:
         return *node;
     }
 
-    TNodePtr Node_;
+    TYqlSetItemNode& GetSingleSetItem() {
+        YQL_ENSURE(SetItems_.size() == 1);
+        INode* item = SetItems_.at(0).Get();
+        auto* node = dynamic_cast<TYqlSetItemNode*>(item);
+        YQL_ENSURE(node);
+        return *node;
+    }
+
     TVector<TNodePtr> SetItems_;
 };
 
@@ -909,33 +1129,33 @@ public:
         {
             block->Add(Y("let", "output", Source_));
 
-            if (!IsOrdered()) {
-                block->Add(Y("let", "output", Y("Unordered", "output")));
-            }
-
-            block->Add(Y("let", "result_sink",
-                         Y("DataSink", Q("result"))));
-
             TNodePtr options = Y();
             options->Add(Q(Y(Q("type"))));
             options->Add(Q(Y(Q("autoref"))));
 
-            if (!IsOrdered()) {
+            const bool ordered = IsOrdered();
+            if (!ordered) {
                 options->Add(Q(Y(Q("unordered"))));
             }
 
-            if (auto columns = Columns()) {
-                TNodePtr list = Y();
-                for (TString& column : *columns) {
-                    TNodePtr columnAtom = BuildQuotedAtom(Pos_, column);
-                    list = L(std::move(list), std::move(columnAtom));
+            TNodePtr settings = Q(std::move(options));
+
+            if (const auto* select = dynamic_cast<const TYqlSelectNode*>(Source_.Get())) {
+                TNodePtr writeOptions = Y("YqlSelectWriteOptions", "output", std::move(settings));
+                if (select->HasStarInProjection()) {
+                    writeOptions->Add(Q("has_star"));
                 }
 
-                options->Add(Q(Y(Q("columns"), Q(std::move(list)))));
+                block->Add(Y("let", "result_options", std::move(writeOptions)));
+                settings = BuildAtom(GetPos(), "result_options", NYql::TAstNodeFlags::Default);
             }
 
+            if (!ordered) {
+                block->Add(Y("let", "output", Y("Unordered", "output")));
+            }
+            block->Add(Y("let", "result_sink", Y("DataSink", Q("result"))));
             block->Add(Y("let", "world",
-                         Y("Write!", "world", "result_sink", Y("Key"), "output", Q(options))));
+                         Y("Write!", "world", "result_sink", Y("Key"), "output", std::move(settings))));
 
             block->Add(Y("return", Y("Commit!", "world", "result_sink")));
         }
@@ -960,14 +1180,6 @@ private:
         }
 
         return false;
-    }
-
-    TMaybe<TVector<TString>> Columns() const {
-        if (const auto* select = dynamic_cast<const TYqlSelectNode*>(Source_.Get())) {
-            return select->Columns();
-        }
-
-        return Nothing();
     }
 
     TNodePtr Source_;
@@ -999,13 +1211,17 @@ public:
         YQL_ENSURE(IsYqlSource(Source_));
     }
 
+    TString GetOpName() const override {
+        return "YqlSubLink";
+    }
+
     bool DoInit(TContext& ctx, ISource* src) override {
         if (!Source_->Init(ctx, src) ||
             !Init(ctx, src, Variant_)) {
             return false;
         }
 
-        Node_ = ToSubLink(Source_, Variant_);
+        Node_ = BuildSubLink(Source_, Variant_, ctx);
         return true;
     }
 
@@ -1038,13 +1254,13 @@ private:
         return in.Expression->Init(ctx, src);
     }
 
-    TNodePtr ToSubLink(TNodePtr source, const TVariant& variant) {
+    TNodePtr BuildSubLink(TNodePtr source, const TVariant& variant, TContext& ctx) {
         source = Y("lambda", Q(Y()), std::move(source));
         return std::visit(
             TOverloaded{
                 [&](const TScalar& x) { return ToSubLink(std::move(source), x); },
                 [&](const TExists& x) { return ToSubLink(std::move(source), x); },
-                [&](const TIn& x) { return ToSubLink(std::move(source), x); },
+                [&](const TIn& x) { return ToSubLink(std::move(source), x, ctx); },
             }, variant);
     }
 
@@ -1056,9 +1272,15 @@ private:
         return Y("YqlSubLink", Q("exists"), Y("Void"), Y("Void"), Y("Void"), std::move(lambda));
     }
 
-    TNodePtr ToSubLink(TNodePtr lambda, const TIn& in) {
+    TNodePtr ToSubLink(TNodePtr lambda, const TIn& in, const TContext& ctx) {
         TNodePtr compare = Y("lambda", Q(Y("value")), Y("==", in.Expression, "value"));
-        return Y("YqlSubLink", Q("any"), Y("Void"), Y("Void"), std::move(compare), std::move(lambda));
+        TNodePtr link = Y("YqlSubLink", Q("any"), Y("Void"), Y("Void"), std::move(compare), std::move(lambda));
+        if (!ctx.AnsiInForEmptyOrNullableItemsCollections.Defined()) {
+            link = L(std::move(link), Q(Y(Q(Y(Q("warnNoAnsiIn"))))));
+        } else if (*ctx.AnsiInForEmptyOrNullableItemsCollections) {
+            link = L(std::move(link), Q(Y(Q(Y(Q("ansiIn"))))));
+        }
+        return link;
     }
 
     static TNodePtr Unbox(TNodePtr node) {
@@ -1071,6 +1293,34 @@ private:
     TNodePtr Source_;
     TVariant Variant_;
     TNodePtr Node_;
+};
+
+class TYqlStarNode final: public TAstListNode {
+public:
+    TYqlStarNode(TPosition position, TMaybe<TString> source)
+        : TAstListNode(std::move(position))
+        , Source_(std::move(source))
+    {
+        Add(Source_ ? "YqlQualifiedStar" : "YqlStar");
+        if (Source_) {
+            Add(BuildQuotedAtom(Pos_, *Source_));
+        }
+    }
+
+    bool IsAsterisk() const override {
+        return true;
+    }
+
+    const TString* GetSourceName() const override {
+        return Source_ ? &*Source_ : nullptr;
+    }
+
+    TNodePtr DoClone() const override {
+        return new TYqlStarNode(Pos_, Source_);
+    }
+
+private:
+    TMaybe<TString> Source_;
 };
 
 EYqlSetOp AllQualified(EYqlSetOp op) {
@@ -1101,25 +1351,78 @@ TNodePtr GetYqlSource(const TNodePtr& node) {
     return nullptr;
 }
 
-TNodePtr ToTableExpression(TNodePtr source) {
-    TPosition position = source->GetPos();
+TSourcePtr ToTableExpression(TYqlSource source) {
+    TPosition position = source.Node->GetPos();
+
+    TMaybe<TOrderBy> orderBy;
+    TMaybe<TNodePtr> limit;
+    TMaybe<TNodePtr> offset;
+    if (auto* select = dynamic_cast<TYqlSelectNode*>(source.Node.Get())) {
+        orderBy = select->ExtractOrderBy();
+        limit = select->ExtractLimit();
+        offset = select->ExtractOffset();
+    }
 
     TYqlSelectArgs select = {
         .SetItems = {{
             .Position = position,
-            .Projection = TPlainAsterisk{},
+            .Projection = {BuildYqlStar(position)},
             .Source = TYqlJoin{
-                .Sources = {
-                    TYqlSource{
-                        .Node = std::move(source),
-                    },
-                },
+                .Sources = {std::move(source)},
             },
+            .OrderBy = std::move(orderBy),
         }},
         .SetOps = {EYqlSetOp::Push},
+        .Limit = std::move(limit),
+        .Offset = std::move(offset),
     };
 
     return BuildYqlSelect(std::move(position), std::move(select));
+}
+
+TNodePtr ToTableExpression(TNodePtr source) {
+    return ToTableExpression(TYqlSource{.Node = std::move(source)});
+}
+
+bool HasUnprojectedOrderByColumn(const TNodePtr& source) {
+    const auto* select = dynamic_cast<const TYqlSelectNode*>(source.Get());
+    if (!select || select->Args().SetItems.size() != 1 || select->Args().Limit || select->Args().Offset) {
+        return false;
+    }
+
+    const auto& item = select->Args().SetItems.front();
+    if (!item.OrderBy) {
+        return false;
+    }
+
+    THashSet<TString> projected;
+    for (const auto& term : item.Projection) {
+        if (term->IsAsterisk()) {
+            return false;
+        }
+        if (term->GetLabel()) {
+            projected.insert(term->GetLabel());
+        } else if (const auto* column = term->GetColumnName()) {
+            projected.insert(*column);
+            if (const auto* source = term->GetSourceName(); source && *source) {
+                projected.insert(DotJoin(*source, *column));
+            }
+        } else {
+            return false;
+        }
+    }
+
+    return AnyOf(item.OrderBy->Keys, [&](const auto& key) {
+        const auto* column = key->OrderExpr->GetColumnName();
+        if (!column) {
+            return false;
+        }
+        // ToTableExpression replaces the original source alias.
+        if (const auto* qualifier = key->OrderExpr->GetSourceName(); qualifier && *qualifier) {
+            return true;
+        }
+        return !projected.contains(*column) && !key->OrderExpr->CanBeType();
+    });
 }
 
 TYqlSelectArgs DestructYqlSelect(TNodePtr node) {
@@ -1139,11 +1442,30 @@ TNodePtr BuildYqlSelf(TPosition position) {
     return x;
 }
 
-TNodePtr BuildYqlValues(TPosition position, TYqlValuesArgs&& args) {
+TNodePtr BuildYqlStar(TPosition position, TMaybe<TString> source) {
+    return new TYqlStarNode(std::move(position), std::move(source));
+}
+
+TNodePtr BuildYqlFlattenColumns(TPosition position) {
+    return new TYqlFlattenColumnsNode(std::move(position));
+}
+
+TNodePtr BuildYqlFlattenBy(
+    TPosition position,
+    TString mode,
+    TFlattenByArgs&& args)
+{
+    return new TYqlFlattenByNode(
+        std::move(position),
+        std::move(mode),
+        std::move(args));
+}
+
+TSourcePtr BuildYqlValues(TPosition position, TYqlValuesArgs&& args) {
     return new TYqlValuesNode(std::move(position), std::move(args));
 }
 
-TNodePtr BuildYqlSelect(TPosition position, TYqlSelectArgs&& args) {
+TSourcePtr BuildYqlSelect(TPosition position, TYqlSelectArgs&& args) {
     return new TYqlSelectNode(std::move(position), std::move(args));
 }
 
@@ -1177,11 +1499,8 @@ TNodePtr BuildYqlStatement(TNodePtr node) {
 
 } // namespace NSQLTranslationV1
 
-template <>
-void Out<NSQLTranslationV1::EYqlSetOp>(
-    IOutputStream& out,
-    NSQLTranslationV1::EYqlSetOp value)
-{
+// TODO(YQL-21521): use GENERATE_ENUM_SERIALIZATION
+Y_DECLARE_OUT_SPEC(, NSQLTranslationV1::EYqlSetOp, out, value) {
     switch (value) {
         case NSQLTranslationV1::EYqlSetOp::Push:
             out << "push";

@@ -5,6 +5,7 @@ PEERDIR(
     ydb/core/blobstorage/vdisk/hulldb/base
     ydb/core/blobstorage/vdisk/protos
     ydb/core/protos
+    ydb/core/util
 )
 
 SRCS(
@@ -15,6 +16,7 @@ SRCS(
     fresh_data.h
     fresh_datasnap.cpp
     fresh_datasnap.h
+    fresh_packed_index.h
     fresh_segment.cpp
     fresh_segment.h
     fresh_segment_impl.h
@@ -24,5 +26,6 @@ SRCS(
 END()
 
 RECURSE_FOR_TESTS(
+    index_bench
     ut
 )

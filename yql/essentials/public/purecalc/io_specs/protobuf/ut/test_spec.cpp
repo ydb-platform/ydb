@@ -1,6 +1,6 @@
 #include <library/cpp/testing/unittest/registar.h>
 
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/interface/interface.h>
 #include <yql/essentials/public/purecalc/io_specs/protobuf/spec.h>
 #include <yql/essentials/public/purecalc/ut/protos/test_structs.pb.h>
 #include <library/cpp/protobuf/util/pb_io.h>
@@ -173,7 +173,6 @@ public:
     {
     }
 
-public:
     void OnObject(NPureCalcProto::TSimpleMessage* t) override {
         Buf_->push_back(t->GetX());
     }
@@ -191,7 +190,6 @@ public:
     using TType1 = TVector<std::pair<ui32, TString>>;
     using TType2 = TVector<TString>;
 
-public:
     TVariantConsumerImpl(TType0* q0, TType1* q1, TType2* q2, int* v)
         : Queue0_(q0)
         , Queue1_(q1)
@@ -232,7 +230,6 @@ public:
         Message_.SetAString("Hello!");
     }
 
-public:
     NPureCalcProto::TUnsplitted* Fetch() override {
         switch (I_) {
             case 0:
@@ -416,15 +413,18 @@ void CheckMessageIsInvalid(const TString& expectedExceptionMessage) {
 
     UNIT_ASSERT_EXCEPTION_CONTAINS([&]() {
         factory->MakePushStreamProgram(TProtobufInputSpec<T>(), TProtobufOutputSpec<T>(), "SELECT * FROM Input", ETranslationMode::SQL);
-    }(), yexception, expectedExceptionMessage);
+    }(), yexception,
+                                   TStringBuf{expectedExceptionMessage});
 
     UNIT_ASSERT_EXCEPTION_CONTAINS([&]() {
         factory->MakePullStreamProgram(TProtobufInputSpec<T>(), TProtobufOutputSpec<T>(), "SELECT * FROM Input", ETranslationMode::SQL);
-    }(), yexception, expectedExceptionMessage);
+    }(), yexception,
+                                   TStringBuf{expectedExceptionMessage});
 
     UNIT_ASSERT_EXCEPTION_CONTAINS([&]() {
         factory->MakePullListProgram(TProtobufInputSpec<T>(), TProtobufOutputSpec<T>(), "SELECT * FROM Input", ETranslationMode::SQL);
-    }(), yexception, expectedExceptionMessage);
+    }(), yexception,
+                                   TStringBuf{expectedExceptionMessage});
 }
 
 Y_UNIT_TEST(TestSimpleNested) {
@@ -590,6 +590,23 @@ Y_UNIT_TEST(TestUsedColumns) {
             ETranslationMode::SQL);
 
         UNIT_ASSERT_EQUAL(program->GetUsedColumns(), allFields);
+    }
+}
+
+Y_UNIT_TEST(TestChainingPartialConsumption) {
+    using namespace NYql::NPureCalc;
+    auto factory = MakeProgramFactory();
+    auto program = factory->MakePullListProgram(
+        TProtobufInputSpec<NPureCalcProto::TStringMessage>(),
+        TProtobufOutputSpec<NPureCalcProto::TStringMessage>(),
+        "SELECT * FROM Input", ETranslationMode::SQL);
+    for (const ui32 fetchCount : {0, 1, 2, 3}) {
+        auto output = program->Apply(program->Apply(MakeHolder<TStringMessageStreamImpl>()));
+        for (ui32 index = 0; index < fetchCount; ++index) {
+            const auto* message = output->Fetch();
+            UNIT_ASSERT(message);
+            UNIT_ASSERT_VALUES_EQUAL(message->GetX().size(), index);
+        }
     }
 }
 

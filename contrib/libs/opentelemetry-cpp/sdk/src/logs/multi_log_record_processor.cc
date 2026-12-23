@@ -6,8 +6,6 @@
 #include <utility>
 #include <vector>
 
-#include "opentelemetry/context/context.h"
-#include "opentelemetry/logs/severity.h"
 #include "opentelemetry/nostd/string_view.h"
 #include "opentelemetry/sdk/logs/multi_log_record_processor.h"
 #include "opentelemetry/sdk/logs/multi_recordable.h"
@@ -77,7 +75,8 @@ void MultiLogRecordProcessor::OnEmit(std::unique_ptr<Recordable> &&record) noexc
 }
 
 bool MultiLogRecordProcessor::EnabledImplementation(
-    const opentelemetry::context::Context &context,
+    const opentelemetry::nostd::variant<opentelemetry::trace::SpanContext,
+                                        opentelemetry::context::Context> &context_or_span,
     const opentelemetry::sdk::instrumentationscope::InstrumentationScope &instrumentation_scope,
     opentelemetry::logs::Severity severity,
     opentelemetry::nostd::string_view event_name) const noexcept
@@ -90,12 +89,36 @@ bool MultiLogRecordProcessor::EnabledImplementation(
   for (const auto &processor : processors_)
   {
     if (processor != nullptr &&
-        processor->Enabled(context, instrumentation_scope, severity, event_name))
+        processor->Enabled(context_or_span, instrumentation_scope, severity, event_name))
     {
       return true;
     }
   }
 
+  return false;
+}
+
+bool MultiLogRecordProcessor::HasEnabledFilter() const noexcept
+{
+  for (const auto &processor : processors_)
+  {
+    if (processor != nullptr && processor->HasEnabledFilter())
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool MultiLogRecordProcessor::RecordableEnforcesLogRecordLimits() const noexcept
+{
+  for (const auto &processor : processors_)
+  {
+    if (processor != nullptr && processor->RecordableEnforcesLogRecordLimits())
+    {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -146,9 +169,10 @@ bool MultiLogRecordProcessor::InternalForceFlush(std::chrono::microseconds timeo
 
 bool MultiLogRecordProcessor::InternalShutdown(std::chrono::microseconds timeout) noexcept
 {
-  bool result           = true;
-  auto start_time       = std::chrono::system_clock::now();
-  auto overflow_checker = std::chrono::system_clock::time_point::max();
+  bool result                = true;
+  bool has_unlimited_timeout = timeout == (std::chrono::microseconds::max)();
+  auto start_time            = std::chrono::system_clock::now();
+  auto overflow_checker      = std::chrono::system_clock::time_point::max();
   std::chrono::system_clock::time_point expire_time;
   if (std::chrono::duration_cast<std::chrono::microseconds>(overflow_checker - start_time) <=
       timeout)
@@ -162,7 +186,14 @@ bool MultiLogRecordProcessor::InternalShutdown(std::chrono::microseconds timeout
   }
   for (auto &processor : processors_)
   {
-    result |= processor->Shutdown(timeout);
+    if (!processor->Shutdown(timeout))
+    {
+      result = false;
+    }
+    if (has_unlimited_timeout)
+    {
+      continue;
+    }
     start_time = std::chrono::system_clock::now();
     if (expire_time > start_time)
     {

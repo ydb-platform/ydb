@@ -36,8 +36,7 @@ public:
     {
     }
 
-    ~TLimitedLogBackend() final {
-    }
+    ~TLimitedLogBackend() final = default;
 
     void ReopenLog() final {
         Backend_->ReopenLog();
@@ -68,8 +67,7 @@ public:
     {
     }
 
-    ~TEmergencyLogOutput() override {
-    }
+    ~TEmergencyLogOutput() override = default;
 
 private:
     [[nodiscard]] inline size_t Avail() const noexcept {
@@ -92,7 +90,6 @@ private:
         }
     }
 
-private:
     std::array<char, 1 << 20> Buf_;
     char* Current_;
     char* const End_;
@@ -243,6 +240,8 @@ NYql::NLog::TFormatter Formatter(const NYql::NProto::TLoggingConfig& config) {
             return NYql::NLog::LegacyFormat;
         case NYql::NProto::TLoggingConfig_TFormat::kJsonFormat:
             return NYql::NLog::JsonFormat;
+        case NYql::NProto::TLoggingConfig_TFormat::kLegacyFormatWithYtTimestamp:
+            return NYql::NLog::LegacyFormatWithYtTimestamp;
         case NYql::NProto::TLoggingConfig_TFormat::FORMAT_NOT_SET:
             return NYql::NLog::LegacyFormat;
     }

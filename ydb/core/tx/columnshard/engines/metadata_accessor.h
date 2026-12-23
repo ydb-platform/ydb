@@ -28,8 +28,13 @@ namespace NKikimr::NOlap::NReader::NCommon {
 class ISourcesConstructor;
 }
 
+namespace NKikimr::NOlap::NDataLocks {
+class TManager;
+}
+
 namespace NKikimr::NOlap {
 class IColumnEngine;
+class TPKRangesFilter;
 
 class ITableMetadataAccessor {
 private:
@@ -62,7 +67,7 @@ public:
 
     NColumnShard::TUnifiedPathId GetPathIdVerified() const {
         std::optional<NColumnShard::TUnifiedOptionalPathId> result = GetPathId();
-        AFL_VERIFY(result);
+        YDB_LOG_VERIFY(result);
         return *result;
     }
 
@@ -76,7 +81,7 @@ public:
 
     std::shared_ptr<ISnapshotSchema> GetSnapshotSchemaVerified(const TVersionedPresetSchemas& vSchemas, const TSnapshot& snapshot) const {
         auto result = GetSnapshotSchemaOptional(vSchemas, snapshot);
-        AFL_VERIFY(!!result);
+        YDB_LOG_VERIFY(!!result);
         return result;
     }
 
@@ -84,7 +89,7 @@ public:
 
     std::shared_ptr<const TVersionedIndex> GetVersionedIndexCopyVerified(TVersionedPresetSchemas& vSchemas) const {
         auto result = GetVersionedIndexCopyOptional(vSchemas);
-        AFL_VERIFY(!!result);
+        YDB_LOG_VERIFY(!!result);
         return result;
     }
 
@@ -93,6 +98,7 @@ public:
         const NOlap::IPathIdTranslator& PathIdTranslator;
         const IColumnEngine& Engine;
         std::shared_ptr<NLWTrace::TOrbit> Orbit;
+        std::shared_ptr<NDataLocks::TManager> DataLocksManager;
 
     public:
         const NOlap::IPathIdTranslator& GetPathIdTranslator() const {
@@ -107,17 +113,23 @@ public:
             return Orbit;
         }
 
-        TSelectMetadataContext(
-            const NOlap::IPathIdTranslator& pathIdTranslator, const IColumnEngine& engine, const std::shared_ptr<NLWTrace::TOrbit>& orbit)
+        const std::shared_ptr<NDataLocks::TManager>& GetDataLocksManager() const {
+            return DataLocksManager;
+        }
+
+        TSelectMetadataContext(const NOlap::IPathIdTranslator& pathIdTranslator, const IColumnEngine& engine,
+            const std::shared_ptr<NLWTrace::TOrbit>& orbit, const std::shared_ptr<NDataLocks::TManager>& dataLocksManager)
             : PathIdTranslator(pathIdTranslator)
             , Engine(engine)
             , Orbit(orbit)
+            , DataLocksManager(dataLocksManager)
         {
         }
     };
 
     virtual std::unique_ptr<NReader::NCommon::ISourcesConstructor> SelectMetadata(const TSelectMetadataContext& context,
         const NReader::TReadDescription& readDescription, const NReader::EReaderClass readerClass) const = 0;
+    virtual bool ArePortionsLoaded(const IColumnEngine& engine, const TPKRangesFilter& ranges) const = 0;
     virtual std::optional<TGranuleShardingInfo> GetShardingInfo(
         const std::shared_ptr<const TVersionedIndex>& indexVersionsPointer, const NOlap::TSnapshot& ss) const = 0;
 };
@@ -145,6 +157,7 @@ public:
 
     virtual std::unique_ptr<NReader::NCommon::ISourcesConstructor> SelectMetadata(const TSelectMetadataContext& context,
         const NReader::TReadDescription& readDescription, const NReader::EReaderClass readerClass) const override;
+    virtual bool ArePortionsLoaded(const IColumnEngine& engine, const TPKRangesFilter& ranges) const override;
 
     virtual std::optional<TGranuleShardingInfo> GetShardingInfo(
         const std::shared_ptr<const TVersionedIndex>& indexVersionsPointer, const NOlap::TSnapshot& ss) const override {
@@ -184,6 +197,10 @@ public:
 
     virtual std::unique_ptr<NReader::NCommon::ISourcesConstructor> SelectMetadata(const TSelectMetadataContext& context,
         const NReader::TReadDescription& readDescription, const NReader::EReaderClass readerClass) const override;
+
+    virtual bool ArePortionsLoaded(const IColumnEngine& /*engine*/, const TPKRangesFilter& /*ranges*/) const override {
+        return true;
+    }
 };
 
 }   // namespace NKikimr::NOlap

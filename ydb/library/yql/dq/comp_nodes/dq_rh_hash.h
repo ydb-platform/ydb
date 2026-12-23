@@ -5,7 +5,9 @@
 #include <util/system/types.h>
 #include <util/generic/bitops.h>
 #include <util/generic/yexception.h>
+#include <optional>
 #include <span>
+#include <utility>
 
 #include <yql/essentials/minikql/mkql_rh_hash_utils.h>
 #include <yql/essentials/utils/is_pod.h>
@@ -94,10 +96,38 @@ public:
 
     // returns iterator
     Y_FORCE_INLINE char* Insert(TKey key, const ui32 hash, bool& isNew) {
+        return InsertWithEqual(key, hash, isNew, EqualLocal_);
+    }
+
+    template <typename TProbeEqual>
+    Y_FORCE_INLINE char* InsertWithEqual(TKey key, const ui32 hash, bool& isNew, TProbeEqual&& equal) {
+        return InsertWithEqual(key, hash, isNew, std::forward<TProbeEqual>(equal), [](TKey value) { return value; });
+    }
+
+    template <typename TProbeEqual, typename TCreateKey>
+    Y_FORCE_INLINE char* InsertWithEqual(TKey key, const ui32 hash, bool& isNew, TProbeEqual&& equal, TCreateKey&& createKey) {
         auto ptr = MakeIterator(hash, Data_, CapacityShift_);
-        auto ret = InsertImpl(key, hash, isNew, Data_, DataEnd_, ptr);
+        auto ret = InsertImpl(key, hash, isNew, Data_, DataEnd_, ptr, equal, createKey);
         Size_ += isNew ? 1 : 0;
         return ret;
+    }
+
+    Y_FORCE_INLINE void Prefetch(const ui32 hash) {
+        NYql::PrefetchForWrite(MakeIterator(hash, Data_, CapacityShift_));
+    }
+
+    Y_FORCE_INLINE std::optional<TKey> ProbeHash(ui32 hash) const {
+        auto* ptr = MakeIterator(hash, Data_, CapacityShift_);
+        for (i32 distance = 0; ; ++distance) {
+            const auto psl = ReadUnaligned<TPSLStorage>(GetPslPtr(ptr));
+            if (psl.Distance < distance) {
+                return std::nullopt;
+            }
+            if (psl.Hash == hash) {
+                return GetKeyValue(ptr);
+            }
+            AdvancePointer(ptr, Data_, DataEnd_);
+        }
     }
 
     // should be called after Insert if isNew is true
@@ -189,7 +219,7 @@ private:
         char* OriginalIterator;
     };
 
-    Y_FORCE_INLINE char* MakeIterator(const ui32 hash, char* data, ui32 capacityShift) {
+    static Y_FORCE_INLINE char* MakeIterator(const ui32 hash, char* data, ui32 capacityShift) {
         // Use most significant bits; only top 32 bits of (hash << 32) can be non-zero, lower bits of the bucket will be zeroes when growing beyond 32-bit capacities.
         // Affects performance somewhat but at least you can have humongous hash maps
         ui64 bucket = (static_cast<ui64>(hash) << 32) >> capacityShift;
@@ -197,7 +227,9 @@ private:
         return ptr;
     }
 
-    Y_FORCE_INLINE char* InsertImpl(TKey key, const ui32 hash, bool& isNew, char* data, char* dataEnd, char* ptr) {
+    template <typename TProbeEqual, typename TCreateKey>
+    Y_FORCE_INLINE char* InsertImpl(TKey key, const ui32 hash, bool& isNew, char* data, char* dataEnd, char* ptr,
+        TProbeEqual& equal, TCreateKey&& createKey) {
         isNew = false;
         TPSLStorage psl(hash);
         char* returnPtr;
@@ -206,6 +238,7 @@ private:
             TPSLStorage pslData = ReadUnaligned<TPSLStorage>(pslPtr);
             i32 pslDistance = pslData.Distance;
             if (pslDistance < 0) {
+                key = createKey(key);
                 isNew = true;
                 WriteUnaligned<TPSLStorage>(pslPtr, psl);
                 SetKeyValue(ptr, key);
@@ -213,11 +246,12 @@ private:
             }
 
             ui64 pslHash = pslData.Hash;
-            if (pslHash == psl.Hash && EqualLocal_(GetKeyValue(ptr), key)) {
+            if (pslHash == psl.Hash && equal(GetKeyValue(ptr), key)) {
                 return ptr;
             }
 
             if (psl.Distance > pslDistance) {
+                key = createKey(key);
                 returnPtr = ptr;
 
                 // swap keys & states
@@ -309,7 +343,7 @@ private:
     Y_NO_INLINE void CopyBatch(std::span<TInternalBatchRequestItem> batch, char* newData, char* newDataEnd) {
         for (auto& r : batch) {
             bool isNew;
-            InsertImpl(r.GetKey(), r.Hash, isNew, newData, newDataEnd, r.InitialIterator);
+            InsertImpl(r.GetKey(), r.Hash, isNew, newData, newDataEnd, r.InitialIterator, EqualLocal_, [](TKey value) { return value; });
             Y_ASSERT(isNew);
         }
     }

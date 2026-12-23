@@ -1,7 +1,9 @@
 #include "event_pb.h"
+#include "event_payload_budget.h"
 #include "events.h"
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <ydb/library/actors/interconnect/rdma/mem_pool.h>
 #include <ydb/library/actors/protos/unittests.pb.h>
 
 using namespace NActors;
@@ -56,7 +58,7 @@ Y_UNIT_TEST_SUITE(TEventProtoWithPayload) {
 
         TString chunkerRes;
         TCoroutineChunkSerializer chunker;
-        chunker.SetSerializingEvent(&msg, true);
+        chunker.SetSerializingEvent(&msg, true, false);
         while (!chunker.IsComplete()) {
             char buffer[4096];
             auto range = chunker.FeedBuf(buffer, sizeof(buffer));
@@ -82,6 +84,87 @@ Y_UNIT_TEST_SUITE(TEventProtoWithPayload) {
         }
     }
 
+    Y_UNIT_TEST(PayloadLengthBudgetBoundaries) {
+        using NActors::NPrivate::PayloadBytesFit;
+        UNIT_ASSERT(PayloadBytesFit(5, 2, 3));
+        UNIT_ASSERT(!PayloadBytesFit(5, 2, 4));
+        UNIT_ASSERT(PayloadBytesFit(0, 0, 0));
+        // Reading another length field can leave less space than already committed.
+        UNIT_ASSERT(!PayloadBytesFit(4, 5, 0));
+        UNIT_ASSERT(!PayloadBytesFit(Max<size_t>(), Max<size_t>() - 1, 2));
+    }
+
+    Y_UNIT_TEST(PayloadRopesExactlyFillBody) {
+        TEvMessageWithPayload event;
+        event.AddPayload(TRope());
+        event.AddPayload(MakeStringRope("ab"));
+        event.AddPayload(MakeStringRope("cde"));
+        THolder<TAllocChunkSerializer> serializer = MakeHolder<TAllocChunkSerializer>();
+        UNIT_ASSERT(event.SerializeToArcadiaStream(serializer.Get()));
+        TIntrusivePtr<TEventSerializedData> data = serializer->Release(event.CreateSerializationInfo(false));
+        THolder<TEvMessageWithPayload> parsed(TEvMessageWithPayload::Load(data.Get()));
+        UNIT_ASSERT_VALUES_EQUAL(parsed->GetPayloadCount(), 3u);
+        for (ui32 i = 0; i < 3; ++i) {
+            UNIT_ASSERT_EQUAL(parsed->GetPayload(i), event.GetPayload(i));
+        }
+    }
+
+    Y_UNIT_TEST(PayloadCountAndLengthsAcrossVarintBoundary) {
+        for (size_t count : {127, 128}) {
+            TEvMessageWithPayload event;
+            event.Record.SetMeta("after payloads");
+            event.AddPayload(TRope(TString(127, 'a')));
+            event.AddPayload(TRope(TString(128, 'b')));
+            event.AddPayload(TRope(TString(16384, 'c')));
+            for (size_t i = 3; i < count; ++i) {
+                event.AddPayload(TRope());
+            }
+
+            THolder<TAllocChunkSerializer> serializer = MakeHolder<TAllocChunkSerializer>();
+            UNIT_ASSERT(event.SerializeToArcadiaStream(serializer.Get()));
+            TIntrusivePtr<TEventSerializedData> data = serializer->Release(event.CreateSerializationInfo(false));
+            THolder<TEvMessageWithPayload> parsed(TEvMessageWithPayload::Load(data.Get()));
+            UNIT_ASSERT_VALUES_EQUAL(parsed->Record.GetMeta(), "after payloads");
+            UNIT_ASSERT_VALUES_EQUAL(parsed->GetPayloadCount(), count);
+            for (ui32 i = 0; i < count; ++i) {
+                UNIT_ASSERT_EQUAL(parsed->GetPayload(i), event.GetPayload(i));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(CoroutineSerializerAbortDuringPayload) {
+        TEvMessageWithPayload msg;
+        msg.Record.SetMeta("record after payload");
+        msg.AddPayload(MakeStringRope(TString(1024, 'x')));
+        auto serializer = MakeHolder<TAllocChunkSerializer>();
+        UNIT_ASSERT(msg.SerializeToArcadiaStream(serializer.Get()));
+        const TString expected = serializer->Release(msg.CreateSerializationInfo(false))->GetString();
+
+        // Stop inside the payload count, rope size, and rope body respectively.
+        for (size_t feedSize : {1, 2, 64}) {
+            TCoroutineChunkSerializer chunker;
+            chunker.SetSerializingEvent(&msg, true, false);
+            char buffer[64];
+            auto chunks = chunker.FeedBuf(buffer, feedSize);
+            TString prefix;
+            for (const auto& chunk : chunks) {
+                prefix.append(chunk.Buf, chunk.Size);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(prefix, expected.substr(0, feedSize));
+            UNIT_ASSERT(!chunker.IsComplete());
+            UNIT_ASSERT_VALUES_EQUAL(chunker.GetCurrentEvent(), &msg);
+            chunker.Abort();
+            UNIT_ASSERT(chunker.IsComplete());
+            UNIT_ASSERT(!chunker.IsSuccessfull());
+            UNIT_ASSERT_VALUES_EQUAL(chunker.ByteCount(), feedSize);
+            TString afterAbort;
+            for (const auto& chunk : chunks) {
+                afterAbort.append(chunk.Buf, chunk.Size);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(afterAbort, prefix);
+        }
+    }
+
     Y_UNIT_TEST(CoroutineSerializerChunkSizesAroundSlopBoundary) {
         TEvMessageWithPayload msg;
         msg.Record.SetMeta("hello, world!");
@@ -96,7 +179,7 @@ Y_UNIT_TEST_SUITE(TEventProtoWithPayload) {
         for (size_t chunkSize = 1; chunkSize <= 32; ++chunkSize) {
             TString actual;
             TCoroutineChunkSerializer chunker;
-            chunker.SetSerializingEvent(&msg, true);
+            chunker.SetSerializingEvent(&msg, true, false);
             while (!chunker.IsComplete()) {
                 TString buffer(chunkSize, '\0');
                 for (const auto& chunk : chunker.FeedBuf(buffer.begin(), buffer.size())) {
@@ -106,6 +189,131 @@ Y_UNIT_TEST_SUITE(TEventProtoWithPayload) {
             UNIT_ASSERT(chunker.IsSuccessfull());
             UNIT_ASSERT_VALUES_EQUAL_C(actual, expected, "chunkSize# " << chunkSize);
         }
+    }
+
+    Y_UNIT_TEST(CoroutineSerializerCopiesAliasedDataToBuffer) {
+        TEvMessageWithPayload msg;
+        msg.Record.SetMeta("hello, world!");
+        msg.Record.AddPayloadId(msg.AddPayload(MakeStringRope(TString(1024, 'x'))));
+
+        auto serializer = MakeHolder<TAllocChunkSerializer>();
+        UNIT_ASSERT(msg.SerializeToArcadiaStream(serializer.Get()));
+        const TString expected = serializer->Release(msg.CreateSerializationInfo(false))->GetString();
+
+        TCoroutineChunkSerializer chunker;
+        chunker.SetSerializingEvent(&msg, true, false);
+
+        TString actual;
+        char buffer[4096];
+        while (!chunker.IsComplete()) {
+            for (const auto& chunk : chunker.FeedBuf(buffer, sizeof(buffer),
+                    TCoroutineChunkSerializer::EAliasedMode::CopyToBuffer)) {
+                UNIT_ASSERT(!chunk.MemRegion);
+                UNIT_ASSERT(buffer <= chunk.Buf);
+                UNIT_ASSERT(chunk.Buf + chunk.Size <= std::end(buffer));
+                actual.append(chunk.Buf, chunk.Size);
+            }
+        }
+
+        UNIT_ASSERT(chunker.IsSuccessfull());
+        UNIT_ASSERT_VALUES_EQUAL(actual, expected);
+    }
+
+    Y_UNIT_TEST(CoroutineSerializerPreservesRdmaAliasedData) {
+        constexpr size_t payloadSize = 1024;
+
+        const auto memPool = NInterconnect::NRdma::CreateDummyMemPool();
+        auto rdmaBuffer = memPool->AllocRcBuf(payloadSize, 0).value();
+        memset(rdmaBuffer.GetDataMut(), 'x', payloadSize);
+
+        const char* payloadData = rdmaBuffer.GetData();
+        const auto memRegion = NInterconnect::NRdma::TryExtractFromRcBuf(rdmaBuffer);
+        UNIT_ASSERT(!memRegion.Empty());
+
+        TEvMessageWithPayload msg;
+        msg.Record.SetMeta("hello, world!");
+        msg.Record.AddPayloadId(msg.AddPayload(TRope(std::move(rdmaBuffer))));
+
+        auto serializer = MakeHolder<TAllocChunkSerializer>();
+        UNIT_ASSERT(msg.SerializeToArcadiaStream(serializer.Get()));
+        const TString expected = serializer->Release(msg.CreateSerializationInfo(false))->GetString();
+
+        TCoroutineChunkSerializer chunker;
+        chunker.SetSerializingEvent(&msg, true, false);
+
+        TString actual;
+        bool foundRdmaPayload = false;
+        char buffer[4096];
+        while (!chunker.IsComplete()) {
+            for (const auto& chunk : chunker.FeedBuf(buffer, sizeof(buffer),
+                    TCoroutineChunkSerializer::EAliasedMode::CopyToBuffer)) {
+                if (chunk.MemRegion) {
+                    UNIT_ASSERT(!foundRdmaPayload);
+                    UNIT_ASSERT(chunk.MemRegion == memRegion.GetMemRegion());
+                    UNIT_ASSERT(chunk.Buf == payloadData);
+                    UNIT_ASSERT_VALUES_EQUAL(chunk.Size, payloadSize);
+                    foundRdmaPayload = true;
+                } else {
+                    UNIT_ASSERT(buffer <= chunk.Buf);
+                    UNIT_ASSERT(chunk.Buf + chunk.Size <= std::end(buffer));
+                }
+                actual.append(chunk.Buf, chunk.Size);
+            }
+        }
+
+        UNIT_ASSERT(chunker.IsSuccessfull());
+        UNIT_ASSERT(foundRdmaPayload);
+        UNIT_ASSERT_VALUES_EQUAL(actual, expected);
+    }
+
+    // Verifies that an RDMA-backed aliased payload remains zero-copy while a regular
+    // aliased payload is copied into the serializer's RDMA buffer.
+    Y_UNIT_TEST(CoroutineSerializerHandlesMixedAliasedData) {
+        constexpr size_t payloadSize = 1024;
+
+        const auto memPool = NInterconnect::NRdma::CreateDummyMemPool();
+        auto rdmaBuffer = memPool->AllocRcBuf(payloadSize, 0).value();
+        memset(rdmaBuffer.GetDataMut(), 'r', payloadSize);
+
+        const char* rdmaPayloadData = rdmaBuffer.GetData();
+        const auto memRegion = NInterconnect::NRdma::TryExtractFromRcBuf(rdmaBuffer);
+        UNIT_ASSERT(!memRegion.Empty());
+
+        TEvMessageWithPayload msg;
+        msg.Record.SetMeta("hello, world!");
+        msg.Record.AddPayloadId(msg.AddPayload(MakeStringRope(TString(payloadSize, 't'))));
+        msg.Record.AddPayloadId(msg.AddPayload(TRope(std::move(rdmaBuffer))));
+
+        auto serializer = MakeHolder<TAllocChunkSerializer>();
+        UNIT_ASSERT(msg.SerializeToArcadiaStream(serializer.Get()));
+        const TString expected = serializer->Release(msg.CreateSerializationInfo(false))->GetString();
+
+        TCoroutineChunkSerializer chunker;
+        chunker.SetSerializingEvent(&msg, true, false);
+
+        TString actual;
+        bool foundRdmaPayload = false;
+        char buffer[4096];
+        while (!chunker.IsComplete()) {
+            for (const auto& chunk : chunker.FeedBuf(buffer, sizeof(buffer),
+                    TCoroutineChunkSerializer::EAliasedMode::CopyToBuffer)) {
+                if (chunk.MemRegion) {
+                    UNIT_ASSERT(!foundRdmaPayload);
+                    UNIT_ASSERT(chunk.MemRegion == memRegion.GetMemRegion());
+                    UNIT_ASSERT(chunk.Buf == rdmaPayloadData);
+                    UNIT_ASSERT_VALUES_EQUAL(chunk.Size, payloadSize);
+                    foundRdmaPayload = true;
+                } else {
+                    UNIT_ASSERT(buffer <= chunk.Buf);
+                    UNIT_ASSERT(chunk.Buf + chunk.Size <= std::end(buffer));
+                }
+                actual.append(chunk.Buf, chunk.Size);
+            }
+        }
+
+        UNIT_ASSERT(chunker.IsSuccessfull());
+        UNIT_ASSERT(foundRdmaPayload);
+        UNIT_ASSERT_VALUES_EQUAL(actual, expected);
     }
 
 #if (!defined(_tsan_enabled_))
@@ -176,6 +384,36 @@ Y_UNIT_TEST_SUITE(TEventProtoWithPayload) {
         UNIT_ASSERT_VALUES_EQUAL(record.PayloadIdSize(), 2);
         UNIT_ASSERT_VALUES_EQUAL(record.GetPayloadId(0), msg.GetPayloadId(0));
         UNIT_ASSERT_VALUES_EQUAL(record.GetPayloadId(1), msg.GetPayloadId(1));
+    }
+
+    Y_UNIT_TEST(PreSerializedRopeMatchesStream) {
+        TMessageWithPayload prefix;
+        prefix.SetMeta("pre-serialized metadata");
+        prefix.AddSomeData("first");
+        TString preSerializedData;
+        UNIT_ASSERT(prefix.SerializeToString(&preSerializedData));
+
+        for (bool withPayload : {false, true}) {
+            TEvMessageWithPayloadPreSerialized event;
+            auto* record = event.MutableRecord();
+            record->AddSomeData("second");
+            if (withPayload) {
+                record->AddPayloadId(event.AddPayload(TRope(TString("payload"))));
+            }
+            for (const auto& serialized : {preSerializedData, TString()}) {
+                event.PreSerializedData = serialized;
+
+                auto serializer = MakeHolder<TAllocChunkSerializer>();
+                UNIT_ASSERT(event.SerializeToArcadiaStream(serializer.Get()));
+                auto stream = serializer->Release(event.CreateSerializationInfo(false));
+
+                auto rope = event.SerializeToRope(GetDefaultRcBufAllocator());
+                UNIT_ASSERT(rope.has_value());
+                UNIT_ASSERT_VALUES_EQUAL(rope->GetSize(), event.CalculateSerializedSize());
+                UNIT_ASSERT_VALUES_EQUAL(rope->ConvertToString(), stream->GetString());
+                UNIT_ASSERT_VALUES_EQUAL(event.PreSerializedData, serialized);
+            }
+        }
     }
 
     Y_UNIT_TEST(MalformedEventType) {

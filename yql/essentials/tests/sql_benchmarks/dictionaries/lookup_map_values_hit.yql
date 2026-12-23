@@ -1,0 +1,5 @@
+SELECT
+    DictLookup(dictionary, key) AS value
+FROM
+    Input
+;

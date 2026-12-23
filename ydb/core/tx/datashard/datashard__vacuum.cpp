@@ -1,5 +1,7 @@
 #include "datashard_impl.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
+
 namespace NKikimr::NDataShard {
 
 class TDataShard::TTxVacuum : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
@@ -14,15 +16,16 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_VACUUM; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         auto& record = Ev->Get()->Record;
 
         if (!Self->IsStateActive()) {
-            LOG_WARN_S(ctx, NKikimrServices::TX_DATASHARD,
-                "Vacuum tx at non-ready tablet " << Self->TabletID()
-                << " state " << Self->State
-                << ", requested from " << Ev->Sender);
+            YDB_LOG_WARN_CTX(ctx, "Vacuum tx at non-ready tablet",
+                {"tabletId", Self->TabletID()},
+                {"state", Self->State},
+                {"sender", Ev->Sender});
             Response = std::make_unique<TEvDataShard::TEvVacuumResult>(
                 record.GetVacuumGeneration(),
                 Self->TabletID(),
@@ -31,10 +34,9 @@ public:
         }
 
         if (Self->Executor()->HasLoanedParts()) {
-            LOG_WARN_S(ctx, NKikimrServices::TX_DATASHARD,
-                "Vacuum of tablet# " << Self->TabletID()
-                << ": has borrowed parts"
-                << ", requested from " << Ev->Sender);
+            YDB_LOG_WARN_CTX(ctx, "Vacuum: has borrowed parts",
+                {"tabletId", Self->TabletID()},
+                {"sender", Ev->Sender});
             Response = std::make_unique<TEvDataShard::TEvVacuumResult>(
                 record.GetVacuumGeneration(),
                 Self->TabletID(),
@@ -49,12 +51,11 @@ public:
         }
 
         if (lastGen >= record.GetVacuumGeneration()) {
-            LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD,
-                "Vacuum of tablet# " << Self->TabletID()
-                << " for requested generation " << record.GetVacuumGeneration()
-                << ", requested from# " << Ev->Sender
-                << " already completed"
-                << ", last persisted Vacuum generation: " << lastGen);
+            YDB_LOG_DEBUG_CTX(ctx, "Vacuum already completed",
+                {"tabletId", Self->TabletID()},
+                {"requestedGeneration", record.GetVacuumGeneration()},
+                {"sender", Ev->Sender},
+                {"lastPersistedGeneration", lastGen});
             Response = std::make_unique<TEvDataShard::TEvVacuumResult>(
                 lastGen,
                 Self->TabletID(),
@@ -62,10 +63,12 @@ public:
             return true;
         }
 
+        // Vacuum collects garbage under the current MVCC retention policy. Its
+        // completion does not invalidate snapshots or wait for their release:
+        // history protected by the registry or local readers is still live data.
         if (Self->GetSnapshotManager().RemoveExpiredSnapshots(ctx.Now(), txc)) {
-            LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD,
-                "Vacuum of tablet# " << Self->TabletID()
-                << ": expired snapshots removed");
+            YDB_LOG_DEBUG_CTX(ctx, "Vacuum: expired snapshots removed",
+                {"tabletId", Self->TabletID()});
         }
         Self->OutReadSets.Cleanup(db, ctx);
 
@@ -92,6 +95,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_COMPLETE_VACUUM; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         Y_UNUSED(ctx);
@@ -110,9 +114,9 @@ public:
             ctx.Send(waiterIt->second, std::move(response));
             waiterIt = Self->VacuumWaiters.erase(waiterIt);
         }
-        LOG_DEBUG_S(ctx, NKikimrServices::TX_DATASHARD,
-            "Updated last Vacuum of tablet# "<< Self->TabletID()
-            << ", last persisted Vacuum generation: " << VacuumGeneration);
+        YDB_LOG_DEBUG_CTX(ctx, "Updated last Vacuum",
+            {"tabletId", Self->TabletID()},
+            {"lastPersistedGeneration", VacuumGeneration});
     }
 };
 
@@ -125,3 +129,7 @@ void TDataShard::VacuumComplete(ui64 vacuumGeneration, const TActorContext& ctx)
 }
 
 } // namespace NKikimr::NDataShard
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT
+

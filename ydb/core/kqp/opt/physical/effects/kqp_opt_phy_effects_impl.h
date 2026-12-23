@@ -13,7 +13,7 @@ using TSecondaryIndexes = TVector<std::pair<
     const NYql::TIndexDescription*>>;
 
 TSecondaryIndexes BuildAffectedIndexTables(const NYql::TKikimrTableDescription& table, NYql::TPositionHandle pos,
-    NYql::TExprContext& ctx, const TKqpOptimizeContext& kqpCtx, const THashSet<TStringBuf>* filter = nullptr);
+    NYql::TExprContext& ctx, const THashSet<TStringBuf>* filter = nullptr);
 
 struct TCondenseInputResult {
     NYql::NNodes::TExprBase Stream;
@@ -112,7 +112,10 @@ NYql::NNodes::TExprBase BuildVectorIndexPostingRows(const NYql::TKikimrTableDesc
     bool withData,
     NYql::TPositionHandle pos, NYql::TExprContext& ctx);
 
-TVector<TStringBuf> BuildVectorIndexPostingColumns(const NYql::TKikimrTableDescription& table, const NYql::TIndexDescription* indexDesc);
+TVector<TStringBuf> BuildVectorIndexPostingColumns(
+    const NYql::TKikimrTableDescription& table,
+    const NYql::TKikimrTableDescription& postingTable,
+    const NYql::TIndexDescription* indexDesc);
 
 NYql::NNodes::TExprBase BuildVectorIndexPrefixRows(const NYql::TKikimrTableDescription& table, const NYql::TKikimrTableDescription& prefixTable,
     bool withData, const NYql::TIndexDescription* indexDesc, const NYql::NNodes::TExprBase& inputRows,

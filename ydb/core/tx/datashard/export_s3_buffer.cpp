@@ -3,6 +3,7 @@
 #include "export_data_format.h"
 #include "export_s3_buffer.h"
 #include "backup_restore_traits.h"
+#include "backup_table_digest.h"
 #include "export_s3.h"
 #include "type_serialization.h"
 
@@ -59,6 +60,11 @@ public:
         return Buffer.Size();
     }
 
+    // The frame has consumed data (ready output or not), so ending it produces output.
+    bool HasInput() const {
+        return BytesAdded > 0;
+    }
+
 private:
     enum ECompressionResult {
         CONTINUE,
@@ -90,6 +96,7 @@ public:
     IEventBase* PrepareEvent(bool last, NExportScan::IBuffer::TStats& stats) override;
     void Clear() override;
     bool IsFilled() const override;
+    ui64 GetMemoryBytes() const override;
     TString GetError() const override;
 
 private:
@@ -106,11 +113,14 @@ private:
     const ui64 RowsLimit;
     const ui64 MinBytes;
     const ui64 MaxBytes;
+    const bool ComputeDataDigest;
+    std::unique_ptr<NTableDigest::TAccumulator> DataDigest;
     std::unique_ptr<IExportDataFormat> DataFormat;
 
 protected:
     ui64 Rows = 0;
     ui64 BytesRead = 0;
+    ui64 UncompressedBytes = 0; // serialized bytes collected into the current part
     TBuffer Buffer;
 
     TChecksumCreator ChecksumCreator;
@@ -127,6 +137,7 @@ TS3Buffer::TS3Buffer(TS3ExportBufferSettings&& settings, std::unique_ptr<IExport
     , RowsLimit(settings.MaxRows)
     , MinBytes(settings.MinBytes)
     , MaxBytes(settings.MaxBytes)
+    , ComputeDataDigest(settings.ComputeDataDigest)
     , DataFormat(std::move(dataFormat))
     , ChecksumCreator(GenChecksumCreator(settings.ChecksumSettings))
     , Checksum(ChecksumCreator())
@@ -169,10 +180,19 @@ TZStdCompressionProcessor* TS3Buffer::CreateCompression(const TMaybe<TS3ExportBu
 
 void TS3Buffer::ColumnsOrder(const TVector<ui32>& tags) {
     Y_ENSURE(DataFormat->ColumnsOrder(tags), DataFormat->GetError());
+    if (ComputeDataDigest) {
+        DataDigest = MakeBackupDataDigest(tags, [this](ui32 tag) -> const auto& {
+            return Columns.at(tag);
+        });
+    }
 }
 
 bool TS3Buffer::Collect(const NTable::IScan::TRow& row) {
     ErrorString.clear();
+
+    if (DataDigest) {
+        DataDigest->AddRow(*row);
+    }
 
     const size_t beforeSize = Buffer.Size();
     TBufferOutput out(Buffer);
@@ -191,13 +211,22 @@ bool TS3Buffer::Collect(const NTable::IScan::TRow& row) {
     if (Buffer.Size() > beforeSize) {
         TStringBuf chunk(Buffer.Data(), Buffer.Size());
         chunk = chunk.Tail(beforeSize);
+        UncompressedBytes += chunk.size();
 
         if (Checksum) {
             Checksum->AddData(chunk);
         }
-        if (Compression && !Compression->AddData(chunk)) {
-            ErrorString = Compression->GetError();
-            return false;
+        if (Compression) {
+            if (!Compression->AddData(chunk)) {
+                ErrorString = Compression->GetError();
+                return false;
+            }
+            // The raw row has been consumed by the compressor, do not keep it in memory.
+            // Otherwise the raw data is accumulated until the compressed output reaches MinBytes,
+            // which is unbounded for highly compressible data.
+            // With compression the buffer holds only the current row, so it is empty on entry.
+            Y_ENSURE(beforeSize == 0);
+            Buffer.Reset();
         }
     }
 
@@ -212,6 +241,7 @@ bool TS3Buffer::Append(const char *data, size_t size) {
     }
 
     TStringBuf chunk(data, size);
+    UncompressedBytes += size;
 
     // Apply checksum
     if (Checksum) {
@@ -241,16 +271,20 @@ IEventBase* TS3Buffer::PrepareEvent(bool last, NExportScan::IBuffer::TStats& sta
 
     stats.BytesSent = buffer->Size();
 
-    if (Checksum && last) {
-        return new TEvExportScan::TEvBuffer<TBuffer>(std::move(*buffer), last, Checksum->Finalize());
-    } else {
-        return new TEvExportScan::TEvBuffer<TBuffer>(std::move(*buffer), last);
+    auto event = MakeHolder<TEvExportScan::TEvBuffer<TBuffer>>(std::move(*buffer), last);
+    if (last && Checksum) {
+        event->Checksum = Checksum->Finalize();
     }
+    if (last && DataDigest) {
+        event->DataDigest = DataDigest->GetState().Serialize();
+    }
+    return event.Release();
 }
 
 void TS3Buffer::Clear() {
     Rows = 0;
     BytesRead = 0;
+    UncompressedBytes = 0;
     Buffer = TBuffer();
     // Reset the data format too: on a retry the scan is restarted from scratch,
     // so any format-internal state (e.g. the Parquet writer and its already
@@ -267,17 +301,32 @@ void TS3Buffer::Clear() {
 }
 
 bool TS3Buffer::IsFilled() const {
-    size_t outputSize = Buffer.Size();
+    size_t readyOutputBytes = Buffer.Size();
     if (Compression) {
-        outputSize = Compression->GetReadyOutputBytes();
+        readyOutputBytes = Compression->GetReadyOutputBytes();
     }
     // Some formats (e.g. Parquet) keep encoded output inside the format itself
     // until a flush, so it is not yet reflected in Buffer/Compression.
-    outputSize += DataFormat->GetReadyOutputBytes();
-    if (outputSize < MinBytes) {
+    readyOutputBytes += DataFormat->GetReadyOutputBytes();
+    if (readyOutputBytes < MinBytes) {
         return false;
     }
-    return Rows >= RowsLimit || outputSize >= MaxBytes;
+    // Even with MinBytes = 0, a non-final part needs a payload: a part with no data is
+    // useless, and S3 rejects it with EntityTooSmall. A compressor that has consumed rows
+    // yields them when its frame ends, but Parquet keeps the rows of an unfinished row
+    // group for the next part, so a buffer holding only those is not filled.
+    if (readyOutputBytes == 0 && !(Compression && Compression->HasInput())) {
+        return false;
+    }
+    // After MinBytes, MaxBytes caps the uncompressed size and the memory held.
+    return Rows >= RowsLimit || UncompressedBytes >= MaxBytes || GetMemoryBytes() >= MaxBytes;
+}
+
+ui64 TS3Buffer::GetMemoryBytes() const {
+    // The rows a format holds unencoded (Parquet: the pending row group) count too, so a
+    // part is sent at about MaxBytes with them, and the scan holds about a part.
+    return Buffer.Size() + (Compression ? Compression->GetReadyOutputBytes() : 0)
+        + DataFormat->GetReadyOutputBytes() + DataFormat->GetPendingInputBytes();
 }
 
 TString TS3Buffer::GetError() const {
@@ -285,6 +334,8 @@ TString TS3Buffer::GetError() const {
 }
 
 TMaybe<TBuffer> TS3Buffer::Flush(bool last) {
+    // Per-part stats. Rows a format keeps pending (Parquet) are counted in the part they
+    // were read for but written into the next one; the totals over the parts are exact.
     Rows = 0;
     BytesRead = 0;
 
@@ -297,12 +348,10 @@ TMaybe<TBuffer> TS3Buffer::Flush(bool last) {
     if (!Append(dataFormatBuffer->Data(), dataFormatBuffer->Size())) {
         return Nothing();
     }
+    UncompressedBytes = 0;
 
-    // Compression finishes compression frame during Flush
-    // so that last table row borders equal to compression frame borders.
-    // This full finished block must then be encrypted so that encryption frame
-    // has the same borders.
-    // It allows to import data in batches and save its state during import.
+    // Finish compression at a row boundary so import can checkpoint at the end
+    // of this batch. Encryption may split the batch into several blocks.
 
     if (Compression) {
         TMaybe<TBuffer> compressedBuffer = Compression->Flush();
@@ -314,8 +363,13 @@ TMaybe<TBuffer> TS3Buffer::Flush(bool last) {
     }
 
     if (Encryption) {
-        TBuffer encryptedBlock = Encryption->AddBlock(TStringBuf(Buffer.Data(), Buffer.Size()), last);
-        Buffer = std::move(encryptedBlock);
+        try {
+            TBuffer encryptedBlock = Encryption->AddData(TStringBuf(Buffer.Data(), Buffer.Size()), last);
+            Buffer = std::move(encryptedBlock);
+        } catch (const std::exception& ex) {
+            ErrorString = ex.what();
+            return Nothing();
+        }
     }
 
     return std::exchange(Buffer, TBuffer());
@@ -398,6 +452,7 @@ IExport::IBuffer* TS3Export::CreateBuffer() const {
         : Task.GetFSSettings().GetLimits().GetMinWriteBatchSize();
 
     TS3ExportBufferSettings bufferSettings;
+    bufferSettings.ComputeDataDigest = Task.GetComputeTableChecksum();
     bufferSettings
         .WithColumns(Columns)
         .WithMaxRows(maxRows)
@@ -445,12 +500,19 @@ IExport::IBuffer* TS3Export::CreateBuffer() const {
     case EDataFormat::Parquet:
         {
             bufferSettings.WithoutCompression();
-            
+
             auto maybeSettings = ParquetExportSettingsFromTask(Task);
             auto settings = maybeSettings.value_or(TParquetExportSettings{});
+            // Row groups are cut by the batch, so a scan holds about a part of pending rows, and
+            // by a share of this node's restore read buffer, so a raised batch does not make
+            // groups a restore with the same settings cannot hold. A batch of 0 cuts nothing.
+            const ui64 restoreRowGroupBytes = ParquetRowGroupBytesLimit(
+                AppData()->DataShardConfig.GetRestoreReadBufferSizeLimit());
+            const ui64 rowGroupBytes = maxBytes ? Min(maxBytes, restoreRowGroupBytes) : restoreRowGroupBytes;
             settings
-                .WithColumns(Columns);
-            
+                .WithColumns(Columns)
+                .WithRowGroupBytes(rowGroupBytes);
+
             switch (CodecFromTask(Task)) {
             case ECompressionCodec::None:
                 break;

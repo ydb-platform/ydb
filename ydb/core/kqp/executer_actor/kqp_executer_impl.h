@@ -1,5 +1,8 @@
 #pragma once
 
+#include <ydb/core/kqp/tracing/kqp_execution_rendering.h>
+#include <ydb/core/kqp/tracing/kqp_query_rendering.h>
+
 #include "kqp_executer.h"
 #include "kqp_executer_stats.h"
 #include "kqp_planner.h"
@@ -13,8 +16,9 @@
 #include <ydb/core/kqp/common/control.h>
 #include <ydb/core/kqp/common/kqp_lwtrace_probes.h>
 #include <ydb/core/kqp/common/kqp_ru_calc.h>
-#include <ydb/core/kqp/common/kqp_types.h>
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/kqp_streaming_query_controller.h>
+#include <ydb/core/scheme/mkql/type_info.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/common/kqp.h>
 #include <ydb/core/kqp/executer_actor/kqp_streaming_helper.h>
@@ -26,10 +30,10 @@
 #include <ydb/core/kqp/rm_service/kqp_rm_service.h>
 #include <ydb/core/kqp/runtime/kqp_transport.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_memory.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
-#include <ydb/core/util/stlog.h>
 
 #include <ydb/library/actors/async/wait_for_event.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -54,6 +58,9 @@
 #include <yql/essentials/public/issue/yql_issue_message.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 
+#include <library/cpp/html/pcdata/pcdata.h>
+
+#include <util/generic/is_in.h>
 
 LWTRACE_USING(KQP_PROVIDER);
 
@@ -120,7 +127,6 @@ public:
         TKqpRequestCounters::TPtr counters,
         const TExecuterConfig& executerConfig,
         const TIntrusivePtr<TUserRequestContext>& userRequestContext,
-        ui32 statementResultIndex,
         ui64 spanVerbosity = 0, TString spanName = "KqpExecuterBase",
         const TActorId bufferActorId = {}, const IKqpTransactionManagerPtr& txManager = nullptr,
         TMaybe<NBatchOperations::TSettings> batchOperationSettings = Nothing(),
@@ -128,6 +134,7 @@ public:
         bool useKqpTasksGraphV2 = false)
         : NActors::TActor<TDerived>(&TDerived::ReadyState)
         , Request(std::move(request))
+        , StatsReportingSettings(MakeStatsReportingSettings(*userRequestContext, Request.ProgressStatsPeriod))
         , AsyncIoFactory(std::move(asyncIoFactory))
         , FederatedQuerySetup(federatedQuerySetup)
         , GUCSettings(GUCSettings)
@@ -137,11 +144,10 @@ public:
         , UserToken(userToken)
         , FormatsSettings(std::move(formatsSettings))
         , Counters(counters)
-        , ExecuterSpan(spanVerbosity, std::move(Request.TraceId), spanName)
+        , ExecuterSpan(spanVerbosity, std::move(Request.TraceId), "Execute plan")
         , Planner(nullptr)
         , ExecuterRetriesConfig(executerConfig.TableServiceConfig.GetExecuterRetriesConfig())
         , AggregationSettings(executerConfig.TableServiceConfig.GetAggregationConfig())
-        , StatementResultIndex(statementResultIndex)
         , BlockTrackingMode(executerConfig.GetBlockTrackingMode())
         , BatchOperationSettings(std::move(batchOperationSettings))
         , AccountDefaultPoolInScheduler(executerConfig.TableServiceConfig.GetComputeSchedulerSettings().GetAccountDefaultPool())
@@ -154,12 +160,17 @@ public:
         ArrayBufferMinFillPercentage = executerConfig.TableServiceConfig.GetArrayBufferMinFillPercentage();
         BufferPageAllocSize = executerConfig.TableServiceConfig.GetBufferPageAllocSize();
 
+        ExecuterSpan.Attribute("ydb.actor.type", spanName);
+        if (ExecuterSpan) {
+            TraceStats.emplace(ExecuterSpan.GetTraceId().GetVerbosity(), CollectFullStats(Request.StatsMode));
+        }
         TasksGraph.GetMeta().Snapshot = IKqpGateway::TKqpSnapshot(Request.Snapshot.Step, Request.Snapshot.TxId);
         TasksGraph.GetMeta().RequestIsolationLevel = Request.IsolationLevel;
         TasksGraph.GetMeta().ChannelTransportVersion = executerConfig.TableServiceConfig.GetChannelTransportVersion();
         TasksGraph.GetMeta().UserRequestContext = userRequestContext;
         TasksGraph.GetMeta().CheckDuplicateRows = executerConfig.MutableConfig->EnableRowsDuplicationCheck.load();
         TasksGraph.GetMeta().StatsMode = Request.StatsMode;
+        TasksGraph.GetMeta().CollectAffectedRows = Request.CollectAffectedRows;
         for (const auto& regex : executerConfig.TliConfig.GetIgnoredTableRegexes()) {
             TasksGraph.GetMeta().AddIgnoredTliTableRegex(regex);
         }
@@ -169,7 +180,8 @@ public:
         ResponseEv = std::make_unique<TEvKqpExecuter::TEvTxResponse>(Request.TxAlloc, ExecType);
         ResponseEv->Orbit = std::move(Request.Orbit);
         Stats = std::make_unique<TQueryExecutionStats>(Request.StatsMode, &TasksGraph,
-            ResponseEv->Record.MutableResponse()->MutableResult()->MutableStats(), executerConfig.TableServiceConfig.GetQueryDeadlockTimeoutMs());
+            ResponseEv->Record.MutableResponse()->MutableResult()->MutableStats(), executerConfig.TableServiceConfig.GetQueryDeadlockTimeoutMs(),
+            StatsReportingSettings.CollectCurrentQueryStats);
 
         StartTime = TAppData::TimeProvider->Now();
         if (Request.Timeout) {
@@ -232,16 +244,21 @@ protected:
         }
 
         TSet<ui64> shardIds; // TODO: assume Column and Data shards have non-intersecting ids.
+        const bool checksumEnabled = AppData()->FeatureFlags.GetEnableChecksumTable();
 
         // Prune partitions here outside of TasksGraph - in all possible cases.
         for (auto& [_, stageInfo] : TasksGraph.GetStagesInfo()) {
-            AFL_ENSURE(TxManager);
+            YDB_LOG_ENSURE(TxManager);
             if (stageInfo.Meta.ShardKey) {
-                TxManager->SetPartitioning(stageInfo.Meta.TableId, stageInfo.Meta.ShardKey->Partitioning);
+                TxManager->SetTableMeta(stageInfo.Meta.TableId, IKqpTransactionManager::TTableMeta{
+                    .InitialPartitioning = stageInfo.Meta.ShardKey->Partitioning,
+                    .KeyColumnTypes = stageInfo.Meta.ShardKey->KeyColumnTypes});
             }
             for (const auto& indexMeta : stageInfo.Meta.IndexMetas) {
                 if (indexMeta.ShardKey) {
-                    TxManager->SetPartitioning(indexMeta.TableId, indexMeta.ShardKey->Partitioning);
+                    TxManager->SetTableMeta(indexMeta.TableId, IKqpTransactionManager::TTableMeta{
+                        .InitialPartitioning = indexMeta.ShardKey->Partitioning,
+                        .KeyColumnTypes = indexMeta.ShardKey->KeyColumnTypes});
                 }
             }
 
@@ -252,6 +269,11 @@ protected:
 
             const auto& stage = stageInfo.Meta.GetStage(stageInfo.Id);
 
+            if (!checksumEnabled && IsIn(stage.GetWasmUdfModules(), "DigestAggregate")) {
+                ReplyErrorAndDie(Ydb::StatusIds::PRECONDITION_FAILED, NYql::TIssue("CHECKSUM TABLE is disabled"));
+                return ERROR;
+            }
+
             // Scan tasks from source
             if (stage.SourcesSize() > 0 && stage.GetSources(0).GetTypeCase() == NKqpProto::TKqpSource::kReadRangesSource) {
                 const auto& source = stage.GetSources(0).GetReadRangesSource();
@@ -260,6 +282,9 @@ protected:
                 for (const auto& [shardId, _] : stageInfo.Meta.PrunedPartitions.back()) {
                     shardIds.insert(shardId);
                 }
+                // TODO: weight per-shard estimates by partition row counts instead of splitting them evenly.
+                // Take the counts from a node-local cached source, never from SchemeShard while executing
+                // a query. SchemeCache and the statistics service have no per-partition row counts yet.
                 {
                     const double totalRows = stage.GetEstimatedRows();
                     auto& shards = stageInfo.Meta.PrunedPartitions.back();
@@ -316,6 +341,12 @@ protected:
                 // Y_DEBUG_ABORT_UNLESS(!stageInfo.Meta.IsDatashard() && !stageInfo.Meta.IsOlap());
                 // Y_DEBUG_ABORT_UNLESS(!stageInfo.Meta.ShardKey);
             }
+
+            if (stageInfo.Meta.IsCsWriteAffinitySink()) {
+                for (const auto& shardId : stageInfo.Meta.GetColumnShardIds()) {
+                    shardIds.insert(shardId);
+                }
+            }
         }
 
         if (shardIds.size() > 0) {
@@ -326,7 +357,13 @@ protected:
                 {"ctx", *GetUserRequestContext()},
                 {"shardIdsCount", shardIds.size()},
                 {"traceId", TraceId()});
-            ExecuterStateSpan = NWilson::TSpan(TWilsonKqp::ExecuterShardsResolve, ExecuterSpan.GetTraceId(), "WaitForShardsResolve", NWilson::EFlags::AUTO_END);
+            ExecuterStateSpan = MakeQueryPhaseTraceSpan(TWilsonKqp::ExecuterShardsResolve,
+                ExecuterSpan.GetTraceId(), {
+                    .Name = "Locate shards",
+                    .Phase = "ResolveShards",
+                    .ActorType = "TKqpShardsResolver",
+                    .Component = "KqpExecuter.Prepare",
+                }, NWilson::EFlags::AUTO_END);
 
             auto kqpShardsResolver = CreateKqpShardsResolver(this->SelfId(), TxId, static_cast<TDerived*>(this)->GetSimplifiedUseFollowers(), std::move(shardIds));
 
@@ -406,107 +443,6 @@ protected:
         return true;
     }
 
-    // Sends TEvTxUserProxy::TEvNavigate(ReturnPartitionStats=true) for each table whose
-    // estimated read row count exceeds HeavyReadEstimatedRowsThreshold.
-    // Returns true if at least one request was sent (caller should stay in WaitResolveState).
-    bool GetPartitionStats() {
-        THashSet<TString> sentPaths;
-        for (const auto& [stageId, stageInfo] : TasksGraph.GetStagesInfo()) {
-            if (stageInfo.Meta.TablePath.empty() || sentPaths.contains(stageInfo.Meta.TablePath)) {
-                continue;
-            }
-
-            const auto& stage = stageInfo.Meta.GetStage(stageId);
-
-            bool isHeavy = stage.GetEstimatedRows() > HeavyReadEstimatedRowsThreshold;
-            if (!isHeavy) {
-                for (const auto& op : stage.GetTableOps()) {
-                    if (op.GetEstimatedRows() > HeavyReadEstimatedRowsThreshold) {
-                        isHeavy = true;
-                        break;
-                    }
-                }
-            }
-            if (!isHeavy) {
-                continue;
-            }
-
-            auto request = MakeHolder<TEvTxUserProxy::TEvNavigate>();
-            request->Record.MutableDescribePath()->SetPath(stageInfo.Meta.TablePath);
-            request->Record.MutableDescribePath()->MutableOptions()->SetReturnPartitionStats(true);
-            this->Send(MakeTxProxyID(), request.Release());
-            sentPaths.insert(stageInfo.Meta.TablePath);
-            ++PendingPartitionStatsRequests;
-        }
-
-        return PendingPartitionStatsRequests > 0;
-    }
-
-    // Handles one TEvDescribeSchemeResult response, populates PartitionRowCounts for
-    // matching stages, recomputes per-shard EstimatedRows using the weighted formula.
-    // Decrements PendingPartitionStatsRequests_; caller should call DoExecute() when it hits 0.
-    void ApplyPartitionStatsResult(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
-        const auto& record = ev->Get()->GetRecord();
-        --PendingPartitionStatsRequests;
-
-        if (record.GetStatus() != NKikimrScheme::StatusSuccess) {
-            YDB_LOG_WARN_COMP(NKikimrServices::KQP_EXECUTER, "DescribeScheme for partition stats returned non-success, using uniform distribution",
-                {"marker", "KQPEX"},
-                {"actorId", SelfId()},
-                {"txId", TxId},
-                {"ctx", *GetUserRequestContext()},
-                {"status", record.GetStatus()},
-                {"path", record.GetPath()},
-                {"traceId", TraceId()});
-            return;
-        }
-
-        const auto& pathDescription = record.GetPathDescription();
-        const auto& tablePartitions = pathDescription.GetTablePartitions();
-        const auto& partitionStats  = pathDescription.GetTablePartitionStats();
-
-        THashMap<ui64 /* shardId */, ui64 /* rowCount */> shardRowCounts;
-        const int count = Min(tablePartitions.size(), partitionStats.size());
-        for (int i = 0; i < count; ++i) {
-            shardRowCounts[tablePartitions.Get(i).GetDatashardId()] = partitionStats.Get(i).GetRowCount();
-        }
-
-        const TString tablePath = record.GetPath();
-        for (auto& [stageId, stageInfo] : TasksGraph.GetStagesInfo()) {
-            if (stageInfo.Meta.TablePath != tablePath) {
-                continue;
-            }
-
-            stageInfo.Meta.PartitionRowCounts = shardRowCounts;
-
-            for (size_t i = 0; i < stageInfo.Meta.PrunedPartitions.size(); ++i) {
-                const double totalRows = i < stageInfo.Meta.EstimatedRowsPerTableOp.size()
-                    ? stageInfo.Meta.EstimatedRowsPerTableOp[i] : 0.0;
-                if (totalRows <= 0.0) {
-                    continue;
-                }
-
-                auto& shards = stageInfo.Meta.PrunedPartitions[i];
-
-                double totalPrunedRows = 0.0;
-                for (const auto& [shardId, _] : shards) {
-                    auto it = shardRowCounts.find(shardId);
-                    if (it != shardRowCounts.end()) {
-                        totalPrunedRows += it->second;
-                    }
-                }
-
-                if (totalPrunedRows > 0.0) {
-                    for (auto& [shardId, shardInfo] : shards) {
-                        auto it = shardRowCounts.find(shardId);
-                        const double shardRows = it != shardRowCounts.end() ? static_cast<double>(it->second) : 0.0;
-                        shardInfo.EstimatedRows = totalRows * (shardRows / totalPrunedRows);
-                    }
-                }
-            }
-        }
-    }
-
     struct TEvComputeChannelDataOOB {
         NYql::NDqProto::TEvComputeChannelData Proto;
         TRope Payload;
@@ -519,7 +455,7 @@ protected:
     void SendStreamData(NKikimr::NKqp::TKqpExecuterTxResult & txResult, TVector<NYql::NDq::TDqSerializedBatch>&& batches,
         ui32 channelId, ui32 seqNo, bool finished)
     {
-        auto resultIndex = *txResult.QueryResultIndex + StatementResultIndex;
+        auto resultIndex = *txResult.QueryResultIndex;
         auto streamEv = MakeHolder<TEvKqpExecuter::TEvStreamData>();
         streamEv->Record.SetSeqNo(seqNo);
         streamEv->Record.SetQueryResultIndex(resultIndex);
@@ -542,7 +478,7 @@ protected:
             YQL_ENSURE(false, "Unexpected schema inclusion mode");
         }
 
-        TKqpProtoBuilder protoBuilder{*AppData()->FunctionRegistry};
+        TKqpProtoBuilder protoBuilder;
         protoBuilder.BuildYdbResultSet(
             *streamEv->Record.MutableResultSet(), std::move(batches),
             txResult.MkqlItemType, FormatsSettings, fillSchema,
@@ -570,7 +506,7 @@ protected:
             for (ui32 i = 0; i < tx->ResultsSize(); ++i) {
                 const auto& result = tx->GetResults(i);
                 const auto& connection = result.GetConnection();
-                const auto& inputStageInfo = TasksGraph.GetStageInfo(NYql::NDq::TStageId(txIdx, connection.GetStageIndex()));
+                const auto& inputStageInfo = TasksGraph.GetStageInfo(TasksGraph.MakeStageId(txIdx, connection.GetStageIndex()));
                 if (inputStageInfo.Tasks.size() >= 1) {
                     continue;
                 }
@@ -608,7 +544,34 @@ protected:
         }
     }
 
+    bool IsResultChannelPaused(ui32 channelId) const {
+        auto it = ResultChannelFlow.find(channelId);
+        return it != ResultChannelFlow.end() && it->second.IsPaused();
+    }
+
+    void AccountResultChannelBytesSent(ui32 channelId, i64 bytes) {
+        auto& state = ResultChannelFlow[channelId];
+        if (state.EstimatedFreeSpace != Max<i64>()) {
+            const bool wasPaused = state.IsPaused();
+            state.EstimatedFreeSpace -= bytes;
+            if (!wasPaused && state.IsPaused()) {
+                YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_EXECUTER, "Result channel paused",
+                    {"marker", "KQPEX"},
+                    {"actorId", SelfId()},
+                    {"txId", TxId},
+                    {"ctx", *GetUserRequestContext()},
+                    {"channelId", channelId},
+                    {"freeSpace", state.EstimatedFreeSpace},
+                    {"traceId", TraceId()});
+            }
+        }
+    }
+
     void ReadResultFromInputBuffer(ui32 channelId, const std::shared_ptr<NYql::NDq::IChannelBuffer>& buffer) {
+        if (IsResultChannelPaused(channelId)) {
+            return;
+        }
+
         auto& channel = TasksGraph.GetChannel(channelId);
         YQL_ENSURE(channel.DstTask == 0);
         auto& txResult = ResponseEv->TxResults[channel.DstInputIndex];
@@ -635,6 +598,7 @@ protected:
                 if (streamingAllowed && !trailingResults) {
                     ui32 seqNo = 1;
                     SendStreamData(txResult, std::move(batches), channel.Id, seqNo, data.Finished);
+                    AccountResultChannelBytesSent(channel.Id, data.Bytes);
                 } else {
                     ResponseEv->TakeResult(channel.DstInputIndex, std::move(batch));
                     if (streamingAllowed) {
@@ -657,6 +621,9 @@ protected:
             }
 
             if (data.Finished) {
+                break;
+            }
+            if (IsResultChannelPaused(channelId)) {
                 break;
             }
         }
@@ -756,6 +723,31 @@ protected:
         this->Send(channelComputeActorId, ackEv.Release(), /* TODO: undelivery */ 0, /* cookie */ channel.Id);
     }
 
+    void ApplyResultChannelAck(ui32 channelId, const NKikimrKqp::TEvExecuterStreamDataAck& record) {
+        auto& state = ResultChannelFlow[channelId];
+        const bool wasPaused = state.IsPaused();
+        if (record.HasFreeSpace()) {
+            state.EstimatedFreeSpace = record.GetFreeSpace();
+        } else {
+            state.EstimatedFreeSpace = Max<i64>();
+        }
+        if (wasPaused && !state.IsPaused()) {
+            YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_EXECUTER, "Result channel resumed",
+                {"marker", "KQPEX"},
+                {"actorId", SelfId()},
+                {"txId", TxId},
+                {"ctx", *GetUserRequestContext()},
+                {"channelId", channelId},
+                {"freeSpace", state.EstimatedFreeSpace},
+                {"traceId", TraceId()});
+        }
+        if (!state.IsPaused()) {
+            if (auto it = ResultInputBuffers.find(channelId); it != ResultInputBuffers.end()) {
+                ReadResultFromInputBuffer(channelId, it->second);
+            }
+        }
+    }
+
     void HandleStreamAck(TEvKqpExecuter::TEvStreamDataAck::TPtr& ev) {
         if (ev->Get()->Record.GetChannelId() == std::numeric_limits<ui32>::max())
             return;
@@ -764,7 +756,21 @@ protected:
             if (ev->Get()->Record.GetEnough()) {
                 for (auto& [channelId, inputBuffer] : ResultInputBuffers) {
                     inputBuffer->EarlyFinish();
+                    ResultChannelFlow.erase(channelId);
                 }
+                return;
+            }
+
+            const auto& record = ev->Get()->Record;
+            const ui32 requestedChannelId = record.GetChannelId();
+            if (requestedChannelId == 0) {
+                // Channel id 0 is not used by the task graph; scan-query RPC uses it
+                YQL_ENSURE(ResultInputBuffers.size() <= 1, "Expected at most one result channel");
+                for (const auto& [channelId, _] : ResultInputBuffers) {
+                    ApplyResultChannelAck(channelId, record);
+                }
+            } else {
+                ApplyResultChannelAck(requestedChannelId, record);
             }
             return;
         }
@@ -830,7 +836,9 @@ protected:
             if (CollectBasicStats(Request.StatsMode)) {
                 ui64 cycleCount = GetCycleCountFast();
 
-                if (Stats->DeadlockedStageId) {
+                if (Stats->DeadlockedStageId &&
+                    !CheckpointCoordinatorId // If graph has checkpoint coordinator, deadlock will be automatically detected due to checkpoint propagation logic
+                ) {
                     NYql::TIssues issues;
                     issues.AddIssue(TStringBuilder() << "Deadlock detected: stage " << *Stats->DeadlockedStageId << " waits for input while peer(s) wait for output");
                     auto abortEv = MakeHolder<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::CANCELLED, issues);
@@ -861,6 +869,13 @@ protected:
                 StatCollectInflightBytes = collectBytes;
                 Counters->Counters->QueryStatCpuCollectUs->Add(deltaCpuTime * 1'000'000);
             }
+            if (StatsReportingSettings.CollectCurrentQueryStats) {
+                const auto now = TActivationContext::Monotonic();
+                if (!LastCurrentQueryStatsReport || *LastCurrentQueryStatsReport + GetUserRequestContext()->CurrentQueryStatsInterval <= now) {
+                    LastCurrentQueryStatsReport = now;
+                    this->Send(Target, new TEvKqpExecuter::TEvCurrentExecutionStats(Stats->TakeCurrentStats()));
+                }
+            }
             ProcessStreamingQueryCounters();
         }
 
@@ -872,6 +887,12 @@ protected:
             case NYql::NDqProto::COMPUTE_STATE_FINISHED:
                 // Don't finalize stats twice.
                 if (Planner->CompletedCA(taskId, computeActor)) {
+                    if (TraceStats && taskId) {
+                        const auto& task = TasksGraph.GetTask(taskId);
+                        const auto& stage = TasksGraph.GetStageInfo(task.StageId);
+                        TraceStats->OnTaskFinished({stage.Id.TxId, stage.Id.StageId},
+                            stage.Tasks.size(), state, computeActor.NodeId());
+                    }
                     ui64 cycleCount = GetCycleCountFast();
 
                     auto& extraData = ExtraData[computeActor];
@@ -955,17 +976,27 @@ protected:
 
             for (ui32 txId = 0; txId < Request.Transactions.size(); ++txId) {
                 const auto& tx = Request.Transactions[txId].Body;
-                auto plans = AddExecStatsToTxPlan(tx->GetPlan(), execStats, NewRboEnabled);
-                TPlanVisualizer viz;
+                NPlan2Svg::TPlanVisualizer viz;
 
-                NJson::TJsonReaderConfig jsonConfig;
-                NJson::TJsonValue jsonNode;
-                if (NJson::ReadJsonTree(plans, &jsonConfig, &jsonNode)) {
-                    viz.LoadPlans(jsonNode);
+                // Nothing here may throw out of the handler: an exception
+                // escaping Receive terminates the process. AddExecStatsToTxPlan
+                // parses the tx plan with throwing accessors, and the loader
+                // rejects plans it does not understand.
+                try {
+                    auto plans = AddExecStatsToTxPlan(tx->GetPlan(), execStats, NewRboEnabled);
+
+                    NJson::TJsonReaderConfig jsonConfig;
+                    NJson::TJsonValue jsonNode;
+                    if (NJson::ReadJsonTree(plans, &jsonConfig, &jsonNode)) {
+                        viz.LoadPlansSafe(jsonNode);
+                    }
+                } catch (...) {
+                    str << "Failed to convert plan of tx " << txId << ": "
+                        << EncodeHtmlPcdata(CurrentExceptionMessage()) << Endl;
+                    continue;
                 }
 
-                auto svg = viz.PrintSvgSafe();
-                str << svg << Endl;
+                str << viz.PrintSvgSafe() << Endl;
             }
 
             this->Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
@@ -1074,17 +1105,16 @@ protected:
 
         LWTRACK(KqpBaseExecuterHandleReady, ResponseEv->Orbit, TxId);
 
+        // TODO: not expected - such a query is not in the scheduler, so the memory limit of its pool isn't applied
+        if (databaseId.empty() && poolId != NResourcePool::DEFAULT_POOL_ID && NScheduler::IsMemoryScheduled()) {
+            YDB_LOG_ERROR_COMP(NKikimrServices::KQP_EXECUTER, "Query of a resource pool without the database id",
+                {"txId", TxId},
+                {"poolId", poolId});
+            Y_DEBUG_ABORT("TxId: %" PRIu64 ", query of the resource pool %s without the database id", TxId, poolId.c_str());
+        }
+
         if (IsSchedulable()) {
             const auto schedulerServiceId = MakeKqpSchedulerServiceId(SelfId().NodeId());
-
-            // TODO: deliberately create the database here - since database doesn't have any useful scheduling properties for now.
-            //       Replace with more precise database events in the future.
-            auto addDatabaseEvent = MakeHolder<NScheduler::TEvAddDatabase>(databaseId);
-            this->Send(schedulerServiceId, addDatabaseEvent.Release());
-
-            // TODO: replace with more precise pool events.
-            auto addPoolEvent = MakeHolder<NScheduler::TEvAddPool>(databaseId, poolId);
-            this->Send(schedulerServiceId, addPoolEvent.Release());
 
             auto addQueryEvent = MakeHolder<NScheduler::TEvAddQuery>();
             addQueryEvent->DatabaseId = databaseId;
@@ -1120,6 +1150,8 @@ protected:
                 break;
         }
 
+        TasksGraph.GetMeta().SetDisablePessimisticLocks(Request.DisablePessimisticLocks);
+
         if (IsDebugLogEnabled()) {
             for (auto& tx : Request.Transactions) {
                 YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_EXECUTER, "Executing physical tx",
@@ -1138,9 +1170,15 @@ protected:
             co_return;
         }
 
-        ExecuterStateSpan = NWilson::TSpan(TWilsonKqp::ExecuterTableResolve, ExecuterSpan.GetTraceId(), "WaitForTableResolve", NWilson::EFlags::AUTO_END);
+        ExecuterStateSpan = MakeQueryPhaseTraceSpan(TWilsonKqp::ExecuterTableResolve,
+            ExecuterSpan.GetTraceId(), {
+                .Name = "Resolve tables",
+                .Phase = "ResolveTables",
+                .ActorType = "TKqpTableResolver",
+                .Component = "KqpExecuter.Prepare",
+            }, NWilson::EFlags::AUTO_END);
 
-        auto kqpTableResolver = CreateKqpTableResolver(this->SelfId(), TxId, UserToken, TasksGraph, false);
+        auto kqpTableResolver = CreateKqpTableResolver(this->SelfId(), TxId, UserToken, TasksGraph, false, ExecuterStateSpan.GetTraceId());
         KqpTableResolverId = this->RegisterWithSameMailbox(kqpTableResolver);
 
         YDB_LOG_TRACE_COMP(NKikimrServices::KQP_EXECUTER, "Got request, become WaitResolveState",
@@ -1244,12 +1282,19 @@ protected:
     }
 
     void HandleRetry(typename TEvPrivate::TEvRetry::TPtr& ev) {
-        if (Planner && Planner->SendStartKqpTasksRequest(ev->Get()->RequestId, ev->Get()->Target)) {
-            return;
+        if (Planner) {
+            auto [sent, error] = Planner->SendStartKqpTasksRequest(ev->Get()->RequestId, ev->Get()->Target);
+            if (sent) {
+                return;
+            }
+            if (error) {
+                return HandleAbortExecution(error->Record.GetStatusCode(), error->GetIssues(), false);
+            }
         }
-        InvalidateNode(Target.NodeId());
-        return InternalError(TStringBuilder()
-            << "TEvKqpNode::TEvStartKqpTasksRequest lost: ActorUnknown");
+        const ui32 nodeId = ev->Get()->Target.NodeId();
+        InvalidateNode(nodeId);
+        return ReplyUnavailable(TStringBuilder()
+            << "Failed to send EvStartKqpTasksRequest because node is unavailable: " << nodeId);
     }
 
     void HandleDisconnected(TEvInterconnect::TEvNodeDisconnected::TPtr& ev) {
@@ -1346,7 +1391,11 @@ protected:
                     auto localNode = MakeKqpNodeServiceID(SelfId().NodeId());
 
                     // changes requests nodeId when redirect tasks on local node: used to check on disconnected
-                    if (!Planner->SendStartKqpTasksRequest(requestId, localNode, true)) {
+                    auto [sent, error] = Planner->SendStartKqpTasksRequest(requestId, localNode, true);
+                    if (!sent) {
+                        if (error) {
+                            return HandleAbortExecution(error->Record.GetStatusCode(), error->GetIssues(), false);
+                        }
                         ReplyErrorAndDie(Ydb::StatusIds::UNAVAILABLE,
                             MakeIssue(NKikimrIssues::TIssuesIds::SHARD_NOT_AVAILABLE,
                                 "Compute node is unavailable"));
@@ -1501,7 +1550,13 @@ protected:
         };
     }
 
-    bool BuildPlannerAndSubmitTasks() {
+    [[nodiscard]] bool BuildPlannerAndSubmitTasks() {
+        auto& tasksSpan = ExecuterStateSpan.GetTraceId() ? ExecuterStateSpan : ExecuterSpan;
+        if (TraceStats) {
+            for (const auto& [id, stage] : TasksGraph.GetStagesInfo()) {
+                TraceStats->StartStage(tasksSpan, {id.TxId, id.StageId}, stage.Meta.GetStage(id), stage.Tasks.size());
+            }
+        }
         Planner = CreateKqpPlanner({
             .TasksGraph = TasksGraph,
             .TxId = TxId,
@@ -1510,9 +1565,10 @@ protected:
             .UserToken = UserToken,
             .Deadline = Deadline.GetOrElse(TInstant::Zero()),
             .StatsMode = Request.StatsMode,
-            .WithProgressStats = Request.ProgressStatsPeriod != TDuration::Zero(),
+            .StatsReportingSettings = StatsReportingSettings,
             .RlPath = Request.RlPath,
-            .ExecuterSpan =  ExecuterSpan,
+            .ExecuterSpan = tasksSpan,
+            .Trace = TraceStats ? &*TraceStats : nullptr,
             .ResourcesSnapshot = std::move(ResourcesSnapshot),
             .ExecuterRetriesConfig = ExecuterRetriesConfig,
             .MkqlMemoryLimit = Request.MkqlMemoryLimit,
@@ -1526,8 +1582,9 @@ protected:
             .ArrayBufferMinFillPercentage = ArrayBufferMinFillPercentage,
             .BufferPageAllocSize = BufferPageAllocSize,
             .Query = Query,
-            .CheckpointCoordinator = CheckpointCoordinatorId,
+            .EnableCheckpoints = static_cast<bool>(CheckpointCoordinatorId),
             .EnableWatermarks = EnableWatermarks,
+            .StreamingQuery = CheckpointCoordinatorId || StreamingQueryNodesManagerId ? StreamingQuery.get() : nullptr,
         });
 
         auto err = Planner->PlanExecution();
@@ -1717,10 +1774,6 @@ protected:
             {"status", NYql::NDqProto::StatusIds_StatusCode_Name(status)},
             {"issues", issues.ToOneLineString()},
             {"traceId", TraceId()});
-        if (ExecuterSpan) {
-            ExecuterSpan.EndError(TStringBuilder() << NYql::NDqProto::StatusIds_StatusCode_Name(status));
-        }
-
         ResponseEv->Record.MutableResponse()->SetStatus(Ydb::StatusIds::TIMEOUT);
         NYql::IssuesToMessage(issues, ResponseEv->Record.MutableResponse()->MutableIssues());
 
@@ -1785,9 +1838,6 @@ protected:
 
         LWTRACK(KqpBaseExecuterReplyErrorAndDie, ResponseEv->Orbit, TxId);
 
-        if (ExecuterSpan) {
-            ExecuterSpan.EndError(response.DebugString());
-        }
         if (ExecuterStateSpan) {
             ExecuterStateSpan.EndError(response.DebugString());
         }
@@ -1823,6 +1873,9 @@ protected:
             ReportEventElapsedTime();
 
             Stats->FinishTs = TInstant::Now();
+            if (StatsReportingSettings.CollectCurrentQueryStats) {
+                ResponseEv->CurrentExecutionStats = Stats->TakeCurrentStats(true);
+            }
 
             {
                 ui64 cycleCount = GetCycleCountFast();
@@ -1897,6 +1950,19 @@ protected:
             }
         }
 
+        const auto& response = ResponseEv->Record.GetResponse();
+        AddExecutionTraceCpuTime(ExecuterSpan,
+            *ResponseEv->Record.MutableResponse()->MutableResult()->MutableStats(), Stats->GetCpuTimeUs());
+        if (ExecuterSpan) {
+            if (TraceStats) {
+                TraceStats->Finish(ExecuterSpan,
+                    *ResponseEv->Record.MutableResponse()->MutableResult()->MutableStats(), response.GetStatus());
+            }
+            ExecuterSpan.Attribute("ydb.locks_broken_as_victim", static_cast<i64>(Stats->LocksBrokenAsVictim));
+            ExecuterSpan.Attribute("ydb.locks_broken_as_breaker", static_cast<i64>(Stats->LocksBrokenAsBreaker));
+        }
+        EndQueryTraceSpan(ExecuterStateSpan, response.GetStatus());
+        EndQueryTraceSpan(ExecuterSpan, response.GetStatus());
         Request.Transactions.crop(0);
         this->Send(Target, ResponseEv.release());
 
@@ -1934,6 +2000,19 @@ protected:
 
         if (Planner) {
             Planner->Unsubscribe();
+
+            if (CheckpointCoordinatorId) {
+                // For streaming queries compute actors persist after finish, so we should abort them
+                for (const auto& computeActorId : Planner->GetAllComputeActors()) {
+                    this->Send(computeActorId, NYql::NDq::TEvDq::TEvAbortExecution::Aborted("Query execution finished."));
+                }
+            }
+        }
+
+        if (StreamingQuery) {
+            StreamingQuery->Terminate();
+            StreamingQueryNodesManagerId = TActorId{};
+            CheckpointCoordinatorId = TActorId{};
         }
 
         if (KqpTableResolverId) {
@@ -2009,7 +2088,7 @@ protected:
 
     void ProcessStreamingQueryCounters() {
         const auto context = TasksGraph.GetMeta().UserRequestContext;
-        if (!CheckpointCoordinatorId || !AppData()->FeatureFlags.GetEnableStreamingQueriesCounters() || !context || context->StreamingQueryPath.empty()) {
+        if (!AppData()->FeatureFlags.GetEnableStreamingQueriesCounters() || !context || context->StreamingQueryPath.empty()) {
             return;
         }
         if (!StreamingQueryCounters) {
@@ -2029,6 +2108,7 @@ protected:
 
 protected:
     IKqpGateway::TExecPhysicalRequest Request;
+    const TKqpStatsReportingSettings StatsReportingSettings;
     NYql::NDq::IDqAsyncIoFactory::TPtr AsyncIoFactory;
     const std::optional<TKqpFederatedQuerySetup> FederatedQuerySetup;
     const TGUCSettings::TPtr GUCSettings;
@@ -2041,6 +2121,7 @@ protected:
     TKqpRequestCounters::TPtr Counters;
     std::unique_ptr<TQueryExecutionStats> Stats;
     TInstant LastProgressStats;
+    std::optional<TMonotonic> LastCurrentQueryStatsReport;
     TInstant LastStreamingQueryUpdateCounters;
     TInstant StartTime;
     TMaybe<TInstant> Deadline;
@@ -2065,7 +2146,17 @@ protected:
     std::unique_ptr<TEvKqpExecuter::TEvTxResponse> ResponseEv;
     NWilson::TSpan ExecuterSpan;
     NWilson::TSpan ExecuterStateSpan;
+    std::optional<TExecutionTrace> TraceStats;
     THashMap<ui32, std::shared_ptr<NYql::NDq::IChannelBuffer>> ResultInputBuffers;
+
+    struct TResultChannelFlowState {
+        i64 EstimatedFreeSpace = Max<i64>();
+
+        bool IsPaused() const {
+            return EstimatedFreeSpace < 0;
+        }
+    };
+    THashMap<ui32, TResultChannelFlowState> ResultChannelFlow;
 
     ui64 LastTaskId = 0;
     TString LastComputeActorId = "";
@@ -2083,15 +2174,7 @@ protected:
 
     THashMap<ui64, TActorId> ResultChannelToComputeActor;
 
-    ui32 StatementResultIndex;
-
     bool AlreadyReplied = false;
-
-    // Number of pending TEvTxUserProxy::TEvNavigate requests for per-shard row counts.
-    ui32 PendingPartitionStatsRequests = 0;
-
-    // Minimum estimated rows for a table op to trigger per-shard stats fetch.
-    static constexpr ui64 HeavyReadEstimatedRowsThreshold = 1'000'000;
 
     const NKikimrConfig::TTableServiceConfig::EBlockTrackingMode BlockTrackingMode;
     TMaybe<ui8> ArrayBufferMinFillPercentage;
@@ -2106,6 +2189,8 @@ protected:
 
     THashSet<ui32> SentResultIndexes;
 
+    std::unique_ptr<IKqpStreamingQueryController> StreamingQuery;
+    TActorId StreamingQueryNodesManagerId;
     TActorId CheckpointCoordinatorId;
     TIntrusivePtr<IStreamingQueryCounters> StreamingQueryCounters;
 
@@ -2126,11 +2211,11 @@ IActor* CreateKqpDataExecuter(IKqpGateway::TExecPhysicalRequest&& request, const
     const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, NFormats::TFormatsSettings formatsSettings,
     TKqpRequestCounters::TPtr counters, const TExecuterConfig& executerConfig,
     NYql::NDq::IDqAsyncIoFactory::TPtr asyncIoFactory, const TActorId& creator,
-    const TIntrusivePtr<TUserRequestContext>& userRequestContext, ui32 statementResultIndex,
+    const TIntrusivePtr<TUserRequestContext>& userRequestContext,
     const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup, const TGUCSettings::TPtr& GUCSettings,
     TPartitionPrunerConfig partitionPrunerConfig, const TShardIdToTableInfoPtr& shardIdToTableInfo,
     const IKqpTransactionManagerPtr& txManager, TActorId bufferActorId,
-    TMaybe<NBatchOperations::TSettings> batchOperationSettings, const NKikimrConfig::TQueryServiceConfig& queryServiceConfig, ui64 generation,
+    TMaybe<NBatchOperations::TSettings> batchOperationSettings, const NKikimrConfig::TQueryServiceConfig& queryServiceConfig,
     std::shared_ptr<NYql::NDq::IDqChannelService> channelService, bool useKqpTasksGraphV2,
     TVector<NKikimr::TTableId> tableIdsForSnapshot);
 
@@ -2138,7 +2223,7 @@ IActor* CreateKqpScanExecuter(IKqpGateway::TExecPhysicalRequest&& request, const
     const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, NFormats::TFormatsSettings formatsSettings,
     TKqpRequestCounters::TPtr counters, const TExecuterConfig& executerConfig,
     NYql::NDq::IDqAsyncIoFactory::TPtr asyncIoFactory,
-    const TIntrusivePtr<TUserRequestContext>& userRequestContext, ui32 statementResultIndex,
+    const TIntrusivePtr<TUserRequestContext>& userRequestContext,
     const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup, const TGUCSettings::TPtr& GUCSettings,
     const std::optional<TLlvmSettings>& llvmSettings, std::shared_ptr<NYql::NDq::IDqChannelService> channelService,
     const IKqpTransactionManagerPtr& txManager, bool useKqpTasksGraphV2);

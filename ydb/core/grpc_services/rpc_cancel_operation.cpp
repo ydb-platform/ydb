@@ -2,8 +2,12 @@
 #include "operation_helpers.h"
 #include "rpc_operation_request_base.h"
 
+#include <ydb/core/base/auth.h>
+#include <ydb/core/base/reassign_tablets.h>
+
 #include <ydb/core/kqp/common/events/script_executions.h>
-#include <ydb/core/kqp/common/kqp.h>
+#include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/grpc_services/base/base.h>
 #include <ydb/core/grpc_services/rpc_common/rpc_common.h>
 #include <ydb/core/statistics/events.h>
@@ -17,10 +21,13 @@
 
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_PROXY
+
 namespace NKikimr {
 namespace NGRpcService {
 
 using namespace NActors;
+using NHive::TEvReassignTablets;
 using namespace NSchemeShard;
 using namespace NKikimrIssues;
 using namespace NOperationId;
@@ -50,6 +57,8 @@ class TCancelOperationRPC: public TRpcOperationRequestActor<TCancelOperationRPC,
             return "[CancelAnalyze]";
         case TOperationId::SET_NOT_NULL:
             return "[CancelSetNotNull]";
+        case TOperationId::REASSIGN_TABLETS:
+            return "[CancelReassignTablets]";
         default:
             return "[Untagged]";
         }
@@ -57,8 +66,13 @@ class TCancelOperationRPC: public TRpcOperationRequestActor<TCancelOperationRPC,
 
     IEventBase* MakeRequest() override {
         switch (OperationId.GetKind()) {
-        case TOperationId::EXPORT:
-            return new TEvExport::TEvCancelExportRequest(TxId, GetDatabaseName(), RawOperationId);
+        case TOperationId::EXPORT: {
+            auto ev = MakeHolder<TEvExport::TEvCancelExportRequest>(TxId, GetDatabaseName(), RawOperationId);
+            if (UserToken) {
+                ev->Record.SetUserSID(UserToken->GetUserSID());
+            }
+            return ev.Release();
+        }
         case TOperationId::IMPORT:
             return new TEvImport::TEvCancelImportRequest(TxId, GetDatabaseName(), RawOperationId);
         case TOperationId::BUILD_INDEX:
@@ -67,6 +81,8 @@ class TCancelOperationRPC: public TRpcOperationRequestActor<TCancelOperationRPC,
             return new TEvForcedCompaction::TEvCancelRequest(TxId, GetDatabaseName(), RawOperationId);
         case TOperationId::SET_NOT_NULL:
             return new TEvSetColumnConstraint::TEvCancelRequest(TxId, GetDatabaseName(), RawOperationId);
+        case TOperationId::REASSIGN_TABLETS:
+            return new TEvReassignTablets::TEvCancelRequest(RawOperationId, HiveGeneration, GetUserSID(*Request).value_or(TString()));
         default:
             Y_ABORT("unreachable");
         }
@@ -160,8 +176,11 @@ class TCancelOperationRPC: public TRpcOperationRequestActor<TCancelOperationRPC,
     void Handle(TEvExport::TEvCancelExportResponse::TPtr& ev) {
         const auto& record = ev->Get()->Record.GetResponse();
 
-        LOG_D("Handle TEvExport::TEvCancelExportResponse"
-            << ": record# " << record.ShortDebugString());
+        YDB_LOG_DEBUG("Handle TEvExport::TEvCancelExportResponse",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", this->SelfId()},
+            {"txId", this->TxId},
+            {"record", record.ShortDebugString()});
 
         Reply(record.GetStatus(), record.GetIssues());
     }
@@ -169,8 +188,11 @@ class TCancelOperationRPC: public TRpcOperationRequestActor<TCancelOperationRPC,
     void Handle(TEvImport::TEvCancelImportResponse::TPtr& ev) {
         const auto& record = ev->Get()->Record.GetResponse();
 
-        LOG_D("Handle TEvImport::TEvCancelImportResponse"
-            << ": record# " << record.ShortDebugString());
+        YDB_LOG_DEBUG("Handle TEvImport::TEvCancelImportResponse",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", this->SelfId()},
+            {"txId", this->TxId},
+            {"record", record.ShortDebugString()});
 
         Reply(record.GetStatus(), record.GetIssues());
     }
@@ -178,8 +200,11 @@ class TCancelOperationRPC: public TRpcOperationRequestActor<TCancelOperationRPC,
     void Handle(TEvIndexBuilder::TEvCancelResponse::TPtr& ev) {
         const auto& record = ev->Get()->Record;
 
-        LOG_D("Handle TEvIndexBuilder::TEvCancelResponse"
-            << ": record# " << record.ShortDebugString());
+        YDB_LOG_DEBUG("Handle TEvIndexBuilder::TEvCancelResponse",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", this->SelfId()},
+            {"txId", this->TxId},
+            {"record", record.ShortDebugString()});
 
         Reply(record.GetStatus(), record.GetIssues());
     }
@@ -187,8 +212,11 @@ class TCancelOperationRPC: public TRpcOperationRequestActor<TCancelOperationRPC,
     void Handle(TEvForcedCompaction::TEvCancelResponse::TPtr& ev) {
         const auto& record = ev->Get()->Record;
 
-        LOG_D("Handle TEvForcedCompaction::TEvCancelResponse"
-            << ": record# " << record.ShortDebugString());
+        YDB_LOG_DEBUG("Handle TEvForcedCompaction::TEvCancelResponse",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", this->SelfId()},
+            {"txId", this->TxId},
+            {"record", record.ShortDebugString()});
 
         Reply(record.GetStatus(), record.GetIssues());
     }
@@ -196,8 +224,22 @@ class TCancelOperationRPC: public TRpcOperationRequestActor<TCancelOperationRPC,
     void Handle(TEvSetColumnConstraint::TEvCancelResponse::TPtr& ev) {
         const auto& record = ev->Get()->Record;
 
-        LOG_D("Handle TEvSetColumnConstraint::TEvCancelResponse"
-            << ": record# " << record.ShortDebugString());
+        YDB_LOG_DEBUG("Handle TEvSetColumnConstraint::TEvCancelResponse",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", this->SelfId()},
+            {"txId", this->TxId},
+            {"record", record.ShortDebugString()});
+
+        Reply(record.GetStatus(), record.GetIssues());
+    }
+
+    void Handle(TEvReassignTablets::TEvCancelResponse::TPtr& ev) {
+        const auto& record = ev->Get()->Record;
+
+        YDB_LOG_DEBUG("Handle TEvReassignTablets::TEvCancelResponse",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", this->SelfId()},
+            {"record", record.ShortDebugString()});
 
         Reply(record.GetStatus(), record.GetIssues());
     }
@@ -235,7 +277,15 @@ public:
                 return;
 
             case TOperationId::SCRIPT_EXECUTION:
+                if (!CheckScriptExecutionApi()) {
+                    return;
+                }
+
                 SendCancelScriptExecutionOperation();
+                break;
+
+            case TOperationId::REASSIGN_TABLETS:
+                SendCancelReassignTabletsOperation();
                 break;
 
             case TOperationId::INCREMENTAL_BACKUP:
@@ -268,6 +318,7 @@ public:
             hFunc(TEvIndexBuilder::TEvCancelResponse, Handle);
             hFunc(TEvForcedCompaction::TEvCancelResponse, Handle);
             hFunc(TEvSetColumnConstraint::TEvCancelResponse, Handle);
+            hFunc(TEvReassignTablets::TEvCancelResponse, Handle);
             hFunc(NKqp::TEvCancelScriptExecutionOperationResponse, Handle);
             hFunc(NStat::TEvStatistics::TEvAnalyzeOpCancelResponse, Handle);
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleNavigateResult);
@@ -286,6 +337,20 @@ public:
         Send(NKqp::MakeKqpProxyID(SelfId().NodeId()), new NKqp::TEvCancelScriptExecutionOperation(GetDatabaseName(), OperationId, GetUserSID(*Request)));
     }
 
+    void SendCancelReassignTabletsOperation() {
+        if (!IsAdministrator(AppData(), Request->GetInternalToken().Get())) {
+            return Reply(StatusIds::UNAUTHORIZED, TIssuesIds::ACCESS_DENIED, "Cluster administrator access is required");
+        }
+        ui64 hiveId = 0;
+        if (!TryGetReassignTabletsId(OperationId, hiveId, HiveGeneration, RawOperationId)) {
+            return Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, "Invalid reassignment id");
+        }
+        Request->AddAuditLogPart("hive_id", ToString(hiveId));
+        Request->AddAuditLogPart("hive_generation", ToString(HiveGeneration));
+        Request->AddAuditLogPart("reassign_id", ToString(RawOperationId));
+        SendRequest(hiveId);
+    }
+
     void PassAway() override {
         // SAPipeClient_ is opened only on the ANALYZE path. Closing the default actor id is a no-op,
         // so this is safe regardless of operation kind.
@@ -296,6 +361,7 @@ public:
 private:
     TOperationId OperationId;
     ui64 RawOperationId = 0;
+    ui64 HiveGeneration = 0;
     TString AnalyzeOperationId_;
     TActorId SAPipeClient_;
 

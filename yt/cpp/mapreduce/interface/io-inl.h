@@ -107,25 +107,6 @@ struct TRowTraits<TProtoOneOf<TProtoRowTypes...>>
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct IReaderImplBase
-    : public TThrRefBase
-{
-    virtual bool IsValid() const = 0;
-    virtual void Next() = 0;
-    virtual ui32 GetTableIndex() const = 0;
-    virtual ui32 GetRangeIndex() const = 0;
-    virtual ui64 GetRowIndex() const = 0;
-    virtual void NextKey() = 0;
-
-    // Not pure virtual because of clients that has already implemented this interface.
-    virtual TMaybe<size_t> GetReadByteCount() const;
-    virtual i64 GetTabletIndex() const;
-    virtual bool IsEndOfStream() const;
-    virtual bool IsRawReaderExhausted() const;
-    virtual void Abort();
-    virtual bool IsAborted() const;
-};
-
 struct INodeReaderImpl
     : public IReaderImplBase
 {
@@ -162,7 +143,7 @@ namespace NDetail {
 ////////////////////////////////////////////////////////////////////////////////
 
 // We don't include <yt/cpp/mapreduce/interface/logging/yt_log.h> in this file
-// to avoid macro name clashes (specifically YT_LOG_DEBUG)
+// to avoid macro name clashes (specifically YT_TLOG_DEBUG)
 void LogTableReaderStatistics(ui64 rowCount, TMaybe<size_t> byteCount);
 
 template <class T>

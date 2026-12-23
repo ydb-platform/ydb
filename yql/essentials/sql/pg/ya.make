@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 PROVIDES(
     yql_pg_sql_translator
@@ -36,7 +36,10 @@ CFLAGS(
 )
 ENDIF()
 
-YQL_LAST_ABI_VERSION()
+PEERDIR_FROM_POLICY(
+    ALLOW
+    toloka/analytics/programs/yql_parser
+)
 
 END()
 

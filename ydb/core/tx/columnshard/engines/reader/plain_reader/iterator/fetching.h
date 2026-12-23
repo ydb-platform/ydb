@@ -21,6 +21,7 @@ using TStepAction = NCommon::TStepAction;
 
 class IDataSource;
 class TSpecialReadContext;
+using TExecutionResult = NCommon::TExecutionResult;
 
 class IFetchingStep: public NCommon::IFetchingStep {
 private:
@@ -35,8 +36,7 @@ private:
     using TBase = IFetchingStep;
 
 protected:
-    virtual TConclusion<bool> DoExecuteInplace(
-        const std::shared_ptr<NCommon::IDataSource>& source, const TFetchingScriptCursor& step) const override;
+    virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
 public:
     TBuildFakeSpec()
@@ -46,26 +46,29 @@ public:
 };
 
 class TDetectInMemStep: public IFetchingStep {
+    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override {
+        return NColumnShard::TFetchColumnsStepDetails{ .Columns = NCommon::ResolveStatisticsColumns(Columns.GetColumnIds(), context) };
+    }
+
 private:
     using TBase = IFetchingStep;
     const TColumnsSetIds Columns;
 
 protected:
-    virtual TConclusion<bool> DoExecuteInplace(
-        const std::shared_ptr<NCommon::IDataSource>& source, const TFetchingScriptCursor& step) const override;
+    virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
     virtual TString DoDebugString() const override {
         return TStringBuilder() << "columns=" << Columns.DebugString() << ";";
     }
 
 public:
-    virtual ui64 GetProcessingDataSize(const std::shared_ptr<NCommon::IDataSource>& source) const override;
+    virtual ui64 GetProcessingDataSize(const NCommon::IDataSource& source) const override;
 
     TDetectInMemStep(const TColumnsSetIds& columns)
         : TBase("FETCHING_COLUMNS")
         , Columns(columns)
     {
-        AFL_VERIFY(Columns.GetColumnsCount());
+        YDB_LOG_VERIFY(Columns.GetColumnsCount());
     }
 };
 
@@ -74,8 +77,7 @@ private:
     using TBase = IFetchingStep;
 
 protected:
-    virtual TConclusion<bool> DoExecuteInplace(
-        const std::shared_ptr<NCommon::IDataSource>& source, const TFetchingScriptCursor& step) const override;
+    virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
     virtual TString DoDebugString() const override {
         return TStringBuilder();
@@ -89,31 +91,39 @@ public:
 };
 
 class TFilterCutLimit: public IFetchingStep {
+public:
+    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext*) const override {
+        return NColumnShard::TLimitStepDetails{ .Limits = { { Limit, Reverse } } };
+    }
+
+private:
 private:
     using TBase = IFetchingStep;
     const ui32 Limit;
     const bool Reverse;
 
 public:
-    virtual TConclusion<bool> DoExecuteInplace(
-        const std::shared_ptr<NCommon::IDataSource>& source, const TFetchingScriptCursor& step) const override;
+    virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
     TFilterCutLimit(const ui32 limit, const bool reverse)
         : TBase("LIMIT")
         , Limit(limit)
         , Reverse(reverse)
     {
-        AFL_VERIFY(Limit);
+        YDB_LOG_VERIFY(Limit);
     }
 };
 
 class TPredicateFilter: public IFetchingStep {
+    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext*) const override {
+        return NColumnShard::TPKFilterDetails{};
+    }
+
 private:
     using TBase = IFetchingStep;
 
 public:
-    virtual TConclusion<bool> DoExecuteInplace(
-        const std::shared_ptr<NCommon::IDataSource>& source, const TFetchingScriptCursor& step) const override;
+    virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
     TPredicateFilter()
         : TBase("PREDICATE")
@@ -122,12 +132,13 @@ public:
 };
 
 class TSnapshotFilter: public IFetchingStep {
+    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override;
+
 private:
     using TBase = IFetchingStep;
 
 public:
-    virtual TConclusion<bool> DoExecuteInplace(
-        const std::shared_ptr<NCommon::IDataSource>& source, const TFetchingScriptCursor& step) const override;
+    virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
     TSnapshotFilter()
         : TBase("SNAPSHOT")
@@ -141,8 +152,7 @@ private:
     TColumnsSetIds Columns;
 
 public:
-    virtual TConclusion<bool> DoExecuteInplace(
-        const std::shared_ptr<NCommon::IDataSource>& source, const TFetchingScriptCursor& step) const override;
+    virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
     TDetectInMem(const TColumnsSetIds& columns)
         : TBase("DETECT_IN_MEM")
@@ -152,12 +162,16 @@ public:
 };
 
 class TDeletionFilter: public IFetchingStep {
+    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override {
+        return NColumnShard::TDeletionFilterStepDetails{ .Columns = NCommon::ResolveStatisticsColumns(
+                                                             { static_cast<ui32>(IIndexInfo::ESpecialColumn::DELETE_FLAG) }, context) };
+    }
+
 private:
     using TBase = IFetchingStep;
 
 public:
-    virtual TConclusion<bool> DoExecuteInplace(
-        const std::shared_ptr<NCommon::IDataSource>& source, const TFetchingScriptCursor& step) const override;
+    virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
     TDeletionFilter()
         : TBase("DELETION")
@@ -166,12 +180,15 @@ public:
 };
 
 class TShardingFilter: public IFetchingStep {
+    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override {
+        return NCommon::BuildShardingFilterStatistics(context);
+    }
+
 private:
     using TBase = IFetchingStep;
 
 public:
-    virtual TConclusion<bool> DoExecuteInplace(
-        const std::shared_ptr<NCommon::IDataSource>& source, const TFetchingScriptCursor& step) const override;
+    virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
     TShardingFilter()
         : TBase("SHARDING")

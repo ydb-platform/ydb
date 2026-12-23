@@ -5,12 +5,22 @@
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
+#include <ydb/public/api/protos/ydb_topic.pb.h>
+#include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 
 #include <ydb/library/actors/core/log.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::LOCAL_YDB_PROXY
 
 namespace NKikimr::NReplication {
+
+namespace {
+
+bool IsKafkaBatchDataChunk(const NKikimrPQClient::TDataChunk& proto) {
+    return proto.HasCodec() && proto.GetCodec() + 1 == static_cast<i32>(Ydb::Topic::CODEC_BATCH_KAFKA);
+}
+
+} // namespace
 
 class TLocalTopicPartitionReaderActor: public TBaseLocalTopicPartitionActor {
     using TBase = TBaseLocalTopicPartitionActor;
@@ -28,7 +38,7 @@ public:
     TLocalTopicPartitionReaderActor(
             const TActorId& parent,
             const std::string& database,
-            TEvYdbProxy::TTopicReaderSettings& settings)
+            TEvYdbProxy::TTopicReaderSettings&& settings)
         : TBaseLocalTopicPartitionActor(
             database,
             settings.GetBase().Topics_[0].Path_,
@@ -126,7 +136,12 @@ private:
         Offset = resp.GetOffset();
         SentOffset = Offset;
 
-        Send(Parent, new TEvYdbProxy::TEvStartTopicReadingSession(TStringBuilder() << "Session_" << SelfId()));
+        std::optional<ui64> retainedStartOffset;
+        if (resp.HasStartOffset()) {
+            retainedStartOffset = resp.GetStartOffset();
+        }
+        Send(Parent, new TEvYdbProxy::TEvStartTopicReadingSession(
+            TStringBuilder() << "Session_" << SelfId(), Offset, retainedStartOffset));
 
         DoWork();
     }
@@ -183,6 +198,11 @@ private:
         Offset = SentOffset;
 
         if (AutoCommit && !request.SkipCommit) {
+            if (!AppData()->FeatureFlags.GetEnableClientModifications() && !IsAsyncReplication) {
+                Send(Parent, MakeError(NYdb::EStatus::PRECONDITION_FAILED, "Consumer offset commits are disabled"));
+                PassAway();
+                return;
+            }
             request.SkipCommit = true;
             NTabletPipe::SendData(SelfId(), PartitionPipeClient, MakeCommitRequest().release());
         }
@@ -308,10 +328,21 @@ private:
             );
 
             TString data;
+            if (IsKafkaBatchDataChunk(proto)) {
+                NKafka::SetKafkaBatchBaseOffset(*proto.MutableData(), result.GetOffset());
+            }
             bool isCompressed = proto.has_codec() && proto.codec() != Ydb::Topic::CODEC_RAW - 1;
             if (isCompressed && !AppData()->FeatureFlags.GetTransferInternalDataDecompression()) {
-                const auto* codec = NYdb::NTopic::TCodecMap::GetTheCodecMap().GetOrThrow(static_cast<ui32>(proto.codec() + 1));
-                data = codec->Decompress(proto.GetData());
+                try {
+                    const auto* codec = NYdb::NTopic::TCodecMap::GetTheCodecMap().GetOrThrow(static_cast<ui32>(proto.codec() + 1));
+                    data = codec->Decompress(proto.GetData());
+                } catch (...) {
+                    auto error = MakeError(NYdb::EStatus::EXTERNAL_ERROR, MakeDecompressionIssue(
+                        TString(TopicPath), PartitionId, result.GetOffset(), CurrentExceptionMessage(), proto.codec() + 1));
+                    error->FailureKind = TEvYdbProxy::TEvTopicReaderGone::EFailureKind::DataError;
+                    Send(Parent, std::move(error));
+                    return PassAway();
+                }
                 isCompressed = false;
             } else {
                 data = std::move(*proto.MutableData());
@@ -366,10 +397,12 @@ void TLocalProxyActor::Handle(TEvYdbProxy::TEvCreateTopicReaderRequest::TPtr& ev
     auto& settings = std::get<TEvYdbProxy::TTopicReaderSettings>(args);
 
     const auto& topics = settings.GetBase().Topics_;
-    AFL_VERIFY(1 == topics.size())("topic count", topics.size());
-    AFL_VERIFY(1 == topics.at(0).PartitionIds_.size())("partition count", topics.at(0).PartitionIds_.size());
+    YDB_LOG_VERIFY(1 == topics.size(),
+        {"topicCount", topics.size()});
+    YDB_LOG_VERIFY(1 == topics.at(0).PartitionIds_.size(),
+        {"partitionCount", topics.at(0).PartitionIds_.size()});
 
-    auto reader = RegisterWithSameMailbox(new TLocalTopicPartitionReaderActor(ev->Sender, Database, settings));
+    auto reader = RegisterWithSameMailbox(new TLocalTopicPartitionReaderActor(ev->Sender, Database, std::move(settings)));
     Send(ev->Sender, new TEvYdbProxy::TEvCreateTopicReaderResponse(reader), 0, ev->Cookie);
 }
 

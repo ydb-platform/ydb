@@ -169,6 +169,7 @@ namespace {
 
         ~TInterconnectCounters() override {
             UnregisterMetricsAggregation();
+            UpdateConnectedPeers(EInterconnectSessionVersion::None);
         }
 
         void AddInflightDataAmount(ui64 value) override {
@@ -213,7 +214,8 @@ namespace {
             ++*HandshakeFails;
         }
 
-        void SetConnected(ui32 value) override {
+        void SetConnected(ui32 value, EInterconnectSessionVersion version) override {
+            UpdateConnectedPeers(value ? version : EInterconnectSessionVersion::None);
             if (UseMetricsAggregation) {
                 if (ConnectedValue != value) {
                     ConnectedValue = value;
@@ -334,6 +336,10 @@ namespace {
             PingTimeHistogram->Collect(value);
         }
 
+        void UpdatePingTimeRdmaHistogram(ui64 value) override {
+            PingTimeRdmaHistogram->Collect(value);
+        }
+
         void UpdateIcQueueTimeHistogram(ui64 value) override {
             InterconnectQueueTimeHistogram->Collect(value);
         }
@@ -348,6 +354,10 @@ namespace {
 
         void IncRdmaMultipartEvents() override {
             ++*RdmaMultipartEvents;
+        }
+
+        void IncRdmaSendBufferAllocationFails() override {
+            ++*RdmaSendBufferAllocationFails;
         }
 
         void UpdateOutputChannelTraffic(ui16 channel, ui64 value) override {
@@ -430,13 +440,16 @@ namespace {
 
                 PingTimeHistogram = AdaptiveCounters->GetHistogram(
                     "PingTimeUs", NMonitoring::ExponentialHistogram(18, 2, 125));
+                PingTimeRdmaHistogram = AdaptiveCounters->GetHistogram(
+                    "PingTimeRdmaUs", NMonitoring::ExponentialHistogram(18, 2, 1.25));
                 InterconnectQueueTimeHistogram = AdaptiveCounters->GetHistogram(
                     "InterconnectQueueTimeHistogramUs", NMonitoring::ExplicitHistogram({500, 1000, 5000, 10000, 50000, 100000}));
                 NumEventsInQueueHistogram = AdaptiveCounters->GetHistogram(
                     "NumEventsInQueue", NMonitoring::ExplicitHistogram({0, 1, 2, 6, 24, 120}));
                 RdmaReadTimeHistogram = AdaptiveCounters->GetHistogram(
-+                    "RdmaReadTimeUs", NMonitoring::ExplicitHistogram({0, 5, 10, 20, 50, 100, 200, 1000, 10000}));
+                    "RdmaReadTimeUs", NMonitoring::ExplicitHistogram({0, 5, 10, 20, 50, 100, 200, 1000, 10000}));
                 RdmaMultipartEvents = AdaptiveCounters->GetCounter("RdmaMultipartEvents", true);
+                RdmaSendBufferAllocationFails = AdaptiveCounters->GetCounter("RdmaSendBufferAllocationFails", true);
             }
 
             if (updateGlobal) {
@@ -500,6 +513,29 @@ namespace {
             MetricsAggregationRegistered = false;
         }
 
+        // Node-wide number of connected peers per session version; each proxy contributes at most one.
+        void UpdateConnectedPeers(EInterconnectSessionVersion version) {
+            if (version == ConnectedPeersVersion) {
+                return;
+            }
+            if (ConnectedPeersVersion != EInterconnectSessionVersion::None) {
+                --*GetConnectedPeersCounter(ConnectedPeersVersion);
+            }
+            if (version != EInterconnectSessionVersion::None) {
+                ++*GetConnectedPeersCounter(version);
+            }
+            ConnectedPeersVersion = version;
+        }
+
+        NMonitoring::TDynamicCounters::TCounterPtr& GetConnectedPeersCounter(EInterconnectSessionVersion version) {
+            Y_ABORT_UNLESS(version != EInterconnectSessionVersion::None);
+            auto& counter = version == EInterconnectSessionVersion::V1 ? ConnectedPeersV1 : ConnectedPeersV2;
+            if (!counter) {
+                counter = Counters->GetSubgroup("sessionVersion", TString(ToStringBuf(version)))->GetCounter("ConnectedPeers");
+            }
+            return counter;
+        }
+
         void RebindMetricsAggregation() {
             if (!UseMetricsAggregation || MetricPeerLabel.empty() || !HumanFriendlyPeerHostName) {
                 return;
@@ -523,6 +559,9 @@ namespace {
         NMonitoring::TDynamicCounters::TCounterPtr SessionDeaths;
         NMonitoring::TDynamicCounters::TCounterPtr HandshakeFails;
         NMonitoring::TDynamicCounters::TCounterPtr Connected;
+        NMonitoring::TDynamicCounters::TCounterPtr ConnectedPeersV1;
+        NMonitoring::TDynamicCounters::TCounterPtr ConnectedPeersV2;
+        EInterconnectSessionVersion ConnectedPeersVersion = EInterconnectSessionVersion::None;
         NMonitoring::TDynamicCounters::TCounterPtr RdmaRetryWatchdogPending;
         NMonitoring::TDynamicCounters::TCounterPtr Disconnections;
         NMonitoring::TDynamicCounters::TCounterPtr InflightDataAmount;
@@ -542,10 +581,12 @@ namespace {
         NMonitoring::TDynamicCounters::TCounterPtr UsefulWriteWakeups;
         NMonitoring::TDynamicCounters::TCounterPtr SpuriousWriteWakeups;
         NMonitoring::THistogramPtr PingTimeHistogram;
+        NMonitoring::THistogramPtr PingTimeRdmaHistogram;
         NMonitoring::THistogramPtr InterconnectQueueTimeHistogram;
         NMonitoring::THistogramPtr NumEventsInQueueHistogram;
         NMonitoring::THistogramPtr RdmaReadTimeHistogram;
         NMonitoring::TDynamicCounters::TCounterPtr RdmaMultipartEvents;
+        NMonitoring::TDynamicCounters::TCounterPtr RdmaSendBufferAllocationFails;
 
         std::unordered_map<ui16, TOutputChannel> OutputChannels;
         TOutputChannel OtherOutputChannel;
@@ -648,6 +689,7 @@ namespace {
 
         ~TInterconnectMetrics() override {
             UnregisterMetricsAggregation();
+            UpdateConnectedPeers(EInterconnectSessionVersion::None);
         }
 
         void AddInflightDataAmount(ui64 value) override {
@@ -692,7 +734,8 @@ namespace {
             HandshakeFails_->Inc();
         }
 
-        void SetConnected(ui32 value) override {
+        void SetConnected(ui32 value, EInterconnectSessionVersion version) override {
+            UpdateConnectedPeers(value ? version : EInterconnectSessionVersion::None);
             if (UseMetricsAggregation_) {
                 if (ConnectedValue_ != value) {
                     ConnectedValue_ = value;
@@ -815,6 +858,10 @@ namespace {
             PingTimeHistogram_->Record(value);
         }
 
+        void UpdatePingTimeRdmaHistogram(ui64 value) override {
+            PingTimeRdmaHistogram_->Record(value);
+        }
+
         void UpdateIcQueueTimeHistogram(ui64 value) override {
             InterconnectQueueTimeHistogram_->Record(value);
         }
@@ -829,6 +876,10 @@ namespace {
 
         void IncRdmaMultipartEvents() override {
             RdmaMultipartEvents_->Inc();
+        }
+
+        void IncRdmaSendBufferAllocationFails() override {
+            RdmaSendBufferAllocationFails_->Inc();
         }
 
         void UpdateOutputChannelTraffic(ui16 channel, ui64 value) override {
@@ -929,7 +980,11 @@ namespace {
                 InflightRdmaDataAmount_ = createRate(AdaptiveMetrics_, "interconnect.inflight_rdma_data");
                 SubscribersCount_ = createIntGauge(AdaptiveMetrics_, "interconnect.subscribers_count");
                 PingTimeHistogram_ = AdaptiveMetrics_->HistogramRate(
-                        NMonitoring::MakeLabels({{"sensor", "interconnect.ping_time_us"}}), NMonitoring::ExponentialHistogram(18, 2, 125));
+                        NMonitoring::MakeLabels({{"sensor", "interconnect.ping_time_us"}}),
+                        NMonitoring::ExponentialHistogram(18, 2, 125));
+                PingTimeRdmaHistogram_ = AdaptiveMetrics_->HistogramRate(
+                        NMonitoring::MakeLabels({{"sensor", "interconnect.ping_time_rdma_us"}}),
+                        NMonitoring::ExponentialHistogram(18, 2, 1.25));
                 InterconnectQueueTimeHistogram_ = AdaptiveMetrics_->HistogramRate(
                         NMonitoring::MakeLabels({{"sensor", "interconnect.ic_queue_time_us"}}), NMonitoring::ExplicitHistogram({500, 1000, 5000, 10000, 50000, 100000}));
                 NumEventsInQueueHistogram_ = AdaptiveMetrics_->HistogramRate(
@@ -937,6 +992,7 @@ namespace {
                 RdmaReadTimeHistogram_ = AdaptiveMetrics_->HistogramRate(
                         NMonitoring::MakeLabels({{"sensor", "interconnect.rdma_read_time_us"}}), NMonitoring::ExplicitHistogram({0, 5, 10, 20, 50, 100, 200, 1000, 10000}));
                 RdmaMultipartEvents_ = createRate(AdaptiveMetrics_, "interconnect.rdma_multipart_events");
+                RdmaSendBufferAllocationFails_ = createRate(AdaptiveMetrics_, "interconnect.rdma_send_buffer_allocation_fails");
             }
 
             if (updateGlobal) {
@@ -1010,6 +1066,32 @@ namespace {
             MetricsAggregationRegistered_ = false;
         }
 
+        // Node-wide number of connected peers per session version; each proxy contributes at most one.
+        void UpdateConnectedPeers(EInterconnectSessionVersion version) {
+            if (version == ConnectedPeersVersion_) {
+                return;
+            }
+            if (ConnectedPeersVersion_ != EInterconnectSessionVersion::None) {
+                GetConnectedPeersGauge(ConnectedPeersVersion_)->Dec();
+            }
+            if (version != EInterconnectSessionVersion::None) {
+                GetConnectedPeersGauge(version)->Inc();
+            }
+            ConnectedPeersVersion_ = version;
+        }
+
+        NMonitoring::IIntGauge* GetConnectedPeersGauge(EInterconnectSessionVersion version) {
+            Y_ABORT_UNLESS(version != EInterconnectSessionVersion::None);
+            auto& gauge = version == EInterconnectSessionVersion::V1 ? ConnectedPeersV1_ : ConnectedPeersV2_;
+            if (!gauge) {
+                gauge = Metrics_->IntGauge(NMonitoring::MakeLabels({
+                    {"sensor", "interconnect.connected_peers"},
+                    {"session_version", TString(ToStringBuf(version))},
+                }));
+            }
+            return gauge;
+        }
+
         void RebindMetricsAggregation() {
             if (!UseMetricsAggregation_ || MetricPeerLabel_.empty() || !HumanFriendlyPeerHostName) {
                 return;
@@ -1057,6 +1139,9 @@ namespace {
         NMonitoring::IRate* ScopeErrors_ = nullptr;
         NMonitoring::IRate* Disconnections_ = nullptr;
         NMonitoring::IIntGauge* Connected_ = nullptr;
+        NMonitoring::IIntGauge* ConnectedPeersV1_ = nullptr;
+        NMonitoring::IIntGauge* ConnectedPeersV2_ = nullptr;
+        EInterconnectSessionVersion ConnectedPeersVersion_ = EInterconnectSessionVersion::None;
         NMonitoring::IIntGauge* RdmaRetryWatchdogPending_ = nullptr;
 
         NMonitoring::IRate* SessionDeaths_;
@@ -1076,10 +1161,12 @@ namespace {
         NMonitoring::IIntGauge* ClockSkewMicrosec_;
 
         NMonitoring::IHistogram* PingTimeHistogram_;
+        NMonitoring::IHistogram* PingTimeRdmaHistogram_;
         NMonitoring::IHistogram* InterconnectQueueTimeHistogram_;
         NMonitoring::IHistogram* NumEventsInQueueHistogram_;
         NMonitoring::IHistogram* RdmaReadTimeHistogram_;
         NMonitoring::IRate* RdmaMultipartEvents_;
+        NMonitoring::IRate* RdmaSendBufferAllocationFails_;
 
         THashMap<ui16, TOutputChannel> OutputChannels_;
         TOutputChannel OtherOutputChannel_;

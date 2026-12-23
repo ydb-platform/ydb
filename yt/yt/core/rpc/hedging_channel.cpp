@@ -89,9 +89,20 @@ public:
         if (HedgingOptions_.HedgingDelay == TDuration::Zero()) {
             OnDeadlineReached(false);
         } else {
-            DeadlineCookie_ = TDelayedExecutor::Submit(
+            if (auto guard = Guard(SpinLock_); !ResponseHandler_) {
+                return;
+            }
+
+            auto cookie = TDelayedExecutor::Submit(
                 BIND(&THedgingSession::OnDeadlineReached, MakeWeak(this)),
                 HedgingOptions_.HedgingDelay);
+
+            if (auto guard = Guard(SpinLock_); ResponseHandler_) {
+                DeadlineCookie_ = std::move(cookie);
+                return;
+            }
+
+            TDelayedExecutor::Cancel(cookie);
         }
     }
 
@@ -107,8 +118,8 @@ public:
             responseHandler = ResponseHandler_;
         }
 
-        YT_LOG_DEBUG_IF(backup, "Request acknowledged by backup (RequestId: %v)",
-            Request_->GetRequestId());
+        YT_TLOG_DEBUG_IF(backup, "Request acknowledged by backup")
+            .With("RequestId", Request_->GetRequestId());
 
         responseHandler->HandleAcknowledgement();
     }
@@ -131,16 +142,16 @@ public:
         }
 
         if (backup) {
-            YT_LOG_DEBUG("Response received from backup (RequestId: %v)",
-                Request_->GetRequestId());
+            YT_TLOG_DEBUG("Response received from backup")
+                .With("RequestId", Request_->GetRequestId());
 
             NRpc::NProto::TResponseHeader header;
             if (!TryParseResponseHeader(message, &header)) {
                 responseHandler->HandleError(TError(
                     NRpc::EErrorCode::ProtocolError,
                     "Error parsing response header from backup")
-                    << TErrorAttribute(BackupFailedKey, Request_->GetRequestId())
-                    << TErrorAttribute("request_id", Request_->GetRequestId()),
+                    .With(BackupFailedKey, Request_->GetRequestId())
+                    .With("request_id", Request_->GetRequestId()),
                     address);
                 return;
             }
@@ -169,11 +180,11 @@ public:
             TDelayedExecutor::CancelAndClear(DeadlineCookie_);
         }
 
-        YT_LOG_DEBUG_IF(backup, "Request failed at backup (RequestId: %v)",
-            Request_->GetRequestId());
+        YT_TLOG_DEBUG_IF(backup, "Request failed at backup")
+            .With("RequestId", Request_->GetRequestId());
 
         if (backup) {
-            error <<= TErrorAttribute(BackupFailedKey, true);
+            error.Add(BackupFailedKey, true);
         }
         responseHandler->HandleError(std::move(error), address);
     }
@@ -210,7 +221,7 @@ private:
 
     TDelayedExecutorCookie DeadlineCookie_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, SpinLock_);
     bool Acknowledged_ = false;
     bool Responded_ = false;
     bool PrimaryCanceled_ = false;
@@ -223,7 +234,7 @@ private:
         RequestControls_.push_back(std::move(requestControl));
     }
 
-    void CancelSentRequests(TGuard<NThreading::TSpinLock>&& guard)
+    void CancelSentRequests(TGuard<TSpinLock>&& guard)
     {
         TCompactVector<IClientRequestControlPtr, 2> requestControls;
         std::swap(RequestControls_, requestControls);
@@ -272,8 +283,8 @@ private:
             }
         }
 
-        YT_LOG_DEBUG("Resending request to backup (RequestId: %v)",
-            Request_->GetRequestId());
+        YT_TLOG_DEBUG("Resending request to backup")
+            .With("RequestId", Request_->GetRequestId());
 
         auto responseHandler = New<THedgingResponseHandler>(this, true);
 

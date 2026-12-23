@@ -4,7 +4,6 @@ from google.protobuf import struct_pb2
 
 from . import issues, types, _apis
 
-
 _SHIFT_BIT_COUNT = 64
 _SHIFT = 2**64
 _SIGN_BIT = 2**63
@@ -412,7 +411,7 @@ class _ResultSet(object):
     @classmethod
     def from_message(cls, message, table_client_settings=None, snapshot=None, index=None):
         rows = []
-        # prepare column parsers before actuall parsing
+        # prepare column parsers before actually parsing
         column_parsers = []
         if len(message.rows) > 0:
             for column in message.columns:

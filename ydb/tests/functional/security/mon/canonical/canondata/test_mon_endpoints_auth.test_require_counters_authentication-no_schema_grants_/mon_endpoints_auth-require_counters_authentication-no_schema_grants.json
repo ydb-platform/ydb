@@ -1194,84 +1194,6 @@
         "root@builtin": 400
       }
     },
-    "/memory/fragmentation": {
-      "": {
-        "__none__": 401,
-        "user@builtin": 403,
-        "database@builtin": 403,
-        "viewer@builtin": 403,
-        "monitoring@builtin": 200,
-        "root@builtin": 200
-      },
-      "?database=/Root": {
-        "__none__": 401,
-        "user@builtin": 403,
-        "database@builtin": 403,
-        "viewer@builtin": 403,
-        "monitoring@builtin": 200,
-        "root@builtin": 200
-      },
-      "?database=/Root/Tenant": {
-        "__none__": 401,
-        "user@builtin": 403,
-        "database@builtin": 403,
-        "viewer@builtin": 403,
-        "monitoring@builtin": 403,
-        "root@builtin": 403
-      }
-    },
-    "/memory/heap": {
-      "": {
-        "__none__": 401,
-        "user@builtin": 403,
-        "database@builtin": 403,
-        "viewer@builtin": 403,
-        "monitoring@builtin": 200,
-        "root@builtin": 200
-      },
-      "?database=/Root": {
-        "__none__": 401,
-        "user@builtin": 403,
-        "database@builtin": 403,
-        "viewer@builtin": 403,
-        "monitoring@builtin": 200,
-        "root@builtin": 200
-      },
-      "?database=/Root/Tenant": {
-        "__none__": 401,
-        "user@builtin": 403,
-        "database@builtin": 403,
-        "viewer@builtin": 403,
-        "monitoring@builtin": 403,
-        "root@builtin": 403
-      }
-    },
-    "/memory/peakheap": {
-      "": {
-        "__none__": 401,
-        "user@builtin": 403,
-        "database@builtin": 403,
-        "viewer@builtin": 403,
-        "monitoring@builtin": 200,
-        "root@builtin": 200
-      },
-      "?database=/Root": {
-        "__none__": 401,
-        "user@builtin": 403,
-        "database@builtin": 403,
-        "viewer@builtin": 403,
-        "monitoring@builtin": 200,
-        "root@builtin": 200
-      },
-      "?database=/Root/Tenant": {
-        "__none__": 401,
-        "user@builtin": 403,
-        "database@builtin": 403,
-        "viewer@builtin": 403,
-        "monitoring@builtin": 403,
-        "root@builtin": 403
-      }
-    },
     "/memory/statistics": {
       "": {
         "__none__": 401,
@@ -1480,6 +1402,32 @@
         "root@builtin": 403
       }
     },
+    "/operation/json/get": {
+      "": {
+        "__none__": 401,
+        "user@builtin": 403,
+        "database@builtin": 400,
+        "viewer@builtin": 400,
+        "monitoring@builtin": 400,
+        "root@builtin": 400
+      },
+      "?database=/Root": {
+        "__none__": 401,
+        "user@builtin": 403,
+        "database@builtin": 400,
+        "viewer@builtin": 400,
+        "monitoring@builtin": 400,
+        "root@builtin": 400
+      },
+      "?database=/Root/Tenant": {
+        "__none__": 401,
+        "user@builtin": 403,
+        "database@builtin": 403,
+        "viewer@builtin": 403,
+        "monitoring@builtin": 403,
+        "root@builtin": 403
+      }
+    },
     "/operation/list": {
       "": {
         "__none__": 401,
@@ -1507,6 +1455,24 @@
       }
     },
     "/pdisk/info": {
+      "": {
+        "__none__": 401,
+        "user@builtin": 403,
+        "database@builtin": 403,
+        "viewer@builtin": 400,
+        "monitoring@builtin": 400,
+        "root@builtin": 400
+      },
+      "?node_id=1&pdisk_id=1": {
+        "__none__": 401,
+        "user@builtin": 403,
+        "database@builtin": 403,
+        "viewer@builtin": 200,
+        "monitoring@builtin": 200,
+        "root@builtin": 200
+      }
+    },
+    "/pdisk/json/info": {
       "": {
         "__none__": 401,
         "user@builtin": 403,
@@ -2068,6 +2034,16 @@
         "viewer@builtin": 403,
         "monitoring@builtin": 403,
         "root@builtin": 403
+      }
+    },
+    "/unexisted": {
+      "": {
+        "__none__": 401,
+        "user@builtin": 403,
+        "database@builtin": 403,
+        "viewer@builtin": 403,
+        "monitoring@builtin": 404,
+        "root@builtin": 404
       }
     },
     "/vdisk/blobindexstat": {
@@ -3220,7 +3196,7 @@
       "": {
         "__none__": 401,
         "user@builtin": 403,
-        "database@builtin": 400,
+        "database@builtin": 403,
         "viewer@builtin": 400,
         "monitoring@builtin": 400,
         "root@builtin": 400
@@ -3228,7 +3204,7 @@
       "?database=/Root": {
         "__none__": 401,
         "user@builtin": 403,
-        "database@builtin": 400,
+        "database@builtin": 403,
         "viewer@builtin": 400,
         "monitoring@builtin": 400,
         "root@builtin": 400
@@ -5036,84 +5012,6 @@
         "root@builtin": 400
       }
     },
-    "/memory/fragmentation": {
-      "": {
-        "__none__": 401,
-        "user@builtin": 403,
-        "database@builtin": 403,
-        "viewer@builtin": 403,
-        "monitoring@builtin": 200,
-        "root@builtin": 200
-      },
-      "?database=/Root": {
-        "__none__": 401,
-        "user@builtin": 403,
-        "database@builtin": 403,
-        "viewer@builtin": 403,
-        "monitoring@builtin": 200,
-        "root@builtin": 200
-      },
-      "?database=/Root/Tenant": {
-        "__none__": 401,
-        "user@builtin": 403,
-        "database@builtin": 403,
-        "viewer@builtin": 403,
-        "monitoring@builtin": 403,
-        "root@builtin": 403
-      }
-    },
-    "/memory/heap": {
-      "": {
-        "__none__": 401,
-        "user@builtin": 403,
-        "database@builtin": 403,
-        "viewer@builtin": 403,
-        "monitoring@builtin": 200,
-        "root@builtin": 200
-      },
-      "?database=/Root": {
-        "__none__": 401,
-        "user@builtin": 403,
-        "database@builtin": 403,
-        "viewer@builtin": 403,
-        "monitoring@builtin": 200,
-        "root@builtin": 200
-      },
-      "?database=/Root/Tenant": {
-        "__none__": 401,
-        "user@builtin": 403,
-        "database@builtin": 403,
-        "viewer@builtin": 403,
-        "monitoring@builtin": 403,
-        "root@builtin": 403
-      }
-    },
-    "/memory/peakheap": {
-      "": {
-        "__none__": 401,
-        "user@builtin": 403,
-        "database@builtin": 403,
-        "viewer@builtin": 403,
-        "monitoring@builtin": 200,
-        "root@builtin": 200
-      },
-      "?database=/Root": {
-        "__none__": 401,
-        "user@builtin": 403,
-        "database@builtin": 403,
-        "viewer@builtin": 403,
-        "monitoring@builtin": 200,
-        "root@builtin": 200
-      },
-      "?database=/Root/Tenant": {
-        "__none__": 401,
-        "user@builtin": 403,
-        "database@builtin": 403,
-        "viewer@builtin": 403,
-        "monitoring@builtin": 403,
-        "root@builtin": 403
-      }
-    },
     "/memory/statistics": {
       "": {
         "__none__": 401,
@@ -5322,6 +5220,32 @@
         "root@builtin": 403
       }
     },
+    "/operation/json/get": {
+      "": {
+        "__none__": 401,
+        "user@builtin": 403,
+        "database@builtin": 400,
+        "viewer@builtin": 400,
+        "monitoring@builtin": 400,
+        "root@builtin": 400
+      },
+      "?database=/Root": {
+        "__none__": 401,
+        "user@builtin": 403,
+        "database@builtin": 400,
+        "viewer@builtin": 400,
+        "monitoring@builtin": 400,
+        "root@builtin": 400
+      },
+      "?database=/Root/Tenant": {
+        "__none__": 401,
+        "user@builtin": 403,
+        "database@builtin": 403,
+        "viewer@builtin": 403,
+        "monitoring@builtin": 403,
+        "root@builtin": 403
+      }
+    },
     "/operation/list": {
       "": {
         "__none__": 401,
@@ -5349,6 +5273,24 @@
       }
     },
     "/pdisk/info": {
+      "": {
+        "__none__": 401,
+        "user@builtin": 403,
+        "database@builtin": 403,
+        "viewer@builtin": 400,
+        "monitoring@builtin": 400,
+        "root@builtin": 400
+      },
+      "?node_id=1&pdisk_id=1": {
+        "__none__": 401,
+        "user@builtin": 403,
+        "database@builtin": 403,
+        "viewer@builtin": 400,
+        "monitoring@builtin": 400,
+        "root@builtin": 400
+      }
+    },
+    "/pdisk/json/info": {
       "": {
         "__none__": 401,
         "user@builtin": 403,
@@ -7062,7 +7004,7 @@
       "": {
         "__none__": 401,
         "user@builtin": 403,
-        "database@builtin": 400,
+        "database@builtin": 403,
         "viewer@builtin": 400,
         "monitoring@builtin": 400,
         "root@builtin": 400
@@ -7070,7 +7012,7 @@
       "?database=/Root": {
         "__none__": 401,
         "user@builtin": 403,
-        "database@builtin": 400,
+        "database@builtin": 403,
         "viewer@builtin": 400,
         "monitoring@builtin": 400,
         "root@builtin": 400

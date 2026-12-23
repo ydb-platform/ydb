@@ -42,7 +42,7 @@ const NYson::ETokenType RangeSeparatorToken = NYson::ETokenType::Comma;
 
 namespace {
 
-TStringBuf ParseAttributes(TStringBuf str, const IAttributeDictionaryPtr& attributes)
+std::pair<TStringBuf, IAttributeDictionaryPtr> ParseAttributes(TStringBuf str)
 {
     {
         size_t index = 0;
@@ -50,7 +50,7 @@ TStringBuf ParseAttributes(TStringBuf str, const IAttributeDictionaryPtr& attrib
             ++index;
         }
         if (index == str.size() || str[index] != TokenTypeToChar(NYson::ETokenType::LeftAngle)) {
-            return str;
+            return {str, CreateEphemeralAttributes()};
         }
     }
 
@@ -86,12 +86,10 @@ TStringBuf ParseAttributes(TStringBuf str, const IAttributeDictionaryPtr& attrib
     YT_ASSERT(attrEndPosition >= attrStartPosition);
     int pathStartPosition = attrEndPosition + 1;
 
-    TYsonString attrYson(
+    TYsonStringBuf attrYson(
         str.substr(attrStartPosition, attrEndPosition - attrStartPosition),
         NYson::EYsonType::MapFragment);
-    attributes->MergeFrom(*ConvertToAttributes(attrYson));
-
-    return TrimLeadingWhitespaces(str.substr(pathStartPosition));
+    return {TrimLeadingWhitespaces(str.substr(pathStartPosition)), ConvertToAttributes(attrYson)};
 }
 
 bool IsValidClusterSymbol(char c)
@@ -106,12 +104,14 @@ bool IsRootDesignator(char c)
 
 bool StartsWithRootDesignator(TStringBuf str)
 {
-    size_t nonSpaceIndex = str.find_first_not_of(' ');
-    if (nonSpaceIndex != TStringBuf::npos && !IsRootDesignator(str[nonSpaceIndex])) {
-        return false;
+    size_t index = str.find_first_not_of(' ');
+    if (index == TStringBuf::npos) {
+        return true;
     }
 
-    return true;
+    auto stripped = str.substr(index);
+    // "&#<id>" suppresses redirection to the object's native cell.
+    return stripped.starts_with("&#") || IsRootDesignator(stripped[0]);
 }
 
 TStringBuf ParseCluster(TStringBuf str, const IAttributeDictionaryPtr& attributes)
@@ -159,35 +159,34 @@ void ParseColumns(NYson::TTokenizer& tokenizer, IAttributeDictionary* attributes
         return;
     }
 
-    std::vector<std::string> columns;
+    auto parseColumnList = [&] (TFluentList columns) {
+        while (tokenizer.GetCurrentType() != EndColumnSelectorToken) {
+            switch (tokenizer.GetCurrentType()) {
+                case NYson::ETokenType::String:
+                    columns.Item().Value(tokenizer.CurrentToken().GetStringValue());
+                    tokenizer.ParseNext();
+                    break;
+                default:
+                    tokenizer.CurrentToken().ThrowUnexpected();
+            }
+
+            switch (tokenizer.GetCurrentType()) {
+                case ColumnSeparatorToken:
+                    tokenizer.ParseNext();
+                    break;
+                case EndColumnSelectorToken:
+                    break;
+                default:
+                    tokenizer.CurrentToken().ThrowUnexpected();
+            }
+        }
+    };
 
     tokenizer.ParseNext();
-    while (tokenizer.GetCurrentType() != EndColumnSelectorToken) {
-        std::string begin;
-        switch (tokenizer.GetCurrentType()) {
-            case NYson::ETokenType::String:
-                begin.assign(tokenizer.CurrentToken().GetStringValue());
-                tokenizer.ParseNext();
-                break;
-            default:
-                tokenizer.CurrentToken().ThrowUnexpected();
-        }
-
-        columns.push_back(begin);
-
-        switch (tokenizer.GetCurrentType()) {
-            case ColumnSeparatorToken:
-                tokenizer.ParseNext();
-                break;
-            case EndColumnSelectorToken:
-                break;
-            default:
-                tokenizer.CurrentToken().ThrowUnexpected();
-        }
-    }
+    auto columnsYson = BuildYsonStringFluently().DoList(parseColumnList);
     tokenizer.ParseNext();
 
-    attributes->Set("columns", ConvertToYsonString(columns));
+    attributes->SetYson("columns", columnsYson);
 }
 
 void ParseKeyPart(
@@ -337,15 +336,13 @@ void ParseRowLimit(
 
 void ParseRowRanges(NYson::TTokenizer& tokenizer, IAttributeDictionary* attributes)
 {
-    if (tokenizer.GetCurrentType() == BeginRowSelectorToken) {
-        tokenizer.ParseNext();
+    if (tokenizer.GetCurrentType() != BeginRowSelectorToken) {
+        return;
+    }
 
-        std::vector<INodePtr> ranges;
-
+    auto parseRangeList = [&] (TFluentList ranges) {
         bool finished = false;
         while (!finished) {
-            auto rangeNode = GetEphemeralNodeFactory()->CreateMap();
-
             TYPathLimit lowerLimit;
             TYPathLimit upperLimit;
             bool isTwoSideRange = false;
@@ -363,38 +360,33 @@ void ParseRowRanges(NYson::TTokenizer& tokenizer, IAttributeDictionary* attribut
                     &upperLimit);
             }
 
-            if (isTwoSideRange) {
-                if (lowerLimit.Kind != EYPathLimitKind::None) {
-                    rangeNode->AddChild("lower_limit", ConvertToNode(lowerLimit));
-                }
-                if (upperLimit.Kind != EYPathLimitKind::None) {
-                    rangeNode->AddChild("upper_limit", ConvertToNode(upperLimit));
-                }
-            } else {
-                if (lowerLimit.Kind != EYPathLimitKind::None) {
-                    rangeNode->AddChild("exact", ConvertToNode(lowerLimit));
-                } else {
-                    // Universal limit is represented by an empty map, so do nothing.
-                }
+            // An empty map represents one unrestricted range.
+            auto range = ranges.Item().BeginMap();
+            if (lowerLimit.Kind != EYPathLimitKind::None) {
+                range.Item(isTwoSideRange ? "lower_limit" : "exact").Value(lowerLimit);
             }
+            if (upperLimit.Kind != EYPathLimitKind::None) {
+                range.Item("upper_limit").Value(upperLimit);
+            }
+            range.EndMap();
 
             if (tokenizer.CurrentToken().GetType() == EndRowSelectorToken) {
                 finished = true;
             }
             tokenizer.ParseNext();
-
-            ranges.emplace_back(std::move(rangeNode));
         }
+    };
 
-        attributes->Set("ranges", ConvertToYsonString(ranges));
-    }
+    tokenizer.ParseNext();
+    auto rangesYson = BuildYsonStringFluently().DoList(parseRangeList);
+    attributes->SetYson("ranges", rangesYson);
 }
 
 void AppendAttributes(TStringBuilderBase* builder, const IAttributeDictionary& attributes, EYsonFormat ysonFormat, bool sortAttributes)
 {
     std::string attrString;
     TStdStringOutput output(attrString);
-    TYsonWriter writer(&output, ysonFormat, EYsonType::MapFragment);
+    TBufferedYsonWriter writer(&output, ysonFormat, EYsonType::MapFragment);
 
     if (sortAttributes) {
         auto attributePairs = attributes.ListPairs();
@@ -409,6 +401,7 @@ void AppendAttributes(TStringBuilderBase* builder, const IAttributeDictionary& a
         BuildYsonAttributesFluently(&writer)
             .Items(attributes);
     }
+    writer.Flush();
 
     if (!attrString.empty()) {
         builder->AppendChar(TokenTypeToChar(NYson::ETokenType::LeftAngle));
@@ -464,9 +457,7 @@ TUnversionedValue TryConvertValue(const TUnversionedValue& from, EValueType dstT
 
 std::pair<TYPath, IAttributeDictionaryPtr> ParseRichYPathImpl(TStringBuf str)
 {
-    auto attributes = CreateEphemeralAttributes();
-
-    auto strWithoutAttributes = ParseAttributes(str, attributes);
+    auto [strWithoutAttributes, attributes] = ParseAttributes(str);
     strWithoutAttributes = ParseCluster(strWithoutAttributes, attributes);
     TTokenizer ypathTokenizer(strWithoutAttributes);
 
@@ -483,7 +474,7 @@ std::pair<TYPath, IAttributeDictionaryPtr> ParseRichYPathImpl(TStringBuf str)
         ParseRowRanges(ysonTokenizer, attributes.Get());
         ysonTokenizer.CurrentToken().ExpectType(NYson::ETokenType::EndOfStream);
     }
-    return {std::move(path), attributes};
+    return {std::move(path), std::move(attributes)};
 }
 
 std::string ConvertToString(const TYPath& path, const IAttributeDictionary& attributes, EYsonFormat ysonFormat, bool sortAttributes)

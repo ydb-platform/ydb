@@ -107,12 +107,26 @@ bool TLeaderTabletInfo::InitiateAssignTabletGroups() {
     return true;
 }
 
+ui32 TLeaderTabletInfo::GetBlockStorageGeneration() const {
+    // We block right below the first unconfirmed history entry: a tablet running at that generation
+    // or later has blocked at least this generation itself, so our versioned block fails and reveals it.
+    // KnownGeneration can't always be used here, since it is increased on reassign and may be updated by the tablet.
+    ui32 firstUnconfirmedGeneration = KnownGeneration + 1;
+    for (const TTabletChannelInfo& channel : TabletStorageInfo->Channels) {
+        auto unconfirmedIt = std::ranges::upper_bound(channel.History, ConfirmedStorageVersion, std::less<ui32>(), [] (auto&& entry) { return entry.Version; });
+        if (unconfirmedIt != channel.History.end() && unconfirmedIt->FromGeneration > 0) {
+            firstUnconfirmedGeneration = std::min(firstUnconfirmedGeneration, unconfirmedIt->FromGeneration);
+        }
+    }
+    return firstUnconfirmedGeneration - 1;
+}
+
 bool TLeaderTabletInfo::InitiateBlockStorage(TSideEffects& sideEffects) {
     // attempt to kill tablet before blocking the storage group
     Kill(sideEffects);
     // blocks PREVIOUS entry of tablet history
-    IActor* x = CreateTabletReqBlockBlobStorage(Hive.SelfId(), TabletStorageInfo.Get(), KnownGeneration, true);
-    sideEffects.Register(x);
+    IActor* x = CreateTabletReqBlockBlobStorage(Hive.SelfId(), TabletStorageInfo.Get(), GetBlockStorageGeneration(), true);
+    sideEffects.RegisterAndTrack(x, YDB_LOG_CREATE_MESSAGE({"description", "BlockStorage"}, {"tabletId", Id}));
     return true;
 }
 
@@ -126,13 +140,13 @@ bool TLeaderTabletInfo::InitiateBlockStorage(TSideEffects& sideEffects, ui32 gen
     }
     Y_ABORT_UNLESS(channel != nullptr && !channel->History.empty());
     IActor* x = CreateTabletReqBlockBlobStorage(Hive.SelfId(), TabletStorageInfo.Get(), generation, false);
-    sideEffects.Register(x);
+    sideEffects.RegisterAndTrack(x, YDB_LOG_CREATE_MESSAGE({"description", "BlockStorage"}, {"tabletId", Id}));
     return true;
 }
 
 bool TLeaderTabletInfo::InitiateDeleteStorage(TSideEffects& sideEffects) {
     IActor* x = CreateTabletReqDelete(Hive.SelfId(), TabletStorageInfo);
-    sideEffects.Register(x);
+    sideEffects.RegisterAndTrack(x, YDB_LOG_CREATE_MESSAGE({"description", "DeleteStorage"}, {"tabletId", Id}));
     return true;
 }
 
@@ -200,10 +214,19 @@ TActorId TLeaderTabletInfo::SetLockedToActor(const TActorId& actor, const TDurat
     return previousOwner;
 }
 
+void TLeaderTabletInfo::RestoreLockedTabletMetrics() {
+    if (Hive.CurrentConfig.GetLockedTabletsSendMetrics()
+            && IsLockedToActor()
+            && !IsDeleting())
+    {
+        BecomeUnknown(&Hive.GetNode(LockedToActor.NodeId()));
+    }
+}
+
 void TLeaderTabletInfo::AcquireAllocationUnits() {
     for (const auto& channel : TabletStorageInfo->Channels) {
         if (!channel.History.empty()) {
-            TStoragePoolInfo& storagePool = Hive.GetStoragePool(channel.StoragePool);
+            TStoragePoolInfo& storagePool = Hive.GetStoragePool(GetChannelStoragePoolName(channel));
             storagePool.AcquireAllocationUnit(this, channel.Channel, channel.History.back().GroupID);
         }
     }
@@ -237,9 +260,13 @@ bool TLeaderTabletInfo::ReleaseAllocationUnit(ui32 channelId) {
     return false;
 }
 
-const NKikimrBlobStorage::TEvControllerSelectGroupsResult::TGroupParameters* TLeaderTabletInfo::FindFreeAllocationUnit(ui32 channelId) {
+const NKikimrBlobStorage::TGroupMetrics::TGroupParameters* TLeaderTabletInfo::FindFreeAllocationUnit(ui32 channelId) {
+    if (NodeFilter.BackupPileId && !Hive.FindBackupPile(NodeFilter.BackupPileId, NodeFilter.BackupPileAddedGeneration)) {
+        return nullptr;
+    }
+
     TStoragePoolInfo* storagePool = Hive.FindStoragePool(GetChannelStoragePoolName(channelId));
-    if (storagePool != nullptr) {
+    if (storagePool && (!NodeFilter.BackupPileId || storagePool->BackupPileAddedGeneration == NodeFilter.BackupPileAddedGeneration)) {
         auto params = Hive.BuildGroupParametersForChannel(*this, channelId);
         const TStorageGroupInfo* currentGroup = nullptr;
 
@@ -342,15 +369,15 @@ const NKikimrBlobStorage::TEvControllerSelectGroupsResult::TGroupParameters* TLe
 }
 
 TString TLeaderTabletInfo::GetChannelStoragePoolName(const TTabletChannelInfo& channel) const {
-    return channel.StoragePool.empty() ? DEFAULT_STORAGE_POOL_NAME : channel.StoragePool;
+    return NormalizeStoragePoolName(channel.StoragePool);
 }
 
 TString TLeaderTabletInfo::GetChannelStoragePoolName(const TChannelProfiles::TProfile::TChannel& channel) const {
-    return channel.PoolKind.empty() ? DEFAULT_STORAGE_POOL_NAME : channel.PoolKind;
+    return NormalizeStoragePoolName(channel.PoolKind);
 }
 
 TString TLeaderTabletInfo::GetChannelStoragePoolName(ui32 channelId) const {
-    if (BoundChannels.size() > channelId) {
+    if (BoundChannels.size() > channelId && !BoundChannels[channelId].GetStoragePoolName().empty()) {
         return BoundChannels[channelId].GetStoragePoolName();
     }
     if (TabletStorageInfo && TabletStorageInfo->Channels.size() > channelId) {
@@ -369,6 +396,18 @@ void TLeaderTabletInfo::ActualizeTabletStatistics(TInstant now) {
     for (TTabletInfo& follower : Followers) {
         follower.ActualizeTabletStatistics(now);
     }
+}
+
+void TLeaderTabletInfo::NotifyTabletCreated(TTransactionContext& txc, TSideEffects& sideEffects) {
+    if (ActorsToNotify.empty()) {
+        return;
+    }
+    for (const TActorId& actor : ActorsToNotify) {
+        sideEffects.Send(actor, new TEvHive::TEvTabletCreationResult(NKikimrProto::OK, Id));
+    }
+    ActorsToNotify.clear();
+    NIceDb::TNiceDb db(txc.DB);
+    db.Table<Schema::Tablet>().Key(Id).UpdateToNull<Schema::Tablet::ActorsToNotify, Schema::Tablet::ActorToNotify>();
 }
 
 void TLeaderTabletInfo::RestoreDeletedHistory(TTransactionContext& txc) {

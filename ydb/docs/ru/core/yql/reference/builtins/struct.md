@@ -55,7 +55,7 @@ ExpandStruct(struct:Struct<...>, value_1:T1 AS key_1:K, value_2:T2 AS key_2:K, .
 Аргументы:
 
 * В первый аргумент передается исходная структура для расширения.
-* Все остальные аргументы должны быть именованными, каждый аргумент добавляет новое поле и имя аргумента используется в роли имени поля (по аналогии с [AsStruct](basic.md#asstruct)).
+* Все остальные аргументы должны быть именованными, каждый аргумент добавляет новое поле и имя аргумента используется в роли имени поля (по аналогии с [AsStruct](basic.md#as-container)).
 
 ### Примеры
 
@@ -97,6 +97,36 @@ SELECT
     "b",
     2
   ) AS ab; -- ("a": 1, "b": 2)
+```
+
+## ReplaceMember {#replacemember}
+
+Изменение поля в структуре, включая изменение его типа. Если необходимо изменить несколько полей, то предпочтительнее использовать [RemoveMembers](#removemembers) и [ExpandStruct](#expandstruct).
+
+В случае отсутствия поля будет возвращена ошибка.
+
+### Сигнатура
+
+```yql
+ReplaceMember(struct:Struct<...key:T..>, key:String, new_value:U) -> Struct<...key:U...>
+```
+
+Аргументы:
+
+1. struct - исходная структура;
+2. key - имя поля;
+3. new_value - новое значение поля.
+
+### Примеры
+
+```yql
+$struct = <|a:1, b:2|>;
+SELECT
+  ReplaceMember(
+    $struct,
+    "b",
+    "foo"
+  ) AS ab; -- ("a": 1, "b": "foo")
 ```
 
 ## RemoveMember {#removemember}
@@ -426,7 +456,9 @@ SELECT
   ForceSpreadMembers([('a',1),('a',2),('c',100)],['a','b']); -- (a: 2, b: null)
 ```
 
-## StructUnion, StructIntersection, StructDifference, StructSymmetricDifference
+<a id="structunion,-structintersection,-structdifference,-structsymmetricdifference"></a>
+
+## StructUnion, StructIntersection, StructDifference, StructSymmetricDifference {#struct-combining}
 
 Комбинируют две структуры одним из четырех способов, используя предоставленную функцию для слияния полей с одинаковыми именами:
 
@@ -463,7 +495,7 @@ SELECT
     StructUnion($left, $right),                 -- <|a: 1, b: 2, c: 3, d: 2, e: 3|>
     StructUnion($left, $right, $merge),         -- <|a: 1, b: 2, c: 4, d: 2, e: 3|>
     StructIntersection($left, $right, $merge),  -- <|c: 4|>
-    StructDifference($left, $right),            -- <|a: 1, b: 1|>
+    StructDifference($left, $right),            -- <|a: 1, b: 2|>
     StructSymmetricDifference($left, $right)    -- <|a: 1, b: 2, d: 2, e: 3|>
 ;
 ```

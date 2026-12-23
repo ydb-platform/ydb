@@ -15,6 +15,7 @@
 #include "dtypemeta.h"
 #include "convert_datatype.h"
 #include "gil_utils.h"
+#include "templ_common.h" /* for npy_mul_size_with_overflow_size_t */
 
 #include "string_ufuncs.h"
 #include "string_fastsearch.h"
@@ -166,26 +167,44 @@ string_add(Buffer<enc> buf1, Buffer<enc> buf2, Buffer<enc> out)
 
 
 template <ENCODING enc>
-static inline void
+static inline int
 string_multiply(Buffer<enc> buf1, npy_int64 reps, Buffer<enc> out)
 {
     size_t len1 = buf1.num_codepoints();
     if (reps < 1 || len1 == 0) {
         out.buffer_fill_with_zeros_after_index(0);
-        return;
+        return 0;
     }
 
     if (len1 == 1) {
         out.buffer_memset(*buf1, reps);
         out.buffer_fill_with_zeros_after_index(reps);
+        return 0;
     }
-    else {
-        for (npy_int64 i = 0; i < reps; i++) {
-            buf1.buffer_memcpy(out, len1);
-            out += len1;
-        }
-        out.buffer_fill_with_zeros_after_index(0);
+
+    size_t newlen;
+    if (NPY_UNLIKELY(npy_mul_with_overflow_size_t(&newlen, reps, len1) != 0) || newlen > PY_SSIZE_T_MAX) {
+        return -1;
     }
+
+    size_t pad = 0;
+    size_t width = out.buffer_width();
+    if (width < newlen) {
+        reps = width / len1;
+        pad = width % len1;
+    }
+
+    for (npy_int64 i = 0; i < reps; i++) {
+        buf1.buffer_memcpy(out, len1);
+        out += len1;
+    }
+
+    buf1.buffer_memcpy(out, pad);
+    out += pad;
+
+    out.buffer_fill_with_zeros_after_index(0);
+
+    return 0;
 }
 
 
@@ -238,7 +257,9 @@ string_multiply_strint_loop(PyArrayMethod_Context *context,
     while (N--) {
         Buffer<enc> buf(in1, elsize);
         Buffer<enc> outbuf(out, outsize);
-        string_multiply<enc>(buf, *(npy_int64 *)in2, outbuf);
+        if (NPY_UNLIKELY(string_multiply<enc>(buf, *(npy_int64 *)in2, outbuf) < 0)) {
+            npy_gil_error(PyExc_OverflowError, "Overflow detected in string multiply");
+        }
 
         in1 += strides[0];
         in2 += strides[1];
@@ -267,7 +288,9 @@ string_multiply_intstr_loop(PyArrayMethod_Context *context,
     while (N--) {
         Buffer<enc> buf(in2, elsize);
         Buffer<enc> outbuf(out, outsize);
-        string_multiply<enc>(buf, *(npy_int64 *)in1, outbuf);
+        if (NPY_UNLIKELY(string_multiply<enc>(buf, *(npy_int64 *)in1, outbuf) < 0)) {
+            npy_gil_error(PyExc_OverflowError, "Overflow detected in string multiply");
+        }
 
         in1 += strides[0];
         in2 += strides[1];
@@ -507,6 +530,193 @@ string_expandtabs_loop(PyArrayMethod_Context *context,
 }
 
 
+template <ENCODING bufferenc, ENCODING fillenc>
+static int
+string_center_ljust_rjust_loop(PyArrayMethod_Context *context,
+        char *const data[], npy_intp const dimensions[],
+        npy_intp const strides[], NpyAuxData *NPY_UNUSED(auxdata))
+{
+    JUSTPOSITION pos = *(JUSTPOSITION *)(context->method->static_data);
+    int elsize1 = context->descriptors[0]->elsize;
+    int elsize3 = context->descriptors[2]->elsize;
+    int outsize = context->descriptors[3]->elsize;
+
+    char *in1 = data[0];
+    char *in2 = data[1];
+    char *in3 = data[2];
+    char *out = data[3];
+
+    npy_intp N = dimensions[0];
+
+    while (N--) {
+        Buffer<bufferenc> buf(in1, elsize1);
+        Buffer<fillenc> fill(in3, elsize3);
+        Buffer<bufferenc> outbuf(out, outsize);
+        if (bufferenc == ENCODING::ASCII && fillenc == ENCODING::UTF32 && *fill > 0x7F) {
+            npy_gil_error(PyExc_ValueError, "non-ascii fill character is not allowed when buffer is ascii");
+            return -1;
+        }
+        npy_intp len = string_pad(buf, *(npy_int64 *)in2, *fill, pos, outbuf);
+        if (len < 0) {
+            return -1;
+        }
+        outbuf.buffer_fill_with_zeros_after_index(len);
+
+        in1 += strides[0];
+        in2 += strides[1];
+        in3 += strides[2];
+        out += strides[3];
+    }
+
+    return 0;
+}
+
+
+template <ENCODING enc>
+static int
+string_zfill_loop(PyArrayMethod_Context *context,
+        char *const data[], npy_intp const dimensions[],
+        npy_intp const strides[], NpyAuxData *NPY_UNUSED(auxdata))
+{
+    int elsize = context->descriptors[0]->elsize;
+    int outsize = context->descriptors[2]->elsize;
+
+    char *in1 = data[0];
+    char *in2 = data[1];
+    char *out = data[2];
+
+    npy_intp N = dimensions[0];
+
+    while (N--) {
+        Buffer<enc> buf(in1, elsize);
+        Buffer<enc> outbuf(out, outsize);
+        npy_intp newlen = string_zfill(buf, *(npy_int64 *)in2, outbuf);
+        if (newlen < 0) {
+            return -1;
+        }
+        outbuf.buffer_fill_with_zeros_after_index(newlen);
+
+        in1 += strides[0];
+        in2 += strides[1];
+        out += strides[2];
+    }
+
+    return 0;
+}
+
+
+template <ENCODING enc>
+static int
+string_partition_index_loop(PyArrayMethod_Context *context,
+        char *const data[], npy_intp const dimensions[],
+        npy_intp const strides[], NpyAuxData *NPY_UNUSED(auxdata))
+{
+    STARTPOSITION startposition = *(STARTPOSITION *)(context->method->static_data);
+    int elsize1 = context->descriptors[0]->elsize;
+    int elsize2 = context->descriptors[1]->elsize;
+    int outsize1 = context->descriptors[3]->elsize;
+    int outsize2 = context->descriptors[4]->elsize;
+    int outsize3 = context->descriptors[5]->elsize;
+
+    char *in1 = data[0];
+    char *in2 = data[1];
+    char *in3 = data[2];
+    char *out1 = data[3];
+    char *out2 = data[4];
+    char *out3 = data[5];
+
+    npy_intp N = dimensions[0];
+
+    while (N--) {
+        Buffer<enc> buf1(in1, elsize1);
+        Buffer<enc> buf2(in2, elsize2);
+        Buffer<enc> outbuf1(out1, outsize1);
+        Buffer<enc> outbuf2(out2, outsize2);
+        Buffer<enc> outbuf3(out3, outsize3);
+
+        npy_intp final_len1, final_len2, final_len3;
+        string_partition(buf1, buf2, *(npy_int64 *)in3, outbuf1, outbuf2, outbuf3,
+                         &final_len1, &final_len2, &final_len3, startposition);
+        if (final_len1 < 0 || final_len2 < 0 || final_len3 < 0) {
+            return -1;
+        }
+        outbuf1.buffer_fill_with_zeros_after_index(final_len1);
+        outbuf2.buffer_fill_with_zeros_after_index(final_len2);
+        outbuf3.buffer_fill_with_zeros_after_index(final_len3);
+
+        in1 += strides[0];
+        in2 += strides[1];
+        in3 += strides[2];
+        out1 += strides[3];
+        out2 += strides[4];
+        out3 += strides[5];
+    }
+
+    return 0;
+}
+
+
+template <ENCODING enc>
+static int
+string_slice_loop(PyArrayMethod_Context *context,
+        char *const data[], npy_intp const dimensions[],
+        npy_intp const strides[], NpyAuxData *NPY_UNUSED(auxdata))
+{
+    int insize = context->descriptors[0]->elsize;
+    int outsize = context->descriptors[4]->elsize;
+
+    char *in_ptr = data[0];
+    char *start_ptr = data[1];
+    char *stop_ptr = data[2];
+    char *step_ptr = data[3];
+    char *out_ptr = data[4];
+
+    npy_intp N = dimensions[0];
+
+    while (N--) {
+        Buffer<enc> inbuf(in_ptr, insize);
+        Buffer<enc> outbuf(out_ptr, outsize);
+
+        // get the slice
+        npy_intp start = *(npy_intp*)start_ptr;
+        npy_intp stop = *(npy_intp*)stop_ptr;
+        npy_intp step = *(npy_intp*)step_ptr;
+
+        // adjust slice to string length in codepoints
+        // and handle negative indices
+        size_t num_codepoints = inbuf.num_codepoints();
+        npy_intp slice_length = PySlice_AdjustIndices(num_codepoints, &start, &stop, step);
+
+        // iterate over slice and copy each character of the string
+        inbuf.advance_chars_or_bytes(start);
+        for (npy_intp i = 0; i < slice_length; i++) {
+            // copy one codepoint
+            inbuf.buffer_memcpy(outbuf, 1);
+
+            // Move in inbuf by step.
+            inbuf += step;
+
+            // Move in outbuf by the number of chars or bytes written
+            outbuf.advance_chars_or_bytes(1);
+        }
+
+        // fill remaining outbuf with zero bytes
+        for (char *tmp = outbuf.buf; tmp < outbuf.after; tmp++) {
+            *tmp = 0;
+        }
+
+        // Go to the next array element
+        in_ptr += strides[0];
+        start_ptr += strides[1];
+        stop_ptr += strides[2];
+        step_ptr += strides[3];
+        out_ptr += strides[4];
+    }
+
+    return 0;
+}
+
+
 /* Resolve descriptors & promoter functions */
 
 static NPY_CASTING
@@ -517,6 +727,20 @@ string_addition_resolve_descriptors(
         PyArray_Descr *loop_descrs[3],
         npy_intp *NPY_UNUSED(view_offset))
 {
+    npy_intp result_itemsize = given_descrs[0]->elsize + given_descrs[1]->elsize;
+
+    /* NOTE: elsize can fit more than MAX_INT, but some code may still use ints */
+    if (result_itemsize > NPY_MAX_INT || result_itemsize < 0) {
+            npy_intp length = result_itemsize;
+            if (given_descrs[0]->type == NPY_UNICODE) {
+                length /= 4;
+            }
+            PyErr_Format(PyExc_TypeError,
+                    "addition result string of length %zd is too large to store inside array.",
+                    length);
+        return _NPY_ERROR_OCCURRED_IN_CAST;
+    }
+
     loop_descrs[0] = NPY_DT_CALL_ensure_canonical(given_descrs[0]);
     if (loop_descrs[0] == NULL) {
         return _NPY_ERROR_OCCURRED_IN_CAST;
@@ -524,11 +748,14 @@ string_addition_resolve_descriptors(
 
     loop_descrs[1] = NPY_DT_CALL_ensure_canonical(given_descrs[1]);
     if (loop_descrs[1] == NULL) {
+        Py_DECREF(loop_descrs[0]);
         return _NPY_ERROR_OCCURRED_IN_CAST;
     }
 
     loop_descrs[2] = PyArray_DescrNew(loop_descrs[0]);
     if (loop_descrs[2] == NULL) {
+        Py_DECREF(loop_descrs[0]);
+        Py_DECREF(loop_descrs[1]);
         return _NPY_ERROR_OCCURRED_IN_CAST;
     }
     loop_descrs[2]->elsize += loop_descrs[1]->elsize;
@@ -548,10 +775,11 @@ string_multiply_resolve_descriptors(
     if (given_descrs[2] == NULL) {
         PyErr_SetString(
             PyExc_TypeError,
-            "The 'out' kwarg is necessary. Use numpy.strings.multiply without it.");
+            "The 'out' kwarg is necessary when using the string multiply ufunc "
+            "directly. Use numpy.strings.multiply to multiply strings without "
+            "specifying 'out'.");
         return _NPY_ERROR_OCCURRED_IN_CAST;
     }
-
     loop_descrs[0] = NPY_DT_CALL_ensure_canonical(given_descrs[0]);
     if (loop_descrs[0] == NULL) {
         return _NPY_ERROR_OCCURRED_IN_CAST;
@@ -713,7 +941,7 @@ string_expandtabs_length_promoter(PyObject *NPY_UNUSED(ufunc),
         PyArray_DTypeMeta *const op_dtypes[], PyArray_DTypeMeta *const signature[],
         PyArray_DTypeMeta *new_op_dtypes[])
 {
-    Py_INCREF(op_dtypes[0]);
+    Py_XINCREF(op_dtypes[0]);
     new_op_dtypes[0] = op_dtypes[0];
     new_op_dtypes[1] = NPY_DT_NewRef(&PyArray_Int64DType);
     new_op_dtypes[2] = PyArray_DTypeFromTypeNum(NPY_DEFAULT_INT);
@@ -768,6 +996,205 @@ string_expandtabs_resolve_descriptors(
     return NPY_NO_CASTING;
 }
 
+
+static int
+string_center_ljust_rjust_promoter(PyObject *NPY_UNUSED(ufunc),
+        PyArray_DTypeMeta *const op_dtypes[], PyArray_DTypeMeta *const signature[],
+        PyArray_DTypeMeta *new_op_dtypes[])
+{
+    Py_INCREF(op_dtypes[0]);
+    new_op_dtypes[0] = op_dtypes[0];
+    new_op_dtypes[1] = NPY_DT_NewRef(&PyArray_Int64DType);
+    Py_INCREF(op_dtypes[0]);
+    new_op_dtypes[2] = op_dtypes[0];
+    Py_INCREF(op_dtypes[0]);
+    new_op_dtypes[3] = op_dtypes[0];
+    return 0;
+}
+
+
+static NPY_CASTING
+string_center_ljust_rjust_resolve_descriptors(
+        PyArrayMethodObject *NPY_UNUSED(self),
+        PyArray_DTypeMeta *const NPY_UNUSED(dtypes[3]),
+        PyArray_Descr *const given_descrs[5],
+        PyArray_Descr *loop_descrs[5],
+        npy_intp *NPY_UNUSED(view_offset))
+{
+    if (given_descrs[3] == NULL) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "The 'out' kwarg is necessary. Use the version in numpy.strings without it.");
+        return _NPY_ERROR_OCCURRED_IN_CAST;
+    }
+
+    loop_descrs[0] = NPY_DT_CALL_ensure_canonical(given_descrs[0]);
+    if (loop_descrs[0] == NULL) {
+        return _NPY_ERROR_OCCURRED_IN_CAST;
+    }
+
+    loop_descrs[1] = NPY_DT_CALL_ensure_canonical(given_descrs[1]);
+    if (loop_descrs[1] == NULL) {
+        return _NPY_ERROR_OCCURRED_IN_CAST;
+    }
+
+    loop_descrs[2] = NPY_DT_CALL_ensure_canonical(given_descrs[2]);
+    if (loop_descrs[2] == NULL) {
+        return _NPY_ERROR_OCCURRED_IN_CAST;
+    }
+
+    loop_descrs[3] = NPY_DT_CALL_ensure_canonical(given_descrs[3]);
+    if (loop_descrs[3] == NULL) {
+        return _NPY_ERROR_OCCURRED_IN_CAST;
+    }
+
+    return NPY_NO_CASTING;
+}
+
+
+static int
+string_zfill_promoter(PyObject *NPY_UNUSED(ufunc),
+        PyArray_DTypeMeta *const op_dtypes[], PyArray_DTypeMeta *const signature[],
+        PyArray_DTypeMeta *new_op_dtypes[])
+{
+    Py_INCREF(op_dtypes[0]);
+    new_op_dtypes[0] = op_dtypes[0];
+    new_op_dtypes[1] = NPY_DT_NewRef(&PyArray_Int64DType);
+    Py_INCREF(op_dtypes[0]);
+    new_op_dtypes[2] = op_dtypes[0];
+    return 0;
+}
+
+
+static NPY_CASTING
+string_zfill_resolve_descriptors(
+        PyArrayMethodObject *NPY_UNUSED(self),
+        PyArray_DTypeMeta *const NPY_UNUSED(dtypes[3]),
+        PyArray_Descr *const given_descrs[3],
+        PyArray_Descr *loop_descrs[3],
+        npy_intp *NPY_UNUSED(view_offset))
+{
+    if (given_descrs[2] == NULL) {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "The 'out' kwarg is necessary. Use numpy.strings.zfill without it.");
+        return _NPY_ERROR_OCCURRED_IN_CAST;
+    }
+
+    loop_descrs[0] = NPY_DT_CALL_ensure_canonical(given_descrs[0]);
+    if (loop_descrs[0] == NULL) {
+        return _NPY_ERROR_OCCURRED_IN_CAST;
+    }
+
+    loop_descrs[1] = NPY_DT_CALL_ensure_canonical(given_descrs[1]);
+    if (loop_descrs[1] == NULL) {
+        return _NPY_ERROR_OCCURRED_IN_CAST;
+    }
+
+    loop_descrs[2] = NPY_DT_CALL_ensure_canonical(given_descrs[2]);
+    if (loop_descrs[2] == NULL) {
+        return _NPY_ERROR_OCCURRED_IN_CAST;
+    }
+
+    return NPY_NO_CASTING;
+}
+
+
+static int
+string_partition_promoter(PyObject *NPY_UNUSED(ufunc),
+        PyArray_DTypeMeta *const op_dtypes[], PyArray_DTypeMeta *const signature[],
+        PyArray_DTypeMeta *new_op_dtypes[])
+{
+    Py_INCREF(op_dtypes[0]);
+    new_op_dtypes[0] = op_dtypes[0];
+    Py_INCREF(op_dtypes[1]);
+    new_op_dtypes[1] = op_dtypes[1];
+
+    new_op_dtypes[2] = NPY_DT_NewRef(&PyArray_Int64DType);
+
+    Py_INCREF(op_dtypes[0]);
+    new_op_dtypes[3] = op_dtypes[0];
+    Py_INCREF(op_dtypes[0]);
+    new_op_dtypes[4] = op_dtypes[0];
+    Py_INCREF(op_dtypes[0]);
+    new_op_dtypes[5] = op_dtypes[0];
+    return 0;
+}
+
+
+static NPY_CASTING
+string_partition_resolve_descriptors(
+        PyArrayMethodObject *self,
+        PyArray_DTypeMeta *const NPY_UNUSED(dtypes[3]),
+        PyArray_Descr *const given_descrs[3],
+        PyArray_Descr *loop_descrs[3],
+        npy_intp *NPY_UNUSED(view_offset))
+{
+    if (!given_descrs[3] || !given_descrs[4] || !given_descrs[5]) {
+        PyErr_Format(PyExc_TypeError,
+            "The '%s' ufunc requires the 'out' keyword to be set. The "
+            "python wrapper in numpy.strings can be used without the "
+            "out keyword.", self->name);
+        return _NPY_ERROR_OCCURRED_IN_CAST;
+    }
+
+    for (int i = 0; i < 6; i++) {
+        loop_descrs[i] = NPY_DT_CALL_ensure_canonical(given_descrs[i]);
+        if (!loop_descrs[i]) {
+            return _NPY_ERROR_OCCURRED_IN_CAST;
+        }
+    }
+
+    return NPY_NO_CASTING;
+}
+
+
+static int
+string_slice_promoter(PyObject *NPY_UNUSED(ufunc),
+        PyArray_DTypeMeta *const op_dtypes[], PyArray_DTypeMeta *const signature[],
+        PyArray_DTypeMeta *new_op_dtypes[])
+{
+    Py_INCREF(op_dtypes[0]);
+    new_op_dtypes[0] = op_dtypes[0];
+    new_op_dtypes[1] = NPY_DT_NewRef(&PyArray_IntpDType);
+    new_op_dtypes[2] = NPY_DT_NewRef(&PyArray_IntpDType);
+    new_op_dtypes[3] = NPY_DT_NewRef(&PyArray_IntpDType);
+    Py_INCREF(op_dtypes[0]);
+    new_op_dtypes[4] = op_dtypes[0];
+    return 0;
+}
+
+static NPY_CASTING
+string_slice_resolve_descriptors(
+        PyArrayMethodObject *self,
+        PyArray_DTypeMeta *const NPY_UNUSED(dtypes[5]),
+        PyArray_Descr *const given_descrs[5],
+        PyArray_Descr *loop_descrs[5],
+        npy_intp *NPY_UNUSED(view_offset))
+{
+    if (given_descrs[4]) {
+        PyErr_Format(PyExc_TypeError,
+                     "The '%s' ufunc does not "
+                     "currently support the 'out' keyword",
+                     self->name);
+        return _NPY_ERROR_OCCURRED_IN_CAST;
+    }
+
+    for (int i = 0; i < 4; i++) {
+        loop_descrs[i] = NPY_DT_CALL_ensure_canonical(given_descrs[i]);
+        if (loop_descrs[i] == NULL) {
+            return _NPY_ERROR_OCCURRED_IN_CAST;
+        }
+    }
+
+    loop_descrs[4] = PyArray_DescrNew(loop_descrs[0]);
+    if (loop_descrs[4] == NULL) {
+        return _NPY_ERROR_OCCURRED_IN_CAST;
+    }
+    loop_descrs[4]->elsize = loop_descrs[0]->elsize;
+
+    return NPY_NO_CASTING;
+}
 
 /*
  * Machinery to add the string loops to the existing ufuncs.
@@ -986,10 +1413,71 @@ init_ufunc(PyObject *umath, const char *name, int nin, int nout,
 }
 
 
+/*
+ * This is a variant of init_ufunc that allows for mixed string dtypes
+ * in its parameters. Instead of having NPY_OBJECT be a sentinel for a
+ * fixed dtype, here the typenums are always the correct ones.
+ */
+static int
+init_mixed_type_ufunc(PyObject *umath, const char *name, int nin, int nout,
+           NPY_TYPES *typenums, PyArrayMethod_StridedLoop loop,
+           PyArrayMethod_ResolveDescriptors resolve_descriptors,
+           void *static_data)
+{
+    int res = -1;
+
+    PyArray_DTypeMeta **dtypes = (PyArray_DTypeMeta **) PyMem_Malloc(
+        (nin + nout) * sizeof(PyArray_DTypeMeta *));
+    if (dtypes == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+
+    for (int i = 0; i < nin+nout; i++) {
+        dtypes[i] = PyArray_DTypeFromTypeNum(typenums[i]);
+    }
+
+    PyType_Slot slots[4];
+    slots[0] = {NPY_METH_strided_loop, nullptr};
+    slots[1] = {_NPY_METH_static_data, static_data};
+    slots[3] = {0, nullptr};
+    if (resolve_descriptors != NULL) {
+        slots[2] = {NPY_METH_resolve_descriptors, (void *) resolve_descriptors};
+    }
+    else {
+        slots[2] = {0, nullptr};
+    }
+
+    char loop_name[256] = {0};
+    snprintf(loop_name, sizeof(loop_name), "templated_string_%s", name);
+
+    PyArrayMethod_Spec spec = {};
+    spec.name = loop_name;
+    spec.nin = nin;
+    spec.nout = nout;
+    spec.dtypes = dtypes;
+    spec.slots = slots;
+    spec.flags = NPY_METH_NO_FLOATINGPOINT_ERRORS;
+
+    if (add_loop(umath, name, &spec, loop) < 0) {
+        goto finish;
+    }
+
+    res = 0;
+  finish:
+    for (int i = 0; i < nin+nout; i++) {
+        Py_DECREF(dtypes[i]);
+    }
+    PyMem_Free((void *) dtypes);
+    return res;
+}
+
+
+
 NPY_NO_EXPORT int
 init_string_ufuncs(PyObject *umath)
 {
-    NPY_TYPES dtypes[] = {NPY_STRING, NPY_STRING, NPY_STRING, NPY_STRING, NPY_STRING};
+    NPY_TYPES dtypes[] = {NPY_STRING, NPY_STRING, NPY_STRING, NPY_STRING, NPY_STRING, NPY_STRING};
 
     if (init_comparison(umath) < 0) {
         return -1;
@@ -1057,7 +1545,7 @@ init_string_ufuncs(PyObject *umath)
     dtypes[0] = NPY_OBJECT;
     dtypes[1] = NPY_BOOL;
 
-    const char *unary_buffer_method_names[] = {
+    const char *const unary_buffer_method_names[] = {
         "isalpha", "isalnum", "isdigit", "isspace", "islower",
         "isupper", "istitle", "isdecimal", "isnumeric",
     };
@@ -1171,7 +1659,7 @@ init_string_ufuncs(PyObject *umath)
     dtypes[2] = dtypes[3] = NPY_INT64;
     dtypes[4] = NPY_BOOL;
 
-    const char *startswith_endswith_names[] = {
+    const char *const startswith_endswith_names[] = {
         "startswith", "endswith"
     };
 
@@ -1200,7 +1688,7 @@ init_string_ufuncs(PyObject *umath)
 
     dtypes[0] = dtypes[1] = NPY_OBJECT;
 
-    const char *strip_whitespace_names[] = {
+    const char *const strip_whitespace_names[] = {
         "_lstrip_whitespace", "_rstrip_whitespace", "_strip_whitespace"
     };
 
@@ -1227,7 +1715,7 @@ init_string_ufuncs(PyObject *umath)
 
     dtypes[0] = dtypes[1] = dtypes[2] = NPY_OBJECT;
 
-    const char *strip_chars_names[] = {
+    const char *const strip_chars_names[] = {
         "_lstrip_chars", "_rstrip_chars", "_strip_chars"
     };
 
@@ -1281,6 +1769,132 @@ init_string_ufuncs(PyObject *umath)
         return -1;
     }
     if (init_promoter(umath, "_expandtabs", 2, 1, string_expandtabs_promoter) < 0) {
+        return -1;
+    }
+
+    dtypes[1] = NPY_INT64;
+
+    const char *const center_ljust_rjust_names[] = {
+        "_center", "_ljust", "_rjust"
+    };
+
+    static JUSTPOSITION padpositions[] = {
+        JUSTPOSITION::CENTER, JUSTPOSITION::LEFT, JUSTPOSITION::RIGHT
+    };
+
+    for (int i = 0; i < 3; i++) {
+        dtypes[0] = NPY_STRING;
+        dtypes[2] = NPY_STRING;
+        dtypes[3] = NPY_STRING;
+        if (init_mixed_type_ufunc(
+                umath, center_ljust_rjust_names[i], 3, 1, dtypes,
+                string_center_ljust_rjust_loop<ENCODING::ASCII, ENCODING::ASCII>,
+                string_center_ljust_rjust_resolve_descriptors,
+                &padpositions[i]) < 0) {
+            return -1;
+        }
+        dtypes[0] = NPY_STRING;
+        dtypes[2] = NPY_UNICODE;
+        dtypes[3] = NPY_STRING;
+        if (init_mixed_type_ufunc(
+                umath, center_ljust_rjust_names[i], 3, 1, dtypes,
+                string_center_ljust_rjust_loop<ENCODING::ASCII, ENCODING::UTF32>,
+                string_center_ljust_rjust_resolve_descriptors,
+                &padpositions[i]) < 0) {
+            return -1;
+        }
+        dtypes[0] = NPY_UNICODE;
+        dtypes[2] = NPY_UNICODE;
+        dtypes[3] = NPY_UNICODE;
+        if (init_mixed_type_ufunc(
+                umath, center_ljust_rjust_names[i], 3, 1, dtypes,
+                string_center_ljust_rjust_loop<ENCODING::UTF32, ENCODING::UTF32>,
+                string_center_ljust_rjust_resolve_descriptors,
+                &padpositions[i]) < 0) {
+            return -1;
+        }
+        dtypes[0] = NPY_UNICODE;
+        dtypes[2] = NPY_STRING;
+        dtypes[3] = NPY_UNICODE;
+        if (init_mixed_type_ufunc(
+                umath, center_ljust_rjust_names[i], 3, 1, dtypes,
+                string_center_ljust_rjust_loop<ENCODING::UTF32, ENCODING::ASCII>,
+                string_center_ljust_rjust_resolve_descriptors,
+                &padpositions[i]) < 0) {
+            return -1;
+        }
+        if (init_promoter(umath, center_ljust_rjust_names[i], 3, 1,
+                string_center_ljust_rjust_promoter) < 0) {
+            return -1;
+        }
+    }
+
+    dtypes[0] = NPY_OBJECT;
+    dtypes[1] = NPY_INT64;
+    dtypes[2] = NPY_OBJECT;
+    if (init_ufunc(
+            umath, "_zfill", 2, 1, dtypes, ENCODING::ASCII,
+            string_zfill_loop<ENCODING::ASCII>,
+            string_zfill_resolve_descriptors, NULL) < 0) {
+        return -1;
+    }
+    if (init_ufunc(
+            umath, "_zfill", 2, 1, dtypes, ENCODING::UTF32,
+            string_zfill_loop<ENCODING::UTF32>,
+            string_zfill_resolve_descriptors, NULL) < 0) {
+        return -1;
+    }
+    if (init_promoter(umath, "_zfill", 2, 1, string_zfill_promoter) < 0) {
+        return -1;
+    }
+
+    dtypes[0] = dtypes[1] = dtypes[3] = dtypes[4] = dtypes[5] = NPY_OBJECT;
+    dtypes[2] = NPY_INT64;
+
+    const char *const partition_names[] = {"_partition_index", "_rpartition_index"};
+
+    static STARTPOSITION partition_startpositions[] = {
+        STARTPOSITION::FRONT, STARTPOSITION::BACK
+    };
+
+    for (int i = 0; i < 2; i++) {
+        if (init_ufunc(
+                umath, partition_names[i], 3, 3, dtypes, ENCODING::ASCII,
+                string_partition_index_loop<ENCODING::ASCII>,
+                string_partition_resolve_descriptors, &partition_startpositions[i]) < 0) {
+            return -1;
+        }
+        if (init_ufunc(
+                umath, partition_names[i], 3, 3, dtypes, ENCODING::UTF32,
+                string_partition_index_loop<ENCODING::UTF32>,
+                string_partition_resolve_descriptors, &partition_startpositions[i]) < 0) {
+            return -1;
+        }
+        if (init_promoter(umath, partition_names[i], 3, 3,
+                string_partition_promoter) < 0) {
+            return -1;
+        }
+    }
+
+    dtypes[0] = NPY_OBJECT;
+    dtypes[1] = NPY_INTP;
+    dtypes[2] = NPY_INTP;
+    dtypes[3] = NPY_INTP;
+    dtypes[4] = NPY_OBJECT;
+    if (init_ufunc(
+            umath, "_slice", 4, 1, dtypes, ENCODING::ASCII,
+            string_slice_loop<ENCODING::ASCII>,
+            string_slice_resolve_descriptors, NULL) < 0) {
+        return -1;
+    }
+    if (init_ufunc(
+            umath, "_slice", 4, 1, dtypes, ENCODING::UTF32,
+            string_slice_loop<ENCODING::UTF32>,
+            string_slice_resolve_descriptors, NULL) < 0) {
+        return -1;
+    }
+    if (init_promoter(umath, "_slice", 4, 1,
+            string_slice_promoter) < 0) {
         return -1;
     }
 

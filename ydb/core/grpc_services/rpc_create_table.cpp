@@ -16,6 +16,9 @@
 #include <ydb/core/ydb_convert/column_families.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/table_profiles.h>
+#include <ydb/core/ydb_convert/tiers.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::GRPC_PROXY
 
 namespace NKikimr {
 namespace NGRpcService {
@@ -62,9 +65,7 @@ private:
 
     void Handle(TEvents::TEvUndelivered::TPtr &/*ev*/, const TActorContext &ctx)
     {
-        LOG_CRIT_S(ctx, NKikimrServices::GRPC_PROXY,
-                   "TCreateTableRPC: cannot deliver config request to Configs Dispatcher"
-                   " (empty default profile is available only)");
+        YDB_LOG_CRIT_CTX(ctx, "TCreateTableRPC: cannot deliver config request to Configs Dispatcher (empty default profile is available only)");
         SendProposeRequest(ctx);
         Become(&TCreateTableRPC::StateWork);
     }
@@ -80,7 +81,7 @@ private:
     void HandleWakeup(TEvents::TEvWakeup::TPtr &ev, const TActorContext &ctx) {
         switch (ev->Get()->Tag) {
             case WakeupTagGetConfig: {
-                LOG_CRIT_S(ctx, NKikimrServices::GRPC_PROXY, "TCreateTableRPC: cannot get table profiles (timeout)");
+                YDB_LOG_CRIT_CTX(ctx, "TCreateTableRPC: cannot get table profiles (timeout)");
                 NYql::TIssues issues;
                 issues.AddIssue(NYql::TIssue("Tables profiles config not available."));
                 return Reply(StatusIds::UNAVAILABLE, issues, ctx);
@@ -109,6 +110,12 @@ private:
     bool MakeCreateColumnTable(const Ydb::Table::CreateTableRequest& req, const TString& tableName,
                             NKikimrSchemeOp::TModifyScheme& schemaProto,
                             StatusIds::StatusCode& code, NYql::TIssues& issues) {
+        if (req.tiers_size()) {
+            code = StatusIds::BAD_REQUEST;
+            issues.AddIssue(NYql::TIssue("TIER is not supported for column tables"));
+            return false;
+        }
+
         schemaProto.SetOperationType(NKikimrSchemeOp::EOperationType::ESchemeOpCreateColumnTable);
         auto tableDesc = schemaProto.MutableCreateColumnTable();
         tableDesc->SetName(tableName);
@@ -279,14 +286,14 @@ private:
                 }
                 case Ydb::Table::TableIndex::kLocalMinMaxIndex: {
                     if (!AppData()->FeatureFlags.GetEnableLocalMinMaxIndex()) {
-                        LOG_ERROR_S(*TlsActivationContext, NKikimrServices::GRPC_PROXY, NKikimr::NOlap::NIndexes::NMinMax::FeatureFlagDisabledErrorMessage);
+                        YDB_LOG_ERROR(NKikimr::NOlap::NIndexes::NMinMax::FeatureFlagDisabledErrorMessage);
                         issues.AddIssue(NYql::TIssue(NKikimr::NOlap::NIndexes::NMinMax::FeatureFlagDisabledErrorMessage));
                         code = StatusIds::BAD_REQUEST;
                         return false;
-                    } 
+                    }
 
                     if (!AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject()) {
-                        LOG_ERROR_S(*TlsActivationContext, NKikimrServices::GRPC_PROXY, NKikimr::NOlap::NIndexes::NMinMax::SchemeObjectFeatureFlagDisabledErrorMessage);
+                        YDB_LOG_ERROR(NKikimr::NOlap::NIndexes::NMinMax::SchemeObjectFeatureFlagDisabledErrorMessage);
                         issues.AddIssue(NYql::TIssue(NKikimr::NOlap::NIndexes::NMinMax::SchemeObjectFeatureFlagDisabledErrorMessage));
                         code = StatusIds::BAD_REQUEST;
                         return false;
@@ -295,7 +302,7 @@ private:
                     olapIndex->SetClassName(NKikimr::NOlap::NIndexes::NMinMax::kMinMaxClassName);
                     auto* min_max = olapIndex->MutableMinMaxIndex();
                     if (index.index_columns().size() != 1) {
-                        LOG_ERROR_S(*TlsActivationContext, NKikimrServices::GRPC_PROXY, NKikimr::NOlap::NIndexes::NMinMax::IncorrectIndexColumnsErrorMessage(index.index_columns()));
+                        YDB_LOG_ERROR(NKikimr::NOlap::NIndexes::NMinMax::IncorrectIndexColumnsErrorMessage(index.index_columns()));
                         issues.AddIssue(NYql::TIssue(NKikimr::NOlap::NIndexes::NMinMax::IncorrectIndexColumnsErrorMessage(index.index_columns())));
                         code = StatusIds::BAD_REQUEST;
                         return false;
@@ -314,7 +321,7 @@ private:
                         for (const auto& col: schema->GetColumns()) {
                             tableColumnNames.push_back(col.GetName());
                         }
-                        LOG_ERROR_S(*TlsActivationContext, NKikimrServices::GRPC_PROXY, NKikimr::NOlap::NIndexes::NMinMax::UnknownIndexColumnNameErrorMessage(index.index_columns(0), tableColumnNames));
+                        YDB_LOG_ERROR(NKikimr::NOlap::NIndexes::NMinMax::UnknownIndexColumnNameErrorMessage(index.index_columns(0), tableColumnNames));
                         issues.AddIssue(NYql::TIssue(NKikimr::NOlap::NIndexes::NMinMax::UnknownIndexColumnNameErrorMessage(index.index_columns(0), tableColumnNames)));
                         code = StatusIds::BAD_REQUEST;
                         return false;
@@ -324,12 +331,13 @@ private:
                     min_max->SetColumnId(it->second);
                     NKikimr::NOlap::NIndexes::NMinMax::SetAppropriateStoregeIdAndInheritPortionStorageBasedOnType(*olapIndex, columnDesc->GetType());
                     break;
-                }                
+                }
                 case Ydb::Table::TableIndex::TYPE_NOT_SET:
                 case Ydb::Table::TableIndex::kGlobalIndex:
                 case Ydb::Table::TableIndex::kGlobalAsyncIndex:
                 case Ydb::Table::TableIndex::kGlobalUniqueIndex:
                 case Ydb::Table::TableIndex::kGlobalVectorKmeansTreeIndex:
+                case Ydb::Table::TableIndex::kGlobalHnswIndex:
                 case Ydb::Table::TableIndex::kGlobalFulltextPlainIndex:
                 case Ydb::Table::TableIndex::kGlobalFulltextRelevanceIndex:
                 case Ydb::Table::TableIndex::kGlobalJsonIndex:
@@ -347,10 +355,17 @@ private:
     }
 
     void SendProposeRequest(const TActorContext &ctx) {
-        const auto req = GetProtoRequest();
+        const auto* req = GetProtoRequest();
+        Ydb::Table::CreateTableRequest requestWithNormalizedPaths;
+        if (req->has_ttl_settings() && req->ttl_settings().has_tiered_ttl()) {
+            requestWithNormalizedPaths.CopyFrom(*req);
+            NormalizeTtlStoragePaths(*requestWithNormalizedPaths.mutable_ttl_settings(), *Request_);
+            req = &requestWithNormalizedPaths;
+        }
+
         std::pair<TString, TString> pathPair;
         try {
-            pathPair = SplitPath(Request_->GetDatabaseName(), req->path());
+            pathPair = SplitPath(Request_->GetDatabaseName(), Request_->NormalizePath(req->path()));
         } catch (const std::exception& ex) {
             Request_->RaiseIssue(NYql::ExceptionToIssue(ex));
             return Reply(StatusIds::BAD_REQUEST, ctx);
@@ -425,7 +440,7 @@ private:
 
         tableDesc->MutableKeyColumnNames()->CopyFrom(req->primary_key());
 
-        if (!FillIndexDescription(*modifyScheme->MutableCreateIndexedTable(), *req, code, error)) {
+        if (!FillIndexDescription(*modifyScheme->MutableCreateIndexedTable(), *req, AppData()->FeatureFlags.GetEnableCompactFulltextIndex(), code, error)) {
             NYql::TIssues issues;
             issues.AddIssue(NYql::TIssue(error));
             return Reply(code, issues, ctx);
@@ -444,6 +459,12 @@ private:
         }
 
         if (!Profiles.ApplyTableProfile(req->profile(), *tableDesc, code, error)) {
+            NYql::TIssues issues;
+            issues.AddIssue(NYql::TIssue(error));
+            return Reply(code, issues, ctx);
+        }
+
+        if (!ApplyCreateTableTierSettings(*req, tableDesc->MutablePartitionConfig(), &code, &error)) {
             NYql::TIssues issues;
             issues.AddIssue(NYql::TIssue(error));
             return Reply(code, issues, ctx);
@@ -472,12 +493,6 @@ private:
                 issues.AddIssue(NYql::TIssue(error));
                 return Reply(code, issues, ctx);
             }
-        }
-
-        if (families.Modified && !families.ValidateColumnFamilies(&code, &error)) {
-            NYql::TIssues issues;
-            issues.AddIssue(NYql::TIssue(error));
-            return Reply(code, issues, ctx);
         }
 
         // Attributes

@@ -13,9 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <stddef.h>
-#include <stdint.h>
-
 #undef HWY_TARGET_INCLUDE
 #define HWY_TARGET_INCLUDE "tests/mul_pairwise_test.cc"
 #include "hwy/foreach_target.h"  // IWYU pragma: keep
@@ -25,6 +22,7 @@
 HWY_BEFORE_NAMESPACE();
 namespace hwy {
 namespace HWY_NAMESPACE {
+namespace {
 
 struct TestWidenMulPairwiseAdd {
   // Must be inlined on aarch64 for bf16, else clang crashes.
@@ -307,7 +305,7 @@ struct TestSatWidenMulPairwiseAccumulate {
         dw, vw_max,
         SatWidenMulPairwiseAccumulate(dw, vn_min, vn_min, vw_kneg1));
 
-    const VN vn_p = PositiveIota(dn);
+    const VN vn_p = PositiveIota(dn, 1);
     const VN vn_n = Neg(vn_p);
 
     const VW vw_sum2_p = SumsOf2(vn_p);
@@ -340,19 +338,21 @@ HWY_NOINLINE void TestAllSatWidenMulPairwiseAccumulate() {
   ForShrinkableVectors<TestSatWidenMulPairwiseAccumulate>()(int16_t());
 }
 
+}  // namespace
 // NOLINTNEXTLINE(google-readability-namespace-comments)
 }  // namespace HWY_NAMESPACE
 }  // namespace hwy
 HWY_AFTER_NAMESPACE();
 
 #if HWY_ONCE
-
 namespace hwy {
+namespace {
 HWY_BEFORE_TEST(HwyMulPairwiseTest);
 HWY_EXPORT_AND_TEST_P(HwyMulPairwiseTest, TestAllWidenMulPairwiseAdd);
 HWY_EXPORT_AND_TEST_P(HwyMulPairwiseTest, TestAllSatWidenMulPairwiseAdd);
 HWY_EXPORT_AND_TEST_P(HwyMulPairwiseTest, TestAllSatWidenMulPairwiseAccumulate);
 HWY_AFTER_TEST();
+}  // namespace
 }  // namespace hwy
-
-#endif
+HWY_TEST_MAIN();
+#endif  // HWY_ONCE

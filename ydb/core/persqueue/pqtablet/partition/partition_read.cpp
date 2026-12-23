@@ -2,6 +2,7 @@
 #include "partition_compactification.h"
 #include "partition_common.h"
 
+#include <ydb/core/persqueue/pqtablet/blob/blob_offset.h>
 #include <ydb/core/persqueue/pqtablet/cache/read.h>
 #include <ydb/core/persqueue/pqtablet/common/constants.h>
 #include <ydb/core/persqueue/pqtablet/common/event_helpers.h>
@@ -26,7 +27,8 @@
 #include <util/system/byteorder.h>
 
 #define VERIFY_RESULT_BLOB(blob, pos) \
-    AFL_ENSURE(blob.SeqNo <= (ui64)Max<i64>())("SeqNo is too big", blob.SeqNo);
+    YDB_LOG_ENSURE(blob.SeqNo <= (ui64)Max<i64>(), \
+        {"seqNoIsTooBig", blob.SeqNo});
 
 namespace NKikimr::NPQ {
 
@@ -160,6 +162,9 @@ bool TPartition::ProcessHasDataRequest(const THasDataReq& request, const TActorC
         }
     } else if (request.Offset < GetEndOffset()) {
         sendResponse(GetSizeLag(request.Offset), false);
+    } else if (request.Deadline <= ctx.Now()) {
+        sendResponse(0, false);
+        return true;
     } else {
         return false;
     }
@@ -260,14 +265,16 @@ void TPartition::Handle(TEvPersQueue::TEvHasDataInfo::TPtr& ev, const TActorCont
                 ctx.Send(sender, response.Release());
                 return;
             }
+            RestoreReadSessionActor(userInfo, record.GetSessionId(), sender, ctx);
         }
     }
 
     THasDataReq req{++HasDataReqNum, (ui64)record.GetOffset(), sender, cookie,
-        record.HasClientId() && InitDone ? record.GetClientId() : "", readTimestamp};
+        record.HasClientId() && InitDone ? record.GetClientId() : "", readTimestamp,
+        TInstant::MilliSeconds(record.GetDeadline())};
 
     if (!InitDone || !ProcessHasDataRequest(req, ctx)) {
-        THasDataDeadline dl{TInstant::MilliSeconds(record.GetDeadline()), req};
+        THasDataDeadline dl{req.Deadline, req};
         auto res = HasDataRequests.insert(std::move(req));
         HasDataDeadlines.insert(dl);
         PQ_ENSURE(res.second);
@@ -362,7 +369,8 @@ std::pair<TInstant, TInstant> TPartition::GetTime(const TUserInfo& userInfo, ui6
 
 void TPartition::Handle(TEvPQ::TEvGetClientOffset::TPtr& ev, const TActorContext& ctx) {
     auto& userInfo = UsersInfoStorage->GetOrCreate(ev->Get()->ClientId, ctx);
-    PQ_ENSURE(userInfo.Offset >= -1)("Unexpected Offset", userInfo.Offset);
+    PQ_ENSURE(userInfo.Offset >= -1,
+        {"unexpectedOffset", userInfo.Offset});
     ui64 offset = Max<i64>(userInfo.Offset, 0);
     auto ts = GetTime(userInfo, offset);
     TabletCounters.Cumulative()[COUNTER_PQ_GET_CLIENT_OFFSET_OK].Increment(1);
@@ -371,14 +379,15 @@ void TPartition::Handle(TEvPQ::TEvGetClientOffset::TPtr& ev, const TActorContext
 
 void TPartition::Handle(TEvPQ::TEvSetClientInfo::TPtr& ev, const TActorContext& ctx) {
     if (size_t count = GetUserActCount(ev->Get()->ClientId); count > MAX_USER_ACTS) {
-        TabletCounters.Cumulative()[COUNTER_PQ_SET_CLIENT_OFFSET_ERROR].Increment(1);
+        TabletCounters.Cumulative()[UserActCounter(ev->Get()->Type, false)].Increment(1);
         ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::OVERLOAD,
             TStringBuilder() << "too big inflight: " << count, ev->Get()->IsInternal ? SelfId() : TActorId{});
         return;
     }
 
     const ui64& offset = ev->Get()->Offset;
-    PQ_ENSURE(offset <= (ui64)Max<i64>())("Unexpected Offset", offset);
+    PQ_ENSURE(offset <= (ui64)Max<i64>(),
+        {"unexpectedOffset", offset});
 
     AddUserAct(ev->Release());
 
@@ -431,7 +440,7 @@ static void AddResultDebugInfo(const TEvPQ::TEvBlobResponse* response, T* readRe
 ui64 GetFirstHeaderOffset(const TKey& key, const TString& blob)
 {
     TBlobIterator it(key, blob);
-    AFL_ENSURE(it.IsValid());
+    YDB_LOG_ENSURE(it.IsValid());
     return it.GetBatch().GetOffset();
 }
 
@@ -475,20 +484,23 @@ TMaybe<TReadAnswer> TReadInfo::AddBlobsFromBody(const TVector<NPQ::TRequestedBlo
                                                 ui32& cnt, ui32& size, ui32& lastBlobSize,
                                                 const TActorContext& ctx)
 {
-    AFL_ENSURE(begin <= end);
-    AFL_ENSURE(end <= blobs.size());
+    YDB_LOG_ENSURE(begin <= end);
+    YDB_LOG_ENSURE(end <= blobs.size());
 
     for (ui32 blobIdx = begin; blobIdx < end; ++blobIdx) {
-        AFL_ENSURE(Blobs[blobIdx].Offset == blobs[blobIdx].Offset)("l", Blobs[blobIdx].Offset)("r", blobs[blobIdx].Offset);
-        AFL_ENSURE(Blobs[blobIdx].Count == blobs[blobIdx].Count)("l", Blobs[blobIdx].Count)("r", blobs[blobIdx].Count);
+        YDB_LOG_ENSURE(Blobs[blobIdx].Offset == blobs[blobIdx].Offset,
+            {"l", Blobs[blobIdx].Offset},
+            {"r", blobs[blobIdx].Offset});
+        YDB_LOG_ENSURE(Blobs[blobIdx].Count == blobs[blobIdx].Count,
+            {"l", Blobs[blobIdx].Count},
+            {"r", blobs[blobIdx].Count});
 
         ui64 offset = blobs[blobIdx].Offset;
         const ui32 count = blobs[blobIdx].Count;
         const ui16 partNo = blobs[blobIdx].PartNo;
 
         if (blobs[blobIdx].Empty()) { // this is ok. Means that someone requested too much data or retention race
-            YDB_LOG_DEBUG_COMP(NKikimrServices::PERSQUEUE, "Not full answer here!",
-                {"logPrefix", LogPrefix()});
+            LOG_D("Not full answer here!");
             const ui64 answerSize = answer->Response->ByteSize();
             if (userInfo && Destination != 0) {
                 userInfo->ReadDone(ctx, ctx.Now(), answerSize, cnt, ClientDC,
@@ -504,22 +516,27 @@ TMaybe<TReadAnswer> TReadInfo::AddBlobsFromBody(const TVector<NPQ::TRequestedBlo
             readResult->SetEndOffset(endOffset);
             return TReadAnswer{
                 .Size = answerSize,
+                .ConsumedMessages = cnt,
                 .Event = std::move(answer),
                 .IsInternal = IsInternal,
                 .ReplyTo = ReplyTo,
             };
         }
 
-        AFL_ENSURE(blobs[blobIdx].RawValue.size() <= blobs[blobIdx].Size)("value for offset", offset)("count", count)
-            ("size must be",  blobs[blobIdx].Size)("got", blobs[blobIdx].RawValue.size());
+        YDB_LOG_ENSURE(blobs[blobIdx].RawValue.size() <= blobs[blobIdx].Size,
+            {"valueForOffset", offset},
+            {"count", count},
+            {"sizeMustBe", blobs[blobIdx].Size},
+            {"got", blobs[blobIdx].RawValue.size()});
 
         const auto blobBatches = blobs[blobIdx].GetBatches();
         if (offset > Offset || (offset == Offset && partNo > PartNo)) { // got gap
             Offset = offset;
             PartNo = partNo;
         }
-        AFL_ENSURE(offset <= Offset);
-        AFL_ENSURE(offset < Offset || partNo <= PartNo);
+        YDB_LOG_ENSURE(offset <= Offset);
+        YDB_LOG_ENSURE(offset < Offset || partNo <= PartNo);
+        const ui64 blobKeyOffset = blobs[blobIdx].Key.GetOffset();
         const ui64 firstHeaderOffset = blobBatches->front().GetOffset();
 
         for (const auto& batch : *blobBatches) {
@@ -528,17 +545,23 @@ TMaybe<TReadAnswer> TReadInfo::AddBlobsFromBody(const TVector<NPQ::TRequestedBlo
             }
 
             const auto& header = batch.Header;
-            const ui64 trueOffset = blobs[blobIdx].Key.GetOffset() + (header.GetOffset() - firstHeaderOffset);
+            // Batch start in key/client space (header may still be supportive after tx rename).
+            const ui64 trueOffset = HeaderOffsetToKeySpace(
+                blobKeyOffset, firstHeaderOffset, header.GetOffset());
 
             ui32 batchStartIdx = 0;
             if (trueOffset > Offset || (trueOffset == Offset && header.GetPartNo() >= PartNo)) {
                 batchStartIdx = 0;
             } else {
-                const ui64 trueSearchOffset = Offset - blobs[blobIdx].Key.GetOffset() + firstHeaderOffset;
+                // FindPos searches in header space; convert reader Offset the other way.
+                const ui64 trueSearchOffset = KeyOffsetToHeaderSpace(
+                    blobKeyOffset, firstHeaderOffset, Offset);
                 const auto& position = batch.FindPos(trueSearchOffset, PartNo);
                 batchStartIdx = position.BlobIdx;
                 if (batchStartIdx != Max<ui32>()) {
-                    Offset = position.Offset;
+                    // FindPos returns header-space offsets; map back to key space.
+                    Offset = HeaderOffsetToKeySpace(
+                        blobKeyOffset, firstHeaderOffset, position.Offset);
                     PartNo = position.PartNo;
                 }
             }
@@ -548,8 +571,7 @@ TMaybe<TReadAnswer> TReadInfo::AddBlobsFromBody(const TVector<NPQ::TRequestedBlo
                 continue;
             }
 
-            YDB_LOG_DEBUG_COMP(NKikimrServices::PERSQUEUE, "FormAnswer processing batch offset totakecount count size from batchStartIdx cbcount",
-                {"logPrefix", LogPrefix()},
+            LOG_D("FormAnswer processing batch offset totakecount count size from batchStartIdx cbcount",
                 {"offsetHeaderCount", (offset - header.GetCount())},
                 {"count", count},
                 {"headerCount", header.GetCount()},
@@ -561,7 +583,13 @@ TMaybe<TReadAnswer> TReadInfo::AddBlobsFromBody(const TVector<NPQ::TRequestedBlo
                 const TClientBlob &res = batch.Blobs[i];
                 VERIFY_RESULT_BLOB(res, i);
 
-                AFL_ENSURE(PartNo == res.GetPartNo())("batchStartIdx", batchStartIdx)("i", i)("Offset", Offset)("PartNo", PartNo)("offset", offset)("partNo", res.GetPartNo());
+                YDB_LOG_ENSURE(PartNo == res.GetPartNo(),
+                    {"batchStartIdx", batchStartIdx},
+                    {"i", i},
+                    {"selfOffset", Offset},
+                    {"selfPartNo", PartNo},
+                    {"offset", offset},
+                    {"partNo", res.GetPartNo()});
 
                 if (userInfo) {
                     userInfo->AddTimestampToCache(
@@ -617,6 +645,7 @@ TReadAnswer TReadInfo::FormAnswer(
         Error = true;
         return TReadAnswer{
             .Size = blobResponse.Error.ErrorStr.size(),
+            .ConsumedMessages = 0,
             .Event = MakeHolder<TEvPQ::TEvError>(blobResponse.Error.ErrorCode, blobResponse.Error.ErrorStr, destination),
             .IsInternal = IsInternal,
             .ReplyTo = ReplyTo
@@ -634,9 +663,9 @@ TReadAnswer TReadInfo::FormAnswer(
     ui64 realReadOffset = Offset;
     readResult->SetReadFromTimestampMs(ReadTimestampMs);
 
-    AFL_ENSURE(endOffset <= (ui64)Max<i64>())("Max offset is too big", endOffset);
-    YDB_LOG_DEBUG_COMP(NKikimrServices::PERSQUEUE, "FormAnswer for blobs",
-        {"logPrefix", LogPrefix()},
+    YDB_LOG_ENSURE(endOffset <= (ui64)Max<i64>(),
+        {"maxOffsetIsTooBig", endOffset});
+    LOG_D("FormAnswer for blobs",
         {"blobsSize", Blobs.size()});
 
     if (!isActive && response->GetBlobs().empty()) {
@@ -670,7 +699,7 @@ TReadAnswer TReadInfo::FormAnswer(
         return !AppData()->PQConfig.GetTopicsAreFirstClassCitizen() && (cnt >= Count || (size >= Size && !ReadToBlobEnd));
     };
 
-    AFL_ENSURE(blobs.size() == Blobs.size());
+    YDB_LOG_ENSURE(blobs.size() == Blobs.size());
     response->Check();
     bool needStop = false;
 
@@ -703,23 +732,27 @@ TReadAnswer TReadInfo::FormAnswer(
 
             readResult->SetBlobsCachedSize(readResult->GetBlobsCachedSize() + writeBlob.GetSerializedSize());
 
-            const ui64 resultOffset = writeBlob.IsLastPart()
-                && cachedBlobOffset <= Offset
-                && Offset < cachedBlobOffset + writeBlob.LogicalMessageCount
-                    ? cachedBlobOffset
-                    : Offset;
+            // Example: a client batch covers [100, 105) and has two parts.
+            // A read at (103, 0) must return (100, 0), then (100, 1), not (103, 0).
+            // Both parts belong to the same batch and must carry its base offset.
+            // Normalize the cursor before emitting either part: if the response
+            // ends after part 0, the next cursor is (100, 1); after part 1 it is (105, 0).
+            // The response's RealReadOffset retains the original request offset, 103.
+            if (cachedBlobOffset <= Offset && Offset < cachedBlobOffset + writeBlob.LogicalMessageCount) {
+                Offset = cachedBlobOffset;
+            }
 
             if (userInfo) {
                 userInfo->AddTimestampToCache(
-                    resultOffset, writeBlob.WriteTimestamp, writeBlob.CreateTimestamp,
+                    Offset, writeBlob.WriteTimestamp, writeBlob.CreateTimestamp,
                     Destination != 0, ctx.Now()
                 );
             }
 
-            AddResultBlob(readResult, writeBlob, resultOffset);
+            AddResultBlob(readResult, writeBlob, Offset);
             if (writeBlob.IsLastPart()) {
                 PartNo = 0;
-                Offset = resultOffset + writeBlob.LogicalMessageCount;
+                Offset += writeBlob.LogicalMessageCount;
                 cachedBlobOffset += writeBlob.LogicalMessageCount;
             } else {
                 ++PartNo;
@@ -752,7 +785,8 @@ TReadAnswer TReadInfo::FormAnswer(
         }
     }
 
-    AFL_ENSURE(Offset <= (ui64)Max<i64>())("Offset is too big", Offset);
+    YDB_LOG_ENSURE(Offset <= (ui64)Max<i64>(),
+        {"offsetIsTooBig", Offset});
     ui64 answerSize = answer->Response->ByteSize();
     if (userInfo && Destination != 0) {
         userInfo->ReadDone(ctx, ctx.Now(), answerSize, cnt, ClientDC,
@@ -770,6 +804,7 @@ TReadAnswer TReadInfo::FormAnswer(
 
     return {
         .Size = answerSize,
+        .ConsumedMessages = cnt,
         .Event = std::move(answer),
         .IsInternal = IsInternal,
         .ReplyTo = ReplyTo
@@ -786,16 +821,16 @@ void TPartition::Handle(TEvPQ::TEvReadTimeout::TPtr& ev, const TActorContext& ct
     );
 
     ctx.Send(ReplyTo(res->Destination, answer.ReplyTo), answer.Event.Release());
-    YDB_LOG_DEBUG_COMP(Service, "Waiting read cookie partition read timeout for offset",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_D(
+        "Waiting read cookie partition read timeout for offset",
         {"cookie", ev->Get()->Cookie},
-        {"partition", Partition},
-        {"user", res->User},
-        {"offset", res->Offset});
+            {"user", res->User},
+            {"offset", res->Offset}
+    );
     auto& userInfo = UsersInfoStorage->GetOrCreate(res->User, ctx);
 
     userInfo.ForgetSubscription(GetEndOffset(), ctx.Now());
-    OnReadRequestFinished(res->Destination, answer.Size, res->User, ctx);
+    OnReadRequestFinished(res->Destination, answer.Size, answer.ConsumedMessages, res->User, ctx);
 }
 
 void CollectReadRequestFromBody(ui64 startOffset, const ui16 partNo, const ui32 maxCount,
@@ -804,7 +839,7 @@ void CollectReadRequestFromBody(ui64 startOffset, const ui16 partNo, const ui32 
                                 TPartitionBlobEncoder& zone,
                                 TVector<TRequestedBlob>& result)
 {
-    AFL_ENSURE(rcount && rsize);
+    YDB_LOG_ENSURE(rcount && rsize);
     startOffset = Max(startOffset, zone.DataKeysBody.empty() ? zone.StartOffset : zone.DataKeysBody.front().Key.GetOffset());
     auto blobs = zone.GetBlobsFromBody(startOffset,
                                        partNo,
@@ -864,13 +899,12 @@ TVector<TClientBlob> TPartition::GetReadRequestFromHead(
 void TPartition::Handle(TEvPQ::TEvRead::TPtr& ev, const TActorContext& ctx) {
     auto* read = ev->Get();
 
-    auto replyTo = ReplyTo(read->Cookie, read->ReplyTo);
-
+    // Pass unresolved read->ReplyTo: ReplyError uses !!replyTo as IsInternal (see TEvRead::IsInternal).
     if (read->Count == 0) {
         TabletCounters.Cumulative()[COUNTER_PQ_READ_ERROR].Increment(1);
         TabletCounters.Percentile()[COUNTER_LATENCY_PQ_READ_ERROR].IncrementFor(0);
         ReplyError(ctx, read->Cookie,  NPersQueue::NErrorCode::BAD_REQUEST, "no infinite flows allowed - count is not set or 0",
-                   replyTo);
+                   read->ReplyTo);
         return;
     }
     if (read->Offset < GetStartOffset() && !read->IsInternal()) {
@@ -879,35 +913,37 @@ void TPartition::Handle(TEvPQ::TEvRead::TPtr& ev, const TActorContext& ctx) {
         if (read->PartNo > 0) {
         TabletCounters.Percentile()[COUNTER_LATENCY_PQ_READ_ERROR].IncrementFor(
             0);
-        YDB_LOG_ERROR_COMP(Service, "I was right, there could be rewinds and deletions at once! Topic partition readOffset readPartNo startOffset",
-            {"logPrefix", NPQ_LOG_PREFIX},
+        LOG_E(
+            "I was right, there could be rewinds and deletions at once! Topic partition readOffset readPartNo startOffset",
             {"clientSideName", TopicConverter->GetClientsideName()},
-            {"partition", Partition},
-            {"offset", read->Offset},
-            {"partNo", read->PartNo},
-            {"startOffset", GetStartOffset()});
+                    {"offset",
+            read->Offset},
+                    {"partNo", read->PartNo},
+                    {"startOffset", GetStartOffset()}
+        );
         ReplyError(
             ctx, read->Cookie,
             NPersQueue::NErrorCode::READ_ERROR_TOO_SMALL_OFFSET,
             "client requested not from first part, and this part is lost",
-            replyTo);
+            read->ReplyTo);
         return;
       }
     }
     if (read->Offset > GetEndOffset() || read->Offset == GetEndOffset() && read->PartNo > 0) {
         TabletCounters.Cumulative()[COUNTER_PQ_READ_ERROR_BIG_OFFSET].Increment(1);
         TabletCounters.Percentile()[COUNTER_LATENCY_PQ_READ_ERROR].IncrementFor(0);
-        YDB_LOG_ERROR_COMP(Service, "Reading from too big offset - topic partition client EndOffset offset",
-            {"logPrefix", NPQ_LOG_PREFIX},
+        LOG_E(
+            "Reading from too big offset - topic partition client EndOffset offset",
             {"clientSideName", TopicConverter->GetClientsideName()},
-            {"partition", Partition},
-            {"clientId", read->ClientId},
-            {"endOffset", GetEndOffset()},
-            {"offset", read->Offset});
+                    {"clientId",
+            read->ClientId},
+                    {"endOffset", GetEndOffset()},
+                    {"offset", read->Offset}
+        );
         ReplyError(ctx, read->Cookie, NPersQueue::NErrorCode::READ_ERROR_TOO_BIG_OFFSET,
                                       TStringBuilder() << "trying to read from future. ReadOffset " <<
                                       read->Offset << ", " << read->PartNo << " EndOffset " << GetEndOffset(),
-                                      replyTo);
+                                      read->ReplyTo);
         return;
     }
 
@@ -920,9 +956,10 @@ void TPartition::Handle(TEvPQ::TEvRead::TPtr& ev, const TActorContext& ctx) {
             TabletCounters.Cumulative()[COUNTER_PQ_READ_ERROR_NO_SESSION].Increment(1);
             TabletCounters.Percentile()[COUNTER_LATENCY_PQ_READ_ERROR].IncrementFor(0);
             ReplyError(ctx, read->Cookie, NPersQueue::NErrorCode::READ_ERROR_NO_SESSION,
-                TStringBuilder() << "no such session '" << read->SessionId << "'", replyTo);
+                TStringBuilder() << "no such session '" << read->SessionId << "'", read->ReplyTo);
             return;
         }
+        RestoreReadSessionActor(userInfo, read->SessionId, read->ReadSessionActor, ctx);
     }
     userInfo.ReadsInQuotaQueue++;
     Send(ReadQuotaTrackerActor,
@@ -944,7 +981,7 @@ void TPartition::DoRead(TEvPQ::TEvRead::TPtr&& readEvent, TDuration waitQuotaTim
         if (BatchProcessorActor) {
             Send(BatchProcessorActor, new TEvPQ::TEvConsumerRemoved(user));
         }
-        OnReadRequestFinished(read->Cookie, 0, user, ctx);
+        OnReadRequestFinished(read->Cookie, 0, 0, user, ctx);
         return;
     }
     userInfo->ReadsInQuotaQueue--;
@@ -963,35 +1000,38 @@ void TPartition::DoRead(TEvPQ::TEvRead::TPtr&& readEvent, TDuration waitQuotaTim
 
     ui64 cookie = NextReadCookie();
 
-    YDB_LOG_DEBUG_COMP(Service, "Read cookie Topic partition user offset partno count size endOffset max time lag ms effective offset",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_D(
+        "Read cookie Topic partition user offset partno count size endOffset max time lag ms effective offset",
         {"cookie", cookie},
         {"clientSideName", TopicConverter->GetClientsideName()},
-        {"partition", Partition},
-        {"user", user},
-        {"offset", read->Offset},
-        {"partNo", read->PartNo},
-        {"count", read->Count},
-        {"size", read->Size},
-        {"endOffset", GetEndOffset()},
-        {"maxTimeLagMs", read->MaxTimeLagMs},
-        {"effectiveOffset", offset});
+            {"user",
+        user},
+            {"offset",
+        read->Offset},
+            {"partNo", read->PartNo},
+            {"count", read->Count},
+            {"size", read->Size},
+            {"endOffset", GetEndOffset()},
+            {"maxTimeLagMs", read->MaxTimeLagMs},
+            {"effectiveOffset", offset}
+    );
 
     if (offset == GetEndOffset() && !(read->Timeout == 0 && read->IsInternal())) { // Why? If read timeout = 0 we wait?
         const ui32 maxTimeout = IsActive() ? 30000 : 1000;
         if (read->Timeout > maxTimeout) {
             if (IsActive()) {
-                YDB_LOG_DEBUG_COMP(Service, "Too big read timeout Topic partition user offset count size endOffset max time lag ms effective offset",
-                    {"logPrefix", NPQ_LOG_PREFIX},
+                LOG_D(
+                    "Too big read timeout Topic partition user offset count size endOffset max time lag ms effective offset",
                     {"clientSideName", TopicConverter->GetClientsideName()},
-                    {"partition", Partition},
-                    {"clientId", read->ClientId},
-                    {"offset", read->Offset},
-                    {"count", read->Count},
-                    {"size", read->Size},
-                    {"endOffset", GetEndOffset()},
-                    {"maxTimeLagMs", read->MaxTimeLagMs},
-                    {"effectiveOffset", offset});
+                                    {"clientId",
+                    read->ClientId},
+                                    {"offset", read->Offset},
+                                    {"count", read->Count},
+                                    {"size", read->Size},
+                                    {"endOffset", GetEndOffset()},
+                                    {"maxTimeLagMs", read->MaxTimeLagMs},
+                                    {"effectiveOffset", offset}
+                );
             }
             read->Timeout = maxTimeout;
         }
@@ -1004,17 +1044,19 @@ void TPartition::DoRead(TEvPQ::TEvRead::TPtr&& readEvent, TDuration waitQuotaTim
 
     if (offset > GetEndOffset()) {
         ReplyError(ctx, read->Cookie,  NPersQueue::NErrorCode::BAD_REQUEST,
-            TStringBuilder() << "Offset more than EndOffset. Offset=" << offset << ", EndOffset=" << GetEndOffset(), ReplyTo(read->Cookie, read->ReplyTo));
+            TStringBuilder() << "Offset more than EndOffset. Offset=" << offset << ", EndOffset=" << GetEndOffset(),
+            read->ReplyTo);
         return;
     }
 
     ProcessRead(ctx, std::move(info), cookie, false);
 }
 
-void TPartition::OnReadRequestFinished(ui64 cookie, ui64 answerSize, const TString& consumer, const TActorContext& ctx) {
+void TPartition::OnReadRequestFinished(ui64 cookie, ui64 answerSize, ui64 consumedMessages, const TString& consumer, const TActorContext& ctx) {
     AvgReadBytes.Update(answerSize, ctx.Now());
+    AvgReadMessages.Update(consumedMessages, ctx.Now());
     if (ReadQuotaTrackerActor) {
-        Send(ReadQuotaTrackerActor, new TEvPQ::TEvConsumed(answerSize, 0, cookie, consumer));
+        Send(ReadQuotaTrackerActor, new TEvPQ::TEvConsumed(answerSize, consumedMessages, cookie, consumer));
     }
 }
 
@@ -1022,16 +1064,22 @@ void TPartition::ReadTimestampForOffset(const TString& user, TUserInfo& userInfo
     if (userInfo.ReadScheduled)
         return;
     userInfo.ReadScheduled = true;
-    YDB_LOG_DEBUG_COMP(Service, "Topic partition user readTimeStamp for offset initiated queuesize startOffset ReadingTimestamp rrg",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_D(
+        "Topic partition user readTimeStamp for offset initiated queuesize startOffset ReadingTimestamp rrg",
         {"clientSideName", TopicConverter->GetClientsideName()},
-        {"partition", Partition},
-        {"user", user},
-        {"userInfoOffset", userInfo.Offset},
-        {"updateUserInfoTimestampSize", UpdateUserInfoTimestamp.size()},
-        {"startOffset", GetStartOffset()},
-        {"readingTimestamp", ReadingTimestamp},
-        {"userInfoReadRuleGeneration", userInfo.ReadRuleGeneration});
+            {"user",
+        user},
+            {"userInfoOffset",
+        userInfo.Offset},
+            {"updateUserInfoTimestampSize",
+        UpdateUserInfoTimestamp.size()},
+            {"startOffset",
+        GetStartOffset()},
+            {"readingTimestamp",
+        ReadingTimestamp},
+            {"userInfoReadRuleGeneration",
+        userInfo.ReadRuleGeneration}
+    );
 
     if (ReadingTimestamp) {
         UpdateUserInfoTimestamp.push_back(std::make_pair(user, userInfo.ReadRuleGeneration));
@@ -1069,16 +1117,22 @@ void TPartition::ReadTimestampForOffset(const TString& user, TUserInfo& userInfo
         PQ_ENSURE(user.first != ReadingForUser || user.second != ReadingForUserReadRuleGeneration);
     }
 
-    YDB_LOG_DEBUG_COMP(Service, "Topic partition user send read request for offset initiated queuesize startOffset ReadingTimestamp rrg",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_D(
+        "Topic partition user send read request for offset initiated queuesize startOffset ReadingTimestamp rrg",
         {"clientSideName", TopicConverter->GetClientsideName()},
-        {"partition", Partition},
-        {"user", user},
-        {"userInfoOffset", userInfo.Offset},
-        {"updateUserInfoTimestampSize", UpdateUserInfoTimestamp.size()},
-        {"startOffset", GetStartOffset()},
-        {"readingTimestamp", ReadingTimestamp},
-        {"readingForUserReadRuleGeneration", ReadingForUserReadRuleGeneration});
+            {"user",
+        user},
+            {"userInfoOffset",
+        userInfo.Offset},
+            {"updateUserInfoTimestampSize",
+        UpdateUserInfoTimestamp.size()},
+            {"startOffset",
+        GetStartOffset()},
+            {"readingTimestamp",
+        ReadingTimestamp},
+            {"readingForUserReadRuleGeneration",
+        ReadingForUserReadRuleGeneration}
+    );
 
     THolder<TEvPQ::TEvRead> event = MakeHolder<TEvPQ::TEvRead>(0, userInfo.Offset, 0, 0, 1, "",
                                                                user, 0, MAX_BLOB_PART_SIZE * 2, false, 0, 0, "",
@@ -1098,10 +1152,9 @@ void TPartition::ProcessTimestampsForNewData(const ui64 prevEndOffset, const TAc
 
 void TPartition::Handle(TEvPQ::TEvProxyResponse::TPtr& ev, const TActorContext& ctx) {
     if (ev->Get()->IsInternal) {
-        YDB_LOG_DEBUG_COMP(Service, "Topic partition Got internal ProxyResponse",
-            {"logPrefix", NPQ_LOG_PREFIX},
-            {"clientSideName", TopicConverter->GetClientsideName()},
-            {"partition", Partition});
+        LOG_D(
+            "Topic partition Got internal ProxyResponse",
+            {"clientSideName", TopicConverter->GetClientsideName()});
         CompacterPartitionRequestInflight = false;
         if (Compacter) {
             Compacter->ProcessResponse(ev);
@@ -1112,48 +1165,61 @@ void TPartition::Handle(TEvPQ::TEvProxyResponse::TPtr& ev, const TActorContext& 
     ReadingTimestamp = false;
     auto userInfo = UsersInfoStorage->GetIfExists(ReadingForUser);
     if (!userInfo || userInfo->ReadRuleGeneration != ReadingForUserReadRuleGeneration) {
-        YDB_LOG_INFO_COMP(Service, "Topic partition user readTimeStamp for other generation or no client info at all",
-            {"logPrefix", NPQ_LOG_PREFIX},
+        LOG_I(
+            "Topic partition user readTimeStamp for other generation or no client info at all",
             {"clientSideName", TopicConverter->GetClientsideName()},
-            {"partition", Partition},
-            {"readingForUser", ReadingForUser});
+                    {"readingForUser",
+            ReadingForUser}
+        );
 
         ProcessTimestampRead(ctx);
         return;
     }
 
-    YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::PERSQUEUE, "Topic partition user readTimeStamp done, result queuesize startOffset",
+    LOG_D(
+        "Topic partition user readTimeStamp done, result queuesize startOffset",
         {"clientSideName", TopicConverter->GetClientsideName()},
-        {"partition", Partition},
-        {"readingForUser", ReadingForUser},
-        {"userInfoWriteTimestampMilliSeconds", userInfo->WriteTimestamp.MilliSeconds()},
-        {"updateUserInfoTimestampSize", UpdateUserInfoTimestamp.size()},
-        {"startOffset", GetStartOffset()});
+            {"readingForUser",
+        ReadingForUser},
+            {"userInfoWriteTimestampMilliSeconds",
+        userInfo->WriteTimestamp.MilliSeconds()},
+            {"updateUserInfoTimestampSize", UpdateUserInfoTimestamp.size()},
+            {"startOffset", GetStartOffset()}
+    );
     PQ_ENSURE(userInfo->ReadScheduled);
     userInfo->ReadScheduled = false;
     PQ_ENSURE(ReadingForUser != "");
 
     if (!userInfo->ActualTimestamps) {
-        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::PERSQUEUE, "Reading Timestamp failed for offset",
+        LOG_I(
+            "Reading Timestamp failed for offset",
             {"readingForOffset", ReadingForOffset},
             {"userInfoOffset", userInfo->Offset},
-            {"responseDebugString", ev->Get()->Response->DebugString()});
+                    {"responseDebugString",
+            ev->Get()->Response->DebugString()}
+        );
+        bool timestampAvailable = false;
         if (ev->Get()->Response->GetStatus() == NMsgBusProxy::MSTATUS_OK &&
             ev->Get()->Response->GetErrorCode() == NPersQueue::NErrorCode::OK &&
             ev->Get()->Response->GetPartitionResponse().HasCmdReadResult() &&
-            ev->Get()->Response->GetPartitionResponse().GetCmdReadResult().ResultSize() > 0 &&
-            (i64)ev->Get()->Response->GetPartitionResponse().GetCmdReadResult().GetResult(0).GetOffset() >= userInfo->Offset) {
-                //offsets is inside gap - return timestamp of first record after gap
+            ev->Get()->Response->GetPartitionResponse().GetCmdReadResult().ResultSize() > 0) {
             const auto& res = ev->Get()->Response->GetPartitionResponse().GetCmdReadResult().GetResult(0);
-            userInfo->WriteTimestamp = TInstant::MilliSeconds(res.GetWriteTimestampMS());
-            userInfo->CreateTimestamp = TInstant::MilliSeconds(res.GetCreateTimestampMS());
-            userInfo->ActualTimestamps = true;
-            if (userInfo->ReadOffset + 1 < userInfo->Offset) {
-                userInfo->ReadOffset = userInfo->Offset - 1;
-                userInfo->ReadWriteTimestamp = userInfo->WriteTimestamp;
-                userInfo->ReadCreateTimestamp = userInfo->CreateTimestamp;
+            // Use the first record after a gap, or the batch containing the requested offset.
+            if ((i64)res.GetOffset() >= userInfo->Offset ||
+                (res.GetLogicalMessageCount() > 0 &&
+                 ui64(userInfo->Offset) - res.GetOffset() < ui64(res.GetLogicalMessageCount()))) {
+                userInfo->WriteTimestamp = TInstant::MilliSeconds(res.GetWriteTimestampMS());
+                userInfo->CreateTimestamp = TInstant::MilliSeconds(res.GetCreateTimestampMS());
+                userInfo->ActualTimestamps = true;
+                timestampAvailable = true;
+                if (userInfo->ReadOffset + 1 < userInfo->Offset) {
+                    userInfo->ReadOffset = userInfo->Offset - 1;
+                    userInfo->ReadWriteTimestamp = userInfo->WriteTimestamp;
+                    userInfo->ReadCreateTimestamp = userInfo->CreateTimestamp;
+                }
             }
-        } else {
+        }
+        if (!timestampAvailable) {
             UpdateUserInfoTimestamp.push_back(std::make_pair(ReadingForUser, ReadingForUserReadRuleGeneration));
             userInfo->ReadScheduled = true;
         }
@@ -1215,14 +1281,15 @@ void TPartition::ProcessRead(const TActorContext& ctx, TReadInfo&& info, const u
     info.Blobs = blobs;
     ui64 lastOffset = blobs.empty() ? info.Offset : blobs.back().Key.GetOffset();
 
-    YDB_LOG_DEBUG_COMP(Service, "Read cookie added blobs, size count last offset current partition end",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_D(
+        "Read cookie added blobs, size count last offset current partition end",
         {"cookie", cookie},
         {"blobsSize", info.Blobs.size()},
         {"size", size},
         {"count", count},
         {"lastOffset", lastOffset},
-        {"offset", GetEndOffset()});
+        {"offset", GetEndOffset()}
+    );
 
     PQ_ENSURE(info.BlobKeyTokens.Size() == info.Blobs.size());
     if (info.Destination != 0) {
@@ -1231,18 +1298,20 @@ void TPartition::ProcessRead(const TActorContext& ctx, TReadInfo&& info, const u
     }
 
     if (info.Blobs.empty()) { //all from head, answer right now
-        YDB_LOG_DEBUG_COMP(Service, "Reading cookie All data is from uncompacted head",
-            {"logPrefix", NPQ_LOG_PREFIX},
-            {"cookie", cookie});
+        LOG_D(
+            "Reading cookie All data is from uncompacted head",
+            {"cookie", cookie}
+        );
 
         OnReadComplete(info, &UsersInfoStorage->GetOrCreate(info.User, ctx), nullptr, ctx);
         return;
     }
 
     bool res = ReadInfo.emplace(cookie, std::move(info)).second;
-    YDB_LOG_DEBUG_COMP(Service, "Reading cookie Send blob request",
-        {"logPrefix", NPQ_LOG_PREFIX},
-        {"cookie", cookie});
+    LOG_D(
+        "Reading cookie Send blob request",
+        {"cookie", cookie}
+    );
     PQ_ENSURE(res);
 
     auto request = MakeHolder<TEvPQ::TEvBlobRequest>(cookie, Partition,

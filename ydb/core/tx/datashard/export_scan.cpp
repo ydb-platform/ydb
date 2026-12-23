@@ -19,7 +19,7 @@ using namespace NActors;
 using namespace NExportScan;
 using namespace NTable;
 
-class TExportScan: private NActors::IActorCallback, public IActorExceptionHandler, public NTable::IScan {
+class TExportScan: private NActors::TActorWithExceptionHandler<NActors::IActorCallback>, public NTable::IScan {
     enum EStateBits {
         ES_REGISTERED = 0, // Actor is registered
         ES_INITIALIZED, // Seek(...) was called
@@ -98,6 +98,8 @@ class TExportScan: private NActors::IActorCallback, public IActorExceptionHandle
         if (!ev) {
             Success = false;
             Error = Buffer->GetError();
+            YDB_LOG_ERROR("[Export] Failed to prepare buffer",
+                {"error", Error});
             return EScan::Final;
         }
 
@@ -116,7 +118,7 @@ class TExportScan: private NActors::IActorCallback, public IActorExceptionHandle
     void Handle(TEvExportScan::TEvReset::TPtr&) {
         Y_ENSURE(IsReady());
 
-        YDB_LOG_DEBUG("[Export]");
+        YDB_LOG_DEBUG("[Export] Handle TEvExportScan::TEvReset");
 
         Stats.Reset(new TStats);
         State.Reset(ES_UPLOADER_READY).Reset(ES_BUFFER_SENT).Reset(ES_NO_MORE_DATA);
@@ -127,23 +129,24 @@ class TExportScan: private NActors::IActorCallback, public IActorExceptionHandle
     void Handle(TEvExportScan::TEvFeed::TPtr&) {
         Y_ENSURE(IsReady());
 
-        YDB_LOG_DEBUG("[Export]");
+        YDB_LOG_DEBUG("[Export] Handle TEvExportScan::TEvFeed");
 
         State.Set(ES_UPLOADER_READY).Reset(ES_BUFFER_SENT);
         Spent->Alter(true);
-        if (EScan::Feed == MaybeSendBuffer()) {
-            Driver->Touch(EScan::Feed);
+        if (const auto next = MaybeSendBuffer(); next != EScan::Sleep) {
+            Driver->Touch(next);
         }
     }
 
     void Handle(TEvExportScan::TEvFinish::TPtr& ev) {
         Y_ENSURE(IsReady());
 
-        YDB_LOG_DEBUG("[Export]",
+        YDB_LOG_DEBUG("[Export] Handle TEvExportScan::TEvFinish",
             {"msg", ev->Get()->ToString()});
 
         Success = ev->Get()->Success;
         Error = ev->Get()->Error;
+        DataDigest = std::move(ev->Get()->DataDigest);
         Driver->Touch(EScan::Final);
     }
 
@@ -156,7 +159,7 @@ public:
     }
 
     explicit TExportScan(std::function<IActor*()>&& createUploaderFn, IBuffer::TPtr buffer)
-        : IActorCallback(static_cast<TReceiveFunc>(&TExportScan::StateWork), NKikimrServices::TActivity::EXPORT_SCAN_ACTOR)
+        : TActorWithExceptionHandler(static_cast<TReceiveFunc>(&TExportScan::StateWork), NKikimrServices::TActivity::EXPORT_SCAN_ACTOR)
         , CreateUploaderFn(std::move(createUploaderFn))
         , Buffer(std::move(buffer))
         , Stats(new TStats)
@@ -207,7 +210,7 @@ public:
         if (!Buffer->Collect(row)) {
             Success = false;
             Error = Buffer->GetError();
-            YDB_LOG_ERROR("[Export]",
+            YDB_LOG_ERROR("[Export] Feed: Buffer collect failed",
                 {"error", Error});
             return EScan::Final;
         }
@@ -231,7 +234,8 @@ public:
         }
 
         PassAway();
-        return new TExportScanProduct(outcome, Error, Stats->BytesRead, Stats->Rows);
+        return new TExportScanProduct(
+            outcome, Error, Stats->BytesRead, Stats->Rows, std::move(DataDigest));
     }
 
     bool OnUnhandledException(const std::exception& exc) override {
@@ -273,6 +277,7 @@ private:
     TBitMap<EStateBits::ES_COUNT> State;
     bool Success;
     TString Error;
+    TString DataDigest;
 
 }; // TExportScan
 
@@ -282,3 +287,7 @@ NTable::IScan* CreateExportScan(IBuffer::TPtr buffer, std::function<IActor*()>&&
 
 } // NDataShard
 } // NKikimr
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT
+

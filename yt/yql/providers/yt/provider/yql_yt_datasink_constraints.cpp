@@ -28,6 +28,7 @@ public:
         AddHandler({TYtSort::CallableName()}, Hndl(&TYtDataSinkConstraintTransformer::HandleTransientOp));
         AddHandler({TYtCopy::CallableName()}, Hndl(&TYtDataSinkConstraintTransformer::HandleTransientOp));
         AddHandler({TYtMerge::CallableName()}, Hndl(&TYtDataSinkConstraintTransformer::HandleTransientOp));
+        AddHandler({TYtAlter::CallableName()}, Hndl(&TYtDataSinkConstraintTransformer::HandleTransientOp));
         AddHandler({TYtMap::CallableName()}, Hndl(&TYtDataSinkConstraintTransformer::HandleUserJobOp<TYtMap::idx_Mapper, TYtMap::idx_Mapper>));
         AddHandler({TYtReduce::CallableName()}, Hndl(&TYtDataSinkConstraintTransformer::HandleUserJobOp<TYtReduce::idx_Reducer, TYtReduce::idx_Reducer>));
         AddHandler({TYtMapReduce::CallableName()}, Hndl(&TYtDataSinkConstraintTransformer::HandleUserJobOp<TYtMapReduce::idx_Mapper, TYtMapReduce::idx_Reducer>));
@@ -35,7 +36,10 @@ public:
         AddHandler({TYtFill::CallableName()}, Hndl(&TYtDataSinkConstraintTransformer::HandleFill));
         AddHandler({TYtTouch::CallableName()}, Hndl(&TYtDataSinkConstraintTransformer::HandleTouch));
         AddHandler({TYtCreateTable::CallableName()}, Hndl(&TYtDataSinkConstraintTransformer::HandleDefault));
+        AddHandler({TYtCreateSymlink::CallableName()}, Hndl(&TYtDataSinkConstraintTransformer::HandleCreateSymlink));
         AddHandler({TYtDropTable::CallableName()}, Hndl(&TYtDataSinkConstraintTransformer::HandleDefault));
+        AddHandler({TYtDropSymlink::CallableName()}, Hndl(&TYtDataSinkConstraintTransformer::HandleDefault));
+        AddHandler({TYtAlterTable::CallableName()}, Hndl(&TYtDataSinkConstraintTransformer::HandleDefault));
         AddHandler({TYtCreateView::CallableName()}, Hndl(&TYtDataSinkConstraintTransformer::HandleDefault));
         AddHandler({TYtDropView::CallableName()}, Hndl(&TYtDataSinkConstraintTransformer::HandleDefault));
         AddHandler({TCoCommit::CallableName()}, Hndl(&TYtDataSinkConstraintTransformer::HandleCommit));
@@ -322,6 +326,24 @@ private:
                 nextDescription.Constraints.RemoveConstraint<TUniqueConstraintNode>();
                 nextDescription.Constraints.RemoveConstraint<TDistinctConstraintNode>();
             }
+        }
+
+        return TStatus::Ok;
+    }
+
+    TStatus HandleCreateSymlink(TExprBase input, TExprContext& ctx) {
+        Y_UNUSED(ctx);
+        if (SubGraph) {
+            return TStatus::Ok;
+        }
+
+        const auto create = input.Cast<TYtCreateSymlink>();
+        const TYtTableInfo linkInfo(create.Table());
+        if (const auto commitEpoch = linkInfo.CommitEpoch.GetOrElse(0)) {
+            auto& next = State_->TablesData->GetModifTable(
+                create.DataSink().Cluster().StringValue(), linkInfo.Name, commitEpoch);
+            next.ConstraintsReady = false;
+            next.Constraints = create.Target().Ref().GetConstraintSet();
         }
 
         return TStatus::Ok;

@@ -116,7 +116,7 @@ void swap(TPromise<T>& lhs, TPromise<T>& rhs);
 // A bunch of widely-used preset futures.
 
 //! A pre-set successful |void| future.
-extern const TFuture<void> OKFuture;
+extern const TFuture<void>& OKFuture;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -204,6 +204,9 @@ public:
     //! Checks if the value is set.
     bool IsSet() const;
 
+    //! Checks if the future completed successfully.
+    bool IsSetOK() const;
+
     //! Gets the value, blocking until it's set.
     /*!
      *  \note Consider using NConcurrency::WaitFor(future) instead to avoid blocking and potential deadlocks when using fibers.
@@ -274,8 +277,12 @@ public:
 
     //! Returns a future that is either set to an actual value (if the original one is set in timely manner)
     //! or to |EErrorCode::Timeout| (in case the deadline is reached).
+    //! An expired deadline overrides an already set successful result but preserves an already set error.
     TFuture<T> WithDeadline(
         TInstant deadline,
+        TFutureTimeoutOptions options = {}) const;
+    TFuture<T> WithDeadline(
+        std::optional<TInstant> deadline,
         TFutureTimeoutOptions options = {}) const;
 
     //! Returns a future that is either set to an actual value (if the original one is set in timely manner)
@@ -381,6 +388,8 @@ public:
     //! Chains the asynchronous computation with another one.
     template <class R>
     TFuture<R> Apply(TCallback<R()> callback) const;
+    template <class R>
+    TFuture<R> Apply(TCallback<TErrorOr<R>()> callback) const;
     template <class R>
     TFuture<R> Apply(TCallback<TFuture<R>()> callback) const;
     template <class R>
@@ -490,6 +499,8 @@ public:
     template <class R>
     TFuture<R> Apply(TCallback<R()> callback) const;
     template <class R>
+    TFuture<R> Apply(TCallback<TErrorOr<R>()> callback) const;
+    template <class R>
     TFuture<R> Apply(TCallback<TFuture<R>()> callback) const;
     template <class R>
     TFuture<R> Apply(TCallback<TUniqueFuture<R>()> callback) const;
@@ -517,6 +528,9 @@ public:
 
     //! Checks if the value is set.
     bool IsSet() const;
+
+    //! Checks if the promise was fulfilled successfully.
+    bool IsSetOK() const;
 
     //! Sets the value.
     /*!
@@ -582,6 +596,7 @@ public:
     //! Converts promise into future.
     operator TFuture<T>() const;
     TFuture<T> ToFuture() const;
+    explicit operator TUniqueFuture<T>() const;
 
 protected:
     explicit TPromiseBase(TIntrusivePtr<NYT::NDetail::TPromiseState<T>> impl);
@@ -738,6 +753,15 @@ struct TFutureCombinerOptions
     //! when the combined future gets set. E.g. when #AnySucceeded
     //! notices some of its inputs being set, it cancels the others.
     bool CancelInputOnShortcut = true;
+
+    //! The timeout is enforced asynchronously on a best-effort basis.
+    //! A single timer avoids the per-input timers and promises created by WithTimeout.
+    //! Pending inputs get EErrorCode::Timeout. CancelInputOnShortcut controls input cancelation.
+    std::optional<TDuration> Timeout = std::nullopt;
+
+    //! Runs the timeout callback. If null, the delayed executor uses its own invoker.
+    //! Use a custom invoker for large batches to avoid delaying unrelated timers.
+    IInvokerPtr TimeoutInvoker = nullptr;
 };
 
 //! Result type returned by #AnySetMatching.
@@ -811,9 +835,8 @@ TFuture<std::vector<TErrorOr<T>>> AllSet(
     std::vector<TFuture<T>> futures,
     TFutureCombinerOptions options = {});
 
-//! Same as above, but with an additional timeout parameter: a timeout error is returned for futures
-//! that don't complete within the given duration.
-//! The timeout event is handled in #invoker (DelayedExecutor is null).
+//! \deprecated Use `AllSet(futures, {.Timeout = timeout, .TimeoutInvoker = invoker})`.
+//! #timeout and a non-null #invoker override the corresponding options.
 template <class T>
 TFuture<std::vector<TErrorOr<T>>> AllSetWithTimeout(
     std::vector<TFuture<T>> futures,

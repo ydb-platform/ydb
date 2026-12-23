@@ -10,8 +10,10 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/record_batch.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/status.h>
+#include <contrib/libs/apache/arrow/cpp/src/arrow/util/compression.h>
 #include <util/generic/string.h>
 #include <util/string/builder.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSerialization {
 
@@ -74,11 +76,11 @@ public:
         if (!batch) {
             return batch;
         }
-        return TStatusValidator::GetValid(Deserialize(SerializeFull(batch)));
+        return TStatusValidator::GetValidOrThrow(Deserialize(SerializeFull(batch)));
     }
 
     TString Repack(const TString& batchString) {
-        return SerializeFull(TStatusValidator::GetValid(Deserialize(batchString)));
+        return SerializeFull(TStatusValidator::GetValidOrThrow(Deserialize(batchString)));
     }
 
     arrow::Result<std::shared_ptr<arrow::RecordBatch>> Deserialize(const TString& data) const {
@@ -96,6 +98,10 @@ public:
     }
 
     virtual bool IsHardPacker() const = 0;
+
+    virtual std::shared_ptr<arrow::util::Codec> GetCompressionCodec() const {
+        return nullptr;
+    }
 
     virtual TString GetClassName() const = 0;
 };

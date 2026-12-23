@@ -19,7 +19,9 @@ IF (NOT OS_WINDOWS)
         library/cpp/getopt
         library/cpp/regex/pcre
         library/cpp/svnversion
+        ydb/core/grpc_services/local_rpc
         ydb/core/testlib/default
+        ydb/library/testlib/backup_test_enums
         ydb/library/testlib/parquet_helpers
         ydb/core/tx
         ydb/core/tx/columnshard
@@ -35,6 +37,7 @@ IF (NOT OS_WINDOWS)
     SRCS(
         ut_export.cpp
         ut_export_fs.cpp
+        ut_export_secrets.cpp
     )
 ENDIF()
 

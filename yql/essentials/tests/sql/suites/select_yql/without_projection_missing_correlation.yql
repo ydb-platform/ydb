@@ -1,0 +1,20 @@
+/* custom error: Error: Expected correlation name for WITHOUT in JOIN */
+PRAGMA YqlSelect = 'force';
+
+SELECT
+    *
+WITHOUT
+    a
+FROM (
+    SELECT
+        1 AS a,
+        2 AS bx
+) AS x
+JOIN (
+    SELECT
+        1 AS a,
+        2 AS by
+) AS y
+ON
+    x.a == y.a
+;

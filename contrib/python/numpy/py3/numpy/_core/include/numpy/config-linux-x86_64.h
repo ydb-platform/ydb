@@ -10,6 +10,8 @@
 /* #undef HAVE_FSEEKO */
 #define HAVE_FALLOCATE 1
 #define HAVE_STRTOLD_L 1
+/* #undef HAVE_THREAD_LOCAL */
+#define HAVE__THREAD_LOCAL 1
 #define HAVE__THREAD 1
 /* #undef HAVE___DECLSPEC_THREAD_ */
 
@@ -34,10 +36,10 @@
 #define HAVE___BUILTIN_MUL_OVERFLOW 1
 #define HAVE___BUILTIN_PREFETCH 1
 
-/* #undef HAVE_ATTRIBUTE_OPTIMIZE_UNROLL_LOOPS */
-/* #undef HAVE_ATTRIBUTE_OPTIMIZE_OPT_3 */
+#define HAVE_ATTRIBUTE_OPTIMIZE_UNROLL_LOOPS 1
+#define HAVE_ATTRIBUTE_OPTIMIZE_OPT_3 1
 /* #undef HAVE_ATTRIBUTE_OPTIMIZE_OPT_2 */
-/* #undef HAVE_ATTRIBUTE_NONNULL */
+#define HAVE_ATTRIBUTE_NONNULL 1
 
 /* C99 complex support and complex.h are not universal */
 #define HAVE_CABS 1
@@ -107,6 +109,8 @@
 /* #undef HAVE_LDOUBLE_IEEE_QUAD_BE */
 /* #undef HAVE_LDOUBLE_IBM_DOUBLE_DOUBLE_LE */
 /* #undef HAVE_LDOUBLE_IBM_DOUBLE_DOUBLE_BE */
+
+#define HAVE_EXTERNAL_LAPACK 1
 
 #ifndef __cplusplus
 /* #undef inline */

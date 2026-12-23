@@ -43,11 +43,13 @@ from ydb.tests.stability.nemesis.internal.nemesis.runners import (
     ClusterSuspendNodeNemesis,
     # ClusterHardRebootHostNemesis,
     KillNodeNemesis,
-    # NetworkNemesis,
+    NetworkNemesis,
+    DnsNemesis,
     TimeSkewNemesis,
 )
 from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.network_planner import (
-    # NetworkNemesisPlanner,
+    DnsNemesisPlanner,
+    NetworkNemesisPlanner,
     TimeSkewNemesisPlanner,
 )
 from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.pinned_first_host_planner import (
@@ -137,16 +139,19 @@ def all_nemesis_type_entries() -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
 
     # --- core nemesis (network / node / time skew) --------------------------
-    # out["NetworkNemesis"] = {
-    #     "runner": NetworkNemesis(),
-    #     "schedule": 200,
-    #     "ui_group": "NetworkNemesis",
-    #     "planner_cls": NetworkNemesisPlanner,
-    #     "target_kind": TargetKind.HOST,
-    #     "impact_scope": ImpactScope.NODE,
-    #     "guard_mode": GuardMode.FULL,
-    #     "supports_manual": False,
-    # }
+    out["NetworkNemesis"] = {
+        "runner": NetworkNemesis(),
+        "schedule": 200,
+        "ui_group": "NetworkNemesis",
+        "planner_cls": NetworkNemesisPlanner,
+        "target_kind": TargetKind.HOST,
+        "impact_scope": ImpactScope.NODE,
+        "guard_mode": GuardMode.FULL,
+        "supports_manual": False,
+        # Toggle: probe extracts after auto_recovery_sec (clear iptables drops).
+        "recovery": "extract",
+        "auto_recovery_sec": 120,
+    }
     out["KillNodeNemesis"] = {
         "runner": KillNodeNemesis(),
         "schedule": 200,
@@ -154,15 +159,21 @@ def all_nemesis_type_entries() -> dict[str, dict[str, Any]]:
         "target_kind": TargetKind.NODE,
         "impact_scope": ImpactScope.NODE,
         "guard_mode": GuardMode.FULL,
-        # SIGKILL + systemd restart + rejoin; shorter windows cried "stuck" too early.
+        # Self-healing (SIGKILL + systemd); probe releases on endpoint + storage GREEN.
+    }
+    out["DnsNemesis"] = {
+        "runner": DnsNemesis(),
+        "schedule": 120,
+        "ui_group": "NetworkNemesis",
+        "planner_cls": DnsNemesisPlanner,
+        "target_kind": TargetKind.HOST,
+        "impact_scope": ImpactScope.NODE,
+        "guard_mode": GuardMode.FULL,
+        "supports_manual": False,
+        # Toggle: probe extracts after auto_recovery_sec (clear iptables DNS drops).
+        "recovery": "extract",
         "auto_recovery_sec": 120,
     }
-    # out["DnsNemesis"] = {
-    #     "runner": DnsNemesis(),
-    #     "schedule": 120,
-    #     "ui_group": "NetworkNemesis",
-    #     "planner_cls": DnsNemesisPlanner,
-    # },
 
     out["ClusterRollingRestartNemesis"] = {
         "runner": ClusterRollingRestartNemesis(),
@@ -210,7 +221,7 @@ def all_nemesis_type_entries() -> dict[str, dict[str, Any]]:
         "impact_scope": ImpactScope.NODE,
         "guard_mode": GuardMode.FULL,
         "supports_manual": False,
-        # Toggle fault: skew the clock, then the scheduler dispatches extract (re-enable ntp).
+        # Toggle: probe extracts after auto_recovery_sec (re-enable ntp).
         "recovery": "extract",
         "auto_recovery_sec": 120,
     }
@@ -262,8 +273,7 @@ def all_nemesis_type_entries() -> dict[str, dict[str, Any]]:
             "guard_mode": GuardMode.BYPASS,
         }
 
-    # --- daemon kills -------------------------------------------------------
-    # SIGKILL + systemd restart, so the budget is released on a timer, not by an extract.
+    # --- daemon kills (self-healing; probe releases by HC) ------------------
     out["KillSlotDaemonNemesis"] = {
         "runner": ClusterKillSlotDaemonNemesis(),
         "schedule": 120,
@@ -271,7 +281,6 @@ def all_nemesis_type_entries() -> dict[str, dict[str, Any]]:
         "target_kind": TargetKind.SLOT,
         "impact_scope": ImpactScope.SLOT,
         "guard_mode": GuardMode.FULL,
-        "auto_recovery_sec": 90,
     }
     out["KillNodeDaemonNemesis"] = {
         "runner": ClusterKillNodeDaemonNemesis(),
@@ -280,7 +289,6 @@ def all_nemesis_type_entries() -> dict[str, dict[str, Any]]:
         "target_kind": TargetKind.NODE,
         "impact_scope": ImpactScope.NODE,
         "guard_mode": GuardMode.FULL,
-        "auto_recovery_sec": 90,
     }
 
     # --- serial kills -------------------------------------------------------
@@ -306,17 +314,17 @@ def all_nemesis_type_entries() -> dict[str, dict[str, Any]]:
         "guard_mode": GuardMode.FULL,
     }
 
-    # --- disk / rolling / stop-start / suspend ------------------------------
-    # Toggle faults: the scheduler holds the budget for ``auto_recovery_sec``, then extracts.
+    # --- disk / rolling / stop-start / suspend (toggle: extract then HC confirm) ---
     for wire, cls, sched, scope, tkind, extra in (
         ("SafelyBreakDiskNemesis", ClusterSafelyBreakDiskNemesis, 400, ImpactScope.DISK, TargetKind.DISK,
          {"recovery": "extract", "auto_recovery_sec": 120}),
-        ("SafelyCleanupDisksNemesis", ClusterSafelyCleanupDisksNemesis, 400, ImpactScope.DISK, TargetKind.DISK,
-         {"recovery": "extract", "auto_recovery_sec": 90}),
+        # Cleanup stops the node and affects every drive on it.
+        ("SafelyCleanupDisksNemesis", ClusterSafelyCleanupDisksNemesis, 400, ImpactScope.NODE, TargetKind.NODE,
+         {"recovery": "extract", "auto_recovery_sec": 90, "confirm_timeout_sec": 7200}),
         # ("RollingUpdateClusterNemesis", ClusterRollingUpdateNemesis, 120, ImpactScope.NODE, TargetKind.NODE, {}),
         ("StopStartNodeNemesis", ClusterStopStartNodeNemesis, 400, ImpactScope.NODE, TargetKind.NODE,
          {"recovery": "extract", "auto_recovery_sec": 90}),
-        # SIGSTOP: the node never comes back on its own, so it needs an extract like the others.
+        # SIGSTOP never self-heals — needs extract.
         ("SuspendNodeNemesis", ClusterSuspendNodeNemesis, 800, ImpactScope.NODE, TargetKind.NODE,
          {"recovery": "extract", "auto_recovery_sec": 90}),
     ):
@@ -346,11 +354,9 @@ def all_nemesis_type_entries() -> dict[str, dict[str, Any]]:
 
 def _topology_conditional_entries() -> dict[str, dict[str, Any]]:
     """Datacenter / bridge pile actors only if ``cluster.yaml`` advertises the layout."""
-    from ydb.tests.stability.nemesis.internal.nemesis.runners.yaml_gates import (
-        yaml_has_bridge_piles_section,
-        yaml_has_multi_datacenter,
-    )
+    from ydb.tests.library.harness.cluster_topology import yaml_has_bridge_piles
     from ydb.tests.stability.nemesis.internal.nemesis.cluster_context import cluster_yaml_path
+    from ydb.tests.stability.nemesis.internal.nemesis.runners.yaml_gates import yaml_has_multi_datacenter
 
     path = cluster_yaml_path()
     extra: dict[str, dict[str, Any]] = {}
@@ -370,11 +376,11 @@ def _topology_conditional_entries() -> dict[str, dict[str, Any]]:
             "target_kind": TargetKind.DATACENTER,
             "impact_scope": ImpactScope.DATACENTER,
             "guard_mode": GuardMode.FULL,  # reserves the whole realm
-            "auto_recovery_sec": 240,
+            # Self-healing pulse; probe waits for DC endpoints + storage GREEN.
             "supports_manual": False,
         }
 
-    if yaml_has_bridge_piles_section(path):
+    if yaml_has_bridge_piles(path):
         from ydb.tests.stability.nemesis.internal.nemesis.runners import (
             ClusterBridgePileIptablesBlockPortsNemesis,
             ClusterBridgePileRouteUnreachableNemesis,
@@ -390,10 +396,12 @@ def _topology_conditional_entries() -> dict[str, dict[str, Any]]:
                 "runner": cls(),
                 "schedule": sched,
                 "ui_group": _BRIDGE_UI_GROUP,
+                # Compatibility planner metadata; explicit target dispatch uses pile_inject_fanout:
+                # target_kind PILE fans out over the pile it already chose (see pile_inject_fanout).
                 "planner_factory": _bridge_pile_fanout_planner_factory,
                 "target_kind": TargetKind.PILE,
                 "impact_scope": ImpactScope.PILE,
-                "guard_mode": GuardMode.BYPASS,
+                "guard_mode": GuardMode.FULL,
                 "supports_manual": False,
             }
 

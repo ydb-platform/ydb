@@ -55,7 +55,9 @@ class TKqpSequencerActor : public NActors::TActorBootstrapped<TKqpSequencerActor
 
         explicit TColumnSequenceInfo(const ::NKikimrKqp::TKqpColumnMetadataProto& proto)
             : TypeInfo(BuildTypeInfo(proto))
-            , BitReverseSequenceValue(proto.GetBitReverseSequenceValue())
+            // __ydb_row_id is never created by the user and it's always bitreverse
+            , BitReverseSequenceValue(proto.GetBitReverseSequenceValue()
+                || proto.GetName() == NKikimr::NTableIndex::NFulltext::RowIdColumn)
             , DefaultKind(proto.GetDefaultKind())
         {
             if (DefaultKind == TCProto::DEFAULT_KIND_SEQUENCE) {

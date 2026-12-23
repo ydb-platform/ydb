@@ -1,11 +1,12 @@
 #include "pb_io.h"
+#include "stream_adaptors.h"
 
 #include <library/cpp/binsaver/bin_saver.h>
 #include <library/cpp/string_utils/base64/base64.h>
 
 #include <google/protobuf/io/tokenizer.h>
+#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 #include <google/protobuf/message.h>
-#include <google/protobuf/messagext.h>
 #include <google/protobuf/text_format.h>
 
 #include <util/generic/string.h>
@@ -14,11 +15,13 @@
 #include <util/string/cast.h>
 #include <util/stream/mem.h>
 
+#include <limits>
+
 namespace NProtoBuf {
 
     class TEnumIdValuePrinter : public google::protobuf::TextFormat::FastFieldValuePrinter {
     public:
-        void PrintEnum(int32 val, const TString& /*name*/, google::protobuf::TextFormat::BaseTextGenerator* generator) const override {
+        void PrintEnum(int32 val, const TProtoStringType& /*name*/, google::protobuf::TextFormat::BaseTextGenerator* generator) const override {
             generator->PrintString(ToString(val));
         }
     };
@@ -39,7 +42,7 @@ namespace NProtoBuf {
     }
 
     void SerializeToBase64String(const Message& m, TString& dataBase64) {
-        TString rawData;
+        TProtoStringType rawData;
         if (!m.SerializeToString(&rawData)) {
             ythrow yexception() << "can't serialize " << m.GetTypeName();
         }
@@ -66,9 +69,13 @@ namespace NProtoBuf {
         TextFormat::Printer printer;
         printer.SetSingleLineMode(true);
         printer.SetUseUtf8StringEscaping(true);
-        TString result;
+        TProtoStringType result;
         printer.PrintToString(message, &result);
-        return result;
+        if constexpr (std::is_same_v<TProtoStringType, TString>) {
+            return result;
+        } else {
+            return TString{result};
+        }
     }
 
     bool MergePartialFromString(NProtoBuf::Message& m, const TStringBuf serializedProtoMessage) {
@@ -123,16 +130,16 @@ int operator&(NProtoBuf::Message& m, IBinSaver& f) {
     TStringStream ss;
     if (f.IsReading()) {
         f.Add(0, &ss.Str());
-        m.ParseFromArcadiaStream(&ss);
+        NProtoBufUtil::ParseFromArcadiaStream(m, &ss);
     } else {
-        m.SerializeToArcadiaStream(&ss);
+        NProtoBufUtil::SerializeToArcadiaStream(m, &ss);
         f.Add(0, &ss.Str());
     }
     return 0;
 }
 
 void SerializeToTextFormat(const NProtoBuf::Message& m, IOutputStream& out) {
-    NProtoBuf::io::TCopyingOutputStreamAdaptor adaptor(&out);
+    NProtoBufUtil::TCopyingOutputStreamAdaptor adaptor(&out);
 
     if (!NProtoBuf::TextFormat::Print(m, &adaptor) || !adaptor.Flush()) {
         ythrow yexception() << "SerializeToTextFormat failed on Print";
@@ -149,7 +156,7 @@ void SerializeToTextFormat(const NProtoBuf::Message& m, const TString& fileName)
 void SerializeToTextFormatWithEnumId(const NProtoBuf::Message& m, IOutputStream& out) {
     google::protobuf::TextFormat::Printer printer;
     printer.SetDefaultFieldValuePrinter(new NProtoBuf::TEnumIdValuePrinter());
-    NProtoBuf::io::TCopyingOutputStreamAdaptor adaptor(&out);
+    NProtoBufUtil::TCopyingOutputStreamAdaptor adaptor(&out);
 
     if (!printer.Print(m, &adaptor) || !adaptor.Flush()) {
          ythrow yexception() << "SerializeToTextFormatWithEnumId failed on Print";
@@ -161,11 +168,23 @@ void SerializeToTextFormatPretty(const NProtoBuf::Message& m, IOutputStream& out
     printer.SetUseUtf8StringEscaping(true);
     printer.SetUseShortRepeatedPrimitives(true);
 
-    NProtoBuf::io::TCopyingOutputStreamAdaptor adaptor(&out);
+    NProtoBufUtil::TCopyingOutputStreamAdaptor adaptor(&out);
 
     if (!printer.Print(m, &adaptor) || !adaptor.Flush()) {
          ythrow yexception() << "SerializeToTextFormatPretty failed on Print";
     }
+}
+
+TString SerializeToTextFormatString(const NProtoBuf::Message& m, const ESerializeToTextFormatOptions options) {
+    google::protobuf::TextFormat::Printer printer;
+    printer.SetHideUnknownFields(!options.HasFlag(ESerializeToTextFormatOption::PrintUnknownFields));
+    printer.SetExpandAny(options.HasFlag(ESerializeToTextFormatOption::ExpandAny));
+
+    TString result;
+    if (!printer.PrintToString(m, &result)) {
+        ythrow yexception() << "SerializeToTextFormatString failed on Print";
+    }
+    return result;
 }
 
 static void ConfigureParser(const EParseFromTextFormatOptions options,
@@ -175,9 +194,8 @@ static void ConfigureParser(const EParseFromTextFormatOptions options,
     }
 }
 
-void ParseFromTextFormat(IInputStream& in, NProtoBuf::Message& m,
-                         const EParseFromTextFormatOptions options, IOutputStream* warningStream) {
-    NProtoBuf::io::TCopyingInputStreamAdaptor adaptor(&in);
+static void ParseTextFormat(NProtoBuf::io::ZeroCopyInputStream& input, NProtoBuf::Message& m,
+                            const EParseFromTextFormatOptions options, IOutputStream* warningStream) {
     NProtoBuf::TextFormat::Parser p;
     ConfigureParser(options, p);
 
@@ -186,11 +204,17 @@ void ParseFromTextFormat(IInputStream& in, NProtoBuf::Message& m,
     errorCollector = MakeHolder<TErrorCollector>(m, &errorLog, warningStream);
     p.RecordErrorsTo(errorCollector.Get());
 
-    if (!p.Parse(&adaptor, &m)) {
+    if (!p.Parse(&input, &m)) {
         // remove everything that may have been read
         m.Clear();
         ythrow yexception() << errorLog.Str();
     }
+}
+
+void ParseFromTextFormat(IInputStream& in, NProtoBuf::Message& m,
+                         const EParseFromTextFormatOptions options, IOutputStream* warningStream) {
+    NProtoBufUtil::TCopyingInputStreamAdaptor adaptor(&in);
+    ParseTextFormat(adaptor, m, options, warningStream);
 }
 
 void ParseFromTextFormat(const TString& fileName, NProtoBuf::Message& m,
@@ -225,7 +249,7 @@ bool TryParseFromTextFormat(IInputStream& in, NProtoBuf::Message& m,
 
 void MergeFromTextFormat(IInputStream& in, NProtoBuf::Message& m,
                          const EParseFromTextFormatOptions options) {
-    NProtoBuf::io::TCopyingInputStreamAdaptor adaptor(&in);
+    NProtoBufUtil::TCopyingInputStreamAdaptor adaptor(&in);
     NProtoBuf::TextFormat::Parser p;
     ConfigureParser(options, p);
     if (!p.Merge(&adaptor, &m)) {
@@ -266,12 +290,20 @@ bool TryMergeFromTextFormat(IInputStream& in, NProtoBuf::Message& m,
 
 void ParseTextFormatFromString(TStringBuf in, NProtoBuf::Message& m,
                                const EParseFromTextFormatOptions options, IOutputStream* warningStream) {
-    TMemoryInput inS(in);
-    return ParseFromTextFormat(inS, m, options, warningStream);
+    if (in.size() > std::numeric_limits<int>::max()) {
+        TMemoryInput stream(in);
+        return ParseFromTextFormat(stream, m, options, warningStream);
+    }
+    NProtoBuf::io::ArrayInputStream input(in.data(), static_cast<int>(in.size()));
+    ParseTextFormat(input, m, options, warningStream);
 }
 
 bool TryParseTextFormatFromString(TStringBuf in, NProtoBuf::Message& m, const EParseFromTextFormatOptions options,
                                   IOutputStream* warningStream) {
-    TMemoryInput inS(in);
-    return TryParseFromTextFormat(inS, m, options, warningStream);
+    try {
+        ParseTextFormatFromString(in, m, options, warningStream);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
 }

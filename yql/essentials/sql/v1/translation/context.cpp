@@ -1,5 +1,7 @@
 #include "context.h"
 
+#include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
+
 #include <yql/essentials/sql/v1/proto_parser/reflection.h>
 
 #include <yql/essentials/core/langver/feature.gen.h>
@@ -55,6 +57,7 @@ THashMap<TStringBuf, TPragmaField> CTX_PRAGMA_FIELDS = {
     {"RotateJoinTree", &TContext::RotateJoinTree},
     {"DqEngineEnable", &TContext::DqEngineEnable},
     {"DqEngineForce", &TContext::DqEngineForce},
+    {"EvaluateExprCache", &TContext::EvaluateExprCache},
     {"RegexUseRe2", &TContext::PragmaRegexUseRe2},
     {"OrderedColumns", &TContext::OrderedColumns},
     {"DeriveColumnOrder", &TContext::DeriveColumnOrder},
@@ -79,10 +82,12 @@ THashMap<TStringBuf, TPragmaField> CTX_PRAGMA_FIELDS = {
     {"DistinctOverKeys", &TContext::DistinctOverKeys},
     {"GroupByExprAfterWhere", &TContext::GroupByExprAfterWhere},
     {"FailOnGroupByExprOverride", &TContext::FailOnGroupByExprOverride},
+    {"RespectWarnPolicyForUnusedSqlHints", &TContext::RespectWarnPolicyForUnusedSqlHints},
     {"OptimizeSimpleILIKE", &TContext::OptimizeSimpleIlike},
     {"DebugPositions", &TContext::DebugPositions},
     {"ExceptIntersectBefore202503", &TContext::ExceptIntersectBefore202503},
     {"WindowNewPipeline", &TContext::WindowNewPipeline},
+    {"RuntimeUserAttrs", &TContext::RuntimeUserAttrs},
 };
 
 using TPragmaMaybeField = TMaybe<bool> TContext::*;
@@ -95,15 +100,43 @@ THashMap<TStringBuf, TPragmaMaybeField> CTX_PRAGMA_MAYBE_FIELDS = {
     {"DirectRowDependsOn", &TContext::DirectRowDependsOn},
 };
 
+// Simple translation flags consumed outside of CTX_PRAGMA_FIELDS /
+// CTX_PRAGMA_MAYBE_FIELDS (e.g. in node.cpp / sql.cpp / sql_query.cpp) but
+// still valid as `TTranslationSettings::Flags` entries. Used to recognize
+// known flags when strict config validation is enabled.
+const THashSet<TStringBuf> KNOWN_SIMPLE_FLAGS = {
+    "AutoYqlSelect",
+    "ForceYqlSelect",
+    "AnsiOrderByLimitInUnionAll",
+};
+
 } // namespace
+
+bool IsKnownSimpleFlag(TStringBuf flag) {
+    if (CTX_PRAGMA_FIELDS.contains(flag) || CTX_PRAGMA_MAYBE_FIELDS.contains(flag)) {
+        return true;
+    }
+    if (KNOWN_SIMPLE_FLAGS.contains(flag)) {
+        return true;
+    }
+    TStringBuf stripped = flag;
+    if (stripped.SkipPrefix("Disable")) {
+        if (CTX_PRAGMA_FIELDS.contains(stripped) || CTX_PRAGMA_MAYBE_FIELDS.contains(stripped)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 TContext::TContext(TLexers lexers, TParsers parsers,
                    const NSQLTranslation::TTranslationSettings& settings,
                    NSQLTranslation::TSQLHints hints,
+                   const NSQLTranslation::TParsedTokenList& tokens,
                    TIssues& issues,
                    TString query)
     : Lexers(std::move(lexers))
     , Parsers(std::move(parsers))
+    , Tokens_(tokens)
     , ClusterMapping_(settings.ClusterMapping)
     , PathPrefix_(settings.PathPrefix)
     , ClusterPathPrefixes_(settings.ClusterPathPrefixes)
@@ -119,15 +152,17 @@ TContext::TContext(TLexers lexers, TParsers parsers,
     , WarningPolicy(settings.IsReplay)
     , BlockEngineEnable(Settings.BlockDefaultAuto->Allow())
 {
-    if (settings.LangVer >= NYql::NFeature::GroupByExprAfterWhere.MinLangVer) {
+    StrictSqlPragmaArgsValidation = IsAvailable(NYql::NFeature::StrictSqlPragmaArgsValidation);
+
+    if (IsAvailable(NYql::NFeature::GroupByExprAfterWhere)) {
         GroupByExprAfterWhere = true;
     }
 
-    if (settings.LangVer >= NYql::NFeature::PersistableFlattenAndAggrExprs.MinLangVer) {
+    if (IsAvailable(NYql::NFeature::PersistableFlattenAndAggrExprs)) {
         FlattenAndAggrExprsPersistence = EFlattenAndAggrExprsPersistence::Auto;
     }
 
-    if (settings.LangVer > NYql::NFeature::LegacyNotNull.MaxLangVer) {
+    if (!IsAvailable(NYql::NFeature::LegacyNotNull)) {
         DisableLegacyNotNull = true;
     }
 
@@ -162,6 +197,8 @@ TContext::TContext(TLexers lexers, TParsers parsers,
             this->*(*ptr) = value;
         } else if (ptrMaybe) {
             this->*(*ptrMaybe) = value;
+        } else if (settings.StrictConfigValidation && !IsKnownSimpleFlag(flag)) {
+            Error() << "Unknown SQL flag: " << flag;
         }
     }
     DiscoveryMode = (NSQLTranslation::ESqlMode::DISCOVERY == Settings.Mode);
@@ -174,8 +211,29 @@ TContext::~TContext()
     }
 }
 
+TString TContext::QueryText(const TTokenIndexRange& range, TQueryTextOptions options) const {
+    return NSQLTranslationV1::QueryText(Tokens_, range, options);
+}
+
+TString TContext::ContextRecreationQuery() const {
+    return ContextRecreationQueryText(Tokens_, ForAllStatementsParts);
+}
+
 const NYql::TPosition& TContext::Pos() const {
     return Position_;
+}
+
+const TString& TContext::Token(const NSQLv1Generated::TToken& token) {
+    Position_.Row = token.GetLine();
+    Position_.Column = token.GetColumn() + 1;
+    return token.GetValue();
+}
+
+TPosition TContext::TokenPosition(const NSQLv1Generated::TToken& token) {
+    TPosition pos = Position_;
+    pos.Row = token.GetLine();
+    pos.Column = token.GetColumn() + 1;
+    return pos;
 }
 
 TString TContext::MakeName(const TString& name) {
@@ -391,7 +449,7 @@ bool TContext::IsDynamicCluster(const TDeferredAtom& cluster) const {
 
 bool TContext::SetPathPrefix(const TString& value, TMaybe<TString> arg) {
     if (arg.Defined()) {
-        if (*arg == YtProviderName || *arg == KikimrProviderName || *arg == RtmrProviderName)
+        if (*arg == YtProviderName || *arg == KikimrProviderName)
         {
             ProviderPathPrefixes_[*arg] = value;
             return true;
@@ -410,6 +468,22 @@ bool TContext::SetPathPrefix(const TString& value, TMaybe<TString> arg) {
     }
 
     return true;
+}
+
+void TContext::SetRelativePathPrefix(const TString& value) {
+    PathPrefix_ = BuildTablePath(Settings.PathPrefix, value);
+    ProviderPathPrefixes_.clear();
+    ClusterPathPrefixes_ = Settings.ClusterPathPrefixes;
+    for (auto& [cluster, prefix] : ClusterPathPrefixes_) {
+        if (prefix) {
+            prefix = BuildTablePath(prefix, value);
+        }
+    }
+}
+
+void TContext::ResetRelativePathPrefix() {
+    PathPrefix_ = Settings.PathPrefix;
+    ClusterPathPrefixes_ = Settings.ClusterPathPrefixes;
 }
 
 TNodePtr TContext::GetPrefixedPath(const TString& service, const TDeferredAtom& cluster, const TDeferredAtom& path) {
@@ -588,7 +662,7 @@ bool TContext::UseUnordered(const TTableRef& table) const {
     return YtProviderName == table.Service;
 }
 
-TScopedStatePtr TContext::CreateScopedState() const {
+TScopedStatePtr TContext::CreateScopedState() {
     auto state = MakeIntrusive<TScopedState>();
     state->UnicodeLiterals = Settings.UnicodeLiterals;
 
@@ -596,8 +670,11 @@ TScopedStatePtr TContext::CreateScopedState() const {
         state->CurrCluster = TDeferredAtom({}, Settings.DefaultCluster);
 
         const auto provider = GetClusterProvider(Settings.DefaultCluster);
-        YQL_ENSURE(provider);
-        state->CurrService = *provider;
+        if (provider) {
+            state->CurrService = *provider;
+        } else {
+            Error() << "Unknown default cluster: " << Settings.DefaultCluster;
+        }
     }
 
     return state;

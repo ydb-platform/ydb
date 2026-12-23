@@ -4,6 +4,7 @@
 #include <ydb/core/persqueue/events/internal.h>
 
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
@@ -14,14 +15,10 @@ namespace NKikimr::NPQ::NBatching {
 struct TReadProcessingContext {
     TString User;
     ui32 PartitionId = 0;
-    ui64 Destination = 0;
     ui64 Offset = 0;
     ui32 Count = std::numeric_limits<ui32>::max();
     ui64 LastOffset = 0;
-    ui16 PartNo = 0;
-    ui64 Size = 0;
-    bool IsInternal = false;
-    NActors::TActorId ReplyTo;
+    THashSet<i32> SupportedBatchCodecs;
     NActors::TActorId ResponseActor;
     THolder<NActors::IEventBase> Event;
 };
@@ -73,6 +70,8 @@ public:
     TBatchProcessor(ui64 tabletId, const NActors::TActorId& tabletActorId);
 
     void Bootstrap(const NActors::TActorContext& ctx);
+
+    TStructuredMessage BuildLogPrefix() const override;
 
     void Handle(TEvProcessBatch::TPtr& ev, const NActors::TActorContext& ctx);
     void Handle(TEvProcessBatchKeys::TPtr& ev, const NActors::TActorContext& ctx);

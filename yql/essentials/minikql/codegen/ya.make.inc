@@ -1,3 +1,6 @@
+ENABLE(TIDY_ALLOW_GENERATED)
+SET(TIDY_HEADER_FILTER "${ARCADIA_ROOT}/yql/essentials/minikql/codegen/")
+
 ADDINCL(
     ${ARCADIA_BUILD_ROOT}/${MODDIR}
     yql/essentials/minikql/codegen
@@ -23,6 +26,7 @@ COPY_FILE(
         llvm/Passes/PassBuilder.h
         llvm-c/Disassembler.h
         llvm/TargetParser/Host.h
+        llvm/Target/TargetMachine.h
         llvm/Support/ManagedStatic.h
         llvm/Support/SourceMgr.h
         llvm/Support/TargetSelect.h

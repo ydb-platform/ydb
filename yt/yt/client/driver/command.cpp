@@ -21,7 +21,7 @@ void ProduceOutput(
     const std::function<void(IYsonConsumer*)>& producer)
 {
     TStringStream stream;
-    TYsonWriter writer(&stream, EYsonFormat::Binary);
+    TBufferedYsonWriter writer(&stream, EYsonFormat::Binary);
     producer(&writer);
     writer.Flush();
     context->ProduceOutputValue(TYsonString(stream.Str()));
@@ -71,7 +71,7 @@ void TCommandBase::Execute(ICommandContextPtr context)
 {
     const auto& request = context->Request();
     Logger
-        .AddTag("RequestId", request.Id, "%" PRIx64)
+        .AddTagFormat("RequestId", "%" PRIx64, request.Id)
         .AddTag("User", request.AuthenticatedUser);
     Deserialize(*this, request.Parameters);
 

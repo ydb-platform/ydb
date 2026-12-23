@@ -9,6 +9,7 @@
 #include <ydb/core/tx/columnshard/engines/scheme/index_info.h>
 #include <ydb/core/tx/columnshard/engines/writer/buffer/events.h>
 #include <ydb/core/tx/columnshard/engines/writer/indexed_blob_constructor.h>
+#include <ydb/core/tx/columnshard/tracing/write_orbit.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
 
@@ -45,14 +46,19 @@ private:
     std::vector<TInsertPortion> Portions;
     std::vector<NColumnShard::TWriteResult> WriteResults;
     TActorId DstActor;
+    ui64 BlobBytes = 0;
+    TMonotonic BsWriteStart;
 
     void DoOnReadyResult(const NActors::TActorContext& ctx, const NColumnShard::TBlobPutResult::TPtr& putResult) override {
         std::vector<NColumnShard::TInsertedPortion> portions;
         for (auto&& i : Portions) {
             portions.emplace_back(i.ExtractPortion());
         }
-        if (putResult->GetPutStatus() != NKikimrProto::OK) {
-            for (auto&& i : WriteResults) {
+        const bool success = putResult->GetPutStatus() == NKikimrProto::OK;
+        const TDuration bsDuration = TMonotonic::Now() - BsWriteStart;
+        for (auto&& i : WriteResults) {
+            NColumnShard::TrackWriteToBlobStorage(i.GetWriteMeta(), bsDuration, BlobBytes, success);
+            if (!success) {
                 i.SetErrorMessage("cannot put blobs: " + ::ToString(putResult->GetPutStatus()), true);
             }
         }
@@ -63,6 +69,10 @@ private:
     }
 
     virtual void DoOnStartSending() override {
+        BsWriteStart = TMonotonic::Now();
+        for (auto&& i : WriteResults) {
+            NColumnShard::TrackWriteToBlobStorageStart(i.GetWriteMeta(), BlobBytes);
+        }
     }
 
 public:
@@ -75,6 +85,7 @@ public:
     {
         for (auto&& p : Portions) {
             for (auto&& b : p.MutablePortion().MutableBlobs()) {
+                BlobBytes += b.GetResultBlob().size();
                 auto& task = AddWriteTask(TBlobWriteInfo::BuildWriteTask(b.GetResultBlob(), action));
                 b.RegisterBlobId(p.MutablePortion(), task.GetBlobId());
             }
@@ -86,6 +97,7 @@ class TSliceToMerge {
 private:
     YDB_READONLY_DEF(std::vector<NArrow::TContainerWithIndexes<arrow::RecordBatch>>, Batches);
     std::vector<ui64> SequentialWriteId;
+    std::vector<std::shared_ptr<NEvWrite::TWriteMeta>> WriteMetas;
     const TInternalPathId PathId;
     const NEvWrite::EModificationType ModificationType;
 
@@ -102,6 +114,7 @@ public:
         }
         Batches.emplace_back(rb);
         SequentialWriteId.emplace_back(data->GetWriteMeta().GetWriteId());
+        WriteMetas.emplace_back(data->GetWriteMetaPtr());
     }
 
     [[nodiscard]] TConclusionStatus Finalize(
@@ -110,8 +123,13 @@ public:
             return TConclusionStatus::Success();
         }
         if (Batches.size() == 1) {
+            ISnapshotSchema::TWriteBlobPrepareStats prepareStats;
             auto portionConclusion = context.GetActualSchema()->PrepareForWrite(context.GetActualSchema(), PathId,
-                Batches.front().GetContainer(), ModificationType, context.GetStoragesManager(), context.GetSplitterCounters());
+                Batches.front().GetContainer(), ModificationType, context.GetStoragesManager(), context.GetSplitterCounters(), &prepareStats);
+            for (auto&& meta : WriteMetas) {
+                NColumnShard::TrackWritePrepareBlobs(
+                    *meta, prepareStats.DataDuration, prepareStats.DataBytes, prepareStats.IndexDuration, prepareStats.IndexBytes);
+            }
             if (portionConclusion.IsFail()) {
                 YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD, "",
                     {"event", "cannot prepare for write"},
@@ -136,7 +154,7 @@ public:
                 } else {
                     gContainer = std::make_shared<NArrow::TGeneralContainer>(i->num_rows());
                     auto itBatchIndexes = i.GetColumnIndexes().begin();
-                    AFL_VERIFY(i.GetColumnIndexes().size() < indexes.size());
+                    YDB_LOG_VERIFY(i.GetColumnIndexes().size() < indexes.size());
                     for (auto itAllIndexes = indexes.begin(); itAllIndexes != indexes.end(); ++itAllIndexes) {
                         if (itBatchIndexes == i.GetColumnIndexes().end() || *itAllIndexes < *itBatchIndexes) {
                             auto defaultColumn = indexInfo.BuildDefaultColumn(*itAllIndexes, i->num_rows(), false);
@@ -149,7 +167,7 @@ public:
                             gContainer->AddField(context.GetActualSchema()->GetFieldByIndexVerified(*itAllIndexes), defaultColumn.DetachResult())
                                 .Validate();
                         } else {
-                            AFL_VERIFY(*itAllIndexes == *itBatchIndexes);
+                            YDB_LOG_VERIFY(*itAllIndexes == *itBatchIndexes);
                             gContainer
                                 ->AddField(context.GetActualSchema()->GetFieldByIndexVerified(*itAllIndexes),
                                     i->column(itBatchIndexes - i.GetColumnIndexes().begin()))
@@ -179,8 +197,13 @@ public:
             }
             NArrow::NMerger::TRecordBatchBuilder rbBuilder(dataSchema->fields(), recordsCountSum);
             stream.DrainAll(rbBuilder);
+            ISnapshotSchema::TWriteBlobPrepareStats prepareStats;
             auto portionConclusion = context.GetActualSchema()->PrepareForWrite(context.GetActualSchema(), PathId, rbBuilder.Finalize(),
-                ModificationType, context.GetStoragesManager(), context.GetSplitterCounters());
+                ModificationType, context.GetStoragesManager(), context.GetSplitterCounters(), &prepareStats);
+            for (auto&& meta : WriteMetas) {
+                NColumnShard::TrackWritePrepareBlobs(
+                    *meta, prepareStats.DataDuration, prepareStats.DataBytes, prepareStats.IndexDuration, prepareStats.IndexBytes);
+            }
             if (portionConclusion.IsFail()) {
                 YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD, "",
                     {"event", "cannot prepare for write"},
@@ -192,6 +215,27 @@ public:
         return TConclusionStatus::Success();
     }
 };
+
+void TBuildPackSlicesTask::ReplyError(const TString& message, const bool isInternal) {
+    std::vector<NColumnShard::TWriteResult> writeResults;
+    writeResults.reserve(WriteUnits.size());
+    for (const auto& unit : WriteUnits) {
+        unit.GetData()->GetWriteMetaPtr()->OnStage(NEvWrite::EWriteStage::PackSlicesError);
+        const ui32 recordsCount = unit.GetBatch()->num_rows();
+        // Failed writes do not need primary keys; avoid Arrow processing on the error path.
+        auto& result =
+            writeResults.emplace_back(unit.GetData()->GetWriteMetaPtr(), unit.GetData()->GetSize(), nullptr, !recordsCount, recordsCount);
+        result.SetErrorMessage(message, isInternal);
+    }
+    NColumnShard::TInsertedPortions pack(std::move(writeResults), std::vector<NColumnShard::TInsertedPortion>());
+    auto result = std::make_unique<NColumnShard::NPrivateEvents::NWrite::TEvWritePortionResult>(
+        NKikimrProto::EReplyStatus::ERROR, nullptr, std::move(pack));
+    TActorContext::AsActorContext().Send(Context.GetTabletActorId(), result.release());
+}
+
+void TBuildPackSlicesTask::DoOnCannotExecute(const TString& reason) {
+    ReplyError(reason, true);
+}
 
 void TBuildPackSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) {
     const YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE,
@@ -205,10 +249,12 @@ void TBuildPackSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) 
     std::vector<TSliceToMerge> slicesToMerge;
     slicesToMerge.resize(splitPositions.GetPointsCount() + 1, TSliceToMerge(PathId, ModificationType));
     std::vector<NColumnShard::TWriteResult> writeResults;
+    TString cancelWritingReason;
     for (auto&& unit : WriteUnits) {
         const auto& originalBatch = unit.GetBatch();
         if (originalBatch->num_rows() == 0) {
             unit.GetData()->GetWriteMetaPtr()->OnStage(NEvWrite::EWriteStage::PackSlicesReady);
+            NColumnShard::TrackWritePrepareBlobs(unit.GetData()->GetWriteMeta(), TDuration::Zero(), 0, TDuration::Zero(), 0);
             writeResults.emplace_back(unit.GetData()->GetWriteMetaPtr(), unit.GetData()->GetSize(), nullptr, true, 0);
             continue;
         }
@@ -217,8 +263,12 @@ void TBuildPackSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) 
         std::shared_ptr<arrow::RecordBatch> pkBatch =
             NArrow::TColumnOperator().Extract(originalBatch.GetContainer(), Context.GetActualSchema()->GetIndexInfo().GetPrimaryKey()->fields());
         writeResults.emplace_back(unit.GetData()->GetWriteMetaPtr(), unit.GetData()->GetSize(), pkBatch, false, originalBatch->num_rows());
+        if (batches.IsFail()) {
+            cancelWritingReason = batches.GetErrorMessage();
+            continue;
+        }
         ui32 idx = 0;
-        for (auto&& batch : batches) {
+        for (auto&& batch : *batches) {
             if (!!batch) {
                 slicesToMerge[idx].Add(originalBatch.BuildWithAnotherContainer(batch), unit.GetData());
             }
@@ -226,12 +276,11 @@ void TBuildPackSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) 
         }
     }
     std::vector<TPortionWriteController::TInsertPortion> portionsToWrite;
-    TString cancelWritingReason;
     if (!Context.IsActive()) {
         YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
             {"event", "abort_execution"});
         cancelWritingReason = "execution aborted";
-    } else {
+    } else if (!cancelWritingReason) {
         for (auto&& i : slicesToMerge) {
             auto conclusion = i.Finalize(Context, portionsToWrite);
             if (conclusion.IsFail()) {
@@ -258,16 +307,7 @@ void TBuildPackSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) 
             TActorContext::AsActorContext().Register(NColumnShard::CreateWriteActor(TabletId, writeController, TInstant::Max()));
         }
     } else {
-        for (auto&& unit : WriteUnits) {
-            unit.GetData()->GetWriteMetaPtr()->OnStage(NEvWrite::EWriteStage::PackSlicesError);
-        }
-        for (auto&& i : writeResults) {
-            i.SetErrorMessage(cancelWritingReason, false);
-        }
-        NColumnShard::TInsertedPortions pack(std::move(writeResults), std::vector<NColumnShard::TInsertedPortion>());
-        auto result = std::make_unique<NColumnShard::NPrivateEvents::NWrite::TEvWritePortionResult>(
-            NKikimrProto::EReplyStatus::ERROR, nullptr, std::move(pack));
-        TActorContext::AsActorContext().Send(Context.GetTabletActorId(), result.release());
+        ReplyError(cancelWritingReason, false);
     }
 }
 }   // namespace NKikimr::NOlap::NWritingPortions

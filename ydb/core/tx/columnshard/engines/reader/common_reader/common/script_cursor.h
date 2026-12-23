@@ -1,6 +1,10 @@
 #pragma once
 #include "script.h"
 
+namespace NKikimr::NOlap::NBlobOperations::NRead {
+class TCompositeReadBlobs;
+}
+
 namespace NKikimr::NOlap::NReader::NCommon {
 
 class TFetchingScriptCursor {
@@ -15,12 +19,14 @@ public:
         : CurrentStepIdx(index)
         , Script(script)
     {
-        AFL_VERIFY(!Script->IsFinished(CurrentStepIdx));
+        YDB_LOG_VERIFY(!Script->IsFinished(CurrentStepIdx));
     }
 
     const TString& GetName() const {
         return Script->GetStep(CurrentStepIdx)->GetName();
     }
+
+    void RecordReadBytes(const IDataSource& source, const NBlobOperations::NRead::TCompositeReadBlobs& blobs) const;
 
     TString GetPrevName() const {
         if (CurrentStepIdx > 0) {
@@ -45,14 +51,14 @@ public:
     }
 
     bool Next() {
-        AFL_VERIFY(StepStartInstant != TMonotonic::Zero());
+        YDB_LOG_VERIFY(StepStartInstant != TMonotonic::Zero());
         const auto now = TMonotonic::Now();
         Script->AddStepDuration(CurrentStepIdx, TDuration::Zero(), now - StepStartInstant);
         StepStartInstant = TMonotonic::Now();
         return !Script->IsFinished(++CurrentStepIdx);
     }
 
-    TConclusion<bool> Execute(const std::shared_ptr<IDataSource>& source);
+    TConclusion<TExecutionResult> Execute(IDataSource& source);
 };
 
 }   // namespace NKikimr::NOlap::NReader::NCommon

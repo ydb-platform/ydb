@@ -2,6 +2,8 @@
 #include "kqp_opt_peephole_rules.h"
 
 #include <ydb/core/kqp/common/kqp_yql.h>
+#include <ydb/core/kqp/common/kqp_expr_helpers.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/host/kqp_transform.h>
 #include <ydb/core/kqp/opt/kqp_opt_impl.h>
@@ -9,6 +11,7 @@
 #include <ydb/library/naming_conventions/naming_conventions.h>
 
 #include <yql/essentials/core/peephole_opt/yql_opt_peephole_physical.h>
+#include <yql/essentials/core/yql_expr_constraint.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_join.h>
@@ -18,24 +21,12 @@
 #include <yql/essentials/core/services/yql_transform_pipeline.h>
 #include <yql/essentials/providers/common/transform/yql_optimize.h>
 
+#include <library/cpp/yson/node/node_io.h>
+
 #include <util/generic/size_literals.h>
 #include <util/string/cast.h>
 
 namespace NKikimr::NKqp::NOpt {
-
-std::unordered_set<std::string_view> GetNonDeterministicFunctions() {
-    static const std::unordered_set<std::string_view> nonDeterministicFunctions = {
-        "RandomNumber",
-        "Random",
-        "RandomUuid",
-        "Now",
-        "CurrentUtcDate",
-        "CurrentUtcDatetime",
-        "CurrentUtcTimestamp"
-    };
-
-    return nonDeterministicFunctions;
-}
 
 namespace {
 
@@ -55,7 +46,7 @@ TStatus ReplaceNonDetFunctionsWithParams(TExprNode::TPtr& input, TExprContext& c
     auto status = OptimizeExpr(input, output, [paramBindings](const TExprNode::TPtr& node, TExprContext& ctx) -> TExprNode::TPtr {
         if (auto maybeCallable = TMaybeNode<TCallable>(node)) {
             auto callable = maybeCallable.Cast();
-            if (GetNonDeterministicFunctions().contains(callable.CallableName()) && callable.Ref().ChildrenSize() == 0) {
+            if (IsQueryBoundNonDeterministic(callable.Ref())) {
                 const auto paramName = TStringBuilder() << ParamNamePrefix
                     << NNaming::CamelToSnakeCase(TString(callable.CallableName()));
 
@@ -103,7 +94,9 @@ public:
         AddHandler(0, &TDqPhyCrossJoin::Match, HNDL(RewriteCrossJoin));
         AddHandler(0, &TDqPhyJoinDict::Match, HNDL(RewriteDictJoin));
         AddHandler(0, &TDqJoin::Match, HNDL(RewritePureJoin));
+        AddHandler(0, &TDqPhyHashJoin::Match, HNDL(ChooseHashJoin));
         AddHandler(0, &TDqPhyBlockHashJoin::Match, HNDL(RewriteBlockHashJoin));
+        AddHandler(0, &TDqPhyScalarHashJoin::Match, HNDL(RewriteScalarHashJoin));
         AddHandler(0, TOptimizeTransformerBase::Any(), HNDL(BuildWideReadTable));
         AddHandler(0, &TDqPhyLength::Match, HNDL(RewriteLength));
         AddHandler(0, &TKqpWriteConstraint::Match, HNDL(RewriteKqpWriteConstraint));
@@ -166,9 +159,21 @@ protected:
         return output;
     }
 
+    TMaybeNode<TExprBase> ChooseHashJoin(TExprBase node, TExprContext& ctx) {
+        TExprBase output = DqPeepholeChooseHashJoin(node, ctx);
+        DumpAppliedRule("ChooseHashJoin", node.Ptr(), output.Ptr(), ctx);
+        return output;
+    }
+
     TMaybeNode<TExprBase> RewriteBlockHashJoin(TExprBase node, TExprContext& ctx) {
         TExprBase output = DqPeepholeRewriteBlockHashJoin(node, ctx);
         DumpAppliedRule("RewriteBlockHashJoin", node.Ptr(), output.Ptr(), ctx);
+        return output;
+    }
+
+    TMaybeNode<TExprBase> RewriteScalarHashJoin(TExprBase node, TExprContext& ctx) {
+        TExprBase output = DqPeepholeRewriteScalarHashJoin(node, ctx);
+        DumpAppliedRule("RewriteScalarHashJoin", node.Ptr(), output.Ptr(), ctx);
         return output;
     }
 
@@ -301,68 +306,6 @@ private:
     const bool WithFinalStageRules;
 };
 
-// Validate that infinite sources handled only by supported functions
-bool ValidateStreamingConstraintsInternal(const TExprNode::TPtr& node, TNodeMap<bool>& visitedNodes, bool& hasErrors, TExprContext& ctx) {
-    if (const auto [it, inserted] = visitedNodes.emplace(node.Get(), false); !inserted || hasErrors) {
-        return it->second;
-    }
-
-    bool isStreaming = node->GetConstraint<TStreamingConstraintNode>();
-
-    // Validate that all sub-nodes are not streaming
-    for (const auto& child : node->Children()) {
-        if (ValidateStreamingConstraintsInternal(child, visitedNodes, hasErrors, ctx)) {
-            isStreaming = true;
-        }
-        if (hasErrors) {
-            break;
-        }
-    }
-
-    if (node->IsCallable() && !node->GetConstraint<TStreamingConstraintNode>() && isStreaming && !hasErrors) {
-        hasErrors = true;
-        YQL_CLOG(WARN, ProviderKqp) << "Found invalid streaming processing node: " << KqpExprToPrettyString(*node, ctx);
-        ctx.AddError(TIssue(ctx.GetPosition(node->Pos()), TStringBuilder() << "Unsupported callable for streaming processing: '" << node->Content() << "'"));
-    }
-
-    return visitedNodes[node.Get()] = isStreaming;
-}
-
-bool ValidateStreamingConstraints(ui64 txIdx, const TKqpPhysicalTx& tx, THashSet<std::pair<ui64, ui64>>& streamingTxResults, TExprContext& ctx) {
-    TNodeMap<bool> visitedNodes;
-    bool hasErrors = false;
-    ValidateStreamingConstraintsInternal(tx.Stages().Ptr(), visitedNodes, hasErrors, ctx);
-    ValidateStreamingConstraintsInternal(tx.Results().Ptr(), visitedNodes, hasErrors, ctx);
-
-    if (hasErrors) {
-        return false;
-    }
-
-    for (size_t i = 0; i < tx.Results().Size(); ++i) {
-        const auto it = visitedNodes.find(tx.Results().Item(i).Raw());
-        YQL_ENSURE(it != visitedNodes.end(), "Result " << i << " of tx " << txIdx << " is not visited during streaming constraints validation");
-        if (it->second) {
-            YQL_ENSURE(streamingTxResults.emplace(txIdx, i).second);
-        }
-    }
-
-    // Validate that streaming result bindings are not materializing into tx precomputes
-    for (const auto& binding : tx.ParamBindings()) {
-        const auto maybeTxBinding = binding.Binding().Maybe<TKqpTxResultBinding>();
-        if (!maybeTxBinding) {
-            continue;
-        }
-
-        const auto txBinding = maybeTxBinding.Cast();
-        if (streamingTxResults.contains(std::make_pair(FromString<ui64>(txBinding.TxIndex().Value()), FromString<ui64>(txBinding.ResultIndex().Value())))) {
-            ctx.AddError(TIssue(ctx.GetPosition(binding.Pos()), TStringBuilder() << "Streaming result binding " << binding.Name().Value() << " is materializing into tx precompute for transaction " << txIdx));
-            return false;
-        }
-    }
-
-    return true;
-}
-
 // Sort stages in topological order by their inputs, so that we optimize the ones without inputs first.
 TVector<TDqPhyStage> TopSortStages(const TDqPhyStageList& stages) {
     TVector<TDqPhyStage> topSortedStages;
@@ -458,6 +401,7 @@ TMaybeNode<TKqpPhysicalTx> PeepholeOptimize(const TKqpPhysicalTx& tx, TExprConte
 {
     THashMap<ui64 /*stage uid*/, TKqpProgram> programs;
     THashMap<TString, TKqpParamBinding> nonDetParamBindings;
+    const bool constraintsEnabled = config->_KqpYqlConstraintsTransformerEnabled.Get().GetOrElse(false);
 
     const auto topSortedStages = TopSortStages(tx.Stages());
     for (const auto& stage : topSortedStages) {
@@ -493,6 +437,11 @@ TMaybeNode<TKqpPhysicalTx> PeepholeOptimize(const TKqpPhysicalTx& tx, TExprConte
                 auto oldArg = stage.Program().Args().Arg(i);
                 auto newArg = TCoArgument(ctx.NewArgument(oldArg.Pos(), oldArg.Name()));
                 newArg.MutableRef().SetTypeAnn(oldArg.Ref().GetTypeAnn());
+
+                if (constraintsEnabled) {
+                    newArg.MutableRef().SetConstraints(oldArg.Ref().GetConstraintSet());
+                }
+
                 newArgs.emplace_back(newArg);
 
                 if (auto connection = stage.Inputs().Item(i).Maybe<TDqConnection>(); scalarHashShuffleCount <= 1 && connection &&
@@ -519,6 +468,7 @@ TMaybeNode<TKqpPhysicalTx> PeepholeOptimize(const TKqpPhysicalTx& tx, TExprConte
                                 .Body(newBody)
                             .Build()
                             .ArgsType(inputProgram.ArgsType())
+                            .ArgsConstraints(inputProgram.ArgsConstraints())
                             .Done();
 
                         // Run the peephole optimization on new program again to update type annotations.
@@ -537,6 +487,10 @@ TMaybeNode<TKqpPhysicalTx> PeepholeOptimize(const TKqpPhysicalTx& tx, TExprConte
 
                     // Update the type annotation for an argument with return value of the input program.
                     newArg.MutableRef().SetTypeAnn(programs.at(stageUid).Lambda().Body().Ref().GetTypeAnn());
+
+                    if (constraintsEnabled) {
+                        newArg.MutableRef().SetConstraints(programs.at(stageUid).Lambda().Body().Ref().GetConstraintSet());
+                    }
                 } else {
                     argsMap.emplace(oldArg.Raw(), newArg.Ptr());
                 }
@@ -547,6 +501,11 @@ TMaybeNode<TKqpPhysicalTx> PeepholeOptimize(const TKqpPhysicalTx& tx, TExprConte
                 auto newArg = TCoArgument(ctx.NewArgument(oldArg.Pos(), oldArg.Name()));
                 YQL_ENSURE(argsMap.emplace(oldArg.Raw(), newArg.Ptr()).second);
                 newArg.MutableRef().SetTypeAnn(oldArg.Ref().GetTypeAnn());
+
+                if (constraintsEnabled) {
+                    newArg.MutableRef().SetConstraints(oldArg.Ref().GetConstraintSet());
+                }
+
                 newArgs.emplace_back(newArg);
             }
         }
@@ -558,15 +517,33 @@ TMaybeNode<TKqpPhysicalTx> PeepholeOptimize(const TKqpPhysicalTx& tx, TExprConte
             .Done();
 
         TVector<const TTypeAnnotationNode*> argTypes;
+        argTypes.reserve(newArgs.size());
         for (const auto& arg : newArgs) {
             YQL_ENSURE(arg.Ref().GetTypeAnn());
             argTypes.push_back(arg.Ref().GetTypeAnn());
+        }
+
+        TMaybeNode<TCoAtomList> argsConstraints;
+
+        if (constraintsEnabled) {
+            TExprNode::TListType argConstraints;
+            argConstraints.reserve(newArgs.size());
+            for (const auto& arg : newArgs) {
+                argConstraints.push_back(ctx.NewAtom(
+                    stage.Pos(),
+                    NYT::NodeToYsonString(arg.Ref().GetConstraintSet().ToYson(), NYson::EYsonFormat::Text),
+                    TNodeFlags::MultilineContent
+                ));
+            }
+
+            argsConstraints = TCoAtomList(ctx.NewList(stage.Pos(), std::move(argConstraints)));
         }
 
         // TODO: get rid of TKqpProgram-callable (YQL-10078)
         auto program = Build<TKqpProgram>(ctx, stage.Pos())
             .Lambda(lambda)
             .ArgsType(ExpandType(stage.Pos(), *ctx.MakeType<TTupleExprType>(argTypes), ctx))
+            .ArgsConstraints(argsConstraints)
             .Done();
 
         TExprNode::TPtr newProgram;
@@ -677,8 +654,9 @@ private:
 
 class TKqpTxsPeepholeTransformer : public TSyncTransformerBase {
 public:
-    TKqpTxsPeepholeTransformer(TTypeAnnotationContext& typesCtx, TKikimrConfiguration::TPtr config)
-        : ValidateConstraints(config->_KqpYqlConstraintsTransformerEnabled.Get().GetOrElse(false) && config->OptValidateStreamingConstraints.Get().GetOrElse(true))
+    TKqpTxsPeepholeTransformer(TTypeAnnotationContext& typesCtx, TKikimrConfiguration::TPtr config, const TIntrusivePtr<TKqpOptimizeContext>& kqpCtx)
+        : KqpCtx(kqpCtx)
+        , ValidateConstraints(config->_KqpYqlConstraintsTransformerEnabled.Get().GetOrElse(false) && config->OptValidateStreamingConstraints.Get().GetOrElse(true))
     {
         TxTransformer = TTransformationPipeline(&typesCtx)
             .AddServiceTransformers()
@@ -730,25 +708,26 @@ private:
         TxTransformer->Rewind();
 
         auto expr = tx.Ptr();
+        for (IGraphTransformer::TStatus status = TStatus::Repeat; status != TStatus::Ok;) {
+            status = InstantTransform(*TxTransformer, expr, ctx);
 
-        while (true) {
-            auto status = InstantTransform(*TxTransformer, expr, ctx);
+            if (ValidateConstraints && status == TStatus::Ok) {
+                status = KqpBuildStreamingFlow(txIdx, TKqpPhysicalTx(expr), expr, streamingTxResults, *KqpCtx->Config, *KqpCtx->Tables, KqpCtx->Cluster, KqpCtx->UserRequestContext.Get(), ctx);
+
+                if (status == TStatus::Repeat) {
+                    TxTransformer->Rewind();
+                }
+            }
+
             if (status == TStatus::Error) {
                 return {};
             }
-            if (status == TStatus::Ok) {
-                break;
-            }
         }
 
-        TKqpPhysicalTx physicalTx(expr);
-        if (ValidateConstraints && !ValidateStreamingConstraints(txIdx, physicalTx, streamingTxResults, ctx)) {
-            return {};
-        }
-
-        return physicalTx;
+        return TKqpPhysicalTx(expr);
     }
 
+    const TIntrusivePtr<TKqpOptimizeContext> KqpCtx;
     TAutoPtr<IGraphTransformer> TxTransformer;
     const bool ValidateConstraints = false;
 };
@@ -794,10 +773,13 @@ TAutoPtr<IGraphTransformer> CreateKqpTxPeepholeTransformer(
 
 TAutoPtr<IGraphTransformer> CreateKqpTxsPeepholeTransformer(
     TTypeAnnotationContext& typesCtx,
-    const TKikimrConfiguration::TPtr& config
+    const TKikimrConfiguration::TPtr& config,
+    const TIntrusivePtr<TKqpOptimizeContext>& kqpCtx
 )
 {
-    return new TKqpTxsPeepholeTransformer(typesCtx, config);
+    YQL_ENSURE(kqpCtx);
+    YQL_ENSURE(config);
+    return new TKqpTxsPeepholeTransformer(typesCtx, config, kqpCtx);
 }
 
 } // namespace NKikimr::NKqp::NOpt

@@ -28,7 +28,6 @@ using namespace NYson;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-static constexpr i64 ContextBufferSize = 7 * 128_KBs;
 static constexpr i64 ContextBufferCapacity = 1_MBs;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -60,7 +59,7 @@ TSchemalessFormatWriterBase::TSchemalessFormatWriterBase(
         TabletIndexId_ = NameTable_->GetIdOrRegisterName(TabletIndexColumnName);
     } catch (const std::exception& ex) {
         SetError(TError("Failed to add system columns to name table for a format writer")
-            << ex);
+            .With(ex));
     }
 }
 
@@ -117,7 +116,7 @@ TBlob TSchemalessFormatWriterBase::GetContext() const
 
 void TSchemalessFormatWriterBase::MaybeFlushBuffer(bool force)
 {
-    if (CurrentBuffer_.Size() > ContextBufferSize || (!EnableContextSaving_ && force)) {
+    if (CurrentBuffer_.Size() > RowBufferFlushThreshold || (!EnableContextSaving_ && force)) {
         DoFlushBuffer();
     }
 }
@@ -229,7 +228,7 @@ bool TSchemalessFormatWriterBase::CheckKeySwitch(TUnversionedRow row, bool isLas
         CurrentKey_ = row;
     } catch (const std::exception& ex) {
         // COMPAT(psushin): composite values are not comparable anymore.
-        THROW_ERROR_EXCEPTION("Cannot inject key switch into output stream") << ex;
+        THROW_ERROR_EXCEPTION("Cannot inject key switch into output stream").With(ex);
     }
 
     if (isLastRow && CurrentKey_) {

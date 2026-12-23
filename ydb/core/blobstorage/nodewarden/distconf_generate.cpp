@@ -1,10 +1,11 @@
 #include "distconf.h"
 #include "distconf_statestorage_config_generator.h"
 
+#include <ydb/core/blobstorage/base/pdisk_filter.h>
+#include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
 #include <ydb/core/mind/bscontroller/group_geometry_info.h>
 #include <ydb/library/yaml_config/yaml_config_helpers.h>
 #include <ydb/library/yaml_json/yaml_to_json.h>
-#include <library/cpp/streams/zstd/zstd.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
 
@@ -16,6 +17,11 @@ namespace NKikimr::NStorage {
             return "self-management is not enabled";
         }
         const auto& smConfig = config->GetSelfManagementConfig();
+        if (Cfg->BridgeConfig && std::ranges::none_of(Cfg->BridgeConfig->GetPiles(), [](const auto& pile) {
+                return pile.GetType() == NKikimrBridge::REGULAR;
+            })) {
+            return "a new bridged cluster requires a REGULAR pile for its initial primary";
+        }
 
         const bool noStaticGroup = !config->HasBlobStorageConfig() || // either no BlobStorageConfig section at all
             !config->GetBlobStorageConfig().HasServiceSet() || // or no ServiceSet in there
@@ -63,9 +69,13 @@ namespace NKikimr::NStorage {
 
                     const auto& piles = bridge->GetPiles();
                     for (int i = 0; i < piles.size(); ++i) {
+                        if (piles.Get(i).GetType() == NKikimrBridge::BACKUP) {
+                            continue; // provision-pile allocates its static group part
+                        }
                         prefix << "pile# " << i << ' ';
-                        allocateGroup(TBridgePileId::FromPileIndex(i), bridgeProxyGroupId);
-                        auto *pile = group->MutableBridgeGroupState()->AddPile();
+                        const auto pileId = TBridgePileId::FromPileIndex(i);
+                        allocateGroup(pileId, bridgeProxyGroupId);
+                        auto *pile = NBridge::AddGroupPile(group->MutableBridgeGroupState(), pileId);
                         groupId.CopyToProto(pile, &NKikimrBridge::TGroupState::TPile::SetGroupId);
                         pile->SetGroupGeneration(1);
                         pile->SetStage(NKikimrBridge::TGroupState::SYNCED);
@@ -99,26 +109,6 @@ namespace NKikimr::NStorage {
             return TStringBuilder() << "failed to update config yaml: " << *error;
         }
 
-        if (Cfg->StartupStorageYaml) {
-            ui64 storageVersion = 0;
-            try {
-                storageVersion = NYamlConfig::GetStorageMetadata(*Cfg->StartupStorageYaml).Version.value_or(0);
-            } catch (const std::exception& ex) {
-                return TStringBuilder() << "failed to parse initial storage YAML: " << ex.what();
-            }
-            if (storageVersion) {
-                return TStringBuilder() << "initial storage config version must be zero";
-            }
-
-            TString s;
-            if (TStringOutput output(s); true) {
-                TZstdCompress zstd(&output);
-                zstd << *Cfg->StartupStorageYaml;
-            }
-            config->SetCompressedStorageYaml(s);
-            config->SetExpectedStorageYamlVersion(storageVersion + 1);
-        }
-
         if (Cfg->DomainsConfig && Cfg->DomainsConfig->StateStorageSize() == 1) { // the StateStorage config is already defined explicitly, just migrate it
             const auto& ss = Cfg->DomainsConfig->GetStateStorage(0);
             config->MutableStateStorageConfig()->CopyFrom(ss);
@@ -149,12 +139,104 @@ namespace NKikimr::NStorage {
         return std::nullopt;
     }
 
+    namespace {
+
+        void AddBaseConfigToPlacementSnapshot(NBsController::TGroupMapper::TPlacementSnapshot& snapshot,
+                                              const NKikimrBlobStorage::TBaseConfig& config) {
+            for (const auto& group : config.GetGroup()) {
+                snapshot.Groups.push_back({
+                    .GroupId = group.GetGroupId(),
+                    .GroupGeneration = group.GetGroupGeneration(),
+                    .GroupSizeInUnits = group.GetGroupSizeInUnits(),
+                });
+            }
+            for (const auto& vslot : config.GetVSlot()) {
+                const auto& id = vslot.GetVSlotId();
+                auto& state = snapshot.VSlots.emplace_back();
+                state.VSlotId = NBsController::TVSlotId(id);
+                state.PDiskId = state.VSlotId.ComprisingPDiskId();
+                state.GroupId = vslot.GetGroupId();
+                state.GroupGeneration = vslot.GetGroupGeneration();
+                state.VDiskId = TVDiskIdShort(vslot.GetFailRealmIdx(), vslot.GetFailDomainIdx(), vslot.GetVDiskIdx());
+                state.Ready = vslot.GetStatus() == "READY";
+                state.Replicating = vslot.GetStatus() == "REPLICATING";
+                if (vslot.HasVDiskMetrics() && vslot.GetVDiskMetrics().HasAllocatedSize()) {
+                    state.AllocatedSize = static_cast<i64>(vslot.GetVDiskMetrics().GetAllocatedSize());
+                    state.SpaceUsed = state.AllocatedSize;
+                }
+            }
+        }
+
+        void AddServiceSetToPlacementSnapshot(NBsController::TGroupMapper::TPlacementSnapshot& snapshot,
+                                              const NKikimrBlobStorage::TNodeWardenServiceSet& serviceSet) {
+            THashMap<NBsController::TVSlotId, size_t> vslotIndices;
+            for (size_t i = 0; i < snapshot.VSlots.size(); ++i) {
+                vslotIndices.try_emplace(snapshot.VSlots[i].VSlotId, i);
+            }
+
+            for (const auto& vdisk : serviceSet.GetVDisks()) {
+                const TVDiskID vdiskId = VDiskIDFromVDiskID(vdisk.GetVDiskID());
+                const TVDiskIdShort shortVDiskId(vdiskId);
+                const auto& location = vdisk.GetVDiskLocation();
+                const NBsController::TPDiskId pdiskId(location.GetNodeID(), location.GetPDiskID());
+                const NBsController::TVSlotId vslotId(pdiskId, location.GetVDiskSlotID());
+                const bool occupiedByGroup = vdisk.GetEntityStatus() != NKikimrBlobStorage::EEntityStatus::DESTROY;
+
+                const auto [it, inserted] = vslotIndices.try_emplace(vslotId, snapshot.VSlots.size());
+                if (!inserted) {
+                    auto& state = snapshot.VSlots[it->second];
+                    state.OccupiedByGroup = occupiedByGroup;
+                    if (!occupiedByGroup) {
+                        state.Replicating = false;
+                    }
+                    if (state.GroupId != vdiskId.GroupID.GetRawId()
+                        || state.GroupGeneration != vdiskId.GroupGeneration
+                        || state.VDiskId != shortVDiskId) {
+                        state.GroupId = vdiskId.GroupID.GetRawId();
+                        state.GroupGeneration = vdiskId.GroupGeneration;
+                        state.VDiskId = shortVDiskId;
+                        state.Ready = true;
+                        state.Replicating = false;
+                        state.AllocatedSize.reset();
+                        state.SpaceUsed.reset();
+                    }
+                    continue;
+                }
+
+                snapshot.VSlots.push_back({
+                    .VSlotId = vslotId,
+                    .PDiskId = pdiskId,
+                    .GroupId = vdiskId.GroupID.GetRawId(),
+                    .GroupGeneration = vdiskId.GroupGeneration,
+                    .VDiskId = shortVDiskId,
+                    .OccupiedByGroup = occupiedByGroup,
+                    .Ready = true,
+                });
+            }
+        }
+
+    } // anonymous namespace
+
     void TDistributedConfigKeeper::AllocateStaticGroup(TAllocateStaticGroupParams params) {
         using TPDiskId = NBsController::TPDiskId;
 
         auto& config = *params.Config;
-        auto& replacedDisks = params.ReplacedDisks;
-        const auto& selfManagementConfig = config.GetSelfManagementConfig();
+        const auto& replacedDisks = params.ReplacedDisks;
+        auto selfManagementConfig = config.GetSelfManagementConfig();
+        const auto pileRegistry = GetConfigPileRegistry(config);
+        if (params.BridgePileId && pileRegistry && params.BridgePileId.GetPileIndex() < pileRegistry->PilesSize()) {
+            const auto& pileName = pileRegistry->GetPiles(params.BridgePileId.GetPileIndex()).GetName();
+            if (const auto *rule = FindStoragePoolPileOverride(config.GetBlobStorageConfig(), pileName, std::nullopt)) {
+                ApplyStoragePoolPileOverride(selfManagementConfig, *rule);
+                if (rule->HasErasureSpecies()) {
+                    TBlobStorageGroupType::EErasureSpecies species;
+                    if (!TBlobStorageGroupType::ParseErasureName(species, rule->GetErasureSpecies())) {
+                        throw TExConfigError() << "invalid static group pile override ErasureSpecies";
+                    }
+                    params.GroupType = TBlobStorageGroupType(species);
+                }
+            }
+        }
         const auto& selfHealAllowedNodes = selfManagementConfig.GetStaticGroupSelfHealAllowedNodes();
         NKikimrConfig::TBlobStorageConfig *bsConfig = config.MutableBlobStorageConfig();
         if (params.Reassignments) {
@@ -163,13 +245,9 @@ namespace NKikimr::NStorage {
 
         // build node location map
         THashMap<ui32, TNodeLocation> nodeLocations;
-        THashSet<ui32> allowedNodeIds;
         for (const auto& node : config.GetAllNodes()) {
             TNodeLocation location(node.GetLocation());
             nodeLocations.try_emplace(node.GetNodeId(), location);
-            if (params.BridgePileId == ResolveNodePileId(location)) {
-                allowedNodeIds.insert(node.GetNodeId());
-            }
         }
 
         // when restricting self-heal targets, only these node ids may host relocated vdisks
@@ -180,16 +258,11 @@ namespace NKikimr::NStorage {
 
         struct TPDiskInfo {
             NKikimrBlobStorage::TNodeWardenServiceSet::TPDisk Record;
-            ui32 UsedSlots = 0;
-            bool Usable = true;
-            bool Operational = false;
-            TString WhyUnusable;
-            i64 SpaceAvailable = 0;
-            bool AdjustSpaceAvailable = false;
+            NBsController::TGroupMapper::TPDiskState State;
         };
 
         struct TPDiskMapperSettings {
-            ui32 SlotCount = 0;
+            std::optional<ui32> ExpectedSlotCount;
             ui32 SlotSizeInUnits = 0;
             ui64 SlotSizeInBytes = 0;
             ui32 MaxSlots = 0;
@@ -197,10 +270,15 @@ namespace NKikimr::NStorage {
 
         THashMap<TPDiskId, TPDiskInfo> pdisks;
         THashMap<TPDiskId, TPDiskMapperSettings> pdiskMapperSettings;
+        THashMap<ui32, ui32> maxPDiskId;
+        THashMap<TPDiskId, ui32> maxVSlotId;
+        NBsController::TGroupMapper::TPlacementSnapshot placementSnapshot;
 
         auto applyPDiskConfig = [](TPDiskMapperSettings& settings, const NKikimrBlobStorage::TPDiskConfig& pdiskConfig) {
-            if (pdiskConfig.HasExpectedSlotCount()) {
-                settings.SlotCount = pdiskConfig.GetExpectedSlotCount();
+            // Treat a zero config count as unspecified, preserving the MaxSlots/default fallback.
+            // A present metrics count below overrides it, including an explicit zero.
+            if (pdiskConfig.GetExpectedSlotCount()) {
+                settings.ExpectedSlotCount = pdiskConfig.GetExpectedSlotCount();
             }
             if (pdiskConfig.HasSlotSizeInUnits()) {
                 settings.SlotSizeInUnits = pdiskConfig.GetSlotSizeInUnits();
@@ -213,13 +291,17 @@ namespace NKikimr::NStorage {
             }
         };
 
-        auto checkMatch = [&](NKikimrBlobStorage::EPDiskType type, bool sharedWithOs, bool readCentric, ui64 kind) {
+        auto checkMatch = [&](ui32 nodeId, NKikimrBlobStorage::EPDiskType type, bool sharedWithOs, bool readCentric, ui64 kind) {
             if (selfManagementConfig.HasPDiskType() && type == selfManagementConfig.GetPDiskType()) {
                 return true;
             }
             for (const auto& pdiskFilter : selfManagementConfig.GetPDiskFilter()) {
                 bool m = true;
                 for (const auto& p : pdiskFilter.GetProperty()) {
+                    if (HasUnknownPDiskFilterFields(p)) {
+                        m = false;
+                        break;
+                    }
                     bool pMatch = false;
                     switch (p.GetPropertyCase()) {
                         case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kType:
@@ -234,6 +316,14 @@ namespace NKikimr::NStorage {
                         case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kKind:
                             pMatch = p.GetKind() == kind;
                             break;
+                        case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kLocation: {
+                            if (!IsValidPDiskFilterLocation(p.GetLocation())) {
+                                throw TExConfigError() << "Location requires current string fields";
+                            }
+                            const auto it = nodeLocations.find(nodeId);
+                            pMatch = it != nodeLocations.end() && MatchPDiskLocation(it->second, TNodeLocation(p.GetLocation()));
+                            break;
+                        }
                         case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::PROPERTY_NOT_SET:
                             throw TExConfigError() << "invalid TPDiskFilter record";
                     }
@@ -250,6 +340,8 @@ namespace NKikimr::NStorage {
         };
 
         ui32 defaultMaxSlots = 16;
+        std::optional<NKikimrBlobStorage::TPDiskSpaceColor::E> pdiskSpaceColorBorder;
+        ui32 pdiskSpaceMarginPromille = 150;
 
         if (params.BaseConfig) {
             const auto& baseConfig = *params.BaseConfig;
@@ -259,9 +351,6 @@ namespace NKikimr::NStorage {
                     connectedNodes.insert(node.GetNodeId());
                 }
             }
-            std::optional<NKikimrBlobStorage::TPDiskSpaceColor::E> pdiskSpaceColorBorder;
-            ui32 pdiskSpaceMarginPromille = 150;
-
             if (baseConfig.HasSettings()) {
                 const auto& settings = baseConfig.GetSettings();
                 if (settings.DefaultMaxSlotsSize()) {
@@ -276,13 +365,18 @@ namespace NKikimr::NStorage {
             }
 
             for (const auto& pdisk : baseConfig.GetPDisk()) {
-                if (!checkMatch(pdisk.GetType(), pdisk.GetSharedWithOs(), pdisk.GetReadCentric(), pdisk.GetKind())) {
+                const TPDiskId pdiskId(pdisk.GetNodeId(), pdisk.GetPDiskId());
+                auto& maxId = maxPDiskId[pdiskId.NodeId];
+                maxId = Max(maxId, pdiskId.PDiskId);
+
+                if (!checkMatch(pdiskId.NodeId, pdisk.GetType(), pdisk.GetSharedWithOs(), pdisk.GetReadCentric(), pdisk.GetKind())) {
                     continue;
                 }
 
-                const TPDiskId pdiskId(pdisk.GetNodeId(), pdisk.GetPDiskId());
                 if (const auto [it, inserted] = pdisks.try_emplace(pdiskId); inserted) {
                     TPDiskInfo& pdiskInfo = it->second;
+                    auto& pdiskState = pdiskInfo.State;
+                    pdiskState.PDiskId = pdiskId;
                     auto& r = pdiskInfo.Record;
                     r.SetNodeID(pdiskId.NodeId);
                     r.SetPDiskID(pdiskId.PDiskId);
@@ -295,41 +389,32 @@ namespace NKikimr::NStorage {
                         applyPDiskConfig(pdiskMapperSettings[pdiskId], pdisk.GetPDiskConfig());
                     }
                     if (pdisk.GetExpectedSlotCount()) {
-                        pdiskMapperSettings[pdiskId].SlotCount = pdisk.GetExpectedSlotCount();
+                        pdiskMapperSettings[pdiskId].ExpectedSlotCount = pdisk.GetExpectedSlotCount();
                     }
                     if (pdisk.GetExpectedSlotSize()) {
                         pdiskMapperSettings[pdiskId].SlotSizeInBytes = pdisk.GetExpectedSlotSize();
                     }
-                    pdiskInfo.Operational = connectedNodes.contains(pdiskId.NodeId) && (!pdisk.HasPDiskMetrics() || !pdisk.GetPDiskMetrics().HasState() ||
-                                            pdisk.GetPDiskMetrics().GetState() == NKikimrBlobStorage::TPDiskState::Normal);
-
-                    // this 'usable' logic repeats the one in BS_CONTROLLER
-                    if (pdisk.GetDriveStatus() != NKikimrBlobStorage::EDriveStatus::ACTIVE) {
-                        pdiskInfo.Usable = false;
-                        pdiskInfo.WhyUnusable += 'S';
-                    }
-                    const bool usableInTermsOfDecommission =
-                        pdisk.GetDecommitStatus() == NKikimrBlobStorage::EDecommitStatus::DECOMMIT_NONE ||
-                        pdisk.GetDecommitStatus() == NKikimrBlobStorage::EDecommitStatus::DECOMMIT_REJECTED && !params.IsSelfHealReasonDecommit;
-                    if (!usableInTermsOfDecommission) {
-                        pdiskInfo.Usable = false;
-                        pdiskInfo.WhyUnusable += 'D';
+                    const auto *metrics = pdisk.HasPDiskMetrics() ? &pdisk.GetPDiskMetrics() : nullptr;
+                    pdiskState.Operational = NBsController::TGroupMapper::IsPDiskOperational(connectedNodes.contains(pdiskId.NodeId),
+                                                                                             metrics);
+                    pdiskState.DriveStatus = pdisk.GetDriveStatus();
+                    pdiskState.MaintenanceStatus = pdisk.GetMaintenanceStatus();
+                    pdiskState.DecommitStatus = pdisk.GetDecommitStatus();
+                    if (pdisk.HasDiskScope()) {
+                        pdiskState.DiskScope = pdisk.GetDiskScope();
+                        r.SetDiskScope(pdisk.GetDiskScope());
                     }
 
-                    if (!params.IgnoreVSlotQuotaCheck && pdiskInfo.Usable && pdisk.HasPDiskMetrics() && baseConfig.HasSettings()) {
-                        const auto& m = pdisk.GetPDiskMetrics();
+                    if (metrics) {
+                        const auto& m = *metrics;
+                        pdiskState.Space = NBsController::TGroupMapper::CapturePDiskSpace(m);
                         auto& settings = pdiskMapperSettings[pdiskId];
-                        if (settings.SlotSizeInBytes && m.HasSlotCount()) {
-                            settings.SlotCount = m.GetSlotCount();
+                        if (m.HasExpectedSlotCount()) {
+                            // A reported zero is a capacity limit, not a missing setting.
+                            settings.ExpectedSlotCount = m.GetExpectedSlotCount();
                         }
                         if (m.HasSlotSizeInUnits()) {
                             settings.SlotSizeInUnits = m.GetSlotSizeInUnits();
-                        }
-                        if (m.HasEnforcedDynamicSlotSize() && pdiskSpaceColorBorder >= NKikimrBlobStorage::TPDiskSpaceColor::YELLOW) {
-                            pdiskInfo.SpaceAvailable = m.GetEnforcedDynamicSlotSize() * (1000 - pdiskSpaceMarginPromille) / 1000;
-                        } else {
-                            pdiskInfo.SpaceAvailable = m.GetAvailableSize() - m.GetTotalSize() * pdiskSpaceMarginPromille / 1000;
-                            pdiskInfo.AdjustSpaceAvailable = true;
                         }
                     }
                 } else {
@@ -337,82 +422,60 @@ namespace NKikimr::NStorage {
                 }
             }
 
-            THashMap<ui32, ui64> maxGroupSlotSize;
-            for (const auto& vslot : baseConfig.GetVSlot()) {
-                if (vslot.HasVDiskMetrics()) {
-                    if (const auto& m = vslot.GetVDiskMetrics(); m.HasAllocatedSize()) {
-                        ui64& size = maxGroupSlotSize[vslot.GetGroupId()];
-                        size = Max(size, m.GetAllocatedSize());
-                    }
-                }
-            }
-
-            for (const auto& vslot : baseConfig.GetVSlot()) {
-                const auto& vslotId = vslot.GetVSlotId();
-                const TPDiskId pdiskId(vslotId.GetNodeId(), vslotId.GetPDiskId());
-                if (const auto it = pdisks.find(pdiskId); it != pdisks.end()) {
-                    TPDiskInfo& pdiskInfo = it->second;
-                    ++pdiskInfo.UsedSlots; // TODO(ydynnikov): account GroupSizeInUnits
-                    if (pdiskInfo.AdjustSpaceAvailable && vslot.GetStatus() != "READY" && vslot.HasVDiskMetrics()) {
-                        if (const auto& m = vslot.GetVDiskMetrics(); m.HasAllocatedSize()) {
-                            pdiskInfo.SpaceAvailable += m.GetAllocatedSize() - maxGroupSlotSize[vslot.GetGroupId()];
-                        }
-                    }
-                }
-            }
+            AddBaseConfigToPlacementSnapshot(placementSnapshot, baseConfig);
         }
 
         // then all existing drives from the current storage config; also extract group definition, if it exists
-        NBsController::TGroupMapper::TGroupDefinition groupDefinition;
-        NBsController::TGroupMapper::TGroupConstraintsDefinition targetDiskConstraints;
-        THashMap<ui32, ui32> maxPDiskId;
-        THashMap<TPDiskId, ui32> maxVSlotId;
+        TVector<NBsController::TGroupMapper::TVDiskPlacement> groupDisks;
+        bool existingGroup = false;
+        ui32 groupGeneration = 0;
         THashSet<TPDiskId> addedPDisks;
         THashMap<TVDiskIdShort, NKikimrBlobStorage::TVDiskLocation> vdiskLocations;
 
         if (bsConfig->HasServiceSet()) {
             const auto& ss = bsConfig->GetServiceSet();
 
-            std::vector<std::tuple<TPDiskId, i32>> usageIncr;
             THashSet<TPDiskId> requiredPDiskIds;
             THashSet<TPDiskId> replacedPDiskIds;
             std::optional<ui32> generation;
 
             for (const auto& group : ss.GetGroups()) {
                 if (TGroupId::FromProto(&group, &NKikimrBlobStorage::TGroupInfo::GetGroupID) == params.GroupId) {
+                    if (group.GetErasureSpecies() != params.GroupType.GetErasure()) {
+                        throw TExConfigError() << "can't change erasure of existing static group";
+                    }
+                    existingGroup = true;
+                    groupGeneration = group.GetGroupGeneration();
                     generation.emplace(group.GetGroupGeneration());
 
                     ui32 failRealmIdx = 0;
-                    Y_DEBUG_ABORT_UNLESS(groupDefinition.empty());
-                    groupDefinition.clear();
+                    Y_DEBUG_ABORT_UNLESS(groupDisks.empty());
 
                     for (const auto& r : group.GetRings()) {
                         ui32 failDomainIdx = 0;
-                        auto& grDefRealm = groupDefinition.emplace_back();
-                        auto& constraintsRealm = targetDiskConstraints.emplace_back();
 
                         for (const auto& fd : r.GetFailDomains()) {
                             ui32 vdiskIdx = 0;
-                            auto& grDefDomain = grDefRealm.emplace_back();
-                            auto& constraintsDomain = constraintsRealm.emplace_back();
 
                             for (const auto& v : fd.GetVDiskLocations()) {
                                 const TVDiskIdShort vdiskId(failRealmIdx, failDomainIdx, vdiskIdx);
 
                                 TPDiskId pdiskId(v.GetNodeID(), v.GetPDiskID());
                                 requiredPDiskIds.insert(pdiskId);
-                                auto& constraints = constraintsDomain.emplace_back();
+                                auto& disk = groupDisks.emplace_back();
+                                disk.VDiskId = vdiskId;
+                                disk.PDiskId = pdiskId;
 
                                 if (const auto it = replacedDisks.find(vdiskId); it != replacedDisks.end()) {
-                                    usageIncr.emplace_back(pdiskId, -1); // drop usage count of current PDisk
                                     replacedPDiskIds.insert(pdiskId);
-                                    const TPDiskId targetPDiskId = std::exchange(it->second, pdiskId);
-                                    pdiskId = {};
-                                    if (targetPDiskId != TPDiskId()) {
-                                        constraints.PDiskId = targetPDiskId;
+                                    if (it->second == TPDiskId()) {
+                                        disk.Reassignment = NBsController::TGroupMapper::TReplaceVDisk{
+                                            .RequireSameNode = params.UseSelfHealLocalPolicy,
+                                        };
+                                    } else {
+                                        disk.Reassignment = NBsController::TGroupMapper::TReplaceVDiskOnPDisk{it->second};
                                     }
                                 }
-                                grDefDomain.emplace_back(pdiskId);
 
                                 ++vdiskIdx;
                             }
@@ -424,10 +487,9 @@ namespace NKikimr::NStorage {
             }
 
             size_t numReplacedDisks = 0;
-            NBsController::TGroupMapper::Traverse(groupDefinition,
-                [&](TVDiskIdShort vdiskId, TPDiskId) {
-                    numReplacedDisks += replacedDisks.contains(vdiskId);
-                });
+            for (const auto& disk : groupDisks) {
+                numReplacedDisks += !std::holds_alternative<NBsController::TGroupMapper::TKeepVDisk>(disk.Reassignment);
+            }
             if (numReplacedDisks != replacedDisks.size()) {
                 throw TExConfigError() << "VDisk being replaced not found in group";
             }
@@ -450,9 +512,13 @@ namespace NKikimr::NStorage {
                 if ((params.AllowUnusableDisks && requiredPDiskIds.contains(pdiskId)) || replacedPDiskIds.contains(pdiskId)) {
                     if (const auto [it, inserted] = pdisks.try_emplace(pdiskId); inserted) {
                         TPDiskInfo& pdiskInfo = it->second;
+                        pdiskInfo.State.PDiskId = pdiskId;
                         pdiskInfo.Record.CopyFrom(pdisk);
-                        pdiskInfo.Usable = false;
-                        pdiskInfo.WhyUnusable += 'X';
+                        pdiskInfo.State.Usable = false;
+                        pdiskInfo.State.WhyUnusable += 'X';
+                        if (pdisk.HasDiskScope()) {
+                            pdiskInfo.State.DiskScope = pdisk.GetDiskScope();
+                        }
                         if (pdisk.HasPDiskConfig()) {
                             applyPDiskConfig(pdiskMapperSettings[pdiskId], pdisk.GetPDiskConfig());
                         }
@@ -465,25 +531,34 @@ namespace NKikimr::NStorage {
                 addedPDisks.insert(pdiskId);
             }
 
-            for (const auto& [pdiskId, incr] : usageIncr) {
-                if (const auto it = pdisks.find(pdiskId); it != pdisks.end()) {
-                    it->second.UsedSlots += incr; // TODO(ydynnikov): account GroupSizeInUnits
-                } else {
-                    throw TExConfigError() << "missing PDiskId from group";
-                }
-            }
+            AddServiceSetToPlacementSnapshot(placementSnapshot, ss);
+        }
 
-            for (const auto& vdisk : ss.GetVDisks()) {
-                const auto& loc = vdisk.GetVDiskLocation();
-                const TPDiskId pdiskId(loc.GetNodeID(), loc.GetPDiskID());
-                if (const auto it = pdisks.find(pdiskId); it != pdisks.end()) {
-                    ++it->second.UsedSlots; // TODO(ydynnikov): account GroupSizeInUnits
-                }
+        for (const auto& vslot : placementSnapshot.VSlots) {
+            maxVSlotId[vslot.PDiskId] = Max(maxVSlotId[vslot.PDiskId], vslot.VSlotId.VSlotId);
+        }
 
-                auto& m = maxVSlotId[pdiskId];
-                m = Max(m, loc.GetVDiskSlotID());
+        // static VDisks take slot ids below the ones BSC allocates from (its PDisks start with NextVSlotId of 1000), as
+        // BSC (of older versions) doesn't check VSlots of static VDisks, and VSlots of BSC being deleted are not even
+        // listed in base config; ids of the destroyed static VDisks are kept until they are slain; when static ids have
+        // already reached BSC's range, new ones go above every VSlot listed
+        static constexpr ui32 MinBscVSlotId = 1000;
+        THashMap<TPDiskId, ui32> maxStaticVSlotId;
+        if (bsConfig->HasServiceSet()) {
+            for (const auto& vdisk : bsConfig->GetServiceSet().GetVDisks()) {
+                const auto& location = vdisk.GetVDiskLocation();
+                auto& maxId = maxStaticVSlotId[TPDiskId(location.GetNodeID(), location.GetPDiskID())];
+                maxId = Max(maxId, location.GetVDiskSlotID());
             }
         }
+        auto allocateVSlotId = [&](TPDiskId pdiskId) {
+            ui32& id = maxStaticVSlotId[pdiskId];
+            if (++id >= MinBscVSlotId) {
+                id = Max(id, maxVSlotId[pdiskId] + 1);
+            }
+            maxVSlotId[pdiskId] = Max(maxVSlotId[pdiskId], id);
+            return id;
+        };
 
         // build PDisk locator map (nodeId:path -> pdiskId)
         THashSet<std::tuple<ui32, TString>> pdiskLocations;
@@ -497,10 +572,11 @@ namespace NKikimr::NStorage {
             if (pdiskLocations.contains(std::make_tuple(nodeId, drive.GetPath()))) {
                 return;
             }
-            if (checkMatch(drive.GetType(), drive.GetSharedWithOs(), drive.GetReadCentric(), drive.GetKind())) {
+            if (checkMatch(nodeId, drive.GetType(), drive.GetSharedWithOs(), drive.GetReadCentric(), drive.GetKind())) {
                 const TPDiskId pdiskId(nodeId, ++maxPDiskId[nodeId]);
                 if (const auto [it, inserted] = pdisks.try_emplace(pdiskId); inserted) {
                     TPDiskInfo& pdiskInfo = it->second;
+                    pdiskInfo.State.PDiskId = pdiskId;
                     auto& r = pdiskInfo.Record;
                     r.SetNodeID(pdiskId.NodeId);
                     r.SetPDiskID(pdiskId.PDiskId);
@@ -508,6 +584,10 @@ namespace NKikimr::NStorage {
                     r.SetPDiskGuid(RandomNumber<ui64>());
                     r.SetPDiskCategory(TPDiskCategory(static_cast<NPDisk::EDeviceType>(drive.GetType()),
                         drive.GetKind()));
+                    if (drive.HasDiskScope()) {
+                        pdiskInfo.State.DiskScope = drive.GetDiskScope();
+                        r.SetDiskScope(drive.GetDiskScope());
+                    }
                     if (drive.HasPDiskConfig()) {
                         r.MutablePDiskConfig()->CopyFrom(drive.GetPDiskConfig());
                         applyPDiskConfig(pdiskMapperSettings[pdiskId], drive.GetPDiskConfig());
@@ -519,10 +599,6 @@ namespace NKikimr::NStorage {
         };
         EnumerateConfigDrives(config, 0, processDrive, nullptr, true);
 
-        // group mapper
-        NBsController::TGroupGeometryInfo geom(params.GroupType.GetErasure(), selfManagementConfig.GetGeometry());
-        NBsController::TGroupMapper mapper(geom);
-
         for (const auto& [pdiskId, item] : pdisks) {
             const auto it = nodeLocations.find(pdiskId.NodeId);
             if (it == nodeLocations.end()) {
@@ -532,41 +608,58 @@ namespace NKikimr::NStorage {
             const auto settingsIt = pdiskMapperSettings.find(pdiskId);
             const TPDiskMapperSettings settings = settingsIt != pdiskMapperSettings.end()
                 ? settingsIt->second
-                : TPDiskMapperSettings();
+                : TPDiskMapperSettings{};
 
-            ui32 maxSlots = defaultMaxSlots;
-            if (settings.SlotCount) {
-                maxSlots = settings.SlotCount;
+            ui32 expectedSlotCount = defaultMaxSlots;
+            if (settings.ExpectedSlotCount) {
+                expectedSlotCount = *settings.ExpectedSlotCount;
             } else if (settings.SlotSizeInBytes) {
                 // Slot count for byte-sized slots is calculated by NodeWarden and arrives via PDisk config or
                 // metrics. Until then MaxSlots is its upper bound (ExpectedSlotCount = min(size/slot, MaxSlots)),
                 // which keeps fresh drives usable for static group allocation during bootstrap.
-                maxSlots = settings.MaxSlots;
+                expectedSlotCount = settings.MaxSlots;
             }
 
-            const bool pileFilter = !params.BridgePileId || allowedNodeIds.contains(pdiskId.NodeId);
             const bool nodeAllowFilter = !restrictSelfHealNodes || selfHealAllowedNodeSet.contains(pdiskId.NodeId);
 
-            TString whyUnusable = item.WhyUnusable;
+            auto pdiskState = item.State;
+            pdiskState.Location = it->second;
+            pdiskState.ExpectedSlotCount = expectedSlotCount;
+            pdiskState.SlotSizeInUnits = settings.SlotSizeInUnits;
+            pdiskState.SlotSizeInBytes = settings.SlotSizeInBytes;
+            pdiskState.BridgePileId = ResolveNodePileId(pileRegistry, pdiskState.Location).value_or(TBridgePileId());
+            pdiskState.Usable = pdiskState.Usable && nodeAllowFilter;
             if (!nodeAllowFilter) {
-                whyUnusable += 'H'; // node is not in the self-heal allow-list
+                pdiskState.WhyUnusable += 'H'; // node is not in the self-heal allow-list
             }
-
-            mapper.RegisterPDisk({
-                .PDiskId = pdiskId,
-                .Location = it->second,
-                .Usable = item.Usable && pileFilter && nodeAllowFilter,
-                .NumSlots = item.UsedSlots,
-                .MaxSlots = maxSlots,
-                .SlotSizeInUnits = settings.SlotSizeInUnits,
-                .SlotSizeInBytes = settings.SlotSizeInBytes,
-                .Groups{},
-                .SpaceAvailable = item.SpaceAvailable,
-                .Operational = item.Operational,
-                .Decommitted = false,
-                .WhyUnusable = whyUnusable,
-            });
+            placementSnapshot.PDisks.push_back(std::move(pdiskState));
         }
+
+        NBsController::TGroupMapper::TReassignmentRequest request;
+        request.GroupId = params.GroupId.GetRawId();
+        request.GroupGeneration = groupGeneration;
+        request.VDisks = std::move(groupDisks);
+        request.ForbiddenPDisks = std::move(params.ForbiddenPDisks);
+        request.GroupSizeInUnits = 1; // static groups are always single-unit
+        request.MinimumRequiredSpace = params.RequiredSpace.value_or(existingGroup ? Min<i64>() : 0);
+        request.ExistingGroup = existingGroup;
+        request.TryToRelocateLocallyFirst = params.TryToRelocateBrokenDisksLocallyFirst;
+        request.IgnoreGroupLayoutChecks = params.LayoutPolicy.AllowsRelaxedPlacement();
+        request.PileScope = NBridge::GetPlacementPileId(params.BridgePileId, BridgeInfo.get());
+
+        NBsController::TGroupGeometryInfo geometry(params.GroupType.GetErasure(), selfManagementConfig.GetGeometry());
+        const NBsController::TGroupMapper::TOptions options{
+            .PreferLessOccupiedRack = params.PreferLessOccupiedRack,
+            .WithAttentionToReplication = params.WithAttentionToReplication,
+            .IgnoreVSlotQuotaCheck = params.IgnoreVSlotQuotaCheck,
+            .SettleOnlyOnOperationalDisks = params.SettleOnlyOnOperationalDisks,
+            .IsSelfHealReasonDecommit = params.IsSelfHealReasonDecommit,
+            .SpaceColorBorder = pdiskSpaceColorBorder.value_or(NKikimrBlobStorage::TPDiskSpaceColor::GREEN),
+            .SpaceMarginPromille = pdiskSpaceMarginPromille,
+        };
+        auto outcome = NBsController::TGroupMapper::PlanGroupReassignment(std::move(geometry), options,
+                                                                          std::move(placementSnapshot), std::move(request));
+        auto& groupDefinition = outcome.Group;
 
         auto dumpGroupDefinition = [&] {
             TStringStream s;
@@ -585,17 +678,13 @@ namespace NKikimr::NStorage {
             return s.Str();
         };
 
-        NBsController::TGroupMapperError error;
-        const ui32 groupSizeInUnits = 1; // static groups are always single-unit
-        bool allocated = mapper.AllocateGroup(params.GroupId.GetRawId(), groupDefinition, targetDiskConstraints, replacedDisks,
-                                              params.ForbiddenPDisks, groupSizeInUnits, params.RequiredSpace, true, {}, error);
-        if (!allocated && !params.SettleOnlyOnOperationalDisks) {
-            allocated = mapper.AllocateGroup(params.GroupId.GetRawId(), groupDefinition, targetDiskConstraints, replacedDisks,
-                                             params.ForbiddenPDisks, groupSizeInUnits, params.RequiredSpace, false, {}, error);
-        }
-        if (!allocated) {
-            throw TExConfigError() << "group allocation failed Error# " << error.ErrorMessage
+        if (!outcome.Success) {
+            throw TExConfigError() << "group allocation failed Error# " << outcome.Error.ErrorMessage
                 << " groupDefinition# " << dumpGroupDefinition();
+        }
+        if (!params.LayoutPolicy.Accepts(outcome.LayoutCorrect)) {
+            throw TExConfigError() << "Group layout is incorrect GroupId# " << params.GroupId
+                                   << "; set IgnoreGroupLayoutChecks to allow this reassignment";
         }
 
         auto *sSet = bsConfig->MutableServiceSet();
@@ -608,11 +697,15 @@ namespace NKikimr::NStorage {
                 break;
             }
         }
+        TVector<std::optional<NKikimrBlobStorage::TDataCenterState::EState>> realmStates;
         if (!sGroup) {
             sGroup = sSet->AddGroups();
             params.GroupId.CopyToProto(sGroup, &NKikimrBlobStorage::TGroupInfo::SetGroupID);
             sGroup->SetErasureSpecies(params.GroupType.GetErasure());
         } else {
+            for (const auto& realm : sGroup->GetRings()) {
+                realmStates.push_back(realm.HasState() ? std::optional(realm.GetState()) : std::nullopt);
+            }
             sGroup->ClearRings();
         }
         sGroup->SetGroupGeneration(params.GroupGeneration);
@@ -673,6 +766,9 @@ namespace NKikimr::NStorage {
         NBsController::TGroupMapper::Traverse(groupDefinition, [&](TVDiskIdShort vdiskId, TPDiskId pdiskId) {
             if (!sRealm || vdiskId.FailRealm != prev.FailRealm) {
                 sRealm = sGroup->AddRings();
+                if (vdiskId.FailRealm < realmStates.size() && realmStates[vdiskId.FailRealm]) {
+                    sRealm->SetState(*realmStates[vdiskId.FailRealm]);
+                }
                 sDomain = nullptr;
             }
             if (!sDomain || vdiskId.FailDomain != prev.FailDomain) {
@@ -694,7 +790,7 @@ namespace NKikimr::NStorage {
             } else {
                 sLoc->SetNodeID(pdiskId.NodeId);
                 sLoc->SetPDiskID(pdiskId.PDiskId);
-                sLoc->SetVDiskSlotID(++maxVSlotId[pdiskId]); // keep VDiskSlotID for unchanged items
+                sLoc->SetVDiskSlotID(allocateVSlotId(pdiskId)); // keep VDiskSlotID for unchanged items
                 sLoc->SetPDiskGuid(pdisk.GetPDiskGuid());
 
                 auto *sDisk = sSet->AddVDisks();
@@ -713,17 +809,19 @@ namespace NKikimr::NStorage {
         });
     }
 
-    bool TDistributedConfigKeeper::GenerateStateStorageConfig(NKikimrConfig::TDomainsConfig::TStateStorage *ss
+    bool TDistributedConfigKeeper::GenerateStateStorageConfig(NKikimrConfig::TStateStorageConfig *ss
             , const NKikimrBlobStorage::TStorageConfig& baseConfig, std::unordered_set<ui32>& usedNodes
             , const std::unordered_set<ui32>& nodesToUse
-            , const NKikimrConfig::TDomainsConfig::TStateStorage& oldConfig
+            , const NKikimrConfig::TStateStorageConfig *oldConfig
             , bool automaticManagement
             , ui32 overrideReplicasInRingCount
             , ui32 overrideRingsCount
             , ui32 replicasSpecificVolume
         ) {
         if (!automaticManagement) {
-            ss->CopyFrom(oldConfig);
+            if (oldConfig) {
+                ss->CopyFrom(*oldConfig);
+            }
 
             const auto collectNodes = [&](const auto& self, const auto& ring) -> void {
                 for (ui32 nodeId : ring.GetNode()) {
@@ -734,27 +832,37 @@ namespace NKikimr::NStorage {
                 }
             };
 
-            if (oldConfig.HasRing()) {
-                collectNodes(collectNodes, oldConfig.GetRing());
-            }
-            for (const auto& rg : oldConfig.GetRingGroups()) {
-                collectNodes(collectNodes, rg);
+            if (oldConfig) {
+                if (oldConfig->HasRing()) {
+                    collectNodes(collectNodes, oldConfig->GetRing());
+                }
+                for (const auto& rg : oldConfig->GetRingGroups()) {
+                    collectNodes(collectNodes, rg);
+                }
             }
 
             return true;
         }
         std::map<TBridgePileId, THashMap<TString, std::vector<std::tuple<ui32, TNodeLocation>>>> nodes;
         bool goodConfig = true;
+        // piles are taken into account only when the config is bridged one
+        const auto pileRegistry = baseConfig.HasClusterState() ? GetConfigPileRegistry(baseConfig) : std::nullopt;
         for (const auto& node : baseConfig.GetAllNodes()) {
             if (!nodesToUse.empty() && !nodesToUse.contains(node.GetNodeId())) {
                 continue;
             }
             TNodeLocation location(node.GetLocation());
-            TBridgePileId pileId = ResolveNodePileId(location);
+            TBridgePileId pileId = ResolveNodePileId(pileRegistry, location).value_or(TBridgePileId());
+            if (pileId && NBridge::GetPileState(baseConfig.GetClusterState(), pileId) ==
+                    NKikimrBridge::TClusterState::INACTIVE) {
+                continue; // INACTIVE pile has no state storage replicas
+            }
             nodes[pileId][location.GetDataCenterId()].emplace_back(node.GetNodeId(), location);
         }
         for (auto& [pileId, nodesByDataCenter] : nodes) {
-            TStateStoragePerPileGenerator generator(nodesByDataCenter, SelfHealNodesState, pileId, usedNodes, oldConfig, overrideReplicasInRingCount, overrideRingsCount, replicasSpecificVolume);
+            TStateStoragePerPileGenerator generator(nodesByDataCenter, SelfHealNodesState, pileId, usedNodes,
+                oldConfig ? *oldConfig : NKikimrConfig::TStateStorageConfig(), overrideReplicasInRingCount,
+                overrideRingsCount, replicasSpecificVolume);
             generator.AddRingGroup(ss);
             goodConfig &= generator.IsGoodConfig();
         }

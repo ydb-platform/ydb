@@ -15,6 +15,7 @@ struct TStoragePoolInfo;
 struct TGroupFilter {
     NKikimrBlobStorage::TEvControllerSelectGroups::TGroupParameters GroupParameters;
     bool PhysicalGroupsOnly = false;
+    TBridgePileId BackupPileId;
 };
 
 struct TStorageResources {
@@ -47,8 +48,8 @@ struct TStorageGroupInfo {
     absl::flat_hash_set<TLeaderTabletInfo::TChannel, TChannelHash> Units;
     TStorageResources AcquiredResources;
     TStorageResources MaximumResources;
-    NKikimrBlobStorage::TEvControllerSelectGroupsResult::TGroupParameters GroupParameters;
-    EGroupState Status = EGroupState::Active;
+    // Empty when a group has local channel reservations but is absent from BSC's selection.
+    NKikimrBlobStorage::TGroupMetrics::TGroupParameters GroupParameters;
 
     TStorageGroupInfo(const TStoragePoolInfo& storagePool, TStorageGroupId id);
     TStorageGroupInfo(const TStorageGroupInfo&) = delete;
@@ -57,7 +58,9 @@ struct TStorageGroupInfo {
     TStorageGroupInfo& operator =(TStorageGroupInfo&&) = delete;
     bool AcquireAllocationUnit(const TLeaderTabletInfo::TChannel& channel);
     bool ReleaseAllocationUnit(const TLeaderTabletInfo::TChannel& channel);
-    void UpdateStorageGroup(const TEvControllerSelectGroupsResult::TGroupParameters& groupParameters);
+    void UpdateStorageGroup(const TGroupMetrics::TGroupParameters& groupParameters);
+    bool IsReported() const { return GroupParameters.HasGroupID(); }
+    static bool MatchesPlacement(const TGroupMetrics::TGroupParameters& group, const TGroupFilter& filter);
     bool IsMatchesParameters(const TGroupFilter& filter) const;
     double GetUsage(const TStorageResources& resources) const;
     double GetUsage() const;

@@ -1,5 +1,6 @@
 #include "schemeshard_path.h"
 
+#include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_system_names.h"
 #include "schemeshard_impl.h"
 
@@ -7,7 +8,12 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/sys_view/common/path.h>
 
+#include <ydb/library/actors/core/log.h>
+
+#include <util/generic/algorithm.h>
 #include <util/string/join.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr::NSchemeShard {
 
@@ -417,6 +423,53 @@ const TPath::TChecker& TPath::TChecker::NotReadOnlyColumnTable(EStatus status) c
 
     return Fail(status, TStringBuilder() << "path is a read-only copy column table; only Copy and Drop are allowed"
         << " (" << BasicPathInfo(Path.Base()) << ")");
+}
+
+const TPath::TChecker& TPath::TChecker::CanCreateCdcStream(const TCdcStreamAccess& access) const {
+    if (Failed) {
+        return *this;
+    }
+
+    if (!access.ExpectedOwner) {
+        if (access.Internal && Path.IsImportingReplica()) {
+            return *this;
+        }
+        return NotAsyncReplicaTable();
+    }
+
+    if (!access.Internal || !access.Disabled) {
+        return Fail(EStatus::StatusPreconditionFailed, "Replication requires an internal disabled changefeed");
+    }
+
+    if (!Path.IsCommonSensePath()) {
+        return Fail(EStatus::StatusPreconditionFailed, "Replication requires a standalone table");
+    }
+
+    const auto table = Path.SS->Tables.find(Path.Base()->PathId);
+    if (table == Path.SS->Tables.end()) {
+        return Fail(EStatus::StatusPreconditionFailed, "Replica table metadata is missing");
+    }
+
+    const auto& expected = *access.ExpectedOwner;
+    const auto& config = table->second->ReplicationConfig();
+    const bool owned = config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) == expected;
+    const bool validOwner = expected && expected.OwnerId && expected.LocalPathId;
+    if (!validOwner || !owned) {
+        return Fail(EStatus::StatusPreconditionFailed, "Changefeed replication owner mismatch");
+    }
+
+    using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+    const bool importing = EqualToOneOf(config.GetImportState(), TConfig::WAITING_IMPORT, TConfig::IMPORTING);
+    if (config.GetMode() != TConfig::REPLICATION_MODE_READ_ONLY || importing) {
+        return Fail(EStatus::StatusPreconditionFailed, "Changefeed requires a read-only replica outside import");
+    }
+
+    const auto level = config.GetConsistencyLevel();
+    if (!EqualToOneOf(level, TConfig::CONSISTENCY_LEVEL_ROW, TConfig::CONSISTENCY_LEVEL_GLOBAL)) {
+        return Fail(EStatus::StatusPreconditionFailed, "Unknown replica consistency level");
+    }
+
+    return *this;
 }
 
 const TPath::TChecker& TPath::TChecker::NotAsyncReplicaTable(EStatus status) const {
@@ -1517,13 +1570,13 @@ TPath TPath::ResolveWithInactive(TOperationId opId, const TString path, TSchemeS
                               pathParts.begin()))
         {
             // headOpPath is a prefix of the path
-            LOG_DEBUG_S(TlsActivationContext->AsActorContext(), NKikimrServices::FLAT_TX_SCHEMESHARD,
-                         "ResolveWithInactive: attach to the TargetPath of head operation"
-                         << " path: " << path
-                         << " opId: " << opId
-                         << " head opId: " << headOpId
-                         << " headOpPath: " << headOpPath.PathString()
-                         << " headOpPath id: " << headOpPath->PathId);
+            YDB_LOG_DEBUG("ResolveWithInactive: attach to the TargetPath of head operation",
+                {"path", path},
+                {"opId", opId},
+                {"headOpId", headOpId},
+                {"headOpPath", headOpPath.PathString()},
+                {"headOpPathId", headOpPath->PathId},
+            );
 
             return headOpPath.Child(pathParts.back());
         }
@@ -1531,10 +1584,10 @@ TPath TPath::ResolveWithInactive(TOperationId opId, const TString path, TSchemeS
         --headSubTxId;
     }
 
-    LOG_DEBUG_S(TlsActivationContext->AsActorContext(), NKikimrServices::FLAT_TX_SCHEMESHARD,
-                 "ResolveWithInactive: NO attach to the TargetPath of head operation"
-                 << " path: " << path
-                 << " opId: " << opId);
+    YDB_LOG_DEBUG("ResolveWithInactive: NO attach to the TargetPath of head operation",
+        {"path", path},
+        {"opId", opId},
+    );
 
     return Resolve(nullPrefix, std::move(pathParts));
 }
@@ -1873,6 +1926,28 @@ bool TPath::IsAsyncReplicaTable() const {
     return tableInfo->IsAsyncReplica();
 }
 
+bool TPath::IsWaitingImportReplica() const {
+    Y_ABORT_UNLESS(IsResolved());
+
+    if (!Base()->IsTable() || !SS->Tables.contains(Base()->PathId)) {
+        return false;
+    }
+
+    const auto& tableInfo = SS->Tables.at(Base()->PathId);
+    return tableInfo->IsWaitingImportReplica();
+}
+
+bool TPath::IsImportingReplica() const {
+    Y_ABORT_UNLESS(IsResolved());
+
+    if (!Base()->IsTable() || !SS->Tables.contains(Base()->PathId)) {
+        return false;
+    }
+
+    const auto& tableInfo = SS->Tables.at(Base()->PathId);
+    return tableInfo->IsImportingReplica();
+}
+
 bool TPath::IsCdcStream() const {
     Y_ABORT_UNLESS(IsResolved());
 
@@ -1920,7 +1995,11 @@ bool TPath::IsSupportedInExports() const {
         case NKikimrSchemeOp::EPathTypeExternalTable:
             return SS->BackupSettings.S3Settings.EnableExternalTableExport;
         case NKikimrSchemeOp::EPathTypeSysView:
-            return AppData()->FeatureFlags.GetEnableSysViewPermissionsExport();
+            return SS->BackupSettings.S3Settings.EnableSysViewPermissionsExport;
+        case NKikimrSchemeOp::EPathTypeKesus:
+            return SS->BackupSettings.S3Settings.EnableKesusExport;
+        case NKikimrSchemeOp::EPathTypeSecret:
+            return SS->BackupSettings.S3Settings.EnableSecretsExport;
         case NKikimrSchemeOp::EPathTypePersQueueGroup:
         case NKikimrSchemeOp::EPathTypeTable:
             return true;
@@ -2149,7 +2228,8 @@ EAttachChildResult TPath::MaterializeImpl(const TString& owner, const TPathId& n
 
     auto attachResult = SS->AttachChild(newPath);
 
-    Base()->DbRefCount++;
+    SS->IncrementPathDbRefCount(Base()->PathId, "child path row");
+    newPath->ParentRefHeld = true;
     Base()->AllChildrenCount++;
 
     Y_VERIFY_S(!SS->PathsById.contains(newPathId), "There's another path with PathId: " << newPathId);
@@ -2184,3 +2264,5 @@ TPathId TPath::GetPathIdSafe() const {
 }
 
 }
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

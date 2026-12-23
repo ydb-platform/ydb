@@ -3,6 +3,8 @@
 #include "antlr_token.h"
 #include "select_yql.h"
 #include "sql_expression.h"
+#include "sql_flatten.h"
+#include "sql_group_by.h"
 #include "sql_select_window.h"
 #include "sql_select.h"
 
@@ -21,6 +23,11 @@ struct TRawCTE {
     bool IsRecursive = false;
 };
 
+struct TTermLabel {
+    TString Content;
+    bool IsExplicit = false;
+};
+
 class TYqlSelect final: public TSqlTranslation {
 public:
     explicit TYqlSelect(const TSqlTranslation& that)
@@ -31,19 +38,31 @@ public:
 
     TYqlSelect(const TYqlSelect& that) = default;
 
-    TNodeResult Build(const TRule_select_stmt& rule) {
+    TSourceResult Build(const TRule_into_values_source& rule) {
+        switch (rule.GetAltCase()) {
+            case TRule_into_values_source::kAltIntoValuesSource1:
+                return Build(rule.GetAlt_into_values_source1());
+            case TRule_into_values_source::kAltIntoValuesSource2:
+                AltNotImplemented("into_values_source", rule);
+                return std::unexpected(ESQLError::Basic);
+            case TRule_into_values_source::ALT_NOT_SET:
+                YQL_ENSURE(false, "Unreachable");
+        }
+    }
+
+    TSourceResult Build(const TRule_select_stmt& rule) {
         return WithForkedNamespace([&](TYqlSelect& that) {
             return that.BuildForked(rule);
         });
     }
 
-    TNodeResult Build(const TRule_select_unparenthesized_stmt& rule) {
+    TSourceResult Build(const TRule_select_unparenthesized_stmt& rule) {
         return WithForkedNamespace([&](TYqlSelect& that) {
             return that.BuildForked(rule);
         });
     }
 
-    TNodeResult Build(const TRule_values_stmt& rule) {
+    TSourceResult Build(const TRule_values_stmt& rule) {
         TYqlValuesArgs values;
 
         Token(rule.GetToken1());
@@ -184,7 +203,7 @@ private:
             }
         }
 
-        TNodeResult result = [&] {
+        TSourceResult result = [&] {
             TYqlSelect that(*this);
             that.CurrentCTE_ = name;
             return that.Build(*binding.ParseTree);
@@ -205,7 +224,7 @@ private:
         return std::monostate();
     }
 
-    TNodeResult Build(const TRule_cte_value& rule) {
+    TSourceResult Build(const TRule_cte_value& rule) {
         switch (rule.GetAltCase()) {
             case TRule_cte_value::kAltCteValue1:
                 return Build(rule.GetAlt_cte_value1().GetRule_select_stmt1());
@@ -216,7 +235,7 @@ private:
         }
     }
 
-    TNodeResult BuildForked(const TRule_select_stmt& rule) {
+    TSourceResult BuildForked(const TRule_select_stmt& rule) {
         if (auto status = BuildCTE(rule); !status) {
             return std::unexpected(status.error());
         }
@@ -225,7 +244,7 @@ private:
         return Finalize(BuildUnion(core, TYqlSelectArgs()));
     }
 
-    TNodeResult BuildForked(const TRule_select_unparenthesized_stmt& rule) {
+    TSourceResult BuildForked(const TRule_select_unparenthesized_stmt& rule) {
         if (auto status = BuildCTE(rule); !status) {
             return std::unexpected(status.error());
         }
@@ -258,7 +277,7 @@ private:
         }
 
         if (!IsOnlySubExpr(rule)) {
-            return Finalize(BuildUnion(core, TYqlSelectArgs()));
+            return ToNode(Finalize(BuildUnion(core, TYqlSelectArgs())));
         }
 
         const auto& intersect = core.GetRule_select_subexpr_intersect1();
@@ -473,7 +492,7 @@ private:
         }
     }
 
-    TNodeResult Build(const TRule_exists_expr::TBlock3& block) {
+    TSourceResult Build(const TRule_exists_expr::TBlock3& block) {
         switch (block.GetAltCase()) {
             case TRule_exists_expr_TBlock3::kAlt1:
                 return Build(block.GetAlt1().GetRule_select_stmt1());
@@ -492,7 +511,7 @@ private:
         switch (rule.GetAltCase()) {
             case TRule_select_or_expr::kAltSelectOrExpr1: {
                 const auto& alt = rule.GetAlt_select_or_expr1().GetRule_select_kind_partial1();
-                return TYqlSelect(*this).Build(alt);
+                return ToNode(TYqlSelect(*this).Build(alt));
             }
             case TRule_select_or_expr::kAltSelectOrExpr2: {
                 const auto& alt = rule.GetAlt_select_or_expr2().GetRule_tuple_or_expr1();
@@ -503,7 +522,7 @@ private:
         }
     }
 
-    TNodeResult Build(const TRule_select_kind_partial& rule) {
+    TSourceResult Build(const TRule_select_kind_partial& rule) {
         TYqlSelectArgs select;
 
         if (rule.HasBlock2()) {
@@ -523,6 +542,9 @@ private:
             Token(block.GetToken1());
             if (auto result = Build(block.GetRule_expr2(), EColumnRefState::Deny)) {
                 select.Offset = std::move(*result);
+                if (IS_TOKEN(block.GetToken1().GetId(), COMMA)) {
+                    select.Limit.Swap(select.Offset);
+                }
             } else {
                 return std::unexpected(result.error());
             }
@@ -531,7 +553,7 @@ private:
         return Build(rule.GetRule_select_kind1(), std::move(select));
     }
 
-    TNodeResult Build(const TRule_select_kind& rule, TYqlSelectArgs&& select) {
+    TSourceResult Build(const TRule_select_kind& rule, TYqlSelectArgs&& select) {
         if (rule.HasBlock1()) {
             return Unsupported("DISCARD");
         }
@@ -554,7 +576,14 @@ private:
         }
     }
 
-    TNodeResult Build(const TRule_select_core& rule, TYqlSelectArgs&& select) {
+    TSourceResult Build(const TRule_select_core& rule, TYqlSelectArgs&& select) {
+        auto sourceAliases = YqlSelectSourceAliases_ ? *YqlSelectSourceAliases_ : THashSet<TString>{};
+        auto* outerAliases = std::exchange(YqlSelectSourceAliases_, &sourceAliases);
+        const bool outerIsJoin = std::exchange(YqlSelectIsJoin_, false);
+        Y_DEFER {
+            YqlSelectSourceAliases_ = outerAliases;
+            YqlSelectIsJoin_ = outerIsJoin;
+        };
         TYqlSetItemArgs setItem;
 
         if (rule.HasBlock1()) {
@@ -571,7 +600,7 @@ private:
         setItem.Position = Ctx_.Pos();
 
         if (Mode_ != NSQLTranslation::ESqlMode::QUERY) {
-            return Unsupported("ESqlMode != QUERY");
+            return Unsupported(TString::Join("ESqlMode ", ToString(Mode_)));
         }
 
         if (!Ctx_.SimpleColumns) {
@@ -583,7 +612,7 @@ private:
             return Unsupported("STREAM");
         }
 
-        if (auto q = rule.GetRule_opt_set_quantifier4(); q.HasBlock1()) {
+        if (const auto& q = rule.GetRule_opt_set_quantifier4(); q.HasBlock1()) {
             const auto& token = q.GetBlock1().GetToken1();
 
             if (IS_TOKEN(token.GetId(), ALL)) {
@@ -597,8 +626,11 @@ private:
         }
 
         if (rule.HasBlock8()) {
-            Token(rule.GetBlock8().GetToken1());
-            return Unsupported("WITHOUT (IF EXISTS)? without_column_list");
+            if (auto result = Build(rule.GetBlock8())) {
+                setItem.Without = std::move(*result);
+            } else {
+                return std::unexpected(result.error());
+            }
         }
 
         if (rule.HasBlock9()) {
@@ -659,8 +691,8 @@ private:
 
         if (rule.HasBlock13()) {
             const auto& w = rule.GetBlock13().GetRule_window_clause1();
-            if (!TSqlWindow(*this).Build(w, windows)) {
-                return std::unexpected(ESQLError::Basic);
+            if (auto status = TSqlWindow(*this).Build(w, windows); !status) {
+                return std::unexpected(status.error());
             }
         }
 
@@ -668,6 +700,10 @@ private:
             setItem.Projection = std::move(*result);
         } else {
             return std::unexpected(result.error());
+        }
+
+        if (auto status = ValidateUsingProjection(setItem); !status) {
+            return std::unexpected(status.error());
         }
 
         for (const auto& [name, w] : windows) {
@@ -690,32 +726,109 @@ private:
         return TNonNull(node);
     }
 
+    TSQLStatus ValidateUsingProjection(const TYqlSetItemArgs& setItem) {
+        if (!setItem.Source) {
+            return std::monostate();
+        }
+
+        if (!AnyOf(setItem.Source->Constraints, [](const auto& constraint) {
+                return std::holds_alternative<TYqlJoinConstraint::TUsingColumns>(constraint.Condition);
+            }))
+        {
+            return std::monostate();
+        }
+
+        if (setItem.Without) {
+            return Unsupported("JOIN USING with WITHOUT");
+        }
+
+        if (AnyOf(setItem.Projection, [](const auto& term) { return term->IsAsterisk(); })) {
+            return Unsupported("JOIN USING with star projections");
+        }
+
+        return std::monostate();
+    }
+
+    TSQLResult<TYqlWithout> Build(const TRule_select_core::TBlock8& block) {
+        Token(block.GetToken1());
+        if (auto result = Build(block.GetRule_without_column_list3())) {
+            return TYqlWithout{
+                .Columns = std::move(*result),
+                .IsIfExists = block.HasBlock2(),
+            };
+        } else {
+            return std::unexpected(result.error());
+        }
+    }
+
+    TSQLResult<TVector<TYqlWithout::TColumn>> Build(const TRule_without_column_list& rule) {
+        TVector<TYqlWithout::TColumn> columns(Reserve(1 + rule.GetBlock2().size()));
+        if (auto result = Build(rule.GetRule_without_column_name1())) {
+            columns.emplace_back(std::move(*result));
+        } else {
+            return std::unexpected(result.error());
+        }
+
+        for (const auto& block : rule.GetBlock2()) {
+            Token(block.GetToken1());
+            if (auto result = Build(block.GetRule_without_column_name2())) {
+                columns.emplace_back(std::move(*result));
+            } else {
+                return std::unexpected(result.error());
+            }
+        }
+        return columns;
+    }
+
+    TSQLResult<TYqlWithout::TColumn> Build(const TRule_without_column_name& rule) {
+        TString source;
+        TString name;
+        switch (rule.Alt_case()) {
+            case TRule_without_column_name::kAltWithoutColumnName1:
+                source = Id(rule.GetAlt_without_column_name1().GetRule_an_id1(), *this);
+                name = Id(rule.GetAlt_without_column_name1().GetRule_an_id3(), *this);
+                break;
+            case TRule_without_column_name::kAltWithoutColumnName2:
+                name = Id(rule.GetAlt_without_column_name2().GetRule_an_id_without1(), *this);
+                break;
+            case TRule_without_column_name::ALT_NOT_SET:
+                YQL_ENSURE(false, "Unreachable");
+        }
+        if (name.empty()) {
+            if (!Ctx_.HasPendingErrors) {
+                Error() << "Empty column name is not allowed";
+            }
+            return std::unexpected(ESQLError::Basic);
+        }
+        return TYqlWithout::TColumn{
+            .Position = Ctx_.Pos(),
+            .Source = std::move(source),
+            .Name = std::move(name),
+        };
+    }
+
     TSQLResult<TProjection> BuildProjection(const TRule_select_core& rule) {
         TVector<TNodePtr> terms;
 
         if (auto result = Build(rule.GetRule_result_column5())) {
-            if (std::holds_alternative<TPlainAsterisk>(*result)) {
-                if (!rule.GetBlock6().empty()) {
-                    Error() << "Unable to use plain '*' with other projection items";
-                    return std::unexpected(ESQLError::Basic);
-                }
-
-                return TPlainAsterisk();
+            if ((*result)->IsAsterisk() && !(*result)->GetSourceName() && !rule.GetBlock6().empty()) {
+                Error() << "Unable to use plain '*' with other projection items";
+                return std::unexpected(ESQLError::Basic);
             }
 
-            terms.emplace_back(std::move(std::get<TNodePtr>(*result)));
+            terms.emplace_back(std::move(*result));
         } else {
             return std::unexpected(result.error());
         }
 
         for (const auto& block : rule.GetBlock6()) {
             if (auto result = Build(block.GetRule_result_column2())) {
-                if (std::holds_alternative<TPlainAsterisk>(*result)) {
+                if ((*result)->IsAsterisk() && !(*result)->GetSourceName()) {
                     Error() << "Unable to use plain '*' with other projection items";
                     return std::unexpected(ESQLError::Basic);
                 }
 
-                terms.emplace_back(std::move(std::get<TNodePtr>(*result)));
+                terms.emplace_back(std::move(*result));
             } else {
                 return std::unexpected(result.error());
             }
@@ -724,7 +837,7 @@ private:
         return terms;
     }
 
-    TSQLResult<std::variant<TNodePtr, TPlainAsterisk>> Build(const TRule_result_column& rule) {
+    TNodeResult Build(const TRule_result_column& rule) {
         switch (rule.GetAltCase()) {
             case NSQLv1Generated::TRule_result_column::kAltResultColumn1:
                 return Build(rule.GetAlt_result_column1());
@@ -735,12 +848,14 @@ private:
         }
     }
 
-    TSQLResult<std::variant<TNodePtr, TPlainAsterisk>> Build(const TRule_result_column::TAlt1& alt) {
+    TNodeResult Build(const TRule_result_column::TAlt1& alt) {
+        TMaybe<TString> source;
         if (alt.GetRule_opt_id_prefix1().HasBlock1()) {
-            return Unsupported("an_id DOT ASTERISK");
+            source = OptIdPrefixAsStr(alt.GetRule_opt_id_prefix1(), *this);
         }
 
-        return TPlainAsterisk();
+        Token(alt.GetToken2());
+        return TNonNull(BuildYqlStar(Ctx_.Pos(), std::move(source)));
     }
 
     TNodeResult Build(const TRule_result_column::TAlt2& alt) {
@@ -749,9 +864,10 @@ private:
             return std::unexpected(expr.error());
         }
 
-        if (auto result = Label(alt)) {
+        if (TSQLResult<TMaybe<TTermLabel>> result = Label(alt)) {
             if (*result) {
-                (*expr)->SetLabel(*(*result));
+                (*expr)->SetLabel((*result)->Content);
+                (*expr)->MarkImplicitLabel(!((*result)->IsExplicit));
             }
         } else {
             return std::unexpected(result.error());
@@ -785,6 +901,7 @@ private:
     }
 
     TSQLResult<TYqlJoin> Build(const TRule_join_source& rule) {
+        YqlSelectIsJoin_ = !rule.GetBlock3().empty();
         if (rule.HasBlock1()) {
             Token(rule.GetBlock1().GetToken1());
             return Unsupported("ANY");
@@ -832,12 +949,14 @@ private:
                     YQL_ENSURE(kind == EYqlJoinKind::Cross);
                     return TYqlJoinConstraint{
                         .Kind = EYqlJoinKind::Cross,
-                        .Condition = TNodePtr(),
+                        .Condition = std::monostate{},
                     };
                 }
 
-                const auto& join_constraint = block.GetBlock4().GetRule_join_constraint1();
-                return Build(join_constraint, *kind);
+                const auto& joinConstraint = block.GetBlock4().GetRule_join_constraint1();
+                const bool hasJoinHints = HasJoinHints(block.GetRule_join_op1());
+                return Build(joinConstraint, *kind, join.Sources.back(), *source,
+                             rule.GetBlock3().size() > 1, hasJoinHints);
             }();
 
             if (!constraint) {
@@ -849,6 +968,19 @@ private:
         }
 
         return join;
+    }
+
+    bool HasJoinHints(const TRule_join_op& rule) {
+        switch (rule.GetAltCase()) {
+            case TRule_join_op::kAltJoinOp1:
+                return false;
+            case TRule_join_op::kAltJoinOp2: {
+                const auto position = Ctx_.TokenPosition(rule.GetAlt_join_op2().GetToken3());
+                return Ctx_.IsAnyUnusedHintForToken(position);
+            }
+            case TRule_join_op::ALT_NOT_SET:
+                YQL_ENSURE(false, "Unreachable");
+        }
     }
 
     TSQLResult<EYqlJoinKind> Build(const TRule_join_op& rule) {
@@ -938,15 +1070,80 @@ private:
         }
     }
 
-    TSQLResult<TYqlJoinConstraint> Build(const TRule_join_constraint& rule, EYqlJoinKind kind) {
+    TSQLResult<TYqlJoinConstraint> Build(
+        const TRule_join_constraint& rule,
+        EYqlJoinKind kind,
+        const TYqlSource& lhs,
+        const TYqlSource& rhs,
+        bool isMultiway,
+        bool hasJoinHints)
+    {
         switch (rule.GetAltCase()) {
             case TRule_join_constraint::kAltJoinConstraint1:
                 return Build(rule.GetAlt_join_constraint1(), kind);
-            case TRule_join_constraint::kAltJoinConstraint2:
-                return Unsupported("USING pure_column_or_named_list");
+            case TRule_join_constraint::kAltJoinConstraint2: {
+                if (hasJoinHints) {
+                    return Unsupported("JOIN USING with join hints");
+                }
+
+                const auto& alt = rule.GetAlt_join_constraint2();
+                Token(alt.GetToken1());
+                if (isMultiway) {
+                    Ctx_.Error(Ctx_.TokenPosition(alt.GetToken1()))
+                        << "Multi-way JOINs should be connected with ON clause instead of USING clause";
+                    return std::unexpected(ESQLError::Basic);
+                }
+
+                return BuildUsing(alt, kind, lhs, rhs);
+            }
             case TRule_join_constraint::ALT_NOT_SET:
                 YQL_ENSURE(false, "Unreachable");
         }
+    }
+
+    TSQLStatus ValidateUsingSource(const TYqlSource& source) {
+        if (!source.Alias || source.Alias->Name.empty()) {
+            Ctx_.Error(source.Node->GetPos()) << "JOIN: missing correlation name for source";
+            return std::unexpected(ESQLError::Basic);
+        }
+
+        if (source.Alias->Name.Contains('.')) {
+            Ctx_.Error(source.Alias->Position) << "Invalid label: " << source.Alias->Name
+                                               << ", unable to use name with dot symbol, you should use AS <simple alias name>";
+            return std::unexpected(ESQLError::Basic);
+        }
+
+        return std::monostate();
+    }
+
+    TSQLResult<TYqlJoinConstraint> BuildUsing(
+        const TRule_join_constraint::TAlt2& alt, EYqlJoinKind kind,
+        const TYqlSource& lhs, const TYqlSource& rhs)
+    {
+        if (!lhs.Alias && !rhs.Alias) {
+            Ctx_.Error(Ctx_.TokenPosition(alt.GetToken1())) << "At least one correlation name is required in join";
+            return std::unexpected(ESQLError::Basic);
+        }
+
+        if (auto status = ValidateUsingSource(lhs); !status) {
+            return std::unexpected(status.error());
+        }
+
+        if (auto status = ValidateUsingSource(rhs); !status) {
+            return std::unexpected(status.error());
+        }
+
+        if (lhs.Alias->Name == rhs.Alias->Name) {
+            Ctx_.Error(rhs.Alias->Position) << "Self joins are not supporting ON syntax";
+            return std::unexpected(ESQLError::Basic);
+        }
+
+        TVector<TDeferredAtom> columns;
+        if (!PureColumnOrNamedListStr(alt.GetRule_pure_column_or_named_list2(), *this, columns)) {
+            return std::unexpected(ESQLError::Basic);
+        }
+
+        return TYqlJoinConstraint{.Kind = kind, .Condition = std::move(columns)};
     }
 
     TSQLResult<TYqlJoinConstraint> Build(const TRule_join_constraint::TAlt1& alt, EYqlJoinKind kind) {
@@ -961,13 +1158,88 @@ private:
         }
     }
 
-    TSQLResult<TYqlSource> Build(const TRule_flatten_source& rule) {
-        if (rule.HasBlock2()) {
-            Token(rule.GetBlock2().GetToken1());
-            return Unsupported("FLATTEN ((OPTIONAL|LIST|DICT)? BY flatten_by_arg | COLUMNS)");
+    TSourceResult Build(const TRule_into_values_source::TAlt1& alt) {
+        TVector<TYqlColumnRef> columns;
+        if (alt.HasBlock1()) {
+            columns = TableColumns(alt.GetBlock1().GetRule_pure_column_list1());
         }
 
-        return Build(rule.GetRule_named_single_source1());
+        auto source = Build(alt.GetRule_values_source2());
+        if (!source) {
+            return std::unexpected(source.error());
+        }
+
+        TYqlSourceAlias alias = {
+            .Position = (*source)->GetPos(),
+            .Name = Ctx_.MakeName("yql_into_values_source"),
+            .Columns = std::move(columns),
+            .Kind = TYqlSourceAlias::EKind::IntoValues,
+        };
+
+        return Wrap(ToTableExpression(TYqlSource{
+            .Node = std::move(*source),
+            .Alias = std::move(alias),
+        }));
+    }
+
+    TSourceResult Build(const TRule_values_source& rule) {
+        switch (rule.GetAltCase()) {
+            case TRule_values_source::kAltValuesSource1:
+                return Build(rule.GetAlt_values_source1().GetRule_values_stmt1());
+            case TRule_values_source::kAltValuesSource2:
+                return Build(rule.GetAlt_values_source2().GetRule_select_stmt1());
+            case TRule_values_source::ALT_NOT_SET:
+                YQL_ENSURE(false, "Unreachable");
+        }
+    }
+
+    TSQLResult<TYqlSource> Build(const TRule_flatten_source& rule) {
+        auto source = Build(rule.GetRule_named_single_source1());
+        if (!source) {
+            return source;
+        }
+
+        if (!rule.HasBlock2()) {
+            return source;
+        }
+
+        return ApplyFlatten(rule.GetBlock2(), std::move(*source));
+    }
+
+    TSQLResult<TYqlSource> ApplyFlatten(const TRule_flatten_source::TBlock2& block, TYqlSource source) {
+        const TStringBuf sourceAlias = source.Alias
+                                           .Transform([](const TYqlSourceAlias& alias) { return TStringBuf(alias.Name); })
+                                           .GetOrElse(TStringBuf());
+        // FLATTEN expressions see only their own source, even inside a JOIN.
+        THashSet<TString> sourceAliases;
+        if (sourceAlias) {
+            sourceAliases.insert(TString(sourceAlias));
+        }
+        auto* outerAliases = std::exchange(YqlSelectSourceAliases_, &sourceAliases);
+        const bool outerIsJoin = std::exchange(YqlSelectIsJoin_, false);
+        Y_DEFER {
+            YqlSelectSourceAliases_ = outerAliases;
+            YqlSelectIsJoin_ = outerIsJoin;
+        };
+        Token(block.GetToken1());
+        const TPosition position = Ctx_.Pos();
+        switch (block.GetBlock2().GetAltCase()) {
+            case TRule_flatten_source_TBlock2_TBlock2::kAlt1: {
+                const auto& alt = block.GetBlock2().GetAlt1();
+                TSqlFlatten flatten(*this);
+                auto args = flatten.ParseArgs(sourceAlias, alt.GetRule_flatten_by_arg3());
+                if (!args) {
+                    return std::unexpected(args.error());
+                }
+                source.Flatten = BuildYqlFlattenBy(position, flatten.ParseMode(alt), std::move(*args));
+                return source;
+            }
+            case TRule_flatten_source_TBlock2_TBlock2::kAlt2:
+                source.Flatten = BuildYqlFlattenColumns(position);
+                return source;
+            case TRule_flatten_source_TBlock2_TBlock2::ALT_NOT_SET:
+                YQL_ENSURE(false, "Unreachable");
+        }
     }
 
     TSQLResult<TYqlSource> Build(const TRule_named_single_source& rule) {
@@ -989,6 +1261,7 @@ private:
 
             if (auto name = TableAlias(block.GetBlock1())) {
                 source->Alias->Name = std::move(*name);
+                source->Alias->Position = Ctx_.Pos();
             } else {
                 return std::unexpected(ESQLError::Basic);
             }
@@ -1000,6 +1273,10 @@ private:
 
         if (rule.HasBlock4()) {
             return Unsupported("sample_clause | tablesample_clause");
+        }
+
+        if (YqlSelectSourceAliases_ && source->Alias) {
+            YqlSelectSourceAliases_->insert(source->Alias->Name);
         }
 
         return source;
@@ -1022,6 +1299,7 @@ private:
             case NSQLv1Generated::TRule_single_source::kAltSingleSource2: {
                 TYqlSelect that(*this);
                 that.CurrentCTE_ = Nothing();
+                that.YqlSelectSourceAliases_ = nullptr;
                 return that.Build(rule.GetAlt_single_source2().GetRule_select_stmt2())
                     .transform([](auto x) { return TYqlSource{.Node = std::move(x)}; });
             }
@@ -1038,26 +1316,26 @@ private:
             return std::move(*maybe);
         }
 
-        const bool isClusterExplicit = rule.HasBlock1();
-
         TString service = Ctx_.Scoped->CurrService;
         TDeferredAtom cluster = Ctx_.Scoped->CurrCluster;
-
-        if (isClusterExplicit) {
-            const auto& expr = rule.GetBlock1().GetRule_cluster_expr1();
-            if (!ClusterExpr(expr, /* allowWildcard = */ false, service, cluster)) {
-                return std::unexpected(ESQLError::Basic);
-            }
+        if (rule.HasBlock1() && !ClusterExpr(rule.GetBlock1().GetRule_cluster_expr1(), /* allowWildcard = */ false, service, cluster)) {
+            return std::unexpected(ESQLError::Basic);
         }
 
-        const bool isAnonymous = rule.HasBlock2();
-
-        return Build(
-            rule.GetBlock3(),
-            std::move(service),
-            std::move(cluster),
-            isAnonymous,
-            isClusterExplicit);
+        switch (rule.GetBlock3().GetAltCase()) {
+            case TRule_table_ref_TBlock3::kAlt1:
+                return Build(rule.GetBlock3().GetAlt1().GetRule_table_key1(), std::move(service), std::move(cluster), rule.HasBlock2());
+            case TRule_table_ref_TBlock3::kAlt2:
+                return Build(rule, rule.GetBlock3().GetAlt2()).transform([](auto node) {
+                    return TYqlSource{.Node = std::move(node)};
+                });
+            case TRule_table_ref_TBlock3::kAlt3:
+                return Build(rule, rule.GetBlock3().GetAlt3(), std::move(service), std::move(cluster)).transform([](auto node) {
+                    return TYqlSource{.Node = std::move(node)};
+                });
+            case TRule_table_ref_TBlock3::ALT_NOT_SET:
+                YQL_ENSURE(false, "Unreachable");
+        }
     }
 
     TMaybe<TSQLResult<TYqlSource>> TryBuildCTE(const TRule_table_ref& rule) {
@@ -1095,43 +1373,17 @@ private:
             node = cte->Node;
         }
 
+        auto alias = cte->Alias;
+        alias.Position = Ctx_.Pos();
+
         return TYqlSource{
             .Node = std::move(node),
-            .Alias = cte->Alias,
+            .Alias = std::move(alias),
         };
     }
 
     TSQLResult<TYqlSource>
     Build(
-        const TRule_table_ref::TBlock3& block,
-        TString service,
-        TDeferredAtom cluster,
-        bool isAnonymous,
-        bool isClusterExplicit)
-    {
-        switch (block.GetAltCase()) {
-            case TRule_table_ref_TBlock3::kAlt1:
-                return Build(
-                    block.GetAlt1().GetRule_table_key1(),
-                    std::move(service),
-                    std::move(cluster),
-                    isAnonymous);
-            case TRule_table_ref_TBlock3::kAlt2:
-                return Unsupported("an_id_expr LPAREN (table_arg (COMMA table_arg)* COMMA?)? RPAREN");
-            case TRule_table_ref_TBlock3::kAlt3:
-                return Build(
-                           block.GetAlt3(),
-                           std::move(service),
-                           std::move(cluster),
-                           isAnonymous,
-                           isClusterExplicit)
-                    .transform([](auto x) { return TYqlSource{.Node = std::move(x)}; });
-            case TRule_table_ref_TBlock3::ALT_NOT_SET:
-                YQL_ENSURE(false, "Unreachable");
-        }
-    }
-
-    TSQLResult<TYqlSource> Build(
         const TRule_table_key& rule,
         TString service,
         TDeferredAtom cluster,
@@ -1145,11 +1397,7 @@ private:
             return std::unexpected(ESQLError::Basic);
         }
 
-        if (rule.HasBlock2()) {
-            return Unsupported("(VIEW view_name)");
-        }
-
-        TString key = Id(rule.GetRule_id_table_or_type1(), *this);
+        auto [key, view] = TableKeyImpl(rule, *this, isAnonymous);
         if (key.empty()) {
             return std::unexpected(ESQLError::Basic);
         }
@@ -1158,6 +1406,7 @@ private:
             .Service = std::move(service),
             .Cluster = std::move(cluster),
             .Key = TDeferredAtom(Ctx_.Pos(), key),
+            .View = std::move(view),
             .IsAnonymous = isAnonymous,
         };
 
@@ -1172,14 +1421,46 @@ private:
     }
 
     TNodeResult Build(
+        const TRule_table_ref& rule,
+        const TRule_table_ref::TBlock3::TAlt2& alt)
+    {
+        Y_UNUSED(alt);
+
+        if (auto maybe = AsTableImpl(rule)) {
+            return Wrap(static_cast<INode*>(maybe->Get()));
+        }
+
+        TTableRef result;
+        TTableHints tableHints;
+        TMaybe<TString> keyFunc;
+        if (!TableRefImpl(rule, result, /*unorderedSubquery=*/false, tableHints, keyFunc)) {
+            return std::unexpected(ESQLError::Basic);
+        }
+
+        TSourcePtr source = result.Source;
+        if (!source) {
+            source = BuildTableSource(Ctx_.Pos(), result);
+        }
+
+        if (const auto contextHints = GetContextHints(Ctx_);
+            (tableHints || contextHints) &&
+            !source->SetTableHints(Ctx_, Ctx_.Pos(), tableHints, contextHints))
+        {
+            return std::unexpected(ESQLError::Basic);
+        }
+
+        return ToNode(Wrap(std::move(source)));
+    }
+
+    TNodeResult Build(
+        const TRule_table_ref& rule,
         const TRule_table_ref::TBlock3::TAlt3& alt,
         TString service,
-        TDeferredAtom cluster,
-        bool isAnonymous,
-        bool isClusterExplicit)
+        TDeferredAtom cluster)
     {
         const auto& bindParameter = alt.GetRule_bind_parameter1();
         Token(bindParameter.GetToken1());
+        const TPosition position = Ctx_.Pos();
 
         TString name;
         if (!NamedNodeImpl(bindParameter, name, *this)) {
@@ -1191,29 +1472,88 @@ private:
             return std::unexpected(ESQLError::Basic);
         }
 
-        if (auto source = GetYqlSource(node)) {
-            if (isAnonymous) {
-                return Unsupported("COMMAT bind_parameter");
-            }
-
-            if (isClusterExplicit && !Ctx_.Warning(Ctx_.Pos(), TIssuesIds::WARNING, [](auto& out) {
-                    out << "Explicit cluster is ignored";
-                }))
-            {
+        if (GetYqlSource(node)) {
+            return BuildNamedYqlSource(rule, alt, std::move(node));
+        }
+        if (node->GetSource()) {
+            return Unsupported("bind parameter referencing a legacy source");
+        }
+        if (alt.HasBlock2()) {
+            if (alt.HasBlock3()) {
+                Ctx_.Error() << "View is not supported for subqueries";
                 return std::unexpected(ESQLError::Basic);
             }
 
-            return TNonNull(node);
+            const bool hasArguments = alt.GetBlock2().HasBlock2();
+            // Subqueries are lambdas; optional arguments add a WithOptionalArgs wrapper.
+            const bool isSubquery = node->GetLambdaNode() || node->GetOpName() == "WithOptionalArgs";
+            if (isSubquery || hasArguments) {
+                return UnsupportedBindParameterCall(hasArguments);
+            }
+        }
+        return BuildNamedTablePath(
+            rule,
+            alt,
+            position,
+            std::move(node),
+            std::move(service),
+            std::move(cluster));
+    }
+
+    TNodeResult BuildNamedYqlSource(const TRule_table_ref& rule, const TRule_table_ref::TBlock3::TAlt3& alt, TNodePtr node)
+    {
+        if (rule.HasBlock2()) {
+            return Unsupported("COMMAT bind_parameter");
+        }
+        if (alt.HasBlock2()) {
+            if (alt.HasBlock3()) {
+                Ctx_.Error() << "View is not supported for subqueries";
+                return std::unexpected(ESQLError::Basic);
+            }
+            return UnsupportedBindParameterCall(alt.GetBlock2().HasBlock2());
+        }
+        if (alt.HasBlock3()) {
+            return Unsupported("VIEW for bind_parameter");
+        }
+        if (rule.HasBlock1() && !Ctx_.Warning(Ctx_.Pos(), TIssuesIds::WARNING, [](auto& out) {
+                out << "Explicit cluster is ignored";
+            }))
+        {
+            return std::unexpected(ESQLError::Basic);
+        }
+        return TNonNull(std::move(node));
+    }
+
+    TNodeResult BuildNamedTablePath(
+        const TRule_table_ref& rule,
+        const TRule_table_ref::TBlock3::TAlt3& alt,
+        TPosition position,
+        TNodePtr node,
+        TString service,
+        TDeferredAtom cluster)
+    {
+        if (rule.HasBlock2() && alt.HasBlock3()) {
+            Ctx_.Error(position) << "View is not supported for anonymous tables";
+            return std::unexpected(ESQLError::Basic);
+        }
+        if (cluster.Empty()) {
+            return Unsupported("No cluster name given and no default cluster is selected");
+        }
+
+        TViewDescription view;
+        if (alt.HasBlock3()) {
+            view = Id(alt.GetBlock3().GetRule_view_name2(), *this);
         }
 
         TYqlTableRefArgs args = {
             .Service = std::move(service),
             .Cluster = std::move(cluster),
             .Key = TDeferredAtom(node, Ctx_),
-            .IsAnonymous = isAnonymous,
+            .View = std::move(view),
+            .IsAnonymous = rule.HasBlock2(),
         };
 
-        return TNonNull(BuildYqlTableRef(Ctx_.Pos(), std::move(args)));
+        return TNonNull(BuildYqlTableRef(position, std::move(args)));
     }
 
     TSQLResult<TVector<TNodePtr>> Build(const TRule_values_source_row& rule) {
@@ -1228,16 +1568,8 @@ private:
     }
 
     TSQLResult<TGroupBy> Build(const TRule_group_by_clause& rule) {
-        TPosition position = Ctx_.TokenPosition(rule.GetToken1());
         Token(rule.GetToken1());
-
-        if (rule.HasBlock2()) {
-            return Unsupported("GROUP COMPACT BY");
-        }
-
-        if (Ctx_.IsAnyUnusedHintForToken(position, [](const auto& hint) { return to_lower(hint.Name) == "compact"; })) {
-            return Unsupported("GROUP /*+ compact */ BY");
-        }
+        const bool isCompact = NSQLTranslationV1::IsCompactGroupBy(Ctx_, rule);
 
         if (TPosition position; IsDistinctOptSet(rule.GetRule_opt_set_quantifier4(), position)) {
             Ctx_.Error(position) << "DISTINCT is not supported in GROUP BY clause yet!";
@@ -1248,21 +1580,40 @@ private:
             return Unsupported("GROUP BY ... WITH an_id");
         }
 
-        return Build(rule.GetRule_grouping_element_list5());
+        auto groupBy = Build(rule.GetRule_grouping_element_list5());
+        if (groupBy) {
+            groupBy->IsCompact = isCompact;
+        }
+        return groupBy;
     }
 
     TSQLResult<TGroupBy> Build(const TRule_grouping_element_list& rule) {
         TVector<TGroupBy::TElement> elements(Reserve(1 + rule.GetBlock2().size()));
 
+        const auto append = [&](TGroupBy::TElement element) {
+            if (const auto* key = std::get_if<TNodePtr>(&element)) {
+                if (const auto* keys = (*key)->ContentListPtr()) {
+                    if (keys->empty()) {
+                        elements.emplace_back(TGroupingSets{.Sets = {{}}});
+                    } else {
+                        elements.insert(elements.end(), keys->begin(), keys->end());
+                    }
+                    return;
+                }
+            }
+
+            elements.emplace_back(std::move(element));
+        };
+
         if (auto result = Build(rule.GetRule_grouping_element1())) {
-            elements.emplace_back(std::move(*result));
+            append(std::move(*result));
         } else {
             return std::unexpected(result.error());
         }
 
         for (const auto& block : rule.GetBlock2()) {
             if (auto result = Build(block.GetRule_grouping_element2())) {
-                elements.emplace_back(std::move(*result));
+                append(std::move(*result));
             } else {
                 return std::unexpected(result.error());
             }
@@ -1291,34 +1642,37 @@ private:
     }
 
     TNodeResult Build(const TRule_ordinary_grouping_set& rule) {
-        const auto& namedExpr = rule.GetRule_named_expr1();
-        if (namedExpr.HasBlock2()) {
-            return Unsupported("GROUP BY aliases");
-        }
-
-        TNodeResult result = Build(
-            namedExpr.GetRule_expr1(),
-            EColumnRefState::Allow,
-            ESmartParenthesis::GroupBy);
-
+        TColumnRefScope scope(Ctx_, EColumnRefState::Allow);
+        TNodeResult result = NamedExpr(rule.GetRule_named_expr1(), EExpr::GroupBy);
         if (!result) {
             return std::unexpected(result.error());
         }
 
         TNodePtr expr = std::move(*result);
 
-        const TString label = expr->GetLabel();
-        const bool isColumn = expr->GetColumnName();
-        const bool isGroupingSet = expr->ContentListPtr();
+        const auto validateKey = [&](const TNodePtr& key) {
+            if (Ctx_.YqlSelectAllowUnnamedGroupByExpr || key->GetLabel() || key->GetColumnName()) {
+                return true;
+            }
 
-        if (isGroupingSet) {
-            return TNonNull(std::move(expr));
-        }
-
-        if (!label && !isColumn && !Ctx_.YqlSelectAllowUnnamedGroupByExpr) {
-            Ctx_.Error()
+            Ctx_.Error(key->GetPos())
                 << "Unnamed expressions are not supported here. "
                 << "Please use '<expr> AS <name>' or PRAGMA YqlSelectAllowUnnamedGroupByExpr";
+            return false;
+        };
+
+        if (const auto* keys = expr->ContentListPtr()) {
+            if (expr->GetLabel()) {
+                TPosition pos = expr->GetLabelPos().GetOrElse(expr->GetPos());
+                Ctx_.Error(std::move(pos)) << "Unable to use aliases for list of named expressions";
+                return std::unexpected(ESQLError::Basic);
+            }
+            for (const auto& key : *keys) {
+                if (!validateKey(key)) {
+                    return std::unexpected(ESQLError::Basic);
+                }
+            }
+        } else if (!validateKey(expr)) {
             return std::unexpected(ESQLError::Basic);
         }
 
@@ -1481,7 +1835,7 @@ private:
         return sqlExpr.Build(rule);
     }
 
-    TSQLResult<TMaybe<TString>> Label(const TRule_result_column::TAlt2& rule) {
+    TSQLResult<TMaybe<TTermLabel>> Label(const TRule_result_column::TAlt2& rule) {
         if (!rule.HasBlock2()) {
             return Nothing();
         }
@@ -1494,7 +1848,7 @@ private:
                     return std::unexpected(ESQLError::Basic);
                 }
 
-                return id;
+                return TTermLabel{.Content = std::move(id), .IsExplicit = true};
             }
             case TRule_result_column_TAlt2_TBlock2::kAlt2: {
                 if (!Ctx_.AnsiOptionalAs) {
@@ -1510,7 +1864,7 @@ private:
                     return std::unexpected(ESQLError::Basic);
                 }
 
-                return id;
+                return TTermLabel{.Content = std::move(id), .IsExplicit = false};
             }
             case TRule_result_column_TAlt2_TBlock2::ALT_NOT_SET:
                 YQL_ENSURE(false, "Unreachable");
@@ -1605,7 +1959,7 @@ private:
         return op;
     }
 
-    TNodeResult Finalize(TSQLResult<TYqlSelectArgs> select) {
+    TSourceResult Finalize(TSQLResult<TYqlSelectArgs> select) {
         if (!select) {
             return std::unexpected(select.error());
         }
@@ -1682,11 +2036,18 @@ private:
         return UnsupportedYqlSelect(Ctx_, message);
     }
 
-    TNodeResult WithForkedNamespace(std::invocable<TYqlSelect&> auto&& f) {
+    std::unexpected<ESQLError> UnsupportedBindParameterCall(bool hasArguments) {
+        return Unsupported(
+            hasArguments
+                ? "bind_parameter call with arguments as a table source"
+                : "bind_parameter call with an empty argument list as a table source");
+    }
+
+    auto WithForkedNamespace(std::invocable<TYqlSelect&> auto&& f) -> decltype(f(std::declval<TYqlSelect&>())) {
         TYqlSelect that(*this);
         that.ForkNamespace();
 
-        TNodeResult result = f(that);
+        auto result = f(that);
         if (result && !that.WarnUnusedCTEs()) {
             return std::unexpected(ESQLError::Basic);
         }
@@ -1713,8 +2074,7 @@ TNodeResult BuildYqlSelectStatement(
     TSqlTranslation& that,
     const NSQLv1Generated::TRule_select_stmt& rule)
 {
-    return TYqlSelect(that)
-        .Build(rule)
+    return BuildYqlSelect(that, rule)
         .transform([](auto x) {
             return TNonNull(BuildYqlStatement(std::move(x)));
         });
@@ -1724,11 +2084,31 @@ TNodeResult BuildYqlSelectStatement(
     TSqlTranslation& that,
     const NSQLv1Generated::TRule_values_stmt& rule)
 {
-    return TYqlSelect(that)
-        .Build(rule)
+    return BuildYqlSelect(that, rule)
         .transform([](auto x) {
             return TNonNull(BuildYqlStatement(std::move(x)));
         });
+}
+
+TSourceResult BuildYqlSelect(
+    TSqlTranslation& that,
+    const NSQLv1Generated::TRule_select_stmt& rule)
+{
+    return TYqlSelect(that).Build(rule);
+}
+
+TSourceResult BuildYqlSelect(
+    TSqlTranslation& that,
+    const NSQLv1Generated::TRule_values_stmt& rule)
+{
+    return TYqlSelect(that).Build(rule);
+}
+
+TSourceResult BuildYqlSelect(
+    TSqlTranslation& that,
+    const NSQLv1Generated::TRule_into_values_source& rule)
+{
+    return TYqlSelect(that).Build(rule);
 }
 
 TNodeResult BuildYqlSelectSubExpr(

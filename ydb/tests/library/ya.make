@@ -103,6 +103,7 @@ END()
 RECURSE(
     logbroker_federation
     compatibility
+    replication
     stability
     clients
     flavours

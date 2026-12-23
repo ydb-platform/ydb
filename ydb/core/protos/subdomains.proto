@@ -34,6 +34,7 @@ message TSchemeLimits {
     optional uint64 MaxImports = 17;
 
     optional uint64 MaxColumnTableColumns = 18;
+    optional uint64 MaxTiers = 19; // Read-only. Inherited when a subdomain is created.
 }
 
 message TSubDomainSettings {
@@ -109,19 +110,21 @@ message TDiskSpaceUsage {
 }
 
 message TDomainState {
-    optional bool DiskQuotaExceeded = 1; // also set when StorageSpaceExhausted is set
+    optional bool DiskQuotaExceeded = 1; // includes storage exhaustion unless SeparateStorageSpaceErrors is true
     optional bool SmallBlobsQuotaExceeded = 2;
     optional bool StorageSpaceExhausted = 3; // storage pools of the database are running out of space (reported by BS_CONTROLLER)
-    optional bool DataReadOnly = 4;
-    optional uint64 DataReadOnlyVersion = 5;
-    optional bool DataReadOnlyReady = 6;
-    optional uint32 DataReadOnlyStatus = 7;
-    optional string DataReadOnlyIssue = 8;
+    // Set only while storage is exhausted and the controller has enabled independent error reporting.
+    optional bool SeparateStorageSpaceErrors = 4;
+    optional bool DataReadOnly = 5;
+    optional uint64 DataReadOnlyVersion = 6;
+    optional bool DataReadOnlyReady = 7;
+    optional uint32 DataReadOnlyStatus = 8;
+    optional string DataReadOnlyIssue = 9;
 }
 
 // Disk space quotas exactly as SchemeShard enforces them, together with the usage it compares them against.
 // Lets clients show the quota state without reproducing SchemeShard accounting rules.
-// Whether the quotas are exceeded is reported in TDomainState.DiskQuotaExceeded (which StorageSpaceExhausted sets as well).
+// See TDomainState.DiskQuotaExceeded for how storage exhaustion affects the reported quota state.
 message TDiskSpaceQuotaUsage {
     enum EMode {
         MODE_UNSPECIFIED = 0;

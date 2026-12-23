@@ -95,10 +95,13 @@ void THostManager::Reset()
 
 TString THostManager::GetProxyForHeavyRequest(const TClientContext& context)
 {
-    auto cluster = context.ProxyAddress ? *context.ProxyAddress : context.ServerName;
+    // The host list is always fetched from ServerName; ProxyAddress only sets the route to it.
+    auto clusterKey = context.ProxyAddress
+        ? Format("%v@%v", context.ServerName, *context.ProxyAddress)
+        : context.ServerName;
     {
         auto guard = Guard(Lock_);
-        auto it = ClusterHosts_.find(cluster);
+        auto it = ClusterHosts_.find(clusterKey);
         if (it != ClusterHosts_.end() && it->second.GetAge() < context.Config->HostListUpdateInterval) {
             return it->second.ChooseHostOrThrow();
         }
@@ -108,7 +111,7 @@ TString THostManager::GetProxyForHeavyRequest(const TClientContext& context)
     auto result = hostList.ChooseHostOrThrow();
     {
         auto guard = Guard(Lock_);
-        ClusterHosts_.insert_or_assign(cluster, std::move(hostList));
+        ClusterHosts_.insert_or_assign(clusterKey, std::move(hostList));
     }
     return result;
 }

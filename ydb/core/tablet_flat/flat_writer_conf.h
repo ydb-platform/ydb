@@ -9,6 +9,7 @@
 
 #include <util/system/types.h>
 #include <util/generic/vector.h>
+#include <optional>
 
 namespace NKikimr {
 namespace NTabletFlatExecutor {
@@ -33,6 +34,9 @@ namespace NWriter {
 
         TVector<ui8> BlobsChannels = {NTable::TScheme::DefaultChannel};   /* Channel for external blobs */
         ui8 OuterChannel = NTable::TScheme::DefaultChannel;   /* Channel for packed cell values */
+        // Named tiers keep page collection metadata on the descriptor channel.
+        // When unset, each collection stores its metadata alongside its data.
+        std::optional<ui8> PageTableChannel;
         ui8 ExtraChannel = NTable::TScheme::DefaultChannel;   /* Channel for storing additional data */
         NUtil::TChannelsShares ChannelsShares; /* Channels shares for data distribution */
         TVector<TGroup> Groups; /* Per page collection settings, by slot of the part (see TPartSlots), except outer */
@@ -44,14 +48,13 @@ namespace NWriter {
 
     /**
      * Descriptor pages are written to the main channel of the leader family room. A separate descriptor
-     * collection is used when the main group goes to another channel or an index goes into its
-     * group's data collection. Returns true if a collection was added.
+     * collection is used when the main group goes to another channel. Otherwise the descriptor
+     * shares the leading group's data collection. Returns true if a collection was added.
      */
     inline bool ApplyDescriptorChannel(NTable::NPage::TConf& layout, TConf& writer, ui8 descriptorChannel) {
         Y_ENSURE(!writer.Groups.empty());
 
-        const bool indexesInDescriptor = layout.Layout.KeyIndexInDescriptor && layout.Layout.GroupIndexesInDescriptor;
-        if (descriptorChannel == writer.Groups[0].Channel && indexesInDescriptor) {
+        if (descriptorChannel == writer.Groups[0].Channel) {
             return false;
         }
 

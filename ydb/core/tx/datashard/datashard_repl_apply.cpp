@@ -327,6 +327,7 @@ public:
         TDataShardUserDb userDb(*Self, txc.DB, 0, Self->GetMvccVersion(), counters, ctx.Now());
         TDataShardChangeGroupProvider groupProvider(*Self, txc.DB);
         THolder<IDataShardChangeCollector> collector;
+        bool deferAsyncIndex = false;
         if (userTable.HasAsyncIndexes()) {
             const auto indexKeySizePolicy = userTable.IsReplicated()
                 ? EAsyncIndexKeySizePolicy::SkipOversizedIntermediateKeys
@@ -334,14 +335,18 @@ public:
             collector.Reset(CreateChangeCollector(*Self, userDb, groupProvider, txc.DB, userTable, indexKeySizePolicy));
             // Previously staged base writes are the logical pre-image for new
             // global-consistency stream records, including after a shard reboot.
+            bool hasStagedIndexChanges = false;
             for (ui64 openTxId : txc.DB.GetOpenTxs(userTable.LocalTid)) {
                 userDb.AddCommitTxId(fullTableId, openTxId);
+                hasStagedIndexChanges = hasStagedIndexChanges || Self->HasLockChangeRecords(openTxId);
             }
+            deferAsyncIndex = userTable.IsReplicated()
+                && (AppData()->FeatureFlags.GetEnableGlobalReplicationAsyncIndexCommit() || hasStagedIndexChanges);
         }
 
         try {
             for (const auto& change : msg.GetChanges()) {
-                if (!ApplyChange(txc, fullTableId, userTable, source, change, userDb, collector.Get())) {
+                if (!ApplyChange(txc, fullTableId, userTable, source, change, userDb, collector.Get(), deferAsyncIndex)) {
                     Y_ENSURE(Result);
                     break;
                 }
@@ -386,7 +391,7 @@ public:
     bool ApplyChange(
             TTransactionContext& txc, const TTableId& tableId, const TUserTable& userTable,
             TReplicationSourceState& source, const NKikimrTxDataShard::TEvApplyReplicationChanges::TChange& change,
-            TDataShardUserDb& userDb, IDataShardChangeCollector* collector)
+            TDataShardUserDb& userDb, IDataShardChangeCollector* collector, bool deferAsyncIndex)
     {
         Y_ENSURE(userTable.IsReplicated() || Self->IsIncrementalRestore());
 
@@ -475,7 +480,10 @@ public:
 
         if (writeTxId) {
             if (collector) {
-                if (!collector->OnUpdate(tableId, userTable.LocalTid, rop, key, update, *MvccVersion, nullptr)) {
+                const bool collected = deferAsyncIndex
+                    ? collector->OnUpdateTx(tableId, userTable.LocalTid, rop, key, update, writeTxId, nullptr)
+                    : collector->OnUpdate(tableId, userTable.LocalTid, rop, key, update, *MvccVersion, nullptr);
+                if (!collected) {
                     throw TNotReadyTabletException();
                 }
             }

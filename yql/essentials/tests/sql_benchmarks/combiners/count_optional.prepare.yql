@@ -1,0 +1,5 @@
+SELECT
+    IF(index % 2L == 0L, index, NULL) AS item
+FROM
+    Input
+;

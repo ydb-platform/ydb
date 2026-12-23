@@ -7,6 +7,7 @@ REQUIREMENTS(cpu:1)
 SIZE(MEDIUM)
 
 SRCS(
+    kqp_compile_cache_snapshots_ut.cpp
     kqp_document_api_ut.cpp
     kqp_kill_session_ut.cpp
     kqp_qs_queries_ut.cpp
@@ -20,6 +21,7 @@ PEERDIR(
     contrib/libs/fmt
     library/cpp/threading/local_executor
     ydb/core/kqp
+    ydb/core/kqp/opt/rbo
     ydb/core/kqp/ut/common
     ydb/core/tx/columnshard/hooks/testing
     yql/essentials/sql/pg

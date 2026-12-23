@@ -2,6 +2,7 @@
 
 #include "transaction.h"
 #include "deferred_publication_ack_tracker.h"
+#include "writer_metrics.h"
 
 #include <ydb/public/sdk/cpp/src/client/topic/common/callback_context.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/common.h>
@@ -160,6 +161,7 @@ private:
     friend class TWriteSession;
     friend class TSimpleBlockingWriteSession;
     friend struct TProducerRetryPolicyTestHelper;
+    friend struct TWriteSessionConnectTestHelper;
 
 private:
     using TClientMessage = Ydb::Topic::StreamWriteMessage::FromClient;
@@ -246,6 +248,9 @@ private:
         mutable std::vector<std::string_view> OriginalDataRefs;
         mutable std::vector<TInstant> CreatedAt;
         mutable std::vector<std::optional<std::string>> MessageKeys;
+        mutable std::vector<std::vector<std::pair<std::string, std::string>>> MessageMetadata;
+        mutable std::vector<uint64_t> MessageSeqNos;
+        mutable std::vector<std::string> PartitionKeysSample;
         mutable TBuffer Data;
         bool Compressed = false;
         mutable bool Valid = true;
@@ -265,6 +270,9 @@ private:
             OriginalDataRefs.swap(rhs.OriginalDataRefs);
             CreatedAt.swap(rhs.CreatedAt);
             MessageKeys.swap(rhs.MessageKeys);
+            MessageMetadata.swap(rhs.MessageMetadata);
+            MessageSeqNos.swap(rhs.MessageSeqNos);
+            PartitionKeysSample.swap(rhs.PartitionKeysSample);
             Data.Swap(rhs.Data);
             Compressed = rhs.Compressed;
 
@@ -272,6 +280,9 @@ private:
             rhs.OriginalDataRefs.clear();
             rhs.CreatedAt.clear();
             rhs.MessageKeys.clear();
+            rhs.MessageMetadata.clear();
+            rhs.MessageSeqNos.clear();
+            rhs.PartitionKeysSample.clear();
         }
     };
 
@@ -444,20 +455,22 @@ private:
     void Start(const TDuration& delay);
     void InitWriter();
 
-    void OnConnect(TPlainStatus&& st, typename IProcessor::TPtr&& processor,
+    std::optional<uint64_t> OnConnect(TPlainStatus&& st, typename IProcessor::TPtr&& processor,
                 const NYdbGrpc::IQueueClientContextPtr& connectContext);
     void OnConnectTimeout(const NYdbGrpc::IQueueClientContextPtr& connectTimeoutContext);
     void ResetForRetryImpl();
     THandleResult RestartImpl(const TPlainStatus& status);
     void Connect(const TDuration& delay);
     void InitImpl();
-    void ReadFromProcessor(); // Assumes that we're under lock.
+    static void ReadFromProcessor(const std::shared_ptr<TCallbackContext<TWriteSessionImpl>>& cbContext,
+                                  uint64_t generation);
     void WriteToProcessorImpl(TClientMessage&& req, size_t requestMemoryUsage = 0); // Assumes that we're under lock.
-    void OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration);
+    std::optional<TCloseNotification> OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration,
+                                                 bool& doRead, std::function<void()>& completeInitSeqNo);
     void OnWriteDone(NYdbGrpc::TGrpcStatus&& status, size_t connectionGeneration);
     void OnWriteRequestDone(size_t requestMemoryUsage);
     bool TryIssueContinuationTokenImpl();
-    TProcessSrvMessageResult ProcessServerMessageImpl();
+    TProcessSrvMessageResult ProcessServerMessageImpl(TPlainStatus& errorStatus);
     TMemoryUsageChange OnMemoryUsageChangedImpl(i64 diff);
     TBuffer CompressBufferImpl(std::vector<std::string_view>& data, ECodec codec, i32 level);
     void CompressImpl(TBlock&& block);
@@ -477,6 +490,7 @@ private:
     void SendBatchBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     void SendStandardBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     [[nodiscard]] TPendingWrites AbortImpl();
+    TCloseNotification PrepareCloseImpl(TSessionClosedEvent event, bool failInitSeqNo);
     void CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues);
     void CloseImpl(EStatus statusCode, const std::string& message);
     void CloseImpl(TPlainStatus&& status);
@@ -510,6 +524,9 @@ private:
     const bool CloseOnInactivePartition;
     std::shared_ptr<TTopicClient::TImpl> Client;
     std::shared_ptr<TGRpcConnectionsImpl> Connections;
+    // The lease refers to the registry in Connections and the name in Settings.
+    TWriterNameLease WriterNameLease;
+    std::shared_ptr<TWriterMetrics> WriterMetrics;
 
     std::shared_ptr<IWriteSessionConnectionProcessorFactory> ConnectionFactory;
     TDbDriverStatePtr DbDriverState;

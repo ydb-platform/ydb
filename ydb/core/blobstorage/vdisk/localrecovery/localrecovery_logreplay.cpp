@@ -94,12 +94,12 @@ namespace NKikimr {
         void SendReadLogRequest(const TActorContext &ctx, NPDisk::TLogPosition pos) {
             PrevLogPos = pos;
             ctx.Send(LocRecCtx->PDiskCtx->PDiskId,
-                new NPDisk::TEvReadLog(LocRecCtx->PDiskCtx->Dsk->Owner, LocRecCtx->PDiskCtx->Dsk->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvReadLog>(LocRecCtx->PDiskCtx->Dsk->Owner, LocRecCtx->PDiskCtx->Dsk->OwnerRound,
                         PrevLogPos));
         }
 
         void Finish(const TActorContext &ctx, NKikimrProto::EReplyStatus status, const TString &errorReason) {
-            ctx.Send(ParentId, new TEvRecoveryLogReplayDone(status, errorReason, RecoveredLsn));
+            ctx.Send(ParentId, NActors::NewEvent<TEvRecoveryLogReplayDone>(status, errorReason, RecoveredLsn));
             Die(ctx);
         }
 
@@ -853,8 +853,8 @@ namespace NKikimr {
                 } merger{this};
 
                 TLevelSegment<TKeyLogoBlob, TMemRecLogoBlob>::TMemIterator blobIter(iter.Get().SstPtr.Get());
-                for (blobIter.SeekToFirst(); blobIter.Valid(); blobIter.Next()) {
-                    blobIter.PutToMerger(&merger);
+                for (blobIter.SeekToFirst(); blobIter.Valid();) {
+                    blobIter.PutToMergerAndAdvance(&merger);
                 }
             }
         }

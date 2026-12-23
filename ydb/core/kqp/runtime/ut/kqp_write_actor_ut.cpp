@@ -82,13 +82,13 @@ NYql::NDqProto::TCheckpoint MakeCheckpoint(ui64 id) {
     return checkpoint;
 }
 
-TUnboxedValueBatch MakeData(THolderFactory& holderFactory, const TVector<ui64>& keys) {
+TUnboxedValueBatch MakeData(THolderFactory& holderFactory, const TVector<ui64>& keys, TStringBuf value = "value") {
     TUnboxedValueBatch batch;
     for (const auto key : keys) {
         NUdf::TUnboxedValue* items = nullptr;
         auto row = holderFactory.CreateDirectArrayHolder(2, items);
         items[0] = NUdf::TUnboxedValuePod(key);
-        items[1] = MakeString("value");
+        items[1] = MakeString(value);
         batch.emplace_back(std::move(row));
     }
     return batch;
@@ -164,9 +164,13 @@ public:
         : TSinkOwner(callbacks, MakeSettings(kind))
     {}
 
-    TSinkOwner(TCallbacks& callbacks, NKikimrKqp::TKqpTableSinkSettings settings)
+    TSinkOwner(TCallbacks& callbacks, NKikimrKqp::TKqpTableSinkSettings settings,
+            TIntrusivePtr<TKqpCounters> counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>()),
+            THashMap<TString, TString> taskParams = {})
         : Callbacks(callbacks)
         , Settings(std::move(settings))
+        , Counters(std::move(counters))
+        , TaskParams(std::move(taskParams))
         , Alloc(std::make_shared<TScopedAlloc>(__LOCATION__))
         , MemoryInfo("KqpDirectWriteActorTest")
         , HolderFactory(Alloc->Ref(), MemoryInfo)
@@ -182,7 +186,7 @@ public:
     void Bootstrap() {
         TGuard guard(*Alloc);
         auto factory = MakeIntrusive<TDqAsyncIoFactory>();
-        RegisterKqpWriteActor(*factory, MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>()));
+        RegisterKqpWriteActor(*factory, Counters);
         NYql::NDqProto::TTaskOutput output;
         const THashMap<TString, TString> params;
         IActor* actor;
@@ -198,7 +202,7 @@ public:
                 .TransformOutput = MakeIntrusive<TReturningKeys>(Callbacks),
                 .Callback = &Callbacks,
                 .SecureParams = params,
-                .TaskParams = params,
+                .TaskParams = TaskParams,
                 .TypeEnv = TypeEnv,
                 .HolderFactory = HolderFactory,
                 .Alloc = Alloc,
@@ -215,7 +219,7 @@ public:
                 .TaskId = 1,
                 .Callback = &Callbacks,
                 .SecureParams = params,
-                .TaskParams = params,
+                .TaskParams = TaskParams,
                 .TypeEnv = TypeEnv,
                 .HolderFactory = HolderFactory,
                 .Alloc = Alloc,
@@ -252,6 +256,8 @@ private:
 
     TCallbacks& Callbacks;
     const NKikimrKqp::TKqpTableSinkSettings Settings;
+    TIntrusivePtr<TKqpCounters> Counters;
+    const THashMap<TString, TString> TaskParams;
     std::shared_ptr<TScopedAlloc> Alloc;
     TMemoryUsageHolder MemoryInfo;
     THolderFactory HolderFactory;
@@ -264,7 +270,8 @@ public:
     using TWrite = TEvPipeCache::TEvForward::TPtr;
 
     explicit TSinkFixture(ETableKind kind = ETableKind::Column, i64 memoryLimit = 64_MB,
-            TPartitions partitions = {{ShardId, Nothing()}}, ui64 maxRetryResolvesPerShard = 5)
+            TPartitions partitions = {{ShardId, Nothing()}}, ui64 maxRetryResolvesPerShard = 5,
+            bool enableStreamingQueriesCounters = false, THashMap<TString, TString> taskParams = {})
         : PreviousSettings(GetWriteActorSettings())
         , Kind(kind)
         , RowPartitions(std::move(partitions))
@@ -275,14 +282,16 @@ public:
         settings->MaxRetryResolvesPerShard = maxRetryResolvesPerShard;
         SetWriteActorSettings(settings);
 
-        Runtime.Initialize(TAppPrepare().Unwrap());
+        auto app = TAppPrepare();
+        app.FeatureFlags.SetEnableStreamingQueriesCounters(enableStreamingQueriesCounters);
+        Runtime.Initialize(app.Unwrap());
         Runtime.SetDispatchTimeout(TDuration::Seconds(5));
         Edge = Runtime.AllocateEdgeActor();
         SchemeCache = Runtime.AllocateEdgeActor();
         PipeCache = Runtime.AllocateEdgeActor();
         Runtime.RegisterService(MakeSchemeCacheID(), SchemeCache);
         Runtime.RegisterService(MakePipePerNodeCacheID(false), PipeCache);
-        Owner = Runtime.Register(new TSinkOwner(Callbacks, Kind));
+        Owner = Runtime.Register(new TSinkOwner(Callbacks, MakeSettings(Kind), Counters, std::move(taskParams)));
         Resolve();
         UNIT_ASSERT_VALUES_EQUAL(Callbacks.Resumes, 1);
     }
@@ -332,6 +341,10 @@ public:
             UNIT_ASSERT(result.emplace(shardId, std::move(event)).second);
         }
         return result;
+    }
+
+    NMonitoring::TDynamicCounterPtr GetSinkCounters() const {
+        return Counters->GetKqpCounters()->FindSubgroup("subsystem", "DqSinkTracker");
     }
 
     void AssertNoWrites() {
@@ -497,6 +510,7 @@ private:
         Runtime.Send(event->Sender, SchemeCache, new TEvTxProxySchemeCache::TEvResolveKeySetResult(request));
     }
 
+    TIntrusivePtr<TKqpCounters> Counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>());
     const TWriteActorSettings PreviousSettings;
     const ETableKind Kind;
     TPartitions RowPartitions;
@@ -1515,12 +1529,751 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         CheckWriterResolveOutcome(EResolveOutcome::SerializableRead, true);
     }
 
+    // Two such values fit in one 16 MiB message. The 8 MiB operation target puts each in its own matrix.
+    constexpr size_t LargeWriteValueBytes = 8_MB - 24;
+
+    struct TBufferedWriteFixture {
+        const TWriteActorSettings Previous = GetWriteActorSettings();
+        TCallbacks Callbacks;
+        TTestActorRuntime Runtime;
+        TActorId Edge, Pipe, Writer, Owner;
+        IKqpTransactionManagerPtr Manager = CreateKqpTransactionManager();
+
+        TBufferedWriteFixture(ui64 payloadLimit, ui64 memoryLimit, TPartitioning::TCPtr partitioning = {},
+                bool streamWrite = true, bool enablePayloadLimit = true) {
+            // Inject actor settings directly so protocol tests can exercise several messages with less memory.
+            auto limits = MakeIntrusive<TWriteActorSettings>(Previous);
+            limits->EnableDataShardWritePayloadLimit = enablePayloadLimit;
+            limits->DataShardMaxWritePayloadBytes = payloadLimit;
+            limits->InFlightMemoryLimitPerActorBytes = memoryLimit;
+            SetWriteActorSettings(limits);
+            TAppPrepare app;
+            app.FeatureFlags.SetEnableDataShardUncommittedWriteSeqNum(false);
+            Runtime.Initialize(app.Unwrap());
+            Runtime.SetDispatchTimeout(TDuration::Seconds(5));
+            Edge = Runtime.AllocateEdgeActor();
+            Pipe = Runtime.AllocateEdgeActor();
+            Runtime.RegisterService(MakePipePerNodeCacheID(false), Pipe);
+            if (!partitioning) {
+                TKeyDesc::TPartitionInfo partition(ShardId);
+                partition.Range.ConstructInPlace();
+                partitioning = std::make_shared<TPartitioning>(TVector<TKeyDesc::TPartitionInfo>{partition}, 1);
+            }
+            Manager->SetIsolationLevel(NKqpProto::ISOLATION_LEVEL_SERIALIZABLE);
+            Manager->SetTableMeta(TableId, {std::move(partitioning), {NScheme::TTypeInfo(NScheme::NTypeIds::Uint64)}});
+            Writer = StartBufferWriter(Runtime, Edge, Manager);
+            auto settings = MakeBufferSinkSettings(Runtime, Writer, Manager->GetIsolationLevel());
+            settings.SetEnableStreamWrite(streamWrite);
+            Owner = Runtime.Register(new TSinkOwner(Callbacks, std::move(settings)));
+        }
+
+        ~TBufferedWriteFixture() {
+            SetWriteActorSettings(MakeIntrusive<TWriteActorSettings>(Previous));
+        }
+
+        void Write(TVector<ui64> keys, TString value = "value", bool finished = true) {
+            Runtime.Send(Owner, Edge, new TSinkOwner::TEvExecute(
+                [keys = std::move(keys), value = std::move(value), finished](auto& sink, auto& factory) {
+                    sink.SendData(MakeData(factory, keys, value), 0, Nothing(), finished);
+                }), 0, /*viaActorSystem=*/true);
+            UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvents::TEvWakeup>(Edge));
+        }
+
+        void WaitForSink() {
+            Runtime.WaitFor("forward sink finished", [&] { return Callbacks.Finished || !Callbacks.Errors.Empty(); });
+            UNIT_ASSERT_C(Callbacks.Errors.Empty(), Callbacks.Errors.ToOneLineString());
+        }
+
+        void Flush() {
+            auto ev = MakeHolder<TEvKqpBuffer::TEvFlush>();
+            ev->ExecuterActorId = Edge;
+            Runtime.Send(Writer, Edge, ev.Release());
+        }
+
+        void Commit() {
+            auto ev = MakeHolder<TEvKqpBuffer::TEvCommit>();
+            ev->ExecuterActorId = Edge;
+            ev->TxId = 99;
+            Runtime.Send(Writer, Edge, ev.Release());
+        }
+
+        void CheckNoWrite() {
+            Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+            for (const auto& event : Runtime.CaptureMailboxEvents(Pipe.Hint(), Pipe.NodeId())) {
+                UNIT_ASSERT(event->GetTypeRewrite() != TEvPipeCache::EvForward);
+            }
+        }
+
+        void ReplyWithWriteLock(const TEvPipeCache::TEvForward::TPtr& event) {
+            const auto shard = event->Get()->TabletId;
+            NKikimrDataEvents::TLock lock;
+            lock.SetLockId(17);
+            lock.SetDataShard(shard);
+            lock.SetSchemeShard(TableId.PathId.OwnerId);
+            lock.SetPathId(TableId.PathId.LocalPathId);
+            lock.SetHasWrites(true);
+            Runtime.Send(new IEventHandle(event->Sender, Pipe,
+                NEvents::TDataEvents::TEvWriteResult::BuildCompleted(shard, 0, lock).release(), 0, event->Cookie));
+        }
+
+        void RejectWriteThenNotifyReady(const TEvPipeCache::TEvForward::TPtr& event) {
+            const auto shard = event->Get()->TabletId;
+            const auto& write = static_cast<const NEvents::TDataEvents::TEvWrite&>(*event->Get()->Ev);
+            const auto seqNo = write.Record.GetOverloadSubscribe();
+            auto overloaded = NEvents::TDataEvents::TEvWriteResult::BuildError(
+                shard, 0, NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED, "Shard is overloaded");
+            overloaded->Record.SetOverloadSubscribed(seqNo);
+            Runtime.Send(new IEventHandle(event->Sender, Pipe, overloaded.release(), 0, event->Cookie));
+            CheckNoWrite();
+            Runtime.Send(new IEventHandle(event->Sender, Pipe, new TEvDataShard::TEvOverloadReady(shard, seqNo)));
+        }
+
+        void CompleteImmediateCommitWithLock() {
+            auto final = Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(Pipe);
+            UNIT_ASSERT(final);
+            UNIT_ASSERT_VALUES_EQUAL(final->Get()->TabletId, ShardId);
+            const auto& write = static_cast<const NEvents::TDataEvents::TEvWrite&>(*final->Get()->Ev);
+            const auto& record = write.Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetTxMode(), NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+            UNIT_ASSERT(record.GetLocks().GetOp() == NKikimrDataEvents::TKqpLocks::Commit);
+            UNIT_ASSERT_VALUES_EQUAL(record.OperationsSize(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetLocks().LocksSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetLocks().GetLocks(0).GetLockId(), 17);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetLocks().GetLocks(0).GetDataShard(), ShardId);
+            Runtime.Send(new IEventHandle(final->Sender, Pipe,
+                NEvents::TDataEvents::TEvWriteResult::BuildCompleted(ShardId, 99).release(), 0, final->Cookie));
+            UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvKqpBuffer::TEvResult>(Edge));
+            UNIT_ASSERT(Manager->IsTxFinished());
+        }
+
+        void StopSink() {
+            Runtime.Send(Owner, Edge, new TEvents::TEvPoison());
+            UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvents::TEvWakeup>(Edge));
+        }
+    };
+
+    TEvPipeCache::TEvForward::TPtr GrabOrdinaryWrite(TBufferedWriteFixture& fixture, ui64 firstKey,
+            ui32 count, size_t bytesPerOperation) {
+        auto event = fixture.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(fixture.Pipe);
+        UNIT_ASSERT(event);
+        UNIT_ASSERT_VALUES_EQUAL(event->Get()->TabletId, ShardId);
+        const auto& write = static_cast<const NEvents::TDataEvents::TEvWrite&>(*event->Get()->Ev);
+        UNIT_ASSERT_VALUES_EQUAL(write.Record.GetLockTxId(), 17);
+        UNIT_ASSERT_VALUES_EQUAL(write.Record.OperationsSize(), count);
+        NEvWrite::TPayloadReader<NEvents::TDataEvents::TEvWrite> reader(write);
+        for (const auto& operation : write.Record.GetOperations()) {
+            const auto payload = reader.GetDataFromPayload(operation.GetPayloadIndex());
+            UNIT_ASSERT_VALUES_EQUAL(payload.size(), bytesPerOperation);
+            const TSerializedCellMatrix matrix(payload);
+            UNIT_ASSERT_VALUES_EQUAL(matrix.GetRowCount(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(matrix.GetCell(0, 0).AsValue<ui64>(), firstKey++);
+        }
+        return event;
+    }
+
+    Y_UNIT_TEST_TWIN(FirstResolveWaitsForExplicitFlush, PayloadLimitEnabled) {
+        TCallbacks secondCallbacks;
+        TBufferedWriteFixture fixture(64_MB, 64_MB, {}, /*streamWrite=*/true, PayloadLimitEnabled);
+        const auto partitioning = fixture.Manager->GetTableMeta(TableId).InitialPartitioning;
+        fixture.Manager->SetTableMeta(TableId, {});
+        const auto schemeCache = fixture.Runtime.AllocateEdgeActor();
+        fixture.Runtime.RegisterService(MakeSchemeCacheID(), schemeCache);
+
+        fixture.Write({1});
+        auto resolve = fixture.Runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(schemeCache);
+        UNIT_ASSERT(resolve);
+        auto settings = MakeBufferSinkSettings(fixture.Runtime, fixture.Writer, fixture.Manager->GetIsolationLevel());
+        settings.SetPriority(1);
+        const auto secondOwner = fixture.Runtime.Register(new TSinkOwner(secondCallbacks, std::move(settings)));
+        SendBufferFrame(fixture.Runtime, fixture.Edge, secondOwner, {2}, true);
+        fixture.WaitForSink();
+        fixture.Runtime.WaitFor("second sink finished", [&] {
+            return secondCallbacks.Finished || !secondCallbacks.Errors.Empty();
+        });
+        UNIT_ASSERT_C(secondCallbacks.Errors.Empty(), secondCallbacks.Errors.ToOneLineString());
+
+        // OnReady processes both closed tasks. Switching write tokens puts the first
+        // row in the shard queue while the second row stays in the serializer.
+        auto request = std::move(resolve->Get()->Request);
+        UNIT_ASSERT_VALUES_EQUAL(request->ResultSet.size(), 1);
+        auto& entry = request->ResultSet.front();
+        entry.Status = NSchemeCache::TSchemeCacheRequest::EStatus::OkData;
+        entry.KeyDescription->Partitioning = partitioning;
+        fixture.Runtime.Send(resolve->Sender, schemeCache, new TEvTxProxySchemeCache::TEvResolveKeySetResult(request));
+        fixture.CheckNoWrite();
+
+        fixture.Flush();
+        fixture.ReplyWithWriteLock(GrabOrdinaryWrite(fixture, 1, 2, 27));
+        UNIT_ASSERT(fixture.Runtime.GrabEdgeEvent<TEvKqpBuffer::TEvResult>(fixture.Edge));
+        fixture.Runtime.Send(fixture.Writer, fixture.Edge, new TEvKqpBuffer::TEvTerminate());
+        fixture.StopSink();
+        fixture.Runtime.Send(secondOwner, fixture.Edge, new TEvents::TEvPoison());
+        UNIT_ASSERT(fixture.Runtime.GrabEdgeEvent<TEvents::TEvWakeup>(fixture.Edge));
+    }
+
+    void CheckBufferedPayloadOnExplicitFlush(ui64 payloadLimit, bool streamWrite, bool enablePayloadLimit = true) {
+        // Eight one-row matrices hit the 64 MiB limit exactly.
+        TBufferedWriteFixture fixture(payloadLimit, 128_MB, {}, streamWrite, enablePayloadLimit);
+        fixture.Write({1, 2, 3, 4, 5, 6, 7, 8}, TString(8_MB - 22, 'x'), /*finished=*/false);
+        fixture.Runtime.WaitFor("open frame acknowledged", [&] { return fixture.Callbacks.Resumes > 0; });
+        fixture.CheckNoWrite();
+        fixture.Write({9}, TString(8_MB - 22, 'y'));
+        fixture.WaitForSink();
+        fixture.CheckNoWrite();
+        fixture.Flush();
+        const bool limited = enablePayloadLimit && payloadLimit;
+        auto first = GrabOrdinaryWrite(fixture, 1, limited ? 8 : 9, 8_MB);
+        fixture.CheckNoWrite();
+        fixture.ReplyWithWriteLock(first);
+        if (limited) {
+            auto tail = GrabOrdinaryWrite(fixture, 9, 1, 8_MB);
+            fixture.ReplyWithWriteLock(tail);
+        }
+        UNIT_ASSERT(fixture.Runtime.GrabEdgeEvent<TEvKqpBuffer::TEvResult>(fixture.Edge));
+        fixture.Runtime.Send(fixture.Writer, fixture.Edge, new TEvKqpBuffer::TEvTerminate());
+        fixture.StopSink();
+    }
+
+    Y_UNIT_TEST_TWIN(PayloadLimitWaitsForExplicitFlush, StreamWrite) {
+        CheckBufferedPayloadOnExplicitFlush(64_MB, StreamWrite);
+    }
+
+    Y_UNIT_TEST(PayloadLimitZeroSendsAllOperationsTogether) {
+        CheckBufferedPayloadOnExplicitFlush(0, /*streamWrite=*/true);
+    }
+
+    Y_UNIT_TEST(PayloadLimitFlagOffSendsAllOperationsTogether) {
+        CheckBufferedPayloadOnExplicitFlush(64_MB, /*streamWrite=*/true, /*enablePayloadLimit=*/false);
+    }
+
+    Y_UNIT_TEST_TWIN(PayloadLimitContinuesAfterMemoryPressureDrops, CommitBeforeFirstReply) {
+        // Closing the input exactly fills the resident memory limit and starts a flush.
+        const ui64 rowsMemory = 6 * sizeof(TCell) + 2 * LargeWriteValueBytes;
+        TBufferedWriteFixture fixture(16_MB, rowsMemory);
+        fixture.Write({1, 2}, TString(LargeWriteValueBytes, 'x'), /*finished=*/false);
+        fixture.Write({3});
+        fixture.WaitForSink();
+        auto first = GrabOrdinaryWrite(fixture, 1, 2, LargeWriteValueBytes + 22);
+        if (CommitBeforeFirstReply) {
+            fixture.Commit();
+        }
+        fixture.CheckNoWrite();
+        fixture.ReplyWithWriteLock(first);
+        auto last = GrabOrdinaryWrite(fixture, 3, 1, 27);
+        if (!CommitBeforeFirstReply) {
+            fixture.Commit();
+        }
+        fixture.CheckNoWrite();
+        fixture.ReplyWithWriteLock(last);
+        fixture.CompleteImmediateCommitWithLock();
+        fixture.StopSink();
+    }
+
+    Y_UNIT_TEST(PayloadLimitUsesCurrentAffectedRowsSettingForRetryAndNextWrite) {
+        TCallbacks secondCallbacks;
+        const ui64 rowsMemory = 6 * sizeof(TCell) + 2 * LargeWriteValueBytes;
+        TBufferedWriteFixture fixture(16_MB, rowsMemory);
+        fixture.Write({1, 2}, TString(LargeWriteValueBytes, 'x'), /*finished=*/false);
+        fixture.Write({3});
+        fixture.WaitForSink();
+        auto first = GrabOrdinaryWrite(fixture, 1, 2, LargeWriteValueBytes + 22);
+        const auto& firstWrite = static_cast<const NEvents::TDataEvents::TEvWrite&>(*first->Get()->Ev);
+        UNIT_ASSERT(!firstWrite.Record.GetCollectAffectedRows());
+
+        // Reuse the writer while the first portion is in flight. An empty sink changes
+        // the setting without adding operations to the remaining portion.
+        auto settings = MakeBufferSinkSettings(fixture.Runtime, fixture.Writer, fixture.Manager->GetIsolationLevel());
+        settings.SetPriority(1);
+        settings.SetCollectAffectedRows(true);
+        const auto owner = fixture.Runtime.Register(new TSinkOwner(secondCallbacks, std::move(settings)));
+        SendBufferFrame(fixture.Runtime, fixture.Edge, owner, {}, true);
+        fixture.Runtime.WaitFor("second sink finished", [&] {
+            return secondCallbacks.Finished || !secondCallbacks.Errors.Empty();
+        });
+        UNIT_ASSERT_C(secondCallbacks.Errors.Empty(), secondCallbacks.Errors.ToOneLineString());
+        fixture.CheckNoWrite();
+
+        fixture.RejectWriteThenNotifyReady(first);
+        auto retry = GrabOrdinaryWrite(fixture, 1, 2, LargeWriteValueBytes + 22);
+        UNIT_ASSERT_UNEQUAL(retry->Cookie, first->Cookie);
+        const auto& retriedWrite = static_cast<const NEvents::TDataEvents::TEvWrite&>(*retry->Get()->Ev);
+        UNIT_ASSERT(retriedWrite.Record.GetCollectAffectedRows());
+        fixture.CheckNoWrite();
+
+        fixture.ReplyWithWriteLock(retry);
+        auto last = GrabOrdinaryWrite(fixture, 3, 1, 27);
+        const auto& lastWrite = static_cast<const NEvents::TDataEvents::TEvWrite&>(*last->Get()->Ev);
+        UNIT_ASSERT(lastWrite.Record.GetCollectAffectedRows());
+        fixture.ReplyWithWriteLock(last);
+        fixture.Commit();
+        fixture.CompleteImmediateCommitWithLock();
+        fixture.StopSink();
+        fixture.Runtime.Send(owner, fixture.Edge, new TEvents::TEvPoison());
+        UNIT_ASSERT(fixture.Runtime.GrabEdgeEvent<TEvents::TEvWakeup>(fixture.Edge));
+    }
+
+    void CheckZeroPayloadLimitWaitsForWriteReply(bool retryAfterOverload) {
+        // Both cells are inline. At exactly the memory threshold the sink may finish with its WRITE in flight.
+        TBufferedWriteFixture fixture(0, 2 * sizeof(TCell));
+        fixture.Write({1});
+        fixture.WaitForSink();
+        auto pending = fixture.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(fixture.Pipe);
+        UNIT_ASSERT(pending);
+        UNIT_ASSERT_VALUES_EQUAL(pending->Get()->TabletId, ShardId);
+        const auto& write = static_cast<const NEvents::TDataEvents::TEvWrite&>(*pending->Get()->Ev);
+        UNIT_ASSERT_VALUES_EQUAL(write.Record.GetLockTxId(), 17);
+        UNIT_ASSERT_VALUES_EQUAL(write.Record.OperationsSize(), 1);
+        fixture.Commit();
+        fixture.CheckNoWrite();
+
+        if (retryAfterOverload) {
+            const auto cookie = pending->Cookie;
+            fixture.RejectWriteThenNotifyReady(pending);
+            pending = fixture.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(fixture.Pipe);
+            UNIT_ASSERT(pending);
+            UNIT_ASSERT_VALUES_EQUAL(pending->Get()->TabletId, ShardId);
+            UNIT_ASSERT_UNEQUAL(pending->Cookie, cookie);
+            const auto& retried = static_cast<const NEvents::TDataEvents::TEvWrite&>(*pending->Get()->Ev);
+            UNIT_ASSERT_VALUES_EQUAL(retried.Record.GetLockTxId(), 17);
+            UNIT_ASSERT_VALUES_EQUAL(retried.Record.OperationsSize(), 1);
+            fixture.CheckNoWrite();
+        }
+
+        fixture.ReplyWithWriteLock(pending);
+        fixture.CompleteImmediateCommitWithLock();
+        fixture.StopSink();
+    }
+
+    Y_UNIT_TEST(PayloadLimitZeroWaitsForWriteReplyBeforeCommit) {
+        CheckZeroPayloadLimitWaitsForWriteReply(/* retryAfterOverload */ false);
+    }
+
+    Y_UNIT_TEST(PayloadLimitZeroRetriesOverloadedWriteBeforeCommit) {
+        CheckZeroPayloadLimitWaitsForWriteReply(/* retryAfterOverload */ true);
+    }
+
+    Y_UNIT_TEST(PayloadLimitRejectsIndivisibleRow) {
+        TBufferedWriteFixture fixture(16_MB, 64_MB);
+        // Matrix header, two cell headers and a Uint64 key occupy 22 bytes.
+        fixture.Write({1}, TString(16_MB - 21, 'x'));
+        fixture.WaitForSink();
+        fixture.Flush();
+        const auto error = fixture.Runtime.GrabEdgeEvent<TEvKqpBuffer::TEvError>(fixture.Edge);
+        UNIT_ASSERT(error);
+        UNIT_ASSERT(error->Get()->StatusCode == NYql::NDqProto::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_STRING_CONTAINS(error->Get()->Issues.ToOneLineString(),
+            "requires 16777217 bytes, exceeding DataShardMaxWritePayloadBytes of 16777216");
+        fixture.CheckNoWrite();
+        fixture.Runtime.Send(fixture.Writer, fixture.Edge, new TEvKqpBuffer::TEvTerminate());
+        fixture.StopSink();
+    }
+
+    Y_UNIT_TEST_TWIN(PayloadLimitDoesNotSplitCommit, Distributed) {
+        constexpr ui64 limit = 16_MB;
+        TBufferedWriteFixture fixture(limit, 64_MB, Distributed ? MakeSplitPartitioning() : nullptr);
+        fixture.Write({1, 2}, TString(LargeWriteValueBytes, 'x'), /*finished=*/false);
+        if (Distributed) {
+            // Even a single row larger than the flush limit can go directly with PREPARE.
+            fixture.Write({101}, TString(limit, 'y'), /*finished=*/false);
+        }
+        fixture.Write({3});
+        fixture.WaitForSink();
+        fixture.CheckNoWrite();
+        fixture.Commit();
+
+        THashSet<ui64> shards;
+        for (size_t i = 0; i < (Distributed ? 2u : 1u); ++i) {
+            auto ev = fixture.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(fixture.Pipe);
+            UNIT_ASSERT(ev);
+            const ui64 shard = ev->Get()->TabletId;
+            UNIT_ASSERT(shards.insert(shard).second);
+            const auto& write = static_cast<const NEvents::TDataEvents::TEvWrite&>(*ev->Get()->Ev);
+            if (Distributed) {
+                UNIT_ASSERT(shard == ReplacementShardId || shard == OtherShardId);
+                UNIT_ASSERT_VALUES_EQUAL(write.Record.GetTxMode(), NKikimrDataEvents::TEvWrite::MODE_PREPARE);
+                UNIT_ASSERT_VALUES_EQUAL(write.Record.GetTxId(), 99);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(shard, ShardId);
+                UNIT_ASSERT_VALUES_EQUAL(write.Record.GetTxMode(), NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+                UNIT_ASSERT(!write.Record.HasLockTxId());
+            }
+            const bool singleRow = shard == OtherShardId;
+            UNIT_ASSERT_VALUES_EQUAL(write.Record.OperationsSize(), singleRow ? 1 : 3);
+            NEvWrite::TPayloadReader<NEvents::TDataEvents::TEvWrite> reader(write);
+            size_t bytes = 0;
+            ui64 key = singleRow ? 101 : 1;
+            for (const auto& operation : write.Record.GetOperations()) {
+                const auto payload = reader.GetDataFromPayload(operation.GetPayloadIndex());
+                bytes += payload.size();
+                const TSerializedCellMatrix matrix(payload);
+                UNIT_ASSERT_VALUES_EQUAL(matrix.GetRowCount(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(matrix.GetCell(0, 0).AsValue<ui64>(), key++);
+            }
+            UNIT_ASSERT(bytes > limit);
+            if (!Distributed) {
+                fixture.Runtime.Send(new IEventHandle(ev->Sender, fixture.Pipe,
+                    NEvents::TDataEvents::TEvWriteResult::BuildCompleted(shard, 0).release(), 0, ev->Cookie));
+                UNIT_ASSERT(fixture.Runtime.GrabEdgeEvent<TEvKqpBuffer::TEvResult>(fixture.Edge));
+            }
+        }
+        fixture.CheckNoWrite();
+        fixture.Runtime.Send(fixture.Writer, fixture.Edge, new TEvKqpBuffer::TEvTerminate());
+        fixture.StopSink();
+    }
+
+    Y_UNIT_TEST(PayloadLimitDoesNotSplitFlushRequiredByDistributedInsert) {
+        constexpr ui64 limit = 16_MB;
+        TCallbacks inserts;
+        TBufferedWriteFixture fixture(limit, 64_MB, MakeSplitPartitioning());
+        fixture.Write({1, 101}, TString(limit, 'x'));
+        fixture.WaitForSink();
+
+        // A distributed INSERT makes the writer flush all its data before PREPARE.
+        auto settings = MakeBufferSinkSettings(fixture.Runtime, fixture.Writer, fixture.Manager->GetIsolationLevel());
+        settings.SetType(NKikimrKqp::TKqpTableSinkSettings::MODE_INSERT);
+        settings.SetPriority(1);
+        const auto owner = fixture.Runtime.Register(new TSinkOwner(inserts, std::move(settings)));
+        SendBufferFrame(fixture.Runtime, fixture.Edge, owner, {2, 102}, true);
+        fixture.Runtime.WaitFor("insert sink finished", [&] { return inserts.Finished || !inserts.Errors.Empty(); });
+        UNIT_ASSERT_C(inserts.Errors.Empty(), inserts.Errors.ToOneLineString());
+        fixture.CheckNoWrite();
+        fixture.Commit();
+
+        THashSet<ui64> shards;
+        for (size_t i = 0; i < 2; ++i) {
+            auto ev = fixture.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(fixture.Pipe);
+            UNIT_ASSERT(ev);
+            const auto shard = ev->Get()->TabletId;
+            UNIT_ASSERT(shard == ReplacementShardId || shard == OtherShardId);
+            UNIT_ASSERT(shards.insert(shard).second);
+            const auto& write = static_cast<const NEvents::TDataEvents::TEvWrite&>(*ev->Get()->Ev);
+            UNIT_ASSERT_VALUES_EQUAL(write.Record.GetLockTxId(), 17);
+            UNIT_ASSERT_VALUES_EQUAL(write.Record.OperationsSize(), 2);
+            NEvWrite::TPayloadReader<NEvents::TDataEvents::TEvWrite> reader(write);
+            UNIT_ASSERT(reader.GetDataFromPayload(write.Record.GetOperations(0).GetPayloadIndex()).size() > limit);
+            fixture.ReplyWithWriteLock(ev);
+        }
+        while (!shards.empty()) {
+            auto ev = fixture.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(fixture.Pipe);
+            UNIT_ASSERT(ev);
+            UNIT_ASSERT(shards.erase(ev->Get()->TabletId));
+            const auto& write = static_cast<const NEvents::TDataEvents::TEvWrite&>(*ev->Get()->Ev);
+            UNIT_ASSERT_VALUES_EQUAL(write.Record.GetTxMode(), NKikimrDataEvents::TEvWrite::MODE_PREPARE);
+            UNIT_ASSERT_VALUES_EQUAL(write.Record.OperationsSize(), 0);
+        }
+        fixture.Runtime.Send(fixture.Writer, fixture.Edge, new TEvKqpBuffer::TEvTerminate());
+        fixture.StopSink();
+        fixture.Runtime.Send(owner, fixture.Edge, new TEvents::TEvPoison());
+        UNIT_ASSERT(fixture.Runtime.GrabEdgeEvent<TEvents::TEvWakeup>(fixture.Edge));
+    }
+
     Y_UNIT_TEST(LocalWriteWithSeqNumCommitsWithTransferDisabled) {
         CheckWriterResolveOutcome(EResolveOutcome::TransferDisabled, false);
     }
 
     Y_UNIT_TEST(SelfResolvedWriterCommitsWithoutStoredKeyTypes) {
         CheckWriterResolveOutcome(EResolveOutcome::MissingTableMetadata, false);
+    }
+
+    Y_UNIT_TEST(RetryResolveAllowsOtherShardWritesAndDelaysCommit) {
+        using TEvWrite = NEvents::TDataEvents::TEvWrite;
+        using TEvWriteResult = NEvents::TDataEvents::TEvWriteResult;
+        const auto previousSettings = GetWriteActorSettings();
+        Y_DEFER { SetWriteActorSettings(MakeIntrusive<TWriteActorSettings>(previousSettings)); };
+        auto writeSettings = MakeIntrusive<TWriteActorSettings>(previousSettings);
+        writeSettings->MaxWriteAttempts = 1;
+        // MakeData uses two inline cells per row. The first six rows keep memory pressure until their ACK.
+        writeSettings->InFlightMemoryLimitPerActorBytes = 5 * 2 * sizeof(TCell);
+        SetWriteActorSettings(writeSettings);
+
+        TTestActorRuntime runtime;
+        TAppPrepare app;
+        app.FeatureFlags.SetEnableDataShardUncommittedWriteSeqNum(true);
+        runtime.Initialize(app.Unwrap());
+        runtime.SetDispatchTimeout(TDuration::Seconds(5));
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto schemeCache = runtime.AllocateEdgeActor();
+        const auto pipeCache = runtime.AllocateEdgeActor();
+        runtime.RegisterService(MakeSchemeCacheID(), schemeCache);
+        runtime.RegisterService(MakePipePerNodeCacheID(false), pipeCache);
+
+        TKeyDesc::TPartitionInfo left(ShardId);
+        left.Range.ConstructInPlace();
+        left.Range->EndKeyPrefix = TSerializedCellVec(TVector<TCell>{TCell::Make(ui64(100))});
+        TKeyDesc::TPartitionInfo right(OtherShardId);
+        right.Range.ConstructInPlace();
+        const auto partitioning = std::make_shared<TPartitioning>(TVector<TKeyDesc::TPartitionInfo>{left, right}, 1);
+        auto manager = CreateKqpTransactionManager();
+        manager->SetIsolationLevel(NKqpProto::ISOLATION_LEVEL_SERIALIZABLE);
+        manager->SetHasSnapshot(true);
+        manager->SetAllowVolatile(false);
+        manager->SetTableMeta(TableId, {partitioning, {NScheme::TTypeInfo(NScheme::NTypeIds::Uint64)}});
+
+        auto alloc = std::make_shared<TScopedAlloc>(__LOCATION__);
+        alloc->Release();
+        auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>());
+        TActorId buffer;
+        runtime.Register(new TBufferWriterBootstrap({
+            .SessionActorId = edge,
+            .TxManager = manager,
+            .Counters = counters,
+            .TxProxyMon = counters->TxProxyMon,
+            .Alloc = alloc,
+        }, buffer));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+
+        constexpr ui64 lockTxId = 17;
+        constexpr ui64 commitTxId = 99;
+        auto settings = MakeSettings(ETableKind::Row);
+        ActorIdToProto(buffer, settings.MutableBufferActorId());
+        settings.SetInconsistentTx(false);
+        settings.SetLockTxId(lockTxId);
+        settings.SetLockNodeId(runtime.GetNodeId());
+        settings.SetLockMode(NKikimrDataEvents::PESSIMISTIC_NONE);
+        settings.SetDisablePessimisticLocks(true);
+        auto sendBatch = [&](TCallbacks& callbacks, i64 priority, TVector<ui64> keys) {
+            settings.SetPriority(priority);
+            const auto owner = runtime.Register(new TSinkOwner(callbacks, settings));
+            runtime.Send(owner, edge, new TSinkOwner::TEvExecute([keys = std::move(keys)](auto& sink, auto& factory) {
+                sink.SendData(MakeData(factory, keys), 0, Nothing(), true);
+            }), 0, /* viaActorSystem */ true);
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+            return owner;
+        };
+        auto grabWrite = [&](ui64 shard) {
+            auto write = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache, TDuration::Seconds(5));
+            UNIT_ASSERT_C(write, "Expected the first WRITE to shard " << shard);
+            UNIT_ASSERT_VALUES_EQUAL(write->Get()->TabletId, shard);
+            const auto& record = static_cast<const TEvWrite&>(*write->Get()->Ev).Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetTxMode(), NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+            UNIT_ASSERT_VALUES_EQUAL(record.OperationsSize(), 1);
+            UNIT_ASSERT(record.GetOperations(0).HasWriteSeqNum());
+            UNIT_ASSERT_VALUES_EQUAL(record.GetOperations(0).GetWriteSeqNum().GetWriteSeqNum(), 1u);
+            return write;
+        };
+        auto acknowledge = [&](const TEvPipeCache::TEvForward::TPtr& write) {
+            const auto shard = write->Get()->TabletId;
+            const auto& record = static_cast<const TEvWrite&>(*write->Get()->Ev).Record;
+            const auto& seqNum = record.GetOperations(0).GetWriteSeqNum();
+            auto result = TEvWriteResult::BuildCompleted(shard, record.GetTxId());
+            result->AddTxLock(lockTxId, shard, 3, 4, TableId.PathId.OwnerId, TableId.PathId.LocalPathId, true,
+                seqNum.GetWriterIndex(), seqNum.GetWriteSeqNum());
+            runtime.Send(new IEventHandle(write->Sender, pipeCache, result.release(), 0, write->Cookie));
+        };
+
+        TCallbacks firstCallbacks;
+        TCallbacks otherCallbacks;
+        const auto firstOwner = sendBatch(firstCallbacks, 0, {1, 2, 3, 4, 5, 6});
+        auto firstWrite = grabWrite(ShardId);
+        runtime.Send(firstWrite->Sender, pipeCache, new TEvPipeCache::TEvDeliveryProblem(ShardId, /* notDelivered */ false));
+        auto resolve = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(schemeCache);
+        UNIT_ASSERT(resolve);
+        UNIT_ASSERT_VALUES_EQUAL(resolve->Sender, firstWrite->Sender);
+
+        // Memory pressure still drives the normal flush path while the first shard waits for routing.
+        const auto otherOwner = sendBatch(otherCallbacks, 1, {101});
+        auto otherWrite = grabWrite(OtherShardId);
+        UNIT_ASSERT_VALUES_EQUAL(otherWrite->Sender, firstWrite->Sender);
+        acknowledge(otherWrite);
+        acknowledge(firstWrite);
+        runtime.WaitFor("both sinks finish with the resolve held", [&] {
+            return (firstCallbacks.Finished && otherCallbacks.Finished)
+                || !firstCallbacks.Errors.Empty() || !otherCallbacks.Errors.Empty();
+        });
+        UNIT_ASSERT_C(firstCallbacks.Errors.Empty(), firstCallbacks.Errors.ToOneLineString());
+        UNIT_ASSERT_C(otherCallbacks.Errors.Empty(), otherCallbacks.Errors.ToOneLineString());
+        UNIT_ASSERT_VALUES_EQUAL(manager->GetLocks(ShardId).size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(manager->GetLocks(OtherShardId).size(), 1u);
+
+        // All writes have their ACKs. Only the outstanding resolve can keep PREPARE from starting.
+        auto commit = MakeHolder<TEvKqpBuffer::TEvCommit>();
+        commit->ExecuterActorId = edge;
+        commit->TxId = commitTxId;
+        runtime.Send(buffer, edge, commit.Release());
+        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT_C(runtime.CaptureMailboxEvents(pipeCache.Hint(), pipeCache.NodeId()).empty(),
+            "PREPARE must wait for the pending resolve even when there are no more writes");
+
+        auto request = std::move(resolve->Get()->Request);
+        auto& entry = request->ResultSet.at(0);
+        entry.Status = NSchemeCache::TSchemeCacheRequest::EStatus::OkData;
+        entry.KeyDescription->Partitioning = partitioning;
+        runtime.Send(resolve->Sender, schemeCache, new TEvTxProxySchemeCache::TEvResolveKeySetResult(request));
+        THashSet<ui64> prepared;
+        for (size_t i = 0; i < 2; ++i) {
+            auto write = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache, TDuration::Seconds(5));
+            UNIT_ASSERT(write);
+            const auto& record = static_cast<const TEvWrite&>(*write->Get()->Ev).Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetTxMode(), NKikimrDataEvents::TEvWrite::MODE_PREPARE);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetTxId(), commitTxId);
+            UNIT_ASSERT_VALUES_EQUAL(record.OperationsSize(), 0);
+            prepared.insert(write->Get()->TabletId);
+        }
+        UNIT_ASSERT(prepared.contains(ShardId) && prepared.contains(OtherShardId));
+        runtime.Send(buffer, edge, new TEvKqpBuffer::TEvTerminate());
+        for (const auto& owner : {firstOwner, otherOwner}) {
+            runtime.Send(owner, edge, new TEvents::TEvPoison());
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+        }
+    }
+
+    Y_UNIT_TEST(DeliveryProblemDoesNotSendBufferedBatchDuringCommitFlush) {
+        using TEvWrite = NEvents::TDataEvents::TEvWrite;
+        using TEvWriteResult = NEvents::TDataEvents::TEvWriteResult;
+        const auto previousSettings = GetWriteActorSettings();
+        Y_DEFER { SetWriteActorSettings(MakeIntrusive<TWriteActorSettings>(previousSettings)); };
+        auto writeSettings = MakeIntrusive<TWriteActorSettings>(previousSettings);
+        // MakeData uses two inline cells per row. Six rows trigger a flush, four fit in the buffer.
+        writeSettings->InFlightMemoryLimitPerActorBytes = 5 * 2 * sizeof(TCell);
+        writeSettings->StartRetryDelay = TDuration::MilliSeconds(1);
+        writeSettings->MaxRetryDelay = TDuration::MilliSeconds(10);
+        SetWriteActorSettings(writeSettings);
+
+        TTestActorRuntime runtime;
+        TAppPrepare app;
+        app.FeatureFlags.SetEnableDataShardUncommittedWriteSeqNum(true);
+        runtime.Initialize(app.Unwrap());
+        runtime.SetDispatchTimeout(TDuration::Seconds(5));
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto pipeCache = runtime.AllocateEdgeActor();
+        runtime.RegisterService(MakePipePerNodeCacheID(false), pipeCache);
+        const TTableId otherTable(1, 3, 3);
+        constexpr ui64 lockTxId = 17;
+        constexpr ui64 commitTxId = 99;
+        auto manager = CreateKqpTransactionManager();
+        manager->SetIsolationLevel(NKqpProto::ISOLATION_LEVEL_SERIALIZABLE);
+        manager->SetHasSnapshot(true);
+        manager->SetAllowVolatile(false);
+        for (const auto& [table, shard] : {std::pair{TableId, ShardId}, std::pair{otherTable, OtherShardId}}) {
+            TKeyDesc::TPartitionInfo partition(shard);
+            partition.Range.ConstructInPlace();
+            manager->SetTableMeta(table, {std::make_shared<TPartitioning>(
+                TVector<TKeyDesc::TPartitionInfo>{partition}, 1), {NScheme::TTypeInfo(NScheme::NTypeIds::Uint64)}});
+        }
+
+        auto alloc = std::make_shared<TScopedAlloc>(__LOCATION__);
+        alloc->Release();
+        auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>());
+        TActorId buffer;
+        runtime.Register(new TBufferWriterBootstrap({
+            .SessionActorId = edge,
+            .TxManager = manager,
+            .Counters = counters,
+            .TxProxyMon = counters->TxProxyMon,
+            .Alloc = alloc,
+        }, buffer));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+
+        auto sendBatch = [&](TCallbacks& callbacks, const TTableId& table, const char* path, i64 priority, TVector<ui64> keys) {
+            auto settings = MakeSettings(ETableKind::Row);
+            ActorIdToProto(buffer, settings.MutableBufferActorId());
+            settings.MutableTable()->SetTableId(table.PathId.LocalPathId);
+            settings.MutableTable()->SetPath(path);
+            settings.SetPriority(priority);
+            settings.SetInconsistentTx(false);
+            settings.SetLockTxId(lockTxId);
+            settings.SetLockNodeId(runtime.GetNodeId());
+            settings.SetLockMode(NKikimrDataEvents::PESSIMISTIC_NONE);
+            settings.SetDisablePessimisticLocks(true);
+            const auto owner = runtime.Register(new TSinkOwner(callbacks, std::move(settings)));
+            runtime.Send(owner, edge, new TSinkOwner::TEvExecute([keys = std::move(keys)](auto& sink, auto& factory) {
+                sink.SendData(MakeData(factory, keys), 0, Nothing(), true);
+            }), 0, /* viaActorSystem */ true);
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+            return owner;
+        };
+        auto waitForSink = [&](const TCallbacks& callbacks) {
+            runtime.WaitFor("forward sink finished", [&] { return callbacks.Finished || !callbacks.Errors.Empty(); });
+            UNIT_ASSERT_C(callbacks.Errors.Empty(), callbacks.Errors.ToOneLineString());
+        };
+
+        TCallbacks firstCallbacks;
+        TCallbacks otherCallbacks;
+        TCallbacks queuedCallbacks;
+        const auto firstOwner = sendBatch(firstCallbacks, TableId, "/Root/Table", 0, {1, 2, 3});
+        waitForSink(firstCallbacks);
+        const auto otherOwner = sendBatch(otherCallbacks, otherTable, "/Root/OtherTable", 1, {1, 2, 3});
+        auto firstWrite = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
+        auto otherWrite = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
+        UNIT_ASSERT(firstWrite && otherWrite);
+        if (firstWrite->Get()->TabletId != ShardId) {
+            firstWrite.Swap(otherWrite);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(firstWrite->Get()->TabletId, ShardId);
+        UNIT_ASSERT_VALUES_EQUAL(otherWrite->Get()->TabletId, OtherShardId);
+        UNIT_ASSERT_UNEQUAL(firstWrite->Sender, otherWrite->Sender);
+        const auto acknowledgeWrite = [&](const TEvPipeCache::TEvForward::TPtr& write, const TTableId& table) {
+            const auto shard = write->Get()->TabletId;
+            const auto& record = static_cast<const TEvWrite&>(*write->Get()->Ev).Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetTxMode(), NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+            UNIT_ASSERT_VALUES_EQUAL(record.OperationsSize(), 1);
+            UNIT_ASSERT(record.GetOperations(0).HasWriteSeqNum());
+            const auto& seqNum = record.GetOperations(0).GetWriteSeqNum();
+            auto result = TEvWriteResult::BuildCompleted(shard, 0);
+            result->AddTxLock(lockTxId, shard, 3, 4, table.PathId.OwnerId, table.PathId.LocalPathId, true,
+                seqNum.GetWriterIndex(), seqNum.GetWriteSeqNum());
+            runtime.Send(new IEventHandle(write->Sender, pipeCache, result.release(), 0, write->Cookie));
+        };
+
+        acknowledgeWrite(otherWrite, otherTable);
+        waitForSink(otherCallbacks);
+        const auto queuedOwner = sendBatch(queuedCallbacks, otherTable, "/Root/OtherTable", 2, {4});
+        waitForSink(queuedCallbacks);
+
+        auto commit = MakeHolder<TEvKqpBuffer::TEvCommit>();
+        commit->ExecuterActorId = edge;
+        commit->TxId = commitTxId;
+        runtime.Send(buffer, edge, commit.Release());
+        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        // The second writer still has its pipe subscription, but no outstanding WRITE.
+        runtime.EnableScheduleForActor(otherWrite->Sender, true);
+        runtime.Send(otherWrite->Sender, pipeCache, new TEvPipeCache::TEvDeliveryProblem(OtherShardId, false));
+        runtime.SimulateSleep(TDuration::MilliSeconds(20));
+        UNIT_ASSERT_C(runtime.CaptureMailboxEvents(pipeCache.Hint(), pipeCache.NodeId()).empty(),
+            "A pipe failure must not send the queued batch before PREPARE");
+
+        acknowledgeWrite(firstWrite, TableId);
+        THashMap<ui64, std::pair<TActorId, ui64>> prepared;
+        for (size_t i = 0; i < 2; ++i) {
+            auto write = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
+            UNIT_ASSERT(write);
+            const auto shard = write->Get()->TabletId;
+            UNIT_ASSERT(shard == ShardId || shard == OtherShardId);
+            UNIT_ASSERT(prepared.emplace(shard, std::pair{write->Sender, write->Cookie}).second);
+            const auto& event = static_cast<const TEvWrite&>(*write->Get()->Ev);
+            UNIT_ASSERT_VALUES_EQUAL(event.Record.GetTxMode(), NKikimrDataEvents::TEvWrite::MODE_PREPARE);
+            UNIT_ASSERT_VALUES_EQUAL(event.Record.GetTxId(), commitTxId);
+            UNIT_ASSERT_VALUES_EQUAL(event.Record.OperationsSize(), shard == OtherShardId ? 1u : 0u);
+            if (shard == OtherShardId) {
+                UNIT_ASSERT_VALUES_EQUAL(write->Sender, otherWrite->Sender);
+                const NEvWrite::TPayloadReader<TEvWrite> reader(event);
+                const TSerializedCellMatrix rows(reader.GetDataFromPayload(event.Record.GetOperations(0).GetPayloadIndex()));
+                UNIT_ASSERT_VALUES_EQUAL(rows.GetRowCount(), 1u);
+                UNIT_ASSERT_VALUES_EQUAL(rows.GetCell(0, 0).AsValue<ui64>(), 4u);
+            }
+            auto result = MakeHolder<TEvWriteResult>();
+            result->Record.SetOrigin(shard);
+            result->Record.SetTxId(commitTxId);
+            result->Record.SetStatus(NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+            result->Record.SetMinStep(100);
+            result->Record.SetMaxStep(200);
+            result->Record.AddDomainCoordinators(777);
+            runtime.Send(new IEventHandle(write->Sender, pipeCache, result.Release(), 0, write->Cookie));
+        }
+        const auto proposal = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
+        UNIT_ASSERT(proposal);
+        UNIT_ASSERT_VALUES_EQUAL(proposal->Get()->Ev->Type(), TEvTxProxy::TEvProposeTransaction::EventType);
+        for (const auto& [shard, delivery] : prepared) {
+            const auto& [recipient, cookie] = delivery;
+            runtime.Send(new IEventHandle(recipient, pipeCache,
+                TEvWriteResult::BuildCompleted(shard, commitTxId).release(), 0, cookie));
+        }
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvKqpBuffer::TEvResult>(edge));
+        UNIT_ASSERT(manager->IsTxFinished());
+        for (const auto& owner : {firstOwner, otherOwner, queuedOwner}) {
+            runtime.Send(owner, edge, new TEvents::TEvPoison());
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+        }
     }
 
     void CheckLockTablesWithoutWriteActors(bool transfer, bool single = false) {
@@ -2207,6 +2960,56 @@ Y_UNIT_TEST_SUITE(KqpDirectWriteActor) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.SavedCheckpoints, TVector<ui64>{1});
     }
 
+    Y_UNIT_TEST_TWIN(StreamingQuerySinkCounters, EnableCounters) {
+        const TString queryPath = "/Root/streaming_query";
+        TSinkFixture fixture(ETableKind::Row, 64_MB, {{ShardId, Nothing()}}, 5, EnableCounters, {{"query_path", queryPath}});
+        const auto tracker = fixture.GetSinkCounters();
+        if (!EnableCounters) {
+            UNIT_ASSERT(!tracker);
+            return;
+        }
+        UNIT_ASSERT(tracker);
+        const auto sink = tracker->FindSubgroup("sink", "TableSink");
+        UNIT_ASSERT(sink);
+        const auto query = sink->FindSubgroup("path", queryPath);
+        UNIT_ASSERT(query);
+        const auto counter = query->FindCounter("InFlyCheckpoints");
+        UNIT_ASSERT(counter);
+        UNIT_ASSERT_VALUES_EQUAL(counter->Val(), 0);
+        const auto egressDataRate = query->FindCounter("EgressDataRate");
+        UNIT_ASSERT(egressDataRate);
+        UNIT_ASSERT_VALUES_EQUAL(egressDataRate->Val(), 0);
+
+        fixture.Write(1, MakeCheckpoint(1));
+        const auto write = fixture.GrabWrite();
+        UNIT_ASSERT_VALUES_EQUAL(counter->Val(), 1);
+
+        // A checkpoint queued behind the active one must not increase the gauge.
+        fixture.Write(2, MakeCheckpoint(2));
+        UNIT_ASSERT_VALUES_EQUAL(counter->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(egressDataRate->Val(), 0);
+        fixture.Acknowledge(write);
+        const auto firstWriteBytes = egressDataRate->Val();
+        UNIT_ASSERT(firstWriteBytes > 0);
+        fixture.Execute([&](auto& sink, auto&) {
+            UNIT_ASSERT_VALUES_EQUAL(firstWriteBytes, sink.GetEgressStats().Bytes);
+        });
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.SavedCheckpoints, TVector<ui64>{1});
+        const auto secondWrite = fixture.GrabWrite(2);
+        UNIT_ASSERT_VALUES_EQUAL(counter->Val(), 1);
+        fixture.Acknowledge(secondWrite);
+        UNIT_ASSERT(egressDataRate->Val() > firstWriteBytes);
+        fixture.Execute([&](auto& sink, auto&) {
+            UNIT_ASSERT_VALUES_EQUAL(egressDataRate->Val(), sink.GetEgressStats().Bytes);
+        });
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.SavedCheckpoints, (TVector<ui64>{1, 2}));
+        UNIT_ASSERT_VALUES_EQUAL(counter->Val(), 0);
+    }
+
+    Y_UNIT_TEST(NoSinkCountersForRegularQuery) {
+        TSinkFixture fixture(ETableKind::Row, 64_MB, {{ShardId, Nothing()}}, 5, true);
+        UNIT_ASSERT(!fixture.GetSinkCounters());
+    }
 }
 
 } // namespace NKikimr::NKqp

@@ -99,7 +99,7 @@ Y_UNIT_TEST_SUITE(KqpKnn) {
         UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
 
         auto scalar = client.ExecuteQuery(TStringBuilder() << R"(
-            SELECT ApplyRemoteEmbedder('Дом', 'test-model', ')" << url << R"(', '/Root/embedder_token', 180 AS Timeout).Status AS Status;
+            SELECT ApplyRemoteEmbedder('Дом', 'test-model', ')" << url << R"(', '/Root/embedder_token' AS SecretPath, 180 AS Timeout).Status AS Status;
         )", NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_C(scalar.IsSuccess(), scalar.GetIssues().ToString());
         auto scalarRows = TResultSetParser(scalar.GetResultSet(0));
@@ -136,7 +136,7 @@ Y_UNIT_TEST_SUITE(KqpKnn) {
             SELECT ApplyRemoteEmbedder('Дом', 'test-model', ')" << url << R"(', '').Status;
         )", NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL(invalid.GetStatus(), EStatus::BAD_REQUEST);
-        UNIT_ASSERT_STRING_CONTAINS(invalid.GetIssues().ToString(), "AuthSecretName must be a non-empty String literal");
+        UNIT_ASSERT_STRING_CONTAINS(invalid.GetIssues().ToString(), "SecretPath must be a non-empty String literal");
 
         auto table = client.ExecuteQuery(R"(
             CREATE TABLE `/Root/EmbedderInput` (id Int32, text String, PRIMARY KEY (id));

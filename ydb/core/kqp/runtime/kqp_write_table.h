@@ -1,6 +1,7 @@
 #pragma once
 
 #include <util/generic/ptr.h>
+#include <util/generic/yexception.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -15,6 +16,8 @@ namespace NKqp {
 // O(1) ShardId-to-partition index over a resolved partitioning (kqp_shard_meta.h).
 // Only referenced (by reference) here to keep this header's dependency graph light.
 class TShardPartitionIndex;
+
+class TDataShardRowTooLarge : public yexception {};
 
 using TRowsRef = TConstArrayRef<TConstArrayRef<TCell>>;
 
@@ -266,7 +269,12 @@ public:
         // QuerySpanId of the batch that triggered this shard update (for TLI attribution).
         ui64 QuerySpanId = 0;
     };
-    virtual TVector<ui64> GetPendingShardIds() const = 0;
+    // Explicit and memory-pressure flushes select the current batches for size-limited delivery.
+    // Commit leaves new batches unrestricted and lets any previously selected flush finish.
+    virtual TVector<ui64> StartFlush(bool limitPayload) = 0;
+    // With a payload limit, return ready shards with previously selected batches
+    // or their rerouted fragments. With a zero limit, return all ready shards.
+    virtual TVector<ui64> GetPendingFlushShards() const = 0;
     virtual std::vector<TPendingShardInfo> ExtractShardUpdates() = 0;
 
     virtual ui64 GetShardsCount() const = 0;
@@ -282,6 +290,7 @@ public:
         ui64 NextOverloadSeqNo = 0;
         bool WaitingForResolve = false;
     };
+    // Queued batches have no message metadata until selected for a write.
     virtual std::optional<TMessageMetadata> GetMessageMetadata(ui64 shardId) = 0;
 
     virtual TMessageMetadata PrepareMessageMetadata(ui64 shardId) = 0;
@@ -299,6 +308,9 @@ public:
         ui64 DataSize = 0;
         bool IsShardEmpty = false;
         bool AllShardQueuesEmpty = false;
+        // True if this shard needs another ordinary WRITE for the current size-limited flush.
+        // Always false when the payload limit is zero.
+        bool HasNextData = false;
     };
 
     virtual TMessageAcknowledgedResult OnMessageAcknowledged(ui64 shardId, ui64 cookie) = 0;
@@ -323,6 +335,7 @@ using IShardedWriteControllerPtr = TIntrusivePtr<IShardedWriteController>;
 struct TShardedWriteControllerSettings {
     i64 MemoryLimitTotal = 0;
     i64 ColumnShardMaxOperationBytes = 0;
+    ui64 DataShardMaxWritePayloadBytes = 0;
     bool Inconsistent = false;
     bool EnableWriteSeqNum = false;
     ui64 WriterIndex = 0;

@@ -135,6 +135,16 @@ bool TTransferTranslation::TransferSettingsEntry(std::map<TString, TNodePtr>& ou
                 return false;
             }
         }
+    } else if (!create && keyName == "initial_token_secret_path") {
+        const auto* path = value->GetLiteral("String");
+        if (!path) {
+            ctx.Context().Error(valuePos) << "A String literal is expected for " << key.Name;
+            return false;
+        }
+        if (path->empty() && !out.contains("initial_token_secret_name")) {
+            ctx.Context().Error(valuePos) << "INITIAL_TOKEN_SECRET_PATH must not be empty in ALTER TRANSFER";
+            return false;
+        }
     }
     if (!out.emplace(keyName, value).second) {
         ctx.Context().Error(keyPos) << "Duplicate transfer setting: " << key.Name;

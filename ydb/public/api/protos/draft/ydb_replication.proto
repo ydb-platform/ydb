@@ -6,6 +6,7 @@ import "ydb/public/api/protos/ydb_issue_message.proto";
 import "ydb/public/api/protos/ydb_common.proto";
 import "ydb/public/api/protos/ydb_operation.proto";
 import "ydb/public/api/protos/ydb_scheme.proto";
+import "ydb/public/api/protos/ydb_status_codes.proto";
 
 import "google/protobuf/duration.proto";
 import "google/protobuf/empty.proto";
@@ -25,6 +26,13 @@ message DescribeReplicationRequest {
 message DescribeReplicationResponse {
     // Result of request will be inside operation.
     Ydb.Operations.Operation operation = 1;
+}
+
+message TableChecksum {
+    uint64 row_count = 1;
+    // Uppercase hexadecimal hash with 16 (CityHash64), 32 (CityHash128), or 64 (Sha256) digits.
+    // An empty table has a zero in every digit.
+    string hash = 2;
 }
 
 message ConnectionParams {
@@ -92,10 +100,34 @@ message DescribeReplicationResult {
         // Issues reported for this item. An item can carry issues while the replication
         // itself still reports running.
         repeated Ydb.Issue.IssueMessage issues = 6;
+
+        message ChecksumStatus {
+            message Result {
+                TableChecksum source = 1;
+                TableChecksum destination = 2;
+                bool matches = 3;
+                google.protobuf.Timestamp finished_at = 4;
+                VirtualTimestamp source_snapshot = 5;
+                VirtualTimestamp destination_snapshot = 6;
+                // CityHash64, CityHash128, or Sha256.
+                optional string algorithm = 7;
+            }
+
+            // Latest attempt; unspecified status until complete. A mismatch is SUCCESS with matches=false.
+            Ydb.StatusIds.StatusCode status = 1;
+            repeated Ydb.Issue.IssueMessage issues = 2;
+            google.protobuf.Timestamp finished_at = 3;
+            // Completed comparisons, newest source snapshot first. Preserved when a later attempt fails.
+            repeated Result last_results = 4;
+        }
+
+        ChecksumStatus checksum_status = 7;
     }
 
     message RunningState {
         Stats stats = 1;
+        // Warnings: the replication runs, but part of it does not.
+        repeated Ydb.Issue.IssueMessage issues = 2;
     }
 
     message ErrorState {
@@ -134,6 +166,11 @@ message DescribeReplicationResult {
             Kind kind = 5;
         }
 
+        message NotReplicatedObject {
+            string source_path = 1;
+            string reason = 2;
+        }
+
         // Whether the first round, which takes in the initial set of tables, has completed.
         bool initial_round_done = 1;
         // End of the last complete round.
@@ -144,11 +181,10 @@ message DescribeReplicationResult {
         repeated Ydb.Issue.IssueMessage round_issues = 4;
         // Number of tracked objects, active ones included.
         uint64 object_count = 5;
-        // Tracked objects that are not active.
+        // Tracked objects that are not active, and active ones kept at DONE with not replicated indexes or an issue.
         repeated Object objects = 6;
-        // Source paths in scope that are not replicated: other kinds, nested databases, indexes of kinds not followed.
-        // Index entries are not persisted: after a controller restart one shows again on the table's next schema change.
-        repeated string not_replicated = 7;
+        // Objects in scope that are not replicated, identified by source path, with reasons: other kinds, nested databases, indexes of kinds not followed.
+        repeated NotReplicatedObject not_replicated_objects = 8;
     }
 
     // Description of scheme object.

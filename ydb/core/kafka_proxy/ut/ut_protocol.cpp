@@ -1138,7 +1138,7 @@ Y_UNIT_TEST_SUITE(KafkaProtocol) {
         AssertKafkaBatchPayload(fetchedBatch, "value-0", "value-1");
     }
 
-    Y_UNIT_TEST(ProduceAndFetchTwoRawKafkaBatchesRewritesSecondBaseOffset) {
+    Y_UNIT_TEST_TWIN(ProduceAndFetchTwoRawKafkaBatchesRewritesSecondBaseOffset, idempotent) {
         TInsecureTestServer testServer("2");
         EnableTopicMessagesBatching(testServer);
 
@@ -1149,15 +1149,39 @@ Y_UNIT_TEST_SUITE(KafkaProtocol) {
         TKafkaTestClient client(testServer.Port);
         client.PlainAuthenticateToKafka();
 
-        const TString firstBatchBytes = WriteKafkaRecordBatch(MakeKafkaBatch(ECompressionType::GZIP));
+        auto firstBatch = MakeKafkaBatch(ECompressionType::GZIP);
+        if (idempotent) {
+            const auto response = client.InitProducerId();
+            UNIT_ASSERT_VALUES_EQUAL(response->ErrorCode, static_cast<TKafkaInt16>(EKafkaErrors::NONE_ERROR));
+            firstBatch.ProducerId = response->ProducerId;
+            firstBatch.ProducerEpoch = response->ProducerEpoch;
+            firstBatch.BaseSequence = 0;
+        }
+        const TString firstBatchBytes = WriteKafkaRecordBatch(firstBatch);
         const auto firstProduceResponse = client.Produce(topicName, 0, TKafkaBytes(ToRawBytes(firstBatchBytes)));
         AssertProduceOk(firstProduceResponse, topicName);
         UNIT_ASSERT_VALUES_EQUAL(firstProduceResponse->Responses[0].PartitionResponses[0].BaseOffset, 0);
 
-        const TString secondBatchBytes = WriteKafkaRecordBatch(MakeKafkaBatch(ECompressionType::ZSTD));
+        auto secondBatch = MakeKafkaBatch(ECompressionType::ZSTD);
+        if (idempotent) {
+            secondBatch.ProducerId = firstBatch.ProducerId;
+            secondBatch.ProducerEpoch = firstBatch.ProducerEpoch;
+            secondBatch.BaseSequence = static_cast<TKafkaRecordBatch::BaseSequenceMeta::Type>(firstBatch.Records.size());
+        }
+        const TString secondBatchBytes = WriteKafkaRecordBatch(secondBatch);
         const auto secondProduceResponse = client.Produce(topicName, 0, TKafkaBytes(ToRawBytes(secondBatchBytes)));
         AssertProduceOk(secondProduceResponse, topicName);
         UNIT_ASSERT_VALUES_EQUAL(secondProduceResponse->Responses[0].PartitionResponses[0].BaseOffset, 2);
+
+        if (idempotent) {
+            const auto duplicateFirstResponse = client.Produce(topicName, 0, TKafkaBytes(ToRawBytes(firstBatchBytes)));
+            AssertProduceOk(duplicateFirstResponse, topicName);
+            UNIT_ASSERT_VALUES_EQUAL(duplicateFirstResponse->Responses[0].PartitionResponses[0].BaseOffset, 0);
+
+            const auto duplicateSecondResponse = client.Produce(topicName, 0, TKafkaBytes(ToRawBytes(secondBatchBytes)));
+            AssertProduceOk(duplicateSecondResponse, topicName);
+            UNIT_ASSERT_VALUES_EQUAL(duplicateSecondResponse->Responses[0].PartitionResponses[0].BaseOffset, 2);
+        }
 
         const auto fetchResponse = client.Fetch({{topicName, {0}}});
         UNIT_ASSERT_VALUES_EQUAL(fetchResponse->ErrorCode, static_cast<TKafkaInt16>(EKafkaErrors::NONE_ERROR));
@@ -4715,7 +4739,11 @@ Y_UNIT_TEST_SUITE(KafkaProtocol) {
 
         std::vector<TString> topics = {topicName};
         i32 heartbeatTimeout = 15000;
-        i32 rebalanceTimeout = 5000;
+        i32 rebalanceTimeout = 15000;
+
+        // Start the three readers in a nonzero generation with different membership from generation zero.
+        auto first = clientA.JoinAndSyncGroup(topics, groupId, protocolName, heartbeatTimeout, totalPartitions);
+        UNIT_ASSERT_VALUES_EQUAL(clientA.LeaveGroup(first.MemberId, groupId)->ErrorCode, EKafkaErrors::NONE_ERROR);
 
         // CHECK THREE READERS GETS 1/3 OF PARTITIONS
 
@@ -4863,10 +4891,14 @@ Y_UNIT_TEST_SUITE(KafkaProtocol) {
         TJoinGroupRequestData joinReqB2 = joinReqB;
 
         clientA.WriteToSocket(headerAJoin2, joinReqA2);
+        // B is still a member. The leader must wait past the initial three-second join delay.
+        pollfd leaderSocket{clientA.GetRawSocket(), POLLIN, 0};
+        UNIT_ASSERT_VALUES_EQUAL(PollD(&leaderSocket, 1, TInstant::Now() + TDuration::Seconds(5)), -ETIMEDOUT);
         clientB.WriteToSocket(headerBJoin2, joinReqB2);
 
         auto joinRespA2 = clientA.ReadResponse<TJoinGroupResponseData>(headerAJoin2);
         auto joinRespB2 = clientB.ReadResponse<TJoinGroupResponseData>(headerBJoin2);
+        UNIT_ASSERT_VALUES_EQUAL(joinRespA2->GenerationId, joinRespB2->GenerationId);
 
         UNIT_ASSERT_VALUES_EQUAL(joinRespA2->ErrorCode, (TKafkaInt16)EKafkaErrors::NONE_ERROR);
         UNIT_ASSERT_VALUES_EQUAL(joinRespB2->ErrorCode, (TKafkaInt16)EKafkaErrors::NONE_ERROR);

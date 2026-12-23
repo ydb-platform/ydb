@@ -518,12 +518,6 @@ struct TPersistentBufferFormat {
     // replying with an OVERLOADED error to avoid returning a potentially-stale view.
     ui32 ListPersistentBufferMaxRetries = 10;
     ui32 ListPersistentBufferRetryPeriodMilliseconds = 20;
-    // Controls persistent-buffer on-disk integrity format. When enabled, every data
-    // sector and its header use salted checksums. When disabled, a data sector starts
-    // with its record header's unique ID; its original first eight bytes
-    // are saved in the header. Existing checksum-formatted records remain readable.
-    // Kept last to preserve existing positional aggregate initialization.
-    bool EnableChecksums = true;
     // Registration token lifetime on the PB monotonic clock.
     // Closed registrations are retained for twice this interval.
     ui32 RegistrationTimeoutMilliseconds = 5000;
@@ -995,13 +989,18 @@ struct TPersistentBufferFormat {
             ui8 DirectBlockGroupIndex = 0;
         };
 
+        struct TLatency {
+            double Milliseconds = 0;
+            bool IsLowerBound = false;
+        };
+
         struct TOpStats {
             TString Name;
             ui64 RequestsInFlight = 0;
             ui64 Requests = 0; // requests in the measurement window
-            double LatencyP50Ms = 0;
-            double LatencyP99Ms = 0;
-            double LatencyMaxMs = 0;
+            TLatency LatencyP50;
+            TLatency LatencyP99;
+            TLatency LatencyMax;
             double WindowSeconds = 0; // measurement window for Requests / latencies
         };
 

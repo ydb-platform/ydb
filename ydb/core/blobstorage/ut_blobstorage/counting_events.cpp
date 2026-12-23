@@ -17,7 +17,7 @@ Y_UNIT_TEST_SUITE(CountingEvents) {
     void SendPut(const TTestInfo &test, const TLogoBlobID &blobId, const TString &data,
             NKikimrProto::EReplyStatus status)
     {
-        std::unique_ptr<IEventBase> ev = std::make_unique<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max());
+        std::unique_ptr<IEventBase> ev = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max());
 
         test.Runtime->WrapInActorContext(test.Edge, [&] {
             SendToBSProxy(test.Edge, test.Info->GroupID, ev.release());
@@ -32,7 +32,7 @@ Y_UNIT_TEST_SUITE(CountingEvents) {
     void SendGet(const TTestInfo &test, const TLogoBlobID &blobId, const TString &data,
             NKikimrProto::EReplyStatus status)
     {
-        std::unique_ptr<IEventBase> ev = std::make_unique<TEvBlobStorage::TEvGet>(blobId, 0, 0, TInstant::Max(), NKikimrBlobStorage::AsyncRead);
+        std::unique_ptr<IEventBase> ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(blobId, 0, 0, TInstant::Max(), NKikimrBlobStorage::AsyncRead);
         test.Runtime->WrapInActorContext(test.Edge, [&] {
             SendToBSProxy(test.Edge, test.Info->GroupID, ev.release());
         });
@@ -48,7 +48,7 @@ Y_UNIT_TEST_SUITE(CountingEvents) {
     void SendCollect(const TTestInfo &test, const TLogoBlobID &blobId,
             NKikimrProto::EReplyStatus status)
     {
-        std::unique_ptr<IEventBase> ev = std::make_unique<TEvBlobStorage::TEvCollectGarbage>(blobId.TabletID(), blobId.Generation(),
+        std::unique_ptr<IEventBase> ev = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbage>(blobId.TabletID(), blobId.Generation(),
             blobId.Step(), blobId.Channel(), true, blobId.Generation(), blobId.Step(), nullptr, nullptr, TInstant::Max(), false);
         test.Runtime->WrapInActorContext(test.Edge, [&] {
             SendToBSProxy(test.Edge, test.Info->GroupID, ev.release());
@@ -61,7 +61,7 @@ Y_UNIT_TEST_SUITE(CountingEvents) {
 
     TIntrusivePtr<TGroupQueues> ReceiveGroupQueues(const TTestInfo &test) {
         test.Runtime->WrapInActorContext(test.Edge, [&] {
-            SendToBSProxy(test.Edge, test.Info->GroupID, new TEvRequestProxySessionsState);
+            SendToBSProxy(test.Edge, test.Info->GroupID, NActors::NewEvent<TEvRequestProxySessionsState>());
         });
         std::unique_ptr<IEventHandle> handle = test.Runtime->WaitForEdgeActorEvent({test.Edge});
         UNIT_ASSERT_EQUAL_C(handle->Type, TEvBlobStorage::EvProxySessionsState, "expected# " << (ui64)TEvBlobStorage::EvProxySessionsState
@@ -194,19 +194,19 @@ Y_UNIT_TEST_SUITE(CountingEvents) {
     }
 
     Y_UNIT_TEST(Put_Mirror3of4) {
-        CountingEventsTest("put", 116, TBlobStorageGroupType::ErasureMirror3of4);
+        CountingEventsTest("put", 114, TBlobStorageGroupType::ErasureMirror3of4);
     }
 
     Y_UNIT_TEST(Put_Mirror3dc) {
-        CountingEventsTest("put", 49, TBlobStorageGroupType::ErasureMirror3dc);
+        CountingEventsTest("put", 47, TBlobStorageGroupType::ErasureMirror3dc);
     }
 
     Y_UNIT_TEST(Put_Block42) {
-        CountingEventsTest("put", 89, TBlobStorageGroupType::Erasure4Plus2Block);
+        CountingEventsTest("put", 87, TBlobStorageGroupType::Erasure4Plus2Block);
     }
 
     Y_UNIT_TEST(Put_None) {
-        CountingEventsTest("put", 19, TBlobStorageGroupType::ErasureNone);
+        CountingEventsTest("put", 17, TBlobStorageGroupType::ErasureNone);
     }
 
     Y_UNIT_TEST(Get_Mirror3of4) {

@@ -19,6 +19,7 @@ from cython.operator cimport address, dereference as deref
 
 import datetime as dt
 import sys
+from operator import index
 
 
 def get_or_raise(kwargs, key):
@@ -123,7 +124,11 @@ cdef class MetricRegistry:
             raise ValueError('histogram type {} is not supported'.format(str(hist_type)))
 
         cdef THistogram* native_hist
-        if is_rate:
+        start_time = kwargs.get('start_time')
+        if is_rate and start_time is not None:
+            native_hist = self.__wrapped.Get().HistogramRateWithOpts(
+                native_labels, move(collector), native_opts, index(start_time))
+        elif is_rate:
             native_hist = self.__wrapped.Get().HistogramRateWithOpts(native_labels, move(collector), native_opts)
         else:
             native_hist = self.__wrapped.Get().HistogramCounterWithOpts(native_labels, move(collector), native_opts)
@@ -202,12 +207,17 @@ cdef class MetricRegistry:
 
         Keyword arguments:
         :param mem_only: flag for memOnly metric (see: https://m.yandex-team.ru/docs/concepts/glossary#memonly)
+        :param start_time: Unix time in seconds. Used only on creation and defaults to the current time.
 
         :returns: Rate counter
         """
         cdef TLabels native_labels = MetricRegistry._py_to_native_labels(labels)
         cdef TMetricOpts native_opts = MetricRegistry._py_to_native_opts(kwargs)
-        native_rate = self.__wrapped.Get().RateWithOpts(native_labels, native_opts)
+        start_time = kwargs.get('start_time')
+        if start_time is None:
+            native_rate = self.__wrapped.Get().RateWithOpts(native_labels, native_opts)
+        else:
+            native_rate = self.__wrapped.Get().RateWithOpts(native_labels, native_opts, index(start_time))
         return Rate.from_ptr(native_rate)
 
     def histogram_counter(self, labels, hist_type, **kwargs):
@@ -265,6 +275,7 @@ cdef class MetricRegistry:
         :param scale: linear scale for the buckets. Must be >= 1.0 (exponential)
         :param start_value: the upper bound of the first bucket (linear)
         :param mem_only: flag for memOnly metric (see: https://m.yandex-team.ru/docs/concepts/glossary#memonly)
+        :param start_time: Unix time in seconds. Used only on creation and defaults to the current time.
 
         :returns: Histogram counter
 

@@ -11,6 +11,7 @@
 #include <util/generic/xrange.h>
 #include <util/generic/hash.h>
 #include <array>
+#include <utility>
 
 namespace NKikimr {
 namespace NTable {
@@ -358,16 +359,19 @@ namespace NTest {
             return it->second;
         }
 
-        NTable::NPage::TPageLocation GetPageLocation(ui32 room, TPageId pageId) const
+        std::pair<NPage::TPageOffset, NPage::EPage> GetPageOffsetAndType(
+            ui32 room, TPageId pageId) const
         {
-            auto type = GetPageType(room, pageId);
-            auto size = GetPageSize(room, pageId);
-            auto crc32 = GetPageChecksum(room, pageId);
+            const auto type = GetPageType(room, pageId);
             if (IsByteOffsetType(type)) {
-                auto byteOffset = PageOffset.at(room).at(pageId);
-                return NTable::NPage::TPageLocation::FromByteOffset(byteOffset, size, type, crc32);
+                return { NPage::TPageOffset::FromByteOffset(PageOffset.at(room).at(pageId)), type };
             }
-            return NTable::NPage::TPageLocation::FromPageIndex(pageId, size, type, crc32);
+            return { NPage::TPageOffset::FromPageIndex(pageId), type };
+        }
+
+        NPage::TPageLocation GetPageLocation(ui32 room, TPageId pageId) const {
+            const auto [offset, type] = GetPageOffsetAndType(room, pageId);
+            return { offset, GetPageSize(room, pageId), type, GetPageChecksum(room, pageId) };
         }
 
         explicit TStore(size_t groups, ui32 globOffset = 0)
@@ -470,6 +474,23 @@ namespace NTest {
 
         NTable::NPage::TPageLocation GetLocation(ui32 pageId) const override {
             return Store->GetPageLocation(Room, pageId);
+        }
+
+        std::pair<NPage::TPageOffset, NPage::EPage> GetPageOffsetAndType(
+            ui32 pageId) const override
+        {
+            return Store->GetPageOffsetAndType(Room, pageId);
+        }
+
+        NPage::TPageLocation CompleteLocation(
+            ui32 pageId, NPage::TPageOffset offset, NPage::EPage type) const override
+        {
+            return {
+                offset,
+                Store->GetPageSize(Room, pageId),
+                type,
+                Store->GetPageChecksum(Room, pageId),
+            };
         }
     };
 

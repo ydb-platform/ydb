@@ -1,0 +1,4 @@
+{"key"="-7";"subkey"="3";"value"="present"};
+{"key"="0";"subkey"="bad";"value"="missing_inner"};
+{"key"="bad";"subkey"="5";"value"="missing_outer"};
+{"key"="bad";"subkey"="bad";"value"="missing_both"};

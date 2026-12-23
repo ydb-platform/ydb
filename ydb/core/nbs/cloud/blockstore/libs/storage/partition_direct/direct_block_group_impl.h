@@ -208,12 +208,17 @@ private:
     void OnConnectResponse(
         EConnectionType connectionType,
         THostIndex hostIndex,
+        ui64 connectAttempt,
         ui64 seqNo,
         const NKikimrBlobStorage::NDDisk::TEvConnectResult& result);
     void ReEstablishConnection(
         EConnectionType connectionType,
         THostIndex hostIndex);
-    void OnNodeDisconnected(THostIndex hostIndex, ui32 nodeId);
+    void OnNodeDisconnected(
+        EConnectionType connectionType,
+        THostIndex hostIndex,
+        ui64 connectAttempt,
+        ui32 nodeId);
 
     void MarkSlotDead(THostIndex slot, ui32 dbgConnectionsConfigGeneration);
 
@@ -230,6 +235,12 @@ private:
     void DoListPBuffers(THostMask hosts);
     void OnPBuffersListed(const TAggregatedListPBufferResponse& response);
 
+    // Records one disk of an indirect write in the host health stats.
+    void UpdateIndirectWriteHostHealth(
+        THostIndex hostIndex,
+        bool isCoordinator,
+        TDuration executionTime,
+        const NProto::TError& error);
     void OnWriteBlocksToManyPBuffersResponse(
         const NKikimrBlobStorage::NDDisk::TEvWritePersistentBuffersResult&
             response,
@@ -314,6 +325,8 @@ private:
     IPartitionDirectService* Service = nullptr;
 
     TDBGConnections Connections;
+    // Source of TDDiskConnection::ConnectAttempt, unique within the group.
+    ui64 LastConnectAttempt = 0;
     TVector<TVChunkWeakPtr> VChunks;
     THashMap<ui32, THostIndex> PendingDDiskAllocations;
 

@@ -181,10 +181,13 @@ public:
         const TGetTableColumnarStatisticsOptions& options = {}) = 0;
 
     ///
-    /// @brief Divide input tables into disjoint partitions.
+    /// @brief Partition input tables by data weight or by row ranges.
     ///
-    /// Resulted partitions are vectors of rich YPaths.
-    /// Each partition can be given to a separate worker for further independent processing.
+    /// With `DataWeightPerPartition` set, the result consists of disjoint partitions.
+    /// Otherwise, `EnableCookies` must be true. Each row range of a static table produces
+    /// one partition with a cookie, in input path and range order. An omitted range list
+    /// selects the whole table. Nonempty ranges of each path must form a contiguous
+    /// interval and may overlap. Key limits are unsupported in this mode.
     ///
     virtual TMultiTablePartitions GetTablePartitions(
         const TVector<TRichYPath>& paths,

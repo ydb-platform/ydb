@@ -4,10 +4,12 @@
 #include <library/cpp/testing/unittest/tests_data.h>
 #include <library/cpp/threading/future/core/future.h>
 
+#include <util/system/event.h>
 #include <util/system/thread.h>
 #include <util/random/random.h>
 #include <util/string/builder.h>
 
+#include <chrono>
 #include <limits>
 #include <unordered_set>
 
@@ -130,11 +132,96 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
 
     Y_UNIT_TEST(DiffOnRemove) {
         TEndpointElectorSafe elector;
-        auto removed = elector.SetNewState(std::vector<TEndpointRecord>{{"Two", 2}, {"One", 1}});
-        UNIT_ASSERT_VALUES_EQUAL(removed.size(), 0);
-        removed = elector.SetNewState(std::vector<TEndpointRecord>{{"One", 1}});
-        UNIT_ASSERT_VALUES_EQUAL(removed.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(removed[0], std::string("Two"));
+        const auto grace = TDuration::Hours(1);
+        UNIT_ASSERT(elector.SetNewState({{"Two", 2}, {"One", 1}}).empty());
+        auto removed = elector.SetNewState({{"One", 1}});
+        UNIT_ASSERT_VALUES_EQUAL(removed, std::vector<std::string>{"Two"});
+        elector.SetNewState({{"Two", 2, "old", 1}}, grace);
+        auto channel = elector.GetEndpoint(1, true).Cancellation;
+        elector.SetNewState({{"Two", 2, "old", 2}}, grace);
+        UNIT_ASSERT(!elector.GetEndpoint(1, true));
+        UNIT_ASSERT(elector.GetEndpoint(2, true).Cancellation == channel);
+        UNIT_ASSERT(elector.SetNewState({{"Two", 2, "new", 3}}, grace).empty());
+        UNIT_ASSERT(!elector.GetEndpoint(1, true));
+        UNIT_ASSERT(!elector.GetEndpoint(2, true));
+        // The same address keeps its channel and still accepts failure feedback.
+        elector.PessimizeEndpoint("Two", channel.get());
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetPessimizationRatio(), 100);
+        UNIT_ASSERT(elector.GetEndpoint(3, true).Cancellation == channel);
+        UNIT_ASSERT_VALUES_EQUAL(elector.SetNewState({}, grace), std::vector<std::string>{"Two"});
+        std::weak_ptr alarm = channel->Alarm;
+        UNIT_ASSERT(!alarm.expired());
+        UNIT_ASSERT(!channel->Stop.stop_requested());
+        elector.SetNewState({{"Two", 2, "", 2}}, grace);
+        UNIT_ASSERT(elector.GetEndpoint(2, true).Cancellation != channel);
+        elector.PessimizeEndpoint("Two", channel.get());
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetPessimizationRatio(), 0);
+        elector.PessimizeEndpoint("Two", elector.GetEndpoint(2, true).Cancellation.get());
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetPessimizationRatio(), 100);
+        channel.reset();
+        UNIT_ASSERT(alarm.expired());
+    }
+
+    Y_UNIT_TEST(FiniteGraceDelaysRetirement) {
+        using TClock = std::chrono::steady_clock;
+        const auto grace = TDuration::MilliSeconds(100);
+        TEndpointElectorSafe elector;
+        elector.SetNewState({{"A", 0}}, grace);
+        auto endpoint = elector.GetEndpoint({}).Cancellation;
+        TManualEvent stopped;
+        TClock::time_point stoppedAt;
+        std::stop_callback observe(endpoint->Stop.get_token(), [&] {
+            stoppedAt = TClock::now();
+            stopped.Signal();
+        });
+        const auto removedAt = TClock::now();
+        elector.SetNewState({}, grace);
+        UNIT_ASSERT(stopped.WaitT(TDuration::Seconds(5)));
+        UNIT_ASSERT(stoppedAt - removedAt >= std::chrono::microseconds(grace.MicroSeconds()));
+    }
+
+    Y_UNIT_TEST(RepeatedWithdrawalOnlyStopsCallsFromTheRemovedEndpoint) {
+        TEndpointElectorSafe changing, stable;
+        const auto grace = TDuration::Zero();
+        changing.SetNewState({{"A", 0}}, grace);
+        stable.SetNewState({{"A", 0}}, grace);
+        auto first = changing.GetEndpoint({}).Cancellation;
+        auto sibling = stable.GetEndpoint({}).Cancellation;
+
+        changing.SetNewState({}, grace);
+        UNIT_ASSERT(first->Stop.stop_requested());
+        UNIT_ASSERT(!sibling->Stop.stop_requested());
+
+        changing.SetNewState({{"A", 0}}, grace);
+        auto returned = changing.GetEndpoint({}).Cancellation;
+        UNIT_ASSERT(!returned->Stop.stop_requested());
+        changing.SetNewState({}, grace);
+        changing.SetNewState({}, grace);
+        changing.SetNewState({{"A", 0}}, grace);
+        UNIT_ASSERT(returned->Stop.stop_requested());
+        UNIT_ASSERT(!changing.GetEndpoint({}).Cancellation->Stop.stop_requested());
+        UNIT_ASSERT(!sibling->Stop.stop_requested());
+    }
+
+    Y_UNIT_TEST(SharedAddressKeepsCallsButDropsOldNode) {
+        TEndpointElectorSafe elector;
+        const auto grace = TDuration::Zero();
+        elector.SetNewState({{"A", 0, "server", 1}}, grace);
+        auto channel = elector.GetEndpoint(1, true).Cancellation;
+
+        UNIT_ASSERT(elector.SetNewState({{"A", 0, "server", 2}}, grace).empty());
+        UNIT_ASSERT(!elector.GetEndpoint(1, true));
+        UNIT_ASSERT(elector.GetEndpoint(2, true).Cancellation == channel);
+        UNIT_ASSERT(!channel->Stop.stop_requested());
+    }
+
+    Y_UNIT_TEST(RemovingAliasDropsReassignedNode) {
+        TEndpointElectorSafe elector;
+        elector.SetNewState({{"A", 2, "", 1}, {"B", 1, "", 1}});
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint(1, true).Endpoint, "A");
+        elector.SetNewState({{"A", 2, "", 2}});
+        UNIT_ASSERT(!elector.GetEndpoint(1, true));
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint(2, true).Endpoint, "A");
     }
 
     Y_UNIT_TEST(Pessimization) {

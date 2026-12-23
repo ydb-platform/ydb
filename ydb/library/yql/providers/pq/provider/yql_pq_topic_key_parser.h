@@ -73,6 +73,10 @@ public:
         return StreamingTopicRead;
     }
 
+    TExprNode::TPtr GetConsumer() const {
+        return Consumer;
+    }
+
     bool Parse(const TExprNode& expr, TExprNode::TPtr readSettings, TExprContext& ctx);
 
     static std::optional<bool> ParseStreamingTopicRead(const TExprNode& expr, TExprContext& ctx);
@@ -98,6 +102,7 @@ private:
     TExprNode::TPtr SkipJsonErrors;
     TExprNode::TPtr CsvDelimiter;
     TExprNode::TPtr StreamingTopicRead;
+    TExprNode::TPtr Consumer;
 };
 
 }   // namespace NYql

@@ -1,5 +1,3 @@
-NO_BUILD_IF(SANITIZER_TYPE)
-
 IF (NOT WINDOWS)
     G_BENCHMARK(dom-benchmark)
 
@@ -19,6 +17,8 @@ IF (NOT WINDOWS)
     SIZE(MEDIUM)
 
     YQL_LAST_ABI_VERSION()
+
+    INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
 
     END()
 ENDIF()

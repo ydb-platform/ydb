@@ -3203,7 +3203,7 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         Test(std::move(td), BlockJoin);
     }
 
-    Y_UNIT_TEST_QUAD(TestAnyJoinEqualNulls, BlockJoin, WithSpilling) {
+    Y_UNIT_TEST_TWIN(TestAnyJoinEqualNulls, WithSpilling) {
         using TKeys = TVector<std::optional<ui64>>;
         for (auto build : {EBuildSide::Left, EBuildSide::Right}) {
             TJoinTestData td;
@@ -3231,7 +3231,7 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
                 td.JoinMemoryConstraint = 1_MB;
                 td.ExpectsSpilling = true;
             }
-            Test(std::move(td), BlockJoin);
+            Test(std::move(td), true);
         }
     }
 

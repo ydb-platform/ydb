@@ -298,12 +298,19 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 // A stale scheme.pb may survive when a directory replaces a table.
                 // Match SchemeShard's metadata-first decision before pruning children.
                 // Ordinary leaf tables require no additional S3 reads.
-                const auto hasChildren = [&] {
+                const auto hasSelectedChildren = [&] {
                     const TString prefix = key + "/";
-                    const auto child = objects.lower_bound(prefix);
-                    return child != objects.end() && child->first.StartsWith(prefix);
+                    for (auto child = objects.lower_bound(prefix); child != objects.end() && child->first.StartsWith(prefix); ++child) {
+                        if (!IsExcluded(child->first.c_str(), ExclusionPatterns)) {
+                            return true;
+                        }
+                    }
+                    return false;
                 };
-                const bool directory = !excluded && marker.Metadata && (!marker.Scheme || hasChildren())
+                // An excluded parent's type can still determine whether its
+                // children are independent objects or private index tables.
+                const bool needMetadata = marker.Metadata && (marker.Scheme ? hasSelectedChildren() : !excluded);
+                const bool directory = needMetadata
                     && s3Client->IsDirectoryBackup(key + "/metadata.json");
                 if (!directory && marker.Scheme) {
                     leaves.insert(key);

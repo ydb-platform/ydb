@@ -528,7 +528,7 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         PutS3TableExport("archive/sub/orders/index/indexImplTable");
         PutS3Object(prefix + "SchemaMapping/metadata.json", R"({"kind":"SchemaMappingV0"})");
         const auto endpoint = GetS3Endpoint();
-        for (bool onlyEmpty : {true, false}) {
+        for (const auto& [onlyEmpty, excludeParent] : {std::pair{true, false}, {false, false}, {false, true}}) {
             auto& service = Service<TImportImpl>();
             service.ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(endpoint)
                 .ExpectScheme(Ydb::Import::ImportFromS3Settings::HTTP)
@@ -538,13 +538,16 @@ Y_UNIT_TEST_SUITE(ImportTest) {
                 service.ExpectItem("archive/empty", "/test_database/restored");
             } else {
                 service.ExpectItem("archive", "/test_database/restored")
-                    .ExpectItem("archive/empty", "/test_database/restored/empty")
-                    .ExpectItem("archive/sub", "/test_database/restored/sub")
-                    .ExpectItem("archive/sub/orders", "/test_database/restored/sub/orders");
+                    .ExpectItem("archive/empty", "/test_database/restored/empty");
+                if (!excludeParent) {
+                    service.ExpectItem("archive/sub", "/test_database/restored/sub");
+                }
+                service.ExpectItem("archive/sub/orders", "/test_database/restored/sub/orders");
             }
             RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "import", "s3",
                 "--bucket", TEST_BUCKET, "--s3-endpoint", endpoint, "--scheme", "http",
                 "--access-key", "test-key", "--secret-key", "test-access-key", "--use-virtual-addressing", "false",
+                "--exclude", excludeParent ? "^archive/sub$" : "never",
                 "--item", onlyEmpty ? "src=archive/empty,dst=/test_database/restored" : "src=archive,dst=/test_database/restored"});
         }
     }

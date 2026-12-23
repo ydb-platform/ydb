@@ -83,9 +83,11 @@ TIntrusivePtr<TReplicate> TReplicate::Create(TIntrusivePtr<IOperator> input, TPo
     return TIntrusivePtr<TReplicate>(new TReplicate(std::move(input), pos, registry));
 }
 
-TIntrusivePtr<TOpReplicate> TReplicate::AddOutput() {
+TIntrusivePtr<TOpReplicate> TReplicate::AddOutput(TSubstitutions rebindings) {
+    Y_ENSURE(NextOutputIndex_ || rebindings.Keys().Empty(), "The primary Replicate output keeps the producer's IDs");
     Y_ENSURE(NextOutputIndex_ < std::numeric_limits<ui32>::max(), "Too many Replicate outputs");
     auto output = TIntrusivePtr<TOpReplicate>(new TOpReplicate(this, NextOutputIndex_));
+    output->Rebindings_ = std::move(rebindings);
     output->GetOutputIUs();
     ++NextOutputIndex_;
     return output;
@@ -99,6 +101,14 @@ TOpReplicate::TOpReplicate(TIntrusivePtr<TReplicate> input, ui32 index)
     if (IsPrimary()) {
         Type = GetInput()->Type;
     }
+}
+
+bool IsReplicatedRead(const IOperator& op) {
+    const auto* producer = &op;
+    while (producer->Kind == EOperator::Replicate) {
+        producer = CastOperator<TOpReplicate>(*producer).GetInput().Get();
+    }
+    return producer != &op && producer->Kind == EOperator::Source;
 }
 
 std::optional<ui32> GetReplicateOutputIndex(const IOperator& op) {

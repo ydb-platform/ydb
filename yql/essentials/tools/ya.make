@@ -21,5 +21,6 @@ RECURSE(
     yql_highlight
     yql_language_server
     yql_linter
+    yql_linter/impl
     ysondiff
 )

@@ -57,7 +57,7 @@ namespace NKikimr::NBlobDepot {
                     if (msg.Record.GetStatus() == NKikimrProto::OK &&
                             (Request.WriteSource != TWriteSource::SyncerMergeBlock || !(Request.TabletId >> 63))) {
                         // Only QueryBlocks registers a renewable read lease with the managed tablet.
-                        const auto ttl = Agent.ManagedBridgeChild ? TDuration::Zero()
+                        const auto ttl = Agent.ManagedBridgeChild || Agent.Recommissioning ? TDuration::Zero()
                             : TDuration::MilliSeconds(msg.Record.GetTimeToLiveMs());
                         Agent.BlocksManager.SetBlockForTablet(Request.TabletId, Request.Generation,
                             blockContext.Timestamp, ttl);

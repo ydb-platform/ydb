@@ -2130,6 +2130,33 @@ Y_UNIT_TEST(WalReplayOfFifoRetentionAcrossZones) {
     UNIT_ASSERT_VALUES_EQUAL(loaded.GetMessageCount(), 0);
 }
 
+// The fast tail was written earlier than the slow head of the same group.
+// Compact must not unlink that tail while the head is still stored.
+Y_UNIT_TEST(CompactKeepsFastTailBehindNewerSlowHead) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    const auto now = timeProvider->Now();
+
+    TStorage storage(timeProvider, TStorage::TStorageSettings{.KeepMessageOrder = true});
+    storage.SetRetentionPeriod(TDuration::Seconds(5));
+
+    // The offset is already past retention, so it only plants the write-time base.
+    UNIT_ASSERT(storage.AddMessage(0, false, 0, now - TDuration::Seconds(100)));
+    UNIT_ASSERT(storage.AddMessage(1, true, 7, now - TDuration::Seconds(1)));
+    UNIT_ASSERT(storage.AddMessage(3, true, 7, now - TDuration::Seconds(3)));
+
+    auto [head, headInSlowZone] = storage.GetMessage(1);
+    auto [tail, tailInSlowZone] = storage.GetMessage(3);
+    UNIT_ASSERT(head != nullptr);
+    UNIT_ASSERT(headInSlowZone);
+    UNIT_ASSERT(tail != nullptr);
+    UNIT_ASSERT(!tailInSlowZone);
+    UNIT_ASSERT(head->WriteTimestampDelta > tail->WriteTimestampDelta);
+
+    timeProvider->Tick(TDuration::Seconds(3));
+    UNIT_ASSERT_VALUES_EQUAL(storage.Compact(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetMessageCount(), 2);
+}
+
 // Added, moved to the slow zone by the following gap, and deleted by retention in the same batch.
 // The move is recorded, but the message is absent from both the previous snapshot and AddedMessages.
 Y_UNIT_TEST(WalReplayOfMessageMovedAndDeletedInOneBatch) {
@@ -5063,6 +5090,53 @@ Y_UNIT_TEST(HasRetentionExpiredMessages) {
     utils.Storage.Compact();
     UNIT_ASSERT(!utils.Storage.HasRetentionExpiredMessages());
     UNIT_ASSERT(utils.Storage.begin() == utils.Storage.end());
+}
+
+Y_UNIT_TEST(GetMessageCountInQueueWithLockedHeadAndUnreadTail) {
+    constexpr size_t maxMessages = 64;
+    constexpr ui64 lockedOffset = 50;
+    constexpr ui64 unreadTail = 20;
+
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    TStorage storage(timeProvider, TStorage::TStorageSettings{
+        .MinMessages = 1,
+        .MaxMessages = maxMessages,
+        .KeepMessageOrder = false,
+    });
+    const TInstant now = timeProvider->Now();
+
+    ui64 nextOffset = 0;
+    auto addMessage = [&] {
+        UNIT_ASSERT(storage.AddMessage(nextOffset, false, 0, now));
+        ++nextOffset;
+    };
+
+    while (nextOffset <= lockedOffset) {
+        addMessage();
+    }
+    for (ui64 offset = 0; offset < lockedOffset; ++offset) {
+        UNIT_ASSERT(storage.Commit(offset) == EOperationResult::Success);
+    }
+
+    TStorage::TPosition position;
+    auto locked = storage.Next(now + TDuration::Hours(1), position);
+    UNIT_ASSERT(locked);
+    UNIT_ASSERT_VALUES_EQUAL(locked->Offset, lockedOffset);
+
+    const ui64 targetLastOffset = lockedOffset + maxMessages * 3;
+    while (storage.GetLastOffset() < targetLastOffset) {
+        addMessage();
+        UNIT_ASSERT(storage.Commit(nextOffset - 1) == EOperationResult::Success);
+    }
+
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetFirstUncommittedOffset(), lockedOffset);
+    UNIT_ASSERT_C(storage.GetMetrics().CommittedMessageCount < storage.GetLastOffset() - lockedOffset, "committed messages must leave inflight while the locked head remains");
+
+    const ui64 partitionEndOffset = storage.GetLastOffset() + unreadTail;
+    const auto& metrics = storage.GetMetrics();
+    const ui64 uncommitted = metrics.InflightMessageCount - metrics.CommittedMessageCount;
+    UNIT_ASSERT_VALUES_EQUAL(uncommitted, 1);
+    UNIT_ASSERT_VALUES_EQUAL(GetMessageCountInQueue(storage, partitionEndOffset), uncommitted + unreadTail);
 }
 
 Y_UNIT_TEST(RejectsTruncatedSerializedData) {

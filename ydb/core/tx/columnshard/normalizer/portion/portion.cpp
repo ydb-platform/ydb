@@ -36,7 +36,7 @@ public:
     }
 };
 
-bool TPortionsNormalizer::CheckPortion(const NColumnShard::TTablesManager&, const TPortionDataAccessor& portionInfo) const {
+bool TPortionsNormalizer::ShouldSkipPortion(const NColumnShard::TTablesManager&, const TPortionDataAccessor& portionInfo) const {
     return KnownPortions.contains(portionInfo.GetPortionInfo().GetAddress());
 }
 

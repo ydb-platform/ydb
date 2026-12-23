@@ -55,6 +55,7 @@ use_annotation_processors-ITEM="dict"
 use_annotation_processors-jar="str"
 use_annotation_processors-deps="list"
 use_errorprone="str"
+errorprone_requires_type_annotations="flag"
 
 source_sets="list"
 source_sets-dir="str"

@@ -1,6 +1,7 @@
 """Offline provenance regressions; synthetic pins isolate the verification contract."""
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,32 @@ def load_source(name, relative):
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class NativeLibraryExtractionTest(unittest.TestCase):
+    def test_tar_hardlinks_use_archive_root_and_symlinks_use_parent_directory(self):
+        fetcher = load_source("skipper_fetch_inputs", "fetch_inputs.py")
+        payload = b"\x7fELFtest"
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w") as packed:
+            library = tarfile.TarInfo("./usr/lib/libexample.so.1.0")
+            library.size = len(payload)
+            packed.addfile(library, io.BytesIO(payload))
+            hardlink = tarfile.TarInfo("./usr/lib/libexample.so.1")
+            hardlink.type = tarfile.LNKTYPE
+            hardlink.linkname = library.name
+            packed.addfile(hardlink)
+            symlink = tarfile.TarInfo("./usr/lib/libexample.so")
+            symlink.type = tarfile.SYMTYPE
+            symlink.linkname = "libexample.so.1"
+            packed.addfile(symlink)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with mock.patch.object(fetcher, "ar_data", return_value=data.getvalue()):
+                fetcher.extract_libraries(root / "example.deb", root, root)
+            self.assertEqual({path.name: path.read_bytes() for path in root.iterdir()},
+                             {"libexample.so.1.0": payload, "libexample.so.1": payload, "libexample.so": payload})
 
 
 class BundleProvenanceTest(unittest.TestCase):

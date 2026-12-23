@@ -329,7 +329,9 @@ TIntrusivePtr<IOperator> TOpWindow::CopyImpl(TInfoUnitRegistry& registry, TSubst
 }
 
 TIntrusivePtr<IOperator> TOpSort::CopyImpl(TInfoUnitRegistry&, TSubstitutions&) const {
-    return MakeIntrusive<TOpSort>(GetInput(), Pos, TPhysicalOpProps{}, SortElements, LimitCond, SortPhase);
+    auto copy = MakeIntrusive<TOpSort>(GetInput(), Pos, TPhysicalOpProps{}, SortElements, LimitCond, SortPhase);
+    copy->InputOrdered = InputOrdered;
+    return copy;
 }
 
 TIntrusivePtr<IOperator> TOpLimit::CopyImpl(TInfoUnitRegistry&, TSubstitutions&) const {

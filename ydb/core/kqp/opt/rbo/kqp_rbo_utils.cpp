@@ -1,5 +1,8 @@
 #include "kqp_rbo_utils.h"
 #include "kqp_operator.h"
+#include "copy_logical_subtree.h"
+
+#include <yql/essentials/core/yql_expr_type_annotation.h>
 
 namespace NKikimr {
 namespace NKqp {
@@ -29,6 +32,17 @@ bool IsCostBasedLookupJoinSelectionEnabled(const NOpt::TKqpOptimizeContext& kqpC
     return config.CostBasedOptimizationLevel.Get().GetOrElse(config.GetDefaultCostBasedOptimizationLevel()) >= 4;
 }
 
+void AddConstantJoinKeys(TOpJoin& join, bool match, TRBOContext& ctx, TPlanProps& props) {
+    const auto leftKey = props.InfoUnitRegistry.AddGenerated("left_join_key");
+    const auto rightKey = props.InfoUnitRegistry.AddGenerated("right_join_key");
+    TMapIUs leftColumns, rightColumns;
+    leftColumns.Add(leftKey, MakeConstant("Uint64", "0", join.Pos, &ctx.ExprCtx));
+    rightColumns.Add(rightKey, MakeConstant("Uint64", match ? "0" : "1", join.Pos, &ctx.ExprCtx));
+    join.SetLeftInput(MakeIntrusive<TOpMap>(join.GetLeftInput(), join.Pos, std::move(leftColumns)));
+    join.SetRightInput(MakeIntrusive<TOpMap>(join.GetRightInput(), join.Pos, std::move(rightColumns)));
+    join.JoinKeys.Add(leftKey, rightKey);
+}
+
 bool JoinOutputsLeft(const TString& joinKind) {
     return joinKind != "RightOnly" && joinKind != "RightSemi";
 }
@@ -47,6 +61,160 @@ TString GetValidJoinKind(const TString& joinKind) {
         return "Cross";
     }
     return joinKind;
+}
+
+namespace {
+
+bool BadKeyTypeForHashJoin(const TTypeAnnotationNode* type) {
+    while (type && (type->GetKind() == ETypeAnnotationKind::Tagged || type->GetKind() == ETypeAnnotationKind::Optional)) {
+        if (type->GetKind() == ETypeAnnotationKind::Tagged) {
+            type = type->Cast<TTaggedExprType>()->GetBaseType();
+        } else {
+            type = type->Cast<TOptionalExprType>()->GetItemType();
+        }
+    }
+
+    Y_ENSURE(type, "Null type for join key");
+
+    switch (type->GetKind()) {
+        case ETypeAnnotationKind::List:
+        case ETypeAnnotationKind::Dict:
+        case ETypeAnnotationKind::Variant:
+        case ETypeAnnotationKind::Resource:
+            return true;
+        case ETypeAnnotationKind::Struct:
+            for (const auto* item : type->Cast<TStructExprType>()->GetItems()) {
+                if (BadKeyTypeForHashJoin(item->GetItemType())) {
+                    return true;
+                }
+            }
+            return false;
+        case ETypeAnnotationKind::Tuple:
+            for (const auto* element : type->Cast<TTupleExprType>()->GetItems()) {
+                if (BadKeyTypeForHashJoin(element)) {
+                    return true;
+                }
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
+} // anonymous namespace
+
+EJoinAlgoType GetPhysicalJoinAlgo(const TOpJoin& join, const TRBOContext& ctx) {
+    const auto algo = join.Props.JoinAlgo.value_or(ctx.KqpCtx.Config->GetHashJoinMode() == NYql::NDq::EHashJoinMode::Map
+        ? EJoinAlgoType::MapJoin : EJoinAlgoType::GraceJoin);
+    // A broadcast would emit unmatched right rows once per left partition.
+    if (join.JoinKind == "Full" && algo == EJoinAlgoType::MapJoin) {
+        return EJoinAlgoType::GraceJoin;
+    }
+    return algo;
+}
+
+bool CanUseBlockHashJoin(const TOpJoin& join, const TRBOContext& ctx) {
+    const auto& config = *ctx.KqpCtx.Config;
+    if (!config.GetUseBlockHashJoin()) {
+        return false;
+    }
+    const auto kind = GetValidJoinKind(join.JoinKind);
+    if (kind == "Cross" || (kind == "Inner" && join.JoinKeys.Items().empty())) {
+        return config.GetUseBlockHashJoinForCross();
+    }
+    if (kind != "Inner" && kind != "Left" && kind != "LeftSemi" && kind != "LeftOnly" && kind != "Full" && !join.IsMarkJoin()) {
+        return false;
+    }
+    const auto algo = GetPhysicalJoinAlgo(join, ctx);
+    if (algo != EJoinAlgoType::GraceJoin && algo != EJoinAlgoType::ReverseBlockJoin && algo != EJoinAlgoType::MapJoin) {
+        return false;
+    }
+    for (const auto& key : join.GetAllKeys()) {
+        if (BadKeyTypeForHashJoin(join.GetLeftInput()->GetIUType(key.first, ctx.ExprCtx)) ||
+            BadKeyTypeForHashJoin(join.GetRightInput()->GetIUType(key.second, ctx.ExprCtx))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::pair<TOrderedIUs<>, TOrderedIUs<>> GetInputPartitioning(const TOpJoin& join, bool allowReuse) {
+    const bool requestLeft = join.LeftShuffleBy && !join.LeftShuffleBy->Items().empty();
+    const bool requestRight = join.RightShuffleBy && !join.RightShuffleBy->Items().empty();
+    const TOrderedIUs<> empty;
+    const auto& leftInput = allowReuse ? join.GetLeftInput()->Props.Metadata->ShuffledByColumns : empty;
+    const auto& rightInput = allowReuse ? join.GetRightInput()->Props.Metadata->ShuffledByColumns : empty;
+    const auto& left = requestLeft ? *join.LeftShuffleBy : leftInput;
+    const auto& right = requestRight ? *join.RightShuffleBy : rightInput;
+
+    // CBO can match an equivalent column through an alias. With no requested
+    // order on either side, derive the pair from the current join keys below.
+    if (join.LeftShuffleBy && join.RightShuffleBy && (requestLeft || requestRight) && left.Items().size() == right.Items().size()) {
+        return {left, right};
+    }
+
+    // Translate all partition columns in order. With multiple equalities for
+    // one column, prefer the existing key on the other side, then the first match.
+    const auto translate = [&](const TOrderedIUs<>& from, const TOrderedIUs<>& to, bool fromLeft) {
+        TOrderedIUs<> result;
+        for (size_t i = 0; i < from.Items().size(); ++i) {
+            const auto id = from.Items()[i];
+            std::optional<TInfoUnitId> other;
+            for (const auto& key : join.JoinKeys.Items()) {
+                if ((fromLeft ? key.first : key.second) != id) {
+                    continue;
+                }
+                const auto match = fromLeft ? key.second : key.first;
+                if (i < to.Items().size() && to.Items()[i] == match) {
+                    other = match;
+                    break;
+                }
+                if (!other) {
+                    other = match;
+                }
+            }
+            if (!other) {
+                return TOrderedIUs<>{};
+            }
+            result.Append(*other);
+        }
+        return result;
+    };
+
+    // Prefer a requested order, then an existing left or right partitioning.
+    if (!requestRight) {
+        if (auto rhs = translate(left, right, true); !rhs.Items().empty()) {
+            return {left, std::move(rhs)};
+        }
+    }
+    if (auto lhs = translate(right, left, false); !lhs.Items().empty()) {
+        return {std::move(lhs), right};
+    }
+
+    TOrderedIUs<> lhs, rhs;
+    for (const auto& key : join.JoinKeys.Items()) {
+        lhs.Append(key.first);
+        rhs.Append(key.second);
+    }
+    return {std::move(lhs), std::move(rhs)};
+}
+
+TJoinKeyTypes GetJoinKeyTypes(const TOpJoin& join, const TJoinKey& key, TExprContext& ctx, const TTypeAnnotationContext& typesCtx) {
+    const auto* left = join.GetLeftInput()->GetIUType(key.first, ctx);
+    const auto* right = join.GetRightInput()->GetIUType(key.second, ctx);
+    Y_ENSURE(left && right, "No types for join keys");
+
+    const auto kind = GetValidJoinKind(join.JoinKind);
+    const bool keepOptional = key.EqualNulls || !(kind == "Inner" || kind.EndsWith("Semi"));
+    const TTypeAnnotationNode* common;
+    if (kind.StartsWith("Left")) {
+        common = JoinDryKeyType(keepOptional, left, right, ctx);
+    } else if (kind.StartsWith("Right")) {
+        common = JoinDryKeyType(keepOptional, right, left, ctx);
+    } else {
+        common = JoinCommonDryKeyType(join.Pos, keepOptional, left, right, ctx, typesCtx);
+    }
+    return {left, right, common};
 }
 
 TOrderedIUs<> GetAggregateInputShuffle(const TOpAggregate& aggregate) {
@@ -123,9 +291,24 @@ bool CanEliminateAggregateShuffle(const TOpAggregate& aggregate, const TRBOConte
     return !GetAggregatePreservedShuffling(aggregate, ctx).Items().empty();
 }
 
-bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen) {
+const TIndexDescription* FindIndexByImplTable(const TKikimrTableMetadata& mainMeta, const TString& indexTable) {
+    for (size_t i = 0; i < mainMeta.Indexes.size() && i < mainMeta.ImplTables.size(); ++i) {
+        const auto& implTable = mainMeta.ImplTables[i];
+        if (implTable && implTable->Name == indexTable) {
+            return &mainMeta.Indexes[i];
+        }
+    }
+    return nullptr;
+}
+
+bool CanEvaluateRowReadLimit(const TExpression& limit) {
+    // The source evaluates the count independently of the final limit, before any rows are available.
+    return limit.Node && limit.GetRawInputIUs().Empty() && IsRepeatable(limit.GetExpressionBody());
+}
+
+std::optional<size_t> MatchSortToKey(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen) {
     if (sortColumns.empty() || pointPrefixLen > keyColumns.size()) {
-        return false;
+        return std::nullopt;
     }
 
     const THashSet<TString> pointKeys(keyColumns.begin(), keyColumns.begin() + pointPrefixLen);
@@ -133,20 +316,24 @@ bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TStr
     for (const auto& sortColumn : sortColumns) {
         // The key is unique, so sort columns after the full key cannot change the order.
         if (next == keyColumns.size()) {
-            return true;
+            break;
         }
         if (sortColumn.empty()) {
-            return false;
+            return std::nullopt;
         }
         if (pointKeys.contains(sortColumn)) {
             continue;
         }
         if (keyColumns[next] != sortColumn) {
-            return false;
+            return std::nullopt;
         }
         ++next;
     }
-    return true;
+    return next - pointPrefixLen;
+}
+
+bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen) {
+    return MatchSortToKey(sortColumns, keyColumns, pointPrefixLen).has_value();
 }
 
 std::optional<bool> GetKeyReadDirection(const TSortIUs& sortElements) {

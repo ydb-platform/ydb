@@ -945,15 +945,19 @@ TPrechargeResult TTable::Precharge(TRawVals minKey_, TRawVals maxKey_, TTagsRef 
         const TCelled minKey(minKey_, *Scheme->Keys, false);
         const TCelled maxKey(maxKey_, *Scheme->Keys, false);
 
-        for (const auto& run : GetLevels()) {
+        const auto& levels = GetLevels();
+        if ((flg & EHint::FirstSliceOnly) && bytes && !levels.empty()) {
+            bytes = Max<ui64>(1, bytes / levels.size()); // Zero means unlimited.
+        }
+        for (const auto& run : levels) {
             TPrechargeResult chargeResult;
 
             switch (direction) {
                 case EDirection::Forward:
-                    chargeResult = ChargeRange(env, minKey, maxKey, run, *Scheme->Keys, tags, items, bytes, includeHistory);
+                    chargeResult = ChargeRange(env, minKey, maxKey, run, *Scheme->Keys, tags, items, bytes, includeHistory, flg);
                     break;
                 case EDirection::Reverse:
-                    chargeResult = ChargeRangeReverse(env, maxKey, minKey, run, *Scheme->Keys, tags, items, bytes, includeHistory);
+                    chargeResult = ChargeRangeReverse(env, maxKey, minKey, run, *Scheme->Keys, tags, items, bytes, includeHistory, flg);
                     break;
             }
 
@@ -1379,6 +1383,11 @@ EReady TTable::Select(TRawVals key_, TTagsRef tags, IPages* env, TRowState& row,
     Y_ENSURE(ColdParts.empty(), "Cannot select with cold parts");
     Y_ENSURE(key_.size() == Scheme->Keys->Types.size());
 
+    stats.KeyFound = false;
+    if (TableObserver) [[unlikely]] {
+        TableObserver->OnPointLookup();
+    }
+
     const TCelled key(key_, *Scheme->Keys, false);
 
     const TRemap remap(*Scheme, tags);
@@ -1397,16 +1406,22 @@ EReady TTable::Select(TRawVals key_, TTagsRef tags, IPages* env, TRowState& row,
 
     const auto prevInvisibleRowSkips = stats.InvisibleRowSkips;
 
-    // Mutable has the newest data
-    if (Mutable) {
-        lastEpoch = Mutable->Epoch;
-        if (auto it = TMemIter::Make(*Mutable, Mutable->Immediate(), key, ESeek::Exact, Scheme->Keys, &remap, env, EDirection::Forward)) {
-            if (it->IsValid() && (snapshotFound || it->SkipToRowVersion(snapshot, stats, committed, observer, DecidedTransactions))) {
+    auto selectMem = [&](const TMemTable& memTable) {
+        lastEpoch = memTable.Epoch;
+        auto it = TMemIter::Make(memTable, memTable.Immediate(), key, ESeek::Exact, Scheme->Keys, &remap, env, EDirection::Forward);
+        if (it && it->IsValid()) {
+            stats.KeyFound = true;
+            if (snapshotFound || it->SkipToRowVersion(snapshot, stats, committed, observer, DecidedTransactions)) {
                 // N.B. stop looking for snapshot after the first hit
                 snapshotFound = true;
                 it->Apply(row, committed, observer);
             }
         }
+    };
+
+    // Mutable has the newest data
+    if (Mutable) {
+        selectMem(*Mutable);
     }
 
     bool ready = true;
@@ -1414,28 +1429,14 @@ EReady TTable::Select(TRawVals key_, TTagsRef tags, IPages* env, TRowState& row,
     if (!RollbackState || !RollbackState->Truncated) {
         // Mutable data that is transitioning to frozen
         if (MutableBackup && !row.IsFinalized()) {
-            lastEpoch = MutableBackup->Epoch;
-            if (auto it = TMemIter::Make(*MutableBackup, MutableBackup->Immediate(), key, ESeek::Exact, Scheme->Keys, &remap, env, EDirection::Forward)) {
-                if (it->IsValid() && (snapshotFound || it->SkipToRowVersion(snapshot, stats, committed, observer, DecidedTransactions))) {
-                    // N.B. stop looking for snapshot after the first hit
-                    snapshotFound = true;
-                    it->Apply(row, committed, observer);
-                }
-            }
+            selectMem(*MutableBackup);
         }
 
         // Frozen are sorted by epoch, apply in reverse order
         for (auto pos = Frozen.rbegin(); !row.IsFinalized() && pos != Frozen.rend(); ++pos) {
             const auto& memTable = *pos;
             Y_ENSURE(lastEpoch > memTable->Epoch, "Ordering of epochs is incorrect");
-            lastEpoch = memTable->Epoch;
-            if (auto it = TMemIter::Make(*memTable, memTable->Immediate(), key, ESeek::Exact, Scheme->Keys, &remap, env, EDirection::Forward)) {
-                if (it->IsValid() && (snapshotFound || it->SkipToRowVersion(snapshot, stats, committed, observer, DecidedTransactions))) {
-                    // N.B. stop looking for snapshot after the first hit
-                    snapshotFound = true;
-                    it->Apply(row, committed, observer);
-                }
-            }
+            selectMem(*memTable);
         }
 
         if (!row.IsFinalized() && Flatten) {
@@ -1452,6 +1453,7 @@ EReady TTable::Select(TRawVals key_, TTagsRef tags, IPages* env, TRowState& row,
                         it.SetBounds(pos->Slice);
                         auto res = it.Seek(key, ESeek::Exact);
                         if (res == EReady::Data) {
+                            stats.KeyFound = true;
                             Y_ENSURE(lastEpoch > part->Epoch, "Ordering of epochs is incorrect");
                             lastEpoch = part->Epoch;
                             if (!snapshotFound) {
@@ -1517,6 +1519,10 @@ TSelectRowVersionResult TTable::SelectRowVersion(
         const ITransactionObserverPtr& observer) const
 {
     Y_ENSURE(ColdParts.empty(), "Cannot select with cold parts");
+
+    if (TableObserver) [[unlikely]] {
+        TableObserver->OnPointLookup();
+    }
 
     const TRemap remap(*Scheme, { });
 

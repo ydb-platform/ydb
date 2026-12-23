@@ -68,6 +68,7 @@ namespace NKikimr {
             const TVDiskID &selfVDiskId,
             const TVDiskID &sourceVDisk,
             ui64 dbBirthLsn,
+            ui64 generationStartLsn,
             TInstant now);
 
     } // NSyncLog

@@ -3,6 +3,7 @@
 #include "ydb_bridge.h"
 #include "ydb_diagnostics.h"
 #include "ydb_dynamic_config.h"
+#include "ydb_maintenance.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/config/config.h>
 #include <ydb/public/lib/ydb_cli/common/log.h>
@@ -27,10 +28,15 @@ TCommandCluster::TCommandCluster()
     AddCommand(std::make_unique<TCommandClusterRestore>());
     AddCommand(std::make_unique<TCommandBridge>(true));
     AddCommand(std::make_unique<TCommandClusterDiagnostics>());
+    AddCommand(NMaintenance::MakeMaintenanceCommand());
 }
 
 void TCommandCluster::Validate(TConfig& config) {
     TClientCommandTree::Validate(config);
+    ValidateClusterDatabase(config);
+}
+
+void ValidateClusterDatabase(const TClientCommand::TConfig& config) {
     if (config.NeedToConnect && config.AllowEmptyDatabase && !config.Database.empty()
         && (!config.Database.StartsWith('/') || StringSplitter(config.Database).Split('/').SkipEmpty().Count() != 1)) {
         throw TMisuseException() << "This cluster-wide command requires a root domain, for example '-d /Root', "

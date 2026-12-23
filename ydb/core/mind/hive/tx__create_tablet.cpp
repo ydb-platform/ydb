@@ -3,6 +3,8 @@
 
 #include <ydb/core/base/tabletid.h>
 
+#include <util/string/join.h>
+
 #include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::HIVE
@@ -153,14 +155,27 @@ public:
                 tablet.State = ETabletState::GroupAssignment;
             }
             tablet.ChannelProfileReassignReason = NKikimrHive::TEvReassignTablet::HIVE_REASSIGN_REASON_NO;
+            // Units that keep their group store a pointer into BoundChannels. Release them
+            // before the vector is replaced, then acquire them again against the new bindings.
+            std::bitset<MAX_TABLET_CHANNELS> keptChannels;
+            for (ui32 channelId = 0; channelId < tablet.BoundChannels.size(); ++channelId) {
+                if (!newChannels.test(channelId) && tablet.ReleaseAllocationUnit(channelId)) {
+                    keptChannels.set(channelId);
+                }
+            }
             tablet.BoundChannels = BoundChannels;
             for (auto& bind : tablet.BoundChannels) {
                 Self->InitDefaultChannelBind(bind);
             }
+            for (ui32 channelId = 0; channelId < tablet.BoundChannels.size(); ++channelId) {
+                if (keptChannels.test(channelId)) {
+                    tablet.AcquireAllocationUnit(channelId);
+                }
+            }
             db.Table<Schema::Tablet>().Key(TabletId)
                 .Update<Schema::Tablet::State, Schema::Tablet::ReassignReason, Schema::Tablet::ActorsToNotify>(
                     tablet.State, NKikimrHive::TEvReassignTablet::HIVE_REASSIGN_REASON_NO,
-                    BatchReply ? TVector<TActorId>() : TVector<TActorId>{Sender}
+                    tablet.ActorsToNotify
                     );
             return true;
         }
@@ -198,6 +213,8 @@ public:
     void ReplyToSender(NKikimrProto::EReplyStatus status) {
         YDB_LOG_DEBUG("THive::TTxCreateTablet::Execute sending create tablet reply",
             {"logPrefix", GetLogPrefix()},
+            {"owner", OwnerId},
+            {"ownerIdx", OwnerIdx},
             {"tabletId", TabletId},
             {"status", NKikimrProto::EReplyStatus_Name(status)});
         if (BatchReply) {
@@ -223,7 +240,7 @@ public:
         SideEffects.Send(Sender, reply.Release(), 0, Cookie);
     }
 
-    void ProcessTablet(TLeaderTabletInfo& tablet) {
+    void ProcessTablet(TLeaderTabletInfo& tablet, TTransactionContext& txc) {
         if (tablet.IsReadyToAssignGroups()) {
             if (!std::exchange(tablet.IsMarkedForReassign, true)) {
                 Self->UpdateCounterTabletsReassigning(+1);
@@ -231,10 +248,7 @@ public:
             tablet.InitiateAssignTabletGroups();
         } else if (tablet.IsBootingSuppressed()) {
             // Tablet will never boot, so notify about creation right now
-            for (const TActorId& actor : tablet.ActorsToNotify) {
-                SideEffects.Send(actor, new TEvHive::TEvTabletCreationResult(NKikimrProto::OK, TabletId));
-            }
-            tablet.ActorsToNotify.clear();
+            tablet.NotifyTabletCreated(txc, SideEffects);
         } else {
             tablet.TryToBoot();
         }
@@ -406,16 +420,17 @@ public:
             BatchReply->Record.SetOrigin(Self->TabletID());
             BatchReply->Record.SetStatus(NKikimrProto::OK);
             for (const ui64 index : BatchIndices) {
-                CreateTablet(index, db);
+                CreateTablet(index, txc);
             }
             SideEffects.Send(Sender, BatchReply.Release(), 0, Cookie);
         } else {
-            CreateTablet(RequestData.GetOwnerIdx(), db);
+            CreateTablet(RequestData.GetOwnerIdx(), txc);
         }
         return true;
     }
 
-    void CreateTablet(ui64 index, NIceDb::TNiceDb& db) {
+    void CreateTablet(ui64 index, TTransactionContext& txc) {
+        NIceDb::TNiceDb db(txc.DB);
         OwnerIdx = index;
         TabletId = 0;
         ErrorReason = NKikimrHive::ERROR_REASON_UNKNOWN;
@@ -550,7 +565,7 @@ public:
                     tablet->FollowerGroups.erase(followerGroupsEnd, tablet->FollowerGroups.end());
 
                     Self->CreateTabletFollowers(*tablet, db, SideEffects);
-                    ProcessTablet(*tablet);
+                    ProcessTablet(*tablet, txc);
 
                     YDB_LOG_DEBUG("THive::TTxCreateTablet::Execute existing tablet updated successfully",
                         {"logPrefix", GetLogPrefix()},
@@ -767,7 +782,7 @@ public:
             }
         }
 
-        ProcessTablet(tablet);
+        ProcessTablet(tablet, txc);
     }
 
     void Complete(const TActorContext& ctx) override {
@@ -776,6 +791,7 @@ public:
                 {"logPrefix", GetLogPrefix()},
                 {"owner", OwnerId},
                 {"batchSize", BatchIndices.size()},
+                {"ownerIdxs", JoinSeq(",", BatchIndices)},
                 {"sideEffects", SideEffects});
             auto& counters = Self->TabletCounters->Percentile();
             counters[NHive::COUNTER_CREATE_TABLET_BATCH_SIZE].IncrementFor(BatchIndices.size());

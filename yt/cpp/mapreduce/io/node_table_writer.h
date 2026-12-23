@@ -4,6 +4,8 @@
 
 #include <library/cpp/yson/public.h>
 
+#include <util/stream/buffer.h>
+
 namespace NYT {
 
 class IProxyOutput;
@@ -47,7 +49,10 @@ public:
 
 private:
     std::unique_ptr<IOutputStreamWithResponse> Output_;
+    TBufferOutput Rows_;
     std::unique_ptr<::NYson::TYsonWriter> Writer_;
+
+    void FlushRows();
 };
 
 ////////////////////////////////////////////////////////////////////////////////

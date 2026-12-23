@@ -25,6 +25,14 @@ class Runner:
         return f"#{self.id} {self.name}"
 
     @property
+    def preset(self):
+        prefix = "build-preset-"
+        for tag in self.tags:
+            if tag.startswith(prefix):
+                return tag.removeprefix(prefix)
+        return None
+
+    @property
     def offline(self):
         return not self.online
 

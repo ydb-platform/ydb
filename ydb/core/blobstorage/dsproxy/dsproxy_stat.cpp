@@ -32,7 +32,7 @@ namespace NKikimr {
     }
 
     void TBlobStorageGroupProxy::ScheduleUpdateResponsiveness() {
-        Schedule(UpdateResponsivenessTimeout, new TEvUpdateResponsiveness);
+        Schedule(UpdateResponsivenessTimeout, NActors::NewEvent<TEvUpdateResponsiveness>());
     }
 
     void TBlobStorageGroupProxy::HandleUpdateGroupStat() {
@@ -58,7 +58,7 @@ namespace NKikimr {
             return;
         }
         if (!std::exchange(GroupStatUpdateScheduled, true)) {
-            Schedule(GroupStatUpdateInterval, new TEvUpdateGroupStat);
+            Schedule(GroupStatUpdateInterval, NActors::NewEvent<TEvUpdateGroupStat>());
         }
     }
 

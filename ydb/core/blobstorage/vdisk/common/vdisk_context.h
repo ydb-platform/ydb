@@ -142,7 +142,7 @@ namespace NKikimr {
                 case NKikimrProto::OUT_OF_SPACE: {
                     // Device is out of order
                     YDB_LOG_ERROR_CTX_COMP(actorSystemOrCtx, NKikimrServices::BS_VDISK_OTHER, VDISKP(VDiskLogPrefix, "CheckPDiskResponse: Recoverable error from PDisk: %s", FormatMessage(ev.Status, ev.ErrorReason, ev.StatusFlags, message).data()));
-                    actorSystemOrCtx.Send(VDiskActorId, new TEvPDiskErrorStateChange(ev.Status, ev.StatusFlags, ev.ErrorReason));
+                    actorSystemOrCtx.Send(VDiskActorId, NActors::NewEvent<TEvPDiskErrorStateChange>(ev.Status, ev.StatusFlags, ev.ErrorReason));
                     return false;
                 }
                 default:

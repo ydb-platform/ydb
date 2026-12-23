@@ -649,8 +649,24 @@ optimizer_trace::Node BuildPlanNode(
         node.field("JoinAlgo", FormatJoinAlgo(*op->Props.JoinAlgo));
     }
 
-    AddShuffleDecisionField(node, "LeftShuffleBy", "Left shuffle by", op->Props.LeftShuffleBy, registry, op);
-    AddShuffleDecisionField(node, "RightShuffleBy", "Right shuffle by", op->Props.RightShuffleBy, registry, op);
+    if (op->Kind == EOperator::Join && (op->Props.JoinAlgo == EJoinAlgoType::GraceJoin || op->Props.JoinAlgo == EJoinAlgoType::ReverseBlockJoin)) {
+        const auto& join = CastOperator<TOpJoin>(*op);
+        if (!join.JoinKeys.Items().empty()) {
+            // Before stage assignment only the requests are known. Afterwards show
+            // the actual exchange, which may have been eliminated on either side.
+            const auto shuffle = [&](ui32 index) -> std::optional<TOrderedIUs<>> {
+                if (const auto* edge = planProps.GetStageInputEdge(join, index)) {
+                    if (const auto* connection = dynamic_cast<const TShuffleConnection*>(&edge->Connection())) {
+                        return connection->Keys;
+                    }
+                    return TOrderedIUs<>{};
+                }
+                return index == 0 ? join.LeftShuffleBy : join.RightShuffleBy;
+            };
+            AddShuffleDecisionField(node, "LeftShuffleBy", "Left shuffle by", shuffle(0), registry, op);
+            AddShuffleDecisionField(node, "RightShuffleBy", "Right shuffle by", shuffle(1), registry, op);
+        }
+    }
 
     if (op->Props.OrderEnforcer) {
         node.field("OrderEnforcer", FormatOrderEnforcer(*op->Props.OrderEnforcer, registry))

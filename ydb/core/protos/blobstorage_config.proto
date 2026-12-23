@@ -145,7 +145,10 @@ message TPDiskFilter {
             NActorsInterconnect.TNodeLocation Location = 5;
         }
     }
-    repeated TRequiredProperty Property = 1; // conjunction of required properties; the same properties must not repeat
+    // Conjunction of required properties; the same known properties must not repeat. Readers that do not understand
+    // a required property retain it, but must not match disks with that filter. Unknown top-level fields are metadata
+    // and may be ignored for matching; do not put new selection constraints outside Property.
+    repeated TRequiredProperty Property = 1;
 }
 
 // A disk must match at least one filter in this list. Each purpose has at most one list per pool.
@@ -774,6 +777,7 @@ message TUpdateBlobDepotS3 {
 
 message TRecommissionGroups {
     repeated uint32 GroupIds = 1;
+    optional bool Cancel = 2;
 }
 
 message TInferPDiskSlotCountForDriveTypeSettings {
@@ -1012,6 +1016,7 @@ message TBaseConfig {
         uint64 BlobDepotId = 3;
         string ErrorReason = 4;
         NKikimrBlobStorage.TGroupDecommitStatus.E DecommitStatus = 5;
+        optional string RecommissionPhase = 6;
     }
     message TGroup {
         uint32 GroupId = 1;

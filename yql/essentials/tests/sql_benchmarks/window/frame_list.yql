@@ -1,0 +1,14 @@
+SELECT
+    SUM(index) OVER (
+        ORDER BY
+            index
+        ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING
+    ) AS window_sum
+FROM (
+    SELECT
+        *
+    FROM
+        Input
+    ASSUME ORDER BY
+        index
+);

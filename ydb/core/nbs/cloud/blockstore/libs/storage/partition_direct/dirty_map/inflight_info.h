@@ -123,7 +123,14 @@ public:
         // Read from DDisk.
         PBufferFlushed,
 
+        // The write got no quorum: the client got an error and this record
+        // will never be flushed to DDisk. The copies that did land still
+        // have to be erased, the same way as after a flush.
+        // Read from DDisk.
+        PBufferDiscarded,
+
         // Erased from the PBuffers or covered by the restore barrier.
+        // Reached from PBufferFlushed and from PBufferDiscarded.
         // Read from DDisk.
         PBufferErased,
     };
@@ -147,7 +154,13 @@ public:
     // written state once a quorum of PBuffers confirmed it.
     void OnWritten(TWriteHostsState hosts);
 
-    // Records the answers that came after the client reply.
+    // The quorum was not reached and the client got an error. Confirmed
+    // copies still have to be erased. A host that did not confirm is
+    // finished by the restore barrier.
+    void OnWriteWithoutQuorum(TWriteHostsState hosts);
+
+    // Takes write responses that came after the client reply. A host with a
+    // belated success becomes confirmed and is erased by lsn.
     void OnBelatedWrite(TWriteHostsState hosts);
 
     [[nodiscard]] EState GetState() const;
@@ -170,12 +183,21 @@ public:
     void RequestErase(THostIndex host);
     void ConfirmErase(THostIndex host);
     void EraseFailed(THostIndex host);
-    // Enabled hosts with all writes answered and no erase in flight or done.
+    // Hosts to send an erase by lsn to: the write is confirmed, the host is
+    // enabled, no erase is sent or done.
     [[nodiscard]] THostMask GetEraseNeeded() const;
-    [[nodiscard]] bool IsDataOnlyInPBuffers() const;
+    // Enabled hosts whose copy is erased by lsn: it is there and no write
+    // failed.
+    [[nodiscard]] THostMask GetHostsErasedByLsn() const;
+    // The other requested hosts: they are left to the restore barrier.
+    [[nodiscard]] THostMask GetHostsErasedByBarrier() const;
+    // The data of the record still has to be flushed to DDisk. A discarded
+    // record is never flushed.
+    [[nodiscard]] bool HasUnflushedData() const;
     [[nodiscard]] bool CanBeCoveredByRestoreBarrier() const;
-    // Marks the record erased once the persisted restore barrier covers it.
-    void MarkCoveredByRestoreBarrier();
+    // Marks the record erased if the persisted restore barrier covers it.
+    // Returns whether it did.
+    [[nodiscard]] bool TryCoverByRestoreBarrier(TPBufferKey restoreBarrier);
 
     // Update state according to the changed configuration.
     void UpdateHosts(THostMask added, THostMask removed, THostMask disabled);
@@ -211,11 +233,12 @@ private:
     void MaybeQueryErase();
     // Copies are not needed and not all erased yet. Checks only the state.
     [[nodiscard]] bool IsErasePhase() const;
-    [[nodiscard]] bool AllPBuffersErased() const;
+    // Every requested host confirmed an erase by lsn.
+    [[nodiscard]] bool AllPBuffersErasedByLsn() const;
 
     [[nodiscard]] TPBufferKey GetPBufferKey() const;
 
-    // EState has 6 values, so 3 bits are enough to store it. The rest of the
+    // EState has 7 values, so 3 bits are enough to store it. The rest of the
     // ui32 word is given to PBuffersLockCount to maximize its capacity.
     static constexpr ui32 StateBits = 3;
     static_assert(

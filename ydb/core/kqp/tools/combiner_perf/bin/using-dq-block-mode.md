@@ -72,7 +72,7 @@ ydb/core/kqp/tools/combiner_perf/bin/combiner_perf \
   --block-size 1024
 ```
 
-The process writes diagnostics to stderr, one JSON result object to stdout, and the same object to the next file under `~/.combiner_perf/json/`. A successful verified run reports `Verification passed for 1000 groups` on stderr. The important JSON fields are `resultTime` in thread CPU milliseconds, `maxRssDelta` in bytes, the effective input parameters, and the effective `randomSeed`.
+The process writes diagnostics to stderr, one JSON result object to stdout, and the same object to the next file under `~/.combiner_perf/json/`. A successful verified run reports `Verification passed for 1000 groups` on stderr. The important JSON fields are `resultTime` in thread CPU milliseconds, `resultCycles` and `resultInsns` as integral hardware counts, `maxRssDelta` in bytes, the effective input parameters, and the effective `randomSeed`.
 
 ## Inputs and aggregation forms
 
@@ -85,7 +85,7 @@ The file reader supports primitive integer, floating-point, Boolean, string/bina
 
 Then choose exactly one aggregation form:
 
-1. Synthesized aggregation: pass both `--dq-block-keys NAME,...` and `--dq-block-aggregations AGG,...`. Supported aggregations are `count` and `sum:column_name`. At least one key and one aggregation are required.
+1. Synthesized aggregation: pass both `--dq-block-keys NAME,...` and `--dq-block-aggregations AGG,...`. Both implementations support `count` and `sum:column_name`. `DqHashAggregate` also supports the NewRBO forms described below. At least one key and one aggregation are required.
 2. Custom aggregation: pass `--dq-block-ast PATH`. The file supplies an optional input transform and all four aggregation lambdas. This form only supports `DqHashAggregate`.
 
 `--dq-block-generator-ast PATH` is different from `--dq-block-ast`: it supplies only an untimed input transform and is used with synthesized keys and aggregations. After a transform, data columns are named `1`, `2`, and so on in output order; use those names in `--dq-block-keys` and `sum:` specifications.
@@ -101,18 +101,60 @@ Then choose exactly one aggregation form:
 | `--block-size` | `8192` | Requested Parquet batch size and generated block size before the 10,000-row cap |
 | `--num-attempts` | `1` | Measurement attempts; the reported `resultTime` is their minimum |
 | `--no-verify` | off | Skip the separate scalar-reference correctness run |
+| `--dq-verify-only` | off | Compare with the scalar reference without taking timings or writing JSON metrics; incompatible with `--no-verify` |
+| `--dq-native-version` | `0` | Use retained lambdas (`0`) or native descriptors (`1`) for predefined NewRBO forms |
+| `--dq-blocks-stream` | off | Build predefined DQ aggregation with block Stream input/output instead of Flow |
 | `--llvm` | off | Enable LLVM for `DqHashAggregate` |
 | `--spilling` | off | Enable spilling support for `DqHashAggregate` |
 | `--mode` | `all` | `dq-block` accepts `all` and `graph`; they currently behave identically |
 
 `BlockCombineHashed` supports only synthesized aggregation. It rejects `--dq-block-ast`, `--llvm`, and `--spilling`. Both implementations accept an untimed `--dq-block-generator-ast` followed by synthesized aggregation.
 
+### Predefined NewRBO aggregations
+
+`DqHashAggregate` accepts `sum-newrbo:column`, `count-newrbo`, `count-newrbo:column`, and `avg-newrbo:column`. These construct the retained lambda shapes used by NewRBO. Version 0 and version 1 use the same lambdas; version 1 additionally supplies native descriptors, which the runtime validates. This harness does not run the optimizer or test optimizer emission coverage.
+
+SUM promotes integer inputs to Int64 or Uint64. COUNT with a column skips null values. AVG accepts integer, Float, and Double inputs, including nullable inputs. Its logical state is `(Double sum, Uint64 count)`, optionally wrapped; it converts each present input to Double before adding and divides only during finalization. An all-null group returns an empty optional. Version 1 stores the sum and count inline instead of allocating state tuples.
+
+Add `-just` before the colon to wrap a nonoptional result, for example `avg-newrbo-just:2`. SUM and AVG also accept `-unwrap` for optional results, for example `avg-newrbo-unwrap:4`; an all-null group then throws. AVG descriptors use `avg`, `avg_just`, or `avg_unwrap` finalization. These AVG forms measure raw-input aggregation through the final quotient, not partial-tuple output or `avg_merge` input.
+
+[`newrbo_avg_input.ast`](newrbo_avg_input.ast) transforms generated `i` into five columns:
+
+| Column | Type | Value |
+| --- | --- | --- |
+| `1` | Uint64 | `i / 16`, the grouping key |
+| `2` | Int64 | `i - 500000` |
+| `3` | Optional<Double> | `i`, absent when the group key is divisible by 11 or `i` is divisible by 3 |
+| `4` | Optional<Double> | Always-present `i`, for successful Unwrap checks |
+| `5` | Float | `i` |
+
+With `--num-keys N` divisible by 16, this produces `N / 16` groups with 16 distinct input values per group. Column 3 exercises both mixed-null and all-null groups. The transform is materialized before measurement.
+
+Verify both descriptor versions without measuring:
+
+```bash
+for version in 0 1; do
+  ydb/core/kqp/tools/combiner_perf/bin/combiner_perf \
+    -t dq-block --dq-block-generator shuffle --rand-seed 42 \
+    --rows-per-run 32000 --num-keys 16000 --block-size 1024 \
+    --dq-block-generator-ast ydb/core/kqp/tools/combiner_perf/bin/newrbo_avg_input.ast \
+    --dq-block-keys 1 \
+    --dq-block-aggregations avg-newrbo:2,avg-newrbo:3,avg-newrbo-unwrap:4,avg-newrbo-just:5 \
+    --dq-blocks-stream --dq-native-version "$version" --dq-verify-only
+done
+```
+
+For timing, remove `--dq-verify-only`, use `--no-verify --num-attempts 5`, and keep input options identical across versions. For example, 16 million rows with generator cardinalities 16,000 and 16 million give 1,000 and 1 million groups respectively. Compare a single required AVG (`avg-newrbo:2`), a nullable AVG (`avg-newrbo:3`), and multiple AVG states (`avg-newrbo:2,avg-newrbo:3,avg-newrbo-unwrap:4`). Use the task's CPU-affinity and frequency-control procedure before measurements.
+
 ## What is measured
 
 The parent process prepares the data, optional transform, graph, and reusable block stream. The timer then covers graph consumption through the last output block. The result consumer counts output rows without scalarizing every result value.
 
 - `resultTime` is current-thread CPU time, not elapsed wall time.
-- Multiple attempts report the minimum nonzero time. `maxRssDelta` reports the maximum delta across attempts.
+- On Linux, `resultCycles` and `resultInsns` count current-thread user-mode CPU cycles and instructions around the measured graph run. Input preparation, graph construction, result printing, and the separate verification pass are excluded. The counter interval also contains the two thread-clock reads that bound `resultTime`.
+- Multiple attempts report the lowest thread time and both counters from that same attempt. `maxRssDelta` reports the maximum delta across attempts.
+- Unavailable counters are reported as zero with a warning on stderr; thread-time measurement still runs. Non-Linux builds and modes other than `dq-block` report zero hardware counts.
+- Cycles and instructions form one perf event group. If the PMU multiplexes it, counts are scaled by enabled/running time and a warning identifies them as estimates. A group that never runs produces zero counts and a warning.
 - `--run-count N` repeats the same prepared input N times during each attempt. It does not reload the Parquet file, reshuffle the generator, or rerun the input transform.
 - The prepared input is already resident when the RSS delta is sampled. `maxRssDelta` is the increase in the process-lifetime `ru_maxrss` high-water mark. Allocations below the earlier high-water mark contribute zero, so this is neither total memory nor memory attributable only to aggregation.
 - With more than one attempt, or whenever verification is enabled, each measurement runs in a forked child and starts from the same parent graph and input through copy-on-write.
@@ -378,7 +420,7 @@ scp \
 
 Whole-process profiles and `perf stat` include untimed preparation. A child-only profile requires a separate PID-aware recording and analysis procedure; do not assume the driver output excludes preparation.
 
-For hardware counters, keep in mind that the counters cover the whole process even though `resultTime` covers only graph consumption:
+External `perf stat` counters cover the whole process, while the JSON `resultCycles` and `resultInsns` fields cover the graph run:
 
 ```bash
 ssh PERFORMANCE_HOST \
@@ -395,6 +437,8 @@ ssh PERFORMANCE_HOST \
     --no-verify \
     --num-attempts 1'
 ```
+
+Internal and external perf events share the available PMU counters. They can coexist, but competing events can cause multiplexing, and external measurements include the internal measurement machinery. The program warns when a process named `perf` appears in its parent chain, including when measurement runs in a forked child. This is a best-effort check: an attached or system-wide profiler may not be an ancestor. Independently, enabled/running times detect multiplexing of the internal group and trigger a warning when scaling its counts.
 
 ## Measurement checklist
 

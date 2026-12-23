@@ -1,5 +1,7 @@
 #pragma once
 
+#include "monitoring_snapshot.h"
+
 #include "defs.h"
 #include "ddisk_config.h"
 #include "ddisk_checksums.h"
@@ -153,6 +155,8 @@ namespace NKikimr::NDDisk {
             EvGetTabletStats,
             EvTabletStats,
             EvTabletStatsChanged,
+            EvGetTabletStatsSnapshot,
+            EvTabletStatsSnapshot,
         };
     };
 
@@ -989,13 +993,18 @@ struct TPersistentBufferFormat {
             ui8 DirectBlockGroupIndex = 0;
         };
 
+        struct TLatency {
+            double Milliseconds = 0;
+            bool IsLowerBound = false;
+        };
+
         struct TOpStats {
             TString Name;
             ui64 RequestsInFlight = 0;
             ui64 Requests = 0; // requests in the measurement window
-            double LatencyP50Ms = 0;
-            double LatencyP99Ms = 0;
-            double LatencyMaxMs = 0;
+            TLatency LatencyP50;
+            TLatency LatencyP99;
+            TLatency LatencyMax;
             double WindowSeconds = 0; // measurement window for Requests / latencies
         };
 
@@ -1018,6 +1027,7 @@ struct TPersistentBufferFormat {
         std::map<std::pair<ui64, ui8>, ui64> EraseBarriers;
         std::vector<std::vector<std::tuple<ui32, ui32>>> FreeSpace;
         std::vector<TOpStats> OpStats;
+        std::optional<TPersistentBufferMonInfo> MonInfo;
     };
 
     struct TEvGetPersistentBufferInfo : public TEventLocal<TEvGetPersistentBufferInfo, TEv::EvGetPersistentBufferInfo> {
@@ -1027,6 +1037,7 @@ struct TPersistentBufferFormat {
         // Zero returns all matching namespaces and ignores TabletsOffset.
         ui32 TabletsLimit = 0;
         std::optional<ui64> TabletIdFilter;
+        std::optional<TPersistentBufferSnapshotQuery> MonQuery;
         TEvGetPersistentBufferInfo(bool describeFreeSpace = false, bool describeTablets = false)
             : DescribeFreeSpace(describeFreeSpace)
             , DescribeTablets(describeTablets)

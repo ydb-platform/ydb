@@ -13,11 +13,11 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/algorithm.h>
-#include <library/cpp/deprecated/atomic/atomic.h>
 #include <util/system/rwlock.h>
 #include <util/system/hp_timer.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 
 using namespace NActors;
@@ -209,7 +209,7 @@ Y_UNIT_TEST_SUITE(ActorBenchmark) {
 
         TThreadParkPad startPad;
         TThreadParkPad stopPad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         std::atomic<bool> stop = false;
 
         THolder<IActor> longRunningActor{
@@ -266,7 +266,7 @@ Y_UNIT_TEST_SUITE(ActorBenchmark) {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         THPTimer Timer;
 
         ui64 eventsPerPair = 1000;
@@ -320,7 +320,7 @@ Y_UNIT_TEST_SUITE(ActorBenchmark) {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         THPTimer Timer;
 
         ui64 eventsPerPair = 1000;
@@ -374,7 +374,7 @@ Y_UNIT_TEST_SUITE(ActorBenchmark) {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         THPTimer Timer;
 
         ui64 eventsPerPair = 1000;
@@ -416,7 +416,7 @@ Y_UNIT_TEST_SUITE(ActorBenchmark) {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         THPTimer Timer;
 
         ui64 eventsPerPair = 100000 * 4 / 60;
@@ -496,7 +496,7 @@ Y_UNIT_TEST_SUITE(ActorBenchmark) {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         THPTimer Timer;
 
         ui64 eventsPerPair = 100000 * 4 / 60;
@@ -793,7 +793,7 @@ Y_UNIT_TEST_SUITE(TestDecorator) {
         THolder<IActor> pingActor = MakeHolder<TPingDecorator>(std::move(pongActor), &pingCounter);
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
 
         THolder<IActor> endActor = MakeHolder<TTestEndDecorator>(std::move(pingActor), &pad, &actorsAlive);
         actorSystem.Register(endActor.Release(), TMailboxType::HTSwap);
@@ -840,14 +840,14 @@ Y_UNIT_TEST_SUITE(TestAliases) {
 
         void Handle(TEvents::TEvPong::TPtr& ev) {
             Cerr << "Actor " << SelfId() << " received TEvPong from " << ev->Sender << Endl;
-            Send(NotifyTo, new TEvents::TEvGone, 0, Cookie);
+            Send(NotifyTo, NActors::NewEvent<TEvents::TEvGone>(), 0, Cookie);
             PassAway();
         }
 
         void Handle(TEvents::TEvUndelivered::TPtr& ev) {
             Cerr << "Actor " << SelfId() << " received TEvUndelivered from " << ev->Sender << Endl;
             Y_ABORT_UNLESS(ev->Sender == Target);
-            Send(NotifyTo, new TEvents::TEvGone, 0, Cookie);
+            Send(NotifyTo, NActors::NewEvent<TEvents::TEvGone>(), 0, Cookie);
             PassAway();
         }
     };
@@ -1205,10 +1205,10 @@ Y_UNIT_TEST_SUITE(MailboxProcessingFinished) {
         void Handle(TEvents::TEvMailboxProcessingFinished::TPtr&) {
             ++Notifications;
             if (Notifications == 1) {
-                Send(SelfId(), new TEvents::TEvWakeup(1));
+                Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(1));
             } else if (Notifications == 2) {
                 ClearSystemFlag(ESystemFlag::MailboxProcessingFinished);
-                Send(SelfId(), new TEvents::TEvWakeup(2));
+                Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(2));
             } else {
                 Done.Unpark();
                 PassAway();
@@ -1217,7 +1217,7 @@ Y_UNIT_TEST_SUITE(MailboxProcessingFinished) {
 
         void Handle(TEvents::TEvWakeup::TPtr& ev) {
             if (ev->Get()->Tag == 2) {
-                Send(SelfId(), new TEvents::TEvWakeup(3));
+                Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(3));
             } else if (ev->Get()->Tag == 3) {
                 Done.Unpark();
                 PassAway();
@@ -1356,7 +1356,7 @@ Y_UNIT_TEST_SUITE(TestThreadContextQueueTimestamps) {
 
         const TActorId actorId = actorSystem.Register(new TQueueTimestampActor(std::move(readyPromise), std::move(donePromise)));
         ready.GetValueSync();
-        actorSystem.Send(actorId, new TEvents::TEvWakeup());
+        actorSystem.Send(actorId, NActors::NewEvent<TEvents::TEvWakeup>());
 
         const TQueueTimestamps timestamps = done.GetValueSync();
         actorSystem.Stop();
@@ -1400,7 +1400,7 @@ Y_UNIT_TEST_SUITE(TestThreadContextQueueTimestamps) {
         {}
 
         void Bootstrap() {
-            Send<ESendingType::Tail>(Recipient, new TEvents::TEvWakeup());
+            Send<ESendingType::Tail>(Recipient, NActors::NewEvent<TEvents::TEvWakeup>());
 
             const ui64 deadline = GetCycleCountFast() + Us2Ts(200);
             while (GetCycleCountFast() < deadline) {
@@ -1507,7 +1507,7 @@ Y_UNIT_TEST_SUITE(TestStateFunc) {
         };
 
         void SendResponse(ETag tag) {
-            Send(Owner, new TEvents::TEvWakeup(tag));
+            Send(Owner, NActors::NewEvent<TEvents::TEvWakeup>(tag));
         }
 
         TActorId Owner;
@@ -1519,7 +1519,7 @@ Y_UNIT_TEST_SUITE(TestStateFunc) {
         auto sender = runtime.AllocateEdgeActor();
         auto testActor = runtime.Register(new TTestActorWithExceptionsStateFunc());
         for (ui64 tag = 0; tag < 4; ++tag) {
-            runtime.Send(new IEventHandle(testActor, sender, new TEvents::TEvWakeup(tag)), 0, true);
+            runtime.Send(IEventHandle::Create(testActor, sender, NActors::NewEvent<TEvents::TEvWakeup>(tag)), 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(sender);
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Tag, tag);
         }

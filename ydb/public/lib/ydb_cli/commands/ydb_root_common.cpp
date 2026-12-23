@@ -25,6 +25,7 @@
 #include <ydb/public/lib/ydb_cli/common/cert_format_converter.h>
 #include <ydb/public/lib/ydb_cli/common/colors.h>
 #include <ydb/public/lib/ydb_cli/common/log.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/iam/iam.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/credentials/oauth2_token_exchange/credentials.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/credentials/oauth2_token_exchange/from_file.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/credentials/oauth2_token_exchange/jwt_token_source.h>
@@ -33,6 +34,7 @@
 
 #include <util/folder/path.h>
 #include <util/folder/dirut.h>
+#include <util/generic/algorithm.h>
 #include <util/string/strip.h>
 #include <util/string/builder.h>
 #include <util/system/env.h>
@@ -215,6 +217,10 @@ int TClientCommandRootCommon::Process(TConfig& config) {
     if (SchemeCompletionContext_) {
         try {
             TClientCommand::Prepare(config);
+            // Completion skips Prepare() on the incomplete subcommand, but must honor its profile policy.
+            if (SelectedCommand) {
+                config.OnlyExplicitProfile = SelectedCommand->OnlyExplicitProfile;
+            }
             ExtractParams(config);
             config.BuildInfoCommandTag = "completion-scheme";
             TScopedDriver driver(TDriver(config.CreateDriverConfigWithBuildInfo()));
@@ -226,11 +232,29 @@ int TClientCommandRootCommon::Process(TConfig& config) {
     return TClientCommand::Process(config);
 }
 
+TClientSettings MakeYdbClientSettings() {
+    TClientSettings settings;
+    settings.EnableSsl = true;
+    settings.UseAccessToken = true;
+    settings.UseDefaultTokenFile = false;
+    settings.UseIamAuth = true;
+    settings.UseStaticCredentials = true;
+    settings.UseOauth2TokenExchange = true;
+    settings.UseExportToYt = false;
+    settings.MentionUserAccount = false;
+    settings.YdbDir = "ydb";
+    settings.EnableSvnRevision = false;
+    return settings;
+}
+
 TClientCommandRootCommon::TClientCommandRootCommon(const TString& name, const TClientSettings& settings)
     : TClientCommandRootBase(name)
     , Settings(settings)
 {
     ValidateSettings();
+    if (!Settings.EnableSvnRevision) {
+        EraseIf(Opts.GetOpts().Opts_, [](const auto& opt) { return opt->GetName() == "svnrevision"; });
+    }
     AddDangerousCommand(std::make_unique<TCommandAdmin>());
     AddCommand(std::make_unique<TCommandAuth>());
     AddCommand(std::make_unique<TCommandDiscovery>());
@@ -241,7 +265,7 @@ TClientCommandRootCommon::TClientCommandRootCommon(const TString& name, const TC
     AddCommand(std::make_unique<TCommandImport>());
     AddCommand(std::make_unique<TCommandMonitoring>());
     AddCommand(std::make_unique<TCommandOperation>());
-    AddCommand(std::make_unique<TCommandConfig>(this));
+    AddCommand(std::make_unique<TCommandConfig>(Settings.EnableShellCompletion ? this : nullptr));
     AddCommand(std::make_unique<TCommandInit>());
     AddCommand(std::make_unique<TCommandSql>());
     AddCommand(std::make_unique<TCommandTopic>());
@@ -303,6 +327,9 @@ void TClientCommandRootCommon::ValidateSettings() {
 void TClientCommandRootCommon::FillConfig(TConfig& config) {
     config.UseAccessToken = Settings.UseAccessToken.GetRef();
     config.UseIamAuth = Settings.UseIamAuth.GetRef();
+    if (config.UseIamAuth) {
+        config.IamEndpoint = NYdb::NIam::DEFAULT_ENDPOINT;
+    }
     config.UseStaticCredentials = Settings.UseStaticCredentials.GetRef();
     config.UseOauth2TokenExchange = Settings.UseOauth2TokenExchange.GetRef();
     config.UseExportToYt = Settings.UseExportToYt.GetRef();
@@ -340,6 +367,24 @@ void TClientCommandRootCommon::SetCredentialsGetter(TConfig& config) {
         if (config.UseOauth2TokenExchange) {
             if (config.Oauth2KeyFile) {
                 return CreateOauth2TokenExchangeFileCredentialsProviderFactory(config.Oauth2KeyFile, config.IamEndpoint);
+            }
+        }
+
+        if (config.UseIamAuth) {
+            if (config.YCToken) {
+                return CreateIamOAuthCredentialsProviderFactory(
+                    { {.Endpoint = config.IamEndpoint, .CaCerts = config.CaCerts}, config.YCToken });
+            }
+            if (config.UseMetadataCredentials) {
+                return CreateIamCredentialsProviderFactory();
+            }
+            if (config.SaKeyParams) {
+                return CreateIamJwtParamsCredentialsProviderFactory(
+                    { {.Endpoint = config.IamEndpoint, .CaCerts = config.CaCerts}, config.SaKeyParams });
+            }
+            if (config.SaKeyFile) {
+                return CreateIamJwtFileCredentialsProviderFactory(
+                    { {.Endpoint = config.IamEndpoint, .CaCerts = config.CaCerts}, config.SaKeyFile });
             }
         }
 
@@ -720,6 +765,40 @@ void TClientCommandRootCommon::ExtractParams(TConfig& config) {
         return;
     }
 
+    if (config.ConnectionHintArgs) {
+        // Read only argv, never credentials resolved from profiles or environment variables.
+        const auto explicitOption = [&](const char* name) {
+            // Not all clients enable every authentication method.
+            const auto* option = Opts.GetOpts().FindLongOption(name);
+            return option ? ParseResult->GetCommandLineParseResult().FindOptParseResult(option) : nullptr;
+        };
+        auto& args = *config.ConnectionHintArgs;
+        args.clear();
+        const auto copyArg = [&](const char* name, const TString& canonical) {
+            if (const auto* parsed = explicitOption(name)) {
+                for (const auto& value : parsed->Values()) {
+                    args.push_back(canonical);
+                    args.push_back(value);
+                }
+            }
+        };
+        copyArg("profile", "-p");
+        copyArg("endpoint", "-e");
+        copyArg("database", "-d");
+        for (const char* name : {"profile-file", "ca-file", "client-cert-file", "client-cert-key-file",
+                                "client-cert-key-password-file", "token-file", "iam-token-file", "yc-token-file",
+                                "sa-key-file", "oauth2-key-file", "iam-endpoint", "user", "password-file",
+                                "oidc-config", "oidc-issuer", "oidc-flow", "oidc-client-id", "oidc-client-secret-file",
+                                "oidc-access-token-file", "oidc-scope", "oidc-cache-path"}) {
+            copyArg(name, TStringBuilder() << "--" << name);
+        }
+        for (const char* flag : {"no-discovery", "use-metadata-credentials", "no-password"}) {
+            if (explicitOption(flag)) {
+                args.push_back(TStringBuilder() << "--" << flag);
+            }
+        }
+    }
+
     ProfileManager = CreateProfileManager(config.ProfileFile);
     ParseProfile();
 
@@ -904,7 +983,7 @@ void TClientCommandRootCommon::ParseProfile() {
             Profile = ProfileManager->GetProfile(ProfileName);
         } else {
             MisuseErrors.push_back(TStringBuilder() << "Profile " << ProfileName << " does not exist." << Endl
-                << "Run \"ydb config profile list\" to see existing profiles");
+                << "Run \"" << Name << " config profile list\" to see existing profiles");
             return;
         }
     }

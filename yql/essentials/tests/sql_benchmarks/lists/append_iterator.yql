@@ -1,0 +1,5 @@
+SELECT
+    YQL::Append(ListFromRange(first, after_last), item) AS value
+FROM
+    Input
+;

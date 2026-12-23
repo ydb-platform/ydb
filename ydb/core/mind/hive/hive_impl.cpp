@@ -71,7 +71,8 @@ void THive::Handle(TEvHive::TEvCreateTablet::TPtr& ev) {
             {"logPrefix", GetLogPrefix()},
             {"tabletType", rec.GetTabletType()},
             {"owner", rec.GetOwner()},
-            {"ownerIdx", rec.GetOwnerIdx()});
+            {"ownerIdx", rec.OwnerIdxsSize() ? rec.GetOwnerIdxs(0) : rec.GetOwnerIdx()},
+            {"count", rec.OwnerIdxsSize() ? rec.OwnerIdxsSize() : rec.HasCount() ? rec.GetCount() : 1});
         Execute(CreateCreateTablet(std::move(rec), ev->Sender, ev->Cookie));
     } else {
         YDB_LOG_ERROR("Handle TEvHive::TEvCreateTablet: invalid arguments",
@@ -1606,13 +1607,14 @@ TNodeInfo* THive::SelectNode<NKikimrConfig::THiveConfig::HIVE_NODE_SELECT_STRATE
 
 TVector<THive::TSelectedNode> THive::SelectMaxPriorityNodes(TVector<TSelectedNode> selectedNodes, const TTabletInfo& tablet, TDataCenterPriority& dcPriority) const
 {
+    const TInstant now = TActivationContext::Now();
     i32 priority = std::numeric_limits<i32>::min();
     for (const TSelectedNode& selectedNode : selectedNodes) {
-        priority = std::max(priority, selectedNode.Node->GetPriorityForTablet(tablet, dcPriority));
+        priority = std::max(priority, selectedNode.Node->GetPriorityForTablet(tablet, dcPriority, now));
     }
 
     auto it = std::partition(selectedNodes.begin(), selectedNodes.end(), [&] (const TSelectedNode& selectedNode) {
-        return selectedNode.Node->GetPriorityForTablet(tablet, dcPriority) == priority;
+        return selectedNode.Node->GetPriorityForTablet(tablet, dcPriority, now) == priority;
     });
 
     selectedNodes.erase(it, selectedNodes.end());

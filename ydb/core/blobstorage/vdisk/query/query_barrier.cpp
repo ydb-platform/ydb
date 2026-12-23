@@ -34,7 +34,7 @@ namespace NKikimr {
             // send response
             YDB_LOG_DEBUG_CTX(ctx, VDISKP(HullCtx->VCtx->VDiskLogPrefix, "TEvVGetBarrierResult: %s", Result->ToString().data()));
             SendVDiskResponse(ctx, Ev->Sender, Result.release(), Ev->Cookie, HullCtx->VCtx, {});
-            ctx.Send(ParentId, new TEvents::TEvGone);
+            ctx.Send(ParentId, NActors::NewEvent<TEvents::TEvGone>());
             Die(ctx);
         }
 

@@ -253,8 +253,15 @@ void TFacadeRunOptions::Parse(int argc, const char** argv) {
     opts.AddLongOption("params-file", "Query parameters values in YSON format").Optional().RequiredArgument("FILE").Handler1T<TString>([this](const TString& file) {
         Params = TFileInput(file).ReadAll();
     });
-    opts.AddLongOption("project-settings-json", "Project settings in JSON format").Optional().RequiredArgument("FILE").Handler1T<TString>([this](const TString& file) {
-        ProjectSettings = ProjectSettingsFromJson(TFileInput(file).ReadAll());
+    opts.AddLongOption("project-settings-file", "Project settings in YSON format").Optional().RequiredArgument("FILE").Handler1T<TString>([this](const TString& file) {
+        const auto yson = TFileInput(file).ReadAll();
+        NYT::TNode node;
+        try {
+            node = NYT::NodeFromYsonString(yson);
+        } catch (const std::exception& error) {
+            ythrow yexception() << "Failed to parse project settings YSON from " << file << ": " << error.what();
+        }
+        ProjectSettings = ProjectSettingsFromYson(node);
     });
     opts.AddLongOption("yson-attrs", "Provide operation yson attribues").Optional().RequiredArgument("VALUE").StoreResult(&YsonAttrs);
     opts.AddLongOption('G', "gateways", TStringBuilder() << "Used gateways, available: " << JoinSeq(",", SupportedGateways_)).DefaultValue(JoinSeq(",", GatewayTypes)).Handler1T<TString>([this](const TString& gateways) {
@@ -391,7 +398,6 @@ void TFacadeRunOptions::Parse(int argc, const char** argv) {
     opts.AddLongOption("auto-use-yql-libs", "Implicitly mark yql_libs/* files as libraries").NoArgument().SetFlag(&AutoUseYqlLibs);
     opts.AddLongOption("assume-ydb-on-slash", "Assume YDB provider if cluster name starts with '/'").NoArgument().SetFlag(&AssumeYdbOnClusterWithSlash);
 
-    opts.AddLongOption("with-final-issues", "Include some final messages (like statistic) in issues").NoArgument().SetFlag(&WithFinalIssues);
     if (FailureInjectionSupport) {
         opts.AddLongOption("failure-inject", "Activate failure injection")
             .Optional()
@@ -1069,10 +1075,6 @@ int TFacadeRunner::ExecuteProgram(const TProgramPtr& program) {
 
     if (status == TProgram::TStatus::Ok && RunOptions_.TestPartialTypecheck) {
         status = program->TestPartialTypecheck();
-    }
-
-    if (RunOptions_.WithFinalIssues) {
-        program->FinalizeIssues();
     }
 
     program->PrintErrorsTo(*RunOptions_.ErrStream);

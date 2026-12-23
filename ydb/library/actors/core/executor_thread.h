@@ -13,6 +13,7 @@
 namespace NActors {
     class IActor;
     class TActorSystem;
+    class TUnitedJailController;
     struct TExecutorThreadCtx;
     struct TSharedExecutorThreadCtx;
     class TExecutorPoolBaseMailboxed;
@@ -98,8 +99,16 @@ namespace NActors {
 
         void SwitchPool(TExecutorPoolBaseMailboxed* pool);
 
+        // Set by Shared before Start; a reserve never has a controller.
+        void SetUnitedJailController(TUnitedJailController* controller);
+        void SetUnitedJailReserve();
+
     private:
         void* ThreadProc();
+        void ReceiveWithUnitedJail(IActor* actor, TAutoPtr<IEventHandle>& ev);
+
+        TUnitedJailController* UnitedJailController = nullptr;
+        bool UnitedJailReserve = false;
 
     protected:
         // Pool-specific

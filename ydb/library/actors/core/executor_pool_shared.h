@@ -7,6 +7,8 @@
 #include "executor_pool_basic_feature_flags.h"
 #include "executor_pool_base.h"
 #include "scheduler_queue.h"
+#include "united_jail_controller.h"
+#include <array>
 #include <memory>
 #include <ydb/library/actors/actor_type/indexes.h>
 #include <ydb/library/actors/util/threadparkpad.h>
@@ -63,8 +65,23 @@ namespace NActors {
         virtual bool IsUnited() const = 0;
     };
 
-    class TSharedExecutorPool: public TExecutorPoolBaseMailboxed, public ISharedPool {
+    class TSharedExecutorPool: public TExecutorPoolBaseMailboxed, public ISharedPool, private IUnitedJailObserver {
         friend class TBasicExecutorPool;
+        friend struct TUnitedJailTestAccess;
+
+        struct TJailReserve;
+        std::optional<TUnitedExecutorJailConfig> JailConfig;
+        std::unique_ptr<TJailReserve> Reserve;
+        std::unique_ptr<TUnitedJailController> JailController;
+        void PrepareJail();
+        i16 PhysicalThreads() const;
+        void OnWorkerJailed(TWorkerId worker, i16 logicalPool, ui64 generation) noexcept override;
+        void OnWorkerReleased(TWorkerId worker, ui64 generation) noexcept override;
+        void SignalReserveLocked();
+        void NotifyReserveEnqueue(i16 poolId);
+        void AssignReserve(i16 poolId, i64 budget);
+        TMailbox* GetReserveActivation(TWorkerId worker, ui64 revolvingCounter);
+        std::array<ui32, 3> GetJailStateForTests() const;
 
         ui64 PoolId;
         i16 PoolThreads;

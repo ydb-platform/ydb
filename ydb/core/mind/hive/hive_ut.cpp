@@ -20357,6 +20357,87 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     }
 
+    Y_UNIT_TEST(TestDuplicateSeizeWhileParentReleaseCommits) {
+        TShrinkHistoryTest test;
+        auto& runtime = test.Runtime;
+        auto create = [&](ui64 index, TTabletTypes::EType type) {
+            return SendCreateTestTablet(runtime, test.HiveTablet, test.Owner,
+                MakeHolder<TEvHive::TEvCreateTablet>(test.Owner, index, type, BINDED_CHANNELS), 0, true);
+        };
+        const auto tenantId = create(1, TTabletTypes::Hive);
+        const auto secondTablet = create(2, TTabletTypes::Dummy);
+        auto resolveTenant = [&]() {
+            return dynamic_cast<NHive::THive*>(runtime.FindActor(ResolveTablet(runtime, tenantId)));
+        };
+        auto* tenant = resolveTenant();
+        UNIT_ASSERT(tenant);
+        auto send = [&](ui64 hive, IEventBase* msg) {
+            runtime.SendToPipe(hive, test.Sender, msg, 0, GetPipeConfigWithRetries());
+        };
+
+        // Hold both frozen snapshots at the edge actor and import just the first one.
+        auto seize = MakeHolder<TEvHive::TEvSeizeTablets>();
+        seize->Record.SetNewOwnerID(tenantId);
+        seize->Record.SetMaxTabletsToSeize(2);
+        seize->Record.MutableFilterDomain()->CopyFrom(test.Hive->FindTablet(test.TabletId)->ObjectDomain);
+        send(test.HiveTablet, seize.Release());
+        auto batch = runtime.GrabEdgeEventRethrow<TEvHive::TEvSeizeTabletsReply>(test.Sender, TDuration::Seconds(30));
+        UNIT_ASSERT(batch);
+        const auto& tablets = batch->Get()->Record.GetTablets();
+        UNIT_ASSERT_VALUES_EQUAL(tablets.size(), 2);
+        const auto first = tablets[0].GetTabletID();
+        const auto other = tablets[1].GetTabletID();
+        UNIT_ASSERT_VALUES_EQUAL((TSet<ui64>{first, other}), (TSet<ui64>{test.TabletId, secondTablet}));
+        TBlockEvents<TEvHive::TEvSeizeTablets> nextBatch(runtime);
+        auto initial = MakeHolder<TEvHive::TEvSeizeTabletsReply>();
+        initial->Record.AddTablets()->CopyFrom(tablets[0]);
+        send(tenantId, initial.Release());
+
+        auto releaseAtParent = [&](ui32 count) {
+            auto req = runtime.GrabEdgeEventRethrow<TEvHive::TEvReleaseTablets>(test.Sender, TDuration::Seconds(30));
+            UNIT_ASSERT(req);
+            UNIT_ASSERT_VALUES_EQUAL(req->Get()->Record.TabletIDsSize(), count);
+            send(test.HiveTablet, req->Release().Release());
+            auto ack = runtime.GrabEdgeEventRethrow<TEvHive::TEvReleaseTabletsReply>(test.Sender, TDuration::Seconds(30));
+            UNIT_ASSERT(ack);
+            return ack;
+        };
+        auto ack = releaseAtParent(1);
+        UNIT_ASSERT(!test.Hive->FindTablet(first));
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == tenant->ExecutorID()
+                && tenant->FindTablet(first)->ParentReleaseState == NHive::EParentReleaseState::Committing;
+        });
+        send(tenantId, ack->Release().Release());
+        runtime.WaitFor("tenant release awaiting commit", [&] { return !commits.empty(); }, TDuration::Seconds(30));
+
+        send(tenantId, batch->Release().Release());
+        // Seeing the second tablet proves the replay transaction executed while the release was uncommitted.
+        runtime.WaitFor("mixed seize batch imported", [&] { return tenant->FindTablet(other); }, TDuration::Seconds(30));
+        UNIT_ASSERT(!tenant->FindTablet(first)->IsReadyToReassignTablet());
+        commits.Stop().Unblock();
+        auto repeatedAck = releaseAtParent(2);
+        runtime.WaitFor("first release completed", [&] { return !tenant->FindTablet(first)->IsWaitingForParentRelease(); }, TDuration::Seconds(30));
+        send(tenantId, repeatedAck->Release().Release());
+        runtime.WaitFor("second release completed", [&] { return !tenant->FindTablet(other)->IsWaitingForParentRelease(); }, TDuration::Seconds(30));
+
+        send(tenantId, new TEvHive::TEvQueryMigration());
+        auto progress = runtime.GrabEdgeEventRethrow<TEvHive::TEvQueryMigrationReply>(test.Sender, TDuration::Seconds(30));
+        UNIT_ASSERT(progress);
+        UNIT_ASSERT_VALUES_EQUAL(progress->Get()->Record.GetMigrationProgress(), 2);
+
+        TBlockEvents<TEvHive::TEvReleaseTablets> recoveryRelease(runtime);
+        RebootTablet(runtime, tenantId, test.Sender);
+        tenant = resolveTenant();
+        UNIT_ASSERT(tenant);
+        for (auto id : {first, other}) {
+            const auto* tablet = tenant->FindTablet(id);
+            UNIT_ASSERT(tablet);
+            UNIT_ASSERT_C(!tablet->IsWaitingForParentRelease(), "recovered tablet " << id << " is still awaiting parent release");
+        }
+        UNIT_ASSERT(recoveryRelease.empty());
+    }
+
     Y_UNIT_TEST(TestShrinkTracksImportedTabletHistory) {
         TShrinkHistoryTest test;
         test.Shrink(1, 1);
@@ -20373,13 +20454,13 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             UNIT_ASSERT(pool.RemainingHistory.contains(NHive::TStoragePoolInfo::THistoryEntry{id, ch, 2}));
         }
         auto* tablet = test.Hive->FindTablet(id);
-        UNIT_ASSERT(tablet && tablet->NeedToReleaseFromParent);
+        UNIT_ASSERT(tablet && tablet->IsWaitingForParentRelease());
         TBlockEvents<TEvHive::TEvSeizeTablets> nextBatch(test.Runtime);
         auto release = MakeHolder<TEvHive::TEvReleaseTabletsReply>();
         release->Record.AddTabletIDs(id);
         test.Runtime.SendToPipe(test.HiveTablet, test.Sender, release.Release(), 0, GetPipeConfigWithRetries());
         test.Runtime.WaitFor("new owner reassigned imported channels", [&] {
-            return !tablet->NeedToReleaseFromParent && std::ranges::all_of(tablet->TabletStorageInfo->Channels, [&](const auto& channel) {
+            return !tablet->IsWaitingForParentRelease() && std::ranges::all_of(tablet->TabletStorageInfo->Channels, [&](const auto& channel) {
                 return channel.LatestEntry()->GroupID != group;
             });
         }, TDuration::Seconds(30));
@@ -20416,7 +20497,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             return !test.Hive->FindTabletEvenInDeleting(test.TabletId) && pool.PendingHistoryRemovals.empty();
         }, TDuration::Seconds(30));
         auto* tablet = test.Hive->FindTablet(id);
-        UNIT_ASSERT(tablet && tablet->NeedToReleaseFromParent);
+        UNIT_ASSERT(tablet && tablet->IsWaitingForParentRelease());
         UNIT_ASSERT_VALUES_EQUAL(pool.RemainingHistory.size(), 3);
         for (ui32 ch = 0; ch < 3; ++ch) {
             UNIT_ASSERT(pool.RemainingHistory.contains(NHive::TStoragePoolInfo::THistoryEntry{id, ch, 1}));

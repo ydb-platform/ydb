@@ -60,6 +60,7 @@ public:
 
 class TTxReleaseTabletsReply : public TTransactionBase<THive> {
     THolder<TEvHive::TEvReleaseTabletsReply::THandle> Request;
+    TVector<TTabletId> ReleasedTablets;
 
 public:
     TTxReleaseTabletsReply(THolder<TEvHive::TEvReleaseTabletsReply::THandle> event, THive *hive)
@@ -76,8 +77,11 @@ public:
             {"request", request});
         NIceDb::TNiceDb db(txc.DB);
         for (const TTabletId tabletId : request.GetTabletIDs()) {
-            const auto* tablet = Self->FindTabletEvenInDeleting(tabletId);
-            if (tablet && tablet->NeedToReleaseFromParent) {
+            auto* tablet = Self->FindTabletEvenInDeleting(tabletId);
+            if (tablet && tablet->ParentReleaseState == EParentReleaseState::AwaitingReply) {
+                // Reject replayed snapshots now. Boot and channel operations wait for Complete.
+                tablet->ParentReleaseState = EParentReleaseState::Committing;
+                ReleasedTablets.push_back(tabletId);
                 db.Table<Schema::Tablet>().Key(tabletId).Update<Schema::Tablet::NeedToReleaseFromParent>(false);
             }
         }
@@ -85,7 +89,6 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        const NKikimrHive::TEvReleaseTabletsReply& request(Request->Get()->Record);
         YDB_LOG_DEBUG("THive::TTxReleaseTabletsReply::Complete",
             {"logPrefix", GetLogPrefix()});
 
@@ -98,9 +101,13 @@ public:
         }
 
         THashMap<TString, TVector<TTabletId>> releasedByPool;
-        for (TTabletId tabletId : request.GetTabletIDs()) {
-            TLeaderTabletInfo* tablet = Self->FindTablet(tabletId);
-            if (tablet && tablet->NeedToReleaseFromParent) {
+        for (TTabletId tabletId : ReleasedTablets) {
+            auto* tablet = Self->FindTabletEvenInDeleting(tabletId);
+            if (!tablet) {
+                continue;
+            }
+            tablet->ParentReleaseState = EParentReleaseState::Released;
+            if (!tablet->IsDeleting()) {
                 for (const auto& channel : tablet->TabletStorageInfo->Channels) {
                     auto& pool = Self->GetStoragePool(tablet->GetChannelStoragePoolName(channel));
                     if (pool.ShrinkHistoryInitialized && std::ranges::any_of(channel.History, [&](const auto& entry) {
@@ -112,7 +119,6 @@ public:
                         }
                     }
                 }
-                tablet->NeedToReleaseFromParent = false;
                 if (tablet->IsReadyToAssignGroups()) {
                     tablet->InitiateAssignTabletGroups();
                 } else if (tablet->IsBootingSuppressed()) {
@@ -136,7 +142,7 @@ public:
                 Self->MoveDataInactiveGroups(pool, ids);
             }
         }
-        Self->MigrationProgress += request.TabletIDsSize();
+        Self->MigrationProgress += ReleasedTablets.size();
         // continue migration
         if (waitActor) {
             YDB_LOG_DEBUG("THive::TTxReleaseTabletsReply::Complete waiting for tablets to start",

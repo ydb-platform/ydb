@@ -710,11 +710,13 @@ void THive::Handle(TEvPrivate::TEvBootTablets::TPtr&) {
     std::vector<TReassignOperation> reassigns;
     for (auto& tab : Tablets) {
         TLeaderTabletInfo& tablet = tab.second;
-        if (tablet.NeedToReleaseFromParent) {
-            YDB_LOG_DEBUG("Handle TEvPrivate::TEvBootTablets: need to release tablet from parent",
-                {"logPrefix", GetLogPrefix()},
-                {"tabletId", tablet.Id});
-            tabletsToReleaseFromParent.push_back(tablet.Id);
+        if (tablet.IsWaitingForParentRelease()) {
+            if (tablet.ParentReleaseState == EParentReleaseState::AwaitingReply) {
+                YDB_LOG_DEBUG("Handle TEvPrivate::TEvBootTablets: need to release tablet from parent",
+                    {"logPrefix", GetLogPrefix()},
+                    {"tabletId", tablet.Id});
+                tabletsToReleaseFromParent.push_back(tablet.Id);
+            }
         } else if (tablet.IsReadyToBoot()) {
             tablet.InitiateBoot();
         } else if (tablet.IsReadyToAssignGroups()) {
@@ -5527,7 +5529,7 @@ bool THive::ReassignInactiveGroups(TStoragePoolInfo& pool, TArrayRef<const TTabl
                 }
             }
             const auto* latest = channel.LatestEntry();
-            if (!tablet.SeizedByChild && !tablet.NeedToReleaseFromParent && latest && pool.InactiveGroups.contains(latest->GroupID)) {
+            if (!tablet.SeizedByChild && !tablet.IsWaitingForParentRelease() && latest && pool.InactiveGroups.contains(latest->GroupID)) {
                 channels.push_back(channel.Channel);
             }
         }
@@ -5588,7 +5590,7 @@ bool THive::MoveDataInactiveGroups(TStoragePoolInfo& pool, TArrayRef<const TTabl
                 }
             }
         }
-        if (foundHistory && !tablet.SeizedByChild && !tablet.NeedToReleaseFromParent) {
+        if (foundHistory && !tablet.SeizedByChild && !tablet.IsWaitingForParentRelease()) {
             tabletsToMoveData.push_back(tablet.Id);
         }
     };

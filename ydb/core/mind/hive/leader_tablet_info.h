@@ -22,6 +22,12 @@ struct TTabletCategoryInfo {
 
 struct TStoragePoolInfo;
 
+enum class EParentReleaseState : ui8 {
+    Released,
+    AwaitingReply,
+    Committing,
+};
+
 struct TLeaderTabletInfo : TTabletInfo {
 public:
     static TString DEFAULT_STORAGE_POOL_NAME;
@@ -78,7 +84,7 @@ public:
     bool IsMarkedForReassign = false;
 
     bool SeizedByChild = false; // transient state for migration - need to delete it later
-    bool NeedToReleaseFromParent = false; // transient state for migration - need to delete it later
+    EParentReleaseState ParentReleaseState = EParentReleaseState::Released;
 
     TLeaderTabletInfo(TTabletId id, THive& hive)
         : TTabletInfo(ETabletRole::Leader, hive)
@@ -94,12 +100,16 @@ public:
         , PendingUnlockSeqNo(0)
     {}
 
+    bool IsWaitingForParentRelease() const {
+        return ParentReleaseState != EParentReleaseState::Released;
+    }
+
     bool IsReadyToAssignGroups() const {
-        return !SeizedByChild && !NeedToReleaseFromParent && State == ETabletState::GroupAssignment && !BoundChannels.empty();
+        return !SeizedByChild && !IsWaitingForParentRelease() && State == ETabletState::GroupAssignment && !BoundChannels.empty();
     }
 
     bool IsReadyToWork() const {
-        return !NeedToReleaseFromParent
+        return !IsWaitingForParentRelease()
             && State == ETabletState::ReadyToWork
             && !HasUnconfirmedStorage()
             && !IsBootingSuppressed();
@@ -135,7 +145,7 @@ public:
     }
 
     bool IsReadyToReassignTablet() const {
-        return !SeizedByChild && !NeedToReleaseFromParent && State == ETabletState::ReadyToWork;
+        return !SeizedByChild && !IsWaitingForParentRelease() && State == ETabletState::ReadyToWork;
     }
 
     bool CanParticipateInReassign() const {

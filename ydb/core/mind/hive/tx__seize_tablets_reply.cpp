@@ -28,18 +28,17 @@ public:
             TTabletId tabletId = protoTabletInfo.GetTabletID();
             std::pair<ui64, ui64> owner(protoTabletInfo.GetTabletOwner().GetOwner(), protoTabletInfo.GetTabletOwner().GetOwnerIdx());
             auto* existing = Self->FindTabletEvenInDeleting(tabletId);
-            if (existing ? !existing->NeedToReleaseFromParent
+            if (existing ? existing->ParentReleaseState != EParentReleaseState::AwaitingReply
                          : Self->Keeper.GetOwner(UniqPartFromTabletID(tabletId)) == Self->TabletID()) {
-                // A late snapshot must not undo cuts or deletion by the new owner.
+                // Once release starts, even an uncommitted release supersedes this snapshot.
                 TabletIds.emplace_back(tabletId);
                 continue;
             }
             if (existing) {
-                existing->ReleaseAllocationUnits();
                 Self->RemoveTabletChannelHistory(*existing, db, ReplacedGroups);
             }
             TLeaderTabletInfo& tablet = Self->GetTablet(tabletId);
-            tablet.NeedToReleaseFromParent = true;
+            tablet.ParentReleaseState = EParentReleaseState::AwaitingReply;
             // A repeated import must remove the previous resources before replacing tablet data.
             tablet.BecomeStopped(EHiveEventReason::Seized);
             tablet.SetType(protoTabletInfo.GetTabletType());

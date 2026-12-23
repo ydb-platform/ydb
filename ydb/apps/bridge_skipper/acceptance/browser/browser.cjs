@@ -218,10 +218,10 @@ function fixtures(original, count, expired = false) {
   data.last_known_piles = [];
   data.endpoints = [];
   data.view = { ...data.view, piles: data.cards.map(card => ({ name: card.name, state: card.state })) };
-  data.history = { rows: [{ id: 'fixture:1', at, type: 'view', generation: '42', origin: 'baseline',
+  data.history = { rows: [{ cursor: 'fixture:1', at, type: 'view', generation: '42', origin: 'baseline',
     summary: 'Observation baseline', origin_label: 'Baseline' },
-    { id: 'fixture:2', at: '2026-11-01T06:30:00Z', type: 'view', generation: '43', origin: 'external',
-      summary: 'Observed pile state transition', origin_label: 'External/unknown' }], coverage_gap: true, next_cursor: 'fixture:1' };
+    { cursor: 'fixture:2', at: '2026-11-01T06:30:00Z', type: 'view', generation: '43', origin: 'external',
+      summary: 'Observed pile state transition', origin_label: 'External/unknown' }], coverage_gap: true, next_cursor: 'fixture:2' };
   data.logs = { boot_id: 'fixture', rows: [{ id: 'fixture:1', at, level: 'info', message: 'Retained fixture log' }],
     coverage_gap: true, next_cursor: 'fixture:1', capture_level: 'info' };
   return data;

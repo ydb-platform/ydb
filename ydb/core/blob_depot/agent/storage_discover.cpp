@@ -34,15 +34,11 @@ namespace NKikimr::NBlobDepot {
 
                 GenerateInitialResolve();
                 IssueResolve();
-                CheckBlockedGeneration();
-            }
-
-            void CheckBlockedGeneration() {
-                if (!DoneWithBlockedGeneration) {
-                    DoneWithBlockedGeneration = !Request.DiscoverBlockedGeneration ||
-                        CheckBlockForTablet(Request.TabletId, std::nullopt, &BlockedGeneration) == NKikimrProto::OK;
+                if (Request.DiscoverBlockedGeneration) {
+                    ConfirmBlock(Request.TabletId);
+                } else {
+                    DoneWithBlockedGeneration = true;
                 }
-                CheckIfDone();
             }
 
             void GenerateInitialResolve() {
@@ -97,12 +93,15 @@ namespace NKikimr::NBlobDepot {
                 }
             }
 
-            void OnUpdateBlock() override {
-                YDB_LOG_DEBUG("OnUpdateBlock",
+            void OnBlockConfirmed(ui32 blockedGeneration) override {
+                YDB_LOG_DEBUG("OnBlockConfirmed",
                     {"marker", "BDA18"},
                     {"agentId", Agent.LogId},
-                    {"queryId", GetQueryId()});
-                CheckBlockedGeneration();
+                    {"queryId", GetQueryId()},
+                    {"blockedGeneration", blockedGeneration});
+                BlockedGeneration = blockedGeneration;
+                DoneWithBlockedGeneration = true;
+                CheckIfDone();
             }
 
             void HandleResolveResult(ui64 id, TRequestContext::TPtr context, TEvBlobDepot::TEvResolveResult& msg) {
@@ -120,6 +119,7 @@ namespace NKikimr::NBlobDepot {
                 }
 
                 if (status == NKikimrProto::OK) {
+                    Id = TLogoBlobID();
                     for (const auto& item : msg.Record.GetResolvedKeys()) {
                         Id = TLogoBlobID::FromBinary(item.GetKey());
                         if (item.HasErrorReason()) {

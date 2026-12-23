@@ -2861,7 +2861,8 @@ void TSchemeShard::PersistSubDomainState(NIceDb::TNiceDb& db, const TPathId& pat
             NIceDb::TUpdate<Schema::SubDomains::StateVersion>(subDomain.GetDomainStateVersion()),
             NIceDb::TUpdate<Schema::SubDomains::DiskQuotaExceeded>(subDomain.GetDiskQuotaExceeded()),
             NIceDb::TUpdate<Schema::SubDomains::SmallBlobsQuotaExceeded>(subDomain.GetSmallBlobsQuotaExceeded()),
-            NIceDb::TUpdate<Schema::SubDomains::StorageSpaceExhausted>(subDomain.GetStorageSpaceExhausted()));
+            NIceDb::TUpdate<Schema::SubDomains::StorageSpaceExhausted>(subDomain.GetStorageSpaceExhausted()),
+            NIceDb::TUpdate<Schema::SubDomains::SeparateStorageSpaceErrors>(subDomain.GetSeparateStorageSpaceErrors()));
 }
 
 void TSchemeShard::PersistSubDomainSchemeQuotas(NIceDb::TNiceDb& db, const TPathId& pathId, const TSubDomainInfo& subDomain) {
@@ -2926,7 +2927,7 @@ void TSchemeShard::PersistRemoveSubDomain(NIceDb::TNiceDb& db, const TPathId& pa
             db.Table<Schema::WaitingShredTenants>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
         }
 
-        subDomain->ApplyStorageSpaceExhausted(false, this); // keep the counter right, as nothing will clear it now
+        subDomain->ApplyStorageSpaceState(false, false, this); // keep the counter right, as nothing will clear it now
 
         db.Table<Schema::SubDomains>().Key(pathId.LocalPathId).Delete();
         SubDomains.erase(pathId);
@@ -6058,6 +6059,10 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     MaxRestoreBuildIndexShardsInFlight = appData->SchemeShardConfig.GetMaxRestoreBuildIndexShardsInFlight();
     MaxBuildIndexShardsInFlight = appData->SchemeShardConfig.GetMaxBuildIndexShardsInFlight();
     MaxStoredIndexBuilds = appData->SchemeShardConfig.GetMaxStoredIndexBuilds();
+    BuildIndexMaxBatchRows = appData->SchemeShardConfig.GetBuildIndexMaxBatchRows();
+    BuildIndexMaxBatchBytes = appData->SchemeShardConfig.GetBuildIndexMaxBatchBytes();
+    BuildColumnsMaxBatchRows = appData->SchemeShardConfig.GetBuildColumnsMaxBatchRows();
+    BuildColumnsMaxBatchBytes = appData->SchemeShardConfig.GetBuildColumnsMaxBatchBytes();
     ConfigureCondErase(appData->SchemeShardConfig, ctx);
 
     SendStatsIntervalSecondsDedicated = appData->StatisticsConfig.GetBaseStatsSendIntervalSecondsDedicated();
@@ -9145,6 +9150,10 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TAppConfig& appConfi
         MaxRestoreBuildIndexShardsInFlight = schemeShardConfig.GetMaxRestoreBuildIndexShardsInFlight();
         MaxBuildIndexShardsInFlight = schemeShardConfig.GetMaxBuildIndexShardsInFlight();
         MaxStoredIndexBuilds = schemeShardConfig.GetMaxStoredIndexBuilds();
+        BuildIndexMaxBatchRows = schemeShardConfig.GetBuildIndexMaxBatchRows();
+        BuildIndexMaxBatchBytes = schemeShardConfig.GetBuildIndexMaxBatchBytes();
+        BuildColumnsMaxBatchRows = schemeShardConfig.GetBuildColumnsMaxBatchRows();
+        BuildColumnsMaxBatchBytes = schemeShardConfig.GetBuildColumnsMaxBatchBytes();
         ConfigureCondErase(schemeShardConfig, ctx);
     } else {
         // The notification dropped the whole section: rebuild the split/merge

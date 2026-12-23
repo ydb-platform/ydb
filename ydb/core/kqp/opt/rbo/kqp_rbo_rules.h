@@ -340,6 +340,15 @@ class TFuseFiltersRule : public ISimplifiedRule {
     virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;
 };
 
+class TEliminateDuplicateSortKeysRule final: public IRule {
+public:
+    TEliminateDuplicateSortKeysRule()
+        : IRule("Eliminate duplicate sort keys", /*props=*/0) {}
+
+    bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    bool MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
+};
+
 /**
  * Push limit into sort operator
  */
@@ -452,7 +461,7 @@ class TPushSimpleJoinFilterRule : public IRule {
     virtual bool MatchAndApply(TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;
 };
 
-// FIXME: Remove synthetic keys once physical joins support keyless outer/semi/only joins directly.
+// Supply equality keys for joins that cannot run keyless.
 class TAddKeylessJoinKeysRule final : public IRule {
 public:
     TAddKeylessJoinKeysRule()

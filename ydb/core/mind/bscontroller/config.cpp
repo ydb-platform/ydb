@@ -1018,8 +1018,11 @@ namespace NKikimr::NBsController {
             // apply created/deleted groups and the ones moved to another storage pool: their status and the space
             // allocated by their remaining VDisks, donors included, go along with them
             for (const auto& [base, overlay] : state.Groups.Diff()) {
-                if (!base) { // newly created group
+                if (overlay->second && (!base || base->second->FailRealmStates != overlay->second->FailRealmStates)) {
+                    // Role changes can invalidate a cached RED without another metrics report.
                     overlay->second->StatusFlags = overlay->second->GetStorageStatusFlags();
+                }
+                if (!base) { // newly created group
                     StoragePoolStat->Update(TStoragePoolStat::ConvertId(overlay->second->StoragePoolId),
                         std::nullopt, overlay->second->StatusFlags);
                 } else if (!overlay->second) { // deleted group
@@ -1046,6 +1049,9 @@ namespace NKikimr::NBsController {
                     const auto target = TStoragePoolStat::ConvertId(group.StoragePoolId);
                     StoragePoolStat->Update(target, std::nullopt, group.StatusFlags);
                     StoragePoolStat->UpdateAllocatedSize(target, allocatedSize);
+                } else if (base->second->FailRealmStates != overlay->second->FailRealmStates) {
+                    StoragePoolStat->Update(TStoragePoolStat::ConvertId(overlay->second->StoragePoolId),
+                        base->second->StatusFlags, overlay->second->StatusFlags);
                 }
             }
 

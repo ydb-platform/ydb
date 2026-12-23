@@ -170,7 +170,11 @@ namespace NKikimr::NBlobDepot {
 
         void Complete(const TActorContext&) override {
             if (Response) {
-                TActivationContext::Send(Response.release());
+                // A new leader may have already accepted newer blocks if this one has been superseded.
+                Self->Executor()->ConfirmReadOnlyLease(
+                        [response = std::make_shared<std::unique_ptr<IEventHandle>>(std::move(Response))] {
+                    TActivationContext::Send(response->release());
+                });
             }
         }
     };

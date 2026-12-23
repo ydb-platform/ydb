@@ -1,5 +1,5 @@
 #include "ut_utils/producer_retry_policy_test_helper.h"
-#include "ut_utils/topic_sdk_test_setup.h"
+#include "ut_utils/writer_metrics_registry.h"
 
 #include <ydb/public/api/grpc/ydb_topic_v1.grpc.pb.h>
 #include <ydb/public/api/protos/persqueue_error_codes_v1.pb.h>
@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <initializer_list>
 #include <map>
@@ -27,25 +28,19 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <variant>
 #include <vector>
 
-namespace NYdb::inline Dev::NTopic::NTests {
+namespace NYdb::inline Dev::NTopic::NTests::NWriterMetricsTests {
 
 namespace {
 
-using NYdb::NTests::TFakeMetricRegistry;
 using NYdb::NTests::TFakeMetricUpdates;
 using NYdb::NTests::TFakeObservableGaugeRegistry;
 using NYdb::NTests::TMetricKey;
 
-constexpr auto Timeout = TDuration::Seconds(30);
-
 const std::string Topic = "writer-metrics-topic";
-const std::string SendingMessages = "ydb.topic.writer.sending.messages";
-const std::string SendingBytes = "ydb.topic.writer.sending.bytes";
-const std::string WrittenMessages = "ydb.topic.writer.written.messages";
-const std::string SessionErrors = "ydb.topic.writer.session.errors";
 const std::string BufferUsed = "ydb.topic.writer.buffer.used.bytes";
 const std::string BufferLimit = "ydb.topic.writer.buffer.limit.bytes";
 const std::string BufferWait = "ydb.topic.writer.buffer.wait.duration";
@@ -53,20 +48,6 @@ const std::string AckDuration = "ydb.topic.writer.message.ack.duration";
 const std::string OldestAge = "ydb.topic.writer.sending.oldest_age";
 const std::string ProcessingDuration = "ydb.topic.writer.message.processing.duration";
 const std::string CompressionDuration = "ydb.topic.writer.compression.duration";
-
-NMetrics::TLabels WriterLabels(const std::string& topic, const std::string& name) {
-    return {{"topic", topic}, {"writer.name", name}};
-}
-
-NMetrics::TLabels ErrorLabels(const std::string& topic, const std::string& name, const std::string& decision,
-    const std::string& status, const std::string& errorType)
-{
-    auto labels = WriterLabels(topic, name);
-    labels.emplace("retry_decision", decision);
-    labels.emplace("status_code", status);
-    labels.emplace("error.type", errorType);
-    return labels;
-}
 
 // The labels of a writer duration series; outcome=error when `errorType` is set.
 NMetrics::TLabels DurationLabels(const std::string& name, const std::string& codec, const std::string& errorType = {}) {
@@ -77,72 +58,6 @@ NMetrics::TLabels DurationLabels(const std::string& name, const std::string& cod
         labels.emplace("error.type", errorType);
     }
     return labels;
-}
-
-struct TRegistration {
-    std::string Name;
-    NMetrics::TLabels Labels;
-    std::string Unit;
-    std::thread::id Thread;
-};
-
-class TWriterRegistry final : public TFakeMetricRegistry {
-public:
-    std::shared_ptr<NMetrics::ICounter> Counter(const std::string& name, const NMetrics::TLabels& labels,
-        const std::string& description, const std::string& unit) override
-    {
-        auto counter = TFakeMetricRegistry::Counter(name, labels, description, unit);
-        if (Register(name, labels, unit) && OnCounter) {
-            return OnCounter(name, std::move(counter));
-        }
-        return counter;
-    }
-
-    std::shared_ptr<NMetrics::IHistogram> Histogram(const std::string& name, const std::vector<double>& buckets,
-        const NMetrics::TLabels& labels, const std::string& description, const std::string& unit) override
-    {
-        auto histogram = TFakeMetricRegistry::Histogram(name, buckets, labels, description, unit);
-        if (Register(name, labels, unit) && OnHistogram) {
-            return OnHistogram(name, std::move(histogram));
-        }
-        return histogram;
-    }
-
-    std::vector<TRegistration> GetRegistrations() {
-        std::lock_guard guard(Lock);
-        return Registrations;
-    }
-
-    size_t CountRegistrations(const std::string& name) {
-        size_t count = 0;
-        for (const auto& registration : GetRegistrations()) {
-            count += registration.Name == name;
-        }
-        return count;
-    }
-
-    std::function<std::shared_ptr<NMetrics::ICounter>(const std::string&, std::shared_ptr<NMetrics::ICounter>)> OnCounter;
-    std::function<std::shared_ptr<NMetrics::IHistogram>(const std::string&, std::shared_ptr<NMetrics::IHistogram>)> OnHistogram;
-
-private:
-    // Records the registration of a writer instrument; false for any other instrument.
-    bool Register(const std::string& name, const NMetrics::TLabels& labels, const std::string& unit) {
-        if (!name.starts_with("ydb.topic.writer.")) {
-            return false;
-        }
-        std::lock_guard guard(Lock);
-        Registrations.push_back({name, labels, unit, std::this_thread::get_id()});
-        return true;
-    }
-
-    std::mutex Lock;
-    std::vector<TRegistration> Registrations;
-};
-
-// The published total; -1 when the instrument was never registered.
-std::int64_t Value(const TFakeMetricRegistry& registry, const std::string& name, const NMetrics::TLabels& labels) {
-    const auto counter = registry.GetCounter(name, labels);
-    return counter ? counter->Get() : -1;
 }
 
 TContinuationToken WaitForToken(IWriteSession& session) {
@@ -1031,41 +946,6 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(SessionErrors), 1u);
     }
 
-    Y_UNIT_TEST(ProducerTerminalChildCloseCountsOnce) {
-        TTopicSdkTestSetup setup(TEST_CASE_NAME);
-        auto registry = std::make_shared<TWriterRegistry>();
-        TDeferredPublication publication(42u);
-        const auto& ackState = TDeferredPublication::TAccess::AckState(publication);
-        UNIT_ASSERT(ackState->TryOnWrite());
-        ackState->OnAck();
-        UNIT_ASSERT(ackState->WaitAllAcks().GetValue().IsSuccess());
-        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
-        TTopicClient client(driver);
-        TProducerSettings settings;
-        settings.Path(setup.GetTopicPath()).WriterName("deferred").Codec(ECodec::RAW);
-        settings.ProducerIdPrefix("deferred");
-        auto writer = client.CreateProducer(settings);
-
-        auto message = TWriteMessage("queued").DeferredPublication(publication);
-        UNIT_ASSERT(writer->Write(std::move(message)).IsQueued());
-        const auto flushed = writer->Flush();
-        UNIT_ASSERT(flushed.Wait(Timeout));
-        const auto& result = flushed.GetValue();
-        UNIT_ASSERT(result.IsClosed() && result.ClosedDescription);
-        UNIT_ASSERT_VALUES_EQUAL(result.ClosedDescription->GetStatus(), EStatus::BAD_REQUEST);
-        UNIT_ASSERT(writer->Close(Timeout).IsAlreadyClosed());
-        writer.reset();
-        driver.Stop(true);
-
-        const auto labels = WriterLabels(setup.GetTopicPath(), "deferred");
-        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingMessages, labels), 1);
-        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingBytes, labels), 6);
-        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(WrittenMessages), 0u);
-        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SessionErrors,
-            ErrorLabels(setup.GetTopicPath(), "deferred", "stop", "BAD_REQUEST", "ydb_error")), 1);
-        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(SessionErrors), 1u);
-    }
-
     Y_UNIT_TEST(UnnamedWriterCreatesNoSeries) {
         TWriterMetricServer server;
         auto registry = std::make_shared<TWriterRegistry>();
@@ -1945,4 +1825,4 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
     }
 }
 
-} // namespace NYdb::NTopic::NTests
+} // namespace NYdb::NTopic::NTests::NWriterMetricsTests

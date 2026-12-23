@@ -6592,6 +6592,39 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         UNIT_ASSERT(!shard->IsHnswCacheMemoryLimitKnown());
     }
 
+    Y_UNIT_TEST(VectorTopKSkipsNaNDistances) {
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        TTestHelper helper(settings);
+        helper.CreateCustomTable("exact-vector", {{"key", "Uint32", true, false}, {"emb", "String", false, false}});
+        // The first vector starts with a quiet NaN and the second with 1.0.
+        ExecSQL(helper.Server, helper.Sender, R"(
+            UPSERT INTO `/Root/exact-vector` (key, emb) VALUES
+                (1, "\x00\x00\xC0\x7F\x00\x00\x00\x00\x01"),
+                (2, "\x00\x00\x80\x3F\x00\x00\x00\x00\x01");
+        )");
+        auto request = helper.GetBaseReadRequest("exact-vector", 1, NKikimrDataEvents::FORMAT_CELLVEC);
+        request->Record.ClearSnapshot();
+        AddRangeQuery<ui32>(*request, {}, true, {}, true);
+        auto* top = request->Record.MutableVectorTopK();
+        top->SetColumn(1);
+        top->SetLimit(2);
+        top->SetReturnScores(true);
+        top->SetTargetVector(TString("\x00\x00\x80\x3F\x00\x00\x00\x00\x01", 9));
+        auto* vector = top->MutableSettings();
+        vector->set_metric(Ydb::Table::VectorIndexSettings::SIMILARITY_INNER_PRODUCT);
+        vector->set_vector_type(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT);
+        vector->set_vector_dimension(2);
+
+        auto result = helper.SendRead("exact-vector", request.release());
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStats().GetRows(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(result->GetRowsCount(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(result->GetCells(0)[0].AsValue<ui32>(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.VectorScoresSize(), 1u);
+    }
+
     void TestHnswSmallShardBuildResumesAfterGrowth(bool growthDuringScan, bool lowerMinRows = false, bool emptyShard = false) {
         TPortManager pm;
         TServerSettings settings(pm.GetPort(2134));

@@ -95,7 +95,10 @@ TExportToS3Response::TExportToS3Response(TStatus&& status, Ydb::Operations::Oper
     Metadata_.Settings.SecretKey(metadata.settings().secret_key());
 
     for (const auto& item : metadata.settings().items()) {
-        Metadata_.Settings.AppendItem({item.source_path(), item.destination_prefix(), NScheme::ConvertProtoEntryType(item.expected_type())});
+        Metadata_.Settings.AppendItem({item.source_path(), item.destination_prefix()});
+        if (item.expected_type() != Ydb::Scheme::Entry::TYPE_UNSPECIFIED) {
+            Metadata_.Settings.ExpectedTypes_.emplace(item.source_path(), NScheme::ConvertProtoEntryType(item.expected_type()));
+        }
     }
 
     Metadata_.Settings.Description(metadata.settings().description());
@@ -137,7 +140,10 @@ TExportToFsResponse::TExportToFsResponse(TStatus&& status, Ydb::Operations::Oper
     Metadata_.Settings.BasePath(metadata.settings().base_path());
 
     for (const auto& item : metadata.settings().items()) {
-        Metadata_.Settings.AppendItem({item.source_path(), item.destination_path(), NScheme::ConvertProtoEntryType(item.expected_type())});
+        Metadata_.Settings.AppendItem({item.source_path(), item.destination_path()});
+        if (item.expected_type() != Ydb::Scheme::Entry::TYPE_UNSPECIFIED) {
+            Metadata_.Settings.ExpectedTypes_.emplace(item.source_path(), NScheme::ConvertProtoEntryType(item.expected_type()));
+        }
     }
 
     Metadata_.Settings.Description(metadata.settings().description());
@@ -254,12 +260,14 @@ TFuture<TExportToS3Response> TExportClient::ExportToS3(const TExportToS3Settings
         }
     }, settings.Format_);
 
-    for (const auto& item : settings.Item_) {
+    for (const auto& [src, dst] : settings.Item_) {
         auto& protoItem = *request.mutable_settings()->mutable_items()->Add();
-        protoItem.set_source_path(TStringType{item.Src});
-        protoItem.set_destination_prefix(TStringType{item.Dst});
+        protoItem.set_source_path(TStringType{src});
+        protoItem.set_destination_prefix(TStringType{dst});
         if (settings.ExplicitItems_) {
-            protoItem.set_expected_type(NScheme::SchemeEntryTypeToProto(item.ExpectedType));
+            if (const auto it = settings.ExpectedTypes_.find(src); it != settings.ExpectedTypes_.end()) {
+                protoItem.set_expected_type(NScheme::SchemeEntryTypeToProto(it->second));
+            }
         }
     }
 
@@ -307,12 +315,14 @@ TFuture<TExportToFsResponse> TExportClient::ExportToFs(const TExportToFsSettings
 
     request.mutable_settings()->set_base_path(TStringType{settings.BasePath_});
 
-    for (const auto& item : settings.Item_) {
+    for (const auto& [src, dst] : settings.Item_) {
         auto& protoItem = *request.mutable_settings()->mutable_items()->Add();
-        protoItem.set_source_path(TStringType{item.Src});
-        protoItem.set_destination_path(TStringType{item.Dst});
+        protoItem.set_source_path(TStringType{src});
+        protoItem.set_destination_path(TStringType{dst});
         if (settings.ExplicitItems_) {
-            protoItem.set_expected_type(NScheme::SchemeEntryTypeToProto(item.ExpectedType));
+            if (const auto it = settings.ExpectedTypes_.find(src); it != settings.ExpectedTypes_.end()) {
+                protoItem.set_expected_type(NScheme::SchemeEntryTypeToProto(it->second));
+            }
         }
     }
 

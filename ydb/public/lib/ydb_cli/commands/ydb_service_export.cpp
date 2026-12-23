@@ -84,6 +84,22 @@ namespace {
         });
     }
 
+    TString RelativeExportSource(TStringBuf source, TStringBuf sourceRoot) {
+        while (sourceRoot.ChopSuffix("/")) {
+        }
+        TStringBuf relative = source;
+        if (relative.SkipPrefix(sourceRoot) && (relative.empty() || relative.StartsWith('/'))) {
+            while (relative.SkipPrefix("/")) {
+            }
+            source = relative;
+        }
+        if (source.StartsWith('/')) {
+            return TString(source);
+        }
+        const TString normalized = NormalizePath("/" + TString(source));
+        return normalized.empty() ? TString(".") : normalized.substr(1);
+    }
+
     template <typename TSettings>
     void ExpandItems(
         NScheme::TSchemeClient& schemeClient,
@@ -151,8 +167,15 @@ namespace {
                     expanded.Dst = TStringBuilder() << dst << TStringBuf(entry.Name).SubStr(src.size());
                 }
                 if constexpr (!isYt) {
+                    if (database == ".") {
+                        const TStringBuf root = settings.SourcePath_ ? TStringBuf(*settings.SourcePath_) : TStringBuf(".");
+                        expanded.Src = RelativeExportSource(expanded.Src, root);
+                    }
                     if (*explicitItems) {
-                        expanded.ExpectedType = entry.Type;
+                        const auto [it, inserted] = settings.ExpectedTypes_.emplace(expanded.Src, entry.Type);
+                        if (!inserted && it->second != entry.Type) {
+                            throw TMisuseException() << "Conflicting export types for " << expanded.Src;
+                        }
                     }
                 }
                 settings.AppendItem(std::move(expanded));
@@ -518,21 +541,6 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
         ExpandItems(schemeClient, tableClient, settings, relativeDatabase ? TVector<TRegExMatch>{} : ExclusionPatterns,
             relativeDatabase ? TString(".") : config.Database, implicitRoot);
         if (relativeDatabase) {
-            TStringBuf sourceRoot = CommonSourcePath ? TStringBuf(CommonSourcePath) : TStringBuf(".");
-            while (sourceRoot.ChopSuffix("/")) {
-            }
-            for (auto& item : settings.Item_) {
-                TStringBuf source(item.Src);
-                if (source.SkipPrefix(sourceRoot) && (source.empty() || source.StartsWith('/'))) {
-                    while (source.SkipPrefix("/")) {
-                    }
-                    item.Src = source.empty() ? TString(".") : TString(source);
-                }
-                if (!TStringBuf(item.Src).StartsWith('/')) {
-                    const TString normalizedSource = NormalizePath("/" + TString(item.Src));
-                    item.Src = normalizedSource.empty() ? TString(".") : normalizedSource.substr(1);
-                }
-            }
             // Only the server knows how aliases resolve relative to the export root.
             for (const auto& pattern : ExclusionPatterns) {
                 settings.AppendExcludeRegexp(pattern.GetRegExpr().c_str());

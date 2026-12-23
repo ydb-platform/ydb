@@ -11,7 +11,7 @@
 namespace NKikimr::NDriverClient {
 
 TClientCommandServer::TClientCommandServer(std::shared_ptr<TModuleFactories> factories)
-    : TClientCommand("server", {}, "Execute YDB server")
+    : TClientCommand("server", {}, "Start the YDB server")
     , Factories(std::move(factories))
     , ErrorCollector(NConfig::MakeDefaultErrorCollector())
     , ProtoConfigFileProvider(NConfig::MakeDefaultProtoConfigFileProvider())

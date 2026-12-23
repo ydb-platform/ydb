@@ -254,17 +254,19 @@ public:
 
 class TClientCommandBsConfig : public TClientCommandTree {
 public:
-    TClientCommandBsConfig()
+    explicit TClientCommandBsConfig(bool includePropose)
         : TClientCommandTree("config", {}, "Configuration management")
     {
-        AddCommand(std::make_unique<TPropose>());
+        if (includePropose) {
+            AddCommand(std::make_unique<TPropose>());
+        }
         AddCommand(std::make_unique<TInvoke>());
         AddCommand(std::make_unique<TInit>());
     }
 };
 
-std::unique_ptr<TClientCommand> CreateClientCommandBsConfig() {
-    return std::make_unique<TClientCommandBsConfig>();
+std::unique_ptr<TClientCommand> CreateClientCommandBsConfig(bool includePropose) {
+    return std::make_unique<TClientCommandBsConfig>(includePropose);
 }
 
 } // NDriverClient

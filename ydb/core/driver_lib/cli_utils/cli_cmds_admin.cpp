@@ -9,7 +9,7 @@ TClientCommandAdmin::TClientCommandAdmin()
 {
     AddCommand(std::make_unique<TClientCommandTablet>());
     AddCommand(std::make_unique<TClientCommandNode>());
-    AddCommand(std::make_unique<TClientCommandDebug>());
+    AddHiddenCommand(std::make_unique<TClientCommandDebug>());
     AddCommand(std::make_unique<TClientCommandBlobStorage>());
     AddCommand(std::make_unique<TClientCommandTenant>());
     AddCommand(std::make_unique<TClientCommandConsole>());

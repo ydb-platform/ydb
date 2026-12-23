@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import base64
+import copy
 import json
 import logging
 from contextlib import ExitStack
@@ -731,6 +732,7 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
         yield yaml.safe_dump({**current, "config": {**current["config"], **foreign}}), b"cluster UUID"
         for override, reason in [
             (foreign, b"cluster UUID"),
+            ({"bridge_config": {"piles": [{"name": "a"}, {"name": "b"}]}}, b"bridge"),
             ({"feature_flags": {"force_distconf_disable": True}}, b"force_distconf_disable"),
             ({"self_management_config": {"enabled": False}}, b"regular Replace"),
             ({"self_management_config": {"enabled": True, "enable_distconf_commit_barrier": not voting}}, b"regular Replace"),
@@ -813,9 +815,71 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
         assert denied.exit_code != 0 and b"regular Replace" in denied.std_err, denied.std_err
         assert self._distconf_state(target)["configs"]["local_committed"] == latest
 
+    @pytest.mark.parametrize("concurrent", [False, True], ids=["quiet", "concurrent"])
+    def test_voting_proposed_yaml_on_one_stopped_node(self, tmp_path, concurrent):
+        nodes = list(self.cluster.nodes.values())
+        current, late = self._prepare_replace(nodes)
+        path = self.swagger_client.pdisk_info(late.node_id)["PDiskStateInfo"][0]["Path"]
+        online = [n for n in nodes if n is not late]
+        late.stop()
+        before = self._wait_for_committed_config(current, online)
+        cli = [late.binary_path, "admin", "blobstorage", "disk", "metadata"]
+
+        def read():
+            return json.loads(yatest.common.execute([*cli, "read", path, "--json"]).std_out)
+
+        original = read()
+        base = original["CommittedStorageConfig"]
+        assert int(base["Generation"]) == before["generation"]
+        assert base64.b64decode(base["Fingerprint"]).hex() == before["fingerprint"].lower()
+        candidate = copy.deepcopy(current)
+        candidate["config"]["self_management_config"]["automatic_state_storage_management"] = True
+        bump_config_version(candidate)
+        edited = tmp_path / "proposed.yaml"
+        edited.write_text(yaml.safe_dump(candidate))
+        source = tmp_path / "source.json"
+        write = [*cli, "write", path, "--from-json", str(source), "--proposed-yaml", str(edited)]
+
+        changed = copy.deepcopy(original)
+        changed["PromisedBallot"]["Round"] = str(int(changed["PromisedBallot"]["Round"]) + 1)
+        source.write_text(json.dumps(changed))
+        denied = yatest.common.execute(write, check_exit_code=False)
+        assert denied.exit_code != 0 and b"unedited dump" in denied.std_err, denied.std_err
+        assert read() == original
+        source.write_text(json.dumps(original))
+        yatest.common.execute([*write, "--dry-run"])
+        assert read() == original
+        yatest.common.execute(write)
+        staged = read()
+        pending = staged.pop("PendingReplacement")
+        assert staged == original
+        assert pending["ExpectedBase"] == {key: base[key] for key in ("Generation", "Fingerprint")}
+        assert pending["CompressedYaml"]
+
+        winner = None
+        if concurrent:
+            current["config"]["self_management_config"]["automatic_scheme_board_management"] = False
+            self._replace_config(current)
+            winner = self._wait_for_committed_config(current, online)
+        else:
+            current = candidate
+        late.start()
+        latest = self._wait_for_committed_config(current, nodes, winner)
+        assert latest["generation"] == before["generation"] + 1
+        late.stop()
+        record = read()
+        assert "PendingReplacement" not in record
+        assert base64.b64decode(record["CommittedStorageConfig"]["Fingerprint"]).hex() == latest["fingerprint"].lower()
+        late.start()
+        self._wait_for_committed_config(current, nodes, latest)
+        current["config"]["self_management_config"]["automatic_state_storage_board_management"] = False
+        self._replace_config(current)
+        assert self._wait_for_committed_config(current, nodes)["generation"] == latest["generation"] + 1
+
     def test_voting_offline_recovery(self, tmp_path):
         nodes = list(self.cluster.nodes.values())
-        paths = [self.swagger_client.pdisk_info(n.node_id)["PDiskStateInfo"][0]["Path"] for n in nodes]
+        disks = {n.node_id: self.swagger_client.pdisk_info(n.node_id)["PDiskStateInfo"][0] for n in nodes}
+        paths = [disk["Path"] for disk in disks.values()]
         current, target = self._prepare_replace(nodes)
         policy = current["config"]["self_management_config"]
         console = self.cluster.nodes[self.console_node]
@@ -838,9 +902,11 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
 
         source = tmp_path / "source.json"
         original = read(paths[0])
-        source.write_text(json.dumps(original))
         new_gen = old["generation"] + 1
         write = ["--from-json", str(source), "--committed-yaml", str(edited)]
+
+        def preview(path):
+            return yatest.common.execute([*cli, "write", path, *write, "--dry-run"]).std_out.decode().strip()
 
         def reject(*args, reason=None):
             result = yatest.common.execute([*cli, "write", paths[0], *write, *args], check_exit_code=False)
@@ -849,37 +915,69 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
                 assert reason in result.std_err, result.std_err
             assert read(paths[0]) == original
 
-        reject()
+        # Reconstruct a snapshot between Accept and publication using two consecutive real checkpoints.
+        stale_path = disks[self.console_node]["Path"]
+        stale = read(stale_path)
+        accepted = {
+            **stale,
+            "ProposedStorageConfig": original["CommittedStorageConfig"],
+            "PromisedBallot": original["PromisedBallot"],
+            "AcceptedBallot": original["PromisedBallot"],
+        }
+        source.write_text(json.dumps(accepted))
+        denied = yatest.common.execute([*cli, "write", stale_path, *write, "--dry-run"], check_exit_code=False)
+        assert denied.exit_code != 0 and b"next MainConfig YAML version" in denied.std_err, denied.std_err
         bump_config_version(current)
+        policy["automatic_state_storage_management"] = False
+        edited.write_text(yaml.safe_dump(current))
+        prefix = f"Validated generation {new_gen} fingerprint "
+        accepted_preview = preview(stale_path)
+        assert accepted_preview.startswith(prefix)
+        assert read(stale_path) == stale
+
+        source.write_text(json.dumps(original))
+        previews = [preview(path) for path in paths]
+        summary = previews[0].rsplit(" voter ", 1)[0]
+        assert summary.startswith(prefix), summary
+        assert previews == [f"{summary} voter {disk['Guid']}" for disk in disks.values()]
+        assert read(paths[0]) == original
+        reject(reason=b"--confirm-voters")
+        manifest = tmp_path / "voters.txt"
+        confirm = ["--confirm-voters", str(manifest)]
+        # A vote for the same generation with a different parent has a different fingerprint.
+        mixed = previews.copy()
+        mixed[paths.index(stale_path)] = accepted_preview
+        for invalid in (previews[:-1], mixed):
+            manifest.write_text("\n".join(invalid) + "\n")
+            reject(*confirm, reason=b"--confirm-voters")
+        manifest.write_text("\n".join(previews) + "\n")
+
         current["metadata"]["cluster"] = "foreign"
         edited.write_text(yaml.safe_dump(current))
-        reject()
+        reject(*confirm)
         current["metadata"]["cluster"] = self.metadata_section["cluster"]
         policy["enable_distconf_commit_barrier"] = False
         edited.write_text(yaml.safe_dump(current))
-        reject()
+        reject(*confirm)
         policy["enable_distconf_commit_barrier"] = True
-        policy["automatic_state_storage_management"] = False
         for invalid, reason in self._invalid_distconf_variants(current):
             edited.write_text(invalid)
             reject("--dry-run", reason=reason)
-            reject(reason=reason)
+            reject(*confirm, reason=reason)
         edited.write_text(yaml.safe_dump(current))
-        reject("--clear-proposed")
-        reject("--auto-prev")
+        reject(*confirm, "--clear-proposed")
+        reject(*confirm, "--auto-prev")
         changed = json.loads(source.read_text())
         changed["CommittedStorageConfig"]["Generation"] = str(new_gen)
         source.write_text(json.dumps(changed))
-        reject()
+        reject(*confirm)
         source.write_text(json.dumps(original))
 
-        previews = {yatest.common.execute([*cli, "write", p, *write, "--dry-run"]).std_out for p in paths}
-        assert len(previews) == 1
-        assert read(paths[0]) == original
         for path in [*paths, paths[0]]:
-            yatest.common.execute([*cli, "write", path, *write])
+            yatest.common.execute([*cli, "write", path, *write, *confirm])
         restored = read(paths[0])["CommittedStorageConfig"]
         assert int(restored["Generation"]) == new_gen
+        assert base64.b64decode(restored["Fingerprint"]).hex() == summary[len(prefix):].lower()
         assert restored["PrevConfig"]["Fingerprint"] == original["CommittedStorageConfig"]["Fingerprint"]
         assert restored["SelfManagementConfig"]["AutomaticStateStorageManagement"] is False
         for path in paths:

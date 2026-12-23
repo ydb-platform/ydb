@@ -5,9 +5,11 @@
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_actorsystem_creator.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/yaml_config/yaml_config.h>
+#include <ydb/library/yaml_config/yaml_config_compress.h>
 #include <ydb/library/yaml_config/yaml_config_parser.h>
 #include <ydb/library/yaml_json/yaml_to_json.h>
 #include <google/protobuf/util/message_differencer.h>
+#include <util/string/hex.h>
 #include <algorithm>
 #include <future>
 
@@ -243,7 +245,7 @@ void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMet
         if (google::protobuf::util::MessageDifferencer::Equals(previous.Metadata, record)) {
             return;
         }
-        ythrow yexception() << "Cannot overwrite voting metadata. Use Replace or stop the cluster and use --committed-yaml";
+        ythrow yexception() << "Cannot overwrite voting metadata. Use Replace or stage a request with --proposed-yaml";
     }
 
     NKikimrBlobStorage::TPDiskMetadataRecord adjustedRecord(record);
@@ -259,15 +261,16 @@ void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMet
     StoreMetadata(path, adjustedRecord, mainKey, std::move(previous.Payload));
 }
 
-NKikimrBlobStorage::TStorageConfigMeta RecoverPDiskMetadata(const TString& path,
-        const NKikimrBlobStorage::TPDiskMetadataRecord& source, const TMainKey& mainKey, const TString& yaml, bool dryRun) {
+TString RecoverPDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMetadataRecord& source,
+        const TMainKey& mainKey, const TString& yaml, ERecoveryMode mode, bool dryRun, TStringBuf confirmations) {
     using namespace NStorage;
     using TKeeper = TDistributedConfigKeeper;
     const auto& base = source.GetCommittedStorageConfig();
     if (!IsVotingConfig(base) || !IsValidConfigBallotRecord(source) || base.GetSelfAssemblyUUID().empty()) {
         ythrow yexception() << "Expected an unedited voting checkpoint";
     }
-    const ui64 lastGeneration = Max(base.GetGeneration(), source.GetProposedStorageConfig().GetGeneration());
+    const bool propose = mode == ERecoveryMode::Propose;
+    const ui64 lastGeneration = propose ? base.GetGeneration() : Max(base.GetGeneration(), source.GetProposedStorageConfig().GetGeneration());
     if (lastGeneration >= Max<ui64>() - 1) {
         ythrow yexception() << "No generation available for recovery";
     }
@@ -301,7 +304,7 @@ NKikimrBlobStorage::TStorageConfigMeta RecoverPDiskMetadata(const TString& path,
     const auto metadata = NYamlConfig::GetMainMetadata(yaml);
     const auto previous = NYamlConfig::GetMainMetadata(original);
     ui64 latest = previous.Version.value_or(0);
-    if (source.HasAcceptedBallot() && source.GetProposedStorageConfig().HasConfigComposite()) {
+    if (!propose && source.HasAcceptedBallot() && source.GetProposedStorageConfig().HasConfigComposite()) {
         latest = Max(latest, yamlVersion(source.GetProposedStorageConfig()));
     }
     const auto main = NYaml::Yaml2Json(YAML::Load(yaml), true);
@@ -313,10 +316,7 @@ NKikimrBlobStorage::TStorageConfigMeta RecoverPDiskMetadata(const TString& path,
     }
     NKikimrConfig::TAppConfig app, prior;
     NYaml::Parse(main, NYaml::GetJsonToProtoConfig(), app, true);
-    CheckDistconfRecoveryYaml(yaml, app, base, /*allowUnknownFields=*/true);
-    if (app.HasBridgeConfig()) {
-        ythrow yexception() << "Offline voting recovery requires distconf without bridge";
-    }
+    CheckDistconfRecoveryYaml(yaml, app, base, /*allowUnknownFields=*/!propose);
     NYaml::Parse(NYaml::Yaml2Json(YAML::Load(original), true), NYaml::GetJsonToProtoConfig(true), prior, true);
 
     NKikimrBlobStorage::TPDiskMetadataRecord recovered;
@@ -340,11 +340,28 @@ NKikimrBlobStorage::TStorageConfigMeta RecoverPDiskMetadata(const TString& path,
             || config.HasStateStorageConfig() != config.HasSchemeBoardConfig()) {
         ythrow yexception() << "Recovery requires unchanged voting membership and drives, and complete State Storage settings";
     }
+    if (propose) {
+        if (!google::protobuf::util::MessageDifferencer::Equals(disk.Metadata, source)) {
+            ythrow yexception() << "Use the unedited dump of this voter for --proposed-yaml";
+        }
+        if (!dryRun) {
+            auto* request = disk.Metadata.MutablePendingReplacement();
+            *request->MutableExpectedBase() = TStorageConfigMeta(base);
+            request->SetCompressedYaml(NYamlConfig::CompressYamlString(yaml));
+            StoreMetadata(path, disk.Metadata, mainKey, std::move(disk.Payload));
+        }
+        return TStringBuilder() << (dryRun ? "Validated" : "Staged") << " Replace for base generation "
+            << base.GetGeneration() << ". Check the published configuration after restart";
+    }
+
+    const TString target = TStringBuilder() << " generation " << generation << " fingerprint "
+        << HexEncode(config.GetFingerprint()) << " voter ";
+    const TString result = TStringBuilder() << (dryRun ? "Validated" : "Stored") << target << *disk.Guid;
     if (disk.Metadata.HasPromisedBallot()) {
         *recovered.MutablePromisedBallot() = disk.Metadata.GetPromisedBallot();
     }
     if (google::protobuf::util::MessageDifferencer::Equals(disk.Metadata, recovered)) {
-        return TStorageConfigMeta(config);
+        return result;
     }
 
     const auto check = [&](const auto& old, bool checkYaml = true) {
@@ -373,9 +390,21 @@ NKikimrBlobStorage::TStorageConfigMeta RecoverPDiskMetadata(const TString& path,
         check(source.GetProposedStorageConfig());
     }
     if (!dryRun) {
+        THashSet<TString> expected;
+        for (const auto& voter : voters.GetDisks()) {
+            expected.emplace(TStringBuilder() << "Validated" << target << voter.GetGuid());
+        }
+        while (confirmations) {
+            if (!expected.erase(TString(confirmations.NextTok('\n')))) {
+                ythrow yexception() << "Mismatched or duplicate --dry-run result in --confirm-voters";
+            }
+        }
+        if (!expected.empty()) {
+            ythrow yexception() << "Provide --confirm-voters with the --dry-run results from all stopped static group disks";
+        }
         StoreMetadata(path, recovered, mainKey, std::move(disk.Payload));
     }
-    return TStorageConfigMeta(config);
+    return result;
 }
 
 void CleanPDiskMetadata(const TString& path, const NPDisk::TMainKey& mainKey) {

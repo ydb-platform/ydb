@@ -358,10 +358,24 @@ namespace NKikimr::NStorage {
         if (request.HasStorageYAML() || request.HasSwitchDedicatedStorageSection() || request.GetDedicatedStorageSectionConfigMode()) {
             throw TExError() << UnsupportedStorageYaml;
         }
-        if (!request.HasYAML()) {
+        if (request.HasFromDisk()) {
+            const auto& staged = request.GetFromDisk();
+            if (!request.GetForce() || request.HasYAML() || !Self->CanForceReplace() || !Self->UsesConfigBallot(*Self->StorageConfig)) {
+                throw TExError() << "Staged Replace requires voting";
+            }
+            if (TStorageConfigMeta(*Self->StorageConfig) != staged.GetExpectedBase()) {
+                throw TExError() << "Staged Replace base is no longer current";
+            }
+            try {
+                NewYaml = NYamlConfig::DecompressYamlString(staged.GetCompressedYaml());
+            } catch (const std::exception& e) {
+                throw TExError() << "Invalid staged YAML: " << e.what();
+            }
+        } else if (!request.HasYAML()) {
             throw TExError() << "Missing main config YAML";
+        } else {
+            NewYaml = request.GetYAML();
         }
-        NewYaml = request.GetYAML();
         if (NewYaml == Self->MainConfigYaml) {
             if (!IsDryRun && Self->StorageConfig->GetGeneration()
                     && (Self->SelfManagementEnabled || IsDisablingDistconf(*Self->StorageConfig))) {

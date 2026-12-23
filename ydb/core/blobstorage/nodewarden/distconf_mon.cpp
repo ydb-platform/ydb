@@ -45,6 +45,9 @@ namespace NKikimr::NStorage {
                 if (!status.ok()) {
                     return FinishWithError("failed to parse JSON");
                 }
+                if (ev->Record.GetReplaceStorageConfig().HasFromDisk()) {
+                    return FinishWithError("FromDisk is only for local PDisk metadata");
+                }
                 if ((ev->Record.HasChangeDataCenterState() || ev->Record.GetReplaceStorageConfig().GetForce())
                         && !IsAdministrator(AppData(), Event->Get()->UserToken)) {
                     Send(Event->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(NMonitoring::HTTPFORBIDDEN, Event->Get()->SubRequestId,

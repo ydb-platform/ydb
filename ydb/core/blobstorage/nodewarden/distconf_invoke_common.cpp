@@ -915,7 +915,7 @@ namespace NKikimr::NStorage {
                     AUDIT_PART("reason", TString(), false)
                     AUDIT_PART("operation", "REPLACE CONFIG")
                     AUDIT_PART("old_config", Self->MainConfigYaml)
-                    AUDIT_PART("new_config", replaceConfig.GetYAML())
+                    AUDIT_PART("new_config", NewYaml)
                 );
             }
         }
@@ -1474,7 +1474,9 @@ namespace NKikimr::NStorage {
         if (const auto* op = std::get_if<TInvokeExternalOperation>(&Query)) {
             if (op->Command.HasReplaceStorageConfig()) {
                 const auto& request = op->Command.GetReplaceStorageConfig();
-                return request.GetForce() && !request.GetDryRun() && Self->CanForceReplace() ? EKind::ForcedReplace : EKind::ConfigUpdate;
+                const bool force = request.GetForce() && !request.GetDryRun() && Self->CanForceReplace()
+                    && (!request.HasFromDisk() || TStorageConfigMeta(*Self->StorageConfig) == request.GetFromDisk().GetExpectedBase());
+                return force ? EKind::ForcedReplace : EKind::ConfigUpdate;
             }
             if (op->Command.HasChangeDataCenterState() && CanPrioritizeDataCenterChange(op->Command.GetChangeDataCenterState())) {
                 return EKind::DataCenterFailover;

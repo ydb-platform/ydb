@@ -1,7 +1,6 @@
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_tools.h>
 #include <ydb/core/blobstorage/pdisk/metadata/blobstorage_pdisk_metadata.h>
 #include <ydb/core/util/random.h>
-#include <util/string/hex.h>
 #include <ydb/public/lib/ydb_cli/common/colors.h>
 #include "cli.h"
 #include "cli_cmds.h"
@@ -445,6 +444,7 @@ public:
     TString JsonFile;
     TString CommittedYamlPath;
     TString ProposedYamlPath;
+    TString ConfirmVotersPath;
     TVector<NPDisk::TKey> MainKeyTmp;
     NPDisk::TMainKey MainKey;
     bool ClearProposed = false;
@@ -461,13 +461,18 @@ public:
         config.Opts->AddLongOption("from-json", "Read TPDiskMetadataRecord from JSON file")
             .Optional().RequiredArgument("PATH").StoreResult(&JsonFile);
         config.Opts->AddLongOption("committed-yaml",
-            "YAML file for CommittedStorageConfig.ConfigComposite. With voting enabled, stop and isolate the cluster first. "
+            "YAML file for CommittedStorageConfig.ConfigComposite. With voting enabled, stop and isolate all static group "
+            "voters together. Keep them stopped until every disk has been updated and verified. "
             "Recovery requires stable voting membership and no pending switch to or from voting. "
             "Use the same unedited dump and corrected YAML on every static group disk. The new generation follows the "
             "highest commit or proposal in the dump. This discards accepted changes, including potentially acknowledged "
-            "updates. Compare --dry-run fingerprints on all voters before writing and verify every disk before restarting")
+            "updates. Collect --dry-run output from every voter for --confirm-voters")
             .Optional().RequiredArgument("PATH").StoreResult(&CommittedYamlPath);
-        config.Opts->AddLongOption("proposed-yaml", "YAML file for ProposedStorageConfig.ConfigComposite")
+        config.Opts->AddLongOption("confirm-voters", "File containing one --dry-run output line per voter for --committed-yaml")
+            .Optional().RequiredArgument("PATH").StoreResult(&ConfirmVotersPath);
+        config.Opts->AddLongOption("proposed-yaml",
+            "YAML file for ProposedStorageConfig.ConfigComposite. With voting enabled, stage a forced Replace on one "
+            "stopped voter using its own dump. On restart the root must still have the same base and obtain quorum")
             .Optional().RequiredArgument("PATH").StoreResult(&ProposedYamlPath);
         config.Opts->AddLongOption("clear-proposed", "Clear ProposedStorageConfig before writing")
             .Optional().StoreTrue(&ClearProposed);
@@ -519,16 +524,22 @@ public:
             return EXIT_FAILURE;
         }
 
-        if (NStorage::IsVotingConfig(rec.GetCommittedStorageConfig()) && !CommittedYamlPath.empty()) {
-            if (!ProposedYamlPath.empty() || ClearProposed || AutoPrev) {
-                Cerr << "Voting recovery requires --committed-yaml without other metadata edits" << Endl;
+        const bool voting = NStorage::IsVotingConfig(rec.GetCommittedStorageConfig());
+        if (!ConfirmVotersPath.empty() && (!voting || CommittedYamlPath.empty() || DryRun)) {
+            Cerr << "--confirm-voters is only for writing --committed-yaml in voting mode" << Endl;
+            return EXIT_FAILURE;
+        }
+        if (voting && (!CommittedYamlPath.empty() || !ProposedYamlPath.empty())) {
+            if ((!CommittedYamlPath.empty() && !ProposedYamlPath.empty()) || ClearProposed || AutoPrev) {
+                Cerr << "Choose --proposed-yaml or --committed-yaml without other metadata edits" << Endl;
                 return EXIT_FAILURE;
             }
             try {
-                const auto meta = NPDisk::RecoverPDiskMetadata(Path, rec, MainKey,
-                    TUnbufferedFileInput(CommittedYamlPath).ReadAll(), DryRun);
-                Cout << (DryRun ? "Validated" : "Stored") << " generation " << meta.GetGeneration()
-                     << " fingerprint " << HexEncode(meta.GetFingerprint()) << Endl;
+                const bool propose = !ProposedYamlPath.empty();
+                const auto mode = propose ? NPDisk::ERecoveryMode::Propose : NPDisk::ERecoveryMode::Commit;
+                const auto yaml = TUnbufferedFileInput(propose ? ProposedYamlPath : CommittedYamlPath).ReadAll();
+                const auto confirmations = ConfirmVotersPath.empty() ? TString() : TUnbufferedFileInput(ConfirmVotersPath).ReadAll();
+                Cout << NPDisk::RecoverPDiskMetadata(Path, rec, MainKey, yaml, mode, DryRun, confirmations) << Endl;
                 return EXIT_SUCCESS;
             } catch (const std::exception& ex) {
                 Cerr << ex.what() << Endl;
@@ -536,7 +547,7 @@ public:
             }
         }
         if (DryRun) {
-            Cerr << "--dry-run requires a voting metadata dump and --committed-yaml" << Endl;
+            Cerr << "--dry-run requires a voting metadata dump and --proposed-yaml or --committed-yaml" << Endl;
             return EXIT_FAILURE;
         }
 

@@ -585,6 +585,9 @@ namespace NKikimr::NStorage {
     void CheckDistconfRecoveryYaml(const TString& yaml, const NKikimrConfig::TAppConfig& appConfig,
             const NKikimrBlobStorage::TStorageConfig& base, bool allowUnknownFields) {
         const auto check = [&](const NKikimrConfig::TAppConfig& app) {
+            if (app.HasBridgeConfig()) {
+                ythrow yexception() << "Cannot configure a bridge during configuration recovery";
+            }
             if (app.GetNameserviceConfig().GetClusterUUID() != base.GetClusterUUID()) {
                 ythrow yexception() << "Cannot change the cluster UUID during configuration recovery";
             }
@@ -599,7 +602,7 @@ namespace NKikimr::NStorage {
         check(appConfig);
         auto doc = NFyaml::TDocument::Parse(yaml);
         doc.Resolve();
-        NYamlConfig::EnumerateDistinctProjections(doc, {"/feature_flags", "/self_management_config", "/nameservice_config"},
+        NYamlConfig::EnumerateDistinctProjections(doc, {"/feature_flags", "/self_management_config", "/nameservice_config", "/bridge_config"},
             [&](NFyaml::TNodeRef config) { check(NYamlConfig::YamlToProto(config, true, false)); });
         if (doc.Root().Map().Has("selector_config")) {
             TSimpleSharedPtr<NYamlConfig::TBasicUnknownFieldsCollector> unknown =

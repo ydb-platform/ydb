@@ -14,8 +14,10 @@ std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> ReadPDiskMetadata(const 
 void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMetadataRecord& record, const TMainKey& mainKey,
     bool committedConfigModified = false);
 
-NKikimrBlobStorage::TStorageConfigMeta RecoverPDiskMetadata(const TString& path,
-    const NKikimrBlobStorage::TPDiskMetadataRecord& source, const TMainKey& mainKey, const TString& yaml, bool dryRun);
+enum class ERecoveryMode { Propose, Commit };
+
+TString RecoverPDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMetadataRecord& source,
+    const TMainKey& mainKey, const TString& yaml, ERecoveryMode mode, bool dryRun, TStringBuf confirmations);
 
 void CleanPDiskMetadata(const TString& path, const TMainKey& mainKey);
 

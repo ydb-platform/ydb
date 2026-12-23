@@ -25,6 +25,7 @@
 #include <ydb/library/pdisk_io/sector_map.h>
 #include <ydb/library/testlib/helpers.h>
 
+#include <ydb/library/yaml_config/yaml_config_compress.h>
 #include <ydb/library/yaml_config/yaml_config_parser.h>
 #include <google/protobuf/text_format.h>
 #include <library/cpp/streams/zstd/zstd.h>
@@ -7722,6 +7723,42 @@ selector_config: []
         UNIT_ASSERT(replaced && missed && result.GetFresh());
         UNIT_ASSERT_VALUES_EQUAL(result.GetConfig().GetFingerprint(), child.GetFingerprint());
         CheckDurableConfigConverges(fixture, child);
+    }
+
+    Y_UNIT_TEST_TWIN(ForcedReplaceFromDiskRejectsStaleBase, recoverAccepted) {
+        TCommitConfirmationFixture fixture;
+        fixture.UseMirror3dcGroup(3, true);
+        auto expected = fixture.Config;
+        if (recoverAccepted) {
+            expected = MakeNextConfig(fixture.Config);
+            NKikimrBlobStorage::TConfigBallot ballot;
+            ballot.SetRound(1);
+            ActorIdToProto(TActorId(2, 0, 256, 1), ballot.MutableRootId());
+            for (ui32 node : {2, 3}) {
+                UNIT_ASSERT(NStorage::ApplyConfigBallot(fixture.Metadata(node), ballot, nullptr));
+                UNIT_ASSERT(NStorage::ApplyConfigBallot(fixture.Metadata(node), ballot, &expected));
+            }
+        }
+        fixture.Start();
+        auto request = fixture.MakeReplaceRequest(0, "mirror-3-dc");
+        auto* replace = request->Record.MutableReplaceStorageConfig();
+        replace->SetForce(true);
+        auto* staged = replace->MutableFromDisk();
+        staged->SetCompressedYaml(NYamlConfig::CompressYamlString(replace->GetYAML()));
+        replace->ClearYAML();
+        *staged->MutableExpectedBase() = NStorage::TStorageConfigMeta(fixture.Config);
+        if (!recoverAccepted) {
+            staged->MutableExpectedBase()->SetFingerprint("other");
+        }
+        auto& runtime = fixture.Runtime;
+        const auto root = fixture.Root();
+        const auto edge = runtime.AllocateEdgeActor(root.NodeId());
+        runtime.Send(IEventHandle::Create(root, edge, request.release()), root.NodeId());
+        const auto response = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(edge);
+        const auto& result = response->Get()->Record;
+        UNIT_ASSERT_C(result.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::ERROR, result.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetErrorReason(), "no longer current");
+        CheckDurableConfigConverges(fixture, expected);
     }
 
     Y_UNIT_TEST(ReplaceAloneDoesNotReadmitAnErasedVotingDisk) {

@@ -15,26 +15,37 @@ VERSION(8.5.0)
 
 ORIGINAL_SOURCE(https://github.com/curl/curl/releases/download/curl-8_5_0/curl-8.5.0.tar.bz2)
 
+INCLUDE(../openssl/variant.ya.inc)
+
 PEERDIR(
     contrib/libs/brotli/c/dec
     contrib/libs/brotli/c/enc
     contrib/libs/libc_compat
     contrib/libs/libssh2
     contrib/libs/nghttp2
-    contrib/libs/nghttp3
-    contrib/libs/ngtcp2
-    contrib/libs/ngtcp2/crypto/quictls
     contrib/libs/openssl
     contrib/libs/zlib
     contrib/libs/zstd
 )
+
+IF (OPENSSL_VARIANT == quictls)
+    PEERDIR(
+        contrib/libs/nghttp3
+        contrib/libs/ngtcp2
+        contrib/libs/ngtcp2/crypto/quictls
+    )
+ELSE()
+    CFLAGS(GLOBAL -DARCADIA_CURL_DISABLE_HTTP3)
+ENDIF()
 
 ADDINCL(
     GLOBAL contrib/libs/curl/include
     contrib/libs/c-ares/include
     contrib/libs/curl/lib
     contrib/libs/libssh2/include
+    contrib/libs/nghttp3/lib/includes
     contrib/libs/ngtcp2/crypto/includes
+    contrib/libs/ngtcp2/lib/includes
     contrib/libs/zstd/include
 )
 

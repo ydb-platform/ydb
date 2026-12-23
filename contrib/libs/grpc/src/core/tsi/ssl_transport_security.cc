@@ -770,7 +770,7 @@ static tsi_result ssl_ctx_load_verification_certs(SSL_CTX* context,
 }
 
 // Populates the SSL context with a private key and a cert chain, and sets the
-// cipher list and the ephemeral ECDH key.
+// cipher list and the allowed key exchange groups.
 static tsi_result populate_ssl_context(
     SSL_CTX* context, const tsi_ssl_pem_key_cert_pair* key_cert_pair,
     const char* cipher_list) {
@@ -798,6 +798,20 @@ static tsi_result populate_ssl_context(
     gpr_log(GPR_ERROR, "Invalid cipher list: %s.", cipher_list);
     return TSI_INVALID_ARGUMENT;
   }
+#if OPENSSL_VERSION_NUMBER >= 0x10101000 && !defined(LIBRESSL_VERSION_NUMBER)
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+  // OpenSSL 3.5 uses '/' to prefer hybrid groups over classical fallback.
+  static constexpr char kGroups[] =
+      "SecP384r1MLKEM1024:X25519MLKEM768/P-256:P-384";
+#else
+  static constexpr char kGroups[] = "P-256:P-384";
+#endif
+  if (!SSL_CTX_set1_groups_list(context, kGroups)) {
+    grpc_core::LogSslErrorStack();
+    gpr_log(GPR_ERROR, "Could not set TLS groups: %s.", kGroups);
+    return TSI_INTERNAL_ERROR;
+  }
+#else
   {
     EC_KEY* ecdh = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
     if (!SSL_CTX_set_tmp_ecdh(context, ecdh)) {
@@ -808,6 +822,7 @@ static tsi_result populate_ssl_context(
     SSL_CTX_set_options(context, SSL_OP_SINGLE_ECDH_USE);
     EC_KEY_free(ecdh);
   }
+#endif
   return TSI_OK;
 }
 
@@ -2185,15 +2200,6 @@ tsi_result tsi_create_ssl_server_handshaker_factory_with_options(
                                     &options->pem_key_cert_pairs[i],
                                     options->cipher_suites);
       if (result != TSI_OK) break;
-
-#if OPENSSL_VERSION_NUMBER >= 0x10101000 && !defined(LIBRESSL_VERSION_NUMBER)
-      if (!SSL_CTX_set1_groups_list(impl->ssl_contexts[i], "P-256:P-384")) {
-        grpc_core::LogSslErrorStack();
-        gpr_log(GPR_ERROR, "Could not set server TLS groups.");
-        result = TSI_INTERNAL_ERROR;
-        break;
-      }
-#endif
 
       // TODO(elessar): Provide ability to disable session ticket keys.
 

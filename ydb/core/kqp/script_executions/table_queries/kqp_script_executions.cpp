@@ -3022,8 +3022,8 @@ private:
         if (operationStatus && !finalizationStatus) {
             // Script execution operation was finished, and there is not finalization stage or finalization finished
 
-            if (!HasRetryPolicy) {
-                // No retries is planned for script execution => considered as finalized
+            if (!HasRetryPolicy || (RunnerCancellationAccepted.has_value() && !ev->Get()->WaitRetry)) {
+                // After a runner response, a finished execution without a retry lease needs no further cancellation.
                 return ReplyAlreadyStopped();
             }
 
@@ -3159,6 +3159,13 @@ private:
                 return ReplyNotFound();
             }
 
+            if (HasRetryPolicy) {
+                // The runner may have accepted cancellation after sending a retryable finalization request.
+                // Verify the persisted operation state before acknowledging cancellation to the caller.
+                RunnerCancellationAccepted = RunnerCancellationAccepted.value_or(false) || !alreadyFinished;
+                return ScheduleRetryOrReply(status, NYql::TIssues{}, /* immediate */ true);
+            }
+
             if (alreadyFinished) {
                 return ReplyAlreadyStopped();
             }
@@ -3287,6 +3294,9 @@ private:
             return;
         }
 
+        if (status == Ydb::StatusIds::SUCCESS) {
+            return Reply(Ydb::StatusIds::ABORTED, AddRootIssue("Script execution cancellation retry limit exceeded", issues));
+        }
         Reply(status, issues);
     }
 
@@ -3303,6 +3313,9 @@ private:
     }
 
     void ReplyAlreadyStopped() {
+        if (RunnerCancellationAccepted.value_or(false)) {
+            return Reply(Ydb::StatusIds::SUCCESS);
+        }
         YDB_LOG_WARN("[ScriptExecutions] Script execution operation is already finished",
             {"logPrefix", LogPrefix()});
         return Reply(Request->Get()->Settings.FailOnAlreadyStopped ? Ydb::StatusIds::PRECONDITION_FAILED : Ydb::StatusIds::SUCCESS,
@@ -3339,6 +3352,7 @@ private:
     TActorId RunScriptActor;
     bool EntryExists = true;
     bool HasRetryPolicy = false;
+    std::optional<bool> RunnerCancellationAccepted;
     ui64 CancellationCookie = 0;
     TMaybe<ui32> SubscribedOnSession;
     TRetryPolicy::IRetryState::TPtr RetryState;

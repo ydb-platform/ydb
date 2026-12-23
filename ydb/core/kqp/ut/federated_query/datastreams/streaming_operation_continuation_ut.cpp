@@ -2132,7 +2132,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
     }
 
     Y_UNIT_TEST(AlterDuringRetryableScriptFinalization) {
-        TContinuationTest f;
+        TContinuationTest f(/* initializeMetadata */ false);
         f.Runtime.SetFastSimulatedTime(false);
         f.Exec(f.CreateQuery());
 

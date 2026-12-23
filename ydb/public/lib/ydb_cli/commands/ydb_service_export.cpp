@@ -3,7 +3,6 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 #include <ydb/public/lib/ydb_cli/common/exclude_item.h>
-#include <ydb/public/lib/ydb_cli/common/sys.h>
 #include <ydb/public/lib/ydb_cli/common/normalize_path.h>
 #include <ydb/public/lib/ydb_cli/common/print_operation.h>
 #include <ydb/public/lib/ydb_cli/common/recursive_list.h>
@@ -84,24 +83,6 @@ namespace {
         });
     }
 
-    bool IsExportableDirectory(TStringBuf path, TStringBuf database) {
-        if (path == database || path == ".") {
-            return false;
-        }
-        // An explicitly listed subtree may start below a reserved component
-        // which RecursiveList never visited. Keep its independently selected leaves.
-        TStringBuf relative = path;
-        if (relative.SkipPrefix(database) && relative.SkipPrefix("/")) {
-            path = relative;
-        }
-        while (path) {
-            if (IsInternalName(path.NextTok('/'))) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     TString RelativeExportSource(TStringBuf source, TStringBuf sourceRoot) {
         while (sourceRoot.ChopSuffix("/")) {
         }
@@ -139,8 +120,7 @@ namespace {
                 using EType = NScheme::ESchemeEntryType;
                 // Keep the CLI's existing leaf selection. A recursive listing must
                 // not turn additional, disabled object types into required items.
-                return FilterLegacyExportItems(entry)
-                    || (entry.Type == EType::Directory && !IsInternalDir(entry));
+                return FilterLegacyExportItems(entry) || entry.Type == EType::Directory;
             });
             listSettings.ListDirectorySettings_.Header({{YDB_CLIENT_CAPABILITIES, YDB_CLIENT_CAPABILITY_EXPLICIT_EXPORT_ITEMS}});
         }
@@ -174,8 +154,9 @@ namespace {
         }
 
         for (const auto& entry : listing.Entries) {
-            if (entry.Type == NScheme::ESchemeEntryType::Directory
-                && !IsExportableDirectory(entry.Name, database)) {
+            // Only the server knows whether a logical path resolves below
+            // an internal directory. Do not reject aliases by their spelling.
+            if (entry.Type == NScheme::ESchemeEntryType::Directory && (entry.Name == database || entry.Name == ".")) {
                 continue;
             }
             typename TSettings::TItem expanded{.Src = entry.Name, .Dst = {}};

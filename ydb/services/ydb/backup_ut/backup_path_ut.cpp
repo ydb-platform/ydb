@@ -3073,13 +3073,22 @@ Y_UNIT_TEST_SUITE_F(BackupPathTest, TBackupPathTestFixture) {
     Y_UNIT_TEST(ExportEmptyDirectories) {
         ExportEmptyDirectoriesImpl<NExport::TExportToS3Settings>(*this);
     }
-    Y_UNIT_TEST(DirectoryExportKeepsTablesUnderNestedExportPrefix) {
+    Y_UNIT_TEST_TWIN(DirectoryExportKeepsTablesUnderNestedExportPrefix, Explicit) {
         Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableDirectoryExport(true);
         const auto created = YdbQueryClient().ExecuteQuery(
             "CREATE TABLE `/Root/app/export-reports/annual/orders` (key Uint32, PRIMARY KEY (key))",
             NQuery::TTxControl::NoTx()).GetValueSync();
         UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
-        WaitOpSuccess(YdbExportClient().ExportToS3(MakeExportSettings("/Root/app", "Prefix")).GetValueSync());
+        auto settings = MakeExportSettings("/Root/app", "Prefix");
+        if (Explicit) {
+            const TString root = "/Root/app/export-reports/annual";
+            settings.ExplicitItems(true);
+            settings.AppendItem({.Src = root});
+            settings.AppendItem({.Src = root + "/orders"});
+            settings.ExpectedTypes({{root, NYdb::NScheme::ESchemeEntryType::Directory}});
+        }
+        WaitOpSuccess(YdbExportClient().ExportToS3(settings).GetValueSync());
+        UNIT_ASSERT(!GetS3Data().contains("/test_bucket/Prefix/export-reports/annual/metadata.json"));
         UNIT_ASSERT(GetS3Data().contains("/test_bucket/Prefix/export-reports/annual/orders/scheme.pb"));
     }
 

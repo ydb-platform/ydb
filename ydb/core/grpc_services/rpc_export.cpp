@@ -537,7 +537,13 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                     }
                 }
                 if (!IsItemSupportedInExport(entry)) {
-                    if (!ExplicitItems && IsLikeDirectory(kind)) {
+                    // A client listing can contain a directory below a reserved
+                    // component. Classify it after rewriting path aliases and
+                    // keep any explicitly selected tables below it.
+                    const bool listedDirectory = ExplicitItems && it->second.ExpectedType == Ydb::Scheme::Entry::DIRECTORY
+                        && kind == NSchemeCache::TSchemeCacheNavigate::KindPath && entry.Self
+                        && entry.Self->Info.GetPathType() == NKikimrSchemeOp::EPathTypeDir;
+                    if ((!ExplicitItems && IsLikeDirectory(kind)) || listedDirectory) {
                         ExportItems.erase(it);
                     } else {
                         return this->Reply(StatusIds::UNSUPPORTED, TIssuesIds::DEFAULT_ERROR, TStringBuilder() << "Item \""

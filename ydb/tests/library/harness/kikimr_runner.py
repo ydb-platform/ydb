@@ -16,7 +16,6 @@ from six.moves.queue import Queue
 
 import yatest
 
-from ydb.tests.library.common.msgbus_types import MessageBusStatus
 from ydb.tests.library.common.wait_for import wait_for
 from ydb.tests.library.common.types import FailDomainType
 from . import daemon
@@ -25,7 +24,6 @@ from . import kikimr_node_interface
 from . import kikimr_cluster_interface
 from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
 import ydb.core.protos.blobstorage_config_pb2 as bs
-from ydb.core.protos import flat_tx_scheme_pb2
 from ydb.tests.library.predicates.blobstorage import blobstorage_controller_has_started_on_some_node
 from ydb.tests.library.clients.kikimr_config_client import config_client_factory
 from ydb.tests.library.clients.kikimr_monitoring import KikimrMonitor
@@ -705,7 +703,7 @@ class KiKiMR(kikimr_cluster_interface.KiKiMRClusterInterface):
 
         if len(pools) > 0:
             logger.info("Binding storage pools to domain %s: %s", self.domain_name, pools)
-            self._bind_storage_pools(pools, root_token, timeout_seconds)
+            self.client.bind_storage_pools(self.domain_name, pools, token=root_token, timeout_seconds=timeout_seconds)
             default_pool_name = list(pools.keys())[0]
         else:
             default_pool_name = ""
@@ -715,25 +713,6 @@ class KiKiMR(kikimr_cluster_interface.KiKiMRClusterInterface):
 
         if bs_needed:
             self.client.add_config_item(read_binary(__name__, "resources/default_profile.txt"), token=root_token)
-
-    def _bind_storage_pools(self, pools, token, timeout_seconds):
-        deadline = time.time() + timeout_seconds
-        self.client.bind_storage_pools(self.domain_name, pools, token=token, timeout_seconds=timeout_seconds)
-        # Completion notification alone does not tell us which pools the domain exposes.
-        path = '/' + self.domain_name
-        while True:
-            response = self.client.describe(path, token or '')
-            if response.Status == MessageBusStatus.MSTATUS_OK:
-                actual = {p.Name: p.Kind for p in response.PathDescription.DomainDescription.StoragePools}
-                if all(actual.get(name) == kind for name, kind in pools.items()):
-                    return
-            elif response.SchemeStatus == flat_tx_scheme_pb2.StatusNotAvailable:
-                actual = response.ErrorReason
-            else:
-                raise RuntimeError("Cannot describe %s after binding storage pools: %s" % (path, response.ErrorReason))
-            if time.time() >= deadline:
-                raise RuntimeError("Storage pools for %s: expected %s, got %s" % (path, pools, actual))
-            time.sleep(0.5)
 
     def __run_node(self, node_id):
         """

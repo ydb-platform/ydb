@@ -5,6 +5,7 @@ import os
 
 from ydb.tests.library.common.msgbus_types import MessageBusStatus
 from ydb.tests.library.common.protobuf_ss import TSchemeOperationStatus
+from ydb.tests.library.common.wait_for import wait_for
 
 import grpc
 import six
@@ -197,34 +198,39 @@ class KiKiMRMessageBusClient(object):
         domain_description.Name = domain_name
         for name, kind in spools.items():
             domain_description.StoragePools.add(Name=name, Kind=kind)
-        # Scheme cache can reject the proposal while the root SchemeShard is starting.
-        # Once accepted, only poll the original transaction, even if a poll times out.
-        deadline = time.time() + timeout_seconds
-        delay = 0.1
-        tx = None
-        while True:
-            if tx is None:
-                response = self.invoke(request, 'SchemeOperation')
-                if response.Status == MessageBusStatus.MSTATUS_INPROGRESS:
-                    tx = FlatTxId.from_response(response)
-                    if not tx.tx_id or not tx.schemeshard_tablet_id:
-                        raise RuntimeError("Missing storage pool transaction IDs for /%s: %s" % (domain_name, response))
-                    continue
-                retry = (response.Status == MessageBusStatus.MSTATUS_ERROR
-                         and response.SchemeStatus == flat_tx_scheme_pb2.StatusNotAvailable)
-            else:
-                # Keep the server-side poll shorter than the default 10s gRPC timeout.
-                response = self.flat_transaction_status(tx.tx_id, tx.schemeshard_tablet_id, timeout=5, token=token)
-                retry = response.Status in (MessageBusStatus.MSTATUS_INPROGRESS, MessageBusStatus.MSTATUS_TIMEOUT)
 
-            if response.Status == MessageBusStatus.MSTATUS_OK:
-                return response
-            if not retry:
-                raise RuntimeError("Cannot bind storage pools to /%s: %s" % (domain_name, response))
-            if time.time() + delay >= deadline:
-                raise RuntimeError("Timed out binding storage pools to /%s (tx=%s): %s" % (domain_name, tx, response))
-            time.sleep(delay)
-            delay = min(delay * 2, 2)
+        deadline = time.time() + timeout_seconds
+        response = self.invoke(request, 'SchemeOperation')
+        while (response.Status == MessageBusStatus.MSTATUS_ERROR
+               and response.SchemeStatus == flat_tx_scheme_pb2.StatusNotAvailable
+               and time.time() < deadline):
+            time.sleep(0.5)
+            response = self.invoke(request, 'SchemeOperation')
+
+        # Once accepted, only poll the original transaction.
+        if response.Status == MessageBusStatus.MSTATUS_INPROGRESS:
+            tx = FlatTxId.from_response(response)
+            if not tx.tx_id or not tx.schemeshard_tablet_id:
+                raise RuntimeError("Missing storage pool transaction IDs for /%s: %s" % (domain_name, response))
+            while time.time() < deadline:
+                response = self.flat_transaction_status(tx.tx_id, tx.schemeshard_tablet_id, timeout=5, token=token)
+                if response.Status not in (MessageBusStatus.MSTATUS_INPROGRESS, MessageBusStatus.MSTATUS_TIMEOUT):
+                    break
+        if response.Status != MessageBusStatus.MSTATUS_OK:
+            raise RuntimeError("Cannot bind storage pools to /%s: %s" % (domain_name, response))
+
+        def pools_ready():
+            result = self.describe('/' + domain_name, token or '')
+            if result.SchemeStatus == flat_tx_scheme_pb2.StatusNotAvailable:
+                return False
+            if result.Status != MessageBusStatus.MSTATUS_OK:
+                raise RuntimeError("Cannot describe /%s: %s" % (domain_name, result.ErrorReason))
+            actual = {p.Name: p.Kind for p in result.PathDescription.DomainDescription.StoragePools}
+            return all(actual.get(name) == kind for name, kind in spools.items())
+
+        if not wait_for(pools_ready, timeout_seconds=deadline - time.time()):
+            raise RuntimeError("Storage pools missing or mismatched for /%s: %s" % (domain_name, spools))
+        return response
 
     def flat_transaction_status(self, tx_id, tablet_id, timeout=120, token=None):
         request = msgbus.TSchemeOperationStatus()

@@ -56,6 +56,7 @@ Y_UNIT_TEST_SUITE(TSkipperConfiguration) {
             "timing: {state_poll_interval_seconds: 1, read_timeout_seconds: 5, round_interval_seconds: 10, "
             "selfcheck_operation_timeout_seconds: 12, evidence_ttl_seconds: 30, confirm_seconds: 20}\n"));
         UNIT_ASSERT_VALUES_EQUAL(config.Timing.ReadTimeout, TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(config.Timing.RoundInterval, TDuration::Seconds(10));
         UNIT_ASSERT_VALUES_EQUAL(config.Timing.SelfCheckClientTimeout, TDuration::Seconds(14));
         UNIT_ASSERT_VALUES_EQUAL(config.Timing.EvidenceTtl, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(config.Timing.Confirm, TDuration::Seconds(20));

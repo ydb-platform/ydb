@@ -26,7 +26,7 @@ TTxReassignTablets::TTxReassignTablets(TEvReassignTablets::TEvCreateRequest::TPt
 }
 
 bool TTxReassignTablets::TTabletFilter::operator()(const TLeaderTabletInfo* tablet) const {
-    if (!tablet->CanParticipateInReassign()) {
+    if (tablet->IsDeleting()) {
         return false;
     }
     if (auto* tabletId = std::get_if<TTabletId>(&TabletId); tabletId && *tabletId != tablet->Id) {

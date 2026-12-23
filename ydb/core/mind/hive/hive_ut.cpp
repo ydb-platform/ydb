@@ -13101,7 +13101,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         const ui64 stopped = test.Tablets.front();
         SendStopTablet(runtime, test.HiveTablet, stopped, 0);
         const auto before = test.Json(TStringBuilder() << "page=TabletInfo&tablet=" << stopped);
-        UNIT_ASSERT(test.Json(TStringBuilder() << "page=FindTablet&tablet=" << stopped).GetArraySafe().empty());
+        const auto found = test.Json(TStringBuilder() << "page=FindTablet&tablet=" << stopped);
+        UNIT_ASSERT_VALUES_EQUAL(found.GetArraySafe().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(found[0]["tabletId"].GetString(), ToString(stopped));
         ui32 completed = 0;
         auto observer = runtime.AddObserver<NHive::TEvPrivate::TEvRestartComplete>([&](const auto&) {
             ++completed;
@@ -13111,7 +13113,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         request->Record.SetMaxInFlight(1);
         runtime.SendToPipe(test.HiveTablet, test.Sender, request.release(), 0, GetPipeConfigWithRetries());
         const auto job = runtime.GrabEdgeEventRethrow<NHive::TEvReassignTablets::TEvCreateResponse>(test.Sender)->Get()->Record;
-        UNIT_ASSERT_VALUES_EQUAL(job.GetSelectedTablets(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(job.GetSelectedTablets(), 3);
         const auto get = [&] {
             runtime.SendToPipe(test.HiveTablet, test.Sender,
                 new NHive::TEvReassignTablets::TEvGetRequest(job.GetReassignId(), job.GetHiveGeneration()),

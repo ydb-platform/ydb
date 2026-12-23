@@ -455,9 +455,9 @@ TIntrusivePtr<IOperator> ConvertOptimizedTree(
             res->Props.JoinAlgo = join->JoinAlgo;
         }
 
-        if (join->JoinAlgo == NKikimr::NKqp::EJoinAlgoType::GraceJoin) {
-            res->Props.LeftShuffleBy = ConvertCBOColumnsToRBO(join->ShuffleLeftSideBy);
-            res->Props.RightShuffleBy = ConvertCBOColumnsToRBO(join->ShuffleRightSideBy);
+        if (join->JoinAlgo == EJoinAlgoType::GraceJoin || join->JoinAlgo == EJoinAlgoType::ReverseBlockJoin) {
+            res->LeftShuffleBy = ConvertCBOColumnsToRBO(join->ShuffleLeftSideBy);
+            res->RightShuffleBy = ConvertCBOColumnsToRBO(join->ShuffleRightSideBy);
         }
         if (!join->PostJoinConditions.empty()) {
             TVector<TExpression> predicates;

@@ -249,7 +249,7 @@ size_t UpdateMapFromBlocks(std::unordered_map<std::string, std::vector<ui64>>& m
         valueDatums.push_back(TArrowBlock::From(values[keyWidth + i]).GetDatum().array_as<arrow::UInt64Array>());
     }
 
-    const int64_t numRows = keyArrays.empty() ? 0 : keyArrays[0]->length();
+    const int64_t numRows = valueDatums.front()->length();
 
     for (int64_t i = 0; i < numRows; ++i) {
         std::string gluedKey;
@@ -2886,6 +2886,84 @@ Y_UNIT_TEST_SUITE(TDqHashCombineTest) {
             RunDqAggregateWideTest<UseLLVM, false>(setup, UseFlow, [](TComputationContext& ctx, std::vector<TType*>& columnTypes, ui32 keyWidth, auto& refMap) {
                 return new TWideKVStream(ctx, 1, 1, columnTypes, keyWidth, refMap);
             });
+        }
+    }
+
+    Y_UNIT_TEST_QUAD(TestKeylessAggregation, UseLLVM, UseFlow) {
+        for (const bool isAggregator : {false, true}) {
+            for (const bool blocks : {false, true}) {
+                for (const size_t rows : {0, 1, 47}) {
+                    TDqSetup<UseLLVM, true> setup(GetHashCombineNodeFactory());
+                    std::vector<TType*> types;
+                    auto graph = blocks ? BuildBlockGraph(setup, UseFlow, isAggregator, 1, types, 0)
+                                        : BuildWideGraph(setup, UseFlow, isAggregator, 1, types, 0);
+                    auto storage = std::make_shared<TPreallocatedSpillerFactory>(1_MB);
+                    auto& ctx = graph->GetContext();
+                    ctx.SpillerFactory = storage;
+                    TWideStream::TRefMap expected, actual;
+                    NUdf::TUnboxedValue input;
+                    if (blocks) {
+                        input = NUdf::TUnboxedValuePod(new TBlockKVStream(ctx, rows, 1, 7, types, 0, expected));
+                    } else {
+                        input = NUdf::TUnboxedValuePod(new TWideKVStream(ctx, rows, 1, types, 0, expected,
+                            [](size_t row, bool& yield) { yield = row == 3; }));
+                    }
+                    graph->GetEntryPoint(0, true)->SetValue(ctx, std::move(input));
+                    setup.Alloc.Ref().ForcefullySetMemoryYellowZone(true);
+                    const auto count = CollectStreamOutputs(graph->GetValue(), types.size() + blocks, 0, actual, blocks, false);
+                    setup.Alloc.Ref().ForcefullySetMemoryYellowZone(false);
+                    UNIT_ASSERT_VALUES_EQUAL(count, rows ? 1 : 0);
+                    AssertMapsEqual(expected, actual);
+                    UNIT_ASSERT(storage->GetCreatedSpillers().empty());
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST_QUAD(TestKeylessBlockCountRows, UseLLVM, UseFlow) {
+        constexpr ui64 heights[] = {0, 7, 0, (1ULL << 32) + 11};
+        for (const bool isAggregator : {false, true}) {
+            for (const bool empty : {false, true}) {
+                TDqSetup<UseLLVM> setup(GetHashCombineNodeFactory());
+                auto& pb = setup.GetDqProgramBuilder();
+                auto* height = pb.NewBlockType(pb.NewDataType(NUdf::TDataType<ui64>::Id), TBlockType::EShape::Scalar);
+                const auto source = TCallableBuilder(pb.GetTypeEnvironment(), "ExternalNode", pb.NewStreamType(pb.NewMultiType({height}))).Build();
+                TRuntimeNode input(source, false);
+                if (UseFlow) {
+                    input = pb.ToFlow(input, {});
+                }
+                auto root = GetOperatorNode(pb, isAggregator, false, 1_MB, input,
+                    [](TRuntimeNode::TList) -> TRuntimeNode::TList { return {}; },
+                    [&](TRuntimeNode::TList, TRuntimeNode::TList) -> TRuntimeNode::TList {
+                        const auto one = pb.template NewDataLiteral<ui64>(1);
+                        return {one, one};
+                    },
+                    [&](TRuntimeNode::TList, TRuntimeNode::TList, TRuntimeNode::TList state) -> TRuntimeNode::TList {
+                        return {pb.Increment(state[0]), pb.Increment(state[1])};
+                    },
+                    [&](TRuntimeNode::TList, TRuntimeNode::TList state) -> TRuntimeNode::TList {
+                        return {state[0], pb.NewOptional(state[1])};
+                    }, TDqNativeAggregationParams{1, {{"count_rows", "identity", {}, {0}, {0}}, {"count_rows", "just", {}, {1}, {1}}}});
+                if (UseFlow) {
+                    root = pb.FromFlow(root);
+                }
+                auto graph = setup.BuildGraph(pb.WideFromBlocks(root), {source});
+                auto& ctx = graph->GetContext();
+                graph->GetEntryPoint(0, true)->SetValue(ctx, NUdf::TUnboxedValuePod(
+                    new TGeneratedWideStream(empty ? 1 : std::size(heights), [&](size_t i) {
+                        return TGeneratedWideStream::TRow{ctx.HolderFactory.CreateArrowBlock(
+                            arrow::Datum(uint64_t(heights[i])), ctx.RuntimeSettings.DatumValidation.Get())};
+                    })));
+                auto stream = graph->GetValue();
+                NUdf::TUnboxedValue output[2];
+                if (!empty) {
+                    UNIT_ASSERT_VALUES_EQUAL(stream.WideFetch(output, 2), NUdf::EFetchStatus::Ok);
+                    for (const auto& value : output) {
+                        UNIT_ASSERT_VALUES_EQUAL(value.Get<ui64>(), (1ULL << 32) + 18);
+                    }
+                }
+                UNIT_ASSERT_VALUES_EQUAL(stream.WideFetch(output, 2), NUdf::EFetchStatus::Finish);
+            }
         }
     }
 

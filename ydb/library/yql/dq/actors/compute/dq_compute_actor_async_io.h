@@ -194,6 +194,13 @@ struct IDqComputeActorAsyncOutput {
 
     virtual i64 GetFreeSpace() const = 0;
 
+    // Hard limit on batch.RowCount() for the next unboxed SendData, independent
+    // of byte estimates and channel overcommit. Resume execution when space
+    // becomes available after returning zero.
+    virtual ui64 GetFreeRows() const {
+        return std::numeric_limits<ui64>::max();
+    }
+
     virtual const TDqAsyncStats& GetEgressStats() const = 0;
 
     // Sends data.

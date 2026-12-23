@@ -35,10 +35,11 @@ public:
     // grouping keys whose ID and global value provenance remain unchanged.
     TMappedIUs<ui32> HintRelations;
     ui32 ColumnsCount = 0;
-    // This is a descriptive fact: "this node's rows are physically partitioned by these columns".
-    // The per-side *requirement* ("shuffle this input by these keys for the parent join") is
-    // NOT stored here — it lives on TJoinOptimizerNode. It is propagated through renames, projections,
-    // joins and such. When it reaches leafs of a CBO Tree it's used to set the initial orderings.
+    // Ordered hash partitioning guaranteed for this operator's output. Empty
+    // means no partitioning is known. ComputeMetadata derives this from the
+    // current plan, including any shuffles that stage assignment will enforce.
+    // Parents and CBO can rely on it before stage assignment, whether or not
+    // a join has explicit LeftShuffleBy and RightShuffleBy requests.
     TOrderedIUs<> ShuffledByColumns;
 
     TString ToString(ui32 printOptions, const TInfoUnitRegistry& registry);

@@ -467,6 +467,50 @@ TVector<TString> GetReadStageOperators(const NJson::TJsonValue& node, const TStr
     return {};
 }
 
+TKikimrSettings MakeSharedReadSettings(bool channelSpilling) {
+    TKikimrSettings settings;
+    auto& config = *settings.AppConfig.MutableTableServiceConfig();
+    config.SetEnableNewRBO(true);
+    config.SetEnableFallbackOnRowTables(false);
+    config.SetEnableFallbackToYqlOptimizer(false);
+    config.SetDefaultCostBasedOptimizationLevel(0);
+    config.SetEnableKqpScanQuerySourceRead(true);
+    config.SetEnableQueryServiceSpilling(channelSpilling);
+    NKikimrKqp::TKqpSetting spilling;
+    spilling.SetName("_KqpEnableSpilling");
+    spilling.SetValue("true");
+    settings.SetKqpSettings({spilling});
+    return settings;
+}
+
+TCollectedStreamResult RunSharedReadScan(NYdb::NTable::TTableClient& db, const TString& query, const TString& expected) {
+    auto stream = db.StreamExecuteScanQuery(query,
+        TStreamExecScanQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Full)).GetValueSync();
+    auto result = CollectStreamResult(stream);
+    CompareYsonUnordered(expected, result.ResultSetYson, query);
+    return result;
+}
+
+void CheckStorageReads(const Ydb::TableStats::QueryStats& stats, ui64 rows, ui64 bytes, const TString& query) {
+    ui64 readRows = 0;
+    ui64 readBytes = 0;
+    for (const auto& phase : stats.query_phases()) {
+        for (const auto& table : phase.table_access()) {
+            readRows += table.reads().rows();
+            readBytes += table.reads().bytes();
+        }
+    }
+    UNIT_ASSERT_VALUES_EQUAL_C(readRows, rows, query);
+    UNIT_ASSERT_VALUES_EQUAL_C(readBytes, bytes, query);
+}
+
+void CheckReadStage(const TString& json, const TString& table, const TString& name, size_t count) {
+    NJson::TJsonValue plan;
+    UNIT_ASSERT_C(NJson::ReadJsonTree(json, &plan, true), json);
+    const auto operators = GetReadStageOperators(plan.GetMapSafe().at("Plan"), table);
+    UNIT_ASSERT_VALUES_EQUAL_C(std::count(operators.begin(), operators.end(), name), count, json);
+}
+
 } // namespace
 
 using namespace NYdb;
@@ -474,6 +518,182 @@ using namespace NYdb::NTable;
 using namespace NYqlTests;
 
 Y_UNIT_TEST_SUITE(KqpRboYql) {
+
+    Y_UNIT_TEST_TWIN(SharedRowReads, Spilling) {
+        TKikimrRunner kikimr(MakeSharedReadSettings(Spilling));
+        auto db = kikimr.GetTableClient();
+        const auto before = GetNewRBOCompileCounters(kikimr);
+        size_t queries = 0;
+
+        const auto checkScan = [&](const TString& query, const TString& expected, ui64 rows, ui64 bytes) {
+            ++queries;
+            const auto result = RunSharedReadScan(db, query, expected);
+            UNIT_ASSERT(result.QueryStats);
+            CheckStorageReads(*result.QueryStats, rows, bytes, query);
+            return result.PlanJson;
+        };
+
+        const auto checkQuery = [&](const TString& query, const TString& expected) {
+            ++queries;
+            auto result = kikimr.GetQueryClient().ExecuteQuery(query, NQuery::TTxControl::BeginTx().CommitTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            CompareYsonUnordered(expected, FormatResultSetYson(result.GetResultSet(0)), query);
+            return result;
+        };
+
+        // The old optimizer shares one Key scan across these branches when channel spilling is available.
+        checkScan(R"(
+            SELECT COUNT(*) FROM KeyValue AS l JOIN KeyValue AS r ON l.Key = r.Key;
+        )", "[[2u]]", Spilling ? 2 : 4, Spilling ? 16 : 32);
+        checkScan(R"(
+            $keys = (SELECT l.Key AS Key FROM KeyValue AS l JOIN KeyValue AS r ON l.Key = r.Key GROUP BY l.Key);
+            SELECT l.Key AS Key FROM $keys AS k JOIN KeyValue AS l ON l.Key = k.Key ORDER BY Key;
+        )", "[[[1u]];[[2u]]]", Spilling ? 2 : 6, Spilling ? 16 : 48);
+        checkScan("SELECT Key FROM KeyValue UNION ALL SELECT Key FROM KeyValue",
+            "[[[1u]];[[2u]];[[1u]];[[2u]]]", Spilling ? 2 : 4, Spilling ? 16 : 32);
+        checkScan("SELECT MIN(Key) AS k FROM KeyValue UNION ALL SELECT MAX(Key) AS k FROM KeyValue",
+            "[[[1u]];[[2u]]]", Spilling ? 2 : 4, Spilling ? 16 : 32);
+        checkScan(R"(
+            $keys = (SELECT Key FROM KeyValue);
+            SELECT Key FROM $keys UNION ALL SELECT Key FROM $keys UNION ALL SELECT Key FROM KeyValue;
+        )", "[[[1u]];[[2u]];[[1u]];[[2u]];[[1u]];[[2u]]]", Spilling ? 2 : 6, Spilling ? 16 : 48);
+
+        // The shared scan reads Value, Fk22 and Fk21 once. Each branch has its own predicate and output.
+        const auto filtered = checkScan(R"(
+            SELECT Value AS v FROM Join1 WHERE Fk21 = 101u
+            UNION ALL
+            SELECT Fk22 AS v FROM Join1 WHERE Fk21 = 102u;
+        )", R"([[["Value1"]];[["Value1"]];[["Two"]]])", Spilling ? 9 : 18, Spilling ? 117 : 162);
+        if (Spilling) {
+            UNIT_ASSERT(filtered);
+            CheckReadStage(*filtered, "/Root/Join1", "Filter", 2);
+        }
+        checkScan(R"(
+            SELECT Key AS a, Value AS b FROM KeyValue
+            UNION ALL SELECT Key + 20ul AS a, Value || "x" AS b FROM KeyValue;
+        )", R"([[[1u];["One"]];[[2u];["Two"]];[[21u];["Onex"]];[[22u];["Twox"]]])", Spilling ? 2 : 4, Spilling ? 22 : 44);
+
+        // Equal ranges can share. A different bound must still produce a separate read.
+        checkScan("SELECT Key FROM KeyValue WHERE Key = 1u UNION ALL SELECT Key FROM KeyValue WHERE Key = 1u",
+            "[[[1u]];[[1u]]]", Spilling ? 1 : 2, Spilling ? 8 : 16);
+        checkScan("SELECT Key FROM KeyValue WHERE Key = 1u UNION ALL SELECT Key FROM KeyValue WHERE Key = 2u",
+            "[[[1u]];[[2u]]]", 2, 16);
+        // The range needs Key for its bounds, but the unrestricted scan only fetches Value.
+        // Keep the reverse read separate so that it still fetches just one key.
+        checkScan(R"(
+            SELECT CAST(Key AS String) AS v FROM (SELECT Key FROM KeyValue WHERE Key >= 1u ORDER BY Key DESC LIMIT 1)
+            UNION ALL SELECT Value AS v FROM KeyValue WHERE Key >= 1u;
+        )", R"([[["2"]];[["One"]];[["Two"]]])", 3, 24);
+        const auto top = checkScan(R"(
+            SELECT * FROM (SELECT Key FROM KeyValue ORDER BY Key DESC LIMIT 1)
+            UNION ALL SELECT Key FROM KeyValue;
+        )", "[[[2u]];[[1u]];[[2u]]]", Spilling ? 2 : 3, Spilling ? 16 : 24);
+        if (Spilling) {
+            UNIT_ASSERT(top);
+            CheckReadStage(*top, "/Root/KeyValue", "TopSort", 1);
+
+            // Merge each output in its own order across both shards. Apply OFFSET once, after the merge.
+            const auto ordered = checkScan(R"(
+                SELECT * FROM (SELECT Key FROM Join1 ORDER BY Key DESC LIMIT 1 OFFSET 2)
+                UNION ALL SELECT * FROM (SELECT Key FROM Join1 ORDER BY Key LIMIT 1)
+                UNION ALL SELECT Key FROM Join1 WHERE Value = "Value1";
+            )", "[[[7]];[[1]];[[1]];[[2]];[[9]]]", 9, 90);
+            UNIT_ASSERT(ordered);
+            CheckReadStage(*ordered, "/Root/Join1", "TopSort", 2);
+
+            // Both named reads already have multiple consumers. Filter directly on the shared scan.
+            const auto named = checkScan(R"(
+                $keys = SELECT Key FROM KeyValue;
+                $rows = SELECT Key, Value FROM KeyValue;
+                SELECT Key FROM $keys UNION ALL SELECT Key FROM $keys
+                UNION ALL SELECT Key FROM $rows WHERE Value = "One"
+                UNION ALL SELECT Key FROM $rows WHERE Value = "Two";
+            )", "[[[1u]];[[2u]];[[1u]];[[2u]];[[1u]];[[2u]]]", 2, 22);
+            UNIT_ASSERT(named);
+            CheckReadStage(*named, "/Root/KeyValue", "Filter", 2);
+
+            // Query Service uses a stream lookup here. Only the filtered rows should supply keys.
+            const auto lookup = checkQuery(R"(
+                SELECT Value AS v FROM KeyValue
+                UNION ALL SELECT r.Value AS v FROM KeyValue AS l JOIN KeyValue AS r ON l.Key = r.Key WHERE l.Value = "One";
+            )", R"([[["One"]];[["Two"]];[["One"]]])");
+            UNIT_ASSERT(lookup.GetStats() && lookup.GetStats()->GetAst() && lookup.GetStats()->GetPlan());
+            UNIT_ASSERT_C(TString{*lookup.GetStats()->GetAst()}.Contains("KqpCnStreamLookup"), *lookup.GetStats()->GetAst());
+            CheckReadStage(TString{*lookup.GetStats()->GetPlan()}, "/Root/KeyValue", "Filter", 1);
+        }
+
+        // A reverse read stops at key 2. Scanning the first branch to completion would fail on key 1.
+        checkQuery(R"(
+            SELECT * FROM (SELECT Unwrap(IF(Key = 2ul, Key)) AS k FROM KeyValue ORDER BY Key DESC LIMIT 1)
+            UNION ALL SELECT Key AS k FROM KeyValue;
+        )", "[[[2u]];[[1u]];[[2u]]]");
+        checkQuery(R"(
+            SELECT * FROM (SELECT Key FROM KeyValue WHERE Unwrap(IF(Key = 2ul, Key)) > 0ul ORDER BY Key DESC LIMIT 1)
+            UNION ALL SELECT Key FROM KeyValue;
+        )", "[[[2u]];[[1u]];[[2u]]]");
+
+        // Two bounded branches keep their independent ordered reads.
+        checkScan(R"(
+            SELECT * FROM (SELECT Key FROM KeyValue ORDER BY Key LIMIT 1)
+            UNION ALL SELECT * FROM (SELECT Key FROM KeyValue ORDER BY Key DESC LIMIT 1);
+        )", "[[[1u]];[[2u]]]", 2, 16);
+
+        const auto after = GetNewRBOCompileCounters(kikimr);
+        UNIT_ASSERT(after.first >= before.first + queries);
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+    }
+
+    Y_UNIT_TEST_TWIN(SharedReadsOnlyForRowTables, Spilling) {
+        TKikimrRunner kikimr(MakeSharedReadSettings(Spilling));
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        const auto schema = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE ColumnKeys (Key Uint64 NOT NULL, PRIMARY KEY (Key))
+            PARTITION BY HASH(Key) WITH (STORE = COLUMN);
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+        NYdb::TValueBuilder rows;
+        rows.BeginList().AddListItem().BeginStruct().AddMember("Key").Uint64(3).EndStruct().EndList();
+        const auto upsert = db.BulkUpsert("/Root/ColumnKeys", rows.Build()).GetValueSync();
+        UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
+
+        const auto before = GetNewRBOCompileCounters(kikimr);
+        const auto check = [&](const TString& query, const TString& expected, ui32 rowScans, ui32 columnScans) {
+            const auto result = RunSharedReadScan(db, query, expected);
+            UNIT_ASSERT_C(result.PlanJson, query);
+            NJson::TJsonValue plan;
+            UNIT_ASSERT_C(NJson::ReadJsonTree(*result.PlanJson, &plan, true), *result.PlanJson);
+            UNIT_ASSERT_VALUES_EQUAL_C(CountPlanNodesByKv(plan, "Path", "/Root/ColumnKeys"), columnScans, *result.PlanJson);
+            UNIT_ASSERT_VALUES_EQUAL_C(CountPlanNodesByKv(plan, "Path", "/Root/KeyValue"), rowScans, *result.PlanJson);
+            return *result.PlanJson;
+        };
+
+        // Independent column reads must stay separate, even when row reads share the same plan.
+        check(R"(
+            SELECT Key FROM ColumnKeys UNION ALL SELECT Key FROM ColumnKeys;
+        )", "[[3u];[3u]]", 0, 2);
+        check(R"(
+            SELECT COALESCE(Key, 0ul) AS Key FROM KeyValue
+            UNION ALL SELECT Key FROM ColumnKeys
+            UNION ALL SELECT COALESCE(Key, 0ul) AS Key FROM KeyValue
+            UNION ALL SELECT Key FROM ColumnKeys;
+        )", "[[1u];[2u];[3u];[1u];[2u];[3u]]", Spilling ? 1 : 2, 2);
+
+        // A named column input can already have several consumers. Keep their work outside its scan.
+        const auto named = check(R"(
+            $keys = SELECT Key FROM ColumnKeys;
+            SELECT * FROM (SELECT Key FROM $keys ORDER BY Key DESC LIMIT 1)
+            UNION ALL SELECT Key FROM $keys;
+        )", "[[3u];[3u]]", 0, Spilling ? 1 : 2);
+        if (Spilling) {
+            CheckReadStage(named, "/Root/ColumnKeys", "TopSort", 0);
+        }
+
+        const auto after = GetNewRBOCompileCounters(kikimr);
+        UNIT_ASSERT(after.first >= before.first + 3);
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+    }
 
     Y_UNIT_TEST(HideRowIdInStarProjection) {
         NKikimrConfig::TAppConfig appConfig;

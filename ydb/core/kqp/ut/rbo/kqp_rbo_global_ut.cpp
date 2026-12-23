@@ -179,6 +179,30 @@ Y_UNIT_TEST_SUITE(KqpRboRuleMatching) {
 }
 
 Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
+    Y_UNIT_TEST(RemoveTrueJoinFilters) {
+        TSimplifyJoinFiltersRule rule;
+        for (const TString kind : {"Inner", "Cross", "Left", "LeftSemi", "LeftOnly", "Right", "RightSemi", "RightOnly", "Full", "Exclusion"}) {
+            TIdTestContext f;
+            const auto a = f.Id(), b = f.Id();
+            const auto always = MakeConstant("Bool", "true", f.Pos, &f.ExprCtx);
+            const auto predicate = MakeBinaryPredicate("<", f.Column(a), f.Column(b));
+            auto join = MakeIntrusive<TOpJoin>(f.Read({a}), f.Read({b}), f.Pos, kind, TJoinIUs{},
+                TVector<TExpression>{always, predicate, always});
+            TIntrusivePtr<IOperator> input = join;
+            UNIT_ASSERT(rule.MatchAndApply(input, f.RboCtx, f.Props));
+            UNIT_ASSERT_VALUES_EQUAL(join->JoinKind, kind);
+            UNIT_ASSERT_VALUES_EQUAL(join->JoinFilters.size(), 1);
+            UNIT_ASSERT(join->JoinFilters.front().GetExpressionBody() == predicate.GetExpressionBody());
+            UNIT_ASSERT(!rule.MatchAndApply(input, f.RboCtx, f.Props));
+
+            join->JoinFilters = {always};
+            UNIT_ASSERT(rule.MatchAndApply(input, f.RboCtx, f.Props));
+            UNIT_ASSERT(join->JoinFilters.empty());
+            UNIT_ASSERT_VALUES_EQUAL(join->JoinKind, kind == "Inner" ? TString("Cross") : kind);
+            UNIT_ASSERT(join->JoinKeys.Items().empty());
+        }
+    }
+
     Y_UNIT_TEST_TWIN(KeylessJoinKeysPreserveInputsAndFilters, UseBlockHashJoin) {
         for (const TString kind : {"Left", "LeftSemi", "LeftOnly", "Full", "Inner", "Right", "RightSemi", "RightOnly", "Cross"}) {
             for (const bool keyed : {false, true}) {

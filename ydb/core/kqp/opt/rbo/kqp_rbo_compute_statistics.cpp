@@ -274,6 +274,9 @@ void TOpTableEffect::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 void TOpReplicate::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
     Props.Metadata = GetInput()->Props.Metadata;
+    if (IsReplicatedRead(*GetInput())) {
+        Props.Metadata->ShuffledByColumns = {};
+    }
     if (IsPrimary() || !Props.Metadata) {
         return;
     }
@@ -613,6 +616,9 @@ void TOpFilter::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     }
 
     Props.Metadata = GetInput()->Props.Metadata;
+    if (IsReplicatedRead(*GetInput())) {
+        Props.Metadata->ShuffledByColumns = {};
+    }
 
     auto newCard = Props.Metadata->LogicalCard;
 
@@ -672,9 +678,12 @@ void TOpMap::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Props.Metadata->LogicalCard = inputMetadata.LogicalCard;
     Props.Metadata->StorageType = inputMetadata.StorageType;
     Props.Metadata->ColumnsCount = GetOutputIUs().Size();
-    // A Map only appends: the input rows, their keys and distribution survive.
+    // A Map appends columns. The input distribution survives unless the
+    // consumer gathers a shared read into a separate stage.
     Props.Metadata->KeyColumns = inputMetadata.KeyColumns;
-    Props.Metadata->ShuffledByColumns = inputMetadata.ShuffledByColumns;
+    if (!IsReplicatedRead(*GetInput())) {
+        Props.Metadata->ShuffledByColumns = inputMetadata.ShuffledByColumns;
+    }
     Props.Metadata->SourceStatsColumns = inputMetadata.SourceStatsColumns;
     Props.Metadata->HintRelations = inputMetadata.HintRelations;
 
@@ -911,14 +920,12 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     TVector<TString> unionOfAliases;
     ComputeAlisesForJoin(GetLeftInput().Get(), planProps.ColumnLineage, leftAliases, rightAliases, unionOfAliases);
     
-    NKqp::EJoinAlgoType joinAlgo = Props.JoinAlgo.has_value() ? *Props.JoinAlgo : NKqp::EJoinAlgoType::Undefined;
-
     auto hints = ctx.KqpCtx.GetOptimizerHints();
     auto CBOStats = ctx.CBOCtx.ComputeJoinStatsV2(*leftStats, 
         *rightStats, 
         leftJoinKeys, 
         rightJoinKeys,
-        joinAlgo,
+        Props.JoinAlgo.value_or(EJoinAlgoType::Undefined),
         IsMarkJoin() ? EJoinKind::LeftSemi : ConvertToJoinKind(JoinKind),
         FindCardHint(unionOfAliases, *hints.CardinalityHints),
         false,
@@ -949,8 +956,10 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
         return;
     }
 
+    const auto joinAlgo = GetPhysicalJoinAlgo(*this, ctx);
     const bool rightSided = JoinKind == "Right" || JoinKind == "RightSemi" || JoinKind == "RightOnly";
-    if (joinAlgo == NKqp::EJoinAlgoType::MapJoin) {
+    if (joinAlgo == EJoinAlgoType::MapJoin || JoinKind == "Cross" ||
+        (JoinKeys.Items().empty() && (IsMarkJoin() || CanUseBlockHashJoin(*this, ctx)))) {
         // The broadcast right side cannot provide an output partitioning.
         if (!rightSided) {
             Props.Metadata->ShuffledByColumns = GetLeftInput()->Props.Metadata->ShuffledByColumns;
@@ -963,11 +972,8 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 
     // Use keys from a side whose rows are never NULL-padded.
     // TODO: Store an ordering ID to retain equivalent keys after a projection.
-    auto& distribution = Props.Metadata->ShuffledByColumns;
-    distribution = GetInputShuffle(rightSided ? 1 : 0);
-    if (distribution.Items().empty()) {
-        distribution = (rightSided ? GetRightInput() : GetLeftInput())->Props.Metadata->ShuffledByColumns;
-    }
+    auto [left, right] = GetInputPartitioning(*this, ctx.KqpCtx.Config->GetEnableShuffleElimination());
+    Props.Metadata->ShuffledByColumns = std::move(rightSided ? right : left);
 }
 
 void TOpJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
@@ -1105,14 +1111,23 @@ void TOpUnionAll::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
 void TOpLimit::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     IUnaryOperator::ComputeMetadata(ctx, planProps);
     if (Props.Metadata) {
+        // Only a local limit preserves partitioning. The global limit gathers its input.
+        if (GetLimitPhase() != EOpPhase::Intermediate) {
+            Props.Metadata->ShuffledByColumns = {};
+        }
         Props.Metadata->LogicalCard = LimitCardinality(Props.Metadata->LogicalCard, GetLimitCond(), GetOffsetCond(), GetLimitPhase());
     }
 }
 
 void TOpSort::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     IUnaryOperator::ComputeMetadata(ctx, planProps);
-    if (Props.Metadata && LimitCond) {
-        Props.Metadata->LogicalCard = LimitCardinality(Props.Metadata->LogicalCard, *LimitCond, std::nullopt, GetSortPhase());
+    if (Props.Metadata) {
+        if (GetSortPhase() != EOpPhase::Intermediate) {
+            Props.Metadata->ShuffledByColumns = {};
+        }
+        if (LimitCond) {
+            Props.Metadata->LogicalCard = LimitCardinality(Props.Metadata->LogicalCard, *LimitCond, std::nullopt, GetSortPhase());
+        }
     }
 }
 

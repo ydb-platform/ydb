@@ -23,14 +23,7 @@ bool TAddKeylessJoinKeysRule::MatchAndApply(TIntrusivePtr<IOperator>& input, TRB
     }
 
     // CBO and non-block joins still need matching non-null equality keys.
-    const auto leftKey = props.InfoUnitRegistry.AddGenerated("left_join_key");
-    const auto rightKey = props.InfoUnitRegistry.AddGenerated("right_join_key");
-    TMapIUs leftColumns, rightColumns;
-    leftColumns.Add(leftKey, MakeConstant("Uint64", "0", join->Pos, &ctx.ExprCtx));
-    rightColumns.Add(rightKey, MakeConstant("Uint64", "0", join->Pos, &ctx.ExprCtx));
-    join->SetLeftInput(MakeIntrusive<TOpMap>(join->GetLeftInput(), join->Pos, std::move(leftColumns)));
-    join->SetRightInput(MakeIntrusive<TOpMap>(join->GetRightInput(), join->Pos, std::move(rightColumns)));
-    join->JoinKeys.Add(leftKey, rightKey);
+    AddConstantJoinKeys(*join, /*match=*/true, ctx, props);
     return true;
 }
 

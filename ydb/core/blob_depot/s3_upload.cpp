@@ -100,7 +100,7 @@ namespace NKikimr::NBlobDepot {
                 ReadDeadlines.emplace(index, deadline);
                 if (const auto *id = std::get_if<TLogoBlobID>(&read.Source)) {
                     const ui32 groupId = Info->GroupFor(id->Channel(), id->Generation());
-                    SendToBSProxy(SelfId(), groupId, new TEvBlobStorage::TEvGet(*id, read.Begin, read.Size(),
+                    SendToBSProxy(SelfId(), groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(*id, read.Begin, read.Size(),
                         TActivationContext::Now() + TS3RequestTimer::Timeout, NKikimrBlobStorage::EGetHandleClass::LowRead), index);
                 } else {
                     const TString name = std::get<TS3Locator>(read.Source).MakeObjectName(BasePath);
@@ -201,7 +201,7 @@ namespace NKikimr::NBlobDepot {
         }
 
         void Finish(TString error, THashSet<size_t> failedSources = {}, ES3PutOutcome putOutcome = ES3PutOutcome::NotStored) {
-            Send(Owner, new TEvUploadResult({std::move(error), std::move(failedSources)}, putOutcome));
+            Send(Owner, NActors::NewEvent<TEvUploadResult>(TPackOutcome{std::move(error), std::move(failedSources)}, putOutcome));
             PassAway();
         }
 

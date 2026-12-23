@@ -68,6 +68,7 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, _KqpMaxComputeActors);
     REGISTER_SETTING(*this, _KqpEnableSpilling);
     REGISTER_SETTING(*this, _KqpEnableHnswScoreTransport);
+    REGISTER_SETTING(*this, _KqpShuffleEliminationBothSides);
     REGISTER_SETTING(*this, _KqpDisableLlvmForUdfStages);
     REGISTER_SETTING(*this, _KqpYqlCombinerMemoryLimit).Lower(0ULL).Upper(1_GB);
     REGISTER_SETTING(*this, _KqpYqlConstraintsTransformerEnabled);
@@ -395,6 +396,10 @@ NSQLTranslation::EBindingsMode TKikimrConfiguration::GetYqlBindingsMode() const 
     }
 
     return NSQLTranslation::EBindingsMode::ENABLED;
+}
+
+bool TKikimrConfiguration::GetEnableShuffleElimination() const {
+    return OptShuffleElimination.Get().GetOrElse(GetDefaultEnableShuffleElimination());
 }
 
 NDq::EHashShuffleFuncType TKikimrConfiguration::GetDqDefaultHashShuffleFuncType() const {

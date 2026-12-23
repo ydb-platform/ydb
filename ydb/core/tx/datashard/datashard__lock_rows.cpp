@@ -363,7 +363,7 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
                     status = NKikimrDataEvents::TEvLockRowsResult::STATUS_OVERLOADED;
                     break;
                 case NKikimrTxDataShard::TEvProposeTransactionResult::ERROR:
-                    if ((rejectReasons & ERejectReasons::WrongState) != ERejectReasons::None) {
+                    if ((rejectReasons & (ERejectReasons::WrongState | ERejectReasons::Dropping)) != ERejectReasons::None) {
                         status = NKikimrDataEvents::TEvLockRowsResult::STATUS_WRONG_SHARD_STATE;
                     } else {
                         status = NKikimrDataEvents::TEvLockRowsResult::STATUS_INTERNAL_ERROR;

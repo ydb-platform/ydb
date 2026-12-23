@@ -9,8 +9,21 @@ bool PreservesPartitioning(const TConnection& connection) {
     return IsConnection<TMapConnection>(connection) || IsConnection<TStreamLookupConnection>(connection);
 }
 
-// Both ends of a partition-preserving connection must use the same hash.
-// A shuffle starts a new distribution and stops the constraint.
+// Stage assignment has already decided which inputs to shuffle. Choose the hash
+// for each remaining shuffle so equal join keys reach the same task.
+//
+// Map and StreamLookup preserve partitioning, so follow them in both directions
+// from each ColumnShard scan. Shuffles into any stage we reach must use the
+// ColumnShard hash. A shuffle starts a new distribution, so we stop there.
+//
+// For example, assume the default is HashV2 and ColumnShard uses ColumnShardHashV1.
+//   A --Shuffle--> J1 <--Shuffle-- B
+//     Both shuffles use HashV2 if no downstream stage constrains J1.
+//   CS scan --Map--> J <--Shuffle-- B
+//     B must use ColumnShardHashV1 to match the scan.
+//   J1 --Map--> J2 <--Map-- CS scan
+//     The scan's hash propagates back through J2 to J1. Both shuffles feeding
+//     J1 must use ColumnShardHashV1 even though J2 has no shuffles of its own.
 THashSet<TStageId> ColumnShardHashStages(const TStageGraph& graph) {
     THashSet<TStageId> visited;
     TVector<const TStage*> pending;

@@ -1,9 +1,8 @@
 #pragma once
 #include "portion_info.h"
 
+#include <ydb/core/tx/columnshard/common/copyable_atomic.h>
 #include <ydb/core/tx/columnshard/engines/scheme/index_info.h>
-
-#include <library/cpp/yt/system/copyable_atomic.h>
 
 #include <atomic>
 
@@ -29,7 +28,7 @@ private:
     // The shard sets each snapshot once, before publishing the new state to scan threads.
     TSnapshot CommitSnapshot = TSnapshot::Zero();
     TSnapshot RemoveSnapshot = TSnapshot::Zero();
-    NYT::TCopyableAtomic<EState> State{ EState::Uncommitted };
+    TCopyableAtomic<EState> State{ EState::Uncommitted };
 
     EState GetState() const {
         return State.load(std::memory_order_acquire);

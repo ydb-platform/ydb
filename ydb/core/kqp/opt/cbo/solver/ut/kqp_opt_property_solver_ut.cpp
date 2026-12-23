@@ -179,17 +179,41 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         auto& rhs = graph.GetNodes()[1].RelationOptimizerNode->Stats;
         lhs.LogicalOrderings = fsm.CreateState(edge.LeftJoinKeysShuffleOrderingIdx);
         rhs.LogicalOrderings = fsm.CreateState(edge.RightJoinKeysShuffleOrderingIdx);
-        const auto rule = TDistributionProperty(fsm).Bind(edge, EJoinAlgoType::GraceJoin);
-        auto choices = rule.Choices(lhs, rhs, {});
+        const TDistributionProperty distribution(fsm);
+        const auto rule = distribution.Bind(edge, EJoinAlgoType::GraceJoin);
+        auto choices = rule.Choices(distribution.Seed(lhs), distribution.Seed(rhs), {});
         UNIT_ASSERT_VALUES_EQUAL(choices.size(), 2);
         UNIT_ASSERT(choices[0].ShuffleLeft && !choices[0].ShuffleRight);
         UNIT_ASSERT(choices[1].ShuffleRight && !choices[1].ShuffleLeft);
 
         lhs.LogicalOrderings.SetShuffleHashFuncArgsCount(2);
         rhs.LogicalOrderings.SetShuffleHashFuncArgsCount(2);
-        choices = rule.Choices(lhs, rhs, {});
+        choices = rule.Choices(distribution.Seed(lhs), distribution.Seed(rhs), {});
         UNIT_ASSERT_VALUES_EQUAL(choices.size(), 1);
         UNIT_ASSERT(choices[0].ShuffleLeft && choices[0].ShuffleRight);
+    }
+
+    Y_UNIT_TEST(ReuseOnlyRegisteredSideOfInnerJoin) {
+        TGraph graph;
+        for (auto name : {"a", "b", "c"}) {
+            graph.AddNode(std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, 10)));
+        }
+        graph.AddEdge({TSet(1), TSet(2), InnerJoin, false, false, false, {{"a", "x"}}, {{"b", "y"}}});
+        graph.AddEdge({TSet(3), TSet(4), InnerJoin, false, false, false, {{"b", "y"}}, {{"c", "z"}}});
+        // The first join must exchange both sides, but only b.y is
+        // registered. The parent can reuse it without an exchange on AB.
+        TFDStorage storage;
+        storage.AddShuffling(TShuffling(graph.GetEdge(2).LeftJoinKeys));
+        storage.AddShuffling(TShuffling(graph.GetEdge(2).RightJoinKeys));
+        TOrderingsStateMachine fsm(std::move(storage));
+        TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+        UNIT_ASSERT_LT(graph.GetEdge(0).LeftJoinKeysShuffleOrderingIdx, 0);
+        TProvider provider;
+        provider.MapSurcharge = 50;
+        auto plan = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
+        UNIT_ASSERT_VALUES_EQUAL(plan->Stats.Cost, 160);
+        UNIT_ASSERT(plan->ShuffleLeftSideByOrderingIdx == TJoinOptimizerNodeInternal::DontShuffle);
+        UNIT_ASSERT_VALUES_EQUAL(plan->ShuffleRightSideByOrderingIdx, graph.GetEdge(2).RightJoinKeysShuffleOrderingIdx);
     }
 
     Y_UNIT_TEST(ChooseExchangeByCostWhenBothInputsMatch) {

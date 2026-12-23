@@ -149,6 +149,8 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
 
         const TString shuffleQuery = R"(
             PRAGMA TablePathPrefix='/Root';
+            PRAGMA ydb.CostBasedOptimizationLevel='2';
+            PRAGMA ydb.OptShuffleElimination='true';
             PRAGMA ydb.OptimizerHints='JoinType(L R Shuffle)';
             PRAGMA ydb.UseBlockHashJoin='true';
             SELECT L.name AS name
@@ -160,6 +162,7 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
         UNIT_ASSERT_C(shuffleExplain.IsSuccess(), shuffleExplain.GetIssues().ToString());
         const TString shuffleAst(*shuffleExplain.GetStats()->GetAst());
         UNIT_ASSERT_C(shuffleAst.Contains("GraceJoinCore"), shuffleAst);
+        UNIT_ASSERT_C(shuffleAst.Contains("DqCnHashShuffle"), shuffleAst);
         UNIT_ASSERT_VALUES_EQUAL(RunQuerySortedRows(client, shuffleQuery), "\"hello\";");
     }
 }

@@ -6,23 +6,47 @@ namespace NKikimr::NKqp {
 
 class TDistributionProperty {
     using TStats = TOptimizerStatistics;
-    using TState = TOrderingsStateMachine::TLogicalOrderings;
     using TFDSet = TOrderingsStateMachine::TFDSet;
 
-    static bool CoversState(TState a, TState b) {
-        // A later equality can activate an FD even if it is unused at this join.
-        return (a.GetFDs() & b.GetFDs()) == b.GetFDs() &&
-            (!b.HasState() || (a.GetShuffleHashFuncArgsCount() == b.GetShuffleHashFuncArgsCount() && b.IsSubsetOf(a)));
-    }
-
 public:
+    // These queries recur for each consumer of a plan. Read the ordering
+    // machine once when producing the state, outside the dominance loops.
+    struct TState {
+        TOrderingsStateMachine::TLogicalOrderings Orderings;
+        TFDSet FDs;
+        i64 Arity;
+        bool Partitioned;
+        double ByteSize;
+
+        TState(const TStats& stats)
+            : Orderings(stats.LogicalOrderings)
+            , FDs(Orderings.GetFDs())
+            , Arity(Orderings.GetShuffleHashFuncArgsCount())
+            , Partitioned(Orderings.HasState())
+            , ByteSize(stats.ByteSize)
+        {}
+
+        bool Covers(const TState& other) const {
+            // A later equality can activate an FD even if it is unused here.
+            if ((FDs & other.FDs) != other.FDs) {
+                return false;
+            }
+            auto rhs = other.Orderings;
+            return !other.Partitioned || (Arity == other.Arity && rhs.IsSubsetOf(Orderings));
+        }
+    };
+
     explicit TDistributionProperty(const TOrderingsStateMachine& fsm, bool allowBothSides = false)
         : FSM_(fsm)
         , AllowBothSides_(allowBothSides)
     {}
 
-    bool Covers(const TStats& a, const TStats& b) const {
-        return CoversState(a.LogicalOrderings, b.LogicalOrderings);
+    TState Seed(const TStats& stats) const {
+        return stats;
+    }
+
+    bool Covers(const TState& a, const TState& b) const {
+        return a.Covers(b);
     }
 
     struct TInput {
@@ -32,18 +56,17 @@ public:
         bool Preserve;
         bool UseFDs;
 
-        bool Compatible(TState state) const {
-            return state.GetShuffleHashFuncArgsCount() == Arity && state.ContainsShuffle(Key);
+        bool Compatible(const TState& state) const {
+            auto orderings = state.Orderings;
+            return state.Arity == Arity && orderings.ContainsShuffle(Key);
         }
 
-        bool Covers(const TStats& a, const TStats& b) const {
-            auto lhs = a.LogicalOrderings;
-            auto rhs = b.LogicalOrderings;
+        bool Covers(const TState& a, const TState& b) const {
             if (Preserve && !Partitioned) {
-                return CoversState(lhs, rhs);
+                return a.Covers(b);
             }
-            return (!UseFDs || (lhs.GetFDs() & rhs.GetFDs()) == rhs.GetFDs()) &&
-                (!Partitioned || !Compatible(rhs) || (Compatible(lhs) && (!Preserve || CoversState(lhs, rhs))));
+            return (!UseFDs || (a.FDs & b.FDs) == b.FDs) &&
+                (!Partitioned || !Compatible(b) || (Compatible(a) && (!Preserve || a.Covers(b))));
         }
     };
 
@@ -56,15 +79,15 @@ public:
         bool AllowBothSides;
         bool Alternative = false;
 
-        TStackVec<TJoinActions, 2> Choices(const TStats& left, const TStats& right, TJoinActions actions) const {
+        TStackVec<TJoinActions, 2> Choices(const TState& left, const TState& right, TJoinActions actions) const {
             actions.Alternative |= Alternative;
             TStackVec<TJoinActions, 2> result;
             if (Left.Partitioned) {
                 actions.HasShuffleDecision = true;
-                if (!Left.Compatible(left.LogicalOrderings)) {
+                if (!Left.Compatible(left)) {
                     actions.ShuffleLeft = Left.Key;
                 }
-                if (!Right.Compatible(right.LogicalOrderings)) {
+                if (!Right.Compatible(right)) {
                     actions.ShuffleRight = Right.Key;
                 }
                 // Some execution paths require an exchange even when both inputs match.
@@ -84,17 +107,15 @@ public:
             return result;
         }
 
-        void Deliver(TStats& out, const TStats& left, const TStats& right, const TJoinActions& actions) const {
+        TState Deliver(TStats& out, const TState& left, const TState& right, const TJoinActions& actions) const {
             auto state = FSM.CreateState();
-            auto lhs = left.LogicalOrderings;
-            auto rhs = right.LogicalOrderings;
             // On inner joins either side describes the same partition. Retain
             // the actual input state when reusing one. For two exchanges use
             // the graph's original key, independent of physical orientation.
             if (Left.Preserve && !actions.ShuffleLeft) {
-                state = lhs;
+                state = left.Orderings;
             } else if (Right.Preserve && !actions.ShuffleRight) {
-                state = rhs;
+                state = right.Orderings;
             } else if (Left.Preserve && (!Right.Preserve || !Reversed)) {
                 state.SetOrdering(Left.Key);
             } else if (Right.Preserve) {
@@ -102,13 +123,14 @@ public:
             }
             auto fds = FDs;
             if (Left.UseFDs) {
-                fds |= lhs.GetFDs();
+                fds |= left.FDs;
             }
             if (Right.UseFDs) {
-                fds |= rhs.GetFDs();
+                fds |= right.FDs;
             }
             state.InduceNewOrderings(fds);
             out.LogicalOrderings = state;
+            return out;
         }
     };
 

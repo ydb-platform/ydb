@@ -216,8 +216,9 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         // A-B-C this leaves only the cut A | BC, in either orientation.
         using TStats = TOptimizerStatistics;
         struct TFilter {
+            struct TState {};
             struct TInput {
-                bool Covers(const TStats&, const TStats&) const { return true; }
+                bool Covers(TState, TState) const { return true; }
             } Left, Right;
 
             void Bind(const TJoinCut<TSet>::TOrientation& cut, EJoinAlgoType, std::function<void(const TFilter&)> visit) const {
@@ -225,13 +226,14 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
                     visit(*this);
                 }
             }
-            bool Covers(const TStats&, const TStats&) const { return true; }
-            TStackVec<TJoinActions, 1> Choices(const TStats&, const TStats&, TJoinActions actions) const {
+            TState Seed(const TStats&) const { return {}; }
+            bool Covers(TState, TState) const { return true; }
+            TStackVec<TJoinActions, 1> Choices(TState, TState, TJoinActions actions) const {
                 TStackVec<TJoinActions, 1> result;
                 result.push_back(actions);
                 return result;
             }
-            void Deliver(TStats&, const TStats&, const TStats&, const TJoinActions&) const {}
+            TState Deliver(TStats&, TState, TState, const TJoinActions&) const { return {}; }
         };
 
         TRNG rng(42);
@@ -242,6 +244,57 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         const auto best = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm), TFilter{}).Solve();
         const auto& leaf = best->LeftArg->Kind == RelNodeType ? best->LeftArg : best->RightArg;
         UNIT_ASSERT_VALUES_EQUAL(Order(leaf), "0");
+    }
+
+    Y_UNIT_TEST(SecondPropertyCanRequireAnOtherwiseDominatedChild) {
+        // Exclude the complete order (((a,b),c),d). Both ways to build ABC
+        // deliver the same distribution. Only the more expensive one can
+        // participate in the final join with d.
+        struct TExclude {
+            using TState = bool;
+            struct TInput {
+                bool Covers(bool a, bool b) const { return a == b; }
+            } Left, Right;
+            bool Match = false;
+            bool Final = false;
+
+            bool Seed(const TOptimizerStatistics&) const { return false; }
+            bool Covers(bool a, bool b) const { return a == b; }
+
+            void Bind(const TJoinCut<TSet>::TOrientation& cut, EJoinAlgoType, std::function<void(const TExclude&)> visit) const {
+                visit({.Match = cut.Left() == TSet(3) && cut.Right() == TSet(4),
+                       .Final = cut.Left() == TSet(7) && cut.Right() == TSet(8)});
+            }
+
+            TStackVec<TJoinActions, 1> Choices(bool left, bool, TJoinActions actions) const {
+                TStackVec<TJoinActions, 1> result;
+                if (!(Final && left)) {
+                    result.push_back(actions);
+                }
+                return result;
+            }
+
+            bool Deliver(TOptimizerStatistics&, bool, bool, const TJoinActions&) const { return Match; }
+        };
+
+        TGraph graph;
+        for (const auto& [name, rows] : {std::pair{"a", 5}, {"b", 10}, {"c", 100}, {"d", 20}}) {
+            graph.AddNode(std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, rows)));
+        }
+        graph.AddEdge({TSet(1), TSet(2), InnerJoin, false, false, false, {{"a", "x"}}, {{"b", "x"}}});
+        graph.AddEdge({TSet(2), TSet(4), InnerJoin, false, false, false, {{"b", "y"}}, {{"c", "y"}}});
+        graph.AddEdge({TSet(7), TSet(8), InnerJoin, false, false, false, {{"c", "z"}}, {{"d", "z"}}});
+        auto fsm = ShuffleOrderings(graph);
+        TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+        TProvider provider;
+        const TDistributionProperty distribution(fsm);
+        const auto best = TPropertyJoinSolver(graph, provider, Timeout, distribution).Solve();
+        UNIT_ASSERT_VALUES_EQUAL(Order(best), "(((a,b),c),d)");
+        for (const auto& plan : {TPropertyJoinSolver(graph, provider, Timeout, TExclude{}).Solve(),
+                                 TPropertyJoinSolver(graph, provider, Timeout, distribution, TExclude{}).Solve()}) {
+            UNIT_ASSERT_VALUES_EQUAL(Order(plan), "((a,(b,c)),d)");
+            UNIT_ASSERT_GT(plan->Stats.Cost, best->Stats.Cost);
+        }
     }
 
     Y_UNIT_TEST(OuterJoinDoesNotEstablishEqualityOnNullExtendedRows) {
@@ -256,6 +309,74 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         const auto best = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
         UNIT_ASSERT(best->Stats.LogicalOrderings.ContainsShuffle(graph.GetEdge(0).LeftJoinKeysShuffleOrderingIdx));
         UNIT_ASSERT(!best->Stats.LogicalOrderings.ContainsShuffle(graph.GetEdge(0).RightJoinKeysShuffleOrderingIdx));
+    }
+
+    Y_UNIT_TEST(DeliveredPartitionByJoinKind) {
+        struct TCase {
+            EJoinKind Kind;
+            bool Left;
+            bool Right;
+        };
+        // Equated keys are interchangeable only on the inner join. A cross
+        // join preserves the probe input without establishing an equality.
+        const TCase cases[] = {
+            {InnerJoin, true, true}, {Cross, true, false},
+            {LeftJoin, true, false}, {LeftSemi, true, false}, {LeftOnly, true, false},
+            {RightJoin, false, true}, {RightSemi, false, true}, {RightOnly, false, true},
+            {OuterJoin, false, false}, {Exclusion, false, false},
+        };
+        for (auto [kind, left, right] : cases) {
+            TGraph graph;
+            for (auto name : {"a", "b"}) {
+                graph.AddNode(std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, 10)));
+            }
+            TVector<TJoinColumn> x{{"a", "x"}}, y{{"b", "y"}};
+            TFDStorage storage;
+            const auto xId = storage.AddShuffling(TShuffling(x));
+            const auto yId = storage.AddShuffling(TShuffling(y));
+            storage.AddEquivalence(x.front(), y.front(), false);
+            storage.AddEquivalence(y.front(), x.front(), false);
+            TOrderingsStateMachine fsm(std::move(storage));
+            if (kind == Cross) {
+                x.clear();
+                y.clear();
+                graph.GetNodes()[0].RelationOptimizerNode->Stats.LogicalOrderings = fsm.CreateState(xId);
+                graph.GetNodes()[1].RelationOptimizerNode->Stats.LogicalOrderings = fsm.CreateState(yId);
+            }
+            graph.AddEdge({TSet(1), TSet(2), kind, false, false, false, x, y});
+            TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+            TProvider provider;
+            provider.MapSurcharge = kind == Cross ? 0. : 50.;
+            auto classic = TPropertyJoinSolver(graph, provider, Timeout).Solve();
+            auto dist = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
+            UNIT_ASSERT(classic->JoinType == kind && dist->JoinType == kind);
+            UNIT_ASSERT_VALUES_EQUAL(Order(classic), "(a,b)");
+            UNIT_ASSERT_VALUES_EQUAL(Order(dist), "(a,b)");
+            UNIT_ASSERT_VALUES_EQUAL(dist->Stats.LogicalOrderings.ContainsShuffle(xId), left);
+            UNIT_ASSERT_VALUES_EQUAL(dist->Stats.LogicalOrderings.ContainsShuffle(yId), right);
+        }
+    }
+
+    Y_UNIT_TEST(DisplacedEqualityNeedsBothOutputColumns) {
+        for (auto kind : {LeftOnly, RightOnly, LeftSemi, RightSemi, InnerJoin}) {
+            TGraph graph;
+            for (auto name : {"a", "b"}) {
+                graph.AddNode(std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, 10)));
+            }
+            const TSet a(1), b(2);
+            graph.AddEdge({a, b, kind, kind == InnerJoin, false, false, {{"a", "x"}}, {{"b", "x"}}});
+            graph.AddEdge({a, b, InnerJoin, false, false, true, {{"a", "y"}}, {{"b", "y"}}});
+            const TJoinCut cut(graph, a, b);
+            if (kind == InnerJoin) {
+                // ANY selects on x. The independent equality on y filters that row.
+                UNIT_ASSERT(cut.Forward && !cut.Reverse);
+                UNIT_ASSERT_VALUES_EQUAL(cut.Edges.size(), 1);
+                UNIT_ASSERT(cut.Edges.front()->LeftAny);
+                UNIT_ASSERT_VALUES_EQUAL(cut.Filters.size(), 1);
+            } else {
+                UNIT_ASSERT(!cut.Forward && !cut.Reverse);
+            }
+        }
     }
 
     Y_UNIT_TEST(CostAllPredicatesAndReuseAnyCrossingKey) {

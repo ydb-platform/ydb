@@ -2806,6 +2806,20 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<Id, Level, ShardOwnerId, ShardLocalId, Part, Data, LastPart>;
     };
 
+    struct TxEventLog : Table<143> {
+        struct SeqNo : Column<1, NScheme::NTypeIds::Uint64> {};
+        struct Record : Column<2, NScheme::NTypeIds::String> {};
+        struct StartSeqNo : Column<3, NScheme::NTypeIds::Uint64> {};
+        struct EndSeqNo : Column<4, NScheme::NTypeIds::Uint64> {};
+        struct Overflowed : Column<5, NScheme::NTypeIds::Bool> {};
+        struct ResyncRequired : Column<6, NScheme::NTypeIds::Bool> {};
+        struct FirstStoredSeqNo : Column<7, NScheme::NTypeIds::Uint64> {};
+
+        using Precharge = NoAutoPrecharge;
+        using TKey = TableKey<SeqNo>;
+        using TColumns = TableColumns<SeqNo, Record, StartSeqNo, EndSeqNo, Overflowed, ResyncRequired, FirstStoredSeqNo>;
+    };
+
     using TTables = SchemaTables<
         DatabaseFreezes,
         Paths,
@@ -2946,7 +2960,8 @@ struct Schema : NIceDb::Schema {
         FullBackupItems,
         SetColumnConstraint,
         SetColumnConstraintShardStatus,
-        TestShardSet
+        TestShardSet,
+        TxEventLog
     >;
 
     static constexpr ui64 SysParam_NextPathId = 1;

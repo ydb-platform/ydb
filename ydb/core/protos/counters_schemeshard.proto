@@ -880,4 +880,6 @@ enum ETxTypes {
 
     TXTYPE_REVISIT_SPLIT_MERGE = 131                       [(TxTypeOpts) = {Name: "TxRevisitSplitMerge"}];
     TXTYPE_DATABASE_FREEZE = 132                         [(TxTypeOpts) = {Name: "TxDatabaseFreeze"}];
+    TXTYPE_READ_TX_EVENTS = 133                          [(TxTypeOpts) = {Name: "TxReadTxEvents"}];
+    TXTYPE_PURGE_TX_EVENTS = 134                         [(TxTypeOpts) = {Name: "TxPurgeTxEvents"}];
 }

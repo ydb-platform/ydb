@@ -187,6 +187,10 @@ Y_DECLARE_OUT_SPEC(, NKikimrScheme::EStatus, stream, value) {
     stream << NKikimrScheme::EStatus_Name(value);
 }
 
+Y_DECLARE_OUT_SPEC(, NKikimrScheme::TEvTxEventsBatch::EStatus, stream, value) {
+    stream << NKikimrScheme::TEvTxEventsBatch::EStatus_Name(value);
+}
+
 Y_DECLARE_OUT_SPEC(, NKikimrSchemeOp::EPathType, stream, value) {
     stream << NKikimrSchemeOp::EPathType_Name(value);
 }

@@ -1839,6 +1839,26 @@ message TImmediateControlsConfig {
             MinValue: 1,
             MaxValue: 100000,
             DefaultValue: 500 }];
+        optional uint64 TxEventLogMaxEntries = 24 [(ControlOptions) = {
+            Description: "Max entries retained in SchemeShard tx event log before overflow",
+            MinValue: 1,
+            MaxValue: 1000000,
+            DefaultValue: 100000 }];
+        optional uint64 TxEventLogMaxBatchSize = 25 [(ControlOptions) = {
+            Description: "Max tx events read or purged per transaction",
+            MinValue: 1,
+            MaxValue: 10000,
+            DefaultValue: 1000 }];
+        optional uint64 TxEventLogReadEnabled = 26 [(ControlOptions) = {
+            Description: "Enables reading and background purging of SchemeShard tx event log",
+            MinValue: 0,
+            MaxValue: 1,
+            DefaultValue: 1 }];
+        optional uint64 TxEventLogReadIntervalDelayMs = 27 [(ControlOptions) = {
+            Description: "Minimum delay in milliseconds between consecutive tx event log reads",
+            MinValue: 0,
+            MaxValue: 60000,
+            DefaultValue: 0 }];
     }
 
     message TTCMallocControls {
@@ -2788,6 +2808,48 @@ message TImmediateControlsConfig {
             DefaultValue: 16 }];
     }
     optional TViewerControls ViewerControls = 24;
+
+    message TReplicationControls {
+        message TSchemeEventsControls {
+            optional uint64 Enabled = 1 [(ControlOptions) = {
+                Description: "Enables processing of scheme events; when disabled, events stay in the SchemeShard tx event log",
+                MinValue: 0,
+                MaxValue: 1,
+                DefaultValue: 1 }];
+            optional uint64 ReadBatchSize = 2 [(ControlOptions) = {
+                Description: "Max tx events requested from SchemeShard at once",
+                MinValue: 1,
+                MaxValue: 10000,
+                DefaultValue: 1000 }];
+            optional uint64 HandlerTimeoutMs = 3 [(ControlOptions) = {
+                Description: "Time given to one attempt of a scheme event handler",
+                MinValue: 1,
+                MaxValue: 600000,
+                DefaultValue: 10000 }];
+            optional uint64 HandlerAttempts = 4 [(ControlOptions) = {
+                Description: "Attempts of a scheme event handler before the event is reported as failed",
+                MinValue: 1,
+                MaxValue: 100,
+                DefaultValue: 3 }];
+            optional uint64 PublishTimeoutMs = 5 [(ControlOptions) = {
+                Description: "Time given to one attempt to write scheme events to the topic",
+                MinValue: 1,
+                MaxValue: 600000,
+                DefaultValue: 30000 }];
+            optional uint64 RetryInitialDelayMs = 6 [(ControlOptions) = {
+                Description: "Delay before the first retry of a failed step",
+                MinValue: 1,
+                MaxValue: 60000,
+                DefaultValue: 100 }];
+            optional uint64 RetryMaxDelayMs = 7 [(ControlOptions) = {
+                Description: "Longest delay between retries while a step keeps failing, plus up to 25% of jitter",
+                MinValue: 1,
+                MaxValue: 600000,
+                DefaultValue: 30000 }];
+        }
+        optional TSchemeEventsControls SchemeEvents = 1;
+    }
+    optional TReplicationControls ReplicationControls = 25;
 };
 
 message TMeteringConfig {

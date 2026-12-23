@@ -848,6 +848,7 @@ void TTablesManager::TruncateTableOnComplete(
     const auto& index = engine.GetGranuleVerified(*pathId).GetPortionsIndex();
     index.ForEachActivePortion([&](const auto& portion) {
         const auto& appearance = portion->GetAppearanceSnapshotVerified();
+        // Writes currently publish portions in Complete. FlatExecutor calls Complete in Execute order, so later writes haven't published yet.
         YDB_LOG_ENSURE(appearance <= version,
             {"pathId", *pathId}, {"portionId", portion->GetPortionId()}, {"appearance", appearance}, {"truncate", version});
         engine.DeactivatePortionOnComplete(portion, version, &counters);

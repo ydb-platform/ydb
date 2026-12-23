@@ -609,7 +609,17 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
         setStates(next);
         waitForReplication(survivor);
         waitForReplication(failing);
-        env.PutBlob(groupId, blobId, data);
+        // Seed E=1+1 so the next D=2+2 pass must actually restore a local copy.
+        TString encrypted = data;
+        char* buffer = encrypted.Detach();
+        Encrypt(buffer, buffer, 0, encrypted.size(), blobId, *originalInfo);
+        for (ui32 part = 0; part < 3; ++part) {
+            auto disk = originalInfo->GetVDiskInSubgroup(part, blobId.Hash());
+            if (next.FailRealmStates[disk.FailRealm] == TDataCenterState::INCLUDED) {
+                disk.GroupGeneration = originalGroup.GetGroupGeneration() + revision;
+                env.PutBlob(disk, TLogoBlobID(blobId, part + 1), encrypted);
+            }
+        }
         env.Sim(TDuration::Seconds(10));
         for (auto [node, realm] : nodeRealms) {
             if (realm != survivor) {
@@ -620,9 +630,12 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
         auto groupFilter = env.Runtime->FilterFunction;
         Y_DEFER { env.Runtime->FilterFunction = {}; };
         std::set<ui32> osiris;
+        ui32 restored = 0;
         env.Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
             if (event->GetTypeRewrite() == TEvBlobStorage::EvOsirisDone) {
                 osiris.insert(dst);
+            } else if (event->GetTypeRewrite() == TEvBlobStorage::EvAnubisOsirisPutResult) {
+                restored += event->Get<TEvAnubisOsirisPutResult>()->Status == NKikimrProto::OK;
             }
             return groupFilter(dst, event);
         };
@@ -630,6 +643,7 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
         setStates(next);
         waitForReplication(survivor);
         UNIT_ASSERT_VALUES_EQUAL(osiris.size(), 3);
+        UNIT_ASSERT_GT(restored, 0u);
         next.State = G::DC_SOLO_INV2_PENDING;
         next.FailRealmStates[failing] = TDataCenterState::EXCLUDED;
         setStates(next);

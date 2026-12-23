@@ -2523,6 +2523,10 @@ public:
                                  <div class='col-md-9'>
                                    <input id='reassign_async' type='checkbox' name='Async'>
                                    <label for='reassign_async'>Async</label>
+                                   <p>Async marks channels for reassignment on the tablet's next restart; it does not restart tablets.
+                                      With Async disabled, tablet operations complete after reassignment and restart.
+                                      In both Browser and Actor modes, progress includes skipped tablets.
+                                      Async progress tracks marking requests, not completed reassignments.</p>
                                  </div>
                                  <div class='col-md-3'>
                                  <div id='store_state_group' class='input-group'>
@@ -2547,7 +2551,7 @@ public:
                                        </div>
                                    </div>
                                    <div class='col-md-2' style='visibility:hidden'>
-                                       <label for='tablets_processed_group'>Processed</label>
+                                       <label for='tablets_processed_group'>Requests completed</label>
                                        <div id='tablets_processed_group'>
                                            <span id='tablets_processed'></span>
                                        </div>
@@ -2970,7 +2974,15 @@ function finishReassign(operation) {
 function reassignStatus(operation) {
     var unknown = operation.unknown_tablets.length;
     var status = unknown ? 'Stopped. ' : (operation.cancelled ? 'Cancelled. ' : 'Completed. ');
-    status += 'Reassigned: ' + tablets_reassigned + ', skipped: ' + tablets_skipped + '.';
+    status += (operation.async ? 'Marked for reassignment: ' : 'Reassigned: ')
+        + tablets_reassigned + ', skipped: ' + tablets_skipped + '.';
+    if (operation.async) {
+        status += ' Marked tablets will be reassigned on their next restart.';
+    }
+    if (operation.cancelled && !unknown) {
+        status += ' No more tablets will be started. Not started: '
+            + (operation.tablets.length - tablets_processed) + '.';
+    }
     if (unknown) {
         status += ' Unknown outcome for tablets: ' + operation.unknown_tablets.join(', ')
             + '. These operations may still be running. No more tablets will be started.'
@@ -3103,7 +3115,9 @@ function reassignGroups() {
         //$('#time_left_group').parent().css({visibility: 'visible'});
         $('#progress_bar_group').parent().css({visibility: 'visible'});
         updateReassignControls();
-        $('#status_text').text('');
+        $('#status_text').text(reassign_operation.async
+            ? 'Marking tablets for reassignment on their next restart...'
+            : 'Reassigning tablets and waiting for restart...');
         tablets_processed = 0;
         tablets_reassigned = 0;
         tablets_skipped = 0;
@@ -3144,7 +3158,7 @@ function reassignGroups() {
         }
         url = url + '&inflight=' + max_inflight;
         url = url + '&async=' + (async ? '1' : '0');
-        var operation = {mode: 'actor'};
+        var operation = {mode: 'actor', async: async};
         reassign_operation = operation;
         updateReassignControls();
         $('#status_text').text('Starting reassign actor...');
@@ -3160,6 +3174,7 @@ function reassignGroups() {
                     }
                     $('#status_text').text(result.tablets > 0
                         ? 'Started reassign actor for ' + result.tablets + ' tablets.'
+                            + (operation.async ? ' Tablets will be marked for reassignment on their next restart.' : '')
                         : 'No tablets matched. Query again.');
                 }
             },

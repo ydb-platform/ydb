@@ -18,6 +18,29 @@ ui64 SpaceValue(const TString& html, TStringBuf label) {
 }
 
 Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
+    Y_UNIT_TEST(EmbedsStylesAndPageScripts) {
+        TDDiskMonInfo info;
+        TDDiskMonQuery query;
+        const auto overview = RenderDDiskMonPage(info, nullptr, query, {});
+        UNIT_ASSERT(overview.Contains("<style>"));
+        UNIT_ASSERT(overview.Contains(".ddisk-status"));
+        UNIT_ASSERT(overview.Contains("<script type=\"module\">"));
+        UNIT_ASSERT(overview.Contains("../../static/metric-chart/chart.js"));
+        UNIT_ASSERT(overview.Contains("../../static/metric-chart/allocation.js"));
+        UNIT_ASSERT(!overview.Contains("data-refresh-ms="));
+        UNIT_ASSERT(!overview.Contains("hashchange"));
+
+        query.TabletId = 42;
+        query.RefreshRate = 5;
+        const auto tablet = RenderDDiskMonPage(info, nullptr, query, {});
+        UNIT_ASSERT(tablet.Contains(".ddisk-tablet-tabs"));
+        UNIT_ASSERT(tablet.Contains("id=\"ddisk-overview-tab\""));
+        UNIT_ASSERT(tablet.Contains("hashchange"));
+        UNIT_ASSERT(tablet.Contains("data-refresh-ms=\"5000\""));
+        UNIT_ASSERT(tablet.Contains("window.location.reload()"));
+        UNIT_ASSERT(!tablet.Contains("static/metric-chart"));
+    }
+
     Y_UNIT_TEST(TabletSpaceUsesFairQuotaAndIncludesAllConsumers) {
         TDDiskMonInfo info;
         info.StatsAvailable = true;
@@ -195,7 +218,7 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         UNIT_ASSERT(table.Contains("<th>Last IOPS</th><th>Last throughput</th>"));
         UNIT_ASSERT(table.Contains("<td>1 234.5</td><td>8.00 KiB/s</td>"));
         UNIT_ASSERT(table.Contains("<td>1 234 567</td><td>1 234 565</td>"));
-        UNIT_ASSERT(table.Contains("background:#377bba"));
+        UNIT_ASSERT(table.Contains("fill=\"#377bba\""));
         UNIT_ASSERT(!table.Contains("Bytes in flight"));
         UNIT_ASSERT(!table.Contains("Since start"));
     }
@@ -453,7 +476,6 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         UNIT_ASSERT(html.Contains("href=\"#connections\" role=\"tab\""));
         UNIT_ASSERT(html.Contains("role=\"tabpanel\" aria-labelledby=\"ddisk-chunks-tab\""));
         UNIT_ASSERT(!html.Contains("&amp;dbgIndex="));
-        UNIT_ASSERT(html.Contains("window.addEventListener('hashchange',selectTab)"));
         UNIT_ASSERT(!html.Contains("<h2>DBG 3</h2>"));
         UNIT_ASSERT(html.Contains("<dt>Allocated</dt><dd>170.00 MiB</dd>"));
         UNIT_ASSERT(!html.Contains("<dt>Records</dt><dd>6</dd>"));
@@ -505,7 +527,7 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         TDDiskMonQuery query;
         query.RefreshRate = 4294967295u;
         auto html = RenderDDiskMonPage(info, nullptr, query, {});
-        UNIT_ASSERT(html.Contains("},2147483647);</script>"));
+        UNIT_ASSERT(html.Contains("data-refresh-ms=\"2147483647\""));
         UNIT_ASSERT(html.Contains("tab=operations&amp;refreshRate=4294967295"));
     }
 
@@ -644,7 +666,6 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         UNIT_ASSERT(html.Contains("<th>Chunk pins</th>"));
         UNIT_ASSERT(html.Contains("<td>0</td><td>240</td><td>34.00 MiB</td><td>250</td><td>0</td><td>2</td><td>1</td>"));
         UNIT_ASSERT(html.Contains("href=\"#overview\" role=\"tab\""));
-        UNIT_ASSERT(html.Contains("window.location.hash:'#overview'"));
         UNIT_ASSERT(html.Contains("<dt>Share of tablet space</dt><dd>25.0%</dd>"));
         info.StatsChunks = 0;
         UNIT_ASSERT(RenderDDiskMonPage(info, nullptr, query, {}).Contains("<dt>Share of tablet space</dt><dd>-</dd>"));

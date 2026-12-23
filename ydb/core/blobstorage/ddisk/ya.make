@@ -37,6 +37,8 @@ LIBRARY()
 
     PEERDIR(
         library/cpp/json
+        library/cpp/resource
+        ydb/core/blobstorage/ddisk/resources
         ydb/core/protos
         ydb/core/blobstorage/vdisk/common
         ydb/library/pdisk_io

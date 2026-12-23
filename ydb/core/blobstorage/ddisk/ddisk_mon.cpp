@@ -1,6 +1,7 @@
 #include "ddisk_mon.h"
 
 #include <library/cpp/json/json_writer.h>
+#include <library/cpp/resource/resource.h>
 
 #include <util/stream/str.h>
 #include <util/string/cast.h>
@@ -13,6 +14,16 @@
 
 namespace NKikimr::NDDisk {
 namespace {
+
+// Cache the decompressed, immutable assets at their call sites.
+TString LoadResource(TStringBuf key) {
+    TString content;
+    if (!NResource::FindExact(key, &content)) {
+        // Keep the server-rendered diagnostics usable if an asset is missing.
+        return {};
+    }
+    return content;
+}
 
 TString Html(TStringBuf value) {
     TString result;
@@ -165,19 +176,7 @@ void DiagnosticFields(TStringStream* out, TStringBuf title, const std::vector<TD
 }
 
 void Diagnostics(TStringStream* out, const TDDiskMonInfo& info) {
-    *out << "<style>.ddisk-diagnostics{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:42px}"
-        ".ddisk-diagnostics .ddisk-state{display:inline-block;padding:2px 8px;border-radius:4px;}"
-        ".ddisk-diagnostics .ddisk-state-ready{background:#eaf5ee;color:#23733c;}"
-        ".ddisk-diagnostics .ddisk-state-broken{background:#fbeaea;color:#a33;}"
-        ".ddisk-diagnostics .ddisk-state-pending{background:#fff4dc;color:#856017;}"
-        ".ddisk-diagnostics .ddisk-state-unknown{background:#eee;color:#666;}"
-        ".ddisk-diagnostics section{margin-bottom:30px}.ddisk-diagnostics h3{margin-top:0}"
-        ".ddisk-diagnostics h4{font-size:13px;color:#777;margin-top:18px}"
-        ".ddisk-diagnostics table{table-layout:fixed}.ddisk-diagnostics td{overflow-wrap:anywhere}"
-        ".ddisk-diagnostics td:last-child{text-align:right;font-variant-numeric:tabular-nums;width:35%}"
-        ".ddisk-diagnostics .ddisk-identity td:last-child{width:57%}"
-        "@media(max-width:767px){.ddisk-diagnostics{grid-template-columns:1fr;gap:0}}</style>"
-        "<div class=\"ddisk-diagnostics\"><div><section><h3>Health</h3>"
+    *out << "<div class=\"ddisk-diagnostics\"><div><section><h3>Health</h3>"
         "<table class=\"table table-condensed\"><tbody>";
     auto state = [&](TStringBuf name, TStringBuf value) {
         *out << "<tr>";
@@ -264,16 +263,18 @@ constexpr TOperationSeries OperationSeries[] = {
     {"Write", "Write", "#9e79bd"},
 };
 
+void Swatch(TStringStream* out, TStringBuf cssClass, TStringBuf color) {
+    *out << "<svg class=\"" << cssClass << "\" aria-hidden=\"true\" fill=\"" << color
+        << "\"><rect width=\"100%\" height=\"100%\" rx=\"2\"/></svg>";
+}
+
 void Operations(TStringStream* out, TStringBuf title, const std::vector<TDDiskMonOperation>& operations,
     EOperationScope scope, bool compact = false) {
     if (!title.empty()) {
         *out << "<h3>" << Html(title) << "</h3>";
     }
     if (compact) {
-        *out << "<style>.ddisk-operation-table td:not(:first-child),.ddisk-operation-table th:not(:first-child)"
-            "{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;}"
-            ".ddisk-operation-swatch{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:7px;}"
-            "</style><div class=\"ddisk-operation-table\">";
+        *out << "<div class=\"ddisk-operation-table\">";
         if (scope == EOperationScope::DirectIo) {
             Table(out, {"Operation", "Requests total", "Transferred total", "In flight now"});
         } else {
@@ -290,8 +291,9 @@ void Operations(TStringStream* out, TStringBuf title, const std::vector<TDDiskMo
                 continue;
             }
             auto& op = *it;
-            *out << "<tr><td><span class=\"ddisk-operation-swatch\" aria-hidden=\"true\" style=\"background:"
-                << series.Color << "\"></span>" << Html(series.Label) << "</td>";
+            *out << "<tr><td>";
+            Swatch(out, "ddisk-operation-swatch", series.Color);
+            *out << Html(series.Label) << "</td>";
             if (scope != EOperationScope::DirectIo) {
                 Cell(out, op.Rate ? GroupDigits(Sprintf("%.1f", op.Rate->Iops)) : TString("unknown"));
                 Cell(out, op.Rate ? ByteRate(op.Rate->BytesPerSecond) : TString("unknown"));
@@ -380,8 +382,7 @@ bool SpaceShare(TStringStream* out, const TDDiskMonInfo& info, const TPersistent
         {"available", "Unallocated share", available},
         {"shortfall", "Reserve shortfall", shortfall},
     };
-    *out << "<style>.ddisk-space-summary{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;margin-bottom:12px;}</style>"
-        "<div class=\"ddisk-space-summary\"><span>DDisk + PB fair share <strong>"
+    *out << "<div class=\"ddisk-space-summary\"><span>DDisk + PB fair share <strong>"
         << Capacity(sample.TotalChunks, info.ChunkSize) << "</strong></span><span>Allocated <strong>"
         << Capacity(allocated, info.ChunkSize) << " / " << Sprintf("%.1f%%", 100.0 * allocated / sample.TotalChunks)
         << "</strong></span></div>";
@@ -424,25 +425,7 @@ void Space(TStringStream* out, const TDDiskMonInfo& info, const TPersistentBuffe
     *out << "<h3>Space</h3>";
     SpaceHistory(out, info);
     SpaceShare(out, info, pb);
-    *out << "<style>"
-        ".ddisk-space-details{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:30px;margin-top:24px;}"
-        ".ddisk-space-details>section{min-width:0;}"
-        ".ddisk-space-details .ddisk-memory-history{grid-template-columns:minmax(0,1fr);}"
-        ".ddisk-space-details h3{margin-top:0;}"
-        ".ddisk-space-title{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:8px;}"
-        ".ddisk-space-title>span,.ddisk-space-unit{color:#777;font-size:12px;}"
-        ".ddisk-space-details td:not(:first-child),.ddisk-space-details th:not(:first-child){text-align:right;font-variant-numeric:tabular-nums;}"
-        ".ddisk-space-details td:not(:first-child){white-space:nowrap;}"
-        ".ddisk-space-resource td:first-child:before{content:'';display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:8px;}"
-        ".ddisk-space-resource-data td:first-child:before{background:#377bba;}"
-        ".ddisk-space-resource-integrity td:first-child:before{background:#9e79bd;}"
-        ".ddisk-space-resource-pb td:first-child:before{background:#5caaa5;}"
-        ".ddisk-space-resource-reserve td:first-child:before{background:#d4d7dc;}"
-        ".ddisk-space-total{font-weight:600;}"
-        ".ddisk-space-processes{display:flex;flex-wrap:wrap;gap:8px 22px;color:#777;margin-top:14px;}"
-        ".ddisk-space-processes strong{color:#333;margin-left:5px;}"
-        "@media(max-width:767px){.ddisk-space-details{grid-template-columns:1fr;}}"
-        "</style><div class=\"ddisk-space-details\"><section>"
+    *out << "<div class=\"ddisk-space-details\"><section>"
         "<div class=\"ddisk-space-title\"><h3>Allocated chunks</h3><span>Chunk size <strong>"
         << (info.ChunkSize ? Bytes(info.ChunkSize) : TString("unknown")) << "</strong></span></div>";
     Table(out, {"Resource", "Chunks", "Allocation"});
@@ -597,57 +580,13 @@ void MemoryChart(TStringStream* out, TStringBuf title, TStringBuf tooltipLabel, 
     *out << "</section>";
 }
 
-void HistoryChartStyles(TStringStream* out) {
-    *out << "<style>.ddisk-memory-history{display:grid;grid-template-columns:1fr 1fr;gap:30px;}"
-        ".ddisk-memory-history>section{min-width:0;}"
-        ".ddisk-memory-values{display:flex;justify-content:space-between;color:#777;font-size:12px;}"
-        ".ddisk-memory-values strong{color:#333;}"
-        "@media(max-width:767px){.ddisk-memory-history{grid-template-columns:1fr;}}"
-        "</style>";
-}
-
 void MetricComponents(TStringStream* out) {
-    *out << R"HTML(<link rel="stylesheet" href="../../static/metric-chart/chart.css">
-<script type="module">
-import {createMetricChart,createMetricChartCursorGroup,formatMetricValue} from '../../static/metric-chart/chart.js';
-import {createAllocationBar} from '../../static/metric-chart/allocation.js';
-const charts=[],cursorGroup=createMetricChartCursorGroup();
-for(const host of document.querySelectorAll('[data-chart]')){
-    const data=JSON.parse(host.dataset.chart);
-    const chart=createMetricChart(host,{
-        settings:data.settings,legend:false,tooltipOrder:'series',tooltipTotal:data.tooltipTotal||false,
-        cursorGroup,plotLeft:100,
-    });
-    chart.setData(data);charts.push(chart);
-}
-const bars=[],allocations=[];
-const rows=document.querySelectorAll('[data-tablet-row]');
-function highlight(key){
-    bars.forEach(bar=>bar.highlight(key));
-    rows.forEach(row=>row.classList.toggle('share-highlight',row.dataset.tabletRow===key));
-}
-for(const host of document.querySelectorAll('[data-allocation]')){
-    const data=JSON.parse(host.dataset.allocation);
-    const bar=createAllocationBar(host,{
-        mode:'prepared',summary:false,legend:data.legend,segmentLabels:data.segmentLabels,
-        title:data.title,entityLabel:data.entityLabel,emptyText:data.emptyText,
-        formatValue:value=>formatMetricValue(value,{unit:data.unit,precision:2}),
-        onHover:host.dataset.shareBar?segment=>highlight(segment?.key):undefined,
-    });
-    bar.setData(data);allocations.push(bar);if(host.dataset.shareBar)bars.push(bar);
-}
-for(const row of rows){
-    row.addEventListener('pointerenter',()=>highlight(row.dataset.tabletRow));
-    row.addEventListener('pointerleave',()=>highlight(null));
-    row.addEventListener('focusin',()=>highlight(row.dataset.tabletRow));
-    row.addEventListener('focusout',()=>highlight(null));
-}
-window.addEventListener('pagehide',()=>{charts.forEach(chart=>chart.destroy());allocations.forEach(bar=>bar.destroy());},{once:true});
-</script>)HTML";
+    static const TString charts = LoadResource("ddisk/charts.js");
+    *out << "<link rel=\"stylesheet\" href=\"../../static/metric-chart/chart.css\">"
+        << "<script type=\"module\">" << charts << "</script>";
 }
 
 void MemoryHistory(TStringStream* out, const TDDiskMonInfo& info) {
-    HistoryChartStyles(out);
     *out << "<div class=\"ddisk-memory-history\">";
     MemoryChart(out, "DDisk checksum cache (estimated)", "Checksum cache", "#9e79bd", info.Memory, info.CollectedAt);
     *out << "</div>";
@@ -708,10 +647,7 @@ void WaitingRequests(TStringStream* out, const TDDiskMonInfo& info) {
         }
         *out << "</td></tr>";
     };
-    *out << "<style>.ddisk-waiting-requests td:last-child{text-align:right;font-variant-numeric:tabular-nums;}"
-        ".ddisk-waiting-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:30px;}"
-        "@media(max-width:700px){.ddisk-waiting-columns{grid-template-columns:1fr;gap:0;}}"
-        "</style><div class=\"ddisk-waiting-requests\"><h3>Requests waiting for</h3>"
+    *out << "<div class=\"ddisk-waiting-requests\"><h3>Requests waiting for</h3>"
         "<div class=\"ddisk-waiting-columns\"><section><table class=\"table table-condensed\"><tbody>";
     metric("DDisk initialization / recovery", info.PendingQueries);
     metric("Data chunk allocation", info.PendingAllocation);
@@ -747,32 +683,16 @@ void Tablet(TStringStream* out, const TDDiskMonInfo& info,
             groups[session.DirectBlockGroupIndex].Session = &session;
         }
     }
-    *out << R"HTML(<style>
-.ddisk-tablet h2{overflow-wrap:anywhere;}
-.ddisk-tablet-tabs{display:flex;border-bottom:1px solid #ddd;margin:20px 0;}
-.ddisk-tablet-tabs a{padding:10px 16px;border:1px solid transparent;border-radius:4px 4px 0 0;margin-bottom:-1px;}
-.ddisk-tablet-tabs a[aria-selected=true]{color:#333;background:#fff;border-color:#ddd;border-bottom-color:#fff;}
-.ddisk-tablet-panel[hidden]{display:none;}
-.ddisk-tablet-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px;}
-.ddisk-tablet-summary{padding-bottom:18px;border-bottom:1px solid #ddd;}
-.ddisk-tablet-fields{margin:0;font-variant-numeric:tabular-nums;}
-.ddisk-tablet-fields>div{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;margin:5px 0;}
-.ddisk-tablet-fields dt{font-weight:normal;color:#666;}
-.ddisk-tablet-fields dd{margin:0;overflow-wrap:anywhere;}
-.ddisk-connection-type{display:inline-block;background:#eef2f5;border-radius:3px;padding:2px 7px;margin-right:6px;}
-@media(max-width:600px){.ddisk-tablet-grid{grid-template-columns:minmax(0,1fr);gap:12px;}}
-</style><div class="ddisk-tablet" id="ddisk-tablet-detail">)HTML";
+    *out << R"HTML(<div class="ddisk-tablet" id="ddisk-tablet-detail">)HTML";
     auto disk = std::find_if(info.Tablets.begin(), info.Tablets.end(), [tabletId](const auto& row) {
         return row.TabletId == tabletId;
     });
+    static const TString tabs = LoadResource("ddisk/tablet-tabs.html");
     *out << "<p>&larr; " << pageLink(listQuery, "Tablets") << "</p><p class=\"text-muted\">DDisk "
         << Html(info.Id) << " / " << tabletId << "</p><h2>Tablet " << tabletId << "</h2><p>Node "
         << info.NodeId << " / PDisk " << info.PDiskId << " / Slot " << info.SlotId << "</p>"
-        << "<nav class=\"ddisk-tablet-tabs\" role=\"tablist\" aria-label=\"Tablet sections\">"
-        "<a id=\"ddisk-overview-tab\" href=\"#overview\" role=\"tab\" aria-controls=\"ddisk-overview-panel\">Overview</a>"
-        "<a id=\"ddisk-chunks-tab\" href=\"#chunks\" role=\"tab\" aria-controls=\"ddisk-chunks-panel\">Chunks</a>"
-        "<a id=\"ddisk-connections-tab\" href=\"#connections\" role=\"tab\" aria-controls=\"ddisk-connections-panel\">DBG connections</a>"
-        "</nav><section id=\"ddisk-overview-panel\" class=\"ddisk-tablet-panel\" role=\"tabpanel\" aria-labelledby=\"ddisk-overview-tab\">"
+        << tabs
+        << "<section id=\"ddisk-overview-panel\" class=\"ddisk-tablet-panel\" role=\"tabpanel\" aria-labelledby=\"ddisk-overview-tab\">"
         "<div class=\"ddisk-tablet-grid\"><section><h3>Data</h3><dl class=\"ddisk-tablet-fields\">";
     TabletField(out, "Allocated", disk != info.Tablets.end() ? Capacity(disk->DataChunks, info.ChunkSize)
         : info.MoreTablets ? TString("unknown") : TString("0 B"));
@@ -865,34 +785,8 @@ void Tablet(TStringStream* out, const TDDiskMonInfo& info,
     if (info.MoreConnections) {
         *out << "<p class=\"text-muted\">Session list truncated.</p>";
     }
-    *out << R"HTML(</section><script>(function(){
-var root=document.getElementById('ddisk-tablet-detail');
-var tabs=Array.from(root.querySelectorAll('[role=tab]'));
-function selectTab(){
-    var selected=['#connections','#chunks'].includes(window.location.hash)?window.location.hash:'#overview';
-    tabs.forEach(function(tab){
-        var active=tab.getAttribute('href')===selected;
-        tab.setAttribute('aria-selected',String(active));
-        tab.tabIndex=active?0:-1;
-        document.getElementById(tab.getAttribute('aria-controls')).hidden=!active;
-    });
-}
-selectTab();
-window.addEventListener('hashchange',selectTab);
-root.querySelector('[role=tablist]').addEventListener('keydown',function(event){
-    var index=tabs.indexOf(event.target);
-    if(index<0)return;
-    if(event.key==='ArrowRight')index=(index+1)%tabs.length;
-    else if(event.key==='ArrowLeft')index=(index+tabs.length-1)%tabs.length;
-    else if(event.key==='Home')index=0;
-    else if(event.key==='End')index=tabs.length-1;
-    else return;
-    event.preventDefault();
-    window.location.hash=tabs[index].getAttribute('href');
-    selectTab();
-    tabs[index].focus();
-});
-})();</script></div>)HTML";
+    static const TString script = LoadResource("ddisk/tablet.js");
+    *out << "</section><script>" << script << "</script></div>";
 }
 
 TDDiskMonRate TabletRate(const TDDiskMonTabletStats& row) {
@@ -945,16 +839,7 @@ void TabletResources(TStringStream* out, const TDDiskMonInfo& info, const TPersi
     auto link = [&query](TStringBuf target, TStringBuf label) {
         return Link(target, label, query.RefreshRate);
     };
-    *out << R"(<style>
-.ddisk-tablet-resources{position:relative;margin-top:22px;}
-.ddisk-share-head{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin:20px 0 10px;}
-.ddisk-share-head strong{font-size:16px;}.ddisk-share-total{margin-left:auto;}
-.ddisk-tablet-resources .tablet-stats td:not(:first-child),.ddisk-tablet-resources .tablet-stats th:not(:first-child){text-align:right;font-variant-numeric:tabular-nums;}
-.ddisk-tablet-resources .tablet-stats{margin-top:18px;}.ddisk-share-swatch{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:7px;}
-.ddisk-tablet-resources tr.share-highlight{background:#f1f4f8;}
-.ddisk-tablet-search{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:24px;}
-.ddisk-tablet-search input[type=text]{max-width:310px;width:100%;}.ddisk-tablet-pages{display:flex;gap:20px;justify-content:flex-end;}
-</style><section class="ddisk-tablet-resources" aria-label="Tablet resource shares">)";
+    *out << R"(<section class="ddisk-tablet-resources" aria-label="Tablet resource shares">)";
     auto bar = [&](TStringBuf kind, TStringBuf title, const auto& shares, double total) {
         bool space = kind == "space";
         bool iops = kind == "iops";
@@ -1052,14 +937,14 @@ void TabletResources(TStringStream* out, const TDDiskMonInfo& info, const TPersi
     if (!query.StatsOther.empty() && !query.SearchTabletId) {
         *out << "<p>Other / " << (query.StatsOther == "space" ? "Allocated space" : query.StatsOther == "iops" ? "IOPS" : "Throughput") << "</p>";
     }
-    *out << "<div class=\"table-responsive\"><table class=\"table table-condensed tablet-stats\"><thead><tr>"
-        "<th>Tablet</th><th>IOPS (share)</th><th>Throughput (share)</th><th>Chunks (allocated bytes)</th><th>Share of fair quota</th>"
-        "</tr></thead><tbody>";
+    static const TString columns = LoadResource("ddisk/tablet-columns.html");
+    *out << "<div class=\"table-responsive\"><table class=\"table table-condensed tablet-stats\">"
+        << columns << "<tbody>";
     for (auto& row : info.TabletStats) {
         auto rate = TabletRate(row);
-        *out << "<tr data-tablet-row=\"" << row.TabletId << "\" data-tablet-id=\"" << row.TabletId << "\"><td>"
-            << "<span class=\"ddisk-share-swatch\" style=\"background:" << color(row.TabletId) << "\"></span>"
-            << link("tab=tablets&tabletId=" + ToString(row.TabletId), ToString(row.TabletId)) << "</td>";
+        *out << "<tr data-tablet-row=\"" << row.TabletId << "\" data-tablet-id=\"" << row.TabletId << "\"><td>";
+        Swatch(out, "ddisk-share-swatch", color(row.TabletId));
+        *out << link("tab=tablets&tabletId=" + ToString(row.TabletId), ToString(row.TabletId)) << "</td>";
         Cell(out, GroupDigits(Sprintf("%.1f", rate.Iops)) + " (" + percent(rate.Iops, info.StatsIops) + ")");
         Cell(out, ByteRate(rate.BytesPerSecond) + " (" + percent(rate.BytesPerSecond, info.StatsBytesPerSecond) + ")");
         Cell(out, GroupDigits(ToString(row.Chunks)) + " (" + Bytes(row.Chunks * info.ChunkSize) + ")");
@@ -1171,9 +1056,12 @@ TString RenderDDiskMonPage(const TDDiskMonInfo& info, const TPersistentBufferMon
     auto pageLink = [&query](TStringBuf target, TStringBuf label) {
         return Link(target, label, query.RefreshRate);
     };
+    static const TString styles = LoadResource("ddisk/ddisk.css");
+    out << "<style>" << styles << "</style>";
     if (query.RefreshRate) {
+        static const TString refresh = LoadResource("ddisk/refresh.js");
         ui64 timeout = std::min<ui64>(ui64(query.RefreshRate) * 1000, 2147483647);
-        out << "<script>setTimeout(function(){window.location.reload();}," << timeout << ");</script>";
+        out << "<script data-refresh-ms=\"" << timeout << "\">" << refresh << "</script>";
     }
     if (query.TabletId) {
         Tablet(&out, info, query);
@@ -1189,19 +1077,7 @@ TString RenderDDiskMonPage(const TDDiskMonInfo& info, const TPersistentBufferMon
         out << "<p class=\"text-warning\">Shared space unavailable: " << Html(pbError.empty() ? TStringBuf("unknown") : pbError) << "</p>";
     }
     if (tab == "overview") {
-        out << "<style>"
-            ".ddisk-status{display:flex;align-items:center;flex-wrap:wrap;gap:12px 24px;margin:16px 0;}"
-            ".ddisk-status-item{display:inline-flex;align-items:center;gap:7px;white-space:nowrap;}"
-            ".ddisk-state,.ddisk-backend{display:inline-flex;align-items:center;padding:2px 8px;border-radius:4px;font-weight:600;}"
-            ".ddisk-state:before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor;margin-right:6px;}"
-            ".ddisk-state-ready{background:#eaf5ee;color:#23733c;}"
-            ".ddisk-state-broken{background:#fce9e9;color:#ac2929;}"
-            ".ddisk-state-pending{background:#fff2d8;color:#805400;}"
-            ".ddisk-state-unknown{background:#eee;color:#666;}"
-            ".ddisk-backend{background:#eef2f6;color:#43566b;}"
-            ".ddisk-uptime{margin-left:auto;color:#666;}"
-            ".ddisk-uptime-value{color:#333;font-variant-numeric:tabular-nums;}"
-            "</style><div class=\"ddisk-status\">"
+        out << "<div class=\"ddisk-status\">"
             "<span class=\"ddisk-status-item\">DDisk " << StateBadge(info.State) << "</span>"
             "<span class=\"ddisk-status-item\">Backend <span class=\"ddisk-backend\">" << Html(info.Backend) << "</span></span>"
             "<span class=\"ddisk-status-item ddisk-uptime\">Uptime <span class=\"ddisk-uptime-value\">"
@@ -1222,12 +1098,7 @@ TString RenderDDiskMonPage(const TDDiskMonInfo& info, const TPersistentBufferMon
             Field(&out, "Free DDisk reserve", Capacity(info.ReservedChunks, info.ChunkSize));
             out << "</tbody></table>";
         }
-        out << "</div><div class=\"col-md-6\"><style>"
-            ".ddisk-operation-heading{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;}"
-            ".ddisk-operation-heading span{color:#777;font-size:12px;}"
-            ".ddisk-operation-rates td:not(:first-child),.ddisk-operation-rates th:not(:first-child)"
-            "{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums;}"
-            "</style><div class=\"ddisk-operation-heading\"><h3>DDisk operations</h3><span>"
+        out << "</div><div class=\"col-md-6\"><div class=\"ddisk-operation-heading\"><h3>DDisk operations</h3><span>"
             << (info.RateWindowSeconds ? Sprintf("%.1fs average", *info.RateWindowSeconds) : TString("Collecting rates"))
             << "</span></div><div class=\"ddisk-operation-rates\">";
         Table(&out, {"Operation", "IOPS", "Throughput"});
@@ -1255,7 +1126,6 @@ TString RenderDDiskMonPage(const TDDiskMonInfo& info, const TPersistentBufferMon
     } else if (tab == "space") {
         Space(&out, info, pb);
     } else if (tab == "operations") {
-        HistoryChartStyles(&out);
         OperationHistory(&out, info, EOperationScope::DDisk);
         Operations(&out, {}, info.Operations, EOperationScope::DDisk, true);
         OperationHistory(&out, info, EOperationScope::DirectIo);

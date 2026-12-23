@@ -76,8 +76,10 @@ NKikimrSchemeOp::TPersQueueGroupDescription MakeOldConfig() {
     return result;
 }
 
-NPersQueue::TTopicConverterPtr MakeConverter(const NKikimrSchemeOp::TPersQueueGroupDescription& config) {
-    return NPersQueue::TTopicNameConverter::ForFirstClass(config.GetPQTabletConfig());
+NPersQueue::TTopicConverterPtr MakeConverter(const NKikimrSchemeOp::TPersQueueGroupDescription& config, bool firstClass = true) {
+    return firstClass
+        ? NPersQueue::TTopicNameConverter::ForFirstClass(config.GetPQTabletConfig())
+        : NPersQueue::TTopicNameConverter::ForFederation("Root/PQ", config.GetPQTabletConfig(), "");
 }
 
 Ydb::ResultSet MakeSelectResultSet(std::optional<ui32> partition, std::optional<ui64> seqNo) {
@@ -591,16 +593,16 @@ struct TEnv {
         return id;
     }
 
-    void SetupSm(NKikimrSchemeOp::TPersQueueGroupDescription config) {
+    void SetupSm(NKikimrSchemeOp::TPersQueueGroupDescription config, bool firstClass = true) {
         Config = std::move(config);
-        Converter = MakeConverter(Config);
+        Converter = MakeConverter(Config, firstClass);
         Chooser = CreatePartitionChooser(Config, true);
         Graph = MakeSharedPartitionGraph(Config);
     }
 
-    void SetupOld(NKikimrSchemeOp::TPersQueueGroupDescription config) {
+    void SetupOld(NKikimrSchemeOp::TPersQueueGroupDescription config, bool firstClass = true) {
         Config = std::move(config);
-        Converter = MakeConverter(Config);
+        Converter = MakeConverter(Config, firstClass);
         Chooser = CreatePartitionChooser(Config, true);
         Graph = MakeSharedPartitionGraph(Config);
     }
@@ -1183,15 +1185,18 @@ void SetupMigration(TEnv& env, bool split = false) {
     auto config = split ? MakeSmConfig() : MakeOldConfig();
     config.MutablePQTabletConfig()->SetYdbDatabasePath("/Root/local");
     config.MutablePQTabletConfig()->SetTopicPath("/Root/local/topic-1");
+    config.MutablePQTabletConfig()->SetFederationAccount("account");
+    config.MutablePQTabletConfig()->SetDC("dc1");
     config.MutablePQTabletConfig()->MutableId()->SetId(42);
     config.MutablePQTabletConfig()->MutableId()->SetTxStep(0);
     AddPartition(config, 0, {}, split ? std::optional<TString>("M") : std::nullopt);
     AddPartition(config, 1, split ? std::optional<TString>("M") : std::nullopt, {});
     if (split) {
-        env.SetupSm(std::move(config));
+        env.SetupSm(std::move(config), /*firstClass=*/false);
     } else {
-        env.SetupOld(std::move(config));
+        env.SetupOld(std::move(config), /*firstClass=*/false);
     }
+    UNIT_ASSERT_VALUES_EQUAL(env.Converter->GetClientsideName(), "rt3.dc1--account--topic-1");
     env.RegisterTablet(0, new TTabletMock());
     env.RegisterTablet(1, new TTabletMock());
     env.RegisterBalancer(new TTabletMock());
@@ -1707,7 +1712,7 @@ void SetupSplitMigration(TEnv& env, bool secondSplit = false) {
         AddPartition(config, 1, {}, "M");
     }
     AddPartition(config, 2, "M", {});
-    env.SetupSm(std::move(config));
+    env.SetupSm(std::move(config), /*firstClass=*/false);
     env.RegisterTablet(0, new TTabletMock(NKikimrPQ::ETopicPartitionStatus::Inactive, std::nullopt, 42));
     env.RegisterTablet(2, new TTabletMock());
 }

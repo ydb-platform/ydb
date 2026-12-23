@@ -144,7 +144,7 @@ class TestNfsTransferOperationCli(BaseCliTestWithDatabase):
     def get_cluster_configurator(cls):
         return KikimrConfigGenerator(extra_feature_flags=["enable_fs_backups", "enable_export_filtering"])
 
-    def wait_for_transfer(self, args, kind):
+    def wait_for_transfer(self, args):
         result = self.execute_ydb_cli_command(args + ["--format", "proto-json-base64"])
         operation_id = json.loads(result.stdout)["id"]
         operation = {}
@@ -158,11 +158,34 @@ class TestNfsTransferOperationCli(BaseCliTestWithDatabase):
         assert wait_for(is_ready, timeout_seconds=60), operation
         assert operation["id"] == operation_id
         assert operation["status"] == "SUCCESS", operation
+        return operation_id
+
+    def check_transfer_operation(self, args, kind):
+        operation_id = self.wait_for_transfer(args)
         listing = self.execute_ydb_cli_command(["operation", "list", kind])
         assert operation_id in listing.stdout, listing.stdout
         self.execute_ydb_cli_command(["operation", "forget", operation_id])
         listing = self.execute_ydb_cli_command(["operation", "list", kind])
         assert operation_id not in listing.stdout, listing.stdout
+
+    def test_export_from_relative_root_keeps_selected_table(self, tmp_path):
+        root_name = "relative_export_root"
+        source = f"{self.root_dir}/{root_name}"
+        # Applying the relative root twice would select the nested orders table.
+        nested = f"{source}/{root_name}"
+        self.driver.scheme_client.make_directory(source)
+        self.driver.scheme_client.make_directory(nested)
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            for directory in (source, nested):
+                table = f"{directory}/orders"
+                pool.execute_with_retries(f"CREATE TABLE `{table}` (id Uint64, PRIMARY KEY (id));")
+
+        self.wait_for_transfer([
+            "export", "nfs", "--fs-path", str(tmp_path), "--root-path", f"./{root_name}",
+            "--exclude", f"^{root_name}/",
+        ])
+
+        assert list(tmp_path.rglob("scheme.pb")) == [tmp_path / "orders" / "scheme.pb"]
 
     def test_export_and_import_selected_tables(self, tmp_path):
         source = f"{self.root_dir}/staging"
@@ -176,17 +199,17 @@ class TestNfsTransferOperationCli(BaseCliTestWithDatabase):
                 )
             pool.execute_with_retries(f"UPSERT INTO `{source}/orders` (id, quantity) VALUES (1, 7), (2, 19);")
 
-            self.wait_for_transfer([
+            self.check_transfer_operation([
                 "export", "nfs", "--fs-path", str(tmp_path), "--root-path", source,
                 "--item", "source=orders,destination=orders",
                 "--item", "source=scratch,destination=scratch",
-                "--exclude", "/scratch$", "--compression", "zstd-3",
+                "--exclude", "^scratch$", "--compression", "zstd-3",
             ], "export/nfs")
             assert (tmp_path / "orders" / "data_00.csv.zst").is_file()
             assert not (tmp_path / "scratch").exists()
 
             # Restore under a different name to keep the staging table available.
-            self.wait_for_transfer([
+            self.check_transfer_operation([
                 "import", "nfs", "--fs-path", str(tmp_path), "--destination-path", destination,
                 "--item", "source=orders,destination=orders_copy",
             ], "import/nfs")

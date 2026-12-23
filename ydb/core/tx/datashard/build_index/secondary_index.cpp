@@ -1154,7 +1154,7 @@ bool TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
         if (generated && request.GetOwnerId() != GetPathOwnerId()) {
             badRequest(TStringBuilder() << "Wrong table owner " << request.GetOwnerId() << ", expected " << GetPathOwnerId());
         }
-        if (!IsStateActive() || IsUserTableWriteBlocked()) {
+        if (!IsStateActive()) {
             badRequest(TStringBuilder() << "Shard " << TabletID() << " is " << State << " and not ready for requests");
         }
         if (!GetUserTables().contains(tableId.PathId.LocalPathId)) {

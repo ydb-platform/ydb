@@ -176,14 +176,28 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         UNIT_ASSERT(hasKeep(solo->GetVDiskId(normal->GetOrderNumber(lagging))));
     }
 
-    void CheckSoftBarrierDuringSync(bool restartReadOnly) {
+    enum class EBarrierRecovery {
+        ResumeSync,
+        ReadOnly,
+        Donor,
+    };
+
+    void CheckSoftBarrierDuringSync(EBarrierRecovery recovery) {
         using TEv = TEvBlobStorage;
+        const bool donor = recovery == EBarrierRecovery::Donor;
         TEnvironmentSetup env(TEnvironmentSetup::TSettings{
-            .NodeCount = 9,
+            .NodeCount = donor ? 12u : 9u,
+            .VDiskReplPausedAtStart = donor,
             .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
         });
         auto& runtime = env.Runtime;
+        if (donor) {
+            env.EnableDonorMode();
+        }
         env.CreateBoxAndPool(1, 1);
+        if (donor) {
+            env.CommenceReplication();
+        }
         env.Sim(TDuration::Seconds(30));
         const auto info = env.GetGroupInfo(env.GetGroups().front());
         const TString data = "payload";
@@ -230,12 +244,59 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         collect(hard, true);
         collect(soft, false);
         env.Sim(TDuration::Seconds(30));
-        env.CompactVDisk(service);
+        if (!donor) {
+            env.CompactVDisk(service);
+        }
         env.CheckBlob(service, disk, part(hard), data, NKikimrProto::NODATA);
         env.CheckBlob(service, disk, part(soft), data);
 
         runtime->FilterFunction = {};
-        if (restartReadOnly) {
+        if (donor) {
+            // Keep the original queue so it reconnects to the old slot after reassignment.
+            // Replication on the replacement stays paused to keep the donor alive.
+            const auto queue = env.CreateQueueActor(disk, NKikimrBlobStorage::GetFastRead, 1000);
+            NKikimrBlobStorage::TConfigRequest request;
+            request.SetIgnoreGroupFailModelChecks(true);
+            request.SetIgnoreDegradedGroupsChecks(true);
+            request.SetIgnoreDisintegratedGroupsChecks(true);
+            auto* move = request.AddCommand()->MutableReassignGroupDisk();
+            move->SetGroupId(disk.GroupID.GetRawId());
+            move->SetGroupGeneration(disk.GroupGeneration);
+            move->SetFailRealmIdx(disk.FailRealm);
+            move->SetFailDomainIdx(disk.FailDomain);
+            move->SetVDiskIdx(disk.VDisk);
+            const auto response = env.Invoke(request);
+            UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+            env.Sim(TDuration::Seconds(30));
+            const auto config = env.FetchBaseConfig();
+            bool found = false;
+            for (const auto& slot : config.GetVSlot()) {
+                for (const auto& old : slot.GetDonors()) {
+                    if (VDiskIDFromVDiskID(old.GetVDiskId()) == disk) {
+                        const auto& id = old.GetVSlotId();
+                        UNIT_ASSERT_VALUES_EQUAL(MakeBlobStorageVDiskID(id.GetNodeId(), id.GetPDiskId(), id.GetVSlotId()), service);
+                        found = true;
+                    }
+                }
+            }
+            UNIT_ASSERT(found);
+            const auto edge = runtime->AllocateEdgeActor(queue.NodeId());
+            const auto deadline = env.Now() + TDuration::Seconds(30);
+            auto query = TEv::TEvVGet::CreateExtremeDataQuery(disk, deadline, NKikimrBlobStorage::FastRead);
+            query->AddExtremeQuery(part(hard), 0, 0);
+            query->AddExtremeQuery(part(soft), 0, 0);
+            runtime->Send(new IEventHandle(queue, edge, query.release()), queue.NodeId());
+            const auto result = env.WaitForEdgeActorEvent<TEv::TEvVGetResult>(edge, true, deadline);
+            UNIT_ASSERT(result);
+            const auto& record = result->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(record.ResultSize(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetResult(0).GetStatus(), NKikimrProto::NODATA);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetResult(1).GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->GetBlobData(record.GetResult(1)).ConvertToString(), data);
+            return;
+        }
+        if (recovery == EBarrierRecovery::ReadOnly) {
             const auto [node, pdisk, slot] = DecomposeVDiskServiceId(service);
             env.SetVDiskReadOnly(node, pdisk, slot, disk, true);
             env.Sim(TDuration::Seconds(10));
@@ -258,11 +319,15 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
     }
 
     Y_UNIT_TEST(SoftBarrierWaitsForGenerationMetadata) {
-        CheckSoftBarrierDuringSync(false);
+        CheckSoftBarrierDuringSync(EBarrierRecovery::ResumeSync);
     }
 
     Y_UNIT_TEST(ReadOnlyRestartPreservesDeferredSoftBarrier) {
-        CheckSoftBarrierDuringSync(true);
+        CheckSoftBarrierDuringSync(EBarrierRecovery::ReadOnly);
+    }
+
+    Y_UNIT_TEST(DonorRestartPreservesDeferredSoftBarrier) {
+        CheckSoftBarrierDuringSync(EBarrierRecovery::Donor);
     }
 
     Y_UNIT_TEST(GcQuorum) {

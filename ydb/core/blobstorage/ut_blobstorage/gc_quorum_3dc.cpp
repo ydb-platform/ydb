@@ -1,8 +1,30 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
+#include <ydb/core/blobstorage/vdisk/syncer/blobstorage_syncer_data.h>
+#include <map>
 #include <random>
 #include <set>
 
 Y_UNIT_TEST_SUITE(Mirror3dc) {
+
+    bool HasKeep(TEnvironmentSetup& env, TActorId client, const TVDiskID& disk, const TLogoBlobID& kept) {
+        using TEv = TEvBlobStorage;
+        bool keep = false;
+        env.WithQueueId(disk, NKikimrBlobStorage::GetFastRead, [&](TActorId queue) {
+            const auto deadline = env.Now() + TDuration::Seconds(30);
+            auto query = TEv::TEvVGet::CreateExtremeIndexQuery(disk, deadline, NKikimrBlobStorage::FastRead);
+            query->AddExtremeQuery(kept, 0, 0);
+            env.Runtime->Send(new IEventHandle(queue, client, query.release()), client.NodeId());
+            const auto response = env.WaitForEdgeActorEvent<TEv::TEvVGetResult>(client, false, deadline);
+            UNIT_ASSERT(response);
+            const auto& record = response->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(record.ResultSize(), 1);
+            const auto& item = record.GetResult(0);
+            UNIT_ASSERT_VALUES_EQUAL(LogoBlobIDFromLogoBlobID(item.GetBlobID()), kept);
+            keep = item.GetKeep();
+        });
+        return keep;
+    }
 
     Y_UNIT_TEST(SoloWaitsForInheritedKeep) {
         using TGroupState = NKikimrBlobStorage::TGroupState;
@@ -97,28 +119,10 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         UNIT_ASSERT_VALUES_EQUAL(gc->Get()->Status, NKikimrProto::OK);
         env.Sim(TDuration::Seconds(30));
 
-        auto hasKeep = [&](const TVDiskID& disk) {
-            bool keep = false;
-            env.WithQueueId(disk, NKikimrBlobStorage::GetFastRead, [&](TActorId queue) {
-                const auto deadline = env.Now() + TDuration::Seconds(30);
-                auto query = TEv::TEvVGet::CreateExtremeIndexQuery(disk, deadline, NKikimrBlobStorage::FastRead);
-                query->AddExtremeQuery(kept, 0, 0);
-                runtime->Send(new IEventHandle(queue, client, query.release()), client.NodeId());
-                const auto response = env.WaitForEdgeActorEvent<TEv::TEvVGetResult>(client, false, deadline);
-                UNIT_ASSERT(response);
-                const auto& record = response->Get()->Record;
-                UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
-                UNIT_ASSERT_VALUES_EQUAL(record.ResultSize(), 1);
-                const auto& item = record.GetResult(0);
-                UNIT_ASSERT_VALUES_EQUAL(LogoBlobIDFromLogoBlobID(item.GetBlobID()), kept);
-                keep = item.GetKeep();
-            });
-            return keep;
-        };
         for (const auto& slot : normal->GetVDisks()) {
             const TVDiskID disk = normal->GetVDiskId(slot.OrderNumber);
             if (disk.FailRealm == survivor) {
-                UNIT_ASSERT_VALUES_EQUAL(hasKeep(disk), disk != lagging);
+                UNIT_ASSERT_VALUES_EQUAL(HasKeep(env, client, disk, kept), disk != lagging);
             }
         }
 
@@ -144,7 +148,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         env.Sim(TDuration::Seconds(60));
         const auto before = env.GetGroupInfo(groupId);
         UNIT_ASSERT_VALUES_EQUAL(ui32(before->GetMirror3dcState().State), ui32(TGroupState::DC_FAILURE_INV1));
-        UNIT_ASSERT(!hasKeep(before->GetVDiskId(normal->GetOrderNumber(lagging))));
+        UNIT_ASSERT(!HasKeep(env, client, before->GetVDiskId(normal->GetOrderNumber(lagging)), kept));
         UNIT_ASSERT(!delayedSync.empty());
         // Kill the other Included realm before A can acknowledge this generation.
         // Neither the excluded realm nor the original Keep recipients may feed A.
@@ -173,7 +177,166 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         UNIT_ASSERT_VALUES_EQUAL(ui32(solo->GetFailRealmState(survivor)), ui32(TDataCenterState::INCLUDED));
 
         UNIT_ASSERT(sawLocalFullSync);
-        UNIT_ASSERT(hasKeep(solo->GetVDiskId(normal->GetOrderNumber(lagging))));
+        UNIT_ASSERT(HasKeep(env, client, solo->GetVDiskId(normal->GetOrderNumber(lagging)), kept));
+    }
+
+    Y_UNIT_TEST(CancelSoloRecoveryPreservesKeep) {
+        using G = NKikimrBlobStorage::TGroupState;
+        using DC = NKikimrBlobStorage::TDataCenterState;
+        using TEv = TEvBlobStorage;
+        TFeatureFlags flags;
+        flags.SetEnableVDiskGroupConfigPersistence(true);
+        TEnvironmentSetup env({.NodeCount = 9, .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+            .FeatureFlags = flags});
+        auto& runtime = env.Runtime;
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(30));
+        const ui32 groupId = env.GetGroups().front();
+        const auto initial = env.GetGroupInfo(groupId);
+        std::map<ui32, ui32> realms;
+        for (const auto& disk : initial->GetVDisks()) {
+            realms.emplace(initial->GetActorId(disk.OrderNumber).NodeId(), disk.VDiskIdShort.FailRealm);
+        }
+        const ui32 survivor = realms.at(env.Settings.ControllerNodeId);
+        const ui32 returning = (survivor + 1) % 3;
+        const auto config = env.FetchBaseConfig();
+        auto policy = [&](bool recover, bool initialize = false) {
+            NKikimrBlobStorage::TConfigRequest request;
+            if (initialize) {
+                auto* pool = request.AddCommand()->MutableUpdateStoragePoolSettings();
+                pool->SetBoxId(1);
+                pool->SetStoragePoolId(1);
+                pool->MutableSettings()->SetTargetInvariant(G::INVARIANT_2);
+            }
+            auto* change = request.AddCommand()->MutableDefineDataCenterStates();
+            for (const auto& group : config.GetGroup()) {
+                if (group.GetGroupId() == groupId) {
+                    for (ui32 realm = 0; realm < 3; ++realm) {
+                        if (realm != survivor && !(recover && realm == returning)) {
+                            auto* dc = change->AddDataCenter();
+                            dc->SetName(group.GetFailRealms(realm).GetDataCenter());
+                            dc->SetState(DC::EXCLUDED);
+                        }
+                    }
+                }
+            }
+            const auto response = env.Invoke(request);
+            UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        };
+        const TString data = "payload";
+        const TLogoBlobID kept(100502, 1, 1, 0, data.size(), 0);
+        ui32 primary = 0;
+        for (ui32 part = 0; part < 3; ++part) {
+            const auto disk = initial->GetVDiskInSubgroup(part, kept.Hash());
+            env.PutBlob(disk, TLogoBlobID(kept, part + 1), data);
+            if (disk.FailRealm == survivor) {
+                primary = part;
+            }
+        }
+        const auto order = initial->GetOrderNumber(initial->GetVDiskInSubgroup(primary, kept.Hash()));
+        const auto service = initial->GetActorId(order);
+        const TActorId client = runtime->AllocateEdgeActor(env.Settings.ControllerNodeId);
+        policy(false, true);
+        env.Sim(TDuration::Minutes(3));
+        const auto solo = env.GetGroupInfo(groupId);
+        UNIT_ASSERT_VALUES_EQUAL(ui32(solo->GetMirror3dcState().State), ui32(G::DC_SOLO_INV2));
+
+        const ui32 active = solo->GroupGeneration + 2; // PENDING, then W=2+2.
+        bool pausePulls = false;
+        bool holdSolo = true;
+        ui32 blocked = 0;
+        std::set<ui32> ordinary;
+        std::vector<std::pair<ui32, std::unique_ptr<IEventHandle>>> delayed;
+        Y_DEFER { runtime->FilterFunction = {}; };
+        runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
+            const auto type = event->GetTypeRewrite();
+            if (type == TEv::EvVCollectGarbage && dst == service.NodeId()) {
+                // INV2 can acknowledge Keep on the other two surviving disks.
+                return !event->Get<TEv::TEvVCollectGarbage>()->Record.KeepSize();
+            }
+            if (pausePulls && dst == service.NodeId() && (type == TEv::EvVSyncResult || type == TEv::EvVSyncFullResult)) {
+                delayed.emplace_back(dst, std::move(event));
+                return false;
+            }
+            if (type == TEv::EvPeerSyncedForGeneration && realms.at(dst) == survivor) {
+                const auto& peer = event->Get<TEvPeerSyncedForGeneration>()->Peer;
+                if (peer.GroupGeneration == active && peer.FailRealm == returning) {
+                    ++blocked;
+                    return false;
+                }
+                if (holdSolo && peer.GroupGeneration == active + 1) {
+                    delayed.emplace_back(dst, std::move(event));
+                    return false;
+                }
+            }
+            if (type == TEv::EvVStatusResult) {
+                const auto& status = event->Get<TEv::TEvVStatusResult>()->Record;
+                const auto& id = status.GetVDiskID();
+                if (id.GetGroupGeneration() == active && id.GetRing() == survivor && status.GetReplicated()) {
+                    UNIT_ASSERT(!status.GetDurabilityReplicated());
+                    ordinary.insert(id.GetDomain());
+                }
+            }
+            return true;
+        };
+        policy(true);
+        env.Sim(TDuration::Minutes(1));
+        const auto recovering = env.GetGroupInfo(groupId);
+        UNIT_ASSERT_VALUES_EQUAL(recovering->GroupGeneration, active);
+        UNIT_ASSERT_VALUES_EQUAL(ui32(recovering->GetMirror3dcState().State), ui32(G::DC_SOLO_RECOVERY_INV2));
+        UNIT_ASSERT(blocked);
+        pausePulls = true;
+        auto collect = [&](bool barrier) {
+            runtime->WrapInActorContext(client, [&] {
+                SendToBSProxy(client, initial->GroupID, new TEv::TEvCollectGarbage(kept.TabletID(), 1, barrier ? 2 : 1,
+                    kept.Channel(), barrier, barrier ? 1 : 0, barrier ? 1 : 0,
+                    barrier ? nullptr : new TVector<TLogoBlobID>{kept}, nullptr, env.Now() + TDuration::Seconds(30), false));
+            });
+            auto gc = env.WaitForEdgeActorEvent<TEv::TEvCollectGarbageResult>(client, false);
+            UNIT_ASSERT_VALUES_EQUAL(gc->Get()->Status, NKikimrProto::OK);
+        };
+        collect(false);
+        collect(true);
+        env.Sim(TDuration::Seconds(5));
+        const auto disk = recovering->GetVDiskId(order);
+        UNIT_ASSERT(!HasKeep(env, client, disk, kept));
+        env.CheckBlob(service, disk, TLogoBlobID(kept, primary + 1), data);
+        for (const auto& [node, realm] : realms) {
+            if (realm == returning) {
+                env.StopNode(node);
+            }
+        }
+        ordinary.clear();
+        policy(false);
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT_GE(ordinary.size(), 2u);
+        const auto restored = env.GetGroupInfo(groupId);
+        UNIT_ASSERT_VALUES_EQUAL(restored->GroupGeneration, active + 1);
+        UNIT_ASSERT(restored->GetMirror3dcState().State == G::DC_SOLO_INV2);
+        UNIT_ASSERT(restored->GetMirror3dcState().FailRealmStates == solo->GetMirror3dcState().FailRealmStates);
+
+        // A second attempt to recover must wait for this Solo generation.
+        policy(true);
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(env.GetGroupInfo(groupId)->GroupGeneration, active + 1);
+        pausePulls = false;
+        for (auto& [node, event] : std::exchange(delayed, {})) {
+            runtime->Schedule(runtime->GetClock(), event.release(), nullptr, node);
+        }
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(HasKeep(env, client, restored->GetVDiskId(order), kept));
+        UNIT_ASSERT_VALUES_EQUAL(env.GetGroupInfo(groupId)->GroupGeneration, active + 1);
+        holdSolo = false;
+        for (auto& [node, event] : delayed) {
+            runtime->Schedule(runtime->GetClock(), event.release(), nullptr, node);
+        }
+        env.Sim(TDuration::Minutes(2));
+        const auto next = env.GetGroupInfo(groupId);
+        UNIT_ASSERT_VALUES_EQUAL(next->GroupGeneration, active + 2);
+        UNIT_ASSERT(next->GetMirror3dcState().State == G::DC_SOLO_RECOVERY_INV2_PENDING);
+        UNIT_ASSERT(HasKeep(env, client, next->GetVDiskId(order), kept));
+        env.CompactVDisk(service);
+        env.CheckBlob(service, next->GetVDiskId(order), TLogoBlobID(kept, primary + 1), data);
     }
 
     enum class EBarrierRecovery {

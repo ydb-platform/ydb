@@ -1778,9 +1778,14 @@ namespace NKikimr {
             YDB_LOG_DEBUG_CTX_COMP(ctx, BS_VDISK_OTHER, "TEvVStatus",
                 {"VDiskLogPrefix", VCtx->VDiskLogPrefix},
                 {"marker", "BSVS20"});
+            // Cancellation of active Solo recovery relies on ordinary replication
+            // while metadata sync is blocked. Do not count a disk with unreadable data.
+            using G = NKikimrBlobStorage::TGroupState;
+            const auto state = GInfo->GetMirror3dcState().State;
+            const bool soloRecovery = state == G::DC_SOLO_RECOVERY_INV1 || state == G::DC_SOLO_RECOVERY_INV2;
             const TActorId aid = ctx.Register(CreateStatusRequestHandler(VCtx, Db->SkeletonID, Db->SyncerID, Db->SyncLogID,
                 IFaceMonGroup, SelfVDiskId, Db->GetVDiskIncarnationGuid(), GInfo, ev, ctx.SelfID, now,
-                ReplDone, IsDurabilityReplicated(), Config->BaseInfo.ReadOnly));
+                ReplDone && !(soloRecovery && HasUnreadableBlobs), IsDurabilityReplicated(), Config->BaseInfo.ReadOnly));
             ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
         }
 

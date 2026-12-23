@@ -30,10 +30,26 @@ bool WaitForRecoveringVDiskStartup(EMirror3dcGroupState state) {
 }
 } // namespace
 
-bool ConfirmsDurability(const NKikimrBlobStorage::TEvVStatusResult& status, const TVDiskID& expected) {
-    return status.HasVDiskID() && VDiskIDFromVDiskID(status.GetVDiskID()) == expected
-        && status.GetStatus() == NKikimrProto::OK && status.GetJoinedGroup()
-        && status.GetReplicated() && status.GetDurabilityReplicated() && !status.GetIsReadOnly();
+bool ConfirmsTransition(const NKikimrBlobStorage::TEvVStatusResult& status, const TVDiskID& expected,
+        const TMirror3dcGroupConfiguration& current, const TMirror3dcGroupConfiguration& next) {
+    if (!status.HasVDiskID() || VDiskIDFromVDiskID(status.GetVDiskID()) != expected
+            || status.GetStatus() != NKikimrProto::OK || !status.GetJoinedGroup()
+            || !status.GetReplicated() || status.GetIsReadOnly()) {
+        return false;
+    }
+    if (status.GetDurabilityReplicated()) {
+        return true;
+    }
+    // Only active Solo recovery needs the returning realm for metadata sync (W=2+2).
+    // Both before and during recovery every acknowledged Keep reaches the original
+    // realm on all three disks (INV1) or at least two (INV2). The new Solo generation
+    // syncs against that same realm before applying soft barriers. PENDING and
+    // DC_RECOVERY_INV1 can already finish sync using just the included realms.
+    using G = NKikimrBlobStorage::TGroupState;
+    const bool cancel = (current.State == G::DC_SOLO_RECOVERY_INV1 && next.State == G::DC_SOLO_INV1)
+        || (current.State == G::DC_SOLO_RECOVERY_INV2 && next.State == G::DC_SOLO_INV2);
+    return cancel && IsAllowedMirror3dcGroupTransition(current, next)
+        && IsIncluded(current.Realms[expected.FailRealm]) && IsIncluded(next.Realms[expected.FailRealm]);
 }
 
 bool HasTransitionQuorum(const TMirror3dcGroupConfiguration& next,
@@ -377,7 +393,7 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
             }
         }
         group.ConfirmedDisks[query.Disk] = canPropose
-            ? ConfirmsDurability(record, expected)
+            ? ConfirmsTransition(record, expected, {*group.Info.GroupState, group.Info.States}, group.Next)
             : valid && record.GetJoinedGroup() && record.GetReplicated() && (!record.GetIsReadOnly() || IsLeaving(role));
         if (!--group.Pending) {
             FinishStatusRound(query.GroupId, &group);

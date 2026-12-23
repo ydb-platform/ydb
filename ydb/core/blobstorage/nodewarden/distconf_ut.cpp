@@ -6749,7 +6749,8 @@ selector_config: []
     void CheckSingleDataCenterRecovery(EDataCenterRecoveryTest scenario,
             EMirror3dcGroupState from = NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1) {
         using G = NKikimrBlobStorage::TGroupState;
-        const auto solo = from == G::DC_FAILURE_INV2 ? G::DC_SOLO_INV2 :
+        const bool cancel = from == G::DC_SOLO_RECOVERY_INV1 || from == G::DC_SOLO_RECOVERY_INV2;
+        const auto solo = (from == G::DC_FAILURE_INV2 || from == G::DC_SOLO_RECOVERY_INV2) ? G::DC_SOLO_INV2 :
             from == G::DC_FAILURE_INV2_PENDING ? G::DC_SOLO_INV2_PENDING : G::DC_SOLO_INV1;
         using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
         using TRole = NKikimrBlobStorage::TDataCenterState;
@@ -6785,6 +6786,9 @@ selector_config: []
         if (prepared) {
             NKikimrBlobStorage::TGroupInfo *group = published.MutableBlobStorageConfig()->MutableServiceSet()->MutableGroups(0);
             group->SetMirror3dcState(from);
+            if (cancel) {
+                group->MutableRings(1)->SetState(TRole::RECOVERING);
+            }
             group->MutableRings(2)->SetState(TRole::EXCLUDED);
         }
         if (scenario == EDataCenterRecoveryTest::ConflictingCommit) {
@@ -6806,7 +6810,7 @@ selector_config: []
         bool interruptWriteAck = scenario == EDataCenterRecoveryTest::AfterProposal || partial;
         bool resumed = false;
         const bool checkQuorum = scenario == EDataCenterRecoveryTest::Prepared;
-        const ui32 required = from == G::DC_FAILURE_INV2 ? 2 : 3;
+        const ui32 required = solo == G::DC_SOLO_INV2 ? 2 : 3;
         ui32 replies = 0;
         bool allowTransition = !checkQuorum;
         runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
@@ -6820,7 +6824,8 @@ selector_config: []
                 // Rotate the missing confirmation across polls. Neither stale
                 // generations nor read-only disks may complete a fresh quorum.
                 const ui32 round = replies++ / 3;
-                status.SetDurabilityReplicated(id.GetDomain() < required);
+                status.SetReplicated(!cancel || id.GetDomain() < required);
+                status.SetDurabilityReplicated(!cancel && id.GetDomain() < required);
                 if (!allowTransition && id.GetDomain() == round % required) {
                     if (round == 0) {
                         status.SetIsReadOnly(true);
@@ -6974,6 +6979,12 @@ selector_config: []
 
     Y_UNIT_TEST(DataCenterFailoverStableInv2NeedsTwoDurableDisks) {
         CheckSingleDataCenterRecovery(EDataCenterRecoveryTest::Prepared, NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2);
+    }
+
+    Y_UNIT_TEST(DataCenterFailoverCancelsSoloRecoveryWithoutReturningRealm) {
+        using G = NKikimrBlobStorage::TGroupState;
+        CheckSingleDataCenterRecovery(EDataCenterRecoveryTest::Prepared, G::DC_SOLO_RECOVERY_INV1);
+        CheckSingleDataCenterRecovery(EDataCenterRecoveryTest::Prepared, G::DC_SOLO_RECOVERY_INV2);
     }
 
     Y_UNIT_TEST(DataCenterFailoverRequiresPreparedConfiguration) {

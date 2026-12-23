@@ -118,9 +118,9 @@ class TTopicSyncEnv: public TSchemaSyncEnv {
 public:
     explicit TTopicSyncEnv(const TVector<TString>& sourceSetup = {}, const TFeatureFlags& flags = TopicFlags(),
             const TString& sourceToken = "root@builtin", ui32 minVersionWalkIntervalSeconds = 0,
-            const TString& srcRoot = "/Root/src", const TString& consumerName = {})
+            const TString& srcRoot = "/Root/src", const TString& consumerName = {}, ui32 pollIntervalSeconds = 1)
         : TSchemaSyncEnv(true, flags, sourceSetup, srcRoot, {}, "[::1]", sourceToken, minVersionWalkIntervalSeconds,
-            1, NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED, consumerName)
+            pollIntervalSeconds, NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED, consumerName)
     {
     }
 
@@ -454,12 +454,11 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
             TStringBuilder() << "GRANT 'ydb.database.connect' ON `/Root` TO `" << user << "`;",
             TStringBuilder() << "GRANT 'ydb.generic.list' ON `/Root/src` TO `" << user << "`;",
             TStringBuilder() << "GRANT 'ydb.generic.full' ON `/Root/src/topic` TO `" << user << "`;",
-        }, TSchemaSyncEnv::TopicFlags(), user);
+        }, TSchemaSyncEnv::TopicFlags(), user, 0, "/Root/src", {}, 3600);
         env.WriteTopic(env.Source, SrcTopic, {"a"});
         env.WaitMirrored({"a"});
-        // No round may notice the replacement before the drop.
-        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3600);
-        env.WaitRound();
+        // No round after the initial one may notice the replacement before the drop.
+        env.WaitInitialRound();
 
         env.DropTopic(env.Source, SrcTopic);
         env.CreateTopic(env.Source, SrcTopic);
@@ -1031,7 +1030,6 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         };
         env.WaitFor([&] { return isListed(env.Describe()); }, "topic listed as not replicated");
 
-        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncWalkIntervalSeconds(600);
         env.WaitRound();
         env.RebootController();
         for (int i = 0; i < 2; ++i) {

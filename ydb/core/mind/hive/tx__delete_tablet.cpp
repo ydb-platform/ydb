@@ -49,7 +49,10 @@ public:
                     follower.InitiateStop(SideEffects, EHiveEventReason::Deleting);
                     db.Table<Schema::TabletFollowerTablet>().Key(follower.GetFullTabletId()).Update<Schema::TabletFollowerTablet::FollowerNode>(0);
                 }
-                Self->BlockStorageForDelete(tabletId, SideEffects);
+                // Keep the durable release request until the parent confirms the transfer.
+                if (!tablet->NeedToReleaseFromParent) {
+                    Self->BlockStorageForDelete(tabletId, SideEffects);
+                }
             } else {
                 YDB_LOG_DEBUG("THive::TTxDeleteTablet::Execute tablet already in Deleting state, skipping",
                     {"logPrefix", GetLogPrefix()},

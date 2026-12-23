@@ -735,7 +735,6 @@ void THive::Handle(TEvPrivate::TEvBootTablets::TPtr&) {
         node->Ping();
     }
     ProcessNodePingQueue();
-    TVector<TTabletId> tabletsToReleaseFromParent;
     TSideEffects sideEffects;
     sideEffects.Reset(SelfId());
     std::vector<TReassignOperation> reassigns;
@@ -745,7 +744,6 @@ void THive::Handle(TEvPrivate::TEvBootTablets::TPtr&) {
             YDB_LOG_DEBUG("Handle TEvPrivate::TEvBootTablets: need to release tablet from parent",
                 {"logPrefix", GetLogPrefix()},
                 {"tabletId", tablet.Id});
-            tabletsToReleaseFromParent.push_back(tablet.Id);
         } else if (tablet.IsReadyToBoot()) {
             tablet.InitiateBoot();
         } else if (tablet.IsReadyToAssignGroups()) {
@@ -812,13 +810,8 @@ void THive::Handle(TEvPrivate::TEvBootTablets::TPtr&) {
             // this code should be removed later
         }
     }
-    if (!tabletsToReleaseFromParent.empty()) {
-        THolder<TEvHive::TEvReleaseTablets> request(new TEvHive::TEvReleaseTablets());
-        request->Record.SetNewOwnerID(TabletID());
-        for (TTabletId tabletId : tabletsToReleaseFromParent) {
-            request->Record.AddTabletIDs(tabletId);
-        }
-        SendToRootHivePipe(request.Release(), true);
+    if (!PendingTabletReleases.empty() || PendingRejection.HasRejectedTransferId()) {
+        RetryTabletReleases();
     }
     UpdateCounterNodesConnected(+1); // self node
     Schedule(GetScaleRecommendationRefreshFrequency(), new TEvPrivate::TEvRefreshScaleRecommendation());
@@ -834,7 +827,8 @@ void THive::Handle(TEvHive::TEvInitMigration::TPtr& ev) {
         Send(ev->Sender, new TEvHive::TEvInitMigrationReply(NKikimrProto::ERROR));
         return;
     }
-    if (MigrationState == NKikimrHive::EMigrationState::MIGRATION_READY || MigrationState == NKikimrHive::EMigrationState::MIGRATION_COMPLETE) {
+    if (PendingTabletReleases.empty() && !ImportsInProgress &&
+            (MigrationState == NKikimrHive::MIGRATION_READY || MigrationState == NKikimrHive::MIGRATION_COMPLETE)) {
         if (ev->Get()->Record.GetMigrationFilter().GetFilterDomain().GetSchemeShard() == 0 && GetMySubDomainKey().GetSchemeShard() == 0) {
             YDB_LOG_ERROR("Handle TEvHive::TEvInitMigration: migration ignored, unknown domain",
                 {"logPrefix", GetLogPrefix()});
@@ -855,7 +849,7 @@ void THive::Handle(TEvHive::TEvInitMigration::TPtr& ev) {
         YDB_LOG_DEBUG("Handle TEvHive::TEvInitMigration: requesting migration",
             {"logPrefix", GetLogPrefix()},
             {"migrationFilter", MigrationFilter.ShortDebugString()});
-        SendToRootHivePipe(new TEvHive::TEvSeizeTablets(MigrationFilter), true);
+        RequestMigrationBatch();
         Send(ev->Sender, new TEvHive::TEvInitMigrationReply(NKikimrProto::OK));
     } else {
         YDB_LOG_DEBUG("Handle TEvHive::TEvInitMigration: migration already in progress",
@@ -1519,6 +1513,36 @@ void THive::RestartBSControllerPipe() {
     }
 }
 
+void THive::RequestMigrationBatch() {
+    // Older Hives may have persisted imported tablets without their filter.
+    // Wait for InitMigration instead of sending a request for an empty domain.
+    if (!MigrationFilter.HasFilterDomain() || SeizeRequested || MigrationState != NKikimrHive::MIGRATION_ACTIVE) {
+        return;
+    }
+    SeizeRequested = true;
+    auto request = MakeHolder<TEvHive::TEvSeizeTablets>(MigrationFilter);
+    request->Record.SetSeizeRequestId((HiveGeneration << 32) | ++SeizeRequestSequence);
+    SendToRootHivePipe(request.Release(), true);
+}
+
+void THive::RetryTabletReleases() {
+    // An older child could import tablets while ignoring a stored rejection.
+    // Finish those transfers before retrying the earlier cancellation.
+    if (PendingTabletReleases.empty() && PendingRejection.HasRejectedTransferId()) {
+        MigrationState = NKikimrHive::MIGRATION_ACTIVE;
+        auto cancel = MakeHolder<TEvHive::TEvReleaseTablets>();
+        cancel->Record.CopyFrom(PendingRejection);
+        SendToRootHivePipe(cancel.Release(), true);
+        return;
+    }
+    auto request = MakeHolder<TEvHive::TEvReleaseTablets>();
+    request->Record.SetNewOwnerID(TabletID());
+    for (TTabletId id : PendingTabletReleases) {
+        request->Record.AddTabletIDs(id);
+    }
+    SendToRootHivePipe(request.Release(), true);
+}
+
 void THive::RestartRootHivePipe() {
     YDB_LOG_DEBUG("THive::RestartRootHivePipe:",
         {"logPrefix", GetLogPrefix()});
@@ -1530,9 +1554,21 @@ void THive::RestartRootHivePipe() {
     if (RequestingSequenceNow) {
         RequestFreeSequence();
     }
-    // trying to restart migration
-    if (MigrationState == NKikimrHive::EMigrationState::MIGRATION_ACTIVE) {
-        SendToRootHivePipe(new TEvHive::TEvSeizeTablets(MigrationFilter), true);
+    // The parent may have already committed the release and lost its reply.
+    // In that case another Seize would never return the imported tablets.
+    if (ImportsInProgress) {
+        // Complete sends the release through the current pipe after the import commits.
+        return;
+    }
+    if (!PendingTabletReleases.empty() || PendingRejection.HasRejectedTransferId()) {
+        // Resolve an unacknowledged cancellation on the new pipe before
+        // accepting a new transfer that could overwrite it.
+        SeizeRequested = false;
+        RetryTabletReleases();
+    } else if (SeizeRequested) {
+        // While waiting for tablet restarts only the wait actor may advance migration.
+        SeizeRequested = false;
+        RequestMigrationBatch();
     }
 }
 
@@ -2062,6 +2098,7 @@ void THive::DeleteTablet(TTabletId tabletId) {
         }
         ReportDeletedToWhiteboard(tablet);
         tablet.ReleaseAllocationUnits();
+        SeizeReservations.erase(tabletId);
         OwnerToTablet.erase(tablet.Owner);
         if (tablet.Category) {
             tablet.Category->Tablets.erase(&tablet);
@@ -4904,7 +4941,14 @@ void THive::Handle(TEvHive::TEvSeizeTabletsReply::TPtr& ev) {
     YDB_LOG_DEBUG("Handle TEvHive::TEvSeizeTabletsReply:",
         {"logPrefix", GetLogPrefix()},
         {"record", ev->Get()->Record.ShortDebugString()});
+    // A reply from a disconnected pipe can race a newer reservation.
+    // Only the active pipe's request can authorize importing or rejecting it.
+    if (AreWeSubDomainHive() && (!SeizeRequested || !Requests.Requests.contains(ev->Cookie))) {
+        return;
+    }
+    SeizeRequested = false;
     Requests.FinishRequest(ev->Cookie);
+    ++ImportsInProgress;
     Execute(CreateSeizeTabletsReply(ev));
 }
 

@@ -390,6 +390,11 @@ public:
             {"request", RequestData.ShortDebugString()});
         SideEffects.Reset(Self->SelfId());
         ErrorReason = NKikimrHive::ERROR_REASON_UNKNOWN;
+        if (!BatchIndices.empty() && !BackupPileId && RequestData.GetBackupPileAddedGeneration()) {
+            ErrorReason = NKikimrHive::ERROR_REASON_INVALID_ARGUMENTS;
+            ReplyToSender(NKikimrProto::ERROR);
+            return true;
+        }
         if (BackupPileId) {
             if (OwnerId != MakeBSControllerID() || TabletType != TTabletTypes::BlobDepot || Self->AreWeSubDomainHive() ||
                     !RequestData.GetBackupPileAddedGeneration() || !FollowerGroups.empty()) {
@@ -444,6 +449,15 @@ public:
                 {"ownerId", OwnerId});
             ReplyToSender(NKikimrProto::BLOCKED);
             return;
+        }
+        // A redirected update can reach us before the parent confirms an
+        // adoption. Even an existing key may still identify a different tablet.
+        if (!BatchReply && RequestData.HasTabletID()) {
+            const auto* imported = Self->FindTablet(RequestData.GetTabletID());
+            if (imported && imported->NeedToReleaseFromParent) {
+                Self->PendingImportUpdates[imported->Id].push_back({std::move(RequestData), Sender, Cookie});
+                return;
+            }
         }
         // check if tablet has already been created
 
@@ -503,6 +517,10 @@ public:
                     }
 
                     if (BootMode == NKikimrHive::TABLET_BOOT_MODE_EXTERNAL) {
+                        if (!tablet->IsBootingSuppressed() && Self->MigrationState == NKikimrHive::MIGRATION_ACTIVE) {
+                            // A deferred update can cancel the boot awaited by the release actor.
+                            tablet->NotifyOnRestart("external restart", SideEffects);
+                        }
                         // Make sure any running tablets are stopped
                         for (TFollowerTabletInfo& follower : tablet->Followers) {
                             follower.InitiateStop(SideEffects, EHiveEventReason::BootingSuppressed);
@@ -598,6 +616,12 @@ public:
                 }
                 return;
             }
+        }
+        // The parent can still confirm a different owner for a tablet adopted
+        // during migration. Do not allocate that owner's key in the meantime.
+        if (BatchReply && (Self->ImportsInProgress || !Self->PendingTabletReleases.empty())) {
+            ReplyToSender(NKikimrProto::TRYLATER);
+            return;
         }
         if (BatchReply && TabletCategory.HasTabletCategoryID()) {
             const auto category = Self->TabletCategories.find(TabletCategory.GetTabletCategoryID());

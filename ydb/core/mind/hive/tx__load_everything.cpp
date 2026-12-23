@@ -49,6 +49,11 @@ public:
         Self->BootAttempts.clear();
         Self->OwnerToTablet.clear();
         Self->ReleasedTabletByOwner.clear();
+        Self->PendingRejection.Clear();
+        Self->PendingTabletReleases.clear();
+        Self->SeizeReservations.clear();
+        Self->MigrationFilter.Clear();
+        Self->SeizeRequested = false;
         Self->ObjectToTabletMetrics.clear();
         Self->TabletTypeToTabletMetrics.clear();
         Self->TabletTypeAllowedMetrics.clear();
@@ -214,6 +219,21 @@ public:
                         break;
                     case TSchemeIds::State::TabletOwnersSynced:
                         Self->TabletOwnersSynced = (bool)stateRowset.GetValue<Schema::State::Value>();
+                        break;
+                    case TSchemeIds::State::PendingMigrationFilter:
+                        if (!Self->MigrationFilter.ParseFromString(stateRowset.GetValue<Schema::State::StringValue>()) ||
+                                !Self->MigrationFilter.HasFilterDomain() || Self->MigrationFilter.GetNewOwnerID() != Self->TabletID()) {
+                            YDB_LOG_ERROR("Invalid pending migration filter", {"logPrefix", GetLogPrefix()});
+                            Self->MigrationFilter.Clear();
+                        }
+                        break;
+                    case TSchemeIds::State::PendingMigrationRejection:
+                        if (!Self->PendingRejection.ParseFromString(stateRowset.GetValue<Schema::State::StringValue>()) ||
+                                !Self->PendingRejection.HasRejectedTransferId() || !Self->PendingRejection.RejectedTabletIDsSize() ||
+                                Self->PendingRejection.TabletIDsSize() || Self->PendingRejection.GetNewOwnerID() != Self->TabletID()) {
+                            YDB_LOG_ERROR("Invalid pending migration rejection", {"logPrefix", GetLogPrefix()});
+                            Self->PendingRejection.Clear();
+                        }
                         break;
                     case TSchemeIds::State::LastReassignStatus:
                         Self->LastReassignStatus = stateRowset.GetValue<Schema::State::StringValue>();
@@ -574,7 +594,13 @@ public:
                 }
 
                 tablet.SeizedByChild = tabletRowset.GetValueOrDefault<Schema::Tablet::SeizedByChild>();
+                if (tablet.SeizedByChild && tabletRowset.HaveValue<Schema::Tablet::SeizeReservation>()) {
+                    Self->SeizeReservations.emplace(tabletId, tabletRowset.GetValue<Schema::Tablet::SeizeReservation>());
+                }
                 tablet.NeedToReleaseFromParent = tabletRowset.GetValueOrDefault<Schema::Tablet::NeedToReleaseFromParent>();
+                if (tablet.NeedToReleaseFromParent) {
+                    Self->PendingTabletReleases.insert(tablet.Id);
+                }
                 tablet.ChannelProfileReassignReason = tabletRowset.GetValueOrDefault<Schema::Tablet::ReassignReason>();
                 tablet.Statistics = tabletRowset.GetValueOrDefault<Schema::Tablet::Statistics>();
                 tablet.StoppedByTenant = tabletRowset.GetValueOrDefault<Schema::Tablet::StoppedByTenant>();
@@ -615,6 +641,12 @@ public:
 
                 if (!tabletRowset.Next())
                     return false;
+            }
+            // An older binary can finish a release without clearing the filter.
+            // Only the tablet rows establish whether a transfer is still pending.
+            if (Self->PendingTabletReleases.empty() && Self->MigrationFilter.HasFilterDomain()) {
+                db.Table<Schema::State>().Key(TSchemeIds::PendingMigrationFilter).Delete();
+                Self->MigrationFilter.Clear();
             }
             YDB_LOG_NOTICE("THive::TTxLoadEverything loaded tablets",
                 {"logPrefix", GetLogPrefix()},
@@ -1063,7 +1095,8 @@ public:
         Self->ExpectedNodes = Self->Nodes.size();
         Self->TabletCounters->Simple()[NHive::COUNTER_NODES_TOTAL].Set(Self->ExpectedNodes);
         Self->UpdateCounterTabletChannelHistorySize();
-        Self->MigrationState = NKikimrHive::EMigrationState::MIGRATION_READY;
+        Self->MigrationState = !Self->PendingTabletReleases.empty() || Self->PendingRejection.HasRejectedTransferId()
+            ? NKikimrHive::MIGRATION_ACTIVE : NKikimrHive::MIGRATION_READY;
         SideEffects.Complete(ctx, Self->Requests);
         ctx.Send(Self->SelfId(), new TEvPrivate::TEvBootTablets());
 

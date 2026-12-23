@@ -493,6 +493,8 @@ message TEvSeizeTablets {
     optional NKikimrSubDomains.TDomainKey FilterDomain = 2;
     optional uint32 MaxTabletsToSeize = 3 [default = 1];
     optional bool WaitForTabletsToRise = 4 [default = true];
+    // Assigned by the child Hive on every send, including retries.
+    optional fixed64 SeizeRequestId = 5;
 }
 
 message TTabletChannelGenInfo {
@@ -545,15 +547,22 @@ message TTabletInfo {
 
 message TEvSeizeTabletsReply {
     repeated TTabletInfo Tablets = 1;
+    optional fixed64 TransferId = 2;
 }
 
 message TEvReleaseTablets {
     optional fixed64 NewOwnerID = 1;
     repeated fixed64 TabletIDs = 2;
+    // A rejected import must never instruct an older parent to delete the tablets.
+    repeated fixed64 RejectedTabletIDs = 3;
+    optional fixed64 RejectedTransferId = 4;
 }
 
 message TEvReleaseTabletsReply {
     repeated fixed64 TabletIDs = 1;
+    // Final owners in TabletIDs order. Adoption may have raced with the transfer.
+    repeated TTabletOwner TabletOwners = 2;
+    optional fixed64 RejectedTransferId = 3;
 }
 
 message TEvConfigureHive {

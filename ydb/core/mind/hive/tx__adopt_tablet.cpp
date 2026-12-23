@@ -18,6 +18,8 @@ class TTxAdoptTablet : public TTransactionBase<THive> {
     const TActorId Sender;
     const ui64 Cookie;
 
+    TActorId PreviousCreator;
+    ui64 PreviousCookie = 0;
     TString Explain;
     NKikimrProto::EReplyStatus Status;
 
@@ -117,6 +119,14 @@ public:
         Self->OwnerToTablet[newOwner] = tabletId;
         Self->OwnerToTablet.erase(prevOwner);
 
+        // A create postponed during seizure belongs to the previous owner.
+        // Release now sees only the adopted key and cannot drain this entry.
+        if (auto pending = Self->PendingCreateTablets.find(prevOwner); pending != Self->PendingCreateTablets.end()) {
+            PreviousCreator = pending->second.Sender;
+            PreviousCookie = pending->second.Cookie;
+            Self->PendingCreateTablets.erase(pending);
+        }
+
         Explain = "we did it";
         this->Status = NKikimrProto::OK;
         return true;
@@ -129,7 +139,11 @@ public:
             {"status", NKikimrProto::EReplyStatus_Name(Status)},
             {"explain", Explain});
 
-        ctx.Send(Sender, new TEvHive::TEvAdoptTabletReply(Status, TabletId, Owner, OwnerIdx, Explain, Self->TabletID()), 0, Cookie);;
+        if (PreviousCreator) {
+            ctx.Send(PreviousCreator, new TEvHive::TEvCreateTabletReply(
+                NKikimrProto::ALREADY, PrevOwner, PrevOwnerIdx, TabletId, Self->TabletID()), 0, PreviousCookie);
+        }
+        ctx.Send(Sender, new TEvHive::TEvAdoptTabletReply(Status, TabletId, Owner, OwnerIdx, Explain, Self->TabletID()), 0, Cookie);
     }
 
 };

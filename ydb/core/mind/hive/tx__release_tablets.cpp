@@ -29,6 +29,47 @@ public:
             {"logPrefix", GetLogPrefix()},
             {"request", request});
         NIceDb::TNiceDb db(txc.DB);
+        if (request.RejectedTabletIDsSize()) {
+            // The child can retry a rejection after we have already started a
+            // different transfer. Only undo reservations from the rejected one.
+            const std::pair<TTabletId, ui64> rejected(request.GetNewOwnerID(), request.GetRejectedTransferId());
+            for (TTabletId id : request.GetRejectedTabletIDs()) {
+                const auto reservation = Self->SeizeReservations.find(id);
+                if (!request.HasRejectedTransferId() || reservation == Self->SeizeReservations.end() ||
+                        reservation->second != rejected) {
+                    continue;
+                }
+                Self->SeizeReservations.erase(reservation);
+                Self->Tablets.at(id).SeizedByChild = false;
+                db.Table<Schema::Tablet>().Key(id).Update<Schema::Tablet::SeizedByChild>(false);
+                NeedToProcessPendingOperations = true;
+            }
+            response.SetRejectedTransferId(request.GetRejectedTransferId());
+            return true;
+        }
+
+        // A release retry after commit has no live tablet. Read its final key
+        // before any destructive changes, since the read can fault.
+        response.Clear();
+        for (TTabletId id : request.GetTabletIDs()) {
+            auto* owner = response.AddTabletOwners();
+            if (const auto* tablet = Self->FindTablet(id)) {
+                owner->SetOwner(tablet->Owner.first);
+                owner->SetOwnerIdx(tablet->Owner.second);
+            } else {
+                const TSequencer::TSequence point(UniqPartFromTabletID(id));
+                using TOwners = Schema::TabletOwners;
+                auto row = db.Table<TOwners>().Key(point.Begin, point.End).Select<TOwners::ReleasedTabletOwner>();
+                if (!row.IsReady()) {
+                    return false;
+                }
+                if (!row.EndOfSet() && row.HaveValue<TOwners::ReleasedTabletOwner>()) {
+                    const auto key = row.GetValue<TOwners::ReleasedTabletOwner>();
+                    owner->SetOwner(key.first);
+                    owner->SetOwnerIdx(key.second);
+                }
+            }
+        }
         for (TTabletId tabletId : request.GetTabletIDs()) {
             TLeaderTabletInfo* tablet = Self->FindTablet(tabletId);
             if (tablet != nullptr) {

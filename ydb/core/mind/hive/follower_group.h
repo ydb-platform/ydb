@@ -38,7 +38,7 @@ struct TFollowerGroup {
         SetRequireAllDataCenters(followerGroup.GetRequireAllDataCenters());
         {
             const auto& allowedNodes(followerGroup.GetAllowedNodeIDs());
-            std::copy(allowedNodes.begin(), allowedNodes.end(), std::back_inserter(NodeFilter.AllowedNodes));
+            NodeFilter.AllowedNodes.assign(allowedNodes.begin(), allowedNodes.end());
         }
         NodeFilter.AllowedDataCenters.MutableDataCenter()->CopyFrom(followerGroup.GetAllowedDataCenters());
         LocalNodeOnly = followerGroup.GetLocalNodeOnly();

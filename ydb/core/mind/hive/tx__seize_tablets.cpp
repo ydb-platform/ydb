@@ -1,6 +1,8 @@
 #include "hive_impl.h"
 #include "hive_log.h"
 
+#include <algorithm>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::HIVE
 
 namespace NKikimr {
@@ -8,13 +10,21 @@ namespace NHive {
 
 class TTxSeizeTablets : public TTransactionBase<THive> {
     THolder<TEvHive::TEvSeizeTablets::THandle> Request;
+    ui64 RequestId;
     THolder<TEvHive::TEvSeizeTabletsReply> Response = MakeHolder<TEvHive::TEvSeizeTabletsReply>();
 
 public:
     TTxSeizeTablets(THolder<TEvHive::TEvSeizeTablets::THandle> event, THive *hive)
         : TBase(hive)
         , Request(std::move(event))
-    {}
+    {
+        const auto& record = Request->Get()->Record;
+        auto& latest = hive->LastSeizeRequest[record.GetNewOwnerID()];
+        // Older children do not number requests. A newer numbered request
+        // still supersedes any such transaction waiting for a page.
+        RequestId = record.HasSeizeRequestId() ? record.GetSeizeRequestId() : latest;
+        latest = std::max(latest, RequestId);
+    }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_SEIZE_TABLETS; }
 
@@ -48,11 +58,28 @@ public:
             {"logPrefix", GetLogPrefix()},
             {"request", request});
         TTabletId newOwnerId = request.GetNewOwnerID();
-        response.ClearTablets();
+        response.Clear();
+        // Recheck on every Execute. A superseded transaction must neither
+        // replace a newer reservation nor recreate it after cancellation.
+        if (RequestId < Self->LastSeizeRequest.at(newOwnerId)) {
+            return true;
+        }
+        response.SetTransferId((ui64(txc.Generation) << 32) | txc.Step);
         NIceDb::TNiceDb db(txc.DB);
+        // A lost reply can change the iteration order on retry. Finish the
+        // outstanding reservation before offering a new, possibly conflicting batch.
+        const bool retry = std::ranges::any_of(Self->SeizeReservations, [&](const auto& entry) {
+            const auto* tablet = Self->FindTablet(entry.first);
+            return entry.second.first == newOwnerId && tablet && IsMatch(*tablet, request) && IsAbleToMigrate(*tablet);
+        });
         ui32 seizedTablets = 0;
         for (auto& [tabletId, tablet] : Self->Tablets) {
             if (IsMatch(tablet, request) && IsAbleToMigrate(tablet)) {
+                const auto reserved = Self->SeizeReservations.find(tabletId);
+                if ((reserved == Self->SeizeReservations.end() && retry) ||
+                        (reserved != Self->SeizeReservations.end() && reserved->second.first != newOwnerId)) {
+                    continue;
+                }
                 // Pending actor notifications are local to the former Hive.
                 TTabletId id = tabletId;
                 YDB_LOG_DEBUG("THive::TTxSeizeTablets::Execute migrating tablet",
@@ -162,13 +189,21 @@ public:
                     }
                 }
 
-                tablet.SeizedByChild = true;
-                db.Table<Schema::Tablet>().Key(id).Update<Schema::Tablet::SeizedByChild>(true);
-
                 if (++seizedTablets >= Request->Get()->Record.GetMaxTabletsToSeize()) {
                     break;
                 }
             }
+        }
+        // A page fault while reading a later tablet must not leave a partial
+        // reservation in memory.
+        const auto reservation = std::make_pair(newOwnerId, response.GetTransferId());
+        for (const auto& info : response.GetTablets()) {
+            const auto id = info.GetTabletID();
+            Self->Tablets.at(id).SeizedByChild = true;
+            Self->SeizeReservations[id] = reservation;
+            db.Table<Schema::Tablet>().Key(id).Update(
+                NIceDb::TUpdate<Schema::Tablet::SeizedByChild>(true),
+                NIceDb::TUpdate<Schema::Tablet::SeizeReservation>(reservation));
         }
         return true;
     }

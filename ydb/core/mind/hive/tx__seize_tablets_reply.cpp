@@ -9,6 +9,33 @@ namespace NHive {
 class TTxSeizeTabletsReply : public TTransactionBase<THive> {
     THolder<TEvHive::TEvSeizeTabletsReply::THandle> Request;
     TVector<TTabletId> TabletIds;
+    TSideEffects SideEffects;
+    THolder<TEvHive::TEvReleaseTablets> Rejection;
+
+    void SendRelease(const TActorContext& ctx, THolder<TEvHive::TEvReleaseTablets> request) {
+        if (Self->AreWeSubDomainHive()) {
+            Self->SendToRootHivePipe(request.Release(), true);
+        } else {
+            ctx.Send(Request->Sender, request.Release());
+        }
+    }
+
+    bool CanImport(const NKikimrHive::TTabletInfo& info) const {
+        const auto& owner = info.GetTabletOwner();
+        auto it = Self->OwnerToTablet.find({owner.GetOwner(), owner.GetOwnerIdx()});
+        if (it != Self->OwnerToTablet.end() && it->second != info.GetTabletID()) {
+            return false;
+        }
+        const auto& settings = info.GetPlacementCategory();
+        if (const auto id = settings.GetTabletCategoryID()) {
+            auto category = Self->TabletCategories.find(id);
+            if (category != Self->TabletCategories.end()) {
+                return category->second.MaxDisconnectTimeout == settings.GetMaxDisconnectTimeout()
+                    && category->second.StickTogetherInDC == settings.GetStickTogetherInDC();
+            }
+        }
+        return true;
+    }
 
     void ImportCategory(TLeaderTabletInfo& tablet, const NKikimrHive::TTabletInfo& info, bool firstImport, NIceDb::TNiceDb& db) {
         if (!firstImport && !info.HasPlacementCategory() && !info.HasBalancerPolicy()) {
@@ -47,25 +74,17 @@ class TTxSeizeTabletsReply : public TTransactionBase<THive> {
             followerGroup = protoFollowerGroup;
 
             db.Table<Schema::TabletFollowerGroup>().Key(tablet.Id, followerGroup.Id).Update(
-                        NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCount>(followerGroup.GetRawFollowerCount()),
-                        NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowLeaderPromotion>(followerGroup.AllowLeaderPromotion),
-                        NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowClientRead>(followerGroup.AllowClientRead),
-                        NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowedNodes>(followerGroup.NodeFilter.AllowedNodes),
-                        NIceDb::TUpdate<Schema::TabletFollowerGroup::NewAllowedDataCenterIds>(followerGroup.NodeFilter.AllowedDataCenters),
-                        NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireAllDataCenters>(followerGroup.RequireAllDataCenters),
-                        NIceDb::TUpdate<Schema::TabletFollowerGroup::LocalNodeOnly>(followerGroup.LocalNodeOnly),
-                        NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireDifferentNodes>(followerGroup.RequireDifferentNodes),
-                        NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCountPerDataCenter>(followerGroup.FollowerCountPerDataCenter));
-
-            for (ui32 i = 0; i < followerGroup.GetComputedFollowerCount(Self->GetDataCenters()); ++i) {
-                TFollowerTabletInfo& follower = tablet.AddFollower(followerGroup);
-                db.Table<Schema::TabletFollowerTablet>().Key(tablet.Id, follower.Id).Update(
-                            NIceDb::TUpdate<Schema::TabletFollowerTablet::GroupID>(follower.FollowerGroup.Id),
-                            NIceDb::TUpdate<Schema::TabletFollowerTablet::FollowerNode>(0));
-                follower.InitTabletMetrics();
-                follower.BecomeStopped(EHiveEventReason::InitialState);
-            }
+                NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCount>(followerGroup.GetRawFollowerCount()),
+                NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowLeaderPromotion>(followerGroup.AllowLeaderPromotion),
+                NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowClientRead>(followerGroup.AllowClientRead),
+                NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowedNodes>(followerGroup.NodeFilter.AllowedNodes),
+                NIceDb::TUpdate<Schema::TabletFollowerGroup::NewAllowedDataCenterIds>(followerGroup.NodeFilter.AllowedDataCenters),
+                NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireAllDataCenters>(followerGroup.RequireAllDataCenters),
+                NIceDb::TUpdate<Schema::TabletFollowerGroup::LocalNodeOnly>(followerGroup.LocalNodeOnly),
+                NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireDifferentNodes>(followerGroup.RequireDifferentNodes),
+                NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCountPerDataCenter>(followerGroup.FollowerCountPerDataCenter));
         }
+        Self->CreateTabletFollowers(tablet, db, SideEffects);
     }
 
 public:
@@ -80,7 +99,34 @@ public:
         const NKikimrHive::TEvSeizeTabletsReply& request(Request->Get()->Record);
         YDB_LOG_DEBUG("THive::TTxSeizeTabletsReply::Execute processing seize tablets reply",
             {"logPrefix", GetLogPrefix()});
+        SideEffects.Reset(Self->SelfId());
         NIceDb::TNiceDb db(txc.DB);
+        // An explicit retry may target another domain. Only the matching
+        // release acknowledgement can retire an earlier rejection.
+        // Check the whole transfer before adding tablets to the child.
+        for (const auto& info : request.GetTablets()) {
+            if (!CanImport(info)) {
+                YDB_LOG_ERROR("Hive migration rejected due to conflicting owner or category",
+                    {"logPrefix", GetLogPrefix()}, {"tabletId", info.GetTabletID()});
+                Rejection = MakeHolder<TEvHive::TEvReleaseTablets>();
+                auto& cancel = Rejection->Record;
+                cancel.SetNewOwnerID(Self->TabletID());
+                for (const auto& rejected : request.GetTablets()) {
+                    cancel.AddRejectedTabletIDs(rejected.GetTabletID());
+                }
+                if (request.HasTransferId()) {
+                    cancel.SetRejectedTransferId(request.GetTransferId());
+                    db.Table<Schema::State>().Key(TSchemeIds::PendingMigrationRejection)
+                        .Update<Schema::State::StringValue>(cancel.SerializeAsString());
+                }
+                return true;
+            }
+        }
+        // A reboot between import and release must resume the same domain and batch settings.
+        if (request.TabletsSize() && Self->MigrationFilter.HasFilterDomain()) {
+            db.Table<Schema::State>().Key(TSchemeIds::PendingMigrationFilter)
+                .Update<Schema::State::StringValue>(Self->MigrationFilter.SerializeAsString());
+        }
         for (const NKikimrHive::TTabletInfo& protoTabletInfo : request.GetTablets()) {
             TTabletId tabletId = protoTabletInfo.GetTabletID();
             std::pair<ui64, ui64> owner(protoTabletInfo.GetTabletOwner().GetOwner(), protoTabletInfo.GetTabletOwner().GetOwnerIdx());
@@ -260,11 +306,23 @@ public:
     void Complete(const TActorContext& ctx) override {
         YDB_LOG_DEBUG("THive::TTxSeizeTabletsReply::Complete",
             {"logPrefix", GetLogPrefix()});
+        SideEffects.Complete(ctx, Self->Requests);
+        --Self->ImportsInProgress;
+        if (Rejection) {
+            if (Rejection->Record.HasRejectedTransferId()) {
+                Self->PendingRejection.CopyFrom(Rejection->Record);
+            } else {
+                Self->MigrationState = NKikimrHive::MIGRATION_READY;
+            }
+            SendRelease(ctx, std::move(Rejection));
+            return;
+        }
         if (!TabletIds.empty()) {
             THolder<TEvHive::TEvReleaseTablets> request(new TEvHive::TEvReleaseTablets());
             request->Record.SetNewOwnerID(Self->TabletID());
             THashSet<TNodeId> lockOwnerNodes;
             for (TTabletId tabletId : TabletIds) {
+                Self->PendingTabletReleases.insert(tabletId);
                 request->Record.AddTabletIDs(tabletId);
                 const auto* tablet = Self->FindTabletEvenInDeleting(tabletId);
                 if (tablet && tablet->LockedToActor) {
@@ -278,7 +336,7 @@ public:
                     ctx.Send(TActivationContext::InterconnectProxy(nodeId), new TEvInterconnect::TEvConnectNode());
                 }
             }
-            ctx.Send(Request->Sender, request.Release());
+            SendRelease(ctx, std::move(request));
         } else {
             YDB_LOG_DEBUG("THive::TTxSeizeTabletsReply::Complete migration complete",
                 {"logPrefix", GetLogPrefix()},

@@ -2729,7 +2729,7 @@ namespace NKikimr {
             PersistGroupConfig = checkGroupConfig && !Config->BaseInfo.ReadOnly;
             if (checkGroupConfig) {
                 const ui64 guid = Db->GetVDiskIncarnationGuid().Guid;
-                auto current = MakeVDiskGroupConfig(*GInfo, guid, std::nullopt);
+                auto current = MakeVDiskGroupConfig(*GInfo, guid);
                 if (entry.HasGroupConfig()) {
                     const auto& stored = entry.GetGroupConfig();
                     if (!CanStartWithGroupConfig(stored, current)) {
@@ -3419,7 +3419,7 @@ namespace NKikimr {
                     return;
                 }
                 // Do not serve the new generation until its configuration has landed.
-                auto config = MakeVDiskGroupConfig(next, Db->GetVDiskIncarnationGuid().Guid, std::nullopt);
+                auto config = MakeVDiskGroupConfig(next, Db->GetVDiskIncarnationGuid().Guid);
                 PrepareMetadataSync(GroupConfig, config, SelfVDiskId.FailRealm,
                     !PendingGenerationChange && ReplDone && IsDurabilityReplicated());
                 GroupConfig = std::move(config);

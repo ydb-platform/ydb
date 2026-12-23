@@ -146,6 +146,6 @@ namespace NKikimr {
                                          const TActorId &notifyId,
                                          const NSyncer::TLocalSyncerState &localState,
                                          bool readOnly,
-                                         std::optional<ui32> confirmLocalFinalGeneration = std::nullopt);
+                                         std::optional<ui32> confirmLocalFinalGeneration);
 
 } // NKikimr

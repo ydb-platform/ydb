@@ -12,8 +12,7 @@ class TBlobStorageGroupInfo;
 
 using TVDiskGroupConfig = NKikimrVDiskData::TMetadataEntryPoint::TGroupConfig;
 
-TVDiskGroupConfig MakeVDiskGroupConfig(const TBlobStorageGroupInfo& info, ui64 incarnationGuid,
-    std::optional<ui32> metadataGeneration);
+TVDiskGroupConfig MakeVDiskGroupConfig(const TBlobStorageGroupInfo& info, ui64 incarnationGuid);
 bool CanStartWithGroupConfig(const TVDiskGroupConfig& stored, const TVDiskGroupConfig& current);
 
 // Carry only progress proved by this incarnation. The result is committed before serving the group.

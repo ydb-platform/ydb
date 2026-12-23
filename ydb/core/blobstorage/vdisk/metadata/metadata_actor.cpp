@@ -13,13 +13,9 @@
 
 namespace NKikimr {
 
-TVDiskGroupConfig MakeVDiskGroupConfig(const TBlobStorageGroupInfo& info, ui64 incarnationGuid,
-        std::optional<ui32> metadataGeneration) {
+TVDiskGroupConfig MakeVDiskGroupConfig(const TBlobStorageGroupInfo& info, ui64 incarnationGuid) {
     TVDiskGroupConfig config;
     config.SetIncarnationGuid(incarnationGuid);
-    if (metadataGeneration) {
-        config.SetMetadataGeneration(*metadataGeneration);
-    }
     // Normalize implicit defaults. Pool settings and key rotation can change without
     // advancing the group generation and do not determine the metadata quorum.
     auto* group = config.MutableGroup();
@@ -61,10 +57,7 @@ void PrepareMetadataSync(const TVDiskGroupConfig& stored, TVDiskGroupConfig& cur
     const ui32 generation = after.GetGroupGeneration();
     const bool intact = stored.HasGroup() && stored.HasIncarnationGuid()
         && stored.GetIncarnationGuid() == current.GetIncarnationGuid() && before.GetGroupID() == after.GetGroupID();
-    // Discard progress from versions which could certify the returning realm without
-    // contacting the original one. Keep the placement for rollback checks.
-    if (intact && stored.HasRequireTwoRealmSync() && stored.HasMetadataGeneration()
-            && stored.GetMetadataGeneration() <= before.GetGroupGeneration()) {
+    if (intact && stored.HasMetadataGeneration() && stored.GetMetadataGeneration() <= before.GetGroupGeneration()) {
         current.SetMetadataGeneration(stored.GetMetadataGeneration());
     }
     const bool same = intact && before.GetGroupGeneration() == generation;
@@ -93,7 +86,7 @@ void PrepareMetadataSync(const TVDiskGroupConfig& stored, TVDiskGroupConfig& cur
 
 bool CanConfirmLocalFinal(const TVDiskGroupConfig& config) {
     using G = NKikimrBlobStorage::TGroupState;
-    if (!config.HasRequireTwoRealmSync() || config.GetRequireTwoRealmSync() || !config.HasMetadataGeneration()) {
+    if (config.GetRequireTwoRealmSync() || !config.HasMetadataGeneration()) {
         return false;
     }
     const auto state = config.GetGroup().GetMirror3dcState();

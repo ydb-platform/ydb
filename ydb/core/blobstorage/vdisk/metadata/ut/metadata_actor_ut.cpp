@@ -121,7 +121,8 @@ Y_UNIT_TEST(LegacyAndElectionRoundTrip) {
 
 Y_UNIT_TEST(GroupConfigRejectsRollbackAndSubstitution) {
     const TBlobStorageGroupInfo info(TBlobStorageGroupType::ErasureMirror3dc, 1, 3, 3);
-    auto stored = MakeVDiskGroupConfig(info, 123, 6);
+    auto stored = MakeVDiskGroupConfig(info, 123);
+    stored.SetMetadataGeneration(6);
     stored.MutableGroup()->SetGroupGeneration(7);
     auto next = stored;
     next.SetMetadataGeneration(7);
@@ -163,7 +164,6 @@ Y_UNIT_TEST(FirstSyncAfterRejoinSurvivesConfigCommitAndRestart) {
     for (auto from : {G::DC_SOLO_RECOVERY_INV1, G::DC_SOLO_RECOVERY_INV2}) {
         auto stored = MirrorConfig(11, from);
         stored.SetMetadataGeneration(11);
-        stored.SetRequireTwoRealmSync(false);
         auto next = MirrorConfig(12, G::DC_FAILURE_INV1);
         PrepareMetadataSync(stored, next, 1, true);
         UNIT_ASSERT(next.GetRequireTwoRealmSync());
@@ -184,12 +184,9 @@ Y_UNIT_TEST(FirstSyncAfterRejoinSurvivesConfigCommitAndRestart) {
         UNIT_ASSERT(restart(recovered, 456).GetRequireTwoRealmSync());
         UNIT_ASSERT(!restart(recovered, 456).HasMetadataGeneration());
         UNIT_ASSERT(!CanConfirmLocalFinal(restart(recovered, 456)));
-        // A pre-upgrade M12 could have been obtained from a single realm.
-        auto legacy = recovered;
-        legacy.ClearRequireTwoRealmSync();
-        UNIT_ASSERT(restart(legacy).GetRequireTwoRealmSync());
-        UNIT_ASSERT(!restart(legacy).HasMetadataGeneration());
-        UNIT_ASSERT(!CanConfirmLocalFinal(restart(legacy)));
+        recovered.SetMetadataGeneration(13);
+        UNIT_ASSERT(!restart(recovered).HasMetadataGeneration());
+        UNIT_ASSERT(!CanConfirmLocalFinal(recovered));
         recovered.SetMetadataGeneration(11);
         UNIT_ASSERT(restart(recovered).GetRequireTwoRealmSync());
         UNIT_ASSERT(!CanConfirmLocalFinal(restart(recovered)));
@@ -221,7 +218,6 @@ Y_UNIT_TEST(SoloRecoveryRestartProofIsBoundToIncarnationAndRole) {
             std::pair{G::DC_SOLO_RECOVERY_INV2_PENDING, G::DC_SOLO_RECOVERY_INV2}}) {
         auto before = MirrorConfig(10, pending, 123);
         before.SetMetadataGeneration(10);
-        before.SetRequireTwoRealmSync(false);
         auto prepare = [&](const TVDiskGroupConfig& stored, ui32 realm, bool replicated, ui64 guid = 123) {
             auto config = MirrorConfig(11, active, guid);
             PrepareMetadataSync(stored, config, realm, replicated);
@@ -243,7 +239,7 @@ Y_UNIT_TEST(GroupConfigSurvivesElectionCommit) {
     const auto sender = fixture.Runtime.AllocateEdgeActor();
     const TBlobStorageGroupInfo info(TBlobStorageGroupType::ErasureMirror3dc, 1, 3, 3);
     auto* config = NActors::NewEvent<TEvCommitVDiskMetadata>();
-    config->GroupConfig = MakeVDiskGroupConfig(info, 123, std::nullopt);
+    config->GroupConfig = MakeVDiskGroupConfig(info, 123);
     fixture.Send(sender, config, 1);
     auto first = fixture.GrabLog();
     UNIT_ASSERT(!fixture.Decode(first).GetGroupConfig().HasMetadataGeneration());

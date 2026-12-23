@@ -295,11 +295,12 @@ def prepare(args):
             raise ValueError("prepared output directory already exists: %s" % prepared)
         shutil.copytree(root, prepared, symlinks=True)
         archive = output / ("skipper-browser-%s-pw%s-r%s.tar.gz" % (args.platform, PLAYWRIGHT, REVISION))
-        # Normalize ownership/timestamps so approval hashes reproduce.
+        # Normalize tar metadata so approval hashes are independent of umask.
         def normalize(info):
             info.uid = info.gid = 0
             info.uname = info.gname = ""
             info.mtime = 0
+            info.mode = 0o755 if info.isdir() or info.mode & 0o111 else 0o644
             return info
         with archive.open("wb") as output_file:
             with gzip.GzipFile(filename="", mode="wb", fileobj=output_file, mtime=0) as compressed:

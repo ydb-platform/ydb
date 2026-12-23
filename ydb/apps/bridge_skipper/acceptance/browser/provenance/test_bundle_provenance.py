@@ -235,6 +235,24 @@ class BundleProvenanceTest(unittest.TestCase):
             for name, expected in manifest["files"].items():
                 self.assertEqual(hashlib.sha256(packed.extractfile(name).read()).hexdigest(), expected, name)
 
+    def test_archive_is_independent_of_umask(self):
+        args, upstream = self.preparation()
+        archives = []
+        for mask in (0o022, 0o077):
+            args.output = self.root / ("prepared-%03o" % mask)
+            previous = os.umask(mask)
+            try:
+                self.prepare(args, upstream)
+            finally:
+                os.umask(previous)
+            archives.append(next(args.output.glob("*.tar.gz")))
+
+        self.assertEqual(digest(archives[0]), digest(archives[1]))
+        with tarfile.open(archives[0]) as packed:
+            self.assertEqual(packed.getmember("fonts.conf").mode, 0o644)
+            self.assertEqual(packed.getmember("browser").mode, 0o755)
+            self.assertEqual(packed.getmember(BROWSER).mode, 0o755)
+
     def test_preparation_rejects_tampered_pinned_archive(self):
         args, upstream = self.preparation()
         args.browser_archive.write_bytes(args.browser_archive.read_bytes() + b"tampered-archive")

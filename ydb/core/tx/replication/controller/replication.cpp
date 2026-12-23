@@ -6,6 +6,7 @@
 #include "schema_poller.h"
 #include "resource_id_resolver.h"
 #include "secret_resolver.h"
+#include "source_stream_probe.h"
 #include "target_discoverer.h"
 #include "target_table.h"
 #include "target_topic.h"
@@ -74,6 +75,43 @@ class TReplication::TImpl: public TLagProvider {
             }
         }
         return false;
+    }
+
+    TVector<TSecretProbeTopic> GetSecretProbeTopics() const {
+        // A pending feed can finish setup after recovery. A per-object error or removal
+        // belongs to the schema-sync round and must not keep the other workers stopped.
+        auto shouldProbe = [this](const ITarget& target) {
+            return target.RunsWorkers() && target.GetStreamState() == EStreamState::Ready
+                && target.GetDstState() != EDstState::Removing
+                && (target.GetDstState() != EDstState::Error || target.GetId() == AuthenticationErrorTargetId);
+        };
+
+        THashSet<TString> basesWithSchemaChanges;
+        for (const auto& [_, target] : Targets) {
+            if (target->GetKind() == ETargetKind::Table && shouldProbe(*target.Ptr)
+                && target->GetStreamSchemaChanges().value_or(false))
+            {
+                basesWithSchemaChanges.insert(CanonizePath(target->GetSrcPath()));
+            }
+        }
+
+        TVector<TSecretProbeTopic> topics(::Reserve(Targets.size()));
+        for (const auto& [_, target] : Targets) {
+            if (!shouldProbe(*target.Ptr)) {
+                continue;
+            }
+
+            auto& topic = topics.emplace_back();
+            topic.Path = target->GetStreamPath();
+            if (target->GetKind() == ETargetKind::IndexTable) {
+                auto base = BaseTablePath(*target.Ptr);
+                if (basesWithSchemaChanges.contains(base)) {
+                    topic.SchemaManagedIndex = TSecretProbeTopic::TIndex{
+                        target->GetId(), std::move(base), TString(ExtractBase(target->GetSrcIndexPath()))};
+                }
+            }
+        }
+        return topics;
     }
 
     // A stream create in flight may belong to a removal that waits for its result.
@@ -399,6 +437,7 @@ public:
         }
 
         TLagProvider::RemoveLag(it->second, id);
+        MissingIndexStreams.erase(id);
         LateTargets.erase(id);
         HeldTargets.erase(id);
         SyncDoneTargets.erase(id);
@@ -455,9 +494,31 @@ public:
             return ProgressTargets(ctx);
         }
 
+        const auto& params = Config.GetSrcConnectionParams();
+        if (State == EState::Error && DesiredState == EState::Ready
+            && AuthenticationErrorRevision == MissingIndexStreamRecoveryMarker
+            && (!params.HasStaticCredentials() || params.GetStaticCredentials().GetPasswordSecretName().empty()))
+        {
+            // PAUSE allows replacing the password secret with another credential
+            // type. Resume its normal provider while the missing index stays fenced.
+            State = EState::Ready;
+        }
+
+        // A persisted authentication error owns its secret lookups across restarts.
+        // The bootstrap resolver would turn a transient lookup failure into a generic error.
+        if (State == EState::Error && DesiredState == EState::Ready && !AuthenticationErrorRevision.empty()) {
+            if (!SecretRefresh) {
+                auto topics = GetSecretProbeTopics();
+                if (!topics.empty()) {
+                    SecretRefresh = ctx.Register(CreateSecretRefresh(ctx.SelfID, ReplicationId, PathId,
+                        Database, params, AuthenticationErrorRevision, std::move(topics)));
+                }
+            }
+            return;
+        }
+
         if (!YdbProxy && !(State == EState::Removing && !HasSourceStreams())) {
             THolder<IActor> ydbProxy;
-            const auto& params = Config.GetSrcConnectionParams();
             const auto& endpoint = params.GetEndpoint();
             const auto& database = params.GetDatabase();
             const bool ssl = params.GetEnableSsl();
@@ -528,6 +589,7 @@ public:
     }
 
     void Shutdown(const TActorContext& ctx) {
+        CancelSecretRefresh();
         StopTargetDescribers(ctx);
         for (auto& [_, target] : Targets) {
             target->Shutdown(ctx);
@@ -540,8 +602,26 @@ public:
         }
     }
 
+    void CancelSecretRefresh() {
+        if (SecretRefresh) {
+            TActivationContext::AsActorContext().Send(std::exchange(SecretRefresh, {}), new TEvents::TEvPoison());
+        }
+    }
+
+    void ClearAuthenticationError() {
+        AuthenticationErrorRevision.clear();
+        AuthenticationErrorTargetId = 0;
+    }
+
     void SetState(EState state, TString issue = {}) {
+        ClearAuthenticationError();
+        CancelSecretRefresh();
         State = state;
+        if (state == EState::Ready && DesiredState == EState::Ready && !MissingIndexStreams.empty()) {
+            AuthenticationErrorRevision = MissingIndexStreamRecoveryMarker;
+            issue = TStringBuilder() << "Source changefeed is missing for index target #" << *MissingIndexStreams.begin()
+                << ". Waiting for the base table to report DROP INDEX.";
+        }
         Issue = TruncatedIssue(issue);
     }
 
@@ -580,6 +660,10 @@ public:
     }
 
     void SetConfig(NKikimrReplication::TReplicationConfig&& config) {
+        if (AuthenticationErrorRevision != MissingIndexStreamRecoveryMarker) {
+            ClearAuthenticationError();
+        }
+        CancelSecretRefresh();
         KeepResourceId(Config, config);
         config.SetInitialScan(Config.GetInitialScan());
         if (Config.HasSchemaSync()) {
@@ -610,6 +694,7 @@ public:
     }
 
     void ResetCredentials(const TActorContext& ctx) {
+        CancelSecretRefresh();
         ++CredentialsRevision;
         TargetDiscoveryComplete = false;
         StopTargetDescribers(ctx);
@@ -679,6 +764,11 @@ private:
     THashMap<ui64, TVector<TTargetCdcTopic*>> CdcChildren;
     THashMap<TString, THashSet<ui64>> IndexTargetsByTable; // canonical base table src path
     THashSet<ui64> PendingAlterTargets;
+    THashSet<ui64> MissingIndexStreams;
+    TActorId SecretRefresh;
+    TString SecretRevision;
+    TString AuthenticationErrorRevision;
+    ui64 AuthenticationErrorTargetId = 0;
     THashSet<ui64> LateTargets;
     THashSet<ui64> SyncDoneTargets;
     ui64 ScanCheckCursor = 0;
@@ -751,6 +841,18 @@ const TReplication::ITarget* TReplication::FindTarget(ui64 id) const {
 
 TReplication::ITarget* TReplication::FindTarget(ui64 id) {
     return Impl->FindTarget(id);
+}
+
+void TReplication::MarkMissingIndexStream(ui64 targetId) {
+    Impl->MissingIndexStreams.insert(targetId);
+}
+
+void TReplication::ForgetMissingIndexStream(ui64 targetId) {
+    Impl->MissingIndexStreams.erase(targetId);
+}
+
+const THashSet<ui64>& TReplication::GetMissingIndexStreams() const {
+    return Impl->MissingIndexStreams;
 }
 
 void TReplication::RemoveTarget(ui64 id) {
@@ -879,7 +981,17 @@ void TReplication::SetState(EState state, TString issue) {
 }
 
 TReplication::EState TReplication::GetState() const {
+    // Error is also the on-disk state: on restart the credentials are checked
+    // again, and older controllers cannot run workers for an unknown marker.
+    return IsReconcilingIndexStreams() ? EState::Error : Impl->State;
+}
+
+TReplication::EState TReplication::GetOperationalState() const {
     return Impl->State;
+}
+
+bool TReplication::IsReconcilingIndexStreams() const {
+    return Impl->State == EState::Ready && Impl->AuthenticationErrorRevision == MissingIndexStreamRecoveryMarker;
 }
 
 const TString& TReplication::GetIssue() const {
@@ -891,6 +1003,10 @@ TReplication::EState TReplication::GetDesiredState() const {
 }
 
 void TReplication::SetDesiredState(EState state) {
+    if (state != EState::Ready) {
+        Impl->ClearAuthenticationError();
+        Impl->CancelSecretRefresh();
+    }
     if (state == EState::Done && Impl->DesiredState != state) {
         // Even a deferred DONE retires source lookups immediately. A subsequent
         // DROP may need fresh lookups before the deferred reset has run.
@@ -933,8 +1049,14 @@ bool TReplication::IsCredentialsReady() const {
     }
 }
 
-void TReplication::UpdateSecret(const TString& secretValue) {
+bool TReplication::AreCredentialsSame(const TString& credentialInstanceId) const {
+    return GetConfig().GetSrcConnectionParams().GetCredentialInstanceId() == credentialInstanceId;
+}
+
+void TReplication::UpdateSecret(const TString& secretValue, const TString& revision, const TString& credentialInstanceId) {
+    Impl->SecretRevision = revision;
     auto& params = *Impl->Config.MutableSrcConnectionParams();
+    params.SetCredentialInstanceId(credentialInstanceId);
     switch (params.GetCredentialsCase()) {
     case NKikimrReplication::TConnectionParams::kStaticCredentials:
         params.MutableStaticCredentials()->SetPassword(secretValue);
@@ -948,6 +1070,27 @@ void TReplication::UpdateSecret(const TString& secretValue) {
     default:
         Y_ABORT("unreachable");
     }
+}
+
+const TString& TReplication::GetSecretRevision() const { return Impl->SecretRevision; }
+const TString& TReplication::GetAuthenticationErrorRevision() const { return Impl->AuthenticationErrorRevision; }
+ui64 TReplication::GetAuthenticationErrorTargetId() const { return Impl->AuthenticationErrorTargetId; }
+
+void TReplication::SetAuthenticationError(const TString& revision, ui64 targetId) {
+    Impl->AuthenticationErrorRevision = revision;
+    Impl->AuthenticationErrorTargetId = targetId;
+}
+
+bool TReplication::CanRecoverAuthenticationError() const {
+    const auto& params = Impl->Config.GetSrcConnectionParams();
+    return Impl->DesiredState == EState::Ready
+        && params.HasStaticCredentials() && !params.GetStaticCredentials().GetPasswordSecretName().empty()
+        && !Impl->SecretRevision.empty() && Impl->State == EState::Ready;
+}
+
+bool TReplication::IsExpectedSecretRefresh(const TActorId& actorId) const {
+    return actorId && actorId == Impl->SecretRefresh && Impl->State == EState::Error
+        && Impl->DesiredState == EState::Ready && !Impl->AuthenticationErrorRevision.empty();
 }
 
 bool TReplication::IsExpectedSecretResolver(const TActorId& actorId, ui64 cookie) const {

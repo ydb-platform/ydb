@@ -50,7 +50,10 @@ TVector<TWorkerId> CollectIndexedTableWorkers(const TReplication& replication, c
 class TController::TTxWorkerError: public TTxBase {
     const TWorkerId WorkerId;
     const TString Error;
-    const bool SourceOffsetMismatch;
+    const NKikimrReplication::TEvWorkerStatus::EReason Reason;
+    const NKikimrReplication::TEvWorkerStatus::EErrorKind ErrorKind;
+    TReplication::TPtr AuthenticationFailure;
+    const TString CredentialInstanceId;
     const TMaybe<ui64> SourceCommittedOffset;
     TMaybe<ui32> RestartWorkerNode;
     bool StopWorkers = false;
@@ -61,12 +64,14 @@ class TController::TTxWorkerError: public TTxBase {
     bool TargetFailed = false;
 
 public:
-    explicit TTxWorkerError(TController* self, const TWorkerId& id, const TString& error, bool sourceOffsetMismatch, TMaybe<ui64> sourceCommittedOffset)
+    explicit TTxWorkerError(TController* self, const TWorkerId& id, const NKikimrReplication::TEvWorkerStatus& status)
         : TTxBase("TxWorkerError", self)
         , WorkerId(id)
-        , Error(error)
-        , SourceOffsetMismatch(sourceOffsetMismatch)
-        , SourceCommittedOffset(sourceCommittedOffset)
+        , Error(status.GetErrorDescription())
+        , Reason(status.GetReason())
+        , ErrorKind(status.GetErrorKind())
+        , CredentialInstanceId(status.GetCredentialInstanceId())
+        , SourceCommittedOffset(status.HasSourceCommittedOffset() ? TMaybe<ui64>(status.GetSourceCommittedOffset()) : Nothing())
     {
     }
 
@@ -95,6 +100,18 @@ public:
             return true;
         }
 
+        const bool authentication = Reason == NKikimrReplication::TEvWorkerStatus::REASON_ERROR
+            && ErrorKind == NKikimrReplication::TEvWorkerStatus::ERROR_KIND_SOURCE_AUTHENTICATION;
+        if (authentication && !replication->AreCredentialsSame(CredentialInstanceId)) {
+            // An ALTER can run between event acceptance and this transaction.
+            // Retire the assigned worker without attributing its old failure to
+            // the new credentials, even when the service has already erased it.
+            if (const auto* worker = Self->Workers.FindPtr(WorkerId); worker && worker->HasSession()) {
+                RestartWorkerNode = worker->GetSession();
+            }
+            return true;
+        }
+
         auto* target = replication->FindTarget(WorkerId.TargetId());
         if (!target) {
             YDB_LOG_WARN_CTX(ctx, "Unknown target",
@@ -115,7 +132,7 @@ public:
             return true;
         }
 
-        if (SourceOffsetMismatch && Self->TracksSourceOffsets(WorkerId)) {
+        if (Reason == NKikimrReplication::TEvWorkerStatus::REASON_SOURCE_OFFSET_MISMATCH && Self->TracksSourceOffsets(WorkerId)) {
             const auto* savedOffset = Self->ProcessedSourceOffsets.FindPtr(WorkerId);
             if (!savedOffset || (SourceCommittedOffset && *SourceCommittedOffset <= savedOffset->NextOffset)) {
                 if (const auto* worker = Self->Workers.FindPtr(WorkerId); worker && worker->HasSession()) {
@@ -126,17 +143,23 @@ public:
             NIceDb::TNiceDb db(txc.DB);
             replication->SetState(TReplication::EState::Error, TStringBuilder() << Error << " Worker " << WorkerId << ".");
             Self->ReplicationsWithSourceOffsetMismatch.insert(WorkerId.ReplicationId());
-            db.Table<Schema::Replications>().Key(WorkerId.ReplicationId()).Update(
-                NIceDb::TUpdate<Schema::Replications::State>(replication->GetState()),
-                NIceDb::TUpdate<Schema::Replications::Issue>(replication->GetIssue()),
+            PersistReplicationState(db, *replication,
                 NIceDb::TUpdate<Schema::Replications::SourceOffsetMismatch>(true));
             YDB_LOG_ERROR_CTX(ctx, "Destination source offset mismatch", {"worker", WorkerId}, {"issue", replication->GetIssue()});
             StopWorkers = true;
             return true;
         }
 
+        // The first authentication failure owns recovery. A stopped sibling will also
+        // get the new credentials when the refresh restarts the replication's workers.
+        if (authentication && replication->GetAuthenticationErrorTargetId()) {
+            return true;
+        }
+
+        const bool recover = authentication && replication->CanRecoverAuthenticationError()
+            && target->GetDstState() == TReplication::EDstState::Ready;
         if (auto* object = Self->FindSchemaObject(*replication, *target);
-            replication->GetDesiredState() != TReplication::EState::Done
+            !recover && replication->GetDesiredState() != TReplication::EState::Done
             && (object ? object->State == ESchemaObjectState::Active : Self->AwaitsAdoption(*replication, *target)))
         {
             // The source table may be gone: a round decides before anything fails.
@@ -166,14 +189,14 @@ public:
         target->SetDstState(TReplication::EDstState::Error);
         target->SetIssue(Error);
 
-        replication->SetState(TReplication::EState::Error, TStringBuilder() << "Error in target #" << target->GetId()
-            << ": " << target->GetIssue());
+        Self->SetReplicationError(*replication, *target);
+        if (recover) {
+            replication->SetAuthenticationError(replication->GetSecretRevision(), target->GetId());
+            AuthenticationFailure = replication;
+        }
 
         NIceDb::TNiceDb db(txc.DB);
-        db.Table<Schema::Replications>().Key(WorkerId.ReplicationId()).Update(
-            NIceDb::TUpdate<Schema::Replications::State>(replication->GetState()),
-            NIceDb::TUpdate<Schema::Replications::Issue>(replication->GetIssue())
-        );
+        PersistReplicationState(db, *replication);
         db.Table<Schema::Targets>().Key(WorkerId.ReplicationId(), WorkerId.TargetId()).Update(
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
             NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue())
@@ -185,6 +208,10 @@ public:
     void Complete(const TActorContext& ctx) override {
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         YDB_LOG_DEBUG_CTX(ctx, "Complete");
+
+        if (AuthenticationFailure) {
+            AuthenticationFailure->Progress(ctx);
+        }
 
         if (HoldWorker) {
             Self->BootQueue.erase(WorkerId);
@@ -262,8 +289,9 @@ public:
 
 }; // TTxWorkerError
 
-void TController::RunTxWorkerError(const TWorkerId& id, const TString& error, const TActorContext& ctx, bool sourceOffsetMismatch, TMaybe<ui64> sourceCommittedOffset) {
-    Execute(new TTxWorkerError(this, id, error, sourceOffsetMismatch, sourceCommittedOffset), ctx);
+void TController::RunTxWorkerError(const TWorkerId& id, const NKikimrReplication::TEvWorkerStatus& status,
+        const TActorContext& ctx) {
+    Execute(new TTxWorkerError(this, id, status), ctx);
 }
 
 void TController::StopIndexedTableWorkers(const std::pair<ui64, ui64>& key) {

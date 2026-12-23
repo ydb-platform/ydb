@@ -7,6 +7,8 @@
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
 
+#include <util/string/builder.h>
+
 #include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -94,6 +96,7 @@ STFUNC(TController::StateWork) {
         HFunc(TEvPrivate::TEvBootPersistedWorkers, Handle);
         HFunc(TEvPrivate::TEvRemoveWorker, Handle);
         HFunc(TEvPrivate::TEvCompleteWorkerSet, Handle);
+        HFunc(TEvPrivate::TEvRefreshCredentials, Handle);
         HFunc(TEvPrivate::TEvResumeDeferredAlter, Handle);
         HFunc(TEvPrivate::TEvDescribeTargetsResult, Handle);
         HFunc(TEvPrivate::TEvRequestCreateStream, Handle);
@@ -433,6 +436,11 @@ void TController::Handle(TEvPrivate::TEvDropDstResult::TPtr& ev, const TActorCon
     RunTxDropDstResult(ev, ctx);
 }
 
+TString TController::AllocateCredentialInstanceId() {
+    // Workers can outlive the controller. The tablet generation fences their old credentials after a restart.
+    return TStringBuilder() << TabletID() << ':' << Executor()->Generation() << ':' << ++CredentialInstanceSequence;
+}
+
 void TController::Handle(TEvPrivate::TEvResolveSecretResult::TPtr& ev, const TActorContext& ctx) {
     YDB_LOG_TRACE_CTX(ctx, "Handle",
         {"ev", ev->Get()->ToString()});
@@ -613,8 +621,7 @@ void TController::Handle(TEvService::TEvWorkerStatus::TPtr& ev, const TActorCont
         } else if (!HasWorkerSession(id, nodeId)) {
             break;
         } else if (record.GetReason() == NKikimrReplication::TEvWorkerStatus::REASON_SOURCE_OFFSET_MISMATCH) {
-            RunTxWorkerError(id, record.GetErrorDescription(), ctx, true,
-                record.HasSourceCommittedOffset() ? TMaybe<ui64>(record.GetSourceCommittedOffset()) : Nothing());
+            RunTxWorkerError(id, record, ctx);
         } else if (record.GetReason() == NKikimrReplication::TEvWorkerStatus::REASON_INFO) {
             if (record.HasLagMilliSeconds() && !StoppingWorkers.contains(id)) {
                 LagExpiryQueue.SetDeadline(id, ctx.Monotonic() + WorkerLagTimeout);
@@ -629,6 +636,20 @@ void TController::Handle(TEvService::TEvWorkerStatus::TPtr& ev, const TActorCont
         }
         break;
     case NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED:
+        if (record.GetReason() == NKikimrReplication::TEvWorkerStatus::REASON_ERROR
+            && record.GetErrorKind() == NKikimrReplication::TEvWorkerStatus::ERROR_KIND_SOURCE_AUTHENTICATION)
+        {
+            const auto replication = Find(id.ReplicationId());
+            if (!replication || !replication->AreCredentialsSame(record.GetCredentialInstanceId())) {
+                // A controller restart can adopt a worker using the previous
+                // credentials. Retire its ownership through the stop handshake:
+                // ignoring its report would leave a dead worker assigned forever.
+                if (HasWorkerSession(id, nodeId)) {
+                    StopQueue.emplace(id, nodeId);
+                }
+                break;
+            }
+        }
         if (!HasWorkerSession(id, nodeId)) {
             session.DetachWorker(id);
             break;
@@ -639,7 +660,7 @@ void TController::Handle(TEvService::TEvWorkerStatus::TPtr& ev, const TActorCont
         UpdateStats(id, record.GetStatus());
         if (!MaybeRemoveWorker(id, ctx)) {
             if (record.GetReason() == NKikimrReplication::TEvWorkerStatus::REASON_ERROR && !ReplicationsWithSourceOffsetMismatch.contains(id.ReplicationId())) {
-                RunTxWorkerError(id, record.GetErrorDescription(), ctx);
+                RunTxWorkerError(id, record, ctx);
             } else {
                 session.DetachWorker(id);
                 const auto worker = Workers.find(id);
@@ -847,7 +868,7 @@ bool TController::CanRunTargetWorkers(ui64 replicationId, ui64 targetId) const {
     }
 
     if (ReplicationsWithSourceOffsetMismatch.contains(replicationId)
-        || replication->GetState() != TReplication::EState::Ready)
+        || replication->GetOperationalState() != TReplication::EState::Ready)
     {
         return false;
     }

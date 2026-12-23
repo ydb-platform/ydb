@@ -152,6 +152,12 @@ bool TEvPrivate::TResolveValueResult::IsSuccess() const {
     return Success;
 }
 
+TEvPrivate::TEvResolveSecretResult::TEvResolveSecretResult(ui64 rid, const TString& value, TString revision)
+    : TResolveValueResult(rid, value)
+    , Revision(std::move(revision))
+{
+}
+
 TString TEvPrivate::TEvResolveSecretResult::ToString() const {
     return TStringBuilder() << ToStringHeader() << TResolveValueResult::ToString();
 }

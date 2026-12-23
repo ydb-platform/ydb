@@ -27,7 +27,7 @@ protected:
 
     virtual IActor* MakeDstCreator(const TActorContext& ctx, bool probeOnly) const;
 
-    bool HasWorkers() const;
+    bool HasWorkers() const override;
     bool HasWorker(ui64 id) const;
     void RemoveWorkers(const TActorContext& ctx);
     const NKikimrReplication::TReplicationLocationConfig& GetLocation() const;
@@ -84,6 +84,7 @@ public:
     std::optional<bool> GetStreamSchemaChanges() const override;
     void SetStreamSchemaChanges(bool value) override;
 
+    bool HasCredentialRecoveryError() const override;
     const TString& GetIssue() const override;
     void SetIssue(const TString& value) override;
 

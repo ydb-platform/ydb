@@ -1,4 +1,6 @@
 #include "controller_impl.h"
+#include "secret_resolver.h"
+#include "source_stream_probe.h"
 
 #include <ydb/core/grpc_services/rpc_calls.h>
 #include <ydb/core/testlib/tx_helpers.h>
@@ -8,36 +10,69 @@
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <ydb/library/testlib/helpers.h>
+#include <ydb/public/api/protos/draft/ydb_replication.pb.h>
+#include <ydb/services/metadata/secret/snapshot.h>
+#include <ydb/services/metadata/service.h>
+#include <ydb/services/persqueue_v1/actors/read_session_actor.h>
+#include <ydb/services/scheme_secret/service.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/algorithm.h>
+#include <util/generic/scope.h>
 #include <util/string/printf.h>
 
+#include <atomic>
 #include <memory>
+#include <optional>
+#include <vector>
 
 namespace NKikimr::NReplication::NController {
 
 Y_UNIT_TEST_SUITE(SessionLifecycle) {
     using namespace NTestHelpers;
 
+    enum class ESecretStore { Schema, Legacy };
+
     // Exercise the real resolver and its sender/cookie checks while controlling
     // the external secret lookup and the order of delivery to the controller.
     class TSecretGate {
+        struct TLegacySnapshot : NMetadata::NSecret::TSnapshot {
+            TString Value;
+
+            explicit TLegacySnapshot(const TString& value)
+                : TSnapshot(TInstant::Zero())
+                , Value(value)
+            {}
+
+            TConclusion<TString> GetSecretValue(const NMetadata::NSecret::TSecretIdOrValue&) const override {
+                return Value;
+            }
+        };
+
         TTestActorRuntime& Runtime;
         TTestActorRuntime::TEventObserverHolder Observer;
 
     public:
         bool Hold = false;
+        Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::SUCCESS;
+        ui32 FailedLookups = 0;
+        ui32 LegacyLookups = 0;
+        TString Value = "root@builtin";
+        std::optional<NKqp::TSecretRevision> Revision = NKqp::TSecretRevision{1, 2, 0};
         TAutoPtr<IEventHandle> Pending;
 
-        explicit TSecretGate(TTestActorRuntime& runtime)
+        explicit TSecretGate(TTestActorRuntime& runtime, ESecretStore store = ESecretStore::Schema)
             : Runtime(runtime)
-            , Observer(runtime.AddObserver([this](IEventHandle::TPtr& ev) {
+            , Observer(runtime.AddObserver([this, store](IEventHandle::TPtr& ev) {
                 if (!ev->HasEvent()) {
                     return;
                 }
 
-                if (ev->GetTypeRewrite() == TEvTxProxySchemeCache::EvNavigateKeySet) {
+                const ui32 lookupEvent = store == ESecretStore::Schema
+                    ? static_cast<ui32>(TEvTxProxySchemeCache::EvNavigateKeySet)
+                    : static_cast<ui32>(NMetadata::NProvider::TEvAskSnapshot::EventType);
+                if (ev->GetTypeRewrite() == lookupEvent) {
                     const auto* sender = Runtime.FindActor(ev->Sender);
                     if (!sender || sender->GetActivityType()
                         != NKikimrServices::TActivity::REPLICATION_CONTROLLER_SECRET_RESOLVER)
@@ -45,25 +80,39 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
                         return;
                     }
 
-                    auto request = ev->Get<TEvTxProxySchemeCache::TEvNavigateKeySet>()->Request;
-                    request->ResultSet.front().Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
-                    request->ResultSet.front().SecurityObject = nullptr;
+                    if (store == ESecretStore::Legacy) {
+                        ++LegacyLookups;
+                        Runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
+                            new NMetadata::NProvider::TEvRefreshSubscriberData(std::make_shared<TLegacySnapshot>(Value))));
+                        ev.Reset();
+                        return;
+                    }
+                    using TDescription = NKqp::TEvDescribeSecretsResponse::TDescription;
+                    const std::vector<TString> values{Value};
+                    const auto description = [this, &values] {
+                        if (Status != Ydb::StatusIds::SUCCESS) {
+                            ++FailedLookups;
+                            return TDescription(Status, {});
+                        }
+                        return Revision ? TDescription(values, {*Revision}) : TDescription(values);
+                    }();
                     Runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
-                        new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request)));
+                        new NKqp::TEvDescribeSecretsResponse(description)));
                     ev.Reset();
-                } else if (const auto* original = dynamic_cast<TEvPrivate::TEvResolveSecretResult*>(ev->GetBase())) {
+                } else if (dynamic_cast<TEvPrivate::TEvResolveSecretResult*>(ev->GetBase())) {
                     // Private event IDs are shared with unrelated actors, including Hive.
-                    auto result = MakeHolder<TEvPrivate::TEvResolveSecretResult>(
-                        original->ReplicationId, "root@builtin");
-                    ev.Reset(new IEventHandle(ev->GetRecipientRewrite(), ev->Sender,
-                        result.Release(), 0, ev->Cookie));
                     if (Hold) {
                         UNIT_ASSERT(!Pending);
                         Pending = std::move(ev);
                     }
                 }
             }))
-        {}
+        {
+            if (store == ESecretStore::Legacy) {
+                runtime.GetAppData(0).FeatureFlags.SetEnableSchemaSecrets(false);
+                runtime.GetAppData(0).FeatureFlags.SetDisableOldSecrets(false);
+            }
+        }
 
         void Release() {
             UNIT_ASSERT(Pending);
@@ -71,6 +120,9 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
             Runtime.Send(Pending.Release());
         }
     };
+
+    enum class ESecretCredentials { None, OAuth, Static };
+    enum class ESourceSchema { Table, TwoTables, IndexedTable, IndexedTableWithSchemaChanges, IndexedTableWithPendingStream };
 
     struct TSetup {
         TEnv<> Env;
@@ -82,17 +134,35 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         TWorkerId Worker{0, 0, 0};
         TWorkerId OtherTableWorker{0, 0, 0};
         const bool Transfer;
+        TString CredentialInstanceId;
 
         explicit TSetup(ui32 nodeCount = 2, bool transfer = false, bool secret = false, bool global = false,
                 bool secondTable = false)
+            : TSetup(nodeCount, transfer, secret ? ESecretCredentials::OAuth : ESecretCredentials::None, global,
+                secondTable ? ESourceSchema::TwoTables : ESourceSchema::Table, ESecretStore::Schema)
+        {
+        }
+
+        explicit TSetup(ESecretCredentials credentials, ESourceSchema schema = ESourceSchema::Table,
+                ESecretStore store = ESecretStore::Schema)
+            : TSetup(1, false, credentials, schema != ESourceSchema::Table, schema, store)
+        {
+        }
+
+        TSetup(ui32 nodeCount, bool transfer, ESecretCredentials credentials, bool global,
+                ESourceSchema schema, ESecretStore store)
             : Env(true, ERuntimeMode::Simulated, nodeCount)
             , Transfer(transfer)
         {
             UNIT_ASSERT(nodeCount >= 1 && nodeCount <= 2);
+            const bool secondTable = schema == ESourceSchema::TwoTables;
             auto& runtime = Env.GetRuntime();
             runtime.SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);
-            if (secret) {
-                Secret = std::make_unique<TSecretGate>(runtime);
+            if (credentials != ESecretCredentials::None) {
+                Secret = std::make_unique<TSecretGate>(runtime, store);
+                if (credentials == ESecretCredentials::Static) {
+                    Secret->Value = "AutoPassword27516";
+                }
             }
 
             for (ui32 node = 0; node < nodeCount; ++node) {
@@ -101,6 +171,22 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
                     runtime.Register(CreateReplicationMockService(Edges[node]), node), node);
             }
 
+            TTestActorRuntime::TEventObserverHolder pendingStream;
+            bool indexCreateRequested = false;
+            if (schema == ESourceSchema::IndexedTableWithPendingStream) {
+                pendingStream = runtime.AddObserver<TEvYdbProxy::TEvAlterTableRequest>(
+                    [&](TEvYdbProxy::TEvAlterTableRequest::TPtr& ev) {
+                        if (TStringBuf(std::get<0>(ev->Get()->GetArgs())).StartsWith("/Root/table/idx")) {
+                            indexCreateRequested = true;
+                            ev.Reset();
+                        }
+                    });
+            }
+            const bool indexed = schema != ESourceSchema::Table && !secondTable;
+            if (indexed) {
+                runtime.GetAppData(0).FeatureFlags.SetEnableAsyncReplicationSchemaChanges(
+                    schema == ESourceSchema::IndexedTableWithSchemaChanges);
+            }
             Env.RunCall([&] {
                 NYdb::NTable::TTableClient client(Env.GetDriver());
                 auto session = client.CreateSession().GetValueSync().GetSession();
@@ -126,9 +212,10 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
                     return;
                 }
 
-                auto result = session.ExecuteSchemeQuery(R"(
-                    CREATE TABLE `/Root/table` (key Uint32, PRIMARY KEY (key));
-                )").GetValueSync();
+                const TString table = !indexed
+                    ? "CREATE TABLE `/Root/table` (key Uint32, PRIMARY KEY (key));"
+                    : "CREATE TABLE `/Root/table` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX idx GLOBAL SYNC ON (value));";
+                auto result = session.ExecuteSchemeQuery(table).GetValueSync();
                 UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 
                 if (secondTable) {
@@ -138,12 +225,23 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
                     UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
                 }
 
+                if (credentials == ESecretCredentials::Static) {
+                    result = session.ExecuteSchemeQuery(R"(
+                        CREATE USER sourceauto PASSWORD 'AutoPassword27516';
+                        GRANT ALL ON `/Root` TO sourceauto;
+                    )").GetValueSync();
+                    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                }
+                const TString secretSettings = !Secret ? TString()
+                    : credentials == ESecretCredentials::Static
+                        ? ", USER = \"sourceauto\", PASSWORD_SECRET_PATH = \"/Root/source-token\""
+                        : ", TOKEN_SECRET_PATH = \"/Root/source-token\"";
                 result = session.ExecuteSchemeQuery(Sprintf(R"(
                     CREATE ASYNC REPLICATION `replication` FOR
                         `/Root/table` AS `/Root/replica`%s
                     WITH (CONNECTION_STRING = "grpc://%s/?database=/Root"%s%s);
                 )", secondTable ? ", `/Root/table2` AS `/Root/replica2`" : "", Env.GetEndpoint().c_str(),
-                    secret ? ", TOKEN_SECRET_PATH = \"/Root/source-token\"" : "",
+                    secretSettings.c_str(),
                     global ? ", CONSISTENCY_LEVEL = \"GLOBAL\", COMMIT_INTERVAL = Interval(\"PT10S\")" : "")).GetValueSync();
                 UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             });
@@ -163,11 +261,19 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
             const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(Edges[0]);
             UNIT_ASSERT(run);
             Worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+            CredentialInstanceId = run->Get()->Record.GetCommand().GetRemoteTopicReader()
+                .GetConnectionParams().GetCredentialInstanceId();
+
             if (secondTable) {
                 const auto secondRun = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(Edges[0]);
                 UNIT_ASSERT(secondRun);
                 OtherTableWorker = TWorkerId::Parse(secondRun->Get()->Record.GetWorker());
                 UNIT_ASSERT_VALUES_UNEQUAL(OtherTableWorker.TargetId(), Worker.TargetId());
+            }
+
+            if (schema == ESourceSchema::IndexedTableWithPendingStream) {
+                runtime.WaitFor("index stream creation requested", [&] { return indexCreateRequested; },
+                    TDuration::Seconds(30));
             }
 
             if (nodeCount > 1) {
@@ -180,6 +286,23 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
                 deadline = runtime.GetCurrentTime() + delay;
                 return false;
             });
+        }
+
+        void SendSourceError(NKikimrReplication::TEvWorkerStatus::EErrorKind kind) {
+            auto failed = MakeHolder<TEvService::TEvWorkerStatus>(Worker,
+                NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+                NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "Source authentication failed");
+            failed->Record.SetErrorKind(kind);
+            failed->Record.SetCredentialInstanceId(CredentialInstanceId);
+            Env.GetRuntime().Send(new IEventHandle(Controller, Edges[0], failed.Release()));
+        }
+
+        void ReportSourceError(NKikimrReplication::TEvWorkerStatus::EErrorKind kind =
+                NKikimrReplication::TEvWorkerStatus::ERROR_KIND_SOURCE_AUTHENTICATION) {
+            SendSourceError(kind);
+            Env.GetRuntime().WaitFor("worker failure persisted", [&] {
+                return Describe().GetState().HasError();
+            }, TDuration::Seconds(30));
         }
 
         void Reboot() {
@@ -270,31 +393,57 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
             UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), Worker);
         }
 
-        void ExpectRun(ui32 node) {
-            const auto run = Env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(Edges[node]);
-            UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(run->Get()->Record.GetWorker()), Worker);
+        void AcknowledgeStop() {
+            Env.GetRuntime().Send(new IEventHandle(Controller, Edges[0],
+                new TEvService::TEvWorkerStatus(Worker, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
+            Sync();
         }
 
-        void AlterState(const TString& state) {
+        auto ExpectRun(ui32 node, TDuration timeout = TDuration::Max()) {
+            auto run = Env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(Edges[node], timeout);
+            UNIT_ASSERT(run);
+            UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(run->Get()->Record.GetWorker()), Worker);
+            return run;
+        }
+
+        void ExecuteSchemeQuery(const TString& query) {
             Env.RunCall([&] {
                 NYdb::NTable::TTableClient client(Env.GetDriver());
                 auto session = client.CreateSession().GetValueSync().GetSession();
-                const auto result = session.ExecuteSchemeQuery(Sprintf(R"(
-                    ALTER %s SET (STATE = "%s");
-                )", Transfer ? "TRANSFER `/Root/transfer`" : "ASYNC REPLICATION `/Root/replication`",
-                    state.c_str())).GetValueSync();
+                const auto result = session.ExecuteSchemeQuery(query).GetValueSync();
                 UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             });
         }
 
-        bool HasWorkerRow() {
+        void AlterState(const TString& state) {
+            ExecuteSchemeQuery(Sprintf(R"(ALTER %s SET (STATE = "%s");)",
+                Transfer ? "TRANSFER `/Root/transfer`" : "ASYNC REPLICATION `/Root/replication`", state.c_str()));
+        }
+
+        TString PersistedTargetError(const TWorkerId& worker) {
+            NKikimrMiniKQL::TResult result;
+            const auto query = Sprintf(R"((
+                (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+                (return (AsList (SetResult 'Target (SelectRow 'Targets key '('DstState 'Issue)))))
+            ))", worker.ReplicationId(), worker.TargetId());
+            UNIT_ASSERT_VALUES_EQUAL(LocalQuery(Env.GetRuntime(), ControllerId, query, result), NKikimrProto::OK);
+            const auto& row = result.GetValue().GetStruct(0).GetOptional().GetOptional();
+            UNIT_ASSERT_VALUES_EQUAL(row.GetStruct(0).GetOptional().GetUint32(), static_cast<ui32>(TReplication::EDstState::Error));
+            return row.GetStruct(1).GetOptional().GetText();
+        }
+
+        NKikimrMiniKQL::TValue ReadWorkerRow() {
             NKikimrMiniKQL::TResult result;
             const auto query = Sprintf(R"((
                 (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu)) '('WorkerId (Uint64 '%lu))))
-                (return (AsList (SetResult 'Worker (SelectRow 'Workers key '('WorkerId)))))
+                (return (AsList (SetResult 'Worker (SelectRow 'Workers key '('HeartbeatVersionStep)))))
             ))", Worker.ReplicationId(), Worker.TargetId(), Worker.WorkerId());
             UNIT_ASSERT_VALUES_EQUAL(LocalQuery(Env.GetRuntime(), ControllerId, query, result), NKikimrProto::OK);
-            return result.GetValue().GetStruct(0).GetOptional().HasOptional();
+            return result.GetValue().GetStruct(0).GetOptional();
+        }
+
+        bool HasWorkerRow() {
+            return ReadWorkerRow().HasOptional();
         }
 
         TString Monitoring(const TVector<std::pair<TString, TString>>& parameters = {}) {
@@ -310,6 +459,578 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
                 new NMon::TEvRemoteHttpInfo(std::move(request)))->Get()->Html;
         }
     };
+
+    Y_UNIT_TEST(SecretResolverPreservesValueWithoutRevisionMetadata) {
+        TSetup s(1);
+        auto& runtime = s.Env.GetRuntime();
+        TSecretGate secret(runtime);
+        secret.Revision.reset();
+        const auto edge = runtime.AllocateEdgeActor();
+        runtime.Register(CreateSecretResolver(edge, 1, s.PathId, "/Root/secret", 42, "/Root", false));
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvResolveSecretResult>(edge, TDuration::Seconds(30));
+        UNIT_ASSERT(result);
+        UNIT_ASSERT(result->Get()->IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Value, "root@builtin");
+        UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 42);
+        UNIT_ASSERT(result->Get()->Revision.empty());
+    }
+
+    Y_UNIT_TEST(LegacySecretRecoveryAfterRestart) {
+        TSetup s(ESecretCredentials::Static, ESourceSchema::Table, ESecretStore::Legacy);
+        auto& runtime = s.Env.GetRuntime();
+        s.ReportSourceError();
+        s.Reboot();
+        s.Status(0, false);
+
+        NKikimrMiniKQL::TResult result;
+        UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, s.ControllerId, Sprintf(R"((
+            (let key '('('Id (Uint64 '%lu))))
+            (return (AsList (SetResult 'Row (SelectRow 'Replications key '('AuthenticationRecoverySecretRevision)))))
+        ))", s.Worker.ReplicationId()), result), NKikimrProto::OK);
+        const auto& row = result.GetValue().GetStruct(0).GetOptional().GetOptional();
+        UNIT_ASSERT_VALUES_EQUAL(row.GetStruct(0).GetOptional().GetBytes(), "legacy");
+
+        runtime.SimulateSleep(TDuration::Seconds(35));
+        runtime.WaitFor("legacy secret authorizes the source worker", [&] {
+            return s.Describe().GetState().HasStandBy();
+        }, TDuration::Seconds(30));
+
+        // The topic probe succeeded, but the worker can still be denied permission to read.
+        s.ProcessQueues();
+        const auto run = s.ExpectRun(0, TDuration::Seconds(30));
+        s.CredentialInstanceId = run->Get()->Record.GetCommand().GetRemoteTopicReader()
+            .GetConnectionParams().GetCredentialInstanceId();
+        s.ReportSourceError();
+        const auto previousLookups = s.Secret->LegacyLookups;
+        ui32 probes = 0;
+        auto observeProbes = runtime.AddObserver<TEvYdbProxy::TEvDescribeTopicRequest>(
+            [&](TEvYdbProxy::TEvDescribeTopicRequest::TPtr&) { ++probes; });
+        runtime.SimulateSleep(TDuration::Minutes(2));
+        UNIT_ASSERT_GE(s.Secret->LegacyLookups, previousLookups + 2);
+        UNIT_ASSERT_VALUES_EQUAL(probes, 0);
+        UNIT_ASSERT(s.Describe().GetState().HasError());
+
+        s.ExecuteSchemeQuery("ALTER USER sourceauto WITH PASSWORD 'RotatedPassword27516';");
+        s.Secret->Value = "RotatedPassword27516";
+        runtime.SimulateSleep(TDuration::Seconds(35));
+        runtime.WaitFor("changed legacy password restores replication", [&] {
+            return s.Describe().GetState().HasStandBy();
+        }, TDuration::Seconds(30));
+    }
+
+    Y_UNIT_TEST(SecretRefreshDoesNotLeaveDetachedResolutionRetries) {
+        TSetup s(1);
+        auto& runtime = s.Env.GetRuntime();
+        runtime.GetAppData(0).FeatureFlags.SetEnableSchemaSecrets(true);
+        const TString secretName = "/Root/refresh-secret";
+        using TDescription = NKqp::TEvDescribeSecretsResponse::TDescription;
+        TVector<NThreading::TFuture<TDescription>> resolutions;
+        ui32 navigations = 0;
+        auto observeRequests = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            if (ev->HasEvent()) {
+                if (auto* request = dynamic_cast<NSecret::TDescribeSchemaSecretsService::TEvResolveSecret*>(ev->GetBase())) {
+                    if (request->SecretNames == TVector<TString>{secretName}) {
+                        resolutions.push_back(request->Promise.GetFuture());
+                    }
+                }
+            }
+        });
+        auto unavailable = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>(
+            [&](TEvTxProxySchemeCache::TEvNavigateKeySet::TPtr& ev) {
+                const auto& entries = ev->Get()->Request->ResultSet;
+                if (entries.size() != 1 || entries.front().Path != SplitPath(secretName)) {
+                    return;
+                }
+                auto request = ev->Get()->Request;
+                ++navigations;
+                request->ResultSet.front().Status = NSchemeCache::TSchemeCacheNavigate::EStatus::LookupError;
+                request->ResultSet.front().DomainInfo = nullptr;
+                request->ErrorCount = 1;
+                runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
+                    new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request), 0, ev->Cookie));
+                ev.Reset();
+            });
+        NKikimrReplication::TConnectionParams params;
+        params.MutableStaticCredentials()->SetPasswordSecretName(secretName);
+        const auto refresh = runtime.Register(CreateSecretRefresh(s.Env.GetSender(), 1, s.PathId,
+            "/Root", params, "schema:1:2:0", {{"/Root/topic", std::nullopt}}));
+        Y_DEFER { runtime.Send(new IEventHandle(refresh, s.Env.GetSender(), new TEvents::TEvPoison())); };
+        runtime.SimulateSleep(TDuration::Seconds(35));
+        UNIT_ASSERT_VALUES_EQUAL(resolutions.size(), 1);
+        UNIT_ASSERT_C(resolutions.front().HasValue(), "Refresh left a schema-secret request retrying independently");
+        UNIT_ASSERT(resolutions.front().GetValueSync().Status != Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(navigations, 1);
+        runtime.Send(new IEventHandle(refresh, s.Env.GetSender(), new TEvents::TEvPoison()));
+        runtime.WaitFor("refresh stopped", [&] { return !runtime.FindActor(refresh); }, TDuration::Seconds(5));
+        runtime.SimulateSleep(TDuration::Minutes(2));
+        UNIT_ASSERT_VALUES_EQUAL(resolutions.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(navigations, 1);
+    }
+
+    Y_UNIT_TEST(SecretRefreshDelayPreservesObjectIdentityAndVersionOrder) {
+        UNIT_ASSERT(GetSecretRefreshDelay("schema:1:2:3", "schema:1:2:4") == TDuration::Zero());
+        UNIT_ASSERT(GetSecretRefreshDelay("schema:1:2:3", "schema:1:2:3") == TDuration::Minutes(5));
+        UNIT_ASSERT(!GetSecretRefreshDelay("schema:1:2:3", "schema:1:2:2"));
+        UNIT_ASSERT(!GetSecretRefreshDelay("schema:1:2:3", "schema:9:2:4"));
+        UNIT_ASSERT(!GetSecretRefreshDelay("schema:1:2:3", "schema:1:9:4"));
+        UNIT_ASSERT(!GetSecretRefreshDelay("schema:3", "schema:4"));
+        UNIT_ASSERT(!GetSecretRefreshDelay("schema:invalid:2:3", "schema:invalid:2:4"));
+        UNIT_ASSERT(GetSecretRefreshDelay("legacy", "legacy") == TDuration::Zero());
+        UNIT_ASSERT(!GetSecretRefreshDelay("legacy", "schema:1:2:4"));
+        UNIT_ASSERT(!GetSecretRefreshDelay("schema:1:2:3", "legacy"));
+        UNIT_ASSERT(!GetSecretRefreshDelay("", "schema:1:2:4"));
+    }
+
+    void CompleteRegistrarPause(TSetup& s) {
+        const bool hadWorker = s.HasWorkerRow();
+        s.AlterState("Paused");
+        s.ProcessQueues();
+        if (hadWorker) {
+            s.ExpectStop(0);
+            s.AcknowledgeStop();
+        }
+        s.Env.GetRuntime().WaitFor("completed pause without worker rows", [&] {
+            return s.Describe().GetState().HasPaused() && !s.HasWorkerRow();
+        }, TDuration::Seconds(30));
+    }
+
+    Y_UNIT_TEST(AdoptedWorkerAuthenticationFailureRestartsWithCurrentCredentials) {
+        TSetup s(ESecretCredentials::Static);
+        s.Reboot();
+        s.Status(0, true); // Adopt the still-running worker from before the reboot.
+        s.ProcessQueues(true);
+        s.SendSourceError(NKikimrReplication::TEvWorkerStatus::ERROR_KIND_SOURCE_AUTHENTICATION);
+        s.Sync();
+        s.ProcessQueues();
+        s.ExpectStop(0);
+        // The real service acknowledges stop even after erasing a failed worker.
+        s.AcknowledgeStop();
+        s.ProcessQueues();
+        const auto run = s.ExpectRun(0, TDuration::Seconds(30));
+        const auto& record = run->Get()->Record;
+        const auto& controller = record.GetController();
+        const TString generationPrefix = TStringBuilder() << controller.GetTabletId() << ':' << controller.GetGeneration() << ':';
+        const auto& current = record.GetCommand().GetRemoteTopicReader().GetConnectionParams().GetCredentialInstanceId();
+        UNIT_ASSERT_C(current.StartsWith(generationPrefix), current);
+        UNIT_ASSERT(!s.CredentialInstanceId.StartsWith(generationPrefix));
+        UNIT_ASSERT(s.Describe().GetState().HasStandBy());
+    }
+
+    Y_UNIT_TEST(SecretVersionRecoversOnlyAuthenticationErrorWithoutPause) {
+        enum class ECase { Recover, Reboot, OldBinaryGap, GenericError, Paused };
+        for (const auto test : {ECase::Recover, ECase::Reboot, ECase::OldBinaryGap, ECase::GenericError, ECase::Paused}) {
+            TSetup s(ESecretCredentials::Static,
+                test == ECase::Reboot ? ESourceSchema::TwoTables : ESourceSchema::Table);
+            auto& runtime = s.Env.GetRuntime();
+            s.ReportSourceError(test == ECase::GenericError
+                ? NKikimrReplication::TEvWorkerStatus::ERROR_KIND_UNSPECIFIED
+                : NKikimrReplication::TEvWorkerStatus::ERROR_KIND_SOURCE_AUTHENTICATION);
+            if (test == ECase::Reboot || test == ECase::OldBinaryGap) {
+                if (test == ECase::OldBinaryGap) {
+                    NKikimrMiniKQL::TResult result;
+                    UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, s.ControllerId, R"((
+                        (let key '('('Id (Uint32 '2))))
+                        (let row '('('IntValue (Uint64 '0))))
+                        (return (AsList (UpdateRow 'SysParams key row)))
+                    ))", result), NKikimrProto::OK);
+                }
+                if (test == ECase::Reboot) {
+                    // A schema-sync target can have its own, unrelated failure.
+                    NKikimrMiniKQL::TResult result;
+                    const auto query = Sprintf(R"((
+                        (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+                        (let data '('('DstState (Uint8 '%u)) '('Issue (Utf8 'SchemaFailure))))
+                        (return (AsList (UpdateRow 'Targets key data)))
+                    ))", s.Worker.ReplicationId(), s.OtherTableWorker.TargetId(),
+                        static_cast<ui32>(TReplication::EDstState::Error));
+                    UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, s.ControllerId, query, result), NKikimrProto::OK);
+                    s.Secret->Status = Ydb::StatusIds::UNAVAILABLE;
+                }
+                s.Reboot();
+                s.Status(0, false); // Complete the restarted controller's service handshake.
+                UNIT_ASSERT(s.Describe().GetState().HasError());
+                if (test == ECase::Reboot) {
+                    runtime.SimulateSleep(TDuration::Seconds(35));
+                    UNIT_ASSERT_GT(s.Secret->FailedLookups, 0);
+                    s.Secret->Status = Ydb::StatusIds::SUCCESS;
+                }
+            } else if (test == ECase::Paused) {
+                CompleteRegistrarPause(s);
+            }
+            // Same value, newer secret version must still replace the failed provider.
+            s.Secret->Revision->Version = 2;
+            runtime.SimulateSleep(TDuration::Seconds(35));
+            if (test == ECase::GenericError || test == ECase::OldBinaryGap || test == ECase::Paused) {
+                s.Sync();
+                const auto state = s.Describe().GetState();
+                UNIT_ASSERT(test == ECase::Paused ? state.HasPaused() : state.HasError());
+                continue;
+            }
+            runtime.WaitFor("secret-only automatic recovery", [&] {
+                s.ProcessQueues();
+                return s.Describe().GetState().HasStandBy();
+            }, TDuration::Seconds(30));
+            if (test == ECase::Reboot) {
+                UNIT_ASSERT_VALUES_EQUAL(s.PersistedTargetError(s.OtherTableWorker), "SchemaFailure");
+            }
+            // The controller may still have an adopted/old session to stop.
+            s.AcknowledgeStop();
+            s.ProcessQueues();
+            const auto run = s.ExpectRun(0, TDuration::Seconds(30));
+            UNIT_ASSERT(run->Get()->Record.GetCommand().GetRemoteTopicReader().GetConnectionParams()
+                .GetCredentialInstanceId() != s.CredentialInstanceId);
+            // A late typed failure from the previous credentials cannot undo recovery.
+            s.SendSourceError(NKikimrReplication::TEvWorkerStatus::ERROR_KIND_SOURCE_AUTHENTICATION);
+            s.Sync();
+            UNIT_ASSERT(s.Describe().GetState().HasStandBy());
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(RejectedSecretIsRetried, NewerRevision) {
+        TSetup s(ESecretCredentials::Static);
+        auto& runtime = s.Env.GetRuntime();
+        s.ReportSourceError();
+        s.Secret->Revision->Version = 1;
+        ui32 probes = 0;
+        TActorId refresh;
+        auto source = runtime.AddObserver<TEvYdbProxy::TEvDescribeTopicRequest>(
+            [&](TEvYdbProxy::TEvDescribeTopicRequest::TPtr& ev) {
+                if (refresh && ev->Sender != refresh) {
+                    return;
+                }
+                refresh = ev->Sender;
+                const auto status = ++probes == 1 ? NYdb::EStatus::UNAUTHORIZED : NYdb::EStatus::SUCCESS;
+                runtime.Send(new IEventHandle(refresh, ev->GetRecipientRewrite(),
+                    new TEvYdbProxy::TEvDescribeTopicResponse(NYdb::TStatus(status, {}), Ydb::Topic::DescribeTopicResult()),
+                    0, ev->Cookie));
+                ev.Reset();
+            });
+        runtime.SimulateSleep(TDuration::Seconds(35));
+        UNIT_ASSERT_VALUES_EQUAL(probes, 1);
+        UNIT_ASSERT(s.Describe().GetState().HasError());
+        if (NewerRevision) {
+            ++s.Secret->Revision->Version;
+        }
+        runtime.SimulateSleep(TDuration::Seconds(30));
+        if (!NewerRevision) {
+            UNIT_ASSERT_VALUES_EQUAL(probes, 1);
+            UNIT_ASSERT(s.Describe().GetState().HasError());
+            runtime.SimulateSleep(TDuration::Minutes(2));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(probes, 2);
+        UNIT_ASSERT(s.Describe().GetState().HasStandBy());
+    }
+
+    Y_UNIT_TEST(PendingStreamFinishesAfterSecretRecovery) {
+        TSetup s(ESecretCredentials::Static, ESourceSchema::IndexedTableWithPendingStream);
+        auto& runtime = s.Env.GetRuntime();
+        s.ReportSourceError();
+        s.Reboot();
+        s.Status(0, false);
+        const auto initial = s.Describe();
+        UNIT_ASSERT(initial.GetState().HasError());
+        UNIT_ASSERT_VALUES_EQUAL(initial.TargetsSize(), 2);
+        const auto& index = initial.GetTargets(initial.GetTargets(0).GetSrcPath() == "/Root/table" ? 1 : 0);
+        UNIT_ASSERT_UNEQUAL(s.Worker.TargetId(), index.GetId());
+
+        ++s.Secret->Revision->Version;
+        bool indexWorkerStarted = false;
+        auto runs = runtime.AddObserver<TEvService::TEvRunWorker>([&](TEvService::TEvRunWorker::TPtr& ev) {
+            indexWorkerStarted |= TWorkerId::Parse(ev->Get()->Record.GetWorker()).TargetId() == index.GetId();
+        });
+        runtime.SimulateSleep(TDuration::Seconds(35));
+        runtime.WaitFor("new index stream ready and its worker started", [&] { return indexWorkerStarted; },
+            TDuration::Minutes(2));
+        UNIT_ASSERT(s.Describe().GetState().HasStandBy());
+    }
+
+    class TRecoveryService {
+        TSetup& Setup;
+        TTestActorRuntime& Runtime;
+        TActorId Service;
+        std::shared_ptr<std::atomic<ui32>> OpenReads = std::make_shared<std::atomic<ui32>>(0);
+        TTestActorRuntime::TEventObserverHolder Reads;
+
+    public:
+        bool ConsumerAccessGranted = true;
+
+        explicit TRecoveryService(TSetup& setup)
+            : Setup(setup)
+            , Runtime(setup.Env.GetRuntime())
+            , Service(Runtime.Register(CreateReplicationService()))
+            , Reads(Runtime.AddObserver<NGRpcService::TEvStreamTopicReadRequest>(
+                [this](NGRpcService::TEvStreamTopicReadRequest::TPtr& ev) {
+                    if (ev->Recipient != NGRpcProxy::V1::GetPQReadServiceActorID()) {
+                        return;
+                    }
+                    if (!ConsumerAccessGranted) {
+                        Ydb::Topic::StreamReadMessage::FromServer denied;
+                        denied.set_status(Ydb::StatusIds::UNAUTHORIZED);
+                        ev->Get()->Attach({});
+                        ev->Get()->WriteAndFinish(std::move(denied), Ydb::StatusIds::UNAUTHORIZED);
+                        ev.Reset();
+                        return;
+                    }
+                    ++*OpenReads;
+                    ev->Get()->SetAuditLogHook([reads = OpenReads](auto, const auto&) { --*reads; });
+                }))
+        {
+            Setup.Disconnect(0);
+            const auto node = Setup.Edges[0].NodeId();
+            Runtime.RegisterService(MakeReplicationServiceId(node), Service);
+            Setup.Env.SendAsync(Setup.Controller, new TEvPrivate::TEvRestoreSession(node));
+        }
+
+        void Stop() {
+            Runtime.Send(new IEventHandle(Service, Setup.Controller, new TEvents::TEvPoison()), 0, true);
+            Runtime.WaitFor("replication service and source reads stopped", [&] {
+                return !Runtime.FindActor(Service) && OpenReads->load() == 0;
+            }, TDuration::Seconds(30));
+        }
+    };
+
+    void CheckReplicatedRow(TSetup& s, const TString& write, const TString& read) {
+        s.Env.RunCall([&] {
+            NYdb::NTable::TTableClient client(s.Env.GetDriver());
+            const auto tx = NYdb::NTable::TTxControl::BeginTx().CommitTx();
+            const auto result = client.RetryOperationSync([&](NYdb::NTable::TSession session) {
+                return session.ExecuteDataQuery(write, tx).GetValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            auto session = client.CreateSession().GetValueSync().GetSession();
+            for (const auto deadline = TInstant::Now() + TDuration::Seconds(30); TInstant::Now() < deadline;) {
+                const auto row = session.ExecuteDataQuery(read, tx).GetValueSync();
+                if (row.IsSuccess() && row.GetResultSet(0).RowsCount() == 1) {
+                    return;
+                }
+                Sleep(TDuration::MilliSeconds(50));
+            }
+            UNIT_FAIL("Replicated row missing: " << read);
+        });
+    }
+
+    Y_UNIT_TEST_TWIN(SecretRecoveryRetriesRevisionAfterConsumerAccessIsGranted, LegacySecret) {
+        TSetup s(ESecretCredentials::Static, ESourceSchema::Table,
+            LegacySecret ? ESecretStore::Legacy : ESecretStore::Schema);
+        auto& runtime = s.Env.GetRuntime();
+        s.ReportSourceError();
+        s.ExecuteSchemeQuery(R"(
+            REVOKE ALL ON `/Root` FROM sourceauto;
+            GRANT 'ydb.database.connect', 'ydb.granular.describe_schema' ON `/Root` TO sourceauto;
+        )");
+
+        TRecoveryService service(s);
+        service.ConsumerAccessGranted = false;
+        TString deniedInstance;
+        auto errors = runtime.AddObserver<TEvService::TEvWorkerStatus>([&](TEvService::TEvWorkerStatus::TPtr& ev) {
+            const auto& status = ev->Get()->Record;
+            if (status.GetErrorKind() == NKikimrReplication::TEvWorkerStatus::ERROR_KIND_SOURCE_AUTHENTICATION
+                && ev->GetRecipientRewrite() == s.Controller)
+            {
+                deniedInstance = status.GetCredentialInstanceId();
+            }
+        });
+        if (LegacySecret) {
+            s.ExecuteSchemeQuery("ALTER USER sourceauto WITH PASSWORD 'RotatedPassword27516';");
+            s.Secret->Value = "RotatedPassword27516";
+        } else {
+            ++s.Secret->Revision->Version;
+        }
+        runtime.SimulateSleep(TDuration::Seconds(35));
+        runtime.WaitFor("reader denied with rotated credentials", [&] {
+            return !deniedInstance.empty() && s.Describe().GetState().HasError();
+        }, TDuration::Minutes(2));
+        UNIT_ASSERT_UNEQUAL(deniedInstance, s.CredentialInstanceId);
+
+        s.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/table` TO sourceauto;");
+        service.ConsumerAccessGranted = true;
+        runtime.SimulateSleep(TDuration::Seconds(40));
+        UNIT_ASSERT(s.Describe().GetState().HasError());
+        runtime.SimulateSleep(TDuration::Minutes(5));
+        UNIT_ASSERT(s.Describe().GetState().HasStandBy());
+        CheckReplicatedRow(s, "UPSERT INTO `/Root/table` (key) VALUES (42u)",
+            "SELECT key FROM `/Root/replica` WHERE key = 42u");
+        service.Stop();
+    }
+
+    Y_UNIT_TEST_TWIN(DroppedIndexDuringSecretRefresh, SchemaChanges) {
+        TSetup s(ESecretCredentials::Static,
+            SchemaChanges ? ESourceSchema::IndexedTableWithSchemaChanges : ESourceSchema::IndexedTable);
+        auto& runtime = s.Env.GetRuntime();
+        // The first worker was consumed by TSetup. Both streams are ready once the second starts.
+        const auto second = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(s.Edges[0], TDuration::Seconds(30));
+        UNIT_ASSERT(second);
+        UNIT_ASSERT_UNEQUAL(TWorkerId::Parse(second->Get()->Record.GetWorker()), s.Worker);
+        s.ReportSourceError();
+        enum class EStream { Base, Index };
+        const auto expectRejected = [&](EStream stream, NYdb::EStatus error) {
+            ui32 attempts = 0;
+            auto denied = runtime.AddObserver<TEvYdbProxy::TEvDescribeTopicRequest>(
+                [&](TEvYdbProxy::TEvDescribeTopicRequest::TPtr& ev) {
+                    const bool index = std::get<0>(ev->Get()->GetArgs()).Contains("/idx/");
+                    if (index != (stream == EStream::Index)) {
+                        return;
+                    }
+                    ++attempts;
+                    runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
+                        new TEvYdbProxy::TEvDescribeTopicResponse(NYdb::TStatus(error, {}),
+                            Ydb::Topic::DescribeTopicResult()), 0, ev->Cookie));
+                    ev.Reset();
+                });
+            // Two independent revisions must reach the same probe. A false recovery
+            // after the first rejection would stop the refresh actor.
+            for (ui32 attempt = 1; attempt <= 2; ++attempt) {
+                ++s.Secret->Revision->Version;
+                runtime.SimulateSleep(TDuration::Seconds(35));
+                runtime.WaitFor("credential probe reached the protected stream", [&] { return attempts >= attempt; },
+                    TDuration::Seconds(30));
+                UNIT_ASSERT(s.Describe().GetState().HasError());
+            }
+        };
+        if (SchemaChanges) {
+            // A concealed feed on a still-existing index is not evidence of DROP INDEX.
+            expectRejected(EStream::Index, NYdb::EStatus::SCHEME_ERROR);
+        }
+        s.ExecuteSchemeQuery("ALTER TABLE `/Root/table` DROP INDEX idx;");
+        if (SchemaChanges) {
+            // The missing index no longer blocks reconciliation, but the base must be readable.
+            expectRejected(EStream::Base, NYdb::EStatus::UNAUTHORIZED);
+        }
+
+        THashSet<ui64> indexProbes;
+        bool missingIndex = false;
+        auto requests = runtime.AddObserver<TEvYdbProxy::TEvDescribeTopicRequest>(
+            [&](TEvYdbProxy::TEvDescribeTopicRequest::TPtr& ev) {
+                if (std::get<0>(ev->Get()->GetArgs()).Contains("/idx/")) {
+                    indexProbes.insert(ev->Cookie);
+                }
+            });
+        auto responses = runtime.AddObserver<TEvYdbProxy::TEvDescribeTopicResponse>(
+            [&](TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
+                if (indexProbes.contains(ev->Cookie) && ev->Get()->Result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
+                    missingIndex = true;
+                }
+            });
+        ++s.Secret->Revision->Version;
+        runtime.SimulateSleep(TDuration::Seconds(35));
+        runtime.WaitFor("probe observed the dropped source index", [&] { return missingIndex; }, TDuration::Seconds(30));
+        if (SchemaChanges) {
+            runtime.WaitFor("base worker can resume DROP INDEX reconciliation", [&] {
+                return s.Describe().GetState().HasStandBy();
+            }, TDuration::Seconds(30));
+        } else {
+            UNIT_ASSERT(s.Describe().GetState().HasError());
+        }
+    }
+
+    Y_UNIT_TEST(RefreshRecognizesMissingVectorTableUnderReplacementSecondaryIndex) {
+        TSetup s(ESecretCredentials::Static, ESourceSchema::IndexedTableWithSchemaChanges);
+        auto& runtime = s.Env.GetRuntime();
+        const auto description = s.Describe();
+        const auto& base = description.GetTargets(description.GetTargets(0).GetSrcPath() == "/Root/table" ? 0 : 1);
+        // Probe the old vector target's persisted path against a real secondary
+        // index at the same name. Its implementation table no longer exists.
+        TVector<TSecretProbeTopic> topics{
+            {TStringBuilder() << base.GetSrcPath() << "/" << base.GetSrcStreamName(), std::nullopt},
+            {"/Root/table/idx/indexImplLevelTable/old-feed", TSecretProbeTopic::TIndex{42, "/Root/table", "idx"}},
+        };
+        ++s.Secret->Revision->Version;
+        const auto edge = runtime.AllocateEdgeActor();
+        runtime.Register(CreateSecretRefresh(edge, s.Worker.ReplicationId(), s.PathId, "/Root",
+            description.GetConnectionParams(), "schema:1:2:0", std::move(topics)));
+        runtime.SimulateSleep(TDuration::Seconds(35));
+        const auto refreshed = runtime.GrabEdgeEvent<TEvPrivate::TEvRefreshCredentials>(edge, TDuration::Seconds(30));
+        UNIT_ASSERT(refreshed);
+        UNIT_ASSERT_VALUES_EQUAL(refreshed->Get()->MissingIndexStreams.size(), 1);
+        UNIT_ASSERT(refreshed->Get()->MissingIndexStreams.contains(42));
+    }
+
+    void CheckMissingIndexBlocksCommitAfterResume(TSetup& s);
+
+    Y_UNIT_TEST_TWIN(MissingIndexFeedDuringSecretRefresh, RecreateIndex) {
+        TSetup s(ESecretCredentials::Static, ESourceSchema::IndexedTableWithSchemaChanges);
+        auto& runtime = s.Env.GetRuntime();
+        const auto second = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(s.Edges[0], TDuration::Seconds(30));
+        UNIT_ASSERT(second);
+        const auto initial = s.Describe();
+        UNIT_ASSERT_VALUES_EQUAL(initial.TargetsSize(), 2);
+        const auto& oldIndex = initial.GetTargets(initial.GetTargets(0).GetSrcPath() == "/Root/table" ? 1 : 0);
+        UNIT_ASSERT_VALUES_EQUAL(oldIndex.GetSrcPath(), "/Root/table/idx");
+        UNIT_ASSERT(!oldIndex.GetSrcStreamName().empty());
+        if (s.Worker.TargetId() == oldIndex.GetId()) {
+            s.Worker = TWorkerId::Parse(second->Get()->Record.GetWorker());
+        }
+        UNIT_ASSERT_UNEQUAL(s.Worker.TargetId(), oldIndex.GetId());
+        s.ReportSourceError();
+
+        s.Env.RunCall([&] {
+            NYdb::NTable::TTableClient client(s.Env.GetDriver());
+            auto session = client.CreateSession().GetValueSync().GetSession();
+            if (RecreateIndex) {
+                const auto drop = session.ExecuteSchemeQuery("ALTER TABLE `/Root/table` DROP INDEX idx;").GetValueSync();
+                UNIT_ASSERT_C(drop.IsSuccess(), drop.GetIssues().ToString());
+                const auto add = session.ExecuteSchemeQuery(
+                    "ALTER TABLE `/Root/table` ADD INDEX idx GLOBAL SYNC ON (value);").GetValueSync();
+                UNIT_ASSERT_C(add.IsSuccess(), add.GetIssues().ToString());
+            } else {
+                const auto drop = session.AlterTable(oldIndex.GetSrcPath(),
+                    NYdb::NTable::TAlterTableSettings().AppendDropChangefeeds(oldIndex.GetSrcStreamName())).GetValueSync();
+                UNIT_ASSERT_C(drop.IsSuccess(), drop.GetIssues().ToString());
+            }
+        });
+        UNIT_ASSERT(s.Describe().GetState().HasError());
+
+        // The service has not read either DDL. Hold its first recovered base command
+        // to check that a missing changefeed alone cannot clear the public error.
+        TEvService::TEvRunWorker::TPtr recovered;
+        auto hold = runtime.AddObserver<TEvService::TEvRunWorker>([&](TEvService::TEvRunWorker::TPtr& ev) {
+            if (ev->Sender == s.Controller && TWorkerId::Parse(ev->Get()->Record.GetWorker()) == s.Worker
+                && ev->Get()->Record.GetCommand().GetRemoteTopicReader().GetConnectionParams()
+                    .GetCredentialInstanceId() != s.CredentialInstanceId)
+            {
+                recovered = std::move(ev);
+            }
+        });
+        TRecoveryService service(s);
+        ++s.Secret->Revision->Version;
+        runtime.SimulateSleep(TDuration::Seconds(35));
+        if (RecreateIndex) {
+            runtime.WaitFor("base worker restarted with refreshed credentials", [&] { return bool(recovered); },
+                TDuration::Minutes(2));
+        }
+        UNIT_ASSERT(s.Describe().GetState().HasError());
+        hold.Remove();
+        if (recovered) {
+            runtime.Send(recovered.Release());
+        }
+
+        if (RecreateIndex) {
+            runtime.WaitFor("base CDC replaced the dropped index target and changefeed", [&] {
+                const auto state = s.Describe();
+                for (const auto& target : state.GetTargets()) {
+                    if (target.GetDstPath() == oldIndex.GetDstPath()
+                        && target.GetId() != oldIndex.GetId()
+                        && !target.GetSrcStreamName().empty() && target.GetSrcStreamName() != oldIndex.GetSrcStreamName())
+                    {
+                        return state.TargetsSize() == 2 && state.GetState().HasStandBy();
+                    }
+                }
+                return false;
+            }, TDuration::Minutes(5));
+            CheckReplicatedRow(s, "UPSERT INTO `/Root/table` (key, value) VALUES (42u, 'recovered')",
+                "SELECT key FROM `/Root/replica` VIEW idx WHERE value = 'recovered' AND key = 42u");
+        } else {
+            runtime.SimulateSleep(TDuration::Minutes(2));
+            const auto state = s.Describe();
+            UNIT_ASSERT_C(state.GetState().HasError(), state.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(state.TargetsSize(), 2);
+            const auto& index = state.GetTargets(state.GetTargets(0).GetSrcPath() == "/Root/table" ? 1 : 0);
+            UNIT_ASSERT_VALUES_EQUAL(index.GetId(), oldIndex.GetId());
+            UNIT_ASSERT_VALUES_EQUAL(index.GetSrcStreamName(), oldIndex.GetSrcStreamName());
+            CheckMissingIndexBlocksCommitAfterResume(s);
+        }
+        service.Stop();
+    }
 
     Y_UNIT_TEST(LagUnavailableAfterStopWhileWaitingInBootQueue) {
         TSetup s(1);
@@ -1181,19 +1902,73 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         UNIT_ASSERT(s.HasWorkerRow());
     }
 
-    void AssignWriteTx(TSetup& s, const TRowVersion& version) {
+    auto AssignWriteTx(TSetup& s, const TRowVersion& version) {
         auto& runtime = s.Env.GetRuntime();
         runtime.Send(new IEventHandle(s.Controller, s.Edges[0], new TEvService::TEvGetTxId(TVector<TRowVersion>{version})));
-        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvTxIdResult>(s.Edges[0]));
+        const auto reply = runtime.GrabEdgeEvent<TEvService::TEvTxIdResult>(s.Edges[0]);
+        UNIT_ASSERT(reply);
+        return reply->Get()->Record;
     }
 
-    TTestActorRuntime::TEventObserverHolder DropCommits(TTestActorRuntime& runtime, ui32& commits) {
-        return runtime.AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&commits](TEvTxUserProxy::TEvProposeTransaction::TPtr& ev) {
-            if (ev->Get()->Record.GetTransaction().HasCommitWrites()) {
+    TTestActorRuntime::TEventObserverHolder DropCommits(TTestActorRuntime& runtime, ui32& commits,
+            std::optional<ui64> txId = std::nullopt) {
+        return runtime.AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&commits, txId](TEvTxUserProxy::TEvProposeTransaction::TPtr& ev) {
+            if (ev->Get()->Record.GetTransaction().HasCommitWrites() && (!txId || ev->Cookie == *txId)) {
                 ++commits;
                 ev.Reset();
             }
         });
+    }
+
+    void CheckMissingIndexBlocksCommitAfterResume(TSetup& s) {
+        auto& runtime = s.Env.GetRuntime();
+        // PAUSE removes all worker rows. Only the base table can register again.
+        s.AlterState("Paused");
+        runtime.WaitFor("all workers paused", [&] { return s.Describe().GetState().HasPaused(); },
+            TDuration::Seconds(30));
+        s.Secret->Value = "root@builtin";
+        s.ExecuteSchemeQuery(R"(
+                GRANT 'ydb.database.connect' ON `/Root` TO `root@builtin`;
+                GRANT 'ydb.generic.read' ON `/Root/table` TO `root@builtin`;
+                ALTER ASYNC REPLICATION `/Root/replication` SET (TOKEN_SECRET_PATH = '/Root/source-token');
+            )");
+        s.AlterState("StandBy");
+        runtime.WaitFor("base worker re-registered", [&] {
+            return s.HasWorkerRow() && s.Describe().GetState().HasError();
+        }, TDuration::Seconds(30));
+
+        // The on-disk Error also survives the configuration change. The next
+        // controller must select the configured OAuth provider for the base.
+        runtime.RegisterService(MakeReplicationServiceId(s.Edges[0].NodeId()),
+            runtime.Register(CreateReplicationMockService(s.Edges[0])));
+        s.Reboot();
+        // The real service has already persisted a source offset for the base worker.
+        auto status = MakeHolder<TEvService::TEvStatus>();
+        status->Record.SetSupportsSourceOffsets(true);
+        runtime.Send(new IEventHandle(s.Controller, s.Edges[0], status.Release()));
+        const auto run = s.ExpectRun(0, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(run->Get()->Record.GetCommand().GetRemoteTopicReader()
+            .GetConnectionParams().GetOAuthToken().GetToken(), "root@builtin");
+        UNIT_ASSERT(s.Describe().GetState().HasError());
+
+        // Use a future interval so normal source heartbeats cannot reach it.
+        const ui64 boundary = 5000000000000;
+        const auto assignment = AssignWriteTx(s, TRowVersion(boundary - 1, 0));
+        UNIT_ASSERT_VALUES_EQUAL(assignment.VersionTxIdsSize(), 1);
+        const auto& tx = assignment.GetVersionTxIds(0);
+        UNIT_ASSERT_VALUES_EQUAL(tx.GetVersion().GetStep(), boundary);
+        ui32 commits = 0;
+        auto proposals = DropCommits(runtime, commits, tx.GetTxId());
+        SendHeartbeat(s, s.Worker, TRowVersion(boundary, 0));
+        runtime.WaitFor("base heartbeat persisted", [&] {
+            const auto row = s.ReadWorkerRow();
+            return row.HasOptional() && row.GetOptional().GetStruct(0).GetOptional().GetUint64() == boundary;
+        }, TDuration::Seconds(30));
+        const auto description = s.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(commits, 0, "a base-only heartbeat proposed a GLOBAL commit while the index had no workers");
+        UNIT_ASSERT(AnyOf(description.GetTransactions().assigned(), [&](const auto& assigned) {
+            return assigned.upper_bound_barrier().plan_step() == boundary && assigned.write_tx_id() == tx.GetTxId();
+        }));
     }
 
     TWorkerId RequestParentRemovalWithCoveredWrites(TSetup& s) {
@@ -1626,10 +2401,10 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         UNIT_ASSERT_VALUES_EQUAL(LocalQuery(s.Env.GetRuntime(), s.ControllerId, updates, result), NKikimrProto::OK);
         const auto first = s.Monitoring({{"view", "storage"}, {"table", "SysParams"}});
         UNIT_ASSERT_C(first.Contains("Next page"), first);
-        UNIT_ASSERT_C(first.Contains("from=199"), first);
+        UNIT_ASSERT_C(first.Contains("from=198"), first);
         UNIT_ASSERT_C(!first.Contains("<td>200</td>"), first);
         UNIT_ASSERT_C(!first.Contains("monitoring-secret"), first);
-        const auto next = s.Monitoring({{"view", "storage"}, {"table", "SysParams"}, {"from", "199"}});
+        const auto next = s.Monitoring({{"view", "storage"}, {"table", "SysParams"}, {"from", "198"}});
         UNIT_ASSERT_C(next.Contains("<td>199</td>"), next);
         UNIT_ASSERT_C(next.Contains("<td>200</td>"), next);
         UNIT_ASSERT_C(!next.Contains("Next page"), next);

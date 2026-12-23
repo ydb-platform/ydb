@@ -62,6 +62,7 @@ struct TEvPrivate {
         EvRunSchemaSyncRound,
         EvJoinTargetDescriber,
         EvResolveSecretsResult,
+        EvRefreshCredentials,
 
         EvEnd,
     };
@@ -258,7 +259,23 @@ struct TEvPrivate {
         , public TResolveValueResult
     {
         using TResolveValueResult::TResolveValueResult;
+        TEvResolveSecretResult(ui64 rid, const TString& value, TString revision);
+        const TString Revision;
         TString ToString() const override;
+    };
+
+    struct TEvRefreshCredentials: public TEventLocal<TEvRefreshCredentials, EvRefreshCredentials> {
+        const ui64 ReplicationId;
+        const TString Value;
+        const TString Revision;
+        const THashSet<ui64> MissingIndexStreams;
+
+        TEvRefreshCredentials(ui64 rid, TString value, TString revision, THashSet<ui64> missingIndexStreams)
+            : ReplicationId(rid)
+            , Value(std::move(value))
+            , Revision(std::move(revision))
+            , MissingIndexStreams(std::move(missingIndexStreams))
+        {}
     };
 
     // Values[i] belongs to the i-th requested secret name.

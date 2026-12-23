@@ -471,9 +471,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         target->SetIssue(TString(error));
         replication->SetState(TReplication::EState::Error,
             TStringBuilder() << "Error in target #" << target->GetId() << ": " << target->GetIssue());
-        db.Table<Schema::Replications>().Key(key.first).Update(
-            NIceDb::TUpdate<Schema::Replications::State>(replication->GetState()),
-            NIceDb::TUpdate<Schema::Replications::Issue>(replication->GetIssue()));
+        PersistReplicationState(db, *replication);
         db.Table<Schema::Targets>().Key(key.first, key.second).Update(
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
             NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
@@ -673,7 +671,8 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState())
             );
             db.Table<Schema::SrcStreams>().Key(key.first, target->GetId()).Update(
-                NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState())
+                NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState()),
+                NIceDb::TUpdate<Schema::SrcStreams::MissingIndexStream>(false)
             );
 
             for (const auto wid : target->GetWorkers()) {
@@ -692,6 +691,10 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             }
             ProgressRemovedIndexes = true;
             RecheckHeartbeats = true;
+        }
+        if (ProgressRemovedIndexes && replication->IsReconcilingIndexStreams()) {
+            replication->SetState(TReplication::EState::Ready);
+            PersistReplicationState(db, *replication);
         }
     }
 
@@ -1253,9 +1256,7 @@ public:
                 target->SetIssue(TStringBuilder() << "Schema change error: " << Event->Get()->Error);
                 replication->SetState(TReplication::EState::Error,
                     TStringBuilder() << "Error in target #" << target->GetId() << ": " << target->GetIssue());
-                db.Table<Schema::Replications>().Key(key.first).Update(
-                    NIceDb::TUpdate<Schema::Replications::State>(replication->GetState()),
-                    NIceDb::TUpdate<Schema::Replications::Issue>(replication->GetIssue()));
+                PersistReplicationState(db, *replication);
                 db.Table<Schema::Targets>().Key(key.first, key.second).Update(
                     NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                     NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));

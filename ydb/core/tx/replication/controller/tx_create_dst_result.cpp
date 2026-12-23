@@ -155,8 +155,7 @@ public:
                     && !Self->DeferredAlters.contains(rid) && Replication->CheckAlterDone())
                 {
                     Replication->SetState(desired);
-                    db.Table<Schema::Replications>().Key(rid).Update(
-                        NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()));
+                    PersistReplicationState(db, *Replication);
                 }
                 return true;
             }
@@ -178,10 +177,7 @@ public:
             target->SetIssue({});
         }
 
-        db.Table<Schema::Replications>().Key(rid).Update(
-            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-            NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())
-        );
+        PersistReplicationState(db, *Replication);
         db.Table<Schema::Targets>().Key(rid, tid).Update(
             NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(target->GetDstPathId().OwnerId),
             NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(target->GetDstPathId().LocalPathId),

@@ -16,7 +16,8 @@ namespace NFq::NRowDispatcher {
 // OnParsedData(), just like GetOffsets(). Row indexes refer to that common batch.
 struct TColumnFailure {
     ui64 Row;
-    TStatus Status;
+    // Only strict consumers need a diagnostic.
+    std::unique_ptr<TStatus> Status;
 };
 
 struct TParsedColumnView {

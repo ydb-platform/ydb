@@ -483,13 +483,19 @@ Y_UNIT_TEST_SUITE(TestJsonParser) {
                     UNIT_ASSERT_VALUES_EQUAL(narrow.Values.size(), 3);
                     UNIT_ASSERT_VALUES_EQUAL(narrow.Failures.size(), 1);
                     UNIT_ASSERT_VALUES_EQUAL(narrow.Failures[0].Row, 0);
-                    UNIT_ASSERT(narrow.Failures[0].Status.GetErrorMessage().Contains("offset 42"));
+                    UNIT_ASSERT_VALUES_EQUAL(bool(narrow.Failures[0].Status), !skip);
+                    if (!skip) {
+                        UNIT_ASSERT(narrow.Failures[0].Status->GetErrorMessage().Contains("offset 42"));
+                    }
                     UNIT_ASSERT(!narrow.Values[0]);
                     UNIT_ASSERT_VALUES_EQUAL(narrow.Values[1].Get<i32>(), 2);
                     UNIT_ASSERT_VALUES_EQUAL(wide.Values[0].Get<i64>(), 2147483648LL);
                     UNIT_ASSERT_VALUES_EQUAL(required.Failures.size(), 1);
                     UNIT_ASSERT_VALUES_EQUAL(required.Failures[0].Row, 1);
-                    UNIT_ASSERT(required.Failures[0].Status.GetErrorMessage().Contains("offset 43"));
+                    UNIT_ASSERT_VALUES_EQUAL(bool(required.Failures[0].Status), !skip);
+                    if (!skip) {
+                        UNIT_ASSERT(required.Failures[0].Status->GetErrorMessage().Contains("offset 43"));
+                    }
                     UNIT_ASSERT(!required.Values[1]);
                     UNIT_ASSERT_VALUES_EQUAL(parser->GetOffsets()[2], 44);
                     if (!skip) {
@@ -510,7 +516,8 @@ Y_UNIT_TEST_SUITE(TestJsonParser) {
             {
                 TMemoryQuota competing(manager);
                 competing.Reserve(32_MB - manager->GetCurrentQuota());
-                expectOverload = true;
+                expectOverload = !skip;
+                badBatch = true;
                 parser->ParseRecords(bad);
                 expectOverload = false;
             }

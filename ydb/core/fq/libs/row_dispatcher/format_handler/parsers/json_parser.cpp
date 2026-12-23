@@ -481,7 +481,10 @@ public:
         Y_DEBUG_ABORT_UNLESS(ValidateObjectRefs(resultValue));
         resultValue = LockObject(std::move(resultValue));
 
-        if (Y_UNLIKELY((!SkipErrors || collectErrors) && Status.IsFail())) {
+        if (Y_UNLIKELY(Status.IsFail())) {
+            if (SkipErrors) {
+                return false;
+            }
             Status.AddParentIssue(TStringBuilder() << "Failed to parse json string at offset " << offset << ", got parsing error for column '"
                                                    << TStringBuf(Name) << "' with type " << TStringBuf(TypeYson));
             return false;
@@ -1745,7 +1748,7 @@ public:
 
     TValueStatus<std::span<NYql::NUdf::TUnboxedValue>> GetParsedColumn(ui64 columnId) override {
         if (ReportColumnErrors && !Config.SkipErrors && !ColumnFailures.empty() && !ColumnFailures[columnId].empty()) {
-            return ColumnFailures[columnId].front().Status;
+            return *ColumnFailures[columnId].front().Status;
         }
         if (auto status = Columns[columnId].GetStatus(); !Config.SkipErrors && status.IsFail()) {
             return status;
@@ -1858,7 +1861,16 @@ private:
     }
 
 private:
-    void AddColumnFailure(size_t columnId, size_t rowId, TStatus status) {
+    template <class TMakeStatus>
+    void AddColumnFailure(size_t columnId, size_t rowId, TMakeStatus makeStatus) {
+        if (ColumnFailures.empty()) {
+            ColumnFailures.resize(Columns.size());
+        }
+        if (Config.SkipErrors) {
+            ColumnFailures[columnId].push_back({ rowId, nullptr });
+            return;
+        }
+        auto status = makeStatus();
         if (!FailureMemory) {
             FailureMemory = std::make_unique<TMemoryQuota>(Config.MemoryQuotaManager, "JsonColumnFailureMemory", ReadGroupCounters);
         }
@@ -1866,10 +1878,7 @@ private:
         // issue trees/strings, which do not; include conservative fixed overhead.
         FailureBytes += 2 * status.GetErrorMessage().size() + 256;
         FailureMemory->Reserve(FailureBytes);
-        if (ColumnFailures.empty()) {
-            ColumnFailures.resize(Columns.size());
-        }
-        ColumnFailures[columnId].push_back({ rowId, std::move(status) });
+        ColumnFailures[columnId].push_back({ rowId, std::make_unique<TStatus>(std::move(status)) });
     }
 
     // In batch mode every document must fit within its original message.
@@ -1998,11 +2007,13 @@ private:
                         const bool valueWasSet = bool(value);
                         const bool success = column.ParseJsonValue(offset, rowId, jsonValue, value, CollectColumnErrors);
                         if (!success && CollectColumnErrors) {
-                            auto status = column.GetStatus();
-                            if (status.IsSuccess()) {
-                                status = TStatus::Fail(EStatusId::BAD_REQUEST, "Failed to decode column value");
-                            }
-                            AddColumnFailure(columnId, rowId, std::move(status));
+                            AddColumnFailure(columnId, rowId, [&] {
+                                auto status = column.GetStatus();
+                                if (status.IsSuccess()) {
+                                    status = TStatus::Fail(EStatusId::BAD_REQUEST, "Failed to decode column value");
+                                }
+                                return status;
+                            });
                             ClearObject(value);
                         }
                         if (!column.GetIsOptional() && !valueWasSet) {
@@ -2096,11 +2107,12 @@ private:
                     }
                     for (size_t id = 0; id < Columns.size(); ++id) {
                         if (!Columns[id].GetIsOptional() && !Columns[id].HasParsedRow(rowId)) {
-                            const auto& schema = Consumer->GetColumns()[id];
-                            AddColumnFailure(id, rowId,
-                                TStatus::Fail(EStatusId::PRECONDITION_FAILED, TStringBuilder() << "Missing non optional column '" << schema.Name
-                                                                                               << "' with type " << schema.TypeYson
-                                                                                               << " at offset " << offset));
+                            AddColumnFailure(id, rowId, [&] {
+                                const auto& schema = Consumer->GetColumns()[id];
+                                return TStatus::Fail(EStatusId::PRECONDITION_FAILED,
+                                    TStringBuilder() << "Missing non optional column '" << schema.Name << "' with type " << schema.TypeYson
+                                                     << " at offset " << offset);
+                            });
                             skipRow = true;
                         }
                     }

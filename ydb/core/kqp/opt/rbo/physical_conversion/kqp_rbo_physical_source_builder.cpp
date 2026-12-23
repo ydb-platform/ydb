@@ -256,7 +256,7 @@ NPhysicalConvertionUtils::TStageBody TPhysicalSourceBuilder::BuildPhysicalOp() {
     TVector<std::pair<TString, TString>> renames;
     THashMap<TString, TString> olapNames;
     const auto computedColumns = Read.GetComputedColumns();
-    for (const auto id : Read.GetColumns()) {
+    for (const auto id : Read.GetSourceColumns()) {
         if (computedColumns.Contains(id)) {
             continue;
         }

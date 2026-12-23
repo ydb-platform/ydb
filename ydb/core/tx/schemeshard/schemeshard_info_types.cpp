@@ -359,12 +359,13 @@ bool TSubDomainInfo::CheckSmallBlobsQuotas(IQuotaCounters* counters) {
     return ApplyQuotaExceededStatus(combinedStatus, SmallBlobsQuotaExceeded, COUNTER_SMALL_BLOBS_QUOTA_EXCEEDED, counters);
 }
 
-bool TSubDomainInfo::ApplyStorageSpaceExhausted(bool value, IQuotaCounters* counters) {
-    if (StorageSpaceExhausted == value) {
+bool TSubDomainInfo::ApplyStorageSpaceState(bool exhausted, bool separateStorageSpaceErrors, IQuotaCounters* counters) {
+    if (StorageSpaceExhausted != exhausted) {
+        counters->ChangeSimpleCounter(COUNTER_STORAGE_SPACE_EXHAUSTED, exhausted ? +1 : -1);
+    } else if (!exhausted || SeparateStorageSpaceErrors == separateStorageSpaceErrors) {
         return false;
     }
-    StorageSpaceExhausted = value;
-    counters->ChangeSimpleCounter(COUNTER_STORAGE_SPACE_EXHAUSTED, value ? +1 : -1);
+    SetStorageSpaceState(exhausted, separateStorageSpaceErrors);
     ++DomainStateVersion;
     return true;
 }

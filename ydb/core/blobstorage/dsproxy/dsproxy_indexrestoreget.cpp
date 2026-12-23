@@ -84,7 +84,7 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
             << " Reply with status# " << NKikimrProto::EReplyStatus_Name(status)
             << " PendingResult# " << (PendingResult ? PendingResult->ToString().data() : "nullptr"));
         if (status != NKikimrProto::OK) {
-            PendingResult.reset(new TEvBlobStorage::TEvGetResult(status, QuerySize, Info->GroupID));
+            PendingResult.reset(NActors::NewEvent<TEvBlobStorage::TEvGetResult>(status, QuerySize, Info->GroupID));
             for (ui32 i = 0; i < QuerySize; ++i) {
                 auto& item = PendingResult->Responses[i];
                 item.Status = status;
@@ -175,7 +175,7 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
     }
 
     void OnEnoughVGetResults() {
-        PendingResult.reset(new TEvBlobStorage::TEvGetResult(NKikimrProto::OK, QuerySize, Info->GroupID));
+        PendingResult.reset(NActors::NewEvent<TEvBlobStorage::TEvGetResult>(NKikimrProto::OK, QuerySize, Info->GroupID));
         for (ui32 idx = 0; idx < QuerySize; ++idx) {
             if (!FlagVotes.empty()) {
                 auto& response = PendingResult->Responses[idx];
@@ -217,9 +217,9 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
                     blobState == TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY) {
                 // Blob is not full, send EvGet to recover it
                 a.Status = NKikimrProto::OK;
-                std::unique_ptr<TEvBlobStorage::TEvGet> get(new TEvBlobStorage::TEvGet(
+                auto get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(
                     Queries[idx].Id, 0, 0, Deadline,
-                    GetHandleClass, true));
+                    GetHandleClass, true);
                 get->Decommission = Decommission;
                 DSP_LOG_DEBUG_S("DSPI12", "OnEnoughVGetResults"
                         << " recoverable blob, id# " << Queries[idx].Id.ToString()
@@ -296,7 +296,7 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartIndexRestoreGet;
-        auto ev = std::make_unique<TEvBlobStorage::TEvGet>(Queries, QuerySize, Deadline, GetHandleClass,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(Queries, QuerySize, Deadline, GetHandleClass,
             true /*mustRestoreFirst*/, true /*isIndexOnly*/, ForceBlockTabletData, IsInternal);
         ev->VerifyKeepFlags = !FlagVotes.empty();
         ev->RestartCounter = counter;

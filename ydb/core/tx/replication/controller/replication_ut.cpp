@@ -1,8 +1,12 @@
 #include "replication.h"
+#include "target_cdc.h"
 #include "target_table.h"
+#include "target_topic.h"
 #include "util.h"
 
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -125,6 +129,28 @@ Y_UNIT_TEST_SUITE(Replication) {
         UNIT_ASSERT_VALUES_EQUAL(replication->GetConfig().GetSrcConnectionParams().GetIamCredentials().GetResourceId(), "");
     }
 
+    Y_UNIT_TEST(RemovingCdcTargetsUpdatesTheirParent) {
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2),
+            NKikimrReplication::TReplicationConfig(), "/Root");
+        auto addFeed = [&](ui64 id, ui64 parentId) {
+            NKikimrReplicationController::TCdcTarget cdc;
+            cdc.SetParentTargetId(parentId);
+            replication->AddTarget(id, TReplication::ETargetKind::CdcTopic,
+                TTargetCdcTopic::MakeConfig("source", "destination", cdc));
+        };
+        addFeed(3, 1);
+        addFeed(4, 1);
+        addFeed(5, 2);
+
+        replication->RemoveTarget(3);
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetCdcChildren(1).size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetCdcChildren(1).front()->GetId(), 4);
+
+        replication->RemoveTarget(4);
+        UNIT_ASSERT(replication->GetCdcChildren(1).empty());
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetCdcChildren(2).front()->GetId(), 5);
+    }
+
     Y_UNIT_TEST(IamResourceIdAfterAlter) {
         NKikimrReplication::TReplicationConfig config;
         auto& params = *config.MutableSrcConnectionParams();
@@ -225,6 +251,25 @@ Y_UNIT_TEST_SUITE(Replication) {
             NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_OBJECT);
     }
 
+    Y_UNIT_TEST_TWIN(ConsumerNameIsImmutable, configured) {
+        NKikimrReplication::TReplicationConfig config;
+        if (configured) {
+            config.SetConsumerName("account/replication-reader");
+        }
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root");
+        for (const TString& replacement : {TString(), TString("another-reader")}) {
+            NKikimrReplication::TReplicationConfig update;
+            if (!replacement.empty()) {
+                update.SetConsumerName(replacement);
+            }
+            replication->SetConfig(std::move(update));
+            UNIT_ASSERT_VALUES_EQUAL(replication->GetConfig().HasConsumerName(), configured);
+            if (configured) {
+                UNIT_ASSERT_VALUES_EQUAL(replication->GetConfig().GetConsumerName(), "account/replication-reader");
+            }
+        }
+    }
+
     Y_UNIT_TEST(InitialStateFollowsInitialScanAndSwitchover) {
         // A replication that takes over its destination tables must start working, not wait paused
         // for an import that will never come: the tables already hold the data. Getting this wrong
@@ -289,6 +334,29 @@ Y_UNIT_TEST_SUITE(Replication) {
             Other->UpdateLag(1, TDuration::Seconds(2));
         }
     };
+
+    Y_UNIT_TEST(MirroredTopicsDoNotMaskWorkerLag) {
+        for (const auto kind : {TReplication::ETargetKind::Topic, TReplication::ETargetKind::CdcTopic}) {
+            TLagSetup s;
+            TReplication::ITarget::IConfig::TPtr config;
+            if (kind == TReplication::ETargetKind::CdcTopic) {
+                NKikimrReplicationController::TCdcTarget cdc;
+                cdc.SetParentTargetId(s.Target->GetId());
+                config = TTargetCdcTopic::MakeConfig("source", "destination", cdc);
+            } else {
+                config = std::make_shared<TTargetTopic::TTopicConfig>("source", "destination");
+            }
+            const auto child = s.Replication->AddTarget(kind, config);
+            UNIT_ASSERT(!s.Replication->FindTarget(child)->GetLag());
+            UNIT_ASSERT(s.Replication->GetLag() == TDuration::Seconds(5));
+            s.Target->InvalidateLag(1);
+            UNIT_ASSERT(!s.Replication->GetLag());
+            s.Target->UpdateLag(1, TDuration::Seconds(7));
+            UNIT_ASSERT(s.Replication->GetLag() == TDuration::Seconds(7));
+            s.Replication->RemoveTarget(child);
+            UNIT_ASSERT(s.Replication->GetLag() == TDuration::Seconds(7));
+        }
+    }
 
     Y_UNIT_TEST(WorkerLagPropagatesMaximumChanges) {
         TLagSetup s;

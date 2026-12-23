@@ -380,6 +380,11 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
   const minimum=$('y-min').value===''?null:Number($('y-min').value),maximum=$('y-max').value===''?null:Number($('y-max').value),height=Number($('height').value);
   if(!$('height').checkValidity()||height<160||height>800||!$('y-min').checkValidity()||!$('y-max').checkValidity()||(minimum!==null&&!Number.isFinite(minimum))||(maximum!==null&&!Number.isFinite(maximum))||(minimum!==null&&maximum!==null&&minimum>=maximum)){$('settings-error').textContent='Use height 160-800 and Y minimum below maximum.';return;}
   const next={type:$('display').value,fill:$('fill').checked,format:$('format').value,height,unit:$('unit').value,precision:$('precision').value==='auto'?null:Number($('precision').value),min:minimum,max:maximum},id=settingsTarget(),current=id===null?chartSettings:settingsFor(id);
+  // Shared limits must remain valid with each query's overrides, even while charts are combined.
+  if(id===null)for(const overrides of querySettings.values()){
+   const {min,max}={...next,...overrides};
+   if(min!==null&&max!==null&&min>=max){$('settings-error').textContent='Y limits conflict with individual query settings. Use a minimum below the maximum.';return;}
+  }
   storeSettings(Object.fromEntries(Object.entries(next).filter(([key,value])=>value!==current[key])));
  }
  for(const name of ['display','fill','format','height','unit','precision','y-min','y-max'])$(name).addEventListener('input',applySettings);

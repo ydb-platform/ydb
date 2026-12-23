@@ -54,7 +54,7 @@ struct TFixture {
     }
 
     std::unique_ptr<TEvControllerUpdateSystemViews> MakeUpdate() {
-        auto update = std::make_unique<TEvControllerUpdateSystemViews>();
+        auto update = NActors::MakeEventUnique<TEvControllerUpdateSystemViews>();
         update->HostRecords = Hosts;
         update->GroupReserveMin = 0;
         update->GroupReservePart = 0;
@@ -100,7 +100,7 @@ struct TFixture {
     }
 
     void Send(std::unique_ptr<TEvControllerUpdateSystemViews> update) {
-        Runtime.Send(new IEventHandle(Collector, Edge, update.release()), 0, true);
+        Runtime.Send(IEventHandle::Create(Collector, Edge, update.release()), 0, true);
     }
 
     auto ReadStats() {

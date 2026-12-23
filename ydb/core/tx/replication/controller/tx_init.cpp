@@ -1,9 +1,11 @@
 #include "controller_impl.h"
 #include "target_table.h"
 #include "target_topic.h"
+#include "target_cdc.h"
 #include "target_transfer.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
 
 #include <util/string/split.h>
@@ -121,7 +123,11 @@ class TController::TTxInit: public TTxBase {
             state.InitialRoundDone = rowset.GetValueOrDefault<Schema::SchemaSync::InitialRoundDone>(false);
             state.RoundIssue = rowset.GetValue<Schema::SchemaSync::RoundIssue>();
             state.NextObjectId = rowset.GetValueOrDefault<Schema::SchemaSync::NextObjectId>(1);
-            state.NotReplicatedCount = rowset.GetValueOrDefault<Schema::SchemaSync::NotReplicatedCount>(0);
+            if (rowset.HaveValue<Schema::SchemaSync::NotReplicated>()) {
+                state.NotReplicatedObjects = ParseNotReplicatedObjects(rowset.GetValue<Schema::SchemaSync::NotReplicated>());
+            } else {
+                state.LegacyNotReplicatedCount = rowset.GetValueOrDefault<Schema::SchemaSync::NotReplicatedCount>(0);
+            }
 
             if (!rowset.Next()) {
                 return false;
@@ -151,8 +157,9 @@ class TController::TTxInit: public TTxBase {
             object.TargetId = rowset.GetValueOrDefault<Schema::SchemaObjects::TargetId>(0);
             object.MissingCount = rowset.GetValueOrDefault<Schema::SchemaObjects::MissingCount>(0);
             object.Issue = rowset.GetValue<Schema::SchemaObjects::Issue>();
-            StringSplitter(rowset.GetValueOrDefault<Schema::SchemaObjects::NotReplicatedIndexes>(TString()))
-                .Split('/').SkipEmpty().Collect(&object.NotReplicatedIndexes);
+            object.NotReplicatedIndexes = MergeNotReplicatedReasons(
+                rowset.GetValueOrDefault<Schema::SchemaObjects::NotReplicatedIndexes>(),
+                rowset.GetValueOrDefault<Schema::SchemaObjects::NotReplicatedReasons>());
             object.Kind = rowset.GetValueOrDefault<Schema::SchemaObjects::Kind>();
             object.PartitionCount = rowset.GetValueOrDefault<Schema::SchemaObjects::PartitionCount>();
             object.RetryAfter = TInstant::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaObjects::RetryAfter>());
@@ -209,6 +216,12 @@ class TController::TTxInit: public TTxBase {
             case TReplication::ETargetKind::Transfer:
                 config = std::make_shared<TTargetTransfer::TTransferConfig>(srcPath, dstPath, replication->GetConfig());
                 break;
+            case TReplication::ETargetKind::CdcTopic: {
+                NKikimrReplicationController::TCdcTarget cdc;
+                Y_ABORT_UNLESS(cdc.ParseFromString(rowset.GetValue<Schema::Targets::CdcState>()));
+                config = TTargetCdcTopic::MakeConfig(srcPath, dstPath, cdc);
+                break;
+            }
             case TReplication::ETargetKind::Topic:
                 config = std::make_shared<TTargetTopic::TTopicConfig>(srcPath, dstPath);
                 break;
@@ -235,6 +248,9 @@ class TController::TTxInit: public TTxBase {
 
             if (workerSetComplete) {
                 Self->CompleteWorkerSets.insert({rid, tid});
+            }
+            if (rowset.GetValueOrDefault<Schema::Targets::InitialSyncDone>(false)) {
+                replication->MarkInitialSyncDone(tid);
             }
             if (rowset.HaveValue<Schema::Targets::HeldError>()) {
                 replication->HoldTarget(tid, rowset.GetValue<Schema::Targets::HeldError>());
@@ -271,7 +287,7 @@ class TController::TTxInit: public TTxBase {
             for (const auto& [_, object] : replication->GetSchemaSync().Objects) {
                 auto* target = object.TargetId ? replication->FindTarget(object.TargetId) : nullptr;
                 if (target && target->GetKind() == TReplication::ETargetKind::Table) {
-                    target->SetNotReplicatedIndexes(object.NotReplicatedIndexes);
+                    target->SetNotReplicatedIndexes(SrcPaths(object.NotReplicatedIndexes));
                 }
             }
         }

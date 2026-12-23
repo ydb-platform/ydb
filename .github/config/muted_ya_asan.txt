@@ -1,12 +1,3 @@
-ydb/core/fq/libs/wasm_services/ut TFqWasmModuleTest.ProfileJsonStackHandlesLongStringsWithinResponseLimit
-ydb/core/kqp/runtime/scheduler/ut/simulator/ut py3test.sole chunk
-ydb/core/kqp/runtime/scheduler/ut/simulator/ut test_simulator.py.TestSimulator.test_api_handles_are_isolated
-ydb/core/kqp/ut/query unittest.[*/*] chunk
-ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationOnlineRO
-ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationSerializableRW
-ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationSnapshotRO
-ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationStaleRO
-ydb/library/actors/interconnect/ut InterconnectSessionV2Compression.TlsSessionWithBlockedWriteMigratesAndTimesOut
 ydb/tests/compatibility/common test_batch_operations.py.TestBatchOperations.test_batch_delete[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/common test_batch_operations.py.TestBatchOperations.test_batch_update[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/common test_checksum_table.py.TestChecksumTable.test_checksum_survives_upgrade[restart_stable-26-4-1_to_prestable-27-1-1]
@@ -313,6 +304,7 @@ ydb/tests/compatibility/result_set_format test_result_set_value.py.TestResultSet
 ydb/tests/compatibility/result_set_format test_result_set_value.py.TestResultSetValue.test_schema_inclusion_mode[restart_stable-26-4-1_to_prestable-27-1-1-2-2048-ROW]
 ydb/tests/compatibility/result_set_format test_result_set_value.py.TestResultSetValue.test_schema_inclusion_mode[restart_stable-26-4-1_to_prestable-27-1-1-2-8388608-COLUMN]
 ydb/tests/compatibility/result_set_format test_result_set_value.py.TestResultSetValue.test_schema_inclusion_mode[restart_stable-26-4-1_to_prestable-27-1-1-2-8388608-ROW]
+ydb/tests/compatibility/rolling test_replication_checksum.py.TestReplicationChecksumRolling.test_checksums_during_rolling_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/rolling test_rolling.py.TestRolling.test_kv[rolling_stable-26-4-1_to_prestable-27-1-1-column]
 ydb/tests/compatibility/rolling test_rolling.py.TestRolling.test_kv[rolling_stable-26-4-1_to_prestable-27-1-1-row]
 ydb/tests/compatibility/rolling test_transfer.py.TestTransferRollingUpdate.test_transfer[rolling_stable-26-4-1_to_prestable-27-1-1-row-False]
@@ -430,10 +422,8 @@ ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedClust
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_each_proxy_survives_tablet_move[mixed_prestable-27-1-1]
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_each_proxy_survives_tablet_move[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_each_proxy_survives_tablet_move[mixed_stable-26-4-1]
-ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_each_proxy_survives_tablet_move[mixed_stable-26-4-1_and_stable-26-3-1]
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_from_mid_blob_offset[mixed_prestable-27-1-1]
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_from_mid_blob_offset[mixed_prestable-27-1-1_and_stable-26-4-1]
-ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_from_mid_blob_offset[mixed_stable-26-4-1]
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_gzip_mid_blob_survives_tablet_move[mixed_prestable-27-1-1]
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_gzip_mid_blob_survives_tablet_move[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_max_offset[mixed_prestable-27-1-1]
@@ -569,10 +559,6 @@ ydb/tests/compatibility/workloads test_workload_manager.py.TestWorkloadManagerRe
 ydb/tests/compatibility/workloads test_workload_manager.py.TestWorkloadManagerRestartToAnotherVersion.test_workload_manager_version_upgrade[restart_prestable-27-1-1_to_stable-26-4-1]
 ydb/tests/compatibility/workloads test_workload_manager.py.TestWorkloadManagerRestartToAnotherVersion.test_workload_manager_version_upgrade[restart_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/workloads test_workload_manager.py.TestWorkloadManagerTabletTransfer.test_workload_manager_tablet_transfer[rolling_stable-26-4-1_to_prestable-27-1-1]
-ydb/tests/functional/api test_public_api.py.TestCRUDOperations.test_when_result_set_is_large_then_issue_occure
-ydb/tests/functional/audit test_canonical_records.py.test_dstool_evict_vdisk_grpc
-ydb/tests/functional/nbs test_nbs_load_actor.py.TestNbsLoadActor.test_nbs_load_actor_mixed
-ydb/tests/functional/tpc/large py3test.[test_tpcds.py */*] chunk
 ydb/tests/functional/tpc/large test_tpcds.py.TestTpcdsS0_1.test_tpcds[10]
 ydb/tests/functional/tpc/large test_tpcds.py.TestTpcdsS0_1.test_tpcds[11]
 ydb/tests/functional/tpc/large test_tpcds.py.TestTpcdsS0_1.test_tpcds[12]
@@ -1278,7 +1264,6 @@ ydb/tests/stress/node_broker/tests test_workload.py.TestYdbWorkload.test
 ydb/tests/stress/olap_workload/tests test_workload.py.TestYdbWorkload.test
 ydb/tests/stress/oltp_workload/tests test_workload.py.TestYdbWorkload.test
 ydb/tests/stress/oltp_workload/tests test_workload.py.TestYdbWorkload.test_tli
-ydb/tests/stress/oltp_workload/tests/soak py3test.sole chunk
 ydb/tests/stress/oltp_workload/tests/soak test_feature_index_soak.py.TestFeatureIndexSoak.test_feature_index_soak
 ydb/tests/stress/oltp_workload/tests/soak test_feature_index_soak.py.TestFeatureIndexSoak.test_json_index_predicates[JsonDocument]
 ydb/tests/stress/oltp_workload/tests/soak test_feature_index_soak.py.TestFeatureIndexSoak.test_json_index_predicates[Json]

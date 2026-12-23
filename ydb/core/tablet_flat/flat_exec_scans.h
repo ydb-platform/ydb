@@ -218,7 +218,7 @@ namespace NTabletFlatExecutor {
         {
             auto &one = Make(table, scan, EType::System, { }, std::move(snapshot));
 
-            return Start(one, conf);
+            return Start(one, std::move(conf));
         }
 
         void Drop()
@@ -351,7 +351,7 @@ namespace NTabletFlatExecutor {
             }
 
             Y_ENSURE(one.Snapshot);
-            auto *actor = new NOps::TDriver(one.Serial, one.Scan, conf, std::move(one.Snapshot));
+            auto *actor = new NOps::TDriver(one.Serial, one.Scan, std::move(conf), std::move(one.Snapshot));
 
             if (auto logl = Logger->Log(NUtil::ELnLev::Info))
                 logl << NFmt::Do(*Ops) << " starting " << NFmt::Do(*actor);

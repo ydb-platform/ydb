@@ -203,6 +203,25 @@ Controls how `SELECT DISTINCT *` handles rows without columns. The pragma applie
 PRAGMA EmptyStructDistinctFix = 'fail';
 ```
 
+## StrictSqlPragmaArgsValidation {#strictsqlpragmaargsvalidation}
+
+| Arguments | Default | Allowed in project settings |
+| --- | --- | --- |
+| Optional boolean | `'false'` before 2026.03, `'true'` starting with 2026.03 | No |
+
+Controls argument validation for subsequent SQL pragmas in the module. Omitting the argument is equivalent to specifying `'true'`.
+
+- `'false'` uses each pragma's original checks. Some pragmas ignore extra arguments. This value is allowed only before 2026.03.
+- `'true'` checks the argument count against the minimum and maximum declared for each pragma before processing its values. Starting with 2026.03, strict validation is mandatory and setting `'false'` raises an error.
+
+To check a query before upgrading, put this line at the beginning of the module.
+
+```yql
+PRAGMA StrictSqlPragmaArgsValidation;
+```
+
+For example, strict mode rejects `PRAGMA AutoCommit = 'true';` because `AutoCommit` takes no arguments. Use `PRAGMA AutoCommit;` instead.
+
 ## TestBitStringSemantics {#testbitstringsemantics}
 
 | Arguments | Default | Allowed in project settings |

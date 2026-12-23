@@ -5218,7 +5218,8 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ReplyMatchingDescription();
         const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
         UNIT_ASSERT(result->Get()->IsSuccess());
-        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), "by_async,by_vector");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes),
+            "by_async (Async index replication is not enabled),by_vector (ADD INDEX of type GlobalVectorKmeansTree is not replicated)");
         env.ExpectUnlink();
     }
 
@@ -5243,7 +5244,11 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
                 const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
                 UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->IsSuccess(), schemaSync, type << ": " << result->Get()->Error);
                 if (schemaSync) {
-                    UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), "by_value");
+                    const TString reason = type == "GlobalSync" ? "ADD SYNC INDEX replication requires global consistency"
+                        : type == "GlobalAsync" && !env.Runtime.GetAppData().FeatureFlags.GetEnableAsyncIndexReplication()
+                            ? "Async index replication is not enabled"
+                            : TString(TStringBuilder() << "ADD INDEX of type " << type << " is not replicated");
+                    UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), "by_value (" + reason + ")");
                 } else {
                     UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, type == "GlobalSync"
                         ? "ADD SYNC INDEX replication requires global consistency"
@@ -5318,7 +5323,8 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ReplyMatchingDescription();
         const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
         UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
-        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), "by_value");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes),
+            "by_value (ADD SYNC INDEX combined with other schema changes is not replicated)");
         env.ExpectUnlink();
     }
 
@@ -5345,7 +5351,8 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
         UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->DstAlterTxId, dstAlterTxId);
-        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), IndexBuilt ? "" : "by_value");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), IndexBuilt ? ""
+            : "by_value (ADD SYNC INDEX was left out of an earlier schema change)");
         env.ExpectUnlink();
     }
 
@@ -5376,6 +5383,25 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(modify->Record.GetTxId(), dstAlterTxId + 1);
         UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(modify->Record.GetTransaction(0).GetOperationType()),
             static_cast<int>(NKikimrSchemeOp::ESchemeOpCreateIndexBuild));
+
+        // the proposal reply is lost; the retry sees the index while the build tx may still be running
+        env.Runtime.Send(env.Alterer, env.PipeCache,
+            new TEvPipeCache::TEvDeliveryProblem(env.DstPathId.OwnerId, false));
+        env.Runtime.Send(env.Alterer, env.Parent, new TEvents::TEvWakeup());
+        env.Runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(env.Allocator);
+        NTxProxy::TTxProxyServices services;
+        services.LeaderPipeCache = env.PipeCache;
+        env.Runtime.Send(env.Alterer, env.Allocator,
+            new TEvTxUserProxy::TEvAllocateTxIdResult(dstAlterTxId + 2, services, {}));
+        env.ReplyMatchingDescription(false, true);
+        TAutoPtr<IEventHandle> handle;
+        const auto [subscription2, early] = env.Runtime.GrabEdgeEvents<TEvPipeCache::TEvForward,
+            TEvPrivate::TEvSchemaChangeDstAlterResult>(handle);
+        UNIT_ASSERT_C(!early, "workers released before build tx " << dstAlterTxId + 1 << " completed");
+        UNIT_ASSERT_VALUES_EQUAL(subscription2->Ev->Type(),
+            NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion::EventType);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion*>(
+            subscription2->Ev.Get())->Record.GetTxId(), dstAlterTxId + 1);
 
         env.CompleteAlter(dstAlterTxId + 1);
         env.ReplyMatchingDescription(false, true);
@@ -5435,7 +5461,8 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ReplyMatchingDescription(false, true);
         const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
         UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
-        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), "by_unique");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes),
+            "by_unique (ADD INDEX of type GlobalUnique is not replicated)");
         env.ExpectUnlink();
     }
 
@@ -5465,7 +5492,8 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_C(!save, "second sync index build requested under tx " << save->TxId);
         UNIT_ASSERT_C(result->IsSuccess(), result->Error);
         UNIT_ASSERT_VALUES_EQUAL(result->DstAlterTxId, dstAlterTxId);
-        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->NotReplicatedIndexes), "by_other");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->NotReplicatedIndexes),
+            "by_other (ADD SYNC INDEX waits for another index build)");
         env.ExpectUnlink();
     }
 
@@ -6777,7 +6805,10 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             .DiscoveryEndpoint(env.GetEndpoint())
             .Database(env.GetDatabase()));
         auto session = client.CreateSession().GetValueSync().GetSession();
-        const auto drop = session.ExecuteSchemeQuery("DROP TABLE `/Root/table1`;").GetValueSync();
+        const auto table = env.GetDescription("/Root/table1").GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.CdcStreamsSize(), 1);
+        const auto drop = session.ExecuteSchemeQuery(TStringBuilder() << "ALTER TABLE `/Root/table1` DROP CHANGEFEED `"
+            << table.GetCdcStreams(0).GetName() << "`;").GetValueSync();
         UNIT_ASSERT_C(drop.IsSuccess(), drop.GetIssues().ToString());
 
         RestartController(env, info.ControllerId);

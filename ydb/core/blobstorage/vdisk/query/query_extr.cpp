@@ -332,7 +332,7 @@ namespace NKikimr {
             for (const auto& [id, needed] : neededParts) {
                 items.emplace_back(id, needed, GType, TDiskPart());
             }
-            ctx.Send(QueryCtx->SkeletonId, new TEvRestoreCorruptedBlob(ctx.Now() + TDuration::Minutes(2),
+            ctx.Send(QueryCtx->SkeletonId, NActors::NewEvent<TEvRestoreCorruptedBlob>(ctx.Now() + TDuration::Minutes(2),
                 std::move(items), true, true));
         }
 
@@ -371,7 +371,7 @@ namespace NKikimr {
                 ? quoter->Take(now, Result->CalculateSerializedSizeCached())
                 : TDuration::Zero();
             if (duration != TDuration::Zero()) {
-                Schedule(duration, new TEvents::TEvWakeup);
+                Schedule(duration, NActors::NewEvent<TEvents::TEvWakeup>());
                 const auto deltaMicrosec = quoter->MergeThrottledIntervalAndGetDeltaMicrosec(now, duration);
                 QueryCtx->ReplMonGroup.ReplNodeResponseThrottledMicroseconds() += deltaMicrosec;
                 Become(&TThis::StateFunc);

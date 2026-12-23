@@ -939,7 +939,11 @@ TConnectionData GetDataFromConnectionString(const std::string& connectionString)
     } \
     return Gateway->name(__VA_ARGS__);
 
+// Check bindings before dispatch: ExecuteSchemeQuery can run DDL without preparing a physical query.
 #define CHECK_PREPARED_DDL(name) \
+    if (SessionCtx && SessionCtx->Tables().GetBindings()) { \
+        return MakeFuture(ResultFromError<TGenericResult>(#name " is not supported with PRAGMA ydb.TableBindings")); \
+    } \
     if (SessionCtx && SessionCtx->Query().SuppressDdlChecks) { \
         YQL_ENSURE(SessionCtx->Query().Type == EKikimrQueryType::YqlScript); \
         return PrepareSuccess<TGenericResult>(); \
@@ -3277,6 +3281,9 @@ public:
             }
             if (const auto& initialScan = settings.Settings.InitialScan) {
                 config.SetInitialScan(*initialScan);
+            }
+            if (const auto& consumerName = settings.Settings.ConsumerName) {
+                config.SetConsumerName(*consumerName);
             }
             if (const auto& availabilityPeriod = settings.Settings.AvailabilityPeriod) {
                 config.MutableAvailabilityPeriod()->CopyFrom(*availabilityPeriod);

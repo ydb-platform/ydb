@@ -73,8 +73,8 @@ class TBlobStorageGroupMultiCollectRequest : public TBlobStorageGroupRequestActo
     }
 
     void ReplyAndDie(NKikimrProto::EReplyStatus status) override {
-        std::unique_ptr<TEvBlobStorage::TEvCollectGarbageResult> ev(new TEvBlobStorage::TEvCollectGarbageResult(
-            status, TabletId, RecordGeneration, PerGenerationCounter, Channel));
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbageResult>(
+            status, TabletId, RecordGeneration, PerGenerationCounter, Channel);
         ev->ErrorReason = ErrorReason;
         SendResponseAndDie(std::move(ev));
     }
@@ -151,10 +151,10 @@ public:
             }
         }
 
-        std::unique_ptr<TEvBlobStorage::TEvCollectGarbage> ev(new TEvBlobStorage::TEvCollectGarbage(
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbage>(
             TabletId, RecordGeneration, PerGenerationCounter, Channel,
             isCollect, CollectGeneration, CollectStep, keepPart.release(), doNotKeepPart.release(), Deadline, false,
-            WriteSource, Hard, IgnoreBlock));
+            WriteSource, Hard, IgnoreBlock);
         ev->DecommissionTabletId = DecommissionTabletId;
         ev->Decommission = Decommission; // retain decommission flag
         DSP_LOG_DEBUG_S("BPMC3", "SendRequest idx# " << idx

@@ -20,33 +20,10 @@ group by
     key,
     HOP(Datetime::FromSeconds(Unwrap(ts)), "PT5S", "PT5S", "PT10S");
 
-$route = ($row) -> {
-    $left = AsStruct($row.sum_values + 100 as value);
-    $right = AsStruct(
-        $row.sum_values + 200 as value,
-        $row.sum_if_values + 300 as kv_value
-    );
-    $left_type = TypeOf($left);
-    $right_type = TypeOf($right);
-    $variant_type = Variant<$left_type, $right_type>;
+insert into OutputA
+select * from $aggregated
+where key = "foo";
 
-    return If(
-        $row.key == "foo",
-        Variant($left, "0", $variant_type),
-        Variant($right, "1", $variant_type)
-    );
-};
-
-$left_stream, $right_stream = process $aggregated using $route(TableRow());
-
-insert into OutputAggregate
-select * from $aggregated;
-
-insert into OutputLeft
-select * from $left_stream;
-
-insert into OutputRight
-select * from $right_stream;
-
-insert into OutputMapped
-select sum_values * 10 + 1 as value from $aggregated;
+insert into OutputB
+select * from $aggregated
+where sum_values >= 10;

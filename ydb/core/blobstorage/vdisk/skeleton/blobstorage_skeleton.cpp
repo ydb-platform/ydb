@@ -3420,7 +3420,7 @@ namespace NKikimr {
             if (msg->NewInfo->GroupGeneration > GInfo->GroupGeneration) {
                 const std::optional<EMirror3dcLayout> previousDurability = GetDurabilityLayout(*GInfo);
                 const std::optional<EMirror3dcLayout> nextDurability = GetDurabilityLayout(*msg->NewInfo);
-                if (Hull && HullCtx->WaitForMetadataOnStartup && !Config->BaseInfo.ReadOnly) {
+                if (Hull && HullCtx->WaitForMetadataOnStartup && !Config->BaseInfo.ReadOnly && !Config->BaseInfo.DonorMode) {
                     Hull->GetHullDs()->Barriers->SuspendSoftBarriers();
                     GenerationSync = TGenerationSync{
                         .Peers = &msg->NewInfo->GetTopology(),

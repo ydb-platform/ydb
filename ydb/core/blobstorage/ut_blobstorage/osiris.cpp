@@ -939,6 +939,115 @@ Y_UNIT_TEST_SUITE(Osiris) {
         }
     }
 
+    Y_UNIT_TEST(Mirror3dcControllerFailsOverDuringPending) {
+        using G = NKikimrBlobStorage::TGroupState;
+        using DC = NKikimrBlobStorage::TDataCenterState;
+        using TEv = TEvBlobStorage;
+        TFeatureFlags flags;
+        flags.SetEnableVDiskGroupConfigPersistence(true);
+        TEnvironmentSetup env({.NodeCount = 9, .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+            .FeatureFlags = flags});
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(30));
+        const ui32 groupId = env.GetGroups().front();
+        const auto initial = env.GetGroupInfo(groupId);
+        std::map<ui32, ui32> realms;
+        for (const auto& disk : initial->GetVDisks()) {
+            realms.emplace(initial->GetActorId(disk.OrderNumber).NodeId(), disk.VDiskIdShort.FailRealm);
+        }
+        const ui32 lagging = env.Settings.ControllerNodeId;
+        const ui32 survivor = realms.at(lagging);
+        const ui32 failing = (survivor + 1) % 3;
+        const auto config = env.FetchBaseConfig();
+        auto exclude = [&](bool second) {
+            NKikimrBlobStorage::TConfigRequest request;
+            auto* policy = request.AddCommand()->MutableDefineDataCenterStates();
+            for (const auto& group : config.GetGroup()) {
+                if (group.GetGroupId() == groupId) {
+                    for (ui32 realm = 0; realm < 3; ++realm) {
+                        if (realm != survivor && (second || realm != failing)) {
+                            auto* dc = policy->AddDataCenter();
+                            dc->SetName(group.GetFailRealms(realm).GetDataCenter());
+                            dc->SetState(DC::EXCLUDED);
+                        }
+                    }
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(policy->DataCenterSize(), second ? 2 : 1);
+            const auto response = env.Invoke(request);
+            UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        };
+        exclude(false);
+        env.Sim(TDuration::Minutes(2));
+        const auto inv1 = env.GetGroupInfo(groupId);
+        UNIT_ASSERT_VALUES_EQUAL(ui32(inv1->GetMirror3dcState().State), ui32(G::DC_FAILURE_INV1));
+
+        // Prevent promotion to INV2 before the failure: two survivors plus a
+        // fully synchronized second realm would already suffice. Keep one
+        // survivor behind the boundary until the new policy is in effect.
+        const ui32 pending = inv1->GroupGeneration + 1;
+        bool hold = true;
+        std::set<ui32> confirmed;
+        std::optional<ui32> soloPending;
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
+            if (hold && event->GetTypeRewrite() == TEv::EvVSyncResult
+                    && (dst == lagging || realms.at(dst) == failing)) {
+                auto& reply = event->Get<TEv::TEvVSyncResult>()->Record;
+                if (reply.GetVDiskID().GetGroupGeneration() == pending) {
+                    reply.SetGenerationStartLsn(Max<ui64>());
+                }
+            } else if (event->GetTypeRewrite() == TEv::EvVStatusResult) {
+                const auto& reply = event->Get<TEv::TEvVStatusResult>()->Record;
+                const auto& disk = reply.GetVDiskID();
+                if (disk.GetGroupGeneration() == pending && disk.GetRing() == survivor
+                        && reply.GetStatus() == NKikimrProto::OK && reply.GetDurabilityReplicated()) {
+                    confirmed.insert(disk.GetDomain());
+                }
+            } else if (event->GetTypeRewrite() == TEv::EvControllerNodeServiceSetUpdate) {
+                const auto& update = event->Get<TEv::TEvControllerNodeServiceSetUpdate>()->Record;
+                for (const auto& group : update.GetServiceSet().GetGroups()) {
+                    if (group.GetGroupID() == groupId && group.GetMirror3dcState() == G::DC_SOLO_INV2_PENDING) {
+                        UNIT_ASSERT(!hold);
+                        UNIT_ASSERT_VALUES_EQUAL(confirmed.size(), 3);
+                        soloPending = group.GetGroupGeneration();
+                    }
+                }
+            }
+            return true;
+        };
+
+        NKikimrBlobStorage::TConfigRequest request;
+        auto* pool = request.AddCommand()->MutableUpdateStoragePoolSettings();
+        pool->SetBoxId(1);
+        pool->SetStoragePoolId(1);
+        pool->MutableSettings()->SetTargetInvariant(G::INVARIANT_2);
+        const auto response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        env.Sim(TDuration::Minutes(1));
+        const auto before = env.GetGroupInfo(groupId);
+        UNIT_ASSERT_VALUES_EQUAL(before->GroupGeneration, pending);
+        UNIT_ASSERT_VALUES_EQUAL(ui32(before->GetMirror3dcState().State), ui32(G::DC_FAILURE_INV2_PENDING));
+        for (const auto& [node, realm] : realms) {
+            if (realm == failing) {
+                env.StopNode(node);
+            }
+        }
+        confirmed.clear();
+        exclude(true);
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT_VALUES_EQUAL(confirmed.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetGroupInfo(groupId)->GroupGeneration, pending);
+        hold = false;
+        env.Sim(TDuration::Minutes(2));
+        UNIT_ASSERT(soloPending);
+        UNIT_ASSERT_VALUES_EQUAL(*soloPending, pending + 1);
+        const auto solo = env.GetGroupInfo(groupId);
+        UNIT_ASSERT_VALUES_EQUAL(ui32(solo->GetMirror3dcState().State), ui32(G::DC_SOLO_INV2));
+        UNIT_ASSERT_VALUES_EQUAL(ui32(solo->GetFailRealmState(survivor)), ui32(DC::INCLUDED));
+        UNIT_ASSERT_VALUES_EQUAL(solo->GroupGeneration, pending + 2);
+    }
+
     Y_UNIT_TEST(Mirror3dcControllerPromotesReplicatedRealms) {
         using TDataCenterState = NKikimrBlobStorage::TDataCenterState;
         TEnvironmentSetup env(TEnvironmentSetup::TSettings{

@@ -67,6 +67,7 @@ struct TConsumerState {
     const ui64 Consumption;
     const ui64 Demand;
     const ui64 Reclaimable;
+    const ui64 InFlightReadBytes;
     ui64 MinBytes = 0;
     ui64 MaxBytes = 0;
     bool CanZeroLimit = false;
@@ -78,6 +79,7 @@ struct TConsumerState {
         , Consumption(report.Used)
         , Demand(Max(report.Demand, Consumption))
         , Reclaimable(Min(report.Reclaimable, Consumption))
+        , InFlightReadBytes(report.InFlightReadBytes)
     {
     }
 
@@ -384,8 +386,10 @@ private:
 
         TVector<TConsumerState> consumers(::Reserve(2 + Collections.size()));
         ui64 consumersConsumption = 0;
+        ui64 inFlightReadBytes = 0;
         const auto addConsumer = [&](TConsumerState consumer) {
             consumersConsumption += consumer.Consumption;
+            inFlightReadBytes += consumer.InFlightReadBytes;
             consumers.push_back(std::move(consumer));
         };
         addConsumer(BuildConsumerState(
@@ -403,8 +407,8 @@ private:
         ui64 otherConsumption = SafeDiff(processMemoryInfo.AllocatedMemory, consumersConsumption);
 
         const auto [externalConsumption, residentGrowthHeadroom] = GetResidentBudget(
-            processMemoryInfo, consumersConsumption, hardLimitBytes, hasMemTotalHardLimit,
-            HasAllocatorRetentionStats);
+            processMemoryInfo, consumersConsumption, inFlightReadBytes, hardLimitBytes,
+            hasMemTotalHardLimit, HasAllocatorRetentionStats);
 
         // targetConsumersConsumption + otherConsumption + externalConsumption = targetUtilizationBytes
         const ui64 targetConsumersConsumption = SafeDiff(
@@ -921,6 +925,7 @@ private:
 TResidentBudget GetResidentBudget(
     const TProcessMemoryInfo& info,
     ui64 consumersConsumption,
+    ui64 inFlightReadBytes,
     ui64 hardLimitBytes,
     bool hasMemTotalHardLimit,
     bool hasAllocatorRetentionStats)
@@ -946,8 +951,10 @@ TResidentBudget GetResidentBudget(
         const ui64 observedRss =
             hasMemTotalHardLimit ? anonRss : Max(info.Rss.value_or(0), anonRss);
         const ui64 residentBytes = Max(observedRss, allocatorFootprint);
-        // Outstanding loads need headroom in addition to measured residency
-        const ui64 outstandingBytes = SafeDiff(consumersConsumption, info.AllocatedMemory);
+        // Pending page bodies can still increase RSS after TBlockIO allocates their buffers.
+        // Charge their full size against growth headroom even if it overlaps the allocator footprint.
+        const ui64 outstandingBytes =
+            Max(inFlightReadBytes, SafeDiff(consumersConsumption, info.AllocatedMemory));
         const ui64 processGrowthLimit = SafeDiff(
             GetPercent(ResidentGrowthLimitPercent, hardLimitBytes), budget.ExternalConsumption);
         budget.GrowthHeadroom =

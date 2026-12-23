@@ -1023,6 +1023,17 @@ Y_UNIT_TEST(AllocatorPressureCapsGrowthUntilResidentMemoryFalls) {
 
     memory.Rss = 14_GB;
     checkGrant(1_GB);
+
+    cache->SetReport(
+        {
+            .Used = 6_GB,
+            .Demand = 6_GB,
+            .InFlightReadBytes = 1_GB,
+        });
+    checkGrant(0);
+
+    cache->SetConsumption(6_GB);
+    checkGrant(1_GB);
 }
 
 Y_UNIT_TEST(AllocatorPressureUsesRetentionWithoutHigherRss) {
@@ -1040,7 +1051,7 @@ Y_UNIT_TEST(AllocatorPressureUsesRetentionWithoutHigherRss) {
         const ui64 hardLimit = GetHardLimitBytes(config, memory, hasMemTotalHardLimit);
         UNIT_ASSERT_VALUES_EQUAL(hardLimit, expectedHardLimit);
         const auto budget = GetResidentBudget(
-            memory, 6_GB, hardLimit, hasMemTotalHardLimit,
+            memory, 6_GB, /* inFlightReadBytes */ 0, hardLimit, hasMemTotalHardLimit,
             /* hasAllocatorRetentionStats */ true);
         UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, expectedHeadroom);
     };
@@ -1068,7 +1079,7 @@ Y_UNIT_TEST(AllocatorPressureIgnoresCumulativeFreesWithoutRetentionStats) {
     memory.MemTotal = 20_GB;
     memory.MemAvailable = 1_GB;
     const auto budget = GetResidentBudget(
-        memory, 6_GB, 20_GB, /* hasMemTotalHardLimit */ true,
+        memory, 6_GB, /* inFlightReadBytes */ 0, 20_GB, /* hasMemTotalHardLimit */ true,
         /* hasAllocatorRetentionStats */ false);
     UNIT_ASSERT_VALUES_EQUAL(budget.ExternalConsumption, 12_GB);
     UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, Max<ui64>());
@@ -1083,7 +1094,7 @@ Y_UNIT_TEST(AllocatorPressureHostBudgetDoesNotCountFileRssTwice) {
     memory.MemTotal = 20_GB;
     memory.MemAvailable = 10_GB;
     const auto budget = GetResidentBudget(
-        memory, 6_GB, 20_GB, /* hasMemTotalHardLimit */ true,
+        memory, 6_GB, /* inFlightReadBytes */ 0, 20_GB, /* hasMemTotalHardLimit */ true,
         /* hasAllocatorRetentionStats */ true);
     UNIT_ASSERT_VALUES_EQUAL(budget.ExternalConsumption, 256_MB);
     UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, 256_MB);
@@ -1096,7 +1107,7 @@ Y_UNIT_TEST(AllocatorPressureHostBudgetUsesAllocatorFootprintWhenRssIsMissing) {
     memory.MemTotal = 20_GB;
     memory.MemAvailable = 1_GB;
     const auto budget = GetResidentBudget(
-        memory, 6_GB, 20_GB, /* hasMemTotalHardLimit */ true,
+        memory, 6_GB, /* inFlightReadBytes */ 0, 20_GB, /* hasMemTotalHardLimit */ true,
         /* hasAllocatorRetentionStats */ true);
     UNIT_ASSERT_VALUES_EQUAL(budget.ExternalConsumption, 11_GB);
     UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, 0);
@@ -1108,18 +1119,26 @@ Y_UNIT_TEST(AllocatorGrowthAccountsForOutstandingConsumerUsage) {
     memory.AllocatorCachesMemory = 400_MB;
     memory.Rss = 650_MB;
 
-    const auto headroom = [&](ui64 consumersConsumption) {
+    const auto headroom = [&](ui64 consumersConsumption, ui64 inFlightReadBytes = 0) {
         return GetResidentBudget(
-                   memory, consumersConsumption, 1000_MB, /* hasMemTotalHardLimit */ false,
+                   memory, consumersConsumption, inFlightReadBytes, 1000_MB,
+                   /* hasMemTotalHardLimit */ false,
                    /* hasAllocatorRetentionStats */ true)
             .GrowthHeadroom;
     };
     // Measured residency is 650 MiB, but outstanding usage fills the 750 MiB growth budget
     UNIT_ASSERT_VALUES_EQUAL(headroom(350_MB), 0);
     UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB), 25_MB);
+    UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB, 50_MB), 25_MB);
 
     memory.Rss = 700_MB;
     UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB), 0);
+
+    // Process allocations include unrelated memory and exceed the SharedCache report
+    memory.AllocatedMemory = 700_MB;
+    memory.AllocatorCachesMemory = 0;
+    UNIT_ASSERT_VALUES_EQUAL(headroom(600_MB), 50_MB);
+    UNIT_ASSERT_VALUES_EQUAL(headroom(600_MB, 200_MB), 0);
 }
 
 Y_UNIT_TEST(AllocatorPressureGrowthLimitIsIndependentOfLiveSoftLimit) {
@@ -1137,7 +1156,7 @@ Y_UNIT_TEST(AllocatorPressureGrowthLimitIsIndependentOfLiveSoftLimit) {
     const auto checkHeadroom = [&](ui64 rss, ui64 expected) {
         memory.Rss = rss;
         const auto budget = GetResidentBudget(
-            memory, 6_GB, hardLimit, hasMemTotalHardLimit,
+            memory, 6_GB, /* inFlightReadBytes */ 0, hardLimit, hasMemTotalHardLimit,
             /* hasAllocatorRetentionStats */ true);
         UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, expected);
     };

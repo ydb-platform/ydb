@@ -81,6 +81,7 @@ struct TResidentBudget {
 TResidentBudget GetResidentBudget(
     const TProcessMemoryInfo& info,
     ui64 consumersConsumption,
+    ui64 inFlightReadBytes,
     ui64 hardLimitBytes,
     bool hasMemTotalHardLimit,
     bool hasAllocatorRetentionStats);

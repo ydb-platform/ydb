@@ -30,6 +30,7 @@ struct TConsumerReport {
     // This share of the effective limit is reserved for MetadataBytes first, then Reclaimable.
     ui32 ActivePagesReservationPercent = 0;
     ui64 LimitCap = Max<ui64>(); // configured upper bound the consumer applies to a delivered limit
+    ui64 InFlightReadBytes = 0; // pending page bodies included in Used
 };
 
 inline ui64 GetActivePagesReservationBytes(ui64 limit, ui32 percent) noexcept {

@@ -11764,10 +11764,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         error("page=NodeInfo&format=json&node=0", "404 Not Found");
         error("page=TabletInfo&tablet=0", "404 Not Found");
 
-        for (const TString& query : {
-                "page=NodeInfo&node=0",
-                "page=TabletInfo&tablet=0&format=html",
-        }) {
+        for (const TString& query : {"page=NodeInfo&node=0", "page=TabletInfo&tablet=0&format=html"}) {
             runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo("/app?" + query),
                 0, GetPipeConfigWithRetries());
             const auto response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(sender);
@@ -12668,12 +12665,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 {"maxcount", "0"},
                 {"resettype", dummy}});
         }
-        for (const TString& node : TVector<TString>{
-                "",
-                "-1",
-                "bad",
-                "4294967296",
-        }) {
+        for (const TString& node : TVector<TString>{"", "-1", "bad", "4294967296"}) {
             UNIT_ASSERT_VALUES_EQUAL(update({
                 {"node", node},
                 {"resettype", dummy}}, false, "400 Bad Request"), "error");

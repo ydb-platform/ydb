@@ -2391,9 +2391,8 @@ private:
         return MakeProviders(NYql::CreateSolomonDataSource(solomonState), NYql::CreateSolomonDataSink(solomonState));
     }
 
-    TDataProviderInfo CreatePqProvider(TVector<std::function<TFuture<void>()>>& finalizers) {
-        TString sessionId = CreateGuidAsString();
-        auto state = MakeIntrusive<TPqState>(sessionId, TypesCtx->StrictConfigValidation);
+    TDataProviderInfo CreatePqProvider(const TPqState::TPtr& state, TVector<std::function<TFuture<void>()>>& finalizers) {
+        const auto& sessionId = state->SessionId;
         state->AddTransparentPrefixToTransparentSystemColumns = false;
         state->EnableSettingsValidation = true;
         state->EnableUserAttributesInTopicQuery = Config->FeatureFlags.GetEnableUserAttributesInTopicQuery();
@@ -2517,7 +2516,11 @@ private:
             if (FederatedQuerySetup->PqGatewayFactory
                 && (AppData()->FeatureFlags.GetEnableExternalDataSources() || topicsEnabled)
                 && (available(PqProviderName) || topicsEnabled)) {
-                RegisterExternalProvider(PqProviderName, "Pq", [this, finalizers] { return CreatePqProvider(*finalizers); });
+                auto state = MakeIntrusive<TPqState>(CreateGuidAsString(), TypesCtx->StrictConfigValidation);
+                state->Types = TypesCtx.Get();
+                // Kafka pragmas and the (possibly lazy) PQ source share the same configuration.
+                TypesCtx->AddDataSource("kafka", NYql::CreateKafkaConfigurationProvider(state));
+                RegisterExternalProvider(PqProviderName, "Pq", [this, state, finalizers] { return CreatePqProvider(state, *finalizers); });
             }
             DataProvidersFinalizer = [finalizers](const NYql::IGraphTransformer::TStatus&) {
                 TVector<TFuture<void>> futures;

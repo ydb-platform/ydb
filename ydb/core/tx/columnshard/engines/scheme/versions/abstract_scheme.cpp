@@ -387,8 +387,31 @@ TConclusion<TWritePortionInfoWithBlobsResult> ISnapshotSchema::PrepareForWrite(c
         auto secondaryResult = dataWithSecondaryConclusion.DetachResult();
         inplaceChunks = secondaryResult.DetachSecondaryInplaceData();
         TGeneralSerializedSlice sliceWithIndexes(secondaryResult.GetExternalData(), schemaDetails, splitterCounters);
+<<<<<<< HEAD
         if (!sliceWithIndexes.GroupBlobs(blobs, groups)) {
             return TConclusionStatus::Fail("cannot split data for appropriate blobs size");
+=======
+        const ui64 indexedPackedSize = sliceWithIndexes.GetPackedSize();
+        const TConclusionStatus grouped = sliceWithIndexes.GroupBlobs(blobs, groups);
+        if (prepareStats) {
+            prepareStats->IndexDuration = TMonotonic::Now() - indexStart;
+            prepareStats->IndexBytes = indexedPackedSize > totalBlobBytes ? indexedPackedSize - totalBlobBytes : 0;
+            for (auto&& [_, chunk] : inplaceChunks) {
+                prepareStats->IndexBytes += chunk->GetPackedSize();
+            }
+        }
+        if (grouped.IsFail()) {
+            return TConclusionStatus::Fail("cannot split data for appropriate blobs size: " + grouped.GetErrorMessage());
+        }
+    } else {
+        const TConclusionStatus grouped = slice.GroupBlobs(blobs, groups);
+        if (prepareStats) {
+            prepareStats->DataDuration = TMonotonic::Now() - dataStart;
+            prepareStats->DataBytes = totalBlobBytes;
+        }
+        if (grouped.IsFail()) {
+            return TConclusionStatus::Fail("cannot split data for appropriate blobs size: " + grouped.GetErrorMessage());
+>>>>>>> dc8c3f8b0bb (8 Mb row limit (#63893))
         }
     } else if (!slice.GroupBlobs(blobs, groups)) {
         return TConclusionStatus::Fail("cannot split data for appropriate blobs size");

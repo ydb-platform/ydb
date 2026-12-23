@@ -15,14 +15,14 @@ public:
         TOrderingsStateMachine::TLogicalOrderings Orderings;
         TFDSet FDs;
         i64 Arity;
-        bool Partitioned;
+        bool HasOrdering;
         double ByteSize;
 
-        TState(const TStats& stats)
+        explicit TState(const TStats& stats)
             : Orderings(stats.LogicalOrderings)
             , FDs(Orderings.GetFDs())
             , Arity(Orderings.GetShuffleHashFuncArgsCount())
-            , Partitioned(Orderings.HasState())
+            , HasOrdering(Orderings.HasState())
             , ByteSize(stats.ByteSize)
         {}
 
@@ -32,7 +32,7 @@ public:
                 return false;
             }
             auto rhs = other.Orderings;
-            return !other.Partitioned || (Arity == other.Arity && rhs.IsSubsetOf(Orderings));
+            return !other.HasOrdering || (Arity == other.Arity && rhs.IsSubsetOf(Orderings));
         }
     };
 
@@ -42,7 +42,7 @@ public:
     {}
 
     TState Seed(const TStats& stats) const {
-        return stats;
+        return TState(stats);
     }
 
     bool Covers(const TState& a, const TState& b) const {
@@ -113,13 +113,16 @@ public:
         TState Deliver(TStats& out, const TState& left, const TState& right, const TJoinActions& actions) const {
             auto state = FSM.CreateState();
             // On inner joins either side describes the same partition. Retain
-            // the actual input state when reusing one. For two exchanges use
-            // the graph's original key, independent of physical orientation.
+            // the actual input state when reusing one. For two exchanges
+            // prefer the original key when both orderings are registered.
             if (Left.Preserve && !actions.ShuffleLeft) {
                 state = left.Orderings;
             } else if (Right.Preserve && !actions.ShuffleRight) {
                 state = right.Orderings;
-            } else if (Left.Preserve && (!Right.Preserve || !Reversed)) {
+            } else if (Left.Preserve && Right.Preserve) {
+                const bool useLeft = Right.Key < 0 || (Left.Key >= 0 && !Reversed);
+                state.SetOrdering(useLeft ? Left.Key : Right.Key);
+            } else if (Left.Preserve) {
                 state.SetOrdering(Left.Key);
             } else if (Right.Preserve) {
                 state.SetOrdering(Right.Key);
@@ -133,7 +136,7 @@ public:
             }
             state.InduceNewOrderings(fds);
             out.LogicalOrderings = state;
-            return out;
+            return TState(out);
         }
     };
 

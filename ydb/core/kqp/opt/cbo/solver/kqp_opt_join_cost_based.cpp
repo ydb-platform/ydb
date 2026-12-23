@@ -512,17 +512,23 @@ private:
         const TJoinCut cut(graph, lhsNodes, rhsNodes);
         Y_ASSERT(cut.Forward);
         double best = std::numeric_limits<double>::infinity();
-        TDistributionProperty(fsm, OptimizerSettings_.ShuffleEliminationBothSides).Bind(cut.Orient(false), joinNode->JoinAlgo, [&](const auto& rule) {
-            for (const auto& actions : rule.Choices(left->Stats, right->Stats, {})) {
+        const TDistributionProperty distribution(fsm, OptimizerSettings_.ShuffleEliminationBothSides);
+        const auto lhs = distribution.Seed(left->Stats);
+        const auto rhs = distribution.Seed(right->Stats);
+        distribution.Bind(cut.Orient(false), joinNode->JoinAlgo, [&](const auto& rule) {
+            for (const auto& actions : rule.Choices(lhs, rhs, {})) {
                 const auto bytes = (actions.ShuffleLeft ? left->Stats.ByteSize : 0.) +
                                    (actions.ShuffleRight ? right->Stats.ByteSize : 0.);
                 if (bytes < best) {
                     best = bytes;
-                    rule.Deliver(joinNode->Stats, left->Stats, right->Stats, actions);
+                    rule.Deliver(joinNode->Stats, lhs, rhs, actions);
                     actions.Apply(*joinNode);
                 }
             }
         });
+        if (joinNode->StatsBeforeFilter) {
+            joinNode->StatsBeforeFilter->LogicalOrderings = joinNode->Stats.LogicalOrderings;
+        }
     }
 
 private:

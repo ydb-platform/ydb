@@ -1,7 +1,10 @@
 #include "blobstorage_ingress.h"
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 
+#include <algorithm>
 #include <array>
+#include <set>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -509,6 +512,72 @@ namespace NKikimr {
             UNIT_ASSERT(cache->Handoff == 2);
             UNIT_ASSERT(cache->BarrierIngressValueMask == 0xFFFF);
             UNIT_ASSERT(cache->BarrierIngressDomainMask == 0x3);
+        }
+
+        Y_UNIT_TEST(AdjacentMirror3dcMetadataQuorumsIntersect) {
+            using TInfo = TBlobStorageGroupInfo;
+            auto makeGroup = [](const TMirror3dcGroupConfiguration& config, ui32 generation) {
+                TInfo::TDynamicInfo dynamic(TGroupId::Zero(), generation);
+                dynamic.Mirror3dcState = {config.State, config.Realms};
+                return TInfo(TInfo::TTopology(TBlobStorageGroupType::ErasureMirror3dc, 3, 3, 1),
+                    std::move(dynamic), "");
+            };
+
+            auto check = [&](const TMirror3dcGroupConfiguration& from, const TMirror3dcGroupConfiguration& to) {
+                const auto before = makeGroup(from, 1);
+                const auto after = makeGroup(to, 2);
+                TVector<ui32> previous, synced;
+                // Keep physical VDisk order fixed across both generations. A completed
+                // sync in G+1 must see at least one recipient of every GC quorum in G.
+                for (ui32 mask = 0; mask < (1u << 9); ++mask) {
+                    const auto ingress = TBarrierIngress::CreateFromRaw(mask);
+                    if (ingress.IsQuorum(before)) {
+                        previous.push_back(mask);
+                    }
+                    const auto peers = TInfo::TGroupVDisks::CreateFromMask(&after.GetTopology(), mask);
+                    const bool ready = after.CheckQuorumForConfiguredGroup(peers);
+                    UNIT_ASSERT_VALUES_EQUAL(ingress.IsQuorum(after), ready);
+                    if (ready) {
+                        synced.push_back(mask);
+                    }
+                }
+                UNIT_ASSERT(!previous.empty() && !synced.empty());
+                for (ui32 oldMask : previous) {
+                    for (ui32 newMask : synced) {
+                        UNIT_ASSERT_C(oldMask & newMask, "previous state# " << NKikimrBlobStorage::TGroupState::EState_Name(from.State)
+                            << " roles# " << ui32(from.Realms[0]) << "/" << ui32(from.Realms[1]) << "/" << ui32(from.Realms[2])
+                            << " quorum# " << oldMask << " next state# " << NKikimrBlobStorage::TGroupState::EState_Name(to.State)
+                            << " roles# " << ui32(to.Realms[0]) << "/" << ui32(to.Realms[1]) << "/" << ui32(to.Realms[2])
+                            << " quorum# " << newMask);
+                    }
+                }
+            };
+
+            std::set<EMirror3dcGroupState> states;
+            for (const auto& edge : Mirror3dcAllowedGroupTransitions) {
+                states.insert(edge.From);
+                states.insert(edge.To);
+                bool covered = false;
+                TMirror3dcGroupConfiguration from{edge.From, *GetMirror3dcRealmStates(edge.From)};
+                do {
+                    TMirror3dcGroupConfiguration to{edge.To, *GetMirror3dcRealmStates(edge.To)};
+                    do {
+                        if (IsAllowedMirror3dcGroupTransition(from, to)) {
+                            check(from, to);
+                            covered = true;
+                        }
+                    } while (std::next_permutation(to.Realms.begin(), to.Realms.end()));
+                } while (std::next_permutation(from.Realms.begin(), from.Realms.end()));
+                UNIT_ASSERT_C(covered, "no physical mapping for " << NKikimrBlobStorage::TGroupState::EState_Name(edge.From)
+                    << " -> " << NKikimrBlobStorage::TGroupState::EState_Name(edge.To));
+            }
+            // A generation may advance without a change of state or realm roles.
+            for (auto state : states) {
+                TMirror3dcGroupConfiguration current{state, *GetMirror3dcRealmStates(state)};
+                do {
+                    check(current, current);
+                } while (std::next_permutation(current.Realms.begin(), current.Realms.end()));
+            }
         }
 
         Y_UNIT_TEST(BarrierIngressQuorumUsesIncludedRealm) {

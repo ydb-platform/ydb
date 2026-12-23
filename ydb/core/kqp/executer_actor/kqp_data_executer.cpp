@@ -19,6 +19,8 @@
 #include <ydb/core/kqp/compute_actor/kqp_compute_actor.h>
 #include <ydb/core/kqp/opt/kqp_query_plan.h>
 #include <ydb/core/kqp/predictor/kqp_predictor.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_base.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_task.h>
 #include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
@@ -32,6 +34,10 @@
 #include <ydb/library/yql/dq/tasks/dq_connection_builder.h>
 
 #include <yql/essentials/public/issue/yql_issue_message.h>
+
+#include <util/generic/scope.h>
+
+#include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_EXECUTER
 
@@ -291,6 +297,7 @@ public:
                 IgnoreFunc(TEvDqCompute::TEvNodeState);
                 IgnoreFunc(TEvDqCompute::TEvChannelData);
                 IgnoreFunc(TEvDqCompute::TEvResumeExecution);
+                IgnoreFunc(TEvents::TEvWakeup);
                 IgnoreFunc(TEvKqpExecuter::TEvStreamDataAck);
                 IgnoreFunc(TEvInterconnect::TEvNodeDisconnected);
                 IgnoreFunc(TEvKqpNode::TEvStartKqpTasksResponse);
@@ -405,6 +412,7 @@ public:
                 hFunc(TEvStreamingQueryPrepared, HandleResolve);
                 hFunc(TEvKqp::TEvAbortExecution, HandleAbortExecution);
                 hFunc(TEvKqpBuffer::TEvError, Handle);
+                IgnoreFunc(TEvents::TEvWakeup);
                 default:
                     UnexpectedEvent("WaitResolveState", ev->GetTypeRewrite());
             }
@@ -457,6 +465,7 @@ private:
                 hFunc(TEvKqp::TEvAbortExecution, HandleExecute);
                 hFunc(TEvKqpBuffer::TEvError, Handle);
                 hFunc(NActors::NMon::TEvHttpInfo, HandleHttpInfo);
+                IgnoreFunc(TEvents::TEvWakeup);
                 IgnoreFunc(TEvInterconnect::TEvNodeConnected);
                 default:
                     if (StreamingQuery && StreamingQuery->IsOwnEvent(*ev)) {
@@ -668,9 +677,22 @@ private:
     void Execute() {
         LWTRACK(KqpDataExecuterStartExecute, ResponseEv->Orbit, TxId);
 
-        if (!IsSchedulable()) {
-            VectorExecution = TKqpVectorExecution::Prepare(Request, TasksGraph, GetUserRequestContext(), bool(BufferActorId));
+        const auto& pool = GetUserRequestContext()->PoolId;
+        if (Request.Transactions.size() == 1 && Request.Transactions.front().Body->GetVectorExecution()
+                && (pool.empty() || pool == NResourcePool::DEFAULT_POOL_ID)) {
+            if (Query) {
+                VectorScheduling.emplace(NScheduler::TSchedulableOptions{.Query = Query, .IsSchedulable = true});
+                VectorScheduling->RegisterForResume(SelfId());
+            }
+            Become(&TThis::VectorExecuteState);
+            RunVectorWork(&TThis::PrepareVectorExecution);
+        } else {
+            ExecuteDq();
         }
+    }
+
+    void PrepareVectorExecution() {
+        VectorExecution = TKqpVectorExecution::Prepare(Request, TasksGraph, GetUserRequestContext(), bool(BufferActorId));
         if (VectorExecution) {
             // Keep the same snapshot decision as the generic vector transform,
             // whose inner reads discover the affected posting shards at runtime.
@@ -679,6 +701,7 @@ private:
             OnShardsResolve();
             return;
         }
+        StopVectorScheduling();
         ExecuteDq();
     }
 
@@ -977,6 +1000,7 @@ private:
                 hFunc(NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult, Handle);
                 hFunc(TEvKqp::TEvAbortExecution, HandleAbortExecution);
                 hFunc(TEvKqpBuffer::TEvError, Handle);
+                IgnoreFunc(TEvents::TEvWakeup);
                 default:
                     UnexpectedEvent("WaitSnapshotState", ev->GetTypeRewrite());
             }
@@ -1022,6 +1046,36 @@ private:
         ContinueExecute();
     }
 
+    using TVectorWork = void (TThis::*)();
+
+    void RunVectorWork(TVectorWork work) {
+        // Preparation can lead straight to Start if the transaction already has
+        // a snapshot. Nested work then shares the current CPU reservation.
+        if (!VectorScheduling || VectorScheduling->IsExecuting()) {
+            (this->*work)();
+            return;
+        }
+        if (auto delay = VectorScheduling->TryStartExecution(TMonotonic::Now())) {
+            PendingVectorWork = work;
+            Schedule(*delay, NScheduler::TSchedulableTask::GetResumeEvent().release());
+            return;
+        }
+        Y_DEFER {
+            if (VectorScheduling) {
+                VectorScheduling->StopExecution();
+            }
+        };
+        (this->*work)();
+    }
+
+    void StopVectorScheduling() {
+        PendingVectorWork = nullptr;
+        if (VectorScheduling && (VectorScheduling->IsExecuting() || VectorScheduling->IsThrottled())) {
+            VectorScheduling->StopExecution();
+        }
+        VectorScheduling.reset();
+    }
+
     void StartVectorExecution() {
         ExecuterStateSpan = MakeQueryPhaseTraceSpan(TWilsonKqp::DataExecuterRunTasks,
             ExecuterSpan.GetTraceId(), {
@@ -1030,9 +1084,10 @@ private:
                 .Component = "VectorExecution",
             }, NWilson::EFlags::AUTO_END);
         if (auto failure = VectorExecution->Start(SelfId(), *AsyncIoFactory, GetSnapshot(),
-                Request.QuerySpanId, ExecuterStateSpan.GetTraceId())) {
+                Request.QuerySpanId, ExecuterStateSpan.GetTraceId(), Query)) {
             ExecuterStateSpan.EndError(*failure);
             VectorExecution.reset();
+            StopVectorScheduling();
             ExecuteDq();
             return;
         }
@@ -1048,8 +1103,9 @@ private:
             switch (ev->GetTypeRewrite()) {
                 hFunc(IDqComputeActorAsyncInput::TEvNewAsyncInputDataArrived, HandleVectorInput);
                 hFunc(IDqComputeActorAsyncInput::TEvAsyncInputError, HandleVectorError);
-                hFunc(TEvents::TEvWakeup, HandleVectorStats);
+                hFunc(TEvents::TEvWakeup, HandleVectorWakeup);
                 hFunc(TEvKqp::TEvAbortExecution, HandleAbortExecution);
+                hFunc(TEvKqpBuffer::TEvError, Handle);
                 IgnoreFunc(TEvKqpExecuter::TEvStreamDataAck);
                 default:
                     UnexpectedEvent("VectorExecuteState", ev->GetTypeRewrite());
@@ -1063,7 +1119,9 @@ private:
     }
 
     void HandleVectorInput(IDqComputeActorAsyncInput::TEvNewAsyncInputDataArrived::TPtr&) {
-        PollVectorExecution();
+        if (!PendingVectorWork) {
+            RunVectorWork(&TThis::PollVectorExecution);
+        }
     }
 
     void HandleVectorError(IDqComputeActorAsyncInput::TEvAsyncInputError::TPtr& ev) {
@@ -1076,7 +1134,14 @@ private:
         }
     }
 
-    void HandleVectorStats(TEvents::TEvWakeup::TPtr&) {
+    void HandleVectorWakeup(TEvents::TEvWakeup::TPtr& ev) {
+        if (NScheduler::TSchedulableTask::IsResumeEvent(ev)) {
+            if (auto work = std::exchange(PendingVectorWork, nullptr)) {
+                VectorScheduling->NotifyResumed(ev->Sender != SelfId());
+                RunVectorWork(work);
+            }
+            return;
+        }
         auto report = Stats->TakeCurrentStats();
         VectorExecution->FillCurrentStats(report.Stats);
         Send(Target, new TEvKqpExecuter::TEvCurrentExecutionStats(std::move(report)));
@@ -1111,7 +1176,8 @@ private:
 
     void ContinueExecute() {
         if (VectorExecution) {
-            StartVectorExecution();
+            Become(&TThis::VectorExecuteState);
+            RunVectorWork(&TThis::StartVectorExecution);
             return;
         }
         OnEmptyResult();
@@ -1223,6 +1289,7 @@ private:
     void PassAway() override {
         // Stop same-mailbox reads before the base releases transaction holders
         // and the cached descriptor referenced by the specialized coordinator.
+        StopVectorScheduling();
         if (VectorExecution) {
             VectorExecution->FinishStats(*Stats);
         }
@@ -1253,6 +1320,7 @@ private:
             hFunc(TEvInterconnect::TEvNodeDisconnected, HandleShutdown);
             hFunc(TEvents::TEvPoison, HandleShutdown);
             hFunc(TEvDq::TEvAbortExecution, HandleShutdown);
+            IgnoreFunc(TEvents::TEvWakeup);
             default:
                 YDB_LOG_ERROR("Unexpected event while waiting for shutdown",
                     {"marker", "KQPDATA"},
@@ -1547,6 +1615,8 @@ private:
     bool ImmediateTx = false;
 
     std::unique_ptr<TKqpVectorExecution> VectorExecution;
+    std::optional<NScheduler::TSchedulableBase> VectorScheduling;
+    TVectorWork PendingVectorWork = nullptr;
     TInstant FirstPrepareReply;
     TInstant LastPrepareReply;
 

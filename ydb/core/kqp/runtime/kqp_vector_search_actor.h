@@ -4,6 +4,7 @@
 
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/runtime/kqp_vector_index_levels_cache.h>
+#include <ydb/core/kqp/runtime/scheduler/fwd.h>
 
 #include <ydb/core/scheme/scheme_tablecell.h>
 
@@ -46,6 +47,9 @@ namespace NKikimr {
 
         void RegisterKqpVectorSearchActor(NYql::NDq::TDqAsyncIoFactory&, TIntrusivePtr<TKqpCounters>,
                                           TIntrusivePtr<TVectorIndexLevelsCache> levelsCache);
+
+        // Called before registering the specialized transform in the executer's mailbox.
+        void SetKqpVectorExecutionQuery(IActor& actor, const NScheduler::NHdrf::NDynamic::TQueryPtr& query);
 
     } // namespace NKqp
 } // namespace NKikimr

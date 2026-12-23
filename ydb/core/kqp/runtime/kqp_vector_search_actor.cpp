@@ -2,6 +2,8 @@
 #include "kqp_read_actor.h"
 
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_base.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_task.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/table_index.h>
@@ -16,6 +18,7 @@
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_impl.h>
 
 #include <util/generic/is_in.h>
+#include <util/generic/scope.h>
 #include <util/string/vector.h>
 
 #include <algorithm>
@@ -190,8 +193,15 @@ namespace NKikimr {
                 }
             }
 
+            void SetQuery(const NScheduler::NHdrf::NDynamic::TQueryPtr& query) {
+                Scheduling.emplace(NScheduler::TSchedulableOptions{.Query = query, .IsSchedulable = true});
+            }
+
             void Bootstrap() {
                 CA_LOG_D("Start vector search actor");
+                if (Scheduling) {
+                    Scheduling->RegisterForResume(SelfId());
+                }
                 Become(&TKqpVectorSearchActor::StateFunc);
             }
 
@@ -208,6 +218,7 @@ namespace NKikimr {
                 try {
                     switch (ev->GetTypeRewrite()) {
                         hFunc(TEvNewAsyncInputDataArrived, HandleRead);
+                        hFunc(TEvents::TEvWakeup, HandleResume);
                         hFunc(IDqComputeActorAsyncInput::TEvAsyncInputError, OnAsyncInputError);
                     }
                 } catch (const TMemoryLimitExceededException&) {
@@ -229,6 +240,9 @@ namespace NKikimr {
             }
 
             void PassAway() final {
+                if (Scheduling && (Scheduling->IsThrottled() || Scheduling->IsExecuting())) {
+                    Scheduling->StopExecution();
+                }
                 StopAllReads();
                 {
                     auto guard = BindAllocator();
@@ -775,12 +789,11 @@ namespace NKikimr {
                 topK->SetTargetVector(TargetVector);
                 topK->SetLimit(limit);
                 // Only the posting read addresses this index's local graph.
-                if (Settings.HasHnswIndexId()
+                if (IsHnsw()
                         && src->GetTable().GetTableId().SerializeAsString() == Settings.GetPostingTable().GetTableId().SerializeAsString()) {
-                    *topK->MutableHnswIndexId() = Settings.GetHnswIndexId();
-                }
-                if (Settings.HasHnswEfSearch()
-                        && src->GetTable().GetTableId().SerializeAsString() == Settings.GetPostingTable().GetTableId().SerializeAsString()) {
+                    if (Settings.HasHnswIndexId()) {
+                        *topK->MutableHnswIndexId() = Settings.GetHnswIndexId();
+                    }
                     topK->SetHnswEfSearch(EffectiveHnswEfSearch);
                 }
                 return topK;
@@ -1063,6 +1076,31 @@ namespace NKikimr {
             // Inner reads notify via TEvNewAsyncInputDataArrived (all with the same input
             // index); every wake-up re-polls the whole active set.
             void HandleRead(TEvNewAsyncInputDataArrived::TPtr) {
+                if (!Scheduling || !Scheduling->IsThrottled()) {
+                    RunRead();
+                }
+            }
+
+            void HandleResume(TEvents::TEvWakeup::TPtr& ev) {
+                if (Scheduling && Scheduling->IsThrottled() && NScheduler::TSchedulableTask::IsResumeEvent(ev)) {
+                    Scheduling->NotifyResumed(ev->Sender != SelfId());
+                    RunRead();
+                }
+            }
+
+            void RunRead() {
+                if (Failed || ActiveReads.empty()) {
+                    return;
+                }
+                if (!Scheduling) {
+                    PollActiveReads();
+                    return;
+                }
+                if (const auto delay = Scheduling->TryStartExecution(TMonotonic::Now())) {
+                    Schedule(*delay, NScheduler::TSchedulableTask::GetResumeEvent().release());
+                    return;
+                }
+                Y_DEFER { Scheduling->StopExecution(); };
                 PollActiveReads();
             }
 
@@ -1486,6 +1524,7 @@ namespace NKikimr {
             // Launches every inner read; defaults to CreateKqpReadActor, substituted by tests.
             TKqpVectorInnerReadFactory InnerReadFactory;
             const bool CollectCpuTime;
+            std::optional<NScheduler::TSchedulableBase> Scheduling;
             double CpuTimeUs = 0;
             TPathId LevelTablePathId;
             bool UseLevelCache = false;
@@ -1559,6 +1598,10 @@ namespace NKikimr {
                 "VectorSearchInputTransformer", creator(false));
             factory.RegisterInputTransform<NKikimrTxDataShard::TKqpVectorSearchSettings>(
                 "VectorSearchExecution", creator(true));
+        }
+
+        void SetKqpVectorExecutionQuery(IActor& actor, const NScheduler::NHdrf::NDynamic::TQueryPtr& query) {
+            static_cast<TKqpVectorSearchActor&>(actor).SetQuery(query);
         }
 
     } // namespace NKqp

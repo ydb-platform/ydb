@@ -3,6 +3,7 @@
 #include "kqp_tasks_graph.h"
 
 #include <ydb/core/kqp/node_service/kqp_query_control_plane.h>
+#include <ydb/core/kqp/runtime/scheduler/fwd.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_async_io.h>
 
 namespace NKikimr::NKqp {
@@ -22,7 +23,8 @@ public:
 
     // Returns an admission failure before creating any read actor.
     TMaybe<TString> Start(const TActorId& parent, NYql::NDq::IDqAsyncIoFactory& factory,
-        const IKqpGateway::TKqpSnapshot& snapshot, ui64 querySpanId, const NWilson::TTraceId& traceId);
+        const IKqpGateway::TKqpSnapshot& snapshot, ui64 querySpanId, const NWilson::TTraceId& traceId,
+        const NScheduler::NHdrf::NDynamic::TQueryPtr& query);
     bool Poll(NYql::NDq::TDqSerializedBatch& result);
     void FillCurrentStats(TCurrentQueryResources& stats) const;
     void FinishStats(TQueryExecutionStats& stats);

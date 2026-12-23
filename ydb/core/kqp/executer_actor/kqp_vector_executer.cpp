@@ -5,6 +5,7 @@
 #include <ydb/core/base/kmeans_clusters.h>
 
 #include <ydb/core/kqp/common/kqp_resolve.h>
+#include <ydb/core/kqp/runtime/kqp_vector_search_actor.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_memory.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
 #include <ydb/library/yql/dq/runtime/dq_transport.h>
@@ -154,7 +155,8 @@ TKqpVectorExecution::~TKqpVectorExecution() {
 }
 
 TMaybe<TString> TKqpVectorExecution::Start(const TActorId& parent, NYql::NDq::IDqAsyncIoFactory& factory,
-    const IKqpGateway::TKqpSnapshot& snapshot, ui64 querySpanId, const NWilson::TTraceId& traceId) try
+    const IKqpGateway::TKqpSnapshot& snapshot, ui64 querySpanId, const NWilson::TTraceId& traceId,
+    const NScheduler::NHdrf::NDynamic::TQueryPtr& query) try
 {
     const auto started = GetCycleCountFast();
     Y_DEFER { CpuTimeUs += NHPTimer::GetSeconds(GetCycleCountFast() - started) * 1'000'000; };
@@ -167,7 +169,7 @@ TMaybe<TString> TKqpVectorExecution::Start(const TActorId& parent, NYql::NDq::ID
     const bool taskAwareMemory = Request.CaFactory_->EnableTaskAwareMemoryAvailability.load();
     if (schedulerMemory) {
         Quota = CreateQueryQuotaManager(std::move(tx),
-            NScheduler::CreateSchedulableMemory({}, Context->DatabaseId, Context->PoolId,
+            NScheduler::CreateSchedulableMemory(query, Context->DatabaseId, Context->PoolId,
                 Request.CaFactory_->ElasticMemoryPercent),
             Request.CaFactory_->TaskMemory.load(), taskAwareMemory);
     } else {
@@ -233,6 +235,9 @@ TMaybe<TString> TKqpVectorExecution::Start(const TActorId& parent, NYql::NDq::ID
         .Alloc = Alloc->Alloc,
         .TraceId = NWilson::TTraceId(traceId),
     });
+    if (query) {
+        SetKqpVectorExecutionQuery(*actor, query);
+    }
     TActivationContext::RegisterWithSameMailbox(actor, parent);
     Input = input;
     return {};

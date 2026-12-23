@@ -1,9 +1,13 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/base/counters.h>
+#include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
+#include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <ydb/core/kqp/rm_service/kqp_rm_service.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_memory.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_task.h>
+#include <ydb/core/kqp/runtime/scheduler/tree/dynamic.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 
@@ -13,8 +17,97 @@
 namespace NKikimr::NKqp {
 
 Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
+    void CheckVectorCpuScheduling(TKikimrRunner& kikimr, const TString& text,
+        const NYdb::TParams& params, const NYdb::TResultSet& expected)
+    {
+        auto* runtime = kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetQueryClient();
+        auto group = GetServiceCounters(runtime->GetAppData().Counters, "kqp");
+        auto started = group->GetCounter("Vector/SpecializedStarted", true);
+        auto completed = group->GetCounter("Vector/SpecializedCompleted", true);
+        const auto& scheduler = runtime->GetAppData().KqpComputeScheduler;
+        const ui64 reservedSlots = scheduler->GetTotalCpuLimit() + 1;
+        NScheduler::NHdrf::NDynamic::TQueryPtr schedulerQuery;
+        std::unique_ptr<NScheduler::TSchedulableTask> cpuHold;
+        bool cpuHeld = false;
+        const auto holdCpu = [&] {
+            for (ui64 i = 0; i < reservedSlots; ++i) {
+                cpuHold->IncreaseUsage();
+            }
+            cpuHeld = true;
+        };
+        const auto releaseCpu = [&] {
+            if (cpuHeld) {
+                for (ui64 i = 0; i < reservedSlots; ++i) {
+                    cpuHold->DecreaseUsage(TDuration::Zero(), NScheduler::TSchedulableTask::CPU_DEFAULT);
+                }
+                cpuHeld = false;
+            }
+        };
+        Y_DEFER { releaseCpu(); };
+        const auto capture = runtime->AddObserver<NScheduler::TEvQueryResponse>([&](auto& ev) {
+            UNIT_ASSERT(!schedulerQuery);
+            schedulerQuery = ev->Get()->Query;
+            cpuHold = std::make_unique<NScheduler::TSchedulableTask>(schedulerQuery);
+            holdCpu();
+        });
+        const auto throttled = [&] { return schedulerQuery && schedulerQuery->CpuThrottle > 0; };
+        const auto tx = NYdb::NQuery::TTxControl::BeginTx(NYdb::NQuery::TTxSettings::StaleRO()).CommitTx();
+        {
+            NActors::TBlockEvents<TEvDataShard::TEvRead> blocked(*runtime, [](const auto& ev) {
+                const auto& rec = ev->Get()->Record;
+                return rec.HasVectorTopK() && rec.GetVectorTopK().GetReturnScores();
+            });
+            auto pending = kikimr.RunInThreadPool([&] {
+                return client.ExecuteQuery(text, tx, params).ExtractValueSync();
+            });
+            const auto beforeCpu = started->Val();
+            runtime->WaitFor("vector preparation waiting for CPU", throttled, TDuration::Seconds(10));
+            UNIT_ASSERT_VALUES_EQUAL(started->Val(), beforeCpu);
+            UNIT_ASSERT(blocked.empty());
+            releaseCpu();
+            runtime->WaitFor("scored posting read", [&] { return !blocked.empty(); }, TDuration::Seconds(10));
+            UNIT_ASSERT_VALUES_EQUAL(started->Val(), beforeCpu + 1);
+            UNIT_ASSERT_GT(schedulerQuery->MemoryUsage.load(), 0u);
+            holdCpu();
+            blocked.Stop().Unblock();
+            runtime->WaitFor("vector search waiting for CPU", throttled, TDuration::Seconds(10));
+            UNIT_ASSERT(!pending.HasValue());
+            releaseCpu();
+            const auto result = runtime->WaitFuture(pending);
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)),
+                NYdb::FormatResultSetYson(expected));
+            UNIT_ASSERT_VALUES_EQUAL(started->Val(), beforeCpu + 1);
+            UNIT_ASSERT_VALUES_EQUAL(completed->Val(), started->Val());
+            UNIT_ASSERT_GT(schedulerQuery->CpuBurstUsage + schedulerQuery->CpuBurstUsageResume, 0u);
+            UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->CpuThrottle.load(), 0u);
+            UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->CpuUsage.load(), 0u);
+            runtime->WaitFor("completed vector search released memory",
+                [&] { return schedulerQuery->MemoryUsage == 0; }, TDuration::Seconds(10));
+        }
+        cpuHold.reset();
+        schedulerQuery.reset();
+        const auto beforeCancel = started->Val();
+        auto stream = kikimr.RunCall([&] {
+            return client.StreamExecuteQuery(text, tx, params,
+                NYdb::NQuery::TExecuteQuerySettings().ClientTimeout(TDuration::Minutes(5))).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(stream.IsSuccess(), stream.GetIssues().ToString());
+        auto pending = stream.ReadNext();
+        runtime->WaitFor("cancelled vector preparation waiting for CPU", throttled, TDuration::Seconds(10));
+        stream.Cancel();
+        const auto result = runtime->WaitFuture(pending);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::CLIENT_CANCELLED, result.GetIssues().ToString());
+        runtime->WaitFor("cancelled vector preparation released CPU throttle",
+            [&] { return schedulerQuery->CpuThrottle == 0; }, TDuration::Seconds(10));
+        releaseCpu();
+        UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->CpuUsage.load(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(started->Val(), beforeCancel);
+    }
+
     void CheckMatchesGenericAndFallsBack(TStringBuf indexMetric, TStringBuf metricFunction,
-        bool descending = false, bool schedulerMemory = true) {
+        bool descending = false, bool schedulerMemory = true, bool accountDefaultPool = false) {
         constexpr ui64 initialMemoryLimit = 1_KB;
         auto settings = TKikimrSettings().SetEnableHnswIndex(true).SetNeedsStatsCollectors(true)
             .SetEnableForceFollowers(true).SetUseRealThreads(false);
@@ -25,7 +118,7 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
         settings.FeatureFlags.SetEnableKqpRuntimeStats(true);
         settings.FeatureFlags.SetEnableResourcePoolsScheduler(true);
         settings.FeatureFlags.SetEnableComputeSchedulerMemory(schedulerMemory);
-        settings.AppConfig.MutableTableServiceConfig()->MutableComputeSchedulerSettings()->SetAccountDefaultPool(false);
+        settings.AppConfig.MutableTableServiceConfig()->MutableComputeSchedulerSettings()->SetAccountDefaultPool(accountDefaultPool);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableDiscardSelect(true);
         auto* resourceConfig = settings.AppConfig.MutableTableServiceConfig()->MutableResourceManager();
         // The level cache retains 10 MiB reservations under its own transaction.
@@ -270,6 +363,10 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
                     waitForResources(retainedMemory, true);
                 }
             }
+
+            if (accountDefaultPool && schedulerMemory) {
+                CheckVectorCpuScheduling(kikimr, text, params, admitted.GetResultSet(0));
+            }
         }
 
         const auto basicBefore = started->Val();
@@ -424,6 +521,210 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
 
     Y_UNIT_TEST(LegacyMemoryAdmissionFallsBack) {
         CheckMatchesGenericAndFallsBack("distance=euclidean", "Knn::EuclideanDistance", false, false);
+    }
+
+    Y_UNIT_TEST_TWIN(AccountDefaultPool, SchedulerMemory) {
+        CheckMatchesGenericAndFallsBack("distance=euclidean", "Knn::EuclideanDistance", false, SchedulerMemory, true);
+    }
+
+    void CheckKMeans(TStringBuf metric, TStringBuf function, bool descending, ui32 levels,
+        bool actorEnabled = true, bool scoreTransportEnabled = true, bool prefixed = false)
+    {
+        auto settings = TKikimrSettings().SetEnableForceFollowers(true).SetUseRealThreads(false);
+        NKikimrKqp::TKqpSetting scoreTransport;
+        scoreTransport.SetName("_KqpEnableHnswScoreTransport");
+        scoreTransport.SetValue(scoreTransportEnabled ? "true" : "false");
+        settings.SetKqpSettings({scoreTransport});
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableVectorSearchActor(actorEnabled);
+        TKikimrRunner kikimr(settings);
+        auto* runtime = kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+        const auto scheme = [&](const TString& sql) {
+            const auto result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(sql).ExtractValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        scheme("CREATE TABLE Vectors (id Uint64 NOT NULL, bucket Uint64, emb String, PRIMARY KEY(id));");
+        const auto write = kikimr.RunCall([&] {
+            return session.ExecuteDataQuery(R"(
+                UPSERT INTO Vectors (id, bucket, emb) VALUES
+                (1, 1, Untag(Knn::ToBinaryStringFloat([1.0f, 3.0f]), "FloatVector")),
+                (2, 1, Untag(Knn::ToBinaryStringFloat([2.0f, 1.0f]), "FloatVector")),
+                (3, 1, Untag(Knn::ToBinaryStringFloat([-1.0f, 3.0f]), "FloatVector")),
+                (4, 1, Untag(Knn::ToBinaryStringFloat([-2.0f, 1.0f]), "FloatVector")),
+                (5, 1, Untag(Knn::ToBinaryStringFloat([3.0f, -4.0f]), "FloatVector")),
+                (6, 1, Untag(Knn::ToBinaryStringFloat([4.0f, 0.0f]), "FloatVector"));
+            )", NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        scheme(TStringBuilder() << "ALTER TABLE Vectors ADD INDEX idx GLOBAL USING vector_kmeans_tree "
+            << (prefixed ? "ON(bucket, emb)" : "ON(emb)") << " COVER(emb) WITH ("
+            << metric << ", vector_type=\"float\", vector_dimension=2, "
+            << "levels=" << levels << ", clusters=2" << (levels > 1 ? ", overlap_clusters=2" : "") << ")");
+        const TString posting = "/Root/Vectors/idx/indexImplPostingTable";
+        WaitForCompaction(&kikimr.GetTestServer(), posting);
+        scheme("ALTER TABLE `" + posting + "` SET (READ_REPLICAS_SETTINGS=\"PER_AZ:1\")");
+        scheme(R"(ALTER TABLE `/Root/Vectors/idx/indexImplLevelTable` SET (READ_REPLICAS_SETTINGS="PER_AZ:1"))");
+        scheme(R"(ALTER TABLE Vectors SET (READ_REPLICAS_SETTINGS="PER_AZ:1"))");
+        if (prefixed) {
+            scheme(R"(ALTER TABLE `/Root/Vectors/idx/indexImplPrefixTable` SET (READ_REPLICAS_SETTINGS="PER_AZ:1"))");
+        }
+
+        auto group = GetServiceCounters(runtime->GetAppData().Counters, "kqp");
+        auto started = group->GetCounter("Vector/SpecializedStarted", true);
+        auto completed = group->GetCounter("Vector/SpecializedCompleted", true);
+        bool legacyShard = false;
+        ui64 scoredReads = 0;
+        const auto postingReads = runtime->AddObserver<TEvDataShard::TEvRead>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (!record.HasVectorTopK()) {
+                return;
+            }
+            auto& top = *record.MutableVectorTopK();
+            UNIT_ASSERT(!top.HasHnswEfSearch());
+            if (actorEnabled) {
+                UNIT_ASSERT(!top.HasHnswIndexId());
+            }
+            if (top.GetReturnScores() || top.GetReturnCosineSimilarity()) {
+                ++scoredReads;
+                UNIT_ASSERT(top.GetOmitVectorPayload());
+                if (legacyShard) {
+                    top.ClearReturnScores();
+                    top.ClearReturnCosineSimilarity();
+                }
+            }
+        });
+
+        auto client = kikimr.GetQueryClient();
+        const auto sql = [&](bool specialized, ui64 limit, bool fuse, bool useIndex = true, bool nullTarget = false) {
+            return TStringBuilder()
+                << "PRAGMA ydb.HNSWSpecializedExecution='" << (specialized ? "true" : "false") << "'; "
+                << "PRAGMA ydb.HNSWFuseTopSort='" << (fuse ? "true" : "false") << "'; "
+                << "PRAGMA ydb.KMeansTreeSearchTopSize='8'; "
+                << "DECLARE $q AS " << (nullTarget ? "String?" : "String")
+                << "; SELECT id FROM Vectors" << (useIndex ? " VIEW idx" : "")
+                << (prefixed ? " WHERE bucket=1u" : "") << " ORDER BY " << function
+                << "(emb, $q)" << (descending ? " DESC" : " ASC") << " LIMIT " << limit << ";";
+        };
+        const std::string target("\x00\x00\x80\x3F\x00\x00\x80\x3E\x01", 9);
+        const auto searchWithTarget = [&](bool specialized, ui64 limit, const std::optional<std::string>& queryTarget,
+                                         bool useIndex = true) {
+            NYdb::TParamsBuilder builder;
+            if (queryTarget) {
+                builder.AddParam("$q").String(*queryTarget).Build();
+            } else {
+                builder.AddParam("$q").OptionalString(std::nullopt).Build();
+            }
+            const auto params = builder.Build();
+            auto result = kikimr.RunCall([&] {
+                return client.ExecuteQuery(sql(specialized, limit, true, useIndex, !queryTarget),
+                    NYdb::NQuery::TTxControl::BeginTx(NYdb::NQuery::TTxSettings::StaleRO()).CommitTx(), params).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return result.GetResultSet(0);
+        };
+        const auto search = [&](bool specialized, ui64 limit) { return searchWithTarget(specialized, limit, target); };
+        const bool eligible = actorEnabled && scoreTransportEnabled && !prefixed;
+        if (eligible && metric == "distance=euclidean") {
+            const auto explain = [&](bool fuse) {
+                const TString text = sql(false, 6, fuse);
+                std::shared_ptr<const TPreparedQueryHolder> prepared;
+                const auto compile = runtime->AddObserver<TEvKqp::TEvCompileResponse>([&](auto& ev) {
+                    const auto& result = *ev->Get()->CompileResult;
+                    if (result.Query && result.Query->Text() == text && result.PreparedQuery) {
+                        prepared = result.PreparedQuery;
+                    }
+                });
+                const auto result = kikimr.RunCall([&] {
+                    return client.ExecuteQuery(text, NYdb::NQuery::TTxControl::NoTx(),
+                        NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)).ExtractValueSync();
+                });
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                UNIT_ASSERT(prepared);
+                const auto& physical = prepared->GetPhysicalQuery();
+                UNIT_ASSERT_VALUES_EQUAL(physical.TransactionsSize(), 1);
+                const auto& tx = physical.GetTransactions(0);
+                if (fuse) {
+                    UNIT_ASSERT_C(tx.GetStages(tx.GetResults(0).GetConnection().GetStageIndex()).GetIsSinglePartition(), tx.GetPlan());
+                }
+                return tx.StagesSize();
+            };
+            const auto fused = explain(true);
+            UNIT_ASSERT_VALUES_EQUAL(fused, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(explain(false), fused + 1);
+        }
+        const auto expected = search(false, 6);
+        UNIT_ASSERT_VALUES_EQUAL(expected.RowsCount(), 6u);
+        TVector<ui64> ids;
+        NYdb::TResultSetParser parser(expected);
+        while (parser.TryNextRow()) {
+            ids.push_back(parser.ColumnParser("id").GetUint64());
+        }
+        Sort(ids);
+        UNIT_ASSERT_VALUES_EQUAL(ids, (TVector<ui64>{1, 2, 3, 4, 5, 6}));
+        const auto before = started->Val();
+        const auto readsBefore = scoredReads;
+        UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(search(true, 6)), NYdb::FormatResultSetYson(expected));
+        UNIT_ASSERT_VALUES_EQUAL(started->Val(), before + eligible);
+        UNIT_ASSERT_VALUES_EQUAL(completed->Val(), started->Val());
+        UNIT_ASSERT_VALUES_EQUAL(scoredReads > readsBefore, eligible);
+        if (eligible) {
+            legacyShard = true;
+            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(search(true, 6)), NYdb::FormatResultSetYson(expected));
+            UNIT_ASSERT_VALUES_EQUAL(started->Val(), before + 2);
+            UNIT_ASSERT_VALUES_EQUAL(completed->Val(), started->Val());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(search(true, 1025)), NYdb::FormatResultSetYson(expected));
+        UNIT_ASSERT_VALUES_EQUAL(started->Val(), before + 2 * eligible);
+        if (eligible && metric == "distance=euclidean") {
+            legacyShard = false;
+            const auto beforeEdges = started->Val();
+            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(searchWithTarget(true, 6, target, false)),
+                NYdb::FormatResultSetYson(expected));
+            UNIT_ASSERT_VALUES_EQUAL(started->Val(), beforeEdges);
+            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(searchWithTarget(true, 6, std::nullopt)),
+                NYdb::FormatResultSetYson(searchWithTarget(false, 6, std::nullopt)));
+            // A zero target ties IDs 2 and 4 for the smallest distance.
+            const std::string zero("\x00\x00\x00\x00\x00\x00\x00\x00\x01", 9);
+            // The largest finite Float coordinate overflows the squared distance.
+            const std::string largest("\xff\xff\x7f\x7f\x00\x00\x00\x00\x01", 9);
+            for (const bool native : {false, true}) {
+                auto result = searchWithTarget(native, 1, zero);
+                UNIT_ASSERT_VALUES_EQUAL(result.RowsCount(), 1u);
+                NYdb::TResultSetParser row(result);
+                UNIT_ASSERT(row.TryNextRow());
+                const auto id = row.ColumnParser("id").GetUint64();
+                UNIT_ASSERT(id == 2 || id == 4);
+                UNIT_ASSERT_VALUES_EQUAL(searchWithTarget(native, 6, largest).RowsCount(), 6u);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(started->Val(), beforeEdges + 3);
+            UNIT_ASSERT_VALUES_EQUAL(completed->Val(), started->Val());
+        }
+    }
+
+    Y_UNIT_TEST(KMeansEuclidean) {
+        CheckKMeans("distance=euclidean", "Knn::EuclideanDistance", false, 1);
+    }
+
+    Y_UNIT_TEST(KMeansManhattanWithOverlap) {
+        CheckKMeans("distance=manhattan", "Knn::ManhattanDistance", false, 2);
+    }
+
+    Y_UNIT_TEST(KMeansInnerProduct) {
+        CheckKMeans("similarity=inner_product", "Knn::InnerProductSimilarity", true, 1);
+    }
+
+    Y_UNIT_TEST_QUAD(KMeansCosine, SimilarityIndex, SimilarityOrder) {
+        CheckKMeans(SimilarityIndex ? "similarity=cosine" : "distance=cosine",
+            SimilarityOrder ? "Knn::CosineSimilarity" : "Knn::CosineDistance", SimilarityOrder, 1);
+    }
+
+    Y_UNIT_TEST_TWIN(KMeansDisabled, EnableActor) {
+        CheckKMeans("distance=euclidean", "Knn::EuclideanDistance", false, 1, EnableActor, !EnableActor);
+    }
+
+    Y_UNIT_TEST(KMeansPrefixedFallsBack) {
+        CheckKMeans("distance=euclidean", "Knn::EuclideanDistance", false, 1, true, true, true);
     }
 }
 

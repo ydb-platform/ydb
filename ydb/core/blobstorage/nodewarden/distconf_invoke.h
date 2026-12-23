@@ -278,8 +278,10 @@ namespace NKikimr::NStorage {
                 TIntrusivePtr<TBlobStorageGroupInfo> Current;
                 TMirror3dcGroupConfiguration Next;
                 TBlobStorageGroupInfo::TGroupVDisks Confirmed;
+                bool Ready = false;
             };
             THashMap<ui32, TGroup> Groups;
+            size_t Remaining = 0;
             THashMap<ui64, TVDiskID> Queries;
             ui64 Cookie = 0;
             TMonotonic Deadline;

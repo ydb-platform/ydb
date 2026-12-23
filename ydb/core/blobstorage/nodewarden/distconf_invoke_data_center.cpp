@@ -166,7 +166,9 @@ namespace NKikimr::NStorage {
         // Never accumulate votes across polls, including for groups which were
         // already ready while a different group was still catching up.
         check.Queries.clear();
+        check.Remaining = check.Groups.size();
         for (auto& [id, group] : check.Groups) {
+            group.Ready = false;
             group.Confirmed = &group.Current->GetTopology();
             for (const auto& disk : group.Current->GetVDisks()) {
                 const auto vdisk = group.Current->GetVDiskId(disk.OrderNumber);
@@ -189,14 +191,13 @@ namespace NKikimr::NStorage {
         const TVDiskID disk = it->second;
         check.Queries.erase(it);
         auto& group = check.Groups.at(disk.GroupID.GetRawId());
-        if (ev->Sender.NodeId() != group.Current->GetActorId(disk).NodeId()
+        if (group.Ready || ev->Sender.NodeId() != group.Current->GetActorId(disk).NodeId()
                 || !NGroupSyncer::ConfirmsDurability(ev->Get()->Record, disk)) {
             return;
         }
         group.Confirmed |= TBlobStorageGroupInfo::TGroupVDisks(&group.Current->GetTopology(), disk);
-        if (std::ranges::all_of(check.Groups, [](const auto& item) {
-                return NGroupSyncer::HasTransitionQuorum(item.second.Next, ~item.second.Confirmed);
-            })) {
+        group.Ready = NGroupSyncer::HasTransitionQuorum(group.Next, ~group.Confirmed);
+        if (group.Ready && !--check.Remaining) {
             auto ready = std::move(check.OnReady);
             DataCenterCheck.reset();
             ready();

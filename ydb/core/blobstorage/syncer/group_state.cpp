@@ -174,7 +174,9 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
             StatusPollGroups.insert(message.GroupId);
             if (message.Info->PolicyStep) {
                 group.Stage = EStage::CheckPromotion;
-                QueryStatus(message.GroupId, group);
+                if (ActiveGroups.size() < GroupsPerRound) {
+                    QueryStatus(message.GroupId, group);
+                }
             }
         }
     }

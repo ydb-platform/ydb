@@ -6905,6 +6905,13 @@ selector_config: []
         if (checkQuorum) {
             UNIT_ASSERT(SimUntil(runtime, [&] { return replies >= 6 || result; }));
             UNIT_ASSERT_C(!result, result->DebugString());
+            if (from == G::DC_FAILURE_INV1) {
+                UNIT_ASSERT(SimUntil(runtime, [&] { return result.has_value(); }, TDuration::Seconds(40)));
+                UNIT_ASSERT_C(result->GetStatus() == TResult::NO_QUORUM, result->DebugString());
+                UNIT_ASSERT(!result->HasCommittedDataCenterStates());
+                UNIT_ASSERT(!fixture.Metadata(1).HasProposedStorageConfig());
+                failSecondDc();
+            }
             UNIT_ASSERT_VALUES_EQUAL(fixture.Metadata(1).GetCommittedStorageConfig().GetFingerprint(), published.GetFingerprint());
             allowTransition = true;
         }

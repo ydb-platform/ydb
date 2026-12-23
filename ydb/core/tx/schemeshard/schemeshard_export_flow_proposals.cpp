@@ -443,39 +443,33 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
     modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpBackup);
     modifyScheme.SetInternal(true);
 
-    const TPath exportPath = TPath::Init(exportInfo.ExportPathId, ss);
+    TPath parentPath = TPath::Init(exportInfo.ExportPathId, ss);
     auto& task = *modifyScheme.MutableBackup();
 
+    TString tableName;
     if (item.ParentIdx == Max<ui32>()) {
-        modifyScheme.SetWorkingDir(exportPath.PathString());
-        task.SetTableName(ToString(itemIdx));
-
-        if (!FillTableDescription(
-                ss, task, TPath::Init(item.SourcePathId, ss), exportPath.Child(ToString(itemIdx)), exportInfo.Kind, error))
-        {
-            return nullptr;
-        }
+        tableName = ToString(itemIdx);
     } else {
-        auto parentPath = exportPath.Child(ToString(item.ParentIdx));
+        parentPath.Dive(ToString(item.ParentIdx));
 
         auto childParts = SplitPath(item.SourcePathName);
         Y_ABORT_UNLESS(!childParts.empty());
 
-        auto childName = std::move(childParts.back());
+        tableName = std::move(childParts.back());
         childParts.pop_back();
 
         for (const auto& part : childParts) {
             parentPath.Dive(part);
         }
+    }
 
-        modifyScheme.SetWorkingDir(parentPath.PathString());
-        task.SetTableName(childName);
+    modifyScheme.SetWorkingDir(parentPath.PathString());
+    task.SetTableName(tableName);
 
-        if (!FillTableDescription(
-                ss, task, TPath::Init(item.SourcePathId, ss), parentPath.Child(childName), exportInfo.Kind, error))
-        {
-            return nullptr;
-        }
+    if (!FillTableDescription(
+            ss, task, TPath::Init(item.SourcePathId, ss), parentPath.Child(tableName), exportInfo.Kind, error))
+    {
+        return nullptr;
     }
 
     if (exportInfo.Kind != TExportInfo::EKind::YT

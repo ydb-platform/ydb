@@ -41,14 +41,14 @@ ui64 TSnapshotOrdering::GetMinStepForTxProposal() const {
 }
 
 NOlap::TSnapshot TSnapshotOrdering::GetMaxAllowedScanSnapshot(const IPlannedTxs& plannedTxs) const {
-    auto limit = NOlap::TSnapshot::MaxForPlanStep(GetMaxObservedStep());
+    auto result = NOlap::TSnapshot::MaxForPlanStep(GetMaxObservedStep());
     if (const auto plan = plannedTxs.GetFirstPlannedSnapshot()) {
-        limit = std::min(limit, PreviousValidSnapshot(*plan));
+        result = std::min(result, PreviousValidSnapshot(*plan));
     }
     if (const auto noTx = plannedTxs.GetFirstPendingNoTxSnapshot()) {
-        limit = std::min(limit, PreviousValidSnapshot(*noTx));
+        result = std::min(result, PreviousValidSnapshot(*noTx));
     }
-    return limit;
+    return result;
 }
 
 void TSnapshotOrdering::OnTxCompleted(const NOlap::TSnapshot& snapshot) {

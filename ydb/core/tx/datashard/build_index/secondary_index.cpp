@@ -399,10 +399,11 @@ protected:
             return;
         }
 
-        if (UploadStatus.IsRetriable() && ScheduleRetry(ctx)) {
+        if (RetryCount < ScanSettings.GetMaxBatchRetries() && UploadStatus.IsRetriable()) {
             YDB_LOG_NOTICE("Row upload failed with retriable error",
                 {"debug", Debug()});
 
+            ctx.Schedule(GetRetryWakeupTimeoutBackoff(RetryCount), new TEvents::TEvWakeup());
             return;
         }
 
@@ -446,15 +447,6 @@ protected:
         }
 
         Driver->Touch(EScan::Feed);
-    }
-
-    bool ScheduleRetry(const TActorContext& ctx) {
-        if (RetryCount >= ScanSettings.GetMaxBatchRetries()) {
-            return false;
-        }
-
-        ctx.Schedule(GetRetryWakeupTimeoutBackoff(RetryCount), new TEvents::TEvWakeup());
-        return true;
     }
 
     void RetryUpload() {
@@ -785,7 +777,7 @@ public:
         }
 
         // Switch to a StateWork that also handles TEvNextValResult.
-        this->Become(&TBuildColumnsScan::StateBuildColumns);
+        this->Become(&TBuildColumnsScan::SequenceStateFunc);
         ScanWaitingForSequences = true;
         TopUpSequenceRequests();
         return {EScan::Sleep, {}};
@@ -834,7 +826,7 @@ public:
     }
 
 private:
-    STFUNC(StateBuildColumns) {
+    STFUNC(SequenceStateFunc) {
         switch (ev->GetTypeRewrite()) {
             HFunc(NSequenceProxy::TEvSequenceProxy::TEvNextValResult, HandleNextVal);
             CFunc(TEvents::TSystem::Wakeup, HandleWakeup);

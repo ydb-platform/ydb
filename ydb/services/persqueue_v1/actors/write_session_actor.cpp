@@ -613,6 +613,7 @@ void TWriteSessionActor<Protocol>::Handle(TEvDescribeTopicsResponse::TPtr& ev, c
     }
     YDB_LOG_ENSURE(entry.PQGroupInfo); // checked at ProcessMetaCacheTopicResponse()
     PQGroupInfo = entry.PQGroupInfo;
+    IsServerless = entry.DomainInfo && entry.DomainInfo->IsServerless();
     const auto& config = PQGroupInfo->Description;
     Chooser = PQGroupInfo->PartitionChooser;
     YDB_LOG_ENSURE(Chooser);
@@ -642,7 +643,7 @@ void TWriteSessionActor<Protocol>::Handle(TEvDescribeTopicsResponse::TPtr& ev, c
     if (AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()) {
         const auto& tabletConfig = config.GetPQTabletConfig();
         SetupCounters(tabletConfig.GetYcCloudId(), tabletConfig.GetYdbDatabaseId(),
-                        tabletConfig.GetYdbDatabasePath(), entry.DomainInfo->IsServerless(),
+                        tabletConfig.GetYdbDatabasePath(), IsServerless,
                       tabletConfig.GetYcFolderId());
     } else {
         SetupCounters();
@@ -783,6 +784,7 @@ void TWriteSessionActor<Protocol>::CreatePartitionChooser(const TActorContext& c
                                                                                     FullConverter,
                                                                                     SourceId,
                                                                                     preferedPartition,
+                                                                                    IsServerless,
                                                                                     InitSpan.GetTraceId()));
 }
 

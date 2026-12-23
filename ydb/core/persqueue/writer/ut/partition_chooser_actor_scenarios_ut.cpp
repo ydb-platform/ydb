@@ -476,7 +476,7 @@ public:
         TActorId parentId,
         const std::shared_ptr<IPartitionChooser>& chooser,
         NPersQueue::TTopicConverterPtr& fullConverter)
-        : TParent(parentId, chooser, fullConverter, "source", std::nullopt, {})
+        : TParent(parentId, chooser, fullConverter, "source", std::nullopt, /*isServerless=*/false, {})
     {
     }
 
@@ -533,6 +533,7 @@ struct TEnv {
     TKqpMock* Kqp = nullptr;
     TActorId KqpId;
     TAclMock* Acl = nullptr;
+    bool IsServerless = false;
     NPersQueue::TTopicConverterPtr Converter;
     NKikimrSchemeOp::TPersQueueGroupDescription Config;
     std::shared_ptr<IPartitionChooser> Chooser;
@@ -609,7 +610,7 @@ struct TEnv {
         std::optional<ui32> prefered = std::nullopt)
     {
         auto actorId = Runtime.Register(CreatePartitionChooserActor<TPipeMock>(
-            Edge, Config, Chooser, Graph, Converter, sourceId, prefered, {}));
+            Edge, Config, Chooser, Graph, Converter, sourceId, prefered, IsServerless, {}));
         Runtime.EnableScheduleForActor(actorId);
         Runtime.DispatchEvents();
         return actorId;
@@ -621,7 +622,7 @@ struct TEnv {
         std::optional<ui32> prefered = std::nullopt)
     {
         auto actorId = Runtime.Register(new TSMPartitionChooserActor<TPipeCreator>(
-            Edge, Config, Chooser, Graph, Converter, sourceId, prefered, {}));
+            Edge, Config, Chooser, Graph, Converter, sourceId, prefered, IsServerless, {}));
         Runtime.EnableScheduleForActor(actorId);
         Runtime.DispatchEvents();
         return actorId;
@@ -632,7 +633,7 @@ struct TEnv {
         std::optional<ui32> prefered = std::nullopt)
     {
         auto actorId = Runtime.Register(CreatePartitionChooserActor<TPipeMock>(
-            Edge, Config, Chooser, Graph, Converter, sourceId, prefered, {}));
+            Edge, Config, Chooser, Graph, Converter, sourceId, prefered, IsServerless, {}));
         Runtime.EnableScheduleForActor(actorId);
         Runtime.DispatchEvents();
         return actorId;
@@ -1036,7 +1037,7 @@ Y_UNIT_TEST(OldActor_PqrPipeFail) {
     // Balancer tablet is not registered → pipe connect fails for TPipeMock ERROR path.
     // Use fail creator via direct old actor construction.
     auto actorId = env.Runtime.Register(new TPartitionChooserActor<TPipeFailCreator>(
-        env.Edge, env.Config, env.Chooser, env.Converter, "", std::nullopt, {}));
+        env.Edge, env.Config, env.Chooser, env.Converter, "", std::nullopt, env.IsServerless, {}));
     env.Runtime.EnableScheduleForActor(actorId);
     env.Runtime.DispatchEvents();
 
@@ -1155,6 +1156,7 @@ Y_UNIT_TEST(RegisteredSourceId_PersistsSeqNo) {
 
 
 void SetupMigration(TEnv& env, bool split = false) {
+    env.IsServerless = true;
     auto config = split ? MakeSmConfig() : MakeOldConfig();
     config.MutablePQTabletConfig()->SetYdbDatabasePath("/Root/local");
     config.MutablePQTabletConfig()->SetTopicPath("/Root/local/topic-1");
@@ -1387,7 +1389,7 @@ Y_UNIT_TEST(MigrationPhase1_ExistingLocalTableWaitsForAclBeforeSelect) {
     SetupMigration(env);
     env.Acl->Hold = true;
     auto actor = env.Runtime.Register(CreatePartitionChooserActor<TPipeMock>(
-        env.Edge, env.Config, env.Chooser, env.Graph, env.Converter, "source", std::nullopt, {}));
+        env.Edge, env.Config, env.Chooser, env.Graph, env.Converter, "source", std::nullopt, env.IsServerless, {}));
     env.Runtime.EnableScheduleForActor(actor);
     TDispatchOptions options;
     options.CustomFinalCondition = [&]() { return env.Acl->Requests.size() == 1; };
@@ -1438,7 +1440,7 @@ Y_UNIT_TEST(MigrationPhase1_MissingLocalTableWaitsForAclAndRetries) {
     SetupMigration(env);
     env.Acl->Hold = true;
     auto actor = env.Runtime.Register(CreatePartitionChooserActor<TPipeMock>(
-        env.Edge, env.Config, env.Chooser, env.Graph, env.Converter, "source", std::nullopt, {}));
+        env.Edge, env.Config, env.Chooser, env.Graph, env.Converter, "source", std::nullopt, env.IsServerless, {}));
     env.Runtime.EnableScheduleForActor(actor);
     TDispatchOptions options;
     options.CustomFinalCondition = [&]() { return env.Acl->Requests.size() == 2; };
@@ -1851,6 +1853,26 @@ Y_UNIT_TEST(MigrationPhase1_WithoutTopicId) {
     UNIT_ASSERT_VALUES_EQUAL(queries[1].Hash, key.Hash);
     UNIT_ASSERT_VALUES_EQUAL(queries[0].Hash, localKey.KeysHash);
     UNIT_ASSERT_VALUES_EQUAL(queries.back().Hash, localKey.KeysHash);
+}
+
+Y_UNIT_TEST(MigrationFlags_DedicatedKeepsOriginalTable) {
+    for (bool phase2 : {false, true}) {
+        TKqpSettings settings;
+        settings.Migration = true;
+        settings.SharedPartition = 1;
+        TEnv env(false, true, settings);
+        SetupMigration(env);
+        env.IsServerless = false;
+        env.Runtime.GetAppData().FeatureFlags.SetEnablePartitionMappingTableMigrationPhase2(phase2);
+        env.StartOld("source");
+        UNIT_ASSERT(env.WaitResult());
+        UNIT_ASSERT(env.Acl->Requests.empty());
+        UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), 2);
+        for (const auto& query : env.Kqp->Queries) {
+            UNIT_ASSERT_VALUES_EQUAL(query.Database, "/Root/shared");
+            UNIT_ASSERT(query.Query.Contains("/Root/shared/PQ/SourceIdMeta2"));
+        }
+    }
 }
 
 Y_UNIT_TEST(MigrationPhase1_TopicIdFlagDisabled) {

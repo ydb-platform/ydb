@@ -49,11 +49,12 @@ IActor* CreatePartitionChooserActor(TActorId parentId,
                                     NPersQueue::TTopicConverterPtr& fullConverter,
                                     const TString& sourceId,
                                     std::optional<ui32> preferedPartition,
+                                    bool isServerless,
                                     NWilson::TTraceId traceId) {
     if (SplitMergeEnabled(config.GetPQTabletConfig())) {
-        return new NPartitionChooser::TSMPartitionChooserActor<TPipeHelper>(parentId, config, chooser, graph, fullConverter, sourceId, preferedPartition, std::move(traceId));
+        return new NPartitionChooser::TSMPartitionChooserActor<TPipeHelper>(parentId, config, chooser, graph, fullConverter, sourceId, preferedPartition, isServerless, std::move(traceId));
     } else {
-        return new NPartitionChooser::TPartitionChooserActor<TPipeHelper>(parentId, config, chooser, fullConverter, sourceId, preferedPartition, std::move(traceId));
+        return new NPartitionChooser::TPartitionChooserActor<TPipeHelper>(parentId, config, chooser, fullConverter, sourceId, preferedPartition, isServerless, std::move(traceId));
     }
 }
 
@@ -65,6 +66,7 @@ IActor* CreatePartitionChooserActor<NTabletPipe::TPipeHelper>(TActorId parentId,
                                     NPersQueue::TTopicConverterPtr& fullConverter,
                                     const TString& sourceId,
                                     std::optional<ui32> preferedPartition,
+                                    bool isServerless,
                                     NWilson::TTraceId traceId);
 
 template
@@ -75,6 +77,7 @@ IActor* CreatePartitionChooserActor<NTabletPipe::NTest::TPipeMock>(TActorId pare
                                     NPersQueue::TTopicConverterPtr& fullConverter,
                                     const TString& sourceId,
                                     std::optional<ui32> preferedPartition,
+                                    bool isServerless,
                                     NWilson::TTraceId traceId);
 
 } // namespace NKikimr::NPQ

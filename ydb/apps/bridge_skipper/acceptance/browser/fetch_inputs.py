@@ -98,8 +98,14 @@ def extract_libraries(archive, libraries, licenses):
                         if target.exists() and target.read_bytes() != payload:
                             raise ValueError("native library name collision: %s" % target.name)
                         target.write_bytes(payload)
-            if name.endswith("/copyright") and member.isfile():
-                (licenses / (archive.name + ".copyright")).write_bytes(unpacked.extractfile(member).read())
+            if member.isfile() and (name == "copyright" or name.endswith("/copyright")):
+                relative = PurePosixPath(name)
+                target = licenses / archive.name / relative
+                if (relative.is_absolute() or ".." in relative.parts
+                        or not target.resolve().is_relative_to(licenses.resolve())):
+                    raise ValueError("unsafe copyright path: %s" % name)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(unpacked.extractfile(member).read())
 
 
 def main():

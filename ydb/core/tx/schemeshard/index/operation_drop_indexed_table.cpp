@@ -301,10 +301,14 @@ public:
             checks
                 .NotEmpty()
                 .IsResolved()
-                .NotDeleted()
-                .IsTable()
-                .IsUnderOperation()
-                .IsUnderTheSameOperation(OperationId.GetTxId()); // allowed only as part of consistent operations
+                .IsTable();
+            // internal drop of an index left alive under an already dropped table
+            if (!Transaction.GetInternal() || !parentTable.IsDeleted()) {
+                checks
+                    .NotDeleted()
+                    .IsUnderOperation()
+                    .IsUnderTheSameOperation(OperationId.GetTxId()); // allowed only as part of consistent operations
+            }
 
             if (!checks) {
                 result->SetError(checks.GetStatus(), checks.GetError());
@@ -362,6 +366,41 @@ ISubOperation::TPtr CreateDropTableIndex(TOperationId id, TTxState::ETxState sta
     return MakeSubOperation<TDropTableIndex>(id, state);
 }
 
+// Indexes of a dropped table that were left alive, e.g. by an old DROP BACKUP COLLECTION
+static TVector<ISubOperation::TPtr> DropOrphanedIndexes(TOperationId nextId, const TPath& table, TOperationContext& context) {
+    TVector<ISubOperation::TPtr> result;
+    for (const auto& [_, indexId] : table.Base()->GetChildren()) {
+        const TPath index = TPath::Init(indexId, context.SS);
+        if (!index.Base()->IsTableIndex() || index.IsDeleted() || index.Base()->PlannedToDrop()) {
+            continue;
+        }
+
+        auto indexDropping = TransactionTemplate(table.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpDropTableIndex);
+        indexDropping.SetInternal(true);
+        indexDropping.MutableDrop()->SetName(index.LeafName());
+        indexDropping.MutableDrop()->SetId(indexId.LocalPathId);
+        result.push_back(CreateDropTableIndex(NextPartId(nextId, result), indexDropping));
+
+        for (const auto& [_, implId] : index.Base()->GetChildren()) {
+            const TPath impl = TPath::Init(implId, context.SS);
+            if (impl.IsDeleted()) {
+                continue;
+            }
+            Y_ABORT_UNLESS(impl.Base()->IsTable());
+
+            auto implTableDropping = TransactionTemplate(index.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpDropTable);
+            implTableDropping.SetInternal(true);
+            implTableDropping.MutableDrop()->SetName(impl.LeafName());
+            implTableDropping.MutableDrop()->SetId(implId.LocalPathId);
+            result.push_back(CreateDropTable(NextPartId(nextId, result), implTableDropping));
+            if (auto reject = CascadeDropTableChildren(result, nextId, impl)) {
+                return {reject};
+            }
+        }
+    }
+    return result;
+}
+
 TVector<ISubOperation::TPtr> CreateDropIndexedTable(TOperationId nextId, const TTxTransaction& tx, TOperationContext& context) {
     Y_ABORT_UNLESS(tx.GetOperationType() == NKikimrSchemeOp::EOperationType::ESchemeOpDropTable);
 
@@ -372,6 +411,12 @@ TVector<ISubOperation::TPtr> CreateDropIndexedTable(TOperationId nextId, const T
     TPath table = dropOperation.HasId()
         ? TPath::Init(TPathId(context.SS->TabletID(), dropOperation.GetId()), context.SS)
         : TPath::Resolve(parentPathStr, context.SS).Dive(dropOperation.GetName());
+
+    if (tx.GetInternal() && table.IsResolved() && table.Base()->IsTable() && table.IsDeleted()) {
+        if (auto result = DropOrphanedIndexes(nextId, table, context); !result.empty()) {
+            return result;
+        }
+    }
 
     {
         TPath::TChecker checks = table.Check();

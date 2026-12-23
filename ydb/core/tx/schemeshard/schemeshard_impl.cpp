@@ -433,6 +433,7 @@ void TSchemeShard::ActivateAfterInitialization(const TActorContext& ctx, TActiva
     }
 
     StartIndexShadowDataRepair(ctx, std::move(opts.TablesWithShadowData));
+    StartOrphanedIndexesDrop(ctx, std::move(opts.TablesWithOrphanedIndexes));
 
     InitializeStatistics(ctx);
 
@@ -5943,6 +5944,9 @@ void TSchemeShard::Die(const TActorContext &ctx) {
     }
     if (IndexShadowDataRepairerId) {
         ctx.Send(IndexShadowDataRepairerId, new TEvents::TEvPoisonPill());
+    }
+    if (OrphanedIndexesDropperId) {
+        ctx.Send(OrphanedIndexesDropperId, new TEvents::TEvPoisonPill());
     }
     for (TActorId schemeUploader : RunningExportSchemeUploaders) {
         ctx.Send(schemeUploader, new TEvents::TEvPoisonPill());

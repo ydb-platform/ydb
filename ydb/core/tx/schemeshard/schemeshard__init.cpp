@@ -13,6 +13,7 @@
 #include <ydb/core/protos/table_stats.pb.h>  // for TStoragePoolsStats
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/tablet/tablet_exception.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 #include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/util/pb.h>
@@ -31,6 +32,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
     THashMap<TTxId, TDeque<TPathId>> Publications;
     TVector<TPathId> TablesToClean;
     TVector<TPathId> TablesWithShadowData;
+    TVector<TPathId> TablesWithOrphanedIndexes;
+    THashSet<TPathId> ParentsOfIndexesWithoutMetadata;
     TDeque<TPathId> BlockStoreVolumesToClean;
     TVector<ui64> ExportsToResume;
     TVector<ui64> ImportsToResume;
@@ -69,7 +72,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             TPathId pathId = tItem.first;
             TPathElement::TPtr path = Self->PathsById.at(pathId);
 
-            if (path->IsTable() && path->Dropped() && !underOperation.contains(pathId)) {
+            if (path->IsTable() && path->Dropped() && !underOperation.contains(pathId)
+                && !ParentsOfIndexesWithoutMetadata.contains(pathId)) // cleaning erases the index placeholders
+            {
                 TablesToClean.push_back(pathId);
             }
         }
@@ -103,8 +108,75 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
         }
     }
 
+    bool IsUnderOrphanPlaceholder(TPathElement::TPtr path) const {
+        while (true) {
+            if (path->IsOrphanPlaceholder) {
+                return true;
+            }
+            if (path->PathId == Self->RootPathId() || !Self->PathsById.contains(path->ParentPathId)) {
+                return false;
+            }
+            path = Self->PathsById.at(path->ParentPathId);
+        }
+    }
+
+    // A row-table index without impl tables is a prefix Bloom filter, its prefix is still in the partition config
+    TTableIndexInfo::TPtr RecoverPrefixBloomIndex(const TPathElement::TPtr& index, const TPathElement::TPtr& parent, ui64 version) const {
+        const auto* table = Self->Tables.FindPtr(parent->PathId);
+        if (!table) {
+            return nullptr;
+        }
+
+        TVector<const NKikimrSchemeOp::TByKeyFilterPrefix*> unclaimed;
+        for (const auto& prefix : (*table)->PartitionConfig().GetByKeyFilterPrefixes()) {
+            const ui32 len = prefix.GetPrefixLength();
+            if (!len || len > (*table)->KeyColumnIds.size()) {
+                continue;
+            }
+            const bool claimed = AnyOf(parent->GetChildren(), [&](const auto& child) {
+                const auto* info = Self->Indexes.FindPtr(child.second);
+                return child.second != index->PathId && info && !Self->PathsById.at(child.second)->Dropped()
+                    && (*info)->Type == NKikimrSchemeOp::EIndexTypeLocalBloomFilter && (*info)->IndexKeys.size() == len;
+            });
+            if (!claimed) {
+                unclaimed.push_back(&prefix);
+            }
+        }
+
+        const NKikimrSchemeOp::TByKeyFilterPrefix* match = nullptr;
+        for (const auto* prefix : unclaimed) {
+            if (index->Name == TStringBuilder() << "idx_bloom_" << prefix->GetPrefixLength()) {
+                match = prefix;
+            }
+        }
+        if (!match && unclaimed.size() == 1) {
+            match = unclaimed.front();
+        }
+        if (!match) {
+            return nullptr;
+        }
+
+        NKikimrSchemeOp::TIndexCreationConfig config;
+        for (ui32 i = 0; i < match->GetPrefixLength(); ++i) {
+            config.AddKeyColumnNames((*table)->Columns.at((*table)->KeyColumnIds[i]).Name);
+        }
+        config.SetType(NKikimrSchemeOp::EIndexTypeLocalBloomFilter);
+        config.SetState(NKikimrSchemeOp::EIndexStateReady);
+        config.MutableBloomFilterDescription()->SetFalsePositiveProbability(NTable::GetBloomFilterFpp(*match));
+
+        TString error;
+        auto result = TTableIndexInfo::Create(config, error);
+        if (result) {
+            result->AlterData->AlterVersion = version;
+        }
+        return result;
+    }
+
     // Table-index paths alive in Paths without index metadata, e.g. left by an old DROP BACKUP COLLECTION
     void RecoverIndexesWithoutMetadata(NIceDb::TNiceDb& db, const TActorContext& ctx) {
+        // Above any index version published before the metadata was lost
+        constexpr ui64 recoveredVersion = Max<ui32>();
+
         THashSet<TPathId> underOperation;
         for (const auto& [_, txState] : Self->TxInFlight) {
             underOperation.insert(txState.TargetPathId);
@@ -120,8 +192,12 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             }
         }
 
+        THashSet<TPathId> tablesToClean;
+        ParentsOfIndexesWithoutMetadata.clear();
         for (const auto& index : broken) {
             const auto parent = Self->PathsById.at(index->ParentPathId);
+            ParentsOfIndexesWithoutMetadata.insert(parent->PathId);
+            const bool quarantined = Self->HasOrphanPlaceholders && IsUnderOrphanPlaceholder(index);
 
             TVector<TPathElement::TPtr> subtree = {index};
             bool busy = underOperation.contains(parent->PathId);
@@ -135,51 +211,44 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 }
             }
 
-            if (!parent->Dropped() || busy) {
+            TTableIndexInfo::TPtr bloom;
+            if (!quarantined && !busy && !parent->Dropped() && subtree.size() == 1) {
+                bloom = RecoverPrefixBloomIndex(index, parent, recoveredVersion);
+            }
+
+            if (bloom) {
+                Self->Indexes.Set(index->PathId, bloom);
+                Self->PersistTableIndex(db, index->PathId);
+                Self->Indexes.Set(index->PathId, bloom->AlterData);
+            } else {
                 // Type, keys and state cannot be restored reliably: keep the index visible but Invalid
-                Self->Indexes.Set(index->PathId, new TTableIndexInfo(1,
+                Self->Indexes.Set(index->PathId, new TTableIndexInfo(recoveredVersion,
                     NKikimrSchemeOp::EIndexTypeInvalid, NKikimrSchemeOp::EIndexStateInvalid, {}));
-                YDB_LOG_CRIT_CTX(ctx, "TTxInit: table index has no metadata, marked as invalid",
-                    {"pathId", index->PathId},
-                    {"parentPathId", parent->PathId},
-                    {"parentDropped", parent->Dropped()},
-                    {"underOperation", busy},
-                    {"schemeshard", Self->TabletID()},
-                );
-                continue;
             }
 
-            // The parent table is dropped: finish the drop of the index subtree
-            const TTxId txId = parent->DropTxId;
-            THashSet<TPathId> dropped;
-            for (const auto& node : subtree) {
-                node->SetDropped(parent->StepDropped, txId);
-                Self->PersistDropStep(db, node->PathId, node->StepDropped, TOperationId(txId, 0));
-                dropped.insert(node->PathId);
-
-                const ui64 version = Max<ui64>();
-                Self->PersistPublishingPath(db, txId, node->PathId, version);
-                Self->Publications[txId].Paths.emplace(
-                    std::make_pair(node->PathId, version), TPathDbRef(Self, node->PathId, "publish path"));
-                Publications[txId].push_back(node->PathId);
+            if (!quarantined && !parent->Dropped()) {
+                // Supersede the cached table description that lists the index as it was
+                ++parent->DirAlterVersion;
+                Self->PersistPathDirAlterVersion(db, parent);
             }
 
-            THashSet<TShardIdx> shards;
-            for (const auto& [shardIdx, shardInfo] : Self->ShardInfos) {
-                if (dropped.contains(shardInfo.PathId)) {
-                    shards.insert(shardIdx);
-                    OnComplete.DeleteShard(shardIdx);
-                }
+            const bool cleanup = !quarantined && !busy && parent->Dropped() && parent->IsTable();
+            if (cleanup) {
+                tablesToClean.insert(parent->PathId);
             }
 
-            YDB_LOG_CRIT_CTX(ctx, "TTxInit: dropped table index without metadata under a dropped table",
+            YDB_LOG_CRIT_CTX(ctx, "TTxInit: table index has no metadata",
                 {"pathId", index->PathId},
                 {"parentPathId", parent->PathId},
-                {"droppedPaths", dropped.size()},
-                {"deletedShards", shards.size()},
+                {"parentDropped", parent->Dropped()},
+                {"underOperation", busy},
+                {"quarantined", quarantined},
+                {"recovered", bloom ? "prefix bloom" : (cleanup ? "drop" : "invalid")},
                 {"schemeshard", Self->TabletID()},
             );
         }
+
+        TablesWithOrphanedIndexes.assign(tablesToClean.begin(), tablesToClean.end());
     }
 
     typedef std::tuple<TPathId, TPathId, TString, TString,
@@ -7166,6 +7235,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             .CdcStreamScans = std::move(cdcStreamScansToResume),
             .TablesToClean = std::move(TablesToClean),
             .TablesWithShadowData = std::move(TablesWithShadowData),
+            .TablesWithOrphanedIndexes = std::move(TablesWithOrphanedIndexes),
             .BlockStoreVolumesToClean = std::move(BlockStoreVolumesToClean),
             .RestoreTablesToUnmark = std::move(RestoreTablesToUnmark),
             .IncrementalBackupIds = std::move(IncrementalBackupsToResume),

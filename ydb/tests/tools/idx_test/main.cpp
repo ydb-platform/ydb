@@ -176,7 +176,7 @@ int main(int argc, char** argv) {
         .StoreTrue(&skipCheck);
     opts.AddLongOption("create_uniform", "Create table with uniform partitioning using given number of shards")
         .Optional().RequiredArgument("SHARD_COUNT").StoreResult(&createUniformTable);
-    opts.AddLongOption("rows", "Number of requests, or transactions in stress mode").Optional()
+    opts.AddLongOption("rows", "Number of requests, or commits and expected key conflicts in stress mode").Optional()
         .StoreResult(&rows);
     opts.AddLongOption("ops", "Operations per transaction (maximum in stress mode, default 4)").Optional()
         .StoreResult(&opsPerTx);

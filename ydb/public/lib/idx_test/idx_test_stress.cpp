@@ -78,7 +78,8 @@ public:
             "No synchronous secondary indexes on " << Table << " and no online index builds requested");
         Stats["initial_sync_indexes"] = Generator->IndexCount();
         // A stop during startup can produce a valid report without a single attempt.
-        for (const auto* name : {"committed", "aborted", "key_conflicts", "dml", "successful_dml",
+        for (const auto* name : {"committed", "key_conflicts", "aborted_attempts", "unknown_commit_attempts",
+                                 "dml", "successful_dml",
                                  "built_indexes", "rejected_unique_builds", "index_build_attempts",
                                  "unique_reuse_transactions", "committed_unique_reuse", "serial_duplicates_transactions",
                                  "committed_serial_duplicates", "serial_duplicates_returning",
@@ -121,6 +122,8 @@ public:
         report["seed"] = Settings.Seed;
         const bool incomplete = Completed < Settings.Transactions || RemainingBuilds != 0;
         Y_ENSURE(Completed == Started && (!incomplete || Stopped), "Unexpected incomplete stress workload");
+        Y_ENSURE(Completed == Stats["committed"] + Stats["key_conflicts"], "Unexpected transaction totals");
+        Stats["attempts"] = Completed;
         Stats["stopped_early"] = incomplete;
         for (const auto& [name, count] : Stats) {
             report[name] = count;
@@ -150,7 +153,7 @@ private:
         size_t Succeeded = 0;
         size_t DuringBuild = 0;
         bool ReusedPk = false;
-        TString UnknownCommitReason;
+        bool UnknownCommit = false;
     };
 
     TStatus Execute(NQuery::TSession& session, const NStress::TTransaction& tx, TAttempt& attempt) {
@@ -175,14 +178,11 @@ private:
         }
         auto commit = transaction.Commit().ExtractValueSync();
         if (commit.GetStatus() == EStatus::CLIENT_RESOURCE_EXHAUSTED) {
-            // gRPC can reject the request or fail to deliver the response. Only
-            // a successful rollback of this same tx proves it did not commit.
-            const auto rollback = transaction.Rollback().ExtractValueSync();
-            if (!rollback.IsSuccess()) {
-                attempt.UnknownCommitReason = TStringBuilder() << "Rollback failed: " << rollback;
-            }
-        } else if (commit.IsTransportError() || commit.GetStatus() == EStatus::UNDETERMINED) {
-            attempt.UnknownCommitReason = "No definitive Commit response";
+            // A rejected Commit can leave a live transaction. Try to release it,
+            // but retry the original request even if its outcome remains unknown.
+            attempt.UnknownCommit = !transaction.Rollback().GetValueSync().IsSuccess();
+        } else {
+            attempt.UnknownCommit = commit.IsTransportError() || commit.GetStatus() == EStatus::UNDETERMINED;
         }
         // Preserve the original status for attempt accounting and SDK backoff.
         return commit;
@@ -199,8 +199,8 @@ private:
         }
         // Count only the submitted prefix, including retries and a failing statement.
         // Input rows describe parameters, not the number of rows affected in the DB.
-        ++stats["attempts"];
         stats["aborted_attempts"] += status.GetStatus() == EStatus::ABORTED;
+        stats["unknown_commit_attempts"] += attempt.UnknownCommit;
         stats["dml"] += attempt.Executed;
         stats["successful_dml"] += attempt.Succeeded;
         stats["dml_started_during_build"] += attempt.DuringBuild;
@@ -267,7 +267,8 @@ private:
                 seed = Settings.Seed + Started++;
                 generator = Generator;
             }
-            // Retry the entire interactive transaction with the same SQL and parameters.
+            // Stress deliberately permits replay after a lost Commit response:
+            // the first write may have succeeded, and the checker verifies the final state.
             const auto tx = generator->Generate(seed);
             TAttempt attempt;
             bool reusedPk = false;
@@ -276,16 +277,11 @@ private:
                 auto result = Execute(session, tx, attempt);
                 RecordAttempt(seed, tx, attempt, result, stats);
                 reusedPk |= attempt.ReusedPk;
-                // Never pass an ambiguous Commit outcome to the idempotent retry loop.
-                if (attempt.UnknownCommitReason) {
-                    ythrow yexception() << "Unknown Commit outcome, refusing to replay: " << attempt.UnknownCommitReason << "\n"
-                        << DescribeTransaction(seed, tx, attempt.Executed, &result) << result.GetIssues().ToString();
-                }
                 return result;
             }, NQuery::TRetryOperationSettings().Idempotent(true));
 
-            const bool aborted = status.GetStatus() == EStatus::ABORTED;
-            if (!status.IsSuccess() && !aborted && !IsKeyConflict(status)) {
+            // Exhausted retries (including ABORTED) must not advance the workload.
+            if (!status.IsSuccess() && !IsKeyConflict(status)) {
                 ythrow yexception() << DescribeTransaction(seed, tx, attempt.Executed, &status) << status.GetIssues().ToString();
             }
 
@@ -296,7 +292,7 @@ private:
             }
             stats["transactions_reusing_pk"] += reusedPk;
             stats["committed_reusing_pk"] += reusedPk && status.IsSuccess();
-            ++stats[status.IsSuccess() ? "committed" : aborted ? "aborted" : "key_conflicts"];
+            ++stats[status.IsSuccess() ? "committed" : "key_conflicts"];
             std::lock_guard guard(Mutex);
             ++Completed;
             if (RemainingBuilds) {

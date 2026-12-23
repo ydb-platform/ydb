@@ -124,9 +124,9 @@ struct TStressSettings {
     ui32 OmitColumn = 30;
 };
 
-// DML and input coverage count submitted requests across attempts, including the
-// failing request. Successful DML may still roll back. Transaction totals count
-// each logical transaction once, irrespective of retries.
+// Only confirmed commits and expected key conflicts count toward Transactions
+// and the report's attempts. DML and input coverage include requests from retries,
+// even if the transaction rolled back or its commit outcome is unknown.
 NJson::TJsonValue RunStress(NYdb::TDriver& driver, const TString& table, const TStressSettings& settings);
 
 // Generate against the current schema without executing any statements.

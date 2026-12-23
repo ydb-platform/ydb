@@ -166,10 +166,14 @@ class WorkloadSecondaryIndex(WorkloadBase):
         stopped = counters.get("stopped_early", 0)
         if stopped and (stopped != 1 or not self.is_stop_requested()):
             raise ValueError(f"Unexpected early stop for {path}")
-        total = counters["committed"] + counters["aborted"] + counters["key_conflicts"]
+        total = counters["committed"] + counters["key_conflicts"]
         requested = self.config.transactions_per_table
-        if total > requested or (total < requested and not stopped):
-            raise ValueError(f"Unexpected idx_test transaction count for {path}: {total}")
+        attempts = counters["attempts"]
+        if attempts != total or total > requested or (total < requested and not stopped):
+            raise ValueError(
+                f"Unexpected idx_test transaction count for {path}: "
+                f"attempts={attempts}, commits and conflicts={total}, requested={requested}, stopped={stopped}"
+            )
         # The checker sees the actual schema. Compare it with the requested
         # schema too, so a missing index cannot silently reduce coverage.
         initial = counters["initial_sync_indexes"]
@@ -185,14 +189,14 @@ class WorkloadSecondaryIndex(WorkloadBase):
         if (built, rejected) not in expected:
             raise ValueError(f"{path}: online={table.online}, built={built}, rejected={rejected}")
 
-        # DML counts include retries. Transaction outcomes count each logical
-        # transaction once, including a failure at commit after successful DML.
+        # Keep retries separate so idx_test_transaction matches the workload limit.
         collector = getattr(self.client, "metrics_collector", None)
         if collector is not None:
             for operation, count, error in (
                 ("idx_test_transaction", counters["committed"], None),
-                ("idx_test_transaction", counters["aborted"], "Aborted"),
                 ("idx_test_transaction", counters["key_conflicts"], "KeyConflict"),
+                ("idx_test_transaction_retry", counters["aborted_attempts"], "Aborted"),
+                ("idx_test_transaction_retry", counters.get("unknown_commit_attempts", 0), "UnknownCommit"),
                 ("idx_test_dml", counters["successful_dml"], None),
                 ("idx_test_dml", counters["dml"] - counters["successful_dml"], "FailedDml"),
             ):

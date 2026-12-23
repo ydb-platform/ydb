@@ -1,15 +1,19 @@
 #include "idx_test_checker.h"
 #include "idx_test_common.h"
 
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/public/api/protos/ydb_value.pb.h>
 #include <ydb/public/lib/yson_value/ydb_yson_value.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/query/client.h>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/scope.h>
 #include <util/generic/yexception.h>
 #include <util/stream/output.h>
 #include <util/string/builder.h>
+#include <util/string/join.h>
 
 using namespace NYdb;
 using namespace NYdb::NTable;
@@ -81,6 +85,10 @@ struct TProjection {
     }
 };
 
+static TString IndexTablePath(const TString& tableName, const TIndexDescription& index) {
+    return tableName + "/" + index.GetIndexName() + "/indexImplTable";
+}
+
 void CheckIndexes(const TString& tableName, const TTableDescription& description,
                   IChecker::EIndexScope scope, const TReadRows& read) {
     auto indexes = description.GetIndexDescriptions();
@@ -118,7 +126,7 @@ void CheckIndexes(const TString& tableName, const TTableDescription& description
     });
 
     for (const auto& index : indexes) {
-        const TString path = tableName + "/" + index.GetIndexName() + "/indexImplTable";
+        const TString path = IndexTablePath(tableName, index);
         TProjection projection;
         projection.Add(index.GetIndexColumns());
         projection.Add(index.GetDataColumns());
@@ -187,51 +195,75 @@ void CheckIndexes(const TString& tableName, const TTableDescription& description
 
 class TChecker : public IChecker {
 public:
-    TChecker(TTableClient&& client, IProgressTracker::TPtr&& progressTracker)
-        : Client_(std::move(client))
+    TChecker(TDriver& driver, IProgressTracker::TPtr&& progressTracker)
+        : Tables_(driver)
+        , Queries_(driver)
         , ProgressTracker_(std::move(progressTracker))
     {}
 
     void Run(const TString& tableName, EIndexScope scope) override {
-        const auto description = DescribeTable(tableName, Client_);
+        const auto description = DescribeTable(tableName, Tables_);
         Y_ENSURE(description, "Unable to load table description for " << tableName);
-        // A failed stream may already have delivered rows. Rebuild all comparison
-        // state on retry, and let consistency failures escape without retrying.
-        NStatusHelpers::ThrowOnError(Client_.RetryOperationSync([&](TSession session) {
+        THashSet<TString> asyncIndexes;
+        if (scope == EIndexScope::All) {
+            for (const auto& index : description->GetIndexDescriptions()) {
+                if (index.GetIndexType() == EIndexType::GlobalAsync) {
+                    asyncIndexes.insert(NDetail::IndexTablePath(tableName, index));
+                }
+            }
+        }
+
+        // A write with a lost Commit response can finish between scans. Retry
+        // the entire comparison on a fresh snapshot, never an individual scan.
+        NStatusHelpers::ThrowOnError(Queries_.RetryQuerySync([&](NQuery::TSession session) -> TStatus {
+            auto begin = session.BeginTransaction(NQuery::TTxSettings::SnapshotRO()).ExtractValueSync();
+            if (!begin.IsSuccess()) {
+                return begin;
+            }
+            auto transaction = begin.GetTransaction();
+            TDeferredOnceFunction rollback([&]() noexcept {
+                try {
+                    transaction.Rollback().GetValueSync();
+                } catch (...) {
+                    // Preserve the original read error or index mismatch.
+                }
+            });
             try {
                 NDetail::CheckIndexes(tableName, *description, scope, [&](const auto& path, const auto& columns, const auto& consume) {
-                    ReadTable(session, path, columns, consume);
+                    ReadTable(transaction, path, columns, consume, asyncIndexes.contains(path));
                 });
-                return TStatus(EStatus::SUCCESS, {});
+                auto commit = transaction.Commit().ExtractValueSync();
+                if (commit.IsSuccess()) {
+                    std::move(rollback).Drop();
+                }
+                return commit;
             } catch (const NStatusHelpers::TYdbErrorException& error) {
                 return error.GetStatus();
             }
-        }, TRetryOperationSettings().Idempotent(true)));
+        }, NQuery::TRetryOperationSettings().Idempotent(true)));
     }
 
 private:
-    void ReadTable(TSession& session, const TString& path, const NDetail::TColumns& columns,
-                   const NDetail::TConsumeRow& consume) {
-        TReadTableSettings settings;
-        for (const auto& column : columns) {
-            settings.AppendColumns(column);
+    static void ReadStream(auto iterator, const auto& consumePart) {
+        NStatusHelpers::ThrowOnError(iterator);
+        for (;;) {
+            auto part = iterator.ReadNext().ExtractValueSync();
+            if (part.EOS()) {
+                return;
+            }
+            NStatusHelpers::ThrowOnError(part);
+            consumePart(part);
         }
+    }
+
+    void ReadTable(const NQuery::TTransaction& transaction, const TString& path, const NDetail::TColumns& columns,
+                   const NDetail::TConsumeRow& consume, bool asyncIndex) {
         if (ProgressTracker_) {
             ProgressTracker_->Start("rows read", "Reading " + path + "...");
         }
-        auto iterator = session.ReadTable(path, settings).ExtractValueSync();
-        NStatusHelpers::ThrowOnError(iterator);
-
         size_t rows = 0;
-        for (;;) {
-            auto part = iterator.ReadNext().GetValueSync();
-            if (!part.IsSuccess()) {
-                if (part.EOS()) {
-                    break;
-                }
-                NStatusHelpers::ThrowOnError(part);
-            }
-            TResultSetParser parser(part.ExtractPart());
+        auto consumeRows = [&](const TResultSet& result) {
+            TResultSetParser parser(result);
             while (parser.TryNextRow()) {
                 NDetail::TRow row;
                 row.reserve(columns.size());
@@ -243,18 +275,46 @@ private:
                     ProgressTracker_->Update(rows++);
                 }
             }
+        };
+        if (asyncIndex) {
+            // Only the standalone checker includes async indexes. KQP allows
+            // only StaleRO for them, so keep their original Table API scan.
+            TReadTableSettings settings;
+            for (const auto& column : columns) {
+                settings.AppendColumns(column);
+            }
+            auto session = Tables_.GetSession().ExtractValueSync();
+            NStatusHelpers::ThrowOnError(session);
+            ReadStream(session.GetSession().ReadTable(path, settings).ExtractValueSync(),
+                [&](const TReadTableResultPart& part) { consumeRows(part.GetPart()); });
+        } else {
+            TVector<TString> projection;
+            for (const auto& column : columns) {
+                projection.push_back(NKikimr::QuoteYqlIdentifier(column));
+            }
+            // The reference scan must never be served by the index being checked.
+            const TString sql = TStringBuilder() << "PRAGMA ydb.OptDisableAutoIndexSelection = \"true\";\n"
+                << "SELECT " << JoinSeq(", ", projection) << " FROM " << NKikimr::QuoteYqlIdentifier(path) << ";";
+            ReadStream(transaction.GetSession().StreamExecuteQuery(sql, NQuery::TTxControl::Tx(transaction)).ExtractValueSync(),
+                [&](const NQuery::TExecuteQueryPart& part) {
+                    if (part.HasResultSet()) {
+                        Y_ENSURE(!part.GetResultSet().Truncated(), "Truncated checker result for " << path);
+                        consumeRows(part.GetResultSet());
+                    }
+                });
         }
         if (ProgressTracker_) {
             ProgressTracker_->Finish("Done.");
         }
     }
 
-    TTableClient Client_;
+    TTableClient Tables_;
+    NQuery::TQueryClient Queries_;
     IProgressTracker::TPtr ProgressTracker_;
 };
 
 IChecker::TPtr CreateChecker(NYdb::TDriver& driver, IProgressTracker::TPtr&& progressTracker) {
-    return std::make_unique<TChecker>(TTableClient(driver), std::move(progressTracker));
+    return std::make_unique<TChecker>(driver, std::move(progressTracker));
 }
 
 } // namespace NIdxTest

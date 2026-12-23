@@ -67,8 +67,8 @@ struct TRBOProviderContext : public TKqpProviderContext {
     virtual bool IsJoinApplicable(
         const std::shared_ptr<IBaseOptimizerNode>& left,
         const std::shared_ptr<IBaseOptimizerNode>& right,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         NKqp::EJoinAlgoType joinAlgo,
         EJoinKind joinKind
     ) override;
@@ -78,8 +78,8 @@ struct TRBOProviderContext : public TKqpProviderContext {
     virtual TOptimizerStatistics ComputeJoinStats(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint = nullptr) const override;

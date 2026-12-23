@@ -4,6 +4,9 @@
 #include <util/generic/string.h>
 #include "kqp_statistics.h"
 
+#include <library/cpp/containers/stack_vector/stack_vec.h>
+#include <library/cpp/iterator/mapped.h>
+
 #include <unordered_map>
 #include <memory>
 #include <map>
@@ -224,6 +227,31 @@ struct TOptimizerHints {
     static TOptimizerHints Parse(const TString&);
 };
 
+// A provider reads the keys of a cut synchronously. They may belong to
+// several graph edges, so gather references without copying column names.
+class TJoinKeyList {
+    static constexpr auto Dereference = [](const TJoinColumn* key) -> const TJoinColumn& { return *key; };
+
+public:
+    TJoinKeyList() = default;
+
+    TJoinKeyList(const TVector<TJoinColumn>& keys Y_LIFETIME_BOUND) {
+        for (const auto& key : keys) {
+            Add(key);
+        }
+    }
+
+    void Add(const TJoinColumn& key) { Keys_.push_back(&key); }
+    bool empty() const { return Keys_.empty(); }
+    size_t size() const { return Keys_.size(); }
+    const TJoinColumn& operator[](size_t i) const { return *Keys_[i]; }
+    auto begin() const { return TMappedIterator(Keys_.begin(), Dereference); }
+    auto end() const { return TMappedIterator(Keys_.end(), Dereference); }
+
+private:
+    TStackVec<const TJoinColumn*, 8> Keys_;
+};
+
 /**
  * This is a temporary structure for KQP provider
  * We will soon be supporting multiple providers and we will need to design
@@ -242,8 +270,8 @@ struct IProviderContext {
     virtual TOptimizerStatistics ComputeJoinStats(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint = nullptr) const = 0;
@@ -251,8 +279,8 @@ struct IProviderContext {
     virtual TOptimizerStatistics ComputeJoinStatsV1(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint,
@@ -262,8 +290,8 @@ struct IProviderContext {
     virtual TOptimizerStatistics ComputeJoinStatsV2(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint,
@@ -274,8 +302,8 @@ struct IProviderContext {
     virtual bool IsJoinApplicable(
         const std::shared_ptr<IBaseOptimizerNode>& left,
         const std::shared_ptr<IBaseOptimizerNode>& right,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind) = 0;
 };
@@ -296,16 +324,16 @@ struct TBaseProviderContext: public IProviderContext {
     bool IsJoinApplicable(
         const std::shared_ptr<IBaseOptimizerNode>& leftStats,
         const std::shared_ptr<IBaseOptimizerNode>& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind) override;
 
     TOptimizerStatistics ComputeJoinStats(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint = nullptr) const override;
@@ -313,8 +341,8 @@ struct TBaseProviderContext: public IProviderContext {
     TOptimizerStatistics ComputeJoinStatsV1(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint,
@@ -324,8 +352,8 @@ struct TBaseProviderContext: public IProviderContext {
     TOptimizerStatistics ComputeJoinStatsV2(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint,

@@ -18,8 +18,8 @@ class TDPHypEnumerator {
     };
 
 public:
-    TDPHypEnumerator(TJoinHypergraph<TNodeSet>& graph, TSink& sink)
-        : Graph_(graph), Sink_(sink), Nodes_(graph.GetNodes().size())
+    TDPHypEnumerator(const TJoinHypergraph<TNodeSet>& graph, TSink& sink)
+        : Sink_(sink), Nodes_(graph.GetNodes().size())
     {
         // Index final endpoints, independent of how the graph was built.
         // A set containing the entire source also contains its least vertex,
@@ -116,10 +116,16 @@ private:
     }
 
     void EmitPair(const TNodeSet& left, const TNodeSet& right) {
-        // The first bridge proves connectivity. Other edges at the same
-        // cut may contribute predicates and distinct physical choices.
-        if (const auto* edge = Graph_.FindEdgeBetween(left, right)) {
-            Sink_.Join(left, right, *edge);
+        // A representative can seed the search before the whole endpoint
+        // is present. Require a real bridge before emitting the pair.
+        for (TSetBitsIt<TNodeSet> bits(right); bits.HasNext();) {
+            const auto& node = Nodes_[bits.Next()];
+            if (Overlaps(node.Simple, left) || AnyOf(node.Complex, [&](const TEdge* edge) {
+                    return edge->Bridges(right, left);
+                })) {
+                Sink_.Join(left, right);
+                return;
+            }
         }
     }
 
@@ -133,7 +139,6 @@ private:
         Subsets(neighbors, [&](const auto& next) { ExpandComplement(left, right | next, excluded | neighbors); });
     }
 
-    const TJoinHypergraph<TNodeSet>& Graph_;
     TSink& Sink_;
     TVector<TNeighborhood> Nodes_;
 };

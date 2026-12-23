@@ -214,8 +214,8 @@ struct TMockProviderContextYT24403 : public TBaseProviderContext {
     bool IsJoinApplicable(
         const std::shared_ptr<IBaseOptimizerNode>&,
         const std::shared_ptr<IBaseOptimizerNode>&,
-        const TVector<TJoinColumn>&,
-        const TVector<TJoinColumn>&,
+        const TJoinKeyList&,
+        const TJoinKeyList&,
         TKqpJoinAlgoType joinAlgo,
         EJoinKind
     ) override {
@@ -226,8 +226,8 @@ struct TMockProviderContextYT24403 : public TBaseProviderContext {
     TKqpOptimizerStatistics ComputeJoinStats(
         const TKqpOptimizerStatistics& leftStats,
         const TKqpOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         TKqpJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint

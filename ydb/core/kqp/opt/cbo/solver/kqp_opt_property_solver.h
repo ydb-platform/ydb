@@ -36,11 +36,16 @@ class TPropertyJoinSolver {
         }
     };
 
+    struct TGroup {
+        TJoinFrontier Plans;
+        TDynBitMap Incident;
+    };
+
     struct TCut {
         TJoinFrontier& Output;
         THints Hints;
         bool Root;
-        TJoinKeyBuffer::TKeys Keys;
+        TJoinKeys Keys;
         std::optional<double> FilterSelectivity;
     };
 
@@ -72,12 +77,26 @@ public:
             Root_.set(i);
             const auto& leaf = Graph_.GetNodes()[i].RelationOptimizerNode;
             GetHints(set).Apply(leaf->Stats);
-            Memo_[set].Seed(leaf);
+            Memo_[set].Plans.Seed(leaf);
+        }
+        // One bit per predicate. A cut only needs edges touching both
+        // inputs. The full eligibility check still belongs to TJoinCut.
+        const auto& edges = Graph_.GetEdges();
+        for (size_t i = 0; i < edges.size(); ++i) {
+            const auto& e = edges[i];
+            if (e.IsReversed) {
+                continue;
+            }
+            for (TSetBitsIt<TNodeSet> bits(e.Left | e.Right); bits.HasNext();) {
+                TNodeSet leaf;
+                leaf.set(bits.Next());
+                Memo_.at(leaf).Incident.Set(i);
+            }
         }
 
         TDPHypEnumerator(Graph_, *this).Enumerate();
         Y_ENSURE(Contains(Root_), "No complete join plan");
-        return std::static_pointer_cast<TJoinOptimizerNodeInternal>(Memo_.at(Root_).OnlyPlan());
+        return std::static_pointer_cast<TJoinOptimizerNodeInternal>(Memo_.at(Root_).Plans.OnlyPlan());
     }
 
 private:
@@ -89,8 +108,8 @@ private:
     }
 
     bool Contains(const TNodeSet& set) const {
-        const auto* plans = Memo_.FindPtr(set);
-        return plans && !plans->Empty();
+        const auto* group = Memo_.FindPtr(set);
+        return group && !group->Plans.Empty();
     }
 
     void CheckTimeout() {
@@ -99,19 +118,25 @@ private:
         }
     }
 
-    void Join(const TNodeSet& a, const TNodeSet& b, const TEdge&) {
+    void Join(const TNodeSet& a, const TNodeSet& b) {
         CheckTimeout();
-        const TJoinCut inputs(Graph_, a, b);
+        const auto& first = Memo_.at(a);
+        const auto& second = Memo_.at(b);
+        const TJoinCut inputs(Graph_, a, b, first.Incident, second.Incident);
         if (!inputs.Forward && !inputs.Reverse) {
             return;
         }
         const auto set = a | b;
-        const TCut cut{Memo_[set], GetHints(set), set == Root_, Keys_.Collect(inputs), inputs.FilterSelectivity(Graph_)};
+        auto& output = Memo_[set];
+        if (output.Plans.Empty()) {
+            output.Incident = first.Incident | second.Incident;
+        }
+        const TCut cut{output.Plans, GetHints(set), set == Root_, TJoinKeys(inputs), inputs.FilterSelectivity(Graph_)};
         const bool flip = !inputs.Forward || (inputs.Reverse && inputs.Edges.front()->IsReversed);
         const auto forward = inputs.Orient(flip);
         const auto reverse = inputs.Orient(!flip);
-        const auto& left = Memo_.at(forward.Left());
-        const auto& right = Memo_.at(forward.Right());
+        const auto& left = flip ? second.Plans : first.Plans;
+        const auto& right = flip ? first.Plans : second.Plans;
 
         auto consider = [&](EJoinAlgoType algo, bool forced = false, bool commute = true) {
             TryAlgorithm(cut, left, right, forward, algo, forced);
@@ -163,7 +188,7 @@ private:
                     return;
                 }
                 auto cost = [&](const TJoinActions& actions) {
-                    Cost(cut, lhs, rhs, edge, {lhsKeys, rhsKeys}, algo, actions, rules...);
+                    Cost(cut, lhs, rhs, edge, lhsKeys, rhsKeys, algo, actions, rules...);
                 };
                 TJoinActions{.Alternative = alternative}.ForEach(lhs->Stats, rhs->Stats, cost, rules...);
             };
@@ -173,12 +198,13 @@ private:
 
     template <class... TRules>
     Y_FORCE_INLINE void Cost(const TCut& cut, const TJoinPlan& lhs, const TJoinPlan& rhs, const TEdge& edge,
-              TJoinKeyBuffer::TKeys keys, EJoinAlgoType algo, const TJoinActions& actions, const TRules&... rules) {
+              const TJoinKeyList& leftKeys, const TJoinKeyList& rightKeys, EJoinAlgoType algo,
+              const TJoinActions& actions, const TRules&... rules) {
         if constexpr (sizeof...(rules) != 0) {
             CheckTimeout();
         }
         const auto filter = cut.FilterSelectivity;
-        auto stats = Provider_.ComputeJoinStatsV2(lhs->Stats, rhs->Stats, keys.Left, keys.Right,
+        auto stats = Provider_.ComputeJoinStatsV2(lhs->Stats, rhs->Stats, leftKeys, rightKeys,
             algo, edge.JoinKind, filter ? nullptr : cut.Hints.Rows, actions.ShuffleLeft.has_value(),
             actions.ShuffleRight.has_value(), filter ? nullptr : cut.Hints.Bytes);
         (rules.Deliver(stats, lhs->Stats, rhs->Stats, actions), ...);
@@ -224,8 +250,7 @@ private:
     IProviderContext& Provider_;
     std::chrono::milliseconds Timeout_;
     std::tuple<TProperties...> Properties_;
-    TJoinKeyBuffer Keys_;
-    THashMap<TNodeSet, TJoinFrontier, std::hash<TNodeSet>> Memo_;
+    THashMap<TNodeSet, TGroup, std::hash<TNodeSet>> Memo_;
     THashMap<TNodeSet, THints, std::hash<TNodeSet>> Hints_;
     TNodeSet Root_;
     TClock::time_point Deadline_;

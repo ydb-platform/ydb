@@ -103,7 +103,7 @@ bool IsSharedRelNode(const std::shared_ptr<IBaseOptimizerNode>& node) {
 }
 
 // The key of the lookup cost of a target: the right join keys name the right relation and its columns
-TString MakeLookupCostKey(const TVector<TJoinColumn>& rightJoinKeys, EJoinKind joinKind) {
+TString MakeLookupCostKey(const TJoinKeyList& rightJoinKeys, EJoinKind joinKind) {
     TVector<TString> keys;
     keys.reserve(rightJoinKeys.size());
 
@@ -121,7 +121,7 @@ TString MakeLookupCostKey(const TVector<TJoinColumn>& rightJoinKeys, EJoinKind j
 }
 
 // costPerLeftRow is set when the target is chosen by cost
-bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& node, const TVector<TJoinColumn>& joinColumns, EJoinKind joinKind,
+bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& node, const TJoinKeyList& joinColumns, EJoinKind joinKind,
     const NOpt::TRBOProviderContext& ctx, const TColumnLineage& lineage, std::optional<double>& costPerLeftRow) {
     auto rel = std::static_pointer_cast<TRBORelOptimizerNode>(node);
 
@@ -233,8 +233,8 @@ bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& no
 
 bool IsLookupJoinApplicable(std::shared_ptr<IBaseOptimizerNode> left,
     std::shared_ptr<IBaseOptimizerNode> right,
-    const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys,
+    const TJoinKeyList& leftJoinKeys,
+    const TJoinKeyList& rightJoinKeys,
     EJoinKind joinKind,
     NOpt::TRBOProviderContext& ctx,
     const TColumnLineage& lineage,
@@ -278,8 +278,8 @@ namespace {
 
 // The rewrite rule builds a lookup join only of these kinds, over keys without IS NOT DISTINCT FROM, and only for data
 // and generic queries with stream lookup joins. A lookup join the CBO chose otherwise would run as a shuffle join.
-bool IsLookupJoinRewritable(const TKqpOptimizeContext& kqpCtx, const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys, EJoinKind joinKind) {
+bool IsLookupJoinRewritable(const TKqpOptimizeContext& kqpCtx, const TJoinKeyList& leftJoinKeys,
+    const TJoinKeyList& rightJoinKeys, EJoinKind joinKind) {
     if (joinKind != EJoinKind::InnerJoin && joinKind != EJoinKind::LeftJoin && joinKind != EJoinKind::LeftSemi
         && joinKind != EJoinKind::LeftOnly) {
         return false;
@@ -299,8 +299,8 @@ bool IsLookupJoinRewritable(const TKqpOptimizeContext& kqpCtx, const TVector<TJo
 
 bool TRBOProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerNode>& left,
     const std::shared_ptr<IBaseOptimizerNode>& right,
-    const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys,
+    const TJoinKeyList& leftJoinKeys,
+    const TJoinKeyList& rightJoinKeys,
     EJoinAlgoType joinAlgo,
     EJoinKind joinKind) {
 
@@ -349,8 +349,8 @@ bool TRBOProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerN
 TOptimizerStatistics TRBOProviderContext::ComputeJoinStats(
     const TOptimizerStatistics& leftStats,
     const TOptimizerStatistics& rightStats,
-    const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys,
+    const TJoinKeyList& leftJoinKeys,
+    const TJoinKeyList& rightJoinKeys,
     EJoinAlgoType joinAlgo,
     EJoinKind joinKind,
     TCardinalityHints::TCardinalityHint* maybeHint) const {

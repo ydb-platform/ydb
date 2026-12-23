@@ -181,7 +181,7 @@
 #endif
 
 #ifdef HAVE_EVP_PKEY_GET_PARAMS
-#error #include <openssl/core_names.h>
+#include <openssl/core_names.h>
 #define DECLARE_PKEY_PARAM_BIGNUM(name) BIGNUM *name = NULL
 #define FREE_PKEY_PARAM_BIGNUM(name) BN_clear_free(name)
 #else

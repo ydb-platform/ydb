@@ -199,7 +199,6 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvYdbProxy::TEvDescribeTableResponse, Handle);
             hFunc(TEvYdbProxy::TEvDescribeTopicResponse, Handle);
-            hFunc(TEvents::TEvWakeup, Handle);
         default:
             return StateBase(ev);
         }
@@ -438,7 +437,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
     void OnTxIdAllocated() {
         if (SwitchoverTx.HasAlterTable()) {
-            ExecuteSchemeTx(SwitchoverTx);
+            ExecuteSchemeTx(SwitchoverTx, Owner);
         } else if (InitialScan || CreatePlaceholder) {
             CreateDst();
         } else {
@@ -447,7 +446,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     }
 
     void CreateDst() {
-        ExecuteSchemeTx(TxBody);
+        ExecuteSchemeTx(TxBody, Owner);
     }
 
     void PrepareSwitchover(const NKikimrScheme::TEvDescribeSchemeResult& desc) {
@@ -537,7 +536,6 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             {"actorState", "StateDescribeDstPath"});
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvSchemeShard::TEvDescribeSchemeResult, Handle);
-            hFunc(TEvents::TEvWakeup, Handle);
         default:
             return StateBase(ev);
         }
@@ -1111,6 +1109,7 @@ public:
             hFunc(TEvPipeCache::TEvDeliveryProblem, Handle);
             hFunc(TEvents::TEvUndelivered, Handle);
             hFunc(TEvPrivate::TEvUpdateYdbProxy, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
         }
     }

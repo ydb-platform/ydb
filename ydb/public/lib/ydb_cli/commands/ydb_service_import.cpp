@@ -277,24 +277,26 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
 
             THashSet<TString> leaves;
             for (const auto& [key, marker] : objects) {
-                // A table owns its index implementation tables and other internal
-                // objects. A directory can have independently restorable children.
-                TStringBuf parent(key);
-                bool insideObject = false;
-                while (parent) {
-                    parent.RNextTok('/');
-                    if (leaves.contains(TString(parent))) {
-                        insideObject = true;
-                        break;
-                    }
-                }
-                if (insideObject) {
+                // Preserve the legacy <table>/<index>/<implementation> rule.
+                // A physical prefix can contain independent exports one level apart.
+                TStringBuf grandparent(key);
+                grandparent.RNextTok('/');
+                grandparent.RNextTok('/');
+                if (leaves.contains(TString(grandparent))) {
                     continue;
                 }
                 const auto* root = mappedRoots.FindPtr(key);
                 const auto& logical = root ? *root : key;
                 const bool excluded = IsExcluded(key.c_str(), ExclusionPatterns)
                     || (root && IsExcluded(root->c_str(), ExclusionPatterns));
+                if (root) {
+                    // A subsequent export can leave an obsolete root in S3.
+                    // Only the current mapping may assign it to the destination.
+                    const TString mappingKey = (*root ? *root + "/" : TString{}) + "SchemaMapping/mapping.json";
+                    if (excluded || !s3Client->HasMappedRoot(mappingKey)) {
+                        continue;
+                    }
+                }
                 // A stale scheme.pb may survive when a directory replaces a table.
                 // Match SchemeShard's metadata-first decision before pruning children.
                 // Ordinary leaf tables require no additional S3 reads.

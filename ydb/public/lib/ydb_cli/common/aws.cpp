@@ -105,6 +105,21 @@ public:
     }
 
     bool IsDirectoryBackup(const TString& metadataKey) override {
+        const auto metadata = ReadJson(metadataKey);
+        return metadata.Has("object_type") && metadata["object_type"].GetStringSafe() == "directory";
+    }
+
+    bool HasMappedRoot(const TString& mappingKey) override {
+        const auto mapping = ReadJson(mappingKey);
+        const auto& objects = mapping["exportedObjects"];
+        if (!objects.IsMap()) {
+            throw TMisuseException() << "Invalid backup mapping in " << mappingKey;
+        }
+        return objects.Has("") && objects[""]["exportPrefix"].GetStringSafe() == "SchemaMapping/root";
+    }
+
+private:
+    NJson::TJsonValue ReadJson(const TString& metadataKey) {
         const auto result = Client->GetObject(Aws::S3::Model::GetObjectRequest().WithBucket(Bucket).WithKey(metadataKey));
         if (!result.IsSuccess()) {
             throw TMisuseException() << "Cannot read " << metadataKey << ": " << result.GetError().GetMessage();
@@ -115,10 +130,9 @@ public:
         if (!NJson::ReadJsonTree(TString(body.str()), &metadata)) {
             throw TMisuseException() << "Invalid backup metadata in " << metadataKey;
         }
-        return metadata.Has("object_type") && metadata["object_type"].GetStringSafe() == "directory";
+        return metadata;
     }
 
-private:
     std::unique_ptr<Aws::S3::S3Client> Client;
     const TString Bucket;
 };

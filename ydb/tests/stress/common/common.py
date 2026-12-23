@@ -7,13 +7,21 @@ import time
 import logging
 from typing import Optional
 
-from .instrumented_pools import worker_stop
+from .instrumented_pools import maybe_extended_retry_settings, worker_stop
 
 ydb.interceptor.monkey_patch_event_handler()
 
 logger = logging.getLogger(__name__)
 
 _WORKER_SHUTDOWN_TIMEOUT = 90
+
+
+def idempotent_ddl_retry_settings():
+    # Explicit settings bypass the pool's policy selection. Start with the
+    # current worker's policy so we keep its stop callback and backoff.
+    settings = maybe_extended_retry_settings() or ydb.RetrySettings()
+    settings.idempotent = True
+    return settings
 
 
 def drop_table_if_exists(path, execute):
@@ -53,13 +61,17 @@ class YdbClient:
                 raise e
         else:
             if is_ddl:
-                return self.session_pool.retry_operation_sync(lambda session: session.execute_scheme(statement))
+                return self.session_pool.retry_operation_sync(
+                    lambda session: session.execute_scheme(statement), retry_settings=retry_settings
+                )
             else:
                 return self.session_pool.retry_operation_sync(lambda session: session.transaction().execute(statement, parameters=parameters, commit_tx=True))
 
     def drop_table(self, path_to_table):
         if self.use_query_service:
-            drop_table_if_exists(path_to_table, lambda sql: self.query(sql, is_ddl=True, log_error=False))
+            drop_table_if_exists(path_to_table, lambda sql: self.query(
+                sql, is_ddl=True, retry_settings=idempotent_ddl_retry_settings(), log_error=False
+            ))
         else:
             self.session_pool.retry_operation_sync(lambda session: session.drop_table(path_to_table))
 

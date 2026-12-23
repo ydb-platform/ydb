@@ -2,13 +2,17 @@ import json
 import subprocess
 import threading
 from collections import Counter
+from contextlib import nullcontext
 from itertools import islice
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
+import ydb
 
 from ydb.tests.stress.common.common import run_thread_workloads
+from ydb.tests.stress.common.instrumented_client import InstrumentedYdbClient
+from ydb.tests.stress.common.instrumented_pools import EXTENDED_RETRIES_ENV, worker_stop
 from ydb.tests.stress.common.publish_metrics import MetricsCollector, MetricsPublisher
 from ydb.tests.stress.oltp_workload.workload import WorkloadRunner
 from ydb.tests.stress.oltp_workload.workload.type import secondary_index
@@ -94,8 +98,10 @@ def test_generated_schemas():
     index_widths = Counter()
     index_counts = Counter()
     samples = 3000
+    config = secondary_index.WorkloadConfig()
+    assert config.online_probability == 0.20
     for seed in range(samples):
-        table = generate_table(seed, online_probability=0.20)
+        table = generate_table(seed, online_probability=config.online_probability)
         coverage = table.coverage()
         stats.update(coverage)
         index_counts[len(table.indexes)] += 1
@@ -259,6 +265,66 @@ def _report(table, seed, *, committed=2):
         "built_indexes": int(table.online), "rejected_unique_builds": int(table.online),
         "dml": 9, "successful_dml": 7,
     }
+
+
+@pytest.mark.parametrize("extended", ["0", "1"])
+def test_undetermined_create_and_drop(monkeypatch, extended):
+    monkeypatch.setenv(EXTENDED_RETRIES_ENV, extended)
+    with patch.object(ydb, "Driver"):
+        client = InstrumentedYdbClient("localhost:2135", "/Root", use_query_service=True, enable_metrics=False)
+    stop = threading.Event()
+    config = secondary_index.WorkloadConfig(transactions_per_table=4)
+    workload = secondary_index.WorkloadSecondaryIndex(client, "test", stop, config, seed=42)
+    schema_seed, dml_seed = workload.table_seeds("t")
+    table = generate_table(schema_seed)
+    path = workload.get_table_path("t")
+
+    def finish(command, stop, stop_file, log, timeout, on_started):
+        on_started()
+        Path(command[command.index("--json") + 1]).write_text(json.dumps(_report(table, dml_seed)))
+        return 0
+
+    # Keep the SDK retry loop and replace only the remote session and idx_test process.
+    session = Mock()
+    session.execute.side_effect = [ydb.issues.Undetermined("CREATE"), [], ydb.issues.Undetermined("DROP"), []]
+    monkeypatch.setattr(client.session_pool, "checkout", lambda timeout: nullcontext(session))
+    monkeypatch.setattr(secondary_index, "_run_process", finish)
+    token = worker_stop.set(stop)
+    try:
+        with patch.object(ydb.BackoffSettings, "calc_timeout", return_value=0):
+            workload.run_for_table("t", "idx_test")
+            create = table.create_sql(path)
+            assert create.startswith("CREATE TABLE IF NOT EXISTS")
+            assert [call.args[0] for call in session.execute.call_args_list] == [
+                create, create, f"DROP TABLE IF EXISTS `{path}`", f"DROP TABLE IF EXISTS `{path}`",
+            ]
+            assert workload.stats["tables"] == 1
+            assert not workload._pending_drops
+            if extended == "1":
+                stop.set()
+                session.execute.side_effect = [ydb.issues.Undetermined("stopped"), []]
+                with pytest.raises(ydb.issues.Undetermined, match="stopped"):
+                    client.drop_table(path)
+    finally:
+        worker_stop.reset(token)
+        client.close()
+
+
+def test_undetermined_cleanup_drop():
+    client = Mock(metrics_collector=None)
+    workload = secondary_index.WorkloadSecondaryIndex(client, "test", threading.Event())
+    path = "/Root/test/secondary_index/t"
+    workload._pending_drops.add(path)
+    session = client.driver.table_client.session.return_value.create.return_value
+    session.execute_scheme.side_effect = [ydb.issues.Undetermined("DROP"), None]
+    with patch.object(secondary_index, "time") as clock, patch.object(ydb.BackoffSettings, "calc_timeout", return_value=0):
+        clock.monotonic.side_effect = range(7)
+        workload.drop_remaining_tables()
+    first, second = session.execute_scheme.call_args_list
+    assert first.args == second.args == (f"DROP TABLE IF EXISTS `{path}`",)
+    assert 0 < second.kwargs["settings"].timeout < first.kwargs["settings"].timeout <= secondary_index._DROP_TIMEOUT
+    assert session.delete.call_count == 2
+    assert not workload._pending_drops
 
 
 @pytest.mark.parametrize("report_state", ["complete", "stopped", "truncated", "missing"])

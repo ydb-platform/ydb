@@ -20,8 +20,12 @@ from typing import Optional
 import ydb
 from library.python import resource
 
-from ydb.tests.stress.common.common import _WORKER_SHUTDOWN_TIMEOUT, WorkloadBase, drop_table_if_exists
-from ydb.tests.stress.oltp_workload.workload.type.secondary_index_schema import generate_table, schema_schedule
+from ydb.tests.stress.common.common import (
+    _WORKER_SHUTDOWN_TIMEOUT, WorkloadBase, drop_table_if_exists, idempotent_ddl_retry_settings,
+)
+from ydb.tests.stress.oltp_workload.workload.type.secondary_index_schema import (
+    DEFAULT_ONLINE_PROBABILITY, generate_table, schema_schedule,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +44,7 @@ class WorkloadConfig:
     transactions_per_table: int = 512
     idx_test_path: Optional[str] = None
     timeout_seconds: int = 600
-    online_probability: float = 0.0
+    online_probability: float = DEFAULT_ONLINE_PROBABILITY
     disable_unique: bool = False
 
     def __post_init__(self):
@@ -131,7 +135,7 @@ class WorkloadSecondaryIndex(WorkloadBase):
             return
         # Reserve one second for SDK backoff across the three attempts.
         deadline = time.monotonic() + _DROP_TIMEOUT - 1
-        retries = ydb.RetrySettings(max_retries=2, backoff_slot_duration=0.1)
+        retries = ydb.RetrySettings(max_retries=2, backoff_slot_duration=0.1, idempotent=True)
 
         def settings():
             remaining = deadline - time.monotonic()
@@ -275,7 +279,7 @@ class WorkloadSecondaryIndex(WorkloadBase):
             try:
                 with self._stats_lock:
                     self._pending_drops.add(path)
-                self.client.query(ddl, is_ddl=True)
+                self.client.query(ddl, is_ddl=True, retry_settings=idempotent_ddl_retry_settings())
                 if self.is_stop_requested():
                     return
                 try:

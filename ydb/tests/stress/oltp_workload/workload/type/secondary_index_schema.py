@@ -5,6 +5,8 @@ from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass
 
+DEFAULT_ONLINE_PROBABILITY = 0.20
+
 _TYPES = ("Uint32", "Uint64", "Int32", "Int64", "Uint8", "Bool", "Int8", "String", "Utf8")
 _INDEX_COUNTS = (1, 2, 3, 8, 16)
 _SERIAL_PROBABILITY = 0.30
@@ -193,7 +195,7 @@ def _index(rng, pk_size, available, unique, *, key=None, cover=None, reuse=False
     return IndexInfo(columns, data, unique)
 
 
-def generate_table(seed, fixed_schema=None, *, online_probability=0.0, disable_unique=False):
+def generate_table(seed, fixed_schema=None, *, online_probability=DEFAULT_ONLINE_PROBABILITY, disable_unique=False):
     rng = random.Random(seed)
     table = deepcopy(FIXED_SCHEMAS[fixed_schema]) if fixed_schema is not None else _random_table(rng)
     table.online = rng.random() < online_probability

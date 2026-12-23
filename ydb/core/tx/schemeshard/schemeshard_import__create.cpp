@@ -731,9 +731,6 @@ private:
         tx.SetInternal(true);
         tx.MutableDrop()->SetName(path.LeafName());
         tx.MutableDrop()->SetId(item.DstPathId.LocalPathId);
-        if (item.ValidatedTableColumns) {
-            AddImportDatabaseCondition(tx, importInfo.DomainPathId);
-        }
         item.SubState = ESubState::Proposed;
         Send(Self->SelfId(), std::move(propose));
         return true;
@@ -2034,9 +2031,7 @@ private:
             return CancelAndPersist(db, importInfo, msg.ItemIdx, msg.Error, "cannot get scheme");
         }
 
-        if (item.Table && !IsColumnTable(item) && !item.ValidatedTableColumns
-            && HasColumnExpressions(item.Table->columns()))
-        {
+        if (item.Table && !IsColumnTable(item) && HasColumnExpressions(item.Table->columns())) {
             if (!IsImportDatabaseAvailable(*Self, importInfo->DomainPathId)) {
                 return CancelAndPersist(db, importInfo, msg.ItemIdx,
                     "Import database no longer exists", "cannot validate column expressions");
@@ -2144,6 +2139,10 @@ private:
                 TString error;
                 if (!ValidateImportDstPath(item.DstPathName, Self, error) || !path->IsTable()) {
                     return CancelAndPersist(db, importInfo, itemIdx, error, "invalid destination");
+                }
+                if (item.ValidatedTableColumns && path.GetPathIdForDomain() != importInfo->DomainPathId) {
+                    return CancelAndPersist(db, importInfo, itemIdx,
+                        "Import destination is outside the validated database", "invalid destination");
                 }
                 for (const auto& [id, other] : Self->Imports) {
                     if (id == importInfo->Id || other->IsFinished()) {

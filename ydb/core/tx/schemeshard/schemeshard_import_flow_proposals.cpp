@@ -34,12 +34,6 @@ bool IsImportDatabaseAvailable(const TSchemeShard& schemeShard, TPathId database
     return path && !(*path)->Dropped() && !(*path)->PlannedToDrop();
 }
 
-void AddImportDatabaseCondition(NKikimrSchemeOp::TModifyScheme& scheme, TPathId databaseId) {
-    auto& condition = *scheme.AddApplyIf();
-    condition.SetPathOwnerId(databaseId.OwnerId);
-    condition.SetPathId(databaseId.LocalPathId);
-}
-
 NKikimrCompaction::TCompactionPolicy GetIndexImplTableCompactionPolicy(
     const NKikimrSchemeOp::TPartitionConfig& basePartitionConfig)
 {
@@ -344,12 +338,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
         }
     } else {
         if (item.ValidatedTableColumns) {
-            const auto dst = TPath::Resolve(item.DstPathName, ss).FirstExistedParent();
-            if (!dst.IsResolved() || dst.GetPathIdForDomain() != importInfo.DomainPathId) {
-                error = "Import destination is outside the validated database";
-                return nullptr;
-            }
-            AddImportDatabaseCondition(modifyScheme, importInfo.DomainPathId);
+            auto& condition = *modifyScheme.AddApplyIf();
+            condition.SetPathOwnerId(importInfo.DomainPathId.OwnerId);
+            condition.SetPathId(importInfo.DomainPathId.LocalPathId);
         }
 
         auto& indexedTable = *modifyScheme.MutableCreateIndexedTable();

@@ -280,8 +280,7 @@ private:
             if (failure->Kind == TValidationClient::EFailure::MissingResult) {
                 return Finish(Ydb::StatusIds::INTERNAL_ERROR, "KQP returned no column expression validation result");
             }
-            const auto error = failure->Kind == TValidationClient::EFailure::EmptyBoard
-                ? TString("No KQP node found for import database") : failure->GetErrorMessage();
+            const auto error = failure->GetErrorMessage();
             if (!NKqp::IsRetryableColumnExpressionValidationStatus(failure->Status)) {
                 return Finish(failure->Status, error);
             }

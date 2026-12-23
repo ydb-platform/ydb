@@ -11099,17 +11099,16 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         auto deletion = ctx.WaitPDiskRequest<NPDisk::TEvLog>(disk);
         SendToDDisk(ctx, disk.ServiceId, MakeWrite(survivor, 1, 0, MakeData('B', BlockSize)).release());
         auto second = ctx.CollectAllocationTraffic(disk, false, 1);
-        ctx.ReplyRawWriteOk(disk, *second.DataWrites[0]);
         ctx.ReplyLog(disk, *deletion);
         // Use the actor response as a barrier without consuming a log request.
         SendToDDisk(ctx, disk.ServiceId, new NDDisk::TEvRead(removed, {0, 0, BlockSize}, {true}));
-        auto read = ctx.Runtime.WaitForEdgeActorEvent({ctx.Edge});
-        UNIT_ASSERT_VALUES_EQUAL(read->GetTypeRewrite(), NDDisk::TEvReadResult::EventType);
-        UNIT_ASSERT(read->Get<NDDisk::TEvReadResult>()->Record.GetStatus() == TReplyStatus::BUSY);
+        AssertStatus(ctx.WaitPDiskRequests<NDDisk::TEvReadResult>({ctx.Edge, disk.PDiskEdge}), TReplyStatus::BUSY);
         ctx.DrainReadyPDiskTraffic(disk, [&](auto& ev) {
             UNIT_ASSERT_VALUES_UNEQUAL(ev->GetTypeRewrite(), NPDisk::TEvLog::EventType);
             return ctx.TryAutoServeIntegrityTraffic<TEvents::TEvWakeup>(*ev);
         });
+        // Hold the unrelated data write so its client reply cannot race the
+        // log request. Only its allocation log must gate the snapshot.
         ctx.ReplyLog(disk, *second.Increment);
         auto reclaim = ctx.WaitPDiskRequest<NPDisk::TEvLog>(disk);
         UNIT_ASSERT_VALUES_EQUAL(reclaim->Get()->CommitRecord.DeleteChunks.size(), 1);
@@ -11119,6 +11118,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         const auto& remaining = snapshot.GetSnapshot().GetTabletRecords(0);
         UNIT_ASSERT_VALUES_EQUAL(remaining.ChunkRefsSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(remaining.GetChunkRefs(0).GetDirectBlockGroupIndex(), 1);
+        ctx.ReplyRawWriteOk(disk, *second.DataWrites[0]);
         AssertStatus(WaitFromDDisk<NDDisk::TEvWriteResult>(ctx), TReplyStatus::OK);
         ctx.ReplyLog(disk, *reclaim);
         AssertStatus(WaitFromDDisk<NDDisk::TEvDeleteDirectBlockGroupChunksResult>(ctx), TReplyStatus::OK);

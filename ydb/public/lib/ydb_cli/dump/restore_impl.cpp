@@ -1549,7 +1549,11 @@ TRestoreResult TRestoreClient::CheckSecretExistence(const TString& secretName, c
 TRestoreResult TRestoreClient::CheckSecretsAndRewriteTheirPathsIfNeeded(TString& query, const TString& dbRestoreRoot,
     const TFsPath& fsPath, const TLog* log, NQuery::TQueryClient& queryClient)
 {
-    auto secretSettings = GetSecretSettings(query);
+    NYql::TIssues issues;
+    auto secretSettings = GetSecretSettings(query, issues);
+    if (!issues.Empty()) {
+        return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
+    }
     TString restoreDatabase = NormalizePath(TString(DriverConfig.GetDatabase()));
     if (!restoreDatabase.StartsWith('/')
         && AnyOf(secretSettings, [](const auto& setting) { return setting.Name == "INITIAL_TOKEN_SECRET_PATH"; }))
@@ -1570,7 +1574,6 @@ TRestoreResult TRestoreClient::CheckSecretsAndRewriteTheirPathsIfNeeded(TString&
             return Result<TRestoreResult>(fsPath.GetPath(), std::move(result));
         }
     }
-    NYql::TIssues issues;
     if (!RewriteQuerySecrets(query, secretSettings, issues)) {
         return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
     }

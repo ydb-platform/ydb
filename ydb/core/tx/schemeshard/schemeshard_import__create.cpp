@@ -2072,7 +2072,9 @@ private:
                     return CancelAndPersist(db, importInfo, msg.ItemIdx,
                         TStringBuilder() << "Expected a directory at " << item.DstPathName, "invalid destination");
                 }
-                if (!dst.IsUnderOperation()) {
+                // The database root can never be created by MkDir. Its own
+                // attribute changes do not affect reuse of the existing path.
+                if (dst->PathId == importInfo->DomainPathId || !dst.IsUnderOperation()) {
                     item.State = EState::Done;
                     UpdateItemDstPathId(db, *importInfo, msg.ItemIdx);
                 }

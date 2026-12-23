@@ -4221,7 +4221,7 @@ partitioning_settings {
         TestDescribeResult(DescribePath(runtime, "/MyRoot/Free"), {NLs::PathNotExist});
     }
 
-    Y_UNIT_TEST(ImportEmptyDirectoriesReusesConcurrentMkdirAfterReboot) {
+    Y_UNIT_TEST_TWIN(ImportEmptyDirectoriesReusesExistingPaths, AlterRoot) {
         auto& env = Env();
         auto& runtime = Runtime();
         runtime.GetAppData().FeatureFlags.SetEnableDirectoryExport(true);
@@ -4237,6 +4237,30 @@ partitioning_settings {
         )", S3Port()));
         env.TestWaitNotification(runtime, 101);
         TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        if (AlterRoot) {
+            TBlockEvents<NKikimr::TEvTxProcessing::TEvPlanStep> plans(runtime, [](const auto& ev) {
+                for (const auto& tx : ev->Get()->Record.GetTransactions()) {
+                    if (tx.GetTxId() == 102) {
+                        return true;
+                    }
+                }
+                return false;
+            });
+            TestUserAttrs(runtime, 102, "", "MyRoot", AlterUserAttrs({{"team", "local"}}));
+            runtime.WaitFor("root alteration proposed", [&] { return !plans.empty(); });
+            TestImport(runtime, 103, "/MyRoot", Sprintf(R"(
+                ImportFromS3Settings {
+                    endpoint: "localhost:%d" scheme: HTTP
+                    items { source_prefix: "backup" destination_path: "/MyRoot" }
+                }
+            )", S3Port()));
+            env.TestWaitNotification(runtime, 103);
+            TestGetImport(runtime, 103, "/MyRoot", Ydb::StatusIds::SUCCESS);
+            plans.Stop().Unblock();
+            env.TestWaitNotification(runtime, 102);
+            return;
+        }
 
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> mkdir(runtime, [](const auto& ev) {
             const auto& record = ev->Get()->Record;

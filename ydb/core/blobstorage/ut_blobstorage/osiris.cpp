@@ -492,6 +492,62 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
         }
         UNIT_ASSERT_C(replicated, "Realm must complete replication; realm# " << realm);
     };
+    if (scenario == EMirror3dcDisconnectionScenario::DelayedConfigCommit) {
+        using TEv = TEvBlobStorage;
+        auto disk = originalInfo->GetVDiskInSubgroup(0, blobId.Hash());
+        const auto service = originalInfo->GetActorId(originalInfo->GetOrderNumber(disk));
+        const auto node = service.NodeId();
+        const TLogoBlobID part(blobId, 1);
+        auto groupFilter = env.Runtime->FilterFunction;
+        std::vector<std::unique_ptr<IEventHandle>> commits;
+        bool hold = true;
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
+            if (hold && dst == node && event->GetTypeRewrite() == TEv::EvCommitVDiskMetadataDone
+                    && event->Cookie == originalGroup.GetGroupGeneration() + revision) {
+                commits.push_back(std::move(event));
+                return false;
+            }
+            return groupFilter(dst, event);
+        };
+        auto readiness = [&] {
+            auto edge = env.Runtime->AllocateEdgeActor(node);
+            auto request = std::make_unique<TEv::TEvVCheckReadiness>(false);
+            VDiskIDFromVDiskID(disk, request->Record.MutableVDiskID());
+            env.Runtime->Send(IEventHandle::Create(service, edge, request.release()), node);
+            auto result = env.WaitForEdgeActorEvent<TEv::TEvVCheckReadinessResult>(edge);
+            return result->Get()->Record.GetStatus();
+        };
+        UNIT_ASSERT_VALUES_EQUAL(readiness(), NKikimrProto::OK);
+        for (ui32 i = 1; i <= 2; ++i) {
+            setStates({NKikimrBlobStorage::TGroupState::NORMAL,
+                {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
+            disk.GroupGeneration = originalGroup.GetGroupGeneration() + revision;
+            UNIT_ASSERT_VALUES_EQUAL(commits.size(), i);
+            UNIT_ASSERT_VALUES_EQUAL(readiness(), NKikimrProto::NOTREADY);
+        }
+        hold = false;
+        env.Runtime->Send(std::move(commits[0]), node);
+        env.Sim(TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(readiness(), NKikimrProto::NOTREADY);
+        // Existing queues can still have requests in flight during a generation change.
+        auto edge = env.Runtime->AllocateEdgeActor(node);
+        env.Runtime->Send(IEventHandle::Create(service, edge, new TEv::TEvVPut(part, TRope(data), disk,
+            false, nullptr, TInstant::Max(), NKikimrBlobStorage::TabletLog, false)), node);
+        auto put = env.WaitForEdgeActorEvent<TEv::TEvVPutResult>(edge, false);
+        UNIT_ASSERT_VALUES_EQUAL(put->Get()->Record.GetStatus(), NKikimrProto::NOTREADY);
+        auto get = TEv::TEvVGet::CreateExtremeDataQuery(disk, TInstant::Max(), NKikimrBlobStorage::FastRead);
+        get->AddExtremeQuery(part, 0, 0);
+        env.Runtime->Send(IEventHandle::Create(service, edge, get.release()), node);
+        auto result = env.WaitForEdgeActorEvent<TEv::TEvVGetResult>(edge);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::NOTREADY);
+        env.Runtime->Send(std::move(commits[1]), node);
+        env.Sim(TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(readiness(), NKikimrProto::OK);
+        env.PutBlob(disk, part, data);
+        env.CheckBlob(service, disk, part, data);
+        return;
+    }
     if (scenario == EMirror3dcDisconnectionScenario::RestartWithoutPersistence) {
         const ui32 order = originalInfo->GetActorId(0).NodeId() == env.Settings.ControllerNodeId ? 1 : 0;
         const auto service = originalInfo->GetActorId(order);
@@ -1332,6 +1388,10 @@ Y_UNIT_TEST_SUITE(Osiris) {
         UNIT_ASSERT(failed);
         UNIT_ASSERT_C(synced, "Returning VDisk must complete full sync after an early failure");
         env.Runtime->FilterFunction = {};
+    }
+
+    Y_UNIT_TEST(Mirror3dcWaitsForConfigCommitBeforeReadiness) {
+        DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario::DelayedConfigCommit);
     }
 
     Y_UNIT_TEST(Mirror3dcRestartWithoutPersistenceUsesSyncLog) {

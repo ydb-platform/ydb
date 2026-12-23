@@ -3475,6 +3475,9 @@ namespace NKikimr {
                 UpdateReplState();
             }
             TryFinishGenerationSync(ctx);
+            if (ev->Cookie && ev->Sender == *SkeletonFrontIDPtr) {
+                ctx.Send(ev->Sender, NActors::NewEvent<TEvVGenerationChangeResult>(), 0, ev->Cookie);
+            }
 
             // FIXME: reconfigure handoff
         }

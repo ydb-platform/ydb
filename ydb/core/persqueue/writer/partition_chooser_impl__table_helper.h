@@ -255,8 +255,7 @@ public:
         ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
         if (mode == EUpdateMode::AccessTimeReturning) {
-            ev->Record.MutableRequest()->SetQuery(GetUpdateAccessTimeQueryFromPath(
-                AppData(ctx)->PQConfig.GetSourceIdTablePath(), TableGeneration, /*returnPartition=*/true));
+            ev->Record.MutableRequest()->SetQuery(UpdateAccessTimeReturningQuery);
         } else {
             ev->Record.MutableRequest()->SetQuery(mode == EUpdateMode::Upsert || (mode == EUpdateMode::Auto && TxId)
                 ? UpdateQuery : UpdateAccessTimeQuery);
@@ -316,6 +315,7 @@ private:
         SelectQuery = GetSelectSourceIdQueryFromPath(path, TableGeneration);
         UpdateQuery = GetUpdateSourceIdQueryFromPath(path, TableGeneration);
         UpdateAccessTimeQuery = GetUpdateAccessTimeQueryFromPath(path, TableGeneration);
+        UpdateAccessTimeReturningQuery = GetUpdateAccessTimeQueryFromPath(path, TableGeneration, /*returnPartition=*/true);
     }
 
     TString DatabaseOverride;
@@ -387,6 +387,7 @@ private:
     TString SelectQuery;
     TString UpdateQuery;
     TString UpdateAccessTimeQuery;
+    TString UpdateAccessTimeReturningQuery;
 
     TString KqpSessionId;
     TString TxId;

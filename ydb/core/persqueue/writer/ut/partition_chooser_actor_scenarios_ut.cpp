@@ -1232,6 +1232,27 @@ Y_UNIT_TEST(MigrationPhase2_LocalMissCreatesOnlyLocalRow) {
     UNIT_ASSERT_VALUES_EQUAL(queries[1].Partition, 0);
 }
 
+Y_UNIT_TEST(MigrationPhase1_FirstClassLocalHitUpdatesSharedMapping) {
+    TKqpSettings settings;
+    settings.Migration = true;
+    settings.SelectPartition = 1;
+    settings.SharedPartition = 1;
+    TEnv env(/*firstClassCitizen=*/true, /*useSrcIdMapping=*/true, settings);
+    env.Runtime.GetAppData().TenantName = "/Root/shared";
+    SetupMigration(env);
+    env.StartOld("source");
+    UNIT_ASSERT(env.WaitResult());
+
+    const auto& queries = env.Kqp->Queries;
+    UNIT_ASSERT_VALUES_EQUAL(queries.size(), 3);
+    UNIT_ASSERT_VALUES_EQUAL(queries[1].Database, "/Root/shared");
+    UNIT_ASSERT(queries[1].Query.Contains("/Root/shared/.metadata/TopicPartitionsMapping`"));
+    UNIT_ASSERT(queries[1].Query.Contains("ProducerId = $SourceId AND Partition = $Partition RETURNING Partition;"));
+    UNIT_ASSERT_VALUES_EQUAL(queries[2].Database, "/Root/local");
+    UNIT_ASSERT(queries[2].Query.Contains("UPDATE `.metadata/TopicPartitionsMapping`"));
+    UNIT_ASSERT(!queries[2].Query.Contains("RETURNING"));
+}
+
 Y_UNIT_TEST(MigrationPhase1_LocalHitUpdatesAccessTimeAndRefreshesBoth) {
     TKqpSettings settings;
     settings.Migration = true;

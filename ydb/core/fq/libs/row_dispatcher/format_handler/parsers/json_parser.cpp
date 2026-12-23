@@ -2085,7 +2085,16 @@ private:
                             if (const auto error = replayValue.error(); error) {
                                 return replayError(error);
                             }
-                            success &= parseColumn(columnId, replayValue.value_unsafe());
+                            const bool decoded = parseColumn(columnId, replayValue.value_unsafe());
+                            // The outer iterator only skipped this slice. On the first
+                            // failed conversion validate its syntax independently, even
+                            // if the replay iterator is still alive.
+                            if (CollectColumnErrors && success && !decoded && !NYql::NDom::IsValidJson(rawJson)) {
+                                ClearRowBuffer(rowId);
+                                stopMessage = true;
+                                return handleError(parsingError("invalid JSON in replayed field"));
+                            }
+                            success &= decoded;
                         }
                     }
                     if (!success && ReportColumnErrors && !CollectColumnErrors) {

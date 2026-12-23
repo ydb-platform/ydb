@@ -54,7 +54,7 @@ private:
 
     void TransitToWaitingForGC(const TActorContext& ctx);
     void CollectPendingBlobDeletes();
-    void OnGCFinishedOnComplete(const TActorContext& ctx);
+    void OnGCTaskFinished(const TActorContext& ctx);
     void ReportProgress();
     void ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse::EStatus status, const TActorContext& ctx);
     void UnsubscribeFromChanges();

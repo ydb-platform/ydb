@@ -73,7 +73,7 @@ void TMoveDataCoordinator::TransitToWaitingForGC(const TActorContext& ctx) {
         if (!State->PendingBlobDeletes.empty() || storage->IsGCInProgress()) {
             State->Phase = EPhase::WaitingForGC;
             storage->SetOnGCTaskFinished([this] {
-                OnGCFinishedOnComplete(Self->ActorContext());
+                OnGCTaskFinished(Self->ActorContext());
             });
             ReportProgress();
             return;
@@ -91,7 +91,7 @@ void TMoveDataCoordinator::CollectPendingBlobDeletes() {
     }
 }
 
-void TMoveDataCoordinator::OnGCFinishedOnComplete(const TActorContext& ctx) {
+void TMoveDataCoordinator::OnGCTaskFinished(const TActorContext& ctx) {
     YDB_LOG_ENSURE(State && State->Phase == EPhase::WaitingForGC);
     const auto storage = Self->GetStoragesManager()->GetDefaultOperator();
     EraseNodesIf(State->PendingBlobDeletes, [&](const auto& blob) {

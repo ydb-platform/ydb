@@ -135,6 +135,7 @@ public:
     void AbortPortionOnExecute(
         NTabletFlatExecutor::TTransactionContext& txc, const TInsertWriteId insertWriteId, const TSnapshot ssRemove) const {
         auto it = InsertedPortions.find(insertWriteId);
+<<<<<<< HEAD
         AFL_VERIFY(it != InsertedPortions.end());
         AFL_VERIFY(InsertedPortionsById.contains(it->second->GetPortionId()));
         // it is better to set remove snapshot before the commit snapshot
@@ -145,6 +146,11 @@ public:
         // until then, this workaround is better than nothing.
         it->second->SetRemoveSnapshot(ssRemove);
         it->second->SetCommitSnapshot(ssRemove);
+=======
+        YDB_LOG_VERIFY(it != InsertedPortions.end());
+        YDB_LOG_VERIFY(InsertedPortionsById.contains(it->second->GetPortionId()));
+        it->second->Abort(ssRemove);
+>>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
         TDbWrapper wrapper(txc.DB, nullptr);
         it->second->CommitToDatabase(wrapper);
         DataStats->CommitInsertedPortionOnExecute(*it->second);

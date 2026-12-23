@@ -27,8 +27,6 @@ public:
     }
 
     bool ApplyOnExecute(NTabletFlatExecutor::TTransactionContext& txc, const TNormalizationController& normController) const override {
-        NOlap::TBlobManagerDb blobManagerDb(txc.DB);
-
         TDbWrapper db(txc.DB, nullptr);
         for (auto&& [_, portionInfo] : BrokenPortions) {
             auto schema = Schemas->FindPtr(portionInfo.GetPortionInfo().GetPortionId());
@@ -38,7 +36,7 @@ public:
                 {"portionId", portionInfo.GetPortionInfo().GetAddress().DebugString()});
             auto copy = portionInfo.GetPortionInfo().MakeCopy();
             copy->SetRemoveSnapshot(TSnapshot(1, 1));
-            db.WritePortion({}, *copy);
+            db.WritePortion(portionInfo.GetBlobIds(), *copy);
         }
         if (BrokenPortions.size()) {
             NIceDb::TNiceDb db(txc.DB);
@@ -174,10 +172,6 @@ public:
     }
 };
 
-bool TNormalizer::CheckPortion(const NColumnShard::TTablesManager& /*tablesManager*/, const TPortionDataAccessor& /*portionInfo*/) const {
-    return false;
-}
-
 INormalizerTask::TPtr TNormalizer::BuildTask(
     std::vector<TPortionDataAccessor>&& portions, std::shared_ptr<THashMap<ui64, ISnapshotSchema::TPtr>> schemas) const {
     THashMap<TString, THashSet<TBlobRange>> blobIds;
@@ -201,10 +195,6 @@ INormalizerTask::TPtr TNormalizer::BuildTask(
         return nullptr;
     }
     return std::make_shared<TBrokenBlobsTask>(std::move(blobIds), std::move(portionByBlobId), schemas);
-}
-
-TConclusion<bool> TNormalizer::DoInitImpl(const TNormalizationController&, NTabletFlatExecutor::TTransactionContext&) {
-    return true;
 }
 
 }   // namespace NKikimr::NOlap::NNormalizer::NBrokenBlobs

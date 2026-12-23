@@ -7,7 +7,6 @@
 #include <ydb/core/tx/columnshard/blobs_action/abstract/storages_manager.h>
 #include <ydb/core/tx/columnshard/common/blob.h>
 #include <ydb/core/tx/columnshard/common/path_id.h>
-#include <ydb/core/tx/columnshard/common/thread_safe_optional.h>
 #include <ydb/core/tx/columnshard/engines/scheme/versions/abstract_scheme.h>
 
 #include <ydb/library/accessor/accessor.h>
@@ -92,7 +91,6 @@ private:
 
     TInternalPathId PathId;
     ui64 PortionId = 0;   // Id of independent (overlayed by PK) portion of data in pathId
-    TThreadSafeOptional<TSnapshot> RemoveSnapshot;
     ui64 SchemaVersion = 0;
     std::optional<ui64> ShardingVersion;
 
@@ -101,7 +99,9 @@ private:
 
     virtual void DoSaveMetaToDatabase(const std::vector<TUnifiedBlobId>& blobIds, NIceDb::TNiceDb& db) const = 0;
 
-    virtual bool DoIsVisible(const TSnapshot& snapshot, const bool checkCommitSnapshot) const = 0;
+    virtual size_t GetFixedSize() const = 0;
+    virtual const TSnapshot* GetRemoveSnapshot() const = 0;
+    virtual bool DoIsVisible(const TSnapshot& snapshot) const = 0;
 
     virtual TString DoDebugString(const bool /*withDetails*/) const {
         return "";
@@ -163,13 +163,13 @@ public:
     }
 
     ui64 GetMemorySize() const {
-        return sizeof(TPortionInfo) + Meta.GetMemorySize() - sizeof(TPortionMeta);
+        return GetFixedSize() - sizeof(TPortionMeta) + Meta.GetMemorySize();
     }
 
     virtual std::shared_ptr<TPortionInfo> MakeCopy() const = 0;
 
     ui64 GetDataSize() const {
-        return sizeof(TPortionInfo) + Meta.GetDataSize() - sizeof(TPortionMeta);
+        return GetFixedSize() - sizeof(TPortionMeta) + Meta.GetDataSize();
     }
 
     virtual ~TPortionInfo() = default;
@@ -224,6 +224,7 @@ public:
         return ShardingVersion.value_or(verDefault);
     }
 
+<<<<<<< HEAD
     void SetRemoveSnapshot(const TSnapshot& snap) {
         AFL_VERIFY(!HasRemoveSnapshot());
         RemoveSnapshot.Set(snap);
@@ -232,6 +233,9 @@ public:
     void SetRemoveSnapshot(const ui64 planStep, const ui64 txId) {
         SetRemoveSnapshot(TSnapshot(planStep, txId));
     }
+=======
+    virtual void SetRemoveSnapshot(const TSnapshot& snapshot) = 0;
+>>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
 
     void InitRuntimeFeature(const ERuntimeFeature feature, const bool activity) {
         if (activity) {
@@ -358,15 +362,12 @@ public:
     TString DebugString(const bool withDetails = false) const;
 
     bool HasRemoveSnapshot() const {
-        return RemoveSnapshot.Has();
+        return GetRemoveSnapshot() != nullptr;
     }
 
     bool IsRemovedFor(const TSnapshot& snapshot) const {
-        if (!HasRemoveSnapshot()) {
-            return false;
-        } else {
-            return GetRemoveSnapshotVerified() <= snapshot;
-        }
+        const auto* removed = GetRemoveSnapshot();
+        return removed && *removed <= snapshot;
     }
 
     virtual bool MayGetForScanAt(const TSnapshot& snapshot) const {
@@ -390,16 +391,21 @@ public:
     }
 
     const TSnapshot& GetRemoveSnapshotVerified() const {
+<<<<<<< HEAD
         AFL_VERIFY(HasRemoveSnapshot());
         return RemoveSnapshot.Get();
+=======
+        const auto* removed = GetRemoveSnapshot();
+        YDB_LOG_ENSURE(removed, {"portionId", PortionId});
+        return *removed;
+>>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
     }
 
     std::optional<TSnapshot> GetRemoveSnapshotOptional() const {
-        if (HasRemoveSnapshot()) {
-            return RemoveSnapshot.Get();
-        } else {
-            return {};
+        if (const auto* removed = GetRemoveSnapshot()) {
+            return *removed;
         }
+        return std::nullopt;
     }
 
     ui64 GetSchemaVersion() const {
@@ -411,8 +417,8 @@ public:
         return SchemaVersion;
     }
 
-    bool IsVisible(const TSnapshot& snapshot, const bool checkCommitSnapshot = true) const {
-        const bool visible = (!HasRemoveSnapshot() || snapshot < GetRemoveSnapshotVerified()) && DoIsVisible(snapshot, checkCommitSnapshot);
+    bool IsVisible(const TSnapshot& snapshot) const {
+        const bool visible = DoIsVisible(snapshot);
 
         YDB_LOG_TRACE_COMP(NKikimrServices::TX_COLUMNSHARD, "",
             {"event", "IsVisible"},

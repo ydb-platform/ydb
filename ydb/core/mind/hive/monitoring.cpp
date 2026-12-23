@@ -5482,6 +5482,14 @@ public:
     }
 };
 
+template <class TRecord>
+static NMon::TEvRemoteJsonInfoRes* MakeTabletCommandResult(const TRecord& record) {
+    NJson::TJsonValue response;
+    NJson::ReadJsonTree(TStringBuilder() << record.AsJSON(), &response, true);
+    response["TabletIdString"] = ToString(record.GetTabletID());
+    return new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false));
+}
+
 class TStopTabletWaitActor : public TActor<TStopTabletWaitActor>, public ISubActor {
 public:
     TActorId Source;
@@ -5512,7 +5520,7 @@ public:
     }
 
     void Handle(TEvHive::TEvStopTabletResult::TPtr& result) {
-        Send(Source, new NMon::TEvRemoteJsonInfoRes(TStringBuilder() << result->Get()->Record.AsJSON()));
+        Send(Source, MakeTabletCommandResult(result->Get()->Record));
         PassAway();
     }
 
@@ -5677,7 +5685,7 @@ public:
     }
 
     void Handle(TEvHive::TEvResumeTabletResult::TPtr& result) {
-        Send(Source, new NMon::TEvRemoteJsonInfoRes(TStringBuilder() << result->Get()->Record.AsJSON()));
+        Send(Source, MakeTabletCommandResult(result->Get()->Record));
         PassAway();
     }
 

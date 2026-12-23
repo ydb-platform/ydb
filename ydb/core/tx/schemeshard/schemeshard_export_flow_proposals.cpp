@@ -21,10 +21,6 @@
 namespace NKikimr {
 namespace NSchemeShard {
 
-TString ExportDirName(ui64 exportId) {
-    return Sprintf("export-%" PRIu64, exportId);
-}
-
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> MkDirPropose(
     TSchemeShard* ss,
     TTxId txId,
@@ -41,7 +37,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> MkDirPropose(
     modifyScheme.SetWorkingDir(domainPath.PathString());
 
     auto& mkDir = *modifyScheme.MutableMkDir();
-    mkDir.SetName(ExportDirName(exportInfo.Id));
+    mkDir.SetName(Sprintf("export-%" PRIu64, exportInfo.Id));
 
     return propose;
 }
@@ -572,13 +568,12 @@ TPathId FindExportCopy(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 ite
     if (!copy.IsResolved() || copy.IsDeleted()) {
         return InvalidPathId;
     }
-    if (exportInfo.CopyTablesTxId != InvalidTxId) {
-        return copy->CreateTxId == exportInfo.CopyTablesTxId ? copy->PathId : InvalidPathId;
+    if (exportInfo.State == TExportInfo::EState::AutoDroppingCancelled
+        && (!exportInfo.CopyTablesTxId || !*exportInfo.CopyTablesTxId || copy->CreateTxId != *exportInfo.CopyTablesTxId))
+    {
+        return InvalidPathId;
     }
-
-    // Older versions did not persist the creator id. In particular a copy
-    // can still exist if cancellation left the item in Waiting.
-    return copy.IsBackupTable() || copy.IsReadOnlyColumnTable() ? copy->PathId : InvalidPathId;
+    return copy->PathId;
 }
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> DropPropose(
@@ -587,10 +582,6 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> DropPropose(
     const TExportInfo& exportInfo,
     ui32 itemIdx
 ) {
-    const auto copyId = FindExportCopy(ss, exportInfo, itemIdx);
-    if (!copyId) {
-        return nullptr;
-    }
     auto propose = MakeModifySchemeTransaction(ss, txId, exportInfo);
     auto& record = propose->Record;
 
@@ -602,7 +593,13 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> DropPropose(
     modifyScheme.SetWorkingDir(exportPath.PathString());
 
     auto& drop = *modifyScheme.MutableDrop();
-    drop.SetId(copyId.LocalPathId);
+    if (exportInfo.State == TExportInfo::EState::AutoDroppingCancelled) {
+        const auto copyId = FindExportCopy(ss, exportInfo, itemIdx);
+        if (!copyId) {
+            return nullptr;
+        }
+        drop.SetId(copyId.LocalPathId);
+    }
     drop.SetName(ToString(itemIdx));
 
     return propose;
@@ -624,8 +621,10 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> DropPropose(
     modifyScheme.SetWorkingDir(domainPath.PathString());
 
     auto& drop = *modifyScheme.MutableDrop();
-    drop.SetId(exportInfo.ExportPathId.LocalPathId);
-    drop.SetName(ExportDirName(exportInfo.Id));
+    if (exportInfo.State == TExportInfo::EState::AutoDroppingCancelled) {
+        drop.SetId(exportInfo.ExportPathId.LocalPathId);
+    }
+    drop.SetName(Sprintf("export-%" PRIu64, exportInfo.Id));
 
     return propose;
 }
@@ -668,11 +667,8 @@ void PrepareDropping(
         TExportInfo::EState::Dropping,
     }, droppingState));
 
-    ss->TxIdToExport.erase(exportInfo.WaitTxId);
-    if (droppingState == TExportInfo::EState::Dropping) {
-        exportInfo.StateBeforeForget = exportInfo.State;
-        db.Table<Schema::Exports>().Key(exportInfo.Id).Update(
-            NIceDb::TUpdate<Schema::Exports::StateBeforeForget>(ui8(exportInfo.StateBeforeForget)));
+    if (droppingState == TExportInfo::EState::AutoDroppingCancelled) {
+        ss->TxIdToExport.erase(exportInfo.WaitTxId);
     }
     exportInfo.DropDirProposed = false;
     exportInfo.DropDirRetries = 0;
@@ -684,7 +680,9 @@ void PrepareDropping(
     for (ui32 itemIdx : xrange(exportInfo.Items.size())) {
         auto& item = exportInfo.Items.at(itemIdx);
 
-        ss->TxIdToExport.erase(item.WaitTxId);
+        if (droppingState == TExportInfo::EState::AutoDroppingCancelled) {
+            ss->TxIdToExport.erase(item.WaitTxId);
+        }
         item.WaitTxId = InvalidTxId;
         item.DropRetries = 0;
         if (FindExportCopy(ss, exportInfo, itemIdx)) {
@@ -704,6 +702,51 @@ void PrepareDropping(TSchemeShard* ss, TExportInfo& exportInfo, NIceDb::TNiceDb&
     PrepareDropping(ss, exportInfo, db, TExportInfo::EState::Dropping, [](ui64){});
 }
 
+void PersistExportPreparation(
+    TSchemeShard* ss,
+    NTabletFlatExecutor::TTransactionContext& txc,
+    const NKikimrScheme::TEvModifySchemeTransaction& request,
+    const NKikimrScheme::TEvModifySchemeTransactionResult& result)
+{
+    const auto type = request.GetTransaction(0).GetOperationType();
+    if (type != NKikimrSchemeOp::ESchemeOpMkDir && type != NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables) {
+        return;
+    }
+    const TTxId txId(request.GetTxId());
+    const auto route = ss->TxIdToExport.find(txId);
+    if (route == ss->TxIdToExport.end() || route->second.second != Max<ui32>()) {
+        return;
+    }
+    const auto info = ss->Exports.Value(route->second.first, nullptr);
+    if (!info) {
+        return;
+    }
+    // Save enough to wait for the accepted operation if its reply is lost.
+    // Never authorize cleanup of a directory found through AlreadyExists.
+    NIceDb::TNiceDb db(txc.DB);
+    if (type == NKikimrSchemeOp::ESchemeOpMkDir && result.HasPathId()) {
+        const auto pathId = ss->MakeLocalId(TLocalPathId(result.GetPathId()));
+        db.Table<Schema::Exports>().Key(info->Id).Update(
+            NIceDb::TUpdate<Schema::Exports::ExportOwnerPathId>(pathId.OwnerId),
+            NIceDb::TUpdate<Schema::Exports::ExportPathId>(pathId.LocalPathId),
+            NIceDb::TUpdate<Schema::Exports::CopyTablesTxId>(InvalidTxId),
+            NIceDb::TUpdate<Schema::Exports::WaitTxId>(txId));
+        txc.DB.OnCommit([info, pathId, txId] {
+            info->ExportPathId = pathId;
+            info->CopyTablesTxId = InvalidTxId;
+            info->WaitTxId = txId;
+        });
+    } else if (type == NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables && info->CopyTablesTxId) {
+        db.Table<Schema::Exports>().Key(info->Id).Update(
+            NIceDb::TUpdate<Schema::Exports::CopyTablesTxId>(txId),
+            NIceDb::TUpdate<Schema::Exports::WaitTxId>(txId));
+        txc.DB.OnCommit([info, txId] {
+            info->CopyTablesTxId = txId;
+            info->WaitTxId = txId;
+        });
+    }
+}
+
 bool IsCancelledExportDroppingEnabled() {
     return AppData()->FeatureFlags.GetEnableExportAutoDropping()
         && AppData()->FeatureFlags.GetEnableExportCancelledAutoDropping();
@@ -714,23 +757,9 @@ bool PrepareCancelledExportDropping(TSchemeShard* ss, TExportInfo& exportInfo, N
         return false;
     }
 
-    const auto exportPath = TPath::Init(exportInfo.ExportPathId, ss);
-    // An old MkDir reply could have been lost. The name alone is sufficient
-    // to resume such exports as before, but not to delete a directory on cancel.
-    if (!exportPath.IsResolved() || exportPath.IsDeleted() || !exportInfo.MkDirTxId
-        || *exportInfo.MkDirTxId != exportPath->CreateTxId)
-    {
+    // No accepted MkDir was recorded for legacy exports or pre-existing directories.
+    if (!exportInfo.CopyTablesTxId || !TPath::Init(exportInfo.ExportPathId, ss).Check().IsResolved().NotDeleted()) {
         return false;
-    }
-
-    if (exportInfo.CopyTablesTxId == InvalidTxId) {
-        // A previous version may have accepted CopyTables after we created
-        // the directory. Leave unverified copies for explicit Forget.
-        for (ui32 itemIdx : xrange(exportInfo.Items.size())) {
-            if (FindExportCopy(ss, exportInfo, itemIdx)) {
-                return false;
-            }
-        }
     }
 
     exportInfo.EndTime = TInstant::Zero();

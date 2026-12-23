@@ -5166,14 +5166,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     exportInfo->WaitTxId = rowset.GetValueOrDefault<Schema::Exports::WaitTxId>(InvalidTxId);
                     exportInfo->Issue = rowset.GetValueOrDefault<Schema::Exports::Issue>(TString());
                     exportInfo->DropIssue = rowset.GetValueOrDefault<Schema::Exports::DropIssue>(TString());
-                    exportInfo->StateBeforeForget = static_cast<TExportInfo::EState>(
-                        rowset.GetValueOrDefault<Schema::Exports::StateBeforeForget>(ui8(TExportInfo::EState::Invalid)));
-                    if (rowset.HaveValue<Schema::Exports::MkDirTxId>()) {
-                        exportInfo->MkDirTxId = rowset.GetValue<Schema::Exports::MkDirTxId>();
-                    } else {
-                        exportInfo->MkDirTxId.Clear();
+                    if (rowset.HaveValue<Schema::Exports::CopyTablesTxId>()) {
+                        exportInfo->CopyTablesTxId = rowset.GetValue<Schema::Exports::CopyTablesTxId>();
                     }
-                    exportInfo->CopyTablesTxId = rowset.GetValueOrDefault<Schema::Exports::CopyTablesTxId>(InvalidTxId);
 
                     exportInfo->StartTime = TInstant::Seconds(rowset.GetValueOrDefault<Schema::Exports::StartTime>());
                     exportInfo->EndTime = TInstant::Seconds(rowset.GetValueOrDefault<Schema::Exports::EndTime>());

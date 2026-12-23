@@ -4021,8 +4021,8 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
         enum class ESubState: ui8 {
             AllocateTxId = 0,
             Proposed,
-            Subscribed,
             DropFailed, // Recovery retries a rejected drop while its siblings are still pending.
+            Subscribed,
         };
 
         TString SourcePathName;
@@ -4070,9 +4070,6 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
     TVector<TItem> Items;
 
     TPathId ExportPathId = InvalidPathId;
-    // Older exports have neither proposal id. An explicit zero means no proposal yet.
-    TMaybe<TTxId> MkDirTxId = InvalidTxId;
-    TTxId CopyTablesTxId = InvalidTxId;
     EState State = EState::Invalid;
     TTxId WaitTxId = InvalidTxId;
     THashSet<TTxId> DependencyTxIds; // volatile set of concurrent tx(s)
@@ -4080,10 +4077,11 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     TDeque<ui32> PendingItems;
     TDeque<ui32> PendingDropItems;
+    // Set only for a directory created by this export. Zero means no accepted copy yet.
+    TMaybe<TTxId> CopyTablesTxId;
     ui32 DropDirRetries = 0;
     bool DropDirProposed = false;
     TString DropIssue;
-    EState StateBeforeForget = EState::Invalid;
 
     TSet<TActorId> Subscribers;
 

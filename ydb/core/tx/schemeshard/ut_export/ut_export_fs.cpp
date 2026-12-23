@@ -1,7 +1,6 @@
 #include <ydb/public/api/protos/ydb_export.pb.h>
 
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
-#include <ydb/core/tx/schemeshard/ut_helpers/mon_helpers.h>
 #include <ydb/core/backup/common/checksum.h>
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/metadata.h>
@@ -47,241 +46,6 @@ namespace {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
-    Y_UNIT_TEST_QUAD(CancelledExportAfterRepeatedDirectoryProposalAndReboots, LegacyMkDir, LegacyCopy) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-        TTempDir tempDir;
-        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
-        runtime.GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
-        runtime.GetAppData().FeatureFlags.SetEnableExportCancelledAutoDropping(true);
-        TestCreateTable(runtime, 100, "/MyRoot", R"(
-            Name: "Table"
-            Columns { Name: "key" Type: "Uint32" }
-            KeyColumnNames: ["key"]
-        )");
-        env.TestWaitNotification(runtime, 100);
-
-        THashSet<ui64> mkdirTxIds;
-        auto readCreatorId = [&](const char* column) {
-            const auto result = LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, Sprintf(R"(
-                (
-                    (let key '('('Id (Uint64 '101))))
-                    (let select '('%s))
-                    (return (AsList (SetResult 'Result (SelectRow 'Exports key select))))
-                )
-            )", column));
-            const auto& value = result.GetValue().GetStruct(0).GetOptional().GetOptional().GetStruct(0);
-            if (TStringBuf(column) == "MkDirTxId") {
-                UNIT_ASSERT(value.HasOptional());
-            }
-            return value.GetOptional().GetUint64();
-        };
-        auto observer = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
-            const auto& record = ev->Get()->Record;
-            if (record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpMkDir) {
-                mkdirTxIds.insert(record.GetTxId());
-            }
-        });
-        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> results(runtime, [&](auto& ev) {
-            return mkdirTxIds.contains(ev->Get()->Record.GetTxId());
-        });
-        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> mkdir(runtime, [](auto& ev) {
-            return ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpMkDir;
-        });
-        TestExport(runtime, 101, "/MyRoot", Sprintf(R"(
-            ExportToFsSettings {
-                base_path: "%s"
-                items { source_path: "/MyRoot/Table" destination_path: "backup/Table" }
-            }
-        )", tempDir.Path().c_str()));
-        runtime.WaitFor("before directory creation", [&] { return !mkdir.empty(); });
-        UNIT_ASSERT_VALUES_EQUAL(readCreatorId("MkDirTxId"), 0u);
-        mkdir.Stop().Unblock();
-        runtime.WaitFor("initial directory proposal", [&] { return results.size() == 1; });
-        UNIT_ASSERT_VALUES_EQUAL(results.back()->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
-        UNIT_ASSERT_VALUES_EQUAL(readCreatorId("MkDirTxId"), results.back()->Get()->Record.GetTxId());
-        env.TestWaitNotification(runtime, results.back()->Get()->Record.GetTxId());
-        if (LegacyMkDir || LegacyCopy) {
-            results.Stop().clear();
-            auto clearCreatorId = [&](const char* column) {
-                LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, Sprintf(R"(
-                    (
-                        (let key '('('Id (Uint64 '101))))
-                        (let update '('('%s)))
-                        (return (AsList (UpdateRow 'Exports key update)))
-                    )
-                )", column));
-            };
-            if (LegacyMkDir) {
-                clearCreatorId("MkDirTxId");
-            }
-            NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> copies(runtime, [](auto& ev) {
-                return ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables;
-            });
-            NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> backups(runtime, [](auto& ev) {
-                return ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpBackup;
-            });
-            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-            runtime.WaitFor("before consistent copy", [&] { return !copies.empty(); });
-            UNIT_ASSERT_VALUES_EQUAL(readCreatorId("CopyTablesTxId"), 0u);
-            const auto copyId = copies.front()->Get()->Record.GetTxId();
-            NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(runtime, [&](auto& ev) {
-                return ev->Get()->Record.GetTxId() == copyId;
-            });
-            copies.Stop().Unblock();
-            runtime.WaitFor("copy accepted", [&] { return !replies.empty(); });
-            UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
-            UNIT_ASSERT_VALUES_EQUAL(readCreatorId("CopyTablesTxId"), copyId);
-            if (LegacyCopy) {
-                // The old writer saved WaitTxId, but no copy owner. Cancel
-                // after upgrading, before the completion reaches the export.
-                replies.Stop().clear();
-                clearCreatorId("CopyTablesTxId");
-                NActors::TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletion> pending(runtime, [&](auto& ev) {
-                    return ev->Get()->Record.GetTxId() == copyId;
-                });
-                RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-                runtime.WaitFor("recovery of accepted copy", [&] { return !pending.empty(); });
-                TestCancelExport(runtime, 102, "/MyRoot", 101);
-                pending.Stop().Unblock();
-            } else {
-                replies.Stop().Unblock();
-                runtime.WaitFor("continued export after upgrade", [&] { return !backups.empty(); });
-                TestCancelExport(runtime, 102, "/MyRoot", 101);
-                backups.Stop().Unblock();
-            }
-            env.TestWaitNotification(runtime, 101);
-            TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::CANCELLED);
-            TestDescribeResult(DescribePath(runtime, "/MyRoot/export-101/0"), {NLs::PathExist});
-            TestForgetExport(runtime, 103, "/MyRoot", 101);
-            env.TestWaitNotification(runtime, 101);
-            TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
-            TestDescribeResult(DescribePath(runtime, "/MyRoot/export-101"), {NLs::PathNotExist});
-            return;
-        }
-        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-        runtime.WaitFor("repeated directory proposal", [&] { return results.size() == 2; });
-        UNIT_ASSERT_VALUES_EQUAL(results.back()->Get()->Record.GetStatus(), NKikimrScheme::StatusAlreadyExists);
-
-        UNIT_ASSERT_VALUES_EQUAL(mkdirTxIds.size(), 1u);
-        TestCancelExport(runtime, 102, "/MyRoot", 101);
-        SetSchemeshardReadOnlyMode(runtime, true);
-        results.Stop();
-        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drops(runtime, [](auto& ev) {
-            return ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpRmDir;
-        });
-        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-        runtime.WaitFor("recovered export directory in read-only mode", [&] { return !drops.empty(); });
-        const auto writable = SendSchemeShardMonRequest(runtime, TTestTxConfig::SchemeShard,
-            "/app?Page=AdminRequest&IsReadOnlyMode=0", HTTP_METHOD_POST);
-        UNIT_ASSERT_STRING_CONTAINS(writable.Body, "IsReadOnlyMode changed from 1 to 0");
-        drops.Stop().Unblock();
-        env.TestWaitNotification(runtime, 101);
-        TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::CANCELLED);
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/export-101"), {NLs::PathNotExist});
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathExist});
-        results.Unblock();
-        TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::CANCELLED);
-    }
-
-    Y_UNIT_TEST_TWIN(CancelledExportCleansUpAllTables, Upgrade) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-        TTempDir tempDir;
-        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
-        runtime.GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
-        runtime.GetAppData().FeatureFlags.SetEnableExportCancelledAutoDropping(true);
-        ui64 txId = 100;
-        for (const auto* name : {"Table1", "Table2"}) {
-            TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
-                Name: "%s"
-                Columns { Name: "key" Type: "Uint32" }
-                KeyColumnNames: ["key"]
-            )", name));
-            env.TestWaitNotification(runtime, txId);
-        }
-
-        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> backups(runtime, [](auto& ev) {
-            return ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpBackup;
-        });
-        const ui64 exportId = ++txId;
-        TestExport(runtime, exportId, "/MyRoot", Sprintf(R"(
-            ExportToFsSettings {
-                base_path: "%s"
-                items { source_path: "/MyRoot/Table1" destination_path: "backup/Table1" }
-                items { source_path: "/MyRoot/Table2" destination_path: "backup/Table2" }
-            }
-        )", tempDir.Path().c_str()));
-        runtime.WaitFor("both backup proposals", [&] { return backups.size() == 2; });
-        if (Upgrade) {
-            const auto& first = backups.front()->Get()->Record;
-            const ui64 unknownId = first.GetTxId();
-            const ui32 unknownIdx = FromString<ui32>(first.GetTransaction(0).GetBackup().GetTableName());
-            const ui64 savedId = backups.back()->Get()->Record.GetTxId();
-            NActors::TBlockEvents<TEvDataShard::TEvProposeTransaction> shards(runtime, [&](auto& ev) {
-                const auto id = ev->Get()->Record.GetTxId();
-                return id == unknownId || id == savedId;
-            });
-            backups.Stop().Unblock();
-            runtime.WaitFor("both active backups", [&] { return shards.size() >= 2; });
-            NActors::TBlockEvents<TEvSchemeShard::TEvCancelTx> cancels(runtime);
-            TestCancelExport(runtime, ++txId, "/MyRoot", exportId);
-            runtime.WaitFor("initial cancellation", [&] { return cancels.size() == 2; });
-            cancels.clear();
-            // Model a pre-upgrade Cancellation with one lost proposal reply.
-            LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, Sprintf(R"(
-                (
-                    (let key '('('ExportId (Uint64 '%lu)) '('Index (Uint32 '%u))))
-                    (let update '('('BackupTxId)))
-                    (return (AsList (UpdateRow 'ExportItems key update)))
-                )
-            )", exportId, unknownIdx));
-            runtime.GetAppData().FeatureFlags.SetEnableExportCancelledAutoDropping(false);
-            runtime.GetAppData().FeatureFlags.SetEnableExportAutoDropping(false);
-            shards.clear();
-            NActors::TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletion> pending(runtime, [&](auto& ev) {
-                return ev->Get()->Record.GetTxId() == unknownId;
-            });
-            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-            runtime.WaitFor("cancel saved backup and await unknown backup", [&] {
-                return !cancels.empty() && !pending.empty();
-            });
-            UNIT_ASSERT_VALUES_EQUAL(cancels.size(), 1u);
-            UNIT_ASSERT_VALUES_EQUAL(cancels.front()->Get()->Record.GetTargetTxId(), savedId);
-            cancels.Stop().Unblock();
-            shards.Stop().Unblock();
-            env.TestWaitNotification(runtime, savedId);
-            const auto entry = TestGetExport(runtime, exportId, "/MyRoot").GetResponse().GetEntry();
-            UNIT_ASSERT_VALUES_EQUAL(entry.GetProgress(), Ydb::Export::ExportProgress::PROGRESS_CANCELLATION);
-            pending.Stop().Unblock();
-            env.TestWaitNotification(runtime, exportId);
-            TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
-            TestForgetExport(runtime, ++txId, "/MyRoot", exportId);
-            env.TestWaitNotification(runtime, exportId);
-            TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
-            return;
-        }
-        TestCancelExport(runtime, ++txId, "/MyRoot", exportId);
-
-        NActors::TBlockEvents<TEvSchemeShard::TEvCancelTxResult> acknowledgements(runtime);
-        backups.Unblock(1);
-        runtime.WaitFor("first backup cancellation", [&] { return !acknowledgements.empty(); });
-        acknowledgements.Stop().Unblock();
-        auto cancelling = TestGetExport(runtime, exportId, "/MyRoot");
-        UNIT_ASSERT_VALUES_EQUAL(cancelling.GetResponse().GetEntry().GetProgress(),
-            Ydb::Export::ExportProgress::PROGRESS_CANCELLATION);
-
-        backups.Stop().Unblock();
-        env.TestWaitNotification(runtime, exportId);
-        TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/export-" + ToString(exportId)), {NLs::PathNotExist});
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table1"), {NLs::PathExist});
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table2"), {NLs::PathExist});
-        TestForgetExport(runtime, ++txId, "/MyRoot", exportId);
-        env.TestWaitNotification(runtime, exportId);
-        TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
-    }
-
     Y_UNIT_TEST(ShouldSucceedCreateExportToFs) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -316,150 +80,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         UNIT_ASSERT_VALUES_EQUAL(settings.items_size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(settings.items(0).source_path(), "/MyRoot/Table");
         UNIT_ASSERT_VALUES_EQUAL(settings.items(0).destination_path(), "backup/Table");
-    }
-
-    Y_UNIT_TEST(FailedTableDropWaitsForSiblingBeforeForget) {
-        TTempDir tempDir;
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
-        runtime.GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
-        ui64 txId = 100;
-        for (const auto* name : {"Table1", "Table2"}) {
-            TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
-                Name: "%s"
-                Columns { Name: "key" Type: "Uint32" }
-                KeyColumnNames: ["key"]
-            )", name));
-            env.TestWaitNotification(runtime, txId);
-        }
-
-        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drops(runtime, [](auto& ev) {
-            return ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropTable;
-        });
-        const ui64 exportId = ++txId;
-        TestExport(runtime, exportId, "/MyRoot", Sprintf(R"(
-            ExportToFsSettings {
-                base_path: "%s"
-                items { source_path: "/MyRoot/Table1" destination_path: "backup/Table1" }
-                items { source_path: "/MyRoot/Table2" destination_path: "backup/Table2" }
-            }
-        )", tempDir.Path().c_str()));
-        runtime.WaitFor("two outstanding table drops", [&] { return drops.size() == 2; });
-        auto rejected = std::move(drops.front());
-        drops.pop_front();
-        auto reply = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>();
-        reply->Record.SetTxId(rejected->Get()->Record.GetTxId());
-        reply->Record.SetStatus(NKikimrScheme::StatusNameConflict);
-        reply->Record.SetReason("table drop rejected");
-        runtime.Send(new IEventHandle(rejected->Sender, rejected->Recipient, reply.Release()), 0, true);
-
-        TestForgetExport(runtime, ++txId, "/MyRoot", exportId, Ydb::StatusIds::PRECONDITION_FAILED);
-        drops.Stop().Unblock();
-        env.TestWaitNotification(runtime, exportId);
-        const auto result = TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
-        UNIT_ASSERT_VALUES_EQUAL(result.GetResponse().GetEntry().GetIssues(0).message(), "table drop rejected");
-
-        TestForgetExport(runtime, ++txId, "/MyRoot", exportId);
-        env.TestWaitNotification(runtime, exportId);
-        TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/export-" + ToString(exportId)), {NLs::PathNotExist});
-    }
-
-    Y_UNIT_TEST_TWIN(ForgetFailurePreservesExportOutcome, Cancelled) {
-        TTempDir tempDir;
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
-        runtime.GetAppData().FeatureFlags.SetEnableExportAutoDropping(false);
-        TestCreateTable(runtime, 100, "/MyRoot", R"(
-            Name: "Table"
-            Columns { Name: "key" Type: "Uint32" }
-            KeyColumnNames: ["key"]
-        )");
-        env.TestWaitNotification(runtime, 100);
-
-        auto reject = [&](auto& ev, const TString& reason) {
-            auto reply = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>();
-            reply->Record.SetTxId(ev->Get()->Record.GetTxId());
-            reply->Record.SetStatus(NKikimrScheme::StatusSchemeError);
-            reply->Record.SetReason(reason);
-            runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, reply.Release()), 0, true);
-            ev.Reset();
-        };
-        bool rejectDrop = true;
-        auto observer = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
-            const auto type = ev->Get()->Record.GetTransaction(0).GetOperationType();
-            if (Cancelled && type == NKikimrSchemeOp::ESchemeOpBackup) {
-                reject(ev, "original backup error");
-            } else if (type == NKikimrSchemeOp::ESchemeOpDropTable && rejectDrop) {
-                rejectDrop = false;
-                reject(ev, "forget cleanup error");
-            }
-        });
-        TestExport(runtime, 101, "/MyRoot", Sprintf(R"(
-            ExportToFsSettings {
-                base_path: "%s"
-                items { source_path: "/MyRoot/Table" destination_path: "backup/Table" }
-            }
-        )", tempDir.Path().c_str()));
-        env.TestWaitNotification(runtime, 101);
-        const auto status = Cancelled ? Ydb::StatusIds::CANCELLED : Ydb::StatusIds::SUCCESS;
-        const auto before = TestGetExport(runtime, 101, "/MyRoot", status).GetResponse().GetEntry();
-        UNIT_ASSERT(before.HasEndTime());
-        auto checkOutcome = [&] {
-            const auto after = TestGetExport(runtime, 101, "/MyRoot", status).GetResponse().GetEntry();
-            UNIT_ASSERT_VALUES_EQUAL(after.GetProgress(), before.GetProgress());
-            UNIT_ASSERT_VALUES_EQUAL(after.GetEndTime().SerializeAsString(), before.GetEndTime().SerializeAsString());
-            UNIT_ASSERT_VALUES_EQUAL(after.IssuesSize(), before.IssuesSize());
-            for (size_t i = 0; i < before.IssuesSize(); ++i) {
-                UNIT_ASSERT_VALUES_EQUAL(after.GetIssues(i).SerializeAsString(), before.GetIssues(i).SerializeAsString());
-            }
-        };
-
-        // Simulate a rollback between MkDir and CopyTables and an upgrade before Forget.
-        LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, R"(
-            (
-                (let key '('('Id (Uint64 '101))))
-                (let update '('('CopyTablesTxId)))
-                (return (AsList (UpdateRow 'Exports key update)))
-            )
-        )");
-        if (Cancelled) {
-            // Before the CopyTables completion notification the old version
-            // could persist Cancelled while the item was still Waiting.
-            LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, R"(
-                (
-                    (let key '('('ExportId (Uint64 '101)) '('Index (Uint32 '0))))
-                    (let update '('('State (Uint8 '1))))
-                    (return (AsList (UpdateRow 'ExportItems key update)))
-                )
-            )");
-        }
-        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-        runtime.AdvanceCurrentTime(TDuration::Minutes(5));
-        TestForgetExport(runtime, 102, "/MyRoot", 101);
-        env.TestWaitNotification(runtime, 101);
-        UNIT_ASSERT(!rejectDrop);
-        checkOutcome();
-
-        TestMkDir(runtime, 103, "/MyRoot/export-101", "Keep");
-        env.TestWaitNotification(runtime, 103);
-        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> rmdir(runtime, [](auto& ev) {
-            return ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpRmDir;
-        });
-        TestForgetExport(runtime, 104, "/MyRoot", 101);
-        runtime.WaitFor("forget directory proposal", [&] { return !rmdir.empty(); });
-        rmdir.Stop();
-        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-        env.TestWaitNotification(runtime, 101);
-        checkOutcome();
-
-        TestRmDir(runtime, 105, "/MyRoot/export-101", "Keep");
-        env.TestWaitNotification(runtime, 105);
-        TestForgetExport(runtime, 106, "/MyRoot", 101);
-        env.TestWaitNotification(runtime, 101);
-        TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
     }
 
     Y_UNIT_TEST(ShouldAcceptCompressionForFs) {
@@ -545,6 +165,98 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
               }
             }
         )", "", "", Ydb::StatusIds::BAD_REQUEST);
+    }
+
+    Y_UNIT_TEST_TWIN(CancelDuringAcceptedPreparationAfterReboot, CopyTables) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        TTempDir tempDir;
+        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
+        runtime.GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
+        runtime.GetAppData().FeatureFlags.SetEnableExportCancelledAutoDropping(true);
+        TestCreateTable(runtime, 100, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, 100);
+
+        const auto operation = CopyTables ? NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables : NKikimrSchemeOp::ESchemeOpMkDir;
+        ui64 prepareTxId = 0;
+        auto observer = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetTransaction(0).GetOperationType() == operation) {
+                prepareTxId = record.GetTxId();
+            }
+        });
+        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(runtime, [&](auto& ev) {
+            return prepareTxId && ev->Get()->Record.GetTxId() == prepareTxId;
+        });
+        TestExport(runtime, 101, "/MyRoot", Sprintf(R"(
+            ExportToFsSettings {
+                base_path: "%s"
+                items { source_path: "/MyRoot/Table" destination_path: "backup/Table" }
+            }
+        )", tempDir.Path().c_str()));
+        runtime.WaitFor("accepted preparation", [&] { return !replies.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
+        TestCancelExport(runtime, 102, "/MyRoot", 101);
+        replies.Stop().clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.TestWaitNotification(runtime, 101);
+        TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/export-101"), {NLs::PathNotExist});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathExist});
+    }
+
+    Y_UNIT_TEST(CancelledExportCleansUpAllTables) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        TTempDir tempDir;
+        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
+        runtime.GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
+        runtime.GetAppData().FeatureFlags.SetEnableExportCancelledAutoDropping(true);
+        ui64 txId = 100;
+        for (const auto* name : {"Table1", "Table2"}) {
+            TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                Name: "%s"
+                Columns { Name: "key" Type: "Uint32" }
+                KeyColumnNames: ["key"]
+            )", name));
+            env.TestWaitNotification(runtime, txId);
+        }
+
+        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> backups(runtime, [](auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpBackup;
+        });
+        const ui64 exportId = ++txId;
+        TestExport(runtime, exportId, "/MyRoot", Sprintf(R"(
+            ExportToFsSettings {
+                base_path: "%s"
+                items { source_path: "/MyRoot/Table1" destination_path: "backup/Table1" }
+                items { source_path: "/MyRoot/Table2" destination_path: "backup/Table2" }
+            }
+        )", tempDir.Path().c_str()));
+        runtime.WaitFor("both backup proposals", [&] { return backups.size() == 2; });
+        TestCancelExport(runtime, ++txId, "/MyRoot", exportId);
+
+        NActors::TBlockEvents<TEvSchemeShard::TEvCancelTxResult> acknowledgements(runtime);
+        backups.Unblock(1);
+        runtime.WaitFor("first backup cancellation", [&] { return !acknowledgements.empty(); });
+        acknowledgements.Stop().Unblock();
+        auto cancelling = TestGetExport(runtime, exportId, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL(cancelling.GetResponse().GetEntry().GetProgress(),
+            Ydb::Export::ExportProgress::PROGRESS_CANCELLATION);
+
+        backups.Stop().Unblock();
+        env.TestWaitNotification(runtime, exportId);
+        TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/export-" + ToString(exportId)), {NLs::PathNotExist});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table1"), {NLs::PathExist});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table2"), {NLs::PathExist});
+        TestForgetExport(runtime, ++txId, "/MyRoot", exportId);
+        env.TestWaitNotification(runtime, exportId);
+        TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
     }
 
     Y_UNIT_TEST(FsExportWithMultipleTables) {

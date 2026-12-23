@@ -553,11 +553,11 @@ Y_UNIT_TEST_SUITE(ImportTest) {
     }
 
     Y_UNIT_TEST_F(DirectoryReplacingIndexedTable, TImportFixture) {
-        const TString prefix = "/" + TEST_BUCKET + "/archive/";
+        const TString prefix = "/" + TEST_BUCKET + "/archive/day/";
         PutS3Object(prefix + "orders/metadata.json", R"({"object_type":"directory"})");
-        PutS3TableExport("archive/orders");
+        PutS3TableExport("archive/day/orders");
         PutS3Object(prefix + "orders/old/metadata.json", R"({"object_type":"directory"})");
-        PutS3TableExport("archive/orders/old/indexImplTable");
+        PutS3TableExport("archive/day/orders/old/indexImplTable");
         const auto endpoint = GetS3Endpoint();
         const auto run = [&] {
             RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "import", "s3",
@@ -569,22 +569,23 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         ExpectFail();
         run();
 
-        PutS3TableExport("archive/orders/new/indexImplTable");
-        PutS3TableExport("archive/orders/old/indexImplTable/data/live");
-        PutS3Object(prefix + "SchemaMapping/mapping.json", R"({"exportedObjects":{
-            "orders":{"exportPrefix":"orders"},
-            "orders/old":{"exportPrefix":"orders/old"},
-            "live":{"exportPrefix":"orders/old/indexImplTable/data/live"},
-            "orders/new/indexImplTable":{"exportPrefix":"orders//new/indexImplTable"}
+        PutS3TableExport("archive/day/orders/new/indexImplTable");
+        PutS3TableExport("archive/day/orders/old/indexImplTable/data/live");
+        PutS3Object(prefix + "SchemaMapping/mapping.json", R"({"exportedObjects":{"orders":{"exportPrefix":"orders"}}})");
+        PutS3Object("/" + TEST_BUCKET + "/archive/SchemaMapping/mapping.json", R"({"exportedObjects":{
+            "orders":{"exportPrefix":"day/orders"},
+            "orders/old":{"exportPrefix":"day/orders/old"},
+            "live":{"exportPrefix":"day/orders/old/indexImplTable/data/live"},
+            "orders/new/indexImplTable":{"exportPrefix":"day/orders//new/indexImplTable"}
         }})");
         Service<TImportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(endpoint)
             .ExpectScheme(Ydb::Import::ImportFromS3Settings::HTTP)
             .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
             .ExpectDisableVirtualAddressing(true)
-            .ExpectItem("archive/orders", "/test_database/restored/orders")
-            .ExpectItem("archive/orders/new/indexImplTable", "/test_database/restored/orders/new/indexImplTable")
-            .ExpectItem("archive/orders/old", "/test_database/restored/orders/old")
-            .ExpectItem("archive/orders/old/indexImplTable/data/live", "/test_database/restored/orders/old/indexImplTable/data/live");
+            .ExpectItem("archive/day/orders", "/test_database/restored/day/orders")
+            .ExpectItem("archive/day/orders/new/indexImplTable", "/test_database/restored/day/orders/new/indexImplTable")
+            .ExpectItem("archive/day/orders/old", "/test_database/restored/day/orders/old")
+            .ExpectItem("archive/day/orders/old/indexImplTable/data/live", "/test_database/restored/day/orders/old/indexImplTable/data/live");
         run();
     }
 
@@ -645,12 +646,19 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         PutS3TableExport("archive/orders");
         PutS3TableExport("archive/orders/by_customer/indexImplTable");
         PutS3TableExport("archive/orders/next");
+        const TString prefix = "/" + TEST_BUCKET + "/archive/orders/independent/";
+        PutS3Object(prefix + "metadata.json", R"({"object_type":"directory"})");
+        PutS3Object(prefix + "empty/metadata.json", R"({"object_type":"directory"})");
+        PutS3TableExport("archive/orders/independent/live");
         PutS3TableExport("archive/other");
         const auto endpoint = GetS3Endpoint();
         Service<TImportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(endpoint)
             .ExpectScheme(Ydb::Import::ImportFromS3Settings::HTTP)
             .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
             .ExpectDisableVirtualAddressing(true)
+            .ExpectItem("archive/orders/independent", "/test_database/restored/orders/independent")
+            .ExpectItem("archive/orders/independent/empty", "/test_database/restored/orders/independent/empty")
+            .ExpectItem("archive/orders/independent/live", "/test_database/restored/orders/independent/live")
             .ExpectItem("archive/orders/next", "/test_database/restored/orders/next")
             .ExpectItem("archive/other", "/test_database/restored/other");
         RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "import", "s3",

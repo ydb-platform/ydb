@@ -19,7 +19,6 @@
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
-#include <util/generic/hash_set.h>
 #include <util/generic/map.h>
 #include <util/generic/serialized_enum.h>
 #include <util/string/builder.h>
@@ -252,7 +251,9 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
             // --item addresses a physical S3 prefix, including backups without
             // SchemaMapping. Collect all pages before classifying metadata-only
             // prefixes so a later scheme.pb never yields a duplicate object.
+            enum class EObjectKind { Unknown, Directory, Leaf };
             struct TMarkers {
+                EObjectKind Kind = EObjectKind::Unknown;
                 bool Metadata = false;
                 bool Scheme = false;
                 bool Table = false;
@@ -290,6 +291,7 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
             // A directory can replace a table without removing its private index
             // files. Only inspect mappings for ambiguous implementation table names.
             const auto isStaleIndex = [&](const TString& key, TStringBuf parent, TStringBuf directory) {
+                bool mappedDirectory = false;
                 TStringBuf current = parent;
                 while (true) {
                     const TString prefix = current ? TString(current) + "/" : TString{};
@@ -298,32 +300,36 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                         if (exported.contains(key)) {
                             return false;
                         }
-                        if (exported.contains(TString(directory))) {
-                            return true;
-                        }
+                        // Nested exports can overlap. A positive match in any
+                        // enclosing mapping takes precedence over an omission.
+                        mappedDirectory = mappedDirectory || exported.contains(TString(directory));
                     }
                     if (!current) {
                         break;
                     }
                     current.RNextTok('/');
                 }
+                if (mappedDirectory) {
+                    return true;
+                }
                 // Even a new directory at the old index path can coexist
                 // with stale files. Only an explicit selection disambiguates it.
                 throw TMisuseException() << "Cannot distinguish an index from a table at " << key
                     << ". Select the table separately or exclude this path.";
             };
-            THashSet<TString> leaves;
-            THashSet<TString> replacedTables;
-            for (const auto& [key, marker] : objects) {
+            // The sorted map puts each prefix before its descendants, so
+            // parent and grandparent classifications are already available.
+            for (auto& [key, marker] : objects) {
                 // Preserve the legacy <table>/<index>/<implementation> rule.
                 // A physical prefix can contain independent exports one level apart.
                 TStringBuf parent(key);
                 const auto name = parent.RNextTok('/');
                 TStringBuf grandparent(parent);
                 grandparent.RNextTok('/');
-                if (leaves.contains(TString(grandparent))) {
-                    continue;
-                }
+                const auto* ancestor = objects.FindPtr(TString(grandparent));
+                const bool underLeaf = ancestor && ancestor->Kind == EObjectKind::Leaf;
+                const auto* owner = underLeaf ? objects.FindPtr(TString(parent)) : nullptr;
+                const bool nestedDirectory = owner && owner->Kind == EObjectKind::Directory;
                 const auto* root = mappedRoots.FindPtr(key);
                 const bool excludedRoot = root && IsExcluded(root->c_str(), ExclusionPatterns);
                 const bool excluded = IsExcluded(key.c_str(), ExclusionPatterns) || (excludedRoot && !marker.Scheme);
@@ -341,19 +347,26 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 };
                 // An excluded parent's type can still determine whether its
                 // children are independent objects or private index tables.
-                const bool possibleIndex = marker.Table && replacedTables.contains(TString(grandparent))
-                    && NKikimr::NTableIndex::IsPersistentImplTable(name) && (!excluded || hasSelectedChildren());
-                const bool classify = (!excluded && (!marker.Scheme || root || possibleIndex))
-                    || (marker.Scheme && marker.Metadata && hasSelectedChildren());
+                const bool indexName = marker.Table && NKikimr::NTableIndex::IsPersistentImplTable(name);
+                const bool possibleIndex = indexName && ancestor && ancestor->Table
+                    && (ancestor->Kind == EObjectKind::Directory || nestedDirectory)
+                    && (!excluded || hasSelectedChildren());
+                const bool classify = (!excluded && (!marker.Scheme || root || possibleIndex || underLeaf))
+                    || (marker.Metadata && hasSelectedChildren());
                 const bool directory = marker.Metadata && classify && s3Client->IsDirectoryBackup(key + "/metadata.json");
-                if (directory && marker.Table) {
-                    replacedTables.insert(key);
-                } else if (!directory && marker.Scheme) {
+                if (directory) {
+                    // Independent backups can be nested below an excluded table.
+                    // A directory cannot be a private implementation table.
+                    marker.Kind = EObjectKind::Directory;
+                } else if (marker.Scheme) {
+                    if (underLeaf && !nestedDirectory) {
+                        continue;
+                    }
                     if (possibleIndex && isStaleIndex(key, parent, grandparent)) {
                         continue;
                     }
                     // A stale index cannot own descendants in a newer backup.
-                    leaves.insert(key);
+                    marker.Kind = EObjectKind::Leaf;
                 }
                 if (excluded || (!directory && !marker.Scheme)) {
                     continue;

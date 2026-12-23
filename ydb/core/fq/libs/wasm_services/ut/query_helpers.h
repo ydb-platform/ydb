@@ -104,7 +104,7 @@ struct TQueryTransformEnv {
     NYql::NDq::TFakeCASetup Setup;
 
     TQueryTransformEnv(const TBinding& binding, ui32 timeoutMs = 5000, ui32 batchRows = 1, ui32 batchBytes = 0, ui32 maxBufferedRows = 65536,
-        ui64 maxBufferedBytes = 0, bool grpcInsecure = true, bool useStore = false)
+        ui64 maxBufferedBytes = 0, bool grpcInsecure = true, bool useStore = false, ui32 cpuBudgetMs = 0)
         : Module(MakeTempName())
         , Manifest(MakeTempName())
     {
@@ -117,6 +117,7 @@ struct TQueryTransformEnv {
         module->SetModulePath(Module.Name());
         module->SetManifestPath(Manifest.Name());
         config.SetCallTimeoutMs(timeoutMs);
+        config.SetCpuBudgetMs(cpuBudgetMs);
         config.SetMaxBatchRows(batchRows);
         config.SetMaxBatchBytes(batchBytes);
         config.SetMaxBufferedRows(maxBufferedRows);

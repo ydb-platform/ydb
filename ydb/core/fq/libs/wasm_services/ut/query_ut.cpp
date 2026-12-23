@@ -1,8 +1,56 @@
 #include "query_helpers.h"
 
+#include <util/generic/scope.h>
+
 using namespace NFq::NWasmServices::NTestHelpers;
 
 Y_UNIT_TEST_SUITE(TFqWasmQueryTest) {
+    Y_UNIT_TEST(LocalServiceRejectsRequiredNativeModules) {
+        NJson::TJsonValue manifest;
+        UNIT_ASSERT(NJson::ReadJsonTree(NResource::Find("/ydb/udfs/wasm/profile/manifest.json"), &manifest, true));
+        manifest["required_native_modules"].AppendValue("native_math");
+        TTempFile file(MakeTempName());
+        TFileOutput(file.Name()).Write(NJson::WriteJson(manifest, false));
+        NFq::NConfig::TWasmServicesConfig config;
+        config.SetEnabled(true);
+        config.SetModuleSource(NFq::NConfig::TWasmServicesConfig::LOCAL_FILES);
+        auto* module = config.AddModules();
+        module->SetModulePath("must-not-be-read");
+        module->SetManifestPath(file.Name());
+        UNIT_ASSERT_EXCEPTION_CONTAINS(CreateServiceModuleSource(config), yexception, "required_native_modules");
+    }
+
+    Y_UNIT_TEST(StoreRejectsNativeDependenciesOnlyForSelectedService) {
+        auto& catalog = GetWasmModuleCatalog();
+        auto profile = std::make_shared<TWasmModuleArtifact>();
+        profile->Manifest = ParseManifest(NResource::Find("/ydb/udfs/wasm/profile/manifest.json"));
+        profile->ModuleName = profile->Manifest.ModuleName;
+        auto echo = std::make_shared<TWasmModuleArtifact>();
+        echo->Manifest = ParseManifest(NResource::Find("/ydb/udfs/wasm/echo/manifest.json"));
+        echo->ModuleName = echo->Manifest.ModuleName;
+        echo->Manifest.RequiredNativeModules.push_back("native_math");
+        catalog.Register(profile);
+        catalog.Register(echo);
+        Y_DEFER {
+            catalog.Unregister(profile->ModuleName);
+            catalog.Unregister(echo->ModuleName);
+        };
+
+        NFq::NConfig::TWasmServicesConfig config;
+        config.SetEnabled(true);
+        auto factory = CreateServiceGatewayFactory(config, TestServiceConnections());
+        auto gateway = factory->CreateDqFunctionGateway(profile->ModuleName, {}, "service");
+        UNIT_ASSERT_VALUES_EQUAL(gateway->ResolveFunction({}, "Profile").GetValueSync().Type, profile->ModuleName);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(factory->CreateDqFunctionGateway(echo->ModuleName, {}, "service"), yexception, "required_native_modules");
+
+        // A module may also be replaced between query preparation and execution.
+        auto source = CreateServiceModuleSource(config);
+        auto replacement = std::make_shared<TWasmModuleArtifact>(*profile);
+        replacement->Manifest.RequiredNativeModules.push_back("native_math");
+        catalog.Register(replacement);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(source->Load(profile->ModuleName), yexception, "required_native_modules");
+    }
+
     Y_UNIT_TEST(StoreAcceptsModulesLoadedAfterFactoryStartup) {
         THttpMock http;
         TGrpcMock grpc;
@@ -137,6 +185,55 @@ Y_UNIT_TEST_SUITE(TFqWasmQueryTest) {
         const auto factory = CreateServiceGatewayFactory(config, TestServiceConnections());
         UNIT_ASSERT_VALUES_EQUAL(
             factory->CreateDqFunctionGateway("WASM_PROFILE", {}, "service")->ResolveFunction({}, "Profile").GetValueSync().Type, "WASM_PROFILE");
+    }
+
+    Y_UNIT_TEST(DqGuestCpuBudgetForLargeValidResponse) {
+        // Legal 256-byte names encoded as JSON escapes keep the parser busy within the 32 KiB wire limit.
+        TString escaped;
+        for (size_t i = 0; i < MaxProfileNameBytes; ++i) {
+            escaped += "\\u0061";
+        }
+        TVector<ui64> ids;
+        TString response = "[";
+        for (ui64 id = 1; id <= 20; ++id) {
+            if (!ids.empty()) {
+                response += ",";
+            }
+            ids.push_back(id);
+            response += TStringBuilder() << R"({"id":)" << id << R"(,"name":")" << escaped << R"(","score":97,"version":1})";
+        }
+        response += "]";
+        UNIT_ASSERT(response.size() <= MaxProfileBatchResponseBytes);
+        response.resize(MaxProfileBatchResponseBytes, ' ');
+
+        for (const ui32 cpuBudgetMs : { 5000u, 1u }) {
+            THttpMock http;
+            TGrpcMock grpc;
+            TQueryTransformEnv env(Bindings(http, grpc)[2], 10000, 64, MaxProfileBatchBytes, 64, 0, true, false, cpuBudgetMs);
+            const auto error = env.Setup.AsyncOutputPromises->Issue.GetFuture();
+            env.Start(ids);
+            Eventually([&] {
+                return http.State->Count() || error.HasValue();
+            });
+            if (http.State->Count()) {
+                http.State->Reply(0, response, 200);
+            }
+            Eventually([&] {
+                return env.Output->Finished.load() || error.HasValue();
+            });
+            std::lock_guard lock(env.Output->Mutex);
+            if (cpuBudgetMs == 1) {
+                UNIT_ASSERT(error.HasValue());
+                UNIT_ASSERT_STRING_CONTAINS(error.GetValue().ToString(), "WASM service execution failed");
+                UNIT_ASSERT(env.Output->Rows.empty());
+                UNIT_ASSERT(!env.Output->Finished);
+            } else {
+                UNIT_ASSERT(!error.HasValue());
+                UNIT_ASSERT_VALUES_EQUAL(env.Output->Rows.size(), ids.size());
+                UNIT_ASSERT_VALUES_EQUAL(env.Output->Rows.back().Id, ids.back());
+                UNIT_ASSERT_VALUES_EQUAL(env.Output->Rows.back().NameBytes, MaxProfileNameBytes);
+            }
+        }
     }
 
     Y_UNIT_TEST(DqBatchByteQuotaReservesOutputRows) {

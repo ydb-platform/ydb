@@ -14,13 +14,13 @@ using namespace NYdb::NWasm::NServices;
 
 class TStoreModuleSource final: public IServiceModuleSource {
 public:
-    TVector<TServiceManifest> Describe() const override {
-        TVector<TServiceManifest> result;
+    TVector<TServiceModuleDescription> Describe() const override {
+        TVector<TServiceModuleDescription> result;
         auto& catalog = GetWasmModuleCatalog();
         for (const auto& name : catalog.ListModuleNames()) {
             const auto module = catalog.FindByModuleName(name);
             if (module && module->Manifest.Services) {
-                result.push_back(*module->Manifest.Services);
+                result.emplace_back(module->Manifest);
             }
         }
         return result;
@@ -29,6 +29,8 @@ public:
     TWasmModuleArtifactPtr Load(const TString& name) override {
         auto module = GetWasmModuleCatalog().FindByModuleName(name);
         Y_ENSURE(module && module->Manifest.Services, "WASM service module is not loaded in UDF Store");
+        // The catalog entry may have changed since query preparation.
+        TServiceModuleDescription(module->Manifest).Validate();
         return module;
     }
 };
@@ -51,7 +53,7 @@ public:
             const TFile file(manifestPath, RdOnly);
             Y_ENSURE(file.GetLength() <= 65536, "WASM service manifest exceeds byte limit");
             auto manifest = ParseManifest(TFileInput(file).ReadAll());
-            Y_ENSURE(manifest.Services, "Expected a WASM service module manifest");
+            TServiceModuleDescription(manifest).Validate();
             Y_ENSURE(manifest.RequiredLibraries.empty(), "Local WASM services require self-contained modules");
             const auto name = manifest.ModuleName;
             Y_ENSURE(Modules.emplace(name, TEntry{ path, std::move(manifest), {} }).second, "Duplicate WASM service module name");
@@ -65,10 +67,10 @@ public:
         Y_ENSURE(!Modules.empty(), "WASM service modules are required");
     }
 
-    TVector<TServiceManifest> Describe() const override {
-        TVector<TServiceManifest> result;
+    TVector<TServiceModuleDescription> Describe() const override {
+        TVector<TServiceModuleDescription> result;
         for (const auto& [_, entry] : Modules) {
-            result.push_back(*entry.Manifest.Services);
+            result.emplace_back(entry.Manifest);
         }
         return result;
     }
@@ -91,6 +93,17 @@ public:
     }
 };
 }   // namespace
+
+TServiceModuleDescription::TServiceModuleDescription(const TWasmManifest& manifest)
+    : Services(manifest.Services)
+    , RequiresNativeModules(!manifest.RequiredNativeModules.empty())
+{
+}
+
+void TServiceModuleDescription::Validate() const {
+    Y_ENSURE(Services, "Expected a WASM service module manifest");
+    Y_ENSURE(!RequiresNativeModules, "WASM service module " << Services->Name << " does not support required_native_modules");
+}
 
 IServiceModuleSource::TPtr CreateServiceModuleSource(const NConfig::TWasmServicesConfig& config) {
     Y_ENSURE(config.GetEnabled(), "WASM services are disabled");

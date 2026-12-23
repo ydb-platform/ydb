@@ -39,6 +39,13 @@ Local modules compile once during registration and require a restart to update.
 Both sources use the same compartment, async runtime, HTTP/gRPC transport,
 credentials, user pool, limits, deadline and cancellation paths.
 
+Service compartments do not load native providers. FQ rejects a nonempty
+`required_native_modules` list for both service-only and mixed modules.
+In Store mode FQ checks the selected module during query preparation and
+checks it again when the transform loads it, in case the catalog changed.
+Other entries in the catalog remain usable. In local mode FQ checks each
+configured manifest before compilation.
+
 This example selects local modules (omit `Modules` and `ModuleSource` to use Store):
 
 ```protobuf
@@ -60,8 +67,15 @@ WasmServices {
   MaxTransportOperations: 1024
   MaxTransportBytes: 268435456
   CallTimeoutMs: 30000
+  CpuBudgetMs: 500
 }
 ```
+
+`CpuBudgetMs` limits guest CPU time per invocation (one batch), accumulated
+across resumes. Waiting for network I/O does not consume this budget.
+Omitting the setting or setting it to zero keeps the runtime default of 100 ms.
+Large responses may need more CPU time for decoding even within `MaxBatchBytes`.
+The separate `CallTimeoutMs` deadline includes network waits.
 
 Enable `EXTERNAL_SERVICE` in the existing control-plane storage connection-type
 allowlist (`AvailableConnection`). Create connections through the ordinary FQ

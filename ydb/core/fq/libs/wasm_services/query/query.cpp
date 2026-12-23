@@ -106,6 +106,7 @@ struct TPreparedConfig {
     ui32 BatchRows = 1;
     ui32 BatchBytes = MaxServiceBatchBytes;
     TDuration Timeout = TDuration::Seconds(30);
+    NAsync::TLimits RuntimeLimits;
 };
 
 ui32 Scheme(EValueType type) {
@@ -241,7 +242,7 @@ public:
             limits.MaxPayloadBytes = Config->BatchBytes;
             Transport = std::make_shared<TTransport>(TVector<TBinding>{ Binding }, SharedTransport->Get(), limits);
             auto wasmAlloc = std::make_shared<TScopedAlloc>(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), false);
-            Runtime = std::make_unique<NAsync::TRuntime>(std::move(query), std::move(wasmAlloc), Transport, NAsync::TLimits{},
+            Runtime = std::make_unique<NAsync::TRuntime>(std::move(query), std::move(wasmAlloc), Transport, Config->RuntimeLimits,
                 [system = NActors::TActivationContext::ActorSystem(), owner = SelfId()] {
                     system->Send(new NActors::IEventHandle(owner, owner, new TEvReady));
                 });
@@ -535,12 +536,13 @@ NYql::TDqFunctionGatewayFactory::TPtr CreateServiceGatewayFactory(
     const ui32 bytes = config.GetMaxBatchBytes() ? config.GetMaxBatchBytes() : MaxServiceBatchBytes;
     const ui32 rows = config.GetMaxBatchRows() ? config.GetMaxBatchRows() : 1;
     const ui64 bufferedBytes = config.GetMaxBufferedBytes() ? config.GetMaxBufferedBytes() : 64 << 20;
-    for (auto& module : source->Describe()) {
-        auto manifest = std::make_shared<TServiceManifest>(std::move(module));
-        factory->Register(manifest->Name, [manifest, aliases, bytes, rows, bufferedBytes](const auto&, const TString& connection) {
+    for (const auto& module : source->Describe()) {
+        factory->Register(module.Services->Name, [module, aliases, bytes, rows, bufferedBytes](const auto&, const TString& connection) {
             const auto it = aliases.find(connection);
             Y_ENSURE(it != aliases.end(), "Unknown or inaccessible external service connection");
-            return std::make_shared<TServiceGateway>(manifest, connection, it->second, bytes, rows, bufferedBytes);
+            // An unsupported module in the shared catalog must not disable unrelated queries.
+            module.Validate();
+            return std::make_shared<TServiceGateway>(module.Services, connection, it->second, bytes, rows, bufferedBytes);
         });
     }
     return factory;
@@ -552,8 +554,8 @@ void RegisterServiceTransforms(
     // Compile local modules at startup, never on a transform's user-pool turn.
     // Store modules arrive asynchronously and are already compiled by UDF Store.
     if (config.GetModuleSource() == NConfig::TWasmServicesConfig::LOCAL_FILES) {
-        for (const auto& manifest : source->Describe()) {
-            source->Load(manifest.Name);
+        for (const auto& module : source->Describe()) {
+            source->Load(module.Services->Name);
         }
     }
     auto sharedTransport = std::make_shared<TSharedTransport>();
@@ -586,6 +588,9 @@ void RegisterServiceTransforms(
             }
             if (config.GetCallTimeoutMs()) {
                 prepared->Timeout = TDuration::MilliSeconds(config.GetCallTimeoutMs());
+            }
+            if (config.GetCpuBudgetMs()) {
+                prepared->RuntimeLimits.CpuBudget = TDuration::MilliSeconds(config.GetCpuBudgetMs());
             }
             if (config.GetMaxBatchRows()) {
                 prepared->BatchRows = config.GetMaxBatchRows();

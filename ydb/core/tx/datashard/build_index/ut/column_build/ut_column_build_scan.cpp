@@ -299,6 +299,35 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         UNIT_ASSERT(!response.HasLastKeyAck());
     }
 
+    Y_UNIT_TEST(DefaultScanReportsLegacyProgressAndStoresValues) {
+        TColumnBuildScanTest test;
+        test.InsertKeys({1, 2});
+
+        TBlockEvents<TScanProgress> progress(test.Runtime, IsColumnBuildProgress);
+        const auto response = test.SendAndWait(test.MakeDefaultScan(1, test.TakeSnapshot()));
+        UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::DONE, response.DebugString());
+        UNIT_ASSERT_C(!response.HasMeteringStats(), response.DebugString());
+
+        UNIT_ASSERT_VALUES_EQUAL(progress.size(), 1u);
+        const auto& batch = progress.front()->Get()->Record;
+        const auto lastKey = TCell::Make<ui32>(2);
+        const auto bytesPerRow = TSerializedCellVec::SerializedSize({lastKey})
+            + TSerializedCellVec::SerializedSize({TCell::Make<ui32>(555)});
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetRowsDelta(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetBytesDelta(), 2 * bytesPerRow);
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetLastKeyAck(), TSerializedCellVec::Serialize({lastKey}));
+        UNIT_ASSERT_C(!batch.HasMeteringStats(), batch.DebugString());
+
+        test.PublishColumnForReads();
+        const auto rows = test.ReadRows();
+        UNIT_ASSERT_VALUES_EQUAL(rows->GetRowsCount(), 2u);
+        for (ui32 key = 1; key <= 2; ++key) {
+            const auto cells = rows->GetCells(key - 1);
+            UNIT_ASSERT_VALUES_EQUAL(cells[0].AsValue<ui32>(), key);
+            UNIT_ASSERT_VALUES_EQUAL(cells[1].AsValue<ui32>(), 555u);
+        }
+    }
+
     Y_UNIT_TEST(GeneratedTerminalReportsCumulativeMeteringWhenProgressIsLost) {
         NKikimrSchemeOp::TDefaultExpressionColumnDescription expression;
         expression.SetStored(true);
@@ -593,7 +622,7 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         runtime.WaitFor("acknowledged first batch", [&] { return !progress.empty(); }, TDuration::Seconds(10));
 
         const auto acknowledged = progress.front()->Get()->Record;
-        UNIT_ASSERT(acknowledged.HasLastKeyAck());
+        UNIT_ASSERT_VALUES_EQUAL(acknowledged.GetLastKeyAck(), TSerializedCellVec::Serialize({TCell::Make<ui32>(101)}));
         UNIT_ASSERT(acknowledged.HasMeteringStats());
         UNIT_ASSERT_VALUES_EQUAL(acknowledged.GetMeteringStats().GetUploadRows(), 2u);
         UNIT_ASSERT_VALUES_EQUAL(acknowledged.GetMeteringStats().GetReadRows(), 2u);

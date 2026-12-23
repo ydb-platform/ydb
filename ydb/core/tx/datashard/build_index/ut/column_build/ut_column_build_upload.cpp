@@ -81,8 +81,11 @@ public:
     }
 
     void CheckOverloadRetriesAcrossShards() {
-        TBlockEvents<TUpload> uploads(Runtime);
         constexpr ui32 secondKey = 1u << 31;
+        InsertKeyOnShard(1, 0);
+        InsertKeyOnShard(secondKey, 1);
+
+        TBlockEvents<TUpload> uploads(Runtime);
         const auto uploader = StartFillWithUploadActor({1, secondKey}, 100);
         Runtime.EnableScheduleForActor(uploader);
         Runtime.WaitFor("two initial requests", [&] { return uploads.size() == 2; }, TDuration::Seconds(10));
@@ -118,6 +121,8 @@ public:
         uploads.Stop().Unblock();
         const auto result = WaitUploadActorResponse();
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, Ydb::StatusIds::SUCCESS, result->Get()->Issues.ToString());
+        ExpectRows({{1, 100}});
+        ExpectRows({{secondKey, 100}}, 1);
     }
 
     void MoveValueToAlternateFamily() {

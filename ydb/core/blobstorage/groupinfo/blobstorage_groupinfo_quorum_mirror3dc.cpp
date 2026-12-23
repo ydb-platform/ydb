@@ -466,6 +466,17 @@ TStackVec<std::array<ui32, 3>, 7> TBlobStorageGroupInfo::TBlobQuorum::GetWriteQu
     return result;
 }
 
+bool TBlobStorageGroupInfo::HasMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config,
+        const TGroupVDisks& unconfirmed) {
+    // Consider the least available three domains in each realm of any subgroup.
+    auto available = CountFailedDomainsByRealm(unconfirmed);
+    for (ui32& count : available) {
+        count = 3 - Min<ui32>(3, count);
+    }
+    const TBlobQuorum quorum(config.Realms, config.State, *GetMirror3dcGroupLayouts(config.State));
+    return quorum.CheckEnsuredLayout(available);
+}
+
 bool TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config,
         const TGroupVDisks& uncertainDisks) {
     const auto* topology = uncertainDisks.GetTopology();

@@ -159,7 +159,11 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
             TGroup& group = Groups[message.GroupId];
             group.Info = *message.Info;
             group.Next = *next;
-            if (message.Info->PolicyStep) {
+            if (message.Info->PolicyStep && ChangesMirror3dcInvariant(*config, *next)) {
+                // In particular, do not remove the penultimate realm until the survivors
+                // have applied the metadata inherited from before the first exclusion.
+                group.Stage = EStage::CheckPromotion;
+            } else if (message.Info->PolicyStep) {
                 group.Stage = EStage::Propose;
                 RepairGroups.insert(message.GroupId);
                 ProposeState(message.GroupId, &group);
@@ -184,7 +188,10 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
             }
         }
         if (group.Stage == EStage::CheckPromotion) {
-            // Every placement allowed by the next E must include at least one confirmed VDisk.
+            // Metadata must survive on a complete E layout and intersect every possible E.
+            if (!TBlobStorageGroupInfo::HasMirror3dcEnsuredLayout(group.Next, uncertain)) {
+                return false;
+            }
             return !TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(group.Next, uncertain);
         }
         TBlobStorageGroupInfo::TDynamicInfo dynamic(TGroupId::FromValue(groupId), group.Info.Generation);

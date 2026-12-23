@@ -531,7 +531,7 @@ namespace NKikimr::NStorage {
 
         TActorId StaticGroupStateActor;
         TActorId StartupBridgeFailoverActor;
-        THashMap<ui32, ui32> StaticGroupRepairGenerations;
+        THashMap<ui32, ui64> StaticGroupRepairGenerations;
         void RefreshStaticGroupRepairs();
         void StopStaticGroupRepairs();
         void Handle(NGroupSyncer::TEvGroupState::TEvPropose::TPtr ev);

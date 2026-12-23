@@ -312,14 +312,14 @@ using namespace NYql::NDq;
 using namespace NYql::NDqProto;
 
 IActor* CreateKqpScanComputeActor(const TActorId& executerId, ui64 txId,
-    TDqTask* task, IDqAsyncIoFactory::TPtr asyncIoFactory,
+    TDqTaskSettings&& task, IDqAsyncIoFactory::TPtr asyncIoFactory,
     const NYql::NDq::TComputeRuntimeSettings& settings, const TComputeMemoryLimits& memoryLimits, NWilson::TTraceId traceId,
-    TIntrusivePtr<NActors::TProtoArenaHolder> arena, NScheduler::TSchedulableOptions schedulableOptions,
+    NScheduler::TSchedulableOptions schedulableOptions,
     NKikimrConfig::TTableServiceConfig::EBlockTrackingMode mode,
     TIntrusiveConstPtr<NACLib::TUserToken> userToken, const TString& database)
 {
-    return new NScanPrivate::TKqpScanComputeActor(std::move(schedulableOptions), executerId, txId, task, std::move(asyncIoFactory),
-        settings, memoryLimits, std::move(traceId), std::move(arena), mode, std::move(userToken), database);
+    return new NScanPrivate::TKqpScanComputeActor(std::move(schedulableOptions), executerId, txId, std::move(task), std::move(asyncIoFactory),
+        settings, memoryLimits, std::move(traceId), mode, std::move(userToken), database);
 }
 
 IActor* CreateKqpScanFetcher(const NKikimrKqp::TKqpSnapshot& snapshot, std::vector<NActors::TActorId>&& computeActors,

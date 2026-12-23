@@ -32,6 +32,16 @@ TString InterruptInheritanceExceptDescribe(const TString& initialAcl) {
     return resultAcl;
 }
 
+bool IsValidSecretMode(const NKikimrSchemeOp::TSecretSchemaOp& secret) {
+    const auto& unknown = secret.unknown_fields();
+    for (int i = 0; i < unknown.field_count(); ++i) {
+        if (unknown.field(i).number() == NKikimrSchemeOp::TSecretSchemaOp::kModeFieldNumber) {
+            return false;
+        }
+    }
+    return !secret.HasMode() || NKikimrSchemeOp::TSecretDescription::EMode_IsValid(secret.GetMode());
+}
+
 } // namespace NKikimr::NSchemeShard
 
 namespace {
@@ -223,6 +233,11 @@ public:
             return result;
         }
 
+        if (!IsValidSecretMode(createSecretProto)) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, "Invalid secret mode");
+            return result;
+        }
+
         const auto secretPathId = context.SS->AllocatePathId();
         context.MemChanges.GrabNewPath(context.SS, secretPathId);
         context.MemChanges.GrabPath(context.SS, parentPath->PathId);
@@ -276,6 +291,9 @@ public:
         NKikimrSchemeOp::TSecretDescription secretDescription;
         secretDescription.SetName(createSecretProto.GetName());
         secretDescription.SetValue(createSecretProto.GetValue());
+        secretDescription.SetMode(
+            createSecretProto.HasMode() ? createSecretProto.GetMode() : NKikimrSchemeOp::TSecretDescription::NONE
+        );
 
         const auto secretInfo = TSecretInfo::Create(std::move(secretDescription));
         context.SS->Secrets.Set(secretPathId, secretInfo);
@@ -362,14 +380,7 @@ ISubOperation::TPtr CreateNewSecret(TOperationId id, const TTxTransaction& tx, T
             // Convert to alter: build an alter transaction from the create transaction
             TTxTransaction alterTx = tx;
             alterTx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterSecret);
-            auto* alterSecret = alterTx.MutableAlterSecret();
-            alterSecret->SetName(createSecretProto.GetName());
-            if (createSecretProto.HasValue()) {
-                alterSecret->SetValue(createSecretProto.GetValue());
-            }
-            if (createSecretProto.HasInheritPermissions()) {
-                alterSecret->SetInheritPermissions(createSecretProto.GetInheritPermissions());
-            }
+            alterTx.MutableAlterSecret()->CopyFrom(createSecretProto);
             return CreateAlterSecret(id, alterTx);
         }
     }

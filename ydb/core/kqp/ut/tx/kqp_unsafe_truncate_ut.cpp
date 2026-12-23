@@ -32,6 +32,9 @@ constexpr const char* IndexPath = "/Root/UnsafeTruncateTable/idx/indexImplTable"
 TKikimrRunner MakeRunner(bool enableUnsafeTruncate) {
     auto settings = TKikimrSettings().SetWithSampleTables(false);
     settings.FeatureFlags.SetEnableUnsafeTruncateTable(enableUnsafeTruncate);
+    // The part-count gate reads the schemeshard's resolved snapshot, which
+    // is baked at boot: the control must be set before the runner starts.
+    settings.Controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
     return TKikimrRunner(settings);
 }
 
@@ -175,7 +178,6 @@ ui64 CountOf(TSession& session, const TString& path) {
 
 void SplitShard(TKikimrRunner& kikimr, const TString& path, ui64 shard, ui64 splitKey) {
     auto& runtime = *kikimr.GetTestServer().GetRuntime();
-    TControlBoard::SetValue(-1, runtime.GetAppData().Icb->SchemeShardControls.SplitMergePartCountLimit);
 
     auto sender = runtime.AllocateEdgeActor();
 
@@ -204,7 +206,6 @@ void SplitShard(TKikimrRunner& kikimr, const TString& path, ui64 shard, ui64 spl
 
 void MergeShards(TKikimrRunner& kikimr, const TString& path, ui64 left, ui64 right) {
     auto& runtime = *kikimr.GetTestServer().GetRuntime();
-    TControlBoard::SetValue(-1, runtime.GetAppData().Icb->SchemeShardControls.SplitMergePartCountLimit);
 
     auto sender = runtime.AllocateEdgeActor();
 

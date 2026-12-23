@@ -79,10 +79,6 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(sender);
     }
 
-    void SetSplitMergePartCountLimit(TTestActorRuntime* runtime, i64 val) {
-        TControlBoard::SetValue(val, runtime->GetAppData().Icb->SchemeShardControls.SplitMergePartCountLimit);
-    }
-
     class TReplyPipeStub : public TActor<TReplyPipeStub> {
     public:
         TReplyPipeStub(TActorId owner, TActorId client)
@@ -443,6 +439,12 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
                 settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpScanQuerySourceRead(testActorType == ETestActorType::SorceRead);
                 settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpDataQueryStreamIdxLookupJoin(true);
                 settings.SetDomainRoot(KikimrDefaultUtDomainRoot);
+                // The part-count gate reads the schemeshard's resolved
+                // snapshot, which is baked at boot: set the control before
+                // the server starts, not mid-test.
+                NKikimrConfig::TImmediateControlsConfig controls;
+                controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+                settings.SetControls(controls);
 
                 Kikimr.ConstructInPlace(settings);
                 Server = &Kikimr->GetTestServer();
@@ -465,8 +467,6 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
             }
 
             CollectKeysTo(&CollectedKeys, Runtime, Sender);
-
-            SetSplitMergePartCountLimit(Runtime, -1);
         }
 
         TVector<ui64> Shards() {
@@ -507,10 +507,15 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         NKikimrConfig::TAppConfig config;
         config.MutableTableServiceConfig()->SetEnableKqpScanQuerySourceRead(true);
         config.MutableTableServiceConfig()->MutableAggregationConfig()->SetDSScanMinimalThreads(2);
+        // The part-count gate reads the schemeshard's resolved snapshot,
+        // which is baked at boot: set the control before the server starts.
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         auto settings = Tests::TServerSettings(ports.GetPort(2134))
             .SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetAppConfig(config);
+            .SetAppConfig(config)
+            .SetControls(controls);
         return new Tests::TServer(settings);
     }
 

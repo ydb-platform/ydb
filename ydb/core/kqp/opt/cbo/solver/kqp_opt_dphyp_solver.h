@@ -141,9 +141,17 @@ protected:
 template <typename TNodeSet>
 class TDPHypSolverShuffleElimination : public TDPHypSolverBase<TNodeSet, TDPHypSolverShuffleElimination<TNodeSet>> {
 public:
+    // graph defines the relations, join predicates and constraints on join order.
+    // ctx checks which join algorithms apply and estimates their costs.
+    // orderingFSM tracks which partitionings each candidate plan satisfies,
+    // including those implied by join key equalities.
+    //
     // Suppose A and B are both hash-partitioned by id. For A JOIN B ON A.id = B.id,
     // DPHyp can skip both shuffles if allowBothSides is true. Otherwise it plans
     // to reshuffle the smaller input.
+    //
+    // hardTimeout limits join enumeration in Solve(). On timeout, the caller
+    // falls back to the original join order.
     TDPHypSolverShuffleElimination(
         TJoinHypergraph<TNodeSet>& graph,
         IProviderContext& ctx,

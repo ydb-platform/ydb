@@ -63,7 +63,6 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/actors/struct_log/log_stack.h>
 #include <ydb/services/metadata/service.h>
-#include <ydb/services/workload_manager/common/helpers.h>
 #include <ydb/services/workload_manager/gateway.h>
 
 #include <library/cpp/lwtrace/mon/mon_lwtrace.h>
@@ -515,6 +514,12 @@ public:
     }
 };
 
+// The compute scheduler knows KQP queries by transaction ids, which start at FirstDistributedTxId.
+ui64 BuildCompactionQueryId() {
+    static TAtomicCounter counter = 0;
+    return (FirstDistributedTxId >> 1) | counter.Inc();
+}
+
 }   // namespace
 
 void TColumnShard::SetupCompaction(const std::set<TInternalPathId>& pathIds) {
@@ -526,9 +531,7 @@ TString TColumnShard::GetCompactionPool() const {
     if (!app.FeatureFlags.GetEnableCompositeConveyorScheduling() || !app.KqpComputeScheduler || !app.KqpComputeScheduler->IsEnabled()) {
         return {};
     }
-    if (!app.WorkloadManagerConfig.GetEnabled() &&
-        (!app.FeatureFlags.GetEnableResourcePools() ||
-            (!app.FeatureFlags.GetEnableResourcePoolsOnServerless() && NWorkloadManager::IsServerlessDatabaseId(DatabaseId)))) {
+    if (!app.WorkloadManagerGateway || !app.WorkloadManagerGateway->IsResourcePoolsEnabled(DatabaseId)) {
         return {};
     }
     const auto& index = TablesManager.GetPrimaryIndexSafe().GetVersionedIndex();
@@ -537,7 +540,7 @@ TString TColumnShard::GetCompactionPool() const {
     }
     // Like a query without an explicit pool, a table without the option does not wait for an absent pool.
     const TString& pool = app.ColumnShardConfig.GetDefaultCompactionResourcePool();
-    return pool && app.WorkloadManagerGateway && app.WorkloadManagerGateway->GetPoolSettings(DatabaseId, pool) ? pool : TString{};
+    return pool && app.WorkloadManagerGateway->GetPoolSettings(DatabaseId, pool) ? pool : TString{};
 }
 
 void TColumnShard::TryScheduleCompaction(const std::set<TInternalPathId>& pathIds) {
@@ -590,7 +593,7 @@ void TColumnShard::TryScheduleCompaction(const std::set<TInternalPathId>& pathId
         BackgroundController.UpdateWaitingPriority(priority);
         if (pool) {
             if (!PendingCompactionCpu) {
-                PendingCompactionCpu = std::make_shared<NOlap::TCompactionCpu>(DatabaseId, pool, BuildEphemeralTxId());
+                PendingCompactionCpu = std::make_shared<NOlap::TCompactionCpu>(DatabaseId, pool, BuildCompactionQueryId());
             }
             CompactionCpuRequestQueued = true;
             NPrioritiesQueue::TCompServiceOperator::Ask(

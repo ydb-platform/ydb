@@ -46,6 +46,11 @@ public:
         return std::nullopt;
     }
 
+    // Follows the current configuration. An empty database id is checked against the global switch only.
+    virtual bool IsResourcePoolsEnabled(const TString& /*databaseId*/) const {
+        return false;
+    }
+
     /// Creates a classifier for queries.
     /// Returns nullptr when:
     ///  - the workload manager has not published its state yet (still initializing),

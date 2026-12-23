@@ -97,7 +97,6 @@ PEERDIR(
     ydb/library/slide_limiter/usage
     ydb/library/yql/dq/actors/compute
     ydb/public/api/protos
-    ydb/services/workload_manager/common
 )
 
 IF (OS_WINDOWS)

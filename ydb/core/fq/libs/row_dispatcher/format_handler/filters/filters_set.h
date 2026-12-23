@@ -34,6 +34,7 @@ public:
 struct TTopicFiltersConfig {
     NActors::TActorId CompileServiceId;
     std::shared_ptr<NYql::NDq::IMemoryQuotaManager> MemoryQuotaManager;
+    NMonitoring::TDynamicCounterPtr ReadGroupCounters;
 };
 
 ITopicFilters::TPtr CreateTopicFilters(NActors::TActorId owner, TTopicFiltersConfig config, NMonitoring::TDynamicCounterPtr counters);

@@ -1790,6 +1790,9 @@ protected:
         }
         ClearParsedData();
         Buffer.Clear();
+        if (!HasAlternatives) {
+            Replay.reset();
+        }
     }
 
 private:
@@ -2180,9 +2183,10 @@ private:
             ColumnsIndex[std::string_view(consumerColumns[i].Name)].push_back(i);
         }
 
-        if (std::none_of(ColumnsIndex.begin(), ColumnsIndex.end(), [](const auto& group) {
+        HasAlternatives = std::any_of(ColumnsIndex.begin(), ColumnsIndex.end(), [](const auto& group) {
                 return group.second.size() > 1;
-            })) {
+            });
+        if (!HasAlternatives) {
             Replay.reset();
         }
 
@@ -2224,6 +2228,7 @@ private:
     absl::flat_hash_map<std::string_view, std::unique_ptr<TSharedJsonProjection>> Projections;
     bool UseSharedProjections = false;
     bool ProjectionFailed = false;
+    bool HasAlternatives = false;
     bool ReportColumnErrors = false;
     bool CollectColumnErrors = false;
     TParserVector<TParserVector<TColumnFailure>> ColumnFailures;

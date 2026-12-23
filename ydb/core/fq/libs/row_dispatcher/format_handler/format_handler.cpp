@@ -791,6 +791,7 @@ private:
         if (!Filters) {
             auto config = Config.FiltersConfig;
             config.MemoryQuotaManager = Config.MemoryQuotaManager;
+            config.ReadGroupCounters = Counters.Desc.ReadGroupSubgroup;
             Filters = CreateTopicFilters(SelfId(), config, Counters.Desc.CountersSubgroup);
         }
     }

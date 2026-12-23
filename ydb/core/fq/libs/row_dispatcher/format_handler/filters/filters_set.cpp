@@ -84,7 +84,7 @@ public:
                         break;
                     }
                     if (invalid.empty()) {
-                        selectionMemory = std::make_unique<TMemoryQuota>(Config_.MemoryQuotaManager, "ClientRowSelectionMemory", Counters_);
+                        selectionMemory = std::make_unique<TMemoryQuota>(Config_.MemoryQuotaManager, "ClientRowSelectionMemory", Config_.ReadGroupCounters);
                         selectionMemory->Reserve(((numberRows + 63) / 64 + numberRows) * sizeof(ui64));
                         invalid.resize((numberRows + 63) / 64);
                         selected.reserve(numberRows);

@@ -638,6 +638,16 @@ Y_UNIT_TEST_SUITE(TestFormatHandler) {
         }), false) });
     }
 
+    Y_UNIT_TEST_F(UniqueFieldReleasesExceptionalReplay, TProjectionIsolationFixture) {
+        MakeHandler(true);
+        auto client = AddClient("[DataType; Int32]");
+        Handler->ParseRecords({ GetRecord(42, R"({"v":2147483648})"), GetRecord(43, R"({"v":2})") });
+        CheckData(client, { 43 }, TBatch{ IntRow(2, true) });
+        auto memory = Counters.ReadGroupSubgroup->GetSubgroup("component", "MemoryQuota");
+        UNIT_ASSERT_VALUES_EQUAL(memory->GetCounter("JsonReplayParserMemory")->Val(), 0);
+        UNIT_ASSERT(memory->FindCounter("ClientRowSelectionMemory"));
+    }
+
     Y_UNIT_TEST_F(ProjectionFailureQuotaAndRecovery, TProjectionIsolationFixture) {
         auto manager = std::make_shared<NYql::NDq::TGuaranteeQuotaManager>(32_MB, 32_MB);
         MakeHandler(true, manager);

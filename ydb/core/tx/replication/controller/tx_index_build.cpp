@@ -168,7 +168,7 @@ class TController::TTxIndexBuild: public TTxBase {
     }
 
     void Assign(NIceDb::TNiceDb& db) {
-        const i64 maxOpenWriteTxs = Self->GlobalMaxOpenWriteTxs;
+        const ui64 maxOpenWriteTxs = Self->GlobalMaxOpenWriteTxs;
         for (auto it = Self->PendingIndexTxIds.begin(); it != Self->PendingIndexTxIds.end();) {
             const auto id = TWorkerId::Parse((*it)->Get()->Record.GetWorker());
             const auto key = std::make_pair(id.ReplicationId(), id.TargetId());

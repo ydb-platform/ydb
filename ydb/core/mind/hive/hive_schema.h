@@ -321,10 +321,9 @@ struct Schema : NIceDb::Schema {
         struct Node : Column<1, Schema::Node::ID::ColumnType> {};
         struct TabletType : Column<2, NScheme::NTypeIds::Uint64> { using Type = TTabletTypes::EType;  };
         struct MaxCount : Column<3, NScheme::NTypeIds::Uint64> {};
-        struct Disabled : Column<4, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<Node, TabletType>;
-        using TColumns = TableColumns<Node, TabletType, MaxCount, Disabled>;
+        using TColumns = TableColumns<Node, TabletType, MaxCount>;
     };
 
     struct OperationsLog : Table<21> {

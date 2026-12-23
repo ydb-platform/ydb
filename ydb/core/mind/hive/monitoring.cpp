@@ -2164,79 +2164,37 @@ public:
             return true;
         }
 
-        const bool toggle = cgi.Has("enabletype") || cgi.Has("disabletype");
-        const bool enable = cgi.Has("enabletype");
-        const auto toggleType = ParseTabletType(cgi.Get(enable ? "enabletype" : "disabletype"));
-        if (toggle && (cgi.Has("enabletype") == cgi.Has("disabletype")
-            || cgi.Has("changetype") || cgi.Has("maxcount") || cgi.Has("resettype")
-            || toggleType == TTabletTypes::TypeInvalid || !Node->TabletAvailability.contains(toggleType)))
-        {
-            Error = "Toggle requires one supported tablet type and cannot be combined with quota changes";
-            return true;
-        }
-
         auto logAvailability = [&](TTabletTypes::EType type, TStringBuf action) {
             NJson::TJsonValue jsonUpdate;
             jsonUpdate["Type"] = GetTabletTypeShortName(type);
             jsonUpdate["RequestedAction"] = action;
             const auto restriction = Node->TabletAvailabilityRestrictions.find(type);
             const bool inherited = restriction == Node->TabletAvailabilityRestrictions.end();
-            const bool disabled = Node->DisabledTabletTypes.contains(type);
-            const ui64 effectiveMaxCount = Node->GetMaxCountForTabletType(type);
             if (inherited) {
                 jsonUpdate["MaxCount"] = "[default]";
             } else {
                 jsonUpdate["MaxCount"] = restriction->second;
             }
             jsonUpdate["Inherited"] = inherited;
-            jsonUpdate["Explicit"] = !inherited || disabled;
-            jsonUpdate["Disabled"] = disabled;
-            jsonUpdate["Enabled"] = effectiveMaxCount > 0;
-            jsonUpdate["EffectiveMaxCount"] = effectiveMaxCount;
+            jsonUpdate["EffectiveMaxCount"] = Node->GetMaxCountForTabletType(type);
             jsonOperation["TabletAvailability"].AppendValue(std::move(jsonUpdate));
         };
 
         TStringBuilder eventDetails;
-        if (toggle) {
-            ChangeRequest = true;
-            if (enable) {
-                Node->DisabledTabletTypes.erase(toggleType);
-                // A zero quota (local or inherited) needs an explicit allow in this request.
-                if (Node->GetMaxCountForTabletType(toggleType) == 0) {
-                    Node->SetTabletAvailabilityRestriction(toggleType, TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE);
-                    db.Table<Schema::TabletAvailabilityRestrictions>().Key(NodeId, toggleType)
-                        .Update<Schema::TabletAvailabilityRestrictions::MaxCount>(TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE);
-                }
-            } else {
-                Node->DisabledTabletTypes.insert(toggleType);
-            }
-            db.Table<Schema::TabletAvailabilityRestrictions>().Key(NodeId, toggleType)
-                .Update<Schema::TabletAvailabilityRestrictions::Disabled>(!enable);
-            eventDetails << "type=" << GetTabletTypeShortName(toggleType) << " enabled=" << enable << " ";
-            logAvailability(toggleType, enable ? "enable" : "disable");
-        }
         if (changeType != TTabletTypes::TypeInvalid && maxCount) {
             ChangeRequest = true;
             eventDetails << "type=" << GetTabletTypeShortName(changeType) << " maxCount=" << *maxCount << " ";
             db.Table<Schema::TabletAvailabilityRestrictions>().Key(NodeId, changeType).Update<Schema::TabletAvailabilityRestrictions::MaxCount>(*maxCount);
             Node->SetTabletAvailabilityRestriction(changeType, *maxCount);
-            Node->DisabledTabletTypes.erase(changeType);
-            db.Table<Schema::TabletAvailabilityRestrictions>().Key(NodeId, changeType)
-                .Update<Schema::TabletAvailabilityRestrictions::Disabled>(false);
             logAvailability(changeType, "set");
         }
         // For types the node does not report, reset can only remove an existing restriction
         if (resetType != TTabletTypes::TypeInvalid
-            && (Node->TabletAvailability.contains(resetType)
-                || Node->TabletAvailabilityRestrictions.contains(resetType)
-                || Node->DisabledTabletTypes.contains(resetType)))
+            && (Node->TabletAvailability.contains(resetType) || Node->TabletAvailabilityRestrictions.contains(resetType)))
         {
             ChangeRequest = true;
             eventDetails << "type=" << GetTabletTypeShortName(resetType) << " maxCount=default ";
-            Node->DisabledTabletTypes.erase(resetType);
             if (Node->ResetTabletAvailabilityRestriction(resetType)) {
-                db.Table<Schema::TabletAvailabilityRestrictions>().Key(NodeId, resetType)
-                    .Update<Schema::TabletAvailabilityRestrictions::Disabled>(false);
                 db.Table<Schema::TabletAvailabilityRestrictions>()
                   .Key(NodeId, resetType)
                   .Update<Schema::TabletAvailabilityRestrictions::MaxCount>(TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE);
@@ -3722,7 +3680,7 @@ function changeTypeAvailability(element, node, type, enable) {
         type: 'POST',
         dataType: 'json',
         url: '?TabletID=' + hiveId + '&node=' + node + '&page=TabletAvailability&'
-            + (enable ? 'enabletype=' : 'disabletype=') + type,
+            + (enable ? 'resettype=' : 'maxcount=0&changetype=') + type,
         success: function(result) { finish(result && result.status === 'ok'); },
         error: function() { finish(false); }
     });
@@ -4363,7 +4321,7 @@ public:
                         TTabletsRunningInfo current(node.Id, tabletType);
                         current.MaxCount = node.GetMaxCountForTabletType(tabletType);
                         if (auto it = node.TabletAvailability.find(tabletType); it != node.TabletAvailability.end()) {
-                            current.Explicit = it->second.IsSet || node.DisabledTabletTypes.contains(tabletType);
+                            current.Explicit = it->second.IsSet;
                         }
                         if (auto it = node.TabletsRunningByType.find(tabletType); it != node.TabletsRunningByType.end()) {
                             for (const auto* tablet : it->second) {
@@ -7296,13 +7254,12 @@ public:
             TStringBuilder availability;
             for (const auto& [type, avail] : node.TabletAvailability) {
                 availability << (availability.empty() ? "" : ", ") << GetTabletTypeShortName(type) << "=";
-                const ui64 maxCount = node.GetMaxCountForTabletType(type);
-                if (maxCount == TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE) {
+                if (avail.EffectiveMaxCount == TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE) {
                     availability << "default";
                 } else {
-                    availability << maxCount;
+                    availability << avail.EffectiveMaxCount;
                 }
-                if (avail.FromLocal.GetMaxCount() != maxCount) {
+                if (avail.FromLocal.GetMaxCount() != avail.EffectiveMaxCount) {
                     availability << " (local=" << avail.FromLocal.GetMaxCount() << ")";
                 }
             }

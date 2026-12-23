@@ -102,8 +102,6 @@ public:
     bool LocationAcquired;
     std::unordered_map<TTabletTypes::EType, TTabletAvailabilityInfo> TabletAvailability;
     std::unordered_map<TTabletTypes::EType, ui64> TabletAvailabilityRestrictions;
-    // The availability switch preserves the configured quota while disabled.
-    std::unordered_set<TTabletTypes::EType> DisabledTabletTypes;
     TVector<TSubDomainKey> ServicedDomains;
     TVector<TSubDomainKey> LastSeenServicedDomains;
     TVector<TActorId> PipeServers;

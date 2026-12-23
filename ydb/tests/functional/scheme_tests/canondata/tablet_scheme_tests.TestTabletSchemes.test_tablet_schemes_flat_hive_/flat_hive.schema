@@ -1120,11 +1120,6 @@
                 "ColumnId": 3,
                 "ColumnName": "MaxCount",
                 "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 4,
-                "ColumnName": "Disabled",
-                "ColumnType": "Bool"
             }
         ],
         "ColumnsDropped": [],
@@ -1133,8 +1128,7 @@
                 "Columns": [
                     1,
                     2,
-                    3,
-                    4
+                    3
                 ],
                 "RoomID": 0,
                 "Codec": 0,

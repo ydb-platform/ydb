@@ -271,8 +271,17 @@ async function presentation(browser) {
       if (count > columns) assert.equal(boxes[columns].x, boxes[0].x, 'incomplete rows align left');
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'no page horizontal overflow');
       assert.equal(await cards.first().evaluate(element => getComputedStyle(element).borderTopWidth), '2px');
-      await cards.last().scrollIntoViewIfNeeded();
-      assert.ok((await cards.last().boundingBox()).height > 0, 'last card reachable by vertical scroll');
+      const lastCard = cards.last();
+      await lastCard.scrollIntoViewIfNeeded();
+      const inView = await lastCard.evaluate(element => new Promise(resolve => {
+        const observer = new IntersectionObserver(([entry]) => {
+          observer.disconnect();
+          const { width, height } = entry.intersectionRect;
+          resolve(width > 0 && height > 0);
+        });
+        observer.observe(element);
+      }));
+      assert.ok(inView, 'last card reachable by vertical scroll');
       await byId(page, 'theme-select').selectOption('dark');
       const dark = await byId(page, 'logs-tail').evaluate(element => getComputedStyle(element).backgroundColor);
       await byId(page, 'theme-select').selectOption('light');

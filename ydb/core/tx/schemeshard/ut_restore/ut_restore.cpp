@@ -14456,6 +14456,166 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
         t.CheckMixedSchemaAndRows();
     }
 
+    Y_UNIT_TEST_FLAG(ImportColumnExpressionsRejectsIncompatibleDestination, ExtraGeneratedColumn) {
+        TExpressionImportEnv<> t;
+        size_t validations = 0;
+        auto responses = t.Runtime.AddObserver<TValidatedExpressions>([&](const auto& ev) {
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+            ++validations;
+        });
+        size_t restores = 0;
+        auto restoreObserver = t.Runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                if (tx.GetOperationType() == ESchemeOpRestore) {
+                    ++restores;
+                }
+            }
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> create(t.Runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetInternal() && tx.GetOperationType() == ESchemeOpCreateIndexedTable
+                    && tx.GetCreateIndexedTable().GetTableDescription().GetIsRestore();
+            });
+        });
+        t.Start();
+        t.Runtime.WaitFor("import queued CREATE after validation", [&] { return !create.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(validations, 1);
+
+        const TStringBuf defaultExpression = ExtraGeneratedColumn ? "'fallback'u" : "'changed'u";
+        TStringBuilder destination;
+        destination << R"pb(
+            Name: "Table"
+            Columns { Name: "key" Type: "Utf8" }
+            Columns {
+                Name: "stored" Type: "Utf8"
+                DefaultFromExpression { ExprText: "key" Stored: true DependencyColumnNames: "key" }
+            }
+            Columns {
+                Name: "virtual" Type: "Utf8"
+                DefaultFromExpression { ExprText: "key" DependencyColumnNames: "key" }
+            }
+            Columns {
+                Name: "writable" Type: "Utf8"
+                DefaultFromExpression { ExprText: ")pb" << defaultExpression << R"pb(" Writable: true Stored: true }
+            }
+            KeyColumnNames: "key"
+        )pb";
+        if constexpr (ExtraGeneratedColumn) {
+            destination << R"pb(
+                Columns {
+                    Name: "extra" Type: "Utf8"
+                    DefaultFromExpression { ExprText: "key" DependencyColumnNames: "key" }
+                }
+            )pb";
+        }
+        TestCreateTable(t.Runtime, 101, "/MyRoot", destination);
+        t.Env.TestWaitNotification(t.Runtime, 101);
+        const auto competingPathId = DescribePath(t.Runtime, "/MyRoot/Table").GetPathId();
+        UNIT_ASSERT(competingPathId);
+
+        create.Stop().Unblock();
+        t.Env.TestWaitNotification(t.Runtime, 100);
+        UNIT_ASSERT_VALUES_EQUAL(restores, 0);
+        const auto cancelled = TestGetImport(t.Runtime, 100, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(cancelled.GetResponse().GetEntry().GetIssues()),
+            "Import destination schema does not match the validated schema");
+        UNIT_ASSERT_VALUES_EQUAL(DescribePath(t.Runtime, "/MyRoot/Table").GetPathId(), competingPathId);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(t.Runtime, "/MyRoot/Table"), 0);
+    }
+
+    Y_UNIT_TEST_FLAG(ImportColumnExpressionsRestoreWithCheckedSchema, AlterBeforeRestore) {
+        TExpressionImportEnv<> t;
+        size_t requests = 0;
+        auto observer = t.Runtime.AddObserver<TValidateExpressions>([&](const auto&) { ++requests; });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> restore(t.Runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetInternal() && tx.GetOperationType() == ESchemeOpRestore;
+            });
+        });
+        t.Start();
+        t.Runtime.WaitFor("import queued RESTORE after CREATE", [&] { return !restore.empty(); });
+        const auto pathId = DescribePath(t.Runtime, "/MyRoot/Table").GetPathId();
+        UNIT_ASSERT(pathId);
+
+        if constexpr (AlterBeforeRestore) {
+            const auto restoreTxId = restore.front()->Get()->Record.GetTxId();
+            TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> result(t.Runtime, [restoreTxId](const auto& ev) {
+                return ev->Get()->Record.GetTxId() == restoreTxId;
+            });
+            TestAlterTable(t.Runtime, 101, "/MyRoot", R"pb(
+                Name: "Table"
+                Columns {
+                    Name: "writable"
+                    DefaultFromExpression { ExprText: "'changed'u" Writable: true Stored: true }
+                }
+            )pb");
+            t.Env.TestWaitNotification(t.Runtime, 101);
+
+            restore.Stop().Unblock();
+            t.Runtime.WaitFor("queued RESTORE rejected after ALTER", [&] { return !result.empty(); });
+            const auto& reply = result.front()->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(reply.GetStatus(), NKikimrScheme::StatusPreconditionFailed, reply.ShortDebugString());
+            UNIT_ASSERT_STRING_CONTAINS(reply.GetReason(), "ApplyIf");
+            result.Stop().Unblock();
+            t.Finish(Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_VALUES_EQUAL(CountRows(t.Runtime, "/MyRoot/Table"), 0);
+        } else {
+            restore.clear();
+            RebootTablet(t.Runtime, TTestTxConfig::SchemeShard, t.Runtime.AllocateEdgeActor());
+            t.Runtime.WaitFor("RESTORE proposed again after reboot", [&] { return !restore.empty(); });
+            restore.Stop().Unblock();
+            t.Finish();
+            t.CheckMixedSchemaAndRows();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(DescribePath(t.Runtime, "/MyRoot/Table").GetPathId(), pathId);
+        UNIT_ASSERT_VALUES_EQUAL(requests, 1);
+    }
+
+    Y_UNIT_TEST(ImportColumnExpressionsRejectsIncompatibleActiveRestore) {
+        TExpressionImportEnv<> t;
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> restore(t.Runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetInternal() && tx.GetOperationType() == ESchemeOpRestore;
+            });
+        });
+        t.Start();
+        t.Runtime.WaitFor("import queued RESTORE after CREATE", [&] { return !restore.empty(); });
+
+        TestAlterTable(t.Runtime, 101, "/MyRoot", R"pb(
+            Name: "Table"
+            Columns {
+                Name: "writable"
+                DefaultFromExpression { ExprText: "'changed'u" Writable: true Stored: true }
+            }
+        )pb");
+        t.Env.TestWaitNotification(t.Runtime, 101);
+
+        constexpr ui64 competingTxId = 102;
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> competingShards(t.Runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == competingTxId;
+        });
+        auto competing = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>();
+        competing->Record.SetTxId(competingTxId);
+        auto& transaction = *competing->Record.AddTransaction();
+        transaction.CopyFrom(restore.front()->Get()->Record.GetTransaction(0));
+        transaction.SetInternal(false);
+        transaction.ClearApplyIf();
+        AsyncSend(t.Runtime, TTestTxConfig::SchemeShard, competing.Release());
+        TestModificationResult(t.Runtime, competingTxId);
+        t.Runtime.WaitFor("active competing RESTORE", [&] { return !competingShards.empty(); });
+
+        auto subscribe = t.Runtime.AddObserver<TEvSchemeShard::TEvNotifyTxCompletion>([](const auto& ev) {
+            UNIT_ASSERT_C(ev->Get()->Record.GetTxId() != competingTxId, "import adopted the incompatible RESTORE");
+        });
+        restore.Stop().Unblock();
+        const auto cancelled = t.Finish(Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(cancelled.GetResponse().GetEntry().GetIssues()),
+            "Import destination schema does not match the validated schema");
+        subscribe.Remove();
+        competingShards.Stop().Unblock();
+        t.Env.TestWaitNotification(t.Runtime, competingTxId);
+    }
+
     Y_UNIT_TEST_FLAG(ImportColumnExpressionsRoutesToDestinationDatabase, ReplaceDatabase) {
         const TString database = "/MyRoot/Tenant";
         const TString destination = database + "/Table";

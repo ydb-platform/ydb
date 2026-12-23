@@ -467,6 +467,142 @@ static NKikimrSchemeOp::TTableDescription GetTableDescription(TSchemeShard* ss, 
     return record.GetPathDescription().GetTable();
 }
 
+static bool MatchesValidatedColumnExpression(
+    const Ydb::Table::ColumnMeta& expected,
+    const TTableInfo::TColumn& actual,
+    const NKikimrSchemeOp::TDefaultExpressionColumnDescription* validated
+) {
+    const bool writable = expected.has_default_from_expression();
+    if (!writable && !expected.has_generated_from_expression()) {
+        return !validated && actual.DefaultKind != ETableColumnDefaultKind::FromExpression;
+    }
+
+    NKikimrSchemeOp::TDefaultExpressionColumnDescription expression;
+    if (!validated || !actual.TryGetDefaultExpression(expression)) {
+        return false;
+    }
+
+    const auto& text = writable ? expected.default_from_expression().expression()
+                                : expected.generated_from_expression().expression();
+    const bool stored = writable || expected.generated_from_expression().mode() == Ydb::Table::GeneratedExpression::MODE_STORED;
+    // The archive uses the expression text version from the internal proto default.
+    const ui32 version = NKikimrSchemeOp::TDefaultExpressionColumnDescription::default_instance().GetExprTextVersion();
+    return expression.GetExprText() == text && expression.GetExprTextVersion() == version
+        && expression.GetWritable() == writable && expression.GetStored() == stored
+        && std::ranges::is_permutation(expression.GetDependencyColumnNames(), validated->GetDependencyColumnNames());
+}
+
+bool CheckValidatedImportTableSchema(TSchemeShard* ss, const TImportInfo::TItem& item,
+        const TPath& path, TString& error) {
+    Y_ABORT_UNLESS(item.Table && item.ValidatedColumns);
+    if (!path.IsResolved() || path.IsDeleted() || path.IsUnderDeleting() || !path->IsTable()) {
+        error = "Import destination table is no longer available";
+        return false;
+    }
+    const auto* tableInfo = ss->Tables.FindPtr(path.Base()->PathId);
+    if (!tableInfo) {
+        error = "Import destination table is no longer available";
+        return false;
+    }
+    const auto& actual = **tableInfo;
+    const auto& expected = *item.Table;
+
+    THashMap<TStringBuf, const TTableInfo::TColumn*> columns;
+    for (const auto& [id, column] : actual.Columns) {
+        if (!column.IsDropped()) {
+            columns.emplace(column.Name, &column);
+        }
+    }
+    if (columns.size() != static_cast<size_t>(expected.columns_size()) ||
+            !std::ranges::equal(actual.KeyColumnIds, expected.primary_key(), [&](ui32 id, const auto& name) {
+                return actual.Columns.at(id).Name == name;
+            })) {
+        error = "Import destination schema does not match the validated schema: columns or primary key differ";
+        return false;
+    }
+
+    THashMap<TStringBuf, const NKikimrSchemeOp::TDefaultExpressionColumnDescription*> expressions;
+    for (const auto& column : item.ValidatedColumns->GetColumns()) {
+        expressions.emplace(column.GetName(), &column.GetDefaultFromExpression());
+    }
+    for (const auto& column : expected.columns()) {
+        const auto it = columns.find(column.name());
+        if (it == columns.end()) {
+            error = TStringBuilder() << "Import destination schema does not match the validated schema: unexpected column '"
+                << column.name() << "' in the backup";
+            return false;
+        }
+        const auto& live = *it->second;
+        columns.erase(it);
+
+        NScheme::TTypeInfo type;
+        TString typeMod;
+        Ydb::StatusIds::StatusCode status;
+        const bool notNull = column.has_not_null() ? column.not_null()
+            : !column.type().has_optional_type() && !column.type().has_pg_type();
+        if (!ExtractColumnTypeInfo(type, typeMod, column.type(), status, error)
+                || live.PType != type || live.PTypeMod != typeMod || live.NotNull != notNull
+                || (live.DefaultKind == ETableColumnDefaultKind::FromSequence) != column.has_from_sequence()
+                || !MatchesValidatedColumnExpression(column, live, expressions.Value(column.name(), nullptr))) {
+            error = TStringBuilder() << "Import destination schema does not match the validated schema for column '"
+                << column.name() << "'";
+            return false;
+        }
+    }
+    return true;
+}
+
+static void PinRestoreTableSchema(TSchemeShard* ss, const TPathId& pathId,
+        NKikimrSchemeOp::TModifyScheme& operation) {
+    auto* applyIf = operation.AddApplyIf();
+    applyIf->SetPathOwnerId(pathId.OwnerId);
+    applyIf->SetPathId(pathId.LocalPathId);
+    applyIf->SetCheckEntityVersion(true);
+    applyIf->SetPathVersion(ss->Tables.at(pathId)->AlterVersion);
+}
+
+bool CheckValidatedRestoreDestination(TSchemeShard* ss, const TImportInfo& importInfo,
+        const TImportInfo::TItem& item, TString& error, NKikimrSchemeOp::TModifyScheme* operation) {
+    const auto* parent = item.ParentIdx == Max<ui32>() ? nullptr : &importInfo.Items.at(item.ParentIdx);
+    const auto* validatedParent = parent && parent->ValidatedColumns ? parent : nullptr;
+    if (!item.ValidatedColumns && !validatedParent) {
+        return true;
+    }
+
+    const auto dstPath = TPath::Resolve(item.DstPathName, ss);
+    if (!dstPath.IsResolved() || dstPath.IsDeleted() || dstPath.IsUnderDeleting()
+            || dstPath->PathId != item.DstPathId || !ss->Tables.contains(item.DstPathId)) {
+        error = "Import destination table is no longer available";
+        return false;
+    }
+    if (!IsInLiveImportDatabase(ss, importInfo, item.DstPathName)) {
+        error = "Import destination no longer belongs to the validated database";
+        return false;
+    }
+    if (item.ValidatedColumns && !CheckValidatedImportTableSchema(ss, item, dstPath, error)) {
+        return false;
+    }
+    if (validatedParent) {
+        const auto parentPath = TPath::Resolve(validatedParent->DstPathName, ss);
+        if (!parentPath.IsResolved() || parentPath->PathId != validatedParent->DstPathId) {
+            error = "Import destination table is no longer available";
+            return false;
+        }
+        if (!CheckValidatedImportTableSchema(ss, *validatedParent, parentPath, error)) {
+            return false;
+        }
+    }
+
+    // RESTORE checks these conditions before locking the path and starting any shard work.
+    if (operation) {
+        if (validatedParent) {
+            PinRestoreTableSchema(ss, validatedParent->DstPathId, *operation);
+        }
+        PinRestoreTableSchema(ss, item.DstPathId, *operation);
+    }
+    return true;
+}
+
 static NKikimrSchemeOp::TTableDescription RebuildTableDescription(
     const NKikimrSchemeOp::TTableDescription& src,
     const Ydb::Table::CreateTableRequest& scheme
@@ -521,7 +657,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> RestoreTableDataPropose(
     TSchemeShard* ss,
     TTxId txId,
     const TImportInfo& importInfo,
-    ui32 itemIdx
+    ui32 itemIdx,
+    TString& error
 ) {
     Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
     const auto& item = importInfo.Items.at(itemIdx);
@@ -534,6 +671,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> RestoreTableDataPropose(
     modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpRestore);
     modifyScheme.SetInternal(true);
 
+    if (!CheckValidatedRestoreDestination(ss, importInfo, item, error, &modifyScheme)) {
+        return nullptr;
+    }
     const TPath dstPath = TPath::Init(item.DstPathId, ss);
     Y_ABORT_UNLESS(dstPath.IsResolved());
 

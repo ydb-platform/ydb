@@ -1298,10 +1298,15 @@ private:
         }
     }
 
-    void TransferData(TImportInfo& importInfo, ui32 itemIdx, TTxId txId) {
+    bool TransferData(TImportInfo& importInfo, ui32 itemIdx, TTxId txId, TString& error) {
         Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
         auto& item = importInfo.Items.at(itemIdx);
+        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
 
+        auto propose = RestoreTableDataPropose(Self, txId, importInfo, itemIdx, error);
+        if (!propose) {
+            return false;
+        }
         item.SubState = ESubState::Proposed;
 
         YDB_LOG_INFO("TImport::TTxProgress: Restore propose",
@@ -1310,8 +1315,8 @@ private:
             {"txId", txId},
         );
 
-        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
-        Send(Self->SelfId(), RestoreTableDataPropose(Self, txId, importInfo, itemIdx));
+        Send(Self->SelfId(), std::move(propose));
+        return true;
     }
 
     bool CancelTransferring(TImportInfo& importInfo, ui32 itemIdx) {
@@ -1444,7 +1449,7 @@ private:
         Send(Self->SelfId(), new TEvSchemeShard::TEvNotifyTxCompletion(ui64(item.WaitTxId)));
     }
 
-    TTxId GetActiveRestoreTxId(const TImportInfo& importInfo, ui32 itemIdx) {
+    TTxId GetActiveRestoreTxId(const TImportInfo& importInfo, ui32 itemIdx, TString* error = nullptr) {
         Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
         const auto& item = importInfo.Items.at(itemIdx);
 
@@ -1457,6 +1462,14 @@ private:
 
         auto path = Self->PathsById.at(item.DstPathId);
         if (path->PathState != NKikimrSchemeOp::EPathStateRestore) {
+            return InvalidTxId;
+        }
+
+        TString validationError;
+        if (!CheckValidatedRestoreDestination(Self, importInfo, item, validationError)) {
+            if (error) {
+                *error = std::move(validationError);
+            }
             return InvalidTxId;
         }
 
@@ -2463,10 +2476,16 @@ private:
                 break;
             }
 
-            case EState::Transferring:
-                TransferData(*importInfo, i, txId);
+            case EState::Transferring: {
+                TString error;
+                if (!TransferData(*importInfo, i, txId, error)) {
+                    NIceDb::TNiceDb db(txc.DB);
+                    item.State = EState::Cancelled;
+                    return CancelAndPersist(db, importInfo, i, error, "restore destination failed");
+                }
                 itemIdx = i;
                 break;
+            }
 
             case EState::BuildIndexes:
                 BuildIndex(*importInfo, i, txId);
@@ -2636,12 +2655,22 @@ private:
                 } else if (item.State == EState::DropPlaceholder && record.GetPathDropTxId()) {
                     txId = TTxId(record.GetPathDropTxId());
                 } else if (record.GetPathCreateTxId()) {
+                    if (item.State == EState::CreateSchemeObject && item.ValidatedColumns) {
+                        TString error;
+                        if (!CheckValidatedImportTableSchema(Self, item, TPath::Resolve(item.DstPathName, Self), error)) {
+                            return CancelAndPersist(db, importInfo, itemIdx, error, "create destination failed");
+                        }
+                    }
                     txId = TTxId(record.GetPathCreateTxId());
                 } else if (item.State == EState::CreateSchemeObject) {
                     // In case dependency object is being created
                     return DelayObjectCreation(importInfo, itemIdx, db, record.GetReason(), ctx);
                 } else if (item.State == EState::Transferring) {
-                    txId = GetActiveRestoreTxId(*importInfo, itemIdx);
+                    TString error;
+                    txId = GetActiveRestoreTxId(*importInfo, itemIdx, &error);
+                    if (error) {
+                        return CancelAndPersist(db, importInfo, itemIdx, error, "restore destination failed");
+                    }
                 } else if (item.State == EState::CreateChangefeed) {
                     if (item.ChangefeedState == TImportInfo::TItem::EChangefeedState::CreateChangefeed) {
                         txId = GetActiveCreateChangefeedTxId(*importInfo, itemIdx);

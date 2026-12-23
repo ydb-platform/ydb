@@ -30,11 +30,18 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
 NKikimrCompaction::TCompactionPolicy GetIndexImplTableCompactionPolicy(
     const NKikimrSchemeOp::TPartitionConfig& basePartitionConfig);
 
+bool CheckValidatedImportTableSchema(TSchemeShard* ss, const TImportInfo::TItem& item,
+    const TPath& path, TString& error);
+
+bool CheckValidatedRestoreDestination(TSchemeShard* ss, const TImportInfo& importInfo,
+    const TImportInfo::TItem& item, TString& error, NKikimrSchemeOp::TModifyScheme* operation = nullptr);
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> RestoreTableDataPropose(
     TSchemeShard* ss,
     TTxId txId,
     const TImportInfo& importInfo,
-    ui32 itemIdx
+    ui32 itemIdx,
+    TString& error
 );
 
 THolder<TEvSchemeShard::TEvCancelTx> CancelRestoreTableDataPropose(

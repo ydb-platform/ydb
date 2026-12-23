@@ -342,6 +342,10 @@ TResult ApplyChangesInt(
     std::vector<std::pair<bool, Ydb::Topic::Consumer>> consumers;
     THashSet<TString> replicationConsumers;
 
+    // A CDC consumer removal must preserve unset fields and the order of the surviving quotas.
+    const bool dropOnly = isCdcStream && request.drop_consumers_size() == 1
+        && request.add_consumers().empty() && request.alter_consumers().empty();
+    TString droppedName;
     i32 dropped = 0;
     for (const auto& c : pqTabletConfig->GetConsumers()) {
         auto& oldName = c.GetName();
@@ -350,6 +354,7 @@ TResult ApplyChangesInt(
         for (auto consumer: request.drop_consumers()) {
             if (consumer == name || consumer == oldName) {
                 erase = true;
+                droppedName = oldName;
                 ++dropped;
                 break;
             }
@@ -357,7 +362,7 @@ TResult ApplyChangesInt(
                 return {Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Cannot drop service consumer '" << consumer << "'from topic with compactification enabled"};
             }
         }
-        if (erase) continue;
+        if (erase || dropOnly) continue;
         if (!pqTabletConfig->GetEnableCompactification() && (oldName == NPQ::CLIENTID_COMPACTION_CONSUMER || name == NPQ::CLIENTID_COMPACTION_CONSUMER))
             continue;
 
@@ -406,8 +411,13 @@ TResult ApplyChangesInt(
         }
     }
 
-    pqTabletConfig->ClearConsumers();
-    NPQ::ClearReadQuotaExceptWithoutConsumer(*pqTabletConfig);
+    if (dropOnly) {
+        EraseIf(*pqTabletConfig->MutableConsumers(), [&](const auto& c) { return c.GetName() == droppedName; });
+        EraseIf(*partConfig->MutableReadQuota(), [&](const auto& quota) { return quota.GetClientId() == droppedName; });
+    } else {
+        pqTabletConfig->ClearConsumers();
+        NPQ::ClearReadQuotaExceptWithoutConsumer(*pqTabletConfig);
+    }
 
     for (const auto& rr : consumers) {
         auto result = AddConsumer(

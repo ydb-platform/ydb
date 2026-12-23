@@ -3583,6 +3583,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
             auto& group = *tx.MutableAlterPersQueueGroup();
             group.SetPathId(topic.GetPathId());
             group.SetPartitionPerTablet(topic.GetPartitionPerTablet());
+            group.MutableAllocate()->SetName(topic.GetName()); // Round-tripped by ALTER with FillAllocatePQ.
             *group.MutablePQTabletConfig() = config;
             group.MutablePQTabletConfig()->ClearPartitionKeySchema();
             request->Record.SetUserToken(token);

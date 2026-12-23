@@ -44,6 +44,7 @@ public:
 
 class TTestShardFixture : public TCliTestFixture {
     void AddServices() override {
+        EnvHomeFile("ydb/bin/config.json", R"({"check_version":false})");
         TCliTestFixture::AddServices();
         AddService<TTestShardService>();
     }

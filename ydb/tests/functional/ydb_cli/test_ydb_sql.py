@@ -130,7 +130,9 @@ class TestExecuteSqlWithParams(BaseTestSqlWithDatabase):
             "sql", "-s", f"SELECT * FROM `{self.table_path}` WHERE key = 2u", "--explain-analyze", "--format", "svg",
         ]))
         assert plan.tag == "{http://www.w3.org/2000/svg}svg"
-        assert plan.findall(".//{http://www.w3.org/2000/svg}text")
+        labels = [node.text for node in plan.iter("{http://www.w3.org/2000/svg}text") if node.text]
+        table_name = os.path.basename(self.table_path)
+        assert any(f"{table_name}(" in label for label in labels), labels
         assert read_value() == [b"two"]
 
         # Mixing preview flags with options for execution must never run the UPDATE.

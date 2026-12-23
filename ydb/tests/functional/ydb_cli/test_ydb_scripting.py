@@ -104,6 +104,8 @@ class TestExecuteScriptWithParams(BaseTestScriptingServiceWithDatabase):
         help_text = self.execute_ydb_cli_command_with_db(["scripting", "yql", "-hh", "--help-ex"])
         example, = [line[line.index("--param "):] for line in help_text.splitlines()
                     if "--param " in line and "$values=" in line]
+        # shlex.split does not expand unquoted shell variables.
+        assert example.startswith("--param '$values=")
         params = shlex.split(example)
         assert params == ["--param", '$values=[{"key":1,"value":"one"},{"key":2,"value":"two"}]']
         output = self.execute_ydb_cli_command_with_db(["scripting", "yql", "-s", script, *params])

@@ -79,6 +79,10 @@ TString Id(const TRule_id_without& node, TTranslation& ctx);
 
 TString Id(const TRule_id_hint& node, TTranslation& ctx);
 
+TString Id(const TRule_id_pattern& node, TTranslation& ctx);
+
+TString Id(const TRule_id_skip& node, TTranslation& ctx);
+
 TString Id(const TRule_an_id& node, TTranslation& ctx);
 
 TString Id(const TRule_an_id_schema& node, TTranslation& ctx);

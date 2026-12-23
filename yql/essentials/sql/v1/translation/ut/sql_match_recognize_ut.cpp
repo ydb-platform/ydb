@@ -334,6 +334,26 @@ FROM Input MATCH_RECOGNIZE(
         UNIT_ASSERT(not r.IsOk());
     }
 }
+
+Y_UNIT_TEST(SkipToKeywordTarget) {
+    auto check = [](TStringBuf target, TStringBuf patternName, std::string_view expectedName, std::string_view expectedMode) {
+        const auto res = SqlToYql(TStringBuilder()
+                                  << "SELECT * FROM plato.Input MATCH_RECOGNIZE (AFTER MATCH SKIP TO " << target
+                                  << " PATTERN (a " << patternName << ") DEFINE a AS TRUE, " << patternName << " AS TRUE);");
+        UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+        const auto* skip = FindMatchRecognizeParam(res.Root, "skipTo");
+        UNIT_ASSERT(IsListOfAtoms(GetQuoted(skip), {expectedMode, expectedName}, GetQuoted));
+    };
+
+    check("`FIRST`", "FIRST", "FIRST", "AfterMatchSkip_To");
+    check("`LAST`", "LAST", "LAST", "AfterMatchSkip_To");
+    check("FIRST LAST", "LAST", "LAST", "AfterMatchSkip_ToFirst");
+    check("LAST FIRST", "FIRST", "FIRST", "AfterMatchSkip_ToLast");
+    check("FIRST INITIAL", "INITIAL", "INITIAL", "AfterMatchSkip_ToFirst");
+    check("LAST SEEK", "SEEK", "SEEK", "AfterMatchSkip_ToLast");
+    check("PERMUTE", "`PERMUTE`", "PERMUTE", "AfterMatchSkip_To");
+}
+
 Y_UNIT_TEST(row_pattern_initial) {
     const auto stmt = R"(
 USE plato;

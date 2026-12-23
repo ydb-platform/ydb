@@ -2007,6 +2007,21 @@ Y_UNIT_TEST(MatchRecognizeSkipKeywordCase) {
         SubstGlobal(query, "{skip}", keyword);
         cases.emplace_back(query, expected);
     }
+    cases.emplace_back(
+        "SELECT * FROM plato.Input MATCH_RECOGNIZE (AFTER MATCH SKIP TO aCtIoN PATTERN (aCtIoN fIrSt) DEFINE fIrSt AS TRUE);",
+        TrimIndent(R"sql(
+            SELECT
+                *
+            FROM
+                plato.Input MATCH_RECOGNIZE (
+                    AFTER MATCH SKIP TO aCtIoN
+                    PATTERN (aCtIoN fIrSt)
+                    DEFINE
+                        fIrSt AS TRUE
+                )
+            ;
+
+        )sql"));
     for (bool ansiLexer : {false, true}) {
         TSetup setup(ansiLexer);
         setup.Run(cases);

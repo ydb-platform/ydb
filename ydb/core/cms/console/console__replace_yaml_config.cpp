@@ -222,8 +222,8 @@ public:
 
             Self->VolatileYamlConfigs.clear();
 
-            auto resp = MakeHolder<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(Self->MainYamlConfig, Self->DatabaseYamlConfigs);
-            ctx.Send(Self->ConfigsProvider, resp.Release());
+            ctx.Send(Self->ConfigsProvider,
+                NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(Self->MainYamlConfig, Self->DatabaseYamlConfigs));
         } else if (Error && !DryRun) {
             if (!SkipAuditLog) {
                 AuditLogReplaceConfigTransaction(
@@ -414,13 +414,13 @@ public:
                 .Version = Version + 1,
             };
 
-            auto resp = MakeHolder<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(
+            auto resp = NActors::MakeEventUnique<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(
                 Self->MainYamlConfig,
                 Self->DatabaseYamlConfigs,
                 Self->VolatileYamlConfigs,
                 TargetDatabase);
 
-            ctx.Send(Self->ConfigsProvider, resp.Release());
+            ctx.Send(Self->ConfigsProvider, resp.release());
         } else if (Error && !DryRun) {
             if (!SkipAuditLog) {
                 AuditLogReplaceDatabaseConfigTransaction(

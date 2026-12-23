@@ -81,8 +81,8 @@ bool TKesusTablet::ScheduleSessionTimeout(TSessionInfo* session, const TActorCon
     TDuration timeout = TDuration::MilliSeconds(session->TimeoutMillis) + gracePeriod;
     session->TimeoutCookie.Reset(ISchedulerCookie::Make3Way());
     CreateLongTimer(ctx, timeout,
-        new IEventHandle(SelfId(), SelfId(),
-            new TEvPrivate::TEvSessionTimeout(session->Id, session->TimeoutCookie.Get())),
+        IEventHandle::Create(SelfId(), SelfId(),
+            NActors::NewEvent<TEvPrivate::TEvSessionTimeout>(session->Id, session->TimeoutCookie.Get())),
         AppData(ctx)->SystemPoolId,
         session->TimeoutCookie.Get());
     session->ScheduledTimeoutDeadline = ctx.Now() + timeout;

@@ -1104,6 +1104,7 @@ private:
     bool SubDomainDiskQuotaExceeded;
     bool SubDomainStorageSpaceExhausted;
     bool SubDomainStorageSpaceKnown;
+    bool LegacySubDomainClear = false;
     bool SubDomainSpaceStatusDirty = false;
 
     TSet<THasDataReq> HasDataRequests;

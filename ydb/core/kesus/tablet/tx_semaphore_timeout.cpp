@@ -93,8 +93,8 @@ bool TKesusTablet::ScheduleWaiterTimeout(ui64 semaphoreId, TSemaphoreWaiterInfo*
     TDuration timeout = TDuration::MilliSeconds(waiter->TimeoutMillis);
     waiter->TimeoutCookie.Reset(ISchedulerCookie::Make3Way());
     CreateLongTimer(ctx, timeout,
-        new IEventHandle(SelfId(), SelfId(),
-            new TEvPrivate::TEvAcquireSemaphoreTimeout(waiter->SessionId, semaphoreId, waiter->TimeoutCookie.Get())),
+        IEventHandle::Create(SelfId(), SelfId(),
+            NActors::NewEvent<TEvPrivate::TEvAcquireSemaphoreTimeout>(waiter->SessionId, semaphoreId, waiter->TimeoutCookie.Get())),
         AppData(ctx)->SystemPoolId,
         waiter->TimeoutCookie.Get());
     waiter->ScheduledTimeoutDeadline = ctx.Now() + timeout;

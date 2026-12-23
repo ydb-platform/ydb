@@ -6,6 +6,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/nameservice.h>
+#include <ydb/core/base/subdomain.h>
 #include <ydb/core/base/wilson_tracing_control.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/core/cms/console/console.h>
@@ -284,8 +285,13 @@ private:
                         return;
                     }
                 }
-                if (domain.GetDomainState().GetDiskQuotaExceeded()) {
+                const auto& state = domain.GetDomainState();
+                const auto [diskQuotaExceeded, storageSpaceExhausted] = GetDatabaseSpaceErrors(state);
+                if (diskQuotaExceeded) {
                     requestBaseCtx->SetDiskQuotaExceeded(true);
+                }
+                if (!state.GetStorageSpaceExhausted() || state.GetSeparateStorageSpaceErrors()) {
+                    requestBaseCtx->SetStorageSpaceExhausted(storageSpaceExhausted);
                 }
             } else {
                 Counters->IncDatabaseUnavailableCounter();

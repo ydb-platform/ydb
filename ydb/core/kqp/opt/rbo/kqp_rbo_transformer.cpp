@@ -1204,8 +1204,11 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     RBO.AddStage(std::make_unique<TMaterializeJoinKeyCastsStage>());
 
     // Share the remaining scans only after index and lookup selection.
-    if (allowChannelSpilling) {
-        RBO.AddStage(std::make_unique<TShareRowReadsStage>());
+    // Materialized lookup joins can share a transaction result even without multi-output channels.
+    const bool materializeLookups = (KqpCtx.IsDataQuery() || KqpCtx.IsGenericQuery())
+        && !KqpCtx.Config->GetEnableKqpDataQueryStreamIdxLookupJoin();
+    if (allowChannelSpilling || materializeLookups) {
+        RBO.AddStage(std::make_unique<TShareRowReadsStage>(allowChannelSpilling));
     }
 
     // Assign physical stages.

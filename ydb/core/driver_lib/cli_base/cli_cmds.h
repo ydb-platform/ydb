@@ -19,6 +19,8 @@ public:
     void Config(TConfig& config) override;
     void Parse(TConfig& config) override;
     void ParseCredentials(TConfig& config) override;
+    void AddConnectionOptions(TConfig& config) override;
+    void ParseConnection(TConfig& config);
 
 protected:
     bool GetProfileVariable(const TString& name, TString& value);
@@ -33,6 +35,8 @@ private:
     bool DoNotAskForPassword = false;
     bool DumpRequests = false;
 };
+
+std::unique_ptr<TClientCommand> CreateToolsSchemeExecute(TClientCommandRootKikimrBase& root);
 
 class TClientCommandSchemaLite : public TClientCommandTree {
 public:

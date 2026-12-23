@@ -83,6 +83,14 @@ ui32 GetBloomHashesCount(const ISnapshotSchema& schema) {
     return NIndexes::TRequestSettings::FromProtoFilter(proto.GetBloomFilter()).ResolvedHashesCount();
 }
 
+std::shared_ptr<NIndexes::TBloomIndexMeta> MakeBloomMeta(const double falsePositiveProbability, const ui32 columnId = ValueColumnId) {
+    NIndexes::TRequestSettings request;
+    request.FalsePositiveProbability = falsePositiveProbability;
+    return std::make_shared<NIndexes::TBloomIndexMeta>(BloomIndexId, "bloom", IStoragesManager::DefaultStorageId, false, columnId, request,
+        NIndexes::TReadDataExtractorContainer(std::make_shared<NIndexes::TDefaultDataExtractor>()),
+        NIndexes::IBitsStorageConstructor::GetDefault());
+}
+
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TBloomIndexSizing) {
@@ -190,6 +198,25 @@ Y_UNIT_TEST_SUITE(TBloomIndexSizing) {
         UNIT_ASSERT(!index->CheckValue(result->front()->GetData(), resultCategory, valueToCheck, operation, schema->GetIndexInfo()));
         UNIT_ASSERT_VALUES_EQUAL_C(
             result->front()->GetData().size() * CHAR_BIT, 132992, "ten paths in each of 1024 rows require the original non-power-of-two bitmap");
+    }
+}
+
+Y_UNIT_TEST_SUITE(TBloomReuseCompatibility) {
+    Y_UNIT_TEST(HashCount) {
+        const auto current = MakeBloomMeta(0.1);
+        const auto sameHashes = MakeBloomMeta(0.09);
+        const auto differentHashes = MakeBloomMeta(0.01);
+        UNIT_ASSERT(current->CheckModificationCompatibility(sameHashes).Ok());
+        UNIT_ASSERT(current->CheckModificationCompatibility(differentHashes).Ok());
+        UNIT_ASSERT(current->CheckReuseCompatibility(sameHashes).Ok());
+        UNIT_ASSERT(current->CheckReuseCompatibility(differentHashes).IsFail());
+    }
+
+    Y_UNIT_TEST(ModificationFailure) {
+        const auto current = MakeBloomMeta(0.1);
+        const auto differentColumn = MakeBloomMeta(0.1, ValueColumnId + 1);
+        UNIT_ASSERT(current->CheckModificationCompatibility(differentColumn).IsFail());
+        UNIT_ASSERT(current->CheckReuseCompatibility(differentColumn).IsFail());
     }
 }
 

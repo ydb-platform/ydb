@@ -21,6 +21,17 @@ void TClientCommandRootKikimrBase::Config(TConfig& config) {
     NLastGetopt::TOpts& opts = config.Opts->GetOpts();
     opts.AddLongOption('d', "dump", "Dump requests to error log").NoArgument().Hidden().SetFlag(&DumpRequests);
 
+    TStringStream stream;
+    NColorizer::TColors colors = NColorizer::AutoColors(Cout);
+    stream << " -s <[protocol://]host[:port]> [options] <subcommand>" << Endl << Endl
+        << colors.BoldColor() << "Subcommands" << colors.OldColor() << ":" << Endl;
+    RenderCommandDescription(stream, config.HelpCommandVerbosityLevel > 1, colors, BEGIN, "", true);
+    opts.SetCmdLineDescr(stream.Str());
+}
+
+void TClientCommandRootKikimrBase::AddConnectionOptions(TConfig& config) {
+    TClientCommandRootBase::AddConnectionOptions(config);
+    auto& opts = config.Opts->GetOpts();
     TStringBuilder tokenHelp;
     tokenHelp << "Security token file" << Endl
         << "  Token search order:" << Endl
@@ -53,19 +64,16 @@ void TClientCommandRootKikimrBase::Config(TConfig& config) {
     opts.AddLongOption("password-file", passwordHelp).RequiredArgument("PATH").StoreResult(&PasswordFile);
 
     opts.AddLongOption("no-password", "Do not ask for user password (if empty)").Optional().StoreTrue(&DoNotAskForPassword);
-
-    TStringStream stream;
-    NColorizer::TColors colors = NColorizer::AutoColors(Cout);
-    stream << " -s <[protocol://]host[:port]> [options] <subcommand>" << Endl << Endl
-        << colors.BoldColor() << "Subcommands" << colors.OldColor() << ":" << Endl;
-    RenderCommandDescription(stream, config.HelpCommandVerbosityLevel > 1, colors, BEGIN, "", true);
-    opts.SetCmdLineDescr(stream.Str());
 }
 
 void TClientCommandRootKikimrBase::Parse(TConfig& config) {
+    TClientCommandRootBase::Parse(config);
+    ParseConnection(config);
+}
+
+void TClientCommandRootKikimrBase::ParseConnection(TConfig& config) {
     ParseProfile();
     GetProfileVariable("path", config.Path);
-    TClientCommandRootBase::Parse(config);
     ParseCredentials(config);
     ParseAddress(config);
     NClient::TKikimr::DUMP_REQUESTS = DumpRequests;

@@ -18,6 +18,7 @@
 
 #include <util/string/vector.h>
 
+#include <algorithm>
 #include <cmath>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::HIVE
@@ -452,9 +453,20 @@ public:
     }
 
     void RenderHTMLPage(IOutputStream &out) {
+        const bool sortByWeight = Sort == "weight";
         TVector<TTabletInfo*> tablets;
         auto addTablet = [&](TTabletInfo& tablet) {
-            tablet.UpdateWeight();
+            if (BadOnly) {
+                if (tablet.IsAlive() && !tablet.RestartsOften()) {
+                    return;
+                }
+                if (tablet.IsLeader() && (tablet.AsLeader().IsLockedToActor() || tablet.AsLeader().IsExternalBoot())) {
+                    return;
+                }
+            }
+            if (sortByWeight) {
+                tablet.UpdateWeight();
+            }
             tablets.push_back(&tablet);
         };
         if (WaitingOnly) {
@@ -473,12 +485,18 @@ public:
                 }
             }
         }
-        std::sort(tablets.begin(), tablets.end(), [&](const TTabletInfo* a, const TTabletInfo* b) {
-            if (Sort == "weight" && a->Weight != b->Weight) {
+        const auto compare = [&](const TTabletInfo* a, const TTabletInfo* b) {
+            if (sortByWeight && a->Weight != b->Weight) {
                 return a->Weight > b->Weight;
             }
             return a->GetFullTabletId() < b->GetFullTabletId();
-        });
+        };
+        if (MaxCount != 0 && MaxCount < tablets.size()) {
+            std::partial_sort(tablets.begin(), tablets.begin() + MaxCount, tablets.end(), compare);
+            tablets.resize(MaxCount);
+        } else {
+            std::sort(tablets.begin(), tablets.end(), compare);
+        }
 
         out << "<script>$('.container').css('width', 'auto');</script>";
         out << GetHivePagesLine(Self->TabletID(), Event.Get());
@@ -488,20 +506,10 @@ public:
             << "<th>AllowedMetrics</th><th class='sorter-false'></th></tr>";
         out << "</thead>";
         out << "<tbody>";
-        ui64 count = 0;
         for (TTabletInfo* tablet : tablets) {
             TTabletInfo& x = *tablet;
-            if (BadOnly) {
-                if (x.IsAlive() && !x.RestartsOften()) {
-                    continue;
-                }
-                if (x.IsLeader() && (x.AsLeader().IsLockedToActor() || x.AsLeader().IsExternalBoot())) {
-                    continue;
-                }
-            }
-            ++count;
-            if (MaxCount != 0 && count > MaxCount) {
-                break;
+            if (!sortByWeight) {
+                x.UpdateWeight();
             }
             TFullTabletId tabletId = x.GetFullTabletId();
             out << "<tr>";
@@ -2515,6 +2523,10 @@ public:
                                  <div class='col-md-9'>
                                    <input id='reassign_async' type='checkbox' name='Async'>
                                    <label for='reassign_async'>Async</label>
+                                   <p>Async marks channels for reassignment on the tablet's next restart; it does not restart tablets.
+                                      With Async disabled, tablet operations complete after reassignment and restart.
+                                      In both Browser and Actor modes, progress includes skipped tablets.
+                                      Async progress tracks marking requests, not completed reassignments.</p>
                                  </div>
                                  <div class='col-md-3'>
                                  <div id='store_state_group' class='input-group'>
@@ -2539,7 +2551,7 @@ public:
                                        </div>
                                    </div>
                                    <div class='col-md-2' style='visibility:hidden'>
-                                       <label for='tablets_processed_group'>Processed</label>
+                                       <label for='tablets_processed_group'>Requests completed</label>
                                        <div id='tablets_processed_group'>
                                            <span id='tablets_processed'></span>
                                        </div>
@@ -2962,7 +2974,15 @@ function finishReassign(operation) {
 function reassignStatus(operation) {
     var unknown = operation.unknown_tablets.length;
     var status = unknown ? 'Stopped. ' : (operation.cancelled ? 'Cancelled. ' : 'Completed. ');
-    status += 'Reassigned: ' + tablets_reassigned + ', skipped: ' + tablets_skipped + '.';
+    status += (operation.async ? 'Marked for reassignment: ' : 'Reassigned: ')
+        + tablets_reassigned + ', skipped: ' + tablets_skipped + '.';
+    if (operation.async) {
+        status += ' Marked tablets will be reassigned on their next restart.';
+    }
+    if (operation.cancelled && !unknown) {
+        status += ' No more tablets will be started. Not started: '
+            + (operation.tablets.length - tablets_processed) + '.';
+    }
     if (unknown) {
         status += ' Unknown outcome for tablets: ' + operation.unknown_tablets.join(', ')
             + '. These operations may still be running. No more tablets will be started.'
@@ -3095,7 +3115,9 @@ function reassignGroups() {
         //$('#time_left_group').parent().css({visibility: 'visible'});
         $('#progress_bar_group').parent().css({visibility: 'visible'});
         updateReassignControls();
-        $('#status_text').text('');
+        $('#status_text').text(reassign_operation.async
+            ? 'Marking tablets for reassignment on their next restart...'
+            : 'Reassigning tablets and waiting for restart...');
         tablets_processed = 0;
         tablets_reassigned = 0;
         tablets_skipped = 0;
@@ -3136,7 +3158,7 @@ function reassignGroups() {
         }
         url = url + '&inflight=' + max_inflight;
         url = url + '&async=' + (async ? '1' : '0');
-        var operation = {mode: 'actor'};
+        var operation = {mode: 'actor', async: async};
         reassign_operation = operation;
         updateReassignControls();
         $('#status_text').text('Starting reassign actor...');
@@ -3152,6 +3174,7 @@ function reassignGroups() {
                     }
                     $('#status_text').text(result.tablets > 0
                         ? 'Started reassign actor for ' + result.tablets + ' tablets.'
+                            + (operation.async ? ' Tablets will be marked for reassignment on their next restart.' : '')
                         : 'No tablets matched. Query again.');
                 }
             },
@@ -4885,6 +4908,15 @@ class TTxMonEvent_ReassignTablet : public TTxMonReassignBase {
             response["total"] = tabletsDone;
             return new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false));
         }
+
+        IEventBase* MakeCancelledEvent(ui64 tabletsDone) override {
+            NJson::TJsonValue response;
+            response["success"] = false;
+            response["cancelled"] = true;
+            response["error"] = "Operation interrupted";
+            response["total"] = tabletsDone;
+            return new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false));
+        }
     };
 
     TAutoPtr<NMon::TEvRemoteHttpInfo> Event;
@@ -4970,6 +5002,15 @@ public:
         virtual IEventBase* MakeEvent(bool success, ui64 tabletsDone) override {
             NJson::TJsonValue response;
             response["success"] = success;
+            response["total"] = tabletsDone;
+            return new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false));
+        }
+
+        IEventBase* MakeCancelledEvent(ui64 tabletsDone) override {
+            NJson::TJsonValue response;
+            response["success"] = false;
+            response["cancelled"] = true;
+            response["error"] = "Operation interrupted";
             response["total"] = tabletsDone;
             return new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false));
         }
@@ -5456,6 +5497,14 @@ public:
     }
 };
 
+template <class TRecord>
+static NMon::TEvRemoteJsonInfoRes* MakeTabletCommandResult(const TRecord& record) {
+    NJson::TJsonValue response;
+    NJson::ReadJsonTree(TStringBuilder() << record.AsJSON(), &response, true);
+    response["TabletIdString"] = ToString(record.GetTabletID());
+    return new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false));
+}
+
 class TStopTabletWaitActor : public TActor<TStopTabletWaitActor>, public ISubActor {
 public:
     TActorId Source;
@@ -5486,7 +5535,7 @@ public:
     }
 
     void Handle(TEvHive::TEvStopTabletResult::TPtr& result) {
-        Send(Source, new NMon::TEvRemoteJsonInfoRes(TStringBuilder() << result->Get()->Record.AsJSON()));
+        Send(Source, MakeTabletCommandResult(result->Get()->Record));
         PassAway();
     }
 
@@ -5651,7 +5700,7 @@ public:
     }
 
     void Handle(TEvHive::TEvResumeTabletResult::TPtr& result) {
-        Send(Source, new NMon::TEvRemoteJsonInfoRes(TStringBuilder() << result->Get()->Record.AsJSON()));
+        Send(Source, MakeTabletCommandResult(result->Get()->Record));
         PassAway();
     }
 
@@ -6393,7 +6442,7 @@ public:
         auto& metrics = *record.AddTabletMetrics();
         metrics = Metrics;
         ctx.Send(Hive, event.Release());
-        Become(&TUpdateResourcesActor::StateWork, ctx, TDuration::MilliSeconds(30), new TEvents::TEvWakeup());
+        Become(&TUpdateResourcesActor::StateWork, ctx, TDuration::MilliSeconds(30), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 };
 
@@ -6464,7 +6513,7 @@ private:
 public:
     void Bootstrap(const TActorContext& ctx) {
         ctx.Send(Hive->SelfId(), Event.Release());
-        Become(&TThis::StateWork, ctx, TDuration::Seconds(30), new TEvents::TEvWakeup());
+        Become(&TThis::StateWork, ctx, TDuration::Seconds(30), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 };
 
@@ -7077,11 +7126,12 @@ public:
         out << "</head>";
         out << "<body>";
         out << GetHivePagesLine(Self->TabletID(), Event.Get());
+        const TString maxParam = GetParams(Event.Get()).Has("max") ? "&max=" + ToString(MaxCount) : TString();
         out << "<p>Recent events kept in memory since Hive start: last " << THive::RECENT_NODE_EVENTS_SIZE << " node events and last "
             << THive::RECENT_TABLET_EVENTS_SIZE << " tablet events, merged by time. "
-            << "Filter: <a href='?TabletID=" << Self->TabletID() << "&page=Events'>all</a> | "
-            << "<a href='?TabletID=" << Self->TabletID() << "&page=Events&kind=node'>nodes</a> | "
-            << "<a href='?TabletID=" << Self->TabletID() << "&page=Events&kind=tablet'>tablets</a>. "
+            << "Filter: <a href='?TabletID=" << Self->TabletID() << "&page=Events" << maxParam << "'>all</a> | "
+            << "<a href='?TabletID=" << Self->TabletID() << "&page=Events&kind=node" << maxParam << "'>nodes</a> | "
+            << "<a href='?TabletID=" << Self->TabletID() << "&page=Events&kind=tablet" << maxParam << "'>tablets</a>. "
             << "Click a node or tablet for its info and full history. Add &format=json for machine-readable output.</p>";
         out << "<table class='table simple-table2'>";
         out << "<thead>";
@@ -7321,9 +7371,11 @@ document.querySelectorAll('#node-pages a').forEach(function(link) {
     link.setAttribute('href', nodeMonitoringUrl(link.getAttribute('href')));
 });
 </script>)___";
+            const TString tabletsParam = GetParams(Event.Get()).Has("tablets") ? "&tablets=" + ToString(MaxTablets) : TString();
             out << GetHivePagesLine(Self->TabletID(), Event.Get(), TStringBuilder()
                 << "<a href='?TabletID=" << Self->TabletID() << "&page=Events&kind=node'>All recent node events</a>"
-                << " | <a href='?TabletID=" << Self->TabletID() << "&page=NodeInfo&node=" << NodeId << "&format=json'>JSON</a>");
+                << " | <a href='?TabletID=" << Self->TabletID() << "&page=NodeInfo&node=" << NodeId
+                << "&format=json" << tabletsParam << "'>JSON</a>");
             out << "<table class='table simple-table2'>";
             out << "<tbody>";
             for (const auto& [name, value] : CollectInfo(*node)) {

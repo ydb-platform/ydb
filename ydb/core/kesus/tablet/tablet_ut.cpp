@@ -234,10 +234,10 @@ Y_UNIT_TEST_SUITE(TKesusTest) {
         // drop link between 2 nodes
         {
             ctx.Runtime->Send(
-                new IEventHandle(
+                IEventHandle::Create(
                     ctx.Runtime->GetInterconnectProxy(0, 1),
                     TActorId(),
-                    new TEvInterconnect::TEvDisconnect()),
+                    NActors::NewEvent<TEvInterconnect::TEvDisconnect>()),
                 0, true);
             TDispatchOptions options;
             options.FinalEvents.emplace_back(TEvInterconnect::EvNodeDisconnected);
@@ -262,10 +262,10 @@ Y_UNIT_TEST_SUITE(TKesusTest) {
         // drop link between 2 nodes and unblock the request
         {
             ctx.Runtime->Send(
-                new IEventHandle(
+                IEventHandle::Create(
                     ctx.Runtime->GetInterconnectProxy(0, 1),
                     TActorId(),
-                    new TEvInterconnect::TEvDisconnect()),
+                    NActors::NewEvent<TEvInterconnect::TEvDisconnect>()),
                 0, true);
             blockedRegister.Stop().Unblock();
             TDispatchOptions options;

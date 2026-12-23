@@ -84,6 +84,11 @@ public:
     }
 
     void PassAway() override {
+        if (!Finished && Source && Callback) {
+            if (auto* event = Callback->MakeCancelledEvent(TabletsDone)) {
+                Send(Source, event);
+            }
+        }
         CloseGroupSelectionPipe();
         if (DirectRequest) {
             Hive->DirectForcedReassigns.erase(this);

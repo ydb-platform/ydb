@@ -118,9 +118,9 @@ class TTopicSyncEnv: public TSchemaSyncEnv {
 public:
     explicit TTopicSyncEnv(const TVector<TString>& sourceSetup = {}, const TFeatureFlags& flags = TopicFlags(),
             const TString& sourceToken = "root@builtin", ui32 minVersionWalkIntervalSeconds = 0,
-            const TString& srcRoot = "/Root/src", const TString& consumerName = {})
+            const TString& srcRoot = "/Root/src", const TString& consumerName = {}, ui32 pollIntervalSeconds = 1)
         : TSchemaSyncEnv(true, flags, sourceSetup, srcRoot, {}, "[::1]", sourceToken, minVersionWalkIntervalSeconds,
-            1, NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED, consumerName)
+            pollIntervalSeconds, NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED, consumerName)
     {
     }
 
@@ -157,6 +157,25 @@ public:
 
     void SetPartitions(const TString& path, ui64 count) {
         AlterTopic(Source, path, NYdb::NTopic::TAlterTopicSettings().AlterPartitioningSettings(count, count));
+    }
+
+    void PrepareTopicForMerge() {
+        constexpr ui32 partitionCount = 3;
+        NYdb::NTopic::TTopicClient client(Source.GetDriver());
+        const auto result = client.CreateTopic(SrcTopic, NYdb::NTopic::TCreateTopicSettings()
+            .BeginConfigurePartitioningSettings()
+                .MinActivePartitions(partitionCount)
+                .MaxActivePartitions(4)
+                .BeginConfigureAutoPartitioningSettings()
+                    .Strategy(NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp)
+                .EndConfigureAutoPartitioningSettings()
+            .EndConfigurePartitioningSettings()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        for (ui32 partition = 0; partition < partitionCount; ++partition) {
+            WriteTopic(Source, SrcTopic, {"before"}, partition);
+            WaitFor([&] { return EndOffset(Destination, DstTopic, partition) == 1u; }, "mirrored partition");
+        }
     }
 
     void MergeSourcePartitions() {
@@ -435,12 +454,11 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
             TStringBuilder() << "GRANT 'ydb.database.connect' ON `/Root` TO `" << user << "`;",
             TStringBuilder() << "GRANT 'ydb.generic.list' ON `/Root/src` TO `" << user << "`;",
             TStringBuilder() << "GRANT 'ydb.generic.full' ON `/Root/src/topic` TO `" << user << "`;",
-        }, TSchemaSyncEnv::TopicFlags(), user);
+        }, TSchemaSyncEnv::TopicFlags(), user, 0, "/Root/src", {}, 3600);
         env.WriteTopic(env.Source, SrcTopic, {"a"});
         env.WaitMirrored({"a"});
-        // No round may notice the replacement before the drop.
-        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3600);
-        env.WaitRound();
+        // No round after the initial one may notice the replacement before the drop.
+        env.WaitInitialRound();
 
         env.DropTopic(env.Source, SrcTopic);
         env.CreateTopic(env.Source, SrcTopic);
@@ -821,18 +839,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
 
     Y_UNIT_TEST(MergeReportsTopicIssueWithSplitReplayEnabled) {
         TTopicSyncEnv env({}, TopicSchemaReplicationFlags());
-        env.CreateTopic(env.Source, SrcTopic, 3);
-        env.AlterTopic(env.Source, SrcTopic, NYdb::NTopic::TAlterTopicSettings()
-            .BeginAlterPartitioningSettings()
-                .MaxActivePartitions(4)
-                .BeginAlterAutoPartitioningSettings()
-                    .Strategy(NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp)
-                .EndAlterAutoPartitioningSettings()
-            .EndAlterTopicPartitioningSettings());
-        for (ui32 partition = 0; partition < 3; ++partition) {
-            env.WriteTopic(env.Source, SrcTopic, {"before"}, partition);
-            env.WaitFor([&] { return env.EndOffset(env.Destination, DstTopic, partition) == 1u; }, "mirrored partition");
-        }
+        env.PrepareTopicForMerge();
         const auto dstId = env.Destination.GetPathId(DstTopic);
 
         env.MergeSourcePartitions();
@@ -848,18 +855,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         TTopicSyncEnv env({}, TopicSchemaReplicationFlags());
         env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(
             NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
-        env.CreateTopic(env.Source, SrcTopic, 3);
-        env.AlterTopic(env.Source, SrcTopic, NYdb::NTopic::TAlterTopicSettings()
-            .BeginAlterPartitioningSettings()
-                .MaxActivePartitions(4)
-                .BeginAlterAutoPartitioningSettings()
-                    .Strategy(NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp)
-                .EndAlterAutoPartitioningSettings()
-            .EndAlterTopicPartitioningSettings());
-        for (ui32 partition = 0; partition < 3; ++partition) {
-            env.WriteTopic(env.Source, SrcTopic, {"before"}, partition);
-            env.WaitFor([&] { return env.EndOffset(env.Destination, DstTopic, partition) == 1u; }, "mirrored partition");
-        }
+        env.PrepareTopicForMerge();
         const auto dstId = env.Destination.GetPathId(DstTopic);
 
         env.MergeSourcePartitions();
@@ -1034,7 +1030,6 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         };
         env.WaitFor([&] { return isListed(env.Describe()); }, "topic listed as not replicated");
 
-        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncWalkIntervalSeconds(600);
         env.WaitRound();
         env.RebootController();
         for (int i = 0; i < 2; ++i) {

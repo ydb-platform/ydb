@@ -1194,6 +1194,55 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
+    Y_UNIT_TEST_QUAD(FullJoinConstantFilters, UseBlockHashJoin, InlineJoinFilters) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
+        appConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+        appConfig.MutableTableServiceConfig()->SetUseBlockHashJoin(UseBlockHashJoin);
+        appConfig.MutableTableServiceConfig()->SetEnableInlineJoinFiltersAfterCBO(InlineJoinFilters);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+
+        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto schemeResult = tableSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/l` (id Int64 NOT NULL, PRIMARY KEY(id));
+            CREATE TABLE `/Root/r` (id Int64 NOT NULL, PRIMARY KEY(id));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
+        auto upsert = tableSession.ExecuteDataQuery(R"(
+            UPSERT INTO `/Root/l` (id) VALUES (1), (2);
+            UPSERT INTO `/Root/r` (id) VALUES (1), (2), (3);
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
+
+        TVector<std::pair<TString, TString>> cases = {
+            {R"(SELECT COUNT(*) AS cnt FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON TRUE;)", R"([[6u]])"},
+            {R"(SELECT COUNT(*) AS cnt FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON FALSE;)", R"([[5u]])"},
+            {R"(SELECT COUNT(*) AS cnt FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON 1 = 1;)", R"([[6u]])"},
+            {R"(SELECT COUNT(*) AS cnt FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON 1 = 0;)", R"([[5u]])"},
+            {R"(SELECT b.id AS b_id FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON TRUE ORDER BY b_id;)",
+                R"([[[1]];[[1]];[[2]];[[2]];[[3]];[[3]]])"},
+            {R"(SELECT 1 AS one FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON FALSE;)",
+                R"([[1];[1];[1];[1];[1]])"},
+        };
+        if (UseBlockHashJoin && !InlineJoinFilters) {
+            cases.emplace_back(
+                R"(SELECT COUNT(*) AS cnt FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON NULL;)",
+                R"([[5u]])");
+        }
+
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        for (const auto& [query, expected] : cases) {
+            const TString sql = "PRAGMA YqlSelect = 'force';\n" + query;
+            auto result = querySession.ExecuteQuery(sql, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), expected, query);
+        }
+    }
+
     Y_UNIT_TEST(LeftJoinInequalityOnClause) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

@@ -1,6 +1,7 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
+#include <ydb/core/kqp/rm_service/kqp_rm_service.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_memory.h>
 #include <ydb/core/testlib/actors/block_events.h>
@@ -12,7 +13,8 @@
 namespace NKikimr::NKqp {
 
 Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
-    void CheckMatchesGenericAndFallsBack(bool innerProduct) {
+    void CheckMatchesGenericAndFallsBack(bool innerProduct, bool schedulerMemory = true) {
+        constexpr ui64 initialMemoryLimit = 1_KB;
         auto settings = TKikimrSettings().SetEnableHnswIndex(true).SetNeedsStatsCollectors(true)
             .SetEnableForceFollowers(true).SetUseRealThreads(false);
         NKikimrKqp::TKqpSetting scoreTransport;
@@ -21,15 +23,19 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
         settings.SetKqpSettings({scoreTransport});
         settings.FeatureFlags.SetEnableKqpRuntimeStats(true);
         settings.FeatureFlags.SetEnableResourcePoolsScheduler(true);
-        settings.FeatureFlags.SetEnableComputeSchedulerMemory(true);
+        settings.FeatureFlags.SetEnableComputeSchedulerMemory(schedulerMemory);
         settings.AppConfig.MutableTableServiceConfig()->MutableComputeSchedulerSettings()->SetAccountDefaultPool(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableDiscardSelect(true);
+        auto* resourceConfig = settings.AppConfig.MutableTableServiceConfig()->MutableResourceManager();
         // The level cache retains 10 MiB reservations under its own transaction.
         // Exclude it when asserting that per-query allocations return to zero.
-        settings.AppConfig.MutableTableServiceConfig()->MutableResourceManager()->SetKqpLevelCacheMaxSizeBytes(0);
+        resourceConfig->SetKqpLevelCacheMaxSizeBytes(0);
         // Force allocator growth so the resource cleanup assertions cover both
         // the initial reservation and memory granted while a query is running.
-        settings.AppConfig.MutableTableServiceConfig()->MutableResourceManager()->SetMkqlLightProgramMemoryLimit(1_KB);
+        resourceConfig->SetMkqlLightProgramMemoryLimit(initialMemoryLimit);
+        if (!schedulerMemory) {
+            resourceConfig->SetEnableMemoryArena(false);
+        }
         TKikimrRunner kikimr(settings);
         auto* runtime = kikimr.GetTestServer().GetRuntime();
         auto db = kikimr.RunCall([&] { return kikimr.GetTableClient(); });
@@ -208,24 +214,54 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
             UNIT_ASSERT_VALUES_EQUAL(started->Val(), before + 1);
             waitForResources(retainedMemory, true);
 
-            const auto& scheduler = runtime->GetAppData().KqpComputeScheduler;
-            UNIT_ASSERT(scheduler && scheduler->IsMemoryEnabled());
-            NScheduler::TSchedulableMemory memory(scheduler->GetOrCreateMemoryPool("/Root", NResourcePool::DEFAULT_POOL_ID));
-            const auto available = memory.GetAvailability();
-            UNIT_ASSERT_GT(available, 0);
-            UNIT_ASSERT(memory.TryIncreaseUsage(available));
-            Y_DEFER { memory.DecreaseUsage(available); };
-
-            const auto beforeFallback = fallback->Val();
-            const auto rejected = search();
-            const auto issues = rejected.GetIssues().ToString();
-            // DQ can reject the fallback during placement on this single-node cluster
-            // or during compute task admission if the placement estimate allows it.
-            UNIT_ASSERT_C(rejected.GetStatus() == NYdb::EStatus::OVERLOADED
-                || (rejected.GetStatus() == NYdb::EStatus::PRECONDITION_FAILED
-                    && issues.find("Not enough resources to execute query locally") != std::string::npos), issues);
-            UNIT_ASSERT_VALUES_EQUAL(started->Val(), before + 1);
-            UNIT_ASSERT_VALUES_EQUAL(fallback->Val(), beforeFallback + 1);
+            const auto checkFallback = [&] {
+                const auto beforeFallback = fallback->Val();
+                const auto rejected = search();
+                const auto issues = rejected.GetIssues().ToString();
+                // DQ can reject the fallback during placement on this single-node cluster
+                // or during compute task admission if the placement estimate allows it.
+                UNIT_ASSERT_C(rejected.GetStatus() == NYdb::EStatus::OVERLOADED
+                    || (rejected.GetStatus() == NYdb::EStatus::PRECONDITION_FAILED
+                        && issues.find("Not enough resources to execute query locally") != std::string::npos), issues);
+                UNIT_ASSERT_VALUES_EQUAL(started->Val(), before + 1);
+                UNIT_ASSERT_VALUES_EQUAL(fallback->Val(), beforeFallback + 1);
+            };
+            auto resourceManager = GetKqpResourceManager(runtime->GetNodeId());
+            if (schedulerMemory) {
+                const auto& scheduler = runtime->GetAppData().KqpComputeScheduler;
+                UNIT_ASSERT(scheduler && scheduler->IsMemoryEnabled());
+                NScheduler::TSchedulableMemory memory(scheduler->GetOrCreateMemoryPool("/Root", NResourcePool::DEFAULT_POOL_ID));
+                const auto available = memory.GetAvailability();
+                UNIT_ASSERT_GT(available, 0);
+                {
+                    UNIT_ASSERT(memory.TryIncreaseUsage(available));
+                    Y_DEFER { memory.DecreaseUsage(available); };
+                    runtime->WaitFor("scheduler memory pressure published", [&] {
+                        return resourceManager->GetLocalResources().Memory == 0;
+                    }, TDuration::Seconds(10));
+                    checkFallback();
+                }
+                runtime->WaitFor("scheduler memory recovery published", [&] {
+                    return resourceManager->GetLocalResources().Memory >= static_cast<ui64>(available);
+                }, TDuration::Seconds(10));
+            } else {
+                auto allocations = group->GetCounter("RM/ExtraMemAllocs", true);
+                // Leave no headroom, then leave enough for admission but too little
+                // for the first MiniKQL page allocated during setup.
+                for (const ui64 remaining : {ui64{0}, initialMemoryLimit}) {
+                    {
+                        auto reservation = MakeIntrusive<NRm::TTxState>(
+                            resourceManager, ui64{1}, TInstant::Now(), "", 100.0, "/Root", false);
+                        const auto available = resourceManager->GetLocalResources().Memory;
+                        UNIT_ASSERT_GT(available, initialMemoryLimit);
+                        UNIT_ASSERT(resourceManager->AllocateResources(*reservation, 0, {.Memory = available - remaining}));
+                        const auto beforeAllocations = allocations->Val();
+                        checkFallback();
+                        UNIT_ASSERT_VALUES_EQUAL(allocations->Val(), beforeAllocations + (remaining != 0));
+                    }
+                    waitForResources(retainedMemory, true);
+                }
+            }
         }
 
         const auto basicBefore = started->Val();
@@ -335,11 +371,16 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
             });
             auto params = NYdb::TParamsBuilder().AddParam("$key").Uint64(1).Build()
                 .AddParam("$limit").Uint64(3).Build().Build();
-            const auto result = kikimr.RunCall([&] { return client.ExecuteQuery(sql(true, "UNWRAP(CAST(id AS String)) AS id", ""),
+            auto stream = kikimr.RunCall([&] { return client.StreamExecuteQuery(sql(true, "UNWRAP(CAST(id AS String)) AS id", ""),
                 NYdb::NQuery::TTxControl::BeginTx(NYdb::NQuery::TTxSettings::StaleRO()).CommitTx(), params,
-                NYdb::NQuery::TExecuteQuerySettings().ClientTimeout(TDuration::MilliSeconds(200))).ExtractValueSync(); });
-            UNIT_ASSERT_C(!result.IsSuccess(), "Blocked vector query unexpectedly succeeded");
-            UNIT_ASSERT(!blocked.empty());
+                NYdb::NQuery::TExecuteQuerySettings().ClientTimeout(TDuration::Minutes(5))).ExtractValueSync(); });
+            UNIT_ASSERT_C(stream.IsSuccess(), stream.GetIssues().ToString());
+            auto pending = stream.ReadNext();
+            runtime->WaitFor("blocked vector posting read", [&] { return !blocked.empty(); }, TDuration::Seconds(10));
+            stream.Cancel();
+            const auto result = runtime->WaitFuture(pending);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::CLIENT_CANCELLED, result.GetIssues().ToString());
+            waitForResources(retainedMemory, true);
             blocked.Stop().Unblock();
         }
         UNIT_ASSERT(query(true, 1, 3).IsSuccess());
@@ -362,6 +403,10 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
 
     Y_UNIT_TEST(InnerProductMatchesGenericAndFallsBack) {
         CheckMatchesGenericAndFallsBack(true);
+    }
+
+    Y_UNIT_TEST(LegacyMemoryAdmissionFallsBack) {
+        CheckMatchesGenericAndFallsBack(false, false);
     }
 }
 

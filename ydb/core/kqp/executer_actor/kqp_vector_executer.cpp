@@ -153,7 +153,7 @@ TKqpVectorExecution::~TKqpVectorExecution() {
 }
 
 TMaybe<TString> TKqpVectorExecution::Start(const TActorId& parent, NYql::NDq::IDqAsyncIoFactory& factory,
-    const IKqpGateway::TKqpSnapshot& snapshot, ui64 querySpanId, const NWilson::TTraceId& traceId)
+    const IKqpGateway::TKqpSnapshot& snapshot, ui64 querySpanId, const NWilson::TTraceId& traceId) try
 {
     const auto started = GetCycleCountFast();
     Y_DEFER { CpuTimeUs += NHPTimer::GetSeconds(GetCycleCountFast() - started) * 1'000'000; };
@@ -179,16 +179,23 @@ TMaybe<TString> TKqpVectorExecution::Start(const TActorId& parent, NYql::NDq::ID
     if (Request.MkqlMemoryLimit) {
         limit = std::min(limit, Request.MkqlMemoryLimit);
     }
-    const auto admission = Quota->AllocateTasks(1, limit);
+    // The legacy resource manager admits execution slots independently of external
+    // memory. Reserve the workspace through its checked memory quota.
+    const ui64 guaranteedMemory = schedulerMemory ? limit : 0;
+    const auto admission = Quota->AllocateTasks(1, guaranteedMemory);
     if (!admission) {
         return admission.GetFailReason();
+    }
+    // In legacy mode, charge the exact allocator limit, even when it is below
+    // the default task quota allocation step.
+    auto taskQuota = CreateTaskQuotaManager(Quota, VectorSearchTaskId, guaranteedMemory, schedulerMemory ? 1_MB : 1);
+    if (!taskQuota->AllocateQuota(limit, false)) {
+        return "Not enough memory to reserve the vector execution workspace";
     }
     Alloc = std::make_shared<TTxAllocatorState>(AppData()->FunctionRegistry,
         Request.TxAlloc->TimeProvider, Request.TxAlloc->RandomProvider);
     auto guard = Alloc->TypeEnv.BindAllocator();
     Alloc->Alloc->SetLimit(limit);
-    auto taskQuota = CreateTaskQuotaManager(Quota, VectorSearchTaskId, limit);
-    YQL_ENSURE(taskQuota->AllocateQuota(limit, false));
     // Charge allocator growth through the same quota and retain the per-query ceiling.
     Alloc->Alloc->Ref().SetIncreaseMemoryLimitCallback(
         [quota = std::move(taskQuota), alloc = Alloc->Alloc.get(), maxMemory = Request.MkqlMemoryLimit](ui64 current, ui64 required) {
@@ -228,6 +235,9 @@ TMaybe<TString> TKqpVectorExecution::Start(const TActorId& parent, NYql::NDq::ID
     TActivationContext::RegisterWithSameMailbox(actor, parent);
     Input = input;
     return {};
+} catch (const TMemoryLimitExceededException&) {
+    // Setup can outgrow the initial reservation before any reads are started.
+    return "Not enough memory to initialize vector execution";
 }
 
 bool TKqpVectorExecution::Poll(NYql::NDq::TDqSerializedBatch& result) {

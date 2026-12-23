@@ -267,6 +267,33 @@ TTableInfo::TAlterDataPtr PrepareCreateTableSchema(TSchemeShard* ss, const TSubD
     return alterData;
 }
 
+bool PrepareCreateTableStorage(TSchemeShard* ss, TPathId domainId, const TTableInfo::TPtr& tableInfo,
+        TChannelsBindings& channelsBinding, NKikimrSchemeOp::TPartitionConfig& perShardConfig, TString& error) {
+    if (ss->IsStorageConfigLogic(tableInfo)) {
+        TVector<TStorageRoom> storageRooms;
+        THashMap<ui32, ui32> familyRooms;
+        storageRooms.emplace_back(0);
+        if (!ss->GetBindingsRooms(domainId, tableInfo->PartitionConfig(), storageRooms, familyRooms, channelsBinding, error)) {
+            error = TString("database doesn't have required storage pools to create tablet with storage config, details: ") + error;
+            return false;
+        }
+        tableInfo->SetRoom(storageRooms[0]);
+
+        for (const auto& room : storageRooms) {
+            perShardConfig.AddStorageRooms()->CopyFrom(room);
+        }
+        for (const auto& familyRoom : familyRooms) {
+            auto* protoFamily = perShardConfig.AddColumnFamilies();
+            protoFamily->SetId(familyRoom.first);
+            protoFamily->SetRoom(familyRoom.second);
+        }
+        return true;
+    }
+
+    return !ss->IsCompatibleChannelProfileLogic(domainId, tableInfo)
+        || ss->GetChannelsBindings(domainId, tableInfo, channelsBinding, error);
+}
+
 void FillInitialHnswCentroid(const TSchemeShard& ss, TPathId tableId, TTxId txId,
         NKikimrTxDataShard::TFlatSchemeTransaction& tx)
 {
@@ -741,36 +768,12 @@ public:
         Y_ABORT_UNLESS(shardsToCreate == partitions.size());
 
         TChannelsBindings channelsBinding;
-
-        bool storePerShardConfig = false;
         NKikimrSchemeOp::TPartitionConfig perShardConfig;
-
-        if (context.SS->IsStorageConfigLogic(tableInfo)) {
-            TVector<TStorageRoom> storageRooms;
-            THashMap<ui32, ui32> familyRooms;
-            storageRooms.emplace_back(0);
-            if (!context.SS->GetBindingsRooms(dstPath.GetPathIdForDomain(), tableInfo->PartitionConfig(), storageRooms, familyRooms, channelsBinding, errStr)) {
-                errStr = TString("database doesn't have required storage pools to create tablet with storage config, details: ") + errStr;
-                result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
-                return result;
-            }
-            tableInfo->SetRoom(storageRooms[0]);
-
-            storePerShardConfig = true;
-            for (const auto& room : storageRooms) {
-                perShardConfig.AddStorageRooms()->CopyFrom(room);
-            }
-            for (const auto& familyRoom : familyRooms) {
-                auto* protoFamily = perShardConfig.AddColumnFamilies();
-                protoFamily->SetId(familyRoom.first);
-                protoFamily->SetRoom(familyRoom.second);
-            }
-        } else if (context.SS->IsCompatibleChannelProfileLogic(dstPath.GetPathIdForDomain(), tableInfo)) {
-            if (!context.SS->GetChannelsBindings(dstPath.GetPathIdForDomain(), tableInfo, channelsBinding, errStr)) {
-                result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
-                return result;
-            }
+        if (!PrepareCreateTableStorage(context.SS, dstPath.GetPathIdForDomain(), tableInfo, channelsBinding, perShardConfig, errStr)) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
+            return result;
         }
+        const bool storePerShardConfig = perShardConfig.StorageRoomsSize() != 0;
 
         if (!context.SS->CheckApplyIf(Transaction, errStr)) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
@@ -931,8 +934,16 @@ bool ValidateReplicaImportTableSchema(TSchemeShard* ss, const TPath& database, c
     }
 
     NKikimrScheme::EStatus status;
-    return bool(PrepareCreateTableSchema(ss, *database.DomainInfo(), schema, localSequences,
-        AppData()->AllowShadowDataInSchemeShardForTests, AppData()->FeatureFlags.GetDisablePgCompatibility(), status, error));
+    auto alterData = PrepareCreateTableSchema(ss, *database.DomainInfo(), schema, localSequences,
+        AppData()->AllowShadowDataInSchemeShardForTests, AppData()->FeatureFlags.GetDisablePgCompatibility(), status, error);
+    if (!alterData) {
+        return false;
+    }
+
+    TTableInfo::TPtr tableInfo = new TTableInfo(std::move(*alterData));
+    TChannelsBindings channelsBinding;
+    NKikimrSchemeOp::TPartitionConfig perShardConfig;
+    return PrepareCreateTableStorage(ss, database.GetPathIdForDomain(), tableInfo, channelsBinding, perShardConfig, error);
 }
 
 ISubOperation::TPtr CreateNewTable(TOperationId id, const TTxTransaction& tx, const THashSet<TString>& localSequences, bool allowPgForBackup) {

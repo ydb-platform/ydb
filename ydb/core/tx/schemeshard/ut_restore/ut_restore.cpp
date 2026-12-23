@@ -14188,6 +14188,26 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
             "PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions: pg_value");
     }
 
+    Y_UNIT_TEST_FLAG(ReplicaImportChecksRequiredStoragePool, PoolExists) {
+        const char* poolKind = PoolExists ? "pool-kind-1" : "source-only-pool";
+        TExpressionImportEnv<> t(MixedExpressions + Sprintf(R"pb(
+            storage_settings {
+                tablet_commit_log0 { media: "%s" }
+                tablet_commit_log1 { media: "pool-kind-1" }
+            }
+        )pb", poolKind));
+
+        if constexpr (!PoolExists) {
+            CheckReplicaImportKeepsPlaceholder(t, "unable determine pool for syslog storage");
+        } else {
+            NTestSuiteTImportTests::CreateReplicaPlaceholder(t.Runtime, t.Env, 90);
+            t.Start();
+            t.Finish();
+            NTestSuiteTImportTests::CheckImportedReplica(t.Runtime, "/MyRoot/Table");
+            t.CheckMixedSchemaAndRows();
+        }
+    }
+
     Y_UNIT_TEST_FLAG(ReplicaImportColumnExpressions, RebootBeforeCreate) {
         TExpressionImportEnv<> t;
         NTestSuiteTImportTests::CreateReplicaPlaceholder(t.Runtime, t.Env, 90);

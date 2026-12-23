@@ -561,10 +561,17 @@ static void PinRestoreTableSchema(TSchemeShard* ss, const TPathId& pathId,
     applyIf->SetPathVersion(ss->Tables.at(pathId)->AlterVersion);
 }
 
+const TImportInfo::TItem* FindValidatedRestoreParent(const TImportInfo& importInfo, const TImportInfo::TItem& item) {
+    if (item.ParentIdx == Max<ui32>()) {
+        return nullptr;
+    }
+    const auto& parent = importInfo.Items.at(item.ParentIdx);
+    return parent.ValidatedColumns ? &parent : nullptr;
+}
+
 bool CheckValidatedRestoreDestination(TSchemeShard* ss, const TImportInfo& importInfo,
         const TImportInfo::TItem& item, TString& error, NKikimrSchemeOp::TModifyScheme* operation) {
-    const auto* parent = item.ParentIdx == Max<ui32>() ? nullptr : &importInfo.Items.at(item.ParentIdx);
-    const auto* validatedParent = parent && parent->ValidatedColumns ? parent : nullptr;
+    const auto* validatedParent = FindValidatedRestoreParent(importInfo, item);
     if (!item.ValidatedColumns && !validatedParent) {
         return true;
     }

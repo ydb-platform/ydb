@@ -33,6 +33,8 @@ NKikimrCompaction::TCompactionPolicy GetIndexImplTableCompactionPolicy(
 bool CheckValidatedImportTableSchema(TSchemeShard* ss, const TImportInfo::TItem& item,
     const TPath& path, TString& error);
 
+const TImportInfo::TItem* FindValidatedRestoreParent(const TImportInfo& importInfo, const TImportInfo::TItem& item);
+
 bool CheckValidatedRestoreDestination(TSchemeShard* ss, const TImportInfo& importInfo,
     const TImportInfo::TItem& item, TString& error, NKikimrSchemeOp::TModifyScheme* operation = nullptr);
 

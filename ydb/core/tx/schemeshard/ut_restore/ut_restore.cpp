@@ -21,6 +21,7 @@
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/generated_column.pb.h>
+#include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/scheme/table_digest/table_digest.h>
@@ -14625,8 +14626,11 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
         UNIT_ASSERT_VALUES_EQUAL(requests, 1);
     }
 
-    Y_UNIT_TEST(ImportColumnExpressionsRejectsIncompatibleActiveRestore) {
+    template <bool SameSchema, bool CancelOnReboot = false>
+    void CheckCompetingExpressionRestore() {
         TExpressionImportEnv<> t;
+        t.Runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(false);
+        t.Storage.S3MockInstance->GetData()["/competing/data_00.csv"] = "\"b1\",\"otherStored\",\"otherDefault\"\n";
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> restore(t.Runtime, [](const auto& ev) {
             return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
                 return tx.GetInternal() && tx.GetOperationType() == ESchemeOpRestore;
@@ -14635,14 +14639,16 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
         t.Start();
         t.Runtime.WaitFor("import queued RESTORE after CREATE", [&] { return !restore.empty(); });
 
-        TestAlterTable(t.Runtime, 101, "/MyRoot", R"pb(
-            Name: "Table"
-            Columns {
-                Name: "writable"
-                DefaultFromExpression { ExprText: "'changed'u" Writable: true Stored: true }
-            }
-        )pb");
-        t.Env.TestWaitNotification(t.Runtime, 101);
+        if constexpr (!SameSchema) {
+            TestAlterTable(t.Runtime, 101, "/MyRoot", R"pb(
+                Name: "Table"
+                Columns {
+                    Name: "writable"
+                    DefaultFromExpression { ExprText: "'changed'u" Writable: true Stored: true }
+                }
+            )pb");
+            t.Env.TestWaitNotification(t.Runtime, 101);
+        }
 
         constexpr ui64 competingTxId = 102;
         TBlockEvents<TEvDataShard::TEvProposeTransaction> competingShards(t.Runtime, [](const auto& ev) {
@@ -14654,20 +14660,81 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
         transaction.CopyFrom(restore.front()->Get()->Record.GetTransaction(0));
         transaction.SetInternal(false);
         transaction.ClearApplyIf();
+        auto* task = transaction.MutableRestore();
+        task->MutableS3Settings()->SetObjectKeyPattern("competing");
+        task->SetValidateChecksums(false);
         AsyncSend(t.Runtime, TTestTxConfig::SchemeShard, competing.Release());
         TestModificationResult(t.Runtime, competingTxId);
         t.Runtime.WaitFor("active competing RESTORE", [&] { return !competingShards.empty(); });
 
-        auto subscribe = t.Runtime.AddObserver<TEvSchemeShard::TEvNotifyTxCompletion>([](const auto& ev) {
-            UNIT_ASSERT_C(ev->Get()->Record.GetTxId() != competingTxId, "import adopted the incompatible RESTORE");
-        });
-        restore.Stop().Unblock();
-        const auto cancelled = t.Finish(Ydb::StatusIds::CANCELLED);
-        UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(cancelled.GetResponse().GetEntry().GetIssues()),
-            "Import destination schema does not match the validated schema");
-        subscribe.Remove();
+        if constexpr (CancelOnReboot) {
+            auto cancel = t.Runtime.AddObserver<TEvSchemeShard::TEvCancelTx>([](const auto& ev) {
+                UNIT_ASSERT_C(ev->Get()->Record.GetTargetTxId() != competingTxId, "import cancelled a foreign RESTORE");
+            });
+            TestCancelImport(t.Runtime, 103, "/MyRoot", 100);
+            restore.clear();
+            RebootTablet(t.Runtime, TTestTxConfig::SchemeShard, t.Runtime.AllocateEdgeActor());
+            t.Finish(Ydb::StatusIds::CANCELLED);
+        } else {
+            auto subscribe = t.Runtime.AddObserver<TEvSchemeShard::TEvNotifyTxCompletion>([](const auto& ev) {
+                UNIT_ASSERT_C(ev->Get()->Record.GetTxId() != competingTxId, "import adopted a foreign RESTORE");
+            });
+            restore.Stop().Unblock();
+            const auto cancelled = t.Finish(Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(cancelled.GetResponse().GetEntry().GetIssues()),
+                SameSchema ? "Import destination has a RESTORE started outside this import item"
+                           : "Import destination schema does not match the validated schema");
+        }
         competingShards.Stop().Unblock();
         t.Env.TestWaitNotification(t.Runtime, competingTxId);
+        const auto desc = DescribePath(t.Runtime, "/MyRoot/Table", true, true);
+        const auto shard = desc.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        const auto rows = ReadTable(t.Runtime, shard, "Table", {"key"}, {"key", "stored", "writable"});
+        NKqp::CompareYson(R"([[[[[["b1"];["otherStored"];["otherDefault"]]];%false]]])", rows);
+    }
+
+    Y_UNIT_TEST(ImportColumnExpressionsRejectsIncompatibleActiveRestore) {
+        CheckCompetingExpressionRestore<false>();
+    }
+
+    Y_UNIT_TEST_FLAG(ImportColumnExpressionsRejectsForeignRestore, CancelOnReboot) {
+        CheckCompetingExpressionRestore<true, CancelOnReboot>();
+    }
+
+    Y_UNIT_TEST_FLAG(ImportColumnExpressionsResumesAcceptedRestore, RestoreCompleted) {
+        TExpressionImportEnv<> t;
+        t.Runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(false);
+        ui64 restoreTxId = 0;
+        size_t proposals = 0;
+        auto observe = t.Runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            if (AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetInternal() && tx.GetOperationType() == ESchemeOpRestore;
+            })) {
+                if (!restoreTxId) {
+                    restoreTxId = ev->Get()->Record.GetTxId();
+                }
+                ++proposals;
+            }
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(t.Runtime, [&](const auto& ev) {
+            return restoreTxId && ev->Get()->Record.GetTxId() == restoreTxId;
+        });
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> shards(t.Runtime, [&](const auto& ev) {
+            return restoreTxId && ev->Get()->Record.GetTxId() == restoreTxId;
+        });
+        t.Start();
+        t.Runtime.WaitFor("restore accepted with reply blocked", [&] { return !replies.empty() && !shards.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
+        if constexpr (RestoreCompleted) {
+            shards.Stop().Unblock();
+            t.Env.TestWaitNotification(t.Runtime, restoreTxId);
+        }
+        replies.Stop().clear();
+        RebootTablet(t.Runtime, TTestTxConfig::SchemeShard, t.Runtime.AllocateEdgeActor());
+        shards.Stop().Unblock();
+        t.Finish();
+        UNIT_ASSERT_VALUES_EQUAL(proposals, 1);
+        t.CheckMixedSchemaAndRows();
     }
 
     Y_UNIT_TEST_FLAG(ImportColumnExpressionsRoutesToDestinationDatabase, ReplaceDatabase) {

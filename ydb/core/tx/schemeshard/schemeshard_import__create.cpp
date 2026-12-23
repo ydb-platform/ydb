@@ -1465,7 +1465,12 @@ private:
             return InvalidTxId;
         }
 
-        return (*path)->LastTxId;
+        const auto txId = (*path)->LastTxId;
+        if ((item.ValidatedColumns || FindValidatedRestoreParent(importInfo, item)) && item.WaitTxId != txId) {
+            error = "Import destination has a RESTORE started outside this import item";
+            return InvalidTxId;
+        }
+        return txId;
     }
 
     // The finalize alter may have been accepted before WaitTxId was persisted (or before a

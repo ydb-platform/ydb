@@ -227,7 +227,7 @@ Use `--dry-run` to check without creating a task or obtaining permission. All th
 | `cms request replace device` | hidden | removed | 🟡 In progress | `lock pdisk --host HOST PATH... --duration TIME` for one or more physical disks on one host. No public lock for a single VDisk; confirm whether it is needed before disabling the old mode. |
 | `cms request restart` | hidden | removed | 🟡 In progress | Remove once all legacy subcommands have been retired. |
 | `cms request restart host` | hidden | removed | 🟡 In progress | `lock host HOST... --duration TIME` for host names or `lock node NODE_ID... --duration TIME` for numeric node IDs. Target only: `lock host --evict-vdisks` needs public API support to move VDisks before permission is granted. No equivalent of `--tenant-policy none` is proposed. |
-| `cms request restart service` | hidden | removed | 🟡 In progress | `lock host HOST --node-type storage --duration TIME` resolves matching node IDs rather than locking the whole host. Use `dynamic` for compute nodes. Check that the selected storage nodes cover the old service request. |
+| `cms request restart service` | hidden | removed | 🟡 In progress | For `storage` on a named host, `lock host HOST --node-type storage --require-all --duration TIME` requests permission for all matching nodes together. Check numeric `--host` values separately. |
 | `cms request restart tenant` | hidden | removed | 🟡 In progress | List the database’s nodes, show the distinct physical hosts, then use `lock host HOST... --duration TIME`. Confirm that selecting hosts at request time is sufficient. |
 
 ## cms state
@@ -248,15 +248,15 @@ SchemeShard will decide separately whether `ls` and `describe` should hide objec
 | `db minikql` (execute, exec, mkql) | hidden | removed | 🟡 In progress | No replacement planned. Check remaining callers before removal. |
 | `db schema` | hidden | removed | 🟡 In progress | Keep lookup by ID and path attributes callable until the new SchemeService API is deployed and callers migrate. |
 | `db schema access` (acl) | hidden | removed | 🟡 In progress | Use the public API permission model in `ydb scheme permissions`. Deny and per-rule inheritance flags such as `:C` come from the internal ACL library and will not be ported. |
-| `db schema access add` | hidden | removed | 🟡 In progress | Use `ydb scheme permissions grant` for named permissions. Explicit Deny and per-rule inheritance are intentionally not supported. |
+| `db schema access add` | hidden | removed | 🟡 In progress | Use `ydb scheme permissions grant` only for an Allow entry matching one named permission with the same inheritance. |
 | `db schema access clear-inheritance` | hidden | removed | 🟡 In progress | Use `ydb scheme permissions clear-inheritance` to stop the object from inheriting permissions from its parent. |
-| `db schema access remove` | hidden | removed | 🟡 In progress | Use `ydb scheme permissions revoke` to revoke a grant. It does not remove an explicit Deny; no replacement for editing Deny rules is planned. |
+| `db schema access remove` | hidden | removed | 🟡 In progress | Use `ydb scheme permissions revoke` only for an exact match. Separate permissions do not revoke a combined ACL entry. Revoking CONNECT also removes legacy non-inheriting grants. |
 | `db schema access set-inheritance` | hidden | removed | 🟡 In progress | Use `ydb scheme permissions set-inheritance` to let the object inherit permissions from its parent. |
 | `db schema attribute` (user-attribute, ua) | hidden | removed | 🟡 In progress | The replacement needs SchemeService to read and change user attributes on any path, including CDC streams. Treat `__` keys as system attributes and enforce write permissions on the server. |
 | `db schema attribute del` | hidden | removed | 🟡 In progress | Planned: `ydb scheme user-attributes delete PATH KEY` removes the key. |
 | `db schema attribute get` | hidden | removed | 🟡 In progress | The old command prints all keys: replace it with `ydb scheme user-attributes list PATH`. Use `get PATH KEY` for one value; `ydb scheme describe PATH` will also show user attributes. |
 | `db schema attribute set` | hidden | removed | 🟡 In progress | Planned: `ydb scheme user-attributes set PATH KEY=VALUE`. An empty value does not delete the key. |
-| `db schema chown` | hidden | removed | 🟡 In progress | Use `ydb scheme permissions chown --recursive`. The client walks the tree and changes the owner of each object using the existing API. Earlier changes are not rolled back on failure. |
+| `db schema chown` | hidden | removed | 🟡 In progress | Replace `db schema chown USER PATH` with `ydb scheme permissions chown PATH USER`. Add `--recursive` only if the old command used `-R` or `--recursive`. Earlier changes are not rolled back on failure. |
 | `db schema describe` (desc) | hidden | removed | 🟡 In progress | Extend `SchemeService.DescribePath` and `ydb scheme describe`: `--show-id` prints `[OWNER:LOCAL]`; `--id OWNER:LOCAL` or `--id '[OWNER:LOCAL]'` returns the path and its description. Keep the old ID lookup until rollout and caller migration. |
 | `db schema drop` | hidden | removed | 🟡 In progress | Use `ydb scheme rm PATH` or `rm -r` for a tree. Confirm by default; `--force` skips the prompt. |
 | `db schema execute` (exec) | hidden | removed | 🟡 In progress | Replace `ydbd -s HOST db schema execute FILE` with `ydbd tools scheme execute -s HOST FILE`. Keep the old path callable until scripts migrate. |

@@ -5,10 +5,12 @@
 #include <ydb/public/lib/ydb_cli/commands/ydb_service_discovery.h> // for NConsoleClient::TCommandWhoAmI
 #include <ydb/core/driver_lib/run/factories.h>
 #include <ydb/core/driver_lib/version/version.h>
+#include <ydb/core/ydb_convert/ydb_convert.h>
 #include <library/cpp/malloc/api/malloc.h>
 #include <util/folder/path.h>
 #include <util/folder/dirut.h>
 #include <util/generic/algorithm.h>
+#include <util/string/cast.h>
 #include <util/string/join.h>
 #include <util/string/strip.h>
 #include <util/system/env.h>
@@ -42,32 +44,36 @@ extern void AddClientCommandServer(TClientCommandTree& parent, std::shared_ptr<T
 
 namespace {
 
-std::unique_ptr<TClientCommand> CreateToolsCommand(TClientCommandRootKikimrBase& root) {
-    auto tools = std::make_unique<TClientCommandTree>(
-        "tools", std::initializer_list<TString>{}, "Tools for local resources and internal server APIs");
-
-    tools->AddCommand(CreateClientCommandDisk());
-    tools->AddCommand(std::make_unique<TClientCommandConfig>());
-
-    auto scheme = std::make_unique<TClientCommandTree>(
-        "scheme", std::initializer_list<TString>{}, "Internal scheme operations");
-    scheme->AddCommand(CreateToolsSchemeExecute(root));
-    tools->AddCommand(std::move(scheme));
-
-    auto admin = std::make_unique<TClientCommandTree>("admin", std::initializer_list<TString>{}, "Legacy server administration");
-    auto bs = std::make_unique<TClientCommandTree>("bs", std::initializer_list<TString>{"blobstorage"}, "Blob Storage management");
-    bs->AddCommand(CreateClientCommandBsConfig(false));
-    bs->AddCommand(CreateClientCommandGenConfig());
-    admin->AddCommand(std::move(bs));
-    admin->AddCommand(std::make_unique<TClientCommandConsole>());
-    tools->AddCommand(std::move(admin));
-    return tools;
-}
-
 struct TLegacyReplacement {
     TString Path;
     TString Scope;
 };
+
+bool CanUseNamedPermission(const TString& access, bool revoke) {
+    NACLibProto::TACE ace;
+    try {
+        NACLib::TACL::FromString(ace, access);
+    } catch (const yexception&) {
+        // Leave malformed ACL diagnostics to the legacy command.
+        return false;
+    }
+    if (ace.GetAccessType() != static_cast<ui32>(NACLib::EAccessType::Allow)) {
+        return false;
+    }
+
+    // Revocation matches one exact ACE. Splitting the mask or losing unknown bits
+    // during conversion would silently leave the original grant in place.
+    const auto names = ConvertACLMaskToYdbPermissionNames(ace.GetAccessRight());
+    if (names.size() != 1) {
+        return false;
+    }
+    const auto attrs = ConvertYdbPermissionNameToACLAttrs(names.front());
+    if (attrs.AccessMask != ace.GetAccessRight() || attrs.InheritanceType != ace.GetInheritanceType()) {
+        return false;
+    }
+    // RevokeYdbPermission also removes legacy CONNECT grants without inheritance.
+    return !revoke || attrs.AccessMask != NACLib::EAccessRights::ConnectDatabase;
+}
 
 TLegacyReplacement FindLegacyReplacement(const TString& path, const TClientCommand::TConfig& config) {
     const auto& options = *config.ParseResult;
@@ -92,13 +98,12 @@ TLegacyReplacement FindLegacyReplacement(const TString& path, const TClientComma
         {"admin database * quotas change", "client admin database quotas set"},
         {"admin tablet # execute", "client admin tablet execute"},
         {"admin tablet # kill", "client admin tablet restart"},
-        {"admin tablet drain", "client admin node drain"},
+        {"admin tablet drain", "client admin node drain --wait"},
     };
 
     if (path == "db schema access add" || path == "db schema access remove") {
-        // Public permissions cannot express Deny or custom inheritance on a single ACE.
         const auto args = options.GetFreeArgs();
-        if (args.size() != 2 || !args[1].StartsWith('+') || Count(args[1], ':') != 1) {
+        if (args.size() != 2 || !CanUseNamedPermission(args[1], path == "db schema access remove")) {
             return {};
         }
     }
@@ -131,11 +136,15 @@ TLegacyReplacement FindLegacyReplacement(const TString& path, const TClientComma
     }
     if (path == "admin node *" || path == "admin node * drain") {
         const TString& target = config.Tokens.at(2);
-        if (target == "." || (path == "admin node *" && options.GetFreeArgCount() != 0)) {
+        if (target == ".") {
             return {};
         }
-        if (path.EndsWith(" drain")) {
-            return {"client admin node drain", {}};
+        // If node resolution failed, the old parser has not selected the drain subcommand yet.
+        if (path.EndsWith(" drain") || (options.GetFreeArgCount() == 1 && options.GetFreeArgs().front() == "drain")) {
+            return {"client admin node drain --wait", {}};
+        }
+        if (options.GetFreeArgCount() != 0) {
+            return {};
         }
         return {IsNumber(target) ? "client admin node get" : "client admin node list", {}};
     }
@@ -157,27 +166,29 @@ TLegacyReplacement FindLegacyReplacement(const TString& path, const TClientComma
         if (options.Has("evict-vdisks") || (options.Has("tenant-policy") && options.Get("tenant-policy") == "none")) {
             return {};
         }
-    }
-    if (path == "cms request restart service") {
-        const auto services = options.GetFreeArgs();
-        if (services.size() == 1 && services.front() == "storage") {
-            return {"client admin cluster maintenance lock host --node-type storage", {}};
-        }
-    }
-    if (path == "cms request restart host") {
         const auto targets = options.GetFreeArgs();
-        const auto numeric = CountIf(targets, [](const TString& value) { return IsNumber(value); });
-        if (numeric == 0) {
-            return {"client admin cluster maintenance lock host", " for new host maintenance tasks"};
+        if (path == "cms request restart service") {
+            // One legacy service action covers all matching nodes on the host together.
+            if (targets.size() == 1 && targets.front() == "storage" && !TryFromString<ui32>(options.Get("host"))) {
+                return {"client admin cluster maintenance lock host --node-type storage --require-all", {}};
+            }
+            return {};
         }
-        if (static_cast<size_t>(numeric) == targets.size()) {
-            return {"client admin cluster maintenance lock node", " for new node maintenance tasks"};
-        }
-    }
-    if (path == "cms request replace device") {
-        const auto devices = options.GetFreeArgs();
-        if (AllOf(devices, [](const TString& value) { return value.StartsWith('/'); })) {
-            return {"client admin cluster maintenance lock pdisk", " for new physical disk maintenance tasks"};
+        const bool requireAll = targets.size() > 1 && !options.Has("allow-partial");
+        const auto lock = [requireAll](TString kind, TString scope) -> TLegacyReplacement {
+            return {TStringBuilder() << "client admin cluster maintenance lock " << kind
+                                     << (requireAll ? " --require-all" : ""), std::move(scope)};
+        };
+        if (path == "cms request restart host") {
+            const auto numeric = CountIf(targets, [](const TString& value) { return TryFromString<ui32>(value).Defined(); });
+            if (numeric == 0) {
+                return lock("host", " for new host maintenance tasks");
+            }
+            if (static_cast<size_t>(numeric) == targets.size()) {
+                return lock("node", " for new node maintenance tasks");
+            }
+        } else if (AllOf(targets, [](const TString& value) { return value.StartsWith('/') && value.size() <= 255; })) {
+            return lock("pdisk", " for new physical disk maintenance tasks");
         }
     }
     if (path == "cms request list" || path == "cms permission list") {
@@ -196,6 +207,50 @@ TLegacyReplacement FindLegacyReplacement(const TString& path, const TClientComma
 } // namespace
 
 class TClientCommandRoot : public TClientCommandRootKikimrBase {
+    class TToolsCommand final : public TClientCommandTree {
+    public:
+        explicit TToolsCommand(TClientCommandRoot& root)
+            : TClientCommandTree("tools", {}, "Tools for local resources and internal server APIs")
+            , Root(root)
+        {
+            AddCommand(CreateClientCommandDisk());
+            AddCommand(std::make_unique<TClientCommandConfig>());
+
+            auto scheme = std::make_unique<TClientCommandTree>(
+                "scheme", std::initializer_list<TString>{}, "Internal scheme operations");
+            scheme->AddCommand(CreateToolsSchemeExecute(Root));
+            AddCommand(std::move(scheme));
+
+            auto admin = std::make_unique<TClientCommandTree>("admin", std::initializer_list<TString>{}, "Legacy server administration");
+            auto bs = std::make_unique<TClientCommandTree>("bs", std::initializer_list<TString>{"blobstorage"}, "Blob Storage management");
+            bs->AddCommand(CreateClientCommandBsConfig(false));
+            bs->AddCommand(CreateClientCommandGenConfig());
+            admin->AddCommand(std::move(bs));
+            admin->AddCommand(std::make_unique<TClientCommandConsole>());
+            AddCommand(std::move(admin));
+        }
+
+        void Parse(TConfig& config) override {
+            TClientCommandTree::Parse(config);
+            // Only temporary admin tools use the legacy global connection options.
+            if (SelectedCommand && SelectedCommand->Name == "admin") {
+                Root.ParseConnection(config);
+                return;
+            }
+            if (Root.ParseResult->GetFreeArgsPos() != 1) {
+                if (SelectedCommand && SelectedCommand->Name == "scheme") {
+                    throw TMisuseException() << "Specify connection options after 'tools scheme execute'.";
+                }
+                throw TMisuseException() << "Local tools do not accept global connection options.";
+            }
+            // The root has already registered its options for descendant help.
+            config.ParentCommands.back().Options = nullptr;
+        }
+
+    private:
+        TClientCommandRoot& Root;
+    };
+
     // Dummy storage for hidden global opts consumed by "run" command.
     // The actual values are re-parsed from InitialArgV inside TCommandRun::Run().
     TString DummyClusterName;
@@ -213,7 +268,7 @@ public:
         // Visible commands
         AddClientCommandServer(*this, factories);
         AddCommand(std::make_unique<TEmbeddedYdbClientCommand>());
-        AddCommand(CreateToolsCommand(*this));
+        AddCommand(std::make_unique<TToolsCommand>(*this));
 
         // Keep existing scripts working during the transition.
         AddHiddenCommand(std::make_unique<TClientCommandAdmin>());
@@ -236,7 +291,10 @@ public:
     }
 
     void SetServerAddress(const TString& address) {
-        Address = address.empty() ? GetEnv("YDB_SERVER", GetEnv("KIKIMR_SERVER")) : address;
+        Address = address.empty() ? GetEnv("YDB_SERVER") : address;
+        if (Address.empty()) {
+            Address = GetEnv("KIKIMR_SERVER");
+        }
         // The leaf parser loads TLS files from the environment before ParseAddress runs.
         EnableSsl = Address.StartsWith("grpcs://");
     }
@@ -365,18 +423,6 @@ public:
         }
         if (!args.empty() && args.front() == "tools") {
             TClientCommandRootBase::Parse(config);
-            // Only temporary admin tools use the legacy global connection options.
-            if (config.ArgC > 1 && TStringBuf(config.ArgV[1]) == "admin") {
-                ParseConnection(config);
-                return;
-            }
-            if (config.ParseResult->GetFreeArgsPos() != 1) {
-                if (config.ArgC > 1 && TStringBuf(config.ArgV[1]) == "scheme") {
-                    throw TMisuseException() << "Specify connection options after 'tools scheme execute'.";
-                }
-                throw TMisuseException() << "Local tools do not accept global connection options.";
-            }
-            HideOptions(Opts.GetOpts());
             return;
         }
         TClientCommandRootKikimrBase::Parse(config);

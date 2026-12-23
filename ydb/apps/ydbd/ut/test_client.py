@@ -100,8 +100,22 @@ def test_scheme_execute_connection_options_on_leaf(tmp_path):
     assert "missing-token" in invalid.stderr
 
 
-def test_temporary_admin_tools_keep_root_connection_options():
-    help_text = _help("-s", "grpc://127.0.0.1:1", "tools", "admin", "bs", "config", "--help")
+def test_legacy_server_uses_first_nonempty_address():
+    # The root parses the port before showing leaf help. No RPC is needed.
+    args = ("db", "schema", "execute", "--help")
+    invalid = "grpcs://127.0.0.1:invalid-port"
+    fallback = _run(*args, YDB_SERVER="", KIKIMR_SERVER=invalid)
+    assert fallback.returncode != 0
+    assert "invalid-port" in fallback.stderr
+
+    endpoint = "grpc://127.0.0.1:1"
+    assert _run(*args, YDB_SERVER=endpoint, KIKIMR_SERVER=invalid).returncode == 0
+    assert _run("-s", endpoint, *args, YDB_SERVER=invalid, KIKIMR_SERVER=invalid).returncode == 0
+
+
+@pytest.mark.parametrize("separator", [(), ("--",)])
+def test_temporary_admin_tools_keep_root_connection_options(separator):
+    help_text = _help("-s", "grpc://127.0.0.1:1", "tools", *separator, "admin", "bs", "config", "--help")
     assert set(_commands(help_text)) == {"init", "invoke"}
     assert "Deprecated" not in help_text
 
@@ -158,9 +172,11 @@ def run_legacy(run_alias):
 
 @pytest.mark.parametrize("args, replacement", [
     (("db", "schema", "ls", "/Root"), "scheme ls"),
+    (("db", "schema", "acl", "remove", "/Root/table", "+(SR):alice"), "scheme permissions revoke"),
+    (("admin", "tablet", "drain", "42"), "admin node drain --wait"),
     (("db", "schema", "acl", "add", "/Root/table", "+R:alice"), "scheme permissions grant"),
     (("cms", "request", "restart", "service", "--user", "ops", "--host", "host-01", "--duration", "5", "storage"),
-     "admin cluster maintenance lock host --node-type storage"),
+     "admin cluster maintenance lock host --node-type storage --require-all"),
 ])
 def test_legacy_command_suggests_client_connection_help(run_legacy, args, replacement):
     result = run_legacy(*args)
@@ -171,8 +187,36 @@ def test_legacy_command_suggests_client_connection_help(run_legacy, args, replac
     )
 
 
+def test_legacy_node_drain_hint_survives_node_resolution_failure(run_legacy):
+    # This command resolves the node during parsing, before printing the warning.
+    result = run_legacy("admin", "node", "42", "drain")
+    assert "Use ./custom-ydb client admin node drain --wait instead." in result.stderr
+
+
+@pytest.mark.parametrize("command, targets, kind, require_all", [
+    (("restart", "host"), ("host-01",), "host", False),
+    (("restart", "host"), ("host-01", "host-02"), "host", True),
+    (("restart", "host"), ("--allow-partial", "host-01", "host-02"), "host", False),
+    (("restart", "host"), ("42", "43"), "node", True),
+    (("replace", "device"), ("--host", "host-01", "/dev/sda", "/dev/sdb"), "pdisk", True),
+    (("replace", "device"), ("--host", "host-01", "--allow-partial", "/dev/sda", "/dev/sdb"), "pdisk", False),
+    (("restart", "service"), ("--host", "host-01", "--allow-partial", "storage"), "host --node-type storage", True),
+])
+def test_legacy_cms_hint_preserves_grouping(run_legacy, command, targets, kind, require_all):
+    result = run_legacy("cms", "request", *command, "--user", "ops", "--duration", "5", *targets)
+    hint = result.stderr.splitlines()[0]
+    assert f"maintenance lock {kind}" in hint
+    assert ("--require-all" in hint) == require_all
+
+
 @pytest.mark.parametrize("args", [
     ("cms", "request", "approve", "--user", "ops", "request-1"),
+    ("cms", "request", "restart", "service", "--user", "ops", "--host", "42", "--duration", "5", "storage"),
+    ("db", "schema", "acl", "remove", "/Root/table", "+(SR|UR):alice"),
+    ("db", "schema", "acl", "remove", "/Root/table", "+(ConnDB):alice"),
+    ("db", "schema", "acl", "add", "/Root/table", "+(WUA):alice"),
+    ("db", "schema", "acl", "add", "/Root/table", "+(SR|WUA):alice"),
+    ("db", "schema", "acl", "add", "/Root/table", "+invalid:alice"),
     ("db", "schema", "desc", "72075186232623600/1225"),
     ("db", "schema", "describe", "--tree", "/Root"),
     ("db", "schema", "acl", "add", "/Root/table", "+R:alice:-"),

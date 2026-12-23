@@ -4,27 +4,40 @@
 
 #include <ydb/library/actors/core/actor.h>
 
-namespace Ydb::Export {
-    class ExportToS3Settings;
-}
-
 namespace NKikimrSchemeOp {
+    enum EPathType : int;
     class TExportMetadata;
 }
 
-namespace NBackup {
-    class TEncryptionIV;
+namespace NKikimr::NBackup {
+    struct TEncryptionIV;
+    class TMetadata;
 }
 
 namespace NKikimr::NSchemeShard {
 
+// Waits for TEvWakeup before uploading, so the caller can commit its transaction first.
+template <typename TSettings>
+NActors::IActor* CreateExportCompletionUploader(
+    NActors::TActorId schemeShard,
+    ui64 exportId,
+    ui32 itemIdx,
+    const TSettings& settings,
+    const TString& destinationPrefix,
+    const TString& checksumJson,
+    bool enableChecksums,
+    const TMaybe<NBackup::TEncryptionIV>& iv);
+
+template <typename TSettings>
 NActors::IActor* CreateSchemeUploader(NActors::TActorId schemeShard, ui64 exportId, ui32 itemIdx, TPathId sourcePathId,
-    const Ydb::Export::ExportToS3Settings& settings, const TString& databaseRoot, const TString& metadata,
+    NKikimrSchemeOp::EPathType sourcePathType,
+    const TSettings& settings, const TString& databaseRoot, NBackup::TMetadata metadata,
     bool enablePermissions, bool enableChecksums, const TMaybe<NBackup::TEncryptionIV>& iv
 );
 
+template <typename TSettings>
 NActors::IActor* CreateExportMetadataUploader(NActors::TActorId schemeShard, ui64 exportId,
-    const Ydb::Export::ExportToS3Settings& settings, const NKikimrSchemeOp::TExportMetadata& exportMetadata,
+    const TSettings& settings, const NKikimrSchemeOp::TExportMetadata& exportMetadata,
     bool enableChecksums
 );
 

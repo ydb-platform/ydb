@@ -12,8 +12,14 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_view.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/accessor.h>
+#include <ydb/public/api/protos/ydb_scheme.pb.h>
+#include <ydb/public/api/protos/ydb_secret.pb.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
+
+#include <algorithm>
 
 #include <util/generic/hash.h>
+#include <util/generic/map.h>
 #include <util/stream/format.h>
 #include <util/string/join.h>
 
@@ -70,6 +76,8 @@ void PrintMain(const NTopic::TTopicDescription& topicDescription, IOutputStream&
     }
     out << Endl << "PartitionsCount: " << topicDescription.GetTotalPartitionsCount();
     out << Endl << "PartitionWriteSpeed: " << topicDescription.GetPartitionWriteSpeedBytesPerSecond() / 1_KB << " KB";
+    out << Endl << "PartitionWriteSpeedMessagesPerSecond: " << topicDescription.GetPartitionWriteSpeedMessagesPerSecond();
+    out << Endl << "PartitionWriteBurstMessages: " << topicDescription.GetPartitionWriteBurstMessages();
     out << Endl << "MeteringMode: " << (TStringBuilder() << topicDescription.GetMeteringMode());
     if (topicDescription.GetMetricsLevel().has_value()) {
         out << Endl << "MetricsLevel: " << *topicDescription.GetMetricsLevel();
@@ -356,6 +364,12 @@ void PrintColumnFamilies(const NTable::TTableDescription& tableDescription, IOut
             case NTable::EColumnFamilyCompression::LZ4:
                 compression = "LZ4";
                 break;
+            case NTable::EColumnFamilyCompression::ZSTD:
+                compression = "ZSTD";
+                if (auto level = family.GetCompressionLevel()) {
+                    compression += TStringBuilder() << "(" << *level << ")";
+                }
+                break;
             default:
                 compression = TStringBuilder() << "unknown("
                     << static_cast<size_t>(family.GetCompression().value()) << ")";
@@ -418,9 +432,11 @@ void PrintTtlSettings(const NTable::TTableDescription& tableDescription, IOutput
     }
     default:
         NColorizer::TColors colors = NConsoleClient::AutoColors(out);
-        out << "(unknown):" << Endl
-            << colors.RedColor() << "Unknown ttl settings mode. Please update your version of YDB cli"
-            << colors.OldColor() << Endl;
+
+        out << colors.RedColor()
+            << "Unknown TTL settings mode: " << static_cast<int>(settings->GetMode())
+            << colors.OldColor()
+            << Endl;
     }
 
     if (settings->GetRunInterval()) {
@@ -467,8 +483,58 @@ void PrintReadReplicasSettings(const NTable::TTableDescription& tableDescription
         break;
     default:
         NColorizer::TColors colors = NConsoleClient::AutoColors(out);
-        out << colors.RedColor() << "Unknown read replicas settings mode. Please update your version of YDB cli"
-            << colors.OldColor() << Endl;
+
+        out << colors.RedColor()
+            << "Unknown read replicas settings mode: " << static_cast<int>(settings->GetMode())
+            << colors.OldColor()
+            << Endl;
+    }
+}
+
+/**
+ * Print the configuration for the table metrics.
+ *
+ * @param[in] tableDescription The description of the table
+ * @param[in] out The output stream to print to
+ */
+void PrintMetricsSettings(const NTable::TTableDescription& tableDescription, IOutputStream& out) {
+    const auto& settings = tableDescription.GetMetricsSettings();
+    if (!settings) {
+        return;
+    }
+
+    out << Endl << "Metrics settings: " << Endl;
+
+    switch (settings->GetMetricsLevel()) {
+    case NTable::TMetricsSettings::EMetricsLevel::Unspecified:
+        out << "Metrics level: UNSPECIFIED" << Endl;
+        break;
+
+    case NTable::TMetricsSettings::EMetricsLevel::Disabled:
+        out << "Metrics level: DISABLED" << Endl;
+        break;
+
+    case NTable::TMetricsSettings::EMetricsLevel::Database:
+        out << "Metrics level: DATABASE" << Endl;
+        break;
+
+    case NTable::TMetricsSettings::EMetricsLevel::Table:
+        out << "Metrics level: TABLE" << Endl;
+        break;
+
+    case NTable::TMetricsSettings::EMetricsLevel::Partition:
+        out << "Metrics level: PARTITION" << Endl;
+        break;
+
+    default:
+        NColorizer::TColors colors = NConsoleClient::AutoColors(out);
+
+        out << colors.RedColor()
+            << "Unknown metrics level: " << static_cast<int>(settings->GetMetricsLevel())
+            << colors.OldColor()
+            << Endl;
+
+        break;
     }
 }
 
@@ -612,6 +678,40 @@ void PrintConnectionParams(const NReplication::TConnectionParams& connParams, IO
     }
 }
 
+TStringBuf FormatChecksumResult(const NReplication::TChecksumStatus::TResult& result) {
+    return result.Matches ? "MATCH" : "MISMATCH";
+}
+
+void PrintReplicationChecksum(ui64 itemId, TStringBuf dstPath, const NReplication::TChecksumStatus& status, IOutputStream& out) {
+    out << Endl << "Checksum status for item #" << itemId << " (" << dstPath << "):" << Endl;
+    out << "  Latest attempt: " << (status.Status == EStatus::STATUS_UNDEFINED ? "Pending" : ToString(status.Status)) << Endl;
+    if (status.FinishedAt) {
+        out << "  Finished at: " << status.FinishedAt.ToStringUpToSeconds() << Endl;
+    }
+    if (!status.Issues.Empty()) {
+        out << "  Issues: " << status.Issues.ToOneLineString() << Endl;
+    }
+
+    if (status.LastResults.empty()) {
+        return;
+    }
+
+    TPrettyTable comparisons({
+        "Finished at", "Result", "Source snapshot", "Source rows", "Destination rows", "Source hash", "Destination hash"
+    });
+    for (const auto& comparison : status.LastResults) {
+        comparisons.AddRow()
+            .Column(0, comparison.FinishedAt ? comparison.FinishedAt.ToStringUpToSeconds() : "n/a")
+            .Column(1, FormatChecksumResult(comparison))
+            .Column(2, comparison.SourceSnapshot ? comparison.SourceSnapshot->ToString() : "n/a")
+            .Column(3, comparison.Source.RowCount)
+            .Column(4, comparison.Destination.RowCount)
+            .Column(5, comparison.Source.Hash)
+            .Column(6, comparison.Destination.Hash);
+    }
+    out << "  Comparisons:" << Endl << comparisons;
+}
+
 void PrintViewQuery(const std::string& query, IOutputStream& out) {
     out << "\nQuery text:\n" << query << Endl;
 }
@@ -697,15 +797,51 @@ int TDescribeLogic::PrintPathResponse(const TString& path, const NScheme::TDescr
         return DescribeExternalTable(path, format);
     case NScheme::ESchemeEntryType::SysView:
         return DescribeSystemView(path, format);
+    case NScheme::ESchemeEntryType::Secret:
+        return DescribeSecret(path, options, format);
     default:
         return DescribeEntryDefault(entry, options);
     }
 }
 
+int TDescribeLogic::DescribeSecret(const TString& path, const TDescribeOptions& options, EDataFormat format) {
+    NSecret::TSecretClient secretClient(Driver);
+
+    auto secretResult = secretClient.DescribeSecret(path).GetValueSync();
+    if (!secretResult.IsSuccess()) {
+        Out << secretResult.GetIssues().ToString() << Endl;
+        return EXIT_FAILURE;
+    }
+
+    if (format == EDataFormat::Pretty || format == EDataFormat::Default) {
+        return PrintSecretResponsePretty(secretResult, options);
+    }
+    if (format == EDataFormat::Json) {
+        Cerr << "Warning! Option --json is deprecated and will be removed soon. "
+             << "Use \"--format proto-json-base64\" option instead." << Endl;
+    }
+
+    Ydb::Secret::DescribeSecretResult msg;
+    secretResult.SerializeTo(msg.mutable_self());
+    msg.set_version(static_cast<i64>(secretResult.GetVersion()));
+
+    return PrintProtoJsonBase64(msg, Out);
+}
+
+int TDescribeLogic::PrintSecretResponsePretty(const NSecret::TDescribeSecretResult& result, const TDescribeOptions& options) const {
+    Out << "Version: " << result.GetVersion() << Endl;
+    if (options.ShowPermissions) {
+        const auto& entry = result.GetEntry();
+        Out << Endl;
+        PrintAllPermissions(entry.Owner, entry.Permissions, entry.EffectivePermissions, entry.InterruptInheritance, Out);
+    }
+    return EXIT_SUCCESS;
+}
+
 int TDescribeLogic::DescribeEntryDefault(NScheme::TSchemeEntry entry, const TDescribeOptions& options) {
     if (options.ShowPermissions) {
         Out << Endl;
-        PrintAllPermissions(entry.Owner, entry.Permissions, entry.EffectivePermissions, Out);
+        PrintAllPermissions(entry.Owner, entry.Permissions, entry.EffectivePermissions, entry.InterruptInheritance, Out);
     }
     WarnAboutTableOptions(TString(entry.Name), options, EDataFormat::Default); // Assuming default format for check
     return EXIT_SUCCESS;
@@ -773,6 +909,7 @@ int TDescribeLogic::PrintTableResponsePretty(const NTable::TTableDescription& ta
             << (tableDescription.GetKeyBloomFilter().value() ? "true" : "false") << Endl;
     }
     PrintReadReplicasSettings(tableDescription, Out);
+    PrintMetricsSettings(tableDescription, Out);
     PrintPermissionsIfNeeded(tableDescription, options);
     if (options.ShowStats) {
         PrintStatistics(tableDescription, Out);
@@ -918,6 +1055,9 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
         } else {
             Out << desc.GetState();
         }
+        if (const auto& issues = desc.GetRunningState().GetIssues(); !issues.Empty()) {
+            Out << Endl << "Warnings: " << issues.ToOneLineString();
+        }
         break;
     case NReplication::TReplicationDescription::EState::Error:
         Out << "Error: " << desc.GetErrorState().GetIssues().ToOneLineString();
@@ -931,6 +1071,22 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
     const auto& dstDatabase = options.Database;
 
     PrintConnectionParams(connParams, Out);
+
+    Out << Endl << "Availability period: ";
+    switch (desc.GetAvailabilityPeriodKind()) {
+    case NReplication::TReplicationDescription::EAvailabilityPeriodKind::Unknown:
+        Out << "unknown";
+        break;
+    case NReplication::TReplicationDescription::EAvailabilityPeriodKind::Finite:
+        Out << *desc.GetAvailabilityPeriod();
+        break;
+    case NReplication::TReplicationDescription::EAvailabilityPeriodKind::Unlimited:
+        Out << "UNLIMITED";
+        break;
+    case NReplication::TReplicationDescription::EAvailabilityPeriodKind::Invalid:
+        Out << "invalid";
+        break;
+    }
 
     Out << Endl << "Consistency level: " << desc.GetConsistencyLevel();
     switch (desc.GetConsistencyLevel()) {
@@ -947,6 +1103,20 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
             columnNames.push_back("Lag");
             columnNames.push_back("Progress");
         }
+        const bool anyChecksumStatus = std::any_of(items.begin(), items.end(), [](const auto& item) {
+            return item.ChecksumStatus.has_value();
+        });
+        if (anyChecksumStatus) {
+            columnNames.push_back("Latest checksum result");
+        }
+        // An item can be broken while the replication itself reports running, so the column is
+        // shown whenever any item has something to say.
+        const bool anyIssues = std::any_of(items.begin(), items.end(), [](const auto& item) {
+            return !item.Issues.Empty();
+        });
+        if (anyIssues) {
+            columnNames.push_back("Issues");
+        }
 
         TPrettyTable table(columnNames, TPrettyTableConfig().WithoutRowDelimiters());
         for (const auto& item : items) {
@@ -955,13 +1125,82 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
                 .Column(1, SkipDatabasePrefix(TStringBuf(item.SrcPath), TStringBuf(srcDatabase)))
                 .Column(2, SkipDatabasePrefix(TStringBuf(item.DstPath), TStringBuf(dstDatabase)))
                 .Column(3, ValueOr(item.SrcChangefeedName, "n/a"));
+            size_t column = 4;
             if (options.ShowStats) {
                 row
-                    .Column(4, ValueOr(item.Stats.GetLag(), "n/a"))
-                    .Column(5, ProgressOr(item.Stats.GetInitialScanProgress(), "n/a"));
+                    .Column(column++, ValueOr(item.Stats.GetLag(), "n/a"))
+                    .Column(column++, ProgressOr(item.Stats.GetInitialScanProgress(), "n/a"));
+            }
+            if (anyChecksumStatus) {
+                const auto& status = item.ChecksumStatus;
+                row.Column(column++, status && !status->LastResults.empty()
+                    ? FormatChecksumResult(status->LastResults.front()) : "n/a");
+            }
+            if (anyIssues) {
+                row.Column(column, TString(item.Issues.ToOneLineString()));
             }
         }
         Out << Endl << "Items:" << Endl << table;
+
+        for (const auto& item : items) {
+            if (item.ChecksumStatus) {
+                const auto dstPath = SkipDatabasePrefix(TStringBuf(item.DstPath), TStringBuf(dstDatabase));
+                PrintReplicationChecksum(item.Id, dstPath, *item.ChecksumStatus, Out);
+            }
+        }
+    }
+
+    if (const auto& schemaSync = desc.GetSchemaSync()) {
+        const auto timeOr = [](const std::optional<TInstant>& value) {
+            return value ? value->ToStringUpToSeconds() : TString("never");
+        };
+        Out << Endl << "Schema sync:"
+            << Endl << "  Initial round: " << (schemaSync->InitialRoundDone ? "done" : "pending")
+            << Endl << "  Last round: " << timeOr(schemaSync->LastRoundTime)
+            << Endl << "  Last walk: " << timeOr(schemaSync->LastWalkTime)
+            << Endl << "  Objects: " << schemaSync->ObjectCount;
+        if (!schemaSync->RoundIssues.Empty()) {
+            Out << Endl << "  Round issues: " << schemaSync->RoundIssues.ToOneLineString();
+        }
+
+        if (!schemaSync->Objects.empty()) {
+            using EObjectState = NReplication::TReplicationDescription::TSchemaSyncObject::EState;
+            using EObjectKind = NReplication::TReplicationDescription::TSchemaSyncObject::EKind;
+            TPrettyTable table({ "Source", "Destination", "Kind", "State", "Issues" }, TPrettyTableConfig().WithoutRowDelimiters());
+            for (const auto& object : schemaSync->Objects) {
+                TStringBuf kind = "Unspecified";
+                switch (object.Kind) {
+                case EObjectKind::Unspecified: break;
+                case EObjectKind::Table: kind = "Table"; break;
+                case EObjectKind::Topic: kind = "Topic"; break;
+                }
+                TStringBuf state = "Unspecified";
+                switch (object.State) {
+                case EObjectState::Unspecified: break;
+                case EObjectState::Pending: state = "Pending"; break;
+                case EObjectState::Active: state = "Active"; break;
+                case EObjectState::Blocked: state = "Blocked"; break;
+                case EObjectState::Dropping: state = "Dropping"; break;
+                }
+                table.AddRow()
+                    .Column(0, SkipDatabasePrefix(TStringBuf(object.SrcPath), TStringBuf(srcDatabase)))
+                    .Column(1, SkipDatabasePrefix(TStringBuf(object.DstPath), TStringBuf(dstDatabase)))
+                    .Column(2, kind)
+                    .Column(3, state)
+                    .Column(4, TString(object.Issues.ToOneLineString()));
+            }
+            Out << Endl << "Objects not active or kept at DONE:" << Endl << table;
+        }
+
+        if (!schemaSync->NotReplicatedObjects.empty()) {
+            Out << Endl << "Not replicated objects:";
+            for (const auto& [sourcePath, reason] : schemaSync->NotReplicatedObjects) {
+                Out << Endl << "  " << SkipDatabasePrefix(TStringBuf(sourcePath), TStringBuf(srcDatabase));
+                if (!reason.empty()) {
+                    Out << " — " << reason;
+                }
+            }
+        }
     }
 
     Out << Endl;
@@ -1054,8 +1293,57 @@ int TDescribeLogic::DescribeExternalDataSource(const TString& path, EDataFormat 
     }
 }
 
-int TDescribeLogic::PrintExternalDataSourceResponsePretty(const NYdb::NTable::TExternalDataSourceDescription& /*result*/) const {
-    // to do
+int TDescribeLogic::PrintExternalDataSourceResponsePretty(const NYdb::NTable::TExternalDataSourceDescription& result) const {
+    const auto& proto = NYdb::TProtoAccessor::GetProto(result);
+
+    Out << Endl << "Source type: " << proto.source_type();
+    Out << Endl << "Location: " << proto.location();
+
+    // Properties is a flat string map that also carries the auth method and the
+    // (optional) managed database reference. Pull the well-known fields out so they
+    // are shown as dedicated lines and the rest goes into the properties table below.
+    TMap<TString, TString> properties(proto.properties().begin(), proto.properties().end());
+
+    // Pulls a well-known field out of the properties map. The key is always removed
+    // (so it does not also appear in the properties table), but an empty value is
+    // reported as absent: the server stores AUTH_METHOD with an empty value when the
+    // auth identity is not set, and "Auth method: " with nothing after it is confusing.
+    auto extract = [&properties](TStringBuf key) -> std::optional<TString> {
+        auto it = properties.find(TString(key));
+        if (it == properties.end()) {
+            return std::nullopt;
+        }
+        TString value = std::move(it->second);
+        properties.erase(it);
+        if (value.empty()) {
+            return std::nullopt;
+        }
+        return value;
+    };
+
+    if (auto authMethod = extract("AUTH_METHOD")) {
+        Out << Endl << "Auth method: " << *authMethod;
+    }
+    if (auto database = extract("DATABASE_NAME")) {
+        Out << Endl << "Database: " << *database;
+    }
+    if (auto databaseId = extract("DATABASE_ID")) {
+        Out << Endl << "Database id: " << *databaseId;
+    }
+
+    Out << Endl << "Created: " << FormatTime(TInstant::MilliSeconds(proto.self().created_at().plan_step()));
+
+    if (!properties.empty()) {
+        TPrettyTable table({ "Name", "Value" }, TPrettyTableConfig().WithoutRowDelimiters());
+        for (const auto& [name, value] : properties) {
+            table.AddRow()
+                .Column(0, name)
+                .Column(1, value);
+        }
+        Out << Endl << "Properties: " << Endl << table;
+    }
+
+    Out << Endl;
     return EXIT_SUCCESS;
 }
 
@@ -1172,6 +1460,7 @@ void TDescribeLogic::PrintPermissionsIfNeeded(const TDescriptionType& descriptio
             description.GetOwner(),
             description.GetPermissions(),
             description.GetEffectivePermissions(),
+            description.GetInterruptInheritance(),
             Out
         );
     }

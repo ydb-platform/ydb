@@ -9,14 +9,23 @@
 #include <util/string/cast.h>
 #include <util/string/join.h>
 #include <util/string/printf.h>
+#include <util/system/env.h>
 
 namespace NKikimr {
 namespace NWrappers {
 namespace NTestHelpers {
 
+namespace {
+
+// Enable HTTP traffic diagnostics without rebuilding the tests.
+const bool ENABLE_S3_MOCK_LOG = GetEnv("ENABLE_S3_MOCK_LOG") == "1";
+
+}
+
 TS3Mock::TSettings::TSettings()
     : CorruptETags(false)
     , RejectUploadParts(false)
+    , PartialReadFailures(0)
 {
 }
 
@@ -24,6 +33,7 @@ TS3Mock::TSettings::TSettings(ui16 port)
     : HttpOptions(THttpServer::TOptions(port).SetThreads(1))
     , CorruptETags(false)
     , RejectUploadParts(false)
+    , PartialReadFailures(0)
 {
 }
 
@@ -39,6 +49,12 @@ TS3Mock::TSettings& TS3Mock::TSettings::WithCorruptETags(bool value) {
 
 TS3Mock::TSettings& TS3Mock::TSettings::WithRejectUploadParts(bool value) {
     RejectUploadParts = value;
+    return *this;
+}
+
+TS3Mock::TSettings& TS3Mock::TSettings::WithPartialReadFailure(TString path, ui32 count) {
+    PartialReadPath = std::move(path);
+    PartialReadFailures = count;
     return *this;
 }
 
@@ -109,7 +125,9 @@ void TS3Mock::TRequest::MaybeContinue(const TReplyParams& params) {
 
 bool TS3Mock::TRequest::HttpServeRead(const TReplyParams& params, EMethod method, const TStringBuf path) {
     const TStringBuf content = Parent->Data.at(path);
-    Cerr << "S3_MOCK::HttpServeRead: " << path << " / " << content.size() << Endl;
+    if (ENABLE_S3_MOCK_LOG) {
+        Cerr << "S3_MOCK::HttpServeRead: " << path << " / " << content.size() << Endl;
+    }
     std::pair<ui32, ui32> range(0, content.size() ? content.size() - 1 : 0);
     const auto* rangeHeader = params.Input.Headers().FindHeader("Range");
     if (rangeHeader) {
@@ -129,20 +147,30 @@ bool TS3Mock::TRequest::HttpServeRead(const TReplyParams& params, EMethod method
         ShuffleRange(etag);
     }
 
-    params.Output << "HTTP/1.1 200 Ok\r\n";
+    params.Output << (rangeHeader ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 Ok\r\n");
     THttpHeaders headers;
     headers.AddHeader("ETag", etag);
 
     if (method == EMethod::Get) {
-        headers.AddHeader("Content-Length", range.second - range.first + 1);
+        const size_t responseSize = range.second - range.first + 1;
+        const bool failPartialRead = Parent->ShouldFailPartialRead(path);
+        headers.AddHeader("Content-Length", responseSize);
         headers.AddHeader("Content-Type", "application/octet-stream");
-        headers.OutTo(&params.Output);
         if (rangeHeader) {
             headers.AddHeader("Accept-Ranges", "bytes");
             headers.AddHeader("Content-Range", "bytes " + ::ToString(range.first) + "-" + ToString(range.second) + "/" + ::ToString(content.size()));
         }
+        if (failPartialRead) {
+            params.Output.EnableKeepAlive(false);
+            headers.AddHeader("Connection", "close");
+        }
+        headers.OutTo(&params.Output);
         params.Output << "\r\n";
-        params.Output << content.SubStr(range.first, range.second - range.first + 1);
+        params.Output << content.SubStr(range.first, failPartialRead ? responseSize / 2 : responseSize);
+        if (failPartialRead) {
+            params.Output.Finish();
+            return true;
+        }
     } else {
         headers.AddHeader("Content-Length", content.size());
         headers.OutTo(&params.Output);
@@ -153,53 +181,62 @@ bool TS3Mock::TRequest::HttpServeRead(const TReplyParams& params, EMethod method
     return true;
 }
 
-TString BuildContentXML(const TString& path) {
+TString BuildContentXML(const TString& path, size_t size) {
     return Sprintf(R"(
                 <Contents>
                     <Key>%s</Key>
+                    <Size>%zu</Size>
                 </Contents>
-        )", path.c_str());
+        )", path.c_str(), size);
 }
 
-TString BuildContentListXML(const TVector<TString>& paths) {
+TString BuildContentListXML(const TVector<std::pair<TString, size_t>>& objects) {
     TString result;
-    for (const auto& path : paths) {
-        result += BuildContentXML(path);
+    for (const auto& [path, size] : objects) {
+        result += BuildContentXML(path, size);
     }
     return result;
 }
 
-TString BuildListObjectsXML(const TVector<TString>& paths, const TStringBuf bucketName) {
-    return Sprintf(R"(
-            <?xml version="1.0" encoding="UTF-8"?>
-            <ListBucketResult>
+TString BuildListObjectsXML(const TVector<std::pair<TString, size_t>>& objects, const TStringBuf bucketName) {
+    return Sprintf(R"(<?xml version="1.0" encoding="UTF-8"?>
+            <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
                 <Name>%s</Name>
                 <IsTruncated>false</IsTruncated>
+                <MaxKeys>%zu</MaxKeys>
+                <KeyCount>%zu</KeyCount>
                 %s
             </ListBucketResult>
-        )", bucketName.data(), BuildContentListXML(paths).c_str());
+        )", TString(bucketName).c_str(), objects.size(), objects.size(), BuildContentListXML(objects).c_str());
 }
 
 bool TS3Mock::TRequest::HttpServeList(const TReplyParams& params, TStringBuf bucketName, const TString& prefix) {
-    Cerr << "S3_MOCK::HttpServeList: " << prefix << Endl;
+    if (ENABLE_S3_MOCK_LOG) {
+        Cerr << "S3_MOCK::HttpServeList: " << prefix << Endl;
+    }
     params.Output << "HTTP/1.1 200 Ok\r\n";
     THttpHeaders headers;
 
-    TVector<TString> paths;
+    TVector<std::pair<TString, size_t>> objects;
+    TString bucketPrefix(bucketName);
+    if (!bucketPrefix.EndsWith('/')) {
+        bucketPrefix += '/';
+    }
+    const TString keyPrefix = TStringBuilder() << bucketPrefix << prefix;
     for (const auto& [key, value] : Parent->Data) {
-        if (key.StartsWith(TStringBuilder() << bucketName << "/" << prefix)) {
-            paths.push_back(key);
+        if (key.StartsWith(keyPrefix)) {
+            objects.emplace_back(key.substr(bucketPrefix.size()), value.size());
         }
     }
 
-    TString xml = BuildListObjectsXML(paths, bucketName);
+    TString xml = BuildListObjectsXML(objects, bucketName);
 
     headers.AddHeader("Content-Type", "application/xml");
     headers.AddHeader("Content-Length", xml.length());
     headers.OutTo(&params.Output);
 
-    params.Output << xml;
     params.Output << "\r\n";
+    params.Output << xml;
     params.Output.Flush();
 
     return true;
@@ -207,15 +244,17 @@ bool TS3Mock::TRequest::HttpServeList(const TReplyParams& params, TStringBuf buc
 
 bool TS3Mock::TRequest::HttpServeWrite(const TReplyParams& params, TStringBuf path, const TCgiParameters& queryParams) {
     TString content;
-    ui64 length;
+    ui64 length = 0;
 
     if (params.Input.GetContentLength(length)) {
         content = TString::Uninitialized(length);
-        params.Input.Read(content.Detach(), length);
+        params.Input.Load(content.Detach(), length);
     } else {
         content = params.Input.ReadAll();
     }
-    Cerr << "S3_MOCK::HttpServeWrite: " << path << " / " << queryParams.Print() << " / " << length << Endl;
+    if (ENABLE_S3_MOCK_LOG) {
+        Cerr << "S3_MOCK::HttpServeWrite: " << path << " / " << queryParams.Print() << " / " << length << Endl;
+    }
 
     TString etag = MD5::Data(content);
 
@@ -304,8 +343,35 @@ bool TS3Mock::TRequest::HttpServeWrite(const TReplyParams& params, TStringBuf pa
 }
 
 bool TS3Mock::TRequest::HttpServeAction(const TReplyParams& params, EMethod method, TStringBuf path, const TCgiParameters& queryParams) {
-    Cerr << "S3_MOCK::HttpServeAction: " << (ui32)method << " / " << path << " / " << queryParams.Print() << Endl;
-    if (queryParams.Has("uploads")) {
+    if (ENABLE_S3_MOCK_LOG) {
+        Cerr << "S3_MOCK::HttpServeAction: " << (ui32)method << " / " << path << " / " << queryParams.Print() << Endl;
+    }
+    if (method == EMethod::Post && queryParams.Has("delete")) {
+        const NXml::TDocument request(params.Input.ReadAll(), NXml::TDocument::String);
+        NXml::TDocument response("DeleteResult", NXml::TDocument::RootName);
+        const auto quiet = request.Root().FirstChild("Quiet");
+        const bool reportDeleted = quiet.IsNull() || quiet.Value<TString>() != "true";
+        const TString bucketPath = path.EndsWith('/') ? TString(path) : TStringBuilder() << path << '/';
+        for (auto object = request.Root().FirstChild("Object"); !object.IsNull(); object = object.NextSibling("Object")) {
+            const auto keyNode = object.FirstChild("Key");
+            if (keyNode.IsNull()) {
+                return HttpBadRequest(params, "Missing object key");
+            }
+            const TString key = keyNode.Value<TString>();
+            Parent->Data.erase(bucketPath + key);
+            if (reportDeleted) {
+                response.Root().AddChild("Deleted").AddChild("Key", key);
+            }
+        }
+        const TString body = response.ToString();
+        THttpHeaders headers;
+        headers.AddHeader("Content-Type", "application/xml");
+        headers.AddHeader("Content-Length", body.size());
+        params.Output << "HTTP/1.1 200 Ok\r\n";
+        headers.OutTo(&params.Output);
+        params.Output << "\r\n" << body;
+        params.Output.Flush();
+    } else if (queryParams.Has("uploads")) {
         const int uploadId = Parent->NextUploadId++;
         Parent->MultipartUploads[std::make_pair(path, ToString(uploadId))] = {};
 
@@ -349,12 +415,14 @@ bool TS3Mock::TRequest::HttpServeAction(const TReplyParams& params, EMethod meth
             }
 
             if (etags.size() != it->second.size()) {
-                return HttpBadRequest(params, "Invalid part count");
+                return HttpBadRequest(params,
+                    "<Error><Code>InvalidPart</Code><Message>Invalid part count</Message></Error>");
             }
 
             for (auto i : xrange(etags.size())) {
                 if (etags.at(i) != MD5::Data(it->second.at(i))) {
-                    return HttpBadRequest(params, "Invalid part");
+                    return HttpBadRequest(params,
+                        "<Error><Code>InvalidPart</Code><Message>Invalid part</Message></Error>");
                 }
             }
 
@@ -397,10 +465,12 @@ bool TS3Mock::TRequest::DoReply(const TReplyParams& params) {
     TStringBuf methodStr = requestString.NextTok(' ');
     TStringBuf uriStr = requestString.NextTok(' ');
 
-    Cerr << "REQUEST: " << params.Input.FirstLine() << Endl;
-    Cerr << "HEADERS: " << Endl;
-    for (auto&& i : params.Input.Headers()) {
-        Cerr << i.Name() << ": " << i.Value() << Endl;
+    if (ENABLE_S3_MOCK_LOG) {
+        Cerr << "REQUEST: " << params.Input.FirstLine() << Endl;
+        Cerr << "HEADERS: " << Endl;
+        for (auto&& i : params.Input.Headers()) {
+            Cerr << i.Name() << ": " << i.Value() << Endl;
+        }
     }
 
     if (!methodStr.IsInited() || !uriStr.IsInited()) {
@@ -412,6 +482,20 @@ bool TS3Mock::TRequest::DoReply(const TReplyParams& params) {
 
     TCgiParameters queryParams;
     queryParams.ScanAddAll(uriStr);
+
+    if (Parent->Settings.ErrorResponse) {
+        if (const TString response = Parent->Settings.ErrorResponse(methodStr, pathStr)) {
+            MaybeContinue(params);
+            if (params.Input.HasContent()) {
+                params.Input.ReadAll();
+            }
+
+            params.Output.EnableKeepAlive(false);
+            params.Output << response;
+            params.Output.Flush();
+            return true;
+        }
+    }
 
     switch (method) {
     case EMethod::NotImplemented:
@@ -453,6 +537,7 @@ const char* TS3Mock::GetError() {
 
 TS3Mock::TS3Mock(const TSettings& settings)
     : Settings(settings)
+    , PartialReadFailuresLeft(settings.PartialReadFailures)
     , HttpServer(this, settings.HttpOptions)
 {
 }
@@ -460,6 +545,7 @@ TS3Mock::TS3Mock(const TSettings& settings)
 TS3Mock::TS3Mock(THashMap<TString, TString>&& data, const TSettings& settings)
     : Settings(settings)
     , Data(std::move(data))
+    , PartialReadFailuresLeft(settings.PartialReadFailures)
     , HttpServer(this, settings.HttpOptions)
 {
 }
@@ -467,8 +553,26 @@ TS3Mock::TS3Mock(THashMap<TString, TString>&& data, const TSettings& settings)
 TS3Mock::TS3Mock(const THashMap<TString, TString>& data, const TSettings& settings)
     : Settings(settings)
     , Data(data)
+    , PartialReadFailuresLeft(settings.PartialReadFailures)
     , HttpServer(this, settings.HttpOptions)
 {
+}
+
+bool TS3Mock::ShouldFailPartialRead(TStringBuf path) {
+    if (path != Settings.PartialReadPath) {
+        return false;
+    }
+
+    ++PartialReadRequestCount;
+
+    ui32 failuresLeft = PartialReadFailuresLeft.load();
+    while (failuresLeft) {
+        if (PartialReadFailuresLeft.compare_exchange_weak(failuresLeft, failuresLeft - 1)) {
+            ++PartialReadFailureCount;
+            return true;
+        }
+    }
+    return false;
 }
 
 TClientRequest* TS3Mock::CreateClient() {

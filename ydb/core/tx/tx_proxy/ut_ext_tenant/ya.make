@@ -1,12 +1,14 @@
 UNITTEST_FOR(ydb/core/tx/tx_proxy)
 
 FORK_SUBTESTS()
+SPLIT_FACTOR(5)
 
-IF (WITH_VALGRIND)
-    SIZE(LARGE)
-    TAG(ya:fat)
+IF (SANITIZER_TYPE)
+    SIZE(MEDIUM)
+    REQUIREMENTS(cpu:4)
 ELSE()
     SIZE(MEDIUM)
+    REQUIREMENTS(cpu:2)
 ENDIF()
 
 PEERDIR(
@@ -24,6 +26,5 @@ SRCS(
     proxy_ext_tenant_ut.cpp
     proxy_ut_helpers.cpp
 )
-
 
 END()

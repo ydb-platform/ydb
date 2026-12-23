@@ -1,6 +1,11 @@
 #include <yt/yt/core/rpc/unittests/lib/common.h>
 
 #include <yt/yt/core/concurrency/async_stream_helpers.h>
+#include <yt/yt/core/concurrency/scheduler_api.h>
+
+#include <yt/yt/core/rpc/config.h>
+
+#include <contrib/libs/grpc/include/grpc/impl/channel_arg_names.h>
 
 #include <random>
 
@@ -14,6 +19,7 @@ using namespace NYT::NYson;
 using namespace NConcurrency;
 using namespace NCrypto;
 
+using NYT::FromProto;
 using NYT::ToProto;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -58,11 +64,14 @@ template <class TImpl>
 using TNotGrpcTest = TRpcTestBase<TImpl>;
 template <class TImpl>
 using TGrpcTest = TRpcTestBase<TImpl>;
+template <class TImpl>
+using TGrpcAuthenticatedTest = TRpcAuthenticatedTestBase<TImpl>;
 TYPED_TEST_SUITE(TRpcTest, TAllTransports);
 TYPED_TEST_SUITE(TAttachmentsTest, TWithAttachments);
 TYPED_TEST_SUITE(TNotUdsTest, TWithoutUds);
 TYPED_TEST_SUITE(TNotGrpcTest, TWithoutGrpc);
 TYPED_TEST_SUITE(TGrpcTest, TGrpcOnly);
+TYPED_TEST_SUITE(TGrpcAuthenticatedTest, TGrpcOnly);
 TYPED_TEST_SUITE(TRpcAuthenticatedTest, TAllTransports);
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -72,10 +81,27 @@ TYPED_TEST(TRpcTest, Send)
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.SomeCall();
     req->set_a(42);
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_TRUE(rspOrError.IsOK()) << ToString(rspOrError);
     const auto& rsp = rspOrError.Value();
     EXPECT_EQ(142, rsp->b());
+}
+
+TYPED_TEST(TNotGrpcTest, ServerRemoteWaitTime)
+{
+    TTestProxy proxy(this->CreateChannel());
+    auto req = proxy.SomeCall();
+    req->set_a(42);
+
+    auto sendDelay = TDuration::MilliSeconds(100);
+    req->SetSendDelay(sendDelay);
+
+    auto rspOrError = WaitForFast(req->Invoke());
+    EXPECT_TRUE(rspOrError.IsOK()) << ToString(rspOrError);
+    const auto& rsp = rspOrError.Value();
+
+    auto remoteWaitTime = FromProto<TDuration>(rsp->Header().server_remote_wait_time());
+    EXPECT_GE(remoteWaitTime, sendDelay);
 }
 
 TYPED_TEST(TRpcTest, RetryingSend)
@@ -91,7 +117,7 @@ TYPED_TEST(TRpcTest, RetryingSend)
     {
         TTestProxy proxy(channel);
         auto req = proxy.FlakyCall();
-        auto rspOrError = req->Invoke().Get();
+        auto rspOrError = WaitForFast(req->Invoke());
         EXPECT_TRUE(rspOrError.IsOK()) << ToString(rspOrError);
     }
 
@@ -109,7 +135,7 @@ TYPED_TEST(TRpcTest, TestingDelayLite)
     for (int i = 0; i < 5; ++i) {
         TTestProxy proxy(this->CreateChannel());
         auto req = proxy.DelayedCall();
-        auto rspOrError = req->Invoke().Get();
+        auto rspOrError = WaitForFast(req->Invoke());
         EXPECT_TRUE(rspOrError.IsOK()) << ToString(rspOrError);
 
         // Do not run the test for a long time if sufficient delay has already been observed.
@@ -130,7 +156,7 @@ TYPED_TEST(TRpcTest, TestingDelayHeavy)
         TTestProxy proxy(this->CreateChannel());
         auto req = proxy.DelayedCall();
         req->SetRequestHeavy(true);
-        auto rspOrError = req->Invoke().Get();
+        auto rspOrError = WaitForFast(req->Invoke());
         EXPECT_TRUE(rspOrError.IsOK()) << ToString(rspOrError);
 
         // Do not run the test for a long time if sufficient delay has already been observed.
@@ -143,17 +169,55 @@ TYPED_TEST(TRpcTest, TestingDelayHeavy)
     EXPECT_GT(elapsed, TDuration::MilliSeconds(500));
 }
 
+TYPED_TEST(TRpcTest, DefaultUserIsRoot)
+{
+    TTestProxy proxy(this->CreateChannel());
+    auto req = proxy.PassCall();
+    EXPECT_EQ(req->GetUser(), RootUserName);
+    auto rspOrError = WaitForFast(req->Invoke());
+    EXPECT_TRUE(rspOrError.IsOK()) << ToString(rspOrError);
+    const auto& rsp = rspOrError.Value();
+    // Root is expressed by leaving the field unset.
+    EXPECT_FALSE(rsp->has_user());
+}
+
+TYPED_TEST(TGrpcAuthenticatedTest, ManuallySpecifiedUserMismatch)
+{
+    TTestProxy proxy(this->CreateChannel());
+    auto req = proxy.PassCall();
+    req->SetUser("different-user");
+    auto rspOrError = WaitForFast(req->Invoke());
+    EXPECT_EQ(NRpc::EErrorCode::AuthenticationError, rspOrError.GetCode());
+}
+
 TYPED_TEST(TRpcTest, UserTag)
 {
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.PassCall();
     req->SetUser("test-user");
     req->SetUserTag("test-user-tag");
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_TRUE(rspOrError.IsOK()) << ToString(rspOrError);
     const auto& rsp = rspOrError.Value();
     EXPECT_EQ(req->GetUser(), rsp->user());
     EXPECT_EQ(req->GetUserTag(), rsp->user_tag());
+}
+
+TYPED_TEST(TRpcTest, StartTime)
+{
+    TTestProxy proxy(this->CreateChannel());
+    auto req = proxy.PassCall();
+
+    auto beforeInvoke = TInstant::Now();
+    auto rspOrError = WaitForFast(req->Invoke());
+    auto afterInvoke = TInstant::Now();
+
+    EXPECT_TRUE(rspOrError.IsOK()) << ToString(rspOrError);
+    const auto& rsp = rspOrError.Value();
+    ASSERT_TRUE(rsp->has_start_time());
+    auto startTime = NYT::FromProto<TInstant>(rsp->start_time());
+    EXPECT_GE(startTime, beforeInvoke);
+    EXPECT_LE(startTime, afterInvoke);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -164,7 +228,7 @@ TYPED_TEST(TNotUdsTest, Address)
         TTestProxy proxy(std::move(channel));
         auto req = proxy.SomeCall();
         req->set_a(42);
-        auto rspOrError = req->Invoke().Get();
+        auto rspOrError = WaitForFast(req->Invoke());
         EXPECT_TRUE(rspOrError.IsOK()) << ToString(rspOrError);
         const auto& rsp = rspOrError.Value();
         EXPECT_FALSE(rsp->GetAddress().empty());
@@ -191,7 +255,7 @@ TYPED_TEST(TNotGrpcTest, SendSimple)
     req->SetUser("test-user");
     req->SetMutationId(TGuid::Create());
     req->SetRetry(true);
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_TRUE(rspOrError.IsOK()) << ToString(rspOrError);
     const auto& rsp = rspOrError.Value();
     EXPECT_EQ(req->GetUser(), rsp->user());
@@ -319,7 +383,7 @@ TYPED_TEST(TNotGrpcTest, ClientNotReading)
         req->set_delayed(true);
         auto invokeResult = req->Invoke();
 
-        WaitFor(req->GetRequestAttachmentsStream()->Write(TSharedRef::FromString("hello")))
+        WaitFor(req->GetRequestAttachmentsStream()->Write(TSharedRef::FromString(std::string("hello"))))
             .ThrowOnError();
         WaitFor(req->GetRequestAttachmentsStream()->Close())
             .ThrowOnError();
@@ -349,7 +413,7 @@ TYPED_TEST(TNotGrpcTest, ClientNotWriting)
         auto req = proxy.StreamingEcho();
         auto invokeResult = req->Invoke();
 
-        WaitFor(req->GetRequestAttachmentsStream()->Write(TSharedRef::FromString("hello")))
+        WaitFor(req->GetRequestAttachmentsStream()->Write(TSharedRef::FromString(std::string("hello"))))
             .ThrowOnError();
         WaitFor(req->GetResponseAttachmentsStream()->Read())
             .ThrowOnError();
@@ -382,7 +446,7 @@ TYPED_TEST(TNotGrpcTest, ServerNotReading)
         req->set_sleep(sleep);
         auto invokeResult = req->Invoke();
 
-        auto data = TSharedRef::FromString("hello");
+        auto data = TSharedRef::FromString(std::string("hello"));
         WaitFor(req->GetRequestAttachmentsStream()->Write(data))
             .ThrowOnError();
 
@@ -420,6 +484,33 @@ TYPED_TEST(TNotGrpcTest, ServerNotWriting)
 
     WaitFor(this->GetTestService()->GetSlowCallCanceled())
         .ThrowOnError();
+}
+
+TYPED_TEST(TNotGrpcTest, StreamingStatistics)
+{
+    TTestProxy proxy(this->CreateChannel());
+    proxy.DefaultServerAttachmentsStreamingParameters().WindowSize = 10;
+
+    auto req = proxy.StreamingStatistics();
+    req->set_block_count(3);
+    auto invokeResult = req->Invoke();
+    WaitFor(req->GetRequestAttachmentsStream()->Close())
+        .ThrowOnError();
+
+    // The second block does not fit into the window until the first one is read.
+    Sleep(TDuration::MilliSeconds(200));
+    for (int index = 0; index < 3; ++index) {
+        WaitFor(req->GetResponseAttachmentsStream()->Read())
+            .ThrowOnError();
+    }
+    WaitFor(CheckEndOfStream(req->GetResponseAttachmentsStream()))
+        .ThrowOnError();
+    WaitFor(invokeResult)
+        .ThrowOnError();
+
+    auto statistics = WaitFor(this->GetTestService()->GetStreamingStatistics())
+        .ValueOrThrow();
+    EXPECT_GE(statistics.WriteStallTime, TDuration::MilliSeconds(100));
 }
 
 TYPED_TEST(TNotGrpcTest, LaggyStreamingRequest)
@@ -492,7 +583,7 @@ TYPED_TEST(TNotGrpcTest, TraceBaggagePropagation)
 
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.GetTraceBaggage();
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_TRUE(rspOrError.IsOK());
     auto rsp = rspOrError.Value();
 
@@ -515,7 +606,7 @@ TYPED_TEST(TNotGrpcTest, DisableAcceptsBaggage)
     TNoBaggageProxy proxy(this->CreateChannel());
     auto req = proxy.ExpectNoBaggage();
 
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_TRUE(rspOrError.IsOK());
 }
 
@@ -536,7 +627,7 @@ TYPED_TEST(TRpcTest, ManyAsyncRequests)
         asyncResults.push_back(asyncResult);
     }
 
-    EXPECT_TRUE(AllSucceeded(asyncResults).Get().IsOK());
+    EXPECT_TRUE(WaitForFast(AllSucceeded(asyncResults)).IsOK());
 }
 
 TYPED_TEST(TAttachmentsTest, RegularAttachments)
@@ -544,13 +635,43 @@ TYPED_TEST(TAttachmentsTest, RegularAttachments)
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.RegularAttachments();
 
-    req->Attachments().push_back(TSharedRef::FromString("Hello"));
-    req->Attachments().push_back(TSharedRef::FromString("from"));
-    req->Attachments().push_back(TSharedRef::FromString("TTestProxy"));
+    req->Attachments().push_back(TSharedRef::FromString(std::string("Hello")));
+    req->Attachments().push_back(TSharedRef::FromString(std::string("from")));
+    req->Attachments().push_back(TSharedRef::FromString(std::string("TTestProxy")));
 
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_TRUE(rspOrError.IsOK());
     const auto& rsp = rspOrError.Value();
+
+    const auto& attachments = rsp->Attachments();
+    EXPECT_EQ(3u, attachments.size());
+    EXPECT_EQ("Hello_", StringFromRef(attachments[0]));
+    EXPECT_EQ("from_", StringFromRef(attachments[1]));
+    EXPECT_EQ("TTestProxy_", StringFromRef(attachments[2]));
+}
+
+TYPED_TEST(TNotGrpcTest, DirectPlacementAttachments)
+{
+    TTestProxy proxy(this->CreateChannel());
+    auto req = proxy.DirectPlacementAttachments();
+
+    // Direct placement transfer is requested per call (the server method declares
+    // support for it).
+    req->RequestAttachmentsDptParameters().Enabled = true;
+    req->ResponseAttachmentsDptParameters().Enabled = true;
+
+    req->Attachments().push_back(TSharedRef::FromString(std::string("Hello")));
+    req->Attachments().push_back(TSharedRef::FromString(std::string("from")));
+    req->Attachments().push_back(TSharedRef::FromString(std::string("TTestProxy")));
+
+    auto rspOrError = WaitForFast(req->Invoke());
+    EXPECT_TRUE(rspOrError.IsOK());
+    const auto& rsp = rspOrError.Value();
+
+    // The bus transports under test are not DPT-capable, so the attachments are
+    // delivered inline: no transfer is exposed and the attachments are immediately
+    // available. (Actual zero-copy DPT is exercised over RDMA-capable transports.)
+    EXPECT_FALSE(rsp->TryGetResponseAttachmentsTransfer());
 
     const auto& attachments = rsp->Attachments();
     EXPECT_EQ(3u, attachments.size());
@@ -567,11 +688,11 @@ TYPED_TEST(TNotGrpcTest, TrackedRegularAttachments)
     auto memoryUsageTracker = this->GetMemoryUsageTracker();
     memoryUsageTracker->ClearTotalUsage();
 
-    req->Attachments().push_back(TSharedRef::FromString("Hello"));
-    req->Attachments().push_back(TSharedRef::FromString("from"));
-    req->Attachments().push_back(TSharedRef::FromString("TTestProxy"));
+    req->Attachments().push_back(TSharedRef::FromString(std::string("Hello")));
+    req->Attachments().push_back(TSharedRef::FromString(std::string("from")));
+    req->Attachments().push_back(TSharedRef::FromString(std::string("TTestProxy")));
 
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_TRUE(rspOrError.IsOK());
     const auto& rsp = rspOrError.Value();
 
@@ -599,7 +720,7 @@ TYPED_TEST(TAttachmentsTest, NullAndEmptyAttachments)
     req->Attachments().push_back(TSharedRef());
     req->Attachments().push_back(TSharedRef::MakeEmpty());
 
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_TRUE(rspOrError.IsOK());
     auto rsp = rspOrError.Value();
 
@@ -637,7 +758,7 @@ TYPED_TEST(TNotGrpcTest, Compression)
         req->Attachments().push_back(TSharedRef::FromString(attachmentString));
     }
 
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     rspOrError.ThrowOnError();
     EXPECT_TRUE(rspOrError.IsOK());
     auto rsp = rspOrError.Value();
@@ -703,7 +824,7 @@ TYPED_TEST(TNotGrpcTest, RequestBytesThrottling)
         futures.push_back(makeCall());
     }
 
-    EXPECT_TRUE(AllSucceeded(std::move(futures)).Get().IsOK());
+    EXPECT_TRUE(WaitForFast(AllSucceeded(std::move(futures))).IsOK());
 }
 
 // Now test different types of errors.
@@ -711,7 +832,7 @@ TYPED_TEST(TRpcTest, OK)
 {
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.DoNothing();
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_TRUE(rspOrError.IsOK());
 }
 
@@ -720,7 +841,7 @@ TYPED_TEST(TRpcTest, NoAck)
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.DoNothing();
     req->SetAcknowledgementTimeout(std::nullopt);
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_TRUE(rspOrError.IsOK());
 }
 
@@ -728,7 +849,7 @@ TYPED_TEST(TRpcTest, TransportError)
 {
     TTestProxy proxy(this->CreateChannel("localhost:9999"));
     auto req = proxy.DoNothing();
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_EQ(NRpc::EErrorCode::TransportError, rspOrError.GetCode());
 }
 
@@ -736,7 +857,7 @@ TYPED_TEST(TRpcTest, NoService)
 {
     TNonExistingServiceProxy proxy(this->CreateChannel());
     auto req = proxy.DoNothing();
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_EQ(NRpc::EErrorCode::NoSuchService, rspOrError.GetCode());
 }
 
@@ -744,7 +865,7 @@ TYPED_TEST(TRpcTest, NoMethod)
 {
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.NotRegistered();
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_EQ(NRpc::EErrorCode::NoSuchMethod, rspOrError.GetCode());
 }
 
@@ -752,7 +873,7 @@ TYPED_TEST(TRpcAuthenticatedTest, NoMethod)
 {
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.NotRegistered();
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_EQ(NRpc::EErrorCode::NoSuchMethod, rspOrError.GetCode());
 }
 
@@ -762,7 +883,7 @@ TYPED_TEST(TNotGrpcTest, NoSuchRealm)
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.DoNothing();
     ToProto(req->Header().mutable_realm_id(), TGuid::FromString("1-2-3-4"));
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_EQ(NRpc::EErrorCode::NoSuchService, rspOrError.GetCode());
     EXPECT_TRUE(rspOrError.FindMatching(NRpc::EErrorCode::NoSuchRealm));
 }
@@ -772,7 +893,7 @@ TYPED_TEST(TRpcTest, ClientTimeout)
     TTestProxy proxy(this->CreateChannel());
     proxy.SetDefaultTimeout(TDuration::Seconds(0.5));
     auto req = proxy.SlowCall();
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_TRUE(this->CheckTimeoutCode(rspOrError.GetCode()));
 }
 
@@ -781,7 +902,7 @@ TYPED_TEST(TRpcTest, ServerTimeout)
     TTestProxy proxy(this->CreateChannel());
     proxy.SetDefaultTimeout(TDuration::Seconds(0.5));
     auto req = proxy.SlowCanceledCall();
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_TRUE(this->CheckTimeoutCode(rspOrError.GetCode()));
     WaitFor(this->GetTestService()->GetSlowCallCanceled())
         .ThrowOnError();
@@ -797,7 +918,7 @@ TYPED_TEST(TRpcTest, ClientCancel)
     asyncRspOrError.Cancel(TError("Error"));
     Sleep(TDuration::Seconds(0.1));
     EXPECT_TRUE(asyncRspOrError.IsSet());
-    auto rspOrError = asyncRspOrError.Get();
+    auto rspOrError = WaitForFast(asyncRspOrError);
     EXPECT_TRUE(this->CheckCancelCode(rspOrError.GetCode()));
     WaitFor(this->GetTestService()->GetSlowCallCanceled())
         .ThrowOnError();
@@ -808,7 +929,7 @@ TYPED_TEST(TRpcTest, SlowCall)
     TTestProxy proxy(this->CreateChannel());
     proxy.SetDefaultTimeout(TDuration::Seconds(2.0));
     auto req = proxy.SlowCall();
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_TRUE(rspOrError.IsOK());
 }
 
@@ -842,11 +963,11 @@ TYPED_TEST(TNotGrpcTest, RequestQueueSizeLimit)
         TTestProxy proxy(this->CreateChannel());
         proxy.SetDefaultTimeout(TDuration::Seconds(60.0));
         auto req = proxy.LatchedCall();
-        EXPECT_EQ(NRpc::EErrorCode::RequestQueueSizeLimitExceeded, req->Invoke().Get().GetCode());
+        EXPECT_EQ(NRpc::EErrorCode::RequestQueueSizeLimitExceeded, WaitForFast(req->Invoke()).GetCode());
     }
     ReleaseLatchedCalls();
 
-    for(auto results = AllSet(std::move(futures)).Get().Value(); const auto& res : results) {
+    for(auto results = WaitForFast(AllSet(std::move(futures))).Value(); const auto& res : results) {
         EXPECT_TRUE(res.IsOK());
     }
 
@@ -870,7 +991,7 @@ TYPED_TEST(TNotGrpcTest, RequestMemoryPressureException)
     auto result = WaitFor(req->Invoke().AsVoid());
 
     // Limit of memory is 32 MB.
-    EXPECT_EQ(NRpc::EErrorCode::RequestMemoryPressure, req->Invoke().Get().GetCode());
+    EXPECT_EQ(NRpc::EErrorCode::RequestMemoryPressure, WaitForFast(req->Invoke()).GetCode());
 }
 
 TYPED_TEST(TNotGrpcTest, MemoryTracking)
@@ -945,7 +1066,7 @@ TYPED_TEST(TNotGrpcTest, MemoryTrackingMultipleConcurrent)
         EXPECT_TRUE(rpcUsage > (static_cast<i64>(32_KB) * 40));
     }
 
-    EXPECT_TRUE(AllSet(std::move(futures)).Get().IsOK());
+    EXPECT_TRUE(WaitForFast(AllSet(std::move(futures))).IsOK());
 }
 
 TYPED_TEST(TNotGrpcTest, MemoryOvercommit)
@@ -1003,10 +1124,10 @@ TYPED_TEST(TNotGrpcTest, RequestQueueByteSizeLimit)
         auto req = proxy.SlowCall();
         req->set_request_codec(ToProto(requestCodecId));
         req->set_message(std::string(1_MB, 'x'));
-        EXPECT_EQ(NRpc::EErrorCode::RequestQueueSizeLimitExceeded, req->Invoke().Get().GetCode());
+        EXPECT_EQ(NRpc::EErrorCode::RequestQueueSizeLimitExceeded, WaitForFast(req->Invoke()).GetCode());
     }
 
-    EXPECT_TRUE(AllSucceeded(std::move(futures)).Get().IsOK());
+    EXPECT_TRUE(WaitForFast(AllSucceeded(std::move(futures))).IsOK());
 }
 
 TYPED_TEST(TRpcTest, ConcurrencyLimit)
@@ -1037,9 +1158,9 @@ TYPED_TEST(TRpcTest, ConcurrencyLimit)
     EXPECT_FALSE(backlogFuture.IsSet());
     ReleaseLatchedCalls();
 
-    EXPECT_TRUE(AllSucceeded(std::move(futures)).Get().IsOK());
+    EXPECT_TRUE(WaitForFast(AllSucceeded(std::move(futures))).IsOK());
 
-    EXPECT_TRUE(backlogFuture.Get().IsOK());
+    EXPECT_TRUE(WaitForFast(backlogFuture).IsOK());
 
     ResetLatch();
 }
@@ -1048,7 +1169,7 @@ TYPED_TEST(TRpcTest, NoReply)
 {
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.NoReply();
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_EQ(NRpc::EErrorCode::Unavailable, rspOrError.GetCode());
 }
 
@@ -1056,18 +1177,18 @@ TYPED_TEST(TRpcTest, CustomErrorMessage)
 {
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.CustomMessageError();
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_EQ(NYT::EErrorCode(42), rspOrError.GetCode());
     EXPECT_EQ("Some Error", rspOrError.GetMessage());
 }
 
 TYPED_TEST(TRpcTest, ServerStopped)
 {
-    this->GetServer()->Stop().Get().ThrowOnError();
+    WaitForFast(this->GetServer()->Stop()).ThrowOnError();
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.SomeCall();
     req->set_a(42);
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_EQ(NRpc::EErrorCode::TransportError, rspOrError.GetCode());
 }
 
@@ -1086,7 +1207,7 @@ TYPED_TEST(TRpcTest, ConnectionLost)
     Sleep(TDuration::Seconds(2));
 
     EXPECT_TRUE(asyncRspOrError.IsSet());
-    auto rspOrError = asyncRspOrError.Get();
+    auto rspOrError = WaitForFast(asyncRspOrError);
     EXPECT_EQ(NRpc::EErrorCode::TransportError, rspOrError.GetCode());
     WaitFor(this->GetTestService()->GetSlowCallCanceled())
         .ThrowOnError();
@@ -1096,7 +1217,7 @@ TYPED_TEST(TRpcTest, ManuallyCanceledByServer)
 {
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.ManuallyCanceledByServer();
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_EQ(NYT::EErrorCode::Canceled, rspOrError.GetCode());
 }
 
@@ -1105,7 +1226,7 @@ TYPED_TEST(TNotGrpcTest, ProtocolVersionMismatch)
     TTestIncorrectProtocolVersionProxy proxy(this->CreateChannel());
     auto req = proxy.SomeCall();
     req->set_a(42);
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_EQ(NRpc::EErrorCode::ProtocolError, rspOrError.GetCode());
 }
 
@@ -1114,7 +1235,7 @@ TYPED_TEST(TNotGrpcTest, RequiredServerFeatureSupported)
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.PassCall();
     req->RequireServerFeature(ETestFeature::Great);
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_TRUE(rspOrError.IsOK()) << ToString(rspOrError);
 }
 
@@ -1123,7 +1244,7 @@ TYPED_TEST(TNotGrpcTest, RequiredServerFeatureNotSupported)
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.PassCall();
     req->RequireServerFeature(ETestFeature::Cool);
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_EQ(NRpc::EErrorCode::UnsupportedServerFeature, rspOrError.GetCode());
     EXPECT_EQ(static_cast<int>(ETestFeature::Cool), rspOrError.Attributes().Get<int>(FeatureIdAttributeKey));
     EXPECT_EQ(ToString(ETestFeature::Cool), rspOrError.Attributes().Get<std::string>(FeatureNameAttributeKey));
@@ -1134,7 +1255,7 @@ TYPED_TEST(TNotGrpcTest, RequiredClientFeatureSupported)
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.RequireCoolFeature();
     req->DeclareClientFeature(ETestFeature::Cool);
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_TRUE(rspOrError.IsOK()) << ToString(rspOrError);
 }
 
@@ -1143,7 +1264,7 @@ TYPED_TEST(TNotGrpcTest, RequiredClientFeatureNotSupported)
     TTestProxy proxy(this->CreateChannel());
     auto req = proxy.RequireCoolFeature();
     req->DeclareClientFeature(ETestFeature::Great);
-    auto rspOrError = req->Invoke().Get();
+    auto rspOrError = WaitForFast(req->Invoke());
     EXPECT_EQ(NRpc::EErrorCode::UnsupportedClientFeature, rspOrError.GetCode());
     EXPECT_EQ(static_cast<int>(ETestFeature::Cool), rspOrError.Attributes().Get<int>(FeatureIdAttributeKey));
     EXPECT_EQ(ToString(ETestFeature::Cool), rspOrError.Attributes().Get<std::string>(FeatureNameAttributeKey));
@@ -1166,7 +1287,7 @@ TYPED_TEST(TRpcTest, StopWithActiveRequests)
     auto stopResult = this->GetTestService()->Stop();
 
     EXPECT_FALSE(stopResult.IsSet());
-    EXPECT_TRUE(reqResult.Get().IsOK());
+    EXPECT_TRUE(WaitForFast(reqResult).IsOK());
     Sleep(TDuration::Seconds(0.5));
     EXPECT_TRUE(stopResult.IsSet());
 }
@@ -1180,7 +1301,7 @@ TYPED_TEST(TRpcTest, NoMoreRequestsAfterStop)
     auto req = proxy.SlowCall();
     auto reqResult = req->Invoke();
 
-    EXPECT_FALSE(reqResult.Get().IsOK());
+    EXPECT_FALSE(WaitForFast(reqResult).IsOK());
 }
 
 TYPED_TEST(TRpcTest, CustomMetadata)
@@ -1205,9 +1326,66 @@ TYPED_TEST(TGrpcTest, SendMessageLimit)
     TTestProxy proxy(this->CreateChannel(std::nullopt, std::move(arguments)));
     auto req = proxy.SomeCall();
     req->set_a(42);
-    auto error = req->Invoke().Get();
+    auto error = WaitForFast(req->Invoke());
     EXPECT_EQ(NRpc::EErrorCode::ProtocolError, error.GetCode());
     EXPECT_THAT(error.GetMessage(), testing::HasSubstr("Sent message larger than max"));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TGrpcRequestTimeoutTest, GrpcDeadlinesDisabled)
+{
+    auto port = NTesting::GetFreePort();
+    auto address = Format("localhost:%v", static_cast<ui16>(port));
+    auto serverConfig = New<NGrpc::TServerConfig>();
+    serverConfig->EnableGrpcDeadlineTracker = false;
+    auto serverAddressConfig = New<NGrpc::TServerAddressConfig>();
+    serverAddressConfig->Address = address;
+    serverConfig->Addresses.push_back(std::move(serverAddressConfig));
+
+    auto channelConfig = New<NGrpc::TChannelConfig>();
+    channelConfig->Address = address;
+    // Let the server's YT RPC timer expire before the client closes the call.
+    channelConfig->GrpcArguments[GRPC_ARG_ENABLE_DEADLINE_CHECKS] = ConvertToNode(0);
+
+    auto workerPool = CreateThreadPool(/*threadCount*/ 1, "RpcTimeout");
+    auto memoryUsageTracker = New<TTestNodeMemoryTracker>(32_MB);
+    auto service = CreateTestService(
+        workerPool->GetInvoker(),
+        /*secure*/ false,
+        /*createChannel*/ {},
+        memoryUsageTracker,
+        /*useAuthenticator*/ false);
+
+    auto serviceConfig = New<TServiceConfig>();
+    serviceConfig->EnableErrorCodeCounter = true;
+    auto rpcConfig = New<TServerConfig>();
+    rpcConfig->Services.emplace(service->GetServiceId().ServiceName, ConvertToNode(serviceConfig));
+    auto server = NGrpc::CreateServer(serverConfig);
+    server->Configure(rpcConfig);
+    auto host = New<TTestServerHost>(
+        std::move(port),
+        std::move(server),
+        std::vector<IServicePtr>{service},
+        std::move(memoryUsageTracker));
+
+    TTestProxy proxy(NGrpc::CreateGrpcChannel(channelConfig));
+    auto invokeSlowCall = [&] () -> TError {
+        auto req = proxy.SlowCall();
+        req->SetTimeout(TDuration::MilliSeconds(100));
+        return WaitForFast(req->Invoke().WithTimeout(TDuration::Seconds(2)));
+    };
+    auto error = invokeSlowCall();
+    EXPECT_EQ(NYT::EErrorCode::Timeout, error.GetCode()) << ToString(error);
+
+    // Keep the wire deadline and remove the YT RPC timer for the second call.
+    service->DisableRequestTimeout();
+    auto lateReplyError = invokeSlowCall();
+    EXPECT_TRUE(lateReplyError.IsOK()) << ToString(lateReplyError);
+
+    host->TearDown();
+    EXPECT_EQ(1, service->GetErrorCodeCount("SlowCall", NYT::EErrorCode::Timeout));
+    EXPECT_EQ(0, service->GetErrorCodeCount("SlowCall", NYT::EErrorCode::Canceled));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1243,19 +1421,19 @@ TEST_F(TAttachmentsInputStreamTest, AbortPropagatesToRead)
     EXPECT_FALSE(future.IsSet());
     stream->Abort(TError("oops"));
     EXPECT_TRUE(future.IsSet());
-    EXPECT_FALSE(future.Get().IsOK());
+    EXPECT_FALSE(WaitForFast(future).IsOK());
 }
 
 TEST_F(TAttachmentsInputStreamTest, EnqueueBeforeRead)
 {
     auto stream = CreateStream();
 
-    auto payload = TSharedRef::FromString("payload");
+    auto payload = TSharedRef::FromString(std::string("payload"));
     stream->EnqueuePayload(MakePayload(0, std::vector<TSharedRef>{payload}));
 
     auto future = stream->Read();
     EXPECT_TRUE(future.IsSet());
-    EXPECT_TRUE(TRef::AreBitwiseEqual(payload, future.Get().ValueOrThrow()));
+    EXPECT_TRUE(TRef::AreBitwiseEqual(payload, WaitForFast(future).ValueOrThrow()));
     EXPECT_EQ(7, stream->GetFeedback().ReadPosition);
 }
 
@@ -1266,11 +1444,11 @@ TEST_F(TAttachmentsInputStreamTest, ReadBeforeEnqueue)
     auto future = stream->Read();
     EXPECT_FALSE(future.IsSet());
 
-    auto payload = TSharedRef::FromString("payload");
+    auto payload = TSharedRef::FromString(std::string("payload"));
     stream->EnqueuePayload(MakePayload(0, std::vector<TSharedRef>{payload}));
 
     EXPECT_TRUE(future.IsSet());
-    EXPECT_TRUE(TRef::AreBitwiseEqual(payload, future.Get().ValueOrThrow()));
+    EXPECT_TRUE(TRef::AreBitwiseEqual(payload, WaitForFast(future).ValueOrThrow()));
     EXPECT_EQ(7, stream->GetFeedback().ReadPosition);
 }
 
@@ -1278,18 +1456,18 @@ TEST_F(TAttachmentsInputStreamTest, CloseBeforeRead)
 {
     auto stream = CreateStream();
 
-    auto payload = TSharedRef::FromString("payload");
+    auto payload = TSharedRef::FromString(std::string("payload"));
     stream->EnqueuePayload(MakePayload(0, {payload}));
     stream->EnqueuePayload(MakePayload(1, {TSharedRef()}));
 
     auto future1 = stream->Read();
     EXPECT_TRUE(future1.IsSet());
-    EXPECT_TRUE(TRef::AreBitwiseEqual(payload, future1.Get().ValueOrThrow()));
+    EXPECT_TRUE(TRef::AreBitwiseEqual(payload, WaitForFast(future1).ValueOrThrow()));
     EXPECT_EQ(7, stream->GetFeedback().ReadPosition);
 
     auto future2 = stream->Read();
     EXPECT_TRUE(future2.IsSet());
-    EXPECT_TRUE(!future2.Get().ValueOrThrow());
+    EXPECT_TRUE(!WaitForFast(future2).ValueOrThrow());
     EXPECT_EQ(8, stream->GetFeedback().ReadPosition);
 }
 
@@ -1297,20 +1475,20 @@ TEST_F(TAttachmentsInputStreamTest, Reordering)
 {
     auto stream = CreateStream();
 
-    auto payload1 = TSharedRef::FromString("payload1");
-    auto payload2 = TSharedRef::FromString("payload2");
+    auto payload1 = TSharedRef::FromString(std::string("payload1"));
+    auto payload2 = TSharedRef::FromString(std::string("payload2"));
 
     stream->EnqueuePayload(MakePayload(1, {payload2}));
     stream->EnqueuePayload(MakePayload(0, {payload1}));
 
     auto future1 = stream->Read();
     EXPECT_TRUE(future1.IsSet());
-    EXPECT_TRUE(TRef::AreBitwiseEqual(payload1, future1.Get().ValueOrThrow()));
+    EXPECT_TRUE(TRef::AreBitwiseEqual(payload1, WaitForFast(future1).ValueOrThrow()));
     EXPECT_EQ(8, stream->GetFeedback().ReadPosition);
 
     auto future2 = stream->Read();
     EXPECT_TRUE(future2.IsSet());
-    EXPECT_TRUE(TRef::AreBitwiseEqual(payload2, future2.Get().ValueOrThrow()));
+    EXPECT_TRUE(TRef::AreBitwiseEqual(payload2, WaitForFast(future2).ValueOrThrow()));
     EXPECT_EQ(16, stream->GetFeedback().ReadPosition);
 }
 
@@ -1321,7 +1499,7 @@ TEST_F(TAttachmentsInputStreamTest, EmptyAttachmentReadPosition)
     EXPECT_EQ(0, stream->GetFeedback().ReadPosition);
     auto future = stream->Read();
     EXPECT_TRUE(future.IsSet());
-    EXPECT_EQ(0u, future.Get().ValueOrThrow().size());
+    EXPECT_EQ(0u, WaitForFast(future).ValueOrThrow().size());
     EXPECT_EQ(1, stream->GetFeedback().ReadPosition);
 }
 
@@ -1331,14 +1509,14 @@ TEST_F(TAttachmentsInputStreamTest, Close)
     stream->EnqueuePayload(MakePayload(0, {TSharedRef()}));
     auto future = stream->Read();
     EXPECT_TRUE(future.IsSet());
-    EXPECT_FALSE(future.Get().ValueOrThrow());
+    EXPECT_FALSE(WaitForFast(future).ValueOrThrow());
 }
 
 TEST_F(TAttachmentsInputStreamTest, Timeout)
 {
     auto stream = CreateStream(TDuration::MilliSeconds(100));
     auto future = stream->Read();
-    auto error = future.Get();
+    auto error = WaitForFast(future);
     EXPECT_FALSE(error.IsOK());
     EXPECT_EQ(NYT::EErrorCode::Timeout, error.GetCode());
 }
@@ -1378,11 +1556,11 @@ TEST_F(TAttachmentsOutputStreamTest, SinglePull)
 {
     auto stream = CreateStream(100);
 
-    auto payload = TSharedRef::FromString("payload");
+    auto payload = TSharedRef::FromString(std::string("payload"));
     auto future = stream->Write(payload);
     EXPECT_EQ(1, PullCallbackCounter_);
     EXPECT_TRUE(future.IsSet());
-    EXPECT_TRUE(future.Get().IsOK());
+    EXPECT_TRUE(WaitForFast(future).IsOK());
 
     auto result = stream->TryPull();
     EXPECT_TRUE(result);
@@ -1402,7 +1580,7 @@ TEST_F(TAttachmentsOutputStreamTest, MultiplePull)
         auto future = stream->Write(payload);
         EXPECT_EQ(i + 1, PullCallbackCounter_);
         EXPECT_TRUE(future.IsSet());
-        EXPECT_TRUE(future.Get().IsOK());
+        EXPECT_TRUE(WaitForFast(future).IsOK());
     }
 
     auto result = stream->TryPull();
@@ -1418,13 +1596,13 @@ TEST_F(TAttachmentsOutputStreamTest, Backpressure)
 {
     auto stream = CreateStream(5);
 
-    auto payload1 = TSharedRef::FromString("abc");
+    auto payload1 = TSharedRef::FromString(std::string("abc"));
     auto future1 = stream->Write(payload1);
     EXPECT_TRUE(future1.IsSet());
-    EXPECT_TRUE(future1.Get().IsOK());
+    EXPECT_TRUE(WaitForFast(future1).IsOK());
     EXPECT_EQ(1, PullCallbackCounter_);
 
-    auto payload2 = TSharedRef::FromString("def");
+    auto payload2 = TSharedRef::FromString(std::string("def"));
     auto future2 = stream->Write(payload2);
     EXPECT_FALSE(future2.IsSet());
     EXPECT_EQ(2, PullCallbackCounter_);
@@ -1442,15 +1620,15 @@ TEST_F(TAttachmentsOutputStreamTest, Backpressure)
     EXPECT_EQ(3, PullCallbackCounter_);
 
     EXPECT_TRUE(future1.IsSet());
-    EXPECT_TRUE(future1.Get().IsOK());
+    EXPECT_TRUE(WaitForFast(future1).IsOK());
 
     EXPECT_TRUE(future2.IsSet());
-    EXPECT_TRUE(future2.Get().IsOK());
+    EXPECT_TRUE(WaitForFast(future2).IsOK());
 
-    auto payload3 = TSharedRef::FromString("x");
+    auto payload3 = TSharedRef::FromString(std::string("x"));
     auto future3 = stream->Write(payload3);
     EXPECT_TRUE(future3.IsSet());
-    EXPECT_TRUE(future3.Get().IsOK());
+    EXPECT_TRUE(WaitForFast(future3).IsOK());
     EXPECT_EQ(4, PullCallbackCounter_);
 
     auto result2 = stream->TryPull();
@@ -1464,7 +1642,7 @@ TEST_F(TAttachmentsOutputStreamTest, Abort1)
 {
     auto stream = CreateStream(5);
 
-    auto payload1 = TSharedRef::FromString("abcabc");
+    auto payload1 = TSharedRef::FromString(std::string("abcabc"));
     auto future1 = stream->Write(payload1);
     EXPECT_FALSE(future1.IsSet());
 
@@ -1474,28 +1652,28 @@ TEST_F(TAttachmentsOutputStreamTest, Abort1)
     stream->Abort(TError("oops"));
 
     EXPECT_TRUE(future1.IsSet());
-    EXPECT_FALSE(future1.Get().IsOK());
+    EXPECT_FALSE(WaitForFast(future1).IsOK());
 
     EXPECT_TRUE(future2.IsSet());
-    EXPECT_FALSE(future2.Get().IsOK());
+    EXPECT_FALSE(WaitForFast(future2).IsOK());
 }
 
 TEST_F(TAttachmentsOutputStreamTest, Abort2)
 {
     auto stream = CreateStream(5);
 
-    auto payload1 = TSharedRef::FromString("abcabc");
+    auto payload1 = TSharedRef::FromString(std::string("abcabc"));
     auto future1 = stream->Write(payload1);
     EXPECT_FALSE(future1.IsSet());
 
     stream->Abort(TError("oops"));
 
     EXPECT_TRUE(future1.IsSet());
-    EXPECT_FALSE(future1.Get().IsOK());
+    EXPECT_FALSE(WaitForFast(future1).IsOK());
 
     auto future2 = stream->Close();
     EXPECT_TRUE(future2.IsSet());
-    EXPECT_FALSE(future2.Get().IsOK());
+    EXPECT_FALSE(WaitForFast(future2).IsOK());
 }
 
 TEST_F(TAttachmentsOutputStreamTest, Close1)
@@ -1515,17 +1693,17 @@ TEST_F(TAttachmentsOutputStreamTest, Close1)
     stream->HandleFeedback({1});
 
     EXPECT_TRUE(future.IsSet());
-    EXPECT_TRUE(future.Get().IsOK());
+    EXPECT_TRUE(WaitForFast(future).IsOK());
 }
 
 TEST_F(TAttachmentsOutputStreamTest, Close2)
 {
     auto stream = CreateStream(5);
 
-    auto payload = TSharedRef::FromString("abc");
+    auto payload = TSharedRef::FromString(std::string("abc"));
     auto future1 = stream->Write(payload);
     EXPECT_TRUE(future1.IsSet());
-    EXPECT_TRUE(future1.Get().IsOK());
+    EXPECT_TRUE(WaitForFast(future1).IsOK());
     EXPECT_EQ(1, PullCallbackCounter_);
 
     auto future2 = stream->Close();
@@ -1546,22 +1724,22 @@ TEST_F(TAttachmentsOutputStreamTest, Close2)
     stream->HandleFeedback({4});
 
     EXPECT_TRUE(future2.IsSet());
-    EXPECT_TRUE(future2.Get().IsOK());
+    EXPECT_TRUE(WaitForFast(future2).IsOK());
 }
 
 TEST_F(TAttachmentsOutputStreamTest, WriteTimeout)
 {
     auto stream = CreateStream(5, TDuration::MilliSeconds(100));
 
-    auto payload = TSharedRef::FromString("abc");
+    auto payload = TSharedRef::FromString(std::string("abc"));
 
     auto future1 = stream->Write(payload);
     EXPECT_TRUE(future1.IsSet());
-    EXPECT_TRUE(future1.Get().IsOK());
+    EXPECT_TRUE(WaitForFast(future1).IsOK());
 
     auto future2 = stream->Write(payload);
     EXPECT_FALSE(future2.IsSet());
-    auto error = future2.Get();
+    auto error = WaitForFast(future2);
     EXPECT_FALSE(error.IsOK());
     EXPECT_EQ(NYT::EErrorCode::Timeout, error.GetCode());
 }
@@ -1572,7 +1750,7 @@ TEST_F(TAttachmentsOutputStreamTest, CloseTimeout)
 
     auto future = stream->Close();
     EXPECT_FALSE(future.IsSet());
-    auto error = future.Get();
+    auto error = WaitForFast(future);
     EXPECT_FALSE(error.IsOK());
     EXPECT_EQ(NYT::EErrorCode::Timeout, error.GetCode());
 }
@@ -1581,15 +1759,15 @@ TEST_F(TAttachmentsOutputStreamTest, CloseTimeout2)
 {
     auto stream = CreateStream(10, TDuration::MilliSeconds(100));
 
-    auto payload = TSharedRef::FromString("abc");
+    auto payload = TSharedRef::FromString(std::string("abc"));
 
     auto future1 = stream->Write(payload);
     EXPECT_TRUE(future1.IsSet());
-    EXPECT_TRUE(future1.Get().IsOK());
+    EXPECT_TRUE(WaitForFast(future1).IsOK());
 
     auto future2 = stream->Write(payload);
     EXPECT_TRUE(future2.IsSet());
-    EXPECT_TRUE(future2.Get().IsOK());
+    EXPECT_TRUE(WaitForFast(future2).IsOK());
 
     auto future3 = stream->Close();
     EXPECT_FALSE(future3.IsSet());
@@ -1601,9 +1779,133 @@ TEST_F(TAttachmentsOutputStreamTest, CloseTimeout2)
     Sleep(TDuration::MilliSeconds(500));
 
     ASSERT_TRUE(future3.IsSet());
-    auto error = future3.Get();
+    auto error = WaitForFast(future3);
     EXPECT_FALSE(error.IsOK());
     EXPECT_EQ(NYT::EErrorCode::Timeout, error.GetCode());
+}
+
+TEST_F(TAttachmentsOutputStreamTest, WindowDrainedTime)
+{
+    auto stream = CreateStream(5);
+
+    // The window is empty, the counter is running.
+    Sleep(TDuration::MilliSeconds(50));
+    auto elapsed1 = stream->GetStatistics().WindowDrainedTime;
+    EXPECT_GE(elapsed1, TDuration::MilliSeconds(50));
+
+    // Non-empty, the counter is frozen.
+    auto payload1 = TSharedRef::FromString(std::string("abc"));
+    auto future1 = stream->Write(payload1);
+    EXPECT_TRUE(future1.IsSet());
+    auto elapsed2 = stream->GetStatistics().WindowDrainedTime;
+    Sleep(TDuration::MilliSeconds(50));
+    EXPECT_EQ(stream->GetStatistics().WindowDrainedTime, elapsed2);
+
+    auto payload2 = TSharedRef::FromString(std::string("de"));
+    auto future2 = stream->Write(payload2);
+    EXPECT_TRUE(future2.IsSet());
+
+    // Partial drain.
+    stream->HandleFeedback({3});
+    Sleep(TDuration::MilliSeconds(50));
+    EXPECT_EQ(stream->GetStatistics().WindowDrainedTime, elapsed2);
+
+    // Full drain, the counter is running.
+    stream->HandleFeedback({5});
+    Sleep(TDuration::MilliSeconds(50));
+    auto elapsed3 = stream->GetStatistics().WindowDrainedTime;
+    EXPECT_GE(elapsed3 - elapsed2, TDuration::MilliSeconds(50));
+
+    // Close puts the end-of-stream block into the window.
+    auto closeFuture = stream->Close();
+    auto elapsed4 = stream->GetStatistics().WindowDrainedTime;
+    Sleep(TDuration::MilliSeconds(50));
+    EXPECT_EQ(stream->GetStatistics().WindowDrainedTime, elapsed4);
+
+    // The final acknowledgement completes the stream.
+    stream->HandleFeedback({6});
+    EXPECT_TRUE(closeFuture.IsSet());
+    EXPECT_TRUE(WaitForFast(closeFuture).IsOK());
+    auto elapsed5 = stream->GetStatistics().WindowDrainedTime;
+    Sleep(TDuration::MilliSeconds(50));
+    EXPECT_EQ(stream->GetStatistics().WindowDrainedTime, elapsed5);
+}
+
+TEST_F(TAttachmentsOutputStreamTest, WindowDrainedTimeFrozenOnAbort)
+{
+    auto stream = CreateStream(5);
+
+    stream->Abort(TError("oops"));
+
+    auto elapsed = stream->GetStatistics().WindowDrainedTime;
+    Sleep(TDuration::MilliSeconds(50));
+    EXPECT_EQ(stream->GetStatistics().WindowDrainedTime, elapsed);
+}
+
+TEST_F(TAttachmentsOutputStreamTest, WriteStallTime)
+{
+    auto stream = CreateStream(5);
+
+    // No writes, the timer is idle.
+    Sleep(TDuration::MilliSeconds(50));
+    EXPECT_EQ(stream->GetStatistics().WriteStallTime, TDuration::Zero());
+
+    // The write fits into the window.
+    auto payload1 = TSharedRef::FromString(std::string("abc"));
+    auto future1 = stream->Write(payload1);
+    EXPECT_TRUE(future1.IsSet());
+    Sleep(TDuration::MilliSeconds(50));
+    EXPECT_EQ(stream->GetStatistics().WriteStallTime, TDuration::Zero());
+
+    // The write overflows the window, start the timer.
+    auto payload2 = TSharedRef::FromString(std::string("defg"));
+    auto future2 = stream->Write(payload2);
+    EXPECT_FALSE(future2.IsSet());
+    Sleep(TDuration::MilliSeconds(50));
+    auto stalled1 = stream->GetStatistics().WriteStallTime;
+    EXPECT_GE(stalled1, TDuration::MilliSeconds(50));
+
+    // Partial drain, not enough to unpark the write, timer is still running.
+    stream->HandleFeedback({1});
+    EXPECT_FALSE(future2.IsSet());
+    Sleep(TDuration::MilliSeconds(50));
+    auto stalled2 = stream->GetStatistics().WriteStallTime;
+    EXPECT_GE(stalled2 - stalled1, TDuration::MilliSeconds(50));
+
+    // The stall is over.
+    stream->HandleFeedback({3});
+    EXPECT_TRUE(future2.IsSet());
+    EXPECT_TRUE(WaitForFast(future2).IsOK());
+    auto stalled3 = stream->GetStatistics().WriteStallTime;
+    Sleep(TDuration::MilliSeconds(50));
+    EXPECT_EQ(stream->GetStatistics().WriteStallTime, stalled3);
+
+    // Close is not counted as a stall.
+    auto closeFuture = stream->Close();
+    Sleep(TDuration::MilliSeconds(50));
+    stream->HandleFeedback({8});
+    EXPECT_TRUE(closeFuture.IsSet());
+    EXPECT_TRUE(WaitForFast(closeFuture).IsOK());
+    EXPECT_EQ(stream->GetStatistics().WriteStallTime, stalled3);
+}
+
+TEST_F(TAttachmentsOutputStreamTest, WriteStallTimeFrozenOnAbort)
+{
+    auto stream = CreateStream(5);
+
+    // An oversized write is parked right away.
+    auto payload = TSharedRef::FromString(std::string("abcdefgh"));
+    auto future = stream->Write(payload);
+    EXPECT_FALSE(future.IsSet());
+    Sleep(TDuration::MilliSeconds(50));
+
+    stream->Abort(TError("oops"));
+    EXPECT_TRUE(future.IsSet());
+
+    auto elapsed = stream->GetStatistics().WriteStallTime;
+    EXPECT_GE(elapsed, TDuration::MilliSeconds(50));
+    Sleep(TDuration::MilliSeconds(50));
+    EXPECT_EQ(stream->GetStatistics().WriteStallTime, elapsed);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

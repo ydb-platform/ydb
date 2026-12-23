@@ -1,8 +1,10 @@
 
 #include "schemeshard_impl.h"
 
-#define LOG_T(stream) LOG_TRACE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[" << Self->SelfTabletId() << "][ForcedCompaction] " << stream)
-#define LOG_N(stream) LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD, "[" << Self->SelfTabletId() << "][ForcedCompaction] " << stream)
+#include <ydb/library/actors/core/log.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
+
 
 namespace NKikimr::NSchemeShard {
 
@@ -13,39 +15,68 @@ struct TSchemeShard::TForcedCompaction::TTxProgress: public TRwTxBase {
         : TRwTxBase(self)
     {}
 
+    TTxType GetTxType() const override {
+        return TXTYPE_PROGRESS_FORCED_COMPACTION;
+    }
+
     void DoExecute(TTransactionContext &txc, const TActorContext &ctx) override {
-        LOG_N("TForcedCompaction::TTxProgress DoExecute");
-        NIceDb::TNiceDb db(txc.DB);
+        YDB_LOG_DEBUG_CTX(ctx, "[ForcedCompaction] TForcedCompaction::TTxProgress DoExecute",
+            {"schemeshard", Self->SelfTabletId()},
+            {"doneShardsToPersistSize", Self->ForcedCompactionsDoneShardsToPersist.size()},
+            {"cancellingSize", Self->CancellingForcedCompactions.size()},
+        );
         THashSet<TForcedCompactionInfo::TPtr> compactionsToPersist;
-        for (auto& [shardIdx, forcedCompactionInfo] : Self->DoneShardsToPersist) {
-            if (Self->InProgressForcedCompactionsByShard.erase(shardIdx)) {
+        compactionsToPersist.reserve(Self->ForcedCompactionsDoneShardsToPersist.size() + Self->CancellingForcedCompactions.size());
+        NIceDb::TNiceDb db(txc.DB);
+        for (auto& [shardIdx, forcedCompactionInfo] : Self->ForcedCompactionsDoneShardsToPersist) {
+            if (Self->InProgressForcedCompactionsByShard.erase(shardIdx) && forcedCompactionInfo) {
                 forcedCompactionInfo->DoneShardCount++;
             }
-            compactionsToPersist.insert(forcedCompactionInfo);
+            if (forcedCompactionInfo) {
+                compactionsToPersist.emplace(forcedCompactionInfo);
+            }
             Self->PersistForcedCompactionDoneShard(db, shardIdx);
         }
 
+        for (auto cancelling : Self->CancellingForcedCompactions) {
+            compactionsToPersist.emplace(cancelling.Info);
+            if (cancelling.Waiter) {
+                auto cancelResponse = MakeHolder<TEvForcedCompaction::TEvCancelResponse>(cancelling.Waiter->TxId);
+                cancelResponse->Record.SetStatus(Ydb::StatusIds::SUCCESS);
+                SideEffects.Send(
+                    cancelling.Waiter->ActorId,
+                    cancelResponse.Release(),
+                    cancelling.Waiter->Cookie
+                );
+            }
+        }
+
         for (auto& forcedCompactionInfo : compactionsToPersist) {
-            const auto* shardsQueue = Self->ForcedCompactionShardsByTable.FindPtr(forcedCompactionInfo->TablePathId);
-            bool compactionCompleted = (!shardsQueue || shardsQueue->Empty()) && forcedCompactionInfo->ShardsInFlight.empty();
-            if (compactionCompleted && forcedCompactionInfo->State != TForcedCompactionInfo::EState::Cancelled) {
-                if (!shardsQueue) {
-                    Self->ForcedCompactionShardsByTable.erase(forcedCompactionInfo->TablePathId);
-                    Self->ForcedCompactionTablesQueue.Remove(forcedCompactionInfo->TablePathId);
+            if (Self->IsForcedCompactionCompleted(*forcedCompactionInfo)) {
+                for (const auto& tablePathId : forcedCompactionInfo->TablesToCompact) {
+                    Self->ForcedCompactionShardsByTable.erase(tablePathId);
+                    Self->ForcedCompactionTablesQueue.Remove(tablePathId);
+                    Self->InProgressForcedCompactionsByTable.erase(tablePathId);
                 }
-                forcedCompactionInfo->State = TForcedCompactionInfo::EState::Done;
-                forcedCompactionInfo->EndTime = TAppData::TimeProvider->Now();
-                Self->InProgressForcedCompactionsByTable.erase(forcedCompactionInfo->TablePathId);
+                forcedCompactionInfo->EndTime = ctx.Now();
+
+                TransitToFinalState(*forcedCompactionInfo);
             }
             Self->PersistForcedCompactionState(db, *forcedCompactionInfo);
             SendNotificationsIfFinished(*forcedCompactionInfo, ctx);
         }
+        Self->ForcedCompactionsDoneShardsToPersist.clear();
+        Self->CancellingForcedCompactions.clear();
+        Self->ForcedCompactionNeedsImmediatePersist = false;
         SideEffects.ApplyOnExecute(Self, txc, ctx);
     }
 
     void DoComplete(const TActorContext &ctx) override {
-        LOG_N("TForcedCompaction::TTxProgress DoComplete");
-        Self->DoneShardsToPersist.clear();
+        YDB_LOG_DEBUG_CTX(ctx, "[ForcedCompaction] TForcedCompaction::TTxProgress DoComplete",
+            {"schemeshard", Self->SelfTabletId()},
+            {"doneShardsToPersistSize", Self->ForcedCompactionsDoneShardsToPersist.size()},
+            {"cancellingSize", Self->CancellingForcedCompactions.size()},
+        );
         SideEffects.ApplyOnComplete(Self, ctx);
     }
 
@@ -55,14 +86,29 @@ private:
             return;
         }
 
-        LOG_T("TForcedCompaction::TTxProgress SendNotifications: "
-            << ": id# " << info.Id
-            << ", subscribers count# " << info.Subscribers.size());
+        YDB_LOG_TRACE_CTX(ctx, "[ForcedCompaction] TForcedCompaction::TTxProgress SendNotifications",
+            {"schemeshard", Self->SelfTabletId()},
+            {"id", info.Id},
+            {"subscriberCount", info.Subscribers.size()},
+        );
 
         TSet<TActorId> toAnswer;
         toAnswer.swap(info.Subscribers);
         for (auto& actorId: toAnswer) {
             SideEffects.Send(actorId, MakeHolder<TEvSchemeShard::TEvNotifyTxCompletionResult>(info.Id));
+        }
+    }
+
+    void TransitToFinalState(TForcedCompactionInfo& info) {
+        switch (info.State) {
+            case TForcedCompactionInfo::EState::InProgress:
+                info.State = TForcedCompactionInfo::EState::Done;
+                break;
+            case TForcedCompactionInfo::EState::Cancelling:
+                info.State = TForcedCompactionInfo::EState::Cancelled;
+                break;
+            default:
+                break;
         }
     }
 
@@ -75,3 +121,5 @@ ITransaction* TSchemeShard::CreateTxProgressForcedCompaction() {
 }
 
 } // namespace NKikimr::NSchemeShard
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

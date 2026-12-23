@@ -1,4 +1,5 @@
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include "kqp_opt_phy_effects_impl.h"
 
 namespace NKikimr::NKqp::NOpt {
@@ -112,6 +113,8 @@ TVector<std::pair<TExprNode::TPtr, const TIndexDescription*>> BuildAffectedIndex
         if (index.KeyColumns && addIndex) {
             TIntrusivePtr<TKikimrTableMetadata> implTable = table.Metadata->ImplTables[i];
             switch (index.Type) {
+                case TIndexDescription::EType::GlobalJson:
+                case TIndexDescription::EType::GlobalFulltextPlain:
                 case TIndexDescription::EType::GlobalSync:
                 case TIndexDescription::EType::GlobalAsync:
                 case TIndexDescription::EType::GlobalSyncUnique: {
@@ -120,24 +123,22 @@ TVector<std::pair<TExprNode::TPtr, const TIndexDescription*>> BuildAffectedIndex
                     result.emplace_back(indexTable, &index);
                     break;
                 }
-                case TIndexDescription::EType::GlobalFulltextPlain:
                 case TIndexDescription::EType::GlobalFulltextRelevance: {
-                    const auto* fulltextDesc = std::get_if<NKikimrSchemeOp::TFulltextIndexDescription>(&index.SpecializedIndexDescription);
-                    YQL_ENSURE(fulltextDesc);
-                    const bool withRelevance = fulltextDesc->GetSettings().layout() == Ydb::Table::FulltextIndexSettings::FLAT_RELEVANCE;
-                    if (withRelevance) {
-                        while (implTable && !implTable->Name.EndsWith(NKikimr::NTableIndex::ImplTable)) {
-                            implTable = implTable->Next;
-                        }
-                        YQL_ENSURE(implTable);
-                    } else {
-                        YQL_ENSURE(!implTable->Next);
+                    while (implTable && !implTable->Name.EndsWith(NKikimr::NTableIndex::ImplTable)) {
+                        implTable = implTable->Next;
                     }
+                    YQL_ENSURE(implTable);
                     auto indexTable = tableBuilder(*implTable, pos, ctx).Ptr();
                     result.emplace_back(indexTable, &index);
                     break;
                 }
-                case TIndexDescription::EType::GlobalSyncVectorKMeansTree: {
+                case TIndexDescription::EType::GlobalFulltextCompact:
+                case TIndexDescription::EType::GlobalFulltextCompactRelevance:
+                case TIndexDescription::EType::GlobalJsonCompact:
+                    // Compact indexes are always updated by the sink (KqpWriteActor)
+                    continue;
+                case TIndexDescription::EType::GlobalSyncVectorKMeansTree:
+                case TIndexDescription::EType::GlobalSyncHnsw: {
                     if (index.KeyColumns.size() == 1) {
                         YQL_ENSURE(implTable->Next && !implTable->Next->Next);
                     } else {
@@ -149,6 +150,10 @@ TVector<std::pair<TExprNode::TPtr, const TIndexDescription*>> BuildAffectedIndex
                     result.emplace_back(indexTable, &index);
                     break;
                 }
+                case TIndexDescription::EType::LocalBloomFilter:
+                case TIndexDescription::EType::LocalBloomNgramFilter:
+                case TIndexDescription::EType::LocalMinMax:
+                    break;
             }
         }
     }

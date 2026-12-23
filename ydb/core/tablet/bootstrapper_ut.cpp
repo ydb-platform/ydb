@@ -1,10 +1,14 @@
 #include "bootstrapper.h"
 #include "bootstrapper_impl.h"
-#include <ydb/core/mind/configured_tablet_bootstrapper.h>
+#include <ydb/core/mind/bootstrapper/configured_tablet_bootstrapper.h>
 #include <ydb/core/tablet/simple_tablet.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/base/tablet_pipe.h>
+#include <ydb/core/base/bridge.h>
+#include <ydb/core/blobstorage/base/blobstorage_events.h>
+#include <ydb/core/protos/blobstorage_config.pb.h>
+#include <array>
 #include <ydb/core/base/statestorage_impl.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
@@ -87,6 +91,273 @@ Y_UNIT_TEST_SUITE(BootstrapperTest) {
         return StartSimpleTabletBootstrappers(runtime, {nodeIdx}, tabletId).at(0);
     }
 
+    struct TBridgeBootstrapperCase {
+        NKikimrBridge::TClusterState::EPileState PeerState = NKikimrBridge::TClusterState::DISCONNECTED;
+        bool PeerKnown = true;
+        bool WithStorageConfig = true;
+        bool WithBridgeInfo = true;
+        bool SuppressBridgeLogic = false;
+        bool LookupHasLeader = true;
+        bool WithOtherPrimaryBootstrappers = false;
+        bool OnlyOneSurvivor = false;
+        bool LateExcludedWatch = false;
+        ui64 LookupGeneration = 2;
+        ui64 LookupGuid = 22;
+        bool ExpectReady = true;
+    };
+
+    void CheckBridgeBootstrapperRecovery(const TBridgeBootstrapperCase& c) {
+        TTestBasicRuntime runtime(4);
+        SetupTabletServices(runtime);
+        runtime.SetLogPriority(NKikimrServices::BOOTSTRAPPER, NLog::PRI_DEBUG);
+
+        // The survivor's StateStorage still advertises the old leader after
+        // committing the pile disconnect, as observed in the RAM freeze run.
+        auto oldLauncher = runtime.AllocateEdgeActor(0);
+        auto oldLeader = StartSimpleTablet(runtime, oldLauncher, 0);
+        auto initial = runtime.GrabEdgeEventRethrow<TEvTablet::TEvReady>(oldLauncher);
+        ui32 oldGeneration = initial->Get()->Generation;
+
+        auto config = std::make_shared<NKikimrBlobStorage::TStorageConfig>();
+        config->MutableClusterState()->SetGeneration(2);
+        config->MutableClusterState()->SetGuid(22);
+        config->MutableClusterState()->AddPerPileState(c.PeerState);
+        config->MutableClusterState()->AddPerPileState(NKikimrBridge::TClusterState::SYNCHRONIZED);
+        TBridgePileId::FromPileIndex(1).CopyToProto(config->MutableClusterState(), &NKikimrBridge::TClusterState::SetPrimaryPile);
+        TBridgePileId::FromPileIndex(1).CopyToProto(config->MutableClusterState(), &NKikimrBridge::TClusterState::SetPromotedPile);
+
+        std::array<std::shared_ptr<TBridgeInfo>, 4> bridge;
+        for (ui32 i = 1; i < 4; ++i) {
+            runtime.GetAppData(i).BridgeModeEnabled = true;
+            runtime.GetAppData(i).SuppressBridgeModeBootstrapperLogic = c.SuppressBridgeLogic;
+            bridge[i] = std::make_shared<TBridgeInfo>();
+            bridge[i]->Piles.resize(2);
+            auto& excluded = bridge[i]->Piles[0];
+            excluded.BridgePileId = TBridgePileId::FromPileIndex(0);
+            excluded.State = c.PeerState;
+            excluded.StaticNodeIds = {runtime.GetNodeId(0)};
+            auto& primary = bridge[i]->Piles[1];
+            primary.BridgePileId = TBridgePileId::FromPileIndex(1);
+            primary.State = NKikimrBridge::TClusterState::SYNCHRONIZED;
+            primary.IsPrimary = true;
+            primary.StaticNodeIds = {runtime.GetNodeId(1), runtime.GetNodeId(2), runtime.GetNodeId(3)};
+            bridge[i]->SelfNodePile = &primary;
+            bridge[i]->PrimaryPile = &primary;
+            if (c.PeerKnown) {
+                bridge[i]->StaticNodeIdToPile.emplace(runtime.GetNodeId(0), &excluded);
+            }
+            for (ui32 j = 1; j < 4; ++j) {
+                bridge[i]->StaticNodeIdToPile.emplace(runtime.GetNodeId(j), &primary);
+            }
+        }
+
+        THashSet<TActorId> bootstrappers;
+        auto configObserver = runtime.AddObserver<TEvNodeWardenQueryStorageConfig>(
+            [&](TEvNodeWardenQueryStorageConfig::TPtr& ev) {
+                if (!bootstrappers.contains(ev->Sender)) {
+                    return;
+                }
+                ui32 index = ev->Sender.NodeId() - runtime.GetNodeId(0);
+                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
+                    new TEvNodeWardenStorageConfig(c.WithStorageConfig ? config : nullptr, true,
+                        c.WithBridgeInfo ? bridge[index] : nullptr)), index);
+                ev.Reset();
+            });
+        ui32 lookupCount = 0;
+        auto lookupObserver = runtime.AddObserver<TEvStateStorage::TEvLookup>(
+            [&](TEvStateStorage::TEvLookup::TPtr& ev) {
+                if (!bootstrappers.contains(ev->Sender)) {
+                    return;
+                }
+                ++lookupCount;
+                auto reply = MakeHolder<TEvStateStorage::TEvInfo>(
+                    c.LookupHasLeader ? NKikimrProto::OK : NKikimrProto::NODATA,
+                    TTestTxConfig::TxTablet0, ev->Get()->Cookie,
+                    c.LookupHasLeader ? oldLeader : TActorId{}, TActorId{},
+                    oldGeneration, 0, false, 0, TEvStateStorage::TSignature{},
+                    TVector<TEvStateStorage::TEvInfo::TFollowerInfo>{});
+                reply->ClusterStateGeneration = c.LookupGeneration;
+                reply->ClusterStateGuid = c.LookupGuid;
+                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, reply.Release(), 0, ev->Cookie),
+                    ev->Sender.NodeId() - runtime.GetNodeId(0));
+                ev.Reset();
+            });
+
+        // Model the unavailable pile by withholding responses. A successful
+        // recovery must not need either old leader connect or watch completion.
+        const auto excludedBootstrapper = runtime.AllocateEdgeActor(0);
+        runtime.RegisterService(MakeBootstrapperID(TTestTxConfig::TxTablet0, runtime.GetNodeId(0)),
+            excludedBootstrapper, 0);
+        TActorId firstBootstrapper;
+        TBlockEvents<TEvents::TEvUndelivered> blockedSurvivorResult(runtime,
+            [&](const auto& ev) {
+                return c.LateExcludedWatch && ev->Recipient == firstBootstrapper
+                    && ev->Sender.NodeId() == runtime.GetNodeId(2)
+                    && ev->Get()->SourceType == TEvBootstrapper::TEvWatch::EventType;
+            });
+        TBlockEvents<TEvTabletPipe::TEvConnect> blockedConnect(runtime,
+            [&](const auto& ev) {
+                return ev->GetRecipientRewrite().NodeId() == runtime.GetNodeId(0)
+                    && ev->Get()->Record.GetTabletId() == TTestTxConfig::TxTablet0;
+            });
+        TBlockEvents<TEvBootstrapper::TEvWatch> blockedWatch(runtime,
+            [&](const auto& ev) {
+                return ev->GetRecipientRewrite().NodeId() == runtime.GetNodeId(0);
+            });
+
+        bool replacementReady = false;
+        auto readyObserver = runtime.AddObserver<TEvTablet::TEvReady>(
+            [&](TEvTablet::TEvReady::TPtr& ev) {
+                if (ev->Get()->TabletID == TTestTxConfig::TxTablet0
+                        && ev->Sender.NodeId() != runtime.GetNodeId(0)) {
+                    UNIT_ASSERT_C(ev->Get()->Generation > oldGeneration, "replacement must fence the old generation");
+                    replacementReady = true;
+                }
+            });
+
+        auto storageInfo = CreateSimpleTabletStorageInfo();
+        auto setup = CreateSimpleTabletSetupInfo();
+        auto bootInfo = MakeIntrusive<TBootstrapperInfo>(setup.Get());
+        bootInfo->Nodes = c.WithOtherPrimaryBootstrappers
+            ? TVector<ui32>{runtime.GetNodeId(0), runtime.GetNodeId(1), runtime.GetNodeId(2), runtime.GetNodeId(3)}
+            : TVector<ui32>{runtime.GetNodeId(1)};
+        for (ui32 i = 1; i < (c.WithOtherPrimaryBootstrappers && !c.OnlyOneSurvivor ? 4 : 2); ++i) {
+            auto actor = runtime.Register(CreateBootstrapper(storageInfo.Get(), bootInfo.Get()), i);
+            if (!firstBootstrapper) {
+                firstBootstrapper = actor;
+            }
+            bootstrappers.insert(actor);
+            runtime.EnableScheduleForActor(actor);
+            runtime.RegisterService(MakeBootstrapperID(TTestTxConfig::TxTablet0, runtime.GetNodeId(i)), actor, i);
+        }
+
+        // Less than the one-second interconnect pending-message deadline and
+        // the three-second no-quorum OfflineDelay. The production timeout
+        // values remain unchanged; blocked messages are never released.
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT_C(lookupCount > 0, "bootstrapper must have processed a lookup before the outcome is checked");
+        if (c.LateExcludedWatch) {
+            // Hold the answer about another primary-pile peer so this round
+            // is still in StateFree when the delayed excluded Watch arrives.
+            UNIT_ASSERT_C(!blockedSurvivorResult.empty(), "the voting round must still have an outstanding peer");
+            // A delayed request from the excluded peer must not make that
+            // peer online for bootstrap quorum, even after it was classified
+            // Disconnected when this round started. This seed leaves us the
+            // winner if a buggy handler accepts the peer as Free.
+            runtime.Send(new IEventHandle(firstBootstrapper,
+                MakeBootstrapperID(TTestTxConfig::TxTablet0, runtime.GetNodeId(0)),
+                new TEvBootstrapper::TEvWatch(TTestTxConfig::TxTablet0, Max<ui64>() - 1, 77)), 1);
+            runtime.SimulateSleep(TDuration::MilliSeconds(1));
+            blockedSurvivorResult.Stop().Unblock();
+        }
+        runtime.SimulateSleep(TDuration::MilliSeconds(400));
+        UNIT_ASSERT_VALUES_EQUAL(replacementReady, c.ExpectReady);
+        if (c.ExpectReady) {
+            UNIT_ASSERT_VALUES_EQUAL(blockedConnect.size(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(blockedWatch.size(), 0);
+            auto sender = runtime.AllocateEdgeActor(1);
+            auto client = runtime.ConnectToPipe(TTestTxConfig::TxTablet0, sender, 1,
+                NTabletPipe::TClientRetryPolicy::WithoutRetries());
+            auto connected = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientConnected>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(connected->Get()->Status, NKikimrProto::OK);
+            UNIT_ASSERT(connected->Get()->ServerId.NodeId() != runtime.GetNodeId(0));
+            runtime.SendToPipe(client, sender, new TEvents::TEvPing, 1);
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvPong>(sender));
+        } else if (!c.OnlyOneSurvivor && c.LookupHasLeader) {
+            UNIT_ASSERT_C(!blockedConnect.empty(), "unsafe shortcut must retain the existing leader connection path");
+        } else if (!c.OnlyOneSurvivor) {
+            UNIT_ASSERT_C(!blockedWatch.empty(), "unsafe shortcut must retain the existing peer watch path");
+        }
+    }
+
+    Y_UNIT_TEST(BridgeDisconnectedOldLeaderDoesNotDelayRecovery) {
+        CheckBridgeBootstrapperRecovery({});
+    }
+
+    Y_UNIT_TEST(BridgeInactiveOldLeaderDoesNotDelayRecovery) {
+        CheckBridgeBootstrapperRecovery({.PeerState = NKikimrBridge::TClusterState::INACTIVE});
+    }
+
+    Y_UNIT_TEST(BridgeDisconnectedWatchPeersDoNotDelayRecovery) {
+        CheckBridgeBootstrapperRecovery({.LookupHasLeader = false, .WithOtherPrimaryBootstrappers = true});
+    }
+
+    Y_UNIT_TEST(BridgeUnknownOldLeaderKeepsConnectionPath) {
+        CheckBridgeBootstrapperRecovery({.PeerKnown = false, .ExpectReady = false});
+    }
+
+    Y_UNIT_TEST(BridgeSynchronizedOldLeaderKeepsConnectionPath) {
+        CheckBridgeBootstrapperRecovery({.PeerState = NKikimrBridge::TClusterState::SYNCHRONIZED, .ExpectReady = false});
+    }
+
+    Y_UNIT_TEST(BridgeSuspendedOldLeaderKeepsConnectionPath) {
+        CheckBridgeBootstrapperRecovery({.PeerState = NKikimrBridge::TClusterState::SUSPENDED, .ExpectReady = false});
+    }
+
+    Y_UNIT_TEST(BridgeExcludedPeerKeepsOfflineDelay) {
+        CheckBridgeBootstrapperRecovery({.LookupHasLeader = false, .WithOtherPrimaryBootstrappers = true,
+            .OnlyOneSurvivor = true, .ExpectReady = false});
+    }
+
+    Y_UNIT_TEST(BridgeLateExcludedWatchKeepsOfflineDelay) {
+        CheckBridgeBootstrapperRecovery({.LookupHasLeader = false, .WithOtherPrimaryBootstrappers = true,
+            .OnlyOneSurvivor = true, .LateExcludedWatch = true, .ExpectReady = false});
+    }
+
+    Y_UNIT_TEST(BridgeNewerLookupKeepsConnectionPath) {
+        CheckBridgeBootstrapperRecovery({.LookupGeneration = 3, .LookupGuid = 33, .ExpectReady = false});
+    }
+
+    Y_UNIT_TEST(BridgeConflictingLookupKeepsConnectionPath) {
+        CheckBridgeBootstrapperRecovery({.LookupGuid = 23, .ExpectReady = false});
+    }
+
+    Y_UNIT_TEST(BridgeUnversionedLookupKeepsConnectionPath) {
+        CheckBridgeBootstrapperRecovery({.LookupGeneration = 0, .LookupGuid = 0, .ExpectReady = false});
+    }
+
+    Y_UNIT_TEST(BridgeMissingLookupGuidKeepsConnectionPath) {
+        CheckBridgeBootstrapperRecovery({.LookupGuid = 0, .ExpectReady = false});
+    }
+
+    Y_UNIT_TEST(BridgeOlderLookupKeepsConnectionPath) {
+        CheckBridgeBootstrapperRecovery({.LookupGeneration = 1, .LookupGuid = 11, .ExpectReady = false});
+    }
+
+    Y_UNIT_TEST(BridgeMissingStorageConfigKeepsConnectionPath) {
+        CheckBridgeBootstrapperRecovery({.WithStorageConfig = false, .ExpectReady = false});
+    }
+
+    Y_UNIT_TEST(BridgeMissingBridgeInfoKeepsConnectionPath) {
+        CheckBridgeBootstrapperRecovery({.WithBridgeInfo = false, .ExpectReady = false});
+    }
+
+    Y_UNIT_TEST(BridgeSuppressedLogicKeepsConnectionPath) {
+        CheckBridgeBootstrapperRecovery({.SuppressBridgeLogic = true, .ExpectReady = false});
+    }
+
+    Y_UNIT_TEST(BridgeFallbackKeepsWatchPath) {
+        const TBridgeBootstrapperCase cases[] = {
+            {.LookupGeneration = 3, .LookupGuid = 33},
+            {.LookupGeneration = 1, .LookupGuid = 11},
+            {.LookupGuid = 23},
+            {.LookupGeneration = 0, .LookupGuid = 0},
+            {.LookupGuid = 0},
+            {.WithStorageConfig = false},
+            {.WithBridgeInfo = false},
+            {.SuppressBridgeLogic = true},
+            {.PeerKnown = false},
+            {.PeerState = NKikimrBridge::TClusterState::SYNCHRONIZED},
+            {.PeerState = NKikimrBridge::TClusterState::SUSPENDED},
+        };
+        for (auto c : cases) {
+            c.LookupHasLeader = false;
+            c.WithOtherPrimaryBootstrappers = true;
+            c.ExpectReady = false;
+            CheckBridgeBootstrapperRecovery(c);
+        }
+    }
+
     Y_UNIT_TEST(LoneBootstrapper) {
         TTestBasicRuntime runtime;
         SetupTabletServices(runtime);
@@ -119,6 +390,56 @@ Y_UNIT_TEST_SUITE(BootstrapperTest) {
         }
 
         UNIT_ASSERT_C(gen1 < gen2, "Unexpected gen1# " << gen1 << " not before gen2# " << gen2);
+    }
+
+    Y_UNIT_TEST(RepeatedBootBSErrorsDelayNextBoot) {
+        TTestBasicRuntime runtime;
+        SetupTabletServices(runtime);
+        auto sender = runtime.AllocateEdgeActor();
+
+        const TActorId boot = StartSimpleTabletBootstrapper(runtime);
+
+        // the first boots fail on the block, as when blob storage doesn't answer
+        const ui32 numFailedBoots = 3;
+        std::vector<TInstant> failedAt;
+        std::vector<TDuration> nextBootAfter;
+        auto blockResultObserver = runtime.AddObserver<TEvBlobStorage::TEvBlockResult>(
+            [&](TEvBlobStorage::TEvBlockResult::TPtr& ev) {
+                if (failedAt.size() < numFailedBoots) {
+                    ev->Get()->Status = NKikimrProto::ERROR;
+                }
+            });
+        auto deadObserver = runtime.AddObserver<TEvTablet::TEvTabletDead>(
+            [&](TEvTablet::TEvTabletDead::TPtr& ev) {
+                if (ev->GetRecipientRewrite() == boot) {
+                    UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Reason, TEvTablet::TEvTabletDead::ReasonBootBSError);
+                    failedAt.push_back(runtime.GetCurrentTime());
+                }
+            });
+        auto blockObserver = runtime.AddObserver<TEvBlobStorage::TEvBlock>(
+            [&](TEvBlobStorage::TEvBlock::TPtr&) {
+                if (nextBootAfter.size() < failedAt.size()) {
+                    nextBootAfter.push_back(runtime.GetCurrentTime() - failedAt.back());
+                }
+            });
+
+        auto client = runtime.ConnectToPipe(TTestTxConfig::TxTablet0, sender, 0, NTabletPipe::TClientRetryPolicy::WithRetries());
+        {
+            Cerr << "... waiting for pipe to connect" << Endl;
+            auto ev = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientConnected>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrProto::OK);
+        }
+
+        UNIT_ASSERT_VALUES_EQUAL(failedAt.size(), numFailedBoots);
+        UNIT_ASSERT_VALUES_EQUAL(nextBootAfter.size(), numFailedBoots);
+        // the sleep is from a half of WatchThreshold up to the whole of it
+        const TDuration minSleep = TBootstrapperInfo(nullptr).WatchThreshold / 2;
+        // the first failure may be a race with another generation, so the tablet boots again at once
+        UNIT_ASSERT_C(nextBootAfter[0] < minSleep, "delay# " << nextBootAfter[0]);
+        for (size_t i = 1; i < nextBootAfter.size(); ++i) {
+            UNIT_ASSERT_C(nextBootAfter[i] >= minSleep, "i# " << i << " delay# " << nextBootAfter[i]);
+        }
+        Y_UNUSED(client);
     }
 
     Y_UNIT_TEST(KeepExistingTablet) {
@@ -421,6 +742,16 @@ void FillDummyTabletChannels(NKikimrTabletBase::TTabletStorageInfo* info) {
     }
 }
 
+void FillDummyTabletChannelsWithoutErasure(NKikimrTabletBase::TTabletStorageInfo* info) {
+    for (ui32 channel = 0; channel < 5; ++channel) {
+        auto* channelInfo = info->AddChannels();
+        channelInfo->SetChannel(channel);
+        auto* history = channelInfo->AddHistory();
+        history->SetFromGeneration(0);
+        history->SetGroupID(0);
+    }
+}
+
 void SendConfigUpdate(TTestBasicRuntime& runtime,
                         const TVector<TActorId>& bootstrappers,
                         const NKikimrConfig::TBootstrap& config) {
@@ -437,6 +768,82 @@ void SendConfigUpdate(TTestBasicRuntime& runtime,
         auto responseEvent = runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(configDispatcher);
         UNIT_ASSERT(responseEvent);
     }
+}
+
+constexpr ui64 BootstrapperTestTabletId0 = 72075186232723360ULL;
+constexpr ui64 BootstrapperTestTabletId1 = 72075186232723361ULL;
+constexpr ui32 BootstrapperControlsWakeupIntervalSeconds = 5;
+constexpr ui32 BootstrapperControlsWaitTimeoutSeconds = 7;
+
+void AddDummyTablet(
+        NKikimrConfig::TBootstrap& bootstrapConfig,
+        TTestBasicRuntime& runtime,
+        ui64 tabletId,
+        std::initializer_list<ui32> nodeIdxs)
+{
+    auto* tablet = bootstrapConfig.AddTablet();
+    tablet->SetType(NKikimrConfig::TBootstrap::TX_DUMMY);
+    tablet->MutableInfo()->SetTabletID(tabletId);
+    tablet->SetAllowDynamicConfiguration(true);
+    for (ui32 nodeIdx : nodeIdxs) {
+        tablet->AddNode(runtime.GetNodeId(nodeIdx));
+    }
+    FillDummyTabletChannels(tablet->MutableInfo());
+}
+
+TActorId StartConfiguredBootstrapper(
+        TTestBasicRuntime& runtime,
+        const NKikimrConfig::TBootstrap& bootstrapConfig,
+        ui32 nodeIdx)
+{
+    auto configuredBootstrapper = runtime.Register(CreateConfiguredTabletBootstrapper(bootstrapConfig), nodeIdx);
+    runtime.EnableScheduleForActor(configuredBootstrapper);
+    return configuredBootstrapper;
+}
+
+TVector<TActorId> StartConfiguredBootstrappers(
+        TTestBasicRuntime& runtime,
+        const NKikimrConfig::TBootstrap& bootstrapConfig,
+        std::initializer_list<ui32> nodeIdxs)
+{
+    TVector<TActorId> configuredBootstrappers;
+    configuredBootstrappers.reserve(nodeIdxs.size());
+    for (ui32 nodeIdx : nodeIdxs) {
+        configuredBootstrappers.push_back(StartConfiguredBootstrapper(runtime, bootstrapConfig, nodeIdx));
+    }
+    return configuredBootstrappers;
+}
+
+TString GetDisableBootstrapperControlName(ui64 tabletId)
+{
+    return "DisableBootstrapper_" + ToString(tabletId);
+}
+
+void ConnectAndExpectStatus(
+        TTestBasicRuntime& runtime,
+        ui64 tabletId,
+        const TActorId& observer,
+        ui32 nodeIdx,
+        const NTabletPipe::TClientRetryPolicy& retryPolicy,
+        NKikimrProto::EReplyStatus expectedStatus)
+{
+    auto pipe = runtime.ConnectToPipe(tabletId, observer, nodeIdx, retryPolicy);
+    Y_UNUSED(pipe);
+    auto connectEvent = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientConnected>(observer);
+    UNIT_ASSERT_VALUES_EQUAL(connectEvent->Get()->Status, expectedStatus);
+}
+
+void ConnectAndExpectOk(TTestBasicRuntime& runtime, ui64 tabletId, const TActorId& observer, ui32 nodeIdx)
+{
+    ConnectAndExpectStatus(runtime, tabletId, observer, nodeIdx, NTabletPipe::TClientRetryPolicy::WithRetries(), NKikimrProto::OK);
+}
+
+void ConnectAndExpectNotOk(TTestBasicRuntime& runtime, ui64 tabletId, const TActorId& observer, ui32 nodeIdx)
+{
+    auto pipe = runtime.ConnectToPipe(tabletId, observer, nodeIdx, NTabletPipe::TClientRetryPolicy::WithoutRetries());
+    Y_UNUSED(pipe);
+    auto connectEvent = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientConnected>(observer);
+    UNIT_ASSERT_VALUES_UNEQUAL(connectEvent->Get()->Status, NKikimrProto::OK);
 }
 
 Y_UNIT_TEST_SUITE(ConfiguredTabletBootstrapperTest) {
@@ -526,6 +933,111 @@ Y_UNIT_TEST_SUITE(ConfiguredTabletBootstrapperTest) {
         UNIT_ASSERT(responseEvent);
     }
 
+    Y_UNIT_TEST(FillMissingChannelErasureFromStartupBootstrapConfig) {
+        TTestBasicRuntime runtime(1);
+        SetupTabletServices(runtime);
+        runtime.SetLogPriority(NKikimrServices::BOOTSTRAPPER, NActors::NLog::PRI_DEBUG);
+        bool gotClientDestroyed = false;
+
+        NKikimrConfig::TBootstrap initialConfig;
+        AddDummyTablet(initialConfig, runtime, BootstrapperTestTabletId0, {0});
+
+        auto configuredBootstrapper = StartConfiguredBootstrapper(runtime, initialConfig, 0);
+        Y_UNUSED(configuredBootstrapper);
+
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+
+        auto clientDestroyedObserver = runtime.AddObserver<TEvTabletPipe::TEvClientDestroyed>([&](TEvTabletPipe::TEvClientDestroyed::TPtr& ev) {
+            if (ev->Get()->TabletId == BootstrapperTestTabletId0) {
+                gotClientDestroyed = true;
+            }
+        });
+        Y_UNUSED(clientDestroyedObserver);
+
+        auto initialObserver = runtime.AllocateEdgeActor(0);
+        ConnectAndExpectOk(runtime, BootstrapperTestTabletId0, initialObserver, 0);
+
+        NKikimrConfig::TBootstrap updatedConfig;
+        auto* updatedTablet = updatedConfig.AddTablet();
+        updatedTablet->SetType(NKikimrConfig::TBootstrap::TX_DUMMY);
+        updatedTablet->MutableInfo()->SetTabletID(BootstrapperTestTabletId0);
+        updatedTablet->SetAllowDynamicConfiguration(true);
+        updatedTablet->AddNode(runtime.GetNodeId(0));
+        FillDummyTabletChannelsWithoutErasure(updatedTablet->MutableInfo());
+
+        auto configDispatcher = runtime.AllocateEdgeActor(0);
+        auto notification = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        notification->Record.MutableConfig()->MutableBootstrapConfig()->CopyFrom(updatedConfig);
+        notification->Record.SetLocal(true);
+        notification->Record.AddItemKinds((ui32)NKikimrConsole::TConfigItem::BootstrapConfigItem);
+
+        runtime.Send(new IEventHandle(configuredBootstrapper, configDispatcher, notification.Release(), 0, 1));
+
+        auto responseEvent = runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(configDispatcher);
+        UNIT_ASSERT(responseEvent);
+
+        runtime.SimulateSleep(TDuration::MilliSeconds(200));
+        UNIT_ASSERT_C(!gotClientDestroyed, "Normalized bootstrap config update must not restart tablet");
+
+        auto observerAfterUpdate = runtime.AllocateEdgeActor(0);
+        ConnectAndExpectOk(runtime, BootstrapperTestTabletId0, observerAfterUpdate, 0);
+    }
+
+    Y_UNIT_TEST(SkipInvalidTabletUpdateWithIncompleteChannels) {
+        TTestBasicRuntime runtime(1);
+        SetupTabletServices(runtime);
+        runtime.SetLogPriority(NKikimrServices::BOOTSTRAPPER, NActors::NLog::PRI_DEBUG);
+        bool gotClientDestroyed = false;
+
+        NKikimrConfig::TBootstrap initialConfig;
+        AddDummyTablet(initialConfig, runtime, BootstrapperTestTabletId0, {0});
+
+        auto configuredBootstrapper = StartConfiguredBootstrapper(runtime, initialConfig, 0);
+        Y_UNUSED(configuredBootstrapper);
+
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+
+        auto clientDestroyedObserver = runtime.AddObserver<TEvTabletPipe::TEvClientDestroyed>([&](TEvTabletPipe::TEvClientDestroyed::TPtr& ev) {
+            if (ev->Get()->TabletId == BootstrapperTestTabletId0) {
+                gotClientDestroyed = true;
+            }
+        });
+        Y_UNUSED(clientDestroyedObserver);
+
+        auto initialObserver = runtime.AllocateEdgeActor(0);
+        ConnectAndExpectOk(runtime, BootstrapperTestTabletId0, initialObserver, 0);
+
+        NKikimrConfig::TBootstrap updatedConfig;
+        AddDummyTablet(updatedConfig, runtime, BootstrapperTestTabletId0, {0});
+
+        auto* invalidTablet = updatedConfig.AddTablet();
+        invalidTablet->SetType(NKikimrConfig::TBootstrap::TX_DUMMY);
+        invalidTablet->MutableInfo()->SetTabletID(BootstrapperTestTabletId1);
+        invalidTablet->SetAllowDynamicConfiguration(true);
+        invalidTablet->AddNode(runtime.GetNodeId(0));
+        FillDummyTabletChannelsWithoutErasure(invalidTablet->MutableInfo());
+
+        auto configDispatcher = runtime.AllocateEdgeActor(0);
+        auto notification = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        notification->Record.MutableConfig()->MutableBootstrapConfig()->CopyFrom(updatedConfig);
+        notification->Record.SetLocal(true);
+        notification->Record.AddItemKinds((ui32)NKikimrConsole::TConfigItem::BootstrapConfigItem);
+
+        runtime.Send(new IEventHandle(configuredBootstrapper, configDispatcher, notification.Release(), 0, 1));
+
+        auto responseEvent = runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(configDispatcher);
+        UNIT_ASSERT(responseEvent);
+
+        runtime.SimulateSleep(TDuration::MilliSeconds(200));
+        UNIT_ASSERT_C(!gotClientDestroyed, "Invalid tablet update must not restart existing tablet");
+
+        auto observerAfterUpdate = runtime.AllocateEdgeActor(0);
+        ConnectAndExpectOk(runtime, BootstrapperTestTabletId0, observerAfterUpdate, 0);
+
+        auto invalidTabletObserver = runtime.AllocateEdgeActor(0);
+        ConnectAndExpectNotOk(runtime, BootstrapperTestTabletId1, invalidTabletObserver, 0);
+    }
+
     Y_UNIT_TEST(NodeListChange) {
         TTestBasicRuntime runtime(3);
         SetupTabletServices(runtime);
@@ -541,11 +1053,10 @@ Y_UNIT_TEST_SUITE(ConfiguredTabletBootstrapperTest) {
         FillDummyTabletChannels(tablet->MutableInfo());
 
         // create configured bootstrappers on all nodes
-        [[maybe_unused]] auto configuredBootstrapper0 = runtime.Register(
-            CreateConfiguredTabletBootstrapper(initialConfig), 0);
-        [[maybe_unused]] auto configuredBootstrapper1 = runtime.Register(
-            CreateConfiguredTabletBootstrapper(initialConfig), 1);
-
+        auto configuredBootstrapper0 = runtime.Register(CreateConfiguredTabletBootstrapper(initialConfig), 0);
+        Y_UNUSED(configuredBootstrapper0);
+        auto configuredBootstrapper1 = runtime.Register(CreateConfiguredTabletBootstrapper(initialConfig), 1);
+        Y_UNUSED(configuredBootstrapper1);
         runtime.SimulateSleep(TDuration::MilliSeconds(100));
 
         // verify tablet is available on node 0
@@ -626,14 +1137,18 @@ Y_UNIT_TEST_SUITE(ConfiguredTabletBootstrapperTest) {
         FillDummyTabletChannels(tablet->MutableInfo());
 
         // create configured bootstrappers on all nodes
-        [[maybe_unused]] auto configuredBootstrapper0 = runtime.Register(
+        auto configuredBootstrapper0 = runtime.Register(
             CreateConfiguredTabletBootstrapper(initialConfig), 0);
-        [[maybe_unused]] auto configuredBootstrapper1 = runtime.Register(
+        auto configuredBootstrapper1 = runtime.Register(
             CreateConfiguredTabletBootstrapper(initialConfig), 1);
-        [[maybe_unused]] auto configuredBootstrapper2 = runtime.Register(
+        auto configuredBootstrapper2 = runtime.Register(
             CreateConfiguredTabletBootstrapper(initialConfig), 2);
-        [[maybe_unused]] auto configuredBootstrapper3 = runtime.Register(
+        auto configuredBootstrapper3 = runtime.Register(
             CreateConfiguredTabletBootstrapper(initialConfig), 3);
+        Y_UNUSED(configuredBootstrapper0);
+        Y_UNUSED(configuredBootstrapper1);
+        Y_UNUSED(configuredBootstrapper2);
+        Y_UNUSED(configuredBootstrapper3);
 
         runtime.SimulateSleep(TDuration::MilliSeconds(100));
 
@@ -713,5 +1228,252 @@ Y_UNIT_TEST_SUITE(ConfiguredTabletBootstrapperTest) {
     }
 
 } // Y_UNIT_TEST_SUITE(ConfiguredTabletBootstrapperTest)
+
+Y_UNIT_TEST_SUITE(BootstrapperControlsTest) {
+
+    Y_UNIT_TEST(IcbDisableLocalBootstrappers) {
+        TTestBasicRuntime runtime(2);
+        SetupTabletServices(runtime);
+        runtime.SetLogPriority(NKikimrServices::BOOTSTRAPPER, NActors::NLog::PRI_DEBUG);
+        bool gotClientDestroyed0 = false;
+        bool gotClientConnected0 = false;
+        bool watchReconnect0 = false;
+
+        // tablet 0 lives on node 0, tablet 1 on node 1
+        NKikimrConfig::TBootstrap bootstrapConfig;
+        AddDummyTablet(bootstrapConfig, runtime, BootstrapperTestTabletId0, {0});
+        AddDummyTablet(bootstrapConfig, runtime, BootstrapperTestTabletId1, {1});
+        auto configuredBootstrappers = StartConfiguredBootstrappers(runtime, bootstrapConfig, {0, 1});
+        Y_UNUSED(configuredBootstrappers);
+
+        auto clientDestroyedObserver = runtime.AddObserver<TEvTabletPipe::TEvClientDestroyed>([&](TEvTabletPipe::TEvClientDestroyed::TPtr& ev) {
+            if (ev->Get()->TabletId == BootstrapperTestTabletId0) {
+                gotClientDestroyed0 = true;
+            }
+        });
+        Y_UNUSED(clientDestroyedObserver);
+
+        auto clientConnectedObserver = runtime.AddObserver<TEvTabletPipe::TEvClientConnected>([&](TEvTabletPipe::TEvClientConnected::TPtr& ev) {
+            if (watchReconnect0 && ev->Get()->TabletId == BootstrapperTestTabletId0 && ev->Get()->Status == NKikimrProto::OK) {
+                gotClientConnected0 = true;
+            }
+        });
+        Y_UNUSED(clientConnectedObserver);
+
+        Cerr << "Waiting for bootstrapper to start" << Endl;
+
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+
+        auto observer0 = runtime.AllocateEdgeActor(0);
+        Cerr << "Connecting to tablet 0" << Endl;
+        ConnectAndExpectOk(runtime, BootstrapperTestTabletId0, observer0, 0);
+
+        Cerr << "Connecting to tablet 1" << Endl;
+        auto observer1 = runtime.AllocateEdgeActor(1);
+        ConnectAndExpectOk(runtime, BootstrapperTestTabletId1, observer1, 1);
+
+        // disable local bootstrappers on node 0
+        auto& icb0 = runtime.GetAppData(0).Icb;
+        TControlBoard::SetValue(true, icb0->BootstrapperControls.DisableLocalBootstrappers);
+
+        runtime.WaitFor("tablet 0 pipe to disconnect after ICB disable", [&] {
+            return gotClientDestroyed0;
+        }, TDuration::Seconds(BootstrapperControlsWaitTimeoutSeconds));
+
+        UNIT_ASSERT_C(gotClientDestroyed0, "Tablet 0 pipe did not disconnect after ICB disable");
+
+        auto destroyedEvent0 = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientDestroyed>(observer0);
+        Y_UNUSED(destroyedEvent0);
+        Cerr << "Receive client destroyed" << Endl;
+
+        auto observer1Check = runtime.AllocateEdgeActor(1);
+        ConnectAndExpectOk(runtime, BootstrapperTestTabletId1, observer1Check, 1);
+
+        // enable them back and wait for restart
+        TControlBoard::SetValue(false, icb0->BootstrapperControls.DisableLocalBootstrappers);
+        watchReconnect0 = true;
+        gotClientConnected0 = false;
+
+        auto pipe0New = runtime.ConnectToPipe(BootstrapperTestTabletId0, observer0, 0, NTabletPipe::TClientRetryPolicy::WithRetries());
+        Y_UNUSED(pipe0New);
+
+        runtime.WaitFor("tablet 0 to restart after ICB re-enable", [&] {
+            return gotClientConnected0;
+        }, TDuration::Seconds(BootstrapperControlsWaitTimeoutSeconds));
+
+        auto connectEvent0New = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientConnected>(observer0);
+        UNIT_ASSERT_VALUES_EQUAL(connectEvent0New->Get()->Status, NKikimrProto::OK);
+    }
+
+    Y_UNIT_TEST(DcbDisableSpecificTablet) {
+        TTestBasicRuntime runtime(2);
+        SetupTabletServices(runtime);
+        runtime.SetLogPriority(NKikimrServices::BOOTSTRAPPER, NActors::NLog::PRI_DEBUG);
+        bool gotDestroyed0 = false;
+
+        // both tablets are local to node 0
+        NKikimrConfig::TBootstrap bootstrapConfig;
+        AddDummyTablet(bootstrapConfig, runtime, BootstrapperTestTabletId0, {0});
+        AddDummyTablet(bootstrapConfig, runtime, BootstrapperTestTabletId1, {0});
+        auto configuredBootstrapper = StartConfiguredBootstrapper(runtime, bootstrapConfig, 0);
+        Y_UNUSED(configuredBootstrapper);
+
+        auto clientDestroyedObserver = runtime.AddObserver<TEvTabletPipe::TEvClientDestroyed>([&](TEvTabletPipe::TEvClientDestroyed::TPtr& ev) {
+            if (ev->Get()->TabletId == BootstrapperTestTabletId0) {
+                gotDestroyed0 = true;
+            }
+        });
+        Y_UNUSED(clientDestroyedObserver);
+
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+
+        auto observer0 = runtime.AllocateEdgeActor(0);
+        ConnectAndExpectOk(runtime, BootstrapperTestTabletId0, observer0, 0);
+
+        auto observer1 = runtime.AllocateEdgeActor(0);
+        ConnectAndExpectOk(runtime, BootstrapperTestTabletId1, observer1, 0);
+
+        // disable only tablet 0 via dcb
+        auto& dcb = runtime.GetAppData(0).Dcb;
+        TString controlName = GetDisableBootstrapperControlName(BootstrapperTestTabletId0);
+        TAtomic prevValue;
+        dcb->SetValue(controlName, static_cast<TAtomic>(1), prevValue);
+
+        runtime.WaitFor("tablet 0 pipe disconnect after DCB disable", [&] {
+            return gotDestroyed0;
+        }, TDuration::Seconds(BootstrapperControlsWaitTimeoutSeconds));
+
+        auto destroyedEvent0 = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientDestroyed>(observer0);
+        Y_UNUSED(destroyedEvent0);
+
+        auto observer1Check = runtime.AllocateEdgeActor(0);
+        ConnectAndExpectOk(runtime, BootstrapperTestTabletId1, observer1Check, 0);
+
+        // re-enable tablet 0 and wait for reconnect via fresh pipe
+        dcb->SetValue(controlName, static_cast<TAtomic>(0), prevValue);
+
+        ConnectAndExpectOk(runtime, BootstrapperTestTabletId0, observer0, 0);
+    }
+
+    Y_UNIT_TEST(DcbControlPriority) {
+        TTestBasicRuntime runtime(2);
+        SetupTabletServices(runtime);
+        runtime.SetLogPriority(NKikimrServices::BOOTSTRAPPER, NActors::NLog::PRI_DEBUG);
+        bool gotDestroyed = false;
+
+        // single local tablet controlled by both dcb and icb
+        NKikimrConfig::TBootstrap bootstrapConfig;
+        AddDummyTablet(bootstrapConfig, runtime, BootstrapperTestTabletId0, {0});
+        auto configuredBootstrapper = StartConfiguredBootstrapper(runtime, bootstrapConfig, 0);
+        Y_UNUSED(configuredBootstrapper);
+
+        auto clientDestroyedObserver = runtime.AddObserver<TEvTabletPipe::TEvClientDestroyed>([&](TEvTabletPipe::TEvClientDestroyed::TPtr& ev) {
+            if (ev->Get()->TabletId == BootstrapperTestTabletId0) {
+                gotDestroyed = true;
+            }
+        });
+        Y_UNUSED(clientDestroyedObserver);
+
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+
+        auto observer = runtime.AllocateEdgeActor(0);
+        ConnectAndExpectOk(runtime, BootstrapperTestTabletId0, observer, 0);
+
+        auto& dcb = runtime.GetAppData(0).Dcb;
+        TString controlName = GetDisableBootstrapperControlName(BootstrapperTestTabletId0);
+        TAtomic prevValue;
+        dcb->SetValue(controlName, static_cast<TAtomic>(1), prevValue);
+
+        runtime.WaitFor("tablet disconnect after DCB disable in priority test", [&] {
+            return gotDestroyed;
+        }, TDuration::Seconds(BootstrapperControlsWaitTimeoutSeconds));
+
+        auto destroyedEvent = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientDestroyed>(observer);
+        Y_UNUSED(destroyedEvent);
+
+        // icb should keep tablet disabled after dcb is cleared
+        auto& icb = runtime.GetAppData(0).Icb;
+        TControlBoard::SetValue(true, icb->BootstrapperControls.DisableLocalBootstrappers);
+
+        runtime.SimulateSleep(TDuration::Seconds(BootstrapperControlsWakeupIntervalSeconds + 1));
+
+        dcb->SetValue(controlName, static_cast<TAtomic>(0), prevValue);
+
+        runtime.SimulateSleep(TDuration::Seconds(BootstrapperControlsWakeupIntervalSeconds + 1));
+
+        auto observerCheck = runtime.AllocateEdgeActor(0);
+        ConnectAndExpectNotOk(runtime, BootstrapperTestTabletId0, observerCheck, 0);
+
+        // once icb is cleared the tablet may start again
+        TControlBoard::SetValue(false, icb->BootstrapperControls.DisableLocalBootstrappers);
+
+        runtime.SimulateSleep(TDuration::Seconds(BootstrapperControlsWakeupIntervalSeconds + 1));
+
+        auto pipeNew = runtime.ConnectToPipe(BootstrapperTestTabletId0, observer, 0, NTabletPipe::TClientRetryPolicy::WithRetries());
+        Y_UNUSED(pipeNew);
+        auto connectEventNew = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientConnected>(observer);
+        UNIT_ASSERT_VALUES_EQUAL(connectEventNew->Get()->Status, NKikimrProto::OK);
+    }
+
+    Y_UNIT_TEST(IcbDisabledBeforeBootstrapperStart) {
+        TTestBasicRuntime runtime(1);
+        SetupTabletServices(runtime);
+        runtime.SetLogPriority(NKikimrServices::BOOTSTRAPPER, NActors::NLog::PRI_DEBUG);
+
+        // icb is set before bootstrapper startup
+        auto& icb = runtime.GetAppData(0).Icb;
+        TControlBoard::SetValue(true, icb->BootstrapperControls.DisableLocalBootstrappers);
+
+        NKikimrConfig::TBootstrap bootstrapConfig;
+        AddDummyTablet(bootstrapConfig, runtime, BootstrapperTestTabletId0, {0});
+
+        auto configuredBootstrapper = StartConfiguredBootstrapper(runtime, bootstrapConfig, 0);
+        Y_UNUSED(configuredBootstrapper);
+
+        runtime.SimulateSleep(TDuration::Seconds(BootstrapperControlsWakeupIntervalSeconds + 1));
+
+        auto observer = runtime.AllocateEdgeActor(0);
+        ConnectAndExpectNotOk(runtime, BootstrapperTestTabletId0, observer, 0);
+
+        // clearing icb should allow startup
+        TControlBoard::SetValue(false, icb->BootstrapperControls.DisableLocalBootstrappers);
+
+        runtime.SimulateSleep(TDuration::Seconds(BootstrapperControlsWakeupIntervalSeconds + 1));
+
+        ConnectAndExpectOk(runtime, BootstrapperTestTabletId0, observer, 0);
+    }
+
+    Y_UNIT_TEST(DcbDisabledBeforeBootstrapperStart) {
+        TTestBasicRuntime runtime(1);
+        SetupTabletServices(runtime);
+        runtime.SetLogPriority(NKikimrServices::BOOTSTRAPPER, NActors::NLog::PRI_DEBUG);
+
+        // dcb is preconfigured before bootstrapper startup
+        auto& dcb = runtime.GetAppData(0).Dcb;
+        TString controlName = GetDisableBootstrapperControlName(BootstrapperTestTabletId0);
+        TControlWrapper preconfiguredControl(1);
+        UNIT_ASSERT(dcb->RegisterLocalControl(preconfiguredControl, controlName));
+
+        NKikimrConfig::TBootstrap bootstrapConfig;
+        AddDummyTablet(bootstrapConfig, runtime, BootstrapperTestTabletId0, {0});
+
+        auto configuredBootstrapper = StartConfiguredBootstrapper(runtime, bootstrapConfig, 0);
+        Y_UNUSED(configuredBootstrapper);
+
+        runtime.SimulateSleep(TDuration::Seconds(BootstrapperControlsWakeupIntervalSeconds + 1));
+
+        auto observer = runtime.AllocateEdgeActor(0);
+        ConnectAndExpectNotOk(runtime, BootstrapperTestTabletId0, observer, 0);
+
+        // clearing dcb should allow startup
+        TAtomic prevValue;
+        dcb->SetValue(controlName, static_cast<TAtomic>(0), prevValue);
+
+        runtime.SimulateSleep(TDuration::Seconds(BootstrapperControlsWakeupIntervalSeconds + 1));
+
+        ConnectAndExpectOk(runtime, BootstrapperTestTabletId0, observer, 0);
+    }
+
+} // Y_UNIT_TEST_SUITE(BootstrapperControlsTest)
 
 } // namespace NKikimr

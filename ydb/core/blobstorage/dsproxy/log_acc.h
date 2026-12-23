@@ -52,7 +52,7 @@ namespace NKikimr {
             }
             TActorId logger = loggerSettings->LoggerActorId;
             for (auto it = Lines.begin(); it != Lines.end(); ++it) {
-                TActivationContext::Send(new IEventHandle(logger, TActorId(), new ::NActors::NLog::TEvLog(it->Priority, it->Component, it->Formatted)));
+                TActivationContext::Send(IEventHandle::Create(logger, TActorId(), NActors::NewEvent<::NActors::NLog::TEvLog>(it->Priority, it->Component, it->Formatted)));
             }
             Lines.clear();
         }
@@ -100,8 +100,8 @@ namespace NKikimr {
                     } \
                     TStringBuilder logStringBuilder; \
                     logStringBuilder << stream; \
-                    TActivationContext::Send(new IEventHandle(mSettings->LoggerActorId, TActorId(), \
-                        new ::NActors::NLog::TEvLog(mPriority, mComponent, (TString)logStringBuilder)); \
+                    TActivationContext::Send(IEventHandle::Create(mSettings->LoggerActorId, TActorId(), \
+                        NActors::NewEvent<::NActors::NLog::TEvLog>(mPriority, mComponent, (TString)logStringBuilder)); \
                 } else { \
                     if (!(isRelease)) { \
                         TStringBuilder logStringBuilder; \
@@ -125,18 +125,18 @@ namespace NKikimr {
                 logStringBuilderAcc << (TString)logStringBuilderAcc2; \
                 (accumulator).Add(mPriorityAcc, mComponentAcc, (TString)logStringBuilderAcc); \
                 if ((accumulator).IsLogEnabled) { \
-                    LOG_LOG_S(*TlsActivationContext, mPriorityAcc, mComponentAcc, (TString)logStringBuilderAcc2); \
+                    YDB_LOG_COMP(mPriorityAcc, mComponentAcc, (TString)logStringBuilderAcc2); \
                 } \
             } else { \
                 if ((accumulator).IsLogEnabled) { \
-                    LOG_LOG_S(*TlsActivationContext, priority, (component), stream); \
+                    YDB_LOG_COMP(priority, (component), stream); \
                 } \
             } \
         } while (0)
 #else
     #define A_LOG_LOG_S_IMPL(accumulator, priority, component, stream) \
         do { \
-            LOG_LOG_S(*TlsActivationContext, priority, component, stream); \
+            YDB_LOG_COMP(priority, component, stream); \
         } while (0)
 #endif
 

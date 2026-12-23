@@ -1,7 +1,10 @@
 #pragma once
 
+#include <ydb/core/persqueue/common/logging.h>
+#include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/protos/pqconfig.pb.h>
+#include <ydb/core/protos/pqdata_transaction.pb.h>
 #include <ydb/core/protos/msgbus_kv.pb.h>
 #include <ydb/core/protos/tx.pb.h>
 #include <ydb/core/tx/tx_processing.h>
@@ -16,8 +19,11 @@
 
 namespace NKikimr::NPQ {
 
-struct TDistributedTransaction {
-    TDistributedTransaction() = default;
+struct TDistributedTransaction : TLogPrefix {
+    TDistributedTransaction()
+        : TLogPrefix(NKikimrServices::PQ_TX)
+    {
+    }
     explicit TDistributedTransaction(const NKikimrPQ::TTransaction& tx);
 
     void OnProposeTransaction(const NKikimrPQ::TEvProposeTransaction& event,
@@ -37,7 +43,7 @@ struct TDistributedTransaction {
     void OnReadSetAck(ui64 tabletId);
     void OnTxDone(const TEvPQ::TEvTxDone& event);
 
-    void SendPlanStepAcksAfterCompletion(const TActorId& sender, std::unique_ptr<TEvTxProcessing::TEvPlanStep>&& event);
+    bool GetSkipSrcIdInfo() const;
 
     using EDecision = NKikimrTx::TReadSetData::EDecision;
     using EState = NKikimrPQ::TTransaction::EState;
@@ -98,7 +104,7 @@ struct TDistributedTransaction {
     template<class E>
     void OnPartitionResult(const E& event, TMaybe<EDecision> decision);
 
-    TString LogPrefix() const;
+    TStructuredMessage LogPrefix() const override;
 
     THashMap<ui64, TVector<NKikimrTx::TEvReadSet>> OutputMsgs;
 
@@ -127,9 +133,6 @@ struct TDistributedTransaction {
     NWilson::TTraceId GetExecuteSpanTraceId();
 
     TMaybe<NKikimrPQ::TError> Error;
-
-    TActorId PlanStepSender;
-    std::unique_ptr<TEvTxProcessing::TEvPlanStep> PlanStepEvent;
 
 private:
     NWilson::TSpan CreateSpan(const char* name, ui64 tabletId);

@@ -65,6 +65,21 @@ SELECT * FROM test;
 
 Префикс не добавляется, если имя таблицы указано как абсолютный путь (начинается с /).
 
+### RelativePathPrefix {#relative-path-prefix}
+
+| Тип значения | По умолчанию |
+| --- | --- |
+| Строка | — |
+
+Задаёт префикс путей схемных объектов относительно корня базы данных. Значение `RelativePathPrefix` должно быть строковым литералом и не должно начинаться с `/`. Прагму можно указать только один раз, только на верхнем уровне и только до SQL-операторов. Её нельзя использовать вместе с `TablePathPrefix`. Прагма применяется только к относительным путям схемных объектов в SQL-запросе; абсолютные пути не изменяются.
+
+```yql
+PRAGMA RelativePathPrefix = "folder";
+SELECT * FROM test;
+```
+
+{% if feature_bulk_tables and backend_name != "YDB" %}
+
 ### UseTablePrefixForEach {#use-table-prefix-for-each}
 
 | Тип значения | По умолчанию |
@@ -72,6 +87,12 @@ SELECT * FROM test;
 | Флаг | false |
 
 `EACH` использует [TablePathPrefix](#table-path-prefix) для каждого элемента списка.
+
+{% else %}
+
+<a id="use-table-prefix-for-each"></a>
+
+{% endif %}
 
 ### Warning {#warning}
 
@@ -269,6 +290,31 @@ UnicodeLiterals является [scoped](#pragmascope) настройкой.
 При включенном режиме для строковых литералов без суффиксов вида "foo"/'bar'/@@multiline@@ будет генерироваться предупреждение. Его можно подавить, если явно выбрать суффикс `s` для типа `String`, либо `u` для типа `Utf8`.
 WarnUntypedStringLiterals является [scoped](#pragmascope) настройкой.
 
+{% if backend_name != "YDB" %}
+
+### RuntimeLogLevel {#runtime-log-level}
+
+| Тип значения | По умолчанию | Статическая /<br/>динамическая |
+| --- | --- | --- |
+| Строка, одно из `Trace`, `Debug`, `Info`, `Notice`, `Warn`, `Error`, `Fatal` | `Info` | Статическая |
+
+Позволяет поменять уровень логирования вычислений (например, для UDF) во время выполнения запроса или на этапе декларации сигнатуры UDF.
+
+{% endif %}
+
+### SimplePg
+
+`SimplePg`/`DisableSimplePg`
+
+| Тип значения | По умолчанию |
+| --- | --- |
+| Флаг | false |
+
+При включенном режиме в глобальное пространство функций импортируются все функции из модуля [SimplePg](../udf/list/simple_pg.md).
+При выключенном режиме для вызова этих функций требуется префикс `SimplePg::`.
+
+`SimplePg` является [scoped](#pragmascope) настройкой.
+
 ### AllowDotInAlias
 
 | Тип значения | По умолчанию |
@@ -301,7 +347,7 @@ WarnUntypedStringLiterals является [scoped](#pragmascope) настрой
 | --- | --- |
 | Положительное число | 5 |
 
-Увеличение лимита на число размерностей [GROUP BY](select/group-by.md#rollup-cube-group-sets).
+Увеличение лимита на число размерностей [GROUP BY](select/group-by.md#rollup).
 
 Использовать нужно аккуратно, так как вычислительная сложность запроса растет экспоненциально по отношению к числу размерностей.
 
@@ -382,6 +428,7 @@ WarnUntypedStringLiterals является [scoped](#pragmascope) настрой
 | Один или два аргумента - имя файла и опциональный URL | — | Статическая |
 
 Интерпретировать указанный приложенный файл как библиотеку, из которой можно делать [IMPORT](export_import.md). Тип синтаксиса библиотеки определяется по расширению файла:
+
 * `.sql` для YQL диалекта SQL <span style="color: green;">(рекомендуется)</span>;
 * `.yql` для [s-expressions](/docs/s_expressions).
 
@@ -472,7 +519,7 @@ SELECT $foo;
 | ------- | ---------------------- |
 | on | Cтоимостный оптимизатор выключен для текущего запроса |
 | off | Cтоимостный оптимизатор выключен для текущего запроса |
-| auto | Cтоимостный оптимизатор работает в соотвествии с текущем уровнем [CostBasedOptimizationLevel](#costbasedoptimizationlevel) |
+| auto | Cтоимостный оптимизатор работает в соответствии с текущем уровнем [CostBasedOptimizationLevel](#costbasedoptimizationlevel) |
 
 ### `ydb.CostBasedOptimizationLevel` {#costbasedoptimizationlevel}
 
@@ -492,7 +539,8 @@ SELECT $foo;
 
 ### `ydb.OptimizerHints` {#optimizerhints}
 
-Значение прагмы описано в [отдельном разделе](../../../dev/query-hints.md).
+Значение прагмы описано в [отдельном разделе](../../../dev/optimization/hints.md).
+
 {% if tech %}
 
 ### `kikimr.IsolationLevel`
@@ -546,5 +594,14 @@ SELECT $foo;
 | Флаг | false |
 
 Получение диагностической информации от YQL в виде дополнительного результата запроса.
+
+{% if backend_name != "YDB" %}
+
+### `DebugPositions`
+
+Отключение дедубликации вычисления выражений, которые могут приводить к ошибкам (`Ensure`/`Unwrap` или вызов UDF).
+Это может привести к замедлению запроса ценой увеличения точности позиции, которая будет привязана к runtime ошибке.
+
+{% endif %}
 
 {% endif %}

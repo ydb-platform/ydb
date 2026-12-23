@@ -2,7 +2,7 @@
 
 LIBRARY()
 
-VERSION(1.54.3)
+VERSION(1.63.2)
 
 LICENSE(BSD-3-Clause)
 
@@ -15,8 +15,7 @@ PEERDIR(
 ADDINCL(
     ${ARCADIA_BUILD_ROOT}/contrib/libs/grpc
     contrib/libs/grpc
-    contrib/libs/grpc/src/core/ext/upb-generated
-    contrib/libs/grpc/src/core/ext/upbdefs-generated
+    contrib/libs/grpc/src/core/ext/upb-gen
     contrib/libs/grpc/third_party/upb
     contrib/restricted/google/utf8_range
 )
@@ -25,8 +24,6 @@ NO_COMPILER_WARNINGS()
 
 NO_RUNTIME()
 
-SRCDIR(contrib/libs/grpc)
-
 IF (OS_LINUX OR OS_DARWIN)
     CFLAGS(
         -DGRPC_POSIX_FORK_ALLOW_PTHREAD_ATFORK=1
@@ -34,25 +31,56 @@ IF (OS_LINUX OR OS_DARWIN)
 ENDIF()
 
 SRCS(
-    src/core/ext/upb-generated/google/protobuf/descriptor.upb.c
-    src/core/ext/upbdefs-generated/google/protobuf/descriptor.upbdefs.c
-    third_party/upb/upb/arena.c
-    third_party/upb/upb/array.c
-    third_party/upb/upb/decode.c
-    third_party/upb/upb/decode_fast.c
-    third_party/upb/upb/def.c
-    third_party/upb/upb/encode.c
-    third_party/upb/upb/extension_registry.c
-    third_party/upb/upb/json_decode.c
-    third_party/upb/upb/json_encode.c
-    third_party/upb/upb/map.c
-    third_party/upb/upb/mini_table.c
-    third_party/upb/upb/msg.c
-    third_party/upb/upb/reflection.c
-    third_party/upb/upb/status.c
-    third_party/upb/upb/table.c
-    third_party/upb/upb/text_encode.c
-    third_party/upb/upb/upb.c
+    upb/base/status.c
+    upb/hash/common.c
+    upb/json/decode.c
+    upb/json/encode.c
+    upb/lex/atoi.c
+    upb/lex/round_trip.c
+    upb/lex/strtod.c
+    upb/lex/unicode.c
+    upb/mem/alloc.c
+    upb/mem/arena.c
+    upb/message/accessors.c
+    upb/message/array.c
+    upb/message/compat.c
+    upb/message/copy.c
+    upb/message/internal/extension.c
+    upb/message/internal/message.c
+    upb/message/map.c
+    upb/message/map_sorter.c
+    upb/message/message.c
+    upb/mini_descriptor/build_enum.c
+    upb/mini_descriptor/decode.c
+    upb/mini_descriptor/internal/base92.c
+    upb/mini_descriptor/internal/encode.c
+    upb/mini_descriptor/link.c
+    upb/mini_table/extension_registry.c
+    upb/mini_table/internal/message.c
+    upb/mini_table/message.c
+    upb/reflection/def_pool.c
+    upb/reflection/def_type.c
+    upb/reflection/desc_state.c
+    upb/reflection/enum_def.c
+    upb/reflection/enum_reserved_range.c
+    upb/reflection/enum_value_def.c
+    upb/reflection/extension_range.c
+    upb/reflection/field_def.c
+    upb/reflection/file_def.c
+    upb/reflection/internal/def_builder.c
+    upb/reflection/internal/strdup2.c
+    upb/reflection/message.c
+    upb/reflection/message_def.c
+    upb/reflection/message_reserved_range.c
+    upb/reflection/method_def.c
+    upb/reflection/oneof_def.c
+    upb/reflection/service_def.c
+    upb/text/encode.c
+    upb/wire/decode.c
+    upb/wire/encode.c
+    upb/wire/eps_copy_input_stream.c
+    upb/wire/internal/decode_fast.c
+    upb/wire/reader.c
 )
 
 END()

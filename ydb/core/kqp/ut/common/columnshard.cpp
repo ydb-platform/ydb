@@ -16,6 +16,12 @@ namespace NKqp {
 
     TTestHelper::TTestHelper(const TKikimrSettings& settings) {
         TKikimrSettings kikimrSettings(settings);
+        if (!kikimrSettings.FeatureFlags.HasDisableOldSecretCreation()) {
+            kikimrSettings.FeatureFlags.SetDisableOldSecretCreation(false);
+        }
+        if (!kikimrSettings.FeatureFlags.HasDisableOldSecrets()) {
+            kikimrSettings.FeatureFlags.SetDisableOldSecrets(false);
+        }
         if (!kikimrSettings.FeatureFlags.HasEnableTieringInColumnShard()) {
             kikimrSettings.SetEnableTieringInColumnShard(true);
         }
@@ -174,6 +180,9 @@ namespace NKqp {
         if (!NullableFlag) {
             str << " NOT NULL";
         }
+        if (DictionaryEncodingFlag) {
+            str << " ENCODING(DICT)";
+        }
         if (ColumnCompression) {
             str << " COMPRESSION(";
             bool haveSome = false;
@@ -278,7 +287,7 @@ namespace NKqp {
         case NScheme::NTypeIds::Timestamp:
             return arrow::field(name, arrow::timestamp(arrow::TimeUnit::TimeUnit::MICRO), nullable);
         case NScheme::NTypeIds::Interval:
-            return arrow::field(name, arrow::duration(arrow::TimeUnit::TimeUnit::MICRO), nullable);
+            return arrow::field(name, arrow::int64(), nullable);
         case NScheme::NTypeIds::Date32:
             return arrow::field(name, arrow::int32(), nullable);
         case NScheme::NTypeIds::Datetime64:
@@ -287,7 +296,10 @@ namespace NKqp {
             return arrow::field(name, arrow::int64(), nullable);
         case NScheme::NTypeIds::JsonDocument:
             return arrow::field(name, arrow::binary(), nullable);
+        case NScheme::NTypeIds::DyNumber:
+            return arrow::field(name, arrow::binary(), nullable);
         case NScheme::NTypeIds::Decimal:
+        case NScheme::NTypeIds::Uuid:
             return arrow::field(name, std::make_shared<arrow::FixedSizeBinaryType>(NScheme::FSB_SIZE), nullable);
         case NScheme::NTypeIds::Pg:
             switch (NPg::PgTypeIdFromTypeDesc(typeInfo.GetPgTypeDesc())) {
@@ -319,6 +331,14 @@ namespace NKqp {
 
     TString TTestHelper::TColumnTableStore::GetObjectType() const {
         return "TABLESTORE";
+    }
+
+    void CompactColumnTable(TKikimrRunner& kikimr, const TString& tablePath, const TDuration timeout) {
+        const auto result = kikimr.GetQueryClient()
+                                .ExecuteQuery("ALTER TABLE `" + tablePath + "` COMPACT;", NYdb::NQuery::TTxControl::NoTx(),
+                                    NYdb::NQuery::TExecuteQuerySettings().ClientTimeout(timeout))
+                                .GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), tablePath << ": " << result.GetIssues().ToString());
     }
 
 }

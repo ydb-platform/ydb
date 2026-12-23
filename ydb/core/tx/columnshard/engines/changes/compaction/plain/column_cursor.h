@@ -21,7 +21,9 @@ private:
 
 public:
     ~TPortionColumnCursor() {
-        AFL_VERIFY(!RecordIndexStart)("start", RecordIndexStart)("finish", RecordIndexFinish);
+        YDB_LOG_VERIFY(!RecordIndexStart,
+            {"start", RecordIndexStart},
+            {"finish", RecordIndexFinish});
     }
 
     bool Next(const ui32 portionRecordIdx, TMergedColumn& column);
@@ -29,14 +31,16 @@ public:
     bool Fetch(TMergedColumn& column);
 
     TPortionColumnCursor(const std::shared_ptr<NArrow::NAccessor::IChunkedArray>& columnChunks)
-        : BlobChunks(columnChunks) {
-        AFL_VERIFY(BlobChunks);
+        : BlobChunks(columnChunks)
+    {
+        YDB_LOG_VERIFY(BlobChunks);
     }
 
     TPortionColumnCursor(const std::shared_ptr<arrow::DataType>& dataType, const std::shared_ptr<arrow::Scalar>& defaultValue)
         : DataType(dataType)
-        , DefaultValue(defaultValue) {
-        AFL_VERIFY(DataType);
+        , DefaultValue(defaultValue)
+    {
+        YDB_LOG_VERIFY(DataType);
     }
 };
 

@@ -3,14 +3,20 @@
 #include "defs.h"
 #include "events.h"
 #include <ydb/core/protos/statestorage.pb.h>
-#include <ydb/core/protos/config.pb.h>
 #include <ydb/core/util/numerical_maybe.h>
 #include <ydb/library/actors/interconnect/event_filter.h>
 #include <util/stream/str.h>
 #include <util/generic/list.h>
 #include <util/generic/map.h>
+#include <util/generic/strbuf.h>
+
+namespace NKikimrConfig {
+    class TStateStorageConfig;
+}
 
 namespace NKikimr {
+
+struct TPathId;
 
 struct TEvStateStorage {
     enum EEv {
@@ -82,6 +88,7 @@ struct TEvStateStorage {
         };
 
         ESigWaitMode SigWaitMode;
+        bool WaitForAllRingGroups = false;
 
         TProxyOptions(ESigWaitMode sigWaitMode = SigNone)
             : SigWaitMode(sigWaitMode)
@@ -89,8 +96,8 @@ struct TEvStateStorage {
 
         TString ToString() const {
             switch (SigWaitMode) {
-            case SigNone: return "SigNone";
-            case SigAsync: return "SigAsync";
+            case SigNone: return WaitForAllRingGroups ? "SigNone WaitForAllRingGroups" : "SigNone";
+            case SigAsync: return WaitForAllRingGroups ? "SigAsync WaitForAllRingGroups" : "SigAsync";
             case SigSync: return "SigSync";
             default: return "Unknown";
             }
@@ -351,6 +358,9 @@ struct TEvStateStorage {
         const ui64 LockedFor;
         const TSignature Signature;
         TVector<TFollowerInfo> Followers;
+        // Cluster-state version of this request's immutable StateStorage configuration; zero means unknown.
+        ui64 ClusterStateGeneration = 0;
+        ui64 ClusterStateGuid = 0;
 
         TEvInfo(NKikimrProto::EReplyStatus status, ui64 tabletId, ui64 cookie, const TActorId &leader, const TActorId &leaderTablet, ui32 gen, ui32 step, bool locked, ui64 lockedFor, const TSignature &sig, TVector<TFollowerInfo>&& followers)
             : Status(status)
@@ -571,7 +581,6 @@ struct TStateStorageInfo : public TThrRefBase {
         bool UseRingSpecificNodeSelection;
         TVector<TActorId> Replicas;
 
-        TActorId SelectReplica(ui32 hash) const;
         ui32 ContentHash() const;
     };
 
@@ -581,9 +590,13 @@ struct TStateStorageInfo : public TThrRefBase {
         ui32 NToSelect = 0;
         TBridgePileId BridgePileId;
         TVector<TRing> Rings;
+        bool UseRingIndexForNodeSelection = false;
+
+        TActorId SelectReplica(ui32 ringIdx, ui64 key, ui32 legacyHash) const;
 
         TString ToString() const;
-        bool SameConfiguration(const TStateStorageInfo::TRingGroup& rg);
+        bool SameSelectionParameters(const TRingGroup& rg) const;
+        bool SameConfiguration(const TStateStorageInfo::TRingGroup& rg) const;
     };
 
     TVector<TRingGroup> RingGroups;
@@ -624,6 +637,9 @@ enum class EBoardLookupMode {
     SecondNonEmptyDoubleTime,
     MajorityDoubleTime,
     Subscription,
+    // Require two nonempty replies, collecting all available replicas before
+    // returning. A slow replica may delay the result by at most one second.
+    SecondWithAllReplies,
 };
 
 struct TBoardRetrySettings {
@@ -631,10 +647,13 @@ struct TBoardRetrySettings {
     TDuration MaxDelayMs = TDuration::MilliSeconds(5000);
 };
 
-TIntrusivePtr<TStateStorageInfo> BuildStateStorageInfo(const NKikimrConfig::TDomainsConfig::TStateStorage& config);
-TIntrusivePtr<TStateStorageInfo> BuildStateStorageBoardInfo(const NKikimrConfig::TDomainsConfig::TStateStorage& config);
-TIntrusivePtr<TStateStorageInfo> BuildSchemeBoardInfo(const NKikimrConfig::TDomainsConfig::TStateStorage& config);
-void BuildStateStorageInfos(const NKikimrConfig::TDomainsConfig::TStateStorage& config,
+ui64 GetSchemeBoardSelectionKey(TStringBuf path);
+ui64 GetSchemeBoardSelectionKey(const TPathId& pathId);
+
+TIntrusivePtr<TStateStorageInfo> BuildStateStorageInfo(const NKikimrConfig::TStateStorageConfig& config);
+TIntrusivePtr<TStateStorageInfo> BuildStateStorageBoardInfo(const NKikimrConfig::TStateStorageConfig& config);
+TIntrusivePtr<TStateStorageInfo> BuildSchemeBoardInfo(const NKikimrConfig::TStateStorageConfig& config);
+void BuildStateStorageInfos(const NKikimrConfig::TStateStorageConfig& config,
     TIntrusivePtr<TStateStorageInfo> &stateStorageInfo,
     TIntrusivePtr<TStateStorageInfo> &boardInfo,
     TIntrusivePtr<TStateStorageInfo> &schemeBoardInfo);

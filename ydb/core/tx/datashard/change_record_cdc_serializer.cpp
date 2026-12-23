@@ -2,12 +2,17 @@
 #include "change_record.h"
 #include "type_serialization.h"
 
+#include <ydb/core/change_exchange/visitor.h>
+#include <ydb/core/io_formats/json/json.h>
+#include <ydb/core/io_formats/json/json_number_tokens.h>
 #include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/scheme/scheme_type_info.h>
+#include <ydb/library/aclib/user_context.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
+#include <ydb/public/api/protos/draft/persqueue_common.pb.h>
 #include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <yql/essentials/types/binary_json/read.h>
 #include <yql/essentials/types/uuid/uuid.h>
@@ -17,11 +22,18 @@
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/json/yson/json2yson.h>
 #include <library/cpp/string_utils/base64/base64.h>
+#include <library/cpp/streams/zstd/zstd.h>
 
+#include <util/charset/utf8.h>
+#include <util/generic/hash.h>
 #include <util/stream/str.h>
 #include <util/string/printf.h>
 
+#include <cmath>
+
 namespace NKikimr::NDataShard {
+
+constexpr int DEFAULT_ZSTD_COMPRESSION_LEVEL = 3;
 
 class TBaseSerializer: public IChangeRecordSerializer {
     static NKikimrPQClient::TDataChunk MakeDataChunk() {
@@ -39,7 +51,11 @@ class TBaseSerializer: public IChangeRecordSerializer {
     void SerializeSchemaChange(TCmdWrite& cmd, const TChangeRecord& record) {
         auto data = MakeDataChunk();
         FillDataChunk(data, record);
-        cmd.SetData(data.SerializeAsString());
+
+        auto& schemaChange = *cmd.MutableSchemaChange();
+        schemaChange.SetStep(record.GetStep());
+        schemaChange.SetTxId(record.GetTxId());
+        schemaChange.SetData(data.SerializeAsString());
     }
 
     void SerializeHeartbeat(TCmdWrite& cmd, const TChangeRecord& record) {
@@ -65,8 +81,14 @@ public:
         cmd.SetCreateTimeMS(record.GetApproximateCreationDateTime().MilliSeconds());
         switch (record.GetKind()) {
         case TChangeRecord::EKind::CdcDataChange:
+            if (Opts.WriteRowKeys) {
+                cmd.SetChoosePartitionKey(TSerializedCellVec::Serialize(record.GetKey()));
+            }
+            return SerializeDataChange(cmd, record);
+        case TChangeRecord::EKind::CdcChecksumResult:
             return SerializeDataChange(cmd, record);
         case TChangeRecord::EKind::CdcSchemaChange:
+        case TChangeRecord::EKind::CdcChecksumCheckpoint:
             return SerializeSchemaChange(cmd, record);
         case TChangeRecord::EKind::CdcHeartbeat:
             return SerializeHeartbeat(cmd, record);
@@ -101,30 +123,50 @@ public:
 class TJsonSerializer: public TBaseSerializer {
     friend class TChangeRecord; // used in GetPartitionKey()
 
-    static NJson::TJsonWriterConfig DefaultJsonConfig() {
-        constexpr ui32 doubleNDigits = std::numeric_limits<double>::max_digits10;
-        constexpr ui32 floatNDigits = std::numeric_limits<float>::max_digits10;
-        constexpr EFloatToStringMode floatMode = EFloatToStringMode::PREC_NDIGITS;
-        return NJson::TJsonWriterConfig {
-            .DoubleNDigits = doubleNDigits,
-            .FloatNDigits = floatNDigits,
-            .FloatToStringMode = floatMode,
-            .ValidateUtf8 = false,
-            .WriteNanAsString = true,
-        };
-    }
-
 protected:
-    static auto ParseBody(const TString& protoBody) {
-        NKikimrChangeExchange::TDataChange body;
-        Y_ENSURE(body.ParseFromArray(protoBody.data(), protoBody.size()));
-        return body;
-    }
+    struct TRawJsonNodes {
+        struct TJsonCell {
+            TCell Source;
+            const TString* SharedText = nullptr;
+
+            void Write(NJson::TJsonWriter& writer) const {
+                if (SharedText) {
+                    writer.UnsafeWrite(*SharedText);
+                } else {
+                    NFormats::TJsonNumberTokens::WriteDocument(writer, Source.AsBuf());
+                }
+            }
+        };
+
+        void Add(ui32 tag, const TCell& cell, NJson::TJsonValue& node) {
+            auto& current = ByNode[&node];
+            current.Source = cell;
+            auto& previous = ByColumn[tag];
+            if (previous && previous->Source.AsBuf() == cell.AsBuf()) {
+                if (!previous->SharedText) {
+                    node = NFormats::CompactJsonPreservingNumbers(cell.AsBuf());
+                    previous->SharedText = &node.GetString();
+                }
+                current.SharedText = previous->SharedText;
+            }
+            previous = &current;
+        }
+
+        // The record owns non-inline cell bytes. Map nodes stay in place until
+        // the record is written, including the node owning a shared compact string.
+        THashMap<const NJson::TJsonValue*, TJsonCell> ByNode;
+        THashMap<ui32, TJsonCell*> ByColumn;
+    };
 
     static NJson::TJsonValue StringToJson(TStringBuf in) {
         NJson::TJsonValue result;
-        Y_ENSURE(NJson::ReadJsonTree(in, &result));
+        NJson::TParserCallbacks parser(result);
+        Y_ENSURE(NFormats::ReadJsonWithFullPrecision(in, parser));
         return result;
+    }
+
+    static NJson::TJsonValue BinaryJsonToJson(TStringBuf in) {
+        return StringToJson(NBinaryJson::SerializeToJson(in, NFormats::DefaultJsonWriterConfig()));
     }
 
     static NJson::TJsonValue YsonToJson(TStringBuf in) {
@@ -197,7 +239,7 @@ protected:
         case NScheme::NTypeIds::Json:
             return StringToJson(cell.AsBuf());
         case NScheme::NTypeIds::JsonDocument:
-            return StringToJson(NBinaryJson::SerializeToJson(cell.AsBuf()));
+            return BinaryJsonToJson(cell.AsBuf());
         case NScheme::NTypeIds::Yson:
             return YsonToJson(cell.AsBuf());
         case NScheme::NTypeIds::Pg:
@@ -228,22 +270,72 @@ protected:
         }
     }
 
+    static bool IsStrictUtf8(TStringBuf value) {
+        const auto* current = reinterpret_cast<const unsigned char*>(value.data());
+        const auto* end = current + value.size();
+        while (current != end) {
+            wchar32 rune;
+            if (ReadUTF8CharAndAdvance<StrictUTF8::Yes>(rune, current, end) != RECODE_OK) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    static bool HasValidJsonStrings(const NJson::TJsonValue& value) {
+        if (value.IsString()) {
+            return IsStrictUtf8(value.GetString());
+        }
+
+        if (value.IsArray()) {
+            for (const auto& item : value.GetArray()) {
+                if (!HasValidJsonStrings(item)) {
+                    return false;
+                }
+            }
+        } else if (value.IsMap()) {
+            for (const auto& [key, item] : value.GetMap()) {
+                if (!IsStrictUtf8(key) || !HasValidJsonStrings(item)) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
     static void SerializeJsonValue(TUserTable::TCPtr schema, NJson::TJsonValue& value,
-        const NKikimrChangeExchange::TDataChange::TSerializedCells& in)
+        const NKikimrChangeExchange::TDataChange::TSerializedCells& in,
+        NJson::TJsonValue* ysonValues = nullptr, TRawJsonNodes* rawJson = nullptr)
     {
-        TSerializedCellVec cells;
-        Y_ENSURE(TSerializedCellVec::TryParse(in.GetData(), cells));
-        Y_ENSURE(in.TagsSize() == cells.GetCells().size());
+        TVector<TCell> cells;
+        Y_ENSURE(TSerializedCellVec::TryParseCells(in.GetData(), cells));
+        Y_ENSURE(in.TagsSize() == cells.size());
 
         for (ui32 i = 0; i < in.TagsSize(); ++i) {
             const auto tag = in.GetTags(i);
-            const auto& cell = cells.GetCells().at(i);
+            const auto& cell = cells[i];
 
             auto it = schema->Columns.find(tag);
             Y_ENSURE(it != schema->Columns.end());
 
             const auto& column = it->second;
-            value.InsertValue(column.Name, ToJson(cell, column.Type));
+            if (rawJson && column.Type.GetTypeId() == NScheme::NTypeIds::Json && !cell.IsNull()) {
+                rawJson->Add(tag, cell, value[column.Name]);
+                continue;
+            }
+
+            auto projection = ToJson(cell, column.Type);
+            if (ysonValues && column.Type.GetTypeId() == NScheme::NTypeIds::Yson && !cell.IsNull()) {
+                (*ysonValues)[column.Name] = Base64Encode(cell.AsBuf());
+                // YSON strings and map keys may contain arbitrary bytes. Keep
+                // those bytes in metadata without producing invalid JSON.
+                if (!HasValidJsonStrings(projection)) {
+                    projection.SetType(NJson::JSON_NULL);
+                }
+            }
+            value.InsertValue(column.Name, std::move(projection));
         }
     }
 
@@ -260,24 +352,75 @@ protected:
         }
     }
 
-    TString JsonToString(const NJson::TJsonValue& json) const {
+    static void WriteJson(NJson::TJsonWriter& writer, const NJson::TJsonValue& value, const TRawJsonNodes& rawJson) {
+        if (const auto* cell = rawJson.ByNode.FindPtr(&value)) {
+            cell->Write(writer);
+        } else if (value.IsMap()) {
+            writer.OpenMap();
+            for (const auto& [key, item] : value.GetMap()) {
+                writer.WriteKey(key);
+                WriteJson(writer, item, rawJson);
+            }
+            writer.CloseMap();
+        } else if (value.IsArray()) {
+            writer.OpenArray();
+            for (const auto& item : value.GetArray()) {
+                WriteJson(writer, item, rawJson);
+            }
+            writer.CloseArray();
+        } else if (value.GetType() == NJson::JSON_DOUBLE && value.GetDouble() == 0.0 && std::signbit(value.GetDouble())) {
+            // Integer parsing of "-0" loses its sign during replication.
+            writer.UnsafeWrite("-0.0");
+        } else {
+            writer.Write(value);
+        }
+    }
+
+    TString JsonToString(const NJson::TJsonValue& json, const TRawJsonNodes& rawJson = {}) const {
         TStringStream str;
-        NJson::WriteJson(&str, &json, JsonConfig);
+        NJson::TJsonWriter writer(&str, JsonConfig, true);
+        WriteJson(writer, json, rawJson);
+        writer.Flush();
         return str.Str();
+    }
+
+    void SetJsonData(NKikimrPQClient::TDataChunk& data, TString json) const {
+        switch (Opts.Compression) {
+        case NKikimrSchemeOp::ECdcStreamCompressionNone:
+            data.SetData(std::move(json));
+            break;
+        case NKikimrSchemeOp::ECdcStreamCompressionZstd: {
+            TString compressed;
+            TStringOutput output(compressed);
+            TZstdCompress compressor(&output, Opts.CompressionLevel ? Opts.CompressionLevel : DEFAULT_ZSTD_COMPRESSION_LEVEL);
+            compressor.Write(json.data(), json.size());
+            compressor.Finish();
+            data.SetCodec(NPersQueueCommon::ZSTD);
+            data.SetData(std::move(compressed));
+            break;
+        }
+        default:
+            Y_ENSURE(false, "Unsupported changefeed compression");
+        }
     }
 
     void FillDataChunk(NKikimrPQClient::TDataChunk& data, const TChangeRecord& record) override {
         NJson::TJsonValue json;
-        SerializeToJson(json, record);
-        data.SetData(JsonToString(json));
+        TRawJsonNodes rawJson;
+        SerializeToJson(json, record, rawJson);
+        if (record.GetKind() == TChangeRecord::EKind::CdcHeartbeat) {
+            data.SetData(JsonToString(json, rawJson));
+        } else {
+            SetJsonData(data, JsonToString(json, rawJson));
+        }
     }
 
-    virtual void SerializeToJson(NJson::TJsonValue& json, const TChangeRecord& record) = 0;
+    virtual void SerializeToJson(NJson::TJsonValue& json, const TChangeRecord& record, TRawJsonNodes& rawJson) = 0;
 
 public:
     explicit TJsonSerializer(const TChangeRecordSerializerOpts& opts)
         : TBaseSerializer(opts)
-        , JsonConfig(DefaultJsonConfig())
+        , JsonConfig(NFormats::DefaultJsonWriterConfig())
     {}
 
     void Serialize(TCmdWrite& cmd, const TChangeRecord& record) override {
@@ -289,7 +432,11 @@ public:
 
     TString DebugString(const TChangeRecord& record) override {
         NJson::TJsonValue json;
-        SerializeToJson(json, record);
+        // Debug output may be generated before persistence. Parsing a copy keeps
+        // the original serialized body available for the database write.
+        TChangeRecord copy = record;
+        TRawJsonNodes rawJson;
+        SerializeToJson(json, copy, rawJson);
 
         if (record.GetLockId()) {
             json["lock"]["id"] = record.GetLockId();
@@ -298,7 +445,7 @@ public:
             json["order"] = record.GetOrder();
         }
 
-        return JsonToString(json);
+        return JsonToString(json, rawJson);
     }
 
 protected:
@@ -307,10 +454,23 @@ protected:
 }; // TJsonSerializer
 
 class TYdbJsonSerializer: public TJsonSerializer {
+    static void SerializeYdbJsonValue(TUserTable::TCPtr schema, NJson::TJsonValue& json, TStringBuf section,
+        const NKikimrChangeExchange::TDataChange::TSerializedCells& in, TRawJsonNodes* rawJson)
+    {
+        NJson::TJsonValue ysonValues;
+        SerializeJsonValue(schema, json[section], in, &ysonValues, rawJson);
+        if (ysonValues.IsDefined()) {
+            // Keep the legacy JSON representation for existing CDC consumers.
+            // Its projection loses YSON attributes and types; replication uses
+            // these exact bytes instead. SQL NULL has no entry, unlike YSON #.
+            json["yson"][section] = std::move(ysonValues);
+        }
+    }
+
 protected:
-    void SerializeDataChange(NJson::TJsonValue& json, const TChangeRecord& record) {
+    void SerializeDataChange(NJson::TJsonValue& json, const TChangeRecord& record, TRawJsonNodes* rawJson) {
         Y_ENSURE(record.GetSchema());
-        const auto body = ParseBody(record.GetBody());
+        const auto& body = record.GetDataChange();
 
         if (record.GetKind() == TChangeRecord::EKind::CdcDataChange) {
             SerializeJsonKey(record.GetSchema(), json["key"], body.GetKey());
@@ -320,11 +480,21 @@ protected:
         }
 
         if (body.HasOldImage()) {
-            SerializeJsonValue(record.GetSchema(), json["oldImage"], body.GetOldImage());
+            SerializeYdbJsonValue(record.GetSchema(), json, "oldImage", body.GetOldImage(), rawJson);
         }
 
         if (body.HasNewImage()) {
-            SerializeJsonValue(record.GetSchema(), json["newImage"], body.GetNewImage());
+            SerializeYdbJsonValue(record.GetSchema(), json, "newImage", body.GetNewImage(), rawJson);
+        }
+
+        auto userCtx = record.GetUserCtx();
+        if (userCtx != nullptr) {
+            if (Opts.UserSIDs && !userCtx->GetUserSID().empty() ) {
+                json["user"] = userCtx->GetUserSID();
+            }
+            if (Opts.TraceIds && userCtx->GetUserTraceId()) {
+                json["traceId"] = userCtx->GetUserTraceId().GetHexTraceId();
+            }
         }
 
         const auto hasAnyImage = body.HasOldImage() || body.HasNewImage();
@@ -332,13 +502,13 @@ protected:
         case NKikimrChangeExchange::TDataChange::kUpsert:
             json["update"].SetType(NJson::JSON_MAP);
             if (!hasAnyImage) {
-                SerializeJsonValue(record.GetSchema(), json["update"], body.GetUpsert());
+                SerializeYdbJsonValue(record.GetSchema(), json, "update", body.GetUpsert(), rawJson);
             }
             break;
         case NKikimrChangeExchange::TDataChange::kReset:
             json["reset"].SetType(NJson::JSON_MAP);
             if (!hasAnyImage) {
-                SerializeJsonValue(record.GetSchema(), json["reset"], body.GetReset());
+                SerializeYdbJsonValue(record.GetSchema(), json, "reset", body.GetReset(), rawJson);
             }
             break;
         case NKikimrChangeExchange::TDataChange::kErase:
@@ -361,28 +531,128 @@ protected:
         Y_ENSURE(record.GetSchema());
         auto schema = record.GetSchema();
 
+        NKikimrSchemeOp::TTableDescription fullSchema;
+        schema->GetSchema(fullSchema);
+
         for (const auto tag : schema->KeyColumnIds) {
             auto it = schema->Columns.find(tag);
             Y_ENSURE(it != schema->Columns.end());
-            table["primaryKeyColumnNames"] = it->second.Name;
+            table["primaryKeyColumnNames"].AppendValue(it->second.Name);
         }
 
         for (const auto& [tag, column] : schema->Columns) {
-            table["columns"][column.Name] = NScheme::TypeName(column.Type, column.TypeMod);
+            if (column.IsBuildInProgress) {
+                continue;
+            }
+            table["columns"][column.Name]["type"] = NScheme::TypeName(column.Type, column.TypeMod);
+            if (const auto family = schema->Families.find(column.Family); family != schema->Families.end()) {
+                table["columns"][column.Name]["family"] = family->second.GetName();
+            } else {
+                Y_ENSURE(column.Family == 0, "Unknown column family: " << column.Family);
+                table["columns"][column.Name]["family"] = "default";
+            }
+        }
+
+        auto& families = table["columnFamilies"];
+        families.SetType(NJson::JSON_MAP);
+        if (!schema->Families.contains(0)) {
+            families["default"]["compression"] = "off";
+            families["default"]["cacheMode"] = "regular";
+        }
+        for (const auto& [id, family] : schema->Families) {
+            const auto name = family.GetName();
+            Y_ENSURE(id == 0 || name != "default",
+                "Cannot serialize unnamed non-default column family: " << id);
+            auto& definition = families[name];
+            const auto& data = family.StorageConfig.GetData();
+            if (!data.GetAllowOtherKinds() && data.GetPreferredPoolKind()) {
+                definition["data"]["media"] = data.GetPreferredPoolKind();
+            }
+            switch (family.Codec) {
+                case NTable::NPage::ECodec::Plain:
+                    definition["compression"] = "off";
+                    break;
+                case NTable::NPage::ECodec::LZ4:
+                    definition["compression"] = "lz4";
+                    break;
+                case NTable::NPage::ECodec::ZSTD:
+                    definition["compression"] = "zstd";
+                    definition["compressionLevel"] = family.GetCodecLevel();
+                    break;
+            }
+            definition["cacheMode"] = family.CacheMode == NTable::NPage::ECacheMode::Regular
+                ? "regular" : "in_memory";
+        }
+
+        auto& indexes = table["indexes"];
+        indexes.SetType(NJson::JSON_MAP);
+        for (const auto& index : fullSchema.GetTableIndexes()) {
+            if (index.GetState() != NKikimrSchemeOp::EIndexStateReady) {
+                continue;
+            }
+
+            auto& value = indexes[index.GetName()];
+            const auto type = index.GetType();
+            const TString typeName = NKikimrSchemeOp::EIndexType_Name(type);
+            TStringBuf typeSuffix(typeName);
+            Y_ENSURE(type != NKikimrSchemeOp::EIndexTypeInvalid && typeSuffix.SkipPrefix("EIndexType"),
+                "Unknown index type: " << type);
+            value["type"] = type == NKikimrSchemeOp::EIndexTypeGlobal
+                ? "GlobalSync" : TString(typeSuffix);
+            auto& indexColumns = value["indexColumns"];
+            indexColumns.SetType(NJson::JSON_ARRAY);
+            for (const auto& column : index.GetKeyColumnNames()) {
+                indexColumns.AppendValue(column);
+            }
+            auto& dataColumns = value["dataColumns"];
+            dataColumns.SetType(NJson::JSON_ARRAY);
+            for (const auto& column : index.GetDataColumnNames()) {
+                dataColumns.AppendValue(column);
+            }
         }
 
         SerializeVirtualTimestamp(json["ts"], {record.GetStep(), record.GetTxId()});
+    }
+
+    static void SerializeChecksumMetadata(NJson::TJsonValue& value, const NKikimrChangeExchange::TCdcChecksumMetadata& metadata) {
+        SerializeVirtualTimestamp(value["ts"], {metadata.GetSnapshotStep(), metadata.GetSnapshotTxId()});
+        value["algorithm"] = metadata.GetAlgorithm();
+        value["algorithm_version"] = metadata.GetAlgorithmVersion();
+    }
+
+    static void SerializeChecksum(NJson::TJsonValue& json, const TChangeRecord& record) {
+        NKikimrChangeExchange::TChangeRecord proto;
+        record.Serialize(proto);
+        if (proto.HasCdcChecksumCheckpoint()) {
+            SerializeChecksumMetadata(json["checksum_checkpoint"], proto.GetCdcChecksumCheckpoint().GetMeta());
+            return;
+        }
+
+        const auto& result = proto.GetCdcChecksumResult();
+        auto& value = json["checksum_result"];
+        SerializeChecksumMetadata(value, result.GetMeta());
+        value["status"] = Ydb::StatusIds::StatusCode_Name(result.GetStatus());
+        for (const auto& issue : result.GetIssues()) {
+            value["issues"].AppendValue(issue.message());
+        }
+        if (result.GetStatus() == Ydb::StatusIds::SUCCESS) {
+            value["row_count"] = result.GetChecksum().GetRowCount();
+            value["hash"] = result.GetChecksum().GetHash();
+        }
     }
 
     void SerializeHeartbeat(NJson::TJsonValue& json, const TChangeRecord& record) {
         SerializeVirtualTimestamp(json["resolved"], {record.GetStep(), record.GetTxId()});
     }
 
-    void SerializeToJson(NJson::TJsonValue& json, const TChangeRecord& record) override {
+    void SerializeToJson(NJson::TJsonValue& json, const TChangeRecord& record, TRawJsonNodes& rawJson) override {
         switch (record.GetKind()) {
+        case TChangeRecord::EKind::CdcChecksumCheckpoint:
+        case TChangeRecord::EKind::CdcChecksumResult:
+            return SerializeChecksum(json, record);
         case TChangeRecord::EKind::AsyncIndex:
         case TChangeRecord::EKind::CdcDataChange:
-            return SerializeDataChange(json, record);
+            return SerializeDataChange(json, record, &rawJson);
         case TChangeRecord::EKind::CdcSchemaChange:
             return SerializeSchemaChange(json, record);
         case TChangeRecord::EKind::CdcHeartbeat:
@@ -439,7 +709,7 @@ class TDynamoDBStreamsJsonSerializer: public TJsonSerializer {
                 }
             } else if (name == "__RowData") {
                 Y_DEBUG_ABORT_UNLESS(type == NScheme::NTypeIds::JsonDocument);
-                const auto rowData = StringToJson(NBinaryJson::SerializeToJson(cell.AsBuf()));
+                const auto rowData = BinaryJsonToJson(cell.AsBuf());
                 if (rowData.GetType() == NJson::JSON_MAP) {
                     auto map = rowData.GetMapSafe().find("M");
                     if (map != rowData.GetMapSafe().end()) {
@@ -463,7 +733,7 @@ class TDynamoDBStreamsJsonSerializer: public TJsonSerializer {
     }
 
 protected:
-    void SerializeToJson(NJson::TJsonValue& json, const TChangeRecord& record) override {
+    void SerializeToJson(NJson::TJsonValue& json, const TChangeRecord& record, TRawJsonNodes&) override {
         Y_ENSURE(record.GetKind() == TChangeRecord::EKind::CdcDataChange);
         Y_ENSURE(record.GetSchema());
 
@@ -479,7 +749,7 @@ protected:
         });
 
         auto& dynamodb = json["dynamodb"];
-        const auto body = ParseBody(record.GetBody());
+        const auto& body = record.GetDataChange();
 
         bool keysOnly = false;
         bool newAndOldImages = false;
@@ -529,6 +799,20 @@ protected:
         default:
             Y_ENSURE(false, "Unexpected row operation: " << static_cast<int>(body.GetRowOperationCase()));
         }
+
+        auto userCtx = record.GetUserCtx();
+        if (userCtx != nullptr) {
+            if (Opts.UserSIDs && !userCtx->GetUserSID().empty()) {
+                auto& userIdentityJson = json["userIdentity"];
+                if (userCtx->GetUserSID() == BUILTIN_ACL_CDC_TTL) {
+                    userIdentityJson["type"] = "Service";
+                    userIdentityJson["principalId"] = "dynamodb.amazonaws.com";
+                } else {
+                    userIdentityJson["type"] = "User";
+                    userIdentityJson["principalId"] = userCtx->GetUserSID();
+                }
+            }
+        }
     }
 
 public:
@@ -538,11 +822,11 @@ public:
 
 class TDebeziumJsonSerializer: public TJsonSerializer {
 protected:
-    void SerializeToJson(NJson::TJsonValue& json, const TChangeRecord& record) override {
+    void SerializeToJson(NJson::TJsonValue& json, const TChangeRecord& record, TRawJsonNodes& rawJson) override {
         Y_ENSURE(record.GetKind() == TChangeRecord::EKind::CdcDataChange);
         Y_ENSURE(record.GetSchema());
 
-        const auto body = ParseBody(record.GetBody());
+        const auto& body = record.GetDataChange();
         auto& keyJson = json["key"];
         auto& valueJson = json["value"];
 
@@ -552,12 +836,12 @@ protected:
         valueJson["payload"].SetType(NJson::JSON_MAP);
 
         if (body.HasOldImage()) {
-            SerializeJsonValue(record.GetSchema(), valueJson["payload"]["before"], body.GetOldImage());
+            SerializeJsonValue(record.GetSchema(), valueJson["payload"]["before"], body.GetOldImage(), nullptr, &rawJson);
             ExtendJson(valueJson["payload"]["before"], keyJson["payload"]);
         }
 
         if (body.HasNewImage()) {
-            SerializeJsonValue(record.GetSchema(), valueJson["payload"]["after"], body.GetNewImage());
+            SerializeJsonValue(record.GetSchema(), valueJson["payload"]["after"], body.GetNewImage(), nullptr, &rawJson);
             ExtendJson(valueJson["payload"]["after"], keyJson["payload"]);
         }
 
@@ -581,7 +865,8 @@ protected:
             }
         }
 
-        valueJson["payload"]["source"] = NJson::TJsonMap({
+        auto& sourceJson = valueJson["payload"]["source"];
+        sourceJson = NJson::TJsonMap({
             {"version", "1.0.0"},
             {"connector", "ydb"},
             {"ts_ms", record.GetApproximateCreationDateTime().MilliSeconds()},
@@ -590,23 +875,28 @@ protected:
             {"txId", record.GetTxId()},
             // TODO: db & table
         });
+
+        auto userCtx = record.GetUserCtx();
+        if (userCtx != nullptr) {
+            if (Opts.UserSIDs && !userCtx->GetUserSID().empty()) {
+                sourceJson["user"] = userCtx->GetUserSID();
+            }
+            if (Opts.TraceIds && userCtx->GetUserTraceId()) {
+                sourceJson["traceId"] = userCtx->GetUserTraceId().GetHexTraceId();
+            }
+        }
     }
 
     void FillDataChunk(NKikimrPQClient::TDataChunk& data, const TChangeRecord& record) override {
         NJson::TJsonValue json;
-        SerializeToJson(json, record);
+        TRawJsonNodes rawJson;
+        SerializeToJson(json, record, rawJson);
         {
-            TStringStream str;
-            NJson::WriteJson(&str, &json["key"], JsonConfig);
             auto& messageMeta = *data.AddMessageMeta();
             messageMeta.set_key("__key");
-            messageMeta.set_value(str.Str());
+            messageMeta.set_value(JsonToString(json["key"]));
         }
-        {
-            TStringStream str;
-            NJson::WriteJson(&str, &json["value"], JsonConfig);
-            data.SetData(str.Str());
-        }
+        SetJsonData(data, JsonToString(json["value"], rawJson));
     }
 
 public:
@@ -639,6 +929,31 @@ IChangeRecordSerializer* CreateChangeRecordDebugSerializer() {
     return new TYdbJsonSerializer(TChangeRecordSerializerOpts::DebugOpts());
 }
 
+namespace {
+
+class TSerializeVisitor: public NChangeExchange::TBaseVisitor {
+    IChangeRecordSerializer& Serializer;
+    NKikimrClient::TPersQueuePartitionRequest::TCmdWrite& Cmd;
+
+public:
+    explicit TSerializeVisitor(IChangeRecordSerializer& serializer, NKikimrClient::TPersQueuePartitionRequest::TCmdWrite& cmd)
+        : Serializer(serializer)
+        , Cmd(cmd)
+    {
+    }
+
+    void Visit(const TChangeRecord& record) override {
+        Serializer.Serialize(Cmd, record);
+    }
+};
+
+} // anonymous
+
+void IChangeRecordSerializer::Serialize(TCmdWrite& cmd, const NChangeExchange::IChangeRecord& record) {
+    TSerializeVisitor visitor(*this, cmd);
+    record.Accept(visitor);
+}
+
 TString TChangeRecord::GetPartitionKey() const {
     if (PartitionKey) {
         return *PartitionKey;
@@ -647,7 +962,7 @@ TString TChangeRecord::GetPartitionKey() const {
     Y_ENSURE(Kind == EKind::CdcDataChange);
     Y_ENSURE(Schema);
 
-    const auto body = TJsonSerializer::ParseBody(Body);
+    const auto& body = GetDataChange();
 
     NJson::TJsonValue key;
     TJsonSerializer::SerializeJsonKey(Schema, key, body.GetKey());

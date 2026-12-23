@@ -1,6 +1,9 @@
 #include "yql_mkql_input.h"
 #include "yql_mkql_table.h"
 
+#include <yt/cpp/mapreduce/interface/io.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/reader_impl_base.h>
+
 #include <yt/yql/providers/yt/codec/yt_codec_io.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_codegen.h> // Y_IGNORE
 #include <yql/essentials/minikql/mkql_node_cast.h>
@@ -56,7 +59,7 @@ protected:
     virtual NUdf::TUnboxedValue GetCurrent(size_t tableIndex) = 0;
 
     void ReadNext() {
-        if (Y_LIKELY(IsValid_)) {
+        if (IsValid_) [[likely]] {
             Input_->Next();
             IsValid_ = Input_->IsValid();
             bool keySwitch = false;
@@ -150,8 +153,8 @@ private:
     }
 
     void RegisterDependencies() const final {
-        std::for_each(ArgNodes_.cbegin(), ArgNodes_.cend(), std::bind(&TYtInputWrapper::Own, this, std::placeholders::_1));
-        std::for_each(DependentNodes_.cbegin(), DependentNodes_.cend(), std::bind(&TYtInputWrapper::DependsOn, this, std::placeholders::_1));
+        std::for_each(ArgNodes_.cbegin(), ArgNodes_.cend(), std::bind_front(&TYtInputWrapper::Own, this));
+        std::for_each(DependentNodes_.cbegin(), DependentNodes_.cend(), std::bind_front(&TYtInputWrapper::DependsOn, this));
     }
 
     const TMkqlIOSpecs& Spec_;

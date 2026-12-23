@@ -8,9 +8,11 @@ using namespace NSchemeShardUT_Private;
 
 Y_UNIT_TEST_SUITE(TSequenceReboots) {
     Y_UNIT_TEST_WITH_REBOOTS(CreateSequence) {
+        t.CreateDefaultDirectory = false;
+
         t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
-            runtime.SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
-            runtime.SetLogPriority(NKikimrServices::SEQUENCESHARD, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::SEQUENCESHARD, NActors::NLog::PRI_TRACE);
 
             {
                 TInactiveZone inactive(activeZone);
@@ -30,9 +32,11 @@ Y_UNIT_TEST_SUITE(TSequenceReboots) {
     }
 
     void DoCreateMultipleSequences(TTestWithReboots& t, bool withInitialSequenceShard) {
+        t.CreateDefaultDirectory = false;
+
         t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
-            runtime.SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
-            runtime.SetLogPriority(NKikimrServices::SEQUENCESHARD, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::SEQUENCESHARD, NActors::NLog::PRI_TRACE);
 
             {
                 TInactiveZone inactive(activeZone);
@@ -84,9 +88,11 @@ Y_UNIT_TEST_SUITE(TSequenceReboots) {
     }
 
     Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(CreateDropRecreate, 2, 1, false) {
+        t.CreateDefaultDirectory = false;
+
         t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
-            runtime.SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
-            runtime.SetLogPriority(NKikimrServices::SEQUENCESHARD, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::SEQUENCESHARD, NActors::NLog::PRI_TRACE);
 
             {
                 TInactiveZone inactive(activeZone);
@@ -131,8 +137,8 @@ Y_UNIT_TEST_SUITE(TSequenceReboots) {
 
     Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(CreateSequencesWithIndexedTable, 2, 1, false) {
         t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
-            runtime.SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
-            runtime.SetLogPriority(NKikimrServices::SEQUENCESHARD, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::SEQUENCESHARD, NActors::NLog::PRI_TRACE);
 
             {
                 TInactiveZone inactive(activeZone);
@@ -184,8 +190,8 @@ Y_UNIT_TEST_SUITE(TSequenceReboots) {
 
     Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(CopyTableWithSequence, 2, 1, false) {
         t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
-            runtime.SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
-            runtime.SetLogPriority(NKikimrServices::SEQUENCESHARD, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::SEQUENCESHARD, NActors::NLog::PRI_TRACE);
 
             {
                 TInactiveZone inactive(activeZone);
@@ -228,9 +234,11 @@ Y_UNIT_TEST_SUITE(TSequenceReboots) {
     }
 
     Y_UNIT_TEST_WITH_REBOOTS(AlterSequence) {
+        t.CreateDefaultDirectory = false;
+
         t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
-            runtime.SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
-            runtime.SetLogPriority(NKikimrServices::SEQUENCESHARD, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::SEQUENCESHARD, NActors::NLog::PRI_TRACE);
 
             {
                 TInactiveZone inactive(activeZone);
@@ -255,6 +263,61 @@ Y_UNIT_TEST_SUITE(TSequenceReboots) {
             {
                 TInactiveZone inactive(activeZone);
                 TestLs(runtime, "/MyRoot/seq", false, NLs::PathExist);
+            }
+        });
+    }
+
+    // Issue #33764: ConsistentCopyTables + DropTable with sequences and reboots
+    Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(ConsistentCopyThenDropTableWithSequenceAndReboots, 8, 1, false) {
+        t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
+            TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::SEQUENCESHARD, NActors::NLog::PRI_TRACE);
+
+            {
+                TInactiveZone inactive(activeZone);
+                TestCreateIndexedTable(runtime, ++t.TxId, "/MyRoot", R"(
+                    TableDescription {
+                        Name: "Table"
+                        Columns { Name: "key" Type: "Uint64" DefaultFromSequence: "myseq" }
+                        Columns { Name: "value" Type: "Utf8" }
+                        KeyColumnNames: ["key"]
+                    }
+                    IndexDescription {
+                        Name: "ValueIndex"
+                        KeyColumnNames: ["value"]
+                    }
+                    SequenceDescription {
+                        Name: "myseq"
+                    }
+                )");
+                t.TestEnv->TestWaitNotification(runtime, t.TxId);
+            }
+
+            t.TestEnv->ReliablePropose(runtime,
+                ConsistentCopyTablesRequest(++t.TxId, "/", R"(
+                    CopyTableDescriptions {
+                        SrcPath: "/MyRoot/Table"
+                        DstPath: "/MyRoot/TableCopy"
+                    }
+                )"),
+                {NKikimrScheme::StatusAccepted, NKikimrScheme::StatusMultipleModifications});
+            t.TestEnv->TestWaitNotification(runtime, t.TxId);
+
+            t.TestEnv->ReliablePropose(runtime,
+                DropTableRequest(++t.TxId, "/MyRoot", "Table"),
+                {NKikimrScheme::StatusAccepted, NKikimrScheme::StatusMultipleModifications,
+                 NKikimrScheme::StatusPathDoesNotExist});
+            t.TestEnv->TestWaitNotification(runtime, t.TxId);
+
+            {
+                TInactiveZone inactive(activeZone);
+                TestDescribeResult(DescribePath(runtime, "/MyRoot/TableCopy"),
+                                   {NLs::PathExist});
+                TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/TableCopy/ValueIndex"),
+                                   {NLs::PathExist});
+                TestLs(runtime, "/MyRoot/TableCopy/myseq",
+                    TDescribeOptionsBuilder().SetShowPrivateTable(true), NLs::PathExist);
+                TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
             }
         });
     }

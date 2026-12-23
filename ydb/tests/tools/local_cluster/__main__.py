@@ -67,10 +67,13 @@ def download_binary_from_s3(version, working_dir):
 
 
 class LocalCluster:
-    def __init__(self, working_dir, binary_path=None):
+    def __init__(self, working_dir, binary_path=None, enable_nbs=False, port_offset=0, grpc_host=None):
         self.cluster = None
         self.working_dir = working_dir
         self.binary_path = binary_path
+        self.enable_nbs = enable_nbs
+        self.port_offset = port_offset
+        self.grpc_host = grpc_host
 
     def start(self):
         """Starts local YDB cluster with MIRROR_3DC configuration on default ports."""
@@ -81,14 +84,20 @@ class LocalCluster:
 
         logger.info("Using ydbd binary: %s", self.binary_path)
 
-        port_allocator = DefaultFirstNodePortAllocator()
+        # Use port allocator with offset to allow multiple instances
+        port_allocator = DefaultFirstNodePortAllocator(base_offset=self.port_offset)
 
+        nbs_database_name = "/Root/NBS"
         configurator = kikimr_config.KikimrConfigGenerator(
             erasure=Erasure.MIRROR_3_DC,
             port_allocator=port_allocator,
             output_path=self.working_dir,
             binary_paths=[self.binary_path],
+            enable_nbs=self.enable_nbs,
+            nbs_database_name=nbs_database_name,
         )
+        if self.grpc_host is not None:
+            configurator.yaml_config["grpc_config"]["host"] = self.grpc_host
 
         self.cluster = kikimr_runner.KiKiMR(
             configurator=configurator,
@@ -105,6 +114,9 @@ class LocalCluster:
             logger.error(error_msg)
             raise RuntimeError(error_msg) from e
 
+        if self.enable_nbs:
+            self.start_nbs(nbs_database_name)
+
         logger.info("Cluster started successfully!")
         logger.info("Total nodes: %d", len(self.cluster.nodes))
         for node_id, node in sorted(self.cluster.nodes.items()):
@@ -112,6 +124,14 @@ class LocalCluster:
                 "Node %d: GRPC=%s, MON=%s, IC=%s, Endpoint=%s",
                 node_id, node.grpc_port, node.mon_port, node.ic_port, node.endpoint
             )
+
+        if len(self.cluster.slots) > 0:
+            logger.info("Total dynamic nodes: %d", len(self.cluster.slots))
+            for node_id, node in sorted(self.cluster.slots.items()):
+                logger.info(
+                    "Dynamic Node %d: GRPC=%s, MON=%s, IC=%s, Endpoint=%s",
+                    node_id, node.grpc_port, node.mon_port, node.ic_port, node.endpoint
+                )
 
         first_node = self.cluster.nodes[1]
         logger.info("First node working directory: %s", first_node.cwd)
@@ -140,6 +160,28 @@ class LocalCluster:
                             return
         except KeyboardInterrupt:
             logger.info("Received interrupt signal")
+
+    def start_nbs(self, nbs_database_name):
+        logger.info("Creating NBS database: %s", nbs_database_name)
+        self.cluster.create_database(
+            nbs_database_name,
+            storage_pool_units_count={
+                'hdd': 9
+            }
+        )
+
+        logger.info("Registering and starting NBS dynamic slots...")
+        slots = self.cluster.register_and_start_slots(nbs_database_name, count=1)
+
+        logger.info("Waiting for NBS tenant to be up...")
+        try:
+            self.cluster.wait_tenant_up(nbs_database_name)
+            logger.info("NBS tenant is ready")
+        except Exception as e:
+            logger.error("Failed to start NBS tenant: %s", e)
+            raise
+
+        return slots
 
 
 def setup_signal_handlers(cluster):
@@ -175,6 +217,25 @@ def main():
         default="main",
         help='Git ref/version to download from S3 (e.g., 25.3.1.21). Binary will be downloaded to working-dir. Ignored if --binary-path is specified'
     )
+    parser.add_argument(
+        '--enable-nbs',
+        action='store_true',
+        help='Enable NBS (Network Block Storage) configuration and dynamic nodes'
+    )
+    parser.add_argument(
+        '--grpc-host',
+        type=str,
+        default=None,
+        help='gRPC listen address for storage nodes and dynamic slots (default: harness setting)'
+    )
+    parser.add_argument(
+        '--port-offset',
+        type=int,
+        default=0,
+        help='Port offset to avoid conflicts with other instances (default: 0). '
+             'With offset N: GRPC=2135+N, MON=8765+N, IC=19001+N. '
+             'Example: --port-offset=1000 for GRPC=3135, MON=9765, IC=20001'
+    )
 
     args = parser.parse_args()
 
@@ -191,7 +252,13 @@ def main():
     else:
         binary_path = download_binary_from_s3(args.version, working_dir)
 
-    cluster_manager = LocalCluster(working_dir=working_dir, binary_path=binary_path)
+    cluster_manager = LocalCluster(
+        working_dir=working_dir,
+        binary_path=binary_path,
+        enable_nbs=args.enable_nbs,
+        port_offset=args.port_offset,
+        grpc_host=args.grpc_host
+    )
 
     try:
         cluster_manager.start()

@@ -30,6 +30,7 @@ private:
             HFunc(TEvPQ::TEvInitCredentials, HandleInitCredentials);
             HFunc(TEvPQ::TEvCredentialsCreated, HandleCredentialsCreated);
             HFunc(TEvPQ::TEvChangePartitionConfig, HandleChangeConfig);
+            HFunc(TEvPQ::TEvMirrorTopicDescription, HandleDescriptionResult);
             HFunc(TEvents::TEvPoisonPill, Handle);
         default:
             break;
@@ -40,6 +41,7 @@ private:
     {
         switch (ev->GetTypeRewrite()) {
             HFunc(TEvPQ::TEvChangePartitionConfig, HandleChangeConfig);
+            HFunc(TEvPQ::TEvCredentialsCreated, HandleCredentialsCreated);
             CFunc(TEvents::TSystem::Wakeup, HandleWakeup);
             HFunc(TEvents::TEvPoisonPill, Handle);
             HFunc(TEvPQ::TEvMirrorTopicDescription, HandleDescriptionResult);
@@ -61,15 +63,16 @@ private:
 
     void DescribeTopic(const TActorContext& ctx);
 
-    TString BuildLogPrefix() const override;
-    TString GetCurrentState() const;
+    TStructuredMessage BuildLogPrefix() const override;
 
 public:
     TMirrorDescriber(
         ui64 tabletId,
         TActorId readBalancerActorId,
         TString topicName,
-        const NKikimrPQ::TMirrorPartitionConfig& config
+        const NKikimrPQ::TMirrorPartitionConfig& config,
+        const TString& database,
+        const TString& topicPath
     );
     void Bootstrap(const TActorContext& ctx);
     void Handle(TEvents::TEvPoisonPill::TPtr& ev, const TActorContext& ctx);
@@ -81,15 +84,18 @@ public:
 private:
     TString TopicName;
     NKikimrPQ::TMirrorPartitionConfig Config;
-
+    TString Database;
+    TString TopicPath;
 
     NYdb::TCredentialsProviderFactoryPtr CredentialsProvider;
+    TActorId CredentialsInitializer;
 
     TDuration CredentialsInitInterval = INIT_INTERVAL_START;
     TDuration DescribeRetryTimeout = DESCRIBE_RETRY_TIMEOUT_START;
 
     bool CredentialsRequestInFlight = false;
     bool DescribeTopicRequestInFlight = false;
+    ui64 DescribeGeneration = 0;
 };
 
 }// NKikimr

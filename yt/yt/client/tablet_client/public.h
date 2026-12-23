@@ -36,6 +36,8 @@ DEFINE_ENUM(ETabletState,
 constexpr ETabletState MinValidTabletState = ETabletState::Mounting;
 constexpr ETabletState MaxValidTabletState = ETabletState::FrozenMounting;
 
+constexpr int MaxTabletCount = 10'000;
+
 // Keep in sync with NRpcProxy::NProto::ETableReplicaMode.
 DEFINE_ENUM(ETableReplicaMode,
     ((Sync)           (0))
@@ -99,6 +101,14 @@ YT_DEFINE_ERROR_ENUM(
     ((HunkTabletStoreToggleConflict)          (1745))
     ((HunkStoreAllocationFailed)              (1746))
     ((TabletResharded)                        (1747))
+    ((ReadOnlySmoothMovementStage)            (1748))
+    ((CellHasNoLeader)                        (1749))
+    ((TabletReplicationEraIsUnknown)          (1750))
+    ((ReplicationFenceConflict)               (1751))
+
+    // Test error codes.
+    ((TestingFailureBeforeWrite)              (1798))
+    ((TestingFailureAfterWrite)               (1799))
 );
 
 DEFINE_ENUM(EInMemoryMode,
@@ -118,6 +128,8 @@ extern const TTabletCellId NullTabletCellId;
 
 using TTabletId = NObjectClient::TObjectId;
 extern const TTabletId NullTabletId;
+
+using TReplicationStreamId = TTabletId;
 
 using TStoreId = NObjectClient::TObjectId;
 extern const TStoreId NullStoreId;
@@ -223,11 +235,6 @@ DEFINE_ENUM(ETabletActionState,
     ((AbortingSmoothMove)       (13))
 );
 
-DEFINE_ENUM(ETabletServiceFeatures,
-    ((WriteGenerations)         (0))
-    ((SharedWriteLocks)         (1))
-);
-
 DEFINE_ENUM(ERowMergerType,
     ((Legacy)               (0))
     ((Watermark)            (1))
@@ -244,8 +251,10 @@ DEFINE_ENUM(ESecondaryIndexKind,
     ((FullSync)                 (0))
     ((Unfolding)                (1))
     ((Unique)                   (2))
+    ((Projection)               (3))
 );
 
+struct TUnfoldedColumns;
 struct TIndexInfo;
 
 DEFINE_ENUM(ETableToIndexCorrespondence,

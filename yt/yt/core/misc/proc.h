@@ -6,10 +6,13 @@
 
 #include <library/cpp/yt/system/proc.h>
 
+#include <util/generic/function_ref.h>
+
 #include <util/system/file.h>
 
 #include <yt/yt/core/misc/fs.h>
 
+#include <optional>
 #include <vector>
 
 namespace NYT {
@@ -33,7 +36,7 @@ bool IsSystemError(const TError& error);
 class TFileDescriptorGuard
 {
 public:
-    TFileDescriptorGuard(TFileDescriptor fd = -1) noexcept;
+    explicit TFileDescriptorGuard(TFileDescriptor fd = -1) noexcept;
 
     ~TFileDescriptorGuard();
 
@@ -119,10 +122,11 @@ std::optional<i64> GetCgroupAnonymousMemoryLimit(
 THashMap<std::string, i64> GetVmstat();
 
 ui64 GetProcessCumulativeMajorPageFaults(int pid = -1);
-size_t GetCurrentProcessId();
-size_t GetCurrentThreadId();
 std::vector<size_t> GetCurrentProcessThreadIds();
 bool IsUserspaceThread(size_t tid);
+
+std::string GetCurrentProcessName();
+std::string GetCurrentProcessCommandLine();
 
 void ChownChmodDirectory(
     const std::string& path,
@@ -183,9 +187,15 @@ std::string SafeGetUsernameByUid(int uid);
 
 void SetUid(int uid);
 
-std::vector<int> CloseAllDescriptors(const std::vector<int>& exceptFor = std::vector<int>());
+//! Call with no concurrent changes to the descriptor table.
+bool TryCloseDescriptors(TFunctionRef<bool(int) noexcept> fdFilter) noexcept;
+void CloseDescriptors(TFunctionRef<bool(int) noexcept> fdFilter) noexcept;
 
 int GetFileDescriptorCount();
+
+//! Return the soft RLIMIT_NOFILE value of the current process.
+//! Return null when the limit is infinite, when getrlimit fails, or on non-UNIX platforms.
+std::optional<i64> GetFileDescriptorLimit();
 
 //! Return true iff ytserver was started with root permissions (e.g. via sudo or with suid bit).
 bool HasRootPermissions();

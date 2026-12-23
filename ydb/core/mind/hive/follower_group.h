@@ -35,27 +35,21 @@ struct TFollowerGroup {
         FollowerCount = followerGroup.GetFollowerCount();
         AllowLeaderPromotion = followerGroup.GetAllowLeaderPromotion();
         AllowClientRead = followerGroup.GetAllowClientRead();
-        RequireAllDataCenters = followerGroup.GetRequireAllDataCenters();
+        SetRequireAllDataCenters(followerGroup.GetRequireAllDataCenters());
         {
             const auto& allowedNodes(followerGroup.GetAllowedNodeIDs());
             std::copy(allowedNodes.begin(), allowedNodes.end(), std::back_inserter(NodeFilter.AllowedNodes));
         }
-        {
-            if (const auto& x = followerGroup.GetAllowedDataCenters(); !x.empty()) {
-                NodeFilter.AllowedDataCenters.insert(NodeFilter.AllowedDataCenters.end(), x.begin(), x.end());
-            } else {
-                for (const auto& dataCenterId : followerGroup.GetAllowedDataCenterNumIDs()) {
-                    NodeFilter.AllowedDataCenters.push_back(DataCenterToString(dataCenterId));
-                }
-            }
-        }
-        if (RequireAllDataCenters) {
-            NodeFilter.MustBePrimaryPile = false;
-        }
+        NodeFilter.AllowedDataCenters.MutableDataCenter()->CopyFrom(followerGroup.GetAllowedDataCenters());
         LocalNodeOnly = followerGroup.GetLocalNodeOnly();
         RequireDifferentNodes = followerGroup.GetRequireDifferentNodes();
         FollowerCountPerDataCenter = followerGroup.GetFollowerCountPerDataCenter();
         return *this;
+    }
+
+    void SetRequireAllDataCenters(bool requireAllDataCenters) {
+        RequireAllDataCenters = requireAllDataCenters;
+        NodeFilter.MustBePrimaryPile = !RequireAllDataCenters;
     }
 
     ui32 GetRawFollowerCount() const {

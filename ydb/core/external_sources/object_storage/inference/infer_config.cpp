@@ -6,43 +6,29 @@ namespace NKikimr::NExternalSource::NObjectStorage::NInference {
 
 namespace {
 
-std::shared_ptr<FormatConfig> MakeCsvConfig(const THashMap<TString, TString>& params) {
-    auto config = std::make_shared<CsvConfig>();
+void ConfigureCsv(FormatConfig& config, const THashMap<TString, TString>& params) {
     if (auto delimiter = params.FindPtr("csvdelimiter"); delimiter) {
         if (delimiter->size() != 1) {
             throw yexception() << "invalid parameter: csv_delimiter must be single character";
         }
-        config->ParseOpts.delimiter = (*delimiter)[0];
+        config.CsvParseOpts.delimiter = (*delimiter)[0];
     }
-    config->ConvOpts.timestamp_parsers.push_back(arrow::TimestampParser::MakeStrptime("\%Y-\%m-\%d \%H:\%M:\%S"));
-    return config;
+    config.CsvConvOpts.timestamp_parsers.push_back(arrow::TimestampParser::MakeStrptime("\%Y-\%m-\%d \%H:\%M:\%S"));
 }
 
-std::shared_ptr<FormatConfig> MakeTsvConfig(const THashMap<TString, TString>&) {
-    auto config = std::make_shared<TsvConfig>();
-    config->ParseOpts.delimiter = '\t';
-    config->ConvOpts.timestamp_parsers.push_back(arrow::TimestampParser::MakeStrptime("\%Y-\%m-\%d \%H:\%M:\%S"));
-    return config;
+void ConfigureTsv(FormatConfig& config) {
+    config.CsvParseOpts.delimiter = '\t';
+    config.CsvConvOpts.timestamp_parsers.push_back(arrow::TimestampParser::MakeStrptime("\%Y-\%m-\%d \%H:\%M:\%S"));
 }
 
-std::shared_ptr<FormatConfig> MakeParquetConfig(const THashMap<TString, TString>&) {
-    return std::make_shared<ParquetConfig>();
+void ConfigureJsonEachRow(FormatConfig& config) {
+    config.JsonParseOpts.newlines_in_values = true;
 }
 
-std::shared_ptr<FormatConfig> MakeJsonEachRowConfig(const THashMap<TString, TString>&) {
-    auto config = std::make_shared<JsonConfig>();
-    config->ParseOpts.newlines_in_values = true;
-    return config;
-}
-
-std::shared_ptr<FormatConfig> MakeJsonListConfig(const THashMap<TString, TString>&) {
-    return std::make_shared<JsonConfig>();
-}
-
-}
+}   // namespace
 
 std::shared_ptr<FormatConfig> MakeFormatConfig(const THashMap<TString, TString>& params) {
-    static THashSet<TString> supportedParams {
+    static THashSet<TString> supportedParams{
         "format",
         "compression",
         "filepattern",
@@ -63,38 +49,40 @@ std::shared_ptr<FormatConfig> MakeFormatConfig(const THashMap<TString, TString>&
     } else {
         throw yexception() << "format unspecified, use format parameter with type inferring";
     }
-    
+
     if (auto delimiter = params.FindPtr("csvdelimiter"); delimiter) {
-        if (format != EFileFormat::CsvWithNames) {
-            throw yexception() << "invalid parameter: csv_delimiter should only be specified for 'csv_with_names' format";
+        if (format != EFileFormat::CsvWithNames && format != EFileFormat::Csv) {
+            throw yexception() << "invalid parameter: csv_delimiter should only be specified for 'csv_with_names' or 'csv' format";
         }
     }
 
-    std::shared_ptr<FormatConfig> config;
-    switch (format) {
-    case EFileFormat::CsvWithNames:
-        config = MakeCsvConfig(params);
-        break;
-    case EFileFormat::TsvWithNames:
-        config = MakeTsvConfig(params);
-        break;
-    case EFileFormat::Parquet:
-        config = MakeParquetConfig(params);
-        break;
-    case EFileFormat::JsonEachRow:
-        config = MakeJsonEachRowConfig(params);
-        break;
-    case EFileFormat::JsonList:
-        config = MakeJsonListConfig(params);
-        break;
-    case EFileFormat::Undefined:
-    default:
-        throw yexception() << "invalid parameter: unknown format specified";
-    }
-
+    auto config = std::make_shared<FormatConfig>();
     config->Format = format;
     config->ShouldMakeOptional = true;
+
+    switch (format) {
+        case EFileFormat::CsvWithNames:
+        case EFileFormat::Csv:
+            ConfigureCsv(*config, params);
+            break;
+        case EFileFormat::TsvWithNames:
+            ConfigureTsv(*config);
+            break;
+        case EFileFormat::Parquet:
+            // No configuration needed.
+            break;
+        case EFileFormat::JsonEachRow:
+            ConfigureJsonEachRow(*config);
+            break;
+        case EFileFormat::JsonList:
+            // Defaults are sufficient.
+            break;
+        case EFileFormat::Undefined:
+        default:
+            throw yexception() << "invalid parameter: unknown format specified";
+    }
+
     return config;
 }
 
-} // namespace NKikimr::NExternalSource::NObjectStorage::NInference
+}   // namespace NKikimr::NExternalSource::NObjectStorage::NInference

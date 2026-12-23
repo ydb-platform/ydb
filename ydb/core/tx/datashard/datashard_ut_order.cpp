@@ -19,6 +19,7 @@
 #include <util/system/valgrind.h>
 
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 
 namespace NKikimr {
 
@@ -60,7 +61,8 @@ public:
         THolder<NMiniKQL::IEngineFlatHost> host = MakeHolder<NMiniKQL::TEngineHost>(DB);
         THolder<NMiniKQL::IEngineFlat> engine = CreateEngineFlat(
             NMiniKQL::TEngineFlatSettings(NMiniKQL::IEngineFlat::EProtocol::V1,
-                                          FunctionRegistry.Get(), *RandomProvider, *TimeProvider, host.Get()));
+                                          FunctionRegistry.Get(), *RandomProvider, *TimeProvider,
+                                          "", host.Get()));
 
         TEngineBay ebay(host.Release(), engine.Release());
         std::shared_ptr<TValidatedDataTx> dataTx(new TValidatedDataTx(std::move(ebay), txId, 0, txBody));
@@ -82,6 +84,25 @@ private:
 
 ///
 Y_UNIT_TEST_SUITE(TxOrderInternals) {
+
+Y_UNIT_TEST(CdcActivationRequiresReplicaDetach) {
+    using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+    NKikimrTxDataShard::TFlatSchemeTransaction body;
+    auto* alter = body.MutableAlterTable();
+    alter->AddActivateCdcStreams()->SetLocalId(42);
+
+    TActiveTransaction tx(TBasicOpInfo(1, EOperationKind::SchemeTx, 0, 0, TInstant::Zero(), 1));
+    tx.SetTxBody(body.SerializeAsString());
+    UNIT_ASSERT(!tx.BuildSchemeTx());
+
+    alter->MutableReplicationConfig()->SetMode(TConfig::REPLICATION_MODE_READ_ONLY);
+    tx.SetTxBody(body.SerializeAsString());
+    UNIT_ASSERT(!tx.BuildSchemeTx());
+
+    alter->MutableReplicationConfig()->SetMode(TConfig::REPLICATION_MODE_NONE);
+    tx.SetTxBody(body.SerializeAsString());
+    UNIT_ASSERT(tx.BuildSchemeTx());
+}
 
 Y_UNIT_TEST(OperationOrder) {
     using TTester = TDatashardTester;
@@ -1347,10 +1368,9 @@ Y_UNIT_TEST(TestOutOfOrderLockLost) {
     }
 }
 
-Y_UNIT_TEST_TWIN(TestOutOfOrderReadOnlyAllowed, EvWrite) {
+Y_UNIT_TEST(TestOutOfOrderReadOnlyAllowed) {
     TPortManager pm;
     NKikimrConfig::TAppConfig app;
-    app.MutableTableServiceConfig()->SetEnableOltpSink(EvWrite);
     TServerSettings serverSettings(pm.GetPort(2134));
     serverSettings.SetDomainName("Root")
         .SetUseRealThreads(false)
@@ -1452,10 +1472,9 @@ Y_UNIT_TEST_TWIN(TestOutOfOrderReadOnlyAllowed, EvWrite) {
     }
 }
 
-Y_UNIT_TEST_TWIN(TestOutOfOrderNonConflictingWrites, EvWrite) {
+Y_UNIT_TEST(TestOutOfOrderNonConflictingWrites) {
     TPortManager pm;
     NKikimrConfig::TAppConfig app;
-    app.MutableTableServiceConfig()->SetEnableOltpSink(EvWrite);
     TServerSettings serverSettings(pm.GetPort(2134));
     serverSettings.SetDomainName("Root")
         .SetAppConfig(app)
@@ -1566,7 +1585,7 @@ Y_UNIT_TEST_TWIN(TestOutOfOrderNonConflictingWrites, EvWrite) {
     }
 }
 
-Y_UNIT_TEST(TestOutOfOrderRestartLocksReorderedWithoutBarrier) {
+Y_UNIT_TEST(TestOutOfOrderRestartLocksReordered) {
     TPortManager pm;
     NKikimrConfig::TAppConfig app;
     TServerSettings serverSettings(pm.GetPort(2134));
@@ -1577,9 +1596,6 @@ Y_UNIT_TEST(TestOutOfOrderRestartLocksReorderedWithoutBarrier) {
     Tests::TServer::TPtr server = new TServer(serverSettings);
     auto &runtime = *server->GetRuntime();
     auto sender = runtime.AllocateEdgeActor();
-
-    // This test requires barrier to be disabled
-    runtime.GetAppData().FeatureFlags.SetDisableDataShardBarrier(true);
 
     runtime.SetLogPriority(NKikimrServices::TX_DATASHARD, NLog::PRI_TRACE);
     runtime.SetLogPriority(NKikimrServices::KQP_EXECUTER, NLog::PRI_DEBUG);
@@ -1701,7 +1717,7 @@ Y_UNIT_TEST(TestOutOfOrderRestartLocksReorderedWithoutBarrier) {
     }
 }
 
-Y_UNIT_TEST(TestOutOfOrderNoBarrierRestartImmediateLongTail) {
+Y_UNIT_TEST(TestOutOfOrderRestartImmediateLongTail) {
     TPortManager pm;
     NKikimrConfig::TAppConfig app;
     TServerSettings serverSettings(pm.GetPort(2134));
@@ -1712,9 +1728,6 @@ Y_UNIT_TEST(TestOutOfOrderNoBarrierRestartImmediateLongTail) {
     Tests::TServer::TPtr server = new TServer(serverSettings);
     auto &runtime = *server->GetRuntime();
     auto sender = runtime.AllocateEdgeActor();
-
-    // This test requires barrier to be disabled
-    runtime.GetAppData().FeatureFlags.SetDisableDataShardBarrier(true);
 
     runtime.SetLogPriority(NKikimrServices::TX_DATASHARD, NLog::PRI_TRACE);
     runtime.SetLogPriority(NKikimrServices::KQP_EXECUTER, NLog::PRI_DEBUG);
@@ -2018,11 +2031,10 @@ Y_UNIT_TEST(TestPlannedTimeoutSplit) {
     }
 }
 
-Y_UNIT_TEST_TWIN(TestPlannedHalfOverloadedSplit, UseSink) {
+Y_UNIT_TEST(TestPlannedHalfOverloadedSplit) {
     TPortManager pm;
     TServerSettings serverSettings(pm.GetPort(2134));
     NKikimrConfig::TAppConfig app;
-    app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
     serverSettings.SetDomainName("Root")
         .SetUseRealThreads(false)
         .SetAppConfig(app);
@@ -2455,11 +2467,10 @@ Y_UNIT_TEST(TestReadTableSingleShardImmediate) {
     UNIT_ASSERT_VALUES_EQUAL(seenPlanSteps, 0u);
 }
 
-Y_UNIT_TEST_TWIN(TestImmediateQueueThenSplit, UseSink) {
+Y_UNIT_TEST(TestImmediateQueueThenSplit) {
     TPortManager pm;
     TServerSettings serverSettings(pm.GetPort(2134));
     NKikimrConfig::TAppConfig app;
-    app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
     serverSettings.SetDomainName("Root")
         .SetUseRealThreads(false)
         .SetAppConfig(app);
@@ -2627,11 +2638,10 @@ Y_UNIT_TEST_TWIN(TestImmediateQueueThenSplit, UseSink) {
         << failures << " failures");
 }
 
-void TestLateKqpQueryAfterColumnDrop(bool dataQuery, bool useSink, const TString& query) {
+void TestLateKqpQueryAfterColumnDrop(bool dataQuery, const TString& query) {
     TPortManager pm;
     NKikimrConfig::TAppConfig app;
     app.MutableTableServiceConfig()->SetEnableKqpScanQuerySourceRead(false);
-    app.MutableTableServiceConfig()->SetEnableOltpSink(useSink);
     TServerSettings serverSettings(pm.GetPort(2134));
     serverSettings.SetDomainName("Root")
         .SetUseRealThreads(false)
@@ -2746,14 +2756,18 @@ void TestLateKqpQueryAfterColumnDrop(bool dataQuery, bool useSink, const TString
         auto& response = ev->Get()->Record;
         Cerr << response.DebugString() << Endl;
         UNIT_ASSERT_VALUES_EQUAL(response.GetYdbStatus(), Ydb::StatusIds::ABORTED);
-        auto& issue = response.GetResponse().GetQueryIssues(0);
-        UNIT_ASSERT_VALUES_EQUAL(issue.issue_code(), (int) NYql::TIssuesIds::KIKIMR_SCHEME_MISMATCH);
-        UNIT_ASSERT_STRINGS_EQUAL(issue.message(), "Table \'/Root/table-1\' scheme changed.");
+        NYql::TIssues issues;
+        NYql::IssuesFromMessage(response.GetResponse().GetQueryIssues(), issues);
+        issues = NKqp::IssuesWithoutRboFallback(issues);
+        UNIT_ASSERT_C(!issues.Empty(), issues.ToString());
+        const auto& issue = *issues.begin();
+        UNIT_ASSERT_VALUES_EQUAL(issue.GetCode(), static_cast<ui32>(NYql::TIssuesIds::KIKIMR_SCHEME_MISMATCH));
+        UNIT_ASSERT_STRINGS_EQUAL(issue.GetMessage(), "Table '/Root/table-1' scheme changed.");
     }
 }
 
-Y_UNIT_TEST_TWIN(TestLateKqpScanAfterColumnDrop, UseSink) {
-    TestLateKqpQueryAfterColumnDrop(false, UseSink, "SELECT SUM(value2) FROM `/Root/table-1`");
+Y_UNIT_TEST(TestLateKqpScanAfterColumnDrop) {
+    TestLateKqpQueryAfterColumnDrop(false, "SELECT SUM(value2) FROM `/Root/table-1`");
 }
 
 Y_UNIT_TEST(TestSecondaryClearanceAfterShardRestartRace) {
@@ -2957,10 +2971,9 @@ Y_UNIT_TEST(TestShardRestartNoUndeterminedImmediate) {
     }
 }
 
-Y_UNIT_TEST_TWIN(TestShardRestartPlannedCommitShouldSucceed, EvWrite) {
+Y_UNIT_TEST(TestShardRestartPlannedCommitShouldSucceed) {
     TPortManager pm;
     NKikimrConfig::TAppConfig app;
-    app.MutableTableServiceConfig()->SetEnableOltpSink(EvWrite);
     TServerSettings serverSettings(pm.GetPort(2134));
     serverSettings.SetDomainName("Root")
         .SetUseRealThreads(false)
@@ -3274,9 +3287,8 @@ Y_UNIT_TEST(TestShardSnapshotReadNoEarlyReply) {
     }
 }
 
-Y_UNIT_TEST_TWIN(TestSnapshotReadAfterBrokenLock, EvWrite) {
+Y_UNIT_TEST(TestSnapshotReadAfterBrokenLock) {
     NKikimrConfig::TAppConfig app;
-    app.MutableTableServiceConfig()->SetEnableOltpSink(EvWrite);
     TPortManager pm;
     TServerSettings serverSettings(pm.GetPort(2134));
     serverSettings.SetDomainName("Root")
@@ -4395,7 +4407,6 @@ Y_UNIT_TEST(UncommittedReads) {
 
 Y_UNIT_TEST(LocksBrokenStats) {
     NKikimrConfig::TAppConfig app;
-    app.MutableTableServiceConfig()->SetEnableOltpSink(false);
     TPortManager pm;
     TServerSettings serverSettings(pm.GetPort(2134));
     serverSettings.SetDomainName("Root")
@@ -4422,29 +4433,28 @@ Y_UNIT_TEST(LocksBrokenStats) {
     KqpSimpleBegin(runtime, sessionId, txId, Q_("SELECT * FROM `/Root/table-1` WHERE key = 1;"));
     UNIT_ASSERT(!txId.empty());
 
-    // Set up typed observer to capture TEvProposeTransactionResult
+    // Set up typed observer to capture TEvWriteResult
     // We need to copy the record data since the event pointer may become invalid
-    TMaybe<NKikimrTxDataShard::TEvProposeTransactionResult> breakerRecord;
-    TMaybe<NKikimrTxDataShard::TEvProposeTransactionResult> victimRecord;
-    auto observer = runtime.AddObserver<TEvDataShard::TEvProposeTransactionResult>([&](TEvDataShard::TEvProposeTransactionResult::TPtr& ev) {
+    TMaybe<NKikimrDataEvents::TEvWriteResult> breakerRecord;
+    TMaybe<NKikimrDataEvents::TEvWriteResult> victimRecord;
+    auto observer = runtime.AddObserver<NEvents::TDataEvents::TEvWriteResult>([&](NEvents::TDataEvents::TEvWriteResult::TPtr& ev) {
         auto* result = ev->Get();
-        if (result && result->GetTxKind() == NKikimrTxDataShard::TX_KIND_DATA &&
-            result->GetOrigin() == shard) {
-            if (result->Record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE) {
+        if (result && result->Record.GetOrigin() == shard) {
+            if (result->Record.GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED) {
                 breakerRecord = result->Record;
-            } else if (result->Record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::LOCKS_BROKEN) {
+            } else if (result->Record.GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN) {
                 victimRecord = result->Record;
             }
         }
     });
 
     // Execute SQL using KqpSimpleExec - this will commit immediately and break the locks
-    // The observer will capture TEvProposeTransactionResult during execution
+    // The observer will capture TEvWriteResult during execution
     KqpSimpleExec(runtime, Q_("UPSERT INTO `/Root/table-1` (key, value) VALUES (1, 200);"));
 
     // Verify we captured a COMPLETE result with LocksBrokenAsBreaker set
     UNIT_ASSERT(breakerRecord.Defined());
-    UNIT_ASSERT_VALUES_EQUAL(breakerRecord->GetStatus(), NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);
+    UNIT_ASSERT_VALUES_EQUAL(breakerRecord->GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
     UNIT_ASSERT(breakerRecord->HasTxStats());
     UNIT_ASSERT_VALUES_EQUAL(breakerRecord->GetTxStats().GetLocksBrokenAsBreaker(), 1u);
 
@@ -4454,7 +4464,7 @@ Y_UNIT_TEST(LocksBrokenStats) {
 
     // Verify we captured a LOCKS_BROKEN result
     UNIT_ASSERT(victimRecord.Defined());
-    UNIT_ASSERT_VALUES_EQUAL(victimRecord->GetStatus(), NKikimrTxDataShard::TEvProposeTransactionResult::LOCKS_BROKEN);
+    UNIT_ASSERT_VALUES_EQUAL(victimRecord->GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
 
     auto tableState = ReadTable(server, shards, tableId);
     UNIT_ASSERT(tableState.find("key = 1, value = 200") != TString::npos);

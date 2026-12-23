@@ -5,10 +5,14 @@
 #include "blobstorage_synclogdata.h"
 #include "blobstorage_synclogrecovery.h"
 #include "blobstorage_synclogkeeper_committer.h"
+#include "blobstorage_synclog_private_events.h"
 
 #include <ydb/core/blobstorage/vdisk/synclog/phantom_flag_storage/phantom_flags.h>
 #include <ydb/core/blobstorage/vdisk/synclog/phantom_flag_storage/phantom_flag_storage_state.h>
 #include <ydb/core/blobstorage/vdisk/synclog/phantom_flag_storage/phantom_flag_storage_snapshot.h>
+
+#include <deque>
+#include <vector>
 
 namespace NKikimr {
     namespace NSyncLog {
@@ -42,11 +46,7 @@ namespace NKikimr {
                     ui64 syncLogMaxEntryPointSize);
 
             void Init(std::shared_ptr<IActorNotify> notifier, std::shared_ptr<ILoggerCtx> loggerCtx,
-                    const TActorId& selfId) {
-                Notifier = std::move(notifier);
-                LoggerCtx = std::move(loggerCtx);
-                SelfId = selfId;
-            }
+                    const TActorId& selfId);
 
             bool HasDelayedActions() const { return DelayedActions.HasActions(); }
             bool GetDeleteChunkAndClear() { return std::exchange(DelayedActions.DeleteChunk, false); }
@@ -55,9 +55,15 @@ namespace NKikimr {
                 return SyncLogPtr->GetSnapshot();
             }
 
+            ui64 GetLastLsn() const {
+                return SyncLogPtr->GetLastLsn();
+            }
+
             void FillInSyncLogEssence(TLogEssence *e) const {
                 SyncLogPtr->FillInLogEssence(e);
             }
+
+            void FillInSpaceStat(TEvSyncLogSpaceStatResult *result) const;
 
             // Calculate first lsn in recovery log we must to keep
             ui64 CalculateFirstLsnToKeep() const;
@@ -69,6 +75,7 @@ namespace NKikimr {
 
             // incoming events
             void TrimTailEvent(ui64 trimTailLsn);
+            void AdvanceRecoveryBase(ui64 lsn);
             void BaldLogEvent(bool dropChunksExplicitly);
             void CutLogEvent(ui64 freeUpToLsn);
             void RetryCutLogEvent();
@@ -86,20 +93,36 @@ namespace NKikimr {
             // applies commit result and returns first lsn to keep
             ui64 ApplyCommitResult(TEvSyncLogCommitDone *msg);
 
+            // Dispose the whole on-disk sync log after a chunk write returned
+            // OUT_OF_SPACE. Drops all disk chunks (scheduling them for deletion) and
+            // suppresses swapping memory to disk for the next (disposal) commit.
+            void DisposeDiskSyncLog(const TEvSyncLogDiskOutOfSpace& failedCommit);
+
             void ListChunks(const THashSet<TChunkIdx>& chunksOfInterest, THashSet<TChunkIdx>& chunks);
 
+            void NotePeerReadSnapshot(ui32 orderNumber, ui64 syncedLsn, bool speculative = false);
+            bool ReserveFullSync(ui32 orderNumber, ui64 lsn);
             void UpdateNeighbourSyncedLsn(ui32 orderNumber, ui64 syncedLsn);
 
             // Add flags from cut sync log snapshot
             void FinishPhantomFlagStorageBuilder(TPhantomFlags&& flags, TPhantomFlagThresholds&& thresholds);
-            TPhantomFlagStorageSnapshot GetPhantomFlagStorageSnapshot() const;
+            void RecoverPhantomFlagStorage(TPhantomFlagThresholds&& thresholdsBatch, bool eof);
+            void RequestPhantomFlagStorageSnapshot(TEvPhantomFlagStorageGetSnapshot::TPtr request) const;
+            // Re-issue snapshot request to the persistent processor (used during
+            // streaming recovery to fetch the next chunk).
+            void ContinuePhantomFlagStorageSnapshot(std::unique_ptr<TEvPhantomFlagStorageGetSnapshot> request) const;
+            void UpdatePhantomFlagStorageData(std::optional<TPhantomFlagStorageData>&& data);
+            void RetireExtractedChunks(const std::vector<ui32>& chunkIdxs);
             void ProcessLocalSyncData(ui32 orderNumber, const TString& data);
 
             void UpdateMetrics();
+            void UpdateAtomics(TInstant now);
 
             TVector<ui32> GetChunksToForget() {
                 return std::exchange(ChunksToForget, {});
             }
+
+            void Terminate();
 
         private:
             // VDisk Context
@@ -112,6 +135,7 @@ namespace NKikimr {
             TCommitHistory LastCommit;
             // all vdisk peers synced with this lsn, i.e. confirmed lsn
             ui64 TrimTailLsn = 0;
+            ui64 RecoveryBaseLsn = 0;
             // last request to cut log from Yard/PDisk
             ui64 FreeUpToLsn = 0;
             // actions we must apply but have not applied yet
@@ -128,6 +152,9 @@ namespace NKikimr {
             const ui64 SyncLogMaxEntryPointSize;
             // does it need initial commit?
             bool NeedsInitialCommit;
+            // one-shot flag: when set, the next commit must not swap memory to disk
+            // (used by the disposal commit triggered on OUT_OF_SPACE)
+            bool SuppressSwapToDisk = false;
             // Id of Keeper actor which possesses the state
             TActorId SelfId;
 
@@ -135,10 +162,19 @@ namespace NKikimr {
             std::vector<ui64> SyncedLsns;
             TSyncedMask SyncedMask;
 
+            // A peer can resume anywhere between its request and the last record in its
+            // read snapshot. Full sync can also supply a cursor before the next request.
+            std::vector<TLsnSeg> PeerResumeRanges;
+
+            // First and last DoNotKeep LSN per flagged page. Flag positions in the recovered prefix are unknown.
+            std::deque<TLsnSeg> PossibleDoNotKeepLsns;
+
             // phantom flag storage
             TPhantomFlagStorageState PhantomFlagStorageState;
             TMemorizableControlWrapper EnablePhantomFlagStorage;
+            bool EnablePersistentPhantomFlagStorage;
             TMemorizableControlWrapper PhantomFlagStorageLimit;
+            TMemorizableControlWrapper VolatilePhantomFlagStorageBlobSizeLimit;
 
             ui32 SelfOrderNumber;
 
@@ -147,9 +183,15 @@ namespace NKikimr {
             THashSet<ui32> DeletedChunks;
             THashSet<ui32> DeletedChunksPending;
 
+            std::unordered_map<ui32, ui32> ChunksToExtract;
+
         private:
+            void TrimLog(ui64 lsn);
+            void ExtendPeerResumeRange(ui32 orderNumber, ui64 first, ui64 last);
+            void ForgetTrimmedDoNotKeepLsns(ui64 firstLsn);
+            void TrimBeforeSwap(ui64 confirmedLsn);
             // Fix Disk overflow, i.e. remove some chunks from SyncLog
-            TVector<ui32> FixDiskOverflow(ui32 numChunksToAdd);
+            TVector<TDeletedChunk> FixDiskOverflow(ui32 numChunksToAdd);
             // Build Snapshot of memory pages for swapping to disk
             TMemRecLogSnapshotPtr BuildSwapSnap();
             // We have limits on
@@ -163,10 +205,9 @@ namespace NKikimr {
             // i.e. for those records in SyncLog which keep user data
             ui64 CalculateFirstDataInRecovLogLsnToKeep() const;
             // Schedule chunks deletion and activate PhantomFlagStorage if needed
-            void DropUnsyncedChunks(const TVector<ui32>& chunks,
+            void DropUnsyncedChunks(const TVector<TDeletedChunk>& chunks,
                     const TSyncLogSnapshotPtr& snapshot);
         };
 
     } // NSyncLog
 } // NKikimr
-

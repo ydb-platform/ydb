@@ -1,4 +1,5 @@
 #include "ut_helpers.h"
+#include "console.h"
 #include "console_configs_manager.h"
 #include "console_configs_subscriber.h"
 
@@ -9,13 +10,20 @@
 #include <ydb/core/tablet/bootstrapper.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/testlib/audit_helpers/audit_helper.h>
 
 #include <ydb/library/actors/interconnect/interconnect_impl.h>
 
 #include <ydb/core/testlib/tenant_runtime.h>
+#include <ydb/library/testlib/helpers.h>
+#include <ydb/library/yaml_config/yaml_config.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/system/hostname.h>
+#include <util/generic/algorithm.h>
+#include <util/string/subst.h>
 
 namespace NKikimr {
 
@@ -708,6 +716,38 @@ config:
     cluster_name: cluster1
 )";
 
+const TString YAML_CONFIG_WITH_UNKNOWN = R"(
+---
+metadata:
+  cluster: ""
+  version: 0
+config:
+  log_config:
+    cluster_name: cluster1
+  unknown_field_for_test: 42
+)";
+
+const TString YAML_CONFIG_WITH_UNKNOWN_IN_SELECTOR = R"(
+---
+metadata:
+  cluster: ""
+  version: 0
+config:
+  log_config:
+    cluster_name: cluster1
+allowed_labels:
+  test:
+    type: enum
+    values:
+      ? true
+selector_config:
+- description: selector with unknown
+  selector:
+    test: true
+  config:
+    unknown_in_selector: 7
+)";
+
 const TString YAML_CONFIG_2 = R"(
 ---
 metadata:
@@ -873,7 +913,6 @@ config:
   feature_flags:
     some_removed_feature_flag_example: true
 )";
-
 
 void InitializeTestConfigItems()
 {
@@ -1116,11 +1155,337 @@ TVector<ui64> CheckConfigureLogAffected(TTenantTestRuntime &runtime,
     return {reply->Record.GetAddedItemIds().begin(), reply->Record.GetAddedItemIds().end()};
 }
 
-
-
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TConsoleConfigTests) {
+    Y_UNIT_TEST(TestMainConfigAuditUnknownKeys) {
+        std::vector<std::string> auditLines;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        runtime.RegisterService(NAudit::MakeAuditServiceID(), runtime.Register(
+            NAudit::CreateAuditWriter(Tests::CreateTestAuditLogBackends(auditLines)).release()));
+
+        auto* request = new TEvConsole::TEvReplaceYamlConfigRequest;
+        request->Record.MutableRequest()->set_config(R"(
+metadata:
+  kind: MainConfig
+  cluster: ""
+  version: 0
+config:
+  feature_flags:
+    unknown_audit_option_a: true
+    unknown_audit_option_b: true
+)");
+        runtime.SendToConsole(request);
+        TAutoPtr<IEventHandle> handle;
+        const auto* error = runtime.GrabEdgeEventRethrow<TEvConsole::TEvGenericError>(handle);
+        const auto& record = error->Record;
+        UNIT_ASSERT_VALUES_EQUAL(record.GetYdbStatus(), Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_VALUES_EQUAL(record.IssuesSize(), 2);
+        UNIT_ASSERT_STRING_CONTAINS(record.GetIssues(0).message(), "Unknown key# unknown_audit_option_a");
+        UNIT_ASSERT_STRING_CONTAINS(record.GetIssues(1).message(), "Unknown key# unknown_audit_option_b");
+        const auto reason = NYql::IssuesFromMessageAsString(record.GetIssues());
+
+        runtime.WaitFor("main config audit record", [&] {
+            return AnyOf(auditLines, [](const auto& line) {
+                return line.find("operation=REPLACE DYNCONFIG") != std::string::npos;
+            });
+        }, TDuration::Seconds(10));
+        const auto line = Tests::FindAuditLine(auditLines, "operation=REPLACE DYNCONFIG");
+        UNIT_ASSERT_STRING_CONTAINS(line, "status=ERROR");
+        UNIT_ASSERT_STRING_CONTAINS(line, TStringBuilder() << "reason=" << reason);
+        UNIT_ASSERT_STRING_CONTAINS(line, "/config/feature_flags/unknown_audit_option_a");
+        UNIT_ASSERT_STRING_CONTAINS(line, "/config/feature_flags/unknown_audit_option_b");
+    }
+
+    // Unit test for the unknown/deprecated -> proto conversion helper.
+    Y_UNIT_TEST(BuildYamlConfigUnknownFieldsHelper) {
+        TMap<TString, std::pair<TString, TString>> unknown{
+            {"/config/foo", {"foo", "NKikimrConfig.TAppConfig"}},
+        };
+        TMap<TString, std::pair<TString, TString>> deprecated{
+            {"/config/old", {"old", "NKikimrConfig.TAppConfig"}},
+        };
+
+        NKikimrConsole::TYamlConfigUnknownFields out;
+        BuildYamlConfigUnknownFields(unknown, deprecated, out);
+
+        UNIT_ASSERT_VALUES_EQUAL(out.FieldsSize(), 2u);
+        THashMap<TString, NKikimrConsole::TYamlConfigUnknownField> byName;
+        for (const auto& f : out.GetFields()) {
+            byName[f.GetName()] = f;
+        }
+        UNIT_ASSERT_C(byName.contains("foo"), "missing unknown field 'foo'");
+        UNIT_ASSERT_VALUES_EQUAL(byName.at("foo").GetPath(), "/config/foo");
+        UNIT_ASSERT_VALUES_EQUAL(byName.at("foo").GetProto(), "NKikimrConfig.TAppConfig");
+        UNIT_ASSERT_VALUES_EQUAL(byName.at("foo").GetDeprecated(), false);
+        UNIT_ASSERT_C(byName.contains("old"), "missing deprecated field 'old'");
+        UNIT_ASSERT_VALUES_EQUAL(byName.at("old").GetDeprecated(), true);
+    }
+
+    // Uploading a config with an unknown field (allow_unknown_fields) caches it and
+    // GetAllConfigs returns it.
+    Y_UNIT_TEST(YamlConfigUnknownFieldsRoundTrip) {
+        TTenantTestRuntime runtime(MultipleNodesConsoleTestConfig());
+
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, YAML_CONFIG_WITH_UNKNOWN,
+            /* errorSubstring = */ {}, /* allowUnknownFields = */ true);
+
+        auto *event = new TEvConsole::TEvGetAllConfigsRequest;
+        runtime.SendToConsole(event);
+        TAutoPtr<IEventHandle> handle;
+        auto response = runtime.GrabEdgeEventRethrow<TEvConsole::TEvGetAllConfigsResponse>(handle);
+
+        const auto& unknown = response->Record.GetMainConfigUnknownFields();
+        UNIT_ASSERT_VALUES_EQUAL(unknown.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(unknown[0].GetName(), "unknown_field_for_test");
+        UNIT_ASSERT_VALUES_EQUAL(unknown[0].GetDeprecated(), false);
+    }
+
+    // The cached unknown fields are persisted and survive a console tablet restart
+    // (no re-validation needed on load).
+    Y_UNIT_TEST(YamlConfigUnknownFieldsSurviveReboot) {
+        TTenantTestRuntime runtime(MultipleNodesConsoleTestConfig());
+
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, YAML_CONFIG_WITH_UNKNOWN,
+            /* errorSubstring = */ {}, /* allowUnknownFields = */ true);
+
+        GracefulRestartTablet(runtime, MakeConsoleID(), runtime.AllocateEdgeActor(0));
+
+        auto *event = new TEvConsole::TEvGetAllConfigsRequest;
+        runtime.SendToConsole(event);
+        TAutoPtr<IEventHandle> handle;
+        auto response = runtime.GrabEdgeEventRethrow<TEvConsole::TEvGetAllConfigsResponse>(handle);
+
+        const auto& unknown = response->Record.GetMainConfigUnknownFields();
+        UNIT_ASSERT_VALUES_EQUAL(unknown.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(unknown[0].GetName(), "unknown_field_for_test");
+    }
+
+    // A clean config yields no unknown fields.
+    Y_UNIT_TEST(YamlConfigNoUnknownFieldsWhenClean) {
+        TTenantTestRuntime runtime(MultipleNodesConsoleTestConfig());
+
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, YAML_CONFIG_1);
+
+        auto *event = new TEvConsole::TEvGetAllConfigsRequest;
+        runtime.SendToConsole(event);
+        TAutoPtr<IEventHandle> handle;
+        auto response = runtime.GrabEdgeEventRethrow<TEvConsole::TEvGetAllConfigsResponse>(handle);
+
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetMainConfigUnknownFields().size(), 0);
+    }
+
+    Y_UNIT_TEST(YamlConfigSemanticInvalidSelectorRejected) {
+        TTenantTestRuntime runtime(MultipleNodesConsoleTestConfig());
+
+        CheckReplaceConfig(runtime, Ydb::StatusIds::BAD_REQUEST, R"(
+---
+metadata:
+  cluster: ""
+  version: 0
+config:
+  log_config:
+    cluster_name: base
+allowed_labels:
+  tenant:
+    type: string
+incompatibility_overrides:
+  disable_rules:
+    - builtin_tenant_must_be_defined
+selector_config:
+- description: bad tenant
+  selector:
+    tenant: bad
+  config: !inherit
+    auth_config: !inherit
+      account_lockout: !inherit
+        attempt_reset_duration: not-a-duration
+)",
+            "Cannot parse attempt reset duration");
+    }
+
+    // Shared inputs may vary under selectors, including redundant writes.
+
+    Y_UNIT_TEST(YamlConfigSharedSectionVariationAccepted) {
+        for (bool selected : {false, true}) {
+            TTenantTestRuntime runtime(MultipleNodesConsoleTestConfig());
+            const TString yaml = TStringBuilder() << R"(
+metadata:
+  cluster: ""
+  version: 0
+config:
+  domains_config:
+    domain: [{name: sample}]
+    state_storage: [{ssid: 1, ring: {node: [1], nto_select: 1}}]
+    security_config: {enforce_user_token_requirement: true}
+allowed_labels:
+  deployment: {type: string}
+selector_config:
+- description: shared input variant
+  selector: {deployment: selected}
+  config:
+    domains_config: !inherit
+      security_config: !inherit
+        enforce_user_token_requirement: )" << (selected ? "true" : "false") << "\n";
+            CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, yaml);
+            CheckMainConfigReplacedWith(runtime, yaml);
+        }
+    }
+
+    Y_UNIT_TEST(YamlConfigSharedSectionViolationRejected) {
+        TTenantTestRuntime runtime(MultipleNodesConsoleTestConfig());
+        CheckReplaceConfig(runtime, Ydb::StatusIds::BAD_REQUEST, R"(
+metadata:
+  cluster: ""
+  version: 0
+config:
+  domains_config:
+    domain: [{name: sample}]
+    state_storage: [{ssid: 1, ring: {node: [1], nto_select: 1}}]
+    security_config: {enforce_user_token_requirement: true}
+  monitoring_config: {require_counters_authentication: true}
+allowed_labels:
+  deployment: {type: string}
+selector_config:
+- description: violates monitoring dependency
+  selector: {deployment: selected}
+  config:
+    domains_config: !inherit
+      security_config: !inherit
+        enforce_user_token_requirement: false
+)", "EnforceUserTokenRequirement");
+    }
+
+    // A valid config exercising the projection machinery end-to-end on the
+    // console actor: two independent labels, a deep-merge selector and an
+    // untagged (wholesale-replace) empty-mapping selector must be ACCEPTED.
+
+    Y_UNIT_TEST(YamlConfigJointNbsGrpcViolationRejected) {
+        TTenantTestRuntime runtime(MultipleNodesConsoleTestConfig());
+        CheckReplaceConfig(runtime, Ydb::StatusIds::BAD_REQUEST, R"(
+metadata: {cluster: "", version: 0}
+config:
+  nbs_config: {enabled: true, nbs_frontend_config: {enabled: false}}
+  grpc_config: {port: 2135, start_grpc_proxy: true}
+allowed_labels:
+  a: {type: string}
+  b: {type: string}
+selector_config:
+- description: enable frontend
+  selector: {a: x}
+  config:
+    nbs_config: !inherit
+      nbs_frontend_config: {enabled: true}
+- description: disable proxy
+  selector: {b: x}
+  config:
+    grpc_config: !inherit
+      start_grpc_proxy: false
+)", "GRpcConfig.StartGRpcProxy");
+    }
+
+    Y_UNIT_TEST(YamlConfigEmptyInheritTypeMismatchRejected) {
+        TTenantTestRuntime runtime(MultipleNodesConsoleTestConfig());
+        CheckReplaceConfig(runtime, Ydb::StatusIds::BAD_REQUEST, R"(
+metadata: {cluster: "", version: 0}
+config:
+  log_config: {cluster_name: base}
+allowed_labels:
+  a: {type: string}
+selector_config:
+- description: invalid merge
+  selector: {a: x}
+  config:
+    log_config: !inherit
+      cluster_name: !inherit {}
+)", "Overriding value with different types");
+    }
+
+    Y_UNIT_TEST(YamlConfigSelectorsRepairEveryBaseVariant) {
+        TTenantTestRuntime runtime(MultipleNodesConsoleTestConfig());
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, R"(
+metadata: {cluster: "", version: 0}
+config:
+  log_config: {cluster_name: base}
+  auth_config:
+    password_complexity: {min_length: 1, min_lower_case_count: 2}
+allowed_labels:
+  a: {type: enum, values: {x: {}}}
+selector_config:
+- description: repair every realizable value
+  selector: {a: {in: ['', x]}}
+  config:
+    auth_config:
+      password_complexity: {min_length: 20, min_lower_case_count: 2}
+)");
+    }
+
+    // An unknown field nested inside a selector_config entry is reported with a path that
+    // pinpoints the selector, so the UI can highlight it and its parents in the editable YAML.
+    Y_UNIT_TEST(YamlConfigUnknownFieldsInSelectorHaveSelectorPath) {
+        TTenantTestRuntime runtime(MultipleNodesConsoleTestConfig());
+
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, YAML_CONFIG_WITH_UNKNOWN_IN_SELECTOR,
+            /* errorSubstring = */ {}, /* allowUnknownFields = */ true);
+
+        auto *event = new TEvConsole::TEvGetAllConfigsRequest;
+        runtime.SendToConsole(event);
+        TAutoPtr<IEventHandle> handle;
+        auto response = runtime.GrabEdgeEventRethrow<TEvConsole::TEvGetAllConfigsResponse>(handle);
+
+        const auto& unknown = response->Record.GetMainConfigUnknownFields();
+        UNIT_ASSERT_VALUES_EQUAL(unknown.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(unknown[0].GetName(), "unknown_in_selector");
+        UNIT_ASSERT_VALUES_EQUAL(unknown[0].GetPath(), "/selector_config/0/config/unknown_in_selector");
+        UNIT_ASSERT_VALUES_EQUAL(unknown[0].GetDeprecated(), false);
+    }
+
+    Y_UNIT_TEST(TestDatabaseConfigAuditUnknownKeys) {
+        std::vector<std::string> auditLines;
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableFeatureFlags()->SetDatabaseYamlConfigAllowed(true);
+        auto validator = NYamlConfig::CreateDefaultConfigSwissKnife();
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig(), appConfig);
+        runtime.GetAppData().ConfigSwissKnife = validator.get();
+        runtime.RegisterService(NAudit::MakeAuditServiceID(), runtime.Register(
+            NAudit::CreateAuditWriter(Tests::CreateTestAuditLogBackends(auditLines)).release()));
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, YAML_CONFIG_1);
+
+        auto* request = new TEvConsole::TEvReplaceYamlConfigRequest;
+        request->Record.MutableRequest()->set_allow_absent_database(true);
+        request->Record.MutableRequest()->set_config(R"(
+metadata:
+  kind: DatabaseConfig
+  database: "/dc-1/users/tenant-1"
+  version: 0
+config:
+  feature_flags:
+    unknown_audit_option_a: true
+    unknown_audit_option_b: true
+)");
+        runtime.SendToConsole(request);
+        TAutoPtr<IEventHandle> handle;
+        const auto* error = runtime.GrabEdgeEventRethrow<TEvConsole::TEvGenericError>(handle);
+        const auto& record = error->Record;
+        UNIT_ASSERT_VALUES_EQUAL(record.GetYdbStatus(), Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_VALUES_EQUAL(record.IssuesSize(), 2);
+        UNIT_ASSERT_STRING_CONTAINS(record.GetIssues(0).message(), "Unknown key# unknown_audit_option_a");
+        UNIT_ASSERT_STRING_CONTAINS(record.GetIssues(1).message(), "Unknown key# unknown_audit_option_b");
+        const auto reason = NYql::IssuesFromMessageAsString(record.GetIssues());
+
+        runtime.WaitFor("database config audit record", [&] {
+            return AnyOf(auditLines, [](const auto& line) {
+                return line.find("operation=REPLACE DATABASE CONFIG") != std::string::npos;
+            });
+        }, TDuration::Seconds(10));
+        const auto line = Tests::FindAuditLine(auditLines, "operation=REPLACE DATABASE CONFIG");
+        UNIT_ASSERT_STRING_CONTAINS(line, "status=ERROR");
+        UNIT_ASSERT_STRING_CONTAINS(line, "database=/dc-1/users/tenant-1");
+        UNIT_ASSERT_STRING_CONTAINS(line, TStringBuilder() << "reason=" << reason);
+        UNIT_ASSERT_STRING_CONTAINS(line, "/feature_flags/unknown_audit_option_a");
+        UNIT_ASSERT_STRING_CONTAINS(line, "/feature_flags/unknown_audit_option_b");
+    }
+
     Y_UNIT_TEST(TestAddConfigItem) {
         TTenantTestRuntime runtime(DefaultConsoleTestConfig());
         InitializeTestConfigItems();
@@ -2559,7 +2924,7 @@ Y_UNIT_TEST_SUITE(TConsoleConfigTests) {
 
 namespace {
 
-class TConfigProxy : public TActor<TConfigProxy>, public TTabletExecutedFlat {
+class TConfigProxy : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TConfigProxy>>, public TTabletExecutedFlat {
     void DefaultSignalTabletActive(const TActorContext &) override
     {
         // must be empty
@@ -2589,7 +2954,7 @@ class TConfigProxy : public TActor<TConfigProxy>, public TTabletExecutedFlat {
 
 public:
     TConfigProxy(const TActorId &tablet, TTabletStorageInfo *info, TActorId sink)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, nullptr)
         , Sink(sink)
     {
@@ -3731,6 +4096,116 @@ Y_UNIT_TEST_SUITE(TConsoleConfigSubscriptionTests) {
 }
 
 Y_UNIT_TEST_SUITE(TConsoleInMemoryConfigSubscriptionTests) {
+    Y_UNIT_TEST(TestPendingUpdatesCoalesceAndDrainAfterSubscriptionChanges) {
+        auto config = DefaultConsoleTestConfig();
+        config.CreateConsole = false;
+        TTenantTestRuntime runtime(config);
+        runtime.SetLogPriority(NKikimrServices::CMS_CONFIGS, NLog::PRI_ERROR);
+        auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        const auto provider = runtime.Register(new TConfigsProvider(runtime.Sender, counters));
+        auto scheduled = counters->GetCounter("ScheduledConfigUpdates", false);
+        auto inflight = counters->GetCounter("InflightConfigUpdates", false);
+
+        constexpr ui32 maxInflight = 50;
+        constexpr ui32 subscriberCount = maxInflight + 5;
+        TVector<TActorId> subscribers;
+        THashMap<TActorId, TVector<NKikimrConsole::TConfigSubscriptionNotification>> notifications;
+        auto observer = runtime.AddObserver<TEvConsole::TEvConfigSubscriptionNotification>([&](auto& ev) {
+            if (ev->Sender == provider) {
+                // Allow the real sender's cooldown timer to release throttle slots.
+                runtime.EnableScheduleForActor(ev->GetRecipientRewrite());
+            } else if (auto it = notifications.find(ev->GetRecipientRewrite()); it != notifications.end()) {
+                it->second.push_back(ev->Get()->Record);
+                ev.Reset();
+            }
+        });
+        TBlockEvents<TConfigsProvider::TEvPrivate::TEvWorkerCoolDown> cooldowns(runtime,
+            [&](const auto& ev) { return ev->GetRecipientRewrite() == provider; });
+
+        auto send = [&](TActorId sender, IEventBase* event) {
+            runtime.Send(new IEventHandle(provider, sender, event), 0, true);
+        };
+        auto subscribe = [&](TActorId subscriber, ui64 generation) {
+            auto request = MakeHolder<TEvConsole::TEvConfigSubscriptionRequest>();
+            request->Record.SetGeneration(generation);
+            request->Record.MutableOptions()->SetNodeId(runtime.GetNodeId());
+            request->Record.AddConfigItemKinds(NKikimrConsole::TConfigItem::LogConfigItem);
+            request->Record.SetServeYaml(true);
+            request->Record.SetYamlApiVersion(1);
+            send(subscriber, request.Release());
+            auto response = runtime.GrabEdgeEventRethrow<TEvConsole::TEvConfigSubscriptionResponse>(subscriber);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetGeneration(), generation);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+        };
+        auto sync = [&]() {
+            send(runtime.Sender, new TConfigsProvider::TEvPrivate::TEvUpdateConfigs({},
+                new IEventHandle(runtime.Sender, provider, new TEvents::TEvWakeup())));
+            runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(runtime.Sender);
+        };
+        auto updateYaml = [&](ui64 version) {
+            const TString yaml = TStringBuilder() << "metadata:\n  version: " << version << "\nconfig: {}\n";
+            send(runtime.Sender, new TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig(yaml));
+        };
+
+        for (ui32 i = 0; i < subscriberCount; ++i) {
+            auto subscriber = runtime.AllocateEdgeActor();
+            subscribers.push_back(subscriber);
+            notifications.emplace(subscriber, TVector<NKikimrConsole::TConfigSubscriptionNotification>{});
+            subscribe(subscriber, 1);
+        }
+        runtime.WaitFor("first batch waiting for cooldown", [&]() { return cooldowns.size() == maxInflight; });
+        UNIT_ASSERT_VALUES_EQUAL(inflight->Val(), maxInflight);
+        UNIT_ASSERT_VALUES_EQUAL(scheduled->Val(), subscriberCount - maxInflight);
+
+        // Cancel one queued subscription and replace another without retaining its old generation.
+        const auto canceled = subscribers[maxInflight];
+        const auto replaced = subscribers[maxInflight + 1];
+        send(canceled, new TEvConsole::TEvConfigSubscriptionCanceled(1));
+        subscribe(replaced, 2);
+        send(replaced, new TEvConsole::TEvConfigSubscriptionCanceled(1));
+        sync();
+        UNIT_ASSERT_VALUES_EQUAL(scheduled->Val(), subscriberCount - maxInflight - 1);
+
+        // YAML updates share one pending entry and cannot downgrade an initial full update.
+        updateYaml(1);
+        updateYaml(2);
+        sync();
+        UNIT_ASSERT_VALUES_EQUAL(scheduled->Val(), subscriberCount - 1);
+
+        // A config change upgrades pending YAML work to All; another YAML update preserves All.
+        NKikimrConsole::TConfigItem item;
+        item.MutableId()->SetId(1);
+        item.MutableId()->SetGeneration(1);
+        item.SetKind(NKikimrConsole::TConfigItem::LogConfigItem);
+        item.MutableConfig()->MutableLogConfig()->SetClusterName("queued-config");
+        TConfigModifications modifications;
+        modifications.AddedItems.push_back(new TConfigItem(item));
+        send(runtime.Sender, new TConfigsProvider::TEvPrivate::TEvUpdateConfigs(modifications, {}));
+        updateYaml(3);
+        sync();
+        UNIT_ASSERT_VALUES_EQUAL(scheduled->Val(), subscriberCount - 1);
+        UNIT_ASSERT_VALUES_EQUAL(inflight->Val(), maxInflight);
+
+        cooldowns.Stop().Unblock();
+        runtime.WaitFor("all pending updates and cooldowns drained", [&]() {
+            return scheduled->Val() == 0 && inflight->Val() == 0;
+        });
+        for (ui32 i = 0; i < subscriberCount; ++i) {
+            const auto subscriber = subscribers[i];
+            const auto& updates = notifications.at(subscriber);
+            if (subscriber == canceled) {
+                UNIT_ASSERT(updates.empty());
+                continue;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(updates.size(), i < maxInflight ? 2 : 1);
+            const auto& last = updates.back();
+            UNIT_ASSERT_VALUES_EQUAL(last.GetGeneration(), subscriber == replaced ? 2 : 1);
+            UNIT_ASSERT_VALUES_EQUAL(last.GetOrder(), updates.size());
+            UNIT_ASSERT_VALUES_EQUAL(last.GetConfig().GetLogConfig().GetClusterName(), "queued-config");
+            UNIT_ASSERT_STRING_CONTAINS(last.GetMainYamlConfig(), "version: 3");
+        }
+    }
+
     Y_UNIT_TEST(TestSubscriptionCreate) {
         TTenantTestRuntime runtime(DefaultConsoleTestConfig());
         InitializeTestConfigItems();
@@ -4341,9 +4816,9 @@ Y_UNIT_TEST_SUITE(TConsoleInMemoryConfigSubscriptionTests) {
 
         CheckAddVolatileConfig(runtime, Ydb::StatusIds::SUCCESS, "", 1, 1, VOLATILE_YAML_CONFIG_1_2);
 
-        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS, DATABASE_1_YAML_CONFIG_1, true);
+        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS, DATABASE_1_YAML_CONFIG_1);
 
-        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS, DATABASE_2_YAML_CONFIG_1, true);
+        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS, DATABASE_2_YAML_CONFIG_1);
 
         ITEM_DOMAIN_LOG_1.MutableConfig()->MutableLogConfig()->SetClusterName("cluster-1");
 
@@ -4519,6 +4994,379 @@ Y_UNIT_TEST_SUITE(TConsoleInMemoryConfigSubscriptionTests) {
         UNIT_ASSERT_VALUES_EQUAL(notification->Get()->Record.VolatileConfigsSize(), 2);
         UNIT_ASSERT(notification->Get()->Record.GetVolatileConfigs()[0].GetNotChanged());
         UNIT_ASSERT(notification->Get()->Record.GetVolatileConfigs()[1].GetNotChanged());
+    }
+
+    Y_UNIT_TEST(TestReplaceMainYamlConfigVersionCheck) {
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+
+        const TString mainConfigTemplate = R"(
+---
+metadata:
+  kind: MainConfig
+  cluster: ""
+  version: VERSION
+config:
+  log_config:
+    cluster_name: VALUE
+)";
+
+        auto makeConfig = [&](int version, const TString& value) {
+            TString config = mainConfigTemplate;
+            SubstGlobal(config, "VERSION", ToString(version));
+            SubstGlobal(config, "VALUE", value);
+            return config;
+        };
+
+        // Fresh runtime: YamlVersion = 0. Per documentation, the client must send
+        // the *current* stored version. A version ahead of stored is rejected.
+        CheckReplaceConfig(runtime, Ydb::StatusIds::BAD_REQUEST, makeConfig(1, "A"),
+            "Version mismatch");
+
+        // version: 0 matches stored YamlVersion = 0 — accepted; YamlVersion becomes 1.
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, makeConfig(0, "A"));
+        CheckMainConfigReplacedWith(runtime, makeConfig(0, "A"));
+
+        // version: 2 with stored = 1 — rejected.
+        CheckReplaceConfig(runtime, Ydb::StatusIds::BAD_REQUEST, makeConfig(2, "B"),
+            "Version mismatch");
+
+        // Re-applying the same body with the stale version: 0 is silently
+        // accepted (documented idempotent behaviour: wire == stored - 1 with
+        // identical content). YamlVersion stays at 1.
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, makeConfig(0, "A"));
+        CheckMainConfigReplacedWith(runtime, makeConfig(0, "A"));
+
+        // version: 1 matches stored YamlVersion = 1 — accepted; YamlVersion becomes 2.
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, makeConfig(1, "A"));
+        CheckMainConfigReplacedWith(runtime, makeConfig(1, "A"));
+
+        // version: 2 with a differing body now matches stored — accepted; YamlVersion = 3.
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, makeConfig(2, "B"));
+        CheckMainConfigReplacedWith(runtime, makeConfig(2, "B"));
+
+        // Check if the last set config survives a Console restart
+        GracefulRestartTablet(runtime, MakeConsoleID(), runtime.AllocateEdgeActor(0));
+        CheckMainConfigReplacedWith(runtime, makeConfig(2, "B"));
+    }
+
+    Y_UNIT_TEST(TestReplaceDatabaseYamlConfigVersionCheck) {
+        NKikimrConfig::TAppConfig appcfg;
+        appcfg.MutableFeatureFlags()->SetDatabaseYamlConfigAllowed(true);
+        TTenantTestRuntime runtime(TenantConsoleTestConfig(), appcfg);
+
+        const TString mainConfig = R"(
+---
+metadata:
+  kind: MainConfig
+  cluster: ""
+  version: 0
+config:
+  log_config:
+    cluster_name: A
+)";
+
+        const TString DATABASE = TENANT1_1_NAME;
+        const TString dbConfigTemplate = R"(
+---
+metadata:
+  kind: DatabaseConfig
+  database: "/dc-1/users/tenant-1"
+  version: VERSION
+config:
+  feature_flags:
+    some_removed_feature_flag_example: VALUE
+)";
+
+        auto makeDbConfig = [&](int version, const TString& value) {
+            TString config = dbConfigTemplate;
+            SubstGlobal(config, "VERSION", ToString(version));
+            SubstGlobal(config, "VALUE", value);
+            return config;
+        };
+
+        // Database config is appended into the main config which requires a non-empty main config.
+        // Seed a minimal main config first.
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, mainConfig);
+
+        // Fresh runtime: no per-database config stored, so currentVersion = 0.
+        // Per documentation, the wire version must equal the stored version.
+        // Sending version: 1 must be rejected.
+
+        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::BAD_REQUEST, makeDbConfig(1, "A"),
+            "Version mismatch");
+
+        // version: 0 matches stored currentVersion = 0 — accepted; stored version becomes 1.
+        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS, makeDbConfig(0, "A"));
+        CheckDatabaseConfigReplacedWith(runtime, DATABASE, makeDbConfig(0, "A"));
+
+        // version: 2 with stored = 1 — rejected.
+        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::BAD_REQUEST, makeDbConfig(2, "B"),
+            "Version mismatch");
+
+        // Re-applying the same body with the stale version: 0 is silently
+        // accepted (documented idempotent behaviour: wire == stored - 1 with
+        // identical content). Stored version stays at 1.
+        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS, makeDbConfig(0, "A"));
+        CheckDatabaseConfigReplacedWith(runtime, DATABASE, makeDbConfig(0, "A"));
+
+        // version: 1 matches stored = 1 — accepted; stored version becomes 2.
+        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS, makeDbConfig(1, "A"));
+        CheckDatabaseConfigReplacedWith(runtime, DATABASE, makeDbConfig(1, "A"));
+
+        // version: 2 with a differing body now matches stored = 2 — accepted; version = 3.
+        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS, makeDbConfig(2, "B"));
+        CheckDatabaseConfigReplacedWith(runtime, DATABASE, makeDbConfig(2, "B"));
+
+        // Check if the last set config survives a Console restart
+        GracefulRestartTablet(runtime, MakeConsoleID(), runtime.AllocateEdgeActor(0));
+        CheckDatabaseConfigReplacedWith(runtime, DATABASE, makeDbConfig(2, "B"));
+    }
+
+    void DoTestForceReplaceMainYamlConfig(bool higherVersion) {
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+
+        const TString mainConfigTemplate = R"(
+---
+metadata:
+  kind: MainConfig
+  cluster: ""
+  version: VERSION
+config:
+  log_config:
+    cluster_name: VALUE
+)";
+
+        auto makeConfig = [&](int version, const TString& value) {
+            TString config = mainConfigTemplate;
+            SubstGlobal(config, "VERSION", ToString(version));
+            SubstGlobal(config, "VALUE", value);
+            return config;
+        };
+
+        // 1. Force-apply config with version 10 - treated as version 0; new version = 1
+        CheckForceReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, makeConfig(10, "forced_v10"));
+        CheckMainConfigReplacedWith(runtime, makeConfig(0, "forced_v10"));
+
+        // 2. Force-apply config with version 5 - treated as version 1; new version = 2
+        CheckForceReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, makeConfig(5, "forced_v5"));
+        CheckMainConfigReplacedWith(runtime, makeConfig(1, "forced_v5"));
+
+        // 3. Do sequential (non-forced) applies with correct versions
+        {
+            for (int v = 2; v < 6; v++) {
+                TString fieldValue = (TStringBuilder() << "sequential_" << v);
+                auto config = makeConfig(v, fieldValue);
+                CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, config);
+                CheckMainConfigReplacedWith(runtime, config);
+            }
+        }
+
+        // Current version = 6
+
+        // 4. Force-apply config with LOWER / HIGHER version (by higherVersion)
+        CheckForceReplaceConfig(runtime, Ydb::StatusIds::SUCCESS,
+            higherVersion ? makeConfig(20, "forced_v20") : makeConfig(3, "forced_v3"));
+        CheckMainConfigReplacedWith(runtime, makeConfig(6, higherVersion ? "forced_v20" : "forced_v3"));
+
+        // Current version = 7
+
+        // 5. Check if forced config survives a Console restart
+        GracefulRestartTablet(runtime, MakeConsoleID(), runtime.AllocateEdgeActor(0));
+        // After restart, the forced config must still be active
+        CheckMainConfigReplacedWith(runtime, makeConfig(6, higherVersion ? "forced_v20" : "forced_v3"));
+
+        // 6. Sequential applies again
+        {
+            for (int v = 7; v < 10; v++) {
+                TString fieldValue = (TStringBuilder() << "final_" << v);
+                auto config = makeConfig(v, fieldValue);
+                CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, config);
+                CheckMainConfigReplacedWith(runtime, config);
+            }
+        }
+
+        // Current version = 10
+
+        // 7. Check multiple force-apply works correclty
+        for (int v = 10; v < 13; v++) {
+            CheckForceReplaceConfig(runtime, Ydb::StatusIds::SUCCESS,
+                makeConfig(higherVersion ? 20 : 3, "forced_vX" + ToString(v)));
+            CheckMainConfigReplacedWith(runtime, makeConfig(v, "forced_vX" + ToString(v)));
+        }
+    }
+
+    Y_UNIT_TEST(TestForceReplaceMainYamlConfig) {
+        DoTestForceReplaceMainYamlConfig(/* higherVersion = */ false);
+        DoTestForceReplaceMainYamlConfig(/* higherVersion = */ true);
+    }
+
+    void DoTestForceReplaceDatabaseYamlConfig(bool higherVersion) {
+        NKikimrConfig::TAppConfig appcfg;
+        appcfg.MutableFeatureFlags()->SetDatabaseYamlConfigAllowed(true);
+        TTenantTestRuntime runtime(TenantConsoleTestConfig(), appcfg);
+
+        const TString mainConfig = R"(
+---
+metadata:
+  kind: MainConfig
+  cluster: ""
+  version: 0
+config:
+  log_config:
+    cluster_name: A
+)";
+
+        const TString DATABASE = TENANT1_1_NAME;
+        const TString dbConfigTemplate = R"(
+---
+metadata:
+  kind: DatabaseConfig
+  database: "/dc-1/users/tenant-1"
+  version: VERSION
+config:
+  feature_flags:
+    some_removed_feature_flag_example: VALUE
+)";
+
+        auto makeDbConfig = [&](int version, const TString& value) {
+            TString config = dbConfigTemplate;
+            SubstGlobal(config, "VERSION", ToString(version));
+            SubstGlobal(config, "VALUE", value);
+            return config;
+        };
+
+        // Database config is appended into the main config which requires a non-empty main config.
+        // Seed a minimal main config first.
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, mainConfig);
+
+        // 1. Force-apply database config with version 10 - treated as version 0; new version = 1
+        CheckForceReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS, makeDbConfig(10, "forced_v10"));
+        CheckDatabaseConfigReplacedWith(runtime, DATABASE, makeDbConfig(0, "forced_v10"));
+
+        // 2. Force-apply database config with version 5 - treated as version 1; new version = 2
+        CheckForceReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS, makeDbConfig(5, "forced_v5"));
+        CheckDatabaseConfigReplacedWith(runtime, DATABASE, makeDbConfig(1, "forced_v5"));
+
+        // 3. Do sequential (non-forced) applies with correct versions
+        {
+            for (int v = 2; v < 6; v++) {
+                TString fieldValue = (TStringBuilder() << "sequential_" << v);
+                auto config = makeDbConfig(v, fieldValue);
+                CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS, config);
+                CheckDatabaseConfigReplacedWith(runtime, DATABASE, config);
+            }
+        }
+
+        // Current version = 6
+
+        // 4. Force-apply config with LOWER / HIGHER metadata version (by higherVersion)
+        CheckForceReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS,
+            higherVersion ? makeDbConfig(20, "forced_v20") : makeDbConfig(3, "forced_v3"));
+        CheckDatabaseConfigReplacedWith(runtime, DATABASE, makeDbConfig(6, higherVersion ? "forced_v20" : "forced_v3"));
+
+        // Current version = 7
+
+        // 5. Check if forced config survives a Console restart
+        GracefulRestartTablet(runtime, MakeConsoleID(), runtime.AllocateEdgeActor(0));
+        // After restart, the forced config must still be active
+        CheckDatabaseConfigReplacedWith(runtime, DATABASE, makeDbConfig(6, higherVersion ? "forced_v20" : "forced_v3"));
+
+        // 6. Sequential applies again
+        {
+            for (int v = 7; v < 10; v++) {
+                TString fieldValue = (TStringBuilder() << "final_" << v);
+                auto config = makeDbConfig(v, fieldValue);
+                CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS, config);
+                CheckDatabaseConfigReplacedWith(runtime, DATABASE, config);
+            }
+        }
+
+        // Current version = 10
+
+        // 7. Check multiple force-apply works correclty
+        for (int v = 10; v < 13; v++) {
+            CheckForceReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS,
+                makeDbConfig(higherVersion ? 20 : 3, "forced_vX" + ToString(v)));
+            CheckDatabaseConfigReplacedWith(runtime, DATABASE, makeDbConfig(v, "forced_vX" + ToString(v)));
+        }
+    }
+
+    Y_UNIT_TEST(TestForceReplaceDatabaseYamlConfig) {
+        DoTestForceReplaceDatabaseYamlConfig(/* higherVersion = */ false);
+        DoTestForceReplaceDatabaseYamlConfig(/* higherVersion = */ true);
+    }
+
+    // PrivateDatabaseConfig is marked '(NMarkers.OpaqueConfig) = true'
+    // - unknown fields nested anywhere inside it must NOT cause Console's YAML
+    // validator to reject the config, in both the main cluster YAML and the
+    // per-database YAML.
+
+    Y_UNIT_TEST(TestReplaceMainYamlConfigWithUnknownsUnderPrivateDatabaseConfig) {
+        NKikimrConfig::TAppConfig appcfg;
+        appcfg.MutableFeatureFlags()->SetDatabaseYamlConfigAllowed(true);
+        TTenantTestRuntime runtime(TenantConsoleTestConfig(), appcfg);
+
+        const TString mainConfig = R"(
+---
+metadata:
+  kind: MainConfig
+  cluster: ""
+  version: 0
+config:
+  log_config:
+    cluster_name: A
+  private_database_config:
+    some_unknown_field: 42
+    some_unknown_struct:
+      field_1: 1
+      field_2: abc
+      struct_3:
+        field_1: 2
+        field_2: def
+)";
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, mainConfig);
+        CheckMainConfigReplacedWith(runtime, mainConfig);
+    }
+
+    Y_UNIT_TEST(TestReplaceDatabaseYamlConfigWithUnknownsUnderPrivateDatabaseConfig) {
+        NKikimrConfig::TAppConfig appcfg;
+        appcfg.MutableFeatureFlags()->SetDatabaseYamlConfigAllowed(true);
+        TTenantTestRuntime runtime(TenantConsoleTestConfig(), appcfg);
+
+        const TString mainConfig = R"(
+---
+metadata:
+  kind: MainConfig
+  cluster: ""
+  version: 0
+config:
+  log_config:
+    cluster_name: A
+)";
+
+        const TString DATABASE = TENANT1_1_NAME;
+        const TString databaseConfig = R"(
+---
+metadata:
+  kind: DatabaseConfig
+  database: "/dc-1/users/tenant-1"
+  version: 0
+config:
+  private_database_config:
+    some_unknown_field: 42
+    some_unknown_struct:
+      field_1: 1
+      field_2: abc
+      struct_3:
+        field_1: 2
+        field_2: def
+)";
+        // Database config is appended into the main config which requires a non-empty main config.
+        // Seed a minimal main config first.
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, mainConfig);
+
+        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS, databaseConfig);
+        CheckDatabaseConfigReplacedWith(runtime, DATABASE, databaseConfig);
     }
 }
 
@@ -4766,6 +5614,463 @@ Y_UNIT_TEST_SUITE(TConsoleConfigHelpersTests) {
         auto reply = runtime.GrabEdgeEventRethrow<TEvConsole::TEvRemoveConfigSubscriptionResponse>(handle);
         UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(handle->Cookie, 123);
+    }
+}
+
+Y_UNIT_TEST_SUITE(TConsoleDatabaseConfigSelectorsTests) {
+
+    TTenantTestConfig DatabaseSelectorsTestConfig() {
+        TTenantTestConfig res = DefaultConsoleTestConfig();
+        res.FakeSchemeShard = false;
+        res.Domains[0].Subdomains.clear();
+        res.Nodes[0].TenantPoolConfig.StaticSlots.clear();
+        return res;
+    }
+
+    const TString MainConfigForSelectors = R"(
+---
+metadata:
+  kind: MainConfig
+  cluster: ""
+  version: 0
+config:
+  yaml_config_enabled: true
+  feature_flags:
+    database_yaml_config_allowed: true
+)";
+
+    const TString PermissiveTenantUserAttribute      = TString(NConsole::TENANT_ATTR_ALLOW_DATABASE_CONFIG_SELECTORS);
+    const TString NotAllowedErrorSubstring           = "\\'selector_config\\' and \\'allowed_labels\\' are not allowed";
+    const TString ForbiddenTenantLabelErrorSubstring = "\\'tenant\\' label is forbidden";
+
+    // Check that database selectors cannot introduce unmarked config types without permission.
+    Y_UNIT_TEST(TestDatabaseConfigAllowlistAppliesToSelectors) {
+        NKikimrConfig::TAppConfig appcfg;
+        appcfg.MutableFeatureFlags()->SetDatabaseYamlConfigAllowed(true);
+        TTenantTestRuntime runtime(DatabaseSelectorsTestConfig(), appcfg);
+        CheckCreateTenant(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 1}});
+        CheckSetTenantAttribute(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
+            PermissiveTenantUserAttribute, "true");
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, MainConfigForSelectors);
+        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::BAD_REQUEST, R"(
+metadata:
+  kind: DatabaseConfig
+  database: "/dc-1/users/tenant-1"
+  version: 0
+config: {}
+allowed_labels:
+  deployment:
+    type: string
+selector_config:
+- description: existing database selector policy
+  selector:
+    deployment: selected
+  config:
+    auth_config:
+      account_lockout:
+        attempt_reset_duration: 1s
+)", "is not allowed to be used in the database configuration (for selector with description \\'existing database selector policy\\')");
+    }
+
+    Y_UNIT_TEST(TestAllowDatabaseConfigSelectorsOnlyWithPermissiveTenantUserAttribute) {
+        NKikimrConfig::TAppConfig appcfg;
+        appcfg.MutableFeatureFlags()->SetDatabaseYamlConfigAllowed(true);
+
+        TTenantTestRuntime runtime(DatabaseSelectorsTestConfig(), appcfg);
+        CheckCreateTenant(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 1}});
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, MainConfigForSelectors);
+
+        int dbVersion = 0;
+
+        const TString dbConfigWithSelector = R"(
+---
+metadata:
+  kind: DatabaseConfig
+  database: "/dc-1/users/tenant-1"
+  version: VERSION
+config:
+  feature_flags: !inherit
+    enable_external_hive: false
+selector_config:
+- description: compute
+  selector:
+    node_type: compute
+  config:
+    feature_flags: !inherit
+      enable_external_hive: true
+)";
+
+        const TString dbConfigWithAllowedLabels = R"(
+---
+metadata:
+  kind: DatabaseConfig
+  database: "/dc-1/users/tenant-1"
+  version: VERSION
+config:
+  feature_flags: !inherit
+    enable_external_hive: false
+allowed_labels:
+  some:
+    type: string
+)";
+
+        // Each check perfomed both with 'runtime apply' logic and 'survives Console restart' logic
+
+        // Database config selectors and allowed_labels must be forbidden without PermissiveTenantUserAttribute
+        for (int i = 0; i < 2; i++) {
+            CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::BAD_REQUEST,
+                SubstGlobalCopy(dbConfigWithSelector, "VERSION", ToString(dbVersion).c_str()),
+                NotAllowedErrorSubstring);
+            CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::BAD_REQUEST,
+                SubstGlobalCopy(dbConfigWithAllowedLabels, "VERSION", ToString(dbVersion).c_str()),
+                NotAllowedErrorSubstring);
+
+            GracefulRestartTablet(runtime, MakeConsoleID(), runtime.AllocateEdgeActor(0));
+        }
+
+        // Database config selectors and allowed_labels must be permitted with PermissiveTenantUserAttribute = true
+        CheckSetTenantAttribute(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
+            PermissiveTenantUserAttribute, "true");
+        for (int i = 0; i < 2; i++) {
+            CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS,
+                SubstGlobalCopy(dbConfigWithSelector, "VERSION", ToString(dbVersion++).c_str()));
+            CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS,
+                SubstGlobalCopy(dbConfigWithAllowedLabels, "VERSION", ToString(dbVersion++).c_str()));
+
+            GracefulRestartTablet(runtime, MakeConsoleID(), runtime.AllocateEdgeActor(0));
+        }
+
+
+        // Database config selectors and allowed_labels must be forbidden with PermissiveTenantUserAttribute = false
+        // Previous database config with selectors must still be active
+        auto stalledDbConfigWithSelector = SubstGlobalCopy(dbConfigWithSelector, "VERSION", ToString(dbVersion++).c_str());
+        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS, stalledDbConfigWithSelector);
+
+        CheckSetTenantAttribute(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
+            PermissiveTenantUserAttribute, "false");
+        for (int i = 0; i < 2; i++) {
+            CheckDatabaseConfigReplacedWith(runtime, TENANT1_1_NAME, stalledDbConfigWithSelector);
+
+            CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::BAD_REQUEST,
+                SubstGlobalCopy(dbConfigWithSelector, "VERSION", ToString(dbVersion).c_str()),
+                NotAllowedErrorSubstring);
+            CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::BAD_REQUEST,
+                SubstGlobalCopy(dbConfigWithAllowedLabels, "VERSION", ToString(dbVersion).c_str()),
+                NotAllowedErrorSubstring);
+
+            GracefulRestartTablet(runtime, MakeConsoleID(), runtime.AllocateEdgeActor(0));
+        }
+
+        // Database config selectors and allowed_labels must be forbidden when PermissiveTenantUserAttribute deleted
+        CheckSetTenantAttribute(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
+            PermissiveTenantUserAttribute, "");
+        for (int i = 0; i < 2; i++) {
+            CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::BAD_REQUEST,
+                SubstGlobalCopy(dbConfigWithSelector, "VERSION", ToString(dbVersion).c_str()),
+                NotAllowedErrorSubstring);
+            CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::BAD_REQUEST,
+                SubstGlobalCopy(dbConfigWithAllowedLabels, "VERSION", ToString(dbVersion).c_str()),
+                NotAllowedErrorSubstring);
+
+            GracefulRestartTablet(runtime, MakeConsoleID(), runtime.AllocateEdgeActor(0));
+        }
+    }
+
+    Y_UNIT_TEST(TestRejectTenantLabelInSelectorsAndAllowedLabels) {
+        NKikimrConfig::TAppConfig appcfg;
+        appcfg.MutableFeatureFlags()->SetDatabaseYamlConfigAllowed(true);
+
+        TTenantTestRuntime runtime(DatabaseSelectorsTestConfig(), appcfg);
+        CheckCreateTenant(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 1}});
+        CheckSetTenantAttribute(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
+            PermissiveTenantUserAttribute, "true");
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, MainConfigForSelectors);
+
+        const TString dbConfigWithSelector = R"(
+---
+metadata:
+  kind: DatabaseConfig
+  database: "/dc-1/users/tenant-1"
+  version: 0
+config:
+  feature_flags: !inherit
+    enable_external_hive: false
+selector_config:
+- description: tenant selector
+  selector:
+    tenant: /some/tenant
+  config:
+    feature_flags: !inherit
+      enable_external_hive: true
+)";
+
+        const TString dbConfigWithAllowedLabels = R"(
+---
+metadata:
+  kind: DatabaseConfig
+  database: "/dc-1/users/tenant-1"
+  version: 0
+config:
+  feature_flags: !inherit
+    enable_external_hive: false
+allowed_labels:
+  tenant:
+    type: string
+)";
+
+        // 'tenant' label in selectors must be forbidden
+        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::BAD_REQUEST, dbConfigWithSelector,
+            ForbiddenTenantLabelErrorSubstring);
+
+        // 'tenant' label in allowed_labels must be forbidden
+        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::BAD_REQUEST, dbConfigWithAllowedLabels,
+            ForbiddenTenantLabelErrorSubstring);
+    }
+
+    Y_UNIT_TEST(TestImplicitNodeTypeLabelAllowed) {
+        NKikimrConfig::TAppConfig appcfg;
+        appcfg.MutableFeatureFlags()->SetDatabaseYamlConfigAllowed(true);
+
+        TTenantTestRuntime runtime(DatabaseSelectorsTestConfig(), appcfg);
+        CheckCreateTenant(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 1}});
+        CheckSetTenantAttribute(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
+            PermissiveTenantUserAttribute, "true");
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, MainConfigForSelectors);
+
+        const TString dbConfig = R"(
+---
+metadata:
+  kind: DatabaseConfig
+  database: "/dc-1/users/tenant-1"
+  version: 0
+
+config:
+  feature_flags: !inherit
+    enable_external_hive: false
+
+selector_config:
+
+- description: node_type selector
+  selector:
+    node_type: a
+  config:
+    feature_flags: !inherit
+      enable_external_hive: true
+)";
+        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS, dbConfig);
+    }
+}
+
+Y_UNIT_TEST_SUITE(TConsoleDatabaseConfigTypesTests) {
+
+    // Check type permissions in the base config and in every declared selector independently of node labels.
+    void CheckConfigTypes(const TString& permission, bool unmarkedInBase, TMaybe<bool> unmarkedInSelector)
+    {
+        // Create a database with independent permissions for selectors and unmarked config types.
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableFeatureFlags()->SetDatabaseYamlConfigAllowed(true);
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig(), appConfig);
+        TVector<std::pair<TString, TString>> attributes;
+        if (permission) {
+            attributes.emplace_back(TString(TENANT_ATTR_ALLOW_ALL_TYPES_IN_DATABASE_CONFIG), permission);
+        }
+        if (unmarkedInSelector.Defined()) {
+            attributes.emplace_back(TString(TENANT_ATTR_ALLOW_DATABASE_CONFIG_SELECTORS), "true");
+        }
+        CheckCreateTenant(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 1}}, attributes);
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, R"(
+metadata:
+  kind: MainConfig
+  cluster: ""
+  version: 0
+config:
+  yaml_config_enabled: true
+  feature_flags:
+    database_yaml_config_allowed: true
+)");
+
+        // Build the requested placement of marked and unmarked config types.
+        TString config = R"(
+metadata:
+  kind: DatabaseConfig
+  database: "/dc-1/users/tenant-1"
+  version: 0
+config:
+  feature_flags: {}
+)";
+        if (unmarkedInBase) {
+            config += R"(
+  auth_config:
+    account_lockout:
+      attempt_reset_duration: 1s
+)";
+        }
+        if (unmarkedInSelector.Defined()) {
+            config += R"(
+selector_config:
+- description: marked selector
+  selector: {}
+  config:
+    feature_flags: !inherit
+      enable_external_hive: true
+)";
+            if (*unmarkedInSelector) {
+                config += R"(
+- description: unmarked selector
+  selector:
+    node_type: compute
+  config:
+    auth_config: !inherit
+      account_lockout:
+        attempt_reset_duration: 1s
+)";
+            }
+        }
+
+        // Reject unmarked types when permission is absent or false and identify the offending selector.
+        const bool allowed = permission == "true" || (!unmarkedInBase && !unmarkedInSelector.GetOrElse(false));
+        if (allowed) {
+            CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS, config);
+            return;
+        }
+        auto* request = new TEvConsole::TEvReplaceYamlConfigRequest;
+        request->Record.MutableRequest()->set_config(config);
+        runtime.SendToConsole(request);
+        TAutoPtr<IEventHandle> handle;
+        auto [success, error] = runtime.GrabEdgeEventsRethrow<
+            TEvConsole::TEvReplaceYamlConfigResponse, TEvConsole::TEvGenericError>(handle, TDuration::Seconds(1));
+        UNIT_ASSERT_C(!success && error, "Expected a rejected database config");
+        UNIT_ASSERT_VALUES_EQUAL(error->Record.GetYdbStatus(), Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT(!error->Record.GetIssues().empty());
+        const auto& message = error->Record.GetIssues(0).message();
+        UNIT_ASSERT_STRING_CONTAINS(message, "'auth_config' is not allowed to be used in the database configuration");
+        if (unmarkedInBase) {
+            UNIT_ASSERT_C(message.find("for selector with description") == TString::npos, message);
+        } else {
+            UNIT_ASSERT_STRING_CONTAINS(message, "for selector with description 'unmarked selector'");
+        }
+    }
+
+    // Check both permission values with and without unmarked types in a config without selectors.
+    Y_UNIT_TEST_QUAD(ConfigTypesWithoutSelectors, allowAllTypes, unmarkedInBase) {
+        CheckConfigTypes(allowAllTypes ? "true" : "false", unmarkedInBase, Nothing());
+    }
+
+    // Check every placement of unmarked types in the base and selectors with both permission values.
+    Y_UNIT_TEST_OCTET(ConfigTypesWithSelectors, allowAllTypes, unmarkedInBase, unmarkedInSelector) {
+        CheckConfigTypes(allowAllTypes ? "true" : "false", unmarkedInBase, unmarkedInSelector);
+    }
+
+    // Check that an absent attribute defaults to false without selectors and with either selector type.
+    Y_UNIT_TEST_TWIN(ConfigTypesWithoutAttribute, unmarkedInBase) {
+        CheckConfigTypes({}, unmarkedInBase, Nothing());
+        CheckConfigTypes({}, unmarkedInBase, false);
+        CheckConfigTypes({}, unmarkedInBase, true);
+    }
+
+    // Verify attribute permissions, persistence, isolation, and validation for unmarked config types.
+    Y_UNIT_TEST_TWIN(AllowAllTypesInDatabaseConfig, allowAtCreation) {
+        // Create a database with content validation and an optional creation-time permission.
+        NKikimrConfig::TAppConfig appcfg;
+        appcfg.MutableFeatureFlags()->SetDatabaseYamlConfigAllowed(true);
+        auto configValidator = NYamlConfig::CreateDefaultConfigSwissKnife();
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig(), appcfg);
+        runtime.GetAppData().ConfigSwissKnife = configValidator.get();
+        const TString attribute = TString(TENANT_ATTR_ALLOW_ALL_TYPES_IN_DATABASE_CONFIG);
+        TVector<std::pair<TString, TString>> attributes;
+        if (allowAtCreation) {
+            attributes.emplace_back(attribute, "true");
+        }
+        CheckCreateTenant(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 1}}, attributes);
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, R"(
+metadata:
+  kind: MainConfig
+  cluster: ""
+  version: 0
+config:
+  yaml_config_enabled: true
+  feature_flags:
+    database_yaml_config_allowed: true
+)");
+        const TString configTemplate = R"(
+metadata:
+  kind: DatabaseConfig
+  database: "/dc-1/users/tenant-1"
+  version: VERSION
+config:
+  auth_config:
+    account_lockout:
+      attempt_reset_duration: 1s
+)";
+        auto makeConfig = [&](int version) {
+            return SubstGlobalCopy(configTemplate, "VERSION", ToString(version).c_str());
+        };
+        const TString notAllowed = "is not allowed to be used in the database configuration";
+
+        // Require explicit permission when the attribute was not set at creation.
+        if (!allowAtCreation) {
+            CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::BAD_REQUEST, makeConfig(0), notAllowed);
+            CheckSetTenantAttribute(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, attribute, "true");
+        }
+
+        // Accept unmarked sections and retain the permission and config across Console restarts.
+        int version = 0;
+        TString storedConfig;
+        for (int i = 0; i < 2; ++i) {
+            storedConfig = makeConfig(version++);
+            CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS, storedConfig);
+            GracefulRestartTablet(runtime, MakeConsoleID(), runtime.AllocateEdgeActor(0));
+            CheckDatabaseConfigReplacedWith(runtime, TENANT1_1_NAME, storedConfig);
+        }
+
+        // Keep the permission scoped to the database whose attribute is enabled.
+        CheckCreateTenant(runtime, TENANT1_2_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 1}});
+        const TString otherConfig = SubstGlobalCopy(makeConfig(0), TENANT1_1_NAME, TENANT1_2_NAME);
+        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::BAD_REQUEST, otherConfig, notAllowed);
+
+        // Reject new uploads after disabling or deleting the attribute while retaining the stored config.
+        for (const TString& value : {"false", "no", "off", "0", "invalid", ""}) {
+            CheckSetTenantAttribute(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, attribute, value);
+            for (int i = 0; i < 2; ++i) {
+                CheckDatabaseConfigReplacedWith(runtime, TENANT1_1_NAME, storedConfig);
+                CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::BAD_REQUEST, makeConfig(version), notAllowed);
+                if (i == 0) {
+                    GracefulRestartTablet(runtime, MakeConsoleID(), runtime.AllocateEdgeActor(0));
+                }
+            }
+        }
+
+        // Continue accepting marked sections after the permission is removed.
+        TString markedConfig = R"(
+metadata:
+  kind: DatabaseConfig
+  database: "/dc-1/users/tenant-1"
+  version: VERSION
+config:
+  feature_flags: {}
+)";
+        SubstGlobal(markedConfig, "VERSION", ToString(version++));
+        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::SUCCESS, markedConfig);
+
+        // Re-enable unmarked sections without bypassing config content validation.
+        CheckSetTenantAttribute(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, attribute, "true");
+        const TString invalidConfig = SubstGlobalCopy(makeConfig(version), "1s", "invalid");
+        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::BAD_REQUEST, invalidConfig,
+            "Cannot parse attempt reset duration");
+        const TString unknownConfig = makeConfig(version) + R"(
+  unknown_config_type: {})";
+        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::BAD_REQUEST, unknownConfig, "Unknown key");
+
+        // Keep the separate permission for database selectors in effect.
+        const TString selectorConfig = makeConfig(version) + R"(
+selector_config:
+- description: database selector
+  selector:
+    node_type: compute
+  config: {}
+)";
+        CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::BAD_REQUEST, selectorConfig,
+            "are not allowed for database");
     }
 }
 

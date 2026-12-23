@@ -18,6 +18,7 @@
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/interconnect/interconnect.h>
+#include <ydb/public/api/protos/draft/ydb_dynamic_config.pb.h>
 
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 
@@ -28,6 +29,13 @@ using NTabletFlatExecutor::TTransactionBase;
 using NTabletFlatExecutor::TTransactionContext;
 
 class TConsole;
+
+// Converts the unknown/deprecated field maps collected during YAML config validation
+// into the persisted/served proto snapshot. Deprecated fields get Deprecated=true.
+void BuildYamlConfigUnknownFields(
+    const TMap<TString, std::pair<TString, TString>>& unknownFields,
+    const TMap<TString, std::pair<TString, TString>>& deprecatedFields,
+    NKikimrConsole::TYamlConfigUnknownFields& out);
 
 class TConfigsManager : public TActorBootstrapped<TConfigsManager> {
 private:
@@ -89,6 +97,9 @@ public:
 
     void ReplaceDatabaseConfigMetadata(const TString &config, bool force, TUpdateDatabaseConfigOpContext& opCtx);
     void ValidateDatabaseConfig(TUpdateDatabaseConfigOpContext& opCtx);
+    bool IsDatabaseConfigSelectorsAllowed(const TString& database) const;
+    // Check whether the database attribute enables config types without AllowInDatabaseConfig.
+    bool IsAllTypesInDatabaseConfigAllowed(const TString& database) const;
 
     void SendInReply(const TActorId& sender, const TActorId& icSession, std::unique_ptr<IEventBase> ev, ui64 cookie = 0);
 
@@ -137,6 +148,10 @@ public:
                                                 const TActorContext &ctx) const;
 
 private:
+    // Read a tenant bool attribute, defaulting to false for a missing tenant,
+    // missing attribute, or invalid value.
+    bool IsTenantBoolAttributeEnabled(const TString& database, TStringBuf key) const;
+
     class TTxAddConfigSubscription;
     class TTxCleanupSubscriptions;
     class TTxConfigure;
@@ -213,6 +228,8 @@ private:
     template <typename TRequestEvent, typename TResponse>
     bool CheckSession(TEventHandle<TRequestEvent>& ev, std::unique_ptr<TResponse>& failEvent, TResponse::ProtoRecordType::EStatus status);
 
+    bool IsCurrentConfigSession(const TActorId& senderId, const TActorId& pipeServerId) const;
+
     template <class T>
     void HandleWithRights(T &ev, const TActorContext &ctx) {
         constexpr bool HasHandleUnauthorized = requires(T &ev) {
@@ -220,7 +237,7 @@ private:
         };
 
         constexpr bool HasBypassAuth = std::is_same_v<
-            std::decay_t<T>, 
+            std::decay_t<T>,
             typename TEvConsole::TEvGetAllConfigsRequest::TPtr
         > || std::is_same_v<
             std::decay_t<T>,
@@ -299,7 +316,7 @@ private:
             IgnoreFunc(TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse);
 
         default:
-            break; 
+            break;
         }
     }
 
@@ -350,6 +367,9 @@ private:
     TString ClusterName;
     ui32 YamlVersion = 0;
     TString MainYamlConfig;
+    // Unknown/deprecated fields of MainYamlConfig, cached from the moment the config was uploaded
+    // (computed during ValidateMainConfig, persisted in Schema::YamlConfig::UnknownFields).
+    NKikimrConsole::TYamlConfigUnknownFields MainYamlConfigUnknownFields;
     THashMap<TString, TDatabaseYamlConfig> DatabaseYamlConfigs;
     bool YamlDropped = false;
     bool YamlReadOnly = true;

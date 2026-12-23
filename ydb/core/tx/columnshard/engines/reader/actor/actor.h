@@ -1,6 +1,6 @@
 #pragma once
 #include <ydb/core/formats/arrow/converter.h>
-#include <ydb/core/kqp/compute_actor/kqp_compute_events.h>
+#include <ydb/core/kqp/common/events/scan.h>
 #include <ydb/core/tx/columnshard/blobs_action/abstract/storages_manager.h>
 #include <ydb/core/tx/columnshard/column_fetching/manager.h>
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
@@ -8,29 +8,37 @@
 #include <ydb/core/tx/columnshard/engines/reader/abstract/abstract.h>
 #include <ydb/core/tx/columnshard/engines/reader/abstract/read_context.h>
 #include <ydb/core/tx/columnshard/engines/reader/abstract/read_metadata.h>
-#include <ydb/core/tx/conveyor_composite/usage/config.h>
+#include <ydb/core/tx/conveyor_composite/common/config/config.h>
 #include <ydb/core/tx/tracing/usage/tracing.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/log.h>
+#include <ydb/library/actors/struct_log/log_stack.h>
 #include <ydb/library/chunks_limiter/chunks_limiter.h>
+
+#include <library/cpp/lwtrace/all.h>
 
 namespace NKikimr::NOlap::NReader {
 
-class TColumnShardScan: public TActorBootstrapped<TColumnShardScan>,
-                        NArrow::IRowWriter,
-                        NColumnShard::TMonitoringObjectsCounter<TColumnShardScan> {
+class TColumnShardScan: public TActorBootstrapped<TColumnShardScan>, NArrow::IRowWriter,
+                        public NColumnShard::TMonitoringObjectsCounter<TColumnShardScan> {
 private:
     TActorId ResourceSubscribeActorId;
-    TActorId ReadCoordinatorActorId;
     const std::shared_ptr<IStoragesManager> StoragesManager;
     const std::shared_ptr<NDataAccessorControl::IDataAccessorsManager> DataAccessorsManager;
     const std::shared_ptr<NColumnFetching::TColumnDataManager> ColumnDataManager;
     std::optional<TMonotonic> StartInstant;
     std::optional<TMonotonic> FinishInstant;
+    std::shared_ptr<NLWTrace::TOrbit> ScanOrbit;
+    const ui64 PathId;
+    const std::optional<NKqp::NScheduler::NHdrf::TFullPoolId> SchedulerPool;
 
 public:
     virtual void PassAway() override;
+
+    const std::shared_ptr<NLWTrace::TOrbit>& GetScanOrbit() const {
+        return ScanOrbit;
+    }
 
     TColumnShardScan(const TActorId& columnShardActorId, const TActorId& scanComputeActorId, const TActorId& scanDiagnosticsActorId,
         const std::shared_ptr<IStoragesManager>& storagesManager,
@@ -38,27 +46,44 @@ public:
         const std::shared_ptr<NColumnFetching::TColumnDataManager>& columnDataManager, const TComputeShardingPolicy& computeShardingPolicy,
         ui32 scanId, ui64 txId, ui32 scanGen, ui64 requestCookie, ui64 tabletId, TDuration timeout,
         const TReadMetadataBase::TConstPtr& readMetadataRange, NKikimrDataEvents::EDataFormat dataFormat,
-        const NColumnShard::TScanCounters& scanCountersPool, const NConveyorComposite::TCPULimitsConfig& cpuLimits);
+        const NColumnShard::TScanCounters& scanCountersPool, const NConveyorComposite::TCPULimitsConfig& cpuLimits,
+        std::shared_ptr<NLWTrace::TOrbit> orbit, ui64 pathId = 0,
+        std::optional<NKqp::NScheduler::NHdrf::TFullPoolId> schedulerPool = std::nullopt);
 
     void Bootstrap(const TActorContext& ctx);
 
 private:
     STATEFN(StateScan) {
         auto g = Stats->MakeGuard("processing", IS_INFO_LOG_ENABLED(NKikimrServices::TX_COLUMNSHARD_SCAN));
-        TLogContextGuard gLogging(NActors::TLogContextBuilder::Build(NKikimrServices::TX_COLUMNSHARD_SCAN) ("SelfId", SelfId())("TabletId",
-                    TabletId)("ScanId", ScanId)("TxId", TxId)("ScanGen", ScanGen)("task_identifier", ReadMetadataRange->GetScanIdentifier()));
-        switch (ev->GetTypeRewrite()) {
-            hFunc(NKqp::TEvKqpCompute::TEvScanDataAck, HandleScan);
-            hFunc(NKqp::TEvKqpCompute::TEvScanPing, HandleScan);
-            hFunc(NKqp::TEvKqp::TEvAbortExecution, HandleScan);
-            hFunc(NActors::TEvents::TEvPoison, HandleScan);
-            hFunc(TEvents::TEvUndelivered, HandleScan);
-            hFunc(TEvents::TEvWakeup, HandleScan);
-            hFunc(NColumnShard::TEvPrivate::TEvTaskProcessedResult, HandleScan);
-            default:
-                AFL_VERIFY(false)("unexpected_event", ev->GetTypeName());
+        YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_SCAN,
+            {"selfId", SelfId()},
+            {"tabletId", TabletId},
+            {"scanId", ScanId},
+            {"txId", TxId},
+            {"scanGen", ScanGen},
+            {"taskIdentifier", ReadMetadataRange->GetScanIdentifier()});
+        try {
+            switch (ev->GetTypeRewrite()) {
+                hFunc(NKqp::TEvKqpCompute::TEvScanDataAck, HandleScan);
+                hFunc(NKqp::TEvKqpCompute::TEvScanPing, HandleScan);
+                hFunc(NKqp::TEvKqp::TEvAbortExecution, HandleScan);
+                hFunc(NActors::TEvents::TEvPoison, HandleScan);
+                hFunc(TEvents::TEvUndelivered, HandleScan);
+                hFunc(TEvents::TEvWakeup, HandleScan);
+                hFunc(NColumnShard::TEvPrivate::TEvTaskProcessedResult, HandleScan);
+                default:
+                    YDB_LOG_VERIFY(false,
+                        {"unexpectedEvent", ev->GetTypeName()});
+            }
+        } catch (...) {
+            // Release builds report the violated invariants of the data processing (ydb/core/formats) as exceptions:
+            // the scan fails, the node stays alive.
+            OnUnexpectedException(CurrentExceptionMessage());
         }
     }
+
+    // Fails the scan with the message of the exception caught on the scan path (noop after Finish()).
+    void OnUnexpectedException(const TString& message);
 
     void HandleScan(NColumnShard::TEvPrivate::TEvTaskProcessedResult::TPtr& ev);
 
@@ -68,6 +93,7 @@ private:
 
     // Returns true if it was able to produce new batch
     bool ProduceResults() noexcept;
+    bool ProduceResultsImpl();
 
     void ContinueProcessing();
 
@@ -95,7 +121,8 @@ private:
 
     public:
         TScanStatsOwner(const TReadStats& stats)
-            : Stats(stats) {
+            : Stats(stats)
+        {
         }
 
         virtual THashMap<TString, ui64> GetMetrics() const override {
@@ -107,9 +134,10 @@ private:
         }
     };
 
-    bool SendResult(bool pageFault, bool lastBatch);
+    bool SendResult(bool pageFault, bool lastBatch, ui64 sourceId = 0);
 
     void SendScanError(const TString& reason);
+    void SendScanAborted();
 
     void Finish(const NColumnShard::TScanCounters::EStatusFinish status);
 
@@ -125,6 +153,8 @@ private:
 private:
     const TActorId ColumnShardActorId;
     const TActorId ReadBlobsActorId;
+    // The KQP compute actor for a client scan; for an internal scan, the actor that asked for it -- the
+    // restore actor of a write, for instance. Both speak the TEvKqpCompute scan protocol.
     const TActorId ScanComputeActorId;
     const TActorId ScanDiagnosticsActorId;
     std::optional<TMonotonic> AckReceivedInstant;
@@ -169,8 +199,10 @@ private:
     public:
         TBlobStats(const NMonitoring::THistogramPtr blobDurationsCounter, const NMonitoring::THistogramPtr byteDurationsCounter)
             : BlobDurationsCounter(blobDurationsCounter)
-            , ByteDurationsCounter(byteDurationsCounter) {
+            , ByteDurationsCounter(byteDurationsCounter)
+        {
         }
+
         void Received(const TBlobRange& br, const TDuration d) {
             ReadingDurationSum += d;
             ReadingDurationMax = Max(ReadingDurationMax, d);
@@ -179,6 +211,7 @@ private:
             BlobDurationsCounter->Collect(d.MilliSeconds());
             ByteDurationsCounter->Collect((i64)d.MilliSeconds(), br.Size);
         }
+
         TString DebugString() const {
             TStringBuilder sb;
             if (PartsCount) {
@@ -200,6 +233,10 @@ private:
     ui64 RowsSum = 0;
     ui64 PacksSum = 0;
     ui64 Bytes = 0;
+    ui64 TotalPartialSourcesCount = 0;
+    ui64 TotalBlobBytes = 0;
+    ui64 TotalRawBytes = 0;
+    ui64 TotalRowsCount = 0;
     ui32 PageFaults = 0;
     TInstant StartWaitTime;
     TDuration WaitTime;

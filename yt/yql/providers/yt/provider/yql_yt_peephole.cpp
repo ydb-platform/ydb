@@ -41,7 +41,7 @@ private:
         } else if (const auto& read = input.Maybe<TYtReadTable>()) {
             lengthRes = 0ULL;
             for (auto path: read.Cast().Input().Item(0).Paths()) {
-                if (const auto& info = TYtTableBaseInfo::Parse(path.Table()); info->Stat && info->Meta && !info->Meta->IsDynamic && path.Ranges().Maybe<TCoVoid>() && path.QLFilter().Maybe<TCoVoid>())
+                if (const auto& info = TYtTableBaseInfo::Parse(path.Table()); info->Stat && info->Meta && !info->Meta->IsDynamic && !info->Meta->HasRLS && path.Ranges().Maybe<TCoVoid>() && path.QLFilter().Maybe<TCoVoid>())
                     lengthRes = *lengthRes + info->Stat->RecordsCount;
                 else {
                     lengthRes = std::nullopt;
@@ -100,6 +100,7 @@ private:
         auto writeOptions = Settings_.at("yt_writeOptions");
         auto outSpec = Settings_.at("yt_outSpec");
         auto tx = Settings_.at("yt_tx");
+        const auto& dqWriterOptions = Settings_.at("yt_dq_writer_options");
 
         YQL_ENSURE(!HasSetting(wideWrite.Settings().Ref(), "table"));
 
@@ -140,6 +141,10 @@ private:
             .Add() // yt_file gateway specific
                 .Name().Value("tableType", TNodeFlags::Default).Build()
                 .Value<TCoAtom>().Value(tableType).Build()
+            .Build()
+            .Add()
+                .Name().Value("dqWriterOptions", TNodeFlags::Default).Build()
+                .Value<TCoAtom>().Value(dqWriterOptions).Build()
             .Build()
             .Done().Ptr();
 

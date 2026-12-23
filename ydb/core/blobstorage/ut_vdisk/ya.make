@@ -5,6 +5,7 @@ FORK_SUBTESTS()
 SPLIT_FACTOR(20)
 
 SIZE(MEDIUM)
+REQUIREMENTS(cpu:1)
 
 SRCS(
     defaults.h
@@ -31,3 +32,7 @@ PEERDIR(
 YQL_LAST_ABI_VERSION()
 
 END()
+
+RECURSE_FOR_TESTS(
+    ut_selector_coro
+)

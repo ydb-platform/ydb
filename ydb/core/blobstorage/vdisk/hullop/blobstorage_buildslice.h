@@ -235,11 +235,35 @@ namespace NKikimr {
         Y_VERIFY_S(!addIt.Valid(), vctx->VDiskLogPrefix);
         Y_VERIFY_S(!delIt.Valid(), vctx->VDiskLogPrefix); // ensure we didn't miss something
 
+        // Deleting or rewriting an SST on any level can leave the last DoNotKeep in
+        // Level 0. Recheck zero-output estimates before the next emergency bid.
+        if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+            delIt.SeekToFirst();
+            if (ctask.CollectDeletedSsts() && delIt.Valid() && res->Level0CurSstsNum()) {
+                // DelSst can remove many SSTs at once. Scan Level 0 once for the whole range.
+                TKey firstKey = delIt.Get().SstPtr->FirstKey();
+                TKey lastKey = delIt.Get().SstPtr->LastKey();
+                for (delIt.Next(); delIt.Valid(); delIt.Next()) {
+                    const auto removed = delIt.Get().SstPtr;
+                    firstKey = Min(firstKey, removed->FirstKey());
+                    lastKey = Max(lastKey, removed->LastKey());
+                }
+                auto it = res->GetLevel0SstIterator(res->Level0CurSstsNum());
+                for (it.SeekToFirst(); it.Valid(); it.Next()) {
+                    const auto sst = it.Get();
+                    const auto ratio = sst->StorageRatio.Get();
+                    if (ratio && ratio->CanDeleteSst() && sst->FirstKey() <= lastKey && firstKey <= sst->LastKey()) {
+                        sst->ResetStorageRatio();
+                    }
+                }
+            }
+        }
+
 #ifdef HULL_COMPACT_APPLY
         debugOutput << " RESULT\n" << res->ToString("  ");
-        LOG_DEBUG(ctx, NKikimrServices::BS_HULLCOMP, VDISKP(vctx, "%s", ~debugOutput.Str()));
+        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, VDISKP(vctx, "%s", ~debugOutput.Str()));
 #else
-        LOG_DEBUG(ctx, NKikimrServices::BS_HULLCOMP, VDISKP(vctx, "Changes to Hull applied"));
+        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, VDISKP(vctx, "Changes to Hull applied"));
 #endif
 
         TSliceSstIterator resIt(res.Get(), res->Level0CurSstsNum());

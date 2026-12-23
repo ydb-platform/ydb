@@ -51,7 +51,7 @@ Y_UNIT_TEST_SUITE(TTransferTests) {
 
     Y_UNIT_TEST(Create) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableTopicTransfer(true));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
         ui64 txId = 100;
 
         SetupLogging(runtime);
@@ -67,27 +67,26 @@ Y_UNIT_TEST_SUITE(TTransferTests) {
         });
     }
 
-    Y_UNIT_TEST(Create_Disabled) {
+    Y_UNIT_TEST(AvailabilityPeriodUnsupported) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableTopicTransfer(false));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
         ui64 txId = 100;
-
-        SetupLogging(runtime);
-
         CreateTable(runtime, env, txId);
-
-        TestCreateTransfer(runtime, ++txId, "/MyRoot", DefaultScheme("Transfer"),
-          {NKikimrScheme::StatusInvalidParameter});
+        auto scheme = DefaultScheme("Transfer");
+        scheme.insert(scheme.find("Config {") + TStringBuf("Config {").size(),
+            " AvailabilityPeriod { Unlimited {} } ");
+        TestCreateTransfer(runtime, ++txId, "/MyRoot", scheme, {NKikimrScheme::StatusInvalidParameter});
         env.TestWaitNotification(runtime, txId);
-
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/Transfer"), {
-            NLs::PathNotExist
-        });
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Transfer"), {NLs::PathNotExist});
+        TestCreateTransfer(runtime, ++txId, "/MyRoot", DefaultScheme("Transfer"));
+        env.TestWaitNotification(runtime, txId);
+        const auto desc = DescribePath(runtime, "/MyRoot/Transfer");
+        UNIT_ASSERT(!desc.GetPathDescription().GetReplicationDescription().GetConfig().HasAvailabilityPeriod());
     }
 
     Y_UNIT_TEST(CreateSequential) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableTopicTransfer(true));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
         ui64 txId = 100;
 
         SetupLogging(runtime);
@@ -115,7 +114,7 @@ Y_UNIT_TEST_SUITE(TTransferTests) {
 
     Y_UNIT_TEST(CreateInParallel) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableTopicTransfer(true));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
         ui64 txId = 100;
 
         SetupLogging(runtime);
@@ -153,7 +152,7 @@ Y_UNIT_TEST_SUITE(TTransferTests) {
 
     Y_UNIT_TEST(CreateDropRecreate) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableTopicTransfer(true));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
         ui64 txId = 100;
 
         SetupLogging(runtime);
@@ -184,7 +183,7 @@ Y_UNIT_TEST_SUITE(TTransferTests) {
 
     Y_UNIT_TEST(CreateWithoutCredentials) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableTopicTransfer(true));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
         ui64 txId = 100;
 
         SetupLogging(runtime);
@@ -211,7 +210,7 @@ Y_UNIT_TEST_SUITE(TTransferTests) {
 
     Y_UNIT_TEST(CreateWrongConfig) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableTopicTransfer(true));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
         ui64 txId = 100;
 
         SetupLogging(runtime);
@@ -238,7 +237,7 @@ Y_UNIT_TEST_SUITE(TTransferTests) {
 
     Y_UNIT_TEST(CreateWrongBatchSize) {
       TTestBasicRuntime runtime;
-      TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableTopicTransfer(true));
+      TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
       ui64 txId = 100;
 
       SetupLogging(runtime);
@@ -268,7 +267,7 @@ Y_UNIT_TEST_SUITE(TTransferTests) {
 
     Y_UNIT_TEST(CreateWrongFlushIntervalIsSmall) {
       TTestBasicRuntime runtime;
-      TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableTopicTransfer(true));
+      TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
       ui64 txId = 100;
 
       SetupLogging(runtime);
@@ -298,7 +297,7 @@ Y_UNIT_TEST_SUITE(TTransferTests) {
 
     Y_UNIT_TEST(CreateWrongFlushIntervalIsBig) {
       TTestBasicRuntime runtime;
-      TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableTopicTransfer(true));
+      TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
       ui64 txId = 100;
 
       SetupLogging(runtime);
@@ -326,9 +325,40 @@ Y_UNIT_TEST_SUITE(TTransferTests) {
       });
     }
 
+    Y_UNIT_TEST(NoSchemaSync) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableAsyncReplicationSchemaSync(true);
+        flags.SetEnableAsyncReplicationSchemaChanges(true);
+        ui64 txId = 100;
+
+        CreateTable(runtime, env, txId);
+
+        TestCreateTransfer(runtime, ++txId, "/MyRoot", R"(
+            Name: "Transfer"
+            Config {
+              SrcConnectionParams { Endpoint: "localhost:1" Database: "/Source" }
+              TransferSpecific {
+                Target {
+                  SrcPath: "/MyRoot1/Table"
+                  DstPath: "/MyRoot/Table"
+                }
+              }
+              ConsistencySettings { Row {} }
+              SchemaSync { Enabled: true }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto desc = DescribePath(runtime, "/MyRoot/Transfer");
+        TestDescribeResult(desc, {NLs::PathExist});
+        UNIT_ASSERT(!desc.GetPathDescription().GetReplicationDescription().GetConfig().HasSchemaSync());
+    }
+
     Y_UNIT_TEST(ConsistencyLevel) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableTopicTransfer(true));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
         ui64 txId = 100;
 
         SetupLogging(runtime);
@@ -401,7 +431,7 @@ Y_UNIT_TEST_SUITE(TTransferTests) {
 
     Y_UNIT_TEST(Alter) {
       TTestBasicRuntime runtime;
-      TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableTopicTransfer(true));
+      TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
       ui64 txId = 100;
 
       SetupLogging(runtime);

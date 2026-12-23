@@ -4,7 +4,9 @@
 #include <grpcpp/client_context.h>
 #include <grpcpp/create_channel.h>
 
+#include <ydb/core/base/path.h>
 #include <ydb/core/testlib/test_client.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/protos/console_config.pb.h>
 #include <ydb/core/protos/console_base.pb.h>
 #include <ydb/core/protos/console.pb.h>
@@ -12,6 +14,7 @@
 #include <ydb/core/protos/console_tenant.pb.h>
 
 #include <ydb/library/aclib/aclib.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <ydb/public/api/grpc/ydb_cms_v1.grpc.pb.h>
 #include <ydb/public/api/grpc/ydb_operation_v1.grpc.pb.h>
@@ -46,7 +49,7 @@ struct TCmsTestSettingsWithAuth : TCmsTestSettings {
 
 using TKikimrWithGrpcAndRootSchema = NYdb::TBasicKikimrWithGrpcAndRootSchema<TCmsTestSettings>;
 
-static Ydb::StatusIds::StatusCode WaitForOperationStatus(std::shared_ptr<grpc::Channel> channel, const TString& opId, const TString &token = "") {
+static Ydb::StatusIds::StatusCode WaitForOperationStatus(std::shared_ptr<grpc::Channel> channel, const TString& opId,  const TString& database, const TString &token = "") {
     std::unique_ptr<Ydb::Operation::V1::OperationService::Stub> stub;
     stub = Ydb::Operation::V1::OperationService::NewStub(channel);
     Ydb::Operations::GetOperationRequest request;
@@ -57,6 +60,8 @@ static Ydb::StatusIds::StatusCode WaitForOperationStatus(std::shared_ptr<grpc::C
         grpc::ClientContext context;
         if (token)
             context.AddMetadata(YDB_AUTH_TICKET_HEADER, token);
+        context.AddMetadata(YDB_DATABASE_HEADER, database);
+
         auto status = stub->GetOperation(&context, request, &response);
         UNIT_ASSERT(status.ok());  //GRpc layer - OK
         if (response.operation().ready() == false) {
@@ -68,7 +73,7 @@ static Ydb::StatusIds::StatusCode WaitForOperationStatus(std::shared_ptr<grpc::C
     return response.operation().status();
 }
 
-static Ydb::Cms::GetDatabaseStatusResult WaitForTenantState(std::shared_ptr<grpc::Channel> channel, const TString& path, Ydb::Cms::GetDatabaseStatusResult::State state = Ydb::Cms::GetDatabaseStatusResult::RUNNING, const TString &token = "") {
+static Ydb::Cms::GetDatabaseStatusResult WaitForTenantState(std::shared_ptr<grpc::Channel> channel, const TString& path, Ydb::Cms::GetDatabaseStatusResult::State state = Ydb::Cms::GetDatabaseStatusResult::RUNNING, const TString &token = "", const TString& expectedPath = "") {
     std::unique_ptr<Ydb::Cms::V1::CmsService::Stub> stub;
     stub = Ydb::Cms::V1::CmsService::NewStub(channel);
     Ydb::Cms::GetDatabaseStatusRequest request;
@@ -88,7 +93,7 @@ static Ydb::Cms::GetDatabaseStatusResult WaitForTenantState(std::shared_ptr<grpc
         Ydb::Cms::GetDatabaseStatusResult result;
         auto res = response.operation().result().UnpackTo(&result);
         UNIT_ASSERT(res);
-        UNIT_ASSERT_VALUES_EQUAL(result.path(), path);
+        UNIT_ASSERT_VALUES_EQUAL(result.path(), expectedPath ? expectedPath : path);
         if (result.state() == state) {
             return result;
         }
@@ -133,8 +138,10 @@ static void SetSyncOperation(TRequest& req) {
     req.mutable_operation_params()->set_operation_mode(Ydb::Operations::OperationParams::SYNC);
 }
 
-static void doSimpleTenantsTest(bool sync) {
-    TKikimrWithGrpcAndRootSchema server;
+static void doSimpleTenantsTest(bool sync, bool relativePathsEnabled) {
+    NKikimrConfig::TAppConfig config;
+    config.MutableFeatureFlags()->SetEnableRelativePaths(relativePathsEnabled);
+    TKikimrWithGrpcAndRootSchema server(config);
 
     server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::CMS_TENANTS, NLog::PRI_TRACE);
 
@@ -146,13 +153,14 @@ static void doSimpleTenantsTest(bool sync) {
     channel = grpc::CreateChannel("localhost:" + ToString(grpc), grpc::InsecureChannelCredentials());
 
     const TString tenant = "/Root/users/user-1";
+    const TString requestPath = relativePathsEnabled ? "users/user-1" : tenant;
     // create tenant
     {
         stub = Ydb::Cms::V1::CmsService::NewStub(channel);
         grpc::ClientContext context;
 
         Ydb::Cms::CreateDatabaseRequest request;
-        request.set_path(tenant);
+        request.set_path(requestPath);
         if (sync)
             SetSyncOperation(request);
         auto unit = request.mutable_resources()->add_storage_units();
@@ -172,7 +180,7 @@ static void doSimpleTenantsTest(bool sync) {
     }
 
     if (!sync) {
-        auto status = WaitForOperationStatus(channel, id);
+        auto status = WaitForOperationStatus(channel, id, "/Root");
         UNIT_ASSERT_EQUAL(status, Ydb::StatusIds::SUCCESS);
     }
 
@@ -187,7 +195,7 @@ static void doSimpleTenantsTest(bool sync) {
         grpc::ClientContext context;
 
         Ydb::Cms::AlterDatabaseRequest request;
-        request.set_path(tenant);
+        request.set_path(requestPath);
 
         auto unit = request.add_storage_units_to_add();
         unit->set_unit_kind("hdd");
@@ -202,7 +210,7 @@ static void doSimpleTenantsTest(bool sync) {
 
     // get tenant status
     {
-        Ydb::Cms::GetDatabaseStatusResult result = WaitForTenantState(channel, tenant, Ydb::Cms::GetDatabaseStatusResult::RUNNING);
+        Ydb::Cms::GetDatabaseStatusResult result = WaitForTenantState(channel, requestPath, Ydb::Cms::GetDatabaseStatusResult::RUNNING, "", tenant);
         UNIT_ASSERT_VALUES_EQUAL(result.path(), tenant);
         UNIT_ASSERT_VALUES_EQUAL(result.state(), Ydb::Cms::GetDatabaseStatusResult::RUNNING);
         UNIT_ASSERT_VALUES_EQUAL(result.required_resources().storage_units_size(), 1);
@@ -236,7 +244,7 @@ static void doSimpleTenantsTest(bool sync) {
         grpc::ClientContext context;
 
         Ydb::Cms::RemoveDatabaseRequest request;
-        request.set_path("/Root/users/user-1");
+        request.set_path(requestPath);
         if (sync)
             SetSyncOperation(request);
 
@@ -251,7 +259,7 @@ static void doSimpleTenantsTest(bool sync) {
         }
     }
     if (!sync) {
-        auto status = WaitForOperationStatus(channel, id);
+        auto status = WaitForOperationStatus(channel, id, "/Root");
         UNIT_ASSERT(status == Ydb::StatusIds::SUCCESS);
     }
 
@@ -261,7 +269,7 @@ static void doSimpleTenantsTest(bool sync) {
         grpc::ClientContext context;
 
         Ydb::Cms::GetDatabaseStatusRequest request;
-        request.set_path("/Root/users/user-1");
+        request.set_path(requestPath);
 
         Ydb::Cms::GetDatabaseStatusResponse response;
         auto status = stub->GetDatabaseStatus(&context, request, &response);
@@ -321,7 +329,7 @@ void CheckCreateDatabase(NYdb::TBasicKikimrWithGrpcAndRootSchema<TTestSettings> 
         id = response.operation().id();
     }
     {
-        auto status = WaitForOperationStatus(channel, id, token);
+        auto status = WaitForOperationStatus(channel, id, "/Root", token);
         UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::SUCCESS);
     }
 
@@ -357,18 +365,56 @@ void CheckRemoveDatabase(std::shared_ptr<grpc::Channel> channel,
     }
 
     {
-        auto status = WaitForOperationStatus(channel, id);
-        UNIT_ASSERT(status == code);
+        auto status = WaitForOperationStatus(channel, id, "/Root");
+        UNIT_ASSERT_VALUES_EQUAL_C(status, code, "Remove database operation " << id);
     }
 }
 
-Y_UNIT_TEST_SUITE(TGRpcCmsTest) {
-    Y_UNIT_TEST(SimpleTenantsTest) {
-        doSimpleTenantsTest(false);
+static void WaitForDropDatabaseAccess(TTestActorRuntime& runtime, const TString& path, const TString& sid) {
+    const auto sender = runtime.AllocateEdgeActor();
+    const NACLib::TUserToken token(sid, {});
+    const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+    TString lastResult = "no scheme cache response";
+
+    while (TInstant::Now() < deadline) {
+        auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
+        request->DatabaseName = "Root";
+        auto& entry = request->ResultSet.emplace_back();
+        entry.Path = SplitPath(path);
+        entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
+        entry.RedirectRequired = false;
+        entry.SyncVersion = true;
+        entry.ShowPrivatePath = true;
+
+        runtime.Send(new IEventHandle(MakeSchemeCacheID(), sender,
+            new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release())));
+        auto ev = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(
+            sender, deadline - TInstant::Now());
+        UNIT_ASSERT_C(ev, "Timed out waiting for scheme cache response: " << lastResult);
+        const auto& results = ev->Get()->Request->ResultSet;
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
+        const auto& result = results.front();
+        lastResult = TStringBuilder() << "status=" << result.Status << " security object="
+            << (result.SecurityObject ? result.SecurityObject->ToString() : "missing");
+
+        if (result.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::Ok
+            && result.SecurityObject && result.SecurityObject->CheckAccess(NACLib::DropDatabase, token)) {
+            return;
+        }
+
+        Sleep(ITERATION_DURATION);
     }
 
-    Y_UNIT_TEST(SimpleTenantsTestSyncOperation) {
-        doSimpleTenantsTest(true);
+    UNIT_FAIL("Timed out waiting for DropDatabase for " << sid << " on " << path << ": " << lastResult);
+}
+
+Y_UNIT_TEST_SUITE(TGRpcCmsTest) {
+    Y_UNIT_TEST_TWIN(SimpleTenantsTest, relativePathsEnabled) {
+        doSimpleTenantsTest(false, relativePathsEnabled);
+    }
+
+    Y_UNIT_TEST_TWIN(SimpleTenantsTestSyncOperation, relativePathsEnabled) {
+        doSimpleTenantsTest(true, relativePathsEnabled);
     }
 
     Y_UNIT_TEST(AuthTokenTest) {
@@ -516,7 +562,9 @@ Y_UNIT_TEST_SUITE(TGRpcCmsTest) {
     }
 
     Y_UNIT_TEST(RemoveWithAnotherTokenTest) {
-        TKikimrWithGrpcAndRootSchema server;
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableHiveConfig()->SetDataCenterChangeReactionPeriod(0);
+        TKikimrWithGrpcAndRootSchema server(appConfig);
         server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::CMS_TENANTS, NLog::PRI_TRACE);
         ui16 grpc = server.GetPort();
         TString id;
@@ -530,7 +578,7 @@ Y_UNIT_TEST_SUITE(TGRpcCmsTest) {
             acl.AddAccess(NACLib::EAccessType::Allow, NACLib::GenericFull,
                           "user-1@" BUILTIN_ACL_DOMAIN);
             TClient client(*server.ServerSettings);
-            client.ModifyACL("/", "Root", acl.SerializeAsString());
+            client.TestModifyACL("/", "Root", acl.SerializeAsString());
         }
 
         CheckCreateDatabase(server, channel, "/Root/users/user-1",
@@ -545,9 +593,13 @@ Y_UNIT_TEST_SUITE(TGRpcCmsTest) {
             acl.AddAccess(NACLib::EAccessType::Allow, NACLib::GenericFull,
                           "user-2@" BUILTIN_ACL_DOMAIN);
             TClient client(*server.ServerSettings);
-            client.ModifyACL("/Root/users", "user-1", acl.SerializeAsString());
-            client.RefreshPathCache(server.Server_->GetRuntime(), "/Root/users/user-1");
+            client.TestModifyACL("/Root/users", "user-1", acl.SerializeAsString());
         }
+
+        // CMS removes the external subdomain through the static node's root-domain cache.
+        // Wait for that view of the ACL, without redirecting to the tenant SchemeShard.
+        WaitForDropDatabaseAccess(*server.Server_->GetRuntime(), "/Root/users/user-1",
+                                  "user-2@" BUILTIN_ACL_DOMAIN);
 
         CheckRemoveDatabase(channel, "/Root/users/user-1",
                             "user-2@" BUILTIN_ACL_DOMAIN);

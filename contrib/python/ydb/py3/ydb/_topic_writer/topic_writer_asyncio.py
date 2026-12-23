@@ -19,6 +19,9 @@ from .topic_writer import (
     InternalMessage,
     TopicWriterStopped,
     TopicWriterError,
+    TopicWriterPartitionSplitError,
+    TopicWriterBufferFullError,
+    internal_message_size_bytes,
     messages_to_proto_requests,
     PublicWriteResult,
     PublicWriteResultTypes,
@@ -53,6 +56,63 @@ if typing.TYPE_CHECKING:
 from .._constants import DEFAULT_INITIAL_RESPONSE_TIMEOUT
 
 logger = logging.getLogger(__name__)
+
+
+def _check_unkeyed(messages: Union[Message, List[Message]]) -> None:
+    batch = messages if isinstance(messages, list) else (messages,)
+    for message in batch:
+        if isinstance(message, PublicMessage) and message.key is not None:
+            raise TopicWriterError("A message with a partition key requires a multiwriter")
+
+
+class WriterBuffer:
+    """Track the soft limits for accepted messages until delivery completes."""
+
+    def __init__(self, max_bytes: Optional[int], max_messages: Optional[int], timeout: Optional[float]):
+        self.max_bytes = max_bytes
+        self.max_messages = max_messages
+        self.timeout = timeout
+        self.bytes = 0
+        self.messages = 0
+        self.updated = asyncio.Event()
+
+    def is_full(self) -> bool:
+        return (self.max_bytes is not None and self.bytes >= self.max_bytes) or (
+            self.max_messages is not None and self.messages >= self.max_messages
+        )
+
+    def deadline(self) -> Optional[float]:
+        return None if self.timeout is None else asyncio.get_running_loop().time() + self.timeout
+
+    async def wait_for_space(self, check_open: Callable[[], None], deadline: Optional[float]) -> None:
+        while self.is_full():
+            check_open()
+            self.updated.clear()
+            if deadline is None:
+                await self.updated.wait()
+                continue
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                assert self.timeout is not None
+                raise TopicWriterBufferFullError(
+                    "Topic writer buffer full: no free space within %.1f s"
+                    " (buffer_bytes=%d, max_bytes=%s, buffer_msgs=%d, max_msgs=%s)"
+                    % (self.timeout, self.bytes, self.max_bytes, self.messages, self.max_messages)
+                )
+            try:
+                await asyncio.wait_for(self.updated.wait(), remaining)
+            except asyncio.TimeoutError:
+                pass
+        check_open()
+
+    def add(self, size: int, count: int) -> None:
+        self.bytes += size
+        self.messages += count
+
+    def release(self, size: int) -> None:
+        self.bytes -= size
+        self.messages -= 1
+        self.updated.set()
 
 
 class WriterAsyncIO:
@@ -107,7 +167,7 @@ class WriterAsyncIO:
         messages: Union[Message, List[Message]],
     ) -> Union[PublicWriteResultTypes, List[PublicWriteResultTypes]]:
         """
-        IT IS SLOWLY WAY. IT IS BAD CHOISE IN MOST CASES.
+        IT IS SLOWLY WAY. IT IS BAD CHOICE IN MOST CASES.
         It is recommended to use write with optionally flush or write_with_ack_futures and receive acks by wait futures.
 
         send one or number of messages to server and wait acks.
@@ -144,12 +204,9 @@ class WriterAsyncIO:
             len(messages) if isinstance(messages, list) else 1,
         )
         input_single_message = not isinstance(messages, list)
-        converted_messages = []
-        if isinstance(messages, list):
-            for m in messages:
-                converted_messages.append(PublicMessage._create_message(m))
-        else:
-            converted_messages = [PublicMessage._create_message(messages)]
+        _check_unkeyed(messages)
+        batch = messages if isinstance(messages, list) else [messages]
+        converted_messages = [PublicMessage._create_message(source) for source in batch]
 
         futures = await self._reconnector.write_with_ack_future(converted_messages)
         if input_single_message:
@@ -182,6 +239,10 @@ class WriterAsyncIO:
         """
         logger.debug("flush writer")
         return await self._reconnector.flush()
+
+    async def _write_routed_message(self, message: PublicMessage) -> asyncio.Future:
+        (ack,) = await self._reconnector.write_with_ack_future([message])
+        return ack
 
     async def wait_init(self) -> PublicWriterInitInfo:
         """
@@ -229,6 +290,7 @@ class TxWriterAsyncIO(WriterAsyncIO):
         For wait with timeout use asyncio.wait_for.
         """
         if self._first_write:
+            _check_unkeyed(messages)
             self._first_write = False
             return await super().write_with_ack(messages)
         return await super().write(messages)
@@ -317,6 +379,11 @@ class WriterAsyncIOReconnector:
         self._messages = deque()
         self._messages_future = deque()
         self._new_messages = asyncio.Queue()
+        self._buffer = None
+        if settings.max_buffer_size_bytes is not None or settings.max_buffer_messages is not None:
+            self._buffer = WriterBuffer(
+                settings.max_buffer_size_bytes, settings.max_buffer_messages, settings.buffer_wait_timeout_sec
+            )
         self._stop_reason = self._loop.create_future()
         connection_task = asyncio.create_task(self._connection_loop())
         connection_task.set_name("connection_loop")
@@ -333,14 +400,14 @@ class WriterAsyncIOReconnector:
         self._closed = True
         logger.debug("Close writer reconnector id=%s", self._id)
 
-        if flush:
-            await self.flush()
-
-        self._stop(TopicWriterStopped())
-
-        for task in self._background_tasks:
-            task.cancel()
-        await asyncio.wait(self._background_tasks)
+        try:
+            if flush:
+                await self.flush()
+        finally:
+            self._stop(TopicWriterStopped())
+            for task in self._background_tasks:
+                task.cancel()
+            await asyncio.wait(self._background_tasks)
 
         # if work was stopped before close by error - raise the error
         try:
@@ -371,7 +438,6 @@ class WriterAsyncIOReconnector:
             return stop_reason
 
     async def write_with_ack_future(self, messages: List[PublicMessage]) -> List[asyncio.Future]:
-        # todo check internal buffer limit
         self._check_stop()
 
         if self._settings.auto_seqno:
@@ -379,6 +445,10 @@ class WriterAsyncIOReconnector:
 
         internal_messages = self._prepare_internal_messages(messages)
         messages_future = [self._loop.create_future() for _ in internal_messages]
+
+        if self._buffer is not None:
+            await self._buffer.wait_for_space(self._check_stop, self._buffer.deadline())
+            self._buffer.add(sum(internal_message_size_bytes(m) for m in internal_messages), len(internal_messages))
 
         self._messages_future.extend(messages_future)
 
@@ -478,7 +548,24 @@ class WriterAsyncIOReconnector:
                 tasks = [send_loop, receive_loop]
                 done, _ = await asyncio.wait([send_loop, receive_loop], return_when=asyncio.FIRST_COMPLETED)
                 done.pop().result()  # need for raise exception - reason of stop task
-            except issues.Error as err:
+            except (asyncio.CancelledError, issues.Error) as err:
+                if isinstance(err, asyncio.CancelledError):
+                    # close(flush=True) still needs reconnects until pending writes are acked.
+                    if self._stop_reason.done():
+                        return
+                    err = issues.ConnectionLost("gRPC stream cancelled")
+
+                if self._settings._on_check_retriable_error is not None and self._settings._on_check_retriable_error(
+                    err
+                ):
+                    logger.debug(
+                        "writer reconnector %s stop connection loop by on_check_retriable_error hook due to %s",
+                        self._id,
+                        err,
+                    )
+                    self._stop(TopicWriterPartitionSplitError())
+                    return
+
                 err_info = check_retriable_error(err, retry_settings, attempt)
                 if not err_info.is_retriable or self._tx is not None:  # no retries in tx writer
                     logger.debug("writer reconnector %s stop connection loop due to %s", self._id, err)
@@ -492,7 +579,7 @@ class WriterAsyncIOReconnector:
                 )
                 await asyncio.sleep(err_info.sleep_timeout_seconds)
 
-            except (asyncio.CancelledError, Exception) as err:
+            except Exception as err:
                 self._stop(err)
                 return
             finally:
@@ -511,13 +598,20 @@ class WriterAsyncIOReconnector:
                     messages.extend(self._messages_for_encode.get_nowait())
 
                 logger.debug(
-                    "writer reconnector %s encode %s messages",
+                    "writer reconnector %s start encoding %s messages",
                     self._id,
                     len(messages),
                 )
 
                 batch_codec = await self._codec_selector(messages)
                 await self._encode_data_inplace(batch_codec, messages)
+
+                logger.debug(
+                    "writer reconnector %s encoded %s messages",
+                    self._id,
+                    len(messages),
+                )
+
                 self._add_messages_to_send_queue(messages)
         except BaseException as err:
             self._stop(err)
@@ -626,6 +720,8 @@ class WriterAsyncIOReconnector:
             for ack in resp.acks:
                 self._handle_receive_ack(ack)
 
+            logger.debug("writer reconnector %s handled %s acks", self._id, len(resp.acks))
+
     def _handle_receive_ack(self, ack):
         current_message = self._messages.popleft()
         message_future = self._messages_future.popleft()
@@ -634,6 +730,8 @@ class WriterAsyncIOReconnector:
                 "internal error - receive unexpected ack. Expected seqno: %s, received seqno: %s"
                 % (current_message.seq_no, ack.seq_no)
             )
+        if self._buffer is not None:
+            self._buffer.release(internal_message_size_bytes(current_message))
         write_ack_msg = StreamWriteMessage.WriteResponse.WriteAck
         status = ack.message_write_status
         if isinstance(status, write_ack_msg.StatusSkipped):
@@ -645,12 +743,6 @@ class WriterAsyncIOReconnector:
         else:
             raise TopicWriterError("internal error - receive unexpected ack message.")
         message_future.set_result(result)
-        logger.debug(
-            "writer reconnector %s ack seqno=%s result=%s",
-            self._id,
-            ack.seq_no,
-            type(result).__name__,
-        )
 
     async def _send_loop(self, writer: "WriterAsyncIOStream"):
         try:
@@ -658,24 +750,37 @@ class WriterAsyncIOReconnector:
             messages = list(self._messages)
 
             last_seq_no = 0
-            for m in messages:
-                writer.write([m])
+            if messages:
+                writer.write(messages)
+                last_seq_no = messages[-1].seq_no
                 logger.debug(
-                    "writer reconnector %s sent buffered message seqno=%s",
+                    "writer reconnector %s sent %s buffered messages seqno=%s..%s",
                     self._id,
-                    m.seq_no,
+                    len(messages),
+                    messages[0].seq_no,
+                    messages[-1].seq_no,
                 )
-                last_seq_no = m.seq_no
 
             while True:
                 new_msg: InternalMessage = await self._new_messages.get()
-                if new_msg.seq_no > last_seq_no:
-                    writer.write([new_msg])
-                    logger.debug(
-                        "writer reconnector %s sent message seqno=%s",
-                        self._id,
-                        new_msg.seq_no,
-                    )
+                if new_msg.seq_no <= last_seq_no:
+                    continue
+
+                batch = [new_msg]
+                while not self._new_messages.empty():
+                    next_msg = self._new_messages.get_nowait()
+                    if next_msg.seq_no > last_seq_no:
+                        batch.append(next_msg)
+
+                writer.write(batch)
+                last_seq_no = batch[-1].seq_no
+                logger.debug(
+                    "writer reconnector %s sent %s messages seqno=%s..%s",
+                    self._id,
+                    len(batch),
+                    batch[0].seq_no,
+                    batch[-1].seq_no,
+                )
         except asyncio.CancelledError:
             # the loop task cancelled be parent code, for example for reconnection
             # no need to stop all work.
@@ -692,10 +797,16 @@ class WriterAsyncIOReconnector:
             return
 
         self._stop_reason.set_exception(reason)
+        self._stop_reason.exception()  # close() may itself have been cancelled.
 
         for f in self._messages_future:
+            if f.done():
+                continue
             f.set_exception(reason)
+            f.exception()  # mark as retrieved so asyncio does not log "Future exception was never retrieved"
 
+        if self._buffer is not None:
+            self._buffer.updated.set()
         self._state_changed.set()
         logger.info("Stop topic writer %s: %s" % (self._id, reason))
 
@@ -753,7 +864,8 @@ class WriterAsyncIOStream:
             self._update_token_task.cancel()
             await asyncio.wait([self._update_token_task])
 
-        self._stream.close()
+        if getattr(self, "_stream", None) is not None:
+            self._stream.close()
         logger.debug("writer stream %s was closed", self._id)
 
     @staticmethod
@@ -765,15 +877,27 @@ class WriterAsyncIOStream:
     ) -> "WriterAsyncIOStream":
         stream = GrpcWrapperAsyncIO(StreamWriteMessage.FromServer.from_proto)
 
-        await stream.start(driver, _apis.TopicService.Stub, _apis.TopicService.StreamWrite)
+        writer = None
+        try:
+            await stream.start(driver, _apis.TopicService.Stub, _apis.TopicService.StreamWrite)
 
-        creds = driver._credentials
-        writer = WriterAsyncIOStream(
-            update_token_interval=update_token_interval,
-            get_token_function=creds.get_auth_token if creds else lambda: "",
-            tx_identity=tx_identity,
-        )
-        await writer._start(stream, init_request)
+            creds = driver._credentials
+            writer = WriterAsyncIOStream(
+                update_token_interval=update_token_interval,
+                get_token_function=creds.get_auth_token if creds else lambda: "",
+                tx_identity=tx_identity,
+            )
+            await writer._start(stream, init_request)
+        except BaseException:
+            # If create() fails after stream.start() (e.g. the connection is lost while
+            # waiting for the init response), the stream is not yet handed to the
+            # reconnector, so its finally cannot reach it. Close it here to avoid a
+            # stranded gRPC consumption thread that blocks forever on the request queue.
+            if writer is not None:
+                await writer.close()
+            else:
+                stream.close()
+            raise
         logger.debug(
             "writer stream %s started seqno=%s",
             writer._id,
@@ -795,6 +919,10 @@ class WriterAsyncIOStream:
             raise Exception("Unknown message while read writer answers: %s" % item)
 
     async def _start(self, stream: IGrpcWrapperAsyncIO, init_message: StreamWriteMessage.InitRequest):
+        # Assign before the init handshake (mirrors ReaderStream._start) so that if _start
+        # fails mid-handshake, close() can still reach the stream and release its gRPC thread.
+        self._stream = stream
+
         logger.debug("writer stream %s send init request", self._id)
         stream.write(StreamWriteMessage.FromClient(init_message))
 
@@ -814,8 +942,6 @@ class WriterAsyncIOStream:
             self._id,
             self.last_seqno,
         )
-
-        self._stream = stream
 
         if self._update_token_interval is not None:
             self._update_token_event.set()

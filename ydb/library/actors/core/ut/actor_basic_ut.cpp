@@ -5,15 +5,17 @@
 #include "scheduler_basic.h"
 #include "actor_bootstrapped.h"
 #include "actor_benchmark_helper.h"
+#include "subsystems/stats.h"
 
 #include <ydb/library/actors/testlib/test_runtime.h>
 #include <ydb/library/actors/util/threadparkpad.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/algorithm.h>
-#include <library/cpp/deprecated/atomic/atomic.h>
 #include <util/system/rwlock.h>
 #include <util/system/hp_timer.h>
+
+#include <atomic>
 
 using namespace NActors;
 using namespace NActors::NTests;
@@ -32,7 +34,7 @@ Y_UNIT_TEST_SUITE(ActorBasic) {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         THPTimer Timer;
 
         //ui64 eventsPerPair = 100000000;
@@ -64,7 +66,7 @@ Y_UNIT_TEST_SUITE(ActorBasic) {
         TVector<TExecutorThreadStats> stats;
         TVector<TExecutorThreadStats> sharedStats;
         TExecutorPoolStats poolStats;
-        actorSystem.GetPoolStats(0, poolStats, stats, sharedStats);
+        GetActorSystemStats(actorSystem).GetPoolStats(0, poolStats, stats, sharedStats);
         // Sum all per-thread counters into the 0th element
         for (auto &stat : stats) {
             aggregated.Aggregate(stat);

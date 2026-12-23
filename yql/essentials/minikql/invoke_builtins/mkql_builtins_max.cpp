@@ -3,8 +3,7 @@
 
 #include <cmath>
 
-namespace NKikimr {
-namespace NMiniKQL {
+namespace NKikimr::NMiniKQL {
 
 namespace {
 
@@ -31,7 +30,8 @@ struct TMax: public TSimpleArithmeticBinary<TLeft, TRight, TOutput, TMax<TLeft, 
         if constexpr (std::is_floating_point<TOutput>()) {
             auto& context = ctx.Codegen.GetContext();
             auto& module = ctx.Codegen.GetModule();
-            const auto fnType = FunctionType::get(GetTypeFor<TOutput>(context), {left->getType(), right->getType()}, false);
+            const auto fnType = FunctionType::get(
+                GetTypeFor<TOutput>(context), {left->getType(), right->getType()}, /*isVarArg=*/false);
             const auto& name = GetFuncNameForType<TOutput>("llvm.maxnum");
             const auto func = module.getOrInsertFunction(name, fnType).getCallee();
             const auto res = CallInst::Create(fnType, func, {left, right}, "maxnum", block);
@@ -186,7 +186,7 @@ struct TCustomMax {
     static Value* Generate(Value* left, Value* right, const TCodegenContext& ctx, BasicBlock*& block)
     {
         auto& context = ctx.Codegen.GetContext();
-        const auto res = CallBinaryUnboxedValueFunction<&CompareCustoms<Slot>>(Type::getInt32Ty(context), left, right, ctx.Codegen, block);
+        const auto res = EmitFunctionCall<&CompareCustoms<Slot>>(Type::getInt32Ty(context), {left, right}, ctx, block);
         const auto comp = CmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_SLT, res, ConstantInt::get(res->getType(), 0), "less", block);
         const auto min = SelectInst::Create(comp, left, right, "min", block);
         ValueCleanup(EValueRepresentation::String, min, ctx, block);
@@ -208,6 +208,8 @@ void RegisterMax(IBuiltinFunctionRegistry& registry) {
 
     RegisterCustomSameTypesFunction<NUdf::TDataType<char*>, TCustomMax, TBinaryArgsOpt>(registry, "Max");
     RegisterCustomSameTypesFunction<NUdf::TDataType<NUdf::TUtf8>, TCustomMax, TBinaryArgsOpt>(registry, "Max");
+    RegisterCustomSameTypesFunction<NUdf::TDataType<NUdf::TDyNumber>, TCustomMax, TBinaryArgsOpt>(registry, "Max");
+    RegisterCustomSameTypesFunction<NUdf::TDataType<NUdf::TUuid>, TCustomMax, TBinaryArgsOpt>(registry, "Max");
 }
 
 void RegisterAggrMax(IBuiltinFunctionRegistry& registry) {
@@ -221,7 +223,8 @@ void RegisterAggrMax(IBuiltinFunctionRegistry& registry) {
 
     RegisterCustomAggregateFunction<NUdf::TDataType<char*>, TCustomMax, TBinaryArgsSameOpt>(registry, "AggrMax");
     RegisterCustomAggregateFunction<NUdf::TDataType<NUdf::TUtf8>, TCustomMax, TBinaryArgsSameOpt>(registry, "AggrMax");
+    RegisterCustomAggregateFunction<NUdf::TDataType<NUdf::TDyNumber>, TCustomMax, TBinaryArgsSameOpt>(registry, "AggrMax");
+    RegisterCustomAggregateFunction<NUdf::TDataType<NUdf::TUuid>, TCustomMax, TBinaryArgsSameOpt>(registry, "AggrMax");
 }
 
-} // namespace NMiniKQL
-} // namespace NKikimr
+} // namespace NKikimr::NMiniKQL

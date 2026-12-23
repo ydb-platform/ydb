@@ -1,3 +1,4 @@
+import "ydb/core/protos/change_exchange.proto";
 import "ydb/core/protos/export.proto";
 import "ydb/core/protos/flat_scheme_op.proto";
 import "ydb/core/protos/query_stats.proto";
@@ -5,6 +6,7 @@ import "ydb/library/mkql_proto/protos/minikql.proto";
 import "ydb/library/ydb_issue/proto/issue_id.proto";
 
 import "ydb/public/api/protos/ydb_issue_message.proto";
+import "ydb/public/api/protos/annotations/sensitive.proto";
 
 package NKikimrTxUserProxy;
 option java_package = "ru.yandex.kikimr.proto";
@@ -83,6 +85,12 @@ message TCreateVolatileSnapshotTx {
     optional string Name = 2;
     optional uint64 TimeoutMs = 3;
     optional bool IgnoreSystemViews = 4;
+    optional NKikimrChangeExchange.TCdcChecksumCheckpoint ChecksumCheckpoint = 5;
+}
+
+message TPublishChecksumResult {
+    optional string TablePath = 1;
+    optional NKikimrChangeExchange.TCdcChecksumResult Result = 2;
 }
 
 message TRefreshVolatileSnapshotTx {
@@ -183,6 +191,8 @@ message TTransaction {
     optional TRefreshVolatileSnapshotTx RefreshVolatileSnapshot = 31;
     optional TDiscardVolatileSnapshotTx DiscardVolatileSnapshot = 32;
 
+    optional TPublishChecksumResult PublishChecksumResult = 33;
+
     optional TCommitWritesTx CommitWrites = 40;
 }
 
@@ -190,7 +200,7 @@ message TEvProposeTransaction {
     optional TTransaction Transaction = 1;
     optional uint64 ProxyFlags = 2;
     optional uint64 ExecTimeoutPeriod = 3;
-    optional string UserToken = 4; // already built and serialized user's token
+    optional string UserToken = 4 [(Ydb.sensitive) = true]; // already built and serialized user's token
     optional bool StreamResponse = 5;
     optional uint64 CancelAfterMs = 6;
     optional string DatabaseName = 7;
@@ -240,6 +250,7 @@ message TEvProposeTransactionStatus {
     optional uint64 PathId = 34;
     optional uint64 PathCreateTxId = 35;
     optional uint64 PathDropTxId = 36;
+    optional string SchemeShardOperationId = 37;
 
     optional fixed64 DataShardTabletId = 40;
 
@@ -255,7 +266,7 @@ message TEvNavigate {
 
     optional NKikimrSchemeOp.TDescribePath DescribePath = 5;
 
-    optional string UserToken = 6; // already built and serialized user's token
+    optional string UserToken = 6 [(Ydb.sensitive) = true]; // already built and serialized user's token
     optional string DatabaseName = 7;
 }
 
@@ -282,7 +293,7 @@ message TEvInvalidateTableResult {
 
 message TEvExportRequest {
     optional string DatabaseName = 1;
-    optional string UserToken = 2;
+    optional string UserToken = 2 [(Ydb.sensitive) = true];
     oneof Request {
         NKikimrExport.TCreateExportRequest CreateExport = 3;
         NKikimrExport.TGetExportRequest GetExport = 4;

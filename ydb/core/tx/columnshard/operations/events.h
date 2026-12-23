@@ -2,7 +2,9 @@
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
 #include <ydb/core/tx/columnshard/common/blob.h>
 #include <ydb/core/tx/columnshard/common/path_id.h>
+#include <ydb/core/tx/columnshard/engines/defs.h>
 #include <ydb/core/tx/columnshard/engines/portions/write_with_blobs.h>
+
 #include <util/generic/hash.h>
 
 namespace NKikimr::NColumnShard {
@@ -14,18 +16,21 @@ private:
 
 public:
     const NOlap::TPortionDataAccessor& GetPortionInfo() const {
-        AFL_VERIFY(PortionInfo);
+        YDB_LOG_VERIFY(PortionInfo);
         return **PortionInfo;
     }
+
     const std::shared_ptr<NOlap::TPortionDataAccessor>& GetPortionInfoPtr() const {
-        AFL_VERIFY(PortionInfo);
+        YDB_LOG_VERIFY(PortionInfo);
         return *PortionInfo;
     }
+
     TInsertedPortion(NOlap::TWritePortionInfoWithBlobsResult&& portion)
-        : PortionInfoConstructor(portion.DetachPortionConstructor()) {
+        : PortionInfoConstructor(portion.DetachPortionConstructor())
+    {
     }
 
-    void Finalize(TColumnShard* shard, NTabletFlatExecutor::TTransactionContext& txc);
+    NOlap::TInsertWriteId Finalize(TColumnShard* shard, NTabletFlatExecutor::TTransactionContext& txc);
 };
 
 class TWriteResult {
@@ -40,14 +45,14 @@ private:
 
 public:
     TWriteResult& SetErrorMessage(const TString& value, const bool isInternal) {
-        AFL_VERIFY(!ErrorMessage);
+        YDB_LOG_VERIFY(!ErrorMessage);
         IsInternalErrorFlag = isInternal;
         ErrorMessage = value;
         return *this;
     }
 
     bool IsInternalError() const {
-        AFL_VERIFY_DEBUG(!!IsInternalErrorFlag);
+        YDB_LOG_VERIFY_DEBUG(!!IsInternalErrorFlag);
         if (!IsInternalErrorFlag) {
             return true;
         }
@@ -56,7 +61,7 @@ public:
 
     const TString& GetErrorMessage() const {
         static TString undefinedMessage = "UNKNOWN_WRITE_RESULT_MESSAGE";
-        AFL_VERIFY_DEBUG(!!ErrorMessage);
+        YDB_LOG_VERIFY_DEBUG(!!ErrorMessage);
         if (!ErrorMessage) {
             return undefinedMessage;
         }
@@ -64,7 +69,7 @@ public:
     }
 
     const std::shared_ptr<arrow::RecordBatch>& GetPKBatchVerified() const {
-        AFL_VERIFY(PKBatch);
+        YDB_LOG_VERIFY(PKBatch);
         return PKBatch;
     }
 
@@ -97,18 +102,19 @@ private:
 public:
     TInsertedPortions(std::vector<TWriteResult>&& writeResults, std::vector<TInsertedPortion>&& portions)
         : WriteResults(std::move(writeResults))
-        , Portions(std::move(portions)) {
-        AFL_VERIFY(WriteResults.size());
+        , Portions(std::move(portions))
+    {
+        YDB_LOG_VERIFY(WriteResults.size());
         std::optional<TInternalPathId> pathId;
         for (auto&& i : WriteResults) {
-            AFL_VERIFY(!i.GetWriteMeta().HasLongTxId());
+            YDB_LOG_VERIFY(!i.GetWriteMeta().HasLongTxId());
             if (!pathId) {
                 pathId = i.GetWriteMeta().GetPathId().InternalPathId;
             } else {
-                AFL_VERIFY(pathId == i.GetWriteMeta().GetPathId().InternalPathId);
+                YDB_LOG_VERIFY(pathId == i.GetWriteMeta().GetPathId().InternalPathId);
             }
         }
-        AFL_VERIFY(pathId);
+        YDB_LOG_VERIFY(pathId);
         PathId = *pathId;
     }
 };
@@ -126,12 +132,12 @@ private:
 
 public:
     const std::shared_ptr<NOlap::IBlobsWritingAction>& GetWriteAction() const {
-        AFL_VERIFY(!!WriteAction);
+        YDB_LOG_VERIFY(!!WriteAction);
         return *WriteAction;
     }
 
     TInsertedPortions&& DetachInsertedData() {
-        AFL_VERIFY(!Detached);
+        YDB_LOG_VERIFY(!Detached);
         Detached = true;
         return std::move(InsertedData);
     }

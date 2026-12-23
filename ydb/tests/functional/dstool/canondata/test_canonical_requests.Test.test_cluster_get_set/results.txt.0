@@ -11,8 +11,12 @@ Exit Status: 0
     "GroupReserveMin": 0,
     "GroupReservePartPPM": 0,
     "MaxScrubbedDisksAtOnce": 4294967295,
-    "EnableGroupLayoutSanitizer": false,
-    "PDiskSpaceColorBorder": "GREEN"
+    "EnableGroupLayoutSanitizer": true,
+    "PDiskSpaceColorBorder": "CYAN",
+    "DatabaseSpaceBlockColor": "YELLOW",
+    "DatabaseSpaceUnblockColor": "LIGHT_YELLOW",
+    "BridgeSyncTotalRateBytesPerSecond": 0,
+    "BridgeSyncMaxSyncers": 64
   }
 ]
 ===== grpc_calls =====

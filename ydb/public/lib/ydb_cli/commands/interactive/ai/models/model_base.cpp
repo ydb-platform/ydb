@@ -29,13 +29,9 @@ TModelBase::TResponse TModelBase::HandleMessages(const std::vector<TMessage>& me
     requestJsonWriter.WriteJsonValue(&ChatCompletionRequest);
     auto request = requestJsonWriter.Str();
 
-    if (onStartWaiting) {
-        onStartWaiting();
-    }
-
     auto response = [&]() {
         try {
-            auto res = HttpExecutor.Post(std::move(request));
+            auto res = HttpExecutor.Post(std::move(request), onStartWaiting);
             if (onFinishWaiting) {
                 onFinishWaiting();
             }
@@ -44,9 +40,13 @@ TModelBase::TResponse TModelBase::HandleMessages(const std::vector<TMessage>& me
             if (onFinishWaiting) {
                 onFinishWaiting();
             }
-            throw;
+            throw yexception() << "HTTP request to model API failed, reason:\n" << CurrentExceptionMessage();
         }
     }();
+
+    if (response.Interrupted) {
+        throw yexception() << "Request to model API was interrupted";
+    }
 
     if (!response.IsSuccess()) {
         throw yexception() << THttpExecutor::PrettifyModelApiError(response.HttpCode, response.Content);

@@ -33,6 +33,7 @@ SELECT 1; -- A single-line comment
 ```
 
 In C++ syntax compatibility mode (default), a multiline comment ends with the **nearest** `*/`.
+
 The ANSI SQL syntax compatibility mode accounts for nesting of multiline comments:
 
 ```yql
@@ -45,8 +46,7 @@ SELECT * FROM T; /* this is a comment /* this is a nested comment, without ansi_
 **Keywords** are tokens that have a fixed value in the YQL language. Examples of keywords: `SELECT`, `INSERT`, `FROM`, `ACTION`, and so on. Keywords are case-insensitive, that is, `SELECT` and `SeLEcT` are equivalent to each other.
 The list of keywords is not fixed and is going to expand as the language develops. A keyword can't contain numbers and begin or end with an underscore.
 
-**Identifiers** are tokens that identify the names of tables, columns, and other objects in YQL. Identifiers in YQL are always case-sensitive.
-An identifier can be written in the body of the program without any special formatting, if the identifier:
+**Identifiers** are tokens that identify the names of tables, columns, and other objects in YQL. Identifiers in YQL are always case-sensitive. An identifier can be written in the body of the program without any special formatting, if the identifier:
 
 * Is not a keyword
 * Begins with a Latin letter or underscore
@@ -82,14 +82,40 @@ In ANSI SQL syntax compatibility mode, arbitrary IDs can also be enclosed in dou
 SELECT 1 as "column with "" double quote"; -- column name will be: column with " double quote
 ```
 
+## Query parameterization {#query-params}
+
+Query parameters are [named expressions](expressions.md#named-nodes) whose values are passed separately from the query text (see [DECLARE](declare.md)). Such parameters can only be substituted in the parts of a query that are not required for its compilation. For example, a parameter can be used in a filter:
+
+```yql
+DECLARE $my_param AS String;
+SELECT Data FROM my_table WHERE Data LIKE $my_param
+```
+
+Or in data:
+
+```yql
+DECLARE $my_param AS String;
+SELECT Data || $my_param FROM my_table
+```
+
+At the same time, parameters cannot be used in the parts required for query compilation, for example:
+
+* In table names;
+* In any parameters of the [WITH](select/with.md) block;
+* In any expressions inside [EvaluateExpr](../builtins/basic.md#evaluate_expr_atom).
+
+For such parts, you can only use string constants inside the query, for example:
+
+```yql
+$table = "my_table";
+SELECT * FROM $table
+```
+
 ## SQL hints {#sql-hints}
 
-SQL hints are special settings with which a user can modify a query execution plan
-(for example, enable/disable specific optimizations or force the JOIN execution strategy).
-Unlike [PRAGMA](pragma.md), SQL hints act locally – they are linked to a specific point in the YQL query (normally, after the keyword)
-and affect only the corresponding statement or even a part of it.
-SQL hints are a set of settings "name-value list" and defined inside special comments —
-comments with SQL hints must have `+` as the first character:
+SQL hints are special settings with which a user can modify a query execution plan (for example, enable/disable specific optimizations or force the JOIN execution strategy). Unlike [PRAGMA](pragma.md), SQL hints act locally – they are linked to a specific point in the YQL query (normally, after the keyword) and affect only the corresponding statement or even a part of it.
+
+SQL hints are a set of settings "name-value list" and defined inside special comments — comments with SQL hints must have `+` as the first character:
 
 ```yql
 --+ Name1(Value1 Value2 Value3) Name2(Value4) ...
@@ -115,13 +141,7 @@ To escape a single quotation within a value, double it:
 --+ foo('value with single quote '' inside')
 ```
 
-If there're two or more hints with the same name in the list, the latter is used:
-
-```yql
---+ foo(v1 v2) bar(v3) foo()
--- equivalent to
---+ bar(v3) foo()
-```
+Handling of repeated hints depends on the hint. For example, specifying a JOIN strategy more than once raises the `Duplicate join strategy hint` error.
 
 Unknown SQL hint names (or syntactically incorrect hints) never result in errors, they're simply ignored:
 
@@ -158,7 +178,7 @@ In the C++ syntax compatibility mode (default), you can use double quotes instea
 SELECT "string with\n newline, \x0a newline and \" backtick ";
 ```
 
-In ASNI SQL compatibility mode, double quotes are used for IDs, and the only escaping that can be used for string literals is a pair of single quotes:
+In ANSI SQL compatibility mode, double quotes are used for IDs, and the only escaping that can be used for string literals is a pair of single quotes:
 
 ```yql
 --!ansi_lexer
@@ -189,7 +209,7 @@ SELECT $text;
 
 ### Typed string literals {#typed-string-literals}
 
-* For string literals, including [multi-string](#multiline-string-literals) ones, the `String` type is used by default (see also [PRAGMA UnicodeLiterals](pragma.md#UnicodeLiterals)).
+* For string literals, including [multi-string](#multiline-string-literals) ones, the `String` type is used by default (see also [PRAGMA UnicodeLiterals](pragma.md#unicodeliterals)).
 * You can use the following suffixes to explicitly control the literal type:
 
   * `s` — `String`

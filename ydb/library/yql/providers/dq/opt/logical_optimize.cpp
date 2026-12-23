@@ -4,6 +4,7 @@
 #include <yql/essentials/core/yql_aggregate_expander.h>
 #include <ydb/library/yql/providers/dq/expr_nodes/dqs_expr_nodes.h>
 #include <yql/essentials/providers/common/transform/yql_optimize.h>
+#include <yql/essentials/providers/common/provider/yql_provider_names.h>
 #include <ydb/library/yql/dq/opt/dq_opt_join.h>
 #include <yql/essentials/core/dq_integration/yql_dq_optimization.h>
 #include <ydb/library/yql/dq/opt/dq_opt_log.h>
@@ -41,10 +42,10 @@ struct TDqCBOProviderContext : public NYql::TBaseProviderContext {
         NYql::EJoinAlgoType joinAlgo,  NYql::EJoinKind joinKind) override;
 
     virtual double ComputeJoinCost(
-        const NYql::TOptimizerStatistics& leftStats, 
-        const NYql::TOptimizerStatistics& rightStats, 
-        const double outputRows, 
-        const double outputByteSize, 
+        const NYql::TOptimizerStatistics& leftStats,
+        const NYql::TOptimizerStatistics& rightStats,
+        const double outputRows,
+        const double outputByteSize,
         NYql::EJoinAlgoType joinAlgo
     ) const override;
 
@@ -83,19 +84,19 @@ bool TDqCBOProviderContext::IsJoinApplicable(const std::shared_ptr<NYql::IBaseOp
 
 
 double TDqCBOProviderContext::ComputeJoinCost(
-    const TOptimizerStatistics& leftStats, 
-    const TOptimizerStatistics& rightStats, 
-    const double outputRows, 
-    const double outputByteSize, 
+    const TOptimizerStatistics& leftStats,
+    const TOptimizerStatistics& rightStats,
+    const double outputRows,
+    const double outputByteSize,
     EJoinAlgoType joinAlgo
 ) const  {
     Y_UNUSED(outputByteSize);
 
     switch(joinAlgo) {
         case EJoinAlgoType::MapJoin:
-            return 1.5 * (leftStats.Nrows + 1.8 * rightStats.Nrows + outputRows);
+            return 1.5 * (leftStats.ByteSize + 1.8 * rightStats.ByteSize + outputRows);
         case EJoinAlgoType::GraceJoin:
-            return 1.5 * (leftStats.Nrows + 2.0 * rightStats.Nrows + outputRows);
+            return 1.5 * (leftStats.ByteSize + 2.0 * rightStats.ByteSize + outputRows);
         default:
             Y_ENSURE(false, "Illegal join type encountered");
             return 0;
@@ -166,7 +167,7 @@ protected:
         return DqFlatMapOverExtend(node, ctx);
     }
 
-    TMaybeNode<TExprBase> RewriteAggregate(TExprBase node, TExprContext& ctx) {
+    TMaybeNode<TExprBase> RewriteAggregate(TExprBase node, TExprContext& ctx, const TGetParents& getParents) {
         if (!Config->UseFinalizeByKey.Get().GetOrElse(false) && node.Maybe<TCoAggregate>()) {
             auto aggregate = node.Cast<TCoAggregate>();
             auto input = aggregate.Input().Maybe<TDqConnection>();
@@ -188,8 +189,8 @@ protected:
                 const auto lateArrivalDelay = TDuration::MilliSeconds(Config->WatermarksLateArrivalDelayMs
                     .Get()
                     .GetOrElse(TDqSettings::TDefault::WatermarksLateArrivalDelayMs));
-                bool defaultWatermarksMode = Config->WatermarksMode.Get() == "default";
-                return NHopping::RewriteAsHoppingWindow(node, ctx, input.Cast(), analyticsHopping, lateArrivalDelay, defaultWatermarksMode);
+                bool defaultWatermarksMode = Config->WatermarksMode.Get().GetOrElse("disable") != "disable";
+                return NHopping::RewriteAsHoppingWindow(node, ctx, getParents, input.Cast(), analyticsHopping, lateArrivalDelay, defaultWatermarksMode);
             } else {
                 NDq::TSpillingSettings spillingSettings(Config->GetEnabledSpillingNodes());
                 return DqRewriteAggregate(node, ctx, TypesCtx, true, Config->UseAggPhases.Get().GetOrElse(false), Config->UseFinalizeByKey.Get().GetOrElse(false), spillingSettings.IsAggregationSpillingEnabled());
@@ -217,6 +218,22 @@ protected:
         if (TypesCtx.CostBasedOptimizer == ECostBasedOptimizerType::Disable) {
             return node;
         }
+
+        if (const auto stats = TypesCtx.GetStats(equiJoin.Raw()); stats && stats->CBOFired) {
+            return node;
+        }
+
+        // Projection pushdown and stage construction replace the nodes annotated
+        // by the statistics proposal pass. Infer statistics on the current inputs
+        // before choosing a join order, including filters and aggregates in stages.
+        auto dqSource = TypesCtx.DataSourceMap.FindPtr(DqProviderName);
+        YQL_ENSURE(dqSource);
+        TExprNode::TPtr output;
+        const auto status = (*dqSource)->GetStatisticsProposalTransformer().Transform(node.Ptr(), output, ctx);
+        if (status.Level == IGraphTransformer::TStatus::Error) {
+            return {};
+        }
+        YQL_ENSURE(status == IGraphTransformer::TStatus::Ok && output == node.Ptr());
 
         std::function<void(const TString&)> log = [&](auto str) {
             YQL_CLOG(INFO, ProviderDq) << str;

@@ -1,21 +1,24 @@
 #include "dsproxy.h"
 #include "dsproxy_mon.h"
 #include "root_cause.h"
+#include <ydb/core/blobstorage/base/vdisk_sync_common.h>
 #include <ydb/core/blobstorage/dsproxy/dsproxy_request_reporting.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
 #include <ydb/core/blobstorage/lwtrace_probes/blobstorage_probes.h>
-#include <ydb/core/util/stlog.h>
+#include <ydb/library/actors/retro_tracing/collector/retro_collector.h>
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 #include <library/cpp/digest/crc32c/crc32c.h>
 #include <util/generic/set.h>
 #include <util/system/datetime.h>
 #include "dsproxy_get_impl.h"
 
+#include <ydb/library/actors/core/event_bundle.h>
+
 namespace NKikimr {
 
 LWTRACE_USING(BLOBSTORAGE_PROVIDER);
 
-struct TEvAccelerateGet : public TEventLocal<TEvAccelerateGet, TEvBlobStorage::EvAccelerateGet> {
+struct TEvAccelerateGet : TEventLocal<TEvAccelerateGet, TEvBlobStorage::EvAccelerateGet> {
     ui64 CauseIdx;
     TEvAccelerateGet(ui64 causeIdx)
         : CauseIdx(causeIdx)
@@ -35,6 +38,7 @@ struct TEvAcceleratePut : public TEventLocal<TEvAcceleratePut, TEvBlobStorage::E
 
 class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
     TGetImpl GetImpl;
+    std::shared_ptr<NRepl::TProxyStat> ReplicationStat;
     TRootCause RootCauseTrack;
     NLWTrace::TOrbit Orbit;
     const TInstant Deadline;
@@ -54,7 +58,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
     TStackVec<TDiskCounters, TypicalDisksInGroup> DiskCounters;
 
     ui32 GetsAccelerated = 0;
-    bool IsGetAccelerateScheduled = false;
+    TSchedulerCookieHolder GetAccelerationCookie;
     ui32 PutsAccelerated = 0;
     bool IsPutAccelerateScheduled = false;
 
@@ -62,7 +66,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
     TDuration LongRequestThreshold;
 
     void Handle(TEvAccelerateGet::TPtr &ev) {
-        IsGetAccelerateScheduled = false;
+        GetAccelerationCookie.Detach();
         RootCauseTrack.OnAccelerate(ev->Get()->CauseIdx);
         AccelerateGet();
     }
@@ -163,7 +167,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         }
         for (auto& ev : vGets) {
             const ui64 cookie = ev->Record.GetCookie();
-            SendToQueue(std::move(ev), cookie);
+            SendToQueue(std::move(ev), cookie, false, GetImpl.ReplicationQueues.get());
         }
         for (auto& ev : vPuts) {
             const ui64 cookie = ev->Record.GetCookie();
@@ -218,6 +222,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         Y_ABORT_UNLESS(record.HasVDiskID());
         const TVDiskID vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
         const TVDiskIdShort shortId(vdisk);
+        ui32 orderNumber = GetImpl.GetOrderNumber(shortId);
 
         LWTRACK(DSProxyVDiskRequestDuration, Orbit, TEvBlobStorage::EvVGet, totalSize, tabletId, vdisk.GroupID.GetRawId(), channel,
                 Info->GetFailDomainOrderNumber(shortId),
@@ -233,11 +238,14 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
                     GetVDiskTimeMs(record.GetTimestamps()));
         }
 
-        ui32 orderNumber = Info->GetOrderNumber(shortId);
         if (DiskCounters.size() <= orderNumber) {
             DiskCounters.resize(orderNumber + 1);
         }
         DiskCounters[orderNumber].Received++;
+
+        if (GetImpl.ReplicationQueues && CancelIfIrrelevant()) {
+            return;
+        }
 
         TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> vGets;
         TAutoPtr<TEvBlobStorage::TEvGetResult> getResult;
@@ -294,6 +302,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         const auto &record = ev->Get()->Record;
         const TVDiskID vDiskId = VDiskIDFromVDiskID(record.GetVDiskID());
         TVDiskIdShort shortId(vDiskId);
+        ui32 orderNumber = GetImpl.GetOrderNumber(shortId);
         const NKikimrProto::EReplyStatus status = record.GetStatus();
         NActors::NLog::EPriority priority = PriorityForStatusInbound(status);
         DSP_LOG_LOG_S(priority, "BPG30", "Handle VPuEventResult"
@@ -317,7 +326,6 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
                     GetVDiskTimeMs(record.GetTimestamps()));
         }
 
-        ui32 orderNumber = Info->GetOrderNumber(shortId);
         if (DiskCounters.size() <= orderNumber) {
             DiskCounters.resize(orderNumber + 1);
         }
@@ -343,7 +351,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
     }
 
     void TryScheduleGetAcceleration() {
-        if (!IsGetAccelerateScheduled && GetsAccelerated < AccelerationParams.MaxNumOfSlowDisks) {
+        if (!GetAccelerationCookie.Get() && GetsAccelerated < AccelerationParams.MaxNumOfSlowDisks) {
             // Count VDisks with requests in flight, if there are <= the maximum number of slow VDisks, Accelerate
             if (CountDisksWithActiveRequests() <= AccelerationParams.MaxNumOfSlowDisks) {
                 ui64 timeToAccelerateUs = GetImpl.GetTimeToAccelerateGetNs(LogCtx) / 1000;
@@ -353,8 +361,10 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
                 LWTRACK(DSProxyScheduleAccelerate, Orbit, nextAcceleration > now ? (nextAcceleration - now).MicroSeconds() / 1000.0 : 0.0, "Get");
                 if (nextAcceleration > now) {
                     ui64 causeIdx = RootCauseTrack.RegisterAccelerate("Get");
-                    Schedule(nextAcceleration - now, new TEvAccelerateGet(causeIdx));
-                    IsGetAccelerateScheduled = true;
+                    auto timer = MakeBundledWithCookie<TEvAccelerateGet>({.Recipient = SelfId()}, causeIdx);
+                    TActivationContext::Schedule(nextAcceleration - now, std::move(timer.Event),
+                        timer.SchedulerCookie.Release());
+                    GetAccelerationCookie.Reset(timer.OwnerCookie.Release());
                 } else {
                     AccelerateGet();
                 }
@@ -373,7 +383,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
                 LWTRACK(DSProxyScheduleAccelerate, Orbit, nextAcceleration > now ? (nextAcceleration - now).MicroSeconds() / 1000.0 : 0.0, "Put");
                 if (nextAcceleration > now) {
                     ui64 causeIdx = RootCauseTrack.RegisterAccelerate("Put");
-                    Schedule(nextAcceleration - now, new TEvAcceleratePut(causeIdx));
+                    Schedule(nextAcceleration - now, NActors::NewEvent<TEvAcceleratePut>(causeIdx));
                     IsPutAccelerateScheduled = true;
                 } else {
                     AcceleratePut();
@@ -401,30 +411,42 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         RootCauseTrack.RenderTrack(Orbit);
         LWTRACK(DSProxyGetReply, Orbit);
         evResult->Orbit = std::move(Orbit);
+        if (ReplicationStat) {
+            ReplicationStat->VDiskReqs = RequestsSent;
+            evResult->ReplicationStat = std::move(ReplicationStat);
+        }
         LWPROBE(DSProxyRequestDuration, TEvBlobStorage::EvGet, requestSize, duration.SecondsFloat() * 1000.0, tabletId,
                 evResult->GroupId, channel, NKikimrBlobStorage::EGetHandleClass_Name(handleClass),
                 success);
         DSP_LOG_LOG_S(success ? NLog::PRI_INFO : NLog::PRI_NOTICE, "BPG68", "Result# " << evResult->Print(false) <<" GroupId# " << Info->GroupID);
 
+        if ((TActivationContext::Monotonic() - RequestStartTime >= LongRequestThreshold)) {
+            if (PopAllowToken(handleClass)) {
+                YDB_LOG_WARN_COMP(BS_PROXY_GET, "Long TEvGet request detected",
+                    {"marker", "BPG71"},
+                    {"longRequestThreshold", LongRequestThreshold},
+                    {"groupId", Info->GroupID},
+                    {"subrequestsCount", evResult->ResponseSz},
+                    {"requestTotalSize", requestSize},
+                    {"handleClass", NKikimrBlobStorage::EGetHandleClass_Name(handleClass)},
+                    {"restartCounter", RestartCounter},
+                    {"history", GetImpl.PrintHistory()});
+            }
 
-        if ((TActivationContext::Monotonic() - RequestStartTime >= LongRequestThreshold) && PopAllowToken(handleClass)) {
-            STLOG(PRI_WARN, BS_PROXY_GET, BPG71, "Long TEvGet request detected",
-                    (LongRequestThreshold, LongRequestThreshold),
-                    (GroupId, Info->GroupID),
-                    (SubrequestsCount, evResult->ResponseSz),
-                    (RequestTotalSize, requestSize),
-                    (HandleClass, NKikimrBlobStorage::EGetHandleClass_Name(handleClass)),
-                    (RestartCounter, RestartCounter),
-                    (History, GetImpl.PrintHistory()));
+            if (EnableStorageRetroTraceCollectionSlowRequests) {
+                if (TNamedSpan* retroSpan = Span.GetRetroSpanPtr()) {
+                    retroSpan->DemandTraceOnEnd();
+                }
+            }
         }
 
         auto resultStatusPriority = PriorityForStatusResult(evResult->Status);
         if (IS_LOG_PRIORITY_ENABLED(resultStatusPriority, LogCtx.LogComponent) && PopAllowToken(handleClass)) {
-            STLOG(resultStatusPriority,
-                BS_PROXY_GET, BPG72, "Query history",
-                (GroupId, Info->GroupID),
-                (HandleClass, NKikimrBlobStorage::EGetHandleClass_Name(handleClass)),
-                (History, GetImpl.PrintHistory()));
+            YDB_LOG_COMP(resultStatusPriority, BS_PROXY_GET, "Query history",
+                {"marker", "BPG72"},
+                {"groupId", Info->GroupID},
+                {"handleClass", NKikimrBlobStorage::EGetHandleClass_Name(handleClass)},
+                {"history", GetImpl.PrintHistory()});
         }
 
         return SendResponseAndDie(std::unique_ptr<TEvBlobStorage::TEvGetResult>(evResult.Release()));
@@ -448,7 +470,7 @@ public:
     TBlobStorageGroupGetRequest(TBlobStorageGroupGetParameters& params)
         : TBlobStorageGroupRequestActor(params)
         , GetImpl(Info, GroupQueues, params.Common.Event, std::move(params.NodeLayout),
-                params.AccelerationParams, LogCtx.RequestPrefix)
+                params.AccelerationParams, params.Common.EnableChecksumCalcAndValidationOnDsProxy, LogCtx.RequestPrefix)
         , Orbit(std::move(params.Common.Event->Orbit))
         , Deadline(params.Common.Event->Deadline)
         , StartTimePut(RequestStartTime)
@@ -457,6 +479,9 @@ public:
         , AccelerationParams(params.AccelerationParams)
         , LongRequestThreshold(params.LongRequestThreshold)
     {
+        if (GetImpl.ReplicationQueues) {
+            ReplicationStat = std::make_shared<NRepl::TProxyStat>();
+        }
         ReportBytes(sizeof(*this));
         MaxSaneRequests = params.Common.Event->QuerySize * Info->Type.TotalPartCount() *
                 (1 + Info->Type.Handoff()) * 3;
@@ -483,6 +508,10 @@ public:
 
         LWTRACK(DSProxyGetBootstrap, Orbit);
 
+        if (GetImpl.ReplicationQueues && CancelIfIrrelevant()) {
+            return;
+        }
+
         LWTRACK(
             DSProxyGetRequest, Orbit,
             Info->GroupID.GetRawId(),
@@ -492,7 +521,10 @@ public:
 
         TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> vGets;
         TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> vPuts;
-        GetImpl.GenerateInitialRequests(LogCtx, vGets);
+        if (auto result = GetImpl.GenerateInitialRequests(LogCtx, vGets)) {
+            SendReplyAndDie(result);
+            return;
+        }
         SendVGetsAndVPuts(vGets, vPuts);
         TryScheduleGetAcceleration();
 
@@ -503,12 +535,47 @@ public:
 
     void ReplyAndDie(NKikimrProto::EReplyStatus status) override {
         TAutoPtr<TEvBlobStorage::TEvGetResult> getResult;
+        // A slow source must not discard complete parts already recovered for this batch.
+        if (status == NKikimrProto::DEADLINE && GetImpl.ReplicationQueues) {
+            status = NKikimrProto::OK;
+        }
         GetImpl.PrepareReply(status, ErrorReason, LogCtx, getResult);
         SendReplyAndDie(getResult);
         return;
     }
 
+    void ProcessReplicationReply(TEvBlobStorage::TEvVGetResult& msg) {
+        auto& stat = *ReplicationStat;
+        auto& record = msg.Record;
+        switch (record.GetStatus()) {
+            case NKikimrProto::NOTREADY:
+                ++stat.VDiskRespNOTREADY;
+                // The scheduler has already waited for ready queues. Try another source immediately.
+                record.SetStatus(NKikimrProto::ERROR);
+                break;
+            case NKikimrProto::OK:       ++stat.VDiskRespOK; break;
+            case NKikimrProto::RACE:     ++stat.VDiskRespRACE; break;
+            case NKikimrProto::ERROR:    ++stat.VDiskRespERROR; break;
+            case NKikimrProto::DEADLINE: ++stat.VDiskRespDEADLINE; break;
+            default:                     ++stat.VDiskRespOther; break;
+        }
+        for (const auto& result : record.GetResult()) {
+            switch (result.GetStatus()) {
+                case NKikimrProto::OK:
+                    ++stat.LogoBlobGotIt;
+                    stat.LogoBlobDataSize += msg.GetBlobSize(result);
+                    break;
+                case NKikimrProto::OVERRUN: ++stat.OverflowedMsgs; break;
+                case NKikimrProto::NODATA:  ++stat.LogoBlobNoData; break;
+                default:                    ++stat.LogoBlobNotOK; break;
+            }
+        }
+    }
+
     STATEFN(StateWait) {
+        if (ReplicationStat && ev->GetTypeRewrite() == TEvBlobStorage::EvVGetResult) {
+            ProcessReplicationReply(*ev->Get<TEvBlobStorage::TEvVGetResult>());
+        }
         if (ProcessEvent(ev)) {
             return;
         }
@@ -517,6 +584,12 @@ public:
             hFunc(TEvBlobStorage::TEvVPutResult, Handle);
             hFunc(TEvAccelerateGet, Handle);
             hFunc(TEvAcceleratePut, Handle);
+            case TEvents::TSystem::Undelivered:
+                if (GetImpl.ReplicationQueues) {
+                    ErrorReason = "replication queue terminated";
+                    ReplyAndDie(NKikimrProto::ERROR);
+                }
+                break;
         }
     }
 };

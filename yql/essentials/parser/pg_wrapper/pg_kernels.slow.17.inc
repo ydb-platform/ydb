@@ -3,6 +3,7 @@ TExecFunc arrow_array_to_text_null() { return MakeIndirectExec<false, false>(&ar
 TExecFunc arrow_binary_upgrade_create_empty_extension() { return MakeIndirectExec<false, true>(&binary_upgrade_create_empty_extension); }
 TExecFunc arrow_binary_upgrade_set_missing_value() { return MakeIndirectExec<true, true>(&binary_upgrade_set_missing_value); }
 TExecFunc arrow_binary_upgrade_set_next_array_pg_type_oid() { return MakeIndirectExec<true, true>(&binary_upgrade_set_next_array_pg_type_oid); }
+TExecFunc arrow_binary_upgrade_set_next_attribute_versions() { return MakeIndirectExec<true, true>(&binary_upgrade_set_next_attribute_versions); }
 TExecFunc arrow_binary_upgrade_set_next_heap_pg_class_oid() { return MakeIndirectExec<true, true>(&binary_upgrade_set_next_heap_pg_class_oid); }
 TExecFunc arrow_binary_upgrade_set_next_heap_relfilenode() { return MakeIndirectExec<true, true>(&binary_upgrade_set_next_heap_relfilenode); }
 TExecFunc arrow_binary_upgrade_set_next_index_pg_class_oid() { return MakeIndirectExec<true, true>(&binary_upgrade_set_next_index_pg_class_oid); }

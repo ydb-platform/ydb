@@ -1,0 +1,5 @@
+SELECT
+    index / 4 AS key
+FROM
+    Input
+;

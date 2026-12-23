@@ -1,9 +1,10 @@
 
 #include "yql_yt_phy_opt.h"
 
-#include <yql/essentials/providers/result/expr_nodes/yql_res_expr_nodes.h>
 #include <yql/providers/stat/expr_nodes/yql_stat_expr_nodes.h>
 
+#include <yql/essentials/providers/result/expr_nodes/yql_res_expr_nodes.h>
+#include <yql/essentials/core/langver/feature.gen.h>
 #include <yql/essentials/utils/log/log.h>
 
 
@@ -24,6 +25,7 @@ TYtPhysicalOptProposalTransformer::TYtPhysicalOptProposalTransformer(TYtState::T
     AddHandler(0, &TCoMux::Match, HNDL(Mux));
     AddHandler(0, &TYtCreateTable::Match, HNDL(Create));
     AddHandler(0, &TYtWriteTable::Match, HNDL(Write));
+    AddHandler(0, &TYtAlterTable::Match, HNDL(Alter));
     if (!State_->Configuration->_EnableYtDqProcessWriteConstraints.Get().GetOrElse(DEFAULT_ENABLE_DQ_WRITE_CONSTRAINTS)) {
         AddHandler(0, &TYtWriteTable::Match, HNDL(DqWrite));
     }
@@ -41,13 +43,14 @@ TYtPhysicalOptProposalTransformer::TYtPhysicalOptProposalTransformer(TYtState::T
     AddHandler(0, &TCoOrderedLMap::Match, HNDL(LMap<TCoOrderedLMap>));
     AddHandler(0, &TCoEquiJoin::Match, HNDL(EquiJoin));
     AddHandler(0, &TCoCountBase::Match, HNDL(TakeOrSkip));
-    if (State_->Configuration->_EnableYtDqProcessWriteConstraints.Get().GetOrElse(DEFAULT_ENABLE_DQ_WRITE_CONSTRAINTS)) {
-        AddHandler(0, &TYtMaterialize::Match, HNDL(DqMaterialize));
-        AddHandler(0, &TYtMaterialize::Match, HNDL(Materialize));
+    if (IsAvailableLangVersion(NFeature::Materialize.MinLangVer, State_->Types->LangVer)) {
         AddHandler(0, &TYtWriteTable::Match, HNDL(FillToMaterialize));
     } else {
         AddHandler(0, &TYtWriteTable::Match, HNDL(Fill));
     }
+    AddHandler(0, &TYtMaterialize::Match, HNDL(DqMaterialize));
+    AddHandler(0, &TYtMaterialize::Match, HNDL(Materialize));
+
     AddHandler(0, &TResPull::Match, HNDL(ResPull));
     if (State_->Configuration->UseNewPredicateExtraction.Get().GetOrElse(DEFAULT_USE_NEW_PREDICATE_EXTRACTION)) {
         AddHandler(0, Names({TYtMap::CallableName(), TYtMapReduce::CallableName()}), HNDL(ExtractKeyRange));
@@ -69,11 +72,12 @@ TYtPhysicalOptProposalTransformer::TYtPhysicalOptProposalTransformer(TYtState::T
     AddHandler(0, &TYtOutputOpBase::Match, HNDL(TableContentWithSettings));
     AddHandler(0, &TYtOutputOpBase::Match, HNDL(NonOptimalTableContent));
 
+    const auto fuseOperationsStage = State_->Configuration->LateFuseOperations.Get().GetOrElse(DEFAULT_LATE_FUSE_OPERATIONS) ? 2 : 1;
     if (!State_->Configuration->DisableFuseOperations.Get().GetOrElse(DEFAULT_DISABLE_FUSE_OPERATIONS)) {
-        AddHandler(1, &TYtMap::Match, HNDL(FuseInnerMap));
-        AddHandler(1, &TYtMap::Match, HNDL(FuseOuterMap));
-        if (State_->Configuration->EnableFuseMapToMapReduce.Get().GetOrElse(DEFAULT_ENABLE_FUSE_MAP_TO_MAPREDUCE)) {
-            AddHandler(1, &TYtMapReduce::Match, HNDL(FuseMapToMapReduce));
+        AddHandler(fuseOperationsStage, &TYtMap::Match, HNDL(FuseInnerMap));
+        AddHandler(fuseOperationsStage, &TYtMap::Match, HNDL(FuseOuterMap));
+        if (State_->Configuration->FuseMapToMapReduce.Get().GetOrElse(DEFAULT_FUSE_MAP_TO_MAPREDUCE) == EFuseMapToMapReduceMode::Normal) {
+            AddHandler(fuseOperationsStage, &TYtMapReduce::Match, HNDL(FuseMapToMapReduce));
         }
     }
     AddHandler(1, Names({TYtMap::CallableName(), TYtMapReduce::CallableName()}), HNDL(MapFieldsSubset));
@@ -82,31 +86,37 @@ TYtPhysicalOptProposalTransformer::TYtPhysicalOptProposalTransformer(TYtState::T
     AddHandler(1, Names({TYtMapReduce::CallableName(), TYtReduce::CallableName()}), HNDL(MultiReduceFieldsSubset));
     AddHandler(1, Names({TYtMap::CallableName(), TYtMapReduce::CallableName()}), HNDL(WeakFields));
     AddHandler(1, &TYtTransientOpBase::Match, HNDL(BypassMerge));
+    if (State_->Configuration->BypassIdentityMapWithSysColumns.Get().GetOrElse(DEFAULT_BYPASS_IDENTITY_MAP_WITH_SYS_COLUMNS)) {
+        AddHandler(1, Names({TYtMap::CallableName(), TYtMapReduce::CallableName(), TYtReduce::CallableName(), TYtEquiJoin::CallableName()}), HNDL(BypassIdentityMapWithSysColumns));
+    }
     AddHandler(1, &TYtPublish::Match, HNDL(BypassMergeBeforePublish));
+    AddHandler(1, &TYtPublish::Match, HNDL(BypassPersistBeforePublish));
     AddHandler(1, &TCoRight::Match, HNDL(ReadWithSettings));
     AddHandler(1, &TYtTransientOpBase::Match, HNDL(PushDownKeyExtract));
     AddHandler(1, &TYtTransientOpBase::Match, HNDL(TransientOpWithSettings));
     AddHandler(1, &TYtSort::Match, HNDL(TopSort));
     AddHandler(1, &TYtWithUserJobsOpBase::Match, HNDL(EmbedLimit));
     AddHandler(1, &TYtMerge::Match, HNDL(PushMergeLimitToInput));
+
     if (!State_->Configuration->DisableFuseOperations.Get().GetOrElse(DEFAULT_DISABLE_FUSE_OPERATIONS)) {
-        AddHandler(1, &TYtReduce::Match, HNDL(FuseReduce));
-        AddHandler(1, &TYtReduce::Match, HNDL(FuseReduceWithTrivialMap));
+        AddHandler(fuseOperationsStage, &TYtReduce::Match, HNDL(FuseReduce));
+        AddHandler(fuseOperationsStage, &TYtReduce::Match, HNDL(FuseReduceWithTrivialMap));
     }
 
+    const auto finalStage = fuseOperationsStage + 1;
     if (State_->Configuration->UseQLFilter.Get().GetOrElse(DEFAULT_USE_QL_FILTER)) {
         // best to run after Fuse*Map and before MapToMerge
-        AddHandler(2, Names({TYtMap::CallableName()}), HNDL(ExtractQLFilters));
-        AddHandler(2, Names({TYtQLFilter::CallableName()}), HNDL(OptimizeQLFilterType));
+        AddHandler(finalStage, Names({TYtMap::CallableName()}), HNDL(ExtractQLFilters));
+        AddHandler(finalStage, Names({TYtQLFilter::CallableName()}), HNDL(OptimizeQLFilterType));
     }
-    AddHandler(2, &TYtEquiJoin::Match, HNDL(RuntimeEquiJoin));
-    AddHandler(2, &TStatWriteTable::Match, HNDL(ReplaceStatWriteTable));
-    AddHandler(2, &TYtMap::Match, HNDL(MapToMerge));
-    AddHandler(2, &TYtMap::Match, HNDL(PushDownYtMapOverSortedMerge));
-    AddHandler(2, &TYtMerge::Match, HNDL(ForceTransform));
-    AddHandler(2, &TYtMerge::Match, HNDL(MergeToCopy));
-    AddHandler(2, &TYtMap::Match, HNDL(UnessentialFilter));
+    AddHandler(finalStage, &TYtEquiJoin::Match, HNDL(RuntimeEquiJoin));
+    AddHandler(finalStage, &TStatWriteTable::Match, HNDL(ReplaceStatWriteTable));
+    AddHandler(finalStage, &TYtMap::Match, HNDL(MapToMerge));
+    AddHandler(finalStage, &TYtMap::Match, HNDL(PushDownYtMapOverSortedMerge));
+    AddHandler(finalStage, &TYtMerge::Match, HNDL(ForceTransform));
+    AddHandler(finalStage, &TYtMerge::Match, HNDL(MergeToCopy));
+    AddHandler(finalStage, &TYtMap::Match, HNDL(UnessentialFilter));
 #undef HNDL
 }
 
-}  // namespace NYql
+} // namespace NYql

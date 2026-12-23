@@ -1,6 +1,7 @@
 #include "kqp_schedulable_task.h"
 
 #include <ydb/core/kqp/runtime/scheduler/tree/dynamic.h>
+#include <ydb/library/actors/core/actor.h>
 
 namespace NKikimr::NKqp::NScheduler {
 
@@ -10,101 +11,110 @@ TSchedulableTask::TSchedulableTask(const TQueryPtr& query)
     : Query(query)
 {
     Y_ENSURE(query);
-    ++Query->Demand;
+    ++Query->CpuMaxDemand;
 }
 
 TSchedulableTask::~TSchedulableTask() {
-    --Query->Demand;
+    --Query->CpuMaxDemand;
 }
 
-void TSchedulableTask::RegisterForResume(const TActorId& actorId) {
+void TSchedulableTask::RegisterForResume(const NActors::TActorId& actorId) {
     Y_ENSURE(!Iterator);
-    Iterator = Query->AddTask(shared_from_this());
     ActorId = actorId;
+    Iterator = Query->AddTask(shared_from_this());
 }
 
-void TSchedulableTask::Resume() {
-    NActors::TActivationContext::Send(ActorId, GetResumeEvent());
+void TSchedulableTask::RegisterForResume(std::function<void()> resume) {
+    Y_ENSURE(!Iterator && resume);
+    ResumeCallback = std::move(resume);
+    Iterator = Query->AddTask(shared_from_this());
 }
 
-// TODO: referring to the pool's usage - to support all-equal fair-share query mode.
+bool TSchedulableTask::TryResume() {
+    if (ResumeCallback) {
+        ResumeCallback();
+        return true;
+    }
+    return NActors::TlsActivationContext && NActors::TActivationContext::Send(ActorId, GetResumeEvent());
+}
+
 bool TSchedulableTask::TryIncreaseUsage() {
     bool increased = false;
     ui64 fairShare = 0;
     NHdrf::NDynamic::TTreeElement* poolOrQuery = nullptr;
 
     if (const auto snapshot = Query->GetSnapshot()) {
-        fairShare = snapshot->FairShare;
+        fairShare = snapshot->CpuFairShare;
         poolOrQuery = Query->GetParent();
-    } else { // TODO: check directly for the pool snapshot - even if there is no query snapshot yet.
-        fairShare = Query->AllowMinFairShare;
+
+        // Special case for zero max demand and zero fair-share - there are pending tasks but snapshot is not updated yet.
+        if (fairShare == 0 && snapshot->CpuMaxDemand == 0) {
+            auto prevMaxDemand = snapshot->CpuMaxDemand.fetch_add(1);
+            if (prevMaxDemand == 0) {
+                fairShare = Query->GetAllowMinFairShare();
+            }
+        }
+    } else { // The pool of the query is not in the snapshot yet - see TQuery::InitSnapshot().
+        fairShare = Query->GetAllowMinFairShare();
         poolOrQuery = Query.get();
     }
 
-    ui64 newUsage = poolOrQuery->Usage.load();
+    ui64 newUsage = poolOrQuery->CpuUsage.load();
 
     while (!increased && newUsage < fairShare) {
-        increased = poolOrQuery->Usage.compare_exchange_weak(newUsage, newUsage + 1);
+        increased = poolOrQuery->CpuUsage.compare_exchange_weak(newUsage, newUsage + 1);
     }
 
     if (!increased) {
         return false;
     }
 
-    for (TTreeElement* parent = poolOrQuery; parent; parent = parent->GetParent()) {
+    // Always start from the query itself to keep usage symmetric with DecreaseUsage().
+    for (TTreeElement* parent = Query.get(); parent; parent = parent->GetParent()) {
         if (parent != poolOrQuery) {
-            ++parent->Usage;
+            ++parent->CpuUsage;
         }
     }
-
-    Query->UpdateActualDemand();
 
     return true;
 }
 
 void TSchedulableTask::IncreaseUsage() {
     for (TTreeElement* parent = Query.get(); parent; parent = parent->GetParent()) {
-        ++parent->Usage;
+        ++parent->CpuUsage;
     }
 }
 
-void TSchedulableTask::DecreaseUsage(const TDuration& burstUsage, bool forcedResume) {
+void TSchedulableTask::DecreaseUsage(TDuration burstUsage, EUsageType usageType) {
     for (TTreeElement* parent = Query.get(); parent; parent = parent->GetParent()) {
-        --parent->Usage;
-        if (forcedResume) {
-            parent->BurstUsageResume += burstUsage.MicroSeconds();
-        } else {
-            parent->BurstUsage += burstUsage.MicroSeconds();
+        --parent->CpuUsage;
+        switch(usageType) {
+            case CPU_DEFAULT:
+                parent->CpuBurstUsage += burstUsage.MicroSeconds();
+                break;
+            case CPU_RESUMED:
+                parent->CpuBurstUsageResume += burstUsage.MicroSeconds();
+                break;
+            case READ_DEFAULT:
+                parent->ReadBurstUsage += burstUsage.MicroSeconds();
+                break;
         }
     }
 }
 
 size_t TSchedulableTask::GetSpareUsage() const {
     if (const auto snapshot = Query->GetSnapshot()) {
-        auto usage = Query->GetParent()->Usage.load(std::memory_order_relaxed);
-        auto fairShare = snapshot->FairShare;
+        auto usage = Query->GetParent()->CpuUsage.load(std::memory_order_relaxed);
+        auto fairShare = snapshot->CpuFairShare;
         return fairShare >= usage ? (fairShare - usage) : 0;
     }
 
     return 0;
 }
 
-void TSchedulableTask::IncreaseExtraUsage() {
+void TSchedulableTask::IncreaseBurstThrottle(TDuration burstThrottle) {
     for (TTreeElement* parent = Query.get(); parent; parent = parent->GetParent()) {
-        ++parent->UsageExtra;
-    }
-}
-
-void TSchedulableTask::DecreaseExtraUsage(const TDuration& burstUsageExtra) {
-    for (TTreeElement* parent = Query.get(); parent; parent = parent->GetParent()) {
-        --parent->UsageExtra;
-        parent->BurstUsageExtra += burstUsageExtra.MicroSeconds();
-    }
-}
-
-void TSchedulableTask::IncreaseBurstThrottle(const TDuration& burstThrottle) {
-    for (TTreeElement* parent = Query.get(); parent; parent = parent->GetParent()) {
-        parent->BurstThrottle += burstThrottle.MicroSeconds();
+        parent->CpuBurstThrottle += burstThrottle.MicroSeconds();
     }
 }
 
@@ -113,10 +123,8 @@ void TSchedulableTask::IncreaseThrottle() {
         (*Iterator)->second = true;
     }
 
-    Query->UpdateActualDemand();
-
     for (TTreeElement* parent = Query.get(); parent; parent = parent->GetParent()) {
-        ++parent->Throttle;
+        ++parent->CpuThrottle;
     }
 }
 
@@ -125,7 +133,7 @@ void TSchedulableTask::DecreaseThrottle() {
         (*Iterator)->second = false;
     }
     for (TTreeElement* parent = Query.get(); parent; parent = parent->GetParent()) {
-        --parent->Throttle;
+        --parent->CpuThrottle;
     }
 }
 

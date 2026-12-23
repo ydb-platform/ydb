@@ -1,10 +1,13 @@
 LIBRARY()
 
 PEERDIR(
+    library/cpp/html/escape
     ydb/core/base
+    ydb/core/blobstorage/base
     ydb/core/blobstorage/vdisk/balance
     ydb/core/blobstorage/vdisk/hulldb/base
     ydb/core/blobstorage/vdisk/hulldb/bulksst_add
+    ydb/core/blobstorage/vdisk/leader
     ydb/core/blobstorage/vdisk/metadata
     ydb/core/blobstorage/vdisk/synclog
     ydb/core/protos
@@ -28,14 +31,20 @@ SRCS(
     blobstorage_takedbsnap.h
     skeleton_block_and_get.cpp
     skeleton_block_and_get.h
+    skeleton_burst_counter_publisher.cpp
+    skeleton_burst_counter_publisher.h
     skeleton_capturevdisklayout.h
     skeleton_compactionstate.cpp
     skeleton_compactionstate.h
     skeleton_events.h
+    skeleton_fresh_admission.cpp
+    skeleton_fresh_admission.h
     skeleton_loggedrec.cpp
     skeleton_loggedrec.h
     skeleton_mon_dbmainpage.cpp
     skeleton_mon_dbmainpage.h
+    skeleton_mon_restore_part.cpp
+    skeleton_mon_restore_part.h
     skeleton_mon_util.h
     skeleton_oos_logic.cpp
     skeleton_oos_logic.h
@@ -51,6 +60,8 @@ SRCS(
     skeleton_vmovedpatch_actor.h
     skeleton_vpatch_actor.cpp
     skeleton_vpatch_actor.h
+    skeleton_vrestore_part.cpp
+    skeleton_vrestore_part.h
 )
 
 END()

@@ -2,15 +2,45 @@
 
 #include <ydb/core/persqueue/common/actor.h>
 #include <ydb/core/persqueue/dread_cache_service/caching_service.h>
+#include <ydb/core/persqueue/pqtablet/batching/batch_processor.h>
 #include <ydb/core/persqueue/pqtablet/common/constants.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/public/utils.h>
+#include <ydb/core/persqueue/public/write_meta/write_meta.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
 #include <ydb/public/lib/base/msgbus_status.h>
+
+#include <util/generic/algorithm.h>
+
+#include <limits>
+
+#define YDB_LOG_THIS_FILE_COMPONENT Service
 
 namespace NKikimr::NPQ {
 
 using namespace NActors;
+
+namespace {
+
+THashSet<i32> GetSupportedBatchCodecs(const NKikimrClient::TPersQueuePartitionRequest::TCmdRead& read) {
+    const auto& codecs = read.GetSupportedBatchCodecs();
+    return THashSet<i32>(codecs.begin(), codecs.end());
+}
+
+bool HasUnsupportedBatchMessages(const NKikimrClient::TCmdReadResult& readResult, const THashSet<i32>& supportedBatchCodecs) {
+    return AnyOf(readResult.GetResult(), [&supportedBatchCodecs](const auto& result) {
+        if (!result.GetIsBatch()) {
+            return false;
+        }
+        if (supportedBatchCodecs.empty()) {
+            return true;
+        }
+        const auto dataChunk = GetDeserializedData(result.GetData());
+        return !dataChunk.HasCodec() || !supportedBatchCodecs.contains(dataChunk.GetCodec() + 1);
+    });
+}
+
+} // namespace
 
 class TReadProxy : public TBaseTabletActor<TReadProxy>, private TConstantLogPrefix {
 public:
@@ -19,17 +49,21 @@ public:
     }
 
     TReadProxy(const TActorId& sender, const ui64 tabletId, const TActorId& tablet, ui64 tabletGeneration,
-               const TDirectReadKey& directReadKey, const NKikimrClient::TPersQueueRequest& request)
+               const TDirectReadKey& directReadKey, const NKikimrClient::TPersQueueRequest& request,
+               const TActorId& batchProcessorActor)
         : TBaseTabletActor(tabletId, tablet, NKikimrServices::PERSQUEUE)
         , Sender(sender)
         , TabletGeneration(tabletGeneration)
         , Request(request)
         , Response(new TEvPersQueue::TEvResponse)
         , DirectReadKey(directReadKey)
+        , InitialReadOffset(request.GetPartitionRequest().GetCmdRead().GetOffset())
+        , SupportedBatchCodecs(GetSupportedBatchCodecs(request.GetPartitionRequest().GetCmdRead()))
+        , BatchProcessorActor(batchProcessorActor)
     {
-        AFL_ENSURE(Request.HasPartitionRequest() && Request.GetPartitionRequest().HasCmdRead());
-        AFL_ENSURE(Request.GetPartitionRequest().GetCmdRead().GetPartNo() == 0); //partial request are not allowed, otherwise remove ReadProxy
-        AFL_ENSURE(!Response->Record.HasPartitionResponse());
+        YDB_LOG_ENSURE(Request.HasPartitionRequest() && Request.GetPartitionRequest().HasCmdRead());
+        YDB_LOG_ENSURE(Request.GetPartitionRequest().GetCmdRead().GetPartNo() == 0); //partial request are not allowed, otherwise remove ReadProxy
+        YDB_LOG_ENSURE(!Response->Record.HasPartitionResponse());
         if (!directReadKey.SessionId.empty()) {
             DirectReadKey.ReadId = Request.GetPartitionRequest().GetCmdRead().GetDirectReadId();
         }
@@ -40,14 +74,81 @@ public:
         Become(&TThis::StateFunc);
     }
 
-    TString BuildLogPrefix() const override {
-        return TStringBuilder() <<"[ReadProxy][" << SelfId() << "] ";
+    TStructuredMessage BuildLogPrefix() const override {
+        return {};
     }
 
 private:
+    void SendResponse(const TActorContext& ctx, bool isDirectRead, const NKikimrClient::TCmdReadResult& readResult,
+                      const NKikimrClient::TPersQueuePartitionResponse& partitionResponse)
+    {
+        if (isDirectRead) {
+            ui64 readOffset = InitialReadOffset;
+            const auto& preparedReadResult = PreparedResponse->GetPartitionResponse().GetCmdReadResult();
+            if (preparedReadResult.ResultSize() > 0) {
+                readOffset = preparedReadResult.GetResult(0).GetOffset();
+            }
+
+            auto* prepareResponse = Response->Record.MutablePartitionResponse()->MutableCmdPrepareReadResult();
+            auto sizeEstimate = Request.GetPartitionRequest().GetCmdRead().GetSizeEstimate();
+            sizeEstimate = sizeEstimate ? sizeEstimate : PreparedResponse->GetPartitionResponse().ByteSize();
+            PreparedResponse->MutablePartitionResponse()->MutableCmdPrepareReadResult()->SetBytesSizeEstimate(sizeEstimate);
+            prepareResponse->SetBytesSizeEstimate(sizeEstimate);
+            prepareResponse->SetDirectReadId(DirectReadKey.ReadId);
+            prepareResponse->SetReadOffset(readOffset);
+            prepareResponse->SetLastOffset(readResult.GetLastOffset());
+            prepareResponse->SetEndOffset(readResult.GetEndOffset());
+
+            prepareResponse->SetSizeLag(readResult.GetSizeLag());
+            Response->Record.MutablePartitionResponse()->SetCookie(partitionResponse.GetCookie());
+            if (readResult.ResultSize()) {
+                prepareResponse->SetWriteTimestampMS(readResult.GetResult(readResult.ResultSize() - 1).GetWriteTimestampMS());
+            }
+            Response->Record.SetStatus(PreparedResponse->GetStatus());
+            Response->Record.SetErrorCode(PreparedResponse->GetErrorCode());
+            ctx.Send(
+                MakePQDReadCacheServiceActorId(),
+                new TEvPQ::TEvStageDirectReadData(DirectReadKey, TabletGeneration, PreparedResponse)
+            );
+        }
+        ctx.Send(Sender, Response.Release());
+        PassAway();
+    }
+
+    void TryProcessBatchOrSendResponse(const TActorContext& ctx, bool isDirectRead,
+                                       const NKikimrClient::TCmdReadResult& readResult,
+                                       const NKikimrClient::TPersQueuePartitionResponse& partitionResponse)
+    {
+        const auto& responseRecord = isDirectRead ? *PreparedResponse : Response->Record;
+        YDB_LOG_ENSURE(responseRecord.HasPartitionResponse() && responseRecord.GetPartitionResponse().HasCmdReadResult());
+        const auto& cmdReadResult = responseRecord.GetPartitionResponse().GetCmdReadResult();
+
+        if (HasUnsupportedBatchMessages(cmdReadResult, SupportedBatchCodecs)) {
+            PendingDirectRead = isDirectRead;
+            PendingPartitionResponse.CopyFrom(partitionResponse);
+
+            auto proxyEvent = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
+            proxyEvent->Response->CopyFrom(responseRecord);
+
+            const auto& cmdRead = Request.GetPartitionRequest().GetCmdRead();
+            ctx.Send(BatchProcessorActor, new NBatching::TEvProcessBatch(NBatching::TReadProcessingContext{
+                .User = cmdRead.GetClientId(),
+                .PartitionId = static_cast<ui32>(Request.GetPartitionRequest().GetPartition()),
+                .Offset = InitialReadOffset,
+                .Count = cmdRead.HasCount() ? static_cast<ui32>(cmdRead.GetCount()) : std::numeric_limits<ui32>::max(),
+                .LastOffset = cmdRead.GetLastOffset() > 0 ? static_cast<ui64>(cmdRead.GetLastOffset()) : 0,
+                .SupportedBatchCodecs = SupportedBatchCodecs,
+                .ResponseActor = SelfId(),
+                .Event = std::move(proxyEvent)}));
+            return;
+        }
+
+        SendResponse(ctx, isDirectRead, readResult, partitionResponse);
+    }
+
     void Handle(TEvPersQueue::TEvResponse::TPtr& ev, const TActorContext& ctx)
     {
-        AFL_ENSURE(Response);
+        YDB_LOG_ENSURE(Response);
         const auto& record = ev->Get()->Record;
         auto isDirectRead = DirectReadKey.ReadId != 0;
         if (!record.HasPartitionResponse()
@@ -59,10 +160,10 @@ private:
 
             Response->Record.CopyFrom(record);
             ctx.Send(Sender, Response.Release());
-            Die(ctx);
+            PassAway();
             return;
         }
-        AFL_ENSURE(record.HasPartitionResponse() && record.GetPartitionResponse().HasCmdReadResult());
+        YDB_LOG_ENSURE(record.HasPartitionResponse() && record.GetPartitionResponse().HasCmdReadResult());
         const auto& readResult = record.GetPartitionResponse().GetCmdReadResult();
         if (isDirectRead) {
             if (!PreparedResponse) {
@@ -74,7 +175,7 @@ private:
         responseRecord.SetStatus(NMsgBusProxy::MSTATUS_OK);
         responseRecord.SetErrorCode(NPersQueue::NErrorCode::OK);
 
-        AFL_ENSURE(readResult.ResultSize() > 0 || isDirectRead);
+        YDB_LOG_ENSURE(readResult.ResultSize() > 0 || isDirectRead);
 
         ui64 readFromTimestampMs = PreciseReadFromTimestampBehaviourEnabled(*AppData(ctx))
                                    ? (responseRecord.HasPartitionResponse()
@@ -91,8 +192,9 @@ private:
                 readRes->SetReadFromTimestampMs(readFromTimestampMs);
             }
         }
-        if (record.GetPartitionResponse().HasCookie())
+        if (record.GetPartitionResponse().HasCookie()) {
             responseRecord.MutablePartitionResponse()->SetCookie(record.GetPartitionResponse().GetCookie());
+        }
 
         auto partResp = responseRecord.MutablePartitionResponse()->MutableCmdReadResult();
 
@@ -135,9 +237,12 @@ private:
                 // There must be some data in response already.
                 if (partResp->ResultSize() == 0) {
                     makeErrorResponse("Internal error - got message part on followup read request with empty current response");
-                    LOG_C("Handle TEvRead got message part on followup read request with empty current response. Readed now "
-                                << currentReadResult.GetSeqNo() << ", " << currentReadResult.GetPartNo()
-                                << " full request(now): " << Request);
+                    LOG_C(
+                        "Handle TEvRead got message part on followup read request with empty current response. Readed now full",
+                        {"seqNo", currentReadResult.GetSeqNo()},
+                        {"partNo", currentReadResult.GetPartNo()},
+                        {"requestNow", Request}
+                    );
                     break;
                 }
                 if (currentReadResult.GetPartNo() == 0) {
@@ -165,9 +270,14 @@ private:
                     const auto& back = partResp->GetResult(partResp->ResultSize() - 1);
                     if (back.GetPartNo() + 1 < back.GetTotalParts()) {
                         makeErrorResponse("Internal error - got message part from the middle when expecting first part");
-                        LOG_C("Handle TEvRead last read pos (seqno/parno): " << back.GetSeqNo() << "," << back.GetPartNo() << " readed now "
-                                    << currentReadResult.GetSeqNo() << ", " << currentReadResult.GetPartNo()
-                                    << " full request(now): " << Request);
+                        LOG_C(
+                            "Handle TEvRead last read pos readed now full",
+                            {"seqNoPartNo", back.GetSeqNo()},
+                            {"partNo", back.GetPartNo()},
+                            {"seqNo", currentReadResult.GetSeqNo()},
+                            {"currentPartNo", currentReadResult.GetPartNo()},
+                            {"requestNow", Request}
+                        );
                         break;
                     }
                 }
@@ -180,22 +290,31 @@ private:
             } else { // Glue next part to prevous otherwise
                 if(partResp->ResultSize() == 0) {
                     // This is error, Must have some data at this point;
-                    LOG_C("Handle TEvRead, have last read pos, readed now "
-                                    << currentReadResult.GetSeqNo() << ", " << currentReadResult.GetPartNo()
-                                    << " full request(now): " << Request);
+                    LOG_C(
+                        "Handle TEvRead, have last read pos, readed now full",
+                        {"seqNo", currentReadResult.GetSeqNo()},
+                        {"partNo", currentReadResult.GetPartNo()},
+                        {"requestNow", Request}
+                    );
                     makeErrorResponse("Internal error - got message part from the middle when current response if empty");
                     break;
 
                 }
                 auto* rr = partResp->MutableResult(partResp->ResultSize() - 1);
                 if (rr->GetSeqNo() != currentReadResult.GetSeqNo() || rr->GetPartNo() + 1 != currentReadResult.GetPartNo()) {
-                    LOG_C("Handle TEvRead last read pos (seqno/parno): " << rr->GetSeqNo() << "," << rr->GetPartNo() << " readed now "
-                                    << currentReadResult.GetSeqNo() << ", " << currentReadResult.GetPartNo()
-                                    << " full request(now): " << Request);
+                    LOG_C(
+                        "Handle TEvRead last read pos readed now full",
+                        {"seqNoPartNo", rr->GetSeqNo()},
+                                            {"partNo",
+                        rr->GetPartNo()},
+                                            {"seqNo", currentReadResult.GetSeqNo()},
+                                            {"currentPartNo", currentReadResult.GetPartNo()},
+                                            {"requestNow", Request}
+                    );
                     makeErrorResponse("Internal error - got message with wrong SeqNo/PartNo when expecting");
                     break;
                 }
-                AFL_ENSURE(rr->GetSeqNo() == currentReadResult.GetSeqNo());
+                YDB_LOG_ENSURE(rr->GetSeqNo() == currentReadResult.GetSeqNo());
                 (*rr->MutableData()) += currentReadResult.GetData();
                 rr->SetPartitionKey(currentReadResult.GetPartitionKey());
                 rr->SetExplicitHash(currentReadResult.GetExplicitHash());
@@ -203,7 +322,7 @@ private:
                 rr->SetUncompressedSize(rr->GetUncompressedSize() + currentReadResult.GetUncompressedSize());
                 if (currentReadResult.GetPartNo() + 1 == currentReadResult.GetTotalParts()) {
                     // This is the last part, validate data size;
-                    AFL_ENSURE((ui32)rr->GetTotalSize() == (ui32)rr->GetData().size());
+                    YDB_LOG_ENSURE((ui32)rr->GetTotalSize() == (ui32)rr->GetData().size());
                 }
             }
         }
@@ -255,38 +374,34 @@ private:
                 result->CopyFrom(rec);
             }
         }
-        if (isDirectRead) {
-            auto* prepareResponse = Response->Record.MutablePartitionResponse()->MutableCmdPrepareReadResult();
-            auto sizeEstimate = Request.GetPartitionRequest().GetCmdRead().GetSizeEstimate();
-            sizeEstimate = sizeEstimate ? sizeEstimate : PreparedResponse->GetPartitionResponse().ByteSize();
-            PreparedResponse->MutablePartitionResponse()->MutableCmdPrepareReadResult()->SetBytesSizeEstimate(sizeEstimate);
-            prepareResponse->SetBytesSizeEstimate(sizeEstimate);
-            prepareResponse->SetDirectReadId(DirectReadKey.ReadId);
-            prepareResponse->SetReadOffset(readResult.GetRealReadOffset());
-            prepareResponse->SetLastOffset(readResult.GetLastOffset());
-            prepareResponse->SetEndOffset(readResult.GetEndOffset());
+        TryProcessBatchOrSendResponse(ctx, isDirectRead, readResult, record.GetPartitionResponse());
+    }
 
-            prepareResponse->SetSizeLag(readResult.GetSizeLag());
-            Response->Record.MutablePartitionResponse()->SetCookie(record.GetPartitionResponse().GetCookie());
-            if (readResult.ResultSize()) {
-                prepareResponse->SetWriteTimestampMS(readResult.GetResult(readResult.ResultSize() - 1).GetWriteTimestampMS());
-            }
-            Response->Record.SetStatus(responseRecord.GetStatus());
-            Response->Record.SetErrorCode(responseRecord.GetErrorCode());
-            ctx.Send(
-                MakePQDReadCacheServiceActorId(),
-                new TEvPQ::TEvStageDirectReadData(DirectReadKey, TabletGeneration, PreparedResponse)
-            );
-            ctx.Send(Sender, Response.Release());
-        } else {
-            ctx.Send(Sender, Response.Release());
+    void Handle(NBatching::TEvProcessBatchResult::TPtr& ev, const TActorContext& ctx)
+    {
+        auto context = std::move(ev->Get()->Context);
+        auto* proxyResponse = static_cast<TEvPQ::TEvProxyResponse*>(context.Event.Get());
+        YDB_LOG_ENSURE(proxyResponse);
+
+        if (PendingDirectRead && proxyResponse->Response->GetErrorCode() == NPersQueue::NErrorCode::OK) {
+            PreparedResponse = proxyResponse->Response;
+            SendResponse(
+                ctx,
+                true,
+                PreparedResponse->GetPartitionResponse().GetCmdReadResult(),
+                PendingPartitionResponse);
+            return;
         }
-        Die(ctx);
+
+        Response->Record.CopyFrom(*proxyResponse->Response);
+        ctx.Send(Sender, Response.Release());
+        PassAway();
     }
 
     STFUNC(StateFunc) {
         switch (ev->GetTypeRewrite()) {
             HFunc(TEvPersQueue::TEvResponse, Handle);
+            HFunc(NBatching::TEvProcessBatchResult, Handle);
         default:
             break;
         };
@@ -298,15 +413,21 @@ private:
     THolder<TEvPersQueue::TEvResponse> Response;
     std::shared_ptr<NKikimrClient::TResponse> PreparedResponse;
     TDirectReadKey DirectReadKey;
+    const ui64 InitialReadOffset;
+    const THashSet<i32> SupportedBatchCodecs;
+    const TActorId BatchProcessorActor;
     bool InitialRequest = true;
     TMaybe<ui64> LastSkipOffset;
+    bool PendingDirectRead = false;
+    NKikimrClient::TPersQueuePartitionResponse PendingPartitionResponse;
 };
 
 
 IActor* CreateReadProxy(const TActorId& sender, ui64 tabletId, const TActorId& tablet, ui32 tabletGeneration,
-                         const TDirectReadKey& directReadKey, const NKikimrClient::TPersQueueRequest& request)
+                         const TDirectReadKey& directReadKey, const NKikimrClient::TPersQueueRequest& request,
+                         const TActorId& batchProcessorActor)
 {
-    return new TReadProxy(sender, tabletId, tablet, tabletGeneration, directReadKey, request);
+    return new TReadProxy(sender, tabletId, tablet, tabletGeneration, directReadKey, request, batchProcessorActor);
 }
 
 }

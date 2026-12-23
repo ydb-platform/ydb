@@ -4,13 +4,15 @@
 #include <library/cpp/string_utils/base64/base64.h>
 
 #include <ydb/core/protos/auth.pb.h>
+#include <ydb/core/protos/config.pb.h>
 #include <ydb/core/security/login_shared_func.h>
 #include <ydb/core/security/sasl/base_auth_actors.h>
 #include <ydb/core/security/sasl/events.h>
-#include <ydb/core/security/sasl/static_credentials_provider.h>
 
 #include <ydb/library/login/hashes_checker/hashes_checker.h>
 #include <ydb/library/login/sasl/saslprep.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::SASL_AUTH
 
 namespace NKikimr::NSasl {
 
@@ -39,9 +41,9 @@ public:
     virtual void Bootstrap(const TActorContext &ctx) override final {
         if (!AppData(ctx)->AuthConfig.GetEnableLoginAuthentication()) {
             std::string error = "Login authentication is disabled";
-            LOG_INFO_S(ctx, NKikimrServices::SASL_AUTH,
-                ActorName << "# " << ctx.SelfID.ToString() <<
-                ", " << error
+            YDB_LOG_INFO_CTX(ctx, error,
+                {"actorName", ActorName},
+                {"actorId", ctx.SelfID}
             );
             SendError(NKikimrIssues::TIssuesIds::ACCESS_DENIED, error);
             return CleanupAndDie(ctx);
@@ -51,9 +53,9 @@ public:
         auto parsingRes = ParseFirstClientMsg(ClientFirstMsg, parsedFirstClientMsg);
         if (parsingRes != EParseMsgReturnCodes::Success) {
             std::string error = "Malformed SASL SCRAM first client message";
-            LOG_WARN_S(ctx, NKikimrServices::SASL_AUTH,
-                ActorName << "# " << ctx.SelfID.ToString() <<
-                ", " << error
+            YDB_LOG_WARN_CTX(ctx, error,
+                {"actorName", ActorName},
+                {"actorId", ctx.SelfID}
             );
 
             EScramServerError serverError;
@@ -75,9 +77,9 @@ public:
         GS2Header = parsedFirstClientMsg.GS2Header;
         if (GS2Header.ChannelBindingFlag == EClientChannelBindingFlag::Required) {
             std::string error = "Channel binding isn't supported by server";
-            LOG_WARN_S(ctx, NKikimrServices::SASL_AUTH,
-                ActorName << "# " << ctx.SelfID.ToString() <<
-                ", " << error
+            YDB_LOG_WARN_CTX(ctx, error,
+                {"actorName", ActorName},
+                {"actorId", ctx.SelfID}
             );
             SendError(NKikimrIssues::TIssuesIds::ACCESS_DENIED, error, EScramServerError::ChannelBindingNotSupported);
             return CleanupAndDie(ctx);
@@ -93,9 +95,9 @@ public:
             auto saslPrepRC = SaslPrep(GS2Header.AuthzId, prepAuthzId);
             if (saslPrepRC != ESaslPrepReturnCodes::Success) {
                 std::string error = "Unsupported characters in the authorization identity";
-                LOG_INFO_S(ctx, NKikimrServices::SASL_AUTH,
-                    ActorName << "# " << ctx.SelfID.ToString() <<
-                    ", " << error
+                YDB_LOG_INFO_CTX(ctx, error,
+                    {"actorName", ActorName},
+                    {"actorId", ctx.SelfID}
                 );
                 SendError(NKikimrIssues::TIssuesIds::ACCESS_DENIED, error, EScramServerError::InvalidUsernameEncoding);
                 return CleanupAndDie(ctx);
@@ -106,9 +108,9 @@ public:
 
         if (!parsedFirstClientMsg.Mext.empty()) {
             std::string error = "Unsupported extensions in SASL SCRAM first client message";
-            LOG_INFO_S(ctx, NKikimrServices::SASL_AUTH,
-                ActorName << "# " << ctx.SelfID.ToString() <<
-                ", " << error
+            YDB_LOG_INFO_CTX(ctx, error,
+                {"actorName", ActorName},
+                {"actorId", ctx.SelfID}
             );
             SendError(NKikimrIssues::TIssuesIds::ACCESS_DENIED, error, EScramServerError::ExtensionsNoSupported);
             return CleanupAndDie(ctx);
@@ -118,70 +120,16 @@ public:
         auto saslPrepRC = SaslPrep(AuthcId, prepAuthcId);
         if (saslPrepRC != ESaslPrepReturnCodes::Success) {
             std::string error = "Unsupported characters in the authentication identity";
-            LOG_INFO_S(ctx, NKikimrServices::SASL_AUTH,
-                ActorName << "# " << ctx.SelfID.ToString() <<
-                ", " << error
+            YDB_LOG_INFO_CTX(ctx, error,
+                {"actorName", ActorName},
+                {"actorId", ctx.SelfID}
             );
             SendError(NKikimrIssues::TIssuesIds::ACCESS_DENIED, error, EScramServerError::InvalidUsernameEncoding);
             return CleanupAndDie(ctx);
         }
 
         AuthcId = std::move(prepAuthcId);
-
-        const auto [credsLookupResult, userHashInitParams] = TStaticCredentialsProvider::GetInstance()
-            .GetUserHashInitParams(Database, AuthcId);
-
-        if (credsLookupResult == TStaticCredentialsProvider::UnknownDatabase) {
-            std::string error = "UnknownDatabase";
-            LOG_INFO_S(ctx, NKikimrServices::SASL_AUTH,
-                ActorName << "# " << ctx.SelfID.ToString() <<
-                ", " << "Authentication failed: " << error
-            );
-            SendError(NKikimrIssues::TIssuesIds::DATABASE_NOT_EXIST, error);
-            return CleanupAndDie(ctx);
-        } else if (credsLookupResult == TStaticCredentialsProvider::UnknownUser) {
-            std::stringstream error;
-            error << "Cannot find user '" << AuthcId << "'";
-            LOG_INFO_S(ctx, NKikimrServices::SASL_AUTH,
-                ActorName << "# " << ctx.SelfID.ToString() <<
-                ", " << "Authentication failed: " << error.str();
-            );
-            SendError(NKikimrIssues::TIssuesIds::ACCESS_DENIED, error.str(), EScramServerError::UnknownUser);
-            return CleanupAndDie(ctx);
-        }
-
-        // it can happen if SchemeShard works on a old version and doesn't pass hashes params
-        // in this case we didn't have any user hashes in scram format
-        if (userHashInitParams.empty()) {
-            std::string error = "SchemeShard works on old version ans doesn't support SASL SCRAM";
-            LOG_WARN_S(ctx, NKikimrServices::SASL_AUTH,
-                ActorName << "# " << ctx.SelfID.ToString() <<
-                ", " << error
-            );
-            SendError(NKikimrIssues::TIssuesIds::YDB_AUTH_UNAVAILABLE, error);
-            return CleanupAndDie(ctx);
-        }
-
-        const auto itHashesInitParams = userHashInitParams.find(AuthHashType);
-        if (itHashesInitParams == userHashInitParams.end()) {
-            std::stringstream error;
-            error << "Missing hash value for specified hash type";
-            LOG_INFO_S(ctx, NKikimrServices::SASL_AUTH,
-                ActorName << "# " << ctx.SelfID.ToString() <<
-                ", " << "Authentication failed: " << error.str();
-            );
-            error << ". Needed password change to use SASL SCRAM";
-            SendError(NKikimrIssues::TIssuesIds::WARNING, error.str());
-            return CleanupAndDie(ctx);
-        }
-
-        const auto scramInitParams = NLogin::ParseScramHashInitParams(itHashesInitParams->second);
-        AddServerNonce();
-
-        const std::string firstServerMsg = BuildFirstServerMsg(Nonce, scramInitParams.Salt, scramInitParams.IterationsCount);
-        ConcatenateAuthMsg(firstServerMsg);
-        SendFirstServerMsg(firstServerMsg);
-        return;
+        ResolveSchemeShard(ctx);
     }
 
     void HandleClientFinalMsg(TEvSasl::TEvSaslScramFinalClientRequest::TPtr& ev, const TActorContext &ctx) {
@@ -189,9 +137,9 @@ public:
         auto parsingRes = ParseFinalClientMsg(ev->Get()->Msg, parsedFinalClientMsg);
         if (parsingRes != EParseMsgReturnCodes::Success) {
             std::string error = "Malformed SASL SCRAM final client message";
-            LOG_WARN_S(ctx, NKikimrServices::SASL_AUTH,
-                ActorName << "# " << ctx.SelfID.ToString() <<
-                ", " << error
+            YDB_LOG_WARN_CTX(ctx, error,
+                {"actorName", ActorName},
+                {"actorId", ctx.SelfID}
             );
 
             EScramServerError serverError;
@@ -214,9 +162,9 @@ public:
             || parsedFinalClientMsg.GS2Header.RequestedChannelBinding != GS2Header.RequestedChannelBinding)
         {
             std::string error = "Client channel bindings don't match";
-            LOG_WARN_S(ctx, NKikimrServices::SASL_AUTH,
-                ActorName << "# " << ctx.SelfID.ToString() <<
-                ", " << error
+            YDB_LOG_WARN_CTX(ctx, error,
+                {"actorName", ActorName},
+                {"actorId", ctx.SelfID}
             );
             SendError(NKikimrIssues::TIssuesIds::ACCESS_DENIED, error, EScramServerError::ChannelBindingsDontMatch);
             return CleanupAndDie(ctx);
@@ -227,9 +175,9 @@ public:
             auto saslPrepRC = SaslPrep(GS2Header.AuthzId, prepAuthzId);
             if (saslPrepRC != ESaslPrepReturnCodes::Success) {
                 std::string error = "Unsupported characters in the authorization identity";
-                LOG_INFO_S(ctx, NKikimrServices::SASL_AUTH,
-                    ActorName << "# " << ctx.SelfID.ToString() <<
-                    ", " << error
+                YDB_LOG_INFO_CTX(ctx, error,
+                    {"actorName", ActorName},
+                    {"actorId", ctx.SelfID}
                 );
                 SendError(NKikimrIssues::TIssuesIds::ACCESS_DENIED, error, EScramServerError::InvalidUsernameEncoding);
                 return CleanupAndDie(ctx);
@@ -240,9 +188,9 @@ public:
 
         if (parsedFinalClientMsg.GS2Header.AuthzId != GS2Header.AuthzId) {
             std::string error = "Authorization identities don't match";
-            LOG_WARN_S(ctx, NKikimrServices::SASL_AUTH,
-                ActorName << "# " << ctx.SelfID.ToString() <<
-                ", " << error
+            YDB_LOG_WARN_CTX(ctx, error,
+                {"actorName", ActorName},
+                {"actorId", ctx.SelfID}
             );
             SendError(NKikimrIssues::TIssuesIds::ACCESS_DENIED, error);
             return CleanupAndDie(ctx);
@@ -250,9 +198,9 @@ public:
 
         if (parsedFinalClientMsg.Nonce != Nonce) {
             std::string error = "Nonces don't match";
-            LOG_WARN_S(ctx, NKikimrServices::SASL_AUTH,
-                ActorName << "# " << ctx.SelfID.ToString() <<
-                ", " << error
+            YDB_LOG_WARN_CTX(ctx, error,
+                {"actorName", ActorName},
+                {"actorId", ctx.SelfID}
             );
             SendError(NKikimrIssues::TIssuesIds::ACCESS_DENIED, error);
             return CleanupAndDie(ctx);
@@ -260,11 +208,73 @@ public:
 
         ConcatenateAuthMsg(parsedFinalClientMsg.ClientFinalMessageWithoutProof);
         ClientProof = std::move(parsedFinalClientMsg.Proof);
-        ResolveSchemeShard(ctx);
-        return;
+
+        SendLoginRequest();
     }
 
 private:
+    virtual void ProceedWithAuthentication(const TActorContext &ctx,
+        TIntrusivePtr<NSchemeCache::TDomainInfo> domainInfo) override final
+    {
+        const auto itUser = domainInfo->Users.find(AuthcId);
+        if (itUser == domainInfo->Users.end()) {
+            std::stringstream error;
+            error << "Cannot find user '" << AuthcId << "'";
+            YDB_LOG_INFO_CTX(ctx, "Authentication failed: cannot find user",
+                {"actorName", ActorName},
+                {"actorId", ctx.SelfID},
+                {"user", AuthcId}
+            );
+            SendError(NKikimrIssues::TIssuesIds::ACCESS_DENIED, error.str(), EScramServerError::UnknownUser);
+            return CleanupAndDie(ctx);
+        }
+
+        const auto& userHashInitParams = itUser->second;
+
+        // it can happen if SchemeShard works on a old version and doesn't pass hashes params
+        // in this case we didn't have any user hashes in scram format
+        if (userHashInitParams.empty()) {
+            std::string error = "SchemeShard works on old version and doesn't support SASL SCRAM";
+            YDB_LOG_WARN_CTX(ctx, error,
+                {"actorName", ActorName},
+                {"actorId", ctx.SelfID}
+            );
+            SendError(NKikimrIssues::TIssuesIds::YDB_AUTH_UNAVAILABLE, error);
+            return CleanupAndDie(ctx);
+        }
+
+        const auto itHashesInitParams = userHashInitParams.find(AuthHashType);
+        if (itHashesInitParams == userHashInitParams.end()) {
+            std::stringstream error;
+            error << "Missing hash value for specified hash type";
+            YDB_LOG_INFO_CTX(ctx, "Authentication failed",
+                {"actorName", ActorName},
+                {"actorId", ctx.SelfID},
+                {"error", error.str()}
+            );
+            error << ". Needed password change to use SASL SCRAM";
+            SendError(NKikimrIssues::TIssuesIds::WARNING, error.str());
+            return CleanupAndDie(ctx);
+        }
+
+        const auto scramInitParams = NLogin::ParseScramHashInitParams(itHashesInitParams->second);
+        if (scramInitParams.IterationsCount.empty() || scramInitParams.Salt.empty()) {
+            YDB_LOG_ERROR_CTX(ctx, "Authentication failed: user has broken Scram hash",
+                {"actorName", ActorName},
+                {"actorId", ctx.SelfID},
+                {"user", AuthcId}
+            );
+            SendError(NKikimrIssues::TIssuesIds::UNEXPECTED, "");
+            return CleanupAndDie(ctx);
+        }
+
+        AddServerNonce();
+
+        const std::string firstServerMsg = BuildFirstServerMsg(Nonce, scramInitParams.Salt, scramInitParams.IterationsCount);
+        ConcatenateAuthMsg(firstServerMsg);
+        SendFirstServerMsg(firstServerMsg);
+    }
+
     virtual NKikimrScheme::TEvLogin CreateLoginRequest() const override final {
         return CreateScramLoginRequest(TString(AuthcId), AuthHashType, TString(ClientProof), TString(AuthMsg),
                                         TString(PeerName), AppData()->AuthConfig);
@@ -282,9 +292,16 @@ private:
     }
 
     virtual void SendError(NKikimrIssues::TIssuesIds::EIssueCode issueCode, const std::string& message,
-        NLogin::NSasl::EScramServerError scramErrorCode = NLogin::NSasl::EScramServerError::OtherError,
+        EScramServerError scramErrorCode = EScramServerError::OtherError,
         [[maybe_unused]] const std::string& reason = "") const override final
     {
+        const auto& securityConfig = AppData()->DomainsConfig.GetSecurityConfig();
+        if (securityConfig.GetHideAuthenticationFailureReasons()
+            && (scramErrorCode == EScramServerError::UnknownUser || scramErrorCode == EScramServerError::InvalidProof))
+        {
+            scramErrorCode = EScramServerError::OtherError;
+        }
+
         auto response = std::make_unique<TEvSasl::TEvSaslScramFinalServerResponse>();
         response->Msg = BuildErrorMsg(scramErrorCode);
         response->Issue = MakeIssue(issueCode, TString(message));

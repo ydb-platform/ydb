@@ -66,13 +66,13 @@ private:
         TIntervalInFlightInfo() = default;
 
         void SetJob(const std::shared_ptr<TJobStatus>& job) {
-            AFL_VERIFY(!Job);
-            AFL_VERIFY(job);
+            YDB_LOG_VERIFY(!Job);
+            YDB_LOG_VERIFY(job);
             Job = job;
         }
 
         void AddSubscriber(ui64 portionId, TIntervalFilterCallback&& callback) {
-            AFL_VERIFY(SubscribersByPortion.emplace(portionId, std::vector<TIntervalFilterCallback>({std::move(callback)})).second);
+            YDB_LOG_VERIFY(SubscribersByPortion.emplace(portionId, std::vector<TIntervalFilterCallback>({std::move(callback)})).second);
         }
 
         bool OnFilterReady(const ui64 portionId, const NArrow::TColumnFilter& filter) {
@@ -85,6 +85,7 @@ private:
             }
             return false;
         }
+
         void OnError(const TString& error) {
             for (auto&& [_, subscribers] : SubscribersByPortion) {
                 for (auto&& subscriber : subscribers) {
@@ -100,20 +101,20 @@ private:
 
         void ValidateProgress() const {
             if (!SubscribersByPortion.empty()) {
-                AFL_VERIFY(Job);
-                AFL_VERIFY(!Job->IsDone());
+                YDB_LOG_VERIFY(Job);
+                YDB_LOG_VERIFY(!Job->IsDone());
             }
         }
     };
 
 private:
-    inline static const ui64 FILTER_CACHE_SIZE = 10000000;  // 10 MiB
+    inline static const ui64 FILTER_CACHE_SIZE = 10000000;   // 10 MiB
     inline static const ui64 BORDER_CACHE_SIZE_COUNT = 10000;
 
     const std::shared_ptr<ISnapshotSchema> LastSchema;
     const std::shared_ptr<NCommon::TColumnsSet> PKColumns;
     const std::shared_ptr<arrow::Schema> PKSchema;
-    const std::shared_ptr<NColumnShard::TDuplicateFilteringCounters> Counters;
+    const std::shared_ptr<NColumnShard::TSimpleDuplicateFilteringCounters> Counters;
     const TPortionIntervalTree Intervals;
     const std::shared_ptr<TPortionStore> Portions;
     const std::shared_ptr<NDataAccessorControl::IDataAccessorsManager> DataAccessorsManager;
@@ -129,8 +130,7 @@ private:
     static TPortionIntervalTree MakeIntervalTree(const std::deque<std::shared_ptr<TPortionInfo>>& portions) {
         TPortionIntervalTree intervals;
         for (const auto& portion : portions) {
-            intervals.AddRange(TPortionIntervalTree::TOwnedRange(portion->IndexKeyStart(), true,
-                                   portion->IndexKeyEnd(), true), portion);
+            intervals.AddRange(TPortionIntervalTree::TOwnedRange(portion->IndexKeyStart(), true, portion->IndexKeyEnd(), true), portion);
         }
         return intervals;
     }
@@ -139,13 +139,14 @@ private:
         THashMap<ui64, TPortionInfo::TConstPtr> portions;
         intervals.EachRange(
             [&portions](const TPortionIntervalTree::TOwnedRange& /*range*/, const std::shared_ptr<TPortionInfo>& portion) mutable {
-                AFL_VERIFY(portions.emplace(portion->GetPortionId(), portion).second);
+                YDB_LOG_VERIFY(portions.emplace(portion->GetPortionId(), portion).second);
                 return true;
             });
         return std::make_shared<TPortionStore>(std::move(portions));
     }
 
     bool IsExclusiveInterval(const NArrow::TSimpleRow& begin, const NArrow::TSimpleRow& end) const;
+
     void ValidateInFlightProgress() const {
         for (const auto& [_, inFlight] : IntervalsInFlight) {
             inFlight.ValidateProgress();
@@ -160,13 +161,15 @@ private:
             hFunc(NPrivate::TEvFilterConstructionResult, Handle);
             hFunc(NActors::TEvents::TEvPoison, Handle);
             default:
-                AFL_VERIFY(false)("unexpected_event", ev->GetTypeName());
+                YDB_LOG_VERIFY(false,
+                    {"unexpectedEvent", ev->GetTypeName()});
         }
     }
 
     void Handle(const TEvRequestFilter::TPtr&);
     void Handle(const NPrivate::TEvFilterRequestResourcesAllocated::TPtr&);
     void Handle(const NPrivate::TEvFilterConstructionResult::TPtr&);
+
     void Handle(const NActors::TEvents::TEvPoison::TPtr&) {
         AbortAndPassAway("aborted by actor system");
     }

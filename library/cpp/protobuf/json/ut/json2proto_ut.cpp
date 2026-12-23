@@ -74,6 +74,59 @@ namespace {
 }
 
 Y_UNIT_TEST_SUITE(TJson2ProtoTest) {
+    Y_UNIT_TEST(FieldTraversalModes) {
+        using EMode = TJson2ProtoConfig::EFieldTraversalMode;
+        UNIT_ASSERT(TJson2ProtoConfig().FieldTraversalMode == EMode::Auto);
+        for (auto mode : {EMode::Auto, EMode::ByDescriptors, EMode::ByInputKeys}) {
+            auto config = TJson2ProtoConfig().SetFieldTraversalMode(mode);
+            TStrictValidation proto;
+            MergeJson2Proto(TStringBuf(R"({"Text":"last","Number":1,"Child":{"Flag":false}})"), proto, config);
+            UNIT_ASSERT_VALUES_EQUAL(proto.GetText(), "last");
+            UNIT_ASSERT(proto.GetChild().HasFlag());
+
+            // Both fields of this oneof are present, so Auto takes the dense path.
+            TFlatOneOfDefault dense;
+            MergeJson2Proto(TStringBuf(R"({"ChoiceTwo":"winner","ChoiceOne":"first"})"), dense, config);
+            UNIT_ASSERT_VALUES_EQUAL(dense.GetChoiceTwo(), "winner");
+
+            TFlatRequired required;
+            UNIT_ASSERT_EXCEPTION_CONTAINS(MergeJson2Proto(TStringBuf("{}"), required, config), yexception, "I32");
+            config.SetAllowFieldNameAliases(true);
+            MergeJson2Proto(TStringBuf(R"({"textValue":"alias"})"), proto, config);
+            UNIT_ASSERT_VALUES_EQUAL(proto.GetText(), "alias");
+        }
+    }
+
+    Y_UNIT_TEST(SparseMergePreservesDeclarationOrder) {
+        TStrictValidation proto;
+        MergeJson2Proto(TStringBuf(R"({"Text":"last","Number":1,"Flag":true,"unknown":0})"), proto);
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetText(), "last");
+        UNIT_ASSERT(!proto.HasNumber());
+
+        UNIT_ASSERT_EXCEPTION(MergeJson2Proto(TStringBuf(R"({"Text":"ignored","Flag":123,"Number":42})"), proto), yexception);
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetNumber(), 42);
+    }
+
+    Y_UNIT_TEST(SparseMergeChecksMissingRequiredFields) {
+        TFlatRequired proto;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(MergeJson2Proto(TStringBuf(R"({"I64":2})"), proto), yexception, "I32");
+        UNIT_ASSERT(!proto.HasI64());
+        proto.SetI32(1);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(MergeJson2Proto(TStringBuf(R"({"I32":null,"I64":2})"), proto), yexception, "UI32");
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetI64(), 2);
+    }
+
+    Y_UNIT_TEST(SparseMergeNestedAndRepeated) {
+        TStrictValidation proto;
+        proto.AddChildren()->SetNumber(1);
+        const auto config = TJson2ProtoConfig().SetMapAsObject(true).SetReplaceRepeatedFields(true);
+        MergeJson2Proto(TStringBuf(R"({"Children":[{"Flag":false}],"Items":{"k":{"Number":3}},"Child":{"Text":"s"}})"), proto, config);
+        UNIT_ASSERT_VALUES_EQUAL(proto.ChildrenSize(), 1);
+        UNIT_ASSERT(proto.GetChildren(0).HasFlag());
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetItems().at("k").GetNumber(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetChild().GetText(), "s");
+    }
+
     Y_UNIT_TEST(TestFlatOptional){
         {const NJson::TJsonValue& json = CreateFlatJson();
     TFlatOptional proto;
@@ -541,6 +594,66 @@ Y_UNIT_TEST(TestInvalidRepeatedFieldWithMapAsObject) {
     TJson2ProtoConfig config;
     config.MapAsObject = true;
     UNIT_ASSERT_EXCEPTION(Json2Proto(TStringBuf(R"({"Part":{"Boo":{}}})"), proto, config), yexception);
+}
+
+Y_UNIT_TEST(TestVectorizeObjects) {
+    // Non-empty JSON object is parsed as a single-element list for a repeated non-map field.
+    {
+        TCompositeRepeated proto;
+        TJson2ProtoConfig config;
+        config.VectorizeObjects = true;
+        Json2Proto(TStringBuf(R"({"Part":{"String":"hello","I32":42}})"), proto, config);
+        UNIT_ASSERT_VALUES_EQUAL(proto.PartSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetPart(0).GetString(), "hello");
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetPart(0).GetI32(), 42);
+    }
+    // Combined with MapAsObject: real maps stay maps, repeated non-map gets single-object path.
+    {
+        TCompositeRepeated proto;
+        TJson2ProtoConfig config;
+        config.MapAsObject = true;
+        config.VectorizeObjects = true;
+        Json2Proto(TStringBuf(R"({"Part":{"String":"x"}})"), proto, config);
+        UNIT_ASSERT_VALUES_EQUAL(proto.PartSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetPart(0).GetString(), "x");
+    }
+    // JSON array still works for the same field.
+    {
+        TCompositeRepeated proto;
+        TJson2ProtoConfig config;
+        config.VectorizeObjects = true;
+        Json2Proto(TStringBuf(R"({"Part":[{"String":"a"},{"String":"b"}]})"), proto, config);
+        UNIT_ASSERT_VALUES_EQUAL(proto.PartSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetPart(0).GetString(), "a");
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetPart(1).GetString(), "b");
+    }
+    // Empty {} stays no-op (matches prior behaviour when MapAsObject was on).
+    {
+        TCompositeRepeated proto;
+        TJson2ProtoConfig config;
+        config.MapAsObject = true;
+        config.VectorizeObjects = true;
+        Json2Proto(TStringBuf(R"({"Part":{}})"), proto, config);
+        UNIT_ASSERT_VALUES_EQUAL(proto.PartSize(), 0);
+    }
+    // Real proto map<> is still parsed as a map, not wrapped as a single element.
+    {
+        TMapType proto;
+        TJson2ProtoConfig config;
+        config.MapAsObject = true;
+        config.VectorizeObjects = true;
+        Json2Proto(TStringBuf(R"({"Items":{"k1":"v1","k2":"v2"}})"), proto, config);
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetItems().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetItems().at("k1"), "v1");
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetItems().at("k2"), "v2");
+    }
+    // Without the flag — original behaviour (throw) is preserved.
+    {
+        TCompositeRepeated proto;
+        TJson2ProtoConfig config;
+        config.MapAsObject = true;
+        UNIT_ASSERT_EXCEPTION(Json2Proto(TStringBuf(R"({"Part":{"String":"x"}})"), proto, config), yexception);
+    }
 }
 
 Y_UNIT_TEST(TestStringTransforms) {

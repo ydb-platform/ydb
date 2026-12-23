@@ -37,6 +37,32 @@ def string_version_to_tuple(s):
     return tuple(result)
 
 
+def prepare_feature_flags(extra_feature_flags, disabled_feature_flags):
+    disabled_feature_flags = copy.copy(disabled_feature_flags)
+    assert isinstance(disabled_feature_flags, list), "Feature flags must be list"
+    disabled_feature_flags.append("enable_graceful_shutdown")
+
+    extra_feature_flags = copy.copy(extra_feature_flags)
+    assert isinstance(extra_feature_flags, list), "Feature flags must be list"
+    extra_feature_flags.append("suppress_compatibility_check")
+
+    if "enable_drain_on_shutdown" not in disabled_feature_flags:
+        # We want to drain tablets before stopping, to prevent "Failed to resolve tablet: 72075186224037909 after several retries"
+        # By default draining is not enabled for faster tests
+        extra_feature_flags.append("enable_drain_on_shutdown")
+
+    return extra_feature_flags, disabled_feature_flags
+
+
+def prepare_table_service_config(table_service_config):
+    table_service_config = copy.copy(table_service_config or {})
+
+    if "enable_compile_cache_warmup" not in table_service_config:
+        table_service_config["enable_compile_cache_warmup"] = False
+
+    return table_service_config
+
+
 current_binary_path = os.environ.get('YDB_CURRENT_BINARY_PATH', yatest.common.binary_path("ydb/tests/library/compatibility/binaries/ydbd-target"))
 current_name = 'current'
 if current_binary_path is not None:
@@ -87,12 +113,142 @@ all_binary_combinations_ids_restart = [
 ]
 
 
-class RestartToAnotherVersionFixture:
+class CompatibilityReadinessMixin:
+    def _new_readiness_table_name(self):
+        self._readiness_seq = getattr(self, "_readiness_seq", 0) + 1
+        return "test_readiness_%d" % self._readiness_seq
+
+    def _execute_scheme_query(self, query, settings):
+        with ydb.QuerySessionPool(self.driver) as session_pool:
+            session_pool.execute_with_retries(
+                query,
+                retry_settings=ydb.RetrySettings(max_retries=1),
+                settings=settings,
+            )
+
+    def _execute_data_query(self, query, settings):
+        with ydb.QuerySessionPool(self.driver) as session_pool:
+            return session_pool.execute_with_retries(
+                query,
+                retry_settings=ydb.RetrySettings(max_retries=1),
+                settings=settings,
+            )
+
+    @staticmethod
+    def _is_path_already_exists(error):
+        if isinstance(error, ydb.issues.AlreadyExists):
+            return True
+        message = str(error)
+        return "path exist" in message and "creating right now" not in message
+
+    @staticmethod
+    def _is_path_creating(error):
+        return "creating right now" in str(error)
+
+    def _drop_readiness_table(self, table_name, settings, *, best_effort=False):
+        # CREATE can outlive the client timeout; retry DROP to avoid leftover paths.
+        query = "DROP TABLE IF EXISTS `%s`" % table_name
+        deadline = time.time() + 30
+        while True:
+            try:
+                self._execute_scheme_query(query, settings)
+                return
+            except Exception as e:
+                if time.time() >= deadline:
+                    if best_effort:
+                        logger.warning("Failed to drop readiness table %s: %r", table_name, e)
+                        return
+                    raise
+                logger.warning("Drop readiness table %s failed, retrying: %r", table_name, e)
+                time.sleep(2)
+
+    def _probe_data_plane(self, table_name, settings):
+        # Scheme-only probe misses "Failed to resolve tablet" after full restart.
+        self._execute_data_query(
+            "UPSERT INTO `%s` (id) VALUES (1)" % table_name,
+            settings,
+        )
+        result_sets = self._execute_data_query(
+            "SELECT id FROM `%s` WHERE id = 1" % table_name,
+            settings,
+        )
+        rows = result_sets[0].rows if result_sets else []
+        if not rows:
+            raise AssertionError("readiness data probe returned no rows for %s" % table_name)
+
+    def _wait_for_readiness(self, *, probe_data=False):
+        if getattr(self, "recreate_driver", False):
+            self.driver = self.create_driver()
+
+        timeout = 120
+        interval = 2
+        request_timeout = 30
+        settings = (
+            ydb.BaseRequestSettings()
+            .with_timeout(request_timeout)
+            .with_operation_timeout(request_timeout)
+            .with_cancel_after(request_timeout)
+        )
+
+        start_time = time.time()
+        deadline = start_time + timeout
+        last_exception = None
+        attempt = 0
+        table_name = self._new_readiness_table_name()
+        abandoned = []
+        try:
+            while True:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    break
+                attempt += 1
+                query = """
+                CREATE TABLE `%s` (
+                    id Int64 NOT NULL,
+                    PRIMARY KEY (id)
+                ) """ % table_name
+                try:
+                    logger.info("Readiness check attempt %d on %s", attempt, table_name)
+                    try:
+                        self._execute_scheme_query(query, settings)
+                    except Exception as e:
+                        if not self._is_path_already_exists(e):
+                            raise
+                        logger.info("Readiness table %s already exists", table_name)
+                    if probe_data:
+                        self._probe_data_plane(table_name, settings)
+                    self._drop_readiness_table(table_name, settings)
+                    return
+                except Exception as e:
+                    last_exception = e
+                    logger.warning(
+                        "Readiness check attempt %d failed after %.1fs: %r",
+                        attempt,
+                        time.time() - start_time,
+                        e,
+                    )
+                    if self._is_path_creating(e):
+                        abandoned.append(table_name)
+                        table_name = self._new_readiness_table_name()
+                    time.sleep(min(interval, max(0.0, deadline - time.time())))
+        finally:
+            for name in abandoned:
+                self._drop_readiness_table(name, settings, best_effort=True)
+
+        raise last_exception or RuntimeError("readiness check timed out")
+
+
+class RestartToAnotherVersionFixture(CompatibilityReadinessMixin):
     @pytest.fixture(autouse=True, params=all_binary_combinations_restart, ids=all_binary_combinations_ids_restart)
     def base_setup(self, request):
         self.current_binary_paths_index = 0
         self.all_binary_paths = request.param
         self.versions = [path_to_version[path] for path in self.all_binary_paths]
+
+    def stop_driver(self):
+        if self.driver is not None:
+            self.driver.stop()
+            self.driver = None
 
     def create_driver(self):
         driver = ydb.Driver(
@@ -105,43 +261,49 @@ class RestartToAnotherVersionFixture:
         return driver
 
     def setup_cluster(self, tenant_db=None, **kwargs):
-        extra_feature_flags = kwargs.pop("extra_feature_flags", {})
-        extra_feature_flags = copy.copy(extra_feature_flags)
-        extra_feature_flags["suppress_compatibility_check"] = True
+        extra_feature_flags, disabled_feature_flags = prepare_feature_flags(kwargs.pop("extra_feature_flags", []), kwargs.pop("disabled_feature_flags", []))
         self.config = KikimrConfigGenerator(
             erasure=kwargs.pop("erasure", Erasure.MIRROR_3_DC),
             binary_paths=[self.all_binary_paths[self.current_binary_paths_index]],
             use_in_memory_pdisks=kwargs.pop("use_in_memory_pdisks", False),
             extra_feature_flags=extra_feature_flags,
+            disabled_feature_flags=disabled_feature_flags,
+            table_service_config=prepare_table_service_config(kwargs.pop("table_service_config", {})),
             **kwargs,
         )
 
         self.cluster = KiKiMR(self.config)
         self.cluster.start()
         self.endpoint = "grpc://%s:%s" % ('localhost', self.cluster.nodes[1].port)
+        self.http_proxy_endpoint = "http://%s:%s" % ('localhost', self.cluster.nodes[1].http_proxy_port)
 
-        if tenant_db is not None:
-            with ydb_database_ctx(self.cluster, f"/Root/{tenant_db}", node_count=3) as db_path:
-                self.database_path = db_path
+        self.driver = None
+        try:
+            if tenant_db is not None:
+                with ydb_database_ctx(self.cluster, f"/Root/{tenant_db}", node_count=3) as db_path:
+                    self.database_path = db_path
+                    self.driver = self.create_driver()
+                    yield
+            else:
+                self.database_path = "/Root"
                 self.driver = self.create_driver()
                 yield
-        else:
-            self.database_path = "/Root"
-            self.driver = self.create_driver()
-            yield
-
-        self.cluster.stop()
+        finally:
+            self.stop_driver()
+            # Kill: graceful drain can SIGSEGV after the test body already passed.
+            self.cluster.stop(kill=True)
 
     def change_cluster_version(self):
         self.current_binary_paths_index = (self.current_binary_paths_index + 1) % len(self.all_binary_paths)
         new_binary_paths = self.all_binary_paths[self.current_binary_paths_index]
         self.config.set_binary_paths([new_binary_paths])
+
+        self.stop_driver()
         self.cluster.update_configurator_and_restart(self.config)
         self.driver = self.create_driver()
-        # TODO: remove sleep
-        # without sleep there are errors like
-        # ydb.issues.Unavailable: message: "Failed to resolve tablet: 72075186224037909 after several retries." severity: 1 (server_code: 400050)
-        time.sleep(60)
+
+        logger.info("Waiting for cluster initialization")
+        self._wait_for_readiness(probe_data=True)
 
 
 all_binary_combinations_mixed = [
@@ -164,6 +326,11 @@ class MixedClusterFixture:
         self.all_binary_paths = request.param
         self.versions = list([path_to_version[path] for path in self.all_binary_paths])
 
+    def stop_driver(self):
+        if self.driver is not None:
+            self.driver.stop()
+            self.driver = None
+
     def create_driver(self):
         driver = ydb.Driver(
             ydb.DriverConfig(
@@ -175,6 +342,7 @@ class MixedClusterFixture:
         return driver
 
     def setup_cluster(self, tenant_db=None, **kwargs):
+        extra_feature_flags, disabled_feature_flags = prepare_feature_flags(kwargs.pop("extra_feature_flags", []), kwargs.pop("disabled_feature_flags", []))
         all_versions_numbered = all(
             # +inf == current will be float, all other versions are int
             isinstance(item, int)
@@ -185,24 +353,31 @@ class MixedClusterFixture:
             erasure=Erasure.MIRROR_3_DC,
             binary_paths=self.all_binary_paths,
             suppress_version_check=not all_versions_numbered,
+            extra_feature_flags=extra_feature_flags,
+            disabled_feature_flags=disabled_feature_flags,
+            table_service_config=prepare_table_service_config(kwargs.pop("table_service_config", {})),
             **kwargs,
         )
 
         self.cluster = KiKiMR(self.config)
         self.cluster.start()
         self.endpoint = "grpc://%s:%s" % ('localhost', self.cluster.nodes[1].port)
+        self.http_proxy_endpoint = "http://%s:%s" % ('localhost', self.cluster.nodes[1].http_proxy_port)
 
-        if tenant_db is not None:
-            with ydb_database_ctx(self.cluster, f"/Root/{tenant_db}", node_count=3) as db_path:
-                self.database_path = db_path
+        self.driver = None
+        try:
+            if tenant_db is not None:
+                with ydb_database_ctx(self.cluster, f"/Root/{tenant_db}", node_count=3) as db_path:
+                    self.database_path = db_path
+                    self.driver = self.create_driver()
+                    yield
+            else:
+                self.database_path = "/Root"
                 self.driver = self.create_driver()
                 yield
-        else:
-            self.database_path = "/Root"
-            self.driver = self.create_driver()
-            yield
-
-        self.cluster.stop()
+        finally:
+            self.stop_driver()
+            self.cluster.stop()
 
 
 all_binary_combinations_rolling = [
@@ -215,13 +390,18 @@ all_binary_combinations_ids_rolling = [
 ]
 
 
-class RollingUpgradeAndDowngradeFixture:
+class RollingUpgradeAndDowngradeFixture(CompatibilityReadinessMixin):
     recreate_driver = True  # TODO: temporary workaround. We don't want to recreate driver, but not working now
 
     @pytest.fixture(autouse=True, params=all_binary_combinations_rolling, ids=all_binary_combinations_ids_rolling)
     def base_setup(self, request):
         self.all_binary_paths = request.param
         self.versions = list([path_to_version[path] for path in self.all_binary_paths])
+
+    def stop_driver(self):
+        if self.driver is not None:
+            self.driver.stop()
+            self.driver = None
 
     def create_driver(self):
         driver = ydb.Driver(
@@ -233,68 +413,43 @@ class RollingUpgradeAndDowngradeFixture:
         driver.wait(timeout=60)
         return driver
 
-    def _wait_for_readiness(self):
-        if self.recreate_driver:
-            self.driver = self.create_driver()
-
-        query = """
-            CREATE TABLE `test_readiness` (
-            id Int64 NOT NULL,
-            PRIMARY KEY (id)
-        ) """
-        timeout = 120  # seconds
-        interval = 2  # seconds
-
-        start_time = time.time()
-        last_exception = None
-        while time.time() - start_time < timeout:
-            try:
-                with ydb.QuerySessionPool(self.driver) as session_pool:
-                    session_pool.execute_with_retries(query, retry_settings=ydb.RetrySettings(max_retries=1))
-                break
-            except Exception as e:
-                last_exception = e
-                time.sleep(interval)
-        else:
-            raise last_exception
-        query = """DROP TABLE `test_readiness`"""
-        with ydb.QuerySessionPool(self.driver) as session_pool:
-            session_pool.execute_with_retries(query)
-
     def setup_cluster(self, tenant_db=None, **kwargs):
-        extra_feature_flags = kwargs.pop("extra_feature_flags", {})
-        extra_feature_flags = copy.copy(extra_feature_flags)
-        extra_feature_flags["suppress_compatibility_check"] = True
-        # We want to drain tablets before stopping, to prevent "Failed to resolve tablet: 72075186224037909 after several retries"
-        # By default draining is not enabled to faster tests
-        extra_feature_flags["enable_drain_on_shutdown"] = True
+        extra_feature_flags, disabled_feature_flags = prepare_feature_flags(kwargs.pop("extra_feature_flags", []), kwargs.pop("disabled_feature_flags", []))
         self.config = KikimrConfigGenerator(
             erasure=kwargs.pop("erasure", Erasure.MIRROR_3_DC),
             binary_paths=[self.all_binary_paths[0]],
             use_in_memory_pdisks=kwargs.pop("use_in_memory_pdisks", False),
             extra_feature_flags=extra_feature_flags,
+            disabled_feature_flags=disabled_feature_flags,
+            table_service_config=prepare_table_service_config(kwargs.pop("table_service_config", {})),
             **kwargs,
         )
 
         self.cluster = KiKiMR(self.config)
         self.cluster.start()
         self.endpoints = []
+        self.http_proxy_endpoints = []
         for i in range(1, len(self.cluster.nodes) + 1):
             self.endpoints.append("grpc://%s:%s" % ('localhost', self.cluster.nodes[i].port))
+            self.http_proxy_endpoints.append("http://%s:%s" % ('localhost', self.cluster.nodes[i].http_proxy_port))
 
         self.endpoint = self.endpoints[0]
+        self.http_proxy_endpoint = self.http_proxy_endpoints[0]
 
-        if tenant_db is not None:
-            with ydb_database_ctx(self.cluster, f"/Root/{tenant_db}", node_count=3) as db_path:
-                self.database_path = db_path
+        self.driver = None
+        try:
+            if tenant_db is not None:
+                with ydb_database_ctx(self.cluster, f"/Root/{tenant_db}", node_count=3) as db_path:
+                    self.database_path = db_path
+                    self.driver = self.create_driver()
+                    yield
+            else:
+                self.database_path = "/Root"
                 self.driver = self.create_driver()
                 yield
-        else:
-            self.database_path = "/Root"
-            self.driver = self.create_driver()
-            yield
-
-        self.cluster.stop()
+        finally:
+            self.stop_driver()
+            self.cluster.stop()
 
     def roll(self):
         all_nodes = [(id, n, "node") for id, n in self.cluster.nodes.items()] + \
@@ -304,8 +459,16 @@ class RollingUpgradeAndDowngradeFixture:
         yield
         for node_id, node, role in all_nodes:
             logger.info(f"upgrading {role} {node_id}")
+
+            if self.recreate_driver:
+                # All gRPC channels to the ydbd must be stopped before the node is stopped.
+                # Otherwise, the graceful shutdown time for the gRPC server in ydbd is 20-30 seconds,
+                # since the channels on the python client side do not close quickly in this case.
+                self.stop_driver()
             node.stop()
+
             node.binary_path = self.all_binary_paths[1]
+            node.set_log_file_prefix("logfile_upgraded_")
             node.start()
             self._wait_for_readiness()
             yield
@@ -313,8 +476,13 @@ class RollingUpgradeAndDowngradeFixture:
         # from new to old
         for node_id, node, role in all_nodes:
             logger.info(f"downgrading {role} {node_id}")
+
+            if self.recreate_driver:
+                self.stop_driver()
             node.stop()
+
             node.binary_path = self.all_binary_paths[0]
+            node.set_log_file_prefix("logfile_downgraded_")
             node.start()
             self._wait_for_readiness()
             yield

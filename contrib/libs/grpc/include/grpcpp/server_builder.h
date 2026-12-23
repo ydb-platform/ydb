@@ -19,8 +19,6 @@
 #ifndef GRPCPP_SERVER_BUILDER_H
 #define GRPCPP_SERVER_BUILDER_H
 
-#include <grpc/support/port_platform.h>
-
 #include <climits>
 #include <map>
 #include <memory>
@@ -28,6 +26,7 @@
 
 #include <grpc/compression.h>
 #include <grpc/support/cpu.h>
+#include <grpc/support/port_platform.h>
 #include <grpc/support/workaround_list.h>
 #include <grpcpp/impl/channel_argument_option.h>
 #include <grpcpp/impl/server_builder_option.h>
@@ -201,7 +200,7 @@ class ServerBuilder {
   }
 
   /// Set the support status for compression algorithms. All algorithms are
-  /// enabled by default.
+  /// enabled by default except zstd.
   ///
   /// Incoming calls compressed with an unsupported algorithm will fail with
   /// \a GRPC_STATUS_UNIMPLEMENTED.

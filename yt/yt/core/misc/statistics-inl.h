@@ -84,8 +84,8 @@ std::pair<typename TSummaryMap::iterator, bool> CheckedEmplaceStatistic(
         }
 
         THROW_ERROR_EXCEPTION("Statistic path cannot be a prefix of another statistic path")
-            << TErrorAttribute("prefix_path", prefixPath)
-            << TErrorAttribute("contained_in_path", conflictPath);
+            .With("prefix_path", prefixPath)
+            .With("contained_in_path", conflictPath);
     }
     auto emplacedIt = existingStatistics.emplace_hint(hintIt, path, std::forward<Ts>(args)...);
     return {emplacedIt, true};
@@ -143,11 +143,17 @@ const typename TTaggedStatistics<TTags>::TSummaryMap& TTaggedStatistics<TTags>::
 }
 
 template <class TTags>
-void TTaggedStatistics<TTags>::Persist(const TStreamPersistenceContext& context)
+template <class C>
+void TTaggedStatistics<TTags>::Save(C& context) const
 {
-    using NYT::Persist;
+    NYT::Save(context, Data_);
+}
 
-    Persist(context, Data_);
+template <class TTags>
+template <class C>
+void TTaggedStatistics<TTags>::Load(C& context)
+{
+    NYT::Load(context, Data_);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -158,7 +164,11 @@ void Serialize(const TTaggedStatistics<TTags>& statistics, NYson::IYsonConsumer*
     SerializeStatisticPathsMap<THashMap<TTags, TSummary>>(
         statistics.GetData(),
         consumer,
-        [] (const THashMap<TTags, TSummary>& summaries, NYson::IYsonConsumer* consumer) {
+        [] (
+            const NStatisticPath::TStatisticPath&,
+            const THashMap<TTags, TSummary>& summaries,
+            NYson::IYsonConsumer* consumer)
+        {
             NYTree::BuildYsonFluently(consumer)
                 .DoListFor(summaries, [] (NYTree::TFluentList fluentList, const auto& pair) {
                     fluentList.Item()
@@ -176,7 +186,10 @@ template <class TMapValue>
 void SerializeStatisticPathsMap(
     const std::map<NStatisticPath::TStatisticPath, TMapValue>& map,
     NYson::IYsonConsumer* consumer,
-    const std::function<void(const TMapValue&, NYson::IYsonConsumer*)>& valueSerializer)
+    const std::function<void(
+        const NStatisticPath::TStatisticPath&,
+        const TMapValue&,
+        NYson::IYsonConsumer*)>& valueSerializer)
 {
     using NYT::Serialize;
 
@@ -217,7 +230,7 @@ void SerializeStatisticPathsMap(
         }
 
         // Serialize value.
-        valueSerializer(value, consumer);
+        valueSerializer(currentPath, value, consumer);
 
         previousDepth = currentDepth;
         previousPath = currentPath;

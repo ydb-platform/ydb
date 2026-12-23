@@ -1,20 +1,110 @@
 #pragma once
 
-#include "request.h"
+#include "public.h"
 
+#include "restore_request.h"
+
+#include <ydb/core/nbs/cloud/blockstore/libs/common/block_checksums.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/common/block_range/pbuffer_key.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/common/memory/public.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/service/public.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/service/storage.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/storage_transport.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/dirty_map/dirty_map.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/ddisk_balance.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/public.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/vchunk_config.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/mon_page/mon_model.h>
 
-#include <ydb/core/blobstorage/ddisk/ddisk.h>
-#include <ydb/core/mind/bscontroller/types.h>
+#include <ydb/core/nbs/cloud/storage/core/libs/common/error.h>
+#include <ydb/core/nbs/cloud/storage/core/libs/common/guarded_sglist.h>
+#include <ydb/core/nbs/cloud/storage/core/libs/common/scheduler.h>
+#include <ydb/core/nbs/cloud/storage/core/libs/coroutine/public.h>
+
+#include <ydb/core/protos/blobstorage_ddisk.pb.h>
+
+#include <ydb/library/actors/wilson/wilson_span.h>
+
+#include <functional>
 
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
-////////////////////////////////////////////////////////////////////////////////
+struct TDBGReadBlocksResponse
+{
+    NProto::TError Error;
+};
 
-// BlocksCount in one vChunk - current limitation
-constexpr size_t VChunkBlocksCount = 128 * 1024 * 1024 / 4096;
+struct TDBGWriteBlocksResponse
+{
+    NProto::TError Error;
+};
+
+struct TDBGWriteBlocksToManyPBuffersResponse
+{
+    struct TSinglePersistentBufferResult
+    {
+        THostIndex HostIndex = InvalidHostIndex;
+        NProto::TError Error;
+    };
+
+    TVector<TSinglePersistentBufferResult> Responses;
+};
+
+struct TDBGFlushResponse
+{
+    TVector<NProto::TError> Errors;
+};
+
+struct TDBGEraseResponse
+{
+    NProto::TError Error;
+};
+
+struct TDBGRestoreResponse
+{
+    struct TRestoreMeta
+    {
+        TPBufferKey PBufferKey;
+        TBlockRange16 Range;
+        THostIndex HostIndex = InvalidHostIndex;
+    };
+
+    NProto::TError Error;
+    TVector<TRestoreMeta> Meta;
+};
+
+struct TListPBufferMeta
+{
+    ui32 VChunkIndex = 0;
+    TPBufferKey PBufferKey;
+    TBlockRange16 Range;
+};
+
+using TListPBufferMetaVector = TVector<TListPBufferMeta>;
+
+struct TListPBufferResponse
+{
+    NProto::TError Error;
+    TListPBufferMetaVector Meta;
+};
+
+struct TAggregatedListPBufferResponse
+{
+    TMap<THostIndex, TListPBufferMetaVector> ListOk;
+    THostMask ListFailed;
+};
+
+struct TDBGDumpResponse
+{
+    size_t DirectBlockGroupIndex = 0;
+    TString Dump;
+
+    struct TVChunkDump
+    {
+        TVChunkConfig VChunkConfig;
+        TString Dump;
+    };
+
+    TVector<TVChunkDump> Dumps;
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -24,161 +114,171 @@ class IDirectBlockGroup
 public:
     virtual ~IDirectBlockGroup() = default;
 
-    virtual void EstablishConnections() = 0;
+    virtual void Register(TVChunkWeakPtr vChunk) = 0;
 
-    virtual NThreading::TFuture<TReadBlocksLocalResponse> ReadBlocksLocal(
-        TCallContextPtr callContext,
-        std::shared_ptr<TReadBlocksLocalRequest> request,
-        NWilson::TTraceId traceId) = 0;
+    // Reserves the least loaded enabled host without a DDisk in config.
+    // Returns InvalidHostIndex when no host is available.
+    virtual THostIndex AllocateDDiskForPromote(const TVChunkConfig& config) = 0;
 
-    virtual NThreading::TFuture<TWriteBlocksLocalResponse> WriteBlocksLocal(
-        TCallContextPtr callContext,
-        std::shared_ptr<TWriteBlocksLocalRequest> request,
-        NWilson::TTraceId traceId) = 0;
+    // Reserves the selected host for a VChunk DDisk promotion.
+    virtual void AllocateDDiskPromotion(
+        ui32 vChunkId,
+        THostIndex hostIndex) = 0;
+
+    // Releases the reservation after config persistence succeeds or is
+    // canceled.
+    virtual void CommitDDiskPromotion(const TVChunkConfig& config) = 0;
+
+    // Selects a DDisk on the most loaded candidate host for demotion.
+    virtual THostMask SelectDDiskForDemote(THostMask candidates) const = 0;
+
+    virtual TExecutorPtr GetExecutor() = 0;
+
+    virtual TArenaAllocatorPoolPtr GetArenaAllocatorPool()
+    {
+        return {};
+    }
+
+    // The tablet generation this DBG was created with. New records are
+    // minted under it; restored records keep the generation they were
+    // written in.
+    virtual ui32 GetTabletGeneration() const = 0;
+
+    virtual IOraclePtr GetOracle() = 0;
+
+    virtual void Schedule(TDuration delay, TCallback callback) = 0;
+
+    virtual std::shared_ptr<NWilson::TSpan> CreateChildSpan(
+        const NWilson::TTraceId& traceId,
+        TStringBuf name) = 0;
+
+    // Starts the DBG and returns a future that resolves when the locked-session
+    // quorum is reached for the first time. Intended only to gate the
+    // synchronous start.
+    virtual NThreading::TFuture<void> Run(
+        ITraceService* traceService,
+        IPartitionDirectService* service) = 0;
+
+    virtual NThreading::TFuture<TDBGReadBlocksResponse> ReadBlocksFromDDisk(
+        ui32 vChunkIndex,
+        THostIndex hostIndex,
+        TBlockRange16 range,
+        const TGuardedSgList& guardedSglist,
+        const NWilson::TTraceId& traceId) = 0;
+
+    virtual NThreading::TFuture<TDBGReadBlocksResponse> ReadBlocksFromPBuffer(
+        ui32 vChunkIndex,
+        THostIndex hostIndex,
+        TPBufferKey pBufferKey,
+        TBlockRange16 range,
+        const TGuardedSgList& guardedSglist,
+        const NWilson::TTraceId& traceId) = 0;
+
+    // Checksums of guardedSglist in the DDisk format, passed to the transport
+    // unchanged; empty means not calculated.
+    virtual NThreading::TFuture<TDBGWriteBlocksResponse> WriteBlocksToDDisk(
+        ui32 vChunkIndex,
+        THostIndex hostIndex,
+        TBlockRange16 range,
+        const TGuardedSgList& guardedSglist,
+        const TBlockChecksums& checksums,
+        const NWilson::TTraceId& traceId) = 0;
+
+    // Checksums of guardedSglist in the DDisk format, passed to the transport
+    // unchanged; empty means not calculated.
+    virtual NThreading::TFuture<TDBGWriteBlocksResponse> WriteBlocksToPBuffer(
+        ui32 vChunkIndex,
+        THostIndex hostIndex,
+        TPBufferKey pBufferKey,
+        TBlockRange16 range,
+        const TGuardedSgList& guardedSglist,
+        const TBlockChecksums& checksums,
+        const NWilson::TTraceId& traceId) = 0;
+
+    using TWriteBlocksToManyPBuffersCallback =
+        std::function<void(TDBGWriteBlocksToManyPBuffersResponse)>;
+
+    // Checksums of guardedSglist in the DDisk format, passed to the transport
+    // unchanged; empty means not calculated.
+    virtual void WriteBlocksToManyPBuffers(
+        ui32 vChunkIndex,
+        THostIndex coordinatorHostIndex,
+        THostMask hostIndexes,
+        TPBufferKey pBufferKey,
+        TBlockRange16 range,
+        TDuration replyTimeout,
+        const TGuardedSgList& guardedSglist,
+        const TBlockChecksums& checksums,
+        const NWilson::TTraceId& traceId,
+        TWriteBlocksToManyPBuffersCallback callback) = 0;
+
+    // Batch operation to flush a list of PBuffer entries. It can be executed in
+    // two modes - when the source and destination are the same host, and when
+    // the source and destination hosts are different. In this case, the
+    // operation is performed in pull mode, when the destination host downloads
+    // entries from PBuffer and write it to DDisk to self.
+    virtual NThreading::TFuture<TDBGFlushResponse> SyncWithPBuffer(
+        ui32 vChunkIndex,
+        THostIndex pbufferHostIndex,   // source host
+        THostIndex ddiskHostIndex,     // destination host
+        const TVector<TPBufferSegment>& segments,
+        const NWilson::TTraceId& traceId) = 0;
+
+    // Batch operation to erase a list of PBuffer entries.
+    virtual NThreading::TFuture<TDBGEraseResponse> BatchEraseFromPBuffer(
+        THostIndex hostIndex,
+        const TEraseSegments& segments,
+        const NWilson::TTraceId& traceId) = 0;
+
+    // Get a list of all entries in PBuffers belonging to a given vChunkIndex.
+    virtual NThreading::TFuture<TDBGRestoreResponse> RestoreDBGPBuffers(
+        ui32 vChunkIndex) = 0;
+
+    // Query persistent buffer from Node.
+    virtual NThreading::TFuture<TListPBufferResponse> ListPBuffers(
+        THostIndex hostIndex) = 0;
+
+    virtual void OnAddHostSucceeded(
+        THostIndex newHostIndex,
+        NKikimrBlobStorage::NDDisk::TDDiskId ddiskId,
+        NKikimrBlobStorage::NDDisk::TDDiskId pbufferId,
+        ui32 dbgConnectionsConfigGeneration) = 0;
+
+    virtual void OnAddHostFailed(const NProto::TError& error) = 0;
+
+    virtual void OnRemoveHostSucceeded(
+        THostIndex removeIndex,
+        ui32 dbgConnectionsConfigGeneration) = 0;
+
+    virtual void OnRemoveHostFailed(
+        THostIndex removeIndex,
+        const NProto::TError& error) = 0;
+
+    // Reserves byteCount from the disk-wide range-copy bandwidth budget shared
+    // by all DirectBlockGroups. Returns the delay before the operation may
+    // start. Zero means it may start immediately or throttling is disabled.
+    [[nodiscard]] virtual TDuration TakeCopyRangeBudget(ui64 byteCount) = 0;
+
+    // Translate host index to NodeId.
+    [[nodiscard]] virtual ui32 GetNodeId(THostIndex host) const = 0;
+
+    // Query dump for DirectBlockGroup and VChunks.
+    virtual NThreading::TFuture<TDBGDumpResponse> Dump() = 0;
+
+    // Builds this DBG's monitoring snapshot on the executor thread (like Dump).
+    virtual NThreading::TFuture<TDbgSnapshot> BuildMonSnapshot(
+        EDbgMonSnapshotDetail detail) const = 0;
+
+    // Requests balancing of DDisks in this DBG using the strategy.
+    virtual void BalanceDDisks(EDDiskBalanceStrategy strategy) = 0;
+
+    // Sums (and optionally lists) vchunk stats on the executor thread.
+    virtual NThreading::TFuture<TVChunkStatsGatherResult> GatherVChunkStats(
+        EVChunkStatsDetail detail) const = 0;
 };
 
 using IDirectBlockGroupPtr = std::shared_ptr<IDirectBlockGroup>;
 
 ////////////////////////////////////////////////////////////////////////////////
-
-class TDirectBlockGroup
-    : public IDirectBlockGroup
-    , public std::enable_shared_from_this<TDirectBlockGroup>
-{
-private:
-    struct TBlockMeta
-    {
-        TVector<ui64> LsnByPersistentBufferIndex;
-        TVector<bool> IsFlushedToDDiskByPersistentBufferIndex;
-
-        explicit TBlockMeta(size_t persistentBufferCount)
-            : LsnByPersistentBufferIndex(persistentBufferCount, 0)
-            , IsFlushedToDDiskByPersistentBufferIndex(
-                  persistentBufferCount,
-                  false)
-        {}
-
-        void OnWriteCompleted(
-            const TWriteRequestHandler::TPersistentBufferWriteMeta& writeMeta)
-        {
-            LsnByPersistentBufferIndex[writeMeta.Index] = writeMeta.Lsn;
-            IsFlushedToDDiskByPersistentBufferIndex[writeMeta.Index] = false;
-        }
-
-        void OnFlushCompleted(size_t persistentBufferIndex, ui64 lsn)
-        {
-            if (LsnByPersistentBufferIndex[persistentBufferIndex] == lsn) {
-                LsnByPersistentBufferIndex[persistentBufferIndex] = 0;
-                IsFlushedToDDiskByPersistentBufferIndex[persistentBufferIndex] =
-                    true;
-            }
-        }
-
-        [[nodiscard]] bool IsWritten() const
-        {
-            return IsFlushedToDDisk() || LsnByPersistentBufferIndex[0] != 0;
-        }
-
-        [[nodiscard]] bool IsFlushedToDDisk() const
-        {
-            return IsFlushedToDDiskByPersistentBufferIndex[0];
-        }
-    };
-
-    struct TDDiskConnection
-    {
-        NKikimr::NBsController::TDDiskId DDiskId;
-        NKikimr::NDDisk::TQueryCredentials Credentials;
-
-        TDDiskConnection(
-            const NKikimr::NBsController::TDDiskId& ddiskId,
-            const NKikimr::NDDisk::TQueryCredentials& credentials)
-            : DDiskId(ddiskId)
-            , Credentials(credentials)
-        {}
-
-        [[nodiscard]] NActors::TActorId GetServiceId() const
-        {
-            return NKikimr::MakeBlobStorageDDiskId(
-                DDiskId.NodeId,
-                DDiskId.PDiskId,
-                DDiskId.DDiskSlotId);
-        }
-    };
-
-    TMutex Lock;
-    NActors::TActorSystem* const ActorSystem = nullptr;
-    TVector<TDDiskConnection> DDiskConnections;
-    TVector<TDDiskConnection> PersistentBufferConnections;
-
-    ui64 TabletId;
-    ui32 Generation;
-    ui32 BlockSize;
-    ui64 BlocksCount;   // Currently unused, uses hardcoded BlocksCount
-    ui64 StorageRequestId = 0;
-
-    TVector<TBlockMeta> BlocksMeta;
-    TQueue<std::shared_ptr<TSyncRequestHandler>> SyncQueue;
-
-    std::unique_ptr<NTransport::IStorageTransport> StorageTransport;
-
-public:
-    TDirectBlockGroup(
-        NActors::TActorSystem* actorSystem,
-        ui64 tabletId,
-        ui32 generation,
-        TVector<NKikimr::NBsController::TDDiskId> ddisksIds,
-        TVector<NKikimr::NBsController::TDDiskId> persistentBufferDDiskIds,
-        ui32 blockSize,
-        ui64 blocksCount);
-
-    void EstablishConnections() override;
-
-    NThreading::TFuture<TReadBlocksLocalResponse> ReadBlocksLocal(
-        TCallContextPtr callContext,
-        std::shared_ptr<TReadBlocksLocalRequest> request,
-        NWilson::TTraceId traceId) override;
-
-    NThreading::TFuture<TWriteBlocksLocalResponse> WriteBlocksLocal(
-        TCallContextPtr callContext,
-        std::shared_ptr<TWriteBlocksLocalRequest> request,
-        NWilson::TTraceId traceId) override;
-
-private:
-    void HandlePersistentBufferConnected(
-        size_t index,
-        const NKikimrBlobStorage::NDDisk::TEvConnectResult& result);
-    void HandleDDiskBufferConnected(
-        size_t index,
-        const NKikimrBlobStorage::NDDisk::TEvConnectResult& result);
-
-    void HandleWritePersistentBufferResult(
-        std::shared_ptr<TWriteRequestHandler> requestHandler,
-        ui64 storageRequestId,
-        const NKikimrBlobStorage::NDDisk::TEvWritePersistentBufferResult&
-            result);
-
-    void RequestBlockFlush(const TWriteRequestHandler& requestHandler);
-
-    void ProcessSyncQueue();
-
-    void RequestBlockErase(const TSyncRequestHandler& requestHandler);
-
-    void HandleErasePersistentBufferResult(
-        std::shared_ptr<TEraseRequestHandler> requestHandler,
-        const NKikimrBlobStorage::NDDisk::TEvErasePersistentBufferResult&
-            result);
-
-    template <typename TEvent>
-    void HandleReadResult(
-        std::shared_ptr<TReadRequestHandler> requestHandler,
-        ui64 storageRequestId,
-        const TEvent& result);
-
-    void HandleSyncWithPersistentBufferResult(
-        std::shared_ptr<TSyncRequestHandler> requestHandler,
-        const NKikimrBlobStorage::NDDisk::TEvSyncWithPersistentBufferResult&
-            result);
-};
 
 }   // namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect

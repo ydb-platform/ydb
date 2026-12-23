@@ -153,7 +153,7 @@
         "type": "Timestamp?"
       },
       {
-        "name": "CompilationDuration",
+        "name": "CompilationDurationMs",
         "type": "Uint64?"
       },
       {
@@ -162,6 +162,18 @@
       },
       {
         "name": "Metadata",
+        "type": "Utf8?"
+      },
+      {
+        "name": "IsTruncated",
+        "type": "Bool?"
+      },
+      {
+        "name": "QueryType",
+        "type": "Utf8?"
+      },
+      {
+        "name": "Syntax",
         "type": "Utf8?"
       }
     ],
@@ -345,6 +357,134 @@
       "PathId",
       "PartIdx",
       "FollowerId"
+    ]
+  },
+  "query_metrics_one_hour": {
+    "columns": [
+      {
+        "name": "IntervalEnd",
+        "type": "Timestamp?"
+      },
+      {
+        "name": "Rank",
+        "type": "Uint32?"
+      },
+      {
+        "name": "QueryText",
+        "type": "Utf8?"
+      },
+      {
+        "name": "Count",
+        "type": "Uint64?"
+      },
+      {
+        "name": "SumCPUTime",
+        "type": "Uint64?"
+      },
+      {
+        "name": "MinCPUTime",
+        "type": "Uint64?"
+      },
+      {
+        "name": "MaxCPUTime",
+        "type": "Uint64?"
+      },
+      {
+        "name": "SumDuration",
+        "type": "Interval?"
+      },
+      {
+        "name": "MinDuration",
+        "type": "Interval?"
+      },
+      {
+        "name": "MaxDuration",
+        "type": "Interval?"
+      },
+      {
+        "name": "MinReadRows",
+        "type": "Uint64?"
+      },
+      {
+        "name": "MaxReadRows",
+        "type": "Uint64?"
+      },
+      {
+        "name": "SumReadRows",
+        "type": "Uint64?"
+      },
+      {
+        "name": "MinReadBytes",
+        "type": "Uint64?"
+      },
+      {
+        "name": "MaxReadBytes",
+        "type": "Uint64?"
+      },
+      {
+        "name": "SumReadBytes",
+        "type": "Uint64?"
+      },
+      {
+        "name": "MinUpdateRows",
+        "type": "Uint64?"
+      },
+      {
+        "name": "MaxUpdateRows",
+        "type": "Uint64?"
+      },
+      {
+        "name": "SumUpdateRows",
+        "type": "Uint64?"
+      },
+      {
+        "name": "MinUpdateBytes",
+        "type": "Uint64?"
+      },
+      {
+        "name": "MaxUpdateBytes",
+        "type": "Uint64?"
+      },
+      {
+        "name": "SumUpdateBytes",
+        "type": "Uint64?"
+      },
+      {
+        "name": "MinDeleteRows",
+        "type": "Uint64?"
+      },
+      {
+        "name": "MaxDeleteRows",
+        "type": "Uint64?"
+      },
+      {
+        "name": "SumDeleteRows",
+        "type": "Uint64?"
+      },
+      {
+        "name": "MinRequestUnits",
+        "type": "Uint64?"
+      },
+      {
+        "name": "MaxRequestUnits",
+        "type": "Uint64?"
+      },
+      {
+        "name": "SumRequestUnits",
+        "type": "Uint64?"
+      },
+      {
+        "name": "LocksBrokenAsBreaker",
+        "type": "Uint64?"
+      },
+      {
+        "name": "LocksBrokenAsVictim",
+        "type": "Uint64?"
+      }
+    ],
+    "primary_key": [
+      "IntervalEnd",
+      "Rank"
     ]
   },
   "query_metrics_one_minute": {
@@ -532,6 +672,46 @@
       {
         "name": "UserSID",
         "type": "Utf8?"
+      },
+      {
+        "name": "WmPoolId",
+        "type": "Utf8?"
+      },
+      {
+        "name": "WmState",
+        "type": "Utf8?"
+      },
+      {
+        "name": "WmEnterTime",
+        "type": "Timestamp?"
+      },
+      {
+        "name": "WmExitTime",
+        "type": "Timestamp?"
+      },
+      {
+        "name": "TraceId",
+        "type": "Utf8?"
+      },
+      {
+        "name": "WmClassifiedBy",
+        "type": "Utf8?"
+      },
+      {
+        "name": "DurationUs",
+        "type": "Uint64?"
+      },
+      {
+        "name": "CpuTimeUs",
+        "type": "Uint64?"
+      },
+      {
+        "name": "ComputeMemoryBytes",
+        "type": "Uint64?"
+      },
+      {
+        "name": "ReadIngressBytesRate",
+        "type": "Uint64?"
       }
     ],
     "primary_key": [
@@ -555,6 +735,26 @@
       {
         "name": "ResourcePool",
         "type": "Utf8?"
+      },
+      {
+        "name": "HasAppName",
+        "type": "Utf8?"
+      },
+      {
+        "name": "Action",
+        "type": "Utf8?"
+      },
+      {
+        "name": "HasFullScan",
+        "type": "Utf8?"
+      },
+      {
+        "name": "HasPath",
+        "type": "Utf8?"
+      },
+      {
+        "name": "HasStream",
+        "type": "Bool?"
       }
     ],
     "primary_key": [
@@ -593,6 +793,14 @@
       },
       {
         "name": "QueryMemoryLimitPercentPerNode",
+        "type": "Double?"
+      },
+      {
+        "name": "TotalMemoryLimitPercentPerNode",
+        "type": "Double?"
+      },
+      {
+        "name": "TotalCpuGuaranteePercentPerNode",
         "type": "Double?"
       }
     ],
@@ -653,6 +861,42 @@
       {
         "name": "PreviousExecutionIds",
         "type": "Utf8?"
+      },
+      {
+        "name": "CreatedBy",
+        "type": "Utf8?"
+      },
+      {
+        "name": "ModifiedBy",
+        "type": "Utf8?"
+      },
+      {
+        "name": "StartedBy",
+        "type": "Utf8?"
+      },
+      {
+        "name": "StoppedBy",
+        "type": "Utf8?"
+      },
+      {
+        "name": "CreatedAt",
+        "type": "Timestamp?"
+      },
+      {
+        "name": "ModifiedAt",
+        "type": "Timestamp?"
+      },
+      {
+        "name": "SubmittedAt",
+        "type": "Timestamp?"
+      },
+      {
+        "name": "StartedAt",
+        "type": "Timestamp?"
+      },
+      {
+        "name": "FinishedAt",
+        "type": "Timestamp?"
       }
     ],
     "primary_key": [
@@ -886,10 +1130,6 @@
   "top_queries_by_cpu_time_one_hour": {
     "columns": [
       {
-        "name": "RequestUnits",
-        "type": "Uint64?"
-      },
-      {
         "name": "IntervalEnd",
         "type": "Timestamp?"
       },
@@ -999,6 +1239,14 @@
       },
       {
         "name": "Type",
+        "type": "Utf8?"
+      },
+      {
+        "name": "RequestUnits",
+        "type": "Uint64?"
+      },
+      {
+        "name": "TraceId",
         "type": "Utf8?"
       }
     ],
@@ -1010,10 +1258,6 @@
   "top_queries_by_cpu_time_one_minute": {
     "columns": [
       {
-        "name": "RequestUnits",
-        "type": "Uint64?"
-      },
-      {
         "name": "IntervalEnd",
         "type": "Timestamp?"
       },
@@ -1123,6 +1367,14 @@
       },
       {
         "name": "Type",
+        "type": "Utf8?"
+      },
+      {
+        "name": "RequestUnits",
+        "type": "Uint64?"
+      },
+      {
+        "name": "TraceId",
         "type": "Utf8?"
       }
     ],
@@ -1134,10 +1386,6 @@
   "top_queries_by_duration_one_hour": {
     "columns": [
       {
-        "name": "RequestUnits",
-        "type": "Uint64?"
-      },
-      {
         "name": "IntervalEnd",
         "type": "Timestamp?"
       },
@@ -1247,6 +1495,14 @@
       },
       {
         "name": "Type",
+        "type": "Utf8?"
+      },
+      {
+        "name": "RequestUnits",
+        "type": "Uint64?"
+      },
+      {
+        "name": "TraceId",
         "type": "Utf8?"
       }
     ],
@@ -1258,10 +1514,6 @@
   "top_queries_by_duration_one_minute": {
     "columns": [
       {
-        "name": "RequestUnits",
-        "type": "Uint64?"
-      },
-      {
         "name": "IntervalEnd",
         "type": "Timestamp?"
       },
@@ -1371,6 +1623,14 @@
       },
       {
         "name": "Type",
+        "type": "Utf8?"
+      },
+      {
+        "name": "RequestUnits",
+        "type": "Uint64?"
+      },
+      {
+        "name": "TraceId",
         "type": "Utf8?"
       }
     ],
@@ -1382,10 +1642,6 @@
   "top_queries_by_read_bytes_one_hour": {
     "columns": [
       {
-        "name": "RequestUnits",
-        "type": "Uint64?"
-      },
-      {
         "name": "IntervalEnd",
         "type": "Timestamp?"
       },
@@ -1495,6 +1751,14 @@
       },
       {
         "name": "Type",
+        "type": "Utf8?"
+      },
+      {
+        "name": "RequestUnits",
+        "type": "Uint64?"
+      },
+      {
+        "name": "TraceId",
         "type": "Utf8?"
       }
     ],
@@ -1506,10 +1770,6 @@
   "top_queries_by_read_bytes_one_minute": {
     "columns": [
       {
-        "name": "RequestUnits",
-        "type": "Uint64?"
-      },
-      {
         "name": "IntervalEnd",
         "type": "Timestamp?"
       },
@@ -1619,6 +1879,14 @@
       },
       {
         "name": "Type",
+        "type": "Utf8?"
+      },
+      {
+        "name": "RequestUnits",
+        "type": "Uint64?"
+      },
+      {
+        "name": "TraceId",
         "type": "Utf8?"
       }
     ],
@@ -1630,10 +1898,6 @@
   "top_queries_by_request_units_one_hour": {
     "columns": [
       {
-        "name": "RequestUnits",
-        "type": "Uint64?"
-      },
-      {
         "name": "IntervalEnd",
         "type": "Timestamp?"
       },
@@ -1743,6 +2007,14 @@
       },
       {
         "name": "Type",
+        "type": "Utf8?"
+      },
+      {
+        "name": "RequestUnits",
+        "type": "Uint64?"
+      },
+      {
+        "name": "TraceId",
         "type": "Utf8?"
       }
     ],
@@ -1754,10 +2026,6 @@
   "top_queries_by_request_units_one_minute": {
     "columns": [
       {
-        "name": "RequestUnits",
-        "type": "Uint64?"
-      },
-      {
         "name": "IntervalEnd",
         "type": "Timestamp?"
       },
@@ -1868,11 +2136,78 @@
       {
         "name": "Type",
         "type": "Utf8?"
+      },
+      {
+        "name": "RequestUnits",
+        "type": "Uint64?"
+      },
+      {
+        "name": "TraceId",
+        "type": "Utf8?"
       }
     ],
     "primary_key": [
       "IntervalEnd",
       "Rank"
+    ]
+  },
+  "udf_modules": {
+    "columns": [
+      {
+        "name": "Uid",
+        "type": "Utf8?"
+      },
+      {
+        "name": "Md5",
+        "type": "Utf8?"
+      },
+      {
+        "name": "Name",
+        "type": "Utf8?"
+      },
+      {
+        "name": "ModuleType",
+        "type": "Utf8?"
+      },
+      {
+        "name": "Version",
+        "type": "Uint64?"
+      },
+      {
+        "name": "Size",
+        "type": "Uint64?"
+      },
+      {
+        "name": "ChunkCount",
+        "type": "Uint64?"
+      },
+      {
+        "name": "CompileStatus",
+        "type": "Utf8?"
+      },
+      {
+        "name": "CompileError",
+        "type": "Utf8?"
+      },
+      {
+        "name": "CreatedAt",
+        "type": "Timestamp?"
+      },
+      {
+        "name": "CompileStartedAt",
+        "type": "Timestamp?"
+      },
+      {
+        "name": "CompileFinishedAt",
+        "type": "Timestamp?"
+      },
+      {
+        "name": "Manifest",
+        "type": "Utf8?"
+      }
+    ],
+    "primary_key": [
+      "Uid"
     ]
   }
 }

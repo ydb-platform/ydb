@@ -70,6 +70,7 @@ enum class EExecutionUnitKind: ui32 {
     CreateVolatileSnapshot,
     DropVolatileSnapshot,
     InitiateBuildIndex,
+    PrepareIndexValidation,
     FinalizeBuildIndex,
     DropIndexNotice,
     MoveTable,
@@ -78,8 +79,8 @@ enum class EExecutionUnitKind: ui32 {
     DropCdcStream,
     RotateCdcStream,
     MoveIndex,
-    CreateIncrementalRestoreSrc,
     Truncate,
+    BuildHnswIndex,
     Count,
     Unspecified
 };

@@ -1,9 +1,9 @@
 #pragma once
 
-#include <ydb/core/tablet/tablet_counters.h>
-#include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/protos/counters_columnshard.pb.h>
 #include <ydb/core/protos/counters_datashard.pb.h>
+#include <ydb/core/protos/table_stats.pb.h>
+#include <ydb/core/tablet/tablet_counters.h>
 #include <ydb/core/tx/columnshard/engines/column_engine.h>
 
 namespace NKikimr::NColumnShard {
@@ -14,7 +14,8 @@ private:
 
 public:
     TTabletCountersHandle(TTabletCountersBase& stats)
-        : TabletCounters(stats) {
+        : TabletCounters(stats)
+    {
     }
 
     void SetCounter(NColumnShard::ESimpleCounters counter, ui64 num) const {
@@ -69,6 +70,41 @@ public:
         return TabletCounters.Percentile()[counter];
     }
 
+    void OnNoTxEnqueued() const {
+        TabletCounters.Simple()[COUNTER_NO_TX_WAITING_COMMIT_BATCHES].Add(1);
+    }
+
+    void OnNoTxCommittedImmediately(ui64 requests) const {
+        IncCounter(COUNTER_NO_TX_COMMITTED_IMMEDIATELY_BATCHES);
+        IncCounter(COUNTER_NO_TX_COMMITTED_REQUESTS, requests);
+    }
+
+    void OnQueuedNoTxFinished(ui64 requests, TDuration latency, bool aborted) const {
+        TabletCounters.Simple()[COUNTER_NO_TX_WAITING_COMMIT_BATCHES].Sub(1);
+        if (!GetValue(COUNTER_NO_TX_WAITING_COMMIT_BATCHES)) {
+            SetCounter(COUNTER_NO_TX_OLDEST_COMMIT_WAIT_MS, 0);
+        }
+        IncCounter(COUNTER_NO_TX_ENQUEUE_TO_COMPLETION, latency);
+        if (aborted) {
+            IncCounter(COUNTER_NO_TX_ABORTED_FROM_QUEUE_BATCHES);
+        } else {
+            IncCounter(COUNTER_NO_TX_COMMITTED_FROM_QUEUE_BATCHES);
+            IncCounter(COUNTER_NO_TX_COMMITTED_REQUESTS, requests);
+        }
+    }
+
+    void OnNoTxRepliesDelayed(ui64 requests) const {
+        TabletCounters.Simple()[COUNTER_NO_TX_WAITING_REPLY_REQUESTS].Add(requests);
+    }
+
+    void OnDelayedNoTxRepliesSent(ui64 requests, TDuration delay) const {
+        TabletCounters.Simple()[COUNTER_NO_TX_WAITING_REPLY_REQUESTS].Sub(requests);
+        if (!GetValue(COUNTER_NO_TX_WAITING_REPLY_REQUESTS)) {
+            SetCounter(COUNTER_NO_TX_OLDEST_REPLY_WAIT_MS, 0);
+        }
+        IncCounter(COUNTER_NO_TX_REPLY_DELAY, delay);
+    }
+
     void OnWriteSuccess(const ui64 blobsWritten, const ui64 bytesWritten) const {
         IncCounter(NColumnShard::COUNTER_OPERATIONS_BLOBS_WRITTEN, blobsWritten);
         IncCounter(NColumnShard::COUNTER_OPERATIONS_BYTES_WRITTEN, bytesWritten);
@@ -98,12 +134,12 @@ public:
         IncCounter(NColumnShard::COUNTER_SPLIT_COMPACTION_BYTES_WRITTEN, bytesWritten);
     }
 
-    void OnWritePutBlobsSuccess(const ui64 rowsWritten) const {
-        IncCounter(NColumnShard::COUNTER_OPERATIONS_ROWS_WRITTEN, rowsWritten);
+    void OnWritePutBlobsSuccess(const ui64 rowsWritten, const bool isDelete) const {
+        IncCounter(isDelete ? COUNTER_OPERATIONS_ROWS_DELETED : COUNTER_OPERATIONS_ROWS_WRITTEN, rowsWritten);
     }
 
-    void OnWritePutBulkBlobsSuccess(const ui64 rowsWritten) const {
-        IncCounter(NColumnShard::COUNTER_OPERATIONS_BULK_ROWS_WRITTEN, rowsWritten);
+    void OnWritePutBulkBlobsSuccess(const ui64 rowsWritten, const bool isDelete) const {
+        IncCounter(isDelete ? COUNTER_OPERATIONS_ROWS_DELETED : COUNTER_OPERATIONS_BULK_ROWS_WRITTEN, rowsWritten);
     }
 
     void OnDropPortionEvent(const ui64 rawBytes, const ui64 blobBytes, const ui64 rows) const {
@@ -114,7 +150,8 @@ public:
 
     void FillStats(::NKikimrTableStats::TTableStats& output) const {
         output.SetRowUpdates(GetValue(COUNTER_OPERATIONS_ROWS_WRITTEN) + GetValue(COUNTER_OPERATIONS_BULK_ROWS_WRITTEN));
-        output.SetRowDeletes(GetValue(COUNTER_ROWS_ERASED));
+        // Physical portion cleanup also erases rows rewritten by compaction.
+        output.SetRowDeletes(GetValue(COUNTER_OPERATIONS_ROWS_DELETED));
         output.SetRowReads(0);   // all reads are range reads
         output.SetRangeReadRows(GetValue(COUNTER_READ_INDEX_ROWS));
 
@@ -126,4 +163,4 @@ public:
     }
 };
 
-}
+}   // namespace NKikimr::NColumnShard

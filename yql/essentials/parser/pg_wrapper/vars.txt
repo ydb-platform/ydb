@@ -237,7 +237,6 @@ LocalBufferDescriptors
 LocalHotStandbyActive
 LocalLatchData
 LocalMinRecoveryPoint
-LocalMinRecoveryPointTLI
 LocalPredicateLockHash
 LocalPromoteIsTriggered
 LocalRecoveryInProgress
@@ -247,6 +246,7 @@ LockMethodLocalHash
 LockMethodLockHash
 LockMethodProcLockHash
 LockTimeout
+LogMemoryContextInProgress
 LogMemoryContextPending
 LogRepWorkerWalRcvConn
 Log_RotationAge
@@ -397,14 +397,15 @@ ProcLastRecPtr
 ProcSignal
 ProcSignalBarrierPending
 ProcStructLock
-ProcessStandbyReplyMessage.fullyAppliedLastTime
+ProcessStandbyReplyMessage.prevApplyPtr
+ProcessStandbyReplyMessage.prevFlushPtr
+ProcessStandbyReplyMessage.prevWritePtr
 ProcessSyncRequests.sync_in_progress
 ProcessUtilitySlow.validnsps
 ProcessUtility_hook
 QueryCancelHoldoffCount
 QueryCancelPending
 RWConflictPool
-ReachedNormalRunning
 ReadControlFile.wal_segsz_str
 ReceiveSharedInvalidMessages.messages
 ReceiveSharedInvalidMessages.nextmsg
@@ -547,6 +548,7 @@ WALInsertLockAcquire.lockToTry
 WALInsertLocks
 WaitForWALToBecomeAvailable.last_fail_time
 WalRcv
+WalRcvIdentifySystemLsn
 WalReceiverFunctions
 WalReceiverPID
 WalReceiverRequested
@@ -672,6 +674,7 @@ bgwriter_flush_after
 bgwriter_lru_maxpages
 bgwriter_lru_multiplier
 binary_upgrade_next_array_pg_type_oid
+binary_upgrade_next_attribute_versions
 binary_upgrade_next_heap_pg_class_oid
 binary_upgrade_next_heap_pg_class_relfilenumber
 binary_upgrade_next_index_pg_class_oid
@@ -733,6 +736,7 @@ collation_cache
 comboCids
 comboHash
 commitTsShared
+composite_type_mismatch
 compute_query_id
 connsAllowed
 constraint_exclusion
@@ -850,6 +854,7 @@ eoxact_list_len
 eoxact_list_overflowed
 error_context_stack
 errordata
+errordata_complete
 errordata_stack_depth
 event_source
 executeDateTimeMethod.fmt_str
@@ -857,9 +862,11 @@ executeDateTimeMethod.fmt_txt
 expectedTLEs
 explain_get_index_name_hook
 exportedSnapshots
+ext_sibling_list
 extensible_node_methods
 external_pid_file
 extra_float_digits
+file_extend_method
 file_list
 file_tail
 find_rendezvous_variable.rendezvousHash
@@ -926,6 +933,7 @@ in_remote_transaction
 in_restore_command
 in_streamed_transaction
 incoming_message
+inplaceInvalInfo
 integer_datetimes
 internal_flush.last_reported_send_errno
 invalid_page_tab
@@ -960,6 +968,7 @@ lastUsedParser
 last_assigned_kind
 last_checkpoint_time
 last_csv_file_name
+last_initialized_offsets_page
 last_json_file_name
 last_processing
 last_reply_timestamp
@@ -1100,7 +1109,6 @@ needs_fmgr_hook
 newNodeMacroHolder
 nextFreeLocalBufId
 nextLocalTransactionId
-nextSemKey
 nextTempTableSpace
 next_child_inuse
 next_rotation_time
@@ -1145,6 +1153,7 @@ openlog_done
 openssl_tls_init_hook
 outbuf_maxlen
 output_message
+output_plugin_libraries_string
 overrideStack
 parallel_leader_participation
 parallel_setup_cost
@@ -1241,6 +1250,7 @@ pq_mq_busy
 pq_mq_handle
 pq_mq_parallel_leader_backend_id
 pq_mq_parallel_leader_pid
+pre_initialized_offsets_page
 prepareGID
 prepared_queries
 prevWalUsage
@@ -1252,6 +1262,7 @@ process_shared_preload_libraries_in_progress
 process_shmem_requests_in_progress
 process_syncing_tables_for_apply.last_start_times
 promote_signaled
+protocol_openssl_dummy_variable
 provider
 provider_failed_loading
 provider_successfully_loaded
@@ -1350,6 +1361,10 @@ reverse_dispatch_table
 ri_compare_cache
 ri_constraint_cache
 ri_constraint_cache_valid_list
+ri_executing_depth
+ri_executing_maxdepth
+ri_executing_plans
+ri_plan_dead_list
 ri_query_cache
 role_string
 roleid_callback_registered
@@ -1374,7 +1389,6 @@ saved_timeval_set
 scan_locations
 scanbuf
 scanbufhandle
-scanbuflen
 scanstring
 scram_mock_salt.sha_digest
 scram_sha_256_iterations

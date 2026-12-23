@@ -18,8 +18,8 @@ TError CheckStatisticPathLiteral(const TStatisticPathType& literal)
     if (auto invalidPos = literal.find_first_of(invalidCharacterBuf);
         invalidPos != TStatisticPathType::npos) {
         return TError("Invalid character found in a statistic path literal")
-            << TErrorAttribute("literal", literal)
-            << TErrorAttribute("invalid_character", static_cast<ui8>(literal[invalidPos]));
+            .With("literal", literal)
+            .With("invalid_character", static_cast<ui8>(literal[invalidPos]));
     }
     return {};
 }
@@ -58,7 +58,7 @@ TStatisticPath::TStatisticPath(TStatisticPathType&& path) noexcept
 { }
 
 TStatisticPath::TStatisticPath(const TStatisticPathLiteral& literal)
-    : Path_(TStatisticPathType(Delimiter) + literal.Literal())
+    : Path_(TStatisticPathType(1, Delimiter) + literal.Literal())
 { }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -68,24 +68,24 @@ TError CheckStatisticPath(const TStatisticPathType& path)
     constexpr static TChar twoDelimiters[2]{Delimiter, Delimiter};
     constexpr static TBasicStringBuf<TChar> adjacentDelimiters(twoDelimiters, 2);
 
-    TError error;
     if (path.empty()) {
         return {};
     }
 
+    TError error;
     if (path.front() != Delimiter) {
         error = TError("Statistic path must start with a delimiter");
     } else if (path.back() == Delimiter) {
         error = TError("Statistic path must not end with a delimiter");
-    } else if (path.Contains(0)) {
+    } else if (path.find(NStatisticPath::TChar(0)) != TStatisticPathType::npos) {
         error = TError("Statistic path must not contain a null character");
-    } else if (path.Contains(adjacentDelimiters)) {
+    } else if (path.find(adjacentDelimiters.data(), 0, adjacentDelimiters.size()) != TStatisticPathType::npos) {
         error = TError("Statistic path must not contain adjacent delimiters");
     }
 
     if (!error.IsOK()) {
         return error
-            << TErrorAttribute("path", path);
+            .With("path", path);
     }
     return {};
 }
@@ -98,11 +98,12 @@ TErrorOr<TStatisticPath> ParseStatisticPath(const TStatisticPathType& path)
     return TStatisticPath(path);
 }
 
-TErrorOr<TStatisticPath> SlashedStatisticPath(const TStatisticPathType& path)
+TStatisticPath ParseSlashedStatisticPath(const TStatisticPathType& path)
 {
-    TString copy;
+    std::string copy;
     std::replace_copy(path.begin(), path.end(), std::back_inserter(copy), TChar('/'), Delimiter);
-    return ParseStatisticPath(copy);
+    return ParseStatisticPath(copy)
+        .ValueOrThrow();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -165,9 +166,14 @@ void TStatisticPath::PopBack()
 
 bool TStatisticPath::StartsWith(const TStatisticPath& prefix) const
 {
-    // TODO(pavook) std::ranges::starts_with(*this, prefix) when C++23 arrives.
-    auto [selfIt, prefixIt] = std::ranges::mismatch(*this, prefix);
-    return prefixIt == prefix.end();
+    auto prefixLength = prefix.Path_.size();
+    if (prefixLength == Path_.size()) {
+        return Path_ == prefix.Path_;
+    }
+    // A shorter byte prefix must end at a component boundary.
+    return prefixLength < Path_.size() &&
+        Path_[prefixLength] == Delimiter &&
+        Path_.starts_with(prefix.Path_);
 }
 
 bool TStatisticPath::EndsWith(const TStatisticPath& suffix) const
@@ -223,7 +229,7 @@ TStatisticPathLiteral operator""_L(const char* str, size_t len)
 
 TStatisticPath operator""_SP(const char* str, size_t len)
 {
-    return SlashedStatisticPath(TStatisticPathType(str, len)).ValueOrThrow();
+    return ParseSlashedStatisticPath(TStatisticPathType(str, len));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

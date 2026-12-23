@@ -1,11 +1,14 @@
 #include "keyvalue_state.h"
-#include <ydb/core/util/stlog.h>
+
+#include <ydb/library/actors/core/log.h>
 
 namespace NKikimr {
 namespace NKeyValue {
 
 void TKeyValueState::PrepareCollectIfNeeded(const TActorContext &ctx) {
-    ALOG_TRACE(NKikimrServices::KEYVALUE, "PrepareCollectIfNeeded KeyValue# " << TabletId << " Marker# KV61");
+    YDB_LOG_TRACE_COMP(NKikimrServices::KEYVALUE, "PrepareCollectIfNeeded",
+        {"keyValue", TabletId},
+        {"marker", "KV61"});
 
     VacuumEmptyTrashBins(ctx);
     auto& trashBin = GetCollectingTrashBin();
@@ -58,12 +61,13 @@ void TKeyValueState::PrepareCollectIfNeeded(const TActorContext &ctx) {
 void TKeyValueState::VacuumEmptyTrashBins(const TActorContext &ctx) {
     std::optional<ui64> maxEmptyTrashBins;
 
-    STLOG(NLog::PRI_DEBUG, NKikimrServices::KEYVALUE_GC, KVC239, "VacuumEmptyTrashBins",
-        (TabletId, TabletId),
-        (TrashBinsForVacuum, TrashForVacuum.size()),
-        (TrashCount, GetTrashCount()),
-        (TrashInFirstBin, (TrashForVacuum.empty() ? "Nothing" : ToString(TrashForVacuum.begin()->second.size()))),
-        (TrashInCurrentBin, (Trash.empty() ? "Nothing" : ToString(Trash.size()))));
+    YDB_LOG_DEBUG_COMP(NKikimrServices::KEYVALUE_GC, "VacuumEmptyTrashBins",
+        {"marker", "KVC239"},
+        {"tabletId", TabletId},
+        {"trashBinsForVacuum", TrashForVacuum.size()},
+        {"trashCount", GetTrashCount()},
+        {"trashInFirstBin", (TrashForVacuum.empty() ? "Nothing" : ToString(TrashForVacuum.begin()->second.size()))},
+        {"trashInCurrentBin", (Trash.empty() ? "Nothing" : ToString(Trash.size()))});
     while (!TrashForVacuum.empty() && TrashForVacuum.begin()->second.empty()) {
         maxEmptyTrashBins = TrashForVacuum.begin()->first;
         TrashForVacuum.erase(TrashForVacuum.begin());
@@ -82,15 +86,19 @@ bool TKeyValueState::RemoveCollectedTrash(ISimpleDb &db) {
         for (ui32 maxItemsToStore = 200'000; trash && maxItemsToStore; trash.pop_back(), --maxItemsToStore) {
             const TLogoBlobID& id = trash.back();
             THelpers::DbEraseTrash(id, db);
-            ui32 num = trashBin.erase(id);
-            Y_ABORT_UNLESS(num == 1);
+            EraseTrash(trashBin, id);
             TotalTrashSize -= id.BlobSize();
             CountTrashDeleted(id);
             ++collected;
         }
 
-        STLOG(NLog::PRI_DEBUG, NKikimrServices::KEYVALUE_GC, KVC240, "Remove from Trash",
-            (TabletId, TabletId), (RemovedCount, collected), (TrashBinSize, trashBin.size()), (TrashBinToVacuum, TrashForVacuum.size()), (TrashCount, GetTrashCount()));
+        YDB_LOG_DEBUG_COMP(NKikimrServices::KEYVALUE_GC, "Remove from Trash",
+            {"marker", "KVC240"},
+            {"tabletId", TabletId},
+            {"removedCount", collected},
+            {"trashBinSize", trashBin.size()},
+            {"trashBinToVacuum", TrashForVacuum.size()},
+            {"trashCount", GetTrashCount()});
 
         const TActorContext &ctx = TActivationContext::AsActorContext();
         VacuumEmptyTrashBins(ctx); // trashBin is invalidated by this call
@@ -121,10 +129,11 @@ void TKeyValueState::CompleteGCExecute(ISimpleDb &db, const TActorContext &/*ctx
 
 void TKeyValueState::CompleteGCComplete(const TActorContext &ctx, const TTabletStorageInfo *info) {
     if (RepeatGCTX) {
-        STLOG(NLog::PRI_DEBUG, NKikimrServices::KEYVALUE_GC, KVC20, "Repeat CompleteGC",
-            (TabletId, TabletId),
-            (TrashBinSize, GetCollectingTrashBin().size()),
-            (TrashCount, GetTrashCount()));
+        YDB_LOG_DEBUG_COMP(NKikimrServices::KEYVALUE_GC, "Repeat CompleteGC",
+            {"marker", "KVC20"},
+            {"tabletId", TabletId},
+            {"trashBinSize", GetCollectingTrashBin().size()},
+            {"trashCount", GetTrashCount()});
         ctx.Send(ctx.SelfID, new TEvKeyValue::TEvCompleteGC(true));
         RepeatGCTX = false;
         return;
@@ -132,29 +141,44 @@ void TKeyValueState::CompleteGCComplete(const TActorContext &ctx, const TTabletS
     Y_ABORT_UNLESS(CollectOperation);
     CollectOperation.Reset();
     IsCollectEventSent = false;
-    STLOG(NLog::PRI_DEBUG, NKikimrServices::KEYVALUE_GC, KVC22, "CompleteGC Complete",
-        (TabletId, TabletId),
-        (TrashBinSize, GetCollectingTrashBin().size()),
-        (TrashCount, GetTrashCount()));
+    YDB_LOG_DEBUG_COMP(NKikimrServices::KEYVALUE_GC, "CompleteGC Complete",
+        {"marker", "KVC22"},
+        {"tabletId", TabletId},
+        {"trashBinSize", GetCollectingTrashBin().size()},
+        {"trashCount", GetTrashCount()});
     ProcessPostponedTrims(ctx, info);
     PrepareCollectIfNeeded(ctx);
+
+    if (MoveDataTrashCheckingWaitingForGC) {
+        MoveDataTrashCheckingWaitingForGC = false;
+        ctx.Send(ctx.SelfID, new TEvKeyValue::TEvCheckTrash);
+    }
 }
 
 bool TKeyValueState::StartVacuum(ui64 generation, TActorId sender) {
-    STLOG(NLog::PRI_DEBUG, NKikimrServices::KEYVALUE_GC, KVC242, "StartVacuum",
-        (TabletId, TabletId), (generation, generation), (sender, sender));
+    YDB_LOG_DEBUG_COMP(NKikimrServices::KEYVALUE_GC, "StartVacuum",
+        {"marker", "KVC242"},
+        {"tabletId", TabletId},
+        {"generation", generation},
+        {"sender", sender});
     const auto &ctx = TActivationContext::AsActorContext();
     if (CompletedVacuumGeneration >= generation) {
-        STLOG(NLog::PRI_DEBUG, NKikimrServices::KEYVALUE_GC, KVC243, "StartVacuum already completed",
-            (TabletId, TabletId), (generation, generation), (sender, sender));
+        YDB_LOG_DEBUG_COMP(NKikimrServices::KEYVALUE_GC, "StartVacuum already completed",
+            {"marker", "KVC243"},
+            {"tabletId", TabletId},
+            {"generation", generation},
+            {"sender", sender});
         ctx.Send(sender, TEvKeyValue::TEvVacuumResponse::MakeAlreadyCompleted(generation, CompletedVacuumGeneration, TabletId));
         return false;
     }
 
     VacuumGenerationToSender[generation].insert(sender);
     if (CompletedVacuumTrashGeneration >= generation) {
-        STLOG(NLog::PRI_DEBUG, NKikimrServices::KEYVALUE_GC, KVC244, "StartVacuum already completed trash generation",
-            (TabletId, TabletId), (generation, generation), (sender, sender));
+        YDB_LOG_DEBUG_COMP(NKikimrServices::KEYVALUE_GC, "StartVacuum already completed trash generation",
+            {"marker", "KVC244"},
+            {"tabletId", TabletId},
+            {"generation", generation},
+            {"sender", sender});
         return false;
     }
 
@@ -172,6 +196,8 @@ void TKeyValueState::ResetVacuumGeneration(const TActorContext &ctx, ui64 genera
         Trash.insert(trash.begin(), trash.end());
     }
     TrashForVacuum.clear();
+    // every bin is merged into Trash, so its size is the exact node count
+    StateBytes.TrashBytes = Trash.size() * TrashNodeBytes;
     for (const auto& [requestedGeneration, recipients] : VacuumGenerationToSender) {
         for (const auto& recipient : recipients) {
             ctx.Send(recipient, TEvKeyValue::TEvVacuumResponse::MakeAborted(requestedGeneration, "Vacuum generation was reset", generation, TabletId));
@@ -180,6 +206,7 @@ void TKeyValueState::ResetVacuumGeneration(const TActorContext &ctx, ui64 genera
     VacuumGenerationToSender.clear();
     CompletedVacuumGeneration = generation;
     CompletedVacuumTrashGeneration = generation;
+    PublishStateBytesCounters();
 
     VacuumResetGeneration += 1;
 }
@@ -196,10 +223,11 @@ void TKeyValueState::CompleteVacuumExecute(ISimpleDb &db, const TActorContext& /
 
 void TKeyValueState::CompleteVacuumComplete(const TActorContext& /*ctx*/, const TTabletStorageInfo* /*info*/, ui64 vacuumGeneration) {
     if (CompletedVacuumGeneration >= vacuumGeneration) {
-        STLOG(NLog::PRI_DEBUG, NKikimrServices::KEYVALUE_GC, KVC247, "CompleteVacuumComplete nothing to do",
-            (CompletedVacuumGeneration, CompletedVacuumGeneration),
-            (CompletedVacuumTrashGeneration, CompletedVacuumTrashGeneration),
-            (vacuumGeneration, vacuumGeneration));
+        YDB_LOG_DEBUG_COMP(NKikimrServices::KEYVALUE_GC, "CompleteVacuumComplete nothing to do",
+            {"marker", "KVC247"},
+            {"completedVacuumGeneration", CompletedVacuumGeneration},
+            {"completedVacuumTrashGeneration", CompletedVacuumTrashGeneration},
+            {"vacuumGeneration", vacuumGeneration});
         return;
     }
     CompletedVacuumGeneration = vacuumGeneration;
@@ -225,10 +253,11 @@ void TKeyValueState::CompleteVacuumComplete(const TActorContext& /*ctx*/, const 
         VacuumGenerationToSender.erase(VacuumGenerationToSender.begin());
     }
 
-    STLOG(NLog::PRI_DEBUG, NKikimrServices::KEYVALUE_GC, KVC249, "CompleteVacuumComplete",
-        (CompletedVacuumGeneration, CompletedVacuumGeneration),
-        (CompletedVacuumTrashGeneration, CompletedVacuumTrashGeneration),
-        (vacuumGeneration, vacuumGeneration));
+    YDB_LOG_DEBUG_COMP(NKikimrServices::KEYVALUE_GC, "CompleteVacuumComplete",
+        {"marker", "KVC249"},
+        {"completedVacuumGeneration", CompletedVacuumGeneration},
+        {"completedVacuumTrashGeneration", CompletedVacuumTrashGeneration},
+        {"vacuumGeneration", vacuumGeneration});
 }
 
 void TKeyValueState::StartGC(const TActorContext &ctx, TVector<TLogoBlobID> &keep, TVector<TLogoBlobID> &doNotKeep,
@@ -249,8 +278,10 @@ void TKeyValueState::StartGC(const TActorContext &ctx, TVector<TLogoBlobID> &kee
 }
 
 void TKeyValueState::StartCollectingIfPossible(const TActorContext &ctx) {
-    ALOG_TRACE(NKikimrServices::KEYVALUE, "StartCollectingIfPossible KeyValue# " << TabletId
-            << " IsCollectEventSent# " << IsCollectEventSent << " Marker# KV64");
+    YDB_LOG_TRACE_COMP(NKikimrServices::KEYVALUE, "StartCollectingIfPossible",
+        {"keyValue", TabletId},
+        {"isCollectEventSent", IsCollectEventSent},
+        {"marker", "KV64"});
 
     // there is nothing to collect yet, or the event was already sent
     Y_ABORT_UNLESS(CollectOperation && !IsCollectEventSent);
@@ -271,16 +302,6 @@ void TKeyValueState::StartCollectingIfPossible(const TActorContext &ctx) {
     // ensure that barrier advances in correct direction
     Y_ABORT_UNLESS(collectGenStep >= storedGenStep);
 
-    // create list of blobs that must have Keep flag
-    TVector<TLogoBlobID> keep;
-    for (const auto &kv : RefCounts) {
-        const TLogoBlobID &id = kv.first;
-        const THelpers::TGenerationStep genStep = THelpers::GenerationStep(id);
-        if (storedGenStep < genStep && genStep <= collectGenStep) {
-            keep.push_back(id);
-        }
-    }
-
     // create list of blobs that must have to DoNotKeep flag set; these blobs must have Keep flag written and reside in
     // Trash now
     TVector<TLogoBlobID> doNotKeep;
@@ -297,6 +318,10 @@ void TKeyValueState::StartCollectingIfPossible(const TActorContext &ctx) {
                 TLogoBlobID::MaxBlobSize, TLogoBlobID::MaxCookie, TLogoBlobID::MaxPartId, TLogoBlobID::MaxCrcMode));
             continue;
         }
+        if (ReadBlobRefCounts.contains(id)) {
+            ++it;
+            continue;
+        }
         if (genStep <= storedGenStep) {
             doNotKeep.push_back(id);
         }
@@ -307,10 +332,38 @@ void TKeyValueState::StartCollectingIfPossible(const TActorContext &ctx) {
     doNotKeep.shrink_to_fit();
     trashGoingToCollect.shrink_to_fit();
 
-    Y_ABORT_UNLESS(trashGoingToCollect);
+    if (trashGoingToCollect.empty()) {
+        // All eligible trash is held by readers. OnRequestComplete will retry GC.
+        // No command was sent, so the stored barrier must remain unchanged.
+        CollectOperation.Reset();
+        return;
+    }
 
-    ALOG_TRACE(NKikimrServices::KEYVALUE, "StartCollectingIfPossible KeyValue# " << TabletId
-            << "Flags Keep.Size# " << keep.size() << " DoNotKeep.Size# " << doNotKeep.size() << " Marker# KV65");
+    // create list of blobs that must have Keep flag
+    TVector<TLogoBlobID> keep;
+    for (const auto &kv : RefCounts) {
+        const TLogoBlobID &id = kv.first;
+        const THelpers::TGenerationStep genStep = THelpers::GenerationStep(id);
+        if (storedGenStep < genStep && genStep <= collectGenStep) {
+            keep.push_back(id);
+        }
+    }
+
+    // A reader may still own a blob whose last index reference was removed.
+    // Protect it if this operation advances the barrier past the blob.
+    for (const auto& [id, count] : ReadBlobRefCounts) {
+        Y_ABORT_UNLESS(count);
+        const auto genStep = THelpers::GenerationStep(id);
+        if (!RefCounts.contains(id) && storedGenStep < genStep && genStep <= collectGenStep) {
+            keep.push_back(id);
+        }
+    }
+
+    YDB_LOG_TRACE_COMP(NKikimrServices::KEYVALUE, "StartCollectingIfPossible Flags",
+        {"keyValue", TabletId},
+        {"keepSize", keep.size()},
+        {"doNotKeepSize", doNotKeep.size()},
+        {"marker", "KV65"});
 
     StartGC(ctx, keep, doNotKeep, trashGoingToCollect);
 }

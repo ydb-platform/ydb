@@ -1,7 +1,15 @@
+#include <cmath>
+#include <functional>
+
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/kqp/ut/common/kqp_olap_plan_helpers.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
+
+#include <util/folder/dirut.h>
+
+#include <functional>
 
 namespace NKikimr {
 namespace NKqp {
@@ -85,7 +93,7 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         NJson::ReadJsonTree(*res.PlanJson, &plan, true);
         UNIT_ASSERT(ValidatePlanNodeIds(plan));
 
-        auto join = FindPlanNodeByKv(plan, "Node Type", "Aggregate-InnerJoin (Map)-Filter-TableFullScan");
+        auto join = FindPlanNodeByKv(plan, "Node Type", "Aggregate-InnerJoin (ScalarHash)-Filter-TableFullScan-Filter");
         UNIT_ASSERT(join.IsDefined());
         auto left = FindPlanNodeByKv(join, "Table", "EightShard");
         UNIT_ASSERT(left.IsDefined());
@@ -113,7 +121,7 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         NJson::ReadJsonTree(*res.PlanJson, &plan, true);
         UNIT_ASSERT(ValidatePlanNodeIds(plan));
 
-        auto join = FindPlanNodeByKv(plan, "Node Type", "Aggregate-InnerJoin (Map)-Filter-TableFullScan");
+        auto join = FindPlanNodeByKv(plan, "Node Type", "Aggregate-InnerJoin (ScalarHash)-Filter-TableFullScan-Filter");
         UNIT_ASSERT(join.IsDefined());
         auto left = FindPlanNodeByKv(join, "Table", "EightShard");
         UNIT_ASSERT(left.IsDefined());
@@ -170,6 +178,86 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         UNIT_ASSERT(aggregate.GetMapSafe().at("Aggregation").GetStringSafe() == "{MAX(item.Message),MIN(item.Message)}");
     }
 
+    Y_UNIT_TEST_TWIN(LegacyAggregationEstimates, ColumnStore) {
+        NKikimrConfig::TAppConfig app;
+        app.MutableTableServiceConfig()->SetEnableNewRBO(false);
+
+        NKikimrKqp::TKqpSetting statistics;
+        statistics.SetName("OptOverrideStatistics");
+        statistics.SetValue(R"({"/Root/Input": {"n_rows": 2000, "byte_size": 48000}})");
+        TKikimrRunner kikimr(TKikimrSettings(app).SetWithSampleTables(false).SetKqpSettings({statistics}));
+        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        AssertSuccessResult(tableSession.ExecuteSchemeQuery(TStringBuilder() << R"(
+            CREATE TABLE `/Root/Input` (
+                id Uint64 NOT NULL,
+                key Uint64,
+                value Uint64,
+                PRIMARY KEY (id)
+            )
+        )" << (ColumnStore ? "WITH (STORE = COLUMN);" : ";")).GetValueSync());
+
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        for (bool yqlSelect : {false, true}) {
+            TVector<TString> queries = {
+                "SELECT COUNT(*), SUM(value) FROM `/Root/Input`;",
+                "SELECT key, COUNT(*), SUM(value) FROM `/Root/Input` GROUP BY key;",
+                "SELECT key, COUNT(DISTINCT value) FROM `/Root/Input` GROUP BY key;"
+            };
+            if (yqlSelect) {
+                queries.push_back(R"(
+                SELECT l.key, COUNT(*) FROM `/Root/Input` AS l
+                WHERE EXISTS (
+                    SELECT * FROM `/Root/Input` AS r
+                    WHERE r.key = l.key AND r.value != l.value
+                ) AND NOT EXISTS (
+                    SELECT * FROM `/Root/Input` AS r
+                    WHERE r.key = l.key AND r.value != l.value AND r.id > r.value
+                )
+                GROUP BY l.key;
+                )");
+            }
+            for (ui32 cboLevel : {0, 4}) {
+                for (const auto& query : queries) {
+                    const TString queryText = TStringBuilder()
+                        << "PRAGMA ydb.CostBasedOptimizationLevel = '" << cboLevel << "';\n"
+                        << (yqlSelect ? "PRAGMA YqlSelect = 'force';\n" : "") << query;
+                    Cerr << queryText << Endl;
+                    auto result = session.ExecuteQuery(queryText, NQuery::TTxControl::NoTx(),
+                        NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+                    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+                    UNIT_ASSERT(result.GetStats());
+                    UNIT_ASSERT(result.GetStats()->GetPlan());
+
+                    NJson::TJsonValue plan;
+                    NJson::ReadJsonTree(*result.GetStats()->GetPlan(), &plan, true);
+                    Cerr << plan << Endl;
+                    for (const auto* planName : {"Plan", "SimplifiedPlan"}) {
+                        ui32 aggregates = 0;
+                        for (const auto& operators : FindPlanNodes(plan.GetMapSafe().at(planName), "Operators")) {
+                            for (const auto& op : operators.GetArraySafe()) {
+                                if (op["Name"] != "Aggregate" && op["Name"] != "PartitionByKey") {
+                                    continue;
+                                }
+                                ++aggregates;
+                                for (const auto* estimate : {"E-Rows", "E-Size", "E-Cost"}) {
+                                    if (cboLevel == 0) {
+                                        UNIT_ASSERT_C(!op.Has(estimate), op);
+                                    } else {
+                                        UNIT_ASSERT_C(op[estimate].IsString(), op);
+                                        double value = 0;
+                                        UNIT_ASSERT_C(TryFromString(op[estimate].GetStringSafe(), value), op);
+                                        UNIT_ASSERT_C(std::isfinite(value) && value >= 0, op);
+                                    }
+                                }
+                            }
+                        }
+                        UNIT_ASSERT_C(aggregates > 0, plan);
+                    }
+                }
+            }
+        }
+    }
+
     Y_UNIT_TEST(ComplexJoin) {
         auto kikimr = DefaultKikimrRunner();
         CreateSampleTables(kikimr);
@@ -203,7 +291,7 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         auto join = FindPlanNodeByKv(
             plan,
             "Node Type",
-            "Aggregate-InnerJoin (Map)-Filter-TableFullScan"
+            "Aggregate-InnerJoin (ScalarHash)-Filter-TableFullScan-Filter"
         );
 
         UNIT_ASSERT(join.IsDefined());
@@ -366,14 +454,17 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         NJson::ReadJsonTree(*res.PlanJson, &plan, true);
         UNIT_ASSERT(ValidatePlanNodeIds(plan));
 
-        auto join1 = FindPlanNodeByKv(plan, "Node Type", "Sort-InnerJoin (Map)-Filter");
+        auto join1 = FindPlanNodeByKv(plan, "Node Type", "Sort-InnerJoin (ScalarHash)-Filter-Filter");
         UNIT_ASSERT(join1.IsDefined());
-        auto join2 = FindPlanNodeByKv(plan, "Node Type", "Aggregate-InnerJoin (Map)-Filter");
+        auto join2 = FindPlanNodeByKv(plan, "Node Type", "Aggregate-InnerJoin (ScalarHash)-Filter-Filter");
         UNIT_ASSERT(join2.IsDefined());
     }
 
     Y_UNIT_TEST(PureExpr) {
-        auto kikimr = DefaultKikimrRunner();
+        NKikimrConfig::TAppConfig app;
+        // ConstantExpr is produced by legacy compile-time literal execution.
+        app.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        auto kikimr = DefaultKikimrRunner({}, app);
         auto db = kikimr.GetTableClient();
         TStreamExecScanQuerySettings settings;
         settings.Explain(true);
@@ -400,6 +491,7 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         auto* spilling = appCfg.MutableTableServiceConfig()->MutableSpillingServiceConfig()->MutableLocalFileConfig();
         spilling->SetEnable(true);
         spilling->SetRoot("./spilling/");
+        MakeDirIfNotExist("./spilling");
         auto kikimr = DefaultKikimrRunner({}, appCfg);
 
         auto db = kikimr.GetTableClient();
@@ -495,9 +587,8 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(FewEffects, UseSink) {
+    Y_UNIT_TEST(FewEffects) {
         TKikimrSettings settings;
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -515,17 +606,11 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
 
         Cerr << plan << Endl;
 
-        auto upsertsConstCount = CountPlanNodesByKv(plan, "Node Type", "Upsert-ConstantExpr");
-        UNIT_ASSERT_VALUES_EQUAL(upsertsConstCount, UseSink ? 0 : 2);
-
-        auto deletesConstCount = CountPlanNodesByKv(plan, "Node Type", "Delete-ConstantExpr");
-        UNIT_ASSERT_VALUES_EQUAL(deletesConstCount, UseSink ? 0 : 1);
-
         auto upsertsCount = CountPlanNodesByKv(plan, "Name", "Upsert");
         UNIT_ASSERT_VALUES_EQUAL(upsertsCount, 2);
 
         auto deletesCount = CountPlanNodesByKv(plan, "Name", "Delete");
-        UNIT_ASSERT_VALUES_EQUAL(deletesCount, UseSink ? 1 : 1);
+        UNIT_ASSERT_VALUES_EQUAL(deletesCount, 1);
 
         auto fullScansCount = CountPlanNodesByKv(plan, "Node Type", "TableFullScan");
         UNIT_ASSERT_VALUES_EQUAL(fullScansCount, 1);
@@ -547,8 +632,8 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         countOperationsByType("reads");
         countOperationsByType("writes");
 
-        UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpsert"], UseSink ? upsertsCount : upsertsConstCount);
-        UNIT_ASSERT_VALUES_EQUAL(counter["MultiErase"], UseSink ? deletesCount : deletesConstCount);
+        UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpsert"], upsertsCount);
+        UNIT_ASSERT_VALUES_EQUAL(counter["MultiErase"], deletesCount);
         UNIT_ASSERT_VALUES_EQUAL(counter["FullScan"], fullScansCount);
         UNIT_ASSERT_VALUES_EQUAL(counter["Scan"], rangeScansCount);
     }
@@ -810,8 +895,11 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         UNIT_ASSERT(sortColumns.at(0) == "Key (Asc)");
     }
 
-    Y_UNIT_TEST(SsaProgramInJsonPlan) {
-        auto kikimr = DefaultKikimrRunner();
+    Y_UNIT_TEST_TWIN(SsaProgramInJsonPlan, NewRbo) {
+        NKikimrConfig::TAppConfig app;
+        app.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        app.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        TKikimrRunner kikimr(TKikimrSettings(app).SetWithSampleTables(false));
         TStreamExecScanQuerySettings settings;
         settings.Explain(true);
 
@@ -840,6 +928,18 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         NJson::TJsonValue plan;
         NJson::ReadJsonTree(*streamRes.PlanJson, &plan, true);
         UNIT_ASSERT(ValidatePlanNodeIds(plan));
+
+        if (NewRbo) {
+            const auto read = GetRboOlapRead(plan, "/Root/OlapTable");
+            UNIT_ASSERT_VALUES_EQUAL(read["Name"].GetStringSafe(), "TableFullScan");
+            UNIT_ASSERT_VALUES_EQUAL(read["ReadColumns"].GetArraySafe().size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(read["ReadColumns"][0].GetStringSafe(), "Key");
+            UNIT_ASSERT_VALUES_EQUAL(read["ReadColumns"][1].GetStringSafe(), "Value");
+            UNIT_ASSERT_VALUES_EQUAL(read["Predicate"].GetStringSafe(), "/Root/OlapTable.Value > 0");
+            const TOlapPhysicalPlan physical(TString(streamRes.QueryStats->Getquery_ast()));
+            UNIT_ASSERT_C(physical.FindInProcess("KqpOlapFilter"), *streamRes.PlanJson);
+            return;
+        }
 
         auto readNode = FindPlanNodeByKv(plan, "Node Type", "Filter-TableFullScan");
         UNIT_ASSERT(readNode.IsDefined());
@@ -1059,9 +1159,9 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(UpdateConditional, UseSink) {
+    Y_UNIT_TEST_TWIN(UpdateConditional, UseStreamIndex) {
         TKikimrSettings settings;
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(UseStreamIndex);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -1074,11 +1174,7 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         NJson::TJsonValue plan;
         NJson::ReadJsonTree(result.GetPlan(), &plan, true);
         UNIT_ASSERT(ValidatePlanNodeIds(plan));
-
-        Cerr << plan << Endl;
-
-        auto upsertsConstCount = CountPlanNodesByKv(plan, "Node Type", "Upsert-ConstantExpr");
-        UNIT_ASSERT_VALUES_EQUAL(upsertsConstCount, UseSink ? 0 : 1);
+        NJson::WriteJson(&Cerr, &plan, true);
 
         auto upsertsCount = CountPlanNodesByKv(plan, "Name", "Upsert");
         UNIT_ASSERT_VALUES_EQUAL(upsertsCount, 1);
@@ -1100,13 +1196,13 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         countOperationsByType("reads");
         countOperationsByType("writes");
 
-        UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpsert"], UseSink ? upsertsCount : upsertsConstCount);
+        UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpsert"], upsertsCount);
         UNIT_ASSERT_VALUES_EQUAL(counter["FullScan"], fullScansCount);
+        UNIT_ASSERT_VALUES_EQUAL(counter["Lookup"], 0);
     }
 
-    Y_UNIT_TEST_TWIN(UpdateConditionalKey, UseSink) {
+    Y_UNIT_TEST(UpdateConditionalKey) {
         TKikimrSettings settings;
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -1121,9 +1217,6 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         UNIT_ASSERT(ValidatePlanNodeIds(plan));
 
         Cerr << plan << Endl;
-
-        auto upsertsConstCount = CountPlanNodesByKv(plan, "Node Type", "Upsert-ConstantExpr");
-        UNIT_ASSERT_VALUES_EQUAL(upsertsConstCount, UseSink ? 0 : 1);
 
         auto upsertsCount = CountPlanNodesByKv(plan, "Name", "Upsert");
         UNIT_ASSERT_VALUES_EQUAL(upsertsCount, 1);
@@ -1145,13 +1238,12 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         countOperationsByType("reads");
         countOperationsByType("writes");
 
-        UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpsert"], UseSink ? upsertsCount : upsertsConstCount);
+        UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpsert"], upsertsCount);
         UNIT_ASSERT_VALUES_EQUAL(counter["Scan"], rangeScansCount);
     }
 
-    Y_UNIT_TEST_TWIN(UpdateOn, UseSink) {
+    Y_UNIT_TEST(UpdateOn) {
         TKikimrSettings settings;
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -1167,14 +1259,11 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
 
         Cerr << plan << Endl;
 
-        auto upsertsConstCount = CountPlanNodesByKv(plan, "Node Type", "Upsert-ConstantExpr");
-        UNIT_ASSERT_VALUES_EQUAL(upsertsConstCount, UseSink ? 0 : 1);
-
         auto updatesCount = CountPlanNodesByKv(plan, "Name", "Update");
-        UNIT_ASSERT_VALUES_EQUAL(updatesCount, UseSink ? 1 : 0);
+        UNIT_ASSERT_VALUES_EQUAL(updatesCount, 1);
 
         auto lookupCount = CountPlanNodesByKv(plan, "Node Type", "TableLookup");
-        UNIT_ASSERT_VALUES_EQUAL(lookupCount, UseSink ? 0 : 1);
+        UNIT_ASSERT_VALUES_EQUAL(lookupCount, 0);
 
         /* check tables section */
         const auto& tableInfo = plan.GetMapSafe().at("tables").GetArraySafe()[0].GetMapSafe();
@@ -1187,22 +1276,102 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
             }
         };
 
-        if (!UseSink) {
-            countOperationsByType("reads");
-        }
         countOperationsByType("writes");
 
-        UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpdate"], UseSink ? updatesCount : 0);
-        UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpsert"], UseSink ? 0 : upsertsConstCount);
+        UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpdate"], updatesCount);
+        UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpsert"], 0);
         UNIT_ASSERT_VALUES_EQUAL(counter["Lookup"], lookupCount);
     }
 
-    Y_UNIT_TEST_QUAD(UpdateSecondaryConditional, UseSink, UseStreamIndex) {
-        if (!UseSink && UseStreamIndex) {
-            return;
-        }
+    Y_UNIT_TEST(UpsertWithReturningPlan) {
         TKikimrSettings settings;
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(true);
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        AssertSuccessResult(session.ExecuteSchemeQuery(R"(
+            --!syntax_v1
+
+            CREATE TABLE `/Root/ReturningDst` (Key Uint64, Value String, PRIMARY KEY (Key));
+            CREATE TABLE `/Root/ReturningSrc` (Key Uint64, Value String, PRIMARY KEY (Key));
+        )").GetValueSync());
+
+        auto explain = [&](const TString& query) {
+            auto result = session.ExplainDataQuery(query).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+
+            NJson::TJsonValue plan;
+            NJson::ReadJsonTree(result.GetPlan(), &plan, true);
+            UNIT_ASSERT(ValidatePlanNodeIds(plan));
+
+            Cerr << plan << Endl;
+            return plan;
+        };
+
+        auto plainPlan = explain(R"(
+            UPSERT INTO `/Root/ReturningDst` SELECT * FROM `/Root/ReturningSrc`;
+        )");
+        UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(plainPlan, "Node Type", "Sink"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(plainPlan, "Node Type", "ReturningSink"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(plainPlan, "Node Type", "ResultSet"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(plainPlan, "Name", "Upsert"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(plainPlan, "Node Type", "TableFullScan"), 1);
+
+        const auto& plainSimplified = plainPlan.GetMapSafe().at("SimplifiedPlan");
+        auto plainSimplifiedUpsert = FindPlanNodeByKv(plainSimplified, "Node Type", "Upsert");
+        UNIT_ASSERT(plainSimplifiedUpsert.IsDefined());
+        UNIT_ASSERT(plainSimplifiedUpsert.GetMapSafe().contains("Plans"));
+
+        auto returningPlanJson = explain(R"(
+            UPSERT INTO `/Root/ReturningDst` SELECT * FROM `/Root/ReturningSrc` RETURNING *;
+        )");
+
+        const auto& returningPlan = returningPlanJson.GetMapSafe().at("Plan");
+        UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(returningPlanJson, "Node Type", "Sink"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(returningPlanJson, "Node Type", "ReturningSink"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(returningPlanJson, "Name", "Upsert"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(returningPlanJson, "Node Type", "TableFullScan"), 1);
+
+        // The plan must end with a clean ResultSet node whose direct child is the sink stage
+        // (instead of a combined "ResultSet-Sink" node and a stray empty CTE reference).
+        auto resultSet = FindPlanNodeByKv(returningPlan, "Node Type", "ResultSet");
+        UNIT_ASSERT(resultSet.IsDefined());
+        const auto& resultSetPlans = resultSet.GetMapSafe().at("Plans").GetArraySafe();
+        UNIT_ASSERT_VALUES_EQUAL(resultSetPlans.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(resultSetPlans[0].GetMapSafe().at("Node Type").GetStringSafe(), "ReturningSink");
+
+        bool hasEmptyNodeType = false;
+        bool hasCteName = false;
+        std::function<void(const NJson::TJsonValue&)> scan = [&](const NJson::TJsonValue& node) {
+            const auto& map = node.GetMapSafe();
+            if (map.contains("Node Type") && map.at("Node Type").GetStringSafe().empty()) {
+                hasEmptyNodeType = true;
+            }
+            if (map.contains("CTE Name")) {
+                hasCteName = true;
+            }
+            if (map.contains("Plans")) {
+                for (const auto& subplan : map.at("Plans").GetArraySafe()) {
+                    scan(subplan);
+                }
+            }
+        };
+        scan(returningPlan);
+        UNIT_ASSERT(!hasEmptyNodeType);
+        UNIT_ASSERT(!hasCteName);
+
+        // The simplified plan (operator tree) must keep the reads connected under the sink.
+        const auto& simplified = returningPlanJson.GetMapSafe().at("SimplifiedPlan");
+        auto simplifiedUpsert = FindPlanNodeByKv(simplified, "Node Type", "Upsert");
+        UNIT_ASSERT(simplifiedUpsert.IsDefined());
+        UNIT_ASSERT(simplifiedUpsert.GetMapSafe().contains("Plans"));
+
+        session.Close();
+    }
+
+    Y_UNIT_TEST_TWIN(UpdateSecondaryConditional, UseStreamIndex) {
+        TKikimrSettings settings;
         settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(UseStreamIndex);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
@@ -1219,19 +1388,13 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         NJson::ReadJsonTree(result.GetPlan(), &plan, true);
         UNIT_ASSERT(ValidatePlanNodeIds(plan));
 
-        Cerr << plan << Endl;
-
-        auto upsertsConstCount = CountPlanNodesByKv(plan, "Node Type", "Upsert-ConstantExpr");
-        UNIT_ASSERT_VALUES_EQUAL(upsertsConstCount, UseSink ? 0 : 2);
+        NJson::WriteJson(&Cerr, &plan, true);
 
         auto upsertsCount = CountPlanNodesByKv(plan, "Name", "Upsert");
         UNIT_ASSERT_VALUES_EQUAL(upsertsCount, (UseStreamIndex ? 1 : 2));
 
-        auto deletesConstCount = CountPlanNodesByKv(plan, "Node Type", "Delete-ConstantExpr");
-        UNIT_ASSERT_VALUES_EQUAL(deletesConstCount, UseSink ? 0 : 1);
-
         auto deletesCount = CountPlanNodesByKv(plan, "Name", "Delete");
-        UNIT_ASSERT_VALUES_EQUAL(deletesCount, UseSink ? (UseStreamIndex ? 0 : 1) : 1);
+        UNIT_ASSERT_VALUES_EQUAL(deletesCount, (UseStreamIndex ? 0 : 1));
 
         auto fullScansCount = CountPlanNodesByKv(plan, "Node Type", "TableFullScan");
         UNIT_ASSERT_VALUES_EQUAL(fullScansCount, 1);
@@ -1254,9 +1417,10 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
             UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpsert"], 1);
             UNIT_ASSERT_VALUES_EQUAL(counter["MultiErase"], 0);
             UNIT_ASSERT_VALUES_EQUAL(counter["FullScan"], fullScansCount);
+            UNIT_ASSERT_VALUES_EQUAL(counter["Lookup"], 0);
         }
 
-        if (!UseStreamIndex) {
+        {
             const auto& tableInfo = plan.GetMapSafe().at("tables").GetArraySafe()[1].GetMapSafe();
             UNIT_ASSERT_VALUES_EQUAL(tableInfo.at("name"), "/Root/SecondaryKeys/Index/indexImplTable");
 
@@ -1274,12 +1438,8 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         }
     }
 
-    Y_UNIT_TEST_QUAD(UpdateSecondaryConditionalPrimaryKey, UseSink, UseStreamIndex) {
-        if (!UseSink && UseStreamIndex) {
-            return;
-        }
+    Y_UNIT_TEST_TWIN(UpdateSecondaryConditionalPrimaryKey, UseStreamIndex) {
         TKikimrSettings settings;
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(UseStreamIndex);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
@@ -1294,17 +1454,10 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         NJson::TJsonValue plan;
         NJson::ReadJsonTree(result.GetPlan(), &plan, true);
         UNIT_ASSERT(ValidatePlanNodeIds(plan));
-
-        Cerr << plan << Endl;
-
-        auto upsertsConstCount = CountPlanNodesByKv(plan, "Node Type", "Upsert-ConstantExpr");
-        UNIT_ASSERT_VALUES_EQUAL(upsertsConstCount, UseSink ? 0 : 2);
+        NJson::WriteJson(&Cerr, &plan, true);
 
         auto upsertsCount = CountPlanNodesByKv(plan, "Name", "Upsert");
         UNIT_ASSERT_VALUES_EQUAL(upsertsCount, (UseStreamIndex ? 1 : 2));
-
-        auto deletesConstCount = CountPlanNodesByKv(plan, "Node Type", "Delete-ConstantExpr");
-        UNIT_ASSERT_VALUES_EQUAL(deletesConstCount, UseSink ? 0 : 1);
 
         auto deletesCount = CountPlanNodesByKv(plan, "Name", "Delete");
         UNIT_ASSERT_VALUES_EQUAL(deletesCount, (UseStreamIndex ? 0 : 1));
@@ -1331,9 +1484,10 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
             UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpdate"], 0);
             UNIT_ASSERT_VALUES_EQUAL(counter["MultiErase"], 0);
             UNIT_ASSERT_VALUES_EQUAL(counter["Scan"], fullScansCount);
+            UNIT_ASSERT_VALUES_EQUAL(counter["Lookup"], 0);
         }
 
-        if (!UseStreamIndex) {
+        {
             const auto& tableInfo = plan.GetMapSafe().at("tables").GetArraySafe()[1].GetMapSafe();
             UNIT_ASSERT_VALUES_EQUAL(tableInfo.at("name"), "/Root/SecondaryKeys/Index/indexImplTable");
 
@@ -1348,17 +1502,11 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
 
             UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpsert"], 1);
             UNIT_ASSERT_VALUES_EQUAL(counter["MultiErase"], 1);
-        } else {
-            UNIT_ASSERT_VALUES_EQUAL(plan.GetMapSafe().at("tables").GetArraySafe().size(), 1);
         }
     }
 
-    Y_UNIT_TEST_QUAD(UpdateSecondaryConditionalSecondaryKey, UseSink, UseStreamIndex) {
-        if (!UseSink && UseStreamIndex) {
-            return;
-        }
+    Y_UNIT_TEST_TWIN(UpdateSecondaryConditionalSecondaryKey, UseStreamIndex) {
         TKikimrSettings settings;
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(UseStreamIndex);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
@@ -1376,20 +1524,14 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
 
         Cerr << plan << Endl;
 
-        auto upsertsConstCount = CountPlanNodesByKv(plan, "Node Type", "Upsert-ConstantExpr");
-        UNIT_ASSERT_VALUES_EQUAL(upsertsConstCount, UseSink ? 0 : 2);
-
         auto upsertsCount = CountPlanNodesByKv(plan, "Name", "Upsert");
         UNIT_ASSERT_VALUES_EQUAL(upsertsCount, (UseStreamIndex ? 1 : 2));
 
         auto updatesCount = CountPlanNodesByKv(plan, "Name", "Update");
         UNIT_ASSERT_VALUES_EQUAL(updatesCount, 0);
 
-        auto deletesConstCount = CountPlanNodesByKv(plan, "Node Type", "Delete-ConstantExpr");
-        UNIT_ASSERT_VALUES_EQUAL(deletesConstCount, UseSink ? 0 : 1);
-
         auto deletesCount = CountPlanNodesByKv(plan, "Name", "Delete");
-        UNIT_ASSERT_VALUES_EQUAL(deletesCount, UseSink ? (UseStreamIndex ? 0 : 1) : 1);
+        UNIT_ASSERT_VALUES_EQUAL(deletesCount, (UseStreamIndex ? 0 : 1));
 
         auto fullScansCount = CountPlanNodesByKv(plan, "Node Type", "TableRangeScan");
         UNIT_ASSERT_VALUES_EQUAL(fullScansCount, 1);
@@ -1425,23 +1567,17 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
             };
 
             countOperationsByType("reads");
-
             if (!UseStreamIndex) {
                 countOperationsByType("writes");
             }
-
             UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpsert"], UseStreamIndex ? 0 : 1);
             UNIT_ASSERT_VALUES_EQUAL(counter["MultiErase"], UseStreamIndex ? 0 : 1);
             UNIT_ASSERT_VALUES_EQUAL(counter["Scan"], fullScansCount);
         }
     }
 
-    Y_UNIT_TEST_QUAD(UpdateOnSecondary, UseSink, UseStreamIndex) {
-        if (!UseSink && UseStreamIndex) {
-            return;
-        }
+    Y_UNIT_TEST_TWIN(UpdateOnSecondary, UseStreamIndex) {
         TKikimrSettings settings;
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(UseStreamIndex);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
@@ -1456,26 +1592,19 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         NJson::TJsonValue plan;
         NJson::ReadJsonTree(result.GetPlan(), &plan, true);
         UNIT_ASSERT(ValidatePlanNodeIds(plan));
-
-        Cerr << plan << Endl;
-
-        auto upsertsConstCount = CountPlanNodesByKv(plan, "Node Type", "Upsert-ConstantExpr");
-        UNIT_ASSERT_VALUES_EQUAL(upsertsConstCount, UseSink ? 0 : 2);
+        NJson::WriteJson(&Cerr, &plan, true);
 
         auto updatesCount = CountPlanNodesByKv(plan, "Name", "Update");
-        UNIT_ASSERT_VALUES_EQUAL(updatesCount, UseSink ? (UseStreamIndex ? 1 : 0) : 0); // Rows have beed read already, so it's better to use upsert.
+        UNIT_ASSERT_VALUES_EQUAL(updatesCount, 0); // Rows have beed read already, so it's better to use upsert.
 
         auto upsertsCount = CountPlanNodesByKv(plan, "Name", "Upsert");
-        UNIT_ASSERT_VALUES_EQUAL(upsertsCount, UseSink ? (UseStreamIndex ? 0 : 2) : 2);
-
-        auto deletesConstCount = CountPlanNodesByKv(plan, "Node Type", "Delete-ConstantExpr");
-        UNIT_ASSERT_VALUES_EQUAL(deletesConstCount, UseSink ? 0 : 1);
+        UNIT_ASSERT_VALUES_EQUAL(upsertsCount, (UseStreamIndex ? 1 : 2));
 
         auto deletesCount = CountPlanNodesByKv(plan, "Name", "Delete");
-        UNIT_ASSERT_VALUES_EQUAL(deletesCount, UseSink ? (UseStreamIndex ? 0 : 1) : 1);
+        UNIT_ASSERT_VALUES_EQUAL(deletesCount, (UseStreamIndex ? 0 : 1));
 
         auto lookupCount = CountPlanNodesByKv(plan, "Node Type", "TableLookup");
-        UNIT_ASSERT_VALUES_EQUAL(lookupCount, UseSink ? (UseStreamIndex ? 0 : 1) : 1);
+        UNIT_ASSERT_VALUES_EQUAL(lookupCount, (UseStreamIndex ? 0 : 1));
 
         /* check tables section */
         {
@@ -1489,18 +1618,16 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
                 }
             };
 
-            if (!UseStreamIndex) {
-                countOperationsByType("reads");
-            }
+            countOperationsByType("reads");
             countOperationsByType("writes");
 
-            UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpsert"], UseSink ? (UseStreamIndex ? 0 : 1) : 1);
-            UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpdate"], UseSink ? (UseStreamIndex ? 1 : 0) : 0);
+            UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpsert"], 1);
+            UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpdate"], 0);
             UNIT_ASSERT_VALUES_EQUAL(counter["MultiErase"], 0);
-            UNIT_ASSERT_VALUES_EQUAL(counter["Lookup"], lookupCount);
+            UNIT_ASSERT_VALUES_EQUAL(counter["Lookup"], 1);
         }
 
-        if (!UseStreamIndex) {
+        {
             const auto& tableInfo = plan.GetMapSafe().at("tables").GetArraySafe()[1].GetMapSafe();
             UNIT_ASSERT_VALUES_EQUAL(tableInfo.at("name"), "/Root/SecondaryKeys/Index/indexImplTable");
 
@@ -1520,9 +1647,8 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(UpdateOnSecondaryWithoutSecondaryKey, UseSink) {
+    Y_UNIT_TEST(UpdateOnSecondaryWithoutSecondaryKey) {
         TKikimrSettings settings;
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -1539,23 +1665,17 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
 
         Cerr << plan << Endl;
 
-        auto upsertsConstCount = CountPlanNodesByKv(plan, "Node Type", "Upsert-ConstantExpr");
-        UNIT_ASSERT_VALUES_EQUAL(upsertsConstCount, UseSink ? 0 : 1);
-
         auto updatesCount = CountPlanNodesByKv(plan, "Name", "Update");
-        UNIT_ASSERT_VALUES_EQUAL(updatesCount, UseSink ? 1 : 0);
+        UNIT_ASSERT_VALUES_EQUAL(updatesCount, 1);
 
         auto upsertsCount = CountPlanNodesByKv(plan, "Name", "Upsert");
-        UNIT_ASSERT_VALUES_EQUAL(upsertsCount, UseSink ? 0 : 1);
-
-        auto deletesConstCount = CountPlanNodesByKv(plan, "Node Type", "Delete-ConstantExpr");
-        UNIT_ASSERT_VALUES_EQUAL(deletesConstCount, UseSink ? 0 : 0);
+        UNIT_ASSERT_VALUES_EQUAL(upsertsCount, 0);
 
         auto deletesCount = CountPlanNodesByKv(plan, "Name", "Delete");
-        UNIT_ASSERT_VALUES_EQUAL(deletesCount, UseSink ? 0 : 0);
+        UNIT_ASSERT_VALUES_EQUAL(deletesCount, 0);
 
         auto lookupCount = CountPlanNodesByKv(plan, "Node Type", "TableLookup");
-        UNIT_ASSERT_VALUES_EQUAL(lookupCount, UseSink ? 0 : 1);
+        UNIT_ASSERT_VALUES_EQUAL(lookupCount, 0);
 
         /* check tables section */
         {
@@ -1569,18 +1689,280 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
                 }
             };
 
-            if (!UseSink) {
-                countOperationsByType("reads");
-            }
             countOperationsByType("writes");
 
-            UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpsert"], UseSink ? 0 : 1);
-            UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpdate"], UseSink ? 1 : 0);
+            UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpsert"], 0);
+            UNIT_ASSERT_VALUES_EQUAL(counter["MultiUpdate"], 1);
             UNIT_ASSERT_VALUES_EQUAL(counter["MultiErase"], 0);
             UNIT_ASSERT_VALUES_EQUAL(counter["Lookup"], lookupCount);
         }
 
         UNIT_ASSERT_VALUES_EQUAL(plan.GetMapSafe().at("tables").GetArraySafe().size(), 1);
+    }
+
+    Y_UNIT_TEST(ExplainQueryWithUndeclaredParams) {
+        auto kikimr = DefaultKikimrRunner();
+        auto db = kikimr.GetQueryClient();
+
+        auto params = TParamsBuilder()
+            .AddParam("$min_key")
+                .Uint64(10)
+                .Build()
+            .AddParam("$max_key")
+                .Uint64(100)
+                .Build()
+            .Build();
+
+        auto result = db.ExecuteQuery(
+            R"(
+                SELECT * FROM `/Root/KeyValue` WHERE Key >= $min_key AND Key <= $max_key;
+            )",
+            NYdb::NQuery::TTxControl::NoTx(),
+            params,
+            NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)
+        ).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+
+        auto plan = result.GetStats()->GetPlan();
+        UNIT_ASSERT(plan);
+        Cerr << *plan << Endl;
+
+        NJson::TJsonValue planJson;
+        NJson::ReadJsonTree(*plan, &planJson, true);
+        UNIT_ASSERT(ValidatePlanNodeIds(planJson));
+
+        auto range = FindPlanNodeByKv(planJson, "ReadRange", "[\"Key [$min_key, $max_key]\"]");
+        UNIT_ASSERT_C(range.IsDefined(), "Expected ReadRange with parameter references in plan");
+    }
+
+    Y_UNIT_TEST(ExplainUpsertWithUndeclaredParamsNoSideEffects) {
+        auto kikimr = DefaultKikimrRunner();
+        auto db = kikimr.GetQueryClient();
+
+        auto readTable = [&]() {
+            auto result = db.ExecuteQuery(
+                R"(SELECT Key, Value FROM `/Root/KeyValue` ORDER BY Key;)",
+                NYdb::NQuery::TTxControl::BeginTx().CommitTx()
+            ).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+            return FormatResultSetYson(result.GetResultSet(0));
+        };
+
+        auto dataBefore = readTable();
+
+        auto params = TParamsBuilder()
+            .AddParam("$key")
+                .Uint64(999)
+                .Build()
+            .AddParam("$value")
+                .String("ExplainShouldNotInsertThis")
+                .Build()
+            .Build();
+
+        auto explainResult = db.ExecuteQuery(
+            R"(UPSERT INTO `/Root/KeyValue` (Key, Value) VALUES ($key, $value);)",
+            NYdb::NQuery::TTxControl::NoTx(),
+            params,
+            NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)
+        ).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(explainResult.GetStatus(), EStatus::SUCCESS, explainResult.GetIssues().ToString());
+
+        auto plan = explainResult.GetStats()->GetPlan();
+        UNIT_ASSERT(plan);
+        Cerr << *plan << Endl;
+
+        NJson::TJsonValue planJson;
+        NJson::ReadJsonTree(*plan, &planJson, true);
+        UNIT_ASSERT(ValidatePlanNodeIds(planJson));
+
+        auto upsert = FindPlanNodeByKv(planJson, "Name", "Upsert");
+        UNIT_ASSERT_C(upsert.IsDefined(), "Expected Upsert node in explain plan");
+
+        auto dataAfter = readTable();
+        UNIT_ASSERT_VALUES_EQUAL_C(dataBefore, dataAfter,
+            "EXPLAIN should not modify data, but table contents changed");
+    }
+
+    Y_UNIT_TEST(UpsertWithIndex) {
+        TKikimrSettings settings;
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(true);
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        auto tableBuilder = db.GetTableBuilder();
+        tableBuilder
+            .AddNullableColumn("Key", EPrimitiveType::String)
+            .AddNullableColumn("IndexedCol", EPrimitiveType::String)
+            .AddNullableColumn("Value", EPrimitiveType::String);
+        tableBuilder.SetPrimaryKeyColumns(std::vector<std::string>{"Key"});
+        tableBuilder.AddSecondaryIndex("Idx", std::vector<std::string>{"IndexedCol"});
+        auto result = session.CreateTable("/Root/TestTable", tableBuilder.Build()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::SUCCESS);
+
+        auto queryClient = kikimr.GetQueryClient();
+        auto querySession = queryClient.GetSession().GetValueSync().GetSession();
+        auto explainResult = querySession.ExecuteQuery(
+            Q1_(R"(
+                UPSERT INTO `/Root/TestTable` (Key, IndexedCol, Value) VALUES
+                ("k1", "idx1", "val1");
+            )"),
+            NYdb::NQuery::TTxControl::NoTx(),
+            NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)
+        ).ExtractValueSync();
+        UNIT_ASSERT_C(explainResult.IsSuccess(), explainResult.GetIssues().ToString());
+        UNIT_ASSERT(explainResult.GetStats().has_value());
+
+        NJson::TJsonValue plan;
+        NJson::ReadJsonTree(*explainResult.GetStats()->GetPlan(), &plan, true);
+        UNIT_ASSERT(ValidatePlanNodeIds(plan));
+
+        Cerr << WriteJson(plan, /*formatOutput*/ true, /*sortkeys*/ false, /*validateUtf8*/ true) << Endl;
+
+        
+    }
+
+    void UpsertSelectCommonSubexpressionReturningImpl(const std::function<void(const std::string&)>& testQuery) {
+        static const std::vector<std::string> queries = {
+            R"(
+                DECLARE $key AS Int32;
+                
+                $cnt = SELECT COUNT(*)
+                    FROM `/Root/test`
+                    WHERE `col1` = $key;
+
+                SELECT * FROM $cnt;
+
+                $data = SELECT 0 AS `col1`, 0 AS `col2`;
+                
+                UPSERT INTO `/Root/test`
+                    SELECT *
+                    FROM $data
+                    WHERE $cnt = 0
+                    RETURNING `col1`, `col2`;
+            )",
+            R"(
+                DECLARE $key AS Int32;
+                
+                $cnt = SELECT COUNT(*)
+                    FROM `/Root/test`
+                    WHERE `col1` = $key;
+
+                $data = SELECT 0 AS `col1`, 0 AS `col2`;
+                
+                UPSERT INTO `/Root/test`
+                    SELECT *
+                    FROM $data
+                    WHERE $cnt = 0
+                    RETURNING `col1`, `col2`;
+
+                SELECT * FROM $cnt;
+            )",
+            R"(
+                DECLARE $key AS Int32;
+
+                SELECT `col1`, `col2`
+                    FROM `/Root/test`
+                    WHERE `col1` = $key;
+        
+                $cnt = SELECT COUNT(*)
+                    FROM `/Root/test`
+                    WHERE `col1` = $key;
+
+                $data = SELECT 0 AS `col1`, 0 AS `col2`;
+                
+                UPSERT INTO `/Root/test`
+                    SELECT *
+                    FROM $data
+                    WHERE $cnt = 0
+                    RETURNING `col1`, `col2`;
+            )",
+            R"(
+                DECLARE $key AS Int32;
+        
+                $cnt = SELECT COUNT(*)
+                    FROM `/Root/test`
+                    WHERE `col1` = $key;
+
+                $data = SELECT 0 AS `col1`, 0 AS `col2`;
+                
+                UPSERT INTO `/Root/test`
+                    SELECT *
+                    FROM $data
+                    WHERE $cnt = 0
+                    RETURNING `col1`, `col2`;
+
+                SELECT `col1`, `col2`
+                    FROM `/Root/test`
+                    WHERE `col1` = $key;
+            )"
+        };
+
+        for (const auto& query : queries) {
+            testQuery(query);
+        }
+    }
+
+    Y_UNIT_TEST(UpsertSelectCommonSubexpressionReturningTableClient) {
+        TKikimrSettings settings;
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        auto createTable = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/test` (
+                col1 Int32,
+                col2 Int32,
+                PRIMARY KEY (col1)
+            );
+        )").ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(createTable.GetStatus(), EStatus::SUCCESS, createTable.GetIssues().ToString());
+
+        UpsertSelectCommonSubexpressionReturningImpl([&](const std::string& queryText) {
+            auto result = session.ExplainDataQuery(queryText).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+
+            NJson::TJsonValue plan;
+            NJson::ReadJsonTree(result.GetPlan(), &plan, true);
+            UNIT_ASSERT(ValidatePlanNodeIds(plan));
+
+            Cerr << result.GetPlan() << Endl;
+        });
+    }
+
+    Y_UNIT_TEST(UpsertSelectCommonSubexpressionReturningQueryClient) {
+        TKikimrSettings settings;
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        auto createTable = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/test` (
+                col1 Int32,
+                col2 Int32,
+                PRIMARY KEY (col1)
+            );
+        )").ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(createTable.GetStatus(), EStatus::SUCCESS, createTable.GetIssues().ToString());
+
+        auto queryClient = kikimr.GetQueryClient();
+        auto querySession = queryClient.GetSession().GetValueSync().GetSession();
+
+        UpsertSelectCommonSubexpressionReturningImpl([&](const std::string& queryText) {
+            auto result = querySession.ExecuteQuery(
+                queryText,
+                NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)
+            ).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+            UNIT_ASSERT(result.GetStats().has_value());
+
+            NJson::TJsonValue plan;
+            NJson::ReadJsonTree(*result.GetStats()->GetPlan(), &plan, true);
+            UNIT_ASSERT(ValidatePlanNodeIds(plan));
+
+            Cerr << *result.GetStats()->GetPlan() << Endl;
+        });
     }
 }
 

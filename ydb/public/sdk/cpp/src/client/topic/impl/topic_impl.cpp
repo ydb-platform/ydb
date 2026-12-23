@@ -2,8 +2,21 @@
 
 #include "read_session.h"
 #include "write_session.h"
+#include "producer.h"
+
+#include <util/generic/yexception.h>
 
 namespace NYdb::inline Dev::NTopic {
+
+namespace {
+
+void ValidateBatchFlushMessageCount(const TWriteSessionSettings& settings) {
+    if (settings.BatchFlushMessageCount_ > 1 && !IsBatchCodec(settings.Codec_)) {
+        ythrow yexception() << "BatchFlushMessageCount greater than 1 requires a batch codec";
+    }
+}
+
+} // namespace
 
 std::shared_ptr<IReadSession> TTopicClient::TImpl::CreateReadSession(const TReadSessionSettings& settings) {
     std::optional<TReadSessionSettings> maybeSettings;
@@ -23,8 +36,9 @@ std::shared_ptr<IReadSession> TTopicClient::TImpl::CreateReadSession(const TRead
 }
 
 std::shared_ptr<IWriteSession> TTopicClient::TImpl::CreateWriteSession(
-        const TWriteSessionSettings& settings
+        const TWriteSessionSettings& settings, bool closeOnInactivePartition
 ) {
+    ValidateBatchFlushMessageCount(settings);
     std::optional<TWriteSessionSettings> maybeSettings;
     if (!settings.CompressionExecutor_ || !settings.EventHandlers_.HandlersExecutor_) {
         maybeSettings = settings;
@@ -37,7 +51,7 @@ std::shared_ptr<IWriteSession> TTopicClient::TImpl::CreateWriteSession(
         }
     }
     auto session = std::make_shared<TWriteSession>(
-            maybeSettings.value_or(settings), shared_from_this(), Connections_, DbDriverState_
+            maybeSettings.value_or(settings), shared_from_this(), Connections_, DbDriverState_, closeOnInactivePartition
     );
     session->Start(TDuration::Zero());
     return std::move(session);
@@ -46,6 +60,7 @@ std::shared_ptr<IWriteSession> TTopicClient::TImpl::CreateWriteSession(
 std::shared_ptr<ISimpleBlockingWriteSession> TTopicClient::TImpl::CreateSimpleWriteSession(
         const TWriteSessionSettings& settings
 ) {
+    ValidateBatchFlushMessageCount(settings);
     auto alteredSettings = settings;
     {
         std::lock_guard guard(Lock);
@@ -61,7 +76,8 @@ std::shared_ptr<ISimpleBlockingWriteSession> TTopicClient::TImpl::CreateSimpleWr
     return std::move(session);
 }
 
-std::shared_ptr<ISimpleBlockingKeyedWriteSession> TTopicClient::TImpl::CreateSimpleKeyedWriteSession(const TKeyedWriteSessionSettings& settings) {
+std::shared_ptr<IProducer> TTopicClient::TImpl::CreateProducer(const TProducerSettings& settings) {
+    ValidateBatchFlushMessageCount(settings);
     auto alteredSettings = settings;
     {
         std::lock_guard guard(Lock);
@@ -69,31 +85,27 @@ std::shared_ptr<ISimpleBlockingKeyedWriteSession> TTopicClient::TImpl::CreateSim
             alteredSettings.CompressionExecutor(Settings.DefaultCompressionExecutor_);
         }
 
+        bool handlersSet = settings.EventHandlers_.AcksHandler_ ||
+            settings.EventHandlers_.SessionClosedHandler_ ||
+            settings.EventHandlers_.CommonHandler_;
+
         if (!settings.EventHandlers_.HandlersExecutor_) {
-            alteredSettings.EventHandlers_.HandlersExecutor(Settings.DefaultHandlersExecutor_);
+            if (handlersSet) {
+                alteredSettings.EventHandlers_.HandlersExecutor(Settings.DefaultHandlersExecutor_);
+            } else {
+                alteredSettings.EventHandlers_.HandlersExecutor(NTopic::CreateSyncExecutor());
+            }
+        }
+
+        // As we don't support continuation tokens in IProducer interface
+        alteredSettings.EventHandlers_.ReadyToAcceptHandler({});
+
+        if (!settings.EventHandlers_.AcksHandler_) {
+            alteredSettings.EventHandlers_.AcksHandler([&](TWriteSessionEvent::TAcksEvent&) {});
         }
     }
 
-    auto session = std::make_shared<TSimpleBlockingKeyedWriteSession>(
-        alteredSettings, shared_from_this(), Connections_, DbDriverState_
-    );
-    return session;
-}
-
-std::shared_ptr<IKeyedWriteSession> TTopicClient::TImpl::CreateKeyedWriteSession(const TKeyedWriteSessionSettings& settings) {
-    auto alteredSettings = settings;
-    {
-        std::lock_guard guard(Lock);
-        if (!settings.CompressionExecutor_) {
-            alteredSettings.CompressionExecutor(Settings.DefaultCompressionExecutor_);
-        }
-
-        if (!settings.EventHandlers_.HandlersExecutor_) {
-            alteredSettings.EventHandlers_.HandlersExecutor(Settings.DefaultHandlersExecutor_);
-        }
-    }
-
-    return std::make_shared<TKeyedWriteSession>(
+    return std::make_shared<TProducer>(
         alteredSettings, shared_from_this(), Connections_, DbDriverState_
     );
 }

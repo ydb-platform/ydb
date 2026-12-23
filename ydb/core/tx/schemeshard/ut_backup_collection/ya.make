@@ -4,15 +4,16 @@ FORK_SUBTESTS()
 
 SPLIT_FACTOR(2)
 
-IF (SANITIZER_TYPE == "thread" OR WITH_VALGRIND)
+IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
-    TAG(ya:fat)
+    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 ELSE()
     SIZE(MEDIUM)
 ENDIF()
 
 PEERDIR(
     ydb/core/protos
+    ydb/core/testlib/audit_helpers
     ydb/core/tx/schemeshard/ut_helpers
     yql/essentials/sql/pg_dummy
 )

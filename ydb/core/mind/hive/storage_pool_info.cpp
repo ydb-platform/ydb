@@ -1,6 +1,7 @@
 #include "storage_pool_info.h"
 #include "hive_impl.h"
 #include <library/cpp/random_provider/random_provider.h>
+#include <ranges>
 
 namespace NKikimr {
 namespace NHive {
@@ -30,12 +31,20 @@ bool TStoragePoolInfo::ReleaseAllocationUnit(const TLeaderTabletInfo* tablet, ui
     return GetStorageGroup(groupId).ReleaseAllocationUnit(tablet->GetChannel(channel));
 }
 
-void TStoragePoolInfo::UpdateStorageGroup(TStorageGroupId groupId, const TEvControllerSelectGroupsResult::TGroupParameters& groupParameters) {
+void TStoragePoolInfo::UpdateStorageGroup(TStorageGroupId groupId, const TGroupMetrics::TGroupParameters& groupParameters) {
     GetStorageGroup(groupId).UpdateStorageGroup(groupParameters);
 }
 
-void TStoragePoolInfo::DeleteStorageGroup(TStorageGroupId groupId) {
-    Groups.erase(groupId);
+void TStoragePoolInfo::RemoveUnreportedGroup(TStorageGroupId groupId) {
+    auto it = Groups.find(groupId);
+    if (it != Groups.end()) {
+        if (!it->second.Units.empty()) {
+            // BSC omits down groups. Keep the reservations of their live channels.
+            it->second.GroupParameters.Clear();
+            return;
+        }
+        Groups.erase(it);
+    }
 }
 
 template <>
@@ -101,7 +110,7 @@ size_t TStoragePoolInfo::SelectGroup<NKikimrConfig::THiveConfig::HIVE_STORAGE_SE
     return *itGroup;
 }
 
-const TEvControllerSelectGroupsResult::TGroupParameters* TStoragePoolInfo::FindFreeAllocationUnit(std::function<bool(const TStorageGroupInfo&)> filter,
+const TGroupMetrics::TGroupParameters* TStoragePoolInfo::FindFreeAllocationUnit(std::function<bool(const TStorageGroupInfo&)> filter,
                                                                                                   std::function<double(const TStorageGroupInfo*)> calculateUsage) {
     if (Groups.empty()) {
         return nullptr;
@@ -174,8 +183,14 @@ THolder<TEvControllerSelectGroups::TGroupParameters> TStoragePoolInfo::BuildRefr
 }
 
 bool TStoragePoolInfo::AddTabletToWait(TTabletId tabletId) {
-    bool result = TabletsWaiting.empty();
+    bool result = TabletsWaiting.empty() && !(ShrinkRequest);
     TabletsWaiting.emplace_back(tabletId);
+    return result;
+}
+
+bool TStoragePoolInfo::SetShrinkRequest(TEvHive::TEvShrinkStoragePool::TPtr ev) {
+    bool result = TabletsWaiting.empty() && !(ShrinkRequest);
+    ShrinkRequest = std::move(ev);
     return result;
 }
 
@@ -185,17 +200,15 @@ TVector<TTabletId> TStoragePoolInfo::PullWaitingTablets() {
 
 TStoragePoolInfo::TStats TStoragePoolInfo::GetStats() const {
     TStoragePoolInfo::TStats stats = {};
-    if (Groups.empty()) {
+    auto reported = Groups | std::views::values | std::views::filter(&TStorageGroupInfo::IsReported);
+    if (reported.empty()) {
         return stats;
     }
-    using TValue = decltype(Groups)::value_type;
-    auto [minIt, maxIt] = std::minmax_element(Groups.begin(), Groups.end(), [](const TValue& lhs, const TValue& rhs) {
-        return lhs.second.GetUsage() < rhs.second.GetUsage();
-    });
-    stats.MinUsage = minIt->second.GetUsage();
-    stats.MaxUsage = maxIt->second.GetUsage();
-    stats.MinUsageGroupId = minIt->first;
-    stats.MaxUsageGroupId = maxIt->first;
+    auto [minIt, maxIt] = std::ranges::minmax_element(reported, {}, [](const auto& group) { return group.GetUsage(); });
+    stats.MinUsage = (*minIt).GetUsage();
+    stats.MaxUsage = (*maxIt).GetUsage();
+    stats.MinUsageGroupId = (*minIt).Id;
+    stats.MaxUsageGroupId = (*maxIt).Id;
     if (stats.MaxUsage > 0) {
         double minUsageToBalance = Settings->GetMinGroupUsageToBalance();
         double minUsage = std::max(stats.MinUsage, minUsageToBalance);

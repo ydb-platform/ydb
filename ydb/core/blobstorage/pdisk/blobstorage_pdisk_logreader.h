@@ -67,7 +67,7 @@ class TLogReader : public TLogReaderBase {
     TLogPosition OwnerLogStartPosition;
     TLogPosition Position;
     ui64 SizeLimit;
-    THolder<TEvReadLogResult> Result;
+    std::unique_ptr<TEvReadLogResult> Result;
     TLogChunkInfo *ChunkInfo;
 
     const ui32 BufferSizeSectors;
@@ -82,7 +82,6 @@ class TLogReader : public TLogReaderBase {
     ui64 LastNonce;
     ui64 LastDataNonce;
     bool OnEndOfSplice;
-    TPDiskStreamCypher Cypher;
     ui32 OffsetInSector;
     bool SetLastGoodToWritePosition;
     ui32 ChunkIdx;

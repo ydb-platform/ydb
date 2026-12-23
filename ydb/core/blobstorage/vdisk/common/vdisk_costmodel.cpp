@@ -1,5 +1,6 @@
 #include "vdisk_costmodel.h"
 #include <ydb/core/blobstorage/vdisk/common/vdisk_handle_class.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/base/blobstorage_blob.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 
 namespace NKikimr {
@@ -62,25 +63,19 @@ namespace NKikimr {
     {}
 
     TCostModel::TMessageCostEssence::TMessageCostEssence(const TEvBlobStorage::TEvVPatchDiff& ev)
-        : HandleClass(NKikimrBlobStorage::EPutHandleClass::AsyncBlob)
+        : HugeWriteSize(LogoBlobIDFromLogoBlobID(ev.Record.GetPatchedPartBlobId()).BlobSize())
     {
-        // it has range vget subquery for finding parts
-        TLogoBlobID id(LogoBlobIDFromLogoBlobID(ev.Record.GetOriginalPartBlobId()));
-        ReadSizes.push_back(id.BlobSize());
-        PutBufferSizes.push_back(id.BlobSize());
+        ReadSizes.push_back(HugeWriteSize);
     }
 
     TCostModel::TMessageCostEssence::TMessageCostEssence(const TEvBlobStorage::TEvVPatchXorDiff& ev)
-        : HandleClass(NKikimrBlobStorage::EPutHandleClass::AsyncBlob)
-    {
-        PutBufferSizes.push_back(ev.DiffSizeSum());
-    }
+        : HugeWriteSize(ev.DiffSizeSum())
+    {}
 
     TCostModel::TMessageCostEssence::TMessageCostEssence(const TEvBlobStorage::TEvVPut& ev)
         : HandleClass(ev.Record.GetHandleClass())
     {
-        PutBufferSizes.push_back(ev.Record.HasBuffer() ?
-                ev.Record.GetBuffer().size() : ev.GetPayload(0).GetSize());
+        PutBufferSizes.push_back(ev.GetBufferBytes());
     }
 
     TCostModel::TMessageCostEssence::TMessageCostEssence(const TEvBlobStorage::TEvVMultiPut& ev)
@@ -114,6 +109,19 @@ namespace NKikimr {
         , MinHugeBlobInBytes(settings.GetMinHugeBlobInBytes())
         , GType(gType)
     {}
+
+    ui32 TCostModel::GetMinHugeBlobPayloadSize() const {
+        return MinHugeBlobInBytes > TDiskBlob::MaxHeaderSize ? MinHugeBlobInBytes - TDiskBlob::MaxHeaderSize : 0;
+    }
+
+    TCostModel TCostModel::FromReadiness(const NKikimrBlobStorage::TVDiskCostSettings& settings, TBlobStorageGroupType gType) {
+        TCostModel model(settings, gType);
+        // Readiness advertises the payload cutoff. Cost calculations use the size on disk.
+        if (model.MinHugeBlobInBytes) {
+            model.MinHugeBlobInBytes = Min<ui64>(Max<ui32>(), ui64(model.MinHugeBlobInBytes) + TDiskBlob::MaxHeaderSize);
+        }
+        return model;
+    }
 
     void TCostModel::FillInSettings(NKikimrBlobStorage::TVDiskCostSettings &settings) const {
         settings.SetSeekTimeUs(SeekTimeUs);
@@ -179,7 +187,7 @@ namespace NKikimr {
     ui64 TCostModel::GetCost(const TEvBlobStorage::TEvVPut &ev, bool *logPutInternalQueue) const {
         const auto &record = ev.Record;
         const NKikimrBlobStorage::EPutHandleClass handleClass = record.GetHandleClass();
-        const ui64 bufSize = record.HasBuffer() ? record.GetBuffer().size() : ev.GetPayload(0).GetSize();
+        const ui64 bufSize = ev.GetBufferBytes();
 
         NPriPut::EHandleType handleType = NPriPut::HandleType(MinHugeBlobInBytes, handleClass, bufSize);
         if (handleType == NPriPut::Log) {
@@ -260,6 +268,9 @@ namespace NKikimr {
         }
         if (essence.SmallWriteSize != -1) {
             cost += SmallWriteCost(essence.SmallWriteSize);
+        }
+        if (essence.HugeWriteSize != -1) {
+            cost += HugeWriteCost(essence.HugeWriteSize);
         }
         if (essence.MovedPatchBlobSize != -1) {
             cost += MovedPatchCostBySize(essence.MovedPatchBlobSize);

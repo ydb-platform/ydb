@@ -15,6 +15,7 @@ PEERDIR(
     library/cpp/containers/ring_buffer
     ydb/core/base
     ydb/core/kesus/tablet
+    ydb/core/quoter/public
     ydb/core/tx/scheme_cache
     ydb/core/util
     yql/essentials/public/issue
@@ -29,4 +30,6 @@ RECURSE(
 
 RECURSE_FOR_TESTS(
     ut
+    ut_manual
+    ut_memory
 )

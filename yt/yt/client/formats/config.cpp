@@ -344,18 +344,12 @@ void TSkiffFormatConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("skiff_schema_registry", &TThis::SkiffSchemaRegistry)
         .Default();
+    registrar.Parameter("avro_schema_registry", &TThis::AvroSchemaRegistry)
+        .Default();
     registrar.Parameter("table_skiff_schemas", &TThis::TableSkiffSchemas);
 
     registrar.Parameter("override_intermediate_table_schema", &TThis::OverrideIntermediateTableSchema)
         .Default();
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-void TYamlFormatConfig::Register(TRegistrar registrar)
-{
-    registrar.Parameter("write_uint_tag", &TThis::WriteUintTag)
-        .Default(false);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -366,6 +360,16 @@ void TArrowFormatConfig::Register(TRegistrar registrar)
         .Default(false);
     registrar.Parameter("enable_complex_types", &TThis::EnableComplexTypes)
         .Default(false);
+    registrar.Parameter("use_columnar_batch", &TThis::UseColumnarBatch)
+        .Default(false);
+
+    registrar.Postprocessor([] (TThis* config) {
+        if (config->UseColumnarBatch && config->EnableComplexTypes) {
+            THROW_ERROR_EXCEPTION(
+                "Arrow format options \"use_columnar_batch\" and "
+                "\"enable_complex_types\" cannot be combined");
+        }
+    });
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -376,6 +380,8 @@ void TBlobFormatConfig::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("data_column_name", &TThis::DataColumnName)
         .Default();
+    registrar.Parameter("enable_part_index", &TThis::EnablePartIndex)
+        .Default(true);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -11,6 +11,10 @@ PEERDIR(
 
 END()
 
+RECURSE(
+    table_checksums
+)
+
 RECURSE_FOR_TESTS(
     tests
 )

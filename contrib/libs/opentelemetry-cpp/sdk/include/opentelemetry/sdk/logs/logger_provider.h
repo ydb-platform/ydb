@@ -13,15 +13,13 @@
 #include "opentelemetry/logs/logger_provider.h"
 #include "opentelemetry/nostd/shared_ptr.h"
 #include "opentelemetry/nostd/string_view.h"
+#include "opentelemetry/sdk/instrumentationscope/scope_configurator.h"
 #include "opentelemetry/sdk/logs/logger.h"
+#include "opentelemetry/sdk/logs/logger_config.h"
 #include "opentelemetry/sdk/logs/logger_context.h"
 #include "opentelemetry/sdk/logs/processor.h"
 #include "opentelemetry/sdk/resource/resource.h"
 #include "opentelemetry/version.h"
-
-// Define the maximum number of loggers that are allowed to be registered to the loggerprovider.
-// TODO: Add link to logging spec once this is added to it
-#define MAX_LOGGER_COUNT 100
 
 OPENTELEMETRY_BEGIN_NAMESPACE
 namespace sdk
@@ -36,6 +34,8 @@ public:
    * @param processor The log record processor for this logger provider. This must
    * not be a nullptr.
    * @param resource  The resources for this logger provider.
+   * @param logger_configurator The scope configurator used to determine the configs for loggers
+   * created using this logger provider.
    */
   explicit LoggerProvider(
       std::unique_ptr<LogRecordProcessor> &&processor,
@@ -45,7 +45,7 @@ public:
           std::make_unique<instrumentationscope::ScopeConfigurator<LoggerConfig>>(
               instrumentationscope::ScopeConfigurator<LoggerConfig>::Builder(
                   LoggerConfig::Default())
-                  .Build())) noexcept;
+                  .Build()));
 
   /**
    * Initialize a new logger provider.
@@ -62,19 +62,24 @@ public:
           std::make_unique<instrumentationscope::ScopeConfigurator<LoggerConfig>>(
               instrumentationscope::ScopeConfigurator<LoggerConfig>::Builder(
                   LoggerConfig::Default())
-                  .Build())) noexcept;
+                  .Build()));
 
   /**
    * Initialize a new logger provider. A processor must later be assigned
    * to this logger provider via the AddProcessor() method.
    */
-  explicit LoggerProvider() noexcept;
+  explicit LoggerProvider();
 
   /**
    * Initialize a new logger provider with a specified context
    * @param context The owned logger configuration/pipeline for this provider.
    */
-  explicit LoggerProvider(std::unique_ptr<LoggerContext> context) noexcept;
+  explicit LoggerProvider(std::unique_ptr<LoggerContext> context);
+
+  LoggerProvider(const LoggerProvider &)            = delete;
+  LoggerProvider(LoggerProvider &&)                 = delete;
+  LoggerProvider &operator=(const LoggerProvider &) = delete;
+  LoggerProvider &operator=(LoggerProvider &&)      = delete;
 
   ~LoggerProvider() override;
 
@@ -84,15 +89,16 @@ public:
    * Creates a logger with the given name, and returns a shared pointer to it.
    * If a logger with that name already exists, return a shared pointer to it
    * @param logger_name The name of the logger to be created.
-   * @param library_name The version of the library.
-   * @param library_version The version of the library.
+   * @param name The name of the library.
+   * @param version The version of the library.
    * @param schema_url The schema URL.
+   * @param attributes The attributes to be associated with the logger.
    */
   nostd::shared_ptr<opentelemetry::logs::Logger> GetLogger(
       nostd::string_view logger_name,
-      nostd::string_view library_name,
-      nostd::string_view library_version = "",
-      nostd::string_view schema_url      = "",
+      nostd::string_view name,
+      nostd::string_view version    = "",
+      nostd::string_view schema_url = "",
       const opentelemetry::common::KeyValueIterable &attributes =
           opentelemetry::common::NoopKeyValueIterable()) noexcept override;
 
@@ -102,6 +108,20 @@ public:
    * This must not be a nullptr.
    */
   void AddProcessor(std::unique_ptr<LogRecordProcessor> processor) noexcept;
+
+  /**
+   * Update the LoggerConfigurator for this provider. Updates the LoggerConfig for all existing
+   * loggers.
+   *
+   * @param logger_configurator The new configurator.
+   *
+   * @note Calling LoggerProvider::GetLogger from within the
+   * ScopeConfigurator<LoggerConfig>::ComputeConfig function (as a scope_matcher callback set with
+   * ScopeConfigurator<LoggerConfig>::AddCondition) is not supported and will result in a deadlock.
+   */
+  void UpdateLoggerConfigurator(
+      std::unique_ptr<instrumentationscope::ScopeConfigurator<LoggerConfig>>
+          logger_configurator) noexcept;
 
   /**
    * Obtain the resource associated with this logger provider.
@@ -124,6 +144,11 @@ private:
   std::vector<std::shared_ptr<opentelemetry::sdk::logs::Logger>> loggers_;
   std::shared_ptr<LoggerContext> context_;
   std::mutex lock_;
+  // Allocated during provider construction so GetLogger can return it without allocating.
+  nostd::shared_ptr<opentelemetry::logs::Logger> noop_logger_;
+  // Cleared on the first GetLogger construction failure. Later uncached GetLogger
+  // calls return the preallocated noop without retrying construction.
+  bool initialized_{false};
 };
 }  // namespace logs
 }  // namespace sdk

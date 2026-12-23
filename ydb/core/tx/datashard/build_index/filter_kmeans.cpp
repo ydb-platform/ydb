@@ -6,7 +6,6 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/counters.h>
-#include <ydb/core/kqp/common/kqp_types.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 
 #include <ydb/core/tx/tx_proxy/proxy.h>
@@ -18,6 +17,8 @@
 
 #include <util/generic/algorithm.h>
 #include <util/string/builder.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BUILD_INDEX
 
 namespace NKikimr::NDataShard {
 using namespace NKMeans;
@@ -58,7 +59,7 @@ using namespace NKMeans;
  *   - Selected rows are copied to the output table
  */
 
-class TFilterKMeansScan: public TActor<TFilterKMeansScan>, public IActorExceptionHandler, public NTable::IScan {
+class TFilterKMeansScan: public NActors::TActorWithExceptionHandler<TActor<TFilterKMeansScan>>, public NTable::IScan {
 protected:
     using EState = NKikimrTxDataShard::EKMeansState;
 
@@ -81,21 +82,35 @@ protected:
     const ui32 OverlapClusters = 0;
     const double OverlapRatio = 0;
     bool OutForeign = false;
-    NTable::TPos DistancePos = 0;
-    NTable::TPos DataPos = 0;
+    std::optional<size_t> ForeignPos;
 
-    TSerializedCellVec FirstIndexKey;
-    TSerializedCellVec LastIndexKey;
-    TVector<TSerializedCellVec> FirstKeyRows;
-    TVector<TSerializedCellVec> LastKeyRows;
-    TVector<TSerializedCellVec> LastRows;
-    ui32 KeyColumnCount = 0;
+    struct TCandidate {
+        TCell Parent;
+        TCell Distance;
+        TCell Foreign;
+        size_t DataIndex;
+    };
+
+    struct TKeyGroup {
+        TSerializedCellVec Key;
+        TVector<TOwnedCellVec> Data;
+        THashMap<TConstArrayRef<TCell>, size_t, TCellVectorsHash, TCellVectorsEquals> DataIndices;
+        TVector<TCandidate> Candidates;
+    };
+
+    TKeyGroup FirstKeyRows;
+    TKeyGroup LastKeyRows;
+    TKeyGroup CurrentRows;
+    TKeyGroup PendingRows;
+    TVector<std::pair<TClusterId, double>> PendingOrder;
+    size_t PendingPos = 0;
 
     ui32 RetryCount = 0;
 
     const TIndexBuildScanSettings ScanSettings;
     bool SkipFirstKey = false;
     bool SkipLastKey = false;
+    const bool AcceptCompactBorders;
 
     TTags ScanTags;
 
@@ -115,7 +130,7 @@ public:
     TFilterKMeansScan(ui64 tabletId, const TUserTable& table,
         const NKikimrTxDataShard::TEvFilterKMeansRequest& request,
         const TActorId& responseActorId, TAutoPtr<TEvDataShard::TEvFilterKMeansResponse>&& response)
-        : TActor(&TThis::StateWork)
+        : TActorWithExceptionHandler(&TThis::StateWork)
         , UploadState(request.GetUpload())
         , TabletId(tabletId)
         , BuildId(request.GetId())
@@ -125,16 +140,17 @@ public:
         , ScanSettings(request.GetScanSettings())
         , SkipFirstKey(request.GetSkipFirstKey())
         , SkipLastKey(request.GetSkipLastKey())
+        , AcceptCompactBorders(request.GetAcceptCompactBorders())
         , ResponseActorId(responseActorId)
         , Response(std::move(response))
     {
-        LOG_I("Create " << Debug());
+        YDB_LOG_INFO("Scan actor created",
+            {"debug", Debug()});
 
         OutForeign = (request.GetUpload() == NKikimrTxDataShard::UPLOAD_BUILD_TO_BUILD);
 
         TTags scanTags;
         scanTags.push_back(UINT32_MAX); // Distance column will be put here
-        DataPos = 1;
 
         auto outputTypes = std::make_shared<NTxProxy::TUploadTypes>();
         Ydb::Type type;
@@ -145,7 +161,6 @@ public:
 
         for (const auto& it : table.Columns) {
             if (it.second.IsKey) {
-                KeyColumnCount++;
                 if (it.second.Name != NTableIndex::NKMeans::ParentColumn) {
                     NScheme::ProtoFromTypeInfo(it.second.Type, type);
                     outputTypes->emplace_back(it.second.Name, type);
@@ -159,10 +174,10 @@ public:
             } else if (it.second.Name == NTableIndex::NKMeans::DistanceColumn) {
                 // The only special column we need is __ydb_distance
                 scanTags[0] = it.first;
-                DistancePos = 0;
             } else if (it.second.Name == NTableIndex::NKMeans::IsForeignColumn) {
                 // __ydb_foreign is copied to data, but only in BUILD_TO_BUILD mode
                 if (OutForeign) {
+                    ForeignPos = scanTags.size() - 1;
                     scanTags.push_back(it.first);
                     NScheme::ProtoFromTypeInfo(it.second.Type, type);
                     outputTypes->emplace_back(it.second.Name, type);
@@ -183,7 +198,8 @@ public:
     TInitialState Prepare(IDriver* driver, TIntrusiveConstPtr<TScheme>) final
     {
         TActivationContext::AsActorContext().RegisterWithSameMailbox(this);
-        LOG_I("Prepare " << Debug());
+        YDB_LOG_INFO("Scan actor prepared",
+            {"debug", Debug()});
 
         Driver = driver;
         Uploader.SetOwner(SelfId());
@@ -204,19 +220,23 @@ public:
         record.MutableMeteringStats()->SetReadBytes(ReadBytes);
         record.MutableMeteringStats()->SetCpuTimeUs(Driver->GetTotalCpuTimeUs());
 
-        for (auto& row: FirstKeyRows) {
-            record.AddFirstKeyRows(TSerializedCellVec::Serialize(row.GetCells()));
-        }
-        for (auto& row: LastKeyRows) {
-            record.AddLastKeyRows(TSerializedCellVec::Serialize(row.GetCells()));
-        }
-
         Uploader.Finish(record, status);
 
-        if (Response->Record.GetStatus() == NKikimrIndexBuilder::DONE) {
-            LOG_N("Done " << Debug() << " " << ToShortDebugString(Response->Record));
+        if (record.GetStatus() == NKikimrIndexBuilder::DONE) {
+            if (AcceptCompactBorders) {
+                SerializeCompactBorder(FirstKeyRows, record);
+                SerializeCompactBorder(LastKeyRows, record);
+            } else {
+                SerializeBorder(FirstKeyRows, record.MutableFirstKeyRows());
+                SerializeBorder(LastKeyRows, record.MutableLastKeyRows());
+            }
+            YDB_LOG_NOTICE("Scan completed successfully",
+                {"debug", Debug()},
+                {"responseRecord", ToShortDebugString(Response->Record)});
         } else {
-            LOG_E("Failed " << Debug() << " " << ToShortDebugString(Response->Record));
+            YDB_LOG_ERROR("Scan failed",
+                {"debug", Debug()},
+                {"responseRecord", ToShortDebugString(Response->Record)});
         }
         Send(ResponseActorId, Response.Release());
 
@@ -241,13 +261,16 @@ public:
 
     EScan PageFault() final
     {
-        LOG_T("PageFault " << Debug());
+        YDB_LOG_TRACE("Page fault",
+            {"debug", Debug()});
         return EScan::Feed;
     }
 
     EScan Seek(TLead& lead, ui64 seq) final
     {
-        LOG_T("Seek " << seq << " " << Debug());
+        YDB_LOG_TRACE("Seek",
+            {"seekSequence", seq},
+            {"debug", Debug()});
 
         if (IsExhausted) {
             return Uploader.CanFinish()
@@ -262,27 +285,25 @@ public:
 
     EScan Feed(TArrayRef<const TCell> key, const TRow& row) final
     {
-        // LOG_T("Feed " << Debug());
-
         ++ReadRows;
         ReadBytes += CountRowCellBytes(key, *row);
 
         Feed(key, *row);
 
-        return Uploader.ShouldWaitUpload() ? EScan::Sleep : EScan::Feed;
+        return !PendingOrder.empty() || Uploader.ShouldWaitUpload() ? EScan::Sleep : EScan::Feed;
     }
 
     EScan Exhausted() final
     {
-        LOG_T("Exhausted " << Debug());
+        YDB_LOG_TRACE("Scan range exhausted",
+            {"debug", Debug()});
 
         IsExhausted = true;
-        if (LastIndexKey) {
+        if (!CurrentRows.Candidates.empty()) {
             FinishKey(true);
         }
 
-        // call Seek to wait uploads
-        return EScan::Reset;
+        return PendingOrder.empty() ? EScan::Reset : EScan::Sleep;
     }
 
 protected:
@@ -292,22 +313,26 @@ protected:
             HFunc(TEvTxUserProxy::TEvUploadRowsResponse, Handle);
             CFunc(TEvents::TSystem::Wakeup, HandleWakeup);
             default:
-                LOG_E("StateWork unexpected event type: " << ev->GetTypeRewrite()
-                    << " event: " << ev->ToString() << " " << Debug());
+                YDB_LOG_ERROR("Unexpected event in scan actor",
+                    {"eventType", ev->GetTypeRewrite()},
+                    {"eventDetails", ev->ToString()},
+                    {"debug", Debug()});
         }
     }
 
     void HandleWakeup(const NActors::TActorContext& /*ctx*/)
     {
-        LOG_D("Retry upload " << Debug());
+        YDB_LOG_DEBUG("Retrying row upload",
+            {"debug", Debug()});
 
         Uploader.RetryUpload();
     }
 
     void Handle(TEvTxUserProxy::TEvUploadRowsResponse::TPtr& ev, const TActorContext& ctx)
     {
-        LOG_D("Handle TEvUploadRowsResponse " << Debug()
-            << " ev->Sender: " << ev->Sender.ToString());
+        YDB_LOG_DEBUG("Received row upload response",
+            {"debug", Debug()},
+            {"senderActorId", ev->Sender});
 
         if (!Driver) {
             return;
@@ -316,17 +341,23 @@ protected:
         Uploader.Handle(ev);
 
         if (Uploader.GetUploadStatus().IsSuccess()) {
-            Driver->Touch(EScan::Feed);
+            if (WritePendingRows() && !Uploader.ShouldWaitUpload()) {
+                Driver->Touch(EScan::Feed);
+            }
             return;
         }
 
         if (auto retryAfter = Uploader.GetRetryAfter(); retryAfter) {
-            LOG_N("Got retriable error, " << Debug() << " " << Uploader.GetUploadStatus().ToString());
+            YDB_LOG_NOTICE("Row upload failed with retriable error",
+                {"debug", Debug()},
+                {"uploadStatus", Uploader.GetUploadStatus()});
             ctx.Schedule(*retryAfter, new TEvents::TEvWakeup());
             return;
         }
 
-        LOG_N("Got error, abort scan, " << Debug() << " " << Uploader.GetUploadStatus().ToString());
+        YDB_LOG_NOTICE("Row upload failed, aborting scan",
+            {"debug", Debug()},
+            {"uploadStatus", Uploader.GetUploadStatus()});
 
         Driver->Touch(EScan::Final);
     }
@@ -339,52 +370,139 @@ protected:
 
     void Feed(TArrayRef<const TCell> key, TArrayRef<const TCell> row)
     {
-        TVector<TCell> fullRow(key.begin(), key.end());
-        fullRow.insert(fullRow.end(), row.begin(), row.end());
-        auto pk = key.Slice(0, key.size()-1);
+        const auto pk = key.Slice(0, key.size() - 1);
         if (SkipFirstKey) {
-            if (!FirstIndexKey) {
-                FirstIndexKey = TSerializedCellVec(pk);
-                FirstKeyRows.push_back(TSerializedCellVec(fullRow));
+            if (FirstKeyRows.Candidates.empty() || TCellVectorsEquals{}(pk, FirstKeyRows.Key.GetCells())) {
+                AddCandidate(FirstKeyRows, pk, key.back(), row);
                 return;
             }
-            if (TCellVectorsEquals{}(pk, FirstIndexKey.GetCells())) {
-                FirstKeyRows.push_back(TSerializedCellVec(fullRow));
-                return;
-            } else {
-                // first key skipping is finished
-                SkipFirstKey = false;
-                FirstIndexKey = {};
-            }
+            SkipFirstKey = false;
         }
-        if (LastIndexKey && !TCellVectorsEquals{}(pk, LastIndexKey.GetCells())) {
+        if (!CurrentRows.Candidates.empty() && !TCellVectorsEquals{}(pk, CurrentRows.Key.GetCells())) {
             FinishKey(false);
         }
-        if (!LastIndexKey) {
-            LastIndexKey = TSerializedCellVec(pk);
+        AddCandidate(CurrentRows, pk, key.back(), row);
+    }
+
+    void AddCandidate(TKeyGroup& group, TConstArrayRef<TCell> pk, TCell parent, TConstArrayRef<TCell> row)
+    {
+        if (group.Candidates.empty()) {
+            group.Key = TSerializedCellVec(pk);
         }
-        LastRows.push_back(TSerializedCellVec(fullRow));
+        const auto values = row.Slice(1);
+        TVector<TCell> data(values.begin(), values.end());
+        TCell foreign;
+        if (ForeignPos) {
+            foreign = data.at(*ForeignPos);
+            data.erase(data.begin() + *ForeignPos);
+        }
+
+        // Postings for the same source key normally carry identical values.
+        // Keep the per-posting cells separate and share the repeated payload.
+        size_t dataIndex;
+        if (!group.Data.empty() && TCellVectorsEquals{}(data, group.Data.back())) {
+            dataIndex = group.Data.size() - 1;
+        } else if (const auto* existing = group.DataIndices.FindPtr(data)) {
+            dataIndex = *existing;
+        } else {
+            dataIndex = group.Data.size();
+            group.Data.emplace_back(data);
+            // TOwnedCellVec keeps its cell buffer stable as the vector grows.
+            group.DataIndices.emplace(group.Data.back(), dataIndex);
+        }
+        group.Candidates.push_back({parent, row.front(), foreign, dataIndex});
     }
 
     void FinishKey(bool last)
     {
         if (last && SkipLastKey) {
-            LastKeyRows = std::move(LastRows);
-        } else if (LastRows.size() > 0) {
-            NKikimr::NKMeans::FilterOverlapRows(LastRows, KeyColumnCount+DistancePos, OverlapClusters, OverlapRatio);
-            TVector<TCell> pk(KeyColumnCount);
-            for (auto& row: LastRows) {
-                const auto& cells = row.GetCells();
-                auto origKey = cells.Slice(0, KeyColumnCount);
-                pk[0] = origKey.at(KeyColumnCount-1);
-                for (size_t i = 0; i < KeyColumnCount-1; i++) {
-                    pk[i+1] = origKey.at(i);
-                }
-                OutputBuf->AddRow(pk, cells.Slice(KeyColumnCount+DataPos), origKey);
+            LastKeyRows = std::exchange(CurrentRows, {});
+            return;
+        }
+        Y_DEBUG_ABORT_UNLESS(PendingOrder.empty());
+        PendingRows = std::exchange(CurrentRows, {});
+        PendingOrder.reserve(PendingRows.Candidates.size());
+        for (size_t i = 0; i < PendingRows.Candidates.size(); ++i) {
+            PendingOrder.emplace_back(i, PendingRows.Candidates[i].Distance.AsValue<double>());
+        }
+        NKikimr::NKMeans::FilterOverlapRows(PendingOrder, OverlapClusters, OverlapRatio);
+        WritePendingRows();
+    }
+
+    bool WritePendingRows()
+    {
+        if (PendingOrder.empty()) {
+            return true;
+        }
+
+        const auto key = PendingRows.Key.GetCells();
+        TVector<TCell> pk(1, TCell{});
+        pk.insert(pk.end(), key.begin(), key.end());
+        TVector<TCell> data;
+        while (PendingPos < PendingOrder.size()) {
+            const auto& row = PendingRows.Candidates[PendingOrder[PendingPos].first];
+            pk[0] = row.Parent;
+            data.clear();
+            AppendData(PendingRows, row, data);
+            if (TryAddUploadRow(*OutputBuf, ScanSettings, pk, data)) {
+                ++PendingPos;
+            } else if (!Uploader.TryFlushRows(*OutputBuf)) {
+                return false;
             }
         }
-        LastIndexKey = {};
-        LastRows.clear();
+        PendingRows = {};
+        PendingOrder.clear();
+        PendingPos = 0;
+        return true;
+    }
+
+    void AppendData(const TKeyGroup& group, const TCandidate& row, TVector<TCell>& cells) const
+    {
+        const auto& data = group.Data[row.DataIndex];
+        const size_t start = cells.size();
+        cells.insert(cells.end(), data.begin(), data.end());
+        if (ForeignPos) {
+            cells.insert(cells.begin() + start + *ForeignPos, row.Foreign);
+        }
+    }
+
+    void SerializeBorder(const TKeyGroup& group, google::protobuf::RepeatedPtrField<TProtoStringType>* rows) const
+    {
+        if (group.Candidates.empty()) {
+            return;
+        }
+        const auto key = group.Key.GetCells();
+        TVector<TCell> cells(key.begin(), key.end());
+        for (const auto& row : group.Candidates) {
+            cells.resize(key.size());
+            cells.push_back(row.Parent);
+            cells.push_back(row.Distance);
+            AppendData(group, row, cells);
+            *rows->Add() = TSerializedCellVec::Serialize(cells);
+        }
+    }
+
+    static void SerializeCompactBorder(const TKeyGroup& group, NKikimrTxDataShard::TEvFilterKMeansResponse& record)
+    {
+        if (group.Candidates.empty()) {
+            return;
+        }
+        auto& border = *record.AddCompactBorders();
+        border.SetSourceKey(group.Key.GetBuffer());
+        for (const auto& data : group.Data) {
+            *border.AddPayloads() = TSerializedCellVec::Serialize(data);
+        }
+        for (const auto& row : group.Candidates) {
+            auto& candidate = *border.AddCandidates();
+            candidate.SetParent(row.Parent.AsValue<ui64>());
+            if (!row.Distance.IsNull()) {
+                candidate.SetDistance(row.Distance.AsValue<double>());
+            }
+            if (!row.Foreign.IsNull()) {
+                candidate.SetForeign(row.Foreign.AsValue<bool>());
+            }
+            candidate.SetPayloadIndex(row.DataIndex);
+        }
     }
 };
 
@@ -395,6 +513,8 @@ public:
         , Ev(std::move(ev))
     {
     }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext&, const TActorContext& ctx) final
     {
@@ -428,9 +548,10 @@ void TDataShard::HandleSafe(TEvDataShard::TEvFilterKMeansRequest::TPtr& ev, cons
         auto response = MakeHolder<TEvDataShard::TEvFilterKMeansResponse>();
         FillScanResponseCommonFields(*response, id, TabletID(), seqNo);
 
-        LOG_N("Starting TFilterKMeansScan TabletId: " << TabletID()
-            << " " << request.ShortDebugString()
-            << " row version " << rowVersion);
+        YDB_LOG_NOTICE("Starting filter K-means scan",
+            {"tabletId", TabletID()},
+            {"request", request.ShortDebugString()},
+            {"rowVersion", rowVersion});
 
         // Note: it's very unlikely that we have volatile txs before this snapshot
         if (VolatileTxManager.HasVolatileTxsAtSnapshot(rowVersion)) {
@@ -446,9 +567,10 @@ void TDataShard::HandleSafe(TEvDataShard::TEvFilterKMeansRequest::TPtr& ev, cons
         };
         auto trySendBadRequest = [&] {
             if (response->Record.GetStatus() == NKikimrIndexBuilder::EBuildStatus::BAD_REQUEST) {
-                LOG_E("Rejecting TFilterKMeansScan bad request TabletId: " << TabletID()
-                    << " " << request.ShortDebugString()
-                    << " with response " << ToShortDebugString(response->Record));
+                YDB_LOG_ERROR("Rejecting invalid filter K-means scan request",
+                    {"tabletId", TabletID()},
+                    {"request", request.ShortDebugString()},
+                    {"responseRecord", ToShortDebugString(response->Record)});
                 ctx.Send(ev->Sender, std::move(response));
                 return true;
             } else {
@@ -460,7 +582,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvFilterKMeansRequest::TPtr& ev, cons
         if (request.GetTabletId() != TabletID()) {
             badRequest(TStringBuilder() << "Wrong shard " << request.GetTabletId() << " this is " << TabletID());
         }
-        if (!IsStateActive()) {
+        if (!IsStateActive() || IsUserTableWriteBlocked()) {
             badRequest(TStringBuilder() << "Shard " << TabletID() << " is " << State << " and not ready for requests");
         }
         const auto pathId = TPathId::FromProto(request.GetPathId());
@@ -514,3 +636,6 @@ void TDataShard::HandleSafe(TEvDataShard::TEvFilterKMeansRequest::TPtr& ev, cons
 }
 
 }
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

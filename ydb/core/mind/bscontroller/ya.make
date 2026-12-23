@@ -1,11 +1,20 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
+    blob_checker.cpp
+    blob_checker_actors.cpp
+    blob_checker_events.cpp
+    blob_checker_planner.cpp
     bsc.cpp
     bsc.h
     bsc_audit.h
     bsc_audit.cpp
+    backup_credentials.cpp
     bridge.cpp
+    bridge_sync_counters.h
+    bridge_storage.cpp
+    bridge_storage.h
+    cleanup_stale_storage_entries.cpp
     cluster_balancing.cpp
     cmds_box.cpp
     cmds_bridge.cpp
@@ -18,10 +27,14 @@ SRCS(
     config.cpp
     config_fit_groups.cpp
     config_fit_pdisks.cpp
+    config_v2_enable.cpp
     config.h
     console_interaction.h
     console_interaction.cpp
+    database_space.cpp
+    database_space.h
     ddisk.cpp
+    ddisk_info.cpp
     defs.h
     diff.h
     disk_metrics.cpp
@@ -35,6 +48,7 @@ SRCS(
     group_mapper.cpp
     group_mapper.h
     group_metrics_exchange.cpp
+    group_state.cpp
     impl.h
     indir.h
     init_scheme.cpp
@@ -46,6 +60,7 @@ SRCS(
     mood.h
     mv_object_map.h
     node_report.cpp
+    pile_overrides.cpp
     propose_group_key.cpp
     register_node.cpp
     request_controller_info.cpp
@@ -64,6 +79,7 @@ SRCS(
     sys_view.cpp
     sys_view.h
     table_merger.h
+    types.cpp
     types.h
     update_group_latencies.cpp
     update_last_seen_ready.cpp
@@ -82,6 +98,7 @@ PEERDIR(
     ydb/core/blobstorage/base
     ydb/core/blobstorage/groupinfo
     ydb/core/blobstorage/nodewarden
+    ydb/core/blobstorage/syncer
     ydb/core/blob_depot
     ydb/core/engine/minikql
     ydb/core/protos

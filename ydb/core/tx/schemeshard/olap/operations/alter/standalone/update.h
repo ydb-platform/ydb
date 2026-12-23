@@ -3,6 +3,7 @@
 #include <ydb/core/tx/schemeshard/olap/operations/alter/abstract/update.h>
 #include <ydb/core/tx/schemeshard/olap/operations/alter/common/update.h>
 #include <ydb/core/tx/schemeshard/olap/schema/update.h>
+#include <ydb/core/tx/schemeshard/olap/statistics/update.h>
 #include <ydb/core/tx/schemeshard/olap/ttl/update.h>
 
 namespace NKikimr::NSchemeShard::NOlap::NAlter {
@@ -10,10 +11,12 @@ namespace NKikimr::NSchemeShard::NOlap::NAlter {
 class TStandaloneSchemaUpdate: public TColumnTableUpdate {
 private:
     using TBase = ISSEntityUpdate;
-    std::optional<TOlapSchemaUpdate> AlterSchema;
-    std::optional<TOlapTTLUpdate> AlterTTL;
+    bool UpdateSchema = false;
+    bool UpdateTTL = false;
     std::shared_ptr<TStandaloneTable> TargetStandalone;
     virtual TConclusionStatus DoInitializeImpl(const TUpdateInitializationContext& context) override;
+    virtual TConclusionStatus DoRestoreImpl(
+        const TUpdateRestoreContext& context, const TColumnTableInfo::TPtr& alterData) override;
 
     virtual std::shared_ptr<TColumnTableInfo> GetTargetTableInfo() const override {
         return TargetStandalone->GetTableInfoPtrVerified();
@@ -24,6 +27,10 @@ private:
     }
 
     virtual std::set<ui64> DoGetShardIds() const override {
+        if (!UpdateSchema && !UpdateTTL) {
+            // Statistics-only alter: SchemeShard-local state change, no shard schema transaction.
+            return {};
+        }
         return TargetStandalone->GetTableInfoVerified().GetShardIdsSet();
     }
 
@@ -43,10 +50,10 @@ private:
     }
 
     void FillToShardTx(NKikimrTxColumnShard::TAlterTable& shardAlter) const {
-        if (AlterSchema) {
+        if (UpdateSchema) {
             *shardAlter.MutableSchema() = TargetStandalone->GetTableSchemaProto();
         }
-        if (AlterTTL) {
+        if (UpdateTTL) {
             *shardAlter.MutableTtlSettings() = TargetStandalone->GetTableTTLProto();
         }
     }

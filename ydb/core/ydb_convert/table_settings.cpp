@@ -2,7 +2,10 @@
 #include "table_description.h"
 #include "table_settings.h"
 
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/follower_group.pb.h>
+#include <ydb/core/protos/kqp.pb.h>
+#include <ydb/core/protos/table_metrics_settings.pb.h>
 
 #include <ydb/library/conclusion/status.h>
 
@@ -29,6 +32,34 @@ namespace {
             return proto.partition_at_keys().split_points().size() + 1;
         default:
             return defaultMinPartitions;
+        }
+    }
+
+    bool ConvertDetailedMetricsLevel(Ydb::Table::MetricsSettings::MetricsLevel level,
+        NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel& out,
+        Ydb::StatusIds::StatusCode& code, TString& error)
+    {
+        switch (level) {
+        case Ydb::Table::MetricsSettings::METRICS_LEVEL_UNSPECIFIED:
+        case Ydb::Table::MetricsSettings::METRICS_LEVEL_DATABASE:
+            // This internal value disables detailed metrics only, preserving
+            // ordinary database metrics and overriding the database default.
+            out = NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelDisabled;
+            return true;
+        case Ydb::Table::MetricsSettings::METRICS_LEVEL_TABLE:
+            out = NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelTable;
+            return true;
+        case Ydb::Table::MetricsSettings::METRICS_LEVEL_PARTITION:
+            out = NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelPartition;
+            return true;
+        case Ydb::Table::MetricsSettings::METRICS_LEVEL_DISABLED:
+            code = Ydb::StatusIds::BAD_REQUEST;
+            error = "DISABLED metrics level is not supported; use DATABASE to disable detailed metrics";
+            return false;
+        default:
+            code = Ydb::StatusIds::BAD_REQUEST;
+            error = TStringBuilder() << "Unknown metrics level: " << static_cast<int>(level);
+            return false;
         }
     }
 }
@@ -237,6 +268,14 @@ bool FillCreateTableSettingsDesc(NKikimrSchemeOp::TTableDescription& tableDesc,
         }
     }
 
+    if (proto.has_metrics_settings()) {
+        NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel level;
+        if (!ConvertDetailedMetricsLevel(proto.metrics_settings().metrics_level(), level, code, error)) {
+            return false;
+        }
+        tableDesc.MutableDetailedMetricsSettings()->MutableConfigured()->SetMetricsLevel(level);
+    }
+
     tableDesc.SetTemporary(proto.Gettemporary());
 
     return true;
@@ -288,14 +327,21 @@ bool FillCreateTableSettingsDesc(NKikimrSchemeOp::TColumnTableDescription& table
         error = "Storage settings are not supported";
         return false;
     }
-    
+
+    if (proto.has_metrics_settings()) {
+        code = Ydb::StatusIds::BAD_REQUEST;
+        error = "Metrics settings are not supported";
+        return false;
+    }
+
     tableDesc.SetTemporary(proto.temporary());
 
     return true;
 }
 
-bool FillAlterTableSettingsDesc(NKikimrSchemeOp::TTableDescription& tableDesc,
-    const Ydb::Table::AlterTableRequest& proto,
+template <typename TRequest>
+static bool FillAlterTableSettingsDescImpl(NKikimrSchemeOp::TTableDescription& tableDesc,
+    const TRequest& proto,
     Ydb::StatusIds::StatusCode& code, TString& error, bool changed)
 {
     bool hadPartitionConfig = tableDesc.HasPartitionConfig();
@@ -441,6 +487,18 @@ bool FillAlterTableSettingsDesc(NKikimrSchemeOp::TTableDescription& tableDesc,
         tableDesc.MutableTTLSettings()->MutableDisabled();
     }
 
+    if (proto.has_set_metrics_settings()) {
+        NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel level;
+        if (!ConvertDetailedMetricsLevel(proto.set_metrics_settings().metrics_level(), level, code, error)) {
+            return false;
+        }
+        tableDesc.MutableDetailedMetricsSettings()->MutableConfigured()->SetMetricsLevel(level);
+        changed = true;
+    } else if (proto.has_drop_metrics_settings()) {
+        tableDesc.MutableDetailedMetricsSettings()->MutableNotConfigured();
+        changed = true;
+    }
+
     if (!changed && !hadPartitionConfig) {
         tableDesc.ClearPartitionConfig();
     }
@@ -448,13 +506,26 @@ bool FillAlterTableSettingsDesc(NKikimrSchemeOp::TTableDescription& tableDesc,
     return true;
 }
 
+bool FillAlterTableSettingsDesc(NKikimrSchemeOp::TTableDescription& tableDesc,
+    const Ydb::Table::AlterTableRequest& proto,
+    Ydb::StatusIds::StatusCode& code, TString& error, bool changed)
+{
+    return FillAlterTableSettingsDescImpl(tableDesc, proto, code, error, changed);
+}
+
+bool FillAlterTableSettingsDesc(NKikimrSchemeOp::TTableDescription& tableDesc,
+    const NKikimrKqp::TKqpAlterTableRequest& proto,
+    Ydb::StatusIds::StatusCode& code, TString& error, bool changed)
+{
+    return FillAlterTableSettingsDescImpl(tableDesc, proto, code, error, changed);
+}
+
 bool FillIndexTablePartitioning(
     std::vector<NKikimrSchemeOp::TTableDescription>& indexImplTableDescriptions,
     const Ydb::Table::TableIndex& index,
     Ydb::StatusIds::StatusCode& code, TString& error
 ) {
-    auto fillIndexPartitioning = [&](const Ydb::Table::GlobalIndexSettings& settings, std::vector<NKikimrSchemeOp::TTableDescription>& indexImplTableDescriptions) {
-        auto& indexImplTableDescription = indexImplTableDescriptions.emplace_back();
+    auto fillIndexPartitioning = [&](const Ydb::Table::GlobalIndexSettings& settings, NKikimrSchemeOp::TTableDescription& indexImplTableDescription) {
         auto& partitionConfig = *indexImplTableDescription.MutablePartitionConfig();
 
         if (settings.has_partitioning_settings()) {
@@ -496,49 +567,79 @@ bool FillIndexTablePartitioning(
 
     switch (index.type_case()) {
     case Ydb::Table::TableIndex::kGlobalIndex:
-        if (!fillIndexPartitioning(index.global_index().settings(), indexImplTableDescriptions)) {
+        indexImplTableDescriptions.resize(1);
+        if (!fillIndexPartitioning(index.global_index().settings(), indexImplTableDescriptions[0])) {
             return false;
         }
         break;
 
     case Ydb::Table::TableIndex::kGlobalAsyncIndex:
-        if (!fillIndexPartitioning(index.global_async_index().settings(), indexImplTableDescriptions)) {
+        indexImplTableDescriptions.resize(1);
+        if (!fillIndexPartitioning(index.global_async_index().settings(), indexImplTableDescriptions[0])) {
             return false;
         }
         break;
 
     case Ydb::Table::TableIndex::kGlobalUniqueIndex:
-        if (!fillIndexPartitioning(index.global_unique_index().settings(), indexImplTableDescriptions)) {
+        indexImplTableDescriptions.resize(1);
+        if (!fillIndexPartitioning(index.global_unique_index().settings(), indexImplTableDescriptions[0])) {
             return false;
         }
         break;
 
-    case Ydb::Table::TableIndex::kGlobalVectorKmeansTreeIndex: {
-        if (!fillIndexPartitioning(index.global_vector_kmeans_tree_index().level_table_settings(), indexImplTableDescriptions)) {
-            return false;
-        }
-        if (!fillIndexPartitioning(index.global_vector_kmeans_tree_index().posting_table_settings(), indexImplTableDescriptions)) {
-            return false;
-        }
+    case Ydb::Table::TableIndex::kGlobalVectorKmeansTreeIndex:
+    case Ydb::Table::TableIndex::kGlobalHnswIndex: {
+        const auto& vectorIndex = index.type_case() == Ydb::Table::TableIndex::kGlobalHnswIndex
+            ? index.global_hnsw_index()
+            : index.global_vector_kmeans_tree_index();
         const bool prefixVectorIndex = index.index_columns().size() > 1;
+        indexImplTableDescriptions.resize(prefixVectorIndex ? 3 : 2);
+        if (!fillIndexPartitioning(vectorIndex.level_table_settings(), indexImplTableDescriptions[NTableIndex::NKMeans::LevelTablePosition])) {
+            return false;
+        }
+        if (!fillIndexPartitioning(vectorIndex.posting_table_settings(), indexImplTableDescriptions[NTableIndex::NKMeans::PostingTablePosition])) {
+            return false;
+        }
         if (prefixVectorIndex) {
-            if (!fillIndexPartitioning(index.global_vector_kmeans_tree_index().prefix_table_settings(), indexImplTableDescriptions)) {
+            if (!fillIndexPartitioning(vectorIndex.prefix_table_settings(), indexImplTableDescriptions[NTableIndex::NKMeans::PrefixTablePosition])) {
                 return false;
             }
         }
         break;
     }
-
     case Ydb::Table::TableIndex::kGlobalFulltextPlainIndex:
-        if (!fillIndexPartitioning(index.global_fulltext_plain_index().settings(), indexImplTableDescriptions)) {
+        indexImplTableDescriptions.resize(1);
+        if (!fillIndexPartitioning(index.global_fulltext_plain_index().settings(), indexImplTableDescriptions[0])) {
             return false;
         }
         break;
 
     case Ydb::Table::TableIndex::kGlobalFulltextRelevanceIndex:
-        if (!fillIndexPartitioning(index.global_fulltext_relevance_index().settings(), indexImplTableDescriptions)) {
+        indexImplTableDescriptions.resize(4);
+        if (!fillIndexPartitioning(index.global_fulltext_relevance_index().dict_table_settings(), indexImplTableDescriptions[NTableIndex::NFulltext::DictTablePosition])) {
             return false;
         }
+        if (!fillIndexPartitioning(index.global_fulltext_relevance_index().docs_table_settings(), indexImplTableDescriptions[NTableIndex::NFulltext::DocsTablePosition])) {
+            return false;
+        }
+        if (!fillIndexPartitioning(index.global_fulltext_relevance_index().stats_table_settings(), indexImplTableDescriptions[NTableIndex::NFulltext::StatsTablePosition])) {
+            return false;
+        }
+        if (!fillIndexPartitioning(index.global_fulltext_relevance_index().posting_table_settings(), indexImplTableDescriptions[NTableIndex::NFulltext::PostingTablePosition])) {
+            return false;
+        }
+        break;
+
+    case Ydb::Table::TableIndex::kGlobalJsonIndex:
+        indexImplTableDescriptions.resize(1);
+        if (!fillIndexPartitioning(index.global_json_index().settings(), indexImplTableDescriptions[0])) {
+            return false;
+        }
+        break;
+
+    case Ydb::Table::TableIndex::kLocalBloomFilterIndex:
+    case Ydb::Table::TableIndex::kLocalBloomNgramFilterIndex:
+    case Ydb::Table::TableIndex::kLocalMinMaxIndex:
         break;
 
     case Ydb::Table::TableIndex::TYPE_NOT_SET:
@@ -629,11 +730,17 @@ bool FillPublicTtlSettingsImpl(Ydb::Table::TtlSettings& out, const TTtl& in, Ydb
             }
 
             switch (inTier.GetActionCase()) {
+            case NKikimrSchemeOp::TTTLSettings::TTier::ActionCase::kMoveToTier:
+                return bad_request("MoveToTier is not supported by the public TTL API");
             case NKikimrSchemeOp::TTTLSettings::TTier::ActionCase::kDelete:
                 outTier.mutable_delete_();
                 break;
             case NKikimrSchemeOp::TTTLSettings::TTier::ActionCase::kEvictToExternalStorage:
                 outTier.mutable_evict_to_external_storage()->set_storage(inTier.GetEvictToExternalStorage().GetStorage());
+                if (inTier.GetEvictToExternalStorage().HasObjectKeyPrefix()) {
+                    outTier.mutable_evict_to_external_storage()->set_object_key_prefix(inTier.GetEvictToExternalStorage().GetObjectKeyPrefix());
+                }
+
                 break;
             case NKikimrSchemeOp::TTTLSettings::TTier::ActionCase::ACTION_NOT_SET:
                 return bad_request("Undefined tier action");
@@ -760,6 +867,10 @@ bool FillSchemeTtlSettingsImpl(TTtl& out, const Ydb::Table::TtlSettings& in, Ydb
                         break;
                     case Ydb::Table::TtlTier::kEvictToExternalStorage:
                         outTier->MutableEvictToExternalStorage()->SetStorage(inTier.evict_to_external_storage().storage());
+                        if (inTier.evict_to_external_storage().has_object_key_prefix()) {
+                            outTier->MutableEvictToExternalStorage()->SetObjectKeyPrefix(inTier.evict_to_external_storage().object_key_prefix());
+                        }
+
                         break;
                     case Ydb::Table::TtlTier::ACTION_NOT_SET:
                         return bad_request("Tier action is undefined");

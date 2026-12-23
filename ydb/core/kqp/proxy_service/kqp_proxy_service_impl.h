@@ -1,20 +1,22 @@
 #pragma once
 
+#include <ydb/core/kqp/tracing/kqp_query_rendering.h>
+
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/kqp/common/kqp.h>
-#include <ydb/core/kqp/common/events/workload_service.h>
+#include <ydb/core/kqp/common/simple/current_query_stats.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
-#include <ydb/core/kqp/gateway/behaviour/resource_pool_classifier/fetcher.h>
-#include <ydb/core/kqp/rm_service/kqp_rm_service.h>
-#include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
-#include <ydb/core/protos/feature_flags.pb.h>
+#include <ydb/services/workload_manager/events.h>
+#include <ydb/services/workload_manager/session_updater.h>
 #include <ydb/core/protos/kqp.pb.h>
-#include <ydb/core/protos/workload_manager_config.pb.h>
 
 #include <ydb/library/actors/core/actorid.h>
 
 #include <util/datetime/base.h>
+#include <limits>
+
+#include <util/generic/overloaded.h>
 
 namespace NKikimr::NKqp {
 
@@ -27,6 +29,9 @@ struct TKqpProxyRequest {
     ui32 EventType;
     TString SessionId;
     TKqpDbCountersPtr DbCounters;
+    NWilson::TSpan Span;
+    NWilson::TSpan RedirectSpan;
+    bool QueryDispatched = false;
 
     TKqpProxyRequest(const TActorId& sender, ui64 senderCookie, const TString& traceId,
         ui32 eventType)
@@ -63,6 +68,10 @@ public:
         return PendingRequests.FindPtr(requestId);
     }
 
+    TKqpProxyRequest* FindPtr(ui64 requestId) {
+        return PendingRequests.FindPtr(requestId);
+    }
+
     void SetSessionId(ui64 requestId, const TString& sessionId, TKqpDbCountersPtr dbCounters) {
         TKqpProxyRequest* ptr = PendingRequests.FindPtr(requestId);
         ptr->SetSessionId(sessionId, dbCounters);
@@ -71,6 +80,96 @@ public:
     void Erase(ui64 requestId) {
         PendingRequests.erase(requestId);
     }
+};
+
+class TWmSessionUpdater final : public NWorkloadManager::ISessionUpdater {
+public:
+    using EState = NWorkloadManager::ISessionUpdater::EState;
+
+    void SetRequestState(EState state, TInstant timestamp) override {
+        const ui64 ts = timestamp.MicroSeconds();
+
+        if (state == EState::PENDING || state == EState::DELAYED) {
+            EnterTimeUs.store(ts, std::memory_order_release);
+        } else if (state == EState::EXITED) {
+            ExitTimeUs.store(ts, std::memory_order_release);
+        }
+
+        const auto previousState = State.exchange(state, std::memory_order_acq_rel);
+
+        if (state == EState::PENDING || state == EState::DELAYED || state == EState::EXITED ||
+            (state == EState::NONE && NWorkloadManager::IsWmStateQueued(previousState))) {
+            TActorId observer;
+            ui64 observerCookie;
+            TPoolContext context;
+            {
+                TGuard<TAdaptiveLock> guard(ContextLock_);
+                observer = StateObserver_;
+                observerCookie = StateObserverCookie_;
+                context = Context_;
+            }
+            if (observer) {
+                NActors::TActivationContext::Send(new NActors::IEventHandle(observer, {},
+                    new NWorkloadManager::TEvWmStateChanged(state, std::move(context.PoolId), std::move(context.ClassifiedBy)),
+                    0, observerCookie));
+            }
+        }
+    }
+
+    void SetStateObserver(TActorId observer, ui64 cookie) {
+        TGuard<TAdaptiveLock> guard(ContextLock_);
+        StateObserver_ = observer;
+        StateObserverCookie_ = cookie;
+    }
+
+    void SetPoolContext(TPoolContext context) override {
+        TGuard<TAdaptiveLock> guard(ContextLock_);
+        Context_ = std::move(context);
+    }
+
+    EState GetState() const override {
+        return State.load(std::memory_order_acquire);
+    }
+
+    TInstant GetEnterTime() const {
+        return TInstant::MicroSeconds(EnterTimeUs.load(std::memory_order_acquire));
+    }
+
+    TInstant GetExitTime() const {
+        return TInstant::MicroSeconds(ExitTimeUs.load(std::memory_order_acquire));
+    }
+
+    TPoolContext GetPoolContext() const {
+        TGuard<TAdaptiveLock> guard(ContextLock_);
+        return Context_;
+    }
+
+    TString GetClassifiedBy() const override {
+        TGuard<TAdaptiveLock> guard(ContextLock_);
+        return Context_.ClassifiedBy;
+    }
+
+    void Clean() {
+        EnterTimeUs.store(0, std::memory_order_release);
+        ExitTimeUs.store(0, std::memory_order_release);
+        {
+            TGuard<TAdaptiveLock> guard(ContextLock_);
+            Context_ = {};
+            StateObserver_ = {};
+            StateObserverCookie_ = 0;
+        }
+        State.store(EState::NONE, std::memory_order_release);
+    }
+
+private:
+    std::atomic<EState> State{EState::NONE};
+    std::atomic<ui64> EnterTimeUs{0};
+    std::atomic<ui64> ExitTimeUs{0};
+
+    mutable TAdaptiveLock ContextLock_;
+    TPoolContext Context_;
+    TActorId StateObserver_;
+    ui64 StateObserverCookie_ = 0;
 };
 
 template<typename TValue>
@@ -98,9 +197,13 @@ struct TKqpSessionInfo {
     std::list<TKqpSessionInfo*>::iterator IdlePos;
     TNodeId AttachedNodeId;
     TActorId AttachedRpcId;
-    bool PgWire;
     TString QueryText;
+    TString TraceId;
+    ui64 QueryRequestId = 0;
+    std::optional<TCurrentQueryStats::TPublishedSnapshot> CurrentQueryStats;
+    ui64 CurrentQueryStatsSequenceNo = 0;
     TString ClientApplicationName;
+    // Set when the session is created; not the identity of a later query.
     TString ClientSID;
     TString ClientHost;
     TString UserAgent;
@@ -110,9 +213,11 @@ struct TKqpSessionInfo {
     TInstant SessionStartedAt;
     TInstant StateChangeAt;
     TInstant QueryStartAt;
+    std::shared_ptr<TWmSessionUpdater> WmState;
 
     ESessionState State = ESessionState::IDLE;
     bool Closing = false;
+    TString TerminationReason;
 
     struct TFieldsMap {
         ui64 bitmap = 0;
@@ -132,7 +237,7 @@ struct TKqpSessionInfo {
 
     TKqpSessionInfo(const TString& sessionId, const TActorId& workerId,
         const TString& database, TKqpDbCountersPtr dbCounters, std::vector<i32>&& pos,
-        NActors::TMonotonic idleTimeout, std::list<TKqpSessionInfo*>::iterator idlePos, bool pgWire,
+        NActors::TMonotonic idleTimeout, std::list<TKqpSessionInfo*>::iterator idlePos,
         TInstant sessionStartedAt)
         : SessionId(sessionId)
         , WorkerId(workerId)
@@ -143,8 +248,8 @@ struct TKqpSessionInfo {
         , IdleTimeout(std::move(idleTimeout))
         , IdlePos(idlePos)
         , AttachedNodeId(0)
-        , PgWire(pgWire)
         , SessionStartedAt(std::move(sessionStartedAt))
+        , WmState(std::make_shared<TWmSessionUpdater>())
     {
     }
 
@@ -176,26 +281,38 @@ public:
         return actors.insert(sessionInfo).second;
     }
 
-    void AttachQueryText(const TKqpSessionInfo* sessionInfo, const TString& queryText) {
+    void BeginQuery(const TKqpSessionInfo* sessionInfo, const TString& queryText, const TString& traceId, ui64 requestId) {
+        const_cast<TKqpSessionInfo*>(sessionInfo)->QueryRequestId = requestId;
+        const_cast<TKqpSessionInfo*>(sessionInfo)->CurrentQueryStats.reset();
+        const_cast<TKqpSessionInfo*>(sessionInfo)->CurrentQueryStatsSequenceNo = 0;
         const_cast<TKqpSessionInfo*>(sessionInfo)->QueryText = queryText;
+        const_cast<TKqpSessionInfo*>(sessionInfo)->TraceId = traceId;
         const_cast<TKqpSessionInfo*>(sessionInfo)->QueryCount++;
         const_cast<TKqpSessionInfo*>(sessionInfo)->State = TKqpSessionInfo::EXECUTING;
         auto curNow = TInstant::Now();
         const_cast<TKqpSessionInfo*>(sessionInfo)->QueryStartAt = curNow;
         const_cast<TKqpSessionInfo*>(sessionInfo)->StateChangeAt = curNow;
+        // EndQuery detached the previous updater; reuse the fresh idle state.
     }
 
-    void DetachQueryText(const TKqpSessionInfo* sessionInfo) {
+    void EndQuery(const TKqpSessionInfo* sessionInfo) {
+        const_cast<TKqpSessionInfo*>(sessionInfo)->QueryRequestId = 0;
+        const_cast<TKqpSessionInfo*>(sessionInfo)->CurrentQueryStats.reset();
         const_cast<TKqpSessionInfo*>(sessionInfo)->QueryText = TString();
+        const_cast<TKqpSessionInfo*>(sessionInfo)->TraceId = TString();
         const_cast<TKqpSessionInfo*>(sessionInfo)->State = TKqpSessionInfo::IDLE;
         auto curNow = TInstant::Now();
         const_cast<TKqpSessionInfo*>(sessionInfo)->QueryStartAt = TInstant::Zero();
         const_cast<TKqpSessionInfo*>(sessionInfo)->StateChangeAt = curNow;
+        // Admission callbacks can outlive the proxy's timeout response. Never
+        // reuse their updater for another query, even if the session is IDLE.
+        sessionInfo->WmState->SetStateObserver({}, 0);
+        const_cast<TKqpSessionInfo*>(sessionInfo)->WmState = std::make_shared<TWmSessionUpdater>();
     }
 
     TKqpSessionInfo* Create(const TString& sessionId, const TActorId& workerId,
         const TString& database, TKqpDbCountersPtr dbCounters, bool supportsBalancing,
-        TDuration idleDuration, bool pgWire = false)
+        TDuration idleDuration)
     {
         std::vector<i32> pos(2, -1);
         pos[0] = ReadySessions[0].size();
@@ -210,7 +327,7 @@ public:
         auto startedAt = TInstant::Now();
         auto result = LocalSessions.emplace(sessionId,
             TKqpSessionInfo(sessionId, workerId, database, dbCounters, std::move(pos),
-                sessionStartedAt + idleDuration, IdleSessions.end(), pgWire, startedAt));
+                sessionStartedAt + idleDuration, IdleSessions.end(), startedAt));
         OrderedSessions.emplace(std::make_pair(database, sessionId), &result.first->second);
         SessionsCountPerDatabase[database]++;
         Y_ABORT_UNLESS(result.second, "Duplicate session id!");
@@ -253,12 +370,15 @@ public:
         info->Closing = true;
     }
 
-    void StartIdleCheck(const TKqpSessionInfo* sessionInfo, const TDuration idleDuration) {
-        if (!sessionInfo) {
-            return;
-        }
+    void SetSessionTerminating(const TKqpSessionInfo* sessionInfo, const TString& reason) {
+        TKqpSessionInfo* info = const_cast<TKqpSessionInfo*>(sessionInfo);
+        info->Closing = true;
+        info->TerminationReason = reason;
+        StopIdleCheck(sessionInfo);
+    }
 
-        if (sessionInfo->PgWire) {
+    void StartIdleCheck(const TKqpSessionInfo* sessionInfo, const TDuration idleDuration) {
+        if (!sessionInfo || !sessionInfo->TerminationReason.empty()) {
             return;
         }
 
@@ -274,10 +394,6 @@ public:
 
     void StopIdleCheck(const TKqpSessionInfo* sessionInfo) {
         if (!sessionInfo) {
-            return;
-        }
-
-        if (sessionInfo->PgWire) {
             return;
         }
 
@@ -379,6 +495,11 @@ public:
         return LocalSessions.FindPtr(sessionId);
     }
 
+    const TKqpSessionInfo* FindPtr(const TActorId& workerId) const {
+        const auto* sessionId = TargetIdIndex.FindPtr(workerId);
+        return sessionId ? FindPtr(*sessionId) : nullptr;
+    }
+
     const THashSet<const TKqpSessionInfo*>& FindSessions(const TNodeId& nodeId) const {
         auto it = AttachedNodesIndex.find(nodeId);
         if (it == AttachedNodesIndex.end()) {
@@ -386,17 +507,6 @@ public:
             return empty;
         }
         return it->second;
-    }
-
-    std::pair<TNodeId, TActorId> Erase(const TActorId& targetId) {
-        auto result = std::make_pair<TNodeId, TActorId>(0, TActorId());
-
-        auto it = TargetIdIndex.find(targetId);
-        if (it != TargetIdIndex.end()){
-            result = Erase(it->second);
-        }
-
-        return result;
     }
 
     template<typename TCb>
@@ -424,238 +534,6 @@ private:
             }
         }
     }
-};
-
-class TResourcePoolsCache {
-    struct TClassifierInfo {
-        const std::optional<TString> MemberName;
-        const TString PoolId;
-        const i64 Rank;
-
-        TClassifierInfo(const NResourcePool::TClassifierSettings& classifierSettings)
-            : MemberName(classifierSettings.MemberName)
-            , PoolId(classifierSettings.ResourcePool)
-            , Rank(classifierSettings.Rank)
-        {}
-    };
-
-    struct TDatabaseInfo {
-        std::unordered_map<TString, TResourcePoolClassifierConfig> ResourcePoolsClassifiers = {};  // Classifier name to config
-        std::map<i64, TClassifierInfo> RankToClassifierInfo = {};  // Classifier rank to config
-        std::unordered_map<TString, std::pair<TString, i64>> UserToResourcePool = {};  // UserSID to (resource pool, classifier rank)
-        bool Serverless = false;
-    };
-
-    struct TPoolInfo {
-        NResourcePool::TPoolSettings Config;
-        std::optional<NACLib::TSecurityObject> SecurityObject;
-        bool Expired = false;
-    };
-
-public:
-    bool ResourcePoolsEnabled(const TString& databaseId) const {
-        if (!EnableResourcePools) {
-            return false;
-        }
-
-        if (EnableResourcePoolsOnServerless) {
-            return true;
-        }
-
-        const auto databaseInfo = GetDatabaseInfo(databaseId);
-        return !databaseInfo || !databaseInfo->Serverless;
-    }
-
-    TString GetPoolId(const TString& databaseId, const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, TActorContext actorContext) {
-        TString resultPoolId;
-        i64 resultRank;
-
-        const bool isSystemUser = userToken && userToken->IsSystemUser();
-        TDatabaseInfo& databaseInfo = *GetOrCreateDatabaseInfo(databaseId);
-
-        if (!isSystemUser) {
-            auto userSID = userToken ? userToken->GetUserSID() : NACLib::TSID();
-            std::tie(resultPoolId, resultRank) = GetPoolIdFromClassifiers(databaseId, userSID, databaseInfo, userToken, actorContext);
-        }
-
-        // System user maybe just default unspecified user like "user@system", so if there are group sids then check them first.
-        // TODO: explicitly distinguish "no user but has group" vs "real system user".
-        for (const auto& groupSID : userToken->GetGroupSIDs()) {
-            const auto& [poolId, rank] = GetPoolIdFromClassifiers(databaseId, groupSID, databaseInfo, userToken, actorContext);
-            if (poolId && (resultPoolId.empty() || resultRank > rank)) {
-                resultPoolId = poolId;
-                resultRank = rank;
-            }
-        }
-
-        // System user by default always goes to the default pool.
-        if (isSystemUser && resultPoolId.empty()) {
-            return NResourcePool::DEFAULT_POOL_ID;
-        }
-
-        return resultPoolId ? resultPoolId : NResourcePool::DEFAULT_POOL_ID;
-    }
-
-    std::optional<TPoolInfo> GetPoolInfo(const TString& databaseId, const TString& poolId, TActorContext actorContext) const {
-        auto it = PoolsCache.find(GetPoolKey(databaseId, poolId));
-        if (it == PoolsCache.end()) {
-            Y_ASSERT(!poolId.empty());
-
-            actorContext.Send(MakeKqpSchedulerServiceId(actorContext.SelfID.NodeId()), new NScheduler::TEvAddPool(databaseId, poolId));
-            actorContext.Send(MakeKqpWorkloadServiceId(actorContext.SelfID.NodeId()), new NWorkload::TEvSubscribeOnPoolChanges(databaseId, poolId));
-            return std::nullopt;
-        }
-        return it->second;
-    }
-
-    void UpdateConfig(const NKikimrConfig::TFeatureFlags& featureFlags, const NKikimrConfig::TWorkloadManagerConfig& workloadManagerConfig, TActorContext actorContext) {
-        EnableResourcePools = featureFlags.GetEnableResourcePools() || workloadManagerConfig.GetEnabled();
-        EnableResourcePoolsOnServerless = featureFlags.GetEnableResourcePoolsOnServerless() || workloadManagerConfig.GetEnabled();
-        UpdateResourcePoolClassifiersSubscription(actorContext);
-    }
-
-    void UpdateDatabaseInfo(const TString& databaseId, bool serverless) {
-        GetOrCreateDatabaseInfo(databaseId)->Serverless = serverless;
-    }
-
-    void UpdatePoolInfo(const TString& databaseId, const TString& poolId, const std::optional<NResourcePool::TPoolSettings>& config, const std::optional<NACLib::TSecurityObject>& securityObject, TActorContext actorContext) {
-        bool clearClassifierCache = false;
-
-        const TString& poolKey = GetPoolKey(databaseId, poolId);
-        if (!config) {
-            auto it = PoolsCache.find(poolKey);
-            if (it == PoolsCache.end()) {
-                return;
-            }
-            if (it->second.Expired) {
-                // Pool was dropped
-                clearClassifierCache = true;
-                PoolsCache.erase(it);
-            } else {
-                // Refresh pool subscription
-                it->second.Expired = true;
-                actorContext.Send(MakeKqpWorkloadServiceId(actorContext.SelfID.NodeId()), new NWorkload::TEvSubscribeOnPoolChanges(databaseId, poolId));
-            }
-        } else {
-            auto& poolInfo = PoolsCache[poolKey];
-            clearClassifierCache = poolInfo.SecurityObject != securityObject;
-            poolInfo.Config = *config;
-            poolInfo.SecurityObject = securityObject;
-            poolInfo.Expired = false;
-        }
-
-        if (clearClassifierCache) {
-            GetOrCreateDatabaseInfo(databaseId)->UserToResourcePool.clear();
-        }
-    }
-
-    void UpdateResourcePoolClassifiersInfo(const TResourcePoolClassifierSnapshot* snapsot, TActorContext actorContext) {
-        auto resourcePoolClassifierConfigs = snapsot->GetResourcePoolClassifierConfigs();
-        for (auto& [databaseId, databaseInfo] : DatabasesCache) {
-            auto it = resourcePoolClassifierConfigs.find(databaseId);
-            if (it != resourcePoolClassifierConfigs.end()) {
-                UpdateDatabaseResourcePoolClassifiers(databaseId, databaseInfo, std::move(it->second), actorContext);
-                resourcePoolClassifierConfigs.erase(it);
-            } else if (!databaseInfo.ResourcePoolsClassifiers.empty()) {
-                databaseInfo.ResourcePoolsClassifiers.clear();
-                databaseInfo.RankToClassifierInfo.clear();
-                databaseInfo.UserToResourcePool.clear();
-            }
-        }
-        for (auto& [databaseId, configsMap] : resourcePoolClassifierConfigs) {
-            UpdateDatabaseResourcePoolClassifiers(databaseId, *GetOrCreateDatabaseInfo(databaseId), std::move(configsMap), actorContext);
-        }
-    }
-
-    void UnsubscribeFromResourcePoolClassifiers(TActorContext actorContext) {
-        if (SubscribedOnResourcePoolClassifiers) {
-            SubscribedOnResourcePoolClassifiers = false;
-            actorContext.Send(NMetadata::NProvider::MakeServiceId(actorContext.SelfID.NodeId()), new NMetadata::NProvider::TEvUnsubscribeExternal(std::make_shared<TResourcePoolClassifierSnapshotsFetcher>()));
-        }
-    }
-
-private:
-    void UpdateResourcePoolClassifiersSubscription(TActorContext actorContext) {
-        if (EnableResourcePools) {
-            SubscribeOnResourcePoolClassifiers(actorContext);
-        } else {
-            UnsubscribeFromResourcePoolClassifiers(actorContext);
-        }
-    }
-
-    void SubscribeOnResourcePoolClassifiers(TActorContext actorContext) {
-        if (!SubscribedOnResourcePoolClassifiers && NMetadata::NProvider::TServiceOperator::IsEnabled()) {
-            SubscribedOnResourcePoolClassifiers = true;
-            actorContext.Send(NMetadata::NProvider::MakeServiceId(actorContext.SelfID.NodeId()), new NMetadata::NProvider::TEvSubscribeExternal(std::make_shared<TResourcePoolClassifierSnapshotsFetcher>()));
-        }
-    }
-
-    void UpdateDatabaseResourcePoolClassifiers(const TString& databaseId, TDatabaseInfo& databaseInfo, std::unordered_map<TString, TResourcePoolClassifierConfig>&& configsMap, TActorContext actorContext) {
-        if (databaseInfo.ResourcePoolsClassifiers == configsMap) {
-            return;
-        }
-
-        databaseInfo.ResourcePoolsClassifiers.swap(configsMap);
-        databaseInfo.UserToResourcePool.clear();
-        databaseInfo.RankToClassifierInfo.clear();
-        for (const auto& [_, classifier] : databaseInfo.ResourcePoolsClassifiers) {
-            const auto& classifierSettings = classifier.GetClassifierSettings();
-            databaseInfo.RankToClassifierInfo.insert({classifier.GetRank(), TClassifierInfo(classifierSettings)});
-            (void)GetPoolInfo(databaseId, classifierSettings.ResourcePool, actorContext);
-        }
-    }
-
-    std::pair<TString, i64> GetPoolIdFromClassifiers(const TString& databaseId, const TString& userSID, TDatabaseInfo& databaseInfo, const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, TActorContext actorContext) const {
-        auto& usersMap = databaseInfo.UserToResourcePool;
-        if (const auto it = usersMap.find(userSID); it != usersMap.end()) {
-            return it->second;
-        }
-
-        TString poolId = ""; // TODO: use optional or replace with DEFAULT_POOL
-        i64 rank = -1;
-        for (const auto& [_, classifier] : databaseInfo.RankToClassifierInfo) {
-            if (classifier.MemberName.value_or(userSID) != userSID) {
-                continue;
-            }
-
-            if (auto poolInfo = GetPoolInfo(databaseId, classifier.PoolId, actorContext); !poolInfo) {
-                continue;
-            } else if (userToken && !userToken->GetSerializedToken().empty() && !poolInfo->SecurityObject->CheckAccess(NACLib::DescribeSchema | NACLib::SelectRow, *userToken)) {
-                continue;
-            }
-
-            poolId = classifier.PoolId;
-            rank = classifier.Rank;
-            break;
-        }
-
-        usersMap[userSID] = {poolId, rank};
-        return {poolId, rank};
-    }
-
-    TDatabaseInfo* GetOrCreateDatabaseInfo(const TString& databaseId) {
-        if (const auto it = DatabasesCache.find(databaseId); it != DatabasesCache.end()) {
-            return &it->second;
-        }
-        return &DatabasesCache.insert({databaseId, TDatabaseInfo{}}).first->second;
-    }
-
-    const TDatabaseInfo* GetDatabaseInfo(const TString& databaseId) const {
-        const auto it = DatabasesCache.find(databaseId);
-        return it != DatabasesCache.end() ? &it->second : nullptr;
-    }
-
-    static TString GetPoolKey(const TString& databaseId, const TString& poolId) {
-        return TStringBuilder() << databaseId << "/" << poolId;
-    }
-
-private:
-    std::unordered_map<TString, TPoolInfo> PoolsCache;
-    std::unordered_map<TString, TDatabaseInfo> DatabasesCache;
-
-    bool EnableResourcePools = false;
-    bool EnableResourcePoolsOnServerless = false;
-    bool SubscribedOnResourcePoolClassifiers = false;
 };
 
 class TDatabasesCache {

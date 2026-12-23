@@ -21,6 +21,21 @@ private:
     const std::shared_ptr<IStoragesManager> StoragesManager;
     const std::shared_ptr<arrow::Schema> PrimaryKeysSchema;
 
+    void TryApplySkipLevelMinBlobSize(const TPortionInfo::TPtr& portion) {
+        ui32 level = portion->GetMeta().GetCompactionLevel();
+        if (level >= Levels.size()) {
+            return;
+        }
+        while (level + 1 < Levels.size()) {
+            const auto skipMin = Levels[level]->GetSkipLevelMinBlobSize();
+            if (!skipMin || portion->GetTotalBlobBytes() < *skipMin) {
+                break;
+            }
+            ++level;
+            portion->MutableMeta().ResetCompactionLevel(level);
+        }
+    }
+
     virtual ui32 GetAppropriateLevel(const ui32 baseLevel, const TPortionInfoForCompaction& info) const override {
         ui32 result = baseLevel;
         for (ui32 i = baseLevel; i + 1 < Levels.size(); ++i) {
@@ -31,6 +46,10 @@ private:
             }
         }
         return result;
+    }
+
+    virtual bool DoLimitsPortionOverlaps() const override {
+        return false;
     }
 
     virtual bool DoIsOverloaded() const override {
@@ -58,15 +77,6 @@ private:
     }
 
 protected:
-    virtual bool DoIsLocked(const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) const override {
-        for (auto&& i : Levels) {
-            if (i->IsLocked(dataLocksManager)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     virtual void DoModifyPortions(const std::vector<TPortionInfo::TPtr>& add, const std::vector<TPortionInfo::TPtr>& remove) override {
         std::vector<std::vector<TPortionInfo::TPtr>> removePortionsByLevel;
         removePortionsByLevel.resize(Levels.size());
@@ -77,7 +87,7 @@ protected:
                 continue;
             }
             PortionsInfo->RemovePortion(i);
-            AFL_VERIFY(i->GetCompactionLevel() < Levels.size());
+            YDB_LOG_VERIFY(i->GetCompactionLevel() < Levels.size());
             removePortionsByLevel[i->GetCompactionLevel()].emplace_back(i);
         }
         std::vector<TPortionInfo::TPtr> problemPortions;
@@ -85,6 +95,7 @@ protected:
             if (i->GetProduced() == NPortion::EProduced::EVICTED) {
                 continue;
             }
+            TryApplySkipLevelMinBlobSize(i);
             PortionsInfo->AddPortion(i);
             if (i->GetCompactionLevel() >= Levels.size()) {
                 problemPortions.emplace_back(i);
@@ -101,11 +112,12 @@ protected:
             if (!i->GetCompactionLevel() && i->GetPortionType() != EPortionType::Written) {
                 i->MutableMeta().ResetCompactionLevel(GetAppropriateLevel(0, i->GetCompactionInfo()));
             }
-            AFL_VERIFY(i->GetCompactionLevel() < Levels.size());
-            AFL_VERIFY(Levels[i->GetMeta().GetCompactionLevel()]->ModifyPortions({ i }, {}).empty());
+            YDB_LOG_VERIFY(i->GetCompactionLevel() < Levels.size());
+            YDB_LOG_VERIFY(Levels[i->GetMeta().GetCompactionLevel()]->ModifyPortions({ i }, {}).empty());
         }
         RefreshWeights();
     }
+
     virtual std::vector<std::shared_ptr<TColumnEngineChanges>> DoGetOptimizationTasks(
         std::shared_ptr<TGranuleMeta> granule, const std::shared_ptr<NDataLocks::TManager>& locksManager) const override;
 
@@ -118,7 +130,7 @@ protected:
     }
 
     virtual TOptimizationPriority DoGetUsefulMetric() const override {
-        AFL_VERIFY(LevelsByWeight.size());
+        YDB_LOG_VERIFY(LevelsByWeight.size());
         const ui64 levelPriority = LevelsByWeight.begin()->first;
         if (levelPriority) {
             return TOptimizationPriority::Critical(levelPriority);
@@ -155,8 +167,9 @@ public:
     ~TOptimizerPlanner() = default;
 
     TOptimizerPlanner(const TInternalPathId pathId, const std::shared_ptr<IStoragesManager>& storagesManager,
-        const std::shared_ptr<arrow::Schema>& primaryKeysSchema, std::shared_ptr<TCounters> counters, std::shared_ptr<TSimplePortionsGroupInfo> portionsGroupInfo,
-        std::vector<std::shared_ptr<IPortionsLevel>>&& levels, std::vector<std::shared_ptr<IPortionsSelector>>&& selectors, const std::optional<ui64>& nodePortionsCountLimit);
+        const std::shared_ptr<arrow::Schema>& primaryKeysSchema, std::shared_ptr<TCounters> counters,
+        std::shared_ptr<TSimplePortionsGroupInfo> portionsGroupInfo, std::vector<std::shared_ptr<IPortionsLevel>>&& levels,
+        std::vector<std::shared_ptr<IPortionsSelector>>&& selectors, const std::optional<ui64>& nodePortionsCountLimit);
 };
 
 }   // namespace NKikimr::NOlap::NStorageOptimizer::NLCBuckets

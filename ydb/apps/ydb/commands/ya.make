@@ -7,7 +7,7 @@ SRCS(
 )
 
 PEERDIR(
-    ydb/public/sdk/cpp/src/client/iam
+    library/cpp/resource
     ydb/public/lib/ydb_cli/commands
 )
 

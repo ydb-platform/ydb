@@ -9,6 +9,8 @@
 #include <ydb/core/blobstorage/base/vdisk_sync_common.h>
 #include <ydb/core/blobstorage/vdisk/skeleton/blobstorage_takedbsnap.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT BS_SYNCER
+
 using namespace NKikimrServices;
 
 namespace NKikimr {
@@ -100,7 +102,7 @@ namespace NKikimr {
                         // send a check message to proxy if have something to check
                         auto it = QueueActorMapPtr->find(x.VDiskIdShort);
                         Y_VERIFY_S(it != QueueActorMapPtr->end(), HullCtx->VCtx->VDiskLogPrefix);
-                        ctx.Send(it->second, new TEvAnubisVGet(std::move(checkIds)));
+                        ctx.Send(it->second, NActors::NewEvent<TEvAnubisVGet>(std::move(checkIds)));
                         ++MessagesSentToPeers;
                     }
                 }
@@ -168,10 +170,8 @@ namespace NKikimr {
             while (BlobsToRemove.Valid() && InFly < MaxInFly) {
                 const TLogoBlobID &id = BlobsToRemove.Get();
                 Y_VERIFY_S(id.PartId() == 0, HullCtx->VCtx->VDiskLogPrefix);
-                LOG_ERROR(ctx, BS_SYNCER,
-                          VDISKP(HullCtx->VCtx->VDiskLogPrefix,
-                                "TAnubisQuantumActor: DELETE: id# %s", id.ToString().data()));
-                ctx.Send(SkeletonId, new TEvAnubisOsirisPut(id));
+                YDB_LOG_ERROR_CTX(ctx, VDISKP(HullCtx->VCtx->VDiskLogPrefix, "TAnubisQuantumActor: DELETE: id# %s", id.ToString().data()));
+                ctx.Send(SkeletonId, NActors::NewEvent<TEvAnubisOsirisPut>(id));
                 ++InFly;
 
                 BlobsToRemove.Next();
@@ -182,10 +182,7 @@ namespace NKikimr {
             // check reply and notify about error
             if (ev->Get()->Status != NKikimrProto::OK) {
                 Result.Issues.LocalWriteErrors = true;
-                LOG_ERROR(ctx, BS_SYNCER,
-                          VDISKP(HullCtx->VCtx->VDiskLogPrefix,
-                                "TAnubisQuantumActor: local write failed: Status# %s",
-                                NKikimrProto::EReplyStatus_Name(ev->Get()->Status).data()));
+                YDB_LOG_ERROR_CTX(ctx, VDISKP(HullCtx->VCtx->VDiskLogPrefix, "TAnubisQuantumActor: local write failed: Status# %s", NKikimrProto::EReplyStatus_Name(ev->Get()->Status).data()));
             }
 
             --InFly;
@@ -202,7 +199,7 @@ namespace NKikimr {
         // FINISH
         ////////////////////////////////////////////////////////////////////////
         void Finish(const TActorContext &ctx) {
-            ctx.Send(ParentId, new TEvAnubisQuantumDone(Result.Finished,
+            ctx.Send(ParentId, NActors::NewEvent<TEvAnubisQuantumDone>(Result.Finished,
                                                         Result.Pos,
                                                         Result.Issues));
             Die(ctx);
@@ -234,7 +231,7 @@ namespace NKikimr {
                 str << "Pos: " << Pos << "<br>";
             }
 
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), TDbMon::SyncerInfoId));
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), TDbMon::SyncerInfoId));
         }
 
     public:
@@ -327,7 +324,7 @@ namespace NKikimr {
         }
 
         void Finish(const TActorContext &ctx) {
-            ctx.Send(ParentId, new TEvAnubisDone(Issues));
+            ctx.Send(ParentId, NActors::NewEvent<TEvAnubisDone>(Issues));
             Die(ctx);
         }
 
@@ -335,7 +332,7 @@ namespace NKikimr {
             // get snapshot from Skeleton
             ++Quantum;
             const bool indexSnap = true;
-            ctx.Send(SkeletonId, new TEvTakeHullSnapshot(indexSnap));
+            ctx.Send(SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(indexSnap));
             Become(&TThis::WaitForSnapshotStateFunc);
         }
 
@@ -353,7 +350,7 @@ namespace NKikimr {
                 str << "StartTime: " << StartTime << "<br>";
             }
 
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), TDbMon::SyncerInfoId));
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), TDbMon::SyncerInfoId));
         }
 
 

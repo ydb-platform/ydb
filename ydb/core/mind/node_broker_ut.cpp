@@ -2,6 +2,8 @@
 #include "node_broker__scheme.h"
 #include "dynamic_nameserver_impl.h"
 
+#include <ydb/core/cms/console/console.h>
+
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/storage.h>
 #include <ydb/core/testlib/basics/helpers.h>
@@ -11,12 +13,15 @@
 #include <ydb/library/actors/interconnect/events_local.h>
 #include <ydb/library/actors/interconnect/interconnect_impl.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
+#include <ydb/core/base/bridge.h>
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/base/statestorage_impl.h>
+#include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/blobstorage/crypto/default.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_tools.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/protos/tx_proxy.pb.h>
+#include <ydb/core/protos/blobstorage_distributed_config.pb.h>
 #include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/tablet_flat/shared_sausagecache.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
@@ -76,7 +81,9 @@ THashMap<ui32, TIntrusivePtr<TNodeWardenConfig>> NodeWardenConfigs;
 
 void SetupServices(TTestActorRuntime &runtime,
                    ui32 maxDynNodes,
-                   bool enableNodeBrokerDeltaProtocol)
+                   bool enableNodeBrokerDeltaProtocol,
+                   bool enableNodeBrokerLongLease = false,
+                   bool forceDistconfDisable = false)
 {
     const ui32 domainsNum = 1;
     const ui32 disksInDomain = 1;
@@ -128,10 +135,8 @@ void SetupServices(TTestActorRuntime &runtime,
         SubstGlobal(staticConfig, "$Node1", Sprintf("%" PRIu32, runtime.GetNodeId(0)));
 
         TIntrusivePtr<TNodeWardenConfig> nodeWardenConfig =
-            new TNodeWardenConfig(STRAND_PDISK && !runtime.IsRealThreads()
-                                  ? static_cast<IPDiskServiceFactory*>(new TStrandedPDiskServiceFactory(runtime))
-                                  : static_cast<IPDiskServiceFactory*>(new TRealPDiskServiceFactory()));
-        google::protobuf::TextFormat::ParseFromString(staticConfig, nodeWardenConfig->BlobStorageConfig.MutableServiceSet());
+            new TNodeWardenConfig();
+        google::protobuf::TextFormat::ParseFromString(staticConfig, nodeWardenConfig->BlobStorageConfig->MutableServiceSet());
 
         TIntrusivePtr<TNodeWardenConfig> existingNodeWardenConfig = NodeWardenConfigs[nodeIndex];
         if (existingNodeWardenConfig != nullptr) {
@@ -156,7 +161,7 @@ void SetupServices(TTestActorRuntime &runtime,
                 static TTempDir tempDir;
                 pDiskPath = tempDir() + "/pdisk0.dat";
             }
-            nodeWardenConfig->BlobStorageConfig.MutableServiceSet()->MutablePDisks(0)->SetPath(pDiskPath);
+            nodeWardenConfig->BlobStorageConfig->MutableServiceSet()->MutablePDisks(0)->SetPath(pDiskPath);
             ui64 pDiskGuid = 1;
             static ui64 iteration = 0;
             ++iteration;
@@ -191,7 +196,15 @@ void SetupServices(TTestActorRuntime &runtime,
     app.FeatureFlags.SetEnableNodeBrokerSingleDomainMode(true);
     app.FeatureFlags.SetEnableStableNodeNames(true);
     app.FeatureFlags.SetEnableNodeBrokerDeltaProtocol(enableNodeBrokerDeltaProtocol);
+    app.FeatureFlags.SetEnableNodeBrokerLongLease(enableNodeBrokerLongLease);
+    // The node warden's TDistributedConfigKeeper on every runtime node also
+    // subscribes to static node changes. Tests that push a fabricated static
+    // node table (SetNameserverStaticNodes) would make the keeper re-process a
+    // list that excludes its own static node id and abort. Such tests disable
+    // distconf, which is incidental to the node broker / nameservice under test.
+    app.FeatureFlags.SetForceDistconfDisable(forceDistconfDisable);
 
+    SetupPDiskSubsystem(&runtime, STRAND_PDISK);
     runtime.Initialize(app.Unwrap());
 
     runtime.GetAppData().DynamicNameserviceConfig = new TDynamicNameserviceConfig;
@@ -261,6 +274,50 @@ void SetEpochDuration(TTestActorRuntime& runtime,
     SetConfig(runtime, sender, config);
 }
 
+void SetLeaseDuration(TTestActorRuntime& runtime,
+                      TActorId sender,
+                      TDuration lease)
+{
+    NKikimrNodeBroker::TConfig config;
+    config.SetLeaseDuration(lease.GetValue());
+    SetConfig(runtime, sender, config);
+}
+
+// Toggle the EnableNodeBrokerLongLease feature flag on the running NodeBroker
+// tablet at runtime by delivering a config notification (as the configs
+// dispatcher would in production) and waiting for the acknowledgement.
+void SetNodeBrokerLongLease(TTestActorRuntime& runtime,
+                            TActorId sender,
+                            bool enable)
+{
+    auto event = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+    auto& featureFlags = *event->Record.MutableConfig()->MutableFeatureFlags();
+    featureFlags.SetEnableStableNodeNames(true);
+    featureFlags.SetEnableNodeBrokerLongLease(enable);
+    runtime.SendToPipe(MakeNodeBrokerID(), sender, event.Release(), 0, GetPipeConfigWithRetries());
+
+    TAutoPtr<IEventHandle> handle;
+    runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(handle);
+}
+
+// Toggle the EnableNodeBrokerLongLease feature flag on the node-0 dynamic
+// nameserver at runtime via a config notification, and wait for the ack.
+void SetNameserverLongLease(TTestActorRuntime& runtime,
+                            TActorId sender,
+                            bool enable)
+{
+    auto event = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+    auto& featureFlags = *event->Record.MutableConfig()->MutableFeatureFlags();
+    // Keep the delta protocol flag at whatever the runtime was set up with
+    featureFlags.SetEnableNodeBrokerDeltaProtocol(
+        runtime.GetAppData().FeatureFlags.GetEnableNodeBrokerDeltaProtocol());
+    featureFlags.SetEnableNodeBrokerLongLease(enable);
+    runtime.Send(new IEventHandle(GetNameserviceActorId(), sender, event.Release()));
+
+    TAutoPtr<IEventHandle> handle;
+    runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(handle);
+}
+
 void AsyncSetBannedIds(TTestActorRuntime& runtime,
     TActorId sender,
     const TVector<std::pair<ui32, ui32>> ids)
@@ -285,7 +342,9 @@ void SetBannedIds(TTestActorRuntime& runtime,
 void Setup(TTestActorRuntime& runtime,
            ui32 maxDynNodes = 3,
            const TVector<TString>& databases = {},
-           bool enableNodeBrokerDeltaProtocol = false)
+           bool enableNodeBrokerDeltaProtocol = false,
+           bool enableNodeBrokerLongLease = false,
+           bool forceDistconfDisable = false)
 {
     using namespace NMalloc;
     TMallocInfo mallocInfo = MallocInfo();
@@ -301,7 +360,7 @@ void Setup(TTestActorRuntime& runtime,
     runtime.SetScheduledEventFilter(scheduledFilter);
 
     SetupLogging(runtime);
-    SetupServices(runtime, maxDynNodes, enableNodeBrokerDeltaProtocol);
+    SetupServices(runtime, maxDynNodes, enableNodeBrokerDeltaProtocol, enableNodeBrokerLongLease, forceDistconfDisable);
 
     TActorId sender = runtime.AllocateEdgeActor();
     ui32 txId = 100;
@@ -670,6 +729,27 @@ NKikimrNodeBroker::TEpoch CheckNodesList(TTestActorRuntime &runtime,
     return rec.GetEpoch();
 }
 
+void CheckNodeLiveness(TTestActorRuntime &runtime,
+                       TActorId sender,
+                       ui32 nodeId,
+                       ENodeLiveness liveness)
+{
+    const auto &rec = ListNodes(runtime, sender);
+    // The nodes list is a concatenation of the epoch snapshot and per-node
+    // deltas, so a node may appear more than once; the last occurrence wins.
+    bool found = false;
+    ui32 actual = 0;
+    for (const auto &node : rec.GetNodes()) {
+        if (node.GetNodeId() == nodeId) {
+            found = true;
+            actual = node.GetLiveness();
+        }
+    }
+    UNIT_ASSERT_C(found, "node " << nodeId << " is not in the alive nodes list");
+    UNIT_ASSERT_VALUES_EQUAL_C(actual, static_cast<ui32>(liveness),
+                               "unexpected liveness for node " << nodeId);
+}
+
 void CheckNodeInfo(TTestActorRuntime &runtime,
                    TActorId sender,
                    ui32 nodeId,
@@ -954,6 +1034,77 @@ THolder<TEvInterconnect::TEvNodesInfo> GetNameserverNodesListEv(TTestActorRuntim
     UNIT_ASSERT(reply);
 
     return IEventHandle::Release<TEvInterconnect::TEvNodesInfo>(handle);
+}
+
+THolder<TEvInterconnect::TEvNodesInfo> GetNameserverNodesListEv(TTestActorRuntime &runtime, TActorId sender,
+                                                                bool onlyAliveNodes) {
+    runtime.Send(new IEventHandle(GetNameserviceActorId(), sender,
+        new TEvInterconnect::TEvListNodes(false, onlyAliveNodes)));
+
+    TAutoPtr<IEventHandle> handle;
+    auto reply = runtime.GrabEdgeEventRethrow<TEvInterconnect::TEvNodesInfo>(handle);
+    UNIT_ASSERT(reply);
+
+    return IEventHandle::Release<TEvInterconnect::TEvNodesInfo>(handle);
+}
+
+// Returns the set of dynamic (non-static) node ids the nameservice reports.
+// With onlyAliveNodes the request asks the nameservice to omit nodes the
+// NodeBroker has marked dead (only meaningful when the long lease feature is on).
+THashSet<ui32> GetNameserverDynamicNodeIds(TTestActorRuntime &runtime, TActorId sender,
+                                           bool onlyAliveNodes = false)
+{
+    ui32 maxStaticNodeId = runtime.GetAppData().DynamicNameserviceConfig->MaxStaticNodeId;
+    auto ev = GetNameserverNodesListEv(runtime, sender, onlyAliveNodes);
+    THashSet<ui32> ids;
+    for (auto &node : ev->Nodes)
+        if (node.NodeId > maxStaticNodeId)
+            ids.insert(node.NodeId);
+    return ids;
+}
+
+// Subscribe to static node table changes with the given onlyAliveDynamicNodes
+// preference. The nameservice remembers the preference per subscriber and
+// re-notifies with a fresh nodes list (respecting the filter) whenever the
+// static node table changes.
+void SubscribeToStaticNodeChanges(TTestActorRuntime &runtime, TActorId subscriber,
+                                  bool onlyAliveDynamicNodes)
+{
+    runtime.Send(new IEventHandle(GetNameserviceActorId(), subscriber,
+        new TEvInterconnect::TEvListNodes(/* subscribeToStaticNodeChanges */ true,
+                                          onlyAliveDynamicNodes)));
+}
+
+// Grab the next nodes-list event delivered to a specific subscriber and return
+// the set of dynamic (non-static) node ids in it. Used to observe the list the
+// nameservice pushes to static-node-change subscribers.
+THashSet<ui32> GrabNameserverDynamicNodeIds(TTestActorRuntime &runtime, TActorId subscriber)
+{
+    ui32 maxStaticNodeId = runtime.GetAppData().DynamicNameserviceConfig->MaxStaticNodeId;
+    auto ev = runtime.GrabEdgeEventRethrow<TEvInterconnect::TEvNodesInfo>(subscriber);
+    THashSet<ui32> ids;
+    for (auto &node : ev->Get()->Nodes)
+        if (node.NodeId > maxStaticNodeId)
+            ids.insert(node.NodeId);
+    return ids;
+}
+
+// Push a new static node table to the node-0 nameservice as if the node warden
+// delivered a self-managed storage config. When the table differs from the
+// current one the nameservice invalidates its caches and re-notifies every
+// static-node-change subscriber.
+void SetNameserverStaticNodes(TTestActorRuntime &runtime, TActorId sender,
+                              const TVector<ui32> &staticNodeIds)
+{
+    auto config = std::make_shared<NKikimrBlobStorage::TStorageConfig>();
+    for (ui32 nodeId : staticNodeIds) {
+        auto *node = config->AddAllNodes();
+        node->SetNodeId(nodeId);
+        node->SetHost(Sprintf("static%u.local", nodeId));
+        node->SetPort(19000 + nodeId);
+    }
+    runtime.Send(new IEventHandle(GetNameserviceActorId(), sender,
+        new TEvNodeWardenStorageConfig(config, /* selfManagementEnabled */ true, nullptr)));
 }
 
 void GetNameserverNodesList(TTestActorRuntime &runtime,
@@ -1278,6 +1429,83 @@ static constexpr ui32 NODE8 = 1031;
 static constexpr ui32 NODE9 = 1032;
 static constexpr ui32 NODE10 = 1033;
 
+// NodeBroker running with bridge config resolves pile names against bridge info of the storage config; the first pile
+// is the implicit one (the cluster converted from non-bridged one, or prepared for that)
+struct TBridgeNodeBrokerSetup {
+    TTestBasicRuntime& Runtime;
+    const TActorId Sender;
+    const std::shared_ptr<TBridgeInfo> BridgeInfo = std::make_shared<TBridgeInfo>();
+    const std::shared_ptr<const NKikimrBlobStorage::TStorageConfig> StorageConfig =
+        std::make_shared<const NKikimrBlobStorage::TStorageConfig>();
+
+    TBridgeNodeBrokerSetup(TTestBasicRuntime& runtime, const std::vector<TString>& pileNames)
+        : Runtime(runtime)
+        , Sender(runtime.AllocateEdgeActor())
+    {
+        for (const auto& name : pileNames) {
+            auto& pile = BridgeInfo->Piles.emplace_back();
+            pile.BridgePileId = TBridgePileId::FromPileIndex(BridgeInfo->Piles.size() - 1);
+            pile.Name = name;
+        }
+        BridgeInfo->ImplicitPile = &BridgeInfo->Piles.front();
+        BridgeInfo->IsImplicit = pileNames.size() == 1;
+        SetBridgeMode(true);
+        Runtime.SetObserverFunc([this](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvNodeWardenQueryStorageConfig::EventType &&
+                    !ev->Get<TEvNodeWardenQueryStorageConfig>()->Subscribe) {
+                Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, new TEvNodeWardenStorageConfig(StorageConfig,
+                    false, BridgeInfo)), 0, true);
+                return TTestActorRuntime::EEventAction::DROP;
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+    }
+
+    // NodeBroker runs with bridge config, or without one
+    void SetBridgeMode(bool enabled) {
+        Runtime.GetAppData(0).BridgeModeEnabled = enabled;
+    }
+
+    NKikimrNodeBroker::TRegistrationResponse Register(const TString& host, const std::optional<TString>& pileName) {
+        auto event = MakeRegistrationRequest(host, 1001, host, "1.2.3.4", DOMAIN_NAME, 1, 2, 3, 4);
+        if (pileName) {
+            event->Record.MutableLocation()->SetBridgePileName(*pileName);
+        }
+        Runtime.SendToPipe(MakeNodeBrokerID(), Sender, event.Release(), 0, GetPipeConfigWithRetries());
+        TAutoPtr<IEventHandle> handle;
+        auto reply = Runtime.GrabEdgeEventRethrow<TEvNodeBroker::TEvRegistrationResponse>(handle);
+        UNIT_ASSERT(reply);
+        return reply->Record;
+    }
+
+    // register the node and check the pile name returned to it
+    ui32 CheckRegistration(const TString& host, const std::optional<TString>& pileName,
+            const std::optional<TString>& expectedPileName) {
+        const auto record = Register(host, pileName);
+        UNIT_ASSERT_EQUAL_C(record.GetStatus().GetCode(), TStatus::OK, record.ShortDebugString());
+        const auto& location = record.GetNode().GetLocation();
+        UNIT_ASSERT_VALUES_EQUAL_C(location.HasBridgePileName(), expectedPileName.has_value(), record.ShortDebugString());
+        if (expectedPileName) {
+            UNIT_ASSERT_VALUES_EQUAL_C(location.GetBridgePileName(), *expectedPileName, record.ShortDebugString());
+        }
+        return record.GetNode().GetNodeId();
+    }
+
+    // the pile name stored for the node, as NodeBroker resolves it
+    std::optional<TString> ResolvePileName(ui32 nodeId) {
+        auto event = MakeHolder<TEvNodeBroker::TEvResolveNode>();
+        event->Record.SetNodeId(nodeId);
+        Runtime.SendToPipe(MakeNodeBrokerID(), Sender, event.Release(), 0, GetPipeConfigWithRetries());
+        TAutoPtr<IEventHandle> handle;
+        auto reply = Runtime.GrabEdgeEventRethrow<TEvNodeBroker::TEvResolvedNode>(handle);
+        UNIT_ASSERT(reply);
+        const auto& record = reply->Record;
+        UNIT_ASSERT_EQUAL_C(record.GetStatus().GetCode(), TStatus::OK, record.ShortDebugString());
+        const auto& location = record.GetNode().GetLocation();
+        return location.HasBridgePileName() ? std::make_optional(location.GetBridgePileName()) : std::nullopt;
+    }
+};
+
 Y_UNIT_TEST_SUITE(TNodeBrokerTest) {
     Y_UNIT_TEST(BasicFunctionality)
     {
@@ -1393,6 +1621,233 @@ Y_UNIT_TEST_SUITE(TNodeBrokerTest) {
         CheckRegistration(runtime, sender, "host2", 1001, "host2.yandex.net", "1.2.3.5",
                           1, 2, 3, 5, TStatus::OK, NODE2, Max<ui64>(), false);
         CheckLeaseExtension(runtime, sender, NODE2, TStatus::OK, epoch, true);
+    }
+
+    Y_UNIT_TEST(LongLeaseNodeBecomesDeadThenExpires)
+    {
+        TTestBasicRuntime runtime(8, false);
+        Setup(runtime, 4, {}, /* enableNodeBrokerDeltaProtocol */ true, /* enableNodeBrokerLongLease */ true);
+        TActorId sender = runtime.AllocateEdgeActor();
+
+        SetLeaseDuration(runtime, sender, TDuration::Minutes(5));
+
+        auto epoch = GetEpoch(runtime, sender);
+        // Register node NODE1, it is Alive.
+        CheckRegistration(runtime, sender, "host1", 1001, "host1.yandex.net", "1.2.3.4",
+                          1, 2, 3, 4, TStatus::OK, NODE1, epoch.GetNextEnd());
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Alive);
+
+        epoch = WaitForEpochUpdate(runtime, sender);
+        CheckNodesList(runtime, sender, {NODE1}, {}, epoch.GetId());
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Alive);
+
+        // After the second epoch AliveUntil has passed: the node becomes Dead,
+        // but is not expired yet (ExpireV2 is still in the future).
+        epoch = WaitForEpochUpdate(runtime, sender);
+        CheckNodesList(runtime, sender, {NODE1}, {}, epoch.GetId());
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Dead);
+
+        // After the third epoch ExpireV2 has passed: the node expires.
+        epoch = WaitForEpochUpdate(runtime, sender);
+        CheckNodesList(runtime, sender, {}, {NODE1}, epoch.GetId());
+    }
+
+    Y_UNIT_TEST(LongLeasePingKeepsNodeAlive)
+    {
+        TTestBasicRuntime runtime(8, false);
+        Setup(runtime, 4, {}, /* enableNodeBrokerDeltaProtocol */ true, /* enableNodeBrokerLongLease */ true);
+        TActorId sender = runtime.AllocateEdgeActor();
+
+        SetLeaseDuration(runtime, sender, TDuration::Minutes(5));
+
+        auto epoch = GetEpoch(runtime, sender);
+        CheckRegistration(runtime, sender, "host1", 1001, "host1.yandex.net", "1.2.3.4",
+                          1, 2, 3, 4, TStatus::OK, NODE1, epoch.GetNextEnd());
+
+        // As long as the node keeps extending its lease each epoch, it never
+        // becomes Dead nor expires.
+        for (ui32 i = 0; i < 5; ++i) {
+            epoch = WaitForEpochUpdate(runtime, sender);
+            CheckLeaseExtension(runtime, sender, NODE1, TStatus::OK, epoch);
+            CheckNodesList(runtime, sender, {NODE1}, {}, epoch.GetId());
+            CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Alive);
+        }
+    }
+
+    Y_UNIT_TEST(LongLeaseDeadNodeRevivedByRegistration)
+    {
+        TTestBasicRuntime runtime(8, false);
+        Setup(runtime, 4, {}, /* enableNodeBrokerDeltaProtocol */ true, /* enableNodeBrokerLongLease */ true);
+        TActorId sender = runtime.AllocateEdgeActor();
+
+        SetLeaseDuration(runtime, sender, TDuration::Minutes(5));
+
+        auto epoch = GetEpoch(runtime, sender);
+        CheckRegistration(runtime, sender, "host1", 1001, "host1.yandex.net", "1.2.3.4",
+                          1, 2, 3, 4, TStatus::OK, NODE1, epoch.GetNextEnd());
+
+        // Let the node become Dead.
+        WaitForEpochUpdate(runtime, sender);
+        epoch = WaitForEpochUpdate(runtime, sender);
+        CheckNodesList(runtime, sender, {NODE1}, {}, epoch.GetId());
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Dead);
+
+        // Re-registration of a Dead node revives it (extends lease, back to Alive).
+        CheckRegistration(runtime, sender, "host1", 1001, "host1.yandex.net", "1.2.3.4",
+                          1, 2, 3, 4, TStatus::OK, NODE1, epoch.GetNextEnd());
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Alive);
+
+        // The revived node survives the following epoch as Alive.
+        epoch = WaitForEpochUpdate(runtime, sender);
+        CheckNodesList(runtime, sender, {NODE1}, {}, epoch.GetId());
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Alive);
+    }
+
+    Y_UNIT_TEST(LongLeaseDeadStatePersistedAfterRestart)
+    {
+        TTestBasicRuntime runtime(8, false);
+        Setup(runtime, 4, {}, /* enableNodeBrokerDeltaProtocol */ true, /* enableNodeBrokerLongLease */ true);
+        TActorId sender = runtime.AllocateEdgeActor();
+
+        SetLeaseDuration(runtime, sender, TDuration::Minutes(5));
+
+        auto epoch = GetEpoch(runtime, sender);
+        CheckRegistration(runtime, sender, "host1", 1001, "host1.yandex.net", "1.2.3.4",
+                          1, 2, 3, 4, TStatus::OK, NODE1, epoch.GetNextEnd());
+
+        // Let the node become Dead.
+        WaitForEpochUpdate(runtime, sender);
+        epoch = WaitForEpochUpdate(runtime, sender);
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Dead);
+
+        // Dead state (AliveUntil/Liveness) must survive a tablet restart.
+        RestartNodeBroker(runtime);
+        CheckNodesList(runtime, sender, {NODE1}, {}, epoch.GetId());
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Dead);
+
+        // The node still expires by ExpireV2 in the next epoch.
+        epoch = WaitForEpochUpdate(runtime, sender);
+        CheckNodesList(runtime, sender, {}, {NODE1}, epoch.GetId());
+    }
+
+    Y_UNIT_TEST(LongLeaseDisabledNodeExpiresByExpire)
+    {
+        TTestBasicRuntime runtime(8, false);
+        Setup(runtime, 4, {}, /* enableNodeBrokerDeltaProtocol */ true, /* enableNodeBrokerLongLease */ false);
+        TActorId sender = runtime.AllocateEdgeActor();
+
+        // Even with a lease duration configured, when the feature is disabled the
+        // node expires by Expire (a single epoch after its last ping) and never
+        // transitions to the Dead state.
+        SetLeaseDuration(runtime, sender, TDuration::Minutes(5));
+
+        auto epoch = GetEpoch(runtime, sender);
+        CheckRegistration(runtime, sender, "host1", 1001, "host1.yandex.net", "1.2.3.4",
+                          1, 2, 3, 4, TStatus::OK, NODE1, epoch.GetNextEnd());
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Alive);
+
+        epoch = WaitForEpochUpdate(runtime, sender);
+        CheckNodesList(runtime, sender, {NODE1}, {}, epoch.GetId());
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Alive);
+
+        // Expires by Expire, without ever becoming Dead.
+        epoch = WaitForEpochUpdate(runtime, sender);
+        CheckNodesList(runtime, sender, {}, {NODE1}, epoch.GetId());
+    }
+
+    Y_UNIT_TEST(LongLeaseEnabledAtRuntimeExtendsLease)
+    {
+        TTestBasicRuntime runtime(8, false);
+        Setup(runtime, 4, {}, /* enableNodeBrokerDeltaProtocol */ true, /* enableNodeBrokerLongLease */ false);
+        TActorId sender = runtime.AllocateEdgeActor();
+
+        SetLeaseDuration(runtime, sender, TDuration::Minutes(5));
+
+        // Register while the feature is disabled. Under the old rules this node
+        // would expire one epoch after its last ping (see
+        // LongLeaseDisabledNodeExpiresByExpire).
+        CheckRegistration(runtime, sender, "host1", 1001, "host1.yandex.net", "1.2.3.4",
+                          1, 2, 3, 4, TStatus::OK, NODE1);
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Alive);
+
+        // Enable the feature at runtime, before the node would have expired.
+        SetNodeBrokerLongLease(runtime, sender, true);
+
+        // With the feature now on, the node follows the long-lease lifecycle based
+        // on the ExpireV2/AliveUntil stored at registration: it stays Alive one
+        // epoch, then becomes Dead instead of expiring.
+        auto epoch = WaitForEpochUpdate(runtime, sender);
+        CheckNodesList(runtime, sender, {NODE1}, {}, epoch.GetId());
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Alive);
+
+        epoch = WaitForEpochUpdate(runtime, sender);
+        CheckNodesList(runtime, sender, {NODE1}, {}, epoch.GetId());
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Dead);
+
+        // It only expires (by ExpireV2) the epoch after becoming Dead.
+        epoch = WaitForEpochUpdate(runtime, sender);
+        CheckNodesList(runtime, sender, {}, {NODE1}, epoch.GetId());
+    }
+
+    Y_UNIT_TEST(LongLeaseDisabledAtRuntimeExpiresDeadNode)
+    {
+        TTestBasicRuntime runtime(8, false);
+        Setup(runtime, 4, {}, /* enableNodeBrokerDeltaProtocol */ true, /* enableNodeBrokerLongLease */ true);
+        TActorId sender = runtime.AllocateEdgeActor();
+
+        SetLeaseDuration(runtime, sender, TDuration::Minutes(5));
+
+        CheckRegistration(runtime, sender, "host1", 1001, "host1.yandex.net", "1.2.3.4",
+                          1, 2, 3, 4, TStatus::OK, NODE1);
+
+        // Let the node become Dead (but not expired) under the long lease rules.
+        WaitForEpochUpdate(runtime, sender);
+        auto epoch = WaitForEpochUpdate(runtime, sender);
+        CheckNodesList(runtime, sender, {NODE1}, {}, epoch.GetId());
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Dead);
+        SetNodeBrokerLongLease(runtime, sender, false);
+
+        epoch = WaitForEpochUpdate(runtime, sender);
+        CheckNodesList(runtime, sender, {}, {NODE1}, epoch.GetId());
+    }
+
+    Y_UNIT_TEST(LongLeaseNodesMigrationOldVersionRow)
+    {
+        TTestBasicRuntime runtime(8, false);
+        Setup(runtime, 4, {}, /* enableNodeBrokerDeltaProtocol */ true, /* enableNodeBrokerLongLease */ true);
+        TActorId sender = runtime.AllocateEdgeActor();
+
+        SetLeaseDuration(runtime, sender, TDuration::Minutes(5));
+
+        auto epoch = GetEpoch(runtime, sender);
+        CheckRegistration(runtime, sender, "host1", 1001, "host1.yandex.net", "1.2.3.4",
+                          1, 2, 3, 4, TStatus::OK, NODE1, epoch.GetNextEnd());
+
+        // Simulate a node registered while NodeBroker was running on a version
+        // without the long lease feature: the row has no ExpireV2/AliveUntil/
+        // Liveness columns, so the node is loaded with
+        // AliveUntil == ExpireV2 == Expire.
+        DeleteNodeLocalDb(runtime, sender, NODE1);
+        UpdateNodeLocalDb(runtime, sender, NODE1,
+            TUpdateNodeLocalDbBuilder()
+                .SetHost("host1")
+                .SetPort(1001)
+                .SetResolveHost("host1.yandex.net")
+                .SetAddress("1.2.3.4")
+                .SetLease(1)
+                .SetExpire(epoch.GetNextEnd())
+                .SetLocation(TNodeLocation("1", "2", "3", "4")));
+
+        RestartNodeBroker(runtime);
+        CheckNodesList(runtime, sender, {NODE1}, {}, epoch.GetId());
+
+        // The node survives the epoch it was registered in.
+        epoch = WaitForEpochUpdate(runtime, sender);
+        CheckNodesList(runtime, sender, {NODE1}, {}, epoch.GetId());
+
+        // Expire has passed now.
+        epoch = WaitForEpochUpdate(runtime, sender);
+        CheckNodesList(runtime, sender, {}, {NODE1}, epoch.GetId());
     }
 
     Y_UNIT_TEST(TestListNodes)
@@ -2610,6 +3065,98 @@ Y_UNIT_TEST_SUITE(TNodeBrokerTest) {
                       1, 2, 3, 4, extendedExpire);
         CheckNodeInfo(runtime, sender, NODE2, "host2", 1001, "host2.yandex.net", "1.2.3.4",
                       1, 2, 3, 4, extendedExpire);
+    }
+
+    // node of the implicit pile (in the cluster converted from non-bridged one) may get the name of its pile and lose it,
+    // but it can't move to another pile
+    Y_UNIT_TEST(BridgePileNameOfImplicitPile)
+    {
+        TTestBasicRuntime runtime(8, false);
+        Setup(runtime, 3);
+        TBridgeNodeBrokerSetup bridge(runtime, {"pile_1", "pile_2"});
+
+        const ui32 node1 = bridge.CheckRegistration("host1", std::nullopt, "pile_1");
+        UNIT_ASSERT(!bridge.ResolvePileName(node1));
+        UNIT_ASSERT_EQUAL(bridge.Register("host1", "").GetStatus().GetCode(), TStatus::WRONG_REQUEST);
+        UNIT_ASSERT_EQUAL(bridge.Register("host1", "pile_2").GetStatus().GetCode(), TStatus::WRONG_REQUEST);
+        UNIT_ASSERT_EQUAL(bridge.Register("host1", "pile_1").GetStatus().GetCode(), TStatus::OK);
+        UNIT_ASSERT_EQUAL(bridge.Register("host1", "pile_1").GetStatus().GetCode(), TStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(bridge.CheckRegistration("host1", std::nullopt, "pile_1"), node1);
+        UNIT_ASSERT(!bridge.ResolvePileName(node1));
+        UNIT_ASSERT_EQUAL(bridge.Register("host1", "pile_2").GetStatus().GetCode(), TStatus::WRONG_REQUEST);
+
+        // node that has got its pile name explicitly can't change it, nor lose it, as its pile is not the implicit one
+        const ui32 node2 = bridge.CheckRegistration("host2", "pile_2", "pile_2");
+        UNIT_ASSERT_EQUAL(bridge.Register("host2", "pile_1").GetStatus().GetCode(), TStatus::WRONG_REQUEST);
+        UNIT_ASSERT_EQUAL(bridge.Register("host2", std::nullopt).GetStatus().GetCode(), TStatus::WRONG_REQUEST);
+
+        // After expiry the same endpoint registers as a new node in the implicit pile.
+        WaitForEpochUpdate(runtime, bridge.Sender);
+        WaitForEpochUpdate(runtime, bridge.Sender);
+        UNIT_ASSERT_UNEQUAL(bridge.CheckRegistration("host2", std::nullopt, "pile_1"), node2);
+
+        // Omission becomes invalid once the cluster loses its implicit pile.
+        bridge.BridgeInfo->ImplicitPile = nullptr;
+        UNIT_ASSERT_EQUAL(bridge.Register("host2", std::nullopt).GetStatus().GetCode(), TStatus::WRONG_REQUEST);
+    }
+
+    // the cluster prepared for bridge mode is rolled back: nodes are restarted without bridge config one by one, and
+    // NodeBroker may run without one before nodes having pile names do; known nodes lose their pile names, even when
+    // started with them again, while new nodes can't get one without bridge mode
+    Y_UNIT_TEST(BridgePileNameWithoutBridgeMode)
+    {
+        TTestBasicRuntime runtime(8, false);
+        Setup(runtime, 4);
+        TBridgeNodeBrokerSetup bridge(runtime, {"pile_1"});
+
+        // nodes registered while the cluster runs with bridge config, with and without pile names
+        const ui32 node1 = bridge.CheckRegistration("host1", "pile_1", "pile_1");
+        const ui32 node2 = bridge.CheckRegistration("host2", "pile_1", "pile_1");
+        bridge.CheckRegistration("host3", std::nullopt, std::nullopt);
+
+        // NodeBroker runs without bridge config now
+        bridge.SetBridgeMode(false);
+
+        // the node still running with bridge config keeps reporting its pile name, which NodeBroker drops; the node
+        // restarted without one doesn't report it
+        bridge.CheckRegistration("host1", "pile_1", std::nullopt);
+        bridge.CheckRegistration("host1", "pile_1", std::nullopt);
+        bridge.CheckRegistration("host2", std::nullopt, std::nullopt);
+        bridge.CheckRegistration("host3", std::nullopt, std::nullopt);
+        bridge.CheckRegistration("host3", "pile_1", std::nullopt);
+
+        // new node can't get a pile name without bridge mode
+        UNIT_ASSERT_EQUAL(bridge.Register("host4", "pile_1").GetStatus().GetCode(), TStatus::WRONG_REQUEST);
+        bridge.CheckRegistration("host4", std::nullopt, std::nullopt);
+
+        // the change survives NodeBroker restart; the stored locations are checked without registering again
+        RestartNodeBroker(runtime);
+        UNIT_ASSERT(!bridge.ResolvePileName(node1));
+        UNIT_ASSERT(!bridge.ResolvePileName(node2));
+    }
+
+    // the node is restarted without bridge config, but still with its pile name, before NodeBroker is: NodeBroker running
+    // with bridge config keeps the name; when it is restarted without bridge config, it drops the stored pile names of
+    // nodes on its own, as the nodes may just extend their leases rather than register again
+    Y_UNIT_TEST(BridgePileNameDroppedWhenLoadedWithoutBridgeMode)
+    {
+        TTestBasicRuntime runtime(8, false);
+        Setup(runtime, 3);
+        TBridgeNodeBrokerSetup bridge(runtime, {"pile_1"});
+
+        const ui32 node1 = bridge.CheckRegistration("host1", "pile_1", "pile_1");
+        const ui32 node2 = bridge.CheckRegistration("host2", std::nullopt, std::nullopt);
+        UNIT_ASSERT_VALUES_EQUAL(bridge.ResolvePileName(node1).value_or("<none>"), "pile_1");
+
+        bridge.SetBridgeMode(false);
+        RestartNodeBroker(runtime);
+        const auto pileName = bridge.ResolvePileName(node1);
+        UNIT_ASSERT_C(!pileName, *pileName);
+        UNIT_ASSERT(!bridge.ResolvePileName(node2));
+
+        // the next restart finds nothing to drop
+        RestartNodeBroker(runtime);
+        UNIT_ASSERT(!bridge.ResolvePileName(node1));
     }
 
     Y_UNIT_TEST(NodesMigrationSetLocation)
@@ -4991,6 +5538,288 @@ Y_UNIT_TEST_SUITE(TDynamicNameserverTest) {
 
         // No pending cache miss requests are left
         CheckNoPendingCacheMissesLeft(runtime, 0);
+    }
+
+    Y_UNIT_TEST(LongLeaseListNodesOnlyAlive)
+    {
+        TTestBasicRuntime runtime(8, false);
+        Setup(runtime, 4, {}, /* enableNodeBrokerDeltaProtocol */ true, /* enableNodeBrokerLongLease */ true);
+        TActorId sender = runtime.AllocateEdgeActor();
+
+        SetLeaseDuration(runtime, sender, TDuration::Minutes(5));
+
+        CheckRegistration(runtime, sender, "host1", 1001, "host1.host1.host1", "1.2.3.4",
+                          1, 2, 3, 4, TStatus::OK, NODE1);
+
+        // While the node is Alive it is served in both the full and the
+        // alive-only nodes lists.
+        UNIT_ASSERT(GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ false).contains(NODE1));
+        UNIT_ASSERT(GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ true).contains(NODE1));
+
+        // Advance until the node becomes Dead, but has not expired yet.
+        WaitForEpochUpdate(runtime, sender);
+        WaitForEpochUpdate(runtime, sender);
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Dead);
+
+        // The full list still contains the dead-but-not-expired node, while the
+        // alive-only list omits it.
+        UNIT_ASSERT(GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ false).contains(NODE1));
+        UNIT_ASSERT(!GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ true).contains(NODE1));
+
+        // After the node finally expires it disappears from both lists.
+        WaitForEpochUpdate(runtime, sender);
+        UNIT_ASSERT(!GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ false).contains(NODE1));
+        UNIT_ASSERT(!GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ true).contains(NODE1));
+    }
+
+    Y_UNIT_TEST(LongLeaseDeadNodeStillResolvable)
+    {
+        TTestBasicRuntime runtime(8, false);
+        Setup(runtime, 4, {}, /* enableNodeBrokerDeltaProtocol */ true, /* enableNodeBrokerLongLease */ true);
+        TActorId sender = runtime.AllocateEdgeActor();
+
+        SetLeaseDuration(runtime, sender, TDuration::Minutes(5));
+
+        CheckRegistration(runtime, sender, "host1", 1001, "host1.host1.host1", "1.2.3.4",
+                          1, 2, 3, 4, TStatus::OK, NODE1);
+        CheckResolveNode(runtime, sender, NODE1, "1.2.3.4");
+
+        // The node stops pinging and becomes Dead, but its long-lease expiration
+        // is still in the future, so the nameservice keeps resolving it
+        WaitForEpochUpdate(runtime, sender);
+        WaitForEpochUpdate(runtime, sender);
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Dead);
+
+        // Refresh the nameservice view from the NodeBroker, then resolve.
+        GetNameserverDynamicNodeIds(runtime, sender);
+        CheckResolveNode(runtime, sender, NODE1, "1.2.3.4");
+        CheckGetNode(runtime, sender, NODE1, true);
+
+        // Once ExpireV2 passes the node expires and is no longer resolvable.
+        WaitForEpochUpdate(runtime, sender);
+        GetNameserverDynamicNodeIds(runtime, sender);
+        CheckResolveUnknownNode(runtime, sender, NODE1);
+        CheckGetNode(runtime, sender, NODE1, false);
+
+        // No pending cache miss requests are left
+        CheckNoPendingCacheMissesLeft(runtime, 0);
+    }
+
+    Y_UNIT_TEST(LongLeaseFeatureFlagToggledAtRuntime)
+    {
+        TTestBasicRuntime runtime(8, false);
+        Setup(runtime, 4, {}, /* enableNodeBrokerDeltaProtocol */ true, /* enableNodeBrokerLongLease */ true);
+        TActorId sender = runtime.AllocateEdgeActor();
+
+        SetLeaseDuration(runtime, sender, TDuration::Minutes(5));
+
+        CheckRegistration(runtime, sender, "host1", 1001, "host1.host1.host1", "1.2.3.4",
+                          1, 2, 3, 4, TStatus::OK, NODE1);
+
+        // Drive the node into the Dead-but-not-expired window. The NodeBroker
+        // keeps the long lease feature enabled the whole time, so the node stays
+        // registered (its ExpireV2 is still in the future) while we toggle the
+        // feature on the nameserver only.
+        WaitForEpochUpdate(runtime, sender);
+        WaitForEpochUpdate(runtime, sender);
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Dead);
+
+        // Nameserver has long lease ON: the dead node is served from ExpireV2 in
+        // the full list and hidden from the alive-only list.
+        UNIT_ASSERT(GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ false).contains(NODE1));
+        UNIT_ASSERT(!GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ true).contains(NODE1));
+
+        // Turn the feature OFF at runtime. The nameserver invalidates its caches
+        // and switches to the shorter Expire; the node (whose Expire is already in
+        // the past) drops out of both lists, and the alive-only filter is disabled.
+        SetNameserverLongLease(runtime, sender, false);
+        UNIT_ASSERT(!GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ false).contains(NODE1));
+        UNIT_ASSERT(!GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ true).contains(NODE1));
+
+        // Turn it back ON: the node reappears in the full list (served from
+        // ExpireV2 again) and is again hidden from the alive-only list, proving the
+        // flag switch and cache invalidation took effect.
+        SetNameserverLongLease(runtime, sender, true);
+        UNIT_ASSERT(GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ false).contains(NODE1));
+        UNIT_ASSERT(!GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ true).contains(NODE1));
+    }
+
+    Y_UNIT_TEST(OnlyAliveDynamicNodesFiltersDeadNodes)
+    {
+        TTestBasicRuntime runtime(8, false);
+        Setup(runtime, 4, {}, /* enableNodeBrokerDeltaProtocol */ true, /* enableNodeBrokerLongLease */ true);
+        TActorId sender = runtime.AllocateEdgeActor();
+
+        // Lease duration equal to a single (default) epoch: a node that stops
+        // pinging becomes Dead two epochs later (see
+        // TNodeBrokerTest::LongLeaseNodeBecomesDeadThenExpires).
+        SetLeaseDuration(runtime, sender, TDuration::Minutes(5));
+
+        // Register two nodes; both start Alive.
+        CheckRegistration(runtime, sender, "host1", 1001, "host1.host1.host1", "1.2.3.4",
+                          1, 2, 3, 4, TStatus::OK, NODE1);
+        CheckRegistration(runtime, sender, "host2", 1001, "host2.host2.host2", "1.2.3.5",
+                          1, 2, 3, 5, TStatus::OK, NODE2);
+
+        // Keep NODE1 pinging every epoch so it stays Alive, while NODE2 goes
+        // silent and becomes Dead after two epochs.
+        auto epoch = WaitForEpochUpdate(runtime, sender);
+        CheckLeaseExtension(runtime, sender, NODE1, TStatus::OK, epoch);
+        epoch = WaitForEpochUpdate(runtime, sender);
+        CheckLeaseExtension(runtime, sender, NODE1, TStatus::OK, epoch);
+
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Alive);
+        CheckNodeLiveness(runtime, sender, NODE2, ENodeLiveness::Dead);
+
+        // The full list contains both nodes; the alive-only list serves the
+        // Alive node and omits the Dead one (its own cache is built separately
+        // from the full-list cache).
+        auto all = GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ false);
+        UNIT_ASSERT(all.contains(NODE1));
+        UNIT_ASSERT(all.contains(NODE2));
+
+        auto alive = GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ true);
+        UNIT_ASSERT(alive.contains(NODE1));
+        UNIT_ASSERT(!alive.contains(NODE2));
+        UNIT_ASSERT_VALUES_EQUAL(alive.size(), 1);
+    }
+
+    Y_UNIT_TEST(OnlyAliveDynamicNodesNoopWhenLongLeaseDisabled)
+    {
+        TTestBasicRuntime runtime(8, false);
+        Setup(runtime, 4, {}, /* enableNodeBrokerDeltaProtocol */ true, /* enableNodeBrokerLongLease */ false);
+        TActorId sender = runtime.AllocateEdgeActor();
+
+        SetLeaseDuration(runtime, sender, TDuration::Minutes(5));
+
+        CheckRegistration(runtime, sender, "host1", 1001, "host1.host1.host1", "1.2.3.4",
+                          1, 2, 3, 4, TStatus::OK, NODE1);
+
+        // With the long lease feature disabled there is no Dead state and the
+        // onlyAliveDynamicNodes filter is a no-op: a registered, not-yet-expired
+        // node is served in both the full and the alive-only lists.
+        UNIT_ASSERT(GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ false).contains(NODE1));
+        UNIT_ASSERT(GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ true).contains(NODE1));
+
+        // The node stops pinging but survives the current epoch, still in both lists.
+        WaitForEpochUpdate(runtime, sender);
+        UNIT_ASSERT(GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ false).contains(NODE1));
+        UNIT_ASSERT(GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ true).contains(NODE1));
+
+        // It then expires (by Expire, never becoming Dead) and drops out of both
+        // lists identically.
+        WaitForEpochUpdate(runtime, sender);
+        UNIT_ASSERT(!GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ false).contains(NODE1));
+        UNIT_ASSERT(!GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ true).contains(NODE1));
+    }
+
+    Y_UNIT_TEST(OnlyAliveDynamicNodesRevivedByRegistration)
+    {
+        TTestBasicRuntime runtime(8, false);
+        Setup(runtime, 4, {}, /* enableNodeBrokerDeltaProtocol */ true, /* enableNodeBrokerLongLease */ true);
+        TActorId sender = runtime.AllocateEdgeActor();
+
+        SetLeaseDuration(runtime, sender, TDuration::Minutes(5));
+
+        CheckRegistration(runtime, sender, "host1", 1001, "host1.host1.host1", "1.2.3.4",
+                          1, 2, 3, 4, TStatus::OK, NODE1);
+
+        // Let the node become Dead (but not expired).
+        WaitForEpochUpdate(runtime, sender);
+        WaitForEpochUpdate(runtime, sender);
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Dead);
+
+        // The dead node is hidden from the alive-only list but still in the full one.
+        UNIT_ASSERT(GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ false).contains(NODE1));
+        UNIT_ASSERT(!GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ true).contains(NODE1));
+
+        // Re-registration revives the node (back to Alive), so it must reappear
+        // in the alive-only list once the nameserver refreshes its cache.
+        CheckRegistration(runtime, sender, "host1", 1001, "host1.host1.host1", "1.2.3.4",
+                          1, 2, 3, 4, TStatus::OK, NODE1);
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Alive);
+
+        UNIT_ASSERT(GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ false).contains(NODE1));
+        UNIT_ASSERT(GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ true).contains(NODE1));
+    }
+
+    Y_UNIT_TEST(OnlyAliveDynamicNodesRevivedByLeaseExtension)
+    {
+        TTestBasicRuntime runtime(8, false);
+        Setup(runtime, 4, {}, /* enableNodeBrokerDeltaProtocol */ true, /* enableNodeBrokerLongLease */ true);
+        TActorId sender = runtime.AllocateEdgeActor();
+
+        SetLeaseDuration(runtime, sender, TDuration::Minutes(5));
+
+        CheckRegistration(runtime, sender, "host1", 1001, "host1.host1.host1", "1.2.3.4",
+                          1, 2, 3, 4, TStatus::OK, NODE1);
+
+        // Let the node become Dead (but not expired).
+        WaitForEpochUpdate(runtime, sender);
+        auto epoch = WaitForEpochUpdate(runtime, sender);
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Dead);
+        UNIT_ASSERT(!GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ true).contains(NODE1));
+
+        // A node that comes back (say, after a network partition) resumes
+        // pinging, it does not re-register: TLeaseHolder only ever sends
+        // TEvExtendLeaseRequest. The ping has to revive it just like
+        // registration does.
+        CheckLeaseExtension(runtime, sender, NODE1, TStatus::OK, epoch);
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Alive);
+
+        UNIT_ASSERT(GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ false).contains(NODE1));
+        UNIT_ASSERT(GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ true).contains(NODE1));
+
+        // The revived node survives the following epoch as Alive.
+        WaitForEpochUpdate(runtime, sender);
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Alive);
+        UNIT_ASSERT(GetNameserverDynamicNodeIds(runtime, sender, /* onlyAlive */ true).contains(NODE1));
+    }
+
+    Y_UNIT_TEST(OnlyAliveDynamicNodesStaticNodeChangeSubscribers)
+    {
+        TTestBasicRuntime runtime(8, false);
+        // Disable distconf: SetNameserverStaticNodes below pushes a fabricated
+        // static node table that excludes the runtime's own static nodes, which
+        // would make the node warden's TDistributedConfigKeeper abort.
+        Setup(runtime, 4, {}, /* enableNodeBrokerDeltaProtocol */ true, /* enableNodeBrokerLongLease */ true,
+              /* forceDistconfDisable */ true);
+        TActorId sender = runtime.AllocateEdgeActor();
+
+        SetLeaseDuration(runtime, sender, TDuration::Minutes(5));
+
+        // Register a node and drive it into the Dead-but-not-expired window, so
+        // the alive-only and full lists disagree on whether it is served.
+        CheckRegistration(runtime, sender, "host1", 1001, "host1.host1.host1", "1.2.3.4",
+                          1, 2, 3, 4, TStatus::OK, NODE1);
+        WaitForEpochUpdate(runtime, sender);
+        WaitForEpochUpdate(runtime, sender);
+        CheckNodeLiveness(runtime, sender, NODE1, ENodeLiveness::Dead);
+
+        // Establish a known static node table baseline.
+        SetNameserverStaticNodes(runtime, sender, {1, 2});
+
+        // Two subscribers to static node changes with opposite
+        // onlyAliveDynamicNodes preferences.
+        TActorId subAll = runtime.AllocateEdgeActor();
+        TActorId subAlive = runtime.AllocateEdgeActor();
+        SubscribeToStaticNodeChanges(runtime, subAll, /* onlyAlive */ false);
+        SubscribeToStaticNodeChanges(runtime, subAlive, /* onlyAlive */ true);
+
+        // The initial list responses already respect each subscriber's filter:
+        // the full-list subscriber sees the dead node, the alive-only one does not.
+        UNIT_ASSERT(GrabNameserverDynamicNodeIds(runtime, subAll).contains(NODE1));
+        UNIT_ASSERT(!GrabNameserverDynamicNodeIds(runtime, subAlive).contains(NODE1));
+
+        // Change the static node table; both subscribers must be re-notified.
+        SetNameserverStaticNodes(runtime, sender, {1, 2, 3});
+
+        // Each re-notification must respect the onlyAliveDynamicNodes preference
+        // the subscriber originally requested (stored in StaticNodeChangeSubscribers):
+        // the dead node stays in the full-list subscriber's view and is hidden
+        // from the alive-only subscriber's view.
+        UNIT_ASSERT(GrabNameserverDynamicNodeIds(runtime, subAll).contains(NODE1));
+        UNIT_ASSERT(!GrabNameserverDynamicNodeIds(runtime, subAlive).contains(NODE1));
     }
 }
 

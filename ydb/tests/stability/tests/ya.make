@@ -5,7 +5,7 @@ PY3TEST()
     SIZE(LARGE)
     INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
     ENV(YDB_CLI_BINARY="ydb/apps/ydb/ydb")
-    ENV(NEMESIS_BINARY="ydb/tests/tools/nemesis/driver/nemesis")
+    ENV(NEMESIS_BINARY="ydb/tests/stability/nemesis/nemesis")
 
     PY_SRCS(
         all_workloads.py
@@ -18,6 +18,11 @@ PY3TEST()
     PEERDIR (
         ydb/tests/library/stability
         ydb/tests/stress/common
+    )
+
+    DEPENDS (
+        ydb/tests/stability/nemesis
+        ydb/tests/stability/tool
     )
 
     IF(NOT NOT_INCLUDE_CLI)
@@ -45,7 +50,12 @@ PY3TEST()
             ydb/tests/stress/testshard_workload
             ydb/tests/stress/streaming
             ydb/tests/stress/kv_volume
-            ydb/tests/tools/nemesis/driver
+            ydb/tests/stress/sqs_topic
+            ydb/tests/stress/min_max_workload
+            ydb/tests/stress/result_set_format
+            ydb/tests/stress/remove_storage_groups
+            ydb/tests/stress/system_tablet_backup
+            ydb/tests/stress/tpcc
         )
     ENDIF()
 

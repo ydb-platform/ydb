@@ -1,3 +1,5 @@
+#include "tablet_delivery.h"
+
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/base/tabletid.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -11,19 +13,10 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/util/queue_inplace.h>
 #include <library/cpp/random_provider/random_provider.h>
+#include <utility>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::PIPE_CLIENT
 
-#if defined BLOG_D || defined BLOG_I || defined BLOG_ERROR
-    #error log macro definition clash
-#endif
-
-#define BLOG_D(stream) LOG_DEBUG_S(ctx, NKikimrServices::PIPE_CLIENT, "TClient[" << TabletId << "] " << stream << " " << ctx.SelfID)
-
-#define BLOG_I(stream) LOG_INFO_S(ctx, NKikimrServices::PIPE_CLIENT, "TClient[" << TabletId << "] " << stream << " " << ctx.SelfID)
-
-#define BLOG_ERROR(stream) LOG_ERROR_S(ctx, NKikimrServices::PIPE_CLIENT, "TClient[" << TabletId << "] " << stream << " " << ctx.SelfID)
-
-#define BLOG_TRACE(stream) LOG_TRACE_S(ctx, NKikimrServices::PIPE_CLIENT, "TClient[" << TabletId << "] " << stream << " " << ctx.SelfID)
 
 namespace NKikimr {
 
@@ -46,7 +39,9 @@ namespace NTabletPipe {
         }
 
         void Bootstrap(const TActorContext& ctx) {
-            BLOG_D("::Bootstrap");
+            YDB_LOG_DEBUG_CTX(ctx, "Bootstrap",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
 
             if (Config.ConnectToUserTablet ? Config.HintTabletActor : Config.HintTablet) {
                 LastKnownLeaderTablet = Config.HintTabletActor;
@@ -61,6 +56,7 @@ namespace NTabletPipe {
     private:
         void StateLookup(STFUNC_SIG) {
             switch (ev->GetTypeRewrite()) {
+                HFunc(TEvTabletPipe::TEvClientUpdateGeneration, Handle);
                 FFunc(TEvTabletPipe::EvSend, HandleSendQueued);
                 FFunc(TEvTabletPipe::EvMessage, HandleSendQueued);
                 HFunc(TEvTabletPipe::TEvShutdown, HandleConnect);
@@ -73,6 +69,7 @@ namespace NTabletPipe {
 
         void StateConnectNode(STFUNC_SIG) {
             switch (ev->GetTypeRewrite()) {
+                HFunc(TEvTabletPipe::TEvClientUpdateGeneration, Handle);
                 FFunc(TEvTabletPipe::EvSend, HandleSendQueued);
                 FFunc(TEvTabletPipe::EvMessage, HandleSendQueued);
                 HFunc(TEvTabletPipe::TEvShutdown, HandleConnect);
@@ -85,6 +82,7 @@ namespace NTabletPipe {
 
         void StateConnect(STFUNC_SIG) {
             switch (ev->GetTypeRewrite()) {
+                HFunc(TEvTabletPipe::TEvClientUpdateGeneration, Handle);
                 FFunc(TEvTabletPipe::EvSend, HandleSendQueued);
                 FFunc(TEvTabletPipe::EvMessage, HandleSendQueued);
                 HFunc(TEvTabletPipe::TEvShutdown, HandleConnect);
@@ -98,6 +96,7 @@ namespace NTabletPipe {
 
         void StateWait(STFUNC_SIG) {
             switch (ev->GetTypeRewrite()) {
+                HFunc(TEvTabletPipe::TEvClientUpdateGeneration, Handle);
                 FFunc(TEvTabletPipe::EvSend, HandleSendQueued);
                 FFunc(TEvTabletPipe::EvMessage, HandleSendQueued);
                 HFunc(TEvTabletPipe::TEvShutdown, HandleConnect);
@@ -123,6 +122,7 @@ namespace NTabletPipe {
 
         void StateWork(STFUNC_SIG) {
             switch (ev->GetTypeRewrite()) {
+                HFunc(TEvTabletPipe::TEvClientUpdateGeneration, Handle);
                 FFunc(TEvTabletPipe::EvSend, HandleSend);
                 FFunc(TEvTabletPipe::EvMessage, HandleSend);
                 HFunc(TEvTabletPipe::TEvShutdown, Handle);
@@ -145,13 +145,17 @@ namespace NTabletPipe {
         }
 
         void HandleSendQueued(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) {
-            BLOG_D("queue send");
+            YDB_LOG_DEBUG_CTX(ctx, "Queue send",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
             Y_ABORT_UNLESS(!IsShutdown);
             PayloadQueue.Push(std::move(ev));
         }
 
         void HandleSend(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) {
-            BLOG_D("send");
+            YDB_LOG_DEBUG_CTX(ctx, "Send",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
             Y_ABORT_UNLESS(!IsShutdown);
             Push(ctx, ev);
         }
@@ -165,19 +169,31 @@ namespace NTabletPipe {
 
         void HandleLookup(TEvTabletResolver::TEvForwardResult::TPtr& ev, const TActorContext &ctx) {
             Y_ABORT_UNLESS(ev->Get()->TabletID == TabletId);
+            const auto hintedActor = std::exchange(PendingGenerationHintActor, TActorId{});
 
             if (ev->Get()->Status != NKikimrProto::OK) {
-                BLOG_D("forward result error, check reconnect");
-                return TryToReconnect(ctx);
+                YDB_LOG_DEBUG_CTX(ctx, "Forward result error, check reconnect",
+                    {"tabletId", TabletId},
+                    {"selfId", ctx.SelfID});
+                return ReportTabletProblemAndRetry(ctx);
             }
 
             LastKnownLeaderTablet = ev->Get()->TabletActor;
             LastKnownLeader = ev->Get()->Tablet;
             LastCacheEpoch = ev->Get()->CacheEpoch;
 
+            if (hintedActor && LastKnownLeaderTablet && LastKnownLeaderTablet != hintedActor) {
+                // Discard one lookup that was already in flight when the owner
+                // learned of another incarnation. Do not pin subsequent lookups:
+                // an even newer generation may already have replaced that actor.
+                return ReportTabletProblemAndRetry(ctx);
+            }
+
             if (!GetTabletLeader()) {
-                BLOG_D("tablet actor unavailable, check reconnect");
-                return TryToReconnect(ctx);
+                YDB_LOG_DEBUG_CTX(ctx, "Tablet actor unavailable, check reconnect",
+                    {"tabletId", TabletId},
+                    {"selfId", ctx.SelfID});
+                return ReportTabletProblemAndRetry(ctx);
             }
 
             Resolved(ctx);
@@ -185,12 +201,17 @@ namespace NTabletPipe {
 
         void Resolved(const TActorContext &ctx) {
             if (IsLocalNode(ctx)) {
-                BLOG_D("forward result local node, try to connect");
+                YDB_LOG_DEBUG_CTX(ctx, "Forward result local node, try to connect",
+                    {"tabletId", TabletId},
+                    {"selfId", ctx.SelfID});
                 UnsubscribeNetworkSession(ctx);
                 Connect(ctx);
             } else {
                 const ui32 nodeId = GetTabletLeader().NodeId();
-                BLOG_D("forward result remote node " << nodeId);
+                YDB_LOG_DEBUG_CTX(ctx, "Forward result remote node",
+                    {"tabletId", TabletId},
+                    {"nodeId", nodeId},
+                    {"selfId", ctx.SelfID});
                 if (InterconnectNodeId == nodeId) {
                     // Already connected to correct remote node
                     Y_ABORT_UNLESS(InterconnectSessionId);
@@ -207,7 +228,10 @@ namespace NTabletPipe {
 
             TActorId proxy = TActivationContext::InterconnectProxy(nodeId);
             if (!proxy) {
-                BLOG_ERROR("remote node " << nodeId << " on broken proxy");
+                YDB_LOG_ERROR_CTX(ctx, "Remote node on broken proxy",
+                    {"tabletId", TabletId},
+                    {"nodeId", nodeId},
+                    {"selfId", ctx.SelfID});
                 NotifyNodeProblem(nodeId, ctx);
                 return NotifyConnectFail(ctx);
             }
@@ -220,11 +244,15 @@ namespace NTabletPipe {
 
         void HandleConnectNode(TEvInterconnect::TEvNodeConnected::TPtr& ev, const TActorContext &ctx) {
             if (ev->Cookie != InterconnectCookie) {
-                BLOG_D("ignored outdated TEvNodeConnected");
+                YDB_LOG_DEBUG_CTX(ctx, "Ignored outdated TEvNodeConnected",
+                    {"tabletId", TabletId},
+                    {"selfId", ctx.SelfID});
                 return;
             }
 
-            BLOG_D("remote node connected");
+            YDB_LOG_DEBUG_CTX(ctx, "Remote node connected",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
             Y_ABORT_UNLESS(!InterconnectSessionId);
             InterconnectSessionId = ev->Sender;
             Connect(ctx);
@@ -232,11 +260,15 @@ namespace NTabletPipe {
 
         void HandleRelaxed(TEvInterconnect::TEvNodeDisconnected::TPtr& ev, const TActorContext &ctx) {
             if (ev->Cookie != InterconnectCookie) {
-                BLOG_D("ignored outdated TEvNodeDisconnected");
+                YDB_LOG_DEBUG_CTX(ctx, "Ignored outdated TEvNodeDisconnected",
+                    {"tabletId", TabletId},
+                    {"selfId", ctx.SelfID});
                 return;
             }
 
-            BLOG_D("remote node disonnected while connecting, check retry");
+            YDB_LOG_DEBUG_CTX(ctx, "Remote node disconnected while connecting, check retry",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
             if (InterconnectSessionId) {
                 Y_ABORT_UNLESS(ev->Sender == InterconnectSessionId);
             }
@@ -246,26 +278,38 @@ namespace NTabletPipe {
 
         void HandleConnect(TEvInterconnect::TEvNodeDisconnected::TPtr& ev, const TActorContext &ctx) {
             if (ev->Cookie != InterconnectCookie) {
-                BLOG_D("ignored outdated TEvNodeDisconnected");
+                YDB_LOG_DEBUG_CTX(ctx, "Ignored outdated TEvNodeDisconnected",
+                    {"tabletId", TabletId},
+                    {"selfId", ctx.SelfID});
                 return;
             }
 
-            BLOG_D("remote node disonnected while connecting, check retry");
+            YDB_LOG_DEBUG_CTX(ctx, "Remote node disconnected while connecting, check retry",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
             if (InterconnectSessionId) {
                 Y_ABORT_UNLESS(ev->Sender == InterconnectSessionId);
             }
             NotifyNodeProblem(ctx);
             ForgetNetworkSession();
-            TryToReconnect(ctx);
+            if (LastCacheEpoch) {
+                Retry(ctx);
+            } else {
+                ReportTabletProblemAndRetry(ctx);
+            }
         }
 
         void Handle(TEvInterconnect::TEvNodeDisconnected::TPtr& ev, const TActorContext &ctx) {
             if (ev->Cookie != InterconnectCookie) {
-                BLOG_D("ignored outdated TEvNodeDisconnected");
+                YDB_LOG_DEBUG_CTX(ctx, "Ignored outdated TEvNodeDisconnected",
+                    {"tabletId", TabletId},
+                    {"selfId", ctx.SelfID});
                 return;
             }
 
-            BLOG_D("remote node disconnected while working, drop pipe");
+            YDB_LOG_DEBUG_CTX(ctx, "Remote node disconnected while working, drop pipe",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
             NotifyNodeProblem(ctx);
             ForgetNetworkSession();
             NotifyDisconnect(ctx);
@@ -280,18 +324,26 @@ namespace NTabletPipe {
         void HandleConnect(TEvTabletPipe::TEvPeerClosed::TPtr& ev, const TActorContext &ctx) {
             if (ev->InterconnectSession != InterconnectSessionId) {
                 // Ingnore TEvPeerClosed from an unexpected interconnect session
-                BLOG_D("ignore outdated peer closed from " << ev->Sender);
+                YDB_LOG_DEBUG_CTX(ctx, "Ignore outdated peer closed",
+                    {"tabletId", TabletId},
+                    {"sender", ev->Sender},
+                    {"selfId", ctx.SelfID});
                 return;
             }
 
-            BLOG_D("peer closed while connecting, check reconnect");
-            return TryToReconnect(ctx);
+            YDB_LOG_DEBUG_CTX(ctx, "Peer closed while connecting, check reconnect",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
+            return ReportTabletProblemAndRetry(ctx);
         }
 
         void HandleConnect(TEvTabletPipe::TEvConnectResult::TPtr& ev, const TActorContext &ctx) {
             if (ev->InterconnectSession != InterconnectSessionId || ev->Cookie != 0 && ev->Cookie != ConnectCookie) {
                 // Ignore TEvConnectResult from an unexpected interconnect session or retry attempt
-                BLOG_D("ignored outdated connection result from " << ev->Sender);
+                YDB_LOG_DEBUG_CTX(ctx, "Ignored outdated connection result",
+                    {"tabletId", TabletId},
+                    {"sender", ev->Sender},
+                    {"selfId", ctx.SelfID});
                 ctx.Send(ev->Sender, new TEvTabletPipe::TEvPeerClosed(TabletId, ctx.SelfID, ev->Sender));
                 return;
             }
@@ -305,10 +357,29 @@ namespace NTabletPipe {
             SupportsDataInPayload = record.GetSupportsDataInPayload();
 
             Y_ABORT_UNLESS(!ServerId || record.GetStatus() == NKikimrProto::OK);
-            BLOG_D("connected with status " << record.GetStatus() << " role: " << (Leader ? "Leader" : "Follower"));
+            YDB_LOG_DEBUG_CTX(ctx, "Connected with status",
+                {"tabletId", TabletId},
+                {"status", record.GetStatus()},
+                {"role", (Leader ? "Leader" : "Follower")},
+                {"selfId", ctx.SelfID});
 
             if (!ServerId) {
-                return TryToReconnect(ctx);
+                return ReportTabletProblemAndRetry(ctx);
+            }
+
+            const bool followerOnly = Config.FollowerId ? *Config.FollowerId != 0 : Config.ForceFollower;
+            const bool promoted = Leader && followerOnly;
+            if (Generation < MinGeneration || promoted) {
+                // The resolved follower may have been promoted before we connected.
+                ctx.Send(ServerId, new TEvTabletPipe::TEvPeerClosed(TabletId, SelfId(), ServerId));
+                ServerId = {};
+                if (promoted) {
+                    const auto actor = LastKnownLeader ? LastKnownLeader : GetTabletLeader();
+                    ctx.Send(MakeTabletResolverID(), new TEvTabletResolver::TEvTabletProblem(TabletId, actor,
+                        TEvTabletResolver::TEvTabletProblem::EReason::FollowerPromoted));
+                    return Retry(ctx);
+                }
+                return ReportTabletProblemAndRetry(ctx);
             }
 
             Become(&TThis::StateWork);
@@ -320,7 +391,9 @@ namespace NTabletPipe {
             ctx.Send(Owner, new TEvTabletPipe::TEvClientConnected(TabletId, NKikimrProto::OK, ctx.SelfID, ServerId,
                                                                   Leader, false, Generation, std::move(versionInfo)));
 
-            BLOG_D("send queued");
+            YDB_LOG_DEBUG_CTX(ctx, "Send queued",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
             while (TAutoPtr<IEventHandle> x = PayloadQueue.PopDefault())
                 Push(ctx, x);
 
@@ -328,46 +401,76 @@ namespace NTabletPipe {
             PayloadQueue.Clear();
 
             if (IsShutdown) {
-                BLOG_D("shutdown pipe due to pending shutdown request");
+                YDB_LOG_DEBUG_CTX(ctx, "Shutdown pipe due to pending shutdown request",
+                    {"tabletId", TabletId},
+                    {"selfId", ctx.SelfID});
                 return NotifyDisconnect(ctx);
             }
         }
 
         void HandleOutdated(TEvTabletPipe::TEvConnectResult::TPtr& ev, const TActorContext &ctx) {
-            BLOG_D("ignored outdated connection result from " << ev->Sender);
+            YDB_LOG_DEBUG_CTX(ctx, "Ignored outdated connection result",
+                {"tabletId", TabletId},
+                {"sender", ev->Sender},
+                {"selfId", ctx.SelfID});
             ctx.Send(ev->Sender, new TEvTabletPipe::TEvPeerClosed(TabletId, ctx.SelfID, ev->Sender));
         }
 
         void HandleConnect(TEvents::TEvUndelivered::TPtr& ev, const TActorContext &ctx) {
             const auto* msg = ev->Get();
             if (msg->SourceType != TEvTabletPipe::TEvConnect::EventType || ev->Cookie != ConnectCookie) {
-                BLOG_D("ignored unexpected TEvUndelivered for event " << msg->SourceType << " with cookie " << ev->Cookie);
+                YDB_LOG_DEBUG_CTX(ctx, "Ignored unexpected TEvUndelivered for event with cookie",
+                    {"tabletId", TabletId},
+                    {"sourceType", msg->SourceType},
+                    {"cookie", ev->Cookie},
+                    {"selfId", ctx.SelfID});
                 return;
             }
 
-            BLOG_D("connect request undelivered");
-            TryToReconnect(ctx);
+            YDB_LOG_DEBUG_CTX(ctx, "Connect request undelivered",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
+            if (!Config.ConnectToUserTablet && ev->Sender == LastKnownLeader && IsTabletActorGone(*ev, ctx.SelfID.NodeId())) {
+                ctx.Send(MakeTabletResolverID(), new TEvTabletResolver::TEvTabletProblem(TabletId, LastKnownLeader,
+                    TEvTabletResolver::TEvTabletProblem::EReason::ActorGone));
+                return Retry(ctx);
+            }
+            if (NotifyUndeliveredNodeProblem(*ev, ctx)) {
+                UnsubscribeNetworkSession(ctx);
+                return Retry(ctx);
+            }
+            ReportTabletProblemAndRetry(ctx);
         }
 
         void Handle(TEvents::TEvUndelivered::TPtr& ev, const TActorContext& ctx) {
             const auto* msg = ev->Get();
             if (msg->SourceType == TEvTabletPipe::TEvConnect::EventType) {
                 // We have connected already, ignore undelivered notifications from older attempts
-                BLOG_D("ignored unexpected TEvUndelivered for event " << msg->SourceType << " with cookie " << ev->Cookie);
+                YDB_LOG_DEBUG_CTX(ctx, "Ignored unexpected TEvUndelivered for event with cookie",
+                    {"tabletId", TabletId},
+                    {"sourceType", msg->SourceType},
+                    {"cookie", ev->Cookie},
+                    {"selfId", ctx.SelfID});
                 return;
             }
 
-            // Server usually closes pipes because there's a problem or a restart
-            NotifyTabletProblem(ctx);
+            if (!NotifyUndeliveredNodeProblem(*ev, ctx)) {
+                NotifyTabletProblem(ctx);
+            }
 
-            BLOG_D("pipe event not delivered, drop pipe");
+            YDB_LOG_DEBUG_CTX(ctx, "Pipe event not delivered, drop pipe",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
             return NotifyDisconnect(ctx);
         }
 
         void Handle(TEvTabletPipe::TEvPeerClosed::TPtr& ev, const TActorContext& ctx) {
             if (ev->InterconnectSession != InterconnectSessionId) {
                 // Ingnore TEvPeerClosed from an unexpected interconnect session
-                BLOG_D("ignore outdated peer closed from " << ev->Sender);
+                YDB_LOG_DEBUG_CTX(ctx, "Ignore outdated peer closed",
+                    {"tabletId", TabletId},
+                    {"sender", ev->Sender},
+                    {"selfId", ctx.SelfID});
                 return;
             }
 
@@ -375,7 +478,9 @@ namespace NTabletPipe {
             NotifyTabletProblem(ctx);
 
             Y_ABORT_UNLESS(ev->Get()->Record.GetTabletId() == TabletId);
-            BLOG_D("peer closed");
+            YDB_LOG_DEBUG_CTX(ctx, "Peer closed",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
             return NotifyDisconnect(ctx);
         }
 
@@ -385,7 +490,9 @@ namespace NTabletPipe {
             // Server usually closes pipes because there's a problem or a restart
             NotifyTabletProblem(ctx);
 
-            BLOG_D("peer shutdown");
+            YDB_LOG_DEBUG_CTX(ctx, "Peer shutdown",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
             if (Y_LIKELY(Config.ExpectShutdown)) {
                 ctx.Send(Owner, new TEvTabletPipe::TEvClientShuttingDown(
                         TabletId, ctx.SelfID, ServerId, ev->Get()->GetMaxForwardedSeqNo()));
@@ -393,7 +500,9 @@ namespace NTabletPipe {
         }
 
         void HandleConnect(TEvents::TEvPoisonPill::TPtr& ev, const TActorContext& ctx) {
-            BLOG_D("poison pill while connecting");
+            YDB_LOG_DEBUG_CTX(ctx, "Poison pill while connecting",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
             Y_UNUSED(ev);
             if (ServerId)
                 ctx.Send(ServerId, new TEvTabletPipe::TEvPeerClosed(TabletId, ctx.SelfID, ServerId));
@@ -403,32 +512,71 @@ namespace NTabletPipe {
 
         void Handle(TEvents::TEvPoisonPill::TPtr& ev, const TActorContext& ctx) {
             Y_UNUSED(ev);
-            BLOG_D("received poison pill");
+            YDB_LOG_DEBUG_CTX(ctx, "Received poison pill",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
             ctx.Send(ServerId, new TEvTabletPipe::TEvPeerClosed(TabletId, ctx.SelfID, ServerId));
             return NotifyDisconnect(ctx);
         }
 
         void Handle(TEvTabletPipe::TEvShutdown::TPtr& ev, const TActorContext& ctx) {
             Y_UNUSED(ev);
-            BLOG_D("received shutdown");
+            YDB_LOG_DEBUG_CTX(ctx, "Received shutdown",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
             ctx.Send(ServerId, new TEvTabletPipe::TEvPeerClosed(TabletId, SelfId(), ServerId));
             return NotifyDisconnect(ctx);
         }
 
         void HandleConnect(TEvTabletPipe::TEvShutdown::TPtr& ev, const TActorContext& ctx) {
             Y_UNUSED(ev);
-            BLOG_D("received pending shutdown");
+            YDB_LOG_DEBUG_CTX(ctx, "Received pending shutdown",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
             IsShutdown = true;
         }
 
         void HandleWait(TEvTabletPipe::TEvClientRetry::TPtr& ev, const TActorContext& ctx) {
-            Y_UNUSED(ev);
-            BLOG_D("client retry");
+            if (ev->Get()->Cookie != RetryCookie) {
+                return;
+            }
+            YDB_LOG_DEBUG_CTX(ctx, "Client retry",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
 
             LastKnownLeaderTablet = TActorId();
             LastKnownLeader = TActorId();
 
             Lookup(ctx);
+        }
+
+        void Handle(TEvTabletPipe::TEvClientUpdateGeneration::TPtr& ev, const TActorContext& ctx) {
+            const ui64 generation = ev->Get()->Generation;
+            if (ev->Sender != Owner || !ev->Get()->TabletActor || generation <= MinGeneration) {
+                return;
+            }
+            MinGeneration = generation;
+            PendingGenerationHintActor = {};
+            RetryState = {};
+            const auto state = CurrentStateFunc();
+            if (state == &TThis::StateLookup) {
+                PendingGenerationHintActor = ev->Get()->TabletActor;
+            } else if (state == &TThis::StateWait) {
+                // The scheduled timer remains in the queue. It must not wake
+                // a later retry after this lookup has already failed again.
+                ++RetryCookie;
+                Lookup(ctx);
+            } else if ((state == &TThis::StateConnect || state == &TThis::StateConnectNode)
+                    && LastKnownLeaderTablet && LastKnownLeaderTablet != ev->Get()->TabletActor) {
+                // Resolve the new incarnation without waiting for an old
+                // handshake or interconnect connection to fail.
+                UnsubscribeNetworkSession(ctx);
+                ReportTabletProblemAndRetry(ctx);
+            } else if (state == &TThis::StateWork && Generation < MinGeneration) {
+                ctx.Send(ServerId, new TEvTabletPipe::TEvPeerClosed(TabletId, SelfId(), ServerId));
+                NotifyTabletProblem(ctx);
+                NotifyDisconnect(ctx);
+            }
         }
 
         void RequestHiveInfo(ui64 hiveTabletId) {
@@ -446,7 +594,10 @@ namespace NTabletPipe {
         void Handle(TEvHive::TEvResponseHiveInfo::TPtr &ev, const TActorContext &ctx) {
             const auto &record = ev->Get()->Record;
             if (record.HasForwardRequest() && (++CurrentHiveForwards < MAX_HIVE_FORWARDS)) {
-                BLOG_I("hive request forwarded to " << record.GetForwardRequest().GetHiveTabletId());
+                YDB_LOG_INFO_CTX(ctx, "Hive request forwarded",
+                    {"tabletId", TabletId},
+                    {"hiveTabletId", record.GetForwardRequest().GetHiveTabletId()},
+                    {"selfId", ctx.SelfID});
                 CloseClient(ctx, HiveClient);
                 RequestHiveInfo(record.GetForwardRequest().GetHiveTabletId());
                 return;
@@ -471,7 +622,9 @@ namespace NTabletPipe {
             Y_UNUSED(ctx);
 
             if (HiveUidFromTabletID(TabletId) == 0)
-                BLOG_ERROR("trying to check aliveness of hand-made tablet! would definitely fail");
+            YDB_LOG_ERROR_CTX(ctx, "Checking aliveness of hand-made tablet will fail",
+                    {"tabletId", TabletId},
+                    {"selfId", ctx.SelfID});
 
             const ui64 hiveTabletId = AppData()->DomainsInfo->GetHive();
             RequestHiveInfo(hiveTabletId);
@@ -497,23 +650,39 @@ namespace NTabletPipe {
         void NotifyConnectFail(const TActorContext &ctx) {
             UnsubscribeNetworkSession(ctx);
             if (Config.CheckAliveness && !IsReservedTabletId(TabletId)) {
-                BLOG_D("connect failed, check aliveness");
+                YDB_LOG_DEBUG_CTX(ctx, "Connect failed, check aliveness",
+                    {"tabletId", TabletId},
+                    {"selfId", ctx.SelfID});
 
                 if (!Config.RetryPolicy)
-                    BLOG_ERROR("check aliveness w/o retry policy, possible perfomance hit");
+                    YDB_LOG_ERROR_CTX(ctx, "Checking aliveness without retry policy, possible performance hit",
+                        {"tabletId", TabletId},
+                        {"selfId", ctx.SelfID});
 
                 Become(&TThis::StateCheckDead, RetryState.MakeCheckDelay(), new TEvTabletPipe::TEvClientCheckDelay());
             } else {
-                BLOG_D("connect failed");
+                YDB_LOG_DEBUG_CTX(ctx, "Connect failed",
+                    {"tabletId", TabletId},
+                    {"selfId", ctx.SelfID});
                 ctx.Send(Owner, new TEvTabletPipe::TEvClientConnected(TabletId, NKikimrProto::ERROR, SelfId(), TActorId(), Leader, false, Generation));
                 return Die(ctx);
             }
         }
 
         void NotifyDisconnect(const TActorContext &ctx) {
-            BLOG_D("notify reset");
+            YDB_LOG_DEBUG_CTX(ctx, "Notify reset",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
             ctx.Send(Owner, new TEvTabletPipe::TEvClientDestroyed(TabletId, ctx.SelfID, ServerId));
             return Die(ctx);
+        }
+
+        bool NotifyUndeliveredNodeProblem(IEventHandle& ev, const TActorContext& ctx) {
+            if (InterconnectNodeId && LastCacheEpoch && !IsTabletActorGone(ev, ctx.SelfID.NodeId())) {
+                NotifyNodeProblem(ctx);
+                return true;
+            }
+            return false;
         }
 
         void NotifyNodeProblem(const TActorContext &ctx) {
@@ -539,7 +708,9 @@ namespace NTabletPipe {
         }
 
         void Lookup(const TActorContext& ctx) {
-            BLOG_D("lookup");
+            YDB_LOG_DEBUG_CTX(ctx, "Lookup",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
             TEvTabletResolver::TEvForward::TResolveFlags resolveFlags;
 
             if (Config.FollowerId) {
@@ -556,24 +727,32 @@ namespace NTabletPipe {
             Become(&TThis::StateLookup);
         }
 
-        void TryToReconnect(const TActorContext& ctx) {
+        void ReportTabletProblemAndRetry(const TActorContext& ctx) {
             if (!NotifyTabletProblem(ctx) && LastKnownLeader) {
                 // Connecting to user tablet that is not running yet
                 // Invalidate current resolve cache so we can resolve again
                 ctx.Send(MakeTabletResolverID(), new TEvTabletResolver::TEvTabletProblem(TabletId, LastKnownLeader));
             }
 
+            Retry(ctx);
+        }
+
+        void Retry(const TActorContext& ctx) {
             LastKnownLeaderTablet = TActorId();
             LastKnownLeader = TActorId();
 
             TDuration waitDuration;
             if (Config.RetryPolicy && RetryState.IsAllowedToRetry(waitDuration, Config.RetryPolicy)) {
                 if (waitDuration == TDuration::Zero()) {
-                    BLOG_D("immediate retry");
+                    YDB_LOG_DEBUG_CTX(ctx, "Immediate retry",
+                        {"tabletId", TabletId},
+                        {"selfId", ctx.SelfID});
                     Lookup(ctx);
                 } else {
-                    BLOG_D("schedule retry");
-                    ctx.Schedule(waitDuration, new TEvTabletPipe::TEvClientRetry);
+                    YDB_LOG_DEBUG_CTX(ctx, "Schedule retry",
+                        {"tabletId", TabletId},
+                        {"selfId", ctx.SelfID});
+                    ctx.Schedule(waitDuration, new TEvTabletPipe::TEvClientRetry(++RetryCookie));
                     Become(&TThis::StateWait);
                 }
             } else {
@@ -648,7 +827,9 @@ namespace NTabletPipe {
         };
 
         void Push(const TActorContext& ctx, TAutoPtr<IEventHandle>& ev) {
-            BLOG_D("push event to server");
+            YDB_LOG_DEBUG_CTX(ctx, "Push event to server",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
 
             if (!InterconnectSessionId) {
                 switch (ev->GetTypeRewrite()) {
@@ -689,8 +870,9 @@ namespace NTabletPipe {
         }
 
         void SendEvent(IEventHandle* ev, const TActorContext& ctx) {
-            LOG_DEBUG(ctx, NKikimrServices::PIPE_CLIENT, "TClient[%" PRIu64 "]::SendEvent %s", TabletId,
-                ctx.SelfID.ToString().c_str());
+            YDB_LOG_DEBUG_CTX(ctx, "Send event",
+                {"tabletId", TabletId},
+                {"selfId", ctx.SelfID});
 
             if (InterconnectSessionId) {
                 Y_ABORT_UNLESS(ev->Recipient.NodeId() == InterconnectNodeId,
@@ -727,6 +909,9 @@ namespace NTabletPipe {
         TActorId ServerId;
         TQueueInplace<TAutoPtr<IEventHandle>, 32> PayloadQueue;
         TClientRetryState RetryState;
+        ui64 RetryCookie = 0;
+        ui64 MinGeneration = 0;
+        TActorId PendingGenerationHintActor;
         bool Leader;
         ui64 Generation = 0;
         TActorId HiveClient;

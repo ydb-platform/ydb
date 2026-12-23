@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 ENV(TZ="UTC+23")
 
@@ -6,6 +6,7 @@ SRCS(
     yql_aws_signature.cpp
     yql_http_default_retry_policy.cpp
     yql_http_gateway.cpp
+    yql_http_pool_cap_pusher.cpp
 )
 
 PEERDIR(
@@ -15,20 +16,21 @@ PEERDIR(
     ydb/library/actors/http
     ydb/library/actors/prof
     ydb/library/actors/protos
+    ydb/library/yql/dq/actors/common
     yql/essentials/providers/common/proto
     yql/essentials/public/issue
     yql/essentials/utils
     yql/essentials/utils/log
 )
 
-YQL_LAST_ABI_VERSION()
-
 END()
 
 RECURSE(
     mock
+    ut_helpers
 )
 
 RECURSE_FOR_TESTS(
     ut
+    ut_large
 )

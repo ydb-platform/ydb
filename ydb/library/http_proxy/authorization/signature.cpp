@@ -2,6 +2,7 @@
 #include "signature.h"
 
 #include <ydb/library/http_proxy/error/error.h>
+#include <ydb/services/sqs_topic/queue_url/utils.h>
 
 #include <library/cpp/http/io/stream.h>
 #include <library/cpp/http/misc/parsed_request.h>
@@ -113,6 +114,10 @@ const TString& TAwsRequestSignV4::GetRegion() const {
     return AwsRegion_;
 }
 
+const TString& TAwsRequestSignV4::GetService() const {
+    return AwsService_;
+}
+
 const TString& TAwsRequestSignV4::GetAccessKeyId() const {
     return AccessKeyId_;
 }
@@ -133,6 +138,10 @@ TString TAwsRequestSignV4::CalcSignature(const TString& secretKey) const {
     return to_lower(HexEncode(signatureHmac.data(), signatureHmac.size()));
 }
 
+bool TAwsRequestSignV4::Empty() const {
+    return Empty_;
+}
+
 void TAwsRequestSignV4::ParseAuthorization(const THttpInput& input) {
     for (const auto& header : input.Headers()) {
         if (AsciiEqualsIgnoreCase(header.Name(), AUTHORIZATION_HEADER)) {
@@ -146,9 +155,36 @@ void TAwsRequestSignV4::ParseAuthorization(const THttpInput& input) {
             AwsDate_ = TString(credential.NextTok(pathDelim));
             AwsRegion_ = TString(credential.NextTok(pathDelim));
             AwsService_ = TString(credential.NextTok(pathDelim));
+
+            Empty_ = false;
             break;
         }
     }
+}
+
+// The SDK signs the path after URI.normalize() drops the empty segment in "//",
+// then the Apache client rewrites that "//" to "/%2F". Collapse the restored
+// path so the canonical URI matches the signed string. Leave any other path
+// unchanged: a literal "%2F" is encoded again as "%252F".
+TString CanonicalUriPath(TStringBuf wirePath) {
+    const TString restored = NSqsTopic::UndoJavaSdkDoubleSlash(wirePath);
+    if (restored == wirePath) {
+        return TString{wirePath};
+    }
+    const auto parsed = NSqsTopic::ParseQueueUrlPath(restored);
+    if (!parsed.has_value() || !parsed->Database.StartsWith('/')) {
+        return TString{wirePath};
+    }
+
+    TString collapsed;
+    collapsed.reserve(restored.size());
+    for (const char c : restored) {
+        if (c == '/' && !collapsed.empty() && collapsed.back() == '/') {
+            continue;
+        }
+        collapsed.push_back(c);
+    }
+    return collapsed;
 }
 
 static TString UriEncode(const TStringBuf input, bool encodeSlash = false) {
@@ -175,7 +211,7 @@ void TAwsRequestSignV4::MakeCanonicalRequest(const THttpInput& input, const TPar
     // METHOD
     canonicalRequest << parsed.Method << newline;
     // PATH
-    canonicalRequest << UriEncode(parsed.Path) << newline;
+    canonicalRequest << UriEncode(CanonicalUriPath(parsed.Path)) << newline;
     // CGI
     TCgiParameters cgi(parsed.Cgi);
     TMap<TString, TVector<TString>> sortedCgi;

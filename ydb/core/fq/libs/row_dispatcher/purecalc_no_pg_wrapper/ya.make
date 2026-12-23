@@ -1,5 +1,7 @@
-LIBRARY()
+YQL_LIBRARY()
 
-INCLUDE(${ARCADIA_ROOT}/yql/essentials/public/purecalc/common/ya.make.inc)
+NO_LINT()
+
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/public/purecalc/impl/ya.make.inc)
 
 END()

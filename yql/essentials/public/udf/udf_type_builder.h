@@ -3,6 +3,7 @@
 #include "udf_counter.h"
 #include "udf_types.h"
 #include "udf_ptr.h"
+#include "udf_secure_params_provider.h"
 #include "udf_string_ref.h"
 #include "udf_type_size_check.h"
 #include "udf_value.h"
@@ -14,16 +15,6 @@ namespace NYql::NUdf {
 
 class TStringRef;
 class IBoxedValue;
-
-///////////////////////////////////////////////////////////////////////////////
-// ISecureParamsProvider
-///////////////////////////////////////////////////////////////////////////////
-
-class ISecureParamsProvider {
-public:
-    virtual ~ISecureParamsProvider() = default;
-    virtual bool GetSecureParam(NUdf::TStringRef key, NUdf::TStringRef& value) const = 0;
-};
 
 template <typename T>
 struct TAutoMap {
@@ -114,7 +105,6 @@ class IOptionalTypeBuilder: public ITypeBuilder {
 public:
     using TPtr = TUniquePtr<IOptionalTypeBuilder>;
 
-public:
     template <typename T, typename = std::enable_if_t<TKnownDataType<T>::Result>>
     inline IOptionalTypeBuilder& Item() {
         return Item(TDataType<T>::Id);
@@ -134,7 +124,6 @@ class IListTypeBuilder: public ITypeBuilder {
 public:
     using TPtr = TUniquePtr<IListTypeBuilder>;
 
-public:
     template <typename T, typename = std::enable_if_t<TKnownDataType<T>::Result>>
     inline IListTypeBuilder& Item() {
         return Item(TDataType<T>::Id);
@@ -154,7 +143,6 @@ class IVariantTypeBuilder: public ITypeBuilder {
 public:
     using TPtr = TUniquePtr<IVariantTypeBuilder>;
 
-public:
     // type must be either tuple or struct
     virtual IVariantTypeBuilder& Over(const TType* type) = 0;
     virtual IVariantTypeBuilder& Over(const ITypeBuilder& type) = 0;
@@ -169,7 +157,6 @@ class IStreamTypeBuilder: public ITypeBuilder {
 public:
     using TPtr = TUniquePtr<IStreamTypeBuilder>;
 
-public:
     template <typename T, typename = std::enable_if_t<TKnownDataType<T>::Result>>
     inline IStreamTypeBuilder& Item() {
         return Item(TDataType<T>::Id);
@@ -189,7 +176,6 @@ class IDictTypeBuilder: public ITypeBuilder {
 public:
     using TPtr = TUniquePtr<IDictTypeBuilder>;
 
-public:
     template <typename T, typename = std::enable_if_t<TKnownDataType<T>::Result>>
     inline IDictTypeBuilder& Key() {
         return Key(TDataType<T>::Id);
@@ -218,7 +204,6 @@ class ISetTypeBuilder: public ITypeBuilder {
 public:
     using TPtr = TUniquePtr<ISetTypeBuilder>;
 
-public:
     template <typename T, typename = std::enable_if_t<TKnownDataType<T>::Result>>
     inline ISetTypeBuilder& Key() {
         return Key(TDataType<T>::Id);
@@ -238,7 +223,6 @@ class IStructTypeBuilder: public ITypeBuilder {
 public:
     using TPtr = TUniquePtr<IStructTypeBuilder>;
 
-public:
     template <typename T, typename = std::enable_if_t<TKnownDataType<T>::Result>>
     inline IStructTypeBuilder& AddField(
         const TStringRef& name, ui32* index)
@@ -267,7 +251,6 @@ class IEnumTypeBuilder: public ITypeBuilder {
 public:
     using TPtr = TUniquePtr<IEnumTypeBuilder>;
 
-public:
     virtual IEnumTypeBuilder& AddField(
         const TStringRef& name, ui32* index) = 0;
 };
@@ -281,7 +264,6 @@ class ITupleTypeBuilder: public ITypeBuilder {
 public:
     using TPtr = TUniquePtr<ITupleTypeBuilder>;
 
-public:
     template <typename T, typename = std::enable_if_t<TKnownDataType<T>::Result>>
     ITupleTypeBuilder& Add() {
         return Add(TDataType<T>::Id);
@@ -301,7 +283,6 @@ class ICallableTypeBuilder: public ITypeBuilder {
 public:
     using TPtr = TUniquePtr<ICallableTypeBuilder>;
 
-public:
     template <typename T, typename = std::enable_if_t<TKnownDataType<T>::Result>>
     ICallableTypeBuilder& Returns() {
         return Returns(TDataType<T>::Id);
@@ -342,7 +323,6 @@ class IFunctionArgTypesBuilder {
 public:
     using TPtr = TUniquePtr<IFunctionArgTypesBuilder>;
 
-public:
     explicit IFunctionArgTypesBuilder(IFunctionTypeInfoBuilder& parent)
         : Parent_(parent)
     {
@@ -425,7 +405,6 @@ public:
     {
     }
 
-public:
     template <typename T, typename = std::enable_if_t<TKnownDataType<T>::Result>>
     inline IBlockTypeBuilder& Item() {
         return Item(TDataType<T>::Id);
@@ -453,7 +432,6 @@ public:
     {
     }
 
-public:
     template <typename T, typename = std::enable_if_t<TKnownDataType<T>::Result>>
     inline ILinearTypeBuilder& Item() {
         return Item(TDataType<T>::Id);
@@ -687,7 +665,18 @@ public:
 };
 #endif
 
-#if UDF_ABI_COMPATIBILITY_VERSION_CURRENT >= UDF_ABI_COMPATIBILITY_VERSION(2, 44)
+#if UDF_ABI_COMPATIBILITY_VERSION_CURRENT >= UDF_ABI_COMPATIBILITY_VERSION(2, 47)
+class IFunctionTypeInfoBuilder20: public IFunctionTypeInfoBuilder19 {
+public:
+    // You should not use this method for defining UDF signatures, it's used for runtime behavior change only.
+    // For example, add extra input validation based on runtime setting.
+    virtual TStringRef GetRuntimeSetting(TStringRef name) const = 0;
+};
+#endif
+
+#if UDF_ABI_COMPATIBILITY_VERSION_CURRENT >= UDF_ABI_COMPATIBILITY_VERSION(2, 47)
+using IFunctionTypeInfoBuilderImpl = IFunctionTypeInfoBuilder20;
+#elif UDF_ABI_COMPATIBILITY_VERSION_CURRENT >= UDF_ABI_COMPATIBILITY_VERSION(2, 44)
 using IFunctionTypeInfoBuilderImpl = IFunctionTypeInfoBuilder19;
 #elif UDF_ABI_COMPATIBILITY_VERSION_CURRENT >= UDF_ABI_COMPATIBILITY_VERSION(2, 43)
 using IFunctionTypeInfoBuilderImpl = IFunctionTypeInfoBuilder18;

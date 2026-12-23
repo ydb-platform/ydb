@@ -1,6 +1,6 @@
 # Обзор утилиты {{ ydb-short-name }} DSTool
 
-С помощью утилиты {{ ydb-short-name }} DSTool вы можете управлять дисковой подсистемой кластера {{ ydb-short-name }}. Чтобы установить и настроить утилиту, выполните [инструкцию](install.md).
+С помощью утилиты {{ ydb-short-name }} DSTool вы можете управлять дисковой подсистемой кластера {{ ydb-short-name }}. Чтобы установить и настроить утилиту, выполните [инструкцию](install.md). Перед работой с кластером настройте [подключение и аутентификацию](connect.md).
 
 Утилита {{ ydb-short-name }} DSTool включает следующие команды:
 
@@ -11,6 +11,7 @@
 | pdisk remove-by-serial | Удалить PDisk из набора по серийному номеру. |
 | pdisk set | Задать параметры PDisk'а. |
 | pdisk list | Вывести список PDisk'ов. |
+| [pdisk populate](pdisk-populate.md) | Разместить те же VDisk'и на другом PDisk для тестирования устройства. |
 | vdisk evict | Переместить VDisk'и на другие PDisk'и. |
 | vdisk remove-donor | Удалить VDisk-донор. |
 | vdisk wipe | Очистить VDisk'и |

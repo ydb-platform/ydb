@@ -1,0 +1,13 @@
+$project = ($values) -> {
+    $wide = YQL::ExpandMap(YQL::ToFlow($values), ($item) -> ($item));
+    $before = YQL::WideFilter($wide, ($item) -> ($item >= 0L));
+    $mapped = YQL::WideMap($before, ($item) -> ($item + 1L));
+    $after = YQL::WideFilter($mapped, ($item) -> ($item <= 4L));
+    RETURN ListLast(YQL::ForwardList(YQL::NarrowMap($after, ($item) -> ($item))));
+};
+
+SELECT
+    $project(values) AS value
+FROM
+    Input
+;

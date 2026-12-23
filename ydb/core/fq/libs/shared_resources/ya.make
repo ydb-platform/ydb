@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     db_exec.cpp
@@ -18,6 +18,7 @@ PEERDIR(
     ydb/core/util
     ydb/library/actors/core
     ydb/library/db_pool
+    ydb/library/db_pool/protos
     ydb/library/logger
     ydb/library/security
     ydb/public/sdk/cpp/src/client/driver
@@ -25,8 +26,6 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/extension_common
     ydb/public/sdk/cpp/src/client/table
 )
-
-YQL_LAST_ABI_VERSION()
 
 END()
 

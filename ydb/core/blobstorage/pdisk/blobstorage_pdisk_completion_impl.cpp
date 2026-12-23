@@ -32,8 +32,13 @@ void TCompletionLogWrite::Exec(TActorSystem *actorSystem) {
 
     auto sendResponse = [&] (TLogWrite *evLog) {
         Y_VERIFY_DEBUG(evLog->Result);
-        ui32 results = evLog->Result->Results.size();
-        actorSystem->Send(evLog->Sender, evLog->Result.Release());
+        auto& batch = *evLog->Result;
+        const ui32 results = batch.Results.size();
+        auto reply = NActors::MakeEventUnique<TEvLogResult>(batch.Status, batch.StatusFlags,
+            std::move(batch.ErrorReason), batch.LogChunkCount);
+        reply->Headroom = batch.Headroom;
+        reply->Results = std::move(batch.Results);
+        actorSystem->Send(evLog->Sender, reply.release());
         PDisk->Mon.WriteLog.CountMultipleResponses(results);
     };
 
@@ -43,13 +48,16 @@ void TCompletionLogWrite::Exec(TActorSystem *actorSystem) {
         TLogWrite &evLog = *(*it);
         evLog.Replied = true;
         TLogWrite *&batch = batchMap[evLog.Owner];
-        LOG_DEBUG_S(*actorSystem, NKikimrServices::BS_PDISK, "PDiskId# " << PDisk->PCtx->PDiskId
-                << " ReqId# " << evLog.ReqId.Id << " TEvLogResult Sender# " << evLog.Sender.LocalId()
-                << " Lsn# " << evLog.Lsn << " Latency# " << evLog.LifeDurationMs(now)
-                << " InputTime# " << HPMilliSeconds(evLog.InputTime - evLog.CreationTime)
-                << " ScheduleTime# " << HPMilliSeconds(evLog.ScheduleTime - evLog.InputTime)
-                << " DeviceTime# " << HPMilliSeconds(now - evLog.ScheduleTime)
-                << " Size# " << evLog.Data.size());
+        YDB_LOG_DEBUG_CTX_COMP(*actorSystem, NKikimrServices::BS_PDISK, "TEvLogResult",
+            {"PDiskId", PDisk->PCtx->PDiskId},
+            {"reqId", evLog.ReqId.Id},
+            {"sender", evLog.Sender.LocalId()},
+            {"lsn", evLog.Lsn},
+            {"latency", evLog.LifeDurationMs(now)},
+            {"inputTime", HPMilliSeconds(evLog.InputTime - evLog.CreationTime)},
+            {"scheduleTime", HPMilliSeconds(evLog.ScheduleTime - evLog.InputTime)},
+            {"deviceTime", HPMilliSeconds(now - evLog.ScheduleTime)},
+            {"size", evLog.Data.size()});
         LWTRACK(PDiskLogWriteComplete, evLog.Orbit, PDisk->PCtx->PDiskId, evLog.ReqId.Id, HPSecondsFloat(evLog.CreationTime),
                 double(evLog.Cost) / 1000000.0,
                 HPMilliSecondsFloat(now - evLog.CreationTime),
@@ -101,11 +109,11 @@ void TCompletionLogWrite::Exec(TActorSystem *actorSystem) {
 
 void TCompletionLogWrite::Release(TActorSystem *actorSystem) {
     for (TLogWrite *logWrite : LogWriteQueue) {
-        auto res = MakeHolder<TEvLogResult>(NKikimrProto::CORRUPTED,
+        auto res = NActors::MakeEventUnique<TEvLogResult>(NKikimrProto::CORRUPTED,
             NKikimrBlobStorage::StatusIsValid, ErrorReason, PDisk->Keeper.GetLogChunkCount());
         logWrite->Replied = true;
         res->Results.emplace_back(logWrite->Lsn, logWrite->Cookie);
-        actorSystem->Send(logWrite->Sender, res.Release());
+        actorSystem->Send(logWrite->Sender, res.release());
         PDisk->Mon.WriteLog.CountResponse();
     }
 
@@ -126,7 +134,9 @@ TCompletionChunkReadPart::TCompletionChunkReadPart(TPDisk *pDisk, TIntrusivePtr<
     , CommonBufferOffset(commonBufferOffset)
     , CumulativeCompletion(cumulativeCompletion)
     , ChunkNonce(CumulativeCompletion->GetChunkNonce())
-    , Buffer(PDisk->BufferPool->Pop())
+    // Only an encrypted part is read into a pool buffer and decrypted from it; the others go straight into
+    // the common buffer.
+    , Buffer(read->ChunkEncrypted ? TBuffer::TPtr(PDisk->BufferPool->Pop()) : TBuffer::TPtr())
     , IsTheLastPart(isTheLastPart)
     , Span(read->Span.CreateChild(TWilson::PDiskDetailed, "PDisk.ChunkRead.CompletionPart"))
 {
@@ -168,8 +178,6 @@ void TCompletionChunkReadPart::UnencryptData(TActorSystem *actorSystem) {
 
     ui8* source = Buffer->Data();
 
-    TPDiskStreamCypher cypher(PDisk->Cfg->EnableSectorEncryption);
-    cypher.SetKey(format.ChunkKey);
     ui64 sectorIdx = firstSector;
 
     ui32 sectorPayloadSize;
@@ -183,14 +191,16 @@ void TCompletionChunkReadPart::UnencryptData(TActorSystem *actorSystem) {
     ui32 beginBadUserOffset = 0xffffffff;
     ui32 endBadUserOffset = 0xffffffff;
     ui32 userSectorSize = format.SectorPayloadSize();
+    // Sectors of one read were written the same way: remember the hash mode across them.
+    TPDiskHashCalculator hasher;
     while (PayloadReadSize > 0) {
         ui32 beginUserOffset = sectorIdx * userSectorSize;
 
-        TSectorRestorator restorator(false, 1, false,
-            format, PDisk->PCtx.get(), &PDisk->Mon, PDisk->BufferPool.Get());
+        TSectorRestorator restorator(false, 1, false, format, PDisk->PCtx.get(), &PDisk->Mon, PDisk->BufferPool.Get(),
+            Read->BlobId);
         ui64 lastNonce = Min((ui64)0, ChunkNonce - 1);
         restorator.Restore(source, format.Offset(Read->ChunkIdx, sectorIdx), format.MagicDataChunk, lastNonce,
-                Read->Owner);
+            Read->Owner, &hasher);
 
         const ui32 sectorCount = 1;
         if (restorator.GoodSectorCount != sectorCount) {
@@ -200,12 +210,14 @@ void TCompletionChunkReadPart::UnencryptData(TActorSystem *actorSystem) {
             endBadUserOffset = beginUserOffset + userSectorSize;
         } else {
             if (beginBadUserOffset != 0xffffffff) {
-                LOG_INFO_S(*actorSystem, NKikimrServices::BS_PDISK, "PDiskId# " << PDisk->PCtx->PDiskId
-                        << " ReqId# " << Read->ReqId
-                        << " Can't read chunk chunkIdx# " << Read->ChunkIdx
-                        << " for owner# " << Read->Owner
-                        << " beginBadUserOffet# " << beginBadUserOffset << " endBadUserOffset# " << endBadUserOffset
-                        << " due to multiple sectors with incorrect hashes. Marker# BPC001");
+                YDB_LOG_INFO_CTX_COMP(*actorSystem, NKikimrServices::BS_PDISK, "Can't read chunk due to multiple sectors with incorrect hashes",
+                    {"PDiskId", PDisk->PCtx->PDiskId},
+                    {"reqId", Read->ReqId},
+                    {"chunkIdx", Read->ChunkIdx},
+                    {"owner", Read->Owner},
+                    {"beginBadUserOffet", beginBadUserOffset},
+                    {"endBadUserOffset", endBadUserOffset},
+                    {"marker", "BPC001"});
                 CumulativeCompletion->AddGap(beginBadUserOffset, endBadUserOffset);
                 beginBadUserOffset = 0xffffffff;
                 endBadUserOffset = 0xffffffff;
@@ -221,20 +233,23 @@ void TCompletionChunkReadPart::UnencryptData(TActorSystem *actorSystem) {
             TDataSectorFooter *footer = (TDataSectorFooter*) (source + format.SectorSize - sizeof(TDataSectorFooter));
             if (footer->Nonce != ChunkNonce + sectorIdx) {
                 ui32 userOffset = sectorIdx * userSectorSize;
-                LOG_INFO_S(*actorSystem, NKikimrServices::BS_PDISK, "PDiskId# " << PDisk->PCtx->PDiskId
-                        << " ReqId# " << Read->ReqId
-                        << " Can't read chunk chunkIdx# " << Read->ChunkIdx
-                        << " for owner# " << Read->Owner
-                        << " nonce mismatch: expected# " << (ui64)(ChunkNonce + sectorIdx)
-                        << ", on-disk# " << (ui64)footer->Nonce
-                        << " for userOffset# " << userOffset
-                        << " ! Marker# BPC002");
+                YDB_LOG_INFO_CTX_COMP(*actorSystem, NKikimrServices::BS_PDISK, "Can't read chunk for nonce mismatch: for !",
+                    {"PDiskId", PDisk->PCtx->PDiskId},
+                    {"reqId", Read->ReqId},
+                    {"chunkIdx", Read->ChunkIdx},
+                    {"owner", Read->Owner},
+                    {"expected", (ui64)(ChunkNonce + sectorIdx)},
+                    {"onDiskNonce", (ui64)footer->Nonce},
+                    {"userOffset", userOffset},
+                    {"marker", "BPC002"});
                 if (beginBadUserOffset == 0xffffffff) {
                     beginBadUserOffset = userOffset;
                 }
                 endBadUserOffset = beginUserOffset + userSectorSize;
                 memset(Destination, 0, sectorPayloadSize);
             } else {
+                TPDiskStreamCypher cypher(footer->IsEncrypted());
+                cypher.SetKey(format.ChunkKey);
                 cypher.StartMessage(footer->Nonce);
                 if (sectorOffset > 0 || intptr_t(Destination) % 32) {
                     cypher.InplaceEncrypt(source, sectorOffset + sectorPayloadSize);
@@ -262,12 +277,14 @@ void TCompletionChunkReadPart::UnencryptData(TActorSystem *actorSystem) {
         ++sectorIdx;
     }
     if (beginBadUserOffset != 0xffffffff) {
-        LOG_INFO_S(*actorSystem, NKikimrServices::BS_PDISK, "PDiskId# " << PDisk->PCtx->PDiskId
-            << " ReqId# " << Read->ReqId
-            << " Can't read chunk chunkIdx# " << Read->ChunkIdx
-            << " for owner# " << Read->Owner
-            << " beginBadUserOffet# " << beginBadUserOffset << " endBadUserOffset# " << endBadUserOffset
-            << " due to multiple sectors with incorrect hashes/nonces. Marker# BPC003");
+        YDB_LOG_INFO_CTX_COMP(*actorSystem, NKikimrServices::BS_PDISK, "Can't read chunk for to multiple sectors with incorrect hashes/nonces",
+            {"PDiskId", PDisk->PCtx->PDiskId},
+            {"reqId", Read->ReqId},
+            {"chunkIdx", Read->ChunkIdx},
+            {"owner", Read->Owner},
+            {"beginBadUserOffet", beginBadUserOffset},
+            {"endBadUserOffset", endBadUserOffset},
+            {"marker", "BPC003"});
         CumulativeCompletion->AddGap(beginBadUserOffset, endBadUserOffset);
         beginBadUserOffset = 0xffffffff;
         endBadUserOffset = 0xffffffff;
@@ -352,13 +369,17 @@ TCompletionChunkRead::~TCompletionChunkRead() {
 
 void TCompletionChunkRead::Exec(TActorSystem *actorSystem) {
     Read->Span.Event("PDisk.CompletionChunkRead.Exec");
-    THolder<TEvChunkReadResult> result = MakeHolder<TEvChunkReadResult>(NKikimrProto::OK,
+    auto result = NActors::MakeEventUnique<TEvChunkReadResult>(NKikimrProto::OK,
         Read->ChunkIdx, Read->Offset, Read->Cookie, PDisk->GetStatusFlags(Read->Owner, Read->OwnerGroupType), "");
 
     if (!Read->ChunkEncrypted) {
         size_t headroom = Read->Offset % PDisk->Format.SectorSize;
         auto newBuf = CommonBuffer.SubstrRaw(headroom, CommonBuffer.Size() - headroom);
         CommonBuffer.SetData(std::move(newBuf));
+    }
+    if (Read->RawSectors) {
+        result->RawSectors = true;
+        result->ChunkNonce = ChunkNonce;
     }
     result->Data = std::move(CommonBuffer);
     CommonBuffer.Clear();
@@ -367,15 +388,18 @@ void TCompletionChunkRead::Exec(TActorSystem *actorSystem) {
     result->Data.Commit();
 
     Y_VERIFY(Read);
-    LOG_DEBUG_S(*actorSystem, NKikimrServices::BS_PDISK, "Reply from TCompletionChunkRead, PDiskId# " << PDisk->PCtx->PDiskId << " ReqId# " << Read->ReqId.Id
-            << " " << result->ToString() << " To# " << Read->Sender.LocalId());
+    YDB_LOG_DEBUG_CTX_COMP(*actorSystem, NKikimrServices::BS_PDISK, "Reply from TCompletionChunkRead,",
+        {"PDiskId", PDisk->PCtx->PDiskId},
+        {"reqId", Read->ReqId.Id},
+        {"resultString", result->ToString()},
+        {"to", Read->Sender.LocalId()});
 
     double responseTimeMs = HPMilliSecondsFloat(HPNow() - Read->CreationTime);
     PDisk->Mon.IncrementResponseTime(Read->PriorityClass, responseTimeMs, Read->Size);
     LWTRACK(PDiskChunkResponseTime, Read->Orbit, PDisk->PCtx->PDiskId, Read->ReqId.Id, Read->PriorityClass, responseTimeMs,
             Read->Size);
 
-    actorSystem->Send(Read->Sender, result.Release());
+    actorSystem->Send(Read->Sender, result.release());
     Read->IsReplied = true;
     Read->Span.EndOk();
 
@@ -389,14 +413,17 @@ void TCompletionChunkRead::ReplyError(TActorSystem *actorSystem, TString reason)
 
     TStringStream error;
     error << "Reply Error from TCompletionChunkRead PDiskId# " << PDisk->PCtx->PDiskId << " ReqId# " << Read->ReqId << " reason# " << reason;
-    auto result = MakeHolder<TEvChunkReadResult>(NKikimrProto::CORRUPTED,
+    auto result = NActors::MakeEventUnique<TEvChunkReadResult>(NKikimrProto::CORRUPTED,
             Read->ChunkIdx, Read->Offset, Read->Cookie,
             PDisk->GetStatusFlags(Read->Owner, Read->OwnerGroupType), error.Str());
 
     result->Data.SetDebugInfoGenerator(PDisk->DebugInfoGenerator);
 
-    LOG_WARN_S(*actorSystem, NKikimrServices::BS_PDISK, error.Str());
-    actorSystem->Send(Read->Sender, result.Release());
+    YDB_LOG_WARN_CTX_COMP(*actorSystem, NKikimrServices::BS_PDISK, "Reply Error from TCompletionChunkRead",
+        {"PDiskId", PDisk->PCtx->PDiskId},
+        {"reqId", Read->ReqId},
+        {"reason", reason});
+    actorSystem->Send(Read->Sender, result.release());
     Read->IsReplied = true;
     Read->Span.EndError(reason);
 }
@@ -420,16 +447,17 @@ bool TCompletionChunkRead::PartReadComplete(TActorSystem *actorSystem) {
 void TCompletionEventSender::Exec(TActorSystem *actorSystem) {
     if (actorSystem) {
         if (Event) {
-            LOG_DEBUG_S(*actorSystem, NKikimrServices::BS_PDISK, "TCompletionEventSender " << Event->ToString());
+            YDB_LOG_DEBUG_CTX_COMP(*actorSystem, NKikimrServices::BS_PDISK, "TCompletionEventSender",
+                {"eventString", Event->ToString()});
         } else {
-            LOG_DEBUG_S(*actorSystem, NKikimrServices::BS_PDISK, "TCompletionEventSender no event");
+            YDB_LOG_DEBUG_CTX_COMP(*actorSystem, NKikimrServices::BS_PDISK, "TCompletionEventSender no event");
         }
     }
     if (Event) {
-        actorSystem->Send(Recipient, Event.Release());
+        actorSystem->Send(Recipient, Event.release());
     }
     if (Req) {
-        PDisk->InputRequest(Req.Release());
+        PDisk->InputRequest(Req.release());
     }
     if (Counter) {
         Counter->Inc();
@@ -439,10 +467,11 @@ void TCompletionEventSender::Exec(TActorSystem *actorSystem) {
 
 void TChunkTrimCompletion::Exec(TActorSystem *actorSystem) {
     double responseTimeMs = HPMilliSecondsFloat(HPNow() - StartTime);
-    LOG_DEBUG_S(*actorSystem, NKikimrServices::BS_PDISK,
-            "PDiskId# " << PDisk->PCtx->PDiskId << " ReqId# " << ReqId
-            << " TChunkTrimCompletion timeMs# "
-            << ui64(responseTimeMs) << " sizeBytes# " << SizeBytes);
+    YDB_LOG_DEBUG_CTX_COMP(*actorSystem, NKikimrServices::BS_PDISK, "TChunkTrimCompletion",
+        {"PDiskId", PDisk->PCtx->PDiskId},
+        {"reqId", ReqId},
+        {"timeMs", ui64(responseTimeMs)},
+        {"sizeBytes", SizeBytes});
     LWPROBE(PDiskTrimResponseTime, PDisk->PCtx->PDiskId, ReqId.Id, responseTimeMs, SizeBytes);
     PDisk->Mon.Trim.CountResponse();
     TTryTrimChunk *tryTrim = PDisk->ReqCreator.CreateFromArgs<TTryTrimChunk>(SizeBytes);
@@ -451,11 +480,12 @@ void TChunkTrimCompletion::Exec(TActorSystem *actorSystem) {
 }
 
 void TChunkShredCompletion::Exec(TActorSystem *actorSystem) {
-    LOG_TRACE_S(*actorSystem, NKikimrServices::BS_PDISK_SHRED,
-            "PDiskId# " << PDisk->PCtx->PDiskId << " ReqId# " << ReqId
-            << " TChunkShredCompletion Chunk# " << Chunk
-            << " SectorIdx# " << SectorIdx
-            << " SizeBytes# " << SizeBytes);
+    YDB_LOG_TRACE_CTX_COMP(*actorSystem, NKikimrServices::BS_PDISK_SHRED, "TChunkShredCompletion",
+        {"PDiskId", PDisk->PCtx->PDiskId},
+        {"reqId", ReqId},
+        {"chunk", Chunk},
+        {"sectorIdx", SectorIdx},
+        {"sizeBytes", SizeBytes});
     PDisk->Mon.ChunkShred.CountResponse();
     TChunkShredResult *shredResult = PDisk->ReqCreator.CreateFromArgs<TChunkShredResult>(Chunk, SectorIdx, SizeBytes);
     PDisk->InputRequest(shredResult);

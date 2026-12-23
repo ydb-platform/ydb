@@ -1,5 +1,7 @@
 #include "mediator_impl.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_MEDIATOR
+
 namespace NKikimr {
 namespace NTxMediator {
 
@@ -25,7 +27,7 @@ struct TTxMediator::TTxConfigure : public TTransactionBase<TTxMediator> {
         Y_ABORT_UNLESS(TimeCastBuketsPerMediator);
     }
 
-    TTxType GetTxType() const override { return TXTYPE_INIT; }
+    TTxType GetTxType() const override { return TXTYPE_CONFIGURE; }
 
     bool Execute(TTransactionContext &txc, const TActorContext&) override {
         NIceDb::TNiceDb db(txc.DB);
@@ -71,10 +73,9 @@ struct TTxMediator::TTxConfigure : public TTransactionBase<TTxMediator> {
     }
 
     void Complete(const TActorContext &ctx) override {
-        LOG_DEBUG_S(ctx, NKikimrServices::TX_MEDIATOR,
-             "tablet# " << Self->TabletID() <<
-             " version# " << Version <<
-             " TTxConfigure Complete");
+        YDB_LOG_DEBUG_CTX(ctx, "TTxConfigure Complete",
+            {"tablet", Self->TabletID()},
+            {"version", Version});
         if (ConfigurationApplied)
             Self->Execute(Self->CreateTxInit(), ctx);
 

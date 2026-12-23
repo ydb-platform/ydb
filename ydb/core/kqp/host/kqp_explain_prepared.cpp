@@ -1,12 +1,15 @@
 #include "kqp_host_impl.h"
 
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/host/kqp_transform.h>
 #include <ydb/core/kqp/opt/kqp_query_plan.h>
+#include <ydb/core/kqp/opt/rbo/kqp_rbo.h>
 
-namespace NKikimr {
-namespace NKqp {
+namespace NKikimr::NKqp {
+
+namespace {
 
 using namespace NYql;
 using namespace NYql::NNodes;
@@ -64,13 +67,20 @@ public:
             ++CurrentTxIndex;
         }
 
-        PhyQuerySetTxPlans(query, TKqpPhysicalQuery(TransformCtx->ExplainTransformerInput),
-            TKqpPhysicalQuery(input), std::move(TxResults),
+        SetPlans(input, query, TKqpPhysicalQuery(TransformCtx->ExplainTransformerInput), TKqpPhysicalQuery(input), std::move(TxResults), 
             ctx, Gateway->GetDatabase(), Cluster, TransformCtx->Tables, TransformCtx->Config, TypeCtx, OptimizeCtx);
-        query.SetQueryAst(KqpExprToPrettyString(*input, ctx));
 
-        TransformCtx->ExplainTransformerInput = nullptr;
         return TStatus::Ok;
+    }
+
+    virtual void SetPlans(NYql::TExprNode::TPtr input, NKqpProto::TKqpPhyQuery& queryProto, const NYql::NNodes::TKqpPhysicalQuery& query, const NYql::NNodes::TKqpPhysicalQuery& peepHoleOptimizedQuery,
+             TVector<TVector<NKikimrMiniKQL::TResult>> pureTxResults, NYql::TExprContext& ctx, const TString& database,
+            const TString& cluster, const TIntrusivePtr<NYql::TKikimrTablesData> tablesData, NYql::TKikimrConfiguration::TPtr config,
+            NYql::TTypeAnnotationContext& typeCtx, TIntrusivePtr<NOpt::TKqpOptimizeContext> optCtx) {
+
+        PhyQuerySetTxPlans(queryProto, query, peepHoleOptimizedQuery, pureTxResults, ctx, database, cluster, tablesData, config, typeCtx, optCtx);
+        queryProto.SetQueryAst(KqpExprToPrettyString(*input, ctx, config->GetEnableCompilerOptimizations()));
+        TransformCtx->ExplainTransformerInput = nullptr;
     }
 
     NThreading::TFuture<void> DoGetAsyncFuture(const NYql::TExprNode& /*input*/) override {
@@ -100,7 +110,7 @@ public:
         TxResults.clear();
     }
 
-private:
+protected:
     bool PrepareParameters(const TKqpPhyTxHolder::TConstPtr& tx) {
         for (const auto& paramBinding : tx->GetParamBindings()) {
             bool res = TransformCtx->QueryCtx->QueryData->MaterializeParamValue(/*ensure*/ false,
@@ -126,6 +136,69 @@ private:
     TIntrusivePtr<NOpt::TKqpOptimizeContext> OptimizeCtx;
 };
 
+class TKqpRBOExplainPreparedTransformer : public TKqpExplainPreparedTransformer {
+public:
+    TKqpRBOExplainPreparedTransformer(TIntrusivePtr<IKqpGateway> gateway, const TString& cluster,
+        TIntrusivePtr<TKqlTransformContext> transformCtx, const NMiniKQL::IFunctionRegistry* funcRegistry,
+        TTypeAnnotationContext& typeCtx, TIntrusivePtr<NOpt::TKqpOptimizeContext> optCtx) :
+            TKqpExplainPreparedTransformer(gateway, cluster, transformCtx, funcRegistry, typeCtx, optCtx)
+        {}
+
+    TStatus DoTransform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) override {
+        if (!TransformCtx->Config->GetEnableCompilerOptimizations()) {
+            return TKqpExplainPreparedTransformer::DoTransform(input, output, ctx);
+        }
+        if (!TransformCtx->ExplainTransformerInput) {
+            ctx.IssueManager.RaiseIssue(TIssue("No input nodes for explain transformer"));
+            return TStatus::Error;
+        }
+
+        output = input;
+        // RBO already has its operator plans. Skip the prepared-query copy and
+        // literal execution, sharing serialization with the original path.
+        auto& queryProto = *TransformCtx->QueryCtx->PreparingQuery->MutablePhysicalQuery();
+        const TKqpPhysicalQuery query(TransformCtx->ExplainTransformerInput);
+        // Table summaries use symbolic ranges when literal results are absent.
+        TVector<TVector<NKikimrMiniKQL::TResult>> pureTxResults(query.Transactions().Size());
+        SetPlans(input, queryProto, query, TKqpPhysicalQuery(input), std::move(pureTxResults),
+            ctx, Gateway->GetDatabase(), Cluster, TransformCtx->Tables, TransformCtx->Config,
+            TypeCtx, OptimizeCtx);
+        TransformCtx->ExplainTransformerInput = nullptr;
+        return TStatus::Ok;
+    }
+
+        void SetPlans(NYql::TExprNode::TPtr input, NKqpProto::TKqpPhyQuery& queryProto, const NYql::NNodes::TKqpPhysicalQuery& query, const NYql::NNodes::TKqpPhysicalQuery& peepHoleOptimizedQuery,
+             TVector<TVector<NKikimrMiniKQL::TResult>> pureTxResults, NYql::TExprContext& ctx, const TString& database,
+            const TString& cluster, const TIntrusivePtr<NYql::TKikimrTablesData> tablesData, NYql::TKikimrConfiguration::TPtr config,
+            NYql::TTypeAnnotationContext& typeCtx, TIntrusivePtr<NOpt::TKqpOptimizeContext> optCtx) override {
+
+        // RBO's plan covers the whole query. Attach it to every physical
+        // transaction so statistics are available before the final one runs.
+        if (TransformCtx->PlanJson.has_value()) {
+            YQL_CLOG(TRACE, CoreDq) << "Set query plan";
+            const bool enableCompilerOptimizations = config->GetEnableCompilerOptimizations();
+            auto copiedPlan = enableCompilerOptimizations ? NJson::TJsonValue() : TransformCtx->PlanJson.value();
+            auto& plan = enableCompilerOptimizations ? TransformCtx->PlanJson.value() : copiedPlan;
+            plan["tables"] = PhyQueryGetTableSummary(queryProto, query, peepHoleOptimizedQuery,
+                std::move(pureTxResults), ctx, database, cluster, tablesData, config, typeCtx, optCtx);
+            NJsonWriter::TBuf txWriter;
+            txWriter.WriteJsonValue(&plan, true, PREC_NDIGITS, 17);
+            for (auto& txProto : *queryProto.MutableTransactions()) {
+                txProto.SetPlan(txWriter.Str());
+            }
+
+            NJson::TJsonValue queryStats;
+            if (optCtx && optCtx->UserRequestContext && optCtx->UserRequestContext->PoolId) {
+                queryStats["ResourcePoolId"] = optCtx->UserRequestContext->PoolId;
+            }
+            queryProto.SetQueryPlan(SerializeRBOExplainPlan(enableCompilerOptimizations ? std::move(plan) : plan, queryStats, enableCompilerOptimizations));
+        }
+        queryProto.SetQueryAst(KqpExprToPrettyString(*input, ctx, config->GetEnableCompilerOptimizations()));
+    }
+
+};
+
+} // anonymous namespace
 
 TAutoPtr<IGraphTransformer> CreateKqpExplainPreparedTransformer(TIntrusivePtr<IKqpGateway> gateway,
     const TString& cluster, TIntrusivePtr<TKqlTransformContext> transformCtx, const NMiniKQL::IFunctionRegistry* funcRegistry,
@@ -134,5 +207,11 @@ TAutoPtr<IGraphTransformer> CreateKqpExplainPreparedTransformer(TIntrusivePtr<IK
     return new TKqpExplainPreparedTransformer(gateway, cluster, transformCtx, funcRegistry, typeCtx, optimizeCtx);
 }
 
-} // namespace NKqp
-} // namespace NKikimr
+TAutoPtr<IGraphTransformer> CreateKqpRBOExplainPreparedTransformer(TIntrusivePtr<IKqpGateway> gateway,
+    const TString& cluster, TIntrusivePtr<TKqlTransformContext> transformCtx, const NMiniKQL::IFunctionRegistry* funcRegistry,
+    TTypeAnnotationContext& typeCtx, TIntrusivePtr<NOpt::TKqpOptimizeContext> optimizeCtx)
+{
+    return new TKqpRBOExplainPreparedTransformer(gateway, cluster, transformCtx, funcRegistry, typeCtx, optimizeCtx);
+}
+
+} // namespace NKikimr::NKqp

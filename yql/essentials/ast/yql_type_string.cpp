@@ -11,6 +11,8 @@
 #include <util/generic/utility.h>
 #include <library/cpp/deprecated/enum_codegen/enum_codegen.h>
 
+#include <utility>
+
 #define EXPECT_AND_SKIP_TOKEN_IMPL(token, message, result) \
     do {                                                   \
         if (Y_LIKELY(Token_ == token)) {                   \
@@ -186,7 +188,7 @@ public:
         TPosition position, TMemoryPool& pool)
         : Str_(str)
         , Issues_(issues)
-        , Position_(position)
+        , Position_(std::move(position))
         , Index_(0)
         , Pool_(pool)
     {
@@ -506,7 +508,7 @@ private:
                        Token_ == TOKEN_IDENTIFIER ||
                        Token_ == TOKEN_ESCAPED_IDENTIFIER)
             {
-                TStringBuf argName;
+                TString argName;
                 ui32 argNameFlags = TNodeFlags::Default;
 
                 if (LookaheadNonSpaceChar() == ':') {
@@ -1121,6 +1123,7 @@ private:
 
     TAstNode* MakeStructType(const TMap<TString, TAstNode*>& members) {
         TSmallVec<TAstNode*> items;
+        items.reserve(members.size() + 1U);
         items.push_back(MakeLiteralAtom(TStringBuf("StructType")));
 
         for (const auto& member : members) {
@@ -1326,7 +1329,6 @@ private:
         return nullptr;
     }
 
-private:
     TStringBuf Str_;
     TIssues& Issues_;
     TPosition TokenBegin_, Position_;
@@ -1654,8 +1656,8 @@ private:
             auto srtuctType = underlyingType->Cast<TStructExprType>();
             const auto& items = srtuctType->GetItems();
             bool allVoid = true;
-            for (ui32 i = 0; i < items.size(); ++i) {
-                allVoid = allVoid && (items[i]->GetItemType()->GetKind() == ETypeAnnotationKind::Void);
+            for (const auto* item : items) {
+                allVoid = allVoid && (item->GetItemType()->GetKind() == ETypeAnnotationKind::Void);
             }
 
             Out_ << (allVoid ? TStringBuf("Enum<") : TStringBuf("Variant<"));
@@ -1675,7 +1677,6 @@ private:
         Out_ << '>';
     }
 
-private:
     IOutputStream& Out_;
     bool TopLevel_ = true;
 };
@@ -1691,6 +1692,7 @@ TAstNode* ParseType(TStringBuf str, TMemoryPool& pool, TIssues& issues,
 
 TString FormatType(const TTypeAnnotationNode* typeNode)
 {
+    YQL_ENSURE(typeNode);
     TStringStream ss;
     TTypePrinter printer(ss);
     typeNode->Accept(printer);

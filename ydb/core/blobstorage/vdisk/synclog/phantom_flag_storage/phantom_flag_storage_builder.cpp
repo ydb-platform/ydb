@@ -1,4 +1,5 @@
 #include "phantom_flag_storage_builder.h"
+#include "phantom_flag_read.h"
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 
@@ -17,20 +18,31 @@ namespace NSyncLog {
 class TPhantomFlagStorageBuilderActor : public TActorBootstrapped<TPhantomFlagStorageBuilderActor> {
 public:
     TPhantomFlagStorageBuilderActor(const TIntrusivePtr<TSyncLogCtx>& slCtx,
-            const TActorId& keeperId, TSyncLogSnapshotPtr snapshot)
+            const TActorId& requesterId, TSyncLogSnapshotPtr snapshot, bool buildThresholds)
         : TActorBootstrapped<TPhantomFlagStorageBuilderActor>()
         , SlCtx(slCtx)
-        , KeeperId(keeperId)
+        , RequesterId(requesterId)
         , SyncLogSnapshot(snapshot)
         , Thresholds(slCtx->VCtx->Top->GType)
+        , BuildThresholds(buildThresholds)
     {}
 
     void Bootstrap() {
+        if (!SyncLogSnapshot) {
+            Finish();
+            return;
+        }
+
         LastLsn = SyncLogSnapshot->LogStartLsn;
         DiskIt = TDiskRecLogSnapshot::TIndexRecIterator(SyncLogSnapshot->DiskSnapPtr);
         DiskIt.Seek(LastLsn);
-        Send(SlCtx->SkeletonId, new TEvTakeHullSnapshot(false));
-        Become(&TThis::StateWaitHullSnapshot);
+        if (BuildThresholds) {
+            Send(SlCtx->SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(false));
+            Become(&TThis::StateWaitHullSnapshot);
+        } else {
+            Become(&TThis::StateFunc);
+            ReadNextChunk();
+        }
     }
 
 private:
@@ -50,33 +62,26 @@ private:
     }
 
     void Handle(const NPDisk::TEvChunkReadResult::TPtr& ev) {
-        if (ev->Get()->Status == NKikimrProto::OK) {
-            auto [chunkIdx, idxRec] = DiskIt.Get();
-            const NPDisk::TEvChunkReadResult* msg = ev->Get();
-            const TBufferWithGaps& readData = ev->Get()->Data;
+        const auto* msg = ev->Get();
+        if (!CheckPhantomFlagRead(SlCtx->VCtx, *msg)) {
+            return PassAway();
+        }
+        auto [chunkIdx, idxRec] = DiskIt.Get();
+        const TBufferWithGaps& readData = msg->Data;
+        const ui32 len = SyncLogSnapshot->AppendBlockSize;
 
-            Y_VERIFY_S(chunkIdx == msg->ChunkIdx &&
-                    idxRec->OffsetInPages * SyncLogSnapshot->AppendBlockSize == msg->Offset &&
-                    idxRec->PagesNum * SyncLogSnapshot->AppendBlockSize == readData.Size(),
-                SlCtx->VCtx->VDiskLogPrefix
-                << "Phantom Flag Storage Builder failed to read synclog: chunkIdx# " << chunkIdx
-                << " msgChunkIdx# " << msg->ChunkIdx << " OffsetInPages# " << idxRec->OffsetInPages
-                << " appendBlockSize# " << SyncLogSnapshot->AppendBlockSize << " msgOffset# " << msg->Offset
-                << " PagesNum# " << idxRec->PagesNum << " readDataSize# " << ui32(readData.Size()));
+        Y_VERIFY_S(chunkIdx == msg->ChunkIdx &&
+                idxRec->OffsetInPages * len == msg->Offset && idxRec->PagesNum * len == readData.Size(),
+            SlCtx->VCtx->VDiskLogPrefix
+            << "Phantom Flag Storage Builder failed to read synclog: chunkIdx# " << chunkIdx
+            << " msgChunkIdx# " << msg->ChunkIdx << " OffsetInPages# " << idxRec->OffsetInPages
+            << " appendBlockSize# " << len << " msgOffset# " << msg->Offset
+            << " PagesNum# " << idxRec->PagesNum << " readDataSize# " << ui32(readData.Size()));
 
-            // process all pages
-            for (ui32 pageIdx = 0; pageIdx < idxRec->PagesNum; pageIdx++) {
-                ui32 offset = pageIdx * SyncLogSnapshot->AppendBlockSize;
-                ui32 len = SyncLogSnapshot->AppendBlockSize;
-                if (readData.IsReadable(offset, len)) {
-                    const TSyncLogPage *page = readData.DataPtr<const TSyncLogPage>(offset, len);
-
-                    // process one page
-                    TSyncLogPageROIterator it(page);
-                    for (it.SeekToFirst(); it.Valid(); it.Next()) {
-                        ProcessRecord(it.Get());
-                    }
-                }
+        for (ui32 pageIdx = 0; pageIdx < idxRec->PagesNum; pageIdx++) {
+            TSyncLogPageROIterator it(readData.DataPtr<const TSyncLogPage>(pageIdx * len, len));
+            for (it.SeekToFirst(); it.Valid(); it.Next()) {
+                ProcessRecord(it.Get());
             }
         }
 
@@ -117,7 +122,7 @@ private:
             SlCtx->PhantomFlagStorageGroup.BuilderReadsFromDiskBytes() += size;
 
             // send read request
-            Send(SlCtx->PDiskCtx->PDiskId, new NPDisk::TEvChunkRead(SlCtx->PDiskCtx->Dsk->Owner,
+            Send(SlCtx->PDiskCtx->PDiskId, NActors::NewEvent<NPDisk::TEvChunkRead>(SlCtx->PDiskCtx->Dsk->Owner,
                     SlCtx->PDiskCtx->Dsk->OwnerRound, chunkIdx, offset, size, NPriRead::SyncLog, nullptr));
         } else {
             ProcessMemSnapshot();
@@ -130,7 +135,7 @@ private:
     }
 
     void Finish() {
-        Send(KeeperId, new TEvPhantomFlagStorageFinishBuilder(std::move(Flags), std::move(Thresholds)));
+        Send(RequesterId, NActors::NewEvent<TEvPhantomFlagStorageFinishBuilder>(std::move(Flags), std::move(Thresholds)));
         PassAway();
     }
 
@@ -144,18 +149,20 @@ private:
 
 private:
     TIntrusivePtr<TSyncLogCtx> SlCtx;
-    const TActorId KeeperId;
+    const TActorId RequesterId;
     TSyncLogSnapshotPtr SyncLogSnapshot;
     TDiskRecLogSnapshot::TIndexRecIterator DiskIt;
     TPhantomFlags Flags;
     TPhantomFlagThresholds Thresholds;
     ui64 LastLsn;
+
+    const bool BuildThresholds = true;
 };
 
 
 NActors::IActor* CreatePhantomFlagStorageBuilderActor(const TIntrusivePtr<TSyncLogCtx>& slCtx,
-    const TActorId& keeperId, TSyncLogSnapshotPtr snapshot) {
-    return new TPhantomFlagStorageBuilderActor(slCtx, keeperId, snapshot);
+        const TActorId& requesterId, TSyncLogSnapshotPtr snapshot, bool buildThresholds) {
+    return new TPhantomFlagStorageBuilderActor(slCtx, requesterId, snapshot, buildThresholds);
 }
 
 } // namespace NSyncLog

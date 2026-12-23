@@ -6,6 +6,7 @@
 #include <ydb/core/kqp/gateway/kqp_metadata_loader.h>
 #include <ydb/core/kqp/host/kqp_host_impl.h>
 #include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/datashard/datashard_impl.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -339,6 +340,36 @@ Y_UNIT_TEST_SUITE(KqpPrefixedVectorIndexes) {
         return session;
     }
 
+    std::vector<ui64> ReadPostingParents(TSession& session, const TString& postingTablePath, i64 pk) {
+        const TString query = TStringBuilder()
+            << "SELECT __ydb_parent FROM `" << postingTablePath << "` "
+            << "WHERE pk=" << pk << " "
+            << "ORDER BY __ydb_parent;";
+
+        auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        std::vector<ui64> parents;
+        TResultSetParser parser(result.GetResultSet(0));
+        while (parser.TryNextRow()) {
+            parents.push_back(parser.ColumnParser(0).GetUint64());
+        }
+        return parents;
+    }
+
+    ui64 CountPostingRowsWithEmbedding(TSession& session, const TString& postingTablePath, i64 pk, TStringBuf embedding) {
+        const TString query = TStringBuilder()
+            << "SELECT COUNT(*) FROM `" << postingTablePath << "` "
+            << "WHERE pk=" << pk << " AND emb=\"" << embedding << "\";";
+
+        auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        TResultSetParser parser(result.GetResultSet(0));
+        UNIT_ASSERT(parser.TryNextRow());
+        return parser.ColumnParser(0).GetUint64();
+    }
+
     void DoCreatePrefixedVectorIndex(TSession & session, int levels, int flags = 0) {
         const char* cover = "";
         if (flags & F_COVERING) {
@@ -359,6 +390,306 @@ Y_UNIT_TEST_SUITE(KqpPrefixedVectorIndexes) {
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
+    Y_UNIT_TEST_TWIN(HnswFrozenPrefixPreservesStoredValues, EnableVectorSearchActor) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableVectorSearchActor(EnableVectorSearchActor);
+        TKikimrRunner kikimr{TKikimrSettings(appConfig).SetEnableHnswIndex(true)};
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto execute = [&](const TString& sql) {
+            auto result = session.ExecuteDataQuery(sql, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return result;
+        };
+        auto ddl = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE FrozenPrefix (
+                id Uint64 NOT NULL, tenant String, emb String, label String, payload String, PRIMARY KEY(id)
+            );
+        )").ExtractValueSync();
+        UNIT_ASSERT_C(ddl.IsSuccess(), ddl.GetIssues().ToString());
+        execute(R"(
+            UPSERT INTO FrozenPrefix (id, tenant, emb, label, payload) VALUES
+                (1u, "a", Untag(Knn::ToBinaryStringFloat([0.0f, 0.0f]), "FloatVector"), "deleted", "gone"),
+                (2u, "a", Untag(Knn::ToBinaryStringFloat([1.0f, 0.0f]), "FloatVector"), "stored", "old"),
+                (3u, "a", Untag(Knn::ToBinaryStringFloat([2.0f, 0.0f]), "FloatVector"), "other", "other"),
+                (4u, "b", Untag(Knn::ToBinaryStringFloat([3.0f, 0.0f]), "FloatVector"), "other", "other");
+        )");
+        ddl = session.ExecuteSchemeQuery(R"(
+            ALTER TABLE FrozenPrefix ADD INDEX idx GLOBAL USING hnsw ON (tenant, emb) COVER (label)
+            WITH (distance=euclidean, vector_type=float, vector_dimension=2, levels=1, clusters=2,
+                  min_rows=1, autoupdate=false);
+        )").ExtractValueSync();
+        UNIT_ASSERT_C(ddl.IsSuccess(), ddl.GetIssues().ToString());
+        execute(R"(
+            DELETE FROM FrozenPrefix WHERE id = 1u;
+            UPDATE FrozenPrefix SET tenant = "b", emb = NULL, label = "live", payload = "new" WHERE id = 2u;
+        )");
+        auto read = execute(R"(
+            $q = Knn::ToBinaryStringFloat([0.0f, 0.0f]);
+            SELECT id, label, payload, tenant FROM FrozenPrefix VIEW idx WHERE tenant = "a"
+            ORDER BY Knn::EuclideanDistance(emb, $q) LIMIT 1;
+            SELECT id, tenant FROM FrozenPrefix VIEW idx WHERE tenant IN ("a", "b")
+            ORDER BY Knn::EuclideanDistance(emb, $q) LIMIT 1;
+        )");
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(read.GetResultSet(0)), R"([[2u;["stored"];["new"];["a"]]])");
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(read.GetResultSet(1)), R"([[1u;["a"]]])");
+    }
+
+    Y_UNIT_TEST_TWIN(HnswFrozenCompositePrefixCovering, EnableVectorSearchActor) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableTableServiceConfig()->SetEnableVectorSearchActor(EnableVectorSearchActor);
+        TKikimrRunner kikimr{TKikimrSettings(config).SetEnableHnswIndex(true)};
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto run = [&](const TString& query) {
+            auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return result;
+        };
+        auto ddl = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE Composite (
+                tenant Uint64 NOT NULL, id Uint64 NOT NULL, region String, emb String,
+                PRIMARY KEY(tenant, id)
+            );
+        )").ExtractValueSync();
+        UNIT_ASSERT_C(ddl.IsSuccess(), ddl.GetIssues().ToString());
+        run(R"(
+            INSERT INTO Composite (tenant, id, region, emb) VALUES
+                (7u, 1u, "a", Untag(Knn::ToBinaryStringFloat([0.0f, 0.0f]), "FloatVector")),
+                (7u, 2u, "a", Untag(Knn::ToBinaryStringFloat([1.0f, 0.0f]), "FloatVector"));
+        )");
+        ddl = session.ExecuteSchemeQuery(R"(
+            ALTER TABLE Composite ADD INDEX idx GLOBAL USING hnsw ON (tenant, region, emb)
+            WITH (distance=euclidean, vector_type=float, vector_dimension=2, levels=1, clusters=1, autoupdate=false);
+        )").ExtractValueSync();
+        UNIT_ASSERT_C(ddl.IsSuccess(), ddl.GetIssues().ToString());
+        run("DELETE FROM Composite WHERE tenant = 7u AND id = 1u;");
+        const auto read = run(R"(
+            SELECT tenant, id FROM Composite VIEW idx WHERE tenant = 7u AND region = "a"
+            ORDER BY Knn::EuclideanDistance(emb, Knn::ToBinaryStringFloat([0.0f, 0.0f])) LIMIT 1;
+        )");
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(read.GetResultSet(0)), "[[7u;1u]]");
+    }
+
+    Y_UNIT_TEST_QUAD(HnswPrefixedTargetAndLimit, EnableVectorSearchActor, NullableEmbedding) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableTableServiceConfig()->SetEnableVectorSearchActor(EnableVectorSearchActor);
+        TKikimrRunner kikimr{TKikimrSettings(config).SetEnableHnswIndex(true)};
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        const auto ddl = session.ExecuteSchemeQuery(TStringBuilder()
+            << "CREATE TABLE PrefixTarget (id Uint64 NOT NULL, tenant String, emb String"
+            << (NullableEmbedding ? "" : " NOT NULL")
+            << R"(, PRIMARY KEY(id), INDEX idx GLOBAL USING hnsw ON (tenant, emb)
+                WITH (distance=euclidean, vector_type=float, vector_dimension=2, levels=1, clusters=1));)")
+            .ExtractValueSync();
+        UNIT_ASSERT_C(ddl.IsSuccess(), ddl.GetIssues().ToString());
+        const auto write = session.ExecuteDataQuery(R"(
+            INSERT INTO PrefixTarget (id, tenant, emb) VALUES
+                (1u, "a", Untag(Knn::ToBinaryStringFloat([0.0f, 0.0f]), "FloatVector")),
+                (2u, "a", Untag(Knn::ToBinaryStringFloat([1.0f, 0.0f]), "FloatVector"));
+        )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        const TString query = R"(
+            DECLARE $q AS String?;
+            DECLARE $tenant AS String;
+            DECLARE $limit AS Uint64;
+            SELECT id FROM PrefixTarget VIEW idx WHERE tenant = $tenant
+            ORDER BY Knn::EuclideanDistance($q, emb) LIMIT $limit;
+        )";
+        if (!EnableVectorSearchActor) {
+            const auto explain = session.ExplainDataQuery(query).ExtractValueSync();
+            UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(explain.GetPlan(), "indexImplPrefixTable");
+            UNIT_ASSERT_STRING_CONTAINS(explain.GetPlan(), "ReadRangesKeys");
+        }
+
+        const auto read = [&](const TString& prefix, const std::optional<std::string>& target, ui64 limit) {
+            auto params = db.GetParamsBuilder();
+            params.AddParam("$q").OptionalString(target).Build();
+            params.AddParam("$tenant").String(prefix).Build();
+            params.AddParam("$limit").Uint64(limit).Build();
+            return session.ExecuteDataQuery(query,
+                TTxControl::BeginTx(TTxSettings::SnapshotRO()).CommitTx(), params.Build()).ExtractValueSync();
+        };
+        const auto vector = session.ExecuteDataQuery(R"(
+            SELECT Untag(Knn::ToBinaryStringFloat([0.0f, 0.0f]), "FloatVector") AS target;
+        )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(vector.IsSuccess(), vector.GetIssues().ToString());
+        TResultSetParser rows(vector.GetResultSet(0));
+        UNIT_ASSERT(rows.TryNextRow());
+        const std::string target = rows.ColumnParser("target").GetString();
+        for (const ui64 limit : {1ull << 32, (1ull << 32) + 1}) {
+            const auto result = read("a", target, limit);
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), "[[1u];[2u]]");
+        }
+        for (const auto& empty : {std::optional<std::string>{}, std::optional<std::string>{std::string{}}}) {
+            const auto result = read("a", empty, 1);
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), "[]");
+        }
+        const auto zero = read("missing", std::string("invalid"), 0);
+        UNIT_ASSERT_C(zero.IsSuccess(), zero.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(zero.GetResultSet(0)), "[]");
+        const auto invalid = read("missing", std::string("invalid"), 1);
+        UNIT_ASSERT_VALUES_EQUAL_C(invalid.GetStatus(), EStatus::BAD_REQUEST, invalid.GetIssues().ToString());
+    }
+
+    Y_UNIT_TEST(HnswDeleteWithNullPrefix) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableVectorSearchActor(true);
+        TKikimrRunner kikimr{TKikimrSettings(appConfig).SetEnableHnswIndex(true)};
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto ddl = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE NullPrefix (
+                id Uint64 NOT NULL, tenant String, emb String, PRIMARY KEY(id),
+                INDEX idx GLOBAL USING hnsw ON (tenant, emb)
+                WITH (distance=euclidean, vector_type=float, vector_dimension=2, levels=1, clusters=1));
+        )").ExtractValueSync();
+        UNIT_ASSERT_C(ddl.IsSuccess(), ddl.GetIssues().ToString());
+        const auto execute = [&](const TString& sql) {
+            auto result = session.ExecuteDataQuery(sql, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return result;
+        };
+        execute(R"(
+            UPSERT INTO NullPrefix (id, tenant, emb) VALUES
+                (1u, NULL, Untag(Knn::ToBinaryStringFloat([0.0f, 0.0f]), "FloatVector")),
+                (2u, NULL, Untag(Knn::ToBinaryStringFloat([1.0f, 0.0f]), "FloatVector"));
+        )");
+        const auto inserted = execute(R"(
+            INSERT INTO NullPrefix (id, tenant, emb) VALUES (3u, "missing", NULL), (4u, "empty", "");
+            SELECT id FROM `/Root/NullPrefix/idx/indexImplPostingTable` WHERE id IN (3u, 4u);
+            SELECT tenant FROM `/Root/NullPrefix/idx/indexImplPrefixTable` WHERE tenant = "missing";
+        )");
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(inserted.GetResultSet(0)), "[]");
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(inserted.GetResultSet(1)), R"([[["missing"]]])");
+        const TString query = R"(
+            SELECT id FROM NullPrefix VIEW idx WHERE tenant IS NULL
+            ORDER BY Knn::EuclideanDistance(emb, Knn::ToBinaryStringFloat([0.0f, 0.0f])) LIMIT 1;
+        )";
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(execute(query).GetResultSet(0)), "[[1u]]");
+        execute("DELETE FROM NullPrefix WHERE id = 1u;");
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(execute(query).GetResultSet(0)), "[[2u]]");
+    }
+
+    Y_UNIT_TEST(HnswCacheHonorsPrefixRange) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableMemoryControllerConfig()->SetSharedCacheMinBytes(64_MB);
+        appConfig.MutableMemoryControllerConfig()->SetSharedCacheMaxBytes(64_MB);
+        appConfig.MutableTableServiceConfig()->SetEnableVectorSearchActor(true);
+        TKikimrRunner kikimr{TKikimrSettings(appConfig).SetEnableHnswIndex(true)
+            .SetNeedsStatsCollectors(true).SetUseRealThreads(false)};
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.RunCall([&] { return kikimr.GetTableClient(); });
+        auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+
+        auto result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(Q_(R"(
+            CREATE TABLE `/Root/HnswPrefix` (
+                pk Int64 NOT NULL,
+                user String NOT NULL,
+                emb String NOT NULL,
+                PRIMARY KEY (pk)
+            );
+        )")).ExtractValueSync(); });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        result = kikimr.RunCall([&] { return session.ExecuteDataQuery(Q_(R"(
+            UPSERT INTO `/Root/HnswPrefix` (pk, user, emb) VALUES
+                (1, "user_a", Untag(Knn::ToBinaryStringFloat([-1.0f, 0.0f]), "FloatVector")),
+                (2, "user_b", Untag(Knn::ToBinaryStringFloat([ 1.0f, 0.0f]), "FloatVector")),
+                (3, "user_b", Untag(Knn::ToBinaryStringFloat([ 1.0f, 0.0f]), "FloatVector")),
+                (4, "user_b", Untag(Knn::ToBinaryStringFloat([ 1.0f, 0.0f]), "FloatVector")),
+                (5, "user_b", Untag(Knn::ToBinaryStringFloat([ 1.0f, 0.0f]), "FloatVector")),
+                (6, "user_b", Untag(Knn::ToBinaryStringFloat([ 1.0f, 0.0f]), "FloatVector")),
+                (7, "user_b", Untag(Knn::ToBinaryStringFloat([ 1.0f, 0.0f]), "FloatVector")),
+                (8, "user_b", Untag(Knn::ToBinaryStringFloat([ 1.0f, 0.0f]), "FloatVector")),
+                (9, "user_b", Untag(Knn::ToBinaryStringFloat([ 1.0f, 0.0f]), "FloatVector")),
+                (10, "user_b", Untag(Knn::ToBinaryStringFloat([ 1.0f, 0.0f]), "FloatVector")),
+                (11, "user_b", Untag(Knn::ToBinaryStringFloat([ 1.0f, 0.0f]), "FloatVector")),
+                (12, "user_b", Untag(Knn::ToBinaryStringFloat([ 1.0f, 0.0f]), "FloatVector")),
+                (13, "user_b", Untag(Knn::ToBinaryStringFloat([ 1.0f, 0.0f]), "FloatVector")),
+                (14, "user_b", Untag(Knn::ToBinaryStringFloat([ 1.0f, 0.0f]), "FloatVector")),
+                (15, "user_b", Untag(Knn::ToBinaryStringFloat([ 1.0f, 0.0f]), "FloatVector")),
+                (16, "user_b", Untag(Knn::ToBinaryStringFloat([ 1.0f, 0.0f]), "FloatVector")),
+                (17, "user_b", Untag(Knn::ToBinaryStringFloat([ 1.0f, 0.0f]), "FloatVector")),
+                (18, "user_b", Untag(Knn::ToBinaryStringFloat([ 1.0f, 0.0f]), "FloatVector")),
+                (19, "user_b", Untag(Knn::ToBinaryStringFloat([ 1.0f, 0.0f]), "FloatVector")),
+                (20, "user_b", Untag(Knn::ToBinaryStringFloat([ 1.0f, 0.0f]), "FloatVector"));
+        )"), TTxControl::BeginTx().CommitTx()).ExtractValueSync(); });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(Q_(R"(
+            ALTER TABLE `/Root/HnswPrefix`
+                ADD INDEX index
+                GLOBAL USING hnsw
+                ON (user, emb)
+                WITH (similarity=cosine, vector_type="float", vector_dimension=2,
+                      levels=1, clusters=2, min_rows=1);
+        )")).ExtractValueSync(); });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        const TString query(Q_(R"(
+            $target = Knn::ToBinaryStringFloat([1.0f, 0.0f]);
+            SELECT pk FROM `/Root/HnswPrefix` VIEW index
+            WHERE user = "user_a"
+            ORDER BY Knn::CosineDistance(emb, $target)
+            LIMIT 1;
+        )"));
+
+        const auto shards = GetTableShards(&kikimr.GetTestServer(), runtime.AllocateEdgeActor(),
+            "/Root/HnswPrefix/index/indexImplPostingTable");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
+        const auto shardActor = ResolveTablet(runtime, shards.front());
+        const auto getStats = [&] {
+            auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(shardActor));
+            UNIT_ASSERT(shard);
+            UNIT_ASSERT_VALUES_EQUAL(shard->GetUserTables().size(), 1u);
+            return shard->GetHnswIndexStats(shard->GetUserTables().begin()->second->LocalTid, {});
+        };
+        auto search = [&] {
+            return kikimr.RunCall([&] {
+                return session.ExecuteDataQuery(query, TTxControl::BeginTx(TTxSettings::SnapshotRO()).CommitTx())
+                    .ExtractValueSync();
+            });
+        };
+        auto stats = getStats();
+        for (ui32 attempt = 0; attempt < 30 && (!stats || !stats->Ready); ++attempt) {
+            const auto warm = search();
+            UNIT_ASSERT_C(warm.IsSuccess(), warm.GetIssues().ToString());
+            runtime.SimulateSleep(TDuration::Seconds(1));
+            stats = getStats();
+        }
+        UNIT_ASSERT_C(stats && stats->Ready, "Posting shard did not build an HNSW graph");
+
+        // More out-of-prefix rows are closer than the default efSearch.
+        const auto read = search();
+        UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(read.GetResultSet(0)), "[[1]]");
+        const auto after = getStats();
+        UNIT_ASSERT(after && after->Ready);
+        UNIT_ASSERT_GT(after->RangeFallbacks, stats->RangeFallbacks);
+
+        const auto residual = kikimr.RunCall([&] {
+            return session.ExecuteDataQuery(Q_(R"(
+                $target = Knn::ToBinaryStringFloat([1.0f, 0.0f]);
+                SELECT pk FROM `/Root/HnswPrefix` VIEW index
+                WHERE user = "user_a" AND pk = 1
+                ORDER BY Knn::CosineDistance(emb, $target) LIMIT 1;
+            )"), TTxControl::BeginTx(TTxSettings::SnapshotRO()).CommitTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_VALUES_EQUAL_C(residual.GetStatus(), EStatus::BAD_REQUEST, residual.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(residual.GetIssues().ToString(), "predicates on index prefix columns only");
+
+        const auto invalidTarget = kikimr.RunCall([&] {
+            return session.ExecuteDataQuery(Q_(R"(
+                $target = Knn::ToBinaryStringFloat([1.0f, 0.0f, 0.0f]);
+                SELECT pk FROM `/Root/HnswPrefix` VIEW index WHERE user = "user_a"
+                ORDER BY Knn::CosineDistance(emb, $target) LIMIT 1;
+            )"), TTxControl::BeginTx(TTxSettings::SnapshotRO()).CommitTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_VALUES_EQUAL_C(invalidTarget.GetStatus(), EStatus::BAD_REQUEST, invalidTarget.GetIssues().ToString());
+    }
+
     void DoCheckOverlap(TSession& session, const TString& indexName) {
         // Check number of rows in the posting table (should be 2x input rows)
         {
@@ -372,12 +703,20 @@ Y_UNIT_TEST_SUITE(KqpPrefixedVectorIndexes) {
         }
     }
 
-    void DoTestOrderByCosine(ui32 indexLevels, int flags) {
+    void DoTestOrderByCosine(ui32 indexLevels, int flags, bool enableVectorSearchActor) {
+        // The same scenario is run through both the legacy StreamLookup lowering and the specialized
+        // vector search actor (TableServiceConfig.EnableVectorSearchActor), selected via
+        // enableVectorSearchActor, so both read paths are verified identically against the same
+        // brute-force ground truth.
+        Cerr << "DoTestOrderByCosine: indexLevels=" << indexLevels << " flags=" << flags
+             << " enableVectorSearchActor=" << enableVectorSearchActor << Endl;
+
         NKikimrConfig::TFeatureFlags featureFlags;
         auto setting = NKikimrKqp::TKqpSetting();
         auto serverSettings = TKikimrSettings()
             .SetFeatureFlags(featureFlags)
             .SetKqpSettings({setting});
+        serverSettings.AppConfig.MutableTableServiceConfig()->SetEnableVectorSearchActor(enableVectorSearchActor);
 
         TKikimrRunner kikimr(serverSettings);
         kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::BUILD_INDEX, NActors::NLog::PRI_TRACE);
@@ -423,36 +762,36 @@ Y_UNIT_TEST_SUITE(KqpPrefixedVectorIndexes) {
         }
     }
 
-    Y_UNIT_TEST_QUAD(OrderByCosineLevel1, Nullable, UseSimilarity) {
-        DoTestOrderByCosine(1, (Nullable ? F_NULLABLE : 0) | (UseSimilarity ? F_SIMILARITY : 0));
+    Y_UNIT_TEST_OCTET(OrderByCosineLevel1, Nullable, UseSimilarity, EnableVectorSearchActor) {
+        DoTestOrderByCosine(1, (Nullable ? F_NULLABLE : 0) | (UseSimilarity ? F_SIMILARITY : 0), EnableVectorSearchActor);
     }
 
-    Y_UNIT_TEST_QUAD(OrderByCosineLevel1WithOverlap, Nullable, Covered) {
-        DoTestOrderByCosine(1, F_OVERLAP | (Nullable ? F_NULLABLE : 0) | (Covered ? F_COVERING : 0));
+    Y_UNIT_TEST_OCTET(OrderByCosineLevel1WithOverlap, Nullable, Covered, EnableVectorSearchActor) {
+        DoTestOrderByCosine(1, F_OVERLAP | (Nullable ? F_NULLABLE : 0) | (Covered ? F_COVERING : 0), EnableVectorSearchActor);
     }
 
-    Y_UNIT_TEST_QUAD(OrderByCosineLevel2, Nullable, UseSimilarity) {
-        DoTestOrderByCosine(2, (Nullable ? F_NULLABLE : 0) | (UseSimilarity ? F_SIMILARITY : 0));
+    Y_UNIT_TEST_OCTET(OrderByCosineLevel2, Nullable, UseSimilarity, EnableVectorSearchActor) {
+        DoTestOrderByCosine(2, (Nullable ? F_NULLABLE : 0) | (UseSimilarity ? F_SIMILARITY : 0), EnableVectorSearchActor);
     }
 
-    Y_UNIT_TEST_QUAD(OrderByCosineLevel2WithOverlap, Nullable, Covered) {
-        DoTestOrderByCosine(2, F_OVERLAP | (Nullable ? F_NULLABLE : 0) | (Covered ? F_COVERING : 0));
+    Y_UNIT_TEST_OCTET(OrderByCosineLevel2WithOverlap, Nullable, Covered, EnableVectorSearchActor) {
+        DoTestOrderByCosine(2, F_OVERLAP | (Nullable ? F_NULLABLE : 0) | (Covered ? F_COVERING : 0), EnableVectorSearchActor);
     }
 
-    Y_UNIT_TEST(OrderByCosineDistanceNotNullableLevel3) {
-        DoTestOrderByCosine(3, 0);
+    Y_UNIT_TEST_TWIN(OrderByCosineDistanceNotNullableLevel3, EnableVectorSearchActor) {
+        DoTestOrderByCosine(3, 0, EnableVectorSearchActor);
     }
 
-    Y_UNIT_TEST(OrderByCosineDistanceNotNullableLevel3WithOverlap) {
-        DoTestOrderByCosine(3, F_OVERLAP);
+    Y_UNIT_TEST_TWIN(OrderByCosineDistanceNotNullableLevel3WithOverlap, EnableVectorSearchActor) {
+        DoTestOrderByCosine(3, F_OVERLAP, EnableVectorSearchActor);
     }
 
-    Y_UNIT_TEST(OrderByCosineDistanceNotNullableLevel4) {
-        DoTestOrderByCosine(4, 0);
+    Y_UNIT_TEST_TWIN(OrderByCosineDistanceNotNullableLevel4, EnableVectorSearchActor) {
+        DoTestOrderByCosine(4, 0, EnableVectorSearchActor);
     }
 
-    Y_UNIT_TEST_TWIN(OrderByCosineDistanceWithCover, Nullable) {
-        DoTestOrderByCosine(2, (Nullable ? F_NULLABLE : 0) | F_COVERING);
+    Y_UNIT_TEST_QUAD(OrderByCosineDistanceWithCover, Nullable, EnableVectorSearchActor) {
+        DoTestOrderByCosine(2, (Nullable ? F_NULLABLE : 0) | F_COVERING, EnableVectorSearchActor);
     }
 
     Y_UNIT_TEST_QUAD(OrderByCosineOnlyVectorCovered, Nullable, Overlap) {
@@ -483,12 +822,12 @@ Y_UNIT_TEST_SUITE(KqpPrefixedVectorIndexes) {
         DoPositiveQueriesPrefixedVectorIndexOrderByCosine(session, 0);
     }
 
-    Y_UNIT_TEST_QUAD(CosineDistanceWithPkSuffix, Nullable, Covered) {
-        DoTestOrderByCosine(2, F_SUFFIX_PK | (Nullable ? F_NULLABLE : 0) | (Covered ? F_COVERING : 0));
+    Y_UNIT_TEST_OCTET(CosineDistanceWithPkSuffix, Nullable, Covered, EnableVectorSearchActor) {
+        DoTestOrderByCosine(2, F_SUFFIX_PK | (Nullable ? F_NULLABLE : 0) | (Covered ? F_COVERING : 0), EnableVectorSearchActor);
     }
 
-    Y_UNIT_TEST_TWIN(CosineDistanceWithPkSuffixWithOverlap, Covered) {
-        DoTestOrderByCosine(2, F_SUFFIX_PK | F_OVERLAP | (Covered ? F_COVERING : 0));
+    Y_UNIT_TEST_QUAD(CosineDistanceWithPkSuffixWithOverlap, Covered, EnableVectorSearchActor) {
+        DoTestOrderByCosine(2, F_SUFFIX_PK | F_OVERLAP | (Covered ? F_COVERING : 0), EnableVectorSearchActor);
     }
 
     Y_UNIT_TEST(SubPrefix) {
@@ -902,7 +1241,16 @@ Y_UNIT_TEST_SUITE(KqpPrefixedVectorIndexes) {
         auto session = DoCreateTableForPrefixedVectorIndex(db, flags);
         DoCreatePrefixedVectorIndex(session, 2, flags);
 
-        TString orig = ReadTablePartToYson(session, "/Root/TestTable/index/indexImplPostingTable");
+        static constexpr TStringBuf PostingTablePath = "/Root/TestTable/index/indexImplPostingTable";
+        static constexpr TStringBuf UpdatedEmbedding = "\x76\x75\x02";
+
+        TString orig;
+        std::vector<ui64> origParents;
+        if (flags & F_OVERLAP) {
+            origParents = ReadPostingParents(session, TString(PostingTablePath), 91);
+        } else {
+            orig = ReadTablePartToYson(session, TString(PostingTablePath));
+        }
 
         // Update to the table with index should succeed (embedding changes, but the cluster does not)
         {
@@ -915,11 +1263,26 @@ Y_UNIT_TEST_SUITE(KqpPrefixedVectorIndexes) {
             UNIT_ASSERT(result.IsSuccess());
         }
 
-        const TString updated = ReadTablePartToYson(session, "/Root/TestTable/index/indexImplPostingTable");
-        if (flags & F_COVERING) {
-            SubstGlobal(orig, "\"\x76\x76\\2\"];[\"19", "\"\x76\x75\\2\"];[\"19");
+        if (flags & F_OVERLAP) {
+            const auto updatedParents = ReadPostingParents(session, TString(PostingTablePath), 91);
+            UNIT_ASSERT_VALUES_EQUAL(origParents.size(), 2u);
+            UNIT_ASSERT_VALUES_EQUAL(updatedParents.size(), origParents.size());
+            UNIT_ASSERT_C(std::any_of(updatedParents.begin(), updatedParents.end(), [&](ui64 parent) {
+                return std::find(origParents.begin(), origParents.end(), parent) != origParents.end();
+            }), "pk=91 lost all overlap cluster assignments after update");
+
+            if (flags & F_COVERING) {
+                UNIT_ASSERT_VALUES_EQUAL(
+                    CountPostingRowsWithEmbedding(session, TString(PostingTablePath), 91, UpdatedEmbedding),
+                    updatedParents.size());
+            }
+        } else {
+            const TString updated = ReadTablePartToYson(session, TString(PostingTablePath));
+            if (flags & F_COVERING) {
+                SubstGlobal(orig, "\"\x76\x76\\2\"];[\"19", "\"\x76\x75\\2\"];[\"19");
+            }
+            UNIT_ASSERT_STRINGS_EQUAL(orig, updated);
         }
-        UNIT_ASSERT_STRINGS_EQUAL(orig, updated);
     }
 
     Y_UNIT_TEST_QUAD(PrefixedVectorIndexUpdateNoClusterChange, Nullable, Covered) {
@@ -1079,22 +1442,26 @@ Y_UNIT_TEST_SUITE(KqpPrefixedVectorIndexes) {
             if (ev->GetTypeRewrite() == TEvDataShard::TEvRead::EventType) {
                 int shardType = actorTypes[ev->GetRecipientRewrite()];
                 auto & read = ev->Get<TEvDataShard::TEvRead>()->Record;
-                if (shardType == (Covered ? mainType : postingType)) {
-                    // Non-covering index does topK on main table, covering does it on posting
+                if (shardType == prefixType) {
+                    // Prefix table reads never use VectorTopK:
+                    // the prefix filter is applied as a regular WHERE predicate.
                     UNIT_ASSERT(!read.HasVectorTopK());
-                } else if (shardType != prefixType) {
-                    UNIT_ASSERT(shardType != 0);
+                } else if (shardType == levelType) {
+                    // First level lookup uses VectorTopK with budget scaled by number of prefix groups.
+                    // Subsequent levels use plain stream lookups with global TCoTop.
+                    if (read.HasVectorTopK()) {
+                        auto & topK = read.GetVectorTopK();
+                        UNIT_ASSERT(topK.GetTargetVector() == "\x67\x71\x02");
+                        // Equal to KMeansTreeSearchTopSize pragma value (2) * numPrefixGroups (1)
+                        UNIT_ASSERT(topK.GetLimit() == 2);
+                    }
+                } else if (shardType == (Covered ? postingType : mainType)) {
+                    // Final vector topK is pushed down to the posting/main table
                     UNIT_ASSERT(read.HasVectorTopK());
                     auto & topK = read.GetVectorTopK();
-                    // Check that target and limit are pushed down
                     UNIT_ASSERT(topK.GetTargetVector() == "\x67\x71\x02");
-                    if (shardType == levelType) {
-                        // Equal to pragma
-                        UNIT_ASSERT(topK.GetLimit() == 2);
-                    } else if (shardType == (Covered ? postingType : mainType)) {
-                        // Equal to LIMIT
-                        UNIT_ASSERT(topK.GetLimit() == 3);
-                    }
+                    // Equal to LIMIT
+                    UNIT_ASSERT(topK.GetLimit() == 3);
                 }
             }
             return false;
@@ -1121,7 +1488,6 @@ Y_UNIT_TEST_SUITE(KqpPrefixedVectorIndexes) {
 
     Y_UNIT_TEST_QUAD(PrefixedVectorIndexTruncateTable, Covered, Overlap) {
         NKikimrConfig::TFeatureFlags featureFlags;
-        featureFlags.SetEnableTruncateTable(true);
         auto serverSettings = TKikimrSettings().SetFeatureFlags(featureFlags);
         TKikimrRunner kikimr(serverSettings);
         kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::BUILD_INDEX, NActors::NLog::PRI_TRACE);
@@ -1167,6 +1533,411 @@ Y_UNIT_TEST_SUITE(KqpPrefixedVectorIndexes) {
 
         InsertDataForPrefixedVectorIndex(session);
         DoPositiveQueriesPrefixedVectorIndexOrderByCosine(session, flags);
+    }
+
+    Y_UNIT_TEST(BadFormatWithUpdates) {
+        NKikimrConfig::TFeatureFlags featureFlags;
+        auto setting = NKikimrKqp::TKqpSetting();
+        auto serverSettings = TKikimrSettings()
+            .SetFeatureFlags(featureFlags)
+            .SetKqpSettings({setting});
+
+        TKikimrRunner kikimr(serverSettings);
+        kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::BUILD_INDEX, NActors::NLog::PRI_TRACE);
+        kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
+
+        const int flags = F_NULLABLE;
+        auto db = kikimr.GetTableClient();
+        auto session = DoOnlyCreateTableForPrefixedVectorIndex(db, flags);
+
+        // user_a has only invalid rows, user_b has both valid and invalid rows
+        {
+            const TString query1(Q_(R"(
+                UPSERT INTO `/Root/TestTable` (pk, user, emb, data) VALUES)"
+                "( 1, \"user_a\", \"\", \"10\"),"
+
+                "(11, \"user_b\", \"\", \"20\"),"
+                "(15, \"user_b\", \"\x03\x30\x02\", \"24\"),"
+                "(16, \"user_b\", \"\x13\x31\x02\", \"25\"),"
+                "(17, \"user_b\", \"\x23\x32\x02\", \"26\"),"
+                "(18, \"user_b\", \"\x53\x33\x02\", \"27\");"
+            ));
+            auto result = session.ExecuteDataQuery(query1, TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx())
+                .ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+
+        DoCreatePrefixedVectorIndex(session, 2, flags);
+
+        // Check that table modifications work
+
+        {
+            const TString query1(Q_("DELETE FROM `/Root/TestTable` WHERE pk=1"));
+            auto result = session.ExecuteDataQuery(query1, TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx())
+                .ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+
+        {
+            const TString query1(Q_("UPDATE `/Root/TestTable` SET emb=\"\x50\x60\x02\" WHERE pk=2"));
+            auto result = session.ExecuteDataQuery(query1, TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx())
+                .ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+
+        {
+            const TString query1(Q_(R"(
+                UPSERT INTO `/Root/TestTable` (pk, user, emb, data) VALUES)"
+                "( 5, \"user_a\", \"\x03\x30\x02\", \"14\"),"
+                "( 6, \"user_a\", \"\x13\x31\x02\", \"15\"),"
+                "( 7, \"user_a\", \"\x23\x32\x02\", \"16\"),"
+                "( 8, \"user_a\", \"\x53\x33\x02\", \"17\"),"
+                "( 9, \"user_a\", \"\x02\", \"18\"),"
+                "(10, \"user_a\", NULL, \"19\");"
+            ));
+            auto result = session.ExecuteDataQuery(query1, TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx())
+                .ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+
+        {
+            const TString query1(Q_("UPDATE `/Root/TestTable` SET emb=\"muahaha\" WHERE pk=5"));
+            auto result = session.ExecuteDataQuery(query1, TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx())
+                .ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+
+        // The invalid insert and update leave only the valid direct-leaf postings.
+        {
+            const TString query1(Q_(R"(
+                SELECT pk
+                FROM `/Root/TestTable/index/indexImplPostingTable`
+                WHERE pk <= 10
+                ORDER BY pk;
+            )"));
+            auto result = session.ExecuteDataQuery(query1, TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx())
+                .ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), "[[[6]];[[7]];[[8]]]");
+        }
+    }
+
+    // Test that OR predicate on prefix column returns results from all matching prefix groups.
+    // Regression test for bug: prefix vector index query with OR returns only results from one prefix value.
+    Y_UNIT_TEST_TWIN(OrPrefixLevel1, Covered) {
+        NKikimrConfig::TFeatureFlags featureFlags;
+        auto setting = NKikimrKqp::TKqpSetting();
+        auto serverSettings = TKikimrSettings()
+            .SetFeatureFlags(featureFlags)
+            .SetKqpSettings({setting});
+
+        TKikimrRunner kikimr(serverSettings);
+        kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::BUILD_INDEX, NActors::NLog::PRI_TRACE);
+        kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
+
+        auto db = kikimr.GetTableClient();
+        auto session = DoCreateTableForPrefixedVectorIndex(db);
+        DoCreatePrefixedVectorIndex(session, 1, Covered ? F_COVERING : 0);
+
+        // Plain query without index for reference
+        const TString plainQuery(Q_(R"(
+            $target = "\x67\x68\x02";
+            SELECT pk FROM `/Root/TestTable`
+            WHERE user = "user_a" OR user = "user_b"
+            ORDER BY Knn::CosineDistance(emb, $target)
+            LIMIT 6;
+        )"));
+        // Index query with OR on prefix column - must return results from BOTH user_a and user_b.
+        // Use TopSize=1: each prefix gets at most 1 centroid, so with 2 prefixes and LIMIT=6
+        // we must get results from both. Before the fix, TopSize=1 caused all centroid slots
+        // to be taken by one prefix, returning results only from that prefix.
+        const TString indexQuery(Q_(R"(
+            pragma ydb.KMeansTreeSearchTopSize = "1";
+            $target = "\x67\x68\x02";
+            SELECT pk FROM `/Root/TestTable` VIEW index
+            WHERE user = "user_a" OR user = "user_b"
+            ORDER BY Knn::CosineDistance(emb, $target)
+            LIMIT 6;
+        )"));
+
+        auto mainResults = DoPositiveQueryVectorIndex(session, plainQuery);
+        absl::c_sort(mainResults);
+        UNIT_ASSERT_EQUAL(mainResults.size(), 6u);
+
+        auto indexResults = DoPositiveQueryVectorIndex(session, indexQuery, Covered ? F_COVERING : 0);
+        absl::c_sort(indexResults);
+        UNIT_ASSERT_EQUAL_C(indexResults.size(), 6u,
+            "Expected 6 results (3 from user_a + 3 from user_b), got " << indexResults.size());
+
+        // Verify results come from both prefix groups (user_a: odd pks, user_b: even pks)
+        bool hasUserA = false, hasUserB = false;
+        for (auto pk : indexResults) {
+            if (pk % 2 == 1) hasUserA = true;
+            if (pk % 2 == 0) hasUserB = true;
+        }
+        UNIT_ASSERT_C(hasUserA, "Index OR query returned no results from user_a");
+        UNIT_ASSERT_C(hasUserB, "Index OR query returned no results from user_b");
+
+        UNIT_ASSERT_VALUES_EQUAL(mainResults, indexResults);
+    }
+
+    Y_UNIT_TEST_TWIN(OrPrefixLevel2, Covered) {
+        NKikimrConfig::TFeatureFlags featureFlags;
+        auto setting = NKikimrKqp::TKqpSetting();
+        auto serverSettings = TKikimrSettings()
+            .SetFeatureFlags(featureFlags)
+            .SetKqpSettings({setting});
+
+        TKikimrRunner kikimr(serverSettings);
+        kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::BUILD_INDEX, NActors::NLog::PRI_TRACE);
+        kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
+
+        auto db = kikimr.GetTableClient();
+        auto session = DoCreateTableForPrefixedVectorIndex(db);
+        DoCreatePrefixedVectorIndex(session, 2, Covered ? F_COVERING : 0);
+
+        // Plain query without index for reference
+        const TString plainQuery(Q_(R"(
+            $target = "\x67\x68\x02";
+            SELECT pk FROM `/Root/TestTable`
+            WHERE user = "user_a" OR user = "user_b"
+            ORDER BY Knn::CosineDistance(emb, $target)
+            LIMIT 6;
+        )"));
+        // Index query with OR on prefix column - must return results from BOTH user_a and user_b.
+        // Use TopSize=1: each prefix gets at most 1 centroid per level, so with 2 prefixes
+        // and LIMIT=6 we must get results from both. Before the fix, TopSize=1 caused all
+        // centroid slots to be taken by one prefix, returning results only from that prefix.
+        const TString indexQuery(Q_(R"(
+            pragma ydb.KMeansTreeSearchTopSize = "1";
+            $target = "\x67\x68\x02";
+            SELECT pk FROM `/Root/TestTable` VIEW index
+            WHERE user = "user_a" OR user = "user_b"
+            ORDER BY Knn::CosineDistance(emb, $target)
+            LIMIT 6;
+        )"));
+
+        auto mainResults = DoPositiveQueryVectorIndex(session, plainQuery);
+        absl::c_sort(mainResults);
+        UNIT_ASSERT_EQUAL(mainResults.size(), 6u);
+
+        auto indexResults = DoPositiveQueryVectorIndex(session, indexQuery, Covered ? F_COVERING : 0);
+        absl::c_sort(indexResults);
+        UNIT_ASSERT_EQUAL_C(indexResults.size(), 6u,
+            "Expected 6 results (3 from user_a + 3 from user_b), got " << indexResults.size());
+
+        // Verify results come from both prefix groups (user_a: odd pks, user_b: even pks)
+        bool hasUserA = false, hasUserB = false;
+        for (auto pk : indexResults) {
+            if (pk % 2 == 1) hasUserA = true;
+            if (pk % 2 == 0) hasUserB = true;
+        }
+        UNIT_ASSERT_C(hasUserA, "Index OR query returned no results from user_a");
+        UNIT_ASSERT_C(hasUserB, "Index OR query returned no results from user_b");
+
+        UNIT_ASSERT_VALUES_EQUAL(mainResults, indexResults);
+    }
+
+    Y_UNIT_TEST_TWIN(InPrefixLevel1, Covered) {
+        NKikimrConfig::TFeatureFlags featureFlags;
+        auto setting = NKikimrKqp::TKqpSetting();
+        auto serverSettings = TKikimrSettings()
+            .SetFeatureFlags(featureFlags)
+            .SetKqpSettings({setting});
+
+        TKikimrRunner kikimr(serverSettings);
+        kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::BUILD_INDEX, NActors::NLog::PRI_TRACE);
+        kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
+
+        auto db = kikimr.GetTableClient();
+        auto session = DoCreateTableForPrefixedVectorIndex(db);
+        DoCreatePrefixedVectorIndex(session, 1, Covered ? F_COVERING : 0);
+
+        const TString plainQuery(Q_(R"(
+            $target = "\x67\x68\x02";
+            SELECT pk FROM `/Root/TestTable`
+            WHERE user IN ("user_a", "user_b")
+            ORDER BY Knn::CosineDistance(emb, $target)
+            LIMIT 6;
+        )"));
+        const TString indexQuery(Q_(R"(
+            pragma ydb.KMeansTreeSearchTopSize = "1";
+            $target = "\x67\x68\x02";
+            SELECT pk FROM `/Root/TestTable` VIEW index
+            WHERE user IN ("user_a", "user_b")
+            ORDER BY Knn::CosineDistance(emb, $target)
+            LIMIT 6;
+        )"));
+
+        auto mainResults = DoPositiveQueryVectorIndex(session, plainQuery);
+        absl::c_sort(mainResults);
+        UNIT_ASSERT_EQUAL(mainResults.size(), 6u);
+
+        auto indexResults = DoPositiveQueryVectorIndex(session, indexQuery, Covered ? F_COVERING : 0);
+        absl::c_sort(indexResults);
+        UNIT_ASSERT_EQUAL_C(indexResults.size(), 6u,
+            "Expected 6 results (3 from user_a + 3 from user_b), got " << indexResults.size());
+
+        bool hasUserA = false, hasUserB = false;
+        for (auto pk : indexResults) {
+            if (pk % 2 == 1) hasUserA = true;
+            if (pk % 2 == 0) hasUserB = true;
+        }
+        UNIT_ASSERT_C(hasUserA, "Index IN query returned no results from user_a");
+        UNIT_ASSERT_C(hasUserB, "Index IN query returned no results from user_b");
+
+        UNIT_ASSERT_VALUES_EQUAL(mainResults, indexResults);
+    }
+
+    Y_UNIT_TEST_TWIN(InPrefixLevel2, Covered) {
+        NKikimrConfig::TFeatureFlags featureFlags;
+        auto setting = NKikimrKqp::TKqpSetting();
+        auto serverSettings = TKikimrSettings()
+            .SetFeatureFlags(featureFlags)
+            .SetKqpSettings({setting});
+
+        TKikimrRunner kikimr(serverSettings);
+        kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::BUILD_INDEX, NActors::NLog::PRI_TRACE);
+        kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
+
+        auto db = kikimr.GetTableClient();
+        auto session = DoCreateTableForPrefixedVectorIndex(db);
+        DoCreatePrefixedVectorIndex(session, 2, Covered ? F_COVERING : 0);
+
+        const TString plainQuery(Q_(R"(
+            $target = "\x67\x68\x02";
+            SELECT pk FROM `/Root/TestTable`
+            WHERE user IN ("user_a", "user_b")
+            ORDER BY Knn::CosineDistance(emb, $target)
+            LIMIT 6;
+        )"));
+        const TString indexQuery(Q_(R"(
+            pragma ydb.KMeansTreeSearchTopSize = "1";
+            $target = "\x67\x68\x02";
+            SELECT pk FROM `/Root/TestTable` VIEW index
+            WHERE user IN ("user_a", "user_b")
+            ORDER BY Knn::CosineDistance(emb, $target)
+            LIMIT 6;
+        )"));
+
+        auto mainResults = DoPositiveQueryVectorIndex(session, plainQuery);
+        absl::c_sort(mainResults);
+        UNIT_ASSERT_EQUAL(mainResults.size(), 6u);
+
+        auto indexResults = DoPositiveQueryVectorIndex(session, indexQuery, Covered ? F_COVERING : 0);
+        absl::c_sort(indexResults);
+        UNIT_ASSERT_EQUAL_C(indexResults.size(), 6u,
+            "Expected 6 results (3 from user_a + 3 from user_b), got " << indexResults.size());
+
+        bool hasUserA = false, hasUserB = false;
+        for (auto pk : indexResults) {
+            if (pk % 2 == 1) hasUserA = true;
+            if (pk % 2 == 0) hasUserB = true;
+        }
+        UNIT_ASSERT_C(hasUserA, "Index IN query returned no results from user_a");
+        UNIT_ASSERT_C(hasUserB, "Index IN query returned no results from user_b");
+
+        UNIT_ASSERT_VALUES_EQUAL(mainResults, indexResults);
+    }
+
+    Y_UNIT_TEST_TWIN(InParamPrefixLevel1, Covered) {
+        NKikimrConfig::TFeatureFlags featureFlags;
+        auto setting = NKikimrKqp::TKqpSetting();
+        auto serverSettings = TKikimrSettings()
+            .SetFeatureFlags(featureFlags)
+            .SetKqpSettings({setting});
+        serverSettings.AppConfig.MutableTableServiceConfig()->SetExtractPredicateParameterListSizeLimit(10);
+
+        TKikimrRunner kikimr(serverSettings);
+        kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::BUILD_INDEX, NActors::NLog::PRI_TRACE);
+        kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
+
+        auto db = kikimr.GetTableClient();
+        auto session = DoCreateTableForPrefixedVectorIndex(db);
+        DoCreatePrefixedVectorIndex(session, 1, Covered ? F_COVERING : 0);
+
+        const TString plainQuery(Q_(R"(
+            DECLARE $users AS List<String>;
+            DECLARE $target AS String;
+            SELECT pk FROM `/Root/TestTable`
+            WHERE user IN $users
+            ORDER BY Knn::CosineDistance(emb, $target)
+            LIMIT 6;
+        )"));
+        const TString indexQuery(Q_(R"(
+            pragma ydb.KMeansTreeSearchTopSize = "1";
+            DECLARE $users AS List<String>;
+            DECLARE $target AS String;
+            SELECT pk FROM `/Root/TestTable` VIEW index
+            WHERE user IN $users
+            ORDER BY Knn::CosineDistance(emb, $target)
+            LIMIT 6;
+        )"));
+
+        auto params = db.GetParamsBuilder()
+            .AddParam("$users")
+                .BeginList()
+                .AddListItem().String("user_a")
+                .AddListItem().String("user_b")
+                .EndList()
+                .Build()
+            .AddParam("$target")
+                .String("\x67\x68\x02")
+                .Build()
+            .Build();
+
+        {
+            auto result = session.ExecuteDataQuery(plainQuery,
+                TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx(),
+                params
+            ).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(),
+                "Failed to execute: `" << plainQuery << "` with " << result.GetIssues().ToString());
+
+            std::vector<i64> mainResults;
+            auto sets = result.GetResultSets();
+            for (const auto& set : sets) {
+                TResultSetParser parser{set};
+                while (parser.TryNextRow()) {
+                    auto value = parser.GetValue("pk");
+                    UNIT_ASSERT_C(value.GetProto().has_int64_value(), value.GetProto().ShortUtf8DebugString());
+                    mainResults.push_back(value.GetProto().int64_value());
+                }
+            }
+            absl::c_sort(mainResults);
+            UNIT_ASSERT_EQUAL(mainResults.size(), 6u);
+
+            auto result2 = session.ExecuteDataQuery(indexQuery,
+                TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx(),
+                params
+            ).ExtractValueSync();
+            UNIT_ASSERT_C(result2.IsSuccess(),
+                "Failed to execute: `" << indexQuery << "` with " << result2.GetIssues().ToString());
+
+            std::vector<i64> indexResults;
+            auto sets2 = result2.GetResultSets();
+            for (const auto& set : sets2) {
+                TResultSetParser parser{set};
+                while (parser.TryNextRow()) {
+                    auto value = parser.GetValue("pk");
+                    UNIT_ASSERT_C(value.GetProto().has_int64_value(), value.GetProto().ShortUtf8DebugString());
+                    indexResults.push_back(value.GetProto().int64_value());
+                }
+            }
+            absl::c_sort(indexResults);
+            UNIT_ASSERT_EQUAL_C(indexResults.size(), 6u,
+                "Expected 6 results (3 from user_a + 3 from user_b), got " << indexResults.size());
+
+            bool hasUserA = false, hasUserB = false;
+            for (auto pk : indexResults) {
+                if (pk % 2 == 1) hasUserA = true;
+                if (pk % 2 == 0) hasUserB = true;
+            }
+            UNIT_ASSERT_C(hasUserA, "Index IN $param query returned no results from user_a");
+            UNIT_ASSERT_C(hasUserB, "Index IN $param query returned no results from user_b");
+
+            UNIT_ASSERT_VALUES_EQUAL(mainResults, indexResults);
+        }
     }
 }
 }

@@ -10,6 +10,7 @@
 
 using namespace NYT;
 using namespace NYT::NBus;
+using namespace NYT::NBus::NTcp;
 using namespace NYT::NRpc;
 using namespace NYT::NRpc::NBus;
 using namespace NYT::NConcurrency;
@@ -22,15 +23,16 @@ int main(int argc, char* argv[])
 {
     try {
         if (argc != 2) {
-            THROW_ERROR_EXCEPTION("Config argument is missing. Pass empty string to get config schema.");
+            THROW_ERROR_EXCEPTION("Config argument is missing. Pass empty string to get config schema");
         }
 
         TYsonStringBuf configText(argv[1]);
         auto busConfig = New<TBusServerConfig>();
 
         if (configText.AsStringBuf().Empty()) {
-            TYsonWriter writer(&Cout, EYsonFormat::Pretty);
+            TBufferedYsonWriter writer(&Cout, EYsonFormat::Pretty);
             busConfig->WriteSchema(&writer);
+            writer.Flush();
             Cout << Endl;
             return 1;
         }
@@ -41,7 +43,8 @@ int main(int argc, char* argv[])
         busConfig->SetUnrecognizedStrategy(EUnrecognizedStrategy::ThrowRecursive);
         Deserialize(*busConfig, ConvertToNode(configText));
 
-        YT_LOG_INFO("Config: %v", ConvertToYsonString(busConfig, EYsonFormat::Text));
+        YT_TLOG_INFO("Loaded config")
+            .With("Config", ConvertToYsonString(busConfig, EYsonFormat::Text));
 
         auto busServer = CreateBusServer(busConfig);
         auto server = CreateBusServer(busServer);

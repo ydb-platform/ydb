@@ -1,17 +1,43 @@
 #include "exec_ctx.h"
+#include "client_config.h"
 
 #include <library/cpp/yson/node/node_io.h>
 #include <yql/essentials/utils/log/log.h>
 #include <yt/cpp/mapreduce/common/helpers.h>
 #include <yt/yql/providers/yt/common/yql_names.h>
 #include <yt/yql/providers/yt/gateway/lib/yt_helpers.h>
+
+#include <yt/yql/providers/yt/lib/qlfilter/qlfilter.h>
+
 #include <yt/yql/providers/yt/lib/schema/schema.h>
 
 #include <yql/essentials/providers/common/proto/gateways_config.pb.h>
+#include <yql/essentials/providers/common/proto/static_gateways_config.pb.h>
 
 namespace NYql {
 
 using namespace NNodes;
+
+namespace {
+
+// Match the true representations accepted by the YT operation spec's bool deserializer.
+bool IsTrueValue(const NYT::TNode& value) {
+    return (value.IsBool() && value.AsBool()) ||
+        (value.IsInt64() && value.AsInt64() == 1) ||
+        (value.IsUint64() && value.AsUint64() == 1) ||
+        (value.IsString() && (value.AsString() == "true" || value.AsString() == "1"));
+}
+
+bool IsColumnOmissionEnabled(const TMaybe<NYT::TNode>& operationSpec, const NYT::TNode& clientSpec) {
+    constexpr TStringBuf key = "omit_inaccessible_columns";
+    // The SDK merges operation options over the client defaults.
+    if (operationSpec && operationSpec->IsMap() && operationSpec->HasKey(key)) {
+        return IsTrueValue((*operationSpec)[key]);
+    }
+    return clientSpec.IsMap() && IsTrueValue(clientSpec[key]);
+}
+
+} // namespace
 
 TInputInfo::TInputInfo(const TString& name, const NYT::TRichYPath& path, bool temp, bool strict, const TYtTableBaseInfo& info, const NYT::TNode& spec, ui32 group)
     : Name(name)
@@ -19,6 +45,7 @@ TInputInfo::TInputInfo(const TString& name, const NYT::TRichYPath& path, bool te
     , Cluster(info.Cluster)
     , Temp(temp)
     , Dynamic(info.Meta->IsDynamic)
+    , RLS(info.Meta->HasRLS)
     , Strict(strict)
     , Records(info.Stat->RecordsCount)
     , DataSize(info.Stat->DataSize)
@@ -44,6 +71,7 @@ TExecContextBaseSimple::TExecContextBaseSimple(
     : Gateway(gateway)
     , FunctionRegistry_(services->FunctionRegistry)
     , Config_(services->Config)
+    , StaticConfig_(services->StaticConfig)
     , Clusters_(clusters)
     , MkqlCompiler_(mkqlCompiler)
     , UrlMapper_(urlMapper)
@@ -51,6 +79,7 @@ TExecContextBaseSimple::TExecContextBaseSimple(
     , Cluster_(cluster)
     , BaseSession_(session)
     , NeedToTransformTmpTablePaths_(services->NeedToTransformTmpTablePaths)
+    , CheckSpecDoesntUseNativeYtTypes_(services->CheckSpecDoesntUseNativeYtTypes)
 {
     if (Clusters_) {
         YtServer_ = Clusters_->GetServer(Cluster_);
@@ -63,7 +92,7 @@ void TExecContextBaseSimple::MakeUserFiles(const TUserDataTable& userDataBlocks)
     UserFiles_ = MakeIntrusive<TUserFiles>(*UrlMapper_, activeYtCluster);
     for (const auto& file: userDataBlocks) {
         auto block = file.second;
-        if (!Config_->GetMrJobUdfsDir().empty() && block.Usage.Test(EUserDataBlockUsage::Udf) && block.Type == EUserDataType::PATH) {
+        if (!StaticConfig_->GetMrJobUdfsDir().empty() && block.Usage.Test(EUserDataBlockUsage::Udf) && block.Type == EUserDataType::PATH) {
             TFsPath path = block.Data;
             TString fileName = path.Basename();
 #ifdef _win_
@@ -71,7 +100,7 @@ void TExecContextBaseSimple::MakeUserFiles(const TUserDataTable& userDataBlocks)
             changedName.ChopSuffix(".dll");
             fileName = TString("lib") + changedName + ".so";
 #endif
-            block.Data = TFsPath(Config_->GetMrJobUdfsDir()) / fileName;
+            block.Data = TFsPath(StaticConfig_->GetMrJobUdfsDir()) / fileName;
             TString md5;
             if (block.FrozenFile) {
                 md5 = block.FrozenFile->GetMd5();
@@ -132,6 +161,11 @@ void TExecContextBaseSimple::SetInput(TExprBase input, bool forcePathColumns, co
         TMaybe<bool> hasScheme;
         size_t loggedTable = 0;
         const bool localChainTest = IsLocalChainTest();
+        // Pruning on stored values can drop rows that pass the mapper's WHERE after column omission.
+        // TODO(lucius): Remove the omission guard once input_query respects omit_inaccessible_columns
+        // in both chunk pruning and key range inference (YT-30546).
+        const bool enableQLFilter = settings->_EnableQLFilter.Get(Cluster_).GetOrElse(DEFAULT_ENABLE_QL_FILTER) &&
+            !IsColumnOmissionEnabled(settings->OperationSpec.Get(Cluster_), NYT::TConfig::Get()->Spec);
         ui32 group = 0;
         for (auto section: input.Cast<TYtSectionList>()) {
             TVector<TStringBuf> columns;
@@ -150,8 +184,8 @@ void TExecContextBaseSimple::SetInput(TExprBase input, bool forcePathColumns, co
                 }
             }
 
-            bool useQLFilter = NYql::HasSetting(section.Settings().Ref(), EYtSettingType::QLFilter);
-            TNodeMap<TString> inputQueries;
+            const ui32 qlFilterDepthLimit = settings->QLFilterDepthLimit.Get(Cluster_).GetOrElse(DEFAULT_QL_FILTER_DEPTH_LIMIT);
+            TNodeMap<TMaybe<TString>> inputQueries;
 
             for (auto path: section.Paths()) {
                 TYtPathInfo pathInfo(path);
@@ -181,12 +215,14 @@ void TExecContextBaseSimple::SetInput(TExprBase input, bool forcePathColumns, co
                     spec[YqlSysColumnPrefix] = sysColumns;
                 }
 
-                if (useQLFilter && pathInfo.QLFilter) {
-                    auto& inputQuery = inputQueries[pathInfo.QLFilter.Get()];
-                    if (!inputQuery) {
-                        inputQuery = GenerateInputQuery(pathInfo.QLFilter);
+                if (enableQLFilter && pathInfo.QLFilter) {
+                    auto queryIter = inputQueries.find(pathInfo.QLFilter.Get());
+                    if (queryIter == inputQueries.end()) {
+                        queryIter = inputQueries.emplace(pathInfo.QLFilter.Get(), GenerateInputQuery(pathInfo.QLFilter, qlFilterDepthLimit)).first;
                     }
-                    richYPath.InputQuery(inputQuery);
+                    if (queryIter->second) {
+                        richYPath.InputQuery(*queryIter->second);
+                    }
                 }
 
                 InputTables_.emplace_back(
@@ -227,9 +263,8 @@ void TExecContextBaseSimple::SetInput(TExprBase input, bool forcePathColumns, co
     }
 }
 
-void TExecContextBaseSimple::SetOutput(TYtOutSection output, const TYtSettings::TConstPtr& settings, const TString& opHash) {
-    const TString tmpFolder = GetTablesTmpFolder(*settings, Cluster_);
-    const auto nativeYtTypeCompatibility = settings->NativeYtTypeCompatibility.Get(Cluster_).GetOrElse(NTCF_LEGACY);
+void TExecContextBaseSimple::SetOutput(TYtOutSection output, const TYtSettings::TConstPtr& settings, const TString& opHash, const TMaybe<TString>& outputHash) {
+    const TString tmpFolder = GetTablesTmpFolder(*settings, Cluster_, BaseSession_->UseSecureTmp_, BaseSession_->OperationOptions_);
     const bool rowSpecCompactForm = settings->UseYqlRowSpecCompactForm.Get().GetOrElse(DEFAULT_ROW_SPEC_COMPACT_FORM);
     const bool optimizeForScan = settings->OptimizeFor.Get(Cluster_).GetOrElse(NYT::EOptimizeForAttr::OF_LOOKUP_ATTR) != NYT::EOptimizeForAttr::OF_LOOKUP_ATTR;
     size_t loggedTable = 0;
@@ -243,7 +278,7 @@ void TExecContextBaseSimple::SetOutput(TYtOutSection output, const TYtSettings::
             outTableName = TStringBuilder() << "tmp/" << GetGuidAsString(BaseSession_->RandomProvider_->GenGuid());
         }
         TString outTablePath = GetTransformedPath(outTableName, Cluster_, true, settings);
-        auto attrSpec = tableInfo.GetAttrSpecNode(nativeYtTypeCompatibility, rowSpecCompactForm);
+        auto attrSpec = tableInfo.GetAttrSpecNode(rowSpecCompactForm);
         OutTables_.emplace_back(
             outTableName,
             outTablePath,
@@ -262,21 +297,20 @@ void TExecContextBaseSimple::SetOutput(TYtOutSection output, const TYtSettings::
         YQL_CLOG(INFO, ProviderYt) << "...total output tables=" << loggedTable;
     }
 
-    SetCache(outTablePaths, outTableSpecs, tmpFolder, settings, opHash);
+    SetCache(outTablePaths, outTableSpecs, tmpFolder, settings, opHash, outputHash);
 }
 
-void TExecContextBaseSimple::SetCache(const TVector<TString>&, const TVector<NYT::TNode>&, const TString&, const TYtSettings::TConstPtr&, const TString&) {
+void TExecContextBaseSimple::SetCache(const TVector<TString>&, const TVector<NYT::TNode>&, const TString&, const TYtSettings::TConstPtr&, const TString&, const TMaybe<TString>&) {
     // Cache item should only be set for native gateway, not fmr
     return;
 }
 
 void TExecContextBaseSimple::SetSingleOutput(const TYtOutTableInfo& outTable, const TYtSettings::TConstPtr& settings) {
-    const TString tmpFolder = GetTablesTmpFolder(*settings, Cluster_);
+    const TString tmpFolder = GetTablesTmpFolder(*settings, Cluster_, BaseSession_->UseSecureTmp_, BaseSession_->OperationOptions_);
     YQL_ENSURE(!outTable.Cluster || outTable.Cluster == Cluster_);
     TString outTableName = TStringBuilder() << "tmp/" << GetGuidAsString(BaseSession_->RandomProvider_->GenGuid());
     TString outTablePath = GetTransformedPath(outTableName, Cluster_, true, settings);
 
-    const auto nativeYtTypeCompatibility = settings->NativeYtTypeCompatibility.Get(Cluster_).GetOrElse(NTCF_LEGACY);
     const bool rowSpecCompactForm = settings->UseYqlRowSpecCompactForm.Get().GetOrElse(DEFAULT_ROW_SPEC_COMPACT_FORM);
     const bool optimizeForScan = settings->OptimizeFor.Get(Cluster_).GetOrElse(NYT::EOptimizeForAttr::OF_LOOKUP_ATTR) != NYT::EOptimizeForAttr::OF_LOOKUP_ATTR;
 
@@ -284,7 +318,7 @@ void TExecContextBaseSimple::SetSingleOutput(const TYtOutTableInfo& outTable, co
         outTableName,
         outTablePath,
         outTable.GetCodecSpecNode(),
-        outTable.GetAttrSpecNode(nativeYtTypeCompatibility, rowSpecCompactForm),
+        outTable.GetAttrSpecNode(rowSpecCompactForm),
         ToYTSortColumns(outTable.RowSpec->GetForeignSort()),
         optimizeForScan ? outTable.GetColumnGroups() : NYT::TNode{}
     );
@@ -292,20 +326,20 @@ void TExecContextBaseSimple::SetSingleOutput(const TYtOutTableInfo& outTable, co
     YQL_CLOG(INFO, ProviderYt) << "Output: " << Cluster_ << '.' << outTableName;
 }
 
-TString TExecContextBaseSimple::GetInputSpec(bool ensureOldTypesOnly, ui64 nativeTypeCompatibilityFlags, bool intermediateInput) const {
-    return GetSpecImpl(InputTables_, 0, InputTables_.size(), {}, ensureOldTypesOnly, nativeTypeCompatibilityFlags, intermediateInput);
+TString TExecContextBaseSimple::GetInputSpec(bool ensureOldTypesOnly, bool intermediateInput) const {
+    return GetSpecImpl(InputTables_, 0, InputTables_.size(), {}, ensureOldTypesOnly && CheckSpecDoesntUseNativeYtTypes_, intermediateInput);
 }
 
-TString TExecContextBaseSimple::GetOutSpec(bool ensureOldTypesOnly, ui64 nativeTypeCompatibilityFlags) const {
-    return GetSpecImpl(OutTables_, 0, OutTables_.size(), {}, ensureOldTypesOnly, nativeTypeCompatibilityFlags, false);
+TString TExecContextBaseSimple::GetOutSpec(bool ensureOldTypesOnly) const {
+    return GetSpecImpl(OutTables_, 0, OutTables_.size(), {}, ensureOldTypesOnly && CheckSpecDoesntUseNativeYtTypes_, false);
 }
 
-TString TExecContextBaseSimple::GetOutSpec(size_t beginIdx, size_t endIdx, NYT::TNode initialOutSpec, bool ensureOldTypesOnly, ui64 nativeTypeCompatibilityFlags) const {
-    return GetSpecImpl(OutTables_, beginIdx, endIdx, initialOutSpec, ensureOldTypesOnly, nativeTypeCompatibilityFlags, false);
+TString TExecContextBaseSimple::GetOutSpec(size_t beginIdx, size_t endIdx, NYT::TNode initialOutSpec, bool ensureOldTypesOnly) const {
+    return GetSpecImpl(OutTables_, beginIdx, endIdx, initialOutSpec, ensureOldTypesOnly && CheckSpecDoesntUseNativeYtTypes_, false);
 }
 
 template <class TTableType>
-TString TExecContextBaseSimple::GetSpecImpl(const TVector<TTableType>& tables, size_t beginIdx, size_t endIdx, NYT::TNode initialSpec, bool ensureOldTypesOnly, ui64 nativeTypeCompatibilityFlags, bool intermediateInput) {
+TString TExecContextBaseSimple::GetSpecImpl(const TVector<TTableType>& tables, size_t beginIdx, size_t endIdx, NYT::TNode initialSpec, bool ensureOldTypesOnly, bool intermediateInput) {
     YQL_ENSURE(beginIdx <= endIdx);
     YQL_ENSURE(endIdx <= tables.size());
     NYT::TNode specNode = initialSpec;
@@ -313,23 +347,6 @@ TString TExecContextBaseSimple::GetSpecImpl(const TVector<TTableType>& tables, s
         specNode = NYT::TNode::CreateMap();
     }
     NYT::TNode& tablesNode = specNode[YqlIOSpecTables];
-
-    auto updateFlags = [nativeTypeCompatibilityFlags](NYT::TNode& spec) {
-        if (spec.HasKey(YqlRowSpecAttribute)) {
-            auto& rowSpec = spec[YqlRowSpecAttribute];
-            ui64 nativeYtTypeFlags = 0;
-            if (rowSpec.HasKey(RowSpecAttrNativeYtTypeFlags)) {
-                nativeYtTypeFlags = rowSpec[RowSpecAttrNativeYtTypeFlags].AsUint64();
-            } else {
-                if (rowSpec.HasKey(RowSpecAttrUseNativeYtTypes)) {
-                    nativeYtTypeFlags = rowSpec[RowSpecAttrUseNativeYtTypes].AsBool() ? NTCF_LEGACY : NTCF_NONE;
-                } else if (rowSpec.HasKey(RowSpecAttrUseTypeV2)) {
-                    nativeYtTypeFlags = rowSpec[RowSpecAttrUseTypeV2].AsBool() ? NTCF_LEGACY : NTCF_NONE;
-                }
-            }
-            rowSpec[RowSpecAttrNativeYtTypeFlags] = (nativeYtTypeFlags & nativeTypeCompatibilityFlags);
-        }
-    };
 
     if (!intermediateInput && (endIdx - beginIdx) > 1) {
         NYT::TNode& registryNode = specNode[YqlIOSpecRegistry];
@@ -340,8 +357,6 @@ TString TExecContextBaseSimple::GetSpecImpl(const TVector<TTableType>& tables, s
             auto spec = table.Spec;
             if (ensureOldTypesOnly) {
                 EnsureSpecDoesntUseNativeYtTypes(spec, table.Name, std::is_same<TTableType, TInputInfo>::value);
-            } else {
-                updateFlags(spec);
             }
             auto res = uniqSpecs.emplace(NYT::NodeToCanonicalYsonString(spec), refName);
             if (res.second) {
@@ -358,8 +373,6 @@ TString TExecContextBaseSimple::GetSpecImpl(const TVector<TTableType>& tables, s
         auto spec = table.Spec;
         if (ensureOldTypesOnly) {
             EnsureSpecDoesntUseNativeYtTypes(spec, table.Name, std::is_same<TTableType, TInputInfo>::value);
-        } else {
-            updateFlags(spec);
         }
 
         tablesNode.Add(std::move(spec));
@@ -379,7 +392,7 @@ TString TExecContextBaseSimple::GetTransformedPath(const TString& path, const TS
     if (!NeedToTransformTmpTablePaths_) {
         return path;
     }
-    TString tmpFolder = GetTablesTmpFolder(*settings, cluster);
+    TString tmpFolder = GetTablesTmpFolder(*settings, cluster, BaseSession_->UseSecureTmp_, BaseSession_->OperationOptions_);
     return NYql::TransformPath(tmpFolder, path, isTemp, BaseSession_->UserName_);
 }
 
@@ -391,7 +404,11 @@ TString TExecContextBaseSimple::GetAuth(const TYtSettings::TConstPtr& config) co
 
     if (!auth || auth->empty()) {
         if (auto ytTokenResolver = Gateway->GetYtTokenResolver()) {
-            auth = ytTokenResolver->ResolveClusterToken(Cluster_);
+            auto ytName = Clusters_->TryGetYtName(Cluster_);
+            if (!ytName) {
+                ythrow yexception() << "Unknown cluster name: " << Cluster_;
+            }
+            auth = ytTokenResolver->ResolveClusterToken(ytName, *BaseSession_->Credentials_);
         }
     }
 
@@ -405,7 +422,7 @@ TMaybe<TString> TExecContextBaseSimple::GetImpersonationUser(const TYtSettings::
 NYT::IClientPtr TExecContextBaseSimple::CreateYtClient(const TYtSettings::TConstPtr& config) const {
     TString token = GetAuth(config);
     TMaybe<TString> impersonationUser = GetImpersonationUser(config);
-    auto createClientOptions = NYT::TCreateClientOptions().Token(token);
+    auto createClientOptions = NYT::TCreateClientOptions().Token(token).Config(CreateYtClientConfig(*config));
     if (impersonationUser) {
         createClientOptions = createClientOptions.ImpersonationUser(*impersonationUser);
     }

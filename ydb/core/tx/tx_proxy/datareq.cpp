@@ -14,6 +14,7 @@
 #include <ydb/core/base/tx_processing.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/protos/stream.pb.h>
+#include <ydb/library/aclib/user_context.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
 #include <ydb/core/base/tx_processing.h>
 #include <ydb/library/mkql_proto/protos/minikql.pb.h>
@@ -369,6 +370,7 @@ private:
     void ProcessReadTableResolve(NSchemeCache::TSchemeCacheRequest *cacheRequest, const TActorContext &ctx);
 
     TIntrusivePtr<TTxProxyMon> TxProxyMon;
+    TIntrusivePtr<NACLib::TUserContext> UserCtx;
 
     void Die(const TActorContext &ctx) override {
         --*TxProxyMon->DataReqInFly;
@@ -462,7 +464,8 @@ public:
     }
 
     TDataReq(const TTxProxyServices &services, ui64 txid, const TIntrusivePtr<TTxProxyMon> mon,
-             const TRequestControls& requestControls)
+             const TRequestControls& requestControls,
+             TIntrusivePtr<NACLib::TUserContext> userCtx)
         : TActor(&TThis::StateWaitInit)
         , Services(services)
         , TxId(txid)
@@ -484,6 +487,7 @@ public:
         , WallClockPrepared(TInstant::MicroSeconds(0))
         , WallClockPlanned(TInstant::MicroSeconds(0))
         , TxProxyMon(mon)
+        , UserCtx(userCtx)
     {
         ++*TxProxyMon->DataReqInFly;
     }
@@ -825,13 +829,14 @@ void TDataReq::ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus
     case TEvTxUserProxy::TResultStatus::ExecComplete:
     case TEvTxUserProxy::TResultStatus::ExecAborted:
     case TEvTxUserProxy::TResultStatus::ExecAlready:
-        LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_INFO, NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " RESPONSE Status# " << TEvTxUserProxy::TResultStatus::Str(status)
-            << "  prepare time: " << prepareTime.ToString()
-            << "  execute time: " << executeTime.ToString()
-            << "  total time: " << totalTime.ToString()
-            << "  marker# P13");
+        YDB_LOG_INFO_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "RESPONSE prepare execute total",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"status", TEvTxUserProxy::TResultStatus::Str(status)},
+            {"prepareTime", prepareTime},
+            {"executeTime", executeTime},
+            {"totalTime", totalTime},
+            {"marker", "P13"});
 
         TxProxyMon->ReportStatusOK->Inc();
 
@@ -852,35 +857,39 @@ void TDataReq::ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus
         break;
     case TEvTxUserProxy::TResultStatus::ProxyShardTryLater:
     case TEvTxUserProxy::TResultStatus::ProxyShardOverloaded:
-        LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_NOTICE, NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " RESPONSE Status# " << TEvTxUserProxy::TResultStatus::Str(status)
-            << " shard: " << ComplainingDatashards.front()
-            << " table: " << fnGetTableIdByShard(ComplainingDatashards.front())
-            << "  marker# P13a");
+        YDB_LOG_NOTICE_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "RESPONSE",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"status", TEvTxUserProxy::TResultStatus::Str(status)},
+            {"shard", ComplainingDatashards.front()},
+            {"table", fnGetTableIdByShard(ComplainingDatashards.front())},
+            {"marker", "P13a"});
         TxProxyMon->ReportStatusNotOK->Inc();
         break;
     case TEvTxUserProxy::TResultStatus::ProxyShardNotAvailable:
     case TEvTxUserProxy::TResultStatus::ProxyShardUnknown:
-        LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_INFO, NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " RESPONSE Status# " << TEvTxUserProxy::TResultStatus::Str(status)
-            << " shard: " << (ComplainingDatashards ? ComplainingDatashards.front() : 0)
-            << "  marker# P13b");
+        YDB_LOG_INFO_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "RESPONSE",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"status", TEvTxUserProxy::TResultStatus::Str(status)},
+            {"shard", (ComplainingDatashards ? ComplainingDatashards.front() : 0)},
+            {"marker", "P13b"});
         TxProxyMon->ReportStatusNotOK->Inc();
         break;
     case TEvTxUserProxy::TResultStatus::ExecResponseData:
-        LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_DEBUG, NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " RESPONSE Status# " << TEvTxUserProxy::TResultStatus::Str(status)
-            << "  marker# P13d");
+        YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "RESPONSE",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"status", TEvTxUserProxy::TResultStatus::Str(status)},
+            {"marker", "P13d"});
         TxProxyMon->ReportStatusStreamData->Inc();
         break;
     default:
-        LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_ERROR, NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " RESPONSE Status# " << TEvTxUserProxy::TResultStatus::Str(status)
-            << "  marker# P13c");
+        YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "RESPONSE",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"status", TEvTxUserProxy::TResultStatus::Str(status)},
+            {"marker", "P13c"});
         TxProxyMon->ReportStatusNotOK->Inc();
         break;
     }
@@ -1008,11 +1017,10 @@ void TDataReq::ProcessFlatMKQLResolve(NSchemeCache::TSchemeCacheRequest *cacheRe
 }
 
 void TDataReq::Handle(NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult::TPtr &ev, const TActorContext &ctx) {
-    const auto& record = ev->Get()->Record;
+    const auto* msg = ev->Get();
 
-    if (record.GetStatus() != Ydb::StatusIds::SUCCESS) {
-        NYql::TIssues issues;
-        NYql::IssuesFromMessage(record.GetIssues(), issues);
+    if (msg->Status != Ydb::StatusIds::SUCCESS) {
+        NYql::TIssues issues = msg->Issues;
         IssueManager.RaiseIssues(issues);
         ReportStatus(
             TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ResolveError,
@@ -1026,7 +1034,7 @@ void TDataReq::Handle(NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotRe
     WallClockAfterBuild = Now();
 
     Y_ABORT_UNLESS(FlatMKQLRequest);
-    FlatMKQLRequest->Snapshot = TRowVersion(record.GetSnapshotStep(), record.GetSnapshotTxId());
+    FlatMKQLRequest->Snapshot = msg->Snapshot;
     ContinueFlatMKQLResolve(ctx);
 }
 
@@ -1068,10 +1076,11 @@ void TDataReq::ContinueFlatMKQLResolve(const TActorContext &ctx) {
             TString error = TStringBuilder() << "Datashard program size limit exceeded ("
                 << transactionBuffer.size() << " > " << MaxDatashardProgramSize << ")";
 
-            LOG_ERROR_S(ctx, NKikimrServices::TX_PROXY, error
-                << ", actor: " << ctx.SelfID.ToString()
-                << ", txId: " << TxId
-                << ", shard: " << shardData.ShardId);
+            YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::TX_PROXY, "Error",
+                {"error", error},
+                {"selfId", ctx.SelfID},
+                {"txId", TxId},
+                {"shardId", shardData.ShardId});
 
             for (ui32 i = 0; i < shx; ++i) {
                 auto result = engine.GetAffectedShard(i, shardData);
@@ -1107,12 +1116,14 @@ void TDataReq::ContinueFlatMKQLResolve(const TActorContext &ctx) {
 
         TxProxyMon->MiniKQLResolveSentToShard->Inc();
 
-        LOG_DEBUG_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " SEND TEvProposeTransaction to datashard " << shardData.ShardId
-            << " with " << shardData.Program.size() << " bytes program"
-            << " affected shards " << engine.GetAffectedShardCount()
-            << " followers " << (CanUseFollower ? "allowed" : "disallowed") << " marker# P4");
+        YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "SEND TEvProposeTransaction to datashard",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"shardId", shardData.ShardId},
+            {"programSize", shardData.Program.size()},
+            {"affectedShardCount", engine.GetAffectedShardCount()},
+            {"canUseFollower", (CanUseFollower ? "allowed" : "disallowed")},
+            {"marker", "P4"});
 
         const TActorId pipeCache = CanUseFollower ? Services.FollowerPipeCache : Services.LeaderPipeCache;
         TEvDataShard::TEvProposeTransaction* ev;
@@ -1122,6 +1133,9 @@ void TDataReq::ContinueFlatMKQLResolve(const TActorContext &ctx) {
         } else {
             ev = new TEvDataShard::TEvProposeTransaction(NKikimrTxDataShard::TX_KIND_DATA,
                 ctx.SelfID, TxId, transactionBuffer, TxFlags | (shardData.Immediate ? NTxDataShard::TTxFlags::Immediate : 0));
+        }
+        if (UserCtx != nullptr) {
+            UserCtx->SerializeToEvent(ev->Record);
         }
 
         Send(pipeCache, new TEvPipeCache::TEvForward(ev, shardData.ShardId, true));
@@ -1196,20 +1210,23 @@ void TDataReq::ProcessReadTableResolve(NSchemeCache::TSchemeCacheRequest *cacheR
 
         TxProxyMon->ReadTableResolveSentToShard->Inc();
 
-        LOG_DEBUG_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " SEND TEvProposeTransaction to datashard " << partition.ShardId
-            << " with read table request"
-            << " affected shards " << ReadTableRequest->KeyDesc->GetPartitions().size()
-            << " followers " << (CanUseFollower ? "allowed" : "disallowed") << " marker# P4b");
+        YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "SEND TEvProposeTransaction to datashard with read table request affected shards followers",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"shardId", partition.ShardId},
+            {"partitionsSize", ReadTableRequest->KeyDesc->GetPartitions().size()},
+            {"canUseFollower", (CanUseFollower ? "allowed" : "disallowed")},
+            {"marker", "P4b"});
 
         const TActorId pipeCache = CanUseFollower ? Services.FollowerPipeCache : Services.LeaderPipeCache;
 
-        Send(pipeCache, new TEvPipeCache::TEvForward(
-                new TEvDataShard::TEvProposeTransaction(NKikimrTxDataShard::TX_KIND_SCAN,
-                    ctx.SelfID, TxId, transactionBuffer,
-                    TxFlags | (immediate ? NTxDataShard::TTxFlags::Immediate : 0)),
-                partition.ShardId, true));
+        auto ev = new TEvDataShard::TEvProposeTransaction(NKikimrTxDataShard::TX_KIND_SCAN,
+            ctx.SelfID, TxId, transactionBuffer,
+            TxFlags | (immediate ? NTxDataShard::TTxFlags::Immediate : 0));
+        if (UserCtx != nullptr) {
+            UserCtx->SerializeToEvent(ev->Record);
+        }
+        Send(pipeCache, new TEvPipeCache::TEvForward(ev, partition.ShardId, true));
     }
 
     Become(&TThis::StateWaitPrepare);
@@ -1239,10 +1256,11 @@ TAutoPtr<TEvTxProxySchemeCache::TEvResolveKeySet> TDataReq::PrepareFlatMKQLReque
     for (auto &keyd : keyDescriptions) {
         if (keyd->RowOperation != TKeyDesc::ERowOperation::Read || keyd->ReadTarget.GetMode() != TReadTarget::EMode::Follower) {
             CanUseFollower = false;
-            LOG_DEBUG_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-                "Actor " << ctx.SelfID.ToString() << " txid " << TxId
-                << " disallow followers cause of operation " << (ui32)keyd->RowOperation
-                << " read target mode " << (ui32)keyd->ReadTarget.GetMode());
+            YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Actor txid disallow followers cause of operation read target mode",
+                {"selfId", ctx.SelfID},
+                {"txId", TxId},
+                {"rowOperation", (ui32)keyd->RowOperation},
+                {"mode", (ui32)keyd->ReadTarget.GetMode()});
         }
         request->ResultSet.emplace_back(std::move(keyd));
     }
@@ -1268,10 +1286,11 @@ void TDataReq::MarkShardError(ui64 shardId, TDataReq::TPerTablet &perTablet, boo
     Y_UNUSED(shardId);
 
     if (++TabletErrors == TabletsLeft) {
-        LOG_ERROR_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " invalidateDistCache: " << invalidateDistCache
-            << " DIE TDataReq MarkShardError TabletsLeft# " << TabletsLeft);
+        YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "DIE TDataReq MarkShardError",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"invalidateDistCache", invalidateDistCache},
+            {"tabletsLeft", TabletsLeft});
         TxProxyMon->MarkShardError->Inc();
         return Die(ctx);
     }
@@ -1289,19 +1308,19 @@ void TDataReq::Handle(TEvTxProxyReq::TEvMakeRequest::TPtr &ev, const TActorConte
         ? TDuration::MilliSeconds(record.GetExecTimeoutPeriod())
         : TDuration::MilliSeconds(RequestControls.DefaultTimeoutMs);
     if (ExecTimeoutPeriod.Minutes() > 60) {
-        LOG_WARN_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-                           "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-                           << " huge ExecTimeoutPeriod requested " << ExecTimeoutPeriod.ToString()
-                           << ", trimming to 30 min");
+        YDB_LOG_WARN_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Huge ExecTimeoutPeriod requested trimming to 30 min",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"execTimeoutPeriod", ExecTimeoutPeriod});
         ExecTimeoutPeriod = TDuration::Minutes(30);
     }
 
     CancelAfter = TDuration::MilliSeconds(record.GetCancelAfterMs());
     if (CancelAfter.Hours() > 8) {
-        LOG_WARN_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-                            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-                            << " huge CancelAfter duration " << CancelAfter.ToString()
-                            << ", disabling CancelAfter");
+        YDB_LOG_WARN_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Huge CancelAfter duration disabling CancelAfter",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"cancelAfter", CancelAfter});
         CancelAfter = {};
     }
 
@@ -1325,9 +1344,11 @@ void TDataReq::Handle(TEvTxProxyReq::TEvMakeRequest::TPtr &ev, const TActorConte
     if (StreamResponse)
         ctx.Send(RequestSource, new TEvents::TEvSubscribe, IEventHandle::FlagTrackDelivery);
 
-    LOG_DEBUG_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-        "Actor# " << ctx.SelfID.ToString() << " Cookie# " << (ui64)ev->Cookie
-        << " txid# " << TxId << " HANDLE TDataReq marker# P1");
+    YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "HANDLE TDataReq",
+        {"selfId", ctx.SelfID},
+        {"cookie", (ui64)ev->Cookie},
+        {"txId", TxId},
+        {"marker", "P1"});
 
     if (!record.GetUserToken().empty()) {
         UserToken = new NACLib::TUserToken(record.GetUserToken());
@@ -1373,25 +1394,30 @@ void TDataReq::Handle(TEvTxProxyReq::TEvMakeRequest::TPtr &ev, const TActorConte
                 FlatMKQLRequest->Snapshot = TRowVersion(mkqlTxBody.GetSnapshotStep(), mkqlTxBody.GetSnapshotTxId());
             NMiniKQL::TEngineFlatSettings settings(NMiniKQL::IEngineFlat::EProtocol::V1, functionRegistry,
                                                    *TAppData::RandomProvider, *TAppData::TimeProvider,
+                                                   UserCtx,
                                                    nullptr, TxProxyMon->AllocPoolCounters);
             settings.EvaluateResultType = mkqlTxBody.GetEvaluateResultType();
             settings.EvaluateResultValue = mkqlTxBody.GetEvaluateResultValue();
             if (FlatMKQLRequest->LlvmRuntime) {
-                LOG_DEBUG_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-                    "Using LLVM runtime to execute transaction: " << TxId);
+                YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Using LLVM runtime to execute",
+                    {"txId", TxId});
                 settings.LlvmRuntime = true;
             }
             if (ctx.LoggerSettings()->Satisfies(NLog::PRI_DEBUG, NKikimrServices::MINIKQL_ENGINE, TxId)) {
                 auto actorSystem = ctx.ActorSystem();
                 auto txId = TxId;
                 settings.BacktraceWriter = [txId, actorSystem](const char* operation, ui32 line, const TBackTrace* backtrace) {
-                    LOG_DEBUG_SAMPLED_BY(*actorSystem, NKikimrServices::MINIKQL_ENGINE, txId,
-                        "Proxy data request, txId: %" PRIu64 ", %s (%" PRIu32 ")\n%s",
-                        txId, operation, line, backtrace ? backtrace->PrintToString().data() : "");
+                    YDB_LOG_CTX_COMP_SAMPLED_BY(*actorSystem, PRI_DEBUG, NKikimrServices::MINIKQL_ENGINE, txId,
+                        "Proxy data request",
+                        {"txId", txId},
+                        {"operation",  operation},
+                        {"line",  line},
+                        {"backtrace",  backtrace ? backtrace->PrintToString().data() : ""});
                 };
                 settings.LogErrorWriter = [txId, actorSystem](const TString& message) {
-                    LOG_ERROR_S(*actorSystem, NKikimrServices::MINIKQL_ENGINE, "Proxy data request, txId: "
-                        << txId << ", engine error: " << message);
+                    YDB_LOG_ERROR_CTX_COMP(*actorSystem, NKikimrServices::MINIKQL_ENGINE, "Proxy data request, engine error",
+                        {"txId", txId},
+                        {"error", message});
                 };
             }
 
@@ -1447,10 +1473,12 @@ void TDataReq::Handle(TEvTxProxyReq::TEvMakeRequest::TPtr &ev, const TActorConte
 
     resolveReq->Request->DatabaseName = DatabaseName = record.GetDatabaseName();
     TxProxyMon->MakeRequestProxyAccepted->Inc();
-    LOG_DEBUG_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-        "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-        << " SEND to# " << Services.SchemeCache.ToString() << " TSchemeCache with "
-        << resolveReq->Request->ResultSet.size() << " scheme entries. DataReq marker# P2" );
+    YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "SEND TSchemeCache with scheme entries. DataReq",
+        {"selfId", ctx.SelfID},
+        {"txId", TxId},
+        {"to", Services.SchemeCache},
+        {"resultSetSize", resolveReq->Request->ResultSet.size()},
+        {"marker", "P2"});
 
     ctx.Send(Services.SchemeCache, resolveReq.Release());
     Become(&TThis::StateWaitResolve);
@@ -1460,11 +1488,11 @@ void TDataReq::Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr &ev, 
     TEvTxProxySchemeCache::TEvNavigateKeySetResult *msg = ev->Get();
     NSchemeCache::TSchemeCacheNavigate *resp = msg->Request.Get();
 
-    LOG_LOG_S_SAMPLED_BY(ctx, (resp->ErrorCount == 0 ? NActors::NLog::PRI_DEBUG : NActors::NLog::PRI_ERROR),
-                         NKikimrServices::TX_PROXY, TxId,
-                         "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-                         << " HANDLE EvNavigateKeySetResult TDataReq marker# P3b ErrorCount# "
-                         << resp->ErrorCount);
+    YDB_LOG_CTX_COMP_SAMPLED_BY(ctx, (resp->ErrorCount == 0 ? NActors::NLog::PRI_DEBUG : NActors::NLog::PRI_ERROR), NKikimrServices::TX_PROXY, TxId, "HANDLE EvNavigateKeySetResult TDataReq",
+        {"selfId", ctx.SelfID},
+        {"txId", TxId},
+        {"errorCount", resp->ErrorCount},
+        {"marker", "P3b"});
 
     if (resp->ErrorCount > 0) {
         const TString errorExplanation = "unresolved table: " + ReadTableRequest->TablePath;
@@ -1614,10 +1642,11 @@ void TDataReq::Handle(TEvTxProxySchemeCache::TEvResolveKeySetResult::TPtr &ev, c
     TEvTxProxySchemeCache::TEvResolveKeySetResult *msg = ev->Get();
     NSchemeCache::TSchemeCacheRequest *request = msg->Request.Get();
 
-    LOG_LOG_S_SAMPLED_BY(ctx, (request->ErrorCount == 0 ? NActors::NLog::PRI_DEBUG : NActors::NLog::PRI_ERROR),
-        NKikimrServices::TX_PROXY, TxId,
-        "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-        << " HANDLE EvResolveKeySetResult TDataReq marker# P3 ErrorCount# " << request->ErrorCount);
+    YDB_LOG_CTX_COMP_SAMPLED_BY(ctx, (request->ErrorCount == 0 ? NActors::NLog::PRI_DEBUG : NActors::NLog::PRI_ERROR), NKikimrServices::TX_PROXY, TxId, "HANDLE EvResolveKeySetResult TDataReq",
+        {"selfId", ctx.SelfID},
+        {"txId", TxId},
+        {"errorCount", request->ErrorCount},
+        {"marker", "P3"});
 
     TxProxyMon->CacheRequestLatency->Collect((Now() - WallClockAccepted).MilliSeconds());
     WallClockResolved = Now();
@@ -1689,7 +1718,8 @@ void TDataReq::Handle(TEvTxProxySchemeCache::TEvResolveKeySetResult::TPtr &ev, c
                 << " with access " << NACLib::AccessRightsToString(access)
                 << " to tableId# " << entry.KeyDescription->TableId;
 
-            LOG_ERROR_S(ctx, NKikimrServices::TX_PROXY, explanation.Str());
+            YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::TX_PROXY, "Error",
+                {"error", explanation.Str()});
             IssueManager.RaiseIssue(MakeIssue(NKikimrIssues::TIssuesIds::ACCESS_DENIED, explanation.Str()));
             ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::AccessDenied, NKikimrIssues::TStatusIds::ACCESS_DENIED, true, ctx);
             return Die(ctx);
@@ -1707,7 +1737,8 @@ void TDataReq::Handle(TEvTxProxySchemeCache::TEvResolveKeySetResult::TPtr &ev, c
             }
 
             if (error) {
-                LOG_ERROR_S(ctx, NKikimrServices::TX_PROXY, *error);
+                YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::TX_PROXY, "Error",
+                    {"error", *error});
                 IssueManager.RaiseIssue(MakeIssue(NKikimrIssues::TIssuesIds::GENERIC_TXPROXY_ERROR, *error));
                 ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecError, NKikimrIssues::TStatusIds::NOTSUPPORTED, true, ctx);
                 return Die(ctx);
@@ -1740,9 +1771,10 @@ void TDataReq::Handle(TEvPrivate::TEvReattachToShard::TPtr &ev, const TActorCont
     TPerTablet *perTablet = PerTablet.FindPtr(tabletId);
     Y_ABORT_UNLESS(perTablet);
 
-    LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_INFO,
-        NKikimrServices::TX_PROXY, TxId,
-        "Actor# " << ctx.SelfID << " txid# " << TxId << " sending reattach to shard " << tabletId);
+    YDB_LOG_INFO_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Sending reattach to shard",
+        {"selfId", ctx.SelfID},
+        {"txId", TxId},
+        {"tabletId", tabletId});
 
     // Try to reattach transaction to a new tablet
     const TActorId pipeCache = CanUseFollower ? Services.FollowerPipeCache : Services.LeaderPipeCache;
@@ -1764,10 +1796,12 @@ void TDataReq::HandlePrepare(TEvPipeCache::TEvDeliveryProblem::TPtr &ev, const T
 
     // Disconnected while waiting for initial propose response
     if (perTablet->TabletStatus == TPerTablet::ETabletStatus::StatusWait) {
-        LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_ERROR,
-            NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId << " shard " << msg->TabletId << " delivery problem"
-            << " (waiting, notDelivered=" << msg->NotDelivered << ", notPrepared=" << notPrepared << ")");
+        YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Shard delivery problem (waiting not delivered)",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"tabletId", msg->TabletId},
+            {"notDelivered", msg->NotDelivered},
+            {"notPrepared", notPrepared});
 
         ComplainingDatashards.push_back(msg->TabletId);
         CancelProposal(notPrepared ? msg->TabletId : 0);
@@ -1807,19 +1841,21 @@ void TDataReq::HandlePrepare(TEvPipeCache::TEvDeliveryProblem::TPtr &ev, const T
             (wasRestarting || perTablet->ReattachState.Reattaching) &&
             perTablet->ReattachState.ShouldReattach(ctx.Now()))
         {
-            LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_DEBUG,
-                NKikimrServices::TX_PROXY, TxId,
-                "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId << " shard " << msg->TabletId
-                    << " delivery problem (already prepared, reattaching in " << perTablet->ReattachState.Delay << ")");
+            YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Shard delivery problem (already prepared, reattaching",
+                {"selfId", ctx.SelfID},
+                {"txId", TxId},
+                {"tabletId", msg->TabletId},
+                {"reattachStateDelay", perTablet->ReattachState.Delay});
             ctx.Schedule(perTablet->ReattachState.Delay, new TEvPrivate::TEvReattachToShard(msg->TabletId));
             ++perTablet->RestartCount;
             return;
         }
 
-        LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_ERROR,
-            NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId << " shard " << msg->TabletId << " delivery problem (already prepared)"
-                << (msg->NotDelivered ? " last message not delivered" : ""));
+        YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Shard delivery problem (already prepared)",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"tabletId", msg->TabletId},
+            {"notDelivered", msg->NotDelivered});
 
         ComplainingDatashards.push_back(msg->TabletId);
         CancelProposal(0);
@@ -1844,9 +1880,10 @@ void TDataReq::HandlePrepareErrors(TEvPipeCache::TEvDeliveryProblem::TPtr &ev, c
     Y_ABORT_UNLESS(perTablet);
 
     if (perTablet->TabletStatus == TPerTablet::ETabletStatus::StatusWait) {
-        LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_ERROR,
-            NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId << " shard " << msg->TabletId << " delivery problem (gathering prepare errors)");
+        YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Shard delivery problem (gathering prepare errors)",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"tabletId", msg->TabletId});
 
         return MarkShardError(msg->TabletId, *perTablet, true, ctx);
     }
@@ -1861,16 +1898,16 @@ void TDataReq::HandlePrepare(TEvDataShard::TEvProposeTransactionResult::TPtr &ev
     TPerTablet *perTablet = PerTablet.FindPtr(tabletId);
     Y_ABORT_UNLESS(perTablet);
 
-    LOG_LOG_S_SAMPLED_BY(ctx, (msg->GetStatus() != NKikimrTxDataShard::TEvProposeTransactionResult::ERROR ?
-        NActors::NLog::PRI_DEBUG : NActors::NLog::PRI_ERROR),
-        NKikimrServices::TX_PROXY, TxId,
-        "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-        << " HANDLE Prepare TEvProposeTransactionResult TDataReq TabletStatus# " << perTablet->TabletStatus
-        << " GetStatus# " << msg->GetStatus()
-        << " shard id " << tabletId
-        << " read size " << record.GetReadSize()
-        << " out readset size " << record.OutgoingReadSetInfoSize()
-        << " marker# P6");
+    YDB_LOG_CTX_COMP_SAMPLED_BY(ctx, (msg->GetStatus() != NKikimrTxDataShard::TEvProposeTransactionResult::ERROR ?
+        NActors::NLog::PRI_DEBUG : NActors::NLog::PRI_ERROR), NKikimrServices::TX_PROXY, TxId, "HANDLE Prepare TEvProposeTransactionResult TDataReq shard id read size out readset size",
+        {"selfId", ctx.SelfID},
+        {"txId", TxId},
+        {"tabletStatus", perTablet->TabletStatus},
+        {"getStatus", msg->GetStatus()},
+        {"tabletId", tabletId},
+        {"readSize", record.GetReadSize()},
+        {"outgoingReadSetInfoSize", record.OutgoingReadSetInfoSize()},
+        {"marker", "P6"});
 
     WallClockLastPrepareReply = Now();
     const TInstant reportedArriveTime = TInstant::MicroSeconds(record.GetPrepareArriveTime());
@@ -1936,15 +1973,11 @@ void TDataReq::HandlePrepare(TEvDataShard::TEvProposeTransactionResult::TPtr &ev
             }
             ReportStatus(errorCode, NKikimrIssues::TStatusIds::INTERNAL_ERROR, true, ctx);
             TxProxyMon->TxResultAborted->Inc();
-            LOG_ERROR_S(ctx, NKikimrServices::TX_PROXY,
-                        " HANDLE Prepare TEvProposeTransactionResult TDataReq "
-                        " all DataShards are prepared successful, "
-                        " but we unable to choose coordinator neither by resolved keys nor by TEvProposeTransactionResult from datashard, "
-                        " tx canceled"
-                                << ", actorId: " << ctx.SelfID.ToString()
-                                << ", txid: " << TxId
-                                << ", coordinator selected at resolve keys state: " << SelectedCoordinator
-                                << ", coordinator selected at propose result state: " << privateCoordinator);
+            YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::TX_PROXY, "Handle Prepare TEvProposeTransactionResult TDataReq all DataShards are prepared successful, but we unable to choose coordinator neither by resolved keys nor by TEvProposeTransactionResult from datashard, tx canceled",
+                {"selfId", ctx.SelfID},
+                {"txId", TxId},
+                {"selectedCoordinator", SelectedCoordinator},
+                {"privateCoordinator", privateCoordinator});
 
             return Die(ctx);
         }
@@ -2063,12 +2096,12 @@ void TDataReq::HandlePrepareErrors(TEvDataShard::TEvProposeTransactionResult::TP
     TPerTablet *perTablet = PerTablet.FindPtr(tabletId);
     Y_ABORT_UNLESS(perTablet);
 
-    LOG_LOG_S_SAMPLED_BY(ctx, (msg->GetStatus() != NKikimrTxDataShard::TEvProposeTransactionResult::ERROR ?
-        NActors::NLog::PRI_DEBUG : NActors::NLog::PRI_ERROR),
-        NKikimrServices::TX_PROXY, TxId,
-        "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-        << " HANDLE PrepareErrors TEvProposeTransactionResult TDataReq TabletStatus# " << perTablet->TabletStatus
-        << " shard id " << tabletId);
+    YDB_LOG_CTX_COMP_SAMPLED_BY(ctx, (msg->GetStatus() != NKikimrTxDataShard::TEvProposeTransactionResult::ERROR ?
+        NActors::NLog::PRI_DEBUG : NActors::NLog::PRI_ERROR), NKikimrServices::TX_PROXY, TxId, "HANDLE PrepareErrors TEvProposeTransactionResult TDataReq shard id",
+        {"selfId", ctx.SelfID},
+        {"txId", TxId},
+        {"tabletStatus", perTablet->TabletStatus},
+        {"tabletId", tabletId});
 
     if (perTablet->TabletStatus != TPerTablet::ETabletStatus::StatusWait) // do nothing for already processed cases
         return;
@@ -2106,23 +2139,29 @@ void TDataReq::Handle(TEvTxProxy::TEvProposeTransactionStatus::TPtr &ev, const T
     case TEvTxProxy::TEvProposeTransactionStatus::EStatus::StatusAccepted:
         TxProxyMon->ClientTxStatusAccepted->Inc();
         // nop
-        LOG_DEBUG_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " HANDLE TEvProposeTransactionStatus TDataReq marker# P11 Status# " <<  msg->GetStatus());
+        YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "HANDLE TEvProposeTransactionStatus TDataReq",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"status", msg->GetStatus()},
+            {"marker", "P11"});
         break;
     case TEvTxProxy::TEvProposeTransactionStatus::EStatus::StatusProcessed:
         TxProxyMon->ClientTxStatusProcessed->Inc();
         // nop
-        LOG_DEBUG_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " HANDLE TEvProposeTransactionStatus TDataReq marker# P11 Status# " <<  msg->GetStatus());
+        YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "HANDLE TEvProposeTransactionStatus TDataReq",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"status", msg->GetStatus()},
+            {"marker", "P11"});
         break;
     case TEvTxProxy::TEvProposeTransactionStatus::EStatus::StatusConfirmed:
         TxProxyMon->ClientTxStatusConfirmed->Inc();
         // nop
-        LOG_DEBUG_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " HANDLE TEvProposeTransactionStatus TDataReq marker# P11 Status# " <<  msg->GetStatus());
+        YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "HANDLE TEvProposeTransactionStatus TDataReq",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"status", msg->GetStatus()},
+            {"marker", "P11"});
         break;
     case TEvTxProxy::TEvProposeTransactionStatus::EStatus::StatusPlanned:
         // ok
@@ -2130,9 +2169,11 @@ void TDataReq::Handle(TEvTxProxy::TEvProposeTransactionStatus::TPtr &ev, const T
         CoordinatorStatus = ECoordinatorStatus::Planned;
 
         TxProxyMon->ClientTxStatusPlanned->Inc();
-        LOG_DEBUG_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " HANDLE TEvProposeTransactionStatus TDataReq marker# P10 Status# " << msg->GetStatus());
+        YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "HANDLE TEvProposeTransactionStatus TDataReq",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"status", msg->GetStatus()},
+            {"marker", "P10"});
         WallClockPlanned = Now();
         if (ProxyFlags & TEvTxUserProxy::TEvProposeTransaction::ProxyReportPlanned)
             ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::CoordinatorPlanned, NKikimrIssues::TStatusIds::TRANSIENT, false, ctx);
@@ -2146,9 +2187,11 @@ void TDataReq::Handle(TEvTxProxy::TEvProposeTransactionStatus::TPtr &ev, const T
         [[fallthrough]];
     default:
         // smth goes wrong
-        LOG_ERROR_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " HANDLE TEvProposeTransactionStatus TDataReq marker# P9 Status# " << msg->GetStatus());
+        YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "HANDLE TEvProposeTransactionStatus TDataReq",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"status", msg->GetStatus()},
+            {"marker", "P9"});
         ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::CoordinatorDeclined, NKikimrIssues::TStatusIds::REJECTED, true, ctx);
         TxProxyMon->ClientTxStatusCoordinatorDeclined->Inc();
         return Die(ctx);
@@ -2160,10 +2203,10 @@ void TDataReq::Handle(TEvDataShard::TEvProposeTransactionRestart::TPtr &ev, cons
     const auto &record = ev->Get()->Record;
     const ui64 tabletId = record.GetTabletId();
 
-    LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_DEBUG,
-        NKikimrServices::TX_PROXY, TxId,
-        "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId << " shard " << tabletId
-        << " may restart transaction in the next generation");
+    YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Shard may restart transaction in the next generation",
+        {"selfId", ctx.SelfID},
+        {"txId", TxId},
+        {"tabletId", tabletId});
 
     TPerTablet *perTablet = PerTablet.FindPtr(tabletId);
     Y_ABORT_UNLESS(perTablet);
@@ -2199,10 +2242,11 @@ void TDataReq::HandlePrepare(TEvDataShard::TEvProposeTransactionAttachResult::TP
         return;
     }
 
-    LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_ERROR,
-        NKikimrServices::TX_PROXY, TxId,
-        "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId << " shard " << tabletId
-        << " transaction lost during reconnect: " << record.GetStatus());
+    YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Shard transaction lost during reconnect",
+        {"selfId", ctx.SelfID},
+        {"txId", TxId},
+        {"tabletId", tabletId},
+        {"status", record.GetStatus()});
 
     ComplainingDatashards.push_back(tabletId);
     CancelProposal(tabletId);
@@ -2248,9 +2292,10 @@ void TDataReq::HandlePlan(TEvDataShard::TEvProposeTransactionAttachResult::TPtr 
         return;
     }
 
-    LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_ERROR,
-        NKikimrServices::TX_PROXY, TxId,
-        "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId << " shard " << tabletId << " transaction lost during reconnect");
+    YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Shard transaction lost during reconnect",
+        {"selfId", ctx.SelfID},
+        {"txId", TxId},
+        {"tabletId", tabletId});
 
     ComplainingDatashards.push_back(tabletId);
 
@@ -2275,15 +2320,15 @@ void TDataReq::HandlePlan(TEvDataShard::TEvProposeTransactionResult::TPtr &ev, c
     const ui64 tabletId = msg->GetOrigin();
     TPerTablet *perTablet = PerTablet.FindPtr(tabletId);
 
-    LOG_LOG_S_SAMPLED_BY(ctx, ((msg->GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE ||
+    YDB_LOG_CTX_COMP_SAMPLED_BY(ctx, ((msg->GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE ||
         msg->GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::ABORTED ||
         msg->GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::RESPONSE_DATA)
-        ? NActors::NLog::PRI_DEBUG : NActors::NLog::PRI_ERROR),
-        NKikimrServices::TX_PROXY, TxId,
-        "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-        << " HANDLE Plan TEvProposeTransactionResult TDataReq GetStatus# " << msg->GetStatus()
-        << " shard id " << tabletId
-        << " marker# P12");
+        ? NActors::NLog::PRI_DEBUG : NActors::NLog::PRI_ERROR), NKikimrServices::TX_PROXY, TxId, "HANDLE Plan TEvProposeTransactionResult TDataReq shard id",
+        {"selfId", ctx.SelfID},
+        {"txId", TxId},
+        {"getStatus", msg->GetStatus()},
+        {"tabletId", tabletId},
+        {"marker", "P12"});
 
     if (record.HasExecLatency())
         ElapsedExecExec = Max<TDuration>(ElapsedExecExec, TDuration::MilliSeconds(record.GetExecLatency()));
@@ -2327,11 +2372,11 @@ void TDataReq::HandlePlan(TEvPipeCache::TEvDeliveryProblem::TPtr &ev, const TAct
 
     if (msg->TabletId == SelectedCoordinator) {
         if (msg->NotDelivered) {
-            LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_ERROR,
-                NKikimrServices::TX_PROXY, TxId,
-                "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-                << " not delivered to coordinator"
-                << " coordinator id " << msg->TabletId << " marker# P8");
+            YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Not delivered to coordinator coordinator id",
+                {"selfId", ctx.SelfID},
+                {"txId", TxId},
+                {"tabletId", msg->TabletId},
+                {"marker", "P8"});
 
             TStringStream explanation;
             explanation << "tx failed to plan with txid#" << TxId;
@@ -2343,11 +2388,11 @@ void TDataReq::HandlePlan(TEvPipeCache::TEvDeliveryProblem::TPtr &ev, const TAct
             // We lost pipe to coordinator, but we already know tx is planned
             return;
         } else {
-            LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_ERROR,
-                NKikimrServices::TX_PROXY, TxId,
-                "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-                << " delivery problem to coordinator"
-                << " coordinator id " << msg->TabletId << " marker# P8b");
+            YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Delivery problem to coordinator coordinator id",
+                {"selfId", ctx.SelfID},
+                {"txId", TxId},
+                {"tabletId", msg->TabletId},
+                {"marker", "P8b"});
 
             TStringStream explanation;
             explanation << "tx state unknown, lost pipe with selected tx coordinator with txid#" << TxId;
@@ -2368,10 +2413,11 @@ void TDataReq::HandlePlan(TEvPipeCache::TEvDeliveryProblem::TPtr &ev, const TAct
             case TPerTablet::ETabletStatus::StatusUnknown:
             case TPerTablet::ETabletStatus::StatusWait:
                 // should be impossible, just handle as if it's an error
-                LOG_ERROR_S(ctx, NKikimrServices::TX_PROXY,
-                    "Actor# " << ctx.SelfID << " txid# " << TxId << " shard " << msg->TabletId
-                        << " has unexpected state " << perTablet->TabletStatus
-                        << " on delivery problem in planning state");
+                YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::TX_PROXY, "Shard has unexpected state on delivery problem in planning state",
+                    {"selfId", ctx.SelfID},
+                    {"txId", TxId},
+                    {"tabletId", msg->TabletId},
+                    {"tabletStatus", perTablet->TabletStatus});
                 wasRestarting = false;
                 break;
             case TPerTablet::ETabletStatus::StatusPrepared:
@@ -2384,19 +2430,21 @@ void TDataReq::HandlePlan(TEvPipeCache::TEvDeliveryProblem::TPtr &ev, const TAct
             (wasRestarting || perTablet->ReattachState.Reattaching) &&
             perTablet->ReattachState.ShouldReattach(ctx.Now()))
         {
-            LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_DEBUG,
-                NKikimrServices::TX_PROXY, TxId,
-                "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId << " shard " << msg->TabletId
-                    << " lost pipe while waiting for reply (reattaching in " << perTablet->ReattachState.Delay << ")");
+            YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Shard lost pipe while waiting for reply (reattaching",
+                {"selfId", ctx.SelfID},
+                {"txId", TxId},
+                {"tabletId", msg->TabletId},
+                {"delay", perTablet->ReattachState.Delay});
             ctx.Schedule(perTablet->ReattachState.Delay, new TEvPrivate::TEvReattachToShard(msg->TabletId));
             ++perTablet->RestartCount;
             return;
         }
 
-        LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_ERROR,
-            NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId << " shard " << msg->TabletId << " lost pipe while waiting for reply"
-                << (msg->NotDelivered ? " (last message not delivered)" : ""));
+        YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Shard lost pipe while waiting for reply",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"tabletId", msg->TabletId},
+            {"notDelivered", msg->NotDelivered});
 
         ComplainingDatashards.push_back(msg->TabletId);
 
@@ -2413,9 +2461,9 @@ void TDataReq::HandlePlan(TEvPipeCache::TEvDeliveryProblem::TPtr &ev, const TAct
         return Die(ctx);
     }
 
-    LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_ERROR,
-        NKikimrServices::TX_PROXY, TxId,
-        "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId << " lost pipe with unknown endpoint, ignoring");
+    YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Lost pipe with unknown endpoint, ignoring",
+        {"selfId", ctx.SelfID},
+        {"txId", TxId});
 }
 
 void TDataReq::Handle(TEvDataShard::TEvGetReadTableSinkStateRequest::TPtr &ev, const TActorContext &ctx) {
@@ -2485,8 +2533,9 @@ void TDataReq::Handle(TEvTxProcessing::TEvStreamClearanceRequest::TPtr &ev, cons
     // Handle shard restart. For now temporary snapshots are used by scan transaction
     // and therefore any shard restart may cause inconsistent response.
     if (ReadTableRequest->ClearanceSenders.contains(shard) || PerTablet[shard].StreamCleared) {
-            LOG_ERROR_S(ctx, NKikimrServices::TX_PROXY,
-                        "Cannot recover from shard restart, shard: " << shard << ", txid: " << TxId);
+            YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::TX_PROXY, "Cannot recover from shard restart",
+                {"tabletId", shard},
+                {"txId", TxId});
 
             // We must send response to current request too
             auto response = MakeHolder<TEvTxProcessing::TEvStreamClearanceResponse>();
@@ -2499,9 +2548,9 @@ void TDataReq::Handle(TEvTxProcessing::TEvStreamClearanceRequest::TPtr &ev, cons
             return;
         }
 
-    LOG_DEBUG_S(ctx, NKikimrServices::TX_PROXY,
-                "Got clearance request, shard: " << rec.GetShardId()
-                << ", txid: " << rec.GetTxId());
+    YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::TX_PROXY, "Got clearance request",
+        {"tabletId", rec.GetShardId()},
+        {"txId", rec.GetTxId()});
 
     ctx.Send(ev->Sender, new TEvTxProcessing::TEvStreamClearancePending(TxId));
 
@@ -2509,8 +2558,8 @@ void TDataReq::Handle(TEvTxProcessing::TEvStreamClearanceRequest::TPtr &ev, cons
     ReadTableRequest->KeySpace.AddRange(rec.GetKeyRange(), shard);
 
     if (ReadTableRequest->KeySpace.IsFull()) {
-        LOG_DEBUG_S(ctx, NKikimrServices::TX_PROXY,
-                    "Collected all clerance requests, txid: " << TxId);
+        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::TX_PROXY, "Collected all clearance requests",
+            {"txId", TxId});
     }
 
     ProcessStreamClearance(true, ctx);
@@ -2521,8 +2570,8 @@ void TDataReq::Handle(TEvTxProcessing::TEvStreamIsDead::TPtr &ev, const TActorCo
     Y_UNUSED(ev);
     Y_ABORT_UNLESS(ReadTableRequest);
 
-    LOG_DEBUG_S(ctx, NKikimrServices::TX_PROXY,
-                "Abort read table transaction because stream is dead txid: " << TxId);
+    YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::TX_PROXY, "Abort read table transaction because stream is dead",
+        {"txId", TxId});
 
     ReportStatus(TEvTxUserProxy::TResultStatus::ExecComplete, NKikimrIssues::TStatusIds::REJECTED, true, ctx);
     Die(ctx);
@@ -2531,8 +2580,8 @@ void TDataReq::Handle(TEvTxProcessing::TEvStreamIsDead::TPtr &ev, const TActorCo
 void TDataReq::HandleResolve(TEvTxProcessing::TEvStreamIsDead::TPtr &ev, const TActorContext &ctx) {
     Y_UNUSED(ev);
     Y_ABORT_UNLESS(ReadTableRequest);
-    LOG_DEBUG_S(ctx, NKikimrServices::TX_PROXY,
-        "Abort read table transaction because stream is dead txid: " << TxId);
+    YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::TX_PROXY, "Abort read table transaction because stream is dead",
+        {"txId", TxId});
 
     ReportStatus(TEvTxUserProxy::TResultStatus::ExecComplete, NKikimrIssues::TStatusIds::REJECTED, true, ctx);
     Become(&TThis::StateResolveTimeout);
@@ -2568,18 +2617,18 @@ void TDataReq::Handle(TEvTxProcessing::TEvStreamQuotaRelease::TPtr &ev, const TA
 }
 
 void TDataReq::HandleExecTimeoutResolve(const TActorContext &ctx) {
-    LOG_ERROR_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-        "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-        << " HANDLE ExecTimeout TDataReq");
+    YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "HANDLE ExecTimeout TDataReq",
+        {"selfId", ctx.SelfID},
+        {"txId", TxId});
     ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecTimeout, NKikimrIssues::TStatusIds::TIMEOUT, true, ctx);
     TxProxyMon->ExecTimeout->Inc();
     Become(&TThis::StateResolveTimeout);
 }
 
 void TDataReq::HandleExecTimeout(const TActorContext &ctx) {
-    LOG_ERROR_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-        "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-        << " HANDLE ExecTimeout TDataReq");
+    YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "HANDLE ExecTimeout TDataReq",
+        {"selfId", ctx.SelfID},
+        {"txId", TxId});
     ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecTimeout, NKikimrIssues::TStatusIds::TIMEOUT, true, ctx);
     TxProxyMon->ExecTimeout->Inc();
     return Die(ctx);
@@ -2601,8 +2650,10 @@ void TDataReq::MergeResult(TEvDataShard::TEvProposeTransactionResult::TPtr &ev, 
     if (FlatMKQLRequest && FlatMKQLRequest->CollectStats) {
         perTablet->Stats.Reset(new NKikimrQueryStats::TTxStats);
         perTablet->Stats->Swap(record.MutableTxStats());
-        LOG_DEBUG_S(ctx, NKikimrServices::TX_PROXY,
-                    "Got stats for txid: " << TxId << " datashard: " << tabletId << " " << *perTablet->Stats);
+        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::TX_PROXY, "Got stats",
+            {"txId", TxId},
+            {"tabletId", tabletId},
+            {"stats", *perTablet->Stats});
     }
 
     if (StreamResponse) {
@@ -2677,18 +2728,20 @@ void TDataReq::MakeFlatMKQLResponse(const TActorContext &ctx, const NCpuTime::TC
     switch (FlatMKQLRequest->EngineResponseStatus) {
     case NMiniKQL::IEngineFlat::EStatus::Unknown:
     case NMiniKQL::IEngineFlat::EStatus::Error:
-        LOG_ERROR_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " MergeResult ExecError TDataReq marker# P16");
+        YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "MergeResult ExecError TDataReq",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"marker", "P16"});
         CpuTime += timer.GetTime();
         ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecError, NKikimrIssues::TStatusIds::ERROR, true, ctx);
         TxProxyMon->MergeResultMiniKQLExecError->Inc();
         return Die(ctx);
     case NMiniKQL::IEngineFlat::EStatus::Complete:
     case NMiniKQL::IEngineFlat::EStatus::Aborted: {
-        LOG_DEBUG_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-            "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-            << " MergeResult ExecComplete TDataReq marker# P17");
+        YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "MergeResult ExecComplete TDataReq",
+            {"selfId", ctx.SelfID},
+            {"txId", TxId},
+            {"marker", "P17"});
 
         auto fillResult = engine.FillResultValue(FlatMKQLRequest->EngineEvaluatedResponse);
         switch (fillResult) {
@@ -2698,9 +2751,10 @@ void TDataReq::MakeFlatMKQLResponse(const TActorContext &ctx, const NCpuTime::TC
             TxProxyMon->MergeResultMiniKQLExecComplete->Inc();
             break;
         case NMiniKQL::IEngineFlat::EResult::ResultTooBig:
-            LOG_ERROR_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-                "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-                << " MergeResult Result too large TDataReq marker# P18");
+            YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "MergeResult Result too large TDataReq",
+                {"selfId", ctx.SelfID},
+                {"txId", TxId},
+                {"marker", "P18"});
 
             FlatMKQLRequest->EngineResultStatusCode = fillResult;
             CpuTime += timer.GetTime();
@@ -2708,18 +2762,21 @@ void TDataReq::MakeFlatMKQLResponse(const TActorContext &ctx, const NCpuTime::TC
             TxProxyMon->MergeResultMiniKQLExecError->Inc();
             break;
         case NMiniKQL::IEngineFlat::EResult::Cancelled:
-            LOG_ERROR_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-                "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-                << " MergeResult Execution was cancelled TDataReq marker# P20");
+            YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "MergeResult Execution was cancelled TDataReq",
+                {"selfId", ctx.SelfID},
+                {"txId", TxId},
+                {"marker", "P20"});
 
             CpuTime += timer.GetTime();
             ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecTimeout, NKikimrIssues::TStatusIds::TIMEOUT, true, ctx);
             TxProxyMon->ExecTimeout->Inc();
             break;
         default:
-            LOG_ERROR_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-                "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-                << " MergeResult Error: " << (ui32)fillResult << " TDataReq marker# P19");
+            YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "MergeResult TDataReq",
+                {"selfId", ctx.SelfID},
+                {"txId", TxId},
+                {"error", (ui32)fillResult},
+                {"marker", "P19"});
             FlatMKQLRequest->EngineResultStatusCode = fillResult;
             CpuTime += timer.GetTime();
             ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecError, NKikimrIssues::TStatusIds::ERROR, true, ctx);
@@ -2816,17 +2873,18 @@ ui64 TDataReq::SelectCoordinator(NSchemeCache::TSchemeCacheRequest &cacheRequest
 
     // no tablets keys are found in requests keys
     // it take place when a transaction have only checks locks
-    LOG_DEBUG_S(ctx, NKikimrServices::TX_PROXY,
-                "Actor# " << ctx.SelfID.ToString() <<
-                " txid# " << TxId <<
-                " SelectCoordinator unable to choose coordinator from resolved keys," <<
-                " will try to pick it from TEvProposeTransactionResult from datashard");
+    YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::TX_PROXY, "SelectCoordinator unable to choose coordinator from resolved keys, will try to pick it from TEvProposeTransactionResult from datashard",
+        {"selfId", ctx.SelfID},
+        {"txId", TxId});
     return 0;
 }
 
 void TDataReq::FailProposedRequest(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus status, TString errMsg, const TActorContext &ctx) {
-    LOG_ERROR_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-        "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId << " FailProposedRequest: " << errMsg << " Status# " << status);
+    YDB_LOG_ERROR_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "FailProposedRequest",
+        {"selfId", ctx.SelfID},
+        {"txId", TxId},
+        {"errMsg", errMsg},
+        {"status", status});
 
     DatashardErrors = errMsg;
     // Cancel the Tx on all shards (so we pass invalid tablet id)
@@ -2916,9 +2974,11 @@ void TDataReq::RegisterPlan(const TActorContext &ctx) {
         x->SetFlags(xp.second.AffectedFlags);
     }
 
-    LOG_DEBUG_S_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId,
-        "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-        << " SEND EvProposeTransaction to# " << SelectedCoordinator << " Coordinator marker# P7 ");
+    YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "SEND EvProposeTransaction Coordinator",
+        {"selfId", ctx.SelfID},
+        {"txId", TxId},
+        {"to", SelectedCoordinator},
+        {"marker", "P7"});
 
     Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(req.Release(), SelectedCoordinator, true));
     CoordinatorStatus = ECoordinatorStatus::Waiting;
@@ -2939,9 +2999,10 @@ void TDataReq::Handle(TEvents::TEvUndelivered::TPtr &, const TActorContext &ctx)
 
 void TDataReq::HandleWatchdog(const TActorContext &ctx) {
     const TDuration fromStart = Now() - this->WallClockAccepted;
-    LOG_LOG_S_SAMPLED_BY(ctx, NActors::NLog::PRI_INFO, NKikimrServices::TX_PROXY, TxId,
-              "Actor# " << ctx.SelfID.ToString() << " txid# " << TxId
-              << " Transactions still running for " << fromStart);
+    YDB_LOG_INFO_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "Transactions still running",
+        {"selfId", ctx.SelfID},
+        {"txId", TxId},
+        {"fromStart", fromStart});
     ctx.Schedule(TDuration::MilliSeconds(KIKIMR_DATAREQ_WATCHDOG_PERIOD), new TEvPrivate::TEvProxyDataReqOngoingTransactionsWatchdog());
 }
 
@@ -2957,15 +3018,17 @@ void TDataReq::SendStreamClearanceResponse(ui64 shard, bool cleared, const TActo
     // responses by removing sender from the senders map.
     auto it = ReadTableRequest->ClearanceSenders.find(shard);
     if (it == ReadTableRequest->ClearanceSenders.end()) {
-        LOG_WARN_S(ctx, NKikimrServices::TX_PROXY,
-                   "No sender for clearance request, shard: " << shard
-                   << ", txid: " << TxId << ", cleared: " << cleared);
+        YDB_LOG_WARN_CTX_COMP(ctx, NKikimrServices::TX_PROXY, "No sender for clearance request",
+            {"shardId", shard},
+            {"txId", TxId},
+            {"cleared", cleared});
         return;
     }
 
-    LOG_DEBUG_S(ctx, NKikimrServices::TX_PROXY,
-                "Send stream clearance, shard: " << shard
-                << ", txid: " << TxId << ", cleared: " << cleared);
+    YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::TX_PROXY, "Send stream clearance",
+        {"shardId", shard},
+        {"txId", TxId},
+        {"cleared", cleared});
 
     ctx.Send(it->second, response.Release());
 
@@ -3057,8 +3120,8 @@ bool TDataReq::IsReadOnlyRequest() const {
 }
 
 IActor* CreateTxProxyDataReq(const TTxProxyServices &services, const ui64 txid, const TIntrusivePtr<NKikimr::NTxProxy::TTxProxyMon>& mon,
-                             const TRequestControls& requestControls) {
-    return new NTxProxy::TDataReq(services, txid, mon, requestControls);
+                             const TRequestControls& requestControls, TIntrusivePtr<NACLib::TUserContext> userCtx) {
+    return new NTxProxy::TDataReq(services, txid, mon, requestControls, userCtx);
 }
 
 }}

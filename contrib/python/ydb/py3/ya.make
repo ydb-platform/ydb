@@ -2,7 +2,7 @@
 
 PY3_LIBRARY()
 
-VERSION(3.26.4)
+VERSION(3.38.1)
 
 LICENSE(Apache-2.0)
 
@@ -16,6 +16,7 @@ PEERDIR(
 NO_LINT()
 
 NO_CHECK_IMPORTS(
+    ydb.opentelemetry.*
     ydb.public.api.grpc
     ydb.public.api.grpc.*
 )
@@ -50,6 +51,9 @@ PY_SRCS(
     ydb/_topic_writer/__init__.py
     ydb/_topic_writer/topic_writer.py
     ydb/_topic_writer/topic_writer_asyncio.py
+    ydb/_topic_writer/topic_writer_multi_asyncio.py
+    ydb/_topic_writer/topic_writer_multi_sync.py
+    ydb/_topic_writer/topic_writer_partition_chooser.py
     ydb/_topic_writer/topic_writer_sync.py
     ydb/_tx_ctx_impl.py
     ydb/_typing.py
@@ -104,6 +108,14 @@ PY_SRCS(
     ydb/oauth2_token_exchange/__init__.py
     ydb/oauth2_token_exchange/token_exchange.py
     ydb/oauth2_token_exchange/token_source.py
+    ydb/observability/__init__.py
+    ydb/observability/_endpoint.py
+    ydb/observability/metrics.py
+    ydb/observability/tracing.py
+    ydb/opentelemetry/__init__.py
+    ydb/opentelemetry/metrics_plugin.py
+    ydb/opentelemetry/plugin.py
+    ydb/opentelemetry/tracing.py
     ydb/operation.py
     ydb/pool.py
     ydb/query/__init__.py
@@ -129,6 +141,7 @@ RESOURCE_FILES(
     PREFIX contrib/python/ydb/py3/
     .dist-info/METADATA
     .dist-info/top_level.txt
+    ydb/py.typed
 )
 
 END()

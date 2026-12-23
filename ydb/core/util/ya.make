@@ -1,12 +1,17 @@
 LIBRARY()
 
 SRCS(
+    actor_monotonic_time_provider.cpp
+    actor_monotonic_time_provider.h
     activeactors.h
     address_classifier.cpp
+    async_backoff.cpp
     backoff.cpp
     cache.cpp
     cache.h
     circular_queue.h
+    circular_sparse_queue.h
+    circular_sparse_queue.cpp
     concurrent_rw_hash.cpp
     concurrent_rw_hash.h
     console.cpp
@@ -48,8 +53,7 @@ SRCS(
     random.cpp
     simple_cache.h
     source_location.cpp
-    stlog.cpp
-    stlog.h
+    spsc_circular_queue.h
     text.cpp
     text.h
     token_bucket.h
@@ -65,8 +69,8 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/library/actors/async
     ydb/library/actors/core
-    ydb/library/actors/interconnect/mock
     ydb/library/actors/util
     ydb/library/actors/wilson
     library/cpp/containers/stack_vector
@@ -83,24 +87,11 @@ PEERDIR(
     ydb/library/yverify_stream
 )
 
-IF (OS_WINDOWS)
-    CFLAGS(
-        -DKIKIMR_DISABLE_S3_OPS
-    )
-    SRCS(
-        aws_windows_stub.cpp
-    )
-ELSE()
-    PEERDIR(
-        contrib/libs/aws-sdk-cpp/aws-cpp-sdk-core
-        contrib/libs/curl
-    )
-    SRCS(
-        aws.cpp
-    )
-ENDIF()
-
 END()
+
+RECURSE(
+    s3_uri
+)
 
 RECURSE_FOR_TESTS(
     btree_benchmark

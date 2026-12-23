@@ -44,12 +44,12 @@ namespace NKikimr {
         , Span(TWilson::VDiskInternals, std::move(traceId), "VDisk.Log.Put")
         , HandleClass(handleClass)
     {
-        if (Span) {
-            Span.Attribute("blob_id", id.ToString());
-            Span.Attribute("group_id", vctx->GroupId.GetRawId());
-            Span.Attribute("vdisk_id", vdiskId.ToString());
-            Span.Attribute("storage_pool", config->BaseInfo.StoragePoolName);
-            Span.Attribute("handle_class", NKikimrBlobStorage::EPutHandleClass_Name(handleClass));
+        if (NWilson::TSpan* wilsonSpan = Span.GetWilsonSpanPtr()) {
+            wilsonSpan->Attribute("blob_id", id.ToString());
+            wilsonSpan->Attribute("group_id", vctx->GroupId.GetRawId());
+            wilsonSpan->Attribute("vdisk_id", vdiskId.ToString());
+            wilsonSpan->Attribute("storage_pool", config->BaseInfo.StoragePoolName);
+            wilsonSpan->Attribute("handle_class", NKikimrBlobStorage::EPutHandleClass_Name(handleClass));
         }
     }
 
@@ -57,10 +57,11 @@ namespace NKikimr {
         TLogoBlobID genId(Id, 0);
         hull.AddLogoBlob(ctx, genId, Id.PartId(), Ingress, Buffer, Checksum, Seg.Point());
 
-        LOG_DEBUG_S(ctx, NKikimrServices::BS_VDISK_PUT, hull.GetHullCtx()->VCtx->VDiskLogPrefix << "TEvVPut: reply;"
-                << " id# " << Id
-                << " msg# " << Result->ToString()
-                << " Marker# BSVSLR01");
+        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_VDISK_PUT, "TEvVPut: reply;",
+            {"VDiskLogPrefix", hull.GetHullCtx()->VCtx->VDiskLogPrefix},
+            {"id", Id},
+            {"msg", Result->ToString()},
+            {"marker", "BSVSLR01"});
 
         Span.EndOk();
         const auto& vCtx = hull.GetHullCtx()->VCtx;
@@ -81,7 +82,7 @@ namespace NKikimr {
             const TIngress &ingress,
             TRope &&buffer,
             std::optional<ui64> checksum,
-            std::unique_ptr<TEvVMultiPutItemResult> result,
+            TReply result,
             const TActorId &recipient,
             ui64 recipientCookie,
             NWilson::TTraceId traceId,
@@ -99,12 +100,12 @@ namespace NKikimr {
         , RecipientCookie(recipientCookie)
         , Span(TWilson::VDiskInternals, std::move(traceId), "VDisk.Log.MultiPutItem")
     {
-        if (Span) {
-            Span.Attribute("blob_id", Id.ToString());
-            Span.Attribute("group_id", vctx->GroupId.GetRawId());
-            Span.Attribute("vdisk_id", vdiskId.ToString());
-            Span.Attribute("storage_pool", config->BaseInfo.StoragePoolName);
-            Span.Attribute("handle_class", NKikimrBlobStorage::EPutHandleClass_Name(handleClass));
+        if (NWilson::TSpan* wilsonSpan = Span.GetWilsonSpanPtr()) {
+            wilsonSpan->Attribute("blob_id", Id.ToString());
+            wilsonSpan->Attribute("group_id", vctx->GroupId.GetRawId());
+            wilsonSpan->Attribute("vdisk_id", vdiskId.ToString());
+            wilsonSpan->Attribute("storage_pool", config->BaseInfo.StoragePoolName);
+            wilsonSpan->Attribute("handle_class", NKikimrBlobStorage::EPutHandleClass_Name(handleClass));
         }
     }
 
@@ -112,14 +113,17 @@ namespace NKikimr {
         TLogoBlobID genId(Id, 0);
         hull.AddLogoBlob(ctx, genId, Id.PartId(), Ingress, Buffer, Checksum, Seg.Point());
 
-        LOG_DEBUG_S(ctx, NKikimrServices::BS_VDISK_PUT, hull.GetHullCtx()->VCtx->VDiskLogPrefix
-                << "TEvVMultiPut: item reply;"
-                << " id# " << Id
-                << " msg# " << Result->ToString()
-                << " Marker# BSVSLR02");
-
         Span.EndOk();
-        ctx.Send(Recipient, Result.release(), 0, RecipientCookie);
+        if (Result.Batch) {
+            Result.Batch->Send(ctx, hull.GetHullCtx()->VCtx);
+        } else if (Result.Item) {
+            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_VDISK_PUT, "TEvVMultiPut: item reply;",
+                {"VDiskLogPrefix", hull.GetHullCtx()->VCtx->VDiskLogPrefix},
+                {"id", Id},
+                {"msg", Result.Item->ToString()},
+                {"marker", "BSVSLR02"});
+            ctx.Send(Recipient, Result.Item.release(), 0, RecipientCookie);
+        }
     }
 
     NWilson::TTraceId TLoggedRecVMultiPutItem::GetTraceId() const {
@@ -142,12 +146,12 @@ namespace NKikimr {
         , Ev(ev)
         , Span(TWilson::VDiskInternals, std::move(Ev->TraceId), "VDisk.Log.PutHuge")
     {
-        if (Span) {
-            Span.Attribute("blob_id", Ev->Get()->LogoBlobID.ToString());
-            Span.Attribute("group_id", vctx->GroupId.GetRawId());
-            Span.Attribute("vdisk_id", vdiskId.ToString());
-            Span.Attribute("storage_pool", config->BaseInfo.StoragePoolName);
-            Span.Attribute("handle_class", NKikimrBlobStorage::EPutHandleClass_Name(
+        if (NWilson::TSpan* wilsonSpan = Span.GetWilsonSpanPtr()) {
+            wilsonSpan->Attribute("blob_id", Ev->Get()->LogoBlobID.ToString());
+            wilsonSpan->Attribute("group_id", vctx->GroupId.GetRawId());
+            wilsonSpan->Attribute("vdisk_id", vdiskId.ToString());
+            wilsonSpan->Attribute("storage_pool", config->BaseInfo.StoragePoolName);
+            wilsonSpan->Attribute("handle_class", NKikimrBlobStorage::EPutHandleClass_Name(
                     Ev->Get()->HandleClass));
         }
     }
@@ -159,12 +163,13 @@ namespace NKikimr {
         hull.AddHugeLogoBlob(ctx, genId, msg->Ingress, msg->HugeBlob, Seg.Point());
         // notify huge keeper
         if (msg->HugeBlob != TDiskPart()) {
-            ctx.Send(HugeKeeperId, new TEvHullHugeBlobLogged(msg->WriteId, msg->HugeBlob, Seg.Point(), true));
+            ctx.Send(HugeKeeperId, NActors::NewEvent<TEvHullHugeBlobLogged>(msg->WriteId, msg->HugeBlob, Seg.Point(), true));
         }
 
-        LOG_DEBUG_S(ctx, NKikimrServices::BS_VDISK_PUT, hull.GetHullCtx()->VCtx->VDiskLogPrefix
-                << "TEvVPut: realtime# false result# " << msg->Result->ToString()
-                << " Marker# BSVSLR03");
+        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_VDISK_PUT, "TEvVPut: false",
+            {"VDiskLogPrefix", hull.GetHullCtx()->VCtx->VDiskLogPrefix},
+            {"result", msg->Result->ToString()},
+            {"marker", "BSVSLR03"});
         Span.EndOk();
         const auto& vCtx = hull.GetHullCtx()->VCtx;
         SendVDiskResponse(ctx, msg->OrigClient, msg->Result.release(), msg->OrigCookie, vCtx, msg->HandleClass);
@@ -199,10 +204,13 @@ namespace NKikimr {
 
         hull.AddBlockCmd(ctx, TabletId, Gen, IssuerGuid, Seg.Point(), replySender);
 
-        LOG_DEBUG_S(ctx, NKikimrServices::BS_VDISK_BLOCK, hull.GetHullCtx()->VCtx->VDiskLogPrefix
-                << "TEvVBlock: result# " << Result->ToString()
-                << " Marker# BSVSLR04");
-        SendVDiskResponse(ctx, Recipient, Result.release(), RecipientCookie, vCtx, {});
+        if (Result) {
+            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_VDISK_BLOCK, "TEvVBlock",
+                {"VDiskLogPrefix", hull.GetHullCtx()->VCtx->VDiskLogPrefix},
+                {"result", Result->ToString()},
+                {"marker", "BSVSLR04"});
+            SendVDiskResponse(ctx, Recipient, Result.release(), RecipientCookie, vCtx, {});
+        }
     }
 
     ///////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -225,9 +233,10 @@ namespace NKikimr {
         NKikimrBlobStorage::TEvVCollectGarbage &record = OrigEv->Get()->Record;
         hull.AddGCCmd(ctx, record, Ingress, Seg);
 
-        LOG_DEBUG_S(ctx, NKikimrServices::BS_VDISK_GC, hull.GetHullCtx()->VCtx->VDiskLogPrefix
-                << "TEvVCollectGarbage: result# " << Result->ToString()
-                << " Marker# BSVSLR05");
+        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_VDISK_GC, "TEvVCollectGarbage",
+            {"VDiskLogPrefix", hull.GetHullCtx()->VCtx->VDiskLogPrefix},
+            {"result", Result->ToString()},
+            {"marker", "BSVSLR05"});
         Span.EndOk();
         const auto& vCtx = hull.GetHullCtx()->VCtx;
         SendVDiskResponse(ctx, OrigEv->Sender, Result.release(), OrigEv->Cookie, vCtx, {});
@@ -254,6 +263,9 @@ namespace NKikimr {
         auto replySender = [&ctx, &vCtx] (const TActorId &id, ui64 cookie, NWilson::TTraceId, IEventBase *msg) {
             SendVDiskResponse(ctx, id, msg, cookie, vCtx, {});
         };
+
+        hull.RemoveLocalSyncDataInFlight(
+            OrigEv->Get()->LogoBlobsSize, OrigEv->Get()->BlocksSize, OrigEv->Get()->BarriersSize);
 
 #ifdef UNPACK_LOCALSYNCDATA
         hull.AddSyncDataCmd(ctx, std::move(OrigEv->Get()->Extracted), Seg, replySender);
@@ -300,7 +312,7 @@ namespace NKikimr {
     void TLoggedRecPhantoms::Replay(THull &hull, const TActorContext &ctx) {
         TEvDetectedPhantomBlob *msg = OrigEv->Get();
         hull.CollectPhantoms(ctx, msg->Phantoms, Seg);
-        TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvDetectedPhantomBlobCommitted, 0, OrigEv->Sender, {},
+        TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvDetectedPhantomBlobCommitted, 0, OrigEv->Sender, {},
             nullptr, OrigEv->Cookie));
     }
 
@@ -341,7 +353,7 @@ namespace NKikimr {
     void TLoggedRecAddBulkSst::Replay(THull &hull, const TActorContext &ctx) {
         hull.AddBulkSst(ctx, OrigEv->Get()->Essence, Seg);
         const auto& vCtx = hull.GetHullCtx()->VCtx;
-        SendVDiskResponse(ctx, OrigEv->Sender, new TEvAddBulkSstResult, OrigEv->Cookie, vCtx, {});
+        SendVDiskResponse(ctx, OrigEv->Sender, NActors::NewEvent<TEvAddBulkSstResult>(), OrigEv->Cookie, vCtx, {});
     }
 
     ///////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -409,4 +421,3 @@ namespace NKikimr {
     }
 
 } // NKikimr
-

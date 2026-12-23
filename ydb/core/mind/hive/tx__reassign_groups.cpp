@@ -1,6 +1,8 @@
 #include "hive_impl.h"
 #include "hive_log.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::HIVE
+
 namespace NKikimr {
 namespace NHive {
 
@@ -32,18 +34,27 @@ public:
         SideEffects.Reset(Self->SelfId());
         TLeaderTabletInfo* tablet = Self->FindTablet(TabletId);
         if (tablet != nullptr) {
-            BLOG_D("THive::TTxReassignGroups(" << tablet->Id << "," << ChannelProfileNewGroup << ")::Execute");
+            YDB_LOG_DEBUG("THive::TTxReassignGroups::Execute reassigning tablet groups",
+                {"logPrefix", GetLogPrefix()},
+                {"tabletId", tablet->Id},
+                {"channelProfileNewGroup", ChannelProfileNewGroup});
             if (tablet->IsReadyToReassignTablet()) {
                 NIceDb::TNiceDb db(txc.DB);
-                tablet->ChannelProfileNewGroup |= ChannelProfileNewGroup;
-                tablet->ActorsToNotify.push_back(Sender);
-                db.Table<Schema::Tablet>().Key(tablet->Id).Update(
-                            NIceDb::TUpdate<Schema::Tablet::ActorsToNotify>(tablet->ActorsToNotify),
-                            NIceDb::TUpdate<Schema::Tablet::ReassignReason>(tablet->ChannelProfileReassignReason));
+                if (!std::exchange(tablet->IsMarkedForReassign, true)) {
+                    Self->UpdateCounterTabletsReassigning(+1);
+                }
+                auto row = db.Table<Schema::Tablet>().Key(tablet->Id);
+                row.Update<Schema::Tablet::ReassignReason>(tablet->ChannelProfileReassignReason);
+                // Async jobs that subscribed to restart notifications finish when the channels are marked.
+                if (!Async || Find(tablet->ActorsToNotifyOnRestart, Sender) == tablet->ActorsToNotifyOnRestart.end()) {
+                    tablet->ActorsToNotify.push_back(Sender);
+                    row.Update<Schema::Tablet::ActorsToNotify>(tablet->ActorsToNotify);
+                }
 
                 const ui32 channels = tablet->GetChannelCount();
                 for (ui32 channelId = 0; channelId < channels; ++channelId) {
                     if (ChannelProfileNewGroup.none() || ChannelProfileNewGroup.test(channelId)) {
+                        tablet->ChannelProfileNewGroup.set(channelId);
                         db.Table<Schema::TabletChannel>().Key(TabletId, channelId).Update(NIceDb::TUpdate<Schema::TabletChannel::NeedNewGroup>(true));
                     }
                 }
@@ -55,15 +66,19 @@ public:
                     tablet->InitiateAssignTabletGroups();
                 }
             } else {
-                BLOG_W("THive::TTxReassignGroups(" << tablet->Id << ")::Execute - tablet is not ready for group reassignment");
+                YDB_LOG_WARN("THive::TTxReassignGroups::Execute tablet not ready for group reassignment",
+                    {"logPrefix", GetLogPrefix()},
+                    {"tabletId", tablet->Id});
             }
         }
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
-        BLOG_D("THive::TTxReassignGroups(" << TabletId << ")::Complete");
-        SideEffects.Complete(ctx);
+        YDB_LOG_DEBUG("THive::TTxReassignGroups::Complete",
+            {"logPrefix", GetLogPrefix()},
+            {"tabletId", TabletId});
+        SideEffects.Complete(ctx, Self->Requests);
     }
 };
 

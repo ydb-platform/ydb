@@ -1,10 +1,14 @@
 #include "kqp_table_resolver.h"
 
+#include <ydb/core/kqp/tracing/kqp_query_rendering.h>
+#include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/cputime.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_EXECUTER
 
 namespace NKikimr::NKqp {
 
@@ -14,11 +18,6 @@ using namespace NYql::NDq;
 
 namespace {
 
-#define LOG_D(stream) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_EXECUTER, "TxId: " << TxId << ". " << stream)
-#define LOG_E(stream) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_EXECUTER, "TxId: " << TxId << ". " << stream)
-#define LOG_C(stream) LOG_CRIT_S(*TlsActivationContext, NKikimrServices::KQP_EXECUTER, "TxId: " << TxId << ". " << stream)
-#define LOG_I(stream) LOG_INFO_S(*TlsActivationContext, NKikimrServices::KQP_EXECUTER, "TxId: " << TxId << ". " << stream)
-
 class TKqpTableResolver : public TActorBootstrapped<TKqpTableResolver> {
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
@@ -27,12 +26,13 @@ public:
 
     TKqpTableResolver(const TActorId& owner, ui64 txId,
         const TIntrusiveConstPtr<NACLib::TUserToken>& userToken,
-        TKqpTasksGraph& tasksGraph, bool skipUnresolvedNames)
+        TKqpTasksGraph& tasksGraph, bool skipUnresolvedNames, NWilson::TTraceId traceId)
         : Owner(owner)
         , TxId(txId)
         , UserToken(userToken)
         , SkipUnresolvedNames(skipUnresolvedNames)
-        , TasksGraph(tasksGraph) {}
+        , TasksGraph(tasksGraph)
+        , TraceId(std::move(traceId)) {}
 
     void Bootstrap() {
         ResolveKeys();
@@ -45,7 +45,9 @@ private:
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleResolveNames);
             hFunc(TEvents::TEvPoison, HandleResolveNames);
             default: {
-                LOG_C("ResolveKeysState: unexpected event " << ev->GetTypeRewrite());
+                YDB_LOG_CRIT("ResolveNamesState: unexpected event",
+                    {"txId", TxId},
+                    {"eventType", ev->GetTypeRewrite()});
                 GotUnexpectedEvent = ev->GetTypeRewrite();
             }
         }
@@ -57,7 +59,9 @@ private:
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleResolveKeys);
             hFunc(TEvents::TEvPoison, HandleResolveKeys);
             default: {
-                LOG_C("ResolveKeysState: unexpected event " << ev->GetTypeRewrite());
+                YDB_LOG_CRIT("ResolveKeysState: unexpected event",
+                    {"txId", TxId},
+                    {"eventType", ev->GetTypeRewrite()});
                 GotUnexpectedEvent = ev->GetTypeRewrite();
             }
         }
@@ -73,7 +77,9 @@ private:
             ReplyErrorAndDie(Ydb::StatusIds::INTERNAL_ERROR, TIssue(TStringBuilder() << "navigation problems for tables"));
             return;
         }
-        LOG_D("Navigated key sets: " << results.size());
+        YDB_LOG_DEBUG("Navigated key",
+            {"txId", TxId},
+            {"sets", results.size()});
         for (auto& entry : results) {
             if (entry.Status != NSchemeCache::TSchemeCacheNavigate::EStatus::Ok) {
                 ReplyErrorAndDie(Ydb::StatusIds::SCHEME_ERROR,
@@ -90,7 +96,7 @@ private:
                 return;
             }
 
-            AFL_ENSURE(entry.RequestType == NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByPath);
+            YDB_LOG_ENSURE(entry.RequestType == NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByPath);
             if (iterTableRequestPathes != TableRequestPathes.end()) {
                 TVector<TStageId> stageIds(std::move(iterTableRequestPathes->second));
                 const bool isOlap = (entry.Kind == NSchemeCache::TSchemeCacheNavigate::KindColumnTable);
@@ -101,18 +107,30 @@ private:
                     if (entry.Kind == NSchemeCache::TSchemeCacheNavigate::KindTable) {
                         stageMeta.TableKind = ETableKind::Datashard;
                     } else {
-                        AFL_ENSURE(isOlap);
+                        YDB_LOG_ENSURE(isOlap);
                         stageMeta.TableKind = ETableKind::Olap;
                     }
 
-                    auto& stage = stageMeta.GetStage(stageId);
-                    AFL_ENSURE(stage.GetSinks().size() == 1);
-                    const auto& sink = stage.GetSinks(0);
+                    const auto& stage = stageMeta.GetStage(stageId);
+                    const NKqpProto::TKqpInternalSink* intSinkPtr = nullptr;
 
-                    AFL_ENSURE(sink.GetTypeCase() == NKqpProto::TKqpSink::kInternalSink && sink.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>());
-                    NKikimrKqp::TKqpTableSinkSettings settings;
-                    AFL_ENSURE(sink.GetInternalSink().GetSettings().UnpackTo(&settings));
-                    AFL_ENSURE(settings.GetType() == NKikimrKqp::TKqpTableSinkSettings::MODE_FILL);
+                    if (stage.GetSinks().size() == 1) {
+                        YDB_LOG_ENSURE(stage.OutputTransformsSize() == 0);
+                        const auto& sink = stage.GetSinks(0);
+                        YDB_LOG_ENSURE(sink.GetTypeCase() == NKqpProto::TKqpSink::kInternalSink);
+                        intSinkPtr = &sink.GetInternalSink();
+                    } else if (stage.OutputTransformsSize() == 1) {
+                        YDB_LOG_ENSURE(stage.GetSinks().size() == 0);
+                        const auto& transform = stage.GetOutputTransforms(0);
+                        YDB_LOG_ENSURE(transform.GetTypeCase() == NKqpProto::TKqpOutputTransform::kInternalSink);
+                        intSinkPtr = &transform.GetInternalSink();
+                    } else {
+                        YQL_ENSURE(false);
+                    }
+
+                    YDB_LOG_ENSURE(intSinkPtr->HasTableSinkSettings());
+                    auto settings = intSinkPtr->GetTableSinkSettings();
+                    YDB_LOG_ENSURE(settings.GetType() == NKikimrKqp::TKqpTableSinkSettings::MODE_FILL);
                     settings.MutableTable()->SetOwnerId(entry.TableId.PathId.OwnerId);
                     settings.MutableTable()->SetTableId(entry.TableId.PathId.LocalPathId);
                     settings.MutableTable()->SetSysView(entry.TableId.SysViewInfo);
@@ -136,13 +154,13 @@ private:
                     TVector<NScheme::TTypeInfo> keyTypes;
 
                     // CTAS writes all columns
-                    AFL_ENSURE(static_cast<size_t>(settings.GetInputColumns().size()) == entry.Columns.size());
+                    YDB_LOG_ENSURE(static_cast<size_t>(settings.GetInputColumns().size()) == entry.Columns.size());
 
                     for (const auto& [index, columnInfo] : entry.Columns) {
                         columnNameToIndex[columnInfo.Name] = index;
                         columnIdToIndex[columnInfo.Id] = index;
                         if (columnInfo.KeyOrder != -1) {
-                            AFL_ENSURE(columnInfo.KeyOrder >= 0);
+                            YDB_LOG_ENSURE(columnInfo.KeyOrder >= 0);
                             keyPositionToIndex[columnInfo.KeyOrder] = index;
                         }
                     }
@@ -150,14 +168,14 @@ private:
                     keyTypes.reserve(keyPositionToIndex.size());
                     for (const auto& [_, index] : keyPositionToIndex) {
                         const auto columnInfo = entry.Columns.FindPtr(index);
-                        AFL_ENSURE(columnInfo);
+                        YDB_LOG_ENSURE(columnInfo);
 
                         auto keyColumnProto = settings.AddKeyColumns();
                         fillColumnProto(*columnInfo, keyColumnProto);
 
                         keyTypes.push_back(columnInfo->PType);
                     }
-                    AFL_ENSURE(!keyPositionToIndex.empty());
+                    YDB_LOG_ENSURE(!keyPositionToIndex.empty());
 
                     stageMeta.ShardKey = ExtractKey(
                         stageMeta.TableId,
@@ -166,9 +184,9 @@ private:
 
                     for (const auto& columnName : settings.GetInputColumns()) {
                         const auto index = columnNameToIndex.FindPtr(columnName);
-                        AFL_ENSURE(index);
+                        YDB_LOG_ENSURE(index);
                         const auto columnInfo = entry.Columns.FindPtr(*index);
-                        AFL_ENSURE(columnInfo);
+                        YDB_LOG_ENSURE(columnInfo);
 
                         auto columnProto = settings.AddColumns();
                         fillColumnProto(*columnInfo, columnProto);
@@ -180,18 +198,18 @@ private:
                         if (!isOlap) {
                             for (const auto& [_, index] : keyPositionToIndex) {
                                 const auto columnInfo = entry.Columns.FindPtr(index);
-                                AFL_ENSURE(columnInfo);
+                                YDB_LOG_ENSURE(columnInfo);
                                 columnToOrder[columnInfo->Name] = currentIndex++;
                             }
                         }
                         for (const auto& [id, index] : columnIdToIndex) {
                             const auto columnInfo = entry.Columns.FindPtr(index);
-                            AFL_ENSURE(columnInfo);
-                            AFL_ENSURE(columnInfo->Id == id);
+                            YDB_LOG_ENSURE(columnInfo);
+                            YDB_LOG_ENSURE(columnInfo->Id == id);
                             if (isOlap || columnInfo->KeyOrder == -1) {
                                 columnToOrder[columnInfo->Name] = currentIndex++;
                             } else {
-                                AFL_ENSURE(columnToOrder.contains(columnInfo->Name));
+                                YDB_LOG_ENSURE(columnToOrder.contains(columnInfo->Name));
                             }
                         }
 
@@ -200,19 +218,20 @@ private:
                         }
                     }
 
-                    AFL_ENSURE(settings.GetColumns().size() == settings.GetWriteIndexes().size());
+                    YDB_LOG_ENSURE(settings.GetColumns().size() == settings.GetWriteIndexes().size());
 
-                    stageMeta.ResolvedSinkSettings = settings;
+                    stageMeta.ResolvedSinkSettings = std::move(settings);
                 }
             }
         }
 
+        EndQueryTraceSpan(MetadataSpan, Ydb::StatusIds::SUCCESS);
         ResolvingNamesFinished = true;
         ResolveKeys();
     }
 
     void HandleResolveKeys(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
-        AFL_ENSURE(ResolvingNamesFinished);
+        YDB_LOG_ENSURE(ResolvingNamesFinished);
         if (ShouldTerminate) {
             PassAway();
             return;
@@ -222,7 +241,9 @@ private:
             ReplyErrorAndDie(Ydb::StatusIds::INTERNAL_ERROR, TIssue(TStringBuilder() << "navigation problems for tables"));
             return;
         }
-        LOG_D("Navigated key sets: " << results.size());
+        YDB_LOG_DEBUG("Navigated key",
+            {"txId", TxId},
+            {"sets", results.size()});
         for (auto& entry : results) {
             if (entry.Status != NSchemeCache::TSchemeCacheNavigate::EStatus::Ok) {
                 ReplyErrorAndDie(Ydb::StatusIds::SCHEME_ERROR,
@@ -247,12 +268,13 @@ private:
             }
         }
 
+        EndQueryTraceSpan(MetadataSpan, Ydb::StatusIds::SUCCESS);
         NavigationFinished = true;
         TryFinish();
     }
 
     void HandleResolveKeys(TEvTxProxySchemeCache::TEvResolveKeySetResult::TPtr &ev) {
-        AFL_ENSURE(ResolvingNamesFinished);
+        YDB_LOG_ENSURE(ResolvingNamesFinished);
         if (ShouldTerminate) {
             PassAway();
             return;
@@ -267,11 +289,15 @@ private:
         auto timer = std::make_unique<NCpuTime::TCpuTimer>(CpuTime);
 
         auto& results = ev->Get()->Request->ResultSet;
-        LOG_D("Resolved key sets: " << results.size());
+        YDB_LOG_DEBUG("Resolved key",
+            {"txId", TxId},
+            {"sets", results.size()});
 
         for (auto& entry : results) {
             if (entry.Status != NSchemeCache::TSchemeCacheRequest::EStatus::OkData) {
-                LOG_E("Error resolving keys for entry: " << entry.ToString(*AppData()->TypeRegistry));
+                YDB_LOG_ERROR("Error resolving keys",
+                    {"txId", TxId},
+                    {"entry", entry.ToString(*AppData()->TypeRegistry)});
 
                 TStringBuilder path;
                 if (auto it = TablePathsById.find(entry.KeyDescription->TableId); it != TablePathsById.end()) {
@@ -288,10 +314,12 @@ private:
             }
 
             for (auto& partition : entry.KeyDescription->GetPartitions()) {
-                AFL_ENSURE(partition.Range);
+                YDB_LOG_ENSURE(partition.Range);
             }
 
-            LOG_D("Resolved key: " << entry.ToString(*AppData()->TypeRegistry));
+            YDB_LOG_DEBUG("Resolved",
+                {"txId", TxId},
+                {"key", entry.ToString(*AppData()->TypeRegistry)});
 
             auto& stageInfo = DecodeStageInfo(entry.UserData);
 
@@ -309,6 +337,7 @@ private:
         }
 
         timer.reset();
+        EndQueryTraceSpan(PartitioningSpan, Ydb::StatusIds::SUCCESS);
         ResolvingFinished = true;
         TryFinish();
     }
@@ -339,8 +368,8 @@ private:
                 if (!stageInfo.Meta.ShardOperations.empty()) {
                     const auto& tableInfo = stageInfo.Meta.TableConstInfo;
                     if (!tableInfo && !SkipUnresolvedNames) {
-                        AFL_ENSURE(!stageInfo.Meta.TableId);
-                        AFL_ENSURE(stageInfo.Meta.TablePath);
+                        YDB_LOG_ENSURE(!stageInfo.Meta.TableId);
+                        YDB_LOG_ENSURE(stageInfo.Meta.TablePath);
                         needToResolveNames = true;
                     }
                 }
@@ -351,12 +380,14 @@ private:
         for (auto& pair : TasksGraph.GetStagesInfo()) {
             auto& stageInfo = pair.second;
 
-            if (!stageInfo.Meta.ShardOperations.empty()) {
-                for (const auto& operation : stageInfo.Meta.ShardOperations) {
+            if (!stageInfo.Meta.ShardOperations.empty() || !stageInfo.Meta.AccessCheckOperations.empty()) {
+                auto ops = stageInfo.Meta.ShardOperations;
+                ops.insert(stageInfo.Meta.AccessCheckOperations.begin(), stageInfo.Meta.AccessCheckOperations.end());
+                for (const auto& operation : ops) {
                     const auto& tableInfo = stageInfo.Meta.TableConstInfo;
                     if (tableInfo) {
                         if (ResolvingNamesFinished) {
-                            AFL_ENSURE(stageInfo.Meta.TableId);
+                            YDB_LOG_ENSURE(stageInfo.Meta.TableId);
                             TablePathsById.emplace(stageInfo.Meta.TableId, tableInfo->Path);
                             stageInfo.Meta.TableKind = tableInfo->TableKind;
 
@@ -395,13 +426,13 @@ private:
                                 }
                             };
 
-                            addRequest(stageInfo.Meta.ShardKey);
+                            addRequest(std::move(stageInfo.Meta.ShardKey));
                             switch (operation) {
                                 case TKeyDesc::ERowOperation::Update:
                                 case TKeyDesc::ERowOperation::Erase:
                                     for (auto& indexMeta : stageInfo.Meta.IndexMetas) {
                                         indexMeta.ShardKey = ExtractKey(indexMeta.TableId, indexMeta.TableConstInfo->KeyColumnTypes, operation);
-                                        addRequest(indexMeta.ShardKey);
+                                        addRequest(std::move(indexMeta.ShardKey));
                                     }
                                     break;
                                 default:
@@ -410,8 +441,8 @@ private:
                         }
                     } else if (!ResolvingNamesFinished) {
                         // CTAS
-                        AFL_ENSURE(!stageInfo.Meta.TableId);
-                        AFL_ENSURE(stageInfo.Meta.TablePath);
+                        YDB_LOG_ENSURE(!stageInfo.Meta.TableId);
+                        YDB_LOG_ENSURE(stageInfo.Meta.TablePath);
                         const auto splittedPath = SplitPath(stageInfo.Meta.TablePath);
                         const auto canonizedPath = CanonizePath(splittedPath);
                         if (TableRequestPathes.find(canonizedPath) == TableRequestPathes.end()) {
@@ -427,14 +458,24 @@ private:
                         }
                     } else if (!SkipUnresolvedNames) {
                         // CTAS
-                        AFL_ENSURE(stageInfo.Meta.TableId);
-                        AFL_ENSURE(stageInfo.Meta.TablePath);
+                        YDB_LOG_ENSURE(stageInfo.Meta.TableId);
+                        YDB_LOG_ENSURE(stageInfo.Meta.TablePath);
 
                         TablePathsById.emplace(stageInfo.Meta.TableId, stageInfo.Meta.TablePath);
 
+                        if (stageInfo.Meta.TableKind == ETableKind::Olap) {
+                            if (TableRequestIds.find(stageInfo.Meta.TableId) == TableRequestIds.end()) {
+                                auto& navEntry = requestNavigate->ResultSet.emplace_back();
+                                navEntry.TableId = stageInfo.Meta.TableId;
+                                navEntry.RequestType = NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByTableId;
+                                navEntry.Operation = NSchemeCache::TSchemeCacheNavigate::EOp::OpTable;
+                            }
+                            TableRequestIds[stageInfo.Meta.TableId].emplace_back(pair.first);
+                        }
+
                         auto& entry = request->ResultSet.emplace_back(std::move(stageInfo.Meta.ShardKey));
                         entry.UserData = EncodeStageInfo(stageInfo);
-                        AFL_ENSURE(operation == TKeyDesc::ERowOperation::Update); // CTAS is Update operation
+                        YDB_LOG_ENSURE(operation == TKeyDesc::ERowOperation::Update); // CTAS is Update operation
                         entry.Access = NACLib::EAccessRights::UpdateRow;
                     }
                 }
@@ -442,17 +483,44 @@ private:
         }
 
         if (!ResolvingNamesFinished) {
-            Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(requestNavigate.release()));
+            MetadataSpan = MakeQueryPhaseTraceSpan(TComponentTracingLevels::TQueryProcessor::Detailed,
+                NWilson::TTraceId(TraceId), {
+                    .Name = "Metadata",
+                    .Phase = "ResolveMetadata",
+                    .ActorType = "TKqpTableResolver",
+                    .Component = "KqpExecuter.Prepare",
+                    .PeerActorType = "SchemeCache",
+                }, NWilson::EFlags::AUTO_END);
+            Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(requestNavigate.release()),
+                0, 0, MetadataSpan.GetTraceId());
             Become(&TKqpTableResolver::ResolveNamesState);
             return;
         }
 
         if (requestNavigate->ResultSet.size()) {
-            Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(requestNavigate.release()));
+            MetadataSpan = MakeQueryPhaseTraceSpan(TComponentTracingLevels::TQueryProcessor::Detailed,
+                NWilson::TTraceId(TraceId), {
+                    .Name = "Metadata",
+                    .Phase = "ResolveMetadata",
+                    .ActorType = "TKqpTableResolver",
+                    .Component = "KqpExecuter.Prepare",
+                    .PeerActorType = "SchemeCache",
+                }, NWilson::EFlags::AUTO_END);
+            Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(requestNavigate.release()),
+                0, 0, MetadataSpan.GetTraceId());
         } else {
             NavigationFinished = true;
         }
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvResolveKeySet(request));
+        PartitioningSpan = MakeQueryPhaseTraceSpan(TComponentTracingLevels::TQueryProcessor::Detailed,
+            NWilson::TTraceId(TraceId), {
+                .Name = "Partitioning",
+                .Phase = "ResolvePartitioning",
+                .ActorType = "TKqpTableResolver",
+                .Component = "KqpExecuter.Prepare",
+                .PeerActorType = "SchemeCache",
+            }, NWilson::EFlags::AUTO_END);
+        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvResolveKeySet(request),
+            0, 0, PartitioningSpan.GetTraceId());
         Become(&TKqpTableResolver::ResolveKeysState);
     }
 
@@ -479,12 +547,18 @@ private:
 
 private:
     void UnexpectedEvent(const TString& state, ui32 eventType) {
-        LOG_C("TKqpTableResolver, unexpected event: " << eventType << ", at state:" << state << ", self: " << SelfId());
+        YDB_LOG_CRIT("TKqpTableResolver received unexpected event",
+            {"txId", TxId},
+            {"eventType", eventType},
+            {"state", state},
+            {"selfId", SelfId()});
         auto issue = NYql::YqlIssue({}, NYql::TIssuesIds::UNEXPECTED, "Internal error while executing transaction.");
         ReplyErrorAndDie(Ydb::StatusIds::INTERNAL_ERROR, std::move(issue));
     }
 
     void ReplyErrorAndDie(Ydb::StatusIds::StatusCode status, TIssue&& issue) {
+        EndQueryTraceSpan(MetadataSpan, status);
+        EndQueryTraceSpan(PartitioningSpan, status);
         auto replyEv = std::make_unique<TEvKqpExecuter::TEvTableResolveStatus>();
         replyEv->Status = status;
         replyEv->Issues.AddIssue(std::move(issue));
@@ -505,6 +579,8 @@ private:
     }
 
 private:
+    NWilson::TSpan MetadataSpan;
+    NWilson::TSpan PartitioningSpan;
     const TActorId Owner;
     const ui64 TxId;
     TIntrusiveConstPtr<NACLib::TUserToken> UserToken;
@@ -518,6 +594,7 @@ private:
 
     // TODO: TableResolver should not populate TasksGraph as it's not related to its job (bad API).
     TKqpTasksGraph& TasksGraph;
+    NWilson::TTraceId TraceId;
 
     bool ShouldTerminate = false;
     TMaybe<ui32> GotUnexpectedEvent;
@@ -527,8 +604,8 @@ private:
 } // anonymous namespace
 
 NActors::IActor* CreateKqpTableResolver(const TActorId& owner, ui64 txId,
-    const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, TKqpTasksGraph& tasksGraph, bool skipUnknownNames) {
-    return new TKqpTableResolver(owner, txId, userToken, tasksGraph, skipUnknownNames);
+    const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, TKqpTasksGraph& tasksGraph, bool skipUnknownNames, NWilson::TTraceId traceId) {
+    return new TKqpTableResolver(owner, txId, userToken, tasksGraph, skipUnknownNames, std::move(traceId));
 }
 
 } // namespace NKikimr::NKqp

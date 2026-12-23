@@ -91,7 +91,7 @@ linq2db — лёгкий и быстрый ORM для .NET, предоставл
 | `DateTime`                    | `DateTime`                                | `Datetime`         | Момент времени с точностью до секунды в UTC. `DateTime.Kind` не сохраняется; рекомендуется передавать UTC. Диапазон YDB `1970-01-01..2106-01-01`                                                                         |
 | `DateTime` / `DateTimeOffset` | `DateTime2`                               | `Timestamp`        | Момент времени с микросекундной точностью. При записи `DateTimeOffset` смещение отбрасывается, значение конвертируется в UTC. Диапазон ограничен `1970-01-01..2106-01-01`; при попытке записи все диапазона будет ошибка |
 | `TimeSpan`                    | `Interval`                                | `Interval`         | Интервал с микросекундной точностью. Диапазон YDB меньше диапазона .NET `TimeSpan`; значения вне диапазона не поддерживаются. Доли микросекунды отбрасываются (округление вниз).                                         |
-| `decimal`                     | `Decimal`                                 | `Decimal(p,s)`     | По умолчанию — Decimal(22,9). Чтобы задать свои Precision/Scale, используйте Decimal(p,s). [Пример](#пример-кастомного-decimal)                                                                                          |
+| `decimal`                     | `Decimal`                                 | `Decimal(p,s)`     | По умолчанию — Decimal(22,9). Чтобы задать свои Precision/Scale, используйте Decimal(p,s). [Пример](#primer-kastomnogo-decimal)                                                                                          |
 | `float`                       | `Single`                                  | `Float`            | —                                                                                                                                                                                                                        |
 | `double`                      | `Double`                                  | `Double`           | —                                                                                                                                                                                                                        |
 | `sbyte` / `byte`              | `SByte` / `Byte`                          | `Int8` / `Uint8`   | —                                                                                                                                                                                                                        |
@@ -100,10 +100,10 @@ linq2db — лёгкий и быстрый ORM для .NET, предоставл
 | `long` / `ulong`              | `Int64` / `UInt64`                        | `Int64` / `Uint64` | —                                                                                                                                                                                                                        |
 | `string`                      | `Json`                                    | `Json`             | Текстовый JSON.                                                                                                                                                                                                          |
 | `byte[]`                      | `BinaryJson`                              | `JsonDocument`     | Бинарный JSON.                                                                                                                                                                                                           |
-| `DateOnly` / `DateTime`       | `Date`                                    | `Date32`           | Более широкий диапазон дат. Укажите DbType = "Date32". [Пример](#пример-кастомного-decimal)                                                                                                                              |
-| `DateTime`                    | `DateTime`                                | `Datetime64`       | Точность до секунд, расширенный диапазон. Укажите DbType = "Datetime64". [Пример](#пример-кастомного-decimal)                                                                                                            |
-| `DateTime` / `DateTimeOffset` | `DateTime2`                               | `Timestamp64`      | Точность до микросекунд, расширенный диапазон. Укажите DbType = "Timestamp64". [Пример](#пример-кастомного-decimal)                                                                                                      |
-| `TimeSpan`                    | `Interval`                                | `Interval64`       | Более широкий диапазон интервалов. Укажите DbType = "Interval64". [Пример](#пример-кастомного-decimal)                                                                                                                   |
+| `DateOnly` / `DateTime`       | `Date`                                    | `Date32`           | Более широкий диапазон дат. Укажите DbType = "Date32". [Пример](#primer-kastomnogo-dbtype)                                                                                                                              |
+| `DateTime`                    | `DateTime`                                | `Datetime64`       | Точность до секунд, расширенный диапазон. Укажите DbType = "Datetime64". [Пример](#primer-kastomnogo-dbtype)                                                                                                            |
+| `DateTime` / `DateTimeOffset` | `DateTime2`                               | `Timestamp64`      | Точность до микросекунд, расширенный диапазон. Укажите DbType = "Timestamp64". [Пример](#primer-kastomnogo-dbtype)                                                                                                      |
+| `TimeSpan`                    | `Interval`                                | `Interval64`       | Более широкий диапазон интервалов. Укажите DbType = "Interval64". [Пример](#primer-kastomnogo-dbtype)                                                                                                                   |
 
 {% note tip %}
 
@@ -120,7 +120,7 @@ linq2db — лёгкий и быстрый ORM для .NET, предоставл
 
 ---
 
-### Пример кастомного Decimal
+### Пример кастомного Decimal {#primer-kastomnogo-decimal}
 
 ```csharp
 [Table("amounts")]
@@ -134,7 +134,7 @@ public sealed class AmountRow
 }
 ```
 
-### Пример кастомного DbType
+### Пример кастомного DbType {#primer-kastomnogo-dbtype}
 
 ```csharp
 [Table("events")]
@@ -239,14 +239,14 @@ ALTER TABLE Groups
 
 ### Индексы YDB: как задать параметры
 
-Через атрибут [Index] вы задаёте имя, колонки и уникальность индекса. Провайдер создаёт вторичный индекс как GLOBAL.
+Через атрибут [Index] вы задаёте имя и колонки для индекса. Провайдер создаёт вторичный индекс как GLOBAL.
 Параметры ASYNC/SYNC и COVER(...) через атрибут не задаются — их добавляют отдельной DDL-командой после создания таблицы.
 
-#### Вариант A — через атрибут (имя + Unique)
+#### Вариант A — через атрибут (имя индекса)
 
 ```csharp
 [Table(Name = "Groups", IsColumnAttributeRequired = false)]
-[Index("GroupName", Name = "group_name_index", Unique = true)]
+[Index("GroupName", Name = "group_name_index")]
 public class Group
 {
     [PrimaryKey, Column("GroupId")] public int Id { get; set; }
@@ -256,7 +256,7 @@ public class Group
     [Column] public string? Department { get; set; }
 }
 
-// При db.CreateTable<Group>() будет создан GLOBAL UNIQUE индекс по GroupName.
+// При db.CreateTable<Group>() будет создан GLOBAL индекс по GroupName.
 ```
 
 Сгенерированный DDL будет эквивалентен
@@ -270,7 +270,7 @@ CREATE TABLE Groups (
 );
 
 ALTER TABLE Groups
-  ADD INDEX group_name_index GLOBAL UNIQUE
+  ADD INDEX group_name_index GLOBAL
        ON (GroupName);
 ```
 

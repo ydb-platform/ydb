@@ -19,6 +19,8 @@
 
 #include <grpc/support/port_platform.h>
 
+#include <stdint.h>
+
 #include <functional>
 #include <util/generic/string.h>
 #include <util/string/cast.h>
@@ -46,12 +48,16 @@ namespace grpc_core {
 class ExternalAccountCredentials
     : public grpc_oauth2_token_fetcher_credentials {
  public:
+  struct ServiceAccountImpersonation {
+    int32_t token_lifetime_seconds;
+  };
   // External account credentials json interface.
   struct Options {
     TString type;
     TString audience;
     TString subject_token_type;
     TString service_account_impersonation_url;
+    ServiceAccountImpersonation service_account_impersonation;
     TString token_url;
     TString token_info_url;
     Json credential_source;
@@ -95,6 +101,10 @@ class ExternalAccountCredentials
   virtual void RetrieveSubjectToken(
       HTTPRequestContext* ctx, const Options& options,
       std::function<void(TString, grpc_error_handle)> cb) = 0;
+
+  virtual y_absl::string_view CredentialSourceType();
+
+  TString MetricsHeaderValue();
 
  private:
   // This method implements the common token fetch logic and it will be called

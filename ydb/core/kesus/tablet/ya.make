@@ -1,8 +1,9 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     events.cpp
     probes.cpp
+    public_counters.cpp
     quoter_resource_tree.cpp
     quoter_runtime.cpp
     rate_accounting.cpp
@@ -25,6 +26,7 @@ SRCS(
     tx_semaphore_create.cpp
     tx_semaphore_delete.cpp
     tx_semaphore_describe.cpp
+    tx_semaphores_describe.cpp
     tx_semaphore_release.cpp
     tx_semaphore_timeout.cpp
     tx_semaphore_update.cpp

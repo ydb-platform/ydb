@@ -2,23 +2,21 @@ UNITTEST_FOR(ydb/services/persqueue_cluster_discovery)
 
 FORK_SUBTESTS()
 
-IF (WITH_VALGRIND)
-    SIZE(LARGE)
-    TAG(ya:fat)
-    REQUIREMENTS(ram:32)
-ELSE()
-    SIZE(MEDIUM)
-ENDIF()
+SIZE(MEDIUM)
 
 SRCS(
     cluster_discovery_service_ut.cpp
 )
 
 PEERDIR(
-    ydb/library/actors/http
+    ydb/core/base
+    ydb/core/kqp/common
+    ydb/core/mind/address_classification
+    ydb/core/persqueue/public/cluster_tracker
     ydb/core/testlib/default
+    ydb/library/actors/http
     ydb/public/api/grpc
-    ydb/services/persqueue_cluster_discovery
+    ydb/public/api/grpc/draft
 )
 
 YQL_LAST_ABI_VERSION()

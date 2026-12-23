@@ -8,6 +8,8 @@
 #include <util/generic/queue.h>
 #include <util/generic/deque.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT BS_REPL
+
 using namespace NKikimrServices;
 using namespace NKikimr::NRepl;
 
@@ -36,14 +38,15 @@ namespace NKikimr {
         TActorId TVDiskProxy::Run(const TActorId& parentId) {
             Y_VERIFY_DEBUG_S(State == Initial, ReplCtx->VCtx->VDiskLogPrefix);
             State = RunProxy;
-            STLOG(PRI_DEBUG, BS_REPL, BSVR19, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "TVDiskProxy::Run"));
+            YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "TVDiskProxy::Run"),
+                {"marker", "BSVR19"});
             ParentId = parentId;
             ProxyId = TActivationContext::Register(CreateVDiskProxyActor(ReplCtx, std::move(Ids), VDiskId, ServiceId), ParentId);
             return ProxyId;
         }
 
         void TVDiskProxy::SendNextRequest() {
-            TActorIdentity(ParentId).Send(ProxyId, new TEvReplProxyNext);
+            TActorIdentity(ParentId).Send(ProxyId, NActors::NewEvent<TEvReplProxyNext>());
         }
 
         void TVDiskProxy::HandleNext(TEvReplProxyNextResult::TPtr &ev) {
@@ -139,7 +142,8 @@ namespace NKikimr {
             friend class TActorBootstrapped<TVDiskProxyActor>;
 
             void Bootstrap(const TActorId& parentId) {
-                STLOG(PRI_DEBUG, BS_REPL, BSVR20, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "TVDiskProxyActor::Bootstrap"));
+                YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "TVDiskProxyActor::Bootstrap"),
+                    {"marker", "BSVR20"});
 
                 // remember parent actor id
                 Recipient = parentId;
@@ -189,7 +193,7 @@ namespace NKikimr {
                     ++SendIdx;
                 }
 
-                if (Send(MakeBlobStorageReplBrokerID(), new TEvQueryReplMemToken(bytes), 0, getCookie)) {
+                if (Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvQueryReplMemToken>(bytes), 0, getCookie)) {
                     SchedulerRequestQ.push(std::move(req));
                 } else {
                     Send(ServiceId, req.release());
@@ -199,7 +203,8 @@ namespace NKikimr {
                 // update stats
                 Stat.VDiskReqs++;
 
-                STLOG(PRI_DEBUG, BS_REPL, BSVR21, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "TVDiskProxyActor::SendRequest"));
+                YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "TVDiskProxyActor::SendRequest"),
+                    {"marker", "BSVR21"});
             }
 
             void Handle(TEvReplMemToken::TPtr& ev) {
@@ -212,7 +217,8 @@ namespace NKikimr {
             }
 
             void Handle(TEvReplProxyNext::TPtr& /*ev*/) {
-                STLOG(PRI_DEBUG, BS_REPL, BSVR22, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "TVDiskProxyActor::Handle(TEvReplProxyNext)"));
+                YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "TVDiskProxyActor::Handle(TEvReplProxyNext)"),
+                    {"marker", "BSVR22"});
 
                 // increase number of unsatisfied TEvReplProxyNext requests by one more request
                 Y_VERIFY_S(!RequestFromVDiskProxyPending, ReplCtx->VCtx->VDiskLogPrefix);
@@ -225,7 +231,7 @@ namespace NKikimr {
             void ProcessPendingRequests() {
                 // if there are unsatisfied requests, try to satisfy them as far as we have data in prefetch
                 if (RequestFromVDiskProxyPending && Prefetch.Valid()) {
-                    Send(Recipient, new TEvReplProxyNextResult(VDiskId, std::move(Prefetch), Stat, HasTransientErrors, BSQueueNotReady));
+                    Send(Recipient, NActors::NewEvent<TEvReplProxyNextResult>(VDiskId, std::move(Prefetch), Stat, HasTransientErrors, BSQueueNotReady));
                     Prefetch.Reset();
                     PrefetchDataSize = 0;
                     RequestFromVDiskProxyPending = false;
@@ -262,24 +268,28 @@ namespace NKikimr {
             }
 
             void Handle(TEvBlobStorage::TEvVGetResult::TPtr& ev) {
-                STLOG(PRI_DEBUG, BS_REPL, BSVR23, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "TVDiskProxyActor::Handle(TEvVGetResult)"),
-                    (Msg, ev->Get()->ToString()));
+                YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "TVDiskProxyActor::Handle(TEvVGetResult)"),
+                    {"marker", "BSVR23"},
+                    {"msg", ev->Get()->ToString()});
 
                 // update actual memory usage
                 const ui64 actualBytes = ev->Get()->GetCachedByteSize();
                 const auto& record = ev->Get()->Record;
                 if (const auto it = RequestTokens.find(record.GetCookie()); it != RequestTokens.end()) {
-                    Send(MakeBlobStorageReplBrokerID(), new TEvUpdateReplMemToken(it->second, actualBytes));
+                    Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvUpdateReplMemToken>(it->second, actualBytes));
                 }
 
                 // limit bandwidth
                 const auto& quoter = ReplCtx->VCtx->ReplNodeRequestQuoter;
+                const TMonotonic now = TActivationContext::Monotonic();
                 const TDuration duration = quoter
-                    ? quoter->Take(TActivationContext::Monotonic(), actualBytes)
+                    ? quoter->Take(now, actualBytes)
                     : TDuration::Zero();
                 std::unique_ptr<TEvBlobStorage::TEvVGetResult> event(ev->Release().Release());
                 if (duration != TDuration::Zero()) {
-                    Schedule(duration, new TEvProcessDelayedEvent(std::move(event)));
+                    Schedule(duration, NActors::NewEvent<TEvProcessDelayedEvent>(std::move(event)));
+                    auto deltaMicrosec = quoter->MergeThrottledIntervalAndGetDeltaMicrosec(now, duration);
+                    ReplCtx->MonGroup.ReplNodeRequestThrottledMicroseconds() += deltaMicrosec;
                 } else {
                     ProcessScheduledResult(event);
                 }
@@ -325,7 +335,7 @@ namespace NKikimr {
                 if (RequestTokens) {
                     auto it = RequestTokens.find(cookie);
                     Y_VERIFY_S(it != RequestTokens.end(), ReplCtx->VCtx->VDiskLogPrefix);
-                    Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplMemToken(it->second));
+                    Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvReleaseReplMemToken>(it->second));
                     RequestTokens.erase(it);
                 }
             }
@@ -366,6 +376,7 @@ namespace NKikimr {
                         break;
                     case NKikimrProto::DEADLINE:
                         ++Stat.VDiskRespDEADLINE;
+                        HasTransientErrors = true;
                         break;
                     case NKikimrProto::TRYLATER:
                     case NKikimrProto::TRYLATER_TIME:
@@ -374,13 +385,15 @@ namespace NKikimr {
                             << "unexpected Status# " << EReplyStatus_Name(rec.GetStatus()) << " from BS_QUEUE");
                     default:
                         ++Stat.VDiskRespOther;
-                        STLOG(PRI_DEBUG, BS_REPL, BSVR24, VDISKP(ReplCtx->VCtx->VDiskLogPrefix,
-                            "TVDiskProxyActor::Handle(TEvVGetResult)"), (Status, rec.GetStatus()));
+                        YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "TVDiskProxyActor::Handle(TEvVGetResult)"),
+                            {"marker", "BSVR24"},
+                            {"status", rec.GetStatus()});
                         break;
                 }
                 if (portion.Status != TNextPortion::Ok) {
-                    STLOG(PRI_DEBUG, BS_REPL, BSVR25, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "EvVGet failed"),
-                        (Status, rec.GetStatus()));
+                    YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "EvVGet failed"),
+                        {"marker", "BSVR25"},
+                        {"status", rec.GetStatus()});
                     PutResponseQueueItem(std::move(portion));
                 } else {
                     // handle Ok status
@@ -407,7 +420,10 @@ namespace NKikimr {
                                     "Received incorrect data BlobId# %s Buffer.size# %zu;"
                                     " VDISK CAN NOT REPLICATE A BLOB BECAUSE HAS FOUND INCONSISTENCY IN BLOB SIZE",
                                     id.ToString().data(), buffer.size());
-                                STLOG(PRI_CRIT, BS_REPL, BSVR26, message, (BlobId, id), (BufferSize, buffer.size()));
+                                YDB_LOG_CRIT(message,
+                                    {"marker", "BSVR26"},
+                                    {"blobId", id},
+                                    {"bufferSize", buffer.size()});
                                 Y_DEBUG_ABORT_S(ReplCtx->VCtx->VDiskLogPrefix << message);
 
                                 // count this blob as erroneous one
@@ -443,7 +459,7 @@ namespace NKikimr {
             void PassAway() override {
                 Y_VERIFY_S(!Terminated, ReplCtx->VCtx->VDiskLogPrefix);
                 Terminated = true;
-                Send(MakeBlobStorageReplBrokerID(), new TEvPruneQueue);
+                Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvPruneQueue>());
                 TActorBootstrapped::PassAway();
             }
 

@@ -168,6 +168,15 @@ namespace NTable {
             return update->RowVersion.TxId;
         }
 
+        ui32 GetDeltaSavepointSeqNum() const
+        {
+            auto* update = GetCurrentVersion();
+            Y_ENSURE(update);
+            Y_ENSURE(update->RowVersion.Step == Max<ui64>());
+
+            return update->SavepointSeqNum;
+        }
+
         std::tuple<ELockMode, ui64> GetLockInfo() const {
             auto* update = GetCurrentVersion();
             Y_ENSURE(update);
@@ -392,7 +401,7 @@ namespace NTable {
                 if (chain->Rop != ERowOp::Absent) {
                     auto* commitVersion = committedTransactions.Find(chain->RowVersion.TxId);
                     if (commitVersion) {
-                        return { *commitVersion, chain->RowVersion.TxId };
+                        return { *commitVersion, chain->RowVersion.TxId, chain->Rop };
                     }
                     transactionObserver.OnSkipUncommitted(chain->RowVersion.TxId);
                 }
@@ -403,7 +412,7 @@ namespace NTable {
                 CurrentVersion = chain;
             }
 
-            return chain->RowVersion;
+            return { chain->RowVersion, 0, chain->Rop };
         }
 
         bool IsValid() const
@@ -446,12 +455,16 @@ namespace NTable {
             } else {
                 const auto ref = up.Value.AsValue<ui64>();
 
-                if (auto blob = Env->Locate(MemTable, ref, up.Tag)) {
+                const auto blob = row.LoadBlobPayloads() ? Env->Locate(MemTable, ref, up.Tag) : IPages::TResult{false, nullptr};
+                if (blob) {
                     const auto got = NPage::TLabelWrapper().Read(**blob);
 
                     Y_ENSURE(got == NPage::ECodec::Plain && got.Version == 0);
 
                     row.Set(pos, { ECellOp(op), ELargeObj::Inline }, TCell(*got));
+                    if (blob.Relocation != EBlobRelocation::None) {
+                        row.SetBlobSource(pos, { MemTable->GetBlobs()->Get(ref).GId.Logo, blob.Relocation });
+                    }
                 } else {
                     op = TCellOp(blob.Need ? ECellOp::Null : ECellOp(op), ELargeObj::GlobId);
 

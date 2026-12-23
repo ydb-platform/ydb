@@ -1,54 +1,94 @@
 #include "info.h"
 
+#include <ydb/core/formats/arrow/accessor/common/const.h>
+#include <ydb/core/formats/arrow/accessor/dictionary/constructor.h>
+#include <ydb/core/tx/columnshard/engines/storage/chunks/column.h>
 #include <ydb/core/tx/columnshard/splitter/abstract/chunks.h>
+
+#include <ydb/library/formats/arrow/arrow_helpers.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_ACTUALIZATION
 
 namespace NKikimr::NOlap {
 
 TConclusionStatus TSimpleColumnInfo::DeserializeFromProto(const NKikimrSchemeOp::TOlapColumnDescription& columnInfo) {
-    AFL_VERIFY(columnInfo.GetId() == ColumnId);
+    YDB_LOG_VERIFY(columnInfo.GetId() == ColumnId);
     if (columnInfo.HasSerializer()) {
-        AFL_VERIFY(Serializer.DeserializeFromProto(columnInfo.GetSerializer()));
+        YDB_LOG_VERIFY(Serializer.DeserializeFromProto(columnInfo.GetSerializer()));
     } else if (columnInfo.HasCompression()) {
         Serializer.DeserializeFromProto(columnInfo.GetCompression()).Validate();
     }
+    OwnSerializer = HasOwnSerializer(columnInfo);
     if (columnInfo.HasDefaultValue()) {
         DefaultValue.DeserializeFromProto(columnInfo.GetDefaultValue()).Validate();
+        DefaultValue.AlignToColumnType(ArrowField ? ArrowField->type() : nullptr);
+    }
+    if (columnInfo.HasCreatedDefaultValue()) {
+        TColumnDefaultScalarValue created;
+        created.DeserializeFromProto(columnInfo.GetCreatedDefaultValue()).Validate();
+        created.AlignToColumnType(ArrowField ? ArrowField->type() : nullptr);
+        CreatedDefaultValue = std::move(created);
+    } else if (DefaultValue.GetValue()) {
+        CreatedDefaultValue = DefaultValue;
     }
     if (columnInfo.HasDataAccessorConstructor()) {
-        AFL_VERIFY(DataAccessorConstructor.DeserializeFromProto(columnInfo.GetDataAccessorConstructor()));
+        YDB_LOG_VERIFY(DataAccessorConstructor.DeserializeFromProto(columnInfo.GetDataAccessorConstructor()));
     }
     IsNullable = columnInfo.HasNotNull() ? !columnInfo.GetNotNull() : true;
-    AFL_VERIFY(Serializer);
+    YDB_LOG_VERIFY(Serializer);
     Loader = std::make_shared<TColumnLoader>(Serializer, DataAccessorConstructor, ArrowField, DefaultValue.GetValue(), ColumnId);
     return TConclusionStatus::Success();
 }
 
+void TSimpleColumnInfo::SetDefaultSerializer(const NArrow::NSerialization::TSerializerContainer& serializer) {
+    YDB_LOG_VERIFY(!OwnSerializer,
+        {"columnId", ColumnId});
+    Serializer = serializer;
+    Loader = std::make_shared<TColumnLoader>(Serializer, DataAccessorConstructor, ArrowField, DefaultValue.GetValue(), ColumnId);
+}
+
 TSimpleColumnInfo::TSimpleColumnInfo(const ui32 columnId, const std::shared_ptr<arrow::Field>& arrowField,
     const NArrow::NSerialization::TSerializerContainer& serializer, const bool needMinMax, const bool isSorted, const bool isNullable,
-    const std::shared_ptr<arrow::Scalar>& defaultValue, const std::optional<ui32>& pkColumnIndex)
+    const std::shared_ptr<arrow::Scalar>& defaultValue, const std::optional<ui32>& pkColumnIndex, const NScheme::TTypeInfo& typeInfo)
     : ColumnId(columnId)
     , PKColumnIndex(pkColumnIndex)
     , ArrowField(arrowField)
+    , TypeInfo(typeInfo)
     , Serializer(serializer)
     , NeedMinMax(needMinMax)
     , IsSorted(isSorted)
     , IsNullable(isNullable)
-    , DefaultValue(defaultValue) {
+    , DefaultValue(defaultValue)
+{
     ColumnName = ArrowField->name();
     Loader = std::make_shared<TColumnLoader>(Serializer, DataAccessorConstructor, ArrowField, DefaultValue.GetValue(), ColumnId);
 }
 
 std::vector<std::shared_ptr<NKikimr::NOlap::IPortionDataChunk>> TSimpleColumnInfo::ActualizeColumnData(
     const std::vector<std::shared_ptr<IPortionDataChunk>>& source, const TSimpleColumnInfo& sourceColumnFeatures) const {
-    AFL_VERIFY(Loader);
+    YDB_LOG_VERIFY(Loader);
+    const bool targetIsSparsed = Loader->GetAccessorConstructor()->GetClassName() == NArrow::NAccessor::TGlobalConst::SparsedDataAccessorName;
+    const bool sparsedDefaultChanged =
+        targetIsSparsed && !NArrow::ScalarIdenticalNullable(DefaultValue.GetValue(), sourceColumnFeatures.DefaultValue.GetValue());
     const auto checkNeedActualize = [&]() {
         if (!Serializer.IsEqualTo(sourceColumnFeatures.Serializer)) {
-            AFL_DEBUG(NKikimrServices::TX_COLUMNSHARD_ACTUALIZATION)("event", "actualization")("reason", "serializer")(
-                "from", sourceColumnFeatures.Serializer.SerializeToProto().DebugString())("to", Serializer.SerializeToProto().DebugString());
+            YDB_LOG_DEBUG("",
+                {"event", "actualization"},
+                {"reason", "serializer"},
+                {"from", sourceColumnFeatures.Serializer.SerializeToProto().DebugString()},
+                {"to", Serializer.SerializeToProto().DebugString()});
             return true;
         }
         if (!Loader->IsEqualTo(*sourceColumnFeatures.Loader)) {
-            AFL_DEBUG(NKikimrServices::TX_COLUMNSHARD_ACTUALIZATION)("event", "actualization")("reason", "loader");
+            YDB_LOG_DEBUG("",
+                {"event", "actualization"},
+                {"reason", "loader"});
+            return true;
+        }
+        if (sparsedDefaultChanged) {
+            YDB_LOG_DEBUG("",
+                {"event", "actualization"},
+                {"reason", "sparsed_default"});
             return true;
         }
         return false;
@@ -56,21 +96,43 @@ std::vector<std::shared_ptr<NKikimr::NOlap::IPortionDataChunk>> TSimpleColumnInf
     if (!checkNeedActualize()) {
         return source;
     }
+    const bool targetIsDictionary = Loader->GetAccessorConstructor()->GetClassName() == NArrow::NAccessor::TGlobalConst::DictionaryAccessorName;
     std::vector<std::shared_ptr<IPortionDataChunk>> result;
-    for (auto&& s : source) {
-        TString data;
+    for (size_t idx = 0; idx < source.size(); ++idx) {
+        auto s = source[idx];
         ui32 rawBytes = s->GetRawBytesVerified();
-        const auto loadContext = Loader->BuildAccessorContext(s->GetRecordsCountVerified());
-        if (!DataAccessorConstructor.IsEqualTo(sourceColumnFeatures.DataAccessorConstructor)) {
-            auto chunkedArray = sourceColumnFeatures.Loader->ApplyVerified(s->GetData(), s->GetRecordsCountVerified());
+        std::shared_ptr<NArrow::NAccessor::IAdditionalAccessorData> additionalData;
+        if (const auto* chunkPrep = dynamic_cast<const NChunks::TChunkPreparation*>(s.get())) {
+            additionalData = chunkPrep->GetRecord().GetMeta().GetAdditionalAccessorData();
+        }
+        const auto loadContext = Loader->BuildAccessorContext(s->GetRecordsCountVerified(), std::nullopt, additionalData);
+        if (!DataAccessorConstructor.IsEqualTo(sourceColumnFeatures.DataAccessorConstructor) || sparsedDefaultChanged) {
+            auto chunkedArray =
+                sourceColumnFeatures.Loader->ApplyVerified(s->GetData(), s->GetRecordsCountVerified(), std::nullopt, additionalData);
             auto newArray = DataAccessorConstructor->Construct(chunkedArray, loadContext).DetachResult();
             rawBytes = newArray->GetRawSizeVerified();
-            data = DataAccessorConstructor.SerializeToString(DataAccessorConstructor->Construct(chunkedArray, loadContext).DetachResult(), loadContext);
+            auto blobAndMeta = DataAccessorConstructor.SerializeToBlobAndMeta(newArray, loadContext);
+            if (targetIsDictionary) {
+                result.emplace_back(std::make_shared<NChunks::TChunkPreparation>(
+                    std::move(blobAndMeta.Blob), newArray, TChunkAddress(ColumnId, idx), *this, std::move(blobAndMeta.Meta)));
+            } else {
+                result.emplace_back(s->CopyWithAnotherBlob(std::move(blobAndMeta.Blob), rawBytes, blobAndMeta.Meta, *this));
+            }
         } else {
-            data = DataAccessorConstructor.SerializeToString(
-                DataAccessorConstructor.DeserializeFromString(s->GetData(), loadContext).DetachResult(), loadContext);
+            // Deserialize using the source serializer (blob was written with sourceColumnFeatures.Loader->Serializer),
+            // then re-serialize using the target serializer in `loadContext`.
+            const auto sourceLoadContext =
+                sourceColumnFeatures.Loader->BuildAccessorContext(s->GetRecordsCountVerified(), std::nullopt, additionalData);
+            auto arr = DataAccessorConstructor.DeserializeFromString(s->GetData(), sourceLoadContext).DetachResult();
+            rawBytes = arr->GetRawSizeVerified();
+            auto blobAndMeta = DataAccessorConstructor.SerializeToBlobAndMeta(arr, loadContext);
+            if (targetIsDictionary) {
+                result.emplace_back(std::make_shared<NChunks::TChunkPreparation>(
+                    std::move(blobAndMeta.Blob), arr, TChunkAddress(ColumnId, idx), *this, std::move(blobAndMeta.Meta)));
+            } else {
+                result.emplace_back(s->CopyWithAnotherBlob(std::move(blobAndMeta.Blob), rawBytes, blobAndMeta.Meta, *this));
+            }
         }
-        result.emplace_back(s->CopyWithAnotherBlob(std::move(data), rawBytes, *this));
     }
     return result;
 }

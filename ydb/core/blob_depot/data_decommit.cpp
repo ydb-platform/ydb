@@ -1,12 +1,15 @@
 #include "data.h"
 #include "coro_tx.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT BLOB_DEPOT
+
 namespace NKikimr::NBlobDepot {
 
     class TBlobDepot::TData::TResolveDecommitActor : public TActorBootstrapped<TResolveDecommitActor> {
         struct TEvPrivate {
             enum {
                 EvTxComplete = EventSpaceBegin(TEvents::ES_PRIVATE),
+                EvRetryPut,
             };
         };
 
@@ -16,6 +19,7 @@ namespace NKikimr::NBlobDepot {
         std::deque<TEvBlobStorage::TEvAssimilateResult::TBlob> DecommitBlobs;
         THashSet<TLogoBlobID> ResolutionErrors;
         TEvBlobDepot::TEvResolve::TPtr Ev;
+        TInstant Deadline = TInstant::Max(); // the one of the requesting query
 
         ui32 TxInFlight = 0;
 
@@ -28,6 +32,14 @@ namespace NKikimr::NBlobDepot {
         static constexpr ui32 MaxGetBytesInFlight = 10'000'000;
 
         ui32 PutsInFlight = 0;
+
+        struct TPendingPut {
+            TKey Key;
+            TRope Buffer;
+            bool Keep;
+            bool DoNotKeep;
+        };
+        std::deque<TPendingPut> PendingPuts;
 
         THashMap<TLogoBlobID, TKey> IdToKey;
 
@@ -52,7 +64,7 @@ namespace NKikimr::NBlobDepot {
             bool RestartTx = false;
 
         public:
-            TTxType GetTxType() const override { return NKikimrBlobDepot::TXTYPE_DECOMMIT_BLOBS; }
+            TTxType GetTxType() const override { return NKikimrBlobDepot::TXTYPE_PREPARE; }
 
             TTxPrepare(TResolveDecommitActor *actor, std::deque<TScan>&& scans)
                 : TTransactionBase(actor->Self)
@@ -97,9 +109,9 @@ namespace NKikimr::NBlobDepot {
                     if (Self->Data->ScanRange(*ScanRange, &txc, &Progress, callback)) { // scan has been finished completely
                         ScanRange.reset();
                         if (IssueRangeAfter) {
-                            std::apply([&](auto&&... args) {
-                                InvokeOtherActor(*Actor, &TResolveDecommitActor::IssueRange, std::move(args)...);
-                            }, *IssueRangeAfter);
+                            auto&& [tabletId, from, to, mustRestoreFirst] = *IssueRangeAfter;
+                            InvokeOtherActor(*Actor, &TResolveDecommitActor::IssueRange, tabletId, from, to, mustRestoreFirst);
+                            IssueRangeAfter.reset();
                         }
                         return true;
                     } else { // some data remains
@@ -199,9 +211,17 @@ namespace NKikimr::NBlobDepot {
             if (Token.expired()) {
                 return PassAway();
             }
+            if (const auto& record = Ev->Get()->Record; record.HasDeadlineUs()) {
+                Deadline = TInstant::MicroSeconds(record.GetDeadlineUs());
+                // nobody waits for the result afterwards; this also bounds the local transactions
+                Schedule(Deadline - TActivationContext::Now(), new TEvents::TEvWakeup);
+            }
 
-            STLOG(PRI_DEBUG, BLOB_DEPOT, BDT42, "TResolveDecommitActor::Bootstrap", (Id, Self->GetLogId()),
-                (Sender, Ev->Sender), (Cookie, Ev->Cookie));
+            YDB_LOG_DEBUG("TResolveDecommitActor::Bootstrap",
+                {"marker", "BDT42"},
+                {"id", Self->GetLogId()},
+                {"sender", Ev->Sender},
+                {"cookie", Ev->Cookie});
 
             std::deque<TScan> scans;
 
@@ -267,24 +287,45 @@ namespace NKikimr::NBlobDepot {
             Become(&TThis::StateFunc);
         }
 
+        template<typename TEvent>
+        void SendBackingRequest(ui32 groupId, std::unique_ptr<TEvent> event, ui64 cookie) {
+            event->IsProxySubrequest = Ev->Get()->Record.GetSkipBridgeAccountingForSubrequests();
+            SendToBSProxy(SelfId(), groupId, event.release(), cookie);
+        }
+
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // RANGE QUERIES are for metadata only -- they scan not yet assimilated parts of the original group and do not
         // recover any data; thus they are IsIndexOnly and not MustRestoreFirst range queries
 
         void IssueRange(ui64 tabletId, TLogoBlobID from, TLogoBlobID to, bool mustRestoreFirst) {
-            STLOG(PRI_DEBUG, BLOB_DEPOT, BDT50, "going to TEvRange", (Id, Self->GetLogId()), (Sender, Ev->Sender),
-                (Cookie, Ev->Cookie), (TabletId, tabletId), (From, from), (To, to), (MustRestoreFirst, mustRestoreFirst));
-            auto ev = std::make_unique<TEvBlobStorage::TEvRange>(tabletId, from, to, false, TInstant::Max(), true);
+            YDB_LOG_DEBUG("Going to TEvRange",
+                {"marker", "BDT50"},
+                {"id", Self->GetLogId()},
+                {"sender", Ev->Sender},
+                {"cookie", Ev->Cookie},
+                {"tabletId", tabletId},
+                {"from", from},
+                {"to", to},
+                {"mustRestoreFirst", mustRestoreFirst});
+            auto ev = std::make_unique<TEvBlobStorage::TEvRange>(tabletId, from, to, false, Deadline, true);
             ev->Decommission = true;
-            SendToBSProxy(SelfId(), Self->Config.GetVirtualGroupId(), ev.release(), mustRestoreFirst);
+            SendBackingRequest(Self->Config.GetVirtualGroupId(), std::move(ev), mustRestoreFirst);
             ++RangesInFlight;
         }
 
         void Handle(TEvBlobStorage::TEvRangeResult::TPtr ev) {
             auto& msg = *ev->Get();
-            STLOG(PRI_DEBUG, BLOB_DEPOT, BDT55, "TEvRangeResult", (Id, Self->GetLogId()), (Sender, Ev->Sender),
-                (Cookie, Ev->Cookie), (Msg, msg), (GetsInFlight, GetsInFlight), (RangesInFlight, RangesInFlight),
-                (TxInFlight, TxInFlight), (PutsInFlight, PutsInFlight), (GetQ.size, GetQ.size()));
+            YDB_LOG_DEBUG("TEvRangeResult",
+                {"marker", "BDT55"},
+                {"id", Self->GetLogId()},
+                {"sender", Ev->Sender},
+                {"cookie", Ev->Cookie},
+                {"msg", msg},
+                {"getsInFlight", GetsInFlight},
+                {"rangesInFlight", RangesInFlight},
+                {"txInFlight", TxInFlight},
+                {"putsInFlight", PutsInFlight},
+                {"GetQ.size", GetQ.size()});
 
             if (msg.Status == NKikimrProto::OK) {
                 for (const auto& r : msg.Responses) {
@@ -315,8 +356,13 @@ namespace NKikimr::NBlobDepot {
         // have to put it to BlobDepot storage
 
         void IssueGet(TLogoBlobID id, bool mustRestoreFirst) {
-            STLOG(PRI_DEBUG, BLOB_DEPOT, BDT86, "going to TEvGet", (Id, Self->GetLogId()), (Sender, Ev->Sender),
-                (Cookie, Ev->Cookie), (BlobId, id), (MustRestoreFirst, mustRestoreFirst));
+            YDB_LOG_DEBUG("Going to TEvGet",
+                {"marker", "BDT86"},
+                {"id", Self->GetLogId()},
+                {"sender", Ev->Sender},
+                {"cookie", Ev->Cookie},
+                {"blobId", id},
+                {"mustRestoreFirst", mustRestoreFirst});
             GetQ.emplace_back(id, mustRestoreFirst);
             ProcessGetQueue();
         }
@@ -327,31 +373,41 @@ namespace NKikimr::NBlobDepot {
         }
 
         void ProcessGetQueue() {
-            while (!GetQ.empty() && GetsInFlight < MaxGetsInFlight && GetBytesInFlight + GetBytesFor(GetQ.front()) <= MaxGetBytesInFlight) {
+            while (PendingPuts.empty() && !GetQ.empty() && GetsInFlight < MaxGetsInFlight &&
+                    (!GetBytesInFlight || GetBytesInFlight + GetBytesFor(GetQ.front()) <= MaxGetBytesInFlight)) {
                 const auto [id, mustRestoreFirst] = GetQ.front();
                 ++GetsInFlight;
                 const ui32 bytes = GetBytesFor(GetQ.front());
                 GetBytesInFlight += bytes;
                 GetQ.pop_front();
-                auto ev = std::make_unique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
+                auto ev = std::make_unique<TEvBlobStorage::TEvGet>(id, 0, 0, Deadline,
                     NKikimrBlobStorage::EGetHandleClass::FastRead, false /*mustRestoreFirst*/,
                     !mustRestoreFirst /*isIndexOnly*/);
                 ev->Decommission = true;
-                SendToBSProxy(SelfId(), Self->Config.GetVirtualGroupId(), ev.release(), bytes);
+                SendBackingRequest(Self->Config.GetVirtualGroupId(), std::move(ev), bytes);
             }
         }
 
         void Handle(TEvBlobStorage::TEvGetResult::TPtr ev) {
             auto& msg = *ev->Get();
-            STLOG(PRI_DEBUG, BLOB_DEPOT, BDT87, "TEvGetResult", (Id, Self->GetLogId()), (Sender, Ev->Sender),
-                (Cookie, Ev->Cookie), (Msg, msg), (GetsInFlight, GetsInFlight), (RangesInFlight, RangesInFlight),
-                (TxInFlight, TxInFlight), (PutsInFlight, PutsInFlight), (GetQ.size, GetQ.size()));
+            YDB_LOG_DEBUG("TEvGetResult",
+                {"marker", "BDT87"},
+                {"id", Self->GetLogId()},
+                {"sender", Ev->Sender},
+                {"cookie", Ev->Cookie},
+                {"msg", msg},
+                {"getsInFlight", GetsInFlight},
+                {"rangesInFlight", RangesInFlight},
+                {"txInFlight", TxInFlight},
+                {"putsInFlight", PutsInFlight},
+                {"GetQ.size", GetQ.size()});
 
+            const bool startPuts = PendingPuts.empty();
             for (ui32 i = 0; i < msg.ResponseSz; ++i) {
                 auto& r = msg.Responses[i];
                 if (r.Status == NKikimrProto::OK) {
                     if (r.Buffer) { // wasn't index read
-                        IssuePut(TKey(r.Id), std::move(r.Buffer), r.Keep, r.DoNotKeep);
+                        PendingPuts.push_back({TKey(r.Id), std::move(r.Buffer), r.Keep, r.DoNotKeep});
                     } else {
                         DecommitBlobs.push_back({r.Id, r.Keep, r.DoNotKeep});
                     }
@@ -370,31 +426,66 @@ namespace NKikimr::NBlobDepot {
             Y_ABORT_UNLESS(GetBytesInFlight >= ev->Cookie);
             --GetsInFlight;
             GetBytesInFlight -= ev->Cookie;
+            if (startPuts) {
+                ProcessPutQueue();
+            }
             ProcessGetQueue();
         }
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // PUT QUERIES are used to store retrieved MustRestoreFirst blobs in local storage
 
-        void IssuePut(TKey key, TRope&& buffer, bool keep, bool doNotKeep) {
+        void ProcessPutQueue() {
+            while (!PendingPuts.empty() && IssuePut(PendingPuts.front())) {
+                PendingPuts.pop_front();
+            }
+            if (!PendingPuts.empty() && !AssimilatedBlobs.empty()) {
+                IssueTxCommitAssimilatedBlob();
+            }
+        }
+
+        void HandleRetryPut() {
+            ProcessPutQueue();
+            ProcessGetQueue();
+        }
+
+        bool IssuePut(TPendingPut& pending) {
+            auto& [key, buffer, keep, doNotKeep] = pending;
             std::vector<ui8> channels(1);
             if (Self->PickChannels(NKikimrBlobDepot::TChannelKind::Data, channels)) {
                 TChannelInfo& channel = Self->Channels[channels.front()];
-                const ui64 value = channel.NextBlobSeqId++;
-                const auto blobSeqId = TBlobSeqId::FromSequentalNumber(channel.Index, Self->Executor()->Generation(), value);
-                const TLogoBlobID id = blobSeqId.MakeBlobId(Self->TabletID(), EBlobType::VG_DATA_BLOB, 0, buffer.size());
-                STLOG(PRI_DEBUG, BLOB_DEPOT, BDT91, "going to TEvPut", (Id, Self->GetLogId()), (Sender, Ev->Sender),
-                    (Cookie, Ev->Cookie), (Key, key), (BlobId, id));
-                SendToBSProxy(SelfId(), channel.GroupId, new TEvBlobStorage::TEvPut(id, TRcBuf(buffer), TInstant::Max()),
-                    (ui64)keep | (ui64)doNotKeep << 1);
-                const bool inserted = channel.AssimilatedBlobsInFlight.insert(value).second; // prevent from barrier advancing
+                const auto blobSeqId = Self->TryAllocateInternalBlobSeqId(channel, buffer.size(), SelfId());
+                if (!blobSeqId) {
+                    Self->WaitForInternalHotWrite(buffer.size(), SelfId(), TEvPrivate::EvRetryPut);
+                    return false;
+                }
+                const TLogoBlobID id = blobSeqId->MakeBlobId(Self->TabletID(), EBlobType::VG_DATA_BLOB, 0, buffer.size());
+                YDB_LOG_DEBUG("Going to TEvPut",
+                    {"marker", "BDT91"},
+                    {"id", Self->GetLogId()},
+                    {"sender", Ev->Sender},
+                    {"cookie", Ev->Cookie},
+                    {"key", key},
+                    {"blobId", id});
+                // This is the restore the MustRestoreFirst read asked for, so it inherits the kind of
+                // the reader: the payload is user data, but a tablet reading its own log during boot
+                // cannot get up until this copy lands.
+                auto ev = std::make_unique<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
+                    .BlobId = id,
+                    .Buffer = TRope(TRcBuf(buffer)),
+                    .Deadline = Deadline,
+                    .WriteSource = TWriteSource::BlobDepotPut,
+                    .DataKind = Ev->Get()->Record.GetDataKind(),
+                });
+                SendBackingRequest(channel.GroupId, std::move(ev), (ui64)keep | (ui64)doNotKeep << 1);
+                const bool inserted = IdToKey.try_emplace(id, std::move(key)).second;
                 Y_ABORT_UNLESS(inserted);
-                const bool inserted1 = IdToKey.try_emplace(id, std::move(key)).second;
-                Y_ABORT_UNLESS(inserted1);
                 ++PutsInFlight;
             } else { // we couldn't restore this blob -- there was no place to write it to
+                Self->ReleaseInternalHotWriteGrant(SelfId());
                 ResolutionErrors.insert(key.GetBlobId());
             }
+            return true;
         }
 
         void Handle(TEvBlobStorage::TEvPutResult::TPtr ev) {
@@ -408,17 +499,29 @@ namespace NKikimr::NBlobDepot {
             const bool keep = ev->Cookie & 1;
             const bool doNotKeep = ev->Cookie >> 1 & 1;
 
-            STLOG(PRI_DEBUG, BLOB_DEPOT, BDT88, "got TEvPutResult", (Id, Self->GetLogId()), (Sender, Ev->Sender),
-                (Cookie, Ev->Cookie), (Msg, msg), (Key, key), (Keep, keep), (DoNotKeep, doNotKeep),
-                (GetsInFlight, GetsInFlight), (RangesInFlight, RangesInFlight), (TxInFlight, TxInFlight),
-                (PutsInFlight, PutsInFlight), (GetQ.size, GetQ.size()));
+            YDB_LOG_DEBUG("Got TEvPutResult",
+                {"marker", "BDT88"},
+                {"id", Self->GetLogId()},
+                {"sender", Ev->Sender},
+                {"cookie", Ev->Cookie},
+                {"msg", msg},
+                {"key", key},
+                {"keep", keep},
+                {"doNotKeep", doNotKeep},
+                {"getsInFlight", GetsInFlight},
+                {"rangesInFlight", RangesInFlight},
+                {"txInFlight", TxInFlight},
+                {"putsInFlight", PutsInFlight},
+                {"GetQ.size", GetQ.size()});
 
             if (msg.Status != NKikimrProto::OK) { // do not reply OK to this item
                 ResolutionErrors.insert(key.GetBlobId());
+                // this copy won't ever get its blob bound to the key, so it doesn't hold garbage collection back anymore
+                Self->ReleaseInternalBlobSeqId(TBlobSeqId::FromLogoBlobId(msg.Id));
             } else {
                 AssimilatedBlobs.push_back({std::move(key), TAssimilatedBlobInfo::TUpdate{
                     TBlobSeqId::FromLogoBlobId(msg.Id), keep, doNotKeep}});
-                if (AssimilatedBlobs.size() >= 10'000) {
+                if (!PendingPuts.empty() || AssimilatedBlobs.size() >= 10'000) {
                     IssueTxCommitAssimilatedBlob();
                 }
             }
@@ -428,16 +531,23 @@ namespace NKikimr::NBlobDepot {
         }
 
         void HandleTxComplete() {
-            STLOG(PRI_DEBUG, BLOB_DEPOT, BDT84, "HandleTxComplete", (Id, Self->GetLogId()), (Sender, Ev->Sender),
-                (Cookie, Ev->Cookie), (GetsInFlight, GetsInFlight), (RangesInFlight, RangesInFlight),
-                (TxInFlight, TxInFlight), (PutsInFlight, PutsInFlight), (GetQ.size, GetQ.size()));
+            YDB_LOG_DEBUG("HandleTxComplete",
+                {"marker", "BDT84"},
+                {"id", Self->GetLogId()},
+                {"sender", Ev->Sender},
+                {"cookie", Ev->Cookie},
+                {"getsInFlight", GetsInFlight},
+                {"rangesInFlight", RangesInFlight},
+                {"txInFlight", TxInFlight},
+                {"putsInFlight", PutsInFlight},
+                {"GetQ.size", GetQ.size()});
 
             Y_ABORT_UNLESS(TxInFlight);
             --TxInFlight;
         }
 
         void CheckIfDone() {
-            if (TxInFlight + RangesInFlight + GetsInFlight + GetQ.size() + PutsInFlight != 0) {
+            if (TxInFlight + RangesInFlight + GetsInFlight + GetQ.size() + PutsInFlight + PendingPuts.size() != 0) {
                 return;
             }
 
@@ -448,9 +558,13 @@ namespace NKikimr::NBlobDepot {
             Y_ABORT_UNLESS(!Finished);
             Finished = true;
 
-            STLOG(PRI_DEBUG, BLOB_DEPOT, BDT92, "request succeeded", (Id, Self->GetLogId()), (Sender, Ev->Sender),
-                (Cookie, Ev->Cookie), (ResolutionErrors.size, ResolutionErrors.size()),
-                (DecommitBlobs.size, DecommitBlobs.size()));
+            YDB_LOG_DEBUG("Request succeeded",
+                {"marker", "BDT92"},
+                {"id", Self->GetLogId()},
+                {"sender", Ev->Sender},
+                {"cookie", Ev->Cookie},
+                {"ResolutionErrors.size", ResolutionErrors.size()},
+                {"DecommitBlobs.size", DecommitBlobs.size()});
 
             Self->Execute(std::make_unique<TTxDecommitBlobs>(Self, std::move(ResolutionErrors), std::move(DecommitBlobs), Ev));
             PassAway();
@@ -466,11 +580,34 @@ namespace NKikimr::NBlobDepot {
             Y_ABORT_UNLESS(!Finished);
             Finished = true;
 
-            STLOG(prio, BLOB_DEPOT, BDT89, "request failed", (Id, Self->GetLogId()), (Sender, Ev->Sender),
-                (Cookie, Ev->Cookie), (ErrorReason, errorReason));
+            YDB_LOG(prio, "Request failed",
+                {"marker", "BDT89"},
+                {"id", Self->GetLogId()},
+                {"sender", Ev->Sender},
+                {"cookie", Ev->Cookie},
+                {"errorReason", errorReason});
             auto [response, record] = TEvBlobDepot::MakeResponseFor(*Ev, NKikimrProto::ERROR, std::move(errorReason));
             TActivationContext::Send(response.release());
             PassAway();
+        }
+
+        void PassAway() override {
+            ActorToken.reset(); // pending preparation transactions must stop issuing requests
+            if (!Token.expired()) {
+                if (!PendingPuts.empty()) {
+                    Self->CancelInternalHotWriteWait(PendingPuts.front().Buffer.size(), SelfId());
+                }
+                // Transactions already submitted own their copies. These copies have no transaction to bind them.
+                for (const auto& [id, key] : IdToKey) {
+                    Self->ReleaseInternalBlobSeqId(TBlobSeqId::FromLogoBlobId(id));
+                }
+                for (const auto& blob : AssimilatedBlobs) {
+                    if (const auto *update = std::get_if<TAssimilatedBlobInfo::TUpdate>(&blob.Action)) {
+                        Self->ReleaseInternalBlobSeqId(update->BlobSeqId);
+                    }
+                }
+            }
+            TActorBootstrapped::PassAway();
         }
 
         STATEFN(StateFunc) {
@@ -479,14 +616,20 @@ namespace NKikimr::NBlobDepot {
             }
 
             switch (const ui32 type = ev->GetTypeRewrite()) {
+                case TEvents::TSystem::Wakeup:
+                    return FinishWithError(NLog::PRI_NOTICE, "decommission resolve deadline exceeded");
                 hFunc(TEvBlobStorage::TEvGetResult, Handle);
                 hFunc(TEvBlobStorage::TEvRangeResult, Handle);
                 hFunc(TEvBlobStorage::TEvPutResult, Handle);
                 cFunc(TEvPrivate::EvTxComplete, HandleTxComplete);
+                cFunc(TEvPrivate::EvRetryPut, HandleRetryPut);
 
                 default:
                     Y_DEBUG_ABORT("unexpected event Type# %08" PRIx32, type);
-                    STLOG(PRI_CRIT, BLOB_DEPOT, BDT90, "unexpected event", (Id, Self->GetLogId()), (Type, type));
+                    YDB_LOG_CRIT("Unexpected event",
+                        {"marker", "BDT90"},
+                        {"id", Self->GetLogId()},
+                        {"type", type});
                     break;
             }
 

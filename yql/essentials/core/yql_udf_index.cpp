@@ -5,10 +5,10 @@ namespace NYql {
 namespace {
 
 TVector<TResourceInfo::TPtr> ConvertResolveResultToResources(const TResolveResult& resolveResult,
-    const TMap<TString, TString>& pathsWithMd5, const TMap<TString, TString>& aliasToPath, bool isTrusted)
+                                                             const TMap<TString, TString>& pathsWithMd5, const TMap<TString, TString>& aliasToPath, bool isTrusted)
 {
-    THashMap<TString, size_t> importIndex; // module => Imports index
-    THashMap<TString, size_t> packageIndex; // package => Imports index
+    THashMap<TString, size_t> importIndex;                   // module => Imports index
+    THashMap<TString, size_t> packageIndex;                  // package => Imports index
     THashMap<TString, TVector<TFunctionInfo>> functionIndex; // package => vector of functions
     for (size_t i = 0; i < resolveResult.ImportsSize(); ++i) {
         auto& import = resolveResult.GetImports(i);
@@ -20,7 +20,7 @@ TVector<TResourceInfo::TPtr> ConvertResolveResultToResources(const TResolveResul
             importIndex.emplace(m, i);
         }
 
-        const TString package = import.GetModules(0);
+        const TString& package = import.GetModules(0);
         packageIndex.emplace(package, i);
         functionIndex.emplace(package, TVector<TFunctionInfo>());
     }
@@ -28,7 +28,7 @@ TVector<TResourceInfo::TPtr> ConvertResolveResultToResources(const TResolveResul
     for (auto& udf : resolveResult.GetUdfs()) {
         const TString module = TString(NKikimr::NMiniKQL::ModuleName(TStringBuf(udf.GetName())));
         const auto& import = resolveResult.GetImports(importIndex.at(module));
-        const TString package = import.GetModules(0);
+        const TString& package = import.GetModules(0);
 
         TFunctionInfo newFunction;
         newFunction.Name = udf.GetName();
@@ -85,10 +85,9 @@ void AddResolveResultToRegistry(const TResolveResult& resolveResult, const TMap<
     registry.RegisterResources(resources, mode);
 }
 
-}
+} // namespace
 
-TUdfIndex::TUdfIndex() {
-}
+TUdfIndex::TUdfIndex() = default;
 
 void TUdfIndex::SetCaseSentiveSearch(bool caseSensitive) {
     CaseSensitive_ = caseSensitive;
@@ -121,7 +120,7 @@ bool TUdfIndex::CanonizeModule(TString& moduleName) const {
         return false;
     }
 
-    Y_ENSURE(p->size() > 0);
+    Y_ENSURE(!p->empty());
     if (p->size() > 1) {
         return false;
     }
@@ -144,7 +143,7 @@ TUdfIndex::EStatus TUdfIndex::ContainsModule(const TString& moduleName) const {
         return EStatus::NotFound;
     }
 
-    Y_ENSURE(p->size() > 0);
+    Y_ENSURE(!p->empty());
     return p->size() > 1 ? EStatus::Ambigious : EStatus::Found;
 }
 
@@ -166,7 +165,7 @@ TUdfIndex::EStatus TUdfIndex::FindFunction(const TString& moduleName, const TStr
             return EStatus::NotFound;
         }
 
-        Y_ENSURE(p->size() > 0);
+        Y_ENSURE(!p->empty());
         if (p->size() > 1) {
             return EStatus::Ambigious;
         }
@@ -186,7 +185,7 @@ TUdfIndex::EStatus TUdfIndex::FindFunction(const TString& moduleName, const TStr
             return EStatus::NotFound;
         }
 
-        Y_ENSURE(p->size() > 0);
+        Y_ENSURE(!p->empty());
         if (p->size() > 1) {
             return EStatus::Ambigious;
         }
@@ -211,7 +210,7 @@ TResourceInfo::TPtr TUdfIndex::FindResourceByModule(const TString& moduleName) c
             return nullptr;
         }
 
-        Y_ENSURE(n->size() > 0);
+        Y_ENSURE(!n->empty());
         if (n->size() > 1) {
             return nullptr;
         }
@@ -256,27 +255,27 @@ void TUdfIndex::RegisterResource(const TResourceInfo::TPtr& resource, EOverrideM
     // detect conflict first
     if (ContainsAnyModule(resource->Modules)) {
         switch (mode) {
-        case EOverrideMode::PreserveExisting:
-            return;
+            case EOverrideMode::PreserveExisting:
+                return;
 
-        case EOverrideMode::RaiseError:
-            // todo: specify module name(s) in intersection
-            ythrow yexception() << "Conflict during resource " << resource->Link.Path << " registration";
+            case EOverrideMode::RaiseError:
+                // todo: specify module name(s) in intersection
+                ythrow yexception() << "Conflict during resource " << resource->Link.Path << " registration";
 
-        case EOverrideMode::ReplaceWithNew: {
-            // we have to find resources and remove all related modules:
-            // 1. find resources by newModules
-            // 2. remove all functions related to found resources
+            case EOverrideMode::ReplaceWithNew: {
+                // we have to find resources and remove all related modules:
+                // 1. find resources by newModules
+                // 2. remove all functions related to found resources
 
-            auto existingResources = FindResourcesByModules(resource->Modules);
-            Y_ENSURE(!existingResources.empty());
+                auto existingResources = FindResourcesByModules(resource->Modules);
+                Y_ENSURE(!existingResources.empty());
 
-            for (auto& r : existingResources) {
-                UnregisterResource(r);
+                for (auto& r : existingResources) {
+                    UnregisterResource(r);
+                }
+
+                break;
             }
-
-            break;
-        }
         } // switch
     }
 
@@ -315,8 +314,8 @@ void LoadRichMetadataToUdfIndex(const IUdfResolver& resolver, const TMap<TString
 }
 
 void LoadRichMetadataToUdfIndex(const IUdfResolver& resolver, const TVector<TUserDataBlock>& blocks,
-    bool isTrusted, TUdfIndex::EOverrideMode mode, TUdfIndex& registry, THoldingFileStorage& storage,
-    NUdf::ELogLevel logLevel, const TVector<TStringBuf>& aliases)
+                                bool isTrusted, TUdfIndex::EOverrideMode mode, TUdfIndex& registry, THoldingFileStorage& storage,
+                                NUdf::ELogLevel logLevel, const TVector<TStringBuf>& aliases)
 {
     TVector<TUserDataBlock> blocksResolve;
     blocksResolve.reserve(blocks.size());
@@ -330,23 +329,22 @@ void LoadRichMetadataToUdfIndex(const IUdfResolver& resolver, const TVector<TUse
         TString path;
         TString md5;
         switch (b.Type) {
-        case EUserDataType::URL:
-            if (!b.FrozenFile) {
-                ythrow yexception() << "DataBlock for " << b.Data << " is not frozen";
-            }
-            path = b.FrozenFile->GetPath().GetPath();
-            md5 = b.FrozenFile->GetMd5();
-            break;
-        case EUserDataType::PATH:
-        {
-            if (b.FrozenFile) {
+            case EUserDataType::URL:
+                if (!b.FrozenFile) {
+                    ythrow yexception() << "DataBlock for " << b.Data << " is not frozen";
+                }
+                path = b.FrozenFile->GetPath().GetPath();
                 md5 = b.FrozenFile->GetMd5();
+                break;
+            case EUserDataType::PATH: {
+                if (b.FrozenFile) {
+                    md5 = b.FrozenFile->GetMd5();
+                }
+                path = b.Data;
+                break;
             }
-            path = b.Data;
-            break;
-        }
-        default:
-            ythrow yexception() << "Unsupport data block type for " << b.Data;
+            default:
+                ythrow yexception() << "Unsupport data block type for " << b.Data;
         }
 
         TUserDataBlock br;
@@ -369,7 +367,7 @@ void LoadRichMetadataToUdfIndex(const IUdfResolver& resolver, const TVector<TUse
 }
 
 void LoadRichMetadataToUdfIndex(const IUdfResolver& resolver, const TUserDataBlock& block, TUdfIndex::EOverrideMode mode, TUdfIndex& registry, THoldingFileStorage& storage, NUdf::ELogLevel logLevel, const TStringBuf& aliases) {
-    TVector<TUserDataBlock> blocks({ block });
+    TVector<TUserDataBlock> blocks({block});
     const bool isTrusted = false;
     LoadRichMetadataToUdfIndex(resolver, blocks, isTrusted, mode, registry, storage, logLevel, {aliases});
 }

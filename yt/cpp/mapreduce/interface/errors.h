@@ -7,6 +7,8 @@
 
 #include "fwd.h"
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/errors.h>
+
 #include <library/cpp/yson/node/node.h>
 
 #include <util/generic/yexception.h>
@@ -216,16 +218,6 @@ private:
     TString RequestId_;
     TYtError Error_;
     bool IsFromTrailers_ = false;
-};
-
-////////////////////////////////////////////////////////////////////////////////
-
-/// @brief System error indicating that response from server cannot be received
-class TTransportError
-    : public yexception
-{
-public:
-    explicit TTransportError(TYtError error);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

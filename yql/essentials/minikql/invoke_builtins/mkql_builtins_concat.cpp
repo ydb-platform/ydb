@@ -1,8 +1,7 @@
 #include "mkql_builtins_impl.h" // Y_IGNORE  // Y_IGNORE
 #include <yql/essentials/minikql/mkql_string_util.h>
 
-namespace NKikimr {
-namespace NMiniKQL {
+namespace NKikimr::NMiniKQL {
 
 namespace {
 
@@ -16,11 +15,10 @@ struct TConcat {
 #ifndef MKQL_DISABLE_CODEGEN
     static Value* Generate(Value* left, Value* right, const TCodegenContext& ctx, BasicBlock*& block)
     {
-        return CallBinaryUnboxedValueFunction<&ConcatStrings>(
+        return EmitFunctionCall<&ConcatStrings>(
             Type::getInt128Ty(ctx.Codegen.GetContext()),
-            left,
-            right,
-            ctx.Codegen,
+            {left, right},
+            ctx,
             block);
     }
 #endif
@@ -47,5 +45,4 @@ void RegisterConcat(IBuiltinFunctionRegistry& registry) {
     RegisterAggregateFunction<NUdf::TDataType<NUdf::TUtf8>, TAggrConcat, TBinaryArgsSameOpt>(registry, aggrName);
 }
 
-} // namespace NMiniKQL
-} // namespace NKikimr
+} // namespace NKikimr::NMiniKQL

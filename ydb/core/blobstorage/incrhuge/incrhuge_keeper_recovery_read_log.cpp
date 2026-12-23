@@ -2,6 +2,8 @@
 #include "incrhuge_keeper_common.h"
 #include "incrhuge_keeper_log.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_INCRHUGE
+
 namespace NKikimr {
     namespace NIncrHuge {
 
@@ -32,18 +34,18 @@ namespace NKikimr {
 
         private:
             TAutoPtr<IEventHandle> AfterRegister(const TActorId& self, const TActorId& parentId) override {
-                return new IEventHandle(self, parentId, new TEvents::TEvBootstrap);
+                return IEventHandle::Create(self, parentId, NActors::NewEvent<TEvents::TEvBootstrap>());
             }
 
             void Handle(TEvents::TEvBootstrap::TPtr& ev, const TActorContext& ctx) {
                 KeeperActorId = ev->Sender;
-                ctx.Send(PDiskActorId, new NPDisk::TEvReadLog(Owner, OwnerRound));
+                ctx.Send(PDiskActorId, NActors::NewEvent<NPDisk::TEvReadLog>(Owner, OwnerRound));
             }
 
             void Handle(NPDisk::TEvReadLogResult::TPtr& ev, const TActorContext& ctx) {
                 NPDisk::TEvReadLogResult *msg = ev->Get();
                 if (msg->Status != NKikimrProto::OK) {
-                    auto result = std::make_unique<TEvIncrHugeReadLogResult>();
+                    auto result = NActors::MakeEventUnique<TEvIncrHugeReadLogResult>();
                     result->Status = msg->Status;
                     ctx.Send(KeeperActorId, result.release());
                     return Die(ctx);
@@ -51,7 +53,7 @@ namespace NKikimr {
 
                 // send next log read request if this is not the end
                 if (!msg->IsEndOfLog) {
-                    ctx.Send(PDiskActorId, new NPDisk::TEvReadLog(Owner, OwnerRound, msg->NextPosition));
+                    ctx.Send(PDiskActorId, NActors::NewEvent<NPDisk::TEvReadLog>(Owner, OwnerRound, msg->NextPosition));
                 }
 
                 // parse log items
@@ -96,8 +98,9 @@ namespace NKikimr {
                                     s << (i ? " " : "") << o.GetOwner() << ": " << o.GetSeqNo();
                                 }
                                 s << "]";
-                                LOG_DEBUG(ctx, NKikimrServices::BS_INCRHUGE, "IncrHugeDelete# Lsn# %" PRIu64 " %s",
-                                        item.Lsn, s.Str().data());
+                                YDB_LOG_DEBUG_CTX(ctx, "Dump lsn, incrHugeDelete",
+                                    {"lsn", item.Lsn},
+                                    {"incrHugeDelete", s.Str().data()});
 
                                 DeleteMerger(record);
                             }
@@ -110,7 +113,7 @@ namespace NKikimr {
 
                 // if this is the end, reply to parent and die
                 if (msg->IsEndOfLog) {
-                    auto result = std::make_unique<TEvIncrHugeReadLogResult>();
+                    auto result = NActors::MakeEventUnique<TEvIncrHugeReadLogResult>();
                     result->Status = NKikimrProto::OK;
                     result->Chunks = ChunkMerger.GetCurrentState();
                     result->Deletes = DeleteMerger.GetCurrentState();

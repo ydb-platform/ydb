@@ -1,7 +1,7 @@
 LIBRARY()
 
 PEERDIR(
-    yql/essentials/core/issue/protos
+    yql/essentials/public/issue/protos
     yql/essentials/sql/settings
 )
 
@@ -11,6 +11,11 @@ SRCS(
 
 SUPPRESSIONS(
     tsan.supp
+)
+
+PEERDIR_FROM_POLICY(
+    ALLOW
+    cml/util/yql_split_code/lib
 )
 
 END()

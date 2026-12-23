@@ -1,8 +1,7 @@
 #include "partition.h"
-#include "partition_compactification.h"
-#include <ydb/core/persqueue/pqtablet/common/logging.h>
 #include <ydb/core/persqueue/public/write_meta/write_meta.h>
 #include "partition_util.h"
+#include <ydb/library/actors/core/log.h>
 
 namespace NKikimr::NPQ {
 std::unique_ptr<TEvPQ::TEvRead> MakeEvRead(const TActorId& selfId, ui64 nextRequestCookie, ui64 startOffset, ui64 lastOffset, TMaybe<ui64> nextPartNo = Nothing()) {
@@ -10,20 +9,55 @@ std::unique_ptr<TEvPQ::TEvRead> MakeEvRead(const TActorId& selfId, ui64 nextRequ
         nextRequestCookie,
         startOffset,
         lastOffset,
-        nextPartNo.GetOrElse(0),
-        std::numeric_limits<ui32>::max(),
-        TString{},
-        CLIENTID_COMPACTION_CONSUMER,
-        3000,
-        std::numeric_limits<ui32>::max(),
-        0,
-        0,
-        "unknown",
-        false,
-        TActorId{},
-        selfId
+        nextPartNo.GetOrElse(0), // partNo
+        std::numeric_limits<ui32>::max(), // count
+        TString{}, // sessionId
+        CLIENTID_COMPACTION_CONSUMER, // clientId
+        3000, // timeout
+        std::numeric_limits<ui32>::max(), // size
+        false, // readToBlobEnd
+        0, // maxTimeLagMs
+        0, // readTimestampMs
+        "unknown", // clientDC
+        false, // externalOperation
+        TActorId{}, // pipeClient
+        selfId // replyTo
     );
     return evRead;
+}
+
+namespace {
+
+const char* CompactionStepName(TPartitionCompaction::EStep step) {
+    switch (step) {
+        case TPartitionCompaction::EStep::PENDING:
+            return "pending";
+        case TPartitionCompaction::EStep::READING:
+            return "reading";
+        case TPartitionCompaction::EStep::COMPACTING:
+            return "compacting";
+    }
+    Y_ABORT("unexpected compaction step");
+}
+
+} // namespace
+
+TStructuredMessage TPartitionCompaction::MakeLogPrefix(const TPartition* actor, const char* compactionStep) {
+    TStructuredMessage prefix = MakeRuntimeLogPrefix(*actor);
+    prefix.AppendMessage(YDB_LOG_CREATE_MESSAGE({"compactionStep", compactionStep}));
+    return prefix;
+}
+
+TStructuredMessage TPartitionCompaction::LogPrefix() const {
+    return MakeLogPrefix(PartitionActor, CompactionStepName(Step));
+}
+
+TStructuredMessage TPartitionCompaction::TReadState::LogPrefix() const {
+    return MakeLogPrefix(PartitionActor, "reading");
+}
+
+TStructuredMessage TPartitionCompaction::TCompactState::LogPrefix() const {
+    return MakeLogPrefix(PartitionActor, "compacting");
 }
 
 TPartitionCompaction::TPartitionCompaction(ui64 firstUncompactedOffset, ui64 partRequestCookie, TPartition* partitionActor)
@@ -35,7 +69,10 @@ TPartitionCompaction::TPartitionCompaction(ui64 firstUncompactedOffset, ui64 par
 }
 
 void TPartitionCompaction::TryCompactionIfPossible() {
-    Y_ENSURE(PartitionActor->Config.GetEnableCompactification());
+    YDB_LOG_ENSURE(PartitionActor->Config.GetEnableCompactification(),
+        {"tabletId", PartitionActor->TabletId},
+        {"partitionId", PartitionActor->Partition},
+        {"topic", PartitionActor->TopicName()});
     if (PartitionActor->CompacterPartitionRequestInflight || PartitionActor->CompacterKvRequestInflight) {
         return;
     }
@@ -56,7 +93,12 @@ void TPartitionCompaction::TryCompactionIfPossible() {
         } else if (step == EStep::COMPACTING) {
             Step = EStep::COMPACTING;
             CompactState.ConstructInPlace(std::move(ReadState->GetData()), FirstUncompactedOffset, ReadState->GetLastOffset(), PartitionActor, &Counters);
-            Y_ENSURE(FirstUncompactedOffset < ReadState->GetLastOffset());
+            YDB_LOG_ENSURE(FirstUncompactedOffset < ReadState->GetLastOffset(),
+                {"firstUncompactedOffset", FirstUncompactedOffset},
+                {"lastOffset", ReadState->GetLastOffset()},
+                {"tabletId", PartitionActor->TabletId},
+                {"partitionId", PartitionActor->Partition},
+                {"topic", PartitionActor->TopicName()});
             FirstUncompactedOffset = ReadState->GetLastOffset();
             Counters.CurrentReadCycleKeys = CompactState->TopicData.size();
             Counters.ReadCyclesCount += 1;
@@ -81,35 +123,45 @@ void TPartitionCompaction::TryCompactionIfPossible() {
 }
 
 void TPartitionCompaction::ProcessResponse(TEvPQ::TEvError::TPtr& ev) {
-    PQ_LOG_ERROR("Compaction for topic '" << PartitionActor->TopicConverter->GetClientsideName() << ", partition: "
-                                      << PartitionActor->Partition << " proxy ERROR response: " << ev->Get()->Error);
+    LOG_E(
+        "Compaction for topic proxy ERROR",
+        {"clientSideName", PartitionActor->TopicConverter->GetClientsideName()},
+        {"response", ev->Get()->Error}
+    );
     PartitionActor->Send(PartitionActor->TabletActorId, new TEvents::TEvPoison());
     Step = EStep::PENDING;
     return;
 }
 
 void TPartitionCompaction::ProcessResponse(TEvPQ::TEvProxyResponse::TPtr& ev) {
-    PQ_LOG_D("Compaction for topic '" << PartitionActor->TopicConverter->GetClientsideName() << ", partition: "
-            << PartitionActor->Partition << " proxy response cookie: " << ev->Get()->Cookie);
+    LOG_D(
+        "Compaction for topic proxy response",
+        {"clientSideName", PartitionActor->TopicConverter->GetClientsideName()},
+        {"cookie", ev->Get()->Cookie}
+    );
     if (ev->Get()->Cookie != PartRequestCookie) {
         return;
     }
     bool processResponseResult = true;
     switch (Step) {
         case EStep::READING: {
-            AFL_ENSURE(ReadState);
+            YDB_LOG_ENSURE(ReadState);
             processResponseResult = ReadState->ProcessResponse(ev);
             break;
         }
         case EStep::COMPACTING: {
-            AFL_ENSURE(CompactState);
+            YDB_LOG_ENSURE(CompactState);
             processResponseResult = CompactState->ProcessResponse(ev);
             break;
         }
         case EStep::PENDING:
             break;
         default:
-            Y_ABORT();
+            YDB_LOG_ENSURE(false,
+                {"step", static_cast<int>(Step)},
+                {"tabletId", PartitionActor->TabletId},
+                {"partitionId", PartitionActor->Partition},
+                {"topic", PartitionActor->TopicName()});
     }
     if (!processResponseResult) {
         PartitionActor->Send(PartitionActor->TabletActorId, new TEvents::TEvPoison());
@@ -118,19 +170,44 @@ void TPartitionCompaction::ProcessResponse(TEvPQ::TEvProxyResponse::TPtr& ev) {
     TryCompactionIfPossible();
 }
 
+void TPartitionCompaction::ProcessResponse(NBatching::TEvProcessBatchKeysResult::TPtr& ev) {
+    switch (Step) {
+        case EStep::READING:
+            if (ReadState) {
+                ReadState->ProcessResponse(ev);
+            }
+            break;
+        case EStep::COMPACTING:
+            if (CompactState) {
+                if (!CompactState->ProcessResponse(ev)) {
+                    PartitionActor->Send(PartitionActor->TabletActorId, new TEvents::TEvPoison());
+                    return;
+                }
+            }
+            break;
+        case EStep::PENDING:
+            break;
+    }
+    TryCompactionIfPossible();
+}
+
 void TPartitionCompaction::ProcessResponse(TEvKeyValue::TEvResponse::TPtr& ev) {
     //Partition must reset this flag;
-    AFL_ENSURE(!PartitionActor->CompacterKvRequestInflight);
-    PQ_LOG_D("Compaction for topic '" << PartitionActor->TopicConverter->GetClientsideName() << ", partition: "
-              << PartitionActor->Partition << " Process KV response");
+    YDB_LOG_ENSURE(!PartitionActor->CompacterKvRequestInflight);
+    LOG_D(
+        "Compaction for topic Process KV response",
+        {"clientSideName", PartitionActor->TopicConverter->GetClientsideName()});
     if (CompactState) {
         if (!CompactState->ProcessKVResponse(ev)) {
-            PQ_LOG_ERROR("Compaction for topic '" << PartitionActor->TopicConverter->GetClientsideName() << ", partition: "
-                                              << PartitionActor->Partition << " Process KV response: BAD Status");
+            LOG_E(
+                "Compaction for topic Process KV response: BAD Status",
+                {"clientSideName", PartitionActor->TopicConverter->GetClientsideName()});
 
             PartitionActor->Send(PartitionActor->TabletActorId, new TEvents::TEvPoison());
+            return;
         }
     }
+    TryCompactionIfPossible();
 }
 
 void TPartitionCompaction::UpdateSizeCounters() {
@@ -179,6 +256,19 @@ bool IsEmptyReadResponse(const TEvPQ::TEvProxyResponse::TPtr& ev) {
     return !ev->Get()->Response->GetPartitionResponse().GetCmdReadResult().ResultSize();
 }
 
+ui64 GetLogicalMessageCount(const NKikimrClient::TCmdReadResult::TResult& message) {
+    return Max<ui64>(message.GetLogicalMessageCount(), 1);
+}
+
+void TPartitionCompaction::TReadState::ProcessResponse(NBatching::TEvProcessBatchKeysResult::TPtr& ev) {
+    YDB_LOG_ENSURE(BatchKeysRequestsInflight > 0);
+    --BatchKeysRequestsInflight;
+
+    for (auto& [offset, key] : ev->Get()->OffsetToKey) {
+        TopicData[key] = offset;
+    }
+}
+
 bool TPartitionCompaction::TReadState::ProcessResponse(TEvPQ::TEvProxyResponse::TPtr& ev) {
     if (!IsSucess(ev) || !IsReadResponse(ev)) {
         return false;
@@ -213,28 +303,46 @@ bool TPartitionCompaction::TReadState::ProcessResponse(TEvPQ::TEvProxyResponse::
             }
             // otherwise it's a single part message, will parse it in place
         } else { //glue to last res
-            AFL_ENSURE(LastMessage.Defined());
+            YDB_LOG_ENSURE(LastMessage.Defined());
             //auto rr = partResp->MutableResult(partResp->ResultSize() - 1);
             if (LastMessage->GetSeqNo() != res.GetSeqNo()
                 || LastMessage->GetPartNo() + 1 != res.GetPartNo()
             ) {
-                PQ_LOG_CRIT("Partition compaction: Handle TEvRead last read pos (seqno/parno): " << LastMessage->GetSeqNo()
-                             << "," << LastMessage->GetPartNo() << " readed now " << res.GetSeqNo()
-                             << ", " << res.GetPartNo());
+                LOG_C(
+                    "Partition compaction: Handle TEvRead last read pos readed now",
+                    {"seqNoPartNo", LastMessage->GetSeqNo()},
+                                    {"lastMessagePartNo",
+                    LastMessage->GetPartNo()},
+                                    {"seqNo", res.GetSeqNo()},
+                                    {"partNo", res.GetPartNo()}
+                );
             }
-            AFL_ENSURE(LastMessage->GetSeqNo() == res.GetSeqNo());
+            YDB_LOG_ENSURE(LastMessage->GetSeqNo() == res.GetSeqNo());
             (*LastMessage->MutableData()) += res.GetData();
             LastMessage->SetPartitionKey(res.GetPartitionKey());
             LastMessage->SetPartNo(res.GetPartNo());
             LastMessage->SetUncompressedSize(LastMessage->GetUncompressedSize() + res.GetUncompressedSize());
+            LastMessage->SetLogicalMessageCount(res.GetLogicalMessageCount());
+            LastMessage->SetIsBatch(res.GetIsBatch());
             if (res.HasTotalParts() && res.GetPartNo() + 1 == res.GetTotalParts()) {
-                AFL_ENSURE((ui32)LastMessage->GetTotalSize() == (ui32)LastMessage->GetData().size());
+                YDB_LOG_ENSURE((ui32)LastMessage->GetTotalSize() == (ui32)LastMessage->GetData().size());
             }
         }
         if (isLastPart) {
             const auto& message = LastMessage.Defined() ? LastMessage.GetRef() : res;
-            OffsetToRead = message.GetOffset() + 1;
+            OffsetToRead = message.GetOffset() + GetLogicalMessageCount(message);
             NextPartNo = 0;
+
+            if (message.GetIsBatch()) {
+                PartitionActor->Send(PartitionActor->BatchProcessorActor, new NBatching::TEvProcessBatchKeys(NBatching::TBatchKeysProcessingContext{
+                    .PartitionId = PartitionActor->Partition.InternalPartitionId,
+                    .ResponseActor = PartitionActor->SelfId(),
+                    .Results = {message},
+                }));
+                ++BatchKeysRequestsInflight;
+                LastMessage = Nothing();
+                continue;
+            }
 
             auto proto(GetDeserializedData(message.GetData()));
             if (proto.GetChunkType() != NKikimrPQClient::TDataChunk::REGULAR) {
@@ -253,7 +361,7 @@ bool TPartitionCompaction::TReadState::ProcessResponse(TEvPQ::TEvProxyResponse::
 
             LastMessage = Nothing();
         } else {
-            AFL_ENSURE(LastMessage.Defined());
+            YDB_LOG_ENSURE(LastMessage.Defined());
             OffsetToRead = LastMessage->GetOffset();
             NextPartNo = LastMessage->GetPartNo() + 1;
         }
@@ -263,6 +371,10 @@ bool TPartitionCompaction::TReadState::ProcessResponse(TEvPQ::TEvProxyResponse::
 }
 
 TPartitionCompaction::EStep TPartitionCompaction::TReadState::ContinueIfPossible(ui64 nextRequestCookie) {
+    if (BatchKeysRequestsInflight > 0) {
+        return EStep::READING;
+    }
+
     if (TopicData.size() >= MAX_DATA_KEYS)
         return EStep::COMPACTING;
 
@@ -271,8 +383,12 @@ TPartitionCompaction::EStep TPartitionCompaction::TReadState::ContinueIfPossible
     }
     auto evRead = MakeEvRead(PartitionActor->SelfId(), nextRequestCookie, OffsetToRead, LastOffset, NextPartNo);
     PartitionActor->Send(PartitionActor->SelfId(), evRead.release());
-    PQ_LOG_D("Compaction for topic '" << PartitionActor->TopicConverter->GetClientsideName() << ", partition: "
-              << PartitionActor->Partition << " Send EvRead (Read state) from offset: " << OffsetToRead << ":" << NextPartNo);
+    LOG_D(
+        "Compaction for topic Send EvRead (Read state)",
+        {"clientSideName", PartitionActor->TopicConverter->GetClientsideName()},
+            {"fromOffset", OffsetToRead},
+            {"nextPartNo", NextPartNo}
+    );
     PartitionActor->CompacterPartitionRequestInflight = true;
     return EStep::READING;
 }
@@ -309,18 +425,34 @@ TPartitionCompaction::TCompactState::TCompactState(
         Failure = true; //Probably, also an internal error ?
     }
     if (TopicData.empty()) {
-        PQ_LOG_CRIT("Partition compaction state created with empty topic data for topic: " << PartitionActor->TopicName() << ":" << PartitionActor->Partition.OriginalPartitionId);
+        LOG_C(
+            "Partition compaction state created with empty topic data",
+            {"topic", PartitionActor->TopicName()},
+                    {"partitionActorPartitionOriginalPartitionId",
+            PartitionActor->Partition.OriginalPartitionId}
+        );
         Failure = true;
     }
     for (const auto& [_, offset] : TopicData) {
         if (offset < firstUncompactedOffset) {
-            PQ_LOG_CRIT("Partition compaction state - got offset = " << offset << " less then uncompacted offset = " << firstUncompactedOffset << "for topic: " << PartitionActor->TopicName() << ":" << PartitionActor->Partition.OriginalPartitionId);
+            LOG_C(
+                "Partition compaction state - got less then uncompacted",
+                {"offset", offset},
+                {"firstUncompactedOffset", firstUncompactedOffset},
+                {"topic", PartitionActor->TopicName()},
+                            {"partitionActorPartitionOriginalPartitionId",
+                PartitionActor->Partition.OriginalPartitionId}
+            );
             Failure = true;
         }
     }
-    PQ_LOG_D("Compaction for topic '" << PartitionActor->TopicConverter->GetClientsideName() << ", partition: "
-              << PartitionActor->Partition << " Created compact state. StartOffset: " << partitionActor->CompactionBlobEncoder.StartOffset
-              << ", first head offset: " << FirstHeadOffset << ", EndOffset: " << partitionActor->BlobEncoder.EndOffset);
+    LOG_D(
+        "Compaction for topic Created compact state. first head",
+        {"clientSideName", PartitionActor->TopicConverter->GetClientsideName()},
+            {"startOffset", partitionActor->CompactionBlobEncoder.StartOffset},
+            {"offset", FirstHeadOffset},
+            {"endOffset", partitionActor->BlobEncoder.EndOffset}
+    );
     MaxOffset = std::min(MaxOffset, FirstHeadOffset);
     Counters->CompactedCount = 0;
      KeysIter = DataKeysBody.begin();
@@ -330,7 +462,10 @@ TPartitionCompaction::EStep TPartitionCompaction::TCompactState::ContinueIfPossi
     if (Failure) {
         return EStep::PENDING;
     }
-    AFL_ENSURE(!PartitionActor->CompacterPartitionRequestInflight && !PartitionActor->CompacterKvRequestInflight);
+    if (BatchKeysRequestInflight) {
+        return EStep::COMPACTING;
+    }
+    YDB_LOG_ENSURE(!PartitionActor->CompacterPartitionRequestInflight && !PartitionActor->CompacterKvRequestInflight);
 
     bool doFinalize = false;
     while (KeysIter != DataKeysBody.end()) {
@@ -346,8 +481,12 @@ TPartitionCompaction::EStep TPartitionCompaction::TCompactState::ContinueIfPossi
         //Need to read and process this blob.
         auto evRead = MakeEvRead(PartitionActor->SelfId(), nextRequestCookie, currKey.GetOffset(), maxBlobOffset + 1, currKey.GetPartNo());
         PartitionActor->Send(PartitionActor->SelfId(), evRead.release());
-        PQ_LOG_D("Compaction for topic '" << PartitionActor->TopicConverter->GetClientsideName() << ", partition: "
-                  << PartitionActor->Partition << " Send EvRead (Compact state) from offset: " << currKey.GetOffset() << ":" << currKey.GetPartNo());
+        LOG_D(
+            "Compaction for topic Send EvRead (Compact state)",
+            {"clientSideName", PartitionActor->TopicConverter->GetClientsideName()},
+                    {"fromOffset", currKey.GetOffset()},
+                    {"currKeyPartNo", currKey.GetPartNo()}
+        );
         PartitionActor->CompacterPartitionRequestInflight = true;
         return EStep::COMPACTING;
     }
@@ -420,6 +559,55 @@ bool TPartitionCompaction::TCompactState::ProcessResponse(TEvPQ::TEvProxyRespons
 
     auto& readResult = *ev->Get()->Response->MutablePartitionResponse()->MutableCmdReadResult();
 
+    if (MaybeRequestBatchKeys(readResult)) {
+        return true;
+    }
+
+    return ProcessReadResult(readResult);
+}
+
+bool TPartitionCompaction::TCompactState::MaybeRequestBatchKeys(NKikimrClient::TCmdReadResult& readResult) {
+    if (BatchKeysRequestInflight || PendingReadResult) {
+        return true;
+    }
+
+    TVector<NKikimrClient::TCmdReadResult::TResult> results;
+    for (ui32 i = 0; i < readResult.ResultSize(); ++i) {
+        const auto& result = readResult.GetResult(i);
+        if (result.GetIsBatch()) {
+            results.push_back(result);
+        }
+    }
+
+    if (results.empty()) {
+        return false;
+    }
+
+    PendingReadResult.ConstructInPlace(std::move(readResult));
+    BatchKeysRequestInflight = true;
+    PartitionActor->Send(PartitionActor->BatchProcessorActor, new NBatching::TEvProcessBatchKeys(NBatching::TBatchKeysProcessingContext{
+        .PartitionId = PartitionActor->Partition.InternalPartitionId,
+        .ResponseActor = PartitionActor->SelfId(),
+        .Results = std::move(results),
+    }));
+    return true;
+}
+
+bool TPartitionCompaction::TCompactState::ProcessResponse(NBatching::TEvProcessBatchKeysResult::TPtr& ev) {
+    YDB_LOG_ENSURE(BatchKeysRequestInflight);
+    YDB_LOG_ENSURE(PendingReadResult);
+
+    BatchKeysRequestInflight = false;
+    PendingBatchOffsetKeys = std::move(ev->Get()->OffsetToKey);
+
+    auto readResult = std::move(PendingReadResult.GetRef());
+    PendingReadResult = Nothing();
+    const bool result = ProcessReadResult(readResult);
+    PendingBatchOffsetKeys.clear();
+    return result;
+}
+
+bool TPartitionCompaction::TCompactState::ProcessReadResult(NKikimrClient::TCmdReadResult& readResult) {
     ui64 lastExpectedOffset = (KeysIter + 1 == DataKeysBody.end())
                                ? FirstHeadOffset
                                : (KeysIter + 1)->Key.GetOffset();
@@ -433,20 +621,28 @@ bool TPartitionCompaction::TCompactState::ProcessResponse(TEvPQ::TEvProxyRespons
     bool isMiddlePartOfMessage = (lastExpectedOffset == readResult.GetResult(0).GetOffset()
                                  && readResult.GetResult(0).GetPartNo() > 0);
 
-    ui32 partsCount = 0;
+    ui32 offsetSpan = 0;
+    ui16 internalPartsCount = 0;
     TMaybe<TBatch> currentBatch;
     TVector<TClientBlob> currentMessageBlobs;
     bool hasNonZeroParts = false;
-    PQ_LOG_D("Compaction for topic '" << PartitionActor->TopicConverter->GetClientsideName() << ", partition: "
-                                      << PartitionActor->Partition << " process read result in CompState starting from: "
-                                      << readResult.GetResult(0).GetOffset() << ":" << readResult.GetResult(0).GetPartNo()
-                                      << " isTruncatedBlob " << isTruncatedBlob);
+    LOG_D(
+        "Compaction for topic process read result in CompState starting isTruncatedBlob",
+        {"clientSideName", PartitionActor->TopicConverter->GetClientsideName()},
+            {"from", readResult.GetResult(0).GetOffset()},
+            {"readResultResult0PartNo", readResult.GetResult(0).GetPartNo()},
+            {"isTruncatedBlob", isTruncatedBlob}
+    );
     for (ui32 i = 0; i < readResult.ResultSize(); ++i) {
         auto& res = *readResult.MutableResult(i);
         if (res.GetOffset() == lastExpectedOffset && res.GetPartNo() == lastExpectedPartNo) {
             break;
         }
-        ++partsCount;
+        if (!res.HasTotalParts() || res.GetTotalParts() == res.GetPartNo() + 1) {
+            offsetSpan += GetLogicalMessageCount(res);
+        } else {
+            ++internalPartsCount;
+        }
         if (!currentBatch) {
             currentBatch.ConstructInPlace(res.GetOffset(), res.GetPartNo());
         }
@@ -454,7 +650,8 @@ bool TPartitionCompaction::TCompactState::ProcessResponse(TEvPQ::TEvProxyRespons
         TClientBlob blob(std::move(*res.MutableSourceId()), res.GetSeqNo(), std::move(tmpData),
                          Nothing(),
                          TInstant::MilliSeconds(res.GetWriteTimestampMS()), TInstant::MilliSeconds(res.GetCreateTimestampMS()),
-                         res.GetUncompressedSize(), std::move(*res.MutablePartitionKey()), std::move(*res.MutableExplicitHash()));
+                         res.GetUncompressedSize(), std::move(*res.MutablePartitionKey()), std::move(*res.MutableExplicitHash()),
+                         res.GetLogicalMessageCount(), res.GetIsBatch());
 
         if (res.HasTotalParts()) {
             blob.PartData = TPartData{static_cast<ui16>(res.GetPartNo()), static_cast<ui16>(res.GetTotalParts()), res.GetTotalSize()};
@@ -490,10 +687,16 @@ bool TPartitionCompaction::TCompactState::ProcessResponse(TEvPQ::TEvProxyRespons
         if (haveTruncatedMessage && isNewMsg) {
             // Probably previous message was deleted (do we really expect this to happen though?)
             // Drop it anyway.
-            Y_ABORT();
+            YDB_LOG_ENSURE(false,
+                {"reason", "truncated message before new message"},
+                {"tabletId", PartitionActor->TabletId},
+                {"partitionId", PartitionActor->Partition},
+                {"topic", PartitionActor->TopicName()},
+                {"offset", res.GetOffset()},
+                {"seqNo", res.GetSeqNo()});
             CurrentMessage = Nothing();
         }
-        AFL_ENSURE(res.GetData().size() != 0);
+        YDB_LOG_ENSURE(res.GetData().size() != 0);
 
         bool isLastPart = !res.HasTotalParts()
                           || res.GetTotalParts() == res.GetPartNo() + 1;
@@ -502,48 +705,88 @@ bool TPartitionCompaction::TCompactState::ProcessResponse(TEvPQ::TEvProxyRespons
         if (isNewMsg) {
             CurrentMessage.ConstructInPlace().CopyFrom(res);
         } else { //glue to last res
-            AFL_ENSURE(CurrentMessage.Defined());
+            YDB_LOG_ENSURE(CurrentMessage.Defined());
             if (CurrentMessage->GetSeqNo() != res.GetSeqNo()
                 || CurrentMessage->GetPartNo() + 1 != res.GetPartNo()
             ) {
-                PQ_LOG_CRIT("Partition compaction: Handle TEvRead last read pos (seqno/parno): " << CurrentMessage->GetSeqNo()
-                             << "," << CurrentMessage->GetPartNo() << " readed now " << res.GetSeqNo()
-                             << ", " << res.GetPartNo());
+                LOG_C(
+                    "Partition compaction: Handle TEvRead last read pos readed now",
+                    {"seqNoPartNo", CurrentMessage->GetSeqNo()},
+                                    {"currentMessagePartNo",
+                    CurrentMessage->GetPartNo()},
+                                    {"seqNo", res.GetSeqNo()},
+                                    {"partNo", res.GetPartNo()}
+                );
             }
-            AFL_ENSURE(CurrentMessage->GetSeqNo() == res.GetSeqNo());
+            YDB_LOG_ENSURE(CurrentMessage->GetSeqNo() == res.GetSeqNo());
             (*CurrentMessage->MutableData()) += res.GetData();
-            CurrentMessage->SetPartitionKey(res.GetPartitionKey());
             CurrentMessage->SetPartNo(res.GetPartNo());
             CurrentMessage->SetUncompressedSize(CurrentMessage->GetUncompressedSize() + res.GetUncompressedSize());
+            CurrentMessage->SetLogicalMessageCount(res.GetLogicalMessageCount());
+            CurrentMessage->SetIsBatch(res.GetIsBatch());
 
         }
+
+        CurrentMessage->SetPartitionKey(blob.PartitionKey);
+        CurrentMessage->SetSourceId(blob.SourceId);
+        CurrentMessage->SetExplicitHash(blob.ExplicitHashKey);
+
         currentMessageBlobs.push_back(std::move(blob));
 
         if (isLastPart) {
             LastProcessedOffset = res.GetOffset();
-            AFL_ENSURE(!CurrentMessage->HasTotalSize() || (ui32)CurrentMessage->GetTotalSize() == CurrentMessage->GetData().size());
-            auto proto(GetDeserializedData(CurrentMessage->GetData()));
-            if (proto.GetChunkType() != NKikimrPQClient::TDataChunk::REGULAR) {
-                CurrentMessage = Nothing();
-                Y_ABORT();
-                continue; //no such chunks must be on prod - ?
-            }
+            YDB_LOG_ENSURE(!CurrentMessage->HasTotalSize() || (ui32)CurrentMessage->GetTotalSize() == CurrentMessage->GetData().size());
             auto offset = CurrentMessage->GetOffset();
-            TString key;
-            for (const auto& kv : proto.GetMessageMeta()) {
-                if (kv.key() == "__key") {
-                    key = kv.value();
-                    break;
+            bool keepMessage = false;
+            if (CurrentMessage->GetIsBatch()) {
+                const ui64 endOffset = offset + GetLogicalMessageCount(*CurrentMessage);
+                bool hasKeys = false;
+                for (const auto& [keyOffset, key] : PendingBatchOffsetKeys) {
+                    if (keyOffset < offset || keyOffset >= endOffset) {
+                        continue;
+                    }
+                    hasKeys = true;
+                    auto iter = TopicData.find(key);
+                    if (iter.IsEnd() || iter->second == keyOffset) {
+                        keepMessage = true;
+                        break;
+                    }
                 }
+                keepMessage = keepMessage || !hasKeys;
+            } else {
+                auto proto(GetDeserializedData(CurrentMessage->GetData()));
+                if (proto.GetChunkType() != NKikimrPQClient::TDataChunk::REGULAR) {
+                    CurrentMessage = Nothing();
+                    YDB_LOG_ENSURE(false,
+                        {"reason", "unexpected chunk type"},
+                        {"chunkType", static_cast<int>(proto.GetChunkType())},
+                        {"tabletId", PartitionActor->TabletId},
+                        {"partitionId", PartitionActor->Partition},
+                        {"topic", PartitionActor->TopicName()});
+                    continue; //no such chunks must be on prod - ?
+                }
+                TString key;
+                for (const auto& kv : proto.GetMessageMeta()) {
+                    if (kv.key() == "__key") {
+                        key = kv.value();
+                        break;
+                    }
+                }
+                auto iter = TopicData.find(key);
+                keepMessage = (iter.IsEnd() || iter->second == offset);
             }
-            auto iter = TopicData.find(key);
-            bool keepMessage = (iter.IsEnd() || iter->second == offset);
 
-            PQ_LOG_D("Compaction for topic LastPart '" << PartitionActor->TopicConverter->GetClientsideName() << ", partition: "
-                                      << PartitionActor->Partition << " processed read result in CompState starting from: "
-                                      << readResult.GetResult(0).GetOffset() << ":" << readResult.GetResult(0).GetPartNo()
-                                      << " res.GetOffset() " << res.GetOffset() << " isTruncatedBlob " << isTruncatedBlob << " hasNonZeroParts " << hasNonZeroParts
-                                      << " keepMessage " << keepMessage << " LastBatch " << !!LastBatch );
+            LOG_D(
+                "Compaction for topic LastPart processed read result in CompState starting res.GetOffset() isTruncatedBlob hasNonZeroParts keepMessage LastBatch",
+                {"clientSideName", PartitionActor->TopicConverter->GetClientsideName()},
+                            {"from", readResult.GetResult(0).GetOffset()},
+                            {"readResultResult0PartNo", readResult.GetResult(0).GetPartNo()},
+                            {"offset", res.GetOffset()},
+                            {"isTruncatedBlob", isTruncatedBlob},
+                            {"hasNonZeroParts", hasNonZeroParts},
+                            {"keepMessage", keepMessage},
+                            {"lastBatch", !!LastBatch}
+            );
 
 
             if (LastBatch) {
@@ -573,14 +816,28 @@ bool TPartitionCompaction::TCompactState::ProcessResponse(TEvPQ::TEvProxyRespons
         }
     }
 
-    PQ_LOG_D("Compaction for topic '" << PartitionActor->TopicConverter->GetClientsideName() << ", partition: "
-                                      << PartitionActor->Partition << " processed read result in CompState starting from: "
-                                      << readResult.GetResult(0).GetOffset() << ":" << readResult.GetResult(0).GetPartNo()
-                                      << " isTruncatedBlob " << isTruncatedBlob << " hasNonZeroParts " << hasNonZeroParts
-                                      << " isMiddlePartOfMessage " << isMiddlePartOfMessage
-                                      << " " );
+    LOG_D(
+        "Compaction for topic processed read result in CompState starting isTruncatedBlob hasNonZeroParts isMiddlePartOfMessage",
+        {"clientSideName", PartitionActor->TopicConverter->GetClientsideName()},
+            {"from", readResult.GetResult(0).GetOffset()},
+            {"readResultResult0PartNo", readResult.GetResult(0).GetPartNo()},
+            {"isTruncatedBlob", isTruncatedBlob},
+            {"hasNonZeroParts", hasNonZeroParts},
+            {"isMiddlePartOfMessage", isMiddlePartOfMessage}
+    );
 
-    Y_ENSURE(KeysIter->Key.GetInternalPartsCount() + KeysIter->Key.GetCount() == partsCount);
+    YDB_LOG_ENSURE(KeysIter->Key.GetInternalPartsCount() == internalPartsCount,
+        {"keyInternalParts", KeysIter->Key.GetInternalPartsCount()},
+        {"internalPartsCount", internalPartsCount},
+        {"key", KeysIter->Key},
+        {"tabletId", PartitionActor->TabletId},
+        {"partitionId", PartitionActor->Partition});
+    YDB_LOG_ENSURE(KeysIter->Key.GetCount() == offsetSpan,
+        {"keyCount", KeysIter->Key.GetCount()},
+        {"offsetSpan", offsetSpan},
+        {"key", KeysIter->Key.ToString()},
+        {"tabletId", PartitionActor->TabletId},
+        {"partitionId", PartitionActor->Partition});
     if (!hasNonZeroParts) {
         EmptyBlobs.emplace(isTruncatedBlob ? lastExpectedOffset : lastExpectedOffset - 1, KeysIter->Key);
     }
@@ -617,8 +874,11 @@ void TPartitionCompaction::TCompactState::AddDeleteRange(const TKey& key) {
     if (!Request) {
         Request = MakeHolder<TEvKeyValue::TEvRequest>();
     }
-    PQ_LOG_D("Compaction for topic '" << PartitionActor->TopicConverter->GetClientsideName() << ", partition: "
-        << PartitionActor->Partition << " add CmdDeleteRange for key " << key.ToString());
+    LOG_D(
+        "Compaction for topic add CmdDeleteRange for key",
+        {"clientSideName", PartitionActor->TopicConverter->GetClientsideName()},
+            {"key", key}
+    );
 
     auto* cmd = Request->Record.AddCmdDeleteRange();
     auto* range = cmd->MutableRange();
@@ -633,8 +893,8 @@ void TPartitionCompaction::TCompactState::AddDeleteRange(const TKey& key) {
 void TPartitionCompaction::TCompactState::RunKvRequest() {
     // TODO verify that the last message is full
     CurrentMessage.Clear();
-    AFL_ENSURE(Request);
-    AFL_ENSURE(!PartitionActor->CompacterKvRequestInflight);
+    YDB_LOG_ENSURE(Request);
+    YDB_LOG_ENSURE(!PartitionActor->CompacterKvRequestInflight);
 
     for (const auto&[offset, key] : EmptyBlobs) {
         AddDeleteRange(key);
@@ -648,16 +908,16 @@ void TPartitionCompaction::TCompactState::RunKvRequest() {
 
 
 bool TPartitionCompaction::TCompactState::ProcessKVResponse(TEvKeyValue::TEvResponse::TPtr& ev) {
-    AFL_ENSURE(!PartitionActor->CompacterKvRequestInflight);
+    YDB_LOG_ENSURE(!PartitionActor->CompacterKvRequestInflight);
     auto& response = ev->Get()->Record;
     if (response.GetStatus() != NMsgBusProxy::MSTATUS_OK) {
-        PQ_LOG_CRIT("Partition compaction state: Got not OK KV response");
+        LOG_C("Partition compaction state: Got not OK KV response");
         return false;
     }
     if (response.DeleteRangeResultSize()) {
         for (ui32 i = 0; i < response.DeleteRangeResultSize(); ++i) {
             if (response.GetDeleteRangeResult(i).GetStatus() != NKikimrProto::OK) {
-                PQ_LOG_CRIT("Partition compaction state: Got not OK DeleteRange response");
+                LOG_C("Partition compaction state: Got not OK DeleteRange response");
                 return false;
             }
         }
@@ -666,7 +926,7 @@ bool TPartitionCompaction::TCompactState::ProcessKVResponse(TEvKeyValue::TEvResp
     if (response.WriteResultSize()) {
         for (ui32 i = 0; i < response.WriteResultSize(); ++i) {
             if (response.GetWriteResult(i).GetStatus() != NKikimrProto::OK) {
-                PQ_LOG_CRIT("Partition compaction state: Got not OK Write response");
+                LOG_C("Partition compaction state: Got not OK Write response");
                 return false;
             }
         }
@@ -680,14 +940,17 @@ void TPartitionCompaction::TCompactState::SendCommit(ui64 cookie) {
     CommitCookie = cookie;
     auto ev = MakeHolder<TEvPQ::TEvSetClientInfo>(CommitCookie, CLIENTID_COMPACTION_CONSUMER, MaxOffset, TString{}, 0, 0, 0, TActorId{});
     ev->IsInternal = true;
-    PQ_LOG_D("Compaction for topic '" << PartitionActor->TopicConverter->GetClientsideName() << ", partition: "
-              << PartitionActor->Partition << " commit offset: " << MaxOffset);
+    LOG_D(
+        "Compaction for topic commit",
+        {"clientSideName", PartitionActor->TopicConverter->GetClientsideName()},
+            {"offset", MaxOffset}
+    );
     PartitionActor->CompacterPartitionRequestInflight = true;
     PartitionActor->Send(PartitionActor->SelfId(), ev.Release());
 }
 
 void TPartitionCompaction::TCompactState::UpdateDataKeysBody() {
-    AFL_ENSURE(UpdatedKeys || DeletedKeys);
+    YDB_LOG_ENSURE(UpdatedKeys || DeletedKeys);
 
     auto itUpdated = UpdatedKeys.begin();
     auto itDeleted = DeletedKeys.begin();
@@ -725,30 +988,55 @@ void TPartitionCompaction::TCompactState::UpdateDataKeysBody() {
             addCurrentKey();
             itUpdated++;
         } else {
-            AFL_ENSURE(itUpdated == UpdatedKeys.end() || itUpdated->first.GetOffset() > itExisting->Key.GetOffset()
-                || itUpdated->first.GetOffset() == itExisting->Key.GetOffset() && itUpdated->first.GetPartNo() > itExisting->Key.GetPartNo())
-                ("offset l", itUpdated->first.GetOffset())
-                ("offset r", itExisting->Key.GetOffset())
-                ("partNo l", itUpdated->first.GetPartNo())
-                ("partNo r", itExisting->Key.GetPartNo());
-            AFL_ENSURE(itDeleted == DeletedKeys.end() || itDeleted->GetOffset() > itExisting->Key.GetOffset()
-                || itDeleted->GetOffset() == itExisting->Key.GetOffset() && itDeleted->GetPartNo() > itExisting->Key.GetPartNo())
-                ("offset l", itDeleted->GetOffset())
-                ("offset r", itExisting->Key.GetOffset())
-                ("partNo l", itDeleted->GetPartNo())
-                ("partNo r", itExisting->Key.GetPartNo());
+            YDB_LOG_ENSURE(itUpdated == UpdatedKeys.end() || itUpdated->first.GetOffset() > itExisting->Key.GetOffset()
+                || itUpdated->first.GetOffset() == itExisting->Key.GetOffset() && itUpdated->first.GetPartNo() > itExisting->Key.GetPartNo(),
+                {"offsetL", itUpdated->first.GetOffset()},
+                {"offsetR", itExisting->Key.GetOffset()},
+                {"partNoL", itUpdated->first.GetPartNo()},
+                {"partNoR", itExisting->Key.GetPartNo()});
+            YDB_LOG_ENSURE(itDeleted == DeletedKeys.end() || itDeleted->GetOffset() > itExisting->Key.GetOffset()
+                || itDeleted->GetOffset() == itExisting->Key.GetOffset() && itDeleted->GetPartNo() > itExisting->Key.GetPartNo(),
+                {"offsetL", itDeleted->GetOffset()},
+                {"offsetR", itExisting->Key.GetOffset()},
+                {"partNoL", itDeleted->GetPartNo()},
+                {"partNoR", itExisting->Key.GetPartNo()});
             addCurrentKey();
         }
         itExisting++;
     }
 
-    Y_ENSURE(PartitionActor->CompactionBlobEncoder.DataKeysBody.size() == oldDataKeys.size() - zeroedKeys);
-    Y_ENSURE(currCumulSize == PartitionActor->CompactionBlobEncoder.BodySize - sizeDiff);
+    YDB_LOG_ENSURE(PartitionActor->CompactionBlobEncoder.DataKeysBody.size() == oldDataKeys.size() - zeroedKeys,
+        {"dataKeysBodySize", PartitionActor->CompactionBlobEncoder.DataKeysBody.size()},
+        {"oldDataKeysSize", oldDataKeys.size()},
+        {"zeroedKeys", zeroedKeys},
+        {"tabletId", PartitionActor->TabletId},
+        {"partitionId", PartitionActor->Partition});
+    YDB_LOG_ENSURE(currCumulSize == PartitionActor->CompactionBlobEncoder.BodySize - sizeDiff,
+        {"currCumulSize", currCumulSize},
+        {"bodySize", PartitionActor->CompactionBlobEncoder.BodySize},
+        {"sizeDiff", sizeDiff},
+        {"tabletId", PartitionActor->TabletId},
+        {"partitionId", PartitionActor->Partition});
     PartitionActor->CompactionBlobEncoder.BodySize = currCumulSize;
-    PartitionActor->CompactionBlobEncoder.StartOffset = Max(
-                    PartitionActor->CompactionBlobEncoder.StartOffset,
-                    PartitionActor->CompactionBlobEncoder.DataKeysBody.front().Key.GetOffset()
-                        + (ui32)(PartitionActor->CompactionBlobEncoder.DataKeysBody.front().Key.GetPartNo() > 0));
+    if (PartitionActor->IsTopicRetentionDeleteLastBlobEnabled()) {
+        if (PartitionActor->CompactionBlobEncoder.DataKeysBody.empty()) {
+            const ui64 startOffset = FirstHeadOffset + (FirstHeadPartNo > 0 ? 1 : 0);
+            PartitionActor->CompactionBlobEncoder.StartOffset = startOffset;
+            PartitionActor->CompactionBlobEncoder.EndOffset = startOffset;
+            PartitionActor->CompactionBlobEncoder.Head.Offset = startOffset;
+            PartitionActor->CompactionBlobEncoder.Head.PartNo = 0;
+        } else {
+            PartitionActor->CompactionBlobEncoder.StartOffset = Max(
+                            PartitionActor->CompactionBlobEncoder.StartOffset,
+                            PartitionActor->CompactionBlobEncoder.DataKeysBody.front().Key.GetOffset()
+                                + (ui32)(PartitionActor->CompactionBlobEncoder.DataKeysBody.front().Key.GetPartNo() > 0));
+        }
+    } else {
+        PartitionActor->CompactionBlobEncoder.StartOffset = Max(
+                        PartitionActor->CompactionBlobEncoder.StartOffset,
+                        PartitionActor->CompactionBlobEncoder.DataKeysBody.front().Key.GetOffset()
+                            + (ui32)(PartitionActor->CompactionBlobEncoder.DataKeysBody.front().Key.GetPartNo() > 0));
+    }
 
     UpdatedKeys.clear();
     DeletedKeys.clear();

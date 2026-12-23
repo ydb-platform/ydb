@@ -1,19 +1,18 @@
-/* dqfile can not */
-/* hybridfile can not - missing langver support */
+$to_decimal = ($x) -> { return cast($x as Decimal(12, 2)); };
 PRAGMA YqlSelect = 'force';
 PRAGMA AnsiImplicitCrossJoin;
 
 SELECT
     l_orderkey,
-    Sum(l_extendedprice * (1 - l_discount)) AS revenue,
+    Sum(l_extendedprice * ($to_decimal(1) - l_discount)) AS revenue,
     o_orderdate,
     o_shippriority
 FROM
-    `/Root/customer` as customer
+    `customer` as customer
 ,
-    `/Root/orders` as orders
+    `orders` as orders
 ,
-    `/Root/lineitem` as lineitem
+    `lineitem` as lineitem
 WHERE
     c_mktsegment == 'BUILDING'
     AND c_custkey == o_custkey

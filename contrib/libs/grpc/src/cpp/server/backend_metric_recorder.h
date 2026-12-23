@@ -33,7 +33,7 @@
 #include <grpcpp/support/string_ref.h>
 
 #include "src/core/ext/filters/backend_metrics/backend_metric_provider.h"
-#include "src/core/ext/filters/client_channel/lb_policy/backend_metric_data.h"
+#include "src/core/load_balancing/backend_metric_data.h"
 
 namespace grpc {
 namespace experimental {
@@ -58,6 +58,8 @@ class BackendMetricState : public grpc_core::BackendMetricProvider,
       double value) override;
   experimental::CallMetricRecorder& RecordMemoryUtilizationMetric(
       double value) override;
+  experimental::CallMetricRecorder& RecordApplicationUtilizationMetric(
+      double value) override;
   experimental::CallMetricRecorder& RecordQpsMetric(double value) override;
   experimental::CallMetricRecorder& RecordEpsMetric(double value) override;
   experimental::CallMetricRecorder& RecordUtilizationMetric(
@@ -73,6 +75,7 @@ class BackendMetricState : public grpc_core::BackendMetricProvider,
   experimental::ServerMetricRecorder* server_metric_recorder_;
   std::atomic<double> cpu_utilization_{-1.0};
   std::atomic<double> mem_utilization_{-1.0};
+  std::atomic<double> application_utilization_{-1.0};
   std::atomic<double> qps_{-1.0};
   std::atomic<double> eps_{-1.0};
   internal::Mutex mu_;

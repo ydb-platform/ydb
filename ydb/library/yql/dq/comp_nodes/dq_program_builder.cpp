@@ -7,6 +7,34 @@
 namespace NKikimr {
 namespace NMiniKQL {
 
+namespace {
+
+TRuntimeNode SerializeNativeAggregations(TDqProgramBuilder& pb, const TDqNativeAggregationParams& native) {
+    TRuntimeNode::TList descriptors;
+    for (const auto& descriptor : native.Descriptors) {
+        descriptors.push_back(pb.NewTuple({
+            pb.NewDataLiteral<NUdf::EDataSlot::String>(descriptor.Aggregation),
+            pb.NewDataLiteral<NUdf::EDataSlot::String>(descriptor.Finalizer),
+            pb.AsTuple(descriptor.Inputs), pb.AsTuple(descriptor.Outputs), pb.AsTuple(descriptor.States)}));
+    }
+    return pb.NewTuple(descriptors);
+}
+
+void ValidateNativeParams(const TDqNativeAggregationParams& native) {
+    MKQL_ENSURE(native.Version <= DqNativeAggregationVersion, "Unsupported native aggregation version");
+    MKQL_ENSURE(bool(native.Version) == !native.Descriptors.empty(), "Native version and descriptors must be enabled together");
+}
+
+void ValidateHashJoinKeyColumns(EJoinKind joinKind, const TArrayRef<const ui32>& leftKeyColumns,
+                                const TArrayRef<const ui32>& rightKeyColumns) {
+    MKQL_ENSURE(leftKeyColumns.size() == rightKeyColumns.size(), "Key column count mismatch");
+    if (joinKind == EJoinKind::Cross) {
+        MKQL_ENSURE(leftKeyColumns.empty(), "Specifying key columns is not allowed for cross join");
+    }
+}
+
+} // namespace
+
 TDqProgramBuilder::TDqProgramBuilder(const TTypeEnvironment& env, const IFunctionRegistry& functionRegistry)
     : TProgramBuilder(env, functionRegistry)
 {}
@@ -93,29 +121,43 @@ TCallableBuilder TDqProgramBuilder::BuildCommonCombinerParams(
 
 TRuntimeNode TDqProgramBuilder::DqHashCombine(TRuntimeNode flow, ui64 memLimit, const TWideLambda& keyExtractor,
                                               const TBinaryWideLambda& init, const TTernaryWideLambda& update,
-                                              const TBinaryWideLambda& finish)
+                                              const TBinaryWideLambda& finish, const TDqNativeAggregationParams& native)
 {
+    ValidateNativeParams(native);
     TRuntimeNode::TList operatorParamsList;
     operatorParamsList.push_back(NewDataLiteral<ui64>(memLimit));
+    if (native.Version) {
+        operatorParamsList.push_back(NewDataLiteral<ui32>(native.Version));
+    }
     TRuntimeNode operatorParams = NewTuple(operatorParamsList);
 
     TCallableBuilder callableBuilder =
         BuildCommonCombinerParams("DqHashCombine"sv, operatorParams, flow, keyExtractor, init, update, finish);
 
+    if (native.Version) {
+        callableBuilder.Add(SerializeNativeAggregations(*this, native));
+    }
     return TRuntimeNode(callableBuilder.Build(), false);
 }
 
 TRuntimeNode TDqProgramBuilder::DqHashAggregate(TRuntimeNode flow, const bool spilling, const TWideLambda& keyExtractor,
                                                 const TBinaryWideLambda& init, const TTernaryWideLambda& update,
-                                                const TBinaryWideLambda& finish)
+                                                const TBinaryWideLambda& finish, const TDqNativeAggregationParams& native)
 {
+    ValidateNativeParams(native);
     TRuntimeNode::TList operatorParamsList;
     operatorParamsList.push_back(NewDataLiteral<bool>(spilling));
+    if (native.Version) {
+        operatorParamsList.push_back(NewDataLiteral<ui32>(native.Version));
+    }
     TRuntimeNode operatorParams = NewTuple(operatorParamsList);
 
     TCallableBuilder callableBuilder =
         BuildCommonCombinerParams("DqHashAggregate"sv, operatorParams, flow, keyExtractor, init, update, finish);
 
+    if (native.Version) {
+        callableBuilder.Add(SerializeNativeAggregations(*this, native));
+    }
     return TRuntimeNode(callableBuilder.Build(), false);
 }
 
@@ -127,18 +169,80 @@ TRuntimeNode TDqProgramBuilder::AsTuple(TArrayRef<const ui32> nums) {
     return NewTuple(tupleNodes);
 }
 
+TRuntimeNode::TList TDqProgramBuilder::MakeRowArgs(TRuntimeNode input, bool forceOptional) {
+    std::vector<TType*> columns;
+    if (UnwrapBlockTypes(GetWideComponents(input.GetStaticType()), columns)) {
+        MKQL_ENSURE(!columns.empty(), "Expected a block length column in a block input");
+        columns.pop_back();
+    }
+
+    TRuntimeNode::TList args;
+    args.reserve(columns.size());
+    for (TType* column : columns) {
+        args.push_back(Arg(forceOptional && !column->IsOptional() && !column->IsNull() ? NewOptionalType(column) : column));
+    }
+    return args;
+}
+
+TRuntimeNode TDqProgramBuilder::MakeHashJoinSettings(const TBlockHashJoinSettings& settings) {
+    TRuntimeNode::TList settingsNodes = {NewDataLiteral(static_cast<ui32>(settings.BuildSide))};
+    const bool hasAny = settings.Any != EAnyJoinSettings::None;
+    if (!settings.EqualNullsKeys.empty() || settings.Mark || hasAny) {
+        settingsNodes.push_back(AsTuple(settings.EqualNullsKeys));
+    }
+    if (settings.Mark || hasAny) {
+        settingsNodes.push_back(NewDataLiteral<bool>(settings.Mark));
+        settingsNodes.push_back(AsTuple(settings.MarkKeys));
+    }
+    if (hasAny) {
+        settingsNodes.push_back(NewDataLiteral(static_cast<ui32>(settings.Any)));
+    }
+    return NewTuple(settingsNodes);
+}
+
+void TDqProgramBuilder::AddJoinFilters(TCallableBuilder& callableBuilder, TRuntimeNode leftInput,
+                                       TRuntimeNode rightInput, EJoinKind joinKind,
+                                       const TJoinFilterLambda& leftFilter, const TJoinFilterLambda& rightFilter,
+                                       const TJoinCommonFilterLambda& commonFilter) {
+    if (!leftFilter && !rightFilter && !commonFilter) {
+        return;
+    }
+
+    TRuntimeNode::TList leftArgs;
+    if (leftFilter || commonFilter) {
+        leftArgs = MakeRowArgs(leftInput, ForceLeftOptional(joinKind));
+    }
+    TRuntimeNode::TList rightArgs;
+    if (rightFilter || commonFilter) {
+        rightArgs = MakeRowArgs(rightInput, ForceRightOptional(joinKind));
+    }
+
+    const auto asPredicate = [this](TRuntimeNode body) {
+        TType* type = body.GetStaticType();
+        TType* item = type->IsOptional() ? AS_TYPE(TOptionalType, type)->GetItemType() : type;
+        MKQL_ENSURE(item->IsData() && AS_TYPE(TDataType, item)->GetSchemeType() == NUdf::TDataType<bool>::Id,
+                    "Join filter must return Bool or Optional<Bool>, got " << type->GetKindAsStr());
+        return NewTuple({body});
+    };
+
+    callableBuilder.Add(NewTuple(leftArgs));
+    callableBuilder.Add(NewTuple(rightArgs));
+    callableBuilder.Add(leftFilter ? asPredicate(leftFilter(leftArgs)) : NewEmptyTuple());
+    callableBuilder.Add(rightFilter ? asPredicate(rightFilter(rightArgs)) : NewEmptyTuple());
+    callableBuilder.Add(commonFilter ? asPredicate(commonFilter(leftArgs, rightArgs)) : NewEmptyTuple());
+}
+
 TRuntimeNode TDqProgramBuilder::DqBlockHashJoin(TRuntimeNode leftStream, TRuntimeNode rightStream, EJoinKind joinKind,
                                                 const TArrayRef<const ui32>& leftKeyColumns,
                                                 const TArrayRef<const ui32>& rightKeyColumns,
                                                 const TArrayRef<const ui32>& leftRenames,
-                                                const TArrayRef<const ui32>& rightRenames, TType* returnType) {
+                                                const TArrayRef<const ui32>& rightRenames, TType* returnType,
+                                                TBlockHashJoinSettings settings,
+                                                const TJoinFilterLambda& leftFilter,
+                                                const TJoinFilterLambda& rightFilter,
+                                                const TJoinCommonFilterLambda& commonFilter) {
 
-    MKQL_ENSURE(joinKind != EJoinKind::Cross, "Unsupported join kind");
-    MKQL_ENSURE(leftKeyColumns.size() == rightKeyColumns.size(), "Key column count mismatch");
-    MKQL_ENSURE(!leftKeyColumns.empty(), "At least one key column must be specified");
-
-    // TODO (mfilitov): add validation like here:
-    // https://github.com/ydb-platform/ydb/blob/e8af538b05a1bd7bc4a3bcba2fdcbe430675f69c/yql/essentials/minikql/mkql_program_builder.cpp#L5849
+    ValidateHashJoinKeyColumns(joinKind, leftKeyColumns, rightKeyColumns);
 
     TCallableBuilder callableBuilder(Env, __func__, returnType);
     callableBuilder.Add(leftStream);
@@ -148,6 +252,8 @@ TRuntimeNode TDqProgramBuilder::DqBlockHashJoin(TRuntimeNode leftStream, TRuntim
     callableBuilder.Add(AsTuple(rightKeyColumns));
     callableBuilder.Add(AsTuple(leftRenames));
     callableBuilder.Add(AsTuple(rightRenames));
+    callableBuilder.Add(MakeHashJoinSettings(settings));
+    AddJoinFilters(callableBuilder, leftStream, rightStream, joinKind, leftFilter, rightFilter, commonFilter);
 
     return TRuntimeNode(callableBuilder.Build(), false);
 }
@@ -156,21 +262,13 @@ TRuntimeNode TDqProgramBuilder::DqScalarHashJoin(TRuntimeNode leftFlow, TRuntime
                                                  const TArrayRef<const ui32>& leftKeyColumns,
                                                  const TArrayRef<const ui32>& rightKeyColumns,
                                                  const TArrayRef<const ui32>& leftRenames,
-                                                 const TArrayRef<const ui32>& rightRenames, TType* returnType) {
+                                                 const TArrayRef<const ui32>& rightRenames, TType* returnType,
+                                                 TBlockHashJoinSettings settings,
+                                                 const TJoinFilterLambda& leftFilter,
+                                                 const TJoinFilterLambda& rightFilter,
+                                                 const TJoinCommonFilterLambda& commonFilter) {
 
-    MKQL_ENSURE(joinKind != EJoinKind::Cross, "Unsupported join kind");
-    MKQL_ENSURE(leftKeyColumns.size() == rightKeyColumns.size(), "Key column count mismatch");
-    MKQL_ENSURE(!leftKeyColumns.empty(), "At least one key column must be specified");
-
-    TRuntimeNode::TList leftKeyColumnsNodes;
-    leftKeyColumnsNodes.reserve(leftKeyColumns.size());
-    std::transform(leftKeyColumns.cbegin(), leftKeyColumns.cend(), std::back_inserter(leftKeyColumnsNodes),
-                   [this](const ui32 idx) { return NewDataLiteral(idx); });
-
-    TRuntimeNode::TList rightKeyColumnsNodes;
-    rightKeyColumnsNodes.reserve(rightKeyColumns.size());
-    std::transform(rightKeyColumns.cbegin(), rightKeyColumns.cend(), std::back_inserter(rightKeyColumnsNodes),
-                   [this](const ui32 idx) { return NewDataLiteral(idx); });
+    ValidateHashJoinKeyColumns(joinKind, leftKeyColumns, rightKeyColumns);
 
     TCallableBuilder callableBuilder(Env, __func__, returnType);
     callableBuilder.Add(leftFlow);
@@ -180,6 +278,43 @@ TRuntimeNode TDqProgramBuilder::DqScalarHashJoin(TRuntimeNode leftFlow, TRuntime
     callableBuilder.Add(AsTuple(rightKeyColumns));
     callableBuilder.Add(AsTuple(leftRenames));
     callableBuilder.Add(AsTuple(rightRenames));
+    callableBuilder.Add(MakeHashJoinSettings(settings));
+    AddJoinFilters(callableBuilder, leftFlow, rightFlow, joinKind, leftFilter, rightFilter, commonFilter);
+
+    return TRuntimeNode(callableBuilder.Build(), false);
+}
+
+TRuntimeNode TDqProgramBuilder::DqWatermarkGenerator(
+    TRuntimeNode input,
+    const TUnaryLambda& watermarkExtractor,
+    const TUnaryLambda& partitionKeyExtractor,
+    const TUnaryLambda& writeTimeExtractor,
+    TConstArrayRef<std::pair<std::string, std::string>> watermarkSettings,
+    TRuntimeNode partitionKeys
+) {
+    auto returnType = AS_TYPE(TStreamType, input);
+    auto itemType = returnType->GetItemType();
+
+    const auto itemArg = Arg(itemType);
+    const auto watermark = watermarkExtractor(itemArg);
+    const auto partitionKey = partitionKeyExtractor(itemArg);
+    const auto writeTime = writeTimeExtractor(itemArg);
+
+    TRuntimeNode::TList watermarkSettingItems;
+    for (const auto& [name, value] : watermarkSettings) {
+        watermarkSettingItems.push_back(NewDataLiteral<NUdf::EDataSlot::String>(name));
+        watermarkSettingItems.push_back(NewDataLiteral<NUdf::EDataSlot::String>(value));
+    }
+    const auto watermarkSettingsNode = NewList(NewDataType(NUdf::EDataSlot::String), watermarkSettingItems);
+
+    TCallableBuilder callableBuilder(Env_, __func__, returnType);
+    callableBuilder.Add(input);
+    callableBuilder.Add(itemArg);
+    callableBuilder.Add(watermark);
+    callableBuilder.Add(partitionKey);
+    callableBuilder.Add(writeTime);
+    callableBuilder.Add(watermarkSettingsNode);
+    callableBuilder.Add(partitionKeys);
 
     return TRuntimeNode(callableBuilder.Build(), false);
 }

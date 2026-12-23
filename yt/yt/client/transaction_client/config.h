@@ -24,6 +24,8 @@ struct TRemoteTimestampProviderConfig
     //! together.
     TDuration BatchPeriod;
 
+    int MaxTimestampsPerRequest;
+
     bool EnableTimestampProviderDiscovery;
     TDuration TimestampProviderDiscoveryPeriod;
     TDuration TimestampProviderDiscoveryPeriodSplay;
@@ -68,8 +70,6 @@ struct TAlienTimestampProviderConfig
 };
 
 DEFINE_REFCOUNTED_TYPE(TAlienTimestampProviderConfig)
-
-DECLARE_REFCOUNTED_STRUCT(TAlienTimestampProviderConfig)
 
 ////////////////////////////////////////////////////////////////////////////////
 

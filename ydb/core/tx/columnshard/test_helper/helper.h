@@ -1,9 +1,12 @@
 #pragma once
 #include <ydb/core/scheme_types/scheme_type_info.h>
 #include <ydb/core/tx/columnshard/blobs_action/abstract/storages_manager.h>
+#include <ydb/core/tx/columnshard/engines/scheme/versions/snapshot_scheme.h>
+#include <ydb/core/tx/columnshard/engines/storage/chunks/column.h>
 
 #include <ydb/library/accessor/accessor.h>
 
+#include <contrib/libs/apache/arrow/cpp/src/arrow/array.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 
 namespace NKikimrSchemeOp {
@@ -16,18 +19,21 @@ class TTestStoragesManager: public NOlap::IStoragesManager {
 private:
     using TBase = NOlap::IStoragesManager;
     TIntrusivePtr<TTabletStorageInfo> TabletInfo = new TTabletStorageInfo();
-    std::shared_ptr<NOlap::NDataSharing::TSharedBlobsManager> SharedBlobsManager = std::make_shared<NOlap::NDataSharing::TSharedBlobsManager>(NOlap::TTabletId(0));
+    std::shared_ptr<NOlap::NDataSharing::TSharedBlobsManager> SharedBlobsManager =
+        std::make_shared<NOlap::NDataSharing::TSharedBlobsManager>(NOlap::TTabletId(0));
+
 protected:
     virtual bool DoLoadIdempotency(NTable::TDatabase& /*database*/) override {
         return true;
     }
 
     virtual std::shared_ptr<NOlap::IBlobsStorageOperator> DoBuildOperator(const TString& storageId) override;
+
     virtual const std::shared_ptr<NDataSharing::TSharedBlobsManager>& DoGetSharedBlobsManager() const override {
         return SharedBlobsManager;
     }
-public:
 
+public:
     static std::shared_ptr<TTestStoragesManager> GetInstance() {
         static auto result = std::make_shared<NKikimr::NOlap::TTestStoragesManager>();
         static TMutex mutex;
@@ -39,10 +45,16 @@ public:
         initialized = true;
         return result;
     }
-
 };
 
-}
+}   // namespace NKikimr::NOlap
+
+namespace NKikimr::NOlap::NTest {
+
+std::shared_ptr<NChunks::TChunkPreparation> BuildColumnChunkFromArray(
+    const ISnapshotSchema& schema, ui32 columnId, const std::shared_ptr<arrow::Array>& column);
+
+}   // namespace NKikimr::NOlap::NTest
 
 namespace NKikimr::NArrow::NTest {
 
@@ -57,8 +69,8 @@ private:
 public:
     explicit TTestColumn(const TString& name, const NScheme::TTypeInfo& type)
         : Name(name)
-        , Type(type) {
-
+        , Type(type)
+    {
     }
 
     NKikimrSchemeOp::TOlapColumnDescription CreateColumn(const ui32 id) const;
@@ -69,11 +81,11 @@ public:
     static std::set<std::string> GetNullableSet(const std::vector<TTestColumn>& columns);
 };
 
-}
+}   // namespace NKikimr::NArrow::NTest
 
 namespace NKikimr::NArrow {
 
 std::vector<std::shared_ptr<arrow::Field>> MakeArrowFields(const std::vector<NTest::TTestColumn>& columns);
 std::shared_ptr<arrow::Schema> MakeArrowSchema(const std::vector<NTest::TTestColumn>& columns);
 
-}
+}   // namespace NKikimr::NArrow

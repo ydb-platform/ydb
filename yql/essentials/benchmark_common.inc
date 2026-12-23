@@ -1,0 +1,8 @@
+IF (SANITIZER_TYPE)
+    IF (YQL_SKIP_BENCHMARKS_UNDER_SANITIZER)
+        SKIP_TEST(YQL benchmarks are disabled for this sanitizer run)
+    ELSE()
+        SIZE(LARGE)
+        TAG(ya:fat)
+    ENDIF()
+ENDIF()

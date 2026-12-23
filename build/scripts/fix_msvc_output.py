@@ -3,12 +3,11 @@ import os
 import sys
 import json
 
-
 # Explicitly enable local imports
 # Don't forget to add imported scripts to inputs of the calling command!
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-import process_command_files as pcf
-import process_whole_archive_option as pwa
+import process_command_files as pcf  # noqa: E402
+import process_whole_archive_option as pwa  # noqa: E402
 
 
 def out2err(cmd):
@@ -46,14 +45,20 @@ if __name__ == '__main__':
     if mode == 'link' and '--start-plugins' in args:
         ib = args.index('--start-plugins')
         ie = args.index('--end-plugins')
-        plugins = list(sorted(args[ib + 1:ie]))
-        args = args[:ib] + args[ie + 1:]
+        plugins = list(sorted(args[ib + 1 : ie]))
+        args = args[:ib] + args[ie + 1 :]
 
     for p in plugins:
         res = subprocess.check_output([sys.executable, p] + args).decode().strip()
 
         if res:
             args = json.loads(res)
+
+    # inputs meant for the plugins only (see LD_PLUGIN), never for the linker
+    if mode == 'link' and '--start-plugin-inputs' in args:
+        ib = args.index('--start-plugin-inputs')
+        ie = args.index('--end-plugin-inputs')
+        args = args[:ib] + args[ie + 1 :]
 
     args, wa_peers, wa_libs = pwa.get_whole_archive_peers_and_libs(pcf.skip_markers(args[1:]))
     cmd = pwa.ProcessWholeArchiveOption('WINDOWS', wa_peers, wa_libs).construct_cmd(args)

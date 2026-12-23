@@ -1,12 +1,11 @@
 #pragma once
 
-#include <util/generic/string.h>
-
 #include <ydb/core/protos/config.pb.h>
+#include <ydb/core/tx/datashard/export_iface.h>
 
+#include <util/generic/string.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
-
 #include <yt/yql/providers/yt/provider/yql_yt_gateway.h>
 
 namespace NKikimrRun {
@@ -41,12 +40,13 @@ struct TServerSettings {
     TIntrusivePtr<NKikimr::NMiniKQL::IMutableFunctionRegistry> FunctionRegistry;
     NKikimr::NMiniKQL::TComputationNodeFactory ComputationFactory;
     TIntrusivePtr<NYql::IYtGateway> YtGateway;
+    std::shared_ptr<NKikimr::NDataShard::IExportFactory> DataShardExportFactory;
 };
 
 enum class EResultOutputFormat {
-    RowsJson,  // Rows in json format
-    FullJson,  // Columns, rows and types in json format
-    FullProto,  // Columns, rows and types in proto string format
+    RowsJson,   // Rows in json format
+    FullJson,   // Columns, rows and types in json format
+    FullProto,   // Columns, rows and types in proto string format
 };
 
-}  // namespace NKikimrRun
+}   // namespace NKikimrRun

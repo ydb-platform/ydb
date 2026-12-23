@@ -4,6 +4,7 @@
 #include "reader/common_reader/constructor/read_metadata.h"
 #include "reader/plain_reader/iterator/constructors.h"
 #include "reader/simple_reader/iterator/collections/constructors.h"
+#include "reader/trivial_reader/iterator/collections/constructors.h"
 
 #include <ydb/core/formats/arrow/accessor/abstract/accessor.h>
 #include <ydb/core/formats/arrow/accessor/plain/accessor.h>
@@ -16,8 +17,9 @@
 
 namespace NKikimr::NOlap {
 ITableMetadataAccessor::ITableMetadataAccessor(const TString& tablePath)
-    : TablePath(tablePath) {
-    AFL_VERIFY(!!TablePath);
+    : TablePath(tablePath)
+{
+    YDB_LOG_VERIFY(!!TablePath);
 }
 
 std::vector<TNameTypeInfo> ITableMetadataAccessor::GetPrimaryKeyInfo(const TVersionedPresetSchemas& vSchemas) const {
@@ -34,35 +36,60 @@ TString ITableMetadataAccessor::GetTableName() const {
 
 TUserTableAccessor::TUserTableAccessor(const TString& tableName, const NColumnShard::TUnifiedPathId& pathId)
     : TBase(tableName)
-    , PathId(pathId) {
-    AFL_VERIFY(pathId.IsValid());
+    , PathId(pathId)
+{
+    YDB_LOG_VERIFY(pathId.IsValid());
 }
 
-std::unique_ptr<NReader::NCommon::ISourcesConstructor> TUserTableAccessor::SelectMetadata(const TSelectMetadataContext& context,
-    const NReader::TReadDescription& readDescription, const bool isPlain) const {
-    AFL_VERIFY(readDescription.PKRangesFilter);
+std::unique_ptr<NReader::NCommon::ISourcesConstructor> TUserTableAccessor::SelectMetadata(
+    const TSelectMetadataContext& context, const NReader::TReadDescription& readDescription, const NReader::EReaderClass readerClass) const {
+    YDB_LOG_VERIFY(readDescription.PKRangesFilter);
     // here we select portions for a read
     std::vector<IColumnEngine::TSelectedPortionInfo> portions =
-        context.GetEngine().Select(PathId.InternalPathId, readDescription.GetSnapshot(), *readDescription.PKRangesFilter,
-            readDescription.readNonconflictingPortions, readDescription.readConflictingPortions, readDescription.ownPortions);
-    if (!isPlain) {
-        std::deque<NReader::NSimple::TSourceConstructor> sources;
-        for (auto&& i : portions) {
-            sources.emplace_back(NReader::NSimple::TSourceConstructor(i.GetPortion(), i.GetIsVisible(), readDescription.GetSorting()));
+        context.GetEngine().Select(PathId.InternalPathId, readDescription, context.GetDataLocksManager());
+    const bool needDuplicateFiltering = readDescription.NeedDuplicateFiltering();
+
+    switch (readerClass) {
+        case NReader::EReaderClass::Plain: {
+            return std::make_unique<NReader::NPlain::TPortionSources>(std::move(portions));
         }
-        return std::make_unique<NReader::NSimple::TPortionsSources>(std::move(sources), readDescription.GetSorting());
-    } else {
-        std::vector<std::shared_ptr<TPortionInfo>> sources;
-        for (auto&& i : portions) {
-            sources.emplace_back(i.GetPortion());
+        case NReader::EReaderClass::Simple: {
+            std::deque<NReader::NSimple::TSourceConstructor> sources;
+            for (auto&& i : portions) {
+                sources.emplace_back(
+                    NReader::NSimple::TSourceConstructor(i.GetPortion(), i.GetIsConflicting(), readDescription.GetRequestSorting()));
+            }
+            return std::make_unique<NReader::NSimple::TPortionsSources>(
+                std::move(sources), readDescription.GetSourcesSorting(), needDuplicateFiltering);
         }
-        return std::make_unique<NReader::NPlain::TPortionSources>(std::move(sources));
+        case NReader::EReaderClass::Trivial: {
+            std::deque<NReader::NTrivial::TSourceConstructor> sources;
+            for (auto&& i : portions) {
+                sources.emplace_back(
+                    NReader::NTrivial::TSourceConstructor(i.GetPortion(), i.GetIsConflicting(), readDescription.GetRequestSorting()));
+            }
+            return std::make_unique<NReader::NTrivial::TPortionsSources>(
+                std::move(sources), readDescription.GetSourcesSorting(), needDuplicateFiltering);
+        }
     }
+    return nullptr;
+}
+
+bool TUserTableAccessor::ArePortionsLoaded(const IColumnEngine& engine, const TPKRangesFilter& ranges) const {
+    return engine.ArePortionsLoaded(PathId.InternalPathId, ranges);
 }
 
 std::unique_ptr<NReader::NCommon::ISourcesConstructor> TAbsentTableAccessor::SelectMetadata(const TSelectMetadataContext& /*context*/,
-    const NReader::TReadDescription& /*readDescription*/, const bool /*isPlain*/) const {
-    return NReader::NSimple::TPortionsSources::BuildEmpty();
+    const NReader::TReadDescription& /*readDescription*/, const NReader::EReaderClass readerClass) const {
+    switch (readerClass) {
+        case NReader::EReaderClass::Plain:
+            return std::make_unique<NReader::NPlain::TPortionSources>(std::vector<IColumnEngine::TSelectedPortionInfo>());
+        case NReader::EReaderClass::Simple:
+            return NReader::NSimple::TPortionsSources::BuildEmpty();
+        case NReader::EReaderClass::Trivial:
+            return NReader::NTrivial::TPortionsSources::BuildEmpty();
+    }
+    return nullptr;
 }
 
 }   // namespace NKikimr::NOlap

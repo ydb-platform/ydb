@@ -1,17 +1,19 @@
 UNITTEST_FOR(ydb/core/tx/datashard)
 
-FORK_SUBTESTS()
+ADDINCL(
+    ydb/core/tablet_flat
+)
 
-SPLIT_FACTOR(3)
-
-IF (SANITIZER_TYPE == "thread" OR WITH_VALGRIND)
+IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
-    TAG(ya:fat)
+    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 ELSE()
     SIZE(MEDIUM)
 ENDIF()
 
 PEERDIR(
+    ydb/core/tablet_flat/test/libs/exec
+    ydb/core/tablet_flat/test/libs/table
     ydb/core/tx/datashard/ut_common
     library/cpp/getopt
     library/cpp/regex/pcre
@@ -28,6 +30,8 @@ YQL_LAST_ABI_VERSION()
 
 SRCS(
     datashard_ut_locks.cpp
+    datashard_ut_locks_schema.cpp
+    datashard_ut_write_seq_num.cpp
 )
 
 END()

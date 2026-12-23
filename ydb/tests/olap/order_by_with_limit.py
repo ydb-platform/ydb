@@ -30,6 +30,8 @@ class TestOrderBy(object):
                 "compaction_enabled": False,
                 "deduplication_enabled": True,
                 "reader_class_name": "SIMPLE",
+                # test_stress_sorting runs 10k sequential single-row bulk upserts; each waits for a buffer flush.
+                "writing_buffer_duration_ms": 0,
             }
         )
         cls.cluster = KiKiMR(config)
@@ -37,6 +39,11 @@ class TestOrderBy(object):
         node = cls.cluster.nodes[1]
         cls.ydb_client = YdbClient(database=f"/{config.domain_name}", endpoint=f"grpc://{node.host}:{node.port}")
         cls.ydb_client.wait_connection()
+
+    @classmethod
+    def teardown_class(cls):
+        cls.ydb_client.stop()
+        cls.cluster.stop()
 
     def write_data(self, table: str):
         column_types = ydb.BulkUpsertColumns()

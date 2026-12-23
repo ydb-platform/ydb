@@ -11,6 +11,7 @@
 
 #include <functional>
 #include <iterator>
+#include <utility>
 
 namespace NYql::NNodes {
 
@@ -249,7 +250,6 @@ public:
         return TChildIterator<TItem>();
     }
 
-public:
     static bool Match(const TExprNode* node) {
         return node && node->IsList();
     }
@@ -307,7 +307,6 @@ public:
         return Ref().Content();
     }
 
-public:
     static bool Match(const TExprNode* node) {
         return node && node->IsCallable();
     }
@@ -408,8 +407,8 @@ public:
 
 class TArgs {
 public:
-    TArgs(const TExprBase& node, size_t startIndex)
-        : Node_(node)
+    TArgs(TExprBase node, size_t startIndex)
+        : Node_(std::move(node))
         , StartIndex_(startIndex)
     {
     }
@@ -496,16 +495,15 @@ class TNodeBuilder {};
 
 class TNodeBuilderBase {
 protected:
-    typedef std::function<TExprBase(const TStringBuf& arg)> GetArgFuncType;
+    using GetArgFuncType = std::function<TExprBase(const TStringBuf& arg)>;
 
     TNodeBuilderBase(TExprContext& ctx, TPositionHandle pos, GetArgFuncType getArgFunc)
         : Ctx_(ctx)
         , Pos_(pos)
-        , GetArgFunc_(getArgFunc)
+        , GetArgFunc_(std::move(getArgFunc))
     {
     }
 
-protected:
     TExprContext& Ctx_;
     TPositionHandle Pos_;
     GetArgFuncType GetArgFunc_;
@@ -514,11 +512,11 @@ protected:
 template <typename TParent, typename TDerived, typename TItem>
 class TListBuilderBase: public TNodeBuilderBase {
 protected:
-    typedef std::function<TParent&(const TDerived&)> BuildFuncType;
+    using BuildFuncType = std::function<TParent&(const TDerived&)>;
 
     TListBuilderBase(TExprContext& ctx, TPositionHandle pos, BuildFuncType buildFunc, GetArgFuncType getArgFunc)
         : TNodeBuilderBase(ctx, pos, getArgFunc)
-        , BuildFunc_(buildFunc)
+        , BuildFunc_(std::move(buildFunc))
     {
     }
 
@@ -526,7 +524,7 @@ protected:
     BuildFuncType BuildFunc_;
 
 public:
-    typedef TDerived ResultType;
+    using ResultType = TDerived;
 
     TParent& Build() {
         TDerived node = static_cast<TNodeBuilder<TParent, TDerived>*>(this)->DoBuild();
@@ -604,7 +602,7 @@ public:
 template <typename TParent>
 class TNodeBuilder<TParent, TVector<TExprBase>>: public TListBuilderBase<TParent, TVector<TExprBase>, TExprBase> {
 public:
-    typedef std::function<TParent&(const TVector<TExprBase>&)> BuildFuncType;
+    using BuildFuncType = std::function<TParent&(const TVector<TExprBase>&)>;
 
     TNodeBuilder<TParent, TVector<TExprBase>>(TExprContext& ctx, TPositionHandle pos, BuildFuncType buildFunc,
                                               TNodeBuilderBase::GetArgFuncType getArgFunc)
@@ -640,7 +638,7 @@ public:
 template <typename TNode>
 class TBuildValueHolder {
 public:
-    typedef TNode ResultType;
+    using ResultType = TNode;
 
     void SetValue(const TNode& node) {
         Node_ = node.template Maybe<TNode>();

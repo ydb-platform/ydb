@@ -62,16 +62,31 @@ static constexpr const char *kPprofProfileComment = "pprof.profile.comment";
 static constexpr const char *kPprofProfileDocUrl = "pprof.profile.doc_url";
 
 /**
-  Frames with Function.function_name fully matching the regexp will be dropped from the samples,
-  along with their successors.
+  Frames with Function.function_name fully matching the regular expression will be dropped from the
+  samples, along with their successors.
  */
 static constexpr const char *kPprofProfileDropFrames = "pprof.profile.drop_frames";
 
 /**
-  Frames with Function.function_name fully matching the regexp will be kept, even if it matches
-  drop_frames.
+  Frames with Function.function_name fully matching the regular expression will be kept, even if it
+  matches drop_frames.
  */
 static constexpr const char *kPprofProfileKeepFrames = "pprof.profile.keep_frames";
+
+/**
+  Records the pprof's default_sample_type in the original profile. Not set if the default sample
+  type was missing. <p> This attribute, if present, MUST be set at the scope level
+  (resource_profiles[].scope_profiles[].scope.attributes[]).
+ */
+static constexpr const char *kPprofScopeDefaultSampleType = "pprof.scope.default_sample_type";
+
+/**
+  Records the indexes of the sample types in the original profile.
+  <p>
+  This attribute, if present, MUST be set at the scope level
+  (resource_profiles[].scope_profiles[].scope.attributes[]).
+ */
+static constexpr const char *kPprofScopeSampleTypeOrder = "pprof.scope.sample_type_order";
 
 }  // namespace pprof
 }  // namespace semconv

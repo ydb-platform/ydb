@@ -1,14 +1,20 @@
 #pragma once
 #include "json_handlers.h"
+#include "json_local_rpc.h"
 #include "json_pipe_req.h"
 #include "log.h"
-#include "ydb/core/viewer/json_local_rpc.h"
+
 #include <ydb/core/grpc_services/rpc_kqp_base.h>
-#include <ydb/core/kqp/common/kqp.h>
-#include <ydb/core/kqp/executer_actor/kqp_executer.h>
-#include <ydb/core/kqp/proxy_service/kqp_script_executions.h>
+#include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/kqp/common/events/script_executions.h>
+#include <ydb/core/kqp/common/events/stream.h>
+#include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
+
 #include <ydb/public/lib/json_value/ydb_json_value.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
+
+#include <yql/essentials/minikql/mkql_type_ops.h>
 
 namespace NKikimr::NViewer {
 
@@ -30,12 +36,19 @@ class TJsonQuery : public TViewerPipeClient {
     int TotalRows = 0;
     bool CollectDiagnostics = true;
     bool Long = false;
+    bool Forget = false;
+    bool QueryForgotten = false;
     TDuration StatsPeriod;
     TDuration KeepAlive = TDuration::MilliSeconds(10000);
+    TDuration ForgetAfter = TDuration::Seconds(1);
     TInstant LastSendTime;
     TInstant QueryStartTime;
+    TInstant QueryRequestStartTime;
     TInstant Deadline;
+    TInstant WakeupScheduledAt;
     static constexpr TDuration WakeupPeriod = TDuration::Seconds(1);
+    static constexpr ui64 RefreshResultMetadataTag = 1;
+    static constexpr TDuration MaxForgetAfter = TDuration::Seconds(60);
 
     enum ESchemaType {
         Classic,
@@ -52,7 +65,7 @@ class TJsonQuery : public TViewerPipeClient {
     TString ExecutionId;
     std::optional<TRequestResponse<NKqp::TEvGetScriptExecutionOperationResponse>> GetOperationResponse;
     ui32 FetchResultSetIndex = 0;
-    ui32 FetchResultSets = 0;
+    google::protobuf::RepeatedPtrField<Ydb::Query::ResultSetMeta> PublishedResultSets;
     ui64 FetchResultRowsLimit = 1000;
     ui64 FetchResultRowsOffset = 0;
     ui64 FetchResultSeqNum = 0;
@@ -89,6 +102,23 @@ private:
         }
     }
 
+    TDuration GetWakeupPeriod(TInstant now = TInstant()) const {
+        if (Forget && QueryRequestStartTime) {
+            now = now ? now : TActivationContext::Now();
+            return Min(WakeupPeriod, ForgetAfter - Min(now - QueryRequestStartTime, ForgetAfter));
+        }
+        return WakeupPeriod;
+    }
+
+    void ScheduleWakeup(TDuration period, TInstant now = TInstant()) {
+        now = now ? now : TActivationContext::Now();
+        TInstant wakeupAt = now + period;
+        if (!WakeupScheduledAt || wakeupAt < WakeupScheduledAt) {
+            WakeupScheduledAt = wakeupAt;
+            Schedule(period, new TEvents::TEvWakeup());
+        }
+    }
+
     void CreateStandardErrorResponse(NJson::TJsonValue& jsonResponse, const TString& message) {
         InitJsonResponse(jsonResponse);
         jsonResponse["error"]["severity"] = NYql::TSeverityIds::S_ERROR;
@@ -118,6 +148,8 @@ private:
             beginTx->mutable_stale_read_only();
         } else if (mode == "snapshot-read-only") {
             beginTx->mutable_snapshot_read_only();
+        } else if (mode == "snapshot-read-write") {
+            beginTx->mutable_snapshot_read_write();
         } else {
             return; // Don't set transaction control for unknown modes
         }
@@ -279,7 +311,6 @@ public:
     }
 
     void InitConfig(const TCgiParameters& params) {
-        Timeout = TDuration::MilliSeconds(FromStringWithDefault<ui32>(params.Get("timeout"), 60000)); // override default timeout to 60 seconds
         if (params.Has("query")) {
             Query = params.Get("query");
         }
@@ -293,6 +324,7 @@ public:
             Action = params.Get("action");
         }
         Long = Action == "execute-long-query";
+        Forget = Action == "execute-query-and-forget";
         if (params.Has("schema")) {
             Schema = StringToSchemaType(params.Get("schema"));
             if (Params.Get("schema") == "multipart") {
@@ -342,6 +374,14 @@ public:
         if (params.Has("stats_period")) {
             StatsPeriod = TDuration::MilliSeconds(std::clamp<ui64>(FromStringWithDefault<ui64>(params.Get("stats_period"), StatsPeriod.MilliSeconds()), 1000, 600000));
         }
+        if (params.Has("forget_after")) {
+            ForgetAfter = TDuration::MilliSeconds(std::clamp<ui64>(FromStringWithDefault<ui64>(params.Get("forget_after"), ForgetAfter.MilliSeconds()), 1, MaxForgetAfter.MilliSeconds()));
+        }
+        if (Streaming == EStreamingType::None || params.Has("timeout")) {
+            Timeout = TDuration::MilliSeconds(FromStringWithDefault<ui32>(params.Get("timeout"), 60000)); // override default timeout to 60 seconds
+        } else {
+            Timeout = TDuration::Max(); // no timeout for streaming queries by default
+        }
     }
 
     TJsonQuery(IViewer* viewer, NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPtr& ev)
@@ -354,6 +394,11 @@ public:
         if (NeedToRedirect()) {
             return;
         }
+
+        if ((Long || Action == "fetch-long-query") && AppData()->FeatureFlags.GetDisableScriptExecutionApi()) {
+            return TBase::ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "Script execution API is disabled"), "Unsupported");
+        }
+
         if (Query.empty() && Action != "cancel-query" && Action != "fetch-long-query") {
             return TBase::ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "Query is empty"), "EmptyQuery");
         }
@@ -361,6 +406,14 @@ public:
             if (!OperationId && ExecutionId.empty()) {
                 return TBase::ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "operation_id or execution_id required for fetch-long-query"), "BadRequest");
             }
+            if (!ExecutionId.empty() && !Params.Get("operation_id").empty()) {
+                TString error;
+                if (!OperationId || NKqp::ScriptExecutionIdFromOperation(*OperationId, error) != ExecutionId) {
+                    return TBase::ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "operation_id and execution_id must identify the same script execution"), "BadRequest");
+                }
+            }
+        } else if (Action != "cancel-query" && Syntax == "pg") {
+            return TBase::ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "PostgreSQL syntax (syntax=pg) is not supported"), "BadRequest");
         }
         if (Streaming != EStreamingType::None) {
             NHttp::THeaders headers(HttpEvent->Get()->Request->Headers);
@@ -386,33 +439,32 @@ public:
         if (Streaming != EStreamingType::None && QueryId.empty()) {
             QueryId = CreateGuidAsString();
         }
-        Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvSubscribeForCancel(), IEventHandle::FlagTrackDelivery);
         if (Timeout) {
             Deadline = TActivationContext::Now() + Timeout;
         }
         SendKpqProxyRequest();
         Become(&TThis::StateWork);
         if (Timeout || KeepAlive || Long || Action == "fetch-long-query") {
-            Schedule(WakeupPeriod, new TEvents::TEvWakeup());
+            ScheduleWakeup(GetWakeupPeriod());
         }
         QueryStartTime = TActivationContext::Now();
         LastSendTime = TActivationContext::Now();
     }
 
     void CancelQuery() {
-        if (SessionId) {
+        if (SessionId && !QueryForgotten) {
             auto event = std::make_unique<NKqp::TEvKqp::TEvCancelQueryRequest>();
             event->Record.MutableRequest()->SetSessionId(SessionId);
             Send(NKqp::MakeKqpProxyID(SelfId().NodeId()), event.release());
-            if (QueryResponse && !QueryResponse.IsDone()) {
+            if (!QueryResponse.IsDone()) {
                 QueryResponse.Error("QueryCancelled");
             }
         }
     }
 
     void CloseSession() {
-        if (SessionId) {
-            if (QueryResponse && !QueryResponse.IsDone()) {
+        if (SessionId && !QueryForgotten) {
+            if (!QueryResponse.IsDone()) {
                 CancelQuery();
             }
             auto event = std::make_unique<NKqp::TEvKqp::TEvCloseSessionRequest>();
@@ -422,14 +474,21 @@ public:
     }
 
     void Cancelled() {
+        if (Forget) {
+            ForgetQuery();
+            return TBase::Cancelled();
+        }
         CancelQuery();
-        PassAway();
+        TBase::Cancelled();
     }
 
     void Undelivered(TEvents::TEvUndelivered::TPtr& ev) {
-        if (ev->Get()->SourceType == NHttp::TEvHttpProxy::EvSubscribeForCancel) {
-            Cancelled();
+        if (ev->Get()->SourceType == NKqp::TKqpScriptExecutionEvents::EvFetchScriptResultsRequest ||
+            ev->Get()->SourceType == NKqp::TKqpScriptExecutionEvents::EvGetScriptExecutionOperation) {
+            return ReplyWithError("KQP proxy is unavailable");
         }
+
+        TBase::Undelivered(ev);
     }
 
     void PassAway() override {
@@ -449,13 +508,15 @@ public:
             hFunc(NKqp::TEvKqp::TEvScriptResponse, HandleReply);
             hFunc(NKqp::TEvKqp::TEvAbortExecution, HandleReply);
             hFunc(NKqp::TEvKqp::TEvPingSessionResponse, HandleReply);
-            hFunc(NKqp::TEvKqpExecuter::TEvExecuterProgress, HandleReply);
-            hFunc(NKqp::TEvKqpExecuter::TEvStreamData, HandleReply);
+            hFunc(NKqp::TEvKqpExecuterProgress, HandleReply);
+            hFunc(NKqp::TEvKqpExecuterStreamData, HandleReply);
             cFunc(NHttp::TEvHttpProxy::EvRequestCancelled, Cancelled);
             hFunc(NKqp::TEvGetScriptExecutionOperationResponse, HandleReply);
             hFunc(NKqp::TEvFetchScriptResultsResponse, HandleReply);
             hFunc(TEvents::TEvUndelivered, Undelivered);
-            cFunc(TEvents::TSystem::Wakeup, HandleWakeup);
+            hFunc(TEvents::TEvWakeup, HandleWakeup);
+            default:
+                return TBase::StateWork(ev);
         }
     }
 
@@ -490,23 +551,7 @@ public:
         }
 
         if (Action == "fetch-long-query") {
-            // For fetch-long-query, we need to directly check operation status and fetch results
-            if (OperationId) {
-                CheckOperationStatus();
-            } else if (!ExecutionId.empty()) {
-                // If we have execution_id but no operation_id, we can directly fetch results
-                Register(NKqp::CreateGetScriptExecutionResultActor(
-                    SelfId(),
-                    Database,
-                    ExecutionId,
-                    GetUserSID(),
-                    FetchResultSetIndex,
-                    FetchResultRowsOffset,
-                    std::min<i64>(FetchResultRowsLimit, LimitRows),
-                    OutputChunkMaxSize,
-                    Deadline));
-            }
-            return;
+            return CheckOperationStatus();
         }
 
         if (Long) {
@@ -539,7 +584,8 @@ public:
     void PingSession() {
         auto event = std::make_unique<NKqp::TEvKqp::TEvPingSessionRequest>();
         event->Record.MutableRequest()->SetSessionId(SessionId);
-        ActorIdToProto(SelfId(), event->Record.MutableRequest()->MutableExtSessionCtrlActorId());
+        TActorId ctrlActor = Forget ? MakeViewerID(SelfId().NodeId()) : SelfId();
+        ActorIdToProto(ctrlActor, event->Record.MutableRequest()->MutableExtSessionCtrlActorId());
         Send(NKqp::MakeKqpProxyID(SelfId().NodeId()), event.release());
     }
 
@@ -563,7 +609,7 @@ public:
             request.SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
             request.SetType(NKikimrKqp::QUERY_TYPE_SQL_SCRIPT);
             request.SetKeepSession(false);
-        } else if (Action.empty() || Action == "execute-query" || Action == "execute") {
+        } else if (Action.empty() || Action == "execute-query" || Action == "execute" || Forget) {
             request.SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
             request.SetType(ConcurrentResults ? NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY : NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY);
             request.SetKeepSession(false);
@@ -616,8 +662,6 @@ public:
         }
         if (Syntax == "yql_v1") {
             request.SetSyntax(Ydb::Query::Syntax::SYNTAX_YQL_V1);
-        } else if (Syntax == "pg") {
-            request.SetSyntax(Ydb::Query::Syntax::SYNTAX_PG);
         }
         if (OutputChunkMaxSize) {
             request.SetOutputChunkMaxSize(OutputChunkMaxSize);
@@ -630,6 +674,9 @@ public:
         }
         request.SetIsInternalCall(InternalCall);
         ActorIdToProto(SelfId(), event->Record.MutableRequestActorId());
+        if (Forget && !QueryRequestStartTime) {
+            QueryRequestStartTime = TActivationContext::Now();
+        }
         return MakeRequest<TResponseType>(NKqp::MakeKqpProxyID(SelfId().NodeId()), event.Release());
     }
 
@@ -660,6 +707,9 @@ public:
             StreamJsonResponse("SessionCreated", std::move(json));
         }
         QueryResponse = MakeQueryRequest<NKqp::TEvKqp::TEvQueryRequest, NKqp::TEvKqp::TEvQueryResponse>();
+        if (Forget) {
+            ScheduleWakeup(GetWakeupPeriod());
+        }
     }
 
 private:
@@ -973,7 +1023,7 @@ private:
         ReplyWithJsonAndPassAway("Aborted", std::move(jsonResponse));
     }
 
-    void HandleReply(NKqp::TEvKqpExecuter::TEvExecuterProgress::TPtr& ev) {
+    void HandleReply(NKqp::TEvKqpExecuterProgress::TPtr& ev) {
         if (Streaming != EStreamingType::None) {
             NJson::TJsonValue json;
             auto& progress(ev->Get()->Record);
@@ -991,7 +1041,7 @@ private:
         Y_UNUSED(ev);
     }
 
-    void HandleReply(NKqp::TEvKqpExecuter::TEvStreamData::TPtr& ev) {
+    void HandleReply(NKqp::TEvKqpExecuterStreamData::TPtr& ev) {
         NKikimrKqp::TEvExecuterStreamData& data(ev->Get()->Record);
         if (QueryResponse.Span) {
             QueryResponse.Span.Event("StreamData", {
@@ -1018,7 +1068,7 @@ private:
             }
         }
 
-        THolder<NKqp::TEvKqpExecuter::TEvStreamDataAck> ack = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(ev->Get()->Record.GetSeqNo(), ev->Get()->Record.GetChannelId());
+        THolder<NKqp::TEvKqpExecuterStreamDataAck> ack = MakeHolder<NKqp::TEvKqpExecuterStreamDataAck>(ev->Get()->Record.GetSeqNo(), ev->Get()->Record.GetChannelId());
         if (TotalRows >= LimitRows) {
             if (QueryResponse.Span) {
                 QueryResponse.Span.Event("LimitReached", {
@@ -1032,103 +1082,106 @@ private:
     }
 
     void HandleReply(NKqp::TEvGetScriptExecutionOperationResponse::TPtr& ev) {
+        const bool lookupSucceeded = ev->Get()->RequestStatus == Ydb::StatusIds::SUCCESS;
         GetOperationResponse->Set(std::move(ev));
+        RequestDone();
 
-        // Check if we have a valid response or an error
-        if (!GetOperationResponse->IsOk()) {
+        const auto& operation = *GetOperationResponse;
+        if (operation.IsError()) {
+            if (!OperationId) {
+                return ReplyWithError(lookupSucceeded ? operation.GetError() : "Failed to fetch script results");
+            }
+
             NJson::TJsonValue json;
             InitJsonResponse(json);
             AddOperationInfo(json);
             json["ready"] = false;
-
-            if (GetOperationResponse->IsError()) {
-                CreateStandardErrorResponse(json, GetOperationResponse->GetError());
-            } else {
-                CreateStandardErrorResponse(json, "Failed to get operation status");
-            }
-
+            CreateStandardErrorResponse(json, operation.GetError());
             return ReplyWithJsonAndPassAway("OperationResponse", std::move(json));
         }
 
-        // Now we know we have a valid response, safe to access
-        // Extract metadata for both streaming and non-streaming modes
         Ydb::Query::ExecuteScriptMetadata metadata;
-        if (GetOperationResponse->Get()->Metadata && GetOperationResponse->Get()->Metadata->UnpackTo(&metadata)) {
-            FetchResultSets = metadata.result_sets_meta_size();
-            // Extract execution_id from metadata if we don't have it yet
-            if (ExecutionId.empty() && !metadata.execution_id().empty()) {
-                ExecutionId = metadata.execution_id();
-            }
+        if (!operation->Metadata || !operation->Metadata->UnpackTo(&metadata)) {
+            return ReplyWithError("Failed to read script execution metadata");
         }
 
-        if (Streaming != EStreamingType::None) {
+        if (ExecutionId.empty()) {
+            ExecutionId = metadata.execution_id();
+        }
+        if (!OperationId && operation->Ready && metadata.result_sets_meta().empty()) {
+            return ReplyWithError("Failed to fetch script results");
+        }
+
+        if (Streaming != EStreamingType::None && OperationId) {
             NJson::TJsonValue json;
             json["id"] = OperationId->ToString();
-            json["ready"] = GetOperationResponse->Get()->Ready;
-            if (GetOperationResponse->Get()->Issues) {
+            json["ready"] = operation->Ready;
+            if (operation->Issues) {
                 Ydb::Issue::IssueMessage issueMessage;
-                NYql::IssuesToMessage(GetOperationResponse->Get()->Issues, issueMessage.mutable_issues());
+                NYql::IssuesToMessage(operation->Issues, issueMessage.mutable_issues());
                 Proto2Json(issueMessage, json["issues"]);
             }
             Proto2Json(metadata, json["metadata"]);
             StreamJsonResponse("OperationResponse", std::move(json));
         }
 
-        if (GetOperationResponse->Get()->Ready) {
-            if (FetchResultSets > 0) {
-                // Make sure we have execution_id before trying to fetch results
+        PublishedResultSets.Swap(metadata.mutable_result_sets_meta());
+        ContinueFetchResults();
+    }
+
+    void ContinueFetchResults() {
+        if (TotalRows >= LimitRows) {
+            return FinishFetchResults();
+        }
+
+        const bool ready = GetOperationResponse->Get()->Ready;
+        if (FetchResultSetIndex < static_cast<ui32>(PublishedResultSets.size())) {
+            const auto& set = PublishedResultSets.Get(FetchResultSetIndex);
+            if (ready || (!OperationId && (set.number_rows() > FetchResultRowsOffset || set.finished()))) {
                 if (ExecutionId.empty()) {
-                    // If we still don't have execution_id, there's an issue with the operation metadata
-                    NJson::TJsonValue json;
-                    if (Streaming == EStreamingType::None) {
-                        json["version"] = Viewer->GetCapabilityVersion("/viewer/query");
-                    }
-                    json["id"] = OperationId->ToString();
-                    json["ready"] = true;
-                    json["error"]["severity"] = NYql::TSeverityIds::S_ERROR;
-                    json["error"]["message"] = "Failed to extract execution_id from operation metadata";
-                    return ReplyWithJsonAndPassAway("OperationResponse", std::move(json));
+                    return ReplyWithError("Failed to extract execution_id from operation metadata");
                 }
 
-                Register(NKqp::CreateGetScriptExecutionResultActor(
-                    SelfId(),
-                    Database,
-                    ExecutionId,
-                    GetUserSID(),
-                    FetchResultSetIndex,
-                    FetchResultRowsOffset,
-                    std::min<i64>(FetchResultRowsLimit, LimitRows),
-                    OutputChunkMaxSize,
-                    Deadline));
-            } else {
-                // Operation is ready but no result sets - reply with empty result for non-streaming
-                if (Streaming == EStreamingType::None) {
-                    NJson::TJsonValue jsonResponse;
-                    jsonResponse["version"] = Viewer->GetCapabilityVersion("/viewer/query");
-                    jsonResponse["operation_id"] = OperationId->ToString();
-                    if (!ExecutionId.empty()) {
-                        jsonResponse["execution_id"] = ExecutionId;
-                    }
-                    ReplyWithJsonAndPassAway("OperationResponse", std::move(jsonResponse));
-                }
+                return FetchScriptResults();
             }
-        } else {
-            // Operation not ready yet - reset and continue waiting (will be checked again on next wakeup)
-            GetOperationResponse.reset();
+        } else if (ready) {
+            return FinishFetchResults();
         }
+
+        ScheduleResultMetadataRefresh();
+    }
+
+    void ScheduleResultMetadataRefresh() {
+        Schedule(WakeupPeriod, new TEvents::TEvWakeup(RefreshResultMetadataTag));
+    }
+
+    void FetchScriptResults() {
+        Send(NKqp::MakeKqpProxyID(SelfId().NodeId()),
+            new NKqp::TEvFetchScriptResultsRequest(Database, ExecutionId, GetUserSID(), FetchResultSetIndex, FetchResultRowsOffset,
+                std::min<i64>(FetchResultRowsLimit, LimitRows - TotalRows), OutputChunkMaxSize, Deadline), IEventHandle::FlagTrackDelivery);
     }
 
     void HandleReply(NKqp::TEvFetchScriptResultsResponse::TPtr& ev) {
+        if (ev->Get()->ResultSetNotReady) {
+            return ScheduleResultMetadataRefresh();
+        }
+
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
             return ReplyWithError("Failed to fetch script results");
         }
-        if (ev->Get()->ResultSet && TotalRows < LimitRows) {
-            int rowsAvailable = LimitRows - TotalRows;
-            if (ev->Get()->ResultSet->rows_size() > rowsAvailable) {
-                ev->Get()->ResultSet->mutable_rows()->Truncate(rowsAvailable);
+
+        const int pageRows = ev->Get()->ResultSet ? ev->Get()->ResultSet->rows_size() : 0;
+        const int rows = std::min(pageRows, LimitRows - TotalRows);
+        // A final page can publish truncation even after all its rows have been read.
+        if (ev->Get()->ResultSet && TotalRows < LimitRows && (rows > 0 || !ev->Get()->HasMoreResults)) {
+            if (rows < pageRows) {
+                ev->Get()->ResultSet->mutable_rows()->Truncate(rows);
                 ev->Get()->ResultSet->set_truncated(true);
             }
-            TotalRows += ev->Get()->ResultSet->rows_size();
+
+            TotalRows += rows;
+            FetchResultRowsOffset += rows;
+
             if (Streaming != EStreamingType::None) {
                 StreamJsonResponse(*ev->Get(), FetchResultSetIndex);
             } else {
@@ -1137,37 +1190,19 @@ private:
                 }
                 ResultSets[FetchResultSetIndex].emplace_back() = std::move(*ev->Get()->ResultSet);
             }
-            FetchResultRowsOffset += ev->Get()->ResultSet->rows_size();
         }
-        if (TotalRows < LimitRows) {
-            if (ev->Get()->HasMoreResults) {
-                Register(NKqp::CreateGetScriptExecutionResultActor(
-                    SelfId(),
-                    Database,
-                    ExecutionId,
-                    GetUserSID(),
-                    FetchResultSetIndex,
-                    FetchResultRowsOffset,
-                    std::min<i64>(FetchResultRowsLimit, LimitRows - TotalRows),
-                    OutputChunkMaxSize,
-                    Deadline));
-                return;
-            } else if (FetchResultSetIndex + 1 < FetchResultSets) {
-                ++FetchResultSetIndex;
-                FetchResultRowsOffset = 0;
-                Register(NKqp::CreateGetScriptExecutionResultActor(
-                    SelfId(),
-                    Database,
-                    ExecutionId,
-                    GetUserSID(),
-                    FetchResultSetIndex,
-                    FetchResultRowsOffset,
-                    std::min<i64>(FetchResultRowsLimit, LimitRows - TotalRows),
-                    OutputChunkMaxSize,
-                    Deadline));
-                return;
-            }
+
+        if (!ev->Get()->HasMoreResults) {
+            ++FetchResultSetIndex;
+            FetchResultRowsOffset = 0;
+        } else if (rows == 0) {
+            return ScheduleResultMetadataRefresh();
         }
+
+        ContinueFetchResults();
+    }
+
+    void FinishFetchResults() {
         if (Streaming != EStreamingType::None) {
             FinishStreamAndPassAway();
         } else {
@@ -1213,24 +1248,52 @@ private:
         ReplyWithJsonAndPassAway("Error", std::move(json), error);
     }
 
+    void ReplyAndForgetQuery() {
+        ForgetQuery();
+
+        NJson::TJsonValue json;
+        InitJsonResponse(json);
+        json["status"] = Ydb::StatusIds_StatusCode_Name(Ydb::StatusIds::SUCCESS);
+        json["message"] = "Query is running in background";
+        ReplyWithJsonAndPassAway("QueryForgotten", std::move(json));
+    }
+
+    void ForgetQuery() {
+        QueryForgotten = true;
+    }
+
     void CheckOperationStatus() {
         if (!GetOperationResponse.has_value() || GetOperationResponse->IsDone()) {
-            GetOperationResponse = MakeRequest<NKqp::TEvGetScriptExecutionOperationResponse>(NKqp::MakeKqpProxyID(SelfId().NodeId()), new NKqp::TEvGetScriptExecutionOperation(Database, *OperationId, GetUserSID()));
+            const auto id = OperationId ? *OperationId : NKqp::OperationIdFromExecutionId(ExecutionId);
+            GetOperationResponse = MakeRequest<NKqp::TEvGetScriptExecutionOperationResponse>(NKqp::MakeKqpProxyID(SelfId().NodeId()),
+                new NKqp::TEvGetScriptExecutionOperation(Database, id, GetUserSID()), IEventHandle::FlagTrackDelivery);
         }
     }
 
-    void HandleWakeup() {
+    void HandleWakeup(TEvents::TEvWakeup::TPtr& ev) {
         auto now = TActivationContext::Now();
-        if (Timeout && (now - QueryStartTime > Timeout)) {
+        if (ev->Get()->Tag == RefreshResultMetadataTag) {
+            if (Deadline && now >= Deadline) {
+                return ReplyWithTimeoutError();
+            }
+
+            return CheckOperationStatus();
+        }
+
+        WakeupScheduledAt = TInstant();
+        if (Forget && QueryRequestStartTime && (now - QueryRequestStartTime >= ForgetAfter)) {
+            return ReplyAndForgetQuery();
+        }
+        if (Timeout && (!Forget || !QueryRequestStartTime) && (now - QueryStartTime > Timeout)) {
             return ReplyWithTimeoutError();
         }
-        if (KeepAlive && (now - LastSendTime > KeepAlive)) {
+        if (!Forget && KeepAlive && (now - LastSendTime > KeepAlive)) {
             SendKeepAlive();
         }
-        if (OperationId && (!GetOperationResponse.has_value() || GetOperationResponse->IsDone())) {
+        if (OperationId && !GetOperationResponse.has_value()) {
             CheckOperationStatus();
         }
-        Schedule(WakeupPeriod, new TEvents::TEvWakeup());
+        ScheduleWakeup(GetWakeupPeriod(now), now);
     }
 
 private:
@@ -1421,16 +1484,17 @@ public:
               - name: action
                 in: query
                 type: string
-                enum: [execute-scan, execute-script, execute-query, execute-data, execute-long-query, fetch-long-query, explain-ast, explain-scan, explain-script, explain-query, explain-data, cancel-query]
+                enum: [execute-scan, execute-script, execute-query, execute-query-and-forget, execute-data, execute-long-query, fetch-long-query, explain-ast, explain-scan, explain-script, explain-query, explain-data, cancel-query]
                 required: true
                 description: >
                     execute method:
                       * `execute-query` - execute query (QueryService)
+                      * `execute-query-and-forget` - execute query (QueryService), wait up to forget_after for an immediate response, then leave it running in background; after the query is forgotten, it cannot be cancelled using query_id
                       * `execute-data` - execute data query (DataQuery)
                       * `execute-scan` - execute scan query (ScanQuery)
                       * `execute-script` - execute script query (ScriptingService)
                       * `execute-long-query` - execute long running script query (returns operation_id and execution_id for later fetching results)
-                      * `fetch-long-query` - fetch results from previously executed long query (requires operation_id or execution_id)
+                      * `fetch-long-query` - fetch results using operation_id or execution_id. If both are supplied, they must identify the same script execution.
                       * `explain-query` - explain query (QueryService)
                       * `explain-data` - explain data query (DataQuery)
                       * `explain-scan` - explain scan query (ScanQuery)
@@ -1465,9 +1529,8 @@ public:
                 description: >
                     query syntax:
                       * `yql_v1` - YQL v1 (default)
-                      * `pg` - PostgreSQL compatible
                 type: string
-                enum: [yql_v1, pg]
+                enum: [yql_v1]
                 required: false
               - name: schema
                 in: query
@@ -1501,8 +1564,9 @@ public:
                       * `online-read-only`
                       * `stale-read-only`
                       * `snapshot-read-only`
+                      * `snapshot-read-write`
                 type: string
-                enum: [serializable-read-write, online-read-only, stale-read-only, snapshot-read-only]
+                enum: [serializable-read-write, online-read-only, stale-read-only, snapshot-read-only, snapshot-read-write]
                 required: false
               - name: output_chunk_max_size
                 in: query
@@ -1529,10 +1593,16 @@ public:
                 default: true
               - name: timeout
                 in: query
-                description: timeout in ms
+                description: timeout in ms, for synchronous queries it's 60s by default, for streaming queries it's off by default
                 type: integer
                 required: false
-                default: 60000
+              - name: forget_after
+                in: query
+                description: maximum time in ms to wait for an execute-query-and-forget result before leaving the query running in background
+                type: integer
+                required: false
+                default: 1000
+                maximum: 60000
               - name: ui64
                 in: query
                 description: return ui64 as number to avoid 56-bit js rounding

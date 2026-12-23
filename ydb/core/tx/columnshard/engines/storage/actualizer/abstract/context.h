@@ -19,7 +19,8 @@ private:
 
 public:
     TActualizationContext(const TInstant now)
-        : Now(now) {
+        : Now(now)
+    {
     }
 };
 
@@ -31,12 +32,13 @@ private:
 public:
     TActualizationBuildingContext(const TInstant now, const THashMap<ui64, std::shared_ptr<TPortionInfo>>& portions)
         : Now(now)
-        , Portions(portions) {
+        , Portions(portions)
+    {
     }
 
     const std::shared_ptr<TPortionInfo>& GetPortionVerified(const ui64 portionId) const {
         auto it = Portions.find(portionId);
-        AFL_VERIFY(it != Portions.end());
+        YDB_LOG_VERIFY(it != Portions.end());
         return it->second;
     }
 };
@@ -46,12 +48,12 @@ private:
     YDB_READONLY_DEF(TInstant, Now);
     YDB_ACCESSOR(bool, PortionExclusiveGuarantee, true);
     const THashMap<ui64, std::shared_ptr<TPortionInfo>>& Portions;
+
 public:
     TAddExternalContext(const TInstant now, const THashMap<ui64, std::shared_ptr<TPortionInfo>>& portions)
         : Now(now)
         , Portions(portions)
     {
-
     }
 
     const THashMap<ui64, std::shared_ptr<TPortionInfo>>& GetPortions() const {
@@ -62,6 +64,7 @@ public:
 class TExternalTasksContext {
 private:
     const THashMap<ui64, std::shared_ptr<TPortionInfo>>& Portions;
+
 public:
     const THashMap<ui64, std::shared_ptr<TPortionInfo>>& GetPortions() const {
         return Portions;
@@ -69,14 +72,13 @@ public:
 
     const std::shared_ptr<TPortionInfo>& GetPortionVerified(const ui64 portionId) const {
         auto it = Portions.find(portionId);
-        AFL_VERIFY(it != Portions.end());
+        YDB_LOG_VERIFY(it != Portions.end());
         return it->second;
     }
 
     TExternalTasksContext(const THashMap<ui64, std::shared_ptr<TPortionInfo>>& portions)
         : Portions(portions)
     {
-
     }
 };
 
@@ -84,4 +86,4 @@ class TInternalTasksContext {
 public:
 };
 
-}
+}   // namespace NKikimr::NOlap::NActualizer

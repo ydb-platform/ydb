@@ -33,6 +33,7 @@ public:
     static constexpr bool IsStringView = arrow::has_string_view<T>();
     static_assert(!IsCType || !IsStringView);
     static constexpr bool IsAppropriate = IsCType || IsStringView;
+    static constexpr bool IsValueTypeBorrowed = IsStringView;
     static constexpr bool IsIndexType() {
         return std::is_same_v<arrow::UInt32Type, T> || std::is_same_v<arrow::UInt16Type, T> || std::is_same_v<arrow::UInt8Type, T>;
     }
@@ -233,12 +234,12 @@ TResult SwitchTypeImpl(arrow::Type::type typeId, TFunc&& f) {
 
 template <typename TFunc, bool EnableNull = false>
 bool SwitchType(arrow::Type::type typeId, TFunc&& f) {
-    return SwitchTypeImpl<bool, false, TFunc, EnableNull>(typeId, std::move(f));
+    return SwitchTypeImpl<bool, false, TFunc, EnableNull>(typeId, std::forward<TFunc>(f));
 }
 
 template <typename TFunc>
 bool SwitchTypeWithNull(arrow::Type::type typeId, TFunc&& f) {
-    return SwitchType<TFunc, true>(typeId, std::move(f));
+    return SwitchType<TFunc, true>(typeId, std::forward<TFunc>(f));
 }
 
 template <typename TFunc>

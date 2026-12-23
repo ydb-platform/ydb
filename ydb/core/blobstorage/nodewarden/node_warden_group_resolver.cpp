@@ -1,6 +1,7 @@
 #include "node_warden_impl.h"
 #include <ydb/core/base/nameservice.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
 
 namespace NKikimr::NStorage {
 
@@ -41,13 +42,13 @@ namespace NKikimr::NStorage {
 
     private:
         struct TQueryTimeout {
-            TInstant Expires;
+            TMonotonic Expires;
             ui32 NodeId;
             ui64 Cookie;
         };
 
         struct TNodeTimeout {
-            TInstant Expires;
+            TMonotonic Expires;
             ui32 NodeId;
         };
 
@@ -71,14 +72,18 @@ namespace NKikimr::NStorage {
         {}
 
         void Bootstrap() {
-            STLOG(PRI_INFO, BS_NODE, NW79, "TGroupResolverActor::Bootstrap", (GroupId, GroupId));
-            Become(&TThis::StateWaitStart, GroupResolverStartTimeout, new TEvents::TEvWakeup);
+            YDB_LOG_INFO("TGroupResolverActor::Bootstrap",
+                {"marker", "NW79"},
+                {"groupId", GroupId});
+            Become(&TThis::StateWaitStart, GroupResolverStartTimeout, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
         void StartResolving() {
-            STLOG(PRI_INFO, BS_NODE, NW85, "TGroupResolverActor::StartResolving", (GroupId, GroupId));
+            YDB_LOG_INFO("TGroupResolverActor::StartResolving",
+                {"marker", "NW85"},
+                {"groupId", GroupId});
             Become(&TThis::StateFunc);
 
             if (!Ctx.NodeIds.empty()) { // we already have list of static nodes, so we can process immediately
@@ -87,7 +92,7 @@ namespace NKikimr::NStorage {
                 Ctx.NodeIdsWaitQueue.emplace(SelfId());
             } else { // start new request
                 Ctx.NodeIdsRequestPending = true;
-                Send(GetNameserviceActorId(), new TEvInterconnect::TEvListNodes);
+                Send(GetNameserviceActorId(), NActors::NewEvent<TEvInterconnect::TEvListNodes>());
             }
         }
 
@@ -100,7 +105,7 @@ namespace NKikimr::NStorage {
                 }
             }
             for (TActorId actorId : std::exchange(Ctx.NodeIdsWaitQueue, {})) { // notify waiting actors
-                TActivationContext::Send(new IEventHandle(TEvPrivate::EvNodeIdsObtained, 0, actorId, {}, {}, 0));
+                TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvNodeIdsObtained, 0, actorId, {}, {}, 0));
             }
             HandleNodeIdsObtained();
         }
@@ -122,7 +127,10 @@ namespace NKikimr::NStorage {
 
         bool IssueQuery() {
             auto issueQueryToNode = [this](ui32 nodeId) {
-                STLOG(PRI_DEBUG, BS_NODE, NW80, "TGroupResolverActor::IssueQuery", (GroupId, GroupId), (NodeId, nodeId));
+                YDB_LOG_DEBUG("TGroupResolverActor::IssueQuery",
+                    {"marker", "NW80"},
+                    {"groupId", GroupId},
+                    {"nodeId", nodeId});
 
                 // issue message to target node
                 Send(MakeBlobStorageNodeWardenID(nodeId), new TEvNodeWardenQueryGroupInfo(GroupId),
@@ -134,9 +142,9 @@ namespace NKikimr::NStorage {
                 // register in flight request and push it into timeout queue
                 const ui64 cookie = NextCookie++;
                 QueriesInFlight.emplace(nodeId, cookie);
-                QueryTimeoutQ.push_back(TQueryTimeout{TActivationContext::Now() + QueryTimeout, nodeId, cookie});
+                QueryTimeoutQ.push_back(TQueryTimeout{TActivationContext::Monotonic() + QueryTimeout, nodeId, cookie});
                 if (QueryTimeoutQ.size() == 1) {
-                    Schedule(QueryTimeoutQ.front().Expires, new TEvPrivate::TEvQueryTimeout);
+                    Schedule(QueryTimeoutQ.front().Expires, NActors::NewEvent<TEvPrivate::TEvQueryTimeout>());
                 }
 
                 // remove this node from unprocessed node list
@@ -184,8 +192,11 @@ namespace NKikimr::NStorage {
         void Handle(TEvNodeWardenGroupInfo::TPtr ev) {
             const ui32 nodeId = ev->Cookie;
             const auto& record = ev->Get()->Record;
-            STLOG(PRI_DEBUG, BS_NODE, NW84, "TGroupResolverActor::TEvNodeWardenGroupInfo", (GroupId, GroupId),
-                (NodeId, nodeId), (Msg, ev->Get()->ToString()));
+            YDB_LOG_DEBUG("TGroupResolverActor::TEvNodeWardenGroupInfo",
+                {"marker", "NW84"},
+                {"groupId", GroupId},
+                {"nodeId", nodeId},
+                {"msg", ev->Get()->ToString()});
 
             // remove group<->node mapping for selected node and clear started groups vector
             auto& nodeInfo = Ctx.NodeInfo[nodeId];
@@ -214,7 +225,7 @@ namespace NKikimr::NStorage {
         }
 
         void HandleQueryTimeout() {
-            const TInstant now = TActivationContext::Now();
+            const TMonotonic now = TActivationContext::Monotonic();
             std::deque<TQueryTimeout>::iterator it;
             for (it = QueryTimeoutQ.begin(); it != QueryTimeoutQ.end() && it->Expires <= now; ++it) {
                 if (const auto inflightIt = QueriesInFlight.find(it->NodeId); inflightIt != QueriesInFlight.end() &&
@@ -224,7 +235,7 @@ namespace NKikimr::NStorage {
             }
             QueryTimeoutQ.erase(QueryTimeoutQ.begin(), it);
             if (!QueryTimeoutQ.empty()) {
-                Schedule(QueryTimeoutQ.front().Expires, new TEvPrivate::TEvQueryTimeout);
+                Schedule(QueryTimeoutQ.front().Expires, NActors::NewEvent<TEvPrivate::TEvQueryTimeout>());
             }
             IssueQueriesAndCheckIfDone();
         }
@@ -240,14 +251,15 @@ namespace NKikimr::NStorage {
             }
             if (result) {
                 TIntrusivePtr<TBlobStorageGroupInfo> info = TBlobStorageGroupInfo::Parse(*result, nullptr, nullptr);
-                TBlobStorageGroupInfo::TGroupVDisks received(&info->GetTopology());
+                const auto& topology = info->GetTopology();
+                TBlobStorageGroupInfo::TGroupVDisks received(&topology);
                 for (ui32 i = 0; i < info->GetTotalVDisksNum(); ++i) {
                     const TActorId& actorId = info->GetActorId(i);
                     if (GroupInfoReceived.count(actorId.NodeId())) {
-                        received |= {&info->GetTopology(), info->GetVDiskId(i)};
+                        received |= {&topology, info->GetVDiskId(i)};
                     }
                 }
-                if (!info->GetQuorumChecker().CheckQuorumForGroup(received)) {
+                if (!TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(received)) {
                     result = nullptr;
                 }
             }
@@ -256,9 +268,11 @@ namespace NKikimr::NStorage {
 
         void ProcessResultAndFinish() {
             if (auto *result = GetResultingGroupInfo()) {
-                STLOG(PRI_INFO, BS_NODE, NW86, "TGroupResolverActor::ProcessResultAndFinish", (GroupId, GroupId),
-                    (Result, *result));
-                Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvBlobStorage::TEvUpdateGroupInfo(TGroupId::FromValue(GroupId),
+                YDB_LOG_INFO("TGroupResolverActor::ProcessResultAndFinish",
+                    {"marker", "NW86"},
+                    {"groupId", GroupId},
+                    {"result", *result});
+                Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvBlobStorage::TEvUpdateGroupInfo>(TGroupId::FromValue(GroupId),
                     result->GetGroupGeneration(), *result));
                 PassAway();
             } else { // restart from the beginning
@@ -267,9 +281,11 @@ namespace NKikimr::NStorage {
         }
 
         void PassAway() {
-            STLOG(PRI_INFO, BS_NODE, NW81, "TGroupResolverActor::PassAway", (GroupId, GroupId));
+            YDB_LOG_INFO("TGroupResolverActor::PassAway",
+                {"marker", "NW81"},
+                {"groupId", GroupId});
             for (ui32 nodeId : SubscribedNodes) {
-                Send(TActivationContext::InterconnectProxy(nodeId), new TEvents::TEvUnsubscribe);
+                Send(TActivationContext::InterconnectProxy(nodeId), NActors::NewEvent<TEvents::TEvUnsubscribe>());
             }
             TActorBootstrapped::PassAway();
         }
@@ -277,30 +293,34 @@ namespace NKikimr::NStorage {
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
         void Handle(TEvInterconnect::TEvNodeConnected::TPtr ev) {
-            STLOG(PRI_DEBUG, BS_NODE, NW82, "TGroupResolverActor::TEvNodeConnected", (GroupId, GroupId),
-                (NodeId, ev->Get()->NodeId));
+            YDB_LOG_DEBUG("TGroupResolverActor::TEvNodeConnected",
+                {"marker", "NW82"},
+                {"groupId", GroupId},
+                {"nodeId", ev->Get()->NodeId});
         }
 
         void Handle(TEvInterconnect::TEvNodeDisconnected::TPtr ev) {
             const ui32 nodeId = ev->Get()->NodeId;
-            STLOG(PRI_DEBUG, BS_NODE, NW83, "TGroupResolverActor::TEvNodeDisconnected", (GroupId, GroupId),
-                (NodeId, ev->Get()->NodeId));
+            YDB_LOG_DEBUG("TGroupResolverActor::TEvNodeDisconnected",
+                {"marker", "NW83"},
+                {"groupId", GroupId},
+                {"nodeId", ev->Get()->NodeId});
             QueriesInFlight.erase(nodeId);
-            NodeTimeoutQ.push_back(TNodeTimeout{TActivationContext::Now() + NodeTimeout, nodeId});
+            NodeTimeoutQ.push_back(TNodeTimeout{TActivationContext::Monotonic() + NodeTimeout, nodeId});
             if (NodeTimeoutQ.size() == 1) {
-                Schedule(NodeTimeoutQ.front().Expires, new TEvPrivate::TEvNodeTimeout);
+                Schedule(NodeTimeoutQ.front().Expires, NActors::NewEvent<TEvPrivate::TEvNodeTimeout>());
             }
         }
 
         void HandleNodeTimeout() {
-            const TInstant now = TActivationContext::Now();
+            const TMonotonic now = TActivationContext::Monotonic();
             std::deque<TNodeTimeout>::iterator it;
             for (it = NodeTimeoutQ.begin(); it != NodeTimeoutQ.end() && it->Expires <= now; ++it) {
                 NodeIdsUnprocessed.insert(it->NodeId); // try processing for this node
             }
             NodeTimeoutQ.erase(NodeTimeoutQ.begin(), it);
             if (!NodeTimeoutQ.empty()) {
-                Schedule(NodeTimeoutQ.front().Expires, new TEvPrivate::TEvNodeTimeout);
+                Schedule(NodeTimeoutQ.front().Expires, NActors::NewEvent<TEvPrivate::TEvNodeTimeout>());
             }
             IssueQueriesAndCheckIfDone();
         }

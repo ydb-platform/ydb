@@ -14,11 +14,38 @@ namespace {
 
 const ui32 CHUNK_SIZE_PLACEMENT = 0xCCCCCCCC;
 
+static_assert(LOGICAL_MESSAGE_COUNT_BITS + MESSAGE_METADATA_RESERVED_BITS == 32);
+
+ui32 PackMessageMetadata(const TClientBlob& blob) {
+    YDB_LOG_ENSURE(blob.LogicalMessageCount >= 1 && blob.LogicalMessageCount <= MAX_LOGICAL_MESSAGE_COUNT,
+        {"logicalMessageCount", blob.LogicalMessageCount});
+    return (blob.LogicalMessageCount << MESSAGE_METADATA_RESERVED_BITS) | (blob.IsBatch ? 1 : 0);
+}
+
+std::pair<ui32, bool> UnpackMessageMetadata(ui32 metadata) {
+    ui32 logicalMessageCount = metadata >> MESSAGE_METADATA_RESERVED_BITS;
+    bool isBatch = metadata & 1;
+    return {logicalMessageCount == 0 ? 1 : logicalMessageCount, isBatch};
+}
+
+
+ui32 GetBatchClientBlobCount(const NKikimrPQ::TBatchHeader& header) {
+    if (header.HasClientBlobCount()) {
+        return header.GetClientBlobCount();
+    }
+    return header.GetCount() + header.GetInternalPartsCount();
+}
+
 NScheme::TDataRef GetChunk(const char*& data, const char *end)
 {
+    YDB_LOG_ENSURE(data <= end);
+    YDB_LOG_ENSURE(static_cast<size_t>(end - data) >= sizeof(ui32));
+
     ui32 size = ReadUnaligned<ui32>(data);
-    data += sizeof(ui32) + size;
-    AFL_ENSURE(data <= end);
+    data += sizeof(ui32);
+    YDB_LOG_ENSURE(static_cast<size_t>(end - data) >= size);
+
+    data += size;
     return NScheme::TDataRef(data - size, size);
 }
 
@@ -32,7 +59,7 @@ TAutoPtr<NScheme::IChunkCoder> MakeChunk(TBuffer& output)
 void WriteActualChunkSize(TBuffer& output, ui32 sizeOffset)
 {
     ui32 currSize = output.size();
-    AFL_ENSURE(currSize >= sizeOffset + sizeof(ui32));
+    YDB_LOG_ENSURE(currSize >= sizeOffset + sizeof(ui32));
     ui32 size = currSize - sizeOffset - sizeof(ui32);
 
     Y_DEBUG_ABORT_UNLESS(ReadUnaligned<ui32>(output.data() + sizeOffset) == CHUNK_SIZE_PLACEMENT);
@@ -56,6 +83,7 @@ TMessageFlags InitFlags(const TClientBlob& blob) {
     flags.F.HasPartData = !blob.PartData.Empty();
     flags.F.HasUncompressedSize = blob.UncompressedSize != 0;
     flags.F.HasKinesisData = !blob.PartitionKey.empty();
+    flags.F.HasBatchInfo = blob.LogicalMessageCount != 1 || blob.IsBatch;
     return flags;
 }
 
@@ -71,6 +99,9 @@ ui32 BlobSize(const TClientBlob& blob) {
     }
     size += sizeof(ui64) /* WriteTimestamp */ + sizeof(ui64) /* CreateTimestamp */;
     if (flags.F.HasUncompressedSize) {
+        size += sizeof(ui32);
+    }
+    if (flags.F.HasBatchInfo) {
         size += sizeof(ui32);
     }
     size += sizeof(ui16) + blob.SourceId.size();
@@ -108,6 +139,7 @@ void TBatchSerializer<NKikimrPQ::TBatchHeader::ECompressed>::Pack() {
     Batch.PackedData.Clear();
     bool hasUncompressed = false;
     bool hasKinesis = false;
+    bool hasBatchInfo = false;
     for (ui32 i = 0; i < Batch.Blobs.size(); ++i) {
         if (Batch.Blobs[i].UncompressedSize > 0)
             hasUncompressed = true;
@@ -115,21 +147,32 @@ void TBatchSerializer<NKikimrPQ::TBatchHeader::ECompressed>::Pack() {
         if (!Batch.Blobs[i].PartitionKey.empty() || !Batch.Blobs[i].ExplicitHashKey.empty()) {
             hasKinesis = true;
         }
+
+        if (Batch.Blobs[i].LogicalMessageCount != 1 || Batch.Blobs[i].IsBatch) {
+            hasBatchInfo = true;
+        }
     }
 
     Batch.Header.SetFormat(NKikimrPQ::TBatchHeader::ECompressed);
     Batch.Header.SetHasKinesis(hasKinesis);
-    ui32 totalCount = Batch.Blobs.size();
-    AFL_ENSURE(totalCount == Batch.Header.GetCount() + Batch.Header.GetInternalPartsCount());
-    ui32 cnt = 0;
+    const ui32 totalBlobs = Batch.Blobs.size();
+    ui32 offsetSpan = 0;
+    ui32 lastPartCount = 0;
     THashMap<TStringBuf, ui32> reorderMap;
     for (ui32 i = 0; i < Batch.Blobs.size(); ++i) {
         if (Batch.Blobs[i].IsLastPart()) {
-            ++cnt;
+            ++lastPartCount;
+            offsetSpan += Batch.Blobs[i].LogicalMessageCount;
         }
         ++reorderMap[TStringBuf(Batch.Blobs[i].SourceId)];
     }
-    AFL_ENSURE(cnt == Batch.Header.GetCount());
+    YDB_LOG_ENSURE(offsetSpan == Batch.Header.GetCount());
+    YDB_LOG_ENSURE(lastPartCount + Batch.Header.GetInternalPartsCount() == totalBlobs);
+    if (totalBlobs != Batch.Header.GetCount() + Batch.Header.GetInternalPartsCount()) {
+        Batch.Header.SetClientBlobCount(totalBlobs);
+    } else {
+        Batch.Header.ClearClientBlobCount();
+    }
     TVector<ui32> start(reorderMap.size(), 0);
     TVector<ui32> pos(Batch.Blobs.size(), 0);
     ui32 sum = 0;
@@ -265,11 +308,22 @@ void TBatchSerializer<NKikimrPQ::TBatchHeader::ECompressed>::Pack() {
     }
 
     //output Uncompressed
-    if (hasUncompressed) {
+    if (hasUncompressed || hasBatchInfo) {
         ui32 sizeOffset = WriteTemporaryChunkSize(Batch.PackedData);
         auto chunk = MakeChunk<NScheme::TVarIntCodec<ui32, false>>(Batch.PackedData);
         for (ui32 i = 0; i < Batch.Blobs.size(); ++i) {
             chunk->AddData((const char*)&Batch.Blobs[i].UncompressedSize, sizeof(ui32));
+        }
+        chunk->Seal();
+        WriteActualChunkSize(Batch.PackedData, sizeOffset);
+    }
+
+    if (hasBatchInfo) {
+        ui32 sizeOffset = WriteTemporaryChunkSize(Batch.PackedData);
+        auto chunk = MakeChunk<NScheme::TVarIntCodec<ui32, false>>(Batch.PackedData);
+        for (ui32 i = 0; i < Batch.Blobs.size(); ++i) {
+            ui32 messageMetadata = PackMessageMetadata(Batch.Blobs[i]);
+            chunk->AddData((const char*)&messageMetadata, sizeof(ui32));
         }
         chunk->Seal();
         WriteActualChunkSize(Batch.PackedData, sizeOffset);
@@ -280,10 +334,17 @@ void TBatchSerializer<NKikimrPQ::TBatchHeader::ECompressed>::Pack() {
 
 template<>
 void TBatchDeserializer<NKikimrPQ::TBatchHeader::ECompressed>::Unpack(TVector<TClientBlob>* blobs) const {
-    AFL_ENSURE(Batch.Header.GetFormat() == NKikimrPQ::TBatchHeader::ECompressed);
-    AFL_ENSURE(Batch.PackedData.size());
+    YDB_LOG_ENSURE(Batch.Header.GetFormat() == NKikimrPQ::TBatchHeader::ECompressed);
+    YDB_LOG_ENSURE(Batch.PackedData.size());
 
-    ui32 totalBlobs = Batch.Header.GetCount() + Batch.Header.GetInternalPartsCount();
+    ui32 totalBlobs = GetBatchClientBlobCount(Batch.Header);
+    // The compressed Data chunk stores one ui32 cumulative offset per client
+    // blob, so the payload of any well-formed batch is at least
+    // totalBlobs * sizeof(ui32) bytes.
+    YDB_LOG_ENSURE(static_cast<ui64>(totalBlobs) * sizeof(ui32) <= Batch.PackedData.size(),
+        {"description", "Batch header blob count is inconsistent with the payload size"},
+        {"totalBlobs", totalBlobs},
+        {"payloadSize", Batch.PackedData.size()});
     ui32 partsSize = 0;
     TVector<ui32> end;
     TVector<ui32> pos;
@@ -299,13 +360,21 @@ void TBatchDeserializer<NKikimrPQ::TBatchHeader::ECompressed>::Unpack(TVector<TC
         auto chunk = NScheme::IChunkDecoder::ReadChunk(GetChunk(data, dataEnd), &ui32Codecs);
         auto iter = chunk->MakeIterator();
         for (ui32 i = 0; i < totalBlobs; ++i) {
-            pos.push_back(ReadUnaligned<ui32>(iter->Next().Data()));
+            ui32 blobPos = ReadUnaligned<ui32>(iter->Next().Data());
+            YDB_LOG_ENSURE(blobPos < totalBlobs);
+            pos.push_back(blobPos);
         }
         sourceIdCount = ReadUnaligned<ui32>(iter->Next().Data());
+        YDB_LOG_ENSURE(sourceIdCount > 0 || totalBlobs == 0);
+        YDB_LOG_ENSURE(sourceIdCount <= totalBlobs);
         end.reserve(sourceIdCount);
         for (ui32 i = 0; i < sourceIdCount; ++i) {
-            end.push_back(ReadUnaligned<ui32>(iter->Next().Data()));
+            ui32 sourceIdEnd = ReadUnaligned<ui32>(iter->Next().Data());
+            YDB_LOG_ENSURE(sourceIdEnd <= totalBlobs);
+            YDB_LOG_ENSURE(end.empty() || end.back() < sourceIdEnd);
+            end.push_back(sourceIdEnd);
         }
+        YDB_LOG_ENSURE(end.empty() || end.back() == totalBlobs);
     }
 
     sourceIds.reserve(sourceIdCount);
@@ -318,6 +387,7 @@ void TBatchDeserializer<NKikimrPQ::TBatchHeader::ECompressed>::Unpack(TVector<TC
             sourceIds.emplace_back(ref.Data(), ref.Size());
         }
     }
+    YDB_LOG_ENSURE(sourceIds.size() == end.size());
     TVector<ui64> seqNo;
     seqNo.reserve(totalBlobs);
 
@@ -348,6 +418,10 @@ void TBatchDeserializer<NKikimrPQ::TBatchHeader::ECompressed>::Unpack(TVector<TC
         auto chunk = NScheme::IChunkDecoder::ReadChunk(GetChunk(data, dataEnd), &ui32Codecs);
         auto iter = chunk->MakeIterator();
         partsSize = ReadUnaligned<ui32>(iter->Next().Data());
+        YDB_LOG_ENSURE(partsSize <= totalBlobs,
+            {"description", "Batch part data count is inconsistent with the blob count"},
+            {"partsSize", partsSize},
+            {"totalBlobs", totalBlobs});
         partData.reserve(partsSize);
         for (ui32 i = 0; i < partsSize; ++i) {
             ui32 ps = ReadUnaligned<ui32>(iter->Next().Data());
@@ -424,11 +498,29 @@ void TBatchDeserializer<NKikimrPQ::TBatchHeader::ECompressed>::Unpack(TVector<TC
         uncompressedSize.resize(totalBlobs); //fill with zero-s
     }
 
-    AFL_ENSURE(data == dataEnd);
+    TVector<ui32> logicalMessageCounts;
+    TVector<bool> isBatches;
+    logicalMessageCounts.reserve(totalBlobs);
+    isBatches.reserve(totalBlobs);
+    if (data < dataEnd) {
+        auto chunk = NScheme::IChunkDecoder::ReadChunk(GetChunk(data, dataEnd), &ui32Codecs);
+        auto iter = chunk->MakeIterator();
+        for (ui32 i = 0; i < totalBlobs; ++i) {
+            auto [logicalMessageCount, isBatch] = UnpackMessageMetadata(ReadUnaligned<ui32>(iter->Next().Data()));
+            logicalMessageCounts.push_back(logicalMessageCount);
+            isBatches.push_back(isBatch);
+        }
+    } else {
+        logicalMessageCounts.resize(totalBlobs, 1);
+        isBatches.resize(totalBlobs, false);
+    }
+
+    YDB_LOG_ENSURE(data == dataEnd);
 
     blobs->resize(totalBlobs);
     ui32 currentSID = 0;
     for (ui32 i = 0; i < totalBlobs; ++i) {
+        YDB_LOG_ENSURE(currentSID < end.size());
         TMaybe<TPartData> pd;
         if (auto it = partData.find(pos[i]); it != partData.end()) {
             pd = it->second;
@@ -452,10 +544,14 @@ void TBatchDeserializer<NKikimrPQ::TBatchHeader::ECompressed>::Unpack(TVector<TC
         processedBlob.PartitionKey = std::move(partitionKey[i]);
         processedBlob.ExplicitHashKey = std::move(explicitHash[i]);
 
+        processedBlob.LogicalMessageCount = logicalMessageCounts[pos[i]];
+        processedBlob.IsBatch = isBatches[pos[i]];
+
         if (lastPart) {
             ++currentSID;
         }
     }
+    YDB_LOG_ENSURE(currentSID == sourceIds.size());
 }
 
 template<>
@@ -470,16 +566,17 @@ void TBatchSerializer<NKikimrPQ::TBatchHeader::EUncompressed>::Pack() {
 
 template<>
 void TBatchDeserializer<NKikimrPQ::TBatchHeader::EUncompressed>::Unpack(TVector<TClientBlob>* blobs) const {
-    AFL_ENSURE(Batch.Header.GetFormat() == NKikimrPQ::TBatchHeader::EUncompressed);
-    AFL_ENSURE(Batch.PackedData.size());
+    YDB_LOG_ENSURE(Batch.Header.GetFormat() == NKikimrPQ::TBatchHeader::EUncompressed);
+    YDB_LOG_ENSURE(Batch.PackedData.size());
     ui32 shift = 0;
 
-    for (ui32 i = 0; i < Batch.GetCount() + Batch.GetInternalPartsCount(); ++i) {
-        AFL_ENSURE(shift < Batch.PackedData.size());
+    const ui32 totalBlobs = GetBatchClientBlobCount(Batch.Header);
+    for (ui32 i = 0; i < totalBlobs; ++i) {
+        YDB_LOG_ENSURE(shift < Batch.PackedData.size());
         blobs->push_back(DeserializeClientBlob(Batch.PackedData.data() + shift, Batch.PackedData.size() - shift));
         shift += ReadUnaligned<ui32>(Batch.PackedData.data() + shift);
     }
-    AFL_ENSURE(shift == Batch.PackedData.size());
+    YDB_LOG_ENSURE(shift == Batch.PackedData.size());
 }
 
 } // namespace
@@ -498,13 +595,13 @@ ui32 TClientBlob::GetSerializedSize() const {
 //
 
 void TBatch::SerializeTo(TString& res) const{
-    AFL_ENSURE(Packed);
+    YDB_LOG_ENSURE(Packed);
 
     ui16 sz = Header.ByteSize();
     res.append((const char*)&sz, sizeof(ui16));
 
     bool rs = Header.AppendToString(&res);
-    AFL_ENSURE(rs);
+    YDB_LOG_ENSURE(rs);
 
     res.append(PackedData.data(), PackedData.size());
 }
@@ -528,16 +625,16 @@ void TBatch::Pack() {
     TVector<TClientBlob> tmp;
     Blobs.swap(tmp);
     InternalPartsPos.resize(0);
-    AFL_ENSURE(GetPackedSize() <= GetUnpackedSize() + GetMaxHeaderSize()); //be sure that PackedSize is not bigger than packed size for packing type 0
+    YDB_LOG_ENSURE(GetPackedSize() <= GetUnpackedSize() + GetMaxHeaderSize()); //be sure that PackedSize is not bigger than packed size for packing type 0
 }
 
 void TBatch::Unpack() {
     if (!Packed)
         return;
     Packed = false;
-    AFL_ENSURE(Blobs.empty());
+    YDB_LOG_ENSURE(Blobs.empty());
     UnpackTo(&Blobs);
-    AFL_ENSURE(InternalPartsPos.empty());
+    YDB_LOG_ENSURE(InternalPartsPos.empty());
     for (ui32 i = 0; i < Blobs.size(); ++i) {
         auto& b = Blobs[i];
         if (!b.IsLastPart()) {
@@ -545,15 +642,17 @@ void TBatch::Unpack() {
         }
         EndWriteTimestamp = std::max(EndWriteTimestamp, b.WriteTimestamp);
     }
-    AFL_ENSURE(InternalPartsPos.size() == GetInternalPartsCount());
+    YDB_LOG_ENSURE(InternalPartsPos.size() == GetInternalPartsCount());
 
-    PackedData.Clear();
+    TBuffer().Swap(PackedData);
 }
 
 void TBatch::UnpackTo(TVector<TClientBlob> *blobs) const
 {
-    AFL_ENSURE(PackedData.size());
+    YDB_LOG_ENSURE(PackedData.size());
     auto type = Header.GetFormat();
+    // The uncompressed decoder appends, while the compressed decoder fills from index zero.
+    const size_t firstBlob = type == NKikimrPQ::TBatchHeader::EUncompressed ? blobs->size() : 0;
     switch (type) {
         case NKikimrPQ::TBatchHeader::EUncompressed:
             TBatchDeserializer<NKikimrPQ::TBatchHeader::EUncompressed>(*this).Unpack(blobs);
@@ -562,8 +661,19 @@ void TBatch::UnpackTo(TVector<TClientBlob> *blobs) const
             TBatchDeserializer<NKikimrPQ::TBatchHeader::ECompressed>(*this).Unpack(blobs);
             break;
         default:
-            Y_ABORT("uknown type");
+            YDB_LOG_ENSURE(false,
+                {"reason", "unknown type"},
+                {"format", static_cast<int>(type)});
     };
+
+    ui64 offsetFromBatchStart = 0;
+    for (size_t i = firstBlob; i < blobs->size(); ++i) {
+        auto& blob = (*blobs)[i];
+        blob.OffsetFromBatchStart = offsetFromBatchStart;
+        if (blob.IsLastPart()) {
+            offsetFromBatchStart += blob.LogicalMessageCount;
+        }
+    }
 }
 
 void Serialize(const TClientBlob& blob, TBuffer& res) {
@@ -596,6 +706,11 @@ void Serialize(const TClientBlob& blob, TBuffer& res) {
                        blob.ExplicitHashKey.size());
     }
 
+    if (flags.F.HasBatchInfo) {
+        ui32 messageMetadata = PackMessageMetadata(blob);
+        res.Append((const char*)&messageMetadata, sizeof(ui32));
+    }
+
     ui64 writeTimestampMs = blob.WriteTimestamp.MilliSeconds();
     res.Append((const char*)&writeTimestampMs, sizeof(ui64));
 
@@ -611,24 +726,33 @@ void Serialize(const TClientBlob& blob, TBuffer& res) {
     res.Append(blob.SourceId.data(), blob.SourceId.size());
     res.Append(blob.Data.data(), blob.Data.size());
 
-    AFL_ENSURE(res.Size() == expectedSize);
+    YDB_LOG_ENSURE(res.Size() == expectedSize);
 }
 
 TClientBlob DeserializeClientBlob(const char *data, ui32 size) {
-    AFL_ENSURE(size > TClientBlob::OVERHEAD);
+    YDB_LOG_ENSURE(size > TClientBlob::OVERHEAD);
     ui32 totalSize = ReadUnaligned<ui32>(data);
-    AFL_ENSURE(size >= totalSize);
+    YDB_LOG_ENSURE(size >= totalSize);
+    YDB_LOG_ENSURE(totalSize >= sizeof(ui32));
     const char *end = data + totalSize;
     data += sizeof(ui32);
 
+    auto ensureRemaining = [&] (size_t length) {
+        YDB_LOG_ENSURE(data <= end);
+        YDB_LOG_ENSURE(length <= static_cast<size_t>(end - data));
+    };
+
+    ensureRemaining(sizeof(ui64));
     ui64 seqNo = ReadUnaligned<ui64>(data);
     data += sizeof(ui64);
 
+    ensureRemaining(sizeof(ui8));
     TMessageFlags flags(ReadUnaligned<ui8>(data));
     ++data;
 
     TMaybe<TPartData> partData;
     if (flags.F.HasPartData) {
+            ensureRemaining(sizeof(ui16) + sizeof(ui16) + sizeof(ui32));
             ui16 partNo = ReadUnaligned<ui16>(data);
             data += sizeof(ui16);
             ui16 totalParts = ReadUnaligned<ui16>(data);
@@ -641,36 +765,53 @@ TClientBlob DeserializeClientBlob(const char *data, ui32 size) {
     TString partitionKey;
     TString explicitHashKey;
     if (flags.F.HasKinesisData) {
+            ensureRemaining(sizeof(ui8));
             ui8 keySize = ReadUnaligned<ui8>(data);
             data += sizeof(ui8);
-            partitionKey = TString(data, keySize == 0 ? 256 : keySize);
-            data += partitionKey.size();
+            const size_t partitionKeySize = keySize == 0 ? 256 : keySize;
+            ensureRemaining(partitionKeySize);
+            partitionKey = TString(data, partitionKeySize);
+            data += partitionKeySize;
+
+            ensureRemaining(sizeof(ui8));
             keySize = ReadUnaligned<ui8>(data);
             data += sizeof(ui8);
+            ensureRemaining(keySize);
             explicitHashKey = TString(data, keySize);
-            data += explicitHashKey.size();
+            data += keySize;
+    }
+
+    ui32 logicalMessageCount = 1;
+    bool isBatch = false;
+    if (flags.F.HasBatchInfo) {
+        ensureRemaining(sizeof(ui32));
+        std::tie(logicalMessageCount, isBatch) = UnpackMessageMetadata(ReadUnaligned<ui32>(data));
+        data += sizeof(ui32);
     }
 
     TInstant writeTimestamp;
     if (flags.F.HasWriteTimestamp) {
+            ensureRemaining(sizeof(ui64));
             writeTimestamp = TInstant::MilliSeconds(ReadUnaligned<ui64>(data));
             data += sizeof(ui64);
     }
     TInstant createTimestamp;
     if (flags.F.HasCreateTimestamp) {
+            ensureRemaining(sizeof(ui64));
             createTimestamp = TInstant::MilliSeconds(ReadUnaligned<ui64>(data));
             data += sizeof(ui64);
     }
     ui32 uncompressedSize = 0;
     if (flags.F.HasUncompressedSize) {
+            ensureRemaining(sizeof(ui32));
             uncompressedSize = ReadUnaligned<ui32>(data);
             data += sizeof(ui32);
     }
 
-    AFL_ENSURE(data < end);
+    ensureRemaining(sizeof(ui16));
     ui16 sz = ReadUnaligned<ui16>(data);
     data += sizeof(ui16);
-    AFL_ENSURE(data + sz <= end);
+    ensureRemaining(sz);
     TString sourceId(data, sz);
     data += sz;
 
@@ -678,6 +819,6 @@ TClientBlob DeserializeClientBlob(const char *data, ui32 size) {
 
     return TClientBlob(std::move(sourceId), seqNo, std::move(dt), partData,
                        writeTimestamp, createTimestamp, uncompressedSize,
-                       std::move(partitionKey), std::move(explicitHashKey));
+                       std::move(partitionKey), std::move(explicitHashKey), logicalMessageCount, isBatch);
 }
 } //NKikimr :: NPQ

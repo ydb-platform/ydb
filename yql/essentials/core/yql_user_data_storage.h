@@ -12,12 +12,13 @@
 
 namespace NYql {
 
-class TUserDataStorage : public TThrRefBase {
-public:
-    typedef TIntrusivePtr<TUserDataStorage> TPtr;
+struct TProjectSettings;
 
+class TUserDataStorage: public TThrRefBase {
 public:
-    TUserDataStorage(TFileStoragePtr fileStorage, TUserDataTable data, IUdfResolver::TPtr udfResolver, TUdfIndex::TPtr udfIndex);
+    using TPtr = TIntrusivePtr<TUserDataStorage>;
+
+    TUserDataStorage(TFileStoragePtr fileStorage, TUserDataTable data, IUdfResolver::TPtr udfResolver, TUdfIndex::TPtr udfIndex, TUserDataTable projectData = {});
     void SetTokenResolver(TTokenResolver tokenResolver);
     void SetUrlPreprocessor(IUrlPreprocessing::TPtr urlPreprocessing);
     void SetUserDataTable(TUserDataTable data);
@@ -26,8 +27,10 @@ public:
     void AddUserDataBlock(const TUserDataKey& key, const TUserDataBlock& block);
 
     bool ContainsUserDataBlock(const TStringBuf& name) const;
-    bool ContainsUserDataBlock(const TUserDataKey& key) const;
+    bool ContainsUserDataBlock(const TUserDataKey& key, bool includeProjectData = true) const;
     TUserDataBlock& GetUserDataBlock(const TUserDataKey& key);
+    const TUserDataBlock& GetUserDataBlock(const TUserDataKey& key) const;
+    TUserDataBlock GetUserDataBlockForDownload(const TUserDataKey& key) const;
     TUserDataBlock* FindUserDataBlock(const TStringBuf& name);
     const TUserDataBlock* FindUserDataBlock(const TUserDataKey& key) const;
     TUserDataBlock* FindUserDataBlock(const TUserDataKey& key);
@@ -39,11 +42,11 @@ public:
     static TUserDataBlock* FindUserDataBlock(TUserDataTable& userData, const TUserDataKey& key);
 
     bool ContainsUserDataFolder(const TStringBuf& name) const;
-    TMaybe<std::map<TUserDataKey, const TUserDataBlock*>> FindUserDataFolder(const TStringBuf& name, ui32 maxFileCount = ~0u) const;
-    static TMaybe<std::map<TUserDataKey, const TUserDataBlock*>> FindUserDataFolder(const TUserDataTable& userData, const TStringBuf& name, ui32 maxFileCount = ~0u);
+    TMaybe<std::map<TUserDataKey, const TUserDataBlock*>> FindUserDataFolder(const TStringBuf& name, ui32 maxFileCount = ~0U) const;
+    static TMaybe<std::map<TUserDataKey, const TUserDataBlock*>> FindUserDataFolder(const TUserDataTable& userData, const TStringBuf& name, ui32 maxFileCount = ~0U, const TUserDataTable* projectData = nullptr);
 
     void FillUserDataUrls();
-    std::map<TString, const TUserDataBlock*> GetDirectoryContent(const TStringBuf& path, ui32 maxFileCount = ~0u) const;
+    std::map<TString, const TUserDataBlock*> GetDirectoryContent(const TStringBuf& path, ui32 maxFileCount = ~0U) const;
     static TString MakeFullName(const TStringBuf& name);
     static TString MakeFolderName(const TStringBuf& name);
     static TUserDataKey ComposeUserDataKey(const TStringBuf& name);
@@ -69,22 +72,24 @@ public:
     NThreading::TFuture<std::function<TUserDataBlock()>> FreezeAsync(const TUserDataKey& key);
 
 private:
-    void TryFillUserDataUrl(TUserDataBlock& block) const;
+    void TryFillUserDataUrl(const TUserDataKey& key, TUserDataBlock& block);
     TUserDataBlock& RegisterLink(const TUserDataKey& key, TFileLinkPtr link);
 
-private:
     THoldingFileStorage FileStorage_;
     TUserDataTable UserData_;
+    TUserDataTable ProjectData_;
     IUdfResolver::TPtr UdfResolver_;
     TUdfIndex::TPtr UdfIndex_;
     TTokenResolver TokenResolver_;
     IUrlPreprocessing::TPtr UrlPreprocessing_;
+    THashMap<TUserDataKey, TString, TUserDataKey::THash, TUserDataKey::TEqualTo> UrlAliases_;
 
     THashSet<TUserDataKey, TUserDataKey::THash, TUserDataKey::TEqualTo> ScannedUdfs_;
     std::function<void(const TUserDataBlock& block)> ScanUdfStrategy_;
 };
 
 const TString& GetDefaultFilePrefix();
+TUserDataTable ProjectFilesToUserDataTable(const TProjectSettings& settings);
 void FillUserDataTableFromFileSystem(const NYqlMountConfig::TMountConfig& mount, TUserDataTable& userData);
 
 /*

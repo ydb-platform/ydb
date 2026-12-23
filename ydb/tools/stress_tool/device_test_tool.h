@@ -3,9 +3,11 @@
 #include "defs.h"
 
 #include <ydb/core/base/blobstorage.h>
+#include <ydb/core/blobstorage/ddisk/ddisk_config.h>
 #include <ydb/core/blobstorage/lwtrace_probes/blobstorage_probes.h>
 #include <ydb/library/pdisk_io/sector_map.h>
 #include <ydb/tools/stress_tool/proto/device_perf_test.pb.h>
+#include <ydb/library/actors/core/log_iface.h>
 #include <ydb/library/actors/core/probes.h>
 
 #include <library/cpp/json/writer/json.h>
@@ -65,6 +67,7 @@ public:
     virtual void AddSpeedAndIops(const TSpeedAndIops& data) = 0;
     virtual void SetTestType(const TString& testType) = 0;
     virtual void SetInFlight(ui32 inFlight) = 0;
+    virtual void SetSkipStatistics(bool skip) { Y_UNUSED(skip); }
 
     template<typename T>
     void AddGlobalParam(const TString& name, const T& value) {
@@ -109,6 +112,8 @@ public:
     TMap<ui32, TVector<TVector<TStringPair>>> RunsByInFlight; // Runs grouped by InFlight
     TMap<ui32, TVector<TSpeedAndIops>> SpeedAndIopsByInFlight; // Speed/IOPS grouped by InFlight
     bool HeaderPrinted = false;
+    TVector<ui32> HumanColumnWidths; // sticky widths for one human-format table
+    bool SkipStatistics_ = false;
     NJson::TJsonWriter JsonWriter;
 
     void PrintGlobalParams() const {
@@ -183,7 +188,8 @@ public:
 
     void PrintResultsHumanFormatSingleRow(const TVector<TStringPair>& row, const TVector<ui32>& columnWidths) {
         TEST_COUT("|");
-        for (size_t i = 0; i < row.size(); ++i) {
+        const size_t n = std::min(row.size(), columnWidths.size());
+        for (size_t i = 0; i < n; ++i) {
             const auto& value = row[i].Value;
             ui32 width = columnWidths[i];
             TEST_COUT(std::format(" {:>{}.{}} |", value.c_str(), width, width));
@@ -191,35 +197,59 @@ public:
         TEST_COUT_LN("");
     }
 
-    TVector<ui32> CalculateColumnWidths(const TVector<TStringPair>& row) const {
+    // Human format prints a header on the first row and keeps streaming later rows
+    // (e.g. --inflight-from/--inflight-to). Widths are therefore fixed at header time.
+    // Speed/IOPS/percentiles grow across an inflight sweep, so give them a floor that
+    // fits typical NVMe numbers instead of sizing the header from the first (smallest) row.
+    static ui32 HumanColumnWidthFloor(const TString& name) {
+        if (name == "Speed") {
+            return 12; // "12345.6 MB/s"
+        }
+        if (name == "IOPS") {
+            return 8;
+        }
+        if (name.size() >= 2 && name[0] == 'p' && name[1] >= '0' && name[1] <= '9') {
+            return 8; // "12345 us"
+        }
+        return 0;
+    }
+
+    static ui32 MaxHumanColumnWidth(size_t numCols) {
         const ui32 screenWidth = 250;
-        const ui32 maxColumnWidthLimit = row.size() > 0 ? screenWidth / row.size() - 3 : 10;
+        return numCols > 0 ? screenWidth / numCols - 3 : 10;
+    }
+
+    TVector<ui32> CalculateColumnWidths(const TVector<TStringPair>& row) const {
+        const ui32 maxColumnWidthLimit = MaxHumanColumnWidth(row.size());
 
         TVector<ui32> columnWidths;
         columnWidths.reserve(row.size());
         for (const auto& counter : row) {
-            ui32 maxWidth = std::max(counter.Name.size(), counter.Value.size());
-            columnWidths.push_back(std::min<ui32>(maxWidth, maxColumnWidthLimit));
+            ui32 maxWidth = std::max({
+                static_cast<ui32>(counter.Name.size()),
+                static_cast<ui32>(counter.Value.size()),
+                HumanColumnWidthFloor(counter.Name),
+            });
+            columnWidths.push_back(std::min(maxWidth, maxColumnWidthLimit));
         }
         return columnWidths;
     }
 
     void PrintResultsHumanFormat() {
-        TVector<ui32> columnWidths = CalculateColumnWidths(Results);
-
         if (!HeaderPrinted) {
             HeaderPrinted = true;
+            HumanColumnWidths = CalculateColumnWidths(Results);
             PrintGlobalParams();
             TEST_COUT("|");
             for (size_t i = 0; i < Results.size(); ++i) {
                 const auto& name = Results[i].Name;
-                ui32 width = columnWidths[i];
+                ui32 width = HumanColumnWidths[i];
                 TEST_COUT(std::format(" {:>{}.{}} |", name.c_str(), width, width));
             }
             TEST_COUT_LN("");
         }
 
-        PrintResultsHumanFormatSingleRow(Results, columnWidths);
+        PrintResultsHumanFormatSingleRow(Results, HumanColumnWidths);
     }
 
     void PrintResultsJsonFormat() {
@@ -349,15 +379,18 @@ public:
             return {};
         }
 
-        const ui32 screenWidth = 250;
         size_t numCols = allRows[0].size();
-        const ui32 maxColumnWidthLimit = numCols > 0 ? screenWidth / numCols - 3 : 10;
+        const ui32 maxColumnWidthLimit = MaxHumanColumnWidth(numCols);
 
         TVector<ui32> columnWidths(numCols, 0);
 
-        // First pass: consider header names
+        // First pass: consider header names and per-column floors
         for (size_t i = 0; i < numCols; ++i) {
-            columnWidths[i] = std::max(columnWidths[i], static_cast<ui32>(allRows[0][i].Name.size()));
+            columnWidths[i] = std::max({
+                columnWidths[i],
+                static_cast<ui32>(allRows[0][i].Name.size()),
+                HumanColumnWidthFloor(allRows[0][i].Name),
+            });
         }
 
         // Consider all row values
@@ -516,6 +549,9 @@ public:
     void SetInFlight(ui32 inFlight) override {
         CurrentInFlight = inFlight;
     }
+    void SetSkipStatistics(bool skip) override {
+        SkipStatistics_ = skip;
+    }
 
     void PrintResults() override {
         if (Results.empty()) {
@@ -536,12 +572,12 @@ public:
                 break;
             }
         } else {
-            // Collect results grouped by InFlight for later statistics calculation
-            RunsByInFlight[CurrentInFlight].push_back(Results);
-            SpeedAndIopsByInFlight[CurrentInFlight].push_back(CurrentSpeedAndIops);
-            // Also keep flat lists for non-JSON formats
             AllRuns.push_back(Results);
-            AllSpeedAndIops.push_back(CurrentSpeedAndIops);
+            RunsByInFlight[CurrentInFlight].push_back(Results);
+            if (!SkipStatistics_) {
+                SpeedAndIopsByInFlight[CurrentInFlight].push_back(CurrentSpeedAndIops);
+                AllSpeedAndIops.push_back(CurrentSpeedAndIops);
+            }
         }
         Results.clear();
         CurrentSpeedAndIops = TSpeedAndIops();
@@ -557,6 +593,7 @@ public:
                 JsonWriter.Flush();
             }
             HeaderPrinted = false;
+            HumanColumnWidths.clear();
             PrintResults();
         } else {
             // Print all runs with statistics
@@ -566,6 +603,7 @@ public:
             }
             // Note: JSON for multiple runs uses NJson::WriteJson in PrintAllRunsStructuredJson()
             HeaderPrinted = false;
+            HumanColumnWidths.clear();
         }
     }
 
@@ -582,16 +620,28 @@ public:
 
 
 struct TPerfTestConfig {
-    const TString Path;
+    TVector<TString> Paths;
+    const TString Path; // Paths[0] alias for backward compatibility
+    TVector<TIntrusivePtr<NPDisk::TSectorMap>> SectorMaps;
     const TString Name;
     ui16 MonPort;
     NPDisk::EDeviceType DeviceType;
     TResultPrinter::EOutputFormat OutputFormat;
     bool DoLockFile;
     ui32 RunCount;
-    ui32 InFlightFrom = 0; // 0 means not specified
-    ui32 InFlightTo = 0;   // 0 means not specified
-    TIntrusivePtr<NPDisk::TSectorMap> SectorMap;
+    ui32 InFlightFrom = 0;
+    ui32 InFlightTo = 0;
+    TIntrusivePtr<NPDisk::TSectorMap> SectorMap; // SectorMaps[0] alias
+    bool DisablePDiskDataEncryption;
+    bool DisableDDiskChecksums;
+    ui64 DDiskChecksumsCacheBytes = NDDisk::TDDiskConfig().IntegrityChecksumCacheBytes;
+    bool DDiskDevNullMode = false;
+    bool ForcePDiskFallback;
+    // Zero preserves the legacy user-accessible chunk sizing.
+    ui32 PhysicalChunkSize = 0;
+    // Used as both the maximum and initial PB chunk count by DDisk-based tests.
+    ui32 PersistentBufferChunks = 512;
+    NActors::NLog::EPriority LogLevel = NActors::NLog::PRI_WARN;
 
     TMap<const TString, NPDisk::EDeviceType> DeviceStrToType {
         {"ROT",  NPDisk::DEVICE_TYPE_ROT},
@@ -604,16 +654,64 @@ struct TPerfTestConfig {
         {"json", TResultPrinter::OUTPUT_FORMAT_JSON},
     };
 
-    TPerfTestConfig(const TString path, const TString name, const TString type, const TString outputFormatName,
+    static TIntrusivePtr<NPDisk::TSectorMap> TryParseSectorMap(const TString& path) {
+        if (!path.StartsWith("SectorMap:")) {
+            return nullptr;
+        }
+        const TVector<TString> splitted = StringSplitter(path).Split(':');
+        Y_ENSURE(splitted.size() >= 2 && splitted.size() <= 4 && !splitted[1].empty(),
+            "Invalid sector map path '" << path << "'; expected SectorMap:<name>[:<GiB>[:<mode>]]");
+        ui32 sizeGb = 100;
+        if (splitted.size() >= 3) {
+            for (char c : splitted[2]) {
+                Y_ENSURE(c >= '0' && c <= '9',
+                    "Sector map size must be a positive uint32 number of GiB: '" << path << "'");
+            }
+            Y_ENSURE(TryFromString(splitted[2], sizeGb) && sizeGb,
+                "Sector map size must be a positive uint32 number of GiB: '" << path << "'");
+        }
+        auto diskMode = NPDisk::NSectorMap::DM_NONE;
+        if (splitted.size() == 4) {
+            diskMode = NPDisk::NSectorMap::DiskModeFromString(splitted[3]);
+            Y_ENSURE(NPDisk::NSectorMap::DiskModeToString(diskMode) == splitted[3],
+                "Invalid sector map mode in '" << path << "'; expected NONE, HDD, SSD, or NVME");
+        }
+        auto sectorMap = MakeIntrusive<NPDisk::TSectorMap>(ui64(sizeGb) << 30, diskMode);
+        sectorMap->ZeroInit(1000);
+        return sectorMap;
+    }
+
+    TPerfTestConfig(const TString& path, const TString name, const TString type, const TString outputFormatName,
             const TString monPort, bool doLockFile, const TString runCountStr = "1",
-            const TString inFlightFromStr = "0", const TString inFlightToStr = "0")
-        : Path(path)
+            const TString inFlightFromStr = "0", const TString inFlightToStr = "0",
+            bool disablePDiskDataEncryption = false,
+            bool disableDDiskChecksums = false,
+            bool forcePDiskFallback = false,
+            NActors::NLog::EPriority logLevel = NActors::NLog::PRI_WARN)
+        : TPerfTestConfig(TVector<TString>{path}, name, type, outputFormatName,
+                monPort, doLockFile, runCountStr, inFlightFromStr, inFlightToStr,
+                disablePDiskDataEncryption, disableDDiskChecksums, forcePDiskFallback, logLevel)
+    {}
+
+    TPerfTestConfig(const TVector<TString>& paths, const TString name, const TString type, const TString outputFormatName,
+            const TString monPort, bool doLockFile, const TString runCountStr = "1",
+            const TString inFlightFromStr = "0", const TString inFlightToStr = "0",
+            bool disablePDiskDataEncryption = false,
+            bool disableDDiskChecksums = false,
+            bool forcePDiskFallback = false,
+            NActors::NLog::EPriority logLevel = NActors::NLog::PRI_WARN)
+        : Paths(paths)
+        , Path(paths.at(0))
         , Name(name)
         , MonPort(std::strtol(monPort.c_str(), nullptr, 10))
         , DoLockFile(doLockFile)
         , RunCount(std::max(1, static_cast<int>(std::strtol(runCountStr.c_str(), nullptr, 10))))
         , InFlightFrom(std::strtol(inFlightFromStr.c_str(), nullptr, 10))
         , InFlightTo(std::strtol(inFlightToStr.c_str(), nullptr, 10))
+        , DisablePDiskDataEncryption(disablePDiskDataEncryption)
+        , DisableDDiskChecksums(disableDDiskChecksums)
+        , ForcePDiskFallback(forcePDiskFallback)
+        , LogLevel(logLevel)
     {
         auto it_type = DeviceStrToType.find(type);
         if (it_type != DeviceStrToType.end()) {
@@ -628,25 +726,15 @@ struct TPerfTestConfig {
             OutputFormat = TResultPrinter::OUTPUT_FORMAT_WIKI;
         }
 
-        // Path scheme: "SectorMap:unique_name[:size_gb[:disk_mode]]"
-        // e.g. "SectorMap:test:64" or "SectorMap:test:64:SSD"
-        if (Path.Contains(":")) {
-            TVector<TString> splitted;
-            Split(Path, ":", splitted);
-            if (splitted.size() >= 2 && splitted[0] == "SectorMap") {
-                ui32 defaultSizeGb = 100;
-                ui64 size = (ui64)defaultSizeGb << 30;
-                if (splitted.size() >= 3) {
-                    size = (ui64)FromStringWithDefault<ui32>(splitted[2], defaultSizeGb) << 30;
-                }
-                auto diskMode = NPDisk::NSectorMap::DM_NONE;
-                if (splitted.size() >= 4) {
-                    diskMode = NPDisk::NSectorMap::DiskModeFromString(splitted[3]);
-                }
-                SectorMap = MakeIntrusive<NPDisk::TSectorMap>(size, diskMode);
-                SectorMap->ZeroInit(1000);
-            }
+        SectorMaps.resize(Paths.size());
+        for (size_t i = 0; i < Paths.size(); ++i) {
+            SectorMaps[i] = TryParseSectorMap(Paths[i]);
         }
+        SectorMap = SectorMaps[0];
+    }
+
+    ui32 NumDevices() const {
+        return Paths.size();
     }
 
     bool HasInFlightOverride() const {

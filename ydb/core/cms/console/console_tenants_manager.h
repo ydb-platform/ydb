@@ -3,11 +3,14 @@
 #include "defs.h"
 
 #include "console.h"
+#include "console_database_read_only.h"
 #include "console__scheme.h"
 #include "tx_processor.h"
 
 #include <ydb/core/base/blobstorage.h>
+#include <ydb/core/base/hive.h>
 #include <ydb/core/base/location.h>
+#include <ydb/core/base/storage_pool_kinds.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
@@ -23,10 +26,10 @@
 #include <yql/essentials/public/issue/protos/issue_severity.pb.h>
 #include <ydb/core/protos/blobstorage_config.pb.h>
 #include <ydb/core/protos/feature_flags.pb.h>
+#include <ydb/public/api/protos/ydb_cms.pb.h>
 
 #include <ydb/library/actors/core/hfunc.h>
-
-#include <util/generic/set.h>
+#include <ydb/library/actors/protos/interconnect.pb.h>
 
 namespace NKikimr::NConsole {
 
@@ -43,6 +46,8 @@ class TConsole;
 
 class TTenantsManager : public TActorBootstrapped<TTenantsManager> {
 private:
+    friend class TDatabaseReadOnlyOperations;
+
     using TBase = TActorBootstrapped<TTenantsManager>;
 
 public:
@@ -280,6 +285,7 @@ public:
             NOT_UPDATED,
             ALLOCATED,
             DELETED,
+            SHRINKING,
         };
 
         TStoragePool(
@@ -309,8 +315,9 @@ public:
 
         TStoragePool(const TStoragePool &other) = default;
 
-        void AddRequiredGroups(ui64 count)
+        void ChangeRequiredGroups(i64 count)
         {
+            Y_ABORT_UNLESS(static_cast<i64>(Config.GetNumGroups()) + count > 0);
             Config.SetNumGroups(Config.GetNumGroups() + count);
         }
 
@@ -351,6 +358,7 @@ public:
         TString Issue;
         TActorId Worker;
         size_t GroupFitErrors = 0;
+        TVector<ui32> GroupsToDecommit;
     };
 
     struct TTenantSlotKind {
@@ -458,11 +466,13 @@ public:
             REMOVING_SUBDOMAIN,
             REMOVING_POOLS,
             CONFIGURING_SUBDOMAIN,
+            REMOVING_GROUPS,
         };
 
         enum EAction {
             CREATE = 1,
             REMOVE,
+            SET_DATA_READ_ONLY,
         };
 
         TTenant(const TString &path,
@@ -479,6 +489,7 @@ public:
         bool IsCreating() const;
         bool IsRemoving() const;
         bool IsRunning() const;
+        ui64 DataReadOnlyEpoch = 0;
         bool HasPoolsToCreate() const;
         bool HasPoolsToDelete() const;
         bool HasSubDomainKey() const;
@@ -536,6 +547,7 @@ public:
         bool IsExternalStatisticsAggregator;
         bool IsExternalBackupController;
         bool IsGraphShardEnabled = false;
+        bool IsWasmCompileControllerEnabled = false;
         bool AreResourcesShared;
         THashSet<TTenant::TPtr> HostedTenants;
 
@@ -597,6 +609,8 @@ public:
             EvPoolAllocated,
             EvPoolFailed,
             EvPoolDeleted,
+            EvPoolShrinking,
+            EvGroupsDecommitted,
 
             EvEnd
         };
@@ -710,10 +724,37 @@ public:
             TTenant::TPtr Tenant;
             TStoragePool::TPtr Pool;
         };
+
+        struct TEvPoolShrinking : public TEventLocal<TEvPoolShrinking, EvPoolShrinking> {
+            TEvPoolShrinking(TTenant::TPtr tenant, TStoragePool::TPtr pool)
+                : Tenant(tenant)
+                , Pool(pool)
+            {
+            }
+
+            TTenant::TPtr Tenant;
+            TStoragePool::TPtr Pool;
+        };
+
+        struct TEvGroupsDecommitted : public TEventLocal<TEvGroupsDecommitted, EvGroupsDecommitted> {
+            TEvGroupsDecommitted(TTenant::TPtr tenant, TStoragePool::TPtr pool, TVector<ui32> groups)
+                : Tenant(tenant)
+                , Pool(pool)
+                , Groups(std::move(groups))
+            {
+            }
+
+            TTenant::TPtr Tenant;
+            TStoragePool::TPtr Pool;
+            TVector<ui32> Groups;
+        };
     };
 
 public:
     class TTxAlterTenant;
+    class TTxSetTenantDataReadOnly;
+    ITransaction* CreateTxSetTenantDataReadOnly(TEvConsole::TEvAlterTenantRequest::TPtr& ev);
+    void Handle(NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult::TPtr& ev, const TActorContext& ctx);
     class TTxCreateTenant;
     class TTxRemoveComputationalUnits;
     class TTxRemoveTenant;
@@ -725,10 +766,11 @@ public:
     class TTxUpdateSubDomainKey;
     class TTxUpdateTenantState;
     class TTxUpdateTenantPoolConfig;
+    class TTxDecommitGroups;
 
     ITransaction *CreateTxAlterTenant(TEvConsole::TEvAlterTenantRequest::TPtr &ev);
     ITransaction *CreateTxCreateTenant(TEvConsole::TEvCreateTenantRequest::TPtr &ev);
-    ITransaction *CreateTxRemoveComputationalUnits(TTenant::TPtr tenant);
+    ITransaction *CreateTxRemoveComputationalUnits(TTenant::TPtr tenant, TActorId worker);
     ITransaction *CreateTxRemoveTenant(TEvConsole::TEvRemoveTenantRequest::TPtr &ev);
     ITransaction *CreateTxRemoveTenantDone(TTenant::TPtr tenant);
     ITransaction *CreateTxRemoveTenantFailed(TTenant::TPtr tenant,
@@ -736,7 +778,7 @@ public:
     ITransaction *CreateTxUpdateConfirmedSubdomain(const TString &name,
                                                    ui64 version,
                                                    TActorId worker);
-    ITransaction *CreateTxUpdateTenantState(const TString &name,
+    ITransaction *CreateTxUpdateTenantState(TTenant::TPtr tenant,
                                             TTenant::EState state,
                                             TActorId worker = TActorId());
     ITransaction *CreateTxUpdateSubDomainKey(const TString &path,
@@ -751,6 +793,7 @@ public:
                                           TStoragePool::TPtr pool,
                                           TActorId worker);
     ITransaction *CreateTxUpdateTenantPoolConfig(TEvConsole::TEvUpdateTenantPoolConfig::TPtr &ev);
+    ITransaction *CreateTxDecommitGroups(TTenant::TPtr tenant, TStoragePool::TPtr pool, TActorId worker, TVector<ui32> groups);
 
     void ClearState();
     void SetConfig(const NKikimrConsole::TTenantsConfig &config);
@@ -816,7 +859,8 @@ public:
     void CreateTenantSubDomain(TTenant::TPtr tenant, const TActorContext &ctx);
     void DeleteTenantSubDomain(TTenant::TPtr tenant, const TActorContext &ctx);
     void ProcessTenantActions(TTenant::TPtr tenant, const TActorContext &ctx);
-    TTenant::TPtr FillOperationStatus(const TString &id, Ydb::Operations::Operation &operation);
+    TTenant::TPtr FillOperationStatus(const TString &id, const TString &token,
+                                      Ydb::Operations::Operation &operation, const TActorContext &ctx);
     void SendTenantNotifications(TTenant::TPtr tenant, TTenant::EAction action,
                                  Ydb::StatusIds::StatusCode code, const TActorContext &ctx);
     void DumpStateHTML(IOutputStream &os);
@@ -943,6 +987,7 @@ public:
     void Handle(TEvPrivate::TEvPoolAllocated::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvPrivate::TEvPoolDeleted::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvPrivate::TEvPoolFailed::TPtr &ev, const TActorContext &ctx);
+    void Handle(TEvPrivate::TEvPoolShrinking::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvPrivate::TEvRetryAllocateResources::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvPrivate::TEvStateLoaded::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvPrivate::TEvSubdomainFailed::TPtr &ev, const TActorContext &ctx);
@@ -950,16 +995,19 @@ public:
     void Handle(TEvPrivate::TEvSubdomainKey::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvPrivate::TEvSubdomainReady::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvPrivate::TEvSubdomainRemoved::TPtr &ev, const TActorContext &ctx);
+    void Handle(TEvPrivate::TEvGroupsDecommitted::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvTabletPipe::TEvClientConnected::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvTenantSlotBroker::TEvSlotStats::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvTenantSlotBroker::TEvTenantState::TPtr &ev, const TActorContext &ctx);
+    void Handle(TEvHive::TEvShrinkStoragePoolDone::TPtr &ev, const TActorContext &ctx);
 
     STFUNC(StateWork)
     {
         TRACE_EVENT(NKikimrServices::CMS_TENANTS);
         switch (ev->GetTypeRewrite()) {
             HFuncTraced(TEvConsole::TEvAlterTenantRequest, Handle);
+            HFuncTraced(NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult, Handle);
             HFuncTraced(TEvConsole::TEvCreateTenantRequest, Handle);
             HFuncTraced(TEvConsole::TEvDescribeTenantOptionsRequest, Handle);
             HFuncTraced(TEvConsole::TEvGetOperationRequest, Handle);
@@ -972,6 +1020,7 @@ public:
             HFuncTraced(TEvPrivate::TEvPoolAllocated, Handle);
             HFuncTraced(TEvPrivate::TEvPoolDeleted, Handle);
             HFuncTraced(TEvPrivate::TEvPoolFailed, Handle);
+            HFuncTraced(TEvPrivate::TEvPoolShrinking, Handle);
             HFuncTraced(TEvPrivate::TEvRetryAllocateResources, Handle);
             HFuncTraced(TEvPrivate::TEvSubdomainFailed, Handle);
             HFuncTraced(TEvPrivate::TEvSubdomainCreated, Handle);
@@ -982,6 +1031,8 @@ public:
             HFuncTraced(TEvTabletPipe::TEvClientDestroyed, Handle);
             HFuncTraced(TEvTenantSlotBroker::TEvSlotStats, Handle);
             HFuncTraced(TEvTenantSlotBroker::TEvTenantState, Handle);
+            HFuncTraced(TEvHive::TEvShrinkStoragePoolDone, Handle);
+            HFuncTraced(TEvPrivate::TEvGroupsDecommitted, Handle);
 
         default:
             Y_ABORT("TTenantsManager::StateWork unexpected event type: %" PRIx32 " event: %s",
@@ -996,6 +1047,7 @@ public:
                     NKikimrConfig::TFeatureFlags featureFlags)
         : Self(self)
         , Domain(domain)
+        , ReadOnlyOperations(*this)
         , Counters(counters)
         , FeatureFlags(std::move(featureFlags))
     {
@@ -1028,12 +1080,14 @@ private:
     THashMap<TString, TTenant::TPtr> Tenants;
     THashMap<TDomainId, TString> TenantIdToName;
     THashMap<TString, TRemovedTenant> RemovedTenants;
+    TDatabaseReadOnlyOperations ReadOnlyOperations;
     TTenantsConfig Config;
     TTxProcessor::TPtr TxProcessor;
     TQueue<THolder<ITransaction>> DelayedTxs;
     TSlotStats SlotStats;
     TCounters Counters;
     NKikimrConfig::TFeatureFlags FeatureFlags;
+    THashSet<ui32> DecommittedGroups;
 };
 
 } // namespace NKikimr::NConsole
@@ -1054,6 +1108,8 @@ inline void Out<NKikimr::NConsole::TTenantsManager::TTenant::EState>(IOutputStre
         o << "REMOVING_POOLS";
     else if (x == NKikimr::NConsole::TTenantsManager::TTenant::CONFIGURING_SUBDOMAIN)
         o << "CONFIGURING_SUBDOMAIN";
+    else if (x == NKikimr::NConsole::TTenantsManager::TTenant::REMOVING_GROUPS)
+        o << "REMOVING_GROUPS";
     else
         o << "<UNKNOWN>";
     return;
@@ -1069,6 +1125,8 @@ inline void Out<NKikimr::NConsole::TTenantsManager::TStoragePool::EState>(IOutpu
         o << "ALLOCATED";
     else if (x == NKikimr::NConsole::TTenantsManager::TStoragePool::DELETED)
         o << "DELETED";
+    else if (x == NKikimr::NConsole::TTenantsManager::TStoragePool::SHRINKING)
+        o << "SHRINKING";
     else
         o << "<UNKNOWN>";
     return;

@@ -1,11 +1,14 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard_info_types.h"
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 
 #include <util/generic/algorithm.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 static bool ShouldOmitAutomaticIndexProcessing(const NKikimrSchemeOp::TCopyTableConfig& descr) {
     if (descr.GetOmitIndexes()) {
@@ -19,28 +22,35 @@ static bool ShouldOmitAutomaticIndexProcessing(const NKikimrSchemeOp::TCopyTable
     return false;  // Regular copy - let CreateCopyTable handle indexes automatically
 }
 
-static NKikimrSchemeOp::TModifyScheme CopyTableTask(NKikimr::NSchemeShard::TPath& src, NKikimr::NSchemeShard::TPath& dst, const NKikimrSchemeOp::TCopyTableConfig& descr) {
+static NKikimrSchemeOp::TModifyScheme CopyAnyTableTask(NKikimr::NSchemeShard::TPath& src, NKikimr::NSchemeShard::TPath& dst, const NKikimrSchemeOp::TCopyTableConfig& descr) {
     using namespace NKikimr::NSchemeShard;
 
-    auto scheme = TransactionTemplate(dst.Parent().PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpCreateTable);
+    auto scheme = TransactionTemplate(dst.Parent().PathString(), src->IsTable() ? NKikimrSchemeOp::EOperationType::ESchemeOpCreateTable : NKikimrSchemeOp::EOperationType::ESchemeOpCreateColumnTable);
     scheme.SetFailOnExist(true);
 
-    auto operation = scheme.MutableCreateTable();
-    operation->SetName(dst.LeafName());
-    operation->SetCopyFromTable(src.PathString());
-    operation->SetOmitFollowers(descr.GetOmitFollowers());
-    operation->SetIsBackup(descr.GetIsBackup());
-    operation->SetAllowUnderSameOperation(descr.GetAllowUnderSameOperation());
-    operation->SetOmitIndexes(ShouldOmitAutomaticIndexProcessing(descr));
-    if (descr.HasCreateSrcCdcStream()) {
-        auto* coOp = scheme.MutableCreateCdcStream();
-        coOp->CopyFrom(descr.GetCreateSrcCdcStream());
-    }
-    if (descr.HasDropSrcCdcStream()) {
-        operation->MutableDropSrcCdcStream()->CopyFrom(descr.GetDropSrcCdcStream());
-    }
-    if (descr.HasTargetPathTargetState()) {
-        operation->SetPathState(descr.GetTargetPathTargetState());
+    if (src->IsTable()) {
+        auto operation = scheme.MutableCreateTable();
+        operation->SetName(dst.LeafName());
+        operation->SetCopyFromTable(src.PathString());
+        operation->SetOmitFollowers(descr.GetOmitFollowers());
+        operation->SetIsBackup(descr.GetIsBackup());
+        operation->SetAllowUnderSameOperation(descr.GetAllowUnderSameOperation());
+        operation->SetOmitIndexes(ShouldOmitAutomaticIndexProcessing(descr));
+        if (descr.HasCreateSrcCdcStream()) {
+            auto* coOp = scheme.MutableCreateCdcStream();
+            coOp->CopyFrom(descr.GetCreateSrcCdcStream());
+        }
+        if (descr.HasDropSrcCdcStream()) {
+            operation->MutableDropSrcCdcStream()->CopyFrom(descr.GetDropSrcCdcStream());
+        }
+        if (descr.HasTargetPathTargetState()) {
+            operation->SetPathState(descr.GetTargetPathTargetState());
+        }
+    } else {
+        auto operation = scheme.MutableCreateColumnTable();
+        operation->SetName(dst.LeafName());
+        operation->SetCopyFromTable(src.PathString());
+        operation->SetIsBackup(descr.GetIsBackup());
     }
 
     return scheme;
@@ -69,23 +79,62 @@ static std::optional<NKikimrSchemeOp::TModifyScheme> CreateIndexTask(NKikimr::NS
         case NKikimrSchemeOp::EIndexTypeGlobal:
         case NKikimrSchemeOp::EIndexTypeGlobalAsync:
         case NKikimrSchemeOp::EIndexTypeGlobalUnique:
+        case NKikimrSchemeOp::EIndexTypeLocalMinMax:
+        case NKikimrSchemeOp::EIndexTypeLocalCountMinSketch:
             // no specialized index description
             Y_ASSERT(std::holds_alternative<std::monostate>(indexInfo->SpecializedIndexDescription));
+            break;
+        case NKikimrSchemeOp::EIndexTypeGlobalJson:
+        case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
+            // JSON indexes carry a fulltext description only in rowid mode (__ydb_row_id as doc_id).
+            if (const auto* ft = std::get_if<NKikimrSchemeOp::TFulltextIndexDescription>(&indexInfo->SpecializedIndexDescription)) {
+                *operation->MutableFulltextIndexDescription() = *ft;
+            } else {
+                Y_ASSERT(std::holds_alternative<std::monostate>(indexInfo->SpecializedIndexDescription));
+            }
             break;
         case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
             *operation->MutableVectorIndexKmeansTreeDescription() =
                 std::get<NKikimrSchemeOp::TVectorIndexKmeansTreeDescription>(indexInfo->SpecializedIndexDescription);
             break;
+        case NKikimrSchemeOp::EIndexTypeGlobalHnsw: {
+            const auto* description = std::get_if<NKikimrSchemeOp::THnswIndexDescription>(
+                &indexInfo->SpecializedIndexDescription);
+            if (!description) {
+                return {}; // Reject inconsistent index metadata.
+            }
+            *operation->MutableHnswIndexDescription() = *description;
+            break;
+        }
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance:
             *operation->MutableFulltextIndexDescription() =
                 std::get<NKikimrSchemeOp::TFulltextIndexDescription>(indexInfo->SpecializedIndexDescription);
+            break;
+        case NKikimrSchemeOp::EIndexTypeLocalBloomFilter:
+            *operation->MutableBloomFilterDescription() =
+                std::get<NKikimrSchemeOp::TBloomFilter>(indexInfo->SpecializedIndexDescription);
+            break;
+        case NKikimrSchemeOp::EIndexTypeLocalBloomNgramFilter:
+            *operation->MutableBloomNGrammFilterDescription() =
+                std::get<NKikimrSchemeOp::TBloomNGrammFilter>(indexInfo->SpecializedIndexDescription);
             break;
         default:
             return {}; // reject
     }
 
     return scheme;
+}
+
+static NKikimr::NSchemeShard::ISubOperation::TPtr CreateCopyAnyTable(
+        const NKikimr::NSchemeShard::TPath& srcPath, NKikimr::NSchemeShard::TOperationId id, const NKikimr::NSchemeShard::TTxTransaction& tx,
+        const THashSet<TString>& localSequences = { }, TMaybe<NKikimr::NSchemeShard::TPathElement::EPathState> targetState = {}) {
+    if (srcPath->IsTable()) {
+        return NKikimr::NSchemeShard::CreateCopyTable(id, tx, localSequences, targetState);
+    }
+    return NKikimr::NSchemeShard::CreateReadOnlyCopyColumnTable(id, tx);
 }
 
 namespace NKikimr::NSchemeShard {
@@ -154,7 +203,10 @@ bool CreateConsistentCopyTables(
             TPath::TChecker checks = srcPath.Check();
             checks.IsResolved()
                   .NotDeleted()
-                  .IsTable();
+                  .NotUnderDeleting()
+                  .Or(&TPath::TChecker::IsColumnTable, &TPath::TChecker::IsTable)
+                  // Never allow copying a backup table as a source
+                  .NotBackupTable();
 
             // Allow copying index impl tables when feature flag is enabled
             if (!srcPath.ShouldSkipCommonPathCheckForIndexImplTable()) {
@@ -162,6 +214,13 @@ bool CreateConsistentCopyTables(
             }
 
             checks.IsTheSameDomain(firstPath);
+
+            // Fail the whole operation before any part is proposed when the source
+            // is locked by another in-flight operation (mirrors the check in
+            // TCopyTable::Propose, but at parts-building time)
+            if (!descr.GetAllowUnderSameOperation()) {
+                checks.NotUnderOperation();
+            }
 
             if (!checks) {
                 result = {CreateReject(nextId, checks.GetStatus(), checks.GetError())};
@@ -175,43 +234,54 @@ bool CreateConsistentCopyTables(
         THashSet<TString> sequences = GetLocalSequences(context, srcPath);
 
         if (descr.HasTargetPathTargetState()) {
-            result.push_back(CreateCopyTable(
+            result.push_back(CreateCopyAnyTable(
+                                srcPath,
                                 NextPartId(nextId, result),
-                                CopyTableTask(srcPath, dstPath, descr),
+                                CopyAnyTableTask(srcPath, dstPath, descr),
                                 sequences,
                                 descr.GetTargetPathTargetState()));
         } else {
-            result.push_back(CreateCopyTable(
+            result.push_back(CreateCopyAnyTable(
+                                srcPath,
                                 NextPartId(nextId, result),
-                                CopyTableTask(srcPath, dstPath, descr),
+                                CopyAnyTableTask(srcPath, dstPath, descr),
                                 sequences));
         }
 
         // Log information about the table being copied
-        LOG_TRACE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-            "CreateConsistentCopyTables: Processing table"
-            << ", srcPath: " << srcPath.PathString()
-            << ", dstPath: " << dstPath.PathString()
-            << ", pathId: " << srcPath.Base()->PathId
-            << ", childrenCount: " << srcPath.Base()->GetChildren().size()
-            << ", omitIndexes: " << descr.GetOmitIndexes());
+        YDB_LOG_TRACE_CTX(context.Ctx, "CreateConsistentCopyTables: Processing table",
+            {"srcPath", srcPath.PathString()},
+            {"dstPath", dstPath.PathString()},
+            {"pathId", srcPath.Base()->PathId},
+            {"childrenCount", srcPath.Base()->GetChildren().size()},
+            {"omitIndexes", descr.GetOmitIndexes()},
+        );
 
         // Log table info if available
         if (context.SS->Tables.contains(srcPath.Base()->PathId)) {
             TTableInfo::TPtr tableInfo = context.SS->Tables.at(srcPath.Base()->PathId);
             const auto& tableDesc = tableInfo->TableDescription;
-            LOG_TRACE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "CreateConsistentCopyTables: Table info"
-                << ", tableIndexesSize: " << tableDesc.TableIndexesSize()
-                << ", isBackup: " << tableInfo->IsBackup);
+            YDB_LOG_TRACE_CTX(context.Ctx, "CreateConsistentCopyTables: Table info",
+                {"tableIndexesSize", tableDesc.TableIndexesSize()},
+                {"isBackup", tableInfo->IsBackup},
+            );
 
             for (size_t i = 0; i < static_cast<size_t>(tableDesc.TableIndexesSize()); ++i) {
                 const auto& indexDesc = tableDesc.GetTableIndexes(i);
-                LOG_TRACE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "CreateConsistentCopyTables: Table has index in description"
-                    << ", indexName: " << indexDesc.GetName()
-                    << ", indexType: " << NKikimrSchemeOp::EIndexType_Name(indexDesc.GetType()));
+                YDB_LOG_TRACE_CTX(context.Ctx, "CreateConsistentCopyTables: Table has index in description",
+                    {"indexName", indexDesc.GetName()},
+                    {"indexType", NKikimrSchemeOp::EIndexType_Name(indexDesc.GetType())},
+                );
             }
+        }
+
+        // Log column table info if available
+        if (context.SS->ColumnTables.contains(srcPath.Base()->PathId)) {
+            TColumnTableInfo::TPtr tableInfo = context.SS->ColumnTables.at(srcPath.Base()->PathId).GetPtr();
+            const auto& tableDesc = tableInfo->Description;
+            YDB_LOG_TRACE_CTX(context.Ctx, "CreateConsistentCopyTables: Column Table info",
+                {"isBackup", tableDesc.GetIsBackup()},
+            );
         }
 
         // Log all children
@@ -220,14 +290,14 @@ bool CreateConsistentCopyTables(
             const auto& pathId = child.second;
             TPath childPath = srcPath.Child(name);
 
-            LOG_TRACE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "CreateConsistentCopyTables: Child found"
-                << ", name: " << name
-                << ", pathId: " << pathId
-                << ", isResolved: " << childPath.IsResolved()
-                << ", isDeleted: " << childPath.IsDeleted()
-                << ", isSequence: " << childPath.IsSequence()
-                << ", isTableIndex: " << childPath.IsTableIndex());
+            YDB_LOG_TRACE_CTX(context.Ctx, "CreateConsistentCopyTables: Child found",
+                {"name", name},
+                {"pathId", pathId},
+                {"isResolved", childPath.IsResolved()},
+                {"isDeleted", childPath.IsDeleted()},
+                {"isSequence", childPath.IsSequence()},
+                {"isTableIndex", childPath.IsTableIndex()},
+            );
         }
 
         for (const auto& child: srcPath.Base()->GetChildren()) {
@@ -238,34 +308,47 @@ bool CreateConsistentCopyTables(
             TPath dstIndexPath = dstPath.Child(name);
 
             if (srcIndexPath.IsDeleted()) {
-                LOG_TRACE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "CreateConsistentCopyTables: Skipping deleted child: " << name);
+                YDB_LOG_TRACE_CTX(context.Ctx, "CreateConsistentCopyTables: Skipping deleted child",
+                    {"name", name},
+                );
                 continue;
             }
 
             if (srcIndexPath.IsSequence()) {
-                LOG_TRACE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "CreateConsistentCopyTables: Skipping sequence child: " << name);
+                YDB_LOG_TRACE_CTX(context.Ctx, "CreateConsistentCopyTables: Skipping sequence child",
+                    {"name", name},
+                );
                 continue;
             }
 
             if (descr.GetOmitIndexes()) {
-                LOG_TRACE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "CreateConsistentCopyTables: Skipping due to OmitIndexes: " << name);
+                YDB_LOG_TRACE_CTX(context.Ctx, "CreateConsistentCopyTables: Skipping due to OmitIndexes",
+                    {"name", name},
+                );
                 continue;
             }
 
             if (!srcIndexPath.IsTableIndex()) {
-                LOG_TRACE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "CreateConsistentCopyTables: Skipping non-index child: " << name);
+                YDB_LOG_TRACE_CTX(context.Ctx, "CreateConsistentCopyTables: Skipping non-index child",
+                    {"name", name},
+                );
                 continue;
             }
 
-            LOG_TRACE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "CreateConsistentCopyTables: Creating index copy operation for: " << name);
-
             Y_ABORT_UNLESS(srcIndexPath.Base()->PathId == pathId);
             TTableIndexInfo::TPtr indexInfo = context.SS->Indexes.at(pathId);
+            if (indexInfo->State != NKikimrSchemeOp::EIndexState::EIndexStateReady) {
+                YDB_LOG_TRACE_CTX(context.Ctx, "CreateConsistentCopyTables: Skipping a non-ready index",
+                    {"name", name},
+                    {"state", indexInfo->State},
+                );
+                continue;
+            }
+
+            YDB_LOG_TRACE_CTX(context.Ctx, "CreateConsistentCopyTables: Creating index copy operation",
+                {"name", name},
+            );
+
             auto scheme = CreateIndexTask(indexInfo, dstIndexPath);
             if (!scheme) {
                 result = {CreateReject(nextId, NKikimrScheme::EStatus::StatusInvalidParameter,
@@ -273,17 +356,33 @@ bool CreateConsistentCopyTables(
                 return false;
             }
             scheme->SetInternal(tx.GetInternal());
-            result.push_back(CreateNewTableIndex(NextPartId(nextId, result), *scheme));
+            if (TTableIndexInfo::IsLocalIndex(indexInfo->Type)) {
+                // Column tables use the OLAP local-index op; row tables use the generic one.
+                if (srcPath.Base()->IsColumnTable()) {
+                    result.push_back(CreateNewColumnTableLocalIndex(NextPartId(nextId, result), *scheme));
+                } else {
+                    result.push_back(CreateNewTableIndex(NextPartId(nextId, result), *scheme));
+                }
+                continue; // local indexes have no impl tables
+            } else {
+                result.push_back(CreateNewTableIndex(NextPartId(nextId, result), *scheme));
+            }
 
             for (const auto& [srcImplTableName, srcImplTablePathId] : srcIndexPath.Base()->GetChildren()) {
                 TPath srcImplTable = srcIndexPath.Child(srcImplTableName);
+                if (srcImplTable.IsDeleted()) {
+                    YDB_LOG_TRACE_CTX(context.Ctx, "CreateConsistentCopyTables: Skipping deleted index impl child",
+                        {"name", srcImplTableName},
+                    );
+                    continue;
+                }
                 Y_ABORT_UNLESS(srcImplTable.Base()->PathId == srcImplTablePathId);
                 TPath dstImplTable = dstIndexPath.Child(srcImplTableName);
 
-                LOG_TRACE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "CreateConsistentCopyTables: Creating index impl table copy"
-                    << ", srcImplTable: " << srcImplTable.PathString()
-                    << ", dstImplTable: " << dstImplTable.PathString());
+                YDB_LOG_TRACE_CTX(context.Ctx, "CreateConsistentCopyTables: Creating index impl table copy",
+                    {"srcImplTable", srcImplTable.PathString()},
+                    {"dstImplTable", dstImplTable.PathString()},
+                );
 
                 NKikimrSchemeOp::TCopyTableConfig indexDescr;
 
@@ -297,18 +396,19 @@ bool CreateConsistentCopyTables(
 
                 indexDescr.SetOmitIndexes(true);
 
-                auto itCreate = descr.GetIndexImplTableCdcStreams().find(name);
+                const TString key = TStringBuilder() << name << '/' << srcImplTableName;
+                auto itCreate = descr.GetIndexImplTableCdcStreams().find(key);
                 if (itCreate != descr.GetIndexImplTableCdcStreams().end()) {
                     indexDescr.MutableCreateSrcCdcStream()->CopyFrom(itCreate->second);
                 }
 
-                auto itDrop = descr.GetIndexImplTableDropCdcStreams().find(name);
+                auto itDrop = descr.GetIndexImplTableDropCdcStreams().find(key);
                 if (itDrop != descr.GetIndexImplTableDropCdcStreams().end()) {
                     indexDescr.MutableDropSrcCdcStream()->CopyFrom(itDrop->second);
                 }
 
-                result.push_back(CreateCopyTable(NextPartId(nextId, result),
-                    CopyTableTask(srcImplTable, dstImplTable, indexDescr), GetLocalSequences(context, srcImplTable)));
+                result.push_back(CreateCopyAnyTable(srcImplTable, NextPartId(nextId, result),
+                    CopyAnyTableTask(srcImplTable, dstImplTable, indexDescr), GetLocalSequences(context, srcImplTable)));
                 AddCopySequences(nextId, tx, context, result, srcImplTable, dstImplTable.PathString());
             }
         }
@@ -368,3 +468,5 @@ TVector<ISubOperation::TPtr> CreateConsistentCopyTables(TOperationId nextId, con
 }
 
 }
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

@@ -8,6 +8,8 @@
 #include <ydb/core/blobstorage/base/blobstorage_console_events.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/core/protos/blobstorage_base3.pb.h>
+#include <ydb/core/base/auth.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/base/tabletid.h>
 #include <ydb/core/mind/bscontroller/bsc.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
@@ -16,6 +18,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/library/operation_id/operation_id.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 #include <ydb/core/cms/console/console.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 
 namespace NKikimr::NGRpcService {
 
@@ -30,7 +33,7 @@ public:
         return Type;
     }
 
-    TDriveDevice(TString path, NKikimrBlobStorage::EPDiskType type) 
+    TDriveDevice(TString path, NKikimrBlobStorage::EPDiskType type)
         : Path(path), Type(type) {}
 
     auto operator<=>(const TDriveDevice &) const = default;
@@ -112,17 +115,18 @@ void CopyFromConfigResponse(const NKikimrBlobStorage::TConfigResponse &from, Ydb
 template <typename TDerived>
 class TBaseBSConfigRequest {
 protected:
-    void OnBootstrap() {
+    bool OnBootstrap() {
         auto self = static_cast<TDerived*>(this);
         Ydb::StatusIds::StatusCode status = Ydb::StatusIds::STATUS_CODE_UNSPECIFIED;
         NYql::TIssues issues;
         if (!self->ValidateRequest(status, issues)) {
             self->Reply(status, issues, self->ActorContext());
-            return;
+            return false;
         }
         if (const auto& userToken = self->Request_->GetSerializedToken()) {
             UserToken = new NACLib::TUserToken(userToken);
         }
+        return true;
     }
 
     bool CheckAccess(const TString& path, TIntrusivePtr<TSecurityObject> securityObject, ui32 access) {
@@ -160,7 +164,9 @@ public:
     void Bootstrap(const TActorContext &ctx) {
         TBase::Bootstrap(ctx);
         auto *self = Self();
-        self->OnBootstrap();
+        if (!self->OnBootstrap()) {
+            return;
+        }
         self->Become(&TBSConfigRequestGrpc::StateFunc);
         // ask Node Warden for configuration to see whether we are using distconf
         self->Send(MakeBlobStorageNodeWardenID(ctx.SelfID.NodeId()), new TEvNodeWardenQueryStorageConfig(false));
@@ -183,7 +189,14 @@ protected:
 
     void Handle(TEvNodeWardenStorageConfig::TPtr ev) {
         auto *self = Self();
-        if (ev->Get()->SelfManagementEnabled || self->IsDistconfEnableQuery()) { // distconf (will be) enabled
+        bool useDistconf;
+        try {
+            useDistconf = ev->Get()->SelfManagementEnabled || self->IsDistconfEnableQuery();
+        } catch (const std::exception& ex) {
+            return self->Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Failed to parse configuration: " << ex.what(),
+                NKikimrIssues::TIssuesIds::DEFAULT_ERROR, self->ActorContext());
+        }
+        if (useDistconf) {
             auto ev = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
             self->FillDistconfQuery(*ev);
             self->Send(MakeBlobStorageNodeWardenID(self->SelfId().NodeId()), ev.release());
@@ -205,6 +218,10 @@ protected:
             self->Reply(Ydb::StatusIds::INTERNAL_ERROR, record.GetErrorReason(), NKikimrIssues::TIssuesIds::DEFAULT_ERROR,
                 self->ActorContext());
         } else {
+            if (record.GetFetchStorageConfig().HasStorageYAML()) {
+                return self->Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Dedicated storage configuration is no longer supported.",
+                    NKikimrIssues::TIssuesIds::DEFAULT_ERROR, self->ActorContext());
+            }
             TResultRecord result;
             self->FillDistconfResult(record, result);
             self->ReplyWithResult(Ydb::StatusIds::SUCCESS, result, self->ActorContext());
@@ -295,6 +312,10 @@ protected:
                     NKikimrIssues::TIssuesIds::DEFAULT_ERROR, self->ActorContext());
                 return;
             }
+            if (record.HasStorageYaml()) {
+                return self->Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Dedicated storage configuration is no longer supported.",
+                    NKikimrIssues::TIssuesIds::DEFAULT_ERROR, self->ActorContext());
+            }
             if (record.HasClusterYaml()) {
                 auto conf = ev->Get()->Record.GetClusterYaml();
                 auto metadata = NYamlConfig::GetMainMetadata(conf);
@@ -304,20 +325,6 @@ protected:
                     identity.set_version(*metadata.Version);
                     identity.set_cluster(*metadata.Cluster);
                     identity.mutable_main();
-                    config.set_config(conf);
-                } else {
-                    // impossible
-                }
-            }
-            if (record.HasStorageYaml()) {
-                auto conf = ev->Get()->Record.GetStorageYaml();
-                auto metadata = NYamlConfig::GetStorageMetadata(conf);
-                if (metadata.Version && metadata.Cluster) {
-                    auto& config = *result.add_config();
-                    auto& identity = *config.mutable_identity();
-                    identity.set_version(*metadata.Version);
-                    identity.set_cluster(*metadata.Cluster);
-                    identity.mutable_storage();
                     config.set_config(conf);
                 } else {
                     // impossible
@@ -381,7 +388,7 @@ protected:
         auto *self = Self();
         self->Reply(ev->Get()->Record.GetYdbStatus(), ev->Get()->Record.GetIssues(), self->ActorContext());
     }
-    
+
     void HandleConsole(TEvTabletPipe::TEvClientDestroyed::TPtr&) {
         auto *self = Self();
         self->Reply(Ydb::StatusIds::UNAVAILABLE, "Connection to Console was lost",
@@ -394,6 +401,63 @@ protected:
             self->Reply(Ydb::StatusIds::UNAVAILABLE, "Failed to connect to Console",
                        NKikimrIssues::TIssuesIds::SHARD_NOT_AVAILABLE, self->ActorContext());
         }
+    }
+
+    void CheckDatabaseAuthorization(const TString& database) {
+        auto *self = Self();
+        if (NKikimr::IsAdministrator(AppData(), self->Request_->GetInternalToken().Get())) {
+            self->SendRequestToConsole();
+            return;
+        }
+
+        if (!AppData()->FeatureFlags.GetEnableDatabaseAdmin()) {
+            self->Reply(Ydb::StatusIds::UNAUTHORIZED, "User is not a cluster administrator.",
+                NKikimrIssues::TIssuesIds::ACCESS_DENIED, self->ActorContext());
+            return;
+        }
+
+        auto request = std::make_unique<NSchemeCache::TSchemeCacheNavigate>();
+        request->DatabaseName = database;
+
+        auto& entry = request->ResultSet.emplace_back();
+        entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
+        entry.Path = NKikimr::SplitPath(database);
+
+        self->Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.release()));
+        self->Become(&TBSConfigRequestGrpc::StateWaitResolveDatabase);
+    }
+
+    STFUNC(StateWaitResolveDatabase) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleResolveDatabase);
+            default:
+                return TBase::StateFuncBase(ev);
+        }
+    }
+
+    void HandleResolveDatabase(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        auto *self = Self();
+        const NSchemeCache::TSchemeCacheNavigate& request = *ev->Get()->Request.Get();
+        if (request.ResultSet.empty() || request.ErrorCount > 0) {
+            self->Reply(Ydb::StatusIds::SCHEME_ERROR, "Error resolving database",
+                NKikimrIssues::TIssuesIds::GENERIC_RESOLVE_ERROR, self->ActorContext());
+            return;
+        }
+
+        const auto& entry = request.ResultSet.front();
+        if (!entry.Self) {
+            self->Reply(Ydb::StatusIds::SCHEME_ERROR, "Error resolving database",
+                NKikimrIssues::TIssuesIds::GENERIC_RESOLVE_ERROR, self->ActorContext());
+            return;
+        }
+        const auto& databaseOwner = entry.Self->Info.GetOwner();
+
+        if (!NKikimr::IsDatabaseAdministrator(self->Request_->GetInternalToken().Get(), databaseOwner)) {
+            self->Reply(Ydb::StatusIds::UNAUTHORIZED, "User is not a database administrator.",
+                NKikimrIssues::TIssuesIds::ACCESS_DENIED, self->ActorContext());
+            return;
+        }
+        self->SendRequestToConsole();
     }
 
     virtual bool ValidateRequest(Ydb::StatusIds::StatusCode& status, NYql::TIssues& issues) = 0;

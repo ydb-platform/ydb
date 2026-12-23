@@ -1,5 +1,4 @@
 RECURSE(
-    common
     generic
     pq_async_io
     solomon
@@ -9,13 +8,12 @@ RECURSE(
 )
 
 RECURSE_FOR_TESTS(
-    control_plane_storage
-    http_api
     mem_alloc
-    multi_plane
+    parser_ut
     plans
     restarts
     s3
     streaming
     yds
+    streaming_common
 )

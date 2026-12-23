@@ -264,8 +264,8 @@ THolder<IComputationGraph> BuildGraph(TSetup<LLVM, Spilling>& setup, std::shared
     finish: return key + state
     */
     const auto pgmReturn = pb.FromFlow(pb.GraceJoin(
-        pb.ToFlow(TRuntimeNode(leftStreamCallable, false)),
-        pb.ToFlow(TRuntimeNode(rightStreamCallable, false)),
+        pb.ToFlow(TRuntimeNode(leftStreamCallable, false), {}),
+        pb.ToFlow(TRuntimeNode(rightStreamCallable, false), {}),
         EJoinKind::Inner,
         {0u},
         {0u},
@@ -351,7 +351,7 @@ TRunResult RunTestOverGraph(const TRunParams& params, const bool needsVerificati
     if (params.TestMode == ETestMode::GraphOnly || params.TestMode == ETestMode::Full) {
         long maxRssBefore = GetMaxRSS();
         Cerr << "Raw MaxRSS before: " << maxRssBefore << Endl;
-        result.ResultTime = measureGraphTime(graphRun1);
+        result.Execution.emplace().ThreadTime = measureGraphTime(graphRun1);
         result.MaxRSSDelta = GetMaxRSSDelta(maxRssBefore);
 
         Cerr << "Raw MaxRSS after: " << GetMaxRSS() << Endl;

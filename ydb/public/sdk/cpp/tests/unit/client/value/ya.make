@@ -2,12 +2,10 @@ GTEST()
 
 IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
-    TAG(ya:fat)
+    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 ELSE()
     SIZE(MEDIUM)
 ENDIF()
-
-FORK_SUBTESTS()
 
 PEERDIR(
     ydb/public/sdk/cpp/src/client/value
@@ -15,6 +13,7 @@ PEERDIR(
 )
 
 SRCS(
+    embedding_ut.cpp
     value_ut.cpp
 )
 

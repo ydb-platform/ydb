@@ -3,6 +3,7 @@ TExecFunc arrow_array_to_text_null() { return TGenericExec<TPgDirectFunc<&array_
 TExecFunc arrow_binary_upgrade_create_empty_extension() { return TGenericExec<TPgDirectFunc<&binary_upgrade_create_empty_extension>, false, true, TArgs_binary_upgrade_create_empty_extension_Policy>({}); }
 TExecFunc arrow_binary_upgrade_set_missing_value() { return TGenericExec<TPgDirectFunc<&binary_upgrade_set_missing_value>, true, true, TArgs_binary_upgrade_set_missing_value_Policy>({}); }
 TExecFunc arrow_binary_upgrade_set_next_array_pg_type_oid() { return TGenericExec<TPgDirectFunc<&binary_upgrade_set_next_array_pg_type_oid>, true, true, TArgs_binary_upgrade_set_next_array_pg_type_oid_Policy>({}); }
+TExecFunc arrow_binary_upgrade_set_next_attribute_versions() { return TGenericExec<TPgDirectFunc<&binary_upgrade_set_next_attribute_versions>, true, true, TArgs_binary_upgrade_set_next_attribute_versions_Policy>({}); }
 TExecFunc arrow_binary_upgrade_set_next_heap_pg_class_oid() { return TGenericExec<TPgDirectFunc<&binary_upgrade_set_next_heap_pg_class_oid>, true, true, TArgs_binary_upgrade_set_next_heap_pg_class_oid_Policy>({}); }
 TExecFunc arrow_binary_upgrade_set_next_heap_relfilenode() { return TGenericExec<TPgDirectFunc<&binary_upgrade_set_next_heap_relfilenode>, true, true, TArgs_binary_upgrade_set_next_heap_relfilenode_Policy>({}); }
 TExecFunc arrow_binary_upgrade_set_next_index_pg_class_oid() { return TGenericExec<TPgDirectFunc<&binary_upgrade_set_next_index_pg_class_oid>, true, true, TArgs_binary_upgrade_set_next_index_pg_class_oid_Policy>({}); }

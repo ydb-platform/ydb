@@ -24,7 +24,8 @@ private:
 public:
     template <typename It>
     TColumnIdsView(const It begin, const It end)
-        : ColumnIds(begin, end) {
+        : ColumnIds(begin, end)
+    {
     }
 
     TIterator begin() const {
@@ -36,7 +37,9 @@ public:
     }
 
     ui32 operator[](size_t idx) const {
-        AFL_VERIFY(idx < ColumnIds.size())("idx", idx)("size", ColumnIds.size());
+        YDB_LOG_VERIFY(idx < ColumnIds.size(),
+            {"idx", idx},
+            {"size", ColumnIds.size()});
         return ColumnIds[idx];
     }
 

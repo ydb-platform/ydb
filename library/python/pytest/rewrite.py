@@ -17,9 +17,17 @@ try:
 except ImportError:
     pass
 
+import __res
 from __res import importer
+import marshal
 import sys
 import six
+
+import _pytest
+import library.python.pytest.module_utils as module_utils
+
+if six.PY3:
+    _PREBUILT_HEADER = importlib.util.MAGIC_NUMBER + b'pytest-' + _pytest.__version__.encode() + b'\n'
 
 
 def _get_state(config):
@@ -53,7 +61,10 @@ class AssertionRewritingHook(rewrite.AssertionRewritingHook):
         if hasattr(self._rewritten_names, 'add'):
             self._rewritten_names.add(name)
         else:
-            self._rewritten_names[name] = Path(path[0])
+            if path:
+                self._rewritten_names[name] = Path(path[0])
+            else:
+                self._rewritten_names[name] = Path(module_utils.get_proper_module_path(name))
 
         state.trace("rewriting %s" % name)
         co = _rewrite_test(self.config, name)
@@ -73,7 +84,7 @@ class AssertionRewritingHook(rewrite.AssertionRewritingHook):
             )
 
     def _should_rewrite(self, name, fn, state):
-        if name.startswith("__tests__.") or name.endswith(".conftest"):
+        if name.startswith("__tests__.") or name == "conftest" or name.endswith(".conftest"):
             return True
 
         return self._is_marked_for_rewrite(name, state)
@@ -107,9 +118,21 @@ class AssertionRewritingHook(rewrite.AssertionRewritingHook):
                 super(AssertionRewritingHook, self).exec_module(module)
 
 
+def _prebuilt_code(config, name):
+    if not six.PY3 or config.getini("enable_assertion_pass_hook") or __res.resfs_resolve(importer.get_filename(name)):
+        return None
+    data = __res.resfs_read(__res.mod_path(name) + b'.yapyc3ar', builtin=True)
+    if data and data.startswith(_PREBUILT_HEADER):
+        return marshal.loads(data[len(_PREBUILT_HEADER) :])
+
+
 def _rewrite_test(config, name):
     """Try to read and rewrite *fn* and return the code object."""
     state = _get_state(config)
+
+    co = _prebuilt_code(config, name)
+    if co is not None:
+        return co
 
     source = importer.get_source(name)
     if source is None:
@@ -123,7 +146,10 @@ def _rewrite_test(config, name):
         # Let this pop up again in the real import.
         state.trace("failed to parse: %r" % (path,))
         return None
-    rewrite.rewrite_asserts(tree, py.path.local(path), config)
+    if six.PY2:
+        rewrite.rewrite_asserts(tree, py.path.local(path), config)
+    else:
+        rewrite.rewrite_asserts(tree, source.encode("utf-8"), path, config)
     try:
         co = compile(tree, path, "exec", dont_inherit=True)
     except SyntaxError:

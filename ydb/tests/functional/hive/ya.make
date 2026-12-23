@@ -6,7 +6,10 @@ TEST_SRCS(
     test_kill_tablets.py
     test_drain.py
     test_http.py
+    test_settings.py
 )
+
+SPLIT_FACTOR(8)
 
 IF (SANITIZER_TYPE)
     REQUIREMENTS(ram:16 cpu:2)
@@ -14,12 +17,10 @@ ENDIF()
 
 IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
-    TAG(ya:fat)
+    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
     REQUIREMENTS(ram:32 cpu:2)
-    SPLIT_FACTOR(20)
 ELSE()
     SIZE(MEDIUM)
-    SPLIT_FACTOR(20)
 ENDIF()
 
 DEPENDS(
@@ -31,6 +32,5 @@ PEERDIR(
 )
 
 FORK_SUBTESTS()
-FORK_TEST_FILES()
 
 END()

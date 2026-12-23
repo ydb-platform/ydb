@@ -5,9 +5,13 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/export/export.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/operation/operation.h>
 
 #include <ydb/core/base/defs.h>
 #include <ydb/core/base/events.h>
+
+#include <optional>
 
 namespace NKikimrReplication {
     class TStaticCredentials;
@@ -56,6 +60,13 @@ struct TEvYdbProxy {
         EV_REQUEST_RESPONSE(CommitOffset),
         EvEndTopicPartition,
         EvStartTopicReadingSession,
+        EvTopicReaderStatus,
+
+        EvExport = EvBegin + 3 * 100,
+        EV_REQUEST_RESPONSE(ExportToS3),
+        EV_REQUEST_RESPONSE(GetExportToS3Operation),
+        EV_REQUEST_RESPONSE(CancelOperation),
+        EV_REQUEST_RESPONSE(ForgetOperation),
 
         EvEnd,
     };
@@ -128,7 +139,18 @@ struct TEvYdbProxy {
     };
 
     struct TEvTopicReaderGone: public TGenericResponse<TEvTopicReaderGone, EvTopicReaderGone, NYdb::TStatus> {
+        enum class EFailureKind {
+            Unspecified,
+            DataError,
+        };
+
         using TBase::TBase;
+        EFailureKind FailureKind = EFailureKind::Unspecified;
+
+        TEvTopicReaderGone(NYdb::TStatus status, EFailureKind kind)
+            : TBase(std::move(status))
+            , FailureKind(kind)
+        {}
     };
 
     struct TTopicReaderSettings: private NYdb::NTopic::TReadSessionSettings {
@@ -146,6 +168,10 @@ struct TEvYdbProxy {
         }
 
         FLUENT_SETTING_DEFAULT(bool, AutoCommit, true);
+        FLUENT_SETTING_DEFAULT(bool, ReportStats, false);
+        FLUENT_SETTING_DEFAULT(bool, RetryOnSchemeError, false);
+        FLUENT_SETTING_DEFAULT(bool, FailOnDataLoss, false);
+        FLUENT_SETTING_DEFAULT(bool, CheckStatusForDataLoss, false);
 
         #define PROXY_METHOD(name) \
             template <typename... Args> \
@@ -157,6 +183,7 @@ struct TEvYdbProxy {
         PROXY_METHOD(ConsumerName);
         PROXY_METHOD(AppendTopics);
         PROXY_METHOD(MaxMemoryUsageBytes);
+        PROXY_METHOD(Decompress);
 
         #undef PROXY_METHOD
     };
@@ -164,7 +191,7 @@ struct TEvYdbProxy {
     struct TReadTopicSettings {
         using TSelf = TReadTopicSettings;
 
-        // This option allows you to postpone the auto-commit of read messages. All previously 
+        // This option allows you to postpone the auto-commit of read messages. All previously
         // read messages will be commited upon subsequent receipt of TEvPoll with SkipCommit set to false.
         FLUENT_SETTING_DEFAULT(bool, SkipCommit, false);
     };
@@ -225,20 +252,38 @@ struct TEvYdbProxy {
     struct TStartTopicReadingSessionResult {
         explicit TStartTopicReadingSessionResult(const NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent& event)
             : ReadSessionId(event.GetPartitionSession()->GetReadSessionId())
+            , CommittedOffset(event.GetCommittedOffset())
+            , ReadOffset(event.GetReadOffset())
+            , RetainedStartOffset(event.GetRetainedStartOffset())
         {
         }
 
-        explicit TStartTopicReadingSessionResult(const TString& readSessionId)
+        TStartTopicReadingSessionResult(const TString& readSessionId, ui64 committedOffset, std::optional<ui64> retainedStartOffset)
             : ReadSessionId(readSessionId)
+            , CommittedOffset(committedOffset)
+            , ReadOffset(committedOffset)
+            , RetainedStartOffset(retainedStartOffset)
         {
         }
 
         void Out(IOutputStream& out) const;
 
         TString ReadSessionId;
+        ui64 CommittedOffset;
+        ui64 ReadOffset;
+        std::optional<ui64> RetainedStartOffset;
     };
 
     struct TEvStartTopicReadingSession: public TGenericResponse<TEvStartTopicReadingSession, EvStartTopicReadingSession, TStartTopicReadingSessionResult> {
+        using TBase::TBase;
+    };
+
+    struct TTopicReaderStatusResult {
+        TString ReadSessionId;
+        ui64 ReadOffset;
+    };
+
+    struct TEvTopicReaderStatus: public TGenericResponse<TEvTopicReaderStatus, EvTopicReaderStatus, TTopicReaderStatusResult> {
         using TBase::TBase;
     };
 
@@ -280,6 +325,11 @@ struct TEvYdbProxy {
     DEFINE_GENERIC_REQUEST_RESPONSE(CreateTopicReader, TActorId, TTopicReaderSettings);
     DEFINE_GENERIC_REQUEST_RESPONSE(ReadTopic, TReadTopicResult, TReadTopicSettings);
     DEFINE_GENERIC_REQUEST_RESPONSE(CommitOffset, NYdb::TStatus, std::string, ui64, std::string, ui64, NYdb::NTopic::TCommitOffsetSettings);
+
+    DEFINE_GENERIC_REQUEST_RESPONSE(ExportToS3, NYdb::NExport::TExportToS3Response, NYdb::NExport::TExportToS3Settings);
+    DEFINE_GENERIC_REQUEST_RESPONSE(GetExportToS3Operation, NYdb::NExport::TExportToS3Response, NYdb::TOperation::TOperationId);
+    DEFINE_GENERIC_REQUEST_RESPONSE(CancelOperation, NYdb::TStatus, NYdb::TOperation::TOperationId);
+    DEFINE_GENERIC_REQUEST_RESPONSE(ForgetOperation, NYdb::TStatus, NYdb::TOperation::TOperationId);
 
     #undef DEFINE_GENERIC_REQUEST_RESPONSE
     #undef DEFINE_GENERIC_RESPONSE

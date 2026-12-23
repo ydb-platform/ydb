@@ -7,7 +7,14 @@ PEERDIR(
 )
 
 SRCS(
+    parser_cache.cpp
     proto_parser.cpp
+)
+
+PEERDIR_FROM_POLICY(
+    ALLOW
+    extsearch/geo/tools/yql_formatter
+    logos/projects/ads/mldwh/querygen
 )
 
 END()

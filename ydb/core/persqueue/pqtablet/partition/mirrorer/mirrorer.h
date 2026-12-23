@@ -2,6 +2,7 @@
 
 #include <ydb/core/persqueue/common/actor.h>
 #include <ydb/core/persqueue/events/internal.h>
+#include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/public/counters/percentile_counter.h>
 #include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/library/persqueue/counter_time_keeper/counter_time_keeper.h>
@@ -17,14 +18,8 @@ private:
     const TDuration WRITE_RETRY_TIMEOUT_MAX = TDuration::Seconds(1);
     const TDuration WRITE_RETRY_TIMEOUT_START = TDuration::MilliSeconds(1);
 
-    const TDuration CONSUMER_INIT_TIMEOUT_MAX = TDuration::Seconds(60);
-    const TDuration CONSUMER_INIT_TIMEOUT_START = TDuration::Seconds(5);
-
     const TDuration CONSUMER_INIT_INTERVAL_MAX = TDuration::Seconds(60);
     const TDuration CONSUMER_INIT_INTERVAL_START = TDuration::Seconds(1);
-
-    const TDuration READ_RETRY_TIMEOUT_MAX = TDuration::Seconds(1);
-    const TDuration READ_RETRY_TIMEOUT_START = TDuration::MilliSeconds(1);
 
     const TDuration UPDATE_COUNTERS_INTERVAL = TDuration::Seconds(5);
 
@@ -55,6 +50,9 @@ private:
             HFuncTraced(TEvPQ::TEvRetryWrite, HandleRetryWrite);
             HFuncTraced(TEvPersQueue::TEvResponse, Handle);
             HFuncTraced(TEvPQ::TEvUpdateCounters, Handle);
+            HFuncTraced(TEvPQ::TEvRewindCommitResult, HandleRewindCommit);
+            HFuncTraced(TEvPQ::TEvPersistDone, Handle);
+            HFuncTraced(TEvPQ::TEvReadBalancerChanged, Handle);
             HFuncTraced(TEvents::TEvPoisonPill, Handle);
         default:
             break;
@@ -68,12 +66,16 @@ private:
         TRACE_EVENT(NKikimrServices::PQ_MIRRORER);
         switch (ev->GetTypeRewrite()) {
             HFuncTraced(TEvPQ::TEvChangePartitionConfig, HandleChangeConfig);
+            HFuncTraced(TEvPQ::TEvCredentialsCreated, HandleCredentialsCreated);
             CFunc(TEvents::TSystem::Wakeup, HandleWakeup);
             HFuncTraced(TEvPQ::TEvRequestPartitionStatus, RequestSourcePartitionStatus);
             HFuncTraced(TEvPQ::TEvRetryWrite, HandleRetryWrite);
             HFuncTraced(TEvPersQueue::TEvResponse, Handle);
             HFuncTraced(TEvPQ::TEvUpdateCounters, Handle);
             HFuncTraced(TEvPQ::TEvReaderEventArrived, ProcessNextReaderEvent);
+            HFuncTraced(TEvPQ::TEvRewindCommitResult, HandleRewindCommit);
+            HFuncTraced(TEvPQ::TEvPersistDone, Handle);
+            HFuncTraced(TEvPQ::TEvReadBalancerChanged, Handle);
             HFuncTraced(TEvents::TEvPoisonPill, Handle);
         default:
             break;
@@ -82,16 +84,11 @@ private:
 
 private:
     template<class TEvent>
-    void ScheduleWithIncreasingTimeout(const TActorId& recipient, TDuration& timeout, const TDuration& maxTimeout, const TActorContext &ctx) {
-        ctx.Schedule(timeout, std::make_unique<IEventHandle>(recipient, SelfId(), new TEvent()));
+    void ScheduleWithIncreasingTimeout(const TActorId& recipient, TDuration& timeout, const TDuration& maxTimeout, const TActorContext &ctx, ui64 cookie = 0) {
+        ctx.Schedule(timeout, std::make_unique<IEventHandle>(recipient, SelfId(), new TEvent(), 0, cookie));
         timeout = Min(timeout * 2, maxTimeout);
     }
 
-    bool AddToWriteRequest(
-        NKikimrClient::TPersQueuePartitionRequest& request,
-        NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent::TCompressedMessage& message,
-        bool& incorrectRequest
-    );
     void ProcessError(const TActorContext& ctx, const TString& msg);
     void ProcessError(const TActorContext& ctx, const TString& msg, const NKikimrClient::TResponse& response);
     void AfterSuccesWrite(const TActorContext& ctx);
@@ -106,9 +103,12 @@ private:
     void ProcessNextReaderEvent(TEvPQ::TEvReaderEventArrived::TPtr& ev, const TActorContext& ctx);
     void DoProcessNextReaderEvent(const TActorContext& ctx, bool wakeup=false);
 
-    TString BuildLogPrefix() const override;
+    bool TryRewindCommittedOffset(const TActorContext& ctx);
+
+    TStructuredMessage BuildLogPrefix() const override;
 
     TString GetCurrentState() const;
+
 
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType();
@@ -127,30 +127,34 @@ public:
     void Handle(TEvents::TEvPoisonPill::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPersQueue::TEvResponse::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPQ::TEvUpdateCounters::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPQ::TEvPersistDone::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPQ::TEvReadBalancerChanged::TPtr& ev, const TActorContext& ctx);
     void HandleChangeConfig(TEvPQ::TEvChangePartitionConfig::TPtr& ev, const TActorContext& ctx);
     void TryToRead(const TActorContext& ctx);
     void TryToWrite(const TActorContext& ctx);
     void TryToSplitMerge(const TActorContext& ctx);
+    void TryToSendReplicationData(const TActorContext& ctx);
     void HandleInitCredentials(TEvPQ::TEvInitCredentials::TPtr& ev, const TActorContext& ctx);
     void HandleCredentialsCreated(TEvPQ::TEvCredentialsCreated::TPtr& ev, const TActorContext& ctx);
     void HandleRetryWrite(TEvPQ::TEvRetryWrite::TPtr& ev, const TActorContext& ctx);
     void HandleWakeup(const TActorContext& ctx);
     void CreateConsumer(TEvPQ::TEvCreateConsumer::TPtr& ev, const TActorContext& ctx);
+    void HandleRewindCommit(TEvPQ::TEvRewindCommitResult::TPtr& ev, const TActorContext& ctx);
     void RequestSourcePartitionStatus(TEvPQ::TEvRequestPartitionStatus::TPtr& ev, const TActorContext& ctx);
     void RequestSourcePartitionStatus();
     void TryUpdateWriteTimetsamp(const TActorContext &ctx);
-    void AddMessagesToQueue(
-        std::vector<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent::TCompressedMessage>&& messages
-    );
+    void AddMessagesToQueue(std::vector<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent::TCompressedMessage>&& messages);
     void StartWaitNextReaderEvent(const TActorContext& ctx);
 
 private:
     const TActorId PartitionActor;
-    const NPersQueue::TTopicConverterPtr TopicConverter;
+    NPersQueue::TTopicConverterPtr TopicConverter;
     const ui32 Partition;
     const bool IsLocalDC;
     ui64 EndOffset;
+    ui64 ConfirmedEndOffset = 0;
     ui64 OffsetToRead;
+    TMaybe<ui64> LastReadOffset;
     NKikimrPQ::TMirrorPartitionConfig Config;
 
     TDeque<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent::TCompressedMessage> Queue;
@@ -160,16 +164,17 @@ private:
     std::optional<NYdb::NTopic::TReadSessionEvent::TEndPartitionSessionEvent> EndPartitionSessionEvent;
     TDuration WriteRetryTimeout = WRITE_RETRY_TIMEOUT_START;
     TInstant WriteRequestTimestamp;
+    TInstant LastRewindCommitTimestamp;
     NYdb::TCredentialsProviderFactoryPtr CredentialsProvider;
+    TActorId CredentialsInitializer;
+    ui64 CredentialsGeneration = 0;
     std::shared_ptr<NYdb::NTopic::IReadSession> ReadSession;
     ui64 ReaderGeneration = 0;
     NYdb::NTopic::TPartitionSession::TPtr PartitionStream;
     THolder<NYdb::NTopic::TReadSessionEvent::TPartitionSessionStatusEvent> StreamStatus;
     TInstant LastInitStageTimestamp;
 
-    TDuration ConsumerInitTimeout = CONSUMER_INIT_TIMEOUT_START;
     TDuration ConsumerInitInterval = CONSUMER_INIT_INTERVAL_START;
-    TDuration ReadRetryTimeout = READ_RETRY_TIMEOUT_START;
 
     TTabletCountersBase Counters;
 
@@ -188,7 +193,22 @@ private:
     ui64 ReadFeatureId = 0;
     ui64 ReadFuturesInFlight = 0;
     TInstant LastReadEventTime;
+
+    y_absl::flat_hash_map<TString, ui64> OffsetsByConsumers;
+    y_absl::flat_hash_map<TString, ui64> ReplicatedOffsetsByConsumers;
+    TInstant LastReplicationDataTimestamp;
+    TMaybe<ui64> MirroredOffsetToSend;
+    TMaybe<NKikimrPQ::TPQTabletConfig> NewTabletConfig;
+    TMaybe<ui64> LastSentConfigVersion;
 };
+
+bool AppendToWriteRequest(
+    NKikimrClient::TPersQueuePartitionRequest& request,
+    NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent::TCompressedMessage& message,
+    bool& incorrectRequest,
+    ui64& nextOffset,
+    bool mirrorProducerId = true
+);
 
 }// NPQ
 }// NKikimr

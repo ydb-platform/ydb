@@ -1,10 +1,219 @@
-#include "schemeshard__shred_manager.h"
+#include "schemeshard__tenant_shred_manager.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__operation_split_merge.h"
 #include "schemeshard_impl.h"
+#include "schemeshard_table_description.h"
 
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/mind/hive/hive.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
+
+namespace NKikimr::NSchemeShard::NSplitMerge {
+
+// Serializes a proto message into a reusable buffer: clear() keeps the
+// string's capacity between the staged messages of one pass.
+static void SerializePiece(TString& out, const NKikimrTxDataShard::TEvSplit& msg) {
+    out.clear();
+    Y_PROTOBUF_SUPPRESS_NODISCARD msg.SerializeToString(&out);
+}
+
+static void SerializePiece(TString& out, const NKikimrTxDataShard::TEvInitSplitMergeDestination& msg) {
+    out.clear();
+    Y_PROTOBUF_SUPPRESS_NODISCARD msg.SerializeToString(&out);
+}
+
+// The part of a per-src TEvSplit shared by all src shards of the round:
+// operation cookie + all destination ranges. Serialized once, shared by refcount.
+static TString MakeSrcSplitCommonPart(
+    ui64 operationCookie,
+    const NKikimrTxDataShard::TSplitMergeDescription& splitDescription)
+{
+    NKikimrTxDataShard::TEvSplit record;
+    record.SetOperationCookie(operationCookie);
+    record.MutableSplitDescription()->MutableDestinationRanges()->CopyFrom(
+        splitDescription.GetDestinationRanges()
+    );
+    return record.SerializeAsString();
+}
+
+TVector<TShardProposal> BuildSrcTEvSplitProposals(
+    ui64 operationCookie,
+    const NKikimrTxDataShard::TSplitMergeDescription& splitDescription)
+{
+    TVector<TShardProposal> proposals;
+    if (!splitDescription.SourceRangesSize()) {
+        return proposals;
+    }
+    proposals.reserve(splitDescription.SourceRangesSize());
+
+    const TRcBuf commonPart = MakePipeMessageFragment(MakeSrcSplitCommonPart(
+        operationCookie,
+        splitDescription
+    ));
+
+    // Scratch message on a per-call arena: Clear() between shards keeps the
+    // allocated string storage instead of freeing and reallocating it.
+    google::protobuf::Arena arena;
+    auto* scratch = google::protobuf::Arena::CreateMessage<NKikimrTxDataShard::TEvSplit>(&arena);
+    TString scratchBytes;
+
+    for (const auto& range : splitDescription.GetSourceRanges()) {
+        scratch->Clear();
+        *scratch->MutableSplitDescription()->AddSourceRanges() = range;
+        SerializePiece(scratchBytes, *scratch);
+
+        TPipeMessageFragments fragments;
+        fragments.Items.reserve(2);
+        fragments.Items.push_back(commonPart);
+        fragments.Items.push_back(MakePipeMessageFragment(std::move(scratchBytes)));
+        // ShardIdx stays invalid: the bind cookie rides on the tablet id
+        // (owner-generation-proof, see the header).
+        proposals.push_back(TShardProposal{
+            .TabletId = TTabletId(range.GetTabletID()),
+            .Fragments = std::move(fragments),
+        });
+    }
+
+    return proposals;
+}
+
+// The part of every per-dst TEvInitSplitMergeDestination shared by all dst
+// shards of the round: the envelope fields, all source ranges and the
+// shard-independent CreateTable schema, serialized once and shared by
+// refcount.
+static TString MakeDstSplitCommonPart(
+    ui64 operationCookie,
+    ui64 schemeshardTabletId,
+    ui64 subDomainPathId,
+    const NKikimrSubDomains::TProcessingParams& processingParams,
+    const NKikimrSchemeOp::TTableDescription& createTableCommon,
+    const NKikimrTxDataShard::TSplitMergeDescription& splitDescription)
+{
+    NKikimrTxDataShard::TEvInitSplitMergeDestination record;
+    record.SetOperationCookie(operationCookie);
+    record.SetSchemeshardTabletId(schemeshardTabletId);
+    record.SetSubDomainPathId(subDomainPathId);
+    record.MutableProcessingParams()->CopyFrom(processingParams);
+    *record.MutableCreateTable() = createTableCommon;
+    record.MutableSplitDescription()->MutableSourceRanges()->CopyFrom(
+        splitDescription.GetSourceRanges()
+    );
+    return record.SerializeAsString();
+}
+
+TVector<TShardProposal> BuildDstTEvInitSplitMergeDestinationProposals(
+    ui64 operationCookie,
+    ui64 schemeshardTabletId,
+    ui64 subDomainPathId,
+    const NKikimrSubDomains::TProcessingParams& processingParams,
+    TTableInfo& tableInfo,
+    const NKikimrSchemeOp::TTableDescription* descriptionPatch,
+    const NKikimrSchemeOp::TTableDescription* childrenTemplate,
+    const TString& path,
+    const TString& name,
+    TPathId pathId,
+    ui64 alterVersion,
+    const NKikimrTxDataShard::TSplitMergeDescription& splitDescription)
+{
+    TVector<TShardProposal> proposals;
+    if (!splitDescription.DestinationRangesSize()) {
+        return proposals;
+    }
+    proposals.reserve(splitDescription.DestinationRangesSize());
+
+    // The shard-independent CreateTable schema: one description fill against
+    // the first destination range, then strip the per-dst fields - they are
+    // emitted by the delta only (a duplicated PartitionConfig message field
+    // would merge on parse instead of being overridden).
+    const auto& refRange = splitDescription.GetDestinationRanges(0);
+    NKikimrSchemeOp::TTableDescription createTableCommon;
+    FillTableDescriptionForShardIdx(
+        {
+            .TableInfo = tableInfo,
+            .ShardIdx = TShardIdx(schemeshardTabletId, TLocalShardIdx(refRange.GetShardIdx())),
+            .RangeBegin = refRange.GetKeyRangeBegin(),
+            .RangeEnd = refRange.GetKeyRangeEnd(),
+            .RangeBeginInclusive = true,
+            .RangeEndInclusive = false,
+            .DescriptionPatch = descriptionPatch,
+            .ChildrenTemplate = childrenTemplate,
+            .Path = path,
+            .Name = name,
+            .PathId = pathId,
+        },
+        &createTableCommon
+    );
+    createTableCommon.ClearPartitionConfig();
+    createTableCommon.ClearPartitionRangeBegin();
+    createTableCommon.ClearPartitionRangeEnd();
+    createTableCommon.ClearPartitionRangeBeginIsInclusive();
+    createTableCommon.ClearPartitionRangeEndIsInclusive();
+    createTableCommon.ClearTableSchemaVersion();
+
+    const TRcBuf commonPart = MakePipeMessageFragment(MakeDstSplitCommonPart(
+        operationCookie,
+        schemeshardTabletId,
+        subDomainPathId,
+        processingParams,
+        createTableCommon,
+        splitDescription
+    ));
+
+    // Scratch message on a per-call arena: Clear() between shards keeps the
+    // allocated string storage instead of freeing and reallocating it.
+    google::protobuf::Arena arena;
+    auto* scratch = google::protobuf::Arena::CreateMessage<NKikimrTxDataShard::TEvInitSplitMergeDestination>(&arena);
+    TString scratchBytes;
+
+    for (const auto& range : splitDescription.GetDestinationRanges()) {
+        const TShardIdx shardIdx(schemeshardTabletId, TLocalShardIdx(range.GetShardIdx()));
+
+        scratch->Clear();
+        *scratch->MutableSplitDescription()->AddDestinationRanges() = range;
+
+        // Add a new-style CreateTable with correct per-shard settings
+        // WARNING: legacy datashard will ignore this and use the schema
+        // received from some source datashard instead, so schemas must not
+        // diverge during a migration period. That's ok though, since
+        // schemas may only become incompatible after column family storage
+        // configuration is altered, and it's protected with a feature flag.
+        auto* createTableDelta = scratch->MutableCreateTable();
+        createTableDelta->SetPartitionRangeBegin(range.GetKeyRangeBegin());
+        createTableDelta->SetPartitionRangeEnd(range.GetKeyRangeEnd());
+        createTableDelta->SetPartitionRangeBeginIsInclusive(true);
+        createTableDelta->SetPartitionRangeEndIsInclusive(false);
+        createTableDelta->SetTableSchemaVersion(alterVersion);
+        if (tableInfo.TableDescription.HasPartitionConfig()
+            || tableInfo.PerShardPartitionConfig.contains(shardIdx))
+        {
+            // The cache config, tier-projected and patched for this shard:
+            // emitted in the delta only (a duplicated message field would
+            // merge on parse).
+            FillPartitionConfigFromCache(
+                createTableDelta->MutablePartitionConfig(),
+                tableInfo,
+                shardIdx
+            );
+        }
+        SerializePiece(scratchBytes, *scratch);
+
+        TPipeMessageFragments fragments;
+        fragments.Items.reserve(2);
+        fragments.Items.push_back(commonPart);
+        fragments.Items.push_back(MakePipeMessageFragment(std::move(scratchBytes)));
+        proposals.push_back({
+            TTabletId(range.GetTabletID()),
+            shardIdx,
+            std::move(fragments)
+        });
+    }
+
+    return proposals;
+}
+
+}
 
 namespace {
 
@@ -12,30 +221,23 @@ using namespace NKikimr;
 using namespace NSchemeShard;
 
 class TConfigureDestination: public TSubOperationState {
+public:
+    virtual const char* Name() const override final { return "TConfigureDestination"; }
+
 private:
     TOperationId OperationId;
-
-    TString DebugHint() const override {
-        return TStringBuilder()
-                << "TSplitMerge TConfigureDestination"
-                << " operationId# " << OperationId;
-    }
 
 public:
     TConfigureDestination(TOperationId id)
         : OperationId(id)
     {
-        IgnoreMessages(DebugHint(), {TEvHive::TEvCreateTabletReply::EventType});
+        IgnoreMessages({TEvHive::TEvCreateTabletReply::EventType});
     }
 
     bool HandleReply(TEvDataShard::TEvInitSplitMergeDestinationAck::TPtr& ev, TOperationContext& context) override {
-        TTabletId ssId = context.SS->SelfTabletId();
-
-        LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   DebugHint() << " HandleReply TEvInitSplitMergeDestinationAck"
-                               << ", operationId: " << OperationId
-                               << ", at schemeshard: " << ssId
-                               << " message# " << ev->Get()->Record.ShortDebugString());
+        YDB_LOG_INFO_CTX(context.Ctx, "",
+            {"message", ev->Get()->Record.ShortDebugString()},
+        );
 
         NIceDb::TNiceDb db(context.GetDB());
 
@@ -47,17 +249,18 @@ public:
         TTabletId tabletId = TTabletId(ev->Get()->Record.GetTabletId());
         TShardIdx idx = context.SS->MustGetShardIdx(tabletId);
         if (!idx) {
-            LOG_ERROR(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                      "Tablet %" PRIu64 " is not known in TxId %" PRIu64,
-                      tabletId, OperationId.GetTxId());
+            YDB_LOG_ERROR_CTX(context.Ctx, "Tablet is not known in TxId",
+                {"datashard", tabletId},
+                {"txId", OperationId.GetTxId()},
+            );
             return false;
         }
 
         if (!context.SS->ShardInfos.contains(idx)) {
-            LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                       DebugHint() << " Got InitSplitMergeDestinationAck"
-                       << " for unknown shard idx " << idx
-                       << " tabletId " << tabletId);
+            YDB_LOG_INFO_CTX(context.Ctx, "Got InitSplitMergeDestinationAck for unknown shard",
+                {"shardIdx", idx},
+                {"datashard", tabletId},
+            );
             return false;
         }
 
@@ -76,12 +279,7 @@ public:
     }
 
     bool ProgressState(TOperationContext& context) override {
-        TTabletId ssId = context.SS->SelfTabletId();
-
-        LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   "TSplitMerge TConfigureDestination ProgressState"
-                       << ", operationId: " << OperationId
-                       << ", at schemeshard: " << ssId);
+        YDB_LOG_INFO_CTX(context.Ctx, "");
 
         TTxState* txState = context.SS->TxInFlight.FindPtr(OperationId);
         Y_ABORT_UNLESS(txState);
@@ -90,16 +288,6 @@ public:
 
         txState->ClearShardsInProgress();
 
-        // A helper hash map translating tablet id to destination range index
-        THashMap<TTabletId, ui32> dstTabletToRangeIdx;
-
-        auto getDstRangeIdx = [&dstTabletToRangeIdx] (TTabletId tabletId) -> ui32 {
-            auto it = dstTabletToRangeIdx.find(tabletId);
-            Y_VERIFY_S(it != dstTabletToRangeIdx.end(),
-                       "Cannot find range info for destination tablet " << tabletId);
-            return it->second;
-        };
-
         // Fill tablet ids in split description
         NKikimrTxDataShard::TSplitMergeDescription& splitDescr = *txState->SplitDescription;
         for (ui32 i = 0; i < splitDescr.DestinationRangesSize(); ++i) {
@@ -107,7 +295,6 @@ public:
             auto shardIdx = context.SS->MakeLocalId(TLocalShardIdx(rangeDescr->GetShardIdx()));
             auto datashardId = context.SS->ShardInfos[shardIdx].TabletID;
             rangeDescr->SetTabletID(ui64(datashardId));
-            dstTabletToRangeIdx[datashardId] = i;
         }
 
         // Save updated split description
@@ -125,55 +312,59 @@ public:
 
         const ui64 subDomainPathId = context.SS->ResolvePathIdForDomain(txState->TargetPathId).LocalPathId;
 
-        for (const auto& shard: txState->Shards) {
-            // Skip src shard
-            if (shard.Operation != TTxState::CreateParts) {
-                continue;
-            }
+        // The dst events share the envelope, the source ranges and the
+        // shard-independent CreateTable schema; each owns its own destination
+        // range, schema version and partition config (see
+        // NSplitMerge::BuildDstTEvInitSplitMergeDestinationProposals).
+        // DestinationRanges are exactly the op's CreateParts shards - born
+        // together in one loop, set equality pinned at Propose, immutable
+        // since - so the events are bound straight from the ranges: no
+        // Shards scan, no lookup.
+        //
+        // Destination-specific enrichments, computed against the live context
+        // and shipped to the shared fill pipeline as plain data (the
+        // copy-table staging collects them the same way).
+        TPathElement::TPtr pinfo = *context.SS->PathsById.FindPtr(txState->TargetPathId);
+        NKikimrSchemeOp::TTableDescription descriptionPatch;
+        FillHnswPostingTableDescription(*context.SS, txState->TargetPathId, false, &descriptionPatch);
 
-            TTabletId datashardId = context.SS->ShardInfos[shard.Idx].TabletID;
+        NKikimrSchemeOp::TTableDescription childrenTemplate;
+        if (!AppData()->DisableRichTableDescriptionForTest) {
+            context.SS->FillChildrenDescriptionTemplate(txState->TargetPathId, pinfo, false, &childrenTemplate);
+        }
 
-            LOG_DEBUG_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                        "Initializing scheme "
-                            << "on dst datashard: " << datashardId
-                            << " splitOp: " << OperationId
-                            << " alterVersion: " << alterVersion
-                            << " at tablet: " << context.SS->TabletID());
+        TString path;
+        if (!(*tableInfo)->TableDescription.HasPath()) {
+            path = context.SS->PathToString(pinfo);
+        }
 
-            const ui32 rangeIdx = getDstRangeIdx(datashardId);
-            const auto& rangeDescr = splitDescr.GetDestinationRanges(rangeIdx);
+        auto dstProposals = NSplitMerge::BuildDstTEvInitSplitMergeDestinationProposals(
+            ui64(OperationId.GetTxId()),
+            ui64(context.SS->TabletID()),
+            subDomainPathId,
+            context.SS->SelectProcessingParams(txState->TargetPathId),
+            **tableInfo,
+            &descriptionPatch,
+            &childrenTemplate,
+            path,
+            pinfo->Name,
+            txState->TargetPathId,
+            alterVersion,
+            splitDescr
+        );
 
-            // For each destination shard we construct an individual description
-            // that contains all src shards and only this one dst shard with its range
-            NKikimrTxDataShard::TSplitMergeDescription splitDescForShard;
-            splitDescForShard.MutableSourceRanges()->CopyFrom(txState->SplitDescription->GetSourceRanges());
-            splitDescForShard.AddDestinationRanges()->CopyFrom(rangeDescr);
+        for (auto& proposal : dstProposals) {
+            YDB_LOG_DEBUG_CTX(context.Ctx, "Initializing scheme on dst datashard",
+                {"datashard", proposal.TabletId},
+                {"shardIdx", proposal.ShardIdx},
+                {"alterVersion", alterVersion},
+            );
 
-            Y_ABORT_UNLESS(txState->SplitDescription);
-            auto event = MakeHolder<TEvDataShard::TEvInitSplitMergeDestination>(
-                ui64(OperationId.GetTxId()),
-                context.SS->TabletID(),
-                subDomainPathId,
-                splitDescForShard,
-                context.SS->SelectProcessingParams(txState->TargetPathId));
-
-            // Add a new-style CreateTable with correct per-shard settings
-            // WARNING: legacy datashard will ignore this and use the schema
-            // received from some source datashard instead, so schemas must not
-            // diverge during a migration period. That's ok though, since
-            // schemas may only become incompatible after column family storage
-            // configuration is altered, and it's protected with a feature flag.
-            auto tableDesc = event->Record.MutableCreateTable();
-            context.SS->FillTableDescriptionForShardIdx(
-                txState->TargetPathId,
-                shard.Idx,
-                tableDesc,
-                rangeDescr.GetKeyRangeBegin(),
-                rangeDescr.GetKeyRangeEnd(),
-                true, false);
-            context.SS->FillTableSchemaVersion(alterVersion, tableDesc);
-
-            context.OnComplete.BindMsgToPipe(OperationId, datashardId, shard.Idx, event.Release());
+            context.OnComplete.BindMsgToPipe(
+                OperationId, proposal.TabletId, proposal.ShardIdx,
+                TEvDataShard::TEvInitSplitMergeDestination::EventType,
+                std::move(proposal.Fragments)
+            );
         }
 
         txState->UpdateShardsInProgress(TTxState::CreateParts);
@@ -182,29 +373,24 @@ public:
 };
 
 class TTransferData: public TSubOperationState {
+public:
+    virtual const char* Name() const override final { return "TTransferData"; }
+
 private:
     TOperationId OperationId;
-
-    TString DebugHint() const override {
-        return TStringBuilder()
-                << "TSplitMerge TTransferData"
-                << " operationId# " << OperationId;
-    }
 
 public:
     TTransferData(TOperationId id)
         : OperationId(id)
     {
-        IgnoreMessages(DebugHint(), {TEvHive::TEvCreateTabletReply::EventType, TEvDataShard::TEvInitSplitMergeDestinationAck::EventType});
+        IgnoreMessages({TEvHive::TEvCreateTabletReply::EventType, TEvDataShard::TEvInitSplitMergeDestinationAck::EventType});
     }
 
     bool HandleReply(TEvDataShard::TEvSplitAck::TPtr& ev, TOperationContext& context) override {
-        TTabletId ssId = context.SS->SelfTabletId();
-
-        LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   DebugHint() << " HandleReply TEvSplitAck"
-                               << ", at schemeshard: " << ssId
-                               << ", message: " << ev->Get()->Record.ShortDebugString());
+        YDB_LOG_INFO_CTX(context.Ctx, "",
+            {"operationCookie", ev->Get()->Record.GetOperationCookie()},
+            {"datashard", ev->Get()->Record.GetTabletId()},
+        );
 
         NIceDb::TNiceDb db(context.GetDB());
 
@@ -216,22 +402,24 @@ public:
         auto tabletId = TTabletId(ev->Get()->Record.GetTabletId());
         auto srcShardIdx = context.SS->GetShardIdx(tabletId);
         if (!srcShardIdx) {
-            LOG_ERROR(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                      "Tablet %" PRIu64 " is not known in TxId %" PRIu64,
-                      tabletId, OperationId.GetTxId());
+            YDB_LOG_ERROR_CTX(context.Ctx, "Tablet is not known in TxId",
+                {"datashard", tabletId},
+                {"txId", OperationId.GetTxId()},
+            );
             return false;
         }
 
         if (!context.SS->ShardInfos.contains(srcShardIdx)) {
-            LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                       DebugHint() << " Got SplitAck for unknown shard"
-                       << " idx " << srcShardIdx
-                       << " tabletId " << tabletId);
+            YDB_LOG_INFO_CTX(context.Ctx, "Got SplitAck from unknown shard",
+                {"shardIdx", srcShardIdx},
+                {"datashard", tabletId},
+            );
             return false;
         }
 
         txState->ShardsInProgress.erase(srcShardIdx);
-        context.OnComplete.UnbindMsgFromPipe(OperationId, tabletId, srcShardIdx);
+        // The bind cookie rides on the tablet id (TTransferData::ProgressState).
+        context.OnComplete.UnbindMsgFromPipe(OperationId, tabletId, TPipeMessageId(0, ui64(tabletId)));
 
         if (!txState->ShardsInProgress.empty()) {
             // TODO: verify that we only wait for Src shards
@@ -244,66 +432,100 @@ public:
         Y_ABORT_UNLESS(tableInfo);
 
         // Replace all Src datashard(s) with Dst datashard(s)
-        TVector<TTableShardInfo> newPartitioning;
         TVector<TShardIdx> newShardsIdx;
-        THashSet<TShardIdx> allSrcShardIdxs;
+        TVector<TShardIdx> allSrcShardIdxs;
+        // Pre-build the dst partition list in a single pass over txState->Shards.
+        TVector<TTableShardInfo> dstPartitions;
+        const auto now = context.Ctx.Now();
         for (const auto& txShard : txState->Shards) {
-            if (txShard.Operation == TTxState::TransferData)
-                allSrcShardIdxs.insert(txShard.Idx);
+            if (txShard.Operation == TTxState::TransferData) {
+                allSrcShardIdxs.push_back(txShard.Idx);
+            } else if (txShard.Operation == TTxState::CreateParts) {
+                //NOTE: proper dst order in txState->Shards is determined at operation start
+                // and preserved schemeshard restarts
+                Y_ABORT_UNLESS(context.SS->ShardInfos.contains(txShard.Idx));
+                TTableShardInfo dst(txShard.Idx, txShard.RangeEnd);
+                if (tableInfo->IsTTLEnabled()) {
+                    auto& lag = dst.LastCondEraseLag;
+                    Y_DEBUG_ABORT_UNLESS(!lag.Defined());
+                    lag = now - dst.LastCondErase;
+                    context.SS->TabletCounters->Percentile()[COUNTER_NUM_SHARDS_BY_TTL_LAG].IncrementFor(lag->Seconds());
+                }
+                newShardsIdx.push_back(dst.ShardIdx);
+                dstPartitions.push_back(std::move(dst));
+            }
         }
 
-        bool dstAdded = false;
-        const auto now = context.Ctx.Now();
-        for (const auto& shard : tableInfo->GetPartitions()) {
-            if (allSrcShardIdxs.contains(shard.ShardIdx)) {
-                if (auto& lag = shard.LastCondEraseLag) {
-                    context.SS->TabletCounters->Percentile()[COUNTER_NUM_SHARDS_BY_TTL_LAG].DecrementFor(lag->Seconds());
-                    lag.Clear();
-                }
-
-                if (dstAdded) {
-                    continue;
-                }
-
-                for (const auto& txShard : txState->Shards) {
-                    if (txShard.Operation != TTxState::CreateParts)
-                        continue;
-
-                    // TODO: make sure dst are sorted by range end
-                    Y_ABORT_UNLESS(context.SS->ShardInfos.contains(txShard.Idx));
-                    TTableShardInfo dst(txShard.Idx, txShard.RangeEnd);
-
-                    if (tableInfo->IsTTLEnabled()) {
-                        auto& lag = dst.LastCondEraseLag;
-                        Y_DEBUG_ABORT_UNLESS(!lag.Defined());
-
-                        lag = now - dst.LastCondErase;
-                        context.SS->TabletCounters->Percentile()[COUNTER_NUM_SHARDS_BY_TTL_LAG].IncrementFor(lag->Seconds());
+        // Clear TTL lag counters for src shards (O(k) instead of O(N)).
+        if (tableInfo->IsTTLEnabled()) {
+            for (const TShardIdx& srcIdx : allSrcShardIdxs) {
+                if (auto* p = tableInfo->GetPartitionStore().FindPtr(srcIdx)) {
+                    if (auto& lag = p->LastCondEraseLag) {
+                        context.SS->TabletCounters->Percentile()[COUNTER_NUM_SHARDS_BY_TTL_LAG].DecrementFor(lag->Seconds());
+                        lag.Clear();
                     }
-
-                    newPartitioning.push_back(dst);
-                    newShardsIdx.push_back(dst.ShardIdx);
                 }
-
-                dstAdded = true;
-            } else {
-                newPartitioning.push_back(shard);
             }
         }
 
         auto oldAggrStats = tableInfo->GetStats().Aggregated;
 
-        // Delete the whole old partitioning and persist the whole new partitioning as the indexes have changed
-        context.SS->PersistTablePartitioningDeletion(db, tableId, tableInfo);
-        context.SS->SetPartitioning(tableId, tableInfo, std::move(newPartitioning));
-        if (context.SS->EnableShred && context.SS->ShredManager->GetStatus() == EShredStatus::IN_PROGRESS) {
-            context.OnComplete.Send(context.SS->SelfId(), new TEvPrivate::TEvAddNewShardToShred(std::move(newShardsIdx)));
+        // srcFirstIdx: position of the first src shard in Partitions (O(k) via Position field).
+        ui64 srcFirstIdx = Max<ui64>(); // sentinel — will be overwritten
+        for (const TShardIdx& s : allSrcShardIdxs) {
+            const auto* p = tableInfo->GetPartitionStore().FindPtr(s);
+            Y_ABORT_UNLESS(p);
+            srcFirstIdx = Min(srcFirstIdx, p->Position);
         }
-        context.SS->PersistTablePartitioning(db, tableId, tableInfo);
-        context.SS->PersistTablePartitionStats(db, tableId, tableInfo);
+        Y_ABORT_UNLESS(srcFirstIdx != Max<ui64>());
+
+        ui64 partitionsSkipped = 0;
+        ui64 partitionsRewritten = 0;
+
+        // Whether this op deepens the by-load split lineage: set at Propose from the
+        // request and persisted with the tx state (TxInFlightV2), so it survives reboot.
+        // Absent (pre-upgrade or non-by-load ops) means false.
+        const bool loadSplitLineage = txState->LoadSplitLineage;
+        // Tx-level snapshot of the feature flag (AppData() global, as used elsewhere in schemeshard).
+        const bool trackSplitMergeDemand = AppData()->FeatureFlags.GetEnableSplitMergeDemandTracking();
+
+        if (tableInfo->PartitionsInShardIdxFormat) {
+            // O(k) fast path: touch only src/dst rows in TablePartitionsByShardIdx.
+            const auto kAdded = newShardsIdx.size();
+
+            context.SS->PersistTablePartitioningByShardIdxDelete(db, tableId, tableInfo, allSrcShardIdxs);
+            context.SS->ApplySplitMerge(tableId, tableInfo, std::move(dstPartitions), allSrcShardIdxs, srcFirstIdx, trackSplitMergeDemand, loadSplitLineage);
+            context.SS->PersistTablePartitioningByShardIdxInsert(db, tableId, tableInfo, srcFirstIdx, kAdded);
+            context.SS->PersistTablePartitioningVersion(db, tableId, tableInfo);
+
+            const ui64 newPartitionCount = tableInfo->GetPartitions().size();
+            partitionsSkipped = newPartitionCount - kAdded;
+            partitionsRewritten = kAdded;
+        } else {
+            // O(N) slow path: full or partial rewrite in TablePartitions.
+            ui64 splitStartIdx = AppData()->FeatureFlags.GetEnableSplitMergePartialPersistence() ? srcFirstIdx : 0;
+
+            context.SS->PersistTablePartitioningDeletion(db, tableId, tableInfo, splitStartIdx);
+            context.SS->ApplySplitMerge(tableId, tableInfo, std::move(dstPartitions), allSrcShardIdxs, srcFirstIdx, trackSplitMergeDemand, loadSplitLineage);
+            context.SS->PersistTablePartitioning(db, tableId, tableInfo, splitStartIdx);
+            context.SS->PersistAllTablePartitionStats(db, tableId, tableInfo, splitStartIdx);
+
+            const ui64 newPartitionCount = tableInfo->GetPartitions().size();
+            partitionsSkipped = splitStartIdx;
+            partitionsRewritten = newPartitionCount - splitStartIdx;
+        }
+
+        context.SS->TabletCounters->Cumulative()[COUNTER_SPLIT_MERGE_PARTITIONS_SKIPPED].Increment(partitionsSkipped);
+        context.SS->TabletCounters->Cumulative()[COUNTER_SPLIT_MERGE_PARTITIONS_REWRITTEN].Increment(partitionsRewritten);
 
         context.SS->TabletCounters->Simple()[COUNTER_TABLE_SHARD_ACTIVE_COUNT].Sub(allSrcShardIdxs.size());
         context.SS->TabletCounters->Simple()[COUNTER_TABLE_SHARD_INACTIVE_COUNT].Add(allSrcShardIdxs.size());
+
+        context.SS->ProcessForcedCompactionOnSplitMerge(db, tableId, allSrcShardIdxs, newShardsIdx);
+
+        if (context.SS->EnableShred && context.SS->TenantShredManager->GetStatus() == EShredStatus::IN_PROGRESS) {
+            context.OnComplete.Send(context.SS->SelfId(), new TEvPrivate::TEvAddNewShardToShred(std::move(newShardsIdx)));
+        }
 
         if (!tableInfo->IsBackup && !tableInfo->IsShardsStatsDetached()) {
             auto newAggrStats = tableInfo->GetStats().Aggregated;
@@ -327,11 +549,7 @@ public:
     }
 
     bool ProgressState(TOperationContext& context) override {
-        TTabletId ssId = context.SS->SelfTabletId();
-
-        LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   DebugHint() << " ProgressState"
-                               << ", at schemeshard: " << ssId);
+        YDB_LOG_INFO_CTX(context.Ctx, "");
 
         TTxState* txState = context.SS->TxInFlight.FindPtr(OperationId);
         Y_ABORT_UNLESS(txState);
@@ -340,24 +558,33 @@ public:
 
         txState->ClearShardsInProgress();
 
-        for (const auto& shard : txState->Shards) {
-            // Skip Dst shards
-            if (shard.Operation != TTxState::TransferData)
-                continue;
+        Y_ABORT_UNLESS(txState->SplitDescription);
+        const auto& splitDescr = *txState->SplitDescription;
 
-            auto datashardId = context.SS->ShardInfos[shard.Idx].TabletID;
+        // All src events share the common part; each owns only its own range
+        // delta (see NSplitMerge::BuildSrcTEvSplitProposals). Iterating the
+        // ranges is safe: they are exactly the op's src shards - born
+        // together at Propose, set equality pinned there by an assertion,
+        // immutable since (a restart shuffles the Shards order, not the set).
+        // The tablet ids were filled by TConfigureDestination (ExtraBytes).
+        auto srcProposals = NSplitMerge::BuildSrcTEvSplitProposals(ui64(OperationId.GetTxId()), splitDescr);
 
-            LOG_DEBUG_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                        DebugHint() << " Starting split on src datashard " << datashardId
-                        << " splitOpId# " << OperationId
-                        << " at tablet " << context.SS->TabletID());
+        for (auto& proposal : srcProposals) {
+            YDB_LOG_DEBUG_CTX(context.Ctx, "Starting split on src datashard",
+                {"datashard", proposal.TabletId},
+            );
 
-            auto event = MakeHolder<TEvDataShard::TEvSplit>(ui64(OperationId.GetTxId()));
-
-            Y_ABORT_UNLESS(txState->SplitDescription);
-            event->Record.MutableSplitDescription()->CopyFrom(*txState->SplitDescription);
-
-            context.OnComplete.BindMsgToPipe(OperationId, datashardId, shard.Idx, event.Release());
+            // The cookie rides on the tablet id: no shard idx is resolved,
+            // so a migrated shard's foreign owner cannot corrupt the bind;
+            // the ack unbinds by the same tablet id (one message per
+            // operation and src tablet keeps the cookie unique).
+            context.OnComplete.BindMsgToPipe(
+                OperationId,
+                proposal.TabletId,
+                TPipeMessageId(0, ui64(proposal.TabletId)),
+                TEvDataShard::TEvSplit::EventType,
+                std::move(proposal.Fragments)
+            );
         }
 
         txState->UpdateShardsInProgress(TTxState::TransferData);
@@ -366,30 +593,26 @@ public:
 };
 
 class TNotifySrc: public TSubOperationState {
+public:
+    virtual const char* Name() const override final { return "TNotifySrc"; }
+
 private:
     TOperationId OperationId;
 
-    TString DebugHint() const override {
-        return TStringBuilder()
-                << "TSplitMerge TNotifySrc"
-                << ", operationId: " << OperationId;
-    }
 public:
     TNotifySrc(TOperationId id)
         : OperationId(id)
     {
-        IgnoreMessages(DebugHint(), {TEvHive::TEvCreateTabletReply::EventType, TEvDataShard::TEvInitSplitMergeDestinationAck::EventType,  TEvDataShard::TEvSplitAck::EventType});
+        IgnoreMessages({TEvHive::TEvCreateTabletReply::EventType, TEvDataShard::TEvInitSplitMergeDestinationAck::EventType,  TEvDataShard::TEvSplitAck::EventType});
     }
 
 
     bool HandleReply(TEvDataShard::TEvSplitPartitioningChangedAck::TPtr& ev, TOperationContext& context) override {
-        auto ssId = context.SS->SelfTabletId();
         auto tabletId = TTabletId(ev->Get()->Record.GetTabletId());
 
-        LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   DebugHint() << " HandleReply TEvSplitPartitioningChangedAck"
-                               << ", from datashard: " << tabletId
-                               << ", at schemeshard: " << ssId);
+        YDB_LOG_INFO_CTX(context.Ctx, "",
+            {"datashard", tabletId},
+        );
 
         TTxState* txState = context.SS->FindTx(OperationId);
         Y_ABORT_UNLESS(txState);
@@ -399,17 +622,18 @@ public:
 
         auto idx = context.SS->GetShardIdx(tabletId);
         if (!idx) {
-            LOG_ERROR_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                        "Datashard is not listed in tablet to shard map"
-                            << ", datashard: " << tabletId
-                            << ", opId: " << OperationId);
+            YDB_LOG_ERROR_CTX(context.Ctx, "Datashard is not listed in tablet-to-shard map",
+                {"datashard", tabletId},
+            );
             return false;
         }
 
         if (!txState->ShardsInProgress.contains(idx)) {
             // TODO: verify that this is a repeated event from known Src shard, not a random one
-            LOG_INFO(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                     "Got SplitPartitioningChangedAck from shard %" PRIu64 " that is not a  part ot Tx %" PRIu64, tabletId, OperationId.GetTxId());
+            YDB_LOG_INFO_CTX(context.Ctx, "Got SplitPartitioningChangedAck from shard that is not a part of Tx",
+                {"datashard", tabletId},
+                {"txId", OperationId.GetTxId()},
+            );
             return false;
         }
 
@@ -430,11 +654,7 @@ public:
     bool ProgressState(TOperationContext& context) override {
         //By this moment the partitioning scheme of the table has been switched and is visible to the users
         //We just want notify Src shard that it should reject all new transactions and return SchemeChanged error
-        TTabletId ssId = context.SS->SelfTabletId();
-
-        LOG_INFO_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                   DebugHint() << " ProgressState"
-                               << ", at schemeshard: " << ssId);
+        YDB_LOG_INFO_CTX(context.Ctx, "");
 
         TTxState* txState = context.SS->TxInFlight.FindPtr(OperationId);
         Y_ABORT_UNLESS(txState);
@@ -454,18 +674,20 @@ public:
             }
 
             if (!context.SS->ShardInfos.contains(shard.Idx) || context.SS->ShardDeleter.Has(shard.Idx)) {
-                LOG_DEBUG(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                          "Src datashard idx %" PRIu64 " for splitOp# %" PRIu64 " is already deleted or is intended to at tablet %" PRIu64,
-                          shard.Idx, OperationId.GetTxId(), context.SS->TabletID());
+                YDB_LOG_DEBUG_CTX(context.Ctx, "Src datashard is already deleted or is intended to",
+                    {"shardIdx", shard.Idx},
+                    {"txId", OperationId.GetTxId()},
+                );
                 continue;
             }
 
             auto datashardId = context.SS->ShardInfos[shard.Idx].TabletID;
 
             needToNotifySrc = true;
-            LOG_DEBUG(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                      "Notify src datashard %" PRIu64 " on partitioning changed splitOp# %" PRIu64 " at tablet %" PRIu64,
-                      datashardId, OperationId.GetTxId(), context.SS->TabletID());
+            YDB_LOG_DEBUG_CTX(context.Ctx, "Notify src datashard on partitioning changed",
+                {"datashard", datashardId},
+                {"txId", OperationId.GetTxId()},
+            );
 
             THolder<TEvDataShard::TEvSplitPartitioningChanged> event = MakeHolder<TEvDataShard::TEvSplitPartitioningChanged>(ui64(OperationId.GetTxId()));
 
@@ -488,6 +710,9 @@ public:
 };
 
 class TSplitMerge: public TSubOperation {
+public:
+    virtual const char* Name() const override final { return "TSplitMerge"; }
+
     static TTxState::ETxState NextState() {
         return TTxState::CreateParts;
     }
@@ -551,8 +776,8 @@ public:
             ui64 piPrev = srcPartitionIdxs[i-1];
 
             if (pi != piPrev + 1) {
-                auto shardIdx = tableInfo->GetPartitions()[pi].ShardIdx;
-                auto shardIdxPrev = tableInfo->GetPartitions()[piPrev].ShardIdx;
+                auto shardIdx = tableInfo->GetPartitions()[pi]->ShardIdx;
+                auto shardIdxPrev = tableInfo->GetPartitions()[piPrev]->ShardIdx;
 
                 errStr = TStringBuilder()
                     << "Partitions are not consecutive at index " << i << " : #" << piPrev << "(" << context.SS->ShardInfos[shardIdxPrev].TabletID << ")"
@@ -564,7 +789,7 @@ public:
         TString firstRangeBegin;
         if (srcPartitionIdxs[0] != 0) {
             // Take the end of previous shard
-            firstRangeBegin = tableInfo->GetPartitions()[srcPartitionIdxs[0]-1].EndOfRange;
+            firstRangeBegin = tableInfo->GetPartitions()[srcPartitionIdxs[0]-1]->EndOfRange;
         } else {
             TVector<TCell> firstKey;
             ui32 keyColCount = 0;
@@ -583,11 +808,11 @@ public:
         TString prevRangeEnd = firstRangeBegin;
         for (ui64 pi : srcPartitionIdxs) {
             auto* srcRange = op.SplitDescription->AddSourceRanges();
-            auto shardIdx = tableInfo->GetPartitions()[pi].ShardIdx;
+            auto shardIdx = tableInfo->GetPartitions()[pi]->ShardIdx;
             srcRange->SetShardIdx(ui64(shardIdx.GetLocalId()));
             srcRange->SetTabletID(ui64(context.SS->ShardInfos[shardIdx].TabletID));
             srcRange->SetKeyRangeBegin(prevRangeEnd);
-            TString rangeEnd = tableInfo->GetPartitions()[pi].EndOfRange;
+            TString rangeEnd = tableInfo->GetPartitions()[pi]->EndOfRange;
             srcRange->SetKeyRangeEnd(rangeEnd);
             prevRangeEnd = rangeEnd;
         }
@@ -599,7 +824,7 @@ public:
         auto idx = context.SS->RegisterShardInfo(datashardInfo);
 
         ui64 lastSrcPartition = srcPartitionIdxs.back();
-        TString lastRangeEnd = tableInfo->GetPartitions()[lastSrcPartition].EndOfRange;
+        TString lastRangeEnd = tableInfo->GetPartitions()[lastSrcPartition]->EndOfRange;
 
         TTxState::TShardOperation dstShardOp(idx, ETabletType::DataShard, TTxState::CreateParts);
         dstShardOp.RangeEnd = lastRangeEnd;
@@ -631,7 +856,7 @@ public:
             return false;
         }
 
-        auto srcShardIdx = tableInfo->GetPartitions()[srcPartitionIdx].ShardIdx;
+        auto srcShardIdx = tableInfo->GetPartitions()[srcPartitionIdx]->ShardIdx;
         const auto forceShardSplitSettings = context.SS->SplitSettings.GetForceShardSplitSettings();
 
         if (tableInfo->GetExpectedPartitionCount() + count - 1 > tableInfo->GetMaxPartitionsCount() &&
@@ -660,20 +885,24 @@ public:
         }
 
         // Last dst shard ends where src shard used to end
-        rangeEnds.push_back(tableInfo->GetPartitions()[srcPartitionIdx].EndOfRange);
+        rangeEnds.push_back(tableInfo->GetPartitions()[srcPartitionIdx]->EndOfRange);
 
         op.SplitDescription = std::make_shared<NKikimrTxDataShard::TSplitMergeDescription>();
         auto* srcRange = op.SplitDescription->AddSourceRanges();
         srcRange->SetShardIdx(ui64(srcShardIdx.GetLocalId()));
         srcRange->SetTabletID(ui64(context.SS->ShardInfos[srcShardIdx].TabletID));
-        srcRange->SetKeyRangeEnd(tableInfo->GetPartitions()[srcPartitionIdx].EndOfRange);
+        srcRange->SetKeyRangeEnd(tableInfo->GetPartitions()[srcPartitionIdx]->EndOfRange);
 
         // Check that ranges are sorted in ascending order
+        // The parsed cells point directly into the source buffers
+        // (rangeEnds elements and EndOfRange), which are alive and
+        // unmodified for the whole scope of this check.
         TVector<TCell> prevKey;
+        TVector<TCell> key;
         if (srcPartitionIdx != 0) {
             // Take the end of previous shard
-            TSerializedCellVec key(tableInfo->GetPartitions()[srcPartitionIdx-1].EndOfRange);
-            prevKey.assign(key.GetCells().begin(), key.GetCells().end());
+            Y_ENSURE(TSerializedCellVec::TryParseCells(
+                tableInfo->GetPartitions()[srcPartitionIdx-1]->EndOfRange, prevKey));
         } else {
             // Or start from (NULL, NULL, .., NULL)
             prevKey.resize(keyColTypeIds.size());
@@ -682,12 +911,12 @@ public:
         srcRange->SetKeyRangeBegin(firstRangeBegin);
 
         for (ui32 i = 0; i < rangeEnds.size(); ++i) {
-            TSerializedCellVec key(rangeEnds[i]);
-            if (CompareBorders<true, true>(prevKey, key.GetCells(), true, true, keyColTypeIds) >= 0) {
+            Y_ENSURE(TSerializedCellVec::TryParseCells(rangeEnds[i], key));
+            if (CompareBorders<true, true>(prevKey, key, true, true, keyColTypeIds) >= 0) {
                 errStr = Sprintf("Partition ranges are not sorted at index %u", i);
                 return false;
             }
-            prevKey.assign(key.GetCells().begin(), key.GetCells().end());
+            prevKey.swap(key);
         }
 
         // Allocate new datashard ids
@@ -731,7 +960,7 @@ public:
         TString firstRangeBegin;
         if (srcPartitionIdxs[0] != 0) {
             // Take the end of previous shard
-            firstRangeBegin = tableInfo->GetPartitions()[srcPartitionIdxs[0]-1].EndOfRange;
+            firstRangeBegin = tableInfo->GetPartitions()[srcPartitionIdxs[0]-1]->EndOfRange;
         } else {
             TVector<TCell> firstKey;
             ui32 keyColCount = 0;
@@ -750,11 +979,11 @@ public:
         TString prevRangeEnd = firstRangeBegin;
         for (ui64 pi : srcPartitionIdxs) {
             auto* srcRange = op.SplitDescription->AddSourceRanges();
-            auto shardIdx = tableInfo->GetPartitions()[pi].ShardIdx;
+            auto shardIdx = tableInfo->GetPartitions()[pi]->ShardIdx;
             srcRange->SetShardIdx(ui64(shardIdx.GetLocalId()));
             srcRange->SetTabletID(ui64(context.SS->ShardInfos[shardIdx].TabletID));
             srcRange->SetKeyRangeBegin(prevRangeEnd);
-            TString rangeEnd = tableInfo->GetPartitions()[pi].EndOfRange;
+            TString rangeEnd = tableInfo->GetPartitions()[pi]->EndOfRange;
             srcRange->SetKeyRangeEnd(rangeEnd);
             prevRangeEnd = rangeEnd;
         }
@@ -766,7 +995,7 @@ public:
         auto idx = context.SS->RegisterShardInfo(datashardInfo);
 
         ui64 lastSrcPartition = srcPartitionIdxs.back();
-        TString lastRangeEnd = tableInfo->GetPartitions()[lastSrcPartition].EndOfRange;
+        TString lastRangeEnd = tableInfo->GetPartitions()[lastSrcPartition]->EndOfRange;
 
         TTxState::TShardOperation dstShardOp(idx, ETabletType::DataShard, TTxState::CreateParts);
         dstShardOp.RangeEnd = lastRangeEnd;
@@ -780,7 +1009,7 @@ public:
         return true;
     }
 
-    THolder<TProposeResponse> Propose(const TString&, TOperationContext& context) override {
+    THolder<TProposeResponse> Propose(const TString&, TProposeContext& context) override {
         const TTabletId ssId = context.SS->SelfTabletId();
 
         const auto& info = Transaction.GetSplitMergeTablePartitions();
@@ -795,25 +1024,23 @@ public:
             pathId = context.SS->MakeLocalId(TLocalPathId(info.GetTableLocalId()));
         }
 
-        LOG_NOTICE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-            "TSplitMerge Propose"
-            << ", tableStr: " << info.GetTablePath()
-            << ", tableId: " << pathId
-            << ", opId: " << OperationId
-            << ", at schemeshard: " << ssId
-            << ", request: " << info.ShortDebugString());
+        YDB_LOG_NOTICE_CTX(context.Ctx, "",
+            {"tablePath", info.GetTablePath()},
+            {"tableId", pathId},
+            {"request", info.ShortDebugString()},
+        );
 
         auto result = MakeHolder<TProposeResponse>(NKikimrScheme::StatusAccepted, ui64(OperationId.GetTxId()), ui64(ssId));
 
         auto setResultError = [&](NKikimrScheme::EStatus status, const TString& error) {
             result->SetError(status, error);
-            LOG_WARN_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                "TSplitMerge Propose failed " << status << " " << error
-                << ", tableStr: " << info.GetTablePath()
-                << ", tableId: " << pathId
-                << ", opId: " << OperationId
-                << ", at schemeshard: " << ssId
-                << ", request: " << info.ShortDebugString());
+            YDB_LOG_WARN_CTX(context.Ctx, "Propose failed",
+                {"status", status},
+                {"error", error},
+                {"tablePath", info.GetTablePath()},
+                {"tableId", pathId},
+                {"request", info.ShortDebugString()},
+            );
         };
 
         TString errStr;
@@ -827,6 +1054,10 @@ public:
         TPath path = pathId
             ? TPath::Init(pathId, context.SS)
             : TPath::Resolve(info.GetTablePath(), context.SS);
+        if (path.IsResolved() && context.SS->IsDatabaseFreezeBlocking(path.Base()->PathId)) {
+            setResultError(NKikimrScheme::StatusPreconditionFailed, "Database is frozen for partitioning changes");
+            return result;
+        }
         {
             TPath::TChecker checks = path.Check();
             checks
@@ -880,7 +1111,18 @@ public:
             return result;
         }
 
-        const THashMap<TShardIdx, ui64>& shardIdx2partition = tableInfo->GetShard2PartitionIdx();
+        // Duplication check: no internal path produces duplicates,
+        // but manual request via ydb cli can contain anything.
+        {
+            THashSet<ui64> seen;
+            for (const auto i : info.GetSourceTabletId()) {
+                if (!seen.insert(i).second) {
+                    TString errMsg = TStringBuilder() << "Duplicate SourceTabletId: " << i;
+                    setResultError(NKikimrScheme::StatusInvalidParameter, errMsg);
+                    return result;
+                }
+            }
+        }
 
         TVector<ui64> srcPartitionIdxs;
         i64 totalSrcPartCount = 0;
@@ -903,7 +1145,9 @@ public:
                 return result;
             }
 
-            if (!shardIdx2partition.contains(srcShardIdx)) {
+            const auto* partition = tableInfo->GetPartitionStore().FindPtr(srcShardIdx);
+
+            if (partition == nullptr) {
                 TString errMsg = TStringBuilder()
                     << "shard doesn't present at schemeshard at table"
                     << ", tablet: " << srcTabletId
@@ -913,7 +1157,7 @@ public:
                 return result;
             }
 
-            if (context.SS->ShardInfos.FindPtr(srcShardIdx)->PathId != path.Base()->PathId || !shardIdx2partition.contains(srcShardIdx)) {
+            if (context.SS->ShardInfos.FindPtr(srcShardIdx)->PathId != path.Base()->PathId) {
                 TString errMsg = TStringBuilder() << "TabletId " << srcTabletId << " is not a partition of table " << info.GetTablePath();
                 setResultError(NKikimrScheme::StatusInvalidParameter, errMsg);
                 return result;
@@ -937,7 +1181,7 @@ public:
                 totalSrcPartCount += stats->PartCount;
             }
 
-            auto pi = shardIdx2partition.at(srcShardIdx);
+            const auto pi = partition->Position;
             Y_VERIFY_S(pi < tableInfo->GetPartitions().size(), "pi: " << pi << " partitions.size: " << tableInfo->GetPartitions().size());
             srcPartitionIdxs.push_back(pi);
         }
@@ -948,11 +1192,11 @@ public:
             setResultError(NKikimrScheme::StatusNotAvailable,
                              Sprintf("Split/Merge operation involves too many parts: %" PRIu64, totalSrcPartCount));
 
-            LOG_CRIT_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                       "Cannot start split/merge operation"
-                           << " for table \"" << info.GetTablePath() << "\" (id " << path.Base()->PathId << ")"
-                           << " at tablet " << context.SS->TabletID()
-                           << " because the operation involves too many parts: " << totalSrcPartCount);
+            YDB_LOG_CRIT_CTX(context.Ctx, "Cannot start split/merge operation: the operation involves too many src parts",
+                {"tablePath", info.GetTablePath()},
+                {"tableId", path.Base()->PathId},
+                {"srcPartCount", totalSrcPartCount},
+            );
             return result;
         }
 
@@ -1001,7 +1245,7 @@ public:
 
         // Fill Src shards for tx
         for (ui64 pi : srcPartitionIdxs) {
-            auto srcShardIdx = tableInfo->GetPartitions()[pi].ShardIdx;
+            auto srcShardIdx = tableInfo->GetPartitions()[pi]->ShardIdx;
             op.Shards.emplace_back(srcShardIdx, ETabletType::DataShard, TTxState::TransferData);
         }
 
@@ -1028,33 +1272,87 @@ public:
             return result;
         }
 
+        // The description and the op's shard list are born together (the
+        // src loop above, the dst loops in the Allocate* helpers) and must
+        // stay set-equal for the op's lifetime: persisted atomically below,
+        // immutable since - a restart shuffles the Shards order, not the
+        // set. Staging binds per range, so this equality keeps it aligned
+        // with the shards the op waits on.
+        Y_ABORT_UNLESS(op.SplitDescription);
+        const auto& splitDescription = *op.SplitDescription;
+        {
+            // Srcs are keyed by tablet id: the ranges' ShardIdx field is
+            // local-only, and local ids can collide across generations (a
+            // migrated shard vs a locally allocated one); tablet ids cannot.
+            // Dst ranges carry no tablet id yet (TConfigureParts fills it),
+            // but dst locals are freshly allocated by this schemeshard -
+            // unique by construction.
+            THashSet<ui64> srcTablets;
+            srcTablets.reserve(splitDescription.SourceRangesSize());
+            for (const auto& range : splitDescription.GetSourceRanges()) {
+                srcTablets.insert(range.GetTabletID());
+            }
+            ui64 srcOps = 0;
+            for (const auto& shard : op.Shards) {
+                if (shard.Operation != TTxState::TransferData) {
+                    continue;
+                }
+
+                Y_ABORT_UNLESS(context.SS->ShardInfos.contains(shard.Idx));
+                const ui64 tabletId = ui64(context.SS->ShardInfos[shard.Idx].TabletID);
+                ++srcOps;
+                Y_ABORT_UNLESS(srcTablets.contains(tabletId), "Op shard tablet %" PRIu64 " is missing from SourceRanges", tabletId);
+            }
+            Y_ABORT_UNLESS(srcOps == srcTablets.size(), "SourceRanges do not match the op's src shards");
+
+            THashSet<ui64> dstLocals;
+            dstLocals.reserve(splitDescription.DestinationRangesSize());
+            for (const auto& range : splitDescription.GetDestinationRanges()) {
+                dstLocals.insert(range.GetShardIdx());
+            }
+            ui64 dstOps = 0;
+            for (const auto& shard : op.Shards) {
+                if (shard.Operation != TTxState::CreateParts) {
+                    continue;
+                }
+
+                const ui64 localId = ui64(shard.Idx.GetLocalId());
+                ++dstOps;
+                Y_ABORT_UNLESS(dstLocals.contains(localId), "Op shard %" PRIu64 " is missing from DestinationRanges", localId);
+            }
+            Y_ABORT_UNLESS(dstOps == dstLocals.size(), "DestinationRanges do not match the op's dst shards");
+        }
+
         ///////////
         /// Accept operation
         ///
 
-        auto guard = context.DbGuard();
-        context.MemChanges.GrabNewTxState(context.SS, OperationId);
-        context.MemChanges.GrabDomain(context.SS, path.GetPathIdForDomain());
-        context.MemChanges.GrabPath(context.SS, path->PathId);
-        context.MemChanges.GrabTable(context.SS, path->PathId);
-
+        //NOTE: No MemChanges.Grab* calls are made here: TSplitMerge::Propose() has no
+        // failure paths after this point, so AbortOperationPropose / UnDo() will
+        // never be triggered for these objects.
+        // AbortUnsafe() (triggered by TDropForceUnsafe) handles its own rollback
+        // by performing the inverse in-memory operations directly.
         context.DbChanges.PersistTxState(OperationId);
         for (const auto& shard : op.Shards) {
-            if (shard.Operation == TTxState::CreateParts) {
-                context.MemChanges.GrabNewShard(context.SS, shard.Idx);
-            } else {
-                context.MemChanges.GrabShard(context.SS, shard.Idx);
-            }
             context.DbChanges.PersistShard(shard.Idx);
         }
 
         TTableInfo::TPtr mutableTableInfo = context.SS->Tables.at(path->PathId);
 
         mutableTableInfo->RegisterSplitMergeOp(OperationId, op);
-        context.SS->CreateTx(OperationId, TTxState::TxSplitTablePartition, path->PathId) = op;
+
+        // CreateTx acquires the path refs; move the prepared fields instead of
+        // the whole state so the refs are acquired exactly once.
+        auto& txState = context.SS->CreateTx(OperationId, TTxState::TxSplitTablePartition, path->PathId);
+        txState.State = op.State;
+        txState.Shards = std::move(op.Shards);
+        txState.SplitDescription = std::move(op.SplitDescription);
+        // LoadSplitLineage is internal-only: ignore it in client (non-internal) proposes so
+        // external callers cannot deepen the by-load lineage of their partitions.
+        txState.LoadSplitLineage = Transaction.GetInternal() && info.GetLoadSplitLineage();
         context.OnComplete.ActivateTx(OperationId);
 
-        for (const auto& shard : op.Shards) {
+        for (const auto& shard : txState.Shards) {
             Y_ABORT_UNLESS(shard.Operation == TTxState::TransferData || shard.Operation == TTxState::CreateParts);
             // Add new (DST) shards to the list of all shards and update LastTxId for the old (SRC) shards
             Y_ABORT_UNLESS(context.SS->ShardInfos.contains(shard.Idx));
@@ -1068,45 +1366,59 @@ public:
             }
         }
 
-        path.DomainInfo()->AddInternalShards(op, context.SS); //allow over commit for merge
+        path.DomainInfo()->AddInternalShards(txState, context.SS); //allow over commit for merge
         path->IncShardsInside(dstCount);
 
         SetState(NextState());
 
-        LOG_NOTICE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-            "TSplitMerge Propose accepted"
-            << ", tableStr: " << info.GetTablePath()
-            << ", tableId: " << pathId
-            << ", opId: " << OperationId
-            << ", at schemeshard: " << ssId
-            << ", op: " << op.SplitDescription->ShortDebugString()
-            << ", request: " << info.ShortDebugString());
+        YDB_LOG_NOTICE_CTX(context.Ctx, "Propose accepted",
+            {"tablePath", info.GetTablePath()},
+            {"tableId", pathId},
+            {"op", txState.SplitDescription->ShortDebugString()},
+            {"request", info.ShortDebugString()},
+        );
 
         return result;
     }
 
-    void AbortPropose(TOperationContext&) override {
+    void AbortPropose(TProposeContext&) override {
         Y_ABORT("no AbortPropose for TSplitMerge");
     }
 
     void AbortUnsafe(TTxId forceDropTxId, TOperationContext& context) override {
-        LOG_NOTICE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                     "TSplitMerge AbortUnsafe"
-                         << ", opId: " << OperationId
-                         << ", forceDropId: " << forceDropTxId
-                         << ", at schemeshard: " << context.SS->TabletID());
+        YDB_LOG_NOTICE_CTX(context.Ctx, "TSplitMerge AbortUnsafe",
+            {"operationId", OperationId},
+            {"forceDropId", forceDropTxId},
+            {"schemeshard", context.SS->TabletID()},
+        );
 
         TTxState* txState = context.SS->FindTx(OperationId);
         Y_ABORT_UNLESS(txState);
 
         TPathId pathId = txState->TargetPathId;
-        Y_ABORT_UNLESS(context.SS->PathsById.contains(pathId));
-        TPathElement::TPtr path = context.SS->PathsById.at(pathId);
-        Y_ABORT_UNLESS(path);
-
         Y_ABORT_UNLESS(context.SS->Tables.contains(pathId));
         TTableInfo::TPtr tableInfo = context.SS->Tables.at(pathId);
         Y_ABORT_UNLESS(tableInfo);
+
+        // Undo the in-memory changes made by Propose() using inverse operations.
+        //
+        // Dst shards are left in ShardInfos (with their InternalShards / ShardsInside
+        // tracking intact) so that:
+        //   1. TDropForceUnsafe::CollectAllShards() can find and schedule them for
+        //      tablet deletion via Hive.
+        //   2. TTxDeleteTabletReply will call RemoveInternalShard / DecShardsInside
+        //      when the deletion completes, keeping the counters consistent.
+        for (const auto& shard : txState->Shards) {
+            if (shard.Operation == TTxState::TransferData) {
+                // Src shard: restore CurrentTxId to InvalidTxId so the shard is
+                // no longer considered "under operation".
+                Y_ABORT_UNLESS(context.SS->ShardInfos.contains(shard.Idx));
+                context.SS->ShardInfos[shard.Idx].CurrentTxId = InvalidTxId;
+            }
+            // Dst shards (CreateParts): leave everything as-is; TTxDeleteTabletReply
+            // will clean up InternalShards, ShardsInside, and ShardInfos entries.
+        }
+
         tableInfo->AbortSplitMergeOp(OperationId);
 
         context.OnComplete.DoneOperation(OperationId);
@@ -1127,3 +1439,5 @@ ISubOperation::TPtr CreateSplitMerge(TOperationId id, TTxState::ETxState state) 
 }
 
 }
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

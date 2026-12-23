@@ -1,21 +1,27 @@
 #include <library/cpp/testing/unittest/registar.h>
 
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/interface/interface.h>
 #include <yql/essentials/public/purecalc/io_specs/arrow/spec.h>
+#include <yql/essentials/public/purecalc/abi/serialization/arrow.h>
 #include <yql/essentials/public/purecalc/ut/lib/helpers.h>
-#include <yql/essentials/core/yql_type_annotation.h>
 
 #include <yql/essentials/public/udf/arrow/udf_arrow_helpers.h>
 #include <arrow/array/builder_primitive.h>
 
+#include <utility>
+
 namespace {
+
+enum class ETestBlockMode { Disable,
+                            Auto,
+                            Force };
 
 #define Y_UNIT_TEST_ADD_BLOCK_TEST(N, MODE)             \
     TCurrentTest::AddTest(#N ":BlockEngineMode=" #MODE, \
-                          static_cast<void (*)(NUnitTest::TTestContext&)>(&N<NYql::EBlockEngineMode::MODE>), false);
+                          static_cast<void (*)(NUnitTest::TTestContext&)>(&N<ETestBlockMode::MODE>), false);
 
 #define Y_UNIT_TEST_BLOCKS(N)                                                                  \
-    template <NYql::EBlockEngineMode BlockEngineMode>                                          \
+    template <ETestBlockMode BlockEngineMode>                                                  \
     void N(NUnitTest::TTestContext&);                                                          \
     struct TTestRegistration##N {                                                              \
         TTestRegistration##N() {                                                               \
@@ -25,14 +31,14 @@ namespace {
         }                                                                                      \
     };                                                                                         \
     static TTestRegistration##N testRegistration##N; /* NOLINT(misc-use-anonymous-namespace)*/ \
-    template <NYql::EBlockEngineMode BlockEngineMode>                                          \
+    template <ETestBlockMode BlockEngineMode>                                                  \
     void N(NUnitTest::TTestContext&)
 
-NYql::NPureCalc::TProgramFactoryOptions TestOptions(NYql::EBlockEngineMode mode) {
-    static const TMap<NYql::EBlockEngineMode, const TString> Mode2settings = {
-        {NYql::EBlockEngineMode::Disable, "disable"},
-        {NYql::EBlockEngineMode::Auto, "auto"},
-        {NYql::EBlockEngineMode::Force, "force"},
+NYql::NPureCalc::TProgramFactoryOptions TestOptions(ETestBlockMode mode) {
+    static const TMap<ETestBlockMode, const TString> Mode2settings = {
+        {ETestBlockMode::Disable, "disable"},
+        {ETestBlockMode::Auto, "auto"},
+        {ETestBlockMode::Force, "force"},
     };
     auto options = NYql::NPureCalc::TProgramFactoryOptions();
     options.SetBlockEngineSettings(Mode2settings.at(mode));
@@ -64,9 +70,9 @@ struct TVectorConsumer: public NYql::NPureCalc::IConsumer<T*> {
     size_t Index = 0;
 
 public:
-    TVectorConsumer(TVector<U>& items, const TConverter& converter)
+    TVectorConsumer(TVector<U>& items, TConverter converter)
         : Data(items)
-        , Converter(converter)
+        , Converter(std::move(converter))
     {
     }
 
@@ -158,9 +164,79 @@ public:
     }
 };
 
+template <bool PullList>
+auto MakeChainedProgram(ETestBlockMode mode) {
+    using namespace NYql::NPureCalc;
+    auto columns = NYT::TNode::CreateList();
+    for (const auto& [name, type] : {std::pair{"uint64", "Uint64"}, std::pair{"int64", "Int64"}}) {
+        columns.Add(NYT::TNode::CreateList().Add(name).Add(NYT::TNode::CreateList().Add("DataType").Add(type)));
+    }
+    const auto schema = NYT::TNode::CreateList().Add("StructType").Add(columns);
+    auto factory = MakeProgramFactory(TestOptions(mode));
+    if constexpr (PullList) {
+        return factory->MakePullListProgram(TArrowInputSpec({schema}), TArrowOutputSpec(schema, /*untrackBatches=*/true), "SELECT uint64 + 1 AS uint64, int64 FROM Input", ETranslationMode::SQL);
+    } else {
+        return factory->MakePullStreamProgram(TArrowInputSpec({schema}), TArrowOutputSpec(schema, /*untrackBatches=*/true), "SELECT uint64 + 1 AS uint64, int64 FROM Input", ETranslationMode::SQL);
+    }
+}
+
+TVector<arrow::compute::ExecBatch> RetainBatches(
+    NYql::NPureCalc::IStream<arrow::compute::ExecBatch*>& stream,
+    ui32 fetchLimit, TVector<std::tuple<ui64, i64>>& expected) {
+    TVector<arrow::compute::ExecBatch> retained;
+    for (ui32 index = 0; index < fetchLimit; ++index) {
+        auto* batch = stream.Fetch();
+        if (!batch) {
+            break;
+        }
+        AddBatch(expected, *batch);
+        retained.push_back(*batch);
+    }
+    return retained;
+}
+
+template <bool PullList>
+void CheckChainedLifetime(ETestBlockMode mode) {
+    auto first = MakeChainedProgram<PullList>(mode);
+    auto second = MakeChainedProgram<PullList>(mode);
+    for (const ui64 size : {0, 1, 9}) {
+        for (const ui32 fetchLimit : {0, 1, 3}) {
+            TVector<arrow::compute::ExecBatch> batches{MakeBatch(size, 19), MakeBatch(size, 23)};
+            TVector<std::tuple<ui64, i64>> expected;
+            TVector<arrow::compute::ExecBatch> retained;
+            {
+                auto input = MakeHolder<TExecBatchStreamImpl>(batches);
+                auto output = second->Apply(first->Apply(std::move(input)));
+                retained = RetainBatches(*output, fetchLimit, expected);
+            }
+            UNIT_ASSERT_EQUAL(CanonLiteralBatches(retained), CanonBatches(expected));
+            if (fetchLimit == 3) {
+                UNIT_ASSERT_EQUAL(CanonBatches(expected), CanonLiteralBatches({MakeBatch(size, 19, 3), MakeBatch(size, 23, 3)}));
+            }
+        }
+    }
+    auto empty = second->Apply(first->Apply(MakeHolder<TExecBatchStreamImpl>(TVector<arrow::compute::ExecBatch>{})));
+    UNIT_ASSERT(!empty->Fetch());
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(TestSimplePullListArrowIO) {
+
+Y_UNIT_TEST(ChunkedDatumAbiRoundTrip) {
+    for (const size_t count : {0, 1, 16}) {
+        std::vector<std::shared_ptr<arrow::Array>> chunks;
+        chunks.reserve(count);
+        for (size_t index = 0; index < count; ++index) {
+            chunks.push_back(MakeArrayDatumFromVector<arrow::Int64Builder>({static_cast<i64>(index)}, {true}).make_array());
+        }
+        const auto original = ARROW_RESULT(arrow::ChunkedArray::Make(chunks, arrow::int64()));
+        NYql::NPureCalc::NAbi::TArrowDatum exported{arrow::Datum(original)};
+        UNIT_ASSERT_VALUES_EQUAL(exported.Get()->ChunkCount, count);
+        const auto imported = NYql::NPureCalc::NAbi::ImportArrowDatum(*exported.Get());
+        UNIT_ASSERT(imported.chunked_array()->Equals(*original));
+    }
+}
 Y_UNIT_TEST_BLOCKS(TestSingleInput) {
     using namespace NYql::NPureCalc;
 
@@ -372,7 +448,10 @@ Y_UNIT_TEST_BLOCKS(TestAllColumns) {
 
         auto consumer = program->Apply(MakeHolder<TExecBatchConsumerImpl>(output));
 
+        auto emptyBatch = MakeBatch(0, 0);
+        UNIT_ASSERT_NO_EXCEPTION([&]() { consumer->OnObject(&emptyBatch); }());
         UNIT_ASSERT_NO_EXCEPTION([&]() { consumer->OnObject(&input); }());
+        UNIT_ASSERT_NO_EXCEPTION([&]() { consumer->OnObject(&emptyBatch); }());
         UNIT_ASSERT_NO_EXCEPTION([&]() { consumer->OnFinish(); }());
 
         const auto canonOutput = CanonBatches(output);
@@ -408,7 +487,10 @@ Y_UNIT_TEST_BLOCKS(TestInc) {
 
         auto consumer = program->Apply(MakeHolder<TExecBatchConsumerImpl>(output));
 
+        auto emptyBatch = MakeBatch(0, 0);
+        UNIT_ASSERT_NO_EXCEPTION([&]() { consumer->OnObject(&emptyBatch); }());
         UNIT_ASSERT_NO_EXCEPTION([&]() { consumer->OnObject(&input); }());
+        UNIT_ASSERT_NO_EXCEPTION([&]() { consumer->OnObject(&emptyBatch); }());
         UNIT_ASSERT_NO_EXCEPTION([&]() { consumer->OnFinish(); }());
 
         const auto canonOutput = CanonBatches(output);
@@ -420,3 +502,12 @@ Y_UNIT_TEST_BLOCKS(TestInc) {
     }
 }
 } // Y_UNIT_TEST_SUITE(TestMorePushStreamArrowIO)
+
+Y_UNIT_TEST_SUITE(TestArrowLifetime) {
+Y_UNIT_TEST_BLOCKS(TestChainedPullList) {
+    CheckChainedLifetime<true>(BlockEngineMode);
+}
+Y_UNIT_TEST_BLOCKS(TestChainedPullStream) {
+    CheckChainedLifetime<false>(BlockEngineMode);
+}
+} // Y_UNIT_TEST_SUITE(TestArrowLifetime)

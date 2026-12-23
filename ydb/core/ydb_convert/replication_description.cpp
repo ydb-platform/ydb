@@ -3,6 +3,7 @@
 
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/library/issue/yql_issue.h>
 
 #include <google/protobuf/util/time_util.h>
 
@@ -51,6 +52,18 @@ void ConvertConnectionParams(
     }
 }
 
+void ConvertAvailabilityPeriod(
+    const NKikimrReplication::TAvailabilityPeriod& from,
+    Ydb::Replication::AvailabilityPeriod& to)
+{
+    to.Clear();
+    if (from.HasDuration()) {
+        to.mutable_duration()->CopyFrom(from.GetDuration());
+    } else if (from.HasUnlimited()) {
+        to.mutable_unlimited();
+    }
+}
+
 void ConvertRowConsistencySettings(
     const NKikimrReplication::TConsistencySettings::TRowConsistency&,
     Ydb::Replication::ConsistencyLevelRow&)
@@ -94,9 +107,13 @@ void ConvertItem(
         *to.mutable_stats()->mutable_lag() = google::protobuf::util::TimeUtil::MillisecondsToDuration(
             from.GetLagMilliSeconds());
     }
+    if (from.HasChecksumStatus()) {
+        *to.mutable_checksum_status() = from.GetChecksumStatus();
+    }
     if (from.HasInitialScanProgress()) {
         to.mutable_stats()->set_initial_scan_progress(from.GetInitialScanProgress());
     }
+    to.mutable_issues()->CopyFrom(from.GetIssues());
 }
 
 void ConvertStats(
@@ -110,6 +127,9 @@ void ConvertStats(
     if (from.GetStandBy().HasInitialScanProgress()) {
         to.mutable_running()->mutable_stats()->set_initial_scan_progress(from.GetStandBy().GetInitialScanProgress());
     }
+    if (from.GetStandBy().IssuesSize()) {
+        *to.mutable_running()->mutable_issues() = from.GetStandBy().GetIssues();
+    }
 }
 
 void ConvertStats(
@@ -117,6 +137,23 @@ void ConvertStats(
     Ydb::Replication::DescribeTransferResult&)
 {
     // nop
+}
+
+void ConvertStats(
+    const NKikimrReplication::TReplicationStats& from,
+    Ydb::Replication::DescribeTransferResult& to)
+{
+    auto& destination = *to.mutable_stats();
+    destination.mutable_min_worker_uptime()->CopyFrom(from.GetTransfer().GetMinWorkerUptime());
+    destination.mutable_read_bytes()->CopyFrom(from.GetReadBytes());
+    destination.mutable_read_messages()->CopyFrom(from.GetReadMessages());
+    destination.mutable_write_bytes()->CopyFrom(from.GetWriteBytes());
+    destination.mutable_write_rows()->CopyFrom(from.GetWriteRows());
+    destination.mutable_decompression_cpu_time()->CopyFrom(from.GetDecompressionCpuTime());
+    destination.mutable_processing_cpu_time()->CopyFrom(from.GetTransfer().GetProcessingCpuTime());
+    destination.mutable_stats_collection_start()->CopyFrom(from.GetStatsCollectionStart());
+
+    destination.mutable_workers_stats()->CopyFrom(from.GetTransfer().GetWorkersStats());
 }
 
 template<typename T>
@@ -140,6 +177,73 @@ void ConvertState(const NKikimrReplication::TReplicationState& from, T& to) {
     }
 }
 
+void AddIssue(const TString& message, google::protobuf::RepeatedPtrField<Ydb::Issue::IssueMessage>& to) {
+    auto& issue = *to.Add();
+    issue.set_message(message);
+    issue.set_severity(static_cast<ui32>(NYdb::NIssue::ESeverity::Error));
+}
+
+void ConvertSchemaSync(
+    const NKikimrReplication::TSchemaSyncState& from,
+    Ydb::Replication::DescribeReplicationResult::SchemaSync& to)
+{
+    using TObject = Ydb::Replication::DescribeReplicationResult::SchemaSync::Object;
+
+    to.set_initial_round_done(from.GetInitialRoundDone());
+    if (from.HasLastRoundTime()) {
+        to.mutable_last_round_time()->CopyFrom(from.GetLastRoundTime());
+    }
+    if (from.HasLastWalkTime()) {
+        to.mutable_last_walk_time()->CopyFrom(from.GetLastWalkTime());
+    }
+    if (from.GetRoundIssue()) {
+        AddIssue(from.GetRoundIssue(), *to.mutable_round_issues());
+    }
+    to.set_object_count(from.GetObjectCount());
+    for (const auto& object : from.GetObjects()) {
+        auto& item = *to.add_objects();
+        item.set_source_path(object.GetSrcPath());
+        item.set_destination_path(object.GetDstPath());
+        switch (object.GetState()) {
+        case NKikimrReplication::TSchemaSyncState::OBJECT_STATE_PENDING:
+            item.set_state(TObject::STATE_PENDING);
+            break;
+        case NKikimrReplication::TSchemaSyncState::OBJECT_STATE_ACTIVE:
+            item.set_state(TObject::STATE_ACTIVE);
+            break;
+        case NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED:
+            item.set_state(TObject::STATE_BLOCKED);
+            break;
+        case NKikimrReplication::TSchemaSyncState::OBJECT_STATE_DROPPING:
+            item.set_state(TObject::STATE_DROPPING);
+            break;
+        default:
+            item.set_state(TObject::STATE_UNSPECIFIED);
+            break;
+        }
+        // An older controller sends no kind: every object it reports is a table.
+        switch (object.HasKind() ? object.GetKind() : NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TABLE) {
+        case NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TABLE:
+            item.set_kind(TObject::KIND_TABLE);
+            break;
+        case NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TOPIC:
+            item.set_kind(TObject::KIND_TOPIC);
+            break;
+        default:
+            item.set_kind(TObject::KIND_UNSPECIFIED);
+            break;
+        }
+        if (object.GetIssue()) {
+            AddIssue(object.GetIssue(), *item.mutable_issues());
+        }
+    }
+    for (const auto& skipped : from.GetNotReplicatedObjects()) {
+        auto& item = *to.add_not_replicated_objects();
+        item.set_source_path(skipped.GetSrcPath());
+        item.set_reason(skipped.GetReason());
+    }
+}
+
 template <NKikimrReplication::TReplicationConfig::TargetCase CorrectTargetCase>
 bool CheckConfig(
     const NKikimrReplication::TReplicationConfig& config,
@@ -151,8 +255,8 @@ bool CheckConfig(
             return true;
         default:
             error = TStringBuilder() << "wrong config: "
-                << CorrectTargetCase << " expected, "
-                << config.GetTargetCase() << " provided";
+                << static_cast<int>(CorrectTargetCase) << " expected, "
+                << static_cast<int>(config.GetTargetCase()) << " provided";
             break;
     }
 
@@ -170,7 +274,20 @@ void FillReplicationDescription(
 {
     ConvertConnectionParams(inDesc.GetConnectionParams(), *out.mutable_connection_params());
     ConvertConsistencySettings(inDesc.GetConsistencySettings(), out);
+    if (inDesc.HasAvailabilityPeriod()) {
+        ConvertAvailabilityPeriod(inDesc.GetAvailabilityPeriod(), *out.mutable_availability_period());
+    } else {
+        out.clear_availability_period();
+    }
     ConvertState(inDesc.GetState(), out);
+    if (inDesc.HasTransactions()) {
+        out.mutable_transactions()->CopyFrom(inDesc.GetTransactions());
+    }
+    if (inDesc.GetSchemaSync().GetEnabled()) {
+        ConvertSchemaSync(inDesc.GetSchemaSync(), *out.mutable_schema_sync());
+    } else {
+        out.clear_schema_sync();
+    }
 
     for (const auto& target : inDesc.GetTargets()) {
         ConvertItem(target, *out.add_items());
@@ -192,6 +309,11 @@ bool FillReplicationDescription(
     ConvertDirectoryEntry(inDirEntry, out.mutable_self(), true);
     ConvertConnectionParams(config.GetSrcConnectionParams(), *out.mutable_connection_params());
     ConvertConsistencySettings(config.GetConsistencySettings(), out);
+    if (config.HasAvailabilityPeriod()) {
+        ConvertAvailabilityPeriod(config.GetAvailabilityPeriod(), *out.mutable_availability_period());
+    } else {
+        out.clear_availability_period();
+    }
     ConvertState(inDesc.GetState(), out);
 
     for (const auto& target : config.GetSpecific().GetTargets()) {
@@ -226,6 +348,7 @@ void FillTransferDescription(
     ConvertConnectionParams(inDesc.GetConnectionParams(), *out.mutable_connection_params());
     ConvertState(inDesc.GetState(), out);
     ConvertTransferSpecific(inDesc.GetTransferSpecific(), out);
+    ConvertStats(inDesc.GetStats(), out);
 }
 
 bool FillTransferDescription(

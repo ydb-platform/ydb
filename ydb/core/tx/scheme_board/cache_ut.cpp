@@ -1,4 +1,5 @@
 #include "cache.h"
+#include "helpers.h"
 #include "ut_helpers.h"
 
 #include <ydb/core/base/counters.h>
@@ -27,13 +28,13 @@ protected:
     void BootSchemeCache() {
         TIntrusivePtr<TConfig> config = new TConfig();
         config->Counters = new ::NMonitoring::TDynamicCounters;
-        config->Roots.push_back(TConfig::TTagEntry(0, TTestTxConfig::SchemeShard, "Root"));
+        config->Roots.push_back(TConfig::TTagEntry(0, RootSchemeshardTabletId, "Root"));
         SchemeCache = Context->Register(CreateSchemeBoardSchemeCache(config.Get()));
         Context->EnableScheduleForActor(SchemeCache, true);
     }
 
     void AlterSubDomain() {
-        TestAlterSubDomain(*Context, 1, "/", R"(
+        TestAlterSubDomain(*Context, RootSchemeshardTabletId, 1, "/", R"(
             Name: "Root"
             StoragePools {
               Name: "pool-1"
@@ -54,7 +55,7 @@ protected:
         TNavigate::EOp op = TNavigate::EOp::OpPath, bool showPrivatePath = false);
 
     TResolve::TEntry TestResolve(const TTableId& tableId, TResolve::EStatus expectedStatus = TResolve::EStatus::OkData,
-        const TString& sid = TString());
+        const TString& sid = TString(), bool syncVersion = false);
 
     TActorId TestWatch(const TPathId& pathId, const TActorId& watcher = {}, ui64 key = 0);
     void TestWatchRemove(const TActorId& watcher, ui64 key = 0);
@@ -122,7 +123,7 @@ TNavigate::TEntry TCacheTestBase::TestNavigateByTableId(const TTableId& tableId,
     return result;
 }
 
-TResolve::TEntry TCacheTestBase::TestResolve(const TTableId& tableId, TResolve::EStatus expectedStatus, const TString& sid) {
+TResolve::TEntry TCacheTestBase::TestResolve(const TTableId& tableId, TResolve::EStatus expectedStatus, const TString& sid, bool syncVersion) {
     auto request = MakeHolder<TResolve>();
 
     auto keyDesc = MakeHolder<TKeyDesc>(
@@ -132,6 +133,7 @@ TResolve::TEntry TCacheTestBase::TestResolve(const TTableId& tableId, TResolve::
         TVector<NScheme::TTypeInfo>(), TVector<TKeyDesc::TColumnOp>()
     );
     request->ResultSet.emplace_back(std::move(keyDesc));
+    request->ResultSet[0].SyncVersion = syncVersion;
 
     if (sid) {
         request->UserToken = new NACLib::TUserToken(sid, {});
@@ -173,11 +175,11 @@ TPathId TCacheTestBase::ExpectWatchDeleted(const TActorId& watcher) {
 }
 
 void TCacheTestBase::CreateAndMigrateWithoutDecision(ui64& txId) {
-    auto domainSSNotifier = CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard);
+    auto domainSSNotifier = CreateNotificationSubscriber(*Context, RootSchemeshardTabletId);
 
-    TestCreateSubDomain(*Context, ++txId,  "/Root",
+    TestCreateSubDomain(*Context, RootSchemeshardTabletId, ++txId,  "/Root",
                         "Name: \"USER_0\"");
-    TestAlterSubDomain(*Context, ++txId,  "/Root",
+    TestAlterSubDomain(*Context, RootSchemeshardTabletId, ++txId,  "/Root",
                        "Name: \"USER_0\" "
                        "PlanResolution: 50 "
                        "Coordinators: 1 "
@@ -185,8 +187,8 @@ void TCacheTestBase::CreateAndMigrateWithoutDecision(ui64& txId) {
                        "TimeCastBucketsPerMediator: 2 ");
     TestWaitNotification(*Context, {txId, txId - 1}, domainSSNotifier);
 
-    TestMkDir(*Context, ++txId, "/Root/USER_0", "DirA");
-    TestCreateTable(*Context, ++txId, "/Root/USER_0/DirA", R"(
+    TestMkDir(*Context, RootSchemeshardTabletId, ++txId, "/Root/USER_0", "DirA");
+    TestCreateTable(*Context, RootSchemeshardTabletId, ++txId, "/Root/USER_0/DirA", R"(
         Name: "Table1"
         Columns { Name: "key" Type: "Uint32" }
         KeyColumnNames: [ "key" ]
@@ -201,24 +203,24 @@ void TCacheTestBase::CreateAndMigrateWithoutDecision(ui64& txId) {
     {
         auto entry = TestNavigate("/Root/USER_0", TNavigate::EStatus::Ok);
         UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0");
-        UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+        UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
         UNIT_ASSERT(!entry.DomainInfo->Params.HasSchemeShard());
     }
 
     {
         auto entry = TestNavigate("/Root/USER_0/DirA", TNavigate::EStatus::Ok);
         UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0/DirA");
-        UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+        UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
         UNIT_ASSERT(!entry.DomainInfo->Params.HasSchemeShard());
     }
     {
         auto entry = TestNavigate("/Root/USER_0/DirA/Table1", TNavigate::EStatus::Ok);
         UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0/DirA/Table1");
-        UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+        UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
         UNIT_ASSERT(!entry.DomainInfo->Params.HasSchemeShard());
     }
 
-    TestUpgradeSubDomain(*Context, ++txId,  "/Root", "USER_0");
+    TestUpgradeSubDomain(*Context, RootSchemeshardTabletId, ++txId,  "/Root", "USER_0");
 
     TestWaitNotification(*Context, {txId}, domainSSNotifier);
 }
@@ -246,6 +248,8 @@ public:
     UNIT_TEST(SystemViews);
     UNIT_TEST(SysLocks);
     UNIT_TEST(TableSchemaVersion);
+    UNIT_TEST(TablePartitioningVersion);
+    UNIT_TEST(TableDescription);
     UNIT_TEST(MigrationCommon);
     UNIT_TEST(MigrationCommit);
     UNIT_TEST(MigrationLostMessage);
@@ -267,6 +271,8 @@ public:
     void SystemViews();
     void SysLocks();
     void TableSchemaVersion();
+    void TablePartitioningVersion();
+    void TableDescription();
     void MigrationCommon();
     void MigrationCommit();
     void MigrationLostMessage();
@@ -286,7 +292,7 @@ void TCacheTest::Navigate() {
     ui64 txId = 100;
 
     TestMkDir(*Context, ++txId, "/Root", "DirA");
-    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard));
+    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, RootSchemeshardTabletId));
 
     auto entry = TestNavigate("/Root/DirA", TNavigate::EStatus::Ok);
 
@@ -302,7 +308,7 @@ void TCacheTest::Attributes() {
 
     ui64 txId = 100;
     TestMkDir(*Context, ++txId, "/Root", "DirA", {NKikimrScheme::StatusAccepted}, attrs);
-    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard));
+    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, RootSchemeshardTabletId));
 
     auto entry = TestNavigate("/Root/DirA", TNavigate::EStatus::Ok);
     UNIT_ASSERT_VALUES_EQUAL(entry.Attributes.size(), 1);
@@ -316,7 +322,7 @@ void TCacheTest::List() {
     TestMkDir(*Context, ++txId, "/Root", "DirA");
     TestMkDir(*Context, ++txId, "/Root/DirA", "DirB");
     TestMkDir(*Context, ++txId, "/Root/DirA", "DirC");
-    TestWaitNotification(*Context, {txId - 2, txId - 1, txId}, CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard));
+    TestWaitNotification(*Context, {txId - 2, txId - 1, txId}, CreateNotificationSubscriber(*Context, RootSchemeshardTabletId));
 
     {
         auto entry = TestNavigate("/Root/DirA", TNavigate::EStatus::Ok);
@@ -334,18 +340,18 @@ void TCacheTest::Recreate() {
     ui64 txId = 100;
 
     TestMkDir(*Context, ++txId, "/Root", "DirA");
-    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard));
+    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, RootSchemeshardTabletId));
     Context->CreateSubscriber<TSchemeBoardEvents::TEvNotifyUpdate>(edge, "/Root/DirA");
 
     TestRmDir(*Context, ++txId, "/Root", "DirA");
-    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard));
+    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, RootSchemeshardTabletId));
     auto ev = Context->GrabEdgeEvent<TSchemeBoardEvents::TEvNotifyDelete>(edge);
     auto pathId = ev->Get()->PathId;
     TTableId tableId(pathId.OwnerId, pathId.LocalPathId);
     TestResolve(tableId, TResolve::EStatus::PathErrorNotExist);
 
     TestMkDir(*Context, ++txId, "/Root", "DirA");
-    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard));
+    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, RootSchemeshardTabletId));
     Context->GrabEdgeEvent<TSchemeBoardEvents::TEvNotifyUpdate>(edge);
     TestNavigate("/Root/DirA", TNavigate::EStatus::Ok);
 }
@@ -385,7 +391,7 @@ void TCacheTest::RacyCreateAndSync() {
 
     ui64 txId = 100;
     TestMkDir(*Context, ++txId, "/Root", "DirA");
-    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard));
+    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, RootSchemeshardTabletId));
 
     Context->TTestBasicRuntime::Send(delayedSyncRequest.Release(), 0, true);
     auto ev = Context->GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(edge);
@@ -398,11 +404,11 @@ void TCacheTest::RacyRecreateAndSync() {
     ui64 txId = 100;
 
     TestMkDir(*Context, ++txId, "/Root", "DirA");
-    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard));
+    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, RootSchemeshardTabletId));
     TestNavigate("/Root/DirA", TNavigate::EStatus::Ok, "", TNavigate::EOp::OpPath, false, true, true);
 
     TestRmDir(*Context, ++txId, "/Root", "DirA");
-    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard));
+    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, RootSchemeshardTabletId));
     TestNavigate("/Root/DirA", TNavigate::EStatus::PathErrorUnknown, "", TNavigate::EOp::OpPath, false, true, true);
 
     THolder<IEventHandle> delayedSyncRequest;
@@ -438,7 +444,7 @@ void TCacheTest::RacyRecreateAndSync() {
     Context->SetObserverFunc(prevObserver);
 
     TestMkDir(*Context, ++txId, "/Root", "DirA");
-    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard));
+    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, RootSchemeshardTabletId));
 
     Context->TTestBasicRuntime::Send(delayedSyncRequest.Release(), 0, true);
     auto ev = Context->GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(edge);
@@ -490,7 +496,7 @@ void TCacheTest::SystemViews() {
 void TCacheTest::CheckSystemViewAccess() {
     ui64 txId = 100;
     TestModifyACL(*Context, ++txId, "/Root/.sys", "partition_stats", TString(), "user0@builtin");
-    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard));
+    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, RootSchemeshardTabletId));
 
     // anonymous user as cluster admin has exclusive rights
     auto entry = TestNavigate("/Root/.sys/partition_stats",
@@ -531,7 +537,7 @@ void TCacheTest::TableSchemaVersion() {
         }
     )", {NKikimrScheme::StatusAccepted});
 
-    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard));
+    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, RootSchemeshardTabletId));
     {
         auto entry = TestNavigate("/Root/Table1", TNavigate::EStatus::Ok);
         UNIT_ASSERT_VALUES_EQUAL(entry.TableId.SchemaVersion, 1);
@@ -542,11 +548,98 @@ void TCacheTest::TableSchemaVersion() {
         Columns { Name: "added"  Type: "Uint64"}
     )");
 
-    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard));
+    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, RootSchemeshardTabletId));
     {
         auto entry = TestNavigate("/Root/Table1", TNavigate::EStatus::Ok);
         UNIT_ASSERT_VALUES_EQUAL(entry.TableId.SchemaVersion, 2);
     }
+}
+
+void TCacheTest::TablePartitioningVersion() {
+    ui64 txId = 100;
+    TestCreateTable(*Context, ++txId, "/Root", R"(
+        Name: "Table1"
+        Columns { Name: "key" Type: "Uint32" }
+        KeyColumnNames: [ "key" ]
+        PartitionConfig {
+            CompactionPolicy {
+            }
+        }
+    )", {NKikimrScheme::StatusAccepted});
+
+    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, RootSchemeshardTabletId));
+
+    const auto v1 = DescribePath(*Context, "/Root/Table1", true)
+        .GetPathDescription().GetSelf().GetVersion().GetTablePartitionVersion();
+    UNIT_ASSERT(v1 > 0);
+
+    auto entry = TestNavigate("/Root/Table1", TNavigate::EStatus::Ok);
+    {
+        auto resolve = TestResolve(entry.TableId);
+        UNIT_ASSERT(resolve.KeyDescription->Partitioning);
+        UNIT_ASSERT_VALUES_EQUAL(resolve.KeyDescription->Partitioning->GetVersion(), v1);
+    }
+
+    // Split into two partitions: TablePartitionVersion must bump and the
+    // resolved partitioning must carry the new version
+    // Disable the split/merge part count limit check, it requires the source
+    // datashard to report its stats (ShardState == Ready) first, which is not
+    // guaranteed in this environment
+    SetSplitMergePartCountLimit(Context.Get(), -1);
+
+    const auto describe1 = DescribePath(*Context, "/Root/Table1", true);
+    UNIT_ASSERT_VALUES_EQUAL(describe1.GetPathDescription().TablePartitionsSize(), 1);
+    const auto shardId = describe1.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+
+    TestSplitTable(*Context, ++txId, "/Root/Table1", Sprintf(R"(
+        SourceTabletId: %lu
+        SplitBoundary {
+            KeyPrefix {
+                Tuple { Optional { Uint32: 5 } }
+            }
+        }
+    )", shardId));
+
+    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, RootSchemeshardTabletId));
+
+    const auto v2 = DescribePath(*Context, "/Root/Table1", true)
+        .GetPathDescription().GetSelf().GetVersion().GetTablePartitionVersion();
+    UNIT_ASSERT(v2 > v1);
+
+    // SyncVersion makes the cache wait for a version barrier, so the stale
+    // (single-partition) item cannot be used to answer the resolve
+    {
+        auto resolve = TestResolve(entry.TableId, TResolve::EStatus::OkData, TString(), true);
+        UNIT_ASSERT(resolve.KeyDescription->Partitioning);
+        UNIT_ASSERT_VALUES_EQUAL(resolve.KeyDescription->Partitioning->GetVersion(), v2);
+    }
+}
+
+void TCacheTest::TableDescription() {
+    Context->GetAppData().FeatureFlags.SetEnableColumnStatistics(true);
+
+    ui64 txId = 100;
+    TestCreateTable(*Context, ++txId, "/Root", R"(
+        Name: "Table1"
+        Columns { Name: "key" Type: "Uint32" }
+        Columns { Name: "value" Type: "Uint64" }
+        KeyColumnNames: [ "key" ]
+        MultiColumnStatistics { Name: "s1" ColumnNames: "value" Types: COUNT_MIN_SKETCH }
+    )", {NKikimrScheme::StatusAccepted});
+
+    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, RootSchemeshardTabletId));
+
+    auto entry = TestNavigate("/Root/Table1", TNavigate::EStatus::Ok);
+    UNIT_ASSERT_VALUES_EQUAL(entry.MultiColumnStatistics.size(), 1);
+
+    const auto& statistics = entry.MultiColumnStatistics.front();
+    UNIT_ASSERT_VALUES_EQUAL(statistics.GetName(), "s1");
+    UNIT_ASSERT_VALUES_EQUAL(statistics.ColumnNamesSize(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(statistics.GetColumnNames(0), "value");
+    UNIT_ASSERT_VALUES_EQUAL(statistics.TypesSize(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(
+        static_cast<int>(statistics.GetTypes(0)),
+        static_cast<int>(NKikimrSchemeOp::EMultiColumnStatisticsType::COUNT_MIN_SKETCH));
 }
 
 void TCacheTest::MigrationCommon() {
@@ -560,20 +653,20 @@ void TCacheTest::MigrationCommon() {
         {
             auto entry = TestNavigate("/Root/USER_0", TNavigate::EStatus::Ok);
             UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0");
-            UNIT_ASSERT_UNEQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+            UNIT_ASSERT_UNEQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
             UNIT_ASSERT(entry.DomainInfo->Params.HasSchemeShard());
             UNIT_ASSERT_EQUAL(entry.TableId.PathId, TPathId(entry.DomainInfo->Params.GetSchemeShard(), 1));
         }
         {
             auto entry = TestNavigate("/Root/USER_0/DirA", TNavigate::EStatus::Ok);
             UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0/DirA");
-            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
             UNIT_ASSERT(entry.DomainInfo->Params.HasSchemeShard());
         }
         {
             auto entry = TestNavigate("/Root/USER_0/DirA/Table1", TNavigate::EStatus::Ok);
             UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0/DirA/Table1");
-            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
             UNIT_ASSERT(entry.DomainInfo->Params.HasSchemeShard());
         }
     };
@@ -581,7 +674,7 @@ void TCacheTest::MigrationCommon() {
     checkMigratedPathes();
 
     // global ss do not wipe migrated pathes after restart
-    RebootTablet(*Context, (ui64)TTestTxConfig::SchemeShard, Context->AllocateEdgeActor());
+    RebootTablet(*Context, RootSchemeshardTabletId, Context->AllocateEdgeActor());
 
     checkMigratedPathes();
 }
@@ -597,34 +690,34 @@ void TCacheTest::MigrationCommit() {
         {
             auto entry = TestNavigate("/Root/USER_0", TNavigate::EStatus::Ok);
             UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0");
-            UNIT_ASSERT_UNEQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+            UNIT_ASSERT_UNEQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
             UNIT_ASSERT(entry.DomainInfo->Params.HasSchemeShard());
             UNIT_ASSERT_EQUAL(entry.TableId.PathId, TPathId(entry.DomainInfo->Params.GetSchemeShard(), 1));
         }
         {
             auto entry = TestNavigate("/Root/USER_0/DirA", TNavigate::EStatus::Ok);
             UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0/DirA");
-            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
             UNIT_ASSERT(entry.DomainInfo->Params.HasSchemeShard());
         }
         {
             auto entry = TestNavigate("/Root/USER_0/DirA/Table1", TNavigate::EStatus::Ok);
             UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0/DirA/Table1");
-            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
             UNIT_ASSERT(entry.DomainInfo->Params.HasSchemeShard());
         }
     };
 
     checkMigratedPathes();
 
-    TestUpgradeSubDomainDecision(*Context, ++txId,  "/Root", "USER_0", NKikimrSchemeOp::TUpgradeSubDomain::Commit);
+    TestUpgradeSubDomainDecision(*Context, RootSchemeshardTabletId, ++txId,  "/Root", "USER_0", NKikimrSchemeOp::TUpgradeSubDomain::Commit);
 
-    auto domainSSNotifier = CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard);
+    auto domainSSNotifier = CreateNotificationSubscriber(*Context, RootSchemeshardTabletId);
     TestWaitNotification(*Context, {txId}, domainSSNotifier);
 
     checkMigratedPathes();
 
-    RebootTablet(*Context, (ui64)TTestTxConfig::SchemeShard, Context->AllocateEdgeActor());
+    RebootTablet(*Context, RootSchemeshardTabletId, Context->AllocateEdgeActor());
 
     checkMigratedPathes();
 }
@@ -640,29 +733,29 @@ void TCacheTest::MigrationLostMessage() {
         {
             auto entry = TestNavigate("/Root/USER_0", TNavigate::EStatus::Ok);
             UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0");
-            UNIT_ASSERT_UNEQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+            UNIT_ASSERT_UNEQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
             UNIT_ASSERT(entry.DomainInfo->Params.HasSchemeShard());
             UNIT_ASSERT_EQUAL(entry.TableId.PathId, TPathId(entry.DomainInfo->Params.GetSchemeShard(), 1));
         }
         {
             auto entry = TestNavigate("/Root/USER_0/DirA", TNavigate::EStatus::Ok);
             UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0/DirA");
-            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
             UNIT_ASSERT(entry.DomainInfo->Params.HasSchemeShard());
         }
         {
             auto entry = TestNavigate("/Root/USER_0/DirA/Table1", TNavigate::EStatus::Ok);
             UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0/DirA/Table1");
-            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
             UNIT_ASSERT(entry.DomainInfo->Params.HasSchemeShard());
         }
     };
 
     checkMigratedPathes();
 
-    TestUpgradeSubDomainDecision(*Context, ++txId,  "/Root", "USER_0", NKikimrSchemeOp::TUpgradeSubDomain::Commit);
+    TestUpgradeSubDomainDecision(*Context, RootSchemeshardTabletId, ++txId,  "/Root", "USER_0", NKikimrSchemeOp::TUpgradeSubDomain::Commit);
 
-    auto domainSSNotifier = CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard);
+    auto domainSSNotifier = CreateNotificationSubscriber(*Context, RootSchemeshardTabletId);
     TestWaitNotification(*Context, {txId}, domainSSNotifier);
 
     checkMigratedPathes();
@@ -671,7 +764,7 @@ void TCacheTest::MigrationLostMessage() {
     {
         auto entry = TestNavigate("/Root/USER_0/DirA/Table1", TNavigate::EStatus::Ok);
         UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0/DirA/Table1");
-        UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+        UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
         UNIT_ASSERT(entry.DomainInfo->Params.HasSchemeShard());
 
         tenantSchemeShard = entry.DomainInfo->Params.GetSchemeShard();
@@ -700,7 +793,7 @@ void TCacheTest::MigrationLostMessage() {
     { // hang in chache
         auto entry = TestNavigate("/Root/USER_0/DirA/Table1", TNavigate::EStatus::Ok);
         UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0/DirA/Table1");
-        UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+        UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
         UNIT_ASSERT(entry.DomainInfo->Params.HasSchemeShard());
     }
 
@@ -711,7 +804,7 @@ void TCacheTest::MigrationLostMessage() {
     { // hang in chache
         auto entry = TestNavigate("/Root/USER_0/DirA", TNavigate::EStatus::Ok);
         UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0/DirA");
-        UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+        UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
         UNIT_ASSERT(entry.DomainInfo->Params.HasSchemeShard());
         oldLocalPathId = entry.TableId.PathId.LocalPathId;
     }
@@ -732,7 +825,7 @@ void TCacheTest::MigrationLostMessage() {
     }
 
     {
-        TestNavigateByTableId(TTableId(TTestTxConfig::SchemeShard, oldLocalPathId), TNavigate::EStatus::Ok, "/Root/USER_0/DirA");
+        TestNavigateByTableId(TTableId(RootSchemeshardTabletId, oldLocalPathId), TNavigate::EStatus::Ok, "/Root/USER_0/DirA");
         TestNavigateByTableId(TTableId(tenantSchemeShard, newLocalPathId), TNavigate::EStatus::Ok, "/Root/USER_0/DirA");
     }
 
@@ -741,7 +834,7 @@ void TCacheTest::MigrationLostMessage() {
     { // hang in chache still
         auto entry = TestNavigate("/Root/USER_0/DirA/Table1", TNavigate::EStatus::Ok);
         UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0/DirA/Table1");
-        UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+        UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
         UNIT_ASSERT(entry.DomainInfo->Params.HasSchemeShard());
     }
 
@@ -773,48 +866,48 @@ void TCacheTest::MigrationUndo() {
         {
             auto entry = TestNavigate("/Root/USER_0", TNavigate::EStatus::Ok);
             UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0");
-            UNIT_ASSERT_UNEQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+            UNIT_ASSERT_UNEQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
             UNIT_ASSERT(entry.DomainInfo->Params.HasSchemeShard());
             UNIT_ASSERT_EQUAL(entry.TableId.PathId, TPathId(entry.DomainInfo->Params.GetSchemeShard(), 1));
         }
         {
             auto entry = TestNavigate("/Root/USER_0/DirA", TNavigate::EStatus::Ok);
             UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0/DirA");
-            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
             UNIT_ASSERT(entry.DomainInfo->Params.HasSchemeShard());
         }
         {
             auto entry = TestNavigate("/Root/USER_0/DirA/Table1", TNavigate::EStatus::Ok);
             UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0/DirA/Table1");
-            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
             UNIT_ASSERT(entry.DomainInfo->Params.HasSchemeShard());
         }
     };
 
     checkMigratedPathes();
 
-    TestUpgradeSubDomainDecision(*Context, ++txId,  "/Root", "USER_0", NKikimrSchemeOp::TUpgradeSubDomain::Undo);
+    TestUpgradeSubDomainDecision(*Context, RootSchemeshardTabletId, ++txId,  "/Root", "USER_0", NKikimrSchemeOp::TUpgradeSubDomain::Undo);
 
-    auto domainSSNotifier = CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard);
+    auto domainSSNotifier = CreateNotificationSubscriber(*Context, RootSchemeshardTabletId);
     TestWaitNotification(*Context, {txId}, domainSSNotifier);
 
     auto checkRevertedPathes = [&] () {
         {
             auto entry = TestNavigate("/Root/USER_0", TNavigate::EStatus::Ok);
             UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0");
-            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
             UNIT_ASSERT(!entry.DomainInfo->Params.HasSchemeShard());
         }
         {
             auto entry = TestNavigate("/Root/USER_0/DirA", TNavigate::EStatus::Ok);
             UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0/DirA");
-            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
             UNIT_ASSERT(!entry.DomainInfo->Params.HasSchemeShard());
         }
         {
             auto entry = TestNavigate("/Root/USER_0/DirA/Table1", TNavigate::EStatus::Ok);
             UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0/DirA/Table1");
-            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+            UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
             UNIT_ASSERT(!entry.DomainInfo->Params.HasSchemeShard());
         }
     };
@@ -822,7 +915,7 @@ void TCacheTest::MigrationUndo() {
 
     checkRevertedPathes();
 
-    RebootTablet(*Context, (ui64)TTestTxConfig::SchemeShard, Context->AllocateEdgeActor());
+    RebootTablet(*Context, RootSchemeshardTabletId, Context->AllocateEdgeActor());
 
     checkRevertedPathes();
 }
@@ -840,9 +933,9 @@ void TCacheTest::MigrationDeletedPathNavigate() {
 
     CreateAndMigrateWithoutDecision(txId);
 
-    TestUpgradeSubDomainDecision(*Context, ++txId,  "/Root", "USER_0", NKikimrSchemeOp::TUpgradeSubDomain::Commit);
+    TestUpgradeSubDomainDecision(*Context, RootSchemeshardTabletId, ++txId,  "/Root", "USER_0", NKikimrSchemeOp::TUpgradeSubDomain::Commit);
 
-    auto domainSSNotifier = CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard);
+    auto domainSSNotifier = CreateNotificationSubscriber(*Context, RootSchemeshardTabletId);
     TestWaitNotification(*Context, {txId}, domainSSNotifier);
 
     ui64 tenantSchemeShard = 0;
@@ -850,7 +943,7 @@ void TCacheTest::MigrationDeletedPathNavigate() {
     {
         auto entry = TestNavigate("/Root/USER_0/DirA/Table1", TNavigate::EStatus::Ok);
         UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0/DirA/Table1");
-        UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+        UNIT_ASSERT_EQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
         UNIT_ASSERT(entry.DomainInfo->Params.HasSchemeShard());
 
         tenantSchemeShard = entry.DomainInfo->Params.GetSchemeShard();
@@ -876,7 +969,7 @@ void TCacheTest::MigrationDeletedPathNavigate() {
     {
         auto entry = TestNavigate("/Root/USER_0/DirA/Table1", TNavigate::EStatus::Ok);
         UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0/DirA/Table1");
-        UNIT_ASSERT_UNEQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+        UNIT_ASSERT_UNEQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
         UNIT_ASSERT(entry.DomainInfo->Params.HasSchemeShard());
     }
 
@@ -885,7 +978,7 @@ void TCacheTest::MigrationDeletedPathNavigate() {
 
         auto entry = TestNavigate("/Root/USER_0/DirA/Table1", TNavigate::EStatus::Ok);
         UNIT_ASSERT_EQUAL(JoinPath(entry.Path), "Root/USER_0/DirA/Table1");
-        UNIT_ASSERT_UNEQUAL(entry.TableId.PathId.OwnerId, TTestTxConfig::SchemeShard);
+        UNIT_ASSERT_UNEQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
     }
 
     {
@@ -894,7 +987,7 @@ void TCacheTest::MigrationDeletedPathNavigate() {
 }
 
 void TCacheTest::WatchRoot() {
-    auto watcher = TestWatch(TPathId(TTestTxConfig::SchemeShard, 1));
+    auto watcher = TestWatch(TPathId(RootSchemeshardTabletId, 1));
 
     {
         auto result = ExpectWatchUpdated(watcher, "/Root");
@@ -905,7 +998,7 @@ void TCacheTest::WatchRoot() {
     ui64 txId = 100;
 
     TestMkDir(*Context, ++txId, "/Root", "DirA");
-    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard));
+    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, RootSchemeshardTabletId));
 
     // Ignore notification before create finished
     ExpectWatchUpdated(watcher);
@@ -923,7 +1016,7 @@ void TCacheTest::WatchRoot() {
         }
     }
 
-    TestWatch(TPathId(TTestTxConfig::SchemeShard, dirPathId), watcher);
+    TestWatch(TPathId(RootSchemeshardTabletId, dirPathId), watcher);
 
     {
         auto result = ExpectWatchUpdated(watcher, "/Root/DirA");
@@ -932,7 +1025,7 @@ void TCacheTest::WatchRoot() {
     }
 
     TestRmDir(*Context, ++txId, "/Root", "DirA");
-    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard));
+    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, RootSchemeshardTabletId));
 
     {
         auto deleted = ExpectWatchDeleted(watcher);
@@ -954,7 +1047,7 @@ void TCacheTest::WatchRoot() {
 
 void TCacheTest::PathBelongsToDomain() {
     ui64 txId = 100;
-    const auto rootSubscriber = CreateNotificationSubscriber(*Context, TTestTxConfig::SchemeShard);
+    const auto rootSubscriber = CreateNotificationSubscriber(*Context, RootSchemeshardTabletId);
 
     TestMkDir(*Context, ++txId, "/Root", "DirA");
     TestWaitNotification(*Context, {txId}, rootSubscriber);
@@ -1199,6 +1292,28 @@ public:
 }; // TCacheTestWithDrops
 
 UNIT_TEST_SUITE_REGISTRATION(TCacheTestWithDrops);
+
+// Tests that migration works correctly when the root schemeshard has a bad (misconfigured)
+// tablet id that is numerically higher than tenant schemeshard ids.
+// This exercises the PathIdLessThan branches in ResolveCacheItem (cache.cpp).
+// BAD_ROOT_SCHEMESHARD_ID_1 is used; BAD_ROOT_SCHEMESHARD_ID_2 is not tested separately
+// because both ids have the same high-bit pattern and PathIdLessThan treats them identically.
+class TCacheTestBadRootSchemeshard: public TCacheTest {
+public:
+    TCacheTestBadRootSchemeshard() {
+        RootSchemeshardTabletId = BAD_ROOT_SCHEMESHARD_ID_1;
+    }
+
+    UNIT_TEST_SUITE(TCacheTestBadRootSchemeshard);
+    UNIT_TEST(MigrationCommon);
+    UNIT_TEST(MigrationCommit);
+    UNIT_TEST(MigrationLostMessage);
+    UNIT_TEST(MigrationUndo);
+    UNIT_TEST(MigrationDeletedPathNavigate);
+    UNIT_TEST_SUITE_END();
+}; // TCacheTestBadRootSchemeshard
+
+UNIT_TEST_SUITE_REGISTRATION(TCacheTestBadRootSchemeshard);
 
 void TCacheTestWithDrops::LookupErrorUponEviction() {
     TestNavigate("/Root/with_sync", TNavigate::EStatus::LookupError, "", TNavigate::EOp::OpPath, false, true, true);

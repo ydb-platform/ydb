@@ -1,5 +1,7 @@
 #include "blob_mapping_cache.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT BLOB_DEPOT_AGENT
+
 namespace NKikimr::NBlobDepot {
 
     struct TResolveContext : TRequestContext {
@@ -12,16 +14,33 @@ namespace NKikimr::NBlobDepot {
         {}
     };
 
+    void TBlobDepotAgent::TBlobMappingCache::CheckRouteRevision(TCachedKeyItem& entry) {
+        if (entry.RouteRevision != RouteRevision) {
+            // Invalidate lazily so removing S3 does not scan the whole cache on the agent mailbox.
+            if (AnyOf(entry.Value.Chain, [](const auto& link) { return link.S3Locator.has_value(); })) {
+                entry.Value = {};
+            }
+            entry.RouteRevision = RouteRevision;
+        }
+    }
+
     void TBlobDepotAgent::TBlobMappingCache::HandleResolveResult(ui64 tag, const NKikimrBlobDepot::TEvResolveResult& msg,
             TRequestContext::TPtr context) {
-        STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA28, "HandleResolveResult", (AgentId, Agent.LogId),
-            (Cookie, tag), (Msg, msg));
+        YDB_LOG_DEBUG("HandleResolveResult",
+            {"marker", "BDA28"},
+            {"agentId", Agent.LogId},
+            {"cookie", tag},
+            {"msg", msg});
 
         auto process = [&](const auto& item, bool nodata) {
             // check if there is an error or no data attached
             if (item.HasErrorReason() || item.GetValueChain().empty() || nodata) {
-                STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA43, "HandleResolveResult error", (AgentId, Agent.LogId), (Item, item),
-                    (NoData, nodata), (Key, Agent.PrettyKey(item.GetKey())));
+                YDB_LOG_DEBUG("HandleResolveResult error",
+                    {"marker", "BDA43"},
+                    {"agentId", Agent.LogId},
+                    {"item", item},
+                    {"noData", nodata},
+                    {"key", Agent.PrettyKey(item.GetKey())});
 
                 const TString errorReason = item.HasErrorReason() ? item.GetErrorReason() : "no data attached to the key";
                 const auto it = Cache.find(item.GetKey());
@@ -38,9 +57,15 @@ namespace NKikimr::NBlobDepot {
                 TStringBuf keyBuf = key;
                 const auto [it, inserted] = Cache.try_emplace(std::move(key), keyBuf);
                 auto& [key_, entry] = *it;
+                CheckRouteRevision(entry);
 
-                STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA44, "HandleResolveResult success", (AgentId, Agent.LogId), (Item, item),
-                    (NoData, nodata), (Key, Agent.PrettyKey(key_)), (CurrentValue, entry.Value));
+                YDB_LOG_DEBUG("HandleResolveResult success",
+                    {"marker", "BDA44"},
+                    {"agentId", Agent.LogId},
+                    {"item", item},
+                    {"noData", nodata},
+                    {"key", Agent.PrettyKey(key_)},
+                    {"currentValue", entry.Value});
 
                 // update value if it supersedes current one
                 if (TResolvedValue value(item); value.Supersedes(entry.Value)) {
@@ -75,6 +100,17 @@ namespace NKikimr::NBlobDepot {
             }
         };
 
+        if (msg.GetStatus() != NKikimrProto::OK && msg.GetStatus() != NKikimrProto::OVERRUN) {
+            if (context) {
+                NKikimrBlobDepot::TEvResolveResult::TResolvedKey item;
+                item.SetKey(context->Obtain<TResolveContext>().Key);
+                item.SetErrorReason(msg.GetErrorReason() ? msg.GetErrorReason()
+                    : NKikimrProto::EReplyStatus_Name(msg.GetStatus()));
+                process(item, false);
+            }
+            return; // a failed lookup does not prove absence and must not populate the cache
+        }
+
         if (!context) {
             // aside requests -- just add received data to cache
             for (const auto& item : msg.GetResolvedKeys()) {
@@ -96,16 +132,33 @@ namespace NKikimr::NBlobDepot {
         }
     }
 
+    void TBlobDepotAgent::TBlobMappingCache::RefreshAfterMissing(const TString& key, const TResolvedValue& stale,
+            const TResolvedValue& current) {
+        if (const auto it = Cache.find(key); it != Cache.end()) {
+            CheckRouteRevision(it->second);
+            auto& cached = it->second.Value;
+            if (cached.Defined && cached == stale) {
+                cached = current;
+            }
+        }
+    }
+
     const TResolvedValue *TBlobDepotAgent::TBlobMappingCache::ResolveKey(TString key, TQuery *query,
-            TRequestContext::TPtr context, bool mustRestoreFirst) {
+            TRequestContext::TPtr context, bool mustRestoreFirst, NKikimrBlobStorage::TDataKind::E dataKind) {
         // obtain entry in the cache
         const TStringBuf keyBuf = key;
         const auto [it, inserted] = Cache.try_emplace(std::move(key), keyBuf);
         auto& entry = it->second;
+        CheckRouteRevision(entry);
 
-        STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA45, "ResolveKey", (AgentId, Agent.LogId), (Key, Agent.PrettyKey(it->first)),
-            (MustRestoreFirst, mustRestoreFirst), (Value, entry.Value), (OrdinaryResolvePending, entry.OrdinaryResolvePending),
-            (MustRestoreFirstResolvePending, entry.MustRestoreFirstResolvePending));
+        YDB_LOG_DEBUG("ResolveKey",
+            {"marker", "BDA45"},
+            {"agentId", Agent.LogId},
+            {"key", Agent.PrettyKey(it->first)},
+            {"mustRestoreFirst", mustRestoreFirst},
+            {"value", entry.Value},
+            {"ordinaryResolvePending", entry.OrdinaryResolvePending},
+            {"mustRestoreFirstResolvePending", entry.MustRestoreFirstResolvePending});
 
         // return cached value if we have all conditions met for this query
         if (!entry.Value.IsEmpty() && mustRestoreFirst <= entry.Value.ReliablyWritten) {
@@ -132,6 +185,9 @@ namespace NKikimr::NBlobDepot {
             if (mustRestoreFirst != item->GetMustRestoreFirst()) {
                 item->SetMustRestoreFirst(mustRestoreFirst);
             }
+            // All waiters for this blob share its tablet's data kind. The query that issues the resolve
+            // supplies its deadline and bridge accounting, including when other queries join later.
+            query->SetResolveParameters(msg, dataKind);
 
             Agent.Issue(std::move(msg), this, std::make_unique<TResolveContext>(TString(keyBuf), mustRestoreFirst));
             ++(mustRestoreFirst ? entry.MustRestoreFirstResolvePending : entry.OrdinaryResolvePending);
@@ -144,8 +200,10 @@ namespace NKikimr::NBlobDepot {
         if (auto *p = std::get_if<TEvBlobDepot::TEvResolveResult*>(&response)) {
             HandleResolveResult(tag, (*p)->Record, std::move(context));
         } else if (std::holds_alternative<TTabletDisconnected>(response)) {
-            STLOG(PRI_DEBUG, BLOB_DEPOT_AGENT, BDA38, "TBlobMappingCache::TTabletDisconnected",
-                (AgentId, Agent.LogId), (Cookie, tag));
+            YDB_LOG_DEBUG("TBlobMappingCache::TTabletDisconnected",
+                {"marker", "BDA38"},
+                {"agentId", Agent.LogId},
+                {"cookie", tag});
             auto& resolveContext = context->Obtain<TResolveContext>();
             if (const auto it = Cache.find(resolveContext.Key); it != Cache.end()) {
                 for (const auto& [id, mustRestoreFirst] : std::exchange(it->second.PendingQueries, {})) {

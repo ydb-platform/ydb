@@ -5,10 +5,19 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/core/kqp/common/events
+    ydb/core/tx/columnshard/bg_tasks/events
     ydb/core/tx/columnshard/blobs_action/abstract
-    ydb/library/actors/core
     ydb/core/tx/columnshard/engines/writer
-    ydb/core/kqp/compute_actor
+    ydb/core/tx/columnshard/export/session
+    ydb/library/actors/core
+    ydb/library/signals
 )
 
+GENERATE_ENUM_SERIALIZATION(export_actor.h)
+
 END()
+
+RECURSE_FOR_TESTS(
+    ut
+)

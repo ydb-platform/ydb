@@ -96,6 +96,9 @@ class TTypedCommandBase
 {
 protected:
     TOptions Options;
+
+    template <class TCommand>
+    static auto MakeOptionsRegistrar(NYTree::TYsonStructRegistrar<TCommand> registrar);
 };
 
 template <class TOptions, class = void>
@@ -317,7 +320,7 @@ private:
 ////////////////////////////////////////////////////////////////////////////////
 
 template <class TOptions>
-class TTypedCommand
+struct TTypedCommand
     : public virtual TTypedCommandBase<TOptions>
     , public TTransactionalCommandBase<TOptions>
     , public TTabletReadCommandBase<TOptions>

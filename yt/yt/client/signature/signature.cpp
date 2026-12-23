@@ -1,5 +1,7 @@
 #include "signature.h"
 
+#include <yt/yt_proto/yt/client/misc/proto/signature.pb.h>
+
 #include <yt/yt/core/yson/consumer.h>
 
 #include <yt/yt/core/ytree/fluent.h>
@@ -49,7 +51,7 @@ void ToProto(NProto::TSignature* protoSignature, const TSignaturePtr& signature)
 void Deserialize(TSignature& signature, INodePtr node)
 {
     auto mapNode = node->AsMap();
-    signature.Header_ = TYsonString(mapNode->GetChildValueOrThrow<TString>("header"));
+    signature.Header_ = TYsonString(mapNode->GetChildValueOrThrow<std::string>("header"));
     signature.Payload_ = mapNode->GetChildValueOrThrow<std::string>("payload");
     signature.Signature_ = mapNode->GetChildValueOrThrow<std::string>("signature");
 }

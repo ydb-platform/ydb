@@ -5,6 +5,7 @@
 #include <util/string/ascii.h>
 #include <util/string/builder.h>
 #include <util/string/split.h>
+#include <util/string/subst.h>
 
 #include <expected>
 
@@ -88,6 +89,12 @@ namespace NKikimr::NSqsTopic {
         return ParseQueueUrlPath(path);
     }
 
+    TString UndoJavaSdkDoubleSlash(TStringBuf path) {
+        TString restored{path};
+        SubstGlobal(restored, "/%2F", "//");
+        return restored;
+    }
+
     std::expected<TRichQueueUrl, TString> ParseQueueUrlPath(const TStringBuf path) {
         if (path.StartsWith(QUEUE_URL_VERSION1_PREFIX)) {
             if (auto r = ParsePathV1(path); r.has_value()) {
@@ -116,5 +123,25 @@ namespace NKikimr::NSqsTopic {
             result << ".fifo";
         }
         return result;
+    }
+
+    TString MakeQueueUrlEndpoint(TStringBuf requestEndpoint, TStringBuf fallbackHost, ui16 httpProxyPort, bool secure) {
+        if (requestEndpoint) {
+            TString endpoint{requestEndpoint};
+            while (endpoint.EndsWith('/')) {
+                endpoint.pop_back();
+            }
+            return endpoint;
+        }
+        TStringBuilder endpoint;
+        endpoint << (secure ? "https://" : "http://") << fallbackHost;
+        if (httpProxyPort != 0) {
+            endpoint << ":" << httpProxyPort;
+        }
+        return endpoint;
+    }
+
+    TString MakeQueueUrl(const TRichQueueUrl& queueUrl, TStringBuf requestEndpoint, TStringBuf fallbackHost, ui16 httpProxyPort, bool secure) {
+        return MakeQueueUrlEndpoint(requestEndpoint, fallbackHost, httpProxyPort, secure) + PackQueueUrlPath(queueUrl);
     }
 } // namespace NKikimr::NSqsTopic

@@ -41,7 +41,7 @@ enum EChannelWidth {
 struct TTestContext {
     TScopedAlloc Alloc;
     TTypeEnvironment TypeEnv;
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     THolderFactory HolderFactory;
     TDefaultValueBuilder Vb;
     NDqProto::EDataTransportVersion TransportVersion;
@@ -58,7 +58,7 @@ struct TTestContext {
         , Vb(HolderFactory)
         , TransportVersion(transportVersion)
         , IsWide(width == WIDE_CHANNEL)
-        , Ds(TypeEnv, HolderFactory, TransportVersion, EValuePackerVersion::V0)
+        , Ds(TypeEnv, HolderFactory, TransportVersion, EValuePackerVersion::V0, DefaultDatumTestValidationMode)
     {
         //TMultiType::Create(ui32 elementsCount, TType *const *elements, const TTypeEnvironment &env)
         if (bigRows) {

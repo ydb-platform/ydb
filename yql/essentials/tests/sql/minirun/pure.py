@@ -7,15 +7,15 @@ import yql_utils
 import yatest.common
 from yql_utils import execute, get_tables, get_files, get_http_files, \
     KSV_ATTR, yql_binary_path, is_xfail, is_xsqlfail, is_canonize_peephole, is_peephole_use_blocks, is_canonize_lineage, \
-    is_skip_forceblocks, get_param, normalize_source_code_path, replace_vals, get_gateway_cfg_suffix, \
-    do_custom_query_check, stable_result_file, stable_table_file, is_with_final_result_issues, \
-    normalize_result, get_langver
+    is_skip_forceblocks, get_param, normalize_source_code_path, replace_vals, \
+    do_custom_query_check, stable_result_file, stable_table_file, \
+    normalize_result, get_langver, get_gateway_cfg_patch, get_udfs
 from yqlrun import YQLRun
 
 from test_utils import get_config, get_parameters_json, get_case_file
 from test_file_common import run_file, run_file_no_cache, get_gateways_config, get_sql_query
 
-DEFAULT_LANG_VER = '2025.01'
+DEFAULT_LANG_VER = '2026.01'
 DATA_PATH = yatest.common.source_path('yql/essentials/tests/sql/suites')
 ASTDIFF_PATH = yql_binary_path('yql/essentials/tools/astdiff/astdiff')
 MINIRUN_PATH = yql_binary_path('yql/essentials/tools/minirun/minirun')
@@ -29,8 +29,7 @@ def mode_expander(lst):
         res.append((suite, case, cfg, 'RunOnOpt'))
         res.append((suite, case, cfg, 'LLVM'))
         res.append((suite, case, cfg, 'PartialTypeCheck'))
-        # TODO(YQL-20436): Enable when it is working well
-        # res.append((suite, case, cfg, 'AutoYqlSelect'))
+        res.append((suite, case, cfg, 'AutoYqlSelect'))
         if suite == 'blocks':
             res.append((suite, case, cfg, 'Blocks'))
             res.append((suite, case, cfg, 'Peephole'))
@@ -38,14 +37,13 @@ def mode_expander(lst):
 
 
 def run_test(suite, case, cfg, tmpdir, what, yql_http_file_server):
-    if get_gateway_cfg_suffix() != '' and what not in ('Results','LLVM','Blocks'):
-        pytest.skip('non-trivial gateways.conf')
-
     config = get_config(suite, case, cfg, data_path = DATA_PATH)
 
     langver = get_langver(config)
     if langver is None:
         langver = DEFAULT_LANG_VER
+    elif what == 'AutoYqlSelect' and langver < '2026.03':
+        pytest.skip('AutoYqlSelect is not supported with configured langver < 2026.03')
 
     program_sql = get_case_file(DATA_PATH, suite, case)
 
@@ -59,12 +57,15 @@ def run_test(suite, case, cfg, tmpdir, what, yql_http_file_server):
     with codecs.open(program_sql, encoding='utf-8') as program_file_descr:
         sql_query = program_file_descr.read()
 
-    extra_final_args = []
-    if is_with_final_result_issues(config):
-        extra_final_args += ['--with-final-issues']
+    if what == 'RunOnOpt' and re.search(r"skip runonopt", sql_query):
+        pytest.skip('no runonopt test requested')
+
+    patch_name = get_gateway_cfg_patch(config)
+    patch_cfg_file = os.path.join(DATA_PATH, suite, patch_name) if patch_name else None
+
     (res, tables_res) = run_file('pure', suite, case, cfg, config, yql_http_file_server, MINIRUN_PATH,
-                                 extra_args=extra_final_args, allow_llvm=False, data_path=DATA_PATH,
-                                 langver=langver)
+                                 allow_llvm=False, data_path=DATA_PATH,
+                                 langver=langver, fuzz_universal=True, patch_cfg_file=patch_cfg_file, udfs=get_udfs(config))
 
     to_canonize = []
     assert xfail or os.path.exists(res.results_file)
@@ -81,7 +82,7 @@ def run_test(suite, case, cfg, tmpdir, what, yql_http_file_server):
         (res, tables_res) = run_file_no_cache('pure', suite, case, cfg, config, yql_http_file_server,
                                               force_blocks=force_blocks, extra_args=['--peephole'],
                                               data_path=DATA_PATH, yqlrun_binary=MINIRUN_PATH,
-                                              langver=langver)
+                                              langver=langver, udfs=get_udfs(config))
         return [yatest.common.canonical_file(res.opt_file, diff_tool=ASTDIFF_PATH)]
 
     if what == 'Results':
@@ -124,7 +125,9 @@ def run_test(suite, case, cfg, tmpdir, what, yql_http_file_server):
             udfs_dir=yql_binary_path('yql/essentials/tests/common/test_framework/udfs_deps'),
             binary=MINIRUN_PATH,
             langver=langver,
-            extra_args=["--compile-only","--test-partial-typecheck"] if is_typecheck else []
+            extra_args=["--compile-only","--test-partial-typecheck"] if is_typecheck else [],
+            patch_cfg_file=patch_cfg_file,
+            udfs=get_udfs(config),
         )
 
         opt_res, opt_tables_res = execute(

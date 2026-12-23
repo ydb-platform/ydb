@@ -2,15 +2,18 @@ UNITTEST()
 
 FORK_SUBTESTS()
 
-IF (SANITIZER_TYPE == "thread" OR WITH_VALGRIND)
+IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
-    TAG(ya:fat)
+    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 ELSE()
     SIZE(MEDIUM)
 ENDIF()
 
 SRCS(
     main.cpp
+    group_state_ut.cpp
+    pdisk_filter_compatibility_ut.cpp
+    sys_view_ut.cpp
 )
 
 PEERDIR(
@@ -20,6 +23,7 @@ PEERDIR(
     ydb/core/blobstorage/dsproxy/mock
     ydb/core/mind/bscontroller
     ydb/core/protos
+    ydb/core/tablet_flat/test/libs/table
     ydb/core/testlib/default
     ydb/core/testlib/basics
 )

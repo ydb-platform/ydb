@@ -1,50 +1,47 @@
-LIBRARY()
+YQL_LIBRARY()
 
 ENABLE(SKIP_YQL_STYLE_CPP)
 
-PROVIDES(
-    yql_pg_runtime
-)
+PROVIDES(yql_pg_runtime)
 
 CXXFLAGS(-DMKQL_DISABLE_CODEGEN)
 
-YQL_LAST_ABI_VERSION()
+IF (YQL_PG_CODEC_ONLY)
+    CXXFLAGS(-DYQL_PG_CODEC_ONLY)
+ENDIF()
 
-ADDINCL(
-    contrib/libs/lz4
-    yql/essentials/parser/pg_wrapper/postgresql/src/backend/bootstrap
-    yql/essentials/parser/pg_wrapper/postgresql/src/backend/parser
-    yql/essentials/parser/pg_wrapper/postgresql/src/backend/replication
-    yql/essentials/parser/pg_wrapper/postgresql/src/backend/replication/logical
-    yql/essentials/parser/pg_wrapper/postgresql/src/backend/utils/adt
-    yql/essentials/parser/pg_wrapper/postgresql/src/backend/utils/misc
-    yql/essentials/parser/pg_wrapper/postgresql/src/backend/utils/sort
-    yql/essentials/parser/pg_wrapper/postgresql/src/common
-    yql/essentials/parser/pg_wrapper/postgresql/src/include
-    yql/essentials/parser/pg_wrapper/postgresql/src/port
-)
+INCLUDE(pg_include_dirs.inc)
 
 IF (NOT BUILD_POSTGRES_ONLY)
-SRCS(
-    arena_ctx.cpp
-    arrow.cpp
-    arrow_impl.cpp
-    conversion.cpp
-    parser.cpp
-    thread_inits.c
-    comp_factory.cpp
-    type_cache.cpp
-    pg_aggs.cpp
-    read_table.cpp
-    recovery.cpp
-    superuser.cpp
-    config.cpp
-    cost_mocks.cpp
-    syscache.cpp
-    pg_utils_wrappers.cpp
-    utils.cpp
-    ctors.cpp
-)
+    SRCS(
+        arena_ctx.cpp
+        arrow.cpp
+        conversion.cpp
+        parser.cpp
+        thread_inits.c
+        comp_factory.cpp
+        compare.cpp
+        type_cache.cpp
+        read_table.cpp
+        recovery.cpp
+        superuser.cpp
+        config.cpp
+        cost_mocks.cpp
+        syscache.cpp
+        in_range.cpp
+        pg_utils_wrappers.cpp
+        pg_ops.cpp
+        sign.cpp
+        utils.cpp
+        ctors.cpp
+    )
+    IF (NOT YQL_PG_CODEC_ONLY)
+        SRCS(
+            arrow_impl.cpp
+            comp_factory_utils.cpp
+            pg_aggs.cpp
+        )
+    ENDIF()
 ENDIF()
 
 IF (ARCH_X86_64)
@@ -60,23 +57,27 @@ ENDIF()
 
 INCLUDE(pg_sources.inc)
 
-IF (NOT BUILD_POSTGRES_ONLY)
-INCLUDE(pg_kernel_sources.inc)
+IF (NOT BUILD_POSTGRES_ONLY AND NOT YQL_PG_CODEC_ONLY)
+    INCLUDE(pg_kernel_sources.inc)
 ENDIF()
 
 IF (NOT OS_WINDOWS AND NOT SANITIZER_TYPE AND NOT BUILD_TYPE == "DEBUG")
-IF (NOT BUILD_POSTGRES_ONLY)
-IF (YQL_USE_PG_BC)
-USE_LLVM_BC16()
-INCLUDE(pg_bc.all.inc)
-ENDIF()
-ENDIF()
+    IF (NOT BUILD_POSTGRES_ONLY AND NOT YQL_PG_CODEC_ONLY)
+        IF (YQL_USE_PG_BC)
+            USE_LLVM_BC16()
+            INCLUDE(pg_bc.all.inc)
+        ENDIF()
+    ENDIF()
 ELSE()
-CFLAGS(-DUSE_SLOW_PG_KERNELS)
+    CFLAGS(
+        -DUSE_SLOW_PG_KERNELS
+    )
 ENDIF()
 
 IF (BUILD_TYPE == "DEBUG")
-CFLAGS(-DDISABLE_COMPLEX_MACRO)
+    CFLAGS(
+        -DDISABLE_COMPLEX_MACRO
+    )
 ENDIF()
 
 PEERDIR(
@@ -97,7 +98,6 @@ PEERDIR(
     yql/essentials/types/binary_json
     yql/essentials/types/dynumber
     yql/essentials/types/uuid
-
     contrib/libs/icu
     contrib/libs/libc_compat
     contrib/libs/libxml
@@ -120,11 +120,6 @@ IF (OS_LINUX OR OS_DARWIN)
         postgresql/src/backend/port/sysv_shmem.c
     )
 ELSEIF (OS_WINDOWS)
-    ADDINCL(
-        yql/essentials/parser/pg_wrapper/postgresql/src/include
-        yql/essentials/parser/pg_wrapper/postgresql/src/include/port/win32
-        yql/essentials/parser/pg_wrapper/postgresql/src/include/port/win32_msvc
-    )
     SRCS(
         postgresql/src/backend/port/win32/crashdump.c
         postgresql/src/backend/port/win32/signal.c
@@ -166,8 +161,12 @@ FILES(
     verify.sh
 )
 
-SUPPRESSIONS(
-    ubsan.supp
+SUPPRESSIONS(ubsan.supp)
+
+PEERDIR_FROM_POLICY(
+    ALLOW
+    statbox/qb4/py_libs/testing/update_sample/schema_helper_impl
+    toloka/analytics/programs/yql_parser
 )
 
 END()
@@ -177,6 +176,7 @@ RECURSE(
 )
 
 RECURSE_FOR_TESTS(
+    benchmark
     ut
     test
 )

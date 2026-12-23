@@ -2,9 +2,11 @@ GTEST()
 
 IF (OS_LINUX AND SANITIZER_TYPE != "memory")
 
+REQUIREMENTS(cpu:6)
+
 IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
-    TAG(ya:fat)
+    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 ELSE()
     SIZE(MEDIUM)
 ENDIF()
@@ -12,6 +14,7 @@ ENDIF()
 SRCS(
     allocator_ut.cpp
     ibv_ut.cpp
+    qp_cache_ut.cpp
     utils.cpp
     rdma_low_ut.cpp
 )

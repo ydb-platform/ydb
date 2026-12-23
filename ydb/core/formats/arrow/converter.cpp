@@ -14,16 +14,17 @@
 
 #include <memory>
 #include <vector>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 
 static bool ConvertData(TCell& cell, const NScheme::TTypeInfo& colType, TMemoryPool& memPool, TString& errorMessage, const bool allowInfDouble) {
-    if (!cell.AsBuf()) {
-        cell = TCell();
-        return true;
-    }
     switch (colType.GetTypeId()) {
         case NScheme::NTypeIds::DyNumber: {
+            if (!cell.AsBuf()) {
+                cell = TCell();
+                break;
+            }
             const auto dyNumber = NDyNumber::ParseDyNumberString(cell.AsBuf());
             if (!dyNumber.Defined()) {
                 errorMessage = "Invalid DyNumber string representation";
@@ -34,6 +35,10 @@ static bool ConvertData(TCell& cell, const NScheme::TTypeInfo& colType, TMemoryP
             break;
         }
         case NScheme::NTypeIds::JsonDocument: {
+            if (!cell.AsBuf()) {
+                cell = TCell();
+                break;
+            }
             const auto binaryJson = NBinaryJson::SerializeToBinaryJson(cell.AsBuf(), allowInfDouble);
             if (std::holds_alternative<TString>(binaryJson)) {
                 errorMessage = "Invalid JSON for JsonDocument provided: " + std::get<TString>(binaryJson);
@@ -87,6 +92,13 @@ static arrow::Status ConvertColumn(
     switch (colType.GetTypeId()) {
         case NScheme::NTypeIds::DyNumber: {
             for (i32 i = 0; i < binaryArray.length(); ++i) {
+                if (binaryArray.IsNull(i)) {
+                    auto appendResult = builder.AppendNull();
+                    if (!appendResult.ok()) {
+                        return appendResult;
+                    }
+                    continue;
+                }
                 auto value = binaryArray.Value(i);
                 const auto dyNumber = NDyNumber::ParseDyNumberString(TStringBuf(value.data(), value.size()));
                 if (!dyNumber.Defined()) {
@@ -101,9 +113,16 @@ static arrow::Status ConvertColumn(
         }
         case NScheme::NTypeIds::JsonDocument: {
             for (i32 i = 0; i < binaryArray.length(); ++i) {
+                if (binaryArray.IsNull(i)) {
+                    auto appendResult = builder.AppendNull();
+                    if (!appendResult.ok()) {
+                        return appendResult;
+                    }
+                    continue;
+                }
                 auto value = binaryArray.Value(i);
                 if (!value.size()) {
-                    Y_ABORT_UNLESS(builder.AppendNull().ok());
+                    YDB_ABORT_UNLESS_OR_THROW(builder.AppendNull().ok());
                     continue;
                 }
                 const TStringBuf valueBuf(value.data(), value.size());
@@ -145,7 +164,7 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> ConvertColumns(
     const std::shared_ptr<arrow::RecordBatch>& batch, const THashMap<TString, NScheme::TTypeInfo>& columnsToConvert, const bool allowInfDouble) {
     std::vector<std::shared_ptr<arrow::Array>> columns = batch->columns();
     std::vector<std::shared_ptr<arrow::Field>> fields = batch->schema()->fields();
-    Y_ABORT_UNLESS(columns.size() == fields.size());
+    YDB_ABORT_UNLESS_OR_THROW(columns.size() == fields.size());
 
     for (i32 i = 0; i < batch->num_columns(); ++i) {
         auto& colName = batch->column_name(i);
@@ -164,46 +183,47 @@ static std::shared_ptr<arrow::Array> InplaceConvertColumn(const std::shared_ptr<
                                                    NScheme::TTypeInfo colType) {
     switch (colType.GetTypeId()) {
         case NScheme::NTypeIds::Bytes: {
-            Y_ABORT_UNLESS(column->type()->id() == arrow::Type::STRING);
+            YDB_ABORT_UNLESS_OR_THROW(column->type()->id() == arrow::Type::STRING);
             return std::make_shared<arrow::BinaryArray>(
                 arrow::ArrayData::Make(arrow::binary(), column->data()->length,
                     column->data()->buffers, column->data()->null_count, column->data()->offset));
         }
         case NScheme::NTypeIds::Date: {
-            Y_ABORT_UNLESS(arrow::is_primitive(column->type()->id()));
-            Y_ABORT_UNLESS(arrow::bit_width(column->type()->id()) == 16);
+            YDB_ABORT_UNLESS_OR_THROW(arrow::is_primitive(column->type()->id()));
+            YDB_ABORT_UNLESS_OR_THROW(arrow::bit_width(column->type()->id()) == 16);
 
             auto newData = column->data()->Copy();
             newData->type = arrow::uint16();
             return std::make_shared<arrow::NumericArray<arrow::UInt16Type>>(newData);
         }
         case NScheme::NTypeIds::Datetime: {
-            Y_ABORT_UNLESS(arrow::is_primitive(column->type()->id()));
-            Y_ABORT_UNLESS(arrow::bit_width(column->type()->id()) == 32);
+            YDB_ABORT_UNLESS_OR_THROW(arrow::is_primitive(column->type()->id()));
+            YDB_ABORT_UNLESS_OR_THROW(arrow::bit_width(column->type()->id()) == 32);
 
             auto newData = column->data()->Copy();
             newData->type = arrow::uint32();
             return std::make_shared<arrow::NumericArray<arrow::UInt32Type>>(newData);
         }
         case NScheme::NTypeIds::Timestamp: {
-            Y_ABORT_UNLESS(arrow::is_primitive(column->type()->id()));
-            Y_ABORT_UNLESS(arrow::bit_width(column->type()->id()) == 64);
+            YDB_ABORT_UNLESS_OR_THROW(arrow::is_primitive(column->type()->id()));
+            YDB_ABORT_UNLESS_OR_THROW(arrow::bit_width(column->type()->id()) == 64);
 
             auto newData = column->data()->Copy();
             newData->type = arrow::timestamp(arrow::TimeUnit::MICRO);
             return std::make_shared<arrow::TimestampArray>(newData);
         }
         case NScheme::NTypeIds::Date32: {
-            Y_ABORT_UNLESS(arrow::bit_width(column->type()->id()) == 32);
+            YDB_ABORT_UNLESS_OR_THROW(arrow::bit_width(column->type()->id()) == 32);
 
             auto newData = column->data()->Copy();
             newData->type = arrow::int32();
             return std::make_shared<arrow::NumericArray<arrow::Int32Type>>(newData);
         }
+        case NScheme::NTypeIds::Interval:
         case NScheme::NTypeIds::Timestamp64:
         case NScheme::NTypeIds::Interval64:
         case NScheme::NTypeIds::Datetime64: {
-            Y_ABORT_UNLESS(arrow::bit_width(column->type()->id()) == 64);
+            YDB_ABORT_UNLESS_OR_THROW(arrow::bit_width(column->type()->id()) == 64);
 
             auto newData = column->data()->Copy();
             newData->type = arrow::int64();
@@ -216,23 +236,32 @@ static std::shared_ptr<arrow::Array> InplaceConvertColumn(const std::shared_ptr<
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> InplaceConvertColumns(const std::shared_ptr<arrow::RecordBatch>& batch,
                                                           const THashMap<TString, NScheme::TTypeInfo>& columnsToConvert) {
+    const auto& schema = batch->schema();
+    if (!schema->HasDistinctFieldNames()) {
+        for (const auto& field : schema->fields()) {
+            if (schema->GetAllFieldIndices(field->name()).size() > 1) {
+                return arrow::Status::Invalid("Cannot convert Arrow batch with duplicate field name: ", field->name());
+            }
+        }
+    }
+
     std::vector<std::shared_ptr<arrow::Array>> columns = batch->columns();
     std::vector<std::shared_ptr<arrow::Field>> fields;
     fields.reserve(batch->num_columns());
 
     for (i32 i = 0; i < batch->num_columns(); ++i) {
-        auto& colName = batch->column_name(i);
-        auto origType = batch->schema()->GetFieldByName(colName);
+        const auto& field = schema->field(i);
+        const auto& colName = field->name();
         auto it = columnsToConvert.find(TString(colName.data(), colName.size()));
         if (it != columnsToConvert.end()) {
             columns[i] = InplaceConvertColumn(columns[i], it->second);
         }
-        fields.push_back(std::make_shared<arrow::Field>(colName, columns[i]->type(), origType->nullable()));
+        fields.push_back(std::make_shared<arrow::Field>(colName, columns[i]->type(), field->nullable()));
     }
     auto resultSchemaFixed = std::make_shared<arrow::Schema>(std::move(fields));
     auto convertedBatch = arrow::RecordBatch::Make(resultSchemaFixed, batch->num_rows(), std::move(columns));
 
-    Y_ABORT_UNLESS(convertedBatch->Validate().ok());
+    YDB_ABORT_UNLESS_OR_THROW(convertedBatch->Validate().ok());
     Y_DEBUG_ABORT_UNLESS(convertedBatch->ValidateFull().ok());
     return convertedBatch;
 }
@@ -266,6 +295,7 @@ bool TArrowToYdbConverter::NeedInplaceConversion(const NScheme::TTypeInfo& typeI
                 return true;
             }
             [[fallthrough]];
+        case NScheme::NTypeIds::Interval:
         case NScheme::NTypeIds::Timestamp64:
         case NScheme::NTypeIds::Interval64:
         case NScheme::NTypeIds::Datetime64:
@@ -340,7 +370,7 @@ bool TArrowToYdbConverter::Process(const arrow::RecordBatch& batch, TString& err
 
             if (NeedDataConversionWithSettings(colType)) {
                 for (i32 i = 0; i < unroll; ++i) {
-                    if (!ConvertData(cells[i][col], colType, memPool, errorMessage, AllowInfDouble_)) {
+                    if (WithConversion_ && !ConvertData(cells[i][col], colType, memPool, errorMessage, AllowInfDouble_)) {
                         return false;
                     }
                 }

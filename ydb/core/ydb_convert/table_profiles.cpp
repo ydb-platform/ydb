@@ -3,6 +3,7 @@
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/follower_group.pb.h>
+#include <ydb/core/protos/config.pb.h>
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/domain.h>
 
@@ -294,9 +295,11 @@ bool TTableProfiles::ApplyTableProfile(const Ydb::Table::TableProfile &profile,
                 break;
             case Ydb::Table::ColumnFamilyPolicy::UNCOMPRESSED:
                 familyProto.SetColumnCodec(NKikimrSchemeOp::ColumnCodecPlain);
+                familyProto.ClearColumnCodecLevel();
                 break;
             case Ydb::Table::ColumnFamilyPolicy::COMPRESSED:
                 familyProto.SetColumnCodec(NKikimrSchemeOp::ColumnCodecLZ4);
+                familyProto.ClearColumnCodecLevel();
                 break;
             default:
                 code = Ydb::StatusIds::BAD_REQUEST;

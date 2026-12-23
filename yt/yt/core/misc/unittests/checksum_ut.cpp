@@ -17,7 +17,7 @@ struct TCrcTestCase
     ui64 Iso;
     ui64 Ecma;
     ui64 Ours;
-    TString Data;
+    std::string Data;
 };
 
 static std::vector<TCrcTestCase> Cases = {
@@ -62,7 +62,7 @@ static std::vector<TCrcTestCase> Cases = {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TChecksumTest, TestStreams)
+TEST(TChecksumTest, Streams)
 {
     auto size = 0;
     for (const auto& test : Cases) {

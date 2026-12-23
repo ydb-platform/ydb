@@ -6,6 +6,8 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/stream/null.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NActorsServices::TEST
+
 using namespace NKikimr;
 
 #define STR Cnull
@@ -48,12 +50,12 @@ protected:
 
         void GoodState_BrakeDevice(const TActorContext &ctx) {
             Y_UNUSED(ctx);
-            ctx.Send(PDiskId, new NPDisk::TEvYardControl(NPDisk::TEvYardControl::Brake, nullptr));
+            ctx.Send(PDiskId, NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::Brake, nullptr));
         }
 
         void BrokenState_Put(const TActorContext &ctx) {
             Send(ctx);
-            ctx.Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup());
+            ctx.Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvents::TEvWakeup>());
         }
     };
 
@@ -74,7 +76,7 @@ private:
         STR << "GoodState_Handle\n";
         Y_ABORT_UNLESS(ev->Get()->Record.GetStatus() == NKikimrProto::OK, "Status=%s",
                NKikimrProto::EReplyStatus_Name(ev->Get()->Record.GetStatus()).data());
-        LOG_NOTICE(ctx, NActorsServices::TEST, "  TEvVPutResult succeded");
+        YDB_LOG_NOTICE_CTX(ctx, "TEvVPutResult succeeded");
 
         Become(&TThis::BrokenState);
         STR << "GoodState_BrakeDevice\n";
@@ -88,7 +90,7 @@ private:
 
         Y_ABORT_UNLESS(ev->Get()->Record.GetStatus() == NKikimrProto::VDISK_ERROR_STATE, "Status=%s",
                NKikimrProto::EReplyStatus_Name(ev->Get()->Record.GetStatus()).data());
-        LOG_NOTICE(ctx, NActorsServices::TEST, "  TEvVPutResult succeded");
+        YDB_LOG_NOTICE_CTX(ctx, "TEvVPutResult succeeded");
 
         STR << "BrokenState_Finish\n";
         Finish(ctx);

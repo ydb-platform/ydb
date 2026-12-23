@@ -2,7 +2,7 @@ PY23_LIBRARY()
 
 PY_SRCS(
     TOP_LEVEL
-    solomon_runner.py
+    udf_test_common.py
     yql_utils.py
     yql_ports.py
     yqlrun.py
@@ -21,8 +21,16 @@ PEERDIR(
     contrib/python/six
     contrib/python/urllib3
     library/python/cyson
+    library/python/func
+    library/python/port_manager
     yql/essentials/core/file_storage/proto
     yql/essentials/providers/common/proto
+)
+
+PEERDIR_FROM_POLICY(
+    ALLOW
+    logos/libs/testy/yql_lite
+    logos/projects/ads/mldwh/querygen
 )
 
 END()

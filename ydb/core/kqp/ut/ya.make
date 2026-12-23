@@ -1,6 +1,8 @@
 RECURSE_FOR_TESTS(
+    tracing
     arrow
     batch_operations
+    channels
     close_with_load
     cost
     data
@@ -13,16 +15,20 @@ RECURSE_FOR_TESTS(
     join
     knn
     olap
+    new_parser
     opt
     perf
-    pg
     rbo
     query
     scan
     scheme
     service
+    stream_lookup
     runtime
     sysview
+    digest
+    tli
+    topics
     tx
     view
     yql

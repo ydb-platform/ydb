@@ -1,4 +1,3 @@
-IF (NOT WITH_VALGRIND)
 PY3TEST()
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
 ENV(YDB_CLI_BINARY="ydb/apps/ydb/ydb")
@@ -14,7 +13,7 @@ TEST_SRCS(
     test_workload.py
 )
 
-REQUIREMENTS(ram:32 cpu:4)
+REQUIREMENTS(ram:32 cpu:1)
 
 SIZE(MEDIUM)
 
@@ -28,5 +27,3 @@ PEERDIR(
 )
 
 END()
-
-ENDIF()

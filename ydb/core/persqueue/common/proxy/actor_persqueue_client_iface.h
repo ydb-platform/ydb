@@ -4,6 +4,7 @@
 #include <ydb/library/logger/actor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/iam/iam.h>
 
 #include <ydb/library/actors/core/actor.h>
 #include <library/cpp/logger/log.h>
@@ -15,6 +16,13 @@ namespace NKikimr::NPQ {
 
 constexpr ui64 MaxMessageSize = 150_MB;
 
+bool MirrorCredentialsNeedResolution(const NKikimrPQ::TMirrorPartitionConfig::TCredentials& credentials);
+TString GetMirrorCredentialsSecretName(const NKikimrPQ::TMirrorPartitionConfig::TCredentials& credentials);
+bool SetMirrorCredentialsSecretValue(
+    NKikimrPQ::TMirrorPartitionConfig::TCredentials& credentials,
+    const TString& value
+);
+
 class IPersQueueMirrorReaderFactory {
 public:
     IPersQueueMirrorReaderFactory()
@@ -25,7 +33,8 @@ public:
         NActors::TActorSystem* actorSystem,
         const NKikimrPQ::TPQConfig::TPQLibSettings& settings
     ) const {
-        AFL_ENSURE(!ActorSystemPtr->load(std::memory_order_relaxed))("d", "Double init");
+        YDB_LOG_ENSURE(!ActorSystemPtr->load(std::memory_order_relaxed),
+            {"d", "Double init"});
         ActorSystemPtr->store(actorSystem, std::memory_order_relaxed);
 
         auto driverConfig = NYdb::TDriverConfig()
@@ -38,6 +47,9 @@ public:
         const NKikimrPQ::TMirrorPartitionConfig::TCredentials& cred
     ) const noexcept {
         try {
+            if (MirrorCredentialsNeedResolution(cred)) {
+                ythrow yexception() << "unresolved secret reference in mirror credentials";
+            }
             return GetCredentialsProviderImpl(cred);
         } catch(...) {
             return NThreading::MakeErrorFuture<NYdb::TCredentialsProviderFactoryPtr>(std::current_exception());
@@ -55,6 +67,13 @@ public:
     virtual NThreading::TFuture<NYdb::NTopic::TDescribeTopicResult> GetTopicDescription(
         const NKikimrPQ::TMirrorPartitionConfig& config,
         std::shared_ptr<NYdb::ICredentialsProviderFactory> credentialsProviderFactory
+    ) const = 0;
+
+    virtual NThreading::TFuture<NYdb::TStatus> CommitOffset(
+        const NKikimrPQ::TMirrorPartitionConfig& config,
+        std::shared_ptr<NYdb::ICredentialsProviderFactory> credentialsProviderFactory,
+        ui32 partition,
+        ui64 offset
     ) const = 0;
 
     virtual ~IPersQueueMirrorReaderFactory() = default;
@@ -83,10 +102,37 @@ protected:
             case NKikimrPQ::TMirrorPartitionConfig::TCredentials::CREDENTIALS_NOT_SET: {
                 return NThreading::MakeFuture(NYdb::CreateInsecureCredentialsProviderFactory());
             }
+            case NKikimrPQ::TMirrorPartitionConfig::TCredentials::kOauthToken: {
+                return NThreading::MakeFuture(NYdb::CreateOAuthCredentialsProviderFactory(cred.GetOauthToken()));
+            }
+            case NKikimrPQ::TMirrorPartitionConfig::TCredentials::kJwtParams: {
+                NYdb::TIamJwtContent params;
+                params.JwtContent = cred.GetJwtParams();
+                return NThreading::MakeFuture(NYdb::CreateIamJwtParamsCredentialsProviderFactory(params));
+            }
+            case NKikimrPQ::TMirrorPartitionConfig::TCredentials::kIam: {
+                NYdb::TIamJwtContent params;
+                params.Endpoint = cred.GetIam().GetEndpoint();
+                params.JwtContent = cred.GetIam().GetServiceAccountKey();
+                return NThreading::MakeFuture(NYdb::CreateIamJwtParamsCredentialsProviderFactory(params));
+            }
             default: {
                 ythrow yexception() << "unsupported credentials type " << ui64(cred.GetCredentialsCase());
             }
         }
+    }
+
+    NYdb::NTopic::TTopicClient GetTopicClient(const NKikimrPQ::TMirrorPartitionConfig& config, std::shared_ptr<NYdb::ICredentialsProviderFactory> credentialsProviderFactory) const {
+        NYdb::NTopic::TTopicClientSettings clientSettings = NYdb::NTopic::TTopicClientSettings()
+            .DiscoveryEndpoint(TStringBuilder() << config.GetEndpoint() << ":" << config.GetEndpointPort())
+            .DiscoveryMode(NYdb::EDiscoveryMode::Async)
+            .CredentialsProviderFactory(std::move(credentialsProviderFactory))
+            .SslCredentials(NYdb::TSslCredentials(config.GetUseSecureConnection()));
+        if (config.HasDatabase()) {
+            clientSettings.Database(config.GetDatabase());
+        }
+        YDB_LOG_ENSURE(Driver);
+        return NYdb::NTopic::TTopicClient(*Driver, clientSettings);
     }
 
 public:
@@ -97,14 +143,6 @@ public:
         ui64 maxMemoryUsageBytes,
         TMaybe<TLog> logger = Nothing()
     ) const override {
-        NYdb::NTopic::TTopicClientSettings clientSettings = NYdb::NTopic::TTopicClientSettings()
-            .DiscoveryEndpoint(TStringBuilder() << config.GetEndpoint() << ":" << config.GetEndpointPort())
-            .DiscoveryMode(NYdb::EDiscoveryMode::Async)
-            .CredentialsProviderFactory(credentialsProviderFactory)
-            .SslCredentials(NYdb::TSslCredentials(config.GetUseSecureConnection()));
-        if (config.HasDatabase()) {
-            clientSettings.Database(config.GetDatabase());
-        }
 
         NYdb::NTopic::TReadSessionSettings settings = NYdb::NTopic::TReadSessionSettings()
             .ConsumerName(config.GetConsumer())
@@ -112,6 +150,11 @@ public:
             .Decompress(false)
             .AutoPartitioningSupport(true)
             .RetryPolicy(NYdb::NTopic::IRetryPolicy::GetNoRetryPolicy());
+
+        if (config.GetMirrorConsumerOffsets()) {
+            settings.Header({{"x-ydb-supports-replication-messages", "true"}});
+        }
+
         if (logger) {
             settings.Log(logger.GetRef());
         }
@@ -122,7 +165,7 @@ public:
         topicSettings.AppendPartitionIds({partition});
         settings.AppendTopics(topicSettings);
 
-        NYdb::NTopic::TTopicClient topicClient(*Driver, clientSettings);
+        NYdb::NTopic::TTopicClient topicClient = GetTopicClient(config, std::move(credentialsProviderFactory));
         return topicClient.CreateReadSession(settings);
     }
 
@@ -130,17 +173,40 @@ public:
         const NKikimrPQ::TMirrorPartitionConfig& config,
         std::shared_ptr<NYdb::ICredentialsProviderFactory> credentialsProviderFactory
     ) const override {
+        NYdb::NTopic::TTopicClient topicClient = GetTopicClient(config, std::move(credentialsProviderFactory));
+        return topicClient.DescribeTopic(config.GetTopic());
+    }
+
+    NThreading::TFuture<NYdb::TStatus> CommitOffset(
+        const NKikimrPQ::TMirrorPartitionConfig& config,
+        std::shared_ptr<NYdb::ICredentialsProviderFactory> credentialsProviderFactory,
+        ui32 partition,
+        ui64 offset
+    ) const override {
+        NYdb::NTopic::TTopicClient topicClient = GetTopicClient(config, std::move(credentialsProviderFactory));
+        return topicClient.CommitOffset(config.GetTopic(), partition, config.GetConsumer(), offset);
+    }
+};
+
+class TPersQueueInsecureMirrorReaderFactory : public TPersQueueMirrorReaderFactory {
+protected:
+    NThreading::TFuture<NYdb::TCredentialsProviderFactoryPtr> GetCredentialsProviderImpl(
+        const NKikimrPQ::TMirrorPartitionConfig::TCredentials& /*cred*/
+    ) const override {
+        return NThreading::MakeFuture(NYdb::CreateInsecureCredentialsProviderFactory());
+    }
+
+        NYdb::NTopic::TTopicClient GetTopicClient(const NKikimrPQ::TMirrorPartitionConfig& config, std::shared_ptr<NYdb::ICredentialsProviderFactory> credentialsProviderFactory) const {
         NYdb::NTopic::TTopicClientSettings clientSettings = NYdb::NTopic::TTopicClientSettings()
             .DiscoveryEndpoint(TStringBuilder() << config.GetEndpoint() << ":" << config.GetEndpointPort())
             .DiscoveryMode(NYdb::EDiscoveryMode::Async)
-            .CredentialsProviderFactory(credentialsProviderFactory)
+            .CredentialsProviderFactory(std::move(credentialsProviderFactory))
             .SslCredentials(NYdb::TSslCredentials(config.GetUseSecureConnection()));
         if (config.HasDatabase()) {
             clientSettings.Database(config.GetDatabase());
         }
-        NYdb::NTopic::TTopicClient topicClient(*Driver, clientSettings);
-        return topicClient.DescribeTopic(config.GetTopic());
+        YDB_LOG_ENSURE(Driver);
+        return NYdb::NTopic::TTopicClient(*Driver, clientSettings);
     }
 };
-
 } // namespace NKikimr::NSQS

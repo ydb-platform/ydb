@@ -3,10 +3,13 @@
 #include <util/system/hostname.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/counters.h>
+#include <ydb/core/base/services/blobstorage_service_id.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 #include <ydb/core/util/cpuinfo.h>
 #include <ydb/core/util/tuples.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <optional>
+#include <unordered_set>
 
 namespace NKikimr::NNodeWhiteboard {
 
@@ -16,6 +19,7 @@ class TNodeWhiteboardService : public TActorBootstrapped<TNodeWhiteboardService>
     struct TEvPrivate {
         enum EEv {
             EvUpdateRuntimeStats = EventSpaceBegin(TEvents::ES_PRIVATE),
+            EvUpdateThreadPoolCounters,
             EvCleanupDeadTablets,
             EvEnd
         };
@@ -23,6 +27,7 @@ class TNodeWhiteboardService : public TActorBootstrapped<TNodeWhiteboardService>
         static_assert(EvEnd < EventSpaceEnd(TEvents::ES_PRIVATE), "expected EvEnd < EventSpaceEnd");
 
         struct TEvUpdateRuntimeStats : TEventLocal<TEvUpdateRuntimeStats, EvUpdateRuntimeStats> {};
+        struct TEvUpdateThreadPoolCounters : TEventLocal<TEvUpdateThreadPoolCounters, EvUpdateThreadPoolCounters> {};
         struct TEvCleanupDeadTablets : TEventLocal<TEvCleanupDeadTablets, EvCleanupDeadTablets> {};
     };
 public:
@@ -49,13 +54,19 @@ public:
             *versionCounter->GetCounter("version", false) = 1;
             TIntrusivePtr<NMonitoring::TDynamicCounters> nodeCounter = utils->GetSubgroup("NodeCount", version);
             *nodeCounter->GetCounter("NodeCount", false) = 1;
+            // Duplicate into a separate monitoring shard for independent scraping
+            TIntrusivePtr<NMonitoring::TDynamicCounters> versionShard = GetServiceCounters(AppData()->Counters, "ydb_version");
+            *versionShard->GetSubgroup("revision", version)->GetCounter("version", false) = 1;
+            *versionShard->GetSubgroup("NodeCount", version)->GetCounter("NodeCount", false) = 1;
         }
 
         SystemStateInfo.SetStartTime(TInstant::Now().MilliSeconds());
         SystemStateInfo.SetPID(GetPID());
+        Send(SelfId(), new TEvPrivate::TEvUpdateThreadPoolCounters());
         Send(SelfId(), new TEvPrivate::TEvUpdateRuntimeStats());
 
         auto utils = NKikimr::GetServiceCounters(AppData()->Counters, "utils");
+        ThreadPoolsGroup = utils->GetSubgroup("subsystem", "thread_pools");
         auto grpc = NKikimr::GetServiceCounters(NKikimr::AppData()->Counters, "grpc");
         GrpcRequestBytes = grpc->GetSubgroup("subsystem", "serverStats")->GetCounter("requestBytes", true);
         GrpcResponseBytes = grpc->GetSubgroup("subsystem", "serverStats")->GetCounter("responseBytes", true);
@@ -71,8 +82,33 @@ protected:
     std::unordered_map<std::pair<TTabletId, TFollowerId>, NKikimrWhiteboard::TTabletStateInfo> TabletStateInfo;
     std::unordered_map<TString, NKikimrWhiteboard::TNodeStateInfo> NodeStateInfo;
     std::unordered_map<ui32, NKikimrWhiteboard::TPDiskStateInfo> PDiskStateInfo;
-    std::unordered_map<TVDiskID, NKikimrWhiteboard::TVDiskStateInfo, THash<TVDiskID>> VDiskStateInfo;
+    std::unordered_map<TVDiskID, NKikimrWhiteboard::TVDiskStateInfo> VDiskStateInfo;
     std::unordered_map<ui32, NKikimrWhiteboard::TBSGroupStateInfo> BSGroupStateInfo;
+
+    struct TDDiskState {
+        struct TComponent {
+            TActorId Publisher;
+            TInstant UpdatedAt;
+            TInstant ExpiresAt;
+            std::optional<NKikimrWhiteboard::TDDiskStateInfo::EComponentStatus> Status;
+            TString Reason;
+            bool Deleted = false;
+        };
+
+        TComponent DDisk;
+        TComponent PersistentBuffer;
+        NKikimrWhiteboard::TDDiskStateInfo Space;
+        TInstant SpaceExpiresAt;
+        TString StoragePoolName;
+        ui64 OwnerRound = 0;
+
+        TComponent& GetComponent(bool isPersistentBuffer) {
+            return isPersistentBuffer ? PersistentBuffer : DDisk;
+        }
+    };
+    // Keep the last owner round even after expiry/deletion to fence delayed publications.
+    // NodeWarden assigns increasing rounds for slot incarnations within this process.
+    std::unordered_map<ui64, TDDiskState> DDiskStateInfo;
 
     i64 MaxClockSkewWithPeerUs = 0;
     ui32 MaxClockSkewPeerId = 0;
@@ -88,6 +124,19 @@ protected:
     ui64 SavedGrpcResponseBytes = 0;
 
     TSystemThreadsMonitor ThreadsMonitor;
+
+    struct TThreadPoolCounters {
+        NMonitoring::TDynamicCounters::TCounterPtr Threads;
+        NMonitoring::TDynamicCounters::TCounterPtr SystemCorePercents;
+        NMonitoring::TDynamicCounters::TCounterPtr UserCorePercents;
+        NMonitoring::TDynamicCounters::TCounterPtr TotalCorePercents;
+        NMonitoring::TDynamicCounters::TCounterPtr MajorPageFaults;
+        NMonitoring::TDynamicCounters::TCounterPtr MinorPageFaults;
+    };
+
+    TIntrusivePtr<NMonitoring::TDynamicCounters> ThreadPoolsGroup;
+    std::unordered_map<TString, TThreadPoolCounters> ThreadPoolCounters;
+    std::vector<TSystemThreadsMonitor::TSystemThreadPoolInfo> LatestThreadPools;
 
     template <typename PropertyType>
     static ui64 GetDifference(PropertyType a, PropertyType b) {
@@ -145,6 +194,10 @@ protected:
 
     static ui64 GetDifference(bool a, bool b) {
         return static_cast<ui64>(std::abs(static_cast<int>(b) - static_cast<int>(a)));
+    }
+
+    static i64 ToCorePercents(double usage, ui32 threads) {
+        return static_cast<i64>(usage * threads * 100 + 0.5);
     }
 
     template <typename PropertyType>
@@ -523,6 +576,9 @@ protected:
             hFunc(TEvWhiteboard::TEvPDiskStateUpdate, Handle);
             hFunc(TEvWhiteboard::TEvPDiskStateRequest, Handle);
             hFunc(TEvWhiteboard::TEvPDiskStateDelete, Handle);
+            hFunc(TEvWhiteboard::TEvDDiskStateUpdate, Handle);
+            hFunc(TEvWhiteboard::TEvDDiskStateDelete, Handle);
+            hFunc(TEvWhiteboard::TEvDDiskHealthUpdate, Handle);
             hFunc(TEvWhiteboard::TEvVDiskStateUpdate, Handle);
             hFunc(TEvWhiteboard::TEvVDiskStateGenerationChange, Handle);
             hFunc(TEvWhiteboard::TEvVDiskStateDelete, Handle);
@@ -544,6 +600,7 @@ protected:
             hFunc(TEvWhiteboard::TEvTraceRequest, Handle);
             hFunc(TEvWhiteboard::TEvSignalBodyRequest, Handle);
             hFunc(TEvPrivate::TEvUpdateRuntimeStats, Handle);
+            hFunc(TEvPrivate::TEvUpdateThreadPoolCounters, Handle);
             hFunc(TEvPrivate::TEvCleanupDeadTablets, Handle);
         }
     }
@@ -606,6 +663,69 @@ protected:
             pDiskStateInfo.SetChangeTime(TActivationContext::Now().MilliSeconds());
         }
         SetRole("Storage");
+    }
+
+    TDDiskState* AcceptDDiskPublication(ui32 pdiskId, ui32 slotId, ui64 ownerRound, bool isPersistentBuffer,
+            const TActorId& sender) {
+        const ui64 key = (ui64(pdiskId) << 32) | slotId;
+        auto& state = DDiskStateInfo[key];
+        if (ownerRound < state.OwnerRound) {
+            return nullptr;
+        }
+        if (ownerRound > state.OwnerRound) {
+            // A new slot incarnation invalidates publications from both old actors.
+            state = TDDiskState{};
+            state.OwnerRound = ownerRound;
+        }
+        auto& component = state.GetComponent(isPersistentBuffer);
+        if (component.Deleted || (component.Publisher && component.Publisher != sender)) {
+            return nullptr;
+        }
+        component.Publisher = sender;
+        return &state;
+    }
+
+    void Handle(TEvWhiteboard::TEvDDiskStateUpdate::TPtr& ev) {
+        auto& update = *ev->Get();
+        if (auto* state = AcceptDDiskPublication(update.Record.GetPDiskId(), update.Record.GetDDiskSlotId(),
+                update.OwnerRound, true, ev->Sender)) {
+            const auto now = TActivationContext::Now();
+            if (update.Record.GetStoragePoolName()) {
+                state->StoragePoolName = update.Record.GetStoragePoolName();
+            }
+            state->Space = std::move(update.Record);
+            state->Space.SetChangeTime(now.MilliSeconds());
+            state->SpaceExpiresAt = now + update.Lifetime;
+        }
+    }
+
+    void Handle(TEvWhiteboard::TEvDDiskStateDelete::TPtr& ev) {
+        const auto& deletion = *ev->Get();
+        if (auto* state = AcceptDDiskPublication(deletion.PDiskId, deletion.DDiskSlotId, deletion.OwnerRound,
+                deletion.IsPersistentBuffer, ev->Sender)) {
+            auto& component = state->GetComponent(deletion.IsPersistentBuffer);
+            component.Status.reset();
+            component.Reason.clear();
+            component.Deleted = true;
+            if (deletion.IsPersistentBuffer) {
+                state->Space.Clear();
+            }
+        }
+    }
+
+    void Handle(TEvWhiteboard::TEvDDiskHealthUpdate::TPtr& ev) {
+        auto& update = *ev->Get();
+        if (auto* state = AcceptDDiskPublication(update.PDiskId, update.DDiskSlotId, update.OwnerRound,
+                update.IsPersistentBuffer, ev->Sender)) {
+            if (update.StoragePoolName) {
+                state->StoragePoolName = std::move(update.StoragePoolName);
+            }
+            auto& component = state->GetComponent(update.IsPersistentBuffer);
+            component.Status = update.Status;
+            component.Reason = std::move(update.Reason);
+            component.UpdatedAt = TActivationContext::Now();
+            component.ExpiresAt = component.UpdatedAt + update.Lifetime;
+        }
     }
 
     void Handle(TEvWhiteboard::TEvVDiskStateUpdate::TPtr& ev) {
@@ -953,6 +1073,47 @@ protected:
                 Copy(pDiskStateInfo, pr.second, request);
             }
         }
+        if (request.GetIncludeDDiskState()) {
+            const auto now = TActivationContext::Now();
+            for (const auto& [key, state] : DDiskStateInfo) {
+                const bool hasSpace = state.Space.HasPDiskId() && state.SpaceExpiresAt >= now;
+                const bool hasDDisk = state.DDisk.Status && state.DDisk.ExpiresAt >= now;
+                const bool hasBuffer = state.PersistentBuffer.Status && state.PersistentBuffer.ExpiresAt >= now;
+                if (!(hasSpace && state.Space.GetChangeTime() >= changedSince)
+                        && !(hasDDisk && state.DDisk.UpdatedAt.MilliSeconds() >= changedSince)
+                        && !(hasBuffer && state.PersistentBuffer.UpdatedAt.MilliSeconds() >= changedSince)) {
+                    continue;
+                }
+
+                auto* info = record.AddDDiskStateInfo();
+                if (hasSpace) {
+                    info->CopyFrom(state.Space);
+                }
+                const ui32 pdiskId = key >> 32;
+                const ui32 slotId = key;
+                info->SetPDiskId(pdiskId);
+                info->SetDDiskSlotId(slotId);
+                if (state.StoragePoolName) {
+                    info->SetStoragePoolName(state.StoragePoolName);
+                }
+                if (!info->HasPersistentBufferId()) {
+                    info->SetPersistentBufferId(MakeBlobStoragePersistentBufferId(SelfId().NodeId(), pdiskId, slotId).ToString());
+                }
+                info->SetHasWhiteboardData(hasSpace);
+                if (hasDDisk) {
+                    info->SetDDiskStatus(*state.DDisk.Status);
+                    if (state.DDisk.Reason) {
+                        info->SetDDiskStatusReason(state.DDisk.Reason);
+                    }
+                }
+                if (hasBuffer) {
+                    info->SetPersistentBufferStatus(*state.PersistentBuffer.Status);
+                    if (state.PersistentBuffer.Reason) {
+                        info->SetPersistentBufferStatusReason(state.PersistentBuffer.Reason);
+                    }
+                }
+            }
+        }
         response->Record.SetResponseTime(TActivationContext::Now().MilliSeconds());
         Send(ev->Sender, response.Release(), 0, ev->Cookie);
     }
@@ -1095,6 +1256,69 @@ protected:
         return loadAvg;
     }
 
+    TThreadPoolCounters& GetOrCreateThreadPoolCounters(const TString& name) {
+        auto& counters = ThreadPoolCounters[name];
+        if (!counters.Threads) {
+            auto group = ThreadPoolsGroup->GetSubgroup("pool", name);
+            counters.Threads = group->GetCounter("Threads");
+            counters.SystemCorePercents = group->GetCounter("SystemCorePercents", true);
+            counters.UserCorePercents = group->GetCounter("UserCorePercents", true);
+            counters.TotalCorePercents = group->GetCounter("TotalCorePercents", true);
+            counters.MajorPageFaults = group->GetCounter("MajorPageFaults", true);
+            counters.MinorPageFaults = group->GetCounter("MinorPageFaults", true);
+        }
+        return counters;
+    }
+
+    void UpdateThreadPoolCounters() {
+        std::unordered_set<TString> seenThreadPools;
+        seenThreadPools.reserve(LatestThreadPools.size());
+
+        for (const auto& threadPool : LatestThreadPools) {
+            auto& counters = GetOrCreateThreadPoolCounters(threadPool.Name);
+            seenThreadPools.insert(threadPool.Name);
+
+            counters.Threads->Set(threadPool.Threads);
+            *counters.SystemCorePercents += ToCorePercents(threadPool.SystemUsage, threadPool.Threads);
+            *counters.UserCorePercents += ToCorePercents(threadPool.UserUsage, threadPool.Threads);
+            *counters.TotalCorePercents += ToCorePercents(threadPool.SystemUsage + threadPool.UserUsage, threadPool.Threads);
+            *counters.MajorPageFaults += threadPool.MajorPageFaults;
+            *counters.MinorPageFaults += threadPool.MinorPageFaults;
+        }
+
+        for (auto& [name, counters] : ThreadPoolCounters) {
+            if (seenThreadPools.contains(name)) {
+                continue;
+            }
+            counters.Threads->Set(0);
+        }
+    }
+
+    void UpdateSystemStateThreads() {
+        SystemStateInfo.ClearThreads();
+        for (const auto& threadPool : LatestThreadPools) {
+            auto* threadInfo = SystemStateInfo.AddThreads();
+            threadInfo->SetName(threadPool.Name);
+            threadInfo->SetThreads(threadPool.Threads);
+            threadInfo->SetSystemUsage(threadPool.SystemUsage);
+            threadInfo->SetUserUsage(threadPool.UserUsage);
+            threadInfo->SetMajorPageFaults(threadPool.MajorPageFaults);
+            threadInfo->SetMinorPageFaults(threadPool.MinorPageFaults);
+            for (const auto& state : threadPool.States) {
+                threadInfo->MutableStates()->emplace(state.first, state.second);
+            }
+        }
+    }
+
+    void Handle(TEvPrivate::TEvUpdateThreadPoolCounters::TPtr&) {
+        static constexpr TDuration UPDATE_PERIOD = TDuration::Seconds(1);
+
+        LatestThreadPools = ThreadsMonitor.GetThreadPools(TActivationContext::Now());
+        UpdateThreadPoolCounters();
+
+        Schedule(UPDATE_PERIOD, new TEvPrivate::TEvUpdateThreadPoolCounters());
+    }
+
     void Handle(TEvPrivate::TEvUpdateRuntimeStats::TPtr&) {
         static constexpr int UPDATE_PERIOD_SECONDS = 15;
         static constexpr TDuration UPDATE_PERIOD = TDuration::Seconds(UPDATE_PERIOD_SECONDS);
@@ -1124,20 +1348,7 @@ protected:
             SystemStateInfo.SetNetworkWriteThroughput(SumNetworkWriteThroughput / UPDATE_PERIOD_SECONDS);
             SumNetworkWriteThroughput = 0;
         }
-        auto threadPools = ThreadsMonitor.GetThreadPools(now);
-        SystemStateInfo.ClearThreads();
-        for (const auto& threadPool : threadPools) {
-            auto* threadInfo = SystemStateInfo.AddThreads();
-            threadInfo->SetName(threadPool.Name);
-            threadInfo->SetThreads(threadPool.Threads);
-            threadInfo->SetSystemUsage(threadPool.SystemUsage);
-            threadInfo->SetUserUsage(threadPool.UserUsage);
-            threadInfo->SetMajorPageFaults(threadPool.MajorPageFaults);
-            threadInfo->SetMinorPageFaults(threadPool.MinorPageFaults);
-            for (const auto& state : threadPool.States) {
-                threadInfo->MutableStates()->emplace(state.first, state.second);
-            }
-        }
+        UpdateSystemStateThreads();
         {
             if (SavedGrpcRequestBytes || SavedGrpcResponseBytes) {
                 auto requestBytes = GrpcRequestBytes->Val() - SavedGrpcRequestBytes;
@@ -1153,6 +1364,18 @@ protected:
     }
 
     void Handle(TEvPrivate::TEvCleanupDeadTablets::TPtr&) {
+        const auto ddiskNow = TActivationContext::Now();
+        for (auto& [key, state] : DDiskStateInfo) {
+            if (state.SpaceExpiresAt < ddiskNow) {
+                state.Space.Clear();
+            }
+            for (auto* component : {&state.DDisk, &state.PersistentBuffer}) {
+                if (component->ExpiresAt < ddiskNow) {
+                    component->Status.reset();
+                    component->Reason.clear();
+                }
+            }
+        }
         auto it = TabletStateInfo.begin();
         auto now(TActivationContext::Now());
         ui64 deadDeadline = (now - TDuration::Minutes(10)).MilliSeconds();

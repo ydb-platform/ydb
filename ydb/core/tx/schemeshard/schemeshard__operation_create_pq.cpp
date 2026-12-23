@@ -1,8 +1,10 @@
 #include "schemeshard__op_traits.h"
 #include "schemeshard__operation_common.h"
+
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
 #include "schemeshard_pq_helpers.h"  // for PQGroupReserve
+#include "common/validation.h"
 
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/engine/mkql_proto.h>
@@ -10,10 +12,13 @@
 #include <ydb/core/persqueue/public/config.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/public/utils.h>
+#include <ydb/core/scheme/scheme_tabledefs.h>
 
 #include <ydb/services/lib/sharding/sharding.h>
 
 #include <library/cpp/int128/int128.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace {
 
@@ -43,11 +48,12 @@ TTopicInfo::TPtr CreatePersQueueGroup(TOperationContext& context,
     }
 
     if (op.PartitionsToAddSize()) {
+        status = NKikimrScheme::StatusSchemeError;
         errStr = Sprintf("creating topic with providing of partitions count is forbidden");
         return nullptr;
     }
 
-    if (partitionCount == 0 || partitionCount > TSchemeShard::MaxPQGroupPartitionsCount) {
+    if (partitionCount == 0) {
         status = NKikimrScheme::StatusInvalidParameter;
         errStr = Sprintf("Invalid total partition count specified: %u", partitionCount);
         return nullptr;
@@ -56,6 +62,7 @@ TTopicInfo::TPtr CreatePersQueueGroup(TOperationContext& context,
     if (op.HasPQTabletConfig() && op.GetPQTabletConfig().HasPartitionStrategy()) {
         const auto strategy = op.GetPQTabletConfig().GetPartitionStrategy();
         if (strategy.GetMaxPartitionCount() < strategy.GetMinPartitionCount()) {
+            status = NKikimrScheme::StatusInvalidParameter;
             errStr = Sprintf("Invalid min and max partition count specified: %u > %u", strategy.GetMinPartitionCount(), strategy.GetMaxPartitionCount());
             return nullptr;
         }
@@ -67,7 +74,7 @@ TTopicInfo::TPtr CreatePersQueueGroup(TOperationContext& context,
         return nullptr;
     }
 
-    if ((ui32)op.GetPQTabletConfig().GetPartitionConfig().GetWriteSpeedInBytesPerSecond() > TSchemeShard::MaxPQWriteSpeedPerPartition) {
+    if (op.GetPQTabletConfig().GetPartitionConfig().GetWriteSpeedInBytesPerSecond() > TSchemeShard::MaxPQWriteSpeedPerPartition) {
         status = NKikimrScheme::StatusInvalidParameter;
         errStr = TStringBuilder() << "Invalid write speed"
             << ": specified: " << op.GetPQTabletConfig().GetPartitionConfig().GetWriteSpeedInBytesPerSecond() << "bps"
@@ -99,15 +106,31 @@ TTopicInfo::TPtr CreatePersQueueGroup(TOperationContext& context,
             errStr = Sprintf("Invalid key schema: %s", error.data());
             return nullptr;
         }
+
+        if (op.GetPQTabletConfig().GetSplitByPartitionKey()) {
+            for (size_t i = 0; i < pqGroupInfo->KeySchema.size(); ++i) {
+                if (!NKikimr::IsAllowedKeyType(pqGroupInfo->KeySchema[i])) {
+                    status = NKikimrScheme::StatusSchemeError;
+                    errStr = Sprintf("Key column %s has type %s that is not allowed with SplitByPartitionKey",
+                        op.GetPQTabletConfig().GetPartitionKeySchema(i).GetName().c_str(), NScheme::TypeName(pqGroupInfo->KeySchema[i]).c_str());
+                    return nullptr;
+                }
+            }
+        }
     } else {
         if (op.PartitionBoundariesSize()) {
             status = NKikimrScheme::StatusInvalidParameter;
             errStr = "Missing key schema with specified partition boundaries";
             return nullptr;
         }
+        if (op.GetPQTabletConfig().GetSplitByPartitionKey()) {
+            status = NKikimrScheme::StatusInvalidParameter;
+            errStr = "Missing key schema with SplitByPartitionKey";
+            return nullptr;
+        }
     }
 
-    bool splitMergeEnabled = AppData()->FeatureFlags.GetEnableTopicSplitMerge() && NKikimr::NPQ::SplitMergeEnabled(op.GetPQTabletConfig());
+    bool splitMergeEnabled = NKikimr::NPQ::SplitMergeEnabled(op.GetPQTabletConfig());
 
     TString prevBound;
     for (ui32 i = 0; i < partitionCount; ++i) {
@@ -134,6 +157,23 @@ TTopicInfo::TPtr CreatePersQueueGroup(TOperationContext& context,
                     }
 
                     cells.resize(pqGroupInfo->KeySchema.size()); // Extend with NULLs
+
+                    if (op.GetPQTabletConfig().GetSplitByPartitionKey()) {
+                        const auto& keyTypes = pqGroupInfo->KeySchema;
+                        if (!NValidation::IsValidTableKey(cells, keyTypes)) {
+                            status = NKikimrScheme::StatusSchemeError;
+                            errStr = Sprintf("Invalid partition boundary at position: %u", i);
+                            return nullptr;
+                        }
+
+                        const auto prevKey = i > 0 ? TSerializedCellVec(prevBound) : TSerializedCellVec(TVector<TCell>(keyTypes.size()));
+                        if (CompareTypedCellVectors(prevKey.GetCells().data(), cells.data(), keyTypes.data(), keyTypes.size()) >= 0) {
+                            status = NKikimrScheme::StatusInvalidParameter;
+                            errStr = Sprintf("Partition boundaries must be strictly increasing and greater than the all-NULL key, position: %u", i);
+                            return nullptr;
+                        }
+                    }
+
                     keyRange->ToBound = TSerializedCellVec::Serialize(cells);
                 } else { // splitMergeEnabled
                     auto range = NDataStreams::V1::RangeFromShardNumber(i, partitionCount);
@@ -144,7 +184,7 @@ TTopicInfo::TPtr CreatePersQueueGroup(TOperationContext& context,
             }
         }
 
-        pqGroupInfo->PartitionsToAdd.emplace(i, i + 1, keyRange);
+        pqGroupInfo->PartitionsToAdd.emplace_back(i, i + 1, keyRange);
     }
 
     if (partsPerTablet == 0 || partsPerTablet > TSchemeShard::MaxPQTabletPartitionsCount) {
@@ -160,16 +200,10 @@ TTopicInfo::TPtr CreatePersQueueGroup(TOperationContext& context,
     pqGroupInfo->TotalPartitionCount = partitionCount;
     pqGroupInfo->ActivePartitionCount = partitionCount;
 
-    ui32 tabletCount = pqGroupInfo->ExpectedShardCount();
-    if (tabletCount > TSchemeShard::MaxPQGroupTabletsCount) {
-        status = NKikimrScheme::StatusSchemeError;
-        errStr = Sprintf("Invalid tablet count specified: %u", tabletCount);
-        return nullptr;
-    }
-
     NKikimrPQ::TPQTabletConfig tabletConfig = op.GetPQTabletConfig();
     tabletConfig.ClearPartitionIds();
     tabletConfig.ClearPartitions();
+
 
     if (!CheckPersQueueConfig(tabletConfig, false, &errStr)) {
         status = NKikimrScheme::StatusSchemeError;
@@ -186,7 +220,7 @@ TTopicInfo::TPtr CreatePersQueueGroup(TOperationContext& context,
     if (auto it = attrs.find("database_id"); it != attrs.end()) {
         tabletConfig.SetYdbDatabaseId(it->second);
     }
-    if (auto it = attrs.find("monitoring_project_id"); it != attrs.end()) {
+    if (auto it = attrs.find(NSchemeShard::ATTR_MONITORING_PROJECT_ID); it != attrs.end()) {
         tabletConfig.SetMonitoringProjectId(it->second);
     }
 
@@ -194,10 +228,6 @@ TTopicInfo::TPtr CreatePersQueueGroup(TOperationContext& context,
     tabletConfig.SetYdbDatabasePath(databasePath);
 
     Y_PROTOBUF_SUPPRESS_NODISCARD tabletConfig.SerializeToString(&pqGroupInfo->TabletConfig);
-
-    if (op.HasBootstrapConfig()) {
-        Y_PROTOBUF_SUPPRESS_NODISCARD op.GetBootstrapConfig().SerializeToString(&pqGroupInfo->BootstrapConfig);
-    }
 
     return pqGroupInfo;
 }
@@ -240,9 +270,12 @@ void ApplySharding(TTxId txId,
         partition->PqId = it->PartitionId;
         partition->GroupId = it->GroupId;
         partition->KeyRange = it->KeyRange;
-        partition->AlterVersion = 1;
+        // Must match pqGroup->AlterVersion: init counts partitions with
+        // partition->AlterVersion <= alterData->AlterVersion when rebuilding PQPartitionsInside.
+        partition->AlterVersion = pqGroup->AlterVersion;
         partition->CreateVersion = 1;
         partition->Status = NKikimrPQ::ETopicPartitionStatus::Active;
+        partition->CreationTimestamp = TInstant::Seconds(TAppData::TimeProvider->Now().Seconds());
 
         pqGroup->AddPartition(idx, partition.Release());
     }
@@ -250,6 +283,7 @@ void ApplySharding(TTxId txId,
 }
 
 class TCreatePQ: public TSubOperation {
+    virtual const char* Name() const override final { return "TCreatePQ"; }
     static TTxState::ETxState NextState() {
         return TTxState::CreateParts;
     }
@@ -292,7 +326,7 @@ class TCreatePQ: public TSubOperation {
 public:
     using TSubOperation::TSubOperation;
 
-    THolder<TProposeResponse> Propose(const TString& owner, TOperationContext& context) override {
+    THolder<TProposeResponse> Propose(const TString& owner, TProposeContext& context) override {
         const TTabletId ssId = context.SS->SelfTabletId();
 
         const auto acceptExisted = !Transaction.GetFailOnExist();
@@ -301,11 +335,9 @@ public:
         const TString& parentPathStr = Transaction.GetWorkingDir();
         const TString& name = createDEscription.GetName();
 
-        LOG_NOTICE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                     "TCreatePQ Propose"
-                         << ", path: " << parentPathStr << "/" << name
-                         << ", opId: " << OperationId
-                         << ", at schemeshard: " << ssId);
+        YDB_LOG_NOTICE_CTX(context.Ctx, "",
+            {"path", TStringBuilder() << parentPathStr << "/" << name},
+        );
 
         TEvSchemeShard::EStatus status = NKikimrScheme::StatusAccepted;
         auto result = MakeHolder<TProposeResponse>(status, ui64(OperationId.GetTxId()), ui64(ssId));
@@ -366,11 +398,11 @@ public:
             }
 
             if (!checks) {
-                result->SetError(checks.GetStatus(), checks.GetError());
                 if (dstPath.IsResolved()) {
                     result->SetPathCreateTxId(ui64(dstPath.Base()->CreateTxId));
                     result->SetPathId(dstPath.Base()->PathId.LocalPathId);
                 }
+                result->SetError(checks.GetStatus(), checks.GetError());
                 return result;
             }
         }
@@ -400,6 +432,35 @@ public:
         bool parseOk = ParseFromStringNoSizeLimit(config, tabletConfig);
         Y_ABORT_UNLESS(parseOk);
 
+        if (parentPath.Base()->IsCdcStream()) {
+            const auto it = context.SS->CdcStreams.find(parentPath.Base()->PathId);
+            Y_ABORT_UNLESS(it != context.SS->CdcStreams.end());
+            const auto& stream = it->second->AlterData ? it->second->AlterData : it->second;
+            const bool keyRangePartitioning = stream->PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange;
+            if (keyRangePartitioning != config.GetSplitByPartitionKey()) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter,
+                    "SplitByPartitionKey must match the key range partitioning mode of the CDC stream");
+                return result;
+            }
+
+            if (keyRangePartitioning) {
+                const auto tablePathId = parentPath.Parent().Base()->PathId;
+                Y_ABORT_UNLESS(context.SS->Tables.contains(tablePathId));
+                const auto table = context.SS->Tables.at(tablePathId);
+
+                TTopicInfo::TKeySchema tableKeyTypes;
+                for (const auto columnId : table->KeyColumnIds) {
+                    tableKeyTypes.push_back(table->Columns.at(columnId).PType);
+                }
+
+                if (pqGroup->KeySchema != tableKeyTypes) {
+                    result->SetError(NKikimrScheme::StatusInvalidParameter,
+                        "PartitionKeySchema must match the key columns of the CDC stream table");
+                    return result;
+                }
+            }
+        }
+
         const PQGroupReserve reserve(config, partitionsToCreate);
 
         {
@@ -411,11 +472,11 @@ public:
                 .PQReservedStorageLimit(reserve.Storage);
 
             if (!checks) {
-                result->SetError(checks.GetStatus(), checks.GetError());
                 if (dstPath.IsResolved()) {
                     result->SetPathCreateTxId(ui64(dstPath.Base()->CreateTxId));
                     result->SetPathId(dstPath.Base()->PathId.LocalPathId);
                 }
+                result->SetError(checks.GetStatus(), checks.GetError());
                 return result;
             }
         }
@@ -426,8 +487,7 @@ public:
         const ui32 tabletProfileId = 0;
         TChannelsBindings tabletChannelsBinding;
         if (!context.SS->ResolvePqChannels(tabletProfileId, dstPath.GetPathIdForDomain(), tabletChannelsBinding)) {
-            result->SetError(NKikimrScheme::StatusInvalidParameter,
-                             "Unable to construct channel binding for PQ with the storage pool");
+            result->SetError(NKikimrScheme::StatusInvalidParameter, "Unable to construct channel binding for PQ with the storage pool");
             return result;
         }
 
@@ -457,8 +517,7 @@ public:
                 dstPath.GetPathIdForDomain(),
                 pqChannelsBinding);
             if (!resolved) {
-                result->SetError(NKikimrScheme::StatusInvalidParameter,
-                                "Unable to construct channel binding for PersQueue with the storage pool");
+                result->SetError(NKikimrScheme::StatusInvalidParameter, "Unable to construct channel binding for PersQueue with the storage pool");
                 return result;
             }
 
@@ -469,6 +528,29 @@ public:
 
         dstPath.MaterializeLeaf(owner);
         result->SetPathId(dstPath.Base()->PathId.LocalPathId);
+
+        // Assign topic Id for SourceId→Partition mapping. For FirstClass topics use
+        // the LocalPathId; for federation topics the Id should already be set from
+        // the _id attribute via ProcessTopicAttributes.
+        // Re-serialization follows the same pattern as schemeshard__operation_alter_pq.cpp:347
+        // and schemeshard__operation_common_pq.cpp:830.
+        if (AppData()->FeatureFlags.GetEnableTopicSourceIdMappingById()) {
+            bool configChanged = false;
+            if (AppData()->PQConfig.GetTopicsAreFirstClassCitizen() && !config.HasId()) {
+                config.MutableId()->SetId(dstPath.Base()->PathId.LocalPathId);
+                config.MutableId()->SetOwnerId(ui64(ssId));
+                configChanged = true;
+            }
+            if (config.HasId() && !config.GetId().HasTxStep()) {
+                // Sentinel: the id is filled at create, so writers must not use the
+                // name-keyed fallback (a brand-new topic has no legacy rows).
+                config.MutableId()->SetTxStep(0);
+                configChanged = true;
+            }
+            if (configChanged) {
+                Y_PROTOBUF_SUPPRESS_NODISCARD config.SerializeToString(&pqGroup->TabletConfig);
+            }
+        }
 
         context.SS->TabletCounters->Simple()[COUNTER_PQ_GROUP_COUNT].Add(1);
 
@@ -488,9 +570,8 @@ public:
         TTopicInfo::TPtr emptyGroup = new TTopicInfo;
         emptyGroup->Shards.swap(pqGroup->Shards);
 
-        context.SS->Topics[pathId] = emptyGroup;
-        context.SS->Topics[pathId]->AlterData = pqGroup;
-        context.SS->IncrementPathDbRefCount(pathId);
+        emptyGroup->AlterData = pqGroup;
+        context.SS->Topics.Set(pathId, emptyGroup);
 
         context.DbChanges.PersistPersQueueGroup(pathId, emptyGroup);
         context.DbChanges.PersistAddPersQueueGroupAlter(pathId, pqGroup);
@@ -527,8 +608,8 @@ public:
             }
         }
 
+        // Activate main tx state machine
         context.OnComplete.ActivateTx(OperationId);
-
         context.DbChanges.PersistTxState(OperationId);
 
         if (!acl.empty()) {
@@ -549,6 +630,7 @@ public:
         dstPath.DomainInfo()->IncPathsInside(context.SS);
         dstPath.DomainInfo()->AddInternalShards(txState, context.SS);
         dstPath.DomainInfo()->IncPQPartitionsInside(partitionsToCreate);
+        dstPath.DomainInfo()->IncPQGroupsInside();
         dstPath.DomainInfo()->IncPQReservedStorage(reserve.Storage);
 
         StreamReservedThroughputChange = reserve.Throughput;
@@ -565,7 +647,7 @@ public:
         return result;
     }
 
-    void AbortPropose(TOperationContext& context) override {
+    void AbortPropose(TProposeContext& context) override {
         context.SS->TabletCounters->Simple()[COUNTER_STREAM_RESERVED_THROUGHPUT].Sub(StreamReservedThroughputChange);
         context.SS->TabletCounters->Simple()[COUNTER_STREAM_RESERVED_STORAGE].Sub(StreamReservedStorageChange);
         context.SS->TabletCounters->Simple()[COUNTER_STREAM_SHARDS_COUNT].Sub(StreamShardsCountChange);
@@ -575,11 +657,11 @@ public:
     }
 
     void AbortUnsafe(TTxId forceDropTxId, TOperationContext& context) override {
-        LOG_NOTICE_S(context.Ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                     "TCreatePQ AbortUnsafe"
-                         << ", opId: " << OperationId
-                         << ", forceDropId: " << forceDropTxId
-                         << ", at schemeshard: " << context.SS->TabletID());
+        YDB_LOG_NOTICE_CTX(context.Ctx, "TCreatePQ AbortUnsafe",
+            {"operationId", OperationId},
+            {"forceDropId", forceDropTxId},
+            {"schemeshard", context.SS->TabletID()},
+        );
 
         context.OnComplete.DoneOperation(OperationId);
     }
@@ -623,3 +705,5 @@ ISubOperation::TPtr CreateNewPQ(TOperationId id, TTxState::ETxState state) {
 }
 
 }
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

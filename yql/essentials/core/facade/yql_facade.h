@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yql/essentials/core/project_settings/yql_project_settings.h>
+
 #include <yql/essentials/core/credentials/yql_credentials.h>
 #include <yql/essentials/core/file_storage/file_storage.h>
 #include <yql/essentials/core/services/yql_plan.h>
@@ -48,9 +50,10 @@ public:
         const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
         ui64 nextUniqueId,
         const TVector<TDataProviderInitializer>& dataProvidersInit,
-        const TString& runner);
+        TString runner);
 
     void SetIssueReportTarget(const TString& reportTarget);
+    void SetProjectSettings(TProjectSettings settings);
     void SetLanguageVersion(TLangVersion version);
     void SetMaxLanguageVersion(TLangVersion version);
     void SetVolatileResults();
@@ -64,28 +67,30 @@ public:
     void SetFileStorage(TFileStoragePtr fileStorage);
     void SetUrlPreprocessing(IUrlPreprocessing::TPtr urlPreprocessing);
     void EnableRangeComputeFor();
+    void EnableAutoUseYqlLibs();
     void SetArrowResolver(IArrowResolver::TPtr arrowResolver);
     void SetUdfResolverLogfile(const TString& path);
+    void SetUdfBridgeBinaryPath(const TString& path);
     void AddRemoteLayersProvider(const TString& alias, NLayers::IRemoteLayerProviderPtr provider);
+    void SetTranslatorsRegistry(NSQLTranslation::TTranslatorsRegistry translatorsRegistry);
 
     TProgramPtr Create(
         const TFile& file,
         const TString& sessionId = TString(),
-        const TQContext& qContext = {},
-        TMaybe<TString> gatewaysForMerge = {});
+        const TQContext& qContext = {});
 
     TProgramPtr Create(
         const TString& filename,
         const TString& sourceCode,
         const TString& sessionId = TString(),
         EHiddenMode hiddenMode = EHiddenMode::Disable,
-        const TQContext& qContext = {},
-        TMaybe<TString> gatewaysForMerge = {});
+        const TQContext& qContext = {});
 
     void UnrepeatableRandom();
 
 private:
     TString IssueReportTarget_;
+    TProjectSettings ProjectSettings_;
     const bool UseRepeatableRandomAndTimeProviders_;
     bool UseUnrepeatableRandom_ = false;
     const NKikimr::NMiniKQL::IFunctionRegistry* FunctionRegistry_;
@@ -106,9 +111,12 @@ private:
     IUrlPreprocessing::TPtr UrlPreprocessing_;
     TString Runner_;
     bool EnableRangeComputeFor_ = false;
+    bool AutoUseYqlLibs_ = false;
     IArrowResolver::TPtr ArrowResolver_;
     TMaybe<TString> UdfResolverLogfile_;
+    TString BridgeBinaryPath_;
     THashMap<TString, NLayers::IRemoteLayerProviderPtr> RemoteLayersProviders_;
+    NSQLTranslation::TTranslatorsRegistry TranslatorsRegistry_;
 };
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -120,7 +128,6 @@ public:
     using TStatus = IGraphTransformer::TStatus;
     using TFutureStatus = NThreading::TFuture<TStatus>;
 
-public:
     ~TProgram() override;
 
     void SetLanguageVersion(TLangVersion version);
@@ -128,6 +135,7 @@ public:
     void SetVolatileResults();
 
     void AddCredentials(const TVector<std::pair<TString, TCredential>>& credentials);
+    void SetUserCredentials(const TUserCredentials& userCredentials);
     void ClearCredentials();
 
     void AddUserDataTable(const TUserDataTable& userDataTable);
@@ -214,7 +222,6 @@ public:
 
     TIssues Issues() const;
     TIssues CompletedIssues() const;
-    void FinalizeIssues();
 
     void Print(IOutputStream* exprOut, IOutputStream* planOut, bool cleanPlan = false);
 
@@ -265,6 +272,13 @@ public:
 
     TMaybe<TString> GetStatistics(bool totalOnly = false, THashMap<TString, TStringBuf> extraYsons = {});
 
+    void SetFlexibleStatsOutput(IOutputStream* output, NYson::EYsonFormat format = NYson::EYsonFormat::Binary) {
+        FlexibleStatsOutput_ = output;
+        FlexibleStatsOutputFormat_ = format;
+    }
+
+    void SaveFlexibleStats() const;
+
     TMaybe<TString> GetDiscoveredData();
 
     TMaybe<TString> GetLineage();
@@ -289,6 +303,7 @@ public:
     void SetValidateOptions(NUdf::EValidateMode validateMode);
     void SetDisableNativeUdfSupport(bool disable);
     void SetUseTableMetaFromGraph(bool use);
+    void SetStrictConfigValidation(bool strict);
 
     void SetProgressWriter(TOperationProgressWriter writer) {
         Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
@@ -298,6 +313,16 @@ public:
     void SetAuthenticatedUser(const TString& user) {
         Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
         OperationOptions_.AuthenticatedUser = user;
+    }
+
+    void SetIsAgent(bool isAgent) {
+        Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
+        OperationOptions_.IsAgent = isAgent;
+    }
+
+    void SetAgentOwner(const TString& owner) {
+        Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
+        OperationOptions_.AgentOwner = owner;
     }
 
     void SetOperationId(const TString& id) {
@@ -310,14 +335,7 @@ public:
         OperationOptions_.SharedId = id;
     }
 
-    void SetOperationTitle(const TString& title) {
-        Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
-        if (!title.Contains("YQL")) {
-            ythrow yexception() << "Please mention YQL in the title '" << title << "'";
-        }
-
-        OperationOptions_.Title = title;
-    }
+    void SetOperationTitle(const TString& title);
 
     void SetOperationUrl(const TString& url) {
         Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
@@ -329,12 +347,15 @@ public:
         OperationOptions_.QueryName = name;
     }
 
-    void SetOperationAttrsYson(const TString& attrs) {
-        Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
-        OperationOptions_.AttrsYson = attrs;
-    }
+    void SetOperationAttrsYson(const TString& attrs);
 
     void SetParametersYson(const TString& parameters);
+
+    void SetProjectSlug(const TString& slug) {
+        Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
+        OperationOptions_.ProjectSlug = slug;
+    }
+
     // should be used after Compile phase
     bool ExtractQueryParametersMetadata();
 
@@ -365,42 +386,54 @@ public:
         EnableLineage_ = true;
     }
 
+    void SetFuzzUntypedLambda() {
+        FuzzUntypedLambda_ = true;
+    }
+
+    void SetFuzzUniversal() {
+        FuzzUniversal_ = true;
+    }
+
 private:
     TProgram(
-        const TString& issueReportTarget,
+        TString issueReportTarget,
         const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
-        const TIntrusivePtr<IRandomProvider> randomProvider,
-        const TIntrusivePtr<ITimeProvider> timeProvider,
+        TIntrusivePtr<IRandomProvider> randomProvider,
+        TIntrusivePtr<ITimeProvider> timeProvider,
         ui64 nextUniqueId,
         const TVector<TDataProviderInitializer>& dataProvidersInit,
         TLangVersion langVer,
         TLangVersion maxLangVer,
         bool volatileResults,
-        const TUserDataTable& userDataTable,
+        TUserDataTable userDataTable,
         const TCredentials::TPtr& credentials,
-        const IModuleResolver::TPtr& modules,
-        const IUrlListerManagerPtr& urlListerManager,
+        IModuleResolver::TPtr modules,
+        IUrlListerManagerPtr urlListerManager,
         const IUdfResolver::TPtr& udfResolver,
         const TUdfIndex::TPtr& udfIndex,
-        const TUdfIndexPackageSet::TPtr& udfIndexPackageSet,
+        TUdfIndexPackageSet::TPtr udfIndexPackageSet,
         const TFileStoragePtr& fileStorage,
         const IUrlPreprocessing::TPtr& urlPreprocessing,
-        const TGatewaysConfig* gatewaysConfig,
-        const TString& filename,
-        const TString& sourceCode,
-        const TString& sessionId,
+        THolder<TGatewaysConfig> gatewaysConfig,
+        TString filename,
+        TString sourceCode,
+        TString sessionId,
         const TString& runner,
         bool enableRangeComputeFor,
-        const IArrowResolver::TPtr& arrowResolver,
+        bool autoUseYqlLibs,
+        IArrowResolver::TPtr arrowResolver,
         EHiddenMode hiddenMode,
         const TQContext& qContext,
-        TMaybe<TString> gatewaysForMerge,
-        THashMap<TString, NLayers::IRemoteLayerProviderPtr> remoteLayersProviders);
+        THashMap<TString, NLayers::IRemoteLayerProviderPtr> remoteLayersProviders,
+        TString bridgeBinaryPath,
+        NSQLTranslation::TTranslatorsRegistry translatorsRegistry,
+        TProjectSettings projectSettings);
 
     TTypeAnnotationContextPtr BuildTypeAnnotationContext(const TString& username);
     TTypeAnnotationContextPtr GetAnnotationContext() const;
     TTypeAnnotationContextPtr ProvideAnnotationContext(const TString& username);
     bool CollectUsedClusters();
+    void ApplyParameters(const NYT::TNode& node);
     bool CheckParameters();
     bool ValidateLangVersion();
 
@@ -421,11 +454,9 @@ private:
     NThreading::TFuture<IGraphTransformer::TStatus> AsyncTransformWithFallback(bool applyAsyncChanges);
     void SaveExprRoot();
 
-private:
     std::optional<bool> CheckFallbackIssues(const TIssues& issues);
     void HandleSourceCode();
-    void HandleTranslationSettings(NSQLTranslation::TTranslationSettings& loadedSettings,
-                                   NSQLTranslation::TTranslationSettings*& currentSettings);
+    void HandleTranslationSettings(NSQLTranslation::TTranslationSettings& settings);
 
     const TString IssueReportTarget_;
 
@@ -443,6 +474,8 @@ private:
     TVector<TDataProviderInitializer> DataProvidersInit_;
     TLangVersion LangVer_;
     TLangVersion MaxLangVer_;
+    TMaybe<NSQLTranslation::TSqlFlags> SqlFlags_;
+
     bool VolatileResults_;
     TAdaptiveLock DataProvidersLock_;
     TVector<TDataProviderInfo> DataProviders_;
@@ -453,10 +486,10 @@ private:
     const TUdfIndex::TPtr UdfIndex_;
     const TUdfIndexPackageSet::TPtr UdfIndexPackageSet_;
     const TFileStoragePtr FileStorage_;
+    const IUrlPreprocessing::TPtr UrlPreprocessing_;
     TUserDataTable SavedUserDataTable_;
     TUserDataStorage::TPtr UserDataStorage_;
-    const TGatewaysConfig* GatewaysConfig_;
-    TGatewaysConfig LoadedGatewaysConfig_;
+    const THolder<TGatewaysConfig> GatewaysConfig_;
     TString Filename_;
     TString SourceCode_;
     ESourceSyntax SourceSyntax_;
@@ -478,6 +511,10 @@ private:
     NUdf::EValidateMode ValidateMode_ = NUdf::EValidateMode::None;
     bool DisableNativeUdfSupport_ = false;
     bool UseTableMetaFromGraph_ = false;
+    bool StrictConfigValidation_ = false;
+    TProjectSettings ProjectSettings_;
+    TString BridgeBinaryPath_;
+    THashSet<TString> AcceptedSqlProjectSettings_;
     TMaybe<TSet<TString>> UsedClusters_;
     TMaybe<TSet<TString>> UsedProviders_;
     TMaybe<TString> ExternalQueryAst_;
@@ -486,6 +523,8 @@ private:
 
     IOutputStream* ExprStream_ = nullptr;
     IOutputStream* PlanStream_ = nullptr;
+    IOutputStream* FlexibleStatsOutput_ = nullptr;
+    NYson::EYsonFormat FlexibleStatsOutputFormat_ = NYson::EYsonFormat::Binary;
     TOperationProgressWriter ProgressWriter_ = [](const TOperationProgress&) {};
     TString ExtractedQueryParametersMetadataYson_;
     const bool EnableRangeComputeFor_;
@@ -496,15 +535,20 @@ private:
     TMaybe<TString> LineageStr_;
 
     TQContext QContext_;
-    TMaybe<TString> GatewaysForMerge_;
-    TIssues FinalIssues_;
     TMaybe<TIssue> ParametersIssue_;
     bool EnableLineage_ = false;
+    bool FuzzUntypedLambda_ = false;
+    bool FuzzUniversal_ = false;
     THashMap<TString, NLayers::IRemoteLayerProviderPtr> RemoteLayersProviders_;
+    const NSQLTranslation::TTranslatorsRegistry TranslatorsRegistry_;
 };
 
 TGatewaySQLFlags SQLFlagsFromQContext(const TQContext& context);
+TProjectSettings ProjectSettingsFromQContext(const TQContext& context);
+THolder<TGatewaysConfig> GatewaysConfigFromQContext(const TQContext& context);
 
 bool HasFullCapture(const IQReaderPtr& reader);
+
+TProgram::TStatus WaitExecution(TProgramPtr program, TProgram::TFutureStatus futureStatus);
 
 } // namespace NYql

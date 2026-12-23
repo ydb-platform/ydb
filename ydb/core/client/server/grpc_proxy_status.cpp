@@ -10,6 +10,8 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/location.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CHOOSE_PROXY
+
 //TODO: add here bucket counter for speed - find out borders from grpc
 ////////////////////////////////////////////
 namespace NKikimr {
@@ -317,10 +319,11 @@ STFUNC(TGRpcProxyStatusActor::StateFunc) {
 
 ///////////////////////////////////////////
 
-class TChooseProxyActor : public TActorBootstrapped<TChooseProxyActor>, public NMsgBusProxy::TMessageBusSessionIdentHolder {
+class TChooseProxyActor : public NMsgBusProxy::TMessageBusCancellableRequest<TChooseProxyActor> {
 
-    using TBase = TActorBootstrapped<TChooseProxyActor>;
+    using TBase = NMsgBusProxy::TMessageBusCancellableRequest<TChooseProxyActor>;
     THolder<NMsgBusProxy::TBusChooseProxy> Request;
+    const TString Authority;
     THashMap<ui32, TString> NodeNames;
     THashMap<ui32, TString> NodeDataCenter;
     THashMap<ui32, std::shared_ptr<TEvGRpcProxyStatus::TEvGetStatusResponse>> PerNodeResponse;
@@ -332,9 +335,10 @@ public:
     }
 
     //
-    TChooseProxyActor(NMsgBusProxy::TBusMessageContext &msg)
-        : TMessageBusSessionIdentHolder(msg)
+    TChooseProxyActor(NMsgBusProxy::TBusMessageContext &msg, TString authority)
+        : TBase(msg)
         , Request(static_cast<NMsgBusProxy::TBusChooseProxy*>(msg.ReleaseMessage()))
+        , Authority(std::move(authority))
     {
     }
 
@@ -351,6 +355,7 @@ public:
         switch (ev->GetTypeRewrite()) {
             HFunc(TEvGRpcProxyStatus::TEvResponse, HandleResponse);
             CFunc(TEvents::TSystem::Wakeup, HandleTimeout);
+            CFunc(TEvents::TSystem::PoisonPill, Cancel);
         }
     }
 
@@ -376,9 +381,23 @@ public:
             record.HasDataCenterNum() ? std::make_optional(DataCenterToString(record.GetDataCenterNum())) : std::nullopt;
         const bool preferLocalProxy = Request->Record.GetPreferLocalProxy();
         const ui32 localNodeId = ctx.SelfID.NodeId();
+
+        TString hostnamePrefix;
+        if (AppData(ctx)->FeatureFlags.GetEnableBalancerNodeSplit()) {
+            const auto& config = AppData(ctx)->PQConfig;
+            const auto matchesAuthority = [this](const auto& balancers) {
+                return std::any_of(balancers.begin(), balancers.end(), [this](const auto& balancer) {
+                    return balancer == Authority;
+                });
+            };
+            if (matchesAuthority(config.GetTemporaryBalancers())) {
+                hostnamePrefix = "tmp-";
+            } else if (!matchesAuthority(config.GetGoodBalancers())) {
+                hostnamePrefix = "bad-";
+            }
+        }
         //choose random proxy
         TStringBuilder s;
-        s << "ChooseProxyResponses [preferLocal " << preferLocalProxy << " localId " << localNodeId << "]:";
         for (auto& resp : PerNodeResponse) {
             if (!resp.second)
                 continue;
@@ -396,8 +415,16 @@ public:
             totalWeight += weight;
         }
 
-        s << " : result " << cookie << " " << name;
-        LOG_DEBUG(ctx, NKikimrServices::CHOOSE_PROXY, "%s", s.c_str());
+        if (!name.empty() && !hostnamePrefix.empty()) {
+            name = TStringBuilder() << hostnamePrefix << name;
+        }
+
+        YDB_LOG_DEBUG_CTX(ctx, "ChooseProxyResponses",
+            {"preferLocal", preferLocalProxy},
+            {"localId", localNodeId},
+            {"nodes", s.c_str()},
+            {"cookie", cookie},
+            {"name", name});
 
         if (name.empty()) {
             response->Record.SetStatus(NMsgBusProxy::MSTATUS_ERROR);
@@ -420,8 +447,8 @@ IActor* CreateGRpcProxyStatus() {
 }
 namespace NMsgBusProxy {
 
-    IActor* CreateMessageBusChooseProxy(NMsgBusProxy::TBusMessageContext &msg) {
-        return new TChooseProxyActor(msg);
+    IActor* CreateMessageBusChooseProxy(NMsgBusProxy::TBusMessageContext &msg, TString authority) {
+        return new TChooseProxyActor(msg, std::move(authority));
     }
 
 }

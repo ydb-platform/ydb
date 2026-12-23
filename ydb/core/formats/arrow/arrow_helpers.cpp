@@ -25,8 +25,11 @@
 #include <util/system/yassert.h>
 
 #include <memory>
+#include <ydb/library/conclusion/verify/verify.h>
 
-#define Y_VERIFY_OK(status) Y_ABORT_UNLESS(status.ok(), "%s", status.ToString().c_str())
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::ARROW_HELPER
+
+#define Y_VERIFY_OK(status) YDB_ABORT_UNLESS_OR_THROW(status.ok(), "%s", status.ToString().c_str())
 
 namespace NKikimr::NArrow {
 
@@ -91,6 +94,10 @@ arrow::Result<std::shared_ptr<arrow::DataType>> GetCSVArrowType(NScheme::TTypeIn
             return std::make_shared<arrow::TimestampType>(arrow::TimeUnit::SECOND);
         case NScheme::NTypeIds::Decimal:
             return std::make_shared<arrow::FixedSizeBinaryType>(NScheme::FSB_SIZE);
+        case NScheme::NTypeIds::Uuid:
+            return std::make_shared<arrow::StringType>();
+        case NScheme::NTypeIds::Interval:
+            return std::make_shared<arrow::Int64Type>();
         default:
             return GetArrowType(typeId);
     }
@@ -151,8 +158,11 @@ std::shared_ptr<arrow::RecordBatch> DeserializeBatch(const TString& blob, const 
     if (result.ok()) {
         return *result;
     } else {
-        AFL_ERROR(NKikimrServices::ARROW_HELPER)("event", "cannot_parse")("message", result.status().ToString())(
-            "schema_columns_count", schema->num_fields())("schema_columns", JoinSeq(",", schema->field_names()));
+        YDB_LOG_ERROR("",
+            {"event", "cannot_parse"},
+            {"message", result.status()},
+            {"schemaColumnsCount", schema->num_fields()},
+            {"schemaColumns", JoinSeq(",", schema->field_names())});
         return nullptr;
     }
 }
@@ -246,10 +256,10 @@ std::shared_ptr<arrow::Table> ReallocateBatch(const std::shared_ptr<arrow::Table
     auto batches = NArrow::SliceToRecordBatches(original);
 
     for (auto&& i : batches) {
-        i = NArrow::TStatusValidator::GetValid(
+        i = NArrow::TStatusValidator::GetValidOrThrow(
             NArrow::NSerialization::TNativeSerializer(pool).Deserialize(NArrow::NSerialization::TNativeSerializer(pool).SerializeFull(i)));
     }
-    return NArrow::TStatusValidator::GetValid(arrow::Table::FromRecordBatches(batches));
+    return NArrow::TStatusValidator::GetValidOrThrow(arrow::Table::FromRecordBatches(batches));
 }
 
 std::shared_ptr<arrow::ChunkedArray> ReallocateArray(const std::shared_ptr<arrow::ChunkedArray>& original, arrow::MemoryPool* pool) {
@@ -259,7 +269,7 @@ std::shared_ptr<arrow::ChunkedArray> ReallocateArray(const std::shared_ptr<arrow
     auto f = std::make_shared<arrow::Field>("1", original->type());
     auto table = arrow::Table::Make(std::make_shared<arrow::Schema>(arrow::FieldVector({ f })), { original }, original->length());
     table = ReallocateBatch(table, pool);
-    AFL_VERIFY(table->num_columns() == 1);
+    YDB_LOG_VERIFY_OR_THROW(table->num_columns() == 1);
     return table->column(0);
 }
 
@@ -272,7 +282,7 @@ std::shared_ptr<arrow::Array> ReallocateArray(
         return arr;
     }
     auto cArray = NArrow::ReallocateArray(std::make_shared<arrow::ChunkedArray>(arr), pool);
-    AFL_VERIFY(cArray->num_chunks() == 1);
+    YDB_LOG_VERIFY_OR_THROW(cArray->num_chunks() == 1);
     return cArray->chunk(0);
 }
 

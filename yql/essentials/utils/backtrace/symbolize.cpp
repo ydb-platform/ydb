@@ -14,7 +14,7 @@ TString Symbolize(const TString& input, const THashMap<TString, TString>& mappin
     i64 stackSize = -1;
     TVector<TStackFrame> frames;
     TVector<TString> usedFilenames;
-    for (TStringBuf line : StringSplitter(input).SplitByString("\n")) {
+    for (TStringBuf line : StringSplitter(input).Split('\n')) {
         if (line.StartsWith("StackFrames:")) {
             TVector<TString> parts;
             Split(TString(line), " ", parts);
@@ -37,7 +37,7 @@ TString Symbolize(const TString& input, const THashMap<TString, TString>& mappin
                     modulePath = it->second;
                 }
                 usedFilenames.emplace_back(std::move(modulePath));
-                frames.emplace_back(TStackFrame{usedFilenames.back().c_str(), address - offset});
+                frames.emplace_back(TStackFrame{.File = usedFilenames.back().c_str(), .Address = address - offset});
             }
         } else {
             out << line << "\n";

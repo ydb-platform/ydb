@@ -79,7 +79,6 @@ private:
         Type_ = TDataType::Create(NUdf::GetDataTypeInfo(slot).TypeId, Env_);
     }
 
-private:
     TTypeEnvironment& Env_;
     TType* Type_ = nullptr;
 };
@@ -175,7 +174,8 @@ bool FindArrowFunction(TStringBuf name, const TArrayRef<TType*>& inputTypes, TTy
 }
 
 bool HasArrowCast(TType* from, TType* to) {
-    std::shared_ptr<arrow::DataType> fromArrowType, toArrowType;
+    std::shared_ptr<arrow::DataType> fromArrowType;
+    std::shared_ptr<arrow::DataType> toArrowType;
     if (!ConvertArrowType(from, fromArrowType)) {
         return false;
     }

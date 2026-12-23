@@ -5,7 +5,6 @@
 #include <yql/essentials/public/purecalc/ut/protos/test_structs.pb.h>
 #include <yql/essentials/public/udf/udf_counter.h>
 #include <yql/essentials/public/udf/udf_type_builder.h>
-#include <library/cpp/testing/unittest/registar.h>
 
 class TMyModule: public NKikimr::NUdf::IUdfModule {
 public:
@@ -46,7 +45,7 @@ public:
         if (name == NKikimr::NUdf::TStringRef::Of("Func")) {
             builder.SimpleSignature<i32(i32)>();
             builder.Implementation(new TFunc(
-                builder.GetCounter("FuncCalls", true),
+                builder.GetCounter("FuncCalls", /*deriv=*/true),
                 builder.GetScopedProbe("FuncTime")));
         }
     }
@@ -55,23 +54,31 @@ public:
     }
 };
 
+class TStaticTestModule: public TMyModule {
+public:
+    static NKikimr::NUdf::TStringRef Name() {
+        return NKikimr::NUdf::TStringRef::Of("PurecalcStaticTest");
+    }
+};
+
 class TMyCountersProvider: public NKikimr::NUdf::ICountersProvider, public NKikimr::NUdf::IScopedProbeHost {
 public:
-    TMyCountersProvider(i64* calls, TString* log)
+    TMyCountersProvider(i64* calls, TString* log, TStringBuf module = "MyModule")
         : Calls_(calls)
         , Log_(log)
+        , Module_(module)
     {
     }
 
     NKikimr::NUdf::TCounter GetCounter(const NKikimr::NUdf::TStringRef& module, const NKikimr::NUdf::TStringRef& name, bool deriv) override {
-        UNIT_ASSERT_VALUES_EQUAL(module, "MyModule");
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(module.Data(), module.Size()), Module_);
         UNIT_ASSERT_VALUES_EQUAL(name, "FuncCalls");
         UNIT_ASSERT_VALUES_EQUAL(deriv, true);
         return NKikimr::NUdf::TCounter(Calls_);
     }
 
     NKikimr::NUdf::TScopedProbe GetScopedProbe(const NKikimr::NUdf::TStringRef& module, const NKikimr::NUdf::TStringRef& name) override {
-        UNIT_ASSERT_VALUES_EQUAL(module, "MyModule");
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(module.Data(), module.Size()), Module_);
         UNIT_ASSERT_VALUES_EQUAL(name, "FuncTime");
         return NKikimr::NUdf::TScopedProbe(Log_ ? this : nullptr, Log_);
     }
@@ -89,6 +96,7 @@ public:
 private:
     i64* Calls_;
     TString* Log_;
+    TStringBuf Module_;
 };
 
 namespace NPureCalcProto {
@@ -108,19 +116,37 @@ public:
         return &Msg;
     }
 
-public:
     NPureCalcProto::TUnparsed Msg;
     bool Extracted = false;
 };
 
 Y_UNIT_TEST_SUITE(TestUdf) {
+Y_UNIT_TEST(HostStaticRegistry) {
+    using namespace NYql::NPureCalc;
+    NKikimr::NUdf::AddToStaticUdfRegistry<TStaticTestModule>();
+    auto factory = MakeProgramFactory();
+    i64 calls = 0;
+    TMyCountersProvider counters(&calls, /*log=*/nullptr, "PurecalcStaticTest");
+    factory->SetCountersProvider(&counters);
+    auto program = factory->MakePullStreamProgram(
+        TProtobufInputSpec<NPureCalcProto::TUnparsed>(),
+        TProtobufOutputSpec<NPureCalcProto::TParsed>(),
+        "SELECT PurecalcStaticTest::Func(42) AS A, 2 AS B, 3 AS C FROM Input");
+    auto output = program->Apply(MakeHolder<TDocInput>());
+    const auto* row = output->Fetch();
+    UNIT_ASSERT(row);
+    UNIT_ASSERT_VALUES_EQUAL(row->GetA(), 42);
+    UNIT_ASSERT_VALUES_EQUAL(calls, 1);
+    UNIT_ASSERT(!output->Fetch());
+}
+
 Y_UNIT_TEST(TestCounters) {
     using namespace NYql::NPureCalc;
 
     auto factory = MakeProgramFactory();
 
     i64 callCounter = 0;
-    TMyCountersProvider myCountersProvider(&callCounter, nullptr);
+    TMyCountersProvider myCountersProvider(&callCounter, /*log=*/nullptr);
     factory->AddUdfModule("MyModule", new TMyModule);
     factory->SetCountersProvider(&myCountersProvider);
 
@@ -146,7 +172,7 @@ Y_UNIT_TEST(TestCountersFilteredColumns) {
     auto factory = MakeProgramFactory();
 
     i64 callCounter = 0;
-    TMyCountersProvider myCountersProvider(&callCounter, nullptr);
+    TMyCountersProvider myCountersProvider(&callCounter, /*log=*/nullptr);
     factory->AddUdfModule("MyModule", new TMyModule);
     factory->SetCountersProvider(&myCountersProvider);
 
@@ -174,7 +200,7 @@ Y_UNIT_TEST(TestScopedProbes) {
     auto factory = MakeProgramFactory();
 
     TString log;
-    TMyCountersProvider myCountersProvider(nullptr, &log);
+    TMyCountersProvider myCountersProvider(/*calls=*/nullptr, &log);
     factory->AddUdfModule("MyModule", new TMyModule);
     factory->SetCountersProvider(&myCountersProvider);
 

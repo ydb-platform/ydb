@@ -19,18 +19,19 @@ private:
 
 protected:
     virtual void DoExecute(const std::shared_ptr<ITask>& taskPtr) override;
+    virtual void DoOnCannotExecute(const TString& reason) override;
 
 public:
     virtual TString GetTaskClassIdentifier() const override {
         return "Write::ConstructBlobs::Slices";
     }
 
-    TBuildSlicesTask(NEvWrite::TWriteData&& writeData, const std::shared_ptr<arrow::RecordBatch>& batch,
-        const TWritingContext& context)
+    TBuildSlicesTask(NEvWrite::TWriteData&& writeData, const std::shared_ptr<arrow::RecordBatch>& batch, const TWritingContext& context)
         : WriteData(std::move(writeData))
         , TabletId(context.GetTabletId())
         , OriginalBatch(batch)
-        , Context(context) {
+        , Context(context)
+    {
         WriteData.MutableWriteMeta().OnStage(NEvWrite::EWriteStage::SlicesConstruction);
     }
 };

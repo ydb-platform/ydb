@@ -6,11 +6,14 @@
 #include <ydb/public/sdk/cpp/src/client/impl/internal/make_request/make.h>
 #include <ydb/public/sdk/cpp/src/client/impl/internal/retry/retry.h>
 #include <ydb/public/sdk/cpp/src/client/impl/internal/retry/retry_async.h>
+#include <ydb/public/sdk/cpp/src/client/impl/internal/retry/retry_settings.h>
 #include <ydb/public/sdk/cpp/src/client/impl/internal/retry/retry_sync.h>
+#include <ydb/public/sdk/cpp/src/client/impl/internal/retry/bulk_upsert_retry_state.h>
 #undef INCLUDE_YDB_INTERNAL_H
 
 #include <ydb/public/api/grpc/ydb_table_v1.grpc.pb.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
+#include <ydb/public/api/protos/ydb_value.pb.h>
 #include <ydb/public/sdk/cpp/src/client/impl/stats/stats.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
@@ -32,14 +35,13 @@
 #include <util/stream/output.h>
 
 #include <map>
+#include <utility>
 
 namespace NYdb::inline Dev {
 namespace NTable {
 
 using namespace NThreading;
 using namespace NSessionPool;
-
-using TRetryContextAsync = NRetry::Async::TRetryContext<TTableClient, TAsyncStatus>;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -148,9 +150,18 @@ std::optional<EColumnFamilyCompression> TColumnFamilyDescription::GetCompression
             return EColumnFamilyCompression::None;
         case Ydb::Table::ColumnFamily::COMPRESSION_LZ4:
             return EColumnFamilyCompression::LZ4;
+        case Ydb::Table::ColumnFamily::COMPRESSION_ZSTD:
+            return EColumnFamilyCompression::ZSTD;
         default:
             return { };
     }
+}
+
+std::optional<std::int32_t> TColumnFamilyDescription::GetCompressionLevel() const {
+    if (GetProto().has_compression_level()) {
+        return GetProto().compression_level();
+    }
+    return { };
 }
 
 std::optional<EColumnFamilyCacheMode> TColumnFamilyDescription::GetCacheMode() const {
@@ -188,6 +199,71 @@ TBuildIndexOperation::TBuildIndexOperation(TStatus &&status, Ydb::Operations::Op
 }
 
 const TBuildIndexOperation::TMetadata& TBuildIndexOperation::Metadata() const {
+    return Metadata_;
+}
+
+TCompact::TCompact(bool cascade, uint32_t maxShardsInFlight)
+    : Cascade_(cascade)
+    , MaxShardsInFlight_(maxShardsInFlight)
+{}
+
+TCompact::TCompact()
+    : TCompact(false, 1)
+{}
+
+void TCompact::SerializeTo(Ydb::Table::CompactItem& proto) const {
+    proto.set_cascade(Cascade_);
+    proto.set_max_shards_in_flight(MaxShardsInFlight_);
+}
+
+TCompactionOperation::TCompactionOperation(TStatus &&status, Ydb::Operations::Operation &&operation)
+    : TOperation(std::move(status), std::move(operation))
+{
+    Ydb::Table::CompactMetadata metadata;
+    GetProto().metadata().UnpackTo(&metadata);
+    Metadata_.State = static_cast<ECompactState>(metadata.state());
+    Metadata_.Progress = metadata.progress();
+    Metadata_.Path = metadata.path();
+    Metadata_.Cascade = metadata.cascade();
+    Metadata_.MaxInFlight = metadata.max_shards_in_flight();
+    Metadata_.Total = metadata.shards_total();
+    Metadata_.Done = metadata.shards_done();
+}
+
+const TCompactionOperation::TMetadata& TCompactionOperation::Metadata() const {
+    return Metadata_;
+}
+
+TAnalyzeOperation::TAnalyzeOperation(TStatus &&status, Ydb::Operations::Operation &&operation)
+    : TOperation(std::move(status), std::move(operation))
+{
+    Ydb::Table::AnalyzeMetadata metadata;
+    GetProto().metadata().UnpackTo(&metadata);
+    Metadata_.State = static_cast<EAnalyzeState>(metadata.state());
+    Metadata_.Progress = metadata.progress();
+    Metadata_.Paths.assign(metadata.paths().begin(), metadata.paths().end());
+    Metadata_.InProgressPaths.assign(metadata.in_progress_paths().begin(),
+                                     metadata.in_progress_paths().end());
+    Metadata_.DonePaths.assign(metadata.done_paths().begin(),
+                               metadata.done_paths().end());
+}
+
+const TAnalyzeOperation::TMetadata& TAnalyzeOperation::Metadata() const {
+    return Metadata_;
+}
+
+TSetNotNullOperation::TSetNotNullOperation(TStatus &&status, Ydb::Operations::Operation &&operation)
+    : TOperation(std::move(status), std::move(operation))
+{
+    Ydb::Table::SetNotNullMetadata metadata;
+    GetProto().metadata().UnpackTo(&metadata);
+    Metadata_.State = static_cast<ESetNotNullState>(metadata.state());
+    Metadata_.Progress = metadata.progress();
+    Metadata_.Path = metadata.path();
+    Metadata_.Columns.assign(metadata.columns().begin(), metadata.columns().end());
+}
+
+const TSetNotNullOperation::TMetadata& TSetNotNullOperation::Metadata() const {
     return Metadata_;
 }
 
@@ -313,17 +389,41 @@ class TTableDescription::TImpl {
             }
             std::optional<TSequenceDescription> sequenceDescription;
             switch (col.default_value_case()) {
+                case Ydb::Table::ColumnMeta::kFromLiteral:
+                    LiteralDefaults_.emplace(col.name(), col.from_literal());
+                    break;
                 case Ydb::Table::ColumnMeta::kFromSequence: {
-                    if (col.from_sequence().name() == "_serial_column_" + col.name()) {
-                        TSequenceDescription currentSequenceDescription;
-                        if (col.from_sequence().has_set_val()) {
-                            TSequenceDescription::TSetVal setVal;
-                            setVal.NextUsed = col.from_sequence().set_val().next_used();
-                            setVal.NextValue = col.from_sequence().set_val().next_value();
-                            currentSequenceDescription.SetVal = std::move(setVal);
-                        }
-                        sequenceDescription = std::move(currentSequenceDescription);
+                    const auto& fromSequence = col.from_sequence();
+                    TSequenceDescription currentSequenceDescription;
+                    currentSequenceDescription.Name = fromSequence.name();
+                    if (fromSequence.has_set_val()) {
+                        TSequenceDescription::TSetVal setVal;
+                        setVal.NextUsed = fromSequence.set_val().next_used();
+                        setVal.NextValue = fromSequence.set_val().next_value();
+                        currentSequenceDescription.SetVal = std::move(setVal);
                     }
+                    if (fromSequence.has_min_value()) {
+                        currentSequenceDescription.MinValue = fromSequence.min_value();
+                    }
+                    if (fromSequence.has_max_value()) {
+                        currentSequenceDescription.MaxValue = fromSequence.max_value();
+                    }
+                    if (fromSequence.has_start_value()) {
+                        currentSequenceDescription.StartValue = fromSequence.start_value();
+                    }
+                    if (fromSequence.has_cache()) {
+                        currentSequenceDescription.Cache = fromSequence.cache();
+                    }
+                    if (fromSequence.has_increment()) {
+                        currentSequenceDescription.Increment = fromSequence.increment();
+                    }
+                    if (fromSequence.has_cycle()) {
+                        currentSequenceDescription.Cycle = fromSequence.cycle();
+                    }
+                    if (fromSequence.has_data_type()) {
+                        currentSequenceDescription.DataType = TType(fromSequence.data_type());
+                    }
+                    sequenceDescription = std::move(currentSequenceDescription);
                     break;
                 }
                 default: break;
@@ -335,6 +435,12 @@ class TTableDescription::TImpl {
         Indexes_.reserve(proto.indexes_size());
         for (const auto& index : proto.indexes()) {
             Indexes_.emplace_back(TProtoAccessor::FromProto(index));
+        }
+
+        // statistics
+        MultiColumnStatistics_.reserve(proto.statistics_size());
+        for (const auto& statistics : proto.statistics()) {
+            MultiColumnStatistics_.emplace_back(TProtoAccessor::FromProto(statistics));
         }
 
         if constexpr (std::is_same_v<TProto, Ydb::Table::DescribeTableResult>) {
@@ -379,6 +485,10 @@ class TTableDescription::TImpl {
 
         // read replicas settings
         ReadReplicasSettings_ = TReadReplicasSettings::FromProto(proto.read_replicas_settings());
+
+        if (proto.has_metrics_settings()) {
+            MetricsSettings_ = TMetricsSettings::FromProto(proto.metrics_settings());
+        }
     }
 
 public:
@@ -388,6 +498,7 @@ public:
         Proto_ = std::move(desc);
 
         Owner_ = Proto_.self().owner();
+        InterruptInheritance_ = Proto_.self().interrupt_permission_inheritance();
         PermissionToSchemeEntry(Proto_.self().permissions(), &Permissions_);
         PermissionToSchemeEntry(Proto_.self().effective_permissions(), &EffectivePermissions_);
 
@@ -472,6 +583,10 @@ public:
         Indexes_.emplace_back(indexDescription);
     }
 
+    void AddMultiColumnStatistics(const TMultiColumnStatisticsDescription& statisticsDescription) {
+        MultiColumnStatistics_.emplace_back(statisticsDescription);
+    }
+
     void AddVectorKMeansTreeIndex(const std::string& indexName, EIndexType type, const std::vector<std::string>& indexColumns, const TKMeansTreeSettings& indexSettings) {
         Indexes_.emplace_back(TIndexDescription(indexName, type, indexColumns, {}, {}, indexSettings));
     }
@@ -546,6 +661,15 @@ public:
         ReadReplicasSettings_ = TReadReplicasSettings(mode, readReplicasCount);
     }
 
+    /**
+     * Set the metrics configuration for the given table.
+     *
+     * @param[in] metricsLevel The metrics level
+     */
+    void SetMetricsSettings(TMetricsSettings::EMetricsLevel metricsLevel) {
+        MetricsSettings_ = TMetricsSettings(metricsLevel);
+    }
+
     void SetStoreType(EStoreType type) {
         StoreType_ = type;
     }
@@ -558,8 +682,16 @@ public:
         return Columns_;
     }
 
+    const std::unordered_map<std::string, Ydb::TypedValue>& GetLiteralDefaults() const {
+        return LiteralDefaults_;
+    }
+
     const std::vector<TIndexDescription>& GetIndexDescriptions() const {
         return Indexes_;
+    }
+
+    const std::vector<TMultiColumnStatisticsDescription>& GetMultiColumnStatisticsDescriptions() const {
+        return MultiColumnStatistics_;
     }
 
     const std::vector<TChangefeedDescription>& GetChangefeedDescriptions() const {
@@ -584,6 +716,10 @@ public:
 
     const std::vector<NScheme::TPermissions>& GetEffectivePermissions() const {
         return EffectivePermissions_;
+    }
+
+    bool GetInterruptInheritance() const {
+        return InterruptInheritance_;
     }
 
     const std::vector<TKeyRange>& GetKeyRanges() const {
@@ -642,15 +778,27 @@ public:
         return ReadReplicasSettings_;
     }
 
+    /**
+     * Return the metrics configuration for the given table.
+     *
+     * @return The metrics configuration
+     */
+    const std::optional<TMetricsSettings>& GetMetricsSettings() const {
+        return MetricsSettings_;
+    }
+
 private:
     Ydb::Table::DescribeTableResult Proto_;
     TStorageSettings StorageSettings_;
     std::vector<std::string> PrimaryKey_;
     std::vector<TTableColumn> Columns_;
+    std::unordered_map<std::string, Ydb::TypedValue> LiteralDefaults_;
     std::vector<TIndexDescription> Indexes_;
+    std::vector<TMultiColumnStatisticsDescription> MultiColumnStatistics_;
     std::vector<TChangefeedDescription> Changefeeds_;
     std::optional<TTtlSettings> TtlSettings_;
     std::string Owner_;
+    bool InterruptInheritance_ = false;
     std::vector<NScheme::TPermissions> Permissions_;
     std::vector<NScheme::TPermissions> EffectivePermissions_;
     std::vector<TKeyRange> Ranges_;
@@ -664,6 +812,7 @@ private:
     TPartitioningSettings PartitioningSettings_;
     std::optional<bool> KeyBloomFilter_;
     std::optional<TReadReplicasSettings> ReadReplicasSettings_;
+    std::optional<TMetricsSettings> MetricsSettings_;
     bool HasStorageSettings_ = false;
     bool HasPartitioningSettings_ = false;
     EStoreType StoreType_ = EStoreType::Row;
@@ -708,6 +857,10 @@ std::vector<TIndexDescription> TTableDescription::GetIndexDescriptions() const {
     return Impl_->GetIndexDescriptions();
 }
 
+std::vector<TMultiColumnStatisticsDescription> TTableDescription::GetMultiColumnStatisticsDescriptions() const {
+    return Impl_->GetMultiColumnStatisticsDescriptions();
+}
+
 std::vector<TChangefeedDescription> TTableDescription::GetChangefeedDescriptions() const {
     return Impl_->GetChangefeedDescriptions();
 }
@@ -736,6 +889,10 @@ const std::vector<NScheme::TPermissions>& TTableDescription::GetEffectivePermiss
     return Impl_->GetEffectivePermissions();
 }
 
+bool TTableDescription::GetInterruptInheritance() const {
+    return Impl_->GetInterruptInheritance();
+}
+
 const std::vector<TKeyRange>& TTableDescription::GetKeyRanges() const {
     return Impl_->GetKeyRanges();
 }
@@ -758,6 +915,10 @@ void TTableDescription::AddSecondaryIndex(const std::string& indexName, EIndexTy
 
 void TTableDescription::AddSecondaryIndex(const TIndexDescription& indexDescription) {
     Impl_->AddSecondaryIndex(indexDescription);
+}
+
+void TTableDescription::AddMultiColumnStatistics(const TMultiColumnStatisticsDescription& statisticsDescription) {
+    Impl_->AddMultiColumnStatistics(statisticsDescription);
 }
 
 void TTableDescription::AddSyncSecondaryIndex(const std::string& indexName, const std::vector<std::string>& indexColumns) {
@@ -792,20 +953,28 @@ void TTableDescription::AddVectorKMeansTreeIndex(const std::string& indexName, c
     Impl_->AddVectorKMeansTreeIndex(indexName, EIndexType::GlobalVectorKMeansTree, indexColumns, dataColumns, indexSettings);
 }
 
-void TTableDescription::AddFulltextIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const TFulltextIndexSettings& indexSettings) {
-    EIndexType indexType = EIndexType::GlobalFulltextPlain;
-    if (indexSettings.Layout.has_value() && indexSettings.Layout.value() == TFulltextIndexSettings::ELayout::FlatRelevance) {
-        indexType = EIndexType::GlobalFulltextRelevance;
-    }
+void TTableDescription::AddHnswIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const TKMeansTreeSettings& indexSettings) {
+    Impl_->AddVectorKMeansTreeIndex(indexName, EIndexType::GlobalHnsw, indexColumns, indexSettings);
+}
+
+void TTableDescription::AddHnswIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns, const TKMeansTreeSettings& indexSettings) {
+    Impl_->AddVectorKMeansTreeIndex(indexName, EIndexType::GlobalHnsw, indexColumns, dataColumns, indexSettings);
+}
+
+void TTableDescription::AddFulltextIndex(const std::string& indexName, EIndexType indexType, const std::vector<std::string>& indexColumns, const TFulltextIndexSettings& indexSettings) {
     Impl_->AddFulltextIndex(indexName, indexType, indexColumns, indexSettings);
 }
 
-void TTableDescription::AddFulltextIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns, const TFulltextIndexSettings& indexSettings) {
-    EIndexType indexType = EIndexType::GlobalFulltextPlain;
-    if (indexSettings.Layout.has_value() && indexSettings.Layout.value() == TFulltextIndexSettings::ELayout::FlatRelevance) {
-        indexType = EIndexType::GlobalFulltextRelevance;
-    }
+void TTableDescription::AddFulltextIndex(const std::string& indexName, EIndexType indexType, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns, const TFulltextIndexSettings& indexSettings) {
     Impl_->AddFulltextIndex(indexName, indexType, indexColumns, dataColumns, indexSettings);
+}
+
+void TTableDescription::AddJsonIndex(const std::string& indexName, const std::vector<std::string>& indexColumns) {
+    AddSecondaryIndex(indexName, EIndexType::GlobalJson, indexColumns);
+}
+
+void TTableDescription::AddJsonIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns) {
+    AddSecondaryIndex(indexName, EIndexType::GlobalJson, indexColumns, dataColumns);
 }
 
 void TTableDescription::AddSecondaryIndex(const std::string& indexName, const std::vector<std::string>& indexColumns) {
@@ -868,6 +1037,10 @@ void TTableDescription::SetReadReplicasSettings(TReadReplicasSettings::EMode mod
     Impl_->SetReadReplicasSettings(mode, readReplicasCount);
 }
 
+void TTableDescription::SetMetricsSettings(TMetricsSettings::EMetricsLevel metricsLevel) {
+    Impl_->SetMetricsSettings(metricsLevel);
+}
+
 void TTableDescription::SetStoreType(EStoreType type) {
     Impl_->SetStoreType(type);
 }
@@ -920,11 +1093,16 @@ std::optional<TReadReplicasSettings> TTableDescription::GetReadReplicasSettings(
     return Impl_->GetReadReplicasSettings();
 }
 
+std::optional<TMetricsSettings> TTableDescription::GetMetricsSettings() const {
+    return Impl_->GetMetricsSettings();
+}
+
 const Ydb::Table::DescribeTableResult& TTableDescription::GetProto() const {
     return Impl_->GetProto();
 }
 
 void TTableDescription::SerializeTo(Ydb::Table::CreateTableRequest& request) const {
+    const auto& literalDefaults = Impl_->GetLiteralDefaults();
     for (const auto& column : Impl_->GetColumns()) {
         auto& protoColumn = *request.add_columns();
         protoColumn.set_name(TStringType{column.Name});
@@ -933,14 +1111,38 @@ void TTableDescription::SerializeTo(Ydb::Table::CreateTableRequest& request) con
         if (column.NotNull.has_value()) {
             protoColumn.set_not_null(column.NotNull.value());
         }
-        if (column.SequenceDescription.has_value()) {
+        if (const auto it = literalDefaults.find(column.Name); it != literalDefaults.end()) {
+            protoColumn.mutable_from_literal()->CopyFrom(it->second);
+        } else if (column.SequenceDescription.has_value()) {
+            const auto& sequence = *column.SequenceDescription;
             auto* fromSequence = protoColumn.mutable_from_sequence();
-            if (column.SequenceDescription->SetVal.has_value()) {
-                auto* setVal = fromSequence->mutable_set_val();
-                setVal->set_next_value(column.SequenceDescription->SetVal->NextValue);
-                setVal->set_next_used(column.SequenceDescription->SetVal->NextUsed);
+            fromSequence->set_name(sequence.Name.empty() ? "_serial_column_" + column.Name : sequence.Name);
+            if (sequence.MinValue) {
+                fromSequence->set_min_value(*sequence.MinValue);
             }
-            fromSequence->set_name("_serial_column_" + column.Name);
+            if (sequence.MaxValue) {
+                fromSequence->set_max_value(*sequence.MaxValue);
+            }
+            if (sequence.StartValue) {
+                fromSequence->set_start_value(*sequence.StartValue);
+            }
+            if (sequence.Cache) {
+                fromSequence->set_cache(*sequence.Cache);
+            }
+            if (sequence.Increment) {
+                fromSequence->set_increment(*sequence.Increment);
+            }
+            if (sequence.Cycle) {
+                fromSequence->set_cycle(*sequence.Cycle);
+            }
+            if (sequence.DataType) {
+                fromSequence->mutable_data_type()->CopyFrom(sequence.DataType->GetProto());
+            }
+            if (sequence.SetVal.has_value()) {
+                auto* setVal = fromSequence->mutable_set_val();
+                setVal->set_next_value(sequence.SetVal->NextValue);
+                setVal->set_next_used(sequence.SetVal->NextUsed);
+            }
         }
     }
 
@@ -950,6 +1152,10 @@ void TTableDescription::SerializeTo(Ydb::Table::CreateTableRequest& request) con
 
     for (const auto& index : Impl_->GetIndexDescriptions()) {
         index.SerializeTo(*request.add_indexes());
+    }
+
+    for (const auto& statistics : Impl_->GetMultiColumnStatisticsDescriptions()) {
+        statistics.SerializeTo(*request.add_statistics());
     }
 
     if (const auto& ttl = Impl_->GetTtlSettings()) {
@@ -1001,6 +1207,10 @@ void TTableDescription::SerializeTo(Ydb::Table::CreateTableRequest& request) con
 
     if (const auto& settings = Impl_->GetReadReplicasSettings()) {
         settings->SerializeTo(*request.mutable_read_replicas_settings());
+    }
+
+    if (const auto& settings = Impl_->GetMetricsSettings()) {
+        settings->SerializeTo(*request.mutable_metrics_settings());
     }
 }
 
@@ -1119,7 +1329,15 @@ TColumnFamilyBuilder& TColumnFamilyBuilder::SetCompression(EColumnFamilyCompress
         case EColumnFamilyCompression::LZ4:
             Impl_->Proto.set_compression(Ydb::Table::ColumnFamily::COMPRESSION_LZ4);
             break;
+        case EColumnFamilyCompression::ZSTD:
+            Impl_->Proto.set_compression(Ydb::Table::ColumnFamily::COMPRESSION_ZSTD);
+            break;
     }
+    return *this;
+}
+
+TColumnFamilyBuilder& TColumnFamilyBuilder::SetCompressionLevel(std::int32_t level) {
+    Impl_->Proto.set_compression_level(level);
     return *this;
 }
 
@@ -1232,6 +1450,11 @@ TTableBuilder& TTableBuilder::AddSecondaryIndex(const TIndexDescription& indexDe
     return *this;
 }
 
+TTableBuilder& TTableBuilder::AddMultiColumnStatistics(const TMultiColumnStatisticsDescription& statisticsDescription) {
+    TableDescription_.AddMultiColumnStatistics(statisticsDescription);
+    return *this;
+}
+
 TTableBuilder& TTableBuilder::AddSecondaryIndex(const std::string& indexName, EIndexType type, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns) {
     TableDescription_.AddSecondaryIndex(indexName, type, indexColumns, dataColumns);
     return *this;
@@ -1297,13 +1520,33 @@ TTableBuilder& TTableBuilder::AddVectorKMeansTreeIndex(const std::string& indexN
     return *this;
 }
 
+TTableBuilder& TTableBuilder::AddHnswIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns, const TKMeansTreeSettings& indexSettings) {
+    TableDescription_.AddHnswIndex(indexName, indexColumns, dataColumns, indexSettings);
+    return *this;
+}
+
+TTableBuilder& TTableBuilder::AddHnswIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const TKMeansTreeSettings& indexSettings) {
+    TableDescription_.AddHnswIndex(indexName, indexColumns, indexSettings);
+    return *this;
+}
+
 TTableBuilder& TTableBuilder::AddFulltextIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns, const TFulltextIndexSettings& indexSettings) {
-    TableDescription_.AddFulltextIndex(indexName, indexColumns, dataColumns, indexSettings);
+    TableDescription_.AddFulltextIndex(indexName, EIndexType::GlobalFulltextPlain, indexColumns, dataColumns, indexSettings);
     return *this;
 }
 
 TTableBuilder& TTableBuilder::AddFulltextIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const TFulltextIndexSettings& indexSettings) {
-    TableDescription_.AddFulltextIndex(indexName, indexColumns, indexSettings);
+    TableDescription_.AddFulltextIndex(indexName, EIndexType::GlobalFulltextPlain, indexColumns, indexSettings);
+    return *this;
+}
+
+TTableBuilder& TTableBuilder::AddFulltextRelevanceIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns, const TFulltextIndexSettings& indexSettings) {
+    TableDescription_.AddFulltextIndex(indexName, EIndexType::GlobalFulltextRelevance, indexColumns, dataColumns, indexSettings);
+    return *this;
+}
+
+TTableBuilder& TTableBuilder::AddFulltextRelevanceIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const TFulltextIndexSettings& indexSettings) {
+    TableDescription_.AddFulltextIndex(indexName, EIndexType::GlobalFulltextRelevance, indexColumns, indexSettings);
     return *this;
 }
 
@@ -1335,7 +1578,7 @@ TTableBuilder& TTableBuilder::SetStorageSettings(const TStorageSettings& setting
 }
 
 TTableBuilder& TTableBuilder::AddColumnFamily(const TColumnFamilyDescription& desc) {
-    TableDescription_.AddColumnFamily(std::move(desc));
+    TableDescription_.AddColumnFamily(desc);
     return *this;
 }
 
@@ -1381,6 +1624,11 @@ TTableBuilder& TTableBuilder::SetKeyBloomFilter(bool enabled) {
 
 TTableBuilder& TTableBuilder::SetReadReplicasSettings(TReadReplicasSettings::EMode mode, uint64_t readReplicasCount) {
     TableDescription_.SetReadReplicasSettings(mode, readReplicasCount);
+    return *this;
+}
+
+TTableBuilder& TTableBuilder::SetMetricsSettings(TMetricsSettings::EMetricsLevel metricsLevel) {
+    TableDescription_.SetMetricsSettings(metricsLevel);
     return *this;
 }
 
@@ -1493,6 +1741,18 @@ int64_t TTableClient::GetCurrentPoolSize() const {
     return Impl_->GetCurrentPoolSize();
 }
 
+namespace {
+thread_local bool TableClientInRetryOperationContext = false;
+} // namespace
+
+bool TTableClient::GetInRetryOperationContext() const {
+    return TableClientInRetryOperationContext;
+}
+
+void TTableClient::SetInRetryOperationContext(bool value) {
+    TableClientInRetryOperationContext = value;
+}
+
 TTableBuilder TTableClient::GetTableBuilder() {
     return TTableBuilder();
 }
@@ -1508,23 +1768,19 @@ TTypeBuilder TTableClient::GetTypeBuilder() {
 ////////////////////////////////////////////////////////////////////////////////
 
 TAsyncStatus TTableClient::RetryOperation(TOperationFunc&& operation, const TRetryOperationSettings& settings) {
-    TRetryContextAsync::TPtr ctx(new NRetry::Async::TRetryWithSession(*this, std::move(operation), settings));
-    return ctx->Execute();
+    return NRetry::Async::Retry<true>(*this, std::move(operation), settings);
 }
 
 TAsyncStatus TTableClient::RetryOperation(TOperationWithoutSessionFunc&& operation, const TRetryOperationSettings& settings) {
-    TRetryContextAsync::TPtr ctx(new NRetry::Async::TRetryWithoutSession(*this, std::move(operation), settings));
-    return ctx->Execute();
+    return NRetry::Async::Retry<false>(*this, std::move(operation), settings);
 }
 
 TStatus TTableClient::RetryOperationSync(const TOperationWithoutSessionSyncFunc& operation, const TRetryOperationSettings& settings) {
-    NRetry::Sync::TRetryWithoutSession ctx(*this, operation, settings);
-    return ctx.Execute();
+    return NRetry::Sync::Retry<false>(*this, operation, settings);
 }
 
 TStatus TTableClient::RetryOperationSync(const TOperationSyncFunc& operation, const TRetryOperationSettings& settings) {
-    NRetry::Sync::TRetryWithSession ctx(*this, operation, settings);
-    return ctx.Execute();
+    return NRetry::Sync::Retry<true>(*this, operation, settings);
 }
 
 NThreading::TFuture<void> TTableClient::Stop() {
@@ -1532,21 +1788,82 @@ NThreading::TFuture<void> TTableClient::Stop() {
 }
 
 TAsyncBulkUpsertResult TTableClient::BulkUpsert(const std::string& table, TValue&& rows,
-    const TBulkUpsertSettings& settings)
+                                                const TBulkUpsertSettings& settings)
 {
-    return Impl_->BulkUpsert(table, std::move(rows), settings);
+    const auto retrySettings = NRetry::ResolveRetrySettings(
+        Impl_->Settings_.RetrySettings_,
+        settings.RetrySettings_,
+        settings.ClientTimeout_,
+        NRetry::ERetryIdempotentDefault::True);
+    if (!NRetry::IsRetryEnabled(retrySettings) || GetInRetryOperationContext()) {
+        return NRetry::RunUnaryWithRetry(*this, retrySettings, [&](TDuration) {
+            return Impl_->BulkUpsert(table, std::move(rows), settings);
+        });
+    }
+
+    auto state = std::make_shared<NRetry::TBulkUpsertRetryState>(retrySettings);
+    return NRetry::RunUnaryWithRetry(*this, retrySettings,
+                                     [impl = Impl_, table, rows = std::move(rows), settings, state, firstAttempt = true](TDuration timeout) mutable {
+                                         auto opSettings = settings;
+                                         if (timeout != TDuration::Max()) {
+                                             opSettings.ClientTimeout(timeout);
+                                         }
+                                         if (std::exchange(firstAttempt, false)) {
+                                             opSettings.RetryRowsState_ = state;
+                                             return impl->BulkUpsert(table, std::move(rows), opSettings);
+                                         }
+                                         opSettings.RetryRowsState_.reset();
+                                         return impl->BulkUpsert(table, state->GetBackupCopy(), opSettings);
+                                     });
 }
 
 TAsyncBulkUpsertResult TTableClient::BulkUpsert(const std::string& table, EDataFormat format,
         const std::string& data, const std::string& schema, const TBulkUpsertSettings& settings)
 {
-    return Impl_->BulkUpsert(table, format, data, schema, settings);
+    const auto retrySettings = NRetry::ResolveRetrySettings(
+        Impl_->Settings_.RetrySettings_,
+        settings.RetrySettings_,
+        settings.ClientTimeout_,
+        NRetry::ERetryIdempotentDefault::True);
+    if (!NRetry::IsRetryEnabled(retrySettings) || GetInRetryOperationContext()) {
+        return NRetry::RunUnaryWithRetry(*this, retrySettings, [&](TDuration) {
+            return Impl_->BulkUpsert(table, format, data, schema, settings);
+        });
+    }
+
+    return NRetry::RunUnaryWithRetry(*this, retrySettings,
+                                     [impl = Impl_, table, format, data, schema, settings](TDuration timeout) {
+                                         auto opSettings = settings;
+                                         if (timeout != TDuration::Max()) {
+                                             opSettings.ClientTimeout(timeout);
+                                         }
+                                         return impl->BulkUpsert(table, format, data, schema, opSettings);
+                                     });
 }
 
 TAsyncReadRowsResult TTableClient::ReadRows(const std::string& table, TValue&& rows, const std::vector<std::string>& columns,
     const TReadRowsSettings& settings)
 {
-    return Impl_->ReadRows(table, std::move(rows), columns, settings);
+    const auto retrySettings = NRetry::ResolveRetrySettings(
+        Impl_->Settings_.RetrySettings_,
+        settings.RetrySettings_,
+        settings.ClientTimeout_,
+        NRetry::ERetryIdempotentDefault::True);
+    if (!NRetry::IsRetryEnabled(retrySettings) || GetInRetryOperationContext()) {
+        return NRetry::RunUnaryWithRetry(*this, retrySettings, [&](TDuration) {
+            return Impl_->ReadRows(table, std::move(rows), columns, settings);
+        });
+    }
+    TValue keysCopy = std::move(rows);
+
+    return NRetry::RunUnaryWithRetry(*this, retrySettings,
+                                     [impl = Impl_, table, keysCopy = std::move(keysCopy), columns, settings](TDuration timeout) {
+                                         auto opSettings = settings;
+                                         if (timeout != TDuration::Max()) {
+                                             opSettings.ClientTimeout(timeout);
+                                         }
+                                         return impl->ReadRows(table, TValue{keysCopy}, columns, opSettings);
+                                     });
 }
 
 TAsyncScanQueryPartIterator TTableClient::StreamExecuteScanQuery(const std::string& query, const TParams& params,
@@ -1798,6 +2115,21 @@ static Ydb::Table::AlterTableRequest MakeAlterTableProtoRequest(
     if (settings.SetReadReplicasSettings_.has_value()) {
         const auto& replSettings = settings.SetReadReplicasSettings_.value();
         replSettings.SerializeTo(*request.mutable_set_read_replicas_settings());
+    }
+
+    if (const auto& metricsSettings = settings.GetAlterMetricsSettings()) {
+        switch (metricsSettings->GetAction()) {
+        case TAlterMetricsSettings::EAction::Set:
+            metricsSettings->GetMetricsSettings().SerializeTo(*request.mutable_set_metrics_settings());
+            break;
+        case TAlterMetricsSettings::EAction::Drop:
+            request.mutable_drop_metrics_settings();
+            break;
+        }
+    }
+
+    if (settings.Compact_) {
+        settings.Compact_->SerializeTo(*request.mutable_compact());
     }
 
     return request;
@@ -2365,7 +2697,7 @@ TIndexDescription::TIndexDescription(
     const std::vector<std::string>& indexColumns,
     const std::vector<std::string>& dataColumns,
     const std::vector<TGlobalIndexSettings>& globalIndexSettings,
-    const std::variant<std::monostate, TKMeansTreeSettings, TFulltextIndexSettings>& specializedIndexSettings
+    const std::variant<std::monostate, TKMeansTreeSettings, TFulltextIndexSettings, TLocalBloomFilterSettings, TLocalBloomNgramFilterSettings>& specializedIndexSettings
 )   : IndexName_(name)
     , IndexType_(type)
     , IndexColumns_(indexColumns)
@@ -2406,12 +2738,123 @@ const std::vector<std::string>& TIndexDescription::GetDataColumns() const {
     return DataColumns_;
 }
 
-const std::variant<std::monostate, TKMeansTreeSettings, TFulltextIndexSettings>& TIndexDescription::GetIndexSettings() const {
+const std::variant<std::monostate, TKMeansTreeSettings, TFulltextIndexSettings, TLocalBloomFilterSettings, TLocalBloomNgramFilterSettings>& TIndexDescription::GetIndexSettings() const {
     return SpecializedIndexSettings_;
 }
 
 uint64_t TIndexDescription::GetSizeBytes() const {
     return SizeBytes_;
+}
+
+void TIndexDescription::SetParallel(uint32_t parallel) {
+    Parallel_ = parallel;
+}
+
+TIndexDescription TIndexDescription::CreateGlobalIndex(
+    const std::string& name,
+    const std::vector<std::string>& indexColumns,
+    const std::vector<std::string>& dataColumns,
+    const TGlobalIndexSettings& indexTableSettings
+) {
+    return TIndexDescription(name, EIndexType::GlobalSync, indexColumns, dataColumns, {indexTableSettings});
+}
+
+TIndexDescription TIndexDescription::CreateGlobalAsyncIndex(
+    const std::string& name,
+    const std::vector<std::string>& indexColumns,
+    const std::vector<std::string>& dataColumns,
+    const TGlobalIndexSettings& indexTableSettings
+) {
+    return TIndexDescription(name, EIndexType::GlobalAsync, indexColumns, dataColumns, {indexTableSettings});
+}
+
+TIndexDescription TIndexDescription::CreateGlobalUniqueIndex(
+    const std::string& name,
+    const std::vector<std::string>& indexColumns,
+    const std::vector<std::string>& dataColumns,
+    const TGlobalIndexSettings& indexTableSettings
+) {
+    return TIndexDescription(name, EIndexType::GlobalUnique, indexColumns, dataColumns, {indexTableSettings});
+}
+
+TIndexDescription TIndexDescription::CreateVectorIndex(
+    const std::string& name,
+    const std::string& vectorColumn,
+    const TKMeansTreeSettings& specializedIndexSettings,
+    const std::vector<std::string>& dataColumns,
+    const TGlobalIndexSettings& levelTableSettings,
+    const TGlobalIndexSettings& postingTableSettings
+) {
+    return TIndexDescription(
+        name, EIndexType::GlobalVectorKMeansTree, {vectorColumn}, dataColumns,
+        {levelTableSettings, postingTableSettings}, specializedIndexSettings
+    );
+}
+
+TIndexDescription TIndexDescription::CreatePrefixedVectorIndex(
+    const std::string& name,
+    const std::vector<std::string>& indexColumns,
+    const TKMeansTreeSettings& specializedIndexSettings,
+    const std::vector<std::string>& dataColumns,
+    const TGlobalIndexSettings& levelTableSettings,
+    const TGlobalIndexSettings& postingTableSettings,
+    const TGlobalIndexSettings& prefixTableSettings
+) {
+    return TIndexDescription(
+        name, EIndexType::GlobalVectorKMeansTree, indexColumns, dataColumns,
+        {levelTableSettings, postingTableSettings, prefixTableSettings}, specializedIndexSettings
+    );
+}
+
+TIndexDescription TIndexDescription::CreateHnswIndex(
+    const std::string& name,
+    const std::string& vectorColumn,
+    const THnswIndexSettings& settings
+) {
+    return TIndexDescription(
+        name, EIndexType::GlobalHnsw, {vectorColumn}, settings.DataColumns,
+        {settings.LevelTableSettings, settings.PostingTableSettings}, settings.VectorSettings
+    );
+}
+
+TIndexDescription TIndexDescription::CreatePrefixedHnswIndex(
+    const std::string& name,
+    const std::vector<std::string>& indexColumns,
+    const THnswIndexSettings& settings
+) {
+    return TIndexDescription(
+        name, EIndexType::GlobalHnsw, indexColumns, settings.DataColumns,
+        {settings.LevelTableSettings, settings.PostingTableSettings, settings.PrefixTableSettings}, settings.VectorSettings
+    );
+}
+
+TIndexDescription TIndexDescription::CreateFulltextPlainIndex(
+    const std::string& name,
+    const std::vector<std::string>& indexColumns,
+    const TFulltextIndexSettings& specializedIndexSettings,
+    const std::vector<std::string>& dataColumns,
+    const TGlobalIndexSettings& indexTableSettings
+) {
+    return TIndexDescription(
+        name, EIndexType::GlobalFulltextPlain, indexColumns, dataColumns,
+        {indexTableSettings}, specializedIndexSettings
+    );
+}
+
+TIndexDescription TIndexDescription::CreateFulltextRelevanceIndex(
+    const std::string& name,
+    const std::vector<std::string>& indexColumns,
+    const TFulltextIndexSettings& specializedIndexSettings,
+    const std::vector<std::string>& dataColumns,
+    const TGlobalIndexSettings& postingTableSettings,
+    const TGlobalIndexSettings& dictTableSettings,
+    const TGlobalIndexSettings& docsTableSettings,
+    const TGlobalIndexSettings& statsTableSettings
+) {
+    return TIndexDescription(
+        name, EIndexType::GlobalFulltextRelevance, indexColumns, dataColumns,
+        {dictTableSettings, docsTableSettings, statsTableSettings, postingTableSettings}, specializedIndexSettings
+    );
 }
 
 std::optional<TReadReplicasSettings> TReadReplicasSettings::FromProto(const Ydb::Table::ReadReplicasSettings& proto) {
@@ -2442,6 +2885,60 @@ void TReadReplicasSettings::SerializeTo(Ydb::Table::ReadReplicasSettings& proto)
     }
 }
 
+std::optional<TMetricsSettings> TMetricsSettings::FromProto(
+    const Ydb::Table::MetricsSettings& proto
+) {
+    switch (proto.metrics_level()) {
+    case Ydb::Table::MetricsSettings::METRICS_LEVEL_UNSPECIFIED:
+        return TMetricsSettings(TMetricsSettings::EMetricsLevel::Unspecified);
+
+    case Ydb::Table::MetricsSettings::METRICS_LEVEL_DISABLED:
+        return TMetricsSettings(TMetricsSettings::EMetricsLevel::Disabled);
+
+    case Ydb::Table::MetricsSettings::METRICS_LEVEL_DATABASE:
+        return TMetricsSettings(TMetricsSettings::EMetricsLevel::Database);
+
+    case Ydb::Table::MetricsSettings::METRICS_LEVEL_TABLE:
+        return TMetricsSettings(TMetricsSettings::EMetricsLevel::Table);
+
+    case Ydb::Table::MetricsSettings::METRICS_LEVEL_PARTITION:
+        return TMetricsSettings(TMetricsSettings::EMetricsLevel::Partition);
+
+    default:
+        return TMetricsSettings(TMetricsSettings::EMetricsLevel::Unspecified);
+    }
+}
+
+/**
+ * Read the metrics configuration to the corresponding protobuf message.
+ *
+ * @param[in,out] proto The message to write to
+ */
+void TMetricsSettings::SerializeTo(Ydb::Table::MetricsSettings& proto) const {
+    switch (GetMetricsLevel()) {
+    case EMetricsLevel::Unspecified:
+        proto.set_metrics_level(Ydb::Table::MetricsSettings::METRICS_LEVEL_UNSPECIFIED);
+        break;
+
+    case EMetricsLevel::Disabled:
+        proto.set_metrics_level(Ydb::Table::MetricsSettings::METRICS_LEVEL_DISABLED);
+        break;
+
+    case EMetricsLevel::Database:
+        proto.set_metrics_level(Ydb::Table::MetricsSettings::METRICS_LEVEL_DATABASE);
+        break;
+
+    case EMetricsLevel::Table:
+        proto.set_metrics_level(Ydb::Table::MetricsSettings::METRICS_LEVEL_TABLE);
+        break;
+
+    case EMetricsLevel::Partition:
+        proto.set_metrics_level(Ydb::Table::MetricsSettings::METRICS_LEVEL_PARTITION);
+        break;
+    }
+}
+
+
 TGlobalIndexSettings TGlobalIndexSettings::FromProto(const Ydb::Table::GlobalIndexSettings& proto) {
     auto partitionsFromProto = [](const Ydb::Table::GlobalIndexSettings& proto) -> TUniformOrExplicitPartitions {
         switch (proto.partitions_case()) {
@@ -2454,10 +2951,17 @@ TGlobalIndexSettings TGlobalIndexSettings::FromProto(const Ydb::Table::GlobalInd
         }
     };
 
+    std::optional<TMetricsSettings> metricsSettings;
+
+    if (proto.has_metrics_settings()) {
+        metricsSettings = TMetricsSettings::FromProto(proto.metrics_settings());
+    }
+
     return {
         .PartitioningSettings = TPartitioningSettings(proto.partitioning_settings()),
         .Partitions = partitionsFromProto(proto),
-        .ReadReplicasSettings = TReadReplicasSettings::FromProto(proto.read_replicas_settings())
+        .ReadReplicasSettings = TReadReplicasSettings::FromProto(proto.read_replicas_settings()),
+        .MetricsSettings = metricsSettings,
     };
 }
 
@@ -2476,6 +2980,10 @@ void TGlobalIndexSettings::SerializeTo(Ydb::Table::GlobalIndexSettings& settings
 
     if (ReadReplicasSettings) {
         ReadReplicasSettings->SerializeTo(*settings.mutable_read_replicas_settings());
+    }
+
+    if (MetricsSettings) {
+        MetricsSettings->SerializeTo(*settings.mutable_metrics_settings());
     }
 }
 
@@ -2501,6 +3009,18 @@ TVectorIndexSettings TVectorIndexSettings::FromProto(const Ydb::Table::VectorInd
         switch (proto.vector_type()) {
         case Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT:
             return EVectorType::Float;
+        case Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT16:
+            return EVectorType::Float16;
+        case Ydb::Table::VectorIndexSettings::VECTOR_TYPE_BFLOAT16:
+            return EVectorType::BFloat16;
+        case Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT8_E4M3:
+            return EVectorType::Float8E4M3;
+        case Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT8_E5M2:
+            return EVectorType::Float8E5M2;
+        case Ydb::Table::VectorIndexSettings::VECTOR_TYPE_UINT4:
+            return EVectorType::Uint4;
+        case Ydb::Table::VectorIndexSettings::VECTOR_TYPE_INT4:
+            return EVectorType::Int4;
         case Ydb::Table::VectorIndexSettings::VECTOR_TYPE_UINT8:
             return EVectorType::Uint8;
         case Ydb::Table::VectorIndexSettings::VECTOR_TYPE_INT8:
@@ -2516,6 +3036,10 @@ TVectorIndexSettings TVectorIndexSettings::FromProto(const Ydb::Table::VectorInd
         .Metric = covertMetric(),
         .VectorType = convertVectorType(),
         .VectorDimension = proto.vector_dimension(),
+        .MinRows = proto.has_min_rows() ? proto.min_rows() : DefaultMinRows,
+        .M = proto.has_m() ? proto.m() : DefaultM,
+        .EfConstruction = proto.has_ef_construction() ? proto.ef_construction() : DefaultEfConstruction,
+        .DeltaRows = proto.has_delta_rows() ? proto.delta_rows() : DefaultDeltaRows,
     };
 }
 
@@ -2541,6 +3065,18 @@ void TVectorIndexSettings::SerializeTo(Ydb::Table::VectorIndexSettings& settings
         switch (VectorType) {
         case EVectorType::Float:
             return Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT;
+        case EVectorType::Float16:
+            return Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT16;
+        case EVectorType::BFloat16:
+            return Ydb::Table::VectorIndexSettings::VECTOR_TYPE_BFLOAT16;
+        case EVectorType::Float8E4M3:
+            return Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT8_E4M3;
+        case EVectorType::Float8E5M2:
+            return Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT8_E5M2;
+        case EVectorType::Uint4:
+            return Ydb::Table::VectorIndexSettings::VECTOR_TYPE_UINT4;
+        case EVectorType::Int4:
+            return Ydb::Table::VectorIndexSettings::VECTOR_TYPE_INT4;
         case EVectorType::Uint8:
             return Ydb::Table::VectorIndexSettings::VECTOR_TYPE_UINT8;
         case EVectorType::Int8:
@@ -2555,10 +3091,70 @@ void TVectorIndexSettings::SerializeTo(Ydb::Table::VectorIndexSettings& settings
     settings.set_metric(convertMetric());
     settings.set_vector_type(convertVectorType());
     settings.set_vector_dimension(VectorDimension);
+    if (MinRows != DefaultMinRows) {
+        settings.set_min_rows(MinRows);
+    } else {
+        settings.clear_min_rows();
+    }
+    if (M != DefaultM) {
+        settings.set_m(M);
+    } else {
+        settings.clear_m();
+    }
+    if (EfConstruction != DefaultEfConstruction) {
+        settings.set_ef_construction(EfConstruction);
+    } else {
+        settings.clear_ef_construction();
+    }
+    if (DeltaRows != DefaultDeltaRows) {
+        settings.set_delta_rows(DeltaRows);
+    } else {
+        settings.clear_delta_rows();
+    }
 }
 
 void TVectorIndexSettings::Out(IOutputStream& o) const {
     o << *this;
+}
+
+TLocalBloomFilterSettings TLocalBloomFilterSettings::FromProto(const Ydb::Table::LocalBloomFilterIndex& proto) {
+    TLocalBloomFilterSettings settings;
+    if (proto.has_false_positive_probability()) {
+        settings.FalsePositiveProbability = proto.false_positive_probability();
+    }
+    return settings;
+}
+
+void TLocalBloomFilterSettings::SerializeTo(Ydb::Table::LocalBloomFilterIndex& proto) const {
+    if (FalsePositiveProbability) {
+        proto.set_false_positive_probability(*FalsePositiveProbability);
+    }
+}
+
+TLocalBloomNgramFilterSettings TLocalBloomNgramFilterSettings::FromProto(const Ydb::Table::LocalBloomNgramFilterIndex& proto) {
+    TLocalBloomNgramFilterSettings settings;
+    if (proto.ngram_size() != 0) {
+        settings.NgramSize = proto.ngram_size();
+    }
+    if (proto.has_case_sensitive()) {
+        settings.CaseSensitive = proto.case_sensitive();
+    }
+    if (proto.has_false_positive_probability()) {
+        settings.FalsePositiveProbability = proto.false_positive_probability();
+    }
+    return settings;
+}
+
+void TLocalBloomNgramFilterSettings::SerializeTo(Ydb::Table::LocalBloomNgramFilterIndex& proto) const {
+    if (NgramSize) {
+        proto.set_ngram_size(*NgramSize);
+    }
+    if (CaseSensitive) {
+        proto.set_case_sensitive(*CaseSensitive);
+    }
+    if (FalsePositiveProbability) {
+        proto.set_false_positive_probability(*FalsePositiveProbability);
+    }
 }
 
 TKMeansTreeSettings TKMeansTreeSettings::FromProto(const Ydb::Table::KMeansTreeSettings& proto) {
@@ -2568,6 +3164,7 @@ TKMeansTreeSettings TKMeansTreeSettings::FromProto(const Ydb::Table::KMeansTreeS
         .Levels = proto.levels(),
         .OverlapClusters = proto.overlap_clusters(),
         .OverlapRatio = proto.overlap_ratio(),
+        .AutoUpdate = proto.has_autoupdate() ? std::make_optional(proto.autoupdate()) : std::nullopt,
     };
 }
 
@@ -2577,6 +3174,11 @@ void TKMeansTreeSettings::SerializeTo(Ydb::Table::KMeansTreeSettings& settings) 
     settings.set_levels(Levels);
     settings.set_overlap_clusters(OverlapClusters);
     settings.set_overlap_ratio(OverlapRatio);
+    if (AutoUpdate.has_value()) {
+        settings.set_autoupdate(*AutoUpdate);
+    } else {
+        settings.clear_autoupdate();
+    }
 }
 
 void TKMeansTreeSettings::Out(IOutputStream& o) const {
@@ -2595,6 +3197,8 @@ TFulltextIndexSettings::TAnalyzers FromProto(const Ydb::Table::FulltextIndexSett
             return ETokenizer::Standard;
         case Ydb::Table::FulltextIndexSettings::KEYWORD:
             return ETokenizer::Keyword;
+        case Ydb::Table::FulltextIndexSettings::ALPHANUMERIC:
+            return ETokenizer::Alphanumeric;
         default:
             return ETokenizer::Unspecified;
         }
@@ -2633,6 +3237,12 @@ TFulltextIndexSettings::TAnalyzers FromProto(const Ydb::Table::FulltextIndexSett
     if (proto.has_filter_length_max()) {
         result.FilterLengthMax = proto.filter_length_max();
     }
+    if (proto.has_use_filter_snowball()) {
+        result.UseFilterSnowball = proto.use_filter_snowball();
+    }
+    if (proto.has_use_filter_superlemmer()) {
+        result.UseFilterSuperLemmer = proto.use_filter_superlemmer();
+    }
 
     return result;
 }
@@ -2648,6 +3258,8 @@ Ydb::Table::FulltextIndexSettings::Analyzers ToProto(const TFulltextIndexSetting
             return Ydb::Table::FulltextIndexSettings::STANDARD;
         case ETokenizer::Keyword:
             return Ydb::Table::FulltextIndexSettings::KEYWORD;
+        case ETokenizer::Alphanumeric:
+            return Ydb::Table::FulltextIndexSettings::ALPHANUMERIC;
         case ETokenizer::Unspecified:
             return Ydb::Table::FulltextIndexSettings::TOKENIZER_UNSPECIFIED;
         }
@@ -2688,8 +3300,42 @@ Ydb::Table::FulltextIndexSettings::Analyzers ToProto(const TFulltextIndexSetting
     if (analyzers.FilterLengthMax.has_value()) {
         proto.set_filter_length_max(*analyzers.FilterLengthMax);
     }
+    if (analyzers.UseFilterSnowball.has_value()) {
+        proto.set_use_filter_snowball(*analyzers.UseFilterSnowball);
+    }
+    if (analyzers.UseFilterSuperLemmer.has_value()) {
+        proto.set_use_filter_superlemmer(*analyzers.UseFilterSuperLemmer);
+    }
 
     return proto;
+}
+
+TFulltextIndexSettings::TAnalyzers TFulltextIndexSettings::TAnalyzers::Standard() {
+    TAnalyzers result;
+    result.Tokenizer = ETokenizer::Standard;
+    result.UseFilterLowercase = true;
+    result.UseFilterStopwords = true;
+    return result;
+}
+
+TFulltextIndexSettings::TAnalyzers TFulltextIndexSettings::TAnalyzers::Snowball(std::string language) {
+    TAnalyzers result = Standard();
+    result.Language = std::move(language);
+    result.UseFilterSnowball = true;
+    return result;
+}
+
+TFulltextIndexSettings::TAnalyzers TFulltextIndexSettings::TAnalyzers::SuperLemmer(std::string language) {
+    TAnalyzers result = Standard();
+    result.Language = std::move(language);
+    result.UseFilterSuperLemmer = true;
+    return result;
+}
+
+TFulltextIndexSettings::TAnalyzers TFulltextIndexSettings::TAnalyzers::Keyword() {
+    TAnalyzers result;
+    result.Tokenizer = ETokenizer::Keyword;
+    return result;
 }
 
 TFulltextIndexSettings::TColumnAnalyzers FromProto(const Ydb::Table::FulltextIndexSettings::ColumnAnalyzers& proto) {
@@ -2715,43 +3361,14 @@ Ydb::Table::FulltextIndexSettings::ColumnAnalyzers ToProto(const TFulltextIndexS
 }
 
 TFulltextIndexSettings TFulltextIndexSettings::FromProto(const Ydb::Table::FulltextIndexSettings& proto) {
-    auto convertLayout = [&] {
-        switch (proto.layout()) {
-        case Ydb::Table::FulltextIndexSettings::FLAT:
-            return ELayout::Flat;
-        case Ydb::Table::FulltextIndexSettings::FLAT_RELEVANCE:
-            return ELayout::FlatRelevance;
-        default:
-            return ELayout::Unspecified;
-        }
-    };
-
     TFulltextIndexSettings result;
-    result.Layout = convertLayout();
     for (const auto& columnProto : proto.columns()) {
         result.Columns.push_back(NTable::FromProto(columnProto));
     }
-
     return result;
 }
 
 void TFulltextIndexSettings::SerializeTo(Ydb::Table::FulltextIndexSettings& settings) const {
-    auto convertLayout = [&] {
-        switch (*Layout) {
-        case ELayout::Flat:
-            return Ydb::Table::FulltextIndexSettings::FLAT;
-        case ELayout::FlatRelevance:
-            return Ydb::Table::FulltextIndexSettings::FLAT_RELEVANCE;
-        case ELayout::Unspecified:
-            return Ydb::Table::FulltextIndexSettings::LAYOUT_UNSPECIFIED;
-        }
-        return Ydb::Table::FulltextIndexSettings::LAYOUT_UNSPECIFIED;
-    };
-
-    if (Layout.has_value()) {
-        settings.set_layout(convertLayout());
-    }
-
     for (const auto& column : Columns) {
         *settings.add_columns() = ToProto(column);
     }
@@ -2767,7 +3384,7 @@ TIndexDescription TIndexDescription::FromProto(const TProto& proto) {
     std::vector<std::string> indexColumns;
     std::vector<std::string> dataColumns;
     std::vector<TGlobalIndexSettings> globalIndexSettings;
-    std::variant<std::monostate, TKMeansTreeSettings, TFulltextIndexSettings> specializedIndexSettings = std::monostate{};
+    std::variant<std::monostate, TKMeansTreeSettings, TFulltextIndexSettings, TLocalBloomFilterSettings, TLocalBloomNgramFilterSettings> specializedIndexSettings = std::monostate{};
 
     indexColumns.assign(proto.index_columns().begin(), proto.index_columns().end());
     dataColumns.assign(proto.data_columns().begin(), proto.data_columns().end());
@@ -2788,11 +3405,31 @@ TIndexDescription TIndexDescription::FromProto(const TProto& proto) {
     case TProto::kGlobalVectorKmeansTreeIndex: {
         type = EIndexType::GlobalVectorKMeansTree;
         const auto &vectorProto = proto.global_vector_kmeans_tree_index();
-        globalIndexSettings.emplace_back(TGlobalIndexSettings::FromProto(vectorProto.level_table_settings()));
-        globalIndexSettings.emplace_back(TGlobalIndexSettings::FromProto(vectorProto.posting_table_settings()));
         const bool prefixVectorIndex = indexColumns.size() > 1;
+        globalIndexSettings.resize(prefixVectorIndex ? 3 : 2);
+        globalIndexSettings[TGlobalIndexSettings::VectorKMeansTreeLevelTablePosition] =
+            TGlobalIndexSettings::FromProto(vectorProto.level_table_settings());
+        globalIndexSettings[TGlobalIndexSettings::VectorKMeansTreePostingTablePosition] =
+            TGlobalIndexSettings::FromProto(vectorProto.posting_table_settings());
         if (prefixVectorIndex) {
-            globalIndexSettings.emplace_back(TGlobalIndexSettings::FromProto(vectorProto.prefix_table_settings()));
+            globalIndexSettings[TGlobalIndexSettings::VectorKMeansTreePrefixTablePosition] =
+                TGlobalIndexSettings::FromProto(vectorProto.prefix_table_settings());
+        }
+        specializedIndexSettings = TKMeansTreeSettings::FromProto(vectorProto.vector_settings());
+        break;
+    }
+    case TProto::kGlobalHnswIndex: {
+        type = EIndexType::GlobalHnsw;
+        const auto& vectorProto = proto.global_hnsw_index();
+        const bool prefixVectorIndex = indexColumns.size() > 1;
+        globalIndexSettings.resize(prefixVectorIndex ? 3 : 2);
+        globalIndexSettings[TGlobalIndexSettings::VectorKMeansTreeLevelTablePosition] =
+            TGlobalIndexSettings::FromProto(vectorProto.level_table_settings());
+        globalIndexSettings[TGlobalIndexSettings::VectorKMeansTreePostingTablePosition] =
+            TGlobalIndexSettings::FromProto(vectorProto.posting_table_settings());
+        if (prefixVectorIndex) {
+            globalIndexSettings[TGlobalIndexSettings::VectorKMeansTreePrefixTablePosition] =
+                TGlobalIndexSettings::FromProto(vectorProto.prefix_table_settings());
         }
         specializedIndexSettings = TKMeansTreeSettings::FromProto(vectorProto.vector_settings());
         break;
@@ -2807,11 +3444,35 @@ TIndexDescription TIndexDescription::FromProto(const TProto& proto) {
     case TProto::kGlobalFulltextRelevanceIndex: {
         type = EIndexType::GlobalFulltextRelevance;
         const auto& fulltextProto = proto.global_fulltext_relevance_index();
-        globalIndexSettings.emplace_back(TGlobalIndexSettings::FromProto(fulltextProto.settings()));
+        globalIndexSettings.resize(4);
+        globalIndexSettings[TGlobalIndexSettings::FulltextRelevanceDictTablePosition] =
+            TGlobalIndexSettings::FromProto(fulltextProto.dict_table_settings());
+        globalIndexSettings[TGlobalIndexSettings::FulltextRelevanceDocsTablePosition] =
+            TGlobalIndexSettings::FromProto(fulltextProto.docs_table_settings());
+        globalIndexSettings[TGlobalIndexSettings::FulltextRelevanceStatsTablePosition] =
+            TGlobalIndexSettings::FromProto(fulltextProto.stats_table_settings());
+        globalIndexSettings[TGlobalIndexSettings::FulltextRelevancePostingTablePosition] =
+            TGlobalIndexSettings::FromProto(fulltextProto.posting_table_settings());
         specializedIndexSettings = TFulltextIndexSettings::FromProto(fulltextProto.fulltext_settings());
         break;
     }
-    default: // fallback to global sync
+    case TProto::kGlobalJsonIndex:
+        type = EIndexType::GlobalJson;
+        globalIndexSettings.emplace_back(TGlobalIndexSettings::FromProto(proto.global_json_index().settings()));
+        break;
+    case TProto::kLocalBloomFilterIndex:
+        type = EIndexType::LocalBloomFilter;
+        specializedIndexSettings = TLocalBloomFilterSettings::FromProto(proto.local_bloom_filter_index());
+        break;
+    case TProto::kLocalBloomNgramFilterIndex:
+        type = EIndexType::LocalBloomNgramFilter;
+        specializedIndexSettings = TLocalBloomNgramFilterSettings::FromProto(proto.local_bloom_ngram_filter_index());
+        break;
+    case TProto::kLocalMinMaxIndex:
+        type = EIndexType::LocalMinMax;
+        specializedIndexSettings = std::monostate{};
+        break;
+    case TProto::TYPE_NOT_SET:
         type = EIndexType::GlobalSync;
         globalIndexSettings.resize(1);
         break;
@@ -2820,6 +3481,9 @@ TIndexDescription TIndexDescription::FromProto(const TProto& proto) {
     auto result = TIndexDescription(proto.name(), type, indexColumns, dataColumns, globalIndexSettings, specializedIndexSettings);
     if constexpr (std::is_same_v<TProto, Ydb::Table::TableIndexDescription>) {
         result.SizeBytes_ = proto.size_bytes();
+    }
+    if constexpr (std::is_same_v<TProto, Ydb::Table::TableIndex>) {
+        result.Parallel_ = proto.parallel();
     }
 
     return result;
@@ -2833,36 +3497,64 @@ void TIndexDescription::SerializeTo(Ydb::Table::TableIndex& proto) const {
 
     *proto.mutable_data_columns() = {DataColumns_.begin(), DataColumns_.end()};
 
+    proto.set_parallel(Parallel_);
+
     switch (IndexType_) {
     case EIndexType::GlobalSync: {
         auto& settings = *proto.mutable_global_index()->mutable_settings();
         if (GlobalIndexSettings_.size() == 1)
-            GlobalIndexSettings_[0].SerializeTo(settings);
+            GlobalIndexSettings_.at(0).SerializeTo(settings);
         break;
     }
     case EIndexType::GlobalAsync: {
         auto& settings = *proto.mutable_global_async_index()->mutable_settings();
         if (GlobalIndexSettings_.size() == 1)
-            GlobalIndexSettings_[0].SerializeTo(settings);
+            GlobalIndexSettings_.at(0).SerializeTo(settings);
         break;
     }
     case EIndexType::GlobalUnique: {
         auto& settings = *proto.mutable_global_unique_index()->mutable_settings();
         if (GlobalIndexSettings_.size() == 1)
-            GlobalIndexSettings_[0].SerializeTo(settings);
+            GlobalIndexSettings_.at(0).SerializeTo(settings);
         break;
     }
-    case EIndexType::GlobalVectorKMeansTree: {
-        auto* global_vector_kmeans_tree_index = proto.mutable_global_vector_kmeans_tree_index();
+    case EIndexType::GlobalVectorKMeansTree:
+    case EIndexType::GlobalHnsw: {
+        auto* global_vector_kmeans_tree_index = IndexType_ == EIndexType::GlobalHnsw
+            ? proto.mutable_global_hnsw_index()
+            : proto.mutable_global_vector_kmeans_tree_index();
         auto& level_settings = *global_vector_kmeans_tree_index->mutable_level_table_settings();
         auto& posting_settings = *global_vector_kmeans_tree_index->mutable_posting_table_settings();
         auto& vector_settings = *global_vector_kmeans_tree_index->mutable_vector_settings();
-        if (GlobalIndexSettings_.size() == 2) {
-            GlobalIndexSettings_[0].SerializeTo(level_settings);
-            GlobalIndexSettings_[1].SerializeTo(posting_settings);
+        const bool is_prefixed = IndexColumns_.size() > 1;
+        if (GlobalIndexSettings_.size() == (is_prefixed ? 3 : 2)) {
+            GlobalIndexSettings_.at(TGlobalIndexSettings::VectorKMeansTreeLevelTablePosition).SerializeTo(level_settings);
+            GlobalIndexSettings_.at(TGlobalIndexSettings::VectorKMeansTreePostingTablePosition).SerializeTo(posting_settings);
+            if (is_prefixed) {
+                auto& prefix_settings = *global_vector_kmeans_tree_index->mutable_prefix_table_settings();
+                GlobalIndexSettings_.at(TGlobalIndexSettings::VectorKMeansTreePrefixTablePosition).SerializeTo(prefix_settings);
+            }
         }
         if (const auto* settings = std::get_if<TKMeansTreeSettings>(&SpecializedIndexSettings_)) {
             settings->SerializeTo(vector_settings);
+            if (IndexType_ == EIndexType::GlobalHnsw) {
+                // A full HNSW definition must retain explicit defaults when
+                // merged over an existing index definition during rebuild.
+                auto* vector = vector_settings.mutable_settings();
+                vector->set_min_rows(settings->Settings.MinRows);
+                vector->set_m(settings->Settings.M);
+                vector->set_ef_construction(settings->Settings.EfConstruction);
+                vector->set_delta_rows(settings->Settings.DeltaRows);
+            }
+        }
+        if (IndexType_ == EIndexType::GlobalVectorKMeansTree && vector_settings.has_settings()) {
+            // Older servers reject unknown vector settings. These parameters
+            // apply only to HNSW and must not change existing k-means requests.
+            auto* settings = vector_settings.mutable_settings();
+            settings->clear_min_rows();
+            settings->clear_m();
+            settings->clear_ef_construction();
+            settings->clear_delta_rows();
         }
         break;
     }
@@ -2871,7 +3563,7 @@ void TIndexDescription::SerializeTo(Ydb::Table::TableIndex& proto) const {
         auto& settings = *global_fulltext_index->mutable_settings();
         auto& fulltext_settings = *global_fulltext_index->mutable_fulltext_settings();
         if (GlobalIndexSettings_.size() == 1) {
-            GlobalIndexSettings_[0].SerializeTo(settings);
+            GlobalIndexSettings_.at(0).SerializeTo(settings);
         }
         if (const auto* ftSettings = std::get_if<TFulltextIndexSettings>(&SpecializedIndexSettings_)) {
             ftSettings->SerializeTo(fulltext_settings);
@@ -2880,14 +3572,45 @@ void TIndexDescription::SerializeTo(Ydb::Table::TableIndex& proto) const {
     }
     case EIndexType::GlobalFulltextRelevance: {
         auto* global_fulltext_index = proto.mutable_global_fulltext_relevance_index();
-        auto& settings = *global_fulltext_index->mutable_settings();
+        auto& dict_settings = *global_fulltext_index->mutable_dict_table_settings();
+        auto& docs_settings = *global_fulltext_index->mutable_docs_table_settings();
+        auto& stats_settings = *global_fulltext_index->mutable_stats_table_settings();
+        auto& posting_settings = *global_fulltext_index->mutable_posting_table_settings();
         auto& fulltext_settings = *global_fulltext_index->mutable_fulltext_settings();
-        if (GlobalIndexSettings_.size() == 1) {
-            GlobalIndexSettings_[0].SerializeTo(settings);
+        if (GlobalIndexSettings_.size() == 4) {
+            GlobalIndexSettings_.at(TGlobalIndexSettings::FulltextRelevanceDictTablePosition).SerializeTo(dict_settings);
+            GlobalIndexSettings_.at(TGlobalIndexSettings::FulltextRelevanceDocsTablePosition).SerializeTo(docs_settings);
+            GlobalIndexSettings_.at(TGlobalIndexSettings::FulltextRelevanceStatsTablePosition).SerializeTo(stats_settings);
+            GlobalIndexSettings_.at(TGlobalIndexSettings::FulltextRelevancePostingTablePosition).SerializeTo(posting_settings);
         }
         if (const auto* ftSettings = std::get_if<TFulltextIndexSettings>(&SpecializedIndexSettings_)) {
             ftSettings->SerializeTo(fulltext_settings);
         }
+        break;
+    }
+    case EIndexType::GlobalJson: {
+        auto& settings = *proto.mutable_global_json_index()->mutable_settings();
+        if (GlobalIndexSettings_.size() == 1) {
+            GlobalIndexSettings_.at(0).SerializeTo(settings);
+        }
+        break;
+    }
+    case EIndexType::LocalBloomFilter: {
+        auto* indexProto = proto.mutable_local_bloom_filter_index();
+        if (const auto* settings = std::get_if<TLocalBloomFilterSettings>(&SpecializedIndexSettings_)) {
+            settings->SerializeTo(*indexProto);
+        }
+        break;
+    }
+    case EIndexType::LocalBloomNgramFilter: {
+        auto* indexProto = proto.mutable_local_bloom_ngram_filter_index();
+        if (const auto* settings = std::get_if<TLocalBloomNgramFilterSettings>(&SpecializedIndexSettings_)) {
+            settings->SerializeTo(*indexProto);
+        }
+        break;
+    }
+    case EIndexType::LocalMinMax: {
+        proto.mutable_local_min_max_index();
         break;
     }
     case EIndexType::Unknown:
@@ -2915,9 +3638,14 @@ void TIndexDescription::Out(IOutputStream& o) const {
     case EIndexType::GlobalSync:
     case EIndexType::GlobalAsync:
     case EIndexType::GlobalUnique:
+    case EIndexType::GlobalJson:
+    case EIndexType::LocalBloomFilter:
+    case EIndexType::LocalBloomNgramFilter:
+    case EIndexType::LocalMinMax:
     case EIndexType::Unknown:
         break;
     case EIndexType::GlobalVectorKMeansTree:
+    case EIndexType::GlobalHnsw:
         if (auto settings = std::get_if<TKMeansTreeSettings>(&SpecializedIndexSettings_)) {
             o << ", vector_settings: " << *settings;
         }
@@ -2941,6 +3669,88 @@ bool operator==(const TIndexDescription& lhs, const TIndexDescription& rhs) {
 }
 
 bool operator!=(const TIndexDescription& lhs, const TIndexDescription& rhs) {
+    return !(lhs == rhs);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TMultiColumnStatisticsDescription::TMultiColumnStatisticsDescription(
+        const std::string& name,
+        const std::vector<std::string>& columns,
+        const std::vector<EMultiColumnStatisticsType>& types)
+    : Name_(name)
+    , Columns_(columns)
+    , Types_(types)
+{}
+
+TMultiColumnStatisticsDescription::TMultiColumnStatisticsDescription(const Ydb::Table::TableMultiColumnStatistics& proto)
+    : TMultiColumnStatisticsDescription(FromProto(proto))
+{}
+
+TMultiColumnStatisticsDescription::TMultiColumnStatisticsDescription(const Ydb::Table::TableMultiColumnStatisticsDescription& proto)
+    : TMultiColumnStatisticsDescription(FromProto(proto))
+{}
+
+template <typename TProto>
+TMultiColumnStatisticsDescription TMultiColumnStatisticsDescription::FromProto(const TProto& proto) {
+    std::vector<std::string> columns(proto.columns().begin(), proto.columns().end());
+    std::vector<EMultiColumnStatisticsType> types;
+    types.reserve(proto.types_size());
+    for (const auto type : proto.types()) {
+        switch (type) {
+        case Ydb::Table::TableMultiColumnStatistics::COUNT_MIN_SKETCH:
+            types.push_back(EMultiColumnStatisticsType::CountMinSketch);
+            break;
+        case Ydb::Table::TableMultiColumnStatistics::EQ_HEIGHT_HISTOGRAM:
+            types.push_back(EMultiColumnStatisticsType::EqHeightHistogram);
+            break;
+        default:
+            types.push_back(EMultiColumnStatisticsType::Unknown);
+            break;
+        }
+    }
+    return TMultiColumnStatisticsDescription(proto.name(), columns, types);
+}
+
+const std::string& TMultiColumnStatisticsDescription::GetName() const {
+    return Name_;
+}
+
+const std::vector<std::string>& TMultiColumnStatisticsDescription::GetColumns() const {
+    return Columns_;
+}
+
+const std::vector<EMultiColumnStatisticsType>& TMultiColumnStatisticsDescription::GetTypes() const {
+    return Types_;
+}
+
+void TMultiColumnStatisticsDescription::SerializeTo(Ydb::Table::TableMultiColumnStatistics& proto) const {
+    proto.set_name(TStringType{Name_});
+    for (const auto& column : Columns_) {
+        proto.add_columns(TStringType{column});
+    }
+    for (const auto type : Types_) {
+        switch (type) {
+        case EMultiColumnStatisticsType::CountMinSketch:
+            proto.add_types(Ydb::Table::TableMultiColumnStatistics::COUNT_MIN_SKETCH);
+            break;
+        case EMultiColumnStatisticsType::EqHeightHistogram:
+            proto.add_types(Ydb::Table::TableMultiColumnStatistics::EQ_HEIGHT_HISTOGRAM);
+            break;
+        case EMultiColumnStatisticsType::Unknown:
+            proto.add_types(Ydb::Table::TableMultiColumnStatistics::STATISTIC_TYPE_UNSPECIFIED);
+            break;
+        }
+    }
+}
+
+bool operator==(const TMultiColumnStatisticsDescription& lhs, const TMultiColumnStatisticsDescription& rhs) {
+    return lhs.GetName() == rhs.GetName()
+        && lhs.GetColumns() == rhs.GetColumns()
+        && lhs.GetTypes() == rhs.GetTypes();
+}
+
+bool operator!=(const TMultiColumnStatisticsDescription& lhs, const TMultiColumnStatisticsDescription& rhs) {
     return !(lhs == rhs);
 }
 
@@ -3017,6 +3827,16 @@ TChangefeedDescription& TChangefeedDescription::WithInitialScan() {
     return *this;
 }
 
+TChangefeedDescription& TChangefeedDescription::WithUserSIDs() {
+    UserSIDs_ = true;
+    return *this;
+}
+
+TChangefeedDescription& TChangefeedDescription::WithTraceIds() {
+    TraceIds_ = true;
+    return *this;
+}
+
 TChangefeedDescription& TChangefeedDescription::AddAttribute(const std::string& key, const std::string& value) {
     Attributes_[key] = value;
     return *this;
@@ -3034,6 +3854,12 @@ TChangefeedDescription& TChangefeedDescription::SetAttributes(std::unordered_map
 
 TChangefeedDescription& TChangefeedDescription::WithAwsRegion(const std::string& value) {
     AwsRegion_ = value;
+    return *this;
+}
+
+TChangefeedDescription& TChangefeedDescription::WithCompression(TChangefeedCompression compression) {
+    Compression_ = std::move(compression);
+    CompressionCodecValid_ = true;
     return *this;
 }
 
@@ -3069,12 +3895,24 @@ bool TChangefeedDescription::GetInitialScan() const {
     return InitialScan_;
 }
 
+bool TChangefeedDescription::GetUserSIDs() const {
+    return UserSIDs_;
+}
+
+bool TChangefeedDescription::GetTraceIds() const {
+    return TraceIds_;
+}
+
 const std::unordered_map<std::string, std::string>& TChangefeedDescription::GetAttributes() const {
     return Attributes_;
 }
 
 const std::string& TChangefeedDescription::GetAwsRegion() const {
     return AwsRegion_;
+}
+
+const TChangefeedCompression& TChangefeedDescription::GetCompression() const {
+    return Compression_;
 }
 
 const std::optional<TChangefeedDescription::TInitialScanProgress>& TChangefeedDescription::GetInitialScanProgress() const {
@@ -3128,12 +3966,36 @@ TChangefeedDescription TChangefeedDescription::FromProto(const TProto& proto) {
     if (proto.schema_changes()) {
         ret.WithSchemaChanges();
     }
+    if (proto.user_sids()) {
+        ret.WithUserSIDs();
+    }
+    if (proto.trace_ids()) {
+        ret.WithTraceIds();
+    }
     if (proto.has_resolved_timestamps_interval()) {
         ret.WithResolvedTimestamps(TDuration::MilliSeconds(
             ::google::protobuf::util::TimeUtil::DurationToMilliseconds(proto.resolved_timestamps_interval())));
     }
     if (!proto.aws_region().empty()) {
         ret.WithAwsRegion(proto.aws_region());
+    }
+    if (proto.has_compression()) {
+        const auto& compression = proto.compression();
+        switch (compression.codec_case()) {
+        case Ydb::Table::ChangefeedCompression::kNone:
+            ret.WithCompression(TChangefeedCompressionNone{});
+            break;
+        case Ydb::Table::ChangefeedCompression::kZstd:
+            ret.WithCompression(TChangefeedCompressionZstd{
+                compression.zstd().has_level()
+                    ? std::make_optional(compression.zstd().level())
+                    : std::nullopt
+            });
+            break;
+        case Ydb::Table::ChangefeedCompression::CODEC_NOT_SET:
+            ret.CompressionCodecValid_ = false;
+            break;
+        }
     }
 
     if constexpr (std::is_same_v<TProto, Ydb::Table::ChangefeedDescription>) {
@@ -3173,6 +4035,23 @@ void TChangefeedDescription::SerializeCommonFields(TProto& proto) const {
     proto.set_virtual_timestamps(VirtualTimestamps_);
     proto.set_schema_changes(SchemaChanges_);
     proto.set_aws_region(TStringType{AwsRegion_});
+    proto.set_user_sids(UserSIDs_);
+    proto.set_trace_ids(TraceIds_);
+
+    proto.clear_compression();
+    if (!CompressionCodecValid_) {
+        proto.mutable_compression();
+    } else {
+        std::visit(TOverloaded{
+            [](const TChangefeedCompressionNone&) {},
+            [&](const TChangefeedCompressionZstd& zstdSettings) {
+                auto& zstd = *proto.mutable_compression()->mutable_zstd();
+                if (zstdSettings.Level) {
+                    zstd.set_level(*zstdSettings.Level);
+                }
+            }
+        }, Compression_);
+    }
 
     switch (Mode_) {
     case EChangefeedMode::KeysOnly:
@@ -3258,6 +4137,13 @@ void TChangefeedDescription::Out(IOutputStream& o) const {
       << ", virtual_timestamps: " << (VirtualTimestamps_ ? "on": "off") << ""
       << ", schema_changes: " << (SchemaChanges_ ? "on": "off") << "";
 
+    if (const auto* zstd = std::get_if<TChangefeedCompressionZstd>(&Compression_)) {
+        o << ", compression: zstd";
+        if (zstd->Level) {
+            o << ", compression_level: " << *zstd->Level;
+        }
+    }
+
     if (ResolvedTimestamps_) {
         o << ", resolved_timestamps: " << *ResolvedTimestamps_;
     }
@@ -3284,7 +4170,9 @@ bool operator==(const TChangefeedDescription& lhs, const TChangefeedDescription&
         && lhs.GetVirtualTimestamps() == rhs.GetVirtualTimestamps()
         && lhs.GetSchemaChanges() == rhs.GetSchemaChanges()
         && lhs.GetResolvedTimestamps() == rhs.GetResolvedTimestamps()
-        && lhs.GetAwsRegion() == rhs.GetAwsRegion();
+        && lhs.GetAwsRegion() == rhs.GetAwsRegion()
+        && lhs.GetCompression() == rhs.GetCompression()
+        && lhs.CompressionCodecValid_ == rhs.CompressionCodecValid_;
 }
 
 bool operator!=(const TChangefeedDescription& lhs, const TChangefeedDescription& rhs) {
@@ -3321,7 +4209,9 @@ std::optional<TTtlTierSettings> TTtlTierSettings::FromProto(const Ydb::Table::Tt
         action = TTtlDeleteAction();
         break;
     case Ydb::Table::TtlTier::kEvictToExternalStorage:
-        action = TTtlEvictToExternalStorageAction(tier.evict_to_external_storage().storage());
+        action = TTtlEvictToExternalStorageAction(tier.evict_to_external_storage().storage(),
+            tier.evict_to_external_storage().has_object_key_prefix()
+                ? std::make_optional(tier.evict_to_external_storage().object_key_prefix()) : std::nullopt);
         break;
     case Ydb::Table::TtlTier::ACTION_NOT_SET:
         return std::nullopt;
@@ -3438,8 +4328,23 @@ TTtlEvictToExternalStorageAction::TTtlEvictToExternalStorageAction(const std::st
     : Storage_(storageName)
 {}
 
+TTtlEvictToExternalStorageAction::TTtlEvictToExternalStorageAction(
+    const std::string& storageName, const std::optional<std::string>& objectKeyPrefix)
+    : Storage_(storageName)
+    , ObjectKeyPrefix_(objectKeyPrefix)
+{}
+
 void TTtlEvictToExternalStorageAction::SerializeTo(Ydb::Table::EvictionToExternalStorageSettings& proto) const {
     proto.set_storage(Storage_);
+    if (ObjectKeyPrefix_) {
+        proto.set_object_key_prefix(*ObjectKeyPrefix_);
+    } else {
+        proto.clear_object_key_prefix();
+    }
+}
+
+const std::optional<std::string>& TTtlEvictToExternalStorageAction::GetObjectKeyPrefix() const {
+    return ObjectKeyPrefix_;
 }
 
 std::string TTtlEvictToExternalStorageAction::GetStorage() const {
@@ -3604,6 +4509,78 @@ TAlterTableSettings& TAlterTtlSettingsBuilder::EndAlterTtlSettings() {
     return Parent_.AlterTtlSettings(Impl_->GetAlterTtlSettings());
 }
 
+/**
+ * The implementation of the builder for the metrics configuration
+ * for the ALTER TABLE request.
+ */
+class TAlterMetricsSettingsBuilder::TImpl {
+public:
+    /**
+     * Configure the ALTER TABLE request to remove the metrics configuration.
+     */
+    void Drop() {
+        AlterMetricsSettings_ = TAlterMetricsSettings::Drop();
+    }
+
+    /**
+     * Configure the ALTER TABLE request to use the given metrics configuration.
+     *
+     * @param[in] settings The metrics configuration to use
+     */
+    void Set(TMetricsSettings&& settings) {
+        AlterMetricsSettings_ = TAlterMetricsSettings::Set(std::move(settings));
+    }
+
+    /**
+     * Configure the ALTER TABLE request to use the given metrics configuration.
+     *
+     * @param[in] settings The metrics configuration to use
+     */
+    void Set(const TMetricsSettings& settings) {
+        AlterMetricsSettings_ = TAlterMetricsSettings::Set(settings);
+    }
+
+    /**
+     * Return the current metrics configuration.
+     *
+     * @return The current metrics configuration
+     */
+    const std::optional<TAlterMetricsSettings>& GetAlterMetricsSettings() const {
+        return AlterMetricsSettings_;
+    }
+
+private:
+    std::optional<TAlterMetricsSettings> AlterMetricsSettings_;
+};
+
+TAlterMetricsSettingsBuilder::TAlterMetricsSettingsBuilder(TAlterTableSettings& parent)
+    : Parent_(parent)
+    , Impl_(std::make_shared<TImpl>())
+{ }
+
+TAlterMetricsSettingsBuilder& TAlterMetricsSettingsBuilder::Drop() {
+    Impl_->Drop();
+    return *this;
+}
+
+TAlterMetricsSettingsBuilder& TAlterMetricsSettingsBuilder::Set(TMetricsSettings&& settings) {
+    Impl_->Set(std::move(settings));
+    return *this;
+}
+
+TAlterMetricsSettingsBuilder& TAlterMetricsSettingsBuilder::Set(const TMetricsSettings& settings) {
+    Impl_->Set(settings);
+    return *this;
+}
+
+TAlterMetricsSettingsBuilder& TAlterMetricsSettingsBuilder::Set(TMetricsSettings::EMetricsLevel metricsLevel) {
+    return Set(TMetricsSettings(metricsLevel));
+}
+
+TAlterTableSettings& TAlterMetricsSettingsBuilder::EndAlterMetricsSettings() {
+    return Parent_.SetAlterMetricsSettings(Impl_->GetAlterMetricsSettings());
+}
+
 class TAlterTableSettings::TImpl {
 public:
     TImpl() { }
@@ -3616,8 +4593,27 @@ public:
         return AlterTtlSettings_;
     }
 
+    /**
+     * Update the metrics configuration for the ALTER TABLE request.
+     *
+     * @param[in] settings The metrics configuration to use
+     */
+    void SetAlterMetricsSettings(const std::optional<TAlterMetricsSettings>& settings) {
+        AlterMetricsSettings_ = settings;
+    }
+
+    /**
+     * Return the current metrics configuration for the ALTER TABLE request.
+     *
+     * @return The current metrics configuration
+     */
+    const std::optional<TAlterMetricsSettings>& GetAlterMetricsSettings() const {
+        return AlterMetricsSettings_;
+    }
+
 private:
     std::optional<TAlterTtlSettings> AlterTtlSettings_;
+    std::optional<TAlterMetricsSettings> AlterMetricsSettings_;
 };
 
 TAlterTableSettings::TAlterTableSettings()
@@ -3631,6 +4627,17 @@ TAlterTableSettings& TAlterTableSettings::AlterTtlSettings(const std::optional<T
 
 const std::optional<TAlterTtlSettings>& TAlterTableSettings::GetAlterTtlSettings() const {
     return Impl_->GetAlterTtlSettings();
+}
+
+const std::optional<TAlterMetricsSettings>& TAlterTableSettings::GetAlterMetricsSettings() const {
+    return Impl_->GetAlterMetricsSettings();
+}
+
+TAlterTableSettings& TAlterTableSettings::SetAlterMetricsSettings(
+    const std::optional<TAlterMetricsSettings>& settings
+) {
+    Impl_->SetAlterMetricsSettings(settings);
+    return *this;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -3648,10 +4655,23 @@ uint64_t TReadReplicasSettings::GetReadReplicasCount() const {
     return ReadReplicasCount_;
 }
 
+TMetricsSettings::TMetricsSettings(EMetricsLevel metricsLevel)
+    : MetricsLevel_(metricsLevel) {
+}
+
+TMetricsSettings::EMetricsLevel TMetricsSettings::GetMetricsLevel() const {
+    return MetricsLevel_;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 TBulkUpsertResult::TBulkUpsertResult(TStatus&& status)
     : TStatus(std::move(status))
+{}
+
+TReadRowsResult::TReadRowsResult(TStatus&& status)
+    : TStatus(std::move(status))
+    , ResultSet(Ydb::ResultSet{})
 {}
 
 TReadRowsResult::TReadRowsResult(TStatus&& status, TResultSet&& resultSet)

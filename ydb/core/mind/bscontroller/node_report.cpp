@@ -1,6 +1,8 @@
 #include "impl.h"
 #include "config.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT BS_CONTROLLER
+
 namespace NKikimr::NBsController {
 
 class TBlobStorageController::TTxNodeReport
@@ -20,23 +22,29 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         TRequestCounter counter(Self->TabletCounters, NBlobStorageController::COUNTER_NODE_REPORT_USEC);
 
-        STLOG(PRI_DEBUG, BS_CONTROLLER, BSCTXNR01, "TTxNodeReport execute");
+        YDB_LOG_DEBUG("TTxNodeReport execute",
+            {"marker", "BSCTXNR01"});
 
         if (!Self->ValidateIncomingNodeWardenEvent(*Event)) {
+            return true;
+        }
+
+        const auto& record = Event->Get()->Record;
+        const TNodeId nodeId = Event->Sender.NodeId();
+        if (!record.HasNodeId() || record.GetNodeId() != nodeId) {
+            YDB_LOG_ERROR("NodeId field mismatch",
+                {"marker", "BSCTXNR03"},
+                {"request", record},
+                {"sender", Event->Sender});
             return true;
         }
 
         State.emplace(*Self, Self->HostRecords, TActivationContext::Now(), TActivationContext::Monotonic());
         State->CheckConsistency();
 
-        NIceDb::TNiceDb db(txc.DB);
-        const auto& record = Event->Get()->Record;
-
-        if (!record.HasNodeId()) {
-            return true;
-        }
         for (const auto& report : record.GetVDiskReports()) {
-            if (!report.HasVSlotId() || !report.HasVDiskId() || !report.HasPhase()) {
+            if (!report.HasVSlotId() || report.GetVSlotId().GetNodeId() != nodeId ||
+                    !report.HasVDiskId() || !report.HasPhase()) {
                 continue; // ignore incorrect report
             }
 
@@ -83,7 +91,7 @@ public:
                 continue; // ignore incorrect report
             }
 
-            const TPDiskId pdiskId(record.GetNodeId(), report.GetPDiskId());
+            const TPDiskId pdiskId(nodeId, report.GetPDiskId());
 
             TPDiskInfo *pdisk = State->PDisks.FindForUpdate(pdiskId);
             if (!pdisk) {
@@ -110,8 +118,10 @@ public:
 
                         case NKikimrBlobStorage::TEvControllerNodeReport::TPDiskReport::kShredAborted:
                         case NKikimrBlobStorage::TEvControllerNodeReport::TPDiskReport::SHREDSTATE_NOT_SET:
-                            STLOG(PRI_ERROR, BS_CONTROLLER, BSCTXNR00, "shred aborted due to error", (PDiskId, pdiskId),
-                                (ErrorReason, report.GetShredAborted()));
+                            YDB_LOG_ERROR("Shred aborted due to error",
+                                {"marker", "BSCTXNR00"},
+                                {"PDiskId", pdiskId},
+                                {"errorReason", report.GetShredAborted()});
                             Self->ShredState.OnShredAborted(pdiskId, *pdisk);
                             break;
                     }
@@ -125,7 +135,8 @@ public:
     }
 
     void Complete(const TActorContext&) override {
-        STLOG(PRI_DEBUG, BS_CONTROLLER, BSCTXNR02, "TTxNodeReport complete");
+        YDB_LOG_DEBUG("TTxNodeReport complete",
+            {"marker", "BSCTXNR02"});
         if (State) {
             State->ApplyConfigUpdates();
             State.reset();

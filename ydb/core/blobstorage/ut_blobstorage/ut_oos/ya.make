@@ -1,0 +1,16 @@
+UNITTEST_FOR(ydb/core/blobstorage/ut_blobstorage)
+
+    SIZE(MEDIUM)
+    REQUIREMENTS(cpu:1 ram:16)
+
+    SRCS(
+        out_of_space.cpp
+        fresh_space_projection.cpp
+        huge_space_admission.cpp
+    )
+
+    PEERDIR(
+        ydb/core/blobstorage/ut_blobstorage/lib
+    )
+
+END()

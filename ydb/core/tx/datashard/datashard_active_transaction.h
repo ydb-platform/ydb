@@ -7,6 +7,7 @@
 
 #include <ydb/core/tx/tx_processing.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
+#include <ydb/library/aclib/user_context.h>
 
 #include <yql/essentials/public/issue/yql_issue.h>
 
@@ -54,10 +55,11 @@ struct TSchemaOperation {
         ETypeAlterCdcStream = 14,
         ETypeDropCdcStream = 15,
         ETypeMoveIndex = 16,
-        ETypeCreateIncrementalRestoreSrc = 17,
+        EType_DEPRECATED_17 = 17,
         ETypeCreateIncrementalBackupSrc = 18,
         ETypeRotateCdcStream = 19,
         ETypeTruncate = 20,
+        ETypePrepareIndexValidation = 21,
 
         ETypeUnknown = Max<ui32>()
     };
@@ -76,6 +78,7 @@ struct TSchemaOperation {
     TString Error;
     ui64 BytesProcessed;
     ui64 RowsProcessed;
+    NKikimrBackup::TDataDigestState DataDigest;
 
     TScanState ScanState;
 
@@ -106,6 +109,7 @@ struct TSchemaOperation {
     bool IsCreatePersistentSnapshot() const { return Type == ETypeCreatePersistentSnapshot; }
     bool IsDropPersistentSnapshot() const { return Type == ETypeDropPersistentSnapshot; }
     bool IsInitiateBuildIndex() const { return Type == ETypeInitiateBuildIndex; }
+    bool IsPrepareIndexValidation() const { return Type == ETypePrepareIndexValidation; }
     bool IsFinalizeBuildIndex() const { return Type == ETypeFinalizeBuildIndex; }
     bool IsDropIndexNotice() const { return Type == ETypeDropIndexNotice; }
     bool IsMove() const { return Type == ETypeMoveTable; }
@@ -114,7 +118,6 @@ struct TSchemaOperation {
     bool IsAlterCdcStream() const { return Type == ETypeAlterCdcStream; }
     bool IsDropCdcStream() const { return Type == ETypeDropCdcStream; }
     bool IsRotateCdcStream() const { return Type == ETypeRotateCdcStream; }
-    bool IsCreateIncrementalRestoreSrc() const { return Type == ETypeCreateIncrementalRestoreSrc; }
     bool IsCreateIncrementalBackupSrc() const { return Type == ETypeCreateIncrementalBackupSrc; }
     bool IsTruncate() const { return Type == ETypeTruncate; }
 
@@ -133,6 +136,7 @@ public:
                      TInstant receivedAt,
                      const TString &txBody,
                      bool usesMvccSnapshot,
+                     TIntrusivePtr<NACLib::TUserContext> userCtx,
                      bool isPropose = false);
 
     ~TValidatedDataTx();
@@ -169,11 +173,9 @@ public:
     TEngineBay::TSizes CalcReadSizes(bool needsTotalKeysSize) const { return EngineBay.CalcSizes(needsTotalKeysSize); }
 
     ui64 GetMemoryAllocated() const {
-        if (!IsKqpDataTx()) {
-            const NMiniKQL::IEngineFlat * engine = EngineBay.GetEngine();
-            if (engine) {
-                return EngineBay.GetEngine()->GetMemoryAllocated();
-            }
+        const NMiniKQL::IEngineFlat * engine = EngineBay.GetEngine();
+        if (engine) {
+            return EngineBay.GetEngine()->GetMemoryAllocated();
         }
 
         return 0;
@@ -203,72 +205,6 @@ public:
     bool GetPerformedUserReads() const { return EngineBay.GetPerformedUserReads(); }
 
     void SetStep(ui64 step) { StepTxId_.Step = step; }
-
-    bool IsTableRead() const { return Tx.HasReadTableTransaction(); }
-
-    bool IsKqpTx() const { return Tx.HasKqpTransaction(); }
-
-    bool IsKqpDataTx() const {
-        return IsKqpTx() && Tx.GetKqpTransaction().GetType() == NKikimrTxDataShard::KQP_TX_TYPE_DATA;
-    }
-
-    bool IsKqpScanTx() const {
-        return IsKqpTx() && Tx.GetKqpTransaction().GetType() == NKikimrTxDataShard::KQP_TX_TYPE_SCAN;
-    }
-
-    bool GetUseGenericReadSets() const {
-        Y_ENSURE(IsKqpDataTx());
-        return Tx.GetKqpTransaction().GetUseGenericReadSets();
-    }
-
-    inline const ::NKikimrDataEvents::TKqpLocks& GetKqpLocks() const {
-        Y_ENSURE(IsKqpDataTx());
-        return Tx.GetKqpTransaction().GetLocks();
-    }
-
-    inline bool HasKqpLocks() const {
-        Y_ENSURE(IsKqpDataTx());
-        return Tx.GetKqpTransaction().HasLocks();
-    }
-
-    inline bool HasKqpSnapshot() const {
-        Y_ENSURE(IsKqpDataTx());
-        return Tx.GetKqpTransaction().HasSnapshot();
-    }
-
-    inline const ::NKikimrKqp::TKqpSnapshot& GetKqpSnapshot() const {
-        Y_ENSURE(IsKqpDataTx());
-        return Tx.GetKqpTransaction().GetSnapshot();
-    }
-
-    inline const ::google::protobuf::RepeatedPtrField<::NYql::NDqProto::TDqTask>& GetTasks() const {
-        Y_ENSURE(IsKqpDataTx());
-        // ensure that GetTasks is not called after task runner is built
-        Y_ENSURE(!BuiltTaskRunner);
-        return Tx.GetKqpTransaction().GetTasks();
-    }
-
-    inline ui64 GetFirstKqpTaskId() {
-        ui64 taskId = std::numeric_limits<ui64>::max();
-        const auto& tasks = GetKqpTasksRunner().GetTasks();
-        if (!tasks.empty()) {
-            taskId = tasks.begin()->second.GetId();
-        }
-        return taskId;
-    }
-
-    NKqp::TKqpTasksRunner& GetKqpTasksRunner() {
-        Y_ENSURE(IsKqpDataTx());
-        BuiltTaskRunner = true;
-        return EngineBay.GetKqpTasksRunner(*Tx.MutableKqpTransaction());
-    }
-
-    ::NYql::NDqProto::EDqStatsMode GetKqpStatsMode() const {
-        Y_ENSURE(IsKqpDataTx());
-        return Tx.GetKqpTransaction().GetRuntimeSettings().GetStatsMode();
-    }
-
-    NMiniKQL::TKqpDatashardComputeContext& GetKqpComputeCtx() { Y_ENSURE(IsKqpDataTx()); return EngineBay.GetKqpComputeCtx(); }
 
     bool HasStreamResponse() const { return Tx.GetStreamResponse(); }
     TActorId GetSink() const { return ActorIdFromProto(Tx.GetSink()); }
@@ -304,7 +240,6 @@ private:
     TString ErrStr;
     ui64 TxSize;
     bool IsReleased;
-    bool BuiltTaskRunner;
     TMaybe<ui64> PerShardKeysSizeLimitBytes_;
     bool IsReadOnly;
     bool AllowCancelROwithReadsets;
@@ -333,10 +268,15 @@ public:
     bool HasDependencies() const { return Body.DependenciesSize(); }
     const auto& GetDependencies() const { return Body.GetDependencies(); }
 
+    bool HasEraseRequest() const { return Body.HasEraseRowsRequest(); }
     const auto& GetRequest() const { return Body.GetEraseRowsRequest(); }
 
     const auto& GetIndexColumnIds() const { return Body.GetIndexColumnIds(); }
     const auto& GetIndexColumns() const { return Body.GetIndexColumns(); }
+
+    bool HasWrites() const { return Body.WritesSize(); }
+    const auto& GetWrites() const { return Body.GetWrites(); }
+    const auto& GetWriteColumnIds() const { return Body.GetWriteColumnIds(); }
 
     void SetConfirmedRows(TDynBitMap&& confirmedRows) { ConfirmedRows = std::move(confirmedRows); }
     const TDynBitMap& GetConfirmedRows() const { return ConfirmedRows; }
@@ -373,7 +313,7 @@ public:
     using TPtr = TIntrusivePtr<TActiveTransaction>;
 
     explicit TActiveTransaction(const TBasicOpInfo &op)
-        : TOperation(op)
+        : TOperation(op, !op.IsSchemeTx() && !op.IsSnapshotTx())
         , ArtifactFlags(0)
         , TxCacheUsage(0)
         , ReleasedTxDataSize(0)
@@ -395,10 +335,12 @@ public:
                     const TActorId &target,
                     const TString &txBody,
                     const TVector<TSysTables::TLocksTable::TLock> &locks,
-                    ui64 artifactFlags);
+                    ui64 artifactFlags,
+                    TIntrusivePtr<NACLib::TUserContext> userCtx);
     void FillVolatileTxData(TDataShard *self,
                             TTransactionContext &txc,
-                            const TActorContext &ctx);
+                            const TActorContext &ctx,
+                            TIntrusivePtr<NACLib::TUserContext> userCtx);
 
     const TString &GetTxBody() const { return TxBody; }
     void SetTxBody(const TString &txBody) {
@@ -436,8 +378,11 @@ public:
     const TValidatedDataTx::TPtr& GetDataTx() const { return DataTx; }
     TValidatedDataTx::TPtr BuildDataTx(TDataShard *self,
                                        TTransactionContext &txc,
-                                       const TActorContext &ctx, bool isPropose = false);
-    void ClearDataTx() { DataTx = nullptr; }
+                                       const TActorContext &ctx, TIntrusivePtr<NACLib::TUserContext> userCtx, bool isPropose = false);
+    void ClearDataTx() {
+        KeyedWithoutValidation = HasUserTableKeys();
+        DataTx = nullptr;
+    }
 
     const NKikimrTxDataShard::TFlatSchemeTransaction &GetSchemeTx() const
     {
@@ -472,13 +417,13 @@ public:
     // out-of-order stuff
 
     ui32 ExtractKeys() {
-        if (DataTx && (DataTx->ProgramSize() || DataTx->IsKqpDataTx()))
+        if (DataTx && (DataTx->ProgramSize()))
             return DataTx->ExtractKeys(false);
         return 0;
     }
 
     bool ReValidateKeys(const NTable::TScheme& scheme) {
-        if (DataTx && (DataTx->ProgramSize() || DataTx->IsKqpDataTx()))
+        if (DataTx && (DataTx->ProgramSize()))
             return DataTx->ReValidateKeys(scheme);
         return true;
     }
@@ -531,7 +476,7 @@ public:
     }
 
     void ReleaseTxData(NTabletFlatExecutor::TTxMemoryProviderBase &provider, const TActorContext &ctx);
-    ERestoreDataStatus RestoreTxData(TDataShard * self, TTransactionContext &txc, const TActorContext &ctx);
+    ERestoreDataStatus RestoreTxData(TDataShard * self, TTransactionContext &txc, const TActorContext &ctx, TIntrusivePtr<NACLib::TUserContext> userCtx);
     void FinalizeDataTxPlan();
 
     // TOperation iface.
@@ -605,6 +550,10 @@ public:
     bool OnStopping(TDataShard& self, const TActorContext& ctx) override;
     void OnCleanup(TDataShard& self, std::vector<std::unique_ptr<IEventHandle>>& replies) override;
 
+    TIntrusivePtr<NACLib::TUserContext> GetUserCtx() const {
+        return UserCtx;
+    }
+
 private:
     void TrackMemory() const;
     void UntrackMemory() const;
@@ -631,6 +580,7 @@ private:
     TActorId StreamSink;
     TActorId ScanActor;
     ui64 PageFaultCount = 0;
+    TIntrusivePtr<NACLib::TUserContext> UserCtx;
 };
 
 inline IOutputStream& operator << (IOutputStream& out, const TActiveTransaction& tx) {

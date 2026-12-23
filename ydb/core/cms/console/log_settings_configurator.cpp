@@ -2,12 +2,23 @@
 #include "console.h"
 #include "log_settings_configurator.h"
 
+#include <ydb/core/cms/console/grpc_library_helper.h>
+
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <ydb/library/actors/struct_log/otel/full_otel_log_sink.h>
+
 #include <util/system/file.h>
 #include <util/system/fs.h>
 #include <util/stream/file.h>
 #include <google/protobuf/text_format.h>
-#include <ydb/core/cms/console/grpc_library_helper.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CMS_CONFIGS
+
+namespace {
+
+const TString DefaultSinkName("Default");
+
+}
 
 namespace NKikimr::NConsole {
 
@@ -37,6 +48,14 @@ public:
     void ApplyComponentSettings(const TVector<NLog::TComponentSettings> &settings,
                                 const TActorContext &ctx);
 
+    static NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings
+    GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& sink,
+        const NKikimrConfig::TLogConfig_TSink* defaultSink);
+
+    std::shared_ptr<NActors::NStructuredLog::ILogSink> CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink,
+        const NKikimrConfig::TLogConfig_TSink* defaultSink);
+    void ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, const TActorContext &ctx);
+
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
             HFunc(TEvConsole::TEvConfigNotificationRequest, Handle);
@@ -63,13 +82,11 @@ TLogSettingsConfigurator::TLogSettingsConfigurator(const TString &pathToConfigCa
 
 void TLogSettingsConfigurator::Bootstrap(const TActorContext &ctx)
 {
-    LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                "TLogSettingsConfigurator Bootstrap");
+    YDB_LOG_DEBUG_CTX(ctx, "TLogSettingsConfigurator Bootstrap");
 
     Become(&TThis::StateWork);
 
-    LOG_DEBUG_S(ctx, NKikimrServices::CMS_CONFIGS,
-                "TLogSettingsConfigurator: subscribe for config updates.");
+    YDB_LOG_DEBUG_CTX(ctx, "TLogSettingsConfigurator: subscribe for config updates");
 
     ui32 item = (ui32)NKikimrConsole::TConfigItem::LogConfigItem;
     ctx.Send(MakeConfigsDispatcherID(SelfId().NodeId()),
@@ -81,9 +98,8 @@ void TLogSettingsConfigurator::Handle(TEvConsole::TEvConfigNotificationRequest::
 {
     auto &rec = ev->Get()->Record;
 
-    LOG_INFO_S(ctx, NKikimrServices::CMS_CONFIGS,
-               "TLogSettingsConfigurator: got new config: "
-               << rec.GetConfig().ShortDebugString());
+    YDB_LOG_INFO_CTX(ctx, "TLogSettingsConfigurator: got new",
+        {"config", rec.GetConfig().ShortDebugString()});
 
     const auto& logConfig = rec.GetConfig().GetLogConfig();
 
@@ -95,9 +111,8 @@ void TLogSettingsConfigurator::Handle(TEvConsole::TEvConfigNotificationRequest::
 
     auto resp = MakeHolder<TEvConsole::TEvConfigNotificationResponse>(rec);
 
-    LOG_TRACE_S(ctx, NKikimrServices::CMS_CONFIGS,
-                "TLogSettingsConfigurator: Send TEvConfigNotificationResponse: "
-                << resp->Record.ShortDebugString());
+    YDB_LOG_TRACE_CTX(ctx, "TLogSettingsConfigurator: Send",
+        {"ev", resp->Record.ShortDebugString()});
 
     ctx.Send(ev->Sender, resp.Release(), 0, ev->Cookie);
 }
@@ -126,9 +141,9 @@ void TLogSettingsConfigurator::SaveLogSettingsConfigToCache(const NKikimrConfig:
             ythrow yexception() << "Failed to rename temporary file " << LastSystemError() << " " << LastSystemErrorText();
 
     } catch (const yexception& ex) {
-        LOG_ERROR_S(ctx, NKikimrServices::CMS_CONFIGS,
-                    "TLogSettingsConfigurator: failed to save log settings config to cache file '"
-                    << ex.what() << "'");
+        YDB_LOG_ERROR_CTX(ctx, "TLogSettingsConfigurator: failed to save log settings config to cache file",
+            {"path", PathToConfigCacheFile},
+            {"error", ex.what()});
     }
 }
 
@@ -140,6 +155,8 @@ void TLogSettingsConfigurator::ApplyLogConfig(const NKikimrConfig::TLogConfig &c
 
     // TODO: support update for AllowDrop, Format, ClusterName, UseLocalTimestamps.
     // Options should either become atomic or update should be done via log service.
+
+    ApplyLogSinkSettings(config, ctx);
 }
 
 TVector<NLog::TComponentSettings>
@@ -156,9 +173,8 @@ TLogSettingsConfigurator::ComputeComponentSettings(const NKikimrConfig::TLogConf
         auto component = logSettings->FindComponent(entry.GetComponent());
 
         if (component == NLog::InvalidComponent) {
-            LOG_ERROR_S(ctx, NKikimrServices::CMS_CONFIGS,
-                        "TLogSettingsConfigurator: ignoring entry for invalid component '"
-                        << entry.GetComponent() << "'");
+            YDB_LOG_ERROR_CTX(ctx, "TLogSettingsConfigurator: ignoring entry for invalid component",
+                {"componentId", entry.GetComponent()});
             continue;
         }
 
@@ -188,8 +204,8 @@ void TLogSettingsConfigurator::ApplyComponentSettings(const TVector<NLog::TCompo
             NLog::EPriority prio = static_cast<NLog::EPriority>(settings[i].Raw.X.Level);
             auto logPrio = logSettings->SetLevel(prio, i, msg)
                 ? NLog::PRI_ERROR : NLog::PRI_NOTICE;
-            LOG_LOG_S(ctx, logPrio, NKikimrServices::CMS_CONFIGS,
-                      "TLogSettingsConfigurator: " << msg);
+            YDB_LOG_CTX(ctx, logPrio, "TLogSettingsConfigurator",
+                {"message", msg});
 
             if (i == NKikimrServices::GRPC_LIBRARY) {
                 NConsole::SetGRpcLibraryLogVerbosity(prio);
@@ -199,15 +215,135 @@ void TLogSettingsConfigurator::ApplyComponentSettings(const TVector<NLog::TCompo
             NLog::EPriority prio = static_cast<NLog::EPriority>(settings[i].Raw.X.SamplingLevel);
             auto logPrio = logSettings->SetSamplingLevel(prio, i, msg)
                 ? NLog::PRI_ERROR : NLog::PRI_NOTICE;
-            LOG_LOG_S(ctx, logPrio, NKikimrServices::CMS_CONFIGS,
-                      "TLogSettingsConfigurator: " << msg);
+            YDB_LOG_CTX(ctx, logPrio, "TLogSettingsConfigurator",
+                {"message", msg});
         }
         if (curSettings.Raw.X.SamplingRate != settings[i].Raw.X.SamplingRate) {
             auto prio = logSettings->SetSamplingRate(settings[i].Raw.X.SamplingRate, i, msg)
                 ? NLog::PRI_ERROR : NLog::PRI_NOTICE;
-            LOG_LOG_S(ctx, prio, NKikimrServices::CMS_CONFIGS,
-                      "TLogSettingsConfigurator: " << msg);
+            YDB_LOG_CTX(ctx, prio, "TLogSettingsConfigurator",
+                {"message", msg});
         }
+    }
+}
+
+NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings
+TLogSettingsConfigurator::GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& sink,
+    const NKikimrConfig::TLogConfig_TSink* defaultSink) {
+
+    NKikimrConfig::TLogConfig_TSink effective;
+    if (defaultSink != nullptr) {
+        effective.CopyFrom(*defaultSink);
+    }
+    effective.MergeFrom(sink);
+
+    NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings settings;
+    settings.CollectorUri = effective.GetCollectorUri();
+    settings.ScopeName = effective.GetScopeName();
+    settings.RpcTimeout = TDuration::MilliSeconds(effective.GetRpcTimeout());
+    settings.MaxFlushBatchSize = effective.GetMaxBatchSize();
+    settings.AutoFlushBatchSize = effective.GetFlushBatchSize();
+    settings.AutoFlushInterval = TDuration::MilliSeconds(effective.GetFlushBatchTimeout());
+    settings.MaxActiveRequests = effective.GetMaxActiveWrites();
+    settings.MaxQueuedMessages = effective.GetMaxQueueSize();
+    settings.FirstRetryBackoff = TDuration::MilliSeconds(effective.GetFirstRetryTimeout());
+    settings.LastRetryBackoff = TDuration::MilliSeconds(effective.GetMaxRetryTimeout());
+    settings.MaxRetryCount = effective.GetMaxWriteAttempts();
+
+    return settings;
+}
+
+std::shared_ptr<NActors::NStructuredLog::ILogSink> TLogSettingsConfigurator::CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink,
+    const NKikimrConfig::TLogConfig_TSink* defaultSink) {
+
+    auto eventSource = sink.GetSource();
+
+    TString destination;
+    if (sink.HasDestination()) {
+        destination = sink.GetDestination();
+    } else if (defaultSink != nullptr && defaultSink->HasDestination()) {
+        destination = defaultSink->GetDestination();
+    }
+
+#define TRY_CREATE_SINK(Class, GetSettings) if (eventSource == Class :: GetSinkSourceName()    \
+             && destination == Class :: GetSinkDestinationName()) {                            \
+        auto settings = GetSettings(sink, defaultSink);                                        \
+        return std::make_shared<Class>(settings);                                              \
+    }
+
+    // Common logs to otel
+    TRY_CREATE_SINK(NActors::NStructuredLog::TFullOtelLogSink, GetBaseOtelSettings);
+
+#undef TRY_CREATE_SINK
+    return nullptr;
+}
+
+void TLogSettingsConfigurator::ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, const TActorContext &ctx) {
+    auto* logSettings = static_cast<NLog::TSettings*>(ctx.LoggerSettings());
+
+    NActors::NLog::TSettings::TLogSinkMap oldSinks, newSinks;
+
+    auto oldSinksPtr = logSettings->Sinks.atomic_load();
+    if (oldSinksPtr) {
+        oldSinks = *oldSinksPtr;
+    }
+
+    const NKikimrConfig::TLogConfig_TSink* defaultSinkPtr{nullptr};
+    TString defaultSinkConfig;
+    for(const auto& sink: config.GetSink()) {
+        if (sink.GetSource() == DefaultSinkName) {
+            defaultSinkConfig = sink.ShortDebugString();
+            YDB_LOG_INFO("LogSinksConfig: Found default sink settings",
+                {"sinkConfig", defaultSinkConfig});
+            defaultSinkPtr = & sink;
+            break;
+        }
+    }
+
+    std::set<TString> keys;
+    for(const auto& sink: config.GetSink()) {
+        if (&sink == defaultSinkPtr) {
+            continue;
+        }
+
+        auto sinkConfig = sink.ShortDebugString();
+        YDB_LOG_CREATE_CONTEXT({"sinkConfig", sinkConfig});
+
+        if (!sink.HasSource()) {
+            YDB_LOG_ERROR("LogSinksConfig: Source is not specified");
+            continue;
+        }
+
+        TStringBuilder key;
+        key << sinkConfig << " defaults: " << defaultSinkConfig;
+
+        if (keys.contains(key)) {
+            YDB_LOG_ERROR("LogSinksConfig: Configuration has duplicate sinks");
+            continue;
+        }
+        keys.insert(key);
+
+        auto it = oldSinks.find(key);
+        if (it != end(oldSinks)) {
+            YDB_LOG_INFO("LogSinksConfig: Don't reconfigure sink");
+
+            newSinks[key] = it->second;
+            oldSinks.erase(it);
+        } else {
+            auto sinkPtr = CreateLogSink(sink, defaultSinkPtr);
+            if (sinkPtr != nullptr) {
+                YDB_LOG_INFO("LogSinksConfig: Create sink");
+
+                newSinks[key] = sinkPtr;
+            } else {
+                YDB_LOG_ERROR("LogSinksConfig: Can't create sink");
+            }
+        }
+    }
+
+    logSettings->Sinks.atomic_store(MakeTrueAtomicShared<NLog::TSettings::TLogSinkMap>(std::move(newSinks)));
+    for(auto& oldSink: oldSinks) {
+        oldSink.second->Stop();
     }
 }
 

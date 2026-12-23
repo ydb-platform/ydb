@@ -48,7 +48,7 @@ public:
     }
 
     void Bootstrap(const TActorContext& ctx) {
-        const auto& params(Event->Get()->Request.GetParams());
+        const auto params = NormalizePathParameters(Event->Get()->Request.GetParams(), Event->Get()->PathNormalizer.value_or(nullptr));
         JsonSettings.EnumAsNumbers = !FromStringWithDefault<bool>(params.Get("enums"), false);
         JsonSettings.UI64AsString = !FromStringWithDefault<bool>(params.Get("ui64"), false);
         Timeout = FromStringWithDefault<ui32>(params.Get("timeout"), 10000);
@@ -77,6 +77,15 @@ public:
             if (PipeClients.empty()) {
                 ReplyAndDie(ctx);
             }
+        } else {
+            ctx.Send(
+                Event->Sender,
+                new NMon::TEvHttpInfoRes(
+                    Viewer->GetHTTPBADREQUEST(Event->Get(), "text/plain", "Parameter 'path' or 'tablet_id' is required"),
+                    0,
+                    NMon::IEvHttpInfoRes::EContentType::Custom));
+            Die(ctx);
+            return;
         }
     }
 

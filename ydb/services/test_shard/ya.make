@@ -6,6 +6,15 @@ SRCS(
 
 PEERDIR(
     ydb/core/grpc_services
+    ydb/core/grpc_services/base
+    ydb/core/jaeger_tracing
+    ydb/library/actors/core
+    ydb/library/grpc/server
+    ydb/public/api/grpc
 )
 
 END()
+
+RECURSE_FOR_TESTS(
+    ut
+)

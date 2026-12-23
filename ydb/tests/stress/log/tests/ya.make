@@ -7,14 +7,14 @@ TEST_SRCS(
     test_workload.py
 )
 
-IF (SANITIZER_TYPE OR WITH_VALGRIND)
+IF (SANITIZER_TYPE)
     SIZE(LARGE)
-    TAG(ya:fat)
+    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 ELSE()
     SIZE(MEDIUM)
 ENDIF()
 
-REQUIREMENTS(ram:32 cpu:4)
+REQUIREMENTS(ram:32 cpu:2)
 
 DEPENDS(
     ydb/apps/ydb
@@ -25,6 +25,5 @@ PEERDIR(
     ydb/tests/library
     ydb/tests/library/stress
 )
-
 
 END()

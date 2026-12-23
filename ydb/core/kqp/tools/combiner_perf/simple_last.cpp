@@ -54,7 +54,7 @@ THolder<IComputationGraph> BuildGraph(TKqpSetup<LLVM, Spilling>& setup, std::sha
     */
     const auto pgmReturn = pb.FromFlow(WideLastCombiner<Spilling>(
         pb,
-        pb.ToFlow(TRuntimeNode(streamCallable, false)),
+        pb.ToFlow(TRuntimeNode(streamCallable, false), {}),
         [&](TRuntimeNode::TList items) -> TRuntimeNode::TList { return {items.front()}; }, // extractor
         [&](TRuntimeNode::TList, TRuntimeNode::TList items) -> TRuntimeNode::TList { return {items.back()}; }, // init
         [&](TRuntimeNode::TList, TRuntimeNode::TList items, TRuntimeNode::TList state) -> TRuntimeNode::TList {
@@ -122,7 +122,7 @@ TRunResult RunTestOverGraph(const TRunParams& params, const bool needsVerificati
     if (params.TestMode == ETestMode::GraphOnly || params.TestMode == ETestMode::Full) {
         long maxRssBefore = GetMaxRSS();
         Cerr << "Raw MaxRSS before: " << maxRssBefore << Endl;
-        result.ResultTime = measureGraphTime(graphRun1);
+        result.Execution.emplace().ThreadTime = measureGraphTime(graphRun1);
         result.MaxRSSDelta = GetMaxRSSDelta(maxRssBefore);
 
         Cerr << "Raw MaxRSS after: " << GetMaxRSS() << Endl;

@@ -4,9 +4,11 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <memory>
 
 #include "opentelemetry/nostd/function_ref.h"
+#include "opentelemetry/sdk/metrics/cardinality_limits.h"
 #include "opentelemetry/sdk/metrics/export/metric_filter.h"
 #include "opentelemetry/sdk/metrics/export/metric_producer.h"
 #include "opentelemetry/sdk/metrics/instruments.h"
@@ -25,11 +27,25 @@ class MeterContext;
 class CollectorHandle
 {
 public:
-  CollectorHandle()          = default;
+  CollectorHandle() = default;
+
+  CollectorHandle(const CollectorHandle &)            = delete;
+  CollectorHandle(CollectorHandle &&)                 = delete;
+  CollectorHandle &operator=(const CollectorHandle &) = delete;
+  CollectorHandle &operator=(CollectorHandle &&)      = delete;
+
   virtual ~CollectorHandle() = default;
 
   virtual AggregationTemporality GetAggregationTemporality(
       InstrumentType instrument_type) noexcept = 0;
+
+  /**
+   * Get the cardinality limit for a given instrument type.
+   *
+   * @param instrument_type The instrument type to get the limit for
+   * @return The cardinality limit for the requested instrument type
+   */
+  virtual std::size_t GetCardinalityLimit(InstrumentType instrument_type) const noexcept = 0;
 };
 
 /**
@@ -45,10 +61,17 @@ public:
                   std::shared_ptr<MetricReader> metric_reader,
                   std::unique_ptr<MetricFilter> metric_filter = nullptr);
 
+  MetricCollector(const MetricCollector &)            = delete;
+  MetricCollector(MetricCollector &&)                 = delete;
+  MetricCollector &operator=(const MetricCollector &) = delete;
+  MetricCollector &operator=(MetricCollector &&)      = delete;
+
   ~MetricCollector() override = default;
 
   AggregationTemporality GetAggregationTemporality(
       InstrumentType instrument_type) noexcept override;
+
+  std::size_t GetCardinalityLimit(InstrumentType instrument_type) const noexcept override;
 
   /**
    * The callback to be called for each metric exporter. This will only be those

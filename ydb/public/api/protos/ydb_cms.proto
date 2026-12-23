@@ -101,7 +101,7 @@ message DatabaseQuotas {
     // A minimum value of `TtlSettings.run_interval_seconds` that can be specified.
     // Default is 1800 (15 minutes).
     uint32 ttl_min_run_internal_seconds = 4;
-    
+
     message StorageQuotas {
         // in theory an arbitrary string, but in practice "hdd" or "ssd"
         string unit_kind = 1;
@@ -120,7 +120,7 @@ message ScaleRecommenderPolicies {
         message TargetTrackingPolicy {
             oneof target {
                 // A percentage of compute resources' average CPU utilization.
-                uint32 average_cpu_utilization_percent = 1 [(Ydb.value) = "[10; 90]"]; 
+                uint32 average_cpu_utilization_percent = 1 [(Ydb.value) = "[10; 90]"];
             }
         }
 
@@ -187,6 +187,7 @@ message GetDatabaseStatusResult {
         REMOVING = 3;
         PENDING_RESOURCES = 4;
         CONFIGURING = 5;
+        REMOVING_STORAGE_UNITS = 6;
     }
 
     // Full path to database's home dir.
@@ -212,6 +213,11 @@ message GetDatabaseStatusResult {
     DatabaseQuotas database_quotas = 10;
     // Current scale recommender policies
     ScaleRecommenderPolicies scale_recommender_policies = 11;
+    // Outstanding problems related to database resources
+    // (e.g. storage pool allocation failures).
+    repeated Ydb.Issue.IssueMessage issues = 12;
+    // Current database attributes
+    map<string, string> attributes = 13;
 }
 
 // Change resources allocated for database.
@@ -242,10 +248,30 @@ message AlterDatabaseRequest {
     map<string, string> alter_attributes = 12;
     // Change scale recommender policies.
     ScaleRecommenderPolicies scale_recommender_policies = 13;
+    // Storage units to deallocate
+    repeated StorageUnits storage_units_to_remove = 14;
+
+    // Blocks DDL and row-table writes; reads remain available.
+    // Enabling waits for accepted updates and CDC delivery to source topics, not replica application.
+    // Before enabling, ensure prior administrative changes are applied; prevent new ones until completion.
+    // false removes restrictions; omission preserves mode. Cannot be combined with other database changes.
+    // Confirm cluster support first: probing an older Console may change generation before UNSUPPORTED.
+    // Idempotency keys and results cover the last 20 transitions per database incarnation.
+    // Retry with the same key and original nonzero generation: retained keys return the original operation;
+    // after eviction, stale generation returns BAD_REQUEST. Omitting generation may start a new transition.
+    optional bool data_read_only = 15;
 }
 
 message AlterDatabaseResponse {
     Ydb.Operations.Operation operation = 1;
+}
+
+// Operation.metadata for an unfinished data_read_only mode transition.
+// Diagnostics are best-effort and become available again after Console recovery.
+message DatabaseReadOnlyMetadata {
+    // Human-readable progress: current stage and reasons for waiting, such as unfinished updates or CDC delivery.
+    // The format may change; use operation.ready and operation.status to determine completion and outcome.
+    string details = 1;
 }
 
 // List all databases known by CMS.

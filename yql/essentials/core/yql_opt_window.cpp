@@ -3,6 +3,7 @@
 #include "yql_expr_type_annotation.h"
 
 #include <yql/essentials/core/yql_expr_optimize.h>
+#include <yql/essentials/core/yql_opt_window_stream_transformers.h>
 #include <yql/essentials/core/yql_window_features.h>
 
 #include <yql/essentials/core/sql_types/window_frame_bounds.h>
@@ -11,102 +12,30 @@
 #include <yql/essentials/core/yql_window_frames_collector_params_serializer.h>
 
 #include <expected>
+#include <utility>
 
 namespace NYql {
 
 using namespace NNodes;
 
-using NWindow::TCoreWinFrameCollectorBounds;
-using NWindow::TNumberAndDirection;
 using NWindow::EDirection;
+using NWindow::TCoreWinFramesCollectorParams;
 using NWindow::TInputRow;
 using NWindow::TInputRowWindowFrame;
-using NWindow::TCoreWinFramesCollectorParams;
+using NWindow::TNumberAndDirection;
 
-using THandle = TExprNodeCoreWinFrameCollectorBounds::THandle;
+using THandle = TRangeFrameCollectorBounds::THandle;
 
 namespace {
 
 constexpr TStringBuf SessionStartMemberName = "_yql_window_session_start";
 constexpr TStringBuf SessionParamsMemberName = "_yql_window_session_params";
 
-const TItemExprType* GetSortedColumnType(const TExprNode::TPtr& sortTraits, TExprContext& ctx) {
-    YQL_ENSURE(sortTraits->IsCallable("SortTraits"));
-
-    auto sortKeyLambda = sortTraits->ChildPtr(2);
-    YQL_ENSURE(sortKeyLambda->IsLambda());
-    const TTypeAnnotationNode* sortKeyType = sortKeyLambda->GetTypeAnn();
-    YQL_ENSURE(sortKeyType);
-    return ctx.MakeType<TItemExprType>(SortedColumnMemberName, sortKeyType);
-}
-
-bool ShouldAddSortedColumn(ESortOrder sortOrder) {
-    return sortOrder != ESortOrder::Unimportant;
-}
-
-TExprNode::TPtr PushSortedColumnInsideStream(const TExprNode::TPtr& partitionsByKeys, TExprContext& ctx) {
-    YQL_ENSURE(partitionsByKeys->IsCallable("PartitionsByKeys"));
-    YQL_ENSURE(partitionsByKeys->ChildrenSize() == 5);
-
-    auto pos = partitionsByKeys->Pos();
-    auto stream = partitionsByKeys->ChildPtr(0);
-    auto keySelector = partitionsByKeys->ChildPtr(1);
-    auto sortDirection = partitionsByKeys->ChildPtr(2);
-    auto sortKeySelector = partitionsByKeys->ChildPtr(3);
-    auto handler = partitionsByKeys->ChildPtr(4);
-
-    // If sortKeySelector is Void, nothing to do.
-    if (sortKeySelector->IsCallable("Void")) {
-        return partitionsByKeys;
-    }
-
-    // Add sorted column to the input stream using Map.
-    auto rowArg = ctx.NewArgument(pos, "row");
-    auto addMemberBody = ctx.Builder(pos)
-        .Callable("AddMember")
-            .Add(0, rowArg)
-            .Atom(1, SortedColumnMemberName)
-            .Apply(2, ctx.DeepCopyLambda(*sortKeySelector))
-                .With(0, rowArg)
-            .Seal()
-        .Seal()
-        .Build();
-
-    auto addMemberLambda = ctx.NewLambda(pos, ctx.NewArguments(pos, {rowArg}), std::move(addMemberBody));
-
-    auto streamWithSortedColumn = ctx.Builder(pos)
-        .Callable("OrderedMap")
-            .Add(0, stream)
-            .Add(1, addMemberLambda)
-        .Seal()
-        .Build();
-
-#if 0  // TODO(atarasov5): Decide what to do with double lambda computation here and in non numeric range pipeline.
-    // Create new sortKeySelector that just extracts the sorted column.
-    auto newSortKeySelector = ctx.Builder(pos)
-        .Lambda()
-            .Param("item")
-            .Callable("Member")
-                .Arg(0, "item")
-                .Atom(1, SortedColumnMemberName)
-            .Seal()
-        .Seal()
-        .Build();
-#else // #if 0
-    auto newSortKeySelector = sortKeySelector;
-#endif // #if 0
-
-    // Build new PartitionsByKeys with modified arguments.
-    return ctx.Builder(pos)
-        .Callable("PartitionsByKeys")
-            .Add(0, streamWithSortedColumn)
-            .Add(1, keySelector)
-            .Add(2, sortDirection)
-            .Add(3, newSortKeySelector)
-            .Add(4, handler)
-        .Seal()
-        .Build();
-}
+struct TExpandContext {
+    TExprContext& Ctx;
+    TTypeAnnotationContext& Types;
+    TWindowSortedColumnPusher SortedColumnPusher;
+};
 
 EFrameBoundsType FrameBoundsType(const TWindowFrameSettings::TRowFrame& settings) {
     auto first = settings.first;
@@ -135,11 +64,13 @@ TExprNode::TPtr ReplaceLastLambdaArgWithUnsignedLiteral(const TExprNode& lambda,
     TExprNodeList args = lambda.ChildPtr(0)->ChildrenList();
     YQL_ENSURE(!args.empty());
 
+    // clang-format off
     auto literalNode = ctx.Builder(lambda.Pos())
         .Callable("Uint32")
             .Atom(0, literal)
         .Seal()
         .Build();
+    // clang-format on
     auto newBody = ctx.ReplaceNodes(lambda.ChildPtr(1), {{args.back().Get(), literalNode}});
     args.pop_back();
     return ctx.NewLambda(lambda.Pos(), ctx.NewArguments(lambda.Pos(), std::move(args)), std::move(newBody));
@@ -153,6 +84,7 @@ TExprNode::TPtr ReplaceFirstLambdaArgWithCastStruct(const TExprNode& lambda, con
 
     auto newArg = ctx.NewArgument(lambda.Pos(), "row");
 
+    // clang-format off
     auto cast = ctx.Builder(lambda.Pos())
         .Callable("MatchType")
             .Add(0, newArg)
@@ -179,6 +111,7 @@ TExprNode::TPtr ReplaceFirstLambdaArgWithCastStruct(const TExprNode& lambda, con
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
     auto newBody = ctx.ReplaceNodes(lambda.ChildPtr(1), {{args.front().Get(), cast}});
     args[0] = newArg;
@@ -190,6 +123,7 @@ TExprNode::TPtr AddOptionalIfNotAlreadyOptionalOrNull(const TExprNode::TPtr& lam
     YQL_ENSURE(lambda->ChildPtr(0)->ChildrenSize() == 1);
 
     auto identity = MakeIdentityLambda(lambda->Pos(), ctx);
+    // clang-format off
     return ctx.Builder(lambda->Pos())
         .Lambda()
             .Param("arg")
@@ -212,6 +146,7 @@ TExprNode::TPtr AddOptionalIfNotAlreadyOptionalOrNull(const TExprNode::TPtr& lam
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
 
 struct TRawTrait {
@@ -250,6 +185,7 @@ TExprNode::TPtr ApplyDistinctForInitLambda(TExprNode::TPtr initLambda, const TSt
     auto expandedDistinctKeyType = ExpandType(initLambda->Pos(), distinctKeyType, ctx);
     auto expandedDistinctKeyOrigType = ExpandType(initLambda->Pos(), distinctKeyOrigType, ctx);
 
+    // clang-format off
     auto setCreateUdf = ctx.Builder(initLambda->Pos())
         .Callable("Udf")
             .Atom(0, "Set.Create")
@@ -261,7 +197,9 @@ TExprNode::TPtr ApplyDistinctForInitLambda(TExprNode::TPtr initLambda, const TSt
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
+    // clang-format off
     auto setCreateLambda = ctx.Builder(initLambda->Pos())
         .Lambda()
             .Param("value")
@@ -281,7 +219,9 @@ TExprNode::TPtr ApplyDistinctForInitLambda(TExprNode::TPtr initLambda, const TSt
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
+    // clang-format off
     initLambda = ctx.Builder(initLambda->Pos())
         .Lambda()
             .Param("value")
@@ -290,7 +230,7 @@ TExprNode::TPtr ApplyDistinctForInitLambda(TExprNode::TPtr initLambda, const TSt
                 // aggregation state
                 .Apply(0, initLambda)
                     .Do([&](TExprNodeReplaceBuilder& builder) -> TExprNodeReplaceBuilder& {
-                        if (distinctKeyIsStruct) {
+                       if (distinctKeyIsStruct) {
                             return builder
                                 .With(0)
                                     .Callable("CastStruct")
@@ -298,9 +238,9 @@ TExprNode::TPtr ApplyDistinctForInitLambda(TExprNode::TPtr initLambda, const TSt
                                         .Add(1, expandedDistinctKeyType)
                                     .Seal()
                                 .Done();
-                        } else {
-                            return builder.With(0, "value");
-                        }
+                       } else {
+                           return builder.With(0, "value");
+                       }
                     })
                     .Do([&](TExprNodeReplaceBuilder& builder) -> TExprNodeReplaceBuilder& {
                         return hasParent ? builder.With(1, "parent") : builder;
@@ -314,7 +254,9 @@ TExprNode::TPtr ApplyDistinctForInitLambda(TExprNode::TPtr initLambda, const TSt
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
+    // clang-format off
     return ctx.Builder(initLambda->Pos())
         .Lambda()
             .Param("row")
@@ -330,6 +272,7 @@ TExprNode::TPtr ApplyDistinctForInitLambda(TExprNode::TPtr initLambda, const TSt
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
 
 TExprNode::TPtr ApplyDistinctForUpdateLambda(TExprNode::TPtr updateLambda, const TStringBuf& distinctKey, const TTypeAnnotationNode& distinctKeyType, const TTypeAnnotationNode& distinctKeyOrigType, TExprContext& ctx) {
@@ -339,6 +282,7 @@ TExprNode::TPtr ApplyDistinctForUpdateLambda(TExprNode::TPtr updateLambda, const
     auto expandedDistinctKeyType = ExpandType(updateLambda->Pos(), distinctKeyType, ctx);
     auto expandedDistinctKeyOrigType = ExpandType(updateLambda->Pos(), distinctKeyOrigType, ctx);
 
+    // clang-format off
     auto setAddValueUdf = ctx.Builder(updateLambda->Pos())
         .Callable("Udf")
             .Atom(0, "Set.AddValue")
@@ -350,7 +294,9 @@ TExprNode::TPtr ApplyDistinctForUpdateLambda(TExprNode::TPtr updateLambda, const
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
+    // clang-format off
     auto setWasChangedUdf = ctx.Builder(updateLambda->Pos())
         .Callable("Udf")
             .Atom(0, "Set.WasChanged")
@@ -362,7 +308,9 @@ TExprNode::TPtr ApplyDistinctForUpdateLambda(TExprNode::TPtr updateLambda, const
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
+    // clang-format off
     auto setInsertLambda = ctx.Builder(updateLambda->Pos())
         .Lambda()
             .Param("set")
@@ -381,7 +329,9 @@ TExprNode::TPtr ApplyDistinctForUpdateLambda(TExprNode::TPtr updateLambda, const
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
+    // clang-format off
     auto setWasChangedLambda = ctx.Builder(updateLambda->Pos())
         .Lambda()
             .Param("set")
@@ -398,7 +348,9 @@ TExprNode::TPtr ApplyDistinctForUpdateLambda(TExprNode::TPtr updateLambda, const
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
+    // clang-format off
     updateLambda = ctx.Builder(updateLambda->Pos())
         .Lambda()
             .Param("value")
@@ -465,7 +417,9 @@ TExprNode::TPtr ApplyDistinctForUpdateLambda(TExprNode::TPtr updateLambda, const
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
+    // clang-format off
     return ctx.Builder(updateLambda->Pos())
         .Lambda()
             .Param("row")
@@ -483,9 +437,11 @@ TExprNode::TPtr ApplyDistinctForUpdateLambda(TExprNode::TPtr updateLambda, const
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
 
 TExprNode::TPtr ApplyDistinctForCalculateLambda(TExprNode::TPtr calculateLambda, TExprContext& ctx) {
+    // clang-format off
     return ctx.Builder(calculateLambda->Pos())
         .Lambda()
             .Param("state")
@@ -499,6 +455,7 @@ TExprNode::TPtr ApplyDistinctForCalculateLambda(TExprNode::TPtr calculateLambda,
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
 
 TInputRow FromSettingsNumbers(i64 number) {
@@ -559,7 +516,7 @@ TCalcOverWindowTraits ExtractCalcOverWindowTraits(const TExprNode::TPtr& frames,
             auto& rawTraits = result.RawTraits.find(name)->second;
             rawTraits.Pos = traits->Pos();
 
-            YQL_ENSURE(traits->IsCallable({"WindowTraits","CumeDist"}) || ft == EFrameType::FrameByRows, "Non-canonical frame for window functions");
+            YQL_ENSURE(traits->IsCallable({"WindowTraits", "CumeDist"}) || ft == EFrameType::FrameByRows, "Non-canonical frame for window functions");
             if (traits->IsCallable("WindowTraits")) {
                 result.QueueParams.MaxDataOutpace = Max(result.QueueParams.MaxDataOutpace, frameOutpace);
                 result.QueueParams.MaxDataLag = Max(result.QueueParams.MaxDataLag, frameLag);
@@ -639,7 +596,7 @@ TCalcOverWindowTraits ExtractCalcOverWindowTraits(const TExprNode::TPtr& frames,
                 auto lambda = ReplaceFirstLambdaArgWithCastStruct(*traits->Child(1), *lambdaInputType, ctx);
                 rawTraits.CalculateLambda = ctx.ChangeChild(*traits, 1, std::move(lambda));
             } else {
-                YQL_ENSURE(traits->IsCallable({"RowNumber","CumeDist","NTile"}));
+                YQL_ENSURE(traits->IsCallable({"RowNumber", "CumeDist", "NTile"}));
                 rawTraits.CalculateLambda = traits;
                 rawTraits.OutputType = traits->GetTypeAnn();
                 for (ui32 i = 1; i < traits->ChildrenSize(); ++i) {
@@ -655,19 +612,23 @@ TCalcOverWindowTraits ExtractCalcOverWindowTraits(const TExprNode::TPtr& frames,
 }
 
 TExprNode::TPtr BuildUint64(TPositionHandle pos, ui64 value, TExprContext& ctx) {
+    // clang-format off
     return ctx.Builder(pos)
         .Callable("Uint64")
             .Atom(0, ToString(value))
         .Seal()
         .Build();
+    // clang-format on
 }
 
 TExprNode::TPtr BuildDouble(TPositionHandle pos, double value, TExprContext& ctx) {
+    // clang-format off
     return ctx.Builder(pos)
         .Callable("Double")
             .Atom(0, ToString(value))
         .Seal()
         .Build();
+    // clang-format on
 }
 
 TExprNode::TPtr BuildQueuePeek(TPositionHandle pos,
@@ -676,6 +637,7 @@ TExprNode::TPtr BuildQueuePeek(TPositionHandle pos,
                                const TExprNode::TPtr& dependsOn,
                                TExprContext& ctx)
 {
+    // clang-format off
     return ctx.Builder(pos)
         .Callable("QueuePeek")
             .Add(0, queue)
@@ -685,11 +647,13 @@ TExprNode::TPtr BuildQueuePeek(TPositionHandle pos,
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
 
 TExprNode::TPtr BuildQueueRange(TPositionHandle pos, const TExprNode::TPtr& queue, ui64 begin, ui64 end,
                                 const TExprNode::TPtr& dependsOn, TExprContext& ctx)
 {
+    // clang-format off
     return ctx.Builder(pos)
         .Callable("FlatMap")
             .Callable(0, "QueueRange")
@@ -706,15 +670,17 @@ TExprNode::TPtr BuildQueueRange(TPositionHandle pos, const TExprNode::TPtr& queu
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
 
 TExprNode::TPtr BuildWinFrame(TPositionHandle pos,
-                                 const TExprNode::TPtr& queue,
-                                 THandle handle,
-                                 const TExprNode::TPtr& dependsOn,
-                                 TExprContext& ctx,
-                                 bool isSingleElement)
+                              const TExprNode::TPtr& queue,
+                              THandle handle,
+                              const TExprNode::TPtr& dependsOn,
+                              TExprContext& ctx,
+                              bool isSingleElement)
 {
+    // clang-format off
     auto queueData = ctx.Builder(pos)
         .Callable("WinFrame")
             .Add(0, queue)
@@ -727,8 +693,10 @@ TExprNode::TPtr BuildWinFrame(TPositionHandle pos,
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
     if (!isSingleElement) {
+        // clang-format off
         return ctx.Builder(pos)
                     .Callable("OrderedMap")
                         .Add(0, queueData)
@@ -738,6 +706,7 @@ TExprNode::TPtr BuildWinFrame(TPositionHandle pos,
                         .Seal()
                     .Seal()
                     .Build();
+        // clang-format on
     }
 
     return queueData;
@@ -754,6 +723,7 @@ TWinFramesCollectorBuildResult BuildWinFramesCollector(TPositionHandle pos,
                                                        const TExprNodeCoreWinFrameCollectorParams& params,
                                                        TExprNode::TPtr dependsOn,
                                                        TExprContext& ctx) {
+    // clang-format off
     auto unboundedQueue = ctx.Builder(pos)
         .Callable("QueueCreate")
             .Add(0, itemType)
@@ -764,7 +734,9 @@ TWinFramesCollectorBuildResult BuildWinFramesCollector(TPositionHandle pos,
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
+    // clang-format off
     auto winFramesCollector = ctx.Builder(pos)
         .Callable("WinFramesCollector")
             .Add(0, stream)
@@ -772,17 +744,9 @@ TWinFramesCollectorBuildResult BuildWinFramesCollector(TPositionHandle pos,
             .Add(2, SerializeWindowAggregatorParamsToExpr(params, pos, ctx))
         .Seal()
         .Build();
+    // clang-format on
 
     return {.Queue = std::move(unboundedQueue), .WinFramesCollector = std::move(winFramesCollector)};
-}
-
-TWinFramesCollectorBuildResult BuildWinFramesCollector(TPositionHandle pos,
-                                                       TExprNode::TPtr stream,
-                                                       const TTypeAnnotationNode& itemType,
-                                                       const TExprNodeCoreWinFrameCollectorParams& params,
-                                                       TExprNode::TPtr dependsOn,
-                                                       TExprContext& ctx) {
-    return BuildWinFramesCollector(pos, stream, ExpandType(pos, itemType, ctx), params, dependsOn, ctx);
 }
 
 TExprNode::TPtr BuildQueue(TPositionHandle pos,
@@ -798,6 +762,7 @@ TExprNode::TPtr BuildQueue(TPositionHandle pos,
         size = BuildUint64(pos, queueSize, ctx);
     }
 
+    // clang-format off
     return ctx.Builder(pos)
         .Callable("QueueCreate")
             .Add(0, itemType)
@@ -808,27 +773,31 @@ TExprNode::TPtr BuildQueue(TPositionHandle pos,
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
 
 TExprNode::TPtr BuildQueue(TPositionHandle pos, const TTypeAnnotationNode& itemType, ui64 queueSize, ui64 initSize,
-    const TExprNode::TPtr& dependsOn, TExprContext& ctx)
+                           const TExprNode::TPtr& dependsOn, TExprContext& ctx)
 {
     return BuildQueue(pos, ExpandType(pos, itemType, ctx), queueSize, initSize, dependsOn, ctx);
 }
 
 TExprNode::TPtr CoalesceQueueOutput(TPositionHandle pos, const TExprNode::TPtr& output, bool rawOutputIsOptional,
-    const TExprNode::TPtr& defaultValue, TExprContext& ctx)
+                                    const TExprNode::TPtr& defaultValue, TExprContext& ctx)
 {
     // Output has type Optional<RawOutputType>.
     if (!rawOutputIsOptional) {
+        // clang-format off
         return ctx.Builder(pos)
             .Callable("Coalesce")
                 .Add(0, output)
                 .Add(1, defaultValue)
             .Seal()
             .Build();
+        // clang-format on
     }
 
+    // clang-format off
     return ctx.Builder(pos)
         .Callable("IfPresent")
             .Add(0, output)
@@ -842,23 +811,27 @@ TExprNode::TPtr CoalesceQueueOutput(TPositionHandle pos, const TExprNode::TPtr& 
             .Add(2, defaultValue)
         .Seal()
         .Build();
+    // clang-format on
 }
 
 TExprNode::TPtr WrapWithWinContext(const TExprNode::TPtr& input, TExprContext& ctx) {
     if (HasContextFuncs(*input)) {
+        // clang-format off
         return ctx.Builder(input->Pos())
             .Callable("WithContext")
                 .Add(0, input)
                 .Atom(1, "WinAgg", TNodeFlags::Default)
             .Seal()
             .Build();
+        // clang-format on
     }
     return input;
 }
 
 TExprNode::TPtr BuildInitLambdaForChain1Map(TPositionHandle pos, const TExprNode::TPtr& initStateLambda,
-    const TExprNode::TPtr& calculateLambda, TExprContext& ctx)
+                                            const TExprNode::TPtr& calculateLambda, TExprContext& ctx)
 {
+    // clang-format off
     return ctx.Builder(pos)
         .Lambda()
             .Param("row")
@@ -891,12 +864,14 @@ TExprNode::TPtr BuildInitLambdaForChain1Map(TPositionHandle pos, const TExprNode
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
 
 TExprNode::TPtr Unwrap(TPositionHandle pos, TExprNode::TPtr output, TExprNode::TPtr calculate, TExprNode::TPtr originalInit, TExprNode::TPtr rowArg, TExprContext& ctx) {
     // Output is always non-empty optional in this case
     // we do IfPresent with some fake output value to remove optional
     // this will have exactly the same result as Unwrap(output).
+    // clang-format off
     return ctx.Builder(pos)
         .Callable("IfPresent")
             .Add(0, output)
@@ -913,11 +888,13 @@ TExprNode::TPtr Unwrap(TPositionHandle pos, TExprNode::TPtr output, TExprNode::T
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
 
 TExprNode::TPtr BuildUpdateLambdaForChain1Map(TPositionHandle pos, const TExprNode::TPtr& updateStateLambda,
-    const TExprNode::TPtr& calculateLambda, TExprContext& ctx)
+                                              const TExprNode::TPtr& calculateLambda, TExprContext& ctx)
 {
+    // clang-format off
     return ctx.Builder(pos)
         .Lambda()
             .Param("row")
@@ -954,6 +931,7 @@ TExprNode::TPtr BuildUpdateLambdaForChain1Map(TPositionHandle pos, const TExprNo
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
 
 TExprNode::TPtr ExtractShiftNonEmpty(TPositionHandle pos,
@@ -962,6 +940,7 @@ TExprNode::TPtr ExtractShiftNonEmpty(TPositionHandle pos,
                                      const TStringBuf name,
                                      THandle handle,
                                      TExprContext& ctx) {
+    // clang-format off
     return ctx.Builder(pos)
             .Callable("Member")
                 .Callable(0, "Unwrap")
@@ -970,14 +949,15 @@ TExprNode::TPtr ExtractShiftNonEmpty(TPositionHandle pos,
                 .Atom(1, name)
             .Seal()
             .Build();
+    // clang-format on
 }
-class TChain1MapTraits : public TThrRefBase, public TNonCopyable {
+class TChain1MapTraits: public TThrRefBase, public TNonCopyable {
 public:
     using TPtr = TIntrusivePtr<TChain1MapTraits>;
 
     TChain1MapTraits(TStringBuf name, TPositionHandle pos)
-      : Name_(name)
-      , Pos_(pos)
+        : Name_(name)
+        , Pos_(pos)
     {
     }
 
@@ -1013,26 +993,27 @@ public:
         return {};
     }
 
-
     ~TChain1MapTraits() override = default;
+
 private:
     const TStringBuf Name_;
     const TPositionHandle Pos_;
 };
 
-class TChain1MapTraitsLagLead : public TChain1MapTraits {
+class TChain1MapTraitsLagLead: public TChain1MapTraits {
 public:
     using TQueueParam = std::variant<ui64, THandle>;
 
     TChain1MapTraitsLagLead(TStringBuf name, const TRawTrait& raw, TMaybe<TQueueParam> queueOffset)
         : TChain1MapTraits(name, raw.Pos)
-        , QueueOffset_(queueOffset)
+        , QueueOffset_(std::move(queueOffset))
         , LeadLagLambda_(raw.CalculateLambda)
     {
     }
 
     // Lambda(row) -> AsTuple(output, state)
     TExprNode::TPtr BuildInitLambda(const TExprNode::TPtr& dataQueue, TExprContext& ctx) const override {
+        // clang-format off
         return ctx.Builder(GetPos())
             .Lambda()
                 .Param("row")
@@ -1045,10 +1026,12 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
     // Lambda(row, state) -> AsTuple(output, state)
     TExprNode::TPtr BuildUpdateLambda(const TExprNode::TPtr& dataQueue, TExprContext& ctx) const override {
+        // clang-format off
         return ctx.Builder(GetPos())
             .Lambda()
                 .Param("row")
@@ -1061,6 +1044,7 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
 private:
@@ -1073,6 +1057,7 @@ private:
 
         auto rowArg = ctx.NewArgument(GetPos(), "row");
 
+        // clang-format off
         auto body = ctx.Builder(GetPos())
             .Callable("IfPresent")
                 .Add(0, GetSingleElement(dataQueue, rowArg, ctx))
@@ -1081,6 +1066,7 @@ private:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
 
         return ctx.NewLambda(GetPos(), ctx.NewArguments(GetPos(), {rowArg}), std::move(body));
     }
@@ -1097,7 +1083,7 @@ private:
     const TExprNode::TPtr LeadLagLambda_;
 };
 
-class TChain1MapTraitsRowNumber : public TChain1MapTraits {
+class TChain1MapTraitsRowNumber: public TChain1MapTraits {
 public:
     TChain1MapTraitsRowNumber(TStringBuf name, const TRawTrait& raw)
         : TChain1MapTraits(name, raw.Pos)
@@ -1107,6 +1093,7 @@ public:
     // Lambda(row) -> AsTuple(output, state)
     TExprNode::TPtr BuildInitLambda(const TExprNode::TPtr& dataQueue, TExprContext& ctx) const override {
         Y_UNUSED(dataQueue);
+        // clang-format off
         return ctx.Builder(GetPos())
             .Lambda()
                 .Param("row")
@@ -1116,11 +1103,13 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
     // Lambda(row, state) -> AsTuple(output, state)
     TExprNode::TPtr BuildUpdateLambda(const TExprNode::TPtr& dataQueue, TExprContext& ctx) const override {
         Y_UNUSED(dataQueue);
+        // clang-format off
         return ctx.Builder(GetPos())
             .Lambda()
                 .Param("row")
@@ -1135,21 +1124,23 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 };
 
-class TChain1MapTraitsCumeDist : public TChain1MapTraits {
+class TChain1MapTraitsCumeDist: public TChain1MapTraits {
 public:
-    TChain1MapTraitsCumeDist(TStringBuf name, const TRawTrait& raw, TMaybe<THandle> handle, const TString& partitionRowsColumn)
+    TChain1MapTraitsCumeDist(TStringBuf name, const TRawTrait& raw, TMaybe<THandle> handle, TString partitionRowsColumn)
         : TChain1MapTraits(name, raw.Pos)
-        , PartitionRowsColumn_(partitionRowsColumn)
-        , Handle_(handle)
+        , PartitionRowsColumn_(std::move(partitionRowsColumn))
+        , Handle_(std::move(handle))
     {
     }
 
     // Lambda(row) -> AsTuple(output, state)
     TExprNode::TPtr BuildInitLambda(const TExprNode::TPtr& dataQueue, TExprContext& ctx) const override {
         Y_UNUSED(dataQueue);
+        // clang-format off
         return ctx.Builder(GetPos())
             .Lambda()
                 .Param("row")
@@ -1165,11 +1156,13 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
     // Lambda(row, state) -> AsTuple(output, state)
     TExprNode::TPtr BuildUpdateLambda(const TExprNode::TPtr& dataQueue, TExprContext& ctx) const override {
         Y_UNUSED(dataQueue);
+        // clang-format off
         return ctx.Builder(GetPos())
             .Lambda()
                 .Param("row")
@@ -1193,6 +1186,7 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
     TExprNode::TPtr ExtractShiftedOutput(const TExprNode::TPtr& queue,
@@ -1209,11 +1203,11 @@ private:
     TMaybe<THandle> Handle_;
 };
 
-class TChain1MapTraitsNTile : public TChain1MapTraits {
+class TChain1MapTraitsNTile: public TChain1MapTraits {
 public:
-    TChain1MapTraitsNTile(TStringBuf name, const TRawTrait& raw, const TString& partitionRowsColumn)
+    TChain1MapTraitsNTile(TStringBuf name, const TRawTrait& raw, TString partitionRowsColumn)
         : TChain1MapTraits(name, raw.Pos)
-        , PartitionRowsColumn_(partitionRowsColumn)
+        , PartitionRowsColumn_(std::move(partitionRowsColumn))
     {
         YQL_ENSURE(raw.Params.size() == 1);
         Param_ = raw.Params[0];
@@ -1222,6 +1216,7 @@ public:
     // Lambda(row) -> AsTuple(output, state)
     TExprNode::TPtr BuildInitLambda(const TExprNode::TPtr& dataQueue, TExprContext& ctx) const override {
         Y_UNUSED(dataQueue);
+        // clang-format off
         return ctx.Builder(GetPos())
             .Lambda()
                 .Param("row")
@@ -1231,11 +1226,13 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
     // Lambda(row, state) -> AsTuple(output, state)
     TExprNode::TPtr BuildUpdateLambda(const TExprNode::TPtr& dataQueue, TExprContext& ctx) const override {
         Y_UNUSED(dataQueue);
+        // clang-format off
         return ctx.Builder(GetPos())
             .Lambda()
                 .Param("row")
@@ -1264,6 +1261,7 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
 private:
@@ -1271,7 +1269,7 @@ private:
     TExprNode::TPtr Param_;
 };
 
-class TChain1MapTraitsRankBase : public TChain1MapTraits {
+class TChain1MapTraitsRankBase: public TChain1MapTraits {
 public:
     TChain1MapTraitsRankBase(TStringBuf name, const TRawTrait& raw)
         : TChain1MapTraits(name, raw.Pos)
@@ -1282,6 +1280,7 @@ public:
     }
 
     virtual TExprNode::TPtr BuildCalculateLambda(TExprContext& ctx) const {
+        // clang-format off
         return ctx.Builder(GetPos())
             .Lambda()
                 .Param("state")
@@ -1291,12 +1290,12 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
     // Lambda(row) -> AsTuple(output, state)
     TExprNode::TPtr BuildInitLambda(const TExprNode::TPtr& dataQueue, TExprContext& ctx) const final {
         Y_UNUSED(dataQueue);
-
 
         auto initKeyLambda = BuildRawInitLambda(ctx);
         if (!Ansi_ && KeyType_->GetKind() == ETypeAnnotationKind::Optional) {
@@ -1304,6 +1303,7 @@ public:
             initKeyLambda = BuildOptKeyInitLambda(initKeyLambda, stateType, ctx);
         }
 
+        // clang-format off
         auto initRowLambda = ctx.Builder(GetPos())
             .Lambda()
                 .Param("row")
@@ -1316,6 +1316,7 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
 
         return BuildInitLambdaForChain1Map(GetPos(), initRowLambda, BuildCalculateLambda(ctx), ctx);
     }
@@ -1329,6 +1330,7 @@ public:
 
         if (!Ansi_ && KeyType_->GetKind() == ETypeAnnotationKind::Optional) {
             auto stateType = GetStateType(KeyType_->Cast<TOptionalExprType>()->GetItemType(), ctx);
+            // clang-format off
             updateKeyLambda = ctx.Builder(GetPos())
                 .Lambda()
                     .Param("key")
@@ -1359,8 +1361,10 @@ public:
                     .Seal()
                 .Seal()
                 .Build();
+            // clang-format on
         }
 
+        // clang-format off
         auto updateRowLambda = ctx.Builder(GetPos())
             .Lambda()
                 .Param("row")
@@ -1375,6 +1379,7 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
 
         return BuildUpdateLambdaForChain1Map(GetPos(), updateRowLambda, BuildCalculateLambda(ctx), ctx);
     }
@@ -1385,9 +1390,9 @@ public:
 
 private:
     TExprNode::TPtr BuildOptKeyInitLambda(const TExprNode::TPtr& rawInitKeyLambda,
-        const TTypeAnnotationNode* stateType, TExprContext& ctx) const
-    {
+                                          const TTypeAnnotationNode* stateType, TExprContext& ctx) const {
         auto optStateType = ctx.MakeType<TOptionalExprType>(stateType);
+        // clang-format off
         return ctx.Builder(GetPos())
             .Lambda()
                 .Param("key")
@@ -1407,6 +1412,7 @@ private:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
     const TExprNode::TPtr ExtractForCompareLambda_;
@@ -1414,7 +1420,7 @@ private:
     const TTypeAnnotationNode* const KeyType_;
 };
 
-class TChain1MapTraitsRank : public TChain1MapTraitsRankBase {
+class TChain1MapTraitsRank: public TChain1MapTraitsRankBase {
 public:
     TChain1MapTraitsRank(TStringBuf name, const TRawTrait& raw)
         : TChain1MapTraitsRankBase(name, raw)
@@ -1423,6 +1429,7 @@ public:
 
     TExprNode::TPtr BuildRawInitLambda(TExprContext& ctx) const final {
         auto one = BuildUint64(GetPos(), 1, ctx);
+        // clang-format off
         return ctx.Builder(GetPos())
             .Lambda()
                 .Param("key")
@@ -1433,9 +1440,11 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
     TExprNode::TPtr BuildRawUpdateLambda(bool useAggrEquals, TExprContext& ctx) const final {
+        // clang-format off
         return ctx.Builder(GetPos())
             .Lambda()
                 .Param("key")
@@ -1470,26 +1479,27 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
     const TTypeAnnotationNode* GetStateType(const TTypeAnnotationNode* keyType, TExprContext& ctx) const final {
         return ctx.MakeType<TTupleExprType>(TTypeAnnotationNode::TListType{
             ctx.MakeType<TDataExprType>(EDataSlot::Uint64),
             ctx.MakeType<TDataExprType>(EDataSlot::Uint64),
-            keyType
-        });
+            keyType});
     }
 };
 
-class TChain1MapTraitsPercentRank : public TChain1MapTraitsRank {
+class TChain1MapTraitsPercentRank: public TChain1MapTraitsRank {
 public:
-    TChain1MapTraitsPercentRank(TStringBuf name, const TRawTrait& raw, const TString& partitionRowsColumn)
+    TChain1MapTraitsPercentRank(TStringBuf name, const TRawTrait& raw, TString partitionRowsColumn)
         : TChain1MapTraitsRank(name, raw)
-        , PartitionRowsColumn_(partitionRowsColumn)
+        , PartitionRowsColumn_(std::move(partitionRowsColumn))
     {
     }
 
-  TExprNode::TPtr BuildCalculateLambda(TExprContext& ctx) const override {
+    TExprNode::TPtr BuildCalculateLambda(TExprContext& ctx) const override {
+        // clang-format off
         return ctx.Builder(GetPos())
             .Lambda()
                 .Param("state")
@@ -1513,13 +1523,14 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
 private:
     const TString PartitionRowsColumn_;
 };
 
-class TChain1MapTraitsDenseRank : public TChain1MapTraitsRankBase {
+class TChain1MapTraitsDenseRank: public TChain1MapTraitsRankBase {
 public:
     TChain1MapTraitsDenseRank(TStringBuf name, const TRawTrait& raw)
         : TChain1MapTraitsRankBase(name, raw)
@@ -1527,6 +1538,7 @@ public:
     }
 
     TExprNode::TPtr BuildRawInitLambda(TExprContext& ctx) const final {
+        // clang-format off
         return ctx.Builder(GetPos())
             .Lambda()
                 .Param("key")
@@ -1536,9 +1548,11 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
     TExprNode::TPtr BuildRawUpdateLambda(bool useAggrEquals, TExprContext& ctx) const final {
+        // clang-format off
         return ctx.Builder(GetPos())
             .Lambda()
                 .Param("key")
@@ -1567,17 +1581,17 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
     const TTypeAnnotationNode* GetStateType(const TTypeAnnotationNode* keyType, TExprContext& ctx) const final {
         return ctx.MakeType<TTupleExprType>(TTypeAnnotationNode::TListType{
             ctx.MakeType<TDataExprType>(EDataSlot::Uint64),
-            keyType
-        });
+            keyType});
     }
 };
 
-class TChain1MapTraitsStateBase : public TChain1MapTraits {
+class TChain1MapTraitsStateBase: public TChain1MapTraits {
 public:
     TChain1MapTraitsStateBase(TStringBuf name, const TRawTrait& raw)
         : TChain1MapTraits(name, raw.Pos)
@@ -1619,7 +1633,7 @@ private:
     const TExprNode::TPtr DefaultValue_;
 };
 
-class TChain1MapTraitsCurrentOrLagging : public TChain1MapTraitsStateBase {
+class TChain1MapTraitsCurrentOrLagging: public TChain1MapTraitsStateBase {
 public:
     TChain1MapTraitsCurrentOrLagging(TStringBuf name, const TRawTrait& raw, TMaybe<ui64> lagQueueIndex)
         : TChain1MapTraitsStateBase(name, raw)
@@ -1641,13 +1655,13 @@ public:
     }
 
     TExprNode::TPtr ExtractLaggingOutput(const TExprNode::TPtr& lagQueue,
-        const TExprNode::TPtr& dependsOn, TExprContext& ctx) const override
-    {
+                                         const TExprNode::TPtr& dependsOn, TExprContext& ctx) const override {
         if (!LaggingQueueIndex_.Defined()) {
             return {};
         }
 
         YQL_ENSURE(!FrameNeverEmpty_);
+        // clang-format off
         auto output = ctx.Builder(GetPos())
             .Callable("Map")
                 .Add(0, BuildQueuePeek(GetPos(), lagQueue, *LaggingQueueIndex_, dependsOn, ctx))
@@ -1660,6 +1674,7 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
         return CoalesceQueueOutput(GetPos(), output, OutputIsOptional_, GetDefaultValue(), ctx);
     }
 
@@ -1668,7 +1683,7 @@ private:
     const bool OutputIsOptional_;
 };
 
-class TChain1MapTraitsLeading : public TChain1MapTraitsStateBase {
+class TChain1MapTraitsLeading: public TChain1MapTraitsStateBase {
 public:
     TChain1MapTraitsLeading(TStringBuf name, const TRawTrait& raw, ui64 currentRowIndex, ui64 lastRowIndex)
         : TChain1MapTraitsStateBase(name, raw)
@@ -1685,6 +1700,7 @@ public:
         auto calculate = GetCalculateLambda();
 
         auto rowArg = ctx.NewArgument(GetPos(), "row");
+        // clang-format off
         auto state = ctx.Builder(GetPos())
             .Callable("Fold")
                 .Add(0, BuildQueueRange(GetPos(), dataQueue, QueueBegin_, QueueEnd_, rowArg, ctx))
@@ -1694,9 +1710,9 @@ public:
                 .Add(2, ctx.DeepCopyLambda(*originalUpdate))
             .Seal()
             .Build();
+        // clang-format on
 
-        state = WrapWithWinContext(state, ctx);
-
+        // clang-format off
         auto initBody = ctx.Builder(GetPos())
             .List()
                 .Apply(0, calculate)
@@ -1707,6 +1723,7 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
 
         return ctx.NewLambda(GetPos(), ctx.NewArguments(GetPos(), {rowArg}), std::move(initBody));
     }
@@ -1721,6 +1738,7 @@ public:
         auto rowArg = ctx.NewArgument(GetPos(), "row");
         auto stateArg = ctx.NewArgument(GetPos(), "state");
 
+        // clang-format off
         auto state = ctx.Builder(GetPos())
             .Callable("Fold")
                 .Add(0, BuildQueueRange(GetPos(), dataQueue, QueueBegin_, QueueEnd_, rowArg, ctx))
@@ -1731,9 +1749,9 @@ public:
                 .Add(2, ctx.DeepCopyLambda(*originalUpdate))
             .Seal()
             .Build();
+        // clang-format on
 
-        state = WrapWithWinContext(state, ctx);
-
+        // clang-format off
         auto updateBody = ctx.Builder(GetPos())
             .List()
                 .Apply(0, calculate)
@@ -1745,6 +1763,7 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
 
         return ctx.NewLambda(GetPos(), ctx.NewArguments(GetPos(), {rowArg, stateArg}), std::move(updateBody));
     }
@@ -1754,7 +1773,7 @@ private:
     const ui64 QueueEnd_;
 };
 
-class TChain1MapTraitsFull : public TChain1MapTraitsStateBase {
+class TChain1MapTraitsFull: public TChain1MapTraitsStateBase {
 public:
     using TQueueParam = std::variant<ui64, THandle>;
 
@@ -1772,6 +1791,7 @@ public:
         auto calculate = GetCalculateLambda();
 
         auto rowArg = ctx.NewArgument(GetPos(), "row");
+        // clang-format off
         auto state = ctx.Builder(GetPos())
             .Callable("Fold")
                 .Add(0, BuildQueueRange(dataQueue, rowArg, ctx))
@@ -1781,9 +1801,9 @@ public:
                 .Add(2, ctx.DeepCopyLambda(*originalUpdate))
             .Seal()
             .Build();
+        // clang-format on
 
-        state = WrapWithWinContext(state, ctx);
-
+        // clang-format off
         auto initBody = ctx.Builder(GetPos())
             .List()
                 .Apply(0, calculate)
@@ -1794,6 +1814,7 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
 
         return ctx.NewLambda(GetPos(), ctx.NewArguments(GetPos(), {rowArg}), std::move(initBody));
     }
@@ -1801,6 +1822,7 @@ public:
     // Lambda(row, state) -> AsTuple(output, state)
     TExprNode::TPtr BuildUpdateLambda(const TExprNode::TPtr& dataQueue, TExprContext& ctx) const override {
         Y_UNUSED(dataQueue);
+        // clang-format off
         return ctx.Builder(GetPos())
             .Lambda()
                 .Param("row")
@@ -1811,6 +1833,7 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
 private:
@@ -1820,23 +1843,25 @@ private:
         if (std::holds_alternative<ui64>(QueueParam_)) {
             return ::NYql::BuildQueueRange(GetPos(), queue, std::get<ui64>(QueueParam_), Max<ui64>(), dependsOn, ctx);
         } else {
+            // clang-format off
             return ctx.Builder(GetPos())
                 .Callable("ListSkip")
                     .Add(0, ::NYql::BuildWinFrame(GetPos(), queue, std::get<THandle>(QueueParam_), dependsOn, ctx, /*isSingleElement=*/false))
                     .Add(1, BuildUint64(GetPos(), 1, ctx))
                 .Seal()
                 .Build();
+            // clang-format on
         }
     }
 
     const TQueueParam QueueParam_;
 };
 
-class TChain1MapTraitsIncremental : public TChain1MapTraitsStateBase {
+class TChain1MapTraitsIncremental: public TChain1MapTraitsStateBase {
 public:
     TChain1MapTraitsIncremental(TStringBuf name, const TRawTrait& raw, TMaybe<THandle> handle)
         : TChain1MapTraitsStateBase(name, raw)
-        , Handle_(handle)
+        , Handle_(std::move(handle))
         , OutputIsOptional_(raw.OutputType->IsOptionalOrNull())
     {
     }
@@ -1855,8 +1880,7 @@ public:
 
     TExprNode::TPtr ExtractShiftedOutput(const TExprNode::TPtr& queue,
                                          const TExprNode::TPtr& dependsOn,
-                                         TExprContext& ctx) const override
-    {
+                                         TExprContext& ctx) const override {
         if (!Handle_.Defined()) {
             return {};
         }
@@ -1865,6 +1889,7 @@ public:
             return ExtractShiftNonEmpty(GetPos(), queue, dependsOn, GetName(), *Handle_, ctx);
         }
 
+        // clang-format off
         auto output = ctx.Builder(GetPos())
             .Callable("Map")
                 .Add(0, ::NYql::BuildWinFrame(GetPos(), queue, *Handle_, dependsOn, ctx, /*isSingleElement=*/true))
@@ -1877,6 +1902,7 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
         return CoalesceQueueOutput(GetPos(), output, OutputIsOptional_, GetDefaultValue(), ctx);
     }
 
@@ -1885,7 +1911,7 @@ private:
     const bool OutputIsOptional_;
 };
 
-class TChain1MapTraitsGeneric : public TChain1MapTraitsStateBase {
+class TChain1MapTraitsGeneric: public TChain1MapTraitsStateBase {
 public:
     struct TFixedQueueRange {
         ui64 QueueBegin;
@@ -1904,6 +1930,7 @@ public:
     // Lambda(row) -> AsTuple(output, state)
     TExprNode::TPtr BuildInitLambda(const TExprNode::TPtr& dataQueue, TExprContext& ctx) const override {
         auto rowArg = ctx.NewArgument(GetPos(), "row");
+        // clang-format off
         auto body = ctx.Builder(GetPos())
             .List()
                 .Add(0, BuildFinalOutput(rowArg, dataQueue, ctx))
@@ -1911,6 +1938,7 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
         return ctx.NewLambda(GetPos(), ctx.NewArguments(GetPos(), {rowArg}), std::move(body));
     }
 
@@ -1918,12 +1946,14 @@ public:
     TExprNode::TPtr BuildUpdateLambda(const TExprNode::TPtr& dataQueue, TExprContext& ctx) const override {
         auto rowArg = ctx.NewArgument(GetPos(), "row");
         auto stateArg = ctx.NewArgument(GetPos(), "state");
+        // clang-format off
         auto body = ctx.Builder(GetPos())
             .List()
                 .Add(0, BuildFinalOutput(rowArg, dataQueue, ctx))
                 .Add(1, stateArg)
             .Seal()
             .Build();
+        // clang-format on
         return ctx.NewLambda(GetPos(), ctx.NewArguments(GetPos(), {rowArg, stateArg}), std::move(body));
     }
 
@@ -1946,6 +1976,7 @@ private:
         auto originalUpdate = GetUpdateLambda();
         auto calculate = GetCalculateLambda();
 
+        // clang-format off
         auto fold1 = ctx.Builder(GetPos())
             .Callable("Fold1")
                 .Add(0, BuildQueueRange(GetPos(), dataQueue, rowArg, ctx))
@@ -1953,15 +1984,16 @@ private:
                 .Add(2, ctx.DeepCopyLambda(*originalUpdate))
             .Seal()
             .Build();
+        // clang-format on
 
-        fold1 = WrapWithWinContext(fold1, ctx);
-
+        // clang-format off
         auto output = ctx.Builder(GetPos())
             .Callable("Map")
                 .Add(0, fold1)
                 .Add(1, ctx.DeepCopyLambda(*calculate))
             .Seal()
             .Build();
+        // clang-format on
 
         if (FrameNeverEmpty_) {
             return Unwrap(GetPos(), /*output=*/output, /*calculate=*/calculate, /*originalInit=*/originalInit, /*rowArg=*/rowArg, ctx);
@@ -1974,7 +2006,7 @@ private:
     const bool OutputIsOptional_;
 };
 
-class TChain1MapTraitsEmpty : public TChain1MapTraitsStateBase {
+class TChain1MapTraitsEmpty: public TChain1MapTraitsStateBase {
 public:
     TChain1MapTraitsEmpty(TStringBuf name, const TRawTrait& raw)
         : TChain1MapTraitsStateBase(name, raw)
@@ -1985,6 +2017,7 @@ public:
     // Lambda(row) -> AsTuple(output, state)
     TExprNode::TPtr BuildInitLambda(const TExprNode::TPtr& dataQueue, TExprContext& ctx) const override {
         Y_UNUSED(dataQueue);
+        // clang-format off
         return ctx.Builder(GetPos())
             .Lambda()
                 .Param("row")
@@ -1995,11 +2028,13 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
     // Lambda(row, state) -> AsTuple(output, state)
     TExprNode::TPtr BuildUpdateLambda(const TExprNode::TPtr& dataQueue, TExprContext& ctx) const override {
         Y_UNUSED(dataQueue);
+        // clang-format off
         return ctx.Builder(GetPos())
             .Lambda()
                 .Param("row")
@@ -2010,11 +2045,12 @@ public:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
 private:
     TExprNode::TPtr BuildFinalOutput(TExprContext& ctx) const {
-        const auto defaultValue = GetDefaultValue();
+        auto defaultValue = GetDefaultValue();
         YQL_ENSURE(!FrameNeverEmpty_);
 
         if (defaultValue->IsCallable("Null")) {
@@ -2023,11 +2059,13 @@ private:
                 resultingType = ctx.MakeType<TOptionalExprType>(resultingType);
             }
 
+            // clang-format off
             return ctx.Builder(GetPos())
                 .Callable("Nothing")
                     .Add(0, ExpandType(GetPos(), *resultingType, ctx))
                 .Seal()
                 .Build();
+            // clang-format on
         }
         return defaultValue;
     }
@@ -2045,8 +2083,8 @@ struct TQueueParams {
 
 TChain1MapTraits::TPtr ProcessRowFrameAggregateTraitNewPipeline(const TRawTrait& trait,
                                                                 TStringBuf name,
-                                                                TExprNodeCoreWinFrameCollectorBounds& bounds,
-                                                                TExprNodeCoreWinFrameCollectorBounds& incrementalBounds) {
+                                                                TRangeFrameCollectorBounds& bounds,
+                                                                TRangeFrameCollectorBounds& incrementalBounds) {
     switch (GetFrameTypeNew(trait.FrameSettings)) {
         case EFrameBoundsNewType::INCREMENTAL: {
             auto last = trait.FrameSettings.GetRowFrame().second;
@@ -2056,7 +2094,6 @@ TChain1MapTraits::TPtr ProcessRowFrameAggregateTraitNewPipeline(const TRawTrait&
                     return TMaybe<THandle>();
                 }
                 return incrementalBounds.AddRowIncremental(FromSettingsNumbers(*last));
-
             };
             TMaybe<THandle> handle = getIncrementalHandle();
             return new TChain1MapTraitsIncremental(name, trait, handle);
@@ -2080,14 +2117,16 @@ TChain1MapTraits::TPtr ProcessRowFrameAggregateTraitNewPipeline(const TRawTrait&
 
 TChain1MapTraits::TPtr ProcessRangeFrameAggregateTraitNewPipeline(const TRawTrait& trait,
                                                                   TStringBuf name,
-                                                                  TExprNodeCoreWinFrameCollectorBounds& bounds,
-                                                                  TExprNodeCoreWinFrameCollectorBounds& incrementalBounds) {
+                                                                  TRangeFrameCollectorBounds& bounds,
+                                                                  TRangeFrameCollectorBounds& incrementalBounds,
+                                                                  TExpandContext& expandContext) {
     switch (GetFrameTypeNew(trait.FrameSettings)) {
         case EFrameBoundsNewType::INCREMENTAL: {
             auto last = trait.FrameSettings.GetRangeFrame().GetLast();
             MKQL_ENSURE(!last.IsInf(), "Last offset required.");
             auto getIncrementalHandle = [&]() -> TMaybe<THandle> {
-                return incrementalBounds.AddRangeIncremental(last);
+                const auto& sortedColumnNames = expandContext.SortedColumnPusher.GetRangeSortedColumnNames(trait.FrameSettings.GetRangeFrame());
+                return incrementalBounds.AddRangeIncremental(last, sortedColumnNames.second);
             };
             TMaybe<THandle> handle = getIncrementalHandle();
             return new TChain1MapTraitsIncremental(name, trait, handle);
@@ -2101,7 +2140,8 @@ TChain1MapTraits::TPtr ProcessRangeFrameAggregateTraitNewPipeline(const TRawTrai
             auto first = trait.FrameSettings.GetRangeFrame().GetFirst();
             auto last = trait.FrameSettings.GetRangeFrame().GetLast();
             YQL_ENSURE(!first.IsInf(), "First offset must be defined.");
-            auto handle = bounds.AddRange({first, last});
+            auto handle = bounds.AddRange({first, last},
+                                          expandContext.SortedColumnPusher.GetRangeSortedColumnNames(trait.FrameSettings.GetRangeFrame()));
             return new TChain1MapTraitsGeneric(name, trait, handle);
         }
         case EFrameBoundsNewType::EMPTY: {
@@ -2143,7 +2183,7 @@ TChain1MapTraits::TPtr ProcessRowFrameAggregateTraitOldPipeline(TQueueParams& qu
             YQL_ENSURE(first.Defined());
             ui64 beginIndex = currentRowIndex + *first;
             ui64 endIndex = last.Defined() ? (currentRowIndex + *last + 1) : Max<ui64>();
-            return new TChain1MapTraitsGeneric(name, trait, TChain1MapTraitsGeneric::TFixedQueueRange{beginIndex, endIndex});
+            return new TChain1MapTraitsGeneric(name, trait, TChain1MapTraitsGeneric::TFixedQueueRange{.QueueBegin = beginIndex, .QueueEnd = endIndex});
         }
         case EFrameBoundsType::EMPTY: {
             return new TChain1MapTraitsEmpty(name, trait);
@@ -2153,7 +2193,7 @@ TChain1MapTraits::TPtr ProcessRowFrameAggregateTraitOldPipeline(TQueueParams& qu
 
 TChain1MapTraits::TPtr ProcessLeadLag(const TRawTrait& trait,
                                       TStringBuf name,
-                                      TExprNodeCoreWinFrameCollectorBounds& bounds,
+                                      TRangeFrameCollectorBounds& bounds,
                                       ui64 currentRowIndex,
                                       TTypeAnnotationContext& types) {
     YQL_ENSURE(!trait.UpdateLambda);
@@ -2177,7 +2217,8 @@ TChain1MapTraits::TPtr ProcessLeadLag(const TRawTrait& trait,
 TChain1MapTraits::TPtr ProcessPartitionBaseTraits(const TRawTrait& trait,
                                                   TStringBuf name,
                                                   const TMaybe<TString>& partitionRowsColumn,
-                                                  TExprNodeCoreWinFrameCollectorBounds* incrementalBounds) {
+                                                  TRangeFrameCollectorBounds* incrementalBounds,
+                                                  TExpandContext& expandContext) {
     YQL_ENSURE(!trait.UpdateLambda);
     YQL_ENSURE(!trait.DefaultValue);
 
@@ -2189,7 +2230,8 @@ TChain1MapTraits::TPtr ProcessPartitionBaseTraits(const TRawTrait& trait,
             return {};
         }
         YQL_ENSURE(trait.FrameSettings.IsLeftInf() && trait.FrameSettings.IsRightCurrent());
-        return incrementalBounds->AddRangeIncremental(trait.FrameSettings.GetRangeFrame().GetLast());
+        return incrementalBounds->AddRangeIncremental(trait.FrameSettings.GetRangeFrame().GetLast(),
+                                                      expandContext.SortedColumnPusher.GetRangeSortedColumnNames(trait.FrameSettings.GetRangeFrame()).second);
     };
 
     if (trait.CalculateLambda->IsCallable("RowNumber")) {
@@ -2211,31 +2253,31 @@ TChain1MapTraits::TPtr ProcessPartitionBaseTraits(const TRawTrait& trait,
 
 TChain1MapTraits::TPtr ProcessFrameIndependedTraits(const TRawTrait& trait,
                                                     TStringBuf name,
-                                                    TExprNodeCoreWinFrameCollectorBounds& bounds,
-                                                    TExprNodeCoreWinFrameCollectorBounds& incrementalBounds,
+                                                    TRangeFrameCollectorBounds& bounds,
+                                                    TRangeFrameCollectorBounds& incrementalBounds,
                                                     const TMaybe<TString>& partitionRowsColumn,
                                                     ui64 currentRowIndex,
-                                                    TTypeAnnotationContext& types) {
+                                                    TExpandContext& expandContext) {
     YQL_ENSURE(!trait.UpdateLambda);
     YQL_ENSURE(!trait.DefaultValue);
     if (trait.CalculateLambdaLead.Defined()) {
-        return ProcessLeadLag(trait, name, bounds, currentRowIndex, types);
+        return ProcessLeadLag(trait, name, bounds, currentRowIndex, expandContext.Types);
     } else {
-        return ProcessPartitionBaseTraits(trait, name, partitionRowsColumn, &incrementalBounds);
+        return ProcessPartitionBaseTraits(trait, name, partitionRowsColumn, &incrementalBounds, expandContext);
     }
 }
 
 TVector<TChain1MapTraits::TPtr> BuildFoldMapTraitsForNonNumericRange(const TExprNode::TPtr& frames,
                                                                      const TStructExprType& rowType,
                                                                      const TMaybe<TString>& partitionRowsColumn,
-                                                                     TExprContext& ctx) {
+                                                                     TExpandContext& expandContext) {
     TVector<TChain1MapTraits::TPtr> result;
-    TCalcOverWindowTraits traits = ExtractCalcOverWindowTraits(frames, rowType, ctx);
+    TCalcOverWindowTraits traits = ExtractCalcOverWindowTraits(frames, rowType, expandContext.Ctx);
     for (const auto& item : traits.RawTraits) {
         TStringBuf name = item.first;
         const TRawTrait& trait = item.second;
         if (!trait.InitLambda) {
-            result.push_back(ProcessPartitionBaseTraits(trait, name, partitionRowsColumn, nullptr));
+            result.push_back(ProcessPartitionBaseTraits(trait, name, partitionRowsColumn, /*incrementalBounds=*/nullptr, expandContext));
             continue;
         }
         YQL_ENSURE(trait.FrameSettings.GetFrameType() == EFrameType::FrameByRange);
@@ -2246,18 +2288,17 @@ TVector<TChain1MapTraits::TPtr> BuildFoldMapTraitsForNonNumericRange(const TExpr
 }
 
 TVector<TChain1MapTraits::TPtr> BuildFoldMapTraitsForRowsAndNumericRanges(TQueueParams& queueParams,
-                                                                          TExprNodeCoreWinFrameCollectorBounds& bounds,
-                                                                          TExprNodeCoreWinFrameCollectorBounds& incrementalBounds,
+                                                                          TRangeFrameCollectorBounds& bounds,
+                                                                          TRangeFrameCollectorBounds& incrementalBounds,
                                                                           const TExprNode::TPtr& frames,
                                                                           const TMaybe<TString>& partitionRowsColumn,
                                                                           const TStructExprType& rowType,
-                                                                          TExprContext& ctx,
-                                                                          TTypeAnnotationContext& typeCtx) {
+                                                                          TExpandContext& expandContext) {
     queueParams = {};
 
     TVector<TChain1MapTraits::TPtr> result;
 
-    TCalcOverWindowTraits traits = ExtractCalcOverWindowTraits(frames, rowType, ctx);
+    TCalcOverWindowTraits traits = ExtractCalcOverWindowTraits(frames, rowType, expandContext.Ctx);
 
     if (traits.LagQueueItemType->Cast<TStructExprType>()->GetSize()) {
         YQL_ENSURE(traits.QueueParams.MaxUnboundedPrecedingLag > 0);
@@ -2278,17 +2319,17 @@ TVector<TChain1MapTraits::TPtr> BuildFoldMapTraitsForRowsAndNumericRanges(TQueue
         const TRawTrait& trait = item.second;
 
         if (!trait.InitLambda) {
-            result.push_back(ProcessFrameIndependedTraits(trait, name, bounds, incrementalBounds, partitionRowsColumn, currentRowIndex, typeCtx));
+            result.push_back(ProcessFrameIndependedTraits(trait, name, bounds, incrementalBounds, partitionRowsColumn, currentRowIndex, expandContext));
             continue;
         }
 
-        if (IsWindowNewPipelineEnabled(typeCtx)) {
+        if (IsWindowNewPipelineEnabled(expandContext.Types)) {
             if (trait.FrameSettings.GetFrameType() == EFrameType::FrameByRows) {
                 result.push_back(ProcessRowFrameAggregateTraitNewPipeline(trait, name, bounds, incrementalBounds));
             } else {
                 YQL_ENSURE(trait.FrameSettings.GetFrameType() == EFrameType::FrameByRange);
-                YQL_ENSURE(IsRangeWindowFrameEnabled(typeCtx));
-                result.push_back(ProcessRangeFrameAggregateTraitNewPipeline(trait, name, bounds, incrementalBounds));
+                YQL_ENSURE(IsRangeWindowFrameEnabled(expandContext.Types));
+                result.push_back(ProcessRangeFrameAggregateTraitNewPipeline(trait, name, bounds, incrementalBounds, expandContext));
             }
         } else {
             YQL_ENSURE(trait.FrameSettings.GetFrameType() == EFrameType::FrameByRows);
@@ -2301,6 +2342,7 @@ TVector<TChain1MapTraits::TPtr> BuildFoldMapTraitsForRowsAndNumericRanges(TQueue
 }
 
 TExprNode::TPtr ConvertStructOfTuplesToTupleOfStructs(TPositionHandle pos, const TExprNode::TPtr& input, TExprContext& ctx) {
+    // clang-format off
     return ctx.Builder(pos)
         .List()
             .Callable(0, "StaticMap")
@@ -2325,11 +2367,13 @@ TExprNode::TPtr ConvertStructOfTuplesToTupleOfStructs(TPositionHandle pos, const
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
 
 TExprNode::TPtr AddInputMembersToOutput(TPositionHandle pos, const TExprNode::TPtr& tupleOfOutputStructAndStateStruct,
-    const TExprNode::TPtr& rowArg, TExprContext& ctx)
+                                        const TExprNode::TPtr& rowArg, TExprContext& ctx)
 {
+    // clang-format off
     return ctx.Builder(pos)
         .List()
             .Callable(0, "FlattenMembers")
@@ -2351,13 +2395,15 @@ TExprNode::TPtr AddInputMembersToOutput(TPositionHandle pos, const TExprNode::TP
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
 
-template<typename T>
+template <typename T>
 TExprNode::TPtr SelectMembers(TPositionHandle pos, const T& members, const TExprNode::TPtr& structNode, TExprContext& ctx) {
     TExprNodeList structItems;
     for (auto& name : members) {
         structItems.push_back(
+            // clang-format off
             ctx.Builder(pos)
                 .List()
                     .Atom(0, name)
@@ -2368,26 +2414,9 @@ TExprNode::TPtr SelectMembers(TPositionHandle pos, const T& members, const TExpr
                 .Seal()
                 .Build()
         );
+        // clang-format on
     }
     return ctx.NewCallable(pos, "AsStruct", std::move(structItems));
-}
-
-template<typename T>
-TExprNode::TPtr RemoveMembers(TPositionHandle pos, const T& members, const TExprNode::TPtr& structNode, TExprContext& ctx) {
-    return ctx.Builder(pos)
-            .Callable("RemoveMembers")
-                .Add(0, structNode)
-                .List(1)
-                    .Do([&](TExprNodeBuilder& parent) -> TExprNodeBuilder& {
-                        size_t i = 0;
-                        for (auto name : members) {
-                            parent.Atom(i++, name);
-                        }
-                        return parent;
-                    })
-                .Seal()
-            .Seal()
-            .Build();
 }
 
 TExprNode::TPtr HandleLaggingItems(TPositionHandle pos,
@@ -2407,6 +2436,7 @@ TExprNode::TPtr HandleLaggingItems(TPositionHandle pos,
         if (laggingOutput) {
             laggingNames.insert(name);
             laggingStructItems.push_back(
+                // clang-format off
                 ctx.Builder(pos)
                     .List()
                         .Atom(0, name)
@@ -2414,6 +2444,7 @@ TExprNode::TPtr HandleLaggingItems(TPositionHandle pos,
                     .Seal()
                     .Build()
             );
+            // clang-format on
         } else {
             otherNames.insert(trait->GetName());
         }
@@ -2425,13 +2456,14 @@ TExprNode::TPtr HandleLaggingItems(TPositionHandle pos,
     YQL_ENSURE(!IsWindowNewPipelineEnabled(typeCtx));
     YQL_ENSURE(lagQueue);
 
-    auto output = ctx.NewCallable(pos, "Nth", { tupleOfOutputAndState, ctx.NewAtom(pos, "0")});
-    auto state  = ctx.NewCallable(pos, "Nth", { tupleOfOutputAndState, ctx.NewAtom(pos, "1")});
+    auto output = ctx.NewCallable(pos, "Nth", {tupleOfOutputAndState, ctx.NewAtom(pos, "0")});
+    auto state = ctx.NewCallable(pos, "Nth", {tupleOfOutputAndState, ctx.NewAtom(pos, "1")});
 
     auto leadingOutput = SelectMembers(pos, laggingNames, output, ctx);
     auto otherOutput = SelectMembers(pos, otherNames, output, ctx);
     auto laggingOutput = ctx.NewCallable(pos, "AsStruct", std::move(laggingStructItems));
 
+    // clang-format off
     output = ctx.Builder(pos)
         .Callable("FlattenMembers")
             .List(0)
@@ -2444,8 +2476,9 @@ TExprNode::TPtr HandleLaggingItems(TPositionHandle pos,
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
-
+    // clang-format off
     return ctx.Builder(pos)
         .List()
             .Add(0, output)
@@ -2465,10 +2498,12 @@ TExprNode::TPtr HandleLaggingItems(TPositionHandle pos,
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
-TExprNode::TPtr ReplaceAllShiftedElements(TPositionHandle pos, const TExprNode::TPtr& rowArg,  const TExprNodeList& laggingStructItems, TSet<TStringBuf> laggingNames, TExprContext& ctx) {
-    auto otherOutput = RemoveMembers(pos, laggingNames, rowArg, ctx);
+TExprNode::TPtr ReplaceAllShiftedElements(TPositionHandle pos, const TExprNode::TPtr& rowArg, const TExprNodeList& laggingStructItems, TSet<TStringBuf> laggingNames, TExprContext& ctx) {
+    auto otherOutput = RemoveMembers(pos, rowArg, laggingNames, ctx);
     auto laggingOutput = ctx.NewCallable(pos, "AsStruct", TExprNodeList(laggingStructItems));
+    // clang-format off
     return ctx.Builder(pos)
         .Callable("FlattenMembers")
             .List(0)
@@ -2481,6 +2516,7 @@ TExprNode::TPtr ReplaceAllShiftedElements(TPositionHandle pos, const TExprNode::
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
 
 TExprNode::TPtr HandleIncrementalOutput(TPositionHandle pos,
@@ -2497,6 +2533,7 @@ TExprNode::TPtr HandleIncrementalOutput(TPositionHandle pos,
         if (laggingOutput) {
             laggingNames.insert(name);
             laggingStructItems.push_back(
+                // clang-format off
                 ctx.Builder(pos)
                     .List()
                         .Atom(0, name)
@@ -2504,12 +2541,13 @@ TExprNode::TPtr HandleIncrementalOutput(TPositionHandle pos,
                     .Seal()
                     .Build()
             );
+            // clang-format on
         }
     }
 
     YQL_ENSURE(!laggingStructItems.empty());
     YQL_ENSURE(dataQueue);
-    return ReplaceAllShiftedElements(pos, rowArg, laggingStructItems, laggingNames, ctx);;
+    return ReplaceAllShiftedElements(pos, rowArg, laggingStructItems, laggingNames, ctx);
 }
 
 TExprNode::TPtr BuildChain1MapInitLambda(TPositionHandle pos,
@@ -2531,6 +2569,7 @@ TExprNode::TPtr BuildChain1MapInitLambda(TPositionHandle pos,
     TExprNodeList structItems;
     for (auto& trait : traits) {
         structItems.push_back(
+            // clang-format off
             ctx.Builder(pos)
                 .List()
                     .Atom(0, trait->GetName())
@@ -2540,6 +2579,7 @@ TExprNode::TPtr BuildChain1MapInitLambda(TPositionHandle pos,
                 .Seal()
                 .Build()
         );
+        // clang-format on
     }
 
     auto asStruct = ctx.NewCallable(pos, "AsStruct", std::move(structItems));
@@ -2560,15 +2600,18 @@ TExprNode::TPtr BuildChain1MapUpdateLambda(TPositionHandle pos,
 {
     const auto rowArg = ctx.NewArgument(pos, "row");
     const auto stateArg = ctx.NewArgument(pos, "state");
+    // clang-format off
     auto state = ctx.Builder(pos)
         .Callable("Nth")
             .Add(0, stateArg)
             .Atom(1, "1", TNodeFlags::Default)
         .Seal()
         .Build();
+    // clang-format on
 
     TExprNode::TPtr lagQueue;
     if (haveLagQueue) {
+        // clang-format off
         lagQueue = ctx.Builder(pos)
             .Callable("Nth")
                 .Add(0, state)
@@ -2581,11 +2624,13 @@ TExprNode::TPtr BuildChain1MapUpdateLambda(TPositionHandle pos,
                 .Atom(1, "0", TNodeFlags::Default)
             .Seal()
             .Build();
+        // clang-format on
     }
 
     TExprNodeList structItems;
     for (auto& trait : traits) {
         structItems.push_back(
+            // clang-format off
             ctx.Builder(pos)
                 .List()
                     .Atom(0, trait->GetName())
@@ -2601,6 +2646,7 @@ TExprNode::TPtr BuildChain1MapUpdateLambda(TPositionHandle pos,
                 .Seal()
                 .Build()
         );
+        // clang-format on
     }
 
     auto asStruct = ctx.NewCallable(pos, "AsStruct", std::move(structItems));
@@ -2638,9 +2684,9 @@ TExprNode::TPtr DeduceCompatibleSort(const TExprNode::TPtr& traitsOne, const TEx
 }
 
 TExprNode::TPtr BuildPartitionsByKeys(TPositionHandle pos, const TExprNode::TPtr& input, const TExprNode::TPtr& keySelector,
-    const TExprNode::TPtr& sortOrder, const TExprNode::TPtr& sortKey, const TExprNode::TPtr& streamProcessingLambda,
-    const TExprNode::TPtr& sessionKey, const TExprNode::TPtr& sessionInit, const TExprNode::TPtr& sessionUpdate,
-    const TExprNode::TPtr& sessionColumns, TExprContext& ctx)
+                                      const TExprNode::TPtr& sortOrder, const TExprNode::TPtr& sortKey, const TExprNode::TPtr& streamProcessingLambda,
+                                      const TExprNode::TPtr& sessionKey, const TExprNode::TPtr& sessionInit, const TExprNode::TPtr& sessionUpdate,
+                                      const TExprNode::TPtr& sessionColumns, bool useLPartitionsByKeys, TExprContext& ctx)
 {
     TExprNode::TPtr preprocessLambda;
     TExprNode::TPtr chopperKeySelector;
@@ -2652,6 +2698,7 @@ TExprNode::TPtr BuildPartitionsByKeys(TPositionHandle pos, const TExprNode::TPtr
         preprocessLambda =
             AddSessionParamsMemberLambda(pos, SessionStartMemberName, SessionParamsMemberName, keySelector, sessionKey, sessionInit, sessionUpdate, ctx);
 
+        // clang-format off
         chopperKeySelector = ctx.Builder(pos)
             .Lambda()
                 .Param("item")
@@ -2666,6 +2713,7 @@ TExprNode::TPtr BuildPartitionsByKeys(TPositionHandle pos, const TExprNode::TPtr
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     } else {
         YQL_ENSURE(!sessionKey);
         preprocessLambda = MakeIdentityLambda(pos, ctx);
@@ -2673,6 +2721,7 @@ TExprNode::TPtr BuildPartitionsByKeys(TPositionHandle pos, const TExprNode::TPtr
     }
 
     for (auto& column : sessionColumns->ChildrenList()) {
+        // clang-format off
         addSessionColumnsBody = ctx.Builder(pos)
             .Callable("AddMember")
                 .Add(0, addSessionColumnsBody)
@@ -2683,8 +2732,10 @@ TExprNode::TPtr BuildPartitionsByKeys(TPositionHandle pos, const TExprNode::TPtr
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
+    // clang-format off
     addSessionColumnsBody = ctx.Builder(pos)
         .Callable("ForceRemoveMember")
             .Callable(0, "ForceRemoveMember")
@@ -2694,9 +2745,11 @@ TExprNode::TPtr BuildPartitionsByKeys(TPositionHandle pos, const TExprNode::TPtr
             .Atom(1, SessionParamsMemberName)
         .Seal()
         .Build();
+    // clang-format on
 
-    auto addSessionColumnsLambda = ctx.NewLambda(pos, ctx.NewArguments(pos, { addSessionColumnsArg }), std::move(addSessionColumnsBody));
+    auto addSessionColumnsLambda = ctx.NewLambda(pos, ctx.NewArguments(pos, {addSessionColumnsArg}), std::move(addSessionColumnsBody));
 
+    // clang-format off
     auto groupSwitchLambda = ctx.Builder(pos)
         .Lambda()
             .Param("prevKey")
@@ -2709,39 +2762,38 @@ TExprNode::TPtr BuildPartitionsByKeys(TPositionHandle pos, const TExprNode::TPtr
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
-    return ctx.Builder(pos)
-        .Callable("PartitionsByKeys")
-            .Add(0, input)
-            .Add(1, keySelector)
-            .Add(2, sortOrder)
-            .Add(3, sortKey)
-            .Lambda(4)
-                .Param("partitionedStream")
-                .Callable("ForwardList")
-                    .Callable(0, "Chopper")
-                        .Callable(0, "ToStream")
-                            .Apply(0, preprocessLambda)
-                                .With(0, "partitionedStream")
-                            .Seal()
-                        .Seal()
-                        .Add(1, chopperKeySelector)
-                        .Add(2, groupSwitchLambda)
-                        .Lambda(3)
-                            .Param("key")
-                            .Param("singlePartition")
-                            .Callable("Map")
-                                .Apply(0, streamProcessingLambda)
-                                    .With(0, "singlePartition")
-                                .Seal()
-                                .Add(1, addSessionColumnsLambda)
-                            .Seal()
-                        .Seal()
+    auto partitionArg = ctx.NewArgument(pos, "partitionedStream");
+    auto partitionStream = ctx.Builder(pos).Apply(preprocessLambda).With(0, partitionArg).Seal().Build();
+    if (!useLPartitionsByKeys) {
+        partitionStream = ctx.NewCallable(pos, "ToStream", {std::move(partitionStream)});
+    }
+
+    // clang-format off
+    auto processed = ctx.Builder(pos)
+        .Callable("Chopper")
+            .Add(0, partitionStream)
+            .Add(1, chopperKeySelector)
+            .Add(2, groupSwitchLambda)
+            .Lambda(3)
+                .Param("key")
+                .Param("singlePartition")
+                .Callable("Map")
+                    .Apply(0, streamProcessingLambda)
+                        .With(0, "singlePartition")
                     .Seal()
+                    .Add(1, addSessionColumnsLambda)
                 .Seal()
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
+    if (!useLPartitionsByKeys) {
+        processed = ctx.NewCallable(pos, "ForwardList", {std::move(processed)});
+    }
+    auto handler = ctx.NewLambda(pos, ctx.NewArguments(pos, {std::move(partitionArg)}), std::move(processed));
+    return ctx.NewCallable(pos, useLPartitionsByKeys ? "LPartitionsByKeys" : "PartitionsByKeys", {input, keySelector, sortOrder, sortKey, std::move(handler)});
 }
 
 enum EFold1LambdaKind {
@@ -2751,10 +2803,10 @@ enum EFold1LambdaKind {
 };
 
 TExprNode::TPtr BuildFold1Lambda(TPositionHandle pos, const TExprNode::TPtr& frames, EFold1LambdaKind kind,
-    const TExprNodeList& keyColumns, const TStructExprType& rowType, TExprContext& ctx)
+                                 const TExprNodeList& keyColumns, const TStructExprType& rowType, TExprContext& ctx)
 {
     TExprNode::TPtr arg1 = ctx.NewArgument(pos, "arg1");
-    TExprNodeList args = { arg1 };
+    TExprNodeList args = {arg1};
 
     TExprNode::TPtr arg2;
     if (kind == EFold1LambdaKind::UPDATE) {
@@ -2801,11 +2853,13 @@ TExprNode::TPtr BuildFold1Lambda(TPositionHandle pos, const TExprNode::TPtr& fra
                     }
                     YQL_ENSURE(lambda->Child(0)->ChildrenSize() == 1);
 
+                    // clang-format off
                     applied = ctx.Builder(pos)
                         .Apply(lambda)
                             .With(0, arg1)
                         .Seal()
                         .Build();
+                    // clang-format on
                     break;
                 }
                 case EFold1LambdaKind::CALCULATE: {
@@ -2816,6 +2870,7 @@ TExprNode::TPtr BuildFold1Lambda(TPositionHandle pos, const TExprNode::TPtr& fra
                         lambda = ApplyDistinctForCalculateLambda(lambda, ctx);
                     }
 
+                    // clang-format off
                     applied = ctx.Builder(pos)
                         .Apply(lambda)
                             .With(0)
@@ -2826,6 +2881,7 @@ TExprNode::TPtr BuildFold1Lambda(TPositionHandle pos, const TExprNode::TPtr& fra
                             .Done()
                         .Seal()
                         .Build();
+                    // clang-format on
                     break;
                 }
                 case EFold1LambdaKind::UPDATE: {
@@ -2841,6 +2897,7 @@ TExprNode::TPtr BuildFold1Lambda(TPositionHandle pos, const TExprNode::TPtr& fra
                     }
                     YQL_ENSURE(lambda->Child(0)->ChildrenSize() == 2);
 
+                    // clang-format off
                     applied = ctx.Builder(pos)
                         .Apply(lambda)
                             .With(0, arg1)
@@ -2852,6 +2909,7 @@ TExprNode::TPtr BuildFold1Lambda(TPositionHandle pos, const TExprNode::TPtr& fra
                             .Done()
                         .Seal()
                         .Build();
+                    // clang-format on
                     break;
                 }
             }
@@ -2864,6 +2922,7 @@ TExprNode::TPtr BuildFold1Lambda(TPositionHandle pos, const TExprNode::TPtr& fra
     for (auto& keyColumn : keyColumns) {
         YQL_ENSURE(keyColumn->IsAtom());
         structItems.push_back(
+            // clang-format off
             ctx.Builder(pos)
                 .List()
                     .Add(0, keyColumn)
@@ -2874,14 +2933,16 @@ TExprNode::TPtr BuildFold1Lambda(TPositionHandle pos, const TExprNode::TPtr& fra
                 .Seal()
                 .Build()
         );
+        // clang-format on
     }
     return ctx.NewLambda(pos, ctx.NewArguments(pos, std::move(args)), ctx.NewCallable(pos, "AsStruct", std::move(structItems)));
 }
 
 TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode::TPtr& inputList,
-    const TExprNode::TPtr& originalKeyColumns, const TExprNode::TPtr& sortTraits, const TExprNode::TPtr& frames,
-    const TExprNode::TPtr& sessionTraits, const TExprNode::TPtr& sessionColumns, TExprContext& ctx)
+                                           const TExprNode::TPtr& originalKeyColumns, const TExprNode::TPtr& sortTraits, const TExprNode::TPtr& frames,
+                                           const TExprNode::TPtr& sessionTraits, const TExprNode::TPtr& sessionColumns, bool useLPartitionsByKeys, TExprContext& ctx)
 {
+    const TStringBuf partitionsByKeys = useLPartitionsByKeys ? "LPartitionsByKeys" : "PartitionsByKeys";
     TExprNode::TPtr sessionKey;
     TExprNode::TPtr sessionInit;
     TExprNode::TPtr sessionUpdate;
@@ -2896,7 +2957,7 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
     if (input->IsCallable("ForwardList")) {
         // full frame strategy uses input 2 times (for grouping and join)
         // TODO: better way to detect "single use input"
-        input = ctx.NewCallable(pos, "Collect", { input });
+        input = ctx.NewCallable(pos, "Collect", {input});
     }
 
     const auto rowType = inputList->GetTypeAnn()->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
@@ -2914,8 +2975,9 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
         TExprNode::TPtr sessionSortOrder;
         ExtractSortKeyAndOrder(pos, sessionSortTraits, sessionSortKey, sessionSortOrder, ctx);
         const auto keySelector = BuildKeySelector(pos, *rowType, originalKeyColumns, ctx);
+        // clang-format off
         input = ctx.Builder(pos)
-            .Callable("PartitionsByKeys")
+            .Callable(partitionsByKeys)
                 .Add(0, input)
                 .Add(1, keySelector)
                 .Add(2, sessionSortOrder)
@@ -2928,6 +2990,7 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
 
         rowItems.push_back(ctx.MakeType<TItemExprType>(SessionParamsMemberName, sessionParamsType));
         addedColumns.push_back(ctx.NewAtom(pos, SessionParamsMemberName));
@@ -2959,6 +3022,7 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
             const TTypeAnnotationNode* newType = ctx.MakeType<TDataExprType>(EDataSlot::String);
             rowItems.push_back(ctx.MakeType<TItemExprType>(newName, newType));
 
+            // clang-format off
             addMembersBody = ctx.Builder(pos)
                 .Callable("AddMember")
                     .Add(0, addMembersBody)
@@ -2971,20 +3035,23 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
                     .Seal()
                 .Seal()
                 .Build();
+            // clang-format on
         } else {
             keyColumns.push_back(keyColumn);
         }
     }
 
+    // clang-format off
     input = ctx.Builder(pos)
         .Callable("Map")
             .Add(0, input)
             .Add(1, ctx.NewLambda(pos, ctx.NewArguments(pos, { rowArg }), std::move(addMembersBody)))
         .Seal()
         .Build();
+    // clang-format on
 
     auto keySelector = BuildKeySelector(pos, *ctx.MakeType<TStructExprType>(rowItems),
-        ctx.NewList(pos, TExprNodeList{keyColumns}), ctx);
+                                        ctx.NewList(pos, TExprNodeList{keyColumns}), ctx);
 
     TExprNode::TPtr preprocessLambda;
     TExprNode::TPtr groupKeySelector;
@@ -3005,6 +3072,7 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
 
         if (sessionKeyType->HasOptionalOrNull()) {
             addedColumns.push_back(ctx.NewAtom(pos, TStringBuilder() << KeyColumnNamePrefix << addedColumns.size()));
+            // clang-format off
             preprocessLambda = ctx.Builder(pos)
                 .Lambda()
                     .Param("stream")
@@ -3028,6 +3096,7 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
                     .Seal()
                 .Seal()
                 .Build();
+            // clang-format on
 
             TStringBuf newName = addedColumns.back()->Content();
             const TTypeAnnotationNode* newType = ctx.MakeType<TDataExprType>(EDataSlot::String);
@@ -3037,8 +3106,9 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
         keyColumns.push_back(addedColumns.back());
 
         auto groupKeySelector = BuildKeySelector(pos, *ctx.MakeType<TStructExprType>(rowItems),
-            ctx.NewList(pos, TExprNodeList{keyColumns}), ctx);
+                                                 ctx.NewList(pos, TExprNodeList{keyColumns}), ctx);
 
+        // clang-format off
         condenseSwitch = ctx.Builder(pos)
             .Lambda()
                 .Param("row")
@@ -3053,11 +3123,13 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     } else {
         YQL_ENSURE(!sessionKey);
         preprocessLambda = MakeIdentityLambda(pos, ctx);
-        auto groupKeySelector = keySelector;
+        const auto& groupKeySelector = keySelector;
 
+        // clang-format off
         condenseSwitch = ctx.Builder(pos)
             .Lambda()
                 .Param("row")
@@ -3070,8 +3142,10 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
+    // clang-format off
     auto partitionByKeysLambda = ctx.Builder(pos)
         .Lambda()
             .Param("stream")
@@ -3088,8 +3162,10 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
     if (HasContextFuncs(*partitionByKeysLambda)) {
+        // clang-format off
         partitionByKeysLambda = ctx.Builder(pos)
             .Lambda()
                 .Param("stream")
@@ -3101,21 +3177,25 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
+    // clang-format off
     auto aggregated = ctx.Builder(pos)
-        .Callable("PartitionsByKeys")
+        .Callable(partitionsByKeys)
             .Add(0, input)
             .Add(1, keySelector)
             .Add(2, sortOrder)
             .Add(3, sortKey)
             .Add(4, partitionByKeysLambda)
         .Seal().Build();
+    // clang-format on
 
     if (sessionUpdate) {
         // preprocess input without aggregation
+        // clang-format off
         input = ctx.Builder(pos)
-                .Callable("PartitionsByKeys")
+                .Callable(partitionsByKeys)
                     .Add(0, input)
                     .Add(1, ctx.DeepCopyLambda(*keySelector))
                     .Add(2, sortOrder)
@@ -3128,6 +3208,7 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
                     .Seal()
                 .Seal()
                 .Build();
+        // clang-format on
     }
 
     TExprNode::TPtr joined;
@@ -3142,6 +3223,7 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
             return ctx.NewList(pos, std::move(items));
         };
 
+        // clang-format off
         joined = ctx.Builder(pos)
             .Callable("EquiJoin")
                 .List(0)
@@ -3168,6 +3250,7 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
                 .List(3).Seal()
             .Seal()
             .Build();
+        // clang-format on
 
         // remove b.keys*
         auto rowArg = ctx.NewArgument(pos, "row");
@@ -3178,12 +3261,14 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
             for (const auto& keyColumn : keys) {
                 YQL_ENSURE(keyColumn->IsAtom());
                 TString toRemove = side + keyColumn->Content();
+                // clang-format off
                 removed = ctx.Builder(pos)
                     .Callable("RemoveMember")
                         .Add(0, removed)
                         .Atom(1, toRemove)
                     .Seal()
                     .Build();
+                // clang-format on
             }
         };
 
@@ -3191,6 +3276,7 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
 
         // add session columns
         for (auto column : sessionColumns->ChildrenList()) {
+            // clang-format off
             removed = ctx.Builder(pos)
                 .Callable("AddMember")
                     .Add(0, removed)
@@ -3201,18 +3287,22 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
                     .Seal()
                 .Seal()
                 .Build();
+            // clang-format on
         }
 
         removeSide("a.", addedColumns);
 
+        // clang-format off
         joined = ctx.Builder(pos)
             .Callable("Map")
                 .Add(0, joined)
                 .Add(1, ctx.NewLambda(pos, ctx.NewArguments(pos, {rowArg}), std::move(removed)))
             .Seal()
             .Build();
+        // clang-format on
     } else {
         // SELECT * FROM input AS a CROSS JOIN aggregated AS b
+        // clang-format off
         joined = ctx.Builder(pos)
             .Callable("EquiJoin")
                 .List(0)
@@ -3234,8 +3324,10 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
                 .List(3).Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
+    // clang-format off
     return ctx.Builder(pos)
         .Callable("Map")
             .Add(0, joined)
@@ -3251,25 +3343,28 @@ TExprNode::TPtr ExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode:
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
 
 TExprNode::TPtr TryExpandNonCompactFullFrames(TPositionHandle pos, const TExprNode::TPtr& inputList, const TExprNode::TPtr& keyColumns,
-    const TExprNode::TPtr& sortTraits, const TExprNode::TPtr& frames, const TExprNode::TPtr& sessionTraits,
-    const TExprNode::TPtr& sessionColumns, TExprContext& ctx)
+                                              const TExprNode::TPtr& sortTraits, const TExprNode::TPtr& frames, const TExprNode::TPtr& sessionTraits,
+                                              const TExprNode::TPtr& sessionColumns, bool useLPartitionsByKeys, TExprContext& ctx)
 {
     TExprNodeList nonCompactAggregatingFullFrames;
     TExprNodeList otherFrames;
 
+    bool seenWinFilter = false;
     for (auto& winOn : frames->ChildrenList()) {
-        if (!IsNonCompactFullFrame(*winOn, ctx)) {
+        seenWinFilter = seenWinFilter || TCoWinFilter::Match(winOn.Get());
+        if (seenWinFilter || !IsNonCompactFullFrame(*winOn, ctx)) {
             otherFrames.push_back(winOn);
             continue;
         }
 
         YQL_ENSURE(TCoWinOnBase::Match(winOn.Get()));
 
-        TExprNodeList nonAggregates = { winOn->ChildPtr(0) };
-        TExprNodeList aggregates = { winOn->ChildPtr(0) };
+        TExprNodeList nonAggregates = {winOn->ChildPtr(0)};
+        TExprNodeList aggregates = {winOn->ChildPtr(0)};
 
         for (ui32 i = 1; i < winOn->ChildrenSize(); ++i) {
             auto item = winOn->Child(i)->Child(1);
@@ -3297,9 +3392,10 @@ TExprNode::TPtr TryExpandNonCompactFullFrames(TPositionHandle pos, const TExprNo
 
     auto fullFrames = ctx.NewList(pos, std::move(nonCompactAggregatingFullFrames));
     auto nonFullFrames = ctx.NewList(pos, std::move(otherFrames));
-    auto expanded = ExpandNonCompactFullFrames(pos, inputList, keyColumns, sortTraits, fullFrames, sessionTraits, sessionColumns, ctx);
+    auto expanded = ExpandNonCompactFullFrames(pos, inputList, keyColumns, sortTraits, fullFrames, sessionTraits, sessionColumns, useLPartitionsByKeys, ctx);
 
     if (sessionTraits && !sessionTraits->IsCallable("Void")) {
+        // clang-format off
         return Build<TCoCalcOverSessionWindow>(ctx, pos)
             .Input(expanded)
             .Keys(keyColumns)
@@ -3308,14 +3404,17 @@ TExprNode::TPtr TryExpandNonCompactFullFrames(TPositionHandle pos, const TExprNo
             .SessionSpec(sessionTraits)
             .SessionColumns(sessionColumns)
             .Done().Ptr();
+        // clang-format on
     }
     YQL_ENSURE(sessionColumns->ChildrenSize() == 0);
+    // clang-format off
     return Build<TCoCalcOverWindow>(ctx, pos)
         .Input(expanded)
         .Keys(keyColumns)
         .SortSpec(sortTraits)
         .Frames(nonFullFrames)
         .Done().Ptr();
+    // clang-format on
 }
 
 struct TSplitResult {
@@ -3343,30 +3442,9 @@ TSplitResult SplitFramesByType(const TExprNode::TPtr& frames, TExprContext& ctx,
         }
     }
 
-    return TSplitResult {
+    return TSplitResult{
         .NonNumericRanges = ctx.NewList(frames->Pos(), std::move(nonNumericRanges)),
-        .NumericRangesAndRows = ctx.NewList(frames->Pos(), std::move(numbericRangesAndRows))
-    };
-}
-
-ESortOrder ExtractAndVerifyRangeSortOrder(const TExprNode::TPtr& frames, TExprContext& ctx) {
-    TMaybe<ESortOrder> sortOrder;
-    for (auto& winOn : frames->ChildrenList()) {
-        if (TCoWinOnRange::Match(winOn.Get())) {
-            auto settings = TWindowFrameSettings::Parse(*winOn, ctx);
-            if (settings.GetFrameType() != EFrameType::FrameByRange) {
-                continue;
-            }
-            auto currentSortOrder = settings.GetRangeFrame().GetSortOrder();
-            if (!sortOrder) {
-                sortOrder = currentSortOrder;
-            } else {
-                YQL_ENSURE(*sortOrder == currentSortOrder, "All Range frames must have the same SortOrder");
-            }
-        }
-    }
-
-    return sortOrder.GetOrElse(ESortOrder::Unimportant);
+        .NumericRangesAndRows = ctx.NewList(frames->Pos(), std::move(numbericRangesAndRows))};
 }
 
 const TStructExprType* ApplyFramesToType(const TStructExprType& inputType, const TStructExprType& finalOutputType, const TExprNode& frames, TExprContext& ctx) {
@@ -3388,7 +3466,27 @@ const TStructExprType* ApplyFramesToType(const TStructExprType& inputType, const
     return ctx.MakeType<TStructExprType>(resultItems);
 }
 
-bool NeedPartitionRows(const TExprNode::TPtr& frames, const TStructExprType& rowType, TExprContext& ctx) {
+bool NeedPartitionRows(const TExprNode::TPtr& frames, const TStructExprType& rowType, TExprContext& ctx, TTypeAnnotationContext& types) {
+    if (CanPushdownFiltersOverWindow(&types)) {
+        // other branch does the same, but less efficiently and doesn't support WinFilter
+        for (auto& frame : frames->ChildrenList()) {
+            YQL_ENSURE(TCoWinOnBase::Match(frame.Get()));
+            if (TCoWinFilter::Match(frame.Get())) {
+                continue;
+            }
+            for (size_t i = 1; i < frame->ChildrenSize(); ++i) {
+                auto item = frame->ChildPtr(i);
+                YQL_ENSURE(item->IsList());
+                YQL_ENSURE(item->ChildrenSize() >= 2);
+                auto trait = item->ChildPtr(1);
+                if (trait->IsCallable({"CumeDist", "NTile", "PercentRank"})) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     if (frames->ChildrenSize() == 0) {
         return false;
     }
@@ -3396,7 +3494,7 @@ bool NeedPartitionRows(const TExprNode::TPtr& frames, const TStructExprType& row
     TCalcOverWindowTraits traits = ExtractCalcOverWindowTraits(frames, rowType, ctx);
     for (const auto& item : traits.RawTraits) {
         const TRawTrait& trait = item.second;
-        if (trait.CalculateLambda->IsCallable({"CumeDist","NTile","PercentRank"})) {
+        if (trait.CalculateLambda->IsCallable({"CumeDist", "NTile", "PercentRank"})) {
             return true;
         }
     }
@@ -3417,15 +3515,16 @@ TString AllocatePartitionRowsColumn(const TStructExprType& rowType) {
 }
 
 TExprNode::TPtr AddPartitionRowsColumn(TPositionHandle pos, const TExprNode::TPtr& input, const TExprNode::TPtr& keyColumns,
-    const TString& columnName, TExprContext& ctx, TTypeAnnotationContext& types) {
+                                       const TString& columnName, TExprContext& ctx, TTypeAnnotationContext& types) {
     auto exportsPtr = types.Modules->GetModule("/lib/yql/window.yql");
     YQL_ENSURE(exportsPtr);
     const auto& exports = exportsPtr->Symbols();
     const auto ex = exports.find("count_traits_factory");
     YQL_ENSURE(exports.cend() != ex);
     TNodeOnNodeOwnedMap deepClones;
-    auto lambda = ctx.DeepCopy(*ex->second, exportsPtr->ExprCtx(), deepClones, true, false);
+    auto lambda = ctx.DeepCopy(*ex->second, exportsPtr->ExprCtx(), deepClones, /*internStrings=*/true, /*copyTypes=*/false);
     auto listTypeNode = ctx.NewCallable(pos, "TypeOf", {input});
+    // clang-format off
     auto extractor = ctx.Builder(pos)
         .Lambda()
             .Param("row")
@@ -3433,16 +3532,16 @@ TExprNode::TPtr AddPartitionRowsColumn(TPositionHandle pos, const TExprNode::TPt
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
-    auto traits = ctx.ReplaceNodes(lambda->TailPtr(), {
-        {lambda->Head().Child(0), listTypeNode},
-        {lambda->Head().Child(1), extractor}
-    });
+    auto traits = ctx.ReplaceNodes(lambda->TailPtr(), {{lambda->Head().Child(0), listTypeNode},
+                                                       {lambda->Head().Child(1), extractor}});
 
     ctx.Step.Repeat(TExprStep::ExpandApplyForLambdas);
-    auto status = ExpandApplyNoRepeat(traits, traits, ctx);
+    auto status = ExpandApplyNoRepeat(traits, traits, ctx, types);
     YQL_ENSURE(status != IGraphTransformer::TStatus::Error);
 
+    // clang-format off
     return ctx.Builder(pos)
         .Callable("CalcOverWindow")
             .Add(0, input)
@@ -3476,9 +3575,11 @@ TExprNode::TPtr AddPartitionRowsColumn(TPositionHandle pos, const TExprNode::TPt
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
 
 TExprNode::TPtr RemoveRowsColumn(TPositionHandle pos, const TExprNode::TPtr& input, const TString& columnName, TExprContext& ctx) {
+    // clang-format off
     return ctx.Builder(pos)
         .Callable("Map")
             .Add(0, input)
@@ -3491,16 +3592,18 @@ TExprNode::TPtr RemoveRowsColumn(TPositionHandle pos, const TExprNode::TPtr& inp
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
 
 TExprNode::TPtr ProccessAllIncrementalShifts(TPositionHandle pos,
                                              const TExprNode::TPtr& stream,
-                                             const TExprNodeCoreWinFrameCollectorBounds& incrementalBounds,
+                                             const TRangeFrameCollectorBounds& incrementalBounds,
                                              TExprNode::TPtr streamDependsOn,
                                              const TVector<TChain1MapTraits::TPtr>& traits,
                                              TMaybe<ESortOrder> sortOrder,
                                              TExprContext& ctx) {
-    TExprNodeCoreWinFrameCollectorParams params(incrementalBounds.AsBase(), sortOrder.GetOrElse(ESortOrder::Unimportant), TString(SortedColumnMemberName));
+    TExprNodeCoreWinFrameCollectorParams params(incrementalBounds.AsBase(), sortOrder.GetOrElse(ESortOrder::Unimportant));
+    // clang-format off
     auto processedItemType = ctx.Builder(pos)
         .Callable("StreamItemType")
             .Callable(0, "TypeOf")
@@ -3508,18 +3611,21 @@ TExprNode::TPtr ProccessAllIncrementalShifts(TPositionHandle pos,
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
     auto WinFramesCollectorResult = BuildWinFramesCollector(pos, stream, processedItemType, params, streamDependsOn, ctx);
     auto arg = ctx.NewArgument(pos, "row");
 
     auto body = HandleIncrementalOutput(pos, arg, traits, WinFramesCollectorResult.Queue, ctx);
     auto lambda = ctx.NewLambda(pos, ctx.NewArguments(pos, {arg}), std::move(body));
 
+    // clang-format off
     return ctx.Builder(pos)
                     .Callable("OrderedMap")
                         .Add(0, WinFramesCollectorResult.WinFramesCollector)
                         .Add(1, lambda)
                     .Seal()
                     .Build();
+    // clang-format on
 }
 
 TExprNode::TPtr ProcessRowsAndNumericRangeFrames(TPositionHandle pos,
@@ -3528,9 +3634,9 @@ TExprNode::TPtr ProcessRowsAndNumericRangeFrames(TPositionHandle pos,
                                                  const TExprNode::TPtr& dependsOn,
                                                  const TExprNode::TPtr& frames,
                                                  const TMaybe<TString>& partitionRowsColumn,
-                                                 TMaybe<ESortOrder> sortOrder,
-                                                 TExprContext& ctx,
-                                                 TTypeAnnotationContext& typeCtx)
+                                                 const TExprNode::TPtr& originalSortKey,
+                                                 ESortOrder sortOrder,
+                                                 TExpandContext& expandContext)
 {
     if (frames->ChildrenSize() == 0) {
         return input;
@@ -3539,14 +3645,24 @@ TExprNode::TPtr ProcessRowsAndNumericRangeFrames(TPositionHandle pos,
     TExprNode::TPtr dataQueue;
     TQueueParams queueParams;
     // Deduplicate all same bounds.
-    TExprNodeCoreWinFrameCollectorBounds bounds(/*dedup=*/true);
-    TExprNodeCoreWinFrameCollectorBounds incrementalBounds(/*dedup=*/true);
-    TVector<TChain1MapTraits::TPtr> traits = BuildFoldMapTraitsForRowsAndNumericRanges(queueParams, bounds, incrementalBounds, frames, partitionRowsColumn, rowType, ctx, typeCtx);
+    TRangeFrameCollectorBounds bounds;
+    TRangeFrameCollectorBounds incrementalBounds;
+    TVector<TChain1MapTraits::TPtr> traits = BuildFoldMapTraitsForRowsAndNumericRanges(queueParams, bounds, incrementalBounds, frames, partitionRowsColumn, rowType, expandContext);
+    processed = expandContext.SortedColumnPusher.GetStreamWithSortedColumns(processed, originalSortKey);
+    // clang-format off
+    auto processedItemType = expandContext.Ctx.Builder(pos)
+                                .Callable("StreamItemType")
+                                    .Callable(0, "TypeOf")
+                                        .Add(0, processed)
+                                    .Seal()
+                                .Seal()
+                                .Build();
+    // clang-format on
 
-    if (IsWindowNewPipelineEnabled(typeCtx)) {
+    if (IsWindowNewPipelineEnabled(expandContext.Types)) {
         if (!bounds.Empty()) {
-            TExprNodeCoreWinFrameCollectorParams params(bounds.AsBase(), sortOrder.GetOrElse(ESortOrder::Unimportant), TString(SortedColumnMemberName));
-            auto WinFramesCollectorResult = BuildWinFramesCollector(pos, processed, rowType, params, dependsOn, ctx);
+            TExprNodeCoreWinFrameCollectorParams params(bounds.AsBase(), sortOrder);
+            auto WinFramesCollectorResult = BuildWinFramesCollector(pos, processed, processedItemType, params, dependsOn, expandContext.Ctx);
             dataQueue = WinFramesCollectorResult.Queue;
             processed = WinFramesCollectorResult.WinFramesCollector;
         }
@@ -3554,26 +3670,29 @@ TExprNode::TPtr ProcessRowsAndNumericRangeFrames(TPositionHandle pos,
         YQL_ENSURE(bounds.Empty(), "Bounds should be filled only inside new pipeline.");
         if (queueParams.DataQueueNeeded) {
             ui64 queueSize = (queueParams.DataOutpace == Max<ui64>()) ? Max<ui64>() : (queueParams.DataOutpace + queueParams.DataLag + 2);
-            dataQueue = BuildQueue(pos, rowType, queueSize, queueParams.DataLag, dependsOn, ctx);
-            processed = ctx.Builder(pos)
+            dataQueue = BuildQueue(pos, processedItemType, queueSize, queueParams.DataLag, dependsOn, expandContext.Ctx);
+            // clang-format off
+            processed = expandContext.Ctx.Builder(pos)
                 .Callable("PreserveStream")
                     .Add(0, processed)
                     .Add(1, dataQueue)
-                    .Add(2, BuildUint64(pos, queueParams.DataOutpace, ctx))
+                    .Add(2, BuildUint64(pos, queueParams.DataOutpace, expandContext.Ctx))
                 .Seal()
                 .Build();
+            // clang-format on
         }
     }
 
-    bool haveLagQueue = !IsWindowNewPipelineEnabled(typeCtx) && queueParams.LagQueueSize != 0;
-    ui64 lagQueueSize = IsWindowNewPipelineEnabled(typeCtx) ? 0: queueParams.LagQueueSize;
+    bool haveLagQueue = !IsWindowNewPipelineEnabled(expandContext.Types) && queueParams.LagQueueSize != 0;
+    ui64 lagQueueSize = IsWindowNewPipelineEnabled(expandContext.Types) ? 0 : queueParams.LagQueueSize;
 
-    processed = ctx.Builder(pos)
+    // clang-format off
+    processed = expandContext.Ctx.Builder(pos)
         .Callable("OrderedMap")
             .Callable(0, "Chain1Map")
                 .Add(0, std::move(processed))
-                .Add(1, BuildChain1MapInitLambda(pos, traits, dataQueue, lagQueueSize, queueParams.LagQueueItemType, ctx, typeCtx))
-            .Add(2, BuildChain1MapUpdateLambda(pos, traits, dataQueue, haveLagQueue, ctx, typeCtx))
+                .Add(1, BuildChain1MapInitLambda(pos, traits, dataQueue, lagQueueSize, queueParams.LagQueueItemType, expandContext.Ctx, expandContext.Types))
+            .Add(2, BuildChain1MapUpdateLambda(pos, traits, dataQueue, haveLagQueue, expandContext.Ctx, expandContext.Types))
             .Seal()
             .Lambda(1)
                 .Param("pair")
@@ -3584,16 +3703,17 @@ TExprNode::TPtr ProcessRowsAndNumericRangeFrames(TPositionHandle pos,
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
-    if (IsWindowNewPipelineEnabled(typeCtx)) {
+    if (IsWindowNewPipelineEnabled(expandContext.Types)) {
         if (!incrementalBounds.Empty()) {
-            processed = ProccessAllIncrementalShifts(pos, processed, incrementalBounds, dependsOn, traits, sortOrder, ctx);
+            processed = ProccessAllIncrementalShifts(pos, processed, incrementalBounds, dependsOn, traits, sortOrder, expandContext.Ctx);
         }
     } else {
         YQL_ENSURE(incrementalBounds.Empty(), "Incremental bounds should be filled only inside new pipeline.");
     }
-
-    return WrapWithWinContext(processed, ctx);
+    processed = expandContext.SortedColumnPusher.ClearStreamFromSortedColumns(processed);
+    return WrapWithWinContext(processed, expandContext.Ctx);
 }
 
 TExprNode::TPtr ProcessRangeNonNumericFrames(TPositionHandle pos,
@@ -3602,22 +3722,22 @@ TExprNode::TPtr ProcessRangeNonNumericFrames(TPositionHandle pos,
                                              const TExprNode::TPtr& sortKey,
                                              const TExprNode::TPtr& frames,
                                              const TMaybe<TString>& partitionRowsColumn,
-                                             TExprContext& ctx,
-                                             TTypeAnnotationContext& typeCtx) {
+                                             TExpandContext& expandContext) {
     if (frames->ChildrenSize() == 0) {
         return input;
     }
 
     TExprNode::TPtr processed = input;
-    TVector<TChain1MapTraits::TPtr> traits = BuildFoldMapTraitsForNonNumericRange(frames, rowType,  partitionRowsColumn, ctx);
+    TVector<TChain1MapTraits::TPtr> traits = BuildFoldMapTraitsForNonNumericRange(frames, rowType, partitionRowsColumn, expandContext);
 
     // same processing as in WinOnRows
-    processed = ctx.Builder(pos)
+    // clang-format off
+    processed = expandContext.Ctx.Builder(pos)
         .Callable("OrderedMap")
             .Callable(0, "Chain1Map")
                 .Add(0, std::move(processed))
-                .Add(1, BuildChain1MapInitLambda(pos, traits, nullptr, 0, nullptr, ctx, typeCtx))
-                .Add(2, BuildChain1MapUpdateLambda(pos, traits, nullptr, false, ctx, typeCtx))
+                .Add(1, BuildChain1MapInitLambda(pos, traits, nullptr, 0, /*lagQueueItemType=*/nullptr, expandContext.Ctx, expandContext.Types))
+                .Add(2, BuildChain1MapUpdateLambda(pos, traits, nullptr, /*haveLagQueue=*/false, expandContext.Ctx, expandContext.Types))
             .Seal()
             .Lambda(1)
                 .Param("pair")
@@ -3628,28 +3748,34 @@ TExprNode::TPtr ProcessRangeNonNumericFrames(TPositionHandle pos,
             .Seal()
         .Seal()
         .Build();
-    processed = WrapWithWinContext(processed, ctx);
+    // clang-format on
+    processed = WrapWithWinContext(processed, expandContext.Ctx);
 
     TExprNode::TPtr sortKeyLambda = sortKey;
     if (sortKey->IsCallable("Void")) {
-        sortKeyLambda = ctx.Builder(sortKey->Pos())
+        // clang-format off
+        sortKeyLambda = expandContext.Ctx.Builder(sortKey->Pos())
             .Lambda()
                 .Param("row")
                 .Callable("Void")
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
-    auto processedItemType = ctx.Builder(pos)
+    // clang-format off
+    auto processedItemType = expandContext.Ctx.Builder(pos)
         .Callable("StreamItemType")
             .Callable(0, "TypeOf")
                 .Add(0, processed)
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
-    auto variantType = ctx.Builder(pos)
+    // clang-format off
+    auto variantType = expandContext.Ctx.Builder(pos)
         .Callable("VariantType")
             .Callable(0, "StructType")
                 .List(0)
@@ -3665,9 +3791,11 @@ TExprNode::TPtr ProcessRangeNonNumericFrames(TPositionHandle pos,
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
     // split rows by groups with equal sortKey
-    processed = ctx.Builder(pos)
+    // clang-format off
+    processed = expandContext.Ctx.Builder(pos)
         .Callable("Condense1")
             .Add(0, processed)
             .Lambda(1)
@@ -3738,8 +3866,10 @@ TExprNode::TPtr ProcessRangeNonNumericFrames(TPositionHandle pos,
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
-    processed = ctx.Builder(pos)
+    // clang-format off
+    processed = expandContext.Ctx.Builder(pos)
         .Callable("OrderedMap")
             .Add(0, processed)
             .Lambda(1)
@@ -3751,14 +3881,16 @@ TExprNode::TPtr ProcessRangeNonNumericFrames(TPositionHandle pos,
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
-    auto lastRowArg = ctx.NewArgument(pos, "lastRow");
-    auto currentRowArg = ctx.NewArgument(pos, "currentRow");
+    auto lastRowArg = expandContext.Ctx.NewArgument(pos, "lastRow");
+    auto currentRowArg = expandContext.Ctx.NewArgument(pos, "currentRow");
     auto currentRow = currentRowArg;
 
     for (auto& trait : traits) {
         TStringBuf name = trait->GetName();
-        currentRow = ctx.Builder(pos)
+        // clang-format off
+        currentRow = expandContext.Ctx.Builder(pos)
             .Callable("AddMember")
                 .Callable(0, "RemoveMember")
                     .Add(0, currentRow)
@@ -3771,12 +3903,14 @@ TExprNode::TPtr ProcessRangeNonNumericFrames(TPositionHandle pos,
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
-    auto overwriteWithLastRowLambda = ctx.NewLambda(pos, ctx.NewArguments(pos, { currentRowArg, lastRowArg }), std::move(currentRow));
+    auto overwriteWithLastRowLambda = expandContext.Ctx.NewLambda(pos, expandContext.Ctx.NewArguments(pos, {currentRowArg, lastRowArg}), std::move(currentRow));
 
     // processed is currently stream of groups (=Variant<row, List<row>>>) with equal sort keys
-    processed = ctx.Builder(pos)
+    // clang-format off
+    processed = expandContext.Ctx.Builder(pos)
         .Callable("OrderedFlatMap")
             .Add(0, processed)
             .Lambda(1)
@@ -3820,8 +3954,55 @@ TExprNode::TPtr ProcessRangeNonNumericFrames(TPositionHandle pos,
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
     return processed;
+}
+
+TExprNode::TPtr ApplyWinFilters(const TExprNode::TPtr& input, const TExprNodeList& filters, TExprContext& ctx) {
+    TExprNode::TPtr processed = input;
+    for (auto f : filters) {
+        YQL_ENSURE(TCoWinFilter::Match(f.Get()));
+        TCoWinFilter frame(f);
+        // clang-format off
+        processed = ctx.Builder(frame.Pos())
+            .Callable("Filter")
+                .Add(0, processed)
+                .Lambda(1)
+                    .Param("row")
+                    .Apply(frame.Predicate().Ptr())
+                        .With(0)
+                            .Callable("CastStruct")
+                                .Arg(0, "row")
+                                .Add(1, frame.ItemType().Ptr())
+                            .Seal()
+                        .Done()
+                    .Seal()
+                .Seal()
+            .Seal()
+            .Build();
+        // clang-format on
+    }
+    return processed;
+}
+
+TExprNode::TPtr ProcessNonFilterFrames(TPositionHandle pos, const TExprNode::TPtr& input,
+                                       const TExprNode::TPtr& frames,
+                                       const TStructExprType& outputRowType,
+                                       const TExprNode::TPtr& topLevelStreamArg,
+                                       const TMaybe<TString>& partitionRowsColumn,
+                                       const TExprNode::TPtr& sortKey,
+                                       const TExprNode::TPtr& sortTraits,
+                                       const TStructExprType*& rowType,
+                                       TExprContext& ctx, TTypeAnnotationContext& types)
+{
+    TExprNode::TPtr processed = input;
+    auto splitResult = SplitFramesByType(frames, ctx, types);
+    TExpandContext expandContext{.Ctx = ctx, .Types = types, .SortedColumnPusher = TWindowSortedColumnPusher(sortTraits, ctx, splitResult.NumericRangesAndRows)};
+
+    processed = ProcessRangeNonNumericFrames(pos, processed, *rowType, sortKey, splitResult.NonNumericRanges, partitionRowsColumn, expandContext);
+    rowType = ApplyFramesToType(*rowType, outputRowType, *splitResult.NonNumericRanges, ctx);
+    return ProcessRowsAndNumericRangeFrames(pos, processed, *rowType, topLevelStreamArg, splitResult.NumericRangesAndRows, partitionRowsColumn, sortKey, expandContext.SortedColumnPusher.SortOrder(), expandContext);
 }
 
 TExprNode::TPtr ExpandSingleCalcOverWindow(TPositionHandle pos,
@@ -3833,8 +4014,9 @@ TExprNode::TPtr ExpandSingleCalcOverWindow(TPositionHandle pos,
                                            const TExprNode::TPtr& sessionColumns,
                                            const TStructExprType& outputRowType,
                                            TExprContext& ctx,
-                                           TTypeAnnotationContext& types) {
-    if (auto expanded = TryExpandNonCompactFullFrames(pos, inputList, keyColumns, sortTraits, frames, sessionTraits, sessionColumns, ctx)) {
+                                           TTypeAnnotationContext& types,
+                                           bool useLPartitionsByKeys) {
+    if (auto expanded = TryExpandNonCompactFullFrames(pos, inputList, keyColumns, sortTraits, frames, sessionTraits, sessionColumns, useLPartitionsByKeys, ctx)) {
         YQL_CLOG(INFO, Core) << "Expanded non-compact CalcOverWindow";
         return expanded;
     }
@@ -3846,18 +4028,15 @@ TExprNode::TPtr ExpandSingleCalcOverWindow(TPositionHandle pos,
     TExprNode::TPtr sessionInit;
     TExprNode::TPtr sessionUpdate;
     ExtractSessionWindowParams(pos, sessionTraits, sessionKey, sessionKeyType, sessionParamsType, sessionSortTraits, sessionInit, sessionUpdate, ctx);
-    auto splitResult = SplitFramesByType(frames, ctx, types);
-    auto sortOrderForNumeric = ExtractAndVerifyRangeSortOrder(splitResult.NumericRangesAndRows, ctx);
     const auto originalRowType = inputList->GetTypeAnn()->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
+
     TVector<const TItemExprType*> rowItems = originalRowType->GetItems();
     if (sessionKeyType) {
         YQL_ENSURE(sessionParamsType);
         rowItems.push_back(ctx.MakeType<TItemExprType>(SessionStartMemberName, sessionKeyType));
         rowItems.push_back(ctx.MakeType<TItemExprType>(SessionParamsMemberName, sessionParamsType));
     }
-    if (ShouldAddSortedColumn(sortOrderForNumeric)) {
-        rowItems.push_back(GetSortedColumnType(sortTraits, ctx));
-    }
+
     auto rowType = ctx.MakeType<TStructExprType>(rowItems);
 
     auto keySelector = BuildKeySelector(pos, *rowType->Cast<TStructExprType>(), keyColumns, ctx);
@@ -3878,8 +4057,9 @@ TExprNode::TPtr ExpandSingleCalcOverWindow(TPositionHandle pos,
         TExprNode::TPtr sessionSortKey;
         TExprNode::TPtr sessionSortOrder;
         ExtractSortKeyAndOrder(pos, sessionSortTraits, sessionSortKey, sessionSortOrder, ctx);
+        // clang-format off
         input = ctx.Builder(pos)
-            .Callable("PartitionsByKeys")
+            .Callable(useLPartitionsByKeys ? "LPartitionsByKeys" : "PartitionsByKeys")
                 .Add(0, input)
                 .Add(1, keySelector)
                 .Add(2, sessionSortOrder)
@@ -3892,6 +4072,7 @@ TExprNode::TPtr ExpandSingleCalcOverWindow(TPositionHandle pos,
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
 
         TExprNodeList keyColumnsList = keyColumns->ChildrenList();
         keyColumnsList.push_back(ctx.NewAtom(pos, SessionStartMemberName));
@@ -3907,7 +4088,7 @@ TExprNode::TPtr ExpandSingleCalcOverWindow(TPositionHandle pos,
     TExprNode::TPtr processed = topLevelStreamArg;
 
     TMaybe<TString> partitionRowsColumn;
-    if (NeedPartitionRows(frames, *rowType, ctx)) {
+    if (NeedPartitionRows(frames, *rowType, ctx, types)) {
         partitionRowsColumn = AllocatePartitionRowsColumn(outputRowType);
         input = AddPartitionRowsColumn(pos, input, fullKeyColumns, *partitionRowsColumn, ctx, types);
     }
@@ -3915,21 +4096,27 @@ TExprNode::TPtr ExpandSingleCalcOverWindow(TPositionHandle pos,
     // All RANGE frames (even simplest RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
     // will require additional memory to store TableRow()'s - so we want to start with minimum size of row
     // (i.e. process range frames first)
-    processed = ProcessRangeNonNumericFrames(pos, processed, *rowType, originalSortKey, splitResult.NonNumericRanges, partitionRowsColumn, ctx, types);
-    rowType = ApplyFramesToType(*rowType, outputRowType, *splitResult.NonNumericRanges, ctx);
-    processed = ProcessRowsAndNumericRangeFrames(pos, processed, *rowType, topLevelStreamArg, splitResult.NumericRangesAndRows, partitionRowsColumn, sortOrderForNumeric, ctx, types);
+    if (CanPushdownFiltersOverWindow(&types)) {
+        TVector<TExprNodeList> frameChunks = SplitByWinFilter(frames->ChildrenList());
+        for (auto chunk : frameChunks) {
+            YQL_ENSURE(!chunk.empty());
+            if (TCoWinFilter::Match(chunk.front().Get())) {
+                YQL_ENSURE(!sessionKeyType, "WinFilter is not supported for session window");
+                processed = ApplyWinFilters(processed, chunk, ctx);
+            } else {
+                auto nonFilterFrames = ctx.NewList(frames->Pos(), std::move(chunk));
+                processed = ProcessNonFilterFrames(pos, processed, nonFilterFrames, outputRowType, topLevelStreamArg, partitionRowsColumn, sortKey, sortTraits, rowType, ctx, types);
+            }
+        }
+    } else {
+        processed = ProcessNonFilterFrames(pos, processed, frames, outputRowType, topLevelStreamArg, partitionRowsColumn, sortKey, sortTraits, rowType, ctx, types);
+    }
 
     auto topLevelStreamProcessingLambda = ctx.NewLambda(pos, ctx.NewArguments(pos, {topLevelStreamArg}), std::move(processed));
 
     YQL_CLOG(INFO, Core) << "Expanded compact CalcOverWindow";
     auto res = BuildPartitionsByKeys(pos, input, keySelector, sortOrder, sortKey, topLevelStreamProcessingLambda, sessionKey,
-        sessionInit, sessionUpdate, sessionColumns, ctx);
-
-
-    if (ShouldAddSortedColumn(sortOrderForNumeric)) {
-        res = PushSortedColumnInsideStream(res, ctx);
-        res = RemoveRowsColumn(pos, res, TString(SortedColumnMemberName), ctx);
-    }
+                                     sessionInit, sessionUpdate, sessionColumns, useLPartitionsByKeys, ctx);
 
     if (partitionRowsColumn) {
         res = RemoveRowsColumn(pos, res, *partitionRowsColumn, ctx);
@@ -3940,7 +4127,7 @@ TExprNode::TPtr ExpandSingleCalcOverWindow(TPositionHandle pos,
 
 } // namespace
 
-TExprNode::TPtr ExpandCalcOverWindow(const TExprNode::TPtr& node, TExprContext& ctx, TTypeAnnotationContext& types) {
+TExprNode::TPtr ExpandCalcOverWindow(const TExprNode::TPtr& node, TExprContext& ctx, TTypeAnnotationContext& types, bool useLPartitionsByKeys) {
     YQL_ENSURE(node->IsCallable({"CalcOverWindow", "CalcOverSessionWindow", "CalcOverWindowGroup"}));
 
     auto input = node->ChildPtr(0);
@@ -3959,7 +4146,7 @@ TExprNode::TPtr ExpandCalcOverWindow(const TExprNode::TPtr& node, TExprContext& 
     if (calc.Frames().Size() != 0 || calc.SessionColumns().Size() != 0) {
         const TStructExprType& outputRowType = *node->GetTypeAnn()->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
         input = ExpandSingleCalcOverWindow(node->Pos(), input, calc.Keys().Ptr(), calc.SortSpec().Ptr(), calc.Frames().Ptr(),
-            calc.SessionSpec().Ptr(), calc.SessionColumns().Ptr(), outputRowType, ctx, types);
+                                           calc.SessionSpec().Ptr(), calc.SessionColumns().Ptr(), outputRowType, ctx, types, useLPartitionsByKeys);
     }
 
     calcs.erase(calcs.begin());
@@ -3980,6 +4167,7 @@ TExprNodeList ExtractCalcsOverWindow(const TExprNodePtr& node, TExprContext& ctx
             sessionColumns = ctx.NewList(node->Pos(), {});
         }
         result.emplace_back(
+            // clang-format off
             Build<TCoCalcOverWindowTuple>(ctx, node->Pos())
                 .Keys(self.Keys())
                 .SortSpec(self.SortSpec())
@@ -3988,6 +4176,7 @@ TExprNodeList ExtractCalcsOverWindow(const TExprNodePtr& node, TExprContext& ctx
                 .SessionColumns(sessionColumns)
                 .Done().Ptr()
         );
+        // clang-format on
     } else {
         result = TMaybeNode<TCoCalcOverWindowGroup>(node).Cast().Calcs().Ref().ChildrenList();
     }
@@ -3995,23 +4184,28 @@ TExprNodeList ExtractCalcsOverWindow(const TExprNodePtr& node, TExprContext& ctx
 }
 
 TExprNode::TPtr RebuildCalcOverWindowGroup(TPositionHandle pos, const TExprNode::TPtr& input, const TExprNodeList& calcs, TExprContext& ctx) {
+    // clang-format off
     auto inputType = ctx.Builder(input->Pos())
         .Callable("TypeOf")
             .Add(0, input)
         .Seal()
         .Build();
+    // clang-format on
 
+    // clang-format off
     auto inputItemType = ctx.Builder(input->Pos())
         .Callable("ListItemType")
             .Add(0, inputType)
         .Seal()
         .Build();
+    // clang-format on
 
     TExprNodeList fixedCalcs;
     for (auto calcNode : calcs) {
         TCoCalcOverWindowTuple calc(calcNode);
         auto sortSpec = calc.SortSpec().Ptr();
         if (sortSpec->IsCallable("SortTraits")) {
+            // clang-format off
             sortSpec = ctx.Builder(sortSpec->Pos())
                 .Callable("SortTraits")
                     .Add(0, inputType)
@@ -4019,6 +4213,7 @@ TExprNode::TPtr RebuildCalcOverWindowGroup(TPositionHandle pos, const TExprNode:
                     .Add(2, ctx.DeepCopyLambda(*sortSpec->Child(2)))
                 .Seal()
                 .Build();
+            // clang-format on
         } else {
             YQL_ENSURE(sortSpec->IsCallable("Void"));
         }
@@ -4028,15 +4223,18 @@ TExprNode::TPtr RebuildCalcOverWindowGroup(TPositionHandle pos, const TExprNode:
             TCoSessionWindowTraits traits(sessionSpec);
             auto sessionSortSpec = traits.SortSpec().Ptr();
             if (auto maybeSort = TMaybeNode<TCoSortTraits>(sessionSortSpec)) {
+                // clang-format off
                 sessionSortSpec = Build<TCoSortTraits>(ctx, sessionSortSpec->Pos())
                     .ListType(inputType)
                     .SortDirections(maybeSort.Cast().SortDirections())
                     .SortKeySelectorLambda(ctx.DeepCopyLambda(maybeSort.Cast().SortKeySelectorLambda().Ref()))
                     .Done().Ptr();
+                // clang-format on
             } else {
                 YQL_ENSURE(sessionSortSpec->IsCallable("Void"));
             }
 
+            // clang-format off
             sessionSpec = Build<TCoSessionWindowTraits>(ctx, traits.Pos())
                 .ListType(inputType)
                 .SortSpec(sessionSortSpec)
@@ -4044,6 +4242,7 @@ TExprNode::TPtr RebuildCalcOverWindowGroup(TPositionHandle pos, const TExprNode:
                 .UpdateState(ctx.DeepCopyLambda(traits.UpdateState().Ref()))
                 .Calculate(ctx.DeepCopyLambda(traits.Calculate().Ref()))
                 .Done().Ptr();
+            // clang-format on
         } else {
             YQL_ENSURE(sessionSpec->IsCallable("Void"));
         }
@@ -4053,7 +4252,11 @@ TExprNode::TPtr RebuildCalcOverWindowGroup(TPositionHandle pos, const TExprNode:
         TExprNodeList newFrames;
         for (auto frameNode : calc.Frames().Ref().Children()) {
             YQL_ENSURE(TCoWinOnBase::Match(frameNode.Get()));
-            TExprNodeList winOnArgs = { frameNode->ChildPtr(0) };
+            if (TCoWinFilter::Match(frameNode.Get())) {
+                newFrames.push_back(frameNode);
+                continue;
+            }
+            TExprNodeList winOnArgs = {frameNode->ChildPtr(0)};
             for (ui32 i = 1; i < frameNode->ChildrenSize(); ++i) {
                 auto kvTuple = frameNode->ChildPtr(i);
                 YQL_ENSURE(kvTuple->IsList());
@@ -4068,6 +4271,7 @@ TExprNode::TPtr RebuildCalcOverWindowGroup(TPositionHandle pos, const TExprNode:
                     if (!isDistinct) {
                         YQL_ENSURE(traits->Head().GetTypeAnn());
                         const TTypeAnnotationNode& oldItemType = *traits->Head().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
+                        // clang-format off
                         traits = ctx.Builder(traits->Pos())
                             .Callable(traits->Content())
                                 .Add(0, inputItemType)
@@ -4078,11 +4282,11 @@ TExprNode::TPtr RebuildCalcOverWindowGroup(TPositionHandle pos, const TExprNode:
                                 .Add(5, traits->Child(5)->IsLambda() ? ctx.DeepCopyLambda(*traits->Child(5)) : traits->ChildPtr(5))
                             .Seal()
                             .Build();
+                        // clang-format on
                     }
                 } else if (traits->IsCallable({"Lag", "Lead", "Rank", "DenseRank", "PercentRank"})) {
                     YQL_ENSURE(traits->Head().GetTypeAnn());
-                    const TTypeAnnotationNode& oldItemType = *traits->Head().GetTypeAnn()->Cast<TTypeExprType>()->GetType()
-                        ->Cast<TListExprType>()->GetItemType();
+                    const TTypeAnnotationNode& oldItemType = *traits->Head().GetTypeAnn()->Cast<TTypeExprType>()->GetType()->Cast<TListExprType>()->GetItemType();
                     traits = ctx.ChangeChild(*traits, 1, ctx.DeepCopyLambda(*ReplaceFirstLambdaArgWithCastStruct(*traits->Child(1), oldItemType, ctx)));
                 }
                 winOnArgs.push_back(ctx.ChangeChild(*kvTuple, 1, std::move(traits)));
@@ -4091,6 +4295,7 @@ TExprNode::TPtr RebuildCalcOverWindowGroup(TPositionHandle pos, const TExprNode:
         }
 
         fixedCalcs.push_back(
+            // clang-format off
             Build<TCoCalcOverWindowTuple>(ctx, calc.Pos())
                 .Keys(calc.Keys())
                 .SortSpec(sortSpec)
@@ -4099,29 +4304,132 @@ TExprNode::TPtr RebuildCalcOverWindowGroup(TPositionHandle pos, const TExprNode:
                 .SessionColumns(sessionColumns)
                 .Done().Ptr()
         );
+        // clang-format on
     }
 
+    // clang-format off
     return Build<TCoCalcOverWindowGroup>(ctx, pos)
         .Input(input)
         .Calcs(ctx.NewList(pos, std::move(fixedCalcs)))
         .Done().Ptr();
+    // clang-format on
 }
 
-bool IsUnbounded(const NNodes::TCoFrameBound& bound) {
-    if (bound.Ref().ChildrenSize() < 2) {
-        return false;
+TExprNode::TPtr BuildCalcOverWindowGroup(TPositionHandle pos, const TExprNode::TPtr& input, const TExprNodeList& calcs, TExprContext& ctx) {
+    if (calcs.empty()) {
+        return input;
     }
-    if (auto maybeAtom = bound.Bound().Maybe<TCoAtom>()) {
-        return maybeAtom.Cast().Value() == "unbounded";
+
+    TExprNode::TPtr result;
+    if (calcs.size() == 1) {
+        TCoCalcOverWindowTuple calc(calcs[0]);
+        if (calc.SessionSpec().Maybe<TCoVoid>()) {
+            YQL_ENSURE(calc.SessionColumns().Size() == 0);
+            // clang-format off
+            result = Build<TCoCalcOverWindow>(ctx, pos)
+                .Input(input)
+                .Keys(calc.Keys())
+                .SortSpec(calc.SortSpec())
+                .Frames(calc.Frames())
+                .Done().Ptr();
+            // clang-format on
+        } else {
+            // clang-format off
+            result = Build<TCoCalcOverSessionWindow>(ctx, pos)
+                .Input(input)
+                .Keys(calc.Keys())
+                .SortSpec(calc.SortSpec())
+                .Frames(calc.Frames())
+                .SessionSpec(calc.SessionSpec())
+                .SessionColumns(calc.SessionColumns())
+                .Done().Ptr();
+            // clang-format on
+        }
+    } else {
+        // clang-format off
+        result = Build<TCoCalcOverWindowGroup>(ctx, pos)
+            .Input(input)
+            .Calcs(ctx.NewList(pos, TExprNodeList(calcs)))
+            .Done().Ptr();
+        // clang-format on
     }
-    return false;
+
+    return result;
+}
+
+TExprNode::TPtr MakeRowsUPCRFrameSpec(TPositionHandle pos, const TExprNode::TPtr& sortSpec, TExprContext& ctx, TTypeAnnotationContext& types) {
+    // clang-format off
+    return ctx.Builder(pos)
+        .List()
+            .List(0)
+                .Atom(0, "begin", TNodeFlags::Default)
+                .Callable(1, "Void")
+                .Seal()
+            .Seal()
+            .List(1)
+                .Atom(0, "end", TNodeFlags::Default)
+                .Callable(1, "Int32")
+                    .Atom(0, "0", TNodeFlags::Default)
+                .Seal()
+            .Seal()
+            .Do([&](TExprNodeBuilder& parent) -> TExprNodeBuilder & {
+                if (!IsWindowNewPipelineEnabled(types)) {
+                    return parent;
+                }
+                parent
+                    .List(2)
+                        .Atom(0, "sortSpec", TNodeFlags::Default)
+                        .Add(1, sortSpec)
+                    .Seal();
+                return parent;
+            })
+        .Seal()
+        .Build();
+    // clang-format on
+}
+
+bool HasWinFilters(const TCoCalcOverWindowTuple& calc) {
+    return AnyOf(calc.Frames().Ref().Children(), [](const TExprNode::TPtr& frame) { return TCoWinFilter::Match(frame.Get()); });
+}
+
+TVector<TExprNodeList> SplitByWinFilter(const TExprNodeList& framesOrCalcs) {
+    if (framesOrCalcs.empty()) {
+        return {};
+    }
+    bool isFilter = false;
+    const bool isCalcs = TCoCalcOverWindowTuple::Match(framesOrCalcs.front().Get());
+    TExprNodeList currentItems;
+    TVector<TExprNodeList> result;
+    for (auto curr : framesOrCalcs) {
+        bool currHasFilter;
+        if (isCalcs) {
+            TCoCalcOverWindowTuple calc(curr);
+            currHasFilter = HasWinFilters(calc);
+        } else {
+            YQL_ENSURE(TCoWinOnBase::Match(curr.Get()));
+            currHasFilter = TCoWinFilter::Match(curr.Get());
+        }
+        if (currHasFilter != isFilter) {
+            isFilter = !isFilter;
+            if (!currentItems.empty()) {
+                result.emplace_back(std::move(currentItems));
+                currentItems = {};
+            }
+        }
+        currentItems.push_back(curr);
+    }
+    if (!currentItems.empty()) {
+        result.emplace_back(currentItems);
+    }
+    return result;
 }
 
 TExprNode::TPtr ZipWithSessionParamsLambda(TPositionHandle pos, const TExprNode::TPtr& partitionKeySelector,
-    const TExprNode::TPtr& sessionKeySelector, const TExprNode::TPtr& sessionInit,
-    const TExprNode::TPtr& sessionUpdate, TExprContext& ctx)
+                                           const TExprNode::TPtr& sessionKeySelector, const TExprNode::TPtr& sessionInit,
+                                           const TExprNode::TPtr& sessionUpdate, TExprContext& ctx)
 {
     auto extractTupleItem = [&](ui32 idx) {
+        // clang-format off
         return ctx.Builder(pos)
             .Lambda()
                 .Param("tuple")
@@ -4131,8 +4439,10 @@ TExprNode::TPtr ZipWithSessionParamsLambda(TPositionHandle pos, const TExprNode:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     };
 
+    // clang-format off
     auto initLambda = ctx.Builder(pos)
         .Lambda()
             .Param("row")
@@ -4155,7 +4465,9 @@ TExprNode::TPtr ZipWithSessionParamsLambda(TPositionHandle pos, const TExprNode:
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
+    // clang-format off
     auto newPartitionLambda = ctx.Builder(pos)
         .Lambda()
             .Param("row")
@@ -4174,8 +4486,10 @@ TExprNode::TPtr ZipWithSessionParamsLambda(TPositionHandle pos, const TExprNode:
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
     auto newSessionOrUpdatedStateLambda = [&](bool newSession) {
+        // clang-format off
         return ctx.Builder(pos)
             .Lambda()
                 .Param("row")
@@ -4194,8 +4508,10 @@ TExprNode::TPtr ZipWithSessionParamsLambda(TPositionHandle pos, const TExprNode:
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     };
 
+    // clang-format off
     return ctx.Builder(pos)
         .Lambda()
             .Param("input")
@@ -4246,23 +4562,25 @@ TExprNode::TPtr ZipWithSessionParamsLambda(TPositionHandle pos, const TExprNode:
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
 
 TExprNode::TPtr AddSessionParamsMemberLambda(TPositionHandle pos,
-    TStringBuf sessionStartMemberName, const TExprNode::TPtr& partitionKeySelector,
-    const TSessionWindowParams& sessionWindowParams, TExprContext& ctx)
+                                             TStringBuf sessionStartMemberName, const TExprNode::TPtr& partitionKeySelector,
+                                             const TSessionWindowParams& sessionWindowParams, TExprContext& ctx)
 {
     return AddSessionParamsMemberLambda(pos, sessionStartMemberName, "", partitionKeySelector,
-        sessionWindowParams.Key, sessionWindowParams.Init, sessionWindowParams.Update, ctx);
+                                        sessionWindowParams.Key, sessionWindowParams.Init, sessionWindowParams.Update, ctx);
 }
 
 TExprNode::TPtr AddSessionParamsMemberLambda(TPositionHandle pos,
-    TStringBuf sessionStartMemberName, TStringBuf sessionParamsMemberName,
-    const TExprNode::TPtr& partitionKeySelector,
-    const TExprNode::TPtr& sessionKeySelector, const TExprNode::TPtr& sessionInit,
-    const TExprNode::TPtr& sessionUpdate, TExprContext& ctx)
+                                             TStringBuf sessionStartMemberName, TStringBuf sessionParamsMemberName,
+                                             const TExprNode::TPtr& partitionKeySelector,
+                                             const TExprNode::TPtr& sessionKeySelector, const TExprNode::TPtr& sessionInit,
+                                             const TExprNode::TPtr& sessionUpdate, TExprContext& ctx)
 {
     YQL_ENSURE(sessionStartMemberName);
+    // clang-format off
     TExprNode::TPtr addLambda = ctx.Builder(pos)
         .Lambda()
             .Param("tupleOfItemAndSessionParams")
@@ -4279,8 +4597,10 @@ TExprNode::TPtr AddSessionParamsMemberLambda(TPositionHandle pos,
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 
     if (sessionParamsMemberName) {
+        // clang-format off
         addLambda = ctx.Builder(pos)
             .Lambda()
                 .Param("tupleOfItemAndSessionParams")
@@ -4308,8 +4628,10 @@ TExprNode::TPtr AddSessionParamsMemberLambda(TPositionHandle pos,
                 .Seal()
             .Seal()
             .Build();
+        // clang-format on
     }
 
+    // clang-format off
     return ctx.Builder(pos)
         .Lambda()
             .Param("input")
@@ -4321,6 +4643,7 @@ TExprNode::TPtr AddSessionParamsMemberLambda(TPositionHandle pos,
             .Seal()
         .Seal()
         .Build();
+    // clang-format on
 }
 
 void TSessionWindowParams::Reset()
@@ -4334,4 +4657,4 @@ void TSessionWindowParams::Reset()
     SortTraits = {};
 }
 
-}
+} // namespace NYql

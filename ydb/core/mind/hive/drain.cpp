@@ -4,6 +4,8 @@
 #include "hive_log.h"
 #include "node_info.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::HIVE
+
 namespace NKikimr {
 namespace NHive {
 
@@ -16,6 +18,7 @@ protected:
     ui32 KickInFlight;
     ui32 Movements;
     TDrainTarget Target;
+    const std::unordered_set<TNodeId> Nodes;
     std::unordered_map<TNodeId, bool> DownBefore;
     TActorId DomainHivePipeClient;
     TTabletId DomainHiveId = 0;
@@ -29,14 +32,19 @@ protected:
 
     void PassAway() override {
         if (DomainHivePipeClient) {
+            Hive->Requests.FinishRequests(DomainHivePipeClient);
             NTabletPipe::CloseClient(SelfId(), DomainHivePipeClient);
         }
         Hive->RemoveSubActor(this);
-        for (TGetNodes getNodes{Hive}; auto nodeId : std::visit(getNodes, Target)) {
+        for (const TNodeId nodeId : Nodes) {
             Hive->BalancerNodes.erase(nodeId);
-            auto node = Hive->FindNode(nodeId);
-            if (node) {
+            if (auto node = Hive->FindNode(nodeId); node && node->DrainActor == this) {
                 node->DrainActor = nullptr;
+            }
+        }
+        if (const auto* pileId = std::get_if<TBridgePileId>(&Target)) {
+            if (auto it = Hive->BridgePiles.find(*pileId); it != Hive->BridgePiles.end() && it->second.DrainActor == this) {
+                it->second.DrainActor = nullptr;
             }
         }
         return IActor::PassAway();
@@ -55,17 +63,26 @@ protected:
     }
 
     void ReplyAndDie(NKikimrProto::EReplyStatus status) {
-        BLOG_I("Drain " << SelfId() << " finished with " << Movements << " movements made");
+        YDB_LOG_INFO("Drain finished",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", SelfId()},
+            {"movements", Movements});
         for (auto [nodeId, downBefore] : DownBefore) {
-            TNodeInfo* nodeInfo = Hive->FindNode(nodeId);
-            if (nodeInfo != nullptr) {
-                if (!downBefore) {
-                    nodeInfo->SetDown(false);
-                }
+            if (TNodeInfo* nodeInfo = Hive->FindNode(nodeId); nodeInfo != nullptr && !downBefore) {
+                nodeInfo->SetDown(false, EHiveEventReason::DrainFinished);
             }
         }
-        Hive->Execute(Hive->CreateSwitchDrainOff(Target, std::move(Settings), status, Movements + DomainMovements));
+        auto* switchDrainOff = Hive->CreateSwitchDrainOff(Target, status, Movements + DomainMovements);
+        // Complete may run synchronously and start another drain.
         PassAway();
+        Hive->Execute(switchDrainOff);
+    }
+
+    bool IsTargetTablet(const TTabletInfo& tablet) const {
+        if (const auto* pileId = std::get_if<TBridgePileId>(&Target)) {
+            return tablet.Node != nullptr && Nodes.contains(tablet.Node->Id) && !tablet.GetNodeFilter().IsAllowedPile(*pileId);
+        }
+        return Nodes.contains(tablet.NodeId);
     }
 
     bool CanKickNextTablet() const {
@@ -77,27 +94,35 @@ protected:
         while (CanKickNextTablet()) {
             TFullTabletId tabletId = *NextKick;
             TTabletInfo* tablet = Hive->FindTablet(tabletId);
-            if (tablet != nullptr && tablet->IsAlive() && std::visit(TGetNodes(Hive), Target).contains(tablet->NodeId)) {
-                THive::TBestNodeResult result = Hive->FindBestNode(*tablet);
+            if (tablet != nullptr && tablet->IsAlive() && IsTargetTablet(*tablet)) {
+                THive::TBestNodeResult result = Hive->FindBestNode(*tablet, {.OverloadPolicy = Settings.OverloadPolicy});
                 if (std::holds_alternative<TNodeInfo*>(result)) {
                     TNodeInfo* node = std::get<TNodeInfo*>(result);
                     tablet->ActorsToNotifyOnRestart.emplace_back(SelfId()); // volatile settings, will not persist upon restart
                     ++KickInFlight;
                     ++Movements;
-                    BLOG_D("Drain " << SelfId() << " moving tablet "
-                                << tablet->ToString()
-                                << " from node " << tablet->Node->Id
-                                << " to node " << node->Id);
+                    YDB_LOG_DEBUG("Drain moving tablet",
+                        {"logPrefix", GetLogPrefix()},
+                        {"selfId", SelfId()},
+                        {"tablet", tablet->ToString()},
+                        {"sourceNodeId", tablet->Node->Id},
+                        {"targetNodeId", node->Id});
                     Hive->TabletCounters->Cumulative()[NHive::COUNTER_DRAIN_EXECUTED].Increment(1);
-                    Hive->RecordTabletMove(THive::TTabletMoveInfo(TInstant::Now(), *tablet, tablet->Node->Id, node->Id));
+                    Hive->RecordTabletMove(TInstant::Now(), *tablet, *tablet->Node, *node, EHiveEventReason::Drain);
                     Hive->Execute(Hive->CreateRestartTablet(tabletId, node->Id));
                 } else {
                     if (std::holds_alternative<THive::TNoNodeFound>(result) || std::holds_alternative<THive::TNotEnoughResources>(result)) {
                         Hive->TabletCounters->Cumulative()[NHive::COUNTER_DRAIN_FAILED].Increment(1);
-                        BLOG_D("Drain " << SelfId() << " could not move tablet " << tablet->ToString()
-                               << " from node " << tablet->Node->Id);
+                        YDB_LOG_DEBUG("Drain could not find target node for tablet",
+                            {"logPrefix", GetLogPrefix()},
+                            {"selfId", SelfId()},
+                            {"tablet", tablet->ToString()},
+                            {"sourceNodeId", tablet->Node->Id});
                     } else if (std::holds_alternative<THive::TTooManyTabletsStarting>(result)){
-                        BLOG_D("Drain " << SelfId() << " could not move tablet " << tablet->ToString() << " and will try again later");
+                        YDB_LOG_DEBUG("Drain postponed tablet move due to too many tablets starting",
+                            {"logPrefix", GetLogPrefix()},
+                            {"selfId", SelfId()},
+                            {"tablet", tablet->ToString()});
                         Hive->WaitToMoveTablets(SelfId());
                         return;
                     }
@@ -113,6 +138,7 @@ protected:
     void DomainDrainCompleted(ui32 movements = 0) {
         Movements += movements;
         if (DomainHivePipeClient) {
+            Hive->Requests.FinishRequests(DomainHivePipeClient);
             NTabletPipe::CloseClient(SelfId(), DomainHivePipeClient);
             DomainHivePipeClient = {};
         }
@@ -120,28 +146,46 @@ protected:
     }
 
     void Handle(TEvPrivate::TEvRestartComplete::TPtr& ev) {
-        BLOG_D("Drain " << SelfId() << " received " << ev->Get()->Status << " for tablet " << ev->Get()->TabletId);
+        YDB_LOG_DEBUG("Drain received TEvRestartComplete for tablet",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", SelfId()},
+            {"status", ev->Get()->Status},
+            {"tabletId", ev->Get()->TabletId});
         --KickInFlight;
         KickNextTablet();
     }
 
     void Handle(TEvHive::TEvDrainNodeResult::TPtr& ev) {
-        BLOG_D("Drain " << SelfId() << " received status from domain hive " << ev->Get()->Record.ShortDebugString());
-        BLOG_I("Drain " << SelfId() << " continued for " << Target << " with " << Tablets.size() << " tablets");
+        YDB_LOG_DEBUG("Drain received status from domain hive",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", SelfId()},
+            {"ev", ev->Get()->Record.ShortDebugString()});
+        YDB_LOG_INFO("Drain continued after domain hive response",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", SelfId()},
+            {"target", Target},
+            {"tabletsCount", Tablets.size()});
         DomainDrainCompleted(ev->Get()->Record.GetMovements());
     }
 
     void Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev) {
         if (ev->Get()->Status != NKikimrProto::OK && DomainHiveId != 0) {
-            BLOG_W("Drain " << SelfId() << " pipe to hive " << DomainHiveId << " failed to connect");
+            YDB_LOG_WARN("Drain pipe to hive failed to connect",
+                {"logPrefix", GetLogPrefix()},
+                {"selfId", SelfId()},
+                {"domainHiveId", DomainHiveId});
             DomainDrainCompleted();
         }
     }
 
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev) {
         if (ev->Get()->ClientId == DomainHivePipeClient) {
-            BLOG_W("Drain " << SelfId() << " pipe to hive " << DomainHiveId << " destroyed - retrying");
+            YDB_LOG_WARN("Drain pipe to hive destroyed - retrying",
+                {"logPrefix", GetLogPrefix()},
+                {"selfId", SelfId()},
+                {"domainHiveId", DomainHiveId});
             if (DomainHivePipeClient) {
+                Hive->Requests.FinishRequests(DomainHivePipeClient);
                 NTabletPipe::CloseClient(SelfId(), DomainHivePipeClient);
             }
             Y_ABORT_UNLESS(std::holds_alternative<TNodeId>(Target));
@@ -162,8 +206,13 @@ protected:
         event->Record.SetPersist(Settings.Persist);
         event->Record.SetDrainInFlight(Settings.DrainInFlight);
         event->Record.SetSeqNo(SeqNo);
-        NTabletPipe::SendData(SelfId(), DomainHivePipeClient, event.Release());
-        BLOG_I("Drain " << SelfId() << " forwarded for node " << nodeId << " to hive " << DomainHiveId);
+        ui32 cookie = Hive->Requests.AddRequest(event.Get(), DomainHivePipeClient);
+        NTabletPipe::SendData(SelfId(), DomainHivePipeClient, event.Release(), cookie);
+        YDB_LOG_INFO("Drain forwarded for node to domain hive",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", SelfId()},
+            {"nodeId", nodeId},
+            {"domainHiveId", DomainHiveId});
     }
 
 
@@ -172,17 +221,18 @@ public:
         return NKikimrServices::TActivity::HIVE_BALANCER_ACTOR;
     }
 
-    THiveDrain(THive* hive, TDrainTarget target, TDrainSettings settings)
+    THiveDrain(THive* hive, TDrainTarget target, TDrainSettings settings, std::unordered_set<TNodeId> nodes)
         : Hive(hive)
         , NextKick(Tablets.end())
         , KickInFlight(0)
         , Movements(0)
         , Target(target)
+        , Nodes(std::move(nodes))
         , Settings(std::move(settings))
     {}
 
     void Bootstrap() {
-        for (TGetNodes getNodes{Hive}; auto nodeId : std::visit(getNodes, Target)) {
+        for (const TNodeId nodeId : Nodes) {
             TNodeInfo* nodeInfo = Hive->FindNode(nodeId);
             if (nodeInfo != nullptr) {
                 Tablets.reserve(Tablets.size() + nodeInfo->GetTabletsRunning());
@@ -194,7 +244,7 @@ public:
                     }
                 }
                 DownBefore[nodeId] = nodeInfo->Down;
-                nodeInfo->SetDown(true);
+                nodeInfo->SetDown(true, EHiveEventReason::DrainStarted);
             } else {
                 return ReplyAndDie(NKikimrProto::ERROR);
             }
@@ -206,8 +256,8 @@ public:
             TNodeInfo* nodeInfo = Hive->FindNode(nodeId);
             SeqNo = nodeInfo->DrainSeqNo;
 
-            if (nodeInfo->ServicedDomains.size() == 1) {
-                TDomainInfo* domainInfo = Hive->FindDomain(nodeInfo->ServicedDomains.front());
+            if (auto domainKey = nodeInfo->GetServicedDomain()) {
+                TDomainInfo* domainInfo = Hive->FindDomain(domainKey);
                 if (domainInfo != nullptr) {
                     if (domainInfo->HiveId != 0 && domainInfo->HiveId != Hive->TabletID()) {
                         DomainHiveId = domainInfo->HiveId;
@@ -220,7 +270,11 @@ public:
         }
 
         Become(&THiveDrain::StateWork, TDuration::MilliSeconds(TIMEOUT), new TEvents::TEvWakeup());
-        BLOG_I("Drain " << SelfId() << " started for " << Target << " with " << Tablets.size() << " tablets");
+        YDB_LOG_INFO("Drain started",
+            {"logPrefix", GetLogPrefix()},
+            {"selfId", SelfId()},
+            {"target", Target},
+            {"tabletsCount", Tablets.size()});
         KickNextTablet();
     }
 
@@ -245,20 +299,97 @@ public:
 };
 
 THiveDrain* THive::StartHiveDrain(TDrainTarget target, TDrainSettings settings) {
-    bool shouldStart = false;
-    for (TGetNodes getNodes{this}; auto nodeId : std::visit(getNodes, target)) {
-        if (BalancerNodes.emplace(nodeId).second) {
-            shouldStart = true;
+    std::unordered_set<TNodeId> nodes = std::visit(TGetNodes{this}, target);
+    std::erase_if(nodes, [this](TNodeId nodeId) { return !BalancerNodes.emplace(nodeId).second; });
+    if (nodes.empty()) {
+        YDB_LOG_WARN("Cannot start drain: no available nodes",
+            {"logPrefix", GetLogPrefix()},
+            {"target", target});
+        return nullptr;
+    }
+    auto* balancer = new THiveDrain(this, target, std::move(settings), std::move(nodes));
+    SubActors.emplace_back(balancer);
+    RegisterWithSameMailbox(balancer);
+    return balancer;
+}
+
+void THive::StartPileDrain(TBridgePileInfo& pile) {
+    if (!pile.Drain || pile.DrainActor || IsPrimaryPile(pile.Id)) {
+        return;
+    }
+    // a default filter allows the piles where any tablet may run: the primary pile, or all the synchronized ones
+    // when BridgeTabletPlacement allows that
+    const TNodeFilter filter(*this);
+    if (std::none_of(Nodes.begin(), Nodes.end(), [&](const auto& item) {
+        const auto& node = item.second;
+        return node.IsAlive() && !node.Down && node.BridgePileId != pile.Id && filter.IsAllowedPile(node.BridgePileId);
+    })) {
+        return;
+    }
+    pile.DrainActor = StartHiveDrain(pile.Id, {
+        .DownPolicy = NKikimrHive::DRAIN_POLICY_NO_DOWN,
+        .Forward = false,
+        .OverloadPolicy = ENodeOverloadPolicy::AllowAsFallback,
+    });
+}
+
+bool THive::HasTabletsToDrain(TBridgePileId pileId) const {
+    if (!BridgeInfo || IsPrimaryPile(pileId)) {
+        return false;
+    }
+    for (const auto& [nodeId, node] : Nodes) {
+        if (node.BridgePileId != pileId) {
+            continue;
+        }
+        for (const auto& [state, tablets] : node.Tablets) {
+            for (const auto* tablet : tablets) {
+                if (tablet->CanBeAlive() &&
+                    !(tablet->IsLeader() && tablet->AsLeader().IsLockedToActor()) &&
+                    !tablet->GetNodeFilter().IsAllowedPile(pileId)) {
+                    return true;
+                }
+            }
         }
     }
-    if (shouldStart) {
-        auto* balancer = new THiveDrain(this, target, std::move(settings));
-        SubActors.emplace_back(balancer);
-        RegisterWithSameMailbox(balancer);
-        return balancer;
-    } else {
-        BLOG_W("It's not possible to start drain on " << target << ", it is already busy");
-        return nullptr;
+    return false;
+}
+
+void THive::ProcessPileDrains() {
+    if (LoadSideEffects) {
+        LoadSideEffects->Callback([this] { ProcessPileDrains(); });
+        return;
+    }
+    if (ProcessPileDrainsScheduled || !BridgeInfo) {
+        return;
+    }
+    ProcessPileDrainsScheduled = true;
+    Send(SelfId(), new TEvPrivate::TEvProcessPileDrains());
+}
+
+void THive::HandleInit(TEvPrivate::TEvProcessPileDrains::TPtr&) {
+    // requested while loading (e.g. by a config notification); the load ends with UpdatePiles, which processes
+    // the pile drains once Hive works, so it is only needed to allow scheduling again
+    ProcessPileDrainsScheduled = false;
+}
+
+void THive::Handle(TEvPrivate::TEvProcessPileDrains::TPtr&) {
+    ProcessPileDrainsScheduled = false;
+    if (!BridgeInfo || std::none_of(BridgePiles.begin(), BridgePiles.end(), [](const auto& item) { return item.second.Drain; })) {
+        return;
+    }
+    for (auto& [pileId, pile] : BridgePiles) {
+        if (!pile.Drain) {
+            continue;
+        }
+        if (pile.DrainActor) {
+            pile.DrainRetry = true;
+            continue;
+        }
+        if (!HasTabletsToDrain(pileId)) {
+            Execute(CreateSwitchDrainOff(pileId, NKikimrProto::OK, 0));
+        } else {
+            StartPileDrain(pile);
+        }
     }
 }
 
@@ -267,8 +398,7 @@ void THive::Handle(TEvHive::TEvRequestDrainInfo::TPtr& ev) {
     auto* node = FindNode(nodeId);
     auto tenantHive = GetPipeToTenantHive(node);
     if (tenantHive) {
-        auto sender = ev->Sender;
-        NTabletPipe::SendData(sender, *tenantHive, std::move(ev)->Get());
+        NTabletPipe::SendData(ev->Sender, *tenantHive, ev->Release().Release(), ev->Cookie);
         return;
     }
     auto response = std::make_unique<TEvHive::TEvResponseDrainInfo>();

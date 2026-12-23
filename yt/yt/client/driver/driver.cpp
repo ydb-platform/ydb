@@ -66,6 +66,7 @@ static TClientOptions GetRootClientOptions(const TDriverConfigPtr& config)
 {
     auto result = TClientOptions::Root();
     result.MultiproxyTargetCluster = config->MultiproxyTargetCluster;
+    result.AbandonMasterTransactionsOnFailedCommit = config->AbandonMasterTransactionsOnFailedCommit;
     return result;
 }
 
@@ -99,14 +100,14 @@ void TDriverRequest::Reset()
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TCommandDescriptor IDriver::GetCommandDescriptor(const TString& commandName) const
+TCommandDescriptor IDriver::GetCommandDescriptor(const std::string& commandName) const
 {
     auto descriptor = FindCommandDescriptor(commandName);
     YT_VERIFY(descriptor);
     return *descriptor;
 }
 
-TCommandDescriptor IDriver::GetCommandDescriptorOrThrow(const TString& commandName) const
+TCommandDescriptor IDriver::GetCommandDescriptorOrThrow(const std::string& commandName) const
 {
     auto descriptor = FindCommandDescriptor(commandName);
     if (!descriptor) {
@@ -124,7 +125,8 @@ public:
     TDriver(
         TDriverConfigPtr config,
         IConnectionPtr connection,
-        ISignatureValidatorPtr signatureValidator)
+        ISignatureValidatorPtr signatureValidator,
+        IInvokerPtr heavyCommandInvoker)
         : Config_(std::move(config))
         , Connection_(std::move(connection))
         , ClientCache_(New<TClientCache>(Config_->ClientCache, Connection_))
@@ -135,6 +137,7 @@ public:
             Config_->ProxyDiscoveryCache,
             RootClient_))
         , SignatureValidator_(std::move(signatureValidator))
+        , HeavyCommandInvoker_(std::move(heavyCommandInvoker))
         , StickyTransactionPool_(CreateStickyTransactionPool(Logger()))
     {
         // Register all commands.
@@ -181,7 +184,6 @@ public:
         REGISTER    (TSetCommand,                          "set",                             Structured, Structured, true,  false, ApiVersion4);
         REGISTER    (TMultisetAttributesCommand,           "multiset_attributes",             Structured, Structured, true,  false, ApiVersion4);
         REGISTER    (TExternalizeCommand,                  "externalize",                     Null,       Null,       true,  false, ApiVersion4);
-        REGISTER    (TInternalizeCommand,                  "internalize",                     Null,       Null,       true,  false, ApiVersion4);
 
         REGISTER    (TWriteFileCommand,                    "write_file",                      Binary,     Null,       true,  true,  ApiVersion3);
         REGISTER    (TWriteFileCommand,                    "write_file",                      Binary,     Structured, true,  true,  ApiVersion4);
@@ -190,9 +192,13 @@ public:
         REGISTER_ALL(TGetFileFromCacheCommand,             "get_file_from_cache",             Null,       Structured, false, false);
         REGISTER_ALL(TPutFileToCacheCommand,               "put_file_to_cache",               Null,       Structured, true,  false);
 
+        REGISTER_ALL(TPartitionFileCommand,                "partition_file",                  Null,       Structured, false, false);
+
+        REGISTER    (TReadFilePartitionCommand,            "read_file_partition",             Null,       Binary,     false, true , ApiVersion4);
+
         REGISTER    (TWriteTableCommand,                   "write_table",                     Tabular,    Null,       true,  true , ApiVersion3);
         REGISTER    (TWriteTableCommand,                   "write_table",                     Tabular,    Structured, true,  true , ApiVersion4);
-        REGISTER_ALL(TGetTableColumnarStatisticsCommand,   "get_table_columnar_statistics",   Null,       Structured, false, false);
+        REGISTER_ALL(TGetTableColumnarStatisticsCommand,   "get_table_columnar_statistics",   Null,       Structured, false, true);
         REGISTER_ALL(TReadTableCommand,                    "read_table",                      Null,       Tabular,    false, true );
         REGISTER_ALL(TReadBlobTableCommand,                "read_blob_table",                 Null,       Binary,     false, true );
         REGISTER_ALL(TLocateSkynetShareCommand,            "locate_skynet_share",             Null,       Structured, false, true );
@@ -337,6 +343,7 @@ public:
         REGISTER_ALL(TExecuteBatchCommand,                 "execute_batch",                   Null,       Structured, true,  false);
 
         REGISTER    (TDiscoverProxiesCommand,              "discover_proxies",                Null,       Structured, false, false, ApiVersion4);
+        REGISTER_ALL(TCheckClusterLivenessCommand,         "check_cluster_liveness",          Null,       Structured, false, false);
 
         REGISTER_ALL(TBuildSnapshotCommand,                "build_snapshot",                  Null,       Structured, true,  false);
         REGISTER_ALL(TBuildMasterSnapshotsCommand,         "build_master_snapshots",          Null,       Structured, true,  false);
@@ -404,6 +411,10 @@ public:
         REGISTER    (TRemovePipelineSpecCommand,           "remove_pipeline_spec",            Null,       Structured, true,  false, ApiVersion4);
         REGISTER    (TGetPipelineDynamicSpecCommand,       "get_pipeline_dynamic_spec",       Null,       Structured, false, false, ApiVersion4);
         REGISTER    (TSetPipelineDynamicSpecCommand,       "set_pipeline_dynamic_spec",       Structured, Structured, true,  false, ApiVersion4);
+        REGISTER(TGetPipelineDynamicSpecPatchesCommand, "get_pipeline_dynamic_spec_patches", Null, Structured, false, false, ApiVersion4);
+        REGISTER(TPatchPipelineDynamicSpecCommand, "patch_pipeline_dynamic_spec", Structured, Structured, true, false, ApiVersion4);
+        REGISTER(TCancelPipelineDynamicSpecPatchCommand, "cancel_pipeline_dynamic_spec_patch", Null, Structured, true, false, ApiVersion4);
+        REGISTER(TResetPipelineDynamicSpecCommand, "reset_pipeline_dynamic_spec", Null, Structured, true, false, ApiVersion4);
         REGISTER    (TRemovePipelineDynamicSpecCommand,    "remove_pipeline_dynamic_spec",    Null,       Structured, true,  false, ApiVersion4);
         REGISTER    (TStartPipelineCommand,                "start_pipeline",                  Null,       Structured, true,  false, ApiVersion4);
         REGISTER    (TStopPipelineCommand,                 "stop_pipeline",                   Null,       Structured, true,  false, ApiVersion4);
@@ -438,6 +449,8 @@ public:
             REGISTER_ALL(TReferenceLeaseCommand,            "reference_lease",                        Null,       Structured, true,  false);
             REGISTER_ALL(TUnreferenceLeaseCommand,          "unreference_lease",                      Null,       Structured, true,  false);
             REGISTER_ALL(TForsakeChaosCoordinator,          "forsake_chaos_coordinator",              Null,       Null,       true,  true );
+            REGISTER_ALL(TForsakeChaosShortcut,             "forsake_chaos_shortcut",                 Null,       Null,       true,  true );
+            REGISTER_ALL(TRemoveChaosCellMailbox,           "remove_chaos_cell_mailbox",              Null,       Null,       true,  true );
             REGISTER_ALL(TGetOrderedTabletSafeTrimRowCount, "get_ordered_tablet_safe_trim_row_count", Null,       Structured, false, false);
             REGISTER_ALL(TGetConnectionOrchidValue,         "get_connection_orchid_value",            Null,       Structured, false, false);
         }
@@ -467,10 +480,10 @@ public:
         YT_VERIFY(entry.Descriptor.InputType == EDataType::Null || request.InputStream);
         YT_VERIFY(entry.Descriptor.OutputType == EDataType::Null || request.OutputStream);
 
-        YT_LOG_DEBUG("Command received (RequestId: %" PRIx64 ", Command: %v, User: %v)",
-            request.Id,
-            request.CommandName,
-            identity.User);
+        YT_TLOG_DEBUG("Command received")
+            .WithFormat("RequestId", "%" PRIx64, request.Id)
+            .With("Command", request.CommandName)
+            .With("User", identity.User);
 
         auto options = TClientOptions::FromAuthenticationIdentity(identity);
         options.RequirePasswordInAuthenticationCommands = Config_->RequirePasswordInAuthenticationCommands;
@@ -479,6 +492,7 @@ public:
             ? std::make_optional(New<NAuth::TServiceTicketFixedAuth>(*request.ServiceTicket))
             : std::nullopt;
         options.MultiproxyTargetCluster = Config_->MultiproxyTargetCluster;
+        options.AbandonMasterTransactionsOnFailedCommit = Config_->AbandonMasterTransactionsOnFailedCommit;
 
         auto client = ClientCache_->Get(identity, options);
 
@@ -491,11 +505,11 @@ public:
             request);
 
         return BIND(&TDriver::DoExecute, entry.Execute, context)
-            .AsyncVia(Connection_->GetInvoker())
+            .AsyncVia(GetCommandInvoker(entry.Descriptor))
             .Run();
     }
 
-    std::optional<TCommandDescriptor> FindCommandDescriptor(const TString& commandName) const override
+    std::optional<TCommandDescriptor> FindCommandDescriptor(const std::string& commandName) const override
     {
         auto it = CommandNameToEntry_.find(commandName);
         return it == CommandNameToEntry_.end() ? std::nullopt : std::make_optional(it->second.Descriptor);
@@ -562,6 +576,7 @@ private:
     IProxyDiscoveryCachePtr ProxyDiscoveryCache_;
     const ISignatureGeneratorPtr SignatureGenerator_;
     const ISignatureValidatorPtr SignatureValidator_;
+    const IInvokerPtr HeavyCommandInvoker_;
 
     class TCommandContext;
     using TCommandContextPtr = TIntrusivePtr<TCommandContext>;
@@ -575,7 +590,7 @@ private:
         TExecuteCallback Execute;
     };
 
-    THashMap<TString, TCommandEntry> CommandNameToEntry_;
+    THashMap<std::string, TCommandEntry> CommandNameToEntry_;
 
 
     template <class TCommand>
@@ -590,13 +605,18 @@ private:
         YT_VERIFY(CommandNameToEntry_.emplace(descriptor.CommandName, entry).second);
     }
 
+    IInvokerPtr GetCommandInvoker(const TCommandDescriptor& descriptor) const
+    {
+        return descriptor.Heavy && HeavyCommandInvoker_
+            ? HeavyCommandInvoker_
+            : Connection_->GetInvoker();
+    }
+
     static void DoExecute(TExecuteCallback executeCallback, TCommandContextPtr context)
     {
         const auto& request = context->Request();
 
-        if (request.LoggingTags) {
-            Logger().WithRawTag(*request.LoggingTags);
-        }
+        auto Logger = DriverLogger().WithTags(request.LoggingTags);
 
         NTracing::TChildTraceContextGuard commandSpan(ConcatToString(TStringBuf("Driver:"), request.CommandName));
         NTracing::AnnotateTraceContext([&] (const auto& traceContext) {
@@ -604,10 +624,10 @@ private:
             traceContext->AddTag("request_id", request.Id);
         });
 
-        YT_LOG_DEBUG("Command started (RequestId: %" PRIx64 ", Command: %v, User: %v)",
-            request.Id,
-            request.CommandName,
-            request.AuthenticatedUser);
+        YT_TLOG_DEBUG("Command started")
+            .WithFormat("RequestId", "%" PRIx64, request.Id)
+            .With("Command", request.CommandName)
+            .With("User", request.AuthenticatedUser);
 
         TError result;
         try {
@@ -617,15 +637,16 @@ private:
         }
 
         if (result.IsOK()) {
-            YT_LOG_DEBUG("Command completed (RequestId: %" PRIx64 ", Command: %v, User: %v)",
-                request.Id,
-                request.CommandName,
-                request.AuthenticatedUser);
+            YT_TLOG_DEBUG("Command completed")
+                .WithFormat("RequestId", "%" PRIx64, request.Id)
+                .With("Command", request.CommandName)
+                .With("User", request.AuthenticatedUser);
         } else {
-            YT_LOG_DEBUG(result, "Command failed (RequestId: %" PRIx64 ", Command: %v, User: %v)",
-                request.Id,
-                request.CommandName,
-                request.AuthenticatedUser);
+            YT_TLOG_DEBUG("Command failed")
+                .WithFormat("RequestId", "%" PRIx64, request.Id)
+                .With("Command", request.CommandName)
+                .With("User", request.AuthenticatedUser)
+                .With(result);
         }
 
         context->Finish();
@@ -728,7 +749,7 @@ private:
             Serialize(yson, consumer.get());
 
             consumer->Flush();
-            syncOutputStream->Flush();
+            syncOutputStream->Finish();
         }
 
         void Finish()
@@ -755,7 +776,8 @@ private:
 IDriverPtr CreateDriver(
     IConnectionPtr connection,
     TDriverConfigPtr config,
-    ISignatureValidatorPtr signatureValidator)
+    ISignatureValidatorPtr signatureValidator,
+    IInvokerPtr heavyCommandInvoker)
 {
     YT_VERIFY(connection);
     YT_VERIFY(config);
@@ -764,7 +786,8 @@ IDriverPtr CreateDriver(
     return New<TDriver>(
         std::move(config),
         std::move(connection),
-        std::move(signatureValidator));
+        std::move(signatureValidator),
+        std::move(heavyCommandInvoker));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

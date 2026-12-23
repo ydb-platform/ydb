@@ -8,6 +8,7 @@ using TCounterPtr = ::NMonitoring::TDynamicCounters::TCounterPtr;
 
 #define TOPIC_COUNTERS_HISTOGRAM_SETUP ::NMonitoring::ExplicitHistogram({0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100})
 
+//! Counters for write throughput, buffered messages, errors, and memory usage.
 struct TWriterCounters : public TThrRefBase {
     using TSelf = TWriterCounters;
     using TPtr = TIntrusivePtr<TSelf>;
@@ -54,6 +55,7 @@ struct TWriterCounters : public TThrRefBase {
     ::NMonitoring::THistogramPtr CompressedBytesInflightUsageByTime;
 };
 
+//! Counters for read throughput, buffered messages, errors, and memory usage.
 struct TReaderCounters: public TThrRefBase {
     using TSelf = TReaderCounters;
     using TPtr = TIntrusivePtr<TSelf>;
@@ -70,6 +72,8 @@ struct TReaderCounters: public TThrRefBase {
         BytesInflightTotal = counters->GetCounter("bytesInflightTotal", false);
         MessagesInflight = counters->GetCounter("messagesInflight", false);
 
+        ReadSizeBudget = counters->GetCounter("readSizeBudget", false);
+
         TotalBytesInflightUsageByTime = counters->GetHistogram("totalBytesInflightUsageByTime", TOPIC_COUNTERS_HISTOGRAM_SETUP);
         UncompressedBytesInflightUsageByTime = counters->GetHistogram("uncompressedBytesInflightUsageByTime", TOPIC_COUNTERS_HISTOGRAM_SETUP);
         CompressedBytesInflightUsageByTime = counters->GetHistogram("compressedBytesInflightUsageByTime", TOPIC_COUNTERS_HISTOGRAM_SETUP);
@@ -81,6 +85,9 @@ struct TReaderCounters: public TThrRefBase {
     TCounterPtr BytesRead;
     TCounterPtr MessagesRead;
     TCounterPtr BytesReadCompressed;
+
+    //! Client-side bytes available to grant in the next read request. Resets to zero when the grant is sent.
+    TCounterPtr ReadSizeBudget;
 
     TCounterPtr BytesInflightUncompressed;
     TCounterPtr BytesInflightCompressed;
@@ -101,6 +108,7 @@ struct TReaderCounters: public TThrRefBase {
     ::NMonitoring::THistogramPtr CompressedBytesInflightUsageByTime;
 };
 
+//! Initializes any missing reader counters and histograms.
 inline void MakeCountersNotNull(TReaderCounters& counters) {
     if (!counters.Errors) {
         counters.Errors = MakeIntrusive<::NMonitoring::TCounterForPtr>(true);
@@ -120,6 +128,10 @@ inline void MakeCountersNotNull(TReaderCounters& counters) {
 
     if (!counters.BytesReadCompressed) {
         counters.BytesReadCompressed = MakeIntrusive<::NMonitoring::TCounterForPtr>(true);
+    }
+
+    if (!counters.ReadSizeBudget) {
+        counters.ReadSizeBudget = MakeIntrusive<::NMonitoring::TCounterForPtr>(true);
     }
 
     if (!counters.BytesInflightUncompressed) {
@@ -152,12 +164,14 @@ inline void MakeCountersNotNull(TReaderCounters& counters) {
     }
 }
 
+//! Returns whether any reader counter or histogram is missing.
 inline bool HasNullCounters(TReaderCounters& counters) {
     return !counters.Errors
         || !counters.CurrentSessionLifetimeMs
         || !counters.BytesRead
         || !counters.MessagesRead
         || !counters.BytesReadCompressed
+        || !counters.ReadSizeBudget
         || !counters.BytesInflightUncompressed
         || !counters.BytesInflightCompressed
         || !counters.BytesInflightTotal

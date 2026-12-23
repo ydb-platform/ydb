@@ -1,4 +1,5 @@
 #include "import.h"
+#include "parquet_progress.h"
 
 #include <util/stream/format.h>
 #include <util/stream/input.h>
@@ -111,8 +112,10 @@ std::shared_ptr<IInputStream> SkipBOMIfPresent(IInputStream* input, bool verbose
         }
         return nullptr; // BOM found and skipped, return nullptr to use original stream
     }
-    TString bomData(bom, read);
-    auto bomStream = std::make_shared<TMemoryInput>(bomData.data(), bomData.size());
+    // bomStream views the bytes of bomData, so the very same object must live as long as the
+    // returned stream: keep it on the heap and share it with the deleter (a copy would not do)
+    auto bomData = std::make_shared<TString>(bom, read);
+    auto bomStream = std::make_shared<TMemoryInput>(bomData->data(), bomData->size());
 
     // Create a multiInput that will use the streams and manage the lifetime of bomStream and bomData
     return std::shared_ptr<IInputStream>(
@@ -429,18 +432,19 @@ public:
     TProgressFile(const TString& sourceFilePath)
         : SourceFilePath(sourceFilePath)
     {
-        TString progressFileName;
         if (SourceFilePath.empty()) {
-            progressFileName = "std_input";
-        } else {
-            std::vector<TString> pathParts;
-            StringSplitter(SourceFilePath).Split('/').Collect(&pathParts);
-            for (ui32 i = 0; i < pathParts.size(); ++i) {
-                if (i > 0) {
-                    progressFileName += '_';
-                }
-                progressFileName += pathParts[i];
+            // Stdin cannot be resumed and has no stable identity. Keep its
+            // progress in memory so concurrent imports do not share a file.
+            return;
+        }
+        TString progressFileName;
+        std::vector<TString> pathParts;
+        StringSplitter(SourceFilePath).Split('/').Collect(&pathParts);
+        for (ui32 i = 0; i < pathParts.size(); ++i) {
+            if (i > 0) {
+                progressFileName += '_';
             }
+            progressFileName += pathParts[i];
         }
         ProgressFilePath = TFsPath(pathToProgressFiles).Child(progressFileName);
         ProgressFilePath.Fix();
@@ -472,6 +476,9 @@ public:
     }
 
     bool Save() {
+        if (!ProgressFilePath.IsDefined()) {
+            return true;
+        }
         if (FailedToSave) {
             // Failed to save once, do not try to save again
             return false;
@@ -574,6 +581,7 @@ class TImportFileClient::TImpl {
 public:
     explicit TImpl(const TDriver& driver, const TClientCommand::TConfig& rootConfig,
                                      const TImportFileSettings& settings);
+    ~TImpl();
     TStatus Import(const TVector<TString>& filePaths, const TString& dbPath);
 
 private:
@@ -673,6 +681,21 @@ TImportFileClient::TImpl::TImpl(const TDriver& driver, const TClientCommand::TCo
         RetryPool->Start(Settings.Threads_);
     }
     RequestsInflight = std::make_unique<std::counting_semaphore<>>(Settings.MaxInFlightRequests_);
+}
+
+TImportFileClient::TImpl::~TImpl() {
+    if (FileProgressPool) {
+        FileProgressPool->Stop();
+    }
+    if (RetryPool) {
+        RetryPool->Stop();
+    }
+    if (ProcessingPool) {
+        ProcessingPool->Stop();
+    }
+    if (TableClient) {
+        TableClient->Stop().Wait();
+    }
 }
 
 TStatus TImportFileClient::TImpl::Import(const TVector<TString>& filePaths, const TString& dbPath) {
@@ -857,8 +880,6 @@ TStatus TImportFileClient::TImpl::Import(const TVector<TString>& filePaths, cons
                     case EDataFormat::JsonBase64:
                         return UpsertJson(input, dbPath, fileSizeHint, progressCallback, confirmProgressCallback);
                     case EDataFormat::Parquet:
-                        // For Parquet, progress is row-based internally, so we pass the same
-                        // callback for both buffered and confirmed (they stay in sync)
                         return UpsertParquet(filePath, dbPath, progressCallback, confirmProgressCallback);
                     default:
                         break;
@@ -1175,7 +1196,6 @@ TStatus TImportFileClient::TImpl::UpsertCsv(IInputStream& input,
 
                     UpsertTValueBufferOnArena(dbPath, std::move(buildOnArenaFunc))
                         .Apply([&, batchStatus](const TAsyncStatus& asyncStatus) {
-                            jobInflightManager->ReleaseJob();
                             if (asyncStatus.GetValueSync().IsSuccess()) {
                                 batchStatus->Completed = true;
                                 if (!FileProgressPool->AddFunc(saveProgressIfAny) && !Failed.exchange(true)) {
@@ -1183,6 +1203,7 @@ TStatus TImportFileClient::TImpl::UpsertCsv(IInputStream& input,
                                         "Couldn't add worker func to save progress"));
                                 }
                             }
+                            jobInflightManager->ReleaseJob();
                             return asyncStatus;
                         });
                 }
@@ -1207,7 +1228,6 @@ TStatus TImportFileClient::TImpl::UpsertCsv(IInputStream& input,
                                 // batch was read successfully, sending data via Apache Arrow
                                 UpsertTValueBufferParquet(dbPath, std::move(batch), writeOptions)
                                     .Apply([&, batchStatus](const TAsyncStatus& asyncStatus) {
-                                        jobInflightManager->ReleaseJob();
                                         if (asyncStatus.GetValueSync().IsSuccess()) {
                                             batchStatus->Completed = true;
                                             if (!FileProgressPool->AddFunc(saveProgressIfAny) && !Failed.exchange(true)) {
@@ -1215,6 +1235,7 @@ TStatus TImportFileClient::TImpl::UpsertCsv(IInputStream& input,
                                                     "Couldn't add worker func to save progress"));
                                             }
                                         }
+                                        jobInflightManager->ReleaseJob();
                                         return asyncStatus;
                                     });
                             } else {
@@ -1231,6 +1252,7 @@ TStatus TImportFileClient::TImpl::UpsertCsv(IInputStream& input,
                         if (!Failed.exchange(true)) {
                             ErrorStatus = MakeHolder<TStatus>(MakeStatus(EStatus::INTERNAL_ERROR, error));
                         }
+                        jobInflightManager->ReleaseJob();
                     }
                 }
                 break;
@@ -1394,7 +1416,6 @@ TStatus TImportFileClient::TImpl::UpsertCsvByBlocks(const TString& filePath,
                             return parser.BuildListOnArena(buffer, filePath, arena);
                         })
                         .Apply([&jobsInflight, &confirmedBytes, &writeProgress, batchSizeBytes](const TAsyncStatus& asyncStatus) {
-                            jobsInflight.release();
                             auto status = asyncStatus.GetValueSync();
                             if (status.IsSuccess()) {
                                 confirmedBytes.fetch_add(batchSizeBytes, std::memory_order_relaxed);
@@ -1402,6 +1423,7 @@ TStatus TImportFileClient::TImpl::UpsertCsvByBlocks(const TString& filePath,
                                     writeProgress();
                                 }
                             }
+                            jobsInflight.release();
                             return asyncStatus;
                         });
                 } catch (const std::exception& e) {
@@ -1608,6 +1630,12 @@ TStatus TImportFileClient::TImpl::UpsertParquet([[maybe_unused]] const TString& 
     }
     std::shared_ptr<arrow::io::ReadableFile> readableFile = *fileResult;
 
+    auto fileSizeResult = readableFile->GetSize();
+    if (!fileSizeResult.ok()) {
+        return MakeStatus(EStatus::BAD_REQUEST, TStringBuilder() << "Unable to get parquet file size: " << fileSizeResult.status().ToString());
+    }
+    const ui64 fileSize = *fileSizeResult;
+
     std::unique_ptr<parquet::arrow::FileReader> fileReader;
 
     arrow::Status st;
@@ -1632,22 +1660,7 @@ TStatus TImportFileClient::TImpl::UpsertParquet([[maybe_unused]] const TString& 
         return MakeStatus(EStatus::BAD_REQUEST, TStringBuilder() << "Error while getting RecordBatchReader: " << st.ToString());
     }
 
-    std::atomic<ui64> uploadedRows = 0;
-    std::atomic<ui64> confirmedRows = 0;
-    auto uploadedRowsCallback = [&](ui64 rows) {
-        ui64 uploadedRowsValue = uploadedRows.fetch_add(rows);
-
-        if (progressCallback) {
-            progressCallback(uploadedRowsValue + rows, numRows);
-        }
-    };
-    auto confirmedRowsCallback = [&](ui64 rows) {
-        ui64 confirmedRowsValue = confirmedRows.fetch_add(rows);
-
-        if (confirmProgressCallback) {
-            confirmProgressCallback(confirmedRowsValue + rows);
-        }
-    };
+    NPrivate::TParquetImportProgress progress(numRows, fileSize, progressCallback, confirmProgressCallback);
 
     std::vector<TAsyncStatus> inFlightRequests;
 
@@ -1663,12 +1676,18 @@ TStatus TImportFileClient::TImpl::UpsertParquet([[maybe_unused]] const TString& 
         if (!batch) {
             break;
         }
+        // Only the reader thread updates buffered progress. In particular, the
+        // callback's per-file lastReportedBytes is not accessed by batch workers.
+        progress.OnRead(batch->num_rows());
 
         auto upsertParquetBatch = [&, batch = std::move(batch)]() {
             const TString strSchema = NYdb_cli::NArrow::SerializeSchema(*batch->schema());
             const size_t totalSize = NYdb_cli::NArrow::GetBatchDataSize(batch);
-            const size_t sliceCount =
+            const size_t estimatedSliceCount =
                 (totalSize / (size_t)Settings.BytesPerRequest_) + (totalSize % Settings.BytesPerRequest_ != 0 ? 1 : 0);
+            // Keep a nonzero divisor even for empty batches, and at least one row
+            // per slice for nonempty batches.
+            const size_t sliceCount = Max<size_t>(1, Min<size_t>(batch->num_rows(), estimatedSliceCount));
             const i64 rowsInSlice = batch->num_rows() / sliceCount;
 
             for (i64 currentRow = 0; currentRow < batch->num_rows(); currentRow += rowsInSlice) {
@@ -1697,9 +1716,7 @@ TStatus TImportFileClient::TImpl::UpsertParquet([[maybe_unused]] const TString& 
                         if (!status.IsSuccess())
                             return status;
 
-                        auto numRowsUploaded = rowsBatch->num_rows();
-                        uploadedRowsCallback(numRowsUploaded);
-                        confirmedRowsCallback(numRowsUploaded);
+                        progress.OnConfirm(rowsBatch->num_rows());
                     } else {
                         // Split current slice.
                         i64 halfLen = rowsBatch->num_rows() / 2;
@@ -1720,7 +1737,16 @@ TStatus TImportFileClient::TImpl::UpsertParquet([[maybe_unused]] const TString& 
         }
     }
 
-    return WaitForQueue(0, inFlightRequests);
+    auto status = WaitForQueue(0, inFlightRequests);
+    if (status.IsSuccess()) {
+        // An empty Parquet file still contains metadata bytes.
+        if (numRows == 0) {
+            progress.OnRead(0);
+            progress.OnConfirm(0);
+        }
+        TotalBytesRead += fileSize;
+    }
+    return status;
 #endif
 }
 

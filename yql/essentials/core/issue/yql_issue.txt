@@ -137,6 +137,10 @@ ids {
   severity: S_ERROR
 }
 ids {
+  code: CORE_REPEAT_TRANSFORM_LIMIT_EXCEEDED
+  severity: S_ERROR
+}
+ids {
   code: KIKIMR_LOCKS_INVALIDATED
   severity: S_ERROR
   format: "Transaction locks invalidated."
@@ -314,6 +318,10 @@ ids {
 }
 ids {
   code: KIKIMR_DISK_GROUP_OUT_OF_SPACE
+  severity: S_ERROR
+}
+ids {
+  code: KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED
   severity: S_ERROR
 }
 ids {
@@ -693,6 +701,10 @@ ids {
   severity: S_WARNING
 }
 ids {
+  code: YQL_NO_STATEMENTS
+  severity: S_ERROR
+}
+ids {
   code: CORE_LINEAGE_INTERNAL_ERROR
   severity: S_WARNING
 }
@@ -746,5 +758,9 @@ ids {
 }
 ids {
   code: FMR_UDF_TERMINATE
+  severity: S_ERROR
+}
+ids {
+  code: SPARK_UNSUPPORTED_PROTO_ELEMENT
   severity: S_ERROR
 }

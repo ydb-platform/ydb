@@ -2,17 +2,14 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
-#include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/tx.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 
 #include <util/random/random.h>
 
-#define TXLOG_LOG(priority, stream) \
-    LOG_LOG_S(*TlsActivationContext, priority, NKikimrServices::LONG_TX_SERVICE, LogPrefix << stream)
-#define TXLOG_DEBUG(stream) TXLOG_LOG(NActors::NLog::PRI_DEBUG, stream)
-#define TXLOG_NOTICE(stream) TXLOG_LOG(NActors::NLog::PRI_NOTICE, stream)
-#define TXLOG_ERROR(stream) TXLOG_LOG(NActors::NLog::PRI_ERROR, stream)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::LONG_TX_SERVICE
 
 namespace NKikimr {
 namespace NLongTxService {
@@ -45,7 +42,9 @@ namespace NLongTxService {
 
     private:
         void SendNavigateRequest() {
-            TXLOG_DEBUG("Sending navigate request for " << DatabaseName);
+            YDB_LOG_DEBUG("Sending navigate request",
+                {"logPrefix", LogPrefix},
+                {"databaseName", DatabaseName});
             auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
             request->DatabaseName = DatabaseName;
             auto& entry = request->ResultSet.emplace_back();
@@ -64,7 +63,9 @@ namespace NLongTxService {
         }
 
         void Handle(TEvents::TEvUndelivered::TPtr& ev) {
-            TXLOG_DEBUG("Received undelivered from " << ev->Sender);
+            YDB_LOG_DEBUG("Received undelivered",
+                {"logPrefix", LogPrefix},
+                {"sender", ev->Sender});
             ReplyError(Ydb::StatusIds::UNAVAILABLE, "An essential service is unavailable");
         }
 
@@ -72,7 +73,9 @@ namespace NLongTxService {
             NSchemeCache::TSchemeCacheNavigate* resp = ev->Get()->Request.Get();
 
             const auto& entry = resp->ResultSet.at(0);
-            TXLOG_DEBUG("Received navigate response status " << entry.Status);
+            YDB_LOG_DEBUG("Received navigate response status",
+                {"logPrefix", LogPrefix},
+                {"status", entry.Status});
 
             switch (entry.Status) {
                 case NSchemeCache::TSchemeCacheNavigate::EStatus::Ok:
@@ -95,7 +98,7 @@ namespace NLongTxService {
                 case NSchemeCache::TSchemeCacheNavigate::EStatus::RedirectLookupError:
                 case NSchemeCache::TSchemeCacheNavigate::EStatus::LookupError:
                     return ReplyError(Ydb::StatusIds::UNAVAILABLE, "Schema service unavailable");
-                
+
                 case NSchemeCache::TSchemeCacheNavigate::EStatus::AccessDenied:
                     return ReplyError(Ydb::StatusIds::UNAUTHORIZED, "Access denied");
             }
@@ -126,7 +129,9 @@ namespace NLongTxService {
 
         void SendAcquireStep(ui64 coordinator) {
             if (WaitingCoordinators.insert(coordinator).second) {
-                TXLOG_DEBUG("Sending acquire step to coordinator " << coordinator);
+                YDB_LOG_DEBUG("Sending acquire step to coordinator",
+                    {"logPrefix", LogPrefix},
+                    {"coordinator", coordinator});
                 SendToTablet(coordinator, MakeHolder<TEvTxProxy::TEvAcquireReadStep>(coordinator));
             }
         }
@@ -143,9 +148,10 @@ namespace NLongTxService {
             const auto* msg = ev->Get();
             const ui64 tabletId = msg->TabletId;
 
-            TXLOG_DEBUG("Delivery problem"
-                << " TabletId# " << tabletId
-                << " NotDelivered# " << msg->NotDelivered);
+            YDB_LOG_DEBUG("Delivery problem",
+                {"logPrefix", LogPrefix},
+                {"tabletId", tabletId},
+                {"notDelivered", msg->NotDelivered});
 
             WaitingCoordinators.erase(tabletId);
             if (WaitingCoordinators.empty() && !BackupCoordinators.empty()) {
@@ -162,7 +168,9 @@ namespace NLongTxService {
         void Handle(TEvTxProxy::TEvAcquireReadStepResult::TPtr& ev) {
             const auto* msg = ev->Get();
             const ui64 step = msg->Record.GetStep();
-            TXLOG_DEBUG("Received read step " << step);
+            YDB_LOG_DEBUG("Received read step",
+                {"logPrefix", LogPrefix},
+                {"step", step});
             ReplySuccess(TRowVersion(step, Max<ui64>()));
         }
 
@@ -173,7 +181,10 @@ namespace NLongTxService {
         }
 
         void ReplyError(Ydb::StatusIds::StatusCode status, const TString& message) {
-            TXLOG_DEBUG("Replying with error " << status << ": " << message);
+            YDB_LOG_DEBUG("Replying with error",
+                {"logPrefix", LogPrefix},
+                {"status", status},
+                {"message", message});
             NYql::TIssues issues;
             issues.AddIssue(message);
             Send(Parent, new TEvPrivate::TEvAcquireSnapshotFinished(status, std::move(issues)), 0, Cookie);
@@ -203,13 +214,18 @@ namespace NLongTxService {
         req.DatabaseName = databaseName;
         req.UserRequests.swap(state.PendingUserRequests);
         req.BeginTxRequests.swap(state.PendingBeginTxRequests);
-        Register(new TAcquireSnapshotActor(SelfId(), reqId, databaseName));
         state.ActiveRequests.insert(reqId);
+        StartAcquireSnapshotAttempt(reqId, databaseName);
 
+        // Count the batch once, including any freshness retries it needs.
         if (Settings.Counters) {
             Settings.Counters->AcquireReadSnapshotOutRequests->Inc();
             Settings.Counters->AcquireReadSnapshotOutInFlight->Inc();
         }
+    }
+
+    void TLongTxServiceActor::StartAcquireSnapshotAttempt(ui64 requestId, const TString& databaseName) {
+        Register(new TAcquireSnapshotActor(SelfId(), requestId, databaseName));
     }
 
 } // namespace NLongTxService

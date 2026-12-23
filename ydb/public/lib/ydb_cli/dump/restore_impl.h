@@ -2,6 +2,8 @@
 
 #include "dump.h"
 
+#include <ydb/public/lib/ydb_cli/common/recursive_remove.h>
+
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/cms/cms.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/coordination/coordination.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
@@ -188,6 +190,11 @@ struct TFsBackupEntry {
     }
 };
 
+struct TPendingConsumersRestore {
+    TString TopicPath;
+    std::vector<NTopic::TConsumer> Consumers;
+};
+
 } // NPrivate
 
 class TRestoreClient {
@@ -212,6 +219,8 @@ class TRestoreClient {
     TRestoreResult RestoreChangefeeds(const TFsPath& path, const TString& dbPath);
     TRestoreResult RestorePermissions(const TFsPath& fsPath, const TString& dbPath, const TRestoreSettings& settings, bool isAlreadyExisting, bool isSystemObject);
     TRestoreResult RestoreConsumers(const TString& topicPath, const std::vector<NTopic::TConsumer>& consumers);
+    void ScheduleConsumersRestore(const TString& topicPath, std::vector<NTopic::TConsumer> consumers);
+    TRestoreResult RestorePendingConsumers();
 
     TRestoreResult FindClusterRootPath();
     TRestoreResult ReplaceClusterRoot(TString& outPath);
@@ -257,6 +266,7 @@ private:
     NTable::TTableClient TableClient;
     NTopic::TTopicClient TopicClient;
     NCoordination::TClient CoordinationNodeClient;
+    NConsoleClient::NInternal::TRemover Remover;
     NRateLimiter::TRateLimiterClient RateLimiterClient;
     NQuery::TQueryClient QueryClient;
     NCms::TCmsClient CmsClient;
@@ -266,6 +276,7 @@ private:
     TDriverConfig DriverConfig;
     TString ClusterRootPath;
     NPrivate::TDelayedRestoreManager DelayedRestoreManager;
+    TVector<NPrivate::TPendingConsumersRestore> PendingConsumersRestores;
     THashMap<TString, NScheme::ESchemeEntryType> ExistingEntries;
 
     friend class NPrivate::TDelayedRestoreManager;

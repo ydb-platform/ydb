@@ -1,18 +1,18 @@
-#include "scan.h"
+#include "factory.h"
 
-#include <ydb/core/kqp/compute_actor/kqp_compute_events.h>
+#include <ydb/core/kqp/common/events/scan.h>
 
 #include <ydb/core/sys_view/auth/group_members.h>
 #include <ydb/core/sys_view/auth/groups.h>
 #include <ydb/core/sys_view/auth/owners.h>
 #include <ydb/core/sys_view/auth/permissions.h>
 #include <ydb/core/sys_view/auth/users.h>
+#include <ydb/core/sys_view/common/common.h>
 #include <ydb/core/sys_view/common/registry.h>
 #include <ydb/core/sys_view/compile_cache/compile_cache.h>
 #include <ydb/core/sys_view/nodes/nodes.h>
 #include <ydb/core/sys_view/partition_stats/partition_stats.h>
 #include <ydb/core/sys_view/partition_stats/top_partitions.h>
-#include <ydb/core/sys_view/pg_tables/pg_tables.h>
 #include <ydb/core/sys_view/query_stats/query_metrics.h>
 #include <ydb/core/sys_view/query_stats/query_stats.h>
 #include <ydb/core/sys_view/resource_pool_classifiers/resource_pool_classifiers.h>
@@ -26,16 +26,33 @@
 #include <ydb/core/sys_view/storage/vslots.h>
 #include <ydb/core/sys_view/streaming_queries/streaming_queries.h>
 #include <ydb/core/sys_view/tablets/tablets.h>
+#include <ydb/core/sys_view/udf_modules/udf_modules.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/core/log.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::SYSTEM_VIEWS
+
 namespace NKikimr {
 namespace NSysView {
 
 using NKikimrSysView::ESysViewType;
+
+namespace {
+
+THolder<NActors::IActor> CreateSystemViewScanImpl(const NActors::TActorId& ownerId, ui32 scanId,
+    const TString& database, const TMaybe<NKikimrSysView::TSysViewDescription>& sysViewInfo,
+    const TTableId& tableId, const TString& tablePath,
+    TVector<TSerializedTableRange> ranges, const TArrayRef<NMiniKQL::TKqpComputeContextBase::TColumn>& columns,
+    TIntrusiveConstPtr<NACLib::TUserToken> userToken, bool reverse);
+
+THolder<NActors::IActor> CreateSystemViewScanImpl(const NActors::TActorId& ownerId, ui32 scanId,
+    const TString& database, const TMaybe<NKikimrSysView::TSysViewDescription>& sysViewInfo,
+    const TTableId& tableId, const TString& tablePath,
+    const TTableRange& tableRange, const TArrayRef<NMiniKQL::TKqpComputeContextBase::TColumn>& columns,
+    TIntrusiveConstPtr<NACLib::TUserToken> userToken, bool reverse);
 
 class TSysViewRangesReader : public TActor<TSysViewRangesReader> {
 public:
@@ -75,14 +92,15 @@ public:
             hFunc(NKqp::TEvKqpCompute::TEvScanDataAck, Handle);
             hFunc(NKikimr::NKqp::TEvKqpCompute::TEvScanData, Handle);
             hFunc(NKikimr::NKqp::TEvKqpCompute::TEvScanError, ResendToOwnerAndDie);
+            hFunc(NKikimr::NKqp::TEvKqpCompute::TEvScanWarning, Handle);
             hFunc(NKqp::TEvKqp::TEvAbortExecution, HandleAbortExecution);
             cFunc(TEvents::TEvPoison::EventType, PassAway);
             hFunc(NActors::TEvInterconnect::TEvNodeDisconnected, ResendToOwnerAndDie);
             hFunc(TEvents::TEvUndelivered, ResendToOwnerAndDie);
             hFunc(NKqp::TEvKqpCompute::TEvScanInitActor, Handle);
             default:
-                LOG_CRIT(*TlsActivationContext, NKikimrServices::SYSTEM_VIEWS,
-                    "NSysView: unexpected event 0x%08" PRIx32, ev->GetTypeRewrite());
+                YDB_LOG_CRIT_CTX(*TlsActivationContext, "NSysView: unexpected event",
+                    {"eventType", ev->GetTypeRewrite()});
         }
     }
 
@@ -95,7 +113,7 @@ public:
         Y_DEBUG_ABORT_UNLESS(ack->Sender == OwnerId);
         if (!ScanActorId) {
             if (CurrentRange < Ranges.size()) {
-                auto actor = CreateSystemViewScan(
+                auto actor = CreateSystemViewScanImpl(
                     SelfId(), ScanId, Database, SysViewInfo, TableId, TablePath, Ranges[CurrentRange].ToTableRange(),
                     Columns, UserToken, Reverse);
                 ScanActorId = Register(actor.Release());
@@ -125,14 +143,18 @@ public:
         TBase::Send(OwnerId, THolder(data->Release().Release()));
     }
 
+    void Handle(NKqp::TEvKqpCompute::TEvScanWarning::TPtr& ev) {
+        TBase::Send(OwnerId, ev->Release().Release());
+    }
+
     void HandleAbortExecution(NKqp::TEvKqp::TEvAbortExecution::TPtr& ev) {
-        LOG_ERROR_S(TlsActivationContext->AsActorContext(), NKikimrServices::SYSTEM_VIEWS,
-            "Got abort execution event, actor: " << TBase::SelfId()
-                << ", owner: " << OwnerId
-                << ", scan id: " << ScanId
-                << ", table id: " << TableId
-                << ", code: " << NYql::NDqProto::StatusIds::StatusCode_Name(ev->Get()->Record.GetStatusCode())
-                << ", error: " << ev->Get()->GetIssues().ToOneLineString());
+        YDB_LOG_ERROR("Handle NKqp::TEvKqp::TEvAbortExecution: scan aborted",
+            {"actorId", TBase::SelfId()},
+            {"ownerId", OwnerId},
+            {"scanId", ScanId},
+            {"tableId", TableId},
+            {"statusCode", NYql::NDqProto::StatusIds::StatusCode_Name(ev->Get()->Record.GetStatusCode())},
+            {"error", ev->Get()->GetIssues().ToOneLineString()});
 
         if (ScanActorId) {
             Send(*ScanActorId, THolder(ev->Release().Release()));
@@ -169,7 +191,7 @@ private:
     TMaybe<TActorId> ScanActorId;
 };
 
-THolder<NActors::IActor> CreateSystemViewScan(
+THolder<NActors::IActor> CreateSystemViewScanImpl(
     const NActors::TActorId& ownerId,
     ui32 scanId,
     const TString& database,
@@ -181,8 +203,18 @@ THolder<NActors::IActor> CreateSystemViewScan(
     TIntrusiveConstPtr<NACLib::TUserToken> userToken,
     bool reverse
 ) {
+    if (ranges.empty()) {
+        auto scan = CreateSystemViewScanImpl(ownerId, scanId, database, sysViewInfo, tableId, tablePath,
+            TTableRange({}, false, {}, false), columns, std::move(userToken), reverse);
+        if (auto* mode = dynamic_cast<TSystemViewScanMode*>(scan.Get())) {
+            mode->SetEmptyScan();
+            return scan;
+        }
+        return {};
+    }
+
     if (ranges.size() == 1) {
-        return CreateSystemViewScan(ownerId, scanId, database, sysViewInfo, tableId, tablePath, ranges[0].ToTableRange(),
+        return CreateSystemViewScanImpl(ownerId, scanId, database, sysViewInfo, tableId, tablePath, ranges[0].ToTableRange(),
                                     columns, std::move(userToken), reverse);
     } else {
         return MakeHolder<TSysViewRangesReader>(ownerId, scanId, database, sysViewInfo, tableId, tablePath, ranges,
@@ -190,7 +222,7 @@ THolder<NActors::IActor> CreateSystemViewScan(
     }
 }
 
-THolder<NActors::IActor> CreateSystemViewScan(
+THolder<NActors::IActor> CreateSystemViewScanImpl(
     const NActors::TActorId& ownerId,
     ui32 scanId,
     const TString& database,
@@ -202,6 +234,7 @@ THolder<NActors::IActor> CreateSystemViewScan(
     TIntrusiveConstPtr<NACLib::TUserToken> userToken,
     bool reverse
 ) {
+    Y_UNUSED(tablePath);
     NKikimrSysView::TSysViewDescription sysViewDescription;
     if (sysViewInfo) {
         sysViewDescription = *sysViewInfo;
@@ -212,7 +245,8 @@ THolder<NActors::IActor> CreateSystemViewScan(
         *sysViewDescription.MutableSourceObject() = tableId.PathId.ToProto();
     }
 
-    switch (sysViewDescription.GetType()) {
+    const auto sysViewType = sysViewDescription.GetType();
+    switch (sysViewType) {
     case ESysViewType::EPartitionStats:
         return CreatePartitionStatsScan(ownerId, scanId, database, sysViewDescription, tableRange, columns);
     case ESysViewType::ENodes:
@@ -220,7 +254,7 @@ THolder<NActors::IActor> CreateSystemViewScan(
     case ESysViewType::EQuerySessions:
         return CreateSessionsScan(ownerId, scanId, database, sysViewDescription, tableRange, columns);
     case ESysViewType::ECompileCacheQueries:
-        return CreateCompileCacheQueriesScan(ownerId, scanId, database, sysViewDescription, tableRange, columns);
+        return CreateCompileCacheQueriesScan(ownerId, scanId, database, sysViewDescription, tableRange, columns, std::move(userToken));
     case ESysViewType::ETopQueriesByDurationOneMinute:
     case ESysViewType::ETopQueriesByDurationOneHour:
     case ESysViewType::ETopQueriesByReadBytesOneMinute:
@@ -243,6 +277,7 @@ THolder<NActors::IActor> CreateSystemViewScan(
     case ESysViewType::ETablets:
          return CreateTabletsScan(ownerId, scanId, database, sysViewDescription, tableRange, columns);
     case ESysViewType::EQueryMetricsOneMinute:
+    case ESysViewType::EQueryMetricsOneHour:
         return CreateQueryMetricsScan(ownerId, scanId, database, sysViewDescription, tableRange, columns);
     case ESysViewType::ETopPartitionsByCpuOneMinute:
     case ESysViewType::ETopPartitionsByCpuOneHour:
@@ -250,12 +285,6 @@ THolder<NActors::IActor> CreateSystemViewScan(
     case ESysViewType::ETopPartitionsByTliOneMinute:
     case ESysViewType::ETopPartitionsByTliOneHour:
         return CreateTopPartitionsByTliScan(ownerId, scanId, database, sysViewDescription, tableRange, columns);
-    case ESysViewType::EPgTables:
-        return CreatePgTablesScan(ownerId, scanId, database, sysViewDescription, tablePath, tableRange, columns);
-    case ESysViewType::EInformationSchemaTables:
-        return CreateInformationSchemaTablesScan(ownerId, scanId, database, sysViewDescription, tablePath, tableRange, columns);
-    case ESysViewType::EPgClass:
-        return CreatePgClassScan(ownerId, scanId, database, sysViewDescription, tablePath, tableRange, columns);
     case ESysViewType::EResourcePoolClassifiers:
         return CreateResourcePoolClassifiersScan(ownerId, scanId, database, sysViewDescription, tableRange, columns,
                                                  std::move(userToken), reverse);
@@ -272,15 +301,46 @@ THolder<NActors::IActor> CreateSystemViewScan(
         return NAuth::CreateOwnersScan(ownerId, scanId, database, sysViewDescription, tableRange, columns, std::move(userToken));
     case ESysViewType::EAuthPermissions:
     case ESysViewType::EAuthEffectivePermissions:
-        return NAuth::CreatePermissionsScan(sysViewDescription.GetType() == ESysViewType::EAuthEffectivePermissions,
+        return NAuth::CreatePermissionsScan(sysViewType == ESysViewType::EAuthEffectivePermissions,
                                             ownerId, scanId, database, sysViewDescription, tableRange, columns, std::move(userToken));
     case ESysViewType::EShowCreate:
         return CreateShowCreate(ownerId, scanId, database, sysViewDescription, tableRange, columns, std::move(userToken));
     case ESysViewType::EStreamingQueries:
         return CreateStreamingQueriesScan(ownerId, scanId, database, sysViewDescription, tableRange, columns, std::move(userToken), reverse);
+    case ESysViewType::EUdfModules:
+        return CreateUdfModulesScan(ownerId, scanId, database, sysViewDescription, tableRange, columns, std::move(userToken), reverse);
     default:
         return {};
     }
+}
+
+class TSystemViewScanFactory final : public ISystemViewScanFactory {
+public:
+    THolder<NActors::IActor> Create(const NActors::TActorId& ownerId, ui32 scanId,
+        const TString& database, const TMaybe<NKikimrSysView::TSysViewDescription>& sysViewInfo,
+        const TTableId& tableId, const TString& tablePath,
+        TVector<TSerializedTableRange> ranges, const TArrayRef<NMiniKQL::TKqpComputeContextBase::TColumn>& columns,
+        TIntrusiveConstPtr<NACLib::TUserToken> userToken, bool reverse) const override
+    {
+        return CreateSystemViewScanImpl(ownerId, scanId, database, sysViewInfo, tableId, tablePath,
+            std::move(ranges), columns, std::move(userToken), reverse);
+    }
+
+    THolder<NActors::IActor> Create(const NActors::TActorId& ownerId, ui32 scanId,
+        const TString& database, const TMaybe<NKikimrSysView::TSysViewDescription>& sysViewInfo,
+        const TTableId& tableId, const TString& tablePath,
+        const TTableRange& tableRange, const TArrayRef<NMiniKQL::TKqpComputeContextBase::TColumn>& columns,
+        TIntrusiveConstPtr<NACLib::TUserToken> userToken, bool reverse) const override
+    {
+        return CreateSystemViewScanImpl(ownerId, scanId, database, sysViewInfo, tableId, tablePath,
+            tableRange, columns, std::move(userToken), reverse);
+    }
+};
+
+} // namespace
+
+ISystemViewScanFactory* CreateSystemViewScanFactory() {
+    return new TSystemViewScanFactory;
 }
 
 } // NSysView

@@ -199,6 +199,14 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         auto table2head = DoReadColumns(server, "/Root/table-2");
         UNIT_ASSERT_VALUES_EQUAL(table2head, "key = 10, value = 11\nkey = 20, value = 22\nkey = 30, value = 33\nkey = 40, value = 44\n");
 
+        // The snapshot reference is released in its own tx after the scan finishes
+        const ui64 shard1 = GetTableShards(server, sender, "/Root/table-1").at(0);
+        auto released = [&] { return GetTabletTxCompleted(runtime, shard1, "DataShard/TxReleaseSnaphotReference"); };
+        for (int i = 0; i < 10 && !released(); ++i) {
+            runtime.SimulateSleep(TDuration::MilliSeconds(10));
+        }
+        UNIT_ASSERT_GT_C(released(), 0, "TxReleaseSnaphotReference not counted after 100 ms");
+
         // Split/merge would fail otherwise :(
         SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
@@ -717,10 +725,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
     Y_UNIT_TEST(MvccSnapshotTailCleanup) {
         TPortManager pm;
         TServerSettings::TControls controls;
+        NKikimrConfig::TAppConfig app;
+        // Exercise expiration with DataShard retention disabled, while KQP can
+        // still register snapshots through the common snapshots-locking flag.
+        app.MutableFeatureFlags()->SetEnableDataShardSnapshotLocking(false);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
             .SetKeepSnapshotTimeout(TDuration::Seconds(2))
+            .SetAppConfig(app)
             .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
@@ -1209,50 +1222,6 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
                             Cerr << "MiniKQL:" << Endl;
                             Cerr << PrintNode(node.GetNode()) << Endl;
                         }
-                        if (tx.HasKqpTransaction()) {
-                            if (InjectClearTasks && tx.GetKqpTransaction().TasksSize() > 0) {
-                                tx.MutableKqpTransaction()->ClearTasks();
-                                TString txBody;
-                                Y_ENSURE(tx.SerializeToString(&txBody));
-                                record.SetTxBody(txBody);
-                                Cerr << "TxBody: cleared Tasks" << Endl;
-                            }
-                            if (InjectLocks) {
-                                auto* protoLocks = tx.MutableKqpTransaction()->MutableLocks();
-                                protoLocks->SetOp(InjectLocks->Op);
-                                protoLocks->ClearLocks();
-                                TSet<ui64> shards;
-                                for (auto& lock : InjectLocks->Locks) {
-                                    auto* protoLock = protoLocks->AddLocks();
-                                    protoLock->SetLockId(lock.LockId);
-                                    protoLock->SetDataShard(lock.DataShard);
-                                    protoLock->SetGeneration(lock.Generation);
-                                    protoLock->SetCounter(lock.Counter);
-                                    protoLock->SetSchemeShard(lock.SchemeShard);
-                                    protoLock->SetPathId(lock.PathId);
-                                    shards.insert(lock.DataShard);
-                                }
-                                protoLocks->ClearSendingShards();
-                                for (ui64 shard : shards) {
-                                    protoLocks->AddSendingShards(shard);
-                                    protoLocks->AddReceivingShards(shard);
-                                }
-                                TString txBody;
-                                Y_ENSURE(tx.SerializeToString(&txBody));
-                                record.SetTxBody(txBody);
-                                Cerr << "TxBody: injected Locks" << Endl;
-                            }
-                            for (const auto& task : tx.GetKqpTransaction().GetTasks()) {
-                                if (task.HasProgram() && task.GetProgram().GetRaw()) {
-                                    using namespace NKikimr::NMiniKQL;
-                                    TScopedAlloc alloc(__LOCATION__);
-                                    TTypeEnvironment typeEnv(alloc);
-                                    auto node = DeserializeRuntimeNode(task.GetProgram().GetRaw(), typeEnv);
-                                    Cerr << "Task program:" << Endl;
-                                    Cerr << PrintNode(node.GetNode()) << Endl;
-                                }
-                            }
-                        }
                         Last = {};
                         if (tx.GetLockTxId()) {
                             Last.LockId = tx.GetLockTxId();
@@ -1403,18 +1372,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         TVector<THolder<IEventHandle>> BlockedApplyRecords;
     };
 
-    Y_UNIT_TEST_TWIN(MvccSnapshotLockedWrites, UseSink) {
+    Y_UNIT_TEST(MvccSnapshotLockedWrites) {
         TPortManager pm;
         TServerSettings::TControls controls;
         controls.MutableDataShardControls()->SetEnableLockedWrites(1);
 
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetControls(controls)
-            .SetAppConfig(app);
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -1498,18 +1464,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             "{ items { uint32_value: 3 } items { uint32_value: 3 } }");
     }
 
-    Y_UNIT_TEST_TWIN(MvccSnapshotLockedWritesRestart, UseSink) {
+    Y_UNIT_TEST(MvccSnapshotLockedWritesRestart) {
         TPortManager pm;
         TServerSettings::TControls controls;
         controls.MutableDataShardControls()->SetEnableLockedWrites(1);
 
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetControls(controls)
-            .SetAppConfig(app);
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -1600,18 +1563,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             "{ items { uint32_value: 3 } items { uint32_value: 3 } }");
     }
 
-    Y_UNIT_TEST_TWIN(MvccSnapshotLockedWritesWithoutConflicts, UseSink) {
+    Y_UNIT_TEST(MvccSnapshotLockedWritesWithoutConflicts) {
         TPortManager pm;
         TServerSettings::TControls controls;
         controls.MutableDataShardControls()->SetEnableLockedWrites(1);
 
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetControls(controls)
-            .SetAppConfig(app);
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -1730,18 +1690,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             "ERROR: ABORTED");
     }
 
-    Y_UNIT_TEST_TWIN(MvccSnapshotLockedWritesWithConflicts, UseSink) {
+    Y_UNIT_TEST(MvccSnapshotLockedWritesWithConflicts) {
         TPortManager pm;
         TServerSettings::TControls controls;
         controls.MutableDataShardControls()->SetEnableLockedWrites(1);
 
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetControls(controls)
-            .SetAppConfig(app);
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -1896,18 +1853,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         return builder;
     }
 
-    Y_UNIT_TEST_TWIN(MvccSnapshotReadLockedWrites, UseSink) {
+    Y_UNIT_TEST(MvccSnapshotReadLockedWrites) {
         TPortManager pm;
         TServerSettings::TControls controls;
         controls.MutableDataShardControls()->SetEnableLockedWrites(1);
 
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetControls(controls)
-            .SetAppConfig(app);
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -2199,18 +2153,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         observer.Inject = {};
     }
 
-    Y_UNIT_TEST_TWIN(LockedWriteBulkUpsertConflict, UseSink) {
+    Y_UNIT_TEST(LockedWriteBulkUpsertConflict) {
         TPortManager pm;
         TServerSettings::TControls controls;
         controls.MutableDataShardControls()->SetEnableLockedWrites(1);
 
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetControls(controls)
-            .SetAppConfig(app);
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -2298,18 +2249,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         observer.InjectLocks.reset();
     }
 
-    Y_UNIT_TEST_TWIN(LockedWriteReuseAfterCommit, UseSink) {
+    Y_UNIT_TEST(LockedWriteReuseAfterCommit) {
         TPortManager pm;
         TServerSettings::TControls controls;
         controls.MutableDataShardControls()->SetEnableLockedWrites(1);
 
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetControls(controls)
-            .SetAppConfig(app);
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -2384,18 +2332,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         observer.Inject = {};
     }
 
-    Y_UNIT_TEST_TWIN(LockedWriteDistributedCommitSuccess, UseSink) {
+    Y_UNIT_TEST(LockedWriteDistributedCommitSuccess) {
         TPortManager pm;
         TServerSettings::TControls controls;
         controls.MutableDataShardControls()->SetEnableLockedWrites(1);
 
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetControls(controls)
-            .SetAppConfig(app);
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -2492,18 +2437,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
 
     }
 
-    Y_UNIT_TEST_TWIN(LockedWriteDistributedCommitAborted, UseSink) {
+    Y_UNIT_TEST(LockedWriteDistributedCommitAborted) {
         TPortManager pm;
         TServerSettings::TControls controls;
         controls.MutableDataShardControls()->SetEnableLockedWrites(1);
 
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetControls(controls)
-            .SetAppConfig(app);
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -2605,18 +2547,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             "{ items { uint32_value: 20 } items { uint32_value: 22 } }");
     }
 
-    Y_UNIT_TEST_TWIN(LockedWriteDistributedCommitFreeze, UseSink) {
+    Y_UNIT_TEST(LockedWriteDistributedCommitFreeze) {
         TPortManager pm;
         TServerSettings::TControls controls;
         controls.MutableDataShardControls()->SetEnableLockedWrites(1);
 
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetControls(controls)
-            .SetAppConfig(app);
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -2734,18 +2673,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(LockedWriteDistributedCommitCrossConflict, UseSink) {
+    Y_UNIT_TEST(LockedWriteDistributedCommitCrossConflict) {
         TPortManager pm;
         TServerSettings::TControls controls;
         controls.MutableDataShardControls()->SetEnableLockedWrites(1);
 
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetControls(controls)
-            .SetAppConfig(app);
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -2918,18 +2854,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             "{ items { uint32_value: 30 } items { uint32_value: 21 } }");
     }
 
-    Y_UNIT_TEST_TWIN(LockedWriteCleanupOnSplit, UseSink) {
+    Y_UNIT_TEST(LockedWriteCleanupOnSplit) {
         TPortManager pm;
         TServerSettings::TControls controls;
         controls.MutableDataShardControls()->SetEnableLockedWrites(1);
 
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetControls(controls)
-            .SetAppConfig(app);
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -3016,18 +2949,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(LockedWriteCleanupOnCopyTable, UseSink) {
+    Y_UNIT_TEST(LockedWriteCleanupOnCopyTable) {
         TPortManager pm;
         TServerSettings::TControls controls;
         controls.MutableDataShardControls()->SetEnableLockedWrites(1);
 
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetControls(controls)
-            .SetAppConfig(app);
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -3139,18 +3069,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             "{ items { uint32_value: 1 } items { uint32_value: 1 } }");
     }
 
-    Y_UNIT_TEST_QUAD(LockedWriteWithAsyncIndex, WithRestart, UseSink) {
+    Y_UNIT_TEST_TWIN(LockedWriteWithAsyncIndex, WithRestart) {
         TPortManager pm;
         TServerSettings::TControls controls;
         controls.MutableDataShardControls()->SetEnableLockedWrites(1);
 
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetControls(controls)
-            .SetAppConfig(app);
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -3275,19 +3202,16 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         observer.InjectLocks.reset();
     }
 
-    Y_UNIT_TEST_TWIN(LockedWritesLimitedPerKey, UseSink) {
+    Y_UNIT_TEST(LockedWritesLimitedPerKey) {
         TPortManager pm;
         TServerSettings::TControls controls;
         controls.MutableDataShardControls()->SetEnableLockedWrites(1);
         controls.MutableDataShardControls()->SetMaxLockedWritesPerKey(2);
 
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetControls(controls)
-            .SetAppConfig(app);
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -3358,7 +3282,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             KqpSimpleExec(runtime, Q_(R"(
                 UPSERT INTO `/Root/table-1` (key, value) VALUES (1, 13), (2, 23)
                 )")),
-            UseSink ? "ERROR: INTERNAL_ERROR" : "ERROR: GENERIC_ERROR");
+            "ERROR: INTERNAL_ERROR");
         observer.Inject = {};
 
         // Abort tx 234, this would allow adding one more change to key 2
@@ -3472,18 +3396,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             "ERROR: WrongRequest\n");
     }
 
-    Y_UNIT_TEST_TWIN(LockedWriteWithAsyncIndexAndVolatileCommit, UseSink) {
+    Y_UNIT_TEST(LockedWriteWithAsyncIndexAndVolatileCommit) {
         TPortManager pm;
         TServerSettings::TControls controls;
         controls.MutableDataShardControls()->SetEnableLockedWrites(1);
 
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetControls(controls)
-            .SetAppConfig(app);
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -3609,18 +3530,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             "{ items { uint32_value: 20 } items { uint32_value: 210 } }");
     }
 
-    Y_UNIT_TEST_TWIN(LockedWriteWithPendingVolatileCommit, UseSink) {
+    Y_UNIT_TEST(LockedWriteWithPendingVolatileCommit) {
         TServerSettings::TControls controls;
         controls.MutableDataShardControls()->SetEnableLockedWrites(1);
 
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetControls(controls)
-            .SetAppConfig(app);
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -5205,16 +5123,13 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             "{ items { int32_value: 2 } items { int32_value: 20 } }");
     }
 
-    Y_UNIT_TEST_TWIN(UncommittedChangesRenameTable, UseSink) {
+    Y_UNIT_TEST(UncommittedChangesRenameTable) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
             .SetDomainPlanResolution(100)
-            .SetEnableDataShardVolatileTransactions(true)
-            .SetAppConfig(app);
+            .SetEnableDataShardVolatileTransactions(true);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -5571,15 +5486,12 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             "{ items { uint32_value: 6 } items { uint32_value: 66 } }");
     }
 
-    Y_UNIT_TEST_TWIN(ShardRestartLockNotBrokenByUncommittedBeforeRead, UseSink) {
+    Y_UNIT_TEST(ShardRestartLockNotBrokenByUncommittedBeforeRead) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetDomainPlanResolution(100)
-            .SetAppConfig(app);
+            .SetDomainPlanResolution(100);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -5643,15 +5555,12 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             "{ items { uint32_value: 6 } items { uint32_value: 66 } }");
     }
 
-    Y_UNIT_TEST_TWIN(ShardRestartLockBrokenByUncommittedBeforeRead, UseSink) {
+    Y_UNIT_TEST(ShardRestartLockBrokenByUncommittedBeforeRead) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetDomainPlanResolution(100)
-            .SetAppConfig(app);
+            .SetDomainPlanResolution(100);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -5715,15 +5624,12 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
     }
 
 
-    Y_UNIT_TEST_TWIN(ShardRestartLockNotBrokenByUncommittedAfterRead, UseSink) {
+    Y_UNIT_TEST(ShardRestartLockNotBrokenByUncommittedAfterRead) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetDomainPlanResolution(100)
-            .SetAppConfig(app);
+            .SetDomainPlanResolution(100);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -5787,15 +5693,12 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             "{ items { uint32_value: 6 } items { uint32_value: 66 } }");
     }
 
-    Y_UNIT_TEST_TWIN(ShardRestartLockBrokenByUncommittedAfterRead, UseSink) {
+    Y_UNIT_TEST(ShardRestartLockBrokenByUncommittedAfterRead) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetDomainPlanResolution(100)
-            .SetAppConfig(app);
+            .SetDomainPlanResolution(100);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();

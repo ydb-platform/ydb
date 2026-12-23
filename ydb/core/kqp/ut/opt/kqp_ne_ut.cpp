@@ -1372,10 +1372,8 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         UNIT_ASSERT(stats.query_phases(index).duration_us() > 0);
     }
 
-    Y_UNIT_TEST_TWIN(PruneWritePartitions, UseSink) {
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
-        auto kikimr = DefaultKikimrRunner({}, app);
+    Y_UNIT_TEST(PruneWritePartitions) {
+        auto kikimr = DefaultKikimrRunner();
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -1396,27 +1394,13 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
 
         auto& stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
 
-        if (UseSink) {
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 1);
 
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).affected_shards(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).partitions_count(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).name(), "/Root/TwoShard");
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).updates().rows(), 1);
-        } else {
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 2);
-
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).affected_shards(), 0);
-            UNIT_ASSERT(stats.query_phases(0).table_access().size() == 0);
-
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access().size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).affected_shards(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access(0).partitions_count(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access(0).name(), "/Root/TwoShard");
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access(0).updates().rows(), 1);
-        }
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).affected_shards(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).partitions_count(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).name(), "/Root/TwoShard");
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).updates().rows(), 1);
 
         result = session.ExecuteDataQuery(R"(
             SELECT * FROM `/Root/TwoShard` WHERE Value2 <= -10 ORDER BY Key;
@@ -1799,10 +1783,8 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         ])", FormatResultSetYson(result.GetResultSet(0)));
     }
 
-    Y_UNIT_TEST_TWIN(Update, UseSink) {
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
-        auto kikimr = DefaultKikimrRunner({}, app);
+    Y_UNIT_TEST(Update) {
+        auto kikimr = DefaultKikimrRunner();
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -1819,27 +1801,13 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
 
         auto& stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
 
-        if (UseSink) {
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 1);
 
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).name(), "/Root/TwoShard");
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).updates().rows(), 2);
-            UNIT_ASSERT(stats.query_phases(0).table_access(0).updates().bytes() > 0);
-            UNIT_ASSERT(stats.query_phases(0).duration_us() > 0);
-        } else {
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 2);
-
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).name(), "/Root/TwoShard");
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).updates().rows(), 0);
-
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access().size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access(0).name(), "/Root/TwoShard");
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access(0).updates().rows(), 2);
-            UNIT_ASSERT(stats.query_phases(1).table_access(0).updates().bytes() > 0);
-            UNIT_ASSERT(stats.query_phases(1).duration_us() > 0);
-        }
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).name(), "/Root/TwoShard");
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).updates().rows(), 2);
+        UNIT_ASSERT(stats.query_phases(0).table_access(0).updates().bytes() > 0);
+        UNIT_ASSERT(stats.query_phases(0).duration_us() > 0);
 
         result = session.ExecuteDataQuery(R"(
             SELECT * FROM `/Root/TwoShard` ORDER BY Key;
@@ -1856,10 +1824,8 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         ])", FormatResultSetYson(result.GetResultSet(0)));
     }
 
-    Y_UNIT_TEST_TWIN(Delete, UseSink) {
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
-        auto kikimr = DefaultKikimrRunner({}, app);
+    Y_UNIT_TEST(Delete) {
+        auto kikimr = DefaultKikimrRunner();
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -1874,30 +1840,14 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
 
         auto& stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
-        if (UseSink) {
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 1);
 
-            // Phase reading rows to delete
-            UNIT_ASSERT(stats.query_phases(0).duration_us() > 0);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).name(), "/Root/TwoShard");
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).reads().rows(), 6);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).deletes().rows(), 2);
-        } else {
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 2);
-
-            // Phase reading rows to delete
-            UNIT_ASSERT(stats.query_phases(0).duration_us() > 0);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).name(), "/Root/TwoShard");
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).reads().rows(), 6);
-
-            // Phase deleting rows
-            UNIT_ASSERT(stats.query_phases(1).duration_us() > 0);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access().size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access(0).name(), "/Root/TwoShard");
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access(0).deletes().rows(), 2);
-        }
+        // Phase reading rows to delete
+        UNIT_ASSERT(stats.query_phases(0).duration_us() > 0);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).name(), "/Root/TwoShard");
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).reads().rows(), 6);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).deletes().rows(), 2);
 
         result = session.ExecuteDataQuery(R"(
 
@@ -1913,10 +1863,8 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         ])", FormatResultSetYson(result.GetResultSet(0)));
     }
 
-    Y_UNIT_TEST_TWIN(DeleteOn, UseSink) {
-        NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
-        auto kikimr = DefaultKikimrRunner({}, app);
+    Y_UNIT_TEST(DeleteOn) {
+        auto kikimr = DefaultKikimrRunner();
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -1931,30 +1879,15 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
 
         auto& stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
-        if (UseSink) {
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 1);
 
-            // Phase reading rows to delete
-            UNIT_ASSERT(stats.query_phases(0).duration_us() > 0);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).name(), "/Root/TwoShard");
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).reads().rows(), 6);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).deletes().rows(), 2);
-        } else {
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 1);
 
-            // Phase reading rows to delete
-            UNIT_ASSERT(stats.query_phases(0).duration_us() > 0);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).name(), "/Root/TwoShard");
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).reads().rows(), 6);
-
-            // Phase deleting rows
-            UNIT_ASSERT(stats.query_phases(1).duration_us() > 0);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access().size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access(0).name(), "/Root/TwoShard");
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access(0).deletes().rows(), 2);
-        }
+        // Phase reading rows to delete
+        UNIT_ASSERT(stats.query_phases(0).duration_us() > 0);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).name(), "/Root/TwoShard");
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).reads().rows(), 6);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).deletes().rows(), 2);
 
         result = session.ExecuteDataQuery(R"(
 
@@ -2050,9 +1983,8 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
             ])", FormatResultSetYson(result.GetResultSet(0)));
     }
 
-    Y_UNIT_TEST_TWIN(PruneEffectPartitions, UseSink) {
+    Y_UNIT_TEST(PruneEffectPartitions) {
         TKikimrSettings serverSettings;
-        serverSettings.AppConfig.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         TKikimrRunner kikimr(serverSettings);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -2078,29 +2010,13 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
 
         auto& stats = NYdb::TProtoAccessor::GetProto(*it.GetStats());
-        if (UseSink) {
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 1);
 
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).affected_shards(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).name(), "/Root/EightShard");
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).reads().rows(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).updates().rows(), 1);
-        } else {
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 2);
-
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).name(), "/Root/EightShard");
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).reads().rows(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).updates().rows(), 0);
-
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access().size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).affected_shards(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access(0).partitions_count(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access(0).name(), "/Root/EightShard");
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access(0).reads().rows(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access(0).updates().rows(), 1);
-        }
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).affected_shards(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).name(), "/Root/EightShard");
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).reads().rows(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).updates().rows(), 1);
 
         it = session.ExecuteDataQuery(R"(
 
@@ -2224,10 +2140,22 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         UNIT_ASSERT_C(ret.IsSuccess(), ret.GetIssues().ToString());
     }
 
-    Y_UNIT_TEST(ItemsLimit) {
-        auto kikimr = DefaultKikimrRunner();
+    Y_UNIT_TEST_TWIN(ItemsLimit, NewRbo) {
+        NKikimrConfig::TAppConfig app;
+        auto* config = app.MutableTableServiceConfig();
+        config->SetEnableNewRBO(NewRbo);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        auto kikimr = DefaultKikimrRunner({}, app);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
+
+        // Keep more rows in one shard than the largest LIMIT + OFFSET in the test.
+        auto fill = session.ExecuteDataQuery(R"(
+            REPLACE INTO `/Root/KeyValue` (Key) VALUES
+                (1ul), (2ul), (3ul), (4ul), (5ul), (6ul), (7ul), (8ul), (9ul), (10ul);
+        )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(fill.IsSuccess(), fill.GetIssues().ToString());
 
         enum EType {
             None, Literal, Parameter, Expression, /* QueryResult */
@@ -2274,17 +2202,26 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
                     auto node = FindPlanNodeByKv(plan, "Node Type", "TableFullScan");
                     UNIT_ASSERT(node.IsDefined());
 
-                    TStringBuilder readLimitValue;
-                    if (takeType == EType::Literal && skipType == EType::None) {
-                        readLimitValue << limitValue;
-                    } else if (takeType == EType::Literal && skipType == EType::Literal) {
-                        readLimitValue << limitValue + offsetValue;
-                    } else {
-                        readLimitValue << "%kqp%tx_result_binding_0_0";
+                    const ui64 count = limitValue + (takeType == EType::Expression);
+                    const ui64 offset = skipType == EType::None ? 0 : offsetValue + (skipType == EType::Expression);
+                    if (takeType == EType::Literal && (skipType == EType::None || skipType == EType::Literal)) {
+                        auto readLimit = FindPlanNodeByKv(node, NewRbo ? "Limit" : "ReadLimit", ToString(count + offset));
+                        UNIT_ASSERT_C(readLimit.IsDefined(), result.GetPlan());
+                    } else if (!NewRbo) {
+                        auto readLimit = FindPlanNodeByKv(node, "ReadLimit", "%kqp%tx_result_binding_0_0");
+                        UNIT_ASSERT_C(readLimit.IsDefined(), result.GetPlan());
                     }
 
-                    auto readLimit = FindPlanNodeByKv(node, "ReadLimit", readLimitValue);
-                    UNIT_ASSERT_C(readLimit.IsDefined(), result.GetPlan());
+                    // New RBO can pass a parameter directly. Check the effective bound in both optimizers.
+                    auto params = db.GetParamsBuilder()
+                        .AddParam("$limit").Uint64(limitValue).Build()
+                        .AddParam("$offset").Uint64(offsetValue).Build()
+                        .Build();
+                    auto data = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), params,
+                        TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic)).ExtractValueSync();
+                    UNIT_ASSERT_C(data.IsSuccess(), query << ": " << data.GetIssues().ToString());
+                    UNIT_ASSERT_VALUES_EQUAL_C(data.GetResultSet(0).RowsCount(), count, query);
+                    AssertTableReads(data, "/Root/KeyValue", count + offset);
                 }
             }
         }
@@ -2745,10 +2682,9 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(DeleteWithBuiltin, UseSink) {
+    Y_UNIT_TEST(DeleteWithBuiltin) {
         NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
-        auto kikimr = DefaultKikimrRunner({}, app);;
+        auto kikimr = DefaultKikimrRunner({}, app);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -2761,7 +2697,7 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
 
         auto& stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
-        UNIT_ASSERT_EQUAL(stats.query_phases().size(), UseSink ? 1 : 2);
+        UNIT_ASSERT_EQUAL(stats.query_phases().size(), 1);
     }
 
     Y_UNIT_TEST(MultiEffectsOnSameTable) {
@@ -3175,9 +3111,8 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         ])", FormatResultSetYson(result.GetResultSet(0)));
     }
 
-    Y_UNIT_TEST_TWIN(DeleteWithInputMultiConsumption, UseSink) {
+    Y_UNIT_TEST(DeleteWithInputMultiConsumption) {
         NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         auto kikimr = DefaultKikimrRunner({}, app);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -3221,9 +3156,8 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         ])", FormatResultSetYson(result.GetResultSet(0)));
     }
 
-    Y_UNIT_TEST_TWIN(DeleteWithInputMultiConsumptionLimit, UseSink) {
+    Y_UNIT_TEST(DeleteWithInputMultiConsumptionLimit) {
         NKikimrConfig::TAppConfig app;
-        app.MutableTableServiceConfig()->SetEnableOltpSink(UseSink);
         auto kikimr = DefaultKikimrRunner({}, app);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -3293,7 +3227,8 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
                 (SELECT 101 AS id) AS xx
             LEFT JOIN
                 (SELECT * FROM `/Root/Join2` AS a1 FULL JOIN (SELECT 101 AS id) AS yy ON (a1.Key1 = yy.id)) AS yy
-            ON (xx.id = Coalesce(yy.id));
+            ON (xx.id = Coalesce(yy.id))
+            ORDER BY Key2;
         )"), TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
 
@@ -4087,56 +4022,6 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         AssertTableReads(result, "/Root/SecondaryKeys/Index/indexImplTable", 0);
     }
 
-    Y_UNIT_TEST(IndexAutochooserTopSortDisabled) {
-        TKikimrSettings settings;
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableTopSortSelectIndex(false);
-        TKikimrRunner kikimr(settings);
-        auto db = kikimr.GetQueryClient();
-        auto session = db.GetSession().GetValueSync().GetSession();
-
-        {
-            auto result = session.ExecuteQuery(R"(
-                CREATE TABLE `/Root/my_table` (
-                    id Uint64,
-                    a Utf8,
-                    b Utf8,
-                    c Utf8,
-                    INDEX idx_my_table_table_a_b GLOBAL ON (a,b),
-                    INDEX idx_my_table_table_a_c GLOBAL ON (a,c),
-                    PRIMARY KEY (id)
-                );
-            )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-        }
-
-        NYdb::NQuery::TExecuteQuerySettings querySettings;
-        querySettings.ExecMode(NYdb::NQuery::EExecMode::Explain);
-        querySettings.StatsMode(NYdb::NQuery::EStatsMode::Full);
-
-        {
-            TString query = Sprintf(R"(
-                SELECT * FROM `/Root/my_table`
-                ORDER BY a, b
-                LIMIT 10;
-            )");
-
-            auto explainResult = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
-                querySettings).GetValueSync();
-
-            UNIT_ASSERT_VALUES_EQUAL_C(explainResult.GetStatus(), EStatus::SUCCESS, explainResult.GetIssues().ToString());
-            Cerr << explainResult.GetStats()->GetPlan() << Endl;
-            Cerr << explainResult.GetStats()->GetAst() << Endl;
-
-            TItemsLimitsExtractor extractor;
-            NJson::TJsonValue plan;
-            UNIT_ASSERT(NJson::ReadJsonTree(*explainResult.GetStats()->GetPlan(), &plan));
-            plan.Scan(extractor);
-
-            UNIT_ASSERT(!extractor.LimitsPerTable.contains("/Root/my_table/idx_my_table_table_a_b/indexImplTable"));
-            UNIT_ASSERT(!extractor.LimitsPerTable.contains("/Root/my_table/idx_my_table_table_a_c/indexImplTable"));
-        }
-    }
-
     Y_UNIT_TEST(IndexAutochooserTopSort) {
         TKikimrSettings settings;
         TKikimrRunner kikimr(settings);
@@ -4371,8 +4256,12 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(IndexAutochooserAndLimitPushdown, AutoSelectIndex) {
+    Y_UNIT_TEST_QUAD(IndexAutochooserAndLimitPushdown, AutoSelectIndex, NewRbo) {
         TKikimrSettings settings;
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(NewRbo);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -4392,8 +4281,13 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
         }
 
-        NYdb::NTable::TExecDataQuerySettings querySettings;
-        querySettings.CollectQueryStats(ECollectQueryStatsMode::Full);
+        // The index orders the eleven matches by b, in the opposite order to the primary key.
+        AssertSuccessResult(session.ExecuteDataQuery(R"(
+            REPLACE INTO `/Root/my_table` (id, a, b) VALUES
+                (1, "123", "k"), (2, "123", "j"), (3, "123", "i"), (4, "123", "h"),
+                (5, "123", "g"), (6, "123", "f"), (7, "123", "e"), (8, "123", "d"),
+                (9, "123", "c"), (10, "123", "b"), (11, "123", "a"), (12, "111", "a");
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync());
 
         TString query = Sprintf(R"(
             SELECT * FROM `/Root/my_table` %s
@@ -4405,15 +4299,26 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         auto explainResult = session.ExplainDataQuery(query).GetValueSync();
 
         UNIT_ASSERT_VALUES_EQUAL_C(explainResult.GetStatus(), EStatus::SUCCESS, explainResult.GetIssues().ToString());
-        Cerr << explainResult.GetPlan() << Endl;
-        Cerr << explainResult.GetAst() << Endl;
+        UNIT_ASSERT_C(explainResult.GetAst().contains("'\"ItemsLimit\""), explainResult.GetAst());
 
-        TItemsLimitsExtractor extractor;
         NJson::TJsonValue plan;
         UNIT_ASSERT(NJson::ReadJsonTree(explainResult.GetPlan(), &plan));
-        plan.Scan(extractor);
+        const TString indexTable = "/Root/my_table/idx_my_table_table_a_b/indexImplTable";
+        const auto read = FindPlanNodeByKv(plan, "Path", indexTable);
+        UNIT_ASSERT_C(read.IsDefined(), explainResult.GetPlan());
+        UNIT_ASSERT_VALUES_EQUAL_C(read[NewRbo ? "Limit" : "ReadLimit"].GetStringSafe(), "10", explainResult.GetPlan());
 
-        UNIT_ASSERT_VALUES_EQUAL(extractor.LimitsPerTable["/Root/my_table/idx_my_table_table_a_b/indexImplTable"], "10");
+        auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(),
+            TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Full)).ExtractValueSync();
+        AssertSuccessResult(result);
+        AssertTableReads(result, indexTable, 10);
+        AssertTableReads(result, "/Root/my_table", 10);
+        TResultSetParser rows(result.GetResultSet(0));
+        for (ui64 id = 11; id > 1; --id) {
+            UNIT_ASSERT(rows.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("id").GetOptionalUint64().value(), id);
+        }
+        UNIT_ASSERT(!rows.TryNextRow());
     }
 
     Y_UNIT_TEST(AutoChooseIndex) {
@@ -4740,8 +4645,11 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(SequentialReadsPragma, Enabled) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_QUAD(SequentialReadsPragma, Enabled, NewRbo) {
+        TKikimrSettings settings;
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 

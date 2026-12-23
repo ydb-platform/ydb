@@ -20,7 +20,7 @@ class TJsonWriter
     , public IJsonWriter
 {
 public:
-    TJsonWriter(IOutputStream* output, bool isPretty);
+    TJsonWriter(IOutputStream* output, bool isPretty, bool validateUtf8);
     ~TJsonWriter() override;
 
     void Flush() override;
@@ -170,9 +170,8 @@ static void CheckYajlCode(int yajlCode)
         return;
     }
 
-    TString errorMessage;
-    switch (yajlCode)
-    {
+    std::string errorMessage;
+    switch (yajlCode) {
         case yajl_gen_keys_must_be_strings:
             errorMessage = "JSON key must be a string";
             break;
@@ -197,7 +196,7 @@ static void CheckYajlCode(int yajlCode)
     THROW_ERROR_EXCEPTION(std::move(errorMessage), NYT::TError::DisableFormat);
 }
 
-TJsonWriter::TJsonWriter(IOutputStream* output, bool isPretty)
+TJsonWriter::TJsonWriter(IOutputStream* output, bool isPretty, bool validateUtf8)
     : Output_(output)
 {
     Handle_ = yajl_gen_alloc(nullptr);
@@ -207,7 +206,7 @@ TJsonWriter::TJsonWriter(IOutputStream* output, bool isPretty)
     yajl_gen_config(Handle_, yajl_gen_support_infinity, 1);
 
     yajl_gen_config(Handle_, yajl_gen_disable_yandex_double_format, 1);
-    yajl_gen_config(Handle_, yajl_gen_validate_utf8, 1);
+    yajl_gen_config(Handle_, yajl_gen_validate_utf8, validateUtf8 ? 1 : 0);
 }
 
 TJsonWriter::~TJsonWriter()
@@ -325,7 +324,7 @@ TJsonConsumer::TJsonConsumer(
     : JsonWriter_(jsonWriter)
     , Type_(type)
     , Config_(std::move(config))
-    , Utf8Transcoder_(Config_->EncodeUtf8)
+    , Utf8Transcoder_(Config_->EncodeUtf8, Config_->ReplaceInvalidUtf8)
 {
     if (Type_ == EYsonType::MapFragment) {
         THROW_ERROR_EXCEPTION("Map fragments are not supported by JSON");
@@ -572,7 +571,7 @@ void TJsonConsumer::OnKeyedItem(TStringBuf name)
 {
     if (IsWriteAllowed()) {
         if (IsSpecialJsonKey(name)) {
-            JsonWriter_->OnKeyedItem(Utf8Transcoder_.Encode(TString("$") + name));
+            JsonWriter_->OnKeyedItem(Utf8Transcoder_.Encode(std::string("$") + std::string(name)));
         } else {
             JsonWriter_->OnKeyedItem(Utf8Transcoder_.Encode(name));
         }
@@ -687,9 +686,11 @@ std::unique_ptr<IJsonConsumer> CreateJsonConsumer(
     EYsonType type,
     TJsonFormatConfigPtr config)
 {
-    auto jsonWriter = CreateJsonWriter(
+    // In replacement mode the transcoder validates strings before they reach YAJL.
+    auto jsonWriter = std::make_unique<TJsonWriter>(
         output,
-        /*pretty*/ config->Format == EJsonFormat::Pretty);
+        /*isPretty*/ config->Format == EJsonFormat::Pretty,
+        /*validateUtf8*/ config->EncodeUtf8 || !config->ReplaceInvalidUtf8);
     return std::make_unique<TJsonConsumer>(std::move(jsonWriter), type, std::move(config));
 }
 
@@ -705,7 +706,7 @@ std::unique_ptr<IJsonWriter> CreateJsonWriter(
     IOutputStream* output,
     bool pretty)
 {
-    return std::make_unique<TJsonWriter>(output, pretty);
+    return std::make_unique<TJsonWriter>(output, pretty, /*validateUtf8*/ true);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -53,23 +53,23 @@ public:
     void EndScopeFilterMatchBlock(TStringBuf path);
 
 
-    void SetFieldName(TStringBuf name)
+    void SetFieldName(const char* name)
     {
         FieldName_ = name;
     }
 
 
     template <class... TArgs>
-    void WriteContent(const char* format, const TArgs&... args)
+    void WriteContent(TFormatString<TArgs...> format, TArgs&&... args)
     {
         BeginWrite();
         ScratchBuilder_.AppendChar(' ', IndentDepth_ * 2);
         if (FieldName_) {
-            ScratchBuilder_.AppendString(FieldName_);
+            ScratchBuilder_.AppendString(TStringBuf(FieldName_));
             ScratchBuilder_.AppendString(": ");
-            FieldName_ = {};
+            FieldName_ = nullptr;
         }
-        ScratchBuilder_.AppendFormat(format, args...);
+        ScratchBuilder_.AppendFormat(format, std::forward<TArgs>(args)...);
         ScratchBuilder_.AppendChar('\n');
         EndWrite();
     }
@@ -92,7 +92,7 @@ private:
     static constexpr i64 SuspendLockDelta = -(1LL << 32);
     i64 ContentDumpLock_ = -(1LL << 62);
 
-    TStringBuf FieldName_;
+    const char* FieldName_ = nullptr;
     TStringBuilder ScratchBuilder_;
 
     void BeginWrite()
@@ -119,7 +119,7 @@ public:
         Dumper_->BeginIndentedBlock();
     }
 
-    TSerializeDumpIndentGuard(TSerializeDumpIndentGuard&& other)
+    TSerializeDumpIndentGuard(TSerializeDumpIndentGuard&& other) noexcept
         : Dumper_(other.Dumper_)
     {
         other.Dumper_ = nullptr;
@@ -154,7 +154,7 @@ public:
         Dumper_->BeginSuspendedBlock();
     }
 
-    TSerializeDumpSuspendGuard(TSerializeDumpSuspendGuard&& other)
+    TSerializeDumpSuspendGuard(TSerializeDumpSuspendGuard&& other) noexcept
         : Dumper_(other.Dumper_)
     {
         other.Dumper_ = nullptr;
@@ -180,9 +180,9 @@ private:
 ////////////////////////////////////////////////////////////////////////////////
 
 #define SERIALIZATION_DUMP_WRITE(context, ...) \
-    if (Y_LIKELY(!(context).Dumper().IsContentDumpActive())) { \
+    if (!(context).Dumper().IsContentDumpActive()) [[likely]] { \
     } else \
-        (context).Dumper().WriteContent(__VA_ARGS__)
+        [&] () Y_NO_INLINE { (context).Dumper().WriteContent(__VA_ARGS__); }()
 
 #define SERIALIZATION_DUMP_INDENT(context) \
     if (auto SERIALIZATION_DUMP_INDENT__Guard = NYT::TSerializeDumpIndentGuard(&(context).Dumper())) { \
@@ -196,7 +196,7 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-inline TString DumpRangeToHex(TRef data)
+inline std::string DumpRangeToHex(TRef data)
 {
     TStringBuilder builder;
     builder.AppendChar('<');

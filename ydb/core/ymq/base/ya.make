@@ -13,6 +13,7 @@ SRCS(
     run_query.cpp
     secure_protobuf_printer.cpp
     events_writer_iface.h
+    utils.cpp
 )
 
 GENERATE_ENUM_SERIALIZATION(query_id.h)
@@ -29,9 +30,10 @@ PEERDIR(
     library/cpp/string_utils/base64
     library/cpp/unified_agent_client
     ydb/core/base
+    ydb/core/kqp/common/events
+    ydb/core/kqp/common/simple
     ydb/core/protos
     ydb/core/ymq/proto
-    ydb/core/kqp/common
     ydb/library/aclib
     ydb/library/http_proxy/authorization
     ydb/library/http_proxy/error

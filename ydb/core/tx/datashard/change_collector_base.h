@@ -9,6 +9,10 @@
 
 #include <util/generic/maybe.h>
 
+namespace NACLib {
+    class TUserContext;
+}
+
 namespace NKikimr {
 namespace NDataShard {
 
@@ -27,7 +31,8 @@ public:
 public:
     virtual TVersionState GetVersionState() = 0;
     virtual void SetVersionState(const TVersionState& state) = 0;
-    virtual void AddChange(const TTableId& tableId, const TPathId& pathId, TChangeRecord::EKind kind, const TDataChange& body) = 0;
+    virtual void AddChange(const TTableId& tableId, const TPathId& pathId, TChangeRecord::EKind kind, const TDataChange& body,
+        TIntrusivePtr<NACLib::TUserContext> userCtx) = 0;
 
 protected:
     ~IBaseChangeCollectorSink() = default;
@@ -39,9 +44,10 @@ public:
 
     virtual void OnRestart() = 0;
     virtual bool NeedToReadKeys() const = 0;
+    virtual bool NeedHistoricalPrecharge(const TTableId& tableId, TArrayRef<const TRawTypeValue> key) const = 0;
 
     virtual bool Collect(const TTableId& tableId, NTable::ERowOp rop,
-        TArrayRef<const TRawTypeValue> key, TArrayRef<const NTable::TUpdateOp> updates) = 0;
+        TArrayRef<const TRawTypeValue> key, TArrayRef<const NTable::TUpdateOp> updates, TIntrusivePtr<NACLib::TUserContext> userCtx) = 0;
 };
 
 class TBaseChangeCollector
@@ -55,6 +61,7 @@ public:
 
     void OnRestart() override;
     bool NeedToReadKeys() const override;
+    bool NeedHistoricalPrecharge(const TTableId& tableId, TArrayRef<const TRawTypeValue> key) const override;
 
     // abstract class, subclasses need to implement Collect
 

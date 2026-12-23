@@ -150,7 +150,10 @@ namespace NKikimr {
         }
 
         using TBase::GetMemRec;
-        using TBase::HaveToMergeData;
+
+        bool HaveToMergeData() const {
+            return !ExternalDataStage;
+        }
 
         void AddFromSegment(const TMemRec &memRec, const TDiskPart *outbound, const TKey &key, ui64 circaLsn,
                 const void* /*sst*/) {
@@ -252,7 +255,7 @@ namespace NKikimr {
                     if (memRec.GetType() == TBlobType::DiskBlob) {
                         // don't deduplicate inplaced data
                         if (!v.Empty()) {
-                            (*Callback)(extr.SwearOne(), v);
+                            (*Callback)(extr.SwearOne(), v, false);
                         }
                     } else if (memRec.GetType() == TBlobType::HugeBlob) {
                         Y_ABORT_UNLESS(v.CountBits() == 1u);
@@ -338,7 +341,7 @@ namespace NKikimr {
 
             void Finish(TCallback *callback) {
                 for (ui8 i = ResParts.FirstPosition(); i != ResParts.GetSize(); i = ResParts.NextPosition(i)) {
-                    (*callback)(Res[i].Part, NMatrix::TVectorType::MakeOneHot(i, ResParts.GetSize()));
+                    (*callback)(Res[i].Part, NMatrix::TVectorType::MakeOneHot(i, ResParts.GetSize()), true);
                 }
             }
 
@@ -353,7 +356,7 @@ namespace NKikimr {
                 TDiskPart Part;
             };
             NMatrix::TVectorType ResParts;
-            std::array<TResItem, 8> Res;
+            std::array<TResItem, TErasureType::MaxTotalParts> Res;
         };
 
         TCallback *Callback;

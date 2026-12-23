@@ -23,79 +23,87 @@ public:
                << ";res=[" << *MinResultIndex << "," << *MaxResultIndex << "]"
                << ";size=" << Remapper.size() << "}";
         } else {
-            AFL_VERIFY(!MaxSourceIndex);
-            AFL_VERIFY(Remapper.empty());
+            YDB_LOG_VERIFY(!MaxSourceIndex);
+            YDB_LOG_VERIFY(Remapper.empty());
             sb << "{EMPTY}";
         }
         return sb;
     }
 
     std::optional<i64> RemapSourceIndex(const ui32 index) const {
-        AFL_VERIFY(MinSourceIndex);
-        AFL_VERIFY(*MaxSourceIndex - *MinSourceIndex + 1 == Remapper.size());
+        YDB_LOG_VERIFY(MinSourceIndex);
+        YDB_LOG_VERIFY(*MaxSourceIndex - *MinSourceIndex + 1 == Remapper.size());
         if (index < *MinSourceIndex) {
             return std::nullopt;
         }
         if (*MaxSourceIndex < index) {
             return std::nullopt;
         }
-        AFL_VERIFY(index - *MinSourceIndex < Remapper.size());
+        YDB_LOG_VERIFY(index - *MinSourceIndex < Remapper.size());
         return Remapper[index - *MinSourceIndex];
     }
+
     bool IsEmpty() const {
         return Remapper.empty();
     }
+
     ui32 GetMinSourceIndex() const {
-        AFL_VERIFY(MinSourceIndex);
+        YDB_LOG_VERIFY(MinSourceIndex);
         return *MinSourceIndex;
     }
+
     ui32 GetMaxSourceIndex() const {
-        AFL_VERIFY(MaxSourceIndex);
+        YDB_LOG_VERIFY(MaxSourceIndex);
         return *MaxSourceIndex;
     }
+
     ui32 GetMinResultIndex() const {
-        AFL_VERIFY(MinResultIndex);
+        YDB_LOG_VERIFY(MinResultIndex);
         return *MinResultIndex;
     }
+
     ui32 GetMaxResultIndex() const {
-        AFL_VERIFY(MaxResultIndex);
+        YDB_LOG_VERIFY(MaxResultIndex);
         return *MaxResultIndex;
     }
+
     bool ContainsResult(const ui32 position) const {
         if (IsEmpty()) {
             return false;
         }
         return *MinResultIndex <= position && position <= *MaxResultIndex;
     }
+
     bool ContainsSource(const ui32 position) const {
         if (IsEmpty()) {
             return false;
         }
         return *MinSourceIndex <= position && position <= *MaxSourceIndex;
     }
+
     void AddRemap(const ui32 sourceIndex, const ui32 resultIndex) {
         if (!MinSourceIndex) {
             MinSourceIndex = sourceIndex;
         } else {
-            AFL_VERIFY(*MinSourceIndex < sourceIndex);
+            YDB_LOG_VERIFY(*MinSourceIndex < sourceIndex);
         }
         if (MaxSourceIndex) {
-            AFL_VERIFY(*MaxSourceIndex < sourceIndex);
+            YDB_LOG_VERIFY(*MaxSourceIndex < sourceIndex);
         }
         MaxSourceIndex = sourceIndex;
 
         if (!MinResultIndex) {
             MinResultIndex = resultIndex;
         } else {
-            AFL_VERIFY(*MinResultIndex < resultIndex);
+            YDB_LOG_VERIFY(*MinResultIndex < resultIndex);
         }
         if (MaxResultIndex) {
-            AFL_VERIFY(*MaxResultIndex < resultIndex);
+            YDB_LOG_VERIFY(*MaxResultIndex < resultIndex);
         }
         MaxResultIndex = resultIndex;
 
         if (sourceIndex != Remapper.size() + *MinSourceIndex) {
-            AFL_VERIFY(Remapper.size() + *MinSourceIndex < sourceIndex);
+            YDB_LOG_VERIFY(Remapper.size() + *MinSourceIndex < sourceIndex);
             while (Remapper.size() + *MinSourceIndex < sourceIndex) {
                 Remapper.emplace_back(-1);
             }
@@ -132,7 +140,7 @@ public:
         std::vector<TSourceReverseRemap> result;
         result.resize(sourcesCount);
         for (ui32 recordIdx = 0; recordIdx < GetRecordsCount(); ++recordIdx) {
-            AFL_VERIFY(IdxArray->Value(recordIdx) < result.size());
+            YDB_LOG_VERIFY(IdxArray->Value(recordIdx) < result.size());
             result[IdxArray->Value(recordIdx)].AddRemap(RecordIdxArray->Value(recordIdx), recordIdx);
         }
         ReverseIndexes = std::move(result);
@@ -159,6 +167,7 @@ public:
             sb << "{" << "offset=" << Offset << ";size=" << Size << ";owner=" << Owner->DebugString() << "}";
             return sb;
         }
+
         ui32 GetRecordsCount() const {
             return Size;
         }
@@ -168,17 +177,18 @@ public:
         }
 
         const TSourceReverseRemap& GetReverseIndexes(const ui32 idx) const {
-            AFL_VERIFY(Owner->ReverseIndexes);
-            AFL_VERIFY(idx < Owner->ReverseIndexes->size());
+            YDB_LOG_VERIFY(Owner->ReverseIndexes);
+            YDB_LOG_VERIFY(idx < Owner->ReverseIndexes->size());
             return (*Owner->ReverseIndexes)[idx];
         }
 
         TView(TMergingChunkContext& owner, const ui32 offset, const ui32 size)
             : Owner(&owner)
             , Offset(offset)
-            , Size(size) {
-            AFL_VERIFY(offset + size <= Owner->GetRecordsCount());
-            AFL_VERIFY(size);
+            , Size(size)
+        {
+            YDB_LOG_VERIFY(offset + size <= Owner->GetRecordsCount());
+            YDB_LOG_VERIFY(size);
             IdxArray = std::static_pointer_cast<arrow::UInt16Array>(Owner->IdxArray->Slice(offset, size));
             RecordIdxArray = std::static_pointer_cast<arrow::UInt32Array>(Owner->RecordIdxArray->Slice(offset, size));
         }
@@ -186,6 +196,7 @@ public:
         const arrow::UInt16Array& GetIdxArray() const {
             return *IdxArray;
         }
+
         const arrow::UInt32Array& GetRecordIdxArray() const {
             return *RecordIdxArray;
         }
@@ -199,10 +210,22 @@ public:
 class TMergingContext {
 private:
     std::vector<std::shared_ptr<NArrow::TGeneralContainer>> InputContainers;
+    std::vector<ISnapshotSchema::TPtr> PortionSchemas;
 
 public:
-    TMergingContext(const std::vector<std::shared_ptr<NArrow::TGeneralContainer>>& inputContainers)
-        : InputContainers(inputContainers) {
+    TMergingContext(
+        const std::vector<std::shared_ptr<NArrow::TGeneralContainer>>& inputContainers, std::vector<ISnapshotSchema::TPtr> portionSchemas = {})
+        : InputContainers(inputContainers)
+        , PortionSchemas(std::move(portionSchemas))
+    {
+    }
+
+    const std::vector<std::shared_ptr<NArrow::TGeneralContainer>>& GetInputContainers() const {
+        return InputContainers;
+    }
+
+    const std::vector<ISnapshotSchema::TPtr>& GetPortionSchemas() const {
+        return PortionSchemas;
     }
 };
 
@@ -228,7 +251,8 @@ public:
 
     TChunkMergeContext(const NColumnShard::TIndexationCounters& counters, TMergingChunkContext::TView&& remapper)
         : Counters(counters)
-        , Remapper(std::move(remapper)) {
+        , Remapper(std::move(remapper))
+    {
     }
 };
 
@@ -262,12 +286,15 @@ public:
                     GlobalPosition = globalPosition;
                     return false;
                 }
-                AFL_VERIFY(globalPosition < Input->GetRecordsCount())("pos", globalPosition)("size", Input->GetRecordsCount());
+                YDB_LOG_VERIFY(globalPosition < Input->GetRecordsCount(),
+                    {"pos", globalPosition},
+                    {"size", Input->GetRecordsCount()});
                 CurrentChunk = Input->GetArray(CurrentChunk, globalPosition, Input);
                 if (CurrentChunk->GetArray()->GetType() == TArrayImpl::GetTypeStatic()) {
                     CurrentArray = std::static_pointer_cast<TArrayImpl>(CurrentChunk->GetArray());
                 } else {
-                    CurrentArray = std::static_pointer_cast<TArrayImpl>(Loader->GetAccessorConstructor()
+                    CurrentArray = std::static_pointer_cast<TArrayImpl>(
+                        Loader->GetAccessorConstructor()
                             ->Construct(CurrentChunk->GetArray(), Loader->BuildAccessorContext(CurrentChunk->GetArray()->GetRecordsCount()))
                             .DetachResult());
                 }
@@ -276,21 +303,20 @@ public:
                 OnInitArray(CurrentArray);
                 return true;
             } else {
-                AFL_VERIFY(globalPosition == 0);
+                YDB_LOG_VERIFY(globalPosition == 0);
                 GlobalPosition = globalPosition;
                 return false;
             }
         }
 
         virtual void OnInitArray(const std::shared_ptr<TArrayImpl>& /*arr*/) {
-        
         }
 
     public:
         virtual ~TBaseIterator() = default;
 
         ui32 GetGlobalPosition(const ui32 localPosition) const {
-            AFL_VERIFY(CurrentChunk);
+            YDB_LOG_VERIFY(CurrentChunk);
             return CurrentChunk->GetAddress().GetGlobalIndex(localPosition);
         }
 
@@ -312,22 +338,31 @@ public:
 
         TBaseIterator(const std::shared_ptr<NArrow::NAccessor::IChunkedArray>& input, const std::shared_ptr<TColumnLoader>& loader)
             : Input(input)
-            , Loader(loader) {
-            AFL_VERIFY(Loader);
+            , Loader(loader)
+        {
+            YDB_LOG_VERIFY(Loader);
             InitArray(0);
         }
 
         const TArrayImpl& GetCurrentDataChunk() const {
-            AFL_VERIFY(CurrentArray);
+            YDB_LOG_VERIFY(CurrentArray);
             return *CurrentArray;
+        }
+
+        ui32 GetCurrentChunkIndex() const {
+            YDB_LOG_VERIFY(CurrentChunk);
+            return CurrentChunk->GetAddress().GetAddress(0).GetChunkIndex();
         }
 
         [[nodiscard]] bool MoveToPosition(const ui32 globalPosition) {
             if (GlobalPosition == globalPosition) {
                 return GlobalPosition < Input->GetRecordsCount();
             }
-            AFL_VERIFY(Input);
-            AFL_VERIFY(GlobalPosition < globalPosition)("old", GlobalPosition)("new", globalPosition)("count", Input->GetRecordsCount());
+            YDB_LOG_VERIFY(Input);
+            YDB_LOG_VERIFY(GlobalPosition < globalPosition,
+                {"old", GlobalPosition},
+                {"new", globalPosition},
+                {"count", Input->GetRecordsCount()});
             if (CurrentChunk->GetAddress().Contains(globalPosition)) {
                 LocalPosition = CurrentChunk->GetAddress().GetLocalIndex(globalPosition);
                 GlobalPosition = globalPosition;
@@ -347,16 +382,18 @@ public:
     public:
         TPortionColumnChunkWriter(const TConstructorImpl& constructor, const ui32 columnId)
             : TBase(columnId)
-            , Constructor(constructor) {
+            , Constructor(constructor)
+        {
         }
 
         void AddChunk(const std::shared_ptr<TArrayImpl>& cArray, const TColumnMergeContext& cmContext) {
-            AFL_VERIFY(cArray);
-            AFL_VERIFY(cArray->GetRecordsCount());
+            YDB_LOG_VERIFY(cArray);
+            YDB_LOG_VERIFY(cArray->GetRecordsCount());
             auto accContext = cmContext.GetLoader()->BuildAccessorContext(cArray->GetRecordsCount());
-            Chunks.emplace_back(std::make_shared<NChunks::TChunkPreparation>(Constructor.SerializeToString(cArray, accContext), cArray,
+            auto blobAndMeta = Constructor.SerializeToBlobAndMeta(cArray, accContext);
+            Chunks.emplace_back(std::make_shared<NChunks::TChunkPreparation>(std::move(blobAndMeta.Blob), cArray,
                 TChunkAddress(cmContext.GetColumnId(), Chunks.size()),
-                cmContext.GetIndexInfo().GetColumnFeaturesVerified(cmContext.GetColumnId())));
+                cmContext.GetIndexInfo().GetColumnFeaturesVerified(cmContext.GetColumnId()), std::move(blobAndMeta.Meta)));
         }
     };
 
@@ -368,16 +405,19 @@ public:
         std::make_shared<arrow::Field>(PortionRecordIndexFieldName, std::make_shared<arrow::UInt32Type>());
 
     IColumnMerger(const TColumnMergeContext& context)
-        : Context(context) {
+        : Context(context)
+    {
     }
+
     virtual ~IColumnMerger() = default;
 
     void Start(const std::vector<std::shared_ptr<NArrow::NAccessor::IChunkedArray>>& input, TMergingContext& mergeContext);
 
     TColumnPortionResult Execute(const TChunkMergeContext& context, TMergingContext& mergeContext) {
         auto result = DoExecute(context, mergeContext);
-        AFL_VERIFY(result.GetRecordsCount() == context.GetRemapper().GetSize())("result", result.GetRecordsCount())(
-                                                 "remapper", context.GetRemapper().GetSize());
+        YDB_LOG_VERIFY(result.GetRecordsCount() == context.GetRemapper().GetSize(),
+            {"result", result.GetRecordsCount()},
+            {"remapper", context.GetRemapper().GetSize()});
         return result;
     }
 };

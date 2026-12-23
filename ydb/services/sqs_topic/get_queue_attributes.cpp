@@ -5,7 +5,9 @@
 #include "request.h"
 #include "utils.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/http_proxy/events.h>
+#include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/ymq/base/limits.h>
 #include <ydb/core/ymq/error/error.h>
@@ -28,7 +30,6 @@
 
 #include <ydb/public/api/grpc/draft/ydb_ymq_v1.pb.h>
 
-#include <ydb/core/client/server/grpc_base.h>
 #include <ydb/core/grpc_services/rpc_calls.h>
 
 #include <ydb/library/grpc/server/grpc_server.h>
@@ -36,8 +37,9 @@
 
 #include <ydb/core/persqueue/public/mlp/mlp.h>
 
-#include <ydb/library/actors/core/log.h>
 #include <ydb/services/sqs_topic/statuses.h>
+
+#include <ydb/library/actors/core/log.h>
 
 #include <library/cpp/json/json_writer.h>
 
@@ -84,7 +86,9 @@ namespace NKikimr::NSqsTopic::V1 {
         return ParseQueueUrl(GetRequest<TProtoRequest>(request).queue_url());
     }
 
-    class TGetQueueAttributesActor: public TQueueUrlHolder, public TGrpcActorBase<TGetQueueAttributesActor, TEvSqsTopicGetQueueAttributesRequest> {
+    class TGetQueueAttributesActor
+        : public TQueueUrlHolder
+        , public TGrpcActorBase<TGetQueueAttributesActor, TEvSqsTopicGetQueueAttributesRequest> {
     protected:
         using TBase = TGrpcActorBase<TGetQueueAttributesActor, TEvSqsTopicGetQueueAttributesRequest>;
         using TProtoRequest = typename TBase::TProtoRequest;
@@ -110,7 +114,24 @@ namespace NKikimr::NSqsTopic::V1 {
                 return ReplyWithError(MakeError(NSQS::NErrors::INVALID_PARAMETER_VALUE, "Invalid QueueUrl"));
             }
 
-            SendDescribeProposeRequest(ctx);
+            if (auto attrReq = MakeAttributesList(); attrReq.has_value()) {
+                AttributesRequest = std::move(attrReq).value();
+            } else {
+                return ReplyWithError(MakeError(NSQS::NErrors::INVALID_PARAMETER_VALUE, attrReq.error()));
+            }
+
+            ++RequestInflight;
+            DescribeTopic(NACLib::DescribeSchema);
+
+            if (AttributesRequest.NeedRuntimeAttributes) {
+                ++RequestInflight;
+                Register(NPQ::NMLP::CreateDescriber(SelfId(), {
+                    .DatabasePath = Database,
+                    .TopicName = FullTopicPath_,
+                    .Consumer = ResolveConsumerNameFromQueueUrl(QueueUrl_->Consumer, ctx),
+                }));
+            }
+
             Become(&TGetQueueAttributesActor::StateWork);
         }
 
@@ -150,25 +171,35 @@ namespace NKikimr::NSqsTopic::V1 {
 
         void StateWork(TAutoPtr<IEventHandle>& ev) {
             switch (ev->GetTypeRewrite()) {
-                hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleCacheNavigateResponse);
+                hFunc(NPQ::NMLP::TEvDescribeResponse, Handle);
                 default:
                     TBase::StateWork(ev);
             }
         }
 
-        void HandleCacheNavigateResponse(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
-            const NSchemeCache::TSchemeCacheNavigate* result = ev->Get()->Request.Get();
-            Y_ABORT_UNLESS(result->ResultSet.size() == 1);
-            const auto& response = result->ResultSet.front();
-            if (response.Kind != NSchemeCache::TSchemeCacheNavigate::KindTopic) {
-                return ReplyWithError(MakeError(NSQS::NErrors::NON_EXISTENT_QUEUE,
-                                                std::format("The specified queue doesn't exist")));
+        void Handle(NPQ::NMLP::TEvDescribeResponse::TPtr& ev) {
+            auto* result = ev->Get();
+
+            if (result->Status == Ydb::StatusIds::SUCCESS) {
+                DescribeResponse = std::move(ev);
             }
 
-            Y_ABORT_UNLESS(response.PQGroupInfo);
-            PQGroup = response.PQGroupInfo->Description;
-            SelfInfo = response.Self->Info;
-            ConsumerConfig = GetConsumerConfig(PQGroup.GetPQTabletConfig(), QueueUrl_->Consumer);
+            --RequestInflight;
+            if (RequestInflight == 0) {
+                ReplyAndDie(ActorContext());
+            }
+        }
+
+        TTopicDescribePolicy GetTopicDescribePolicy() const {
+            return GetQueueAttributesDescribePolicy();
+        }
+
+        void OnTopicDescribed(const NPQ::NDescriber::TTopicInfo& topicInfo) {
+            YDB_LOG_ENSURE(topicInfo.Info,
+                {"path", FullTopicPath_});
+            PQGroup = topicInfo.Info->Description;
+            SelfInfo = topicInfo.Self->Info;
+            ConsumerConfig = GetConsumerConfig(PQGroup.GetPQTabletConfig(), QueueUrl_->Consumer, ActorContext());
             if (!ConsumerConfig && QueueUrl_->Consumer != GetDefaultSqsConsumerName()) {
                 return ReplyWithError(MakeError(NKikimr::NSQS::NErrors::NON_EXISTENT_QUEUE, std::format("The specified queue doesn't exist (consumer: \"{}\")", QueueUrl_->Consumer.c_str())));
             }
@@ -179,7 +210,10 @@ namespace NKikimr::NSqsTopic::V1 {
                 return ReplyWithError(MakeError(NSQS::NErrors::INVALID_PARAMETER_VALUE, attrReq.error()));
             }
 
-            ReplyAndDie(ActorContext());
+            --RequestInflight;
+            if (RequestInflight == 0) {
+                ReplyAndDie(ActorContext());
+            }
         }
 
         bool HasDlq() const {
@@ -209,13 +243,13 @@ namespace NKikimr::NSqsTopic::V1 {
             Ydb::Ymq::V1::GetQueueAttributesResult result;
 
             if (const auto attrName = "ApproximateNumberOfMessages"sv; HasAttribute(attrName)) {
-                AddAttribute(result, attrName, 0);
+                AddAttribute(result, attrName, DescribeResponse ? DescribeResponse->Get()->ApproximateMessageCount : 0);
             }
             if (const auto attrName = "ApproximateNumberOfMessagesDelayed"sv; HasAttribute(attrName)) {
-                AddAttribute(result, attrName, 0);
+                AddAttribute(result, attrName, DescribeResponse ? DescribeResponse->Get()->ApproximateDelayedMessageCount : 0);
             }
             if (const auto attrName = "ApproximateNumberOfMessagesNotVisible"sv; HasAttribute(attrName)) {
-                AddAttribute(result, attrName, 0);
+                AddAttribute(result, attrName, DescribeResponse ? DescribeResponse->Get()->ApproximateLockedMessageCount : 0);
             }
             if (const auto attrName = "CreatedTimestamp"sv; HasAttribute(attrName)) {
                 TInstant ts = TInstant::MilliSeconds(SelfInfo.GetCreateStep());
@@ -236,9 +270,10 @@ namespace NKikimr::NSqsTopic::V1 {
                 AddAttribute(result, attrName, NSQS::TLimits::MaxMessageSize);
             }
             if (const auto attrName = "MessageRetentionPeriod"sv; HasAttribute(attrName)) {
-                TDuration topicRetentionPeriod = TDuration::Seconds(pqTabletConfig.GetPartitionConfig().GetLifetimeSeconds());
-                TDuration availabilityPeriod = ConsumerConfig ? TDuration::MilliSeconds(ConsumerConfig->GetAvailabilityPeriodMs()) : TDuration::Zero();
-                TDuration duration = Max(topicRetentionPeriod, availabilityPeriod);
+                TDuration duration = TDuration::Seconds(pqTabletConfig.GetPartitionConfig().GetLifetimeSeconds());
+                if (ConsumerConfig && ConsumerConfig->HasAvailabilityPeriodMs()) {
+                    duration = TDuration::MilliSeconds(ConsumerConfig->GetAvailabilityPeriodMs());
+                }
                 AddAttribute(result, attrName, duration.Seconds());
             }
             if (const auto attrName = "ReceiveMessageWaitTimeSeconds"sv; HasAttribute(attrName)) {
@@ -259,7 +294,7 @@ namespace NKikimr::NSqsTopic::V1 {
                 AddAttribute(result, attrName, fifo);
             }
             if (const auto attrName = "ContentBasedDeduplication"sv; HasAttribute(attrName)) {
-                bool value = fifo && ConsumerConfig && ConsumerConfig->GetContentBasedDeduplication();
+                bool value = fifo && pqTabletConfig.GetContentBasedDeduplication();
                 AddAttribute(result, attrName, value);
             }
             if (const auto attrName = "RedrivePolicy"sv; HasAttribute(attrName)) {
@@ -267,9 +302,18 @@ namespace NKikimr::NSqsTopic::V1 {
                 if (HasDlq()) {
                     redrivePolicy["maxReceiveCount"] = ConsumerConfig->GetMaxProcessingAttempts();
                     if (const TString& dlq = ConsumerConfig->GetDeadLetterQueue(); !dlq.empty()) {
+                        const TString databasePrefix = QueueUrl_->Database + "/";
+                        TString name = dlq;
+                        if (AppData()->FeatureFlags.GetEnableRelativePaths() && dlq.StartsWith(databasePrefix)) {
+                            const TString relative = dlq.substr(databasePrefix.size());
+                            if (!AppData()->PQConfig.GetTopicsAreFirstClassCitizen() ||
+                                NPQ::NormalizeDlqTopicPath(relative, QueueUrl_->Database) == NPQ::NormalizeDlqTopicPath(dlq, QueueUrl_->Database)) {
+                                name = relative;
+                            }
+                        }
                         TRichQueueUrl dlqUrl{
                             .Database = QueueUrl_->Database,
-                            .TopicPath = dlq,
+                            .TopicPath = std::move(name),
                             .Consumer = QueueUrl_->Consumer,
                             .Fifo = QueueUrl_->Fifo,
                         };
@@ -286,8 +330,16 @@ namespace NKikimr::NSqsTopic::V1 {
         }
 
         void ReplyAndDie(const TActorContext& ctx) {
-            Ydb::Ymq::V1::GetQueueAttributesResult result = FillAttributes();
-            return ReplyWithResult(Ydb::StatusIds::SUCCESS, result, ctx);
+            Result_ = FillAttributes();
+            this->ChargeRequestUnits(ctx);
+        }
+
+        ui64 GetRUCost() override {
+            return NBilling::RoundRu(NBilling::DEFAULT_REQUEST_COST);
+        }
+
+        void OnRequestUnitsCharged(const TActorContext& ctx) {
+            return ReplyWithResult(Ydb::StatusIds::SUCCESS, Result_, ctx);
         }
 
     protected:
@@ -295,10 +347,13 @@ namespace NKikimr::NSqsTopic::V1 {
             return GetRequest<TProtoRequest>(this->Request_.get());
         }
     private:
+        size_t RequestInflight = 0;
         TAttributesRequest AttributesRequest;
         NKikimrSchemeOp::TDirEntry SelfInfo;
         NKikimrSchemeOp::TPersQueueGroupDescription PQGroup;
         TMaybe<NKikimrPQ::TPQTabletConfig::TConsumer> ConsumerConfig;
+        NPQ::NMLP::TEvDescribeResponse::TPtr DescribeResponse;
+        Ydb::Ymq::V1::GetQueueAttributesResult Result_;
     };
 
     std::unique_ptr<NActors::IActor> CreateGetQueueAttributesActor(NKikimr::NGRpcService::IRequestOpCtx* msg) {

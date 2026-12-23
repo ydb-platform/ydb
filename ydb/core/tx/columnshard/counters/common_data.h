@@ -1,7 +1,7 @@
 #pragma once
-#include <ydb/library/signals/owner.h>
-
 #include <ydb/library/actors/core/log.h>
+#include <ydb/library/actors/core/monotonic.h>
+#include <ydb/library/signals/owner.h>
 
 namespace NKikimr::NColumnShard {
 
@@ -20,6 +20,7 @@ private:
     NMonitoring::TDynamicCounters::TCounterPtr SkipEraseBytes;
     std::shared_ptr<TValueAggregationClient> DataSize;
     std::shared_ptr<TValueAggregationClient> ChunksCount;
+
 public:
     TDataOwnerSignals(const TString& module, const TString dataName);
 
@@ -52,24 +53,22 @@ public:
         SkipEraseCount->Add(1);
         SkipEraseBytes->Add(size);
     }
-
 };
 
 class TLoadTimeSignals: public TCommonCountersOwner {
 public:
-    class TLoadTimer : public TNonCopyable {
+    class TLoadTimer: public TNonCopyable {
     private:
         const TLoadTimeSignals& Signals;
-        TInstant Start;
-        TString Name;
+        TDuration* const Total;
+        const TMonotonic Start = TMonotonic::Now();
         bool Failed = false;
 
     public:
-        TLoadTimer(const TLoadTimeSignals& signals, const TString& name)
+        TLoadTimer(const TLoadTimeSignals& signals, TDuration* total)
             : Signals(signals)
-            , Name(name)
+            , Total(total)
         {
-            Start = TInstant::Now();
         }
 
         void AddLoadingFail();
@@ -81,6 +80,7 @@ public:
     private:
         TRWMutex Mutex;
         THashMap<TString, TLoadTimeSignals> Signals;
+
         TLoadTimeSignals GetSignalImpl(const TString& name) {
             TReadGuard rg(Mutex);
             auto it = Signals.find(name);
@@ -109,15 +109,16 @@ private:
 
     TLoadTimeSignals(const TString& type)
         : TBase("Startup")
-        , Type(type) {
+        , Type(type)
+    {
         LoadingTimeCounter = TBase::GetValue("Startup/" + type + "/LoadingTime");
         FailedLoadingTimeCounter = TBase::GetValue("Startup/" + type + "/FailedLoadingTime");
         LoadingFailCounter = TBase::GetValue("Startup/" + type + "/LoadingFailCount");
     }
 
 public:
-    TLoadTimer StartGuard() const {
-        return TLoadTimer(*this, Type + "LoadingTime");
+    TLoadTimer StartGuard(TDuration* total = nullptr) const {
+        return TLoadTimer(*this, total);
     }
 
 private:
@@ -134,22 +135,28 @@ private:
     }
 };
 
+struct TTablesLoadDurations {
+    TDuration Tables;
+    TDuration SchemaPresets;
+    TDuration TableVersions;
+    TDuration SchemaPresetVersions;
+};
+
 class TTableLoadTimeCounters {
 public:
     NColumnShard::TLoadTimeSignals TableLoadTimeCounters;
     NColumnShard::TLoadTimeSignals SchemaPresetLoadTimeCounters;
     NColumnShard::TLoadTimeSignals TableVersionsLoadTimeCounters;
     NColumnShard::TLoadTimeSignals SchemaPresetVersionsLoadTimeCounters;
-    NColumnShard::TLoadTimeSignals PrechargeTimeCounters;
 
 public:
     TTableLoadTimeCounters()
         : TableLoadTimeCounters(NColumnShard::TLoadTimeSignals::TSignalsRegistry::GetSignal("Tables"))
         , SchemaPresetLoadTimeCounters(NColumnShard::TLoadTimeSignals::TSignalsRegistry::GetSignal("SchemaPreset"))
-        , TableVersionsLoadTimeCounters(NColumnShard::TLoadTimeSignals::TSignalsRegistry::GetSignal("TableVersionss"))
+        , TableVersionsLoadTimeCounters(NColumnShard::TLoadTimeSignals::TSignalsRegistry::GetSignal("TableVersions"))
         , SchemaPresetVersionsLoadTimeCounters(NColumnShard::TLoadTimeSignals::TSignalsRegistry::GetSignal("SchemaPresetVersions"))
-        , PrechargeTimeCounters(NColumnShard::TLoadTimeSignals::TSignalsRegistry::GetSignal("Precharge")) {
+    {
     }
 };
 
-}
+}   // namespace NKikimr::NColumnShard

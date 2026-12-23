@@ -6,7 +6,6 @@
 
 #include <library/cpp/threading/future/future.h>
 
-#include <google/protobuf/stubs/status.h>
 #include <google/protobuf/timestamp.pb.h>
 #include <google/protobuf/util/json_util.h>
 
@@ -32,6 +31,8 @@ public:
     const TOperationId& Id() const;
     bool Ready() const;
     const TStatus& Status() const;
+    // Whether the server supplied operation metadata.
+    bool HasMetadata() const;
     TInstant CreateTime() const;
     TInstant EndTime() const;
     const std::string& CreatedBy() const;

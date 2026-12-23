@@ -32,7 +32,7 @@ THolder<IComputationGraph> BuildGraph(TKqpSetup<LLVM>& setup, IDataSampler& samp
     const auto streamCallable = TCallableBuilder(pb.GetTypeEnvironment(), "TestList", streamType).Build();
 
     const auto pgmReturn = pb.FromFlow(pb.WideCombiner(
-        pb.ToFlow(TRuntimeNode(streamCallable, false)),
+        pb.ToFlow(TRuntimeNode(streamCallable, false), {}),
         memLimit,
         [&](TRuntimeNode::TList items) -> TRuntimeNode::TList { return { items.front() }; },
         [&](TRuntimeNode::TList, TRuntimeNode::TList items) -> TRuntimeNode::TList { return { items.back() } ; },
@@ -95,7 +95,7 @@ TRunResult RunTestOverGraph(const TRunParams& params, const bool needsVerificati
 
     if (params.TestMode == ETestMode::GraphOnly || params.TestMode == ETestMode::Full) {
         long maxRssBefore = GetMaxRSS();
-        result.ResultTime = measureGraphTime(graphRun1);
+        result.Execution.emplace().ThreadTime = measureGraphTime(graphRun1);
         result.MaxRSSDelta = GetMaxRSSDelta(maxRssBefore);
 
         if (params.TestMode == ETestMode::GraphOnly) {

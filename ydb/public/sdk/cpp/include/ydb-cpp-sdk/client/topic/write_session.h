@@ -2,6 +2,7 @@
 
 #include "codecs.h"
 #include "counters.h"
+#include "deferred_publication_limits.h"
 #include "executor.h"
 #include "retry_policy.h"
 #include "write_events.h"
@@ -12,7 +13,49 @@
 
 #include <util/generic/size_literals.h>
 
+#include <memory>
+#include <optional>
+#include <string>
+
 namespace NYdb::inline Dev::NTopic {
+
+//! Result of close operation.
+//! If close was successful, returns Success. This status means that all messages in buffer were persistently written to the server.
+//! If close was not successful because of timeout, returns Timeout.
+//! If close was not successful because of error, returns Error.
+enum class ECloseStatus {
+    Success = 0,
+    Timeout = 1,
+    Error = 2,
+    AlreadyClosed = 3,
+};
+
+//! Description why session was closed.
+struct TCloseDescription : public TSessionClosedEvent {};
+
+//! Result of close operation.
+struct TCloseResult {
+    //! Status of close operation.
+    ECloseStatus Status;
+    //! Description why session was closed.
+    std::optional<TCloseDescription> ClosedDescription;
+
+    bool IsSuccess() const {
+        return Status == ECloseStatus::Success;
+    }
+
+    bool IsTimeout() const {
+        return Status == ECloseStatus::Timeout;
+    }
+
+    bool IsError() const {
+        return Status == ECloseStatus::Error;
+    }
+
+    bool IsAlreadyClosed() const {
+        return Status == ECloseStatus::AlreadyClosed;
+    }
+};
 
 //! Settings for write session.
 struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
@@ -32,6 +75,17 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
 
     //! Path of topic to write.
     FLUENT_SETTING(std::string, Path);
+
+    //! Name of this writer in metrics. Empty (the default) disables writer metrics; with a driver metric
+    //! registry, a non-empty name enables them and must be unique among the named writers (write sessions and
+    //! producers) of that registry that are not closed. A write session whose name is taken closes with
+    //! BAD_REQUEST and exports nothing; CreateProducer with a taken name throws TContractViolation. The name is
+    //! free again when the write session or producer is closed or destroyed.
+    //! A producer counts its partition-inactive retries and its terminal stop in session errors, not the
+    //! retries of its internal sessions. Federated write sessions export no writer metrics.
+    //! A producer's message acknowledgement time ends when the producer completes the message in write order.
+    //! Producers export no message processing or compression durations.
+    FLUENT_SETTING(std::string, WriterName);
 
     //! ProducerId (aka SourceId) to use.
     FLUENT_SETTING(std::string, ProducerId);
@@ -58,7 +112,14 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
 
     //! codec and level to use for data compression prior to write.
     FLUENT_SETTING_DEFAULT(ECodec, Codec, ECodec::GZIP);
+    //! @fn TSelf& CompressionLevel(const int32_t& value)
+    //! Sets the compression level passed to the selected codec.
     FLUENT_SETTING_DEFAULT(int32_t, CompressionLevel, 4);
+
+    //! Inner compression for batch payloads when Codec is a batch codec.
+    //! Also used as the message codec when a block contains a single message.
+    //! Allowed values: not set (no inner compression), GZIP, ZSTD.
+    FLUENT_SETTING_OPTIONAL(ECodec, BatchInnerCodec);
 
     //! Writer will not accept new messages if memory usage exceeds this limit.
     //! Memory usage consists of raw data pending compression and compressed messages being sent.
@@ -80,20 +141,26 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
 
     TWriteSessionMeta Meta_;
 
-    //! Writer will accumulate messages until reaching up to BatchFlushSize bytes
-    //! but for no longer than BatchFlushInterval.
-    //! Upon reaching FlushInterval or FlushSize limit, all messages will be written with one batch.
-    //! Greatly increases performance for small messages.
-    //! Setting either value to zero means immediate write with no batching. (Unrecommended, especially for clients
-    //! sending small messages at high rate).
-    FLUENT_SETTING_OPTIONAL(TDuration, BatchFlushInterval);
+    //! @fn TSelf& BatchFlushInterval(const TDuration& value)
+    //! Sets how long the writer can accumulate messages before flushing a batch. Zero flushes immediately.
+    FLUENT_SETTING_DEFAULT(TDuration, BatchFlushInterval, TDuration::Seconds(1));
+    //! @fn TSelf& BatchFlushSizeBytes(const std::optional<uint64_t>& value)
+    //! Flushes an accumulated batch when it reaches this size in bytes. Zero flushes immediately.
     FLUENT_SETTING_OPTIONAL(uint64_t, BatchFlushSizeBytes);
 
+    //! Max number of logical messages packed into a single write block.
+    //! Values greater than 1 require a batch codec and are sent as a single batch block.
+    FLUENT_SETTING_DEFAULT(uint32_t, BatchFlushMessageCount, 1);
+
+    //! @fn TSelf& ConnectTimeout(const TDuration& value)
+    //! Sets the timeout for establishing the write stream. Defaults to 30 seconds.
     FLUENT_SETTING_DEFAULT(TDuration, ConnectTimeout, TDuration::Seconds(30));
 
+    //! @fn TSelf& Counters(const std::optional<TWriterCounters::TPtr>& value)
+    //! Supplies counters to record write-session activity.
     FLUENT_SETTING_OPTIONAL(TWriterCounters::TPtr, Counters);
 
-    //! Executor for compression tasks.
+    //! Executor for compression tasks and sending messages.
     //! If not set, default executor will be used.
     FLUENT_SETTING(IExecutor::TPtr, CompressionExecutor);
 
@@ -110,6 +177,7 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
         //! Function to handle ReadyToAccept event.
         //! If this handler is set, write these events will be handled by handler,
         //! otherwise sent to TWriteSession::GetEvent().
+        //! NOTE: DO NOT USE THIS HANDLER IN IProducer INTERFACE.
         FLUENT_SETTING(TReadyToAcceptHandler, ReadyToAcceptHandler);
 
         //! Function to handle close session events.
@@ -127,10 +195,12 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
             return static_cast<TSelf&>(*this);
         }
 
+        //! @fn TSelf& HandlersExecutor(const IExecutor::TPtr& value)
         //! Executor for handlers.
-        //! If not set, default single threaded executor will be used.
+        //! Uses the topic client's default handler executor when unset for an asynchronous write session.
         FLUENT_SETTING(IExecutor::TPtr, HandlersExecutor);
 
+        //! @deprecated Use ReadyToAcceptHandler().
         [[deprecated("Typo in name. Use ReadyToAcceptHandler instead.")]]
         TSelf& ReadyToAcceptHander(const TReadyToAcceptHandler& value) {
             return ReadyToAcceptHandler(value);
@@ -142,58 +212,172 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
 
     //! Enables validation of SeqNo. If enabled, then writer will check writing with seqNo and without it and throws exception.
     FLUENT_SETTING_DEFAULT(bool, ValidateSeqNo, true);
+
+    //! Controls producer ID tracking for transactional writes.
+    TWriteSessionSettings& SetTrackProducerIdInTx(bool value);
 };
 
-struct TKeyedWriteSessionSettings : public TWriteSessionSettings {
-    using TSelf = TKeyedWriteSessionSettings;
-
-    enum class EPartitionChooserStrategy {
-        Bound,
-        Hash,
+template<class T>
+concept Serializable =
+    requires(const T& t) {
+        { Serialize(t) } -> std::convertible_to<std::string>;
     };
 
-    TKeyedWriteSessionSettings() = default;
-    TKeyedWriteSessionSettings(const TKeyedWriteSessionSettings&) = default;
-    TKeyedWriteSessionSettings(TKeyedWriteSessionSettings&&) = default;
+class TDeferredPublicationAckState;
 
-    TKeyedWriteSessionSettings& operator=(const TKeyedWriteSessionSettings&) = default;
-    TKeyedWriteSessionSettings& operator=(TKeyedWriteSessionSettings&&) = default;
+//! Deferred publication for StreamWrite and deferred-publish control RPCs.
+//! Each handle owns ack-tracking state (shared on copy, transferred on move).
+//! Publish/Cancel wait for acks only when this handle's state recorded writes.
+//! Move leaves the source with IntPublicationId=0, no ExtPublicationId, and no ack state;
+//! a fresh empty ack state is created lazily on the first TAccess::AckState call.
+//! Copies of a moved-from handle do not share that lazily created state with each other.
+//! On Write, ExtPublicationId is optional and informational (omit / "" / any string); only the
+//! MaxExtPublicationIdLength cap applies. BeginPublication still requires a non-empty ext id.
+struct TDeferredPublication {
+    //! SDK-internal hatch to private AckState_. Not part of the public contract:
+    //! keeps AckState_ hidden from users while write-session / Publish / Cancel can reach it
+    //! without a public getter (and without friending every call site).
+    //! Creates an empty ack state if the handle has none (e.g. after move).
+    struct TAccess;
 
-    //! Session lifetime.
-    FLUENT_SETTING_DEFAULT(TDuration, SubSessionIdleTimeout, TDuration::Seconds(30));
+    static constexpr size_t MaxExtPublicationIdLength = MaxDeferredPublishExtIdLength;
 
-    //! Partition chooser strategy.
-    FLUENT_SETTING_DEFAULT(EPartitionChooserStrategy, PartitionChooserStrategy, EPartitionChooserStrategy::Bound);
+    //! Server-assigned publication identifier used by write and publication requests.
+    uint64_t IntPublicationId = 0;
+    //! Optional application-supplied label for this publication.
+    std::optional<std::string> ExtPublicationId;
 
-    //! Hasher function.
-    FLUENT_SETTING_DEFAULT(std::function<std::string(const std::string_view key)>, PartitioningKeyHasher, DefaultPartitioningKeyHasher);
+    TDeferredPublication();
 
-    //! Default partitioning key hasher.
-    //! Uses MurmurHash.
-    static std::string DefaultPartitioningKeyHasher(const std::string_view key);
+    explicit TDeferredPublication(uint64_t intPublicationId);
 
-    //! ProducerId prefix to use.
-    //! ProducerId is generated as ProducerIdPrefix + partition id.
-    FLUENT_SETTING(std::string, ProducerIdPrefix);
+    TDeferredPublication(uint64_t intPublicationId, std::string extPublicationId);
 
-    //! SessionID to use.
-    FLUENT_SETTING_DEFAULT(std::string, SessionId, "");
+    TDeferredPublication(const TDeferredPublication& other);
+
+    TDeferredPublication(TDeferredPublication&& other) noexcept;
+
+    TDeferredPublication& operator=(const TDeferredPublication& other);
+
+    TDeferredPublication& operator=(TDeferredPublication&& other) noexcept;
+
+    bool operator==(const TDeferredPublication& other) const {
+        return IntPublicationId == other.IntPublicationId
+            && ExtPublicationId == other.ExtPublicationId;
+    }
+
+    bool operator!=(const TDeferredPublication& other) const {
+        return !(*this == other);
+    }
 
 private:
-    using TWriteSessionSettings::ProducerId;
+    // mutable: TAccess::AckState may lazy-create through a const handle (Publish/Cancel).
+    mutable std::shared_ptr<TDeferredPublicationAckState> AckState_;
 };
 
 //! Contains the message to write and all the options.
 struct TWriteMessage {
     using TSelf = TWriteMessage;
     using TMessageMeta = std::vector<std::pair<std::string, std::string>>;
+private:
+    //! This field is used to store serialized data.
+    std::optional<std::string> DataHolder;
+
 public:
     TWriteMessage() = delete;
+    //! Constructs a message from a payload view. Keep the payload alive until the write call returns.
     TWriteMessage(std::string_view data)
         : Data(data)
     {}
 
-    //! A message that is already compressed by codec. Codec from WriteSessionSettings does not apply to this message.
+    //! Constructs a message with a producer routing key and a borrowed payload.
+    TWriteMessage(const std::string& key, std::string_view data)
+        : Data(data)
+        , Key(key)
+    {}
+
+    //! Constructs a message for an explicit producer partition with a borrowed payload.
+    TWriteMessage(uint32_t partition, std::string_view data)
+        : Data(data)
+        , Partition(partition)
+    {}
+
+    TWriteMessage(const TWriteMessage& other)
+        : DataHolder(other.DataHolder)
+        , Data(other.DataHolder ? std::string_view(*DataHolder) : other.Data)
+        , Codec(other.Codec)
+        , OriginalSize(other.OriginalSize)
+        , SeqNo_(other.SeqNo_)
+        , CreateTimestamp_(other.CreateTimestamp_)
+        , MessageMeta_(other.MessageMeta_)
+        , Tx_(other.Tx_)
+        , DeferredPublication_(other.DeferredPublication_)
+        , Key(other.Key)
+        , Partition(other.Partition)
+    {}
+
+    TWriteMessage(TWriteMessage&& other) noexcept
+        : DataHolder(std::move(other.DataHolder))
+        , Data(DataHolder ? std::string_view(*DataHolder) : other.Data)
+        , Codec(std::move(other.Codec))
+        , OriginalSize(other.OriginalSize)
+        , SeqNo_(std::move(other.SeqNo_))
+        , CreateTimestamp_(std::move(other.CreateTimestamp_))
+        , MessageMeta_(std::move(other.MessageMeta_))
+        , Tx_(std::move(other.Tx_))
+        , DeferredPublication_(std::move(other.DeferredPublication_))
+        , Key(std::move(other.Key))
+        , Partition(std::move(other.Partition))
+    {}
+
+    TWriteMessage& operator=(const TWriteMessage& other) {
+        if (this == &other) {
+            return *this;
+        }
+
+        DataHolder = other.DataHolder;
+        Data = DataHolder ? std::string_view(*DataHolder) : other.Data;
+        Codec = other.Codec;
+        OriginalSize = other.OriginalSize;
+        SeqNo_ = other.SeqNo_;
+        CreateTimestamp_ = other.CreateTimestamp_;
+        MessageMeta_ = other.MessageMeta_;
+        Key = other.Key;
+        Partition = other.Partition;
+        Tx_ = other.Tx_;
+        DeferredPublication_ = other.DeferredPublication_;
+
+        return *this;
+    }
+
+    TWriteMessage& operator=(TWriteMessage&& other) noexcept {
+        if (this == &other) {
+            return *this;
+        }
+
+        DataHolder = std::move(other.DataHolder);
+        Data = DataHolder ? std::string_view(*DataHolder) : other.Data;
+        Codec = std::move(other.Codec);
+        OriginalSize = other.OriginalSize;
+        SeqNo_ = std::move(other.SeqNo_);
+        CreateTimestamp_ = std::move(other.CreateTimestamp_);
+        MessageMeta_ = std::move(other.MessageMeta_);
+        Key = std::move(other.Key);
+        Partition = std::move(other.Partition);
+        Tx_ = std::move(other.Tx_);
+        DeferredPublication_ = std::move(other.DeferredPublication_);
+
+        return *this;
+    }
+
+    template<Serializable T>
+    //! Serializes a value using Serialize() and owns the resulting payload.
+    TWriteMessage(const T& data)
+        : DataHolder(Serialize(data))
+        , Data(*DataHolder)
+    {}
+
+    //! A message that is already compressed by a single-message codec. Codec from WriteSessionSettings does not apply to this message.
     //! Compression will not be performed in SDK for such messages.
     static TWriteMessage CompressedMessage(const std::string_view& data, ECodec codec, uint32_t originalSize) {
         TWriteMessage result{data};
@@ -202,10 +386,10 @@ public:
         return result;
     }
 
+    //! Returns whether the message already carries encoded data and a codec ID.
     bool Compressed() const {
         return Codec.has_value();
     }
-
     //! Message body.
     std::string_view Data;
 
@@ -225,13 +409,33 @@ public:
     //! Message metadata. Limited to 4096 characters overall (all keys and values combined).
     FLUENT_SETTING(TMessageMeta, MessageMeta);
 
-    //! Transaction id
+    //! @fn TSelf& Tx(const std::optional<std::reference_wrapper<TTransactionBase>>& value)
+    //! Associates the write with a transaction. The message becomes visible when the transaction commits.
+    //! When writing through IProducer, keep the transaction alive and wait for a successful IProducer::Flush() before committing.
     FLUENT_SETTING_OPTIONAL(std::reference_wrapper<TTransactionBase>, Tx);
 
+    //! Deferred publication identity. Incompatible with Tx.
+    FLUENT_SETTING_OPTIONAL(TDeferredPublication, DeferredPublication);
+
+    //! Returns the transaction supplied through Tx(), if any.
     TTransactionBase* GetTxPtr() const
     {
         return Tx_ ? &Tx_->get() : nullptr;
     }
+
+    //! Returns the message key used for producer routing, if supplied.
+    const std::optional<std::string>& GetKey() const {
+        return Key;
+    }
+
+    //! Returns the explicit producer partition, if supplied.
+    const std::optional<uint32_t>& GetPartition() const {
+        return Partition;
+    }
+
+private:
+    std::optional<std::string> Key;
+    std::optional<uint32_t> Partition;
 };
 
 //! Simple write session. Does not need event handlers. Does not provide Events, ContinuationTokens, write Acks.
@@ -245,7 +449,8 @@ public:
                        const TDuration& blockTimeout = TDuration::Max()) = 0;
 
 
-    //! Write single message. Deprecated method with only basic message options.
+    //! Enqueues a message with the basic payload, sequence number, and creation timestamp options.
+    //! @deprecated Use Write() with a TWriteMessage.
     virtual bool Write(std::string_view data, std::optional<uint64_t> seqNo = std::nullopt, std::optional<TInstant> createTimestamp = std::nullopt,
                        const TDuration& blockTimeout = TDuration::Max()) = 0;
 
@@ -261,6 +466,7 @@ public:
     //! Returns true if write session is alive and active. False if session was closed.
     virtual bool IsAlive() const = 0;
 
+    //! Returns the counters collected for this write session.
     virtual TWriterCounters::TPtr GetCounters() = 0;
 
     //! Close immediately and destroy, don't wait for anything.
@@ -303,6 +509,10 @@ public:
     virtual void WriteEncoded(TContinuationToken&& continuationToken, std::string_view data, ECodec codec, uint32_t originalSize,
                               std::optional<uint64_t> seqNo = std::nullopt, std::optional<TInstant> createTimestamp = std::nullopt) = 0;
 
+    //! Wait asynchronously until all writes accepted before this call are acknowledged.
+    [[nodiscard]] virtual NThreading::TFuture<bool> Flush() {
+        return NThreading::MakeFuture(false);
+    }
 
     //! Wait for all writes to complete (no more that closeTimeout()), then close.
     //! Return true if all writes were completed and acked, false if timeout was reached and some writes were aborted.
@@ -313,50 +523,6 @@ public:
 
     //! Close() with timeout = 0 and destroy everything instantly.
     virtual ~IWriteSession() = default;
-};
-
-//! Keyed write session. Experimental SDK. DO NOT USE IN PRODUCTION.
-class IKeyedWriteSession {
-public:
-    //! Write single message.
-    //! continuationToken - a token earlier provided to client with ReadyToAccept event.
-    virtual void Write(TContinuationToken&& continuationToken, const std::string& key, TWriteMessage&& message,
-        TTransactionBase* tx = nullptr) = 0;
-
-    //! Future that is set when next event is available.
-    virtual NThreading::TFuture<void> WaitEvent() = 0;
-
-    //! Wait and return next event. Use WaitEvent() for non-blocking wait.
-    virtual std::optional<TWriteSessionEvent::TEvent> GetEvent(bool block = false) = 0;
-
-    //! Get several events in one call.
-    //! If blocking = false, instantly returns up to maxEventsCount available events.
-    //! If blocking = true, blocks till maxEventsCount events are available.
-    //! If maxEventsCount is unset, write session decides the count to return itself.
-    virtual std::vector<TWriteSessionEvent::TEvent> GetEvents(bool block = false, std::optional<size_t> maxEventsCount = std::nullopt) = 0;
-
-    virtual bool Close(TDuration closeTimeout = TDuration::Max()) = 0;
-    virtual TWriterCounters::TPtr GetCounters() = 0;
-    virtual ~IKeyedWriteSession() = default;
-};
-
-//! Simple blocking keyed write session. Experimental SDK. DO NOT USE IN PRODUCTION.
-class ISimpleBlockingKeyedWriteSession {
-public:
-    //! Write single message.
-    //! continuationToken - a token earlier provided to client with ReadyToAccept event.
-    virtual bool Write(const std::string& key, TWriteMessage&& message, TTransactionBase* tx = nullptr,
-        TDuration blockTimeout = TDuration::Max()) = 0;
-
-    //! Wait for all writes to complete (no more that closeTimeout()), then close.
-    //! Return true if all writes were completed and acked, false if timeout was reached and some writes were aborted.
-    virtual bool Close(TDuration closeTimeout = TDuration::Max()) = 0;
-
-    //! Writer counters with different stats (see TWriterConuters).
-    virtual TWriterCounters::TPtr GetCounters() = 0;
-
-    //! Close() with timeout = 0 and destroy everything instantly.
-    virtual ~ISimpleBlockingKeyedWriteSession() = default;
 };
 
 } // namespace NYdb::NTopic

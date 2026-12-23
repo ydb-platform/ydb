@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import argparse
 import logging
+import uuid
 from ydb.tests.stress.topic.workload import YdbTopicWorkload
 
 if __name__ == '__main__':
@@ -15,6 +16,8 @@ if __name__ == '__main__':
     parser.add_argument('--topic_prefix', default='topic', help='Topic name')
     parser.add_argument('--log_file', default=None, help='Append log into specified file')
     parser.add_argument('--limit-memory-usage', action='store_true', help='Try to use less memory for intermediate buffers')
+    parser.add_argument('--chunk-index', default=None, type=lambda x: int(x), help='Test chunk index')
+    parser.add_argument('--chunk-size', default=None, type=lambda x: int(x), help='Test chunk size')
 
     args = parser.parse_args()
 
@@ -22,9 +25,9 @@ if __name__ == '__main__':
         logging.basicConfig(
             filename=args.log_file,
             filemode='a',
-            format='%(asctime)s,%(msecs)d %(name)s %(levelname)s %(message)s',
+            format='%(asctime)s,%(msecs)03d %(name)s %(levelname)s %(message)s',
             datefmt='%H:%M:%S',
-            level=logging.INFO
+            level=logging.DEBUG
         )
 
     workload = YdbTopicWorkload(
@@ -33,8 +36,22 @@ if __name__ == '__main__':
         duration=args.duration,
         consumers=args.consumers,
         producers=args.producers,
-        tables_prefix=args.topic_prefix,
+        tables_prefix=f'{args.topic_prefix}_{uuid.uuid4().hex}',
         limit_memory_usage=args.limit_memory_usage,
+        chunk_index=args.chunk_index,
+        chunk_size=args.chunk_size
     )
-    workload.start()
-    workload.join()
+    errors = []
+    workload.create_directory()
+    try:
+        workload.start(thread_errors=errors)
+    finally:
+        workload.join()
+        try:
+            workload.remove_directory()
+        except Exception as exc:
+            # Keep the first scenario failure as the primary error.
+            logging.exception("Failed to remove topic directory %s", workload.topic_directory)
+            errors.append(exc)
+    if errors:
+        raise errors[0]

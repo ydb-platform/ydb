@@ -28,7 +28,6 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         const ui32 groupId = env.GetGroups().front();
         auto info = env.GetGroupInfo(groupId);
         auto& topology = info->GetTopology();
-        auto& checker = topology.GetQuorumChecker();
 
         std::unordered_map<ui32, TActorId> edgeActors;
         auto getEdgeActor = [&](ui32 nodeId) {
@@ -57,7 +56,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
             const TActorId edge = getEdgeActor(1);
             for (const TLogoBlobID& id : ids) {
                 runtime->WrapInActorContext(edge, [&] {
-                    SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(id, buffer, TInstant::Max()));
+                    SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, buffer, TInstant::Max()));
                 });
                 auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
                 UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
@@ -79,7 +78,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
 
                     const TActorId queueId = queueIds[i];
                     const TActorId edge = getEdgeActor(queueId.NodeId());
-                    runtime->Send(new IEventHandle(queueId, edge, query.release()), edge.NodeId());
+                    runtime->Send(IEventHandle::Create(queueId, edge, query.release()), edge.NodeId());
                     auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge, false);
 
                     const auto& record = res->Get()->Record;
@@ -120,7 +119,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
                 const TActorId queueId = queueIds[diskIdx];
                 const TActorId edge = getEdgeActor(queueId.NodeId());
                 const TLogoBlobID& id = ids[j];
-                runtime->Send(new IEventHandle(queueId, edge, new TEvBlobStorage::TEvVCollectGarbage(id.TabletID(),
+                runtime->Send(IEventHandle::Create(queueId, edge, new TEvBlobStorage::TEvVCollectGarbage(id.TabletID(),
                     id.Generation(), 0, id.Channel(), true, id.Generation(), id.Step(), false, nullptr, nullptr, vdiskId,
                     TInstant::Max())), edge.NodeId());
                 ++waitQueue[edge];
@@ -162,8 +161,8 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
                 if (currentMap.count(id)) {
                     UNIT_ASSERT_EQUAL(currentMap[id], partMap[id]); // blob is still inplace
                 } else {
-                    UNIT_ASSERT(!checker.CheckQuorumForGroup(prev));
-                    UNIT_ASSERT(checker.CheckQuorumForGroup(collected));
+                    UNIT_ASSERT(!TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(prev));
+                    UNIT_ASSERT(TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(collected));
                     Cerr << "empty@ " << i <<  " " << j << Endl;
                 }
             }

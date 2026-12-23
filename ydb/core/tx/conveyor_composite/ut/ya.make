@@ -4,9 +4,10 @@ FORK_SUBTESTS()
 
 SPLIT_FACTOR(60)
 
-IF (SANITIZER_TYPE OR WITH_VALGRIND)
+REQUIREMENTS(cpu:1)
+IF (SANITIZER_TYPE)
     SIZE(LARGE)
-    TAG(ya:fat)
+    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
     REQUIREMENTS(ram:16)
 ELSE()
     SIZE(MEDIUM)
@@ -15,22 +16,30 @@ ENDIF()
 PEERDIR(
     contrib/libs/apache/arrow
     ydb/core/base
+    ydb/core/cms/console
+    ydb/core/kqp/common/simple
+    ydb/core/kqp/predictor
+    ydb/core/kqp/runtime/scheduler
+    ydb/core/kqp/runtime/scheduler/service
     ydb/core/tablet
     ydb/core/tablet_flat
-    ydb/core/tx/columnshard/counters
-    yql/essentials/sql/pg_dummy
-    yql/essentials/core/arrow_kernels/request
     ydb/core/testlib/default
-    ydb/core/tx/columnshard/test_helper
+    ydb/core/tx/columnshard/counters
     ydb/core/tx/columnshard/hooks/abstract
     ydb/core/tx/columnshard/hooks/testing
-
+    ydb/core/tx/columnshard/test_helper
+    yql/essentials/core/arrow_kernels/request
+    yql/essentials/sql/pg_dummy
     yql/essentials/udfs/common/json2
 )
 
 YQL_LAST_ABI_VERSION()
 
 SRCS(
+    ut_config.cpp
+    ut_config_subscription.cpp
+    ut_runtime_update.cpp
+    ut_scheduler.cpp
     ut_simple.cpp
 )
 

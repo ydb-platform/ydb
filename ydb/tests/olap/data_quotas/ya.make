@@ -1,5 +1,6 @@
 PY3TEST()
 FORK_SUBTESTS()
+SPLIT_FACTOR(5)
 
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
 ENV(YDB_CLI_BINARY="ydb/apps/ydb/ydb")
@@ -9,9 +10,11 @@ TEST_SRCS(
     test_quota_exhaustion.py
 )
 
-IF (SANITIZER_TYPE OR WITH_VALGRIND)
+REQUIREMENTS(cpu:2)
+
+IF (SANITIZER_TYPE)
     SIZE(LARGE)
-    TAG(ya:fat)
+    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 ELSE()
     SIZE(MEDIUM)
 ENDIF()
@@ -26,4 +29,3 @@ ydb/tests/library/test_meta
 )
 
 END()
-

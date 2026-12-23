@@ -23,13 +23,66 @@ TTableRange CreateRangeFrom(const TUserTable& table, TClusterId parent, TCell& f
 
 NTable::TLead CreateLeadFrom(const TTableRange& range);
 
-void AddRowToLevel(TBufferData& buffer, TClusterId parent, TClusterId child, const TString& embedding, bool isPostingLevel);
+inline bool HasReachedPrefixCacheLimits(const TBufferData& rows, const TIndexBuildScanSettings& settings) {
+    const ui64 maxBytes = settings.HasMaxPrefixCacheBytes() ? settings.GetMaxPrefixCacheBytes() : settings.GetMaxBatchBytes();
+    return rows.GetRows() > settings.GetMaxBatchRows() || rows.GetBufferBytes() > maxBytes;
+}
 
-void AddRowToData(TBufferData& buffer, TClusterId parent, TArrayRef<const TCell> sourcePk,
-    TArrayRef<const TCell> dataColumns, TArrayRef<const TCell> origKey, bool isPostingLevel);
+bool TryAddUploadRow(TBufferData& buffer, const TIndexBuildScanSettings& scanSettings,
+    TConstArrayRef<TCell> pk, TConstArrayRef<TCell> data, TConstArrayRef<TCell> originalKey = {});
 
-void AddRowToDataWithForeign(TBufferData& buffer, TClusterId parent, TArrayRef<const TCell> sourcePk,
-    TArrayRef<const TCell> dataColumns, TArrayRef<const TCell> origKey, bool isForeign, double distance, bool isPostingLevel);
+bool TryAddRowToLevel(TBufferData& buffer, const TIndexBuildScanSettings& scanSettings,
+    TClusterId parent, TClusterId child, const TString& embedding, bool isPostingLevel);
+
+class TPostingWriter {
+public:
+    TPostingWriter(TBatchRowsUploader& uploader, const TIndexBuildScanSettings& settings)
+        : Uploader(uploader)
+        , Settings(settings)
+    {}
+
+    void SetOutput(TBufferData* output) {
+        Output = output;
+    }
+
+    std::vector<std::pair<ui32, double>>& GetMatches() {
+        return Matches;
+    }
+
+    bool HasPending() const {
+        return Pending.has_value();
+    }
+
+    // firstForeign is present when the output table stores foreign flags and distances.
+    void WriteRow(TClusterId child, TConstArrayRef<TCell> sourceKey, TConstArrayRef<TCell> data,
+        TConstArrayRef<TCell> originalKey, bool isPostingLevel, std::optional<bool> firstForeign);
+    bool Resume();
+
+private:
+    size_t WriteMatches(TClusterId child, TConstArrayRef<TCell> sourceKey, TConstArrayRef<TCell> data,
+        TConstArrayRef<TCell> originalKey, bool isPostingLevel, std::optional<bool> firstForeign, size_t next);
+
+    struct TPendingRow {
+        TClusterId Child;
+        TOwnedCellVec SourceKey;
+        TOwnedCellVec Data;
+        TOwnedCellVec OriginalKey;
+        bool IsPostingLevel;
+        std::optional<bool> FirstForeign;
+        size_t Next;
+    };
+
+    TBatchRowsUploader& Uploader;
+    const TIndexBuildScanSettings& Settings;
+    TBufferData* Output = nullptr;
+    std::vector<std::pair<ui32, double>> Matches;
+    std::optional<TPendingRow> Pending;
+};
+
+google::protobuf::RepeatedPtrField<TProtoStringType> MakeUploadDataColumns(const TUserTable& table,
+    const TProtoStringType& embedding, const google::protobuf::RepeatedPtrField<TProtoStringType>& data,
+    NKikimrSchemeOp::EIndexType indexType,
+    const google::protobuf::RepeatedPtrField<TProtoStringType>& pkColumns = {});
 
 TTags MakeScanTags(const TUserTable& table, const TProtoStringType& embedding,
     const google::protobuf::RepeatedPtrField<TProtoStringType>& data, bool forBuild, NTable::TPos& embeddingPos,
@@ -50,6 +103,7 @@ class TSampler {
     ui32 K = 0;
     TReallyFastRng32 Rng;
     ui64 MaxProbability = 0;
+    ui64 TotalSeen = 0;
 
     // We are using binary heap, because we don't want to do batch processing here,
     // serialization is more expensive than compare
@@ -66,6 +120,7 @@ public:
     {}
 
     void Add(const auto& getValue) {
+        ++TotalSeen;
         const auto probability = GetProbability();
         if (probability > MaxProbability) {
             return;
@@ -90,6 +145,7 @@ public:
 
     std::pair<TVector<TProbability>, TVector<TString>> Finish() {
         MaxProbability = Max<ui64>();
+        TotalSeen = 0;
         return {
             std::exchange(MaxRows, {}),
             std::exchange(DataRows, {})
@@ -100,8 +156,12 @@ public:
         return MaxProbability;
     }
 
+    ui64 GetTotalSeen() const {
+        return TotalSeen;
+    }
+
     TString Debug() const {
-        return TStringBuilder() << "Sample: " << DataRows.size();
+        return TStringBuilder() << "Sample: " << DataRows.size() << " TotalSeen: " << TotalSeen;
     }
 
 private:

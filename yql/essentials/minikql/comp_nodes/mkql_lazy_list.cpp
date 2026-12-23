@@ -3,24 +3,23 @@
 #include <yql/essentials/minikql/computation/mkql_computation_node_codegen.h> // Y_IGNORE
 #include <yql/essentials/minikql/mkql_node_cast.h>
 
-namespace NKikimr {
-namespace NMiniKQL {
+namespace NKikimr::NMiniKQL {
 
 namespace {
 
 template <bool IsOptional>
 class TLazyListWrapper: public TMutableCodegeneratorNode<TLazyListWrapper<IsOptional>> {
-    typedef TMutableCodegeneratorNode<TLazyListWrapper<IsOptional>> TBaseComputation;
+    using TBaseComputation = TMutableCodegeneratorNode<TLazyListWrapper<IsOptional>>;
 
 public:
     TLazyListWrapper(TComputationMutables& mutables, IComputationNode* list)
         : TBaseComputation(mutables, EValueRepresentation::Boxed)
-        , List(list)
+        , List_(list)
     {
     }
 
     NUdf::TUnboxedValuePod DoCalculate(TComputationContext& ctx) const {
-        auto list = List->GetValue(ctx);
+        auto list = List_->GetValue(ctx);
 
         if (IsOptional && !list) {
             return NUdf::TUnboxedValuePod();
@@ -34,12 +33,11 @@ public:
     }
 
 #ifndef MKQL_DISABLE_CODEGEN
-    Value* DoGenerateGetValue(const TCodegenContext& ctx, BasicBlock*& block) const {
+    Value* DoGenerateGetValue(const TCodegenContext& ctx, BasicBlock*& block) const override {
         auto& context = ctx.Codegen.GetContext();
         const auto factory = ctx.GetFactory();
-        const auto func = ConstantInt::get(Type::getInt64Ty(context), GetMethodPtr<&THolderFactory::LazyList>());
 
-        const auto list = GetNodeValue(List, ctx, block);
+        const auto list = GetNodeValue(List_, ctx, block);
 
         const auto wrap = BasicBlock::Create(context, "wrap", ctx.Func);
         const auto done = BasicBlock::Create(context, "done", ctx.Func);
@@ -62,9 +60,7 @@ public:
 
         block = wrap;
 
-        const auto funType = FunctionType::get(list->getType(), {factory->getType(), list->getType()}, false);
-        const auto funcPtr = CastInst::Create(Instruction::IntToPtr, func, PointerType::getUnqual(funType), "function", block);
-        const auto res = CallInst::Create(funType, funcPtr, {factory, list}, "res", block);
+        const auto res = EmitFunctionCall<&THolderFactory::LazyList>(list->getType(), {factory, list}, ctx, block);
         lazy->addIncoming(res, block);
 
         BranchInst::Create(done, block);
@@ -75,10 +71,10 @@ public:
 #endif
 private:
     void RegisterDependencies() const final {
-        this->DependsOn(List);
+        this->DependsOn(List_);
     }
 
-    IComputationNode* const List;
+    IComputationNode* const List_;
 };
 
 } // namespace
@@ -94,5 +90,4 @@ IComputationNode* WrapLazyList(TCallable& callable, const TComputationNodeFactor
     }
 }
 
-} // namespace NMiniKQL
-} // namespace NKikimr
+} // namespace NKikimr::NMiniKQL

@@ -14,6 +14,7 @@ namespace NYT {
 ////////////////////////////////////////////////////////////////////////////////
 
 //! A tiny helper function to generate random file names.
+// TODO(babenko): migrate to std::string
 TString GenerateRandomFileName(const char* prefix);
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -52,7 +53,7 @@ TString GenerateRandomFileName(const char* prefix);
         , public ::testing::WithParamInterface<decltype(ParamValues)::iterator::value_type> \
     { }; \
     INSTANTIATE_TEST_SUITE_P(, TBaseClass##_##TestName, ParamValues); \
-    TEST_P(TBaseClass##_##TestName, Test)
+    TEST_P(TBaseClass##_##TestName, Run)
 
 #define _TEST_PI_MANUAL(TBaseClass, TestName, ParamValues, ...) \
     class TBaseClass##_##TestName \
@@ -60,7 +61,7 @@ TString GenerateRandomFileName(const char* prefix);
         , public ::testing::WithParamInterface<__VA_ARGS__> \
     { }; \
     INSTANTIATE_TEST_SUITE_P(, TBaseClass##_##TestName, ParamValues); \
-    TEST_P(TBaseClass##_##TestName, Test)
+    TEST_P(TBaseClass##_##TestName, Run)
 
 #define TEST_PI(TBaseClass, TestName, ParamValues, ...) \
     _TEST_PI##__VA_OPT__(_MANUAL) (TBaseClass, TestName, ParamValues __VA_OPT__(,) __VA_ARGS__)
@@ -72,7 +73,7 @@ struct TWaitForPredicateOptions
     int IterationCount = 300;
     TDuration Period = TDuration::MilliSeconds(100);
     bool IgnoreExceptions = false;
-    TString Message = "<no-message>";
+    std::string Message = "<no-message>";
     TSourceLocation SourceLocation = YT_CURRENT_SOURCE_LOCATION;
 };
 
@@ -82,7 +83,7 @@ void WaitForPredicate(
 
 void WaitForPredicate(
     std::function<bool()> predicate,
-    const TString& message,
+    const std::string& message,
     TSourceLocation = YT_CURRENT_SOURCE_LOCATION);
 
 void WaitForPredicate(
@@ -195,11 +196,11 @@ template <class T>
 ////////////////////////////////////////////////////////////////////////////////
 
 #define HANDLE_RPC_CALL(mockType, method, capture, body) \
-    ::testing::Invoke(PP_DEPAREN(capture) ( \
+    PP_DEPAREN(capture) ( \
         [[maybe_unused]] mockType::TReq##method* request, \
         [[maybe_unused]] mockType::TRsp##method* response, \
         [[maybe_unused]] mockType::TCtx##method##Ptr context) \
-    body)
+    body
 
 ////////////////////////////////////////////////////////////////////////////////
 

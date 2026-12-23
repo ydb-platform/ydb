@@ -86,7 +86,7 @@ void Run(TVector<IActor*> tests, TTestRunConfig runCfg) {
         pDiskConfig->WriteCacheSwitch = NKikimrBlobStorage::TPDiskConfig::DoNotTouch;
         pDiskConfig->ChunkSize = runCfg.ChunkSize;
         pDiskConfig->SectorMap = runCfg.TestContext->SectorMap;
-        pDiskConfig->EnableSectorEncryption = !pDiskConfig->SectorMap;
+        pDiskConfig->FeatureFlags.SetEnablePDiskDataEncryption(!pDiskConfig->SectorMap);
         pDiskConfig->FeatureFlags.SetEnableSmallDiskOptimization(false);
 
         NPDisk::TMainKey mainKey{ .Keys = {NPDisk::YdbDefaultPDiskSequence}, .IsInitialized = true };
@@ -161,7 +161,7 @@ void Run(TVector<IActor*> tests, TTestRunConfig runCfg) {
 
         VERBOSE_COUT("Sending TEvBoot to test");
         for (ui32 i = 0; i < runCfg.Instances; ++i) {
-            actorSystem1->Send(testIds[i], new TEvTablet::TEvBoot(
+            actorSystem1->Send(testIds[i], NActors::NewEvent<TEvTablet::TEvBoot>(
                         MakeTabletID(false, 1), 0, nullptr, TActorId(), nullptr));
         }
 

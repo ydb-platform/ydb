@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     yql_yt_exec_ctx.cpp
@@ -15,6 +15,7 @@ PEERDIR(
     library/cpp/containers/sorted_vector
     library/cpp/digest/md5
     library/cpp/random_provider
+    library/cpp/retry
     library/cpp/streams/brotli
     library/cpp/threading/future
     library/cpp/time_provider
@@ -22,6 +23,7 @@ PEERDIR(
     library/cpp/yson/node
     yt/cpp/mapreduce/common
     yt/cpp/mapreduce/interface
+    yt/cpp/mapreduce/interface/raw_io_interface
     yql/essentials/ast
     yql/essentials/core/file_storage
     yql/essentials/minikql/comp_nodes
@@ -40,10 +42,12 @@ PEERDIR(
     yql/essentials/providers/common/schema/expr
     yql/essentials/providers/result/expr_nodes
     yt/yql/providers/yt/codec
+    yt/yql/providers/yt/codec/format
     yt/yql/providers/yt/common
     yt/yql/providers/yt/expr_nodes
     yt/yql/providers/yt/gateway/lib
     yt/yql/providers/yt/job
+    yt/yql/providers/yt/lib/access_provider
     yt/yql/providers/yt/lib/dump_helpers
     yt/yql/providers/yt/lib/expr_traits
     yt/yql/providers/yt/lib/hash
@@ -55,6 +59,7 @@ PEERDIR(
     yt/yql/providers/yt/lib/schema
     yt/yql/providers/yt/lib/secret_masker
     yt/yql/providers/yt/lib/skiff
+    yt/yql/providers/yt/lib/tvm_client
     yt/yql/providers/yt/lib/url_mapper
     yt/yql/providers/yt/lib/yson_helpers
     yt/yql/providers/yt/lib/yt_file_download
@@ -62,8 +67,6 @@ PEERDIR(
     yt/yql/providers/yt/lib/config_clusters
     yt/yql/providers/yt/provider
 )
-
-YQL_LAST_ABI_VERSION()
 
 END()
 

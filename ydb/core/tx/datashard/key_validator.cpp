@@ -7,6 +7,8 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/services/services.pb.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
+
 
 
 using namespace NKikimr;
@@ -30,7 +32,9 @@ void TKeyValidator::AddReadRange(const TTableId& tableId, const TVector<NTable::
         columnOps.emplace_back(std::move(op));
     }
 
-    LOG_TRACE_S(*NActors::TlsActivationContext, NKikimrServices::TX_DATASHARD, "-- AddReadRange: " << DebugPrintRange(keyTypes, range, *AppData()->TypeRegistry) << " table: " << tableId);
+    YDB_LOG_TRACE("Adding read range to key validator",
+        {"readRange", DebugPrintRange(keyTypes, range, *AppData()->TypeRegistry)},
+        {"tableId", tableId});
 
     auto desc = MakeHolder<TKeyDesc>(tableId, range, TKeyDesc::ERowOperation::Read, keyTypes, columnOps, itemsLimit, 0 /* bytesLimit */, reverse);
 
@@ -51,7 +55,9 @@ void TKeyValidator::AddWriteRange(const TTableId& tableId, const TTableRange& ra
         columnOps.emplace_back(std::move(op));
     }
 
-    LOG_TRACE_S(*NActors::TlsActivationContext, NKikimrServices::TX_DATASHARD, "-- AddWriteRange: " << DebugPrintRange(keyTypes, range, *AppData()->TypeRegistry) << " table: " << tableId);
+    YDB_LOG_TRACE("Adding write range to key validator",
+        {"writeRange", DebugPrintRange(keyTypes, range, *AppData()->TypeRegistry)},
+        {"tableId", tableId});
 
     auto rowOp = isPureEraseOp ? TKeyDesc::ERowOperation::Erase : TKeyDesc::ERowOperation::Update;
     auto desc = MakeHolder<TKeyDesc>(tableId, range, rowOp, keyTypes, columnOps);
@@ -100,7 +106,21 @@ bool TKeyValidator::IsValidKey(TKeyDesc& key, const TValidateOptions& opt) const
     }
 
     ui64 localTableId = Self.GetLocalTableId(key.TableId);
-    return NMiniKQL::IsValidKey(opt.Scheme, localTableId, key);
+    if (!NMiniKQL::IsValidKey(opt.Scheme, localTableId, key)) {
+        return false;
+    }
+
+    if (key.RowOperation == TKeyDesc::ERowOperation::Read) {
+        const auto& tableInfo = *Self.GetUserTables().at(key.TableId.PathId.LocalPathId);
+        for (const auto& op : key.Columns) {
+            const auto* column = tableInfo.Columns.FindPtr(op.Column);
+            if (column && column->IsBuildInProgress) {
+                key.Status = TKeyDesc::EStatus::OperationNotSupported;
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 ui64 TKeyValidator::GetTableSchemaVersion(const TTableId& tableId) const {
@@ -141,14 +161,44 @@ std::tuple<NMiniKQL::IEngineFlat::EResult, TString> TKeyValidator::ValidateKeys(
                     key->Status = TKeyDesc::EStatus::Ok;
                     return {EResult::SnapshotNotReady, ""};
                 default:
-                    auto error = TStringBuilder()
-                                 << "Validate (" << __LINE__ << "): Key validation status: " << (ui32)key->Status;
+                    auto error = GetBuildingColumnError();
+                    if (error.empty()) {
+                        error = TStringBuilder()
+                            << "Validate (" << __LINE__ << "): Key validation status: " << (ui32)key->Status;
+                    }
                     return {EResult::KeyError, std::move(error)};
             }
         }
     }
 
     return {EResult::Ok, ""};
+}
+
+TString TKeyValidator::GetBuildingColumnError() const {
+    for (const auto& validKey : Info.Keys) {
+        const auto& key = *validKey.Key;
+        if (key.Status == TKeyDesc::EStatus::Ok || TSysTables::IsSystemTable(key.TableId)) {
+            continue;
+        }
+        if (key.Status != TKeyDesc::EStatus::OperationNotSupported || key.RowOperation != TKeyDesc::ERowOperation::Read) {
+            return {};
+        }
+        for (const auto& op : key.Columns) {
+            if (op.Operation != TKeyDesc::EColumnOperation::Read) {
+                return {};
+            }
+        }
+        const auto& tableInfo = *Self.GetUserTables().at(key.TableId.PathId.LocalPathId);
+        for (const auto& op : key.Columns) {
+            const auto* column = tableInfo.Columns.FindPtr(op.Column);
+            if (column && column->IsBuildInProgress) {
+                return TStringBuilder() << "Cannot read column '" << column->Name << "' (" << op.Column
+                    << ") of table " << key.TableId.PathId << ": column build is in progress";
+            }
+        }
+        return {};
+    }
+    return {};
 }
 
 NMiniKQL::IEngineFlat::TValidationInfo& TKeyValidator::GetInfo() {
@@ -158,3 +208,7 @@ NMiniKQL::IEngineFlat::TValidationInfo& TKeyValidator::GetInfo() {
 const NMiniKQL::IEngineFlat::TValidationInfo& TKeyValidator::GetInfo() const {
     return Info;
 }
+
+
+#undef YDB_LOG_THIS_FILE_COMPONENT
+

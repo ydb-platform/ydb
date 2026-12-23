@@ -1,6 +1,8 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
+    blobstorage_executor_pool_mapping.cpp
+    blobstorage_executor_pool_mapping.h
     group_stat_aggregator.cpp
     group_stat_aggregator.h
     distconf.cpp
@@ -16,9 +18,11 @@ SRCS(
     distconf_invoke.h
     distconf_invoke_bridge.cpp
     distconf_invoke_common.cpp
+    distconf_invoke_data_center.cpp
     distconf_invoke_state_storage.cpp
     distconf_invoke_static_group.cpp
     distconf_invoke_storage_config.cpp
+    distconf_lease.cpp
     distconf_mon.cpp
     distconf_persistent_storage.cpp
     distconf_quorum.cpp
@@ -29,8 +33,11 @@ SRCS(
     distconf_statestorage_config_generator.h
     distconf_statestorage_config_generator.cpp
     distconf_validate.cpp
+    distconf_vote.cpp
     node_warden.h
+    node_warden_blob_depot_s3.cpp
     node_warden_cache.cpp
+    node_warden_database_space.cpp
     node_warden_events.h
     node_warden_group.cpp
     node_warden_group_resolver.cpp
@@ -43,25 +50,34 @@ SRCS(
     node_warden_resource.cpp
     node_warden_scrub.cpp
     node_warden_stat_aggr.cpp
+    node_warden_syncer.cpp
     node_warden_vdisk.cpp
 )
 
 PEERDIR(
     contrib/libs/xxhash
+    library/cpp/containers/absl
     library/cpp/json
     library/cpp/openssl/crypto
     ydb/core/base
+    ydb/core/blob_depot
     ydb/core/blob_depot/agent
+    ydb/core/blobstorage/base
     ydb/core/blobstorage/bridge/proxy
-    ydb/core/blobstorage/bridge/syncer
+    ydb/core/blobstorage/syncer
     ydb/core/blobstorage/common
     ydb/core/blobstorage/crypto
     ydb/core/blobstorage/ddisk
+    ydb/core/blobstorage/dsproxy
+    ydb/core/blobstorage/dsproxy/mock
     ydb/core/blobstorage/groupinfo
     ydb/core/blobstorage/pdisk
+    ydb/core/blobstorage/vdisk/localrecovery
     ydb/core/blobstorage/vdisk
     ydb/core/control/lib
+    ydb/library/actors/retro_tracing
     ydb/library/pdisk_io
+    ydb/library/protobuf_printer
     ydb/library/yaml_config
 )
 

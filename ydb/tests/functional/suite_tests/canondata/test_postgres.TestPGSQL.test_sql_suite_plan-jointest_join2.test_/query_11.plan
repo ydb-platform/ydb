@@ -29,17 +29,47 @@
                                 "PlanNodeType": "Connection",
                                 "Plans": [
                                     {
-                                        "Node Type": "TopSort-LeftJoin (Map)",
+                                        "Node Type": "TopSort-Filter-LeftJoin (ScalarHash)-Filter",
                                         "Operators": [
                                             {
                                                 "Inputs": [
+                                                    {
+                                                        "InternalOperatorId": 1
+                                                    },
+                                                    {
+                                                        "InternalOperatorId": 1
+                                                    },
+                                                    {
+                                                        "InternalOperatorId": 1
+                                                    },
+                                                    {
+                                                        "InternalOperatorId": 1
+                                                    },
+                                                    {
+                                                        "InternalOperatorId": 1
+                                                    },
+                                                    {
+                                                        "InternalOperatorId": 1
+                                                    },
+                                                    {
+                                                        "InternalOperatorId": 1
+                                                    },
                                                     {
                                                         "InternalOperatorId": 1
                                                     }
                                                 ],
                                                 "Limit": "1001",
                                                 "Name": "TopSort",
-                                                "TopSortBy": "argument.x_1.x1"
+                                                "TopSortBy": "row.x1"
+                                            },
+                                            {
+                                                "Inputs": [
+                                                    {
+                                                        "InternalOperatorId": 2
+                                                    }
+                                                ],
+                                                "Name": "Filter",
+                                                "Predicate": "Exist(item.y.y2)"
                                             },
                                             {
                                                 "Condition": "x_1.x1 = xx.x1",
@@ -48,10 +78,19 @@
                                                         "ExternalPlanNodeId": 10
                                                     },
                                                     {
+                                                        "InternalOperatorId": 3
+                                                    }
+                                                ],
+                                                "Name": "LeftJoin (ScalarHash)"
+                                            },
+                                            {
+                                                "Inputs": [
+                                                    {
                                                         "ExternalPlanNodeId": 3
                                                     }
                                                 ],
-                                                "Name": "LeftJoin (Map)"
+                                                "Name": "Filter",
+                                                "Predicate": "Exist(item.x1)"
                                             }
                                         ],
                                         "PlanNodeId": 11,
@@ -62,7 +101,7 @@
                                                 "PlanNodeType": "Connection",
                                                 "Plans": [
                                                     {
-                                                        "Node Type": "InnerJoin (Lookup)",
+                                                        "Node Type": "LeftJoin (Lookup)",
                                                         "Operators": [
                                                             {
                                                                 "Inputs": [
@@ -70,7 +109,7 @@
                                                                         "ExternalPlanNodeId": 8
                                                                     }
                                                                 ],
-                                                                "Name": "InnerJoin (Lookup)"
+                                                                "Name": "LeftJoin (Lookup)"
                                                             }
                                                         ],
                                                         "PlanNodeId": 9,
@@ -81,18 +120,7 @@
                                                                 "PlanNodeType": "Connection",
                                                                 "Plans": [
                                                                     {
-                                                                        "Node Type": "Filter",
-                                                                        "Operators": [
-                                                                            {
-                                                                                "Inputs": [
-                                                                                    {
-                                                                                        "ExternalPlanNodeId": 6
-                                                                                    }
-                                                                                ],
-                                                                                "Name": "Filter",
-                                                                                "Predicate": "Exist(item.y2)"
-                                                                            }
-                                                                        ],
+                                                                        "Node Type": "Collect",
                                                                         "PlanNodeId": 7,
                                                                         "Plans": [
                                                                             {
@@ -101,8 +129,8 @@
                                                                                     "y2"
                                                                                 ],
                                                                                 "E-Cost": "0",
-                                                                                "E-Rows": "0",
-                                                                                "E-Size": "0",
+                                                                                "E-Rows": "1000",
+                                                                                "E-Size": "100000",
                                                                                 "LookupKeyColumns": [
                                                                                     "y1"
                                                                                 ],
@@ -187,7 +215,7 @@
                                     }
                                 ],
                                 "SortColumns": [
-                                    "x_1.x1 (Asc)"
+                                    "x1 (Asc)"
                                 ]
                             }
                         ]

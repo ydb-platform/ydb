@@ -6,6 +6,7 @@
 #include <yql/essentials/minikql/mkql_program_builder.h>
 
 #include <vector>
+#include <optional>
 
 namespace NKikimr {
 namespace NMiniKQL {
@@ -27,33 +28,56 @@ struct TWideUnboxedEqual {
     const TKeyTypes& Types;
 };
 
-struct TWideUnboxedHasher {
-    TWideUnboxedHasher(const TKeyTypes& types)
-        : Types(types)
+template<bool FibonacciOptimization>
+struct TWideUnboxedHasherFib {
+    TWideUnboxedHasherFib(const TKeyTypes& types, const ui64 seed = 0ULL)
+        : Seed(seed)
+        , Types(types)
     {}
 
     NUdf::THashType operator()(const NUdf::TUnboxedValuePod* values) const {
-        if (Types.size() == 1U) {
-            if (const auto v = *values) {
-                return NUdf::GetValueHash(Types.front().first, v);
-            } else {
-                return HashOfNull;
-            }
-        }
-
-        NUdf::THashType hash = 0ULL;
-        for (const auto& type : Types) {
-            if (const auto v = *values++) {
-                hash = CombineHashes(hash, NUdf::GetValueHash(type.first, v));
-            } else {
-                hash = CombineHashes(hash, HashOfNull);
-            }
-        }
-        return hash;
+        return HashValues([&](size_t index) -> std::optional<NUdf::THashType> {
+            const auto value = values[index];
+            return value ? std::optional{NUdf::GetValueHash(Types[index].first, value)} : std::nullopt;
+        });
     }
 
+    template <typename TGetHash>
+    Y_FORCE_INLINE NUdf::THashType HashValues(TGetHash&& getHash) const {
+        NUdf::THashType hash;
+
+        if (Types.size() == 1U) {
+            if (const auto valueHash = getHash(0)) {
+                hash = CombineHashes(Seed, *valueHash);
+            } else {
+                hash = HashOfNull;
+            }
+        } else {
+            hash = Seed;
+
+            for (size_t i = 0; i < Types.size(); ++i) {
+                if (const auto valueHash = getHash(i)) {
+                    hash = CombineHashes(hash, *valueHash);
+                } else {
+                    hash = CombineHashes(hash, HashOfNull);
+                }
+            }
+        }
+
+        // https://web.archive.org/web/20180620004325/https://probablydance.com/2018/06/16/fibonacci-hashing-the-optimization-that-the-world-forgot-or-a-better-alternative-to-integer-modulo/
+        if constexpr (FibonacciOptimization) {
+            return hash * 11400714819323198485ull;
+        } else {
+            return hash;
+        }
+    }
+
+private:
+    const ui64 Seed;
     const TKeyTypes& Types;
 };
+
+using TWideUnboxedHasher = TWideUnboxedHasherFib<false>;
 
 bool UnwrapBlockTypes(const TArrayRef<TType* const>& typeComponents, std::vector<TType*>& result);
 
@@ -166,7 +190,8 @@ template <typename SideEnum> using TDqRenames = std::vector<TIndexAndSide<SideEn
 
 using TDqUserRenames = TDqRenames<EJoinSide>;
 
-void ValidateRenames(const TDqUserRenames& renames, EJoinKind kind, int leftTypesWidth, int rightTypesWidth);
+void ValidateRenames(const TDqUserRenames& renames, EJoinKind kind, int leftTypesWidth, int rightTypesWidth,
+                     bool mark = false);
 
 struct TGraceJoinRenames {
     TVector<ui32> Left;

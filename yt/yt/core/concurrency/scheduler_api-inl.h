@@ -3,7 +3,6 @@
 // For the sake of sane code completion.
 #include "scheduler_api.h"
 #endif
-#undef SCHEDULER_API_INL_H_
 
 namespace NYT::NConcurrency {
 
@@ -14,38 +13,19 @@ namespace NYT::NConcurrency {
 template <CFuture TFuture>
 TErrorOr<typename TFuture::TValueType> WaitFor(TFuture future, IInvokerPtr invoker)
 {
-    YT_ASSERT(future);
-    YT_ASSERT(invoker);
+    // NB: Preconditions are verified in WaitUntilSet.
+    WaitUntilSet(future.AsVoid(), {.ResumingInvoker = std::move(invoker)});
 
-    WaitUntilSet(future.AsVoid(), std::move(invoker));
-
-    return future.Get();
+    return future.GetOrCrash();
 }
 
 template <CFuture TFuture>
 TErrorOr<typename TFuture::TValueType> WaitForFast(TFuture future)
 {
-    YT_ASSERT(future);
-    YT_ASSERT(!IsContextSwitchForbidden());
+    // NB: Preconditions are verified in WaitUntilSet.
+    WaitUntilSet(future.AsVoid(), {.AlwaysYieldFiber = false});
 
-    if (!future.IsSet()) {
-        WaitUntilSet(future.AsVoid(), GetCurrentInvoker());
-    }
-
-    return future.Get();
-}
-
-template <CFuture TFuture>
-TErrorOr<typename TFuture::TValueType> WaitForWithStrategy(TFuture future, EWaitForStrategy strategy)
-{
-    switch (strategy) {
-        case EWaitForStrategy::WaitFor:
-            return WaitFor(future);
-        case EWaitForStrategy::Get:
-            return future.Get();
-        default:
-            YT_ABORT();
-    }
+    return future.GetOrCrash();
 }
 
 inline void Yield()
@@ -55,9 +35,9 @@ inline void Yield()
 
 inline void SwitchTo(IInvokerPtr invoker)
 {
-    WaitUntilSet(OKFuture, std::move(invoker));
+    WaitUntilSet(OKFuture, {.ResumingInvoker = std::move(invoker)});
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 
-} //namespace NYT::NConcurrency
+} // namespace NYT::NConcurrency

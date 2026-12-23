@@ -4,6 +4,7 @@
 #include "plain/logic.h"
 #include "sparsed/logic.h"
 
+#include <ydb/core/formats/arrow/accessor/common/const.h>
 #include <ydb/core/formats/arrow/reader/merger.h>
 #include <ydb/core/formats/arrow/serializer/native.h>
 #include <ydb/core/tx/columnshard/splitter/batch_slice.h>
@@ -11,6 +12,8 @@
 #include <ydb/library/formats/arrow/simple_builder/array.h>
 #include <ydb/library/formats/arrow/simple_builder/filler.h>
 #include <ydb/library/formats/arrow/splitter/stats.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_COMPACTION
 
 namespace NKikimr::NOlap::NCompaction {
 
@@ -29,31 +32,37 @@ public:
         const ui32 columnId, const std::optional<NArrow::NSplitter::TSimpleSerializationStat>& stats, const NSplitter::TSplitSettings& settings)
         : ColumnId(columnId)
         , Stats(stats)
-        , Settings(settings) {
+        , Settings(settings)
+    {
     }
 
     void SetChunks(std::vector<i64>&& recordsCount) {
-        AFL_VERIFY(RecordsCount == 0);
-        AFL_VERIFY(ChunkRecordsCount.empty());
+        YDB_LOG_VERIFY(RecordsCount == 0);
+        YDB_LOG_VERIFY(ChunkRecordsCount.empty());
         for (auto&& i : recordsCount) {
             RecordsCount += i;
         }
         ChunkRecordsCount = std::move(recordsCount);
-        AFL_VERIFY(RecordsCount);
+        YDB_LOG_VERIFY(RecordsCount);
     }
 
     void AddColumnChunks(const std::vector<std::shared_ptr<IPortionDataChunk>>& chunks) {
         ResultChunks.insert(ResultChunks.end(), chunks.begin(), chunks.end());
-        AFL_VERIFY(ChunksReady <= ChunkRecordsCount.size());
+        YDB_LOG_VERIFY(ChunksReady <= ChunkRecordsCount.size());
         ui32 checkRecordsCount = 0;
         for (auto&& i : chunks) {
             checkRecordsCount += i->GetRecordsCountVerified();
             if (chunks.size() > 1) {
-                AFL_DEBUG(NKikimrServices::TX_COLUMNSHARD_COMPACTION)("settings", Settings.DebugString())(
-                    "stats", Stats ? Stats->DebugString() : TString("no_stats"))("column_id", ColumnId)("packed", i->GetPackedSize());
+                YDB_LOG_DEBUG("",
+                    {"settings", Settings.DebugString()},
+                    {"stats", Stats ? Stats->DebugString() : TString("no_stats")},
+                    {"columnId", ColumnId},
+                    {"packed", i->GetPackedSize()});
             }
         }
-        AFL_VERIFY(checkRecordsCount == ChunkRecordsCount[ChunksReady])("check", checkRecordsCount)("split", ChunkRecordsCount[ChunksReady]);
+        YDB_LOG_VERIFY(checkRecordsCount == ChunkRecordsCount[ChunksReady],
+            {"check", checkRecordsCount},
+            {"split", ChunkRecordsCount[ChunksReady]});
         ++ChunksReady;
     }
 };
@@ -75,13 +84,14 @@ public:
 
     const TColumnSplitInfo& GetColumnInfo(const ui32 columnId) const {
         auto it = Columns.find(columnId);
-        AFL_VERIFY(it != Columns.end());
+        YDB_LOG_VERIFY(it != Columns.end());
         return it->second;
     }
 
     explicit TPortionSplitInfo(const ui32 recordsCount, const std::shared_ptr<arrow::RecordBatch>& remapper)
         : RecordsCount(recordsCount)
-        , MergingContext(remapper) {
+        , MergingContext(remapper)
+    {
     }
 
     TGeneralSerializedSlice BuildSlice(const std::shared_ptr<TFilteredSnapshotSchema>& resultFiltered,
@@ -97,22 +107,24 @@ public:
 
     void AddColumnChunks(const ui32 columnId, const std::vector<std::shared_ptr<IPortionDataChunk>>& chunks) {
         auto it = Columns.find(columnId);
-        AFL_VERIFY(it != Columns.end());
+        YDB_LOG_VERIFY(it != Columns.end());
         it->second.AddColumnChunks(chunks);
     }
 
     void AddColumnSplitting(const ui32 columnId, std::vector<i64>&& chunks,
         const std::optional<NArrow::NSplitter::TSimpleSerializationStat>& stats, const NSplitter::TSplitSettings& settings) {
         auto it = Columns.emplace(columnId, TColumnSplitInfo(columnId, stats, settings));
-        AFL_VERIFY(it.second);
+        YDB_LOG_VERIFY(it.second);
         it.first->second.SetChunks(std::move(chunks));
-        AFL_VERIFY(RecordsCount == it.first->second.GetRecordsCount())("new", it.first->second.GetRecordsCount())("control", RecordsCount);
+        YDB_LOG_VERIFY(RecordsCount == it.first->second.GetRecordsCount(),
+            {"new", it.first->second.GetRecordsCount()},
+            {"control", RecordsCount});
     }
 };
 
 class TSplittedBatch {
 private:
-    enum class ESplittingType : ui32 {
+    enum class ESplittingType: ui32 {
         Stats = 0,
         RecordsCount
     };
@@ -146,10 +158,14 @@ public:
         if (needWarnLog) {
             auto batchStats = Stats->GetStatsForColumns(ResultFiltered->GetColumnIds(), false);
             for (auto&& i : result) {
-                AFL_DEBUG(NKikimrServices::TX_COLUMNSHARD_COMPACTION)("p_size", i.GetPackedSize())(
-                    "expected_size", batchStats ? batchStats->PredictPackedSize(i.GetRecordsCount()) : 0)(
-                    "s_type", SplittingType ? (ui32)*SplittingType : 999999)("settings", Settings.DebugString())("count", Portions.size())(
-                    "r_count", i.GetRecordsCount())("b_stats", batchStats ? batchStats->DebugString() : TString("NO"));
+                YDB_LOG_DEBUG("",
+                    {"pSize", i.GetPackedSize()},
+                    {"expectedSize", batchStats ? batchStats->PredictPackedSize(i.GetRecordsCount()) : 0},
+                    {"sType", SplittingType ? (ui32)*SplittingType : 999999},
+                    {"settings", Settings.DebugString()},
+                    {"count", Portions.size()},
+                    {"rCount", i.GetRecordsCount()},
+                    {"bStats", batchStats ? batchStats->DebugString() : TString("NO")});
             }
         }
         return result;
@@ -160,8 +176,9 @@ public:
         : Remapper(std::move(remapper))
         , Stats(stats)
         , ResultFiltered(resultFiltered)
-        , Settings(settings) {
-        AFL_VERIFY(Remapper);
+        , Settings(settings)
+    {
+        YDB_LOG_VERIFY(Remapper);
         const std::vector<i64> recordsCount = [&]() {
             auto batchStatsOpt = stats->GetStatsForColumns(resultFiltered->GetColumnIds(), false);
             if (batchStatsOpt) {
@@ -174,7 +191,10 @@ public:
         }();
         ui32 recordsCountCursor = 0;
         for (auto&& p : recordsCount) {
-            AFL_VERIFY(recordsCountCursor + p <= Remapper->num_rows())("cursor", recordsCountCursor)("size", p)("length", Remapper->num_rows());
+            YDB_LOG_VERIFY(recordsCountCursor + p <= Remapper->num_rows(),
+                {"cursor", recordsCountCursor},
+                {"size", p},
+                {"length", Remapper->num_rows()});
             Portions.emplace_back(p, Remapper->Slice(recordsCountCursor, p));
             recordsCountCursor += p;
             for (auto&& c : resultFiltered->GetColumnIds()) {
@@ -187,8 +207,11 @@ public:
                     }
                 }
                 if (!colStatsOpt) {
-                    AFL_WARN(NKikimrServices::TX_COLUMNSHARD_COMPACTION)("event", "incorrect_case_stat")("stat", Stats->DebugString())(
-                        "column_id", c)("schema", resultFiltered->DebugString());
+                    YDB_LOG_WARN("",
+                        {"event", "incorrect_case_stat"},
+                        {"stat", Stats->DebugString()},
+                        {"columnId", c},
+                        {"schema", resultFiltered->DebugString()});
                     chunks = NArrow::NSplitter::TSimilarPacker::SplitWithExpected(p, settings.GetExpectedRecordsCountOnPage());
                 } else {
                     chunks = colStatsOpt->SplitRecords(
@@ -197,7 +220,9 @@ public:
                 Portions.back().AddColumnSplitting(c, std::move(chunks), colStatsOpt, settings);
             }
         }
-        AFL_VERIFY(recordsCountCursor == Remapper->num_rows())("cursor", recordsCountCursor)("length", Remapper->num_rows());
+        YDB_LOG_VERIFY(recordsCountCursor == Remapper->num_rows(),
+            {"cursor", recordsCountCursor},
+            {"length", Remapper->num_rows()});
     }
 };
 
@@ -215,11 +240,12 @@ public:
     TSplitTopology(
         const std::shared_ptr<NArrow::NSplitter::TSerializationStats>& stats, const std::shared_ptr<TFilteredSnapshotSchema>& resultFiltered)
         : Stats(stats)
-        , ResultFiltered(resultFiltered) {
+        , ResultFiltered(resultFiltered)
+    {
     }
 
     void FillRemapping(std::vector<std::shared_ptr<arrow::RecordBatch>>&& remapping, const NSplitter::TSplitSettings& settings) {
-        AFL_VERIFY(SplittedBatches.empty());
+        YDB_LOG_VERIFY(SplittedBatches.empty());
         for (auto&& i : remapping) {
             SplittedBatches.emplace_back(std::move(i), Stats, ResultFiltered, settings);
         }
@@ -229,7 +255,8 @@ public:
 std::vector<TWritePortionInfoWithBlobsResult> TMerger::Execute(const std::shared_ptr<NArrow::NSplitter::TSerializationStats>& stats,
     const NArrow::NMerger::TIntervalPositions& checkPoints, const std::shared_ptr<TFilteredSnapshotSchema>& resultFiltered,
     const TInternalPathId pathId, const std::optional<ui64> shardingActualVersion) {
-    AFL_VERIFY(Batches.size() == Filters.size());
+    YDB_LOG_VERIFY(Batches.size() == Filters.size());
+    YDB_LOG_VERIFY(Batches.size() == PortionSchemas.size());
     TSplitTopology splitInfo(stats, resultFiltered);
     {
         arrow::FieldVector indexFields;
@@ -286,8 +313,31 @@ std::vector<TWritePortionInfoWithBlobsResult> TMerger::Execute(const std::shared
             ++batchIdx;
         }
     }
+    for (auto&& columnId : resultFiltered->GetIndexInfo().GetColumnIds(false)) {
+        if (!resultFiltered->HasColumnId(columnId) || columnsData.contains(columnId)) {
+            continue;
+        }
+        bool differs = false;
+        std::optional<std::shared_ptr<arrow::Scalar>> firstFill;
+        for (const auto& portionSchema : PortionSchemas) {
+            const auto fill = ISnapshotSchema::GetAbsentColumnFill(*portionSchema, *resultFiltered, columnId);
+            if (!firstFill) {
+                firstFill = fill;
+            } else if (!NArrow::ScalarIdenticalNullable(fill, *firstFill)) {
+                differs = true;
+                break;
+            }
+        }
+        const auto resultFill = ISnapshotSchema::GetAbsentColumnFill(*resultFiltered, *resultFiltered, columnId);
+        if (firstFill && !NArrow::ScalarIdenticalNullable(*firstFill, resultFill)) {
+            differs = true;
+        }
+        if (differs) {
+            columnsData.emplace(columnId, TColumnData(Batches.size()));
+        }
+    }
 
-    TMergingContext mergingContext(Batches);
+    TMergingContext mergingContext(Batches, PortionSchemas);
 
     for (auto&& [columnId, columnData] : columnsData) {
         if (columnId == (ui32)IIndexInfo::ESpecialColumn::WRITE_ID &&
@@ -295,7 +345,8 @@ std::vector<TWritePortionInfoWithBlobsResult> TMerger::Execute(const std::shared
             continue;
         }
         const TString& columnName = resultFiltered->GetIndexInfo().GetColumnName(columnId);
-        NActors::TLogContextGuard logGuard(NActors::TLogContextBuilder::Build()("field_name", columnName));
+        YDB_LOG_CREATE_CONTEXT(
+            {"fieldName", columnName});
         auto columnInfo = stats->GetColumnInfo(columnId);
 
         TColumnMergeContext commonContext(
@@ -309,8 +360,30 @@ std::vector<TWritePortionInfoWithBlobsResult> TMerger::Execute(const std::shared
 
         THolder<IColumnMerger> merger =
             IColumnMerger::TFactory::MakeHolder(commonContext.GetLoader()->GetAccessorConstructor().GetClassName(), commonContext);
-        AFL_VERIFY(!!merger)("problem", "cannot create merger")(
-            "class_name", commonContext.GetLoader()->GetAccessorConstructor().GetClassName());
+        YDB_LOG_VERIFY(!!merger,
+            {"problem", "cannot create merger"},
+            {"className", commonContext.GetLoader()->GetAccessorConstructor().GetClassName()});
+        for (ui32 batchIdx = 0; batchIdx < columnData.size(); ++batchIdx) {
+            if (columnData[batchIdx]) {
+                continue;
+            }
+            const TString& mergerClass = commonContext.GetLoader()->GetAccessorConstructor().GetClassName();
+            if (mergerClass == NArrow::NAccessor::TGlobalConst::PlainDataAccessorName ||
+                mergerClass == NArrow::NAccessor::TGlobalConst::SparsedDataAccessorName) {
+                continue;
+            }
+            const auto fill = ISnapshotSchema::GetAbsentColumnFill(*PortionSchemas[batchIdx], *resultFiltered, columnId);
+            const auto resultFill = ISnapshotSchema::GetAbsentColumnFill(*resultFiltered, *resultFiltered, columnId);
+            if (NArrow::ScalarIdenticalNullable(fill, resultFill) && !fill) {
+                continue;
+            }
+            const ui32 rows = Batches[batchIdx]->num_rows();
+            if (!rows) {
+                continue;
+            }
+            columnData[batchIdx] =
+                ISnapshotSchema::BuildAbsentColumnArray(resultFiltered->GetIndexInfo().GetColumnFieldVerified(columnId)->type(), fill, rows);
+        }
         merger->Start(std::move(columnData), mergingContext);
 
         for (auto&& batchResult : splitInfo.MutableSplittedBatches()) {
@@ -321,7 +394,7 @@ std::vector<TWritePortionInfoWithBlobsResult> TMerger::Execute(const std::shared
                     cursor += c;
                     portion.AddColumnChunks(columnId, merger->Execute(context, mergingContext).GetChunks());
                 }
-                AFL_VERIFY(cursor == portion.GetRecordsCount());
+                YDB_LOG_VERIFY(cursor == portion.GetRecordsCount());
             }
         }
     }
@@ -346,7 +419,7 @@ std::vector<TWritePortionInfoWithBlobsResult> TMerger::Execute(const std::shared
             const ui32 deletionsCount = IIndexInfo::CalcDeletions(b, false);
             auto constructor = TWritePortionInfoWithBlobsConstructor::BuildByBlobs(slice.GroupChunksByBlobs(groups),
                 dataWithSecondary.GetSecondaryInplaceData(), pathId, resultFiltered->GetVersion(), resultFiltered->GetSnapshot(),
-                SaverContext.GetStoragesManager(), EPortionType::Compacted);
+                SaverContext.GetStoragesManager(), EPortionType::Compacted, resultFiltered->GetIndexInfo());
 
             NArrow::TFirstLastSpecialKeys primaryKeys(slice.GetFirstLastPKBatch(resultFiltered->GetIndexInfo().GetReplaceKey()));
             NArrow::TMinMaxSpecialKeys snapshotKeys(b, TIndexInfo::ArrowSchemaSnapshot());

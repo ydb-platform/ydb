@@ -1,6 +1,7 @@
 LIBRARY()
 
 PEERDIR(
+    library/cpp/http/fetch
     library/cpp/testing/unittest
     ydb/core/base
     ydb/core/blockstore/core
@@ -8,6 +9,7 @@ PEERDIR(
     ydb/core/engine
     ydb/core/engine/minikql
     ydb/core/filestore/core
+    ydb/core/kqp/runtime/scheduler
     ydb/core/metering
     ydb/core/persqueue/ut/common
     ydb/core/protos
@@ -15,15 +17,18 @@ PEERDIR(
     ydb/core/tablet_flat
     ydb/core/testlib
     ydb/core/tx
+    ydb/core/tx/columnshard/test_helper
     ydb/core/tx/datashard
     ydb/core/tx/schemeshard
     ydb/core/tx/tx_allocator
     ydb/core/tx/tx_proxy
-    ydb/public/lib/scheme_types
-    yql/essentials/public/issue
+    ydb/library/actors/core
+    ydb/library/actors/http
     ydb/public/lib/deprecated/kicli
+    ydb/public/lib/scheme_types
     ydb/public/sdk/cpp/src/client/driver
     ydb/public/sdk/cpp/src/client/table
+    yql/essentials/public/issue
 )
 
 SRCS(
@@ -31,11 +36,19 @@ SRCS(
     failing_mtpq.cpp
     helpers.cpp
     helpers.h
+    helpers_flags_n.h
     ls_checks.cpp
     ls_checks.h
+    mon_helpers.cpp
+    mon_helpers.h
+    olap_helpers.cpp
+    olap_helpers.h
+    schemeshard_counters.cpp
+    schemeshard_counters.h
     shred_helpers.cpp
     test_env.cpp
     test_env.h
+    test_incremental_restore.h
     test_with_reboots.h
 )
 

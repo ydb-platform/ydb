@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ydb/core/formats/arrow/common/container.h>
+#include <ydb/core/formats/arrow/container/container.h>
 #include <ydb/core/formats/arrow/reader/position.h>
 #include <ydb/core/formats/arrow/rows/view.h>
 #include <ydb/core/tx/columnshard/common/snapshot.h>
@@ -41,12 +41,13 @@ public:
         : Begin(begin)
         , End(end)
     {
-        AFL_VERIFY(end >= begin);
+        YDB_LOG_VERIFY(end >= begin);
     }
 
     std::partial_ordering operator<=>(const TRowRange& other) const {
         return std::tie(Begin, End) <=> std::tie(other.Begin, other.End);
     }
+
     bool operator==(const TRowRange& other) const {
         return (*this <=> other) == std::partial_ordering::equivalent;
     }
@@ -55,7 +56,7 @@ public:
         return End - Begin;
     }
 
-    operator size_t() const {
+    explicit operator size_t() const {
         return CombineHashes(Begin, End);
     }
 
@@ -86,7 +87,7 @@ private:
 
 public:
     NArrow::TSimpleRow GetIndexKey(const TPortionInfo& portion) const {
-        AFL_VERIFY(PortionId == portion.GetPortionId());
+        YDB_LOG_VERIFY(PortionId == portion.GetPortionId());
         switch (Border) {
             case EBorder::FIRST:
                 return portion.GetMeta().IndexKeyStart();
@@ -100,11 +101,16 @@ public:
     static TPortionBorderView First(const ui64 portionId) {
         return TPortionBorderView(portionId, EBorder::FIRST);
     }
+
     static TPortionBorderView Last(const ui64 portionId) {
         return TPortionBorderView(portionId, EBorder::LAST);
     }
 
-    operator size_t() const {
+    bool operator==(const TPortionBorderView& other) const {
+        return std::tie(PortionId, Border) == std::tie(other.PortionId, other.Border);
+    }
+
+    explicit operator size_t() const {
         return CombineHashes(PortionId, (ui64)Border);
     }
 
@@ -136,7 +142,8 @@ public:
 
     TPortionInfo::TConstPtr GetPortionVerified(const ui64 portionId) const {
         auto* findPortion = Portions.FindPtr(portionId);
-        AFL_VERIFY(findPortion)("portion", portionId);
+        YDB_LOG_VERIFY(findPortion,
+            {"portion", portionId});
         return *findPortion;
     }
 };
@@ -156,11 +163,16 @@ public:
     const TPortionBorderView& GetBegin() const {
         return Begin;
     }
+
     const TPortionBorderView& GetEnd() const {
         return End;
     }
 
-    operator size_t() const {
+    bool operator==(const TIntervalBordersView& other) const {
+        return std::tie(Begin, End) == std::tie(other.Begin, other.End);
+    }
+
+    explicit operator size_t() const {
         return CombineHashes((size_t)Begin, (size_t)End);
     }
 
@@ -182,7 +194,8 @@ public:
         : Begin(begin)
         , End(end)
     {
-        AFL_VERIFY(Begin->Compare(*End) != std::partial_ordering::greater)("borders", DebugString());
+        YDB_LOG_VERIFY(Begin->Compare(*End) != std::partial_ordering::greater,
+            {"borders", DebugString()});
     }
 
     TString DebugString() const {
@@ -206,12 +219,13 @@ public:
     {
     }
 
-    operator size_t() const {
+    explicit operator size_t() const {
         size_t h = (size_t)MaxVersion;
         h = CombineHashes(h, (size_t)Interval);
         h = CombineHashes(h, PortionId);
         return h;
     }
+
     bool operator==(const TDuplicateMapInfo& other) const {
         return std::tie(MaxVersion, Interval, PortionId) == std::tie(other.MaxVersion, other.Interval, other.PortionId);
     }
@@ -242,6 +256,7 @@ public:
     static TIntervalBorder First(const std::shared_ptr<NArrow::NMerger::TSortableBatchPosition>& key, const ui64 portionId) {
         return TIntervalBorder(false, key, portionId);
     }
+
     static TIntervalBorder Last(const std::shared_ptr<NArrow::NMerger::TSortableBatchPosition>& key, const ui64 portionId) {
         return TIntervalBorder(true, key, portionId);
     }
@@ -249,7 +264,9 @@ public:
     bool operator<(const TIntervalBorder& other) const {
         return std::tie(*Key, IsLast, PortionId) < std::tie(*other.Key, other.IsLast, other.PortionId);
     }
+
     bool operator==(const TIntervalBorder& other) = delete;
+
     bool IsEquivalent(const TIntervalBorder& other) const {
         return *Key == *other.Key && IsLast == other.IsLast;
     };
@@ -289,12 +306,14 @@ public:
     }
 
     ui64 GetExclusivePortionId() const {
-        AFL_VERIFY(IsExclusive());
+        YDB_LOG_VERIFY(IsExclusive());
         return ExclusivePortionId;
     }
+
     bool IsExclusive() const {
         return IntersectingPortionsCount == 1;
     }
+
     bool IsEmpty() const {
         return IntersectingPortionsCount == 0;
     }

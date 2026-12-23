@@ -19,13 +19,9 @@ import pexpect
 
 import yatest
 
+from ydb.tests.functional.ydb_cli.ydb_cli_helpers import ydb_bin
+
 logger = logging.getLogger(__name__)
-
-
-def ydb_bin():
-    if os.getenv("YDB_CLI_BINARY"):
-        return yatest.common.binary_path(os.getenv("YDB_CLI_BINARY"))
-    raise RuntimeError("YDB_CLI_BINARY environment variable is not specified")
 
 
 class ProfileTestBase:
@@ -37,12 +33,22 @@ class ProfileTestBase:
     FTXUI_INPUT_DELAY = 0.3
 
     @pytest.fixture(autouse=True)
-    def setup_profile_file(self, tmp_path):
-        """Create isolated profile file for each test"""
+    def setup_profile_file(self, tmp_path, monkeypatch):
+        """Isolate profile selection and credentials for both CLI and PTY sessions."""
+        # Environment credentials take precedence over the active profile and
+        # config info can print them unmasked when stdout is redirected.
+        for name in (
+            "YDB_ENDPOINT", "YDB_DATABASE", "YDB_USER", "YDB_PASSWORD", "YDB_TOKEN",
+            "IAM_TOKEN", "YC_TOKEN", "USE_METADATA_CREDENTIALS", "SA_KEY_FILE", "YDB_OAUTH2_KEY_FILE",
+            "YDB_OIDC_CONFIG", "YDB_OIDC_ISSUER", "YDB_OIDC_FLOW", "YDB_OIDC_CLIENT_ID",
+            "YDB_OIDC_CLIENT_SECRET", "YDB_OIDC_ACCESS_TOKEN", "YDB_OIDC_SCOPE", "YDB_OIDC_CACHE_PATH",
+            "YDB_CA_FILE", "YDB_CLIENT_CERT_FILE", "YDB_CLIENT_CERT_KEY_FILE",
+            "YDB_CLIENT_CERT_KEY_PASSWORD", "YDB_CLIENT_CERT_KEY_PASSWORD_FILE",
+        ):
+            monkeypatch.delenv(name, raising=False)
+
         self.tmp_path = tmp_path
         self.profile_file = str(tmp_path / f"profile_{uuid.uuid4().hex}.yaml")
-        yield
-        # Cleanup handled by tmp_path fixture
 
     def execute_ydb_cli(self, args, stdin=None, check_exit_code=True):
         """Execute YDB CLI command non-interactively"""
@@ -97,7 +103,7 @@ class ProfileTestBase:
             env=env
         )
         # For debugging, enable output to stdout
-        if debug:
+        if debug or os.getenv("YDB_CLI_TEST_DEBUG", None):
             child.logfile_read = sys.stdout
         return child
 
@@ -675,8 +681,8 @@ class TestProfileInitInteractive(ProfileTestBase):
 
         child.expect("Welcome", timeout=5)
 
-        # Wait for Input to be ready (shown by "Enter to confirm")
-        child.expect("Enter to confirm", timeout=5)
+        # Wait for Input to be ready (shown by "Enter.*to confirm")
+        child.expect("Enter.*to confirm", timeout=5)
         time.sleep(self.FTXUI_INPUT_DELAY)
         child.send("new_full_profile\r")
 
@@ -685,7 +691,7 @@ class TestProfileInitInteractive(ProfileTestBase):
         child.send('\r')
 
         # Enter endpoint value - wait for Input
-        child.expect("Enter to confirm", timeout=5)
+        child.expect("Enter.*to confirm", timeout=5)
         time.sleep(self.FTXUI_INPUT_DELAY)
         child.send("grpc://newhost:2136\r")
 
@@ -694,7 +700,7 @@ class TestProfileInitInteractive(ProfileTestBase):
         child.send('\r')
 
         # Enter database value - wait for Input
-        child.expect("Enter to confirm", timeout=5)
+        child.expect("Enter.*to confirm", timeout=5)
         time.sleep(self.FTXUI_INPUT_DELAY)
         child.send("/NewDatabase\r")
 
@@ -725,7 +731,7 @@ class TestProfileInitInteractive(ProfileTestBase):
         child.expect("Welcome", timeout=5)
 
         # Wait for Input to be ready
-        child.expect("Enter to confirm", timeout=5)
+        child.expect("Enter.*to confirm", timeout=5)
         time.sleep(self.FTXUI_INPUT_DELAY)
         child.send("endpoint_only_init\r")
 
@@ -734,7 +740,7 @@ class TestProfileInitInteractive(ProfileTestBase):
         child.send('\r')
 
         # Enter endpoint value
-        child.expect("Enter to confirm", timeout=5)
+        child.expect("Enter.*to confirm", timeout=5)
         time.sleep(self.FTXUI_INPUT_DELAY)
         child.send("grpc://endpoint-only:2136\r")
 
@@ -768,7 +774,7 @@ class TestProfileInitInteractive(ProfileTestBase):
         child.expect("Welcome", timeout=5)
 
         # Wait for Input to be ready
-        child.expect("Enter to confirm", timeout=5)
+        child.expect("Enter.*to confirm", timeout=5)
         time.sleep(self.FTXUI_INPUT_DELAY)
         child.send("metadata_init_profile\r")
 
@@ -777,7 +783,7 @@ class TestProfileInitInteractive(ProfileTestBase):
         child.send('\r')
 
         # Enter endpoint
-        child.expect("Enter to confirm", timeout=5)
+        child.expect("Enter.*to confirm", timeout=5)
         time.sleep(self.FTXUI_INPUT_DELAY)
         child.send("grpc://metadata-test:2136\r")
 
@@ -786,7 +792,7 @@ class TestProfileInitInteractive(ProfileTestBase):
         child.send('\r')
 
         # Enter database
-        child.expect("Enter to confirm", timeout=5)
+        child.expect("Enter.*to confirm", timeout=5)
         time.sleep(self.FTXUI_INPUT_DELAY)
         child.send("/MetadataDb\r")
 
@@ -816,7 +822,7 @@ class TestProfileInitInteractive(ProfileTestBase):
         child.expect("Welcome", timeout=5)
 
         # Wait for Input to be ready
-        child.expect("Enter to confirm", timeout=5)
+        child.expect("Enter.*to confirm", timeout=5)
         time.sleep(self.FTXUI_INPUT_DELAY)
         child.send("minimal_init_profile\r")
 
@@ -863,7 +869,7 @@ class TestProfileInitInteractive(ProfileTestBase):
         child.send('\r')
 
         # Wait for Input to be ready
-        child.expect("Enter to confirm", timeout=5)
+        child.expect("Enter.*to confirm", timeout=5)
         time.sleep(self.FTXUI_INPUT_DELAY)
         child.send("second_profile\r")
 
@@ -872,7 +878,7 @@ class TestProfileInitInteractive(ProfileTestBase):
         child.send('\r')
 
         # Enter endpoint
-        child.expect("Enter to confirm", timeout=5)
+        child.expect("Enter.*to confirm", timeout=5)
         time.sleep(self.FTXUI_INPUT_DELAY)
         child.send("grpc://second:2136\r")
 
@@ -889,15 +895,17 @@ class TestProfileInitInteractive(ProfileTestBase):
 
         # Activate - Yes
         child.expect("Activate", timeout=5)
+        child.expect("Enter.*to confirm", timeout=5)
         child.send('\r')
 
+        child.expect("is now active", timeout=5)
         child.expect("configured successfully", timeout=5)
         child.expect(pexpect.EOF, timeout=5)
 
         config = self.read_profile_file()
-        assert 'second_profile' in config['profiles']
-        assert config['profiles']['second_profile']['endpoint'] == 'grpc://second:2136'
-        assert config.get('active_profile') == 'second_profile'
+        assert 'second_profile' in config['profiles'], config
+        assert config['profiles']['second_profile']['endpoint'] == 'grpc://second:2136', config
+        assert config.get('active_profile') == 'second_profile', config
 
     def test_init_select_existing_profile(self):
         """Select existing profile to modify in init"""
@@ -969,6 +977,40 @@ class TestProfileInitInteractive(ProfileTestBase):
         config = self.read_profile_file()
         assert config['profiles']['current_values_test']['endpoint'] == 'grpc://original:2136'
         assert config['profiles']['current_values_test']['database'] == '/OriginalDb'
+
+    def test_init_switch_active_profile_to_static_credentials(self):
+        """Switch from a token to a local account without changing the connection target."""
+        self.create_test_profile(
+            "local", endpoint="grpc://localhost:2136", database="/Root",
+            auth={"method": "ydb-token", "data": "old-token-for-testing"}, active=True,
+        )
+        with self.spawn_ydb_cli(["init"]) as child:
+            child.expect("Please choose profile to configure")
+            child.send("\x1b[B\r")  # Edit the active profile.
+            for field in ("endpoint", "database"):
+                child.expect(f"Use current {field} value")
+                child.send("\x1b[B\x1b[B\r")
+            child.expect("Use static credentials")
+            child.send("\r")
+            for prompt, value in (("user name", "analyst"), ("password", "test-pass")):
+                child.expect(f"Please enter {prompt}")
+                time.sleep(self.FTXUI_INPUT_DELAY)
+                child.send(value + "\r")
+            child.expect("configured successfully")
+            child.expect(pexpect.EOF)
+
+        config = self.read_profile_file()
+        assert config["active_profile"] == "local"
+        assert config["profiles"]["local"]["authentication"] == {
+            "method": "static-credentials", "data": {"user": "analyst", "password": "test-pass"},
+        }
+        with self.spawn_ydb_cli(["-v", "config", "info"]) as child:
+            child.expect(pexpect.EOF)
+            info = child.before
+        assert "endpoint: localhost:2136" in info and "database: /Root" in info
+        assert "current auth method: static-credentials" in info
+        assert "user: analyst" in info and "password: *********" in info
+        assert "test-pass" not in info and "old-token" not in info
 
     def test_init_with_anonymous_auth(self):
         """Test init selecting anonymous authentication"""
@@ -1722,6 +1764,66 @@ class TestProfileEdgeCases(ProfileTestBase):
         ])
         config = self.read_profile_file()
         assert config['profiles']['profile_4']['endpoint'] == 'grpc://updated:2136'
+
+    def test_switch_profile_for_one_command(self):
+        """A deleted profile must not silently fall back to the active database."""
+        self.create_test_profile(
+            "production", endpoint="grpcs://prod:2135", database="/Sales",
+            auth={"method": "use-metadata-credentials"}, active=True,
+        )
+        self.create_test_profile(
+            "staging", endpoint="grpcs://stage:2135", database="/Sandbox",
+            auth={"method": "ydb-token", "data": "abcd12345678wxyz"},
+        )
+        # Ask the same completion provider that the generated zsh script uses.
+        completion = self.execute_ydb_cli([
+            "--profile", "", "---CUSTOM-COMPLETION---", "ProfileCompleter", "4", "", "",
+        ])
+        assert set(completion["stdout"].splitlines()) == {
+            "production:(active) Endpoint: grpcs://prod:2135, Database: /Sales, Auth: use-metadata-credentials",
+            "staging:Endpoint: grpcs://stage:2135, Database: /Sandbox, Auth: ydb-token",
+        }
+
+        with self.spawn_ydb_cli(["-v", "--profile", "staging", "-e", "grpc://localhost", "config", "info"]) as child:
+            child.expect(pexpect.EOF)
+            info = child.before
+        assert "endpoint: localhost:2135" in info and "database: /Sandbox" in info
+        assert "token: abcd********wxyz" in info and "12345678" not in info
+        assert 'profile "staging" from explicit --profile option' in info
+        assert "prod:2135" not in info and "/Sales" not in info
+
+        self.execute_ydb_cli(["config", "profile", "delete", "staging", "--force"])
+        missing = self.run_ydb_cli(["--profile", "staging", "config", "info"])
+        assert missing.returncode != 0
+        assert "Profile staging does not exist" in missing.stderr
+        active = self.execute_ydb_cli(["config", "info"])["stdout"].splitlines()
+        assert "endpoint: prod:2135" in active and "database: /Sales" in active
+        assert "use-metadata-credentials" in active
+
+    def test_repair_imported_profile(self):
+        """Repair a copied profile with an invalid endpoint and a missing password file."""
+        password_file = self.tmp_path / "password.txt"
+        self.create_test_profile(
+            "imported", endpoint="https://staging:2136", database="/Root",
+            user="analyst", password_file=str(password_file),
+        )
+        args = ["--profile", "imported", "config", "info"]
+        invalid = self.run_ydb_cli(args)
+        assert invalid.returncode != 0
+        assert 'Unknown protocol "https"' in invalid.stderr
+        assert f"Couldn't read password from file {password_file}" in invalid.stderr
+
+        self.execute_ydb_cli(["config", "profile", "update", "imported", "--endpoint", "grpcs://staging:2136"])
+        password_file.write_text("test-password\n")
+        with self.spawn_ydb_cli(args) as child:
+            child.expect(pexpect.EOF)
+            info = child.before
+        assert "endpoint: staging:2136" in info and "database: /Root" in info
+        assert "user: analyst" in info and "password: *************" in info
+        assert "test-password" not in info
+        assert self.read_profile_file()["profiles"]["imported"]["authentication"]["data"] == {
+            "user": "analyst", "password-file": str(password_file),
+        }
 
 
 class TestProfileStdinInput(ProfileTestBase):
@@ -2599,6 +2701,12 @@ class TestProfilePrintContent(ProfileTestBase):
         result = self.run_ydb_cli(["config", "profile", "get", "yc_test"])
         assert result.returncode == 0
         assert "yc-token" in result.stdout
+
+        with self.spawn_ydb_cli(["-p", "yc_test", "-e", "grpcs://stage", "-d", "/Root", "config", "info"]) as child:
+            child.expect(pexpect.EOF)
+            info = child.before
+        assert "yc-token: yc-oa***********ecret" in info
+        assert "yc-oauth-token-secret" not in info
 
     def test_display_static_credentials_with_password(self):
         """Test display of static credentials with password"""

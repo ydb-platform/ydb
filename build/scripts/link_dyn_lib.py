@@ -6,10 +6,12 @@ import json
 import subprocess
 import tempfile
 import collections
+import functools
 import optparse
 
 try:
     import shlex
+
     shlex_join = shlex.join
 except AttributeError:
     import pipes
@@ -18,23 +20,23 @@ except AttributeError:
         # equivalent to shlex.join() in python 3
         return ' '.join(pipes.quote(part) for part in cmd)
 
+
 # Explicitly enable local imports
 # Don't forget to add imported scripts to inputs of the calling command!
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-import thinlto_cache
-import link_exe
+import thinlto_cache  # noqa: E402
+import link_exe  # noqa: E402
 
-from process_whole_archive_option import ProcessWholeArchiveOption
-
+from process_whole_archive_option import ProcessWholeArchiveOption  # noqa: E402
 
 
 def parse_export_file(p):
     with open(p, 'r') as f:
-        for l in f:
-            l = l.strip()
+        for line in f:
+            line = line.strip()
 
-            if l and '#' not in l:
-                words = l.split()
+            if line and '#' not in line:
+                words = line.split()
                 if len(words) == 2 and words[0] == 'linux_version':
                     yield {'linux_version': words[1]}
                 elif len(words) == 2:
@@ -42,7 +44,7 @@ def parse_export_file(p):
                 elif len(words) == 1:
                     yield {'lang': 'C', 'sym': words[0]}
                 else:
-                    raise Exception('unsupported exports line: ' + l)
+                    raise Exception('unsupported exports line: ' + line)
 
 
 def to_c(sym):
@@ -144,7 +146,7 @@ def fix_cmd(arch, c):
         if arch in ('DARWIN', 'IOS', 'IOSSIM'):
             f = fix_darwin_param
         else:
-            f = lambda x: fix_gnu_param(arch, x)
+            f = functools.partial(fix_gnu_param, arch)
 
     def do_fix(p):
         if p.startswith(prefix) and p.endswith('.exports'):
@@ -187,14 +189,20 @@ if __name__ == '__main__':
     if '--start-plugins' in args:
         ib = args.index('--start-plugins')
         ie = args.index('--end-plugins')
-        plugins = list(sorted(args[ib + 1:ie]))
-        args = args[:ib] + args[ie + 1:]
+        plugins = list(sorted(args[ib + 1 : ie]))
+        args = args[:ib] + args[ie + 1 :]
 
     for p in plugins:
         res = subprocess.check_output([sys.executable, p] + args).decode().strip()
 
         if res:
             args = json.loads(res)
+
+    # inputs meant for the plugins only (see LD_PLUGIN), never for the linker
+    if '--start-plugin-inputs' in args:
+        ib = args.index('--start-plugin-inputs')
+        ie = args.index('--end-plugin-inputs')
+        args = args[:ib] + args[ie + 1 :]
 
     opts, args = parse_args(args)
 
@@ -215,6 +223,7 @@ if __name__ == '__main__':
     else:
         stdout = sys.stdout
 
+    cmd = link_exe.with_lld_threads(cmd, opts.arch, os.environ.get('_YA_LLD_THREADS'))
     proc = subprocess.Popen(cmd, shell=False, stderr=sys.stderr, stdout=stdout)
     proc.communicate()
     thinlto_cache.postprocess(opts)
@@ -287,9 +296,7 @@ def test_fix_gnu_param():
 C++ geobase5::details::lookup_impl::*
 C   getFactoryMap
 """
-    assert (
-        run_fix_gnu_param(export_file_content)
-        == """{
+    assert run_fix_gnu_param(export_file_content) == """{
 global:
     extern "C" {
         _ZN8geobase57details11lookup_impl*;
@@ -303,7 +310,6 @@ global:
 local: *;
 };
 """
-    )
 
 
 def test_fix_gnu_param_with_linux_version():
@@ -312,9 +318,7 @@ C++ geobase5::details::lookup_impl::*
 linux_version ver1.0
 C   getFactoryMap
 """
-    assert (
-        run_fix_gnu_param(export_file_content)
-        == """ver1.0 {
+    assert run_fix_gnu_param(export_file_content) == """ver1.0 {
 global:
     extern "C" {
         _ZN8geobase57details11lookup_impl*;
@@ -328,4 +332,3 @@ global:
 local: *;
 };
 """
-    )

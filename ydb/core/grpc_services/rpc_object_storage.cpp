@@ -11,11 +11,15 @@
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/grpc_services/rpc_calls.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
-#include <ydb/core/kqp/common/kqp_types.h>
+#include <ydb/core/scheme/mkql/type_info.h>
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <util/system/unaligned_mem.h>
 
+#include <ydb/library/wilson_ids/wilson.h>
+
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::RPC_REQUEST
 
 namespace NKikimr {
 namespace NGRpcService {
@@ -62,6 +66,8 @@ private:
     TVector<TString> CommonPrefixesRows;
     TVector<TSerializedCellVec> ContentsRows;
 
+    NWilson::TSpan Span;
+
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
         return NKikimrServices::TActivity::GRPC_REQ;
@@ -78,6 +84,7 @@ public:
         , WaitingResolveReply(false)
         , Finished(false)
         , CurrentShardIdx(0)
+        , Span(TWilsonGrpc::RequestActor, GrpcRequest->GetWilsonTraceId(), "ObjectStorageListingRpc")
     {
     }
 
@@ -136,13 +143,13 @@ private:
         request->DatabaseName = GrpcRequest->GetDatabaseName().GetOrElse("");
 
         NSchemeCache::TSchemeCacheNavigate::TEntry entry;
-        entry.Path = NKikimr::SplitPath(table);
+        entry.Path = NKikimr::SplitPath(GrpcRequest->NormalizePath(table));
         if (entry.Path.empty()) {
             return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, "Invalid table path specified", ctx);
         }
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpTable;
         request->ResultSet.emplace_back(entry);
-        ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySet(request));
+        ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySet(request), 0, 0, Span.GetTraceId());
 
         TimeoutTimerActorId = CreateLongTimer(ctx, Timeout,
             new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup()));
@@ -168,6 +175,10 @@ private:
         GrpcRequest->Reply(resp, grpcStatus);
 
         Finished = true;
+
+        if (Span) {
+            Span.EndError(message);
+        }
 
         // We cannot Die() while scheme cache request is in flight because that request has pointer to
         // KeyRange member so we must not destroy it before we get the response
@@ -206,16 +217,29 @@ private:
     }
 
     bool BuildSchema(const NActors::TActorContext& ctx) {
-        Y_UNUSED(ctx);
-
         auto& entry = ResolveNamesResult->ResultSet.front();
+        const bool disablePgCompatibility = AppData(ctx)->FeatureFlags.GetDisablePgCompatibility();
+        const auto rejectPg = [&](const TString& message) {
+            TString error;
+            if (!CheckAccess(entry.SecurityObject.Get(), error)) {
+                ReplyWithError(Ydb::StatusIds::UNAUTHORIZED, error, ctx);
+            } else {
+                ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, message, ctx);
+            }
+            return false;
+        };
 
         TVector<ui32> keyColumnIds;
         THashMap<TString, ui32> columnByName;
         for (const auto& ci : entry.Columns) {
-            columnByName[ci.second.Name] = ci.second.Id;
+            if (!ci.second.IsBuildInProgress) {
+                columnByName[ci.second.Name] = ci.second.Id;
+            }
             i32 keyOrder = ci.second.KeyOrder;
             if (keyOrder != -1) {
+                if (disablePgCompatibility && ci.second.PType.GetTypeId() == NScheme::NTypeIds::Pg) {
+                    return rejectPg(TStringBuilder() << "PostgreSQL compatibility is disabled for column '" << ci.second.Name << "'");
+                }
                 Y_VERIFY(keyOrder >= 0);
                 KeyColumnTypes.resize(Max<size_t>(KeyColumnTypes.size(), keyOrder + 1));
                 KeyColumnTypes[keyOrder] = ci.second.PType;
@@ -229,6 +253,10 @@ private:
         TString errStr;
         TVector<TCell> prefixCells;
         TMemoryPool prefixMemoryOwner(256);
+        if (disablePgCompatibility && TupleContainsPgType(Request->Getkey_prefix().Gettype())) {
+            return rejectPg("PostgreSQL compatibility is disabled for KeyPrefix types");
+        }
+
         TConstArrayRef<TConversionTypeInfo> prefixTypes(KeyColumnTypeInfos.data(), KeyColumnTypeInfos.size() - 1); // -1 for path column
         bool prefixParsedOk = CellsFromTuple(&Request->Getkey_prefix().Gettype(), Request->Getkey_prefix().Getvalue(),
                 prefixTypes, true, false, prefixCells, errStr, prefixMemoryOwner);
@@ -255,6 +283,10 @@ private:
 
         TVector<TCell> suffixCells;
         TMemoryPool suffixMemoryOwner(256);
+        if (disablePgCompatibility && TupleContainsPgType(Request->Getstart_after_key_suffix().Gettype())) {
+            return rejectPg("PostgreSQL compatibility is disabled for StartAfterKeySuffix types");
+        }
+
         TConstArrayRef<TConversionTypeInfo> suffixTypes(KeyColumnTypeInfos.data() + pathColPos, KeyColumnTypeInfos.size() - pathColPos); // starts at path column
         bool suffixParsedOk = CellsFromTuple(&Request->Getstart_after_key_suffix().Gettype(), Request->Getstart_after_key_suffix().Getvalue(),
                                  suffixTypes, true, false, suffixCells, errStr, suffixMemoryOwner);
@@ -291,7 +323,11 @@ private:
                                Sprintf("Unknown column '%s'", name.data()), ctx);
                 return false;
             }
-            ContentsColumns.push_back(entry.Columns[columnByName[name]]);
+            const auto& column = entry.Columns[columnByName[name]];
+            if (disablePgCompatibility && column.PType.GetTypeId() == NScheme::NTypeIds::Pg) {
+                return rejectPg(TStringBuilder() << "PostgreSQL compatibility is disabled for column '" << column.Name << "'");
+            }
+            ContentsColumns.push_back(column);
         }
 
         if (Request->has_matching_filter()) {
@@ -336,6 +372,9 @@ private:
 
                 const auto& columnInfo = entry.Columns[colIdIt->second];
                 const auto& type = columnInfo.PType;
+                if (disablePgCompatibility && type.GetTypeId() == NScheme::NTypeIds::Pg) {
+                    return rejectPg(TStringBuilder() << "PostgreSQL compatibility is disabled for column '" << columnInfo.Name << "'");
+                }
 
                 types.emplace_back(type, columnInfo.PTypeMod, columnInfo.IsNotNullColumn);
 
@@ -372,6 +411,10 @@ private:
             TMemoryPool owner(256);
 
             TString err;
+
+            if (disablePgCompatibility && TupleContainsPgType(filterType)) {
+                return rejectPg("PostgreSQL compatibility is disabled for matching_filter types");
+            }
 
             bool filterParsedOk = CellsFromTuple(&filterType, columnValues, typesRef, true, false, cells, err, owner);
 
@@ -448,7 +491,7 @@ private:
         request->ResultSet.emplace_back(std::move(KeyRange));
 
         TAutoPtr<TEvTxProxySchemeCache::TEvResolveKeySet> resolveReq(new TEvTxProxySchemeCache::TEvResolveKeySet(request));
-        ctx.Send(SchemeCache, resolveReq.Release());
+        ctx.Send(SchemeCache, resolveReq.Release(), 0, 0, Span.GetTraceId());
 
         TBase::Become(&TThis::StateWaitResolveShards);
         WaitingResolveReply = true;
@@ -464,13 +507,9 @@ private:
         }
     }
 
-    bool CheckAccess(TString& errorMessage) {
+    bool CheckAccess(const TSecurityObject* securityObject, TString& errorMessage) {
         const ui32 access = NACLib::EAccessRights::SelectRow;
-        if (access != 0
-                && UserToken != nullptr
-                && KeyRange->Status == TKeyDesc::EStatus::Ok
-                && KeyRange->SecurityObject != nullptr
-                && !KeyRange->SecurityObject->CheckAccess(access, *UserToken))
+        if (UserToken && securityObject && !securityObject->CheckAccess(access, *UserToken))
         {
             TStringStream explanation;
             explanation << "Access denied for " << UserToken->GetUserSID()
@@ -499,7 +538,7 @@ private:
         }
 
         TString accessCheckError;
-        if (!CheckAccess(accessCheckError)) {
+        if (KeyRange->Status == TKeyDesc::EStatus::Ok && !CheckAccess(KeyRange->SecurityObject.Get(), accessCheckError)) {
             return ReplyWithError(Ydb::StatusIds::UNAUTHORIZED, accessCheckError, ctx);
         }
 
@@ -513,8 +552,8 @@ private:
             return JoinVectorIntoString(shards, ", ");
         };
 
-        LOG_DEBUG_S(ctx, NKikimrServices::RPC_REQUEST, "Range shards: "
-            << getShardsString(KeyRange->GetPartitions()));
+        YDB_LOG_DEBUG_CTX(ctx, "Range",
+            {"shards", getShardsString(KeyRange->GetPartitions())});
 
         if (KeyRange->GetPartitions().size() > 0) {
             CurrentShardIdx = 0;
@@ -578,9 +617,10 @@ private:
             }
         }
 
-        LOG_DEBUG_S(ctx, NKikimrServices::RPC_REQUEST, "Sending request to shards " << shardId);
+        YDB_LOG_DEBUG_CTX(ctx, "Sending request to shards",
+            {"shardId", shardId});
 
-        ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvForward(ev.Release(), shardId, true), IEventHandle::FlagTrackDelivery);
+        ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvForward(ev.Release(), shardId, true), IEventHandle::FlagTrackDelivery, 0, Span.GetTraceId());
 
         TBase::Become(&TThis::StateWaitResults);
     }
@@ -675,7 +715,8 @@ private:
 
         for (size_t i = 0; i < shardResponse.CommonPrefixesRowsSize(); ++i) {
             if (!CommonPrefixesRows.empty() && CommonPrefixesRows.back() == shardResponse.GetCommonPrefixesRows(i)) {
-                LOG_ERROR_S(ctx, NKikimrServices::RPC_REQUEST, "S3 listing got duplicate common prefix from shard " << shardResponse.GetTabletID());
+                YDB_LOG_ERROR_CTX(ctx, "S3 listing got duplicate common prefix from shard",
+                    {"tabletId", shardResponse.GetTabletID()});
             }
             CommonPrefixesRows.emplace_back(shardResponse.GetCommonPrefixesRows(i));
         }
@@ -745,7 +786,8 @@ private:
                 if (colMeta.PType.GetTypeId() == NScheme::NTypeIds::Pg) {
                     const NPg::TConvertResult& pgResult = NPg::PgNativeTextFromNativeBinary(cell.AsBuf(), colMeta.PType.GetPgTypeDesc());
                     if (pgResult.Error) {
-                        LOG_DEBUG_S(TlsActivationContext->AsActorContext(), NKikimrServices::RPC_REQUEST, "PgNativeTextFromNativeBinary error " << *pgResult.Error);
+                        YDB_LOG_DEBUG("PgNativeTextFromNativeBinary error",
+                            {"pgResult", *pgResult.Error});
                     }
                     const NYdb::TPgValue pgValue{cell.IsNull() ? NYdb::TPgValue::VK_NULL : NYdb::TPgValue::VK_TEXT, pgResult.Str, getPgTypeFromColMeta(colMeta)};
                     vb.Pg(pgValue);
@@ -828,6 +870,11 @@ private:
         }
 
         Finished = true;
+
+        if (Span) {
+            Span.EndOk();
+        }
+
         Die(ctx);
     }
 };

@@ -28,6 +28,7 @@ namespace NYT::NApi {
 ////////////////////////////////////////////////////////////////////////////////
 
 using TClusterTag = NObjectClient::TCellTag;
+using TCellIdToStrongOrderingTagSet = THashMap<NObjectClient::TCellId, THashSet<std::string>>;
 
 // Keep in sync with NRpcProxy::NProto::EMasterReadKind.
 // On cache miss request is redirected to next level as follows:
@@ -147,7 +148,15 @@ struct TTabletRangeOptions;
 struct TGetFileFromCacheResult;
 struct TPutFileToCacheResult;
 
+struct TTableReaderTimingStatistics;
+struct TRemoteTableReaderTimingStatistics;
+
 struct TGetCurrentUserOptions;
+struct TGetJobStderrOptions;
+struct TGetJobStderrResponse;
+struct TSelectRowsOptions;
+struct TTabletReadOptions;
+struct TOperation;
 
 DECLARE_REFCOUNTED_STRUCT(IConnection)
 DECLARE_REFCOUNTED_STRUCT(IClientBase)
@@ -250,10 +259,11 @@ DEFINE_ENUM(EMaintenanceType,
 );
 
 DEFINE_ENUM(EMaintenanceComponent,
-    ((ClusterNode) (1))
-    ((HttpProxy)   (2))
-    ((RpcProxy)    (3))
-    ((Host)        (4))
+    ((ClusterNode)   (1))
+    ((HttpProxy)     (2))
+    ((RpcProxy)      (3))
+    ((Host)          (4))
+    ((ChunkLocation) (5))
 );
 
 using TMaintenanceId = TGuid;

@@ -1,7 +1,9 @@
-LIBRARY(library-formats-arrow-accessor-composite)
+YQL_LIBRARY(library-formats-arrow-accessor-composite)
 
 PEERDIR(
+    ydb/library/conclusion/verify
     contrib/libs/apache/arrow
+    ydb/core/formats/arrow/filter
     ydb/library/formats/arrow/common
 )
 

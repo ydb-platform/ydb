@@ -26,15 +26,19 @@ SRCS(
     console_configuration_info_collector.cpp
     console_configuration_info_collector.h
     console_impl.h
+    console_database_read_only.cpp
+    console_database_read_only.h
     console_tenants_manager.cpp
     console_tenants_manager.h
     console__add_config_subscription.cpp
     console__alter_tenant.cpp
+    console__set_tenant_data_read_only.cpp
     console__replace_yaml_config.cpp
     console__cleanup_subscriptions.cpp
     console__configure.cpp
     console__create_tenant.cpp
     console__drop_yaml_config.cpp
+    console__decommit_groups.cpp
     console__init_scheme.cpp
     console__load_state.cpp
     console__get_log_tail.cpp
@@ -66,6 +70,8 @@ SRCS(
     http.h
     immediate_controls_configurator.cpp
     immediate_controls_configurator.h
+    interconnect_configurator.cpp
+    interconnect_configurator.h
     jaeger_tracing_configurator.cpp
     jaeger_tracing_configurator.h
     log_settings_configurator.cpp
@@ -82,24 +88,28 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/cache
     ydb/library/actors/core
     ydb/library/actors/http
+    ydb/library/actors/interconnect
+    ydb/library/actors/struct_log/otel
     ydb/core/actorlib_impl
     ydb/core/base
-    ydb/core/blobstorage
     ydb/core/blobstorage/base
-    ydb/core/blobstorage/groupinfo
+    ydb/core/cms/console/events
     ydb/core/cms/console/validators
     ydb/core/config/init
     ydb/core/control/lib
     ydb/core/engine/minikql
     ydb/core/mind
     ydb/core/node_whiteboard
+    ydb/core/path_aliasing
     ydb/core/protos
     ydb/core/tablet
     ydb/core/tablet_flat
     ydb/core/util
     ydb/library/aclib
+    ydb/library/protobuf_printer
     ydb/library/yaml_config
     ydb/public/api/protos
     ydb/public/sdk/cpp/src/library/operation_id
@@ -111,6 +121,7 @@ YQL_LAST_ABI_VERSION()
 END()
 
 RECURSE(
+    events
     util
     validators
 )

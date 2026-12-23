@@ -5,7 +5,6 @@ from devtools.yamaker.modules import GLOBAL, Linkable, Switch
 from devtools.yamaker import pathutil
 from devtools.yamaker.project import NixProject
 
-
 WINDOWS_SRCS = [
     "alloca.h",
     "close.c",
@@ -110,7 +109,7 @@ def post_install(self):
         yamake.after(
             "CFLAGS",
             """
-IF (OPENSOURCE)
+IF (OPENSOURCE AND NOT OS_DARWIN)
     LDFLAGS(-Wl,--allow-multiple-definition)
 ENDIF()
             """,

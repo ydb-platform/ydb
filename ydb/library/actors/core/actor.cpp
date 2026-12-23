@@ -1,6 +1,8 @@
 #include "actor.h"
 #include "debug.h"
 #include "actorsystem.h"
+#include "cpu_manager.h"
+#include "events.h"
 #include "executor_thread.h"
 #include <ydb/library/actors/util/datetime.h>
 
@@ -16,6 +18,9 @@
 
 
 namespace NActors {
+#ifdef Y_HAVE_FAST_POD_TLS
+    constinit
+#endif
     Y_POD_THREAD(TThreadContext*) TlsThreadContext(nullptr);
     thread_local TActivationContext *TActivationContextHolder::Value = nullptr;
     TActivationContextHolder TlsActivationContext;
@@ -84,6 +89,16 @@ namespace NActors {
         return TActivationContext::Send(ev);
     }
 
+    bool IActor::SendActorLivenessCheck(const TActorId& target, ui64 cookie) const noexcept {
+        return Send(IEventHandle::Create(
+            TEvents::TSystem::CheckActorLiveness,
+            TEvents::TEvCheckActorLiveness::RequestFlags,
+            target,
+            SelfId(),
+            nullptr,
+            cookie));
+    }
+
     bool IActor::Send(const TActorId& recipient, IEventBase* ev, ui32 flags, ui64 cookie, NWilson::TTraceId traceId) const noexcept {
         return SelfActorId.Send(recipient, ev, flags, cookie, std::move(traceId));
     }
@@ -105,15 +120,15 @@ namespace NActors {
     }
 
     void TActorIdentity::Schedule(TInstant deadline, IEventBase* ev, ISchedulerCookie* cookie) const {
-        return TActivationContext::Schedule(deadline, new IEventHandle(*this, {}, ev), cookie);
+        return TActivationContext::Schedule(deadline, IEventHandle::Create(*this, {}, ev), cookie);
     }
 
     void TActorIdentity::Schedule(TMonotonic deadline, IEventBase* ev, ISchedulerCookie* cookie) const {
-        return TActivationContext::Schedule(deadline, new IEventHandle(*this, {}, ev), cookie);
+        return TActivationContext::Schedule(deadline, IEventHandle::Create(*this, {}, ev), cookie);
     }
 
     void TActorIdentity::Schedule(TDuration delta, IEventBase* ev, ISchedulerCookie* cookie) const {
-        return TActivationContext::Schedule(delta, new IEventHandle(*this, {}, ev), cookie);
+        return TActivationContext::Schedule(delta, IEventHandle::Create(*this, {}, ev), cookie);
     }
 
     TActorId TActivationContext::RegisterWithSameMailbox(IActor* actor, TActorId parentId) {
@@ -154,6 +169,26 @@ namespace NActors {
         return NHPTimer::GetSeconds(GetCurrentEventTicks());
     }
 
+    NHPTimer::STime TActivationContext::GetCurrentEventEnqueuedTimestampTs() {
+        Y_ABORT_UNLESS(TlsThreadContext);
+        return TlsThreadContext->EventEnqueuedTimestampTs();
+    }
+
+    NHPTimer::STime TActivationContext::GetCurrentMailboxScheduledTimestampTs() {
+        Y_ABORT_UNLESS(TlsThreadContext);
+        return TlsThreadContext->MailboxScheduledTimestampTs();
+    }
+
+    ui64 TActivationContext::GetCurrentEventDeliveryTimeUs() {
+        Y_ABORT_UNLESS(TlsThreadContext);
+        return TlsThreadContext->EventDeliveryTimeUs();
+    }
+
+    ui64 TActivationContext::GetCurrentActivationTimeUs() {
+        Y_ABORT_UNLESS(TlsThreadContext);
+        return TlsThreadContext->ActivationTimeUs();
+    }
+
     void TActivationContext::EnableMailboxStats() {
         TlsActivationContext->Mailbox.EnableStats();
     }
@@ -163,15 +198,15 @@ namespace NActors {
     }
 
     void TActorContext::Schedule(TInstant deadline, IEventBase* ev, ISchedulerCookie* cookie) const {
-        ExecutorThread.Schedule(deadline, new IEventHandle(SelfID, TActorId(), ev), cookie);
+        ExecutorThread.Schedule(deadline, IEventHandle::Create(SelfID, TActorId(), ev), cookie);
     }
 
     void TActorContext::Schedule(TMonotonic deadline, IEventBase* ev, ISchedulerCookie* cookie) const {
-        ExecutorThread.Schedule(deadline, new IEventHandle(SelfID, TActorId(), ev), cookie);
+        ExecutorThread.Schedule(deadline, IEventHandle::Create(SelfID, TActorId(), ev), cookie);
     }
 
     void TActorContext::Schedule(TDuration delta, IEventBase* ev, ISchedulerCookie* cookie) const {
-        ExecutorThread.Schedule(delta, new IEventHandle(SelfID, TActorId(), ev), cookie);
+        ExecutorThread.Schedule(delta, IEventHandle::Create(SelfID, TActorId(), ev), cookie);
     }
 
     void TActorContext::Schedule(TInstant deadline, std::unique_ptr<IEventHandle> ev, ISchedulerCookie* cookie) const {
@@ -187,15 +222,15 @@ namespace NActors {
     }
 
     void IActor::Schedule(TInstant deadline, IEventBase* ev, ISchedulerCookie* cookie) const noexcept {
-        TlsActivationContext->ExecutorThread.Schedule(deadline, new IEventHandle(SelfActorId, TActorId(), ev), cookie);
+        TlsActivationContext->ExecutorThread.Schedule(deadline, IEventHandle::Create(SelfActorId, TActorId(), ev), cookie);
     }
 
     void IActor::Schedule(TMonotonic deadline, IEventBase* ev, ISchedulerCookie* cookie) const noexcept {
-        TlsActivationContext->ExecutorThread.Schedule(deadline, new IEventHandle(SelfActorId, TActorId(), ev), cookie);
+        TlsActivationContext->ExecutorThread.Schedule(deadline, IEventHandle::Create(SelfActorId, TActorId(), ev), cookie);
     }
 
     void IActor::Schedule(TDuration delta, IEventBase* ev, ISchedulerCookie* cookie) const noexcept {
-        TlsActivationContext->ExecutorThread.Schedule(delta, new IEventHandle(SelfActorId, TActorId(), ev), cookie);
+        TlsActivationContext->ExecutorThread.Schedule(delta, IEventHandle::Create(SelfActorId, TActorId(), ev), cookie);
     }
 
     TInstant TActivationContext::Now() {
@@ -311,17 +346,25 @@ namespace NActors {
         return NHPTimer::GetSeconds(ElapsedTicks);
     }
 
-    bool IActor::HandleResumeRunnable(TAutoPtr<IEventHandle>& ev) {
-        if (ev->GetTypeRewrite() == TEvents::TSystem::ResumeRunnable) {
-            auto* msg = ev->Get<TEvents::TEvResumeRunnable>();
-            auto* item = msg->Item;
-            if (item != nullptr) {
-                msg->Item = nullptr;
-                item->Run(this);
-            }
-            return true;
+    void IActor::HandleCheckActorLiveness(TAutoPtr<IEventHandle>& ev) {
+        TActivationContext::Send(IEventHandle::Create(
+            TEvents::TSystem::ActorAlive,
+            0,
+            ev->Sender,
+            ev->Recipient,
+            nullptr,
+            ev->Cookie,
+            nullptr,
+            std::move(ev->TraceId)));
+    }
+
+    void IActor::HandleResumeRunnable(TAutoPtr<IEventHandle>& ev) {
+        auto* msg = ev->Get<TEvents::TEvResumeRunnable>();
+        auto* item = msg->Item;
+        if (item != nullptr) {
+            msg->Item = nullptr;
+            item->Run(this);
         }
-        return false;
     }
 
     bool IActor::HandleRegisteredEvent(TAutoPtr<IEventHandle>& ev) {
@@ -349,25 +392,54 @@ namespace NActors {
 
         TActorRunnableQueue queue(this);
 
+        if (!HasExceptionHandler()) {
+            // Do not catch and rethrow fatal exceptions: unwinding to this catch
+            // would remove the original actor frames before terminate captures them.
+            DispatchEvent(ev);
+            return;
+        }
+
         try {
-            if (!HandleResumeRunnable(ev) && !HandleRegisteredEvent(ev)) {
-                (this->*StateFunc_)(ev);
-            }
+            DispatchEvent(ev);
         } catch (...) {
             if (!OnUnhandledExceptionSafe(std::current_exception())) {
-                throw;
+                RethrowUnhandledException();
             }
         }
     }
 
-    bool IActor::OnUnhandledExceptionSafe(const std::exception_ptr& excPtr) {
-        auto* handler = dynamic_cast<IActorExceptionHandler*>(this);
-        if (!handler) {
-            return false;
-        }
+    void IActor::RethrowUnhandledException() {
+        throw;
+    }
 
+    void IActor::DispatchEvent(TAutoPtr<IEventHandle>& ev) {
+        if (ev->Flags & IEventHandle::FlagSystemMessage) {
+            switch (ev->GetTypeRewrite()) {
+                case TEvents::TSystem::ResumeRunnable:
+                    // ResumeRunnable is local-only and legitimate senders
+                    // always provide its in-process event object.
+                    if (ev->HasEvent()) {
+                        HandleResumeRunnable(ev);
+                    }
+                    break;
+                case TEvents::TSystem::CheckActorLiveness:
+                    HandleCheckActorLiveness(ev);
+                    break;
+                default:
+                    // System messages must never reach actor
+                    // awaiters or user state functions. Event flags are
+                    // controlled by senders, so unknown values are ignored
+                    // instead of terminating the actor system.
+                    break;
+            }
+        } else if (!HandleRegisteredEvent(ev)) {
+            (this->*StateFunc_)(ev);
+        }
+    }
+
+    bool IActor::OnUnhandledExceptionSafe(const std::exception_ptr& excPtr) {
         try {
-            return handler->OnUnhandledException(excPtr);
+            return OnUnhandledException(excPtr);
         } catch (const std::exception& handleExc) {
             Cerr << "OnUnhandledException throws unhandled exception "
                 << TypeName(handleExc) << ": " << handleExc.what() << Endl
@@ -517,7 +589,7 @@ namespace NActors {
 
     template <ESendingType SendingType>
     bool TActorContext::Send(const TActorId& recipient, IEventBase* ev, TEventFlags flags, ui64 cookie, NWilson::TTraceId traceId) const {
-        return Send<SendingType>(new IEventHandle(recipient, SelfID, ev, flags, cookie, nullptr, std::move(traceId)));
+        return Send<SendingType>(IEventHandle::Create(recipient, SelfID, ev, flags, cookie, nullptr, std::move(traceId)));
     }
 
     template bool TActorContext::Send<ESendingType::Common>(TAutoPtr<IEventHandle> ev) const;
@@ -571,7 +643,7 @@ namespace NActors {
 
     template <ESendingType SendingType>
     bool TActorIdentity::Send(const TActorId& recipient, IEventBase* ev, TEventFlags flags, ui64 cookie, NWilson::TTraceId traceId) const {
-        return TActivationContext::Send<SendingType>(new IEventHandle(recipient, *this, ev, flags, cookie, nullptr, std::move(traceId)));
+        return TActivationContext::Send<SendingType>(IEventHandle::Create(recipient, *this, ev, flags, cookie, nullptr, std::move(traceId)));
     }
 
     template bool IActor::Send<ESendingType::Common>(const TActorId& recipient, IEventBase* ev, TEventFlags flags, ui64 cookie, NWilson::TTraceId traceId) const;

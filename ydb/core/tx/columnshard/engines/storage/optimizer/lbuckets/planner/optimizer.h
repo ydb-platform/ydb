@@ -46,13 +46,14 @@ public:
         Count += 1;
         RecordsCount += p->GetRecordsCount();
     }
+
     void RemovePortion(const std::shared_ptr<TPortionInfo>& p) {
         Bytes -= p->GetTotalBlobBytes();
         Count -= 1;
         RecordsCount -= p->GetRecordsCount();
-        AFL_VERIFY(Bytes >= 0);
-        AFL_VERIFY(Count >= 0);
-        AFL_VERIFY(RecordsCount >= 0);
+        YDB_LOG_VERIFY(Bytes >= 0);
+        YDB_LOG_VERIFY(Count >= 0);
+        YDB_LOG_VERIFY(RecordsCount >= 0);
     }
 };
 
@@ -63,13 +64,15 @@ private:
 
 public:
     TPortionsGroupInfo(const std::shared_ptr<TPortionCategoryCounters>& signals)
-        : Signals(signals) {
+        : Signals(signals)
+    {
     }
 
     void AddPortion(const std::shared_ptr<TPortionInfo>& p) {
         TBase::AddPortion(p);
         Signals->AddPortion(p);
     }
+
     void RemovePortion(const std::shared_ptr<TPortionInfo>& p) {
         TBase::RemovePortion(p);
         Signals->RemovePortion(p);
@@ -84,6 +87,7 @@ private:
     TSimplePortionsGroupInfo BucketInfo;
     std::shared_ptr<TCounters> Counters;
     const TDuration FutureDetector;
+
     bool AddActual(const std::shared_ptr<TPortionInfo>& portion) {
         if (Actuals.emplace(portion->GetPortionId(), portion).second) {
             BucketInfo.AddPortion(portion);
@@ -213,65 +217,41 @@ public:
         }
     }
 
-    bool IsLocked(const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) const {
-        for (auto&& f : Futures) {
-            for (auto&& p : f.second) {
-                if (auto lockInfo = dataLocksManager->IsLocked(*p.second, NDataLocks::ELockCategory::Compaction)) {
-                    AFL_WARN(NKikimrServices::TX_COLUMNSHARD)("event", "optimization_locked")("reason", *lockInfo);
-                    return true;
-                }
-            }
-        }
-        for (auto&& i : PreActuals) {
-            if (auto lockInfo = dataLocksManager->IsLocked(*i.second, NDataLocks::ELockCategory::Compaction)) {
-                AFL_WARN(NKikimrServices::TX_COLUMNSHARD)("event", "optimization_locked")("reason", *lockInfo);
-                return true;
-            }
-        }
-        for (auto&& i : Actuals) {
-            if (auto lockInfo = dataLocksManager->IsLocked(*i.second, NDataLocks::ELockCategory::Compaction)) {
-                AFL_WARN(NKikimrServices::TX_COLUMNSHARD)("event", "optimization_locked")("reason", *lockInfo);
-                return true;
-            }
-        }
-        return false;
-    }
-
     bool Validate(const std::shared_ptr<TPortionInfo>& portion) const {
         if (portion) {
-            AFL_VERIFY(!PreActuals.contains(portion->GetPortionId()));
-            AFL_VERIFY(!Actuals.contains(portion->GetPortionId()));
+            YDB_LOG_VERIFY(!PreActuals.contains(portion->GetPortionId()));
+            YDB_LOG_VERIFY(!Actuals.contains(portion->GetPortionId()));
             for (auto&& f : Futures) {
-                AFL_VERIFY(!f.second.contains(portion->GetPortionId()));
+                YDB_LOG_VERIFY(!f.second.contains(portion->GetPortionId()));
             }
         }
         //        auto b = GetFutureBorder();
         //        if (!b) {
-        //            AFL_VERIFY(PreActuals.empty());
+        //            YDB_LOG_VERIFY(PreActuals.empty());
         //        }// else {
         //            for (auto&& i : PreActuals) {
-        //                AFL_VERIFY(*b <= i.second->IndexKeyEnd());
+        //                YDB_LOG_VERIFY(*b <= i.second->IndexKeyEnd());
         //            }
         //            for (auto&& i : Actuals) {
-        //                AFL_VERIFY(i.second->IndexKeyEnd() < *b);
+        //                YDB_LOG_VERIFY(i.second->IndexKeyEnd() < *b);
         //            }
         //        }
         for (auto&& f : Futures) {
             for (auto&& p : f.second) {
-                AFL_VERIFY(!Actuals.contains(p.first));
-                AFL_VERIFY(!PreActuals.contains(p.first));
+                YDB_LOG_VERIFY(!Actuals.contains(p.first));
+                YDB_LOG_VERIFY(!PreActuals.contains(p.first));
             }
         }
         for (auto&& i : PreActuals) {
-            AFL_VERIFY(!Actuals.contains(i.first));
+            YDB_LOG_VERIFY(!Actuals.contains(i.first));
             for (auto&& f : Futures) {
-                AFL_VERIFY(!f.second.contains(i.first));
+                YDB_LOG_VERIFY(!f.second.contains(i.first));
             }
         }
         for (auto&& i : Actuals) {
-            AFL_VERIFY(!PreActuals.contains(i.first));
+            YDB_LOG_VERIFY(!PreActuals.contains(i.first));
             for (auto&& f : Futures) {
-                AFL_VERIFY(!f.second.contains(i.first));
+                YDB_LOG_VERIFY(!f.second.contains(i.first));
             }
         }
         return true;
@@ -283,7 +263,8 @@ public:
 
     TPortionsPool(const std::shared_ptr<TCounters>& counters, const TDuration futureDetector)
         : Counters(counters)
-        , FutureDetector(futureDetector) {
+        , FutureDetector(futureDetector)
+    {
     }
 
     ~TPortionsPool() {
@@ -420,11 +401,11 @@ public:
     void Add(const std::shared_ptr<TPortionInfo>& portion, const TInstant now) {
         portion->RemoveRuntimeFeature(TPortionInfo::ERuntimeFeature::Optimized);
         if (now < portion->RecordSnapshotMin().GetPlanInstant() + FutureDetector) {
-            AFL_VERIFY(AddFuture(portion));
+            YDB_LOG_VERIFY(AddFuture(portion));
         } else if (now < portion->RecordSnapshotMax().GetPlanInstant() + FutureDetector) {
-            AFL_VERIFY(AddPreActual(portion));
+            YDB_LOG_VERIFY(AddPreActual(portion));
         } else {
-            AFL_VERIFY(AddActual(portion));
+            YDB_LOG_VERIFY(AddActual(portion));
         }
     }
 
@@ -463,7 +444,7 @@ public:
             for (auto&& i : Futures) {
                 if (i.first + FutureDetector <= currentInstant) {
                     for (auto&& p : i.second) {
-                        AFL_VERIFY(AddPreActual(p.second));
+                        YDB_LOG_VERIFY(AddPreActual(p.second));
                     }
                 } else {
                     result = std::min(result, i.first + FutureDetector);
@@ -477,12 +458,12 @@ public:
             std::vector<std::shared_ptr<TPortionInfo>> remove;
             for (auto&& p : PreActuals) {
                 if (p.second->RecordSnapshotMax().GetPlanInstant() + FutureDetector < currentInstant) {
-                    AFL_VERIFY(AddActual(p.second));
+                    YDB_LOG_VERIFY(AddActual(p.second));
                     remove.emplace_back(p.second);
                 }
             }
             for (auto&& i : remove) {
-                AFL_VERIFY(RemovePreActual(i));
+                YDB_LOG_VERIFY(RemovePreActual(i));
             }
         }
         return result;
@@ -496,15 +477,15 @@ public:
                 if (i.second->IndexKeyEnd() < destStart) {
                     continue;
                 }
-                AFL_VERIFY(newPortions.emplace(i.first, i.second).second);
+                YDB_LOG_VERIFY(newPortions.emplace(i.first, i.second).second);
                 if (destStart <= i.second->IndexKeyStart()) {
                     futuresForRemove[f.first].emplace_back(i.second);
                 }
             }
-            AFL_VERIFY(dest.AddFutures(f.first, newPortions));
+            YDB_LOG_VERIFY(dest.AddFutures(f.first, newPortions));
         }
         for (auto&& i : futuresForRemove) {
-            AFL_VERIFY(RemoveFutures(i.first, i.second));
+            YDB_LOG_VERIFY(RemoveFutures(i.first, i.second));
         }
         {
             std::vector<std::shared_ptr<TPortionInfo>> portionsForRemove;
@@ -512,13 +493,13 @@ public:
                 if (i.second->IndexKeyEnd() < destStart) {
                     continue;
                 }
-                AFL_VERIFY(dest.AddPreActual(i.second));
+                YDB_LOG_VERIFY(dest.AddPreActual(i.second));
                 if (destStart <= i.second->IndexKeyStart()) {
                     portionsForRemove.emplace_back(i.second);
                 }
             }
             for (auto&& i : portionsForRemove) {
-                AFL_VERIFY(RemovePreActual(i));
+                YDB_LOG_VERIFY(RemovePreActual(i));
             }
         }
         {
@@ -527,13 +508,13 @@ public:
                 if (i.second->IndexKeyEnd() < destStart) {
                     continue;
                 }
-                AFL_VERIFY(dest.AddActual(i.second));
+                YDB_LOG_VERIFY(dest.AddActual(i.second));
                 if (destStart <= i.second->IndexKeyStart()) {
                     portionsForRemove.emplace_back(i.second);
                 }
             }
             for (auto&& i : portionsForRemove) {
-                AFL_VERIFY(RemoveActual(i));
+                YDB_LOG_VERIFY(RemoveActual(i));
             }
         }
     }
@@ -591,7 +572,7 @@ public:
             TStringBuilder sb;
             std::shared_ptr<TPortionInfo> oldestPortion = GetOldestPortion(true);
             std::shared_ptr<TPortionInfo> youngestPortion = GetYoungestPortion(true);
-            AFL_VERIFY(oldestPortion && youngestPortion);
+            YDB_LOG_VERIFY(oldestPortion && youngestPortion);
             sb << "{"
                << "oldest="
                << "(" << oldestPortion->IndexKeyStart().DebugString() << ":" << oldestPortion->IndexKeyEnd().DebugString() << ":"
@@ -726,12 +707,13 @@ public:
         TModificationGuard(TPortionsBucket& owner)
             : Owner(owner)
             , IsEmptyOthers(Owner.Others.ActualsEmpty())
-            , HasNextBorder(Owner.NextBorder) {
-            AFL_VERIFY_DEBUG(Owner.Validate());
+            , HasNextBorder(Owner.NextBorder)
+        {
+            YDB_LOG_VERIFY_DEBUG(Owner.Validate());
         }
 
         ~TModificationGuard() {
-            AFL_VERIFY_DEBUG(Owner.Validate());
+            YDB_LOG_VERIFY_DEBUG(Owner.Validate());
             Owner.NextActualizeInstant = TInstant::Zero();
             if (!Owner.MainPortion) {
                 return;
@@ -750,16 +732,6 @@ public:
         }
     };
 
-    bool IsLocked(const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) const {
-        if (MainPortion) {
-            if (auto lockInfo = dataLocksManager->IsLocked(*MainPortion, NDataLocks::ELockCategory::Compaction)) {
-                AFL_WARN(NKikimrServices::TX_COLUMNSHARD)("event", "optimization_locked")("reason", *lockInfo);
-                return true;
-            }
-        }
-        return Others.IsLocked(dataLocksManager);
-    }
-
     bool IsEmpty() const {
         return !MainPortion && Others.IsEmpty();
     }
@@ -772,7 +744,8 @@ public:
         const std::shared_ptr<TPortionInfo>& portion, const std::shared_ptr<arrow::Schema>& pkSchema, const std::shared_ptr<TCounters>& counters)
         : MainPortion(portion)
         , Counters(counters)
-        , Others(Counters, GetCommonFreshnessCheckDuration()) {
+        , Others(Counters, GetCommonFreshnessCheckDuration())
+    {
         if (MainPortion) {
             NArrow::NMerger::TSortableBatchPosition sBatchPosition(
                 MainPortion->IndexKeyStart().ToBatch(), 0, pkSchema->field_names(), {}, false);
@@ -826,7 +799,7 @@ public:
     }
 
     const std::shared_ptr<TPortionInfo>& GetPortion() const {
-        AFL_VERIFY(MainPortion);
+        YDB_LOG_VERIFY(MainPortion);
         return MainPortion;
     }
 
@@ -848,13 +821,13 @@ public:
         const std::shared_ptr<arrow::Schema>& primaryKeysSchema, const std::shared_ptr<IStoragesManager>& storagesManager) const {
         auto youngestPortion = GetYoungestPortion(nextBorder);
         auto oldestPortion = GetOldestPortion(nextBorder);
-        AFL_VERIFY(youngestPortion && oldestPortion);
+        YDB_LOG_VERIFY(youngestPortion && oldestPortion);
         Counters->OnNewTask(!NextBorder, TInstant::MilliSeconds(youngestPortion->RecordSnapshotMax().GetPlanStep()),
             TInstant::MilliSeconds(oldestPortion->RecordSnapshotMax().GetPlanStep()));
-        AFL_VERIFY(!!NextBorder == !!nextBorder);
+        YDB_LOG_VERIFY(!!NextBorder == !!nextBorder);
         if (nextBorder) {
-            AFL_VERIFY(NextBorder);
-            AFL_VERIFY(nextBorder->CompareNotNull(*NextBorder) == std::partial_ordering::equivalent);
+            YDB_LOG_VERIFY(NextBorder);
+            YDB_LOG_VERIFY(nextBorder->CompareNotNull(*NextBorder) == std::partial_ordering::equivalent);
         }
         std::optional<NArrow::TSimpleRow> stopPoint;
         std::optional<TInstant> stopInstant;
@@ -871,7 +844,7 @@ public:
         } else {
             if (MainPortion) {
                 if (portions.size() == 1) {
-                    AFL_VERIFY(NYDBTest::TControllers::GetColumnShardController()->GetCompactionControl() == NYDBTest::EOptimizerCompactionWeightControl::Force);
+                    YDB_LOG_VERIFY(NYDBTest::TControllers::GetColumnShardController()->GetCompactionControl() == NYDBTest::EOptimizerCompactionWeightControl::Force);
                     forceMergeForTests = true;
                     portions.emplace_back(MainPortion);
                 } else {
@@ -888,28 +861,36 @@ public:
                 stopInstant = Others.GetFutureStartInstant();
             }
         }
-        AFL_VERIFY(portions.size() > 1)("size", portions.size());
+        YDB_LOG_VERIFY(portions.size() > 1,
+            {"size", portions.size()});
         ui64 size = 0;
         for (auto&& i : portions) {
             size += i->GetTotalBlobBytes();
             if (locksManager->IsLocked(*i, NDataLocks::ELockCategory::Compaction)) {
-                AFL_DEBUG(NKikimrServices::TX_COLUMNSHARD)("info", Others.DebugString())("event", "skip_optimization")("reason", "busy");
+                YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD, "",
+                    {"info", Others.DebugString()},
+                    {"event", "skip_optimization"},
+                    {"reason", "busy"});
                 return {};
             }
         }
-        AFL_INFO(NKikimrServices::TX_COLUMNSHARD)("stop_instant", stopInstant)("size", size)("next",
-            NextBorder ? NextBorder->DebugString() : "")("count", portions.size())("info", Others.DebugString())("event", "start_optimization")(
-            "stop_point", stopPoint ? stopPoint->DebugString() : "")("main_portion", MainPortion ? MainPortion->GetPortionId() : 0);
+        YDB_LOG_INFO_COMP(NKikimrServices::TX_COLUMNSHARD, "",
+            {"stopInstant", stopInstant},
+            {"size", size},
+            {"next", NextBorder ? NextBorder->DebugString() : ""},
+            {"count", portions.size()},
+            {"info", Others.DebugString()},
+            {"event", "start_optimization"},
+            {"stopPoint", stopPoint ? stopPoint->DebugString() : ""},
+            {"mainPortion", MainPortion ? MainPortion->GetPortionId() : 0});
         TSaverContext saverContext(storagesManager);
         auto result = std::make_shared<NCompaction::TGeneralCompactColumnEngineChanges>(granule, portions, saverContext);
         if (MainPortion) {
-            NArrow::NMerger::TSortableBatchPosition pos(
-                MainPortion->IndexKeyStart().ToBatch(), 0, primaryKeysSchema->field_names(), {}, false);
+            NArrow::NMerger::TSortableBatchPosition pos(MainPortion->IndexKeyStart().ToBatch(), 0, primaryKeysSchema->field_names(), {}, false);
             result->AddCheckPoint(pos, false);
         }
         if (!nextBorder && MainPortion && !forceMergeForTests) {
-            NArrow::NMerger::TSortableBatchPosition pos(
-                MainPortion->IndexKeyEnd().ToBatch(), 0, primaryKeysSchema->field_names(), {}, false);
+            NArrow::NMerger::TSortableBatchPosition pos(MainPortion->IndexKeyEnd().ToBatch(), 0, primaryKeysSchema->field_names(), {}, false);
             result->AddCheckPoint(pos, true);
         }
         if (stopPoint) {
@@ -922,17 +903,20 @@ public:
     void AddOther(const std::shared_ptr<TPortionInfo>& portion, const TInstant now) {
         auto gChartsThis = StartModificationGuard();
         if (NextBorder && MainPortion) {
-            AFL_VERIFY(portion->CrossPKWith(MainPortion->IndexKeyStart(), *NextBorder));
+            YDB_LOG_VERIFY(portion->CrossPKWith(MainPortion->IndexKeyStart(), *NextBorder));
 #ifndef NDEBUG
             auto oldPortionInfo = GetOldestPortion(true);
             auto youngPortionInfo = GetYoungestPortion(true);
-            AFL_VERIFY(oldPortionInfo && youngPortionInfo);
-            AFL_DEBUG(NKikimrServices::TX_COLUMNSHARD)
-            ("event", "other_not_final")(
-                "delta", youngPortionInfo->RecordSnapshotMax().GetPlanStep() - oldPortionInfo->RecordSnapshotMax().GetPlanStep())(
-                "main", MainPortion->DebugString(true))("current", portion->DebugString(true))("oldest", oldPortionInfo->DebugString(true))(
-                "young", youngPortionInfo->DebugString(true))("bucket_from", MainPortion->IndexKeyStart().DebugString())(
-                "bucket_to", NextBorder->DebugString());
+            YDB_LOG_VERIFY(oldPortionInfo && youngPortionInfo);
+            YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD, "",
+                {"event", "other_not_final"},
+                {"delta", youngPortionInfo->RecordSnapshotMax().GetPlanStep() - oldPortionInfo->RecordSnapshotMax().GetPlanStep()},
+                {"main", MainPortion->DebugString(true)},
+                {"current", portion->DebugString(true)},
+                {"oldest", oldPortionInfo->DebugString(true)},
+                {"young", youngPortionInfo->DebugString(true)},
+                {"bucketFrom", MainPortion->IndexKeyStart().DebugString()},
+                {"bucketTo", NextBorder->DebugString()});
 #endif
         }
         Others.Add(portion, now);
@@ -940,8 +924,10 @@ public:
 
     void RemoveOther(const std::shared_ptr<TPortionInfo>& portion) {
         auto gChartsThis = StartModificationGuard();
-        AFL_VERIFY(Others.Remove(portion))("portion", portion->DebugString())("bucket_start",
-            MainPortion ? MainPortion->DebugString(true) : "-inf")("bucket_finish", NextBorder ? NextBorder->DebugString() : "undef");
+        YDB_LOG_VERIFY(Others.Remove(portion),
+            {"portion", portion->DebugString()},
+            {"bucketStart", MainPortion ? MainPortion->DebugString(true) : "-inf"},
+            {"bucketFinish", NextBorder ? NextBorder->DebugString() : "undef"});
     }
 
     void MergeOthersFrom(TPortionsBucket& dest) {
@@ -965,9 +951,9 @@ public:
         auto gChartsDest = dest.StartModificationGuard();
         auto gChartsThis = StartModificationGuard();
         MoveNextBorderTo(dest);
-        AFL_VERIFY(dest.MainPortion);
+        YDB_LOG_VERIFY(dest.MainPortion);
         if (MainPortion) {
-            AFL_VERIFY(MainPortion->IndexKeyEnd() < dest.MainPortion->IndexKeyStart());
+            YDB_LOG_VERIFY(MainPortion->IndexKeyEnd() < dest.MainPortion->IndexKeyStart());
         }
         Others.SplitTo(dest.Others, dest.MainPortion->IndexKeyStart());
     }
@@ -987,6 +973,7 @@ private:
     std::map<NArrow::TSimpleRow, std::shared_ptr<TPortionsBucket>> Buckets;
     std::map<i64, THashSet<TPortionsBucket*>, TReverseComparator> BucketsByWeight;
     std::shared_ptr<TCounters> Counters;
+
     std::vector<std::shared_ptr<TPortionsBucket>> GetAffectedBuckets(
         const NArrow::TSimpleRow& fromInclude, const NArrow::TSimpleRow& toInclude) {
         std::vector<std::shared_ptr<TPortionsBucket>> result;
@@ -1009,26 +996,27 @@ private:
 
     void RemoveBucketFromRating(const std::shared_ptr<TPortionsBucket>& bucket, const i64 rating) {
         auto it = BucketsByWeight.find(rating);
-        AFL_VERIFY(it != BucketsByWeight.end());
-        AFL_VERIFY(it->second.erase(bucket.get()));
+        YDB_LOG_VERIFY(it != BucketsByWeight.end());
+        YDB_LOG_VERIFY(it->second.erase(bucket.get()));
         if (it->second.empty()) {
             BucketsByWeight.erase(it);
         }
     }
 
     void AddBucketToRating(const std::shared_ptr<TPortionsBucket>& bucket) {
-        AFL_VERIFY(BucketsByWeight[bucket->GetWeight()].emplace(bucket.get()).second);
+        YDB_LOG_VERIFY(BucketsByWeight[bucket->GetWeight()].emplace(bucket.get()).second);
     }
 
     void RemoveOther(const std::shared_ptr<TPortionInfo>& portion) {
         auto buckets = GetAffectedBuckets(portion->IndexKeyStart(), portion->IndexKeyEnd());
-        AFL_VERIFY(buckets.size());
+        YDB_LOG_VERIFY(buckets.size());
         for (auto&& i : buckets) {
             RemoveBucketFromRating(i);
             i->RemoveOther(portion);
             AddBucketToRating(i);
         }
     }
+
     void AddOther(const std::shared_ptr<TPortionInfo>& portion, const TInstant now) {
         auto buckets = GetAffectedBuckets(portion->IndexKeyStart(), portion->IndexKeyEnd());
         for (auto&& i : buckets) {
@@ -1037,6 +1025,7 @@ private:
             AddBucketToRating(i);
         }
     }
+
     bool RemoveBucket(const std::shared_ptr<TPortionInfo>& portion) {
         auto it = Buckets.find(portion->IndexKeyStart());
         if (it == Buckets.end()) {
@@ -1062,9 +1051,8 @@ private:
     }
 
     void AddBucket(const std::shared_ptr<TPortionInfo>& portion) {
-        auto insertInfo =
-            Buckets.emplace(portion->IndexKeyStart(), std::make_shared<TPortionsBucket>(portion, PrimaryKeysSchema, Counters));
-        AFL_VERIFY(insertInfo.second);
+        auto insertInfo = Buckets.emplace(portion->IndexKeyStart(), std::make_shared<TPortionsBucket>(portion, PrimaryKeysSchema, Counters));
+        YDB_LOG_VERIFY(insertInfo.second);
         if (insertInfo.first == Buckets.begin()) {
             RemoveBucketFromRating(LeftBucket);
             LeftBucket->SplitOthersWith(*insertInfo.first->second);
@@ -1085,25 +1073,19 @@ public:
         : PrimaryKeysSchema(primaryKeysSchema)
         , StoragesManager(storagesManager)
         , LeftBucket(std::make_shared<TPortionsBucket>(nullptr, primaryKeysSchema, counters))
-        , Counters(counters) {
+        , Counters(counters)
+    {
         AddBucketToRating(LeftBucket);
-    }
-
-    bool IsLocked(const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) const {
-        if (BucketsByWeight.empty()) {
-            return false;
-        }
-        AFL_VERIFY(BucketsByWeight.begin()->second.size());
-        const TPortionsBucket* bucketForOptimization = *BucketsByWeight.begin()->second.begin();
-        return bucketForOptimization->IsLocked(dataLocksManager);
     }
 
     bool IsEmpty() const {
         return Buckets.empty() && LeftBucket->IsEmpty();
     }
+
     TString DebugString() const {
         return "";
     }
+
     NJson::TJsonValue SerializeToJson() const {
         return NJson::JSON_NULL;
     }
@@ -1122,7 +1104,7 @@ public:
     }
 
     i64 GetWeight() const {
-        AFL_VERIFY(BucketsByWeight.size());
+        YDB_LOG_VERIFY(BucketsByWeight.size());
         return BucketsByWeight.begin()->first;
     }
 
@@ -1137,11 +1119,11 @@ public:
 
     std::vector<std::shared_ptr<TColumnEngineChanges>> BuildOptimizationTasks(
         std::shared_ptr<TGranuleMeta> granule, const std::shared_ptr<NDataLocks::TManager>& locksManager) const {
-        AFL_VERIFY(BucketsByWeight.size());
+        YDB_LOG_VERIFY(BucketsByWeight.size());
         if (!BucketsByWeight.begin()->first) {
             return {};
         }
-        AFL_VERIFY(BucketsByWeight.begin()->second.size());
+        YDB_LOG_VERIFY(BucketsByWeight.begin()->second.size());
         const TPortionsBucket* bucketForOptimization = *BucketsByWeight.begin()->second.begin();
         if (bucketForOptimization == LeftBucket.get()) {
             if (Buckets.size()) {
@@ -1152,7 +1134,7 @@ public:
             }
         } else {
             auto it = Buckets.find(bucketForOptimization->GetPortion()->IndexKeyStart());
-            AFL_VERIFY(it != Buckets.end());
+            YDB_LOG_VERIFY(it != Buckets.end());
             ++it;
             if (it != Buckets.end()) {
                 return bucketForOptimization->BuildOptimizationTasks(granule, locksManager, &it->first, PrimaryKeysSchema, StoragesManager);
@@ -1209,7 +1191,7 @@ public:
     NArrow::NMerger::TIntervalPositions GetBucketPositions() const {
         NArrow::NMerger::TIntervalPositions result;
         for (auto&& i : Buckets) {
-            AFL_VERIFY(i.second->GetStartPos());
+            YDB_LOG_VERIFY(i.second->GetStartPos());
             result.AddPosition(*i.second->GetStartPos(), false);
         }
         return result;
@@ -1222,15 +1204,12 @@ private:
     std::shared_ptr<TCounters> Counters;
     TPortionBuckets Buckets;
     const std::shared_ptr<IStoragesManager> StoragesManager;
+
     virtual std::vector<TTaskDescription> DoGetTasksDescription() const override {
         return Buckets.GetTasksDescription();
     }
 
 protected:
-    virtual bool DoIsLocked(const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) const override {
-        return Buckets.IsLocked(dataLocksManager);
-    }
-
     virtual void DoModifyPortions(const std::vector<TPortionInfo::TPtr>& add, const std::vector<TPortionInfo::TPtr>& remove) override {
         const TInstant now = TInstant::Now();
         for (auto&& i : remove) {
@@ -1252,10 +1231,12 @@ protected:
             Buckets.AddPortion(i, now);
         }
     }
+
     virtual std::vector<std::shared_ptr<TColumnEngineChanges>> DoGetOptimizationTasks(
         std::shared_ptr<TGranuleMeta> granule, const std::shared_ptr<NDataLocks::TManager>& locksManager) const override {
         return Buckets.BuildOptimizationTasks(granule, locksManager);
     }
+
     virtual void DoActualize(const TInstant currentInstant) override {
         Buckets.Actualize(currentInstant);
     }
@@ -1267,9 +1248,11 @@ protected:
             return TOptimizationPriority::Zero();
         }
     }
+
     virtual TString DoDebugString() const override {
         return Buckets.DebugString();
     }
+
     virtual NJson::TJsonValue DoSerializeToJsonVisual() const override {
         return Buckets.SerializeToJson();
     }
@@ -1284,7 +1267,8 @@ public:
         : TBase(pathId, nodePortionsCountLimit)
         , Counters(std::make_shared<TCounters>())
         , Buckets(primaryKeysSchema, storagesManager, Counters)
-        , StoragesManager(storagesManager) {
+        , StoragesManager(storagesManager)
+    {
     }
 };
 

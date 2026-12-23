@@ -1,6 +1,7 @@
 #pragma once
 
 #include "flat_abi_evol.h"
+#include "flat_page_codec.h"
 #include "flat_page_btree_index_writer.h"
 #include "flat_page_conf.h"
 #include "flat_page_gstat.h"
@@ -22,9 +23,8 @@
 namespace NKikimr {
 namespace NTable {
 
-    class TPartWriter final : protected ISaver {
+    class TPartWriter final : public TAtomicRefCount<TPartWriter>, protected ISaver {
         using ECodec = NPage::ECodec;
-        using ICodec = NBlockCodecs::ICodec;
 
         enum : size_t {
             GarbageStatsMaxSize = 100,
@@ -39,11 +39,10 @@ namespace NTable {
                         const NPage::TConf &conf, TEpoch epoch)
             : Final(conf.Final)
             , CutIndexKeys(conf.CutIndexKeys)
-            , WriteBTreeIndex(conf.WriteBTreeIndex)
-            , WriteFlatIndex(conf.WriteFlatIndex || !conf.WriteBTreeIndex)
-            , SmallEdge(conf.SmallEdge)
-            , LargeEdge(conf.LargeEdge)
-            , MaxLargeBlob(conf.MaxLargeBlob)
+            , WriteBTreeIndexV1(conf.WriteBTreeIndexV1)
+            , WriteBTreeIndexV2(conf.WriteBTreeIndexV2)
+            , WriteBTreeIndex(WriteBTreeIndexV1 || WriteBTreeIndexV2)
+            , WriteFlatIndex(conf.WriteFlatIndex || !WriteBTreeIndex)
             , Epoch(epoch)
             , SliceSize(conf.SliceSize)
             , MainPageCollectionEdge(conf.MainPageCollectionEdge)
@@ -51,6 +50,7 @@ namespace NTable {
             , UnderlayMask(conf.UnderlayMask)
             , SplitKeys(conf.SplitKeys)
             , MinRowVersion(conf.MinRowVersion)
+            , Slots(conf.Groups.size(), conf.Layout)
             , Scheme(scheme)
             , Pager(pager)
             , FrameL(tags.size())
@@ -58,16 +58,22 @@ namespace NTable {
             , EraseRowState(tags.size())
             , SchemeData(scheme->Serialize())
         {
+            Y_ENSURE(!(conf.WriteFlatIndex && conf.WriteBTreeIndexV2),
+                     "V2 b-tree index replaces the flat index, can't write both");
             for (ui32 group : xrange(conf.Groups.size())) {
-                Groups.emplace_back(scheme, conf, tags, NPage::TGroupId(group));
-                Histories.emplace_back(scheme, conf, tags, NPage::TGroupId(group, true));
+                Groups.emplace_back(scheme, conf, tags, NPage::TGroupId(group), Slots);
+                Histories.emplace_back(scheme, conf, tags, NPage::TGroupId(group, true), Slots);
             }
 
-            if (conf.ByKeyFilter) {
+            for (const auto& bloomPrefix : conf.ByKeyFilterPrefixes) {
+                ui32 prefixLen = bloomPrefix.PrefixLength;
+                double fpp = bloomPrefix.FalsePositiveProbability;
+                Y_ENSURE(prefixLen > 0 && prefixLen <= Scheme->Groups[0].ColsKeyData.size(),
+                    "Bloom filter prefix " << prefixLen << " exceeds key column count " << Scheme->Groups[0].ColsKeyData.size());
                 if (MainPageCollectionEdge || SmallPageCollectionEdge || !conf.MaxRows) {
-                    ByKey.Reset(new NBloom::TQueue(0.0001));
+                    ByKeyPrefixes.emplace_back(prefixLen, MakeHolder<NBloom::TQueue>(fpp));
                 } else {
-                    ByKey.Reset(new NBloom::TWriter(conf.MaxRows, 0.0001));
+                    ByKeyPrefixes.emplace_back(prefixLen, MakeHolder<NBloom::TWriter>(conf.MaxRows, fpp));
                 }
             }
 
@@ -86,6 +92,7 @@ namespace NTable {
         void BeginKey(TCellsRef key) {
             Y_ENSURE(Phase == 0, "BeginKey called after Finish");
 
+            RelocatedGlobs.clear();
             KeyState.Key = key;
             KeyState.LastVersion = TRowVersion::Max();
             KeyState.LastWritten = TRowVersion::Max();
@@ -121,12 +128,12 @@ namespace NTable {
             KeyState.LockTxId = lockTxId;
         }
 
-        void AddKeyDelta(const TRowState& row, ui64 txId)
+        void AddKeyDelta(const TRowState& row, ui64 txId, ui32 savepointSeqNum = 0)
         {
             Y_ENSURE(KeyState.Written == 0, "Cannot add deltas after committed versions");
             Y_ENSURE(txId != 0, "Cannot add delta with txId == 0");
 
-            WriteDeltaRow(row, txId);
+            WriteDeltaRow(row, txId, savepointSeqNum);
         }
 
         void AddKeyVersion(const TRowState& row, TRowVersion version)
@@ -195,7 +202,7 @@ namespace NTable {
             ++KeyState.Written;
         }
 
-        void WriteDeltaRow(const TRowState& row, ui64 txId)
+        void WriteDeltaRow(const TRowState& row, ui64 txId, ui32 savepointSeqNum = 0)
         {
             Y_ENSURE(Phase == 0, "WriteDeltaRow called after Finish");
 
@@ -204,9 +211,9 @@ namespace NTable {
                 auto& g = Groups[groupIdx];
                 // N.B. non-main groups have no key
                 TCellsRef groupKey = groupIdx == 0 ? KeyState.Key : TCellsRef{ };
-                g.NextDataSize = g.Data.CalcSize(groupKey, row, KeyState.Final, TRowVersion::Min(), TRowVersion::Max(), txId, KeyState.LockMode, KeyState.LockTxId);
+                g.NextDataSize = g.Data.CalcSize(groupKey, row, *this, KeyState.Final, TRowVersion::Min(), TRowVersion::Max(), txId, KeyState.LockMode, KeyState.LockTxId, savepointSeqNum);
                 g.NextIndexSize = WriteFlatIndex ? g.FlatIndex.CalcSize(groupKey) : 0;
-                g.NextBTreeIndexSize = WriteBTreeIndex ? g.BTreeIndex.CalcSize(groupKey) : 0;
+                g.NextBTreeIndexSize = WriteBTreeIndex ? (WriteBTreeIndexV2 ? g.BTreeIndexV2.CalcSize(groupKey) : g.BTreeIndexV1.CalcSize(groupKey)) : 0;
                 overheadBytes += (
                     g.NextDataSize.DataPageSize +
                     g.NextDataSize.SmallSize +
@@ -243,11 +250,15 @@ namespace NTable {
                 Current.RowLocks = true;
             }
 
+            if (savepointSeqNum) {
+                Current.SavepointSeqNums = true;
+            }
+
             for (size_t groupIdx : xrange(Groups.size())) {
                 auto& g = Groups[groupIdx];
                 // N.B. non-main groups have no key
                 TCellsRef groupKey = groupIdx == 0 ? KeyState.Key : TCellsRef{ };
-                g.Data.Add(g.NextDataSize, groupKey, row, *this, KeyState.Final, TRowVersion::Min(), TRowVersion::Max(), txId, KeyState.LockMode, KeyState.LockTxId);
+                g.Data.Add(g.NextDataSize, groupKey, row, *this, KeyState.Final, TRowVersion::Min(), TRowVersion::Max(), txId, KeyState.LockMode, KeyState.LockTxId, savepointSeqNum);
             }
 
             KeyState.LockMode = ELockMode::None;
@@ -279,9 +290,9 @@ namespace NTable {
                 auto& g = Groups[groupIdx];
                 // N.B. non-main groups have no key
                 TCellsRef groupKey = groupIdx == 0 ? KeyState.Key : TCellsRef{ };
-                g.NextDataSize = g.Data.CalcSize(groupKey, row, KeyState.Final, minVersion, maxVersion, /* txId */ 0, KeyState.LockMode, KeyState.LockTxId);
+                g.NextDataSize = g.Data.CalcSize(groupKey, row, *this, KeyState.Final, minVersion, maxVersion, /* txId */ 0, KeyState.LockMode, KeyState.LockTxId);
                 g.NextIndexSize = WriteFlatIndex ? g.FlatIndex.CalcSize(groupKey) : 0;
-                g.NextBTreeIndexSize = WriteBTreeIndex ? g.BTreeIndex.CalcSize(groupKey) : 0;
+                g.NextBTreeIndexSize = WriteBTreeIndex ? (WriteBTreeIndexV2 ? g.BTreeIndexV2.CalcSize(groupKey) : g.BTreeIndexV1.CalcSize(groupKey)) : 0;
 
                 // FIXME: not each row produces index row so overhead bytes shouldn't add index size
                 overheadBytes += (
@@ -363,8 +374,11 @@ namespace NTable {
         {
             KeyState.RowId = Groups[0].Data.GetLastRowId();
 
-            if (ByKey) {
-                ByKey->Add(KeyState.Key);
+            if (!ByKeyPrefixes.empty()) {
+                const NBloom::TPrefix prefix(KeyState.Key);
+                for (auto& [prefixLen, writer] : ByKeyPrefixes) {
+                    writer->Add(NBloom::THash::Root(prefix.Get(prefixLen)));
+                }
             }
 
             for (auto& g : Groups) {
@@ -407,9 +421,9 @@ namespace NTable {
                 auto& g = Histories[groupIdx];
                 // N.B. non-main groups have no key
                 TCellsRef groupKey = groupIdx == 0 ? syntheticKey : TCellsRef{ };
-                g.NextDataSize = g.Data.CalcSize(groupKey, row, KeyState.Final, TRowVersion::Min(), maxVersion, /* txId */ 0);
+                g.NextDataSize = g.Data.CalcSize(groupKey, row, *this, KeyState.Final, TRowVersion::Min(), maxVersion, /* txId */ 0);
                 g.NextIndexSize = WriteFlatIndex ? g.FlatIndex.CalcSize(groupKey) : 0;
-                g.NextBTreeIndexSize = WriteBTreeIndex ? g.BTreeIndex.CalcSize(groupKey) : 0;
+                g.NextBTreeIndexSize = WriteBTreeIndex ? (WriteBTreeIndexV2 ? g.BTreeIndexV2.CalcSize(groupKey) : g.BTreeIndexV1.CalcSize(groupKey)) : 0;
 
                 // FIXME: not each row produces index row so overhead bytes shouldn't add index size
                 overheadBytes += (
@@ -486,7 +500,7 @@ namespace NTable {
                             indexSize += g.FlatIndex.BytesUsed() + g.FirstKeyIndexSize;
                         }
                         if (WriteBTreeIndex) {
-                            indexSize += g.BTreeIndex.EstimateBytesUsed() + g.FirstKeyBTreeIndexSize;
+                            indexSize += (WriteBTreeIndexV2 ? g.BTreeIndexV2.EstimateBytesUsed() : g.BTreeIndexV1.EstimateBytesUsed()) + g.FirstKeyBTreeIndexSize;
                         }
                         if (g.NextDataSize.Overflow) {
                             // On overflow we would have to start a new data page
@@ -501,6 +515,11 @@ namespace NTable {
                     // Main index always includes an entry for the last key
                     indexSize += Groups[0].NextIndexSize;
 
+                    ui64 byKeyPrefixesSize = 0;
+                    for (auto& [_, writer] : ByKeyPrefixes) {
+                        byKeyPrefixesSize += writer->EstimateBytesUsed(1);
+                    }
+
                     ui64 mainPageCollectionSize = Current.MainWritten
                             + Groups[0].Data.BytesUsed()
                             + Groups[0].NextDataSize.DataPageSize
@@ -508,7 +527,7 @@ namespace NTable {
                             + FrameS.EstimateBytesUsed(smallRefs)
                             + FrameL.EstimateBytesUsed(largeRefs)
                             + Globs.EstimateBytesUsed(largeRefs)
-                            + (ByKey ? ByKey->EstimateBytesUsed(1) : 0)
+                            + byKeyPrefixesSize
                             + SchemeData.size();
 
                     // On overflow we would have to start a new data page
@@ -552,14 +571,25 @@ namespace NTable {
                 Current.BTreeGroupIndexes.clear();
                 Current.BTreeHistoricIndexes.clear();
                 if (WriteBTreeIndex) {
+                    /* When dual-write is active, also finish the V1 shadow */
+                    auto finishBTree = [&](TGroupState& g) -> NPage::TBtreeIndexMeta {
+                        auto meta = WriteBTreeIndexV2 ? g.BTreeIndexV2.Finish(Pager, g.IndexSlot) : g.BTreeIndexV1.Finish(Pager, g.IndexSlot);
+                        if (WriteBTreeIndexV2 && g.WriteBTreeIndexV1) {
+                            auto v1ShadowMeta = g.BTreeIndexV1.Finish(Pager, g.IndexSlot);
+                            meta.RootV1 = v1ShadowMeta.RootV1PageId();
+                            meta.LevelCountV1 = v1ShadowMeta.LevelCountV1;
+                            meta.IndexSize += v1ShadowMeta.IndexSize;
+                        }
+                        return meta;
+                    };
                     Current.BTreeGroupIndexes.reserve(Groups.size());
                     for (auto& g : Groups) {
-                        Current.BTreeGroupIndexes.push_back(g.BTreeIndex.Finish(Pager));
+                        Current.BTreeGroupIndexes.push_back(finishBTree(g));
                     }
                     if (Current.HistoryWritten > 0) {
                         Current.BTreeHistoricIndexes.reserve(Histories.size());
                         for (auto& g : Histories) {
-                            Current.BTreeHistoricIndexes.push_back(g.BTreeIndex.Finish(Pager));
+                            Current.BTreeHistoricIndexes.push_back(finishBTree(g));
                         }
                     }
                 }
@@ -571,37 +601,41 @@ namespace NTable {
                     if (Current.HistoryWritten > 0) {
                         Current.FlatHistoricIndexes.reserve(Histories.size());
                         for (auto& g : Histories) {
-                            Current.FlatHistoricIndexes.push_back(WritePage(g.FlatIndex.Flush(), EPage::FlatIndex));
+                            Current.FlatHistoricIndexes.push_back(WriteGetId(g.FlatIndex.Flush(), EPage::FlatIndex, g.IndexSlot));
                         }
                     }
 
                     if (Groups.size() > 1) {
                         Current.FlatGroupIndexes.reserve(Groups.size() - 1);
                         for (ui32 group : xrange(ui32(1), ui32(Groups.size()))) {
-                            Current.FlatGroupIndexes.push_back(WritePage(Groups[group].FlatIndex.Flush(), EPage::FlatIndex));
+                            Current.FlatGroupIndexes.push_back(WriteGetId(Groups[group].FlatIndex.Flush(), EPage::FlatIndex, Groups[group].IndexSlot));
                         }
                     }
 
-                    Current.FlatIndex = WritePage(Groups[0].FlatIndex.Flush(), EPage::FlatIndex);
+                    Current.FlatIndex = WriteGetId(Groups[0].FlatIndex.Flush(), EPage::FlatIndex, Groups[0].IndexSlot);
                 }
 
-                Current.Large = WriteIf(FrameL.Make(), EPage::Frames);
-                Current.Small = WriteIf(FrameS.Make(), EPage::Frames);
-                Current.Globs = WriteIf(Globs.Make(), EPage::Globs);
-                if (ByKey) {
-                    Current.ByKey = WriteIf(ByKey->Make(), EPage::Bloom);
+                const ui32 descriptorSlot = Slots.DescriptorSlot();
+                Current.Large = WriteIfGetId(FrameL.Make(), EPage::Frames, descriptorSlot);
+                Current.Small = WriteIfGetId(FrameS.Make(), EPage::Frames, descriptorSlot);
+                Current.Globs = WriteIfGetId(Globs.Make(), EPage::Globs, descriptorSlot);
+                Current.ByKeyPrefixPages.clear();
+                for (auto& [prefixLen, writer] : ByKeyPrefixes) {
+                    if (TPageId pageId = WriteIfGetId(writer->Make(), EPage::Bloom, descriptorSlot); pageId != Max<TPageId>()) {
+                        Current.ByKeyPrefixPages.emplace_back(prefixLen, pageId);
+                    }
                 }
 
                 if (Current.GarbageStatsBuilder) {
                     Current.GarbageStatsBuilder.ShrinkTo(GarbageStatsMaxSize);
-                    Current.GarbageStats = WriteIf(Current.GarbageStatsBuilder.Finish(), EPage::GarbageStats);
+                    Current.GarbageStats = WriteIfGetId(Current.GarbageStatsBuilder.Finish(), EPage::GarbageStats, descriptorSlot);
                 }
 
                 if (Current.TxIdStatsBuilder) {
-                    Current.TxIdStats = WriteIf(Current.TxIdStatsBuilder.Finish(), EPage::TxIdStats);
+                    Current.TxIdStats = WriteIfGetId(Current.TxIdStatsBuilder.Finish(), EPage::TxIdStats, descriptorSlot);
                 }
 
-                Current.Scheme = WritePage(SchemeData, EPage::Schem2);
+                Current.Scheme = WriteGetId(SchemeData, EPage::Schem2, descriptorSlot);
                 WriteInplace(Current.Scheme, MakeMetaBlob(last));
 
                 Y_ENSURE(Slices && *Slices, "Flushing bundle without a run");
@@ -614,18 +648,28 @@ namespace NTable {
                 for (auto& g : Groups) {
                     g.Data.Reset();
                     g.FlatIndex.Reset();
-                    g.BTreeIndex.Reset();
+                    if (WriteBTreeIndexV2) {
+                        g.BTreeIndexV2.Reset();
+                    }
+                    if (g.WriteBTreeIndexV1) {
+                        g.BTreeIndexV1.Reset();
+                    }
                 }
                 for (auto& g : Histories) {
                     g.Data.Reset();
                     g.FlatIndex.Reset();
-                    g.BTreeIndex.Reset();
+                    if (WriteBTreeIndexV2) {
+                        g.BTreeIndexV2.Reset();
+                    }
+                    if (g.WriteBTreeIndexV1) {
+                        g.BTreeIndexV1.Reset();
+                    }
                 }
                 FrameL.Reset();
                 FrameS.Reset();
                 Globs.Reset();
-                if (ByKey) {
-                    ByKey->Reset();
+                for (auto& [_, writer] : ByKeyPrefixes) {
+                    writer->Reset();
                 }
                 Slices.Reset();
 
@@ -652,6 +696,7 @@ namespace NTable {
         TString MakeMetaBlob(bool last) const
         {
             NProto::TRoot proto;
+            const auto& layout = Slots.GetLayout();
 
             proto.SetEpoch(Epoch.ToProto());
 
@@ -675,6 +720,19 @@ namespace NTable {
 
                 if (Current.RowLocks)
                     head = Max(head, ui32(29) /* Persistent row locks present */);
+
+                if (layout.SeparateDescriptorCollection)
+                    head = Max(head, ui32(31) /* Separate descriptor page collection */);
+
+                if (Current.ZstdCompressed)
+                    head = Max(head, ui32(32) /* ZSTD compressed data pages */);
+
+                if (layout.SeparateDescriptorCollection && Groups.size() > 1
+                        && !layout.GroupIndexesInDescriptor && !layout.LegacyGroupIndexPlacement)
+                    head = Max(head, NTable::SharedGroupIndexCollectionEvolution);
+
+                if (Current.SavepointSeqNums)
+                    head = Max(head, NTable::SavepointSeqNumPartEvolution /* Deltas with savepoint seq nums present */);
 
                 abi->SetTail(head);
                 abi->SetHead(ui32(NTable::ECompatibility::Edge));
@@ -702,8 +760,15 @@ namespace NTable {
                     lay->SetLarge(Current.Large);
                 if (Current.Small != Max<TPageId>())
                     lay->SetSmall(Current.Small);
-                if (Current.ByKey != Max<TPageId>())
-                    lay->SetByKey(Current.ByKey);
+                for (auto& [prefixLen, pageId] : Current.ByKeyPrefixPages) {
+                    // For backward compatibility: also set legacy ByKey field for full-key bloom filters
+                    if (prefixLen == Scheme->Groups[0].ColsKeyData.size()) {
+                        lay->SetByKey(pageId);
+                    }
+                    auto* meta = lay->AddByKeyPrefixes();
+                    meta->SetPageId(pageId);
+                    meta->SetPrefixColumns(prefixLen);
+                }
 
                 for (TPageId page : Current.FlatGroupIndexes) {
                     lay->AddGroupIndexes(page);
@@ -711,14 +776,29 @@ namespace NTable {
                 for (TPageId page : Current.FlatHistoricIndexes) {
                     lay->AddHistoricIndexes(page);
                 }
+                if (layout.SeparateDescriptorCollection)
+                    lay->SetSeparateDescriptorCollection(true);
+                // Ordinary parts with both indexes in the leader's collection keep the original wire format.
+                if (layout.SeparateDescriptorCollection || layout.KeyIndexInDescriptor)
+                    lay->SetKeyIndexInDescriptor(layout.KeyIndexInDescriptor);
+                if (layout.SeparateDescriptorCollection || layout.GroupIndexesInDescriptor)
+                    lay->SetGroupIndexesInDescriptor(layout.GroupIndexesInDescriptor);
 
                 if (WriteBTreeIndex) {
                     lay->SetBTreeIndexesFormatVersion(NPage::TBtreeIndexNode::FormatVersion);
                     for (bool history : {false, true}) {
                         for (auto meta : history ? Current.BTreeHistoricIndexes : Current.BTreeGroupIndexes) {
                             auto m = history ? lay->AddBTreeHistoricIndexes() : lay->AddBTreeGroupIndexes();
-                            m->SetRootPageId(meta.GetPageId());
-                            m->SetLevelCount(meta.LevelCount);
+                            if (meta.HasRootV1()) {
+                                m->SetRootPageId(meta.RootV1PageId());
+                                m->SetLevelCount(meta.LevelCountV1);
+                            }
+                            if (meta.HasRootV2()) {
+                                m->SetRootOffset(meta.RootV2.Offset.AsByteOffset());
+                                m->SetRootSize(meta.RootV2.Size);
+                                m->SetRootCrc32(meta.RootV2.Crc32);
+                                m->SetLevelCountV2(meta.LevelCountV2);
+                            }
                             m->SetIndexSize(meta.IndexSize);
                             m->SetDataSize(meta.GetDataSize());
                             m->SetGroupDataSize(meta.GetGroupDataSize());
@@ -763,15 +843,17 @@ namespace NTable {
             return blob;
         }
 
-        TPageId WritePage(TSharedData page, EPage type, ui32 group = 0)
+        TPageLocation WritePage(TSharedData page, EPage type, ui32 slot)
         {
             NSan::CheckMemIsInitialized(page.data(), page.size());
 
-            if (group == 0) {
+            // Main page collection edge counts written descriptor pages and data of the main group, even in separate
+            // page collections; NeedFlush adds estimated sizes of indexes of all groups wherever they are written
+            if (slot == Slots.DescriptorSlot() || slot == Slots.DataSlot({ })) {
                 Current.MainWritten += page.size();
             }
 
-            return Pager.Write(std::move(page), type, group);
+            return Pager.Write(std::move(page), type, slot);
         }
 
         void WriteInplace(TPageId page, TArrayRef<const char> body)
@@ -781,9 +863,15 @@ namespace NTable {
             Pager.WriteInplace(page, std::move(body));
         }
 
-        TPageId WriteIf(TSharedData page, EPage type)
+        TPageId WriteIfGetId(TSharedData page, EPage type, ui32 slot)
         {
-            return page ? WritePage(std::move(page), type) : Max<TPageId>();
+            return page ? WriteGetId(std::move(page), type, slot) : Max<TPageId>();
+        }
+
+        TPageId WriteGetId(TSharedData page, EPage type, ui32 slot)
+        {
+            WritePage(std::move(page), type, slot);
+            return Pager.GetLastWrittenPageId(slot);
         }
 
         void Save(TSharedData raw, NPage::TGroupId groupId) override
@@ -830,15 +918,18 @@ namespace NTable {
 
                 Current.Bytes += raw.size(); /* before encoding */
 
-                if (g.Codec == NPage::ECodec::Plain) {
-                    /* Encoding was not enabled, keep as is */
-                } else if (keep = Encode(raw, g.Codec, g.ForceCompression)) {
-                    std::swap(raw, keep);
+                if (g.Codec != ECodec::Plain) {
+                    keep = Encode(raw, g.Codec, g.CodecLevel, g.ForceCompression);
+                    if (keep) {
+                        std::swap(raw, keep);
+                        Current.ZstdCompressed |= g.Codec == ECodec::ZSTD;
+                    }
                 }
 
                 Current.Coded += raw.size(); /* after encoding */
 
-                auto page = WritePage(raw, EPage::DataPage, groupId.Index);
+                auto location = WritePage(raw, EPage::DataPage, g.DataSlot);
+                auto page = Pager.GetLastWrittenPageId(g.DataSlot);
 
                 if (WriteFlatIndex) {
                     // N.B. non-main groups have no key
@@ -849,18 +940,45 @@ namespace NTable {
 
                 if (WriteBTreeIndex) {
                     if (dataPage.BaseRow()) {
-                        g.BTreeIndex.AddKey(Key);
+                        if (WriteBTreeIndexV2) {
+                            g.BTreeIndexV2.AddKey(Key);
+                        }
+                        if (g.WriteBTreeIndexV1) {
+                            g.BTreeIndexV1.AddKey(Key);
+                        }
                     }
                     if (groupId.IsMain()) {
-                        g.BTreeIndex.AddChild({page, dataPage->Count, raw.size(), Current.BTreeGroupDataSize, Current.BTreeIndexErasedRowCount});
+                        if (WriteBTreeIndexV2) {
+                            g.BTreeIndexV2.AddChild(
+                                NPage::TBtreeIndexNode::TChildV2{
+                                    location.Offset, location.Size, location.Crc32, dataPage->Count, raw.size(),
+                                    Current.BTreeGroupDataSize, Current.BTreeIndexErasedRowCount});
+                        }
+                        if (g.WriteBTreeIndexV1) {
+                            g.BTreeIndexV1.AddChild(
+                                {page, dataPage->Count, raw.size(), Current.BTreeGroupDataSize,
+                                 Current.BTreeIndexErasedRowCount});
+                        }
                         Current.BTreeGroupDataSize = 0;
                         Current.BTreeIndexErasedRowCount = 0;
                     } else {
-                        g.BTreeIndex.AddShortChild({page, dataPage->Count, raw.size()});
+                        if (WriteBTreeIndexV2) {
+                            g.BTreeIndexV2.AddShortChild(
+                                NPage::TBtreeIndexNode::TShortChildV2{
+                                    location.Offset, location.Size, location.Crc32, dataPage->Count, raw.size()});
+                        }
+                        if (g.WriteBTreeIndexV1) {
+                            g.BTreeIndexV1.AddShortChild({page, dataPage->Count, raw.size()});
+                        }
                         // Note: group data size is approximate, includes only finished pages
                         Current.BTreeGroupDataSize += raw.size();
                     }
-                    g.BTreeIndex.Flush(Pager);
+                    if (WriteBTreeIndexV2) {
+                        g.BTreeIndexV2.Flush(Pager, g.IndexSlot);
+                    }
+                    if (g.WriteBTreeIndexV1) {
+                        g.BTreeIndexV1.Flush(Pager, g.IndexSlot);
+                    }
                 }
 
                 // N.B. hack to save the last row/key for the main group
@@ -895,32 +1013,42 @@ namespace NTable {
             return Register(row, tag, glob);
         }
 
-        TLargeObj Save(TRowId row, ui32 tag, TArrayRef<const char> plain) override
+        bool HasRelocatedBlob(ui32 tag, const TLogoBlobID& source) const override
         {
-            if (plain.size() >= LargeEdge && plain.size() <= MaxLargeBlob) {
-                auto blob = NPage::TLabelWrapper::WrapString(plain, EPage::Opaque, 0);
-                ui64 ref = Globs.Size(); /* is the current blob index */
+            return RelocatedGlobs.contains(std::pair{tag, source});
+        }
 
-                Current.BTreeGroupDataSize += blob.size();
-
-                return Register(row, tag, Pager.WriteLarge(std::move(blob), ref));
-
-            } else if (plain.size() >= SmallEdge) {
-                auto blob = NPage::TLabelWrapper::Wrap(plain, EPage::Opaque, 0);
-                Current.Bytes += blob.size();
-                Current.Coded += blob.size();
-
-                FrameS.Put(row, tag, blob.size());
-
-                Current.SmallWritten += blob.size();
-                Current.BTreeGroupDataSize += blob.size();
-
-                return { ELargeObj::Outer, Pager.WriteOuter(std::move(blob)) };
-
-            } else {
-                Y_TABLET_ERROR("Got ELargeObj blob " << plain.size() << "b out of limits"
-                        << " { " << SmallEdge << "b, " << LargeEdge << "b }");
+        TLargeObj SaveLarge(TRowId row, ui32 tag, TArrayRef<const char> plain, const TLogoBlobID* source) override
+        {
+            if (source) {
+                if (const auto* glob = RelocatedGlobs.FindPtr(std::pair{tag, *source})) {
+                    return Register(row, tag, *glob);
+                }
             }
+
+            auto blob = NPage::TLabelWrapper::WrapString(plain, EPage::Opaque, 0);
+            ui64 ref = Globs.Size(); /* is the current blob index */
+            Current.BTreeGroupDataSize += blob.size();
+
+            const auto glob = Pager.WriteLarge(std::move(blob), ref);
+            if (source) {
+                RelocatedGlobs.emplace(std::pair{tag, *source}, glob);
+            }
+            return Register(row, tag, glob);
+        }
+
+        TLargeObj SaveSmall(TRowId row, ui32 tag, TArrayRef<const char> plain) override
+        {
+            auto blob = NPage::TLabelWrapper::Wrap(plain, EPage::Opaque, 0);
+            Current.Bytes += blob.size();
+            Current.Coded += blob.size();
+
+            FrameS.Put(row, tag, blob.size());
+
+            Current.SmallWritten += blob.size();
+            Current.BTreeGroupDataSize += blob.size();
+
+            return { ELargeObj::Outer, Pager.WriteOuter(std::move(blob)) };
         }
 
         TLargeObj Register(TRowId row, ui32 tag, const TGlobId &glob)
@@ -949,23 +1077,25 @@ namespace NTable {
             return { ELargeObj::Extern, ref };
         }
 
-        TSharedData Encode(TArrayRef<const char> page, ECodec codec, bool force)
+        TSharedData Encode(TArrayRef<const char> page, ECodec codec, ui32 codecLevel, bool force)
         {
-            Y_ENSURE(codec == ECodec::LZ4, "Only LZ4 encoding allowed");
-
             auto got = NPage::TLabelWrapper().Read(page, EPage::DataPage);
 
             Y_ENSURE(got == ECodec::Plain, "Page is already encoded");
             Y_ENSURE(got.Page.data() - page.data() == 16, "Page compression would change page header size");
 
-            if (!CodecImpl) {
-                CodecImpl = NBlockCodecs::Codec("lz4fast");
+            const NBlockCodecs::ICodec* codecImpl;
+            if (codec == ECodec::ZSTD) {
+                ZstdCodec.SetCompressionLevel(codecLevel);
+                codecImpl = &ZstdCodec;
+            } else {
+                codecImpl = NPage::GetBlockCodec(codec);
             }
-            auto size = CodecImpl->MaxCompressedLength(got.Page);
+            auto size = codecImpl->MaxCompressedLength(got.Page);
 
             TSharedData out = TSharedData::Uninitialized(size + 16 /* label */);
 
-            size = CodecImpl->Compress(got.Page, out.mutable_begin() + 16);
+            size = codecImpl->Compress(got.Page, out.mutable_begin() + 16);
 
             auto trimmed = out.TrimBack(size + 16 /* label */);
             if (trimmed >= out.size()) {
@@ -982,7 +1112,7 @@ namespace NTable {
 
                 auto ext = ReadUnaligned<NPage::TLabelExt>(page.begin() + 8);
 
-                ext.Codec = ECodec::LZ4;
+                ext.Codec = codec;
 
                 WriteUnaligned<NPage::TLabel>(out.mutable_begin(), NPage::TLabel::Encode(label.Type, label.Format, out.size()));
                 WriteUnaligned<NPage::TLabelExt>(out.mutable_begin() + 8, ext);
@@ -1087,11 +1217,10 @@ namespace NTable {
     private:
         const bool Final = false;
         const bool CutIndexKeys;
-        const bool WriteBTreeIndex;
+        const bool WriteBTreeIndexV1;
+        const bool WriteBTreeIndexV2;
+        const bool WriteBTreeIndex;  /* any b-tree index is written */
         const bool WriteFlatIndex;
-        const ui32 SmallEdge;
-        const ui32 LargeEdge;
-        const ui32 MaxLargeBlob;
         const TEpoch Epoch;
         const ui64 SliceSize;
         const ui64 MainPageCollectionEdge;
@@ -1099,14 +1228,15 @@ namespace NTable {
         NPage::IKeySpace* const UnderlayMask;
         NPage::ISplitKeys* const SplitKeys;
         const TRowVersion MinRowVersion;
+        const TPartSlots Slots;
         const TIntrusiveConstPtr<TPartScheme> Scheme;
 
-        const ICodec *CodecImpl = nullptr;
+        NPage::TZstdPageCodec ZstdCodec;
         IPageWriter& Pager;
         NPage::TFrameWriter FrameL; /* Large blobs inverted index   */
         NPage::TFrameWriter FrameS; /* Packed blobs inverted index */
         NPage::TExtBlobsWriter Globs;
-        THolder<NBloom::IWriter> ByKey;
+        TVector<std::pair<ui32, THolder<NBloom::IWriter>>> ByKeyPrefixes;
         TWriteStats WriteStats;
         TStackVec<TCell, 16> Key;
         TStackVec<TCell, 16> PrevPageLastKey;
@@ -1120,14 +1250,25 @@ namespace NTable {
         };
 
         THashMap<TLogoBlobID, TRegisteredGlob> RegisteredGlobs;
+        // Retained versions of the current key may refer to the same original blob.
+        THashMap<std::pair<ui32, TLogoBlobID>, TGlobId> RelocatedGlobs;
 
         struct TGroupState {
             const bool ForceCompression;
             const ECodec Codec;
+            const ui32 CodecLevel;
+            const ui32 DataSlot;
+            const ui32 IndexSlot;
 
             NPage::TDataPageWriter Data;
             NPage::TFlatIndexWriter FlatIndex;
-            NPage::TBtreeIndexBuilder BTreeIndex;
+
+            using TBtreeIndexBuilderV1 = NPage::TBtreeIndexBuilder<NPage::TBtreeIndexNode::TChild>;
+            using TBtreeIndexBuilderV2 = NPage::TBtreeIndexBuilder<NPage::TBtreeIndexNode::TChildV2>;
+
+            TBtreeIndexBuilderV1 BTreeIndexV1;
+            TBtreeIndexBuilderV2 BTreeIndexV2;
+            const bool WriteBTreeIndexV1; // V1 is written: as primary (V1 mode) or shadow (V2 mode)
 
             NPage::TDataPageWriter::TSizeInfo NextDataSize;
             TPgSize NextIndexSize;
@@ -1137,13 +1278,24 @@ namespace NTable {
             TPgSize FirstKeyBTreeIndexSize = 0;
             TPgSize LastKeyIndexSize = 0;
 
-            TGroupState(const TIntrusiveConstPtr<TPartScheme>& scheme, const NPage::TConf& conf, TTagsRef tags, NPage::TGroupId groupId)
+            TGroupState(const TIntrusiveConstPtr<TPartScheme>& scheme, const NPage::TConf& conf, TTagsRef tags,
+                        NPage::TGroupId groupId, const TPartSlots& slots)
                 : ForceCompression(conf.Groups[groupId.Index].ForceCompression)
                 , Codec(conf.Groups[groupId.Index].Codec)
+                , CodecLevel(conf.Groups[groupId.Index].CodecLevel)
+                , DataSlot(slots.DataSlot(groupId))
+                , IndexSlot(slots.IndexSlot(groupId))
                 , Data(scheme, conf, tags, groupId)
                 , FlatIndex(scheme, conf, groupId)
-                , BTreeIndex(scheme, groupId, conf.Groups[groupId.Index].BTreeIndexNodeTargetSize, conf.Groups[groupId.Index].BTreeIndexNodeKeysMin, conf.Groups[groupId.Index].BTreeIndexNodeKeysMax)
-            { }
+                , BTreeIndexV1(scheme, groupId, conf.Groups[groupId.Index].BTreeIndexNodeTargetSize,
+                               conf.Groups[groupId.Index].BTreeIndexNodeKeysMin,
+                               conf.Groups[groupId.Index].BTreeIndexNodeKeysMax)
+                , BTreeIndexV2(scheme, groupId, conf.Groups[groupId.Index].BTreeIndexNodeTargetSize,
+                               conf.Groups[groupId.Index].BTreeIndexNodeKeysMin,
+                               conf.Groups[groupId.Index].BTreeIndexNodeKeysMax)
+                , WriteBTreeIndexV1(conf.WriteBTreeIndexV1)
+            {
+            }
         };
 
         TDeque<TGroupState> Groups;
@@ -1176,7 +1328,7 @@ namespace NTable {
             ui64 BTreeGroupDataSize = 0;
 
             // doesn't include written B-Tree index bytes
-            ui64 MainWritten = 0;
+            ui64 MainWritten = 0; // see WritePage
             ui64 SmallWritten = 0;
 
             ui64 HistoryWritten = 0;
@@ -1190,7 +1342,7 @@ namespace NTable {
             TPageId Large = Max<TPageId>();
             TPageId Small = Max<TPageId>();
             TPageId Globs = Max<TPageId>();
-            TPageId ByKey = Max<TPageId>();
+            TVector<std::pair<ui32, TPageId>> ByKeyPrefixPages; // {prefixLen, pageId}
             TPageId GarbageStats = Max<TPageId>();
             TPageId TxIdStats = Max<TPageId>();
 
@@ -1204,6 +1356,8 @@ namespace NTable {
 
             bool Versioned = false;
             bool RowLocks = false;
+            bool SavepointSeqNums = false;
+            bool ZstdCompressed = false;
         } Current;
 
         TIntrusivePtr<TSlices> Slices;

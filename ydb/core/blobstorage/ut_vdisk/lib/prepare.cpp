@@ -21,6 +21,8 @@
 
 #include <util/folder/dirut.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NActorsServices::TEST
+
 using namespace NKikimr;
 
 //////////////////////////////////////////////////////////////////////////////////////
@@ -389,7 +391,7 @@ void TConfiguration::Prepare(IVDiskSetup *vdiskSetup, bool newPDisks, bool runRe
 
     ActorSystem1->Start();
     Monitoring->Start(ActorSystem1.get());
-    LOG_NOTICE(*ActorSystem1, NActorsServices::TEST, "Actor system started");
+    YDB_LOG_NOTICE_CTX(*ActorSystem1, "Actor system started");
 
 }
 
@@ -410,7 +412,7 @@ class TDbInitWaitActor : public TActorBootstrapped<TDbInitWaitActor> {
     void Bootstrap(const TActorContext &ctx) {
         Become(&TThis::StateFunc);
         TLogoBlobID id(0, 1, 1, 0, 0, 0);
-        ctx.Schedule(TDuration::Seconds(1000), new TEvents::TEvWakeup(), nullptr);
+        ctx.Schedule(TDuration::Seconds(1000), NActors::NewEvent<TEvents::TEvWakeup>(), nullptr);
         for (ui32 i = 0; i < Conf->VDisks->GetSize(); ++i) {
             TAllVDisks::TVDiskInstance &vdisk = Conf->VDisks->Get(i);
             if (vdisk.Initialized) {
@@ -423,7 +425,8 @@ class TDbInitWaitActor : public TActorBootstrapped<TDbInitWaitActor> {
     }
 
     void Finish(const TActorContext &ctx, bool ok) {
-        LOG_NOTICE(ctx, NActorsServices::TEST, "%s", (ok ? "DB IS READY" : "DB INIT TIMEOUT"));
+        YDB_LOG_NOTICE_CTX(ctx, "TDBInitWaitActor finish",
+            {"dbStatus", (ok ? "DB IS READY" : "DB INIT TIMEOUT")});
         Conf->DbInitEvent.Signal();
         Die(ctx);
     }

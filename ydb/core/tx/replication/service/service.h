@@ -3,9 +3,13 @@
 #include <ydb/core/base/defs.h>
 #include <ydb/core/base/events.h>
 #include <ydb/core/base/row_version.h>
+#include <ydb/core/protos/metrics_config.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/tx/replication/common/sensitive_event_pb.h>
 #include <ydb/core/tx/replication/common/worker_id.h>
+
+#include <library/cpp/protobuf/interop/cast.h>
+#include <google/protobuf/timestamp.pb.h>
 
 namespace NKikimr::NReplication {
 
@@ -22,6 +26,12 @@ struct TEvService {
         EvGetTxId,
         EvTxIdResult,
         EvHeartbeat,
+        EvSchemaChangeReport,
+        EvSchemaChangeResult,
+        EvIndexBuildProgress,
+        EvIndexBuildProgressResult,
+        EvSourceOffsetReport,
+        EvSourceOffsetResult,
 
         EvEnd,
     };
@@ -61,12 +71,16 @@ struct TEvService {
         explicit TEvWorkerStatus(const TWorkerId& id,
                 NKikimrReplication::TEvWorkerStatus::EStatus status,
                 NKikimrReplication::TEvWorkerStatus::EReason reason,
-                const TString& errorDescription
+                const TString& errorDescription,
+                TMaybe<ui64> sourceCommittedOffset = Nothing()
         ) {
             id.Serialize(*Record.MutableWorker());
             Record.SetStatus(status);
             Record.SetReason(reason);
             Record.SetErrorDescription(errorDescription);
+            if (sourceCommittedOffset) {
+                Record.SetSourceCommittedOffset(*sourceCommittedOffset);
+            }
         }
 
         explicit TEvWorkerStatus(const TWorkerId& id, TDuration lag) {
@@ -74,6 +88,22 @@ struct TEvService {
             Record.SetStatus(NKikimrReplication::TEvWorkerStatus::STATUS_RUNNING);
             Record.SetReason(NKikimrReplication::TEvWorkerStatus::REASON_INFO);
             Record.SetLagMilliSeconds(lag.MilliSeconds());
+        }
+
+        template <typename TContainer>
+        explicit TEvWorkerStatus(const TWorkerId& id, TInstant startTime, TContainer&& statsValues) {
+            id.Serialize(*Record.MutableWorker());
+            Record.SetStatus(NKikimrReplication::TEvWorkerStatus::STATUS_RUNNING);
+            Record.SetReason(NKikimrReplication::TEvWorkerStatus::REASON_STATS);
+            auto& stats = *Record.MutableStats();
+            if (startTime) {
+                stats.MutableStartTime()->CopyFrom(NProtoInterop::CastToProto(startTime));
+            }
+            for (auto& [k, v] : statsValues) {
+                auto& val = *stats.AddValues();
+                val.SetKey(k);
+                val.SetValue(v);
+            }
         }
     };
 
@@ -109,9 +139,30 @@ struct TEvService {
             version.ToProto(Record.MutableVersion());
         }
     };
+
+    struct TEvIndexBuildProgress: public TEventPB<TEvIndexBuildProgress, NKikimrReplication::TEvIndexBuildProgress, EvIndexBuildProgress> {
+        TEvIndexBuildProgress() = default;
+    };
+
+    struct TEvIndexBuildProgressResult: public TEventPB<TEvIndexBuildProgressResult, NKikimrReplication::TEvIndexBuildProgress, EvIndexBuildProgressResult> {
+        TEvIndexBuildProgressResult() = default;
+    };
+
+    struct TEvSourceOffsetReport: public TEventPB<TEvSourceOffsetReport, NKikimrReplication::TEvSourceOffsetReport, EvSourceOffsetReport> {};
+    struct TEvSourceOffsetResult: public TEventPB<TEvSourceOffsetResult, NKikimrReplication::TEvSourceOffsetResult, EvSourceOffsetResult> {};
+
+    struct TEvSchemaChangeReport: public TEventPB<TEvSchemaChangeReport, NKikimrReplication::TEvSchemaChangeReport, EvSchemaChangeReport> {
+        TEvSchemaChangeReport() = default;
+    };
+
+    struct TEvSchemaChangeResult: public TEventPB<TEvSchemaChangeResult, NKikimrReplication::TEvSchemaChangeResult, EvSchemaChangeResult> {
+        TEvSchemaChangeResult() = default;
+    };
 };
 
 namespace NService {
+
+constexpr size_t MaxCachedTxIdsPerSession = 1000;
 
 inline TString MakeDiscoveryPath(const TString& tenant) {
     return "rs+" + tenant;

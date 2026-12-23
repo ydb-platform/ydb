@@ -15,6 +15,30 @@ using namespace NHive;
 using namespace NKikimrBlobStorage;
 
 Y_UNIT_TEST_SUITE(StoragePool) {
+    Y_UNIT_TEST(BackupPileOwnsDedicatedGroups) {
+        THiveSharedSettings settings;
+        TStoragePoolInfo pool("local", &settings);
+        TGroupMetrics::TGroupParameters group;
+        group.SetStoragePoolName("local");
+        group.SetGroupID(1);
+        group.SetPhysicalGroup(true);
+        TBridgePileId::FromPileIndex(1).CopyToProto(&group, &TGroupMetrics::TGroupParameters::SetBackupPileId);
+        pool.UpdateStorageGroup(1, group);
+
+        TGroupFilter filter;
+        filter.GroupParameters.MutableStoragePoolSpecifier()->SetName("local");
+        filter.PhysicalGroupsOnly = true;
+        UNIT_ASSERT(!pool.GetStorageGroup(1).IsMatchesParameters(filter));
+        filter.BackupPileId = TBridgePileId::FromPileIndex(0);
+        UNIT_ASSERT(!pool.GetStorageGroup(1).IsMatchesParameters(filter));
+        filter.BackupPileId = TBridgePileId::FromPileIndex(1);
+        UNIT_ASSERT(pool.GetStorageGroup(1).IsMatchesParameters(filter));
+
+        group.ClearBackupPileId();
+        pool.UpdateStorageGroup(1, group);
+        UNIT_ASSERT(!pool.GetStorageGroup(1).IsMatchesParameters(filter));
+    }
+
     double GetAvg(const TMap<ui32, ui32>& values) {
         double sum = 0;
         for (auto [id, value] : values) {
@@ -62,7 +86,7 @@ Y_UNIT_TEST_SUITE(StoragePool) {
         THiveSharedSettings settings;
         settings.CurrentConfig.SetStorageSelectStrategy(strategy);
         TStoragePoolInfo pool("pool1", &settings);
-        TEvControllerSelectGroupsResult::TGroupParameters group1;
+        TGroupMetrics::TGroupParameters group1;
         group1.MutableAssuredResources()->SetIOPS(1000);
         group1.MutableAssuredResources()->SetReadThroughput(1000);
         group1.MutableAssuredResources()->SetSpace(1000000);
@@ -89,7 +113,7 @@ Y_UNIT_TEST_SUITE(StoragePool) {
 
         for (int i = 0; i < TABLETS1 * CHANNELS; ++i) {
             int channel = i % CHANNELS;
-            const TEvControllerSelectGroupsResult::TGroupParameters* found = pool.FindFreeAllocationUnit(checkUnit1);
+            const TGroupMetrics::TGroupParameters* found = pool.FindFreeAllocationUnit(checkUnit1);
             UNIT_ASSERT(found);
             ui32 groupId = found->GetGroupID();
             groupUnits[groupId]++;
@@ -109,7 +133,7 @@ Y_UNIT_TEST_SUITE(StoragePool) {
 
             for (int i = 0; i < TABLETS2 * CHANNELS; ++i) {
                 int channel = i % CHANNELS;
-                const TEvControllerSelectGroupsResult::TGroupParameters* found = pool.FindFreeAllocationUnit(checkUnit1);
+                const TGroupMetrics::TGroupParameters* found = pool.FindFreeAllocationUnit(checkUnit1);
                 UNIT_ASSERT(found);
                 ui32 groupId = found->GetGroupID();
                 groupUnits[groupId]++;
@@ -156,7 +180,7 @@ Y_UNIT_TEST_SUITE(StoragePool) {
         THiveSharedSettings settings;
         settings.CurrentConfig.SetStorageSelectStrategy(strategy);
         TStoragePoolInfo pool("pool1", &settings);
-        TEvControllerSelectGroupsResult::TGroupParameters group1;
+        TGroupMetrics::TGroupParameters group1;
         group1.MutableAssuredResources()->SetIOPS(1000);
         group1.MutableAssuredResources()->SetReadThroughput(1000);
         group1.MutableAssuredResources()->SetSpace(1000000);
@@ -179,7 +203,7 @@ Y_UNIT_TEST_SUITE(StoragePool) {
             return group.IsMatchesParameters(unit1);
         };
         for (int i = 0; i < 5000; ++i) { // overflow
-            const TEvControllerSelectGroupsResult::TGroupParameters* found = pool.FindFreeAllocationUnit(checkUnit1);
+            const TGroupMetrics::TGroupParameters* found = pool.FindFreeAllocationUnit(checkUnit1);
             UNIT_ASSERT(found);
             ui32 groupId = found->GetGroupID();
             groupUnits[groupId]++;

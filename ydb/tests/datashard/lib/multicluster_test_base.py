@@ -4,6 +4,7 @@ import logging
 import hashlib
 
 
+from ydb.tests.library.harness.daemon import SeveralDaemonErrors
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.common.types import Erasure
@@ -26,9 +27,13 @@ class MulticlusterTestBase():
         cls.clusters = [cls.build_cluster(), cls.build_cluster()]
 
     @classmethod
-    def build_cluster(cls):
+    def build_cluster(cls, **config_options):
         cluster = KiKiMR(KikimrConfigGenerator(erasure=cls.get_cluster_configuration(),
+                                               **config_options,
                                                extra_feature_flags=cls.get_extra_feature_flags(),
+                                               disabled_feature_flags=cls.get_disabled_feature_flags(),
+                                               extra_grpc_services=cls.get_extra_grpc_services(),
+                                               replication_config=cls.get_replication_config(),
                                                column_shard_config={
             'disabled_on_scheme_shard': False,
             'lag_for_compaction_before_tierings_ms': 0,
@@ -37,7 +42,7 @@ class MulticlusterTestBase():
             'small_portion_detect_size_limit': 0,
         },
             additional_log_configs={
-            'TX_TIERING': LogLevels.DEBUG}))
+            'TX_TIERING': LogLevels.DEBUG, **cls.get_additional_log_configs()}))
         cluster.start()
         return cluster
 
@@ -64,9 +69,32 @@ class MulticlusterTestBase():
         ]
 
     @classmethod
+    def get_disabled_feature_flags(cls):
+        return []
+
+    @classmethod
+    def get_extra_grpc_services(cls):
+        return []
+
+    @classmethod
+    def get_replication_config(cls):
+        return None
+
+    @classmethod
+    def get_additional_log_configs(cls):
+        return {}
+
+    @classmethod
     def teardown_class(cls):
+        exceptions = []
         for cluster in cls.clusters:
-            cluster.stop()
+            try:
+                cluster.stop()
+            except SeveralDaemonErrors as daemon_exceptions:
+                exceptions.append(str(daemon_exceptions))
+
+        if exceptions:
+            raise SeveralDaemonErrors(exceptions)
 
     def setup_method(self):
         current_test_full_name = os.environ.get("PYTEST_CURRENT_TEST")

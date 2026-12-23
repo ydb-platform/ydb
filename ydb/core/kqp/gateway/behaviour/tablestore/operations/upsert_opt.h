@@ -13,7 +13,12 @@ private:
     static inline const auto Registrator = TFactory::TRegistrator<TUpsertOptionsOperation>(GetTypeName());
 private:
     bool SchemeNeedActualization = false;
+    std::optional<bool> TieringNeedActualization;
     std::optional<TString> ScanReaderPolicyName;
+    std::optional<bool> DeduplicationEnabled;
+    std::optional<bool> CacheBlobsAfterWrite;
+    std::optional<bool> InsertOptionsBuildIndexesEnabled;
+    std::optional<ui64> InsertOptionsBuildIndexesMinBlobBytes;
     NOlap::NStorageOptimizer::TOptimizerPlannerConstructorContainer CompactionPlannerConstructor;
     NOlap::NDataAccessorControl::TMetadataManagerConstructorContainer MetadataManagerConstructor;
 public:
@@ -23,4 +28,3 @@ public:
 };
 
 }
-

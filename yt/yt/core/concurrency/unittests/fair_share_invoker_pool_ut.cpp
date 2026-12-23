@@ -87,7 +87,7 @@ protected:
 
     struct TInvocationOrder
     {
-        YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, Lock_);
+        YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
         std::vector<int> InvokerIndexes_;
     } InvocationOrder_;
 
@@ -166,7 +166,7 @@ protected:
         for (int i = 0; i < std::ssize(Queues_); ++i) {
             if (Queues_[i]) {
                 auto invoker = Queues_[i]->GetInvoker();
-                BIND([] { }).AsyncVia(invoker).Run().Get().ThrowOnError();
+                WaitForFast(BIND([] { }).AsyncVia(invoker).Run()).ThrowOnError();
             }
         }
 
@@ -205,7 +205,7 @@ protected:
             }
         }
 
-        AllSucceeded(futures).Get().ThrowOnError();
+        WaitForFast(AllSucceeded(futures)).ThrowOnError();
 
         auto invocationOrder = GetInvocationOrder();
 
@@ -262,7 +262,7 @@ protected:
             Spin(Quantum * (switchToCount + 1));
         }).AsyncVia(invokerPool->GetInvoker(0));
 
-        callback.Run().Get().ThrowOnError();
+        WaitForFast(callback.Run()).ThrowOnError();
 
         for (int i = 0; i <= switchToCount; ++i) {
             ExpectTotalCpuTime(i, Quantum * (i + 1));
@@ -283,7 +283,7 @@ protected:
             }
         }).AsyncVia(invokerPool->GetInvoker(0));
 
-        callback.Run().Get().ThrowOnError();
+        WaitForFast(callback.Run()).ThrowOnError();
 
         ExpectTotalCpuTime(0, Quantum * (waitForCount + 1));
         ExpectTotalCpuTime(1, TDuration::Zero());
@@ -345,7 +345,7 @@ TEST_F(TFairShareInvokerPoolTest, SwitchTo121)
         Spin(Quantum);
     }).AsyncVia(invokerPool->GetInvoker(0));
 
-    callback.Run().Get().ThrowOnError();
+    WaitForFast(callback.Run()).ThrowOnError();
 
     ExpectTotalCpuTime(0, Quantum * 2);
     ExpectTotalCpuTime(1, Quantum * 3);
@@ -385,7 +385,7 @@ TEST_F(TFairShareInvokerPoolTest, SwitchTo111AndSwitchTo222)
             Spin(Quantum);
         }).AsyncVia(invokerPool->GetInvoker(1)).Run());
 
-    AllSucceeded(futures).Get().ThrowOnError();
+    WaitForFast(AllSucceeded(futures)).ThrowOnError();
 
     ExpectTotalCpuTime(0, Quantum * 3);
     ExpectTotalCpuTime(1, Quantum * 3);
@@ -411,7 +411,7 @@ TEST_F(TFairShareInvokerPoolTest, CpuTimeAccountingBetweenContextSwitchesIsNotSu
     auto threadPool = CreateThreadPool(2, "ThreadPool");
     auto invokerPool = CreateInvokerPool(threadPool->GetInvoker(), 2);
 
-    NThreading::TEvent started;
+    TEvent started;
 
     // Start busy loop in the first thread via first fair share invoker.
     auto future = BIND([this, &started] {
@@ -436,7 +436,7 @@ TEST_F(TFairShareInvokerPoolTest, CpuTimeAccountingBetweenContextSwitchesIsNotSu
     // But CPU accounting is not supported for running callbacks, therefore we expect Fairness test to pass.
     DoTestFairness(invokerPool, 2);
 
-    future.Get().ThrowOnError();
+    WaitForFast(future).ThrowOnError();
 }
 
 TEST_F(TFairShareInvokerPoolTest, GetTotalWaitTimeEstimateEmptyPool)
@@ -455,7 +455,7 @@ TEST_F(TFairShareInvokerPoolTest, GetTotalWaitTimeEstimateEmptyPool)
 TEST_F(TFairShareInvokerPoolTest, GetTotalWaitTimeEstimateStuckAction)
 {
     auto invokerPool = CreateInvokerPool(Queues_[0]->GetInvoker(), 1);
-    NThreading::TEvent event;
+    TEvent event;
 
     auto action = BIND([&event] {
         event.Wait();
@@ -479,7 +479,7 @@ TEST_F(TFairShareInvokerPoolTest, GetTotalWaitTimeEstimateRelevancyDecay)
     auto invokerPool = CreateInvokerPool(Queues_[0]->GetInvoker(), 1);
     // Make aggregator very forgetful.
     invokerPool->UpdateActionTimeRelevancyHalflife(TDuration::Zero());
-    NThreading::TEvent event;
+    TEvent event;
 
     auto action = BIND([&event] {
         event.Wait();
@@ -510,7 +510,7 @@ TEST_F(TFairShareInvokerPoolTest, GetTotalWaitTimeEstimateSeveralActions)
     // Make aggregator never forget a sample.
     invokerPool->UpdateActionTimeRelevancyHalflife(TDuration::Max());
 
-    std::vector<NThreading::TEvent> leashes(ActionCount);
+    std::vector<TEvent> leashes(ActionCount);
     std::vector<TFuture<void>> actions;
 
     for (int idx = 0; idx < ActionCount; ++idx) {
@@ -559,7 +559,7 @@ TEST_F(TFairShareInvokerPoolTest, GetTotalWaitEstimateUncorrelatedWithOtherInvok
     // Make aggregator never forget a sample.
     invokerPool->UpdateActionTimeRelevancyHalflife(TDuration::Max());
 
-    std::vector<NThreading::TEvent> leashes(2);
+    std::vector<TEvent> leashes(2);
     std::vector<TFuture<void>> actions;
 
     for (int idx = 0; idx < 2; ++idx) {
@@ -575,7 +575,7 @@ TEST_F(TFairShareInvokerPoolTest, GetTotalWaitEstimateUncorrelatedWithOtherInvok
             .Run());
     }
 
-    NThreading::TEvent secondaryLeash;
+    TEvent secondaryLeash;
     auto secondaryAction = BIND([&executionOrderEnforcer, &secondaryLeash] {
         executionOrderEnforcer(1);
         secondaryLeash.Wait();

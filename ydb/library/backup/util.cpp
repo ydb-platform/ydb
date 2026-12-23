@@ -1,5 +1,7 @@
 #include "util.h"
 
+#include <ydb/library/backup/proto/proto.h>
+
 #include <util/generic/map.h>
 #include <util/generic/singleton.h>
 #include <util/generic/yexception.h>
@@ -28,6 +30,13 @@ const std::shared_ptr<::TLog>& GetLog() {
     return Singleton<TLog>()->Log;
 }
 
+TString ProtoToString(const google::protobuf::Message& message) {
+    TString result;
+    Y_ENSURE(PrintProto(message, result));
+
+    return result;
+}
+
 } // NBackup
 
 TString RelPathFromAbsolute(TString db, TString path) {
@@ -45,7 +54,7 @@ TString RelPathFromAbsolute(TString db, TString path) {
         throw yexception() << "path should be absolute, " << info;
     }
 
-    if (!path.StartsWith(db)) {
+    if (path != db && !path.StartsWith(db + '/')) {
         throw yexception() << "the path should starts with a name of the database, " << info;
     }
 

@@ -15,9 +15,9 @@ namespace NStatisticPath {
 ////////////////////////////////////////////////////////////////////////////////
 
 //! A type to store paths and literals as.
-using TStatisticPathType = TString;
+using TStatisticPathType = std::string;
 
-using TChar = TStatisticPathType::TChar;
+using TChar = TStatisticPathType::value_type;
 
 //! Delimiter character to use instead of `/`. We want it to compare "less" than any other character.
 //! See YT-22118 for motivation.
@@ -65,8 +65,8 @@ TError CheckStatisticPath(const TStatisticPathType& path);
 //! and returns a `TStatisticPath` built from it if it is. Returns an error with explanation otherwise.
 TErrorOr<TStatisticPath> ParseStatisticPath(const TStatisticPathType& path);
 
-//! Replaces all `/` in `path` with `Delimiter` and calls ParseStatisticPath.
-TErrorOr<TStatisticPath> SlashedStatisticPath(const TStatisticPathType& path);
+//! Replaces all `/` in `path` with `Delimiter` and parses the resulting statistic path, throwing on error.
+TStatisticPath ParseSlashedStatisticPath(const TStatisticPathType& path);
 
 // TODO(pavook) constexpr when constexpr std::string arrives.
 class TStatisticPath

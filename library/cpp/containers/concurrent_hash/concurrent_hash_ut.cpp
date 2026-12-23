@@ -105,11 +105,11 @@ TEST(TConcurrentHashTest, TEmplaceIfAbsentTest) {
 
     EXPECT_FALSE(h.Has("key"));
 
-    EXPECT_EQ(h.EmplaceIfAbsent("key", 123).Value, 123);
+    EXPECT_EQ(h.EmplaceIfAbsent(TStringBuf("key"), 123).Value, 123);
     EXPECT_TRUE(h.Has("key"));
 
     // If the key already exists, the value must not be constructed
-    EXPECT_EQ(h.EmplaceIfAbsent("key", TBadConstructor{}).Value, 123);
+    EXPECT_EQ(h.EmplaceIfAbsent(TStringBuf("key"), TBadConstructor{}).Value, 123);
 }
 
 TEST(TConcurrentHashTest, TRemoveTest) {
@@ -195,4 +195,60 @@ TEST(TConcurrentHashTest, TGetBucketTest) {
         auto& bucket2 = h.GetBucketForKey(TStringBuf(key));
         EXPECT_EQ(&bucket1, &bucket2);
     }
+}
+
+TEST(TConcurrentHashTest, TRetainTest) {
+    TConcurrentHashMap<ui32, ui32> h;
+
+    for (ui32 i = 0; i < 100; ++i) {
+        h.InsertIfAbsent(i, i);
+    }
+
+    h.Retain([](const auto& item) {
+        return item.second == 77;
+    });
+
+    for (ui32 i = 0; i < 100; ++i) {
+        EXPECT_EQ(h.Has(i), i == 77);
+    }
+}
+
+TEST(TConcurrentHashTest, TApproximateSize) {
+    TConcurrentHashMap<ui32, ui32> h;
+    EXPECT_EQ(h.ApproximateSize(), 0);
+    h.InsertIfAbsent(1, 1);
+    EXPECT_EQ(h.ApproximateSize(), 1);
+    h.InsertIfAbsent(2, 2);
+    EXPECT_EQ(h.ApproximateSize(), 2);
+    h.Remove(1);
+    EXPECT_EQ(h.ApproximateSize(), 1);
+    h.Remove(2);
+    EXPECT_EQ(h.ApproximateSize(), 0);
+}
+
+TEST(TConcurrentHashTest, TDropTest) {
+    TConcurrentHashMap<ui32, ui32> h;
+    h.Insert(1, 1);
+    h.Insert(2, 2);
+    h.Insert(3, 3);
+
+    EXPECT_TRUE(h.Drop(1));
+    EXPECT_FALSE(h.Has(1));
+    EXPECT_TRUE(h.Has(2));
+    EXPECT_TRUE(h.Has(3));
+
+    EXPECT_FALSE(h.Drop(1));  // returns false if key is absent
+    EXPECT_FALSE(h.Has(1));
+    EXPECT_TRUE(h.Has(2));
+    EXPECT_TRUE(h.Has(3));
+
+    EXPECT_TRUE(h.Drop(2));
+    EXPECT_FALSE(h.Has(1));
+    EXPECT_FALSE(h.Has(2));
+    EXPECT_TRUE(h.Has(3));
+
+    EXPECT_TRUE(h.Drop(3));
+    EXPECT_FALSE(h.Has(1));
+    EXPECT_FALSE(h.Has(2));
+    EXPECT_FALSE(h.Has(3));
 }

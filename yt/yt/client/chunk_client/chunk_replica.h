@@ -11,6 +11,8 @@
 
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
+#include <yt/yt/core/yson/public.h>
+
 namespace NYT::NChunkClient {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -36,7 +38,9 @@ public:
     TChunkReplica ToChunkReplica() const;
     static TChunkReplicaList ToChunkReplicas(TRange<TChunkReplicaWithMedium> replicasWithMedia);
 
+    friend void ToProto(NProto::TChunkReplicaSpec* value, TChunkReplicaWithMedium replica);
     friend void ToProto(ui64* value, TChunkReplicaWithMedium replica);
+    friend void FromProto(TChunkReplicaWithMedium* replica, NProto::TChunkReplicaSpec value);
     friend void ToProto(ui32* value, TChunkReplicaWithMedium replica);
     friend void FromProto(TChunkReplicaWithMedium* replica, ui64 value);
     friend void ToProto(NProto::TConfirmChunkReplicaInfo* value, TChunkReplicaWithLocation replica);
@@ -50,7 +54,7 @@ private:
      *  Bits:
      *   0-23: node id (24 bits)
      *  24-28: replica index (5 bits)
-     *  29-37: medium index (7 bits)
+     *  29-44: medium index (16 bits)
      */
     ui64 Value_;
 
@@ -159,6 +163,10 @@ struct TChunkIdWithIndex
     void Load(TStreamLoadContext& context);
 };
 
+void Serialize(
+    const TChunkIdWithIndex& chunk,
+    NYson::IYsonConsumer* consumer);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 struct TChunkIdWithIndexes
@@ -178,6 +186,25 @@ struct TChunkIdWithIndexes
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TChunkIdWithIndexAndState
+    : public TChunkIdWithIndex
+{
+    TChunkIdWithIndexAndState();
+    TChunkIdWithIndexAndState(const TChunkIdWithIndex& chunkIdWithIndex, EChunkReplicaState state);
+    TChunkIdWithIndexAndState(TChunkId id, int replicaIndex, EChunkReplicaState state);
+
+    EChunkReplicaState State;
+
+    bool operator==(const TChunkIdWithIndexAndState& other) const = default;
+
+    auto operator<=>(const TChunkIdWithIndexAndState& other) const = default;
+
+    void Save(TStreamSaveContext& context) const;
+    void Load(TStreamLoadContext& context);
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 bool operator<(const TChunkIdWithIndex& lhs, const TChunkIdWithIndex& rhs);
 
 void FormatValue(TStringBuilderBase* builder, const TChunkIdWithIndex& id, TStringBuf spec = {});
@@ -187,6 +214,10 @@ void FormatValue(TStringBuilderBase* builder, const TChunkIdWithIndex& id, TStri
 bool operator<(const TChunkIdWithIndexes& lhs, const TChunkIdWithIndexes& rhs);
 
 void FormatValue(TStringBuilderBase* builder, const TChunkIdWithIndexes& id, TStringBuf spec = {});
+
+////////////////////////////////////////////////////////////////////////////////
+
+void FormatValue(TStringBuilderBase* builder, const TChunkIdWithIndexAndState& id, TStringBuf spec = {});
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -296,6 +327,13 @@ template <>
 struct THash<NYT::NChunkClient::TChunkIdWithIndexes>
 {
     size_t operator()(const NYT::NChunkClient::TChunkIdWithIndexes& value) const;
+};
+
+//! A hasher for TChunkIdWithIndexAndState.
+template <>
+struct THash<NYT::NChunkClient::TChunkIdWithIndexAndState>
+{
+    size_t operator()(const NYT::NChunkClient::TChunkIdWithIndexAndState& value) const;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

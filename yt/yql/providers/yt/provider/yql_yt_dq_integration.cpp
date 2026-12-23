@@ -8,6 +8,7 @@
 #include <yt/yql/providers/yt/expr_nodes/yql_yt_expr_nodes.h>
 #include <yt/yql/providers/yt/common/yql_configuration.h>
 #include <yt/yql/providers/yt/lib/yson_helpers/yson_helpers.h>
+#include <yt/yql/providers/yt/lib/yt_rpc_helpers/dq_writer_options.h>
 #include <yt/yql/providers/yt/proto/source.pb.h>
 
 #include <yql/essentials/providers/common/dq/yql_dq_integration_impl.h>
@@ -264,7 +265,9 @@ public:
                         YQL_ENSURE(tableName, "Unaccounted anonymous table: " << pathInfo->Table->Name);
                         pathInfo->Table->Name = tableName;
                     }
-
+                    if (pathInfo->Table->Meta && pathInfo->Table->Meta->Attrs.Value("optimize_for", "scan") != "scan") {
+                        pathInfo->Columns = nullptr;
+                    }
                     paths.push_back(pathInfo);
                     keys.emplace_back(TStringBuilder() << groupId << "/" << pathId);
                 }
@@ -406,7 +409,7 @@ public:
                 }
 
                 if (pragma == "pooltrees" && node.ChildrenSize() >= 5) {
-                    auto pools = NPrivate::GetDefaultParser<TVector<TString>>()(TString{node.Child(4)->Content()});
+                    auto pools = NCommon::NPrivate::GetDefaultParser<TVector<TString>>()(TString{node.Child(4)->Content()});
                     for (const auto& pool : pools) {
                         if (!POOL_TREES_WHITELIST.contains(pool)) {
                             AddInfo(ctx, TStringBuilder() << "unsupported pool tree: " << pool, skipIssues);
@@ -417,6 +420,27 @@ public:
                 }
             }
         }
+        return true;
+    }
+
+    bool AllowExecuteInDq(const TExprNode& node, TExprContext& ctx) override {
+        if (!TResOrPullBase::Match(&node)) {
+            return true;
+        }
+
+        auto ytState = State_.lock();
+        YQL_ENSURE(ytState);
+
+        const auto result = TResOrPullBase(&node);
+        const auto settings = ytState->Configuration->GetSettingsForNode(result.Origin().Ref());
+        const auto cluster = settings->DefaultCluster.Get().GetOrElse(ytState->Gateway->GetDefaultClusterName());
+        const auto staticNetworkProject = settings->StaticNetworkProject.Get(cluster);
+
+        if (staticNetworkProject) {
+            AddInfo(ctx, "unsupported yt pragma: staticnetworkproject", false);
+            return false;
+        }
+
         return true;
     }
 
@@ -436,11 +460,11 @@ public:
             const auto enableDynamicStoreRead = ytState->Configuration->EnableDynamicStoreReadInDQ.Get().GetOrElse(false);
             ui64 chunksCount = 0ull;
             for (auto section: maybeRead.Cast().Input()) {
-                if (HasSettingsExcept(maybeRead.Cast().Input().Item(0).Settings().Ref(), DqReadSupportedSettings) || HasNonEmptyKeyFilter(maybeRead.Cast().Input().Item(0))) {
+                if (HasSettingsExcept(section.Settings().Ref(), DqReadSupportedSettings) || HasNonEmptyKeyFilter(section)) {
                     TStringBuilder info;
                     info << "unsupported path settings: ";
-                    if (maybeRead.Cast().Input().Item(0).Settings().Size() > 0) {
-                        for (auto& setting : maybeRead.Cast().Input().Item(0).Settings().Ref().Children()) {
+                    if (section.Settings().Size() > 0) {
+                        for (auto& setting : section.Settings().Ref().Children()) {
                             if (setting->ChildrenSize() != 0) {
                                 info << setting->Child(0)->Content() << ",";
                             }
@@ -486,6 +510,9 @@ public:
                             return false;
                         } else if (tableInfo->Meta->IsDynamic && tableInfo->Meta->Attrs.contains("enable_dynamic_store_read") && !enableDynamicStoreRead) {
                             AddMessage(ctx, "dynamic store read", skipIssues, ytState->PassiveExecution);
+                            return false;
+                        } else if (tableInfo->Meta->HasRLS) {
+                            AddMessage(ctx, "rls table", skipIssues, ytState->PassiveExecution);
                             return false;
                         }
 
@@ -636,6 +663,9 @@ public:
                         } else if (tableInfo->Meta->IsDynamic && tableInfo->Meta->Attrs.contains("enable_dynamic_store_read") && !enableDynamicStoreRead) {
                             AddErrorWrap(ctx, node_->Pos(), "dynamic store read");
                             return Nothing();
+                        } else if (tableInfo->Meta->HasRLS) {
+                            AddErrorWrap(ctx, node_->Pos(), "rls table");
+                            return Nothing();
                         } else { //
                             if (tableInfo->Meta->Attrs.Value("erasure_codec", "none") != "none") {
                                 hasErasure = true;
@@ -660,20 +690,21 @@ public:
         ui64 dataSize = 0;
         for (auto& [cluster, info]: clusterToNodesAndErasure) {
             auto res = EstimateColumnStats(ctx, clusterToGroups[cluster], dataSize);
+            // TODO(aneporada): set ErasureCodecCpuForDq in configs and/or take ErasureCodecCpu as a default
             auto codecCpu = ytState->Configuration->ErasureCodecCpuForDq.Get(cluster);
             if (!codecCpu) {
                 continue;
             }
             size_t idx = 0;
+            const ui64 effectiveDataSizePerJob = Max(ui64(dataSizePerJob / *codecCpu), 10_KB);
             for (auto& [node, hasErasure]: info) {
                 if (!hasErasure) {
                     ++idx;
                     continue;
                 }
-                ui64 readSize = std::accumulate(res[idx].begin(), res[idx].end(), 0);
+                ui64 readSize = std::accumulate(res[idx].begin(), res[idx].end(), 0ull);
                 ++idx;
-                dataSizePerJob = Max(ui64(dataSizePerJob / *codecCpu), 10_KB);
-                const ui64 parts = (readSize + dataSizePerJob - 1) / dataSizePerJob;
+                const ui64 parts = (readSize + effectiveDataSizePerJob - 1) / effectiveDataSizePerJob;
                 if (parts > maxTasksPerStage) {
                     AddErrorWrap(ctx, node->Pos(), "too big table with erasure codec");
                     return Nothing();
@@ -692,8 +723,12 @@ public:
         YQL_ENSURE(ytState);
 
         if (auto maybeYtReadTable = TMaybeNode<TYtReadTable>(read)) {
-            TMaybeNode<TCoSecureParam> secParams;
             const auto cluster = maybeYtReadTable.Cast().DataSource().Cluster().StringValue();
+            if (!ytState->Configuration->_EnableDq.Get(cluster).GetOrElse(true)) {
+                AddErrorWrap(ctx, read->Pos(), TStringBuilder() << "disabled for cluster " << cluster);
+                return nullptr;
+            }
+            TMaybeNode<TCoSecureParam> secParams;
             if (ytState->ResolveClusterToken(cluster)) {
                 secParams = Build<TCoSecureParam>(ctx, read->Pos()).Name().Build(TString("cluster:default_").append(cluster)).Done();
             }
@@ -712,8 +747,14 @@ public:
 
         if (auto maybeWrite = TMaybeNode<TYtWriteTable>(write)) {
             if (ytState->Configuration->_EnableYtDqProcessWriteConstraints.Get().GetOrElse(DEFAULT_ENABLE_DQ_WRITE_CONSTRAINTS)) {
+                const auto cluster = maybeWrite.Cast().DataSink().Cluster().StringValue();
+                if (!ytState->Configuration->_EnableDq.Get(cluster).GetOrElse(true)) {
+                    AddErrorWrap(ctx, write->Pos(), TStringBuilder() << "disabled for cluster " << cluster);
+                    return nullptr;
+                }
                 const auto& content = maybeWrite.Cast().Content();
-                if (TYtMaterialize::Match(&SkipCallables(content.Ref(), {TCoSort::CallableName(), TCoTopSort::CallableName(), TCoAssumeSorted::CallableName(), TCoAssumeConstraints::CallableName()}))) {
+                const auto& clearContent = SkipCallables(content.Ref(), {TCoSort::CallableName(), TCoTopSort::CallableName(), TCoAssumeSorted::CallableName(), TCoAssumeConstraints::CallableName()});
+                if (TMaybeNode<TCoRight>(&clearContent).Input().Maybe<TYtMaterialize>()) {
                     return write;
                 }
                 TExprNode::TPtr newContent;
@@ -722,32 +763,59 @@ public:
                     // Duplicate AssumeSorted before YtMaterialize, because DQ cannot keep sort and so optimizes AssumeSorted as complete Sort
                     // Before: YtWrite -> AssumeSorted -> ...
                     // After: YtWrite -> AssumeConstraints -> YtMaterialize -> AssumeSorted -> ...
-                    newContent = Build<TYtMaterialize>(ctx, content.Pos())
-                        .World(materializeWorld)
-                        .DataSink(maybeWrite.Cast().DataSink())
-                        .Input(content)
-                        .Settings().Build()
+                    newContent = Build<TCoRight>(ctx, content.Pos())
+                        .Input<TYtMaterialize>()
+                            .World(materializeWorld)
+                            .DataSink(maybeWrite.Cast().DataSink())
+                            .Input(content)
+                            .Settings()
+                                .Add()
+                                    .Name().Value(ToString(EYtSettingType::Transparent), TNodeFlags::Default).Build()
+                                .Build()
+                                .Add()
+                                    .Name().Value(ToString(EYtSettingType::PruneUnusedColumns), TNodeFlags::Default).Build()
+                                .Build()
+                            .Build()
+                        .Build()
                         .Done().Ptr();
                 } else if (content.Raw()->IsCallable({TCoSort::CallableName(), TCoTopSort::CallableName()}) && !content.Raw()->GetConstraint<TSortedConstraintNode>()) {
                     // For Sorts by non members lambdas do it on YT side because of aux columns
                     // Before: YtWrite -> Sort/TopSort -> ...
                     // After: YtWrite -> Sort/TopSort -> YtMaterialize -> ...
-                    auto materialize = Build<TYtMaterialize>(ctx, content.Pos())
-                        .World(materializeWorld)
-                        .DataSink(maybeWrite.Cast().DataSink())
-                        .Input(content.Cast<TCoInputBase>().Input())
-                        .Settings().Build()
-                        .Done();
-                    newContent = ctx.ChangeChild(content.Ref(), TCoInputBase::idx_Input, materialize.Ptr());
+                    TExprNode::TPtr materialize = Build<TCoRight>(ctx, content.Pos())
+                        .Input<TYtMaterialize>()
+                            .World(materializeWorld)
+                            .DataSink(maybeWrite.Cast().DataSink())
+                            .Input(content.Cast<TCoInputBase>().Input())
+                            .Settings()
+                                .Add()
+                                    .Name().Value(ToString(EYtSettingType::Transparent), TNodeFlags::Default).Build()
+                                .Build()
+                                .Add()
+                                    .Name().Value(ToString(EYtSettingType::PruneUnusedColumns), TNodeFlags::Default).Build()
+                                .Build()
+                            .Build()
+                        .Build()
+                        .Done().Ptr();
+                    newContent = ctx.ChangeChild(content.Ref(), TCoInputBase::idx_Input, std::move(materialize));
                 } else {
                     // Materialize dq graph to yt table before YtWrite:
                     // Before: YtWrite -> Some callables ...
                     // After: YtWrite -> YtMaterialize -> Some callables ...
-                    newContent = Build<TYtMaterialize>(ctx, content.Pos())
-                        .World(materializeWorld)
-                        .DataSink(maybeWrite.Cast().DataSink())
-                        .Input(content)
-                        .Settings().Build()
+                    newContent = Build<TCoRight>(ctx, content.Pos())
+                        .Input<TYtMaterialize>()
+                            .World(materializeWorld)
+                            .DataSink(maybeWrite.Cast().DataSink())
+                            .Input(content)
+                            .Settings()
+                                .Add()
+                                    .Name().Value(ToString(EYtSettingType::Transparent), TNodeFlags::Default).Build()
+                                .Build()
+                                .Add()
+                                    .Name().Value(ToString(EYtSettingType::PruneUnusedColumns), TNodeFlags::Default).Build()
+                                .Build()
+                            .Build()
+                        .Build()
                         .Done().Ptr();
                 }
                 auto constraintSet = content.Raw()->GetConstraintSet();
@@ -836,6 +904,25 @@ public:
             }
             return true;
         }
+        if (auto maybeMaterialize = TMaybeNode<TYtMaterialize>(&node)) {
+            auto cluster = TString{maybeMaterialize.Cast().DataSink().Cluster().Value()};
+
+            if (!ytState->Configuration->_EnableDq.Get(cluster).GetOrElse(true)) {
+                AddInfo(ctx, TStringBuilder() << "disabled for cluster " << cluster, false);
+                return false;
+            }
+
+            const auto contentRaw = maybeMaterialize.Cast().Input().Raw();
+            if (contentRaw->IsCallable({TCoSort::CallableName(), TCoTopSort::CallableName(), TCoAssumeSorted::CallableName()})
+                || contentRaw->GetConstraint<TSortedConstraintNode>()
+                || contentRaw->GetConstraint<TDistinctConstraintNode>()
+                || contentRaw->GetConstraint<TUniqueConstraintNode>()) {
+                AddInfo(ctx, "unsupported materialize of sorted/unique data", false);
+                return false;
+            }
+
+            return true;
+        }
 
         return Nothing();
     }
@@ -882,9 +969,10 @@ public:
         YQL_ENSURE(server, "YtDqWideWrite: server parameter is expected");
         YQL_ENSURE(tx, "YtDqWideWrite: tx parameter is expected");
 
-        auto param = NYT::NodeToYsonString(NYT::TNode()("root_tx", tx)("server", server)("token", token));
-        params["yt.write"] = param;
-        YQL_CLOG(INFO, ProviderYt) << "DQ annotate: adding yt.write=" << param;
+        auto param = NYT::TNode()("root_tx", tx)("server", server)("token", token);
+        auto serialized = NYT::NodeToYsonString(param);
+        params["yt.write"] = serialized;
+        YQL_CLOG(INFO, ProviderYt) << "DQ annotate: adding yt.write=" << serialized;
     }
 
     bool PrepareFullResultTableParams(const TExprNode& root, TExprContext& ctx, THashMap<TString, TString>& params, THashMap<TString, TString>& secureParams, const TMaybe<TColumnOrder>& order) override {
@@ -907,6 +995,8 @@ public:
             }
             return true;
         });
+        // Provider-wide configuration does not identify a cluster for the result table.
+        usedClusters.erase(NCommon::ALL_CLUSTERS);
 
         auto ytState = State_.lock();
         YQL_ENSURE(ytState);
@@ -921,16 +1011,24 @@ public:
         const auto type = GetSequenceItemType(input->Pos(), input->GetTypeAnn(), false, ctx);
 
         YQL_ENSURE(type);
-        TYtOutTableInfo outTableInfo(type->Cast<TStructExprType>(), ytState->Configuration->UseNativeYtTypes.Get().GetOrElse(DEFAULT_USE_NATIVE_YT_TYPES) ? NTCF_ALL : NTCF_NONE, order);
+        TYtOutTableInfo outTableInfo(type->Cast<TStructExprType>(), GetNativeYtTypeCompatibility(cluster, *ytState->Configuration), order);
 
+        const auto config = ytState->Configuration->GetSettingsForNode(resOrPull.Origin().Ref());
         const auto res = ytState->Gateway->PrepareFullResultTable(
             IYtGateway::TFullResultTableOptions(ytState->SessionId)
                 .Cluster(cluster)
-                .Config(ytState->Configuration->GetSettingsForNode(resOrPull.Origin().Ref()))
+                .Config(config)
                 .OutTable(outTableInfo)
         );
+        if (!res.Success()) {
+            YQL_CLOG(WARN, ProviderYt) << "Failed to prepare full result table: " << res.Issues().ToString();
+            return false;
+        }
 
         auto param = NYT::TNode()("cluster", cluster)("server", res.Server)("path", res.Path)("refName", res.RefName)("codecSpec", res.CodecSpec)("tableAttrs", res.TableAttrs);
+        if (const auto useRpcWriter = config->UseRPCWriterInDQ.Get(cluster)) {
+            param("writer_options", NDqs::SerializeDqWriterOptions(*useRpcWriter));
+        }
         if (res.RootTransactionId) {
             param("root_tx", *res.RootTransactionId);
             if (res.ExternalTransactionId) {

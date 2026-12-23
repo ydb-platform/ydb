@@ -2,16 +2,20 @@ GTEST()
 
 IF (OS_LINUX AND SANITIZER_TYPE != "memory")
 
+REQUIREMENTS(cpu:6)
+
 IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
-    TAG(ya:fat)
+    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 ELSE()
     SIZE(MEDIUM)
 ENDIF()
 
 SRCS(
     port_manager.cpp
-    rdma_xdc_ut.cpp    
+    rdma_send_receive_ut.cpp
+    rdma_xdc_ut.cpp
+    sync_actor_ut.cpp
 )
 
 PEERDIR(

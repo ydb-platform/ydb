@@ -76,7 +76,7 @@ public:
             actors.push_back(actorId);
         }
         for (const TActorId& actor : actors) {
-            ctx.Send(actor, new TEvents::TEvBootstrap);
+            ctx.Send(actor, NActors::NewEvent<TEvents::TEvBootstrap>());
         }
         Become(&TBasicTest::StateFunc);
     }
@@ -95,7 +95,7 @@ public:
     }
 
     void Finish(const TActorContext& ctx) {
-        LOG_NOTICE(ctx, NActorsServices::TEST, "TBasicTest::Finish called");
+        YDB_LOG_NOTICE_CTX_COMP(ctx, NActorsServices::TEST, "TBasicTest::Finish called");
         Die(ctx);
         Y_ABORT_UNLESS(StopEvent);
         StopEvent->Signal();

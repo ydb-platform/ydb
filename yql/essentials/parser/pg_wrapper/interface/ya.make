@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     codec.h
@@ -9,12 +9,14 @@ SRCS(
     interface.cpp
     pack.h
     parser.h
-    type_desc.h
+    in_range.h
+    sign.h
     utils.h
 )
 
 PEERDIR(
     util
+    yql/essentials/parser/pg_wrapper/interface/type_desc
     yql/essentials/ast
     yql/essentials/public/udf
     yql/essentials/public/udf/arrow
@@ -23,6 +25,14 @@ PEERDIR(
     yql/essentials/providers/common/codec/yt_arrow_converter_interface
 )
 
-YQL_LAST_ABI_VERSION()
+
+PEERDIR_FROM_POLICY(
+    ALLOW
+    statbox/qb4/py_libs/testing/update_sample/schema_helper_impl
+)
 
 END()
+
+RECURSE(
+    type_desc
+)

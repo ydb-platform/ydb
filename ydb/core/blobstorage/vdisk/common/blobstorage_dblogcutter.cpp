@@ -10,6 +10,8 @@
 
 #include <library/cpp/monlib/service/pages/templates.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_LOGCUTTER
+
 namespace NKikimr {
 
     ////////////////////////////////////////////////////////////////////////////
@@ -51,13 +53,16 @@ namespace NKikimr {
         }
 
         void ScheduleActivity(const TActorContext &ctx, const TDuration &timeout) {
-            ctx.Schedule(timeout, new TEvents::TEvWakeup(), nullptr);
+            ctx.Schedule(timeout, NActors::NewEvent<TEvents::TEvWakeup>(), nullptr);
         }
 
         void Handle(NPDisk::TEvLogResult::TPtr &ev, const TActorContext &ctx) {
             CHECK_PDISK_RESPONSE(LogCutterCtx.VCtx, ev, ctx);
 
             WriteInProgress = false;
+            if (LogCutterCtx.NotifyId) {
+                ctx.Send(LogCutterCtx.NotifyId, NActors::NewEvent<TEvRecoveryLogCutDone>(FirstLsnToKeepLastWritten));
+            }
             Process(ctx);
         }
 
@@ -66,19 +71,12 @@ namespace NKikimr {
 
             auto update = [&](ui64 &target, TInstant &time, const char *name) {
                 if (msg->LastKeepLsn < target) {
-                    LOG_CRIT(ctx, NKikimrServices::BS_LOGCUTTER,
-                             VDISKP(LogCutterCtx.VCtx->VDiskLogPrefix,
-                                "Log rollback component# %s current# %" PRIu64
-                                " new# %" PRIu64, name, target, msg->LastKeepLsn));
+                    YDB_LOG_CRIT_CTX(ctx, VDISKP(LogCutterCtx.VCtx->VDiskLogPrefix, "Log rollback component# %s current# %" PRIu64 " new# %" PRIu64, name, target, msg->LastKeepLsn));
                 } else {
                     target = msg->LastKeepLsn;
                     time = msg->GenerationTime;
 
-                    LOG_DEBUG(ctx, NKikimrServices::BS_LOGCUTTER,
-                            VDISKP(LogCutterCtx.VCtx->VDiskLogPrefix,
-                                "UPDATED: Component# %s Hull# %" PRIu64 " SyncLog# %" PRIu64
-                                " Syncer# %" PRIu64 " Huge# %" PRIu64 " Db# LogoBlobs Db# Barriers Db# Blocks",
-                                name, HullLsnToKeep, SyncLogLsnToKeep, SyncerLsnToKeep, HugeKeeperLsnToKeep));
+                    YDB_LOG_DEBUG_CTX(ctx, VDISKP(LogCutterCtx.VCtx->VDiskLogPrefix, "UPDATED: Component# %s Hull# %" PRIu64 " SyncLog# %" PRIu64 " Syncer# %" PRIu64 " Huge# %" PRIu64 " Db# LogoBlobs Db# Barriers Db# Blocks", name, HullLsnToKeep, SyncLogLsnToKeep, SyncerLsnToKeep, HugeKeeperLsnToKeep));
                 }
             };
 
@@ -128,7 +126,7 @@ namespace NKikimr {
             ui64 curLsn = Min(HullLsnToKeep, SyncLogLsnToKeep, SyncerLsnToKeep,
                 HugeKeeperLsnToKeep, ScrubLsnToKeep, ChunkKeeperLsnToKeep);
 
-            if (AppData(ctx)->FeatureFlags.GetEnableTinyDisks()) {
+            if (LogCutterCtx.WriteMetadata) {
                 curLsn = Min(curLsn, MetadataLsnToKeep);
             }
 
@@ -148,16 +146,14 @@ namespace NKikimr {
                 TLsnSeg seg = LogCutterCtx.LsnMngr->AllocLsnForLocalUse();
                 ui8 signature = TLogSignature::SignatureHullCutLog;
                 ctx.Send(LogCutterCtx.LoggerId,
-                    new NPDisk::TEvLog(LogCutterCtx.PDiskCtx->Dsk->Owner,
-                        LogCutterCtx.PDiskCtx->Dsk->OwnerRound, signature, commitRec, TRcBuf(), seg, nullptr));
+                    NActors::NewEvent<NPDisk::TEvLog>(LogCutterCtx.PDiskCtx->Dsk->Owner,
+                        LogCutterCtx.PDiskCtx->Dsk->OwnerRound, signature, commitRec, TRcBuf(), seg, nullptr,
+                        TWriteSource::LogCutterCutLog,
+                        NPDisk::TEvLog::TCallback()));
                 WriteInProgress = true;
                 FirstLsnToKeepLastWritten = curLsn;
 
-                LOG_DEBUG(ctx, NKikimrServices::BS_LOGCUTTER,
-                        VDISKP(LogCutterCtx.VCtx->VDiskLogPrefix,
-                            "CUT: Lsn# %" PRIu64 " Hull# %" PRIu64 " SyncLog# %" PRIu64
-                            " Syncer# %" PRIu64 " Huge# %" PRIu64 " Db# LogoBlobs Db# Barriers Db# Blocks",
-                            curLsn, HullLsnToKeep, SyncLogLsnToKeep, SyncerLsnToKeep, HugeKeeperLsnToKeep));
+                YDB_LOG_DEBUG_CTX(ctx, VDISKP(LogCutterCtx.VCtx->VDiskLogPrefix, "CUT: Lsn# %" PRIu64 " Hull# %" PRIu64 " SyncLog# %" PRIu64 " Syncer# %" PRIu64 " Huge# %" PRIu64 " Db# LogoBlobs Db# Barriers Db# Blocks", curLsn, HullLsnToKeep, SyncLogLsnToKeep, SyncerLsnToKeep, HugeKeeperLsnToKeep));
             }
         }
 
@@ -193,7 +189,7 @@ namespace NKikimr {
             }
             str << "\n";
 
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), TDbMon::LogCutterId));
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), TDbMon::LogCutterId));
         }
 
         void HandlePoison(TEvents::TEvPoisonPill::TPtr &ev, const TActorContext &ctx) {

@@ -11,6 +11,10 @@
 namespace NKikimr {
 namespace NSysView {
 
+NKikimrSchemeOp::TPathDescription DescribePath(TTestActorRuntime& runtime, TString&& path);
+
+NYdb::NQuery::TExecuteQueryResult ExecuteQuery(NYdb::NQuery::TSession& session, const std::string& query);
+
 NKikimrSubDomains::TSubDomainSettings GetSubDomainDeclareSettings(
     const TString &name, const TStoragePools &pools = {});
 
@@ -23,12 +27,20 @@ struct TTestEnvSettings {
     bool EnableSVP = false;
     bool EnableForceFollowers = false;
     bool ShowCreateTable = false;
+    bool EnablePgCompatibility = false;
     bool AlterObjectEnabled = false;
     bool EnableSparsedColumns = false;
+    bool EnableCsDefaultValues = false;
     bool EnableOlapCompression = false;
     bool EnableTableCacheModes = false;
     bool EnableFulltextIndex = false;
-    TMaybe<bool> EnableRealSystemViewPaths;
+    bool EnableSuperLemmer = false;
+    bool EnableCsDictionaryEncoding = false;
+    bool EnableLocalBloomFilterIndex = false;
+    bool EnableLocalBloomNgramFilterIndex = false;
+    bool EnableLocalIndexAsSchemeObject = false;
+    bool EnableLocalMinMaxIndex = false;
+    bool EnableDetailedMetrics = false;
     NKikimrProto::TAuthConfig AuthConfig = {};
     TMaybe<ui32> DataShardStatsReportIntervalSeconds;
     NKikimrConfig::TTableServiceConfig TableServiceConfig;

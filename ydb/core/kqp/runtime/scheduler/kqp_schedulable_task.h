@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "fwd.h"
 
 #include <ydb/library/actors/core/actorid.h>
@@ -14,28 +16,31 @@ struct TSchedulableTask : public std::enable_shared_from_this<TSchedulableTask> 
     ~TSchedulableTask();
 
     void RegisterForResume(const NActors::TActorId& actorId);
-    void Resume();
+    void RegisterForResume(std::function<void()> resume);
+    bool TryResume();
 
     using TResumeEventType = NActors::TEvents::TEvWakeup;
-    static inline bool IsResumeEvent(const TResumeEventType::TPtr& ev) {
+    static bool IsResumeEvent(const TResumeEventType::TPtr& ev) {
         return ev->Get()->Tag == TAG_WAKEUP_RESUME;
     }
-    static inline auto GetResumeEvent() {
+    static auto GetResumeEvent() {
         return std::make_unique<TResumeEventType>(TAG_WAKEUP_RESUME);
     }
 
+    enum EUsageType {
+        CPU_DEFAULT,
+        CPU_RESUMED,
+        READ_DEFAULT,
+    };
+
     bool TryIncreaseUsage();
     void IncreaseUsage();
-    void DecreaseUsage(const TDuration& burstUsage, bool forcedResume);
+    void DecreaseUsage(TDuration burstUsage, EUsageType usageType);
 
     // Returns parent pool's 'fair-share' minus 'usage'
     size_t GetSpareUsage() const;
 
-    // Account extra usage which doesn't affect scheduling
-    void IncreaseExtraUsage();
-    void DecreaseExtraUsage(const TDuration& burstUsage);
-
-    void IncreaseBurstThrottle(const TDuration& burstThrottle);
+    void IncreaseBurstThrottle(TDuration burstThrottle);
     void IncreaseThrottle();
     void DecreaseThrottle();
 
@@ -46,6 +51,7 @@ private:
 
     std::optional<TSchedulableTaskList::iterator> Iterator; // TODO: improve iterator to not allow access to adjacent values in list.
     NActors::TActorId ActorId;
+    std::function<void()> ResumeCallback;
 };
 
 } // namespace NKikimr::NKqp::NScheduler

@@ -1,5 +1,8 @@
 #include "csv_arrow.h"
 
+#include <ydb/public/lib/scheme_types/scheme_type_id.h>
+#include <yql/essentials/types/uuid/uuid.h>
+
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_primitive.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_binary.h>
@@ -7,7 +10,14 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/util/value_parsing.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/api.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
+
+#include <util/string/builder.h>
 #include <util/string/join.h>
+#include <util/system/compiler.h>
+
+#include <array>
+#include <cstdint>
+#include <utility>
 
 
 namespace NKikimr::NFormats {
@@ -15,30 +25,35 @@ namespace NKikimr::NFormats {
 namespace {
 class TimestampIntParser: public arrow::TimestampParser {
 public:
-    TimestampIntParser() {}
-
     bool operator()(const char* s, size_t length, arrow::TimeUnit::type out_unit,
         int64_t* out) const override {
         int64_t unitsCount;
         if (!TryFromString(TString(s, length), unitsCount)) {
             return false;
         }
-        *out = unitsCount;
+        int64_t scale = 1;
         switch (out_unit) {
             case arrow::TimeUnit::NANO:
-                *out *= 1000000000;
+                scale = 1000000000;
                 break;
             case arrow::TimeUnit::MICRO:
-                *out *= 1000000;
+                scale = 1000000;
                 break;
             case arrow::TimeUnit::MILLI:
-                *out *= 1000;
+                scale = 1000;
                 break;
             case arrow::TimeUnit::SECOND:
-                *out *= 1;
                 break;
         }
+#if Y_HAS_BUILTIN(__builtin_mul_overflow)
+        return !__builtin_mul_overflow(unitsCount, scale, out);
+#else
+        if (unitsCount < INT64_MIN / scale || unitsCount > INT64_MAX / scale) {
+            return false;
+        }
+        *out = unitsCount * scale;
         return true;
+#endif
     }
 
     const char* kind() const override { return "ts_int"; }
@@ -60,7 +75,7 @@ TArrowCSV::TArrowCSV(const TColummns& columns, bool header, const std::set<std::
     ReadOptions.block_size = DEFAULT_BLOCK_SIZE;
     ReadOptions.use_threads = false;
     ReadOptions.autogenerate_column_names = false;
-    auto SetOptionsForColumns = [&](const auto& col) -> decltype(auto) {
+    auto SetOptionsForColumns = [&](const TColumnInfo& col) {
         if (col.Precision > 0) {
             ConvertOptions.column_types[col.Name] = arrow::decimal128(static_cast<int32_t>(col.Precision), static_cast<int32_t>(col.Scale));
         } else if (col.IsBool) {
@@ -68,8 +83,11 @@ TArrowCSV::TArrowCSV(const TColummns& columns, bool header, const std::set<std::
         } else {
             ConvertOptions.column_types[col.Name] = col.CsvArrowType;
         }
+        if (col.IsUuid) {
+            UuidColumns.insert(col.Name);
+        }
     };
-    
+
     if (header) {
         // !autogenerate + column_names.empty() => read from CSV
         ResultColumns.reserve(columns.size());
@@ -100,15 +118,22 @@ TArrowCSV::TArrowCSV(const TColummns& columns, bool header, const std::set<std::
 namespace {
 
     template<class TBuilder, class TOriginalArray>
-    std::shared_ptr<arrow::Array> ConvertArray(std::shared_ptr<arrow::ArrayData> data, ui64 dev) {
+    std::shared_ptr<arrow::Array> ConvertArray(std::shared_ptr<arrow::ArrayData> data, i64 divisor, int64_t& overflowRow) {
         auto originalArr = std::make_shared<TOriginalArray>(data);
         TBuilder aBuilder;
         Y_ABORT_UNLESS(aBuilder.Reserve(originalArr->length()).ok());
-        for (long i = 0; i < originalArr->length(); ++i) {
+        for (int64_t i = 0; i < originalArr->length(); ++i) {
             if (originalArr->IsNull(i)) {
                 Y_ABORT_UNLESS(aBuilder.AppendNull().ok());
             } else {
-                aBuilder.UnsafeAppend(originalArr->Value(i) / dev);
+                const i64 raw = originalArr->Value(i);
+                // A partial day before the epoch belongs to the preceding UTC date.
+                const i64 value = raw / divisor - (raw % divisor < 0);
+                if (!std::in_range<typename TBuilder::value_type>(value)) {
+                    overflowRow = i;
+                    return {};
+                }
+                aBuilder.UnsafeAppend(value);
             }
         }
         auto res = aBuilder.Finish();
@@ -116,9 +141,34 @@ namespace {
         return *res;
     }
 
+    std::shared_ptr<arrow::Array> ConvertUuidFromString(const std::shared_ptr<arrow::FixedSizeBinaryType>& type, const std::shared_ptr<arrow::ArrayData>& data, TString& errString) {
+        auto originalArr = std::make_shared<arrow::StringArray>(data);
+        arrow::FixedSizeBinaryBuilder builder(type, arrow::default_memory_pool());
+        Y_ABORT_UNLESS(builder.Reserve(originalArr->length()).ok());
+        for (int64_t i = 0; i < originalArr->length(); ++i) {
+            if (originalArr->IsNull(i)) {
+                Y_ABORT_UNLESS(builder.AppendNull().ok());
+                continue;
+            }
+
+            const auto value = originalArr->GetView(i);
+            std::array<ui16, 8> uuid;
+            if (!NKikimr::NUuid::ParseUuidToArray(value, uuid.data(), value.size() == 32)) {
+                errString = TStringBuilder() << "Failed to convert string '"
+                    << TStringBuf(value.data(), value.size()) << "' to Uuid";
+                return nullptr;
+            }
+            builder.UnsafeAppend(reinterpret_cast<const char*>(uuid.data()));
+        }
+
+        std::shared_ptr<arrow::Array> result;
+        Y_ABORT_UNLESS(builder.Finish(&result).ok());
+        return result;
+    }
+
 }
 
-std::shared_ptr<arrow::RecordBatch> TArrowCSV::ConvertColumnTypes(std::shared_ptr<arrow::RecordBatch> parsedBatch) const {
+std::shared_ptr<arrow::RecordBatch> TArrowCSV::ConvertColumnTypes(std::shared_ptr<arrow::RecordBatch> parsedBatch, TString& errString) const {
     if (!parsedBatch) {
         return nullptr;
     }
@@ -146,20 +196,27 @@ std::shared_ptr<arrow::RecordBatch> TArrowCSV::ConvertColumnTypes(std::shared_pt
         if (fArr->type()->Equals(originalType)) {
             resultColumns.emplace_back(fArr);
         } else if (fArr->type()->id() == arrow::TimestampType::type_id) {
-            resultColumns.emplace_back([originalType, fArr]() {
+            int64_t overflowRow = 0;
+            auto converted = [&]() {
                 switch (originalType->id()) {
                 case arrow::UInt16Type::type_id: // Date
-                    return ConvertArray<arrow::UInt16Builder, arrow::TimestampArray>(fArr->data(), 86400);
+                    return ConvertArray<arrow::UInt16Builder, arrow::TimestampArray>(fArr->data(), 86400, overflowRow);
                 case arrow::UInt32Type::type_id: // Datetime
-                    return ConvertArray<arrow::UInt32Builder, arrow::TimestampArray>(fArr->data(), 1);
+                    return ConvertArray<arrow::UInt32Builder, arrow::TimestampArray>(fArr->data(), 1, overflowRow);
                 case arrow::Int32Type::type_id: // Date32
-                    return ConvertArray<arrow::Int32Builder, arrow::TimestampArray>(fArr->data(), 86400);
+                    return ConvertArray<arrow::Int32Builder, arrow::TimestampArray>(fArr->data(), 86400, overflowRow);
                 case arrow::Int64Type::type_id:// Datetime64, Timestamp64
-                    return ConvertArray<arrow::Int64Builder, arrow::TimestampArray>(fArr->data(), 1);
+                    return ConvertArray<arrow::Int64Builder, arrow::TimestampArray>(fArr->data(), 1, overflowRow);
                 default:
                     Y_ABORT_UNLESS(false);
                 }
-            }());
+            }();
+            if (!converted) {
+                errString = TStringBuilder() << ErrorPrefix() << "Temporal value out of range in column "
+                    << f->name() << " at row " << overflowRow;
+                return {};
+            }
+            resultColumns.emplace_back(std::move(converted));
         } else if (fArr->type()->id() == arrow::BooleanType::type_id && originalType->id() == arrow::UInt8Type::type_id) {
             auto boolArray = std::static_pointer_cast<arrow::BooleanArray>(fArr);
             arrow::UInt8Builder builder;
@@ -186,6 +243,19 @@ std::shared_ptr<arrow::RecordBatch> TArrowCSV::ConvertColumnTypes(std::shared_pt
                 decData->offset
             );
             resultColumns.emplace_back(arrow::MakeArray(viewData));
+        } else if (fArr->type()->id() == arrow::StringType::type_id && originalType->id() == arrow::FixedSizeBinaryType::type_id && UuidColumns.contains(f->name())) {
+            auto fixedSizeBinaryType = std::static_pointer_cast<arrow::FixedSizeBinaryType>(originalType);
+            Y_ABORT_UNLESS(fixedSizeBinaryType->byte_width() == NScheme::FSB_SIZE);
+            const auto& strData = fArr->data();
+            auto out = ConvertUuidFromString(fixedSizeBinaryType, strData, errString);
+            if (!out) {
+                return nullptr;
+            }
+            resultColumns.emplace_back(out);
+        } else if (fArr->type()->id() == arrow::Int64Type::type_id && originalType->id() == arrow::DurationType::type_id) { 
+            auto newData = fArr->data()->Copy();
+            newData->type = originalType;
+            resultColumns.emplace_back(arrow::MakeArray(newData));
         } else {
             Y_ABORT_UNLESS(false);
         }
@@ -242,7 +312,7 @@ std::shared_ptr<arrow::RecordBatch> TArrowCSV::ReadNext(const TString& csv, TStr
         }
     }
 
-    std::shared_ptr<arrow::RecordBatch> batch = ConvertColumnTypes(batchParsed);
+    std::shared_ptr<arrow::RecordBatch> batch = ConvertColumnTypes(batchParsed, errString);
     if (batch && !batch->Validate().ok()) {
         errString = ErrorPrefix() + batch->Validate().ToString();
         return {};

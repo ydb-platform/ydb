@@ -2,6 +2,8 @@
 
 #include <yt/yt/core/concurrency/fls.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+
 #include <yt/yt/core/ytree/fluent.h>
 
 namespace NYT::NRpc {
@@ -15,6 +17,14 @@ TAuthenticationIdentity::TAuthenticationIdentity(const std::string& user, const 
     : User(user)
     , UserTag(userTag)
 { }
+
+void TAuthenticationIdentity::RegisterMetadata(auto&& registrar)
+{
+    PHOENIX_REGISTER_FIELD(1, User);
+    PHOENIX_REGISTER_FIELD(2, UserTag);
+}
+
+PHOENIX_DEFINE_TYPE(TAuthenticationIdentity);
 
 void Serialize(const TAuthenticationIdentity& identity, IYsonConsumer* consumer)
 {
@@ -76,7 +86,7 @@ TCurrentAuthenticationIdentityGuard::TCurrentAuthenticationIdentityGuard()
 { }
 
 TCurrentAuthenticationIdentityGuard::TCurrentAuthenticationIdentityGuard(
-    TCurrentAuthenticationIdentityGuard&& other)
+    TCurrentAuthenticationIdentityGuard&& other) noexcept
     : OldIdentity_(other.OldIdentity_)
 {
     other.OldIdentity_ = nullptr;
@@ -95,7 +105,7 @@ TCurrentAuthenticationIdentityGuard::~TCurrentAuthenticationIdentityGuard()
 }
 
 TCurrentAuthenticationIdentityGuard& TCurrentAuthenticationIdentityGuard::operator=(
-    TCurrentAuthenticationIdentityGuard&& other)
+    TCurrentAuthenticationIdentityGuard&& other) noexcept
 {
     Release();
     OldIdentity_ = other.OldIdentity_;
@@ -103,7 +113,7 @@ TCurrentAuthenticationIdentityGuard& TCurrentAuthenticationIdentityGuard::operat
     return *this;
 }
 
-void TCurrentAuthenticationIdentityGuard::Release()
+void TCurrentAuthenticationIdentityGuard::Release() noexcept
 {
     if (OldIdentity_) {
         *GetCurrentAuthenticationIdentityPtr() = OldIdentity_;

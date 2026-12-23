@@ -14,6 +14,7 @@ PEERDIR(
     library/cpp/getopt
     library/cpp/lfalloc/alloc_profiler
     ydb/core/blob_depot
+    ydb/library/testlib/common
     ydb/library/yql/providers/pq/gateway/dummy
     ydb/tests/tools/fqrun/src
     ydb/tests/tools/kqprun/runlib
@@ -27,6 +28,7 @@ PEERDIR(
     yql/essentials/udfs/common/digest
     yql/essentials/udfs/common/re2
     yql/essentials/udfs/common/string
+    ydb/core/formats/arrow/program/olap_kernels
     yql/essentials/udfs/common/yson2
     yql/essentials/udfs/common/json2
 )

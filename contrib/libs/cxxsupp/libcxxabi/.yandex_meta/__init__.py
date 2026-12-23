@@ -6,6 +6,7 @@ from devtools.yamaker.project import NixSourceProject
 
 EXCEPTION_ONLY_SRCS = ["src/cxa_exception.cpp", "src/cxa_personality.cpp"]
 NOEXCEPT_ONLY_SRCS = ["src/cxa_noexception.cpp"]
+RTTI_ONLY_SRCS = ["src/private_typeinfo.cpp"]
 
 
 def post_install(self):
@@ -64,6 +65,19 @@ def post_install(self):
             ),
         )
 
+        for src in RTTI_ONLY_SRCS:
+            libcxxabi.SRCS.remove(src)
+
+        libcxxabi.after(
+            "SRCS",
+            Switch(
+                {
+                    "NO_CXX_RTTI": Linkable(BUILD_ONLY_IF="NO_CXX_EXCEPTIONS"),
+                    "default": Linkable(SRCS=RTTI_ONLY_SRCS),
+                }
+            ),
+        )
+
         libcxxabi.after(
             "SRCS",
             """
@@ -100,6 +114,17 @@ def post_install(self):
                     -D_LIBCPP_SAFE_STATIC=
                     -D_LIBCXXABI_DTOR_FUNC=
                     -D__WASM_EXCEPTIONS__
+                )
+            ENDIF()
+            """,
+        )
+
+        libcxxabi.after(
+            "SRCS",
+            """
+            IF (OS_ZEPHYR)
+                CFLAGS(
+                    -DLIBCXXABI_BAREMETAL
                 )
             ENDIF()
             """,

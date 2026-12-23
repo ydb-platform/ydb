@@ -2,11 +2,13 @@
 
 JDBC-драйвер для {{ ydb-short-name }} поддерживает следующие конфигурационные свойства, которые можно указать в [JDBC URL](#jdbc-url) или передать через дополнительные свойства:
 
-* `saFile` — ключ сервисной учётной записи (Service Account Key). Значением свойства может быть содержимое ключа или путь к файлу с ключом. {#saFile}
+* `saKeyFile` — путь к файлу с ключом сервисной учётной записи (Service Account Key). {#saKeyFile}
 
 * `iamEndpoint` — IAM-эндпойнт для аутентификации с помощью ключа сервисной учётной записи (Service Account Key).
 
-* `token` — токен для аутентификации. Значением свойства может быть содержимое токена или путь к файлу с токеном. {#token}
+* `token` — токен для аутентификации. {#token}
+
+* `tokenFile` — путь к файлу с токеном для аутентификации. {#tokenFile}
 
 * `useMetadata` — использование режима аутентификации **Metadata**. Возможные значения: {#metadata}
 
@@ -19,30 +21,19 @@ JDBC-драйвер для {{ ydb-short-name }} поддерживает сле�
 
 * `localDatacenter` — название локального датацентра, в котором выполняется приложение.
 
-* `secureConnection` — использование TLS. Возможные значения:
-
-    - `true` — принудительно использовать TLS;
-    - `false` — не использовать TLS.
-
-    Обычно безопасное соединение указывается с помощью протокола `grpcs://` в строке JDBC URL. Небезопасное соединение указывается с помощью протокола `grpc://`.
-
-* `secureConnectionCertificate` — сертификат CA для TLS-соединения. Значением свойства может быть содержимое сертификата или путь к файлу с сертификатом.
+* `secureConnectionCertificate` — путь к файлу с сертификатом CA для TLS-соединения.
 
 {% note info %}
 
-Ссылки на файлы в свойствах `saFile`, `token` или `secureConnectionCertificate` должны содержать префикс `file:`. Примеры:
+Значения свойства `saKeyFile`, `tokenFile` или `secureConnectionCertificate` могут быть как абсолютными от корня файловой системы, так и относительными от домашней директории пользователя. Примеры:
 
-* `saFile=file:~/mysakey1.json`
+* `saKeyFile=~/mysakey1.json`
 
-* `token=file:/opt/secret/token-file`
+* `tokenFile=/opt/secret/token-file`
 
-* `secureConnectionCertificate=file:/etc/ssl/cacert.cer`
+* `secureConnectionCertificate=/etc/ssl/cacert.cer`
 
 {% endnote %}
-
-## Использование режима QueryService
-
-По умолчанию JDBC-драйвер для {{ ydb-short-name }} использует старый API для обработки запросов, обеспечивая совместимость с предыдущими версиями {{ ydb-short-name }}. Однако у этого API есть [дополнительные ограничения](../../../concepts/limits-ydb.md#query). Чтобы отключить это поведение и использовать новый API QueryService, укажите свойство `useQueryService=true` в строке JDBC URL.
 
 ## Примеры JDBC URL {#jdbc-url}
 

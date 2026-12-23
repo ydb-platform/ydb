@@ -13,8 +13,10 @@ PY3TEST()
         test_overloads.py
         zip_bomb.py
         test_create.py
+        test_cut_history.py
         test_delete.py
         test_insert.py
+        test_primary_key_ordering.py
         test_replace.py
         test_select.py
         test_update.py
@@ -23,9 +25,10 @@ PY3TEST()
     FORK_SUBTESTS()
     SPLIT_FACTOR(150)
 
-    IF (SANITIZER_TYPE OR WITH_VALGRIND)
+    REQUIREMENTS(cpu:1)
+    IF (SANITIZER_TYPE)
         SIZE(LARGE)
-        TAG(ya:fat)
+        INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
     ELSE()
         SIZE(MEDIUM)
     ENDIF()
@@ -35,6 +38,8 @@ PY3TEST()
         )
 
     PEERDIR(
+        contrib/python/parameterized
+        library/python/retry
         ydb/tests/library
         ydb/tests/library/test_meta
         ydb/tests/olap/common
@@ -50,6 +55,7 @@ RECURSE(
     large
     lib
     load
+    min_max_index
     oom
     s3_import
     scenario

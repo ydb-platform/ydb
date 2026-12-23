@@ -4114,6 +4114,62 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(TestHashZeroArgFilters, BlockJoin) {
+        enum class EFilterSlot { Left, Right, Common };
+        const TVector<std::optional<bool>> verdicts = {true, false, std::nullopt};
+        for (const auto slot : {EFilterSlot::Left, EFilterSlot::Right, EFilterSlot::Common}) {
+            for (const auto buildSide : {EBuildSide::Right, EBuildSide::Left}) {
+                for (const auto verdict : verdicts) {
+                    TJoinTestData td;
+                    auto* setup = td.Setup.get();
+                    AsKeylessJoin(td, EJoinKind::Full);
+                    td.JoinSettings.BuildSide = buildSide;
+                    td.Renames = {};
+                    td.Left = MakeZeroWidthRows(*setup, 2);
+                    td.Right = MakeZeroWidthRows(*setup, 3);
+                    td.Result = MakeZeroWidthRows(*setup, verdict.value_or(false) ? 6 : 5);
+                    auto makeConst = [setup, verdict]() -> TRuntimeNode {
+                        auto& pb = setup->GetDqProgramBuilder();
+                        if (!verdict) {
+                            return pb.NewEmptyOptional(pb.NewOptionalType(pb.NewDataType(NUdf::EDataSlot::Bool)));
+                        }
+                        return pb.NewDataLiteral<bool>(*verdict);
+                    };
+                    if (slot == EFilterSlot::Left) {
+                        td.LeftFilter = [makeConst](TRuntimeNode::TList) { return makeConst(); };
+                    } else if (slot == EFilterSlot::Right) {
+                        td.RightFilter = [makeConst](TRuntimeNode::TList) { return makeConst(); };
+                    } else {
+                        td.CommonFilter = [makeConst](TRuntimeNode::TList, TRuntimeNode::TList) { return makeConst(); };
+                    }
+                    Test(std::move(td), BlockJoin);
+                }
+            }
+        }
+        for (const auto verdict : verdicts) {
+            TJoinTestData td;
+            auto* setup = td.Setup.get();
+            AsKeylessJoin(td, EJoinKind::Full);
+            td.JoinSettings.BuildSide = EBuildSide::Right;
+            td.Renames = {{0, EJoinSide::kRight}};
+            td.Left = MakeZeroWidthRows(*setup, 2);
+            td.Right = ConvertVectorsToTuples(*setup, TVector<ui64>{1, 2, 3});
+            if (verdict.value_or(false)) {
+                td.Result = ConvertVectorsToTuples(*setup, TVector<std::optional<ui64>>{1, 1, 2, 2, 3, 3});
+            } else {
+                td.Result = ConvertVectorsToTuples(*setup, TVector<std::optional<ui64>>{std::nullopt, std::nullopt, 1, 2, 3});
+            }
+            td.LeftFilter = [setup, verdict](TRuntimeNode::TList) -> TRuntimeNode {
+                auto& pb = setup->GetDqProgramBuilder();
+                if (!verdict) {
+                    return pb.NewEmptyOptional(pb.NewOptionalType(pb.NewDataType(NUdf::EDataSlot::Bool)));
+                }
+                return pb.NewDataLiteral<bool>(*verdict);
+            };
+            Test(std::move(td), BlockJoin);
+        }
+    }
+
     // Y_UNIT_TEST_TWIN(TestRightKind, BlockJoin) {
     //     Test(RightJoinTestData(), BlockJoin);
     // }

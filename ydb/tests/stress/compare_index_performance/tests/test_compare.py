@@ -708,6 +708,9 @@ class TestCompareIndexPerformance:
         main_values = []
         current_values = []
 
+        hnsw = self.index_type.lower() == "hnsw"
+        required_feature_flags = ("enable_hnsw_index",) if hnsw else ()
+
         vector_index_args = []
         if self.index_type:
             vector_index_args += ["--index-type", self.index_type]
@@ -748,10 +751,12 @@ class TestCompareIndexPerformance:
 
                 collect_value(main_values, self._run_one(
                     self.ref, baseline_ydbd, self.baseline_tsc, self.main_config,
-                    s3_baseline_workload, f"vector_main_{i}.log", f"vector_main_{i}.svg"))
+                    s3_baseline_workload, f"vector_main_{i}.log", f"vector_main_{i}.svg",
+                    required_feature_flags=required_feature_flags))
                 collect_value(current_values, self._run_one(
                     "current", current_ydbd, self.current_tsc, self.current_config,
-                    s3_current_workload, f"vector_current_{i}.log", f"vector_current_{i}.svg"))
+                    s3_current_workload, f"vector_current_{i}.log", f"vector_current_{i}.svg",
+                    required_feature_flags=required_feature_flags))
                 if self.flamegraph:
                     self._flamegraph_diff("vector", i)
         else:
@@ -780,14 +785,17 @@ class TestCompareIndexPerformance:
 
                 collect_value(main_values, self._run_one(
                     self.ref, baseline_ydbd, self.baseline_tsc, self.main_config,
-                    baseline_workload, f"vector_main_{i}.log", f"vector_main_{i}.svg"))
+                    baseline_workload, f"vector_main_{i}.log", f"vector_main_{i}.svg",
+                    required_feature_flags=required_feature_flags))
                 collect_value(current_values, self._run_one(
                     "current", current_ydbd, self.current_tsc, self.current_config,
-                    current_workload, f"vector_current_{i}.log", f"vector_current_{i}.svg"))
+                    current_workload, f"vector_current_{i}.log", f"vector_current_{i}.svg",
+                    required_feature_flags=required_feature_flags))
                 if self.flamegraph:
                     self._flamegraph_diff("vector", i)
 
-        self._report("vector", "vector select", self._summarize(main_values, current_values))
+        workload_name = "vector select (HNSW)" if hnsw else "vector select"
+        self._report("vector", workload_name, self._summarize(main_values, current_values))
 
     def test_fulltext(self):
         if self.workload != "fulltext":

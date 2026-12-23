@@ -30,7 +30,7 @@ public:
     void ConfigureIndexOpts(NLastGetopt::TOpts& opts);
 
     TVector<TString> GetColumns() const;
-    TString GetDistanceDDL() const;
+    TString GetBuildIndexQuery() const;
 
     NVector::TTableOpts TableOpts;
     NVector::TTablePartitioningOpts TablePartitioningOpts;
@@ -58,6 +58,7 @@ public:
     TString Distance;
     size_t KmeansTreeLevels = 0;
     size_t KmeansTreeClusters = 0;
+    std::optional<ui64> HnswMinRows;
     size_t Targets = 0;
     size_t VectorInitCount = 0;
     size_t KmeansTreeSearchClusters = 0;

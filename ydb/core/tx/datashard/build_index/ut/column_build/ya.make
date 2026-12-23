@@ -20,6 +20,9 @@ PEERDIR(
 
 YQL_LAST_ABI_VERSION()
 
-SRCS(ut_column_build_scan.cpp)
+SRCS(
+    ut_column_build_scan.cpp
+    ut_column_build_upload.cpp
+)
 
 END()

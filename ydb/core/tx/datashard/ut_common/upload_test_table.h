@@ -1,6 +1,5 @@
 #pragma once
 
-#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard_ut_common_kqp.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
@@ -9,6 +8,7 @@
 
 #include <util/generic/map.h>
 
+#include <functional>
 #include <optional>
 
 namespace NKikimr::NDataShard::NTest {
@@ -16,21 +16,16 @@ namespace NKikimr::NDataShard::NTest {
 using namespace Tests;
 using TWrite = NKikimrDataEvents::TEvWrite;
 
-class TColumnBuildTest {
+class TUploadTestTable {
 protected:
     static constexpr ui32 KeyColumn = 1;
     static constexpr ui32 ValueColumn = 2;
 
 public:
-    static constexpr ui64 BuildId = 42;
     using TRows = TMap<ui32, std::optional<ui32>>;
 
-    explicit TColumnBuildTest(ui32 shardCount = 1)
-        : TColumnBuildTest(TShardedTableOptions().Shards(shardCount))
-    {}
-
-    explicit TColumnBuildTest(const TShardedTableOptions& options,
-        const NKikimrSchemeOp::TDefaultExpressionColumnDescription& expression = {},
+    TUploadTestTable(const TShardedTableOptions& options,
+        const std::function<void(NKikimrSchemeOp::TColumnDescription&)>& configureValueColumn,
         const NKikimrConfig::TFeatureFlags& featureFlags = {})
         : Server(new TServer(TServerSettings(Ports.GetPort(2134))
             .SetDomainName("Root").SetUseRealThreads(false).SetEnableDataShardVolatileTransactions(true)))
@@ -39,8 +34,7 @@ public:
     {
         Runtime.GetAppData().FeatureFlags.MergeFrom(featureFlags);
         InitRoot(Server, Writer);
-        // Supply the active build metadata at the SchemeShard-to-DataShard boundary.
-        auto installBuild = Runtime.AddObserver<TEvDataShard::TEvProposeTransaction>([&](auto& ev) {
+        auto configureTable = Runtime.AddObserver<TEvDataShard::TEvProposeTransaction>([&](auto& ev) {
             auto& record = ev->Get()->Record;
             if (record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
                 return;
@@ -54,11 +48,7 @@ public:
 
             for (auto& column : *tx.MutableCreateTable()->MutableColumns()) {
                 if (column.GetId() == ValueColumn) {
-                    column.SetIsBuildInProgress(true);
-                    column.SetBuildIndexId(BuildId);
-                    if (expression.GetStored()) {
-                        *column.MutableDefaultFromExpression() = expression;
-                    }
+                    configureValueColumn(column);
                 }
             }
             record.SetTxBody(tx.SerializeAsString());
@@ -68,6 +58,18 @@ public:
 
     void InsertKeys(std::initializer_list<ui32> keys) {
         WriteKeys(TWrite::TOperation::OPERATION_UPSERT, keys);
+    }
+
+    void InsertKeyOnShard(ui32 key, size_t shardIndex) {
+        Write(TWrite::TOperation::OPERATION_UPSERT, {KeyColumn}, {TCell::Make(key)}, shardIndex);
+    }
+
+    void DeleteKeys(std::initializer_list<ui32> keys) {
+        WriteKeys(TWrite::TOperation::OPERATION_DELETE, keys);
+    }
+
+    void UpsertRows(const TRows& rows) {
+        Write(TWrite::TOperation::OPERATION_UPSERT, {KeyColumn, ValueColumn}, EncodeRows(rows));
     }
 
     TActorId ResolveFirstShard() {
@@ -96,26 +98,6 @@ public:
         return CreateVolatileSnapshot(Server, {"/Root/Table"});
     }
 
-    void PublishColumnForReads() {
-        auto& shard = FirstShard();
-        const auto& active = *shard.GetUserTables().at(TableId.PathId.LocalPathId);
-        UNIT_ASSERT(active.Columns.at(ValueColumn).MatchesActiveBuild(BuildId));
-
-        NKikimrSchemeOp::TTableDescription schema;
-        active.GetSchema(schema);
-        auto ready = MakeIntrusive<NDataShard::TUserTable>(active, schema);
-        UNIT_ASSERT(ready->FinishColumnBuilding());
-        UNIT_ASSERT(!ready->Columns.at(ValueColumn).IsBuildInProgress);
-        UNIT_ASSERT_VALUES_EQUAL(ready->Columns.at(ValueColumn).BuildIndexId, 0u);
-
-        ready->GetSchema(schema);
-        const auto* column = FindIfPtr(schema.GetColumns(), [](const auto& column) { return column.GetId() == ValueColumn; });
-        UNIT_ASSERT(column);
-        UNIT_ASSERT(!column->GetIsBuildInProgress());
-        UNIT_ASSERT(!column->HasBuildIndexId());
-        shard.SetUserTable(TableId.PathId, std::move(ready));
-    }
-
     std::unique_ptr<TEvDataShard::TEvReadResult> ReadRows(const TRowVersion& snapshot = {}, const TVector<ui32>& columns = {}) {
         const auto tables = GetTables(Server, Shards.front()).first;
         const auto& description = tables.at("Table").GetDescription();
@@ -135,7 +117,7 @@ public:
     }
 
     void ExpectRows(const TRows& expected, size_t shardIndex = 0) {
-        // Inspect the building column through the tablet's local MiniKQL test interface.
+        // Inspect stored cells through the tablet's local MiniKQL test interface.
         auto request = MakeHolder<TEvTablet::TEvLocalMKQL>();
         request->Record.MutableProgram()->MutableProgram()->SetText(R"((
             (let range '('('key (Null) (Void))))
@@ -160,6 +142,16 @@ public:
     }
 
 protected:
+    static std::vector<TCell> EncodeRows(const TRows& rows) {
+        std::vector<TCell> cells;
+        cells.reserve(rows.size() * 2);
+        for (const auto& [key, value] : rows) {
+            cells.push_back(TCell::Make(key));
+            cells.push_back(value ? TCell::Make(*value) : TCell());
+        }
+        return cells;
+    }
+
     void WriteKeys(TWrite::TOperation::EOperationType op, std::initializer_list<ui32> keys) {
         std::vector<TCell> cells;
         cells.reserve(keys.size());

@@ -1,8 +1,9 @@
+#include "column_build_test.h"
+
 #include <ydb/core/base/blobstorage.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
-#include <ydb/core/tx/datashard/ut_common/column_build_test.h>
 #include <ydb/library/generated_columns/row_program.h>
 
 #include <yql/essentials/minikql/mkql_program_builder.h>

@@ -199,6 +199,10 @@ bool TCdcCreation::CheckStream(const NKikimrScheme::TEvDescribeSchemeResult& rec
     Ydb::Table::ChangefeedDescription expected, actual;
     FillChangefeedDescription(expected, Definition.GetStreamDescription());
     FillChangefeedDescription(actual, desc.GetCdcStreamDescription());
+    NeedsDisable = Switchover && ActivateOnDetach && actual.state() == Ydb::Table::ChangefeedDescription::STATE_ENABLED;
+    if (NeedsDisable) {
+        expected.set_state(Ydb::Table::ChangefeedDescription::STATE_ENABLED);
+    }
     if (!google::protobuf::util::MessageDifferencer::Equivalent(expected, actual)) {
         error = "CDC destination stream configuration changed";
         return false;
@@ -208,7 +212,7 @@ bool TCdcCreation::CheckStream(const NKikimrScheme::TEvDescribeSchemeResult& rec
         error = "CDC destination requires inherited owner and ACL";
         return false;
     }
-    if (InitialCreateTxId
+    if (!Switchover && InitialCreateTxId
         && (self.GetCreateTxId() != InitialCreateTxId || self.GetVersion().GetCdcStreamVersion() != 1))
     {
         error = "CDC stream was not created by the saved creation request";
@@ -263,11 +267,16 @@ bool TCdcCreation::CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& reco
         error = "CDC destination requires inherited owner and ACL";
         return false;
     }
-    if (InitialCreateTxId && self.GetCreateTxId() != InitialCreateTxId) {
+    if (!Switchover && InitialCreateTxId && self.GetCreateTxId() != InitialCreateTxId) {
         error = "CDC topic was not created by the saved creation request";
         return false;
     }
     NeedsTopicSetup = config.GetReplicationSourceConsumer().empty();
+    if (Switchover) {
+        // A previous promotion may have left the managed topic marker in place.
+        // The table owner fences the new mirror and MirrorFrom carries its consumer.
+        return true;
+    }
     if (NeedsTopicSetup) {
         if (self.GetVersion().GetPQVersion() != 1 || config.ConsumersSize()) {
             error = "CDC destination changed before initial topic setup";
@@ -305,9 +314,23 @@ void TCdcCreation::FillTopicSetup(NKikimrSchemeOp::TModifyScheme& tx,
     config = record.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
     config.ClearPartitionKeySchema();
     config.SetReplicationSourceConsumer(Settings.Consumer);
-    CopyTopicSetup(Topic, config);
+    if (!Switchover) {
+        CopyTopicSetup(Topic, config);
+    }
 
     AddPathVersionCondition(tx, Settings.TopicPathId, record.GetPathDescription().GetSelf().GetPathVersion());
+    AddPathVersionCondition(tx, Settings.TablePathId, TableVersion);
+}
+
+void TCdcCreation::FillDisable(NKikimrSchemeOp::TModifyScheme& tx) const {
+    tx.Clear();
+    tx.SetWorkingDir(TString(ExtractParent(TablePath)));
+    tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterCdcStream);
+    auto& alter = *tx.MutableAlterCdcStream();
+    alter.SetTableName(Definition.GetTableName());
+    alter.SetStreamName(Definition.GetStreamDescription().GetName());
+    alter.MutableDisable();
+
     AddPathVersionCondition(tx, Settings.TablePathId, TableVersion);
 }
 

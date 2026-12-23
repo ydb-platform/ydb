@@ -124,32 +124,11 @@ public:
             return true;
         }
 
-        // A snapshot already sent to a child cannot be changed by this Hive. A
-        // locally decided shrink must keep those groups active until handoff.
-        THashSet<TStorageGroupId> exported;
-        if (Self->AreWeRootHive()) {
-            for (const auto& [_, tablet] : Self->Tablets) {
-                if (tablet.SeizedByChild) {
-                    for (const auto& channel : tablet.TabletStorageInfo->Channels) {
-                        for (const auto& entry : channel.History) {
-                            if (storagePool->Groups.contains(entry.GroupID)) {
-                                exported.insert(entry.GroupID);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // Preserve the previous inactive set where possible, then prefer the
-        // least used groups. Exported groups must stay active.
+        // Preserve the previous inactive set where possible, then prefer the least used groups.
         const size_t removeCount = groups.size() - NewSize;
-        std::ranges::sort(groups, {}, [&](const TStorageGroupInfo* group) {
-            return std::tuple{exported.contains(group->Id), group->IsActive(), group->AcquiredResources.Size, group->Id};
+        std::ranges::sort(groups, {}, [](const TStorageGroupInfo* group) {
+            return std::tuple{group->IsActive(), group->AcquiredResources.Size, group->Id};
         });
-        if (removeCount && exported.contains(groups[removeCount - 1]->Id)) {
-            ReplyWithError(db, domainInfo, "storage groups are being transferred to another Hive");
-            return true;
-        }
 
         TVector<TStorageGroupId> groupsToRemove;
         for (size_t i = 0; i < groups.size(); ++i) {

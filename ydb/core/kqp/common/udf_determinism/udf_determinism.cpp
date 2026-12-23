@@ -1,7 +1,7 @@
 #include "udf_determinism.h"
 
 #include <yql/essentials/core/langver/feature.gen.h>
-#include <yql/essentials/core/yql_expr_optimize.h>
+#include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
@@ -249,6 +249,13 @@ bool TUdfDeterminism::CheckRowUdfArguments(TStringBuf name, TConstArrayRef<TExpr
     return false;
 }
 
+bool IsNonRepeatableBuiltin(const TExprNode& node) {
+    return NNodes::TCoNonDeterministicBase::Match(&node)
+        || node.IsCallable({"ListSample", "ListSampleN", "ListShuffle", "CurrentActorId",
+            "HostRuntimeSetting", "UdfRuntimeSetting", "KqlSequencer", "WithContext", "NewMTRand", "NextMTRand"})
+        || (node.IsCallable("WithSideEffectsMode") && node.ChildrenSize() == 2 && node.Tail().IsAtom({"General", "SemilatticeRT"}));
+}
+
 TStringBuf GetUdfName(const TExprNode& node) {
     return node.ChildrenSize() && node.Head().IsAtom() ? node.Head().Content() : TStringBuf("<unknown>");
 }
@@ -269,14 +276,6 @@ bool TUdfDeterminism::HasTrustedBinding(TStringBuf name, TStringBuf module, TStr
 }
 
 ERowUdfDeterminism TUdfDeterminism::Classify(const TExprNode& node) {
-    if (node.IsCallable("Apply") && node.ChildrenSize() && node.Head().IsCallable("Udf")) {
-        const auto contract = Classify(node.Head());
-        if (contract != EContract::NeedsArguments) {
-            return contract;
-        }
-        return CheckRowUdfArguments(GetUdfName(node.Head()), node.Children().Slice(1))
-            ? EContract::Deterministic : EContract::Unknown;
-    }
     if (!Types || !Registry || !node.IsCallable({"SqlCall", "Udf"}) || !node.ChildrenSize() || !node.Head().IsAtom()) {
         return EContract::Unknown;
     }
@@ -302,6 +301,28 @@ ERowUdfDeterminism TUdfDeterminism::Classify(const TExprNode& node) {
         return EContract::Unknown;
     }
     return contract;
+}
+
+bool TUdfDeterminism::IsDeterministicCall(const TExprNode& call) {
+    const auto& callee = call.IsCallable({"Apply", "NamedApply"}) && call.ChildrenSize() ? call.Head() : call;
+    const auto contract = Classify(callee);
+    if (contract != EContract::NeedsArguments) {
+        return contract == EContract::Deterministic;
+    }
+
+    return CheckApplicationArguments(GetUdfName(callee), call);
+}
+
+bool TUdfDeterminism::CheckApplicationArguments(TStringBuf name, const TExprNode& call) {
+    if (call.IsCallable("SqlCall")) {
+        return CheckRowUdfArguments(name, GetSqlCallArguments(call));
+    }
+    if (call.IsCallable("NamedApply")) {
+        const bool onlyPositional = call.ChildrenSize() == 3 && call.Child(1)->IsList()
+            && call.Child(2)->IsCallable("AsStruct") && !call.Child(2)->ChildrenSize();
+        return onlyPositional && CheckRowUdfArguments(name, call.Child(1)->Children());
+    }
+    return call.IsCallable("Apply") && call.ChildrenSize() && CheckRowUdfArguments(name, call.Children().Slice(1));
 }
 
 } // namespace NYql

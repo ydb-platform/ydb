@@ -300,46 +300,56 @@ bool TExpression::MaybeEquiJoinConditionInternal(bool includeExpressions) const 
         && !TExpression(right, Ctx, PlanProps).GetInputIUs(true, false).Empty();
 }
 
-bool IsRepeatableNode(const TExprNode& node, TUdfDeterminism& udfs) {
-    if (node.IsCallable({"Udf", "SqlCall"})) {
-        return udfs.Classify(node) == ERowUdfDeterminism::Deterministic;
+// Summarize the original expression DAG, caching each node's subtree properties.
+// Keep scalar nondeterminism separate from row production: a shared RandomNumber
+// node alone does not imply that two statements share the same input rows.
+TInputRepeatability AnalyzeInputRepeatability(const TExprNode* node, THashMap<const TExprNode*, TInputRepeatability>& memo,
+    TUdfDeterminism& udfs) {
+    if (const auto it = memo.find(node); it != memo.end()) {
+        return it->second;
     }
-    return !TCoNonDeterministicBase::Match(&node) && !node.IsCallable({"ScriptUdf", "KqlSequencer"});
+    TInputRepeatability result;
+    result.HasNonRepeatableExpression = node->HasSideEffects() || IsNonRepeatableBuiltin(*node) || node->IsCallable("ScriptUdf");
+    const auto visit = [&](const TExprNode::TPtr& child) {
+        const auto info = AnalyzeInputRepeatability(child.Get(), memo, udfs);
+        result.HasNonRepeatableExpression |= info.HasNonRepeatableExpression;
+        result.HasNonRepeatableProducer |= info.HasNonRepeatableProducer;
+    };
+
+    auto children = node->Children();
+    if (node->IsCallable({"Apply", "NamedApply"}) && !children.empty() && node->Head().IsCallable("Udf")) {
+        // A shared callee can have both safe and unsafe invocations. Check the contract
+        // per application and visit the configuration without memoizing a bare Udf.
+        const auto& callee = node->Head();
+        result.HasNonRepeatableExpression |= callee.HasSideEffects() || !udfs.IsDeterministicCall(*node);
+        for (const auto& config : callee.Children()) {
+            visit(config);
+        }
+        children = children.Slice(1);
+    } else if (node->IsCallable({"Udf", "SqlCall"})) {
+        result.HasNonRepeatableExpression |= !udfs.IsDeterministicCall(*node);
+    }
+    for (const auto& child : children) {
+        visit(child);
+    }
+    const auto type = node->GetTypeAnn();
+    const bool producesRows = TCoYqlSelect::Match(node) || TKqlSequencer::Match(node)
+        || (type && (type->GetKind() == ETypeAnnotationKind::List
+            || type->GetKind() == ETypeAnnotationKind::Stream || type->GetKind() == ETypeAnnotationKind::Flow));
+    // Annotation may intern equal scalar calls in otherwise independent inputs.
+    // Only sharing a row producer requires preserving its evaluation across roots.
+    result.HasNonRepeatableProducer |= producesRows && result.HasNonRepeatableExpression;
+    memo.emplace(node, result);
+    return result;
 }
 
 bool IsRepeatable(const TExprNode::TPtr& expression, TUdfDeterminism& udfs) {
-    return !expression || !FindNode(expression, [&udfs](const TExprNode::TPtr& node) {
-        return !IsRepeatableNode(*node, udfs);
-    });
+    THashMap<const TExprNode*, TInputRepeatability> memo;
+    return !expression || !AnalyzeInputRepeatability(expression.Get(), memo, udfs).HasNonRepeatableExpression;
 }
-
-namespace {
-
-bool CanFoldUdfs(const TExprNode& node, TUdfDeterminism& udfs, TNodeSet& visited) {
-    if (!visited.insert(&node).second) {
-        return true;
-    }
-    const auto checkChild = [&](const TExprNode::TPtr& child) { return CanFoldUdfs(*child, udfs, visited); };
-    if (node.IsCallable("Apply") && node.ChildrenSize() && node.Head().IsCallable("Udf")) {
-        // The application supplies the arguments for conditional contracts such as DateTime2.Parse.
-        // Check the callee's configuration too, without treating the callee as a bare UDF.
-        return udfs.Classify(node) == ERowUdfDeterminism::Deterministic
-            && AllOf(node.Head().Children(), checkChild) && AllOf(node.Children().Slice(1), checkChild);
-    }
-    return IsRepeatableNode(node, udfs) && AllOf(node.Children(), checkChild);
-}
-
-} // namespace
 
 TUdfFoldingCheck MakeRboUdfFoldingCheck(TUdfDeterminism& udfs) {
-    return [&udfs](const TExprNode::TPtr& body) {
-        TNodeSet visited;
-        return CanFoldUdfs(*body, udfs, visited);
-    };
-}
-
-bool IsRboConstantExpr(const TExprNode::TPtr& expression, bool foldUdfs, TUdfDeterminism& udfs) {
-    return IsConstantExpr(expression, foldUdfs, MakeRboUdfFoldingCheck(udfs));
+    return [&udfs](const TExprNode::TPtr& body) { return IsRepeatable(body, udfs); };
 }
 
 bool TExpression::MaybeConstantCondition(TUdfDeterminism& udfs) const {
@@ -351,7 +361,8 @@ bool TExpression::MaybeConstantCondition(TUdfDeterminism& udfs) const {
         if (!IsRepeatable(body, udfs)) {
             return false;
         }
-        if (!IsRboConstantExpr(left, true, udfs) && !IsRboConstantExpr(right, true, udfs)) {
+        const auto check = MakeRboUdfFoldingCheck(udfs);
+        if (!IsConstantExpr(left, true, check) && !IsConstantExpr(right, true, check)) {
             return false;
         }
 

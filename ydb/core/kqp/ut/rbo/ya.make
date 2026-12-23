@@ -23,6 +23,7 @@ PEERDIR(
     ydb/library/yql/udfs/statistics_internal
     ydb/public/lib/ut_helpers
     yql/essentials/parser/pg_wrapper
+    yql/essentials/providers/common/udf_resolve
     yql/essentials/public/udf/service/exception_policy
     yql/essentials/sql/pg
     yql/essentials/udfs/common/digest

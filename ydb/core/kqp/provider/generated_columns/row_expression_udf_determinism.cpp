@@ -23,22 +23,9 @@ bool TRowUdfChecks::AcceptsSourceCall(const TExprNode& call, bool canDefer) {
 }
 
 bool TRowUdfChecks::AcceptsApplication(const TExprNode& callee, const TExprNode& application) {
-    if (Classify(callee) != ERowUdfDeterminism::NeedsArguments) {
-        // The resolved traversal checks the Udf node itself for an unknown contract.
-        return true;
-    }
-    if (application.IsCallable("NamedApply")) {
-        const bool hasOnlyPositionalArgs = application.ChildrenSize() == 3 && application.Child(1)->IsList()
-            && application.Child(2)->IsCallable("AsStruct") && !application.Child(2)->ChildrenSize();
-        if (!hasOnlyPositionalArgs) {
-            return false;
-        }
-
-        const auto positionalArgs = application.Child(1)->Children();
-        return CheckRowUdfArguments(GetUdfName(callee), positionalArgs);
-    }
-
-    return CheckRowUdfArguments(GetUdfName(callee), application.Children().Slice(1));
+    // The resolved traversal reports unknown bindings at the Udf node itself.
+    return Classify(callee) != ERowUdfDeterminism::NeedsArguments
+        || CheckApplicationArguments(GetUdfName(callee), application);
 }
 
 bool TRowUdfChecks::Defer(const TExprNode& call) {

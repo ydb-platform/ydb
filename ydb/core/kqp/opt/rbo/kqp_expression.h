@@ -15,10 +15,18 @@ namespace NKqp {
 
 using namespace NYql;
 
-TUdfFoldingCheck MakeRboUdfFoldingCheck(TUdfDeterminism& udfs);
-bool IsRboConstantExpr(const TExprNode::TPtr& expression, bool foldUdfs, TUdfDeterminism& udfs);
-bool IsRepeatableNode(const TExprNode& node, TUdfDeterminism& udfs);
+struct TInputRepeatability {
+    // The subtree contains a value that may change when evaluated again.
+    bool HasNonRepeatableExpression = false;
+    // The subtree contains a row producer that depends on such a value.
+    // Sharing this producer across roots may require evaluating its rows only once.
+    bool HasNonRepeatableProducer = false;
+};
+
+TInputRepeatability AnalyzeInputRepeatability(const TExprNode* node, THashMap<const TExprNode*, TInputRepeatability>& memo,
+    TUdfDeterminism& udfs);
 bool IsRepeatable(const TExprNode::TPtr& expression, TUdfDeterminism& udfs);
+TUdfFoldingCheck MakeRboUdfFoldingCheck(TUdfDeterminism& udfs);
 
 /**
  * This is a wrapper class with convenient methods to work with expressions in YQL

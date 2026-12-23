@@ -120,40 +120,6 @@ bool IsRboTraceLogEnabled() {
     return htmlTracePath.Defined() && !htmlTracePath->empty();
 }
 
-struct TInputRepeatability {
-    // The subtree contains a value that may change when evaluated again.
-    bool HasNonRepeatableExpression = false;
-    // The subtree contains a row producer that depends on such a value.
-    // Sharing this producer across roots may require evaluating its rows only once.
-    bool HasNonRepeatableProducer = false;
-};
-
-// Summarize the original expression DAG, caching each node's subtree properties.
-// Keep scalar nondeterminism separate from row production: a shared RandomNumber
-// node alone does not imply that two statements share the same input rows.
-TInputRepeatability AnalyzeInputRepeatability(const TExprNode* node, THashMap<const TExprNode*, TInputRepeatability>& memo,
-    TUdfDeterminism& udfs) {
-    if (const auto it = memo.find(node); it != memo.end()) {
-        return it->second;
-    }
-    TInputRepeatability result;
-    result.HasNonRepeatableExpression = !IsRepeatableNode(*node, udfs);
-    for (const auto& child : node->Children()) {
-        const auto childInfo = AnalyzeInputRepeatability(child.Get(), memo, udfs);
-        result.HasNonRepeatableExpression |= childInfo.HasNonRepeatableExpression;
-        result.HasNonRepeatableProducer |= childInfo.HasNonRepeatableProducer;
-    }
-    const auto type = node->GetTypeAnn();
-    const bool producesRows = TCoYqlSelect::Match(node) || TKqlSequencer::Match(node)
-        || (type && (type->GetKind() == ETypeAnnotationKind::List
-            || type->GetKind() == ETypeAnnotationKind::Stream || type->GetKind() == ETypeAnnotationKind::Flow));
-    // Annotation may intern equal scalar calls in otherwise independent inputs.
-    // Only sharing a row producer requires preserving its evaluation across roots.
-    result.HasNonRepeatableProducer |= producesRows && result.HasNonRepeatableExpression;
-    memo.emplace(node, result);
-    return result;
-}
-
 // Each query root is imported independently by RBO. If two writes consume the
 // same random row producer, they can consequently store different generated keys.
 // Reject shared non-repeatable inputs involving an effect while compiling, so

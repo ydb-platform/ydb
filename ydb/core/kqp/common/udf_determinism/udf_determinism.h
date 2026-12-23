@@ -29,10 +29,13 @@ public:
         , Registry(registry)
     {}
 
+    // Classify the binding alone, or check a specific invocation with its arguments.
     ERowUdfDeterminism Classify(const TExprNode& node);
+    bool IsDeterministicCall(const TExprNode& call);
 
 protected:
     static TConstArrayRef<TExprNode::TPtr> GetSqlCallArguments(const TExprNode& node);
+    static bool CheckApplicationArguments(TStringBuf name, const TExprNode& call);
     static bool CheckRowUdfArguments(TStringBuf name, TConstArrayRef<TExprNode::TPtr> args);
 
 private:
@@ -43,6 +46,7 @@ private:
     THashMap<TString, bool> TrustedBindings;
 };
 
+bool IsNonRepeatableBuiltin(const TExprNode& node);
 TStringBuf GetUdfName(const TExprNode& node);
 
 } // namespace NYql

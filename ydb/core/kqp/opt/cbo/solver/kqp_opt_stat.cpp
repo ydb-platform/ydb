@@ -87,10 +87,6 @@ namespace {
         "CurrentUtcTimestamp"
     };
 
-    bool IsConstantUdf(const TExprNode::TPtr& input, const TUdfFoldingCheck& canFoldUdfs);
-    bool IsConstantExprPg(const TExprNode::TPtr& input);
-    bool IsSuitableToFoldFlatMap(const TExprNode::TPtr& input, const TUdfFoldingCheck& canFoldUdfs);
-
     bool IsBlockedUdf(const TExprNode& udf) {
         const auto name = udf.Head().Content();
         return AnyOf(UdfBlackList, [name](const auto& pattern) {
@@ -98,28 +94,41 @@ namespace {
         });
     }
 
+    // A UDF can take value inputs on the callee itself. For instance, Re2 stores
+    // its pattern and options in a tuple, separate from the text passed to Apply.
+    bool IsConstantRunConfig(const TExprNode::TPtr& value, const TUdfFoldingCheck& canFoldUdfs) {
+        if (value->IsCallable({"Void", "Nothing", "Null"})) {
+            return true;
+        }
+        if (value->IsList() || value->IsCallable("Just")) {
+            return AllOf(value->Children(), [&](const auto& item) { return IsConstantRunConfig(item, canFoldUdfs); });
+        }
+        if (value->IsCallable("AsStruct")) {
+            return AllOf(value->Children(), [&](const auto& field) { return IsConstantRunConfig(field->TailPtr(), canFoldUdfs); });
+        }
+        return IsConstantExpr(value, true, canFoldUdfs);
+    }
+
     bool IsConstantUdf(const TExprNode::TPtr& input, const TUdfFoldingCheck& canFoldUdfs) {
-        if (!TCoApply::Match(input.Get())) {
+        if (!TCoApply::Match(input.Get()) || !input->Head().IsCallable("Udf")) {
             return false;
         }
 
-        if (input->Child(0)->IsCallable("Udf")) {
-            if (canFoldUdfs ? !canFoldUdfs(input) : IsBlockedUdf(input->Head())) {
+        if (canFoldUdfs) {
+            if (!canFoldUdfs(input)) {
                 return false;
             }
-
-            for (size_t i=1; i<input->ChildrenSize(); i++) {
-                auto callableInput = input->Child(i);
-                if (TCoApply::Match(callableInput) && !IsConstantUdf(callableInput, canFoldUdfs)) {
-                    return false;
-                }
-                else if (callableInput->GetTypeAnn()->GetKind() != NYql::ETypeAnnotationKind::Type && !IsConstantExpr(callableInput, true, canFoldUdfs)) {
-                    return false;
-                }
+            const auto config = TCoUdf(input->HeadPtr()).RunConfigValue();
+            if (config && !IsConstantRunConfig(config.Cast().Ptr(), canFoldUdfs)) {
+                return false;
             }
-            return true;
+        } else if (IsBlockedUdf(input->Head())) {
+            return false;
         }
-        return false;
+
+        return AllOf(input->Children().Slice(1), [&](const auto& arg) {
+            return arg->GetTypeAnn()->GetKind() == NYql::ETypeAnnotationKind::Type || IsConstantExpr(arg, true, canFoldUdfs);
+        });
     }
 
     bool IsConstantExprPg(const TExprNode::TPtr& input) {

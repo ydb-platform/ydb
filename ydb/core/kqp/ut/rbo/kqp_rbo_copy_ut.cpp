@@ -4,6 +4,7 @@
 #include <ydb/core/kqp/opt/rbo/copy_logical_subtree.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <yql/essentials/providers/common/udf_resolve/yql_simple_udf_resolver.h>
 
 namespace NKikimr::NKqp {
 namespace {
@@ -26,7 +27,8 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
     Y_UNIT_TEST(DuplicationRejectsVolatileExpressionsAndOpaqueFunctions) {
         for (const TString callable : {"Random", "RandomNumber", "RandomUuid", "Now", "CurrentUtcDate",
                 "CurrentUtcDatetime", "CurrentUtcTimestamp", "CurrentTzDate", "CurrentTzDatetime",
-                "CurrentTzTimestamp", "Udf", "ScriptUdf", "SqlCall"}) {
+                "CurrentTzTimestamp", "CurrentActorId", "HostRuntimeSetting", "UdfRuntimeSetting",
+                "ListShuffle", "NewMTRand", "NextMTRand", "KqlSequencer", "Udf", "ScriptUdf", "SqlCall"}) {
             TIdTestContext f;
             const auto source = f.Id(), result = f.Id();
             TMapIUs definitions;
@@ -50,14 +52,42 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
         auto sum = ctx.NewCallable(f.Pos, "+", {literal, call});
         sum->SetTypeAnn(type);
 
-        UNIT_ASSERT(IsRboConstantExpr(literal, true, f.RboCtx.UdfDeterminism));
-        UNIT_ASSERT(!IsRboConstantExpr(call, true, f.RboCtx.UdfDeterminism));
-        UNIT_ASSERT(!IsRboConstantExpr(sum, true, f.RboCtx.UdfDeterminism));
+        const auto check = MakeRboUdfFoldingCheck(f.RboCtx.UdfDeterminism);
+        UNIT_ASSERT(IsConstantExpr(literal, true, check));
+        UNIT_ASSERT(!IsConstantExpr(call, true, check));
+        UNIT_ASSERT(!IsConstantExpr(sum, true, check));
 
-        TPredicateTreeBuilder estimates(MakeRboUdfFoldingCheck(f.RboCtx.UdfDeterminism), nullptr);
+        TPredicateTreeBuilder estimates(check, nullptr);
         UNIT_ASSERT(estimates.IsConstant(TExprBase(literal)));
         UNIT_ASSERT(!estimates.IsConstant(TExprBase(call)));
         UNIT_ASSERT(!estimates.IsConstantWithParams(TExprBase(sum)));
+    }
+
+    Y_UNIT_TEST(RepeatabilityChecksEachApplicationOfSharedUdf) {
+        TIdTestContext f;
+        auto& ctx = f.ExprCtx;
+        auto registry = f.FuncRegistry->Clone();
+        NMiniKQL::FillStaticModules(*registry);
+        f.TypeCtx.UdfResolver = NCommon::CreateSimpleUdfResolver(registry.Get());
+        TUdfDeterminism udfs(&f.TypeCtx, registry.Get());
+
+        const auto parser = ctx.NewCallable(f.Pos, "Udf", {ctx.NewAtom(f.Pos, "DateTime2.Parse")});
+        const auto parse = [&](TStringBuf format) {
+            auto arg = ctx.NewCallable(f.Pos, "String", {ctx.NewAtom(f.Pos, format)});
+            return ctx.NewCallable(f.Pos, "Apply", {parser, arg});
+        };
+        const auto safe = parse("%Y-%m-%d");
+        const auto stateful = parse("%Y-%m-%d %z");
+        UNIT_ASSERT(IsRepeatable(safe, udfs));
+        UNIT_ASSERT(!IsRepeatable(ctx.NewList(f.Pos, {safe, stateful}), udfs));
+        UNIT_ASSERT(!IsRepeatable(ctx.NewList(f.Pos, {safe, parser}), udfs));
+
+        auto encode = ctx.NewCallable(f.Pos, "Udf", {ctx.NewAtom(f.Pos, "String.HexEncode")});
+        auto actor = ctx.NewCallable(f.Pos, "CurrentActorId", {});
+        UNIT_ASSERT(IsRepeatable(encode, udfs));
+        UNIT_ASSERT(!IsRepeatable(ctx.NewCallable(f.Pos, "Apply", {encode, actor}), udfs));
+        encode->SetSideEffects(ESideEffects::General);
+        UNIT_ASSERT(!IsRepeatable(encode, udfs));
     }
 
     Y_UNIT_TEST(DuplicationChecksAggregateNamesWithoutTypes) {

@@ -67,6 +67,14 @@ SRCS(
     utf8.h
 )
 
+IF (OS_DARWIN)
+    SRCS(thread_count_darwin.cpp)
+ELSEIF (OS_LINUX OR OS_ANDROID)
+    SRCS(thread_count_linux.cpp)
+ELSE()
+    SRCS(thread_count_stub.cpp)
+ENDIF()
+
 PEERDIR(
     contrib/libs/miniselect
     library/cpp/time_provider

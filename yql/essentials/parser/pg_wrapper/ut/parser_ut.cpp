@@ -4,6 +4,8 @@
 #include <util/system/thread.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <thread>
+
 using namespace NYql;
 
 class TEvents: public IPGParseEvents {
@@ -34,6 +36,15 @@ Y_UNIT_TEST(TestOk) {
     PGParse(TString("SELECT 1"), events);
     UNIT_ASSERT(events.Result);
     UNIT_ASSERT(!events.Issue);
+    UNIT_ASSERT_NO_DIFF(*events.Result, ExpectedSelect1);
+}
+
+Y_UNIT_TEST(TestNativeThreadExit) {
+    TEvents events;
+    auto thread = std::thread([&] { PGParse(TString("SELECT 1"), events); });
+    thread.join();
+    UNIT_ASSERT(!events.Issue);
+    UNIT_ASSERT(events.Result);
     UNIT_ASSERT_NO_DIFF(*events.Result, ExpectedSelect1);
 }
 

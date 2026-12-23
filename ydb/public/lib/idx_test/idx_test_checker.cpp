@@ -215,7 +215,7 @@ public:
 
         // A write with a lost Commit response can finish between scans. Retry
         // the entire comparison on a fresh snapshot, never an individual scan.
-        NStatusHelpers::ThrowOnError(Queries_.RetryQuerySync([&](NQuery::TSession session) -> TStatus {
+        NStatusHelpers::ThrowOnError(RetryWithSession(Queries_, [&](NQuery::TSession session) -> TStatus {
             auto begin = session.BeginTransaction(NQuery::TTxSettings::SnapshotRO()).ExtractValueSync();
             if (!begin.IsSuccess()) {
                 return begin;

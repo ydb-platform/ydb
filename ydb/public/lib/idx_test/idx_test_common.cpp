@@ -10,6 +10,21 @@ using namespace NYdb::Dev::NTable;
 
 namespace NIdxTest {
 
+bool IsAdditionalRetryStatus(EStatus status) {
+    switch (status) {
+        case EStatus::TIMEOUT:
+        case EStatus::CLIENT_DEADLINE_EXCEEDED:
+        case EStatus::CLIENT_CANCELLED:
+        case EStatus::CLIENT_INTERNAL_ERROR:
+        case EStatus::BAD_REQUEST:
+        case EStatus::SCHEME_ERROR:
+        case EStatus::GENERIC_ERROR:
+            return true;
+        default:
+            return false;
+    }
+}
+
 TMaybe<TTableDescription> DescribeTable(const TString& tableName, TTableClient client, TDescribeTableSettings settings) {
     TMaybe<TTableDescription> res;
     settings.WithKeyShardBoundary(true).ClientTimeout(TDuration::Seconds(5));
@@ -20,7 +35,7 @@ TMaybe<TTableDescription> DescribeTable(const TString& tableName, TTableClient c
         res = describeResult.GetTableDescription();
         return describeResult;
     };
-    auto status = client.RetryOperationSync(describeFn, TRetryOperationSettings().Idempotent(true));
+    auto status = RetryWithSession(client, describeFn, TRetryOperationSettings().Idempotent(true));
     NStatusHelpers::ThrowOnError(status);
     return res;
 }

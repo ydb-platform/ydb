@@ -182,7 +182,8 @@ private:
             // but retry the original request even if its outcome remains unknown.
             attempt.UnknownCommit = !transaction.Rollback().GetValueSync().IsSuccess();
         } else {
-            attempt.UnknownCommit = commit.IsTransportError() || commit.GetStatus() == EStatus::UNDETERMINED;
+            attempt.UnknownCommit = commit.IsTransportError() || commit.GetStatus() == EStatus::UNDETERMINED
+                || commit.GetStatus() == EStatus::TIMEOUT;
         }
         // Preserve the original status for attempt accounting and SDK backoff.
         return commit;
@@ -272,7 +273,7 @@ private:
             const auto tx = generator->Generate(seed);
             TAttempt attempt;
             bool reusedPk = false;
-            auto status = Queries.RetryQuerySync([&](NQuery::TSession session) {
+            auto status = RetryWithSession(Queries, [&](NQuery::TSession session) {
                 attempt = {};
                 auto result = Execute(session, tx, attempt);
                 RecordAttempt(seed, tx, attempt, result, stats);
@@ -320,7 +321,7 @@ private:
             Cerr << "Building " << index.GetIndexName() << " on " << Table << Endl;
             bool rejected = false;
             ui64 attempts = 0;
-            auto status = Tables.RetryOperationSync([&](NTable::TSession session) {
+            auto status = RetryWithSession(Tables, [&](NTable::TSession session) {
                 ++attempts;
                 Building.store(true);
                 auto result = session.AlterTable(Table, NTable::TAlterTableSettings().AppendAddIndexes(index)).ExtractValueSync();

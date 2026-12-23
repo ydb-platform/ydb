@@ -53,7 +53,6 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvYdbProxy::TEvDescribeTableResponse, HandleCdcSourceTable);
             hFunc(TEvYdbProxy::TEvDescribeTopicResponse, HandleCdcSourceTopic);
-            hFunc(TEvents::TEvWakeup, Handle);
         default:
             return StateBase(ev);
         }
@@ -169,7 +168,6 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
     STATEFN(StateDescribeCdc) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvSchemeShard::TEvDescribeSchemeResult, HandleCdc);
-            hFunc(TEvents::TEvWakeup, Handle);
         default:
             return StateBase(ev);
         }
@@ -275,7 +273,7 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         if (TxBody.HasCreateCdcStream() && Cdc.InitialCreateTxId) {
             TxId = Cdc.InitialCreateTxId;
         }
-        ExecuteSchemeTx(TxBody);
+        ExecuteSchemeTx(TxBody, Owner);
     }
 
     void OnSchemeTxResult(const NKikimrScheme::TEvModifySchemeTransactionResult& record) {
@@ -340,11 +338,12 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
             return;
         }
 
-        if (CurrentStateFunc() == &TThis::StateDescribeCdcSource) {
-            return DescribeCdcSource();
+        const auto state = CurrentStateFunc();
+        if (state == &TThis::StateDescribeCdcSource) {
+            DescribeCdcSource();
+        } else if (state == &TThis::StateDescribeCdc || state == &TThis::StateExecuteSchemeTx) {
+            AllocateTxId();
         }
-
-        AllocateTxId();
     }
 
     STATEFN(StateBase) {
@@ -354,6 +353,7 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
             hFunc(TEvPipeCache::TEvDeliveryProblem, Handle);
             hFunc(TEvents::TEvUndelivered, Handle);
             hFunc(TEvPrivate::TEvUpdateYdbProxy, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
         }
     }

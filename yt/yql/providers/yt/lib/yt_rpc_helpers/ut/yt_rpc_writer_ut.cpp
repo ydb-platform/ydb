@@ -1,3 +1,5 @@
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
+
 #include <yt/yql/providers/yt/lib/yt_rpc_helpers/yt_rpc_writer_test_support.h>
 
 #include <yt/yt/client/api/rpc_proxy/row_stream.h>

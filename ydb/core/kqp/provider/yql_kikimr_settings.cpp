@@ -67,6 +67,7 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, _KqpAllowUnsafeCommit);
     REGISTER_SETTING(*this, _KqpMaxComputeActors);
     REGISTER_SETTING(*this, _KqpEnableSpilling);
+    REGISTER_SETTING(*this, _KqpEnableHnswScoreTransport);
     REGISTER_SETTING(*this, _KqpDisableLlvmForUdfStages);
     REGISTER_SETTING(*this, _KqpYqlCombinerMemoryLimit).Lower(0ULL).Upper(1_GB);
     REGISTER_SETTING(*this, _KqpYqlConstraintsTransformerEnabled);
@@ -102,6 +103,14 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, OptEnableOlapProvideComputeSharding);
     REGISTER_SETTING(*this, OptOverrideStatistics);
     REGISTER_SETTING(*this, OptimizerHints).Parser([](const TString& v) { return NKikimr::NKqp::TOptimizerHints::Parse(v); });
+    REGISTER_SETTING(*this, TableBindings).Parser([](const TString& v) {
+        TString error;
+        auto bindings = NKikimr::NKqp::TTableBindings::Parse(v, error);
+        if (!bindings) {
+            throw yexception() << error;
+        }
+        return bindings;
+    });
     REGISTER_SETTING(*this, OptShuffleElimination);
     REGISTER_SETTING(*this, OptShuffleEliminationWithMap);
     REGISTER_SETTING(*this, OptShuffleEliminationForAggregation);
@@ -123,6 +132,7 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, EnableBlockHashJoinMark);
     REGISTER_SETTING(*this, UseScalarHashJoin);
     REGISTER_SETTING(*this, UseScalarHashJoinForMap);
+    REGISTER_SETTING(*this, EnableHashJoinAny);
     REGISTER_SETTING(*this, EnableLookupJoinPointPrefixes);
     REGISTER_SETTING(*this, EnableOrderPreservingLookupJoin);
     REGISTER_SETTING(*this, OptEnableParallelUnionAllConnectionsForExtend);
@@ -449,6 +459,10 @@ bool TKikimrConfiguration::GetUseScalarHashJoin() const {
 
 bool TKikimrConfiguration::GetUseScalarHashJoinForMap() const {
     return UseScalarHashJoinForMap.Get().GetOrElse(TTableServiceConfig::GetUseScalarHashJoinForMap());
+}
+
+bool TKikimrConfiguration::GetEnableHashJoinAny() const {
+    return EnableHashJoinAny.Get().GetOrElse(TTableServiceConfig::GetEnableHashJoinAny());
 }
 
 bool TKikimrConfiguration::GetEnableNewRBOPhysicalStagePeephole() const {

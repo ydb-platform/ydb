@@ -2,6 +2,7 @@
 
 #include "factories.h"
 #include "kqp_setup.h"
+#include "perf_counters.h"
 #include "subprocess.h"
 
 #include <ydb/library/yql/dq/comp_nodes/ut/utils/preallocated_spiller.h>
@@ -68,11 +69,15 @@ struct TDqBlockData {
 enum class EAggregationKind {
     Sum,
     Count,
+    Avg,
 };
 
 struct TAggregation {
     EAggregationKind Kind;
     size_t Column = 0;
+    bool NewRbo = false;
+    bool CountColumn = false;
+    TString Finalizer = "identity";
 };
 
 struct TInputTransformAst {
@@ -622,23 +627,77 @@ std::vector<TAggregation> ResolveAggregations(
     Y_ENSURE(!params.DqBlockAggregations.empty(), "At least one aggregation is required");
     std::vector<TAggregation> result;
     for (const auto& text : params.DqBlockAggregations) {
-        if (text == "count") {
-            result.push_back({EAggregationKind::Count, 0});
-            continue;
+        const auto colon = text.find(':');
+        const auto name = text.substr(0, colon);
+        TAggregation aggregation;
+        aggregation.NewRbo = name.find("-newrbo") != std::string::npos;
+        aggregation.Kind = name.starts_with("sum") ? EAggregationKind::Sum :
+            name.starts_with("avg") ? EAggregationKind::Avg : EAggregationKind::Count;
+        Y_ENSURE(name == "sum" || name == "count" || name == "sum-newrbo" || name == "count-newrbo" ||
+            name == "sum-newrbo-just" || name == "sum-newrbo-unwrap" || name == "count-newrbo-just" ||
+            name == "avg-newrbo" || name == "avg-newrbo-just" || name == "avg-newrbo-unwrap",
+            "Unsupported aggregation: " << text);
+        Y_ENSURE(!aggregation.NewRbo || params.DqBlockImpl == "DqHashAggregate", "NewRBO forms require DqHashAggregate");
+        if (name.ends_with("-just")) {
+            aggregation.Finalizer = "just";
         }
-
-        constexpr TStringBuf sumPrefix = "sum:";
-        Y_ENSURE(TStringBuf(text).StartsWith(sumPrefix),
-            "Unsupported aggregation '" << text << "'; expected sum:column_name or count");
-        const std::string name = text.substr(sumPrefix.size());
-        auto it = std::find(columnNames.begin(), columnNames.end(), name);
-        Y_ENSURE(it != columnNames.end(), "Aggregation input has no sum column named " << name);
-        result.push_back({
-            EAggregationKind::Sum,
-            static_cast<size_t>(std::distance(columnNames.begin(), it)),
-        });
+        if (name.ends_with("-unwrap")) {
+            aggregation.Finalizer = "unwrap";
+        }
+        if (colon != std::string::npos) {
+            const auto column = text.substr(colon + 1);
+            auto it = std::find(columnNames.begin(), columnNames.end(), column);
+            Y_ENSURE(it != columnNames.end(), "Aggregation input has no column named " << column);
+            aggregation.Column = std::distance(columnNames.begin(), it);
+            aggregation.CountColumn = aggregation.Kind == EAggregationKind::Count;
+            Y_ENSURE(!aggregation.CountColumn || aggregation.NewRbo, "Legacy count takes no column");
+        } else {
+            Y_ENSURE(aggregation.Kind == EAggregationKind::Count, "Sum and AVG require a column");
+        }
+        result.push_back(aggregation);
     }
     return result;
+}
+
+TRuntimeNode BuildAvgInit(TDqProgramBuilder& pb, TRuntimeNode input) {
+    const auto pair = [&](TRuntimeNode value) {
+        return pb.NewTuple({pb.Convert(value, pb.NewDataType(EDataSlot::Double)), pb.NewDataLiteral<ui64>(1)});
+    };
+    if (!input.GetStaticType()->IsOptional()) {
+        return pair(input);
+    }
+    auto* type = pb.NewOptionalType(pb.NewTupleType({pb.NewDataType(EDataSlot::Double), pb.NewDataType(EDataSlot::Uint64)}));
+    return pb.IfPresent({input}, [&](TRuntimeNode::TList args) {
+        return pb.NewOptional(pair(args[0]));
+    }, pb.NewEmptyOptional(type));
+}
+
+TRuntimeNode BuildAvgUpdate(TDqProgramBuilder& pb, TRuntimeNode input, TRuntimeNode state) {
+    const auto pair = [&](TRuntimeNode value, TRuntimeNode previous) {
+        return pb.NewTuple({pb.AggrAdd(pb.Nth(previous, 0), pb.Convert(value, pb.NewDataType(EDataSlot::Double))),
+            pb.Increment(pb.Nth(previous, 1))});
+    };
+    if (!state.GetStaticType()->IsOptional()) {
+        return pair(input, state);
+    }
+    return pb.IfPresent({state}, [&](TRuntimeNode::TList args) {
+        const auto previous = args[0];
+        return pb.IfPresent({input}, [&](TRuntimeNode::TList args) {
+            return pb.NewOptional(pair(args[0], previous));
+        }, pb.NewOptional(previous));
+    }, BuildAvgInit(pb, input));
+}
+
+TRuntimeNode BuildAvgFinish(TDqProgramBuilder& pb, TRuntimeNode state) {
+    const auto divide = [&](TRuntimeNode pair) {
+        return pb.Div(pb.Nth(pair, 0), pb.Nth(pair, 1));
+    };
+    if (!state.GetStaticType()->IsOptional()) {
+        return divide(state);
+    }
+    return pb.IfPresent({state}, [&](TRuntimeNode::TList args) {
+        return pb.NewOptional(divide(args[0]));
+    }, pb.NewEmptyOptional(pb.NewOptionalType(pb.NewDataType(EDataSlot::Double))));
 }
 
 class TPrebuiltBlockStream final : public NUdf::TBoxedValue {
@@ -967,7 +1026,7 @@ THolder<IComputationGraph> BuildGraph(
     bool blocks,
     bool dqAggregate,
     TAggregationAst* aggregationAst = nullptr,
-    bool promoteSums = false)
+    bool promoteSums = false, ui32 nativeVersion = 0, bool stream = false)
 {
     auto& pb = setup.GetKqpBuilder();
     auto inputTypes = blocks ? inputBlockTypes : ExtractBlockItemTypes(inputBlockTypes);
@@ -979,7 +1038,7 @@ THolder<IComputationGraph> BuildGraph(
     auto* streamType = pb.NewStreamType(pb.NewMultiType(inputTypes));
     auto streamCallable = TCallableBuilder(pb.GetTypeEnvironment(), "TestList", streamType).Build();
 
-    const auto input = pb.ToFlow(TRuntimeNode(streamCallable, false), {});
+    const auto input = stream ? TRuntimeNode(streamCallable, false) : pb.ToFlow(TRuntimeNode(streamCallable, false), {});
     if (aggregationAst) {
         auto buildLambda = [&](size_t index, const TRuntimeNode::TList& args, TStringBuf name) {
             return BuildAstWideLambda(
@@ -1025,8 +1084,8 @@ THolder<IComputationGraph> BuildGraph(
         }
         return result;
     };
-    auto promoteSum = [&](TRuntimeNode item) {
-        if (!promoteSums) {
+    auto promoteSum = [&](TRuntimeNode item, bool newRbo) {
+        if (!promoteSums && !newRbo) {
             return item;
         }
         const auto inputSlot = GetDataSlot(item.GetStaticType());
@@ -1041,7 +1100,11 @@ THolder<IComputationGraph> BuildGraph(
         result.reserve(aggregations.size());
         for (const auto& aggregation : aggregations) {
             if (aggregation.Kind == EAggregationKind::Sum) {
-                result.push_back(promoteSum(items[aggregation.Column]));
+                result.push_back(promoteSum(items[aggregation.Column], aggregation.NewRbo));
+            } else if (aggregation.Kind == EAggregationKind::Avg) {
+                result.push_back(BuildAvgInit(pb, items[aggregation.Column]));
+            } else if (aggregation.CountColumn) {
+                result.push_back(pb.AggrCountInit(items[aggregation.Column]));
             } else {
                 result.push_back(pb.template NewDataLiteral<ui64>(1));
             }
@@ -1053,24 +1116,71 @@ THolder<IComputationGraph> BuildGraph(
         result.reserve(aggregations.size());
         for (size_t i = 0; i < aggregations.size(); ++i) {
             if (aggregations[i].Kind == EAggregationKind::Sum) {
-                auto item = promoteSums
+                auto item = (promoteSums || aggregations[i].NewRbo)
                     ? pb.Convert(items[aggregations[i].Column], state[i].GetStaticType())
                     : items[aggregations[i].Column];
                 result.push_back(pb.AggrAdd(item, state[i]));
+            } else if (aggregations[i].Kind == EAggregationKind::Avg) {
+                result.push_back(BuildAvgUpdate(pb, items[aggregations[i].Column], state[i]));
+            } else if (aggregations[i].CountColumn) {
+                result.push_back(pb.AggrCountUpdate(items[aggregations[i].Column], state[i]));
+            } else if (aggregations[i].NewRbo) {
+                result.push_back(pb.Increment(state[i]));
             } else {
                 result.push_back(pb.AggrAdd(pb.template NewDataLiteral<ui64>(1), state[i]));
             }
         }
         return result;
     };
-    auto finish = [](TRuntimeNode::TList keyNodes, TRuntimeNode::TList state) {
-        keyNodes.insert(keyNodes.end(), state.begin(), state.end());
+    auto finish = [&](TRuntimeNode::TList keyNodes, TRuntimeNode::TList state) {
+        for (size_t i = 0; i < state.size(); ++i) {
+            if (aggregations[i].Kind == EAggregationKind::Avg) {
+                state[i] = BuildAvgFinish(pb, state[i]);
+            }
+            if (aggregations[i].Finalizer == "just") {
+                Y_ENSURE(!state[i].GetStaticType()->IsOptional(), "Just requires nonoptional state");
+                state[i] = pb.NewOptional(state[i]);
+            } else if (aggregations[i].Finalizer == "unwrap") {
+                Y_ENSURE(state[i].GetStaticType()->IsOptional(), "Unwrap requires optional state");
+                state[i] = pb.Unwrap(state[i], pb.template NewDataLiteral<NUdf::EDataSlot::String>("native benchmark"), "native benchmark", 1, 1);
+            }
+            keyNodes.push_back(state[i]);
+        }
         return keyNodes;
     };
 
+    TDqNativeAggregationParams native;
+    if (nativeVersion) {
+        const auto scalarTypes = ExtractBlockItemTypes(inputBlockTypes);
+        for (ui32 i = 0; i < aggregations.size(); ++i) {
+            const auto& agg = aggregations[i];
+            if (!agg.NewRbo) {
+                continue;
+            }
+            const bool avg = agg.Kind == EAggregationKind::Avg;
+            const bool present = agg.CountColumn && scalarTypes[agg.Column]->IsOptional();
+            native.Descriptors.push_back({
+                avg ? "avg" : agg.Kind == EAggregationKind::Sum ? "sum" : present ? "count_present" : "count_rows",
+                avg ? (agg.Finalizer == "identity" ? TString("avg") : TString("avg_") + agg.Finalizer) : agg.Finalizer,
+                agg.Kind != EAggregationKind::Count || present ? std::vector<ui32>{ui32(agg.Column)} : std::vector<ui32>{},
+                {ui32(keys.size()) + i}, {i}});
+        }
+        Y_ENSURE(!native.Descriptors.empty(), "Native version requires at least one NewRBO aggregation");
+        native.Version = nativeVersion;
+    }
+    if (dqAggregate) {
+        Cerr << "DQ graph=" << (stream ? "Stream" : "Flow") << " native version=" << native.Version
+            << " descriptors=" << native.Descriptors.size() << Endl;
+        for (const auto& d : native.Descriptors) {
+            Cerr << "Native pair " << d.Aggregation << '/' << d.Finalizer << Endl;
+        }
+    }
     TRuntimeNode output;
     if (dqAggregate) {
-        output = pb.FromFlow(pb.DqHashAggregate(input, Spilling, keyExtractor, init, update, finish));
+        output = pb.DqHashAggregate(input, Spilling, keyExtractor, init, update, finish, native);
+        if (!stream) {
+            output = pb.FromFlow(output);
+        }
     } else {
         output = pb.FromFlow(pb.WideCombiner(input, 0, keyExtractor, init, update, finish));
     }
@@ -1290,11 +1400,20 @@ std::vector<EDataSlot> MakeOutputSlots(
             continue;
         }
         Y_ENSURE(aggregation.Column < inputBlockTypes.size(),
-            "Sum column index exceeds input transform output width");
+            "Aggregation column index exceeds input transform output width");
         const auto inputSlot = GetBlockItemDataSlot(inputBlockTypes[aggregation.Column]);
-        Y_ENSURE(IsSummable(inputSlot), "Cannot sum aggregation input column "
+        Y_ENSURE(IsSummable(inputSlot), "Cannot sum or average aggregation input column "
             << aggregation.Column << " of type " << NUdf::GetDataTypeInfo(inputSlot).Name);
-        result.push_back(promoteSums ? GetBlockSumResultSlot(inputSlot) : inputSlot);
+        if (aggregation.Kind == EAggregationKind::Avg) {
+            result.push_back(EDataSlot::Double);
+            continue;
+        }
+        if (aggregation.NewRbo) {
+            Y_ENSURE(inputSlot == EDataSlot::Int8 || inputSlot == EDataSlot::Int16 || inputSlot == EDataSlot::Int32 || inputSlot == EDataSlot::Int64 ||
+                inputSlot == EDataSlot::Uint8 || inputSlot == EDataSlot::Uint16 || inputSlot == EDataSlot::Uint32 || inputSlot == EDataSlot::Uint64,
+                "NewRBO predefined sums require integer inputs");
+        }
+        result.push_back((promoteSums || aggregation.NewRbo) ? GetBlockSumResultSlot(inputSlot) : inputSlot);
     }
     return result;
 }
@@ -1373,11 +1492,15 @@ size_t CountBlockResults(const TUnboxedValue& stream, size_t outputWidth)
 template<bool LLVM, bool Spilling>
 TRunResult MeasureGraph(IComputationGraph& graph, size_t outputWidth)
 {
+    TPerfCounters counters;
+    TRunResult result;
+    auto& stats = result.Execution.emplace();
     const long maxRssBefore = GetMaxRSS();
+    counters.Start();
     const auto start = GetThreadCPUTime();
     const size_t outputRows = CountBlockResults(graph.GetValue(), outputWidth);
-    TRunResult result;
-    result.ResultTime = GetThreadCPUTimeDelta(start);
+    stats.ThreadTime = GetThreadCPUTimeDelta(start);
+    counters.Stop(stats);
     result.MaxRSSDelta = GetMaxRSSDelta(maxRssBefore);
     Cerr << "Output row count: " << outputRows << Endl;
     return result;
@@ -1512,7 +1635,7 @@ void RunTestDqBlock(TRunParams params, TTestResultCollector& printout)
     auto graph = blockCombineHashed
         ? BuildBlockCombineHashedGraph(*setup, inputBlockTypes, keys, aggregations)
         : BuildGraph(
-            *setup, inputBlockTypes, keys, aggregations, true, true, aggregationAst.Get());
+            *setup, inputBlockTypes, keys, aggregations, true, true, aggregationAst.Get(), false, params.DqNativeVersion, params.DqBlocksStream);
     if (aggregationAst) {
         outputSlots = aggregationAst->OutputSlots;
     }
@@ -1528,6 +1651,14 @@ void RunTestDqBlock(TRunParams params, TTestResultCollector& printout)
     }
     auto blockStream = TUnboxedValuePod(new TPrebuiltBlockStream(blockValues, params.NumRuns));
     graph->GetEntryPoint(0, true)->SetValue(graph->GetContext(), std::move(blockStream));
+
+    if (params.DqVerifyOnly) {
+        Verify<LLVM, Spilling>(
+            *graph, data, blockValues, keys, aggregations, outputSlots,
+            inputTransformAst, aggregationAst.Get(), params.NumRuns,
+            params.DqBlockImpl, blockCombineHashed);
+        return;
+    }
 
     std::optional<TRunResult> finalResult;
     for (int attempt = 1; attempt <= params.NumAttempts; ++attempt) {
@@ -1545,7 +1676,8 @@ void RunTestDqBlock(TRunParams params, TTestResultCollector& printout)
         } else {
             finalResult = result;
         }
-        Cerr << "Run time: " << result.ResultTime.MilliSeconds() << "ms" << Endl;
+        Cerr << "Run time: " << result.Execution->ThreadTime.MicroSeconds() << "us, cycles: "
+             << result.Execution->Cycles << ", instructions: " << result.Execution->Instructions << Endl;
     }
 
     if (params.EnableVerification) {

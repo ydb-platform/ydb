@@ -288,16 +288,14 @@ LIMIT 100
 
 ## Detailed information about session queries {#query-sessions}
 
-The following system view contains detailed information about current sessions and the queries being executed in them.
-
-* `.sys/query_sessions` — contains information about sessions and the queries being executed in them.
+The `.sys/query_sessions` system view contains information about current sessions, running queries, and queued queries.
 
 | Column | Description |
 | :--- | :--- |
 | `SessionId` | Unique session identifier.<br/>Type: `Utf8`.<br/>Key: `0`. |
 | `NodeId` | Identifier of the node where the session is running.<br/>Type: `Uint32`. |
 | `State` | Current session state.<br/>Type: `Utf8`. |
-| `Query` | Text of the last or currently executing query.<br/>Type: `Utf8`. |
+| `Query` | Text of the queued or running query. An empty string when the session is `IDLE`.<br/>Type: `Utf8`. |
 | `QueryCount` | Number of queries executed within this session.<br/>Type: `Uint32`. |
 | `ClientAddress` | Network address of the client that initiated the session.<br/>Type: `Utf8`. |
 | `ClientPID` | Process ID (PID) of the client application.<br/>Type: `Utf8`. |
@@ -305,13 +303,14 @@ The following system view contains detailed information about current sessions a
 | `ClientSdkBuildInfo` | Client SDK build information.<br/>Type: `Utf8`. |
 | `ApplicationName` | Application name specified by the client when connecting.<br/>Type: `Utf8`. |
 | `SessionStartAt` | Session start (creation) time.<br/>Type: `Timestamp`. |
-| `QueryStartAt` | Start time of the current query execution.<br/>Type: `Timestamp`. |
-| `StateChangeAt` | Time of the last session state change.<br/>Type: `Timestamp`. |
+| `QueryStartAt` | Time when the query started executing. Returns `NULL` in the `IDLE` and `QUEUED` states.<br/>Type: `Timestamp`. |
+| `StateChangeAt` | Time of the last session state change. For `QUEUED`, this is when the query entered the queue. For `EXECUTING`, this is when execution started.<br/>Type: `Timestamp`. |
 | `UserSID` | Security ID of the user owning the session.<br/>Type: `Utf8`. |
-| `WmPoolId` | Identifier of the Workload Manager pool in which the session query is executed.<br/>Type: `Utf8`. |
-| `WmState` | Query state in Workload Manager.<br/>Type: `Utf8`. |
-| `WmEnterTime` | Time when the query transitioned to PENDING or DELAYED status.<br/>Type: `Timestamp`. |
-| `WmExitTime` | Time when the query was submitted for execution.<br/>Type: `Timestamp`. |
+| `WmPoolId` | ID of the resource pool where the query is queued or running.<br/>Type: `Utf8`. |
+| `WmClassifiedBy` | How the resource pool was selected for the query.<br/>Type: `Utf8`. |
+| `WmState` | Deprecated. Always returns `NULL`.<br/>Type: `Utf8`. |
+| `WmEnterTime` | Deprecated. Always returns `NULL`.<br/>Type: `Timestamp`. |
+| `WmExitTime` | Deprecated. Always returns `NULL`.<br/>Type: `Timestamp`. |
 | `DurationUs` | Execution time of the current query since `QueryStartAt`, in microseconds. Time spent waiting in the Workload Manager queue is not included.<br/>Type: `Uint64`. |
 | `CpuTimeUs` | CPU time accumulated by the current query according to the latest statistics snapshot, in microseconds.<br/>Type: `Uint64`. |
 | `ComputeMemoryBytes` | Total current memory quota of the query's compute tasks, in bytes.<br/>Type: `Uint64`. |
@@ -325,17 +324,20 @@ The values of these columns come from the latest published statistics snapshot. 
 
 In the first snapshot, `ReadIngressBytesRate` is `NULL` because calculating a rate requires two measurements. In later snapshots, the value is also `NULL` if no fresh query execution statistics report has arrived since the previous publication. A value of `0` means that a fresh report was received, but the read bytes counter did not increase.
 
-Possible values of the `WmState` field:
+The `State` field has the following values.
 
-* `NONE` - Not being processed.
-* `PENDING` - Being processed (in classification/routing).
-* `DELAYED` - In queue.
-* `EXITED` - Submitted for execution.
+* `IDLE` — the session is waiting for a query.
+* `QUEUED` — the query is waiting in the Workload Manager queue.
+* `EXECUTING` — the query is running.
 
-Possible values of the `State` field:
+The `WmClassifiedBy` field indicates how the resource pool was selected.
 
-* `IDLE` - Session is waiting for a query.
-* `EXECUTING` - Query is being executed.
+* `USER` — the user explicitly specified the pool.
+* `CLASSIFIER: <name>` — the named classifier selected the pool.
+* `NONE` — no classifier matched, so the query was routed to the `default` pool.
+* `SHARED_READING` — the system selected a pool for a streaming query that uses shared reading.
+
+When the session is `IDLE` or Workload Manager is disabled, both `WmPoolId` and `WmClassifiedBy` return `NULL`.
 
 ### Query examples {#query-sessions-examples}
 
@@ -390,7 +392,7 @@ SELECT
     SessionId,
     Query,
     State,
-    WmState,
+    WmClassifiedBy,
     ClientAddress
 FROM `.sys/query_sessions`
 WHERE ApplicationName = 'my_analytics_app'
@@ -633,6 +635,7 @@ System view structure:
 | `QueueSize` | Maximum queue size.<br/>Type: `Int32`. |
 | `DatabaseLoadCpuThreshold` | CPU load threshold of the entire database, in percent, after which queries are not sent for execution and remain in the queue.<br/>Type: `Double`. |
 | `TotalCpuLimitPercentPerNode` | Percentage of available CPU that all queries on the node can use in this resource pool.<br/>Type: `Double`. |
+| `TotalCpuGuaranteePercentPerNode` | Guaranteed share of CPU for the pool on each node, as a percentage. A value of `-1` means no guarantee is set.<br/>Type: `Double`. |
 
 ### Example {#resource_pools-examples}
 

@@ -1,0 +1,5 @@
+SELECT
+    Unwrap(CAST(1700000000123456 AS Timestamp64)) AS value
+FROM
+    Input
+;

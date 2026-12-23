@@ -987,10 +987,14 @@ public:
             }
         }
 
+        bool CountsTowardsGroupSpace(const TVSlotInfo& slot) const {
+            return !FailRealmStates || IsIncluded(FailRealmStates->at(slot.RingIdx));
+        }
+
         TStorageStatusFlags GetStorageStatusFlags() const {
             TStorageStatusFlags res;
             for (const TVSlotInfo *slot : VDisksInGroup) {
-                if (const auto& m = slot->Metrics; m.HasStatusFlags()) {
+                if (const auto& m = slot->Metrics; CountsTowardsGroupSpace(*slot) && m.HasStatusFlags()) {
                     res.Merge(m.GetStatusFlags());
                 }
             }
@@ -999,6 +1003,17 @@ public:
 
         bool IsPhysicalGroup() const {
             return !BlobDepotId && DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::NONE;
+        }
+
+        bool CanPublishRecommissionTarget() const {
+            using S = NKikimrBlobStorage::TGroupStatus;
+            return !VDisksInGroup.empty() && Status.OperatingStatus >= S::FULL && Status.OperatingStatus <= S::DEGRADED;
+        }
+
+        bool IsRecommissionTargetReady() const {
+            return !VDisksInGroup.empty() && std::ranges::all_of(VDisksInGroup, [](const TVSlotInfo *slot) {
+                return slot->IsReady && slot->Mood == TMood::Normal;
+            });
         }
 
         // Do the writes to this group (to its parts, for a bridged one) go to VDisks? The group to be decommitted keeps
@@ -1902,10 +1917,6 @@ private:
     std::optional<TString> PileOverridesError;
     std::optional<TYamlConfig> YamlConfig;
     ui64 YamlConfigHash = 0;
-    std::optional<TString> StorageYamlConfig; // if separate config is in effect
-    ui64 StorageYamlConfigVersion = 0;
-    ui64 StorageYamlConfigHash = 0;
-    ui64 ExpectedStorageYamlConfigVersion = 0;
     TBackoffTimer GetBlockBackoff{1, 1000};
 
     ui64 NextValidationCookie = 1;
@@ -2420,10 +2431,8 @@ private:
         const NACLib::TUserToken UserToken;
     };
 
-    ITransaction* CreateTxCommitConfig(std::optional<TYamlConfig>&& yamlConfig,
-        std::optional<std::optional<TString>>&& storageYamlConfig,
+    ITransaction* CreateTxCommitConfig(TYamlConfig&& yamlConfig,
         std::optional<NKikimrBlobStorage::TStorageConfig>&& storageConfig,
-        std::optional<ui64> expectedStorageYamlConfigVersion,
         std::unique_ptr<IEventHandle> handle,
         std::optional<bool> switchEnableConfigV2, std::optional<TAuditLogInfo>&& auditLogInfo);
 
@@ -3209,6 +3218,10 @@ public:
         }
         for (TGroupInfo *group : groups) {
             if (group->CalculateGroupStatus()) {
+                if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING &&
+                        group->VirtualGroupSetupMachineId && group->CanPublishRecommissionTarget()) {
+                    Send(group->VirtualGroupSetupMachineId, new TEvents::TEvBootstrap);
+                }
                 SysViewChangedGroups.insert(group->ID);
                 if (const auto proxy = group->BridgeProxyGroupId) {
                     SysViewChangedGroups.insert(*proxy);

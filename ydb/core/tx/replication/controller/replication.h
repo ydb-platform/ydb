@@ -6,6 +6,7 @@
 #include <ydb/core/scheme/scheme_pathid.h>
 
 #include <util/datetime/base.h>
+#include <util/generic/array_ref.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/ptr.h>
 
@@ -22,6 +23,7 @@ namespace NKikimrReplication {
 
 namespace NKikimr::NReplication::NController {
 
+class TTargetCdcTopic;
 struct TSchemaSyncState;
 
 class TReplication: public TSimpleRefCount<TReplication> {
@@ -41,6 +43,7 @@ public:
         IndexTable,
         Transfer,
         Topic,
+        CdcTopic,
     };
 
     enum class EDstState: ui8 {
@@ -52,6 +55,7 @@ public:
         Paused,
         Attaching, // Deprecated.
         WaitingImport,
+        PreparingCdc,
         Error = Max<ui8>()
     };
 
@@ -184,6 +188,7 @@ public:
     const ITarget* FindBaseTableTarget(const ITarget& indexTarget) const;
     void RemoveTarget(ui64 id);
     TVector<ITarget*> GetTargets() const;
+    TConstArrayRef<TTargetCdcTopic*> GetCdcChildren(ui64 parentId) const;
     bool HasIndexTableTargets() const;
     TVector<ITarget*> GetIndexTargets(const TString& tableSrcPath) const; // IndexTable targets of the table
     TVector<TString> GetTargetTablePaths() const;
@@ -217,6 +222,7 @@ public:
     const TString& GetIssue() const;
     const std::optional<TDuration> GetLag() const;
     void SetLagChangedCallback(std::function<void()> callback);
+    void SetProgressCallback(std::function<void()> callback);
     const NKikimrReplication::TReplicationLocationConfig& GetLocation() const;
 
     void SetNextTargetId(ui64 value);
@@ -257,6 +263,9 @@ public:
     void HoldTarget(ui64 id, const TString& error);
     bool IsTargetHeld(ui64 id) const;
     const TString* GetHeldError(ui64 id) const;
+    void MarkInitialSyncDone(ui64 id);
+    bool IsInitialSyncDone(ui64 id) const;
+    void SetScanCheckCursor(ui64 id); // in memory: after a restart checks start from the first target
     bool HasHeldTargets() const;
     bool ScheduleHeldRecheck(); // false while one is pending
     void OnHeldRecheck();
@@ -274,12 +283,15 @@ private:
 
 }; // TReplication
 
+bool IsTopicTarget(TReplication::ETargetKind kind);
+
 // Whether the replication takes over its destination tables as they are: they already exist and
 // already hold the data, so the controller demotes them in place instead of creating anything.
 bool IsSwitchover(const NKikimrReplication::TReplicationConfig& config);
 
 // Whether the set of tables follows the source. Decided at CREATE and never changed.
 bool IsSchemaSync(const NKikimrReplication::TReplicationConfig& config);
+bool FailsReplicationOnObjectError();
 
 // The state a replication is created in. One without an initial scan waits paused until its
 // destination tables have been filled and handed over; a switchover has nothing to wait for,

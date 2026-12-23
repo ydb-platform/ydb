@@ -173,6 +173,35 @@ void BufferedWriteUtf8String(const char* str, size_t len, TOutput* output)
     }
 }
 
+// Copies up to 64 bytes: a length in (N, 2N] takes two overlapping N-byte copies of the head and the tail, as in the
+// small-size paths of optimized memcpy() implementations. Shorter lengths are checked first since keys are mostly
+// short. A variable-length std::memcpy() is a libc call that dispatches on the size, which costs more than the copy
+// itself for typical keys and short values.
+constexpr size_t MaxShortCopyLength = 64;
+
+Y_FORCE_INLINE void CopyShort(char* destination, const char* source, size_t length)
+{
+    static_assert(MaxShortCopyLength <= 64);
+    YT_ASSERT(length <= MaxShortCopyLength);
+    if (length <= 4) {
+        for (const char* end = source + length; source != end; ++source, ++destination) {
+            *destination = *source;
+        }
+    } else if (length <= 8) {
+        std::memcpy(destination, source, 4);
+        std::memcpy(destination + length - 4, source + length - 4, 4);
+    } else if (length <= 16) {
+        std::memcpy(destination, source, 8);
+        std::memcpy(destination + length - 8, source + length - 8, 8);
+    } else if (length <= 32) {
+        std::memcpy(destination, source, 16);
+        std::memcpy(destination + length - 16, source + length - 16, 16);
+    } else {
+        std::memcpy(destination, source, 32);
+        std::memcpy(destination + length - 32, source + length - 32, 32);
+    }
+}
+
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -631,90 +660,329 @@ TBufferedBinaryYsonWriter::TBufferedBinaryYsonWriter(
     EYsonType type,
     bool enableRaw,
     std::optional<int> nestingLevelLimit)
-    : Type_(type)
+    : Current_(Buffer_)
+    , Limit_(Buffer_ + BufferThreshold)
+    , SeparatorDepth_(type != EYsonType::Node ? 1 : 0)
+    , SeparatorDepthLimit_(
+        std::min(nestingLevelLimit.value_or(std::numeric_limits<int>::max()), std::numeric_limits<int>::max() - 1) +
+        (type != EYsonType::Node ? 1 : 0))
+    , Stream_(stream)
     , EnableRaw_(enableRaw)
-    , TokenWriter_(std::make_optional<TUncheckedYsonTokenWriter>(stream, type))
-    , NestingLevelLimit_(nestingLevelLimit.value_or(std::numeric_limits<int>::max()))
+    , TopLevelSeparator_(type != EYsonType::Node)
 {
     YT_ASSERT(stream);
 }
 
-Y_FORCE_INLINE void TBufferedBinaryYsonWriter::WriteStringScalar(TStringBuf value)
+TBufferedBinaryYsonWriter::~TBufferedBinaryYsonWriter()
 {
-    TokenWriter_->WriteBinaryString(value);
-}
-
-Y_FORCE_INLINE void TBufferedBinaryYsonWriter::BeginCollection()
-{
-    ++Depth_;
-    if (Depth_ > NestingLevelLimit_) {
-        THROW_ERROR_EXCEPTION(EErrorCode::DepthLimitExceeded, "Depth limit exceeded while writing YSON")
-            .With("limit", NestingLevelLimit_);
+    try {
+        Flush();
+    } catch (...) {
     }
 }
 
-Y_FORCE_INLINE void TBufferedBinaryYsonWriter::EndNode()
+// Takes |limit| to work around aliasing: tokens are stored through char*, which may alias any object, so reading
+// #Limit_ after the stores would reload it from memory. For the same reason, the operations read #Limit_ and
+// #SeparatorDepth_ before storing the token.
+Y_FORCE_INLINE void TBufferedBinaryYsonWriter::Commit(char* current, char* limit)
 {
-    if (Type_ != EYsonType::Node || Depth_ > 0) [[likely]] {
-        TokenWriter_->WriteItemSeparator();
+    Current_ = current;
+
+    if (current >= limit) [[unlikely]] {
+        Refill();
+    }
+}
+
+void TBufferedBinaryYsonWriter::LeaveRegion()
+{
+    // The unwritten rest of the region becomes the tail.
+    CommittedSize_ += Current_ - RegionStart_;
+    TailBegin_ = Current_;
+    RegionStart_ = nullptr;
+    Current_ = Buffer_;
+    Limit_ = Buffer_ + BufferThreshold;
+}
+
+void TBufferedBinaryYsonWriter::Refill()
+{
+    if (RegionStart_) {
+        // The rest is too small for direct writes; keep it for the buffer contents.
+        LeaveRegion();
+    } else if (!Overflowed_) {
+        // The first overflow is written with #Write(), which is cheaper than #Next() and #Undo() for small documents.
+        Overflowed_ = true;
+        Flush();
+    } else {
+        size_t size = Current_ - Buffer_;
+        Current_ = Buffer_;
+        WriteToRegions({TStringBuf(Buffer_, size)});
+    }
+}
+
+void TBufferedBinaryYsonWriter::WriteToRegions(std::initializer_list<TStringBuf> parts)
+{
+    YT_ASSERT(!RegionStart_);
+    char* current = TailBegin_;
+    char* end = TailEnd_;
+    // A throwing #Next() must not leave a tail that was already filled.
+    TailBegin_ = nullptr;
+    TailEnd_ = nullptr;
+
+    for (auto data : parts) {
+        while (!data.empty()) {
+            if (current == end) {
+                void* region;
+                size_t regionSize = Stream_->Next(&region);
+
+                YT_VERIFY(regionSize != 0);
+
+                current = static_cast<char*>(region);
+                end = current + regionSize;
+            }
+
+            size_t chunkLength = std::min<size_t>(data.length(), end - current);
+            std::memcpy(current, data.data(), chunkLength);
+            current += chunkLength;
+            CommittedSize_ += chunkLength;
+            data.Skip(chunkLength);
+        }
+    }
+
+    if (static_cast<size_t>(end - current) >= MinRegionSize) {
+        RegionStart_ = current;
+        TailBegin_ = nullptr;
+        TailEnd_ = end;
+        Current_ = current;
+        Limit_ = end - MaxDirectWriteSize;
+    } else if (current != end) {
+        TailBegin_ = current;
+        TailEnd_ = end;
+    }
+}
+
+void TBufferedBinaryYsonWriter::WriteDataSlow(TStringBuf data)
+{
+    if (!Overflowed_ || data.length() >= LargeDataSize) {
+        // As in #Refill(), the first overflow goes with #Write(). Large data does too, so the stream can pass it
+        // through without an extra copy (e.g. #TBufferedOutput).
+        Flush();
+        Overflowed_ = true;
+        Stream_->Write(data.data(), data.length());
+        CommittedSize_ += data.length();
+        return;
+    }
+
+    if (RegionStart_) {
+        LeaveRegion();
+    }
+
+    size_t size = Current_ - Buffer_;
+    Current_ = Buffer_;
+    WriteToRegions({TStringBuf(Buffer_, size), data});
+}
+
+char* TBufferedBinaryYsonWriter::WriteStringSlow(char* current, TStringBuf value)
+{
+    Current_ = current;
+    WriteDataSlow(value);
+    return Current_;
+}
+
+void TBufferedBinaryYsonWriter::ThrowDepthLimitExceeded()
+{
+    THROW_ERROR_EXCEPTION(EErrorCode::DepthLimitExceeded, "Depth limit exceeded while writing YSON")
+        .With("limit", SeparatorDepthLimit_ - static_cast<int>(TopLevelSeparator_));
+}
+
+void TBufferedBinaryYsonWriter::ThrowStringTooLong(size_t length)
+{
+    THROW_ERROR_EXCEPTION("Binary YSON string length exceeds the signed 32-bit limit")
+        .With("length", length)
+        .With("limit", std::numeric_limits<i32>::max());
+}
+
+Y_FORCE_INLINE char* TBufferedBinaryYsonWriter::WriteString(char* current, char** limit, TStringBuf value)
+{
+    // A short string with its header and a separator fits into the slack.
+    static_assert(MaxDirectWriteSize >= 1 + MaxVarInt32Size + MaxShortCopyLength + 1);
+
+    if (value.length() > static_cast<size_t>(std::numeric_limits<i32>::max())) [[unlikely]] {
+        ThrowStringTooLong(value.length());
+    }
+
+    current[0] = NDetail::StringMarker;
+    current += 1 + WriteVarInt32(current + 1, static_cast<i32>(value.length()));
+
+    if (value.length() <= MaxShortCopyLength) [[likely]] {
+        CopyShort(current, value.data(), value.length());
+        return current + value.length();
+    }
+
+    // Leave room for one more byte.
+    if (value.length() < static_cast<size_t>(*limit + MaxDirectWriteSize - current)) [[likely]] {
+        std::memcpy(current, value.data(), value.length());
+        return current + value.length();
+    }
+
+    current = WriteStringSlow(current, value);
+    *limit = Limit_;
+    return current;
+}
+
+Y_FORCE_INLINE void TBufferedBinaryYsonWriter::WriteData(TStringBuf data)
+{
+    if (data.empty()) [[unlikely]] {
+        return;
+    }
+
+    char* current = Current_;
+    char* limit = Limit_;
+
+    if (data.length() <= static_cast<size_t>(limit + MaxDirectWriteSize - current)) [[likely]] {
+        std::memcpy(current, data.data(), data.length());
+        Commit(current + data.length(), limit);
+    } else {
+        WriteDataSlow(data);
     }
 }
 
 void TBufferedBinaryYsonWriter::Flush()
 {
-    TokenWriter_->Flush();
+    if (TailEnd_) [[unlikely]] {
+        FlushSlow();
+        return;
+    }
+
+    if (Current_ != Buffer_) {
+        size_t size = Current_ - Buffer_;
+        Current_ = Buffer_;
+        Stream_->Write(Buffer_, size);
+        CommittedSize_ += size;
+    }
+}
+
+void TBufferedBinaryYsonWriter::FlushSlow()
+{
+    if (RegionStart_) {
+        LeaveRegion();
+    }
+
+    size_t size = Current_ - Buffer_;
+    Current_ = Buffer_;
+    size_t tailSize = TailEnd_ - TailBegin_;
+    size_t chunkLength = std::min(size, tailSize);
+    std::memcpy(TailBegin_, Buffer_, chunkLength);
+    CommittedSize_ += chunkLength;
+    TailBegin_ = nullptr;
+    TailEnd_ = nullptr;
+
+    if (chunkLength < tailSize) {
+        Stream_->Undo(tailSize - chunkLength);
+    } else if (chunkLength < size) {
+        Stream_->Write(Buffer_ + chunkLength, size - chunkLength);
+        CommittedSize_ += size - chunkLength;
+    }
 }
 
 int TBufferedBinaryYsonWriter::GetDepth() const
 {
-    return Depth_;
+    return SeparatorDepth_ - static_cast<int>(TopLevelSeparator_);
 }
 
 ui64 TBufferedBinaryYsonWriter::GetTotalWrittenSize() const
 {
-    return TokenWriter_ ? TokenWriter_->GetTotalWrittenSize() : 0;
+    return CommittedSize_ + (Current_ - (RegionStart_ ? RegionStart_ : Buffer_));
 }
 
 void TBufferedBinaryYsonWriter::OnStringScalar(TStringBuf value)
 {
-    WriteStringScalar(value);
-    EndNode();
+    char* current = Current_;
+    char* limit = Limit_;
+    bool separator = SeparatorDepth_ != 0;
+    current = WriteString(current, &limit, value);
+    *current = NDetail::ItemSeparatorSymbol;
+    Commit(current + separator, limit);
 }
 
 void TBufferedBinaryYsonWriter::OnInt64Scalar(i64 value)
 {
-    TokenWriter_->WriteBinaryInt64(value);
-    EndNode();
+    char* current = Current_;
+    char* limit = Limit_;
+    bool separator = SeparatorDepth_ != 0;
+    current[0] = NDetail::Int64Marker;
+    current += 1 + WriteVarInt64(current + 1, value);
+    *current = NDetail::ItemSeparatorSymbol;
+    Commit(current + separator, limit);
 }
 
 void TBufferedBinaryYsonWriter::OnUint64Scalar(ui64 value)
 {
-    TokenWriter_->WriteBinaryUint64(value);
-    EndNode();
+    char* current = Current_;
+    char* limit = Limit_;
+    bool separator = SeparatorDepth_ != 0;
+    current[0] = NDetail::Uint64Marker;
+    current += 1 + WriteVarUint64(current + 1, value);
+    *current = NDetail::ItemSeparatorSymbol;
+    Commit(current + separator, limit);
 }
 
 void TBufferedBinaryYsonWriter::OnDoubleScalar(double value)
 {
-    TokenWriter_->WriteBinaryDouble(value);
-    EndNode();
+    char* current = Current_;
+    char* limit = Limit_;
+    bool separator = SeparatorDepth_ != 0;
+    current[0] = NDetail::DoubleMarker;
+    std::memcpy(current + 1, &value, sizeof(value));
+    current[1 + sizeof(value)] = NDetail::ItemSeparatorSymbol;
+    Commit(current + 1 + sizeof(value) + separator, limit);
 }
 
 void TBufferedBinaryYsonWriter::OnBooleanScalar(bool value)
 {
-    TokenWriter_->WriteBinaryBoolean(value);
-    EndNode();
+    char* current = Current_;
+    char* limit = Limit_;
+    bool separator = SeparatorDepth_ != 0;
+    current[0] = value ? NDetail::TrueMarker : NDetail::FalseMarker;
+    current[1] = NDetail::ItemSeparatorSymbol;
+    Commit(current + 1 + separator, limit);
 }
 
 void TBufferedBinaryYsonWriter::OnEntity()
 {
-    TokenWriter_->WriteEntity();
-    EndNode();
+    char* current = Current_;
+    char* limit = Limit_;
+    bool separator = SeparatorDepth_ != 0;
+    current[0] = NDetail::EntitySymbol;
+    current[1] = NDetail::ItemSeparatorSymbol;
+    Commit(current + 1 + separator, limit);
+}
+
+Y_FORCE_INLINE void TBufferedBinaryYsonWriter::BeginCollection(char symbol)
+{
+    if (SeparatorDepth_ >= SeparatorDepthLimit_) [[unlikely]] {
+        ThrowDepthLimitExceeded();
+    }
+
+    ++SeparatorDepth_;
+    char* current = Current_;
+    char* limit = Limit_;
+    *current = symbol;
+    Commit(current + 1, limit);
+}
+
+Y_FORCE_INLINE void TBufferedBinaryYsonWriter::EndCollection(char symbol)
+{
+    bool separator = --SeparatorDepth_ != 0;
+    char* current = Current_;
+    char* limit = Limit_;
+    current[0] = symbol;
+    current[1] = NDetail::ItemSeparatorSymbol;
+    Commit(current + 1 + separator, limit);
 }
 
 void TBufferedBinaryYsonWriter::OnBeginList()
 {
-    BeginCollection();
-    TokenWriter_->WriteBeginList();
+    BeginCollection(NDetail::BeginListSymbol);
 }
 
 void TBufferedBinaryYsonWriter::OnListItem()
@@ -722,51 +990,57 @@ void TBufferedBinaryYsonWriter::OnListItem()
 
 void TBufferedBinaryYsonWriter::OnEndList()
 {
-    --Depth_;
-    TokenWriter_->WriteEndList();
-    EndNode();
+    EndCollection(NDetail::EndListSymbol);
 }
 
 void TBufferedBinaryYsonWriter::OnBeginMap()
 {
-    BeginCollection();
-    TokenWriter_->WriteBeginMap();
+    BeginCollection(NDetail::BeginMapSymbol);
 }
 
 void TBufferedBinaryYsonWriter::OnKeyedItem(TStringBuf key)
 {
-    WriteStringScalar(key);
-    TokenWriter_->WriteKeyValueSeparator();
+    char* current = Current_;
+    char* limit = Limit_;
+    current = WriteString(current, &limit, key);
+    *current = NDetail::KeyValueSeparatorSymbol;
+    Commit(current + 1, limit);
 }
 
 void TBufferedBinaryYsonWriter::OnEndMap()
 {
-    --Depth_;
-    TokenWriter_->WriteEndMap();
-    EndNode();
+    EndCollection(NDetail::EndMapSymbol);
 }
 
 void TBufferedBinaryYsonWriter::OnBeginAttributes()
 {
-    BeginCollection();
-    TokenWriter_->WriteBeginAttributes();
+    BeginCollection(NDetail::BeginAttributesSymbol);
 }
 
 void TBufferedBinaryYsonWriter::OnEndAttributes()
 {
-    --Depth_;
-    TokenWriter_->WriteEndAttributes();
+    --SeparatorDepth_;
+    char* current = Current_;
+    char* limit = Limit_;
+    *current = NDetail::EndAttributesSymbol;
+    Commit(current + 1, limit);
 }
 
 void TBufferedBinaryYsonWriter::OnRaw(TStringBuf yson, EYsonType type)
 {
-    if (EnableRaw_) {
-        TokenWriter_->WriteRawNodeUnchecked(yson);
-        if (type == EYsonType::Node) {
-            EndNode();
-        }
-    } else {
+    if (!EnableRaw_) {
         TYsonConsumerBase::OnRaw(yson, type);
+        return;
+    }
+
+    WriteData(yson);
+
+    if (type == EYsonType::Node) {
+        char* current = Current_;
+        char* limit = Limit_;
+        bool separator = SeparatorDepth_ != 0;
+        *current = NDetail::ItemSeparatorSymbol;
+        Commit(current + separator, limit);
     }
 }
 

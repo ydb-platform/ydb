@@ -43,6 +43,7 @@ Y_UNIT_TEST(ExplicitDefaultsAreDistinctFromUnset) {
     check(&TRuntimeSettings::UdfProfileGraceCount);
     check(&TRuntimeSettings::UdfProfileExcludeModules);
     check(&TRuntimeSettings::UdfProfileHLLPrecision);
+    check(&TRuntimeSettings::FixedSwitchBehavior);
 }
 
 Y_UNIT_TEST(HostSettingPositionsAreDistinct) {

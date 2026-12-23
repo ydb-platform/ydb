@@ -8,6 +8,7 @@
 #include <util/digest/fnv.h>
 #include <util/digest/numeric.h>
 #include <yql/essentials/core/arrow_kernels/request/request.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 class TCalculationProcessor;
@@ -140,7 +141,7 @@ public:
     TGraphNode(const ui32 id, const std::shared_ptr<IResourceProcessor>& processor)
         : Identifier(id)
         , Processor(processor) {
-        YDB_LOG_VERIFY(Processor);
+        YDB_LOG_VERIFY_OR_THROW(Processor);
     }
 
     template <class TProcessor>
@@ -161,10 +162,12 @@ private:
     ui32 NodeId = 0;
     TGraphNode* GetProducerVerified(const TResourceAddress& resourceId) const {
         auto it = Producers.find(resourceId);
-        YDB_LOG_VERIFY(it != Producers.end());
+        YDB_LOG_VERIFY_OR_THROW(it != Producers.end());
         return it->second;
     }
     std::optional<TResourceAddress> GetOriginalAddress(TGraphNode* condNode) const;
+    bool IsNonNullableIndexPredicate(const TGraphNode* node) const;
+    bool CanUseIndexDenyAsFalse(const TGraphNode* node) const;
 
     void MergeFilters();
     void AddDeduplicationFilter();
@@ -213,17 +216,17 @@ private:
         return result;
     }
 
-    std::shared_ptr<NExecution::TCompiledGraph> Compile();
+    [[nodiscard]] TConclusion<std::shared_ptr<NExecution::TCompiledGraph>> Compile();
 
     TConclusionStatus Collapse(const bool deduplicationEnabled);
 
     void RegisterProducer(const TResourceAddress& resourceId, TGraphNode* node) {
-        YDB_LOG_VERIFY(Producers.emplace(resourceId, node).second);
+        YDB_LOG_VERIFY_OR_THROW(Producers.emplace(resourceId, node).second);
     }
 
     void ResetProducer(const TResourceAddress& resourceId, TGraphNode* node) {
         auto it = Producers.find(resourceId);
-        YDB_LOG_VERIFY(it != Producers.end());
+        YDB_LOG_VERIFY_OR_THROW(it != Producers.end());
         it->second = node;
     }
 
@@ -236,7 +239,10 @@ private:
         return NextResourceId;
     }
 
-    TGraph(std::vector<std::shared_ptr<IResourceProcessor>>&& processors, const IColumnResolver& resolver, const bool reserveIndexMemory);
+    TGraph(const IColumnResolver& resolver, const bool reserveIndexMemory);
+    // Builds the nodes and the edges of the wire program. A malformed program (a resource assigned twice, an argument
+    // without a producer) is reported as a failed conclusion.
+    [[nodiscard]] TConclusionStatus Initialize(std::vector<std::shared_ptr<IResourceProcessor>>&& processors);
 
 public:
     const std::map<ui64, std::shared_ptr<TGraphNode>>& GetNodes() const {
@@ -257,24 +263,27 @@ public:
         }
 
         void Add(const std::shared_ptr<IResourceProcessor>& processor) {
-            YDB_LOG_VERIFY(!Finished);
+            YDB_LOG_VERIFY_OR_THROW(!Finished);
             Processors.emplace_back(processor);
         }
 
         void EnableDeduplication() {
-            YDB_LOG_VERIFY(!Finished);
+            YDB_LOG_VERIFY_OR_THROW(!Finished);
             DeduplicationEnabled = true;
         }
 
         void EnableIndexMemoryReserve() {
-            YDB_LOG_VERIFY(!Finished);
+            YDB_LOG_VERIFY_OR_THROW(!Finished);
             ReserveIndexMemory = true;
         }
 
         TConclusion<std::shared_ptr<NExecution::TCompiledGraph>> Finish() {
-            YDB_LOG_VERIFY(!Finished);
+            YDB_LOG_VERIFY_OR_THROW(!Finished);
             Finished = true;
-            TGraph graph(std::move(Processors), Resolver, ReserveIndexMemory);
+            TGraph graph(Resolver, ReserveIndexMemory);
+            if (auto status = graph.Initialize(std::move(Processors)); status.IsFail()) {
+                return status;
+            }
             if (auto status = graph.Collapse(DeduplicationEnabled); status.IsFail()) {
                 return status;
             }

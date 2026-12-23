@@ -172,6 +172,54 @@ Y_UNIT_TEST_SUITE(KqpNewYqlOptimizerPragma) {
         }
     }
 
+    Y_UNIT_TEST(NativeTableBindingsReusePlan) {
+        TCapturedLog logs(true);
+        auto settings = Settings(true, 0, logs);
+        settings.FeatureFlags.SetEnableFdwTempTableCache(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetCompileQueryCacheSize(10);
+        TKikimrRunner kikimr(settings);
+        CreateTables(kikimr);
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto select = [&](const TString& path, bool hit) {
+            const auto start = logs.Snapshot().size();
+            const auto result = session.ExecuteQuery(BindTables({path}) + "SELECT id FROM " + BoundTable(0),
+                NQuery::TTxControl::BeginTx().CommitTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic).TraceId("native-binding")).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStats()->GetCompilation()->IsFromCache(), hit);
+            if (!hit) {
+                CheckNative(logs, start, "native-binding", true);
+            }
+        };
+        select("/Root/a", false);
+        select("/Root/b", true);
+    }
+
+    Y_UNIT_TEST_TWIN(TableBindingsSurviveLateFallback, Native) {
+        TCapturedLog logs(true);
+        auto settings = Settings(Native, 4, logs);
+        settings.FeatureFlags.SetEnableFdwTempTableCache(true);
+        TKikimrRunner kikimr(settings);
+        CreateTables(kikimr);
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto start = logs.Snapshot().size();
+        const auto result = session.ExecuteQuery(BindTables({"/Root/a"}) +
+            "$x = RandomNumber(1); SELECT id FROM " + BoundTable(0), NQuery::TTxControl::NoTx(),
+            NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT(result.GetStats() && result.GetStats()->GetPlan());
+        NJson::TJsonValue plan;
+        NJson::ReadJsonTree(TString(*result.GetStats()->GetPlan()), &plan, true);
+        const auto& tables = plan["tables"].GetArraySafe();
+        UNIT_ASSERT_VALUES_EQUAL_C(tables.size(), 1, plan);
+        UNIT_ASSERT_VALUES_EQUAL_C(tables.front()["name"].GetStringSafe(), "/Root/a", plan);
+        if (Native) {
+            const auto evidence = logs.Snapshot().substr(start);
+            UNIT_ASSERT_STRING_CONTAINS(evidence, "New YQL pragma configuration started");
+            UNIT_ASSERT_STRING_CONTAINS(evidence, "Legacy YQL graph compilation started");
+        }
+    }
+
     Y_UNIT_TEST_TWIN(ProviderPragmasSurviveLateFallback, Native) {
         TCapturedLog logs(true);
         TKikimrRunner kikimr(Settings(Native, 4, logs));
@@ -199,6 +247,7 @@ Y_UNIT_TEST_SUITE(KqpNewYqlOptimizerPragma) {
         CreateTables(kikimr);
         auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
         const TVector<std::pair<TString, TString>> cases = {
+            {"PRAGMA ydb.TableBindings = 'invalid JSON';", "table bindings are disabled"},
             {"PRAGMA ydb.OptDisableTopSort = 'invalid';", "optdisabletopsort"},
             {"PRAGMA ydb.NoSuchSetting = 'true';", "nosuchsetting"},
             {"PRAGMA ydb.UseLlvm = 'true'; PRAGMA ydb.UseLlvm = default;", "cannot be reset to default"},

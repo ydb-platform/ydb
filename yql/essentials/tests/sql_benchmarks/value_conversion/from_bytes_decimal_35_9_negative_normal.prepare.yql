@@ -1,0 +1,5 @@
+SELECT
+    EvaluateExpr(Unwrap(ListConcat(ListReplicate('\xff', 15u)))) AS operand
+FROM
+    Input
+;

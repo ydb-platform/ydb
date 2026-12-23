@@ -13,6 +13,7 @@
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/datashard/datashard_impl.h>
 
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/kqp/ut/indexes/fulltext/kqp_fulltext_ut_common.h>
 #include <util/generic/array_ref.h>
@@ -5129,15 +5130,34 @@ Y_UNIT_TEST(ScanQueryRetainsFulltextIndexSnapshot) {
     kikimr.RunCall([&] { AddIndex(db, "fulltext_relevance"); });
 
     const auto sender = runtime.AllocateEdgeActor();
-    const auto shardFor = [&](const TString& path) {
-        const auto shards = GetTableShards(&server, sender, path);
-        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
-        auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ResolveTablet(runtime, shards.front())));
+    const auto makeShard = [&](ui64 shardId) {
+        auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ResolveTablet(runtime, shardId)));
         UNIT_ASSERT(shard);
         return shard;
     };
-    const auto* posting = shardFor("/Root/Texts/fulltext_idx/indexImplTable");
-    const auto* rowIds = shardFor("/Root/Texts/__ydb_unique_row_id/indexImplTable");
+    const auto postingShards = GetTableShards(&server, sender, "/Root/Texts/fulltext_idx/indexImplTable");
+    UNIT_ASSERT_VALUES_EQUAL(postingShards.size(), 1u);
+    const auto* posting = makeShard(postingShards.front());
+
+    // The unique index over __ydb_row_id is uniformly partitioned, so look up the shard that
+    // actually stores the row id of the document the query reads.
+    ui64 oldRowId = 0;
+    {
+        auto result = runtime.WaitFuture(db.ExecuteQuery(
+            R"sql(SELECT __ydb_row_id FROM `/Root/Texts` WHERE Key = "old"u;)sql",
+            NQuery::TTxControl::NoTx()));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        auto resultSet = result.GetResultSet(0);
+        UNIT_ASSERT_VALUES_EQUAL(resultSet.RowsCount(), 1);
+        TResultSetParser parser(resultSet);
+        UNIT_ASSERT(parser.TryNextRow());
+        oldRowId = parser.ColumnParser("__ydb_row_id").GetUint64();
+    }
+    const auto rowIdShards = GetTableShards(&server, sender, "/Root/Texts/__ydb_unique_row_id/indexImplTable");
+    UNIT_ASSERT(!rowIdShards.empty());
+    const size_t rowIdPart = (static_cast<unsigned __int128>(oldRowId) * rowIdShards.size()) >> 64;
+    UNIT_ASSERT_LT(rowIdPart, rowIdShards.size());
+    const auto* rowIds = makeShard(rowIdShards[rowIdPart]);
     NActors::TBlockEvents<TEvPipeCache::TEvForward> blocked(runtime, [&](const auto& ev) {
         const auto* forward = ev->Get();
         return forward->TabletId == posting->TabletID() && forward->Ev->Type() == TEvDataShard::TEvRead::EventType;
@@ -6120,13 +6140,10 @@ Y_UNIT_TEST(InsertWithFulltextRowIdSequenceBitReversed) {
         while (parser.TryNextRow()) {
             rowIds.push_back(parser.ColumnParser("__ydb_row_id").GetUint64());
         }
-        // The two matches below have opposite primary-key and document-ID orders.
-        UNIT_ASSERT_GT(rowIds[0], rowIds[1]);
-        // Bit-reversed values of consecutive small ints land in the high bits — they all become
-        // very large numbers and no two are adjacent. Plain monotonic 1,2,3,4 would fail this.
-        for (ui64 v : rowIds) {
-            UNIT_ASSERT_C(v > (ui64{1} << 60),
-                "Expected bit-reversed __ydb_row_id, got " << v << " — sequence value was not salted");
+        for (size_t i = 0; i < rowIds.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL_C(rowIds[i],
+                NKikimr::NTableIndex::NFulltext::RowIdFromSeq(i + 1),
+                "Expected bit-reversed __ydb_row_id for seq " << (i + 1) << ", got " << rowIds[i]);
         }
     }
 
@@ -6145,6 +6162,102 @@ Y_UNIT_TEST(InsertWithFulltextRowIdSequenceBitReversed) {
         NYdb::TResultSetParser parser(resultSet);
         UNIT_ASSERT(parser.TryNextRow());
         UNIT_ASSERT_VALUES_EQUAL(TString{parser.ColumnParser("Pk").GetUtf8()}, "pk-a");
+    }
+}
+
+Y_UNIT_TEST(InsertWithFulltextRowIdSequenceBitReversedCompact) {
+    // Same as InsertWithFulltextRowIdSequenceBitReversed, but with the compact fulltext index
+    // (EIndexTypeGlobalFulltextCompact). __ydb_row_id must be bit-reversed regardless of index kind.
+    auto kikimr = KikimrRowIdOptInCompact();
+    auto db = kikimr.GetQueryClient();
+
+    CreateRowIdTable(db);
+    AddUniqueRowIdIndex(db);
+    AddFulltextIndexPlain(db);
+
+    {
+        TString query = R"sql(
+            INSERT INTO `/Root/RowIdTexts` (Pk, Text, Data) VALUES
+                ("pk-a"u, "alpha alpha"u, "data a"u),
+                ("pk-b"u, "beta beta"u,   "data b"u),
+                ("pk-c"u, "gamma gamma"u, "data c"u),
+                ("pk-d"u, "delta delta"u, "data d"u);
+        )sql";
+        auto result = db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+    }
+
+    {
+        TString query = R"sql(
+            SELECT Pk, __ydb_row_id FROM `/Root/RowIdTexts` ORDER BY Pk;
+        )sql";
+        auto result = db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+
+        auto resultSet = result.GetResultSet(0);
+        UNIT_ASSERT_VALUES_EQUAL(resultSet.RowsCount(), 4);
+
+        NYdb::TResultSetParser parser(resultSet);
+        TVector<ui64> rowIds;
+        while (parser.TryNextRow()) {
+            rowIds.push_back(parser.ColumnParser("__ydb_row_id").GetUint64());
+        }
+        for (size_t i = 0; i < rowIds.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL_C(rowIds[i],
+                NKikimr::NTableIndex::NFulltext::RowIdFromSeq(i + 1),
+                "Expected bit-reversed __ydb_row_id for seq " << (i + 1) << ", got " << rowIds[i]);
+        }
+    }
+}
+
+Y_UNIT_TEST(InsertWithFulltextRowIdSequenceBitReversedAfterDropIndex) {
+    // __ydb_row_id is generated as bit-reversed by column name, even when the table has no
+    // fulltext/JSON index anymore (e.g. after the index was dropped or its build was cancelled).
+    auto kikimr = KikimrRowIdOptIn();
+    auto db = kikimr.GetQueryClient();
+
+    CreateRowIdTable(db);
+    AddUniqueRowIdIndex(db);
+    AddFulltextIndexPlain(db);
+
+    auto exec = [&](const TString& query) {
+        auto result = db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+    };
+
+    exec(R"sql(
+        INSERT INTO `/Root/RowIdTexts` (Pk, Text, Data) VALUES
+            ("pk-a"u, "alpha alpha"u, "data a"u),
+            ("pk-b"u, "beta beta"u,   "data b"u);
+    )sql");
+
+    exec(R"sql(
+        ALTER TABLE `/Root/RowIdTexts` DROP INDEX `fulltext_idx`;
+    )sql");
+
+    exec(R"sql(
+        INSERT INTO `/Root/RowIdTexts` (Pk, Text, Data) VALUES
+            ("pk-c"u, "gamma gamma"u, "data c"u),
+            ("pk-d"u, "delta delta"u, "data d"u);
+    )sql");
+
+    auto result = db.ExecuteQuery(R"sql(
+        SELECT Pk, __ydb_row_id FROM `/Root/RowIdTexts` ORDER BY Pk;
+    )sql", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+
+    auto resultSet = result.GetResultSet(0);
+    UNIT_ASSERT_VALUES_EQUAL(resultSet.RowsCount(), 4);
+
+    NYdb::TResultSetParser parser(resultSet);
+    TVector<ui64> rowIds;
+    while (parser.TryNextRow()) {
+        rowIds.push_back(parser.ColumnParser("__ydb_row_id").GetUint64());
+    }
+    for (size_t i = 0; i < rowIds.size(); ++i) {
+        UNIT_ASSERT_VALUES_EQUAL_C(rowIds[i],
+            NKikimr::NTableIndex::NFulltext::RowIdFromSeq(i + 1),
+            "Expected bit-reversed __ydb_row_id for seq " << (i + 1) << ", got " << rowIds[i]);
     }
 }
 

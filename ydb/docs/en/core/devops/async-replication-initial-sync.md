@@ -77,7 +77,8 @@ Also use [`scheme describe`](../reference/ydb-cli/commands/scheme-describe.md) t
 | Object | Changefeed path |
 | --- | --- |
 | Table | `source_path/source_changefeed_name` |
-| Index implementation table | `source_path/indexImplTable/source_changefeed_name` |
+| Implementation table of a synchronous secondary index, including a unique index | `source_path/indexImplTable/source_changefeed_name` |
+| Implementation table of a vector, full-text, or JSON index | `source_path/source_changefeed_name` |
 
 Use the field values from the replication description in these paths. To check the settings, run:
 
@@ -177,7 +178,7 @@ ALTER ASYNC REPLICATION my_replication SET (STATE = 'STANDBY');
 
 The target checks that the restored table schemas match the source schemas and attaches the tables as replica objects. The check covers the primary key, columns, their types, column families, and indexes. Attached tables become read-only, and replication starts applying accumulated changes.
 
-Synchronous secondary indexes, including unique indexes, are supported. Restored vector indexes are deleted when tables are attached to replication. For more information, see [Restrictions](../concepts/async-replication.md#restrictions).
+The target attaches vector, full-text, and JSON indexes if their data was restored from the backup. If the import rebuilt one of these indexes from the table rows, attachment fails. See [asynchronous replication restrictions](../concepts/async-replication.md#restrictions) for the list of supported indexes.
 
 Records are read from the changefeeds created before the export. They may include changes already reflected in the backup. Until the accumulated records have been processed, the target data may change and does not yet match the current source state.
 

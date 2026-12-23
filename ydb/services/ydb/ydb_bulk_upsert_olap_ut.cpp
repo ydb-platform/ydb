@@ -1,7 +1,9 @@
 #include "ydb_common_ut.h"
 
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
+#include <ydb/public/lib/yson_value/ydb_yson_value.h>
 
 #include <yql/essentials/public/issue/yql_issue.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
@@ -260,6 +262,66 @@ Y_UNIT_TEST_SUITE(YdbTableBulkUpsertOlap) {
             Cerr << "Negative (reordered columns): " << res.GetStatus() << Endl;
             UNIT_ASSERT(res.GetStatus() != EStatus::SUCCESS);
         }
+    }
+
+    Y_UNIT_TEST_TWIN(UpsertArrowDecimalPrecision, Enabled) {
+        auto config = GetAppConfig();
+        config.MutableColumnShardConfig()->SetEnableBulkUpsertValidation(Enabled);
+        TKikimrWithGrpcAndRootSchema server(config);
+        NYdb::TDriver driver(TDriverConfig().SetEndpoint("localhost:" + std::to_string(server.GetPort())));
+        NYdb::NTable::TTableClient client(driver);
+        auto session = client.GetSession().ExtractValueSync().GetSession();
+        const TString tablePath = "/Root/Decimals";
+        auto tableBuilder = client.GetTableBuilder();
+        tableBuilder
+            .AddNonNullableColumn("id", EPrimitiveType::Uint64)
+            .AddNullableColumn("amount", TDecimalType(3, 1))
+            .SetPrimaryKeyColumn("id");
+        auto created = session.CreateTable(tablePath, tableBuilder.Build()).ExtractValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+
+        const auto schema = arrow::schema({
+            arrow::field("id", arrow::uint64(), false),
+            arrow::field("amount", arrow::fixed_size_binary(16))
+        });
+        auto upsert = [&](std::initializer_list<std::optional<arrow::Decimal128>> coefficients) {
+            arrow::UInt64Builder ids;
+            arrow::FixedSizeBinaryBuilder amounts(schema->field(1)->type());
+            for (const auto& coefficient : coefficients) {
+                UNIT_ASSERT(ids.Append(ids.length()).ok());
+                if (coefficient) {
+                    UNIT_ASSERT(amounts.Append(coefficient->ToBytes()).ok());
+                } else {
+                    UNIT_ASSERT(amounts.AppendNull().ok());
+                }
+            }
+            auto batch = arrow::RecordBatch::Make(schema, coefficients.size(),
+                {ids.Finish().ValueOrDie(), amounts.Finish().ValueOrDie()});
+            return client.BulkUpsert(tablePath, NYdb::NTable::EDataFormat::ApacheArrow,
+                NArrow::SerializeBatchNoCompression(batch), NArrow::SerializeSchema(*schema)).ExtractValueSync();
+        };
+        auto read = [&] {
+            auto result = session.ExecuteDataQuery("SELECT amount FROM `/Root/Decimals` ORDER BY id",
+                NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return result.GetResultSet(0);
+        };
+
+        auto overflow = upsert({999, 1000});
+        if (Enabled) {
+            UNIT_ASSERT_EQUAL_C(overflow.GetStatus(), EStatus::BAD_REQUEST, overflow.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(overflow.GetIssues().ToString(), "Decimal value out of range in column amount at row 1");
+            UNIT_ASSERT_VALUES_EQUAL(read().RowsCount(), 0);
+        } else {
+            UNIT_ASSERT_C(overflow.IsSuccess(), overflow.GetIssues().ToString());
+        }
+
+        // YDB reserves ±10^35 for infinities and 10^35 + 1 for NaN.
+        const auto inf = arrow::Decimal128::GetScaleMultiplier(NKikimr::NScheme::DECIMAL_MAX_PRECISION);
+        auto accepted = upsert({999, -999, std::nullopt, inf, -inf, inf + 1});
+        UNIT_ASSERT_C(accepted.IsSuccess(), accepted.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(read()),
+            R"([[["99.9"]];[["-99.9"]];[#];[["inf"]];[["-inf"]];[["nan"]]])");
     }
 
     Y_UNIT_TEST(UpsertArrowDupField) {

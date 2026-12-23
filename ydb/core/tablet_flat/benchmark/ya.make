@@ -22,3 +22,7 @@ PEERDIR(
 )
 
 END()
+
+RECURSE(
+    trygetpage
+)

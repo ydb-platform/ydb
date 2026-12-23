@@ -861,10 +861,13 @@ void TYsonPullParser::TraverseComplexValueOrAttributes(
             visitor->OnString(previousItem.UncheckedAsString());
             return;
 
+        case EYsonItemType::EndList:
+            THROW_ERROR_EXCEPTION("Unexpected %Qlv while expecting a value",
+                previousItem.GetType());
+
         case EYsonItemType::EndOfStream:
         case EYsonItemType::EndAttributes:
         case EYsonItemType::EndMap:
-        case EYsonItemType::EndList:
             YT_ABORT();
     }
     YT_ABORT();

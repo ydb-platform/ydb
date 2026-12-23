@@ -15,18 +15,20 @@ def logbroker_federation(request):
     try:
         federation.start()
         cluster_count = len(federation.ydb_cluster_endpoints)
-        query_names = [f"stop_cluster_{cluster_count}_{mode}" for mode in ("unbalanced", "balanced")]
+        scenarios = {f"stop_cluster_{cluster_count}_{mode}": 4 for mode in ("unbalanced", "balanced")}
         if cluster_count == 3:
-            query_names.append("sledge_hammer")
+            scenarios["sledge_hammer"] = 4
+            scenarios["different_partition_counts"] = 2
+            scenarios.update({f"partition_watermarks_{cluster}": 2 for cluster in federation.ydb_cluster_endpoints})
         # Create every scenario's topics while all clusters are healthy. After a stop,
         # CM may need a reconciliation cycle before provisioning another topic.
         with ydb.Driver(endpoint=f"grpc://{federation.cm_endpoint}", database="/logbroker-federation/admin") as driver:
             driver.wait(timeout=10, fail_fast=True)
-            for query_name in query_names:
+            for query_name, partitions_count in scenarios.items():
                 for direction in ("input", "output"):
                     driver.topic_client.create_topic(
                         f"{query_name}-{direction}",
-                        min_active_partitions=4,
+                        min_active_partitions=partitions_count,
                         consumers=["/logbroker-federation/admin/consumer"],
                     )
         yield federation

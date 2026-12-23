@@ -119,11 +119,14 @@ namespace {
     }
 
     template <typename TSettings>
-    void ExpandItems(
+    void AppendExpandedItems(
         NScheme::TSchemeClient& schemeClient,
         NTable::TTableClient tableClient,
         TSettings& settings,
+        const TExportItem& item,
         const TVector<TRegExMatch>& exclusionPatterns,
+        TStringBuf exportRoot,
+        std::optional<bool>& explicitItems,
         const TString& database = {},
         bool implicitRoot = false)
     {
@@ -142,66 +145,62 @@ namespace {
             listSettings.ListDirectorySettings_.Header({{YDB_CLIENT_CAPABILITIES, YDB_CLIENT_CAPABILITY_EXPLICIT_EXPORT_ITEMS}});
         }
 
-        std::optional<bool> explicitItems;
-        auto items(std::move(settings.Item_));
-        for (const auto& item : items) {
-            TStringBuf src(item.Src);
-            TStringBuf dst(item.Dst);
-            src.ChopSuffix(slash);
-            dst.ChopSuffix(slash);
+        TStringBuf src(item.Source);
+        TStringBuf dst(item.Destination);
+        src.ChopSuffix(slash);
+        dst.ChopSuffix(slash);
 
-            auto listing = RecursiveList(schemeClient, TString(src), listSettings);
-            NStatusHelpers::ThrowOnErrorOrPrintIssues(listing.Status);
-            if constexpr (!isYt) {
-                const bool supported = SupportsExplicitItems(listing.Status);
-                if (explicitItems && *explicitItems != supported) {
-                    throw TMisuseException() << "Directory export support changed while listing export items";
-                }
-                explicitItems = supported;
-                settings.ExplicitItems(supported);
+        auto listing = RecursiveList(schemeClient, TString(src), listSettings);
+        NStatusHelpers::ThrowOnErrorOrPrintIssues(listing.Status);
+        if constexpr (!isYt) {
+            const bool supported = SupportsExplicitItems(listing.Status);
+            if (explicitItems && *explicitItems != supported) {
+                throw TMisuseException() << "Directory export support changed while listing export items";
             }
-
-            // The explicit RPC checks attributes while resolving the selected
-            // entries. Legacy exports still require client-side table filtering.
-            if (!explicitItems.value_or(false)) {
-                if constexpr (!isYt) {
-                    std::erase_if(listing.Entries, [](const auto& entry) { return !FilterLegacyExportItems(entry); });
-                }
-                const auto status = tableClient.RetryOperationSync([&listing](NTable::TSession session) {
-                    return FilterNotExportableTables(session, listing.Entries);
-                });
-                NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
-            }
-
-            for (const auto& entry : listing.Entries) {
-                if (entry.Type == NScheme::ESchemeEntryType::Directory
-                    && !IsExportableDirectory(entry.Name, database)) {
-                    continue;
-                }
-                typename TSettings::TItem expanded{.Src = entry.Name, .Dst = {}};
-                // Only legacy servers expect the common prefix copied into
-                // every item. The explicit API derives automatic destinations.
-                if (dst && !(implicitRoot && explicitItems.value_or(false))) {
-                    expanded.Dst = TStringBuilder() << dst << TStringBuf(entry.Name).SubStr(src.size());
-                }
-                if constexpr (!isYt) {
-                    if (database == ".") {
-                        const TStringBuf root = settings.SourcePath_ ? TStringBuf(*settings.SourcePath_) : TStringBuf(".");
-                        expanded.Src = RelativeExportSource(expanded.Src, root);
-                    }
-                    if (*explicitItems) {
-                        const auto [it, inserted] = settings.ExpectedTypes_.emplace(expanded.Src, entry.Type);
-                        if (!inserted && it->second != entry.Type) {
-                            throw TMisuseException() << "Conflicting export types for " << expanded.Src;
-                        }
-                    }
-                }
-                settings.AppendItem(std::move(expanded));
-            }
+            explicitItems = supported;
+            settings.ExplicitItems(supported);
         }
-        // Filter logical names before the server merges aliases. For relative
-        // databases only the server knows the canonical path below source_path.
-        ExcludeItems(settings, exclusionPatterns);
+
+        // The explicit RPC checks attributes while resolving the selected
+        // entries. Legacy exports still require client-side table filtering.
+        if (!explicitItems.value_or(false)) {
+            if constexpr (!isYt) {
+                std::erase_if(listing.Entries, [](const auto& entry) { return !FilterLegacyExportItems(entry); });
+            }
+            const auto status = tableClient.RetryOperationSync([&listing](NTable::TSession session) {
+                return FilterNotExportableTables(session, listing.Entries);
+            });
+            NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
+        }
+
+        for (const auto& entry : listing.Entries) {
+            if (entry.Type == NScheme::ESchemeEntryType::Directory
+                && !IsExportableDirectory(entry.Name, database)) {
+                continue;
+            }
+            typename TSettings::TItem expanded{.Src = entry.Name, .Dst = {}};
+            if (IsItemExcluded(expanded, exclusionPatterns, exportRoot)) {
+                continue;
+            }
+            // Only legacy servers expect the common prefix copied into
+            // every item. The explicit API derives automatic destinations.
+            if (dst && !(implicitRoot && explicitItems.value_or(false))) {
+                expanded.Dst = TStringBuilder() << dst << TStringBuf(entry.Name).SubStr(src.size());
+            }
+            if constexpr (!isYt) {
+                if (database == ".") {
+                    const TStringBuf root = settings.SourcePath_ ? TStringBuf(*settings.SourcePath_) : TStringBuf(".");
+                    expanded.Src = RelativeExportSource(expanded.Src, root);
+                }
+                if (*explicitItems) {
+                    const auto [it, inserted] = settings.ExpectedTypes_.emplace(expanded.Src, entry.Type);
+                    if (!inserted && it->second != entry.Type) {
+                        throw TMisuseException() << "Conflicting export types for " << expanded.Src;
+                    }
+                }
+            }
+            settings.AppendItem(std::move(expanded));
+        }
     }
 
 } // anonymous namespace
@@ -311,10 +310,6 @@ int TCommandExportToYt::Run(TConfig& config) {
     settings.Port(YtPort);
     settings.Token(YtToken);
 
-    for (const auto& item : Items) {
-        settings.AppendItem({item.Source, item.Destination});
-    }
-
     if (Description) {
         settings.Description(Description);
     }
@@ -326,7 +321,10 @@ int TCommandExportToYt::Run(TConfig& config) {
 
     TSchemeClient schemeClient(driver);
     TTableClient tableClient(driver);
-    ExpandItems(schemeClient, tableClient, settings, ExclusionPatterns);
+    std::optional<bool> explicitItems;
+    for (const auto& item : Items) {
+        AppendExpandedItems(schemeClient, tableClient, settings, item, ExclusionPatterns, /* exportRoot */ "", explicitItems);
+    }
 
     TExportClient client(driver);
     TExportToYtResponse response = client.ExportToYt(std::move(settings)).GetValueSync();
@@ -349,17 +347,19 @@ void TCommandExportBase::Config(TConfig& config) {
     TYdbOperationCommand::Config(config);
     auto colors = NConsoleClient::AutoColors(Cout);
 
-    config.Opts->AddLongOption("root-path", "Root directory in database for the objects being exported, database root if not provided")
+    config.Opts->AddLongOption("root-path", "Export root directory, absolute or relative to the database. Defaults to the database root")
         .RequiredArgument("PATH").StoreResult(&CommonSourcePath);
 
-    config.Opts->AddLongOption("include", "Schema objects to be included in the export. Directories are traversed recursively. The option can be used multiple times")
+    config.Opts->AddLongOption("include", "Schema object path, absolute or relative to the export root directory. "
+        "Directories are traversed recursively. The option can be used multiple times")
         .RequiredArgument("PATH").Handler([this](const TString& arg) {
             TItem item;
             item.Source = arg;
             Items.emplace_back(std::move(item));
         });
 
-    config.Opts->AddLongOption("exclude", "Pattern (PCRE) for paths excluded from export operation")
+    config.Opts->AddLongOption("exclude", "Pattern (PCRE) to exclude paths relative to the export root directory, "
+        "including objects selected with --include and --item. Paths outside the root are matched in full")
         .RequiredArgument("STRING").Handler([this](const TString& arg) {
             if (arg.empty()) {
                 throw TMisuseException() << "--exclude requires a non-empty pattern";
@@ -431,8 +431,9 @@ void TCommandExportBase::Config(TConfig& config) {
 }
 
 void TCommandExportBase::ParseItems(TConfig& config, const TString& optionName) {
-    auto items = TItem::Parse(config, "item");
-    Items.insert(Items.end(), items.begin(), items.end());
+    for (auto& item : TItem::Parse(config, "item")) {
+        Items.emplace_back(std::move(item));
+    }
     if (Items.empty() && !CommonDestinationPrefix) {
         throw TMisuseException() << "No " << optionName << " was provided";
     }
@@ -444,7 +445,7 @@ void TCommandExportBase::Parse(TConfig& config) {
 }
 
 bool TCommandExportBase::ShouldExpandItems() const {
-    // Keep the CLI's logical-path filters and per-item destination semantics.
+    // A common destination lets the server expand directories when the CLI has no exclusions to apply.
     return !CommonDestinationPrefix || !ExclusionPatterns.empty();
 }
 
@@ -452,13 +453,23 @@ void TCommandExportBase::ExtractParams(TConfig& config) {
     TClientCommand::ExtractParams(config);
 
     const bool expandItems = ShouldExpandItems();
-    if (expandItems && CommonSourcePath) {
-        NConsoleClient::AdjustPath(CommonSourcePath, config);
+    const bool relativeDatabase = !config.Database.empty() && !config.Database.StartsWith('/');
+    // Normalize the root for directory listing when the CLI can resolve it against the database path.
+    if (CommonSourcePath && expandItems && !relativeDatabase) {
+        if (CommonSourcePath.StartsWith('/')) {
+            CommonSourcePath = NormalizePath(CommonSourcePath);
+        } else {
+            NConsoleClient::AdjustPath(CommonSourcePath, config);
+        }
+        if (CommonSourcePath.empty()) {
+            throw TMisuseException() << "Export root directory must be a path in the database. "
+                << "Omit --root-path to use the database root.";
+        }
     }
+
     for (auto& item : Items) {
         if (CommonSourcePath && item.Source && item.Source[0] != '/'
-            && (config.Database.empty() || config.Database.StartsWith('/')
-                || expandItems)) {
+            && (!relativeDatabase || expandItems)) {
             item.Source = CommonSourcePath + "/" + item.Source;
         }
         NConsoleClient::AdjustPath(item.Source, config);
@@ -511,10 +522,6 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
         return EXIT_FAILURE;
     }
 
-    for (const auto& item : Items) {
-        settings.AppendItem({item.Source, item.Destination});
-    }
-
     if (Description) {
         settings.Description(Description);
     }
@@ -536,15 +543,9 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
 
     settings.IncludeIndexData(IncludeIndexData);
 
-    const bool expandItems = ShouldExpandItems();
     const bool relativeDatabase = !config.Database.empty() && !config.Database.StartsWith('/');
-    const bool implicitRoot = settings.Item_.empty();
-    if (expandItems && implicitRoot) {
-        constexpr bool isFs = std::is_same_v<TSettings, NExport::TExportToFsSettings>;
-        const TString rootPath = relativeDatabase ? TString(".") : config.Database;
-        settings.AppendItem(typename TSettings::TItem{.Src = CommonSourcePath ? CommonSourcePath : rootPath, .Dst = !encryption && !isFs ? CommonDestinationPrefix : TString{}});
-    }
-
+    const TString sourceRoot = CommonSourcePath ? CommonSourcePath
+        : (relativeDatabase ? TString(".") : NormalizePath(config.Database));
     const auto driver = CreateDriver(config);
 
     using namespace NExport;
@@ -555,9 +556,26 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
     TExportClient client(driver);
     TTableClient tableClient(driver);
 
-    if (expandItems) {
-        ExpandItems(schemeClient, tableClient, settings, relativeDatabase ? TVector<TRegExMatch>{} : ExclusionPatterns,
-            relativeDatabase ? TString(".") : config.Database, implicitRoot);
+    if (ShouldExpandItems()) {
+        const TStringBuf exportRootForExclusions = relativeDatabase || ExclusionPatterns.empty() ? TStringBuf{} : TStringBuf(sourceRoot);
+        static const TVector<TRegExMatch> noExclusions;
+        const auto& exclusionPatterns = relativeDatabase ? noExclusions : ExclusionPatterns;
+        const TString database = relativeDatabase ? TString(".") : NormalizePath(config.Database);
+        std::optional<bool> explicitItems;
+        if (Items.empty()) {
+            constexpr bool isFs = std::is_same_v<TSettings, NExport::TExportToFsSettings>;
+            const TExportItem defaultRoot{
+                .Source = sourceRoot,
+                .Destination = !encryption && !isFs ? CommonDestinationPrefix : TString{},
+            };
+            AppendExpandedItems(schemeClient, tableClient, settings, defaultRoot, exclusionPatterns,
+                exportRootForExclusions, explicitItems, database, /* implicitRoot */ true);
+        } else {
+            for (const auto& item : Items) {
+                AppendExpandedItems(schemeClient, tableClient, settings, item, exclusionPatterns,
+                    exportRootForExclusions, explicitItems, database);
+            }
+        }
         if (relativeDatabase) {
             // Only the server knows how aliases resolve relative to the export root.
             for (const auto& pattern : ExclusionPatterns) {
@@ -577,6 +595,10 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
                 Cerr << "No items to export" << Endl;
             }
             return EXIT_FAILURE;
+        }
+    } else {
+        for (const auto& item : Items) {
+            settings.AppendItem({item.Source, item.Destination});
         }
     }
 

@@ -209,7 +209,7 @@ void TCommandImportBase::FillItems(TSettings& settings) const {
     }
 
     const bool hadItemsSpecified = !Items.empty() || !IncludePaths.empty(); // Two ways of setting items explicitly
-    ExcludeItems(settings, ExclusionPatterns);
+    ExcludeItems(settings, ExclusionPatterns, /* relativeRoot */ "");
 
     if (hadItemsSpecified && settings.Item_.empty()) {
         throw TMisuseException() << "No objects to import: the list of objects is empty after applying all filters";

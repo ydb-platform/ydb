@@ -2225,7 +2225,7 @@ bool TPartition::WaitingForPreviousBlobQuota() const {
 }
 
 bool TPartition::IsSubDomainOutOfSpace() const {
-    return SubDomainDiskQuotaExceeded || SubDomainStorageSpaceExhausted;
+    return !LegacySubDomainClear && (SubDomainDiskQuotaExceeded || SubDomainStorageSpaceExhausted);
 }
 
 bool TPartition::WaitingForSubDomainQuota(const ui64 withSize) const {

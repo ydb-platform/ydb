@@ -164,7 +164,7 @@ public:
             }
         }
 
-        Send(ParentActorId, new TEvCalculateStorageStatsResponse(std::move(storageStats)));
+        Send(ParentActorId, NActors::NewEvent<TEvCalculateStorageStatsResponse>(std::move(storageStats)));
     }
 
 private:

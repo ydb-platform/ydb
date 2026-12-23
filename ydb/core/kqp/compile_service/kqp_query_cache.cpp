@@ -113,6 +113,9 @@ public:
             auto stored = InsertLocked(uid, std::move(fresh), now, dropped);
             entry = &std::get<TQueryCacheEntryV2>(stored.Value);
             evicted = stored.Evicted;
+            if (Counters && evicted) {
+                Counters->CompileQueryCacheEvicted->Add(evicted);
+            }
             if (Enabled) {
                 if (pgModeChanged) {
                     QueryIndex.try_emplace(*result->Query, result->Uid);
@@ -302,6 +305,12 @@ public:
         return read;
     }
 
+    void ReportLookup(const TKqpDbCountersPtr& dbCounters, bool hit) const override {
+        if (Counters) {
+            Counters->ReportQueryCacheHit(dbCounters, hit);
+        }
+    }
+
     bool EraseIfCurrent(const TString& uid, const TQueryCacheEntryToken& expected) override {
         const TInstant now = NowFor(false);
         TDropped dropped;
@@ -349,7 +358,11 @@ public:
     }
 
     size_t EraseExpiredQueries() override {
-        return TBase::EraseExpired();
+        const auto expired = TBase::EraseExpired();
+        if (Counters && expired) {
+            Counters->CompileQueryCacheEvicted->Add(expired);
+        }
+        return expired;
     }
 
     void Clear() override {

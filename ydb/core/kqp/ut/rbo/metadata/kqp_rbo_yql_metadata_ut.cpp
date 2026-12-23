@@ -11,8 +11,10 @@
 #include <ydb/core/kqp/opt/rbo/kqp_operator.h>
 #include <ydb/core/kqp/opt/rbo/kqp_plan_conversion_utils.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo.h>
+#include <ydb/core/kqp/opt/rbo/kqp_rbo_cbo.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_rules.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_utils.h>
+#include <ydb/core/kqp/opt/rbo/rules/kqp_cbo_trees.h>
 #include <ydb/core/kqp/ut/rbo/kqp_rbo_test_helpers.h>
 #include <ydb/core/kqp/opt/rbo/traces/kqp_rbo_trace_output.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
@@ -564,6 +566,99 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT(map->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{id});
     }
 
+    Y_UNIT_TEST(SharedReadGatherClearsPartitioning) {
+        NTests::TIdTestContext f;
+        const auto id = f.Id("id");
+        auto read = f.Read({id});
+        read->Props.Metadata.emplace().ShuffledByColumns = {id};
+        auto hub = TReplicate::Create(read, f.Pos, f.Props.InfoUnitRegistry);
+        auto port = hub->AddOutput();
+        port->ComputeMetadata(f.RboCtx, f.Props);
+        UNIT_ASSERT(port->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{id});
+
+        auto map = f.Copies(port, {{f.Id(), id}});
+        auto filter = MakeIntrusive<TOpFilter>(port, f.Pos, f.Constant());
+        map->ComputeMetadata(f.RboCtx, f.Props);
+        filter->ComputeMetadata(f.RboCtx, f.Props);
+        UNIT_ASSERT(map->Props.Metadata->ShuffledByColumns.Items().empty());
+        UNIT_ASSERT(filter->Props.Metadata->ShuffledByColumns.Items().empty());
+    }
+
+    Y_UNIT_TEST(ReverseBlockJoinPreservesRequestedShuffleOrder) {
+        NTests::TIdTestContext f;
+        const auto a = f.Id(), b = f.Id(), x = f.Id(), y = f.Id();
+        auto relation = [&](const TString& name, TUnorderedIUs columns) {
+            return std::make_shared<NOpt::TRBORelOptimizerNode>(
+                TVector<TString>{name}, TOptimizerStatistics{}, f.Read(std::move(columns)));
+        };
+        auto plan = std::make_shared<TJoinOptimizerNode>(relation("L", {a, b}), relation("R", {x, y}),
+            TVector<TJoinColumn>{MakeCBOColumn("L", a), MakeCBOColumn("L", b)},
+            TVector<TJoinColumn>{MakeCBOColumn("R", x), MakeCBOColumn("R", y)},
+            EJoinKind::LeftJoin, EJoinAlgoType::ReverseBlockJoin, false, false);
+        plan->ShuffleLeftSideBy = plan->LeftJoinKeys;
+        plan->ShuffleRightSideBy = plan->RightJoinKeys;
+
+        // A parent join may rely on the requested order even if the scan offers the reverse.
+        auto join = CastOperator<TOpJoin>(ConvertOptimizedTree(plan, {}, f.Pos, f.ExprCtx, f.Props));
+        join->GetLeftInput()->Props.Metadata.emplace().ShuffledByColumns = {b, a};
+        join->GetRightInput()->Props.Metadata.emplace();
+        const auto [left, right] = GetInputPartitioning(*join, true);
+        UNIT_ASSERT((left == TOrderedIUs<>{a, b}));
+        UNIT_ASSERT((right == TOrderedIUs<>{x, y}));
+    }
+
+    Y_UNIT_TEST(JoinPartitioningFromMetadata) {
+        NTests::TIdTestContext f;
+        f.Config->OptShuffleElimination = true;
+        auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+        table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+        table.Metadata->DoesExist = true;
+        table.Metadata->Kind = EKikimrTableKind::Olap;
+        table.Metadata->PartitionedByColumns = {"b", "a"};
+
+        const auto a = f.Id("a"), b = f.Id("b"), c = f.Id("c");
+        const auto x = f.Id("a"), y = f.Id("b"), z = f.Id("c");
+        auto join = MakeIntrusive<TOpJoin>(f.Read({a, b, c}), f.Read({x, y, z}), f.Pos, "Inner",
+            TJoinIUs{{a, x}, {b, y}, {c, z}});
+        auto root = f.Root(join, {});
+        const auto check = [&](TOrderedIUs<> lhs, TOrderedIUs<> rhs) {
+            root->ComputePlanMetadata(f.RboCtx);
+            const auto [left, right] = GetInputPartitioning(*join, f.Config->GetEnableShuffleElimination());
+            UNIT_ASSERT(left == lhs && right == rhs);
+            UNIT_ASSERT(join->Props.Metadata->ShuffledByColumns == lhs);
+        };
+
+        // Preserve the storage order and subset, independently of predicate order.
+        check({b, a}, {y, x});
+        check({b, a}, {y, x});
+        join->JoinKeys = TJoinIUs{{a, y}, {b, x}, {c, z}};
+        check({b, a}, {x, y});
+        UNIT_ASSERT(!join->Props.JoinAlgo && !join->HasShuffleRequests());
+
+        // Empty CBO requests still have to match the current key pairs.
+        join->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
+        join->LeftShuffleBy.emplace();
+        join->RightShuffleBy.emplace();
+        check({b, a}, {x, y});
+        join->JoinKeys = TJoinIUs{{a, x}, {b, y}, {c, z}};
+        check({b, a}, {y, x});
+
+        // CBO can preserve one side or request a different order on both.
+        join->RightShuffleBy = TOrderedIUs<>{y, x};
+        check({b, a}, {y, x});
+        UNIT_ASSERT(join->LeftShuffleBy->Items().empty());
+        join->LeftShuffleBy = TOrderedIUs<>{a, b};
+        join->RightShuffleBy = TOrderedIUs<>{x, y};
+        check({a, b}, {x, y});
+
+        // Copying physical properties onto a reordered join must not carry over the old requests.
+        auto swapped = join->WithInputs(join->GetRightInput(), join->GetLeftInput(), TJoinIUs{{x, a}, {y, b}, {z, c}});
+        swapped->Props = join->Props;
+        UNIT_ASSERT(!swapped->HasShuffleRequests());
+        swapped->ComputeMetadata(f.RboCtx, root->PlanProps);
+        UNIT_ASSERT((swapped->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{y, x}));
+    }
+
     Y_UNIT_TEST(JoinShuffleReuseAfterCastsRequiresOrderedIds) {
         auto check = [](TVector<TString> partition, bool reuse, bool useAlias = false, EDataSlot rightType = EDataSlot::Int16) {
             NTests::TIdTestContext f;
@@ -577,8 +672,8 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             auto right = f.Read({x, y});
             auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, "Inner", TJoinIUs{{useAlias ? alias : a, x}, {b, y}});
             join->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
-            join->Props.LeftShuffleBy.emplace();
-            join->Props.RightShuffleBy = TOrderedIUs<>{x, y};
+            join->LeftShuffleBy.emplace();
+            join->RightShuffleBy = TOrderedIUs<>{x, y};
             auto root = f.Root(join, {});
             f.SetType(*left);
             auto& ctx = f.ExprCtx;
@@ -590,12 +685,12 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             right->Type = ctx.MakeType<TListExprType>(ctx.MakeType<TStructExprType>(fields));
 
             TMaterializeJoinKeyCastsStage().RunStage(*root, f.RboCtx);
-            const auto lhs = join->Props.LeftShuffleBy;
-            const auto rhs = join->Props.RightShuffleBy;
+            const auto lhs = join->LeftShuffleBy;
+            const auto rhs = join->RightShuffleBy;
             UNIT_ASSERT(lhs && rhs);
             UNIT_ASSERT_VALUES_EQUAL(lhs->Items().empty(), reuse);
             root->ComputePlanMetadata(f.RboCtx);
-            UNIT_ASSERT(join->Props.LeftShuffleBy == lhs && join->Props.RightShuffleBy == rhs);
+            UNIT_ASSERT(join->LeftShuffleBy == lhs && join->RightShuffleBy == rhs);
             UNIT_ASSERT(join->Props.Metadata->ShuffledByColumns == (reuse ? left->Props.Metadata->ShuffledByColumns : *lhs));
         };
         // Casting the right input preserves the left hash only on an exact match.
@@ -623,10 +718,10 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         auto parent = MakeIntrusive<TOpJoin>(map, f.Read({e}), f.Pos, "Inner", TJoinIUs{{c, e}});
         ab->Props.JoinAlgo = abc->Props.JoinAlgo = EJoinAlgoType::MapJoin;
         join->Props.JoinAlgo = parent->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
-        join->Props.LeftShuffleBy.emplace();
-        join->Props.RightShuffleBy = TOrderedIUs<>{d};
-        parent->Props.LeftShuffleBy.emplace();
-        parent->Props.RightShuffleBy = TOrderedIUs<>{e};
+        join->LeftShuffleBy.emplace();
+        join->RightShuffleBy = TOrderedIUs<>{d};
+        parent->LeftShuffleBy.emplace();
+        parent->RightShuffleBy = TOrderedIUs<>{e};
         auto root = f.Root(parent, {});
 
         // Equal Double representations of a and c do not imply equal Int64 values.
@@ -640,10 +735,10 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             op.Type = f.ExprCtx.MakeType<TListExprType>(f.ExprCtx.MakeType<TStructExprType>(fields));
         }
         TMaterializeJoinKeyCastsStage().RunStage(*root, f.RboCtx);
-        UNIT_ASSERT(join->Props.LeftShuffleBy == TOrderedIUs<>{c});
-        UNIT_ASSERT(join->Props.RightShuffleBy == TOrderedIUs<>{d});
+        UNIT_ASSERT(join->LeftShuffleBy == TOrderedIUs<>{c});
+        UNIT_ASSERT(join->RightShuffleBy == TOrderedIUs<>{d});
         // The parent can reuse the corrected hash through the intervening Map.
-        UNIT_ASSERT(parent->Props.LeftShuffleBy == TOrderedIUs<>{});
+        UNIT_ASSERT(parent->LeftShuffleBy == TOrderedIUs<>{});
         root->ComputePlanMetadata(f.RboCtx);
         UNIT_ASSERT(abc->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{a});
         UNIT_ASSERT(parent->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{c});

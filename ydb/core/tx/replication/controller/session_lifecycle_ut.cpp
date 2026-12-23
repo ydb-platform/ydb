@@ -3,6 +3,7 @@
 #include "source_stream_probe.h"
 
 #include <ydb/core/grpc_services/rpc_calls.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tx_helpers.h>
 #include <ydb/core/tx/replication/service/service.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -592,6 +593,178 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         s.Env.GetRuntime().WaitFor("completed pause without worker rows", [&] {
             return s.Describe().GetState().HasPaused() && !s.HasWorkerRow();
         }, TDuration::Seconds(30));
+    }
+
+    class TRegistrarFault {
+        TTestActorRuntime& Runtime;
+        TTestActorRuntime::TEventObserverHolder Observer;
+    public:
+        ui32 Requests = 0;
+        TActorId Registrar;
+
+        TRegistrarFault(TTestActorRuntime& runtime, NYdb::EStatus status)
+            : Runtime(runtime)
+            , Observer(runtime.AddObserver<TEvYdbProxy::TEvDescribeTopicRequest>(
+                [this, status](TEvYdbProxy::TEvDescribeTopicRequest::TPtr& ev) {
+                    const auto* sender = Runtime.FindActor(ev->Sender);
+                    if (!sender || sender->GetActivityType()
+                        != NKikimrServices::TActivity::REPLICATION_CONTROLLER_TABLE_WORKER_REGISTAR)
+                    {
+                        return;
+                    }
+                    ++Requests;
+                    if (Requests != 1) {
+                        return;
+                    }
+                    Registrar = ev->Sender;
+                    NYdb::NIssue::TIssues issues;
+                    if (status == NYdb::EStatus::UNAUTHORIZED || status == NYdb::EStatus::CLIENT_UNAUTHENTICATED) {
+                        NYdb::NIssue::TIssue issue("RegistrarPasswordMarker27516");
+                        issue.AddSubIssue(MakeIntrusive<NYdb::NIssue::TIssue>("RegistrarTokenMarker27516"));
+                        issues.AddIssue(issue);
+                    }
+                    Runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
+                        new TEvYdbProxy::TEvDescribeTopicResponse(NYdb::TStatus(status, std::move(issues)),
+                            Ydb::Topic::DescribeTopicResult()), 0, ev->Cookie));
+                    ev.Reset();
+                }))
+        {}
+    };
+
+    auto WaitRegistrarWorker(TSetup& s) {
+        for (ui32 i = 0; i < 50; ++i) {
+            s.ProcessQueues();
+            s.Env.GetRuntime().SimulateSleep(TDuration::MilliSeconds(200));
+        }
+        auto run = s.Env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(s.Edges[0], TDuration::Seconds(10));
+        UNIT_ASSERT_C(run, "registration did not produce a worker");
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(run->Get()->Record.GetWorker()), s.Worker);
+        UNIT_ASSERT(s.HasWorkerRow());
+        return run;
+    }
+
+    Y_UNIT_TEST(WorkerRegistrarRetriesUnavailableAndNonStaticInitialization) {
+        for (const auto status : {NYdb::EStatus::UNAVAILABLE, NYdb::EStatus::TRANSPORT_UNAVAILABLE,
+                NYdb::EStatus::CLIENT_UNAUTHENTICATED}) {
+            TSetup s(1);
+            auto& runtime = s.Env.GetRuntime();
+            CompleteRegistrarPause(s);
+            TRegistrarFault fault(runtime, status);
+            ui32 retries = 0;
+            auto wakeups = runtime.AddObserver<TEvents::TEvWakeup>([&](TEvents::TEvWakeup::TPtr& ev) {
+                if (ev->GetRecipientRewrite() == fault.Registrar) {
+                    ++retries;
+                }
+            });
+            s.AlterState("StandBy");
+            runtime.WaitFor("first registrar request rejected", [&] { return fault.Requests >= 1; }, TDuration::Seconds(30));
+            UNIT_ASSERT(s.Describe().GetState().HasStandBy());
+            runtime.SimulateSleep(TDuration::Seconds(10));
+            runtime.WaitFor("registrar scheduled retry request", [&] { return fault.Requests >= 2; }, TDuration::Seconds(30));
+            UNIT_ASSERT_GT(retries, 0);
+            WaitRegistrarWorker(s);
+            s.ReportLag(0, TDuration::Seconds(2));
+            s.ExpectLag(TDuration::Seconds(2));
+        }
+    }
+
+    Y_UNIT_TEST(ObsoleteRegistrarAuthenticationErrorKeepsReplacement) {
+        TSetup s(1);
+        auto& runtime = s.Env.GetRuntime();
+        CompleteRegistrarPause(s);
+        NActors::TBlockEvents<TEvPrivate::TEvWorkerRegistrationError> errors(runtime);
+        TRegistrarFault fault(runtime, NYdb::EStatus::UNAUTHORIZED);
+        s.AlterState("StandBy");
+        runtime.WaitFor("actual registrar authentication result", [&] { return errors.size() == 1; }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(errors.front()->Sender, fault.Registrar);
+        UNIT_ASSERT_STRING_CONTAINS(errors.front()->Get()->GetIssue(), "UNAUTHORIZED");
+        errors.Stop();
+        CompleteRegistrarPause(s);
+        s.AlterState("StandBy");
+        WaitRegistrarWorker(s);
+        UNIT_ASSERT_GT(fault.Requests, 1);
+        s.ReportLag(0, TDuration::Seconds(2));
+        s.ExpectLag(TDuration::Seconds(2));
+        ui32 stops = 0;
+        ui32 starts = 0;
+        auto stopObserver = runtime.AddObserver<TEvService::TEvStopWorker>([&](TEvService::TEvStopWorker::TPtr&) { ++stops; });
+        auto runObserver = runtime.AddObserver<TEvService::TEvRunWorker>([&](TEvService::TEvRunWorker::TPtr&) { ++starts; });
+        errors.Unblock();
+        s.Sync();
+        s.ProcessQueues(true);
+        UNIT_ASSERT(s.HasWorkerRow());
+        s.ReportLag(0, TDuration::Seconds(1));
+        s.ExpectLag(TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(stops, 0);
+        UNIT_ASSERT_VALUES_EQUAL(starts, 0);
+    }
+
+    Y_UNIT_TEST(WorkerRegistrarStopsAdoptedTransferAfterAuthenticationError) {
+        TSetup s(1, true);
+        auto& runtime = s.Env.GetRuntime();
+        TString logs;
+        TTestActorRuntimeBase::TEventFilter previousFilter;
+        previousFilter = runtime.SetEventFilter([&](TTestActorRuntimeBase& actorRuntime, TAutoPtr<IEventHandle>& ev) {
+            // The simulated executor delivers logs directly, before observers.
+            // This filter sees the event sent to the real logger fast path.
+            if (ev->HasEvent() && ev->GetTypeRewrite() == NLog::TEvLog::EventType) {
+                const auto* log = ev->Get<NLog::TEvLog>();
+                if (log->Component == NKikimrServices::REPLICATION_CONTROLLER) {
+                    logs += log->Line;
+                    if (log->StructuredMessage) {
+                        TStringBuilder fields;
+                        NActors::NStructuredLog::TTextWriter writer;
+                        writer.Write(fields, log->StructuredMessage.GetRef());
+                        logs += fields;
+                    }
+                    logs += '\n';
+                }
+            }
+            return previousFilter(actorRuntime, ev);
+        });
+        Y_DEFER { runtime.SetEventFilter(std::move(previousFilter)); };
+        TRegistrarFault fault(runtime, NYdb::EStatus::UNAUTHORIZED);
+        NActors::TBlockEvents<TEvPrivate::TEvWorkerRegistrationError> errors(runtime);
+        auto expectDurableError = [&] {
+            const auto desc = s.Describe();
+            UNIT_ASSERT(desc.GetState().HasError());
+            const auto issue = desc.GetState().GetError().issues(0).message();
+            UNIT_ASSERT_STRING_CONTAINS(issue, "authentication");
+            UNIT_ASSERT_STRING_CONTAINS(issue, "UNAUTHORIZED");
+            UNIT_ASSERT(!issue.Contains("RegistrarPasswordMarker27516"));
+            UNIT_ASSERT(!issue.Contains("RegistrarTokenMarker27516"));
+            const auto targetIssue = s.PersistedTargetError(s.Worker);
+            UNIT_ASSERT_STRING_CONTAINS(targetIssue, "UNAUTHORIZED");
+            UNIT_ASSERT_STRING_CONTAINS(issue, targetIssue);
+        };
+        s.Reboot();
+        runtime.WaitFor("restarted transfer registrar rejected", [&] { return errors.size() == 1; }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(errors.front()->Sender, fault.Registrar);
+        s.Status(0, true);
+        UNIT_ASSERT(s.HasWorkerRow());
+        errors.Stop().Unblock();
+        runtime.WaitFor("registrar failure committed", [&] {
+            return s.Describe().GetState().HasError();
+        }, TDuration::Seconds(30));
+        expectDurableError();
+        s.ProcessQueues();
+        // Consume the exact stop event. Edge observers may revisit a retained
+        // event while another mailbox fence is awaited, so do not count visits.
+        s.ExpectStop(0);
+        ui32 starts = 0;
+        auto noRestart = runtime.AddObserver<TEvService::TEvRunWorker>([&](TEvService::TEvRunWorker::TPtr&) { ++starts; });
+        s.AcknowledgeStop();
+        s.ProcessQueues(true);
+        UNIT_ASSERT_VALUES_EQUAL(starts, 0);
+        expectDurableError();
+        s.Reboot();
+        expectDurableError();
+        runtime.Send(runtime.GetActorSystem(0)->LoggerSettings()->LoggerActorId, s.Env.GetSender(),
+            new TLogComponentLevelRequest(NLog::PRI_TRACE, NKikimrServices::REPLICATION_CONTROLLER));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TLogComponentLevelResponse>(s.Env.GetSender(), TDuration::Seconds(5)));
+        UNIT_ASSERT_STRING_CONTAINS(logs, "Source authentication failed during worker registration");
+        UNIT_ASSERT(!logs.Contains("RegistrarPasswordMarker27516"));
+        UNIT_ASSERT(!logs.Contains("RegistrarTokenMarker27516"));
     }
 
     Y_UNIT_TEST(AdoptedWorkerAuthenticationFailureRestartsWithCurrentCredentials) {

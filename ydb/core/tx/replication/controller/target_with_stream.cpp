@@ -9,6 +9,7 @@
 #include "util.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/core/tx/replication/ydb_proxy/authentication.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/protos/metrics_config.pb.h>
 #include <ydb/core/protos/replication.pb.h>
@@ -31,8 +32,24 @@ namespace {
 
 class TWorkerRegistar: public TActorBootstrapped<TWorkerRegistar> {
     void Handle(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
+        const auto status = ev->Get()->Result.GetStatus();
+        YDB_LOG_TRACE("Handle", {"status", status});
+
+        const auto failure = ClassifyAuthFailure(status, GetAuthFailurePolicy(ConnectionParams));
+        if (failure != EAuthFailure::None) {
+            // Classify before logging the response: remote issues can contain credentials.
+            if (failure == EAuthFailure::Stop) {
+                auto result = MakeHolder<TEvPrivate::TEvWorkerRegistrationError>(ReplicationId, TargetId, status);
+                YDB_LOG_ERROR("Source authentication failed during worker registration", {"status", status});
+                Send(Parent, result.Release());
+                return PassAway();
+            }
+
+            // IAM initialization may exhaust one retry budget and recover later.
+            YDB_LOG_WARN("Source credentials initialization failed during worker registration",
+                {"status", status}, {"outcome", "retry"});
+            return Retry();
+        }
 
         const auto& result = ev->Get()->Result;
         if (!result.IsSuccess()) {

@@ -192,6 +192,7 @@ private:
     void Handle(TEvPrivate::TEvBootPersistedWorkers::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvRemoveWorker::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvCompleteWorkerSet::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvWorkerRegistrationError::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvRefreshCredentials::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvResumeDeferredAlter::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvSchemaChangeDstAlterTxId::TPtr& ev, const TActorContext& ctx);
@@ -302,6 +303,7 @@ private:
     class TTxDropStreamResult;
     class TTxCreateDstResult;
     class TTxAlterDstResult;
+    class TTxWorkerRegistrationError;
     class TTxRefreshCredentials;
     class TTxDropDstResult;
     class TTxResolveSecretResult;

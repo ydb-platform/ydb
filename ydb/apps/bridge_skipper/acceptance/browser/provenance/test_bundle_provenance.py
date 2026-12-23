@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 from types import SimpleNamespace
 import tarfile
 import tempfile
@@ -90,17 +91,19 @@ class BundleProvenanceTest(unittest.TestCase):
                 "bundle_manifest_sha256": digest(self.bundle / "bundle.json")
             }}}))
 
-    def resolve(self, registered=False):
+    def resolve(self, *, registered_bundle=None, local=True):
         resources = {"NODEJS_24_22_1_RESOURCE_GLOBAL": str(self.node)}
-        if registered:
-            resources["SKIPPER_BROWSER_RESOURCE_GLOBAL"] = str(self.bundle)
-        # Default cases explicitly exercise the local override described by D3,
-        # independently of the caller's real prepared-bundle environment.
-        with mock.patch.dict(os.environ, {"SKIPPER_PREPARED_BROWSER_BUNDLE": str(self.bundle)}), \
+        if registered_bundle is not None:
+            resources["SKIPPER_BROWSER_RESOURCE_GLOBAL"] = str(registered_bundle)
+        with mock.patch.dict(os.environ), \
                 mock.patch.object(self.browser_module.platform, "system", return_value="Darwin"), \
                 mock.patch.object(self.browser_module.platform, "machine", return_value="arm64"), \
                 mock.patch.object(self.browser_module.yatest.common, "source_path", return_value=str(self.registration)), \
                 mock.patch.object(self.browser_module.yatest.common, "global_resources", return_value=resources):
+            if local:
+                os.environ["SKIPPER_PREPARED_BROWSER_BUNDLE"] = str(self.bundle)
+            else:
+                os.environ.pop("SKIPPER_PREPARED_BROWSER_BUNDLE", None)
             return self.browser_module.resource_paths()
 
     def rejected(self, reason):
@@ -114,10 +117,16 @@ class BundleProvenanceTest(unittest.TestCase):
         self.assertEqual(browser, self.bundle / BROWSER)
 
     def test_valid_registered_bundle_is_accepted(self):
-        node, bundle, browser = self.resolve(registered=True)
+        node, bundle, browser = self.resolve(registered_bundle=self.bundle, local=False)
         self.assertEqual(node, self.node / "node")
         self.assertEqual(bundle, self.bundle)
         self.assertEqual(browser, self.bundle / BROWSER)
+
+    def test_registered_bundle_takes_precedence_over_local_bundle(self):
+        registered = shutil.copytree(self.bundle, self.root / "registered")
+        _, bundle, browser = self.resolve(registered_bundle=registered)
+        self.assertEqual(bundle, registered)
+        self.assertEqual(browser, registered / BROWSER)
 
     def test_forged_self_consistent_manifest_cannot_replace_browser(self):
         (self.bundle / BROWSER).write_bytes(b"different-chromium-with-forged-version-label")

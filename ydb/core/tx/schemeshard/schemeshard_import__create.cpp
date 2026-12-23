@@ -1449,31 +1449,23 @@ private:
         Send(Self->SelfId(), new TEvSchemeShard::TEvNotifyTxCompletion(ui64(item.WaitTxId)));
     }
 
-    TTxId GetActiveRestoreTxId(const TImportInfo& importInfo, ui32 itemIdx, TString* error = nullptr) {
+    TTxId GetActiveRestoreTxId(const TImportInfo& importInfo, ui32 itemIdx, TString& error) {
         Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
         const auto& item = importInfo.Items.at(itemIdx);
 
         Y_ABORT_UNLESS(item.State == EState::Transferring);
         Y_ABORT_UNLESS(item.DstPathId);
 
-        if (!Self->PathsById.contains(item.DstPathId)) {
+        const auto* path = Self->PathsById.FindPtr(item.DstPathId);
+        if (!path || (*path)->PathState != NKikimrSchemeOp::EPathStateRestore) {
             return InvalidTxId;
         }
 
-        auto path = Self->PathsById.at(item.DstPathId);
-        if (path->PathState != NKikimrSchemeOp::EPathStateRestore) {
+        if (!CheckValidatedRestoreDestination(Self, importInfo, item, error)) {
             return InvalidTxId;
         }
 
-        TString validationError;
-        if (!CheckValidatedRestoreDestination(Self, importInfo, item, validationError)) {
-            if (error) {
-                *error = std::move(validationError);
-            }
-            return InvalidTxId;
-        }
-
-        return path->LastTxId;
+        return (*path)->LastTxId;
     }
 
     // The finalize alter may have been accepted before WaitTxId was persisted (or before a
@@ -1937,7 +1929,8 @@ private:
                 switch (item.State) {
                 case EState::Transferring:
                     if (!CancelTransferring(*importInfo, itemIdx)) {
-                        txId = GetActiveRestoreTxId(*importInfo, itemIdx);
+                        TString ignoredError;
+                        txId = GetActiveRestoreTxId(*importInfo, itemIdx, ignoredError);
                     }
                     break;
 
@@ -2667,7 +2660,7 @@ private:
                     return DelayObjectCreation(importInfo, itemIdx, db, record.GetReason(), ctx);
                 } else if (item.State == EState::Transferring) {
                     TString error;
-                    txId = GetActiveRestoreTxId(*importInfo, itemIdx, &error);
+                    txId = GetActiveRestoreTxId(*importInfo, itemIdx, error);
                     if (error) {
                         return CancelAndPersist(db, importInfo, itemIdx, error, "restore destination failed");
                     }

@@ -496,6 +496,20 @@ bool IsEqWidthHistogramPointEstimateType(const TString& columnType) {
     return supported.contains(columnType);
 }
 
+double EstimateColumnEquality(const TOptimizerStatistics& left, const TString& leftName,
+                              const TOptimizerStatistics& right, const TString& rightName, bool negated) {
+    if (left.ColumnStatistics && right.ColumnStatistics) {
+        const auto lhs = EqualitySelectivityByDistinctCount(FindColumnStatistics(left, leftName));
+        const auto rhs = EqualitySelectivityByDistinctCount(FindColumnStatistics(right, rightName));
+        if (lhs && rhs) {
+            // With containment of the smaller domain, P(x = y) = 1 / max(NDV).
+            const double selectivity = std::min(lhs.GetRef(), rhs.GetRef());
+            return negated ? 1.0 - selectivity : selectivity;
+        }
+    }
+    return TWO_COLUMNS_DEFAULT_SELECTIVITY;
+}
+
 double TPredicateSelectivityComputer::ComputeInequalitySelectivity(
     const TExprBase& left,
     const TExprBase& right,
@@ -764,17 +778,11 @@ double TPredicateSelectivityComputer::ComputeLeafSelectivity(const TTreeNode& le
         }
 
         case EPredicateKind::TwoColumns: {
-            // x = y keeps the rows whose values agree, 1 / max(NDV) under containment of the smaller domain
             const auto left = leaf.Left ? IsAttribute(leaf.Left.GetRef()) : Nothing();
             const auto right = leaf.Right ? IsAttribute(leaf.Right.GetRef()) : Nothing();
-            if (leaf.Sign == EInequalityPredicateType::Equal && left && right && Stats && Stats->ColumnStatistics
+            if (leaf.Sign == EInequalityPredicateType::Equal && left && right && Stats
                     && PreservesDistinctValues(leaf.Left.GetRef()) && PreservesDistinctValues(leaf.Right.GetRef())) {
-                const auto leftDistinct = EqualitySelectivityByDistinctCount(FindColumnStatistics(*Stats, left.GetRef()));
-                const auto rightDistinct = EqualitySelectivityByDistinctCount(FindColumnStatistics(*Stats, right.GetRef()));
-                if (leftDistinct && rightDistinct) {
-                    const double selectivity = std::min(leftDistinct.GetRef(), rightDistinct.GetRef());
-                    return leaf.UnderNot ? 1.0 - selectivity : selectivity;
-                }
+                return EstimateColumnEquality(*Stats, left.GetRef(), *Stats, right.GetRef(), leaf.UnderNot);
             }
             return TWO_COLUMNS_DEFAULT_SELECTIVITY;
         }

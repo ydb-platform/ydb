@@ -1,4 +1,5 @@
 #include "../kqp_opt_property_solver.h"
+#include "../kqp_opt_join_condition_completion.h"
 #include "../properties/distribution.h"
 
 #include <ydb/core/kqp/opt/cbo/bench/kqp_join_hypergraph_generator.h>
@@ -313,7 +314,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         auto composite = graph.GetEdge(2);
         composite.RightJoinKeys.front().AttributeName = "y";
         graph.AddEdge(composite);
-        const TJoinCut cut(graph, ab, c, *graph.FindEdgeBetween(ab, c));
+        const TJoinCut cut(graph, ab, c);
         UNIT_ASSERT_VALUES_EQUAL(cut.Edges.size(), 4);
         TJoinKeyBuffer buffer;
         const auto conditions = buffer.Collect(cut);
@@ -333,11 +334,80 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         auto plan = TPropertyJoinSolver(graph, provider, Timeout).Solve();
         UNIT_ASSERT_VALUES_EQUAL(Order(plan), "(b,a)");
         UNIT_ASSERT(plan->JoinType == LeftJoin);
+        UNIT_ASSERT_DOUBLES_EQUAL(plan->Stats.Nrows, 6., 1e-10); // 20 rows, then the default column equality.
         auto tree = ConvertFromInternal(plan, false, nullptr);
         AddMissingConditions(graph, tree);
         UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.front().AttributeName, "y");
         UNIT_ASSERT_VALUES_EQUAL(tree->PostJoinConditions.size(), 1);
+    }
+
+    Y_UNIT_TEST(FilterAtFirstEligibleJoinChangesParentCost) {
+        TGraph graph;
+        for (auto name : {"a", "b", "c", "d"}) {
+            TOptimizerStatistics stats(BaseTable, 10, 2, 80);
+            stats.ColumnStatistics = MakeIntrusive<TOptimizerStatistics::TColumnStatMap>();
+            stats.ColumnStatistics->Data["x"].NumUniqueVals = TStringBuf(name) == "b" ? 10 : 4;
+            graph.AddNode(std::make_shared<TRelOptimizerNode>(name, stats));
+        }
+        // AB -> C is due at AC | B. The first actual bridge occurs later in
+        // the edge list. A second copy must not reduce the estimate twice.
+        graph.AddEdge({TSet(3), TSet(4), InnerJoin, false, false, true, {{"b", "x"}}, {{"c", "x"}}});
+        graph.AddEdge({TSet(1), TSet(4), InnerJoin, false, false, false, {{"a", "c"}}, {{"c", "a"}}});
+        graph.AddEdge({TSet(5), TSet(2), LeftJoin, false, false, false, {{"a", "b"}}, {{"b", "a"}}});
+        graph.AddEdge(graph.GetEdge(0));
+        graph.AddEdge({TSet(7), TSet(8), InnerJoin, false, false, false, {{"c", "d"}}, {{"d", "c"}}});
+        auto fsm = ShuffleOrderings(graph);
+        TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+        TProvider provider;
+        for (bool distribution : {false, true}) {
+            auto solve = [&](const TOptimizerHints& hints) {
+                return distribution
+                    ? TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve(hints)
+                    : TPropertyJoinSolver(graph, provider, Timeout).Solve(hints);
+            };
+            const auto plan = solve({});
+            const auto& child = plan->LeftArg->Stats;
+            UNIT_ASSERT_VALUES_EQUAL(Order(plan), "(((a,c),b),d)");
+            UNIT_ASSERT_VALUES_EQUAL(child.Cost, 130); // Join produces 40 rows before the filter.
+            UNIT_ASSERT_VALUES_EQUAL(child.Nrows, 4);
+            UNIT_ASSERT_VALUES_EQUAL(child.ByteSize, 96);
+            UNIT_ASSERT_DOUBLES_EQUAL(child.Selectivity, 0.1, 1e-10);
+            UNIT_ASSERT_VALUES_EQUAL(plan->Stats.Nrows, 8);
+            UNIT_ASSERT_VALUES_EQUAL(plan->Stats.Cost, 162);
+
+            auto tree = ConvertFromInternal(plan, distribution, &fsm.FDStorage);
+            AddMissingConditions(graph, tree);
+            const auto& join = static_cast<const TJoinOptimizerNode&>(*tree->LeftArg);
+            UNIT_ASSERT_VALUES_EQUAL(join.LeftJoinKeys.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(join.PostJoinConditions.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(join.StatsBeforeFilter->Nrows, 40);
+            UNIT_ASSERT_VALUES_EQUAL(join.StatsBeforeFilter->ByteSize, 960);
+            UNIT_ASSERT_VALUES_EQUAL(join.StatsBeforeFilter->Cost, join.Stats.Cost);
+            UNIT_ASSERT(tree->PostJoinConditions.empty());
+
+            TOptimizerHints hints;
+            hints.CardinalityHints->PushBack({"a", "b", "c"}, TCardinalityHints::Add, 2, {});
+            hints.BytesHints->PushBack({"a", "b", "c"}, TCardinalityHints::Replace, 240, {});
+            const auto hinted = solve(hints);
+            UNIT_ASSERT_VALUES_EQUAL(hinted->LeftArg->Stats.Nrows, 6);
+            UNIT_ASSERT_VALUES_EQUAL(hinted->LeftArg->Stats.ByteSize, 240);
+        }
+    }
+
+    Y_UNIT_TEST(RejectUnplaceableCutBeforeChoosingCheapestPlan) {
+        TGraph graph;
+        for (auto name : {"a", "b", "c"}) {
+            graph.AddNode(std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, 1000)));
+        }
+        graph.GetNodes()[2].RelationOptimizerNode->Stats.Nrows = 1;
+        graph.AddEdge({TSet(1), TSet(2), LeftJoin, false, false, false, {{"a", "b"}}, {{"b", "a"}}});
+        graph.AddEdge({TSet(1), TSet(4), InnerJoin, false, false, false, {{"a", "c"}}, {{"c", "a"}}});
+        // A fixed direction prevents AB -> C from becoming a filter at AC | B.
+        graph.AddEdge({TSet(3), TSet(4), InnerJoin, false, false, false, {{"b", "x"}}, {{"c", "x"}}});
+        TProvider provider;
+        auto plan = TPropertyJoinSolver(graph, provider, Timeout).Solve();
+        UNIT_ASSERT_VALUES_EQUAL(Order(plan), "((a,b),c)");
     }
 
     Y_UNIT_TEST(CyclicJoinsDeliverAllCrossingEqualities) {

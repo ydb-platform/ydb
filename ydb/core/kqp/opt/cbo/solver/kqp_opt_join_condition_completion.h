@@ -1,118 +1,35 @@
 #pragma once
 
-#include "kqp_opt_join_hypergraph.h"
-
-#include <unordered_map>
+#include "kqp_opt_join_cut.h"
 
 namespace NKikimr::NKqp {
 
-namespace NJoinConditionCompletion {
-
-// Completion only adds predicates, so each join's input relations stay fixed.
-template <typename TNodeSet>
-using TJoinInputs = std::unordered_map<const TJoinOptimizerNode*, std::pair<TNodeSet, TNodeSet>>;
-
-template <typename TNodeSet>
-TNodeSet CollectJoinInputs(TJoinHypergraph<TNodeSet>& graph, const std::shared_ptr<IBaseOptimizerNode>& node, TJoinInputs<TNodeSet>& inputs) {
+// Candidates borrow the primary edge's keys. Replay the same cuts on the
+// winning tree to materialize the full predicates, including transitive
+// equalities suppressed for estimation. Keep the physical shuffle keys.
+template <class TNodeSet>
+TNodeSet AddMissingConditions(TJoinHypergraph<TNodeSet>& graph, const std::shared_ptr<IBaseOptimizerNode>& node) {
     if (node->Kind != EOptimizerNodeKind::JoinNodeType) {
         return graph.GetNodesByRelNames(node->Labels());
     }
-    auto* join = static_cast<TJoinOptimizerNode*>(node.get());
-    const auto lhs = CollectJoinInputs(graph, join->LeftArg, inputs);
-    const auto rhs = CollectJoinInputs(graph, join->RightArg, inputs);
-    inputs.emplace(join, std::make_pair(lhs, rhs));
-    return lhs | rhs;
-}
+    auto& join = static_cast<TJoinOptimizerNode&>(*node);
+    const auto left = AddMissingConditions(graph, join.LeftArg);
+    const auto right = AddMissingConditions(graph, join.RightArg);
+    TJoinCut cut(graph, left, right);
+    Y_ENSURE(cut.Forward && cut.Edges.front()->JoinKind == join.JoinType &&
+        cut.Edges.front()->LeftAny == join.LeftAny && cut.Edges.front()->RightAny == join.RightAny,
+        "Cannot place join conditions in the selected tree");
 
-inline bool ContainsCondition(const auto& conditions, const TJoinColumn& left, const TJoinColumn& right) {
-    for (const auto& [actualLeft, actualRight] : conditions) {
-        if (actualLeft == left && actualRight == right &&
-            IsEqualNullsKey(actualLeft, actualRight) == IsEqualNullsKey(left, right)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-inline void AddJoinKeys(TJoinOptimizerNode& join, const TVector<TJoinColumn>& leftKeys, const TVector<TJoinColumn>& rightKeys) {
-    for (const auto& [left, right] : Zip(leftKeys, rightKeys)) {
-        if (!ContainsCondition(Zip(join.LeftJoinKeys, join.RightJoinKeys), left, right)) {
-            join.LeftJoinKeys.push_back(left);
-            join.RightJoinKeys.push_back(right);
-        }
-    }
-}
-
-inline bool IsRemovableCross(const auto& edge) {
-    return edge.JoinKind == Cross && edge.LeftJoinKeys.empty() && edge.IsCommutative && !edge.LeftAny && !edge.RightAny;
-}
-
-inline bool CanBeFilter(const auto& edge) {
-    return edge.JoinKind == InnerJoin && !edge.LeftJoinKeys.empty() && edge.IsCommutative && !edge.LeftAny && !edge.RightAny;
-}
-
-template <typename TNodeSet>
-bool AddEdgeConditions(const TJoinInputs<TNodeSet>& inputs, IBaseOptimizerNode* node, const typename TJoinHypergraph<TNodeSet>::TEdge& edge) {
-    const auto required = edge.Left | edge.Right;
-    while (node->Kind == EOptimizerNodeKind::JoinNodeType) {
-        auto& join = *static_cast<TJoinOptimizerNode*>(node);
-        const auto& [lhs, rhs] = inputs.at(&join);
-        if (IsSubset(required, lhs)) {
-            node = join.LeftArg.get();
-            continue;
-        }
-        if (IsSubset(required, rhs)) {
-            node = join.RightArg.get();
-            continue;
-        }
-        if (!IsSubset(required, lhs | rhs)) {
-            return false;
-        }
-
-        if (edge.JoinKind == join.JoinType) {
-            if (edge.Bridges(lhs, rhs) && edge.LeftAny == join.LeftAny && edge.RightAny == join.RightAny) {
-                AddJoinKeys(join, edge.LeftJoinKeys, edge.RightJoinKeys);
-                return true;
-            }
-            if (edge.IsCommutative && edge.Bridges(rhs, lhs) && edge.LeftAny == join.RightAny && edge.RightAny == join.LeftAny) {
-                AddJoinKeys(join, edge.RightJoinKeys, edge.LeftJoinKeys);
-                return true;
+    for (const auto* edge : cut.Edges) {
+        for (const auto& [l, r] : Zip(edge->LeftJoinKeys, edge->RightJoinKeys)) {
+            if (!ContainsCondition(Zip(join.LeftJoinKeys, join.RightJoinKeys), l, r)) {
+                join.LeftJoinKeys.push_back(l);
+                join.RightJoinKeys.push_back(r);
             }
         }
-        // A displaced INNER equality can filter this output once its eligibility set is present.
-        // For ANY this filters the selected row. ANY's own keys must stay in the join.
-        if (CanBeFilter(edge)) {
-            for (const auto& [left, right] : Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
-                if (!ContainsCondition(join.PostJoinConditions, left, right)) {
-                    join.PostJoinConditions.emplace_back(left, right);
-                }
-            }
-            return true;
-        }
-        return false;
     }
-    return false;
-}
-
-} // namespace NJoinConditionCompletion
-
-// On success every graph predicate is present at its placement as a join key or a filter.
-template <typename TNodeSet>
-void AddMissingConditions(TJoinHypergraph<TNodeSet>& graph, const std::shared_ptr<IBaseOptimizerNode>& result) {
-    using namespace NJoinConditionCompletion;
-    TJoinInputs<TNodeSet> inputs;
-    inputs.reserve(graph.GetNodes().size());
-    CollectJoinInputs(graph, result, inputs);
-    for (const auto& edge : graph.GetEdges()) {
-        if (edge.IsReversed) {
-            continue;
-        }
-        // Enumeration can eliminate a cartesian product when other joins connect its inputs.
-        if (IsRemovableCross(edge)) {
-            continue;
-        }
-        Y_ENSURE(AddEdgeConditions(inputs, result.get(), edge), "Cannot place join conditions in the selected tree");
-    }
+    join.PostJoinConditions = std::move(cut.Filters);
+    return left | right;
 }
 
 } // namespace NKikimr::NKqp

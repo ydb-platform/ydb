@@ -1,14 +1,24 @@
 #pragma once
 
-#include "kqp_opt_join_condition_completion.h"
+#include "kqp_opt_join_hypergraph.h"
+#include "kqp_opt_predicate_selectivity.h"
 
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 
 namespace NKikimr::NKqp {
 
-// All edges are oriented from Left to Right. A plain INNER equality can
-// accompany a constrained operator as a post-join filter. It is then neither
-// a join key nor a valid reason to repartition that operator's inputs.
+inline bool ContainsCondition(const auto& conditions, const TJoinColumn& left, const TJoinColumn& right) {
+    for (const auto& [a, b] : conditions) {
+        if (a == left && b == right && IsEqualNullsKey(a, b) == IsEqualNullsKey(left, right)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// An edge becomes due at the lowest join containing its entire eligibility
+// set. Only edges that actually bridge the two inputs can supply join keys.
+// For example, AB -> C is due at AC | B, but can only be a filter there.
 template <class TNodeSet>
 struct TJoinCut {
     using TGraph = TJoinHypergraph<TNodeSet>;
@@ -18,43 +28,72 @@ struct TJoinCut {
     const TNodeSet& Right;
     const TVector<TEdge>& All;
     TStackVec<const TEdge*, 8> Edges;
+    TVector<std::pair<TJoinColumn, TJoinColumn>> Filters;
     bool Forward = true;
     bool Reverse = true;
 
-    TJoinCut(TGraph& graph, const TNodeSet& left, const TNodeSet& right, const TEdge& first)
+    TJoinCut(const TGraph& graph, const TNodeSet& left, const TNodeSet& right)
         : Left(left), Right(right), All(graph.GetEdges())
     {
-        // FindEdgeBetween already checked everything preceding first.
-        using namespace NJoinConditionCompletion;
-        const auto* op = &first;
-        for (auto* e = &first; e != All.data() + All.size(); ++e) {
-            if (e != &first && !e->Bridges(left, right)) {
+        const auto joined = left | right;
+        const TEdge* op = nullptr;
+        for (const auto& edge : All) {
+            if (edge.IsReversed) {
                 continue;
             }
+            const auto required = edge.Left | edge.Right;
+            if (!IsSubset(required, joined) || !Overlaps(required, left) || !Overlaps(required, right)) {
+                continue;
+            }
+            const TEdge* e = &edge;
+            if (IsSubset(edge.Left, right) && IsSubset(edge.Right, left)) {
+                e = &All[edge.ReversedEdgeId];
+            } else if (!IsSubset(edge.Left, left) || !IsSubset(edge.Right, right)) {
+                AddFilter(edge);
+                continue;
+            }
+
             Edges.push_back(e);
             if (!e->IsCommutative) {
                 Forward &= !e->IsReversed;
                 Reverse &= e->IsReversed;
             }
-            // A mandatory operator takes precedence over a movable
-            // equality, which in turn takes precedence over a cross join.
-            if (IsRemovableCross(*op) || (CanBeFilter(*op) && !CanBeFilter(*e) && !IsRemovableCross(*e))) {
+            // Prefer a required operator over movable equalities and crosses.
+            if (!op || RemovableCross(*op) || (CanFilter(*op) && !CanFilter(*e) && !RemovableCross(*e))) {
                 op = e;
             }
         }
-        if (Edges.size() == 1) {
+        if (!op) {
+            Forward = Reverse = false;
             return;
         }
-        auto residual = [&](const TEdge* e) {
-            if (e->JoinKind == op->JoinKind && e->LeftAny == op->LeftAny && e->RightAny == op->RightAny) {
-                return false;
-            }
-            if (!IsRemovableCross(*e) && !CanBeFilter(*e)) {
-                Forward = Reverse = false;
-            }
-            return true;
+        if (Edges.size() > 1) {
+            auto residual = [&](const TEdge* e) {
+                if (e->JoinKind == op->JoinKind && e->LeftAny == op->LeftAny && e->RightAny == op->RightAny) {
+                    return false;
+                }
+                AddFilter(e->IsReversed ? All[e->ReversedEdgeId] : *e);
+                return true;
+            };
+            Edges.erase(std::remove_if(Edges.begin(), Edges.end(), residual), Edges.end());
+        }
+        if (!Filters.empty() && !CanApplyFilters(*op, graph)) {
+            Forward = Reverse = false;
+        }
+    }
+
+    std::optional<double> FilterSelectivity(const TGraph& graph) const {
+        if (Filters.empty()) {
+            return std::nullopt;
+        }
+        auto stats = [&](const TJoinColumn& key) -> const TOptimizerStatistics& {
+            return graph.GetNodes()[graph.GetNodeId(key.RelName)].RelationOptimizerNode->Stats;
         };
-        Edges.erase(std::remove_if(Edges.begin(), Edges.end(), residual), Edges.end());
+        double selectivity = 1.;
+        for (const auto& [left, right] : Filters) {
+            selectivity *= EstimateColumnEquality(stats(left), left.AttributeName, stats(right), right.AttributeName);
+        }
+        return selectivity;
     }
 
     struct TOrientation {
@@ -71,6 +110,48 @@ struct TJoinCut {
     };
 
     TOrientation Orient(bool flip) const { return {*this, flip}; }
+
+private:
+    static bool RemovableCross(const TEdge& e) {
+        return e.JoinKind == Cross && e.LeftJoinKeys.empty() && e.IsCommutative && !e.LeftAny && !e.RightAny;
+    }
+
+    // A displaced INNER equality can filter the row selected by ANY.
+    // The ANY operator's own keys must stay in ON to select that row.
+    static bool CanFilter(const TEdge& e) {
+        return e.JoinKind == InnerJoin && !e.LeftJoinKeys.empty() && e.IsCommutative && !e.LeftAny && !e.RightAny;
+    }
+
+    void AddFilter(const TEdge& e) {
+        if (RemovableCross(e)) {
+            return;
+        }
+        if (!CanFilter(e)) {
+            Forward = Reverse = false;
+            return;
+        }
+        for (const auto& [l, r] : Zip(e.LeftJoinKeys, e.RightJoinKeys)) {
+            if (!ContainsCondition(Filters, l, r) && !ContainsCondition(Filters, r, l)) {
+                Filters.emplace_back(l, r);
+            }
+        }
+    }
+
+    bool CanApplyFilters(const TEdge& op, const TGraph& graph) const {
+        // Semi and anti joins expose only one of their inputs.
+        const bool left = op.JoinKind == LeftSemi || op.JoinKind == LeftOnly;
+        const bool right = op.JoinKind == RightSemi || op.JoinKind == RightOnly;
+        if (left || right) {
+            const auto inputs = Orient(op.IsReversed);
+            const auto& output = left ? inputs.Left() : inputs.Right();
+            for (const auto& [a, b] : Filters) {
+                if (!output[graph.GetNodeId(a.RelName)] || !output[graph.GetNodeId(b.RelName)]) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
 };
 
 // A transitive closure can add many copies of one equality across a cut.
@@ -124,7 +205,7 @@ private:
             }
             return false;
         }
-        return NJoinConditionCompletion::ContainsCondition(pairs, l, r);
+        return ContainsCondition(pairs, l, r);
     }
 
     TVector<TJoinColumn> Left_;

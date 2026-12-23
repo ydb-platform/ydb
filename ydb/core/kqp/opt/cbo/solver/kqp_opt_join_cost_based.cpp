@@ -192,11 +192,10 @@ TExprBase BuildTree(
         childInputs.push_back(tree);
         childInputs.emplace_back(ctx.NewList(equiJoin.Pos(), {}));
         auto child = Build<TCoEquiJoin>(ctx, equiJoin.Pos()).Add(childInputs).Done();
-        auto stats = std::make_shared<TOptimizerStatistics>(join->Stats);
-        stats->CBOFired = true;
-        kqpStats.SetStats(child.Raw(), stats);
+        join->StatsBeforeFilter->CBOFired = true;
+        kqpStats.SetStats(child.Raw(), join->StatsBeforeFilter);
         auto filtered = BuildPostJoinFilter(child, *join, ctx);
-        kqpStats.SetStats(filtered.Raw(), stats);
+        kqpStats.SetStats(filtered.Raw(), std::make_shared<TOptimizerStatistics>(join->Stats));
         TExprNode::TListType labels;
         for (const auto& label : subtreeLabels) {
             labels.push_back(ctx.NewAtom(equiJoin.Pos(), label));
@@ -324,9 +323,8 @@ TExprBase RearrangeEquiJoinTree(
     if (!filter) {
         return rebuilt;
     }
-    auto stats = std::make_shared<TOptimizerStatistics>(reorderResult->Stats);
-    stats->CBOFired = true;
-    kqpStats.SetStats(rebuilt.Raw(), stats);
+    reorderResult->StatsBeforeFilter->CBOFired = true;
+    kqpStats.SetStats(rebuilt.Raw(), reorderResult->StatsBeforeFilter);
     auto result = BuildPostJoinFilter(rebuilt, *reorderResult, ctx);
     const auto renames = LoadJoinRenameMap(settings.Ref());
     if (!renames.empty()) {
@@ -511,10 +509,8 @@ private:
 
         TNodeSet lhsNodes = graph.GetNodesByRelNames(joinNode->LeftArg->Labels());
         TNodeSet rhsNodes = graph.GetNodesByRelNames(joinNode->RightArg->Labels());
-        auto edge = graph.FindEdgeBetween(lhsNodes, rhsNodes);
-        Y_ASSERT(edge != nullptr);
-
-        const TJoinCut cut(graph, lhsNodes, rhsNodes, *edge);
+        const TJoinCut cut(graph, lhsNodes, rhsNodes);
+        Y_ASSERT(cut.Forward);
         double best = std::numeric_limits<double>::infinity();
         TDistributionProperty(fsm, OptimizerSettings_.ShuffleEliminationBothSides).Bind(cut.Orient(false), joinNode->JoinAlgo, [&](const auto& rule) {
             for (const auto& actions : rule.Choices(left->Stats, right->Stats, {})) {

@@ -76,6 +76,7 @@ std::shared_ptr<TJoinOptimizerNode> ConvertFromInternal(
         join->JoinType, join->JoinAlgo, join->LeftAny, join->RightAny
     );
     newJoin->Stats = std::move(join->Stats);
+    newJoin->StatsBeforeFilter = std::move(join->StatsBeforeFilter);
 
     auto pickShuffleBy = [&](std::int64_t orderingIdx, const TVector<TJoinColumn>& joinKeys) -> TVector<TJoinColumn> {
         if (orderingIdx == TJoinOptimizerNodeInternal::DontShuffle) {

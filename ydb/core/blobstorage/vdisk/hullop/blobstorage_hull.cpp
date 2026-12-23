@@ -751,14 +751,14 @@ namespace NKikimr {
 
     void THull::PermitGarbageCollection(const TActorContext& ctx) {
         Fields->AllowGarbageCollection = true;
-        ctx.Send(HullDs->LogoBlobs->LIActor, new TEvPermitGarbageCollection);
-        ctx.Send(HullDs->Blocks->LIActor, new TEvPermitGarbageCollection);
-        ctx.Send(HullDs->Barriers->LIActor, new TEvPermitGarbageCollection);
+        ctx.Send(HullDs->LogoBlobs->LIActor, NActors::NewEvent<TEvPermitGarbageCollection>());
+        ctx.Send(HullDs->Blocks->LIActor, NActors::NewEvent<TEvPermitGarbageCollection>());
+        ctx.Send(HullDs->Barriers->LIActor, NActors::NewEvent<TEvPermitGarbageCollection>());
     }
 
     void THull::ApplyHugeBlobSize(ui32 minHugeBlobInBytes, const TActorContext& ctx) {
         Fields->MinHugeBlobInBytes = minHugeBlobInBytes;
-        ctx.Send(HullDs->LogoBlobs->LIActor, new TEvMinHugeBlobSizeUpdate(minHugeBlobInBytes));
+        ctx.Send(HullDs->LogoBlobs->LIActor, NActors::NewEvent<TEvMinHugeBlobSizeUpdate>(minHugeBlobInBytes));
     }
 
     template <typename TFunc>

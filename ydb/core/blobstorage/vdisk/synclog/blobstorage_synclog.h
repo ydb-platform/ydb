@@ -20,6 +20,7 @@ namespace NKikimr {
             const TIntrusivePtr<NSyncLog::TSyncLogCtx> &slCtx,
             const TIntrusivePtr<TBlobStorageGroupInfo> &ginfo,
             const TVDiskID &selfVDiskId,
+            ui64 generationStartLsn,
             // state we got after local recovery
             std::unique_ptr<NSyncLog::TSyncLogRepaired> repaired);
 

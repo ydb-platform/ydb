@@ -34,8 +34,16 @@
         "description": "ALTER TABLE",
         "min_langver": "2026.03"
     },
+    "StrictSqlPragmaArgsValidation": {
+        "description": "Validate SQL pragma argument counts against the declared bounds",
+        "min_langver": "2026.03"
+    },
     "TestBit": {
         "description": "Correct TestBit result types and NULL handling for strings",
+        "min_langver": "2026.03"
+    },
+    "FixSqlAggregateAllEmptyStruct": {
+        "description": "Preserve empty input when deduplicating rows without columns",
         "min_langver": "2026.03"
     },
     "FixLibraryTranslationLangver": {

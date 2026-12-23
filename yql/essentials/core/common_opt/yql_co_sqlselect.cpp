@@ -18,6 +18,8 @@
 
 #include <library/cpp/iterator/zip.h>
 
+#include <utility>
+
 namespace NYql {
 
 namespace {
@@ -3965,6 +3967,7 @@ TExprNode::TPtr BuildDistinctOn(TPositionHandle pos,
                                 const TExprNode::TPtr& distinctOn,
                                 const TExprNode::TPtr& sort,
                                 bool isYql,
+                                const TStructExprType& outputType,
                                 TExprContext& ctx,
                                 TOptimizeContext& optCtx) {
     // filter by RowNumber() == 1
@@ -3981,7 +3984,7 @@ TExprNode::TPtr BuildDistinctOn(TPositionHandle pos,
 
     bool rebuildKey = false;
     for (auto p : distinctOn->Children()) {
-        YQL_ENSURE(p->IsCallable("PgGroup"));
+        YQL_ENSURE(p->IsCallable(isYql ? "YqlGroup" : "PgGroup"));
         NNodes::TCoLambda lambda(&p->Tail());
         if (!lambda.Body().Ref().IsCallable("Member") ||
             &lambda.Body().Ref().Head() != &lambda.Args().Arg(0).Ref()) {
@@ -3992,6 +3995,15 @@ TExprNode::TPtr BuildDistinctOn(TPositionHandle pos,
 
     TExprNode::TPtr keysNode;
     auto originalList = list;
+    THashSet<TString> usedNames;
+    for (const auto* field : outputType.GetItems()) {
+        usedNames.emplace(field->GetName());
+    }
+    const auto allocateName = [&](const TString& pgName, size_t position) {
+        return !isYql && usedNames.insert(pgName).second
+            ? pgName : NTypeAnnImpl::AllocateSqlColumnName(position, usedNames);
+    };
+    const auto rowNumberName = allocateName("_yql_row_number", 0);
     if (!rebuildKey) {
         TExprNode::TListType keys;
         for (auto p : distinctOn->Children()) {
@@ -4005,7 +4017,7 @@ TExprNode::TPtr BuildDistinctOn(TPositionHandle pos,
     } else {
         TExprNode::TListType keys;
         for (ui32 i = 0; i < distinctOn->ChildrenSize(); ++i) {
-            keys.push_back(ctx.NewAtom(pos, "_yql_distinct_on_" + ToString(i)));
+            keys.push_back(ctx.NewAtom(pos, allocateName("_yql_distinct_on_" + ToString(i), i)));
         }
 
         keysNode = ctx.NewList(pos, std::move(keys));
@@ -4029,7 +4041,7 @@ TExprNode::TPtr BuildDistinctOn(TPositionHandle pos,
                                     for (ui32 i = 0; i < distinctOn->ChildrenSize(); ++i) {
                                         // clang-format off
                                         parent.List(i)
-                                            .Atom(0, "_yql_distinct_on_" + ToString(i))
+                                            .Add(0, keysNode->ChildPtr(i))
                                             .Apply(1, distinctOn->Child(i)->Tail())
                                                 .With(0, "row")
                                              .Seal()
@@ -4090,7 +4102,7 @@ TExprNode::TPtr BuildDistinctOn(TPositionHandle pos,
     // clang-format off
     args.push_back(ctx.Builder(pos)
         .List()
-            .Atom(0, "_yql_row_number")
+            .Atom(0, rowNumberName)
             .Add(1, value)
         .Seal()
         .Build());
@@ -4125,7 +4137,7 @@ TExprNode::TPtr BuildDistinctOn(TPositionHandle pos,
                 .Callable("==")
                     .Callable(0, "Member")
                         .Arg(0, "row")
-                        .Atom(1, "_yql_row_number")
+                        .Atom(1, rowNumberName)
                     .Seal()
                     .Callable(1, "Uint64")
                         .Atom(0, "1")
@@ -5034,7 +5046,7 @@ TExprNode::TPtr ExpandSqlSelectImpl(
 
             if (keyExprsLambda && (groupByExprBeforeWhere || isAnyGroupByAliasPresent)) {
                 // Aggregate arguments can read a named key, including during DISTINCT extraction.
-                list = ctx.NewCallable(node->Pos(), "OrderedMap", {std::move(list), std::move(keyExprsLambda)});
+                list = ctx.NewCallable(node->Pos(), "OrderedMap", {std::move(list), std::exchange(keyExprsLambda, nullptr)});
             }
 
             if (filter && groupByExprBeforeWhere) {
@@ -5137,7 +5149,8 @@ TExprNode::TPtr ExpandSqlSelectImpl(
                 list = ctx.NewCallable(node->Pos(), "SqlAggregateAll", { list });
             } else if (distinctOn) {
                 YQL_ENSURE(!extraSortColumns);
-                list = BuildDistinctOn(node->Pos(), list, distinctOn->TailPtr(), sort, isYql, ctx, optCtx);
+                const auto& outputType = *setItem->GetTypeAnn()->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
+                list = BuildDistinctOn(node->Pos(), list, distinctOn->TailPtr(), sort, isYql, outputType, ctx, optCtx);
             }
 
             TVector<TString> sublinkColumns;

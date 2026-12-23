@@ -2,6 +2,7 @@
 #include "rewrite_io_utils.h"
 #include "yql_kikimr_provider_impl.h"
 
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/external_sources/external_source_factory.h>
 #include <ydb/core/fq/libs/result_formatter/result_formatter.h>
 #include <ydb/core/kqp/expr_nodes/kqp_expr_nodes.h>
@@ -11,6 +12,7 @@
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/core/protos/kqp_lookup_source.pb.h>
 #include <ydb/library/table_digest/aggregate.h>
+#include <ydb/library/yql/dq/comp_nodes/dq_native_aggregation.h>
 #include <ydb/library/yql/dq/expr_nodes/dq_expr_nodes.h>
 #include <ydb/library/yql/providers/dq/expr_nodes/dqs_expr_nodes.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
@@ -101,6 +103,22 @@ TExprNode::TPtr BuildChecksum(const TExprNode::TPtr& input, TStringBuf algorithm
     auto value = ctx.NewCallable(pos, "RemoveSystemMembers", {row});
     if (prefixes->ChildrenSize()) {
         value = ctx.NewCallable(pos, "RemovePrefixMembers", {value, prefixes});
+        const TStringBuf rowId = NTableIndex::NFulltext::RowIdColumn;
+        if (std::ranges::any_of(prefixes->Children(), [rowId](const auto& prefix) {
+            return rowId.StartsWith(prefix->Content());
+        }))
+        {
+            // Preserve only the exact row ID, which may be absent from the input schema
+            auto rowIdField = ctx.NewCallable(
+                pos, "FilterMembers", { row, ctx.NewList(pos, { ctx.NewAtom(pos, rowId) }) });
+            auto emptyPrefix = ctx.NewAtom(pos, "");
+            value = ctx.NewCallable(
+                pos, "FlattenMembers",
+                {
+                    ctx.NewList(pos, { emptyPrefix, value }),
+                    ctx.NewList(pos, { emptyPrefix, rowIdField }),
+                });
+        }
     }
     auto extractor = ctx.NewLambda(pos, ctx.NewArguments(pos, {row}),
                                    ctx.NewCallable(pos, "PersistableRepr", {value}));
@@ -141,6 +159,11 @@ TExprNode::TPtr RewriteChecksumTable(
 
     const auto publishOption = GetSetting(*settings, "publishtochangefeeds");
     if (publishOption) {
+        // Publication adds a scheme transaction directly, without calling the DDL gateway.
+        if (session.Tables().GetBindings()) {
+            ctx.AddError(TIssue(ctx.GetPosition(pos), "Checksum publication is not supported with PRAGMA ydb.TableBindings"));
+            return nullptr;
+        }
         if (!EnsureTupleSize(*publishOption, 2, ctx) || !EnsureTupleMinSize(*publishOption->Child(1), 1, ctx)) {
             return nullptr;
         }
@@ -213,6 +236,13 @@ public:
         if (input->IsCallable(TKiChecksumTable::CallableName())) {
             output = RewriteChecksumTable(input, *SessionCtx, Types, ctx);
             return output ? TStatus::Repeat : TStatus::Error;
+        }
+        // SHOW CREATE becomes a system view read before the gateway sees it.
+        if (SessionCtx->Tables().GetBindings() && (input->IsCallable(ReadName) || input->IsCallable(TKiReadTable::CallableName()))
+            && IsShowCreate(*input))
+        {
+            ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "SHOW CREATE is not supported with PRAGMA ydb.TableBindings"));
+            return TStatus::Error;
         }
         return TKiSourceVisitorTransformer::DoTransform(input, output, ctx);
     }
@@ -403,7 +433,11 @@ public:
                         trace->Pop(dependency);
                     }
                 };
-                return Gateway->LoadTableMetadata(clusterName, tableName,
+                TMaybe<TString> boundPath;
+                if (const auto* bindings = SessionCtx->Tables().GetBindings()) {
+                    boundPath = bindings->Resolve(tableName);
+                }
+                return Gateway->LoadTableMetadata(clusterName, boundPath.GetOrElse(tableName),
                     IKikimrGateway::TLoadTableMetadataSettings()
                                 .WithTableStats(table.GetNeedsStats())
                                 .WithPrivateTables(IsInternalCall)
@@ -540,20 +574,24 @@ public:
             if (res.Success()) {
                 res.ReportIssues(ctx.IssueManager);
                 TString cluster = it.first.first;
-                TString tablePath;
+                TString tablePath = table.second;
+                YQL_ENSURE(res.Metadata);
+                const bool bound = SessionCtx->Tables().IsBoundPath(tablePath);
                 if (res.Metadata->Temporary) {
+                    if (bound) {
+                        ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "Cannot bind a session temporary table"));
+                        return TStatus::Error;
+                    }
                     tablePath = *res.Metadata->QueryName;
-                } else {
-                    tablePath = it.first.second;
                 }
                 TKikimrTableDescription* tableDesc = &SessionCtx->Tables().GetTable(cluster, tablePath);
-
-                YQL_ENSURE(res.Metadata);
-                tableDesc->Metadata = res.Metadata;
+                tableDesc->Metadata = bound
+                    ? SessionCtx->Tables().RegisterTableArgument(tablePath, res.Metadata)
+                    : res.Metadata;
 
                 bool sysColumnsEnabled = SessionCtx->Config().SystemColumnsEnabled();
-                YQL_ENSURE(res.Metadata->Indexes.size() == res.Metadata->ImplTables.size());
-                for (auto implTable : res.Metadata->ImplTables) {
+                YQL_ENSURE(tableDesc->Metadata->Indexes.size() == tableDesc->Metadata->ImplTables.size());
+                for (auto implTable : tableDesc->Metadata->ImplTables) {
                     // Local indexes (e.g. column-store bloom / bloom-ngram / min-max) have
                     // no impl table, so their slot is null. Skip them.
                     if (!implTable) {
@@ -590,6 +628,7 @@ public:
                         preparingQuery
                         && res.Metadata->Kind == EKikimrTableKind::View
                 ) {
+                    // Transactions compare view versions by physical path across bound and direct reads.
                     const auto& viewMetadata = *res.Metadata;
                     auto* viewInfo = preparingQuery->MutablePhysicalQuery()->MutableViewInfos()->Add();
                     viewInfo->SetTableName(viewMetadata.Name);
@@ -649,16 +688,52 @@ protected:
     {
         YQL_ENSURE(SessionCtx->Query().Type != EKikimrQueryType::Unspecified);
 
+        if (name == "dqhashaggregationdescriptorversion") {
+            // A bound on the shared registration would also reject KQP settings during initialization
+            NCommon::TDispatcher<TKikimrSettings> pragma;
+            pragma.AddSetting("DqHashAggregationDescriptorVersion", &TKikimrSettings::DqHashAggregationDescriptorVersion)
+                .Upper(NMiniKQL::DqNativeAggregationVersion);
+            return pragma.Dispatch(SessionCtx->Config(), cluster, name, value, NCommon::ISettingDispatcher::EStage::STATIC,
+                NCommon::GetErrorCallback(pos, ctx), {});
+        }
+
         auto normalizedValue = value;
         if (name == "DisableBlockExecution" && !normalizedValue) {
             normalizedValue = "true";
+        }
+
+        // Pragma names arrive here normalized (lowercase, no underscores).
+        const bool tableBindings = name == "tablebindings";
+        if (tableBindings) {
+            if (!SessionCtx->Config().FeatureFlags.GetEnableFdwTempTableCache()) {
+                ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_PRAGMA_NOT_SUPPORTED,
+                    "Table bindings are disabled"));
+                return false;
+            }
+            // Legacy scripts recompile query blocks without the original pragmas.
+            const auto type = SessionCtx->Query().Type;
+            if (type == EKikimrQueryType::YqlScript || type == EKikimrQueryType::YqlScriptStreaming) {
+                ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_PRAGMA_NOT_SUPPORTED,
+                    "PRAGMA ydb.TableBindings is not supported in YQL scripts"));
+                return false;
+            }
         }
 
         if (!GetDispatcher()->Dispatch(cluster, name, normalizedValue, NCommon::ISettingDispatcher::EStage::STATIC, NCommon::GetErrorCallback(pos, ctx))) {
             return false;
         }
 
-        // Pragma names arrive here normalized (lowercase, no underscores).
+        if (tableBindings) {
+            // One declaration per request: a second one would silently replace the first.
+            if (const auto& bindings = SessionCtx->Config().TableBindings.Get()) {
+                if (!SessionCtx->Tables().SetBindings(*bindings, ctx.GetPosition(pos))) {
+                    ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_PRAGMA_NOT_SUPPORTED,
+                        "Table bindings are declared twice"));
+                    return false;
+                }
+            }
+        }
+
         if (name == "kqpdisablepessimisticlocks" && !SessionCtx->Query().IsolateEffects) {
             ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_PRAGMA_NOT_SUPPORTED, TStringBuilder()
                 << "Pragma kikimr.KqpDisablePessimisticLocks is only supported for ReadCommittedRW isolation level"));

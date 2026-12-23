@@ -6478,6 +6478,19 @@ Y_UNIT_TEST(AlterAsyncReplicationSecretsWithTablePathPrefixParsingCorrect) {
     UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
 }
 
+Y_UNIT_TEST(AlterAsyncReplicationRejectsEmptyInitialTokenSecretPath) {
+    for (const auto* object : {"ASYNC REPLICATION", "TRANSFER"}) {
+        const auto query = std::format(R"sql(
+            USE plato;
+            PRAGMA TablePathPrefix = "/PathPrefix";
+            ALTER {} MyObject SET (INITIAL_TOKEN_SECRET_PATH =
+                '');
+        )sql", object);
+        const auto error = std::format("<main>:5:17: Error: INITIAL_TOKEN_SECRET_PATH must not be empty in ALTER {}\n", object);
+        ExpectFailWithError(TString(query), TString(error));
+    }
+}
+
 Y_UNIT_TEST(AlterAsyncReplicationSettings) {
     const auto settings = THashMap<TString, TString>{
         {"connection_string", "grpc://localhost:2135/?database=/MyDatabase"},

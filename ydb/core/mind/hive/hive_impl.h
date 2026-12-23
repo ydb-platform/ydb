@@ -282,7 +282,6 @@ protected:
 
     friend struct TStoragePoolInfo;
 
-    bool IsSafeOperation(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorContext& ctx);
     bool IsItPossibleToStartBalancer(EBalancerType balancerType);
     // balancerType is empty when the suppression is not about a specific type
     void LogBalancerNotStarted(const TString& balancerType, EBalancerSuppressReason reason);

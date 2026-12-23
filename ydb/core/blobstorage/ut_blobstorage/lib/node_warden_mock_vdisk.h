@@ -70,12 +70,12 @@ public:
     }
 
     void StartInitial() {
-        Schedule(TDuration::Seconds(15), new TEvents::TEvWakeup);
+        Schedule(TDuration::Seconds(15), NActors::NewEvent<TEvents::TEvWakeup>());
         State = EState::INITIAL;
     }
 
     void StartReadLog() {
-        Schedule(TDuration::MilliSeconds(100 + RandomNumber<ui64>(4900)), new TEvents::TEvWakeup);
+        Schedule(TDuration::MilliSeconds(100 + RandomNumber<ui64>(4900)), NActors::NewEvent<TEvents::TEvWakeup>());
         State = EState::READ_LOG;
     }
 
@@ -98,7 +98,7 @@ public:
                 vdisk->AllocatedSize += quantum;
                 UNIT_ASSERT(vdisk->PDisk->GetAllocatedSize() <= 85 * vdisk->PDisk->Size / 100);
                 InvokeOtherActor(*NodeWardenMockActor, &TNodeWardenMockActor::SendUpdateVDiskStatus, vdisk.get());
-                Schedule(TDuration::MilliSeconds(100 + RandomNumber<ui64>(100)), new TEvents::TEvWakeup);
+                Schedule(TDuration::MilliSeconds(100 + RandomNumber<ui64>(100)), NActors::NewEvent<TEvents::TEvWakeup>());
             } else {
                 BecomeReady();
             }

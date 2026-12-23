@@ -782,8 +782,8 @@ IGraphTransformer::TStatus InferYqlUnionByNameType(
         input->SetTypeAnn(ctx.Expr.MakeType<TListExprType>(normalization->Types[index]));
         typedInputs.push_back(std::move(input));
     }
-    order = std::move(normalization->Order);
-    return InferUnionType(settings.Pos(), typedInputs, type, ctx, false, isUniversal);
+    order = normalization->Order;
+    return InferUnionType(settings.Pos(), typedInputs, type, ctx, /*areHashesChecked=*/false, isUniversal);
 }
 
 IGraphTransformer::TStatus YqlSelectWriteOptionsWrapper(
@@ -832,7 +832,7 @@ IGraphTransformer::TStatus YqlSelectWriteOptionsWrapper(
         const auto order = ctx.Types.LookupColumnOrder(select);
         if (order && !std::ranges::is_sorted(*order, {}, &TColumnOrder::TOrderedItem::PhysicalName)) {
             auto columns = MakeAtomList(input->Pos(), order->GetPhysicalNames(), ctx.Expr);
-            output = AddSetting(settings, input->Pos(), "columns", std::move(columns), ctx.Expr);
+            output = AddSetting(settings, input->Pos(), "columns", columns, ctx.Expr);
         }
         return IGraphTransformer::TStatus::Repeat;
     }

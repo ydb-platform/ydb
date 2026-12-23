@@ -5547,6 +5547,128 @@ Y_UNIT_TEST_SUITE(TestYmqHttpProxy) {
         });
     }
 
+    Y_UNIT_TEST_F(TestReceiveMessage_TopicCreationThenCompatibility_HourVisibility, THttpProxyTestMock) {
+        // topic_creation: topic exists, messaging stays on tables.
+        // The first message is received with a 1-hour visibility timeout, then Compatibility
+        // is enabled. The next send goes to the topic. Receive must return that topic message.
+        PrepareTopicCreationOnly(*this);
+
+        const TString queueName = "TopicCreationThenCompatHourVt";
+        auto json = CreateQueue({{"QueueName", queueName}});
+        const TString queueUrl = GetByPath<TString>(json, "QueueUrl");
+        DescribeMigrationTopicByQueueUrl(*this, queueUrl, queueName);
+
+        SendMessage({{"QueueUrl", queueUrl}, {"MessageBody", "table-body"}});
+        json = ReceiveMessage({
+            {"QueueUrl", queueUrl},
+            {"WaitTimeSeconds", 20},
+            {"VisibilityTimeout", 3600},
+        });
+        UNIT_ASSERT_C(json["Messages"].IsArray(), json.GetStringRobust());
+        UNIT_ASSERT_VALUES_EQUAL_C(json["Messages"].GetArray().size(), 1, json.GetStringRobust());
+        UNIT_ASSERT_VALUES_EQUAL(json["Messages"][0]["Body"], "table-body");
+
+        KikimrServer->GetRuntime()->GetAppData().FeatureFlags.SetEnableSQSMigrationCompatibility(true);
+
+        SendMessage({{"QueueUrl", queueUrl}, {"MessageBody", "topic-body"}});
+
+        json = ReceiveMessage({
+            {"QueueUrl", queueUrl},
+            {"WaitTimeSeconds", 20},
+            {"VisibilityTimeout", 3600},
+        });
+        UNIT_ASSERT_C(
+            json["Messages"].IsArray() && json["Messages"].GetArray().size() == 1,
+            TStringBuilder() << "expected topic message after Compatibility, got: " << json.GetStringRobust());
+        UNIT_ASSERT_VALUES_EQUAL(json["Messages"][0]["Body"], "topic-body");
+
+        const auto receipt = NKikimr::NSQS::DecodeReceiptHandle(json["Messages"][0]["ReceiptHandle"].GetString());
+        UNIT_ASSERT_C(
+            receipt.GetSource() == NKikimr::NSQS::TReceipt::Topic,
+            TStringBuilder() << "expected topic receipt, got: " << json.GetStringRobust());
+    }
+
+    Y_UNIT_TEST_F(TestReceiveMessage_StdFourShards_InflightFourHoursThenCompatibility, THttpProxyTestMock) {
+        // Client report: STD queue, default 4 shards, table messages inflight with 4h visibility,
+        // Compatibility enabled, new messages written to the topic, Receive returned empty batches.
+        // Shard 0 must hold more than 100 table messages; each batch lands on one random shard.
+        PrepareTopicCreationOnly(*this);
+
+        const TString queueName = "StdFourShardsInflightFourHours";
+        auto json = CreateQueue({{"QueueName", queueName}});
+        const TString queueUrl = GetByPath<TString>(json, "QueueUrl");
+        DescribeMigrationTopicByQueueUrl(*this, queueUrl, queueName);
+
+        constexpr int tableBatches = 100;
+        constexpr int batchSize = 10;
+        constexpr int tableMessages = tableBatches * batchSize;
+        constexpr int topicMessages = 8;
+        constexpr int visibilityTimeoutSeconds = 4 * 60 * 60;
+
+        for (int batch = 0; batch < tableBatches; ++batch) {
+            NJson::TJsonArray entries;
+            for (int i = 0; i < batchSize; ++i) {
+                entries.AppendValue(NJson::TJsonMap{
+                    {"Id", TStringBuilder() << "e" << i},
+                    {"MessageBody", TStringBuilder() << "table-" << batch << "-" << i},
+                });
+            }
+            auto sent = SendMessageBatch({{"QueueUrl", queueUrl}, {"Entries", std::move(entries)}});
+            UNIT_ASSERT_VALUES_EQUAL_C(sent["Successful"].GetArray().size(), batchSize, sent.GetStringRobust());
+        }
+
+        int receivedTable = 0;
+        for (int attempt = 0; attempt < tableBatches * 3 && receivedTable < tableMessages; ++attempt) {
+            json = ReceiveMessage({
+                {"QueueUrl", queueUrl},
+                {"WaitTimeSeconds", 1},
+                {"VisibilityTimeout", visibilityTimeoutSeconds},
+                {"MaxNumberOfMessages", 10},
+            });
+            if (json["Messages"].IsArray()) {
+                receivedTable += json["Messages"].GetArray().size();
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(receivedTable, tableMessages, "failed to receive all table messages into inflight");
+
+        KikimrServer->GetRuntime()->GetAppData().FeatureFlags.SetEnableSQSMigrationCompatibility(true);
+
+        for (int i = 0; i < topicMessages; ++i) {
+            SendMessage({
+                {"QueueUrl", queueUrl},
+                {"MessageBody", TStringBuilder() << "topic-" << i},
+            });
+        }
+
+        int receivedTopic = 0;
+        NJson::TJsonValue lastReceive;
+        for (int attempt = 0; attempt < topicMessages * 4 && receivedTopic < topicMessages; ++attempt) {
+            lastReceive = ReceiveMessage({
+                {"QueueUrl", queueUrl},
+                {"VisibilityTimeout", visibilityTimeoutSeconds},
+                {"MaxNumberOfMessages", 10},
+            });
+            if (!lastReceive["Messages"].IsArray()) {
+                continue;
+            }
+            for (const auto& message : lastReceive["Messages"].GetArray()) {
+                UNIT_ASSERT_C(
+                    TString(message["Body"].GetString()).StartsWith("topic-"),
+                    TStringBuilder() << "expected topic message, got: " << lastReceive.GetStringRobust());
+                const auto receipt = NKikimr::NSQS::DecodeReceiptHandle(message["ReceiptHandle"].GetString());
+                UNIT_ASSERT_C(
+                    receipt.GetSource() == NKikimr::NSQS::TReceipt::Topic,
+                    TStringBuilder() << "expected topic receipt, got: " << lastReceive.GetStringRobust());
+                ++receivedTopic;
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            receivedTopic,
+            topicMessages,
+            TStringBuilder() << "expected topic messages after Compatibility, got " << receivedTopic
+                << ", last receive: " << lastReceive.GetStringRobust());
+    }
+
     Y_UNIT_TEST_F(TestMigrationFinished_TablesFormat1_MessagingApis, THttpProxyTestMock) {
         PrepareConfigs(KikimrServer.Get());
         KikimrServer->GetRuntime()->GetAppData().FeatureFlags.SetEnableSQSMigrationTopicCreation(true);

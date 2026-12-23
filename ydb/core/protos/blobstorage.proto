@@ -906,6 +906,9 @@ message TEvVSyncResult {
     optional uint32 StatusFlags = 8;
     // Echoes the requested start of a speculative read; NewSyncState is its end.
     optional TSyncState ReadAfter = 9;
+    // Last SyncLog LSN allocated when the source installed this group generation.
+    // On VDisk startup the recovered SyncLog prefix is used as the boundary.
+    optional uint64 GenerationStartLsn = 10;
 }
 
 enum ESyncFullStage {
@@ -1604,6 +1607,7 @@ message TEvControllerNodeReport {
 
 message TEvControllerGroupDecommittedNotify {
     optional uint32 GroupId = 1;
+    optional uint64 BlobDepotId = 2;
 }
 
 message TEvControllerGroupDecommittedResponse {
@@ -1632,6 +1636,7 @@ message TEvControllerSubscribeDatabaseSpace {
 message TEvControllerDatabaseSpaceState {
     optional NKikimrProto.TPathID Scope = 1;
     optional bool Exhausted = 2; // any of database's storage pools is exhausted
+    optional bool SeparateStorageSpaceErrors = 3; // set only when exhausted and separate reporting is enabled
 }
 
 message TEvNodeWardenQueryGroupInfo {

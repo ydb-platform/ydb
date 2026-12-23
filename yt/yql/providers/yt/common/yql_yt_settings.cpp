@@ -83,6 +83,7 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, TmpFolder).IgnoreInFullReplay();
     REGISTER_SETTING(*this, TablesTmpFolder).IgnoreInFullReplay();
     REGISTER_SETTING(*this, TempTablesTtl).IgnoreInFullReplay();
+    REGISTER_SETTING(*this, _DefaultTempTablesTtl).IgnoreInFullReplay();
     REGISTER_SETTING(*this, KeepTempTables)
         .ValueSetter([](TYtSettings& settings, const TString& cluster, bool value) {
             Y_UNUSED(cluster);
@@ -123,6 +124,7 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, QueryCacheIgnoreTableRevision);
     REGISTER_SETTING(*this, QueryCacheSalt);
     REGISTER_SETTING(*this, QueryCacheTtl);
+    REGISTER_SETTING(*this, _DefaultQueryCacheTtl);
     REGISTER_SETTING(*this, QueryCacheUseForCalc);
     REGISTER_SETTING(*this, QueryCacheUseExpirationTimeout);
     REGISTER_SETTING(*this, QueryCacheReportProgress);
@@ -541,6 +543,7 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, NetworkProject).IgnoreInFullReplay();
     REGISTER_SETTING(*this, StaticNetworkProject).IgnoreInFullReplay();
     REGISTER_SETTING(*this, FileCacheTtl).IgnoreInFullReplay();
+    REGISTER_SETTING(*this, _DefaultFileCacheTtl).IgnoreInFullReplay();
     REGISTER_SETTING(*this, _EnableFileCacheLock);
     REGISTER_SETTING(*this, _ImpersonationUser);
     REGISTER_SETTING(*this, InferSchemaMode).Parser([](const TString& v) { return FromString<EInferSchemaMode>(v); });
@@ -689,6 +692,45 @@ EJoinCollectColumnarStatisticsMode GetJoinCollectColumnarStatisticsMode(const TY
 
 TString GetUserTablesTmpFolder(const TYtSettings& settings, const TString& cluster) {
     return settings.TablesTmpFolder.Get(cluster).GetOrElse(settings.TmpFolder.Get(cluster).GetOrElse({}));
+}
+
+namespace {
+
+bool UsesTmpRoot(TStringBuf folder) {
+    TStringBuf path(folder);
+    path.SkipPrefix("//");
+    return folder.empty() || path == "tmp" || path.StartsWith("tmp/");
+}
+
+TDuration CapExpirationTimeout(TDuration ttl, TDuration limit) {
+    return ttl && limit ? Min(ttl, limit) : Max(ttl, limit);
+}
+
+} // namespace
+
+TDuration GetTempTablesTtl(const TYtSettings& settings, const TString& cluster) {
+    const auto ttl = settings.TempTablesTtl.Get().GetOrElse(DEFAULT_TEMP_TABLES_TTL);
+    if (const auto& limit = settings._DefaultTempTablesTtl.Get(); limit && UsesTmpRoot(GetUserTablesTmpFolder(settings, cluster))) {
+        return CapExpirationTimeout(ttl, *limit);
+    }
+    return ttl;
+}
+
+TDuration GetQueryCacheTtl(const TYtSettings& settings, const TString& cluster) {
+    const auto ttl = settings.QueryCacheTtl.Get().GetOrElse(DEFAULT_QUERY_CACHE_TTL);
+    // Both query cache TTL settings treat zero as immediate expiration.
+    if (const auto& limit = settings._DefaultQueryCacheTtl.Get(); limit && UsesTmpRoot(GetUserTablesTmpFolder(settings, cluster))) {
+        return Min(ttl, *limit);
+    }
+    return ttl;
+}
+
+TDuration GetFileCacheTtl(const TYtSettings& settings, TStringBuf fileStorage) {
+    const auto ttl = settings.FileCacheTtl.Get().GetOrElse(DEFAULT_FILE_CACHE_TTL);
+    if (const auto& limit = settings._DefaultFileCacheTtl.Get(); limit && UsesTmpRoot(fileStorage)) {
+        return CapExpirationTimeout(ttl, *limit);
+    }
+    return ttl;
 }
 
 TString GetSecureTmpOwner(const TYqlOperationOptions& operationOptions) {

@@ -52,6 +52,81 @@ TString GetValidJoinKind(const TString& joinKind) {
     return joinKind;
 }
 
+namespace {
+
+bool BadKeyTypeForHashJoin(const TTypeAnnotationNode* type) {
+    while (type && (type->GetKind() == ETypeAnnotationKind::Tagged || type->GetKind() == ETypeAnnotationKind::Optional)) {
+        if (type->GetKind() == ETypeAnnotationKind::Tagged) {
+            type = type->Cast<TTaggedExprType>()->GetBaseType();
+        } else {
+            type = type->Cast<TOptionalExprType>()->GetItemType();
+        }
+    }
+
+    Y_ENSURE(type, "Null type for join key");
+
+    switch (type->GetKind()) {
+        case ETypeAnnotationKind::List:
+        case ETypeAnnotationKind::Dict:
+        case ETypeAnnotationKind::Variant:
+        case ETypeAnnotationKind::Resource:
+            return true;
+        case ETypeAnnotationKind::Struct:
+            for (const auto* item : type->Cast<TStructExprType>()->GetItems()) {
+                if (BadKeyTypeForHashJoin(item->GetItemType())) {
+                    return true;
+                }
+            }
+            return false;
+        case ETypeAnnotationKind::Tuple:
+            for (const auto* element : type->Cast<TTupleExprType>()->GetItems()) {
+                if (BadKeyTypeForHashJoin(element)) {
+                    return true;
+                }
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
+} // anonymous namespace
+
+EJoinAlgoType GetPhysicalJoinAlgo(const TOpJoin& join, const TRBOContext& ctx) {
+    const auto algo = join.Props.JoinAlgo.value_or(ctx.KqpCtx.Config->GetHashJoinMode() == NYql::NDq::EHashJoinMode::Map
+        ? EJoinAlgoType::MapJoin : EJoinAlgoType::GraceJoin);
+    // A broadcast would emit unmatched right rows once per left partition.
+    if (join.JoinKind == "Full" && algo == EJoinAlgoType::MapJoin) {
+        return EJoinAlgoType::GraceJoin;
+    }
+    return algo;
+}
+
+bool CanUseBlockHashJoin(const TOpJoin& join, const TRBOContext& ctx) {
+    const auto& config = *ctx.KqpCtx.Config;
+    if (!config.GetUseBlockHashJoin()) {
+        return false;
+    }
+    const auto kind = GetValidJoinKind(join.JoinKind);
+    if (kind == "Cross" || (kind == "Inner" && join.JoinKeys.Items().empty())) {
+        return config.GetUseBlockHashJoinForCross();
+    }
+    if (kind != "Inner" && kind != "Left" && kind != "LeftSemi" && kind != "LeftOnly" && kind != "Full" && !join.IsMarkJoin()) {
+        return false;
+    }
+    const auto algo = GetPhysicalJoinAlgo(join, ctx);
+    if (algo != EJoinAlgoType::GraceJoin && algo != EJoinAlgoType::ReverseBlockJoin && algo != EJoinAlgoType::MapJoin) {
+        return false;
+    }
+    for (const auto& key : join.GetAllKeys()) {
+        if (BadKeyTypeForHashJoin(join.GetLeftInput()->GetIUType(key.first, ctx.ExprCtx)) ||
+            BadKeyTypeForHashJoin(join.GetRightInput()->GetIUType(key.second, ctx.ExprCtx))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 TJoinKeyTypes GetJoinKeyTypes(const TOpJoin& join, const TJoinKey& key, TExprContext& ctx, const TTypeAnnotationContext& typesCtx) {
     const auto* left = join.GetLeftInput()->GetIUType(key.first, ctx);
     const auto* right = join.GetRightInput()->GetIUType(key.second, ctx);

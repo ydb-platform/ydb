@@ -1,6 +1,7 @@
 #include "logging.h"
 #include "private_events.h"
 #include "target_discoverer.h"
+#include "target_cdc.h"
 #include "target_table.h"
 #include "target_topic.h"
 #include "target_transfer.h"
@@ -18,6 +19,7 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/naming_conventions/scheme_object_names.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
+#include <ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public/topic_parser.h>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
@@ -34,8 +36,13 @@ TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(con
 {
     TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> result;
 
-    const auto& target = result.emplace_back(TReplication::ETargetKind::Table,
+    auto& target = result.emplace_back(TReplication::ETargetKind::Table,
         std::make_shared<TTargetTable::TTableConfig>(srcPath, dstPath));
+    target.CdcStreams = desc.GetChangefeedDescriptions();
+    EraseIf(target.CdcStreams, [](const auto& stream) {
+        return !TTargetCdcTopic::IsUserStream(stream);
+    });
+
     YDB_LOG_INFO("Add target",
         {"srcPath", target.Config->GetSrcPath()},
         {"dstPath", target.Config->GetDstPath()},
@@ -127,6 +134,21 @@ TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& d
     }
     if (description.GetPartitions().empty()) {
         return "Source topic has no partitions";
+    }
+    return {};
+}
+
+TString CheckTopicConsumer(const NYdb::NTopic::TTopicDescription& description, const TString& consumerName) {
+    if (consumerName.empty()) {
+        return {};
+    }
+    // Use the same canonical name as when assigning the stream name.
+    const auto name = NPersQueue::ConvertNewConsumerName(consumerName);
+    for (const auto& consumer : description.GetConsumers()) {
+        if (NPersQueue::ConvertNewConsumerName(consumer.GetConsumerName()) == name) {
+            return TStringBuilder() << "CONSUMER '" << consumerName
+                << "' already exists in the source topic; replication must create its own consumer";
+        }
     }
     return {};
 }
@@ -309,6 +331,9 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 }
                 if (TopicMirrorError) {
                     return RejectTarget(ev->Cookie, TopicMirrorError);
+                }
+                if (auto error = CheckTopicConsumer(result.GetTopicDescription(), Config.GetConsumerName())) {
+                    return RejectTarget(ev->Cookie, error);
                 }
 
                 ToAdd.emplace_back(TReplication::ETargetKind::Topic,

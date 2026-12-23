@@ -1182,7 +1182,9 @@ void TExecutor::FollowerGcApplied(ui32 step, TDuration followerSyncDelay) {
 void TExecutor::ScheduleVacuumProgress() {
     // Barrier releases may run in a loop or inside a synchronous commit.
     // Coalesce their work and start snapshots only after that commit has finished.
-    if (Owner && !VacuumProgressScheduled && (VacuumLogic->NeedGC() || VacuumLogic->NeedLogSnaphot())) {
+    if (Owner && !VacuumProgressScheduled &&
+        (VacuumLogic->NeedGC() || VacuumLogic->NeedLogSnaphot() || (VacuumLogic->NeedCompaction() && PendingPartSwitches.empty())))
+    {
         VacuumProgressScheduled = true;
         Send(SelfId(), new TEvPrivate::TEvVacuumProgress());
     }
@@ -1190,6 +1192,9 @@ void TExecutor::ScheduleVacuumProgress() {
 
 void TExecutor::DriveVacuumProgress() {
     VacuumProgressScheduled = false;
+    if (VacuumLogic->NeedCompaction() && PendingPartSwitches.empty()) {
+        PrepareVacuumCompaction();
+    }
     if (VacuumLogic->NeedGC()) {
         GcLogic->SendCollectGarbage(ActorContext());
     }
@@ -1809,6 +1814,9 @@ bool TExecutor::ApplyReadyPartSwitches() {
     }
 
     ActiveMetadataWorkingSet.Drop();
+    if (VacuumLogic && VacuumLogic->NeedCompaction()) {
+        ScheduleVacuumProgress();
+    }
     return true;
 }
 
@@ -2043,7 +2051,7 @@ void TExecutor::ApplyExternalPartSwitch(TPendingPartSwitch &partSwitch) {
         for (auto &txStatus : newTxStatus) {
             Database->Merge(partSwitch.TableId, txStatus);
         }
-        Database->MergeDone(partSwitch.TableId);
+        FinishPartMerge(partSwitch.TableId);
         if (CompactionLogic && (newParts || newColdParts)) {
             CompactionLogic->BorrowedParts(partSwitch.TableId, newParts, newColdParts);
         }
@@ -2088,10 +2096,17 @@ void TExecutor::ApplyExternalPartSwitch(TPendingPartSwitch &partSwitch) {
         for (const auto& partView : rebased) {
             Database->Merge(partSwitch.TableId, partView);
         }
-        Database->MergeDone(partSwitch.TableId);
+        FinishPartMerge(partSwitch.TableId);
         if (CompactionLogic) {
             CompactionLogic->BorrowedParts(partSwitch.TableId, rebased);
         }
+    }
+}
+
+void TExecutor::FinishPartMerge(ui32 tableId) {
+    Database->MergeDone(tableId);
+    if (VacuumLogic) { // leader only
+        VacuumLogic->OnPartsAttached(tableId);
     }
 }
 
@@ -2868,6 +2883,7 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, ITransactionPa
             for (auto& snapshot : Scans->Drop(change->Deleted[num])) {
                 ReleaseScanLocks(std::move(snapshot->Barrier), *snapshot->Subset);
             }
+            VacuumLogic->OnTableDropped(change->Deleted[num]);
             LogicRedo->CutLog(change->Deleted[num], edge, commit->GcDelta);
         }
 
@@ -2929,7 +2945,11 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, ITransactionPa
 
                     // Find the minimum available epoch that would correspond to source maximum
                     NTable::TEpoch srcEpoch = srcSubset->Flatten[0]->Epoch;
-                    NTable::TEpoch dstEpoch = NTable::TEpoch::Zero();
+                    // With no older destination data, the moved part is the new
+                    // top epoch. Keep it adjacent to the head so a forced pass
+                    // with no frozen memtable can compact it immediately.
+                    NTable::TEpoch dstEpoch = !*dstSubset && dstSubset->TxStatus.empty()
+                        ? dstSubset->Head : NTable::TEpoch::Zero();
                     for (const NTable::TPartView& partView : dstSubset->Flatten) {
                         dstEpoch = Min(dstEpoch, partView->Epoch);
                     }
@@ -2981,8 +3001,11 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, ITransactionPa
                     for (const auto& partView : rebased) {
                         Database->Merge(dst, partView);
                     }
-                    Database->MergeDone(dst);
+                    FinishPartMerge(dst);
                     CompactionLogic->BorrowedParts(dst, rebased);
+                    if (VacuumLogic->NeedsCompactionAfterMove(src, dst)) {
+                        VacuumLogic->OnCompactionPrepared(dst, CompactionLogic->PrepareForceCompaction(dst));
+                    }
 
                     // Serialize rebased parts as moved from the source table
                     NKikimrExecutorFlat::TTablePartSwitch proto;
@@ -3249,7 +3272,7 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, ITransactionPa
                 TPageCollectionProtoHelper::Snap(snap, partView, attachTableId, CompactionLogic->BorrowedPartLevel());
                 TPageCollectionProtoHelper(true).Do(bySwitchAux->AddHotBundles(), partView);
             }
-            Database->MergeDone(attachTableId);
+            FinishPartMerge(attachTableId);
             CompactionLogic->BorrowedParts(attachTableId, result->Parts);
 
             {
@@ -4853,16 +4876,21 @@ bool TExecutor::CompactTables() {
 }
 
 void TExecutor::StartVacuum(TVacuumTag tag) {
-    if (VacuumLogic->TryStartVacuum(tag, OwnerCtx())) {
-        for (const auto& [tableId, _] : Scheme().Tables) {
-            auto compactionId = CompactionLogic->PrepareForceCompaction(tableId);
-            VacuumLogic->OnCompactionPrepared(tableId, compactionId);
-        }
-        VacuumLogic->WaitCompaction();
+    // Applying the last pending switch resumes the run once committed loans are visible.
+    if (VacuumLogic->TryStartVacuum(tag, OwnerCtx()) && PendingPartSwitches.empty()) {
+        PrepareVacuumCompaction();
         if (VacuumLogic->NeedLogSnaphot()) {
             MakeLogSnapshot();
         }
     }
+}
+
+void TExecutor::PrepareVacuumCompaction() {
+    for (const auto& [tableId, _] : Scheme().Tables) {
+        auto compactionId = CompactionLogic->PrepareForceCompaction(tableId);
+        VacuumLogic->OnCompactionPrepared(tableId, compactionId);
+    }
+    VacuumLogic->WaitCompaction();
 }
 
 void TExecutor::Handle(NMemory::TEvMemTableRegistered::TPtr &ev) {
@@ -5735,11 +5763,11 @@ ui64 TExecutor::BeginCompaction(THolder<NTable::TCompactionParams> params)
     auto *scan = new TOpsCompact(SelfId(), mask, comp, std::move(router));
 
     NOps::TConf conf;
-
+    conf.ForceMaterializeGroups = VacuumLogic->OnBeginCompaction(table);
     conf.Trace = true; /* Need for tracking gone blobs in GC */
     conf.Tablet = Owner->TabletID();
 
-    auto result = Scans->StartSystem(table, scan, conf, std::move(snapshot));
+    auto result = Scans->StartSystem(table, scan, std::move(conf), std::move(snapshot));
     if (auto logl = Logger->Log(ELnLev::Info))
         logl << NFmt::Do(*this) << " started compaction " << result;
     return result;
@@ -6041,30 +6069,41 @@ void TExecutor::Handle(NBackup::TEvChangelogStats::TPtr& ev) {
 
 void TExecutor::MoveData(TEvTablet::TEvMoveData::TPtr& ev) {
     if (!Stats->IsFollower()) {
+        THashSet<ui32> groups(ev->Get()->Record.GetGroups().begin(), ev->Get()->Record.GetGroups().end());
+
+        if (auto error = VacuumLogic->ValidateMoveDataGroups(groups)) {
+            Send(ev->Sender, new TEvTablet::TEvMoveDataResponse(
+                TabletId(), NKikimrTabletBase::TEvMoveDataResponse::ErrorGroupIdMismatch, *error));
+            return;
+        }
+
         MoveDataSubscribers.insert(ev->Sender);
-        StartVacuum(TNoTag());
+        VacuumLogic->StartMoveDataVacuum(std::move(groups), !PendingPartSwitches.empty());
     }
 }
 
-void TExecutor::StartMoveDataVacuumFromOwner() {
+void TExecutor::StartMoveDataVacuumFromOwner(THashSet<ui32> groups) {
     MoveDataVacuumInProgress = true;
-    StartVacuum(TNoTag());
+    VacuumLogic->StartMoveDataVacuum(std::move(groups), !PendingPartSwitches.empty());
 }
 
 void TExecutor::VacuumComplete(TVacuumGeneration generation, const TActorContext& ctx) {
+    // Owner callbacks may synchronously request another vacuum or detach the tablet.
+    const auto tabletId = TabletId();
+    const bool notifyOwner = std::exchange(MoveDataVacuumInProgress, false);
+    auto subscribers = std::exchange(MoveDataSubscribers, {});
+
     if (generation) {
         Owner->VacuumComplete(generation, ctx);
     }
-    if (MoveDataVacuumInProgress) {
+    if (notifyOwner && Owner) {
         Owner->MoveDataCompleted(ctx);
     }
-    MoveDataVacuumInProgress = false;
-    for (const auto& actor : MoveDataSubscribers) {
+    for (const auto& actor : subscribers) {
         ctx.Send(actor, new TEvTablet::TEvMoveDataResponse(
-            TabletId(),
+            tabletId,
             NKikimrTabletBase::TEvMoveDataResponse::Success));
     }
-    MoveDataSubscribers.clear();
 }
 
 }

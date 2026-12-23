@@ -465,30 +465,52 @@ Y_UNIT_TEST_SUITE(Digest) {
         }
     }
 
-    Y_UNIT_TEST(CommandIgnoresExtraSystemColumnPrefixes) {
+    Y_UNIT_TEST(CommandIgnoresExtraSystemColumnPrefixesExceptRowId) {
         TKikimrRunner kikimr(ChecksumTableSettings());
         auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
         PrepareTables(session);
-        const auto schema = session.ExecuteSchemeQuery(R"(
-            CREATE TABLE digest_extra_system_columns (
-                key Uint64 NOT NULL, value Utf8, __ydb_row_id Uint64,
-                PRIMARY KEY (key)
-            );
-        )").GetValueSync();
-        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+        const auto status = kikimr.GetTestClient().CreateTable("/Root", R"(
+            Name: "digest_extra_system_columns"
+            Columns { Name: "key" Type: "Uint64" NotNull: true }
+            Columns { Name: "value" Type: "Utf8" }
+            Columns { Name: "__ydb_row_id" Type: "Uint64" }
+            Columns { Name: "__ydb_offset" Type: "Uint64" NotNull: true }
+            Columns { Name: "__ydb_row_id_extra" Type: "Uint64" NotNull: true }
+            KeyColumnNames: ["key"]
+            SystemColumnNamesAllowed: true
+        )");
+        UNIT_ASSERT_VALUES_EQUAL(status, NMsgBusProxy::MSTATUS_OK);
         const auto data = session.ExecuteDataQuery(R"(
-            UPSERT INTO digest_extra_system_columns (key, value)
-            SELECT key, value FROM digest_a;
+            UPSERT INTO digest_extra_system_columns (key, value, __ydb_offset, __ydb_row_id_extra)
+            SELECT key, value, 42ul, 99ul FROM digest_a;
         )", TTxControl::BeginTx().CommitTx()).GetValueSync();
         UNIT_ASSERT_C(data.IsSuccess(), data.GetIssues().ToString());
-        // KQP configures __ydb_row_id as an extra system-column prefix.
         const auto visible = session.ExecuteDataQuery("SELECT * FROM digest_extra_system_columns;",
             TTxControl::BeginTx().CommitTx()).GetValueSync();
         UNIT_ASSERT_C(visible.IsSuccess(), visible.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(visible.GetResultSet(0).ColumnsCount(), 2);
         for (auto algorithm : {NDigest::EAlgorithm::CityHash64, NDigest::EAlgorithm::CityHash128, NDigest::EAlgorithm::Sha256}) {
-            const auto result = QueryChecksum(session, "digest_extra_system_columns", NDigest::GetAlgorithmName(algorithm));
-            AssertDigest(ReadChecksum(result.GetResultSet(0)), ExpectedDigest(algorithm));
+            const auto name = NDigest::GetAlgorithmName(algorithm);
+            const TString query =
+                TStringBuilder()
+                << DigestFactorySql()
+                << "SELECT "
+                << DigestExpression(
+                       "AsStruct(key AS key, value AS value, __ydb_row_id AS __ydb_row_id)", name)
+                << " AS digest FROM digest_extra_system_columns;";
+            const auto expected =
+                session
+                    .ExecuteDataQuery(
+                        query, TTxControl::BeginTx(TTxSettings::SnapshotRO()).CommitTx())
+                    .GetValueSync();
+            UNIT_ASSERT_C(expected.IsSuccess(), expected.GetIssues().ToString());
+            const auto result = QueryChecksum(session, "digest_extra_system_columns", name);
+            const auto actual = ReadChecksum(result.GetResultSet(0));
+            const auto expectedDigest = ReadDigest(expected.GetResultSet(0));
+            UNIT_ASSERT_VALUES_EQUAL(actual.Version, expectedDigest.Version);
+            UNIT_ASSERT_VALUES_EQUAL(actual.Algorithm, expectedDigest.Algorithm);
+            UNIT_ASSERT_VALUES_EQUAL(actual.Count, expectedDigest.Count);
+            UNIT_ASSERT_VALUES_EQUAL(actual.Hash, expectedDigest.Hash);
         }
     }
 

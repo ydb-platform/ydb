@@ -18,6 +18,12 @@ namespace Ydb::PersQueue::V1 {
 namespace Ydb::Topic {
     class StreamReadMessage_ReadResponse_Batch;
 }
+namespace NKikimrClient {
+    class TCmdReadResult_TResult;
+}
+namespace NKikimrPQClient {
+    class TDataChunk;
+}
 
 namespace NKikimr::NGRpcProxy::V1 {
 
@@ -92,6 +98,10 @@ Ydb::PersQueue::ErrorCode::ErrorCode ConvertNavigateStatus(NSchemeCache::TScheme
 // Helper to set source ID on a batch, encoding non-UTF-8 values as Base64
 void SetBatchSourceId(Ydb::PersQueue::V1::MigrationStreamingReadServerMessage_DataBatch_Batch* batch, TString value);
 void SetBatchSourceId(Ydb::Topic::StreamReadMessage_ReadResponse_Batch* batch, TString value);
+
+void AddTopicReadResult(Ydb::Topic::StreamReadMessage_ReadResponse_Batch* batch,
+                        const NKikimrClient::TCmdReadResult_TResult& result,
+                        const NKikimrPQClient::TDataChunk& data);
 
 } //namespace NKikimr::NGRpcProxy::V1
 

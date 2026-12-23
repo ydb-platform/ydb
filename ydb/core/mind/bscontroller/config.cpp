@@ -455,6 +455,15 @@ namespace NKikimr::NBsController {
                 TGroupInfo *group = state.Groups.FindForUpdate(groupId);
                 Y_ABORT_UNLESS(group);
                 ++group->Generation;
+                if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING) {
+                    NKikimrBlobDepot::TBlobDepotConfig config;
+                    Y_ABORT_UNLESS(group->BlobDepotConfig && config.ParseFromString(*group->BlobDepotConfig));
+                    if (config.GetRecommissionGeneration()) {
+                        config.SetRecommissionGeneration(group->Generation);
+                        group->BlobDepotConfig = config.SerializeAsString();
+                        group->NeedAlter = true;
+                    }
+                }
                 if (group->IsBackupPileMember()) {
                     NKikimrBlobDepot::TBlobDepotConfig config;
                     Y_ABORT_UNLESS(group->BlobDepotConfig && config.ParseFromString(*group->BlobDepotConfig));
@@ -784,6 +793,9 @@ namespace NKikimr::NBsController {
                     }
                     db.Table<Schema::Group>().Key(overlay->first.GetRawId())
                         .Update<Schema::Group::FailRealmStates>(states);
+                    if (base && base->second->GroupMetrics && !overlay->second->GroupMetrics) {
+                        db.Table<Schema::Group>().Key(overlay->first.GetRawId()).UpdateToNull<Schema::Group::Metrics>();
+                    }
                 }
             }
 
@@ -1006,8 +1018,11 @@ namespace NKikimr::NBsController {
             // apply created/deleted groups and the ones moved to another storage pool: their status and the space
             // allocated by their remaining VDisks, donors included, go along with them
             for (const auto& [base, overlay] : state.Groups.Diff()) {
-                if (!base) { // newly created group
+                if (overlay->second && (!base || base->second->FailRealmStates != overlay->second->FailRealmStates)) {
+                    // Role changes can invalidate a cached RED without another metrics report.
                     overlay->second->StatusFlags = overlay->second->GetStorageStatusFlags();
+                }
+                if (!base) { // newly created group
                     StoragePoolStat->Update(TStoragePoolStat::ConvertId(overlay->second->StoragePoolId),
                         std::nullopt, overlay->second->StatusFlags);
                 } else if (!overlay->second) { // deleted group
@@ -1034,6 +1049,9 @@ namespace NKikimr::NBsController {
                     const auto target = TStoragePoolStat::ConvertId(group.StoragePoolId);
                     StoragePoolStat->Update(target, std::nullopt, group.StatusFlags);
                     StoragePoolStat->UpdateAllocatedSize(target, allocatedSize);
+                } else if (base->second->FailRealmStates != overlay->second->FailRealmStates) {
+                    StoragePoolStat->Update(TStoragePoolStat::ConvertId(overlay->second->StoragePoolId),
+                        base->second->StatusFlags, overlay->second->StatusFlags);
                 }
             }
 
@@ -2043,6 +2061,25 @@ namespace NKikimr::NBsController {
                     vgi->SetErrorReason(*group.ErrorReason);
                 }
                 vgi->SetDecommitStatus(group.DecommitStatus);
+                using D = NKikimrBlobStorage::TGroupDecommitStatus;
+                if (group.DecommitStatus == D::DONE && !group.NeedAlter.GetOrElse(false)) {
+                    vgi->SetRecommissionPhase("decommitted");
+                } else if (group.BlobDepotConfig && (group.DecommitStatus == D::DONE ||
+                        group.DecommitStatus == D::RECOMMISSIONING ||
+                        group.VirtualGroupState == NKikimrBlobStorage::EVirtualGroupState::DELETING)) {
+                    NKikimrBlobDepot::TBlobDepotConfig config;
+                    if (config.ParseFromString(*group.BlobDepotConfig) && config.GetRecommissionGeneration()) {
+                        if (group.IsPhysicalGroup()) {
+                            vgi->SetRecommissionPhase("retiring");
+                        } else if (config.GetCancelRecommission()) {
+                            vgi->SetRecommissionPhase("cancelling");
+                        } else if (config.GetPrepareRecommission()) {
+                            vgi->SetRecommissionPhase("preparing");
+                        } else {
+                            vgi->SetRecommissionPhase(group.IsRecommissionTargetReady() ? "copying" : "waiting for slots");
+                        }
+                    }
+                }
             }
         }
 

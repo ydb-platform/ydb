@@ -2,6 +2,7 @@ YQL_LIBRARY()
 
 PEERDIR_FROM_POLICY(
     ALLOW
+    logos/projects/ecom_b2c_dwh/udf/tamus$
     logos/projects/search_dwh/library/udf/public/tamus_v3$
     yql/udfs/antirobot/decrypt_hypocrisy_fingerprint$
     yql/udfs/dj/fs_module/dj_fs$

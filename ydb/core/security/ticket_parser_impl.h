@@ -1100,7 +1100,7 @@ private:
             CounterTicketsReceived->Inc();
             TEvTicketParser::TError error;
             error.Message = isClientCertificate
-                ? "Peer certificate is not in PEM format"
+                ? "Client certificate is not in PEM format"
                 : "Certificate is not accepted as a ticket";
             error.Retryable = false;
             YDB_LOG_ERROR_COMP(NKikimrServices::TICKET_PARSER, error.Message,

@@ -209,9 +209,6 @@ TMaybe<TJoinInputDesc> BuildDqJoin(
         mode = EHashJoinMode::Map;
     } else if (linkSettings.JoinAlgo == EJoinAlgoType::GraceJoin || linkSettings.JoinAlgo == EJoinAlgoType::ReverseBlockJoin) {
         mode = EHashJoinMode::GraceAndSelf;
-        if (linkSettings.ShuffleLhsBy.empty() && linkSettings.ShuffleRhsBy.empty()) {
-            useCBO = false;
-        }
     }
 
     bool leftAny = linkSettings.LeftHints.contains("any");

@@ -149,8 +149,7 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
 
         const TString shuffleQuery = R"(
             PRAGMA TablePathPrefix='/Root';
-            PRAGMA ydb.CostBasedOptimizationLevel='2';
-            PRAGMA ydb.OptShuffleElimination='true';
+            PRAGMA ydb.OptShuffleElimination='false';
             PRAGMA ydb.OptimizerHints='JoinType(L R Shuffle)';
             PRAGMA ydb.UseBlockHashJoin='true';
             SELECT L.name AS name

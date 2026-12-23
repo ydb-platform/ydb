@@ -3663,7 +3663,7 @@ Y_UNIT_TEST_SUITE(TSchemeshardForcedCompactionTest) {
             UNIT_ASSERT_VALUES_EQUAL_C(state(txId), Ydb::Table::CompactState::STATE_DONE, tablePath);
         };
 
-        // standalone column tables whatever the planner: the node default (tiling++) and lc-buckets
+        // Check both the node default and an explicit lc-buckets preset on standalone column tables.
         TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
             Name: "ColumnTable"
             Schema {

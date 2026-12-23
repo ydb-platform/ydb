@@ -4985,19 +4985,26 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         cut->Record.SetGroupID(oldEntry.GroupID);
         runtime.SendToPipe(hiveTablet, sender, cut.release(), 0, GetPipeConfigWithRetries());
         runtime.WaitFor("cut executed before external boot", [&] {
-            return !commits.empty() && !leader->DeletedHistory.empty();
+            return !commits.empty() && leader->TabletStorageInfo->Channels[0].History.size() == 1;
         }, TDuration::Seconds(30));
         runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvInitiateTabletExternalBoot(tabletId));
         runtime.WaitFor("boot prepared while cut commit is blocked", [&] {
             return leader->KnownGeneration > generation;
         }, TDuration::Seconds(30));
-        UNIT_ASSERT(!leader->WasAliveSinceCutHistory);
         commits.Stop().Unblock();
         auto boot = runtime.GrabEdgeEventRethrow<TEvLocal::TEvBootTablet>(sender, TDuration::Seconds(30));
         UNIT_ASSERT(boot);
         const auto& history = boot->Get()->Record.GetInfo().GetChannels(0).GetHistory();
         UNIT_ASSERT_VALUES_EQUAL(history.size(), 1);
         UNIT_ASSERT_VALUES_UNEQUAL(history[0].GetFromGeneration(), oldEntry.FromGeneration);
+
+        // Boot again without reporting a successful start. The cut is permanent.
+        runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvInitiateTabletExternalBoot(tabletId));
+        auto retry = runtime.GrabEdgeEventRethrow<TEvLocal::TEvBootTablet>(sender, TDuration::Seconds(30));
+        UNIT_ASSERT(retry);
+        const auto& retryHistory = retry->Get()->Record.GetInfo().GetChannels(0).GetHistory();
+        UNIT_ASSERT_VALUES_EQUAL(retryHistory.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(retryHistory[0].GetFromGeneration(), history[0].GetFromGeneration());
 
     }
 
@@ -19740,17 +19747,19 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         auto forwardShrink = [&] {
             sendRequest(3, ++version);
             runtime.WaitFor("root awaiting tenant shrink", [&] {
-                return pool.ConsoleVersion == version && pool.NeedShrinkFromTenant;
+                return pool.ConsoleVersion == version && pool.ShrinkRequestPending;
             }, TDuration::Seconds(30));
         };
-        auto sendTenantReply = [&] {
+        auto sendTenantReply = [&](NKikimrProto::EReplyStatus status = NKikimrProto::OK) {
             auto reply = std::make_unique<TEvHive::TEvShrinkStoragePoolReply>();
-            reply->Record.SetStatus(NKikimrProto::OK);
+            reply->Record.SetStatus(status);
             reply->Record.SetStoragePool("def1");
             reply->Record.SetVersion(version);
             reply->Record.MutableSubDomain()->SetSchemeShard(TTestTxConfig::SchemeShard);
             reply->Record.MutableSubDomain()->SetPathId(1);
-            *reply->Record.MutableGroupsToRemove() = groupsToRemove;
+            if (status == NKikimrProto::OK) {
+                *reply->Record.MutableGroupsToRemove() = groupsToRemove;
+            }
             runtime.SendToPipe(hiveTablet, senderA, reply.release(), 0, GetPipeConfigWithRetries());
         };
         auto sendDone = [&](ui32 group) {
@@ -19789,8 +19798,12 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         confirm(confirmations[1], false, 0);
         runtime.SimulateSleep(TDuration::MilliSeconds(100));
         UNIT_ASSERT(!sentDone);
-        sendDone(groupsToRemove[1]);
-        runtime.WaitFor("rechecking the committed plan", [&] { return confirmations.size() == 3; }, TDuration::Seconds(30));
+        const auto acceptedRevision = pool.ShrinkRevision;
+        forwardShrink();
+        sendTenantReply(NKikimrProto::ERROR);
+        runtime.WaitFor("rechecking the accepted plan after rejection", [&] { return confirmations.size() == 3; }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(pool.ShrinkRevision, acceptedRevision);
+        UNIT_ASSERT(!pool.ShrinkRequestPending);
         confirm(confirmations.back(), true, tenantGroup);
         runtime.WaitFor("root notified Console", [&] { return sentDone; }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(reportedGroups, TSet<ui32>{tenantGroup});
@@ -19819,6 +19832,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         const auto* recoveredDomain = root->FindDomain(TSubDomainKey(TTestTxConfig::SchemeShard, 1));
         UNIT_ASSERT(recoveredDomain);
         UNIT_ASSERT(!IsIn(recoveredDomain->ShrinkingStoragePools, TString("def1")));
+        UNIT_ASSERT(IsIn(recoveredDomain->PausedShrinkingStoragePools, TString("def1")));
         UNIT_ASSERT_VALUES_EQUAL(confirmations.size(), beforePendingReboot);
         UNIT_ASSERT(!sentDone);
 
@@ -19826,10 +19840,18 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         forwardedVersion = 0;
         sendRequest(3, version);
         runtime.WaitFor("replacement shrink forwarded again", [&] { return forwardedVersion == version; }, TDuration::Seconds(30));
-        sendTenantReply();
-        runtime.WaitFor("replacement plan committed", [&] { return confirmations.size() > beforePendingReboot; }, TDuration::Seconds(30));
+        sendTenantReply(NKikimrProto::ERROR);
+        runtime.WaitFor("prior plan resumed after rejection and restart", [&] { return confirmations.size() > beforePendingReboot; }, TDuration::Seconds(30));
+        UNIT_ASSERT(IsIn(recoveredDomain->ShrinkingStoragePools, TString("def1")));
+        UNIT_ASSERT(recoveredDomain->PausedShrinkingStoragePools.empty());
+
+        const auto beforeResumeReboot = confirmations.size();
+        RebootTablet(runtime, hiveTablet, senderA);
+        rootActor = ResolveTablet(runtime, hiveTablet);
+        runtime.WaitFor("restored plan is durable", [&] { return confirmations.size() > beforeResumeReboot; }, TDuration::Minutes(2));
         confirm(confirmations.back(), true, tenantGroup);
-        runtime.WaitFor("replacement plan completed", [&] { return sentDone; }, TDuration::Seconds(30));
+        runtime.WaitFor("restored plan completed", [&] { return sentDone; }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(reportedGroups, TSet<ui32>{tenantGroup});
     }
 
     void TestShrinkStoragePool(TTestBasicRuntime& runtime, bool& activeZone) {
@@ -20142,7 +20164,16 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         test.Shrink(1, 1);
         test.Runtime.WaitFor("first reassignment awaiting completion", [&] { return !reassign.empty(); }, TDuration::Seconds(30));
         UNIT_ASSERT(!pool.RemainingHistory.empty());
-        test.Shrink(2, 2);
+        const auto acceptedRevision = pool.ShrinkRevision;
+        const auto remaining = pool.RemainingHistory;
+        test.Shrink(2, 0);
+        test.Runtime.WaitFor("invalid replacement rejected", [&] {
+            return pool.ConsoleVersion == 2 && !pool.ShrinkRequestPending;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(pool.ShrinkRevision, acceptedRevision);
+        UNIT_ASSERT(pool.RemainingHistory == remaining);
+        UNIT_ASSERT(done.empty());
+        test.Shrink(3, 2);
         test.Runtime.WaitFor("shrink that reactivated the group completed", [&] { return !done.empty(); }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(done.front()->Get()->Record.GroupsToRemoveSize(), 0);
         UNIT_ASSERT(pool.RemainingHistory.empty());

@@ -295,10 +295,11 @@ struct Schema : NIceDb::Schema {
         struct ScaleRecommenderPolicies : Column<7, NScheme::NTypeIds::String> { using Type = NKikimrHive::TScaleRecommenderPolicies; };
         struct Stopped : Column<8, NScheme::NTypeIds::Bool> {};
         struct ShrinkingStoragePools : Column<9, NScheme::NTypeIds::Utf8> {}; // ;-separated list
+        struct PausedShrinkingStoragePools : Column<10, NScheme::NTypeIds::Utf8> {}; // accepted plans awaiting a replacement reply
 
         using TKey = TableKey<SchemeshardId, PathId>;
         using TColumns = TableColumns<SchemeshardId, PathId, Path, Primary, HiveId, ServerlessComputeResourcesMode,
-            ScaleRecommenderPolicies, Stopped, ShrinkingStoragePools>;
+            ScaleRecommenderPolicies, Stopped, ShrinkingStoragePools, PausedShrinkingStoragePools>;
     };
 
     struct BlockedOwner : Table<18> {

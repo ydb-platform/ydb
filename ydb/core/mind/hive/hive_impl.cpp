@@ -5131,21 +5131,17 @@ void THive::Handle(TEvHive::TEvShrinkStoragePool::TPtr& ev) {
     }
     ShrinkConfirmations.erase(pool.ConfirmationCookie);
     pool.ConfirmationCookie = 0;
-    pool.BeginShrink();
-    pool.ResumeShrinkOnRefresh = false;
-    pool.TenantGroupsToRemove.reset();
+    pool.ShrinkRequestPending = true;
+    pool.PendingTenantDone.reset();
     if (AreWeRootHive()) {
         ShrinkPoolInitiator = ev->Sender;
         auto* domain = FindDomain(TSubDomainKey(record.GetSubDomain()));
         if (domain && domain->HiveId && domain->HiveId != TabletID()) {
-            pool.ShrinkDomain = TSubDomainKey(record.GetSubDomain());
-            pool.NeedShrinkFromTenant = true;
             Execute(CreateShrinkPool(std::move(ev), true));
             return;
         }
     }
 
-    pool.NeedShrinkFromTenant = false;
     if (pool.SetShrinkRequest(std::move(ev))) {
         THolder<NKikimrBlobStorage::TEvControllerSelectGroups::TGroupParameters> item = pool.BuildRefreshRequest();
         THolder<TEvBlobStorage::TEvControllerSelectGroups> request = MakeHolder<TEvBlobStorage::TEvControllerSelectGroups>();
@@ -5188,17 +5184,37 @@ void THive::Handle(TEvPrivate::TEvMoveDataComplete::TPtr& ev) {
 void THive::Handle(TEvHive::TEvShrinkStoragePoolDone::TPtr& ev) {
     const auto& record = ev->Get()->Record;
     auto& pool = GetStoragePool(record.GetStoragePool());
+    const auto& groups = record.GetGroupsToRemove();
+    if (pool.ShrinkRequestPending) {
+        pool.PendingTenantDone.emplace(groups.begin(), groups.end());
+        return;
+    }
     if (!pool.NeedShrinkFromTenant) {
         return;
     }
-    const auto& groups = record.GetGroupsToRemove();
     // Keep the hint for old tenants. A supporting tenant confirms the committed plan.
     pool.TenantGroupsToRemove.emplace(groups.begin(), groups.end());
     RequestShrinkConfirmation(pool);
 }
 
+void THive::ResumeShrinkAfterRejection(TStoragePoolInfo& pool) {
+    if (!pool.ShrinkRequestPending) {
+        return;
+    }
+    pool.ShrinkRequestPending = false;
+    if (pool.NeedShrinkFromTenant && pool.PendingTenantDone) {
+        pool.TenantGroupsToRemove = std::move(pool.PendingTenantDone);
+    }
+    pool.PendingTenantDone.reset();
+    if (pool.NeedShrinkFromTenant) {
+        RequestShrinkConfirmation(pool);
+    } else {
+        CheckRemainingHistory(pool);
+    }
+}
+
 void THive::RequestShrinkConfirmation(TStoragePoolInfo& pool) {
-    if (!pool.NeedShrinkFromTenant || !pool.ShrinkHistoryInitialized) {
+    if (pool.ShrinkRequestPending || !pool.NeedShrinkFromTenant || !pool.ShrinkHistoryInitialized) {
         return;
     }
     if (!pool.ConfirmationCookie) {
@@ -5239,6 +5255,8 @@ void THive::Handle(TEvHive::TEvResponseHiveStorageStats::TPtr& ev) {
     }
     ShrinkConfirmations.erase(it);
     pool.ConfirmationCookie = 0;
+    // Older tenants return ordinary storage stats without ShrinkReady. For those
+    // peers only, their separate Done supplies the group list and may arrive later.
     if (pool.TenantGroupsToRemove) {
         pool.NeedShrinkFromTenant = false;
         CheckRemainingHistory(pool);

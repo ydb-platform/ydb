@@ -7,6 +7,41 @@
 
 namespace NKikimr::NHive {
 
+namespace {
+
+enum class EShrinkDecision { Forward, Accept, Reject };
+
+void UpdateRecoveryMarker(NIceDb::TNiceDb& db, const TSubDomainKey& key, TDomainInfo& domain,
+                          const TString& pool, EShrinkDecision decision) {
+    auto& active = domain.ShrinkingStoragePools;
+    auto& paused = domain.PausedShrinkingStoragePools;
+    if (decision == EShrinkDecision::Forward) {
+        auto it = std::ranges::find(active, pool);
+        if (it == active.end()) {
+            return;
+        }
+        active.erase(it);
+        if (!IsIn(paused, pool)) {
+            paused.push_back(pool);
+        }
+    } else {
+        auto it = std::ranges::find(paused, pool);
+        if (it == paused.end()) {
+            if (decision == EShrinkDecision::Reject || !domain.AddShrinkingPool(pool)) {
+                return;
+            }
+        } else {
+            paused.erase(it);
+            domain.AddShrinkingPool(pool);
+        }
+    }
+    db.Table<Schema::SubDomain>().Key(key).Update(
+        NIceDb::TUpdate<Schema::SubDomain::ShrinkingStoragePools>(domain.ShrinkingPoolsString()),
+        NIceDb::TUpdate<Schema::SubDomain::PausedShrinkingStoragePools>(JoinStrings(paused, ";")));
+}
+
+} // anonymous namespace
+
 class TTxShrinkPool : public TTransactionBase<THive> {
     TEvHive::TEvShrinkStoragePool::TPtr ForwardRequest;
     const TActorId Source;
@@ -17,6 +52,7 @@ class TTxShrinkPool : public TTransactionBase<THive> {
     const TSubDomainKey SubDomain;
     TSideEffects SideEffects;
     ui64 ShrinkRevision = 0;
+    bool Rejected = false;
 
 public:
     TTxShrinkPool(TEvHive::TEvShrinkStoragePool::TPtr ev, THive* hive, bool forward)
@@ -45,7 +81,11 @@ public:
         }
     };
 
-    void ReplyWithError(const TString& error) {
+    void ReplyWithError(NIceDb::TNiceDb& db, TDomainInfo* domain, const TString& error) {
+        Rejected = true;
+        if (domain) {
+            UpdateRecoveryMarker(db, SubDomain, *domain, StoragePool, EShrinkDecision::Reject);
+        }
         auto reply = std::make_unique<TEvHive::TEvShrinkStoragePoolReply>();
         reply->Record.SetStatus(NKikimrProto::ERROR);
         reply->Record.SetError(error);
@@ -66,24 +106,17 @@ public:
             return true;
         }
         if (ForwardRequest) {
-            // The previous plan must not resume after a reboot while a new reply is
-            // outstanding. The reply transaction marks the replacement resumable.
             if (domainInfo) {
-                auto& pools = domainInfo->ShrinkingStoragePools;
-                auto it = std::ranges::find(pools, StoragePool);
-                if (it != pools.end()) {
-                    pools.erase(it);
-                    db.Table<Schema::SubDomain>().Key(SubDomain).Update<Schema::SubDomain::ShrinkingStoragePools>(domainInfo->ShrinkingPoolsString());
-                }
+                UpdateRecoveryMarker(db, SubDomain, *domainInfo, StoragePool, EShrinkDecision::Forward);
             }
             return true;
         }
         if (storagePool == nullptr) {
-            ReplyWithError("unknown storage pool");
+            ReplyWithError(db, domainInfo, "unknown storage pool");
             return true;
         }
         if (domainInfo == nullptr) {
-            ReplyWithError("unknown domain");
+            ReplyWithError(db, domainInfo, "unknown domain");
             return true;
         }
         std::vector<TStorageGroupInfo*> activeGroups;
@@ -98,11 +131,11 @@ public:
             }
         }
         if (NewSize > activeGroups.size() + groupsToRemove.size()) {
-            ReplyWithError("cannot increase number of groups with ShrinkPool operation");
+            ReplyWithError(db, domainInfo, "cannot increase number of groups with ShrinkPool operation");
             return true;
         }
         if (NewSize == 0) {
-            ReplyWithError("cannot remove all groups");
+            ReplyWithError(db, domainInfo, "cannot remove all groups");
             return true;
         }
 
@@ -134,9 +167,7 @@ public:
         }
         std::ranges::sort(groupsToRemove);
 
-        if (domainInfo->AddShrinkingPool(StoragePool)) {
-            db.Table<Schema::SubDomain>().Key(SubDomain).Update<Schema::SubDomain::ShrinkingStoragePools>(domainInfo->ShrinkingPoolsString());
-        }
+        UpdateRecoveryMarker(db, SubDomain, *domainInfo, StoragePool, EShrinkDecision::Accept);
 
         auto reply = std::make_unique<TEvHive::TEvShrinkStoragePoolReply>();
         reply->Record.SetStatus(NKikimrProto::OK);
@@ -146,6 +177,11 @@ public:
         reply->Record.SetVersion(Version);
         reply->Record.MutableSubDomain()->CopyFrom(SubDomain);
         SideEffects.Send(Source, reply.release(), 0, Cookie);
+        storagePool->ShrinkRequestPending = false;
+        storagePool->NeedShrinkFromTenant = false;
+        storagePool->TenantGroupsToRemove.reset();
+        storagePool->PendingTenantDone.reset();
+        storagePool->ResumeShrinkOnRefresh = false;
         ShrinkRevision = storagePool->BeginShrink();
         return true;
     }
@@ -163,6 +199,11 @@ public:
             return;
         }
         SideEffects.Complete(ctx, Self->Requests);
+        if (Rejected) {
+            if (auto* pool = Self->FindStoragePool(StoragePool); pool && pool->ConsoleVersion == Version) {
+                Self->ResumeShrinkAfterRejection(*pool);
+            }
+        }
         if (ShrinkRevision) {
             Self->StartShrinkPool(StoragePool, ShrinkRevision);
         }
@@ -187,16 +228,23 @@ public:
     }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
-        if (Event->Get()->Record.GetStatus() != NKikimrProto::OK) {
-            return true;
-        }
         NIceDb::TNiceDb db(txc.DB);
-        const auto& poolName = Event->Get()->Record.GetStoragePool();
-        auto& storagePool = Self->GetStoragePool(poolName);
-        if (storagePool.ConsoleVersion != Event->Get()->Record.GetVersion()) {
+        const auto& record = Event->Get()->Record;
+        const auto& poolName = record.GetStoragePool();
+        auto* pool = Self->FindStoragePool(poolName);
+        if (!pool || pool->ConsoleVersion != record.GetVersion()) {
             return true;
         }
-        const auto& groupsToRemove = Event->Get()->Record.GetGroupsToRemove();
+        auto& storagePool = *pool;
+        auto domainKey = TSubDomainKey(record.GetSubDomain());
+        auto* domainInfo = Self->FindDomain(domainKey);
+        if (record.GetStatus() != NKikimrProto::OK) {
+            if (record.HasVersion() && domainInfo && storagePool.ShrinkRequestPending) {
+                UpdateRecoveryMarker(db, domainKey, *domainInfo, poolName, EShrinkDecision::Reject);
+            }
+            return true;
+        }
+        const auto& groupsToRemove = record.GetGroupsToRemove();
         std::unordered_set<TStorageGroupId> inactiveGroups(groupsToRemove.begin(), groupsToRemove.end());
         for (auto groupId : inactiveGroups) {
             db.Table<Schema::Group>().Key(groupId).Update(
@@ -211,12 +259,12 @@ public:
         }
         storagePool.GroupsToRemove.assign(inactiveGroups.begin(), inactiveGroups.end());
         storagePool.InactiveGroups = std::move(inactiveGroups);
-        auto domainKey = TSubDomainKey(Event->Get()->Record.GetSubDomain());
-        auto* domainInfo = Self->FindDomain(domainKey);
-        Y_ENSURE(domainInfo); // we are handling a response from domain's hive - we must know this domain
-        if (domainInfo->AddShrinkingPool(poolName)) {
-            db.Table<Schema::SubDomain>().Key(domainKey).Update<Schema::SubDomain::ShrinkingStoragePools>(domainInfo->ShrinkingPoolsString());
-        }
+        Y_ENSURE(domainInfo);
+        UpdateRecoveryMarker(db, domainKey, *domainInfo, poolName, EShrinkDecision::Accept);
+        storagePool.ShrinkRequestPending = false;
+        storagePool.TenantGroupsToRemove = std::move(storagePool.PendingTenantDone);
+        storagePool.PendingTenantDone.reset();
+        storagePool.ResumeShrinkOnRefresh = false;
         Self->ShrinkConfirmations.erase(storagePool.ConfirmationCookie);
         storagePool.ConfirmationCookie = 0;
         storagePool.NeedShrinkFromTenant = true;
@@ -227,11 +275,17 @@ public:
 
     void Complete(const TActorContext& ctx) override {
         const auto& record = Event->Get()->Record;
-        if (record.HasVersion() && Self->GetStoragePool(record.GetStoragePool()).ConsoleVersion != record.GetVersion()) {
-            return;
-        }
         if (ShrinkRevision) {
-            Self->StartShrinkPool(Event->Get()->Record.GetStoragePool(), ShrinkRevision);
+            Self->StartShrinkPool(record.GetStoragePool(), ShrinkRevision);
+        }
+        if (record.HasVersion()) {
+            auto* pool = Self->FindStoragePool(record.GetStoragePool());
+            if (!pool || pool->ConsoleVersion != record.GetVersion()) {
+                return;
+            }
+            if (record.GetStatus() != NKikimrProto::OK) {
+                Self->ResumeShrinkAfterRejection(*pool);
+            }
         }
         ctx.Send(Self->ShrinkPoolInitiator, Event->Release(), 0, Event->Cookie);
     }

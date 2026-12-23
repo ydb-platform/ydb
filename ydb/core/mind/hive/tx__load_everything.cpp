@@ -336,7 +336,8 @@ public:
                     domain.SetScaleRecommenderPolicies(domainRowset.GetValue<Schema::SubDomain::ScaleRecommenderPolicies>());
                 }
                 domain.Stopped = domainRowset.GetValueOrDefault<Schema::SubDomain::Stopped>();
-                domain.ParseShrinkingPools(domainRowset.GetValueOrDefault<Schema::SubDomain::ShrinkingStoragePools>());
+                domain.ParseShrinkingPools(domainRowset.GetValueOrDefault<Schema::SubDomain::ShrinkingStoragePools>(),
+                    domainRowset.GetValueOrDefault<Schema::SubDomain::PausedShrinkingStoragePools>());
 
                 if (!domainRowset.Next())
                     return false;
@@ -666,10 +667,13 @@ public:
             while (!tabletChannelGenRowset.EndOfSet()) {
                 ++numTabletChannelHistories;
                 TTabletId tabletId = tabletChannelGenRowset.GetValue<Schema::TabletChannelGen::Tablet>();
+                ui32 channelId = tabletChannelGenRowset.GetValue<Schema::TabletChannelGen::Channel>();
+                ui32 generationId = tabletChannelGenRowset.GetValue<Schema::TabletChannelGen::Generation>();
                 TLeaderTabletInfo* tablet = Self->FindTabletEvenInDeleting(tabletId);
-                if (tablet) {
-                    ui32 channelId = tabletChannelGenRowset.GetValue<Schema::TabletChannelGen::Channel>();
-                    ui32 generationId = tabletChannelGenRowset.GetValue<Schema::TabletChannelGen::Generation>();
+                if (tabletChannelGenRowset.GetValueOrDefault<Schema::TabletChannelGen::DeletedAtGeneration>()) {
+                    // Older Hives left cut rows in the database until the next successful boot.
+                    db.Table<Schema::TabletChannelGen>().Key(tabletId, channelId, generationId).Delete();
+                } else if (tablet) {
                     ui32 groupId = tabletChannelGenRowset.GetValue<Schema::TabletChannelGen::Group>();
                     TInstant timestamp = TInstant::MilliSeconds(tabletChannelGenRowset.GetValueOrDefault<Schema::TabletChannelGen::Timestamp>());
                     while (tablet->TabletStorageInfo->Channels.size() <= channelId) {
@@ -678,13 +682,7 @@ public:
                     }
                     ui32 version = tabletChannelGenRowset.GetValueOrDefault<Schema::TabletChannelGen::Version>();
                     TTabletChannelInfo::THistoryEntry entry(generationId, groupId, timestamp, version);
-                    auto deletedAtGeneration = tabletChannelGenRowset.GetValueOrDefault<Schema::TabletChannelGen::DeletedAtGeneration>();
-                    if (deletedAtGeneration) {
-                        tablet->DeletedHistory.emplace(channelId, entry, deletedAtGeneration);
-                    } else {
-                        TTabletChannelInfo& channel = tablet->TabletStorageInfo->Channels[channelId];
-                        channel.History.push_back(entry);
-                    }
+                    tablet->TabletStorageInfo->Channels[channelId].History.push_back(entry);
                 } else {
                     ++numMissingTablets;
                 }
@@ -1086,8 +1084,9 @@ public:
         }
 
         for (const auto& [domainKey, domainInfo] : Self->Domains) {
-            for (const auto& pool : domainInfo.ShrinkingStoragePools) {
+            auto resume = [&](const TString& pool, bool paused) {
                 auto& poolInfo = Self->GetStoragePool(pool);
+                poolInfo.ShrinkRequestPending = paused;
                 if (domainInfo.HiveId && domainInfo.HiveId != Self->TabletID() && Self->AreWeRootHive()) {
                     poolInfo.ShrinkDomain = domainKey;
                     poolInfo.NeedShrinkFromTenant = true;
@@ -1097,6 +1096,15 @@ public:
                 } else {
                     poolInfo.GroupsToRemove.assign(poolInfo.InactiveGroups.begin(), poolInfo.InactiveGroups.end());
                     poolInfo.ResumeShrinkOnRefresh = true;
+                }
+            };
+            for (const auto& pool : domainInfo.ShrinkingStoragePools) {
+                resume(pool, false);
+            }
+            for (const auto& pool : domainInfo.PausedShrinkingStoragePools) {
+                // Older binaries update only the active list.
+                if (!IsIn(domainInfo.ShrinkingStoragePools, pool)) {
+                    resume(pool, true);
                 }
             }
         }

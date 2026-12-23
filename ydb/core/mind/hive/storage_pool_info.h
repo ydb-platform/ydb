@@ -94,13 +94,15 @@ struct TStoragePoolInfo {
         return InactiveGroups.contains(group);
     }
     THashSet<THistoryEntry, THistoryHash> RemainingHistory;
+    bool ShrinkRequestPending = false;
     bool NeedShrinkFromTenant = false;
+    std::optional<std::unordered_set<TStorageGroupId>> PendingTenantDone;
     std::optional<std::unordered_set<TStorageGroupId>> TenantGroupsToRemove;
     ui64 ShrinkRevision = 0;
     bool ShrinkHistoryInitialized = false;
 
     bool IsShrinkHistoryCommitted() const {
-        return ShrinkHistoryInitialized && !ResumeShrinkOnRefresh && RemainingHistory.empty() &&
+        return !ShrinkRequestPending && ShrinkHistoryInitialized && !ResumeShrinkOnRefresh && RemainingHistory.empty() &&
             std::ranges::none_of(PendingHistoryRemovals, [&](const auto& item) {
                 return InactiveGroups.contains(item.first);
             });

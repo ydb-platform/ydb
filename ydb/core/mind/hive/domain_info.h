@@ -52,6 +52,7 @@ struct TDomainInfo {
     TMaybeFail<TScaleRecommendation> LastScaleRecommendation;
     TVector<std::shared_ptr<TScaleRecommenderPolicy>> ScaleRecommenderPolicies;
     TVector<TString> ShrinkingStoragePools;
+    TVector<TString> PausedShrinkingStoragePools;
 
     TActorId HivePipeClient;
 
@@ -67,7 +68,7 @@ struct TDomainInfo {
 
     TString ShrinkingPoolsString() const;
 
-    void ParseShrinkingPools(const TString& str);
+    void ParseShrinkingPools(const TString& active, const TString& paused);
 };
 
 } // NHive

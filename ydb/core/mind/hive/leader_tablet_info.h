@@ -53,19 +53,6 @@ public:
         }
     };
 
-    struct TChannelHistoryEntry {
-        ui32 Channel;
-        TTabletChannelInfo::THistoryEntry Entry;
-        ui32 DeletedAtGeneration;
-
-        TChannelHistoryEntry(ui32 channel, const TTabletChannelInfo::THistoryEntry& entry, ui32 deletedAtGeneration)
-            : Channel(channel)
-            , Entry(entry)
-            , DeletedAtGeneration(deletedAtGeneration)
-        {
-        }
-    };
-
     TTabletId Id;
     ETabletState State;
     TTabletTypes::EType Type;
@@ -75,8 +62,6 @@ public:
     TIntrusivePtr<TTabletStorageInfo> TabletStorageInfo;
     TChannelsBindings BoundChannels;
     std::bitset<MAX_TABLET_CHANNELS> ChannelProfileNewGroup;
-    std::queue<TChannelHistoryEntry> DeletedHistory;
-    bool WasAliveSinceCutHistory = true;
     NKikimrHive::TEvReassignTablet::EHiveReassignReason ChannelProfileReassignReason;
     ui32 KnownGeneration;
     ui32 ConfirmedStorageVersion;
@@ -350,7 +335,6 @@ public:
     TString GetChannelStoragePoolName(ui32 channelId) const;
     TStoragePoolInfo& GetStoragePool(ui32 channelId) const;
     void NotifyTabletCreated(TTransactionContext& txc, TSideEffects& sideEffects);
-    void RestoreDeletedHistory(TTransactionContext& txc);
 
     void SetType(TTabletTypes::EType type);
 };

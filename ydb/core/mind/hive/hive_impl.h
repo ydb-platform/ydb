@@ -736,6 +736,7 @@ protected:
     void Handle(TEvHive::TEvResponseHiveStorageStats::TPtr& ev);
     void Handle(TEvPrivate::TEvRetryShrinkConfirmation::TPtr& ev);
     void RequestShrinkConfirmation(TStoragePoolInfo& pool);
+    void ResumeShrinkAfterRejection(TStoragePoolInfo& pool);
     void Handle(TEvHive::TEvInvalidateStoragePools::TPtr&);
     void Handle(TEvHive::TEvReassignOnDecommitGroup::TPtr&);
     void Handle(TEvHive::TEvRequestTabletIdSequence::TPtr&);

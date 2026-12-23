@@ -410,32 +410,6 @@ void TLeaderTabletInfo::NotifyTabletCreated(TTransactionContext& txc, TSideEffec
     db.Table<Schema::Tablet>().Key(Id).UpdateToNull<Schema::Tablet::ActorsToNotify, Schema::Tablet::ActorToNotify>();
 }
 
-void TLeaderTabletInfo::RestoreDeletedHistory(TTransactionContext& txc) {
-    NIceDb::TNiceDb db(txc.DB);
-    while (!DeletedHistory.empty()) {
-        const auto& entry = DeletedHistory.front();
-        if (entry.Channel >= TabletStorageInfo->Channels.size()) {
-            DeletedHistory.pop();
-            continue;
-        }
-        auto& channel = TabletStorageInfo->Channels[entry.Channel];
-        channel.History.push_back(entry.Entry);
-        auto& pool = Hive.GetStoragePool(GetChannelStoragePoolName(channel));
-        if (pool.ShrinkHistoryInitialized && pool.InactiveGroups.contains(entry.Entry.GroupID)) {
-            pool.RemainingHistory.emplace(Id, entry.Channel, entry.Entry.FromGeneration);
-        }
-        db.Table<Schema::TabletChannelGen>().Key(Id, entry.Channel, entry.Entry.FromGeneration).Update<Schema::TabletChannelGen::DeletedAtGeneration>(0);
-        DeletedHistory.pop();
-    }
-
-    for (auto& channel : TabletStorageInfo->Channels) {
-        using TEntry = decltype(channel.History)::value_type;
-        std::sort(channel.History.begin(), channel.History.end(), [] (const TEntry& lhs, const TEntry& rhs) {
-            return lhs.FromGeneration < rhs.FromGeneration;
-        });
-    }
-}
-
 void TLeaderTabletInfo::SetType(TTabletTypes::EType type) {
     Type = type;
     NodeFilter.TabletType = type;

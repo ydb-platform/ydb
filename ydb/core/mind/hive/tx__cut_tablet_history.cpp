@@ -45,11 +45,9 @@ public:
         Removed = true;
 
         NIceDb::TNiceDb db(txc.DB);
-        db.Table<Schema::TabletChannelGen>().Key(Cut.Tablet, Cut.Channel, Cut.Generation)
-            .Update<Schema::TabletChannelGen::DeletedAtGeneration>(tablet->KnownGeneration);
+        db.Table<Schema::TabletChannelGen>().Key(Cut.Tablet, Cut.Channel, Cut.Generation).Delete();
         auto& histogram = Self->TabletCounters->Percentile()[NHive::COUNTER_TABLET_CHANNEL_HISTORY_SIZE];
         histogram.DecrementFor(channel.History.size());
-        tablet->DeletedHistory.emplace(Cut.Channel, *it, tablet->KnownGeneration);
         channel.History.erase(it);
         histogram.IncrementFor(channel.History.size());
         Self->TabletCounters->Cumulative()[NHive::COUNTER_HISTORY_CUT].Increment(1);

@@ -335,6 +335,7 @@ TCommandConfigFetch::TCommandConfigFetch(
     , UseLegacyApi(useLegacyApi)
     , AllowEmptyDatabase(allowEmptyDatabase)
 {
+    Experimental = UseLegacyApi;
 }
 
 void TCommandConfigFetch::Config(TConfig& config) {
@@ -487,6 +488,7 @@ TCommandConfigReplace::TCommandConfigReplace(
     , IgnoreCheck(false)
     , AllowEmptyDatabase(allowEmptyDatabase)
 {
+    Experimental = UseLegacyApi;
 }
 
 void TCommandConfigReplace::Config(TConfig& config) {
@@ -587,6 +589,7 @@ int TCommandConfigReplace::Run(TConfig& config) {
 TCommandConfigResolve::TCommandConfigResolve()
     : TYdbReadOnlyCommand("resolve", {}, "Resolve config")
 {
+    ExperimentalNote = "The marked options use a draft YDB API and may change or be removed in future releases.";
 }
 
 void TCommandConfigResolve::Config(TConfig& config) {
@@ -604,11 +607,11 @@ void TCommandConfigResolve::Config(TConfig& config) {
         .Optional().RequiredArgument("[directory]").StoreResult(&Dir);
     config.Opts->AddLongOption("output-directory", "Directory to save config(s)")
         .Optional().RequiredArgument("[directory]").StoreResult(&OutDir);
-    config.Opts->AddLongOption("from-cluster", "Fetch current config from cluster instead of the local file")
+    config.Opts->AddLongOption("from-cluster", "[Experimental] Fetch current config from cluster instead of the local file")
         .StoreTrue(&FromCluster);
-    config.Opts->AddLongOption("remote-resolve", "Use resolver on cluster instead of built-in resolver")
+    config.Opts->AddLongOption("remote-resolve", "[Experimental] Use resolver on cluster instead of built-in resolver")
         .StoreTrue(&RemoteResolve);
-    config.Opts->AddLongOption("node-id", "Take labels from node with the specified id")
+    config.Opts->AddLongOption("node-id", "[Experimental] Take labels from node with the specified id")
         .Optional().RequiredArgument("[node]").StoreResult(&NodeId);
     config.Opts->AddLongOption("skip-volatile", "Ignore volatile configs")
         .StoreTrue(&SkipVolatile);
@@ -862,6 +865,7 @@ TCommandVolatileConfig::TCommandVolatileConfig()
 TCommandConfigVolatileAdd::TCommandConfigVolatileAdd()
     : TYdbCommand("add", {}, "Add volatile dynamic config")
 {
+    Experimental = true;
 }
 
 void TCommandConfigVolatileAdd::Config(TConfig& config) {
@@ -920,6 +924,7 @@ int TCommandConfigVolatileAdd::Run(TConfig& config) {
 TCommandConfigVolatileDrop::TCommandConfigVolatileDrop()
     : TYdbCommand("drop", {}, "Remove volatile dynamic configs")
 {
+    Experimental = true;
 }
 
 void TCommandConfigVolatileDrop::Config(TConfig& config) {
@@ -1017,6 +1022,7 @@ int TCommandConfigVolatileDrop::Run(TConfig& config) {
 TCommandConfigVolatileFetch::TCommandConfigVolatileFetch()
     : TYdbCommand("fetch", {"get", "dump"}, "Fetch volatile config")
 {
+    Experimental = true;
 }
 
 void TCommandConfigVolatileFetch::Config(TConfig& config) {
@@ -1076,6 +1082,7 @@ TCommandGenerateDynamicConfig::TCommandGenerateDynamicConfig(bool allowEmptyData
     : TYdbReadOnlyCommand("generate", {}, "Generate dynamic config from startup static config")
     , AllowEmptyDatabase(allowEmptyDatabase)
 {
+    Experimental = true;
 }
 
 void TCommandGenerateDynamicConfig::Config(TConfig& config) {
@@ -1103,6 +1110,7 @@ TCommandVersionDynamicConfig::TCommandVersionDynamicConfig(bool allowEmptyDataba
     : TYdbReadOnlyCommand("version", {}, "Show configuration version on nodes")
     , AllowEmptyDatabase(allowEmptyDatabase)
 {
+    Experimental = true;
 }
 
 void TCommandVersionDynamicConfig::Config(TConfig& config) {

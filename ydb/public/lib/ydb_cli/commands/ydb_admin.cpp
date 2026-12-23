@@ -48,7 +48,9 @@ public:
 
 TCommandDatabaseDump::TCommandDatabaseDump()
     : TYdbReadOnlyCommand("dump", {}, "Dump database into local directory")
-{}
+{
+    ExperimentalNote = "Exporting asynchronous replications and transfers uses a draft YDB API and may change in future releases.";
+}
 
 void TCommandDatabaseDump::Config(TConfig& config) {
     TYdbCommand::Config(config);

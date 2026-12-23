@@ -14,7 +14,9 @@ class TTabletCommand : public TYdbSimpleCommand {
 public:
     TTabletCommand(const TString& name, const TString& description)
         : TYdbSimpleCommand(name, {}, description)
-    {}
+    {
+        Experimental = true;
+    }
 
     void Config(TConfig& config) override {
         TYdbSimpleCommand::Config(config);

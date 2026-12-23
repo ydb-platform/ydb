@@ -33,54 +33,11 @@ namespace NKikimr::NStorage {
         }
     }
 
-    static THashMap<ui32, TString> GetNodeDataCenters(const NKikimrBlobStorage::TStorageConfig& config) {
-        THashMap<ui32, TString> dataCenters;
-        for (const auto& node : config.GetAllNodes()) {
-            dataCenters.emplace(node.GetNodeId(), node.GetLocation().GetDataCenter());
-        }
-        return dataCenters;
-    }
-
-    static std::array<bool, 3> GetExcludedRealms(const NKikimrBlobStorage::TGroupInfo& group,
-            const TDataCenterStates& nextStates, const THashMap<ui32, TString>& dataCenters, bool dcQuorum) {
-        std::array<bool, 3> excluded{};
-        THashSet<TString> realmDataCenters;
-        for (ui32 realm = 0; realm < 3; ++realm) {
-            const auto& ring = group.GetRings(realm);
-            std::optional<TString> realmDataCenter;
-            for (const auto& domain : ring.GetFailDomains()) {
-                for (const auto& disk : domain.GetVDiskLocations()) {
-                    auto it = dataCenters.find(disk.GetNodeID());
-                    Y_ENSURE(it != dataCenters.end(), "Unknown static VDisk node");
-                    Y_ENSURE(!realmDataCenter || *realmDataCenter == it->second,
-                        "Static fail realm spans different data centers");
-                    realmDataCenter = it->second;
-                }
-            }
-            Y_ENSURE(realmDataCenter, "Empty static fail realm");
-            Y_ENSURE(!dcQuorum || realmDataCenters.insert(*realmDataCenter).second,
-                "DC failover requires one static fail realm per data center");
-            auto it = nextStates.find(*realmDataCenter);
-            excluded[realm] = it != nextStates.end() && it->second == NKikimrBlobStorage::TDataCenterState::EXCLUDED;
-        }
-        return excluded;
-    }
-
-    static std::optional<TMirror3dcGroupConfiguration> PendingPolicyStep(
-            const NKikimrBlobStorage::TGroupInfo& group, const TDataCenterStates& states,
-            const THashMap<ui32, TString>& dataCenters) {
-        if (states.empty()) {
+    static std::optional<TMirror3dcGroupConfiguration> NextStaticRepairState(const NKikimrBlobStorage::TGroupInfo& group) {
+        if (!IsOrdinaryMirror3dcGroup(group) || group.RingsSize() != 3) {
             return std::nullopt;
         }
-        const auto current = ReadMirror3dcConfiguration(group);
-        const auto excluded = GetExcludedRealms(group, states, dataCenters, false);
-        for (ui32 realm = 0; realm < excluded.size(); ++realm) {
-            if (auto next = ChangeMirror3dcRealmAvailability(current, realm, excluded[realm]);
-                    next && ChangesMirror3dcInvariant(current, *next)) {
-                return next;
-            }
-        }
-        return std::nullopt;
+        return RecoveringComplete(ReadMirror3dcConfiguration(group));
     }
 
     void TInvokeRequestHandlerActor::CheckStaticGroupStateUpdate(const NKikimrBlobStorage::TStorageConfig& proposed) const {
@@ -103,17 +60,13 @@ namespace NKikimr::NStorage {
         }
     }
 
-    static std::optional<NGroupSyncer::TGroupReplicationInfo> GetStaticGroupReplicationInfo(
-            const NKikimrBlobStorage::TGroupInfo& group, const TDataCenterStates& states,
-            const THashMap<ui32, TString>& dataCenters) {
-        auto step = PendingPolicyStep(group, states, dataCenters);
-        if (!step && !RecoveringComplete(ReadMirror3dcConfiguration(group))) {
+    static std::optional<NGroupSyncer::TGroupReplicationInfo> GetStaticGroupReplicationInfo(const NKikimrBlobStorage::TGroupInfo& group) {
+        if (!NextStaticRepairState(group)) {
             return std::nullopt;
         }
         TIntrusivePtr<TBlobStorageGroupInfo> info = TBlobStorageGroupInfo::Parse(group, nullptr, nullptr);
         const TMirror3dcGroupState& state = info->GetMirror3dcState();
         NGroupSyncer::TGroupReplicationInfo result;
-        result.PolicyStep = step;
         result.Generation = info->GroupGeneration;
         result.Topology = info->PickTopology();
         result.GroupState = state.State;
@@ -135,7 +88,10 @@ namespace NKikimr::NStorage {
 
     bool ApplyStaticDataCenterStates(NKikimrBlobStorage::TStorageConfig *config,
             const TDataCenterStates& previous, const TDataCenterStates& nextStates) {
-        auto dataCenters = GetNodeDataCenters(*config);
+        THashMap<ui32, TString> dataCenters;
+        for (const auto& node : config->GetAllNodes()) {
+            dataCenters.emplace(node.GetNodeId(), node.GetLocation().GetDataCenter());
+        }
         auto *serviceSet = config->MutableBlobStorageConfig()->MutableServiceSet();
         bool dcQuorum = std::ranges::any_of(nextStates, [](const auto& item) {
             return item.second == NKikimrBlobStorage::TDataCenterState::EXCLUDED;
@@ -149,7 +105,26 @@ namespace NKikimr::NStorage {
             }
             Y_ENSURE(group.RingsSize() == 3, "Static mirror-3-dc group must have three realms");
             TMirror3dcGroupConfiguration current = ReadMirror3dcConfiguration(group);
-            const auto excluded = GetExcludedRealms(group, nextStates, dataCenters, dcQuorum);
+            std::array<bool, 3> excluded{};
+            THashSet<TString> realmDataCenters;
+            for (ui32 realm = 0; realm < 3; ++realm) {
+                const auto& ring = group.GetRings(realm);
+                std::optional<TString> realmDataCenter;
+                for (const auto& domain : ring.GetFailDomains()) {
+                    for (const auto& disk : domain.GetVDiskLocations()) {
+                        auto it = dataCenters.find(disk.GetNodeID());
+                        Y_ENSURE(it != dataCenters.end(), "Unknown static VDisk node");
+                        Y_ENSURE(!realmDataCenter || *realmDataCenter == it->second,
+                            "Static fail realm spans different data centers");
+                        realmDataCenter = it->second;
+                    }
+                }
+                Y_ENSURE(realmDataCenter, "Empty static fail realm");
+                Y_ENSURE(!dcQuorum || realmDataCenters.insert(*realmDataCenter).second,
+                    "DC failover requires one static fail realm per data center");
+                auto it = nextStates.find(*realmDataCenter);
+                excluded[realm] = it != nextStates.end() && it->second == NKikimrBlobStorage::TDataCenterState::EXCLUDED;
+            }
             Y_ENSURE(IsValidMirror3dcGroupConfiguration(current), "Invalid static mirror-3-dc configuration");
             ui32 changes = 0;
             for (ui32 realm = 0; realm < 3; ++realm) {
@@ -161,8 +136,7 @@ namespace NKikimr::NStorage {
                 Y_ENSURE(next, "Invalid static mirror-3-dc transition");
                 current = *next;
             }
-            // Persist the target first. The group actor checks the surviving VDisks.
-            if (changes && !ChangesMirror3dcInvariant(ReadMirror3dcConfiguration(group), current)) {
+            if (changes) {
                 Y_ENSURE(group.GetGroupGeneration() != Max<ui32>(), "Static group generation overflow");
                 AdvanceStaticGroup(&group, current);
                 generations.emplace(TGroupId::FromProto(&group, &NKikimrBlobStorage::TGroupInfo::GetGroupID),
@@ -182,21 +156,15 @@ namespace NKikimr::NStorage {
             return StopStaticGroupRepairs();
         }
 
-        const auto states = ParseDataCenterStates(StorageConfig->GetDataCenterStates());
-        Y_ENSURE(states, states.error());
-        const auto dataCenters = GetNodeDataCenters(*StorageConfig);
-        THashMap<ui32, ui64> generations;
+        THashMap<ui32, ui32> generations;
         for (const auto& group : StorageConfig->GetBlobStorageConfig().GetServiceSet().GetGroups()) {
             ui32 id = group.GetGroupID();
-            if (!IsOrdinaryMirror3dcGroup(group) || group.RingsSize() != 3) {
-                continue;
-            }
-            ui64 generation = StorageConfig->GetGeneration();
+            ui32 generation = group.GetGroupGeneration();
             if (auto it = StaticGroupRepairGenerations.find(id); it != StaticGroupRepairGenerations.end() && it->second == generation) {
                 generations.emplace(id, generation);
                 continue;
             }
-            auto info = GetStaticGroupReplicationInfo(group, *states, dataCenters);
+            auto info = GetStaticGroupReplicationInfo(group);
             if (!info) {
                 continue;
             }
@@ -248,16 +216,7 @@ namespace NKikimr::NStorage {
             if (group.GetGroupGeneration() != op.Generation) {
                 throw TExRace() << "Static group generation changed";
             }
-            const auto states = ParseDataCenterStates(config.GetDataCenterStates());
-            Y_ENSURE(states, states.error());
-            if (!IsOrdinaryMirror3dcGroup(group) || group.RingsSize() != 3) {
-                throw TExRace() << "Static group is no longer managed";
-            }
-            auto next = PendingPolicyStep(group, *states, GetNodeDataCenters(config));
-            if (!next) {
-                next = RecoveringComplete(ReadMirror3dcConfiguration(group));
-            }
-            if (next != op.Next) {
+            if (NextStaticRepairState(group) != op.Next) {
                 throw TExRace() << "Static group recovery target changed";
             }
             if (op.Generation == Max<ui32>()) {
@@ -478,6 +437,9 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::Handle(TEvBlobStorage::TEvVStatusResult::TPtr ev) {
+        if (DataCenterCheck) {
+            return HandleDataCenterStatus(std::move(ev));
+        }
         const auto& record = ev->Get()->Record;
         const TVDiskID vdiskId = VDiskIDFromVDiskID(record.GetVDiskID());
         YDB_LOG_DEBUG("TEvVStatusResult",

@@ -551,10 +551,9 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         repaired->SetMirror3dcState(NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1);
         repaired->MutableRings(2)->SetState(NKikimrBlobStorage::TDataCenterState::EXCLUDED);
         UNIT_ASSERT(NStorage::ApplyStaticDataCenterStates(&secondConfig, secondExclusion));
-        // The policy is durable before the group actor confirms the new invariant.
         UNIT_ASSERT(!NStorage::ApplyStaticDataCenterStates(&secondConfig, secondExclusion));
-        UNIT_ASSERT(repaired->GetMirror3dcState() == NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1);
-        UNIT_ASSERT(repaired->GetRings(1).GetState() == NKikimrBlobStorage::TDataCenterState::INCLUDED);
+        UNIT_ASSERT(repaired->GetMirror3dcState() == NKikimrBlobStorage::TGroupState::DC_SOLO_INV1);
+        UNIT_ASSERT(repaired->GetRings(1).GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED);
         UNIT_ASSERT(repaired->GetRings(2).GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED);
         auto conflicting = config;
         conflicting.MutableBlobStorageConfig()->MutableServiceSet()->MutableGroups(0)->MutableRings(2)->SetState(
@@ -6420,11 +6419,30 @@ selector_config: []
         }
     }
 
-    void RegisterStaticTestVDisks(TTestActorSystem& runtime, const NKikimrBlobStorage::TStorageConfig& config) {
+    class TReadyStaticVDisk : public TActor<TReadyStaticVDisk> {
+    public:
+        TReadyStaticVDisk() : TActor(&TThis::StateFunc) {}
+
+        STATEFN(StateFunc) {
+            // Leave reassignment probes unanswered in the preemption tests.
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvVStatus && ev->Cookie) {
+                const auto disk = VDiskIDFromVDiskID(ev->Get<TEvBlobStorage::TEvVStatus>()->Record.GetVDiskID());
+                auto reply = std::make_unique<TEvBlobStorage::TEvVStatusResult>(NKikimrProto::OK, disk, true, true, false, 1);
+                reply->Record.SetDurabilityReplicated(true);
+                Send(ev->Sender, reply.release(), 0, ev->Cookie);
+            }
+        }
+    };
+
+    void RegisterStaticTestVDisks(TTestActorSystem& runtime, const NKikimrBlobStorage::TStorageConfig& config,
+            bool ready = false, ui32 onlyNode = 0) {
         for (const auto& disk : config.GetBlobStorageConfig().GetServiceSet().GetVDisks()) {
             const auto& slot = disk.GetVDiskLocation();
-            runtime.RegisterService(MakeBlobStorageVDiskID(slot.GetNodeID(), slot.GetPDiskID(), slot.GetVDiskSlotID()),
-                runtime.Register(new TIgnoreActor, slot.GetNodeID()));
+            if (!onlyNode || onlyNode == slot.GetNodeID()) {
+                IActor* actor = ready ? static_cast<IActor*>(new TReadyStaticVDisk) : new TIgnoreActor;
+                runtime.RegisterService(MakeBlobStorageVDiskID(slot.GetNodeID(), slot.GetPDiskID(), slot.GetVDiskSlotID()),
+                    runtime.Register(actor, slot.GetNodeID()));
+            }
         }
     }
 
@@ -6543,7 +6561,7 @@ selector_config: []
         StartDataCenterFixture(fixture, initial);
         TTestActorSystem& runtime = fixture.Runtime;
         TActorId root = fixture.Root();
-        RegisterStaticTestVDisks(runtime, fixture.Config);
+        RegisterStaticTestVDisks(runtime, fixture.Config, true);
         runtime.FilterFunction = [](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
             SetMetadataDiskGuid(nodeId, *ev);
             UNIT_ASSERT(ev->Type != TEvBlobStorage::TEvControllerConfigRequest::EventType);
@@ -6684,6 +6702,7 @@ selector_config: []
         }
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&published);
         publish(published);
+        RegisterStaticTestVDisks(runtime, published, true, 1);
         TString pendingFingerprint;
         if (scenario == EDataCenterRecoveryTest::OutstandingProposal) {
             *fixture.Metadata(1).MutableProposedStorageConfig() = MakeNextConfig(published, published.GetGeneration() + 1);
@@ -6755,6 +6774,7 @@ selector_config: []
             }
             TString restartFingerprint = fixture.Metadata(1).GetCommittedStorageConfig().GetFingerprint();
             runtime.StartNode(1);
+            RegisterStaticTestVDisks(runtime, published, true, 1);
             keeper = RegisterKeeper(runtime, fixture.Config, 1, fixture.State);
             edge = runtime.AllocateEdgeActor(1);
             UNIT_ASSERT(SimUntil(runtime, [&] {
@@ -6795,6 +6815,11 @@ selector_config: []
         UNIT_ASSERT_VALUES_EQUAL(committed.GetPrevConfig().GetFingerprint(), published.GetFingerprint());
         UNIT_ASSERT(committed.GetSelfManagementConfig().GetAutomaticBootstrap());
         UNIT_ASSERT_VALUES_EQUAL(committed.GetDataCenterStates().DataCenterSize(), 2);
+        const auto& group = committed.GetBlobStorageConfig().GetServiceSet().GetGroups(0);
+        UNIT_ASSERT(group.GetMirror3dcState() == NKikimrBlobStorage::TGroupState::DC_SOLO_INV1);
+        UNIT_ASSERT(group.GetRings(1).GetState() == TRole::EXCLUDED);
+        UNIT_ASSERT_VALUES_EQUAL(group.GetGroupGeneration(),
+            published.GetBlobStorageConfig().GetServiceSet().GetGroups(0).GetGroupGeneration() + 1);
         UNIT_ASSERT_VALUES_EQUAL(committed.GetPrevConfig().GetDataCenterStates().SerializeAsString(),
             published.GetDataCenterStates().SerializeAsString());
         TString snapshot = committed.GetDataCenterStates().SerializeAsString();
@@ -6947,7 +6972,7 @@ selector_config: []
         TCommitConfirmationFixture fixture;
         StartDataCenterFixture(fixture);
         auto& runtime = fixture.Runtime;
-        RegisterStaticTestVDisks(runtime, fixture.Config);
+        RegisterStaticTestVDisks(runtime, fixture.Config, true);
         TActorId root = fixture.Root();
         TActorId client = runtime.AllocateEdgeActor(root.NodeId());
         TActorId retry = runtime.AllocateEdgeActor(root.NodeId());
@@ -7025,7 +7050,7 @@ selector_config: []
         TCommitConfirmationFixture fixture;
         StartDataCenterFixture(fixture);
         TTestActorSystem& runtime = fixture.Runtime;
-        RegisterStaticTestVDisks(runtime, fixture.Config);
+        RegisterStaticTestVDisks(runtime, fixture.Config, true);
         TActorId root = fixture.Root();
         TActorId client = runtime.AllocateEdgeActor(root.NodeId());
         std::array<std::optional<TResult>, Count> replies;
@@ -7088,7 +7113,7 @@ selector_config: []
         TCommitConfirmationFixture fixture;
         StartDataCenterFixture(fixture);
         TTestActorSystem& runtime = fixture.Runtime;
-        RegisterStaticTestVDisks(runtime, fixture.Config);
+        RegisterStaticTestVDisks(runtime, fixture.Config, true);
         TActorId root = fixture.Root();
         TActorId client = runtime.AllocateEdgeActor(root.NodeId());
         std::vector<std::unique_ptr<IEventHandle>> delayed;
@@ -7141,7 +7166,7 @@ selector_config: []
         TCommitConfirmationFixture fixture;
         StartDataCenterFixture(fixture);
         TTestActorSystem& runtime = fixture.Runtime;
-        RegisterStaticTestVDisks(runtime, fixture.Config);
+        RegisterStaticTestVDisks(runtime, fixture.Config, true);
         TActorId root = fixture.Root();
         TActorId replace = runtime.AllocateEdgeActor(root.NodeId());
         TActorId failover = runtime.AllocateEdgeActor(root.NodeId());

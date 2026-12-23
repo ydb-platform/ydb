@@ -288,7 +288,7 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
         fixture.Info.PolicyStep = TMirror3dcGroupConfiguration{S::DC_SOLO_INV1,
             {TFailRealm::INCLUDED, TFailRealm::EXCLUDED, TFailRealm::EXCLUDED}};
         fixture.Update(7, S::DC_FAILURE_INV1, {TFailRealm::INCLUDED, TFailRealm::INCLUDED, TFailRealm::EXCLUDED});
-        fixture.Runtime.SimulateSleep(TDuration::Seconds(6));
+        fixture.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
         auto round = fixture.CaptureStatusRound();
         UNIT_ASSERT_VALUES_EQUAL(round.size(), 3);
         for (const auto& [disk, request] : round) {
@@ -297,6 +297,7 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
             fixture.ReplyStatus(*request, status);
         }
         fixture.AssertNoProposal();
+        fixture.Runtime.SimulateSleep(TDuration::Seconds(5));
         fixture.ReplyRound(3);
         UNIT_ASSERT(fixture.GetProposal().State == S::DC_SOLO_INV1);
     }

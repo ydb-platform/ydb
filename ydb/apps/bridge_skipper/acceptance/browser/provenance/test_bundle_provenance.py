@@ -77,6 +77,8 @@ class BundleProvenanceTest(unittest.TestCase):
         self.node = self.root / "node-resource"
         self.node.mkdir()
         (self.node / "node").write_bytes(b"test-node")
+        (self.node / "node").chmod(0o755)
+        (self.bundle / BROWSER).chmod(0o755)
         self.write_manifest(trust=True)
 
     def write_manifest(self, trust=False):
@@ -118,6 +120,18 @@ class BundleProvenanceTest(unittest.TestCase):
         self.assertEqual(node, self.node / "node")
         self.assertEqual(bundle, self.bundle)
         self.assertEqual(browser, self.bundle / BROWSER)
+
+    def test_non_executable_node_is_rejected(self):
+        node = self.node / "node"
+        node.chmod(0o644)
+        with self.rejected(f"Node is not executable: {node}"):
+            self.resolve()
+
+    def test_non_executable_chromium_is_rejected(self):
+        browser = self.bundle / BROWSER
+        browser.chmod(0o644)
+        with self.rejected(f"Chromium is not executable: {browser.resolve()}"):
+            self.resolve(registered=True)
 
     def test_forged_self_consistent_manifest_cannot_replace_browser(self):
         (self.bundle / BROWSER).write_bytes(b"different-chromium-with-forged-version-label")

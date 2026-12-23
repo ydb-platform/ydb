@@ -11764,7 +11764,10 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         error("page=NodeInfo&format=json&node=0", "404 Not Found");
         error("page=TabletInfo&tablet=0", "404 Not Found");
 
-        for (const TString& query : {"page=NodeInfo&node=0", "page=TabletInfo&tablet=0&format=html"}) {
+        for (const TString& query : {
+                "page=NodeInfo&node=0",
+                "page=TabletInfo&tablet=0&format=html",
+        }) {
             runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo("/app?" + query),
                 0, GetPipeConfigWithRetries());
             const auto response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(sender);
@@ -12375,7 +12378,8 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         });
 
         auto update = [&](const TVector<std::pair<TString, TString>>& params, bool postParams = false,
-                          TStringBuf status = "200 Ok", HTTP_METHOD method = HTTP_METHOD_POST) {
+                          TStringBuf status = "200 Ok", HTTP_METHOD method = HTTP_METHOD_POST)
+        {
             NActorsProto::TRemoteHttpInfo request;
             request.SetMethod(method);
             request.SetPath("/app");
@@ -12421,7 +12425,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             UNIT_ASSERT_VALUES_EQUAL(update({{enable ? "enabletype" : "disabletype", dummy}}, enable), "ok");
         };
         auto quota = [&](ui64 value) {
-            UNIT_ASSERT_VALUES_EQUAL(update({{"changetype", dummy}, {"maxcount", ToString(value)}}), "ok");
+            UNIT_ASSERT_VALUES_EQUAL(update({
+                {"changetype", dummy},
+                {"maxcount", ToString(value)}}), "ok");
         };
 
         // The switch preserves finite explicit quotas across repeated requests and Hive restart.
@@ -12483,10 +12489,23 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 {{"disabletype", "bad"}},
                 {{"enabletype", ""}},
                 {{"disabletype", "4294967296"}},
-                {{"enabletype", dummy}, {"disabletype", dummy}},
-                {{"enabletype", dummy}, {"changetype", dummy}, {"maxcount", "0"}},
-                {{"disabletype", dummy}, {"resettype", dummy}},
-                {{"enabletype", dummy}, {"maxcount", "0"}},
+                {
+                    {"enabletype", dummy},
+                    {"disabletype", dummy},
+                },
+                {
+                    {"enabletype", dummy},
+                    {"changetype", dummy},
+                    {"maxcount", "0"},
+                },
+                {
+                    {"disabletype", dummy},
+                    {"resettype", dummy},
+                },
+                {
+                    {"enabletype", dummy},
+                    {"maxcount", "0"},
+                },
         }) {
             for (bool postParams : {false, true}) {
                 UNIT_ASSERT_VALUES_EQUAL(update(params, postParams, "400 Bad Request"), "error");
@@ -12496,8 +12515,12 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             }
         }
         for (const TString& action : {TString("enabletype"), TString("disabletype")}) {
-            UNIT_ASSERT_VALUES_EQUAL(update({{"node", "0"}, {action, dummy}}, false, "404 Not Found"), "error");
-            UNIT_ASSERT_VALUES_EQUAL(update({{"node", "bad"}, {action, dummy}}, false, "400 Bad Request"), "error");
+            UNIT_ASSERT_VALUES_EQUAL(update({
+                {"node", "0"},
+                {action, dummy}}, false, "404 Not Found"), "error");
+            UNIT_ASSERT_VALUES_EQUAL(update({
+                {"node", "bad"},
+                {action, dummy}}, false, "400 Bad Request"), "error");
             UNIT_ASSERT_VALUES_EQUAL(update({{action, dummy}}, false, "400 Bad Request", HTTP_METHOD_GET), "error");
             UNIT_ASSERT_VALUES_EQUAL(count(), defaultLimit);
             UNIT_ASSERT(hive->Node(runtime.GetNodeId(0)).TabletAvailabilityRestrictions == restrictions);
@@ -12558,7 +12581,8 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         });
 
         auto update = [&](const TVector<std::pair<TString, TString>>& params, bool postParams = false,
-                          TStringBuf status = "200 Ok", HTTP_METHOD method = HTTP_METHOD_POST) {
+                          TStringBuf status = "200 Ok", HTTP_METHOD method = HTTP_METHOD_POST)
+        {
             NActorsProto::TRemoteHttpInfo request;
             request.SetMethod(method);
             request.SetPath("/app");
@@ -12644,10 +12668,19 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 {"maxcount", "0"},
                 {"resettype", dummy}});
         }
-        for (const TString& node : TVector<TString>{"", "-1", "bad", "4294967296"}) {
-            UNIT_ASSERT_VALUES_EQUAL(update({{"node", node}, {"resettype", dummy}}, false, "400 Bad Request"), "error");
+        for (const TString& node : TVector<TString>{
+                "",
+                "-1",
+                "bad",
+                "4294967296",
+        }) {
+            UNIT_ASSERT_VALUES_EQUAL(update({
+                {"node", node},
+                {"resettype", dummy}}, false, "400 Bad Request"), "error");
         }
-        UNIT_ASSERT_VALUES_EQUAL(update({{"node", "0"}, {"resettype", dummy}}, false, "404 Not Found"), "error");
+        UNIT_ASSERT_VALUES_EQUAL(update({
+            {"node", "0"},
+            {"resettype", dummy}}, false, "404 Not Found"), "error");
         UNIT_ASSERT_VALUES_EQUAL(update({{"resettype", dummy}}, false, "400 Bad Request", HTTP_METHOD_GET), "error");
         UNIT_ASSERT(hive->Node(runtime.GetNodeId(0)).TabletAvailabilityRestrictions == restrictions);
         RebootTablet(runtime, hiveTablet, sender);
@@ -15142,7 +15175,10 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(test.ReadLog(), before);
 
         TBlockEvents<TEvHive::TEvReassignTablet> blocked(test.Runtime);
-        for (const TString& filter : TVector<TString>{TString(), TStringBuilder() << "&group=" << firstGroup << "&storagePool=def1"}) {
+        for (const TString& filter : TVector<TString>{
+                TString(),
+                TStringBuilder() << "&group=" << firstGroup << "&storagePool=def1",
+        }) {
             NJson::TJsonValue response;
             UNIT_ASSERT(NJson::ReadJsonTree(test.Request<NMon::TEvRemoteJsonInfoRes>(query + filter), &response));
             UNIT_ASSERT_VALUES_EQUAL(response["tablets"].GetUInteger(), 1);
@@ -15285,7 +15321,8 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         checkState(operation, true, true, 0);
         const TString beforeInvalid = test.ReadLog();
         for (const TString& params : TVector<TString>{
-                "&enabletype=bad", "&disabletype=bad",
+                "&enabletype=bad",
+                "&disabletype=bad",
                 "&enabletype=" + type + "&disabletype=" + type,
                 "&enabletype=" + type + "&resettype=" + type,
                 "&disabletype=" + type + "&changetype=" + type + "&maxcount=7",

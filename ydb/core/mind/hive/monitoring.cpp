@@ -2169,7 +2169,8 @@ public:
         const auto toggleType = ParseTabletType(cgi.Get(enable ? "enabletype" : "disabletype"));
         if (toggle && (cgi.Has("enabletype") == cgi.Has("disabletype")
             || cgi.Has("changetype") || cgi.Has("maxcount") || cgi.Has("resettype")
-            || toggleType == TTabletTypes::TypeInvalid || !Node->TabletAvailability.contains(toggleType))) {
+            || toggleType == TTabletTypes::TypeInvalid || !Node->TabletAvailability.contains(toggleType)))
+        {
             Error = "Toggle requires one supported tablet type and cannot be combined with quota changes";
             return true;
         }
@@ -2226,7 +2227,10 @@ public:
         }
         // For types the node does not report, reset can only remove an existing restriction
         if (resetType != TTabletTypes::TypeInvalid
-            && (Node->TabletAvailability.contains(resetType) || Node->TabletAvailabilityRestrictions.contains(resetType) || Node->DisabledTabletTypes.contains(resetType))) {
+            && (Node->TabletAvailability.contains(resetType)
+                || Node->TabletAvailabilityRestrictions.contains(resetType)
+                || Node->DisabledTabletTypes.contains(resetType)))
+        {
             ChangeRequest = true;
             eventDetails << "type=" << GetTabletTypeShortName(resetType) << " maxCount=default ";
             Node->DisabledTabletTypes.erase(resetType);

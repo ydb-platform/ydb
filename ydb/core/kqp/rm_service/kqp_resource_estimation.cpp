@@ -7,9 +7,9 @@ using namespace NKikimrConfig;
 
 
 
-TTaskResourceEstimation BuildInitialTaskResources(const TDqTask& task) {
+TTaskResourceEstimation BuildInitialTaskResources(const TDqTask& task, const TProgram& program) {
     TTaskResourceEstimation ret;
-    const auto& opts = task.GetProgram().GetSettings();
+    const auto& opts = program.GetSettings();
     ret.TaskId = task.GetId();
     ret.ChannelBuffersCount += task.GetInputs().size() ? 1 : 0;
     ret.ChannelBuffersCount += task.GetOutputs().size() ? 1 : 0;
@@ -35,13 +35,13 @@ void EstimateTaskResources(TTaskResourceEstimation& ret, const TTaskResourceEsti
         + ret.MkqlProgramMemoryLimit;
 }
 
-bool IsHeavyProgram(const TDqTask& task) {
-    const auto& opts = task.GetProgram().GetSettings();
+bool IsHeavyProgram(const TProgram& program) {
+    const auto& opts = program.GetSettings();
     return opts.GetHasMapJoin() || opts.GetHasStateAggregation();
 }
 
-ui64 EstimateTaskElasticMemory(const TDqTask& task, ui64 initialLimit, ui64 lightLimit, ui64 heavyLimit) {
-    const ui64 expectedLimit = IsHeavyProgram(task) ? heavyLimit : lightLimit;
+ui64 EstimateTaskElasticMemory(const TProgram& program, ui64 initialLimit, ui64 lightLimit, ui64 heavyLimit) {
+    const ui64 expectedLimit = IsHeavyProgram(program) ? heavyLimit : lightLimit;
     return expectedLimit > initialLimit ? expectedLimit - initialLimit : 0;
 }
 

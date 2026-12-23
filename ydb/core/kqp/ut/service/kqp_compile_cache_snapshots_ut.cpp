@@ -1,3 +1,4 @@
+#include <ydb/core/base/counters.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/feature_flags_service.h>
 #include <ydb/core/cms/console/events/console.h>
@@ -441,13 +442,18 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Receive(false);
         f.SendByUid(uid);
         f.Receive(true);
+        f.SendByUid(uid, "other@builtin");
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
 
         // Check the counters exported by the system view processor after the node-to-DB round trip.
         NSysView::TDbServiceCounters proto;
         f.DbCounters->ToProto(proto);
         auto group = MakeIntrusive<::NMonitoring::TDynamicCounters>();
-        TKqpDbCounters exported(MakeIntrusive<::NMonitoring::TDynamicCounters>(), group);
+        auto ydb = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        TKqpDbCounters exported(ydb, group);
         exported.FromProto(proto);
+        UNIT_ASSERT_VALUES_EQUAL(ydb->GetNamedCounter("name", "table.query.compilation.cache_hits", true)->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(ydb->GetNamedCounter("name", "table.query.compilation.cache_misses", true)->Val(), 3);
         UNIT_ASSERT_VALUES_EQUAL(group->GetCounter("Compilation/PreCboGraph/Attempts", true)->Val(), 2);
         UNIT_ASSERT_VALUES_EQUAL(group->GetCounter("Compilation/PreCboGraph/Resumed", true)->Val(), 1);
         UNIT_ASSERT_VALUES_EQUAL(group->GetCounter("Compilation/PreCboGraph/Rejected", true)->Val(), 1);
@@ -798,6 +804,11 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
     Y_UNIT_TEST_TWIN(SessionSkipsSnapshot, CompileCacheV2) {
         TPreCboFixture f(CompileCacheV2);
         f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        auto ydb = GetServiceCounters(f.Runtime.GetAppData().Counters, "ydb");
+        auto hits = ydb->GetNamedCounter("name", "table.query.compilation.cache_hits", true);
+        auto misses = ydb->GetNamedCounter("name", "table.query.compilation.cache_misses", true);
+        const auto initialHits = hits->Val();
+        const auto initialMisses = misses->Val();
 
         auto fromCache = [&] {
             auto result = f.Kikimr.RunCall([&] {
@@ -809,7 +820,13 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
             return result.GetStats()->GetCompilation()->IsFromCache();
         };
         UNIT_ASSERT(!fromCache());
+        UNIT_ASSERT_VALUES_EQUAL(misses->Val(), initialMisses + 1);
+        // V2 finds a graph on both lookups, then stores the physical plan for the next request.
+        f.Output.reset();
         UNIT_ASSERT_VALUES_EQUAL(fromCache(), !CompileCacheV2);
+        UNIT_ASSERT(fromCache());
+        UNIT_ASSERT_VALUES_EQUAL(hits->Val(), initialHits + (CompileCacheV2 ? 1 : 2));
+        UNIT_ASSERT_VALUES_EQUAL(misses->Val(), initialMisses + (CompileCacheV2 ? 2 : 1));
     }
 
     Y_UNIT_TEST(EvictedSnapshotDoesNotServeWaitingTextRequest) {
@@ -1100,8 +1117,8 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(countEntries(), 2);
     }
 
-    Y_UNIT_TEST(ParameterizedPrepareCountsBothEvictions) {
-        TPreCboFixture f(true, true, 1);
+    Y_UNIT_TEST_TWIN(ParameterizedPrepareCountsBothEvictions, CompileCacheV2) {
+        TPreCboFixture f(CompileCacheV2, true, 1);
         TKqpCounters counters(f.Runtime.GetAppData().Counters);
         f.Send();
         f.Receive(false);

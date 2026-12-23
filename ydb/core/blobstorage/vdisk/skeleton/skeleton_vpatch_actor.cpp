@@ -825,7 +825,8 @@ namespace NKikimr::NPrivate {
                 hFunc(TEvBlobStorage::TEvVPatchDiff, HandleError)
                 hFunc(TEvBlobStorage::TEvVPatchXorDiff, HandleError)
                 IgnoreFunc(TEvBlobStorage::TEvVPatchXorDiffResult)
-                hFunc(TKikimrEvents::TEvWakeup, HandleInWaitState)
+                // The dying request is already in flight; only its confirmation finishes teardown.
+                IgnoreFunc(TKikimrEvents::TEvWakeup)
                 sFunc(TEvVPatchDyingConfirm, PassAway)
                 IgnoreFunc(TEvBlobStorage::TEvVGetResult)
                 IgnoreFunc(TEvBlobStorage::TEvVPutResult)

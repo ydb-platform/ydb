@@ -1565,7 +1565,8 @@ void ApplyChanges(
 TRowVersion CommitWrites(
         TTestActorRuntime& runtime,
         const TVector<TString>& tables,
-        ui64 writeTxId)
+        ui64 writeTxId,
+        TEvTxUserProxy::TEvProposeTransactionStatus::EStatus expected)
 {
     TActorId sender = runtime.AllocateEdgeActor();
 
@@ -1582,8 +1583,8 @@ TRowVersion CommitWrites(
     auto ev = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
     const auto& record = ev->Get()->Record;
     auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(record.GetStatus());
-    Y_ENSURE(status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete,
-        "Unexpected status " << status);
+    Y_ENSURE(status == expected,
+        "Unexpected status " << status << ", expected " << expected);
 
     auto step = record.GetStep();
     auto txId = record.GetTxId();
@@ -1596,9 +1597,10 @@ TRowVersion CommitWrites(
 TRowVersion CommitWrites(
         Tests::TServer::TPtr server,
         const TVector<TString>& tables,
-        ui64 writeTxId)
+        ui64 writeTxId,
+        TEvTxUserProxy::TEvProposeTransactionStatus::EStatus expected)
 {
-    return CommitWrites(*server->GetRuntime(), tables, writeTxId);
+    return CommitWrites(*server->GetRuntime(), tables, writeTxId, expected);
 }
 
 ui64 AsyncDropTable(

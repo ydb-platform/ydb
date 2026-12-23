@@ -251,6 +251,7 @@ namespace NKikimr {
                     std::make_unique<TEvBlobStorage::TEvVMovedPatch>(group, group, testData.OriginalBlobId,
                         testData.PatchedBlobId, disk, false, 1, TInstant::Max()));
             request->Get()->AddDiff(0, TString("b"));
+            request->Get()->AddDiff(2, TString("\0c", 2));
             TActorId actor = runtime.Register(CreateSkeletonVMovedPatchActor(edge,
                     {NKikimrBlobStorage::StatusIsValid, 0.5f}, request, nullptr, nullptr, 1, vctx));
 
@@ -262,7 +263,7 @@ namespace NKikimr {
             runtime.Send(IEventHandle::Create(actor, edge, reply.release(), 0, get->Cookie));
             TEvBlobStorage::TEvPut::TPtr put = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvPut>(edge);
             UNIT_ASSERT(put);
-            UNIT_ASSERT_VALUES_EQUAL(put->Get()->Buffer.ConvertToString(), "baaa");
+            UNIT_ASSERT_VALUES_EQUAL(put->Get()->Buffer.ConvertToString(), TString("ba\0c", 4));
             runtime.Send(IEventHandle::Create(actor, edge,
                     NActors::NewEvent<TEvBlobStorage::TEvPutResult>(putStatus, testData.PatchedBlobId, flags, group, share), 0, put->Cookie));
             TEvBlobStorage::TEvVMovedPatchResult::TPtr result =
@@ -628,6 +629,63 @@ namespace NKikimr {
             UNIT_ASSERT_VALUES_EQUAL(record.GetMsgQoS().GetDeadlineSeconds(), testData.Deadline.Seconds());
 
             testData.ForceEndTest();
+        }
+
+        void CheckWakeupDuringTeardown(bool wakeupFirst) {
+            TBlobStorageGroupType type(TErasureType::Erasure4Plus2Block);
+            TVPatchTestGeneralData testData(type, 10);
+            TTestActorRuntimeBase& runtime = testData.Runtime;
+            TActorId edge = testData.EdgeActors[0];
+
+            testData.IsCheckingEventsByDecorator = true;
+            testData.SequenceOfReceivingEvents = {
+                TEvents::TSystem::Bootstrap,
+                TEvBlobStorage::EvVGetResult,
+                TEvBlobStorage::EvVPatchDiff,
+            };
+            if (wakeupFirst) {
+                testData.SequenceOfReceivingEvents.push_back(TKikimrEvents::TSystem::Wakeup);
+            }
+            testData.SequenceOfReceivingEvents.push_back(TEvBlobStorage::EvVPatchDyingConfirm);
+            testData.SequenceOfSendingEvents = {
+                TEvBlobStorage::EvVGet,
+                TEvBlobStorage::EvVPatchFoundParts,
+                TEvBlobStorage::EvVPatchResult,
+                TEvBlobStorage::EvVPatchDyingRequest,
+            };
+
+            TEvBlobStorage::TEvVPatchStart::TPtr start = CreateEventHandle(edge, edge, testData.CreateVPatchStart(0));
+            TActorId actor = testData.CreateTVPatchActor<TVPatchDecorator>(std::move(start));
+            UNIT_ASSERT(!PassFindingParts(testData, NKikimrProto::OK, {1}));
+            runtime.Send(new IEventHandle(actor, edge, testData.CreateForceEndVPatchDiff(1, 0).release()));
+            TEvBlobStorage::TEvVPatchResult::TPtr result = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVPatchResult>(edge);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::OK);
+            TEvVPatchDyingRequest::TPtr dying = runtime.GrabEdgeEventRethrow<TEvVPatchDyingRequest>(edge);
+            UNIT_ASSERT(dying->Get()->PatchedBlobId == testData.PatchedBlobId);
+            UNIT_ASSERT(runtime.FindActor(actor));
+
+            if (wakeupFirst) {
+                runtime.Send(new IEventHandle(actor, edge, new TKikimrEvents::TEvWakeup));
+            }
+            runtime.Send(new IEventHandle(actor, edge, new TEvVPatchDyingConfirm));
+            testData.WaitEndTest();
+            UNIT_ASSERT(!runtime.FindActor(actor));
+
+            if (!wakeupFirst) {
+                // A wakeup arriving after confirmation must find no registered patch actor.
+                runtime.Send(new IEventHandle(actor, edge, new TKikimrEvents::TEvWakeup, IEventHandle::FlagTrackDelivery));
+                TEvents::TEvUndelivered::TPtr undelivered = runtime.GrabEdgeEventRethrow<TEvents::TEvUndelivered>(edge);
+                UNIT_ASSERT(undelivered->Get()->SourceType == TKikimrEvents::TSystem::Wakeup);
+                UNIT_ASSERT(undelivered->Get()->Reason == TEvents::TEvUndelivered::ReasonActorUnknown);
+            }
+        }
+
+        Y_UNIT_TEST(LateWakeupBeforeDyingConfirm) {
+            CheckWakeupDuringTeardown(true);
+        }
+
+        Y_UNIT_TEST(LateWakeupAfterDyingConfirm) {
+            CheckWakeupDuringTeardown(false);
         }
 
         bool PassPullingPart(TVPatchTestGeneralData &testData, NKikimrProto::EReplyStatus vGetStatus,

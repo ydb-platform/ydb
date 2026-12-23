@@ -2038,7 +2038,8 @@ void TKqpTasksGraph::FillInputDesc(NYql::NDqProto::TTaskInput& inputDesc, const 
     }
 }
 
-void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDqTask* result, bool serializeAsyncIoSettings) const {
+void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDqTask* result, bool serializeAsyncIoSettings,
+    NYql::NDqProto::TDqTask* sharedProgram) const {
     const auto& stageInfo = GetStageInfo(task.StageId);
     ActorIdToProto(task.Meta.ExecuterId, result->MutableExecuter()->MutableActorId());
     result->SetId(task.Id);
@@ -2050,7 +2051,12 @@ void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDq
     }
     bool enableMetering = false;
 
+    const auto& stage = stageInfo.Meta.GetStage(stageInfo.Id);
     for (const auto& [paramName, paramValue] : task.Meta.TaskParams) {
+        // A task restored from a persisted graph can already contain the modules.
+        if (sharedProgram && stage.WasmUdfModulesSize() && paramName == NUdfStore::NWasm::WasmUdfModulesTaskParam) {
+            continue;
+        }
         (*result->MutableTaskParams())[paramName] = paramValue;
     }
 
@@ -2075,18 +2081,17 @@ void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDq
         FillOutputDesc(*result->AddOutputs(), output, outputIdx, enableSpilling, stageInfo);
     }
 
-    const NKqpProto::TKqpPhyStage& stage = stageInfo.Meta.GetStage(stageInfo.Id);
-    result->MutableProgram()->CopyFrom(stage.GetProgram());
-
-    if (stage.WasmUdfModulesSize() > 0) {
-        TVector<TString> modules = NUdfStore::NWasm::WasmUdfModulesFromRepeated(stage.GetWasmUdfModules());
-        (*result->MutableTaskParams())[TString(NUdfStore::NWasm::WasmUdfModulesTaskParam)] =
-            NUdfStore::NWasm::SerializeWasmUdfModulesTaskParam(modules);
-    }
-
-    for (const auto& paramName : stage.GetProgramParameters()) {
-        auto& dqParams = *result->MutableParameters();
-        dqParams[paramName] = stageInfo.Meta.Tx.Params->SerializeParamValue(paramName);
+    auto* program = sharedProgram ? sharedProgram : result;
+    if (!program->HasProgram()) {
+        program->MutableProgram()->CopyFrom(stage.GetProgram());
+        if (stage.WasmUdfModulesSize() > 0) {
+            TVector<TString> modules = NUdfStore::NWasm::WasmUdfModulesFromRepeated(stage.GetWasmUdfModules());
+            (*program->MutableTaskParams())[TString(NUdfStore::NWasm::WasmUdfModulesTaskParam)] =
+                NUdfStore::NWasm::SerializeWasmUdfModulesTaskParam(modules);
+        }
+        for (const auto& paramName : stage.GetProgramParameters()) {
+            (*program->MutableParameters())[paramName] = stageInfo.Meta.Tx.Params->SerializeParamValue(paramName);
+        }
     }
 
     for (const auto& [taskParam, actorId] : stageInfo.Meta.ControlPlaneActors) {
@@ -2108,9 +2113,10 @@ void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDq
     FillTaskMeta(stageInfo, task, *result);
 }
 
-NYql::NDqProto::TDqTask* TKqpTasksGraph::ArenaSerializeTaskToProto(const TTask& task, bool serializeAsyncIoSettings) {
+NYql::NDqProto::TDqTask* TKqpTasksGraph::ArenaSerializeTaskToProto(const TTask& task, bool serializeAsyncIoSettings,
+    NYql::NDqProto::TDqTask* sharedProgram) {
     auto* result = GetMeta().Allocate<NYql::NDqProto::TDqTask>();
-    SerializeTaskToProto(task, result, serializeAsyncIoSettings);
+    SerializeTaskToProto(task, result, serializeAsyncIoSettings, sharedProgram);
     return result;
 }
 

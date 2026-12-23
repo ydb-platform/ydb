@@ -5,6 +5,8 @@
 
 #include <library/cpp/json/json_reader.h>
 
+#include <tuple>
+
 const TString TEST_BUCKET = "test-bucket";
 const TString TEST_S3_ENDPOINT = "https://ydb.s3.local";
 const ui32 DEFAULT_RETRIES = 10;
@@ -24,10 +26,25 @@ public:
 
     grpc::Status ImportFromS3(grpc::ServerContext* context, const Ydb::Import::ImportFromS3Request* request, Ydb::Import::ImportFromS3Response* response) override {
         Y_UNUSED(context);
-        ++ImportCalls;
+        ++ImportFromS3Calls;
         CheckS3Params(request);
         CheckItems(request);
-        return FillImportResponse(response);
+        return FillImportResponse<Ydb::Import::ImportFromS3Result>(response, "s3");
+    }
+
+    grpc::Status ImportFromFs(
+        grpc::ServerContext* context,
+        const Ydb::Import::ImportFromFsRequest* request,
+        Ydb::Import::ImportFromFsResponse* response) override
+    {
+        Y_UNUSED(context);
+        ++ImportFromFsCalls;
+        const bool skipChecksumValidation = request->settings().skip_checksum_validation();
+        CHECK_EXP(
+            skipChecksumValidation == SkipChecksumValidation,
+            "Incorrect skip checksum validation: " << skipChecksumValidation
+                << " instead of " << SkipChecksumValidation);
+        return FillImportResponse<Ydb::Import::ImportFromFsResult>(response, "fs");
     }
 
     grpc::Status ListObjectsInS3Export(grpc::ServerContext* context, const Ydb::Import::ListObjectsInS3ExportRequest* request, Ydb::Import::ListObjectsInS3ExportResponse* response) override {
@@ -38,12 +55,14 @@ public:
         return FillListResponse(response);
     }
 
-    grpc::Status FillImportResponse(Ydb::Import::ImportFromS3Response* response) {
-        Ydb::Import::ImportFromS3Result res;
+    template <typename TResult, typename TResponse>
+    grpc::Status FillImportResponse(TResponse* response, TStringBuf kind) {
+        TResult res;
         auto* operation = response->mutable_operation();
         operation->set_ready(true);
         operation->set_status(Ydb::StatusIds::SUCCESS);
-        operation->set_id("ydb://import/6?id=1&kind=s3");
+        const TString id = TStringBuilder() << "ydb://import/8?id=1&kind=" << kind;
+        operation->set_id(id);
         operation->mutable_result()->PackFrom(res);
         return grpc::Status();
     }
@@ -136,7 +155,14 @@ public:
     }
 
     void CheckExpectations() override {
-        CHECK_EXP(ImportCalls == ExpectedImportCalls, "Incorrect ImportFromS3 calls count: " << ImportCalls << " instead of " << ExpectedImportCalls);
+        CHECK_EXP(
+            ImportFromS3Calls == ExpectedImportFromS3Calls,
+            "Incorrect ImportFromS3 calls count: " << ImportFromS3Calls
+                << " instead of " << ExpectedImportFromS3Calls);
+        CHECK_EXP(
+            ImportFromFsCalls == ExpectedImportFromFsCalls,
+            "Incorrect ImportFromFs calls count: " << ImportFromFsCalls
+                << " instead of " << ExpectedImportFromFsCalls);
         CHECK_EXP(ListCalls == ExpectedListCalls, "Incorrect ListObjectsInS3Export calls count: " << ListCalls << " instead of " << ExpectedListCalls);
         TChecker::CheckExpectations();
     }
@@ -160,9 +186,11 @@ public:
         SkipChecksumValidation = false;
         IndexPopulationMode = Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_BUILD;
         ExcludeRegexps.clear();
-        ExpectedImportCalls = 1;
+        ExpectedImportFromS3Calls = 1;
+        ExpectedImportFromFsCalls = 0;
         ExpectedListCalls = 0;
-        ImportCalls = 0;
+        ImportFromS3Calls = 0;
+        ImportFromFsCalls = 0;
         ListCalls = 0;
     }
 
@@ -189,13 +217,20 @@ public:
     }
 
     TImportImpl& ExpectListCall() {
-        ExpectedImportCalls = 0;
+        ExpectNoImportCall();
         ExpectedListCalls = 1;
         return *this;
     }
 
     TImportImpl& ExpectNoImportCall() {
-        ExpectedImportCalls = 0;
+        ExpectedImportFromS3Calls = 0;
+        ExpectedImportFromFsCalls = 0;
+        return *this;
+    }
+
+    TImportImpl& ExpectImportFromFsCall() {
+        ExpectedImportFromS3Calls = 0;
+        ExpectedImportFromFsCalls = 1;
         return *this;
     }
 
@@ -292,9 +327,11 @@ public:
     bool SkipChecksumValidation = false;
     Ydb::Import::ImportFromS3Settings::IndexPopulationMode IndexPopulationMode = Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_BUILD;
     std::vector<TString> ExcludeRegexps;
-    int ExpectedImportCalls = 1;
+    int ExpectedImportFromS3Calls = 1;
+    int ExpectedImportFromFsCalls = 0;
     int ExpectedListCalls = 0;
-    int ImportCalls = 0;
+    int ImportFromS3Calls = 0;
+    int ImportFromFsCalls = 0;
     int ListCalls = 0;
 };
 
@@ -382,6 +419,25 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         );
     }
 
+    Y_UNIT_TEST_F(PassNfsSkipChecksumValidation, TImportFixture) {
+        Service<TImportImpl>().ExpectImportFromFsCall().ExpectSkipChecksumValidation(true);
+
+        RunCli(
+            {
+                "-e",
+                GetEndpoint(),
+                "-d",
+                GetDatabase(),
+                "import",
+                "nfs",
+                "--fs-path",
+                "/mnt/backup",
+                "--item",
+                "source=table,destination=/test_database/restored",
+                "--skip-checksum-validation",
+            });
+    }
+
     Y_UNIT_TEST_F(PassIncludeItems, TImportFixture) {
         Service<TImportImpl>()
             .ExpectBucket(TEST_BUCKET)
@@ -467,38 +523,42 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/keep/data_00.csv");
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/report/create_view.sql");
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/updates/create_topic.pb");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/coord/create_coordination_node.pb");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/skip_node/create_coordination_node.pb");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/source/create_external_data_source.sql");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/source/create_external_data_source.sql.sha256");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/skip_source/create_external_data_source.sql");
 
         const TString s3Endpoint = GetS3Endpoint();
 
-        Service<TImportImpl>()
-            .ExpectBucket(TEST_BUCKET)
-            .ExpectS3Endpoint(s3Endpoint)
-            .ExpectScheme(Ydb::Import::ImportFromS3Settings::HTTP)
-            .ExpectS3AccessKey("test-key")
-            .ExpectS3SecretKey("test-access-key")
-            .ExpectDisableVirtualAddressing(true)
-            .ExpectItem("source/prefix/keep", "/test_database/import-root/keep")
-            .ExpectItem("source/prefix/report", "/test_database/import-root/report")
-            .ExpectItem("source/prefix/updates", "/test_database/import-root/updates")
-            .ExpectItem("source/standalone", "/test_database/import-root/renamed");
+        for (const auto& [database, destination, expected] : {
+                 std::tuple<TString, TString, TString>{GetDatabase(), "/test_database/import-root", "/test_database/import-root"},
+                 {GetDatabase(), "import-root", "/test_database/parent/import-root"},
+                 {"tenant", "import-root", "import-root"}, {"tenant", ".", "."},
+                 {"tenant", "/test_database/import-root/.", "/test_database/import-root"}}) {
+            const TString root = destination == "/test_database/import-root" ? "" : "parent";
+            Service<TImportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(s3Endpoint)
+                .ExpectScheme(Ydb::Import::ImportFromS3Settings::HTTP)
+                .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+                .ExpectDisableVirtualAddressing(true).ExpectCommonDestinationPath(root)
+                .ExpectItem("source/prefix/keep", expected + "/keep")
+                .ExpectItem("source/prefix/nested/coord", expected + "/nested/coord")
+                .ExpectItem("source/prefix/nested/source", expected + "/nested/source")
+                .ExpectItem("source/prefix/report", expected + "/report")
+                .ExpectItem("source/prefix/updates", expected + "/updates")
+                .ExpectItem("source/standalone", "/test_database/import-root/renamed");
 
-        RunCli(
-            {
-                "-v",
-                "-e", GetEndpoint(),
-                "-d", GetDatabase(),
-                "import", "s3",
-                "--bucket", TEST_BUCKET,
-                "--s3-endpoint", s3Endpoint,
-                "--scheme", "http",
-                "--access-key", "test-key",
-                "--secret-key", "test-access-key",
+            TList<TString> args = {"-e", GetEndpoint(), "-d", database, "import", "s3",
+                "--bucket", TEST_BUCKET, "--s3-endpoint", s3Endpoint, "--scheme", "http",
+                "--access-key", "test-key", "--secret-key", "test-access-key",
                 "--use-virtual-addressing", "false",
-                "--item", "src=source/prefix,dst=/test_database/import-root",
-                "--item", "src=source/standalone/,dst=/test_database/import-root/renamed",
-                "--exclude", "skip",
+                "--item", "src=source/prefix,dst=" + destination,
+                "--item", "src=source/standalone/,dst=/test_database/import-root/renamed", "--exclude", "skip"};
+            if (root) {
+                args.insert(args.end(), {"--destination-path", root});
             }
-        );
+            RunCli(args);
+        }
 
         Service<TImportImpl>()
             .ExpectBucket(TEST_BUCKET)
@@ -853,5 +913,26 @@ Y_UNIT_TEST_SUITE(ImportTest) {
                 }
             );
         }
+    }
+
+    Y_UNIT_TEST_F(PreservesTrailingDotInDestinationTableName, TImportFixture) {
+        PutS3TableExport("source/orders");
+        PutS3TableExport("source/orders_absolute");
+        const TString s3Endpoint = GetS3Endpoint();
+        const TString absoluteDestination = GetDatabase() + "/orders.";
+
+        Service<TImportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(s3Endpoint)
+            .ExpectScheme(Ydb::Import::ImportFromS3Settings::HTTP)
+            .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+            .ExpectDisableVirtualAddressing(true)
+            .ExpectItem("source/orders", "orders.")
+            .ExpectItem("source/orders_absolute", absoluteDestination);
+
+        RunCli({"-e", GetEndpoint(), "-d", "tenant", "import", "s3",
+            "--bucket", TEST_BUCKET, "--s3-endpoint", s3Endpoint, "--scheme", "http",
+            "--access-key", "test-key", "--secret-key", "test-access-key",
+            "--use-virtual-addressing", "false",
+            "--item", "src=source/orders,dst=orders.",
+            "--item", "src=source/orders_absolute,dst=" + absoluteDestination});
     }
 }

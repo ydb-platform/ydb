@@ -26,16 +26,6 @@ namespace NFwd {
     using IPageCollection = NPageCollection::IPageCollection;
     using TGroupId = NPage::TGroupId;
 
-    struct TFetch : TMoveOnly {
-        TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
-        TVector<NTable::NPage::TPageLocation> Pages;
-        ui64 Cookie;
-
-        explicit operator bool() const {
-            return bool(Pages);
-        }
-    };
-
     class TPartGroupLoadingQueue : public IPageLoadingQueue, public TIntrusiveListItem<TPartGroupLoadingQueue> {
     public:
         TPartGroupLoadingQueue(ui32 partIndex, ui64 cookie,
@@ -92,7 +82,7 @@ namespace NFwd {
         TFetch IndexFetch;
     };
 
-    struct TEnv : public IPages {
+    struct TEnv : public IEnv {
         struct TGroupPages {
             THolder<IPageLoadingLogic> PageLoadingLogic;
             TIntrusiveConstPtr<IPageCollection> IndexPageCollection;
@@ -106,7 +96,7 @@ namespace NFwd {
             , Subset(subset)
             , Keys(Subset.Scheme->Tags(true))
             , MemTable(new TMemTableHandler(Keys, Conf.Edge,
-                                        Conf.Trace ? &subset.Frozen : nullptr))
+                                        Conf.Trace ? &subset.Frozen : nullptr, Conf.ForceMaterializeGroups))
         {
             Y_ENSURE(Conf.AheadHi >= Conf.AheadLo);
             Y_ENSURE(std::is_sorted(Keys.begin(), Keys.end()));
@@ -115,7 +105,17 @@ namespace NFwd {
                 AddPartView(one);
         }
 
-        void AddCold(const TPartView& partView)
+        const NTabletFlatExecutor::IPageCacheProtocol& Protocol() const noexcept override;
+        THolder<NActors::IEventBase> MakeRequest(
+            NTabletFlatExecutor::NBlockIO::EPriority priority, TFetch fetch) const override;
+        THolder<IPartLoaderEnv> MakeLoaderEnvironment() const override;
+
+        void Save(NActors::IEventBase& event) override {
+            auto& result = *CheckedCast<NSharedCache::TEvResult*>(&event);
+            SavePages(result.PageCollection, result.Cookie, std::move(result.Pages));
+        }
+
+        void AddCold(const TPartView& partView) override
         {
             auto r = ColdParts.insert(partView.Part.Get());
             Y_ENSURE(r.second, "Cannot add a duplicate cold part");
@@ -123,7 +123,7 @@ namespace NFwd {
             AddPartView(partView);
         }
 
-        bool MayProgress() const
+        bool MayProgress() const override
         {
             return Pending == 0;
         }
@@ -170,10 +170,16 @@ namespace NFwd {
             }
 
             // Blob fwd cache is keyed by page-index; TMeta::Bounds handles it as page-index too with the condition
-            return Get(queue, TPageOffset::FromPageIndex(static_cast<ui32>(ref)), EPage::Opaque);
+            const auto pageId = static_cast<ui32>(ref);
+            auto result = Get(queue, TPageOffset::FromPageIndex(pageId), EPage::Opaque);
+            if (result.Page && lob == ELargeObj::Extern && Conf.ForceMaterializeGroups) {
+                result.Relocation = static_cast<const TBlobs&>(*queue.PageLoadingLogic).GetRelocation(pageId);
+            }
+            return result;
         }
 
-        void Save(TIntrusiveConstPtr<IPageCollection> pageCollection, ui64 cookie, TVector<NSharedCache::TEvResult::TLoaded> pages)
+    private:
+        void SavePages(TIntrusiveConstPtr<IPageCollection> pageCollection, ui64 cookie, TVector<NSharedCache::TEvResult::TLoaded> pages)
         {
             const ui32 epoch = ui32(cookie) - Salt;
             if (epoch < Epoch) {
@@ -202,7 +208,8 @@ namespace NFwd {
             }
         }
 
-        IPages* Reset()
+    public:
+        IPages* Reset() override
         {
             /* Current version of cache works only on forward iterations over
                 parts and cannot handle backward jumps. This call is temporary
@@ -227,7 +234,7 @@ namespace NFwd {
             return this;
         }
 
-        TStat Stats() const
+        TStat Stats() const override
         {
             auto aggr = [](auto &&stat, const TPartGroupLoadingQueue &q) {
                 return stat += q->Stat;
@@ -236,7 +243,7 @@ namespace NFwd {
             return std::accumulate(GroupQueues.begin(), GroupQueues.end(), Total, aggr);
         }
 
-        TFetch GetFetch()
+        TFetch GetFetch() override
         {
             while (FetchingQueues) {
                 auto queue = FetchingQueues.Front();
@@ -260,7 +267,7 @@ namespace NFwd {
             return {};
         }
 
-        TAutoPtr<TSeen> GrabTraces()
+        TAutoPtr<TSeen> GrabTraces() override
         {
             TDeque<TSieve> sieves(PartGroupQueues.size() - ColdParts.size() + 1);
 
@@ -372,13 +379,14 @@ namespace NFwd {
 
             const ui32 dataSlot = part->DataSlot(groupId);
             const ui32 indexSlot = part->IndexSlot(groupId);
-            Y_ENSURE(Max(dataSlot, indexSlot) < partStore->PageCollections.size(), "Got part without enough page collections");
+            Y_ENSURE(Max(dataSlot, indexSlot) < partStore->GetPageCollectionCount(),
+                "Got part without enough page collections");
 
             return {CreateCache(part, PartIndexPageLocators[part][groupId], groupId, slices,
-                    partStore->PageCollections[dataSlot]->PageCollection,
-                    partStore->PageCollections[indexSlot]->PageCollection),
-                partStore->PageCollections[indexSlot]->PageCollection,
-                partStore->PageCollections[dataSlot]->PageCollection};
+                    partStore->GetPageCollectionRef(dataSlot),
+                    partStore->GetPageCollectionRef(indexSlot)),
+                partStore->GetPageCollectionRef(indexSlot),
+                partStore->GetPageCollectionRef(dataSlot)};
         }
 
         TGroupPages MakeExtern(const TPart *part, TIntrusiveConstPtr<TSlices> bounds) const
@@ -404,7 +412,8 @@ namespace NFwd {
 
                 bool trace = Conf.Trace && !ColdParts.contains(part);
 
-                return {MakeHolder<TBlobs>(part->Large, std::move(bounds), edge, trace, blobs), nullptr, blobs};
+                return {MakeHolder<TBlobs>(part->Large, std::move(bounds), edge, trace, blobs,
+                    Conf.ForceMaterializeGroups), nullptr, blobs};
             } else {
                 return {nullptr, nullptr, nullptr};
             }
@@ -417,7 +426,7 @@ namespace NFwd {
 
                 TVector<ui32> edge(small->Stats().Tags.size(), Max<ui32>());
 
-                auto pageCollection = partStore->PageCollections.at(partStore->OuterSlot())->PageCollection;
+                auto pageCollection = partStore->GetPageCollectionRef(partStore->OuterSlot());
 
                 return {MakeHolder<TBlobs>(small, std::move(bounds), edge, false, pageCollection), nullptr, pageCollection};
             } else {

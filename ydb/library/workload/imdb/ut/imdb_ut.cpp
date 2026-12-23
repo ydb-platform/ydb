@@ -14,7 +14,7 @@ using namespace NYdbWorkload;
 
 namespace {
 
-void AssertTranslates(const std::string& query) {
+NYql::TAstParseResult AssertTranslates(const std::string& query) {
     NSQLTranslationV1::TLexers lexers;
     lexers.Antlr4 = NSQLTranslationV1::MakeAntlr4LexerFactory();
     NSQLTranslationV1::TParsers parsers;
@@ -25,8 +25,9 @@ void AssertTranslates(const std::string& query) {
     settings.ClusterMapping["db"] = "kikimr";
     google::protobuf::Arena arena;
     settings.Arena = &arena;
-    const auto result = NSQLTranslationV1::SqlToYql(lexers, parsers, TString(query), settings);
+    auto result = NSQLTranslationV1::SqlToYql(lexers, parsers, TString(query), settings);
     UNIT_ASSERT_C(result.IsOk(), result.Issues.ToString() << "\n" << query);
+    return result;
 }
 
 void SetInput(TWorkloadDataInitializer& initializer, const TString& path) {
@@ -121,8 +122,9 @@ Y_UNIT_TEST_SUITE(ImdbWorkload) {
         params.DbPath = "/Root";
         params.SetPath("bench`mark\\imdb");
         const auto queries = TImdbWorkloadGenerator(params).GetAnalyzeQueries();
-        UNIT_ASSERT_VALUES_EQUAL(queries.front(), "ANALYZE `/Root/bench\\`mark\\\\imdb/aka_name`;");
-        AssertTranslates(std::string(queries.front()));
+        const auto actual = AssertTranslates(std::string(queries.at(0)));
+        const auto expected = AssertTranslates(R"(ANALYZE `/Root/bench\x60mark\x5Cimdb/aka_name`;)");
+        UNIT_ASSERT_VALUES_EQUAL(actual.Root->ToString(), expected.Root->ToString());
     }
 
     Y_UNIT_TEST(ImportRoutesFilesAndSuppliesHeaders) {

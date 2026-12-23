@@ -1,0 +1,1 @@
+`ydb admin cluster bridge set-database-mode` now accepts `non-bridged` as the preferred name for ordinary storage, including with `--retain-pile`. The `--mode` filter in `ydb admin cluster bridge list databases` also accepts `non-bridged`. Both commands accept `ordinary` as an alias.

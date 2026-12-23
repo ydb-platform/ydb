@@ -16,6 +16,7 @@ struct TEvSkipper {
         EvSelfCheckReply,
         EvUpdateReply,
         EvInventoryReply,
+        EvDatabaseReply,
         EvStop,
         EvStopped,
         EvCommand,
@@ -64,6 +65,12 @@ struct TEvSkipper {
         explicit TEvSelfCheckReply(TSelfCheckResult result)
             : Result(std::move(result)) {
         }
+    };
+
+    struct TEvDatabaseReply : NActors::TEventLocal<TEvDatabaseReply, EvDatabaseReply> {
+        TDatabaseResult Result;
+        explicit TEvDatabaseReply(TDatabaseResult result)
+            : Result(std::move(result)) {}
     };
 
     struct TEvInventoryReply : NActors::TEventLocal<TEvInventoryReply, EvInventoryReply> {

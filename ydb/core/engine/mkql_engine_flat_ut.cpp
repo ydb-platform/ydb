@@ -140,7 +140,7 @@ namespace {
             , RandomProvider(CreateDeterministicRandomProvider(1))
             , TimeProvider(CreateDeterministicTimeProvider(1))
             , Alloc(__LOCATION__)
-            , Env(Alloc)
+            , Env(Alloc, /*voidWithEffects=*/true)
             , PgmBuilder(Env, *FunctionRegistry)
             , SettingsConfigurer([](TEngineFlatSettings&) {})
             , ShardProgramInspector([](ui64, const TString&) {})

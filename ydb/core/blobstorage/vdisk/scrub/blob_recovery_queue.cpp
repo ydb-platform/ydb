@@ -21,7 +21,7 @@ namespace NKikimr {
 
     void TBlobRecoveryActor::StopQueues() {
         for (const auto& [vdiskId, queue] : Queues) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, queue.QueueActorId, {}, nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, queue.QueueActorId, {}, nullptr, 0));
         }
     }
 
@@ -47,6 +47,8 @@ namespace NKikimr {
             Send(queue.QueueActorId, ev->Get()->Clone());
         }
         Info = ev->Get()->NewInfo;
+        // The read fail model can change without a queue reconnecting.
+        EvaluateConnectionQuorum();
     }
 
     void TBlobRecoveryActor::Handle(TEvProxyQueueState::TPtr ev) {
@@ -69,7 +71,7 @@ namespace NKikimr {
                 connected |= {&Info->GetTopology(), vdiskId};
             }
         }
-        IsConnected = Info->GetQuorumChecker().CheckFailModelForGroup(~connected);
+        IsConnected = Info->CheckQuorumForGroup(connected, TBlobStorageGroupInfo::EQuorum::Read);
         if (IsConnected) {
             SendPendingQueries();
         }

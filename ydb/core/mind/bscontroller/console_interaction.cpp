@@ -164,9 +164,8 @@ namespace NKikimr::NBsController {
                     TYamlConfig yamlConfig(std::move(yaml), version, std::move(yamlReturnedByFetch));
                     YDB_LOG_DEBUG("Committing config during overwriteConfig",
                         {"marker", "BSC50"});
-                    Self.Execute(Self.CreateTxCommitConfig(std::move(yamlConfig), std::nullopt,
-                        std::move(storageConfig), std::nullopt, nullptr, std::nullopt,
-                        std::nullopt));
+                    Self.Execute(Self.CreateTxCommitConfig(std::move(yamlConfig), std::move(storageConfig),
+                        nullptr, std::nullopt, std::nullopt));
                     CommitInProgress = true;
                     MaybeDisableConfigV2();
                 }
@@ -188,10 +187,7 @@ namespace NKikimr::NBsController {
             case NKikimrBlobStorage::TEvControllerProposeConfigResponse::UnexpectedConfig:
                 if (record.GetProposedConfigVersion() + 1 < record.GetConsoleConfigVersion()) {
                     // console has a newer config, possibly updated during older version of server running
-                    if (Self.StorageYamlConfig) {
-                        YDB_LOG_ERROR("Console has newer config, but BSC has dedicated storage yaml config section, config not updated",
-                            {"marker", "BSC30"});
-                    } else if (record.HasYAML()) {
+                    if (record.HasYAML()) {
                         overwriteConfig();
                     } else {
                         YDB_LOG_ERROR("Console has newer config, but no yaml was returned",
@@ -226,15 +222,14 @@ namespace NKikimr::NBsController {
                     ExpectedYamlConfigVersion.emplace(record.GetConsoleConfigVersion());
                     Handle(PendingReplaceRequest);
                     PendingReplaceRequest.Reset();
-                } else if (!Self.YamlConfig && !Self.StorageYamlConfig) {
+                } else if (!Self.YamlConfig) {
                     YDB_LOG_DEBUG("Overwriting config",
                         {"marker", "BSC46"});
                     overwriteConfig();
                 } else {
-                    YDB_LOG_CRIT("ReverseCommit status received when BSC has YamlConfig/StorageYamlConfig",
+                    YDB_LOG_CRIT("ReverseCommit status received when BSC has YamlConfig",
                         {"marker", "BSC29"},
                         {"yamlConfig", Self.YamlConfig},
-                        {"storageYamlConfig", Self.StorageYamlConfig},
                         {"record", record});
                     Y_DEBUG_ABORT();
                 }
@@ -313,7 +308,9 @@ namespace NKikimr::NBsController {
         auto& record = ev->Get()->Record;
 
         const bool reasonOngoingCommit = CommitInProgress || (ClientId && ClientId != ev->Sender);
-        if (!ConsolePipe || reasonOngoingCommit || (!Self.EnableConfigV2 && !record.GetSwitchEnableConfigV2())) {
+        const bool splitConfig = record.HasStorageYaml() || record.HasSwitchDedicatedStorageSection() ||
+            record.GetDedicatedConfigMode();
+        if (splitConfig || !ConsolePipe || reasonOngoingCommit || (!Self.EnableConfigV2 && !record.GetSwitchEnableConfigV2())) {
             // reply to newly came query; the state of the request going on, if any, stays as it is
             auto reject = [&](NKikimrBlobStorage::TEvControllerReplaceConfigResponse::EStatus status, TString errorReason,
                     bool disabledConfigV2 = false) {
@@ -324,7 +321,10 @@ namespace NKikimr::NBsController {
                 }
                 Self.Send(ev->Sender, resp.release());
             };
-            if (!ConsolePipe) {
+            if (splitConfig) {
+                reject(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
+                    "Dedicated storage configuration (storage.yaml) is no longer supported");
+            } else if (!ConsolePipe) {
                 reject(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::SessionClosed,
                     "connection to Console tablet terminated");
             } else if (reasonOngoingCommit) {
@@ -350,16 +350,6 @@ namespace NKikimr::NBsController {
             ? std::make_optional(record.GetSwitchEnableConfigV2())
             : std::nullopt;
 
-        if (!Self.EnableConfigV2 && record.HasSwitchDedicatedStorageSection()) {
-            return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
-                "can't enable configuration v2 and switch dedicated storage section mode at the same time");
-        }
-
-        if (Self.EnableConfigV2 && SwitchEnableConfigV2 && !*SwitchEnableConfigV2 && Self.StorageYamlConfig) {
-            return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
-                "can't revert to configuration v1 with dedicated storage section enabled");
-        }
-
         if (!Self.EnableConfigV2 && !PendingReplaceRequest) {
             Y_ABORT_UNLESS(SwitchEnableConfigV2);
             Y_ABORT_UNLESS(*SwitchEnableConfigV2);
@@ -376,110 +366,29 @@ namespace NKikimr::NBsController {
             return;
         }
 
-        PendingStorageYamlConfig.reset();
-
-        if (Self.StorageYamlConfig.has_value()) { // separate configuration
-            if (record.HasSwitchDedicatedStorageSection() && !record.GetSwitchDedicatedStorageSection()) {
-                // dedicated storage section is being turned off, so we have to have only single one cluster yaml and no storage
-                if (record.HasStorageYaml() || record.GetDedicatedConfigMode()) {
-                    return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
-                        "storage YAML is provided while disabling dedicated storage section");
-                }
-                if (!record.HasClusterYaml()) {
-                    // the cluster YAML is to be generated automatically
-                    // TODO(alexvru)
-                }
-                PendingStorageYamlConfig.emplace(std::nullopt);
-            } else {
-                // we are in separate configuration mode; we can have either one of storage or cluster yamls, or both of them
-                if (!record.GetDedicatedConfigMode()) {
-                    return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
-                        "configuration request is submitted as in single-configuration mode");
-                }
-                if (record.HasStorageYaml()) {
-                    PendingStorageYamlConfig.emplace(record.GetStorageYaml());
-                }
-            }
-        } else { // single configuration
-            if (record.GetSwitchDedicatedStorageSection()) {
-                // turning on separate storage section; the section is either provided or not; in latter case we take it
-                // from the cluster yaml somehow
-                if (!record.GetDedicatedConfigMode()) {
-                    return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
-                        "configuration request is submitted as in single-configuration mode");
-                }
-                TString storageYaml;
-                if (record.HasStorageYaml()) {
-                    storageYaml = record.GetStorageYaml();
-                } else {
-                    // TODO(alexvru)
-                }
-                PendingStorageYamlConfig.emplace(storageYaml);
-            } else {
-                if (record.HasStorageYaml() || record.GetDedicatedConfigMode()) {
-                    return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
-                        "storage YAML is provided when there is no dedicated storage section enabled");
-                }
-            }
+        if (Self.YamlConfig && record.GetClusterYaml() == std::get<0>(*Self.YamlConfig)) {
+            return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::Success);
         }
 
         AllowUnknownFields = record.GetAllowUnknownFields();
         IsDryRun = record.GetDryRun();
+        PendingYamlConfig.emplace(record.GetClusterYaml());
 
-        if (record.HasClusterYaml()) {
-            PendingYamlConfig.emplace(record.GetClusterYaml());
-
-            if (Self.YamlConfig && PendingYamlConfig == std::get<0>(*Self.YamlConfig)) {
-                PendingYamlConfig.reset(); // no cluster yaml config changed
-            }
-        } else {
-            PendingYamlConfig.reset();
+        const ui64 expected = ExpectedYamlConfigVersion.value_or(Self.YamlConfig ? GetVersion(*Self.YamlConfig) + 1 : 0);
+        if (!NYamlConfig::IsMainConfig(*PendingYamlConfig)) {
+            return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
+                "cluster YAML config is not of MainConfig kind");
+        } else if (const auto& meta = NYamlConfig::GetMainMetadata(*PendingYamlConfig); meta.Version != expected) {
+            return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
+                TStringBuilder() << "cluster YAML config version mismatch got# " << meta.Version
+                    << " expected# " << expected);
+        } else if (meta.Cluster != AppData()->ClusterName) {
+            return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
+                TStringBuilder() << "cluster YAML config cluster name mismatch got# " << meta.Cluster
+                    << " expected# " << AppData()->ClusterName);
         }
 
-        if (PendingStorageYamlConfig == Self.StorageYamlConfig) {
-            PendingStorageYamlConfig.reset(); // no storage yaml config changed
-        }
-
-        if (!PendingYamlConfig && !PendingStorageYamlConfig) {
-            // nothing changes -- finish request now
-            return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::Success);
-        }
-
-        if (PendingYamlConfig) {
-            const ui64 expected = ExpectedYamlConfigVersion.value_or(Self.YamlConfig ? GetVersion(*Self.YamlConfig) + 1 : 0);
-
-            if (!NYamlConfig::IsMainConfig(*PendingYamlConfig)) {
-                return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
-                    "cluster YAML config is not of MainConfig kind");
-            } else if (const auto& meta = NYamlConfig::GetMainMetadata(*PendingYamlConfig); meta.Version != expected) {
-                return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
-                     TStringBuilder() << "cluster YAML config version mismatch got# " << meta.Version
-                         << " expected# " << expected);
-           } else if (meta.Cluster != AppData()->ClusterName) {
-                return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
-                     TStringBuilder() << "cluster YAML config cluster name mismatch got# " << meta.Cluster
-                         << " expected# " << AppData()->ClusterName);
-           }
-        }
-
-        if (PendingStorageYamlConfig && *PendingStorageYamlConfig) {
-            const ui64 expected = Self.ExpectedStorageYamlConfigVersion;
-
-            if (!NYamlConfig::IsStorageConfig(**PendingStorageYamlConfig)) {
-                return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
-                    "storage YAML config is not of StorageConfig kind");
-            } else if (const auto& meta = NYamlConfig::GetStorageMetadata(**PendingStorageYamlConfig); meta.Version != expected) {
-                return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
-                    TStringBuilder() << "storage YAML config version mismatch got# " << meta.Version
-                        << " expected# " << expected);
-           } else if (meta.Cluster != AppData()->ClusterName) {
-                return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
-                     TStringBuilder() << "storage YAML config cluster name mismatch got# " << meta.Cluster
-                         << " expected# " << AppData()->ClusterName);
-           }
-        }
-
-        if (record.GetSkipConsoleValidation() || !record.HasClusterYaml()) {
+        if (record.GetSkipConsoleValidation()) {
             // TODO(alexvru): INCORRECT!!!
             Y_DEBUG_ABORT();
             auto validateConfigResponse = std::make_unique<TEvBlobStorage::TEvControllerValidateConfigResponse>();
@@ -512,24 +421,15 @@ namespace NKikimr::NBsController {
             {"enableConfigV2", Self.EnableConfigV2});
         const auto& record = ev->Get()->Record;
         auto response = std::make_unique<TEvBlobStorage::TEvControllerFetchConfigResponse>();
-        if (!Self.EnableConfigV2) {
+        if (record.GetDedicatedClusterSection() || record.GetDedicatedStorageSection()) {
+            response->Record.SetErrorReason("Dedicated storage configuration (storage.yaml) is no longer supported");
+        } else if (!Self.EnableConfigV2) {
             response->Record.SetErrorReason("configuration v2 is disabled");
             response->Record.SetDisabledConfigV2(true);
         } else if (!Self.ConfigLock.empty() || Self.SelfManagementEnabled) {
             response->Record.SetErrorReason("configuration is locked by distconf");
-        } else if (Self.StorageYamlConfig) {
-            if (record.GetDedicatedStorageSection()) {
-                response->Record.SetStorageYaml(*Self.StorageYamlConfig);
-            }
-            if (record.GetDedicatedClusterSection() && Self.YamlConfig) {
-                const auto& [yaml, configVersion, yamlReturnedByFetch] = *Self.YamlConfig;
-                response->Record.SetClusterYaml(yaml);
-            }
-        } else {
-            if (!record.GetDedicatedClusterSection() && !record.GetDedicatedStorageSection() && Self.YamlConfig) {
-                const auto& [yaml, configVersion, yamlReturnedByFetch] = *Self.YamlConfig;
-                response->Record.SetClusterYaml(yaml);
-            }
+        } else if (Self.YamlConfig) {
+            response->Record.SetClusterYaml(GetSingleConfigYaml(*Self.YamlConfig));
         }
         auto h = std::make_unique<IEventHandle>(ev->Sender, Self.SelfId(), response.release(), 0, ev->Cookie);
         if (ev->InterconnectSession) {
@@ -561,9 +461,7 @@ namespace NKikimr::NBsController {
         Y_ABORT_UNLESS(PendingCommitState);
         Self.Execute(Self.CreateTxCommitConfig(
             std::move(PendingCommitState->YamlConfig),
-            std::exchange(PendingStorageYamlConfig, {}),
             std::move(PendingCommitState->StorageConfig),
-            PendingCommitState->ExpectedStorageYamlConfigVersion,
             nullptr,
             SwitchEnableConfigV2,
             std::move(AuditLogInfo)
@@ -623,64 +521,32 @@ namespace NKikimr::NBsController {
         };
 
         try {
-            auto parseConfig = [&](const TString& yaml, NKikimrConfig::TAppConfig& appConfig, ui64& version) {
-                try {
-                    auto json = NYaml::Yaml2Json(YAML::Load(yaml), true);
-                    NYaml::Parse(json, NYaml::GetJsonToProtoConfig(AllowUnknownFields), appConfig, true);
-                    if (json.Has("metadata")) {
-                        if (auto& metadata = json["metadata"]; metadata.Has("version")) {
-                            version = metadata["version"].GetUIntegerRobust();
-                        }
-                    }
-                } catch (const std::exception& ex) {
-                    throw TExError(TStringBuilder() << "failed to parse YAML config: " << ex.what() << "\n" << yaml);
-                }
-            };
-
-            const NKikimrConfig::TAppConfig *effectiveConfig = nullptr;
-
-            // parse storage app config, if provided
-            std::optional<NKikimrConfig::TAppConfig> storageAppConfig;
-            ui64 storageYamlConfigVersion = 0;
-            std::optional<ui64> expectedStorageYamlConfigVersion;
-            if (PendingStorageYamlConfig && *PendingStorageYamlConfig) {
-                parseConfig(**PendingStorageYamlConfig, storageAppConfig.emplace(), storageYamlConfigVersion);
-                effectiveConfig = &storageAppConfig.value(); // use this configuration for storage config update
-                expectedStorageYamlConfigVersion.emplace(storageYamlConfigVersion + 1); // update expected version
-            }
-
-            // parse cluster YAML config, if provided, and calculate its version
-            std::optional<NKikimrConfig::TAppConfig> clusterAppConfig;
+            NKikimrConfig::TAppConfig appConfig;
             ui64 yamlConfigVersion = 0;
-            std::optional<TYamlConfig> yamlConfig;
-            if (PendingYamlConfig) {
-                parseConfig(*PendingYamlConfig, clusterAppConfig.emplace(), yamlConfigVersion);
-                if (!effectiveConfig && !Self.StorageYamlConfig) {
-                    effectiveConfig = &clusterAppConfig.value(); // use cluster config if we employ single-config mode
+            try {
+                auto json = NYaml::Yaml2Json(YAML::Load(*PendingYamlConfig), true);
+                NYaml::Parse(json, NYaml::GetJsonToProtoConfig(AllowUnknownFields), appConfig, true);
+                if (json.Has("metadata")) {
+                    if (auto& metadata = json["metadata"]; metadata.Has("version")) {
+                        yamlConfigVersion = metadata["version"].GetUIntegerRobust();
+                    }
                 }
-                yamlConfig.emplace(std::move(*PendingYamlConfig), yamlConfigVersion, record.GetYAML());
+            } catch (const std::exception& ex) {
+                throw TExError(TStringBuilder() << "failed to parse YAML config: " << ex.what() << "\n" << *PendingYamlConfig);
             }
 
-            // check if we are changing StorageConfig here
-            std::optional<NKikimrBlobStorage::TStorageConfig> storageConfig;
-            if (effectiveConfig) {
-                TString temp;
-                if (!NKikimr::NStorage::DeriveStorageConfig(*effectiveConfig, &storageConfig.emplace(), &temp)) {
-                    throw TExError(TStringBuilder() << "failed to derive AppConfig to StorageConfig: " << temp);
-                } else if (auto errorReason = NKikimr::NStorage::ValidateConfig(*storageConfig)) {
-                    throw TExError(TStringBuilder() << "failed to validate derived StorageConfig: " << *errorReason);
-                }
+            NKikimrBlobStorage::TStorageConfig storageConfig;
+            TString temp;
+            if (!NKikimr::NStorage::DeriveStorageConfig(appConfig, &storageConfig, &temp)) {
+                throw TExError(TStringBuilder() << "failed to derive AppConfig to StorageConfig: " << temp);
+            } else if (auto errorReason = NKikimr::NStorage::ValidateConfig(storageConfig)) {
+                throw TExError(TStringBuilder() << "failed to validate derived StorageConfig: " << *errorReason);
+            } else if (auto error = Self.ValidateStoragePoolPileOverrides(storageConfig)) {
+                throw TExError(*error);
             }
 
-            PendingCommitState.emplace();
-            PendingCommitState->YamlConfig = std::move(yamlConfig);
-            if (storageConfig) {
-                if (auto error = Self.ValidateStoragePoolPileOverrides(*storageConfig)) {
-                    throw TExError(*error);
-                }
-            }
-            PendingCommitState->StorageConfig = std::move(storageConfig);
-            PendingCommitState->ExpectedStorageYamlConfigVersion = expectedStorageYamlConfigVersion;
+            PendingCommitState.emplace(TYamlConfig(std::move(*PendingYamlConfig), yamlConfigVersion, record.GetYAML()),
+                std::move(storageConfig));
 
             const ui64 cookie = Self.NextValidationCookie++;
             Self.PendingValidationRequests.emplace(cookie, TConfigValidationInfo{
@@ -690,14 +556,9 @@ namespace NKikimr::NBsController {
                 .Source = TConfigValidationInfo::ESource::ConsoleInteraction,
             });
 
-            if (PendingCommitState->StorageConfig) {
-                auto tempHostRecords = std::make_shared<THostRecordMap::element_type>(*PendingCommitState->StorageConfig);
-                if (auto req = Self.BuildConfigRequestFromStorageConfig(*PendingCommitState->StorageConfig, tempHostRecords, true)) {
-                    Self.Send(Self.SelfId(), req.release(), 0, cookie);
-                } else {
-                    Self.PendingValidationRequests.erase(cookie);
-                    ProcessDryRunResponse(true);
-                }
+            auto tempHostRecords = std::make_shared<THostRecordMap::element_type>(PendingCommitState->StorageConfig);
+            if (auto req = Self.BuildConfigRequestFromStorageConfig(PendingCommitState->StorageConfig, tempHostRecords, true)) {
+                Self.Send(Self.SelfId(), req.release(), 0, cookie);
             } else {
                 Self.PendingValidationRequests.erase(cookie);
                 ProcessDryRunResponse(true);
@@ -760,7 +621,6 @@ namespace NKikimr::NBsController {
         ClientId = {};
         ++ExpectedValidationTimeoutCookie; // spoil validation cookie as incoming GRPC request has expired
         PendingYamlConfig.reset();
-        PendingStorageYamlConfig.reset();
         ExpectedYamlConfigVersion.reset();
         PendingReplaceRequest.Reset();
     }

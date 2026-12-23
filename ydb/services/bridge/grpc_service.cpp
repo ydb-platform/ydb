@@ -39,6 +39,7 @@ void TBridgeGRpcService::SetupIncomingRequests(NYdbGrpc::TLoggerPtr logger) {
     SETUP_BRIDGE_METHOD(ListGroupSynchronization, DoListGroupSynchronization, RLMODE(Rps), BRIDGE_LISTGROUPSYNCHRONIZATION, TAuditMode::NonModifying());
     SETUP_BRIDGE_METHOD(UpdateClusterState, DoUpdateClusterState, RLMODE(Rps), BRIDGE_UPDATECLUSTERSTATE, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin));
     SETUP_BRIDGE_METHOD(ConvertToBridge, DoConvertToBridge, RLMODE(Rps), BRIDGE_CONVERTTOBRIDGE, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin));
+    SETUP_BRIDGE_METHOD(SetBackupCredentials, DoSetBackupCredentials, RLMODE(Rps), BRIDGE_SETBACKUPCREDENTIALS, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin));
     SETUP_BRIDGE_METHOD(AddPile, DoAddPile, RLMODE(Rps), BRIDGE_ADDPILE, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin));
     SETUP_BRIDGE_METHOD(RemovePile, DoRemovePile, RLMODE(Rps), BRIDGE_REMOVEPILE, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin));
     SETUP_BRIDGE_METHOD(SetDatabaseBridgeMode, DoSetDatabaseBridgeMode, RLMODE(Rps), BRIDGE_SETDATABASEBRIDGEMODE, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin));

@@ -106,7 +106,7 @@ TCommandLine::TCommandLine(bool ddisk)
     opts.AddLongOption("disable-file-lock", "disable file locking before test").NoArgument().DefaultValue("0");
     opts.AddLongOption("disable-pdisk-encryption", "disable PDisk data encryption").StoreTrue(&DisablePDiskDataEncryption);
     opts.AddLongOption("disable-ddisk-checksums",
-            "disable DDisk and Persistent Buffer checksums (use on both client and server)")
+            "disable DDisk payload and integrity checksums (use on both client and server)")
         .StoreTrue(&DisableDDiskChecksums);
     opts.AddLongOption("ddisk-checksums-cache-size",
             "DDisk checksum cache size per DDisk in MiB (default 64; 0 disables caching; set on server for client/server tests)")

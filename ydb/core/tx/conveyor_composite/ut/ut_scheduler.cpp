@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/runtime/scheduler/service/service.h>
 #include <ydb/core/kqp/runtime/scheduler/tree/dynamic.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/runtime/scheduler/tree/snapshot.h>
@@ -152,7 +153,7 @@ namespace NKikimr::NConveyorComposite {
                 .AttemptBonus = TDuration::Zero(),
                 .MaxRandomDelay = TDuration::MicroSeconds(1),
             });
-            auto counters = MakeIntrusive<NKqp::TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>());
+            auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
             auto root = std::make_shared<NHdrf::NDynamic::TRoot>(counters);
             auto database = std::make_shared<NHdrf::NDynamic::TDatabase>("database");
             auto pool = std::make_shared<NHdrf::NDynamic::TPool>("pool", counters);
@@ -160,7 +161,7 @@ namespace NKikimr::NConveyorComposite {
             root->AddDatabase(database);
             database->AddPool(pool);
             pool->AddQuery(query);
-            auto snapshot = std::make_shared<NHdrf::NSnapshot::TQuery>(identity.QueryId, query);
+            auto snapshot = std::make_shared<NHdrf::NSnapshot::TQuery>(query);
             // Model an already-demanding query: a zero assigned share must throttle, not bootstrap.
             snapshot->CpuMaxDemand = Max<ui64>(fairShare, 1);
             snapshot->CpuFairShare = fairShare;
@@ -206,8 +207,9 @@ namespace NKikimr::NConveyorComposite {
             TIntrusivePtr<NMonitoring::TDynamicCounters> Counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
 
             explicit TSchedulerRuntimeFixture(const NKikimrConfig::TCompositeConveyorConfig& proto,
-                                              std::optional<bool> enableScheduling = true) {
+                std::optional<bool> enableScheduling = std::nullopt) {
                 Runtime.Initialize(NKikimr::TAppPrepare().Unwrap());
+                SetLocalSchedulerEnabled(true);
                 if (enableScheduling) {
                     Runtime.GetAppData().FeatureFlags.SetEnableCompositeConveyorScheduling(*enableScheduling);
                 }
@@ -274,7 +276,7 @@ namespace NKikimr::NConveyorComposite {
                 auto& scheduler = Runtime.GetAppData().KqpComputeScheduler;
                 if (!scheduler) {
                     scheduler = std::make_shared<NKqp::NScheduler::TComputeScheduler>(
-                        MakeIntrusive<NKqp::TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>()), NKqp::NScheduler::TOptions{});
+                        MakeIntrusive<NMonitoring::TDynamicCounters>(), NKqp::NScheduler::TOptions{});
                 }
                 scheduler->ToggleEnabled(enabled);
             }
@@ -910,7 +912,7 @@ namespace NKikimr::NConveyorComposite {
         }
 
         /* Scenario:
-            - An unset/false feature flag or disabled local scheduler routes credentialed processes to service.
+            - A disabled feature flag or local scheduler routes credentialed processes to service.
             - Processes share service identity, but preserve their scopes, queues and accounting.
             - Late accounting and subsequent registrations preserve service; the empty managed pool still updates NoTasks.
          */
@@ -919,7 +921,7 @@ namespace NKikimr::NConveyorComposite {
                 auto proto = BuildConfig({1}, {{{ESpecialTaskCategory::Scan, 1}, {ESpecialTaskCategory::Insert, 1}}});
                 proto.MutableWorkerPools(0)->SetSchedulingMode(NConfig::TProtoWorkerPool::NonSchedulable);
                 TSchedulerRuntimeFixture fixture(proto, flag);
-                fixture.SetLocalSchedulerEnabled(!flag.value_or(false));
+                fixture.SetLocalSchedulerEnabled(!flag.value_or(true));
                 const auto noTasks = fixture.FindNoTasks("WP::DEFAULT_SCHEDULABLE", ESpecialTaskCategory::Scan);
                 ui64 batches = 0;
                 auto routing = fixture.Runtime.AddObserver<TEvInternal::TEvTaskProcessedResult>([&](auto& ev) {
@@ -1222,7 +1224,7 @@ namespace NKikimr::NConveyorComposite {
             TSchedulerRuntimeFixture fixture(proto);
             const auto identity = MakeIdentity(1);
 
-            auto counters = MakeIntrusive<NKqp::TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>());
+            auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
             NKqp::NScheduler::TOptions options{
                 .DelayParams = {
                     .MaxDelay = TDuration::MilliSeconds(10),

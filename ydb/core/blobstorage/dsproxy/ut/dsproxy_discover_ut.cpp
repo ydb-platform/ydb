@@ -16,6 +16,12 @@ namespace NDSProxyDiscoverTest {
 
 Y_UNIT_TEST_SUITE(TDSProxyDiscover) {
 
+void SendDiscover(TTestBasicRuntime& runtime, const TDSProxyEnv& env, const TTestState& state, ui64 tabletId) {
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+        NActors::NewEvent<TEvBlobStorage::TEvDiscover>(
+            tabletId, 1, true, false, TInstant::Max(), 0, true)), 0, true);
+}
+
 void CheckMirror3of4PendingPages(NKikimrProto::EReplyStatus firstPageStatus, bool trailingFailures = true) {
     TBlobStorageGroupType type(TErasureType::ErasureMirror3of4);
     TTestBasicRuntime runtime;
@@ -37,9 +43,7 @@ void CheckMirror3of4PendingPages(NKikimrProto::EReplyStatus firstPageStatus, boo
     }
     group.GetVDiskInSubgroup(fragmentId, 4).SetError(NKikimrProto::ERROR);
 
-    auto discover = std::make_unique<TEvBlobStorage::TEvDiscover>(
-        tabletId, 1, true, false, TInstant::Max(), 0, true);
-    runtime.Send(new IEventHandle(env.RealProxyActorId, testState.EdgeActor, discover.release()), 0, true);
+    SendDiscover(runtime, env, testState, tabletId);
 
     // Model abandoned MinLatency puts: only metadata on three disks survived.
     // Each disk has exactly one full page of unrecoverable remnants. The other
@@ -161,9 +165,7 @@ void CheckOtherErasurePendingPages(TErasureType::EErasureSpecies erasure,
     if (mirror) {
         group.GetVDiskInSubgroup(anchor, 4).SetError(NKikimrProto::ERROR);
     }
-    auto discover = std::make_unique<TEvBlobStorage::TEvDiscover>(
-        tabletId, 1, true, false, TInstant::Max(), 0, true);
-    runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor, discover.release()), 0, true);
+    SendDiscover(runtime, env, state, tabletId);
     TVector<TEvBlobStorage::TEvVGet::TPtr> initial;
     for (ui32 i = 0; i < env.Info->GetTotalVDisksNum(); ++i) {
         initial.push_back(state.GrabEventPtr<TEvBlobStorage::TEvVGet>());
@@ -259,9 +261,7 @@ Y_UNIT_TEST(Block42Success) {
     groupMock.Put(blobId1, testState.BlobData);
     groupMock.Put(blobId2, testState.BlobData);
 
-    auto discover = std::make_unique<TEvBlobStorage::TEvDiscover>(
-        tabletId, 1, true, false, TInstant::Max(), 0, true);
-    runtime.Send(new IEventHandle(env.RealProxyActorId, testState.EdgeActor, discover.release()), 0, true);
+    SendDiscover(runtime, env, testState, tabletId);
 
     testState.HandleVGetsWithMock(8); // range queries
     testState.HandleVGetsWithMock(8); // get the blob
@@ -288,9 +288,7 @@ Y_UNIT_TEST(Block42SuccessLastBlobMissingParts) {
     THashSet<ui32> selectedParts{3, 4, 5, 6};
     groupMock.Put(blobId2, testState.BlobData, 0, &selectedParts);
 
-    auto discover = std::make_unique<TEvBlobStorage::TEvDiscover>(
-        tabletId, 1, true, false, TInstant::Max(), 0, true);
-    runtime.Send(new IEventHandle(env.RealProxyActorId, testState.EdgeActor, discover.release()), 0, true);
+    SendDiscover(runtime, env, testState, tabletId);
 
     testState.HandleVGetsWithMock(8);
     testState.HandleVGetsWithMock(8);
@@ -318,9 +316,7 @@ Y_UNIT_TEST(Block42SuccessLastBlobNotFullyWritten) {
     THashSet<ui32> selectedParts{1, 2, 3};
     groupMock.Put(blobId2, testState.BlobData, 0, &selectedParts);
 
-    auto discover = std::make_unique<TEvBlobStorage::TEvDiscover>(
-        tabletId, 1, true, false, TInstant::Max(), 0, true);
-    runtime.Send(new IEventHandle(env.RealProxyActorId, testState.EdgeActor, discover.release()), 0, true);
+    SendDiscover(runtime, env, testState, tabletId);
 
     testState.HandleVGetsWithMock(8);
     testState.HandleVGetsWithMock(8);
@@ -347,9 +343,7 @@ Y_UNIT_TEST(Block42ErrorWhenBlobIsLostAfterDiscover) {
     THashSet<ui32> selectedParts{1, 2, 3, 4};
     groupMock.Put(blobId2, testState.BlobData, 0, &selectedParts);
 
-    auto discover = std::make_unique<TEvBlobStorage::TEvDiscover>(
-        tabletId, 1, true, false, TInstant::Max(), 0, true);
-    runtime.Send(new IEventHandle(env.RealProxyActorId, testState.EdgeActor, discover.release()), 0, true);
+    SendDiscover(runtime, env, testState, tabletId);
 
     testState.HandleVGetsWithMock(8);
     testState.GroupMock.SetError(TVDiskID(0, 1, 0, 2, 0), NKikimrProto::ERROR);
@@ -425,9 +419,9 @@ void CheckMirror3dcSurvivingDiscovery(const TMirror3dcGroupState& states,
                 return TTestActorRuntime::EEventAction::PROCESS;
         }
     });
-    std::unique_ptr<TEvBlobStorage::TEvDiscover> discover = std::make_unique<TEvBlobStorage::TEvDiscover>(
+    std::unique_ptr<TEvBlobStorage::TEvDiscover> discover = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscover>(
         tabletId, 1, readBody, true, TInstant::Max(), 0, true);
-    runtime.Send(new IEventHandle(env.RealProxyActorId, testState.EdgeActor, discover.release()), 0, true);
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, testState.EdgeActor, discover.release()), 0, true);
     const TEvBlobStorage::TEvDiscoverResult::TPtr result = testState.GrabEventPtr<TEvBlobStorage::TEvDiscoverResult>();
     const bool allFailed = std::all_of(states.FailRealmStates.begin(), states.FailRealmStates.end(), [](EMirror3dcFailRealmState state) { return state == TDataCenterState::EXCLUDED; });
     const NKikimrProto::EReplyStatus expected = allFailed ? NKikimrProto::ERROR
@@ -474,9 +468,7 @@ Y_UNIT_TEST(Mirror3dcSuccess) {
     groupMock.Put(blobId1, testState.BlobData);
     groupMock.Put(blobId2, testState.BlobData);
 
-    auto discover = std::make_unique<TEvBlobStorage::TEvDiscover>(
-        tabletId, 1, true, false, TInstant::Max(), 0, true);
-    runtime.Send(new IEventHandle(env.RealProxyActorId, testState.EdgeActor, discover.release()), 0, true);
+    SendDiscover(runtime, env, testState, tabletId);
 
     testState.HandleVGetsWithMock(9);
     testState.HandleVGetsWithMock(9);
@@ -504,9 +496,7 @@ Y_UNIT_TEST(Mirror3dcSkipsNewerCandidateBelowEnsuredLayout) {
     THashSet<ui32> selectedParts{1};
     groupMock.Put(blobId2, testState.BlobData, 0, &selectedParts);
 
-    auto discover = std::make_unique<TEvBlobStorage::TEvDiscover>(
-        tabletId, 1, true, false, TInstant::Max(), 0, true);
-    runtime.Send(new IEventHandle(env.RealProxyActorId, testState.EdgeActor, discover.release()), 0, true);
+    SendDiscover(runtime, env, testState, tabletId);
 
     testState.HandleVGetsWithMock(9);
     testState.HandleVGetsWithMock(9);
@@ -529,8 +519,8 @@ Y_UNIT_TEST(Mirror3dcLeavingRealmCompletesEnsuredCandidate) {
     const TLogoBlobID id(123456, 1, 1, 0, state.BlobSize, 0);
     auto& group = state.GetGroupMock();
     group.Put(id, state.BlobData); // 1+1+1 satisfies E for a blob written before the exclusion.
-    auto request = std::make_unique<TEvBlobStorage::TEvDiscover>(id.TabletID(), 1, true, false, TInstant::Max(), 0, true);
-    runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor, request.release()), 0);
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+        NActors::NewEvent<TEvBlobStorage::TEvDiscover>(id.TabletID(), 1, true, false, TInstant::Max(), 0, true)), 0);
     state.HandleVGetsWithMock(9);
     group.Wipe();
     for (;;) {
@@ -564,9 +554,7 @@ Y_UNIT_TEST(Mirror3dcErrorWhenBlobIsLostAfterDiscover) {
     groupMock.Put(blobId1, testState.BlobData);
     groupMock.Put(blobId2, testState.BlobData);
 
-    auto discover = std::make_unique<TEvBlobStorage::TEvDiscover>(
-        tabletId, 1, true, false, TInstant::Max(), 0, true);
-    runtime.Send(new IEventHandle(env.RealProxyActorId, testState.EdgeActor, discover.release()), 0, true);
+    SendDiscover(runtime, env, testState, tabletId);
 
     testState.HandleVGetsWithMock(9);
     testState.GroupMock.SetError(TVDiskID(0, 1, 0, 0, 0), NKikimrProto::ERROR);

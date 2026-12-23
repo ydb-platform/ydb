@@ -42,7 +42,7 @@ struct TGatewayFixture: public NUnitTest::TBaseFixture {
         };
     }
 
-    std::shared_ptr<IQueryClassifier> TryCreateQueryClassifier(const TString& databaseId) {
+    IQueryClassifierPtr TryCreateQueryClassifier(const TString& databaseId) {
         return Runtime.RunCall([databaseId] {
             return AppData()->WorkloadManagerGateway->TryCreateQueryClassifier(databaseId, MakeContext());
         });

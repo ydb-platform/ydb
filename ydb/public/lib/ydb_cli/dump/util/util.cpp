@@ -7,11 +7,20 @@
 
 #include <re2/re2.h>
 
+#include <util/generic/algorithm.h>
+#include <util/string/split.h>
+
 namespace NYdb::NDump {
 
 using namespace NScheme;
 using namespace NTable;
 using namespace NCms;
+
+bool HasParentPathComponent(TStringBuf path) {
+    return AnyOf(StringSplitter(path).Split('/'), [](TStringBuf part) {
+        return part == "..";
+    });
+}
 
 TStatus DescribeTable(TTableClient& tableClient, const TString& path, TMaybe<TTableDescription>& out) {
     auto func = [&path, &out](TSession session) {

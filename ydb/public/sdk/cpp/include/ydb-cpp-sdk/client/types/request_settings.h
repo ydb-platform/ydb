@@ -8,6 +8,7 @@
 
 #include <util/datetime/base.h>
 
+#include <map>
 #include <vector>
 #include <utility>
 #include <string>
@@ -62,6 +63,14 @@ struct TOperationRequestSettings : public TSimpleRequestSettings<TDerived> {
     FLUENT_SETTING(TDuration, ForgetAfter);
     FLUENT_SETTING_DEFAULT(bool, UseClientTimeoutForOperation, true);
     FLUENT_SETTING_DEFAULT(bool, ReportCostInfo, false);
+    // Operation labels; the server deduplicates long-running operations by the "uid" label.
+    using TLabels = std::map<std::string, std::string>;
+    FLUENT_SETTING(TLabels, Labels);
+
+    TSelf& AddLabel(const std::string& key, const std::string& value) {
+        Labels_[key] = value;
+        return static_cast<TSelf&>(*this);
+    }
 
     TOperationRequestSettings() = default;
 
@@ -73,6 +82,7 @@ struct TOperationRequestSettings : public TSimpleRequestSettings<TDerived> {
         , ForgetAfter_(other.ForgetAfter_)
         , UseClientTimeoutForOperation_(other.UseClientTimeoutForOperation_)
         , ReportCostInfo_(other.ReportCostInfo_)
+        , Labels_(other.Labels_)
     {}
 
     TSelf& CancelAfterWithTimeout(const TDuration& cancelAfter, const TDuration& operationTimeout) {

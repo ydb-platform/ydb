@@ -2,7 +2,7 @@ import os
 import yaml
 
 from ydb.tools.ydbd_slice import cluster_description
-from ydb.tools.ydbd_slice import config_yaml
+from ydb.tools.cfg import config_yaml
 import copy
 from ydb.tools.cfg.utils import write_to_file
 

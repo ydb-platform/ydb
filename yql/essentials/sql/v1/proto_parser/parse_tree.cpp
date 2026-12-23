@@ -1,5 +1,7 @@
 #include "parse_tree.h"
 
+#include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
+
 #include <yql/essentials/utils/yql_panic.h>
 
 #include <util/generic/vector.h>
@@ -35,7 +37,7 @@ TVector<const TRule_sql_stmt_core*> Statements(const TRule_sql_query& rule) {
 bool IsEmptyQuery(google::protobuf::Message* message) {
     YQL_ENSURE(message);
 
-    auto ast = static_cast<const TSQLv1ParserAST&>(*message);
+    const auto& ast = static_cast<const TSQLv1ParserAST&>(*message);
     const auto& sqlQuery = ast.GetRule_sql_query();
 
     return sqlQuery.GetAltCase() == NSQLv1Generated::TRule_sql_query::kAltSqlQuery1 &&

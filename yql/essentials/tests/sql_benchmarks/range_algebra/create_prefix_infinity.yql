@@ -1,0 +1,5 @@
+SELECT
+    YQL::RangeCreate(ranges) AS value
+FROM
+    Input
+;

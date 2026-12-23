@@ -9,6 +9,7 @@
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/protos/msgbus_kv.pb.h>
 
+#include <util/generic/hash_set.h>
 
 const bool ENABLE_DETAILED_PQ_LOG = false;
 const bool ENABLE_DETAILED_KV_LOG = false;
@@ -532,7 +533,7 @@ struct TPQCmdReadSettings : public TPQCmdSettingsBase {
     ui64 DirectReadId = 0;
     i64 LastOffset = 0;
     TActorId Pipe;
-    bool CanReadBatches = false;
+    THashSet<i32> SupportedBatchCodecs;
 
     ui64* SizeLag = nullptr;
 

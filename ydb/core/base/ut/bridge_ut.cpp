@@ -397,6 +397,35 @@ Y_UNIT_TEST_SUITE(BridgePileRegistry) {
         UNIT_ASSERT_EQUAL(NBridge::ResolvePileId(two, std::nullopt), TBridgePileId::FromPileIndex(0));
     }
 
+    Y_UNIT_TEST(ResolveStartupPileIndex) {
+        const auto single = MakeBridgeConfig({"a"});
+        const auto multi = MakeBridgeConfig({"b", "a"}); // the original pile isn't the first one in the config
+        auto resolve = [](const auto& config, const std::optional<TString>& name, bool isDynamicNode) {
+            return NBridge::ResolveStartupPileIndex(config, name, isDynamicNode);
+        };
+
+        // static node may omit pile name only in single-pile config
+        UNIT_ASSERT(resolve(single, std::nullopt, false) == std::optional<size_t>(0));
+        UNIT_ASSERT(!resolve(multi, std::nullopt, false));
+
+        // dynamic node without pile name takes the slot of the original pile of the converted cluster, which it keeps
+        // after other piles are added
+        const auto registry = NBridge::AssignPileIds(NBridge::MakeImpliedPileRegistry(single), multi);
+        UNIT_ASSERT_VALUES_EQUAL(Slots(registry), "a b");
+        for (const auto *config : {&single, &multi}) {
+            const auto index = resolve(*config, std::nullopt, true);
+            UNIT_ASSERT(index);
+            UNIT_ASSERT_EQUAL(TBridgePileId::FromPileIndex(*index), NBridge::ResolvePileId(registry, std::nullopt));
+        }
+
+        // named node resolves its pile against the config, whatever its kind
+        for (bool isDynamicNode : {false, true}) {
+            UNIT_ASSERT(resolve(multi, "a", isDynamicNode) == std::optional<size_t>(1));
+            UNIT_ASSERT(!resolve(multi, "c", isDynamicNode));
+        }
+        UNIT_ASSERT(!resolve(NKikimrConfig::TBridgeConfig(), std::nullopt, true));
+    }
+
     Y_UNIT_TEST(BridgeInfoResolvePile) {
         TBridgeInfo info;
         info.Piles.push_back(TBridgeInfo::TPile{.BridgePileId = TBridgePileId::FromPileIndex(0), .Name = "a"});

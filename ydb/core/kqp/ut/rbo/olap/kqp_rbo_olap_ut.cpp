@@ -11,6 +11,7 @@
 #include <ydb/core/tx/datashard/datashard_ut_common_kqp.h>
 #include <ydb/core/tx/columnshard/defs.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
+#include <ydb/core/tx/columnshard/test_helper/controllers.h>
 #include <ydb/core/wrappers/fake_storage.h>
 #include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
@@ -46,6 +47,89 @@ using namespace NYdb;
 using namespace NYdb::NTable;
 
 Y_UNIT_TEST_SUITE(KqpRboOlap) {
+
+    Y_UNIT_TEST(SimpleQueryOlapStats) {
+        auto settings = TKikimrSettings()
+            .SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        TKikimrRunner kikimr(settings);
+
+        TLocalHelper(kikimr).CreateTestOlapTable();
+
+        WriteTestData(kikimr, "/Root/olapStore/olapTable", 0, 1000000, 2);
+
+        auto client = kikimr.GetTableClient();
+
+        {
+            TStreamExecScanQuerySettings settings;
+            settings.CollectQueryStats(ECollectQueryStatsMode::Full);
+            auto it = client.StreamExecuteScanQuery(R"(
+                --!syntax_v1
+                SELECT `resource_id`, `timestamp`
+                FROM `/Root/olapStore/olapTable`
+                ORDER BY `resource_id`, `timestamp`
+            )", settings).GetValueSync();
+
+            UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
+            NJson::TJsonValue jsonStat;
+            CollectRows(it, &jsonStat);
+            UNIT_ASSERT(!jsonStat.IsNull());
+            const TString plan = jsonStat.GetStringRobust();
+            Cerr << plan << Endl;
+            UNIT_ASSERT(plan.find("NodesScanShards") == TString::npos);
+        }
+
+        {
+            TStreamExecScanQuerySettings settings;
+            settings.CollectQueryStats(ECollectQueryStatsMode::Profile);
+            auto it = client.StreamExecuteScanQuery(R"(
+                --!syntax_v1
+                SELECT `resource_id`, `timestamp`
+                FROM `/Root/olapStore/olapTable`
+                ORDER BY `resource_id`, `timestamp`
+            )", settings).GetValueSync();
+            NJson::TJsonValue jsonStat;
+            UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
+            CollectRows(it, &jsonStat);
+            const TString plan = jsonStat.GetStringRobust();
+            Cerr << plan << Endl;
+            UNIT_ASSERT(plan.find("NodesScanShards") != TString::npos);
+        }
+    }
+
+    Y_UNIT_TEST(StatsSysViewOrderByPKWithLimit) {
+        constexpr ui64 portionsCount = 3;
+        constexpr ui64 limit = 3;
+        auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NOlap::TWaitCompactionController>();
+        csController->DisableBackground(NYDBTest::ICSController::EBackground::Compaction);
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        TKikimrRunner kikimr(settings);
+        TLocalHelper(kikimr).CreateTestOlapTable("olapTable", "olapStore", 1, 1);
+        for (ui64 i = 0; i < portionsCount; ++i) {
+            WriteTestData(kikimr, "/Root/olapStore/olapTable", 0, 1000000 + i * 10000, 1000);
+        }
+
+        auto tableClient = kikimr.GetTableClient();
+        const TString sysViewPath = "/Root/olapStore/olapTable/.sys/primary_index_stats";
+        UNIT_ASSERT_VALUES_EQUAL(ExecuteScanQuery(tableClient, "SELECT DISTINCT PortionId FROM `" + sysViewPath + "`").size(), portionsCount);
+        NYdb::NTable::TStreamExecScanQuerySettings scanSettings;
+        scanSettings.CollectQueryStats(NYdb::NTable::ECollectQueryStatsMode::Full);
+        for (const TStringBuf direction : {"ASC"sv, "DESC"sv}) {
+            const TString query = TStringBuilder()
+                << "SELECT PathId, TabletId, PortionId FROM `" << sysViewPath << "` ORDER BY PathId " << direction
+                << ", TabletId " << direction << ", PortionId " << direction << " LIMIT " << limit;
+            auto stream = tableClient.StreamExecuteScanQuery(query, scanSettings).GetValueSync();
+            UNIT_ASSERT_C(stream.IsSuccess(), stream.GetIssues().ToString());
+            const auto result = CollectStreamResult(stream);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.RowsCount, limit, direction);
+            UNIT_ASSERT(result.QueryStats);
+            // Count rows entering KQP, before its own TopSort and LIMIT can hide a missing pushdown.
+            AssertTableStats(*result.QueryStats, sysViewPath, {.ExpectedReads = limit});
+        }
+    }
 
     Y_UNIT_TEST_TWIN(ExplainSharedStageOnce, Analyze) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
@@ -5151,6 +5235,83 @@ Y_UNIT_TEST_SUITE(KqpRboOlapAggregations) {
             CompareYson(rows, getRows(query));
             CompareYson(rows, getRows(aggregates + query));
         }
+    }
+
+    Y_UNIT_TEST_TWIN(AggregationUuidPushdown, NewRbo) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto client = kikimr.GetTableClient();
+        auto session = client.CreateSession().GetValueSync().GetSession();
+        const auto created = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/uuids` (
+                id Uint64 NOT NULL,
+                g Uint64 NOT NULL,
+                u Uuid,
+                required_u Uuid NOT NULL,
+                PRIMARY KEY (id)
+            ) PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )").GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+
+        const TUuidValue first("11111111-1111-1111-1111-111111111111");
+        const TUuidValue second("22222222-2222-2222-2222-222222222222");
+        TValueBuilder rows;
+        rows.BeginList();
+        for (ui64 id = 0; id < 6; ++id) {
+            rows.AddListItem().BeginStruct()
+                .AddMember("id").Uint64(id)
+                .AddMember("g").Uint64(id < 3 ? 0 : id == 3 ? 1 : 2)
+                .AddMember("required_u").Uuid(id == 0 ? first : second)
+                .AddMember("u");
+            if (id == 2 || id == 3) {
+                rows.EmptyOptional(EPrimitiveType::Uuid);
+            } else {
+                rows.BeginOptional().Uuid(id == 0 ? first : second).EndOptional();
+            }
+            rows.EndStruct();
+        }
+        const auto written = client.BulkUpsert("/Root/uuids", rows.EndList().Build()).GetValueSync();
+        UNIT_ASSERT_C(written.IsSuccess(), written.GetIssues().ToString());
+
+        const auto run = [&](const TString& query) {
+            auto stream = client.StreamExecuteScanQuery(query,
+                TStreamExecScanQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Full)).GetValueSync();
+            UNIT_ASSERT_C(stream.IsSuccess(), query << ": " << stream.GetIssues().ToString());
+            return CollectStreamResult(stream);
+        };
+        const auto check = [&](const TString& query, bool expectPushdown) {
+            const auto expected = run(R"(PRAGMA Kikimr.OptEnableOlapPushdownAggregate = "false"; )" + query);
+            const auto actual = run(R"(PRAGMA Kikimr.OptEnableOlapPushdownAggregate = "true"; )" + query);
+            CompareYson(expected.ResultSetYson, actual.ResultSetYson);
+            UNIT_ASSERT(actual.QueryStats);
+            const auto& ast = actual.QueryStats->Getquery_ast();
+            UNIT_ASSERT_C(!ast.empty(), query);
+            UNIT_ASSERT_VALUES_EQUAL_C(ast.find("TKqpOlapAgg") != std::string::npos, expectPushdown,
+                                       query << ", AST: " << ast);
+        };
+
+        // Check each unsupported aggregate separately, including when mixed with a supported COUNT.
+        for (const TString column : {"u", "required_u"}) {
+            for (const TString function : {"MIN", "MAX"}) {
+                const TString value = function + "(" + column + ")";
+                check("SELECT g, COUNT(u), " + value + " FROM `/Root/uuids` GROUP BY g ORDER BY g", false);
+                for (const TString suffix : {"", " WHERE g = 1", " WHERE g = 100"}) {
+                    check("SELECT COUNT(u), " + value + " FROM `/Root/uuids`" + suffix, false);
+                }
+            }
+            // SOME is deterministic here: each group has only identical values or only NULLs.
+            check("SELECT g, SOME(" + column + ") FROM `/Root/uuids` WHERE g > 0 GROUP BY g ORDER BY g", false);
+            for (const TString suffix : {" WHERE g = 1", " WHERE g = 2", " WHERE g = 100"}) {
+                check("SELECT SOME(" + column + ") FROM `/Root/uuids`" + suffix, false);
+            }
+        }
+        check("SELECT g, COUNT(u), MIN(u), MAX(u) FROM `/Root/uuids` GROUP BY g ORDER BY g", false);
+
+        // Counting Uuid values is supported by column shards and must still be pushed down.
+        check("SELECT g, COUNT(u), COUNT(required_u), COUNT(*) FROM `/Root/uuids` GROUP BY g ORDER BY g", true);
+        check("SELECT COUNT(u), COUNT(required_u), COUNT(*) FROM `/Root/uuids`", true);
     }
 
     // With keys, column shards return the sum of a Float column as Double, while the plan reads it as Float: with debug

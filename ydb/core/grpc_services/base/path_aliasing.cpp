@@ -27,7 +27,7 @@ namespace NKikimr::NGRpcService {
         PathNormalizer_ = std::move(normalizer);
     }
 
-    TString IRequestCtxBaseMtSafe::NormalizePath(TStringBuf path, TStringBuf base) const {
+    TString IRequestCtxBaseMtSafe::NormalizePath(TStringBuf path, TStringBuf base, TString* logicalPath) const {
         TString resolved(path);
         const auto* appData = HasAppData() ? AppData() : nullptr;
         if (appData && appData->FeatureFlags.GetEnableRelativePaths() && !path.empty() && !path.StartsWith('/')) {
@@ -47,6 +47,9 @@ namespace NKikimr::NGRpcService {
                 resolved = (resolved.StartsWith('/') ? "/" : "") + JoinPath(parts);
             }
         }
+        if (logicalPath) {
+            *logicalPath = resolved;
+        }
         return PathNormalizer_ ? PathNormalizer_->NormalizePath(resolved) : resolved;
     }
 
@@ -57,13 +60,18 @@ namespace NKikimr::NGRpcService {
             return;
         }
 
+        const TString method = GetRpcMethodName();
+        if (method == "Ydb.Discovery.V1.DiscoveryService/NodeRegistration") {
+            DisablePathNormalization();
+            return;
+        }
+
         auto database = GetDatabaseNameFromRequest();
         const auto* appData = HasAppData() ? AppData() : nullptr;
         const bool relativeDatabase = database && !database->empty() && !database->StartsWith('/')
             && appData && appData->FeatureFlags.GetEnableRelativePaths()
             && appData->DomainsInfo && appData->DomainsInfo->Domain;
 
-        const TString method = GetRpcMethodName();
         if (method.StartsWith("Ydb.PersQueue.V1.") ||
             method.StartsWith("Ydb.Cms.V1.CmsService/")) {
             DisablePathNormalization();

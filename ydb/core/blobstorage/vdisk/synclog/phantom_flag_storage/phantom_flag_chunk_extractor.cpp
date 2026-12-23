@@ -1,4 +1,5 @@
 #include "phantom_flag_chunk_extractor.h"
+#include "phantom_flag_read.h"
 #include "phantom_flags.h"
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -38,7 +39,7 @@ public:
     {}
 
     void Bootstrap() {
-        Send(SlCtx->PDiskCtx->PDiskId, new NPDisk::TEvChunkRead(
+        Send(SlCtx->PDiskCtx->PDiskId, NActors::NewEvent<NPDisk::TEvChunkRead>(
                 SlCtx->PDiskCtx->Dsk->Owner, SlCtx->PDiskCtx->Dsk->OwnerRound,
                 Chunk.ChunkIdx, /*offset=*/0, Chunk.UsedPagesNum * AppendBlockSize,
                 NPriRead::SyncLog, nullptr));
@@ -55,19 +56,17 @@ private:
         ++SlCtx->PhantomFlagStorageGroup.BuilderReadsFromDisk();
         SlCtx->PhantomFlagStorageGroup.BuilderReadsFromDiskBytes() += size;
 
-        const NPDisk::TEvChunkReadResult* msg = ev->Get();
-        if (msg->Status == NKikimrProto::OK) {
-            const TBufferWithGaps& readData = msg->Data;
-            for (ui32 pageIdx = 0; pageIdx < Chunk.UsedPagesNum; pageIdx++) {
-                const ui32 offset = pageIdx * AppendBlockSize;
-                if (readData.IsReadable(offset, AppendBlockSize)) {
-                    const TSyncLogPage* page =
-                            readData.DataPtr<const TSyncLogPage>(offset, AppendBlockSize);
-                    TSyncLogPageROIterator it(page);
-                    for (it.SeekToFirst(); it.Valid(); it.Next()) {
-                        ProcessRecord(it.Get());
-                    }
-                }
+        const auto* msg = ev->Get();
+        if (!CheckPhantomFlagRead(SlCtx->VCtx, *msg)) {
+            // Only a completed extraction may retire the source chunk.
+            return PassAway();
+        }
+        Y_ABORT_UNLESS(msg->ChunkIdx == Chunk.ChunkIdx && msg->Offset == 0 && msg->Data.Size() == size);
+        for (ui32 pageIdx = 0; pageIdx < Chunk.UsedPagesNum; pageIdx++) {
+            const ui32 offset = pageIdx * AppendBlockSize;
+            TSyncLogPageROIterator it(msg->Data.DataPtr<const TSyncLogPage>(offset, AppendBlockSize));
+            for (it.SeekToFirst(); it.Valid(); it.Next()) {
+                ProcessRecord(it.Get());
             }
         }
         Finish();
@@ -87,7 +86,7 @@ private:
     }
 
     void Finish() {
-        Send(ProcessorId, new TEvPhantomFlagExtractedFromChunk(Chunk.ChunkIdx, std::move(Flags)));
+        Send(ProcessorId, NActors::NewEvent<TEvPhantomFlagExtractedFromChunk>(Chunk.ChunkIdx, std::move(Flags)));
         PassAway();
     }
 

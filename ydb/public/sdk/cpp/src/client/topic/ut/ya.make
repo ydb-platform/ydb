@@ -15,8 +15,13 @@ ENDIF()
 FORK_SUBTESTS()
 
 PEERDIR(
+    contrib/libs/opentelemetry-cpp
+    library/cpp/testing/common
     ydb/library/persqueue
+    ydb/public/api/grpc
+    ydb/public/api/protos
     ydb/public/sdk/cpp/adapters/executor
+    ydb/public/sdk/cpp/plugins/metrics/otel
     ydb/public/sdk/cpp/src/client/topic/ut/ut_utils
     ydb/public/sdk/cpp/src/library/kafka
 )
@@ -33,15 +38,22 @@ SRCS(
     producer_retry_policy_ut.cpp
     read_session_accounting_ut.cpp
     read_session_credentials_ut.cpp
+    read_session_event_ut.cpp
     read_session_kafka_timestamps_ut.cpp
+    reader_buffer_metrics_integration_ut.cpp
+    reader_buffer_metrics_ut.cpp
+    reader_metrics_integration_ut.cpp
+    reader_metrics_ut.cpp
     reset_offset_ut.cpp
     topic_deferred_publish_ut.cpp
+    topic_metrics_integration_ut.cpp
     topic_path_ut.cpp
     topic_to_table_ut.cpp
     topic_tx_skip_conflict_ut.cpp
     write_session_connect_ut.cpp
     write_session_flush_ut.cpp
     write_session_size_ut.cpp
+    writer_metrics_ut.cpp
 )
 
 RESOURCE(

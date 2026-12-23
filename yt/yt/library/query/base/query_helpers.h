@@ -49,6 +49,8 @@ int CompareRowValuesCheckingNaN(const NTableClient::TUnversionedValue& lhs, cons
 
 ui64 GetEvaluatedColumnModulo(const TConstExpressionPtr& expr);
 
+std::vector<NTableClient::TLegacyOwningKey> ComputeUniformPivotKeys(const TTableSchema& schema, int tabletCount);
+
 template <class TIter>
 TIter MergeOverlappingRanges(TIter begin, TIter end)
 {

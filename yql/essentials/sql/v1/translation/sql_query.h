@@ -9,6 +9,8 @@ namespace NSQLTranslationV1 {
 
 using namespace NSQLv1Generated;
 
+bool NeedUseForAllStatements(const NSQLv1Generated::TRule_sql_stmt_core::AltCase& subquery);
+
 NYql::TProjectSettings FilterScopedProjectSettings(const NYql::TProjectSettings& settings);
 
 class TSqlQuery: public TSqlTranslation {
@@ -58,6 +60,7 @@ private:
     TMaybe<TNodePtr> PragmaStatement(const TRule_pragma_stmt& stmt);
     TMaybe<TNodePtr> ApplyPragma(const TString& prefix, const TString& pragma, const TString& normalizedPragma,
                                  TVector<TDeferredAtom>& values, bool pragmaValueDefault, bool allowTopLevelPragmas, bool hasLexicalScope, bool failOnUnknownPragma = true);
+    bool DeclareExternalParameters();
     bool ApplyProjectSettings(TVector<TNodePtr>& blocks);
     void AddStatementToBlocks(TVector<TNodePtr>& blocks, TNodePtr node);
     bool ParseTableStoreFeatures(std::map<TString, TDeferredAtom>& result, const TRule_alter_table_store_action& actions);
@@ -87,7 +90,12 @@ bool IsYqlSelectCompatiblePragma(TStringBuf prefix, TStringBuf pragma);
 
 bool AcceptsSqlProjectSetting(const NYql::TProjectSettings::TPragma& pragma);
 
-void EnumeratePragmas(std::function<void(std::string_view)> callback);
+struct TPragmaMeta {
+    ui32 MinValues;
+    ui32 MaxValues;
+};
+
+void EnumeratePragmas(std::function<void(std::string_view, TPragmaMeta)> callback);
 void EnumerateStmtContexts(std::function<void(std::string_view)> callback);
 
 } // namespace NSQLTranslationV1

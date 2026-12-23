@@ -1,7 +1,6 @@
 #include "phantom_flag_storage_state.h"
 #include "phantom_flag_storage_processor.h"
 
-#include <ydb/core/util/stlog.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogmsgreader.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_PHANTOM_FLAG_STORAGE
@@ -33,7 +32,7 @@ void TPhantomFlagStorageState::InitializePersistent(TPhantomFlagStorageData&& da
     if (!data.Chunks.empty()) {
         Active = true;
         Building = true;
-        TActivationContext::Send(new IEventHandle(ProcessorId, syncLogKeeperId, new TEvPhantomFlagStorageGetSnapshot));
+        TActivationContext::Send(IEventHandle::Create(ProcessorId, syncLogKeeperId, NActors::NewEvent<TEvPhantomFlagStorageGetSnapshot>()));
     }
 }
 
@@ -105,8 +104,8 @@ void TPhantomFlagStorageState::FinishInitialBuilding(TPhantomFlags&& flags, TPha
                     tabletId, channel, generation, step));
         }
         if (!items.empty()) {
-            TActivationContext::Send(new IEventHandle(ProcessorId, TActorId{},
-                    new TEvPhantomFlagStorageWriteItems(std::move(items))));
+            TActivationContext::Send(IEventHandle::Create(ProcessorId, TActorId{},
+                    NActors::NewEvent<TEvPhantomFlagStorageWriteItems>(std::move(items))));
         }
         Thresholds.Merge(std::move(thresholds));
     } else {
@@ -147,7 +146,7 @@ void TPhantomFlagStorageState::Deactivate() {
     Active = false;
     Building = false;
     if (Persistent) {
-        TActivationContext::Send(new IEventHandle(ProcessorId, TActorId{}, new TEvPhantomFlagStorageDrop));
+        TActivationContext::Send(IEventHandle::Create(ProcessorId, TActorId{}, NActors::NewEvent<TEvPhantomFlagStorageDrop>()));
     } else {
         StoredFlags.clear();
     }
@@ -160,12 +159,12 @@ void TPhantomFlagStorageState::RequestSnapshot(TEvPhantomFlagStorageGetSnapshot:
         YDB_LOG_DEBUG(VDISKP(SlCtx->VCtx, "Acquiring snapshot"),
             {"marker", "BSPFS05"},
             {"flagsCount", StoredFlags.size()});
-        auto res = std::make_unique<TEvPhantomFlagStorageGetSnapshotResult>(
+        auto res = NActors::MakeEventUnique<TEvPhantomFlagStorageGetSnapshotResult>(
                 TPhantomFlags(StoredFlags),
                 TPhantomFlagThresholds(Thresholds),
                 std::unordered_set<ui32>{},
                 /*eof=*/true);
-        TActivationContext::Send(new IEventHandle(ev->Sender, ev->Recipient, res.release()));
+        TActivationContext::Send(IEventHandle::Create(ev->Sender, ev->Recipient, res.release()));
     }
 }
 
@@ -284,7 +283,7 @@ void TPhantomFlagStorageState::UpdatePersistentData(std::optional<TPhantomFlagSt
 
 void TPhantomFlagStorageState::Terminate() {
     if (ProcessorId != TActorId{}) {
-        TActivationContext::Send(new IEventHandle(ProcessorId, TActorId{}, new TEvents::TEvPoisonPill));
+        TActivationContext::Send(IEventHandle::Create(ProcessorId, TActorId{}, new TEvents::TEvPoisonPill));
     }
 }
 

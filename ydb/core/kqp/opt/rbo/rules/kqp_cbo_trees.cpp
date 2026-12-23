@@ -374,6 +374,7 @@ std::shared_ptr<TJoinOptimizerNode> ConvertJoinTree(
         auto stats = BuildLeafOptimizerStatistics(leaf, lineage, typeCtx);
         auto relNode = std::make_shared<NOpt::TRBORelOptimizerNode>(
             TVector<TString>{leaf.RelationName}, stats, leaf.Op);
+        relNode->InputType = leaf.Op->GetTypeAnn();
         rels.push_back(relNode);
         leafNodeMap.insert({leaf.Edge, relNode});
     }

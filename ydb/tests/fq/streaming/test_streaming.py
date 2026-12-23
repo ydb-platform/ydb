@@ -5,6 +5,7 @@ import random
 import string
 import time
 from contextlib import ExitStack
+from datetime import datetime, timezone
 from typing import Callable
 
 import ydb
@@ -26,6 +27,89 @@ logger = logging.getLogger(__name__)
 
 
 class TestStreamingInYdb(StreamingTestBase):
+
+    @pytest.mark.parametrize("replace", [False, True], ids=["alter", "replace"])
+    @pytest.mark.parametrize(
+        "kikimr",
+        [{"enable_streaming_query_read_from": True, "enable_streaming_query_state_recompute": True}],
+        indirect=True,
+    )
+    def test_show_create_streaming_query_round_trip(
+        self, kikimr: Kikimr, entity_name: Callable[[str], str], replace: bool
+    ) -> None:
+        inp, out, topic_ydb_client = self.get_io_names(kikimr, name="show_create", local_topics=True, entity_name=entity_name)
+        name = f"{entity_name('folder')}/copy"
+        path = f"{kikimr.get_database_name()}/{name}"
+        query = kikimr.ydb_client.query
+        output_from = "Timestamp('2025-05-04T11:30:34.336938Z')"
+        query(f"""
+            CREATE STREAMING QUERY `{name}` WITH (
+                RUN = FALSE, READ_FROM = EARLIEST, OUTPUT_FROM = {output_from}
+            ) AS DO BEGIN
+                INSERT INTO {out} SELECT Data FROM {inp};
+            END DO
+        """)
+        try:
+            (initial,) = query(f"SHOW CREATE STREAMING QUERY `{name}`")[0].rows
+            assert "READ_FROM = EARLIEST" in initial.CreateQuery
+            assert f"OUTPUT_FROM = {output_from}" in initial.CreateQuery
+
+            if replace:
+                change = f"CREATE OR REPLACE STREAMING QUERY `{name}` WITH"
+            else:
+                change = f"ALTER STREAMING QUERY `{name}` SET"
+            query(f"""
+                {change} (RUN = TRUE, FORCE = TRUE) AS DO BEGIN
+                    INSERT INTO {out} SELECT "updated-" || Data AS Data FROM {inp};
+                END DO
+            """)
+            self.wait_completed_checkpoints(kikimr, query_name=name)
+
+            (row,) = query(f"SHOW CREATE STREAMING QUERY `{path}`")[0].rows
+            assert row.Path == name
+            assert row.PathType == "StreamingQuery"
+            assert "RUN = TRUE" in row.CreateQuery
+            assert "READ_FROM" not in row.CreateQuery
+            assert "OUTPUT_FROM" not in row.CreateQuery
+
+            query(f"DROP STREAMING QUERY `{name}`")
+            with pytest.raises((ydb.issues.Aborted, ydb.issues.SchemeError), match="Path not found"):
+                query(f"SHOW CREATE STREAMING QUERY `{path}`")
+
+            query(row.CreateQuery)
+            self.wait_completed_checkpoints(kikimr, query_name=name)
+            topic_ydb_client.topic_write(self.input_topic, ["after-recreation"])
+            assert topic_ydb_client.topic_read(self.output_topic, self.consumer_name, 1) == ["updated-after-recreation"]
+        finally:
+            query(f"DROP STREAMING QUERY IF EXISTS `{name}`")
+
+    def test_show_create_streaming_query_permissions(self, kikimr: Kikimr, entity_name: Callable[[str], str]) -> None:
+        inp, out, _ = self.get_io_names(kikimr, name="show_create_acl", local_topics=True, entity_name=entity_name)
+        name = entity_name("private_query")
+        viewer = f"{entity_name('viewer')}@builtin"
+        admin = kikimr.ydb_client
+        database = kikimr.get_database_name()
+        show = f"SHOW CREATE STREAMING QUERY `{name}`"
+        admin.query(f"""
+            CREATE STREAMING QUERY `{name}` WITH (RUN = FALSE) AS DO BEGIN
+                INSERT INTO {out} SELECT Data FROM {inp};
+            END DO
+        """)
+        try:
+            (owner_row,) = admin.query(show)[0].rows
+            admin.query(f"GRANT 'ydb.database.connect' ON `{database}` TO `{viewer}`")
+            client = YdbClient.from_driver_config(endpoint=kikimr.endpoint.endpoint, database=database, token=viewer)
+            try:
+                with pytest.raises(ydb.issues.Unauthorized, match="Access denied"):
+                    client.query(show)
+                admin.query(f"GRANT DESCRIBE SCHEMA ON `{name}` TO `{viewer}`")
+                (viewer_row,) = client.query(show)[0].rows
+                assert viewer_row.CreateQuery == owner_row.CreateQuery
+            finally:
+                client.stop()
+        finally:
+            admin.query(f"DROP STREAMING QUERY `{name}`")
+            admin.query(f"REVOKE 'ydb.database.connect' ON `{database}` FROM `{viewer}`")
 
     @pytest.mark.parametrize(
         "use_partition_balancing", [True, False], ids=["partition_balancing", "no_partition_balancing"]
@@ -1424,10 +1508,16 @@ FROM `{table_name}`"""
         self.wait_completed_checkpoints(kikimr, query_name)
         assert topic_ydb_client.topic_read(self.output_topic, self.consumer_name, len(expected_data)) == expected_data
         self.wait_completed_checkpoints(kikimr, query_name)
-
         kikimr.ydb_client.query(f"DROP STREAMING QUERY `{query_name}`;")
 
-    @pytest.mark.parametrize("local_topics", [True, False])
+    # SchemeShard counters cover the database, so each case needs a fresh cluster.
+    @pytest.mark.parametrize(
+        "local_topics,kikimr",
+        [(True, {}), (False, {})],
+        indirect=["kikimr"],
+        scope="function",
+        ids=["True", "False"],
+    )
     def test_read_topic_restore_state(
         self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool
     ) -> None:
@@ -1698,7 +1788,6 @@ FROM `{table_name}`"""
         ]
 
         kikimr.ydb_client.query(f"ALTER STREAMING QUERY `{name}` SET (RUN = FALSE);")
-
         kikimr.ydb_client.query(f"DROP STREAMING QUERY `{name}`;")
 
     @pytest.mark.parametrize(
@@ -2288,7 +2377,6 @@ FROM `{table_name}`"""
         # After restart the newly written records can reach the table while the
         # delayed records expected below are being validated.
         validate_table(expected_data2, allow_extra_rows=True)
-
         kikimr.ydb_client.query(f"DROP STREAMING QUERY `{query_name}`;")
 
     @link_test_case("#46139")
@@ -2415,7 +2503,7 @@ FROM `{table_name}`"""
         longstr = '23456789876543212345678987654321'  # so that it won't fit SSO/embedded
         data = [
             '{"foo":{"bar":"before lunch", "bat":[0]}}',
-            '{"foo":{"bar":"lunch time", "baz":[1,2], "bat":[1,"{longstr}"],"bet":{"a":1,"b{longstr}c":2},"bum":{"полдник":null,"обед":true}},"test":"xy{longstr}z"}',
+            '{"fo\\u006f":{"bar":"lunch time", "baz":[1,2], "bat":[1,"{longstr}"],"bet":{"a":1,"b{longstr}c":2},"bum":{"\\u043fолдни\\u043a":null,"обед":true}},"test":"xy{longstr}z"}',
             '{"foo":{"bar":"after lunch", "baz":[], "bat":[2,"t{longstr}a"],"bet":{"a":2,"c{longstr}d":3},"bum":{"supper":false}},"test":"x{longstr}yz"}',
         ]
         data = [*map(lambda x: x.replace('{longstr}', longstr), data)]
@@ -2518,8 +2606,8 @@ FROM `{table_name}`"""
         self.wait_completed_checkpoints(kikimr, name)
 
         messages = [
-            # Valid row with all nested containers.
-            '{"top":{"a":[1,2],"b":[3,"s"],"c":{"k":1},"d":4,"e":"x"},"req":{"id":10,"name":"y"},"note":"ok"}',
+            # Valid row with all nested containers (also validates Dict key unescape, \u006b is 'k')).
+            '{"top":{"a":[1,2],"b":[3,"s"],"c":{"\\u006b":1},"d":4,"e":"x"},"req":{"id":10,"name":"y"},"note":"ok"}',
             # Errors: missing required nested field.
             '{"req":{"name":"no"},"note":"skip-missing-req"}',
             # Errors: top-level structured field has wrong type.
@@ -2540,8 +2628,14 @@ FROM `{table_name}`"""
             '{"req":{"id":"bad"},"note":"skip-req-type"}',
             # Errors: nested required scalar null.
             '{"req":{"id":null},"note":"skip-req-null"}',
-            # Valid: tuple has extra elements, extra tuple elements are ignored.
-            '{"top":{"b":[5,"t","extra"]},"req":{"id":1},"note":"ok-extra"}',
+            # Errors: invalid escaped unicode in top-level field name
+            '{"foo\\ud800":42,"note":"skip-top-broken-escape"}',
+            # Errors: invalid escaped unicode in Struct field name
+            '{"top":{"bar\\ud800":42},"note":"skip-struct-broken-escape"}',
+            # Errors: invalid escaped unicode in Dict field name
+            '{"top":{"c":{"bar\\ud800":42}},"note":"skip-dict-broken-escape"}',
+            # Valid: tuple has extra elements, extra tuple elements are ignored (also validates toplevel key unescape, \u006f is 'o').
+            '{"t\\u006fp":{"b":[5,"t","extra"]},"req":{"id":1},"note":"ok-extra"}',
             # Valid: explicit nulls for optional top-level structs.
             '{"top":null,"req":null,"note":"ok-nulls"}',
             # Valid: optional top-level structs omitted.
@@ -2550,8 +2644,8 @@ FROM `{table_name}`"""
             '{"top":{"a":[],"c":{}},"note":"ok-empty"}',
             # Valid: only one nested scalar present.
             '{"top":{"d":101},"note":"ok-only-d"}',
-            # Valid: tuple trailing optional element omitted.
-            '{"top":{"b":[7]},"note":"ok-tuple-trailing-optional"}',
+            # Valid: tuple trailing optional element omitted (also validates Struct key unescape, \u0062 is 'b').
+            '{"top":{"\\u0062":[7]},"note":"ok-tuple-trailing-optional"}',
             # Valid: explicit null for optional list.
             '{"top":{"a":null},"note":"ok-list-null"}',
             # Valid: unknown top-level and nested keys are ignored.
@@ -2592,15 +2686,10 @@ FROM `{table_name}`"""
 
         # Extra tuple elements are ignored.
         extra_top = parsed["ok-extra"]["top"]
-        assert extra_top.get("b") == [5, "t"]
-        assert extra_top.get("a") is None
-        assert extra_top.get("c") is None
-        assert extra_top.get("d") is None
-        assert extra_top.get("e") is None
+        assert extra_top == {"a": None, "b": [5, "t"], "c": None, "d": None, "e": None}
 
         extra_req = parsed["ok-extra"]["req"]
-        assert extra_req.get("id") == 1
-        assert extra_req.get("name") is None
+        assert extra_req == {"id": 1, "name": None}
 
         # Explicit optional nulls.
         assert parsed["ok-nulls"].get("top") is None
@@ -2612,15 +2701,11 @@ FROM `{table_name}`"""
 
         # Empty containers are valid.
         empty_top = parsed["ok-empty"]["top"]
-        assert empty_top.get("a") == []
-        assert empty_top.get("c") == {}
-        assert empty_top.get("b") is None
+        assert empty_top == {"a": [], "b": None, "c": {}, "d": None, "e": None}
 
         # Only one scalar field present.
         only_d_top = parsed["ok-only-d"]["top"]
-        assert only_d_top.get("d") == 101
-        assert only_d_top.get("a") is None
-        assert only_d_top.get("b") is None
+        assert only_d_top == {"a": None, "b": None, "c": None, "d": 101, "e": None}
         assert parsed["ok-only-d"].get("req") is None
 
         # Tuple trailing optional element omitted.
@@ -2635,6 +2720,8 @@ FROM `{table_name}`"""
 
         # Unknown keys were ignored and the row was still emitted.
         assert "ok-extra-keys" in parsed
+        ok_extra_keys = parsed["ok-extra-keys"]["top"]
+        assert ok_extra_keys == {"a": None, "b": None, "c": None, "d": None, "e": None}
 
         kikimr.ydb_client.query(f"DROP STREAMING QUERY `{name}`;")
 
@@ -2974,25 +3061,27 @@ FROM `{table_name}`"""
         join_row_table = f"test_join_and_other_ops_join_row_table_{local_topics!s:.1}_{additional_operator}"
         join_column_table = f"test_join_and_other_ops_join_column_table_{local_topics!s:.1}_{additional_operator}"
         output_table = f"test_join_and_other_ops_output_table_{local_topics!s:.1}_{additional_operator}"
-        kikimr.ydb_client.query(f"""
-            CREATE TABLE `{join_row_table}` (
-                Key Int32 NOT NULL,
-                Value String NOT NULL,
-                PRIMARY KEY (Key)
-            );
-            CREATE TABLE `{join_column_table}` (
-                Key Int32 NOT NULL,
-                Value String NOT NULL,
-                PRIMARY KEY (Key)
-            ) WITH (
-                STORE = COLUMN
-            );
-            CREATE TABLE `{output_table}` (
-                Key Int32 NOT NULL,
-                Value String NOT NULL,
-                PRIMARY KEY (Key, Value)
-            );
-        """)
+
+        def create_empty_table(name: str, primary_key: list[str], store: str) -> None:
+            # The SDK retries the whole query, even when a CREATE has already taken effect.
+            kikimr.ydb_client.query(f"""
+                CREATE TABLE IF NOT EXISTS `{name}` (
+                    Key Int32 NOT NULL,
+                    Value String NOT NULL,
+                    PRIMARY KEY ({", ".join(primary_key)})
+                ) WITH (STORE = {store});
+            """)
+            path = f"{kikimr.get_database_name()}/{name}"
+            table = kikimr.ydb_client.driver.table_client.describe_table(path)
+            columns = {column.name: column.type for column in table.columns}
+            assert columns == {"Key": ydb.PrimitiveType.Int32, "Value": ydb.PrimitiveType.String}, path
+            assert table.primary_key == primary_key, path
+            assert table.is_column_table() == (store == "COLUMN"), path
+            assert not kikimr.ydb_client.query(f"SELECT * FROM `{name}` LIMIT 1")[0].rows, path
+
+        create_empty_table(join_row_table, ["Key"], "ROW")
+        create_empty_table(join_column_table, ["Key"], "COLUMN")
+        create_empty_table(output_table, ["Key", "Value"], "ROW")
         kikimr.ydb_client.query(f"""
             UPSERT INTO `{join_row_table}`
                 (Key, Value)
@@ -3152,7 +3241,6 @@ FROM `{table_name}`"""
         # After restart, records written before the query was stopped can be
         # persisted while the expected delayed records are being validated.
         validate_table(expected_data2, allow_extra_rows=True)
-
         kikimr.ydb_client.query(f"DROP STREAMING QUERY `{query_name}`;")
 
     @link_test_case("#47257")
@@ -3792,30 +3880,45 @@ FROM `{table_name}`"""
         tasks_before_scaling = streaming_query_tasks_count()
         assert tasks_before_scaling > 0
 
-        def retry_count() -> int:
-            result_sets = kikimr.ydb_client.query(
-                f'SELECT RetryCount FROM `.sys/streaming_queries` WHERE Path = "{path}";'
-            )
+        def query_state():
+            result_sets = kikimr.ydb_client.query(f"""
+                SELECT RetryCount, Status, LastFailAt, LastExecutionId, Issues
+                FROM `.sys/streaming_queries` WHERE Path = "{path}";
+            """)
             assert len(result_sets) == 1
             assert len(result_sets[0].rows) == 1
-            return result_sets[0].rows[0]["RetryCount"]
+            return {"observed_at": datetime.now(timezone.utc).isoformat(), **result_sets[0].rows[0]}
 
-        retry_count_before_scaling = retry_count()
+        before = query_state()
+        last_state = before
+
+        def has_new_retry() -> bool:
+            nonlocal last_state
+            last_state = query_state()
+            return last_state["RetryCount"] > before["RetryCount"]
 
         added_slots = kikimr.cluster.register_and_start_slots(kikimr.get_database_name(), count=3)
         try:
+            slots_started_at = datetime.now(timezone.utc)
             kikimr.cluster.wait_tenant_up(kikimr.get_database_name(), token="root@builtin")
+            tenant_up_at = datetime.now(timezone.utc)
             assert len(kikimr.cluster.slots) == 5
 
-            retry_count_increased = wait_for(
-                lambda: retry_count() > retry_count_before_scaling,
+            retried = wait_for(
+                has_new_retry,
                 timeout_seconds=60 if should_restart else 30,
                 step_seconds=1,
             )
+            diagnostics = (
+                f"{path} had {tasks_before_scaling} tasks before scaling\n"
+                f"Slots {[slot.node_id for slot in added_slots]} started at {slots_started_at}\n"
+                f"Tenant ready at {tenant_up_at}\n"
+                f"Before scaling {before}\nLast poll {last_state}"
+            )
             if should_restart:
-                assert retry_count_increased, "Streaming query RetryCount did not increase after adding slots"
+                assert retried, f"Streaming query RetryCount did not increase after adding slots\n{diagnostics}"
             else:
-                assert not retry_count_increased, "Streaming query restarted after adding slots"
+                assert not retried, f"Streaming query restarted after adding slots\n{diagnostics}"
 
             # TODO
             # assert wait_for(
@@ -3911,3 +4014,211 @@ FROM `{table_name}`"""
             contents_match = messages[0] == data
             assert contents_match, "Large topic message contents differ"
             future.result(timeout=timeout)
+
+    @pytest.mark.parametrize("skip1, skip2", [(True, False), (False, True)])
+    def test_streamlookup_join_with_token(
+        self: StreamingTestBase,
+        kikimr: Kikimr,
+        entity_name: Callable[[str], str],
+        skip1: bool,
+        skip2: bool,
+        local_topics: bool = True,
+    ) -> None:
+        assert not (skip1 and skip2)
+        timeout = plain_or_under_sanitizer(plain=60, sanitized=300)
+        base = f"test_slj_local_with_token{local_topics!s:.1}{skip1!s:.1}{skip2!s:.1}"
+        # Use two overly long user name that triggered protobuf parsing error
+        usernames = [*map(lambda x: (x * 128) + "@builtin", "ab")]
+        inp, out, topic_ydb_client = self.get_io_names(kikimr, base, local_topics, entity_name)
+        database = kikimr.get_database_name()
+
+        join_table = f"{base}_table"
+        join_table2 = f"{base}_table2"
+        kikimr.ydb_client.query(f"""
+            CREATE TABLE `{join_table}` (
+                Data String NOT NULL,
+                Value String NOT NULL,
+                PRIMARY KEY (Data)
+            );
+            CREATE TABLE `{join_table2}` (
+                Data String NOT NULL,
+                Value String NOT NULL,
+                PRIMARY KEY (Data)
+            );
+        """)
+
+        def grant_permissions(username: str) -> None:
+            kikimr.ydb_client.query(f"""
+                GRANT SELECT ROW ON {inp} TO `{username}`;
+                GRANT UPDATE ROW ON {out} TO `{username}`;
+                GRANT SELECT ROW ON {join_table} TO `{username}`;
+                GRANT SELECT ROW ON {join_table2} TO `{username}`;
+                GRANT DESCRIBE SCHEMA ON {inp} TO `{username}`;
+                GRANT DESCRIBE SCHEMA ON {out} TO `{username}`;
+                GRANT DESCRIBE SCHEMA ON {join_table} TO `{username}`;
+                GRANT DESCRIBE SCHEMA ON {join_table2} TO `{username}`;
+                GRANT CREATE TABLE ON `{database}` TO `{username}`;
+                GRANT 'ydb.database.connect' ON `{database}` TO `{username}`;
+            """)
+
+        def revoke_permissions(username: str, skip1: bool = False, skip2: bool = False) -> None:
+            if not skip1:
+                # Note: revoking only SELECT ROW results in Retrievable error;
+                # Eventually, it fails query, but it takes too much time to complete test
+                kikimr.ydb_client.query(f"""
+                    REVOKE SELECT ROW ON {join_table} FROM `{username}`;
+                    REVOKE DESCRIBE SCHEMA ON {join_table} FROM `{username}`;
+                """)
+            if not skip2:
+                kikimr.ydb_client.query(f"""
+                    REVOKE SELECT ROW ON {join_table2} FROM `{username}`;
+                    REVOKE DESCRIBE SCHEMA ON {join_table2} FROM `{username}`;
+                """)
+
+        def get_is_revoked(client: YdbClient, skip1: bool, skip2: bool) -> Callable[[], bool]:
+            def inner() -> bool:
+                if not skip1:
+                    try:
+                        client.query(f"SELECT * FROM {join_table}")
+                        return False
+                    except (ydb.issues.Unauthorized, ydb.issues.SchemeError, ydb.issues.Aborted) as ex:
+                        logger.debug("expected error: %r", ex)
+                if not skip2:
+                    try:
+                        client.query(f"SELECT * FROM {join_table2}")
+                        return False
+                    except (ydb.issues.Unauthorized, ydb.issues.SchemeError, ydb.issues.Aborted) as ex:
+                        logger.debug("expected error: %r", ex)
+                # Note that ACL propagation wait is still racy and impossible to perform properly
+                # (e.g. SELECT check may pass on one node, but still ACL remain cached on other, and lookup will be performed by other node)
+                # (and this `sleep` is also insufficient)
+                time.sleep(1)
+                return True
+
+            return inner
+
+        grant_permissions(usernames[0])
+        kikimr.ydb_client.query(f"""
+            UPSERT INTO `{join_table}`
+                (Data, Value)
+            VALUES
+                ("test_data2", "-value-j");
+            UPSERT INTO `{join_table2}`
+                (Data, Value)
+            VALUES
+                ("TEST_DATA2", "-VALUE-J");
+        """)
+
+        query_name = f"{base}_q"
+        query_path = f"{database}/{query_name}"
+        client = YdbClient.from_driver_config(endpoint=kikimr.endpoint.endpoint, database=database, token=usernames[0])
+        # Two JOIN, because one may land in Sink stage; validate token updated for intermediate stage too
+        client.query(f"""
+            CREATE STREAMING QUERY `{query_name}` AS
+            DO BEGIN
+                PRAGMA ydb.CostBasedOptimizationLevel="0"; -- TODO YQ-5898
+                INSERT INTO {out}
+                SELECT i.Data || (db.Value ?? "NULL") || (db2.Value ?? "NULL")
+                  FROM {inp} AS i
+                  LEFT JOIN /*+streamlookup(MaxCachedRows 0)*/ {join_table} AS db
+                         ON i.Data = db.Data
+                  LEFT JOIN /*+streamlookup(MaxCachedRows 0)*/ ANY {join_table2} AS db2
+                         ON String::AsciiToUpper(i.Data) = db2.Data
+            END DO;
+        """)
+
+        def query_state():
+            rows = kikimr.ydb_client.query(statement=f"""
+                SELECT Status, Issues, RetryCount, LastExecutionId
+                FROM `.sys/streaming_queries`
+                WHERE Path = "{query_path}";
+            """)[0].rows
+            assert len(rows) == 1, rows
+            return rows[0]
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        topic_ydb_client.topic_write(self.input_topic, ["test_data2"])
+        assert topic_ydb_client.topic_read(self.output_topic, self.consumer_name, 1) == ["test_data2-value-j-VALUE-J"]
+
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=timeout, step_seconds=1)
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        # Revoke permission and (somewhat) ensure ACL change propagated
+        revoke_permissions(usernames[0], skip1, skip2)
+        assert wait_for(get_is_revoked(client, skip1, skip2), timeout_seconds=timeout, step_seconds=1)
+        client.stop()
+
+        topic_ydb_client.topic_write(self.input_topic, ["test_data3"])
+
+        # Validate that query is fails after revoke
+        def query_is_suspended() -> bool:
+            state = query_state()
+            logger.debug(state)
+            if state['Status'] != 'SUSPENDED':
+                return False
+            assert 'because it does not exist or you do not have access permissions.' in state['Issues']
+            return True
+
+        assert wait_for(query_is_suspended, timeout_seconds=timeout, step_seconds=1)
+
+        kikimr.ydb_client.query(f"""
+            ALTER STREAMING QUERY `{query_name}` SET(RUN=FALSE)
+        """)
+        assert wait_for(lambda: query_state()['Status'] == 'STOPPED', timeout_seconds=timeout, step_seconds=1)
+
+        # Validate that query is executed under the user that invoked ALTER
+        grant_permissions(usernames[1])
+        kikimr.ydb_client.query(f"""
+            GRANT ALL ON `{database}/{query_name}` TO `{usernames[1]}`;
+        """)
+        kikimr.ydb_client.query(f"""
+            UPSERT INTO `{join_table}`
+                (Data, Value)
+            VALUES
+                ("test_data3", "-value-J");
+        """)
+        client = YdbClient.from_driver_config(endpoint=kikimr.endpoint.endpoint, database=database, token=usernames[1])
+        client.query(f"""
+            ALTER STREAMING QUERY `{query_name}` SET(RUN=TRUE)
+        """)
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=timeout, step_seconds=1)
+
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        assert topic_ydb_client.topic_read(self.output_topic, self.consumer_name, 1) == ["test_data3-value-JNULL"]
+
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=timeout, step_seconds=1)
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        # Revoke permission and (somewhat) ensure ACL change propagated
+        revoke_permissions(usernames[1], skip1, skip2)
+        assert wait_for(get_is_revoked(client, skip1, skip2), timeout_seconds=timeout, step_seconds=1)
+        client.stop()
+
+        # Validate that query fails after revoke
+        # (query won't notice anything before it has something to lookup)
+        kikimr.ydb_client.query(f"""
+            UPSERT INTO `{join_table}`
+                (Data, Value)
+            VALUES
+                ("test_data4", "-Value-J");
+        """)
+        topic_ydb_client.topic_write(self.input_topic, ["test_data4"])
+
+        assert wait_for(query_is_suspended, timeout_seconds=timeout, step_seconds=1)
+
+        # Validate query was resumed (and processed request) after re-grant
+        kikimr.ydb_client.query(f"""
+            UPSERT INTO `{join_table2}`
+                (Data, Value)
+            VALUES
+                ("TEST_DATA4", "-VALUE-j");
+        """)
+        grant_permissions(usernames[1])
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=timeout, step_seconds=1)
+        assert topic_ydb_client.topic_read(self.output_topic, self.consumer_name, 1) == ["test_data4-Value-J-VALUE-j"]
+
+        kikimr.ydb_client.query(f"""
+            DROP STREAMING QUERY `{query_name}`;
+        """)

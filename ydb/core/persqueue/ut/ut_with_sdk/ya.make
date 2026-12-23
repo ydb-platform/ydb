@@ -28,11 +28,14 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/topic/ut/ut_utils
 
     ydb/core/tx/schemeshard/ut_helpers
+    ydb/services/deprecated/persqueue_v0
+    ydb/services/deprecated/persqueue_v0/api/grpc
 )
 
 YQL_LAST_ABI_VERSION()
 
 SRCS(
+    account_write_weights_ut.cpp
     autoscaling_ut.cpp
     describe_ut.cpp
     commitoffset_ut.cpp

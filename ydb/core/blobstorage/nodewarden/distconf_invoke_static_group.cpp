@@ -12,7 +12,7 @@ namespace NKikimr::NStorage {
 
     using TInvokeRequestHandlerActor = TDistributedConfigKeeper::TInvokeRequestHandlerActor;
 
-    static bool IsOrdinaryMirror3dcGroup(const NKikimrBlobStorage::TGroupInfo& group) {
+    bool IsOrdinaryMirror3dcGroup(const NKikimrBlobStorage::TGroupInfo& group) {
         return group.GetErasureSpecies() == TBlobStorageGroupType::ErasureMirror3dc
             && !group.HasBridgeGroupState() && !group.HasBridgeProxyGroupId();
     }
@@ -81,19 +81,32 @@ namespace NKikimr::NStorage {
             const NKikimrBlobStorage::TDataCenterStates& command) {
         auto states = ParseDataCenterStates(command);
         Y_ENSURE(states, states.error());
+        std::expected<TDataCenterStates, TString> previous = ParseDataCenterStates(config->GetDataCenterStates());
+        Y_ENSURE(previous, previous.error());
+        return ApplyStaticDataCenterStates(config, *previous, *states);
+    }
+
+    bool ApplyStaticDataCenterStates(NKikimrBlobStorage::TStorageConfig *config,
+            const TDataCenterStates& previous, const TDataCenterStates& nextStates) {
         THashMap<ui32, TString> dataCenters;
         for (const auto& node : config->GetAllNodes()) {
             dataCenters.emplace(node.GetNodeId(), node.GetLocation().GetDataCenter());
         }
         auto *serviceSet = config->MutableBlobStorageConfig()->MutableServiceSet();
+        bool dcQuorum = std::ranges::any_of(nextStates, [](const auto& item) {
+            return item.second == NKikimrBlobStorage::TDataCenterState::EXCLUDED;
+        });
+        Y_ENSURE(!dcQuorum || serviceSet->GroupsSize(), "DC failover requires static mirror-3-dc groups");
         THashMap<TGroupId, ui32> generations;
         for (auto& group : *serviceSet->MutableGroups()) {
             if (!IsOrdinaryMirror3dcGroup(group)) {
+                Y_ENSURE(!dcQuorum, "DC failover requires ordinary mirror-3-dc static groups");
                 continue;
             }
             Y_ENSURE(group.RingsSize() == 3, "Static mirror-3-dc group must have three realms");
             TMirror3dcGroupConfiguration current = ReadMirror3dcConfiguration(group);
             std::array<bool, 3> excluded{};
+            THashSet<TString> realmDataCenters;
             for (ui32 realm = 0; realm < 3; ++realm) {
                 const auto& ring = group.GetRings(realm);
                 std::optional<TString> realmDataCenter;
@@ -107,8 +120,10 @@ namespace NKikimr::NStorage {
                     }
                 }
                 Y_ENSURE(realmDataCenter, "Empty static fail realm");
-                auto it = states->find(*realmDataCenter);
-                excluded[realm] = it != states->end() && it->second == NKikimrBlobStorage::TDataCenterState::EXCLUDED;
+                Y_ENSURE(!dcQuorum || realmDataCenters.insert(*realmDataCenter).second,
+                    "DC failover requires one static fail realm per data center");
+                auto it = nextStates.find(*realmDataCenter);
+                excluded[realm] = it != nextStates.end() && it->second == NKikimrBlobStorage::TDataCenterState::EXCLUDED;
             }
             Y_ENSURE(IsValidMirror3dcGroupConfiguration(current), "Invalid static mirror-3-dc configuration");
             ui32 changes = 0;
@@ -129,31 +144,11 @@ namespace NKikimr::NStorage {
             }
         }
         UpdateStaticVDiskGenerations(serviceSet, generations);
-        auto previous = ParseDataCenterStates(config->GetDataCenterStates());
-        Y_ENSURE(previous, previous.error());
-        bool changed = !generations.empty() || !config->HasDataCenterStates() || *previous != *states;
+        bool changed = !generations.empty() || !config->HasDataCenterStates() || previous != nextStates;
         if (changed) {
-            *config->MutableDataCenterStates() = SerializeDataCenterStates(*states);
+            *config->MutableDataCenterStates() = SerializeDataCenterStates(nextStates);
         }
         return changed;
-    }
-
-    void TInvokeRequestHandlerActor::ApplyDataCenterStates(const NKikimrBlobStorage::TDataCenterStates& command) {
-        RunCommonChecks();
-        auto config = *Self->StorageConfig;
-        try {
-            if (!ApplyStaticDataCenterStates(&config, command)) {
-                return StartDataCenterReconciliation();
-            }
-        } catch (const yexception& error) {
-            throw TExError() << error.what();
-        }
-        if (Self->StorageConfig->HasDataCenterStates()) {
-            ProposedStorageConfig = std::move(config);
-            DataCenterPreflight = true;
-            return StartDataCenterReconciliation();
-        }
-        StartProposition(&config);
     }
 
     void TDistributedConfigKeeper::RefreshStaticGroupRepairs() {
@@ -176,7 +171,7 @@ namespace NKikimr::NStorage {
             if (!StaticGroupStateActor) {
                 StaticGroupStateActor = Register(NGroupSyncer::CreateGroupStateActor(SelfId()));
             }
-            auto update = std::make_unique<NGroupSyncer::TEvGroupState::TEvUpdate>(id);
+            auto update = NActors::MakeEventUnique<NGroupSyncer::TEvGroupState::TEvUpdate>(id);
             update->Info = std::move(info);
             Send(StaticGroupStateActor, update.release());
             generations.emplace(id, generation);
@@ -186,7 +181,7 @@ namespace NKikimr::NStorage {
         }
         for (const auto& [id, generation] : StaticGroupRepairGenerations) {
             if (!generations.contains(id)) {
-                Send(StaticGroupStateActor, new NGroupSyncer::TEvGroupState::TEvUpdate(id));
+                Send(StaticGroupStateActor, NActors::NewEvent<NGroupSyncer::TEvGroupState::TEvUpdate>(id));
             }
         }
         StaticGroupRepairGenerations = std::move(generations);
@@ -374,7 +369,9 @@ namespace NKikimr::NStorage {
             throw TExError() << "GroupId# " << vdiskId.GroupID << " not found";
         }
 
-        Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryBaseConfig);
+        WaitingForReassignInputs = true;
+        HandleFailoverQueued();
+        Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvNodeWardenQueryBaseConfig>());
     }
 
     void TInvokeRequestHandlerActor::IssueVStatusQueries(const NKikimrBlobStorage::TGroupInfo& group) {
@@ -385,35 +382,34 @@ namespace NKikimr::NStorage {
         }
         SuccessfulVDisks.emplace(&GroupInfo->GetTopology());
 
-        TVector<ui32> nodesToConnect;
-        for (ui32 i = 0, num = GroupInfo->GetTotalVDisksNum(); i < num; ++i) {
-            const TVDiskID vdiskId = GroupInfo->GetVDiskId(i);
-            const TActorId actorId = GroupInfo->GetActorId(i);
-            const ui32 nodeId = actorId.NodeId();
-            if (nodeId == SelfId().NodeId()) {
-                SendVStatusQuery(actorId, vdiskId);
+        for (ui32 i = 0; i < GroupInfo->GetTotalVDisksNum(); ++i) {
+            IssueVStatusQuery(GroupInfo->GetActorId(i), GroupInfo->GetVDiskId(i));
+        }
+    }
+
+    void TInvokeRequestHandlerActor::IssueVStatusQuery(TActorId actorId, TVDiskID vdiskId) {
+        if (PendingVDiskIds.empty()) {
+            TActivationContext::Schedule(TDuration::Seconds(30), IEventHandle::Create(TEvents::TSystem::Wakeup, 0,
+                SelfId(), {}, nullptr, VStatusTimeoutCookie));
+        }
+        ActorToVDisk.emplace(actorId, vdiskId);
+        PendingVDiskIds.emplace(vdiskId);
+
+        const ui32 nodeId = actorId.NodeId();
+        if (nodeId == SelfId().NodeId()) {
+            SendVStatusQuery(actorId, vdiskId);
+        } else {
+            NodeToVDisk.emplace(nodeId, vdiskId);
+            const auto [it, inserted] = Subscriptions.try_emplace(nodeId);
+            if (it->second) {
+                SendVStatusQuery(actorId, vdiskId, it->second);
             } else {
-                NodeToVDisk.emplace(nodeId, vdiskId);
-                const auto [it, inserted] = Subscriptions.try_emplace(nodeId);
-                if (it->second) {
-                    SendVStatusQuery(actorId, vdiskId, it->second);
-                } else {
-                    VStatusQueriesAwaitingConnection[nodeId].emplace_back(actorId, vdiskId);
-                }
-                if (inserted) {
-                    nodesToConnect.push_back(nodeId);
-                }
+                VStatusQueriesAwaitingConnection[nodeId].emplace_back(actorId, vdiskId);
             }
-            ActorToVDisk.emplace(actorId, vdiskId);
-            PendingVDiskIds.emplace(vdiskId);
+            if (inserted) {
+                Send(TActivationContext::InterconnectProxy(nodeId), NActors::NewEvent<TEvInterconnect::TEvConnectNode>());
+            }
         }
-
-        for (const ui32 nodeId : nodesToConnect) {
-            Send(TActivationContext::InterconnectProxy(nodeId), new TEvInterconnect::TEvConnectNode);
-        }
-
-        TActivationContext::Schedule(TDuration::Seconds(30), new IEventHandle(TEvents::TSystem::Wakeup, 0,
-            SelfId(), {}, nullptr, VStatusTimeoutCookie));
     }
 
     void TInvokeRequestHandlerActor::SendVStatusQuery(TActorId actorId, TVDiskID vdiskId, TActorId sessionId) {
@@ -423,11 +419,11 @@ namespace NKikimr::NStorage {
             {"VDiskId", vdiskId},
             {"actorId", actorId});
 
-        auto ev = std::make_unique<IEventHandle>(actorId, SelfId(), new TEvBlobStorage::TEvVStatus(vdiskId), IEventHandle::FlagTrackDelivery);
+        auto ev = IEventHandle::CreateUnique(actorId, SelfId(), new TEvBlobStorage::TEvVStatus(vdiskId), IEventHandle::FlagTrackDelivery);
         if (sessionId) {
             ev->Rewrite(TEvInterconnect::EvForward, sessionId);
         }
-        TActivationContext::Send(ev.release());
+        TActivationContext::Send(std::move(ev));
     }
 
     void TInvokeRequestHandlerActor::SendPendingVStatusQueries(ui32 nodeId, TActorId sessionId) {
@@ -448,6 +444,20 @@ namespace NKikimr::NStorage {
             {"selfId", SelfId()},
             {"record", record},
             {"VDiskId", vdiskId});
+        if (DropAllDonorsBase) {
+            const auto& slot = std::get<TInvokeExternalOperation>(Query).Command.GetDropDonor().GetVSlotId();
+            if (PendingVDiskIds.empty() || ev->Sender.NodeId() != slot.GetNodeId()) {
+                return;
+            }
+            if (!PendingVDiskIds.erase(vdiskId) || Self->StorageConfig != DropAllDonorsBase) {
+                throw TExRace() << "Donor recipient changed while checking its status";
+            }
+            if (record.GetStatus() != NKikimrProto::OK || record.GetIsReadOnly()
+                    || !record.GetJoinedGroup() || !record.GetDurabilityReplicated()) {
+                throw TExRace() << "The donor recipient has not confirmed durable replication";
+            }
+            return StartProposition(&ProposedStorageConfig);
+        }
         if (!PendingVDiskIds.erase(vdiskId)) {
             return;
         }
@@ -468,6 +478,9 @@ namespace NKikimr::NStorage {
         if (!PendingVDiskIds.erase(vdiskId)) {
             return;
         }
+        if (DropAllDonorsBase) {
+            throw TExRace() << "Could not obtain the donor recipient status";
+        }
         CheckReassignGroupDisk();
     }
 
@@ -486,6 +499,8 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::CheckReassignGroupDisk() {
         if (BaseConfig && PendingVDiskIds.empty()) {
+            HandleFailoverQueued();
+            WaitingForReassignInputs = false;
             ReassignGroupDiskExecute();
         }
     }
@@ -521,15 +536,17 @@ namespace NKikimr::NStorage {
                     failedVDisks |= {&GroupInfo->GetTopology(), failedVDiskId};
                 }
             }
-            const auto& checker = GroupInfo->GetQuorumChecker();
+            const auto& topology = GroupInfo->GetTopology();
 
             auto check = [&](auto failed, const char *base) {
-                const bool wasDegraded = checker.IsDegraded(failed) && checker.CheckFailModelForGroup(failed);
-                failed |= {&GroupInfo->GetTopology(), vdiskId};
+                const bool wasDegraded = TBlobStorageGroupInfo::IsDegraded(failed)
+                    && TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failed);
+                failed |= {&topology, vdiskId};
 
-                if (!checker.CheckFailModelForGroup(failed)) {
+                if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failed)) {
                     throw TExError() << "ReassignGroupDisk would render group inoperable (" << base << ')';
-                } else if (!cmd.GetIgnoreDegradedGroupsChecks() && !wasDegraded && checker.IsDegraded(failed)) {
+                } else if (!cmd.GetIgnoreDegradedGroupsChecks() && !wasDegraded
+                        && TBlobStorageGroupInfo::IsDegraded(failed)) {
                     throw TExError() << "ReassignGroupDisk would drive group into degraded state (" << base << ')';
                 }
             };
@@ -644,7 +661,7 @@ namespace NKikimr::NStorage {
                     vslot.GetVDiskIdx())};
             }
         }
-        if (!info->GetQuorumChecker().CheckFailModelForGroup(dataless)) {
+        if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(dataless)) {
             const TString pileName = Self->BridgeInfo && bridgePileId->GetPileIndex() < Self->BridgeInfo->Piles.size()
                 ? Self->BridgeInfo->Piles[bridgePileId->GetPileIndex()].Name
                 : TString();
@@ -678,7 +695,12 @@ namespace NKikimr::NStorage {
         }
         auto *ss = bsConfig->MutableServiceSet();
 
+        auto matchesSlot = [&](const auto& loc) {
+            return loc.GetNodeID() == vslotId.GetNodeId() && loc.GetPDiskID() == vslotId.GetPDiskId()
+                && loc.GetVDiskSlotID() == vslotId.GetVSlotId();
+        };
         bool changes = false;
+        bool slotReused = false;
 
         ui32 actualGroupGeneration = 0;
         for (const auto& group : ss->GetGroups()) {
@@ -699,10 +721,49 @@ namespace NKikimr::NStorage {
                 << " ActualGroupGeneration# " << actualGroupGeneration;
         }
 
+        if (isDropDonor && !vdiskId.GroupGeneration) {
+            const TVDiskID activeId(vdiskId.GroupID, actualGroupGeneration, vdiskId);
+            auto& disks = *ss->MutableVDisks();
+            auto active = std::ranges::find_if(disks, [&](const auto& disk) {
+                return !disk.HasDonorMode() && disk.GetEntityStatus() != NKikimrBlobStorage::EEntityStatus::DESTROY
+                    && VDiskIDFromVDiskID(disk.GetVDiskID()) == activeId;
+            });
+            if (active == disks.end() || !matchesSlot(active->GetVDiskLocation())) {
+                if (Self->ConfigRecoveryScheduled) {
+                    throw TExRace() << "Cannot verify donor recipient slot until configuration recovery completes";
+                }
+                return Finish(TResult::OK, std::nullopt);
+            }
+            if (!active->DonorsSize()) {
+                if (!config.GetGeneration()) {
+                    return Finish(TResult::OK, std::nullopt);
+                }
+                return StartCommitConfirmation();
+            }
+
+            THashSet<TVDiskID> donors;
+            for (const auto& donor : active->GetDonors()) {
+                donors.insert(VDiskIDFromVDiskID(donor.GetVDiskId()));
+            }
+            active->ClearDonors();
+            for (auto& disk : disks) {
+                if (disk.HasDonorMode() && disk.GetEntityStatus() != NKikimrBlobStorage::EEntityStatus::DESTROY
+                        && donors.contains(VDiskIDFromVDiskID(disk.GetVDiskID()))) {
+                    disk.ClearDonorMode();
+                    disk.SetEntityStatus(NKikimrBlobStorage::EEntityStatus::DESTROY);
+                }
+            }
+            DropAllDonorsBase = Self->StorageConfig;
+            ProposedStorageConfig.Swap(&config);
+            return IssueVStatusQuery(MakeBlobStorageVDiskID(vslotId.GetNodeId(), vslotId.GetPDiskId(), vslotId.GetVSlotId()), activeId);
+        }
+
         for (size_t i = 0; i < ss->VDisksSize(); ++i) {
             if (const auto& vdisk = ss->GetVDisks(i); vdisk.HasVDiskID() && vdisk.HasVDiskLocation()) {
                 const TVDiskID currentVDiskId = VDiskIDFromVDiskID(vdisk.GetVDiskID());
-                if (!currentVDiskId.SameExceptGeneration(vdiskId)) {
+                const bool samePosition = currentVDiskId.SameExceptGeneration(vdiskId);
+                slotReused |= currentVDiskId != vdiskId && matchesSlot(vdisk.GetVDiskLocation());
+                if (!samePosition) {
                     continue; // definitely incorrect group or position in group
                 }
                 if (!isDropDonor && currentVDiskId != vdiskId) {
@@ -716,27 +777,18 @@ namespace NKikimr::NStorage {
                     // this is the active disk and we want to drop its donor
                     Y_ABORT_UNLESS(currentVDiskId.GroupGeneration == actualGroupGeneration);
                     auto *m = ss->MutableVDisks(i);
-                    if (vdiskId.GroupGeneration) { // drop specific donor
-                        for (size_t k = 0; k < m->DonorsSize(); ++k) {
-                            const auto& donor = m->GetDonors(k);
-                            const auto& loc = donor.GetVDiskLocation();
-                            if (VDiskIDFromVDiskID(donor.GetVDiskId()) == vdiskId && loc.GetNodeID() == vslotId.GetNodeId() &&
-                                    loc.GetPDiskID() == vslotId.GetPDiskId() && loc.GetVDiskSlotID() == vslotId.GetVSlotId()) {
-                                m->MutableDonors()->DeleteSubrange(k, 1);
-                                changes = true;
-                                break;
-                            }
+                    for (size_t k = 0; k < m->DonorsSize(); ++k) {
+                        const auto& donor = m->GetDonors(k);
+                        if (VDiskIDFromVDiskID(donor.GetVDiskId()) == vdiskId && matchesSlot(donor.GetVDiskLocation())) {
+                            m->MutableDonors()->DeleteSubrange(k, 1);
+                            changes = true;
+                            break;
                         }
-                    } else { // drop all of them
-                        m->ClearDonors();
-                        changes = true;
                     }
                     continue;
                 }
 
-                const auto& loc = vdisk.GetVDiskLocation();
-                if (loc.GetNodeID() != vslotId.GetNodeId() || loc.GetPDiskID() != vslotId.GetPDiskId() ||
-                        loc.GetVDiskSlotID() != vslotId.GetVSlotId()) {
+                if (!matchesSlot(vdisk.GetVDiskLocation())) {
                     continue; // doesn't match our pdisk
                 }
 
@@ -753,7 +805,7 @@ namespace NKikimr::NStorage {
                     changes = true;
                 } else {
                     Y_ABORT_UNLESS(vdisk.HasDonorMode()); // we have already checked this case by now
-                    if (vdiskId.GroupGeneration == 0 || vdiskId.GroupGeneration == currentVDiskId.GroupGeneration) {
+                    if (vdiskId == currentVDiskId) {
                         // sign up this entity for destruction
                         auto *m = ss->MutableVDisks(i);
                         m->ClearDonorMode();
@@ -765,6 +817,9 @@ namespace NKikimr::NStorage {
         }
 
         if (!changes) {
+            if (!slotReused && config.GetGeneration()) {
+                return StartCommitConfirmation();
+            }
             return Finish(TResult::OK, std::nullopt);
         }
 

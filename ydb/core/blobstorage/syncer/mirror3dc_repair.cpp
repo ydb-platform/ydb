@@ -1,11 +1,12 @@
 #include "syncer.h"
 
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/interconnect.h>
 
+#include <bit>
 #include <map>
 
 namespace NKikimr::NGroupSyncer {
@@ -30,7 +31,7 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
 
     void ClearRestoreTarget() {
         if (RestoreTarget && RestoreTarget->NodeId() != SelfId().NodeId()) {
-            Send(TActivationContext::InterconnectProxy(RestoreTarget->NodeId()), new TEvents::TEvUnsubscribe);
+            Send(TActivationContext::InterconnectProxy(RestoreTarget->NodeId()), NActors::NewEvent<TEvents::TEvUnsubscribe>());
         }
         RestoreTarget.reset();
     }
@@ -41,12 +42,12 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
     }
 
     void Finish(NKikimrProto::EReplyStatus status) {
-        Send(NotifyId, new TEvMirror3dcRepairScanResult(status));
+        Send(NotifyId, NActors::NewEvent<TEvMirror3dcRepairScanResult>(status));
         PassAway();
     }
 
     void ReadPage() {
-        std::unique_ptr<TEvBlobStorage::TEvAssimilate> request = std::make_unique<TEvBlobStorage::TEvAssimilate>(
+        std::unique_ptr<TEvBlobStorage::TEvAssimilate> request = NActors::MakeEventUnique<TEvBlobStorage::TEvAssimilate>(
             SkipBlocks, SkipBarriers, SkipBlobs, /*ignoreDecommitState=*/ true, /*reverse=*/ true);
         request->ExpectedGeneration = Info->GroupGeneration;
         request->IncludePartPlacement = true;
@@ -96,7 +97,7 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
                     continue;
                 }
             }
-            std::optional<TMirror3dcWriteQuorumChecker> checker = TMirror3dcWriteQuorumChecker::TryCreate(*Info, blob.Id.Hash());
+            const auto checker = Info->TryPrepareBlobQuorum(blob.Id.Hash());
             if (!checker) {
                 return Finish(NKikimrProto::ERROR);
             }

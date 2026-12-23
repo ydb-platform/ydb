@@ -18,6 +18,8 @@
 
 #include <util/string/vector.h>
 
+#include <utility>
+
 
 namespace NKikimr::NKqp {
 
@@ -86,15 +88,20 @@ public:
     };
 
     TKqpPlanner(TKqpPlanner::TArgs&& args);
-    bool SendStartKqpTasksRequest(ui32 requestId, const TActorId& target, bool isShutdown = false);
+    std::pair<bool, std::unique_ptr<TEvKqp::TEvAbortExecution>> SendStartKqpTasksRequest(
+        ui32 requestId, const TActorId& target, bool isShutdown = false);
     std::unique_ptr<IEventHandle> PlanExecution();
     std::unique_ptr<IEventHandle> AssignTasksToNodes();
     bool AcknowledgeCA(ui64 taskId, TActorId computeActor, const NYql::NDqProto::TEvComputeActorState* state);
     bool CompletedCA(ui64 taskId, TActorId computeActor);
     void TaskNotStarted(ui64 taskId);
+    void RequestNotStarted(ui64 requestId);
     TProgressStat::TEntry CalculateConsumptionUpdate();
     void ShiftConsumption();
     void Submit();
+    void BeginShutdown() {
+        ShuttingDown = true;
+    }
     ui32 GetCurrentRetryDelay(ui32 requestId);
     void Unsubscribe();
 
@@ -169,6 +176,7 @@ private:
     const bool EnableWatermarks;
     IKqpStreamingQueryController* const StreamingQuery;
     bool ReadyStateSent = false;
+    bool ShuttingDown = false;
 public:
     static bool UseMockEmptyPlanner;  // for tests: if true then use TKqpMockEmptyPlanner that leads to the error
     THashMap<ui32, TActorId> ResultChannels;

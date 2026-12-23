@@ -3,6 +3,7 @@
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/protos/kqp_tablemetadata.pb.h>
 #include <ydb/core/protos/kqp_physical.pb.h>
+#include <ydb/core/protos/kqp_physical_types.pb.h>
 #include <ydb/core/protos/data_events.pb.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
 #include <ydb/core/tx/data_events/events.h>
@@ -69,7 +70,7 @@ public:
 
     void AddInputRow(TConstArrayRef<TCell> inputRow);
 
-    void BuildLockRequests(const TPartitionInfo& partitioning, ui64& requestId);
+    std::vector<ui64> BuildLockRequests(const TPartitionInfo& partitioning, ui64& requestId);
 
     void RebuildLockRequest(ui64 prevRequestId, ui64& newRequestId);
 

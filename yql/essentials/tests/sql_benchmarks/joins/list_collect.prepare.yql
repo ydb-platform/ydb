@@ -1,0 +1,8 @@
+SELECT
+    0L AS _yql_ljc_key_0,
+    IF(index % 2L == 0L, Just(index), Nothing(Int64?)) AS _yql_ljc_left_value,
+    IF(index % 2L != 0L, Just(index), Nothing(Int64?)) AS _yql_ljc_right_value,
+    IF(index % 2L == 0L, 0U, 1U) AS _yql_table_index
+FROM
+    Input
+;

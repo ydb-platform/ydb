@@ -39,6 +39,29 @@ TExprBase BuildOptionalIf(const TExprBase& predicate, const TExprBase& value, TE
 
 namespace NKikimr::NKqp::NLookupJoinBuilder {
 
+TLookupProjection BuildLookupProjection(const TOpTableLookup& lookup, const TPhysicalNames& names,
+                                        const TInfoUnitRegistry& registry, TExprContext& ctx) {
+    // A lookup join can still use fetched columns in its filter or residual keys.
+    // For ordinary lookups only the columns consumed above the lookup are needed.
+    const auto& liveOut = GetLiveOut(&lookup);
+    TVector<TExprNode::TPtr> columns;
+    TVector<std::pair<TString, TString>> renames;
+    THashSet<TString> fetched;
+    for (const auto id : lookup.GetColumns()) {
+        if (!lookup.IsJoin() && !liveOut.Contains(id)) {
+            continue;
+        }
+        const auto column = registry.Get(id).GetColumnName();
+        if (fetched.insert(column).second) {
+            columns.push_back(ctx.NewAtom(lookup.Pos, column));
+        }
+        if (!lookup.IsJoin()) {
+            renames.emplace_back(column, names.Get(id));
+        }
+    }
+    return {ctx.NewList(lookup.Pos, std::move(columns)), std::move(renames)};
+}
+
 // Translate an upstream IU row to the storage lookup-key contract. Join mode
 // additionally preserves the left payload and optional-prefix behavior.
 TLookupKeysResult BuildLookupKeys(TOpTableLookup& lookup, TExprNode::TPtr inputStage, TExprContext& ctx, const TPhysicalNames& names) {
@@ -48,8 +71,10 @@ TLookupKeysResult BuildLookupKeys(TOpTableLookup& lookup, TExprNode::TPtr inputS
         TVector<std::pair<TString, TString>> columns;
         TVector<const TItemExprType*> types;
         for (const auto& [id, column] : lookup.LookupKeys.Items()) {
+            const auto* keyType = input.GetIUType(id, ctx);
+            Y_ENSURE(keyType, "Lookup key type is not available");
             columns.emplace_back(names.Get(id), column);
-            types.push_back(ctx.MakeType<TItemExprType>(column, input.GetIUType(id, ctx)));
+            types.push_back(ctx.MakeType<TItemExprType>(column, keyType));
         }
         auto stage = NPhysicalConvertionUtils::TransformStageOutput(inputStage, [&](TExprNode::TPtr body) {
             return NPhysicalConvertionUtils::BuildRenameMap(body, columns, ctx);

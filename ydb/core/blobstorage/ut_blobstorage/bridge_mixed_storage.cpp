@@ -349,7 +349,7 @@ Y_UNIT_TEST_SUITE(BridgeMixedStorage) {
         const TLogoBlobID id(100501, 1, 1, 0, data.size(), 0);
         const TInstant deadline = env.Runtime->GetClock() + TDuration::Seconds(5);
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, ordinary, new TEvBlobStorage::TEvPut(id, data, deadline));
+            SendToBSProxy(edge, ordinary, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, deadline));
         });
         auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false,
             deadline + TDuration::Seconds(10));

@@ -1,0 +1,5 @@
+SELECT
+    ListCollect(ListFlatMap(ListFromRange(1L, 17L), ($item) -> (AsList(-$item, $item)))) AS values
+FROM
+    Input
+;

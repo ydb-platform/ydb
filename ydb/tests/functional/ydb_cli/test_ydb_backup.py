@@ -5,6 +5,7 @@ from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.oss.ydb_sdk_import import ydb
 
+from email.utils import parsedate_to_datetime
 from hamcrest import assert_that, is_, contains_inanyorder, has_items, equal_to
 import enum
 import json
@@ -389,60 +390,72 @@ class BaseTestBackupInFiles(BaseCliTestWithDatabase):
         self.create_user("eve")
 
 
-class TestDumpGeneratedColumns(BaseCliTestWithDatabase):
+class TestDumpColumnExpressions(BaseCliTestWithDatabase):
+    column_definitions = {
+        "STORED": "generated_stored Int32 GENERATED ALWAYS AS (value + 1) STORED",
+        "VIRTUAL": "generated_virtual Int32 GENERATED ALWAYS AS (value + 1) VIRTUAL",
+        "DEFAULT": "default_value Uint64 DEFAULT RandomNumber(1) * 0ul + 42ul",
+    }
+
     @classmethod
     def get_cluster_configurator(cls):
-        return KikimrConfigGenerator(extra_feature_flags=["enable_generated_stored", "enable_generated_virtual"])
+        return KikimrConfigGenerator(extra_feature_flags=[
+            "enable_generated_stored", "enable_generated_virtual", "enable_default_from_expression",
+        ])
+
+    @staticmethod
+    def assert_dump_rejected(result, table_path, expression_kinds, backup_files_dir):
+        expression_type = "DEFAULT expressions" if "DEFAULT" in expression_kinds else "generated columns"
+        assert result.exit_code != 0, result.stdout
+        assert "UNSUPPORTED" in result.stderr, result.stderr
+        assert f"exporting tables with {expression_type} is not supported" in result.stderr, result.stderr
+        assert table_path in result.stderr, result.stderr
+        assert not os.path.exists(backup_files_dir)
 
     @pytest.mark.parametrize(
-        "generated_kinds",
-        [("STORED",), ("VIRTUAL",), ("STORED", "VIRTUAL")],
-        ids=["stored", "virtual", "stored_and_virtual"],
+        "expression_kinds",
+        [("STORED",), ("VIRTUAL",), ("STORED", "VIRTUAL"), ("DEFAULT",)],
+        ids=["stored", "virtual", "stored_and_virtual", "default_expression"],
     )
     @pytest.mark.parametrize(
         "dump_options",
         [[], ["--consistency-level", "table"], ["--avoid-copy"], ["--scheme-only"]],
         ids=["database_copy", "table_copy", "avoid_copy", "scheme_only"],
     )
-    def test_dump_rejects_generated_columns(self, generated_kinds, dump_options):
-        table_name = "_".join(("generated_columns", *generated_kinds, *dump_options)).replace("-", "_").lower()
-        generated_columns = ",\n".join(
-            f"generated_{kind.lower()} Int32 GENERATED ALWAYS AS (value + 1) {kind}"
-            for kind in generated_kinds
-        )
+    def test_dump_rejects_column_expressions(self, expression_kinds, dump_options):
+        table_name = "_".join(("column_expressions", *expression_kinds, *dump_options)).replace("-", "_").lower()
+        table_path = f"/Root/{table_name}"
+        expression_columns = ",\n".join(self.column_definitions[kind] for kind in expression_kinds)
         self.execute_ydb_cli_command(["sql", "-s", f"""
             CREATE TABLE `{table_name}` (
                 key Uint32 NOT NULL,
                 value Int32,
-                {generated_columns},
+                {expression_columns},
                 PRIMARY KEY (key)
             );
         """])
         self.execute_ydb_cli_command([
             "sql", "-s", f"UPSERT INTO `{table_name}` (key, value) VALUES (1, 42);",
         ])
-        self.execute_ydb_cli_command(["scheme", "describe", f"/Root/{table_name}"])
+        self.execute_ydb_cli_command(["scheme", "describe", table_path])
 
         backup_files_dir = yatest.common.output_path(table_name + "_dump")
         result = self.execute_ydb_cli_command([
-            "tools", "dump", "--path", f"/Root/{table_name}", "--output", backup_files_dir,
+            "tools", "dump", "--path", table_path, "--output", backup_files_dir,
         ] + dump_options, check_exit_code=False)
 
-        assert result.exit_code != 0, result.stdout
-        assert "UNSUPPORTED" in result.stderr, result.stderr
-        assert "exporting tables with generated columns is not supported" in result.stderr, result.stderr
-        assert f"/Root/{table_name}" in result.stderr, result.stderr
-        assert not os.path.exists(backup_files_dir)
+        self.assert_dump_rejected(result, table_path, expression_kinds, backup_files_dir)
 
-    @pytest.mark.parametrize("generated_kind", ["STORED", "VIRTUAL"])
+    @pytest.mark.parametrize("expression_kind", ["STORED", "VIRTUAL", "DEFAULT"])
     @pytest.mark.parametrize(
         "dump_options",
         [[], ["--consistency-level", "table"]],
         ids=["database_copy", "table_copy"],
     )
-    def test_dump_validates_directory_before_copying(self, generated_kind, dump_options):
-        folder_name = "_".join(("validate_before_copy", generated_kind, *dump_options)).replace("-", "_").lower()
+    def test_dump_validates_directory_before_copying(self, expression_kind, dump_options):
+        folder_name = "_".join(("validate_before_copy", expression_kind, *dump_options)).replace("-", "_").lower()
         folder_path = f"/Root/{folder_name}"
+        table_path = f"{folder_path}/nested/expressions"
         self.driver.scheme_client.make_directory(folder_path)
         self.driver.scheme_client.make_directory(f"{folder_path}/nested")
         session = self.driver.table_client.session().create()
@@ -450,10 +463,10 @@ class TestDumpGeneratedColumns(BaseCliTestWithDatabase):
         # The nested table is visited after the regular table, regardless of
         # the order in which ListDirectory returns the root's children.
         self.execute_ydb_cli_command(["sql", "-s", f"""
-            CREATE TABLE `{folder_path}/nested/generated` (
+            CREATE TABLE `{table_path}` (
                 key Uint32 NOT NULL,
                 value Int32,
-                generated Int32 GENERATED ALWAYS AS (value + 1) {generated_kind},
+                {self.column_definitions[expression_kind]},
                 PRIMARY KEY (key)
             );
         """])
@@ -464,11 +477,8 @@ class TestDumpGeneratedColumns(BaseCliTestWithDatabase):
             "-vv", "tools", "dump", "--path", folder_path, "--output", backup_files_dir,
         ] + dump_options, check_exit_code=False)
 
-        assert result.exit_code != 0, result.stdout
-        assert "UNSUPPORTED" in result.stderr, result.stderr
-        assert "exporting tables with generated columns is not supported" in result.stderr, result.stderr
+        self.assert_dump_rejected(result, table_path, (expression_kind,), backup_files_dir)
         assert "Copy table" not in result.stderr, result.stderr
-        assert not os.path.exists(backup_files_dir)
         root_children_after = {child.name for child in self.driver.scheme_client.list_directory("/Root").children}
         assert root_children_after == root_children_before
 
@@ -504,21 +514,21 @@ class TestDumpGeneratedColumns(BaseCliTestWithDatabase):
         else:
             assert os.path.getsize(data_file) > 0
 
-    @pytest.mark.parametrize("generated_kind", ["STORED", "VIRTUAL"])
+    @pytest.mark.parametrize("expression_kind", ["STORED", "VIRTUAL", "DEFAULT"])
     @pytest.mark.parametrize(
         "dump_options",
         [[], ["--consistency-level", "table"], ["--avoid-copy"], ["--scheme-only"]],
         ids=["database_copy", "table_copy", "avoid_copy", "scheme_only"],
     )
-    def test_dump_skips_omitted_generated_columns(self, generated_kind, dump_options):
-        folder_name = "_".join(("omitted_generated", generated_kind, *dump_options)).replace("-", "_").lower()
+    def test_dump_skips_omitted_column_expressions(self, expression_kind, dump_options):
+        folder_name = "_".join(("omitted_expressions", expression_kind, *dump_options)).replace("-", "_").lower()
         folder_path = f"/Root/{folder_name}"
         self.driver.scheme_client.make_directory(folder_path)
         self.execute_ydb_cli_command(["sql", "-s", f"""
             CREATE TABLE `{folder_path}/omitted` (
                 key Uint32 NOT NULL,
                 value Int32,
-                generated Int32 GENERATED ALWAYS AS (value + 1) {generated_kind},
+                {self.column_definitions[expression_kind]},
                 PRIMARY KEY (key)
             );
         """])
@@ -536,14 +546,14 @@ class TestDumpGeneratedColumns(BaseCliTestWithDatabase):
         if "--scheme-only" not in dump_options:
             assert os.path.isfile(os.path.join(backup_files_dir, "included", "data_00.csv"))
 
-    @pytest.mark.parametrize("generated_kind", ["STORED", "VIRTUAL"])
-    def test_dump_changefeed_of_generated_table(self, generated_kind):
-        table_path = f"/Root/generated_changefeed_{generated_kind.lower()}"
+    @pytest.mark.parametrize("expression_kind", ["STORED", "VIRTUAL", "DEFAULT"])
+    def test_dump_changefeed_of_table_with_column_expression(self, expression_kind):
+        table_path = f"/Root/expression_changefeed_{expression_kind.lower()}"
         self.execute_ydb_cli_command(["sql", "-s", f"""
             CREATE TABLE `{table_path}` (
                 key Uint32 NOT NULL,
                 value Int32,
-                generated Int32 GENERATED ALWAYS AS (value + 1) {generated_kind},
+                {self.column_definitions[expression_kind]},
                 PRIMARY KEY (key)
             );
         """])
@@ -551,7 +561,7 @@ class TestDumpGeneratedColumns(BaseCliTestWithDatabase):
             ALTER TABLE `{table_path}` ADD CHANGEFEED feed WITH (MODE = 'UPDATES', FORMAT = 'JSON');
         """])
 
-        backup_files_dir = yatest.common.output_path(f"changefeed_{generated_kind.lower()}_dump")
+        backup_files_dir = yatest.common.output_path(f"changefeed_{expression_kind.lower()}_dump")
         self.execute_ydb_cli_command([
             "tools", "dump", "--path", f"{table_path}/feed", "--output", backup_files_dir,
         ])
@@ -871,6 +881,14 @@ class TestSingleBackupRestore(BaseTestBackupInFiles):
 
 
 class TestTopicBackupRestore(BaseTestBackupInFiles):
+    @classmethod
+    def get_cluster_configurator(cls):
+        configurator = super().get_cluster_configurator()
+        quoting = configurator.yaml_config["pqconfig"]["quoting_config"]
+        quoting["partition_read_quota_is_twice_write_quota"] = True
+        quoting["max_parallel_consumers_per_partition"] = 2
+        return configurator
+
     def test_topic_backup_restore(self):
         source = "/Root/folder"
         restored = "/Root/restored_topic"
@@ -888,6 +906,10 @@ class TestTopicBackupRestore(BaseTestBackupInFiles):
         ])
         src_desc = self.driver.topic_client.describe_topic(src_topic, include_stats=False)
         assert {consumer.name for consumer in src_desc.consumers} == {"consumer_a", shared_consumer}
+        src_proto = self.execute_ydb_cli_command([
+            "scheme", "describe", src_topic, "--format", "proto-json-base64",
+        ])
+        assert int(json.loads(src_proto.stdout)["partition_total_read_speed_bytes_per_second"]) > 0
 
         # Orders publish changes to a feed with a streaming consumer and a shared worker.
         # The shared worker sends poison messages to a persistent topic outside the backup.
@@ -915,6 +937,8 @@ class TestTopicBackupRestore(BaseTestBackupInFiles):
         self.execute_ydb_cli_command(["tools", "dump", "--path", source, "--output", backup_dir])
         assert sorted(os.listdir(backup_dir)) == [topic_name, "orders"]
         assert sorted(os.listdir(os.path.join(backup_dir, topic_name))) == ["create_topic.pb", "permissions.pb"]
+        with open(os.path.join(backup_dir, topic_name, "create_topic.pb"), encoding="utf-8") as topic_backup:
+            assert "partition_total_read_speed_bytes_per_second:" not in topic_backup.read()
         assert sorted(os.listdir(os.path.join(backup_dir, "orders", "updates"))) == [
             "changefeed_description.pb", "topic_description.pb",
         ]
@@ -925,6 +949,14 @@ class TestTopicBackupRestore(BaseTestBackupInFiles):
         assert are_permissions_the_same_for_two_paths(self.driver.scheme_client, src_topic, dst_topic)
         assert are_topic_descriptions_equivalent(self.driver, src_topic, dst_topic)
         assert are_topic_descriptions_equivalent(self.driver, src_feed, dst_feed)
+
+        restored_consumer = self.execute_ydb_cli_command([
+            "scheme", "describe", f"{dst_topic}/{shared_consumer}",
+        ]).stdout
+        read_from, = [
+            line.removeprefix("Read from: ") for line in restored_consumer.splitlines() if line.startswith("Read from: ")
+        ]
+        assert parsedate_to_datetime(read_from).timestamp() == 1000000000
 
         worker = self.execute_ydb_cli_command([
             "topic", "consumer", "describe", dst_feed, "--consumer", "order_worker", "--format", "proto-json-base64",
@@ -1063,6 +1095,30 @@ class TestBackupRestoreInRootSchemeOnly(BaseTestBackupInFiles):
         )
 
 
+class TestRestoreDestinationPath(BaseTestBackupInFiles):
+    def test_parent_path_component(self, tmp_path):
+        scheme = self.driver.scheme_client
+        scheme.make_directory("/Root/source")
+        scheme.make_directory("/Root/source/child")
+        archive = str(tmp_path / "dump")
+        self.execute_ydb_cli_command(["tools", "dump", "--path", "source", "--output", archive, "--scheme-only"])
+        restore = ["tools", "restore", "--input", archive, "--path"]
+
+        for path in ("../copy", "/Root/old/../copy", "/Root/copy/.."):
+            result = self.execute_ydb_cli_command(restore + [path], check_exit_code=False)
+            assert result.exit_code != 0, path
+            assert "Restore destination must not contain '..' path components" in result.stderr, result.stderr
+            assert self.scheme_listdir("/Root") == ["source"], path
+
+        for path, destination in (
+            ("./copy", "/Root/copy"),
+            ("copy.v2", "/Root/copy.v2"),
+            ("copy..v2", "/Root/copy..v2"),
+        ):
+            self.execute_ydb_cli_command(restore + [path])
+            assert self.scheme_listdir(destination) == ["child"], path
+
+
 class TestIncompleteBackup(BaseTestBackupInFiles):
     def test_incomplete_backup_will_not_be_restored(self):
         self.driver.scheme_client.make_directory('/Root/folder')
@@ -1104,6 +1160,60 @@ class TestIncompleteBackup(BaseTestBackupInFiles):
         assert self.scheme_listdir("/Root/restored") == ["table"]
         assert are_tables_descriptions_the_same(session, "/Root/folder/table", "/Root/restored/table")
         assert self.scheme_listdir("/Root/folder") == ["table"]
+
+        # A corrupt non-key value passes local key parsing, but the server rejects the batch.
+        with open(data_file, "wb") as data:
+            data.write(contents.replace(b",6,", b",bad-number,"))
+        result = self.execute_ydb_cli_command(restore + ["--replace", "--save-partial-result"], check_exit_code=False)
+        assert result.exit_code != 0
+        assert "bad-number" in result.stderr, result.stderr
+        assert f"{data_file}:1-{len(contents.splitlines())}" in result.stderr, result.stderr
+        assert not any(part.rows for part in session.read_table("/Root/restored/table"))
+
+
+class TestMixedStorageBackupRestore(BaseTestBackupInFiles):
+    def test_import_data_restores_event_log_and_daily_totals(self, tmp_path):
+        source, target = "/Root/metrics", "/Root/recovered"
+        self.driver.scheme_client.make_directory(source)
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            pool.execute_with_retries(f"""
+                CREATE TABLE `{source}/events` (
+                    tenant Utf8, recorded_at Timestamp, delta Int64, seq Int32,
+                    PRIMARY KEY (tenant, recorded_at, seq)
+                ) WITH (PARTITION_AT_KEYS = (("west"u)));
+            """)
+            pool.execute_with_retries(f"""
+                CREATE TABLE `{source}/daily` (
+                    day Date NOT NULL, total Int64, PRIMARY KEY (day)
+                ) PARTITION BY HASH(day) WITH (STORE = COLUMN);
+            """)
+            pool.execute_with_retries(f"""
+                UPSERT INTO `{source}/events` (tenant, recorded_at, seq, delta) VALUES
+                    ("east,1"u, Timestamp("2025-01-01T10:00:00Z"), 1, 10),
+                    ("east,1"u, Timestamp("2025-01-01T10:00:00Z"), 2, -3),
+                    ("west"u, Timestamp("2025-01-01T10:00:00Z"), NULL, 5);
+            """)
+            pool.execute_with_retries(f"""
+                UPSERT INTO `{source}/daily` (day, total) VALUES (Date("2025-01-01"), 12);
+            """)
+
+            backup = str(tmp_path / "metrics")
+            self.execute_ydb_cli_command(["tools", "dump", "--path", source, "--output", backup, "--avoid-copy"])
+            restore = ["--verbose", "tools", "restore", "--input", backup, "--path", target, "--import-data"]
+            oversized = self.execute_ydb_cli_command(restore + ["--upload-batch-bytes", "32MiB"], check_exit_code=False)
+            assert oversized.exit_code != 0
+            assert "--upload-batch-bytes cannot be larger" in oversized.stderr
+            assert self.scheme_listdir("/Root") == ["metrics"]
+            result = self.execute_ydb_cli_command(restore + ["--in-flight", "1", "--rps", "100"])
+            assert f"{target}/daily" in result.stderr and "falling back to BulkUpsert" in result.stderr, result.stderr
+
+            def read_rows(path, table, order):
+                result, = pool.execute_with_retries(f"SELECT * FROM `{path}/{table}` ORDER BY {order};")
+                return result.rows
+
+            for table, order in (("events", "tenant, recorded_at, seq"), ("daily", "day")):
+                expected = read_rows(source, table, order)
+                assert expected and read_rows(target, table, order) == expected
 
 
 class TestAlterBackupRestore(BaseTestBackupInFiles):
@@ -1189,6 +1299,17 @@ class TestAlterBackupRestore(BaseTestBackupInFiles):
             are_tables_the_same(session, self.driver.scheme_client, "/Root/folder/table", "/Root/restored/table"),
             is_(True)
         )
+
+        # Previewing the old backup after a schema migration must preserve the new column and its data.
+        session.execute_scheme("ALTER TABLE `/Root/restored/table` ADD COLUMN note Utf8;")
+        session.transaction().execute('UPDATE `/Root/restored/table` SET note = "keep"u WHERE a = 5;', commit_tx=True)
+        preview = self.execute_ydb_cli_command([
+            "tools", "restore", "--path", "/Root/restored", "--input", backup_files_dir, "--dry-run",
+        ], check_exit_code=False)
+        assert preview.exit_code != 0
+        assert "Columns differ" in preview.stderr and "note" in preview.stderr, preview.stderr
+        result, = session.transaction().execute("SELECT note FROM `/Root/restored/table` WHERE a = 5;", commit_tx=True)
+        assert [row.note for row in result.rows] == ["keep"]
 
 
 class BasePermissionsBackupRestore(BaseTestBackupInFiles):
@@ -1341,7 +1462,13 @@ class TestPermissionsBackupRestoreFolderWithTable(BasePermissionsBackupRestore):
 
         # Create table and modify permissions on it
         create_table_with_data(session, "folder/table")
-        table_permissions = {"bob": {"ydb.generic.read", "ydb.generic.write"}}
+        table_permissions = {
+            "alice": {"ydb.generic.list"},
+            "bob": {"ydb.generic.read", "ydb.generic.write"},
+        }
+        self.execute_ydb_cli_command([
+            "scheme", "permissions", "grant", "folder/table", "alice", "-p", "ydb.generic.list",
+        ])
         self.execute_ydb_cli_command([
             "scheme", "permissions", "grant", "folder/table", "bob",
             "-p", "ydb.generic.read", "-p", "ydb.generic.write",
@@ -1356,7 +1483,7 @@ class TestPermissionsBackupRestoreFolderWithTable(BasePermissionsBackupRestore):
         self.execute_ydb_cli_command([
             "scheme", "permissions", "revoke", "folder/table", "bob", "-p", "ydb.generic.write",
         ])
-        table_permissions = {"bob": {"ydb.generic.read"}}
+        table_permissions["bob"] = {"ydb.generic.read"}
         self.assert_permissions(
             "/Root/folder/table", table_permissions,
             self.merge_permissions(folder_effective_permissions, table_permissions),
@@ -1364,7 +1491,7 @@ class TestPermissionsBackupRestoreFolderWithTable(BasePermissionsBackupRestore):
         self.execute_ydb_cli_command([
             "scheme", "permissions", "set", "folder/table", "bob", "-p", "ydb.generic.list",
         ])
-        table_permissions = {"bob": {"ydb.generic.list"}}
+        table_permissions["bob"] = {"ydb.generic.list"}
         self.assert_permissions(
             "/Root/folder/table", table_permissions,
             self.merge_permissions(folder_effective_permissions, table_permissions),
@@ -1382,6 +1509,12 @@ class TestPermissionsBackupRestoreFolderWithTable(BasePermissionsBackupRestore):
         self.assert_permissions(
             "/Root/folder/table", table_permissions, table_effective_permissions, check_listing=True,
         )
+
+        # A private table in the same folder must stay isolated after restore.
+        create_table_with_data(session, "folder/private")
+        self.execute_ydb_cli_command(["scheme", "permissions", "chown", "folder/private", "eve"])
+        self.execute_ydb_cli_command(["scheme", "permissions", "clear-inheritance", "folder/private"])
+        self.assert_permissions("/Root/folder/private", {}, {}, interrupted=True)
 
         # Backup folder with table
         backup_files_dir = output_path(self.test_name, "test_folder_with_table", "backup_files_dir")
@@ -1430,7 +1563,13 @@ class TestPermissionsBackupRestoreFolderWithTable(BasePermissionsBackupRestore):
             "/Root/restored/folder/table", table_permissions, table_effective_permissions,
         )
 
-        # Discard the restored table's local exception without changing its source.
+        private = "/Root/restored/folder/private"
+        self.assert_permissions(private, {}, {}, interrupted=True)
+        details = self.execute_ydb_cli_command(["scheme", "describe", private, "--permissions"]).stdout
+        assert "Owner: eve" in details
+        assert "Is permission inheritance interrupted: true" in details
+
+        # Clear the restored table's local permissions without changing its source.
         self.execute_ydb_cli_command(["scheme", "permissions", "clear", "restored/folder/table"])
         self.assert_permissions("/Root/restored/folder/table", {}, folder_effective_permissions, check_listing=True)
         self.assert_permissions("/Root/folder/table", table_permissions, table_effective_permissions)
@@ -2047,14 +2186,14 @@ class BaseTestMultipleClusterBackupInFiles(BaseTestClusterBackupInFiles):
         super().teardown_class()
 
     @classmethod
-    def restore(cls, command, input, additional_args=[], token=""):
+    def restore(cls, command, input, additional_args=[], token="", check_exit_code=True):
         backup_files_dir = os.path.join(
             yatest.common.output_path(),
             cls.test_name,
             input
         )
 
-        yatest.common.execute(
+        return yatest.common.execute(
             [
                 backup_bin(),
                 "--verbose",
@@ -2064,12 +2203,13 @@ class BaseTestMultipleClusterBackupInFiles(BaseTestClusterBackupInFiles):
             + command
             + ["--input", backup_files_dir, "-w", "240s"]
             + additional_args,
-            env={"YDB_TOKEN": token}
+            env={"YDB_TOKEN": token},
+            check_exit_code=check_exit_code,
         )
 
     @classmethod
-    def restore_cluster_backup(cls, input="backup_files_dir", additional_args=[]):
-        cls.restore(
+    def restore_cluster_backup(cls, input="backup_files_dir", additional_args=[], check_exit_code=True):
+        return cls.restore(
             [
                 "--database", cls.restore_root_dir,
                 "admin", "cluster", "restore"
@@ -2077,6 +2217,7 @@ class BaseTestMultipleClusterBackupInFiles(BaseTestClusterBackupInFiles):
             input,
             additional_args,
             token=cls.restore_cluster.config.default_clusteradmin,
+            check_exit_code=check_exit_code,
         )
 
     @classmethod
@@ -2090,6 +2231,15 @@ class BaseTestMultipleClusterBackupInFiles(BaseTestClusterBackupInFiles):
             input,
             additional_args
         )
+
+    @classmethod
+    def restored_group_members(cls):
+        with ydb.QuerySessionPool(cls.restore_driver, size=1) as pool:
+            members, = pool.execute_with_retries(f"""
+                SELECT GroupSid, MemberSid FROM `{cls.restore_database}/.sys/auth_group_members`
+                WHERE GroupSid IN ("dbadmins"u, "people"u);
+            """)
+            return {(row.GroupSid, row.MemberSid) for row in members.rows}
 
 
 class TestClusterBackupRestore(BaseTestMultipleClusterBackupInFiles):
@@ -2111,10 +2261,22 @@ class TestClusterBackupRestore(BaseTestMultipleClusterBackupInFiles):
             "Root/db1/alter_group.sql",
         ])
 
+        # An interrupted tenant dump must fail the whole command, even when the cluster
+        # metadata is complete. Retry the same restore once the copy is complete.
+        tenant_dump = os.path.join(yatest.common.output_path(), self.test_name, "backup_files_dir", "Root", "db1")
+        marker = os.path.join(tenant_dump, "incomplete")
+        open(marker, "w").close()
+        failed = self.restore_cluster_backup(check_exit_code=False)
+        assert failed.exit_code != 0
+        error = failed.std_err.decode("utf-8")
+        assert "There is incomplete file in folder" in error and tenant_dump in error, error
+        os.remove(marker)
         self.restore_cluster_backup()
 
         self.restore_cluster.wait_tenant_up(self.restore_database, self.cluster.config.default_clusteradmin)
         self.restore_driver.wait(timeout=10)
+        # The cluster dump only includes administrators of the tenant.
+        assert self.restored_group_members() == {("dbadmins", "dbadmin1"), ("dbadmins", "dbadmin2")}
 
 
 class TestDatabaseBackupRestore(BaseTestMultipleClusterBackupInFiles):
@@ -2216,7 +2378,20 @@ class TestDatabaseBackupRestore(BaseTestMultipleClusterBackupInFiles):
         self.restore_cluster.wait_tenant_up(self.restore_database, self.cluster.config.default_clusteradmin)
         self.restore_driver.wait(timeout=10)
 
+        # The cluster backup only recreates the tenant and its access policy.
+        tenant = self.restore_driver.scheme_client.list_directory(self.restore_database)
+        assert "table" not in {entry.name for entry in tenant.children}
         self.restore_database_backup(input="database_backup")
+        assert self.restored_group_members() == {
+            ("dbadmins", "dbadmin1"), ("dbadmins", "dbadmin2"), ("people", "alice"), ("people", "bob"),
+        }
+
+        def read_table(driver, database):
+            session = driver.table_client.session().create()
+            return [row for part in session.read_table(f"{database}/table", ordered=True) for row in part.rows]
+
+        original = read_table(self.driver, self.database)
+        assert original and read_table(self.restore_driver, self.restore_database) == original
 
 
 class TestRestoreReplaceOption(BaseTestBackupInFiles):
@@ -2244,22 +2419,43 @@ class TestRestoreReplaceOption(BaseTestBackupInFiles):
                     (1000, "Alice", 100), (1001, "Alice", 110), (1002, "Bob", 120);
             """)
             pool.execute_with_retries(f"""
+                PRAGMA TablePathPrefix = '{source}';
+                CREATE VIEW `{source}/order_details` WITH security_invoker = TRUE AS
+                SELECT id, customer, amount FROM orders;
+            """)
+            pool.execute_with_retries(f"""
                 CREATE VIEW `{source}/alice_orders` WITH security_invoker = TRUE AS
-                SELECT id, amount FROM `{source}/orders` WHERE customer = "Alice"u;
+                SELECT id, amount FROM `{source}/order_details` WHERE customer = "Alice"u;
             """)
 
             def read_alice_orders(path):
                 result, = pool.execute_with_retries(f"SELECT id, amount FROM `{path}/alice_orders` ORDER BY id;")
                 return [(row.id, row.amount) for row in result.rows]
 
+            # A selective backup missing an intermediate view cannot be restored.
+            partial = output_path(self.test_name, "partial")
+            self.execute_ydb_cli_command([
+                "tools", "dump", "--path", source, "--output", partial, "--exclude", "order_details$",
+            ])
+            assert sorted(os.listdir(partial)) == ["alice_orders", "orders"]
+            result = self.execute_ydb_cli_command([
+                "tools", "restore", "--path", destination, "--input", partial,
+            ], check_exit_code=False)
+            assert result.exit_code != 0
+            assert f"{destination}/order_details" in result.stderr, result.stderr
+            assert self.scheme_listdir("/Root") == ["workspace"]
+
             backup_dir = output_path(self.test_name, "backup_files_dir")
             self.execute_ydb_cli_command(["tools", "dump", "--path", source, "--output", backup_dir])
-            assert sorted(os.listdir(backup_dir)) == ["alice_orders", "orders"]
+            assert sorted(os.listdir(backup_dir)) == ["alice_orders", "order_details", "orders"]
 
             restore = [
                 "tools", "restore", "--path", "./restoration/point", "--input", backup_dir,
                 "--import-data", "--upload-batch-bytes", "32",
             ]
+            invalid = self.execute_ydb_cli_command(restore + ["--verify-existence"], check_exit_code=False)
+            assert invalid.exit_code != 0
+            assert "--verify-existence option must be used together with the --replace" in invalid.stderr
             result = self.execute_ydb_cli_command(restore + ["--dry-run"], check_exit_code=False)
             assert result.exit_code != 0
             assert self.scheme_listdir("/Root") == ["workspace"]
@@ -2299,6 +2495,15 @@ class TestRestoreReplaceOption(BaseTestBackupInFiles):
                 assert result.exit_code != 0
                 assert self.scheme_listdir("/Root/restoration") == []
 
+            # A directory reusing the table name must survive a failed replacement.
+            self.driver.scheme_client.make_directory(f"{destination}/orders/receipts")
+            result = self.execute_ydb_cli_command(restore + ["--replace"], check_exit_code=False)
+            assert result.exit_code != 0
+            assert "Type mismatch" in result.stderr and f"{destination}/orders" in result.stderr, result.stderr
+            assert self.scheme_listdir(destination) == ["orders"]
+            assert self.scheme_listdir(f"{destination}/orders") == ["receipts"]
+            self.execute_ydb_cli_command(["scheme", "rmdir", "--force", "--recursive", destination])
+
             self.execute_ydb_cli_command(restore + ["--replace"])
             assert are_tables_the_same(session, self.driver.scheme_client, f"{source}/orders", f"{destination}/orders")
             assert read_alice_orders(destination) == expected_orders
@@ -2311,6 +2516,36 @@ class TestRestoreExternalDataSource(BaseTestBackupInFiles):
             extra_feature_flags=["enable_external_data_sources"],
             query_service_config={"available_external_data_sources": ["ObjectStorage"]},
         )
+
+    def test_restore_rebinds_external_source_to_destination_secret(self, tmp_path):
+        source = "/Root/warehouse"
+        target = "/Root/recovery"
+        self.driver.scheme_client.make_directory(source)
+        self.driver.scheme_client.make_directory(target)
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            pool.execute_with_retries("CREATE SECRET signing_key WITH (value = 'source-credential');")
+            pool.execute_with_retries(f"""
+                CREATE EXTERNAL DATA SOURCE `{source}/archive` WITH (
+                    SOURCE_TYPE = "ObjectStorage", LOCATION = "archive-bucket",
+                    AUTH_METHOD = "SERVICE_ACCOUNT", SERVICE_ACCOUNT_ID = "archiver",
+                    SERVICE_ACCOUNT_SECRET_PATH = "/Root/signing_key"
+                );
+            """)
+            path = str(tmp_path / "archive-backup")
+            self.execute_ydb_cli_command(["tools", "dump", "--path", source, "--output", path])
+            restore = ["tools", "restore", "--input", path, "--path", target]
+            missing = self.execute_ydb_cli_command(restore, check_exit_code=False)
+            assert missing.exit_code != 0
+            assert f"{target}/signing_key" in missing.stderr
+            assert "does not exist or you do not have access" in missing.stderr
+            assert not self.scheme_listdir(target)
+
+            pool.execute_with_retries(f"CREATE SECRET `{target}/signing_key` WITH (value = 'recovery-credential');")
+            self.execute_ydb_cli_command(restore)
+            result = self.execute_ydb_cli_command(["scheme", "describe", f"{target}/archive", "--format", "proto-json-base64"])
+            description = json.loads(result.stdout)
+            assert description["location"] == "archive-bucket"
+            assert description["properties"]["SERVICE_ACCOUNT_SECRET_PATH"] == f"{target}/signing_key"
 
     def test_replace_preserves_external_table_outside_backup(self):
         source = "/Root/archive_storage"
@@ -2355,6 +2590,8 @@ class TestRestoreExternalDataSource(BaseTestBackupInFiles):
             assert {path: describe(path) for path in current_objects} == current_objects
 
             pool.execute_with_retries(f"DROP EXTERNAL TABLE `{preview}`;")
+            self.execute_ydb_cli_command(restore + ["--dry-run"])
+            assert describe(archive) == current_objects[archive]
             self.execute_ydb_cli_command(restore)
             restored_archive = describe(archive)
             for field in ("data_source_path", "source_type", "location", "columns", "content"):
@@ -2494,16 +2731,26 @@ class TestReplaceSysACLOptionEnabled(BaseTestReplaceSysACLOption):
         self.ydb_cli(['tools', 'dump', '--path', '/Root', '--output', backup_files_dir])
         assert_that(os.listdir(backup_files_dir), contains_inanyorder('.sys', 'folder'))
 
-        # Remove directory
-        self.driver.scheme_client.remove_directory('/Root/folder')
-
         # Modify permissions on '.sys' dir and 'partition_stats' sys view
         new_permissions_settings = ydb.ModifyPermissionsSettings()\
             .clear_permissions()\
             .change_owner('user1')
 
-        self.driver.scheme_client.modify_permissions('/Root/.sys', new_permissions_settings)
-        self.driver.scheme_client.modify_permissions('/Root/.sys/partition_stats', new_permissions_settings)
+        sys_paths = ('/Root/.sys', '/Root/.sys/partition_stats')
+        for path in sys_paths:
+            self.driver.scheme_client.modify_permissions(path, new_permissions_settings)
+
+        # The preview must preserve both the owner and local permissions.
+        self.ydb_cli([
+            "tools", "restore", "--path", "/Root", "--input", backup_files_dir,
+            "--replace", "--replace-sys-acl", "true", "--dry-run",
+        ])
+        for path in sys_paths:
+            desc = self.driver.scheme_client.describe_path(path)
+            assert desc.owner == 'user1', path
+            assert not desc.permissions, path
+
+        self.driver.scheme_client.remove_directory('/Root/folder')
 
         # Restore the domain
         self.ydb_cli(['tools', 'restore', '--path', '/Root', '--input', backup_files_dir, '--replace-sys-acl', 'true'])

@@ -1,8 +1,5 @@
 #pragma once
 
-#include <util/generic/strbuf.h>
-#include <util/generic/string.h>
-
 namespace NKikimr::NMiniKQL {
 
 class IComputationNode;
@@ -12,11 +9,5 @@ struct TComputationNodeFactoryContext;
 
 IComputationNode* WrapKqpStreamingAggregation(
     TCallable& callable, const TComputationNodeFactoryContext& ctx, const TKqpComputeContextBase& computeCtx);
-
-namespace NPrivate {
-
-TString QuoteStreamingAggregationIdentifier(const TStringBuf& name);
-
-}   // namespace NPrivate
 
 }   // namespace NKikimr::NMiniKQL

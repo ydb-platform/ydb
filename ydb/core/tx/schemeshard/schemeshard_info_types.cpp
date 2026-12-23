@@ -1039,7 +1039,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
     if (!source && op.HasNextColumnId()) {
         if (op.GetNextColumnId() < alterData->NextColumnId || op.GetNextColumnId() > TKeyDesc::EColumnIdSystemStart) {
             errStr = TStringBuilder() << "Invalid next column id " << op.GetNextColumnId()
-                << ", expected at least " << alterData->NextColumnId << " and at most " << TKeyDesc::EColumnIdSystemStart;
+                << ", expected at least " << alterData->NextColumnId << " and at most " << ui32(TKeyDesc::EColumnIdSystemStart);
             return nullptr;
         }
         alterData->NextColumnId = op.GetNextColumnId();

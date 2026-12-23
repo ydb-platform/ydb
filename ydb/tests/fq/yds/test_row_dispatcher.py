@@ -22,7 +22,7 @@ from ydb.tests.tools.datastreams_helpers.control_plane import create_stream, del
 
 COMPUTE_NODE_COUNT = 3
 ROW_DISPATCHER_CONSUMER = 'row_dispatcher_consumer'
-CONSUMER_PRAGMA = f'PRAGMA pq.Consumer="{ROW_DISPATCHER_CONSUMER}";\n'
+CONSUMER_HINT = f'CONSUMER="{ROW_DISPATCHER_CONSUMER}"'
 
 
 def create_input_consumer(io):
@@ -129,11 +129,11 @@ class TestPqRowDispatcher(TestYdsBase):
         messages = []
         expected = []
         for case_id, (filter, expected_predicate) in enumerate(filters):
-            sql = CONSUMER_PRAGMA + Rf'''
+            sql = Rf'''
                 PRAGMA AnsiLike;
                 INSERT INTO {io.output}
                 SELECT Cast(case_id AS String) || ":" || Cast(time AS String) FROM {io.input}
-                    WITH (format=json_each_row, SCHEMA (case_id UInt64 NOT NULL, {schema}))
+                    WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (case_id UInt64 NOT NULL, {schema}))
                     WHERE case_id = {case_id} AND ({filter});
             '''
             query_id = io.create_query(sql)
@@ -175,8 +175,8 @@ class TestPqRowDispatcher(TestYdsBase):
         io = ydb_topics("test_read_raw_format_with_row_dispatcher", shared=True)
         create_input_consumer(io)
 
-        sql1 = CONSUMER_PRAGMA + Rf'''INSERT INTO {io.output}
-                    SELECT * FROM {io.input} WITH (format=raw, SCHEMA (data String NOT NULL));'''
+        sql1 = Rf'''INSERT INTO {io.output}
+                    SELECT * FROM {io.input} WITH ({CONSUMER_HINT}, format=raw, SCHEMA (data String NOT NULL));'''
 
         query_id = io.start(sql1)
         data = ['{"time" = 101;}', '{"time" = 102;}']
@@ -186,8 +186,8 @@ class TestPqRowDispatcher(TestYdsBase):
         io.wait_actor_count("FQ_ROW_DISPATCHER_SESSION", 1)
         io.stop(query_id)
 
-        sql2 = CONSUMER_PRAGMA + Rf'''INSERT INTO {io.output}
-                    SELECT * FROM {io.input} WITH (format=raw, SCHEMA (data String NOT NULL))
+        sql2 = Rf'''INSERT INTO {io.output}
+                    SELECT * FROM {io.input} WITH ({CONSUMER_HINT}, format=raw, SCHEMA (data String NOT NULL))
                     WHERE data != "romashka";'''
 
         query_id = io.start(sql2)
@@ -202,10 +202,10 @@ class TestPqRowDispatcher(TestYdsBase):
         io = ydb_topics("test_simple_not_null", shared=True)
         create_input_consumer(io)
 
-        sql = CONSUMER_PRAGMA + Rf'''
+        sql = Rf'''
             INSERT INTO {io.output}
             SELECT Cast(time as String) FROM {io.input}
-                WITH (format=json_each_row, SCHEMA (time Int32 NOT NULL, data String NOT NULL));'''
+                WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time Int32 NOT NULL, data String NOT NULL));'''
 
         query_id = io.start(sql)
         io.wait_actor_count("FQ_ROW_DISPATCHER_SESSION", 1)
@@ -233,13 +233,13 @@ class TestPqRowDispatcher(TestYdsBase):
         create_input_consumer(io)
 
         # Its not completely clear why metadatafields appear in this request(
-        sql = CONSUMER_PRAGMA + Rf'''
+        sql = Rf'''
             PRAGMA FeatureR010="prototype";
             PRAGMA config.flags("TimeOrderRecoverDelay", "-10");
             PRAGMA config.flags("TimeOrderRecoverAhead", "10");
             INSERT INTO {io.output}
             SELECT ToBytes(Unwrap(Yson::SerializeJson(Yson::From(TableRow())))) FROM {io.input}
-                WITH (format=json_each_row, SCHEMA (time Int32 NOT NULL))
+                WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time Int32 NOT NULL))
                 MATCH_RECOGNIZE(
                     ORDER BY CAST(time as Timestamp)
                     MEASURES LAST(A.time) as b_key
@@ -263,10 +263,10 @@ class TestPqRowDispatcher(TestYdsBase):
         io = ydb_topics("test_simple_optional", shared=True)
         create_input_consumer(io)
 
-        sql = CONSUMER_PRAGMA + Rf'''
+        sql = Rf'''
             INSERT INTO {io.output}
             SELECT Cast(time as String) FROM {io.input}
-                WITH (format=json_each_row, SCHEMA (time Int32 NOT NULL, data String));'''
+                WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time Int32 NOT NULL, data String));'''
 
         query_id = io.start(sql)
         io.wait_actor_count("FQ_ROW_DISPATCHER_SESSION", 1)
@@ -286,10 +286,10 @@ class TestPqRowDispatcher(TestYdsBase):
     def test_scheme_error(self, ydb_topics):
         io = ydb_topics('test_scheme_error', shared=True)
         create_input_consumer(io)
-        sql = CONSUMER_PRAGMA + Rf'''
+        sql = Rf'''
             INSERT INTO {io.output}
             SELECT Cast(time as String) FROM {io.input}
-                WITH (format=json_each_row, SCHEMA (time Int32 NOT NULL, data String NOT NULL));
+                WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time Int32 NOT NULL, data String NOT NULL));
         '''
         query_id = io.start(sql)
         io.wait_actor_count('FQ_ROW_DISPATCHER_SESSION', 1)
@@ -320,10 +320,10 @@ class TestPqRowDispatcher(TestYdsBase):
         io = ydb_topics("test_nested_types", shared=True)
         create_input_consumer(io)
 
-        sql = CONSUMER_PRAGMA + Rf'''
+        sql = Rf'''
             INSERT INTO {io.output}
             SELECT data FROM {io.input}
-                WITH (format=json_each_row, SCHEMA (time UInt64 NOT NULL, data Json NOT NULL, event String NOT NULL))
+                WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time UInt64 NOT NULL, data Json NOT NULL, event String NOT NULL))
                 WHERE event = "event1" or event = "event2" or event = "event4";'''
 
         query_id = io.start(sql)
@@ -355,11 +355,12 @@ class TestPqRowDispatcher(TestYdsBase):
         create_input_consumer(io)
 
         large_string = "abcdefghjkl1234567890+abcdefghjkl1234567890"
-        sql = CONSUMER_PRAGMA + Rf'''
+        sql = Rf'''
             INSERT INTO {io.output}
             SELECT ToBytes(Unwrap(Json::SerializeJson(Yson::From(data))))
              FROM {io.input}
                 WITH (
+                    {CONSUMER_HINT},
                     format = json_each_row,
                     SCHEMA = (
                         time UInt64 NOT NULL,
@@ -399,13 +400,10 @@ class TestPqRowDispatcher(TestYdsBase):
         io = ydb_topics('test_nested_types_without_predicate', shared=True)
         create_input_consumer(io)
 
-        sql = (
-            CONSUMER_PRAGMA
-            + Rf'''
+        sql = Rf'''
             INSERT INTO {io.output}
             SELECT data FROM {io.input}
-                WITH (format=json_each_row, SCHEMA (time UInt64 NOT NULL, data Json NOT NULL, event String NOT NULL));'''
-        )
+                WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time UInt64 NOT NULL, data Json NOT NULL, event String NOT NULL));'''
 
         query_id = io.start(sql)
         io.wait_actor_count("FQ_ROW_DISPATCHER_SESSION", 1)
@@ -581,10 +579,10 @@ class TestPqRowDispatcher(TestYdsBase):
         io = ydb_topics("test_filter_missing_fields", shared=True)
         create_input_consumer(io)
 
-        sql = CONSUMER_PRAGMA + Rf'''
+        sql = Rf'''
             INSERT INTO {io.output}
             SELECT Cast(time as String) FROM {io.input}
-                WITH (format=json_each_row, SCHEMA (time UInt64 NOT NULL, `data@data` String, event String NOT NULL))
+                WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time UInt64 NOT NULL, `data@data` String, event String NOT NULL))
                 WHERE `data@data` IS NULL;'''
 
         query_id = io.start(sql)
@@ -609,10 +607,10 @@ class TestPqRowDispatcher(TestYdsBase):
         io = ydb_topics('test_filter_use_unsupported_predicate', shared=True)
         create_input_consumer(io)
 
-        sql = CONSUMER_PRAGMA + Rf'''
+        sql = Rf'''
             INSERT INTO {io.output}
             SELECT Cast(time as String) FROM {io.input}
-                WITH (format=json_each_row, SCHEMA (time UInt64 NOT NULL, data String NOT NULL, event String NOT NULL))
+                WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time UInt64 NOT NULL, data String NOT NULL, event String NOT NULL))
                 WHERE  event LIKE 'event2%';'''
 
         query_id = io.start(sql)
@@ -631,14 +629,14 @@ class TestPqRowDispatcher(TestYdsBase):
         io = ydb_topics("test_filter_with_mr", shared=True)
         create_input_consumer(io)
 
-        sql = CONSUMER_PRAGMA + Rf'''
+        sql = Rf'''
             pragma FeatureR010="prototype";
             pragma config.flags("TimeOrderRecoverDelay", "-10");
             pragma config.flags("TimeOrderRecoverAhead", "10");
 
             $data =
                 SELECT * FROM {io.input}
-                    WITH (format=json_each_row, SCHEMA (time UInt64 NOT NULL, event_class String NOT NULL, event_type UInt64 NOT NULL))
+                    WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time UInt64 NOT NULL, event_class String NOT NULL, event_type UInt64 NOT NULL))
                     WHERE event_class = "event_class2";
 
             $match =
@@ -688,14 +686,14 @@ class TestPqRowDispatcher(TestYdsBase):
                 create_stream(topic, default_endpoint=io.endpoint)
                 external.query(f'ALTER TOPIC `{topic}` ADD CONSUMER `{io.consumer_name}`;')
 
-            sql1 = CONSUMER_PRAGMA + Rf'''
+            sql1 = Rf'''
                 INSERT INTO `{io.name}`.`{output_topic1}`
                 SELECT Cast(time as String) FROM {io.input}
-                    WITH (format=json_each_row, SCHEMA (time Int32 NOT NULL, data String NOT NULL));'''
-            sql2 = CONSUMER_PRAGMA + Rf'''
+                    WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time Int32 NOT NULL, data String NOT NULL));'''
+            sql2 = Rf'''
                 INSERT INTO `{io.name}`.`{output_topic2}`
                 SELECT Cast(time as String) FROM {io.input}
-                    WITH (format=json_each_row, SCHEMA (time Int32 NOT NULL, data String NOT NULL));'''
+                    WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time Int32 NOT NULL, data String NOT NULL));'''
             query_id1 = io.start(sql1)
             query_id2 = io.start(sql2)
             io.wait_actor_count('FQ_ROW_DISPATCHER_SESSION', 1)
@@ -712,10 +710,10 @@ class TestPqRowDispatcher(TestYdsBase):
             assert not io.read(1, topic_path=output_topic1, timeout=1)
             assert not io.read(1, topic_path=output_topic2, timeout=1)
 
-            sql3 = CONSUMER_PRAGMA + Rf'''
+            sql3 = Rf'''
                 INSERT INTO `{io.name}`.`{output_topic3}`
                 SELECT event FROM {io.input}
-                    WITH (format=json_each_row, SCHEMA (time Int32 NOT NULL, event String NOT NULL));'''
+                    WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time Int32 NOT NULL, event String NOT NULL));'''
             query_id3 = io.start(sql3)
 
             data = [
@@ -747,10 +745,10 @@ class TestPqRowDispatcher(TestYdsBase):
         io = ydb_topics("test_stop_start", shared=True, partitions=10)
         create_input_consumer(io)
 
-        sql1 = CONSUMER_PRAGMA + Rf'''
+        sql1 = Rf'''
             INSERT INTO {io.output}
             SELECT Cast(time as String) FROM {io.input}
-                WITH (format=json_each_row, SCHEMA (time Int32 NOT NULL));'''
+                WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time Int32 NOT NULL));'''
 
         query_id = io.start(sql1)
         io.wait_actor_count("FQ_ROW_DISPATCHER_SESSION", 10)
@@ -778,9 +776,9 @@ class TestPqRowDispatcher(TestYdsBase):
     def test_stop_start2(self, ydb_topics):
         io = ydb_topics("test_stop_start", shared=True)
         create_input_consumer(io)
-        sql1 = CONSUMER_PRAGMA + Rf'''INSERT INTO {io.output}
+        sql1 = Rf'''INSERT INTO {io.output}
                     SELECT Cast(time as String) FROM {io.input}
-                        WITH (format=json_each_row, SCHEMA (time Int32 NOT NULL));'''
+                        WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time Int32 NOT NULL));'''
         query_id1 = io.start(sql1)
         io.wait_actor_count("FQ_ROW_DISPATCHER_SESSION", 1)
         io.write(['{"time": 101}', '{"time": 102}'])
@@ -815,10 +813,10 @@ class TestPqRowDispatcher(TestYdsBase):
         io = ydb_topics("test_stop_start_with_filter", shared=True)
         create_input_consumer(io)
 
-        sql = CONSUMER_PRAGMA + Rf'''
+        sql = Rf'''
             INSERT INTO {io.output}
             SELECT Cast(time as String) FROM {io.input}
-                WITH (format=json_each_row, SCHEMA (time UInt64 NOT NULL))
+                WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time UInt64 NOT NULL))
                 WHERE time > 200;'''
 
         query_id = io.start(sql)
@@ -834,10 +832,10 @@ class TestPqRowDispatcher(TestYdsBase):
         io.stop(query_id)
         io.wait_actor_count("FQ_ROW_DISPATCHER_SESSION", 0)
 
-        sql = CONSUMER_PRAGMA + Rf'''
+        sql = Rf'''
             INSERT INTO {io.output}
             SELECT Cast(time as String) FROM {io.input}
-                WITH (format=json_each_row, SCHEMA (time UInt64 NOT NULL));'''
+                WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time UInt64 NOT NULL));'''
 
         io.kikimr.ydb_client.query(f'''
             ALTER STREAMING QUERY `{query_id}` SET (
@@ -862,10 +860,10 @@ class TestPqRowDispatcher(TestYdsBase):
         create_input_consumer(io)
         node_ids = sorted(io.kikimr.cluster.slots)
 
-        sql = CONSUMER_PRAGMA + Rf'''
+        sql = Rf'''
             INSERT INTO {io.output}
             SELECT Cast(time as String) FROM {io.input}
-                WITH (format=json_each_row, SCHEMA (time Int32 NOT NULL));'''
+                WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time Int32 NOT NULL));'''
 
         query_id = io.start(sql)
         io.wait_actor_count("FQ_ROW_DISPATCHER_SESSION", 4)
@@ -942,19 +940,19 @@ class TestPqRowDispatcher(TestYdsBase):
                 create_stream(topic, default_endpoint=io.endpoint)
                 external.query(f'ALTER TOPIC `{topic}` ADD CONSUMER `{io.consumer_name}`;')
 
-            sql1 = CONSUMER_PRAGMA + Rf'''
+            sql1 = Rf'''
                 INSERT INTO `{io.name}`.`{output_topic1}`
                 SELECT Unwrap(Json::SerializeJson(Yson::From(TableRow()))) FROM {io.input}
-                    WITH (format=json_each_row, SCHEMA (time Int32 NOT NULL));'''
-            sql2 = CONSUMER_PRAGMA + Rf'''
+                    WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time Int32 NOT NULL));'''
+            sql2 = Rf'''
                 INSERT INTO `{io.name}`.`{output_topic2}`
                 SELECT Unwrap(Json::SerializeJson(Yson::From(TableRow()))) FROM {io.input}
-                    WITH (format=json_each_row, SCHEMA (time Int32 NOT NULL));'''
+                    WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time Int32 NOT NULL));'''
 
-            sql3 = CONSUMER_PRAGMA + Rf'''
+            sql3 = Rf'''
                 INSERT INTO `{io.name}`.`{output_topic3}`
                 SELECT Unwrap(Json::SerializeJson(Yson::From(TableRow()))) FROM {io.input}
-                    WITH (format=json_each_row, SCHEMA (time Int32 NOT NULL));'''
+                    WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time Int32 NOT NULL));'''
             query_id1 = io.start(sql1)
             query_id2 = io.start(sql2)
             query_id3 = io.start(sql3)
@@ -1007,10 +1005,10 @@ class TestPqRowDispatcher(TestYdsBase):
         io = ydb_topics('test_many_partitions', shared=True, partitions=4)
         create_input_consumer(io)
 
-        sql = CONSUMER_PRAGMA + Rf'''
+        sql = Rf'''
             INSERT INTO {io.output}
             SELECT Cast(time as String) FROM {io.input}
-                WITH (format=json_each_row, SCHEMA (time Int32 NOT NULL));'''
+                WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time Int32 NOT NULL));'''
 
         query_id = io.start(sql)
         io.wait_actor_count("FQ_ROW_DISPATCHER_SESSION", 4)
@@ -1051,10 +1049,9 @@ class TestPqRowDispatcher(TestYdsBase):
                 consumer = ROW_DISPATCHER_CONSUMER + '_' + str(index)
                 external.query(f'ALTER TOPIC `{io.input_topic}` ADD CONSUMER `{consumer}`;')
                 queries.append(io.start(f'''
-                    PRAGMA pq.Consumer = "{consumer}";
                     INSERT INTO `{source}`.`{io.output_topic}`
                     SELECT Cast(time as String) FROM `{source}`.`{io.input_topic}`
-                        WITH (format=json_each_row, SCHEMA (time Int32 NOT NULL));
+                        WITH (CONSUMER="{consumer}", format=json_each_row, SCHEMA (time Int32 NOT NULL));
                 '''))
             io.wait_actor_count('FQ_ROW_DISPATCHER_SESSION', 4)
             for start, partition_key in ((100, 'partition_key1'), (110, 'partition_key2')):
@@ -1073,10 +1070,10 @@ class TestPqRowDispatcher(TestYdsBase):
     def test_sensors(self, ydb_topics):
         io = ydb_topics('test_sensors', shared=True)
         create_input_consumer(io)
-        query = io.start(CONSUMER_PRAGMA + f'''
+        query = io.start(f'''
             INSERT INTO {io.output}
             SELECT Cast(time as String) FROM {io.input}
-                WITH (format=json_each_row, SCHEMA (time Int32 NOT NULL));
+                WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time Int32 NOT NULL));
         ''')
 
         io.write(['{"time": 101}'])
@@ -1113,9 +1110,9 @@ class TestPqRowDispatcher(TestYdsBase):
         io = ydb_topics("test_group_by_hop_restart", shared=True)
         create_input_consumer(io)
 
-        sql1 = CONSUMER_PRAGMA + Rf'''
+        sql1 = Rf'''
             $data = SELECT * FROM {io.input}
-                WITH (format=json_each_row, SCHEMA (time String NOT NULL, project String NOT NULL));
+                WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time String NOT NULL, project String NOT NULL));
             $hop_data = SELECT
                     CAST(HOP_END() as String) as time,
                     COUNT(*) as count
@@ -1166,9 +1163,9 @@ class TestPqRowDispatcher(TestYdsBase):
         io = ydb_topics('test_group_by_hop_restart_node', shared=True)
         create_input_consumer(io)
 
-        sql1 = CONSUMER_PRAGMA + Rf'''
+        sql1 = Rf'''
             $data = SELECT * FROM {io.input}
-                WITH (format=json_each_row, SCHEMA (time String NOT NULL, project String NOT NULL));
+                WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time String NOT NULL, project String NOT NULL));
             $hop_data = SELECT
                     project,
                     CAST(HOP_END() as String) as time,
@@ -1232,9 +1229,9 @@ class TestPqRowDispatcher(TestYdsBase):
         io = ydb_topics("test_huge", shared=True)
         create_input_consumer(io)
 
-        sql = CONSUMER_PRAGMA + Rf'''
+        sql = Rf'''
             $data = SELECT * FROM {io.input}
-                WITH (format=json_each_row, SCHEMA (time UInt64 NOT NULL, sql String NOT NULL, event String NOT NULL))
+                WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time UInt64 NOT NULL, sql String NOT NULL, event String NOT NULL))
                 WHERE event = "event1" or event = "event2";
 
             $data = SELECT time, LENGTH(sql) AS len FROM $data;
@@ -1286,10 +1283,10 @@ class TestPqRowDispatcher(TestYdsBase):
             if use_binding
             else ('SCHEMA (time Int32 NOT NULL, data String NOT NULL, null_field String)')
         )
-        sql = CONSUMER_PRAGMA + Rf'''
+        sql = Rf'''
             INSERT INTO {io.output}
             SELECT data || COALESCE(cast(null_field as String), "_null") FROM {io.input}
-                WITH (format=json_each_row, `skip.json.errors` = "true", {schema});
+                WITH ({CONSUMER_HINT}, format=json_each_row, `skip.json.errors` = "true", {schema});
         '''
 
         query_id = io.start(sql)
@@ -1331,10 +1328,10 @@ class TestPqRowDispatcher(TestYdsBase):
         io = ydb_topics("test_delete_topic", shared=True)
         create_input_consumer(io)
 
-        sql = CONSUMER_PRAGMA + Rf'''
+        sql = Rf'''
             INSERT INTO {io.output}
             SELECT Cast(time as String) FROM {io.input}
-                WITH (format=json_each_row, SCHEMA (time Int32 NOT NULL, data String NOT NULL));'''
+                WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time Int32 NOT NULL, data String NOT NULL));'''
 
         query_id = io.start(sql)
         io.wait_actor_count("FQ_ROW_DISPATCHER_SESSION", 1)
@@ -1383,11 +1380,11 @@ class TestPqRowDispatcher(TestYdsBase):
         wait_ydb_row_dispatcher_sensor(io, {'sensor': 'KnownRowDispatchers'}, 2 * COMPUTE_NODE_COUNT - 1)
 
         scheduler = "PRAGMA ydb.MaxTasksPerStage = '1';" if single_node else ''
-        query = io.start(CONSUMER_PRAGMA + f'''
+        query = io.start(f'''
             {scheduler}
             INSERT INTO {io.output}
             SELECT data FROM {io.input}
-                WITH (format=json_each_row, SCHEMA (time Int32 NOT NULL, data String NOT NULL));
+                WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (time Int32 NOT NULL, data String NOT NULL));
         ''')
         io.wait_actor_count('FQ_ROW_DISPATCHER_SESSION', partitions_count)
         io.checkpoint(query)
@@ -1441,9 +1438,9 @@ class TestPqRowDispatcher(TestYdsBase):
             ]
         )
 
-        sql = CONSUMER_PRAGMA + Rf'''INSERT INTO {io.output}
+        sql = Rf'''INSERT INTO {io.output}
                     SELECT * FROM {io.input}
-                    WITH (format=json_each_row, SCHEMA (data String NOT NULL))
+                    WITH ({CONSUMER_HINT}, format=json_each_row, SCHEMA (data String NOT NULL))
                     WHERE data = "100" OR {filter};'''
 
         logging.debug(f"query text size: {str(len(sql))}")

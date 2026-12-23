@@ -493,15 +493,14 @@ public:
             PRAGMA ydb.DisableCheckpoints = "TRUE";
             PRAGMA ydb.MaxTasksPerStage = "1";
             PRAGMA ydb.StreamingAggregationStateTablePath = "{state_table}";
-            {consumer}
             $input = SELECT * FROM `source`.`{input}` WITH (
-                STREAMING = "{streaming}", FORMAT = "json_each_row",
+                {consumer}STREAMING = "{streaming}", FORMAT = "json_each_row",
                 SCHEMA (key String NOT NULL, value Int64 NOT NULL)) LIMIT 4;
             SELECT Unwrap(key || ":" || CAST(COUNT(*) AS String) || ":" || CAST(SUM(value) AS String)) AS Data
             FROM $input
             GROUP BY key;
         )", "input"_a = InputTopic, "state_table"_a = useStateTable ? "/Root/aggregationState" : "",
-            "streaming"_a = streamingInput ? "TRUE" : "FALSE", "consumer"_a = streamingInput ? "" : R"(PRAGMA pq.Consumer = "test_consumer";)");
+            "streaming"_a = streamingInput ? "TRUE" : "FALSE", "consumer"_a = streamingInput ? "" : R"(CONSUMER = "test_consumer", )");
         auto result = GetQueryClient()->ExecuteQuery(query, NQuery::TTxControl::NoTx(),
             NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full).ClientTimeout(TEST_OPERATION_TIMEOUT));
         NTestUtils::IMockPqReadSession::TPtr readSession;
@@ -2363,8 +2362,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingAggregationOutputState) {
         const auto body = [&](bool sum, bool count, TStringBuf consumer = "old") {
             TString query = fmt::format(R"(
                 PRAGMA ydb.MaxTasksPerStage = "1";
-                PRAGMA pq.Consumer = "{1}";
-                $input = SELECT * FROM `source`.`{0}` WITH (FORMAT = "json_each_row",
+                $input = SELECT * FROM `source`.`{0}` WITH (CONSUMER = "{1}", FORMAT = "json_each_row",
                     SCHEMA (key String NOT NULL, value Int64 NOT NULL));
             )", InputTopic, consumer);
             if (sum) {

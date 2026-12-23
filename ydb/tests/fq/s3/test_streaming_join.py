@@ -1,4 +1,5 @@
 from ydb.tests.fq.s3.s3_helpers import create_bucket_and_put_object
+from ydb.tests.fq.s3.sql_client import sql_string
 from ydb.tests.fq.streaming_common.common import StreamingTestBase
 
 
@@ -10,7 +11,10 @@ class TestTopicS3Join(StreamingTestBase):
         sql = f'''
             PRAGMA ydb.HashJoinMode='grace';
             SELECT input_rows.Data AS Fruit, dictionary.Price AS Price
-            FROM {topic} WITH (STREAMING='TRUE', FORMAT=raw, SCHEMA=(Data String NOT NULL)) AS input_rows
+            FROM {topic} WITH (
+                CONSUMER={sql_string(self.consumer_name)}, STREAMING='TRUE',
+                FORMAT=raw, SCHEMA=(Data String NOT NULL)
+            ) AS input_rows
             LEFT JOIN (
                 SELECT Fruit, Price FROM `{client.path(source)}`.`fruits.csv`
                 WITH (FORMAT=csv_with_names, SCHEMA=(Fruit String NOT NULL, Price Int32 NOT NULL))

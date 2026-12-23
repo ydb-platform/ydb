@@ -1266,8 +1266,7 @@ FROM `{table_name}`"""
 
         kikimr.ydb_client.query(f'''
             CREATE STREAMING QUERY `{query_name}` AS DO BEGIN
-                PRAGMA pq.Consumer = "{self.consumer_name}";
-                INSERT INTO {out} SELECT Data FROM {inp};
+                INSERT INTO {out} SELECT Data FROM {inp} WITH (CONSUMER = "{self.consumer_name}");
             END DO;
         ''')
         try:
@@ -1342,8 +1341,7 @@ FROM `{table_name}`"""
 
         result_sets = kikimr.ydb_client.query(
             f'''
-            PRAGMA pq.Consumer = "{self.consumer_name}";
-            SELECT Data FROM {inp} WITH (STREAMING = "FALSE");
+            SELECT Data FROM {inp} WITH (CONSUMER = "{self.consumer_name}", STREAMING = "FALSE");
         ''',
             timeout=60,
         )
@@ -1772,9 +1770,9 @@ FROM `{table_name}`"""
             + pragma_balancing
             + R'''PRAGMA ydb.DisableCheckpoints="true";
                 PRAGMA ydb.MaxTasksPerStage = "1";
-                PRAGMA pq.Consumer = "{consumer_name}";
                 $in = SELECT time FROM {inp}
                 WITH (
+                    CONSUMER="{consumer_name}",
                     FORMAT="json_each_row",
                     SCHEMA=(time String NOT NULL));
                 INSERT INTO {out} SELECT time FROM $in;

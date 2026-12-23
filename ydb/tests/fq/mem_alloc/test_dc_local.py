@@ -12,9 +12,9 @@ class TestAlloc:
     @pytest.mark.parametrize('kikimr', [(None, None, None)], indirect=['kikimr'])
     def test_dc_locality(self, kikimr, memory_query):
         io = memory_query('select_dc_locality', partitions=4)
-        query = io.create(f'''
+        query = io.create('''
             PRAGMA ydb.MaxTasksPerStage = '4';
-            INSERT INTO {io.output} SELECT Data FROM {io.input};
+            INSERT INTO {output} SELECT Data FROM {source};
         ''')
         placement = {}
 

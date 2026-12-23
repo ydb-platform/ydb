@@ -113,8 +113,10 @@ class TestYqStreaming(TestYdsBase):
     def test_early_finish_case1(self, ydb_topics):
         io = ydb_topics('pq_test_early_finish_case1')
         sql = f"""
-            $a = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t1 FROM {io.input} WITH (STREAMING="TRUE") limit 100;
-            $b = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t2 FROM {io.output} WITH (STREAMING="TRUE") limit 3;
+            $a = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t1 FROM {io.input}
+                WITH (CONSUMER="{io.select_consumer}", STREAMING="TRUE") limit 100;
+            $b = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t2 FROM {io.output}
+                WITH (CONSUMER="{io.select_consumer}", STREAMING="TRUE") limit 3;
             select * from $a as a
             join $b as b ON a.t1 = b.t2 limit 1;
         """
@@ -133,8 +135,10 @@ class TestYqStreaming(TestYdsBase):
     def test_early_finish_case2(self, ydb_topics):
         io = ydb_topics('pq_test_early_finish_case2')
         sql = f"""
-            $a = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t1 FROM {io.input} WITH (STREAMING="TRUE") limit 100;
-            $b = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t2 FROM {io.output} WITH (STREAMING="TRUE") limit 3;
+            $a = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t1 FROM {io.input}
+                WITH (CONSUMER="{io.select_consumer}", STREAMING="TRUE") limit 100;
+            $b = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t2 FROM {io.output}
+                WITH (CONSUMER="{io.select_consumer}", STREAMING="TRUE") limit 3;
             select * from $a as a
             join $b as b ON a.t1 = b.t2;
         """
@@ -153,8 +157,10 @@ class TestYqStreaming(TestYdsBase):
     def test_early_finish_case3(self, ydb_topics):
         io = ydb_topics('pq_test_early_finish_case3')
         sql = f"""
-            $a = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t1 FROM {io.input} WITH (STREAMING="TRUE") limit 3;
-            $b = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t2 FROM {io.output} WITH (STREAMING="TRUE") limit 3;
+            $a = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t1 FROM {io.input}
+                WITH (CONSUMER="{io.select_consumer}", STREAMING="TRUE") limit 3;
+            $b = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t2 FROM {io.output}
+                WITH (CONSUMER="{io.select_consumer}", STREAMING="TRUE") limit 3;
             select * from $a as a
             join $b as b ON a.t1 = b.t2
             limit 3;
@@ -175,8 +181,10 @@ class TestYqStreaming(TestYdsBase):
     def test_early_finish_case4(self, ydb_topics):
         io = ydb_topics('pq_test_early_finish_case4')
         sql = f"""
-            $a = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t1 FROM {io.input} WITH (STREAMING="TRUE");
-            $b = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t2 FROM {io.output} WITH (STREAMING="TRUE") limit 10;
+            $a = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t1 FROM {io.input}
+                WITH (CONSUMER="{io.select_consumer}", STREAMING="TRUE");
+            $b = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t2 FROM {io.output}
+                WITH (CONSUMER="{io.select_consumer}", STREAMING="TRUE") limit 10;
             select * from $a as a
             left join $b as b ON a.t1 = b.t2
             limit 3;
@@ -197,8 +205,10 @@ class TestYqStreaming(TestYdsBase):
     def test_early_finish_case5(self, ydb_topics):
         io = ydb_topics('pq_test_early_finish_case5')
         sql = f"""
-            $a = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t1 FROM {io.input} WITH (STREAMING="TRUE");
-            $b = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t2 FROM {io.output} WITH (STREAMING="TRUE") limit 10;
+            $a = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t1 FROM {io.input}
+                WITH (CONSUMER="{io.select_consumer}", STREAMING="TRUE");
+            $b = SELECT JSON_VALUE(Cast(Data as Json), "$.key") as t2 FROM {io.output}
+                WITH (CONSUMER="{io.select_consumer}", STREAMING="TRUE") limit 10;
             select * from $a as a
             left join $b as b ON a.t1 = b.t2
             limit 3;

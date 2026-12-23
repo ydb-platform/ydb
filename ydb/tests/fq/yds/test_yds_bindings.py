@@ -23,8 +23,8 @@ class TestBindings(StreamingTestBase):
             FROM AS_TABLE([<|foo:123, bar:"xxx"u|>, <|foo:456, bar:"yyy"u|>]);
         """)
         result_sets = client.query(f"""
-            PRAGMA pq.Consumer = '{consumer}';
             SELECT foo, bar FROM {io.input} WITH (
+                CONSUMER = '{consumer}',
                 STREAMING = 'FALSE',
                 FORMAT = json_each_row,
                 SCHEMA = (foo Int32 NOT NULL, bar Utf8 NOT NULL)

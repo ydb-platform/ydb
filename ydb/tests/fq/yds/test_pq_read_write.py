@@ -15,7 +15,6 @@ class TestPqReadWrite(TestYdsBase):
         sql = Rf'''
             PRAGMA ydb.MaxTasksPerStage="2";
             PRAGMA ydb.DisableCheckpoints="{not with_checkpoints}";
-            PRAGMA pq.Consumer="{consumer}";
 
             INSERT INTO {io.output}
             SELECT
@@ -32,7 +31,7 @@ class TestPqReadWrite(TestYdsBase):
                     FROM (
                         SELECT
                             Yson::Parse(Data) AS ys
-                        FROM {io.input}))
+                        FROM {io.input} WITH (CONSUMER = "{consumer}")))
                 GROUP BY
                     k,
                     HOP(DateTime::FromMilliseconds(CAST(Unwrap(t) as Uint32)), "PT0.005S", "PT0.01S", "PT0.01S"));'''

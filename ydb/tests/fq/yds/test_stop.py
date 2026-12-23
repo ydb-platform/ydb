@@ -15,9 +15,8 @@ class TestStop(StreamingTestBase):
         consumer = io.name + '_input_consumer'
         external.query(f'ALTER TOPIC `{io.input_topic}` ADD CONSUMER `{consumer}`;')
         query = io.start(f"""
-            PRAGMA pq.Consumer = '{consumer}';
             PRAGMA ydb.OptValidateStreamingCheckpoints = 'FALSE';
-            INSERT INTO {io.output} SELECT Data FROM {io.input} LIMIT 3;
+            INSERT INTO {io.output} SELECT Data FROM {io.input} WITH (CONSUMER = "{consumer}") LIMIT 3;
         """)
 
         messages = ['A', 'B']

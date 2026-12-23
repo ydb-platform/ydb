@@ -61,9 +61,8 @@ class TestSelectLimit(object):
 
         create_read_rule(self.input_topic, self.consumer_name)
         sql = R'''
-            PRAGMA pq.Consumer="{consumer_name}";
-            SELECT * FROM yds2.`{input_topic}` LIMIT 2;
-            SELECT * FROM yds2.`{input_topic}` LIMIT 2;
+            SELECT * FROM yds2.`{input_topic}` WITH (CONSUMER="{consumer_name}") LIMIT 2;
+            SELECT * FROM yds2.`{input_topic}` WITH (CONSUMER="{consumer_name}") LIMIT 2;
             '''.format(
             consumer_name=self.consumer_name,
             input_topic=self.input_topic,

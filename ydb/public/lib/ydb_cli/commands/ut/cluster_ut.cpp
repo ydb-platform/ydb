@@ -9,10 +9,10 @@
 namespace NYdb::NConsoleClient {
 namespace {
 
-void ValidateCommand(TVector<TString> args, TStringBuf profile = "{}") {
+void ValidateCommand(TVector<TString> args, TStringBuf profile = "{}", bool validateAndRun = false) {
     TTempFileHandle profileFile;
     profileFile.Write(profile.data(), profile.size());
-    TVector<TString> fullArgs = {"ydb", "-e", "grpc://localhost:2135", "--profile-file", profileFile.Name()};
+    TVector<TString> fullArgs = {"ydb", "-e", "grpc://127.0.0.1:0", "--profile-file", profileFile.Name()};
     fullArgs.insert(fullArgs.end(), args.begin(), args.end());
     TVector<char*> argv;
     for (auto& arg : fullArgs) {
@@ -34,6 +34,11 @@ void ValidateCommand(TVector<TString> args, TStringBuf profile = "{}") {
     TClientCommandRootCommon root("ydb", settings);
     TClientCommand::TConfig config(argv.size(), argv.data());
     root.Prepare(config);
+    if (validateAndRun) {
+        // Only for invalid inputs that must fail in leaf validation before any RPC.
+        root.ValidateAndRun(config);
+        return;
+    }
     root.ExtractParams(config);
     root.Validate(config);
 
@@ -56,6 +61,7 @@ const TVector<TVector<TString>> ClusterCommands = {
     {"dump"},
     {"restore", "--input", "unused-directory"},
     {"diagnostics", "collect"},
+    {"maintenance", "drop", "--", "-team"},
 };
 
 constexpr TStringBuf TenantProfile = R"(
@@ -87,6 +93,10 @@ Y_UNIT_TEST_SUITE(ClusterDatabaseValidation) {
     }
 
     Y_UNIT_TEST(RejectsTenantDatabase) {
+        for (const auto* option : {"-d/Root/db", "-d=/Root/db"}) {
+            UNIT_ASSERT_EXCEPTION_CONTAINS(
+                ValidateCommand({option, "admin", "cluster", "maintenance", "get", "task"}), TMisuseException, "requires a root domain");
+        }
         for (const TString& database : {"/Root/db", "/Root/db/nested", "//Root//db//"}) {
             for (const auto& command : ClusterCommands) {
                 TVector<TString> args = {"-d", database, "admin", "cluster"};
@@ -122,6 +132,23 @@ Y_UNIT_TEST_SUITE(ClusterDatabaseValidation) {
         ValidateCommand({"-d", "/Root/db", "scheme", "ls"});
         ValidateCommand({"-d", "/Root/db", "admin", "database", "dump"});
         ValidateCommand({"-d", "/Root/db", "admin", "cluster", "config", "resolve", "--from-cluster"});
+    }
+
+    Y_UNIT_TEST(NodeMaintenanceRejectsTenantBeforeSendingRequests) {
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            ValidateCommand({"-y", "-d", "/Root/db", "admin", "node", "drain", "42"}, "{}", true),
+            TMisuseException, "requires a root domain");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            ValidateCommand({"-y", "--profile", "tenant", "admin", "node", "cordon", "42"}, TenantProfile, true),
+            TMisuseException, "Database '/Root/db' is not a root domain");
+    }
+
+    Y_UNIT_TEST(MaintenanceTaskIdsAfterOptionTerminator) {
+        ValidateCommand({"admin", "cluster", "maintenance", "get", "--", "-team=test"});
+        ValidateCommand({"admin", "cluster", "maintenance", "drop", "--", "-"});
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            ValidateCommand({"admin", "cluster", "maintenance", "drop", "--", "-team", "-extra"}),
+            TMisuseException, "requires exactly 1 free arg");
     }
 
     Y_UNIT_TEST(OfflineCommandsIgnoreDatabase) {

@@ -565,8 +565,8 @@ private:
     bool CommitRetryScheduled = false;
     THashMap<ui64, TAdjustableBackoff> WriteTxIdToCommitBackoff;
     TBackoffControls CommitBackoffControls{
-        .InitialDelayMs = {100, 1, 60000},
-        .MaxDelayMs = {10000, 1, 60000},
+        .InitialDelayMs = {100, 1, 10000},
+        .MaxDelayMs = {10000, 1, 10000},
     };
 
 }; // TController

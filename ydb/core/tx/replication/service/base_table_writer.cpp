@@ -20,7 +20,9 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/services/services.pb.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
+#include <util/generic/is_in.h>
 #include <util/generic/map.h>
 #include <util/generic/maybe.h>
 #include <util/generic/set.h>
@@ -46,10 +48,16 @@ public:
         TabletIdToBackoff.erase(tabletId);
     }
 
+    void RemoveMissing(const TVector<ui64>& tabletIds) {
+        EraseNodesIf(TabletIdToBackoff, [&](const auto& item) {
+            return !IsIn(tabletIds, item.first);
+        });
+    }
+
 private:
     TBackoffControls Controls{
         .InitialDelayMs = {50, 1, 60000},
-        .MaxDelayMs = {2000, 1, 60000},
+        .MaxDelayMs = {2000, 50, 60000},
     };
     THashMap<ui64, TAdjustableBackoff> TabletIdToBackoff;
 };
@@ -182,7 +190,10 @@ class TTablePartitionWriter: public TActorBootstrapped<TTablePartitionWriter> {
     }
 
     void DelayedLeave() {
-        Schedule(Backoff->GetNextDelay(TabletId), new TEvents::TEvWakeup());
+        const auto delay = Backoff->GetNextDelay(TabletId);
+        YDB_LOG_WARN("Delay apply retry",
+            {"delayMs", delay.MilliSeconds()});
+        Schedule(delay, new TEvents::TEvWakeup());
     }
 
     void Leave(bool hardError = false) {
@@ -501,7 +512,9 @@ class TLocalTableWriter
 
         TableVersion = entry.GeneralVersion;
         KeyDesc = std::move(entry.KeyDescription);
-        CreateSenders(NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions()));
+        const auto partitionIds = NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions());
+        Backoff->RemoveMissing(partitionIds);
+        CreateSenders(partitionIds);
 
         if (!Initialized) {
             YDB_LOG_DEBUG("Send handshake",

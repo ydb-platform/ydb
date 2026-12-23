@@ -1,5 +1,4 @@
 #include "controller_impl.h"
-#include "replication_status_legacy.h"
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -19,22 +18,22 @@ bool TController::HasDeferredAlter(ui64 replicationId) const {
 void TController::SaveStatus(NIceDb::TNiceDb& db, const TReplication& replication) {
     const auto replicationId = replication.GetId();
     auto& aggregate = GetAggregate(replication);
-    const auto& status = aggregate.GetStatus();
-    const auto legacy = MakeLegacyState(status);
-    const auto record = status.GetRecord();
+    const auto status = aggregate.GetStatus();
+    const auto statusRow = aggregate.GetStatusRow();
+    const auto stateRow = aggregate.GetStateRow();
     db.Table<Schema::Replications>().Key(replicationId).Update(
-        NIceDb::TUpdate<Schema::Replications::State>(legacy.State),
-        NIceDb::TUpdate<Schema::Replications::DesiredState>(legacy.DesiredState),
-        NIceDb::TUpdate<Schema::Replications::DeferredAlter>(legacy.DeferredAlter),
+        NIceDb::TUpdate<Schema::Replications::State>(stateRow.State),
+        NIceDb::TUpdate<Schema::Replications::DesiredState>(stateRow.DesiredState),
+        NIceDb::TUpdate<Schema::Replications::DeferredAlter>(stateRow.DeferredAlter),
         NIceDb::TUpdate<Schema::Replications::Issue>(replication.GetIssue()),
-        NIceDb::TUpdate<Schema::Replications::Status>(record.Status),
-        NIceDb::TUpdate<Schema::Replications::OriginStatus>(record.Origin),
-        NIceDb::TUpdate<Schema::Replications::WaitReason>(record.WaitReason),
-        NIceDb::TUpdate<Schema::Replications::ResumeRequested>(record.ResumeRequested));
+        NIceDb::TUpdate<Schema::Replications::Status>(statusRow.Status),
+        NIceDb::TUpdate<Schema::Replications::OriginStatus>(statusRow.OriginStatus),
+        NIceDb::TUpdate<Schema::Replications::WaitReason>(statusRow.WaitReason),
+        NIceDb::TUpdate<Schema::Replications::ResumeRequested>(statusRow.ResumeRequested));
 
-    if (const auto changed = aggregate.ExtractStatusChange()) {
-        db.GetDatabase().OnPersistent([this, replicationId, changed = *changed] {
-            HandleStatusChanged(replicationId, changed);
+    if (aggregate.ExtractStatusChange()) {
+        db.GetDatabase().OnPersistent([this, replicationId, status] {
+            HandleStatusChanged(replicationId, status);
         });
     }
 }

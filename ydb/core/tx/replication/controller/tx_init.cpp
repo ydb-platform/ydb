@@ -1,5 +1,4 @@
 #include "controller_impl.h"
-#include "replication_status_legacy.h"
 #include "target_table.h"
 #include "target_topic.h"
 #include "target_cdc.h"
@@ -80,21 +79,21 @@ class TController::TTxInit: public TTxBase {
             const auto database = rowset.GetValue<Schema::Replications::Database>();
 
             auto replication = Self->Add(rid, pathId, config, database);
-            std::optional<TReplicationStatus::TRecord> savedStatus;
+            std::optional<TReplicationStatusRow> statusRow;
             if (rowset.HaveValue<Schema::Replications::Status>() && rowset.HaveValue<Schema::Replications::OriginStatus>()) {
-                savedStatus = TReplicationStatus::TRecord{
+                statusRow = TReplicationStatusRow{
                     .Status = rowset.GetValue<Schema::Replications::Status>(),
-                    .Origin = rowset.GetValue<Schema::Replications::OriginStatus>(),
+                    .OriginStatus = rowset.GetValue<Schema::Replications::OriginStatus>(),
                     .WaitReason = rowset.GetValueOrDefault<Schema::Replications::WaitReason>(0),
                     .ResumeRequested = rowset.GetValueOrDefault<Schema::Replications::ResumeRequested>(false),
                 };
             }
-            const TLegacyReplicationState legacy{
+            const TReplicationStateRow stateRow{
                 .State = state,
                 .DesiredState = desiredState,
                 .DeferredAlter = rowset.GetValueOrDefault<Schema::Replications::DeferredAlter>(false),
             };
-            Self->GetAggregate(*replication).RestoreStatus(RestoreStatus(legacy, issue, savedStatus));
+            Self->GetAggregate(*replication).Restore(stateRow, issue, statusRow);
             if (rowset.GetValueOrDefault<Schema::Replications::SourceOffsetMismatch>(false)) {
                 Self->ReplicationsWithSourceOffsetMismatch.insert(rid);
             }

@@ -30,6 +30,21 @@ bool HasRelevantTransferConfigChanges(
             != nextSpecific.GetBatching().GetFlushIntervalMilliSeconds();
 }
 
+void SendCommand(TReplicationAggregate& aggregate, TReplication::EState desiredState) {
+    switch (desiredState) {
+    case TReplication::EState::Ready:
+        return aggregate.Resume();
+    case TReplication::EState::Paused:
+        return aggregate.Pause();
+    case TReplication::EState::Done:
+        return aggregate.Finish();
+    case TReplication::EState::Removing:
+    case TReplication::EState::Error:
+        break;
+    }
+    Y_ABORT("Unexpected desired state");
+}
+
 bool RetryPausedBootstrap(
         TReplication& replication,
         NIceDb::TNiceDb& db,
@@ -327,7 +342,7 @@ public:
         }
 
         if (alter) {
-            Self->GetAggregate(*Replication).RequestState(desiredState);
+            SendCommand(Self->GetAggregate(*Replication), desiredState);
         }
 
         Replication->SetConfig(std::move(newConfig));

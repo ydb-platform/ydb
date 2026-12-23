@@ -54,9 +54,7 @@ SRCS(
     replica_checksum_table_proto.cpp
     replication.cpp
     replication_aggregate.cpp
-    replication_status.cpp
-    replication_status_legacy.cpp
-    replication_status_service.cpp
+    replication_aggregate_store.cpp
     schema_sync.cpp
     schema_sync_reporter.cpp
     resource_id_resolver.cpp
@@ -104,7 +102,7 @@ SRCS(
 )
 
 GENERATE_ENUM_SERIALIZATION(replication.h)
-GENERATE_ENUM_SERIALIZATION(replication_status.h)
+GENERATE_ENUM_SERIALIZATION(replication_aggregate.h)
 
 END()
 

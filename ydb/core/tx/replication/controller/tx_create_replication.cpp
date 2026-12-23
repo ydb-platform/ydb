@@ -63,7 +63,7 @@ public:
         }
         Replication = Self->Add(rid, pathId, std::move(*record.MutableConfig()), std::move(record.GetDatabase()));
         if (initialState == TReplication::EState::Paused) {
-            Self->GetAggregate(*Replication).RestoreStatus(TReplicationStatus(EReplicationStatus::Paused));
+            Self->GetAggregate(*Replication).Restore({.State = initialState, .DesiredState = initialState}, {}, std::nullopt);
         }
         Self->SaveStatus(db, *Replication);
 

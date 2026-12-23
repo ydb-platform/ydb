@@ -108,7 +108,14 @@ Y_UNIT_TEST_SUITE(THttpCommands) {
 
     Y_UNIT_TEST(ParserRejectsUnsupportedActionsBodiesAndNonDecimalRevisions) {
         THttpResponse error;
-        UNIT_ASSERT(ParseCommand("/api/mode", "application/json; charset=utf-8", ModeBody, error));
+        const auto mode = ParseCommand("/api/mode", "application/json; charset=utf-8", ModeBody, error);
+        UNIT_ASSERT(mode);
+        UNIT_ASSERT_VALUES_EQUAL(mode->ExpectedModeRevision, 1);
+        UNIT_ASSERT(!ParseCommand("/api/mode", "application/json; charset=utf-8",
+            R"({"mode":"observe","expected_boot_id":"boot","expected_mode_revision":"1x","request_id":"off"})", error));
+        UNIT_ASSERT_VALUES_EQUAL(error.Status, 400);
+        UNIT_ASSERT_STRING_CONTAINS(error.Body, "INVALID_COMMAND");
+
         for (const TStringBuf body : {R"({"action":"remove","snapshot_revision":"b"})",
                 R"({"action":"rejoin","snapshot_revision":"b"})", "[]", "{}", "{broken"})
         {

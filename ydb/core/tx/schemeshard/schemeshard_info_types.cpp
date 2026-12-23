@@ -4295,7 +4295,7 @@ NProtoBuf::Timestamp SecondsToProtoTimeStamp(ui64 sec) {
     return timestamp;
 }
 
-void TImportInfo::IndexDstPaths() {
+void TImportInfo::IndexDstPaths(TSchemeShard* ss) {
     if (DstPathsIndexed) {
         return;
     }
@@ -4305,7 +4305,17 @@ void TImportInfo::IndexDstPaths() {
             byPath.emplace(CanonizePath(Items[i].DstPathName), i);
         }
     }
+    const bool checkDirectories = AppData()->FeatureFlags.GetEnableDirectoryImport();
     for (const auto& [path, i] : byPath) {
+        // Existing directories are only valid targets for directory backups.
+        // Rebuild this set on restart from the items still awaiting metadata.
+        if (checkDirectories && Items[i].State == EState::GetScheme) {
+            const auto dst = TPath::Resolve(path, ss);
+            if (dst.IsResolved() && !dst.IsDeleted() && (dst->IsDirectory() || dst->IsDomainRoot())) {
+                PendingDirectoryChecks.insert(i);
+            }
+        }
+
         TStringBuf parent(path);
         parent.RNextTok('/');
         while (parent) {

@@ -4297,7 +4297,8 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
     TVector<TItem> Items;
     int WaitingSchemeObjects = 0;
     bool DstPathsIndexed = false;
-    void IndexDstPaths();
+    THashSet<ui32> PendingDirectoryChecks;
+    void IndexDstPaths(TSchemeShard* ss);
 
     TSet<TActorId> Subscribers;
 

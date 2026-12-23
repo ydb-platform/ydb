@@ -699,8 +699,13 @@ private:
     void GetScheme(TImportInfo::TPtr importInfo, ui32 itemIdx, const TActorContext& ctx) {
         Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
         auto& item = importInfo->Items.at(itemIdx);
-        importInfo->IndexDstPaths();
+        importInfo->IndexDstPaths(Self);
         if (item.SchemeGetter) {
+            return;
+        }
+        // A table targeting a directory used to fail before any other
+        // destination was created. Validate all such targets first.
+        if (!importInfo->PendingDirectoryChecks.empty() && !importInfo->PendingDirectoryChecks.contains(itemIdx)) {
             return;
         }
         if (item.DstParentIdx != Max<ui32>()) {
@@ -723,7 +728,7 @@ private:
     }
 
     void ResumePathChildren(TImportInfo::TPtr importInfo, ui32 itemIdx, TTransactionContext& txc, const TActorContext& ctx) {
-        importInfo->IndexDstPaths();
+        importInfo->IndexDstPaths(Self);
         for (ui32 child : importInfo->Items.at(itemIdx).DstChildren) {
             if (importInfo->Items[child].State == EState::GetScheme) {
                 Resume(importInfo, child, txc, ctx);
@@ -2258,7 +2263,14 @@ private:
             Self->PersistImportItemScheme(db, *importInfo, childIdx);
         }
 
-        if (!directory || importInfo->Items[msg.ItemIdx].State == EState::Done) {
+        if (importInfo->PendingDirectoryChecks.erase(msg.ItemIdx) && importInfo->PendingDirectoryChecks.empty()) {
+            // Release unrelated objects as well as children of reused directories.
+            for (ui32 i : xrange(importInfo->Items.size())) {
+                if (importInfo->Items[i].State == EState::GetScheme) {
+                    Resume(importInfo, i, txc, ctx);
+                }
+            }
+        } else if (!directory || importInfo->Items[msg.ItemIdx].State == EState::Done) {
             ResumePathChildren(importInfo, msg.ItemIdx, txc, ctx);
         }
         // A reused directory has no subsequent MkDir notification. Finishing

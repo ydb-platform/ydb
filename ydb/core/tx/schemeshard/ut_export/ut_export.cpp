@@ -4184,6 +4184,43 @@ partitioning_settings {
         TestGetExport(Runtime(), exportB, "/MyRoot", Ydb::StatusIds::SUCCESS);
     }
 
+    Y_UNIT_TEST(ImportEmptyDirectoriesChecksOccupiedDestinationsFirst) {
+        auto& env = Env();
+        auto& runtime = Runtime();
+        runtime.GetAppData().FeatureFlags.SetEnableDirectoryImport(true);
+        TestMkDir(runtime, 100, "/MyRoot", "Taken");
+        env.TestWaitNotification(runtime, 100);
+        TestCreateTable(runtime, 101, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, 101);
+        TestExport(runtime, 102, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d" scheme: HTTP
+                items { source_path: "/MyRoot/Table" destination_prefix: "backup" }
+            }
+        )", S3Port()));
+        env.TestWaitNotification(runtime, 102);
+        TestGetExport(runtime, 102, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        TBlockEvents<NKikimr::NSchemeShard::TEvPrivate::TEvImportSchemeReady> replies(runtime);
+        TestImport(runtime, 103, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d" scheme: HTTP
+                items { source_prefix: "backup" destination_path: "/MyRoot/Free" }
+                items { source_prefix: "backup" destination_path: "/MyRoot/Taken" }
+            }
+        )", S3Port()));
+        runtime.WaitFor("import checked the occupied destination", [&] { return !replies.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->ItemIdx, 1);
+        replies.Stop().Unblock();
+        env.TestWaitNotification(runtime, 103);
+        TestGetImport(runtime, 103, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Free"), {NLs::PathNotExist});
+    }
+
     Y_UNIT_TEST(ImportEmptyDirectoriesReusesConcurrentMkdirAfterReboot) {
         auto& env = Env();
         auto& runtime = Runtime();

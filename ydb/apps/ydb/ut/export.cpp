@@ -593,7 +593,7 @@ Y_UNIT_TEST_SUITE(ExportTest) {
         RunCli(ExportArgs({"--item", "src=app,dst=target", "--exclude", "/skip$"}));
     }
 
-    Y_UNIT_TEST_F(ExplicitSubtreeBelowReservedPrefixKeepsTables, TExportFixture) {
+    Y_UNIT_TEST_F(ExplicitSubtreeDefersAliasResolutionToServer, TExportFixture) {
         const TString root = GetDatabase() + "/app/export-reports/annual";
         auto& scheme = Service<TSchemeImpl>();
         scheme.SupportExplicitItems = true;
@@ -602,7 +602,7 @@ Y_UNIT_TEST_SUITE(ExportTest) {
         service.ExpectExplicitItems = true;
         service.ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
             .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key").ExpectCommonDstPrefix("dst")
-            .ExpectItem(root + "/orders", "target/orders");
+            .ExpectItem(root, "target").ExpectItem(root + "/orders", "target/orders");
         RunCli(ExportArgs({"--item", "src=app/export-reports/annual,dst=target", "--exclude", "never"}));
     }
 

@@ -481,6 +481,23 @@ class TestColumnExpressionBackups(TestColumnExpressionsBase):
             with pytest.raises(ydb.issues.Error, match="(?i)used by generated column"):
                 query.query(f"ALTER TABLE `{restored}` DROP COLUMN d")
 
+        def expected_row(key, value, **columns):
+            return (key, value, *(columns[name] for name in logical))
+
+        query.query(f"UPDATE `{restored}` SET value = 10ul WHERE key = 1")
+        assert self.select_rows(query, restored, logical)[0] == expected_row(
+            1, 10, d=77, v=30, s=20, v2=108, tail=101)
+
+        query.query(f"UPSERT INTO `{restored}` (key, value) VALUES (1, 11), (4, 12)")
+        rows = self.select_rows(query, restored, logical)
+        assert rows[0] == expected_row(1, 11, d=77, v=31, s=21, v2=108, tail=101)
+        assert rows[-1] == expected_row(4, 12, d=42, v=32, s=22, v2=73, tail=None)
+
+        if "d" in expressions:
+            query.query(f"UPSERT INTO `{restored}` (key, d) VALUES (1, 88)")
+            assert self.select_rows(query, restored, logical)[0] == expected_row(
+                1, 11, d=88, v=31, s=21, v2=119, tail=101)
+
 
 class TestAsyncReplicationFulltextRowId(TestAsyncReplicationBase):
     @classmethod

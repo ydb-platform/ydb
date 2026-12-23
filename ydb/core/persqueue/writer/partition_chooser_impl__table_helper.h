@@ -41,7 +41,7 @@ public:
         return SeqNo_;
     }
 
-    [[nodiscard]] bool Initialize(const TActorContext& ctx, const TString& sourceId) {
+    [[nodiscard]] bool Initialize(const TActorContext& ctx, const TString& sourceId, bool isServerless) {
         const auto& pqConfig = AppData(ctx)->PQConfig;
 
         TableGeneration = pqConfig.GetTopicsAreFirstClassCitizen() ? ESourceIdTableGeneration::PartitionMapping
@@ -49,7 +49,8 @@ public:
 
         const bool mappingByIdEnabled = TopicId != 0 && AppData(ctx)->FeatureFlags.GetEnableTopicSourceIdMappingById();
 
-        const TString topicUniqueId = pqConfig.GetTopicsAreFirstClassCitizen()
+        // Relative topic names and local path IDs can coincide across serverless databases.
+        const TString topicUniqueId = pqConfig.GetTopicsAreFirstClassCitizen() && !isServerless
             ? TopicName + "+" + ToString(TopicId)
             : ToString(OwnerId) + "+" + ToString(TopicId);
         TopicKey = mappingByIdEnabled ? topicUniqueId : TopicName;
@@ -90,7 +91,7 @@ public:
     void UseLocalTable(const TString& database) {
         DatabaseOverride = database;
         LegacyKeySelectEnabled = false;
-        // T0 and T1 use the same topic identity but different hash algorithms.
+        // The local table is scoped to the topic's database.
         TableGeneration = ESourceIdTableGeneration::PartitionMapping;
         if (TopicId) {
             TopicKey = TopicName + "+" + ToString(TopicId);

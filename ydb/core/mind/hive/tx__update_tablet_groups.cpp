@@ -13,6 +13,7 @@ class TTxUpdateTabletGroups : public TTransactionBase<THive> {
     TVector<NKikimrBlobStorage::TGroupMetrics::TGroupParameters> Groups;
     std::optional<THive::TForcedReassign> ForcedReassign;
     TSideEffects SideEffects;
+    THive::TRemovedHistoryGroups RemovedGroups;
 
 public:
     TTxUpdateTabletGroups(TTabletId tabletId, TVector<NKikimrBlobStorage::TGroupMetrics::TGroupParameters> groups, THive *hive)
@@ -266,6 +267,16 @@ public:
                 continue;
             }
 
+            const auto* latest = channel->LatestEntry();
+            const ui32 fromGeneration = latest ? tablet->KnownGeneration + 1 : 0;
+            needToIncreaseGeneration |= latest != nullptr;
+            const bool overwrite = latest && latest->FromGeneration == fromGeneration;
+            if (overwrite && latest->GroupID != group->GetGroupID()) {
+                // Capture the old pool before updating the channel binding.
+                auto& pool = Self->GetStoragePool(tablet->GetChannelStoragePoolName(*channel));
+                pool.BeginHistoryRemoval({tablet->Id, channelId, fromGeneration}, latest->GroupID, RemovedGroups[pool.Name]);
+            }
+
             if (group->HasStoragePoolName()) {
                 channel->StoragePool = group->GetStoragePoolName();
             } else if (group->HasErasureSpecies()) {
@@ -277,14 +288,6 @@ public:
             }
 
             db.Table<Schema::TabletChannel>().Key(tablet->Id, channelId).Update<Schema::TabletChannel::NeedNewGroup>(false);
-
-            ui32 fromGeneration;
-            if (channel->History.empty()) {
-                fromGeneration = 0;
-            } else {
-                needToIncreaseGeneration = true;
-                fromGeneration = tablet->KnownGeneration + 1;
-            }
 
             if (!changed) {
                 if (tablet->ConfirmedStorageVersion == Max<ui32>()) {
@@ -303,7 +306,11 @@ public:
                         NIceDb::TUpdate<Schema::TabletChannelGen::Version>(tabletStorageInfo->Version),
                         NIceDb::TUpdate<Schema::TabletChannelGen::Timestamp>(timestamp.MilliSeconds()));
             tablet->ReleaseAllocationUnit(channelId);
-            if (!channel->History.empty() && fromGeneration == channel->History.back().FromGeneration) {
+            if (overwrite) {
+                auto& pool = Self->GetStoragePool(tablet->GetChannelStoragePoolName(*channel));
+                if (pool.InactiveGroups.contains(group->GetGroupID())) {
+                    pool.RemainingHistory.emplace(tablet->Id, channelId, fromGeneration);
+                }
                 channel->History.back().GroupID = group->GetGroupID(); // we overwrite history item when generation is the same as previous one (so the tablet didn't run yet)
                 channel->History.back().Timestamp = timestamp;
                 channel->History.back().Version = tabletStorageInfo->Version;
@@ -466,6 +473,7 @@ public:
             {"logPrefix", GetLogPrefix()},
             {"tabletId", TabletId},
             {"sideEffects", SideEffects});
+        Self->CompleteHistoryRemovals(RemovedGroups, SideEffects);
         SideEffects.Complete(ctx, Self->Requests);
     }
 };

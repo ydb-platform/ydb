@@ -246,6 +246,7 @@ public:
         ui64 SeqNo = 0;
     };
     TVector<TQuery> Queries;
+    TString LegacyTopicName;
     ui32 CreateSessionRequests = 0;
     ui32 SelectRequests = 0;
     ui32 UpdateRequests = 0;
@@ -315,7 +316,7 @@ private:
         if (auto it = request.GetYdbParameters().find("$SeqNo"); it != request.GetYdbParameters().end()) {
             query.SeqNo = it->second.value().uint64_value();
         }
-        const bool nameKey = Settings.Migration && query.Topic == "topic-1";
+        const bool nameKey = Settings.Migration && query.Topic == LegacyTopicName;
         Queries.push_back(std::move(query));
         auto response = MakeHolder<NKqp::TEvKqp::TEvQueryResponse>();
 
@@ -1191,12 +1192,14 @@ void SetupMigration(TEnv& env, bool split = false) {
     config.MutablePQTabletConfig()->MutableId()->SetTxStep(0);
     AddPartition(config, 0, {}, split ? std::optional<TString>("M") : std::nullopt);
     AddPartition(config, 1, split ? std::optional<TString>("M") : std::nullopt, {});
+    const bool firstClass = env.Runtime.GetAppData().PQConfig.GetTopicsAreFirstClassCitizen();
     if (split) {
-        env.SetupSm(std::move(config), /*firstClass=*/false);
+        env.SetupSm(std::move(config), firstClass);
     } else {
-        env.SetupOld(std::move(config), /*firstClass=*/false);
+        env.SetupOld(std::move(config), firstClass);
     }
-    UNIT_ASSERT_VALUES_EQUAL(env.Converter->GetClientsideName(), "rt3.dc1--account--topic-1");
+    env.Kqp->LegacyTopicName = env.Converter->GetClientsideName();
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->LegacyTopicName, firstClass ? "topic-1" : "rt3.dc1--account--topic-1");
     env.RegisterTablet(0, new TTabletMock());
     env.RegisterTablet(1, new TTabletMock());
     env.RegisterBalancer(new TTabletMock());

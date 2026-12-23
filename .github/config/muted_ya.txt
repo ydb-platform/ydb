@@ -46,6 +46,7 @@ ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.CreateStreami
 ydb/core/kqp/ut/federated_query/scheme KqpSchemeExternalTable.ExternalTableDataSourceUsesLogicalDatabase+enableRelativePaths
 ydb/core/kqp/ut/federated_query/scheme KqpSchemeExternalTable.ExternalTableDataSourceUsesLogicalDatabase-enableRelativePaths
 ydb/core/kqp/ut/indexes/fulltext KqpFulltextSearch.ScanQueryRetainsFulltextIndexSnapshot
+ydb/core/kqp/ut/indexes/fulltext KqpFulltextSearch.SubstringSuggestRefs
 ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParserFallback.SharedVolatileBindingsUseExplicitFrontendFallback+CompilerOptimizations
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.SparsedDefaultChangeViaPlainKeepsValues
 ydb/core/kqp/ut/olap KqpOlapSysView.StatsSysViewTierNameAfterIndexChanges

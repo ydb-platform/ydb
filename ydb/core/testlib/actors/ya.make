@@ -7,6 +7,8 @@ SRCS(
     test_runtime.h
     wait_events.cpp
     wait_events.h
+    yellow_stop.cpp
+    yellow_stop.h
 )
 
 PEERDIR(

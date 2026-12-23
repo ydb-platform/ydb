@@ -3794,6 +3794,10 @@ void TExecutor::Handle(TEvTablet::TEvCommitResult::TPtr &ev, const TActorContext
         }
     }
 
+    // Note: must be updated before transactions complete, so they already
+    // observe the flags returned for their own commit
+    CheckYellow(std::move(msg->YellowMoveChannels), std::move(msg->YellowStopChannels));
+
     switch (cookie) {
     case ECommit::Redo:
         {
@@ -3838,8 +3842,6 @@ void TExecutor::Handle(TEvTablet::TEvCommitResult::TPtr &ev, const TActorContext
     }
 
     Database->UpdateApproximateFreeSharesByChannel(msg->ApproximateFreeSpaceShareByChannel);
-
-    CheckYellow(std::move(msg->YellowMoveChannels), std::move(msg->YellowStopChannels));
 
     ProcessIoStats(
         NBlockIO::EDir::Write, NBlockIO::EPriority::Fast,

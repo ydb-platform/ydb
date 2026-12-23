@@ -155,6 +155,7 @@ void TKeyValueState::Clear() {
     IsDamaged = false;
     IsTabletYellowStop = false;
     IsTabletYellowMove = false;
+    RejectUserWrites = false;
 
     StoredState.Clear();
     NextLogoBlobStep = 1;
@@ -1003,9 +1004,60 @@ void TKeyValueState::RequestExecute(THolder<TIntermediate> &intermediate, ISimpl
 
 }
 
+static NKikimrKeyValue::StorageChannel::StatusFlag GetStatusFlag(const TStorageStatusFlags &statusFlags);
+
 void TKeyValueState::RequestComplete(THolder<TIntermediate> &intermediate, const TActorContext &ctx,
         const TTabletStorageInfo *info) {
+    if (!intermediate->IsReplied) {
+        UpdateInlineWriteStatusFlags(*intermediate);
+    }
     Reply(intermediate, ctx, info);
+}
+
+TStorageStatusFlags TKeyValueState::GetTabletStatusFlags() const {
+    // Note: Merge ignores flags without StatusIsValid
+    TStorageStatusFlags flags(static_cast<ui32>(NKikimrBlobStorage::StatusIsValid));
+    if (GetIsTabletYellowMove()) {
+        flags.Merge(ui32(NKikimrBlobStorage::StatusIsValid) | ui32(NKikimrBlobStorage::StatusDiskSpaceLightYellowMove));
+    }
+    if (GetIsTabletYellowStop()) {
+        flags.Merge(ui32(NKikimrBlobStorage::StatusIsValid) | ui32(NKikimrBlobStorage::StatusDiskSpaceYellowStop));
+    }
+    return flags;
+}
+
+void TKeyValueState::UpdateInlineWriteStatusFlags(TIntermediate &intermediate) {
+    // Inline data is stored in the tablet log, so the storage status of such a write
+    // is known only after the transaction is committed.
+    const TStorageStatusFlags tabletFlags = GetTabletStatusFlags();
+
+    size_t writeIdx = 0;
+    auto update = [&](const TIntermediate::TWrite &cmd) {
+        if (writeIdx >= intermediate.Response.WriteResultSize()) {
+            return;
+        }
+        NKikimrClient::TKeyValueResponse::TWriteResult *result = intermediate.Response.MutableWriteResult(writeIdx++);
+        if (cmd.LogoBlobIds.empty()) {
+            TStorageStatusFlags flags(result->GetStatusFlags());
+            flags.Merge(tabletFlags.Raw);
+            result->SetStatusFlags(flags.Raw);
+        }
+    };
+
+    // The order must be the same as in ProcessCmds
+    for (const TIntermediate::TWrite &cmd : intermediate.Writes) {
+        update(cmd);
+    }
+    for (const TIntermediate::TCmd &cmd : intermediate.Commands) {
+        if (const TIntermediate::TWrite *write = std::get_if<TIntermediate::TWrite>(&cmd)) {
+            update(*write);
+        }
+    }
+
+    auto it = intermediate.Channels.find(InlineStorageChannelInPublicApi);
+    if (it != intermediate.Channels.end()) {
+        it->second->set_status_flag(GetStatusFlag(tabletFlags));
+    }
 }
 
 void TKeyValueState::DropRefCountsOnErrorInTx(std::deque<std::pair<TLogoBlobID, bool>>&& refCountsIncr, ISimpleDb& db) {
@@ -1203,7 +1255,7 @@ void TKeyValueState::ProcessCmd(TIntermediate::TRangeRead &request,
 }
 
 
-NKikimrKeyValue::StorageChannel::StatusFlag GetStatusFlag(const TStorageStatusFlags &statusFlags) {
+static NKikimrKeyValue::StorageChannel::StatusFlag GetStatusFlag(const TStorageStatusFlags &statusFlags) {
     if (statusFlags.Check(NKikimrBlobStorage::StatusDiskSpaceOrange)) {
         return NKikimrKeyValue::StorageChannel::STATUS_FLAG_ORANGE_OUT_SPACE;
     }
@@ -2408,6 +2460,40 @@ bool TKeyValueState::CheckGeneration(const TActorContext &ctx, NKikimrClient::TK
     return false;
 }
 
+bool TKeyValueState::CheckDiskSpace(const TActorContext &ctx, const NKikimrClient::TKeyValueRequest &kvRequest,
+        THolder<TIntermediate> &intermediate) {
+    // Reads, deletes and renames are allowed even when we're out of disk space
+    const bool hasNewData = kvRequest.CmdWriteSize() || kvRequest.CmdPatchSize()
+        || kvRequest.CmdCopyRangeSize() || kvRequest.CmdConcatSize();
+    if (!RejectUserWrites || !hasNewData) {
+        return false;
+    }
+    ReplyError(ctx, MakeOutOfDiskSpaceError(), NMsgBusProxy::MSTATUS_REJECTED,
+        NKikimrKeyValue::Statuses::RSTATUS_BLOCKED, intermediate);
+    return true;
+}
+
+bool TKeyValueState::CheckDiskSpace(const TActorContext &ctx, const NKikimrKeyValue::ExecuteTransactionRequest &kvRequest,
+        THolder<TIntermediate> &intermediate) {
+    if (!RejectUserWrites) {
+        return false;
+    }
+    for (const NKikimrKeyValue::ExecuteTransactionRequest::Command &cmd : kvRequest.commands()) {
+        // Deletes and renames are allowed even when we're out of disk space
+        if (cmd.has_write() || cmd.has_copy_range() || cmd.has_concat()) {
+            ReplyError<TEvKeyValue::TEvExecuteTransactionResponse>(ctx, MakeOutOfDiskSpaceError(),
+                NKikimrKeyValue::Statuses::RSTATUS_BLOCKED, intermediate);
+            return true;
+        }
+    }
+    return false;
+}
+
+TString TKeyValueState::MakeOutOfDiskSpaceError() const {
+    return TStringBuilder() << "KeyValue# " << TabletId
+        << " Cannot perform writes: out of disk space Marker# KV108";
+}
+
 
 template <typename TypeWithPriority>
 void SetPriority(NKikimrBlobStorage::EGetHandleClass *outHandleClass, ui8 priority) {
@@ -2799,13 +2885,7 @@ bool TKeyValueState::PrepareCmdDelete(const TActorContext &ctx, NKikimrClient::T
 void TKeyValueState::SplitIntoBlobs(TIntermediate::TWrite &cmd, bool isInline, ui32 storageChannelIdx) {
     if (isInline) {
         cmd.Status = NKikimrProto::SCHEDULED;
-        cmd.StatusFlags = TStorageStatusFlags(ui32(NKikimrBlobStorage::StatusIsValid));
-        if (GetIsTabletYellowMove()) {
-            cmd.StatusFlags.Merge(ui32(NKikimrBlobStorage::StatusDiskSpaceLightYellowMove));
-        }
-        if (GetIsTabletYellowStop()) {
-            cmd.StatusFlags.Merge(ui32(NKikimrBlobStorage::StatusDiskSpaceYellowStop));
-        }
+        cmd.StatusFlags = GetTabletStatusFlags();
     } else {
         cmd.Status = NKikimrProto::UNKNOWN;
         ui64 sizeRemain = cmd.Data.size();
@@ -3052,13 +3132,7 @@ TKeyValueState::TPrepareResult TKeyValueState::InitGetStatusCommand(TIntermediat
         cmd.StorageChannel = storageChannel;
         cmd.GroupId = 0;
         cmd.Status = NKikimrProto::OK;
-        cmd.StatusFlags = TStorageStatusFlags(ui32(NKikimrBlobStorage::StatusIsValid));
-        if (GetIsTabletYellowMove()) {
-            cmd.StatusFlags.Merge(ui32(NKikimrBlobStorage::StatusDiskSpaceLightYellowMove));
-        }
-        if (GetIsTabletYellowStop()) {
-            cmd.StatusFlags.Merge(ui32(NKikimrBlobStorage::StatusDiskSpaceYellowStop));
-        }
+        cmd.StatusFlags = GetTabletStatusFlags();
     } else {
         ui32 storageChannelOffset = (ui32)storageChannel;
         ui32 storageChannelIdx = storageChannelOffset + BLOB_CHANNEL;
@@ -3583,6 +3657,10 @@ bool TKeyValueState::PrepareExecuteTransactionRequest(const TActorContext &ctx,
         return false;
     }
 
+    if (CheckDiskSpace(ctx, request, intermediate)) {
+        return false;
+    }
+
     TPrepareResult result = PrepareCommands(request, intermediate, info, ctx, *ev->Get());
 
     if (result.WithError) {
@@ -4039,6 +4117,10 @@ bool TKeyValueState::PrepareIntermediate(TEvKeyValue::TEvRequest::TPtr &ev, THol
     }
 
     if (CheckGeneration(ctx, request, intermediate)) {
+        return false;
+    }
+
+    if (CheckDiskSpace(ctx, request, intermediate)) {
         return false;
     }
 

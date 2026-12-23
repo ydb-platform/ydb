@@ -27,6 +27,7 @@ SRCS(
     keyvalue_collector_ut.cpp
     keyvalue_storage_read_request_ut.cpp
     keyvalue_move_data_ut.cpp
+    keyvalue_yellow_stop_ut.cpp
 )
 
 GENERATE_ENUM_SERIALIZATION(keyvalue_move_data_test_enums.h)

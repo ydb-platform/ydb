@@ -339,6 +339,7 @@ protected:
     bool IsDamaged;
     bool IsTabletYellowMove;
     bool IsTabletYellowStop;
+    bool RejectUserWrites = false;
     TActorId ChannelBalancerActorId;
     ui64 InitialCollectsSent = 0;
 
@@ -626,6 +627,12 @@ public:
     bool CheckGeneration(const TActorContext &ctx, NKikimrClient::TKeyValueRequest &kvRequest,
         THolder<TIntermediate> &intermediate);
 
+    bool CheckDiskSpace(const TActorContext &ctx, const NKikimrClient::TKeyValueRequest &kvRequest,
+        THolder<TIntermediate> &intermediate);
+    bool CheckDiskSpace(const TActorContext &ctx, const NKikimrKeyValue::ExecuteTransactionRequest &kvRequest,
+        THolder<TIntermediate> &intermediate);
+    TString MakeOutOfDiskSpaceError() const;
+
     template <typename TGrpcRequestWithLockGeneration>
     bool CheckGeneration(const TActorContext &ctx, TGrpcRequestWithLockGeneration *kvRequest,
             THolder<TIntermediate> &intermediate)
@@ -858,6 +865,14 @@ public:
     bool GetIsTabletYellowStop() const {
         return IsTabletYellowStop;
     }
+
+    // User writes are rejected until the storage has free space again
+    void SetRejectUserWrites(bool reject) {
+        RejectUserWrites = reject;
+    }
+
+    TStorageStatusFlags GetTabletStatusFlags() const;
+    void UpdateInlineWriteStatusFlags(TIntermediate &intermediate);
 
     void SetTabletYellowStop(bool isTabletYellow) {
         IsTabletYellowStop = isTabletYellow;

@@ -43,6 +43,12 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
     void CreatedHook(const TActorContext& ctx) override;
     bool HandleHook(STFUNC_SIG) override;
 
+    // Partitions reject user data themselves, while the tablet still has to store
+    // offsets, configs and states of transactions
+    bool RejectWritesOnYellowStop() const override {
+        return false;
+    }
+
     bool IsTopicMutateDisabled(const TActorContext& ctx) const;
     bool IsConsumerOffsetCommitDisabled(const TString& consumerName, const TActorContext& ctx) const;
 

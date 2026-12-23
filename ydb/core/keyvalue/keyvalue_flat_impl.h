@@ -164,6 +164,7 @@ protected:
             YDB_LOG_DEBUG_COMP(NKikimrServices::KEYVALUE, "TTxRequest Complete",
                 {"keyValue", Self->TabletID()});
             Self->State.PushTrashBeingCommitted(TrashBeingCommitted, ctx);
+            Self->UpdateTabletYellow();
             Self->State.RequestComplete(Intermediate, ctx, Self->Info());
         }
 
@@ -473,10 +474,12 @@ protected:
     }
 
     void Handle(TEvKeyValue::TEvExecuteTransaction::TPtr &ev) {
+        UpdateTabletYellow();
         State.OnEvExecuteTransaction(ev, TActivationContext::AsActorContext(), Info());
     }
 
     void Handle(TEvKeyValue::TEvGetStorageChannelStatus::TPtr &ev) {
+        UpdateTabletYellow();
         State.OnEvGetStorageChannelStatus(ev, TActivationContext::AsActorContext(), Info());
     }
 
@@ -943,11 +946,19 @@ public:
         if (Executor()) {
             State.SetTabletYellowMove(Executor()->GetStats().IsAnyChannelYellowMove);
             State.SetTabletYellowStop(Executor()->GetStats().IsAnyChannelYellowStop);
+            State.SetRejectUserWrites(RejectWritesOnYellowStop() && Executor()->GetStats().IsAnyChannelYellowStop);
         } else {
             State.SetTabletYellowMove(true);
             State.SetTabletYellowStop(true);
+            State.SetRejectUserWrites(RejectWritesOnYellowStop());
         }
 
+    }
+
+    // Derived tablets, which store their own metadata using key-value requests,
+    // must reject writes of user data themselves
+    virtual bool RejectWritesOnYellowStop() const {
+        return true;
     }
 
     bool ReassignChannelsEnabled() const override {

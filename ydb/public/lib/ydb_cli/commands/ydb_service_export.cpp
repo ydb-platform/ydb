@@ -84,6 +84,24 @@ namespace {
         });
     }
 
+    bool IsExportableDirectory(TStringBuf path, TStringBuf database) {
+        if (path == database || path == ".") {
+            return false;
+        }
+        // An explicitly listed subtree may start below a reserved component
+        // which RecursiveList never visited. Keep its independently selected leaves.
+        TStringBuf relative = path;
+        if (relative.SkipPrefix(database) && relative.SkipPrefix("/")) {
+            path = relative;
+        }
+        while (path) {
+            if (IsInternalName(path.NextTok('/'))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     TString RelativeExportSource(TStringBuf source, TStringBuf sourceRoot) {
         while (sourceRoot.ChopSuffix("/")) {
         }
@@ -157,7 +175,7 @@ namespace {
 
             for (const auto& entry : listing.Entries) {
                 if (entry.Type == NScheme::ESchemeEntryType::Directory
-                    && (entry.Name == database || entry.Name == ".")) {
+                    && !IsExportableDirectory(entry.Name, database)) {
                     continue;
                 }
                 typename TSettings::TItem expanded{.Src = entry.Name, .Dst = {}};

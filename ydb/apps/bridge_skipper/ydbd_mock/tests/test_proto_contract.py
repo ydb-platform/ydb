@@ -114,8 +114,14 @@ class MessageShapeContractTest(unittest.TestCase):
         self.assertFalse(req.HasField("expected_generation"))
         req.expected_generation = 0
         self.assertTrue(req.HasField("expected_generation"))
-        self.assertEqual(ydb_bridge_pb2.UpdateClusterStateRequest.DESCRIPTOR.fields_by_name[
-            "expected_generation"].number, 4)
+        field = req.DESCRIPTOR.fields_by_name["expected_generation"]
+        self.assertEqual(field.number, 4)
+        self.assertEqual(field.type, field.TYPE_UINT64)
+
+        generation = (1 << 32) + 1
+        req.expected_generation = generation
+        decoded = ydb_bridge_pb2.UpdateClusterStateRequest.FromString(req.SerializeToString())
+        self.assertEqual(decoded.expected_generation, generation)
 
     def test_discovery_endpoint_fields(self):
         info = ydb_discovery_pb2.EndpointInfo(

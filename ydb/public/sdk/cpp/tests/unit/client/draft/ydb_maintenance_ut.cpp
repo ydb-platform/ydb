@@ -345,6 +345,28 @@ Y_UNIT_TEST_SUITE(MaintenanceClient) {
         UNIT_ASSERT(!f.Service.CreateRequest.HasValue());
     }
 
+    Y_UNIT_TEST(RejectsAmbiguousLockTargetsBeforeSendingAnyRequest) {
+        TFixture f;
+        TMaintenanceTaskOptions options;
+        options.TaskUid = "invalid-target";
+        const auto duration = TDuration::Minutes(5);
+        auto check = [&](const TActionScope& scope, const char* message) {
+            const auto result = f.Client.CreateMaintenanceTask(options, {
+                {{EActionType::Lock, 17u, duration}}, {{EActionType::Lock, scope, duration}}}).GetValueSync();
+            UNIT_ASSERT(result.GetStatus() == EStatus::BAD_REQUEST);
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), message);
+            UNIT_ASSERT(!f.Service.CreateRequest.HasValue());
+        };
+        check(std::string("42"), "node ID");
+        check(std::string("0042"), "node ID");
+        check(std::string(), "Host name");
+        check(std::string(256, 'h'), "Host name");
+        check(TPDiskLocation{"", "/dev/disk"}, "Host name");
+        check(TPDiskLocation{"host-01", "pdisk-17-2"}, "TPDiskId");
+        check(TPDiskLocation{"host-01", "relative/path"}, "absolute");
+        check(TPDiskLocation{"host-01", "/" + std::string(255, 'x')}, "255 bytes");
+    }
+
     Y_UNIT_TEST(ActionKindsAndUnsetFields) {
         TFixture f;
         TMaintenanceTaskOptions options;

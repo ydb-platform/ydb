@@ -5,6 +5,8 @@
 #include <ydb/public/sdk/cpp/src/client/common_client/impl/client.h>
 #include <ydb/public/sdk/cpp/src/client/impl/internal/make_request/make.h>
 
+#include <util/string/cast.h>
+
 namespace NYdb::inline Dev::NMaintenance {
 namespace {
 
@@ -57,6 +59,24 @@ TListClusterNodesResult NodesFromProto(TStatus&& status, const NProto::ListClust
 
 TListMaintenanceTasksResult TaskListFromProto(TStatus&& status, const NProto::ListMaintenanceTasksResult& result) {
     return {std::move(status), {result.tasks_uids().begin(), result.tasks_uids().end()}};
+}
+
+const char* ValidateLockScope(const TActionScope& scope) {
+    const auto* host = std::get_if<std::string>(&scope);
+    if (const auto* disk = std::get_if<TPDiskLocation>(&scope)) {
+        // CMS resolves device names such as pdisk-17-2 by ID before checking the host.
+        if (!disk->Path.starts_with('/') || disk->Path.size() > 255) {
+            return "Expected an absolute PDisk path of at most 255 bytes; use TPDiskId for a disk ID";
+        }
+        host = &disk->Host;
+    } else if (host && TryFromString<uint32_t>(*host)) {
+        // CMS interprets a numeric host scope as a node ID, not a host name.
+        return "Use a uint32_t scope for a node ID instead of a numeric host name";
+    }
+    if (host && (host->empty() || host->size() > 255)) {
+        return "Host name must be 1 to 255 bytes long";
+    }
+    return nullptr;
 }
 
 void ScopeToProto(const TActionScope& scope, NProto::ActionScope& proto) {
@@ -287,6 +307,9 @@ TAsyncMaintenanceTaskResult TMaintenanceClient::CreateMaintenanceTask(const TMai
             if (action.Type == EActionType::Lock) {
                 if (action.Duration == TDuration::Zero()) {
                     return InvalidTask("Lock duration must be positive");
+                }
+                if (const auto* error = ValidateLockScope(action.Scope)) {
+                    return InvalidTask(error);
                 }
             } else {
                 // Drain and cordon reach Hive before CMS checks dry_run and max_inflight_actions.

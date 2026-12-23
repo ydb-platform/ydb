@@ -102,10 +102,11 @@ struct TPDiskId {
 
 struct TPDiskLocation {
     std::string Host;
-    std::string Path;
+    std::string Path; // Absolute path on Host. Use TPDiskId to address a disk by ID.
 };
 
 // Node ID, hostname, or a physical disk. An unknown scope in a response maps to monostate.
+// For a host lock, a string that parses as a node ID is rejected. Use uint32_t for node IDs.
 using TActionScope = std::variant<std::monostate, uint32_t, std::string, TPDiskId, TPDiskLocation>;
 
 enum class EActionType {

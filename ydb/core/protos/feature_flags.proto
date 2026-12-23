@@ -578,4 +578,7 @@ message TFeatureFlags {
     // Enable periodic storage usage reports from KeyValue tablets to SchemeShard for disk quota accounting.
     optional bool EnablePeriodicKeyValueStats = 442 [default = false];
     optional bool EnableStreamingQueryConsumerHint = 443 [default = false];
+
+    // Enable only after the destination meets the EnableCdcHandoff rollout requirements.
+    optional bool EnableCdcReplication = 444 [default = false];
 }

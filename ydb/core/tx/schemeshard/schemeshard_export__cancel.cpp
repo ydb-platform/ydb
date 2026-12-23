@@ -19,6 +19,30 @@ namespace NSchemeShard {
 
 using namespace NTabletFlatExecutor;
 
+TTxId TSchemeShard::TXxport::TTxBase::GetActiveBackupTxId(const TExportInfo& exportInfo, ui32 itemIdx) {
+    Y_ABORT_UNLESS(exportInfo.Items.at(itemIdx).State == TExportInfo::EState::Transferring);
+    const auto path = TPath::Resolve(ExportItemPathName(Self, exportInfo, itemIdx), Self);
+    if (!path.IsResolved() || path.Base()->PathState != NKikimrSchemeOp::EPathStateBackup) {
+        return InvalidTxId;
+    }
+    return path.Base()->LastTxId;
+}
+
+bool TSchemeShard::TXxport::TTxBase::WaitForActiveBackup(TExportInfo& exportInfo, ui32 itemIdx) {
+    const auto backupTxId = GetActiveBackupTxId(exportInfo, itemIdx);
+    if (!backupTxId) {
+        return false;
+    }
+
+    // Older versions could lose the accepted backup id. The active backup
+    // may belong to another operation, so only wait for its completion.
+    exportInfo.State = TExportInfo::EState::Cancellation;
+    exportInfo.Items.at(itemIdx).SubState = TExportInfo::TItem::ESubState::WaitingForBackup;
+    Self->TxIdToExport[backupTxId] = {exportInfo.Id, itemIdx};
+    Send(Self->SelfId(), new TEvSchemeShard::TEvNotifyTxCompletion(ui64(backupTxId)));
+    return true;
+}
+
 void TSchemeShard::TXxport::TTxBase::CancelExportItemPublication(
     NIceDb::TNiceDb& db,
     TExportInfo& exportInfo,
@@ -116,7 +140,8 @@ struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
         } else {
             exportInfo->State = TExportInfo::EState::Cancelled;
 
-            for (const auto& item : exportInfo->Items) {
+            for (ui32 itemIdx : xrange(exportInfo->Items.size())) {
+                const auto& item = exportInfo->Items.at(itemIdx);
                 if (item.State != TExportInfo::EState::Transferring) {
                     continue;
                 }
@@ -124,6 +149,8 @@ struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
                 if (item.WaitTxId != InvalidTxId) {
                     exportInfo->State = TExportInfo::EState::Cancellation;
                     Send(Self->SelfId(), CancelPropose(*exportInfo, item.WaitTxId), 0, exportInfo->Id);
+                } else {
+                    WaitForActiveBackup(*exportInfo, itemIdx);
                 }
             }
         }
@@ -193,7 +220,7 @@ struct TSchemeShard::TExport::TTxCancelAck: public TSchemeShard::TXxport::TTxBas
                 continue;
             }
 
-            if (item.WaitTxId != InvalidTxId || item.SubState == TExportInfo::TItem::ESubState::WaitingForBackup) {
+            if (TExportInfo::TItem::IsCancellationPending(item)) {
                 ++cancellableItems;
             }
 

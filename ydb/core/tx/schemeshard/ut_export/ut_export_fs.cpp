@@ -46,7 +46,7 @@ namespace {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
-    Y_UNIT_TEST(ResumeCancellationWithOneMissingBackupId) {
+    Y_UNIT_TEST_TWIN(ResumeCancellationWithOneMissingBackupId, CancelAfterReboot) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         TTempDir tempDir;
@@ -82,13 +82,15 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
             const auto id = ev->Get()->Record.GetTxId();
             return id == unknownId || id == savedId;
         });
-        backups.Stop().Unblock();
+        backups.Unblock();
         runtime.WaitFor("both active backups", [&] { return shards.size() >= 2; });
         NActors::TBlockEvents<TEvSchemeShard::TEvCancelTx> cancels(runtime);
-        TestCancelExport(runtime, ++txId, "/MyRoot", exportId);
-        runtime.WaitFor("initial cancellation", [&] { return cancels.size() == 2; });
-        cancels.clear();
-        // Model a pre-upgrade Cancellation with one lost proposal reply.
+        if (!CancelAfterReboot) {
+            TestCancelExport(runtime, ++txId, "/MyRoot", exportId);
+            runtime.WaitFor("initial cancellation", [&] { return cancels.size() == 2; });
+            cancels.clear();
+        }
+        // Model a pre-upgrade export with one lost proposal reply.
         LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, Sprintf(R"(
             (
                 (let key '('('ExportId (Uint64 '%lu)) '('Index (Uint32 '%u))))
@@ -101,6 +103,19 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
             return ev->Get()->Record.GetTxId() == unknownId;
         });
         RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        if (CancelAfterReboot) {
+            // Recovery re-proposes the backup before it can discover the original id.
+            runtime.WaitFor("replacement backup proposal", [&] { return !backups.empty(); });
+            TestCancelExport(runtime, ++txId, "/MyRoot", exportId);
+            const auto replacementId = backups.front()->Get()->Record.GetTxId();
+            NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(runtime, [&](auto& ev) {
+                return ev->Get()->Record.GetTxId() == replacementId;
+            });
+            backups.Stop().Unblock();
+            runtime.WaitFor("replacement rejected", [&] { return !replies.empty(); });
+            UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusMultipleModifications);
+            replies.Stop().Unblock();
+        }
         runtime.WaitFor("cancel saved backup and await unknown backup", [&] {
             return !cancels.empty() && !pending.empty();
         });

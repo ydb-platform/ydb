@@ -462,6 +462,27 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         UNIT_ASSERT_VALUES_EQUAL(tree->PostJoinConditions.size(), 1);
     }
 
+    Y_UNIT_TEST(SameEqualityAsJoinKeyAndFilter) {
+        for (auto kind : {InnerJoin, LeftJoin}) {
+            TGraph graph;
+            for (auto name : {"a", "b", "c"}) {
+                graph.AddNode(std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, 10)));
+            }
+            // Only A | BC is legal. The last edge has the same equality as
+            // the join key, with the opposite orientation and a split endpoint.
+            graph.AddEdge({TSet(2), TSet(4), InnerJoin, false, false, false, {{"b", "y"}}, {{"c", "y"}}});
+            graph.AddEdge({TSet(1), TSet(6), kind, false, false, false, {{"a", "x"}}, {{"c", "x"}}});
+            graph.AddEdge({TSet(4), TSet(3), InnerJoin, false, false, true, {{"c", "x"}}, {{"a", "x"}}});
+            TProvider provider;
+            auto plan = TPropertyJoinSolver(graph, provider, Timeout).Solve();
+            UNIT_ASSERT_VALUES_EQUAL(Order(plan), "(a,(b,c))");
+            UNIT_ASSERT_DOUBLES_EQUAL(plan->Stats.Nrows, kind == InnerJoin ? 40. : 12., 1e-10);
+            auto tree = ConvertFromInternal(plan, false, nullptr);
+            AddMissingConditions(graph, tree);
+            UNIT_ASSERT_VALUES_EQUAL(tree->PostJoinConditions.empty(), kind == InnerJoin);
+        }
+    }
+
     Y_UNIT_TEST(FilterAtFirstEligibleJoinChangesParentCost) {
         TGraph graph;
         for (auto name : {"a", "b", "c", "d"}) {

@@ -251,8 +251,11 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
             // --item addresses a physical S3 prefix, including backups without
             // SchemaMapping. Collect all pages before classifying metadata-only
             // prefixes so a later scheme.pb never yields a duplicate object.
-            enum class EMarker { Metadata, Scheme };
-            TMap<TString, EMarker> objects;
+            struct TMarkers {
+                bool Metadata = false;
+                bool Scheme = false;
+            };
+            TMap<TString, TMarkers> objects;
             THashMap<TString, TString> mappedRoots;
             do {
                 auto listResult = s3Client->ListObjectKeys(item.Source, token);
@@ -265,9 +268,9 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                         key.RNextTok('/');
                         mappedRoots.emplace(rootKey, TString(key));
                     } else if (IsSupportedObject(fileName)) {
-                        objects[TString(key)] = EMarker::Scheme;
+                        objects[TString(key)].Scheme = true;
                     } else if (fileName == "metadata.json" && key) {
-                        objects.try_emplace(TString(key), EMarker::Metadata);
+                        objects[TString(key)].Metadata = true;
                     }
                 }
             } while (token);
@@ -288,22 +291,29 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 if (insideObject) {
                     continue;
                 }
-                const TString* logical = &key;
-                if (marker == EMarker::Scheme) {
+                const auto* root = mappedRoots.FindPtr(key);
+                const auto& logical = root ? *root : key;
+                const bool excluded = IsExcluded(key.c_str(), ExclusionPatterns)
+                    || (root && IsExcluded(root->c_str(), ExclusionPatterns));
+                // A stale scheme.pb may survive when a directory replaces a table.
+                // Match SchemeShard's metadata-first decision before pruning children.
+                // Ordinary leaf tables require no additional S3 reads.
+                const auto hasChildren = [&] {
+                    const TString prefix = key + "/";
+                    const auto child = objects.lower_bound(prefix);
+                    return child != objects.end() && child->first.StartsWith(prefix);
+                };
+                const bool directory = !excluded && marker.Metadata && (!marker.Scheme || hasChildren())
+                    && s3Client->IsDirectoryBackup(key + "/metadata.json");
+                if (!directory && marker.Scheme) {
                     leaves.insert(key);
-                } else {
-                    if (const auto* root = mappedRoots.FindPtr(key)) {
-                        logical = root;
-                    }
-                    if (IsExcluded(key.c_str(), ExclusionPatterns)
-                        || (logical != &key && IsExcluded(logical->c_str(), ExclusionPatterns))
-                        || !s3Client->IsDirectoryBackup(key + "/metadata.json")) {
-                        continue;
-                    }
                 }
-                const TString destination = logical->size() <= item.Source.size()
+                if (excluded || (!directory && !marker.Scheme)) {
+                    continue;
+                }
+                const TString destination = logical.size() <= item.Source.size()
                     ? NormalizePath(item.Destination)
-                    : item.Destination + logical->substr(item.Source.size());
+                    : item.Destination + logical.substr(item.Source.size());
                 settings.AppendItem({key, destination});
             }
         }

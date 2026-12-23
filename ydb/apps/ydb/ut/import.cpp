@@ -521,6 +521,7 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         PutS3Object(prefix + "metadata.json", directory);
         PutS3Object(prefix + "empty/metadata.json", directory);
         PutS3Object(prefix + "sub/metadata.json", directory);
+        PutS3TableExport("archive/sub"); // A stale scheme must not hide the directory's children.
         PutS3TableExport("archive/sub/orders");
         PutS3Object(prefix + "sub/orders/metadata.json", "{}");
         PutS3Object(prefix + "sub/old_scheme.pb", "unrelated file");

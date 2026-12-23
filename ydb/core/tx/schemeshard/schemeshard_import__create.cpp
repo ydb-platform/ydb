@@ -3152,6 +3152,7 @@ private:
         SendNotificationsIfFinished(importInfo);
 
         if (importInfo->IsFinished()) {
+            Self->EraseEncryptionKey(db, *importInfo);
             AuditLogImportEnd(*importInfo.Get(), Self);
         }
     }

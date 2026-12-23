@@ -461,12 +461,7 @@ public:
         config.Opts->AddLongOption("from-json", "Read TPDiskMetadataRecord from JSON file")
             .Optional().RequiredArgument("PATH").StoreResult(&JsonFile);
         config.Opts->AddLongOption("committed-yaml",
-            "YAML file for CommittedStorageConfig.ConfigComposite. With voting enabled, stop and isolate all static group "
-            "voters together. Keep them stopped until every disk has been updated and verified. "
-            "Recovery requires stable voting membership and no pending switch to or from voting. "
-            "Use the same unedited dump and corrected YAML on every static group disk. The new generation follows the "
-            "highest commit or proposal in the dump. This discards accepted changes, including potentially acknowledged "
-            "updates. Collect --dry-run output from every voter for --confirm-voters")
+            "Write committed YAML. With voting enabled, keep all voters stopped. Acknowledged changes may be lost.")
             .Optional().RequiredArgument("PATH").StoreResult(&CommittedYamlPath);
         config.Opts->AddLongOption("confirm-voters", "File containing one --dry-run output line per voter for --committed-yaml")
             .Optional().RequiredArgument("PATH").StoreResult(&ConfirmVotersPath);

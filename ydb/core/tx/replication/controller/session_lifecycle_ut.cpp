@@ -48,15 +48,15 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
                     auto request = ev->Get<TEvTxProxySchemeCache::TEvNavigateKeySet>()->Request;
                     request->ResultSet.front().Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
                     request->ResultSet.front().SecurityObject = nullptr;
-                    Runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
-                        new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request)));
+                    Runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(),
+                        NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(request)));
                     ev.Reset();
                 } else if (const auto* original = dynamic_cast<TEvPrivate::TEvResolveSecretResult*>(ev->GetBase())) {
                     // Private event IDs are shared with unrelated actors, including Hive.
-                    auto result = MakeHolder<TEvPrivate::TEvResolveSecretResult>(
+                    auto result = NActors::MakeEventUnique<TEvPrivate::TEvResolveSecretResult>(
                         original->ReplicationId, "root@builtin");
-                    ev.Reset(new IEventHandle(ev->GetRecipientRewrite(), ev->Sender,
-                        result.Release(), 0, ev->Cookie));
+                    ev.Reset(IEventHandle::Create(ev->GetRecipientRewrite(), ev->Sender,
+                        result.release(), 0, ev->Cookie));
                     if (Hold) {
                         UNIT_ASSERT(!Pending);
                         Pending = std::move(ev);
@@ -250,7 +250,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         }
 
         void ProcessQueues(bool syncService = false) {
-            Env.SendAsync(Controller, new TEvPrivate::TEvProcessQueues());
+            Env.SendAsync(Controller, NActors::NewEvent<TEvPrivate::TEvProcessQueues>());
             Sync();
             if (syncService) {
                 // Drain the service mailbox before asserting that no run was sent.
@@ -261,7 +261,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         }
 
         void Disconnect(ui32 node) {
-            Env.SendAsync(Controller, new TEvInterconnect::TEvNodeDisconnected(Edges[node].NodeId()));
+            Env.SendAsync(Controller, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Edges[node].NodeId()));
             Sync();
         }
 
@@ -457,7 +457,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
     Y_UNIT_TEST(LagCannotBeRestoredByReportWhileStopping) {
         TSetup s(1);
         s.ReportLag(0, TDuration::Seconds(5));
-        s.Env.SendAsync(s.Controller, new TEvPrivate::TEvRemoveWorker(
+        s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvRemoveWorker>(
             s.Worker.ReplicationId(), s.Worker.TargetId(), s.Worker.WorkerId()));
         s.Sync();
         s.ProcessQueues();
@@ -615,7 +615,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         TLagExpiryProbe probe(runtime);
         s.ReportLag(0, TDuration::Seconds(5));
         runtime.SimulateSleep(TDuration::Seconds(20));
-        s.Env.SendAsync(s.Controller, new TEvPrivate::TEvRemoveWorker(
+        s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvRemoveWorker>(
             s.Worker.ReplicationId(), s.Worker.TargetId(), s.Worker.WorkerId()));
         s.Sync();
         s.ProcessQueues();
@@ -730,7 +730,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
 
         // Explicitly expire the startup grace period. Existing workers remain
         // adopted, while missing persisted workers become eligible for boot.
-        s.Env.SendAsync(s.Controller, new TEvPrivate::TEvBootPersistedWorkers());
+        s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvBootPersistedWorkers>());
         s.Sync();
         s.ProcessQueues(true);
         UNIT_ASSERT_VALUES_EQUAL(runs, !adopt && secretFirst ? 1 : 0);
@@ -748,7 +748,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         if (adopt) {
             if (disconnect) {
                 s.Disconnect(0);
-                s.Env.SendAsync(s.Controller, new TEvPrivate::TEvRestoreSession(s.Edges[0].NodeId()));
+                s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvRestoreSession>(s.Edges[0].NodeId()));
                 s.Sync();
                 UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvHandshake>(s.Edges[0]));
                 s.Status(0, false);
@@ -1152,7 +1152,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         UNIT_ASSERT(HasCompletedSplitMergeWorkerRow(s, s.Worker));
 
         // when
-        s.Env.SendAsync(s.Controller, new TEvPrivate::TEvRestoreSession(s.Edges[0].NodeId()));
+        s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvRestoreSession>(s.Edges[0].NodeId()));
         s.Sync();
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvHandshake>(s.Edges[0]));
         s.Status(0);
@@ -1343,7 +1343,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
 
         s.Disconnect(1);
 
-        s.Env.SendAsync(s.Controller, new TEvPrivate::TEvRestoreSession(s.Edges[0].NodeId()));
+        s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvRestoreSession>(s.Edges[0].NodeId()));
         s.Sync();
         UNIT_ASSERT(s.Env.GetRuntime().GrabEdgeEvent<TEvService::TEvHandshake>(s.Edges[0]));
 
@@ -1376,7 +1376,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
 
         s.Disconnect(1);
 
-        s.Env.SendAsync(s.Controller, new TEvPrivate::TEvRestoreSession(s.Edges[0].NodeId()));
+        s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvRestoreSession>(s.Edges[0].NodeId()));
         s.Sync();
         UNIT_ASSERT(s.Env.GetRuntime().GrabEdgeEvent<TEvService::TEvHandshake>(s.Edges[0]));
 
@@ -1388,7 +1388,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
     Y_UNIT_TEST(RemovalDetachesWorkerFromSession) {
         TSetup s;
 
-        s.Env.SendAsync(s.Controller, new TEvPrivate::TEvRemoveWorker(
+        s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvRemoveWorker>(
             s.Worker.ReplicationId(), s.Worker.TargetId(), s.Worker.WorkerId()));
         s.Sync();
         s.ProcessQueues();
@@ -1436,7 +1436,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
                 return;
             }
             ++dropped;
-            runtime.Send(new IEventHandle(ev->Sender, ev->Sender, new TEvInterconnect::TEvNodeDisconnected(nodeId)));
+            runtime.Send(IEventHandle::Create(ev->Sender, ev->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(nodeId)));
             ev.Reset();
         });
 
@@ -1461,7 +1461,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         TSetup s(2, true);
         auto& runtime = s.Env.GetRuntime();
 
-        s.Env.SendAsync(s.Controller, new TEvPrivate::TEvRemoveWorker(
+        s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvRemoveWorker>(
             s.Worker.ReplicationId(), s.Worker.TargetId(), s.Worker.WorkerId()));
         s.Sync();
         s.ProcessQueues();
@@ -1499,7 +1499,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
 
         // The node restarts: the acknowledgement is lost, the new process has no workers.
         s.Disconnect(0);
-        s.Env.SendAsync(s.Controller, new TEvPrivate::TEvRestoreSession(nodeId));
+        s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvRestoreSession>(nodeId));
         s.Sync();
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvHandshake>(s.Edges[0]));
         s.Status(0, false);

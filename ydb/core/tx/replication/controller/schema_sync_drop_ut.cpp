@@ -88,9 +88,9 @@ ui32 TargetDstState(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
 
 void InjectDstDropFailure(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
     ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-        new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
+        NActors::NewEvent<TEvPrivate::TEvDropStreamResult>(rid, tid, NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
     ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-        new TEvPrivate::TEvDropDstResult(rid, tid, NKikimrScheme::StatusSchemeError, "injected"));
+        NActors::NewEvent<TEvPrivate::TEvDropDstResult>(rid, tid, NKikimrScheme::StatusSchemeError, "injected"));
 }
 
 // Drops the source table and fails its destination drop until the target is left in Error.
@@ -152,7 +152,7 @@ void FailStreamDrop(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
     const auto deadline = TInstant::Now() + TDuration::Seconds(60);
     for (ui32 i = 0;; ++i) {
         ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-            new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
+            NActors::NewEvent<TEvPrivate::TEvDropStreamResult>(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
         if (i % 20 == 0 && TargetStreamState(env, rid, tid) == static_cast<ui32>(TReplication::EStreamState::Error)) {
             return;
         }
@@ -235,7 +235,7 @@ public:
             return true;
         }
         if (Held.empty()) {
-            ctx.Send(Notify, new TEvents::TEvWakeup());
+            ctx.Send(Notify, NActors::NewEvent<TEvents::TEvWakeup>());
         }
         Held.push_back(std::move(ev));
         return false;
@@ -275,9 +275,9 @@ void HoldSchemaRounds(TSchemaSyncEnv& env) {
         DoActorInit(TActivationContext::ActorSystem(), gate.Get(), controller, {});
         mailbox.AttachActor(controller.LocalId(), gate.Release());
     }, installed));
-    auto request = MakeHolder<TEvents::TEvResumeRunnable>(nullptr);
+    auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
     request->Item = new TGateInstaller(std::move(installer));
-    runtime.Send(new IEventHandle(controller, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
+    runtime.Send(IEventHandle::Create(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)));
     // A round timer or result is pending whenever no round applies: once one is held, none applies.
     UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(held, TDuration::Seconds(30)));
@@ -557,7 +557,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         const auto deadline = TInstant::Now() + TDuration::Seconds(60);
         for (ui32 i = 0;; ++i) {
             ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-                new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
+                NActors::NewEvent<TEvPrivate::TEvDropStreamResult>(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
             if (i % 20 == 0 && TargetStreamState(env, rid, tid) == static_cast<ui32>(TReplication::EStreamState::Error)) {
                 break;
             }
@@ -637,7 +637,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         FailStreamDrop(env, rid, indexTid);
         UNIT_ASSERT_VALUES_EQUAL(ObjectColumn(env, "/Root/src/t", "RemovalRetryDelay"), TDuration::Minutes(10).MicroSeconds());
         ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-            new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
+            NActors::NewEvent<TEvPrivate::TEvDropStreamResult>(rid, tid, NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
         env.WaitFor([&] { return TargetDstState(env, rid, tid) == static_cast<ui32>(TReplication::EDstState::Done); },
             "table dropped and parked");
 
@@ -722,7 +722,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         env.WaitFor([&] { return IsStreamRemoving(env, rid, tid) && IsStreamRemoving(env, rid, indexTid); }, "retry");
 
         ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-            new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
+            NActors::NewEvent<TEvPrivate::TEvDropStreamResult>(rid, tid, NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
         env.WaitFor([&] { return TargetDstState(env, rid, tid) == static_cast<ui32>(TReplication::EDstState::Done); },
             "table dropped and parked");
         UNIT_ASSERT(IsStreamRemoving(env, rid, indexTid));
@@ -806,7 +806,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         const auto deadline = TInstant::Now() + TDuration::Seconds(60);
         for (ui32 i = 0;; ++i) {
             ForwardToTablet(runtime, env.ControllerId, env.Destination.GetSender(),
-                new TEvPrivate::TEvDropDstResult(rid, tid, NKikimrScheme::StatusSchemeError, "injected"));
+                NActors::NewEvent<TEvPrivate::TEvDropDstResult>(rid, tid, NKikimrScheme::StatusSchemeError, "injected"));
             if (i % 20 == 0 && !TargetExists(env, rid, tid)) {
                 break;
             }

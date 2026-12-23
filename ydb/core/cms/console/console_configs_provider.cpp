@@ -94,9 +94,9 @@ public:
         SendNotifyRequest(ctx);
 
         TimeoutTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
-        auto event = new TConfigsProvider::TEvPrivate::TEvNotificationTimeout(Subscription);
+        auto event = NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvNotificationTimeout>(Subscription);
         CreateLongTimer(ctx, TDuration::Minutes(10),
-                        new IEventHandle(SelfId(), SelfId(), event),
+                        IEventHandle::Create(SelfId(), SelfId(), event),
                         AppData(ctx)->SystemPoolId,
                         TimeoutTimerCookieHolder.Get());
     }
@@ -110,7 +110,7 @@ public:
     {
         YDB_LOG_DEBUG_CTX(ctx, "TTabletConfigSender die to poison pill",
             {"subscriptionId", Subscription->Id});
-        ctx.Send(OwnerId, new TConfigsProvider::TEvPrivate::TEvSenderDied(Subscription));
+        ctx.Send(OwnerId, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvSenderDied>(Subscription));
         Die(ctx);
     }
 
@@ -118,7 +118,7 @@ public:
     {
         YDB_LOG_DEBUG_CTX(ctx, "TTabletConfigSender die to timeout",
             {"subscriptionId", Subscription->Id});
-        ctx.Send(OwnerId, new TConfigsProvider::TEvPrivate::TEvNotificationTimeout(Subscription));
+        ctx.Send(OwnerId, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvNotificationTimeout>(Subscription));
         Die(ctx);
     }
 
@@ -186,7 +186,7 @@ public:
 
         auto nodeId = Subscription->Subscriber.ServiceId.NodeId();
         ctx.Send(TActivationContext::InterconnectProxy(nodeId),
-                 new TEvents::TEvUnsubscribe);
+                 NActors::NewEvent<TEvents::TEvUnsubscribe>());
         TBase::Die(ctx);
     }
 
@@ -216,9 +216,9 @@ public:
         SendNotifyRequest(ctx);
 
         TimeoutTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
-        auto event = new TConfigsProvider::TEvPrivate::TEvNotificationTimeout(Subscription);
+        auto event = NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvNotificationTimeout>(Subscription);
         CreateLongTimer(ctx, TDuration::Minutes(10),
-                        new IEventHandle(SelfId(), SelfId(), event),
+                        IEventHandle::Create(SelfId(), SelfId(), event),
                         AppData(ctx)->SystemPoolId,
                         TimeoutTimerCookieHolder.Get());
     }
@@ -232,7 +232,7 @@ public:
     {
         YDB_LOG_DEBUG_CTX(ctx, "TServiceConfigSender die to poison pill",
             {"subscriptionId", Subscription->Id});
-        ctx.Send(OwnerId, new TConfigsProvider::TEvPrivate::TEvSenderDied(Subscription));
+        ctx.Send(OwnerId, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvSenderDied>(Subscription));
         Die(ctx);
     }
 
@@ -246,7 +246,7 @@ public:
             {"retryInterval", RetryInterval.Seconds()});
 
         if (!ScheduledRetry) {
-            ctx.Schedule(RetryInterval, new TEvents::TEvWakeup);
+            ctx.Schedule(RetryInterval, NActors::NewEvent<TEvents::TEvWakeup>());
             ScheduledRetry = true;
         }
     }
@@ -261,7 +261,7 @@ public:
             {"retryInterval", RetryInterval.Seconds()});
 
         if (!ScheduledRetry) {
-            ctx.Schedule(RetryInterval, new TEvents::TEvWakeup);
+            ctx.Schedule(RetryInterval, NActors::NewEvent<TEvents::TEvWakeup>());
             ScheduledRetry = true;
         }
     }
@@ -270,7 +270,7 @@ public:
     {
         YDB_LOG_DEBUG_CTX(ctx, "TServiceConfigSender die to timeout",
             {"subscriptionId", Subscription->Id});
-        ctx.Send(OwnerId, new TConfigsProvider::TEvPrivate::TEvNotificationTimeout(Subscription));
+        ctx.Send(OwnerId, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvNotificationTimeout>(Subscription));
         Die(ctx);
     }
 
@@ -348,7 +348,7 @@ public:
         YDB_LOG_DEBUG_CTX(ctx, "TSubscriptionClientSender received undelivered notification, will disconnect",
             {"subscriber", Subscription->Subscriber});
 
-        Send(OwnerId, new TConfigsProvider::TEvPrivate::TEvWorkerDisconnected(Subscription));
+        Send(OwnerId, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvWorkerDisconnected>(Subscription));
         Die(ctx);
     }
 
@@ -356,7 +356,7 @@ public:
     {
         YDB_LOG_DEBUG_CTX(ctx, "TSubscriptionClientSender received wake up",
             {"subscriber", Subscription->Subscriber});
-        Send(OwnerId, new TConfigsProvider::TEvPrivate::TEvWorkerCoolDown(Subscription));
+        Send(OwnerId, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvWorkerCoolDown>(Subscription));
     }
 
     void Handle(TEvInterconnect::TEvNodeDisconnected::TPtr &/*ev*/, const TActorContext &ctx)
@@ -364,7 +364,7 @@ public:
         YDB_LOG_DEBUG_CTX(ctx, "TSubscriptionClientSender received node disconnected notification, will disconnect",
             {"subscriber", Subscription->Subscriber});
 
-        Send(OwnerId, new TConfigsProvider::TEvPrivate::TEvWorkerDisconnected(Subscription));
+        Send(OwnerId, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvWorkerDisconnected>(Subscription));
         Die(ctx);
     }
 
@@ -378,13 +378,13 @@ public:
             {"ev", notification.Get()->Record.ShortDebugString()});
 
         const float mbytes = notification.Get()->GetCachedByteSize() / 1'000'000.f;
-        Schedule(TDuration::MilliSeconds(100) * mbytes, new TEvents::TEvWakeup());
+        Schedule(TDuration::MilliSeconds(100) * mbytes, NActors::NewEvent<TEvents::TEvWakeup>());
         Send(Subscription->Subscriber, notification.Release(), IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession);
     }
 
 protected:
     void Die(const TActorContext &ctx) override {
-        Send(TActivationContext::InterconnectProxy(Subscription->Subscriber.NodeId()), new TEvents::TEvUnsubscribe);
+        Send(TActivationContext::InterconnectProxy(Subscription->Subscriber.NodeId()), NActors::NewEvent<TEvents::TEvUnsubscribe>());
 
         TBase::Die(ctx);
     }
@@ -838,7 +838,7 @@ void TConfigsProvider::Handle(NMon::TEvHttpInfo::TPtr &ev)
         DumpStateHTML(str);
     }
 
-    Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), 0, NMon::IEvHttpInfoRes::EContentType::Custom));
+    Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), 0, NMon::IEvHttpInfoRes::EContentType::Custom));
 }
 
 void TConfigsProvider::Handle(TEvConsole::TEvConfigSubscriptionRequest::TPtr &ev, const TActorContext &ctx)

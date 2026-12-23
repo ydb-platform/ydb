@@ -341,7 +341,7 @@ namespace {
         NTabletPipe::TClientConfig pipeConfig;
         pipeConfig.RetryPolicy = NTabletPipe::TClientRetryPolicy::WithRetries();
 
-        runtime.Send(new IEventHandle(GetNameserviceActorId(), sender, new TEvInterconnect::TEvListNodes));
+        runtime.Send(IEventHandle::Create(GetNameserviceActorId(), sender, NActors::NewEvent<TEvInterconnect::TEvListNodes>()));
         TAutoPtr<IEventHandle> handleNodesInfo;
         auto nodesInfo = runtime.GrabEdgeEventRethrow<TEvInterconnect::TEvNodesInfo>(handleNodesInfo);
 
@@ -1018,8 +1018,8 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
 
         void Update(const NKikimrTabletBase::TMetrics& values) {
-            Runtime.Send(new IEventHandle(Registrar, Sender,
-                new TEvLocal::TEvTabletMetrics(TabletId, 0, values), 0, ControlledUpdate));
+            Runtime.Send(IEventHandle::Create(Registrar, Sender,
+                NActors::NewEvent<TEvLocal::TEvTabletMetrics>(TabletId, 0, values), 0, ControlledUpdate));
             Runtime.SimulateSleep(TDuration::MilliSeconds(1));
         }
 
@@ -5320,10 +5320,10 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         auto sendObsoleteNotifications = [&] {
             // Use the current generation so only actor identity protects the
             // replacement, both while booting and after it becomes online.
-            runtime.Send(new IEventHandle(local, oldTablet,
-                new TEvTablet::TEvReady(tabletId, generation, TActorId())));
-            runtime.Send(new IEventHandle(local, oldTablet,
-                new TEvTablet::TEvTabletDead(tabletId, TEvTablet::TEvTabletDead::ReasonPill, generation)));
+            runtime.Send(IEventHandle::Create(local, oldTablet,
+                NActors::NewEvent<TEvTablet::TEvReady>(tabletId, generation, TActorId())));
+            runtime.Send(IEventHandle::Create(local, oldTablet,
+                NActors::NewEvent<TEvTablet::TEvTabletDead>(tabletId, TEvTablet::TEvTabletDead::ReasonPill, generation)));
             runtime.SimulateSleep(TDuration::MilliSeconds(100));
         };
         sendObsoleteNotifications();
@@ -8210,10 +8210,10 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         TActorId taskOwner = runtime.AllocateEdgeActor(0);
         const std::vector<ui64> taskTablets = {tabletIds[0], tabletIds[0], tabletIds[1], tabletIds[0]};
         for (ui64 taskId = 1; taskId <= taskTablets.size(); ++taskId) {
-            auto submit = MakeHolder<NResourceBroker::TEvResourceBroker::TEvSubmitTask>(
+            auto submit = NActors::MakeEventUnique<NResourceBroker::TEvResourceBroker::TEvSubmitTask>(
                 taskId, TStringBuilder() << "scan-" << taskId, NResourceBroker::TResourceValues{{1, 0}}, "cdc_initial_scan", 10, nullptr);
             submit->SetOwner(taskTablets[taskId - 1]);
-            runtime.Send(new IEventHandle(NResourceBroker::MakeResourceBrokerID(), taskOwner, submit.Release()), 0);
+            runtime.Send(IEventHandle::Create(NResourceBroker::MakeResourceBrokerID(), taskOwner, submit.release()), 0);
         }
 
         std::optional<NKikimrTabletBase::TNamedResource> usage;
@@ -8231,7 +8231,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(waitingUsage->GetTransferable(), true);
 
         // the work is gone: usage disappears
-        runtime.Send(new IEventHandle(NResourceBroker::MakeResourceBrokerID(), taskOwner, new NResourceBroker::TEvResourceBroker::TEvNotifyActorDied), 0);
+        runtime.Send(IEventHandle::Create(NResourceBroker::MakeResourceBrokerID(), taskOwner, NActors::NewEvent<NResourceBroker::TEvResourceBroker::TEvNotifyActorDied>()), 0);
         for (int i = 0; i < 30 && (usage || waitingUsage); ++i) {
             runtime.SimulateSleep(TDuration::Seconds(1));
             usage = getUsage(tabletIds[0]);
@@ -8313,10 +8313,10 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             // more tasks than the queue runs at a time: some run, some wait
             TaskOwner = Runtime.AllocateEdgeActor(0);
             for (ui64 taskId = 1; taskId <= 3; ++taskId) {
-                auto submit = MakeHolder<NResourceBroker::TEvResourceBroker::TEvSubmitTask>(
+                auto submit = NActors::MakeEventUnique<NResourceBroker::TEvResourceBroker::TEvSubmitTask>(
                     taskId, TStringBuilder() << "scan-" << taskId, NResourceBroker::TResourceValues{{1, 0}}, "cdc_initial_scan", 10, nullptr);
                 submit->SetOwner(TabletId);
-                Runtime.Send(new IEventHandle(NResourceBroker::MakeResourceBrokerID(), TaskOwner, submit.Release()), 0);
+                Runtime.Send(IEventHandle::Create(NResourceBroker::MakeResourceBrokerID(), TaskOwner, submit.release()), 0);
             }
         }
 
@@ -10425,7 +10425,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
         TActorId disconnecter = runtime.AllocateEdgeActor(0);
         TActorId proxy = runtime.GetInterconnectProxy(0, 1);
-        runtime.Send(new IEventHandle(proxy, disconnecter, new TEvInterconnect::TEvDisconnect()), 0);
+        runtime.Send(IEventHandle::Create(proxy, disconnecter, NActors::NewEvent<TEvInterconnect::TEvDisconnect>()), 0);
 
         // Tablet should boot when the locking node disconnects
         WaitForTabletIsUp(runtime, tabletId, 0);
@@ -10471,7 +10471,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
         TActorId disconnecter = runtime.AllocateEdgeActor(0);
         TActorId proxy = runtime.GetInterconnectProxy(0, 1);
-        runtime.Send(new IEventHandle(proxy, disconnecter, new TEvInterconnect::TEvDisconnect()), 0);
+        runtime.Send(IEventHandle::Create(proxy, disconnecter, NActors::NewEvent<TEvInterconnect::TEvDisconnect>()), 0);
 
         // Tablet should boot when timeout expires
         WaitForTabletIsUp(runtime, tabletId, 0);
@@ -10623,7 +10623,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         // disconnect the node
         TActorId disconnecter = runtime.AllocateEdgeActor(0);
         TActorId proxy = runtime.GetInterconnectProxy(0, 1);
-        runtime.Send(new IEventHandle(proxy, disconnecter, new TEvInterconnect::TEvDisconnect()), 0);
+        runtime.Send(IEventHandle::Create(proxy, disconnecter, NActors::NewEvent<TEvInterconnect::TEvDisconnect>()), 0);
 
         // reconnect the lock
         SendLockTabletExecution(runtime, hiveTablet, tabletId, 1, NKikimrProto::OK, owner, 500, true);
@@ -10678,7 +10678,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         // disconnect the node
         TActorId disconnecter = runtime.AllocateEdgeActor(0);
         TActorId proxy = runtime.GetInterconnectProxy(0, 1);
-        runtime.Send(new IEventHandle(proxy, disconnecter, new TEvInterconnect::TEvDisconnect()), 0);
+        runtime.Send(IEventHandle::Create(proxy, disconnecter, NActors::NewEvent<TEvInterconnect::TEvDisconnect>()), 0);
 
         // wait for the lost lock notification
         VerifyLockTabletExecutionLost(runtime, tabletId, owner, NKikimrHive::LOCK_LOST_REASON_NODE_DISCONNECTED);
@@ -13131,8 +13131,8 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 // A cancelled restart is processed but must not count as a successful reassign.
                 const auto& event = blocked.front();
                 reassignActor = event->Sender;
-                runtime.Send(new IEventHandle(event->Sender, event->Recipient,
-                    new NHive::TEvPrivate::TEvRestartCancelled({event->Get()->Record.GetTabletID(), 0})));
+                runtime.Send(IEventHandle::Create(event->Sender, event->Recipient,
+                    NActors::NewEvent<NHive::TEvPrivate::TEvRestartCancelled>(NHive::TFullTabletId{event->Get()->Record.GetTabletID(), 0})));
                 blocked.clear();
             } else {
                 blocked.Unblock(1);
@@ -13189,8 +13189,8 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             // Simulate the deletion notification before delivering the first reassign.
             // Its tablet and undelivered request belong only to this disposable runtime.
             blocked.pop_front();
-            runtime.Send(new IEventHandle(reassignActor, sender,
-                new NHive::TEvPrivate::TEvRestartComplete({deletedTablet, 0},
+            runtime.Send(IEventHandle::Create(reassignActor, sender,
+                NActors::NewEvent<NHive::TEvPrivate::TEvRestartComplete>(NHive::TFullTabletId{deletedTablet, 0},
                     NHive::TEvPrivate::TEvRestartComplete::TabletDeleted)));
             if (tabletCount == 2) {
                 runtime.WaitFor("next reassign after deletion", [&] { return !blocked.empty(); });
@@ -15365,8 +15365,8 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         void Notify() {
             for (auto subscriber : Subscribers) {
                 auto pile = (subscriber.NodeId() - Runtime.GetNodeId(0)) % 2;
-                auto ev  = std::make_unique<TEvNodeWardenStorageConfig>(nullptr, true, BridgeInfos[pile]);
-                Runtime.Send(new IEventHandle(subscriber, subscriber, ev.release()));
+                auto ev  = NActors::MakeEventUnique<TEvNodeWardenStorageConfig>(nullptr, true, BridgeInfos[pile]);
+                Runtime.Send(IEventHandle::Create(subscriber, subscriber, ev.release()));
             }
         }
 
@@ -15682,7 +15682,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                     refreshed |= match.GroupsSize() == (down ? numGroups - 1 : numGroups) && reported == !down;
                 }
             });
-            runtime.Send(new IEventHandle(hiveActor, cluster.Sender, new NHive::TEvPrivate::TEvRefreshStorageInfo()));
+            runtime.Send(IEventHandle::Create(hiveActor, cluster.Sender, NActors::NewEvent<NHive::TEvPrivate::TEvRefreshStorageInfo>()));
             runtime.WaitFor("Hive pool refresh", [&] { return refreshed; }, TDuration::Minutes(1));
 
             // The lookup shares the refresh reply's priority in Hive's queue.
@@ -15860,7 +15860,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 }
             }
         });
-        runtime.Send(new IEventHandle(hiveActor, sender, new NHive::TEvPrivate::TEvRefreshStorageInfo()));
+        runtime.Send(IEventHandle::Create(hiveActor, sender, NActors::NewEvent<NHive::TEvPrivate::TEvRefreshStorageInfo>()));
         runtime.WaitFor("Hive queues the pool refresh after the group move", [&] { return !processIncoming.empty(); },
             TDuration::Minutes(1));
 
@@ -16202,7 +16202,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         TBlockEvents<TEvBlobStorage::TEvControllerSelectGroupsResult> oldSelection(runtime, [&](const auto& ev) {
             return capture && ev->Recipient == hiveActor;
         });
-        runtime.Send(new IEventHandle(hiveActor, hive.Sender, new NHive::TEvPrivate::TEvRefreshStorageInfo()));
+        runtime.Send(IEventHandle::Create(hiveActor, hive.Sender, NActors::NewEvent<NHive::TEvPrivate::TEvRefreshStorageInfo>()));
         runtime.WaitFor("refresh from before the backup pile was reprovisioned", [&] { return !oldSelection.empty(); });
         capture = false;
         markOriginal.Remove();
@@ -17059,7 +17059,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] { return blockComplete.size() == 1; }), "pile drain did not move its first tablet");
         test.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
         const TActorId drainActor = blockComplete.front()->GetRecipientRewrite();
-        test.Runtime.Send(new IEventHandle(drainActor, test.Sender, new TEvents::TEvWakeup()));
+        test.Runtime.Send(IEventHandle::Create(drainActor, test.Sender, NActors::NewEvent<TEvents::TEvWakeup>()));
         test.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
         UNIT_ASSERT_C(test.DrainPending(), "timed out drain forgot the tablets still on its source pile");
         UNIT_ASSERT(test.IsRunningInPile(tablets[0], 0) || test.IsRunningInPile(tablets[1], 0));
@@ -19240,7 +19240,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
             void Complete(const TActorContext& ctx) override {
                 Inner->Complete(ctx);
-                ctx.Send(ReplyTo, new TEvents::TEvWakeup(CompletedExecutions));
+                ctx.Send(ReplyTo, NActors::NewEvent<TEvents::TEvWakeup>(CompletedExecutions));
             }
         };
 
@@ -19257,7 +19257,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         void RunTestAction(TTestActorRuntime& runtime, bool retryLoad) {
             Become(&TResourceAccountingHive::StateTestAction);
             const TActorId sender = runtime.AllocateEdgeActor();
-            runtime.Send(new IEventHandle(SelfId(), sender, new TEvents::TEvWakeup(retryLoad)));
+            runtime.Send(IEventHandle::Create(SelfId(), sender, NActors::NewEvent<TEvents::TEvWakeup>(retryLoad)));
             TAutoPtr<IEventHandle> handle;
             auto* response = runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(handle);
             UNIT_ASSERT_VALUES_EQUAL(response->Tag, retryLoad ? 2 : 1);
@@ -19392,7 +19392,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 }
 
                 void Complete(const TActorContext& ctx) override {
-                    ctx.Send(ReplyTo, new TEvents::TEvWakeup());
+                    ctx.Send(ReplyTo, NActors::NewEvent<TEvents::TEvWakeup>());
                 }
             };
 
@@ -19420,7 +19420,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 tablet.BoundChannels[0].SetStoragePoolName("current-pool");
                 Become(&THive::StateSeed);
                 const auto sender = runtime.AllocateEdgeActor();
-                runtime.Send(new IEventHandle(SelfId(), sender, new TEvents::TEvWakeup()));
+                runtime.Send(IEventHandle::Create(SelfId(), sender, NActors::NewEvent<TEvents::TEvWakeup>()));
                 runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(sender);
             }
         };
@@ -19910,8 +19910,8 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             }, TDuration::Seconds(10));
             UNIT_ASSERT(!Hive->FindNode(owner.NodeId())->Local);
             const ui32 ownerIndex = owner.NodeId() - Runtime.GetFirstNodeId();
-            Runtime.Send(new IEventHandle(Runtime.GetInterconnectProxy(0, ownerIndex), Sender,
-                new TEvInterconnect::TEvDisconnect()), 0);
+            Runtime.Send(IEventHandle::Create(Runtime.GetInterconnectProxy(0, ownerIndex), Sender,
+                NActors::NewEvent<TEvInterconnect::TEvDisconnect>()), 0);
             Runtime.WaitFor(TStringBuilder() << "disconnect owner and schedule timeout for " << owner, [&] {
                 return Hive->FindTablet(TabletId)->PendingUnlockSeqNo != 0
                     && Hive->FindNode(owner.NodeId())->IsDisconnected()

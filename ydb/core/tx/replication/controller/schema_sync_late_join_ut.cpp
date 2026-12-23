@@ -156,9 +156,9 @@ TActorId InstallStreamLimiterGate(TSchemaSyncEnv& env, std::shared_ptr<TStreamLi
         DoActorInit(TActivationContext::ActorSystem(), gate.Get(), controller, {});
         mailbox.AttachActor(controller.LocalId(), gate.Release());
     }, installed));
-    auto request = MakeHolder<TEvents::TEvResumeRunnable>(nullptr);
+    auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
     request->Item = new TRegisterGateInstaller(std::move(installer));
-    runtime.Send(new IEventHandle(controller, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
+    runtime.Send(IEventHandle::Create(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "gate not installed");
     return controller;
 }
@@ -173,9 +173,9 @@ void InstallGrantRecipientGate(TSchemaSyncEnv& env, TActorId creator, std::share
         DoActorInit(TActivationContext::ActorSystem(), gate.Get(), creator, {});
         mailbox.AttachActor(creator.LocalId(), gate.Release());
     }, installed));
-    auto request = MakeHolder<TEvents::TEvResumeRunnable>(nullptr);
+    auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
     request->Item = new TRegisterGateInstaller(std::move(installer));
-    runtime.Send(new IEventHandle(creator, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
+    runtime.Send(IEventHandle::Create(creator, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "grant gate not installed");
 }
 
@@ -334,7 +334,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         const auto rid = env.GetReplicationId();
         auto requestRound = [&] {
             ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-                new TEvPrivate::TEvRunSchemaSyncRound(rid, true));
+                NActors::NewEvent<TEvPrivate::TEvRunSchemaSyncRound>(rid, true));
         };
         env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
         env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
@@ -888,7 +888,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
 
         env.WaitFor([&] {
             ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-                new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
+                NActors::NewEvent<TEvPrivate::TEvDropStreamResult>(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
             const auto row = env.LocalQuery(Sprintf(R"((
                 (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
                 (return (AsList (SetResult 'R (SelectRow 'SrcStreams key '('State)))))
@@ -956,7 +956,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         const auto tid = env.Describe().GetTargets(0).GetId();
         env.WaitFor([&] {
             ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-                new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
+                NActors::NewEvent<TEvPrivate::TEvDropStreamResult>(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
             return LateStreamState(env, tid) == ui32(TReplication::EStreamState::Error);
         }, "stream drop failed");
         UNIT_ASSERT_VALUES_EQUAL(LateObjectColumn(env, "RemovalRetryDelay"), TDuration::Seconds(5).MicroSeconds());
@@ -1114,11 +1114,11 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             // A task holding the whole build queue keeps the source index build from filling.
             auto& source = Env.Source.GetRuntime();
             Edge = source.AllocateEdgeActor();
-            source.Send(new IEventHandle(MakeResourceBrokerID(), Edge, new TEvResourceBroker::TEvConfigRequest("queue_build_index")));
+            source.Send(IEventHandle::Create(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>("queue_build_index")));
             const auto queue = source.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(Edge)->Get()->QueueConfig;
             UNIT_ASSERT(queue && queue->GetLimit().HasCpu());
-            source.Send(new IEventHandle(MakeResourceBrokerID(), Edge, new TEvResourceBroker::TEvSubmitTask(
-                "hold", {{queue->GetLimit().GetCpu(), 0}}, "build_index", 0, nullptr)));
+            source.Send(IEventHandle::Create(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvSubmitTask>(
+                "hold", NKikimr::NResourceBroker::TResourceValues{{queue->GetLimit().GetCpu(), 0}}, "build_index", 0, nullptr)));
             Hold = source.GrabEdgeEvent<TEvResourceBroker::TEvResourceAllocated>(Edge)->Get()->TaskId;
 
             Build = Session.ExecuteSchemeQuery("ALTER TABLE `/Root/src/late` ADD INDEX by_v GLOBAL SYNC ON (v);");
@@ -1156,8 +1156,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         }
 
         void Release() {
-            Env.Source.GetRuntime().Send(new IEventHandle(NResourceBroker::MakeResourceBrokerID(), Edge,
-                new NResourceBroker::TEvResourceBroker::TEvFinishTask(Hold)));
+            Env.Source.GetRuntime().Send(IEventHandle::Create(NResourceBroker::MakeResourceBrokerID(), Edge,
+                NActors::NewEvent<NResourceBroker::TEvResourceBroker::TEvFinishTask>(Hold)));
             const auto built = Build.GetValueSync();
             UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
         }
@@ -1196,7 +1196,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         for (int i = 0; i < 2; ++i) {
             const auto since = TInstant::Now();
             ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-                new TEvPrivate::TEvRunSchemaSyncRound(rid, true));
+                NActors::NewEvent<TEvPrivate::TEvRunSchemaSyncRound>(rid, true));
             env.WaitFor([&] {
                 const auto desc = env.Describe();
                 const auto last = desc.GetSchemaSync().GetLastRoundTime();
@@ -1269,8 +1269,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         const auto log = std::make_shared<TStreamLimiterLog>();
         TActorId controller;
         const auto release = [&] {
-            env.Destination.GetRuntime().Send(new IEventHandle(controller, env.Destination.GetSender(),
-                new TEvents::TEvWakeup(TStreamLimiterGate::ReleaseTag)));
+            env.Destination.GetRuntime().Send(IEventHandle::Create(controller, env.Destination.GetSender(),
+                NActors::NewEvent<TEvents::TEvWakeup>(TStreamLimiterGate::ReleaseTag)));
         };
         // Both creates reach the limiter in this order, back to back; the first takes the only slot.
         const auto sameBatch = [&](auto first, auto second) {

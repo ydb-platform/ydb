@@ -464,7 +464,7 @@ private:
             {"resourcePath", resourcePath},
             {"error", code});
         Send(QuoterServiceId,
-             new TEvQuota::TEvProxySession(
+             NActors::NewEvent<TEvQuota::TEvProxySession>(
                  code,
                  QuoterId,
                  0,
@@ -494,7 +494,7 @@ private:
                 {"resource", resState->Resource},
                 {"resourceId", resState->ResId});
             Send(QuoterServiceId,
-                new TEvQuota::TEvProxySession(
+                NActors::NewEvent<TEvQuota::TEvProxySession>(
                     TEvQuota::TEvProxySession::Success,
                     QuoterId,
                     resState->ResId,
@@ -612,7 +612,7 @@ private:
             }
         }
 
-        Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), 0, NMon::IEvHttpInfoRes::EContentType::Custom));
+        Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), 0, NMon::IEvHttpInfoRes::EContentType::Custom));
     }
 
     void Handle(TEvQuota::TEvProxyRequest::TPtr& ev) {
@@ -814,7 +814,7 @@ private:
                 res.LastAllocated + averageDuration - now;
             auto& event = OfflineAllocationEvSchedule[when];
             if (!event) {
-                event = MakeHolder<TEvPrivate::TEvOfflineResourceAllocation>();
+                event = THolder(NActors::NewEvent<TEvPrivate::TEvOfflineResourceAllocation>());
             }
             double amount = averageAmount;
             if (when) {
@@ -1207,7 +1207,7 @@ private:
     }
 
     THolder<TEvQuota::TEvProxyUpdate> CreateUpdateEvent(TEvQuota::EUpdateState state = TEvQuota::EUpdateState::Normal) const {
-        return MakeHolder<TEvQuota::TEvProxyUpdate>(QuoterId, state);
+        return THolder(NActors::NewEvent<TEvQuota::TEvProxyUpdate>(QuoterId, state));
     }
 
     TString PrintResources(const TEvQuota::TEvProxyUpdate& ev) const {

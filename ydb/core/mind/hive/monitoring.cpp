@@ -6393,7 +6393,7 @@ public:
         auto& metrics = *record.AddTabletMetrics();
         metrics = Metrics;
         ctx.Send(Hive, event.Release());
-        Become(&TUpdateResourcesActor::StateWork, ctx, TDuration::MilliSeconds(30), new TEvents::TEvWakeup());
+        Become(&TUpdateResourcesActor::StateWork, ctx, TDuration::MilliSeconds(30), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 };
 
@@ -6464,7 +6464,7 @@ private:
 public:
     void Bootstrap(const TActorContext& ctx) {
         ctx.Send(Hive->SelfId(), Event.Release());
-        Become(&TThis::StateWork, ctx, TDuration::Seconds(30), new TEvents::TEvWakeup());
+        Become(&TThis::StateWork, ctx, TDuration::Seconds(30), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 };
 

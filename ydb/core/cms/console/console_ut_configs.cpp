@@ -165,7 +165,7 @@ void CheckGetItems(TTenantTestRuntime &runtime,
                    THashMap<ui64, TConfigItem::TPtr> items,
                    const typename TRequestEvent::ProtoRecordType &request)
 {
-    auto *event = new TRequestEvent;
+    auto *event = NActors::NewEvent<TRequestEvent>();
     event->Record.CopyFrom(request);
 
     TAutoPtr<IEventHandle> handle;
@@ -2934,7 +2934,7 @@ class TConfigProxy : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TC
     {
         Become(&TThis::StateWork);
         SignalTabletActive(ctx);
-        ctx.Send(Sink, new TEvents::TEvWakeup);
+        ctx.Send(Sink, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void OnDetach(const TActorContext &ctx) override
@@ -4138,13 +4138,13 @@ Y_UNIT_TEST_SUITE(TConsoleInMemoryConfigSubscriptionTests) {
             UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
         };
         auto sync = [&]() {
-            send(runtime.Sender, new TConfigsProvider::TEvPrivate::TEvUpdateConfigs({},
-                new IEventHandle(runtime.Sender, provider, new TEvents::TEvWakeup())));
+            send(runtime.Sender, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateConfigs>(NKikimr::NConsole::TConfigModifications{},
+                TAutoPtr<IEventHandle>(IEventHandle::Create(runtime.Sender, provider, NActors::NewEvent<TEvents::TEvWakeup>()))));
             runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(runtime.Sender);
         };
         auto updateYaml = [&](ui64 version) {
             const TString yaml = TStringBuilder() << "metadata:\n  version: " << version << "\nconfig: {}\n";
-            send(runtime.Sender, new TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig(yaml));
+            send(runtime.Sender, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(yaml));
         };
 
         for (ui32 i = 0; i < subscriberCount; ++i) {
@@ -4180,7 +4180,7 @@ Y_UNIT_TEST_SUITE(TConsoleInMemoryConfigSubscriptionTests) {
         item.MutableConfig()->MutableLogConfig()->SetClusterName("queued-config");
         TConfigModifications modifications;
         modifications.AddedItems.push_back(new TConfigItem(item));
-        send(runtime.Sender, new TConfigsProvider::TEvPrivate::TEvUpdateConfigs(modifications, {}));
+        send(runtime.Sender, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateConfigs>(modifications, nullptr));
         updateYaml(3);
         sync();
         UNIT_ASSERT_VALUES_EQUAL(scheduled->Val(), subscriberCount - 1);
@@ -4418,10 +4418,10 @@ Y_UNIT_TEST_SUITE(TConsoleInMemoryConfigSubscriptionTests) {
         UNIT_ASSERT_VALUES_EQUAL(notification1->Get()->Record.GetGeneration(), 1);
         UNIT_ASSERT_VALUES_EQUAL(notification1->Get()->Record.GetConfig().ShortDebugString(), config1.ShortDebugString());
 
-        TAutoPtr<IEventHandle> handle =  new IEventHandle(
+        TAutoPtr<IEventHandle> handle =  IEventHandle::Create(
             runtime.GetInterconnectProxy(0, 1),
             runtime.Sender,
-            new TEvInterconnect::TEvDisconnect());
+            NActors::NewEvent<TEvInterconnect::TEvDisconnect>());
 
         runtime.Send(handle.Release(), 0, true);
 

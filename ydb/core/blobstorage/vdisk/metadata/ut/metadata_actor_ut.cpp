@@ -121,7 +121,8 @@ Y_UNIT_TEST(LegacyAndElectionRoundTrip) {
 
 Y_UNIT_TEST(GroupConfigRejectsRollbackAndSubstitution) {
     const TBlobStorageGroupInfo info(TBlobStorageGroupType::ErasureMirror3dc, 1, 3, 3);
-    auto stored = MakeVDiskGroupConfig(info, 123, 6);
+    auto stored = MakeVDiskGroupConfig(info, 123);
+    stored.SetMetadataGeneration(6);
     stored.MutableGroup()->SetGroupGeneration(7);
     auto next = stored;
     next.SetMetadataGeneration(7);
@@ -243,7 +244,7 @@ Y_UNIT_TEST(GroupConfigSurvivesElectionCommit) {
     const auto sender = fixture.Runtime.AllocateEdgeActor();
     const TBlobStorageGroupInfo info(TBlobStorageGroupType::ErasureMirror3dc, 1, 3, 3);
     auto* config = NActors::NewEvent<TEvCommitVDiskMetadata>();
-    config->GroupConfig = MakeVDiskGroupConfig(info, 123, std::nullopt);
+    config->GroupConfig = MakeVDiskGroupConfig(info, 123);
     fixture.Send(sender, config, 1);
     auto first = fixture.GrabLog();
     UNIT_ASSERT(!fixture.Decode(first).GetGroupConfig().HasMetadataGeneration());

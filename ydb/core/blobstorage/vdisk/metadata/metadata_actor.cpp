@@ -13,13 +13,9 @@
 
 namespace NKikimr {
 
-TVDiskGroupConfig MakeVDiskGroupConfig(const TBlobStorageGroupInfo& info, ui64 incarnationGuid,
-        std::optional<ui32> metadataGeneration) {
+TVDiskGroupConfig MakeVDiskGroupConfig(const TBlobStorageGroupInfo& info, ui64 incarnationGuid) {
     TVDiskGroupConfig config;
     config.SetIncarnationGuid(incarnationGuid);
-    if (metadataGeneration) {
-        config.SetMetadataGeneration(*metadataGeneration);
-    }
     // Normalize implicit defaults. Pool settings and key rotation can change without
     // advancing the group generation and do not determine the metadata quorum.
     auto* group = config.MutableGroup();

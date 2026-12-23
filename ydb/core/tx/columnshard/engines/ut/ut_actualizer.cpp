@@ -1,9 +1,6 @@
-<<<<<<< HEAD
-=======
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/core/tx/columnshard/data_locks/locks/list.h>
->>>>>>> 4abf06f2ed2 (Fix ColumnShard eviction after restart and scan cleanup test timing (#62889))
 #include <ydb/core/tx/columnshard/data_locks/manager/manager.h>
 #include <ydb/core/tx/columnshard/engines/changes/actualization/construction/context.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>

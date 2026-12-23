@@ -80,9 +80,9 @@ bool TDeferredPortionLoader::EnableIfSupported() {
 }
 
 bool TDeferredPortionLoader::Start() {
-    YDB_LOG_VERIFY(Enabled);
-    YDB_LOG_VERIFY(CompactionLock);
-    YDB_LOG_VERIFY(TablesToLoad.empty());
+    AFL_VERIFY(Enabled);
+    AFL_VERIFY(CompactionLock);
+    AFL_VERIFY(TablesToLoad.empty());
     const auto& engine = TablesManager.GetPrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>();
     for (const auto& [pathId, granule] : engine.GetTables()) {
         if (!granule->GetLoadedKeyRanges().CoversAll()) {
@@ -110,7 +110,7 @@ bool TDeferredPortionLoader::TryStartBatch() {
 
 bool TDeferredPortionLoader::ReadBatch(
     NTabletFlatExecutor::TTransactionContext& txc, const NOlap::IBlobGroupSelector& dsGroupSelector, TBatch& batch) const {
-    YDB_LOG_VERIFY(BatchInFlight);
+    AFL_VERIFY(BatchInFlight);
     const auto& engine = TablesManager.GetPrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>();
     batch.PathId = TablesToLoad.front();
     batch.Portions.clear();
@@ -133,10 +133,10 @@ bool TDeferredPortionLoader::ReadBatch(
     NOlap::TDbWrapper wrapper(txc.DB, &dsGroupSelector);
     const NOlap::TVersionedIndex& versionedIndex = engine.GetVersionedIndex();
     for (const ui64 portionId : portionIds) {
-        YDB_LOG_VERIFY(wrapper.LoadPortionVerified(NOlap::TPortionAddress(batch.PathId, portionId),
+        AFL_VERIFY(wrapper.LoadPortionVerified(NOlap::TPortionAddress(batch.PathId, portionId),
             [&](std::unique_ptr<NOlap::TPortionInfoConstructor>&& portion, const NKikimrTxColumnShard::TIndexPortionMeta& metaProto) {
                 const NOlap::TIndexInfo& indexInfo = portion->GetSchema(versionedIndex)->GetIndexInfo();
-                YDB_LOG_VERIFY(portion->MutableMeta().LoadMetadata(metaProto, indexInfo, dsGroupSelector));
+                AFL_VERIFY(portion->MutableMeta().LoadMetadata(metaProto, indexInfo, dsGroupSelector));
                 batch.Portions.emplace_back(portion->Build());
             }));
     }
@@ -144,9 +144,8 @@ bool TDeferredPortionLoader::ReadBatch(
 }
 
 bool TDeferredPortionLoader::OnBatchLoaded(TBatch&& batch) {
-    YDB_LOG_VERIFY(BatchInFlight);
-    YDB_LOG_VERIFY(!TablesToLoad.empty() && TablesToLoad.front() == batch.PathId,
-        {"pathId", batch.PathId});
+    AFL_VERIFY(BatchInFlight);
+    AFL_VERIFY(!TablesToLoad.empty() && TablesToLoad.front() == batch.PathId)("pathId", batch.PathId);
     BatchInFlight = false;
     ++BatchesLoaded;
     TablesToLoad.pop_front();
@@ -156,7 +155,7 @@ bool TDeferredPortionLoader::OnBatchLoaded(TBatch&& batch) {
         NextBatchBelow.erase(batch.PathId);
     } else {
         // the batch ends with every portion whose last key is LastKey
-        YDB_LOG_VERIFY(!batch.Portions.empty());
+        AFL_VERIFY(!batch.Portions.empty());
         engine.AddPortionsLoadedInBatch(
             batch.PathId, batch.Portions, NOlap::TLoadedKeyRanges::BuildFrom(batch.Portions.back()->GetMeta().IndexKeyEnd()));
         NextBatchBelow.insert_or_assign(batch.PathId, std::move(*batch.LastKey));

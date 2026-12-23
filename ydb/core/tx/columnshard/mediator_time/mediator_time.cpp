@@ -7,7 +7,7 @@
 namespace NKikimr::NColumnShard {
 
 void TMediatorTime::Register(const NKikimrSubDomains::TProcessingParams& processingParams, const NActors::TActorContext& ctx) {
-    YDB_LOG_VERIFY(State == EState::Unregistered);
+    AFL_VERIFY(State == EState::Unregistered);
     ctx.Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvRegisterTablet(TabletId, processingParams));
     State = EState::WaitingForReadiness;
 }
@@ -42,12 +42,12 @@ void TMediatorTime::Unregister(const NActors::TActorContext& ctx) {
 }
 
 ui64 TMediatorTime::GetStepVerified() const {
-    YDB_LOG_VERIFY(Ready());
+    AFL_VERIFY(Ready());
     return Entry->Get(TabletId);
 }
 
 void TMediatorTime::WaitStep(const ui64 step, const NActors::TActorContext& ctx) {
-    YDB_LOG_VERIFY(State != EState::Unregistered && Entry);
+    AFL_VERIFY(State != EState::Unregistered && Entry);
     if (!WaitingSteps.empty() && *WaitingSteps.begin() <= step) {
         return;
     }
@@ -58,14 +58,14 @@ void TMediatorTime::WaitStep(const ui64 step, const NActors::TActorContext& ctx)
 }
 
 void TMediatorTime::OnRegistered(const TMediatorTimecastEntry::TCPtr& entry) {
-    YDB_LOG_VERIFY(entry);
+    AFL_VERIFY(entry);
     Entry = entry;
     YDB_LOG_DEBUG("Registered with mediator time cast",
         {"mediatorStep", Entry->Get(TabletId)});
 }
 
 void TMediatorTime::OnNotifyPlanStep() {
-    YDB_LOG_VERIFY(Entry);
+    AFL_VERIFY(Entry);
     const ui64 step = Entry->Get(TabletId);
     YDB_LOG_DEBUG("Notified by mediator time cast",
         {"planStep", step});

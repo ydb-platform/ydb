@@ -277,17 +277,8 @@ public:
 
     template <class TModifier>
     void ModifyPortionOnComplete(const TPortionInfo::TConstPtr& portion, const TModifier& modifier) {
-<<<<<<< HEAD
-        auto exPortion = portion->MakeCopy();
         AFL_VERIFY(portion);
-        auto granule = GetGranulePtrVerified(portion->GetPathId());
-        granule->ModifyPortionOnComplete(portion, modifier);
-        Counters->AddPortion(*portion);
-        Counters->RemovePortion(*exPortion);
-=======
-        YDB_LOG_VERIFY(portion);
         GetGranulePtrVerified(portion->GetPathId())->ModifyPortionOnComplete(portion, modifier);
->>>>>>> db771eb88f3 (CS fast start: C8: consolidate ColumnShard portion statistics (#60772))
     }
 
     void AppendPortion(const std::shared_ptr<TPortionDataAccessor>& portionInfo);

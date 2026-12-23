@@ -1125,11 +1125,6 @@ void TColumnShard::Handle(TEvPrivate::TEvStartCompaction::TPtr& ev, const TActor
     StartCompaction(ev->Get()->GetGuard());
 }
 
-static bool CanReportForcedCompactionComplete(const NOlap::TGranuleMeta& granule, const bool actualizeSchema) {
-    return granule.GetLoadedKeyRanges().CoversAll() && !granule.GetOptimizerPlanner().NeedCompaction() &&
-           (!actualizeSchema || granule.IsSchemeActualizationFinished());
-}
-
 void TColumnShard::Handle(TEvDataShard::TEvCompactTable::TPtr& ev, const TActorContext& ctx) {
     const auto& record = ev->Get()->Record;
     const auto pathId = TPathId::FromProto(record.GetPathId());
@@ -1170,36 +1165,10 @@ void TColumnShard::Handle(TEvDataShard::TEvCompactTable::TPtr& ev, const TActorC
         return;
     }
 
-<<<<<<< HEAD
     const auto noIntersections = granule->GetOptimizerPlanner().CheckNoIntersections();
     if (noIntersections.IsFail()) {
         // The optimizer does not support forced compaction (i.e. it is not tiling++).
         YDB_LOG_WARN("Forced compaction is not supported",
-=======
-    // no id (a pre-upgrade schemeshard): a plain compaction, a retry of the operation being served if there is one, a
-    // new operation otherwise; an id on top of it is a new operation
-    const std::optional<ui64> txId = record.HasTxId() ? std::optional<ui64>(record.GetTxId()) : std::nullopt;
-    const bool cascade = txId && record.GetCascade();
-    const bool isRetry = txId ? ForcedCompactionTxId == txId : ForcedCompactionWaiter.has_value();
-    if (!isRetry) {
-        // a new operation, not a retry (the schemeshard repeats the request until answered; a retry must not touch the
-        // rewrite): CASCADE targets the current schema, a plain operation turns off the rewrite of a cancelled CASCADE
-        ForcedCompactionTxId = txId;
-        if (cascade) {
-            engine.SetSchemeNeedActualization(true);
-        } else if (ForcedCompactionActualizeSchema) {
-            engine.SetSchemeNeedActualization(false);
-        }
-        ForcedCompactionActualizeSchema = cascade;
-    }
-
-    // the latest request supersedes the held one: a cancelled operation's waiter must not answer for the next
-    ForcedCompactionWaiter.reset();
-
-    if (CanReportForcedCompactionComplete(*granule, ForcedCompactionActualizeSchema)) {
-        // nothing to do: NOT_NEEDED at once; OK is for a request that waited for some work
-        YDB_LOG_DEBUG("Forced compaction not needed",
->>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
             {"tablet", TabletID()},
             {"pathId", pathId},
             {"reason", noIntersections.GetErrorMessage()},
@@ -1208,7 +1177,7 @@ void TColumnShard::Handle(TEvDataShard::TEvCompactTable::TPtr& ev, const TActorC
         return;
     }
 
-    if (*noIntersections) {
+    if (granule->GetLoadedKeyRanges().CoversAll() && *noIntersections) {
         YDB_LOG_DEBUG("Forced compaction already done",
             {"tablet", TabletID()},
             {"pathId", pathId},
@@ -1235,7 +1204,6 @@ void TColumnShard::RecheckForcedCompactions(const TActorContext& ctx) {
         return;
     }
     auto& engine = TablesManager.GetPrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>();
-<<<<<<< HEAD
     std::vector<TInternalPathId> finished;
     for (const auto& [internalPathId, waiters] : ForcedCompactionWaiters) {
         auto granule = engine.GetGranuleOptional(internalPathId);
@@ -1247,7 +1215,7 @@ void TColumnShard::RecheckForcedCompactions(const TActorContext& ctx) {
             const auto noIntersections = granule->GetOptimizerPlanner().CheckNoIntersections();
             if (noIntersections.IsFail()) {
                 status = NKikimrTxDataShard::TEvCompactTableResult::NOT_NEEDED;
-            } else if (*noIntersections) {
+            } else if (granule->GetLoadedKeyRanges().CoversAll() && *noIntersections) {
                 status = NKikimrTxDataShard::TEvCompactTableResult::OK;
             }
         }
@@ -1264,15 +1232,6 @@ void TColumnShard::RecheckForcedCompactions(const TActorContext& ctx) {
             ctx.Send(waiter.Sender, response.Release(), 0, waiter.Cookie);
         }
         finished.push_back(internalPathId);
-=======
-    auto granule = engine.GetGranuleOptional(waiter.InternalPathId);
-    std::optional<NKikimrTxDataShard::TEvCompactTableResult::EStatus> status;
-    if (!granule) {
-        // The table has gone away (e.g. dropped): fail the pending request.
-        status = NKikimrTxDataShard::TEvCompactTableResult::FAILED;
-    } else if (CanReportForcedCompactionComplete(*granule, ForcedCompactionActualizeSchema)) {
-        status = NKikimrTxDataShard::TEvCompactTableResult::OK;
->>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
     }
     for (const auto& internalPathId : finished) {
         ForcedCompactionWaiters.erase(internalPathId);

@@ -17,7 +17,7 @@ std::shared_ptr<NArrow::TColumnFilter> ISubsetToMerge::BuildPortionFilter(const 
     }
     NArrow::TColumnFilter filterDeleted = NArrow::TColumnFilter::BuildAllowFilter();
     if (pInfo.GetMeta().GetDeletionsCount() && useDeletionFilter) {
-<<<<<<< HEAD
+        AFL_VERIFY(HasDeletions && PortionsIndexSnapshot);
         if (pInfo.GetPortionType() == EPortionType::Written) {
             AFL_VERIFY(pInfo.GetMeta().GetDeletionsCount() == pInfo.GetRecordsCount());
             filterDeleted = NArrow::TColumnFilter::BuildDenyFilter();
@@ -31,33 +31,6 @@ std::shared_ptr<NArrow::TColumnFilter> ISubsetToMerge::BuildPortionFilter(const 
                 auto bCol = static_pointer_cast<arrow::BooleanArray>(c);
                 for (ui32 i = 0; i < bCol->length(); ++i) {
                     filterDeleted.Add(!bCol->GetView(i));
-=======
-        // A deletion marker has to be kept only while some portion outside of this task may still hold an older record with the
-        // same key. Elsewhere the marker (together with the records it shadows inside the task) is dropped from the result.
-        YDB_LOG_VERIFY(HasDeletions && PortionsIndexSnapshot);
-        const std::vector<TKeyInterval> olderIntervals =
-            NGranule::NPortionsIndex::TPortionsIndex::GetOlderIntervals(*PortionsIndexSnapshot, pInfo, portionsInUsage);
-        const NArrow::TSimpleRow keyStart = pInfo.IndexKeyStart();
-        const NArrow::TSimpleRow keyEnd = pInfo.IndexKeyEnd();
-        const bool coveredByOlder = std::any_of(olderIntervals.begin(), olderIntervals.end(), [&](const TKeyInterval& interval) {
-            return interval.first <= keyStart && keyEnd <= interval.second;
-        });
-        if (!coveredByOlder) {
-            if (pInfo.GetPortionType() == EPortionType::Written) {
-                YDB_LOG_VERIFY(pInfo.GetMeta().GetDeletionsCount() == pInfo.GetRecordsCount());
-                filterDeleted = NArrow::TColumnFilter::BuildDenyFilter();
-            } else {
-                auto table = batch->BuildTableVerified(std::set<std::string>({ TIndexInfo::SPEC_COL_DELETE_FLAG }));
-                YDB_LOG_VERIFY(table);
-                auto col = table->GetColumnByName(TIndexInfo::SPEC_COL_DELETE_FLAG);
-                YDB_LOG_VERIFY(col);
-                YDB_LOG_VERIFY(col->type()->id() == arrow::Type::BOOL);
-                for (auto&& c : col->chunks()) {
-                    auto bCol = static_pointer_cast<arrow::BooleanArray>(c);
-                    for (ui32 i = 0; i < bCol->length(); ++i) {
-                        filterDeleted.Add(!bCol->GetView(i));
-                    }
->>>>>>> f64b7371bcf (CS fast start: C7: load portions in batches after the shard starts, behind a flag (#60181))
                 }
             }
         }

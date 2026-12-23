@@ -1,11 +1,7 @@
 #include "common.h"
 
-<<<<<<< HEAD
 #include <ydb/core/kqp/compute_actor/kqp_compute_events.h>
-=======
-#include <ydb/core/kqp/common/events/scan.h>
 #include <ydb/core/tx/columnshard/transactions/locks/read_start.h>
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
 
 #include <ydb/library/actors/struct_log/log_stack.h>
 

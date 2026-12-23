@@ -44,13 +44,8 @@ public:
         , HasDeletions(hasDeletions)
         , PortionsIndexSnapshot(portionsIndexSnapshot)
     {
-<<<<<<< HEAD
         AFL_VERIFY(GranuleMeta);
-        AFL_VERIFY(PortionsIndexSnapshot);
-=======
-        YDB_LOG_VERIFY(GranuleMeta);
-        YDB_LOG_VERIFY(!HasDeletions || PortionsIndexSnapshot);
->>>>>>> f64b7371bcf (CS fast start: C7: load portions in batches after the shard starts, behind a flag (#60181))
+        AFL_VERIFY(!HasDeletions || PortionsIndexSnapshot);
     }
 
     virtual ~ISubsetToMerge() = default;

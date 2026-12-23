@@ -95,28 +95,11 @@ struct TEvPrivate {
         EvRetryConfigSubscription,
         EvUpdateChannelApproximateFreeSpace,
 
-<<<<<<< HEAD
-        EvBackupExportReset,
-
-=======
-        EvContinueFindEmptyHistoryIntervals,
-        EvFindEmptyHistoryIntervalsPortionsReady,
         EvPrefetchPortionsMetadata,
-<<<<<<< HEAD
-<<<<<<< HEAD
->>>>>>> 3161d8bf756 (A3: Columnshard start: prefetch portion metadata after the start (#57421))
-=======
-        EvSetLoadedKeyRanges,
-=======
->>>>>>> f64b7371bcf (CS fast start: C7: load portions in batches after the shard starts, behind a flag (#60181))
 
         EvBackupExportReset,
 
-<<<<<<< HEAD
->>>>>>> 28bd1718a2c (C1: Columnshard: a scan waits until the portions it reads are loaded (#57632))
-=======
         EvPassWriteGate,
->>>>>>> 1bee040c82d (CS fast start: C2: a write waits until the portions it can overlap are loaded (#58125))
         EvEnd
     };
 

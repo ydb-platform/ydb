@@ -59,13 +59,9 @@ inline TPortionMetaConstructor MakeTestPortionMeta(const ui64 startKey, const ui
 
     TPortionMetaConstructor metaConstructor;
     TFakeGroupSelector groupSelector;
-<<<<<<< HEAD
     AFL_VERIFY(metaConstructor.LoadMetadata(metaProto, indexInfo, groupSelector));
-=======
-    YDB_LOG_VERIFY(metaConstructor.LoadMetadata(metaProto, indexInfo, groupSelector));
     return metaConstructor;
 }
->>>>>>> db771eb88f3 (CS fast start: C8: consolidate ColumnShard portion statistics (#60772))
 
 inline std::shared_ptr<TPortionInfo> MakeTestCompactedPortion(const TInternalPathId pathId, const ui64 portionId, const ui64 startKey,
     const ui64 endKey, const ui32 recordsCount, const TSnapshot& appearanceSnapshot, const std::optional<TSnapshot>& removeSnapshot,

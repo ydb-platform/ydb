@@ -77,13 +77,8 @@ void TColumnShard::TrySwitchToWork(const TActorContext& ctx) {
             {"reason", "db_reading_not_finished"});
         return;
     }
-<<<<<<< HEAD
     AFL_VERIFY(!WriteGate);
-    WriteGate.emplace(*Executor(), TablesManager, *OperationsManager, *SpaceWatcher, Counters, TabletID());
-=======
-    YDB_LOG_VERIFY(!WriteGate);
     WriteGate.emplace(*Executor(), TablesManager, *OperationsManager, *SpaceWatcher, MediatorTime, Counters, TabletID());
->>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
     ProgressTxController->OnTabletInit();
     AbortNotProposedTransactions();
     {

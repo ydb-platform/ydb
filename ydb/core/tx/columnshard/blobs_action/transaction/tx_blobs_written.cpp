@@ -111,111 +111,12 @@ void TWriteBase::Execute(NTabletFlatExecutor::TTransactionContext& txc, const TA
         {"txState", "execute"});
     YDB_LOG_DEBUG_COMP(NActors::NStructuredLog::TLogStack::GetComponent(), "",
         {"event", "start_execute"});
-<<<<<<< HEAD
-    auto& index = Self->MutableIndexAs<NOlap::TColumnEngineForLogs>();
-    const auto minReadSnapshot = Self->GetMinSnapshotForNewReads();
-
-    const ui64 packOperationId = Pack.GetWriteResults().front().GetWriteMeta().GetWriteId();
-    PackBehaviour = Self->GetOperationsManager().GetOperationVerified((TOperationWriteId)packOperationId)->GetBehaviour();
-    for (auto&& writeResult : Pack.GetWriteResults()) {
-<<<<<<< HEAD
-        const auto& writeMeta = writeResult.GetWriteMeta();
-        AFL_VERIFY(!writeMeta.HasLongTxId());
-        auto op = Self->GetOperationsManager().GetOperationVerified((TOperationWriteId)writeMeta.GetWriteId());
-        if (!PackBehaviour) {
-            PackBehaviour = op->GetBehaviour();
-        } else {
-            AFL_VERIFY(PackBehaviour == op->GetBehaviour());
-        }
-    }
-    AFL_VERIFY(!!PackBehaviour);
-=======
-        const ui64 operationId = writeResult.GetWriteMeta().GetWriteId();
-        if (PackBehaviour == EOperationBehaviour::NoTxWrite) {
-            YDB_LOG_VERIFY(Self->GetOperationsManager().GetOperationVerified((TOperationWriteId)operationId)->GetBehaviour() == EOperationBehaviour::NoTxWrite);
-        } else {
-            // InsertWriteIds and PortionIds are the whole pack's, so a tx-write pack belongs to one operation
-            YDB_LOG_VERIFY(operationId == packOperationId,
-                {"packOperationId", packOperationId},
-                {"operationId", operationId});
-        }
-    }
->>>>>>> cbcd76eb966 (CS fast start: C5: insert write ids and uncommitted portions stop depending on loading every portion (#59338))
-    auto& granule = index.MutableGranuleVerified(Pack.GetPathId());
-    NOlap::TDbWrapper dbWrapper(txc.DB, nullptr);
-    for (auto&& portion : Pack.MutablePortions()) {
-        AFL_VERIFY(portion.GetPortionInfoConstructor()->GetPortionConstructor().GetType() == NOlap::EPortionType::Written);
-        auto* constructor =
-            static_cast<NOlap::TWrittenPortionInfoConstructor*>(&portion.GetPortionInfoConstructor()->MutablePortionConstructor());
-        const TInsertWriteId insertWriteId = index.BuildNextInsertWriteId(dbWrapper);
-        constructor->SetInsertWriteId(insertWriteId);
-        portion.Finalize(Self, txc);
-        if (PackBehaviour == EOperationBehaviour::NoTxWrite) {
-            granule.CommitImmediateOnExecute(txc, *CommitSnapshot, portion.GetPortionInfo());
-        } else {
-            InsertWriteIds.emplace_back(insertWriteId);
-            PortionIds.emplace_back(portion.GetPortionInfo().GetPortionInfo().GetPortionId());
-            granule.InsertPortionOnExecute(txc, portion.GetPortionInfoPtr());
-        }
-    }
-
-    NOlap::TBlobManagerDb blobManagerDb(txc.DB);
-    if (WritingActions) {
-        WritingActions->OnExecuteTxAfterWrite(*Self, blobManagerDb, true);
-    }
-    std::set<TOperationWriteId> operationIds;
-    for (auto&& writeResult : Pack.GetWriteResults()) {
-        const auto& writeMeta = writeResult.GetWriteMeta();
-        auto op = Self->OperationsManager->GetOperationVerified((TOperationWriteId)writeMeta.GetWriteId());
-        if (!operationIds.emplace(op->GetWriteId()).second) {
-            continue;
-        }
-        AFL_VERIFY(Self->TablesManager.IsReadyForFinishWrite(writeMeta.GetPathId().InternalPathId, minReadSnapshot));
-        Y_ABORT_UNLESS(op->GetStatus() == EOperationStatus::Started);
-        if (op->GetBehaviour() == EOperationBehaviour::NoTxWrite) {
-            op->OnWriteFinish(txc, {}, {}, true);
-        } else {
-            op->OnWriteFinish(txc, InsertWriteIds, PortionIds, false);
-            Self->OperationsManager->LinkInsertWriteIdToOperationWriteId(InsertWriteIds, op->GetWriteId());
-        }
-        if (op->GetBehaviour() == EOperationBehaviour::NoTxWrite) {
-            auto ev = NEvents::TDataEvents::TEvWriteResult::BuildCompleted(Self->TabletID());
-            AddTableAccessStatsToTxStats(*ev->Record.MutableTxStats(), writeMeta.GetPathId().SchemeShardLocalPathId.GetRawValue(),
-                writeResult.GetRecordsCount(), writeResult.GetDataSize(), op->GetModificationType(), Self->TabletID());
-            Results.emplace_back(std::move(ev), writeMeta.GetSource(), op->GetCookie());
-
-            if (!writeResult.GetNoDataToWrite() && Self->GetOperationsManager().HasReadLocks(writeMeta.GetPathId().InternalPathId)) {
-                // detect active reads which the given noTxWrite has conflicts with
-                auto evWrite = std::make_shared<NOlap::NTxInteractions::TEvWriteWriter>(writeMeta.GetPathId().InternalPathId,
-                    writeResult.GetPKBatchVerified(), Self->GetIndexOptional()->GetVersionedIndex().GetPrimaryKey());
-                Self->GetOperationsManager().AddEventForLock(*Self, op->GetLockId(), evWrite);
-                // No tx writes (bulk upsert) must break decent/proper txs.
-                // Decent/proper txs asked for isolation, so we have to give them isolation.
-                Self->OperationsManager->BreakConflictingTxs(op->GetLockId());
-            }
-        } else {
-            auto& info = Self->OperationsManager->GetLockVerified(op->GetLockId());
-            NKikimrDataEvents::TLock lock;
-            lock.SetLockId(op->GetLockId());
-            lock.SetDataShard(Self->TabletID());
-            lock.SetGeneration(info.GetGeneration());
-            lock.SetCounter(info.GetInternalGenerationCounter());
-            writeMeta.GetPathId().SchemeShardLocalPathId.ToProto(lock);
-            auto ev = NEvents::TDataEvents::TEvWriteResult::BuildCompleted(Self->TabletID(), op->GetLockId(), lock);
-            AddTableAccessStatsToTxStats(*ev->Record.MutableTxStats(), writeMeta.GetPathId().SchemeShardLocalPathId.GetRawValue(),
-                writeResult.GetRecordsCount(), writeResult.GetDataSize(), op->GetModificationType(), Self->TabletID());
-            Results.emplace_back(std::move(ev), writeMeta.GetSource(), op->GetCookie());
-        }
-    }
-    index.GetDataStats()->PersistEssentials(dbWrapper);
-=======
     DoExecute(txc, ctx);
     if (FailedWrite) {
         return;
     }
     NOlap::TDbWrapper db(txc.DB, nullptr);
     Self->MutableIndexAs<NOlap::TColumnEngineForLogs>().GetDataStats()->PersistEssentials(db);
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
     TransactionTime = TInstant::Now() - startTransactionTime;
 }
 
@@ -279,58 +180,20 @@ void TWriteBase::FinishWrites() {
         if (!result.GetNoDataToWrite()) {
             pathIds.emplace(writeMeta.GetPathId().InternalPathId);
         }
-<<<<<<< HEAD
-        auto op = Self->GetOperationsManager().GetOperationVerified((TOperationWriteId)writeMeta.GetWriteId());
-        pathIds.emplace(op->GetPathId().InternalPathId);
-        if (op->GetBehaviour() == EOperationBehaviour::WriteWithLock &&
-            Self->GetOperationsManager().HasReadLocks(writeMeta.GetPathId().InternalPathId)) {
-            // detect active reads which the given tx has conflicts with
-            auto evWrite = std::make_shared<NOlap::NTxInteractions::TEvWriteWriter>(writeMeta.GetPathId().InternalPathId,
-                writeResult.GetPKBatchVerified(), Self->GetIndexOptional()->GetVersionedIndex().GetPrimaryKey());
-            Self->GetOperationsManager().AddEventForLock(*Self, op->GetLockId(), evWrite);
-        }
-    }
-    auto& index = Self->MutableIndexAs<NOlap::TColumnEngineForLogs>();
-    auto& granule = index.MutableGranuleVerified(Pack.GetPathId());
-    for (auto&& portion : Pack.GetPortions()) {
-        if (PackBehaviour == EOperationBehaviour::NoTxWrite) {
-            index.AppendPortion(portion.GetPortionInfoPtr());
-        } else {
-            granule.InsertPortionOnComplete(portion.GetPortionInfoPtr(), index);
-        }
-    }
-    for (auto&& writeResult : Pack.GetWriteResults()) {
-        const auto& writeMeta = writeResult.GetWriteMeta();
-        auto op = Self->GetOperationsManager().GetOperationVerified((TOperationWriteId)writeMeta.GetWriteId());
-        if (op->GetBehaviour() == EOperationBehaviour::NoTxWrite) {
-            AFL_VERIFY(CommitSnapshot);
-            Self->OperationsManager->CommitTransactionOnComplete(*Self, 0, op->GetLockId(), *CommitSnapshot);
-            Self->Counters.GetTabletCounters()->IncCounter(COUNTER_IMMEDIATE_TX_COMPLETED);
-        } else {
-            Self->GetOperationsManager().SetOperationFinished(op->GetWriteId());
-            Self->MaybeAbortTransaction(op->GetLockId());
-        }
-        Self->Counters.GetCSCounters().OnWriteTxComplete(now - writeMeta.GetWriteStartInstant());
-        Self->Counters.GetCSCounters().OnSuccessWriteResponse();
-        writeMeta.OnStage(NEvWrite::EWriteStage::Finished);
-        const TString type = op->GetBehaviour() == EOperationBehaviour::NoTxWrite ? "no_tx_write" : "tx_write";
-        TrackWriteFinished(writeMeta, type, TransactionTime, TInstant::Now() - startCompleteTime, TInstant::Now() - StartTime);
-=======
         const auto op = Self->GetOperationsManager().GetOperationVerified(TOperationWriteId(writeMeta.GetWriteId()));
         FinishOperation(*op);
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
     }
     Self->SetupCompaction(pathIds);
 }
 
 void TWriteWithLock::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) {
-    YDB_LOG_ENSURE(Self->TablesManager.IsTableAvailableAt(PortionsToInsert.GetPathId(), Self->GetMinSnapshotForNewReads()),
-        {"pathId", PortionsToInsert.GetPathId()});
+    AFL_ENSURE(Self->TablesManager.IsTableAvailableAt(PortionsToInsert.GetPathId(), Self->GetMinSnapshotForNewReads()))
+    ("pathId", PortionsToInsert.GetPathId());
     const auto& first = PortionsToInsert.GetWriteResults().front();
     const auto operationId = first.GetWriteMeta().GetWriteId();
     for (const auto& result : PortionsToInsert.GetWriteResults()) {
-        YDB_LOG_VERIFY(result.GetWriteMeta().GetWriteId() == operationId,
-            {"packOperationId", operationId}, {"operationId", result.GetWriteMeta().GetWriteId()});
+        AFL_VERIFY(result.GetWriteMeta().GetWriteId() == operationId)("packOperationId", operationId)(
+            "operationId", result.GetWriteMeta().GetWriteId());
     }
 
     const auto op = GetFirstWriteOperation();
@@ -383,7 +246,7 @@ void TNoTxWrite::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const 
 
     for (const auto& result : PortionsToInsert.GetWriteResults()) {
         const auto op = Self->GetOperationsManager().GetOperationVerified(TOperationWriteId(result.GetWriteMeta().GetWriteId()));
-        YDB_LOG_VERIFY(op->GetBehaviour() == EOperationBehaviour::NoTxWrite);
+        AFL_VERIFY(op->GetBehaviour() == EOperationBehaviour::NoTxWrite);
         op->PrepareImmediate();
         AddWriteReply(result, *op, NEvents::TDataEvents::TEvWriteResult::BuildCompleted(Self->TabletID()));
 
@@ -431,7 +294,7 @@ void TNoTxWrite::CompleteEnqueue(const TActorContext& ctx) {
     auto& operations = Self->GetOperationsManager();
     for (const auto& result : PortionsToInsert.GetWriteResults()) {
         const auto op = operations.GetOperationVerified(TOperationWriteId(result.GetWriteMeta().GetWriteId()));
-        YDB_LOG_VERIFY(op->GetBehaviour() == EOperationBehaviour::NoTxWrite);
+        AFL_VERIFY(op->GetBehaviour() == EOperationBehaviour::NoTxWrite);
         AddWriteReply(result, *op, NEvents::TDataEvents::TEvWriteResult::BuildCompleted(Self->TabletID()));
         operations.SetOperationFinished(op->GetWriteId());
         if (op != owner) {

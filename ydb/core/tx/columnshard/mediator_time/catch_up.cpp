@@ -15,7 +15,7 @@ TMediatorTimeCatchUp::TMediatorTimeCatchUp(const THashSet<ui64>& coordinators)
 }
 
 void TMediatorTimeCatchUp::OnNextReadStep(const ui64 coordinatorId, const ui64 nextReadStep) {
-    YDB_LOG_VERIFY(Coordinators.contains(coordinatorId), {"coordinatorId", coordinatorId});
+    AFL_VERIFY(Coordinators.contains(coordinatorId))("coordinatorId", coordinatorId);
     if (!HasReplied.insert(coordinatorId).second) {
         return;
     }

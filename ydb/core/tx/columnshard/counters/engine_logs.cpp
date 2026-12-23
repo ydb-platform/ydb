@@ -106,19 +106,4 @@ void TEngineLogsCounters::TPortionSizeHistograms::OnDropPortion(const std::share
     }
 }
 
-<<<<<<< HEAD
-NKikimr::NColumnShard::TBaseGranuleDataClassSummary TBaseGranuleDataClassSummary::operator+(const TBaseGranuleDataClassSummary& item) const {
-    TBaseGranuleDataClassSummary result;
-    result.TotalPortionsSize = TotalPortionsSize + item.TotalPortionsSize;
-    result.ColumnPortionsSize = ColumnPortionsSize + item.ColumnPortionsSize;
-    AFL_VERIFY(result.TotalPortionsSize >= 0);
-    AFL_VERIFY(result.ColumnPortionsSize >= 0);
-    result.PortionsCount = PortionsCount + item.PortionsCount;
-    result.RecordsCount = RecordsCount + item.RecordsCount;
-    result.MetadataMemoryPortionsSize = MetadataMemoryPortionsSize + item.MetadataMemoryPortionsSize;
-    return result;
-}
-
-=======
->>>>>>> db771eb88f3 (CS fast start: C8: consolidate ColumnShard portion statistics (#60772))
 }   // namespace NKikimr::NColumnShard

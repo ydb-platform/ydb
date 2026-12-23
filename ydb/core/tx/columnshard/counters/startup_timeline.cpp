@@ -21,7 +21,7 @@ TStartupTimeline::~TStartupTimeline() {
 }
 
 void TStartupTimeline::OnMediatorTimeRegistrationStarted() {
-    YDB_LOG_VERIFY(!MediatorInitializationStartedAt);
+    AFL_VERIFY(!MediatorInitializationStartedAt);
     MediatorInitializationStartedAt = TMonotonic::Now();
     if (!StartupStagesFinished) {
         Orbit.Fork(MediatorTimeOrbit);
@@ -31,7 +31,7 @@ void TStartupTimeline::OnMediatorTimeRegistrationStarted() {
 }
 
 void TStartupTimeline::OnMediatorTimeReady() {
-    YDB_LOG_VERIFY(MediatorInitializationStartedAt);
+    AFL_VERIFY(MediatorInitializationStartedAt);
     const TDuration duration = TMonotonic::Now() - *MediatorInitializationStartedAt;
     MediatorInitializationStartedAt.reset();
     Counters.OnMediatorTimeReady(duration);
@@ -47,7 +47,7 @@ void TStartupTimeline::OnMediatorTimeReady() {
 }
 
 void TStartupTimeline::FinishStartupStages() {
-    YDB_LOG_VERIFY(!StartupStagesFinished);
+    AFL_VERIFY(!StartupStagesFinished);
     StartupStagesFinished = true;
     if (!MediatorForkedFromStartup) {
         Orbit.Reset();
@@ -87,13 +87,8 @@ void TStartupTimeline::OnTxInitFinished() {
     TraceStageFinished("tx_init", txInit);
 }
 
-<<<<<<< HEAD
-void TStartupTimeline::OnSwitchedToWork(const ui64 portionsCount) {
-    AFL_VERIFY(ExecutorActivatedInstant);
-=======
 void TStartupTimeline::OnSwitchedToWork(const ui64 portionsCount, const bool portionsLoaded) {
-    YDB_LOG_VERIFY(ExecutorActivatedInstant);
->>>>>>> f64b7371bcf (CS fast start: C7: load portions in batches after the shard starts, behind a flag (#60181))
+    AFL_VERIFY(ExecutorActivatedInstant);
     const TMonotonic now = TMonotonic::Now();
     SwitchedToWorkInstant = now;
     Counters.OnSwitchToWork(now - *ExecutorActivatedInstant, now - CreateInstant);

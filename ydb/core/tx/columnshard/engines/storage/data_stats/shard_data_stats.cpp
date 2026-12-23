@@ -55,7 +55,7 @@ TShardDataStats::TShardDataStats(const std::shared_ptr<NOlap::IStoragesManager>&
     , TabletId(tabletId)
     , PortionSizeHistograms(Counters.BuildPortionSizeHistograms())
 {
-    YDB_LOG_VERIFY(StoragesManager);
+    AFL_VERIFY(StoragesManager);
 }
 
 TShardDataStats::~TShardDataStats() {
@@ -70,8 +70,7 @@ void TShardDataStats::AddToGroup(const NOlap::TPortionInfo& portion, const EPort
 
 void TShardDataStats::RemoveFromGroup(const NOlap::TPortionInfo& portion, const EPortionGroup group) {
     auto granuleIt = Granules.find(portion.GetPathId());
-    YDB_LOG_VERIFY(granuleIt != Granules.end(),
-        {"pathId", portion.GetPathId()});
+    AFL_VERIFY(granuleIt != Granules.end())("pathId", portion.GetPathId());
     auto& granule = granuleIt->second;
     const ui64 smallBlobBytes = portion.GetSmallBlobBytesInBlobStorage(GetSmallBlobThreshold(GetBlobStorageId()));
     granule.RemovePortion(portion, group, smallBlobBytes);
@@ -115,7 +114,7 @@ void TShardDataStats::RemovePortionOnExecute(const NOlap::TPortionInfo& portion)
 }
 
 void TShardDataStats::CommitInsertedPortionOnExecute(const NOlap::TPortionInfo& portion) {
-    YDB_LOG_VERIFY(portion.IsCommitted());
+    AFL_VERIFY(portion.IsCommitted());
     RemoveFromGroup(portion, EPortionGroup::Uncommitted);
     AddToGroup(portion, GetPortionGroup(portion));
     const TString storageId = portion.GetTierNameDef(GetBlobStorageId());
@@ -132,8 +131,7 @@ void TShardDataStats::AddPortionOnLoad(const std::shared_ptr<NOlap::TPortionInfo
 }
 
 void TShardDataStats::AddPortionOnComplete(const std::shared_ptr<NOlap::TPortionInfo>& portion) {
-    YDB_LOG_VERIFY(StorageStatsToPersist.empty(),
-        {"error", "an Execute changed portions without PersistEssentials"});
+    AFL_VERIFY(StorageStatsToPersist.empty())("error", "an Execute changed portions without PersistEssentials");
     DoAddPortionOnComplete(portion);
 }
 
@@ -148,13 +146,10 @@ void TShardDataStats::RemoveUncommittedPortionOnComplete(const std::shared_ptr<N
 void TShardDataStats::PersistEssentials(NOlap::IDbWrapper& db) {
     for (const auto& [pathId, storageId] : StorageStatsToPersist) {
         auto storagesIt = Essentials.find(pathId);
-        YDB_LOG_VERIFY(storagesIt != Essentials.end(),
-            {"pathId", pathId});
+        AFL_VERIFY(storagesIt != Essentials.end())("pathId", pathId);
         auto& storages = storagesIt->second;
         auto statsIt = storages.find(storageId);
-        YDB_LOG_VERIFY(statsIt != storages.end(),
-            {"pathId", pathId},
-            {"storageId", storageId});
+        AFL_VERIFY(statsIt != storages.end())("pathId", pathId)("storageId", storageId);
         const TEssentialStats& stats = statsIt->second;
         if (stats.IsEmpty()) {
             db.EraseEssentialStats(pathId, storageId);
@@ -172,9 +167,7 @@ void TShardDataStats::PersistEssentials(NOlap::IDbWrapper& db) {
 bool TShardDataStats::LoadEssentials(NOlap::IDbWrapper& db) {
     THashMap<TInternalPathId, THashMap<TString, TEssentialStats>> loaded;
     if (!db.LoadEssentialStats([&](const TInternalPathId pathId, const TString& storageId, NKikimrTxColumnShard::TEssentialStats&& stats) {
-            YDB_LOG_VERIFY(loaded[pathId].emplace(storageId, TEssentialStats(stats)).second,
-                {"pathId", pathId},
-                {"storageId", storageId});
+            AFL_VERIFY(loaded[pathId].emplace(storageId, TEssentialStats(stats)).second)("pathId", pathId)("storageId", storageId);
         })) {
         return false;
     }
@@ -183,7 +176,7 @@ bool TShardDataStats::LoadEssentials(NOlap::IDbWrapper& db) {
 }
 
 void TShardDataStats::RecalculateEssentials(NOlap::IDbWrapper& db) {
-    YDB_LOG_VERIFY(StorageStatsToPersist.empty());
+    AFL_VERIFY(StorageStatsToPersist.empty());
     THashMap<TInternalPathId, THashMap<TString, TEssentialStats>> recounted;
     for (const auto& [pathId, granule] : Granules) {
         for (const auto& [storageId, storage] : granule.GetStorages()) {
@@ -240,16 +233,15 @@ void TShardDataStats::DoAddPortionOnComplete(const std::shared_ptr<NOlap::TPorti
 }
 
 void TShardDataStats::DoRemovePortionOnComplete(const std::shared_ptr<NOlap::TPortionInfo>& portion, const EPortionGroup group) {
-    YDB_LOG_VERIFY(StorageStatsToPersist.empty(),
-        {"error", "an Execute changed portions without PersistEssentials"});
+    AFL_VERIFY(StorageStatsToPersist.empty())("error", "an Execute changed portions without PersistEssentials");
     auto schemaVersion = SchemaVersionsInUse.find(portion->GetSchemaVersionVerified());
-    YDB_LOG_VERIFY(schemaVersion != SchemaVersionsInUse.end());
+    AFL_VERIFY(schemaVersion != SchemaVersionsInUse.end());
     if (schemaVersion->second.Dec() == 0) {
         SchemaVersionsInUse.erase(schemaVersion);
     }
     const auto bytes = portion->GetMetadataMemorySize();
     PortionsMetadataRamBytes -= bytes;
-    YDB_LOG_VERIFY(PortionsMetadataRamBytes >= 0);
+    AFL_VERIFY(PortionsMetadataRamBytes >= 0);
     Counters.OnIndexMetadataUsageBytes(AllShardsPortionsMetadataRamBytes.Sub(bytes));
     if (group != EPortionGroup::Uncommitted) {
         PortionSizeHistograms.OnDropPortion(portion);
@@ -271,7 +263,7 @@ const TDataStatsByStorage& TShardDataStats::GetGranuleStats(const TInternalPathI
 }
 
 bool TShardDataStats::HasSchemaVersion(const ui64 fromVersion, const ui64 version) const {
-    YDB_LOG_VERIFY(fromVersion <= version);
+    AFL_VERIFY(fromVersion <= version);
     auto it = SchemaVersionsInUse.lower_bound(fromVersion);
     return it != SchemaVersionsInUse.end() && it->first <= version;
 }

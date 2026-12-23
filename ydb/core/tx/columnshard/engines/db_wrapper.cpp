@@ -177,8 +177,7 @@ bool TDbWrapper::LoadPortionVerified(const TPortionAddress& address,
     if (!rowset.IsReady()) {
         return false;
     }
-    YDB_LOG_VERIFY(!rowset.EndOfSet(),
-        {"address", address.DebugString()});
+    AFL_VERIFY(!rowset.EndOfSet())("address", address.DebugString());
     auto [portion, metaProto] = MakePortionInfoConstructor(rowset);
     callback(std::move(portion), metaProto);
     return true;
@@ -315,7 +314,7 @@ bool TDbWrapper::LoadEssentialStats(
     }
     while (!rowset.EndOfSet()) {
         NKikimrTxColumnShard::TEssentialStats stats;
-        YDB_LOG_VERIFY(stats.ParseFromString(rowset.GetValue<EssentialStats::Stats>()));
+        AFL_VERIFY(stats.ParseFromString(rowset.GetValue<EssentialStats::Stats>()));
         callback(TInternalPathId::FromRawValue(rowset.GetValue<EssentialStats::PathId>()), rowset.GetValue<EssentialStats::StorageId>(),
             std::move(stats));
         if (!rowset.Next()) {

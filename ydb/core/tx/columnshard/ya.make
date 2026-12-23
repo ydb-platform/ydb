@@ -115,11 +115,7 @@ RECURSE(
 RECURSE_FOR_TESTS(
     hooks/abstract
     maintenance/cut_history
-<<<<<<< HEAD
-=======
     mediator_time
-    ut_local_db_backup
->>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
     ut_rw
     ut_schema
     backup

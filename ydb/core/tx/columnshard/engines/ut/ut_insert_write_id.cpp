@@ -15,15 +15,15 @@ namespace {
 class TNoDataAccessorsManager: public NDataAccessorControl::IDataAccessorsManager {
 private:
     virtual void DoAskData(const std::shared_ptr<TDataAccessorsRequest>& /*request*/) override {
-        YDB_LOG_VERIFY(false);
+        AFL_VERIFY(false);
     }
 
     virtual void DoAddPortion(const std::shared_ptr<TPortionDataAccessor>& /*accessor*/) override {
-        YDB_LOG_VERIFY(false);
+        AFL_VERIFY(false);
     }
 
     virtual void DoRemovePortion(const TPortionInfo::TConstPtr& /*portion*/) override {
-        YDB_LOG_VERIFY(false);
+        AFL_VERIFY(false);
     }
 
 public:
@@ -50,78 +50,78 @@ public:
     }
 
     void WriteEssentialStats(const TInternalPathId, const TString&, const NKikimrTxColumnShard::TEssentialStats&) override {
-        YDB_LOG_VERIFY(false);
+        AFL_VERIFY(false);
     }
 
     void EraseEssentialStats(const TInternalPathId, const TString&) override {
-        YDB_LOG_VERIFY(false);
+        AFL_VERIFY(false);
     }
 
     bool LoadEssentialStats(
         const std::function<void(const TInternalPathId, const TString&, NKikimrTxColumnShard::TEssentialStats&&)>&) override {
-        YDB_LOG_VERIFY(false);
+        AFL_VERIFY(false);
         return false;
     }
 
     const IBlobGroupSelector* GetDsGroupSelector() const override {
-        YDB_LOG_VERIFY(false);
+        AFL_VERIFY(false);
         return nullptr;
     }
 
     void WriteColumns(
         const TPortionInfo&, const NKikimrTxColumnShard::TIndexPortionAccessor&, const NKikimrTxColumnShard::TIndexPortionBlobsInfo&) override {
-        YDB_LOG_VERIFY(false);
+        AFL_VERIFY(false);
     }
 
     void WriteColumn(const TPortionDataAccessor&, const TPortionInfo&, const TColumnRecord&, const ui32) override {
-        YDB_LOG_VERIFY(false);
+        AFL_VERIFY(false);
     }
 
     void EraseColumn(const TPortionInfo&, const TColumnRecord&) override {
-        YDB_LOG_VERIFY(false);
+        AFL_VERIFY(false);
     }
 
     bool LoadColumns(const std::function<void(TColumnChunkLoadContextV2&&)>&, const std::optional<TInternalPathId>, const std::optional<ui64>,
         const std::optional<TInternalPathId>, const std::optional<ui64>) override {
-        YDB_LOG_VERIFY(false);
+        AFL_VERIFY(false);
         return false;
     }
 
     void WritePortion(const std::vector<TUnifiedBlobId>&, const TPortionInfo&) override {
-        YDB_LOG_VERIFY(false);
+        AFL_VERIFY(false);
     }
 
     void CommitPortion(const TPortionInfo&, const TSnapshot&) override {
-        YDB_LOG_VERIFY(false);
+        AFL_VERIFY(false);
     }
 
     void ErasePortion(const TPortionInfo&) override {
-        YDB_LOG_VERIFY(false);
+        AFL_VERIFY(false);
     }
 
     bool LoadPortions(const std::function<bool(std::unique_ptr<TPortionInfoConstructor>&&, const NKikimrTxColumnShard::TIndexPortionMeta&)>&,
         const std::optional<TInternalPathId>, const std::optional<ui64>) override {
-        YDB_LOG_VERIFY(false);
+        AFL_VERIFY(false);
         return false;
     }
 
     void WriteIndex(const TPortionDataAccessor&, const TPortionInfo&, const TIndexChunk&) override {
-        YDB_LOG_VERIFY(false);
+        AFL_VERIFY(false);
     }
 
     void EraseIndex(const TPortionInfo&, const TIndexChunk&) override {
-        YDB_LOG_VERIFY(false);
+        AFL_VERIFY(false);
     }
 
     bool LoadIndexes(const std::function<void(const TInternalPathId, const ui64, TIndexChunkLoadContext&&)>&,
         const std::optional<TInternalPathId>, const std::optional<ui64>, const std::optional<TInternalPathId>,
         const std::optional<ui64>) override {
-        YDB_LOG_VERIFY(false);
+        AFL_VERIFY(false);
         return false;
     }
 
     TConclusion<THashMap<TInternalPathId, std::map<TSnapshot, TGranuleShardingInfo>>> LoadGranulesShardingInfo() override {
-        YDB_LOG_VERIFY(false);
+        AFL_VERIFY(false);
         return TConclusionStatus::Fail("not supported");
     }
 };

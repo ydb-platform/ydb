@@ -288,23 +288,14 @@ void TColumnEngineForLogs::RegisterSchemaVersion(
     AFL_VERIFY(DataAccessorsManager);
     bool switchOptimizer = false;
     bool switchAccessorsManager = false;
-<<<<<<< HEAD
-    bool switchTieringActualization = indexInfo.GetTieringNeedActualization();
-    TVersionedIndex& vIndex = VersionedSchemas.MutableVersionedIndex(indexInfo.GetPresetId());
-    if (!vIndex.IsEmpty()) {
-        const NOlap::TIndexInfo& lastIndexInfo = vIndex.GetLastSchema()->GetIndexInfo();
-        lastIndexInfo.CheckCompatible(indexInfo).Validate();
-        switchOptimizer = !indexInfo.GetCompactionPlannerConstructor()->IsEqualTo(lastIndexInfo.GetCompactionPlannerConstructor());
-        switchAccessorsManager = !indexInfo.GetMetadataManagerConstructor()->IsEqualTo(*lastIndexInfo.GetMetadataManagerConstructor());
-        switchTieringActualization = indexInfo.GetTieringNeedActualization() != lastIndexInfo.GetTieringNeedActualization();
-=======
+    bool switchTieringActualization = indexInfo->GetTieringNeedActualization();
     TVersionedIndex& vIndex = VersionedSchemas.MutableVersionedIndex(indexInfo->GetPresetId());
     if (!vIndex.IsEmpty()) {
         const NOlap::TIndexInfo& lastIndexInfo = vIndex.GetLastSchema()->GetIndexInfo();
         lastIndexInfo.CheckCompatible(*indexInfo).Validate();
         switchOptimizer = !indexInfo->GetCompactionPlannerConstructor()->IsEqualTo(lastIndexInfo.GetCompactionPlannerConstructor());
         switchAccessorsManager = !indexInfo->GetMetadataManagerConstructor()->IsEqualTo(*lastIndexInfo.GetMetadataManagerConstructor());
->>>>>>> b10a9abbfad (B3: Columnshard start: reuse schema versions a sibling shard already built (#57158))
+        switchTieringActualization = indexInfo->GetTieringNeedActualization() != lastIndexInfo.GetTieringNeedActualization();
     }
 
     YDB_LOG_NOTICE_COMP(NKikimrServices::TX_COLUMNSHARD, "",
@@ -313,15 +304,9 @@ void TColumnEngineForLogs::RegisterSchemaVersion(
         {"switchOptimizer", switchOptimizer},
         {"switchAccessors", switchAccessorsManager});
 
-<<<<<<< HEAD
-    const bool isCriticalScheme = indexInfo.GetSchemeNeedActualization();
-    auto* indexInfoActual = vIndex.AddIndex(snapshot, SchemaObjectsCache->UpsertIndexInfo(std::move(indexInfo)));
-    if (isCriticalScheme || switchTieringActualization) {
-=======
     const bool isCriticalScheme = indexInfo->GetSchemeNeedActualization();
     auto* indexInfoActual = vIndex.AddIndex(snapshot, std::move(indexInfo));
-    if (isCriticalScheme) {
->>>>>>> b10a9abbfad (B3: Columnshard start: reuse schema versions a sibling shard already built (#57158))
+    if (isCriticalScheme || switchTieringActualization) {
         StartActualization({});
         for (auto&& i : GranulesStorage->GetTables()) {
             i.second->RefreshScheme();
@@ -785,12 +770,7 @@ void TColumnEngineForLogs::AppendPortion(const std::shared_ptr<TPortionInfo>& po
     TInstant appendPortionStart = TAppData::TimeProvider->Now();
     AFL_VERIFY(portionInfo);
     auto granule = GetGranulePtrVerified(portionInfo->GetPathId());
-<<<<<<< HEAD
     AFL_VERIFY(!granule->GetPortionOptional(portionInfo->GetPortionId()));
-    Counters->AddPortion(*portionInfo);
-=======
-    YDB_LOG_VERIFY(!granule->GetPortionOptional(portionInfo->GetPortionId()));
->>>>>>> f64b7371bcf (CS fast start: C7: load portions in batches after the shard starts, behind a flag (#60181))
     granule->AppendPortion(portionInfo);
     RegisterPortion(portionInfo);
     SignalCounters.OnPortionAdded((TAppData::TimeProvider->Now() - appendPortionStart));
@@ -799,12 +779,7 @@ void TColumnEngineForLogs::AppendPortion(const std::shared_ptr<TPortionInfo>& po
 void TColumnEngineForLogs::AppendPortion(const std::shared_ptr<TPortionDataAccessor>& portionInfo) {
     TInstant appendPortionStart = TAppData::TimeProvider->Now();
     auto granule = GetGranulePtrVerified(portionInfo->GetPortionInfo().GetPathId());
-<<<<<<< HEAD
     AFL_VERIFY(!granule->GetPortionOptional(portionInfo->GetPortionInfo().GetPortionId()));
-    Counters->AddPortion(portionInfo->GetPortionInfo());
-=======
-    YDB_LOG_VERIFY(!granule->GetPortionOptional(portionInfo->GetPortionInfo().GetPortionId()));
->>>>>>> f64b7371bcf (CS fast start: C7: load portions in batches after the shard starts, behind a flag (#60181))
     granule->AppendPortion(portionInfo);
     RegisterPortion(portionInfo->GetPortionInfoPtr());
     SignalCounters.OnPortionAdded((TAppData::TimeProvider->Now() - appendPortionStart));

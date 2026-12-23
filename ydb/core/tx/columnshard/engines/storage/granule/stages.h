@@ -78,36 +78,9 @@ public:
         , Self(self)
         , Engine(engine)
     {
-<<<<<<< HEAD
         AFL_VERIFY(!!DsGroupSelector);
-        AFL_VERIFY(VersionedIndex);
         AFL_VERIFY(Self);
-    }
-};
-
-class TGranuleFinishCommonLoading: public ITxReader {
-private:
-    using TBase = ITxReader;
-    TGranuleMeta* Self = nullptr;
-    bool Started = false;
-
-    virtual bool DoPrecharge(NTabletFlatExecutor::TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) override {
-        return true;
-    }
-
-    virtual bool DoExecute(NTabletFlatExecutor::TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) override;
-
-public:
-    TGranuleFinishCommonLoading(const TString& name, TGranuleMeta* self)
-        : TBase(name)
-        , Self(self)
-    {
-        AFL_VERIFY(Self);
-=======
-        YDB_LOG_VERIFY(!!DsGroupSelector);
-        YDB_LOG_VERIFY(Self);
-        YDB_LOG_VERIFY(Engine);
->>>>>>> f64b7371bcf (CS fast start: C7: load portions in batches after the shard starts, behind a flag (#60181))
+        AFL_VERIFY(Engine);
     }
 };
 

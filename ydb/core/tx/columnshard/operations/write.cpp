@@ -86,9 +86,7 @@ void TWriteOperation::PrepareImmediate() {
 void TWriteOperation::PrepareAndPersist(
     NTabletFlatExecutor::TTransactionContext& txc, const std::vector<TInsertWriteId>& insertWriteIds, const std::vector<ui64>& portionIds) {
     Y_ABORT_UNLESS(Status == EOperationStatus::Started);
-    YDB_LOG_VERIFY(insertWriteIds.size() == portionIds.size(),
-        {"insertWriteIds", insertWriteIds.size()},
-        {"portionIds", portionIds.size()});
+    AFL_VERIFY(insertWriteIds.size() == portionIds.size())("insertWriteIds", insertWriteIds.size())("portionIds", portionIds.size());
     Status = EOperationStatus::Prepared;
     InsertWriteIds = insertWriteIds;
     PortionIds = portionIds;
@@ -125,9 +123,7 @@ void TWriteOperation::FromProto(const NKikimrTxColumnShard::TInternalOperationDa
         InsertWriteIds.push_back(TInsertWriteId(writeId));
     }
     PortionIds.assign(proto.GetPortionIds().begin(), proto.GetPortionIds().end());
-    YDB_LOG_VERIFY(PortionIds.size() == InsertWriteIds.size(),
-        {"insertWriteIds", InsertWriteIds.size()},
-        {"portionIds", PortionIds.size()});
+    AFL_VERIFY(PortionIds.size() == InsertWriteIds.size())("insertWriteIds", InsertWriteIds.size())("portionIds", PortionIds.size());
     PathId.InternalPathId = TInternalPathId::FromProto(proto);
     AFL_VERIFY(PathId.InternalPathId);
     if (proto.HasSchemeShardLocalPathId()) {   //TODO remove this check in 25.3

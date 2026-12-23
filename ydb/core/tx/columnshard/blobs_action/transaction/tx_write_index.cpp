@@ -29,17 +29,9 @@ bool TTxWriteIndex::Execute(TTransactionContext& txc, const TActorContext& ctx) 
     if (Ev->Get()->GetPutStatus() == NKikimrProto::OK) {
         TBlobGroupSelector dsGroupSelector(Self->Info());
         NOlap::TDbWrapper dbWrap(txc.DB, &dsGroupSelector);
-<<<<<<< HEAD
-<<<<<<< HEAD
-        AFL_VERIFY(Self->TablesManager.MutablePrimaryIndex().ApplyChangesOnExecute(dbWrap, changes, Self->GetLastTxSnapshot()));
-=======
-        YDB_LOG_VERIFY(Self->TablesManager.MutablePrimaryIndex().ApplyChangesOnExecute(dbWrap, changes, Self->SnapshotOrdering.GetLastPlannedSnapshot()));
->>>>>>> bf65ab22f99 (CS: Snapshot ordering: refactoring, some fixes for scan snapshot selection (#62051))
-=======
         CommitSnapshot = Self->SnapshotOrdering.GetSnapshotForInternalModification(Self->GetProgressTxController());
-        YDB_LOG_VERIFY(Self->TablesManager.MutablePrimaryIndex().ApplyChangesOnExecute(
+        AFL_VERIFY(Self->TablesManager.MutablePrimaryIndex().ApplyChangesOnExecute(
             dbWrap, changes, CommitSnapshot, Self->SnapshotOrdering.GetLastPlannedSnapshot()));
->>>>>>> 2fd01ff6f5b (CS: Snapshot ordering: internal operation snapshots (#62445))
         YDB_LOG_DEBUG("apply",
             {"step", "write"},
             {"tabletTxNo", TabletTxNo},
@@ -123,16 +115,7 @@ TTxWriteIndex::TTxWriteIndex(TColumnShard* self, TEvPrivate::TEvWriteIndex::TPtr
     , Ev(ev)
     , TabletTxNo(++Self->TabletTxCounter)
 {
-<<<<<<< HEAD
     AFL_VERIFY(Ev && Ev->Get()->IndexChanges);
-
-    auto changes = Ev->Get()->IndexChanges;
-    if (Ev->Get()->GetPutStatus() == NKikimrProto::OK) {
-        AFL_VERIFY(Self->TablesManager.MutablePrimaryIndex().ApplyChangesOnTxCreate(changes, CurrentSnapshot));
-    }
-=======
-    YDB_LOG_VERIFY(Ev && Ev->Get()->IndexChanges);
->>>>>>> 2fd01ff6f5b (CS: Snapshot ordering: internal operation snapshots (#62445))
 }
 
 void TTxWriteIndex::Describe(IOutputStream& out) const noexcept {

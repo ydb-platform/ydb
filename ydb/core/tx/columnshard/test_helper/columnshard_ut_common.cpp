@@ -4,11 +4,8 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/tablet.h>
 #include <ydb/core/base/tablet_resolver.h>
-<<<<<<< HEAD
-=======
 #include <ydb/core/base/tx_processing.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
->>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
 #include <ydb/core/protos/data_events.pb.h>
 #include <ydb/core/protos/long_tx_service_config.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>

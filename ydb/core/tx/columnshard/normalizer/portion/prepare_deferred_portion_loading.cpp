@@ -209,9 +209,7 @@ void FillOperationPortionIds(std::vector<TOperationRow>& operations, const std::
             const auto& written = static_cast<const TWrittenPortionInfo&>(*portion);
             const ui64 pathId = written.GetPathId().GetRawValue();
             const ui64 insertWriteId = (ui64)written.GetInsertWriteId();
-            YDB_LOG_VERIFY(uncommittedPortionIds.emplace(std::make_pair(pathId, insertWriteId), written.GetPortionId()).second,
-                {"pathId", pathId},
-                {"insertWriteId", insertWriteId});
+            AFL_VERIFY(uncommittedPortionIds.emplace(std::make_pair(pathId, insertWriteId), written.GetPortionId()).second)("pathId", pathId)("insertWriteId", insertWriteId);
         }
     }
     for (auto& operation : operations) {
@@ -219,10 +217,7 @@ void FillOperationPortionIds(std::vector<TOperationRow>& operations, const std::
         operation.Metadata.ClearPortionIds();
         for (const ui64 insertWriteId : operation.Metadata.GetInternalWriteIds()) {
             const auto it = uncommittedPortionIds.find(std::make_pair(pathId, insertWriteId));
-            YDB_LOG_VERIFY(it != uncommittedPortionIds.end(),
-                {"writeId", operation.WriteId},
-                {"pathId", pathId},
-                {"insertWriteId", insertWriteId});
+            AFL_VERIFY(it != uncommittedPortionIds.end())("writeId", operation.WriteId)("pathId", pathId)("insertWriteId", insertWriteId);
             operation.Metadata.AddPortionIds(it->second);
         }
     }
@@ -238,7 +233,7 @@ bool LoadOperations(NTabletFlatExecutor::TTransactionContext& txc, std::vector<T
     while (!rowset.EndOfSet()) {
         auto& operation = operations.emplace_back();
         operation.WriteId = rowset.GetValue<Schema::Operations::WriteId>();
-        YDB_LOG_VERIFY(operation.Metadata.ParseFromString(rowset.GetValue<Schema::Operations::Metadata>()));
+        AFL_VERIFY(operation.Metadata.ParseFromString(rowset.GetValue<Schema::Operations::Metadata>()));
         if (!rowset.Next()) {
             return false;
         }
@@ -258,7 +253,7 @@ bool LoadPortions(NTabletFlatExecutor::TTransactionContext& txc, const TVersione
     return wrapper.LoadPortions(
         [&](std::unique_ptr<TPortionInfoConstructor>&& portion, const NKikimrTxColumnShard::TIndexPortionMeta& metaProto) {
             const TIndexInfo& indexInfo = portion->GetSchema(versionedIndex)->GetIndexInfo();
-            YDB_LOG_VERIFY(portion->MutableMeta().LoadMetadata(metaProto, indexInfo, dsGroupSelector));
+            AFL_VERIFY(portion->MutableMeta().LoadMetadata(metaProto, indexInfo, dsGroupSelector));
             portions.emplace_back(portion->Build());
             return true;
         });

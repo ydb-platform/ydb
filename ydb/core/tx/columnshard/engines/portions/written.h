@@ -118,10 +118,6 @@ public:
         : TBase(std::move(meta))
         , InsertWriteId(insertWriteId)
     {
-<<<<<<< HEAD
-        //        AFL_VERIFY(!GetMeta().GetTierName());
-=======
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
     }
 
     bool HasCommitSnapshot() const {
@@ -137,35 +133,7 @@ public:
     }
 
     const TSnapshot& GetCommitSnapshotVerified() const {
-<<<<<<< HEAD
-        AFL_VERIFY(HasCommitSnapshot());
-        return CommitSnapshot.Get();
-    }
-
-    std::optional<TSnapshot> GetCommitSnapshotOptional() const {
-        return CommitSnapshot.GetOptional();
-    }
-
-    TInsertWriteId GetInsertWriteId() const {
-        AFL_VERIFY(!!InsertWriteId);
-        return *InsertWriteId;
-    }
-
-    void SetCommitSnapshot(const TSnapshot& value) {
-        AFL_VERIFY(!!InsertWriteId);
-        AFL_VERIFY(!HasCommitSnapshot());
-        AFL_VERIFY(value.Valid());
-        CommitSnapshot.Set(value);
-    }
-
-    virtual const TSnapshot& RecordSnapshotMin(const std::optional<TSnapshot>& snapshotDefault = std::nullopt) const override {
-        if (CommitSnapshot.Has()) {
-            return CommitSnapshot.Get();
-        } else {
-            AFL_VERIFY(snapshotDefault);
-            return *snapshotDefault;
-=======
-        YDB_LOG_ENSURE(HasCommitSnapshot(), {"portionId", GetPortionId()});
+        AFL_ENSURE(HasCommitSnapshot())("portionId", GetPortionId());
         return CommitSnapshot;
     }
 
@@ -174,21 +142,21 @@ public:
     }
 
     void Commit(const TSnapshot& snapshot) {
-        YDB_LOG_ENSURE(GetState() == EState::Uncommitted && snapshot.Valid(), {"snapshot", snapshot});
+        AFL_ENSURE(GetState() == EState::Uncommitted && snapshot.Valid())("snapshot", snapshot);
         CommitSnapshot = snapshot;
         State.store(EState::Committed, std::memory_order_release);
     }
 
     void Abort(const TSnapshot& snapshot) {
-        YDB_LOG_ENSURE(GetState() == EState::Uncommitted && snapshot.Valid(), {"snapshot", snapshot});
+        AFL_ENSURE(GetState() == EState::Uncommitted && snapshot.Valid())("snapshot", snapshot);
         CommitSnapshot = snapshot;
         RemoveSnapshot = snapshot;
         State.store(EState::Aborted, std::memory_order_release);
     }
 
     void SetRemoveSnapshot(const TSnapshot& snapshot) override {
-        YDB_LOG_ENSURE(GetState() == EState::Committed && snapshot.Valid() && snapshot != CommitSnapshot,
-            {"snapshot", snapshot}, {"commit", CommitSnapshot});
+        AFL_ENSURE(GetState() == EState::Committed && snapshot.Valid() && snapshot != CommitSnapshot)
+        ("snapshot", snapshot)("commit", CommitSnapshot);
         RemoveSnapshot = snapshot;
         State.store(EState::Removed, std::memory_order_release);
     }
@@ -196,20 +164,11 @@ public:
     const TSnapshot& RecordSnapshotMin(const std::optional<TSnapshot>& snapshotDefault = std::nullopt) const override {
         if (HasCommitSnapshot()) {
             return CommitSnapshot;
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
         }
-        YDB_LOG_ENSURE(snapshotDefault, {"portionId", GetPortionId()});
+        AFL_ENSURE(snapshotDefault)("portionId", GetPortionId());
         return *snapshotDefault;
     }
 
-<<<<<<< HEAD
-    virtual const TSnapshot& RecordSnapshotMax(const std::optional<TSnapshot>& snapshotDefault = std::nullopt) const override {
-        if (CommitSnapshot.Has()) {
-            return CommitSnapshot.Get();
-        } else {
-            AFL_VERIFY(snapshotDefault);
-            return *snapshotDefault;
-=======
     const TSnapshot& RecordSnapshotMax(const std::optional<TSnapshot>& snapshotDefault = std::nullopt) const override {
         return RecordSnapshotMin(snapshotDefault);
     }
@@ -219,7 +178,6 @@ public:
         const auto state = GetState();
         if (state == EState::Aborted) {
             return false;
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
         }
         return state != EState::Removed || snapshot < RemoveSnapshot;
     }

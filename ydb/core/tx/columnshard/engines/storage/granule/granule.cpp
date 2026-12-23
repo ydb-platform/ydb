@@ -99,10 +99,9 @@ void TGranuleMeta::PublishTableCounters() const {
 }
 
 void TGranuleMeta::AddInsertedPortion(const std::shared_ptr<TWrittenPortionInfo>& portion, const bool onLoad) {
-    YDB_LOG_VERIFY(!portion->IsCommitted(),
-        {"portion", portion->DebugString()});
-    YDB_LOG_VERIFY(InsertedPortions.emplace(portion->GetInsertWriteId(), portion).second);
-    YDB_LOG_VERIFY(InsertedPortionsById.emplace(portion->GetPortionId(), portion).second);
+    AFL_VERIFY(!portion->IsCommitted())("portion", portion->DebugString());
+    AFL_VERIFY(InsertedPortions.emplace(portion->GetInsertWriteId(), portion).second);
+    AFL_VERIFY(InsertedPortionsById.emplace(portion->GetPortionId(), portion).second);
     if (onLoad) {
         DataStats->AddPortionOnLoad(portion);
     } else {
@@ -112,10 +111,10 @@ void TGranuleMeta::AddInsertedPortion(const std::shared_ptr<TWrittenPortionInfo>
 
 std::shared_ptr<TWrittenPortionInfo> TGranuleMeta::ExtractInsertedPortion(const TInsertWriteId insertWriteId) {
     auto it = InsertedPortions.find(insertWriteId);
-    YDB_LOG_VERIFY(it != InsertedPortions.end());
+    AFL_VERIFY(it != InsertedPortions.end());
     std::shared_ptr<TWrittenPortionInfo> portion = it->second;
     InsertedPortions.erase(it);
-    YDB_LOG_VERIFY(InsertedPortionsById.erase(portion->GetPortionId()));
+    AFL_VERIFY(InsertedPortionsById.erase(portion->GetPortionId()));
     DataStats->RemoveUncommittedPortionOnComplete(portion);
     return portion;
 }
@@ -167,20 +166,8 @@ TGranuleMeta::TGranuleMeta(const TInternalPathId pathId, const TGranulesStorage&
 
 void TGranuleMeta::UpsertPortionOnLoad(const std::shared_ptr<TPortionInfo>& portion) {
     if (!portion->IsCommitted()) {
-<<<<<<< HEAD
-        const std::shared_ptr<TWrittenPortionInfo> portionImpl = std::static_pointer_cast<TWrittenPortionInfo>(portion);
-        const TInsertWriteId insertWriteId = portionImpl->GetInsertWriteId();
-        AFL_VERIFY(InsertedPortions.emplace(insertWriteId, portionImpl).second);
-        AFL_VERIFY(InsertedPortionsById.emplace(portionImpl->GetPortionId(), portionImpl).second);
-        AFL_VERIFY(!Portions.contains(portionImpl->GetPortionId()));
-=======
-        YDB_LOG_VERIFY(!Portions.contains(portion->GetPortionId()));
-<<<<<<< HEAD
-        AddInsertedPortion(std::static_pointer_cast<TWrittenPortionInfo>(portion));
->>>>>>> dc2dcbaff2e (CS fast start: C9: count uncommitted portions in the shard statistics (#60987))
-=======
+        AFL_VERIFY(!Portions.contains(portion->GetPortionId()));
         AddInsertedPortion(std::static_pointer_cast<TWrittenPortionInfo>(portion), /*onLoad=*/true);
->>>>>>> 3d2d1068ae6 (CS fast start: C10: persist the essential statistics of the shard (#61318))
     } else {
         auto portionId = portion->GetPortionId();
         AFL_VERIFY(Portions.emplace(portionId, portion).second);
@@ -217,8 +204,7 @@ std::vector<std::shared_ptr<TPortionInfo>> TGranuleMeta::AddPortionsLoadedInBatc
     for (const auto& portion : portions) {
         if (!portion->IsCommitted()) {
             // uncommitted portions are all in memory: loaded by TTxInit or added by their write
-            YDB_LOG_VERIFY(InsertedPortionsById.contains(portion->GetPortionId()),
-                {"portionId", portion->GetPortionId()});
+            AFL_VERIFY(InsertedPortionsById.contains(portion->GetPortionId()))("portionId", portion->GetPortionId());
             continue;
         }
         // compaction output below the loaded keys is already in memory.
@@ -281,24 +267,8 @@ void TGranuleMeta::ResetOptimizer(const std::shared_ptr<NStorageOptimizer::IOpti
         {"constructor", constructor->GetClassName()});
     NStorageOptimizer::IOptimizerPlannerConstructor::TBuildContext context(PathId, storages, pkSchema, OptimizerPlanner->GetRuntimeSettings());
     OptimizerPlanner = constructor->BuildPlanner(context).DetachResult();
-<<<<<<< HEAD
     AFL_VERIFY(!!OptimizerPlanner);
-    std::vector<std::shared_ptr<TPortionInfo>> portions;
-    for (auto&& i : Portions) {
-        if (i.second->HasRemoveSnapshot()) {
-            continue;
-        }
-        portions.emplace_back(i.second);
-    }
-    OptimizerPlanner->AddLoadedPortions(portions);
-=======
-    YDB_LOG_VERIFY(!!OptimizerPlanner);
-<<<<<<< HEAD
-    AddPortionsToOptimizer(GetActivePortions());
->>>>>>> f64b7371bcf (CS fast start: C7: load portions in batches after the shard starts, behind a flag (#60181))
-=======
     OptimizerPlanner->AddLoadedPortions(GetActivePortions());
->>>>>>> 4abf06f2ed2 (Fix ColumnShard eviction after restart and scan cleanup test timing (#62889))
 }
 
 /*
@@ -338,49 +308,6 @@ std::shared_ptr<NKikimr::ITxReader> TGranuleMeta::BuildLoader(
     return result;
 }
 
-<<<<<<< HEAD
-bool TGranuleMeta::TestingLoad(IDbWrapper& db, TColumnEngineForLogs& engine) {
-    TInGranuleConstructors constructors;
-    const TVersionedIndex& versionedIndex = engine.GetVersionedIndex();
-    {
-        if (!db.LoadPortions([&](std::unique_ptr<TPortionInfoConstructor>&& portion, const NKikimrTxColumnShard::TIndexPortionMeta& metaProto) {
-                const TIndexInfo& indexInfo = portion->GetSchema(versionedIndex)->GetIndexInfo();
-                AFL_VERIFY(portion->MutableMeta().LoadMetadata(metaProto, indexInfo, db.GetDsGroupSelectorVerified()));
-                AFL_VERIFY(constructors.AddConstructorVerified(std::move(portion)));
-                return true;
-            }, PathId)) {
-            return false;
-        }
-    }
-
-    {
-        if (!db.LoadColumns([&](TColumnChunkLoadContextV2&& loadContext) {
-                auto* constructor = constructors.GetConstructorVerified(loadContext.GetPortionId());
-                constructor->AddBuildInfo(loadContext.CreateBuildInfo());
-            }, PathId)) {
-            return false;
-        }
-    }
-
-    {
-        if (!db.LoadIndexes([&](const TInternalPathId /*pathId*/, const ui64 portionId, TIndexChunkLoadContext&& loadContext) {
-                auto* constructor = constructors.GetConstructorVerified(portionId);
-                constructor->LoadIndex(std::move(loadContext));
-                return true;
-            }, PathId)) {
-            return false;
-        };
-    }
-    for (auto&& [portionId, constructor] : constructors) {
-        auto accessor = constructor.Build(false);
-        DataAccessorsManager->AddPortion(accessor);
-        engine.AddPortionLoadedOnStart(*this, accessor->MutablePortionInfoPtr());
-    }
-    return true;
-}
-
-=======
->>>>>>> 4abf06f2ed2 (Fix ColumnShard eviction after restart and scan cleanup test timing (#62889))
 void TGranuleMeta::InsertPortionOnExecute(
     NTabletFlatExecutor::TTransactionContext& txc, const std::shared_ptr<TPortionDataAccessor>& portion) const {
     auto portionImpl = portion->MutablePortionInfoPtr();
@@ -399,55 +326,22 @@ void TGranuleMeta::InsertPortionOnComplete(const std::shared_ptr<TPortionDataAcc
     auto portionImpl = portion->MutablePortionInfoPtr();
     AFL_VERIFY(portionImpl->GetPortionType() == EPortionType::Written);
     auto writtenPortion = std::static_pointer_cast<TWrittenPortionInfo>(portionImpl);
-<<<<<<< HEAD
-<<<<<<< HEAD
-    AFL_VERIFY(InsertedPortions.emplace(writtenPortion->GetInsertWriteId(), writtenPortion).second);
-    AFL_VERIFY(InsertedPortionsById.emplace(portionImpl->GetPortionId(), writtenPortion).second);
-    AFL_VERIFY(InsertedAccessors.emplace(writtenPortion->GetInsertWriteId(), portion).second);
-=======
-    AddInsertedPortion(writtenPortion);
-=======
     AddInsertedPortion(writtenPortion, /*onLoad=*/false);
-<<<<<<< HEAD
->>>>>>> 3d2d1068ae6 (CS fast start: C10: persist the essential statistics of the shard (#61318))
-    YDB_LOG_VERIFY(InsertedAccessors.emplace(writtenPortion->GetInsertWriteId(), portion).second);
->>>>>>> dc2dcbaff2e (CS fast start: C9: count uncommitted portions in the shard statistics (#60987))
-=======
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
     DataAccessorsManager->AddPortion(portion);
 }
 
 void TGranuleMeta::CommitPortionOnExecute(
     NTabletFlatExecutor::TTransactionContext& txc, const TInsertWriteId insertWriteId, const TSnapshot& snapshot) const {
     auto it = InsertedPortions.find(insertWriteId);
-<<<<<<< HEAD
     AFL_VERIFY(it != InsertedPortions.end());
-    it->second->SetCommitSnapshot(snapshot);
-=======
-    YDB_LOG_VERIFY(it != InsertedPortions.end());
     it->second->Commit(snapshot);
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
     TDbWrapper wrapper(txc.DB, nullptr);
     it->second->CommitToDatabase(wrapper);
     DataStats->CommitInsertedPortionOnExecute(*it->second);
 }
 
 void TGranuleMeta::CommitPortionOnComplete(const TInsertWriteId insertWriteId, IColumnEngine& engine) {
-<<<<<<< HEAD
-    auto it = InsertedPortions.find(insertWriteId);
-    AFL_VERIFY(it != InsertedPortions.end());
-    AFL_VERIFY(InsertedPortionsById.erase(it->second->GetPortionId()));
-    (static_cast<TColumnEngineForLogs*>(&engine))->AppendPortion(it->second);
-    InsertedPortions.erase(it);
-    {
-        auto it = InsertedAccessors.find(insertWriteId);
-        if (it != InsertedAccessors.end()) {
-            InsertedAccessors.erase(it);
-        }
-    }
-=======
     static_cast<TColumnEngineForLogs&>(engine).AppendPortion(ExtractInsertedPortion(insertWriteId));
->>>>>>> dc2dcbaff2e (CS fast start: C9: count uncommitted portions in the shard statistics (#60987))
 }
 
 void TGranuleMeta::CommitImmediateOnExecute(
@@ -456,13 +350,8 @@ void TGranuleMeta::CommitImmediateOnExecute(
     AFL_VERIFY(portionImpl->GetPortionType() == EPortionType::Written);
     auto writtenPortion = std::static_pointer_cast<TWrittenPortionInfo>(portionImpl);
 
-<<<<<<< HEAD
     AFL_VERIFY(!InsertedPortions.contains(writtenPortion->GetInsertWriteId()));
-    writtenPortion->SetCommitSnapshot(snapshot);
-=======
-    YDB_LOG_VERIFY(!InsertedPortions.contains(writtenPortion->GetInsertWriteId()));
     writtenPortion->Commit(snapshot);
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
     TDbWrapper wrapper(txc.DB, nullptr);
     portion.SaveToDatabase(wrapper, FirstPKColumnId, false);
     DataStats->AddPortionOnExecute(*writtenPortion);
@@ -478,12 +367,4 @@ void TGranuleMeta::ErasePortionOnExecute(IDbWrapper& db, const TPortionDataAcces
     DataStats->RemovePortionOnExecute(portion.GetPortionInfo());
 }
 
-<<<<<<< HEAD
-void TGranuleMeta::CommitImmediateOnComplete(const std::shared_ptr<TPortionInfo> /*portion*/, IColumnEngine& /*engine*/) {
-    AFL_VERIFY(false);
-    //    (static_cast<TColumnEngineForLogs&>(engine)).AppendPortion(portion);
-}
-
-=======
->>>>>>> dc2dcbaff2e (CS fast start: C9: count uncommitted portions in the shard statistics (#60987))
 }   // namespace NKikimr::NOlap

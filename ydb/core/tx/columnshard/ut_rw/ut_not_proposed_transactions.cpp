@@ -1,6 +1,6 @@
 #include <ydb/core/base/tablet.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
-#include <ydb/core/kqp/common/events/scan.h>
+#include <ydb/core/kqp/compute_actor/kqp_compute_events.h>
 #include <ydb/core/protos/long_tx_service_config.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>

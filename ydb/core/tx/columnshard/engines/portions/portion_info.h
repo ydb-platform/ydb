@@ -224,18 +224,7 @@ public:
         return ShardingVersion.value_or(verDefault);
     }
 
-<<<<<<< HEAD
-    void SetRemoveSnapshot(const TSnapshot& snap) {
-        AFL_VERIFY(!HasRemoveSnapshot());
-        RemoveSnapshot.Set(snap);
-    }
-
-    void SetRemoveSnapshot(const ui64 planStep, const ui64 txId) {
-        SetRemoveSnapshot(TSnapshot(planStep, txId));
-    }
-=======
     virtual void SetRemoveSnapshot(const TSnapshot& snapshot) = 0;
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
 
     void InitRuntimeFeature(const ERuntimeFeature feature, const bool activity) {
         if (activity) {
@@ -391,14 +380,9 @@ public:
     }
 
     const TSnapshot& GetRemoveSnapshotVerified() const {
-<<<<<<< HEAD
-        AFL_VERIFY(HasRemoveSnapshot());
-        return RemoveSnapshot.Get();
-=======
         const auto* removed = GetRemoveSnapshot();
-        YDB_LOG_ENSURE(removed, {"portionId", PortionId});
+        AFL_ENSURE(removed)("portionId", PortionId);
         return *removed;
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
     }
 
     std::optional<TSnapshot> GetRemoveSnapshotOptional() const {

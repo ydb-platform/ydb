@@ -110,17 +110,8 @@ public:
     template <class TModifier>
     void ModifyPortionOnComplete(const TPortionInfo::TConstPtr& portion, const TModifier& modifier) {
         const auto innerPortion = GetInnerPortion(portion).DetachResult();
-<<<<<<< HEAD
         AFL_VERIFY((ui64)innerPortion.get() == (ui64)portion.get());
-        OnBeforeChangePortion(innerPortion);
-=======
-        YDB_LOG_VERIFY((ui64)innerPortion.get() == (ui64)portion.get());
-<<<<<<< HEAD
-        OnRemoveCommittedPortion(innerPortion, /*refreshCounters=*/false);
->>>>>>> dc2dcbaff2e (CS fast start: C9: count uncommitted portions in the shard statistics (#60987))
-=======
         OnRemoveCommittedPortion(innerPortion, /*publishCounters=*/false);
->>>>>>> 3d2d1068ae6 (CS fast start: C10: persist the essential statistics of the shard (#61318))
         modifier(innerPortion);
         OnAddCommittedPortion(innerPortion, /*onLoad=*/false);
     }
@@ -135,22 +126,9 @@ public:
     void AbortPortionOnExecute(
         NTabletFlatExecutor::TTransactionContext& txc, const TInsertWriteId insertWriteId, const TSnapshot ssRemove) const {
         auto it = InsertedPortions.find(insertWriteId);
-<<<<<<< HEAD
         AFL_VERIFY(it != InsertedPortions.end());
         AFL_VERIFY(InsertedPortionsById.contains(it->second->GetPortionId()));
-        // it is better to set remove snapshot before the commit snapshot
-        // because otherwise concurrent readers may see the portion as just committed while
-        // the commit snapshot is already set, but the remove snapshot is not set yet.
-        // this problem should be addressed properly by a synchronized (or atomic) access
-        // to this part of the portion info state https://github.com/ydb-platform/ydb/issues/27205.
-        // until then, this workaround is better than nothing.
-        it->second->SetRemoveSnapshot(ssRemove);
-        it->second->SetCommitSnapshot(ssRemove);
-=======
-        YDB_LOG_VERIFY(it != InsertedPortions.end());
-        YDB_LOG_VERIFY(InsertedPortionsById.contains(it->second->GetPortionId()));
         it->second->Abort(ssRemove);
->>>>>>> 22579dce73b (CS: Fix portion visibility during rewrites and write aborts (#64180))
         TDbWrapper wrapper(txc.DB, nullptr);
         it->second->CommitToDatabase(wrapper);
         DataStats->CommitInsertedPortionOnExecute(*it->second);

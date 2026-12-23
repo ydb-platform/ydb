@@ -16,18 +16,12 @@ bool TGranuleOnlyPortionsReader::DoExecute(NTabletFlatExecutor::TTransactionCont
                 const auto& written = static_cast<const TWrittenPortionInfoConstructor&>(*portion);
                 if (!written.HasCommitSnapshot()) {
                     // the uncommitted_portions stage has already loaded them from the operations
-                    YDB_LOG_VERIFY(Self->HasInsertedPortion(written.GetPortionIdVerified()),
-                        {"portionId", written.GetPortionIdVerified()});
+                    AFL_VERIFY(Self->HasInsertedPortion(written.GetPortionIdVerified()))("portionId", written.GetPortionIdVerified());
                     return true;
                 }
             }
-<<<<<<< HEAD
-            const TIndexInfo& indexInfo = portion->GetSchema(*VersionedIndex)->GetIndexInfo();
-            AFL_VERIFY(portion->MutableMeta().LoadMetadata(metaProto, indexInfo, *DsGroupSelector));
-=======
             const TIndexInfo& indexInfo = portion->GetSchema(versionedIndex)->GetIndexInfo();
-            YDB_LOG_VERIFY(portion->MutableMeta().LoadMetadata(metaProto, indexInfo, *DsGroupSelector));
->>>>>>> f64b7371bcf (CS fast start: C7: load portions in batches after the shard starts, behind a flag (#60181))
+            AFL_VERIFY(portion->MutableMeta().LoadMetadata(metaProto, indexInfo, *DsGroupSelector));
             portions.emplace_back(portion->Build());
             return true;
         }, Self->GetPathId())) {
@@ -81,23 +75,8 @@ bool TGranuleFinishAccessorsLoading::DoExecute(NTabletFlatExecutor::TTransaction
     return true;
 }
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-bool TGranuleFinishCommonLoading::DoExecute(NTabletFlatExecutor::TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) {
-    AFL_VERIFY(!Started);
-    Started = true;
-    Self->OnAfterPortionsLoad();
-    return true;
-}
-
-=======
->>>>>>> f64b7371bcf (CS fast start: C7: load portions in batches after the shard starts, behind a flag (#60181))
-bool TGranuleOptimizerLoading::DoExecute(NTabletFlatExecutor::TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) {
-    Self->AddPortionsToOptimizer(Self->GetActivePortions());
-=======
 bool TRegisterActivePortions::DoExecute(NTabletFlatExecutor::TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) {
     Self->RegisterActivePortions(Self->GetActivePortions(), /*onLoad=*/true);
->>>>>>> 4abf06f2ed2 (Fix ColumnShard eviction after restart and scan cleanup test timing (#62889))
     return true;
 }
 

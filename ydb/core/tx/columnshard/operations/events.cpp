@@ -6,18 +6,10 @@
 
 namespace NKikimr::NColumnShard {
 
-<<<<<<< HEAD
-void TInsertedPortion::Finalize(TColumnShard* shard, NTabletFlatExecutor::TTransactionContext& txc) {
-    AFL_VERIFY(PortionInfoConstructor);
-    auto* lastPortionId = shard->MutableIndexAs<NOlap::TColumnEngineForLogs>().GetLastPortionPointer();
-    PortionInfoConstructor->MutablePortionConstructor().SetPortionId(++*lastPortionId);
-    NOlap::TDbWrapper wrapper(txc.DB, nullptr);
-    wrapper.WriteCounter(NOlap::TColumnEngineForLogs::LAST_PORTION, *lastPortionId);
-=======
 NOlap::TInsertWriteId TInsertedPortion::Finalize(TColumnShard* shard, NTabletFlatExecutor::TTransactionContext& txc) {
-    YDB_LOG_VERIFY(PortionInfoConstructor);
+    AFL_VERIFY(PortionInfoConstructor);
     auto& constructor = PortionInfoConstructor->MutablePortionConstructor();
-    YDB_LOG_VERIFY(constructor.GetType() == NOlap::EPortionType::Written);
+    AFL_VERIFY(constructor.GetType() == NOlap::EPortionType::Written);
     auto& written = static_cast<NOlap::TWrittenPortionInfoConstructor&>(constructor);
 
     auto& index = shard->MutableIndexAs<NOlap::TColumnEngineForLogs>();
@@ -26,7 +18,6 @@ NOlap::TInsertWriteId TInsertedPortion::Finalize(TColumnShard* shard, NTabletFla
     written.SetInsertWriteId(insertWriteId);
     written.SetPortionId(index.BuildNextPortionId(db));
 
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
     PortionInfo = PortionInfoConstructor->Build(true);
     PortionInfoConstructor.reset();
     return insertWriteId;

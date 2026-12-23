@@ -226,22 +226,6 @@ public:
         return GetOperationVerified(it->second);
     }
 
-<<<<<<< HEAD
-    void LinkInsertWriteIdToOperationWriteId(const std::vector<TInsertWriteId>& insertions, const TOperationWriteId operationId) {
-        const auto op = GetOperationVerified(operationId);
-        AFL_VERIFY(op->GetInsertWriteIds() == insertions)("operation_data", JoinSeq(", ", op->GetInsertWriteIds()))(
-            "expected", JoinSeq(", ", insertions));
-        for (auto&& i : insertions) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
-                {"event", "add_write_id_to_operation_id"},
-                {"writeId", i},
-                {"operationId", operationId});
-            InsertWriteIdToOpWriteId.emplace(i, operationId);
-        }
-    }
-
-=======
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
     bool Load(NTabletFlatExecutor::TTransactionContext& txc);
     std::vector<NOlap::TPortionAddress> GetUncommittedPortionAddresses() const;
 

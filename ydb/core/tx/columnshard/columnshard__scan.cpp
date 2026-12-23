@@ -6,12 +6,8 @@
 #include "engines/reader/transaction/tx_internal_scan.h"
 #include "engines/reader/transaction/tx_scan.h"
 
-<<<<<<< HEAD
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/kqp/compute_actor/kqp_compute_events.h>
-=======
-#include <ydb/core/kqp/common/events/scan.h>
->>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
 #include <ydb/core/protos/kqp.pb.h>
 
 #include <ydb/library/actors/core/log.h>

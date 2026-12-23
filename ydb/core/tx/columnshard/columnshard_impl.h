@@ -22,21 +22,10 @@
 #include "data_sharing/modification/events/change_owning.h"
 #include "data_sharing/source/events/control.h"
 #include "data_sharing/source/events/transfer.h"
-<<<<<<< HEAD
-<<<<<<< HEAD
-=======
 #include "engines/reader/transaction/scan_gate.h"
 #include "loading/deferred_portion_loader.h"
-#include "local_db_backup/events.h"
->>>>>>> f64b7371bcf (CS fast start: C7: load portions in batches after the shard starts, behind a flag (#60181))
 #include "maintenance/cut_history/find_empty_history_intervals.h"
-<<<<<<< HEAD
-=======
-#include "engines/reader/transaction/scan_gate.h"
->>>>>>> 28bd1718a2c (C1: Columnshard: a scan waits until the portions it reads are loaded (#57632))
-=======
 #include "mediator_time/mediator_time.h"
->>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
 #include "normalizer/abstract/abstract.h"
 #include "operations/events.h"
 #include "operations/manager.h"

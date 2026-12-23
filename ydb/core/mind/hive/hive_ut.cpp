@@ -14789,6 +14789,60 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(operationsLog(), originalLog);
     }
 
+    Y_UNIT_TEST(TestMonSettingsAllowedMetricsTypes) {
+        TMonSettingsTest test;
+        const TString txAllocator = NHive::GetTabletTypeShortName(TTabletTypes::TxAllocator);
+        auto html = [&]() {
+            test.Runtime.SendToPipe(test.Tablet, test.Sender,
+                new NMon::TEvRemoteHttpInfo("/app?page=Settings"), 0, GetPipeConfigWithRetries());
+            const TString page = test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(test.Sender)->Get()->Html;
+            const size_t start = page.find("id='allowedMetrics'");
+            UNIT_ASSERT(start != TString::npos);
+            return page.substr(start, page.find("</table>", start) - start);
+        };
+        auto checkTypes = [&](const TString& table) {
+            const auto metrics = test.Read()["allowedMetrics"];
+            const auto* descriptor = TTabletTypes::EType_descriptor();
+            size_t count = 0;
+            for (int i = 0; i < descriptor->value_count(); ++i) {
+                auto type = static_cast<TTabletTypes::EType>(descriptor->value(i)->number());
+                if (!NHive::IsValidTabletType(type)) {
+                    continue;
+                }
+                const TString name = NHive::GetTabletTypeShortName(type);
+                UNIT_ASSERT(metrics.Has(name));
+                UNIT_ASSERT_VALUES_EQUAL(metrics[name].GetString().size(), 3);
+                UNIT_ASSERT_STRING_CONTAINS(table, TStringBuilder() << "'>" << name << "</td>");
+                ++count;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(metrics.GetMap().size(), count);
+        };
+        const TString originalTable = html();
+        checkTypes(originalTable);
+        test.Update({{"allowedMetrics", txAllocator + ":000"}});
+        RebootTablet(test.Runtime, test.Tablet, test.Sender);
+        auto value = test.Read();
+        UNIT_ASSERT_VALUES_EQUAL(value["allowedMetrics"][txAllocator].GetString(), "000");
+        UNIT_ASSERT(value["allowedMetricsOverridden"].GetBoolean());
+        const TString overriddenTable = html();
+        checkTypes(overriddenTable);
+        for (const TString& metric : {"CPU", "Memory", "Network"}) {
+            UNIT_ASSERT_STRING_CONTAINS(overriddenTable, TStringBuilder()
+                << "aria-label='TxAllocator " << metric << "' style="); // unchecked
+        }
+        // Returning to effective defaults still leaves an explicit, persisted override.
+        test.Update({{"allowedMetrics", txAllocator + ":111"}});
+        RebootTablet(test.Runtime, test.Tablet, test.Sender);
+        value = test.Read();
+        UNIT_ASSERT_VALUES_EQUAL(value["allowedMetrics"][txAllocator].GetString(), "111");
+        UNIT_ASSERT(value["allowedMetricsOverridden"].GetBoolean());
+        value = test.Update({{"resetAllowedMetrics", "1"}});
+        UNIT_ASSERT(!value["allowedMetricsOverridden"].GetBoolean());
+        RebootTablet(test.Runtime, test.Tablet, test.Sender);
+        UNIT_ASSERT(!test.Read()["allowedMetricsOverridden"].GetBoolean());
+        UNIT_ASSERT_VALUES_EQUAL(html(), originalTable);
+    }
+
     Y_UNIT_TEST(TestMonSettingsConcurrentMetricPatches) {
         TMonSettingsTest test;
         auto original = test.Read();

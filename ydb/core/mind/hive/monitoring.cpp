@@ -1488,6 +1488,19 @@ public:
         return JoinStrings(names, ";");
     }
 
+    static TVector<TTabletTypes::EType> AllowedMetricsTypes() {
+        TVector<TTabletTypes::EType> types;
+        const auto* descriptor = TTabletTypes::EType_descriptor();
+        for (int i = 0; i < descriptor->value_count(); ++i) {
+            auto type = static_cast<TTabletTypes::EType>(descriptor->value(i)->number());
+            if (IsValidTabletType(type)) {
+                types.push_back(type);
+            }
+        }
+        SortUnique(types);
+        return types;
+    }
+
     NJson::TJsonValue SettingsJson() const {
         NJson::TJsonValue result;
         result["status"] = Status.value_or("ok");
@@ -1525,12 +1538,7 @@ public:
         types["effective"] = TypeListText(Self->CurrentConfig);
         types["overridden"] = Self->DatabaseConfig.BalancerIgnoreTabletTypesSize() != 0;
         auto& metrics = result["allowedMetrics"];
-        const auto* typeDescriptor = TTabletTypes::EType_descriptor();
-        for (int i = 0; i < typeDescriptor->value_count(); ++i) {
-            auto type = static_cast<TTabletTypes::EType>(typeDescriptor->value(i)->number());
-            if (!IsValidTabletType(type)) {
-                continue;
-            }
+        for (auto type : AllowedMetricsTypes()) {
             const auto& ids = Self->GetTabletTypeAllowedMetricIds(type);
             TString bits;
             for (int id : {
@@ -1845,25 +1853,9 @@ public:
             out << " style='font-weight:normal'";
         }
         out << ">AllowedMetrics:</label></div>";
-        out << "<div class='col-sm-3' style='padding-top:5px'><table>";
-        out << "<tr><th style='padding:2px 10px'>Tablet</th><th style='padding:2px 10px'>Cnt</th><th style='padding:2px 10px'>CPU</th><th style='padding:2px 10px'>Mem</th><th style='padding:2px 10px'>Net</th></tr>";
-        for (TTabletTypes::EType tabletType : {
-             TTabletTypes::DataShard,
-             TTabletTypes::Coordinator,
-             TTabletTypes::Mediator,
-             TTabletTypes::SchemeShard,
-             TTabletTypes::Hive,
-             TTabletTypes::Kesus,
-             TTabletTypes::KeyValue,
-             TTabletTypes::PersQueue,
-             TTabletTypes::PersQueueReadBalancer,
-             TTabletTypes::NodeBroker,
-             TTabletTypes::TestShard,
-             TTabletTypes::BlobDepot,
-             TTabletTypes::ColumnShard,
-             TTabletTypes::FileStore,
-             TTabletTypes::BlockStoreVolume,
-        }) {
+        out << "<div class='col-sm-3' style='padding-top:5px;max-height:420px;overflow:auto'><table>";
+        out << "<tr style='position:sticky;top:0;background:white;z-index:1'><th style='padding:2px 10px'>Tablet</th><th style='padding:2px 10px'>Cnt</th><th style='padding:2px 10px'>CPU</th><th style='padding:2px 10px'>Mem</th><th style='padding:2px 10px'>Net</th></tr>";
+        for (auto tabletType : AllowedMetricsTypes()) {
             const TVector<i64>& allowedMetrics = Self->GetTabletTypeAllowedMetricIds(tabletType);
             out << "<tr>"
                    "<td title='" << TTabletTypes::EType_Name(tabletType) << "'>" << GetTabletTypeShortName(tabletType) << "</td>";

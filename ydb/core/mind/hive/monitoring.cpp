@@ -7038,6 +7038,12 @@ public:
     }
 
     bool Execute(TTransactionContext&, const TActorContext& ctx) override {
+        if (!ShowNodes && !ShowTablets) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST,
+                R"({"error":"kind must be empty, node or tablet"})"));
+            return true;
+        }
+
         const std::vector<TEventView> views = CollectEvents();
         if (Json) {
             NJson::TJsonValue json;

@@ -12081,6 +12081,56 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     }
 
+    Y_UNIT_TEST(TestMonEventsKindValidation) {
+        TMonDiagnosticsTest test;
+        for (TStringBuf format : {"", "&format=html", "&format=json"}) {
+            for (TStringBuf kind : {"nodes", "tablets", "unknown", "Node", "%20", "node%2Ctablet"}) {
+                test.Send(TStringBuilder() << "page=Events&kind=" << kind << format);
+                const auto response = test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(test.Sender);
+                const auto& http = response->Get()->Blob;
+                UNIT_ASSERT_STRING_CONTAINS(http, "HTTP/1.1 400 Bad Request\r\n");
+                UNIT_ASSERT_STRING_CONTAINS(http, "Content-Type: application/json");
+                NJson::TJsonValue result;
+                UNIT_ASSERT_C(NJson::ReadJsonTree(http.substr(http.find("\r\n\r\n") + 4), &result), http);
+                UNIT_ASSERT_VALUES_EQUAL(result["error"].GetStringSafe(), "kind must be empty, node or tablet");
+                UNIT_ASSERT(!result.Has("Events"));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(TestMonEventsKindFilters) {
+        TMonDiagnosticsTest test;
+        test.Runtime.RunCall([&] {
+            test.Hive->RecordNodeEvent(*test.Hive->FindNode(test.Runtime.GetNodeId(0)), NHive::EHiveEventType::Connected,
+                NHive::EHiveEventReason::StatusOk, "node filter marker");
+            test.Hive->RecordTabletEvent(*test.Hive->FindTablet(test.Tablets.front()), NHive::EHiveEventType::Running,
+                NHive::EHiveEventReason::StatusOk, "tablet filter marker");
+            return 0;
+        });
+        for (TStringBuf filter : {"", "&kind=", "&kind=node", "&kind=tablet"}) {
+            const bool showNodes = filter != "&kind=tablet";
+            const bool showTablets = filter != "&kind=node";
+            const TString query = TStringBuilder() << "page=Events" << filter;
+            const auto json = test.Json(query + "&format=json");
+            const auto& events = json["Events"].GetArraySafe();
+            UNIT_ASSERT(!events.empty());
+            bool nodeMarker = false;
+            bool tabletMarker = false;
+            for (const auto& event : events) {
+                const TString& kind = event["Kind"].GetStringSafe();
+                UNIT_ASSERT((showNodes && kind == "Node") || (showTablets && kind == "Tablet"));
+                nodeMarker |= event["Details"].GetStringSafe() == "node filter marker";
+                tabletMarker |= event["Details"].GetStringSafe() == "tablet filter marker";
+            }
+            UNIT_ASSERT_VALUES_EQUAL(nodeMarker, showNodes);
+            UNIT_ASSERT_VALUES_EQUAL(tabletMarker, showTablets);
+
+            const TString html = test.Html(query);
+            UNIT_ASSERT_VALUES_EQUAL(html.Contains("node filter marker"), showNodes);
+            UNIT_ASSERT_VALUES_EQUAL(html.Contains("tablet filter marker"), showTablets);
+        }
+    }
+
     Y_UNIT_TEST(TestMonDiagnosticsExactJsonIds) {
         TMonDiagnosticsTest test;
         test.Runtime.RunCall([&] {

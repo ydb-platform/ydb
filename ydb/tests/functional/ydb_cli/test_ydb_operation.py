@@ -203,7 +203,7 @@ class TestNfsTransferOperationCli(BaseCliTestWithDatabase):
                 "export", "nfs", "--fs-path", str(tmp_path), "--root-path", source,
                 "--item", "source=orders,destination=orders",
                 "--item", "source=scratch,destination=scratch",
-                "--exclude", "/scratch$", "--compression", "zstd-3",
+                "--exclude", "^scratch$", "--compression", "zstd-3",
             ], "export/nfs")
             assert (tmp_path / "orders" / "data_00.csv.zst").is_file()
             assert not (tmp_path / "scratch").exists()

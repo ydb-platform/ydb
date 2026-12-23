@@ -20,15 +20,8 @@ public:
 };
 
 struct TExportItem {
-    enum class ESelectionSource {
-        IncludeOption,
-        ItemOption,
-        DefaultRoot,
-    };
-
     TString Source;
     TString Destination;
-    ESelectionSource SelectionSource = ESelectionSource::ItemOption;
 };
 
 class TCommandExportToYt : public TYdbOperationCommand,

@@ -861,7 +861,7 @@ Y_UNIT_TEST_SUITE(ExportTest) {
             .ExpectItem(samePrefix, /* dstPrefix */ "");
 
         RunCli(ExportArgs({"--root-path", "backup", "--include", "table",
-            "--include", outsideRoot, "--include", outsideExcluded, "--include", samePrefix,
+            "--include", outsideRoot, "--item", "src=" + outsideExcluded + ",dst=skip", "--include", samePrefix,
             "--exclude", "^(table|other/table|-old/table)$", "--exclude", "^/.*/other/skip$"},
             /* database */ "", /* nfs */ true));
     }
@@ -961,26 +961,35 @@ Y_UNIT_TEST_SUITE(ExportTest) {
         });
     }
 
-    Y_UNIT_TEST_F(ApplyFullPathExcludesToItemsAlongsideIncludes, TExportFixture) {
-        const TString database = GetDatabase();
-        const TString archive = database + "/archive";
-        const TString live = database + "/live";
-        Service<TSchemeImpl>()
-            .ExpectListDirectory(archive)
-            .ExpectChild(archive, "orders_old", Ydb::Scheme::Entry::TABLE)
+    Y_UNIT_TEST_QUAD_F(ApplyRootRelativeExcludesToItems, IsNfs, AlsoInclude, TExportFixture) {
+        const TString root = GetDatabase() + "/backup";
+        const TString live = root + "/live";
+        auto& schemeService = Service<TSchemeImpl>();
+        schemeService
             .ExpectListDirectory(live)
             .ExpectChild(live, "orders", Ydb::Scheme::Entry::TABLE)
-            .ExpectChild(live, "orders_old", Ydb::Scheme::Entry::TABLE)
-            .ExpectListDirectory(database + "/root_table", Ydb::Scheme::Entry::TABLE);
-        Service<TExportImpl>()
-            .ExpectCommonDstPrefix("/dst")
-            .ExpectItem(live + "/orders", /* dstPrefix */ "")
-            .ExpectItem(archive + "/orders_old", "archive/orders_old");
+            .ExpectChild(live, "skip", Ydb::Scheme::Entry::TABLE);
 
-        // The absolute-path exception preserves orders_old selected through --item.
-        RunCli(ExportArgs({"--item", "src=archive,dst=archive", "--include", "live", "--include", "root_table",
-            "--exclude", "^(?!" + archive + "/).*_old$", "--exclude", "^root_table$"},
-            /* database */ "", /* nfs */ true));
+        auto& exportService = Service<TExportImpl>();
+        if constexpr (!IsNfs) {
+            exportService.ExpectBucket(TEST_BUCKET)
+                .ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                .ExpectS3AccessKey("test-key")
+                .ExpectS3SecretKey("test-access-key");
+        }
+        exportService.ExpectCommonSourcePrefix(root)
+            .ExpectCommonDstPrefix(IsNfs ? "/dst" : "dst")
+            .ExpectItem(live + "/orders", "renamed/orders");
+
+        // The relative source path controls filtering even when the item changes the destination.
+        TList<TString> options = {"--root-path", "backup", "--item", "src=live,dst=renamed",
+            "--exclude", "^live/skip$", "--exclude", "^" + live + "/orders$"};
+        if constexpr (AlsoInclude) {
+            // Selecting the excluded table again does not add it back to the export.
+            schemeService.ExpectListDirectory(live + "/skip", Ydb::Scheme::Entry::TABLE);
+            options.insert(options.end(), {"--include", "live/skip"});
+        }
+        RunCli(ExportArgs(options, /* database */ "", IsNfs));
     }
 
     Y_UNIT_TEST_F(ExcludeTableAtExportRootWithEmptyRelativePath, TExportFixture) {

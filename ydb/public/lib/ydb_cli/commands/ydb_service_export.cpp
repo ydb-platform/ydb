@@ -118,11 +118,9 @@ namespace {
         const TFilterOp& filter,
         TStringBuf exportRoot)
     {
-        const TStringBuf relativeExclusionRoot = item.SelectionSource == TExportItem::ESelectionSource::ItemOption
-            ? TStringBuf{} : exportRoot;
         for (const auto& [src, dst] : ExpandItem(schemeClient, tableClient, item.Source, item.Destination, filter)) {
             typename TSettings::TItem expanded{src, dst};
-            if (!IsItemExcluded(expanded, exclusionPatterns, relativeExclusionRoot)) {
+            if (!IsItemExcluded(expanded, exclusionPatterns, exportRoot)) {
                 settings.AppendItem(std::move(expanded));
             }
         }
@@ -279,13 +277,11 @@ void TCommandExportBase::Config(TConfig& config) {
         .RequiredArgument("PATH").Handler([this](const TString& arg) {
             TItem item;
             item.Source = arg;
-            item.SelectionSource = TExportItem::ESelectionSource::IncludeOption;
             Items.emplace_back(std::move(item));
         });
 
-    config.Opts->AddLongOption("exclude", "Pattern (PCRE) to exclude paths relative to the export root directory. "
-        "Paths outside the root are matched in full. "
-        "With an absolute database path, objects selected with --item are matched by full path")
+    config.Opts->AddLongOption("exclude", "Pattern (PCRE) to exclude paths relative to the export root directory, "
+        "including objects selected with --include and --item. Paths outside the root are matched in full")
         .RequiredArgument("STRING").Handler([this](const TString& arg) {
             if (arg.empty()) {
                 throw TMisuseException() << "--exclude requires a non-empty pattern";
@@ -358,7 +354,6 @@ void TCommandExportBase::Config(TConfig& config) {
 
 void TCommandExportBase::ParseItems(TConfig& config, const TString& optionName) {
     for (auto& item : TItem::Parse(config, "item")) {
-        item.SelectionSource = TExportItem::ESelectionSource::ItemOption;
         Items.emplace_back(std::move(item));
     }
     if (Items.empty() && !CommonDestinationPrefix) {
@@ -389,7 +384,7 @@ void TCommandExportBase::ExtractParams(TConfig& config) {
             NConsoleClient::AdjustPath(CommonSourcePath, config);
         }
         if (CommonSourcePath.empty()) {
-            throw TMisuseException() << "--root-path must specify a path in the database. "
+            throw TMisuseException() << "Export root directory must be a path in the database. "
                 << "Omit --root-path to use the database root.";
         }
     }
@@ -492,7 +487,6 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
             const TExportItem defaultRoot{
                 .Source = sourceRoot,
                 .Destination = !encryption && !isFs ? CommonDestinationPrefix : TString{},
-                .SelectionSource = TExportItem::ESelectionSource::DefaultRoot,
             };
             AppendExpandedItems(schemeClient, tableClient, settings, defaultRoot, exclusionPatterns,
                 FilterAllSupportedSchemeObjects, exportRootForExclusions);

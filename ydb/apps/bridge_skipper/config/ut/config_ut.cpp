@@ -240,6 +240,8 @@ Y_UNIT_TEST_SUITE(TSkipperConfiguration) {
             UNIT_ASSERT_VALUES_EQUAL(config.Http.Listen, listen);
             UNIT_ASSERT_VALUES_EQUAL(config.Http.TrustedAuthorities.size(), 3);
             UNIT_ASSERT_VALUES_EQUAL(config.Http.TrustedAuthorities[0], "proxy.example");
+            UNIT_ASSERT_VALUES_EQUAL(config.Http.TrustedAuthorities[1], "proxy.example:8443");
+            UNIT_ASSERT_VALUES_EQUAL(config.Http.TrustedAuthorities[2], "[2001:db8::1]:443");
         }
         UNIT_ASSERT(ParseConfig(Minimal("http: {trusted_authorities: []}\n")).Http.TrustedAuthorities.empty());
     }

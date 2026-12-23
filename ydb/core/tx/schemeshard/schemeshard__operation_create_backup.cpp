@@ -145,10 +145,18 @@ bool PrepareExportBackup(
     }
     const auto& [info, itemIdx] = *exportItem;
     auto& item = info->Items.at(itemIdx);
-    if (item.WaitTxId != backupTxId || !MatchesExportBackupKind(*info, backup)) {
+    if (!MatchesExportBackupKind(*info, backup)) {
         return true;
     }
-    if (!info->IsWorking() || item.Issue) {
+    // Forget may already have reused WaitTxId for a drop. The route still
+    // identifies the backup, which must not start uploading after cancellation.
+    if (!info->IsWorking()) {
+        return false;
+    }
+    if (item.WaitTxId != backupTxId) {
+        return true;
+    }
+    if (item.Issue) {
         return false;
     }
 
@@ -221,7 +229,7 @@ struct TBackup {
         Y_ABORT_UNLESS(context.SS->ColumnTables.contains(pathId));
         auto table = context.SS->ColumnTables.at(pathId);
         NKikimrSchemeOp::TBackupTask backup = table->BackupSettings;
-        if (txState.Cancel || (backup.HasS3Settings() && !PrepareExportBackup(opId.GetTxId(), backup, context))) {
+        if (backup.HasS3Settings() && !PrepareExportBackup(opId.GetTxId(), backup, context)) {
             // Let ColumnShard report the failed backup without creating an uploader.
             backup.Clear();
         }
@@ -426,28 +434,20 @@ struct TBackup {
         NIceDb::TNiceDb& db)
     {
         const auto& backup = tx.GetBackup();
-        if (!tx.GetInternal()) {
+        if (!tx.GetInternal()
+            || (!backup.GetComputeTableChecksum()
+                && !backup.HasCompression()
+                && !backup.HasEncryptionSettings()))
+        {
             return;
         }
+        // Save WaitTxId with the backup task in case SchemeShard reboots before OnModifyResult.
         const auto backupTxId = context.SS->PathsById.at(pathId)->LastTxId;
         const auto exportItem = FindExportBackupItem(context.SS, backupTxId);
         if (!exportItem || !MatchesExportBackupKind(*exportItem->first, backup)) {
             return;
         }
         const auto& [info, itemIdx] = *exportItem;
-        // A delayed proposal can arrive during Forget. Persist cancellation
-        // with the task, before a reboot can lose the in-memory export route.
-        if (info->IsFinished() || info->IsDropping() || info->IsAutoDropping()) {
-            const TOperationId opId(backupTxId, FirstSubTxId);
-            auto& state = context.SS->TxInFlight.at(opId);
-            state.Cancel = true;
-            context.SS->PersistCancelTx(db, opId, state);
-            return;
-        }
-        // Save WaitTxId with the backup task in case SchemeShard reboots before OnModifyResult.
-        if (!backup.GetComputeTableChecksum() && !backup.HasCompression() && !backup.HasEncryptionSettings()) {
-            return;
-        }
         auto& item = info->Items.at(itemIdx);
         if (item.WaitTxId != InvalidTxId) {
             return;

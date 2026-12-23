@@ -109,7 +109,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         )", tempDir.Path().c_str()));
     }
 
-    Y_UNIT_TEST_QUAD(BackupAcceptedAfterCancellationDoesNotUpload, Forget, Compression) {
+    Y_UNIT_TEST_QUAD(BackupProposedAfterCancellationIsRejected, Forget, Compression) {
         TTempDir tempDir;
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -141,17 +141,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
             runtime.WaitFor("Forget cleanup proposal", [&] { return !drops.empty(); });
         }
 
-        NActors::TBlockEvents<TEvDataShard::TEvProposeTransaction> tasks(runtime, [&](const auto& ev) {
+        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> results(runtime, [&](const auto& ev) {
             return ev->Get()->Record.GetTxId() == backupTxId;
         });
         backups.Stop().Unblock();
-        runtime.WaitFor("cancelled backup task", [&] { return !tasks.empty(); });
-        NKikimrTxDataShard::TFlatSchemeTransaction tx;
-        UNIT_ASSERT(tx.ParseFromString(tasks.front()->Get()->GetTxBody()));
-        UNIT_ASSERT(tx.HasBackup());
-        UNIT_ASSERT(!tx.GetBackup().HasFSSettings());
-        tasks.Stop().Unblock();
-        env.TestWaitNotification(runtime, backupTxId);
+        runtime.WaitFor("late backup rejection", [&] { return !results.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(results.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusPreconditionFailed);
+        results.Stop().Unblock();
         if (Forget) {
             drops.Stop().Unblock();
             env.TestWaitNotification(runtime, 101);

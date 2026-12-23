@@ -1646,22 +1646,16 @@ private:
         NIceDb::TNiceDb db(txc.DB);
 
         if (exportInfo->IsFinished() || exportInfo->IsDropping() || exportInfo->IsAutoDropping()) {
-            // Cancel and Forget may precede the reply to a backup proposal. Its
-            // transaction must not upload data or be mistaken for a table drop.
-            if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
-                const TOperationId opId(txId, FirstSubTxId);
-                if (auto* tx = Self->FindTx(opId); tx && tx->TxType == TTxState::TxBackup) {
-                    tx->Cancel = true;
-                    Self->PersistCancelTx(db, opId, *tx);
-                    Self->TxIdToExport.erase(txId);
-                    return;
-                }
-            }
-
             const auto expected = itemIdx < exportInfo->Items.size()
                 ? exportInfo->Items.at(itemIdx).WaitTxId : exportInfo->WaitTxId;
             if (exportInfo->IsFinished() || txId != expected) {
-                Self->TxIdToExport.erase(txId);
+                if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
+                    // Keep the route until completion: an already accepted
+                    // backup needs it to observe cancellation in PrepareExportBackup.
+                    SubscribeTx(txId);
+                } else {
+                    Self->TxIdToExport.erase(txId);
+                }
                 return;
             }
         }

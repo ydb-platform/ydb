@@ -68,6 +68,10 @@ protected:
     virtual void DoSerializeToProto(NKikimrSchemeOp::TOlapIndexDescription& proto) const = 0;
     virtual TConclusionStatus DoCheckModificationCompatibility(const IIndexMeta& newMeta) const = 0;
 
+    virtual TConclusionStatus DoCheckReuseCompatibility(const IIndexMeta& /*newMeta*/) const {
+        return TConclusionStatus::Success();
+    }
+
     virtual NJson::TJsonValue DoSerializeDataToJson(const TString& /*data*/, const TIndexInfo& /*indexInfo*/) const {
         return "NO_IMPLEMENTED";
     }
@@ -123,6 +127,13 @@ public:
                 "new meta have to be same index class (" + GetClassName() + "), but new class name: " + newMeta->GetClassName());
         }
         return DoCheckModificationCompatibility(*newMeta);
+    }
+
+    TConclusionStatus CheckReuseCompatibility(const std::shared_ptr<IIndexMeta>& newMeta) const {
+        if (auto conclusion = CheckModificationCompatibility(newMeta); conclusion.IsFail()) {
+            return conclusion;
+        }
+        return DoCheckReuseCompatibility(*newMeta);
     }
 
     virtual ~IIndexMeta() = default;

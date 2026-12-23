@@ -887,7 +887,6 @@ PEERDIR(
     ydb/library/persqueue/topic_parser
     ydb/library/protobuf_printer
     ydb/library/yaml_config
-    ydb/library/ycloud/api
     ydb/public/api/grpc
     ydb/public/api/protos
     ydb/public/lib/deprecated/kicli

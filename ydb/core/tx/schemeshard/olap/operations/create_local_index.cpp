@@ -272,8 +272,7 @@ ISubOperation::TPtr CreateNewColumnTableLocalIndex(TOperationId id, TTxState::ET
 namespace NKikimr::NSchemeShard::NOlap {
 
 ISubOperation::TPtr CreateLocalIndexSchemeObject(
-    TOperationId id, const TString& tablePath, NKikimrSchemeOp::TIndexCreationConfig config)
-{
+    TOperationId id, const TString& tablePath, NKikimrSchemeOp::TIndexCreationConfig config) {
     auto tx = TransactionTemplate(tablePath, NKikimrSchemeOp::ESchemeOpCreateTableIndex);
     tx.SetInternal(true);
     *tx.MutableCreateTableIndex() = std::move(config);

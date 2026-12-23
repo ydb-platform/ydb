@@ -14,16 +14,16 @@ namespace NKikimr::NSchemeShard {
 class TSchemeShard;
 
 struct TLocalIndexMigrationItem {
-    struct TColumnIndex {
+    struct TColumnTableIndex {
         TPathId TablePathId;
         ui32 Id;
         TString Name;
     };
 
     TString WorkingDir;
-    // TColumnIndex identifies an existing ColumnShard index for registration via a local event.
+    // TColumnTableIndex identifies an existing ColumnShard index for registration via a local event.
     // TIndexCreationConfig describes the scheme object to register for an existing DataShard index via ESchemeOpAlterTable.
-    std::variant<TColumnIndex, NKikimrSchemeOp::TIndexCreationConfig> Index;
+    std::variant<TColumnTableIndex, NKikimrSchemeOp::TIndexCreationConfig> Index;
     TBackoff Backoff{10};
 
     const TString& GetIndexName() const;

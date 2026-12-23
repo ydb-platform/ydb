@@ -251,7 +251,7 @@ void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
             );
             items.emplace_back(TLocalIndexMigrationItem{
                 .WorkingDir = workingDir,
-                .Index = TLocalIndexMigrationItem::TColumnIndex{tablePathId, indexProto.GetId(), indexName},
+                .Index = TLocalIndexMigrationItem::TColumnTableIndex{tablePathId, indexProto.GetId(), indexName},
             });
         }
     }

@@ -11,7 +11,7 @@
 namespace NKikimr::NSchemeShard {
 
 const TString& TLocalIndexMigrationItem::GetIndexName() const {
-    if (const auto* columnIndex = std::get_if<TColumnIndex>(&Index)) {
+    if (const auto* columnIndex = std::get_if<TColumnTableIndex>(&Index)) {
         return columnIndex->Name;
     }
     return std::get<NKikimrSchemeOp::TIndexCreationConfig>(Index).GetName();
@@ -143,7 +143,7 @@ private:
         TString parentDir = JoinPath(pathParts);
 
         THolder<IEventBase> request;
-        if (const auto* columnIndex = std::get_if<TLocalIndexMigrationItem::TColumnIndex>(&item.Index)) {
+        if (const auto* columnIndex = std::get_if<TLocalIndexMigrationItem::TColumnTableIndex>(&item.Index)) {
             request.Reset(new TEvPrivate::TEvRegisterColumnTableLocalIndex(
                 txId, columnIndex->TablePathId, columnIndex->Id, std::move(parentDir), std::move(tableName)));
         } else {

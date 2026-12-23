@@ -24,6 +24,8 @@ namespace NKikimr::NOlap {
 
 namespace {
 
+// Legacy broken schemas may retain single-column indexes on dropped columns.
+// Retain the metadata to locate stored chunks and skip index construction and reuse for such indexes.
 bool HasIndexColumn(const TIndexInfo& schema, const NIndexes::IIndexMeta& index) {
     const auto columnId = index.GetSingleColumnId();
     return !columnId || schema.HasColumnId(*columnId);
@@ -593,6 +595,7 @@ NKikimr::TConclusionStatus TIndexInfo::AppendIndex(const THashMap<ui32, std::vec
 }
 
 std::shared_ptr<NIndexes::NMinMax::TIndexMeta> TIndexInfo::GetIndexMetaMinMax(const ui32 columnId) const {
+    // Legacy min/max chunks cannot be decoded if their column is missing from the schema.
     if (!HasColumnId(columnId)) {
         return nullptr;
     }
@@ -849,6 +852,7 @@ ui32 TIndexInfo::GetColumnIndexVerified(const ui32 id) const {
 std::vector<std::shared_ptr<NIndexes::TSkipIndex>> TIndexInfo::FindSkipIndexes(
     const NIndexes::NRequest::TOriginalDataAddress& originalDataAddress, const NArrow::NSSA::TIndexCheckOperation& op) const {
     std::vector<std::shared_ptr<NIndexes::TSkipIndex>> result;
+    // Legacy indexes on dropped columns cannot be used to prune rows.
     if (!HasColumnId(originalDataAddress.GetColumnId())) {
         return result;
     }

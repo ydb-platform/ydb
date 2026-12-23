@@ -625,10 +625,10 @@ namespace NKikimr {
                         LocRecCtx->PDiskCtx->Dsk->AppendBlockSize,
                         AppData(ctx)->FeatureFlags.GetEnableCollectByCompleteDeletionBlock());
 
-                // Read-only disks cannot fetch a missing Keep. Keep their soft barriers
-                // suspended until a writable restart can complete synchronization.
-                hullCtx->WaitForMetadataOnStartup = (Config->BaseInfo.ReadOnly || (Config->RunSyncer && Config->RunRepl))
-                    && !Config->BaseInfo.DonorMode
+                // Donors and read-only disks cannot fetch a missing Keep. Leave soft
+                // barriers suspended for as long as they serve in either mode.
+                hullCtx->WaitForMetadataOnStartup = (Config->BaseInfo.DonorMode || Config->BaseInfo.ReadOnly
+                        || (Config->RunSyncer && Config->RunRepl))
                     && LocRecCtx->VCtx->Top->GType.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
                     && LocRecCtx->VCtx->Top->GetTotalFailRealmsNum() == 3;
 

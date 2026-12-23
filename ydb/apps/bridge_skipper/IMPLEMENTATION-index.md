@@ -70,7 +70,7 @@ callbacks never access an actor object.
 
 1. **Inventory.** Configured single-node endpoints bootstrap discovery. Every
    five seconds one verified current endpoint supplies ConfigService/FetchConfig
-   (raw MainConfig and optional StorageConfig) and database-scoped Discovery/ListEndpoints.
+   (raw MainConfig) and database-scoped Discovery/ListEndpoints.
    Learned health addresses are limited to `health_endpoints_per_pile` per pile;
    one additional client may probe and retain a working Config/Discovery port.
    The complete advertisement cache and total endpoint count stay capped at

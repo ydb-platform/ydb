@@ -1,0 +1,5 @@
+SELECT
+    ListSort(items) AS value
+FROM
+    Input
+;

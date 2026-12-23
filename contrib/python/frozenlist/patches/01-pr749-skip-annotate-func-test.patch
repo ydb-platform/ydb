@@ -1,0 +1,13 @@
+https://github.com/aio-libs/frozenlist/pull/749
+
+--- contrib/python/frozenlist/tests/test_frozenlist.py
++++ contrib/python/frozenlist/tests/test_frozenlist.py
+@@ -14,6 +14,8 @@
+ 
+     SKIP_METHODS = {
+         "__abstractmethods__",
++        "__annotate_func__",
++        "__annotations_cache__",
+         "__slots__",
+         "__static_attributes__",
+         "__firstlineno__",

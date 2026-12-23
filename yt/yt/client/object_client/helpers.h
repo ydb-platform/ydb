@@ -12,6 +12,8 @@
 
 #include <yt/yt/core/rpc/public.h>
 
+#include <yt/yt/core/yson/public.h>
+
 namespace NYT::NObjectClient {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -214,6 +216,10 @@ bool IsGlobalCellId(TCellId cellId);
 
 bool operator==(const TVersionedObjectId& lhs, const TVersionedObjectId& rhs);
 bool operator<(const TVersionedObjectId& lhs, const TVersionedObjectId& rhs);
+
+void Serialize(
+    const TVersionedObjectId& id,
+    NYson::IYsonConsumer* consumer);
 
 void FormatValue(TStringBuilderBase* builder, const TVersionedObjectId& id, TStringBuf spec);
 

@@ -13,7 +13,11 @@ inline TString& TruncatedIssue(TString& issue) {
     static constexpr TStringBuf ellipsis = "...";
 
     if (issue.size() > sizeLimit) {
-        issue.resize(sizeLimit - ellipsis.size());
+        auto len = sizeLimit - ellipsis.size();
+        while (len && (static_cast<ui8>(issue[len]) & 0xC0) == 0x80) { // keep UTF-8 characters whole
+            --len;
+        }
+        issue.resize(len);
         issue.append(ellipsis);
     }
 

@@ -6,6 +6,7 @@
 #include <ydb/core/formats/arrow/splitter/simple.h>
 
 #include <ydb/library/formats/arrow/simple_arrays_cache.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor {
 
@@ -32,18 +33,18 @@ void TTrivialArray::Reallocate() {
 
 std::shared_ptr<arrow::Array> TTrivialArray::BuildArrayFromOptionalScalar(
     const std::shared_ptr<arrow::Scalar>& scalar, const std::shared_ptr<arrow::DataType>& typePtr) {
-    YDB_LOG_VERIFY(!!typePtr);
+    YDB_LOG_VERIFY_OR_THROW(!!typePtr);
     if (scalar) {
-        YDB_LOG_VERIFY(scalar->type->id() == typePtr->id());
+        YDB_LOG_VERIFY_OR_THROW(scalar->type->id() == typePtr->id());
         return BuildArrayFromScalar(scalar);
     } else {
-        return TStatusValidator::GetValid(arrow::MakeArrayOfNull(typePtr, 1));
+        return TStatusValidator::GetValidOrThrow(arrow::MakeArrayOfNull(typePtr, 1));
     }
 }
 
 std::optional<bool> TTrivialArray::DoCheckOneValueAccessor(std::shared_ptr<arrow::Scalar>& value) const {
     if (Array->length() == 1) {
-        value = TStatusValidator::GetValid(Array->GetScalar(0));
+        value = TStatusValidator::GetValidOrThrow(Array->GetScalar(0));
         return true;
     }
     return {};
@@ -79,7 +80,7 @@ IChunkedArray::TLocalDataAddress TTrivialChunkedArray::DoGetLocalData(
     std::optional<IChunkedArray::TLocalDataAddress> result;
     TChunkAccessor accessor(Array, result);
     SelectChunk(chunkCurrent, position, accessor);
-    YDB_LOG_VERIFY(result);
+    YDB_LOG_VERIFY_OR_THROW(result);
     return *result;
 }
 

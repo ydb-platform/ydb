@@ -26,7 +26,7 @@ namespace NKikimr::NBlobDepot {
             S3RouterGeneration = BlobDepotGeneration;
             S3WrapperId = {};
             Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()),
-                new NStorage::TEvNodeWardenAcquireBlobDepotS3Router(TabletId, S3RouterGeneration, *S3BackendSettings),
+                NActors::NewEvent<NStorage::TEvNodeWardenAcquireBlobDepotS3Router>(TabletId, S3RouterGeneration, *S3BackendSettings),
                 0, ConnectionInstance);
             S3BasePath = MakeS3BasePath(settings, name);
         }
@@ -49,7 +49,7 @@ namespace NKikimr::NBlobDepot {
         const ES3Operation Operation;
 
         void Finish(TAutoPtr<IEventHandle> ev) {
-            Send(AgentId, new TEvS3Result(Operation, std::unique_ptr<IEventHandle>(ev.Release())), 0, RequestId);
+            Send(AgentId, NActors::NewEvent<TEvS3Result>(Operation, std::unique_ptr<IEventHandle>(ev.Release())), 0, RequestId);
             PassAway();
         }
 

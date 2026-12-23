@@ -426,6 +426,7 @@ void TLongTxServiceActor::Handle(TEvLongTxService::TEvAcquireReadSnapshot::TPtr&
         req.Sender = ev->Sender;
         req.Cookie = ev->Cookie;
         req.TableIds = std::move(msg->TableIds);
+        req.SessionId = std::move(msg->SessionId);
         req.Orbit = std::move(msg->Orbit);
     }
 
@@ -467,7 +468,7 @@ void TLongTxServiceActor::RegisterRequestedSnapshot(
     }
 
     NKqp::TSnapshotHandle handle;
-    TLocalSnapshotInfo info(snapshot, ev->Sender, std::move(msg->TableIds));
+    TLocalSnapshotInfo info(snapshot, ev->Sender, std::move(msg->TableIds), std::move(msg->SessionId));
     handle = NKqp::TSnapshotHandle(info.AliveFlag);
     if (!LocalSnapshotsStorage->Insert(std::move(info))) {
         Send(ev->Sender, new TEvLongTxService::TEvAcquireReadSnapshotResult(Ydb::StatusIds::BAD_REQUEST,
@@ -583,7 +584,7 @@ void TLongTxServiceActor::Handle(TEvPrivate::TEvAcquireSnapshotFinished::TPtr& e
         for (auto& userReq : req->UserRequests) {
             NKqp::TSnapshotHandle snapshotHandle;
             if (snapshotsLockingEnabled) {
-                TLocalSnapshotInfo snapshotInfo(msg->Snapshot, userReq.Sender, std::move(userReq.TableIds));
+                TLocalSnapshotInfo snapshotInfo(msg->Snapshot, userReq.Sender, std::move(userReq.TableIds), std::move(userReq.SessionId));
                 snapshotHandle = NKqp::TSnapshotHandle(snapshotInfo.AliveFlag);
                 if (!LocalSnapshotsStorage->Insert(std::move(snapshotInfo))) {
                     LWTRACK(AcquireReadSnapshotFailure, userReq.Orbit, int(Ydb::StatusIds::BAD_REQUEST));

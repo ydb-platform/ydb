@@ -22,11 +22,11 @@ namespace NKikimr::NStorage {
             ev->Record.SetBridgeCapable(static_cast<bool>(Cfg->BridgeConfig));
             ev->Record.SetPileListChangeCapable(true);
             ev->Record.SetBridgeFeatureLevel(BridgeFeatureLevel);
-            TActivationContext::Send(new IEventHandle(MakeBlobStorageNodeWardenID(ConnectedToStaticNode), SelfId(),
+            TActivationContext::Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(ConnectedToStaticNode), SelfId(),
                 ev.release(), IEventHandle::FlagSubscribeOnSession, ++StaticNodeSubscriptionCookie));
         } else if (timestamp != TMonotonic::Max()) {
             if (!ReconnectScheduled) {
-                TActivationContext::Schedule(timestamp, new IEventHandle(TEvPrivate::EvReconnect, 0, SelfId(), {}, nullptr, 0));
+                TActivationContext::Schedule(timestamp, IEventHandle::Create(TEvPrivate::EvReconnect, 0, SelfId(), {}, nullptr, 0));
                 ReconnectScheduled = true;
             }
         }
@@ -64,7 +64,7 @@ namespace NKikimr::NStorage {
             ApplyStorageConfig(record.GetConfig());
         }
         if (record.GetNoQuorum()) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, StaticNodeSessionId, SelfId(),
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, StaticNodeSessionId, SelfId(),
                 nullptr, 0));
             ConnectedToStaticNode = 0;
             StaticNodeSessionId = {};
@@ -137,8 +137,15 @@ namespace NKikimr::NStorage {
         auto ev = std::make_unique<TEvNodeWardenDynamicConfigPush>();
         auto& record = ev->Record;
         const auto& config = SelfManagementEnabled ? StorageConfig : BaseConfig;
-        if (!PartOfNodeQuorum()) { // this configuration is not reliable, don't push anything
-            ev->Record.SetNoQuorum(true);
+        if (!PartOfNodeQuorum()) {
+            record.SetNoQuorum(true);
+            // A disconnected pile cannot regain quorum on its own. Its dynamic nodes still need to stop serving.
+            // A retry on the same session follows receipt of NoQuorum, so send the config only once per session.
+            if (SelfManagementEnabled && IsBridged() && BridgeInfo->SelfNodePile->State == NKikimrBridge::TClusterState::DISCONNECTED
+                    && bridgeFeatureLevel >= GetRequiredBridgeFeatureLevel(*config)
+                    && std::exchange(DisconnectConfigSessions[actorId.NodeId()], sessionId) != sessionId) {
+                record.MutableConfig()->CopyFrom(*config);
+            }
         } else if (!StorageConfig) {
             // no storage configuration -- no nothing
         } else if (const ui32 required = GetRequiredBridgeFeatureLevel(*config); bridgeFeatureLevel < required) {
@@ -157,9 +164,9 @@ namespace NKikimr::NStorage {
                 AddCacheUpdate(record.MutableCacheUpdate(), it, true);
             }
         }
-        auto handle = std::make_unique<IEventHandle>(actorId, SelfId(), ev.release());
+        auto handle = IEventHandle::CreateUnique(actorId, SelfId(), ev.release());
         handle->Rewrite(TEvInterconnect::EvForward, sessionId);
-        TActivationContext::Send(handle.release());
+        TActivationContext::Send(std::move(handle));
     }
 
 } // NKikimr::NStorage

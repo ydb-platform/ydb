@@ -6,6 +6,14 @@
 #include <ydb/public/api/grpc/ydb_config_v1.grpc.pb.h>
 
 namespace NYdb::inline Dev::NConfig {
+namespace {
+
+TStatus DedicatedStorageError() {
+    return TStatus(EStatus::BAD_REQUEST, {NIssue::TIssue(
+        "Dedicated storage configuration is no longer supported. Use a single config.yaml.")});
+}
+
+} // namespace
 
 class TConfigClient::TImpl : public TClientImplCommon<TConfigClient::TImpl> {
 public:
@@ -26,46 +34,6 @@ public:
             TRpcRequestSettings::Make(settings));
     }
 
-    TAsyncStatus ReplaceConfig(const std::string& mainConfig, const std::string& storageConfig, const TReplaceConfigSettings& settings = {}) {
-        auto request = MakeOperationRequest<Ydb::Config::ReplaceConfigRequest>(settings);
-        auto& replace = *request.mutable_replace_with_dedicated_storage_section();
-        replace.set_main_config(mainConfig);
-        replace.set_storage_config(storageConfig);
-
-        ApplyReplaceSettings(request, settings);
-
-        return RunSimple<Ydb::Config::V1::ConfigService, Ydb::Config::ReplaceConfigRequest, Ydb::Config::ReplaceConfigResponse>(
-            std::move(request),
-            &Ydb::Config::V1::ConfigService::Stub::AsyncReplaceConfig,
-            TRpcRequestSettings::Make(settings));
-    }
-
-    TAsyncStatus ReplaceConfigDisableDedicatedStorageSection(const std::string& mainConfig, const TReplaceConfigSettings& settings = {}) {
-        auto request = MakeOperationRequest<Ydb::Config::ReplaceConfigRequest>(settings);
-        request.set_replace_disable_dedicated_storage_section(mainConfig);
-
-        ApplyReplaceSettings(request, settings);
-
-        return RunSimple<Ydb::Config::V1::ConfigService, Ydb::Config::ReplaceConfigRequest, Ydb::Config::ReplaceConfigResponse>(
-            std::move(request),
-            &Ydb::Config::V1::ConfigService::Stub::AsyncReplaceConfig,
-            TRpcRequestSettings::Make(settings));
-    }
-
-    TAsyncStatus ReplaceConfigEnableDedicatedStorageSection(const std::string& mainConfig, const std::string& storageConfig, const TReplaceConfigSettings& settings = {}) {
-        auto request = MakeOperationRequest<Ydb::Config::ReplaceConfigRequest>(settings);
-        auto& replace = *request.mutable_replace_enable_dedicated_storage_section();
-        replace.set_main_config(mainConfig);
-        replace.set_storage_config(storageConfig);
-
-        ApplyReplaceSettings(request, settings);
-
-        return RunSimple<Ydb::Config::V1::ConfigService, Ydb::Config::ReplaceConfigRequest, Ydb::Config::ReplaceConfigResponse>(
-            std::move(request),
-            &Ydb::Config::V1::ConfigService::Stub::AsyncReplaceConfig,
-            TRpcRequestSettings::Make(settings));
-    }
-
     TAsyncFetchConfigResult FetchAllConfigs(const std::vector<std::string>& requestor_host_options,
             std::int32_t requestor_port, bool seed_node_fetch, const TFetchAllConfigsSettings& settings = {}) {
         auto request = MakeOperationRequest<Ydb::Config::FetchConfigRequest>(settings);
@@ -76,12 +44,8 @@ public:
                 break;
 
             case EFetchAllConfigsTransform::DETACH_STORAGE_CONFIG_SECTION:
-                all->mutable_detach_storage_config_section();
-                break;
-
             case EFetchAllConfigsTransform::ATTACH_STORAGE_CONFIG_SECTION:
-                all->mutable_attach_storage_config_section();
-                break;
+                return NThreading::MakeFuture(TFetchConfigResult(DedicatedStorageError(), {}, false));
 
             case EFetchAllConfigsTransform::ADD_BLOB_STORAGE_AND_DOMAINS_CONFIG:
                 all->mutable_add_blob_storage_and_domains_config();
@@ -118,11 +82,13 @@ public:
                             };
                             break;
                         case Ydb::Config::ConfigIdentity::TypeCase::kStorage:
-                            identity = TStorageConfigIdentity {
-                                .Version = entry.identity().version(),
-                                .Cluster = entry.identity().cluster(),
-                            };
-                            break;
+                            if (status.Ok()) {
+                                status.Status = EStatus::PRECONDITION_FAILED;
+                                status.Issues.AddIssue(NIssue::TIssue(
+                                    "The cluster uses a separate storage.yaml. Automatic migration to a single config.yaml is not supported."));
+                            }
+                            promise.SetValue(TFetchConfigResult(TStatus(std::move(status)), {}, result.transient()));
+                            return;
                         case Ydb::Config::ConfigIdentity::TypeCase::kDatabase:
                             identity = TDatabaseConfigIdentity {
                                 .Version = entry.identity().version(),
@@ -188,26 +154,26 @@ TAsyncStatus TConfigClient::ReplaceConfig(
 }
 
 TAsyncStatus TConfigClient::ReplaceConfig(
-    const std::string& mainConfig,
-    const std::string& storageConfig,
-    const TReplaceConfigSettings& settings)
+    const std::string&,
+    const std::string&,
+    const TReplaceConfigSettings&)
 {
-    return Impl_->ReplaceConfig(mainConfig, storageConfig, settings);
+    return NThreading::MakeFuture(DedicatedStorageError());
 }
 
 TAsyncStatus TConfigClient::ReplaceConfigDisableDedicatedStorageSection(
-    const std::string& mainConfig,
-    const TReplaceConfigSettings& settings)
+    const std::string&,
+    const TReplaceConfigSettings&)
 {
-    return Impl_->ReplaceConfigDisableDedicatedStorageSection(mainConfig, settings);
+    return NThreading::MakeFuture(DedicatedStorageError());
 }
 
 TAsyncStatus TConfigClient::ReplaceConfigEnableDedicatedStorageSection(
-    const std::string& mainConfig,
-    const std::string& storageConfig,
-    const TReplaceConfigSettings& settings)
+    const std::string&,
+    const std::string&,
+    const TReplaceConfigSettings&)
 {
-    return Impl_->ReplaceConfigEnableDedicatedStorageSection(mainConfig, storageConfig, settings);
+    return NThreading::MakeFuture(DedicatedStorageError());
 }
 
 TAsyncFetchConfigResult TConfigClient::FetchAllConfigs(const TFetchAllConfigsSettings& settings) {

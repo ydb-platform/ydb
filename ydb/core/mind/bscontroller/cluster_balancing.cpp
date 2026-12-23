@@ -16,6 +16,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <set>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -57,6 +58,8 @@ namespace NKikimr::NBsController {
                 return std::tie(left.BoxId, left.StoragePoolId) < std::tie(right.BoxId, right.StoragePoolId);
             }
         };
+
+        std::set<std::tuple<ui64, ui64, TString>> InvalidFilters;
 
         struct TStorageInfo {
             std::unordered_set<TGroupId> MovableGroups;
@@ -129,13 +132,27 @@ namespace NKikimr::NBsController {
             }
 
             std::unordered_map<ui64, std::vector<std::pair<ui64, TStoragePool::TPlacementFilters>>> storagePoolsByBox;
+            decltype(InvalidFilters) invalidFilters;
             for (const auto& pool : storagePoolsStatus.GetStoragePool()) {
                 if (!pool.HasBoxId()) {
                     continue;
                 }
-                storagePoolsByBox[pool.GetBoxId()].emplace_back(pool.GetStoragePoolId(), TStoragePool::GetPlacementFilters(pool));
+                const auto onError = [&](const NKikimrBlobStorage::TPDiskFilter& filter, const yexception& ex) {
+                    const auto key = std::make_tuple(pool.GetBoxId(), pool.GetStoragePoolId(), filter.SerializeAsString());
+                    if (invalidFilters.insert(key).second && !InvalidFilters.contains(key)) {
+                        YDB_LOG_WARN("Skipping invalid PDisk filter in cluster balancing",
+                            {"marker", "BSCB18"},
+                            {"BoxId", pool.GetBoxId()},
+                            {"StoragePoolId", pool.GetStoragePoolId()},
+                            {"error", ex.what()});
+                    }
+                };
+                storagePoolsByBox[pool.GetBoxId()].emplace_back(pool.GetStoragePoolId(), TStoragePool::GetPlacementFilters(pool, onError));
             }
 
+            InvalidFilters = std::move(invalidFilters);
+
+            const TNodeLocation emptyLocation;
             for (const auto& pdisk : config.GetPDisk()) {
                 const auto poolsIt = storagePoolsByBox.find(pdisk.GetBoxId());
                 if (poolsIt == storagePoolsByBox.end()) {
@@ -150,7 +167,8 @@ namespace NKikimr::NBsController {
 
                 const TPDiskUsage& usage = usageIt->second;
 
-                const TNodeLocation& location = nodeLocations[pdisk.GetNodeId()];
+                const auto nodeIt = nodeLocations.find(pdisk.GetNodeId());
+                const auto& location = nodeIt != nodeLocations.end() ? nodeIt->second : emptyLocation;
                 const TMaybe<bool> sharedWithOs = GetOptionalBool(pdisk.GetSharedWithOs());
                 const TMaybe<bool> readCentric = GetOptionalBool(pdisk.GetReadCentric());
                 for (const auto& [poolId, filters] : poolsIt->second) {

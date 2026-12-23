@@ -1,0 +1,6 @@
+SELECT
+    IF(index % 2 == 0, Just(AsTuple(index)), Nothing(Tuple<Int64>?)) AS left_value,
+    AsTuple(index + 1L) AS right_value
+FROM
+    Input
+;

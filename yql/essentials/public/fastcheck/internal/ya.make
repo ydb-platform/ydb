@@ -44,8 +44,4 @@ PEERDIR(
     yql/essentials/sql/v1/translation
 )
 
-RESOURCE(
-    yql/essentials/data/language/udfs_basic.json udfs_basic.json
-)
-
 END()

@@ -36,6 +36,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 
 #include <boost/container_hash/hash_fwd.hpp>
 #include <util/generic/size_literals.h>
@@ -196,6 +197,7 @@ protected:
 
     bool WriteToTableShadow = false;
     std::optional<TColumnBuildTarget> ColumnBuild;
+    NKikimrTxDataShard::TIndexBuildUploadFence IndexBuildUploadFence;
     bool AllowWriteToPrivateTable = false;
     bool AllowWriteToIndexImplTable = false;
     bool DisableChangeCollection = false;
@@ -524,11 +526,6 @@ private:
 
             const Ydb::Type& typeInProto = (*reqColumns)[pos].second;
             if (disablePgCompatibility && (typeInProto.has_pg_type() || ci.PType.GetTypeId() == NScheme::NTypeIds::Pg)) {
-                TString errorMessage;
-                if (!CheckAccess(errorMessage)) {
-                    errorStatus = Ydb::StatusIds::UNAUTHORIZED;
-                    return TConclusionStatus::Fail(errorMessage);
-                }
                 errorStatus = Ydb::StatusIds::BAD_REQUEST;
                 return TConclusionStatus::Fail(TStringBuilder() << "PostgreSQL compatibility is disabled for column '" << name << "'");
             }
@@ -802,13 +799,14 @@ private:
             return ReplyWithError(entry.Status, ctx);
         }
 
-        if (WorkloadManager.IsAdmitted()) {
-            // Admission resumed. The prepared upload schema belongs to the original table version.
-            if (entry.TableId != ResolveNamesResult->ResultSet.front().TableId) {
-                return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, "Table changed during workload manager admission", ctx);
-            }
-            ResolveNamesResult.reset(ev->Get()->Request.Release());
-            return ContinueAfterResolve(ctx);
+        if (IndexBuildUploadFence.HasTargetTableId() &&
+                entry.TableId.PathId != TPathId::FromProto(IndexBuildUploadFence.GetTargetTableId())) {
+            return ReplyWithError(Ydb::StatusIds::PRECONDITION_FAILED, "Index build upload destination table changed", ctx);
+        }
+
+        // Admission resumed. The prepared upload schema belongs to the original table version.
+        if (WorkloadManager.IsAdmitted() && entry.TableId != ResolveNamesResult->ResultSet.front().TableId) {
+            return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, "Table changed during workload manager admission", ctx);
         }
 
         TableKind = entry.Kind;
@@ -830,9 +828,15 @@ private:
                 ctx);
         }
 
-        ResolveNamesResult.reset(ev->Get()->Request.Release());
-
         TString errorMessage;
+        ResolveNamesResult.reset(ev->Get()->Request.Release());
+        if (!CheckAccess(errorMessage)) {
+            return ReplyWithError(Ydb::StatusIds::UNAUTHORIZED, errorMessage, ctx);
+        }
+        if (WorkloadManager.IsAdmitted()) {
+            return ContinueAfterResolve(ctx);
+        }
+
         if (!ValidateTable(errorMessage)) {
             return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, errorMessage, ctx);
         }
@@ -850,7 +854,6 @@ private:
             .Database = GetDatabase(),
             .Domain = entry.DomainInfo.Get(),
             .GetBulkUpsertContext = [this] { return GetBulkUpsertContext(); },
-            .CheckAccess = [this](TString& error) { return CheckAccess(error); },
             .Span = Span,
         });
         if (error) {
@@ -984,10 +987,6 @@ private:
 
     void WriteToColumnTable(const NActors::TActorContext& ctx) {
         UploadCountersGuard.OnWritingStarted();
-        TString accessCheckError;
-        if (!CheckAccess(accessCheckError)) {
-            return ReplyWithError(Ydb::StatusIds::UNAUTHORIZED, accessCheckError, ctx);
-        }
         if (IsIndexImplTable && !AllowWriteToIndexImplTable) {
             return ReplyWithError(
                 Ydb::StatusIds::BAD_REQUEST,
@@ -1260,15 +1259,18 @@ private:
             return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, "unknown table", ctx);
         }
 
-        TString accessCheckError;
-        if (!CheckAccess(accessCheckError)) {
-            return ReplyWithError(Ydb::StatusIds::UNAUTHORIZED, accessCheckError, ctx);
-        }
         if (IsIndexImplTable && !AllowWriteToIndexImplTable) {
             return ReplyWithError(
                 Ydb::StatusIds::BAD_REQUEST,
                 "Writing to index implementation tables is not allowed.",
                 ctx);
+        }
+
+        const auto& partitions = GetKeyRange()->GetPartitions();
+        if (ColumnBuild && ColumnBuild->SourceTabletId &&
+            (partitions.size() != 1 || partitions.front().ShardId != ColumnBuild->SourceTabletId))
+        {
+            return ReplyWithError(Ydb::StatusIds::UNAVAILABLE, "Generated-column build source partition changed", ctx);
         }
 
         auto getShardsString = [] (const TVector<TKeyDesc::TPartitionInfo>& partitions) {
@@ -1287,6 +1289,12 @@ private:
         MakeShardRequests(ctx);
     }
 
+    static void AddUploadRow(NKikimrTxDataShard::TEvUploadRowsRequest& record, const TSerializedCellVec& key, const TString& value) {
+        auto* row = record.HasFencedRows() ? record.MutableFencedRows()->AddRows() : record.AddRows();
+        row->SetKeyColumns(key.GetBuffer());
+        row->SetValueColumns(value);
+    }
+
     void RetryShardRequest(ui64 shardId, TShardUploadRetryState* state, const TActorContext& ctx) {
         Y_ABORT_UNLESS(ShardRepliesLeft.contains(shardId));
 
@@ -1296,9 +1304,7 @@ private:
             UserCtx->SerializeToEvent(ev->Record);
         }
         for (const auto& pr : state->Rows) {
-            auto* row = ev->Record.AddRows();
-            row->SetKeyColumns(pr.first.GetBuffer());
-            row->SetValueColumns(pr.second);
+            AddUploadRow(ev->Record, pr.first, pr.second);
         }
 
         // Mark our request as supporting overload subscriptions
@@ -1371,6 +1377,9 @@ private:
                     ev->Record.SetDisableChangeCollection(true);
                 }
                 WorkloadManager.ApplyToShardRequest(ev->Record);
+                if (IndexBuildUploadFence.HasGeneration()) {
+                    ev->Record.MutableFencedRows()->MutableFence()->CopyFrom(IndexBuildUploadFence);
+                }
                 // Copy protobuf settings without rows
                 retryState->Headers = ev->Record;
             }
@@ -1378,9 +1387,7 @@ private:
             auto keyColumns = keyValue.first;
             auto valueColumns = keyValue.second;
 
-            auto* row = ev->Record.AddRows();
-            row->SetKeyColumns(keyColumns.GetBuffer());
-            row->SetValueColumns(valueColumns);
+            AddUploadRow(ev->Record, keyColumns, valueColumns);
 
             // We expect to keep a reference to existing key and value data here
             uploadRetryStates[shardIdx]->Rows.emplace_back(std::move(keyColumns), std::move(valueColumns));
@@ -1475,6 +1482,11 @@ private:
             {"error", shardResponse.GetErrorDescription()});
 
         if (shardResponse.GetStatus() == NKikimrTxDataShard::TError::OK) {
+            if (IndexBuildUploadFence.HasGeneration() && !shardResponse.GetFencedRowsApplied()) {
+                return ReplyWithError(
+                    TUploadStatus(Ydb::StatusIds::UNAVAILABLE, "Destination DataShard does not support fenced index uploads"),
+                    ctx, NYql::TIssuesIds::KIKIMR_UNSUPPORTED);
+            }
             ShardUploadRetryStates.erase(shardId);
         } else {
             if (auto* state = ShardUploadRetryStates.FindPtr(shardId)) {
@@ -1596,12 +1608,13 @@ private:
         return ReplyWithError(TUploadStatus(code, errorMessage), ctx);
     }
 
-    void ReplyWithError(const TUploadStatus& status, const TActorContext& ctx) {
+    void ReplyWithError(const TUploadStatus& status, const TActorContext& ctx,
+                        NYql::TIssueCode issueCode = NYql::TIssuesIds::DEFAULT_ERROR) {
         YDB_LOG_VERIFY(status.GetCode() != Ydb::StatusIds::SUCCESS);
         YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Error",
             {"logPrefix", LogPrefix()},
             {"error", status.GetErrorMessage()});
-        RaiseIssue(NYql::TIssue(LogPrefix() << status.GetErrorMessage()));
+        RaiseIssue(NYql::TIssue(LogPrefix() << status.GetErrorMessage()).SetCode(issueCode, NYql::TSeverityIds::S_ERROR));
         ReplyWithResult(status, ctx);
     }
 

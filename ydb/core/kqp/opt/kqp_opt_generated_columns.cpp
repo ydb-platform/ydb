@@ -637,10 +637,9 @@ TBuildWriteInputResult ExtendInputRowsWithStoredGeneratedColumns(const TKiWriteT
 }
 
 TVector<TExprBase> BuildDefaultExpressionMembers(const TCoAtomList& defaultExprColumns,
-    const TKikimrTableDescription& table, TPositionHandle pos, TExprContext& ctx)
+    const TKikimrTableDescription& table, const TExprBase& depRow, TPositionHandle pos, TExprContext& ctx)
 {
     TVector<TExprBase> members;
-    auto emptyRow = Build<TCoAsStruct>(ctx, pos).Done();
     for (const auto& col : defaultExprColumns) {
         const auto* colMeta = table.Metadata->Columns.FindPtr(col.Value());
         YQL_ENSURE(colMeta && colMeta->IsDefaultFromExpression(), "Column " << col.Value() << " has no DEFAULT expression");
@@ -651,7 +650,7 @@ TVector<TExprBase> BuildDefaultExpressionMembers(const TCoAtomList& defaultExprC
                 .Name(col)
                 .Value<TExprApplier>()
                     .Apply(TCoLambda(*lambda))
-                    .With(0, emptyRow)
+                    .With(0, depRow)
                     .Build()
                 .Done());
     }

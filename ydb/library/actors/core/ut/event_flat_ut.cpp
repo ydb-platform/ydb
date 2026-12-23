@@ -637,14 +637,14 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
     Y_UNIT_TEST(InlineBytesAndInlineArrayFields) {
         THolder<TEvFlatInlineFields> ev(TEvFlatInlineFields::Make());
         ev->Marker() = 101;
-        ev->Blob().Append(TRope(TString("mini")));
+        ev->Blob().Append(TRope(TString("0123456789abcdef")));
 
         ui32 values[] = {4, 8, 15, 16};
         ev->Numbers().CopyFrom(values, std::size(values));
 
         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(ev->Marker()), 101);
-        UNIT_ASSERT_VALUES_EQUAL(ev->BlobSize(), 4u);
-        UNIT_ASSERT_VALUES_EQUAL(ev->Blob().Materialize(), "mini");
+        UNIT_ASSERT_VALUES_EQUAL(ev->BlobSize(), 16u);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Blob().Materialize(), "0123456789abcdef");
         UNIT_ASSERT_VALUES_EQUAL(ev->NumbersSize(), 4u);
         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(ev->Numbers()[0]), 4u);
         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(ev->Numbers()[3]), 16u);
@@ -658,8 +658,8 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
 
         TEvFlatInlineFields* loaded = handle->Get<TEvFlatInlineFields>();
         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(loaded->Marker()), 101);
-        UNIT_ASSERT_VALUES_EQUAL(loaded->BlobSize(), 4u);
-        UNIT_ASSERT_VALUES_EQUAL(loaded->Blob().Materialize(), "mini");
+        UNIT_ASSERT_VALUES_EQUAL(loaded->BlobSize(), 16u);
+        UNIT_ASSERT_VALUES_EQUAL(loaded->Blob().Materialize(), "0123456789abcdef");
         UNIT_ASSERT_VALUES_EQUAL(loaded->NumbersSize(), 4u);
         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(loaded->Numbers()[1]), 8u);
         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(loaded->Numbers()[2]), 15u);

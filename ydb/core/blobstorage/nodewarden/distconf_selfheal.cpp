@@ -27,7 +27,7 @@ namespace NKikimr::NStorage {
                     NTabletPipe::TClientRetryPolicy::WithRetries()));
             }
             NTabletPipe::SendData(SelfId(), CmsPipe, new TEvNodeConfigGetSelfHealState);
-            Schedule(Keeper->Cfg->SelfHealStateRequestTimeout, new TEvents::TEvWakeup);
+            Schedule(Keeper->Cfg->SelfHealStateRequestTimeout, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev) {
@@ -188,12 +188,12 @@ namespace NKikimr::NStorage {
         Committed = false;
         request->LocalStateStorageSelfHealStep = true;
         self.Send(MakeBlobStorageNodeWardenID(self.NodeId()), request.release(), 0, ++Cookie);
-        self.Schedule(Max(WaitForConfigStep, MinStepResponseTimeout), new TEvents::TEvWakeup(Cookie));
+        self.Schedule(Max(WaitForConfigStep, MinStepResponseTimeout), NActors::NewEvent<TEvents::TEvWakeup>(Cookie));
     }
 
     void TStateStorageSelfHealStep::OnCommit(const TActorIdentity& self) {
         Committed = true;
-        self.Schedule(WaitForConfigStep, new TEvents::TEvWakeup(++Cookie));
+        self.Schedule(WaitForConfigStep, NActors::NewEvent<TEvents::TEvWakeup>(++Cookie));
     }
 
     TStateStorageSelfhealActor::TStateStorageSelfhealActor(TActorId sender, ui64 cookie, TDuration waitForConfigStep
@@ -287,7 +287,7 @@ namespace NKikimr::NStorage {
         if (!errorReason.empty()) {
             record->SetErrorReason(errorReason);
         }
-        TActivationContext::Send(new IEventHandle(Sender, SelfId(), ev.release(), 0, Cookie));
+        TActivationContext::Send(IEventHandle::Create(Sender, SelfId(), ev.release(), 0, Cookie));
         PassAway();
     }
 
@@ -394,7 +394,7 @@ namespace NKikimr::NStorage {
         if (!errorReason.empty()) {
             record->SetErrorReason(errorReason);
         }
-        TActivationContext::Send(new IEventHandle(Sender, SelfId(), ev.release(), 0, Cookie));
+        TActivationContext::Send(IEventHandle::Create(Sender, SelfId(), ev.release(), 0, Cookie));
         PassAway();
     }
 

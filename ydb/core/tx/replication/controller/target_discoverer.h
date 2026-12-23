@@ -21,7 +21,12 @@ IActor* CreateTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId&
 TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(const TString& srcPath,
     const TString& dstPath, const NYdb::NTable::TTableDescription& desc);
 
+// An index that would get a target of its own but is still being built at the source; empty if none.
+TString FindBuildingIndex(const NYdb::NTable::TTableDescription& desc);
+
 // Why a source topic cannot be replicated; empty if it can. The CDC-topic check needs its parent and stays in discovery.
-TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& description, bool switchover = false);
+TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& description);
+
+TString CheckTopicConsumer(const NYdb::NTopic::TTopicDescription& description, const TString& consumerName);
 
 }

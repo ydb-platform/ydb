@@ -1,0 +1,5 @@
+SELECT
+    Just(AsDict(AsTuple('field', EvaluateExpr('"' || Unwrap(ListConcat(ListReplicate('a', 128u))) || '"')))) AS _other
+FROM
+    Input
+;

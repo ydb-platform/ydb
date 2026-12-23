@@ -40,21 +40,25 @@ table_index3D(int index1D, int index2D, int index3D, int size1D, int size1D_2D) 
     return index1D + index2D * size1D + index3D * size1D_2D;
 }
 
-/*
- Transforms colors of imIn using provided 3D lookup table
- and puts the result in imOut. Returns imOut on success or 0 on error.
-
- imOut, imIn - images, should be the same size and may be the same image.
-    Should have 3 or 4 channels.
- table_channels - number of channels in the lookup table, 3 or 4.
-    Should be less or equal than number of channels in imOut image;
- size1D, size_2D and size3D - dimensions of provided table;
- table - flat table,
-    array with table_channels * size1D * size2D * size3D elements,
-    where channels are changed first, then 1D, then 2D, then 3D.
-    Each element is signed 16-bit int where 0 is lowest output value
-    and 255 << PRECISION_BITS (16320) is highest value.
-*/
+/**
+ * Apply a 3D colour lookup table to imIn, writing the result to imOut.
+ *
+ * imOut, imIn - images, should be the same size and may be the same image.
+ *    Should have 3 or 4 channels.
+ * table_channels - number of channels in the lookup table, 3 or 4.
+ *    Should be less or equal than number of channels in imOut image;
+ * size1D, size_2D and size3D - dimensions of provided table;
+ * table - flat table,
+ *    array with table_channels * size1D * size2D * size3D elements,
+ *    where channels are changed first, then 1D, then 2D, then 3D.
+ *    Each element is signed 16-bit int where 0 is lowest output value
+ *    and 255 << PRECISION_BITS (16320) is highest value.
+ *
+ * Contract: unlike the other point-style loops in libImaging,
+ * imIn and imOut MAY be the same image to support running in place.
+ *
+ * @return imOut on success or NULL on error.
+ */
 Imaging
 ImagingColorLUT3D_linear(
     Imaging imOut,
@@ -63,7 +67,8 @@ ImagingColorLUT3D_linear(
     int size1D,
     int size2D,
     int size3D,
-    INT16 *table) {
+    INT16 *table
+) {
     /* This float to int conversion doesn't have rounding
        error compensation (+0.5) for two reasons:
        1. As we don't hit the highest value,
@@ -82,7 +87,7 @@ ImagingColorLUT3D_linear(
     ImagingSectionCookie cookie;
 
     if (table_channels < 3 || table_channels > 4) {
-        PyErr_SetString(PyExc_ValueError, "table_channels could be 3 or 4");
+        PyErr_SetString(PyExc_ValueError, "table_channels should be 3 or 4");
         return NULL;
     }
 
@@ -112,7 +117,8 @@ ImagingColorLUT3D_linear(
                                            index2D >> SCALE_BITS,
                                            index3D >> SCALE_BITS,
                                            size1D,
-                                           size1D_2D);
+                                           size1D_2D
+                                       );
             INT16 result[4], left[4], right[4];
             INT16 leftleft[4], leftright[4], rightleft[4], rightright[4];
 
@@ -123,19 +129,22 @@ ImagingColorLUT3D_linear(
                     leftright,
                     &table[idx + size1D * 3],
                     &table[idx + size1D * 3 + 3],
-                    shift1D);
+                    shift1D
+                );
                 interpolate3(left, leftleft, leftright, shift2D);
 
                 interpolate3(
                     rightleft,
                     &table[idx + size1D_2D * 3],
                     &table[idx + size1D_2D * 3 + 3],
-                    shift1D);
+                    shift1D
+                );
                 interpolate3(
                     rightright,
                     &table[idx + size1D_2D * 3 + size1D * 3],
                     &table[idx + size1D_2D * 3 + size1D * 3 + 3],
-                    shift1D);
+                    shift1D
+                );
                 interpolate3(right, rightleft, rightright, shift2D);
 
                 interpolate3(result, left, right, shift3D);
@@ -144,7 +153,8 @@ ImagingColorLUT3D_linear(
                     clip8(result[0]),
                     clip8(result[1]),
                     clip8(result[2]),
-                    rowIn[x * 4 + 3]);
+                    rowIn[x * 4 + 3]
+                );
                 memcpy(rowOut + x * sizeof(v), &v, sizeof(v));
             }
 
@@ -155,19 +165,22 @@ ImagingColorLUT3D_linear(
                     leftright,
                     &table[idx + size1D * 4],
                     &table[idx + size1D * 4 + 4],
-                    shift1D);
+                    shift1D
+                );
                 interpolate4(left, leftleft, leftright, shift2D);
 
                 interpolate4(
                     rightleft,
                     &table[idx + size1D_2D * 4],
                     &table[idx + size1D_2D * 4 + 4],
-                    shift1D);
+                    shift1D
+                );
                 interpolate4(
                     rightright,
                     &table[idx + size1D_2D * 4 + size1D * 4],
                     &table[idx + size1D_2D * 4 + size1D * 4 + 4],
-                    shift1D);
+                    shift1D
+                );
                 interpolate4(right, rightleft, rightright, shift2D);
 
                 interpolate4(result, left, right, shift3D);
@@ -176,7 +189,8 @@ ImagingColorLUT3D_linear(
                     clip8(result[0]),
                     clip8(result[1]),
                     clip8(result[2]),
-                    clip8(result[3]));
+                    clip8(result[3])
+                );
                 memcpy(rowOut + x * sizeof(v), &v, sizeof(v));
             }
         }

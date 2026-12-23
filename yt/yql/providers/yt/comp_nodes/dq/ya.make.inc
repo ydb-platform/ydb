@@ -5,10 +5,12 @@ PEERDIR(
     yql/essentials/minikql
     yt/yql/providers/yt/comp_nodes
     yt/yql/providers/yt/codec
+    yt/yql/providers/yt/codec/format
     yt/yql/providers/yt/lib/yt_rpc_helpers
     yql/essentials/providers/common/codec
     yql/essentials/utils/failure_injector
     yt/cpp/mapreduce/interface
+    yt/cpp/mapreduce/interface/raw_io_interface
     yt/cpp/mapreduce/common
     library/cpp/yson/node
     yt/yt/core

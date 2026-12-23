@@ -1,5 +1,6 @@
 #include "scheduler_basic.h"
 #include "scheduler_queue.h"
+#include "scheduler_deadline.h"
 #include "actor.h"
 
 #include <ydb/library/actors/util/datetime.h>
@@ -59,7 +60,7 @@ namespace NActors {
         ui64 currentMonotonic = RelaxedLoad(CurrentMonotonic);
         ui64 throttledMonotonic = currentMonotonic;
 
-        ui64 activeTick = AlignUp<ui64>(throttledMonotonic, IntrasecondThreshold);
+        ui64 activeTick = NSchedulerPrivate::SaturatingAlignUp(throttledMonotonic, IntrasecondThreshold);
         TAutoPtr<TMomentMap> activeSec;
 
         NHPTimer::STime hpprev = GetCycleCountFast();
@@ -121,10 +122,10 @@ namespace NActors {
                         break;
                 }
 
-                if (activeTick <= throttledMonotonic) {
+                if (activeTick != NSchedulerPrivate::MaxTimestamp && activeTick <= throttledMonotonic) {
                     Y_DEBUG_ABORT_UNLESS(!activeSec || activeSec->empty());
                     activeSec.Destroy();
-                    activeTick += IntrasecondThreshold;
+                    activeTick = NSchedulerPrivate::SaturatingAdd(activeTick, IntrasecondThreshold);
                     TScheduleMap::iterator it = ScheduleMap.find(activeTick);
                     if (it != ScheduleMap.end()) {
                         activeSec = it->second;
@@ -143,7 +144,7 @@ namespace NActors {
             for (ui32 i = 0; i != TotalReaders; ++i) {
                 while (NSchedulerQueue::TEntry* x = Readers[i]->Pop()) {
                     somethingDone = true;
-                    const ui64 instant = AlignUp<ui64>(x->InstantMicroseconds, Config.ResolutionMicroseconds);
+                    const ui64 instant = NSchedulerPrivate::SaturatingAlignUp(x->InstantMicroseconds, Config.ResolutionMicroseconds);
                     IEventHandle* const ev = x->Ev;
                     ISchedulerCookie* const cookie = x->Cookie;
 
@@ -157,7 +158,7 @@ namespace NActors {
                             queue.Reset(new NSchedulerQueue::TQueueType());
                         queue->Writer.Push(instant, ev, cookie);
                     } else {
-                        const ui64 intrasecond = AlignUp<ui64>(instant, IntrasecondThreshold);
+                        const ui64 intrasecond = NSchedulerPrivate::SaturatingAlignUp(instant, IntrasecondThreshold);
                         TAutoPtr<TMomentMap>& msec = ScheduleMap[intrasecond];
                         if (!msec)
                             msec.Reset(new TMomentMap());
@@ -188,7 +189,8 @@ namespace NActors {
 
             // ok complete, if nothing left - sleep
             if (!somethingDone) {
-                const ui64 nextInstant = AlignDown<ui64>(throttledMonotonic + Config.ResolutionMicroseconds, Config.ResolutionMicroseconds);
+                ui64 nextInstant = NSchedulerPrivate::SaturatingAdd(
+                    AlignDown(throttledMonotonic, Config.ResolutionMicroseconds), Config.ResolutionMicroseconds);
                 if (nextMonotonic >= nextInstant) // already in next time-slice
                     continue;
 

@@ -142,6 +142,7 @@ NJson::TJsonValue TDatabaseStatus::ToJson(std::optional<ui64> generation, TMonot
         result["observed_at"] = Storage->ObservedAt.ToString();
     }
     ui64 unprotected = 0;
+    ui64 unknownProtection = 0;
     for (const auto& [path, entry] : DatabaseEntries(Catalog ? &Catalog->Owners : nullptr, now)) {
         TJsonValue database(JSON_MAP);
         database["path"] = path;
@@ -162,12 +163,17 @@ NJson::TJsonValue TDatabaseStatus::ToJson(std::optional<ui64> generation, TMonot
             }
         }
         unprotected += hasOrdinary;
+        unknownProtection += entry.Incomplete && !hasOrdinary;
         database["incomplete"] = entry.Incomplete;
         result["databases"].AppendValue(std::move(database));
     }
     result["without_full_bridge_protection"] = unprotected;
+    result["unknown_bridge_protection"] = unknownProtection;
     TString summary = ::ToString(result["databases"].GetArray().size()) + " databases · "
         + ::ToString(unprotected) + " without full bridge protection";
+    if (unknownProtection) {
+        summary += " · " + ::ToString(unknownProtection) + " with unknown bridge protection";
+    }
     const auto& issue = result["coverage_issue"].GetString();
     if (!issue.empty()) {
         summary += " · " + issue;

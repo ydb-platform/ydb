@@ -1,0 +1,6 @@
+SELECT
+    CAST(index AS Decimal (22, 9)) AS left_value,
+    CAST(Unwrap(index / 2) AS Decimal (22, 9)) AS right_value
+FROM
+    Input
+;

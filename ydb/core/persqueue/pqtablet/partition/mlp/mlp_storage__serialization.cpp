@@ -2,6 +2,8 @@
 
 #include <ydb/library/actors/core/log.h>
 
+#include <algorithm>
+
 #include <library/cpp/packedtypes/longs.h>
 #include <util/generic/ymath.h>
 
@@ -435,12 +437,6 @@ void TStorage::BuildAndLinkMessageGroups() {
     YDB_LOG_ENSURE(MessageGroups.Groups.empty(),
         {"size", MessageGroups.Groups.size()}); // multiple calls?
     auto linkMessage = [this](ui64 offset, TMessage& message) {
-        // an existing group already has a head before this message
-        if (KeepMessageOrder && message.HasMessageGroupId
-            && EqualToOneOf(message.GetStatus(), EMessageStatus::Locked, EMessageStatus::DLQ)
-            && MessageGroups.Groups.contains(message.MessageGroupIdHash)) {
-            DropLegacyLockBehindHead(offset, message);
-        }
         UpdateMessageGroupForNewMessage(offset, message);
     };
     IterateAllMessagesInOrder(linkMessage);
@@ -459,8 +455,7 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
     }
 
     auto removeMessage = [this](ui64 offset, const TMessage& message) {
-        const auto& messageStatus = message.GetStatus();
-        if (messageStatus == EMessageStatus::DLQ) {
+        if (message.GetStatus() == EMessageStatus::DLQ) {
             DLQMessages.erase(offset);
         }
     };
@@ -476,7 +471,6 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
         }
     }
 
-    absl::flat_hash_set<ui64> movedToSlowZone;
     {
         ui64 offset = 0;
         for (auto diff : wal.GetMovedToSlowZone()) {
@@ -487,7 +481,6 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
                 YDB_LOG_ENSURE(!slowZone,
                     {"o", offset});
                 SlowMessages.insert_or_assign(offset, *message);
-                movedToSlowZone.insert(offset);
                 continue;
             }
 
@@ -510,8 +503,8 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
         }
     }
 
-    // A message group loses its messages from the head, so the removed messages are replayed in offset order
-    // across both zones. The replayed fast zone may still hold offsets that are smaller than the slow ones.
+    // A group loses messages from its head, so removals from both zones are applied in offset order.
+    // The fast tail of a group can be removed in the same batch as its slow head.
     std::vector<ui64> slowRemovals;
     const auto firstSlowOffset = wal.HasSlowFirstOffset() ? wal.GetSlowFirstOffset() : Max<ui64>();
     for (const auto& [offset, _] : SlowMessages) {
@@ -532,25 +525,9 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
     std::sort(slowRemovals.begin(), slowRemovals.end());
     slowRemovals.erase(std::unique(slowRemovals.begin(), slowRemovals.end()), slowRemovals.end());
 
-    // A WAL written before Commit() rejected messages behind the head of an ordered group may commit such a message.
-    // The client was told that the message is deleted, so the commit is applied and the head keeps the group state.
-    auto unlinkIfBehindHead = [&](ui64 offset, const TMessage& message) {
-        if (!IsBehindHeadOfOrderedGroup(offset, message)) {
-            return false;
-        }
-        UnlinkFromOrderedMessageGroup(offset, message);
-        return true;
-    };
-
-    auto removeFromGroup = [&](ui64 offset, const TMessage& message) {
-        if (!unlinkIfBehindHead(offset, message)) {
-            UpdateMessageGroupForRemovedMessage(offset, message);
-        }
-    };
-
     auto removeFromSlowZone = [&](ui64 offset) {
         auto it = SlowMessages.find(offset);
-        removeFromGroup(offset, it->second);
+        UpdateMessageGroupForRemovedMessage(offset, it->second);
         removeMessage(offset, it->second);
         SlowMessages.erase(it);
     };
@@ -561,9 +538,8 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
             removeFromSlowZone(*slowRemoval);
         }
         auto& message = Messages.front();
-        // a message moved to the slow zone by this WAL is removed from there
-        if (!movedToSlowZone.contains(FirstOffset)) {
-            removeFromGroup(FirstOffset, message);
+        if (!SlowMessages.contains(FirstOffset)) {
+            UpdateMessageGroupForRemovedMessage(FirstOffset, message);
             removeMessage(FirstOffset, message);
         }
         Messages.pop_front();
@@ -608,23 +584,13 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
                 continue;
             }
 
-            auto newStatus = static_cast<EMessageStatus>(msg.Common.Fields.Status);
-            auto deadlineDelta = msg.Common.Fields.DeadlineDelta;
-            if (EqualToOneOf(newStatus, EMessageStatus::Locked, EMessageStatus::DLQ) && IsBehindHeadOfOrderedGroup(offset, *message)) {
-                // the lock of an older version behind the head is dropped, see DropLegacyLockBehindHead()
-                newStatus = EMessageStatus::Unprocessed;
-                deadlineDelta = 0;
-            }
-
-            auto statusChanged = message->GetStatus() != newStatus;
+            auto statusChanged = message->Status != msg.Common.Fields.Status;
             if (statusChanged) {
                 removeMessage(offset, *message);
             }
-            if (newStatus != EMessageStatus::Committed || !unlinkIfBehindHead(offset, *message)) {
-                UpdateMessageGroupOnMessageStatusChange(offset, *message, newStatus);
-            }
-            message->SetStatus(newStatus);
-            message->DeadlineDelta = deadlineDelta;
+            UpdateMessageGroupOnMessageStatusChange(offset, *message, static_cast<EMessageStatus>(msg.Common.Fields.Status));
+            message->Status = msg.Common.Fields.Status;
+            message->DeadlineDelta = msg.Common.Fields.DeadlineDelta;
             message->ProcessingCount = msg.Common.Fields.ProcessingCount;
 
             if (statusChanged && message->GetStatus() == EMessageStatus::Locked) {
@@ -860,9 +826,18 @@ bool TStorage::TBatch::SerializeTo(NKikimrPQ::TMLPStorageWAL& wal) {
         }
         wal.SetAddedToDLQMessages(std::move(serializer.Buffer));
     }
+    // Added and removed in this batch: the previous snapshot never had the offset,
+    // and AddedMessages only contains rows that are still stored.
+    auto transientNewOffset = [&](ui64 offset) {
+        return FirstNewMessage && offset >= *FirstNewMessage && !Storage->GetMessage(offset).first;
+    };
+
     {
         ui64 lastOffset = 0;
         for (auto offset : MovedToSlowZone) {
+            if (transientNewOffset(offset)) {
+                continue;
+            }
             wal.AddMovedToSlowZone(offset - lastOffset);
             lastOffset = offset;
         }
@@ -872,6 +847,9 @@ bool TStorage::TBatch::SerializeTo(NKikimrPQ::TMLPStorageWAL& wal) {
         ui64 lastOffset = 0;
         std::sort(DeletedFromSlowZone.begin(), DeletedFromSlowZone.end());
         for (auto offset : DeletedFromSlowZone) {
+            if (transientNewOffset(offset)) {
+                continue;
+            }
             if (offset >= Storage->SlowMessages.begin()->first) {
                 wal.AddDeletedFromSlowZone(offset - lastOffset);
                 lastOffset = offset;

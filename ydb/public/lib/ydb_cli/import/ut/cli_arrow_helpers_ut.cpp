@@ -46,6 +46,31 @@ Y_UNIT_TEST_SUITE(CliArrowHelpers) {
         UNIT_ASSERT_VALUES_EQUAL(GetBatchDataSize(batch->Slice(9, 0)), 0);
     }
 
+    Y_UNIT_TEST(PaymentBatchSizeAfterSplit) {
+        arrow::FixedSizeBinaryBuilder currencies(arrow::fixed_size_binary(3));
+        arrow::Decimal128Builder amounts(arrow::decimal128(12, 2));
+        arrow::TimestampBuilder paidAt(arrow::timestamp(arrow::TimeUnit::MICRO), arrow::default_memory_pool());
+        for (int i = 0; i < 9; ++i) {
+            UNIT_ASSERT(currencies.Append("USD").ok());
+            UNIT_ASSERT(amounts.Append(arrow::Decimal128(100 + i)).ok());
+            UNIT_ASSERT((i % 2 ? paidAt.Append(1700000000000000LL + i) : paidAt.AppendNull()).ok());
+        }
+
+        std::shared_ptr<arrow::Array> currency, amount, paid;
+        UNIT_ASSERT(currencies.Finish(&currency).ok());
+        UNIT_ASSERT(amounts.Finish(&amount).ok());
+        UNIT_ASSERT(paidAt.Finish(&paid).ok());
+        const auto batch = arrow::RecordBatch::Make(arrow::schema({
+            arrow::field("currency", currency->type()), arrow::field("amount", amount->type()),
+            arrow::field("paid_at", paid->type()),
+        }), 9, {currency, amount, paid});
+
+        // A split must account for the slice's values and the validity bitmap of paid_at.
+        constexpr ui64 rowBytes = 3 + 16 + 8;
+        UNIT_ASSERT_VALUES_EQUAL(GetBatchDataSize(batch), 9 * rowBytes + 2);
+        UNIT_ASSERT_VALUES_EQUAL(GetBatchDataSize(batch->Slice(6, 3)), 3 * rowBytes + 1);
+    }
+
     Y_UNIT_TEST(StringArrayDataSize) {
         CheckBinaryArrayDataSize<arrow::StringType>();
     }

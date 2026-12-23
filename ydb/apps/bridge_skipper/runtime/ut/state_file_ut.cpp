@@ -65,12 +65,22 @@ Y_UNIT_TEST_SUITE(TSkipperStateFile) {
     Y_UNIT_TEST(PostRenameFailureFollowsVisibleRecordAndRequiresDurableRewrite) {
         TTempDir dir;
         auto file = TStateFile::Open(dir.Name(), "cluster");
-        file->SetDirectorySyncFailureForTests([] { return true; });
+        unsigned int syncAttempts = 0;
+        file->SetDirectorySyncFailureForTests([&syncAttempts] {
+            ++syncAttempts;
+            return true;
+        });
         const auto expected = WithPending();
-        UNIT_ASSERT(!file->Write(expected).empty());
+        const TString syncError = "cannot fsync state directory after rename; persistence uncertain";
+        UNIT_ASSERT_VALUES_EQUAL(file->Write(expected), syncError);
+        UNIT_ASSERT_VALUES_EQUAL(syncAttempts, 1);
         UNIT_ASSERT(file->GetState() == expected);
         const auto bytes = TFileInput(StatePath(dir)).ReadAll();
         UNIT_ASSERT(bytes.Contains("\"mode\":\"auto\""));
+
+        UNIT_ASSERT_VALUES_EQUAL(file->Write(expected), syncError);
+        UNIT_ASSERT_VALUES_EQUAL(syncAttempts, 2);
+
         file->SetDirectorySyncFailureForTests({});
         UNIT_ASSERT_VALUES_EQUAL(file->Write(expected), "");
         file.reset();
@@ -118,7 +128,6 @@ Y_UNIT_TEST_SUITE(TSkipperStateFile) {
                 TString(R"({"cluster_id":"cluster","generation_high_water":"1","pending_mutation":{"expected_generation":"1","update":{"a":"DISCONNECTED"},"first_sent_at":"2026-01-01T00:00:00Z"}})"),
                 TString(R"({"cluster_id":"cluster","generation_high_water":"1","pending_mutation":{"expected_generation":1,"update":{"a":"DISCONNECTED"}}})"),
                 TString(R"({"cluster_id":"cluster","generation_high_water":"1","pending_mutation":[]})"),
-                TString(1024 * 1024 + 1, ' '),
                 TString(R"({"cluster_id":"cluster","generation_high_water":"1","pending_mutation":{"expected_generation":"1","update":{"a":"FUTURE"}}})")}) {
             TString bytes = corrupt;
             NJson::TJsonValue current;
@@ -138,6 +147,26 @@ Y_UNIT_TEST_SUITE(TSkipperStateFile) {
             UNIT_ASSERT_EXCEPTION(TStateFile::Open(dir.Name(), "cluster"), yexception);
             UNIT_ASSERT_VALUES_EQUAL(TFileInput(StatePath(dir)).ReadAll(), bytes);
         }
+    }
+
+    Y_UNIT_TEST(StateFileSizeLimit) {
+        constexpr size_t maxStateBytes = 1024 * 1024;
+        TTempDir dir;
+        const auto expected = WithPending();
+        {
+            const auto file = TStateFile::Open(dir.Name(), "cluster");
+            UNIT_ASSERT_VALUES_EQUAL(file->Write(expected), "");
+        }
+        const auto path = StatePath(dir);
+        auto bytes = TFileInput(path).ReadAll();
+        bytes.resize(maxStateBytes, ' ');
+        TFileOutput(path).Write(bytes);
+        UNIT_ASSERT(TStateFile::Open(dir.Name(), "cluster")->GetState() == expected);
+
+        bytes += ' ';
+        TFileOutput(path).Write(bytes);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TStateFile::Open(dir.Name(), "cluster"), yexception, "state.json exceeds size limit");
+        UNIT_ASSERT_VALUES_EQUAL(TFileInput(path).ReadAll(), bytes);
     }
 
     Y_UNIT_TEST(PendingGenerationAboveHighWaterIsCorrupt) {

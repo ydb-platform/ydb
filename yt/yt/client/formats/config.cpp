@@ -360,6 +360,16 @@ void TArrowFormatConfig::Register(TRegistrar registrar)
         .Default(false);
     registrar.Parameter("enable_complex_types", &TThis::EnableComplexTypes)
         .Default(false);
+    registrar.Parameter("use_columnar_batch", &TThis::UseColumnarBatch)
+        .Default(false);
+
+    registrar.Postprocessor([] (TThis* config) {
+        if (config->UseColumnarBatch && config->EnableComplexTypes) {
+            THROW_ERROR_EXCEPTION(
+                "Arrow format options \"use_columnar_batch\" and "
+                "\"enable_complex_types\" cannot be combined");
+        }
+    });
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -100,8 +100,8 @@ Y_UNIT_TEST_SUITE(BridgeRemovePile) {
             }
             // The mock keys data by PDisk ID. Model the real device's retained GUID across ID changes.
             ++RejectedInitializations;
-            Env.Runtime->Send(new IEventHandle(ev->Sender, ev->Recipient,
-                new NPDisk::TEvYardInitResult(NKikimrProto::CORRUPTED, "PDisk GUID mismatch on reused media"),
+            Env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                NActors::NewEvent<NPDisk::TEvYardInitResult>(NKikimrProto::CORRUPTED, "PDisk GUID mismatch on reused media"),
                 0, ev->Cookie), nodeId);
             return false;
         }
@@ -212,7 +212,7 @@ Y_UNIT_TEST_SUITE(BridgeRemovePile) {
                     const auto edge = Env.Runtime->AllocateEdgeActor(nodeId);
                     UNIT_ASSERT(Env.Runtime->WrapInActorContext(edge, [&](IActor*) {
                         for (ui32 peer = 1; peer < FirstThirdPileNodeId; ++peer) {
-                            TActivationContext::Send(new IEventHandle(TEvInterconnect::EvDisconnect, 0,
+                            TActivationContext::Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0,
                                 TActivationContext::InterconnectProxy(peer), {}, nullptr, 0));
                         }
                     }));
@@ -328,8 +328,8 @@ Y_UNIT_TEST_SUITE(BridgeRemovePile) {
             BlockPeerConfigs = false;
             for (ui32 nodeId = FirstThirdPileNodeId; nodeId <= LastThirdPileNodeId; ++nodeId) {
                 // This is the normal distconf input from a rejected handshake; no process restarts.
-                Env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), {},
-                    new NStorage::TEvNodeWardenUpdateConfigFromPeer(config, config)), nodeId);
+                Env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), {},
+                    NActors::NewEvent<NStorage::TEvNodeWardenUpdateConfigFromPeer>(config, config)), nodeId);
             }
             Env.Sim(TDuration::Seconds(30));
         }
@@ -349,7 +349,7 @@ Y_UNIT_TEST_SUITE(BridgeRemovePile) {
                 auto* group = update->Record.MutableServiceSet()->AddGroups();
                 group->SetGroupID(info->GroupID.GetRawId());
                 group->SetEntityStatus(NKikimrBlobStorage::DESTROY);
-                Env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), {}, update.release()), nodeId);
+                Env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), {}, update.release()), nodeId);
             }
             WaitUntil(Env, [&] {
                 return std::ranges::none_of(actors, [&](const auto& actor) { return Env.Runtime->GetActor(actor); });
@@ -370,7 +370,7 @@ Y_UNIT_TEST_SUITE(BridgeRemovePile) {
                     continue;
                 }
                 const auto edge = Env.Runtime->AllocateEdgeActor(loc.GetNodeID());
-                Env.Runtime->Send(new IEventHandle(MakeBlobStorageVDiskID(loc.GetNodeID(), loc.GetPDiskID(),
+                Env.Runtime->Send(IEventHandle::Create(MakeBlobStorageVDiskID(loc.GetNodeID(), loc.GetPDiskID(),
                     loc.GetVDiskSlotID()), edge, new TEvBlobStorage::TEvVStatus(VDiskIDFromVDiskID(vdisk.GetVDiskID()))),
                     loc.GetNodeID());
                 const auto response = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVStatusResult>(edge, false,
@@ -767,7 +767,7 @@ Y_UNIT_TEST_SUITE(BridgeRemovePile) {
             TBridgePileId::FromPileIndex(1))->GetGroupId();
         const ui32 addedPartGeneration = GetGroupInfo(env, addedPartId).GetGroupGeneration();
         env.Runtime->WrapInActorContext(edge, [&] {
-            auto *put = new TEvBlobStorage::TEvPut(blobId, TString("hello!"), TInstant::Max());
+            auto *put = NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, TString("hello!"), TInstant::Max());
             put->ForceGroupGeneration = addedPartGeneration;
             SendToBSProxy(edge, addedPartId, put);
         });
@@ -787,7 +787,7 @@ Y_UNIT_TEST_SUITE(BridgeRemovePile) {
             return true;
         };
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvGet(blobId, 0, 0, TInstant::Max(),
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(blobId, 0, 0, TInstant::Max(),
                 NKikimrBlobStorage::FastRead, true /*mustRestoreFirst*/));
         });
         WaitUntil(env, [&] { return heldResult != nullptr; }, "response of the added pile");
@@ -806,7 +806,7 @@ Y_UNIT_TEST_SUITE(BridgeRemovePile) {
         };
         const ui32 inlineGeneration = GetGroupInfo(env, groupId).GetGroupGeneration();
         env.Runtime->WrapInActorContext(physicalEdge, [&] {
-            auto request = std::make_unique<TEvBlobStorage::TEvGet>(blobId, 0, 0, TInstant::Max(),
+            auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(blobId, 0, 0, TInstant::Max(),
                 NKikimrBlobStorage::AsyncRead);
             request->PhantomCheck = true;
             request->ForceGroupGeneration = inlineGeneration;

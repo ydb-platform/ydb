@@ -252,22 +252,23 @@ namespace NKikimr {
         }
 
         bool TSyncerJobTask::MarkGenerationSynced(const NKikimrBlobStorage::TEvVSyncResult& reply, const TSyncState& applied) {
-            if (Current.ReportedGeneration != VDiskId.GroupGeneration
-                    && Ctx->SyncerCtx->VCtx->Top->GType.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
-                    && (reply.GetStatus() == NKikimrProto::OK || reply.GetStatus() == NKikimrProto::ALREADY)
-                    && VDiskIDFromVDiskID(reply.GetVDiskID()) == VDiskId
-                    && SyncStateFromSyncState(reply.GetNewSyncState()).Guid == applied.Guid
-                    // The reply itself has not landed yet. Without a generation LSN
-                    // require a terminal response at an already applied cursor.
-                    && (reply.HasGenerationStartLsn()
-                        ? applied.SyncedLsn >= reply.GetGenerationStartLsn()
-                        : (reply.GetStatus() == NKikimrProto::ALREADY || reply.GetFinished())
-                            && reply.GetData().empty()
-                            && applied.SyncedLsn >= SyncStateFromSyncState(reply.GetNewSyncState()).SyncedLsn)) {
-                Current.ReportedGeneration = VDiskId.GroupGeneration;
-                return true;
+            if (Current.ReportedGeneration == VDiskId.GroupGeneration
+                    || Ctx->SyncerCtx->VCtx->Top->GType.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc
+                    || (reply.GetStatus() != NKikimrProto::OK && reply.GetStatus() != NKikimrProto::ALREADY)
+                    || VDiskIDFromVDiskID(reply.GetVDiskID()) != VDiskId
+                    || SyncStateFromSyncState(reply.GetNewSyncState()).Guid != applied.Guid) {
+                return false;
             }
-            return false;
+
+            // Legacy peers cannot prove a generation boundary during a rolling upgrade.
+            // Accept their first matching success, even with data in flight. Under
+            // continuous writes there may never be an empty terminal reply.
+            const bool legacyPeer = !reply.HasGenerationStartLsn();
+            if (!legacyPeer && applied.SyncedLsn < reply.GetGenerationStartLsn()) {
+                return false;
+            }
+            Current.ReportedGeneration = VDiskId.GroupGeneration;
+            return true;
         }
 
         void TSyncerJobTask::ConfirmTailCheckpoint(const TSyncState& checkpoint) {

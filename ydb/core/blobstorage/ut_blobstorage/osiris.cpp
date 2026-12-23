@@ -3,6 +3,7 @@
 #include <ydb/core/blobstorage/dsproxy/dsproxy.h>
 #include <ydb/core/blobstorage/vdisk/anubis_osiris/blobstorage_osiris.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
+#include <ydb/core/blobstorage/vdisk/syncer/blobstorage_syncer_data.h>
 #include <ydb/core/blobstorage/vdisk/syncer/blobstorage_syncer_localwriter.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogmsgreader.h>
 #include <util/generic/scope.h>
@@ -353,6 +354,7 @@ enum class EMirror3dcDisconnectionScenario {
     Circular,
     SwitchToRestoredRealm,
     DelayedGenerationBoundary,
+    LegacyGenerationBoundary,
     RestartBeforeGenerationBoundary,
 };
 
@@ -364,7 +366,8 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
     std::map<ui32, ui32> nodeRealms;
     std::array<ui32, 3> startupSyncDone{};
     std::array<ui32, 3> fullSyncRequests{};
-    const bool delayBoundary = scenario == EMirror3dcDisconnectionScenario::DelayedGenerationBoundary
+    const bool legacy = scenario == EMirror3dcDisconnectionScenario::LegacyGenerationBoundary;
+    const bool delayBoundary = legacy || scenario == EMirror3dcDisconnectionScenario::DelayedGenerationBoundary
         || scenario == EMirror3dcDisconnectionScenario::RestartBeforeGenerationBoundary;
     TFeatureFlags flags;
     flags.SetEnableVDiskGroupConfigPersistence(delayBoundary);
@@ -497,6 +500,7 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
         // In SOLO_INV2_PENDING the two other disks in this realm each need the source for quorum.
         const ui32 legacyReceiver = *receivers.begin();
         bool delayedLegacyData = false;
+        std::unique_ptr<IEventHandle> legacyConfirmation;
         std::map<ui32, std::unique_ptr<IEventHandle>> heldWrites;
         std::set<ui32> osirisDone, replDone;
         bool hold = true;
@@ -504,11 +508,25 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
         Y_DEFER { env.Runtime->FilterFunction = {}; };
         env.Runtime->FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& event) {
             if (receivers.contains(node)) {
-                if (node == legacyReceiver && event->GetTypeRewrite() == TEvBlobStorage::EvVSyncResult) {
+                if (legacy && node == legacyReceiver && event->GetTypeRewrite() == TEvBlobStorage::EvVSyncResult) {
                     auto& reply = event->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
                     if (VDiskIDFromVDiskID(reply.GetVDiskID()).SameExceptGeneration(source)) {
                         reply.ClearGenerationStartLsn();
-                        delayedLegacyData |= hold && !reply.GetData().empty();
+                        if (hold && !reply.GetData().empty()) {
+                            delayedLegacyData = true;
+                            reply.SetFinished(false);
+                        }
+                    }
+                }
+                if (legacy && hold && event->GetTypeRewrite() == TEvPeerSyncedForGeneration::EventType) {
+                    const auto& peer = event->Get<TEvPeerSyncedForGeneration>()->Peer;
+                    if (peer.SameExceptGeneration(source) && peer.GroupGeneration > source.GroupGeneration) {
+                        // Only the legacy receiver may acknowledge the source before its write lands.
+                        UNIT_ASSERT_VALUES_EQUAL(node, legacyReceiver);
+                        UNIT_ASSERT(delayedLegacyData);
+                        UNIT_ASSERT(!legacyConfirmation);
+                        legacyConfirmation = std::move(event);
+                        return false;
                     }
                 }
                 if (hold && event->GetTypeRewrite() == TEvLocalSyncData::EventType) {
@@ -546,7 +564,10 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
         setStates(next);
         env.Sim(TDuration::Seconds(10));
         UNIT_ASSERT_VALUES_EQUAL(heldWrites.size(), 2);
-        UNIT_ASSERT(delayedLegacyData);
+        if (legacy) {
+            UNIT_ASSERT(delayedLegacyData);
+            UNIT_ASSERT_C(legacyConfirmation, "Legacy synchronization waited for an empty terminal reply");
+        }
         UNIT_ASSERT_C(osirisDone.empty(), "Osiris ran before the old LogoBlob record was applied");
         UNIT_ASSERT_C(replDone.empty(), "Replication finished before the old LogoBlob record was applied");
 
@@ -565,6 +586,9 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
         }
 
         hold = false;
+        if (legacyConfirmation) {
+            env.Runtime->Send(std::move(legacyConfirmation), legacyReceiver);
+        }
         for (auto& [node, event] : heldWrites) {
             env.Runtime->Send(std::move(event), node);
         }
@@ -1211,6 +1235,10 @@ Y_UNIT_TEST_SUITE(Osiris) {
 
     Y_UNIT_TEST(Mirror3dcWaitsForOldRecordBeforeOsiris) {
         DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario::DelayedGenerationBoundary);
+    }
+
+    Y_UNIT_TEST(Mirror3dcLegacyPeerCanProgressWithDataInFlight) {
+        DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario::LegacyGenerationBoundary);
     }
 
     Y_UNIT_TEST(Mirror3dcWaitsForOldRecordAfterRestart) {

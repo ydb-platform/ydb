@@ -82,7 +82,8 @@ void TMoveDataCoordinator::TransitToWaitingForGC(const TActorContext& ctx) {
 
 void TMoveDataCoordinator::CollectPendingBlobDeletes() {
     const auto collect = [this](const NOlap::TUnifiedBlobId& blob) {
-        if (blob.GetLogoBlobId().TabletID() == Self->TabletID() && State->Request.Groups.contains(blob.GetDsGroup())) {
+        const bool ownedByShard = blob.GetLogoBlobId().TabletID() == Self->TabletID();
+        if (ownedByShard && State->Request.Groups.contains(blob.GetDsGroup())) {
             State->PendingBlobDeletes.insert(blob);
         }
     };
@@ -98,7 +99,7 @@ void TMoveDataCoordinator::CollectPendingBlobDeletes() {
 
 void TMoveDataCoordinator::OnGCTaskFinished(const TActorContext& ctx) {
     YDB_LOG_ENSURE(State && State->Phase == EPhase::WaitingForGC);
-    const auto storage = Self->GetStoragesManager()->GetDefaultOperator();
+    auto storage = Self->GetStoragesManager()->GetDefaultOperator();
     EraseNodesIf(State->PendingBlobDeletes, [&](const auto& blob) {
         return !storage->HasPendingDelete(blob);
     });

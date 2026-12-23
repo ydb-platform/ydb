@@ -14749,8 +14749,11 @@ Y_UNIT_TEST_SUITE(THiveTest) {
     Y_UNIT_TEST(TestMonSettingsResetAllowedMetricsBool) {
         TMonSettingsTest test;
         const auto defaults = test.Read()["allowedMetrics"];
-        test.Update({{"MaxBootBatchSize", "77"}, {"BalancerIgnoreTabletTypes", "DataShard"},
-            {"DefaultTabletLimit", "DS:17"}, {"allowedMetrics", "DS:000;23:000"}});
+        test.Update({
+            {"MaxBootBatchSize", "77"},
+            {"BalancerIgnoreTabletTypes", "DataShard"},
+            {"DefaultTabletLimit", "DS:17"},
+            {"allowedMetrics", "DS:000;23:000"}});
         const TString original = NJson::WriteJson(test.Read(), false);
 
         for (const TString& value : {"0", "false"}) {
@@ -14764,10 +14767,19 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             return test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(test.Sender)->Get()->Html;
         };
         const TString originalLog = operationsLog();
-        for (const TString& value : {"", "bogus", "nope", "TRUE", "2"}) {
-            const auto result = test.Update({{"resetAllowedMetrics", value},
-                {"MaxBootBatchSize", "23"}, {"BalancerIgnoreTabletTypes", "Hive"},
-                {"DefaultTabletLimit", "DS:0"}, {"allowedMetrics", "DS:111;23:111"}}, true);
+        for (const TString& value : {
+                "",
+                "bogus",
+                "nope",
+                "TRUE",
+                "2",
+        }) {
+            const auto result = test.Update({
+                {"resetAllowedMetrics", value},
+                {"MaxBootBatchSize", "23"},
+                {"BalancerIgnoreTabletTypes", "Hive"},
+                {"DefaultTabletLimit", "DS:0"},
+                {"allowedMetrics", "DS:111;23:111"}}, true);
             UNIT_ASSERT_STRING_CONTAINS(result["error"].GetString(), "resetAllowedMetrics");
             UNIT_ASSERT_VALUES_EQUAL(NJson::WriteJson(test.Read(), false), original);
             UNIT_ASSERT_VALUES_EQUAL(operationsLog(), originalLog);

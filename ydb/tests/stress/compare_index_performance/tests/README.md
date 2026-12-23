@@ -127,9 +127,10 @@ the toolkit in `contrib/tools/flame-graph` (shipped to the sandbox via `DATA`):
 
 Use `compare_workload=vector` and `compare_index_type=HNSW` to benchmark HNSW
 search on generated or S3 data. Both `ydbd` binaries must support HNSW.
+Enable HNSW where required with `feature_flags.enable_hnsw_index=true` in
+`compare_main_config` for the baseline and `compare_current_config` for the current cluster.
 Use Float32 vectors in the S3 dataset to exercise graph search.
-The benchmark enables `enable_hnsw_index` on both clusters and builds the
-index with `min_rows=1` so small partitions can build their graphs.
+The benchmark builds the index with `min_rows=1` so small partitions can build their graphs.
 The report identifies the workload as `vector select (HNSW)`.
 
 ```bash
@@ -142,7 +143,9 @@ The report identifies the workload as `vector select (HNSW)`.
   ydb/tests/stress/compare_index_performance/tests \
   -F '*test_vector*' \
   --test-param compare_workload=vector \
-  --test-param compare_index_type=HNSW
+  --test-param compare_index_type=HNSW \
+  --test-param compare_main_config=feature_flags.enable_hnsw_index=true \
+  --test-param compare_current_config=feature_flags.enable_hnsw_index=true
 
 # Compare two S3 refs (no local build, no network for the current side
 # beyond the two downloads): main vs main, more iterations for a stable signal.

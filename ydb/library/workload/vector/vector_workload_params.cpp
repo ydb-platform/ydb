@@ -93,8 +93,8 @@ void TVectorWorkloadParams::ConfigureIndexOpts(NLastGetopt::TOpts& opts) {
         .StoreResult(&KmeansTreeLevels);
     opts.AddLongOption("kmeans-tree-clusters", "Number of clusters in kmeans. If not set, auto-detected by server. Reference: https://ydb.tech/docs/dev/vector-indexes#kmeans-tree-type")
         .StoreResult(&KmeansTreeClusters);
-    opts.AddLongOption("hnsw-min-rows", "Minimum rows per partition to build an HNSW graph. If not set, uses the server default")
-        .StoreResult(&HnswMinRows);
+    opts.AddLongOption("hnsw-min-rows", "Minimum rows per partition to build an HNSW graph")
+        .DefaultValue(1).StoreResult(&HnswMinRows);
 }
 
 TString TVectorWorkloadParams::GetBuildIndexQuery() const {

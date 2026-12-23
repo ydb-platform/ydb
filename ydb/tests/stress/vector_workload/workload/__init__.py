@@ -159,9 +159,6 @@ class YdbVectorWorkload(WorkloadBase):
         subcmds = ['build-index', '--distance', 'cosine', '--table', self.table_name]
         if self.index_type is not None:
             subcmds += ['--index-type', self.index_type]
-            if self.index_type.lower() == "hnsw":
-                # Build graphs even for small datasets or partitions.
-                subcmds += ['--hnsw-min-rows', '1']
         if self.mode == "s3":
             # An imported dataset has a fixed, externally-defined vector dimension
             # and type. Pass 0 so the CLI omits them from the DDL and the server

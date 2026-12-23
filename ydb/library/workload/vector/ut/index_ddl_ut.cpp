@@ -15,7 +15,7 @@ Y_UNIT_TEST_SUITE(VectorWorkloadIndexDdl) {
         params.ConfigureIndexOpts(opts);
         const char* argv[] = {
             "build-index", "--index-type", "HNSW", "--distance", "cosine",
-            "--hnsw-min-rows", "1", "--vector-dimension", AutoDetectVectorSettings ? "0" : "32",
+            "--vector-dimension", AutoDetectVectorSettings ? "0" : "32",
             "--kmeans-tree-clusters", "2", "--kmeans-tree-levels", "1",
         };
         NLastGetopt::TOptsParseResultException parsed(&opts, Y_ARRAY_SIZE(argv), argv);

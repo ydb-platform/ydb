@@ -483,7 +483,7 @@ private:
             return TStatus::Error;
         }
 
-        const bool enableDynamicTablesWrite = State_->Configuration->_EnableDynamicTablesWrite.Get(cluster).GetOrElse(false);
+        const bool enableDynamicTablesWrite = State_->Configuration->_EnableDynamicTablesWrite.Get(cluster).GetOrElse(true);
         bool notFlowDynamic = meta->IsDynamic && State_->Types->EngineType != EEngineType::Ytflow;
         if (notFlowDynamic) {
             if (!enableDynamicTablesWrite) {

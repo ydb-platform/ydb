@@ -19,6 +19,7 @@ PEERDIR(
     yql/essentials/core/cbo/simple
     yql/essentials/core/facade
     yql/essentials/core/file_storage
+    yql/essentials/core/file_storage/impl
     yql/essentials/core/file_storage/proto
     yql/essentials/core/file_storage/http_download
     yql/essentials/core/services/mounts

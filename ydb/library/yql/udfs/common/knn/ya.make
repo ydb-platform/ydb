@@ -17,8 +17,25 @@ PEERDIR(
     ydb/library/vector_distance
 )
 
+IF (MODULE_TAG != "YQL_UDF_SHARED")
+    SRCS(
+        remote_embedder.cpp
+        remote_embedder_http.cpp
+    )
+    PEERDIR(
+        library/cpp/json
+        library/cpp/threading/future
+        library/cpp/time_provider
+        library/cpp/uri
+        ydb/library/actors/http
+        ydb/library/actors/interconnect/poller
+        ydb/library/yql/public/udf
+    )
+ENDIF()
+
 END()
 
 RECURSE_FOR_TESTS(
     test
+    ut
 )

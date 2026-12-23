@@ -28,8 +28,8 @@ void TestQuorumResponse(TBlobStorageGroupType::EErasureSpecies erasure) {
 
     const ui64 tabletId = 123456;
 
-    auto ev = std::make_unique<TEvBlobStorage::TEvGetBlock>(tabletId, TInstant::Max());
-    runtime.Send(new IEventHandle(env.RealProxyActorId, testState.EdgeActor, ev.release()), 0);
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, testState.EdgeActor,
+        NActors::NewEvent<TEvBlobStorage::TEvGetBlock>(tabletId, TInstant::Max())), 0);
 
     TVector<TEvBlobStorage::TEvVGetBlock::TPtr> requests;
     for (ui32 i = 0; i < env.Info->GetTotalVDisksNum(); ++i) {
@@ -46,6 +46,7 @@ void TestQuorumResponse(TBlobStorageGroupType::EErasureSpecies erasure) {
         const TVDiskID vdisk = VDiskIDFromVDiskID(req->Get()->Record.GetVDiskID());
 
         auto response = testState.CreateEventResultPtr(req, NKikimrProto::OK, tabletId);
+        response->Get()->Record.SetGeneration(responsesNeeded);
         runtime.Send(response.Release(), 0);
 
         NKikimrProto::EReplyStatus status = tracker.ProcessReply(vdisk, NKikimrProto::OK);
@@ -57,8 +58,8 @@ void TestQuorumResponse(TBlobStorageGroupType::EErasureSpecies erasure) {
             UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::OK);
             UNIT_ASSERT_VALUES_EQUAL(result->TabletId, tabletId);
 
-            UNIT_ASSERT_C(responsesNeeded < requests.size(),
-                "Expected to respond after " << responsesNeeded << " responses, but got " << requests.size() << " disks");
+            UNIT_ASSERT_VALUES_EQUAL(result->BlockedGeneration, responsesNeeded);
+            UNIT_ASSERT(responsesNeeded < requests.size());
             return;
         }
     }
@@ -77,8 +78,8 @@ void TestFailModelViolation(TBlobStorageGroupType::EErasureSpecies erasure) {
 
     const ui64 tabletId = 123456;
 
-    auto ev = std::make_unique<TEvBlobStorage::TEvGetBlock>(tabletId, TInstant::Max());
-    runtime.Send(new IEventHandle(env.RealProxyActorId, testState.EdgeActor, ev.release()), 0);
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, testState.EdgeActor,
+        NActors::NewEvent<TEvBlobStorage::TEvGetBlock>(tabletId, TInstant::Max())), 0);
 
     TVector<TEvBlobStorage::TEvVGetBlock::TPtr> requests;
     for (ui32 i = 0; i < env.Info->GetTotalVDisksNum(); ++i) {
@@ -132,8 +133,8 @@ void TestMaxAllowedFailures(TBlobStorageGroupType::EErasureSpecies erasure) {
 
     const ui64 tabletId = 123456;
 
-    auto ev = std::make_unique<TEvBlobStorage::TEvGetBlock>(tabletId, TInstant::Max());
-    runtime.Send(new IEventHandle(env.RealProxyActorId, testState.EdgeActor, ev.release()), 0);
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, testState.EdgeActor,
+        NActors::NewEvent<TEvBlobStorage::TEvGetBlock>(tabletId, TInstant::Max())), 0);
 
     TVector<TEvBlobStorage::TEvVGetBlock::TPtr> requests;
     for (ui32 i = 0; i < env.Info->GetTotalVDisksNum(); ++i) {
@@ -190,8 +191,8 @@ void CheckMirror3dcRealms(const TMirror3dcGroupState& realms,
         TBlobStorageGroupInfo::EEM_NONE, DormantTimeoutDefaultControl, false, TVector<EMirror3dcFailRealmState>(realms.FailRealmStates.begin(), realms.FailRealmStates.end()), realms.State);
     TTestState state(runtime, env.Info);
     const ui64 tabletId = 123456;
-    auto query = std::make_unique<TEvBlobStorage::TEvGetBlock>(tabletId, TInstant::Max());
-    runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor, query.release()), 0);
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+        NActors::NewEvent<TEvBlobStorage::TEvGetBlock>(tabletId, TInstant::Max())), 0);
     ui32 requests = 0;
     for (;;) {
         TAutoPtr<IEventHandle> handle;
@@ -217,9 +218,9 @@ void CheckMirror3dcRealms(const TMirror3dcGroupState& realms,
 } // namespace
 
 Y_UNIT_TEST_SUITE(TDSProxyGetBlockQuorumTest) {
-    Y_UNIT_TEST(Mirror3dcSkipsFailedRealmsAndIgnoresRecoveryErrors) {
-        CheckMirror3dcRealms({NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED}}, false, NKikimrProto::OK);
-        CheckMirror3dcRealms({NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV2, {TDataCenterState::EXCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, true, NKikimrProto::OK);
+    Y_UNIT_TEST(Mirror3dcGetBlockUsesCurrentRealmRoles) {
+        CheckMirror3dcRealms({NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV1_PENDING, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED}}, false, NKikimrProto::OK);
+        CheckMirror3dcRealms({NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV2, {TDataCenterState::EXCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, true, NKikimrProto::ERROR);
         CheckMirror3dcRealms({NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV1, {TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED, TDataCenterState::INCLUDED}}, true, NKikimrProto::ERROR);
     }
 

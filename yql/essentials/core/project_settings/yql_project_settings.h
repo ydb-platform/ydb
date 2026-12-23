@@ -1,19 +1,31 @@
 #pragma once
 
+#include <library/cpp/yson/node/node.h>
+
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
 namespace NYql {
 
-// Project settings, mirrors the TProjectSettings proto message
-// (yql/tools/yqlworker/interface/proto/task.proto).
 struct TProjectSettings {
+    struct TFile {
+        TString Name;
+        TString Content;
+    };
     struct TPragma {
         TString Name;           // e.g. "yt.StaticPool"
         TVector<TString> Value; // multi-value
     };
 
     TVector<TPragma> Pragmas;
+    TString DefaultCluster;
+    NYT::TNode Attributes = NYT::TNode::CreateMap();
+    TVector<TFile> Files;
+    NYT::TNode Parameters = NYT::TNode::CreateMap();
+
+    void ValidateFiles() const;
+    void ValidateParameters() const;
+    void AddParameterDefaults(NYT::TNode& values) const;
 
     void AddPragma(TString name, TVector<TString> values);
 

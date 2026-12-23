@@ -4,7 +4,10 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/scope.h>
 #include <util/string/util.h>
+
+#include <clocale>
 
 namespace NYql {
 
@@ -220,6 +223,20 @@ Y_UNIT_TEST(ArbitraryAtomEscaping) {
         "\\u044F \\u0441\\u0442\\u0440\\u043E\\u043A\\u0430\")");
 
     ParseAndPrint("(\"\")", "(\"\")");
+}
+
+Y_UNIT_TEST(ArbitraryAtomEscapingIsLocaleIndependent) {
+    const TString previousLocale = std::setlocale(LC_CTYPE, nullptr);
+    Y_DEFER {
+        std::setlocale(LC_CTYPE, previousLocale.c_str());
+    };
+
+    for (const char* locale : {"C", "ru_RU.CP1251", "ru_RU.KOI8-R"}) {
+        if (!std::setlocale(LC_CTYPE, locale)) {
+            continue; // Single-byte locales may be unavailable on this platform.
+        }
+        ParseAndPrint(R"((" ~\x7F\xFFя\xD1"))", R"((" ~\x7F\xFF\u044F\xD1"))");
+    }
 }
 
 Y_UNIT_TEST(BinaryAtom) {

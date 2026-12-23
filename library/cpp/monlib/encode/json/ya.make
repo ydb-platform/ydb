@@ -2,6 +2,7 @@ LIBRARY()
 
 SRCS(
     json_decoder.cpp
+    json_decoder_helpers.cpp
     json_encoder.cpp
 )
 

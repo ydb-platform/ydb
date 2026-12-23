@@ -6,6 +6,7 @@
 
 #include <library/cpp/containers/absl/flat_hash_map.h>
 #include <ydb/core/base/appdata_fwd.h>
+#include <ydb/core/base/feature_flags.h>
 #include <ydb/core/persqueue/common/logging.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/events.h>
@@ -22,6 +23,7 @@ static constexpr TDuration BUCKET_WINDOW = TDuration::Seconds(1);
 static constexpr TDuration WAKEUP_INTERVAL = TDuration::MilliSeconds(100);
 
 struct TKey {
+    TString Database;
     TString Topic;
     ui32 Partition;
     ui32 Generation;
@@ -30,7 +32,7 @@ struct TKey {
 
     template <typename H>
     friend H AbslHashValue(H h, const TKey& key) {
-        return H::combine(std::move(h), key.Topic, key.Partition, key.Generation);
+        return H::combine(std::move(h), key.Database, key.Topic, key.Partition, key.Generation);
     }
 };
 
@@ -50,6 +52,7 @@ public:
 
     void Handle(TEvWriteSessionsQuoter::TEvNotify::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvWriteSessionsQuoter::TEvAcquireQuota::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvWriteSessionsQuoter::TEvCancel::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvWriteSessionsQuoter::TEvRemove::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx);
     void PassAway() override;
@@ -60,6 +63,7 @@ private:
     void ProcessPending(TCountedLeakyBucket& bucket, const TKey& key, const TActorContext& ctx);
     void AddPending(const TKey& key, const TActorId& actorId, const TActorContext& ctx);
     void RemoveFrontPending(const TKey& key);
+    void ScheduleWakeup(const TActorContext& ctx);
     ui64 GetWriteSessionsInitRps(const TActorContext& ctx);
 
     struct TPendingItem {
@@ -75,20 +79,42 @@ private:
     absl::flat_hash_map<TKey, TCountedLeakyBucket> Buckets;
     absl::flat_hash_map<TKey, std::list<TPendingItem>> Pending;
     absl::flat_hash_map<TActorId, TIndexItem> PendingIndex;
+    bool WakeupScheduled = false;
 };
 
-void TWriteSessionsQuoter::Bootstrap(const TActorContext& ctx) {
+void TWriteSessionsQuoter::Bootstrap(const TActorContext&) {
     Become(&TWriteSessionsQuoter::StateWork);
-    ctx.Send(SelfId(), new TEvents::TEvWakeup());
 }
 
 void TWriteSessionsQuoter::Handle(TEvents::TEvWakeup::TPtr&, const TActorContext& ctx) {
+    WakeupScheduled = false;
     const auto now = ctx.Now();
-    for (auto& [key, bucket] : Buckets) {
-        bucket.Update(now);
-        ProcessPending(bucket, key, ctx);
+    if (!AppData(ctx)->FeatureFlags.GetEnableTopicWriteSessionsInitQuoting()) {
+        for (const auto& [_, pending] : Pending) {
+            for (const auto& item : pending) {
+                ctx.Send(item.ActorId, new TEvWriteSessionsQuoter::TEvQuotaAcquired(now - item.StartPending));
+            }
+        }
+        Pending.clear();
+        PendingIndex.clear();
+        return;
     }
-    ctx.Schedule(WAKEUP_INTERVAL, new TEvents::TEvWakeup());
+
+    for (auto pending = Pending.begin(); pending != Pending.end();) {
+        // ProcessPending can erase the current queue once it is drained.
+        const auto current = pending++;
+        auto& bucket = Buckets.at(current->first);
+        bucket.Update(now);
+        ProcessPending(bucket, current->first, ctx);
+    }
+    ScheduleWakeup(ctx);
+}
+
+void TWriteSessionsQuoter::ScheduleWakeup(const TActorContext& ctx) {
+    if (!WakeupScheduled && !Pending.empty()) {
+        WakeupScheduled = true;
+        ctx.Schedule(WAKEUP_INTERVAL, new TEvents::TEvWakeup());
+    }
 }
 
 ui64 TWriteSessionsQuoter::GetWriteSessionsInitRps(const TActorContext& ctx) {
@@ -100,6 +126,7 @@ void TWriteSessionsQuoter::Handle(TEvWriteSessionsQuoter::TEvNotify::TPtr& ev, c
 
     Buckets.try_emplace(
         TKey{
+            .Database = msg.Database,
             .Topic = msg.Topic,
             .Partition = msg.Partition,
             .Generation = msg.Generation
@@ -111,6 +138,7 @@ void TWriteSessionsQuoter::Handle(TEvWriteSessionsQuoter::TEvNotify::TPtr& ev, c
 void TWriteSessionsQuoter::Handle(TEvWriteSessionsQuoter::TEvAcquireQuota::TPtr& ev, const TActorContext& ctx) {
     const auto& msg = *ev->Get();
     const auto key = TKey{
+        .Database = msg.Database,
         .Topic = msg.Topic,
         .Partition = msg.Partition,
         .Generation = msg.Generation
@@ -129,6 +157,7 @@ void TWriteSessionsQuoter::Handle(TEvWriteSessionsQuoter::TEvAcquireQuota::TPtr&
         return;
     }
 
+    bucket->second.Update(ctx.Now());
     ProcessPending(bucket->second, key, ctx);
 
     if (!bucket->second.TryPush(ctx.Now(), 1)) {
@@ -145,9 +174,23 @@ void TWriteSessionsQuoter::Handle(TEvWriteSessionsQuoter::TEvAcquireQuota::TPtr&
     }
 }
 
+void TWriteSessionsQuoter::Handle(TEvWriteSessionsQuoter::TEvCancel::TPtr& ev, const TActorContext&) {
+    const auto item = PendingIndex.find(ev->Sender);
+    if (item == PendingIndex.end()) {
+        return;
+    }
+
+    const auto pending = Pending.find(item->second.Key);
+    pending->second.erase(item->second.Iterator);
+    if (pending->second.empty()) {
+        Pending.erase(pending);
+    }
+    PendingIndex.erase(item);
+}
+
 void TWriteSessionsQuoter::Handle(TEvWriteSessionsQuoter::TEvRemove::TPtr& ev, const TActorContext& ctx) {
     const auto& msg = *ev->Get();
-    const auto key = TKey{msg.Topic, msg.Partition, msg.Generation};
+    const auto key = TKey{msg.Database, msg.Topic, msg.Partition, msg.Generation};
 
     Buckets.erase(key);
 
@@ -192,6 +235,7 @@ void TWriteSessionsQuoter::AddPending(const TKey& key, const TActorId& actorId, 
     auto& pending = Pending[key];
     pending.push_back(TPendingItem{actorId, ctx.Now()});
     PendingIndex.emplace(actorId, TIndexItem{key, std::prev(pending.end())});
+    ScheduleWakeup(ctx);
 }
 
 void TWriteSessionsQuoter::RemoveFrontPending(const TKey& key) {
@@ -204,6 +248,7 @@ STFUNC(TWriteSessionsQuoter::StateWork) {
     switch (ev->GetTypeRewrite()) {
         HFunc(TEvWriteSessionsQuoter::TEvNotify, Handle);
         HFunc(TEvWriteSessionsQuoter::TEvAcquireQuota, Handle);
+        HFunc(TEvWriteSessionsQuoter::TEvCancel, Handle);
         HFunc(TEvWriteSessionsQuoter::TEvRemove, Handle);
         HFunc(TEvents::TEvWakeup, Handle);
         sFunc(NActors::TEvents::TEvPoison, PassAway);

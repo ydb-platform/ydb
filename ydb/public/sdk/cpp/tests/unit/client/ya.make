@@ -1,7 +1,10 @@
 RECURSE(
     build_info
+    cms
+    config
     connection_string
     coordination
+    discovery
     discovery_mutator
     draft
     driver
@@ -18,6 +21,7 @@ RECURSE(
     row_ranges
     retry
     retry_range
+    scheme
     table
     value
 )

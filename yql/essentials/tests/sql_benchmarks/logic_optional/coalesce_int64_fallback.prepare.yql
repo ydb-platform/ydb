@@ -1,0 +1,6 @@
+SELECT
+    Nothing(Int64?) AS value,
+    Unwrap(index / 2) AS fallback
+FROM
+    Input
+;

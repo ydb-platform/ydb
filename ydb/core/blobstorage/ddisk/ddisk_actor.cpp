@@ -5,7 +5,6 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/blobstorage/base/common_latency_hist_bounds.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
-#include <ydb/core/util/stlog.h>
 
 #if defined(__linux__)
 #include <unistd.h>
@@ -76,6 +75,24 @@ namespace NKikimr::NDDisk {
             SendReply(*ev, std::move(result));
             return;
         }
+        if constexpr (requires { record.GetInstruction(); }) {
+            // The fan-out actor reads the payload before forwarding; reject a PayloadId that does not
+            // refer to an attached payload instead of throwing from TEventPB::GetPayload().
+            const TWriteInstruction instr(record.GetInstruction());
+            if (instr.PayloadId && *instr.PayloadId >= ev->Get()->GetPayloadCount()) {
+                const TString errorReason = TStringBuilder() << "payload id is out of range: PayloadId="
+                    << *instr.PayloadId << ", payloadCount=" << ev->Get()->GetPayloadCount();
+                YDB_LOG_DEBUG("TDDiskActor::HandlePersistentBufferWriteRequest validation failed",
+                    {"reason", errorReason},
+                    {"DDiskId", DDiskId},
+                    {"evType", ev->GetTypeRewrite()},
+                    {"sender", ev->Sender},
+                    {"cookie", ev->Cookie},
+                    {"ICSession", ev->InterconnectSession});
+                RejectQuery(*ev, NKikimrBlobStorage::NDDisk::TReplyStatus::INCORRECT_REQUEST, errorReason);
+                return;
+            }
+        }
         if constexpr (requires { record.ChecksumsSize(); record.GetSelector(); }) {
             if (!Config.EnableChecksums) {
                 // Do not forward sender-supplied checksums into the checksum-less PB v0 format.
@@ -137,8 +154,9 @@ namespace {
 
     TDDiskActor::TDDiskActor(TVDiskConfig::TBaseInfo&& baseInfo, TIntrusivePtr<TBlobStorageGroupInfo> info,
             TPersistentBufferFormat&& pbFormat, TDDiskConfig&& ddiskConfig,
-            TIntrusivePtr<NMonitoring::TDynamicCounters> counters, const std::vector<ui32>& initPersistentBufferChunks,
-            ui64 persistentBufferUniqueId, TIntrusivePtr<TPDiskParams> pDiskParams, NPDisk::TDiskFormatPtr diskFormat
+            TIntrusivePtr<NMonitoring::TDynamicCounters> counters, const std::vector<TPersistentBufferChunk>& initPersistentBufferChunks,
+            ui64 persistentBufferUniqueId, ui64 persistentBufferWriteSequence,
+            TIntrusivePtr<TPDiskParams> pDiskParams, NPDisk::TDiskFormatPtr diskFormat
 #if defined(__linux__)
             , std::shared_ptr<NPDisk::IUringRouterClient> uringRouter
 #endif
@@ -146,15 +164,15 @@ namespace {
         : TDDiskActor(std::move(baseInfo), std::move(info), std::move(pbFormat), std::move(ddiskConfig), counters, true)
     {
         PersistentBufferUniqueId = persistentBufferUniqueId;
+        PersistentBufferWriteSequence = persistentBufferWriteSequence;
         PDiskParams = pDiskParams;
         DiskFormat = std::move(diskFormat);
 #if defined(__linux__)
         UringRouter = std::move(uringRouter);
 #endif
         InitPersistentBuffer();
-        for (auto idx : initPersistentBufferChunks) {
-            auto [it, inserted] = PersistentBufferDataSectorsInfo.insert({idx, {}});
-            it->second.resize(SectorInChunk);
+        for (const auto& [idx, ignoreHeadersThroughSequence] : initPersistentBufferChunks) {
+            auto [it, inserted] = PersistentBufferRestoreChunks.try_emplace(idx);
             if (!inserted) {
                 YDB_LOG_ERROR("TDDiskActor::TDDiskActor persistent buffer has duplicated chunk index in log",
                     {"marker", "BSDD10"},
@@ -163,6 +181,8 @@ namespace {
                     {"chunkIdx", idx});
                 continue;
             }
+            it->second.IgnoreHeadersThroughSequence = ignoreHeadersThroughSequence;
+            it->second.DataSectorChecksums.resize(SectorInChunk);
             PersistentBufferSpaceAllocator.AddNewChunk(idx);
             ++*Counters.Chunks.ChunksOwned;
         }
@@ -348,6 +368,7 @@ namespace {
         YDB_LOG_DEBUG("TDDiskActor::Bootstrap",
             {"marker", "BSDD09"},
             {"DDiskId", DDiskId});
+        PublishHealthAndSchedule();
         if (IsPersistentBufferActor) {
             InitUring();
             Become(&TThis::StateFuncPersistentBuffer);
@@ -367,6 +388,32 @@ namespace {
             }
             InitPDiskInterface();
         }
+    }
+
+    void TDDiskActor::PublishHealth() {
+        using TStatus = NKikimrWhiteboard::TDDiskStateInfo;
+        auto status = TStatus::Initializing;
+        TString reason;
+        // Keep the owner rejection reason if another failure occurs while draining.
+        if (Broken || PDiskOwnerLost) {
+            status = TStatus::Broken;
+            reason = PDiskOwnerLost ? HealthStoppingReason : BrokenReason;
+        } else if (Stopping) {
+            status = TStatus::Stopping;
+            reason = HealthStoppingReason;
+        } else if (IsPersistentBufferActor ? PersistentBufferReady : LogReplayComplete) {
+            status = TStatus::Ready;
+        }
+
+        Send(NNodeWhiteboard::MakeNodeWhiteboardServiceId(SelfId().NodeId()),
+            NActors::NewEvent<NNodeWhiteboard::TEvWhiteboard::TEvDDiskHealthUpdate>(BaseInfo.PDiskId, BaseInfo.VDiskSlotId,
+                BaseInfo.InitOwnerRound, IsPersistentBufferActor, status, std::move(reason), Config.HealthReportPeriod * 3,
+                BaseInfo.StoragePoolName));
+    }
+
+    void TDDiskActor::PublishHealthAndSchedule() {
+        PublishHealth();
+        Schedule(Config.HealthReportPeriod, NActors::NewEvent<TEvPrivate::TEvPublishHealth>());
     }
 
     bool TDDiskActor::IsBroken() const {
@@ -396,6 +443,7 @@ namespace {
         BrokenReason = reason
             ? std::move(reason)
             : TString("DDisk is broken");
+        PublishHealth();
         CancelRetries();
 
         YDB_LOG_ERROR("TDDiskActor entered Broken state",
@@ -409,6 +457,9 @@ namespace {
             PendingPersistentBufferEvents.pop();
             RejectQuery(*ev, NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR, GetBrokenReason());
         }
+        // An unfinished restore never resumes, and its candidates can take gigabytes.
+        PersistentBufferRestoreRecords.clear();
+        PersistentBufferRestoreChunks.clear();
 
         // Complete actor-owned fallback operations immediately. Submitted io_uring operations
         // post their result events later; the actor normalizes those to ERROR because Broken is
@@ -481,6 +532,11 @@ namespace {
             HandleSyncSourceUndelivered(ev->Cookie, sourceType == TEv::EvReadPersistentBuffer);
             return;
         }
+        if (sourceType == TEvents::TSystem::Subscribe && SubscribedInterconnectSessions.contains(ev->Sender)) {
+            // the client's interconnect session is already gone
+            HandleInterconnectSessionLost(ev->Sender);
+            return;
+        }
     }
 
     STFUNC(TDDiskActor::StateFuncDDisk) {
@@ -502,6 +558,8 @@ namespace {
 
             hFunc(TEvents::TEvUndelivered, Handle)
             hFunc(TEvents::TEvGone, HandleGone)
+            hFunc(TEvInterconnect::TEvNodeDisconnected, Handle)
+            IgnoreFunc(TEvInterconnect::TEvNodeConnected)
 
             hFunc(TEvReadResult, Handle)
 
@@ -529,6 +587,7 @@ namespace {
             hFunc(NMon::TEvHttpInfo, Handle)
 
             hFunc(TEvents::TEvWakeup, HandleWakeup);
+            cFunc(TEvPrivate::EvPublishHealth, PublishHealthAndSchedule)
             cFunc(TEvents::TSystem::Poison, PassAway)
             cFunc(TEvPrivate::EvBeginStopping, HandleBeginStopping)
         )
@@ -570,6 +629,8 @@ namespace {
             hFunc(TEvPrivate::TEvWritePersistentBufferPart, Handle)
 
             hFunc(TEvents::TEvUndelivered, Handle)
+            hFunc(TEvInterconnect::TEvNodeDisconnected, Handle)
+            IgnoreFunc(TEvInterconnect::TEvNodeConnected)
 
             hFunc(TEvPrivate::TEvHandlePersistentBufferEventForChunk, Handle)
             hFunc(TEvPrivate::TEvDeallocatePersistentBufferChunkResult, Handle)
@@ -586,6 +647,7 @@ namespace {
             IgnoreFunc(NNodeWhiteboard::TEvWhiteboard::TEvVDiskStateUpdate)
 
             hFunc(TEvents::TEvWakeup, HandleWakeup);
+            cFunc(TEvPrivate::EvPublishHealth, PublishHealthAndSchedule)
             cFunc(TEvents::TSystem::Poison, PassAway)
             cFunc(TEvPrivate::EvBeginStopping, HandleBeginStopping)
 
@@ -610,7 +672,7 @@ namespace {
                 {"source", source},
                 {"status", NKikimrProto::EReplyStatus_Name(status)},
                 {"errorReason", errorReason});
-            BeginStopping(errorReason);
+            BeginStopping(errorReason, IsPDiskOwnerError(status));
             return false;
         default:
             Y_ABORT("Unexpected PDisk status %s in %.*s: %s",
@@ -692,12 +754,8 @@ namespace {
 
         for (const auto& [tabletId, pending] : TabletChunkDeletionReplies) {
             Y_UNUSED(tabletId);
-            auto reply = std::make_unique<IEventHandle>(pending.ReplyTo, SelfId(),
-                new TEvDeleteTabletChunksResult(status, reason), 0, pending.Cookie);
-            if (pending.InterconnectSession) {
-                reply->Rewrite(TEvInterconnect::EvForward, pending.InterconnectSession);
-            }
-            TActivationContext::Send(reply.release());
+            SendReply(pending.ReplyTo, pending.Cookie, pending.InterconnectSession,
+                std::make_unique<TEvDeleteTabletChunksResult>(status, reason));
         }
         TabletChunkDeletionReplies.clear();
     }
@@ -770,6 +828,7 @@ namespace {
             cFunc(TEvPrivate::EvFinishStopping, FinishStopping)
             cFunc(TEvPrivate::EvCompleteStop, CompleteStop)
             cFunc(TEvPrivate::EvStopIoTimeout, HandleStopIoTimeout)
+            cFunc(TEvPrivate::EvPublishHealth, PublishHealthAndSchedule)
             hFunc(TEvCollectTabletStats, Handle)
             hFunc(TEvGetTabletStats, Handle)
             hFunc(NMon::TEvHttpInfo, Handle)
@@ -791,15 +850,23 @@ namespace {
         BeginStopping("io_uring router rejected submission");
     }
 
-    void TDDiskActor::BeginStopping(TString reason) {
+    void TDDiskActor::BeginStopping(TString reason, bool pdiskOwnerLost) {
         if (Stopping) {
             return;
         }
         Stopping = true;
+        PDiskOwnerLost = pdiskOwnerLost;
+        HealthStoppingReason = reason;
+        PublishHealth();
         MemoryMetric.Close();
         SpaceMetric.Close();
         OperationMetric.Close();
         PersistentBufferRegistrationTokens.clear();
+        // Do not leave subscriber entries behind in the clients' interconnect sessions.
+        for (const TActorId& sessionId : SubscribedInterconnectSessions) {
+            Send(sessionId, NActors::NewEvent<TEvents::TEvUnsubscribe>());
+        }
+        SubscribedInterconnectSessions.clear();
         Become(&TThis::StateFuncStopping);
         YDB_LOG_NOTICE("DDisk stopping", {"DDiskId", DDiskId}, {"reason", reason});
         if (IsPersistentBufferActor) {
@@ -824,10 +891,10 @@ namespace {
         const ui64 previous = DirectIoState.fetch_or(DirectIoStopping, std::memory_order_acq_rel);
         if (!(previous & ~DirectIoFlags)) {
             // Includes fallback: cancellation results must precede destruction.
-            Send(SelfId(), new TEvPrivate::TEvFinishStopping);
+            Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvFinishStopping>());
         }
         if ((previous & ~DirectIoFlags) || !PersistentBufferGone || ChunkManager.IsReservationInFlight()) {
-            Schedule(StopIoTimeout, new TEvPrivate::TEvStopIoTimeout);
+            Schedule(StopIoTimeout, NActors::NewEvent<TEvPrivate::TEvStopIoTimeout>());
         }
     }
 
@@ -848,14 +915,15 @@ namespace {
         UringRouter.reset();
 #endif
         CountersBase->RemoveSubgroupChain(CountersChain);
+        Send(NNodeWhiteboard::MakeNodeWhiteboardServiceId(SelfId().NodeId()),
+            NActors::NewEvent<NNodeWhiteboard::TEvWhiteboard::TEvDDiskStateDelete>(BaseInfo.PDiskId, BaseInfo.VDiskSlotId,
+                BaseInfo.InitOwnerRound, IsPersistentBufferActor));
         if (IsPersistentBufferActor) {
-            Send(NNodeWhiteboard::MakeNodeWhiteboardServiceId(SelfId().NodeId()),
-                new NNodeWhiteboard::TEvWhiteboard::TEvDDiskStateDelete(BaseInfo.PDiskId, BaseInfo.VDiskSlotId, BaseInfo.InitOwnerRound));
             if (ParentDDiskId) {
-                Send(ParentDDiskId, new TEvents::TEvGone());
+                Send(ParentDDiskId, NActors::NewEvent<TEvents::TEvGone>());
             }
         } else {
-            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvents::TEvGone());
+            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvents::TEvGone>());
         }
         if (TabletStatsActor) {
             Send(TabletStatsActor, new TEvents::TEvPoison());
@@ -875,7 +943,7 @@ namespace {
             if ((previous & DirectIoStopping) && (previous & ~DirectIoFlags) == 1) {
                 // Result events were published before retirement. The final mailbox
                 // turn must process them before destroying the actor's request state.
-                actorSystem->Send(actorId, new TEvPrivate::TEvFinishStopping);
+                actorSystem->Send(actorId, NActors::NewEvent<TEvPrivate::TEvFinishStopping>());
             }
         }
 #else
@@ -924,7 +992,7 @@ namespace {
         ReleaseUncommittedChunks();
         // A queued retry can have posted a cancellation result ahead of this
         // barrier. Do not let child Gone bypass that final result turn.
-        Send(SelfId(), new TEvPrivate::TEvCompleteStop);
+        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvCompleteStop>());
     }
 
     void TDDiskActor::CompleteStop() {

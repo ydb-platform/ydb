@@ -229,6 +229,35 @@ Y_UNIT_TEST(PropagatesUniversalDefinePredicate) {
 
 } // Y_UNIT_TEST_SUITE(TMatchRecognizeTypeAnnotation)
 
+Y_UNIT_TEST_SUITE(TTypeAnnotationRestart) {
+Y_UNIT_TEST(VisitsSiblingsAndDefersSharedReplacement) {
+    TExprContext ctx;
+    TTypeAnnotationContext types;
+    const auto request = ctx.NewCallable(TPositionHandle{}, "RequestRestart", {});
+    const auto sibling = ctx.NewCallable(TPositionHandle{}, "Sibling", {});
+    auto root = ctx.NewList(TPositionHandle{}, {request, sibling, ctx.NewCallable(TPositionHandle{}, "Parent", {request})});
+    bool restartCompleted = false;
+    auto callableTransformer = CreateFunctorTransformer([&](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& context) {
+        if (input->IsCallable("RequestRestart")) {
+            output = context.NewCallable(input->Pos(), "Replacement", {});
+            return IGraphTransformer::TStatus(IGraphTransformer::TStatus::Repeat, /*hasRestart=*/true);
+        }
+        UNIT_ASSERT_C(input->IsCallable("Sibling") || restartCompleted, input->Content());
+        input->SetTypeAnn(context.MakeType<TUnitExprType>());
+        return IGraphTransformer::TStatus(IGraphTransformer::TStatus::Ok);
+    });
+    auto transformer = CreateTypeAnnotationTransformer(callableTransformer, types);
+    TExprNode::TPtr output;
+    const auto status = transformer->Transform(root, output, ctx);
+    UNIT_ASSERT(status.Level == IGraphTransformer::TStatus::Repeat && status.HasRestart);
+    UNIT_ASSERT(sibling->GetTypeAnn());
+    UNIT_ASSERT(!output->Head().GetTypeAnn());
+    restartCompleted = true;
+    root = output;
+    UNIT_ASSERT(transformer->Transform(root, output, ctx) == IGraphTransformer::TStatus::Ok);
+}
+} // Y_UNIT_TEST_SUITE(TTypeAnnotationRestart)
+
 Y_UNIT_TEST_SUITE(TLazyBindTypeAnnotation) {
 
 struct TLazyBindFixture {

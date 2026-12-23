@@ -2588,7 +2588,7 @@ Y_UNIT_TEST_SUITE(KqpConstraints) {
 
             auto result = db.ExecuteQuery(query, TTxControl::NoTx()).GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::GENERIC_ERROR, result.GetIssues().ToString());
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Default values are not supported in column tables");
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Default values for column tables are disabled");
         }
     }
 
@@ -3121,6 +3121,46 @@ Y_UNIT_TEST_SUITE(KqpConstraints) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(AlterColumnDropDefaultAndNotNull, DropDefaultFirst) {
+        TConstraintsFixture fixture;
+        fixture.Exec("CREATE TABLE TestTable (id Uint64 NOT NULL, value Int32 NOT NULL DEFAULT 5, PRIMARY KEY (id));");
+        fixture.Exec(DropDefaultFirst
+            ? "ALTER TABLE TestTable ALTER COLUMN value DROP DEFAULT, ALTER COLUMN value DROP NOT NULL;"
+            : "ALTER TABLE TestTable ALTER COLUMN value DROP NOT NULL, ALTER COLUMN value DROP DEFAULT;");
+        fixture.CheckNoDefault("/Root/TestTable", {"value"});
+
+        fixture.Exec("INSERT INTO TestTable (id) VALUES (1u);");
+        fixture.Exec("INSERT INTO TestTable (id, value) VALUES (2u, NULL);");
+        fixture.Check("SELECT id, value FROM TestTable ORDER BY id;", "[[1u;#];[2u;#]]");
+    }
+
+    Y_UNIT_TEST(TableServiceAlterSequenceDefaultAndNullability) {
+        TConstraintsFixture fixture;
+        fixture.Exec("CREATE TABLE TestTable (k Serial, seq_first Int64 NOT NULL, null_first Int64 NOT NULL, "
+                     "both Int64 NOT NULL, PRIMARY KEY (k));");
+        Ydb::Table::AlterTableRequest request;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(R"(
+            path: "/Root/TestTable"
+            alter_columns { name: "seq_first" from_sequence { name: "/Root/TestTable/_serial_column_k" } }
+            alter_columns { name: "seq_first" not_null: false }
+            alter_columns { name: "null_first" not_null: false }
+            alter_columns { name: "null_first" from_sequence { name: "/Root/TestTable/_serial_column_k" } }
+            alter_columns { name: "both" not_null: false from_sequence { name: "/Root/TestTable/_serial_column_k" } }
+        )", &request));
+        const auto result = fixture.TableRpc<Ydb::Table::AlterTableResponse>(std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL_C(result.operation().status(), Ydb::StatusIds::SUCCESS, result.DebugString());
+
+        const auto describe = fixture.Kikimr.GetTestClient().Ls("/Root/TestTable");
+        const auto& table = describe->Record.GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.ColumnsSize(), 4);
+        for (const auto& column : table.GetColumns()) {
+            if (column.GetName() != "k") {
+                UNIT_ASSERT_C(!column.GetNotNull(), column.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromSequence(), "/Root/TestTable/_serial_column_k");
+            }
+        }
+    }
+
     Y_UNIT_TEST(AlterTableSetDefaultNull) {
         NKikimrConfig::TAppConfig appConfig;
 
@@ -3591,7 +3631,7 @@ Y_UNIT_TEST_SUITE(KqpConstraints) {
             )";
             auto result = session.ExecuteQuery(query, TTxControl::NoTx()).GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::GENERIC_ERROR, result.GetIssues().ToString());
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Default values are not supported in column tables");
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Default values for column tables are disabled");
         }
     }
 
@@ -3697,7 +3737,7 @@ Y_UNIT_TEST_SUITE(KqpConstraints) {
             )";
             auto result = session.ExecuteQuery(query, TTxControl::NoTx()).GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::GENERIC_ERROR, result.GetIssues().ToString());
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Default values are not supported in column tables");
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Default values for column tables are disabled");
         }
     }
 
@@ -6829,7 +6869,7 @@ Y_UNIT_TEST_SUITE(KqpConstraints) {
     }
 
     Y_UNIT_TEST_TWIN(DefaultNullTableServiceCreateAndWrite, CompileTimeDefaults) {
-        TConstraintsFixture fixture(DefaultsSettings(CompileTimeDefaults, false));
+        TConstraintsFixture fixture(DefaultsSettings(CompileTimeDefaults, false).SetDisablePgCompatibility(false));
         for (const bool optionalLiteral : {false, true}) {
             Ydb::Table::CreateTableRequest request;
             UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(R"(
@@ -7070,7 +7110,7 @@ Y_UNIT_TEST_SUITE(KqpConstraints) {
     }
 
     Y_UNIT_TEST_TWIN(DefaultNullCreateAndWrite, CompileTimeDefaults) {
-        TConstraintsFixture fixture(DefaultsSettings(CompileTimeDefaults));
+        TConstraintsFixture fixture(DefaultsSettings(CompileTimeDefaults).SetDisablePgCompatibility(false));
         fixture.Exec(R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
@@ -7155,7 +7195,7 @@ Y_UNIT_TEST_SUITE(KqpConstraints) {
     }
 
     Y_UNIT_TEST_TWIN(DefaultNullBulkUpsert, CompileTimeDefaults) {
-        TConstraintsFixture fixture(DefaultsSettings(CompileTimeDefaults));
+        TConstraintsFixture fixture(DefaultsSettings(CompileTimeDefaults).SetDisablePgCompatibility(false));
         fixture.Exec(R"(
             CREATE TABLE BulkTable (k Int32 NOT NULL, value String DEFAULT NULL,
                 number Uint32 DEFAULT NULL, pg_text PgText DEFAULT NULL, plain String, PRIMARY KEY (k));
@@ -7219,7 +7259,7 @@ Y_UNIT_TEST_SUITE(KqpConstraints) {
     }
 
     Y_UNIT_TEST_TWIN(DefaultNullAddWithoutBackfill, CompileTimeDefaults) {
-        TConstraintsFixture fixture(DefaultsSettings(CompileTimeDefaults));
+        TConstraintsFixture fixture(DefaultsSettings(CompileTimeDefaults).SetDisablePgCompatibility(false));
         fixture.Exec("CREATE TABLE TestTable (k Int32 NOT NULL, value String, PRIMARY KEY (k));");
         fixture.Exec("INSERT INTO TestTable (k, value) VALUES (1, 'existing'), (2, NULL);");
         fixture.Exec("ALTER TABLE TestTable ADD COLUMN extra Uint32 DEFAULT NULL;");
@@ -7601,7 +7641,7 @@ Y_UNIT_TEST_SUITE(KqpConstraints) {
     }
 
     Y_UNIT_TEST_TWIN(DefaultNullPostgreSqlTypes, CompileTimeDefaults) {
-        TConstraintsFixture fixture(DefaultsSettings(CompileTimeDefaults));
+        TConstraintsFixture fixture(DefaultsSettings(CompileTimeDefaults).SetDisablePgCompatibility(false));
         fixture.Exec(R"(
             CREATE TABLE TestTable (k Int32 NOT NULL,
                 value PgText DEFAULT 'original'pt, number PgInt4 DEFAULT NULL, PRIMARY KEY (k));
@@ -7624,7 +7664,7 @@ Y_UNIT_TEST_SUITE(KqpConstraints) {
     }
 
     Y_UNIT_TEST(DefaultNullConstraintValidation) {
-        TConstraintsFixture fixture(DefaultsSettings(true));
+        TConstraintsFixture fixture(DefaultsSettings(true).SetDisablePgCompatibility(false));
         fixture.Reject(R"(
             CREATE TABLE TestTable (k Int32 NOT NULL,
                 value Int32 DEFAULT NULL GENERATED ALWAYS AS (k + 1) STORED, PRIMARY KEY (k));
@@ -7662,7 +7702,7 @@ Y_UNIT_TEST_SUITE(KqpConstraints) {
     }
 
     Y_UNIT_TEST_TWIN(DefaultNullExpressionCreateAndWrite, CompileTimeDefaults) {
-        TConstraintsFixture fixture(DefaultsSettings(CompileTimeDefaults));
+        TConstraintsFixture fixture(DefaultsSettings(CompileTimeDefaults).SetDisablePgCompatibility(false));
         fixture.Exec(R"(
             CREATE TABLE TestTable (k Int32 NOT NULL,
                 value String DEFAULT CAST(NULL AS String),
@@ -7685,7 +7725,7 @@ Y_UNIT_TEST_SUITE(KqpConstraints) {
     }
 
     Y_UNIT_TEST_TWIN(DefaultNullExpressionAddWithoutBackfill, CompileTimeDefaults) {
-        TConstraintsFixture fixture(DefaultsSettings(CompileTimeDefaults));
+        TConstraintsFixture fixture(DefaultsSettings(CompileTimeDefaults).SetDisablePgCompatibility(false));
         fixture.Exec(R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,

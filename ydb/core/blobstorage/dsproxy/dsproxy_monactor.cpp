@@ -386,7 +386,7 @@ public:
 
         Mon->TimeStats.Render(str);
 
-        Send(Ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
+        Send(Ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
         PassAway();
     }
 };
@@ -481,9 +481,9 @@ public:
     // All states
     void StartPeriodicProcesses() {
         const ui64 generation = ++PeriodicGeneration;
-        Schedule(TDuration::Seconds(5), new TEvMonUpdate(generation));
-        Send(SelfId(), new TEvThroughputUpdate(generation));
-        Send(SelfId(), new TEvNodeWhiteboardNotify(generation));
+        Schedule(TDuration::Seconds(5), NActors::NewEvent<TEvMonUpdate>(generation));
+        Send(SelfId(), NActors::NewEvent<TEvThroughputUpdate>(generation));
+        Send(SelfId(), NActors::NewEvent<TEvNodeWhiteboardNotify>(generation));
     }
 
     void Handle(TEvMonUpdate::TPtr& ev) {
@@ -491,7 +491,7 @@ public:
             return;
         }
         Mon->Update();
-        Schedule(TDuration::Seconds(5), new TEvMonUpdate(PeriodicGeneration));
+        Schedule(TDuration::Seconds(5), NActors::NewEvent<TEvMonUpdate>(PeriodicGeneration));
     }
 
     void Handle(TEvThroughputUpdate::TPtr& ev) {
@@ -499,7 +499,7 @@ public:
             return;
         }
         Mon->ThroughputUpdate();
-        Schedule(TDuration::Seconds(15), new TEvThroughputUpdate(PeriodicGeneration));
+        Schedule(TDuration::Seconds(15), NActors::NewEvent<TEvThroughputUpdate>(PeriodicGeneration));
     }
 
     void NotifyNodeWhiteboard() {
@@ -516,19 +516,14 @@ public:
             return;
         }
         NotifyNodeWhiteboard();
-        Schedule(TDuration::Seconds(15), new TEvNodeWhiteboardNotify(PeriodicGeneration));
-    }
-
-    void Handle(TEvThroughputAddRequest::TPtr& ev) {
-        TEvThroughputAddRequest *msg = ev->Get();
-        Mon->CountThroughput(msg->PutHandleClass, msg->Bytes);
+        Schedule(TDuration::Seconds(15), NActors::NewEvent<TEvNodeWhiteboardNotify>(PeriodicGeneration));
     }
 
     std::deque<NMon::TEvHttpInfo::TPtr> MonQueue;
 
     void Handle(NMon::TEvHttpInfo::TPtr &ev) {
         if (MonQueue.empty()) {
-            Send(ProxyId, new TEvRequestProxySessionsState);
+            Send(ProxyId, NActors::NewEvent<TEvRequestProxySessionsState>());
         }
         MonQueue.push_back(ev);
     }
@@ -554,7 +549,6 @@ public:
             Mon->PrepareForDormancy();
             NotifyNodeWhiteboard();
         } else {
-            Mon->ResetThroughput();
             StartPeriodicProcesses();
         }
     }
@@ -570,7 +564,6 @@ public:
             hFunc(TEvMonUpdate, Handle);
             hFunc(TEvThroughputUpdate, Handle);
             hFunc(TEvNodeWhiteboardNotify, Handle);
-            hFunc(TEvThroughputAddRequest, Handle);
             hFunc(TEvProxySessionsState, Handle);
             hFunc(TEvBlobStorage::TEvConfigureProxy, Handle);
             hFunc(TEvSetProxyDormant, Handle);

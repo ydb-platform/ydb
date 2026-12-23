@@ -101,7 +101,7 @@ public:
     void Handle(NKikimr::NKqp::TEvKqpExecuter::TEvExecuterProgress::TPtr& ev) {
         try {
             if (ProgressCallback_) {
-                ProgressCallback_(QueryId_, ev->Get()->Record);
+                ProgressCallback_(ev->Get()->Record);
             }
         } catch (...) {
             Cerr << CerrColors_.Red() << "Got unexpected exception during progress callback: " << CurrentExceptionMessage()

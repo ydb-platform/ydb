@@ -3,6 +3,7 @@
 #include <ydb/library/yaml_config/tools/util/defaults.h>
 #include <ydb/library/yaml_config/public/yaml_config.h>
 #include <ydb/library/yaml_config/yaml_config.h>
+#include <ydb/library/yaml_json/yaml_to_json.h>
 #include "rpc_config_base.h"
 
 #include <ydb/core/base/path.h>
@@ -158,54 +159,8 @@ using TEvBootstrapClusterRequest =
 using namespace NActors;
 using namespace Ydb;
 
-struct BSConfigApiShim {
-    std::optional<bool> SwitchDedicatedStorageSection;
-    std::optional<TString> MainConfig;
-    std::optional<TString> StorageConfig;
-    bool DedicatedConfigMode = false;
-};
-
-BSConfigApiShim ConvertConfigReplaceRequest(const auto& request) {
-    BSConfigApiShim result;
-
-    auto fillConfigs = [&](const auto& configBundle) {
-        if (configBundle.has_main_config()) {
-            result.MainConfig = configBundle.main_config();
-        }
-
-        if (configBundle.has_storage_config()) {
-            result.StorageConfig = configBundle.storage_config();
-        }
-    };
-
-    switch (request.action_case()) {
-        case Ydb::Config::ReplaceConfigRequest::ActionCase::kReplaceEnableDedicatedStorageSection:
-            result.SwitchDedicatedStorageSection = true;
-            result.DedicatedConfigMode = true;
-            fillConfigs(request.replace_enable_dedicated_storage_section());
-            break;
-        case Ydb::Config::ReplaceConfigRequest::ActionCase::kReplaceDisableDedicatedStorageSection:
-            result.SwitchDedicatedStorageSection = false;
-            result.MainConfig = request.replace_disable_dedicated_storage_section();
-            break;
-        case Ydb::Config::ReplaceConfigRequest::ActionCase::kReplaceWithDedicatedStorageSection:
-            result.DedicatedConfigMode = true;
-            fillConfigs(request.replace_with_dedicated_storage_section());
-            break;
-        case Ydb::Config::ReplaceConfigRequest::ActionCase::kReplace:
-            result.MainConfig = request.replace();
-            break;
-        case Ydb::Config::ReplaceConfigRequest::ActionCase::ACTION_NOT_SET:
-            break; // TODO: handle as error?
-    }
-
-    return result;
-}
-
 bool CopyToConfigRequest(const Ydb::Config::ReplaceConfigRequest &from, NKikimrBlobStorage::TConfigRequest *to) {
-    auto shim = ConvertConfigReplaceRequest(from);
-
-    to->CopyFrom(NKikimr::NYaml::BuildInitDistributedStorageCommand(shim.MainConfig.value_or(TString{})));
+    to->CopyFrom(NKikimr::NYaml::BuildInitDistributedStorageCommand(from.replace()));
     return true;
 }
 
@@ -283,18 +238,17 @@ public:
     void Bootstrap(const TActorContext& ctx) {
         TRpcBase::Bootstrap(ctx);
         auto *self = Self();
-        self->OnBootstrap();
+        if (!self->OnBootstrap()) {
+            return;
+        }
         const auto& request = *GetProtoRequest();
-        auto shim = ConvertConfigReplaceRequest(request);
-        if (shim.MainConfig) {
-            if (NYamlConfig::IsDatabaseConfig(*shim.MainConfig)) {
-                DatabaseConfig = shim.MainConfig;
-                if (!ResolveTargetDatabase()) {
-                    return;
-                }
-                CheckDatabaseAuthorization(*TargetDatabase);
+        if (NYamlConfig::IsDatabaseConfig(request.replace())) {
+            DatabaseConfig = request.replace();
+            if (!ResolveTargetDatabase()) {
                 return;
             }
+            CheckDatabaseAuthorization(*TargetDatabase);
+            return;
         }
         if (!NKikimr::IsAdministrator(AppData(), Request_->GetInternalToken().Get())) {
             self->Reply(Ydb::StatusIds::UNAUTHORIZED, "User is not a cluster administrator.",
@@ -315,6 +269,14 @@ public:
     bool ValidateRequest(Ydb::StatusIds::StatusCode& status, NYql::TIssues& issues) override {
         const auto& request = *GetProtoRequest();
 
+        if (!request.has_replace()) {
+            status = Ydb::StatusIds::BAD_REQUEST;
+            issues.AddIssue(request.action_case() == Ydb::Config::ReplaceConfigRequest::ACTION_NOT_SET
+                ? "Missing configuration."
+                : "Dedicated storage configuration is no longer supported. Supply a single config.yaml.");
+            return false;
+        }
+
         auto* csk = AppData()->ConfigSwissKnife;
 
         if (csk && !csk->VerifyReplaceRequest(request, status, issues)) {
@@ -332,18 +294,7 @@ public:
         auto *cmd = ev.Record.MutableReplaceStorageConfig();
 
         auto *protoRequest = GetProtoRequest();
-        auto shim = ConvertConfigReplaceRequest(*protoRequest);
-
-        if (shim.MainConfig) {
-            cmd->SetYAML(*shim.MainConfig);
-        }
-        if (shim.StorageConfig) {
-            cmd->SetStorageYAML(*shim.StorageConfig);
-        }
-        if (shim.SwitchDedicatedStorageSection) {
-            cmd->SetSwitchDedicatedStorageSection(*shim.SwitchDedicatedStorageSection);
-        }
-        cmd->SetDedicatedStorageSectionConfigMode(shim.DedicatedConfigMode);
+        cmd->SetYAML(protoRequest->replace());
         cmd->SetUserToken(Request_->GetSerializedToken());
         cmd->SetPeerName(Request_->GetPeerName());
         cmd->SetDryRun(protoRequest->dry_run());
@@ -355,32 +306,29 @@ public:
     {}
 
     bool IsDistconfEnableQuery() const {
-        NKikimrConfig::TAppConfig newConfig;
-        try {
-            auto shim = ConvertConfigReplaceRequest(*GetProtoRequest());
-            auto config = shim.StorageConfig
-                ? NFyaml::TDocument::Parse(*shim.StorageConfig)
-                : NFyaml::TDocument::Parse(shim.MainConfig.value_or(TString{"{}"}));
-            newConfig = NYamlConfig::YamlToProto(config.Root(), true, true);
-        } catch (const std::exception&) {
-            return false; // assuming no distconf enabled in this config
+        const auto& yaml = GetProtoRequest()->replace();
+        const auto document = YAML::Load(yaml);
+        Y_ENSURE(document.IsMap(), "YAML root must be an object");
+        const auto nested = document["config"];
+        const auto& config = nested || document["metadata"] ? nested : document;
+        Y_ENSURE(config && config.IsMap(), "'config' must be an object");
+        const auto selfManagement = config["self_management_config"];
+        if (!selfManagement || selfManagement.IsNull()) {
+            return false;
         }
-        return newConfig.GetSelfManagementConfig().GetEnabled();
+        Y_ENSURE(selfManagement.IsMap(), "'self_management_config' must be an object");
+        const auto enabled = selfManagement["enabled"];
+        return enabled && NYaml::Yaml2Json(enabled, false).GetBooleanRobust();
     }
 
     std::unique_ptr<IEventBase> ProcessControllerQuery() override {
         auto *request = GetProtoRequest();
 
-        auto shim = ConvertConfigReplaceRequest(*request);
-
         const auto& ff = AppData()->FeatureFlags;
 
         return std::make_unique<TEvBlobStorage::TEvControllerReplaceConfigRequest>(
             TEvBlobStorage::TEvControllerReplaceConfigRequest::TArgs {
-                .ClusterYaml = shim.MainConfig,
-                .StorageYaml = shim.StorageConfig,
-                .SwitchDedicatedStorageSection = shim.SwitchDedicatedStorageSection,
-                .DedicatedConfigMode = shim.DedicatedConfigMode,
+                .ClusterYaml = request->replace(),
                 .AllowUnknownFields = request->allow_unknown_fields() || request->bypass_checks(),
                 .BypassMetadataChecks = request->bypass_checks(),
                 .DryRun = request->dry_run(),
@@ -517,7 +465,9 @@ public:
     void Bootstrap(const TActorContext &ctx) {
         TRpcBase::Bootstrap(ctx);
         auto *self = Self();
-        self->OnBootstrap();
+        if (!self->OnBootstrap()) {
+            return;
+        }
 
         if (const auto& databaseName = self->Request_->GetDatabaseName()) {
             // Database YAML config (Ydb::DynamicConfig::ConfigIdentity::TypeCase::kDatabase)
@@ -526,8 +476,20 @@ public:
             return;
         }
 
-        if (!NKikimr::IsAdministrator(AppData(), Request_->GetInternalToken().Get())) {
-            self->Reply(Ydb::StatusIds::UNAUTHORIZED, "User is not a cluster administrator.",
+        const auto* userToken = Request_->GetInternalToken().Get();
+        const auto& request = *GetProtoRequest();
+        const auto transform = request.all().config_transform_case();
+        const bool isNodeBootstrap = request.has_seed_node_fetch_requestor() &&
+            request.mode_case() == Ydb::Config::FetchConfigRequest::ModeCase::kAll &&
+            (transform == Ydb::Config::FetchConfigRequest::FetchModeAll::ConfigTransformCase::CONFIG_TRANSFORM_NOT_SET ||
+             transform == Ydb::Config::FetchConfigRequest::FetchModeAll::ConfigTransformCase::kNone);
+
+        if (!NKikimr::IsAdministrator(AppData(), userToken) &&
+            !(isNodeBootstrap && NKikimr::IsTokenAllowed(userToken, AppData()->RegisterDynamicNodeAllowedSIDs))) {
+            const char* errorMessage = isNodeBootstrap
+                ? "User is not a cluster administrator and is not authorized to register dynamic nodes."
+                : "User is not a cluster administrator.";
+            self->Reply(Ydb::StatusIds::UNAUTHORIZED, errorMessage,
                   NKikimrIssues::TIssuesIds::ACCESS_DENIED, self->ActorContext());
             return;
         }
@@ -542,6 +504,7 @@ public:
         switch (auto& request = *GetProtoRequest(); request.mode_case()) {
             case Ydb::Config::FetchConfigRequest::ModeCase::kAll:
                 record->SetMainConfig(true);
+                // Ask older roots for both sections so a split reply can be rejected in full.
                 record->SetStorageConfig(true);
                 switch (const auto& all = request.all(); all.config_transform_case()) {
                     case Ydb::Config::FetchConfigRequest::FetchModeAll::ConfigTransformCase::kAddBlobStorageAndDomainsConfig:
@@ -588,17 +551,6 @@ public:
             identity.mutable_main();
             config.set_config(conf);
         }
-        if (res.HasStorageYAML()) {
-            auto conf = record.GetFetchStorageConfig().GetStorageYAML();
-            auto metadata = NYamlConfig::GetStorageMetadata(conf);
-            // TODO: !imp error if empty
-            auto& config = *result.add_config();
-            auto& identity = *config.mutable_identity();
-            identity.set_version(metadata.Version.value_or(0));
-            identity.set_cluster(AppData()->ClusterName);
-            identity.mutable_storage();
-            config.set_config(conf);
-        }
         if (res.GetTransient()) {
             result.set_transient(true);
         }
@@ -609,25 +561,7 @@ public:
     }
 
     std::unique_ptr<IEventBase> ProcessControllerQuery() override {
-        auto& request = *GetProtoRequest();
-        auto ev = std::make_unique<TEvBlobStorage::TEvControllerFetchConfigRequest>();
-        auto& record = ev->Record;
-
-        switch (request.mode_case()) {
-            case Ydb::Config::FetchConfigRequest::ModeCase::kAll:
-                if (request.all().config_transform_case() == Ydb::Config::FetchConfigRequest::FetchModeAll::ConfigTransformCase::kDetachStorageConfigSection) {
-                    record.SetDedicatedStorageSection(true);
-                    record.SetDedicatedClusterSection(true);
-                }
-                break;
-            case Ydb::Config::FetchConfigRequest::ModeCase::kTarget:
-                // TODO: implement, currently impossible (see ValidateRequest)
-                break;
-            case Ydb::Config::FetchConfigRequest::ModeCase::MODE_NOT_SET:
-                break; // TODO: maybe error
-        }
-
-        return ev;
+        return std::make_unique<TEvBlobStorage::TEvControllerFetchConfigRequest>();
     }
 
     void SendRequestToConsole() {

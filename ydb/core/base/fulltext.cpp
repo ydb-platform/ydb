@@ -1,5 +1,6 @@
 #include "fulltext.h"
 #include "fulltext_query.h"
+#include "fulltext_regex.h"
 #include "superlemmer.h"
 
 #include <contrib/libs/snowball/include/libstemmer.h>
@@ -812,14 +813,14 @@ void BuildNgrams(const TString& token, size_t lengthMin, size_t lengthMax, bool 
     while (ngram_begin_ptr < end) {
         const unsigned char* ngram_end_ptr = ngram_begin_ptr;
         size_t ngram_length = 0;
-        while (ngram_end_ptr < end) {
+        while (ngram_end_ptr < end && ngram_length < lengthMax) {
             if (SafeReadUTF8Char(symbol, symbolBytes, ngram_end_ptr, end) != RECODE_OK) {
                 Y_ASSERT(false); // should already be validated during tokenization
                 return;
             }
             ngram_length++;
             ngram_end_ptr += symbolBytes;
-            if (lengthMin <= ngram_length && ngram_length <= lengthMax) {
+            if (lengthMin <= ngram_length) {
                 ngrams.emplace_back((const char*)ngram_begin_ptr, ngram_end_ptr - ngram_begin_ptr);
             }
         }
@@ -963,21 +964,26 @@ TVector<TString> BuildSearchTerms(const TString& query, const Ydb::Table::Fullte
 TVector<TString> BuildStringMatchTerms(TStringBuf text, TStringBuf mode, std::optional<char> escape,
     const Ydb::Table::FulltextIndexSettings::Analyzers& settings)
 {
+    if (mode == "REGEX") {
+        return BuildRegexCandidates(text, settings).UniqueTerms();
+    }
+    if (mode == "REGEX_EXACT") {
+        return ExactRegexPostingTerms(text, settings);
+    }
     if (mode == "ILIKE" && !settings.use_filter_lowercase()) {
         return {};
     }
     const bool like = mode == "LIKE" || mode == "ILIKE";
-    const bool startsWithAny = mode == "ENDS_WITH" || mode == "CONTAINS";
-    const bool endsWithAny = mode == "STARTS_WITH" || mode == "CONTAINS";
+    const bool contains = mode == "CONTAINS" || mode == "REGEX_LITERAL";
+    const bool startsWithAny = mode == "ENDS_WITH" || contains;
+    const bool endsWithAny = mode == "STARTS_WITH" || contains;
     Y_ENSURE(like || mode == "EXACT" || startsWithAny || endsWithAny, "Unknown string match mode: " << mode);
-    // Preserve legacy Re2::PatternFromLike's ignored escapes and avoid unsafe
-    // terms from its escaped-backslash and NUL quoting bugs.
+    // Preserve the escapes ignored by Re2::PatternFromLike and avoid unsafe
+    // terms when the escape character occurs in its \x00 encoding of NUL.
     if (like && escape) {
         if (*escape == '\0' || *escape == '%' || *escape == '_' || *escape == '\\') {
             escape.reset();
-        } else if (text.find(TString(1, *escape) + '\\') != TStringBuf::npos ||
-            ((*escape == 'x' || *escape == '0') && text.find('\0') != TStringBuf::npos))
-        {
+        } else if ((*escape == 'x' || *escape == '0') && text.find('\0') != TStringBuf::npos) {
             return {};
         }
     }
@@ -1032,11 +1038,12 @@ TVector<TString> BuildStringMatchTerms(TStringBuf text, TStringBuf mode, std::op
                     : analyzers.tokenizer() != Ydb::Table::FulltextIndexSettings::KEYWORD && IsWhitespace(symbol) &&
                         (analyzers.tokenizer() != Ydb::Table::FulltextIndexSettings::STANDARD || !IsKatakanaOrSymbol(symbol));
                 if (!delimiter && analyzers.tokenizer() == Ydb::Table::FulltextIndexSettings::STANDARD &&
-                    previous != 0x200D && IsNonStandard(symbol) &&
+                    previous != 0x200D && !(previous == '"' && IsHebrew(symbol)) && IsNonStandard(symbol) &&
                     !IsExtendNumLet(symbol) && !IsExtendOrFormat(symbol) &&
                     !IsMidLetterChar(symbol) && !IsMidNumberChar(symbol) && symbol != '\"' && symbol != '\'')
                 {
-                    // Reuse the tokenizer to distinguish punctuation from script-specific tokens.
+                    // A ZWJ or Hebrew double quote can absorb punctuation into the preceding token.
+                    // Otherwise reuse the tokenizer to distinguish punctuation from script-specific tokens.
                     separatorTokens.clear();
                     TokenizeStandard(TStringBuf(reinterpret_cast<const char*>(ptr), bytes), separatorTokens, {});
                     delimiter = separatorTokens.empty();
@@ -1076,7 +1083,12 @@ TVector<TString> BuildStringMatchTerms(TStringBuf text, TStringBuf mode, std::op
                     ptr += bytes;
                     continue;
                 }
-                if (IsALetter(symbol) || IsDecdigit(symbol) || IsWhitespace(symbol) || !mayBeJoined) {
+                if (mode == "REGEX_LITERAL" && IsDecdigit(symbol) && IsSouthEastAsian(symbol)) {
+                    // A preceding Southeast Asian token can absorb this digit and split it from the next letter.
+                    return;
+                }
+                if (IsALetter(symbol) || IsDecdigit(symbol) ||
+                    (IsWhitespace(symbol) && !IsKatakanaOrSymbol(symbol)) || !mayBeJoined) {
                     break;
                 }
                 ptr += bytes;
@@ -1111,12 +1123,16 @@ TVector<TString> BuildStringMatchTerms(TStringBuf text, TStringBuf mode, std::op
         literal = TString(text);
         appendLiteral(endsWithAny);
     } else {
-        for (size_t i = 0; i < text.size(); ++i) {
-            const char c = text[i];
-            if (escape && c == *escape) {
-                if (i + 1 < text.size()) {
-                    literal.push_back(text[++i]);
-                }
+        bool escapeOn = false;
+        for (const char c : text) {
+            if (escapeOn) {
+                literal.push_back(c);
+                // FIXME: Re2::PatternFromLike incorrectly keeps ESCAPE active
+                // across backslashes. Once the UDF is fixed, clear escapeOn
+                // unconditionally here and update the corresponding tests.
+                escapeOn = c == '\\';
+            } else if (escape && c == *escape) {
+                escapeOn = true;
             } else if (c == '%' || c == '_') {
                 appendLiteral(true);
                 followsWildcard = true;
@@ -1458,6 +1474,7 @@ void TMultiDeltaReader::Reset(bool withFreq, bool sign) {
     Sign = sign;
     OneLeft = false;
     Started = false;
+    NextItem = {};
 }
 
 void TMultiDeltaReader::Add(bool added, TDeltaReader* rdr) {
@@ -1500,7 +1517,8 @@ void TMultiDeltaReader::SetMaxId(ui64 maxId) {
 void TMultiDeltaReader::Start() {
     Y_ENSURE(!Started);
     Started = true;
-    if (Readers.size() == 1) {
+    if (Readers.size() == 1 && Readers[0].Added) {
+        // Single deleted segment should never happen, don't use OneLeft with it
         OneLeft = true;
     } else {
         for (size_t i = 0; i < Readers.size(); i++) {
@@ -1536,17 +1554,13 @@ void TMultiDeltaReader::Consume(ui32 rdrId, TReaderRef& rdr) {
     }
 }
 
-bool TMultiDeltaReader::Read(ui64& docId, ui32& freq) {
+bool TMultiDeltaReader::Read(ui64& docId, i64& freq) {
     Y_ENSURE(Started);
     if (OneLeft) {
-        if (!Readers[0].Added) {
-            // Single deleted segment = should not happen, but empty
-            ui64 unusedDoc = 0;
-            ui32 unusedFreq = 1;
-            while (Readers[0].Reader->Read(unusedDoc, unusedFreq)) {
-            }
-        }
-        return Readers[0].Reader->Read(docId, freq);
+        ui32 ufreq = 0;
+        bool ok = Readers[0].Reader->Read(docId, ufreq);
+        freq = ufreq;
+        return ok;
     }
     TItem cur = NextItem;
     while (Items.size() > 0) {
@@ -1555,12 +1569,11 @@ bool TMultiDeltaReader::Read(ui64& docId, ui32& freq) {
             // Add frequencies
             cur.Freq += NextItem.Freq;
         } else {
-            if (cur.Freq > 0) {
-                // Finished, item has positive frequency (not canceled by updates)
+            if (cur.Freq != 0) {
+                // Finished, item has non-zero frequency (not self-canceled by updates)
                 // Leave NextItem as is
                 docId = cur.DocId;
-                Y_ENSURE(cur.Freq <= Max<ui32>(), "Merged fulltext frequency exceeds ui32");
-                freq = static_cast<ui32>(cur.Freq);
+                freq = cur.Freq;
                 return true;
             } else {
                 // Scan the next item
@@ -1569,12 +1582,24 @@ bool TMultiDeltaReader::Read(ui64& docId, ui32& freq) {
         }
     }
     NextItem = {};
-    if (cur.Freq > 0) {
-        // Finished, item has positive frequency (not canceled by updates)
+    if (cur.Freq != 0) {
+        // Finished, item has non-zero frequency (not self-canceled by updates)
         docId = cur.DocId;
-        Y_ENSURE(cur.Freq <= Max<ui32>(), "Merged fulltext frequency exceeds ui32");
-        freq = static_cast<ui32>(cur.Freq);
+        freq = cur.Freq;
         return true;
+    }
+    return false;
+}
+
+bool TMultiDeltaReader::ReadPositive(ui64& docId, ui32& ufreq) {
+    bool ok;
+    i64 freq = 0;
+    while (ok = Read(docId, freq)) {
+        if (freq > 0) {
+            Y_ENSURE(freq <= Max<ui32>(), "Merged fulltext frequency exceeds ui32");
+            ufreq = (ui32)freq;
+            return true;
+        }
     }
     return false;
 }

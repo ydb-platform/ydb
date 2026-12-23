@@ -601,12 +601,21 @@ public:
         }
     }
 
-    void Enumerate(std::function<void(std::string_view)> callback) const {
-        for (const auto& name : Names_) {
-            if (!Handlers_.at(PrepareSettingName(name))->IsDeprecated()) {
-                callback(name);
-            }
-        }
+    using TEnumerateCallback = std::function<void(std::string_view name, bool acceptsOmittedValue)>;
+
+    void Enumerate(const std::function<void(std::string_view)>& callback) const {
+        ForEachPublicSetting([&](const TString& name, const TSettingHandler&) {
+            callback(name);
+        });
+    }
+
+    void Enumerate(TSettings& settings, const TEnumerateCallback& callback) const {
+        ForEachPublicSetting([&](const TString& name, const TSettingHandler& handler) {
+            // SQL passes an empty string when a pragma has no value.
+            const bool acceptsOmittedValue = handler.Handle(ALL_CLUSTERS, TString{}, /*validateOnly=*/true,
+                                                            [](const TString&, bool isError) { return !isError; }, settings);
+            callback(name, acceptsOmittedValue);
+        });
     }
 
     void SerializeStaticSettings(const TSettings& settings, const std::function<void(const TString&, const TString&)>& callback) const {
@@ -671,6 +680,16 @@ protected:
     }
 
 private:
+    template <typename TCallback>
+    void ForEachPublicSetting(TCallback&& callback) const {
+        for (const auto& name : Names_) {
+            const auto& handler = *Handlers_.at(PrepareSettingName(name));
+            if (!handler.IsDeprecated()) {
+                callback(name, handler);
+            }
+        }
+    }
+
     const bool NormalizeSettingNames_;
 };
 
@@ -736,6 +755,12 @@ public:
         const TString prefix(TStringBuf(pragma.Name).Before('.'));
         const auto name = this->PrepareProjectSettingName(TString(TStringBuf(pragma.Name).After('.')));
         return (prefix == this->ProviderName_ || this->IsValidCluster(prefix)) && name && !name->StartsWith('_') && this->Handlers_.contains(*name);
+    }
+
+    using TDispatcher<TSettings>::Enumerate;
+
+    void Enumerate(const typename TDispatcher<TSettings>::TEnumerateCallback& callback) {
+        TDispatcher<TSettings>::Enumerate(*this, callback);
     }
 
     void ApplyProjectSettings(const TProjectSettings& settings) {

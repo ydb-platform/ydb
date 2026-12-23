@@ -100,6 +100,22 @@ TDBGFixture::GetConnectionToken(
         .GetValue(waitTimeout);
 }
 
+NThreading::TFuture<NProto::TError> TDBGFixture::GetConnectFuture(
+    const TExecutorPtr& executor,
+    const std::shared_ptr<TDirectBlockGroup>& dbg,
+    NTransport::THostConnection::EConnectionType connectionType,
+    size_t index,
+    TDuration waitTimeout)
+{
+    return RunOnExecutor(
+               executor,
+               [dbg, connectionType, index] {
+                   return dbg->Connections.Get(connectionType, index)
+                       .GetFuture();
+               })
+        .GetValue(waitTimeout);
+}
+
 [[nodiscard]] std::shared_ptr<TDirectBlockGroup>
 TDBGFixture::MakeDirectBlockGroup(
     const TExecutorPtr& executor,
@@ -146,6 +162,25 @@ size_t TDBGFixture::ReplyUpdateRequests()
         r.Promise.SetValue(EPersistResult::Success);
     }
     return requests.size();
+}
+
+void TDBGFixture::CompleteConnectionsAndListPBuffers(
+    const std::shared_ptr<TDirectBlockGroup>& dbg)
+{
+    for (THostIndex host = 0; host < dbg->Connections.GetSlotCount(); ++host) {
+        if (!dbg->Connections.IsSlotDead(host)) {
+            dbg->Connections.GetPBuffer(host).ConnectPromise.SetValue(
+                MakeError(S_OK));
+        }
+    }
+    dbg->DoListPBuffers(THostMask::MakeAll(dbg->Connections.GetSlotCount()));
+}
+
+void TDBGFixture::HandleBlockedGeneration(
+    const std::shared_ptr<TDirectBlockGroup>& dbg,
+    THostIndex hostIndex)
+{
+    dbg->HandleBlockedGeneration(hostIndex, "test");
 }
 
 void TDBGFixture::WaitDirtyMapReady(

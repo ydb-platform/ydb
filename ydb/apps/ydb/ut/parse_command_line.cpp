@@ -1,8 +1,74 @@
 #include "mock_env.h"
 
+#include <ydb/public/api/grpc/ydb_cms_v1.grpc.pb.h>
+
 using namespace fmt::literals;
 
+namespace {
+
+const TString CompletionProfile = R"yaml(
+profiles:
+  test:
+    authentication:
+      method: ydb-token
+      data: profile-token
+active_profile: test
+)yaml";
+
+class TCompletionCms : public TMockGrpcServiceBase<Ydb::Cms::V1::CmsService::Service> {
+public:
+    TString ExpectedToken;
+
+    grpc::Status ListDatabases(grpc::ServerContext* context, const Ydb::Cms::ListDatabasesRequest*,
+                               Ydb::Cms::ListDatabasesResponse* response) override {
+        const auto& metadata = context->client_metadata();
+        const auto ticket = metadata.find("x-ydb-auth-ticket");
+        if (ExpectedToken.empty()) {
+            CHECK_EXP(ticket == metadata.end(), "Unexpected auth ticket from the active profile");
+        } else {
+            CHECK_EXP(ticket != metadata.end() && ticket->second == ExpectedToken, "Expected the explicit profile token");
+        }
+        Ydb::Cms::ListDatabasesResult result;
+        result.add_paths("/Root/orders");
+        auto* operation = response->mutable_operation();
+        operation->set_ready(true);
+        operation->set_status(Ydb::StatusIds::SUCCESS);
+        operation->mutable_result()->PackFrom(result);
+        return grpc::Status::OK;
+    }
+};
+
+class TDatabaseCompletionFixture : public TCliTestFixture {
+    void AddServices() override {
+        TCliTestFixture::AddServices();
+        AddService<TCompletionCms>();
+    }
+};
+
+} // namespace
+
 Y_UNIT_TEST_SUITE(ParseOptionsTest) {
+    Y_UNIT_TEST_F(DatabaseCompletionIgnoresActiveProfile, TDatabaseCompletionFixture) {
+        const auto output = RunCli({"-e", GetEndpoint(), "admin", "database", "status", "--database-path", "/Ro",
+            "---CUSTOM-COMPLETION---", "DatabasePathCompleter", "9", "/Ro", ""}, {}, CompletionProfile);
+        UNIT_ASSERT_STRING_CONTAINS(output, "/Root/orders");
+    }
+
+    Y_UNIT_TEST_F(DatabaseCompletionUsesExplicitProfile, TDatabaseCompletionFixture) {
+        Service<TCompletionCms>().ExpectedToken = "profile-token";
+        const auto output = RunCli({"-e", GetEndpoint(), "-p", "test", "admin", "database", "status", "--database-path", "/Ro",
+            "---CUSTOM-COMPLETION---", "DatabasePathCompleter", "11", "/Ro", ""}, {}, CompletionProfile);
+        UNIT_ASSERT_STRING_CONTAINS(output, "/Root/orders");
+    }
+
+    Y_UNIT_TEST_F(SchemeCompletionUsesActiveProfile, TCliTestFixture) {
+        ExpectToken("profile-token");
+        Service<TSchemeImpl>().ExpectListDirectory(GetDatabase()).ExpectChild(GetDatabase(), "orders", Ydb::Scheme::Entry::TABLE);
+        const auto output = RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "scheme", "ls", "or",
+            "---CUSTOM-COMPLETION---", "SchemePathCompleterTable", "9", "or", ""}, {}, CompletionProfile);
+        UNIT_ASSERT_STRING_CONTAINS(output, "orders");
+    }
+
     Y_UNIT_TEST_F(EndpointAndDatabaseFromCommandLine, TCliTestFixture) {
         RunCli(
             {

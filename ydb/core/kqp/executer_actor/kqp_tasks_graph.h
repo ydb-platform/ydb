@@ -4,7 +4,7 @@
 
 #include <memory>
 
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 
@@ -358,7 +358,7 @@ struct TTaskInputMeta {
 };
 
 struct TTaskOutputMeta {
-    NKikimrKqp::TKqpTableSinkSettings* SinkSettings = nullptr;
+    bool SinkUsesBufferActor = false;
     THashMap<ui64, const TKeyDesc::TPartitionInfo*> ShardPartitions;
 };
 

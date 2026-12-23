@@ -8,6 +8,7 @@
 #include <yt/yql/providers/yt/expr_nodes/yql_yt_expr_nodes.h>
 #include <yt/yql/providers/yt/common/yql_configuration.h>
 #include <yt/yql/providers/yt/lib/yson_helpers/yson_helpers.h>
+#include <yt/yql/providers/yt/lib/yt_rpc_helpers/dq_writer_options.h>
 #include <yt/yql/providers/yt/proto/source.pb.h>
 
 #include <yql/essentials/providers/common/dq/yql_dq_integration_impl.h>
@@ -968,9 +969,10 @@ public:
         YQL_ENSURE(server, "YtDqWideWrite: server parameter is expected");
         YQL_ENSURE(tx, "YtDqWideWrite: tx parameter is expected");
 
-        auto param = NYT::NodeToYsonString(NYT::TNode()("root_tx", tx)("server", server)("token", token));
-        params["yt.write"] = param;
-        YQL_CLOG(INFO, ProviderYt) << "DQ annotate: adding yt.write=" << param;
+        auto param = NYT::TNode()("root_tx", tx)("server", server)("token", token);
+        auto serialized = NYT::NodeToYsonString(param);
+        params["yt.write"] = serialized;
+        YQL_CLOG(INFO, ProviderYt) << "DQ annotate: adding yt.write=" << serialized;
     }
 
     bool PrepareFullResultTableParams(const TExprNode& root, TExprContext& ctx, THashMap<TString, TString>& params, THashMap<TString, TString>& secureParams, const TMaybe<TColumnOrder>& order) override {
@@ -993,6 +995,8 @@ public:
             }
             return true;
         });
+        // Provider-wide configuration does not identify a cluster for the result table.
+        usedClusters.erase(NCommon::ALL_CLUSTERS);
 
         auto ytState = State_.lock();
         YQL_ENSURE(ytState);
@@ -1009,14 +1013,22 @@ public:
         YQL_ENSURE(type);
         TYtOutTableInfo outTableInfo(type->Cast<TStructExprType>(), GetNativeYtTypeCompatibility(cluster, *ytState->Configuration), order);
 
+        const auto config = ytState->Configuration->GetSettingsForNode(resOrPull.Origin().Ref());
         const auto res = ytState->Gateway->PrepareFullResultTable(
             IYtGateway::TFullResultTableOptions(ytState->SessionId)
                 .Cluster(cluster)
-                .Config(ytState->Configuration->GetSettingsForNode(resOrPull.Origin().Ref()))
+                .Config(config)
                 .OutTable(outTableInfo)
         );
+        if (!res.Success()) {
+            YQL_CLOG(WARN, ProviderYt) << "Failed to prepare full result table: " << res.Issues().ToString();
+            return false;
+        }
 
         auto param = NYT::TNode()("cluster", cluster)("server", res.Server)("path", res.Path)("refName", res.RefName)("codecSpec", res.CodecSpec)("tableAttrs", res.TableAttrs);
+        if (const auto useRpcWriter = config->UseRPCWriterInDQ.Get(cluster)) {
+            param("writer_options", NDqs::SerializeDqWriterOptions(*useRpcWriter));
+        }
         if (res.RootTransactionId) {
             param("root_tx", *res.RootTransactionId);
             if (res.ExternalTransactionId) {

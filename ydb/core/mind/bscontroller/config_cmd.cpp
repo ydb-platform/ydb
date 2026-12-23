@@ -2,6 +2,8 @@
 #include "config.h"
 #include "select_groups.h"
 
+#include <ydb/core/blobstorage/base/data_center_states.h>
+
 namespace NKikimr::NBsController {
 
         class TBlobStorageController::TBlobStorageController::TTxConfigCmd
@@ -209,10 +211,12 @@ namespace NKikimr::NBsController {
                             Self->BridgeSyncTotalRate = value;
                             db.Table<T>().Key(true).Update<T::BridgeSyncTotalRate>(Self->BridgeSyncTotalRate);
                             Self->BridgeSyncNodeRatesDirty = true;
+                            Self->ScheduleSyncers();
                         }
                         for (ui32 value : settings.GetBridgeSyncMaxSyncers()) {
                             Self->BridgeSyncMaxSyncers = value;
                             db.Table<T>().Key(true).Update<T::BridgeSyncMaxSyncers>(Self->BridgeSyncMaxSyncers);
+                            Self->ScheduleSyncers();
                         }
                         return;
                     }
@@ -249,14 +253,10 @@ namespace NKikimr::NBsController {
                     storageConfig ? &storageConfig.value() : nullptr);
                 State->CheckConsistency();
 
-                TString m;
-                google::protobuf::TextFormat::Printer printer;
-                printer.SetSingleLineMode(true);
-                printer.PrintToString(Cmd, &m);
                 YDB_LOG_INFO_COMP(BS_CONTROLLER_AUDIT, "Generic command",
                     {"marker", "BSCA02"},
                     {"uniqueId", State->UniqueId},
-                    {"request", Cmd},
+                    {"request", RedactConfigRequest(Cmd)},
                     {"selfHeal", SelfHeal});
 
                 for (const auto& step : Cmd.GetCommand()) {
@@ -335,6 +335,7 @@ namespace NKikimr::NBsController {
 
                 const bool hasChanges = Success && State->Changed() && !Cmd.GetRollback();
                 const TValidateConfigUpdatesParameters validationParameters{
+                    .FromGroupStateActor = NotifyId == Self->GroupStateActorId,
                     .SuppressFailModelChecking = Cmd.GetIgnoreGroupFailModelChecks(),
                     .SuppressDegradedGroupsChecking = Cmd.GetIgnoreDegradedGroupsChecks(),
                     .SuppressDisintegratedGroupsChecking = Cmd.GetIgnoreDisintegratedGroupsChecks(),
@@ -386,7 +387,8 @@ namespace NKikimr::NBsController {
                 // update operation log for write transaction
                 NIceDb::TNiceDb db(txc.DB);
                 TString requestBuffer, responseBuffer;
-                Y_PROTOBUF_SUPPRESS_NODISCARD Cmd.SerializeToString(&requestBuffer);
+                const auto loggedRequest = RedactConfigRequest(Cmd);
+                Y_PROTOBUF_SUPPRESS_NODISCARD loggedRequest.SerializeToString(&requestBuffer);
                 Y_PROTOBUF_SUPPRESS_NODISCARD Response->SerializeToString(&responseBuffer);
                 db.Table<Schema::OperationLog>().Key(operationLogIndex).Update(
                     NIceDb::TUpdate<Schema::OperationLog::Timestamp>(TActivationContext::Now()),
@@ -398,7 +400,7 @@ namespace NKikimr::NBsController {
 
                 YDB_LOG_INFO_COMP(BS_CONTROLLER_AUDIT, "Finished processing command",
                     {"marker", "BSCA10"},
-                    {"request", Cmd.DebugString()},
+                    {"request", loggedRequest.DebugString()},
                     {"response", Response->DebugString()},
                     {"executionTime", executionTime},
                     {"operationLogIndex", operationLogIndex});
@@ -449,6 +451,7 @@ namespace NKikimr::NBsController {
                     HANDLE_COMMAND(MovePDisk)
                     HANDLE_COMMAND(PopulatePDisk)
                     HANDLE_COMMAND(UpdateBridgeGroupInfo)
+                    HANDLE_COMMAND(UpdateBlobDepotS3)
                     HANDLE_COMMAND(ReconfigureVirtualGroup)
                     HANDLE_COMMAND(RecommissionGroups)
                     HANDLE_COMMAND(DefineDDiskPool)
@@ -460,6 +463,7 @@ namespace NKikimr::NBsController {
                     HANDLE_COMMAND(DefineDataCenterStates)
                     HANDLE_COMMAND(DefineGroupState)
                     HANDLE_COMMAND(ChangeStoragePoolBridgeMode)
+                    HANDLE_COMMAND(UpdateStoragePoolPDiskFilters)
 
                     default: break;
                 }
@@ -485,10 +489,32 @@ namespace NKikimr::NBsController {
                 } else {
                     Ev->Record.MutableResponse()->SetConfigTxSeqNo(Self->NextConfigTxSeqNo - 1);
                 }
-                TActivationContext::Send(new IEventHandle(NotifyId, Self->SelfId(), Ev.Release(), 0, Cookie));
+                *Ev->Record.MutableResponse()->MutableAppliedDataCenterStates() = SerializeDataCenterStates(Self->DataCenterStates);
+                if (NotifyId == Self->GroupStateActorId) {
+                    Self->Send(NotifyId, new NGroupSyncer::TEvGroupState::TEvProposalResult, 0, Cookie);
+                } else {
+                    TActivationContext::Send(new IEventHandle(NotifyId, Self->SelfId(), Ev.Release(), 0, Cookie));
+                }
                 Self->UpdatePDisksCounters();
             }
         };
+
+        void TBlobStorageController::Handle(NGroupSyncer::TEvGroupState::TEvPropose::TPtr& ev) {
+            if (ev->Sender != GroupStateActorId) {
+                return;
+            }
+            const auto& proposal = *ev->Get();
+            NKikimrBlobStorage::TConfigRequest request;
+            auto* group = request.AddCommand()->MutableDefineGroupState()->AddGroups();
+            group->SetGroupId(proposal.GroupId);
+            group->SetExpectedGroupGeneration(proposal.Generation);
+            group->SetGroupState(proposal.Next.State);
+            for (EMirror3dcFailRealmState state : proposal.Next.Realms) {
+                group->AddFailRealmStates(state);
+            }
+            TabletCounters->Cumulative()[NBlobStorageController::COUNTER_CONFIG_COUNT].Increment(1);
+            Execute(new TTxConfigCmd(request, ev->Sender, ev->Cookie, false, false, std::nullopt, this));
+        }
 
         void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerConfigRequest::TPtr &ev) {
             TabletCounters->Cumulative()[NBlobStorageController::COUNTER_CONFIG_COUNT].Increment(1);
@@ -503,7 +529,7 @@ namespace NKikimr::NBsController {
             const NKikimrBlobStorage::TConfigRequest& request = record.GetRequest();
             YDB_LOG_DEBUG_COMP(BS_CONTROLLER, "Execute TEvControllerConfigRequest",
                 {"marker", "BSCTXCC01"},
-                {"request", request});
+                {"request", RedactConfigRequest(request)});
             Execute(new TTxConfigCmd(request, ev->Sender, ev->Cookie, ev->Get()->SelfHeal, ev->Get()->GroupLayoutSanitizer, ev->Get()->EnforceHostRecords, this));
         }
 

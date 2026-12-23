@@ -189,7 +189,7 @@ void TDistributor::HandleMain(TEvExecution::TEvRegisterProcess::TPtr ev) {
     const auto& event = *ev->Get();
     const auto& schedulerPool = event.GetSchedulerPool();
     const auto scheduler = HasAppData() ? AppData()->KqpComputeScheduler : nullptr;
-    const bool schedulerDisabled = scheduler && !scheduler->IsEnabled();
+    const bool schedulerDisabled = !scheduler || !scheduler->IsEnabled();
     const bool useScheduler = HasAppData() && AppData()->FeatureFlags.GetEnableCompositeConveyorScheduling()
         && schedulerPool && !schedulerDisabled;
     const auto identity = useScheduler ? TSchedulerQueryIdentity{event.GetTxId()} : kServiceQueryIdentity;
@@ -199,7 +199,6 @@ void TDistributor::HandleMain(TEvExecution::TEvRegisterProcess::TPtr ev) {
     if (isNewIdentity && !identity.IsServiceQuery) {
         const auto schedulerId = NKqp::MakeKqpSchedulerServiceId(SelfId().NodeId());
         Send(schedulerId, new NKqp::NScheduler::TEvAddDatabase(schedulerPool->DatabaseId));
-        Send(schedulerId, new NKqp::NScheduler::TEvAddPool(schedulerPool->DatabaseId, schedulerPool->PoolId));
         auto addQuery = MakeHolder<NKqp::NScheduler::TEvAddQuery>();
         addQuery->DatabaseId = schedulerPool->DatabaseId;
         addQuery->PoolId = schedulerPool->PoolId;

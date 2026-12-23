@@ -43,7 +43,9 @@ struct TEvPrivate {
         EvReassignInactiveGroupsComplete,
         EvMoveDataComplete,
         EvLogHangingRequests,
+        EvCheckNamedResourceEstimates,
         EvProcessPileDrains,
+        EvApplyForcedReassign,
         EvEnd
     };
 
@@ -95,12 +97,17 @@ struct TEvPrivate {
     };
 
     struct TEvRestartComplete : TEventLocal<TEvRestartComplete, EvRestartComplete> {
+        static constexpr char TabletDeleted[] = "delete";
+
         TFullTabletId TabletId;
         TString Status;
+        // Node confirmed by an accepted running status, or zero for an early notification.
+        TNodeId ConfirmedNodeId;
 
-        TEvRestartComplete(TFullTabletId tabletId, const TString& status)
+        TEvRestartComplete(TFullTabletId tabletId, const TString& status, TNodeId confirmedNodeId = 0)
             : TabletId(tabletId)
             , Status(status)
+            , ConfirmedNodeId(confirmedNodeId)
         {}
     };
 
@@ -122,8 +129,12 @@ struct TEvPrivate {
 
     struct TEvRestartCancelled : TEventLocal<TEvRestartCancelled, EvRestartCancelled> {
         TFullTabletId TabletId;
+        bool CheckedBatch;
 
-        TEvRestartCancelled(TFullTabletId tabletId) : TabletId(tabletId) {}
+        TEvRestartCancelled(TFullTabletId tabletId, bool checkedBatch = false)
+            : TabletId(tabletId)
+            , CheckedBatch(checkedBatch)
+        {}
     };
 
     struct TEvProcessStorageBalancer : TEventLocal<TEvProcessStorageBalancer, EvProcessStorageBalancer> {};
@@ -169,6 +180,14 @@ struct TEvPrivate {
     };
 
     struct TEvLogHangingRequests : TEventLocal<TEvLogHangingRequests, EvLogHangingRequests> {};
+
+    struct TEvCheckNamedResourceEstimates : TEventLocal<TEvCheckNamedResourceEstimates, EvCheckNamedResourceEstimates> {
+        TFullTabletId TabletId;
+
+        explicit TEvCheckNamedResourceEstimates(TFullTabletId tabletId)
+            : TabletId(tabletId)
+        {}
+    };
 };
 
 } // NHive

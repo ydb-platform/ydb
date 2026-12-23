@@ -34,6 +34,7 @@ dstool
 │  ├─ add                               Add groups to the pool
 │  ├─ check                             Check groups
 │  ├─ decommit                          Decommit physical group
+│  ├─ recommission                      Restore fully decommitted groups
 │  ├─ show
 │  │  ├─ blob-info                      Get blob information from group
 │  │  ├─ storage-efficiency             Estimate storage efficiency of VDisks 
@@ -41,13 +42,16 @@ dstool
 │  │  └─ usage-by-tablets               Estimate groups usage by tablets
 │  ├─ state                             Change or query group state
 │  ├─ take-snapshot                     Take snapshot of groups metadata
+│  ├─ update-s3                         Update S3 credentials or routing for a 
+│  │                                    virtual group or backup pile
 │  ├─ resize                            Change group size in units
 │  ├─ list                              List groups
 │  └─ virtual
 │     ├─ create                         Create virtual group backed by BlobDepot
 │     ├─ cancel                         Cancel virtual group 
 │     │                                 creation/decommission
-│     └─ reconfigure                    Create virtual group backed by BlobDepot
+│     └─ reconfigure                    Reconfigure a virtual group backed by 
+│                                       BlobDepot
 ├─ pool
 │  ├─ list                              List pools
 │  ├─ set                               Set storage pool settings that are not 
@@ -79,6 +83,12 @@ dstool
 │  │                                    by=space_ratio):
 │  │                                       Redistributes VDisks based on 
 │  │                                    available free space ratios.
+│  │                                    
+│  │                                    4. Group slot-based balancing (--sort-
+│  │                                    by=group_slots):
+│  │                                       Equalizes the number of VDisks from 
+│  │                                    selected groups or a storage pool across
+│  │                                     PDisks.
 │  │                                    
 │  │                                    Use --storage-pool to limit balancing to
 │  │                                     a specific storage pool, or --group-ids

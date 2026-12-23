@@ -19,11 +19,13 @@ SRCS(
     kqp_rbo.cpp
     kqp_rbo_cbo.cpp
     kqp_rbo_lookup_join.cpp
+    kqp_rbo_snapshot.cpp
     kqp_rewrite_select.cpp
     kqp_stage_graph.cpp
     remove_redundant_sorts.cpp
     analysis/logical_liveness.cpp
     explain/kqp_connection_explain.cpp
+    explain/kqp_explain_context.cpp
     explain/kqp_expression_explain.cpp
     explain/kqp_operator_explain.cpp
     explain/kqp_plan_to_json.cpp
@@ -46,8 +48,10 @@ PEERDIR(
     ydb/core/kqp/opt/logical
     ydb/core/kqp/opt/peephole
     ydb/core/kqp/opt/physical
+    ydb/core/kqp/opt/rbo/eval
     ydb/core/kqp/opt/rbo/html_log
     ydb/core/kqp/opt/rbo/physical_conversion
+    ydb/core/kqp/opt/rbo/protos
     ydb/core/kqp/opt/rbo/rules
     ydb/core/kqp/provider
     ydb/core/kqp/query_plan
@@ -59,9 +63,21 @@ PEERDIR(
     ydb/library/yql/providers/s3/expr_nodes
     ydb/library/yql/providers/s3/statistics
     ydb/library/yql/utils/plan
+    yql/essentials/ast/serialize
     yql/essentials/core/extract_predicate
+    yql/essentials/public/decimal
+    yql/essentials/types/uuid
+    yql/essentials/utils
 )
 
 END()
 
-RECURSE_FOR_TESTS(ut)
+RECURSE(
+    eval
+)
+
+RECURSE_FOR_TESTS(
+    ut
+    explain/ut
+    eval/ut
+)

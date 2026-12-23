@@ -1,4 +1,7 @@
 import json
+import os
+
+import pexpect
 
 from hamcrest import assert_that, contains_inanyorder, only_contains
 import pytest
@@ -7,6 +10,7 @@ import yatest
 
 from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
 from ydb.tests.functional.ydb_cli.ydb_cli_helpers import ydb_bin
+from ydb.tests.functional.ydb_cli.ydb_cli_interactive_helpers import BaseInteractiveTest
 from ydb.tests.library.common.wait_for import wait_for
 
 CLUSTER_CONFIG = dict(
@@ -84,6 +88,20 @@ class TestRecursiveRemove:
         self.tmp_path = tmp_path
 
     @pytest.mark.parametrize(
+        "create_object", [create_view, create_external_data_source], ids=["view", "external_data_source"],
+    )
+    def test_backtick_in_name(self, ydb_cluster, ydb_database, ydb_client, ydb_client_session, create_object):
+        scheme = ydb_client(ydb_database).scheme_client
+        with ydb_client_session(ydb_database).checkout() as session:
+            create_object(session, "objects/quoted``name")
+        assert [child.name for child in scheme.list_directory(f"{ydb_database}/objects").children] == ["quoted`name"]
+
+        execute_ydb_cli_command(
+            ydb_cluster.nodes[1], ydb_database, ["scheme", "rmdir", "--recursive", "--force", "objects"]
+        )
+        assert "objects" not in [child.name for child in scheme.list_directory(ydb_database).children]
+
+    @pytest.mark.parametrize(
         "path,volume", [(".", "volume"), ("volumes", "volumes/nested/volume")],
         ids=["database_root", "nested_directory"],
     )
@@ -148,19 +166,40 @@ class TestRecursiveRemove:
             operation_id = f"ydb://fullbackup/14?id={backup['operation_id']}"
 
             def backup_is_complete():
-                operation = json.loads(execute_ydb_cli_command(
-                    ydb_cluster.nodes[1], ydb_database,
-                    ["operation", "get", operation_id, "--format", "proto-json-base64"],
-                ))
-                if not operation.get("ready", False):
+                status = execute_ydb_cli_command(ydb_cluster.nodes[1], ydb_database, ["operation", "get", operation_id])
+                header, row, *_ = [
+                    [cell.strip() for cell in line.split("│")[1:-1]]
+                    for line in status.splitlines() if line.startswith("│")
+                ]
+                operation = dict(zip(header, row))
+                if operation["ready"] == "false":
                     return False
-                assert operation["status"] == "SUCCESS", operation
+                assert operation == {"id": operation_id, "ready": "true", "status": "SUCCESS", "progress": "Done"}
                 return True
 
             assert wait_for(backup_is_complete, timeout_seconds=60), f"Backup {operation_id} did not complete"
+
             snapshots = driver.scheme_client.list_directory(f"{collections}/test_collection").children
             assert len(snapshots) == 1
             snapshot_path = f"{collections}/test_collection/{snapshots[0].name}"
+            assert [child.name for child in driver.scheme_client.list_directory(snapshot_path).children] == ["source"]
+
+            node = ydb_cluster.nodes[1]
+            command = ["--endpoint", f"grpc://{node.host}:{node.grpc_port}", "--database", ydb_database, "scheme", "rm"]
+            refused = yatest.common.execute(
+                [ydb_bin(), *command, "-f", f"{collections}/test_collection"], check_exit_code=False,
+            )
+            assert refused.exit_code != 0
+            assert b"--recursive" in refused.std_err
+            assert [child.name for child in driver.scheme_client.list_directory(snapshot_path).children] == ["source"]
+
+            # Declining a table must protect its ancestors, even if a subsequent
+            # confirmation would have allowed DROP BACKUP COLLECTION to cascade.
+            args = [*command, "-ri", f"{collections}/test_collection"]
+            with pexpect.spawn(ydb_bin(), args, encoding="utf-8", timeout=15, env={**os.environ, "TERM": "xterm"}) as child:
+                child.expect_exact("[y/N]")
+                child.send("n\rn\ry\r")
+                BaseInteractiveTest.close_interactive(child)
             assert [child.name for child in driver.scheme_client.list_directory(snapshot_path).children] == ["source"]
 
         node = ydb_cluster.nodes[1]
@@ -237,21 +276,144 @@ class TestRecursiveRemove:
             for directory in system_directories:
                 session.describe_table(f"{database_path}/{directory}/table")
 
+    def test_cleanup_progress_in_terminal(self, ydb_cluster, ydb_database, ydb_client_session):
+        node = ydb_cluster.nodes[1]
+        with ydb_client_session(ydb_database).checkout() as session:
+            for path in ("old/events", "old/totals", "current/events"):
+                create_table(session, path)
+
+        # The final count includes both tables and the directory itself.
+        args = [
+            "-e", f"grpc://{node.host}:{node.grpc_port}", "-d", ydb_database,
+            "scheme", "rmdir", "--force", "--recursive", "--in-flight", "2", "old",
+        ]
+        with pexpect.spawn(ydb_bin(), args, encoding="utf-8", dimensions=(24, 120), timeout=60) as cli:
+            cli.expect_exact("100%")
+            cli.expect_exact("3 / 3")
+            cli.expect(pexpect.EOF)
+        assert cli.exitstatus == 0
+        remaining = json.loads(execute_ydb_cli_command(node, ydb_database, ["scheme", "ls", "-R", "--format", "json", "."]))
+        paths = {entry["path"] for entry in remaining}
+        assert "current/events" in paths and "old" not in paths, paths
+
+    def test_confirm_archive_removal(self, ydb_cluster, ydb_database, ydb_client_session):
+        node = ydb_cluster.nodes[1]
+
+        def scheme(*args, answers=None):
+            command = ["scheme", *args]
+            if answers is None:
+                return execute_ydb_cli_command(node, ydb_database, command)
+            path = self.tmp_path / "answers"
+            path.write_text(answers)
+            with path.open("rb") as stdin:
+                return execute_ydb_cli_command(node, ydb_database, command, stdin=stdin)
+
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme("""
+                CREATE TABLE `archive/daily` (day Date NOT NULL, total Int64, PRIMARY KEY (day))
+                PARTITION BY HASH(day) WITH (STORE = COLUMN);
+            """)
+
+        # A request for table statistics on the enclosing directory should point
+        # out the mistake and still report the directory's permissions.
+        directory = yatest.common.execute([
+            ydb_bin(), "--endpoint", f"grpc://{node.host}:{node.grpc_port}", "--database", ydb_database,
+            "scheme", "describe", "archive", "--permissions", "--stats", "--partition-boundaries",
+        ])
+        assert b"<dir> archive" in directory.std_out and b"Effective permissions:" in directory.std_out
+        assert b"not a table" in directory.std_err and b"partition-boundaries" in directory.std_err
+        assert b'"stats"' in directory.std_err and b"have no effect" in directory.std_err
+
+        # Decline the default, single prompt. Both the directory and its table must survive.
+        scheme("rmdir", "-r", "archive", answers="\n")
+        description = scheme("describe", "archive/daily", "--stats")
+        assert "<column-table> daily" in description and "Approximate number of rows:" in description
+        columns = [line.split("│")[1:-1] for line in description.splitlines() if line.startswith("│")]
+        assert [(row[0].strip(), row[3].strip()) for row in columns[1:3]] == [("day", "K0"), ("total", "")]
+
+        # Approve only the table, leaving its parent in place for the next export.
+        scheme("rmdir", "-ri", "archive", answers="yes\nno\n")
+        assert json.loads(scheme("ls", "archive", "--format", "json")) == []
+
+        scheme("rmdir", "-I", "archive", answers="no\n")
+        assert "archive" in scheme("ls", ".").split()
+        scheme("rmdir", "-I", "archive", answers="yes\n")
+        assert "archive" not in scheme("ls", ".").split()
+
     def test_various_scheme_objects(self, ydb_cluster, ydb_database, ydb_client, ydb_client_session):
         database_path = ydb_database
         driver = ydb_client(database_path)
         session_pool = ydb_client_session(database_path)
         with session_pool.checkout() as session:
-            create_table(session, "table")
-            create_view(session, "views/view")
-            create_secret(session, "secret")
-            create_secret(session, "secrets/nested/secret")
-            create_external_data_source(session, "externals/data_source")
-            create_external_table(session, "externals/table", "externals/data_source")
-            response = ydb_cluster.kv_client.create_tablets(1, f"{database_path}/volume")
+            create_table(session, "workspace/table")
+            create_view(session, "workspace/views/view")
+            create_secret(session, "workspace/secret")
+            create_secret(session, "workspace/secrets/nested/secret")
+            create_external_data_source(session, "workspace/externals/data_source")
+            create_external_table(session, "workspace/externals/table", "workspace/externals/data_source")
+            response = ydb_cluster.kv_client.create_tablets(1, f"{database_path}/workspace/volume")
             assert response.operation.status == StatusIds.SUCCESS, response
+
+            # Inventory the workspace before removing it, including nested objects
+            # and table metadata, without depending on concurrent listing order.
+            inventory = json.loads(execute_ydb_cli_command(
+                ydb_cluster.nodes[1], database_path,
+                ["scheme", "ls", "-R", "-m", "-l", "--format", "json", "workspace"],
+            ))
+            expected_entries = {
+                "table": "table",
+                "views": "dir",
+                "views/view": "view",
+                "secret": "secret",
+                "secrets": "dir",
+                "secrets/nested": "dir",
+                "secrets/nested/secret": "secret",
+                "externals": "dir",
+                "externals/data_source": "external-data-source",
+                "externals/table": "external-table",
+                "volume": "solomon-volume",
+            }
+            assert len(inventory) == len(expected_entries)
+            assert {entry["path"]: entry["type"] for entry in inventory} == expected_entries
+            # The line-oriented listing groups names by directory. Two different
+            # objects named "table" must still resolve to distinct paths.
+            listing = execute_ydb_cli_command(
+                ydb_cluster.nodes[1], database_path, ["scheme", "ls", "-R", "-1", "workspace"],
+            )
+            paths = []
+            for block in listing.strip().split("\n\n"):
+                heading, *names = block.splitlines()
+                directory = heading.removesuffix(":")
+                paths.extend(name if directory == "./" else f"{directory}/{name}" for name in names)
+            assert sorted(paths) == sorted(expected_entries), listing
+            assert all(isinstance(entry["owner"], str) for entry in inventory)
+            table_entry = next(entry for entry in inventory if entry["path"] == "table")
+            for field in ("size", "created", "modified"):
+                assert isinstance(table_entry[field], int) and table_entry[field] >= 0, table_entry
+
             execute_ydb_cli_command(
                 ydb_cluster.nodes[1], database_path, ["scheme", "rmdir", "--recursive", "--force", "."]
+            )
+            assert_that(
+                [child.name for child in driver.scheme_client.list_directory(database_path).children],
+                only_contains(".metadata", ".sys"),
+            )
+
+    @pytest.mark.parametrize("in_flight", [1, 16, 64])
+    def test_nested_directories(self, ydb_cluster, ydb_database, ydb_client, ydb_client_session, in_flight):
+        database_path = ydb_database
+        driver = ydb_client(database_path)
+        session_pool = ydb_client_session(database_path)
+        with session_pool.checkout() as session:
+            for directory in ["a", "a/b", "a/b/c", "a/d"]:
+                for i in range(5):
+                    create_table(session, f"{directory}/table_{i}")
+            create_external_data_source(session, "a/b/c/externals/data_source")
+            create_external_table(session, "external_table", "a/b/c/externals/data_source")
+            execute_ydb_cli_command(
+                ydb_cluster.nodes[1],
+                database_path,
+                ["scheme", "rmdir", "--recursive", "--force", "--in-flight", str(in_flight), "."],
             )
             assert_that(
                 [child.name for child in driver.scheme_client.list_directory(database_path).children],

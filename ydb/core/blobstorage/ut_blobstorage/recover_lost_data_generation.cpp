@@ -1,8 +1,131 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/common.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
+#include <ydb/library/testlib/helpers.h>
 
 Y_UNIT_TEST_SUITE(RecoverLostDataGeneration) {
+
+    void ChangeGeneration(TEnvironmentSetup& env) {
+        NKikimrBlobStorage::TConfigRequest request;
+        auto* resize = request.AddCommand()->MutableChangeGroupSizeInUnits();
+        resize->SetBoxId(1);
+        resize->SetStoragePoolId(1);
+        resize->SetItemConfigGeneration(1);
+        resize->SetSizeInUnits(2);
+        const auto result = env.Invoke(request);
+        UNIT_ASSERT_C(result.GetSuccess(), result.GetErrorDescription());
+    }
+
+    Y_UNIT_TEST_TWIN(GuidRecoveryCompletesAcrossGenerationChange, firstRun) {
+        TEnvironmentSetup env(TEnvironmentSetup::TSettings{
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        });
+        const auto replyType = firstRun ? TEvBlobStorage::EvVDiskGuidWritten : TEvBlobStorage::EvVDiskGuidObtained;
+        TActorId recoveryActor;
+        TVDiskID updatedDisk;
+        std::vector<std::unique_ptr<IEventHandle>> held;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == replyType) {
+                if (!recoveryActor) {
+                    recoveryActor = ev->GetRecipientRewrite(); // deliver the first peer reply
+                } else if (ev->GetRecipientRewrite() == recoveryActor) {
+                    held.push_back(std::move(ev));
+                    return false;
+                }
+            } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvVGenerationChange && ev->GetRecipientRewrite() == recoveryActor) {
+                updatedDisk = ev->Get<TEvVGenerationChange>()->NewVDiskId;
+            }
+            return true;
+        };
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(10));
+        UNIT_ASSERT(!held.empty());
+
+        ChangeGeneration(env);
+        env.Sim(TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(updatedDisk.GroupGeneration, 2u);
+
+        env.Runtime->FilterFunction = {};
+        for (auto& ev : held) {
+            env.Runtime->Send(ev.release(), recoveryActor.NodeId());
+        }
+        env.Sim(TDuration::Seconds(10));
+        const auto info = env.GetGroupInfo(updatedDisk.GroupID.GetRawId());
+        const auto status = env.SyncQuery<TEvBlobStorage::TEvVStatusResult, TEvBlobStorage::TEvVStatus>(
+            info->GetActorId(updatedDisk), updatedDisk);
+        UNIT_ASSERT_VALUES_EQUAL(status->Record.GetStatus(), NKikimrProto::OK);
+    }
+
+    Y_UNIT_TEST_TWIN(GenerationChangeDuringSchedulerHandoff, beforeHandoff) {
+        TEnvironmentSetup env({
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .EnablePhantomFlagStorage = true,
+        });
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(30));
+        const auto info = env.GetGroupInfo(env.GetGroups().front());
+        const auto [node, pdisk, slot] = DecomposeVDiskServiceId(info->GetActorId(0));
+        const auto pauseAt = beforeHandoff ? TEvBlobStorage::EvSyncerFullSyncQuorumReady : TEvBlobStorage::EvOsirisDone;
+        std::vector<std::unique_ptr<IEventHandle>> held;
+        ui32 startupDone = 0;
+        ui32 osirisCalls = 0;
+        ui32 recoveryDone = 0;
+        bool published = false;
+        ui32 syncGeneration = 0;
+        bool pause = true;
+        env.Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& ev) {
+            const auto type = ev->GetTypeRewrite();
+            if (dst == node) {
+                if (pause && type == pauseAt) {
+                    held.push_back(std::move(ev));
+                    return false;
+                }
+                startupDone += type == TEvBlobStorage::EvStartupDataSyncDone;
+                osirisCalls += type == TEvBlobStorage::EvCallOsiris;
+                recoveryDone += type == TEvBlobStorage::EvSyncGuidRecoveryDone;
+                // SyncLog forwards the same publication to its keeper.
+                published |= type == TEvBlobStorage::EvSyncLogDbBirthLsn;
+            }
+            if (type == TEvBlobStorage::EvVSync && ev->Sender.NodeId() == node) {
+                const auto& record = ev->Get<TEvBlobStorage::TEvVSync>()->Record;
+                if (!record.HasReadAfter()) {
+                    syncGeneration = Max(syncGeneration, VDiskIDFromVDiskID(record.GetSourceVDiskID()).GroupGeneration);
+                }
+            }
+            return true;
+        };
+        env.Wipe(node, pdisk, slot, info->GetVDiskId(0));
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(held.size(), 1u);
+        ChangeGeneration(env);
+        env.Sim(TDuration::Seconds(30));
+
+        pause = false;
+        if (beforeHandoff) {
+            // Deliver the stale quorum first. Only the new generation can start the scheduler and Osiris.
+            UNIT_ASSERT_VALUES_EQUAL(held.size(), 2u);
+            env.Runtime->Send(std::move(held.front()), node);
+            env.Sim(TDuration::Seconds(5));
+            UNIT_ASSERT_VALUES_EQUAL(osirisCalls, 0u);
+            UNIT_ASSERT_VALUES_EQUAL(startupDone, 0u);
+        } else {
+            // The scheduler must switch generations even while recovery is waiting for Osiris.
+            UNIT_ASSERT(syncGeneration > info->GroupGeneration);
+            UNIT_ASSERT_VALUES_EQUAL(startupDone, 1u);
+        }
+        UNIT_ASSERT(!published);
+        UNIT_ASSERT_VALUES_EQUAL(recoveryDone, 0u);
+        env.Runtime->Send(std::move(held.back()), node);
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(osirisCalls, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(startupDone, 1u);
+        UNIT_ASSERT(published);
+        UNIT_ASSERT_VALUES_EQUAL(recoveryDone, 1u);
+        UNIT_ASSERT(syncGeneration > info->GroupGeneration);
+        env.Runtime->FilterFunction = {};
+    }
 
     // A VDisk that lost its data runs one full sync proxy per peer. Hold the first requests of these proxies until
     // the group generation changes, so that no peer is synced in the old generation, then let them go. Every retry
@@ -141,7 +264,7 @@ Y_UNIT_TEST_SUITE(RecoverLostDataGeneration) {
         }
         const TActorId edge = env.Runtime->AllocateEdgeActor(recoveringNode);
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvGet(blob, 0, 0, TInstant::Max(),
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(blob, 0, 0, TInstant::Max(),
                 NKikimrBlobStorage::FastRead));
         });
         auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge, false);

@@ -9,14 +9,22 @@
 
 namespace NKikimr::NDataShard {
 
+    // Accessed only from the DataShard mailbox; ownership survives deferred scan start.
+    struct THnswSnapshotScanControl {
+        ui64 ScanId = 0;
+        bool Cancelled = false;
+    };
+
     struct THnswSnapshotScanResult {
         std::vector<std::pair<TString, TString>> Rows;
         std::shared_ptr<void> MemoryReservation;
+        std::shared_ptr<void> ByteL2Reservation;
         ui64 ReservedBytes = 0;
         std::function<void(ui64)> ReduceReservation;
         bool Success = false;
         bool BelowMinRows = false;
         bool AllowEmpty = false;
+        bool MemoryExhausted = false;
     };
 
     using THnswSnapshotScanCallback = std::function<void(THnswSnapshotScanResult&&)>;
@@ -39,7 +47,8 @@ namespace NKikimr::NDataShard {
         ui64 maxMemoryBytes,
         THnswIndexBuildCallback callback, bool allowEmpty = false,
         std::shared_ptr<std::atomic<bool>> cancelled = {},
-        std::function<void(ui64)> reduceReservation = {});
+        std::function<void(ui64)> reduceReservation = {},
+        std::shared_ptr<void> byteL2Reservation = {});
 
     NActors::IActor* CreateHnswIndexBuildActor(
         const NActors::TActorId& replyTo,
@@ -52,6 +61,7 @@ namespace NKikimr::NDataShard {
         ui64 maxMemoryBytes,
         TRowVersion baseVersion, ui64 buildToken, bool allowEmpty = false, TPathId indexId = {}, ui64 memoryOwner = 0,
         std::shared_ptr<std::atomic<bool>> cancelled = {},
-        std::function<void(ui64)> reduceReservation = {});
+        std::function<void(ui64)> reduceReservation = {},
+        std::shared_ptr<void> byteL2Reservation = {});
 
 } // namespace NKikimr::NDataShard

@@ -3,8 +3,14 @@
 #include "json_pipe_req.h"
 #include "log.h"
 #include "viewer.h"
+#include <ydb/core/base/services/blobstorage_service_id.h>
+#include <ydb/core/base/tabletid.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
 #include <ydb/core/protos/table_stats.pb.h>
+#include <util/string/split.h>
+
+#include <unordered_map>
+#include <unordered_set>
 
 namespace NKikimr::NViewer {
 
@@ -44,10 +50,10 @@ class TJsonStorageStats : public TViewerPipeClient {
     struct TVDiskRequestInfo {
         TRequestResponse<TEvGetLogoBlobIndexStatResponse> VDiskRequest;
         TGroupId GroupId;
-
-        TVDiskRequestInfo(TRequestResponse<TEvGetLogoBlobIndexStatResponse>&& vdiskRequest, TGroupId groupId)
-            : VDiskRequest(std::move(vdiskRequest)), GroupId(groupId)
-        {}
+        TNodeId NodeId;
+        bool LastForRequester;
+        TActorId StreamActor = {};
+        ui64 LastSequence = 0;
     };
 
     enum class EGroupBy {
@@ -69,10 +75,9 @@ class TJsonStorageStats : public TViewerPipeClient {
     std::unordered_map<TNodeId, TRequestResponse<TEvWhiteboard::TEvTabletStateResponse>> TabletStateResponse;
     std::unordered_map<TTabletId, TRequestResponse<TEvHive::TEvResponseHiveInfo>> HiveInfoResponse;
     std::unordered_map<TString, TRequestResponse<TEvSchemeShard::TEvDescribeSchemeResult>> SchemeShardResult;
-    std::unordered_map<TGroupId, std::vector<TActorId>> GroupToVDiskActorId;
-    std::unordered_map<TNodeId, std::vector<TActorId>> NodeToVDiskActorId;
-    std::vector<TVDiskRequestInfo> VDiskRequests;
-    std::unordered_map<TActorId, size_t> VDiskRequestIndex;
+    std::unordered_map<ui64, TVDiskRequestInfo> ActiveVDiskRequests;
+    bool VDisksQueued = false;
+    ui64 NextVDiskCookie = 0;
     std::unordered_map<TTabletId, TTabletStorageInfo> TabletStorageInfo;
     // Populated only by SchemeShard, Hive and Whiteboard, never by VDisk responses.
     std::unordered_set<TTabletId> SelectedTablets;
@@ -457,28 +462,8 @@ public:
                 }
             }
         }
-        if (VSlotsResponse.IsOk() && !StorageGroups.empty() && GroupToVDiskActorId.empty()) {
-            size_t vdisks = 0;
-            for (const auto& vslot : VSlotsResponse->Record.GetEntries()) {
-                if (StorageGroups.count(vslot.GetInfo().GetGroupId()) == 0) {
-                    continue;
-                }
-                auto vDiskActorId(MakeBlobStorageVDiskID(vslot.GetKey().GetNodeId(), vslot.GetKey().GetPDiskId(), vslot.GetKey().GetVSlotId()));
-                GroupToVDiskActorId[vslot.GetInfo().GetGroupId()].emplace_back(vDiskActorId);
-                NodeToVDiskActorId[vslot.GetKey().GetNodeId()].emplace_back(vDiskActorId);
-                ++vdisks;
-            }
-            VDiskRequests.reserve(vdisks);
-        }
-        if (!GroupToVDiskActorId.empty() && VDiskRequests.empty()) {
-            for (const auto& [groupId, vdiskActorIds] : GroupToVDiskActorId) {
-                for (const auto& vdiskActorId : vdiskActorIds) {
-                    size_t requestIndex = VDiskRequests.size();
-                    if (VDiskRequestIndex.emplace(vdiskActorId, requestIndex).second) {
-                        VDiskRequests.emplace_back(MakeRequest<TEvGetLogoBlobIndexStatResponse>(vdiskActorId, new TEvGetLogoBlobIndexStatRequest(), IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession, requestIndex), groupId);
-                    }
-                }
-            }
+        if (VSlotsResponse.IsOk() && !StorageGroups.empty() && !VDisksQueued) {
+            QueueVDisks();
         }
     }
 
@@ -491,18 +476,12 @@ public:
         }
     }
 
-    void ProcessVDiskResponse(size_t requestIndex) {
-        const auto& vDiskInfo(VDiskRequests[requestIndex]);
-        for (const auto& record : vDiskInfo.VDiskRequest->Record.stat().tablets()) {
-            TTabletId tabletId = record.tablet_id();
-            auto& tabletStorageInfo(TabletStorageInfo[tabletId]);
-            for (const auto& channel : record.channels()) {
-                auto& groupStorageInfo(tabletStorageInfo.Groups[vDiskInfo.GroupId]);
-                groupStorageInfo.StorageSize += channel.data_size();
-                groupStorageInfo.StorageCount += channel.count();
-            }
-        }
-    }
+    void QueueVDisks();
+    void Handle(TEvViewer::TEvStartStorageStatsVDisk::TPtr& ev);
+    void ProcessVDiskBatch(TGroupId groupId, const NKikimrVDisk::LogoBlobIndexStat& stat);
+    void FinishVDiskRequest(ui64 cookie);
+    void FailVDiskRequest(ui64 cookie, const TString& error);
+    void PassAway() override;
 
     STATEFN(StateRequestedDescribe) {
         switch (ev->GetTypeRewrite()) {
@@ -510,12 +489,14 @@ public:
             hFunc(TEvSysView::TEvGetGroupsResponse, Handle);
             hFunc(TEvSysView::TEvGetStoragePoolsResponse, Handle);
             hFunc(TEvGetLogoBlobIndexStatResponse, Handle);
+            hFunc(TEvViewer::TEvStartStorageStatsVDisk, Handle);
             hFunc(TEvWhiteboard::TEvTabletStateResponse, Handle);
             hFunc(TEvHive::TEvResponseHiveInfo, Handle);
             hFunc(TEvents::TEvUndelivered, Handle);
             hFunc(TEvInterconnect::TEvNodeDisconnected, Handle);
             hFunc(TEvSchemeShard::TEvDescribeSchemeResult, Handle);
             hFunc(TEvTabletPipe::TEvClientConnected, TBase::Handle);
+            cFunc(NHttp::TEvHttpProxy::EvRequestCancelled, Cancelled);
             cFunc(TEvents::TSystem::Wakeup, HandleTimeout);
         }
     }
@@ -551,20 +532,7 @@ public:
         }
     }
 
-    void Handle(TEvGetLogoBlobIndexStatResponse::TPtr& ev) {
-        if (ev->Cookie < VDiskRequests.size()) {
-            const size_t requestIndex = ev->Cookie;
-            auto& vdiskRequest = VDiskRequests[requestIndex].VDiskRequest;
-            if (vdiskRequest.Set(std::move(ev))) {
-                if (vdiskRequest.IsOk()) {
-                    ProcessVDiskResponse(requestIndex);
-                }
-                RequestDone();
-            }
-        } else {
-            AddEvent("Unknown TEvGetLogoBlobIndexStatResponse");
-        }
-    }
+    void Handle(TEvGetLogoBlobIndexStatResponse::TPtr& ev);
 
     void Handle(TEvHive::TEvResponseHiveInfo::TPtr& ev) {
         auto it = HiveInfoResponse.find(ev->Cookie);
@@ -604,30 +572,7 @@ public:
         }
     }
 
-    void HandleNodeError(TNodeId nodeId, const TString& error) {
-        {
-            auto it = TabletStateResponse.find(nodeId);
-            if (it != TabletStateResponse.end()) {
-                if (it->second.Error(error)) {
-                    RequestDone();
-                }
-            }
-        }
-        {
-            auto it = NodeToVDiskActorId.find(nodeId);
-            if (it != NodeToVDiskActorId.end()) {
-                for (const auto& vdiskActorId : it->second) {
-                    auto reqIt = VDiskRequestIndex.find(vdiskActorId);
-                    if (reqIt != VDiskRequestIndex.end()) {
-                        size_t requestIndex = reqIt->second;
-                        if (VDiskRequests[requestIndex].VDiskRequest.Error(error)) {
-                            RequestDone();
-                        }
-                    }
-                }
-            }
-        }
-    }
+    void HandleNodeError(TNodeId nodeId, const TString& error);
 
     void HandleHiveError(TTabletId hiveId, const TString& error) {
         auto it = HiveInfoResponse.find(hiveId);
@@ -642,26 +587,26 @@ public:
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
         static const TString error = "Undelivered";
-        AddProblem("data-incomplete");
         switch (ev->Get()->SourceType) {
-            case TEvBlobStorage::EvGetLogoBlobIndexStatRequest: {
-                size_t requestIndex = ev->Cookie;
-                if (requestIndex < VDiskRequests.size()) {
-                    if (VDiskRequests[requestIndex].VDiskRequest.Error(error)) {
-                        RequestDone();
-                    }
-                } else {
-                    AddEvent("Unknown TEvUndelivered VDisk request");
-                }
+            case TEvViewer::EvQueueStorageStats: {
+                AddProblem("data-incomplete");
+                RequestDone();
+                break;
+            }
+            case TEvBlobStorage::EvGetLogoBlobIndexStatRequest:
+            case TEvBlobStorage::EvGetLogoBlobIndexStatResponseAck: {
+                FailVDiskRequest(ev->Cookie, error);
                 break;
             }
             case TEvHive::EvRequestHiveInfo: {
+                AddProblem("data-incomplete");
                 TTabletId hiveId = ev->Cookie;
                 HandleHiveError(hiveId, error);
                 break;
             }
             case TEvWhiteboard::EvTabletStateRequest:
             default: {
+                AddProblem("data-incomplete");
                 TNodeId nodeId = ev->Cookie;
                 HandleNodeError(nodeId, error);
                 break;

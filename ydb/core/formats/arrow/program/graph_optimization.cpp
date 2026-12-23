@@ -1,44 +1,48 @@
-#include "distinct_marker.h"
 #include "assign_const.h"
 #include "assign_internal.h"
 #include "aggr_keys.h"
 #include "filter.h"
+#include "deduplication.h"
 #include "graph_optimization.h"
-#include "header.h"
 #include "index.h"
 #include "original.h"
 #include "reserve.h"
-#include "stream_logic.h"
+#include "short_circuit_logic.h"
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/buffer.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/scalar.h>
 
 #include <ydb/core/formats/arrow/accessor/sub_columns/json_value_path.h>
 #include <ydb/library/arrow_kernels/operations.h>
+#include <ydb/library/conclusion/verify/verify.h>
 #include <ydb/library/formats/arrow/switch/switch_type.h>
 
 #include <library/cpp/string_utils/quote/quote.h>
+#include <algorithm>
+#include <initializer_list>
 #include <memory>
 #include <util/string/builder.h>
 #include <util/string/escape.h>
 #include <yql/essentials/core/arrow_kernels/request/request.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::SSA_GRAPH_EXECUTION
+
 namespace NKikimr::NArrow::NSSA::NGraph::NOptimization {
 
 void TGraphNode::AddEdgeTo(TGraphNode* to, const ui32 resourceId) {
-    AFL_VERIFY(OutputEdges.emplace(TAddress(to->GetIdentifier(), resourceId), to).second);
+    YDB_LOG_VERIFY_OR_THROW(OutputEdges.emplace(TAddress(to->GetIdentifier(), resourceId), to).second);
 }
 
 void TGraphNode::AddEdgeFrom(TGraphNode* from, const ui32 resourceId) {
-    AFL_VERIFY(InputEdges.emplace(TAddress(from->GetIdentifier(), resourceId), from).second);
+    YDB_LOG_VERIFY_OR_THROW(InputEdges.emplace(TAddress(from->GetIdentifier(), resourceId), from).second);
 }
 
 void TGraphNode::RemoveEdgeTo(const ui32 identifier, const ui32 resourceId) {
-    AFL_VERIFY(OutputEdges.erase(TAddress(identifier, resourceId)));
+    YDB_LOG_VERIFY_OR_THROW(OutputEdges.erase(TAddress(identifier, resourceId)));
 }
 
 void TGraphNode::RemoveEdgeFrom(const ui32 identifier, const ui32 resourceId) {
-    AFL_VERIFY(InputEdges.erase(TAddress(identifier, resourceId)));
+    YDB_LOG_VERIFY_OR_THROW(InputEdges.erase(TAddress(identifier, resourceId)));
 }
 
 bool TGraphNode::HasEdgeFrom(const ui32 nodeId, const ui32 resourceId) const {
@@ -52,7 +56,9 @@ bool TGraphNode::HasEdgeTo(const ui32 nodeId, const ui32 resourceId) const {
 bool TGraph::HasEdge(const TGraphNode* from, const TGraphNode* to, const ui32 resourceId) const {
     const bool hasEdgeTo = from->HasEdgeTo(to->GetIdentifier(), resourceId);
     const bool hasEdgeFrom = to->HasEdgeFrom(from->GetIdentifier(), resourceId);
-    AFL_VERIFY(hasEdgeTo == hasEdgeFrom)("from", hasEdgeFrom)("to", hasEdgeTo);
+    YDB_LOG_VERIFY_OR_THROW(hasEdgeTo == hasEdgeFrom,
+        {"from", hasEdgeFrom},
+        {"to", hasEdgeTo});
     return hasEdgeFrom;
 }
 
@@ -68,7 +74,7 @@ void TGraph::RemoveEdge(TGraphNode* from, TGraphNode* to, const ui32 resourceId)
 
 void TGraph::RemoveNode(const ui32 idenitifier) {
     auto it = Nodes.find(idenitifier);
-    AFL_VERIFY(it != Nodes.end());
+    YDB_LOG_VERIFY_OR_THROW(it != Nodes.end());
     for (auto&& i : it->second->GetInputEdges()) {
         i.second->RemoveEdgeTo(it->second->GetIdentifier(), i.first.GetResourceId());
     }
@@ -78,9 +84,12 @@ void TGraph::RemoveNode(const ui32 idenitifier) {
     Nodes.erase(it);
 }
 
-TGraph::TGraph(std::vector<std::shared_ptr<IResourceProcessor>>&& processors, const IColumnResolver& resolver, const bool reserveIndexMemory)
+TGraph::TGraph(const IColumnResolver& resolver, const bool reserveIndexMemory)
     : ReserveIndexMemory(reserveIndexMemory)
     , Resolver(resolver) {
+}
+
+TConclusionStatus TGraph::Initialize(std::vector<std::shared_ptr<IResourceProcessor>>&& processors) {
     NextResourceId = 0;
     for (auto&& i : processors) {
         for (auto&& input : i->GetInput()) {
@@ -91,10 +100,30 @@ TGraph::TGraph(std::vector<std::shared_ptr<IResourceProcessor>>&& processors, co
         }
     }
     ++NextResourceId;
+    const auto replacesInput = [](const IResourceProcessor& processor, const ui32 resourceId) {
+        if (processor.GetProcessorType() != EProcessorType::Aggregation) {
+            return false;
+        }
+        for (const auto& input : processor.GetInput()) {
+            if (input.GetColumnId() == resourceId) {
+                return true;
+            }
+        }
+        return false;
+    };
     for (auto&& i : processors) {
         auto node = AddNode(i);
         for (auto&& output : i->GetOutput()) {
-            AFL_VERIFY(Producers.emplace(output.GetColumnId(), node.get()).second);
+            // Grouping replaces key arrays while retaining their public column ids.
+            // Keep their original producers for the aggregation inputs and source optimizations.
+            if (replacesInput(*i, output.GetColumnId())) {
+                continue;
+            }
+            // The program assigns every resource once.
+            YDB_LOG_VERIFY_OR_FAIL(Producers.emplace(output.GetColumnId(), node.get()).second,
+                {"event", "program_resource_assigned_twice"},
+                {"resource_id", output.GetColumnId()},
+                {"processor", i->GetProcessorType()});
         }
         for (auto&& input : i->GetInput()) {
             if (Producers.find(input.GetColumnId()) != Producers.end()) {
@@ -105,40 +134,73 @@ TGraph::TGraph(std::vector<std::shared_ptr<IResourceProcessor>>&& processors, co
             const IDataSource::TDataAddress dataAddr(
                 input.GetColumnId(), Resolver.GetColumnName(input.GetColumnId()), NAccessor::NSubColumns::TCanonicalSubColumnName{});
             auto inputFetcher = AddNode(std::make_shared<TOriginalColumnDataProcessor>(input.GetColumnId(), dataAddr));
-            //            AFL_VERIFY(Producers.emplace(input.GetColumnId(), inputFetcher.get()).second);
+            //            YDB_LOG_VERIFY_OR_THROW(Producers.emplace(input.GetColumnId(), inputFetcher.get()).second);
 
             auto nodeInputAssembler =
                 AddNode(std::make_shared<TOriginalColumnAccessorProcessor>(input.GetColumnId(), input.GetColumnId(), dataAddr));
-            AFL_VERIFY(Producers.emplace(input.GetColumnId(), nodeInputAssembler.get()).second);
+            Producers.emplace(input.GetColumnId(), nodeInputAssembler.get());
             AddEdge(inputFetcher.get(), nodeInputAssembler.get(), input.GetColumnId());
         }
     }
-    for (auto&& [_, i] : Nodes) {
-        for (auto&& p : i->GetProcessor()->GetInput()) {
-            if (i->GetProcessor()->GetProcessorType() == EProcessorType::AssembleOriginalData ||
-                i->GetProcessor()->GetProcessorType() == EProcessorType::FetchOriginalData) {
-                continue;
+    THashMap<ui32, TGraphNode*> groupedKeyProducers;
+    const auto connectInputs = [&](TGraphNode& node) -> TConclusionStatus {
+        for (const auto& input : node.GetProcessor()->GetInput()) {
+            const ui32 resourceId = input.GetColumnId();
+            const auto it = groupedKeyProducers.find(resourceId);
+            TGraphNode* producer = nullptr;
+            if (it == groupedKeyProducers.end()) {
+                const auto itProducer = Producers.find(resourceId);
+                YDB_LOG_VERIFY_OR_FAIL(itProducer != Producers.end(),
+                    {"event", "program_resource_without_producer"},
+                    {"resource_id", resourceId},
+                    {"node_id", node.GetIdentifier()});
+                producer = itProducer->second;
+            } else {
+                producer = it->second;
             }
-            auto node = GetProducerVerified(p.GetColumnId());
-            AddEdge(node, i.get(), p.GetColumnId());
+            AddEdge(producer, &node, resourceId);
+        }
+        return TConclusionStatus::Success();
+    };
+    for (auto&& [_, node] : Nodes) {
+        if (node->Is(EProcessorType::Projection) || node->Is(EProcessorType::AssembleOriginalData) ||
+            node->Is(EProcessorType::FetchOriginalData)) {
+            continue;
+        }
+        if (const auto status = connectInputs(*node); status.IsFail()) {
+            return status;
+        }
+        for (const auto& output : node->GetProcessor()->GetOutput()) {
+            if (replacesInput(*node->GetProcessor(), output.GetColumnId())) {
+                groupedKeyProducers[output.GetColumnId()] = node.get();
+            }
         }
     }
+    // Projection consumes the final values even when the wire program lists it before DISTINCT.
+    for (auto&& [_, node] : Nodes) {
+        if (node->Is(EProcessorType::Projection)) {
+            if (const auto status = connectInputs(*node); status.IsFail()) {
+                return status;
+            }
+        }
+    }
+    return TConclusionStatus::Success();
 }
 
 TConclusion<bool> TGraph::OptimizeConditionsForStream(TGraphNode* condNode) {
-    if (condNode->GetProcessor()->GetProcessorType() != EProcessorType::StreamLogic) {
+    if (condNode->GetProcessor()->GetProcessorType() != EProcessorType::ShortCircuitLogic) {
         return false;
     }
     if (condNode->GetOutputEdges().size() != 1) {
         return false;
     }
     auto* nodeOwner = condNode->GetOutputEdges().begin()->second;
-    if (nodeOwner->GetProcessor()->GetProcessorType() != EProcessorType::StreamLogic) {
+    if (nodeOwner->GetProcessor()->GetProcessorType() != EProcessorType::ShortCircuitLogic) {
         return false;
     }
-    auto streamChildrenCalc = condNode->GetProcessorAs<TStreamLogicProcessor>();
-    auto streamOwnerCalc = nodeOwner->GetProcessorAs<TStreamLogicProcessor>();
-    if (streamChildrenCalc->GetOperation() != streamOwnerCalc->GetOperation()) {
+    auto childLogic = condNode->GetProcessorAs<TShortCircuitLogicProcessor>();
+    auto parentLogic = nodeOwner->GetProcessorAs<TShortCircuitLogicProcessor>();
+    if (childLogic->GetOperation() != parentLogic->GetOperation()) {
         return false;
     }
     for (auto&& [connectInfo, inputNode] : condNode->GetInputEdges()) {
@@ -172,7 +234,10 @@ TConclusion<bool> TGraph::OptimizeForFetchSubColumns(TGraphNode* condNode) {
         if (!addr->GetSubColumnName()) {
             continue;
         }
-        AFL_VERIFY(addr->GetColumnId() == originalAssemble->GetDataAddress().GetColumnId());
+        YDB_LOG_VERIFY_OR_FAIL(addr->GetColumnId() == originalAssemble->GetDataAddress().GetColumnId(),
+            {"event", "sub_column_original_mismatch"},
+            {"address_column", addr->GetColumnId()},
+            {"assemble_column", originalAssemble->GetDataAddress().GetColumnId()});
         auto it = resourceProducers.find(*addr);
         if (it == resourceProducers.end()) {
             const IDataSource::TDataAddress dataAddr(addr->GetColumnId(), Resolver.GetColumnName(addr->GetColumnId()), addr->GetSubColumnName());
@@ -206,7 +271,6 @@ TConclusion<bool> TGraph::OptimizeMergeFetching(TGraphNode* baseNode) {
     auto nodes = GetBranch(baseNode, true);
     std::vector<TGraphNode*> dataAddresses;
     std::vector<TGraphNode*> indexes;
-    std::vector<TGraphNode*> headers;
     for (auto&& i : nodes) {
         if (!i.second->Is(EProcessorType::FetchOriginalData)) {
             continue;
@@ -215,8 +279,7 @@ TConclusion<bool> TGraph::OptimizeMergeFetching(TGraphNode* baseNode) {
             continue;
         }
         if (i.second->GetProcessorAs<TOriginalColumnDataProcessor>()->GetDataAddresses().size() +
-                i.second->GetProcessorAs<TOriginalColumnDataProcessor>()->GetIndexContext().size() +
-                i.second->GetProcessorAs<TOriginalColumnDataProcessor>()->GetHeaderContext().size() >
+                i.second->GetProcessorAs<TOriginalColumnDataProcessor>()->GetIndexContext().size() >
             1) {
             continue;
         }
@@ -225,9 +288,6 @@ TConclusion<bool> TGraph::OptimizeMergeFetching(TGraphNode* baseNode) {
         }
         if (i.second->GetProcessorAs<TOriginalColumnDataProcessor>()->GetIndexContext().size()) {
             indexes.emplace_back(i.second);
-        }
-        if (i.second->GetProcessorAs<TOriginalColumnDataProcessor>()->GetHeaderContext().size()) {
-            headers.emplace_back(i.second);
         }
     }
     bool changed = false;
@@ -255,41 +315,39 @@ TConclusion<bool> TGraph::OptimizeMergeFetching(TGraphNode* baseNode) {
     } else if (dataAddresses.size() == 1) {
         nodeFetch = dataAddresses.front();
     }
-    const auto attachReserveMemory = [&](TGraphNode* fetchNode) {
+    const auto attachReserveMemory = [&](TGraphNode* fetchNode) -> TConclusionStatus {
         std::shared_ptr<IMemoryCalculationPolicy> policy;
-        if (baseNode->Is(EProcessorType::Filter) || baseNode->Is(EProcessorType::DistinctMarker)) {
+        if (baseNode->Is(EProcessorType::Filter)) {
             policy = std::make_shared<TFilterCalculationPolicy>();
         } else if (baseNode->Is(EProcessorType::Projection)) {
             policy = std::make_shared<TFetchingCalculationPolicy>();
         }
-        AFL_VERIFY(policy);
+        YDB_LOG_VERIFY_OR_FAIL(policy,
+            {"event", "memory_reserve_for_unexpected_node"},
+            {"node_id", baseNode->GetIdentifier()},
+            {"processor", baseNode->GetProcessor()->GetProcessorType()});
         auto reserveMemory = std::make_shared<TReserveMemoryProcessor>(*fetchNode->GetProcessorAs<TOriginalColumnDataProcessor>(), policy);
         auto nodeReserve = AddNode(reserveMemory);
         nodeReserve->GetProcessor()->AddOutput(0);
         fetchNode->GetProcessor()->AddInput(0);
         AddEdge(nodeReserve.get(), fetchNode, 0);
         changed = true;
+        return TConclusionStatus::Success();
     };
     if (nodeFetch) {
-        attachReserveMemory(nodeFetch);
+        if (const auto status = attachReserveMemory(nodeFetch); status.IsFail()) {
+            return status;
+        }
     }
 
-    if (indexes.size() + headers.size() > 1) {
+    if (indexes.size() > 1) {
         THashSet<ui32> columnIds;
         for (auto&& i : indexes) {
-            columnIds.emplace(i->GetProcessorAs<TOriginalColumnDataProcessor>()->GetOutputColumnIdOnce());
-        }
-        for (auto&& i : headers) {
             columnIds.emplace(i->GetProcessorAs<TOriginalColumnDataProcessor>()->GetOutputColumnIdOnce());
         }
         auto proc = std::make_shared<TOriginalColumnDataProcessor>(std::vector<ui32>(columnIds.begin(), columnIds.end()));
         for (auto&& i : indexes) {
             for (auto&& addr : i->GetProcessorAs<TOriginalColumnDataProcessor>()->GetIndexContext()) {
-                proc->Add(addr.second);
-            }
-        }
-        for (auto&& i : headers) {
-            for (auto&& addr : i->GetProcessorAs<TOriginalColumnDataProcessor>()->GetHeaderContext()) {
                 proc->Add(addr.second);
             }
         }
@@ -300,18 +358,16 @@ TConclusion<bool> TGraph::OptimizeMergeFetching(TGraphNode* baseNode) {
             }
             RemoveNode(i->GetIdentifier());
         }
-        for (auto&& i : headers) {
-            for (auto&& to : i->GetOutputEdges()) {
-                AddEdge(nodeFetch.get(), to.second, to.first.GetResourceId());
+        if (ReserveIndexMemory) {
+            if (const auto status = attachReserveMemory(nodeFetch.get()); status.IsFail()) {
+                return status;
             }
-            RemoveNode(i->GetIdentifier());
-        }
-        if (ReserveIndexMemory && !indexes.empty()) {
-            attachReserveMemory(nodeFetch.get());
         }
         changed = true;
-    } else if (ReserveIndexMemory && indexes.size() == 1 && headers.empty()) {
-        attachReserveMemory(indexes.front());
+    } else if (ReserveIndexMemory && indexes.size() == 1) {
+        if (const auto status = attachReserveMemory(indexes.front()); status.IsFail()) {
+            return status;
+        }
     }
     return changed;
 }
@@ -334,9 +390,8 @@ TGraphNode* GetSingleInputProducer(const TGraphNode* node, const ui32 resourceId
 
 }   // namespace
 
-TGraphNode* TGraph::FindSingleSubColumnJsonKeyFetch(TGraphNode* markerNode, const ui32 dataColumnId) const {
-    const auto marker = markerNode->GetProcessorAs<TDistinctMarkerProcessor>();
-    TGraphNode* calcNode = GetSingleInputProducer(markerNode, marker->GetKeyColumnId());
+TGraphNode* TGraph::FindSingleSubColumnJsonKeyFetch(TGraphNode* aggregationNode, const ui32 keyColumnId, const ui32 dataColumnId) const {
+    TGraphNode* calcNode = GetSingleInputProducer(aggregationNode, keyColumnId);
     if (!calcNode || !calcNode->Is(EProcessorType::Calculation)) {
         return nullptr;
     }
@@ -413,12 +468,10 @@ bool TGraph::SetDictionaryOnlyOnFetch(const ui32 columnId) {
     return false;
 }
 
-// Strict: only allow dictionary-only when the entire request needs exactly one data column, and either:
-// - aggregation: that column is a group key and every aggregate is SOME(columnId), or
-// - distinct marker: a stateless DISTINCT marker on that single column, or on JsonValue(column, path) computed
-//   over the dedicated single sub-column fetch of that column (the sub-column dictionary values are the DISTINCT domain).
+// Dictionary-only fetching preserves grouping by the source column, with no aggregates or only SOME(column).
+// A computed JSON_VALUE key must be the only key and use a dedicated single sub-column fetch.
 TConclusion<bool> TGraph::OptimizeForFetchDictionaryOnly(TGraphNode* node, const THashSet<ui32>& requiredDataColumnIds) {
-    if (requiredDataColumnIds.size() != 1) {
+    if (!node->Is(EProcessorType::Aggregation) || requiredDataColumnIds.size() != 1) {
         return false;
     }
     for (const auto& [_, graphNode] : Nodes) {
@@ -428,103 +481,113 @@ TConclusion<bool> TGraph::OptimizeForFetchDictionaryOnly(TGraphNode* node, const
     }
 
     const ui32 columnId = *requiredDataColumnIds.begin();
-
-    if (node->Is(EProcessorType::DistinctMarker)) {
-        const auto distinctMarker = node->GetProcessorAs<TDistinctMarkerProcessor>();
-        if (!distinctMarker) {
-            return false;
-        }
-        if (distinctMarker->GetKeyColumnId() != columnId) {
-            TGraphNode* fetchNode = FindSingleSubColumnJsonKeyFetch(node, columnId);
-            if (!fetchNode) {
-                return false;
-            }
-            auto proc = fetchNode->GetProcessorAs<TOriginalColumnDataProcessor>();
-            if (!proc) {
-                return false;
-            }
-            const auto& addrs = proc->GetDataAddresses();
-            auto it = addrs.find(columnId);
-            if (it == addrs.end() || it->second.GetUseDictionaryOnly()) {
-                // Already dictionary-only: report no graph change so the optimizer loop terminates.
-                return false;
-            }
-            proc->SetDictionaryOnlyForColumn(columnId);
-            return true;
-        }
-    } else if (node->Is(EProcessorType::Aggregation)) {
-        const auto aggrProc = node->GetProcessorAs<NAggregation::TWithKeysAggregationProcessor>();
-        if (!aggrProc) {
-            return false;
-        }
-
-        // True only if *all* aggregations are exactly SOME(columnId)
-        auto isKeyColumnOnlyUsedInSome = [aggrProc](const ui32 columnId) -> bool {
-            bool usedInAggr = false;
-            for (const auto& aggr : aggrProc->GetAggregations()) {
-                // Every aggregation must be SOME with exactly one input
-                if (aggr.GetAggregationId() != NAggregation::EAggregate::Some) {
-                    return false;
-                }
-                const auto& inputs = aggr.GetInputs();
-                if (inputs.size() != 1) {
-                    return false;
-                }
-                if (inputs[0].GetColumnId() != columnId) {
-                    return false;
-                }
-                usedInAggr = true;
-            }
-            return usedInAggr;
-        };
-
-        if (!isKeyColumnOnlyUsedInSome(columnId)) {
-            return false;
-        }
-
-        THashSet<ui32> keyIds;
-        for (const auto& k : aggrProc->GetAggregationKeys()) {
-            keyIds.insert(k.GetColumnId());
-        }
-        if (!keyIds.contains(columnId)) {
-            return false;
-        }
-    } else {
+    const auto aggregation = node->GetProcessorAs<NAggregation::TWithKeysAggregationProcessor>();
+    const auto& keys = aggregation->GetAggregationKeys();
+    const bool hasSourceKey = std::any_of(keys.begin(), keys.end(), [columnId](const auto& key) {
+        return key.GetColumnId() == columnId;
+    });
+    if (!hasSourceKey && keys.size() != 1) {
         return false;
+    }
+    const ui32 keyColumnId = hasSourceKey ? columnId : keys.front().GetColumnId();
+    for (const auto& aggregate : aggregation->GetAggregations()) {
+        if (aggregate.GetAggregationId() != NAggregation::EAggregate::Some || aggregate.GetInputs().size() != 1 ||
+            aggregate.GetInputs().front().GetColumnId() != keyColumnId) {
+            return false;
+        }
+    }
+
+    if (keyColumnId != columnId) {
+        TGraphNode* fetchNode = FindSingleSubColumnJsonKeyFetch(node, keyColumnId, columnId);
+        if (!fetchNode) {
+            return false;
+        }
+        const auto fetch = fetchNode->GetProcessorAs<TOriginalColumnDataProcessor>();
+        const auto it = fetch->GetDataAddresses().find(columnId);
+        if (it == fetch->GetDataAddresses().end() || it->second.GetUseDictionaryOnly()) {
+            return false;
+        }
+        fetch->SetDictionaryOnlyForColumn(columnId);
+        return true;
     }
 
     return SetDictionaryOnlyOnFetch(columnId);
 }
 
-TConclusion<bool> TGraph::OptimizeIndexesToApply(TGraphNode* condNode) {
-    if (condNode->GetProcessor()->GetProcessorType() != EProcessorType::CheckIndexData) {
+namespace {
+
+bool IsFalseScalar(const arrow::Scalar& scalar) {
+    if (!scalar.is_valid) {
         return false;
     }
-    if (condNode->GetProcessorAs<TIndexCheckerProcessor>()->GetApplyToFilter()) {
+    bool result = false;
+    NArrow::SwitchType(scalar.type->id(), [&](const auto& type) {
+        using TWrap = std::decay_t<decltype(type)>;
+        using T = typename TWrap::T;
+        using TScalar = typename arrow::TypeTraits<T>::ScalarType;
+        const auto& typedScalar = static_cast<const TScalar&>(scalar);
+        if constexpr (arrow::has_c_type<T>()) {
+            result = (typedScalar.value == 0);
+        }
+        return true;
+    });
+    return result;
+}
+
+}   // namespace
+
+bool TGraph::IsNonNullableIndexPredicate(const TGraphNode* node) const {
+    if (!node->Is(EProcessorType::Calculation)) {
         return false;
     }
-    if (condNode->GetProcessor()->GetOutput().size() != 1) {
+    const auto calc = node->GetProcessorAs<TCalculationProcessor>();
+    if (!calc->GetKernelLogic() || !calc->GetKernelLogic()->IsResultNonNullableForNonNullableInputs() || calc->GetInput().size() != 2) {
         return false;
     }
-    if (condNode->GetOutputEdges().size() != 1) {
+    const auto* data = GetProducerVerified(calc->GetInput()[0].GetColumnId());
+    const auto* secondInput = GetProducerVerified(calc->GetInput()[1].GetColumnId());
+    if (!data->Is(EProcessorType::AssembleOriginalData) || data->GetProcessor()->HasSubColumns() ||
+        !Resolver.IsColumnNotNull(data->GetProcessorAs<TOriginalColumnAccessorProcessor>()->GetDataAddress().GetColumnId()) ||
+        !secondInput->Is(EProcessorType::Const)) {
         return false;
     }
-    const auto* dest = condNode->GetOutputEdges().begin()->second;
-    if (dest->GetProcessor()->GetProcessorType() != EProcessorType::StreamLogic) {
+    const auto scalar = secondInput->GetProcessorAs<TConstProcessor>()->GetScalarConstant();
+    return scalar && scalar->is_valid;
+}
+
+bool TGraph::CanUseIndexDenyAsFalse(const TGraphNode* node) const {
+    if (node->GetOutputEdges().size() != 1) {
         return false;
     }
-    if (dest->GetProcessorAs<TStreamLogicProcessor>()->GetOperation() != NKernels::EOperation::And) {
-        return false;
-    }
-    if (dest->GetOutputEdges().size() != 1) {
-        return false;
-    }
-    const auto* destDest = dest->GetOutputEdges().begin()->second;
-    if (destDest->GetProcessor()->GetProcessorType() == EProcessorType::Filter) {
-        condNode->GetProcessorAs<TIndexCheckerProcessor>()->SetApplyToFilter();
+    if (IsNonNullableIndexPredicate(node)) {
         return true;
     }
-    return false;
+    const auto* consumer = node->GetOutputEdges().begin()->second;
+    if (consumer->Is(EProcessorType::Filter)) {
+        return true;
+    }
+    if (consumer->Is(EProcessorType::Calculation)) {
+        const auto calc = consumer->GetProcessorAs<TCalculationProcessor>();
+        if (!calc->GetKernelLogic() || !calc->GetKernelLogic()->GetYqlOperationId() ||
+            (NYql::TKernelRequestBuilder::EBinaryOp)*calc->GetKernelLogic()->GetYqlOperationId() !=
+                NYql::TKernelRequestBuilder::EBinaryOp::Coalesce ||
+            calc->GetInput().size() != 2 ||
+            calc->GetInput()[0].GetColumnId() != node->GetOutputEdges().begin()->first.GetResourceId()) {
+            return false;
+        }
+        const auto* fallback = GetProducerVerified(calc->GetInput()[1].GetColumnId());
+        if (!fallback->Is(EProcessorType::Const)) {
+            return false;
+        }
+        const auto scalar = fallback->GetProcessorAs<TConstProcessor>()->GetScalarConstant();
+        return scalar && IsFalseScalar(*scalar);
+    }
+    if (!consumer->Is(EProcessorType::ShortCircuitLogic)) {
+        return false;
+    }
+    const auto operation = consumer->GetProcessorAs<TShortCircuitLogicProcessor>()->GetOperation();
+    return (operation == NKernels::EOperation::And || operation == NKernels::EOperation::Or) &&
+        CanUseIndexDenyAsFalse(consumer);
 }
 
 std::optional<TResourceAddress> TGraph::GetOriginalAddress(TGraphNode* condNode) const {
@@ -577,12 +640,13 @@ std::optional<TResourceAddress> TGraph::GetOriginalAddress(TGraphNode* condNode)
     }
 }
 
-// ANDs one index check per hint into the kernel result. A check yields a constant column: all false
-// when the index denies the probe, all true otherwise. A deny means no row of the portion contains
-// the probe, and the kernel is false on every such row, so the AND changes no value. The rewrite
-// moves the kernel's only output edge, hence the single-consumer requirement.
+// ANDs one index check per hint into the kernel result when false and NULL are equivalent
+// for its consumer. The rewrite moves the kernel's only output edge.
 TConclusion<bool> TGraph::OptimizeConditionsForPatternHints(TGraphNode* condNode) {
     if (condNode->GetProcessor()->GetProcessorType() != EProcessorType::Calculation) {
+        return false;
+    }
+    if (IndexesConstructed.contains(condNode->GetIdentifier())) {
         return false;
     }
     auto calc = condNode->GetProcessorAs<TCalculationProcessor>();
@@ -590,13 +654,9 @@ TConclusion<bool> TGraph::OptimizeConditionsForPatternHints(TGraphNode* condNode
         return false;
     }
     const auto& hints = calc->GetKernelLogic()->GetIndexHints();
-    if (hints.empty() || condNode->GetOutputEdges().size() != 1) {
+    if (hints.empty() || !CanUseIndexDenyAsFalse(condNode)) {
         return false;
     }
-    if (IndexesConstructed.contains(condNode->GetIdentifier())) {
-        return false;
-    }
-
     struct TResolved {
         TResourceAddress Addr;
         TIndexCheckOperation Operation;
@@ -654,7 +714,7 @@ TConclusion<bool> TGraph::OptimizeConditionsForPatternHints(TGraphNode* condNode
         andSources.push_back(checkNode.get());
     }
 
-    auto andNode = AddNode(std::make_shared<TStreamLogicProcessor>(
+    auto andNode = AddNode(std::make_shared<TShortCircuitLogicProcessor>(
         TColumnChainInfo::BuildVector(andInputs), TColumnChainInfo(destResourceId), NKernels::EOperation::And));
     for (size_t i = 0; i < andInputs.size(); ++i) {
         AddEdge(andSources[i], andNode.get(), andInputs[i]);
@@ -668,22 +728,26 @@ TConclusion<bool> TGraph::OptimizeConditionsForIndexes(TGraphNode* condNode) {
     if (condNode->GetProcessor()->GetProcessorType() != EProcessorType::Calculation) {
         return false;
     }
+    if (IndexesConstructed.contains(condNode->GetIdentifier())) {
+        return false;
+    }
     auto calc = condNode->GetProcessorAs<TCalculationProcessor>();
     if (!calc->GetKernelLogic()) {
         return false;
     }
-    if (condNode->GetProcessor()->GetInput().size() != 2) {
+    if (condNode->GetProcessor()->GetInput().size() != 2 || !calc->GetKernelLogic()->IsBoolInResult()) {
         return false;
     }
-    if (condNode->GetOutputEdges().size() != 1) {
+    auto indexChecker = calc->GetKernelLogic()->GetIndexCheckerOperation();
+    if (!indexChecker) {
+        return false;
+    }
+    if (!CanUseIndexDenyAsFalse(condNode)) {
         return false;
     }
     auto dataNode = GetProducerVerified(calc->GetInput().front().GetColumnId());
     auto constNode = GetProducerVerified(calc->GetInput().back().GetColumnId());
     if (constNode->GetProcessor()->GetProcessorType() != EProcessorType::Const) {
-        return false;
-    }
-    if (!calc->GetKernelLogic()->IsBoolInResult()) {
         return false;
     }
     std::optional<TResourceAddress> dataAddr = GetOriginalAddress(dataNode);
@@ -692,10 +756,6 @@ TConclusion<bool> TGraph::OptimizeConditionsForIndexes(TGraphNode* condNode) {
     }
     auto* dest = condNode->GetOutputEdges().begin()->second;
     const ui32 destResourceId = condNode->GetOutputEdges().begin()->first.GetResourceId();
-    auto indexChecker = calc->GetKernelLogic()->GetIndexCheckerOperation();
-    if (!indexChecker) {
-        return false;
-    }
     if (!IndexesConstructed.emplace(condNode->GetIdentifier()).second) {
         return false;
     }
@@ -723,65 +783,7 @@ TConclusion<bool> TGraph::OptimizeConditionsForIndexes(TGraphNode* condNode) {
     RegisterProducer(resourceIdEqToAnd, condNode);
     calc->SetOutputResourceIdOnce(resourceIdEqToAnd);
 
-    auto andProcessor = std::make_shared<TStreamLogicProcessor>(
-        TColumnChainInfo::BuildVector({ resourceIdEqToAnd, resourceIdIndexToAnd }), TColumnChainInfo(destResourceId), NKernels::EOperation::And);
-    auto andNode = AddNode(andProcessor);
-    AddEdge(andNode.get(), dest, destResourceId);
-
-    AddEdge(indexProcNode.get(), andNode.get(), resourceIdIndexToAnd);
-    AddEdge(condNode, andNode.get(), resourceIdEqToAnd);
-    ResetProducer(destResourceId, andNode.get());
-    return true;
-}
-
-TConclusion<bool> TGraph::OptimizeConditionsForHeadersCheck(TGraphNode* condNode) {
-    if (condNode->GetProcessor()->GetProcessorType() != EProcessorType::Calculation) {
-        return false;
-    }
-    if (condNode->GetProcessor()->GetInput().empty()) {
-        return false;
-    }
-    auto calc = condNode->GetProcessorAs<TCalculationProcessor>();
-    if (condNode->GetOutputEdges().size() != 1) {
-        return false;
-    }
-    auto* dest = condNode->GetOutputEdges().begin()->second;
-    const ui32 destResourceId = condNode->GetOutputEdges().begin()->first.GetResourceId();
-    if (!calc->GetKernelLogic() || !calc->GetKernelLogic()->IsBoolInResult()) {
-        return false;
-    }
-    auto* node = GetProducerVerified(condNode->GetProcessor()->GetInput()[0].GetColumnId());
-    std::optional<TResourceAddress> dataAddr = GetOriginalAddress(node);
-    if (!dataAddr) {
-        return false;
-    }
-    if (!dataAddr->GetSubColumnName()) {
-        return false;
-    }
-
-    if (!HeaderCheckConstructed.emplace(condNode->GetIdentifier()).second) {
-        return false;
-    }
-    RemoveEdge(condNode, dest, destResourceId);
-
-    const ui32 resourceIdxFetch = BuildNextResourceId();
-    IDataSource::TFetchHeaderContext headerContext(dataAddr->GetColumnId(), { dataAddr->GetSubColumnName() });
-    auto indexFetchProc = std::make_shared<TOriginalColumnDataProcessor>(resourceIdxFetch, headerContext);
-    auto indexFetchNode = AddNode(indexFetchProc);
-    RegisterProducer(resourceIdxFetch, indexFetchNode.get());
-
-    const ui32 resourceIdIndexToAnd = BuildNextResourceId();
-    IDataSource::TCheckHeaderContext checkHeaderContext(dataAddr->GetColumnId(), dataAddr->GetSubColumnName());
-    auto indexCheckProc = std::make_shared<THeaderCheckerProcessor>(resourceIdxFetch, checkHeaderContext, resourceIdIndexToAnd);
-    auto indexProcNode = AddNode(indexCheckProc);
-    RegisterProducer(resourceIdIndexToAnd, indexProcNode.get());
-    AddEdge(indexFetchNode.get(), indexProcNode.get(), resourceIdxFetch);
-
-    const ui32 resourceIdEqToAnd = BuildNextResourceId();
-    RegisterProducer(resourceIdEqToAnd, condNode);
-    calc->SetOutputResourceIdOnce(resourceIdEqToAnd);
-
-    auto andProcessor = std::make_shared<TStreamLogicProcessor>(
+    auto andProcessor = std::make_shared<TShortCircuitLogicProcessor>(
         TColumnChainInfo::BuildVector({ resourceIdEqToAnd, resourceIdIndexToAnd }), TColumnChainInfo(destResourceId), NKernels::EOperation::And);
     auto andNode = AddNode(andProcessor);
     AddEdge(andNode.get(), dest, destResourceId);
@@ -821,33 +823,27 @@ TConclusion<bool> TGraph::OptimizeFilterWithCoalesce(TGraphNode* cNode) {
     }
 
     auto* nextNode = cNode->GetOutputEdges().begin()->second;
-    if (nextNode->GetProcessor()->GetProcessorType() != EProcessorType::Filter) {
-        if (nextNode->GetProcessor()->GetProcessorType() != EProcessorType::StreamLogic) {
+    // NULL and false are interchangeable only when the entire AND chain is used
+    // as a filter. NOT, XOR and projected results must retain COALESCE.
+    auto* filterNode = nextNode;
+    while (!filterNode->Is(EProcessorType::Filter)) {
+        if (!filterNode->Is(EProcessorType::ShortCircuitLogic)) {
             return false;
         }
-        const auto outputCalc = nextNode->GetProcessorAs<TStreamLogicProcessor>();
+        const auto outputCalc = filterNode->GetProcessorAs<TShortCircuitLogicProcessor>();
         if (outputCalc->GetOperation() != NKernels::EOperation::And) {
             return false;
         }
-        if (nextNode->GetOutputEdges().size() != 1) {
+        if (filterNode->GetOutputEdges().size() != 1) {
             return false;
         }
+        filterNode = filterNode->GetOutputEdges().begin()->second;
     }
-    if (scalar) {
-        bool doOptimize = false;
-        NArrow::SwitchType(scalar->type->id(), [&](const auto& type) {
-            using TWrap = std::decay_t<decltype(type)>;
-            using T = typename TWrap::T;
-            using TScalar = typename arrow::TypeTraits<T>::ScalarType;
-            auto& typedScalar = static_cast<const TScalar&>(*scalar);
-            if constexpr (arrow::has_c_type<T>()) {
-                doOptimize = (typedScalar.value == 0);
-            }
-            return true;
-        });
-        if (!doOptimize) {
-            return false;
-        }
+    if (!CanUseIndexDenyAsFalse(cNode)) {
+        return false;
+    }
+    if (!IsFalseScalar(*scalar)) {
+        return false;
     }
     nextNode->GetProcessor()->ExchangeInput(cNode->GetProcessor()->GetOutputColumnIdOnce(), dataNode->GetProcessor()->GetOutputColumnIdOnce());
     AddEdge(dataNode, nextNode, dataNode->GetProcessor()->GetOutputColumnIdOnce());
@@ -858,10 +854,44 @@ TConclusion<bool> TGraph::OptimizeFilterWithCoalesce(TGraphNode* cNode) {
     return true;
 }
 
-TConclusionStatus TGraph::Collapse() {
-    bool hasChanges = true;
-    //    Cerr << DebugJson() << Endl;
+namespace {
 
+template <class TOptimization>
+TConclusionStatus OptimizeUntilNoChanges(const TGraph& graph, TOptimization&& optimization) {
+    while (true) {
+        bool hasChanges = false;
+        for (const auto& [_, node] : graph.GetNodes()) {
+            auto conclusion = optimization(*node);
+            if (conclusion.IsFail()) {
+                return conclusion;
+            }
+            if (*conclusion) {
+                // A rewrite can remove the current node. Restart after the first change.
+                hasChanges = true;
+                break;
+            }
+        }
+        if (!hasChanges) {
+            return TConclusionStatus::Success();
+        }
+    }
+}
+
+}   // namespace
+
+void TGraph::AddDeduplicationFilter() {
+    // Dictionary-only eligibility is determined from the user program before
+    // adding this filter. At runtime all filter roots precede result fetching,
+    // whose dictionary-only guard checks the resulting deduplication mask.
+    const ui32 resourceId = BuildNextResourceId();
+    auto deduplication = AddNode(std::make_shared<TDeduplicationProcessor>(resourceId));
+    auto filter = AddNode(std::make_shared<TFilterProcessor>(resourceId));
+    RegisterProducer(resourceId, deduplication.get());
+    AddEdge(deduplication.get(), filter.get(), resourceId);
+    MergeFilters();
+}
+
+void TGraph::MergeFilters() {
     std::vector<TGraphNode*> filters;
     for (auto&& [_, n] : Nodes) {
         if (n->Is(EProcessorType::Filter)) {
@@ -878,7 +908,7 @@ TConclusionStatus TGraph::Collapse() {
             inputNodes.emplace_back(GetProducerVerified(i->GetProcessor()->GetInputColumnIdOnce()));
             RemoveNode(i->GetIdentifier());
         }
-        auto mergeNode = AddNode(std::make_shared<TStreamLogicProcessor>(
+        auto mergeNode = AddNode(std::make_shared<TShortCircuitLogicProcessor>(
             TColumnChainInfo::BuildVector(inputs), TColumnChainInfo(finalResourceId), NKernels::EOperation::And));
         ui32 idx = 0;
         for (auto&& i : inputNodes) {
@@ -888,118 +918,72 @@ TConclusionStatus TGraph::Collapse() {
         AddEdge(mergeNode.get(), filterNode.get(), finalResourceId);
         RegisterProducer(finalResourceId, mergeNode.get());
     }
+}
 
-    while (hasChanges) {
-        hasChanges = false;
-        for (auto&& [_, n] : Nodes) {
-            {
-                auto conclusion = OptimizeFilterWithCoalesce(n.get());
-                if (conclusion.IsFail()) {
-                    return conclusion;
-                }
-                if (*conclusion) {
-                    hasChanges = true;
-                    break;
-                }
-            }
-
-            {
-                auto conclusion = OptimizeConditionsForIndexes(n.get());
-                if (conclusion.IsFail()) {
-                    return conclusion;
-                }
-                if (*conclusion) {
-                    hasChanges = true;
-                    break;
-                }
-            }
-
-            {
-                auto conclusion = OptimizeConditionsForPatternHints(n.get());
-                if (conclusion.IsFail()) {
-                    return conclusion;
-                }
-                if (*conclusion) {
-                    hasChanges = true;
-                    break;
-                }
-            }
-
-            //            {
-            //                auto conclusion = OptimizeConditionsForHeadersCheck(n.get());
-            //                if (conclusion.IsFail()) {
-            //                    return conclusion;
-            //                }
-            //                if (*conclusion) {
-            //                    hasChanges = true;
-            //                    break;
-            //                }
-            //            }
-
-            {
-                auto conclusion = OptimizeConditionsForStream(n.get());
-                if (conclusion.IsFail()) {
-                    return conclusion;
-                }
-                if (*conclusion) {
-                    hasChanges = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    hasChanges = true;
-    while (hasChanges) {
-        hasChanges = false;
-        for (auto&& [_, n] : Nodes) {
-            auto conclusion = OptimizeForFetchSubColumns(n.get());
-            if (conclusion.IsFail()) {
-                return conclusion;
-            }
-            if (*conclusion) {
-                hasChanges = true;
-                break;
-            }
-        }
-    }
-
-    THashSet<ui32> requiredDataColumnIds = CollectRequiredDataColumnIdsFromGraph();
-    hasChanges = true;
-    while (hasChanges) {
-        hasChanges = false;
-        for (auto&& [_, n] : Nodes) {
-            auto conclusion = OptimizeForFetchDictionaryOnly(n.get(), requiredDataColumnIds);
-            if (conclusion.IsFail()) {
-                return conclusion;
-            }
-            if (*conclusion) {
-                hasChanges = true;
-                break;
-            }
-        }
-    }
-
-    {
-        std::vector<TGraphNode*> nodesToOptimize;
-        for (auto&& [_, n] : Nodes) {
-            if (n->Is(EProcessorType::Filter) || n->Is(EProcessorType::DistinctMarker)) {
-                nodesToOptimize.emplace_back(n.get());
-            }
-        }
-        for (auto&& [_, n] : Nodes) {
-            if (n->Is(EProcessorType::Projection)) {
-                nodesToOptimize.emplace_back(n.get());
-            }
-        }
-        for (auto&& i : nodesToOptimize) {
-            auto conclusion = OptimizeMergeFetching(i);
-            if (conclusion.IsFail()) {
+TConclusionStatus TGraph::OptimizeConditions() {
+    return OptimizeUntilNoChanges(*this, [this](TGraphNode& node) -> TConclusion<bool> {
+        for (const auto optimization : { &TGraph::OptimizeFilterWithCoalesce, &TGraph::OptimizeConditionsForIndexes,
+                 &TGraph::OptimizeConditionsForPatternHints, &TGraph::OptimizeConditionsForStream }) {
+            auto conclusion = (this->*optimization)(&node);
+            if (conclusion.IsFail() || *conclusion) {
                 return conclusion;
             }
         }
-    }
+        return false;
+    });
+}
 
+TConclusionStatus TGraph::OptimizeSubColumnFetching() {
+    return OptimizeUntilNoChanges(*this, [this](TGraphNode& node) {
+        return OptimizeForFetchSubColumns(&node);
+    });
+}
+
+TConclusionStatus TGraph::OptimizeDictionaryOnlyFetching() {
+    const auto requiredDataColumnIds = CollectRequiredDataColumnIdsFromGraph();
+    return OptimizeUntilNoChanges(*this, [this, &requiredDataColumnIds](TGraphNode& node) {
+        return OptimizeForFetchDictionaryOnly(&node, requiredDataColumnIds);
+    });
+}
+
+TConclusionStatus TGraph::MergeFetching() {
+    std::vector<TGraphNode*> nodesToOptimize;
+    for (auto&& [_, n] : Nodes) {
+        if (n->Is(EProcessorType::Filter)) {
+            nodesToOptimize.emplace_back(n.get());
+        }
+    }
+    for (auto&& [_, n] : Nodes) {
+        if (n->Is(EProcessorType::Projection)) {
+            nodesToOptimize.emplace_back(n.get());
+        }
+    }
+    for (auto&& i : nodesToOptimize) {
+        auto conclusion = OptimizeMergeFetching(i);
+        if (conclusion.IsFail()) {
+            return conclusion;
+        }
+    }
+    return TConclusionStatus::Success();
+}
+
+TConclusionStatus TGraph::Collapse(const bool deduplicationEnabled) {
+    MergeFilters();
+    if (auto status = OptimizeConditions(); status.IsFail()) {
+        return status;
+    }
+    if (auto status = OptimizeSubColumnFetching(); status.IsFail()) {
+        return status;
+    }
+    if (auto status = OptimizeDictionaryOnlyFetching(); status.IsFail()) {
+        return status;
+    }
+    if (auto status = MergeFetching(); status.IsFail()) {
+        return status;
+    }
+    if (deduplicationEnabled) {
+        AddDeduplicationFilter();
+    }
     return TConclusionStatus::Success();
 }
 
@@ -1021,8 +1005,8 @@ public:
     }
 };
 
-std::shared_ptr<NExecution::TCompiledGraph> TGraph::Compile() {
-    return std::make_shared<NExecution::TCompiledGraph>(*this, Resolver);
+TConclusion<std::shared_ptr<NExecution::TCompiledGraph>> TGraph::Compile() {
+    return NExecution::TCompiledGraph::Build(*this, Resolver);
 }
 
 THashMap<ui32, TGraphNode*> TGraph::GetBranch(TGraphNode* from, const bool backOnly) const {

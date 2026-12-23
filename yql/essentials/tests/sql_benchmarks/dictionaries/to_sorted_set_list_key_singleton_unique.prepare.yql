@@ -1,0 +1,5 @@
+SELECT
+    ListMap(AsList(AsList(0L), AsList(2L)), ($item) -> (AsTuple($item, Void()))) AS values
+FROM
+    Input
+;

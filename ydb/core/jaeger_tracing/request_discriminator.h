@@ -146,6 +146,7 @@ enum class ERequestType: size_t {
 
     TOPIC_RESETOFFSET,
 
+    BRIDGE_SETBACKUPCREDENTIALS,
     REQUEST_TYPES_CNT, // Add new types above this line
 };
 

@@ -1,5 +1,13 @@
 # ANALYZE
 
+{% if feature_flags.enable_column_statistics == false %}
+{% note info "Feature is disabled by default" %}
+
+In this version, column statistics are disabled by the [`enable_column_statistics`](../../../reference/configuration/feature_flags.md) flag. `ANALYZE` and the use of statistics by the optimizer become available after you enable the flag in the cluster configuration. [How to check availability](../../../reference/configuration/feature_flags.md#check-availability).
+
+{% endnote %}
+{% endif %}
+
 `ANALYZE` collects statistics for a table and its columns. The [{{ ydb-short-name }} cost-based optimizer](../../../concepts/query_execution/optimizer.md) uses them to estimate how much data a query will process and choose an execution plan.
 
 The statement works with one table and completes after updating the statistics.
@@ -38,6 +46,8 @@ ANALYZE orders SAMPLE 0.1;
 To collect multi-column statistics, add a `STATISTICS` clause to [CREATE TABLE](create_table/statistics.md) or [ALTER TABLE](alter_table/statistics.md). When running `ANALYZE`, include all columns of these statistics or omit the column list.
 
 ## Sampled statistics collection {#sampling}
+
+{% include [analyze-sampling-experimental-warning](../../../_includes/analyze-sampling-experimental-warning.md) %}
 
 To collect sampled statistics, add `SAMPLE` with a rate below `1`.
 

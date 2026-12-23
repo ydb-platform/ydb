@@ -58,7 +58,7 @@ public:
                 TString abcdefghkj(CreateData("abcdefghkj", minHugeBlobSize, true));
                 const TLogoBlobID logoBlobId(DefaultTestTabletId, 1, 10, 0, abcdefghkj.size(), 0, 1);
                 ctx.Send(HugeKeeperId,
-                         new TEvHullWriteHugeBlob(TActorId(), 0, logoBlobId, TIngress(),
+                         NActors::NewEvent<TEvHullWriteHugeBlob>(TActorId(), 0, logoBlobId, TIngress(),
                                 TRope(abcdefghkj),
                                 false, false, NKikimrBlobStorage::EPutHandleClass::AsyncBlob,
                                 std::make_unique<TEvBlobStorage::TEvVPutResult>(), nullptr));
@@ -82,7 +82,7 @@ public:
 
         const bool slotIsUsed = true;
         const ui64 recLsn = 100500; // FIXME: write to log actually
-        ctx.Send(HugeKeeperId, new TEvHullHugeBlobLogged(msg->WriteId, msg->HugeBlob, recLsn, slotIsUsed));
+        ctx.Send(HugeKeeperId, NActors::NewEvent<TEvHullHugeBlobLogged>(msg->WriteId, msg->HugeBlob, recLsn, slotIsUsed));
         State = 2;
     }
 };
@@ -130,7 +130,7 @@ class THugeModuleRecoveryActor : public TActorBootstrapped<THugeModuleRecoveryAc
 
         TVDiskID selfVDiskID = HmCtx->Conf->GroupInfo->GetVDiskId(HmCtx->VCtx->ShortSelfVDisk);
         ctx.Send(HmCtx->Config->BaseInfo.PDiskActorID,
-            new NPDisk::TEvYardInit(HmCtx->Config->BaseInfo.InitOwnerRound + 50, selfVDiskID,
+            NActors::NewEvent<NPDisk::TEvYardInit>(HmCtx->Config->BaseInfo.InitOwnerRound + 50, selfVDiskID,
                 HmCtx->Config->BaseInfo.PDiskGuid));
         Become(&TThis::StateFunc);
     }
@@ -196,7 +196,7 @@ class THugeModuleRecoveryActor : public TActorBootstrapped<THugeModuleRecoveryAc
 
         // start reading log
         ctx.Send(HmCtx->PDiskCtx->PDiskId,
-            new NPDisk::TEvReadLog(HmCtx->PDiskCtx->Dsk->Owner, HmCtx->PDiskCtx->Dsk->OwnerRound));
+            NActors::NewEvent<NPDisk::TEvReadLog>(HmCtx->PDiskCtx->Dsk->Owner, HmCtx->PDiskCtx->Dsk->OwnerRound));
     }
 
     void Handle(NPDisk::TEvReadLogResult::TPtr &ev, const TActorContext &ctx) {
@@ -212,7 +212,7 @@ class THugeModuleRecoveryActor : public TActorBootstrapped<THugeModuleRecoveryAc
 
         if (!m->IsEndOfLog) {
             return (void)ctx.Send(HmCtx->PDiskCtx->PDiskId,
-                new NPDisk::TEvReadLog(HmCtx->PDiskCtx->Dsk->Owner, HmCtx->PDiskCtx->Dsk->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvReadLog>(HmCtx->PDiskCtx->Dsk->Owner, HmCtx->PDiskCtx->Dsk->OwnerRound,
                         m->NextPosition));
         }
 
@@ -227,7 +227,7 @@ class THugeModuleRecoveryActor : public TActorBootstrapped<THugeModuleRecoveryAc
                         HmCtx->PDiskCtx->Dsk->Owner,
                         HmCtx->PDiskCtx->Dsk->OwnerRound,
                         HmCtx->LsnMngr->GetLsn(),
-                        HmCtx->Counters));
+                        HmCtx->VCtx->VDiskCounters));
         TLogCutterCtx logCutterCtx = {HmCtx->VCtx, HmCtx->PDiskCtx, HmCtx->LsnMngr, HmCtx->Config,
             HmCtx->LoggerID, false, {}};
         HmCtx->LogCutterID = ctx.Register(CreateRecoveryLogCutter(std::move(logCutterCtx)));
@@ -238,7 +238,7 @@ class THugeModuleRecoveryActor : public TActorBootstrapped<THugeModuleRecoveryAc
         HmCtx->HugeKeeperID = ctx.Register(hugeKeeperActor.Release());
 
         // report and die
-        ctx.Send(HmCtx->MainID, new TEvents::TEvCompleted());
+        ctx.Send(HmCtx->MainID, NActors::NewEvent<TEvents::TEvCompleted>());
         Die(ctx);
     }
 

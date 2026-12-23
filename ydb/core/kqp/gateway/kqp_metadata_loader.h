@@ -19,6 +19,8 @@ namespace NKikimr::NKqp {
 class TKqpTableMetadataLoader : public NYql::IKikimrGateway::IKqpTableMetadataLoader {
 public:
 
+    enum class EStatisticsMode { Eager, Deferred };
+
     // The optional provider overrides traceId, even when it returns empty.
     // It must retain any captured context.
     explicit TKqpTableMetadataLoader(const TString& cluster,
@@ -28,7 +30,8 @@ public:
         TKqpTempTablesState::TConstPtr tempTablesState = nullptr,
         const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup = std::nullopt,
         NWilson::TTraceId traceId = {},
-        std::function<NWilson::TTraceId()> traceParentProvider = {})
+        std::function<NWilson::TTraceId()> traceParentProvider = {},
+        EStatisticsMode statisticsMode = EStatisticsMode::Eager)
         : Cluster(cluster)
         , NeedCollectSchemeData(needCollectSchemeData)
         , ActorSystem(actorSystem)
@@ -37,11 +40,16 @@ public:
         , FederatedQuerySetup(federatedQuerySetup)
         , TraceId(std::move(traceId))
         , TraceParentProvider(std::move(traceParentProvider))
+        , StatisticsMode(statisticsMode)
     {}
 
     NThreading::TFuture<NYql::IKikimrGateway::TTableMetadataResult> LoadTableMetadata(
         const TString& cluster, const TString& table, const NYql::IKikimrGateway::TLoadTableMetadataSettings& settings, const TString& database,
         const TIntrusiveConstPtr<NACLib::TUserToken>& userToken);
+
+    // Complete a deferred load using the already resolved physical identity.
+    NThreading::TFuture<NYql::IKikimrGateway::TTableMetadataResult> LoadTableStatistics(
+        const NYql::TKikimrTableMetadataPtr& table, const TString& database);
 
     TVector<NKikimrKqp::TKqpTableMetadataProto> GetCollectedSchemeData();
 
@@ -90,6 +98,7 @@ private:
     // Each load passes that parent down to its follow-up requests: they are sent
     // from callbacks, when an unrelated compilation span may be running.
     std::function<NWilson::TTraceId()> TraceParentProvider;
+    const EStatisticsMode StatisticsMode;
 
     NWilson::TTraceId GetTraceParent() const {
         return TraceParentProvider ? TraceParentProvider() : NWilson::TTraceId(TraceId);

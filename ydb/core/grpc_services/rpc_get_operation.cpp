@@ -13,7 +13,8 @@
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/grpc_services/base/base.h>
 #include <ydb/core/grpc_services/rpc_common/rpc_common.h>
-#include <ydb/core/kqp/common/kqp.h>
+#include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/common/events/script_executions.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/statistics/events.h>
@@ -244,6 +245,10 @@ public:
                 ResolveStatisticsAggregatorForAnalyze();
                 break;
             case TOperationId::SCRIPT_EXECUTION:
+                if (!CheckScriptExecutionApi()) {
+                    return;
+                }
+
                 SendGetScriptExecutionOperation();
                 break;
             case TOperationId::REASSIGN_TABLETS:
@@ -292,11 +297,10 @@ private:
     }
 
     void Handle(NConsole::TEvConsole::TEvGetOperationResponse::TPtr &ev, const TActorContext& ctx) {
-        auto &rec = ev->Get()->Record.GetResponse();
-        if (rec.operation().ready())
-            ReplyWithError(rec.operation().status(), rec.operation().issues(), ctx);
-        else
-            ReplyGetOperationResponse(false, ctx);
+        TEvGetOperationRequest::TResponse response;
+        response.mutable_operation()->CopyFrom(ev->Get()->Record.GetResponse().operation());
+        response.mutable_operation()->set_id(GetProtoRequest()->id());
+        Reply(response, ctx);
     }
 
     void HandleResponse(typename TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, const TActorContext& ctx) {

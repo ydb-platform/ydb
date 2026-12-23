@@ -58,7 +58,7 @@ private:
     TIntrusivePtr<NMiniKQL::IFunctionRegistry> FunctionRegistry_;
     TScopedAlloc Alloc_;
     TTypeEnvironment Env_;
-    TMemoryUsageInfo MemInfo_;
+    TMemoryUsageHolder MemInfo_;
     THolderFactory HolderFactory_;
     TDefaultValueBuilder Builder_;
     NUdf::ITypeInfoHelper::TPtr TypeInfoHelper_;

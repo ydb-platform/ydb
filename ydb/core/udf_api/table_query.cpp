@@ -1,9 +1,9 @@
 #include "table_query.h"
 
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/services/udf_store/metadata_subscription/wasm_artifact.h>
 
 #include <util/string/builder.h>
-#include <util/string/subst.h>
 
 namespace NKikimr::NUdfApi::NQuery {
 
@@ -46,13 +46,6 @@ Ydb::TypedValue MakeBoolParam(bool value) {
     result.mutable_type()->set_type_id(Ydb::Type::BOOL);
     result.mutable_value()->set_bool_value(value);
     return result;
-}
-
-TString EscapeTablePath(const TString& tablePath) {
-    // YQL backtick-quoted identifiers escape ` by doubling.
-    TString escaped = tablePath;
-    SubstGlobal(escaped, "`", "``");
-    return escaped;
 }
 
 i32 FindColumnIndex(const Ydb::ResultSet& resultSet, TStringBuf columnName) {
@@ -139,7 +132,7 @@ void ReadModuleRow(const Ydb::ResultSet& resultSet, const Ydb::Value& rawRow, TM
 
 TString BuildSelectModuleByNameQuery(const TString& modulesTablePath) {
     return TStringBuilder() << "DECLARE $name AS Utf8; "
-                            << "SELECT " << ModuleColumnList() << " FROM `" << EscapeTablePath(modulesTablePath) << "` WHERE name = $name;";
+                            << "SELECT " << ModuleColumnList() << " FROM " << QuoteYqlIdentifier(modulesTablePath) << " WHERE name = $name;";
 }
 
 void SetSelectModuleByNameParams(Ydb::Table::ExecuteDataQueryRequest& request, const TString& name) {
@@ -161,7 +154,7 @@ TString BuildListModulesQuery(const TString& modulesTablePath, const TListFilter
     if (filter.Type) {
         query << "DECLARE $type AS Utf8; ";
     }
-    query << "SELECT " << ModuleColumnList() << " FROM `" << EscapeTablePath(modulesTablePath) << "`";
+    query << "SELECT " << ModuleColumnList() << " FROM " << QuoteYqlIdentifier(modulesTablePath);
     TVector<TString> predicates = { "type IN (\"WASM\", \"LIBRARY\")" };
     if (filter.Type) {
         predicates.push_back("type = $type");
@@ -198,7 +191,7 @@ bool ParseModuleRowsResponse(const Ydb::Table::ExecuteDataQueryResponse& respons
 }
 
 TString BuildFlipModuleQuery(const TString& modulesTablePath, bool withManifest) {
-    const TString table = EscapeTablePath(modulesTablePath);
+    const TString table = QuoteYqlIdentifier(modulesTablePath);
     TStringBuilder query;
     query << "DECLARE $name AS Utf8; "
           << "DECLARE $uid AS Utf8; "
@@ -216,7 +209,7 @@ TString BuildFlipModuleQuery(const TString& modulesTablePath, bool withManifest)
         query << "DECLARE $manifest AS Json; ";
     }
     query << "$cur = SELECT uid AS uid, type AS type, version AS version, created_at AS created_at"
-          << " FROM `" << table << "` WHERE name = $name; "
+          << " FROM " << table << " WHERE name = $name; "
           << "$cur_uid = SELECT uid FROM $cur; "
           << "$cur_type = SELECT type FROM $cur; "
           << "$cur_version = SELECT version FROM $cur; "
@@ -243,7 +236,7 @@ TString BuildFlipModuleQuery(const TString& modulesTablePath, bool withManifest)
     if (withManifest) {
         query << ", $manifest AS manifest";
     }
-    query << "; UPSERT INTO `" << table << "` SELECT * FROM $row WHERE $applied;";
+    query << "; UPSERT INTO " << table << " SELECT * FROM $row WHERE $applied;";
     return query;
 }
 
@@ -276,7 +269,7 @@ TString BuildDeleteModuleQuery(const TString& modulesTablePath, const TString& m
                             << "DECLARE $require_type AS Bool; "
                             << "DECLARE $type_wasm AS Utf8; "
                             << "DECLARE $type_library AS Utf8; "
-                            << "$cur = SELECT uid AS uid, type AS type FROM `" << EscapeTablePath(modulesTablePath) << "` WHERE name = $name; "
+                            << "$cur = SELECT uid AS uid, type AS type FROM " << QuoteYqlIdentifier(modulesTablePath) << " WHERE name = $name; "
                             << "$cur_uid = SELECT uid FROM $cur; "
                             << "$cur_type = SELECT type FROM $cur; "
                             << "$existed = $cur_uid IS NOT NULL; "
@@ -292,8 +285,8 @@ TString BuildDeleteModuleQuery(const TString& modulesTablePath, const TString& m
                             // The uid the condition matched is part of the delete, so a re-upload
                             // that lands first keeps its row: this transaction then finds the uid
                             // changed and aborts instead of dropping content it never saw.
-                            << "DELETE FROM `" << EscapeTablePath(modulesTablePath) << "` WHERE name = $name AND $applied; "
-                            << "DELETE FROM `" << EscapeTablePath(moduleChunksTablePath) << "` WHERE owner_key = $cur_uid AND $applied;";
+                            << "DELETE FROM " << QuoteYqlIdentifier(modulesTablePath) << " WHERE name = $name AND $applied; "
+                            << "DELETE FROM " << QuoteYqlIdentifier(moduleChunksTablePath) << " WHERE owner_key = $cur_uid AND $applied;";
 }
 
 void SetDeleteModuleParams(
@@ -326,7 +319,7 @@ bool ParseModulePreStateResponse(const Ydb::Table::ExecuteDataQueryResponse& res
 
 TString BuildDeleteSourceChunksQuery(const TString& moduleChunksTablePath) {
     return TStringBuilder() << "DECLARE $owner_key AS Utf8; "
-                            << "DELETE FROM `" << EscapeTablePath(moduleChunksTablePath) << "` WHERE owner_key = $owner_key;";
+                            << "DELETE FROM " << QuoteYqlIdentifier(moduleChunksTablePath) << " WHERE owner_key = $owner_key;";
 }
 
 void SetDeleteSourceChunksParams(Ydb::Table::ExecuteDataQueryRequest& request, const TString& ownerKey) {
@@ -337,8 +330,8 @@ TString BuildUpsertSourceChunkQuery(const TString& moduleChunksTablePath) {
     return TStringBuilder() << "DECLARE $owner_key AS Utf8; "
                             << "DECLARE $chunk_idx AS Uint64; "
                             << "DECLARE $data AS String; "
-                            << "UPSERT INTO `" << EscapeTablePath(moduleChunksTablePath)
-                            << "` (owner_key, chunk_idx, data) VALUES ($owner_key, $chunk_idx, $data);";
+                            << "UPSERT INTO " << QuoteYqlIdentifier(moduleChunksTablePath)
+                            << " (owner_key, chunk_idx, data) VALUES ($owner_key, $chunk_idx, $data);";
 }
 
 void SetUpsertSourceChunkParams(Ydb::Table::ExecuteDataQueryRequest& request, const TString& ownerKey, ui64 chunkIdx, const TString& data)
@@ -353,8 +346,8 @@ TString BuildSelectArtifactStateQuery(const TString& artifactTablePath) {
     return TStringBuilder() << "DECLARE $id AS Utf8; "
                             << "DECLARE $kind AS Utf8; "
                             << "DECLARE $uid AS Utf8; "
-                            << "SELECT compile_status, compile_error, compile_started_at, compile_finished_at FROM `"
-                            << EscapeTablePath(artifactTablePath) << "` WHERE id = $id AND kind = $kind AND uid = $uid;";
+                            << "SELECT compile_status, compile_error, compile_started_at, compile_finished_at FROM "
+                            << QuoteYqlIdentifier(artifactTablePath) << " WHERE id = $id AND kind = $kind AND uid = $uid;";
 }
 
 void SetSelectArtifactStateParams(Ydb::Table::ExecuteDataQueryRequest& request, const TString& id, const TString& kind, const TString& uid)
@@ -399,7 +392,7 @@ bool ParseArtifactStateResponse(const Ydb::Table::ExecuteDataQueryResponse& resp
 TString BuildDeleteArtifactsByIdQuery(const TString& tablePath) {
     return TStringBuilder() << "DECLARE $id AS Utf8; "
                             << "DECLARE $kind AS Utf8; "
-                            << "DELETE FROM `" << EscapeTablePath(tablePath) << "` WHERE id = $id AND kind = $kind;";
+                            << "DELETE FROM " << QuoteYqlIdentifier(tablePath) << " WHERE id = $id AND kind = $kind;";
 }
 
 void SetDeleteArtifactsByIdParams(Ydb::Table::ExecuteDataQueryRequest& request, const TString& id, const TString& kind)

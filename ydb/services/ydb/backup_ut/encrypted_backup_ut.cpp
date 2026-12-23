@@ -1157,6 +1157,7 @@ class TBackupEncryptionCommonRequirementsTestFixture : public TS3BackupTestFixtu
 
         AppConfig().MutableFeatureFlags()->SetEnableExternalDataSources(true);
         AppConfig().MutableFeatureFlags()->SetDisableOldSecretCreation(false);
+        AppConfig().MutableFeatureFlags()->SetDisableOldSecrets(false);
     }
 
     void TearDown(NUnitTest::TTestContext& /* context */) override {
@@ -1201,14 +1202,13 @@ protected:
     void TestCommonEncryptionRequirements(bool useSchemaSecrets, bool isFsBackup = false) {
         using namespace ::fmt::literals;
 
+        auto& runtime = *Server().GetRuntime();
         THolder<TTempDir> tempDirHolder;
         TString basePath;
         if (isFsBackup) {
             tempDirHolder = MakeHolder<TTempDir>();
             basePath = tempDirHolder->Path();
-            auto& runtime = *Server().GetRuntime();
             runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
-            NKikimr::TControlBoard::SetValue(1, runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusExport);
         }
         // Create different objects with names that are expected to be hidden (anonymized) in encrypted exports
         // Create two object of each type in order to verify that we don't duplicate IVs
@@ -1352,21 +1352,21 @@ protected:
         }
 
         // Create recursive export
+        // Root secrets are dependencies of the objects tested here; keep them
+        // outside this test's existing anonymization scope.
         if (isFsBackup) {
             NExport::TExportToFsSettings settings;
             settings
                 .BasePath(basePath)
+                .AppendExcludeRegexp("^(id|key|id2|key2)$")
                 .SymmetricEncryption(NExport::TExportToS3Settings::TEncryptionAlgorithm::AES_128_GCM, "Cool random key!");
 
             auto res = YdbExportClient().ExportToFs(settings).GetValueSync();
             WaitOpSuccess(res);
         } else {
             NExport::TExportToS3Settings settings = MakeExportSettings("", "Prefix");
-            // TODO: Include Kesus in the round-trip tests once its import is supported.
-            // FS tests above still cover encrypted Kesus export without importing it.
             settings
-                .AppendExcludeRegexp("^Anonymized_Dir/Anonymized_Kesus$")
-                .AppendExcludeRegexp("^Anonymized_Dir/Anonymized_Kesus2$")
+                .AppendExcludeRegexp("^(id|key|id2|key2)$")
                 .SymmetricEncryption(NExport::TExportToS3Settings::TEncryptionAlgorithm::AES_128_GCM, "Cool random key!");
 
             auto res = YdbExportClient().ExportToS3(settings).GetValueSync();

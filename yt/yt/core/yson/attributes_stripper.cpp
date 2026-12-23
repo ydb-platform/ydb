@@ -128,9 +128,10 @@ private:
 TYsonString StripAttributes(const TYsonString& yson)
 {
     TStringStream outputStream;
-    TYsonWriter writer(&outputStream);
+    TBufferedYsonWriter writer(&outputStream);
     TYsonAttributesStripper stripper(&writer);
     ParseYsonStringBuffer(yson.AsStringBuf(), yson.GetType(), &stripper);
+    writer.Flush();
     return TYsonString(outputStream.Str(), yson.GetType());
 }
 

@@ -55,14 +55,12 @@ namespace NKikimr {
 
     // returns LogoBlobIDs to remove
     TVector<TLogoBlobID> TBlobsStatusMngr::BlobsToRemove() const {
-        // get a reference to quorum checker helper class instance
-        const auto& checker = Top->GetQuorumChecker();
         // filling in this vector
         TVector<TLogoBlobID> forRemoval;
         for (const auto &x : BlobsStatus) {
             const TBlobStorageGroupInfo::TSubgroupVDisks &subgroupDisks = x.second;
             const TBlobStorageGroupInfo::TSubgroupVDisks noneNodata = ~subgroupDisks;
-            bool haveQuorum = checker.CheckQuorumForSubgroup(noneNodata);
+            bool haveQuorum = TBlobStorageGroupInfo::CheckGeometryQuorumForSubgroup(noneNodata);
             if (!haveQuorum) {
                 // e don't have quorum of 'POSSIBLY HAVE' (Ok, Error, etc) answers;
                 // it means we can't have this blob! Remove it.

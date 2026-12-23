@@ -4,6 +4,22 @@
 
 namespace NKikimr::NReplication::NController {
 
+namespace {
+
+void SaveCompletedSplitMergeWorker(NIceDb::TNiceDb& db, const TWorkerId& parent) {
+    using Schema = TControllerSchema;
+    db.Table<Schema::CompletedSplitMergeWorkers>().Key(parent.ReplicationId(), parent.TargetId(), parent.WorkerId()).Update();
+}
+
+void DeleteCompletedSplitMergeWorkers(NIceDb::TNiceDb& db, const TVector<TWorkerId>& parents) {
+    using Schema = TControllerSchema;
+    for (const auto& parent : parents) {
+        db.Table<Schema::CompletedSplitMergeWorkers>().Key(parent.ReplicationId(), parent.TargetId(), parent.WorkerId()).Delete();
+    }
+}
+
+}
+
 class TController::TTxRunWorker: public TTxBase {
     TEvService::TEvRunWorker::TPtr Event;
     TWorkerId Id;
@@ -24,6 +40,10 @@ public:
         const auto& record = Event->Get()->Record;
         Id = TWorkerId::Parse(record.GetWorker());
         if (!Self->IsValidWorker(Id)) {
+            auto* target = Self->FindTarget(Id);
+            if (target && !Self->CanRunTargetWorkers(Id.ReplicationId(), Id.TargetId())) {
+                target->MarkWorkerRunRejected();
+            }
             return true;
         }
 
@@ -73,6 +93,7 @@ void TController::RunTxRunWorker(TEvService::TEvRunWorker::TPtr& ev, const TActo
 class TController::TTxRemoveWorker: public TTxBase {
     const TWorkerId Id;
     bool Remove = false;
+    bool Collected = false;
 
 public:
     TTxRemoveWorker(TController* self, const TWorkerId& id)
@@ -84,29 +105,46 @@ public:
         return TXTYPE_REMOVE_WORKER;
     }
 
-    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
+        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         if (!Self->RemoveQueue.contains(Id)) {
             return true;
         }
 
         NIceDb::TNiceDb db(txc.DB);
-        // Once any worker leaves, the persisted worker set is no longer
-        // complete. Keep schema reports blocked until
-        // the next registration pass recreates it.
-        db.Table<Schema::Targets>().Key(Id.ReplicationId(), Id.TargetId()).Update(
-            NIceDb::TUpdate<Schema::Targets::WorkerSetComplete>(false));
+        if (Self->SplitMergeTransitions.IsParentRemovalRequested(Id)) {
+            SaveCompletedSplitMergeWorker(db, Id);
+            Collected = Self->EraseSchemaBarrierWorker(Id, db, ctx);
+        } else {
+            // Once any worker leaves, the persisted worker set is no longer
+            // complete. Keep schema reports blocked until
+            // the next registration pass recreates it.
+            db.Table<Schema::Targets>().Key(Id.ReplicationId(), Id.TargetId()).Update(
+                NIceDb::TUpdate<Schema::Targets::WorkerSetComplete>(false));
+            DeleteCompletedSplitMergeWorkers(db,
+                Self->SplitMergeTransitions.ClearTarget(Id.ReplicationId(), Id.TargetId()));
+        }
         db.Table<Schema::Workers>().Key(Id.ReplicationId(), Id.TargetId(), Id.WorkerId()).Delete();
         Remove = true;
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
+        if (Collected) {
+            Self->StartCollectedSchemaBarrier(std::make_pair(Id.ReplicationId(), Id.TargetId()), ctx);
+        }
+
         if (!Remove || !Self->RemoveQueue.contains(Id)) {
             return;
         }
 
         Self->RemoveQueue.erase(Id);
-        Self->CompleteWorkerSets.erase(std::make_pair(Id.ReplicationId(), Id.TargetId()));
+        const bool parentRemovalRequested = Self->SplitMergeTransitions.IsParentRemovalRequested(Id);
+        if (parentRemovalRequested) {
+            Self->SplitMergeTransitions.CompleteTransition(Id);
+        } else {
+            Self->CompleteWorkerSets.erase(std::make_pair(Id.ReplicationId(), Id.TargetId()));
+        }
 
         const auto worker = Self->Workers.find(Id);
         if (worker != Self->Workers.end() && worker->second.HasHeartbeat()) {
@@ -136,6 +174,11 @@ public:
         Self->TabletCounters->Simple()[COUNTER_WORKERS_WITH_HEARTBEAT] = Self->WorkersWithHeartbeat.size();
         Self->TabletCounters->Simple()[COUNTER_WORKERS_PENDING_HEARTBEAT] = Self->PendingHeartbeats.size();
 
+        if (parentRemovalRequested) {
+            Self->RemoveParentsWithReadyChildren(ctx);
+            Self->RunTxHeartbeat(ctx);
+        }
+
         const auto replication = Self->Find(Id.ReplicationId());
         if (!replication) {
             return;
@@ -158,6 +201,8 @@ void TController::RunTxRemoveWorker(const TWorkerId& id, const TActorContext& ct
 
 class TController::TTxCompleteWorkerSet: public TTxBase {
     TEvPrivate::TEvCompleteWorkerSet::TPtr Event;
+    bool Accepted = false;
+    bool RestartRegistration = false;
 
 public:
     TTxCompleteWorkerSet(TController* self, TEvPrivate::TEvCompleteWorkerSet::TPtr& ev)
@@ -169,16 +214,54 @@ public:
         return TXTYPE_COMPLETE_WORKER_SET;
     }
 
-    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
+        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         const auto key = std::make_pair(Event->Get()->ReplicationId, Event->Get()->TargetId);
+        const auto replication = Self->Find(key.first);
+        if (!replication || !replication->FindTarget(key.second)) {
+            // A late registrar completion must not recreate a removed target.
+            return true;
+        }
+        auto* target = replication->FindTarget(key.second);
+        if (!target->IsExpectedWorkerRegistar(Event->Sender)) {
+            YDB_LOG_DEBUG_CTX(ctx, "Ignore obsolete worker registrar",
+                {"rid", key.first},
+                {"tid", key.second},
+                {"sender", Event->Sender});
+            return true;
+        }
+        const bool canRunWorkers = Self->CanRunTargetWorkers(key.first, key.second);
+        if (!canRunWorkers || target->IsWorkerRunRejected()) {
+            target->ResetWorkerRegistar();
+            RestartRegistration = canRunWorkers;
+            return true;
+        }
+
         NIceDb::TNiceDb db(txc.DB);
         db.Table<Schema::Targets>().Key(key.first, key.second).Update(
             NIceDb::TUpdate<Schema::Targets::WorkerSetComplete>(true));
+        Accepted = true;
         return true;
     }
 
-    void Complete(const TActorContext&) override {
-        Self->CompleteWorkerSets.insert({Event->Get()->ReplicationId, Event->Get()->TargetId});
+    void Complete(const TActorContext& ctx) override {
+        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
+        if (Accepted) {
+            Self->CompleteWorkerSets.insert({Event->Get()->ReplicationId, Event->Get()->TargetId});
+        }
+
+        if (!RestartRegistration) {
+            return;
+        }
+
+        YDB_LOG_NOTICE_CTX(ctx, "Restart worker registration instead of completing the worker set",
+            {"rid", Event->Get()->ReplicationId},
+            {"tid", Event->Get()->TargetId});
+        const auto replication = Self->Find(Event->Get()->ReplicationId);
+        auto* target = replication ? replication->FindTarget(Event->Get()->TargetId) : nullptr;
+        if (target) {
+            target->Progress(ctx);
+        }
     }
 };
 

@@ -1,7 +1,11 @@
 #include "ydb_common_ut.h"
 
+#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/columnshard/test_helper/controllers.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
 #include <ydb/library/aws_init/aws.h>
 
@@ -29,6 +33,10 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
 
 #include <ydb/library/backup/backup.h>
+
+#include <util/string/join.h>
+
+#include <algorithm>
 #include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/regex/pcre/regexp.h>
@@ -481,6 +489,27 @@ std::vector<TChangefeedDescription> DescribeChangefeeds(TSession& session, const
     auto describeResult = session.DescribeTable(tablePath).ExtractValueSync();
     UNIT_ASSERT_C(describeResult.IsSuccess(), describeResult.GetIssues().ToString());
     return describeResult.GetTableDescription().GetChangefeedDescriptions();
+}
+
+// CMS reports RUNNING before the tenant node's KQP compile service is registered. SchemeShard
+// compiles an imported external data source by a local send to that service.
+void WaitForCompileServices(NActors::TTestActorRuntime& runtime, const TVector<ui32>& nodeIndexes) {
+    const TInstant deadline = TInstant::Now() + TDuration::Seconds(30);
+    while (TInstant::Now() < deadline) {
+        bool ready = !nodeIndexes.empty();
+        for (ui32 nodeIdx : nodeIndexes) {
+            const auto serviceId = NKikimr::NKqp::MakeKqpCompileServiceID(runtime.GetNodeId(nodeIdx));
+            if (!runtime.GetLocalServiceId(serviceId, nodeIdx)) {
+                ready = false;
+                break;
+            }
+        }
+        if (ready) {
+            return;
+        }
+        Sleep(TDuration::MilliSeconds(100));
+    }
+    UNIT_FAIL("KQP compile service was not registered");
 }
 
 // note: the storage pool kind must be preconfigured in the server
@@ -2412,6 +2441,116 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         };
     }
 
+    Y_UNIT_TEST(DumpTableWithDotComponents) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableRelativePaths(true);
+        TKikimrWithGrpcAndRootSchema server(config);
+        auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
+        TTableClient tableClient(driver);
+        auto session = tableClient.GetSession().ExtractValueSync().GetSession();
+        ExecuteDataDefinitionQuery(session, R"(
+            CREATE TABLE `/Root/orders` (Key Uint32, Value Utf8, PRIMARY KEY (Key));
+        )");
+        ExecuteDataModificationQuery(session, R"(
+            UPSERT INTO `/Root/orders` (Key, Value) VALUES (1u, "one"), (2u, "two");
+        )");
+
+        NDump::TClient client(driver);
+        const auto settings = NDump::TDumpSettings().Database("/Root").AvoidCopy(true).Ordered(true);
+        TTempDir expected;
+        const auto result = client.Dump("orders", expected.Path(), settings);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        for (const TString source : {"orders/.", "./orders", "orders/./", "orders//.", "/Root/orders/."}) {
+            TTempDir actual;
+            const auto dump = client.Dump(source, actual.Path(), settings);
+            UNIT_ASSERT_C(dump.IsSuccess(), source << ": " << dump.GetIssues().ToString());
+            for (const TString file : {"scheme.pb", "data_00.csv"}) {
+                UNIT_ASSERT_VALUES_EQUAL(
+                    TFileInput(TFsPath(actual.Path()) / "orders" / file).ReadAll(),
+                    TFileInput(TFsPath(expected.Path()) / "orders" / file).ReadAll());
+            }
+        }
+    }
+
+    Y_UNIT_TEST(DumpAbsoluteSourceWithUnsetDatabase) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableRelativePaths(true);
+        auto* alias = config.MutableResourcePathPrefixMapping()->AddRules();
+        alias->SetSrc("/orders");
+        alias->SetDst("/Root/renamed");
+        auto* domainAlias = config.MutableResourcePathPrefixMapping()->AddRules();
+        domainAlias->SetSrc("/virtual");
+        domainAlias->SetDst("/Root");
+        TKikimrWithGrpcAndRootSchema server(config);
+        auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
+        TSchemeClient scheme(driver);
+        const auto directory = scheme.MakeDirectory("/Root/Root").ExtractValueSync();
+        UNIT_ASSERT_C(directory.IsSuccess(), directory.GetIssues().ToString());
+
+        TTableClient tables(driver);
+        auto session = tables.GetSession().ExtractValueSync().GetSession();
+        ExecuteDataDefinitionQuery(session, "CREATE TABLE `/Root/orders` (SourceKey Uint32, PRIMARY KEY (SourceKey));");
+        ExecuteDataDefinitionQuery(session, "CREATE TABLE `/Root/Root/orders` (DecoyKey Uint32, PRIMARY KEY (DecoyKey));");
+        ExecuteDataDefinitionQuery(session, "CREATE TABLE `/Root/renamed` (AliasKey Uint32, PRIMARY KEY (AliasKey));");
+        const auto acl = scheme.ModifyPermissions("/Root/renamed",
+            TModifyPermissionsSettings().AddInterruptInheritance(true)).ExtractValueSync();
+        UNIT_ASSERT_C(acl.IsSuccess(), acl.GetIssues().ToString());
+
+        NDump::TClient client(driver);
+        for (const TString& source : TVector<TString>{"/Root/orders", "/orders", "orders", "./orders"}) {
+            TTempDir dump;
+            const bool throughAlias = source == "/orders";
+            NDump::TDumpSettings settings;
+            if (source.StartsWith('/')) {
+                settings.ExclusionPatterns({TRegExMatch("^" + source + "$")});
+            } else {
+                settings.Database("/");
+            }
+            const auto result = client.Dump(source, dump.Path(), settings.SchemaOnly(true));
+            UNIT_ASSERT_C(result.IsSuccess(), source << ": " << result.GetIssues().ToString());
+
+            const auto table = dump.Path().Child("orders");
+            Ydb::Table::CreateTableRequest schema;
+            UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(
+                TFileInput(table.Child(NDump::NFiles::TableScheme().FileName)).ReadAll(), &schema));
+            UNIT_ASSERT_VALUES_EQUAL(schema.primary_key_size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(schema.primary_key(0), throughAlias ? "AliasKey" : "SourceKey");
+            Ydb::Scheme::ModifyPermissionsRequest permissions;
+            UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(
+                TFileInput(table.Child(NDump::NFiles::Permissions().FileName)).ReadAll(), &permissions));
+            UNIT_ASSERT_VALUES_EQUAL(permissions.interrupt_inheritance(), throughAlias);
+        }
+
+        TTempDir excluded;
+        const auto excludedResult = client.Dump("/orders", excluded.Path(), NDump::TDumpSettings().Database("/")
+            .AvoidCopy(false).ExclusionPatterns({TRegExMatch("^orders$")}));
+        UNIT_ASSERT_C(excludedResult.IsSuccess(), excludedResult.GetIssues().ToString());
+        UNIT_ASSERT(!excluded.Path().Child("orders").Exists());
+
+        TTempDir direct;
+        NBackup::BackupFolder(driver, "", "/Root/orders", direct.Path(), {TRegExMatch("^/Root/orders$")}, true, false);
+        UNIT_ASSERT(!direct.Path().Child("orders").Exists());
+        TTempDir directRoot;
+        NBackup::BackupFolder(driver, "/", "/orders", directRoot.Path(), {TRegExMatch("^orders$")}, true, false);
+        UNIT_ASSERT(!directRoot.Path().Child("orders").Exists());
+
+        TTempDir dotted;
+        const auto result = client.Dump("/./", dotted.Path(), NDump::TDumpSettings().AvoidCopy(true)
+            .ExclusionPatterns({TRegExMatch(R"(^\./orders$)")}));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT(!dotted.Path().Child("orders").Exists());
+        UNIT_ASSERT((dotted.Path() / "Root" / "orders" / NDump::NFiles::TableScheme().FileName).Exists());
+        UNIT_ASSERT((dotted.Path() / "renamed" / NDump::NFiles::TableScheme().FileName).Exists());
+
+        auto virtualDriver = TDriver(driver.GetConfig().SetDatabase("/virtual"));
+        NDump::TClient virtualClient(virtualDriver);
+        TTempDir root;
+        const auto rootResult = virtualClient.Dump("/", root.Path(), NDump::TDumpSettings().SchemaOnly(true)
+            .ExclusionPatterns({TRegExMatch("^/virtual/")}));
+        UNIT_ASSERT_C(rootResult.IsSuccess(), rootResult.GetIssues().ToString());
+        UNIT_ASSERT((root.Path() / "virtual" / NDump::NFiles::Permissions().FileName).Exists());
+    }
+
     Y_UNIT_TEST(RestoreTablePartitioningSettings) {
         TKikimrWithGrpcAndRootSchema server;
         auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
@@ -2755,8 +2894,10 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
 
     // TO DO: test index impl table split boundaries restoration from a backup
 
-    Y_UNIT_TEST(RestoreViewQueryText) {
-        TBasicKikimrWithGrpcAndRootSchema<TTenantsTestSettings> server;
+    Y_UNIT_TEST_TWIN(RestoreViewQueryText, RelativePaths) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableRelativePaths(RelativePaths);
+        TBasicKikimrWithGrpcAndRootSchema<TTenantsTestSettings> server(config);
         // note: tenant is needed to work around the issue of "/Root" having a dir scheme entry type when described on restore
         CreateDatabase(*server.Tenants_, "/Root/tenant", "ssd");
         auto driver = TDriver(TDriverConfig()
@@ -2779,6 +2920,32 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
             CreateBackupLambda(driver, pathToBackup, "/Root/tenant", "/Root/tenant"),
             CreateRestoreLambda(driver, pathToBackup, "/Root/tenant")
         );
+
+        auto relativeConfig = driver.GetConfig();
+        relativeConfig.SetDatabase(RelativePaths ? "tenant" : "/Root/tenant");
+        auto relativeDriver = TDriver(relativeConfig);
+        CreateRestoreLambda(relativeDriver, pathToBackup, "restoration/point")();
+        CompareResults(
+            ExecuteQuery(session, "SELECT * FROM `/Root/tenant/view`;"),
+            ExecuteQuery(session, "SELECT * FROM `/Root/tenant/restoration/point/view`;")
+        );
+        CreateRestoreLambda(relativeDriver, pathToBackup, "/Root/tenant")();
+
+        NDump::TClient backupClient(relativeDriver);
+        UNIT_ASSERT_VALUES_EQUAL(backupClient.Restore(pathToBackup, "").GetStatus(), EStatus::BAD_REQUEST);
+
+        for (const TString database : {"/Root/tenant", "tenant"}) {
+            TTempDir rootBackup;
+            NBackup::BackupFolder(driver, database, "/", rootBackup.Path(), {}, true, false);
+            UNIT_ASSERT((TFsPath(rootBackup.Path()) / "view" / NDump::NFiles::CreateView().FileName).Exists());
+            for (const TString path : {"/", "/Root"}) {
+                const auto rejectedBackup = TFsPath(rootBackup.Path()) / "outside";
+                const auto result = backupClient.Dump(path, rejectedBackup,
+                    NDump::TDumpSettings().Database(database).SchemaOnly(true).SavePartialResult(true));
+                UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::INTERNAL_ERROR);
+                UNIT_ASSERT(!rejectedBackup.Exists());
+            }
+        }
     }
 
     Y_UNIT_TEST(RestoreViewWithNamedExpressions) {
@@ -2871,8 +3038,8 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         TTempDir tempDir;
         const auto& pathToBackup = tempDir.Path();
 
-        const TString view = JoinFsPaths(alice, "view");
-        const TString table = JoinFsPaths(alice, "a", "b", "c", "table");
+        const TString view = JoinFsPaths(alice, "src", "view");
+        const TString table = JoinFsPaths(alice, "src", "a", "b", "c", "table");
         const TString restoredView = JoinFsPaths(bob, "view");
 
         TestViewReferenceTableIsPreserved(
@@ -2881,7 +3048,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
             restoredView.c_str(),
             aliceSession,
             bobSession,
-            CreateBackupLambda(aliceDriver, pathToBackup, alice, alice),
+            CreateBackupLambda(aliceDriver, pathToBackup, "src", ""),
             CreateRestoreLambda(bobDriver, pathToBackup, bob),
             false
         );
@@ -3036,6 +3203,47 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
             CreateRestoreLambda(driver, pathToBackup, "/Root", restoreSettings),
             isOlap
         );
+    }
+
+    Y_UNIT_TEST_TWIN(TablePermissionsBackupRestore, InterruptInheritance) {
+        TKikimrWithGrpcAndRootSchema server;
+        auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
+        NQuery::TQueryClient queryClient(driver);
+        auto session = CreateSession(queryClient);
+        TSchemeClient schemeClient(driver);
+        TTempDir tempDir;
+        const auto& pathToBackup = tempDir.Path();
+
+        constexpr const char* table = "/Root/table";
+        ExecuteQuery(session, R"(
+            CREATE TABLE `/Root/table` (
+                Key Uint32,
+                PRIMARY KEY (Key)
+            );
+        )", true);
+
+        const auto modifyResult = schemeClient.ModifyPermissions(
+            table,
+            TModifyPermissionsSettings().AddInterruptInheritance(InterruptInheritance)
+        ).ExtractValueSync();
+        UNIT_ASSERT_C(modifyResult.IsSuccess(), modifyResult.GetIssues().ToString());
+
+        CreateBackupLambda(driver, pathToBackup)();
+
+        Ydb::Scheme::ModifyPermissionsRequest permissions;
+        const auto permissionsContent = TFileInput(
+            pathToBackup.Child("table").Child(NDump::NFiles::Permissions().FileName).GetPath()
+        ).ReadAll();
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(permissionsContent, &permissions));
+        UNIT_ASSERT(permissions.has_interrupt_inheritance());
+        UNIT_ASSERT_VALUES_EQUAL(permissions.interrupt_inheritance(), InterruptInheritance);
+
+        ExecuteQuery(session, "DROP TABLE `/Root/table`;", true);
+        CreateRestoreLambda(driver, pathToBackup)();
+
+        const auto describeResult = schemeClient.DescribePath(table).ExtractValueSync();
+        UNIT_ASSERT_C(describeResult.IsSuccess(), describeResult.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(describeResult.GetEntry().InterruptInheritance, InterruptInheritance);
     }
 
     void TestTableWithIndexBackupRestore(NKikimrSchemeOp::EIndexType indexType = NKikimrSchemeOp::EIndexTypeGlobal, bool prefix = false) {
@@ -3202,6 +3410,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
     void TestReplicationBackupRestore(const TMaybe<ESecretType>& tokenSecretType) {
         TKikimrWithGrpcAndRootSchema server;
         server.GetRuntime()->GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        server.GetRuntime()->GetAppData().FeatureFlags.SetDisableOldSecrets(false);
         server.GetRuntime()->GetAppData().FeatureFlags.SetEnableSchemaSecrets(tokenSecretType == ESecretType::SecretTypeScheme);
 
         const auto endpoint = Sprintf("localhost:%u", server.GetPort());
@@ -3238,6 +3447,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         AssertAuthAndSecretTypes(config);
         TKikimrWithGrpcAndRootSchema server;
         server.GetRuntime()->GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        server.GetRuntime()->GetAppData().FeatureFlags.SetDisableOldSecrets(false);
         server.GetRuntime()->GetAppData().FeatureFlags.SetEnableSchemaSecrets(config.SecretType == ESecretType::SecretTypeScheme);
 
         const auto endpoint = Sprintf("localhost:%u", server.GetPort());
@@ -3282,6 +3492,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         using namespace fmt::literals;
         TKikimrWithGrpcAndRootSchema server;
         server.GetRuntime()->GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        server.GetRuntime()->GetAppData().FeatureFlags.SetDisableOldSecrets(false);
 
         const auto endpoint = Sprintf("localhost:%u", server.GetPort());
         auto driver = TDriver(TDriverConfig().SetEndpoint(endpoint).SetDatabase("/Root").SetAuthToken("root@builtin"));
@@ -3341,6 +3552,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
     void TestExternalDataSourceBackupRestore(const TMaybe<ESecretType>& secretType, EAuthType authType) {
         NKikimrConfig::TAppConfig config;
         config.MutableFeatureFlags()->SetDisableOldSecretCreation(false);
+        config.MutableFeatureFlags()->SetDisableOldSecrets(false);
         config.MutableQueryServiceConfig()->AddAvailableExternalDataSources("ObjectStorage");
         TKikimrWithGrpcAndRootSchema server(config);
         server.GetRuntime()->GetAppData().FeatureFlags.SetEnableExternalDataSources(true);
@@ -3385,6 +3597,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
     Y_UNIT_TEST_TWIN(RestoreExternalDataSourceWithoutSecret, UseSchemeSecret) {
         NKikimrConfig::TAppConfig config;
         config.MutableFeatureFlags()->SetDisableOldSecretCreation(false);
+        config.MutableFeatureFlags()->SetDisableOldSecrets(false);
         config.MutableQueryServiceConfig()->AddAvailableExternalDataSources("ObjectStorage");
         TKikimrWithGrpcAndRootSchema server(config);
         server.GetRuntime()->GetAppData().FeatureFlags.SetEnableExternalDataSources(true);
@@ -3603,6 +3816,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
 
         NKikimrConfig::TAppConfig config;
         config.MutableFeatureFlags()->SetDisableOldSecretCreation(false);
+        config.MutableFeatureFlags()->SetDisableOldSecrets(false);
         config.MutableQueryServiceConfig()->AddAvailableExternalDataSources("ObjectStorage");
         TKikimrWithGrpcAndRootSchema server(config);
 
@@ -3714,6 +3928,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
     Y_UNIT_TEST(TestReplaceRestoreOptionOnNonExistingSchemeObjects) {
         NKikimrConfig::TAppConfig config;
         config.MutableFeatureFlags()->SetDisableOldSecretCreation(false);
+        config.MutableFeatureFlags()->SetDisableOldSecrets(false);
         config.MutableQueryServiceConfig()->AddAvailableExternalDataSources("ObjectStorage");
         TKikimrWithGrpcAndRootSchema server(config);
 
@@ -3841,6 +4056,100 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         );
     }
 
+    Y_UNIT_TEST(ColumnTableDumpUsesOlapSortedRead) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
+        TKikimrWithGrpcAndRootSchema server(appConfig);
+        auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
+        NQuery::TQueryClient queryClient(driver);
+        auto session = queryClient.GetSession().ExtractValueSync().GetSession();
+        constexpr const char* table = "/Root/olap_sorted";
+
+        const auto missing = session.ExecuteQuery(
+            "PRAGMA kikimr.OptEnableOlapSortedReadMissing = \"true\"; SELECT 1;",
+            NQuery::TTxControl::BeginTx(NQuery::TTxSettings::SerializableRW()).CommitTx()
+        ).ExtractValueSync();
+        UNIT_ASSERT_C(!missing.IsSuccess(), missing.GetIssues().ToString());
+        auto missingIssues = missing.GetIssues().ToOneLineString();
+        SubstGlobal(missingIssues, "OptEnableOlapSortedReadMissing", "OptEnableOlapSortedRead");
+        UNIT_ASSERT_C(NBackup::IsUnknownOlapSortedReadPragma(TStringBuf(missingIssues.data(), missingIssues.size())), missingIssues);
+
+        ExecuteQuery(session, Sprintf(R"(
+                CREATE TABLE `%s` (
+                    k Uint64 NOT NULL,
+                    subkey Uint64 NOT NULL,
+                    value Int32 NOT NULL,
+                    PRIMARY KEY (k, subkey)
+                )
+                PARTITION BY HASH(k)
+                WITH (
+                    STORE = COLUMN,
+                    AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 4
+                );
+            )", table
+        ), true);
+        for (ui32 portion = 0; portion < 2; ++portion) {
+            TStringBuilder query;
+            query << "UPSERT INTO `" << table << "` (k, subkey, value) VALUES ";
+            bool first = true;
+            for (ui32 k = portion; k < 8; k += 2) {
+                for (ui32 subkey : {1u, 0u}) {
+                    query << (std::exchange(first, false) ? "" : ", ")
+                        << "(" << k << "u, " << subkey << "u, " << (100 - k - subkey) << ")";
+                }
+            }
+            query << ";";
+            ExecuteQuery(session, query);
+        }
+
+        const TString fullScan = TString(NBackup::OlapSortedReadPragmaSql) + Sprintf(
+            "SELECT `k`, `subkey`, `value` FROM `%s` ORDER BY `k`, `subkey`;", table);
+        const TString resume = TString(NBackup::OlapSortedReadPragmaSql) + Sprintf(R"(
+                DECLARE $pk AS Tuple<Uint64, Uint64>;
+                SELECT `k`, `subkey`, `value` FROM `%s`
+                WHERE (`k`, `subkey`) > $pk
+                ORDER BY `k`, `subkey`;
+            )", table);
+        const auto pk = TValueBuilder().BeginTuple().AddElement().Uint64(0).AddElement().Uint64(0).EndTuple().Build();
+        TParamsBuilder params;
+        params.AddParam("$pk", pk);
+
+        auto astOf = [&](const TString& query, const TParams& queryParams) {
+            const auto result = session.ExecuteQuery(
+                query,
+                NQuery::TTxControl::BeginTx(NQuery::TTxSettings::SerializableRW()).CommitTx(),
+                queryParams,
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)
+            ).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << "\n" << result.GetIssues().ToString());
+            UNIT_ASSERT_C(result.GetStats() && result.GetStats()->GetAst(), query);
+            return TString(*result.GetStats()->GetAst());
+        };
+        const auto fullAst = astOf(fullScan, TParamsBuilder().Build());
+        const auto resumeAst = astOf(resume, params.Build());
+        UNIT_ASSERT_C(fullAst.Contains("RequireSortedRead"), fullAst);
+        UNIT_ASSERT_C(fullAst.Contains("DqCnMerge"), fullAst);
+        UNIT_ASSERT_C(resumeAst.Contains("RequireSortedRead"), resumeAst);
+        UNIT_ASSERT_C(resumeAst.Contains("DqCnMerge"), resumeAst);
+
+        const TString withoutPragma = Sprintf(
+            "SELECT `k`, `subkey`, `value` FROM `%s` ORDER BY `k`, `subkey`;", table);
+        const auto unsortedAst = astOf(withoutPragma, TParamsBuilder().Build());
+        UNIT_ASSERT_C(!unsortedAst.Contains("RequireSortedRead"), unsortedAst);
+
+        const auto originalContent = GetTableContent(session, table, "k, subkey");
+        TTempDir tempDir;
+        NDump::TClient backupClient(driver);
+        const auto dumpResult = backupClient.Dump("/Root", tempDir.Path(),
+            NDump::TDumpSettings().AvoidCopy(true).Database("/Root"));
+        UNIT_ASSERT_C(dumpResult.IsSuccess(), dumpResult.GetIssues().ToString());
+
+        ExecuteQuery(session, Sprintf("DROP TABLE `%s`;", table), true);
+        const auto restoreResult = backupClient.Restore(tempDir.Path(), "/Root");
+        UNIT_ASSERT_C(restoreResult.IsSuccess(), restoreResult.GetIssues().ToString());
+        CompareResults(GetTableContent(session, table, "k, subkey"), originalContent);
+    }
+
     Y_UNIT_TEST(OlapColumnTableContentPreservedThroughFsBackupRestore) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
@@ -3864,6 +4173,114 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
                     DROP TABLE `%s`;
                 )", table
             ), true);
+        }
+    }
+
+    Y_UNIT_TEST(ColumnTableReadResumesAfterNullKeyCell) {
+        // The column table dump reads rows in key order and, after a failed attempt, resumes strictly after the last
+        // written key. With nullable key columns that key may contain NULL cells; the resume condition must still
+        // select exactly the rows that follow (NULL sorts first).
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
+        appConfig.MutableColumnShardConfig()->SetAllowNullableColumnsInPK(true);
+        TKikimrWithGrpcAndRootSchema server(appConfig);
+        auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
+        NQuery::TQueryClient queryClient(driver);
+        auto session = queryClient.GetSession().ExtractValueSync().GetSession();
+        TTableClient tableClient(driver);
+        auto tableSession = tableClient.GetSession().ExtractValueSync().GetSession();
+
+        struct TCase {
+            const char* Table;
+            TString Columns;      // column definitions and the key
+            TString Rows;         // VALUES in the expected (key) order, v = r0, r1, ...
+            TString OrderBy;
+            TString NullableKeyColumn;
+        };
+        const TVector<TCase> cases = {
+            // NULL in the leading key column
+            {"/Root/olap_null_prefix", "a Int64, b Int32 NOT NULL, v Utf8, PRIMARY KEY (a, b)",
+                R"((NULL, 1, "r0"), (NULL, 2, "r1"), (1, 1, "r2"), (1, 2, "r3"), (2, 1, "r4"))", "a, b", "a"},
+            // NULL in the trailing key column
+            {"/Root/olap_null_suffix", "a Int32 NOT NULL, b Int64, v Utf8, PRIMARY KEY (a, b)",
+                R"((1, NULL, "r0"), (1, 5, "r1"), (1, 6, "r2"), (2, NULL, "r3"), (2, 1, "r4"))", "a, b", "b"},
+            // single-column nullable key
+            {"/Root/olap_null_single", "a Int64, v Utf8, PRIMARY KEY (a)",
+                R"((NULL, "r0"), (1, "r1"), (2, "r2"))", "a", "a"},
+        };
+
+        TVector<NQuery::TExecuteQueryResult> originalContent;
+        for (const auto& c : cases) {
+            ExecuteQuery(session, Sprintf(R"(
+                    CREATE TABLE `%s` (%s) PARTITION BY HASH(%s) WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+                )", c.Table, c.Columns.c_str(), c.OrderBy.c_str()
+            ), true);
+            ExecuteQuery(session, Sprintf("UPSERT INTO `%s` (%s, v) VALUES %s;", c.Table, c.OrderBy.c_str(), c.Rows.c_str()));
+
+            const auto describe = tableSession.DescribeTable(c.Table).ExtractValueSync();
+            UNIT_ASSERT_C(describe.IsSuccess(), describe.GetIssues().ToString());
+            const auto desc = describe.GetTableDescription();
+
+            // runs the dump's read query and returns the values and the keys of the rows it produced, in order
+            const auto readFrom = [&](const TMaybe<TValue>& lastWrittenPK) {
+                const auto [query, params] = NBackup::BuildSelectQueryAndParams(desc, c.Table, lastWrittenPK);
+                const auto result = session.ExecuteQuery(query, NQuery::TTxControl::BeginTx().CommitTx(), params).ExtractValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), "query:\n" << query << "\nissues:\n" << result.GetIssues().ToString());
+                TVector<TString> values;
+                TVector<TValue> keys;
+                TResultSetParser parser(result.GetResultSet(0));
+                while (parser.TryNextRow()) {
+                    values.emplace_back(*parser.ColumnParser("v").GetOptionalUtf8());
+                    TValueBuilder key;
+                    key.BeginTuple();
+                    for (const auto& column : desc.GetPrimaryKeyColumns()) {
+                        key.AddElement(parser.GetValue(column));
+                    }
+                    key.EndTuple();
+                    keys.push_back(key.Build());
+                }
+                return std::make_pair(values, keys);
+            };
+
+            const auto [allValues, allKeys] = readFrom(Nothing());
+            TVector<TString> expectedOrder;
+            for (size_t i = 0; i < allValues.size(); ++i) {
+                expectedOrder.push_back(TStringBuilder() << "r" << i);
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(JoinSeq(",", allValues), JoinSeq(",", expectedOrder), c.Table);
+            UNIT_ASSERT_VALUES_EQUAL_C(allValues.size(), std::count(c.Rows.begin(), c.Rows.end(), '('), c.Table);
+
+            for (size_t i = 0; i < allKeys.size(); ++i) {
+                const auto [values, keys] = readFrom(allKeys[i]);
+                const TVector<TString> expected(allValues.begin() + i + 1, allValues.end());
+                UNIT_ASSERT_VALUES_EQUAL_C(JoinSeq(",", values), JoinSeq(",", expected), c.Table << ": resume after row " << i);
+            }
+
+            originalContent.push_back(GetTableContent(session, c.Table, c.OrderBy.c_str()));
+        }
+
+        // the tables, nullable keys included, survive dump and restore
+        TTempDir tempDir;
+        CreateBackupLambda(driver, tempDir.Path(), "/Root", "/Root", NDump::TDumpSettings().AvoidCopy(true))();
+        for (const auto& c : cases) {
+            ExecuteQuery(session, Sprintf("DROP TABLE `%s`;", c.Table), true);
+        }
+        CreateRestoreLambda(driver, tempDir.Path(), "/Root", NDump::TRestoreSettings().Mode(NDump::TRestoreSettings::EMode::BulkUpsert))();
+        for (size_t i = 0; i < cases.size(); ++i) {
+            const auto& c = cases[i];
+            CompareResults(GetTableContent(session, c.Table, c.OrderBy.c_str()), originalContent[i]);
+
+            const auto restored = tableSession.DescribeTable(c.Table).ExtractValueSync();
+            UNIT_ASSERT_C(restored.IsSuccess(), restored.GetIssues().ToString());
+            bool found = false;
+            for (const auto& column : restored.GetTableDescription().GetColumns()) {
+                if (column.Name == c.NullableKeyColumn) {
+                    found = true;
+                    UNIT_ASSERT_C(TTypeParser(column.Type).GetKind() == TTypeParser::ETypeKind::Optional,
+                        c.Table << ": key column " << c.NullableKeyColumn << " must stay nullable");
+                }
+            }
+            UNIT_ASSERT_C(found, c.Table);
         }
     }
 
@@ -4176,6 +4593,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         using namespace fmt::literals;
         TKikimrWithGrpcAndRootSchema server;
         server.GetRuntime()->GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        server.GetRuntime()->GetAppData().FeatureFlags.SetDisableOldSecrets(false);
 
         const auto endpoint = Sprintf("localhost:%u", server.GetPort());
         auto driver = TDriver(TDriverConfig().SetEndpoint(endpoint).SetDatabase("/Root").SetAuthToken("root@builtin"));
@@ -4445,7 +4863,6 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
             }
             runtime.GetAppData().DataShardExportFactory = &DataShardExportFactory;
             runtime.GetAppData().FeatureFlags.SetEnableViewExport(true);
-            runtime.GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
         }
 
         TKikimrWithGrpcAndRootSchema& GetServer() {
@@ -4674,6 +5091,101 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
             recursiveExported |= key.Contains("recursive/kept_view/");
         }
         UNIT_ASSERT(recursiveExported);
+    }
+
+    void CreateTableWithVectorIndexMissingPostingTable(TS3TestEnv& env) {
+        // An in-place rebuild moves the vector index to NotReady before dropping its impl tables.
+        Tests::TClient client(*env.GetServer().ServerSettings);
+        NKikimrSchemeOp::TIndexedTableCreationConfig schema;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(R"(
+            TableDescription {
+                Name: "articles"
+                Columns { Name: "id" Type: "Uint64" }
+                Columns { Name: "embedding" Type: "String" }
+                KeyColumnNames: "id"
+            }
+            IndexDescription {
+                Name: "by_embedding"
+                Type: EIndexTypeGlobalVectorKmeansTree
+                State: EIndexStateNotReady
+                KeyColumnNames: "embedding"
+                VectorIndexKmeansTreeDescription {
+                    Settings {
+                        settings { metric: DISTANCE_COSINE vector_type: VECTOR_TYPE_FLOAT vector_dimension: 2 }
+                        levels: 1
+                        clusters: 2
+                    }
+                }
+            }
+        )", &schema));
+        UNIT_ASSERT_VALUES_EQUAL(client.CreateIndexedTable("/Root", schema), NMsgBusProxy::MSTATUS_OK);
+
+        auto& runtime = *env.GetServer().GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+        auto& tx = *request->Record.MutableTransaction()->MutableModifyScheme();
+        tx.SetInternal(true);
+        tx.SetWorkingDir("/Root/articles/by_embedding");
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpDropTable);
+        tx.MutableDrop()->SetName("indexImplPostingTable");
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()), 0, true);
+        using TStatus = TEvTxUserProxy::TEvProposeTransactionStatus;
+        const auto proposed = runtime.GrabEdgeEventRethrow<TStatus>(sender);
+        const auto& result = proposed->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), TStatus::EStatus::ExecInProgress, result.ShortDebugString());
+        runtime.SendToPipe(result.GetSchemeShardTabletId(), sender, new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(result.GetTxId()));
+        runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(sender);
+
+        const auto description = client.Ls("/Root/articles");
+        const auto& table = description->Record.GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.TableIndexesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetTableIndexes(0).GetState(), NKikimrSchemeOp::EIndexStateNotReady);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetTableIndexes(0).IndexImplTableDescriptionsSize(), 1);
+    }
+
+    Y_UNIT_TEST(DescribeTableDuringVectorIndexRebuild) {
+        TS3TestEnv env;
+        CreateTableWithVectorIndexMissingPostingTable(env);
+        const auto table = GetTableDescription(env.GetTableSession(), "/Root/articles");
+        const auto& indexes = TProtoAccessor::GetProto(table).indexes();
+        UNIT_ASSERT_VALUES_EQUAL(indexes.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(indexes[0].name(), "by_embedding");
+        UNIT_ASSERT(indexes[0].status() == Ydb::Table::TableIndexDescription::STATUS_BUILDING);
+        const auto& vector = indexes[0].global_vector_kmeans_tree_index();
+        UNIT_ASSERT_VALUES_EQUAL(vector.vector_settings().settings().vector_dimension(), 2);
+        UNIT_ASSERT(!vector.has_level_table_settings());
+        UNIT_ASSERT(!vector.has_posting_table_settings());
+    }
+
+    Y_UNIT_TEST(ShowCreateTableDuringVectorIndexRebuild) {
+        TS3TestEnv env;
+        CreateTableWithVectorIndexMissingPostingTable(env);
+        const auto ddl = FetchShowCreateTableDdl(env.GetQuerySession(), "/Root/articles");
+        UNIT_ASSERT_STRING_CONTAINS(ddl, "by_embedding");
+        UNIT_ASSERT_STRING_CONTAINS(ddl, "vector_kmeans_tree");
+    }
+
+    Y_UNIT_TEST(PlainTableBackupDuringVectorIndexRebuild) {
+        TS3TestEnv env;
+        CreateTableWithVectorIndexMissingPostingTable(env);
+        const auto settings = NExport::TExportToS3Settings()
+            .Endpoint(Sprintf("localhost:%u", env.GetS3Port()))
+            .Scheme(ES3Scheme::HTTP).Bucket("test_bucket").AccessKey("test_key").SecretKey("test_secret")
+            .IncludeIndexData(false)
+            .AppendItem({.Src = "/Root/articles", .Dst = "articles"});
+        NExport::TExportClient exporter(env.GetDriver());
+        const auto response = exporter.ExportToS3(settings).ExtractValueSync();
+        UNIT_ASSERT_C(response.Status().IsSuccess(), response.Status().GetIssues().ToString());
+        NOperation::TOperationClient operations(env.GetDriver());
+        UNIT_ASSERT(WaitForOperation<NExport::TExportToS3Response>(operations, response.Id()));
+
+        const auto* file = env.GetS3Mock().GetData().FindPtr("/test_bucket/articles/scheme.pb");
+        UNIT_ASSERT(file);
+        Ydb::Table::CreateTableRequest scheme;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(*file, &scheme));
+        UNIT_ASSERT_VALUES_EQUAL(scheme.indexes_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(scheme.indexes(0).name(), "by_embedding");
+        UNIT_ASSERT_VALUES_EQUAL(scheme.indexes(0).global_vector_kmeans_tree_index().vector_settings().settings().vector_dimension(), 2);
     }
 
     Y_UNIT_TEST(RestoreIndexTablePartitioningSettings) {
@@ -5116,6 +5628,13 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
             restoredConfig.MutableFeatureFlags()->SetEnableColumnTableImportDependencyRetry(true);
             TBasicKikimrWithGrpcAndRootSchema<TTenantsTestSettings> restoredServer(restoredConfig);
             CreateDatabase(*restoredServer.Tenants_, "/Root/restored", "ssd");
+            TVector<ui32> databaseNodes;
+            for (ui32 nodeIdx = 0; nodeIdx < restoredServer.GetServer().StaticNodes(); ++nodeIdx) {
+                databaseNodes.push_back(nodeIdx);
+            }
+            const auto& tenantNodes = restoredServer.Tenants_->List("/Root/restored");
+            databaseNodes.insert(databaseNodes.end(), tenantNodes.begin(), tenantNodes.end());
+            WaitForCompileServices(*restoredServer.GetRuntime(), databaseNodes);
             auto restoredDriver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", restoredServer.GetPort()))
                 .SetDatabase("/Root/restored").SetAuthToken("root@builtin").SetDiscoveryMode(EDiscoveryMode::Off));
             NQuery::TQueryClient restoredQueryClient(restoredDriver);
@@ -5266,6 +5785,7 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
         TS3TestEnv testEnv(alwaysSetSystemOwner);
         auto& featureFlags = testEnv.GetServer().GetRuntime()->GetAppData().FeatureFlags;
         featureFlags.SetDisableOldSecretCreation(false);
+        featureFlags.SetDisableOldSecrets(false);
         featureFlags.SetEnableSchemaSecrets(tokenSecretType == ESecretType::SecretTypeScheme);
 
         const auto endpoint = Sprintf("localhost:%u", testEnv.GetServer().GetPort());
@@ -5302,6 +5822,7 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
         TS3TestEnv testEnv(alwaysSetSystemOwner);
         auto& featureFlags = testEnv.GetServer().GetRuntime()->GetAppData().FeatureFlags;
         featureFlags.SetDisableOldSecretCreation(false);
+        featureFlags.SetDisableOldSecrets(false);
         featureFlags.SetEnableSchemaSecrets(tokenSecretType == ESecretType::SecretTypeScheme);
 
         const auto endpoint = Sprintf("localhost:%u", testEnv.GetServer().GetPort());
@@ -5370,6 +5891,7 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
         auto& featureFlags = testEnv.GetServer().GetRuntime()->GetAppData().FeatureFlags;
         featureFlags.SetEnableExternalDataSources(true);
         featureFlags.SetDisableOldSecretCreation(false);
+        featureFlags.SetDisableOldSecrets(false);
         featureFlags.SetEnableSchemaSecrets(secretType == ESecretType::SecretTypeScheme);
 
         const auto endpoint = Sprintf("localhost:%u", testEnv.GetServer().GetPort());

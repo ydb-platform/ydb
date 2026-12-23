@@ -8,6 +8,7 @@
 #include <util/digest/fnv.h>
 #include <util/digest/numeric.h>
 #include <yql/essentials/core/arrow_kernels/request/request.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 class TCalculationProcessor;
@@ -140,7 +141,7 @@ public:
     TGraphNode(const ui32 id, const std::shared_ptr<IResourceProcessor>& processor)
         : Identifier(id)
         , Processor(processor) {
-        AFL_VERIFY(Processor);
+        YDB_LOG_VERIFY_OR_THROW(Processor);
     }
 
     template <class TProcessor>
@@ -158,29 +159,36 @@ private:
     std::map<ui64, std::shared_ptr<TGraphNode>> Nodes;
     THashMap<TResourceAddress, TGraphNode*> Producers;
     THashSet<ui32> IndexesConstructed;
-    THashSet<ui32> HeaderCheckConstructed;
     ui32 NodeId = 0;
     TGraphNode* GetProducerVerified(const TResourceAddress& resourceId) const {
         auto it = Producers.find(resourceId);
-        AFL_VERIFY(it != Producers.end());
+        YDB_LOG_VERIFY_OR_THROW(it != Producers.end());
         return it->second;
     }
     std::optional<TResourceAddress> GetOriginalAddress(TGraphNode* condNode) const;
+    bool IsNonNullableIndexPredicate(const TGraphNode* node) const;
+    bool CanUseIndexDenyAsFalse(const TGraphNode* node) const;
+
+    void MergeFilters();
+    void AddDeduplicationFilter();
+    TConclusionStatus OptimizeConditions();
+    TConclusionStatus OptimizeSubColumnFetching();
+    TConclusionStatus OptimizeDictionaryOnlyFetching();
+    TConclusionStatus MergeFetching();
+
     TConclusion<bool> OptimizeForFetchSubColumns(TGraphNode* condNode);
-    TConclusion<bool> OptimizeConditionsForHeadersCheck(TGraphNode* condNode);
 
     TConclusion<bool> OptimizeConditionsForStream(TGraphNode* condNode);
     TConclusion<bool> OptimizeConditionsForIndexes(TGraphNode* condNode);
     TConclusion<bool> OptimizeConditionsForPatternHints(TGraphNode* condNode);
-    TConclusion<bool> OptimizeIndexesToApply(TGraphNode* condNode);
     TConclusion<bool> OptimizeFilterWithCoalesce(TGraphNode* cNode);
     TConclusion<bool> OptimizeFilterWithAnd(TGraphNode* filterNode, TGraphNode* filterArg, const std::shared_ptr<TCalculationProcessor>& calc);
     TConclusion<bool> OptimizeMergeFetching(TGraphNode* baseNode);
     TConclusion<bool> OptimizeForFetchDictionaryOnly(TGraphNode* node, const THashSet<ui32>& requiredDataColumnIds);
-    /** The DISTINCT marker key is `JsonValue(dataColumnId, const path)` computed over the dedicated single sub-column
+    /** The grouping key is `JsonValue(dataColumnId, const path)` computed over the dedicated single sub-column
      *  fetch of `dataColumnId` (built by OptimizeForFetchSubColumns), and no other fetch of `dataColumnId` exists.
      *  Returns that FetchOriginalData node, nullptr otherwise. Walks edges only: `Producers` is stale for sub-columns. */
-    TGraphNode* FindSingleSubColumnJsonKeyFetch(TGraphNode* markerNode, const ui32 dataColumnId) const;
+    TGraphNode* FindSingleSubColumnJsonKeyFetch(TGraphNode* aggregationNode, const ui32 keyColumnId, const ui32 dataColumnId) const;
     /** Marks the FetchOriginalData node that feeds the producer of `columnId` as dictionary-only. */
     bool SetDictionaryOnlyOnFetch(const ui32 columnId);
 
@@ -208,25 +216,33 @@ private:
         return result;
     }
 
-    std::shared_ptr<NExecution::TCompiledGraph> Compile();
+    [[nodiscard]] TConclusion<std::shared_ptr<NExecution::TCompiledGraph>> Compile();
 
-    TConclusionStatus Collapse();
+    TConclusionStatus Collapse(const bool deduplicationEnabled);
 
     void RegisterProducer(const TResourceAddress& resourceId, TGraphNode* node) {
-        AFL_VERIFY(Producers.emplace(resourceId, node).second);
+        YDB_LOG_VERIFY_OR_THROW(Producers.emplace(resourceId, node).second);
     }
 
     void ResetProducer(const TResourceAddress& resourceId, TGraphNode* node) {
         auto it = Producers.find(resourceId);
-        AFL_VERIFY(it != Producers.end());
+        YDB_LOG_VERIFY_OR_THROW(it != Producers.end());
         it->second = node;
     }
 
     ui32 BuildNextResourceId() {
-        return ++NextResourceId;
+        // The reader can preload schema columns (e.g. PK range columns) that
+        // are absent from this SSA program. Do not overwrite them with temporaries.
+        do {
+            ++NextResourceId;
+        } while (Resolver.HasColumn(NextResourceId));
+        return NextResourceId;
     }
 
-    TGraph(std::vector<std::shared_ptr<IResourceProcessor>>&& processors, const IColumnResolver& resolver, const bool reserveIndexMemory);
+    TGraph(const IColumnResolver& resolver, const bool reserveIndexMemory);
+    // Builds the nodes and the edges of the wire program. A malformed program (a resource assigned twice, an argument
+    // without a producer) is reported as a failed conclusion.
+    [[nodiscard]] TConclusionStatus Initialize(std::vector<std::shared_ptr<IResourceProcessor>>&& processors);
 
 public:
     const std::map<ui64, std::shared_ptr<TGraphNode>>& GetNodes() const {
@@ -239,6 +255,7 @@ public:
         const IColumnResolver& Resolver;
         bool Finished = false;
         bool ReserveIndexMemory = false;
+        bool DeduplicationEnabled = false;
 
     public:
         TBuilder(const IColumnResolver& resolver)
@@ -246,20 +263,30 @@ public:
         }
 
         void Add(const std::shared_ptr<IResourceProcessor>& processor) {
-            AFL_VERIFY(!Finished);
+            YDB_LOG_VERIFY_OR_THROW(!Finished);
             Processors.emplace_back(processor);
         }
 
+        void EnableDeduplication() {
+            YDB_LOG_VERIFY_OR_THROW(!Finished);
+            DeduplicationEnabled = true;
+        }
+
         void EnableIndexMemoryReserve() {
-            AFL_VERIFY(!Finished);
+            YDB_LOG_VERIFY_OR_THROW(!Finished);
             ReserveIndexMemory = true;
         }
 
         TConclusion<std::shared_ptr<NExecution::TCompiledGraph>> Finish() {
-            AFL_VERIFY(!Finished);
+            YDB_LOG_VERIFY_OR_THROW(!Finished);
             Finished = true;
-            TGraph graph(std::move(Processors), Resolver, ReserveIndexMemory);
-            graph.Collapse();
+            TGraph graph(Resolver, ReserveIndexMemory);
+            if (auto status = graph.Initialize(std::move(Processors)); status.IsFail()) {
+                return status;
+            }
+            if (auto status = graph.Collapse(DeduplicationEnabled); status.IsFail()) {
+                return status;
+            }
             return graph.Compile();
         }
     };

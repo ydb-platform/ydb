@@ -1,6 +1,7 @@
 YQL_LIBRARY()
 
 SRCS(
+    kqp_generic_plan.cpp
     kqp_opt.cpp
     kqp_opt_build_phy_query.cpp
     kqp_opt_build_txs.cpp
@@ -24,6 +25,7 @@ SRCS(
 PEERDIR(
     ydb/core/kqp/common
     ydb/core/kqp/common/compile_cache
+    ydb/core/kqp/common/simple
     ydb/core/kqp/opt/cbo
     ydb/core/kqp/opt/cbo/solver
     ydb/core/kqp/opt/logical

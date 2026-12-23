@@ -38,7 +38,7 @@ NMiniKQL::TFunctionTypeInfo ResolveFunction(const NMiniKQL::IFunctionRegistry& r
 void CheckUdfTerminate(const NMiniKQL::IFunctionRegistry& registry) {
     NMiniKQL::TScopedAlloc allocator(__LOCATION__);
     NMiniKQL::TTypeEnvironment environment(allocator);
-    NMiniKQL::TMemoryUsageInfo memoryUsage("static_host");
+    NMiniKQL::TMemoryUsageHolder memoryUsage("static_host");
     NMiniKQL::THolderFactory holderFactory(allocator.Ref(), memoryUsage, &registry);
     const NUdf::TSourcePosition sourcePosition;
     const NUdf::TSourcePosition* calleePosition = &sourcePosition;

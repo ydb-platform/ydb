@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <util/system/getpid.h>
 #include <ydb/core/sys_view/service/query_history.h>
+#include <ydb/core/sys_view/scan_factory/scan_factory.h>
 #include <ydb/public/sdk/cpp/src/client/impl/internal/grpc_connections/grpc_connections.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
@@ -955,10 +956,11 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         }
     }
 
-    Y_UNIT_TEST(CompileCacheQueriesOrderByDesc) {
+    Y_UNIT_TEST_TWIN(CompileCacheQueriesOrderByDesc, CompileCacheV2) {
         // Test ORDER BY DESC for compile_cache_queries sys view
         // Primary key: NodeId, QueryId
         auto serverSettings = TKikimrSettings().SetKqpSettings({ NKikimrKqp::TKqpSetting() });
+        serverSettings.AppConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(CompileCacheV2);
         TKikimrRunner kikimr(serverSettings);
         kikimr.GetTestServer().GetRuntime()->GetAppData().FeatureFlags.SetEnableCompileCacheView(true);
         auto client = kikimr.GetQueryClient();
@@ -1021,6 +1023,39 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                     << ". ORDER BY DESC is being ignored by sys view actors.");
             }
         }
+    }
+
+    // Warmup selects queries by AccessCount, so both versions must count client queries the same way.
+    Y_UNIT_TEST_TWIN(CompileCacheAccessCount, CompileCacheV2) {
+        auto serverSettings = TKikimrSettings().SetKqpSettings({ NKikimrKqp::TKqpSetting() });
+        serverSettings.AppConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(CompileCacheV2);
+        TKikimrRunner kikimr(serverSettings);
+        kikimr.GetTestServer().GetRuntime()->GetAppData().FeatureFlags.SetEnableCompileCacheView(true);
+        auto client = kikimr.GetQueryClient();
+        auto session = client.GetSession().GetValueSync().GetSession();
+
+        const std::string query = R"(--!syntax_v1
+            SELECT COUNT(*) FROM `/Root/EightShard` WHERE Key = 101;
+        )";
+        // The first run compiles, the next two are served from the cache.
+        for (ui32 i = 0; i < 3; ++i) {
+            auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+
+        auto result = session.ExecuteQuery(R"(--!syntax_v1
+            SELECT Query, AccessCount FROM `/Root/.sys/compile_cache_queries`
+        )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        TVector<ui64> accessCounts;
+        NYdb::TResultSetParser parser(result.GetResultSet(0));
+        while (parser.TryNextRow()) {
+            if (parser.ColumnParser("Query").GetOptionalUtf8().value_or("") == query) {
+                accessCounts.push_back(parser.ColumnParser("AccessCount").GetOptionalUint64().value_or(0));
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(accessCounts, TVector<ui64>{3});
     }
 
     Y_UNIT_TEST(TopQueriesOrderByDesc) {
@@ -1907,6 +1942,43 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
             ydb->WaitFor(TDuration::Seconds(5), "local compile cache with view disabled", checkCache);
             runtime.GetAppData(nodeIndex).FeatureFlags.SetEnableCompileCacheView(true);
             ydb->WaitFor(TDuration::Seconds(65), "compile cache database type", checkCache);
+        }
+
+        // A shared-resource database passes the scanner's local serverless check.
+        // Its compile service must still reject an empty range list.
+        {
+            const auto tenant = ydb->GetSharedTenantInfo();
+            const auto& database = ydb->GetSettings().GetSharedTenantName();
+            auto& appData = runtime.GetAppData(tenant.NodeIdx);
+            auto owner = runtime.AllocateEdgeActor(tenant.NodeIdx);
+            const TString path = database + "/.sys/compile_cache_queries";
+            using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+            auto request = MakeHolder<TNavigate>();
+            request->DatabaseName = database;
+            auto& lookup = request->ResultSet.emplace_back();
+            lookup.Path = SplitPath(path);
+            lookup.Operation = TNavigate::OpTable;
+            runtime.Send(new IEventHandle(MakeSchemeCacheID(), owner,
+                new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release())), tenant.NodeIdx);
+            auto metadata = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(owner, TDuration::Seconds(10));
+            UNIT_ASSERT(metadata);
+            const auto& entry = metadata->Get()->Request->ResultSet.at(0);
+            UNIT_ASSERT_VALUES_EQUAL(entry.Status, TNavigate::EStatus::Ok);
+            TMaybe<NKikimrSysView::TSysViewDescription> view;
+            if (entry.SysViewInfo) {
+                auto& description = view.ConstructInPlace();
+                description.SetType(entry.SysViewInfo->Description.GetType());
+                *description.MutableSourceObject() = entry.SysViewInfo->Description.GetSourceObject();
+            }
+            auto scan = appData.SystemViewScanFactory->Create(owner, 0, database, view, entry.TableId,
+                path, TVector<TSerializedTableRange>{}, {}, nullptr, false);
+            UNIT_ASSERT(scan);
+            auto scanner = runtime.Register(scan.Release(), tenant.NodeIdx);
+            runtime.Send(new IEventHandle(scanner, owner, new TEvKqpCompute::TEvScanDataAck(1024)), tenant.NodeIdx);
+            auto error = runtime.GrabEdgeEvent<TEvKqpCompute::TEvScanError>(owner, TDuration::Seconds(10));
+            UNIT_ASSERT(error);
+            UNIT_ASSERT_VALUES_EQUAL(error->Get()->Record.GetStatus(), Ydb::StatusIds::UNSUPPORTED);
+            UNIT_ASSERT_STRING_CONTAINS(error->Get()->Record.ShortDebugString(), "shared resource databases");
         }
 
         auto checkWarmup = [&](const TString& database, ui32 nodeIndex, EStatus expected, TStringBuf reason) {

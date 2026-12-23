@@ -18,7 +18,8 @@ Y_UNIT_TEST_SUITE(BlobScrubbing) {
 
         std::vector<TString> blobs;
         for (ui32 i = 0; i < 100; ++i) {
-            const ui32 size = RandomNumber(10u) == 0 ? RandomNumber<ui32>(3 << 20) + 1048576 : (RandomNumber<ui32>(65536) + 1); // 1 byte - 4 MB
+            const ui32 size = (RandomNumber(10u) == 0 ? RandomNumber<ui32>(3 << 20) + 1048576
+                : RandomNumber<ui32>(65536) + 1) * Max<ui32>(1, env.Settings.Erasure.DataParts() / 4);
             TString data = TString::Uninitialized(size);
             memset(data.Detach(), RandomNumber<ui8>(), size);
             blobs.push_back(data);
@@ -27,7 +28,7 @@ Y_UNIT_TEST_SUITE(BlobScrubbing) {
         for (ui32 i = 1;; ++i) {
             const TString& data = blobs[RandomNumber(blobs.size())];
             TLogoBlobID id(1, 1, i, 0, data.size(), 0);
-            auto ev = std::make_unique<TEvBlobStorage::TEvPut>(id, data, TInstant::Max());
+            auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(id, data, TInstant::Max());
             env.Runtime->WrapInActorContext(sender, [&] {
                 SendToBSProxy(sender, vdiskId.GroupID, ev.release());
             });
@@ -40,7 +41,7 @@ Y_UNIT_TEST_SUITE(BlobScrubbing) {
 
                 bool done = false;
                 for (;;) {
-                    env.Runtime->Send(new IEventHandle(vdiskActorId, sender, new TEvBlobStorage::TEvCaptureVDiskLayout),
+                    env.Runtime->Send(IEventHandle::Create(vdiskActorId, sender, NActors::NewEvent<TEvBlobStorage::TEvCaptureVDiskLayout>()),
                         sender.NodeId());
                     auto res = env.WaitForEdgeActorEvent<TLayout>(sender, false);
                     layout.reset(res->Release().Release());
@@ -85,7 +86,7 @@ Y_UNIT_TEST_SUITE(BlobScrubbing) {
             const TActorId& sender = env.Runtime->AllocateEdgeActor(queueId.NodeId());
             auto ev = TEvBlobStorage::TEvVGet::CreateRangeIndexQuery(vdiskId, TInstant::Max(),
                 NKikimrBlobStorage::EGetHandleClass::FastRead, {}, {}, fromId, toId, 1000);
-            env.Runtime->Send(new IEventHandle(queueId, sender, ev.release()), sender.NodeId());
+            env.Runtime->Send(IEventHandle::Create(queueId, sender, ev.release()), sender.NodeId());
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(sender);
             auto& r = res->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(r.GetStatus(), NKikimrProto::OK);
@@ -96,7 +97,7 @@ Y_UNIT_TEST_SUITE(BlobScrubbing) {
                 auto ev = TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(vdiskId, TInstant::Max(),
                     NKikimrBlobStorage::EGetHandleClass::FastRead, {}, {}, {id});
                 const TActorId& sender = env.Runtime->AllocateEdgeActor(queueId.NodeId());
-                env.Runtime->Send(new IEventHandle(queueId, sender, ev.release()), sender.NodeId());
+                env.Runtime->Send(IEventHandle::Create(queueId, sender, ev.release()), sender.NodeId());
                 auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(sender);
                 auto& r = res->Get()->Record;
                 UNIT_ASSERT_VALUES_EQUAL(r.GetStatus(), NKikimrProto::OK);
@@ -129,7 +130,7 @@ Y_UNIT_TEST_SUITE(BlobScrubbing) {
             const ui32 partSize = type.PartSize(key);
             const ui32 size = partSize + BlobProtobufHeaderMaxSize;
             if (size + total > 60000000) {
-                env.Runtime->Send(new IEventHandle(queueId, edge, ev.release()), edge.NodeId());
+                env.Runtime->Send(IEventHandle::Create(queueId, edge, ev.release()), edge.NodeId());
                 total = 0;
                 ++numMsgs;
             }
@@ -142,7 +143,7 @@ Y_UNIT_TEST_SUITE(BlobScrubbing) {
             ++numBlobs;
         }
         if (ev) {
-            env.Runtime->Send(new IEventHandle(queueId, edge, ev.release()), edge.NodeId());
+            env.Runtime->Send(IEventHandle::Create(queueId, edge, ev.release()), edge.NodeId());
             ++numMsgs;
         }
         while (numMsgs--) {
@@ -158,13 +159,13 @@ Y_UNIT_TEST_SUITE(BlobScrubbing) {
         }
         UNIT_ASSERT(!numBlobs);
 
-        env.Runtime->Send(new IEventHandle(TEvents::TSystem::Poison, 0, queueId, edge, nullptr, 0), 1);
+        env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, queueId, edge, nullptr, 0), 1);
         env.Runtime->DestroyActor(edge);
     }
 
     void ScrubTest(TBlobStorageGroupType erasure) {
         SetRandomSeed(1);
-        TEnvironmentSetup env(false, erasure);
+        TEnvironmentSetup env({.NodeCount = erasure.BlobSubgroupSize(), .Erasure = erasure});
         auto& runtime = env.Runtime;
         env.CreateBoxAndPool();
         env.Sim(TDuration::Minutes(1));
@@ -290,7 +291,9 @@ Y_UNIT_TEST_SUITE(BlobScrubbing) {
             auto pickBlob = [&](const auto& blobs) {
                 std::vector<const TLayout::TLayoutRecord*> recs;
                 for (ui64 sstId : brokenSstIds) {
-                    recs.insert(recs.end(), inplaceBlobs[sstId].begin(), inplaceBlobs[sstId].end());
+                    if (const auto it = blobs.find(sstId); it != blobs.end()) {
+                        recs.insert(recs.end(), it->second.begin(), it->second.end());
+                    }
                 }
                 if (recs.empty()) {
                     for (const auto& [key, value] : blobs) {
@@ -322,6 +325,8 @@ Y_UNIT_TEST_SUITE(BlobScrubbing) {
             for (ui32 i = 0; i < v.size(); ++i) {
                 std::swap(v[i], v[i + RandomNumber(v.size() - i)]);
             }
+            UNIT_ASSERT_C(!v.empty(), "all corruptions are done, but scrubber reported checkpoints# "
+                << passedCheckpoints << " expected# " << (ui32)TEvScrubNotify::ALL);
             const ui32 num = 1 + RandomNumber(Min<ui32>(v.size(), 10));
             for (ui32 i = 0; i < num; ++i) {
                 ++checkpoints[v[i]].first;
@@ -344,7 +349,7 @@ Y_UNIT_TEST_SUITE(BlobScrubbing) {
                 const ui32 nodeId = vdiskActorId.NodeId();
                 const TActorId& edge = runtime->AllocateEdgeActor(nodeId);
                 const ui64 cookie = RandomNumber<ui64>();
-                runtime->Send(new IEventHandle(TEvBlobStorage::EvScrubAwait, 0, vdiskActorId, edge, nullptr, cookie), nodeId);
+                runtime->Send(IEventHandle::Create(TEvBlobStorage::EvScrubAwait, 0, vdiskActorId, edge, nullptr, cookie), nodeId);
                 auto ev = env.WaitForEdgeActorEvent<TEvScrubNotify>(edge);
                 UNIT_ASSERT_VALUES_EQUAL(ev->Cookie, cookie);
                 passedCheckpoints |= ev->Get()->Checkpoints;
@@ -366,7 +371,7 @@ Y_UNIT_TEST_SUITE(BlobScrubbing) {
             for (ui32 i = 1; i < info->GetTotalVDisksNum(); ++i) {
                 const TActorId& actorId = info->GetActorId(i);
                 Cerr << "*** terminating peer disk# " << actorId.ToString() << Endl;
-                runtime->Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, {}, nullptr, 0), actorId.NodeId());
+                runtime->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, actorId, {}, nullptr, 0), actorId.NodeId());
             }
 
             Cerr << "*** blobIdsToValidate.size# " << blobIdsToValidate.size() << Endl;
@@ -418,6 +423,10 @@ Y_UNIT_TEST_SUITE(BlobScrubbing) {
     Y_UNIT_TEST(block42) {
         ScrubTest(TBlobStorageGroupType::Erasure4Plus2Block);
     }
+
+    Y_UNIT_TEST(Block82) {
+        ScrubTest(TBlobStorageGroupType::Erasure8Plus2Block);
+    }
 }
 
 Y_UNIT_TEST_SUITE(DeepScrubbing) {
@@ -427,16 +436,14 @@ Y_UNIT_TEST_SUITE(DeepScrubbing) {
         Val_HugeBlob = 4_MB,
     };
 
-    enum ECorruptionMask : ui32 {
-        Val_OneCorrupted                        = 0b000001,
-        Val_TwoCorrruptedMain                   = 0b001001,
-        Val_OneCorruptedMainOneCorruptedHandoff = 0b010001,
-        Val_TwoCorruptedHandoff                 = 0b110000,
-        Val_TwoCorrruptedInSameDc               = 0b000011,
+    enum ECorruptionCase {
+        Val_TwoCorrruptedMain,
+        Val_OneCorruptedMainOneCorruptedHandoff,
+        Val_TwoCorruptedHandoff,
     };
 
     struct TTestCtx : public TTestCtxBase {
-        TTestCtx(TBlobStorageGroupType erasure, EBlobSize blobSize, ECorruptionMask partCorruptionMask)
+        TTestCtx(TBlobStorageGroupType erasure, EBlobSize blobSize, ECorruptionCase corruptionCase)
             : TTestCtxBase(TEnvironmentSetup::TSettings{
                 .NodeCount = erasure.BlobSubgroupSize() + 1,
                 .Erasure = erasure,
@@ -444,7 +451,7 @@ Y_UNIT_TEST_SUITE(DeepScrubbing) {
                 .EnableDeepScrubbing = true,
             })
             , BlobSize(blobSize)
-            , PartCorruptionMask(partCorruptionMask)
+            , CorruptionCase(corruptionCase)
         {}
 
         struct TAggregateScrubMetrics {
@@ -490,56 +497,46 @@ Y_UNIT_TEST_SUITE(DeepScrubbing) {
             TIntrusivePtr<TBlobStorageGroupInfo> groupInfo = Env->GetGroupInfo(GroupId);
 
             ui32 nodesWithCorruptedPartsMask = 0;
-            ui32 disabledNodesMask = 0;
 
             auto makePrefix = [&] {
-                return TStringBuilder() << "CorruptedParts# " << Bin(PartCorruptionMask) << " NodesWithCorruptedParts# "
-                        << Bin(nodesWithCorruptedPartsMask) << " DisabledNodes# " << Bin(disabledNodesMask) << " : ";
+                return TStringBuilder() << "CorruptionCase# " << static_cast<ui32>(CorruptionCase)
+                        << " NodesWithCorruptedParts# " << Bin(nodesWithCorruptedPartsMask) << " : ";
             };
 
             TLogoBlobID blobId(tabletId, generation, step, channel, blobSize, cookie);
 
-            Env->Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
-                if (ev->GetTypeRewrite() == TEvBlobStorage::TEvVPut::EventType) {
-                    if (ev->Sender.NodeId() == ev->Recipient.NodeId()) {
-                        return true;
+            TBlobStorageGroupInfo::TVDiskIds subgroup;
+            groupInfo->PickSubgroup(blobId.Hash(), &subgroup, nullptr);
+            const ui32 totalParts = Erasure.TotalPartCount();
+            TDataPartSet encoded;
+            Erasure.SplitData(TErasureType::CrcModeNone, data, encoded);
+            for (ui32 part = 0; part < totalParts; ++part) {
+                ui32 disk = part;
+                TString partData = encoded.Parts[part].OwnedString.ConvertToString();
+                if (part == 0 || part == totalParts - 1) {
+                    if (part == 0 && CorruptionCase == Val_TwoCorruptedHandoff) {
+                        disk = totalParts;
+                    } else if (part == totalParts - 1 && CorruptionCase != Val_TwoCorrruptedMain) {
+                        disk = totalParts + 1;
                     }
-                    auto* vput = ev->Get<TEvBlobStorage::TEvVPut>();
-                    TLogoBlobID partId = LogoBlobIDFromLogoBlobID(vput->Record.GetBlobID());
-                    if (PartCorruptionMask & (1 << partId.PartId())) {
-                        const size_t size = vput->GetBufferBytes();
-                        const size_t serializedBefore = vput->CalculateSerializedSize();
-                        const size_t cachedBefore = vput->GetCachedByteSize();
-                        vput->StripPayload();
-                        vput->AddPayload(TRope(MakeData(size, 2)));
-                        const size_t sizeAfter = vput->GetBufferBytes();
-                        const size_t serializedAfter = vput->CalculateSerializedSize();
-                        const size_t cachedAfter = vput->GetCachedByteSize();
-                        Y_ABORT_UNLESS(size == sizeAfter);
-                        Y_ABORT_UNLESS(serializedBefore == cachedBefore);
-                        Y_ABORT_UNLESS(serializedBefore == serializedAfter);
-                        Y_ABORT_UNLESS(serializedAfter == cachedAfter);
-                        nodesWithCorruptedPartsMask |= (1 << (ev->Recipient.NodeId() - 1));
-                    }
+                    const TString corrupted = MakeData(partData.size(), 2);
+                    UNIT_ASSERT_VALUES_UNEQUAL(partData, corrupted);
+                    partData = corrupted;
+                    const ui32 nodeId = groupInfo->GetActorId(groupInfo->GetOrderNumber(subgroup[disk])).NodeId();
+                    nodesWithCorruptedPartsMask |= 1u << (nodeId - 1);
                 }
-                return true;
-            };
-
-            Env->Runtime->WrapInActorContext(Edge, [&] {
-                TString data = MakeData(blobSize, 1);
-                SendToBSProxy(Edge, GroupId, new TEvBlobStorage::TEvPut(blobId, data, TInstant::Max()));
-            });
-            auto res = Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(Edge, false);
-            UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
-            UNIT_ASSERT_VALUES_UNEQUAL(nodesWithCorruptedPartsMask, 0);
-
-            Env->Runtime->FilterFunction = {};
+                Env->PutBlob(subgroup[disk], TLogoBlobID(blobId, part + 1), partData);
+            }
 
             WriteCompressedData({
                 .GroupId = GroupId,
                 .TotalBlobs = 100,
                 .BlobSize = blobSize,
             });
+
+            for (const auto& disk : groupInfo->GetVDisks()) {
+                Env->CompactVDisk(groupInfo->GetActorId(disk.OrderNumber));
+            }
 
             {
                 NKikimrBlobStorage::TConfigRequest request;
@@ -549,19 +546,17 @@ Y_UNIT_TEST_SUITE(DeepScrubbing) {
                 UNIT_ASSERT(response.GetSuccess());
             }
 
-            Env->Runtime->FilterFunction = {};
-
             // wait for full scrub cycle to finish
             for (ui32 orderNumber = 0; orderNumber < Erasure.BlobSubgroupSize(); ++orderNumber) {
                 TActorId vdiskActorId = groupInfo->GetActorId(orderNumber);
                 const ui32 nodeId = vdiskActorId.NodeId();
                 TActorId edge = Env->Runtime->AllocateEdgeActor(nodeId);
-                if ((1 << (nodeId - 1)) & nodesWithCorruptedPartsMask == 0) {
+                if (!(nodesWithCorruptedPartsMask & (1u << (nodeId - 1)))) {
                     continue;
                 }
                 while (true) {
                     const ui64 cookie = RandomNumber<ui64>();
-                    Env->Runtime->Send(new IEventHandle(TEvBlobStorage::EvScrubAwait, 0, vdiskActorId, edge, nullptr, cookie), nodeId);
+                    Env->Runtime->Send(IEventHandle::Create(TEvBlobStorage::EvScrubAwait, 0, vdiskActorId, edge, nullptr, cookie), nodeId);
                     auto ev = Env->WaitForEdgeActorEvent<TEvScrubNotify>(edge);
                     UNIT_ASSERT_VALUES_EQUAL(ev->Cookie, cookie);
                     if (ev->Get()->Success) {
@@ -583,24 +578,24 @@ Y_UNIT_TEST_SUITE(DeepScrubbing) {
                     Env->AggregateVDiskCountersWithCallback(Env->StoragePoolName, NodeCount, Erasure.BlobSubgroupSize(),
                             GroupId, pdiskLayout, TAggregateScrubMetrics("DataIssues", true, Erasure.GetErasure()));
 
-            UNIT_ASSERT_VALUES_UNEQUAL_C(blobsScrubbed, 0, makePrefix());
-            UNIT_ASSERT_VALUES_UNEQUAL_C(dataIssues, 0, makePrefix());
+            UNIT_ASSERT_C(blobsScrubbed >= 2, makePrefix());
+            UNIT_ASSERT_C(dataIssues >= 2, makePrefix());
         }
 
     private:
         ui32 BlobSize;
-        ui32 PartCorruptionMask;
+        ECorruptionCase CorruptionCase;
     };
 
-    void Test(TBlobStorageGroupType erasure, EBlobSize blobSize, ECorruptionMask partCorruptionMask) {
-        TTestCtx ctx(erasure, blobSize, partCorruptionMask);
+    void Test(TBlobStorageGroupType erasure, EBlobSize blobSize, ECorruptionCase corruptionCase) {
+        TTestCtx ctx(erasure, blobSize, corruptionCase);
         ctx.RunTest();
     }
 
     #define DEEP_SCRUBBING_TEST(erasure, blobSize, corruptionMask)                  \
     Y_UNIT_TEST(Test##erasure##blobSize##corruptionMask) {                          \
         Test(TBlobStorageGroupType::Erasure##erasure, EBlobSize::Val_##blobSize,    \
-                ECorruptionMask::Val_##corruptionMask);                             \
+                ECorruptionCase::Val_##corruptionMask);                             \
     }
 
     // TODO: fix and uncomment the tests below
@@ -612,6 +607,12 @@ Y_UNIT_TEST_SUITE(DeepScrubbing) {
     DEEP_SCRUBBING_TEST(4Plus2Block, HugeBlob, OneCorruptedMainOneCorruptedHandoff);
     DEEP_SCRUBBING_TEST(4Plus2Block, SmallBlob, TwoCorruptedHandoff);
     DEEP_SCRUBBING_TEST(4Plus2Block, HugeBlob, TwoCorruptedHandoff);
+    DEEP_SCRUBBING_TEST(8Plus2Block, SmallBlob, TwoCorrruptedMain);
+    DEEP_SCRUBBING_TEST(8Plus2Block, HugeBlob, TwoCorrruptedMain);
+    DEEP_SCRUBBING_TEST(8Plus2Block, SmallBlob, OneCorruptedMainOneCorruptedHandoff);
+    DEEP_SCRUBBING_TEST(8Plus2Block, HugeBlob, OneCorruptedMainOneCorruptedHandoff);
+    DEEP_SCRUBBING_TEST(8Plus2Block, SmallBlob, TwoCorruptedHandoff);
+    DEEP_SCRUBBING_TEST(8Plus2Block, HugeBlob, TwoCorruptedHandoff);
     // DEEP_SCRUBBING_TEST(Mirror3dc, SmallBlob, OneCorrupted);
     // DEEP_SCRUBBING_TEST(Mirror3dc, HugeBlob, OneCorrupted);
     // DEEP_SCRUBBING_TEST(Mirror3dc, SmallBlob, TwoCorrruptedInSameDc);

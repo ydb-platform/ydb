@@ -1,3 +1,5 @@
+#include <ydb/core/kqp/common/compilation/events.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/tracing/test_util/kqp_trace_test_helpers.h>
 #include <ydb/core/kqp/tracing/kqp_query_rendering.h>
@@ -319,8 +321,11 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         }
     }
 
-    Y_UNIT_TEST(TableFreeCpuIsIncludedWithoutClientStats) {
-        auto [runtime, server, sender] = CreateServer();
+    Y_UNIT_TEST_TWIN(TableFreeCpuIsIncludedWithoutClientStats, NewRbo) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        config.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        auto [runtime, server, sender] = CreateServer(1, config);
         auto* uploader = RegisterUploader(runtime);
         for (const auto type : {NKikimrKqp::QUERY_TYPE_SQL_DML, NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY}) {
             ClearUploader(*uploader);
@@ -336,7 +341,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             });
             UNIT_ASSERT_C(execution != uploader->Spans.end(), uploader->PrintTraces());
             UNIT_ASSERT_VALUES_EQUAL(FindAttribute(*execution, "ydb.actor.type")->value().string_value(),
-                type == NKikimrKqp::QUERY_TYPE_SQL_DML ? "TKqpLiteralExecuter" : "DataExecuter");
+                type == NKikimrKqp::QUERY_TYPE_SQL_DML && !NewRbo ? "TKqpLiteralExecuter" : "DataExecuter");
             const auto cpu = FindAttribute(*execution, "ydb.cpu_us")->value().int_value();
             UNIT_ASSERT_C(cpu > 0, execution->DebugString());
             UNIT_ASSERT_VALUES_EQUAL(FindAttribute(*query, "ydb.cpu_us")->value().int_value(), cpu);
@@ -724,7 +729,10 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
     }
 
     Y_UNIT_TEST(CompileTimeLiteralTracePropagation) {
-        NKqp::TKikimrRunner kikimr(ExternalTracingSettings());
+        auto settings = ExternalTracingSettings();
+        // Compile-time Execute plan spans belong to the legacy literal executer.
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        NKqp::TKikimrRunner kikimr(settings);
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         RegisterUploader(runtime);
         auto client = kikimr.GetTableClient();
@@ -739,11 +747,30 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         AssertDescendant(snapshot, "Execute plan", "Compile query");
     }
 
-    Y_UNIT_TEST_TWIN(ParseFailureTrace, AstCache) {
+    Y_UNIT_TEST(NewRboTableFreeExplainTracePropagation) {
+        auto settings = ExternalTracingSettings();
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        NKqp::TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        RegisterUploader(runtime);
+        auto client = kikimr.GetTableClient();
+        auto session = client.CreateSession().GetValueSync().GetSession();
+        const TString traceparent = "00-55555555555555555555555555555555-5555555555555555-01";
+        auto result = session.ExplainDataQuery("SELECT 42;",
+            NYdb::NTable::TExplainDataQuerySettings().TraceParent(traceparent)).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        auto snapshot = WaitForExternalTrace(runtime, traceparent,
+            {"GrpcRequestProxy", "Explain query", "Compile query"});
+        AssertDescendant(snapshot, "Compile query", "GrpcRequestProxy");
+        // NewRBO leaves this expression for runtime, so explaining it does not execute a plan.
+        UNIT_ASSERT_C(!FindSpan(snapshot, "Execute plan"), snapshot.PrintTraces());
+    }
+
+    Y_UNIT_TEST(ParseFailureTrace) {
         NKikimrConfig::TAppConfig config;
         config.MutableTableServiceConfig()->SetEnableNewRBO(true);
         config.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
-        config.MutableTableServiceConfig()->SetEnableAstCache(AstCache);
         auto [runtime, server, sender] = CreateServer(1, config);
         auto* uploader = RegisterUploader(runtime);
         ExecSQL(runtime, sender, "SELECT FROM;", 15, Ydb::StatusIds::GENERIC_ERROR);
@@ -851,19 +878,23 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         AssertSpawn(release);
         AssertLink(release, compile, NKqp::FollowsFromRelation);
 
-        // Conversion errors are returned as status, not thrown out of the compiler.
-        const TString failureTrace = "00-77777777777777777777777777777777-7777777777777777-01";
-        auto failed = client.ExecuteQuery("SELECT Id FROM `/Root/Customers`; SELECT Id FROM `/Root/Orders`;",
+        // The multi-statement policy enables a legacy retry; the failed conversion stays in the trace.
+        const TString fallbackTrace = "00-77777777777777777777777777777777-7777777777777777-01";
+        auto result = client.ExecuteQuery("SELECT Id FROM `/Root/Customers`; SELECT Id FROM `/Root/Orders`;",
             NYdb::NQuery::TTxControl::NoTx(), NYdb::NQuery::TExecuteQuerySettings()
-                .ExecMode(NYdb::NQuery::EExecMode::Explain).TraceParent(failureTrace)).GetValueSync();
-        UNIT_ASSERT(!failed.IsSuccess());
-        const auto failure = WaitForExternalTrace(runtime, failureTrace, {"Compile query", "Convert to new RBO operators"});
-        AssertStatus(failure, "Convert to new RBO operators", NTraceProto::Status::STATUS_CODE_ERROR);
-        AssertStatus(failure, "Compile query", NTraceProto::Status::STATUS_CODE_ERROR);
+                .ExecMode(NYdb::NQuery::EExecMode::Explain).TraceParent(fallbackTrace)).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Fallback due to multiple statements flag");
+        const auto fallback = WaitForExternalTrace(runtime, fallbackTrace, {"Compile query", "Convert to new RBO operators"});
+        AssertStatus(fallback, "Convert to new RBO operators", NTraceProto::Status::STATUS_CODE_ERROR);
+        AssertStatus(fallback, "Compile query", NTraceProto::Status::STATUS_CODE_OK);
     }
 
     Y_UNIT_TEST(IndexMetadataDependencies) {
-        NKqp::TKikimrRunner kikimr(NewRboTracingSettings());
+        auto settings = NewRboTracingSettings();
+        // Index metadata dependencies must be traced through the NewRBO compilation path.
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        NKqp::TKikimrRunner kikimr(settings);
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         RegisterUploader(runtime);
         auto client = kikimr.GetQueryClient();
@@ -891,6 +922,107 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             UNIT_ASSERT_VALUES_EQUAL(it->parent_span_id(), wait->parent_span_id());
             UNIT_ASSERT_VALUES_EQUAL(FindAttribute(*it, NKqp::ParentRelationAttribute)->value().string_value(), NKqp::SpawnRelation);
         }
+    }
+
+    Y_UNIT_TEST_QUAD(GenericPlanHitSkipsStageProgramBuild, NewRbo, CompileCacheV2) {
+        auto settings = ExternalTracingSettings();
+        settings.SetUseRealThreads(false);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackToYqlOptimizer(true);
+        config->SetEnableFallbackOnRowTables(!NewRbo);
+        config->SetCompileMaxActiveRequests(2);
+        settings.FeatureFlags.SetEnableCompileCacheV2(CompileCacheV2);
+        settings.FeatureFlags.SetEnableFdwTempTableCache(true);
+        NKqp::TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        RegisterUploader(runtime);
+        auto client = kikimr.GetQueryClient();
+        const auto dir = runtime.WaitFuture(kikimr.GetSchemeClient().MakeDirectory("/Root/_temp"));
+        UNIT_ASSERT_C(dir.IsSuccess(), dir.GetIssues().ToString());
+        const auto tx = NYdb::NQuery::TTxControl::BeginTx().CommitTx();
+        auto path = [](ui32 table) -> TString { return TStringBuilder() << "`/Root/_temp/tmp_" << table << "`"; };
+        for (ui32 table : {17, 93, 42}) {
+            const auto create = runtime.WaitFuture(client.ExecuteQuery("CREATE TABLE " + path(table) + " (id Uint32 NOT NULL, PRIMARY KEY (id))",
+                NYdb::NQuery::TTxControl::NoTx()));
+            UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+            const auto write = runtime.WaitFuture(client.ExecuteQuery(TStringBuilder() << "UPSERT INTO " << path(table) << " (id) VALUES (" << table << "u)", tx));
+            UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        }
+        const TString firstTrace = "00-17171717171717171717171717171717-1717171717171717-01";
+        const TString secondTrace = "00-93939393939393939393939393939393-9393939393939393-01";
+        auto read = [&](ui32 table, const TString& traceparent) {
+            // Both requests bind `__ydb_bind/0` to their own table and share the text after the pragma.
+            const TString sql = TStringBuilder() << NKqp::BindTables({TStringBuilder() << "/Root/_temp/tmp_" << table})
+                << "SELECT id FROM " << NKqp::BoundTable(0);
+            return client.ExecuteQuery(sql, tx, NYdb::NQuery::TExecuteQuerySettings()
+                .TraceParent(traceparent).StatsMode(NYdb::NQuery::EStatsMode::Basic));
+        };
+
+        // Hold the first plan before publication until the second request has looked it up.
+        NActors::TBlockEvents<NKqp::TEvKqp::TEvCompileResponse> blocked(runtime, [](const auto& ev) {
+            return bool(ev->Get()->CapturedGenericPlan);
+        });
+        auto first = read(17, firstTrace);
+        runtime.WaitFor("captured generic plan", [&] { return !blocked.empty(); }, TDuration::Seconds(30));
+        const auto secondParent = NWilson::TTraceId::FromTraceparentHeader(secondTrace);
+        const TString secondId(static_cast<const char*>(secondParent.GetTraceIdPtr()), secondParent.GetTraceIdSize());
+        bool lookedUp = false;
+        const auto observer = runtime.AddObserver<NWilson::TEvWilson>([&](auto& ev) {
+            const auto& span = ev->Get()->Span;
+            lookedUp |= span.trace_id() == secondId && span.name() == "Lookup generic plan";
+        });
+        THashSet<TActorId> cacheRecipients;
+        const auto responses = runtime.AddObserver<NKqp::TEvKqp::TEvCompileResponse>([&](auto& ev) {
+            if (ev->Get()->Stats.GenericPlanHit) {
+                UNIT_ASSERT(!ev->Get()->Stats.FromCache);
+                UNIT_ASSERT(!ev->Get()->CheckTableVersions);
+                cacheRecipients.insert(ev->Recipient);
+            }
+        });
+        const auto navigates = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](auto& ev) {
+            UNIT_ASSERT_C(!cacheRecipients.contains(ev->Sender), "Generic plan hit rechecked freshly loaded metadata");
+        });
+        auto second = read(93, secondTrace);
+        runtime.WaitFor("concurrent generic plan lookup", [&] { return lookedUp; }, TDuration::Seconds(30));
+        blocked.Stop().Unblock();
+
+        auto check = [&](auto future, ui32 table, const TString& traceparent, bool reuse) {
+            const auto result = runtime.WaitFuture(future);
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT(result.GetStats());
+            const auto compilation = result.GetStats()->GetCompilation();
+            UNIT_ASSERT(compilation);
+            UNIT_ASSERT_VALUES_EQUAL(compilation->IsFromCache(), reuse);
+            auto rows = result.GetResultSetParser(0);
+            UNIT_ASSERT(rows.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser(0).GetUint32(), table);
+            // A reused plan is bound without the optimizer and the explain builder.
+            const auto trace = kikimr.RunCall([&] {
+                return reuse ? WaitForExternalTrace(runtime, traceparent, {"Compile query"})
+                             : WaitForExternalTrace(runtime, traceparent, {"Compile query", "Compile physical query", "Build explain plan"});
+            });
+            const auto* hit = FindAttribute(*FindSpan(trace, "Compile query"), "ydb.compile.generic_plan_hit");
+            UNIT_ASSERT_VALUES_EQUAL_C(hit && hit->value().bool_value(), reuse, trace.PrintTraces());
+            UNIT_ASSERT_VALUES_EQUAL_C(FindSpan(trace, "Compile physical query") != nullptr, !reuse, trace.PrintTraces());
+            // Optimizer fallback must keep the original reservation for the waiting compiler.
+            UNIT_ASSERT_VALUES_EQUAL_C(std::ranges::count_if(trace.Spans, [](const auto& span) {
+                return span.name() == "Lookup generic plan";
+            }), 1, trace.PrintTraces());
+            if (!reuse) {
+                UNIT_ASSERT_VALUES_EQUAL_C(std::ranges::count_if(trace.Spans, [](const auto& span) {
+                    return span.name() == "Set up compilation";
+                }), NewRbo ? 1 : 2, trace.PrintTraces());
+            }
+        };
+        // The second request found the plan under construction and waited for it inside the compiler.
+        check(first, 17, firstTrace, false);
+        check(second, 93, secondTrace, true);
+        UNIT_ASSERT(!cacheRecipients.empty());
+
+        // A published plan is reused for the third table without the optimizer.
+        const TString thirdTrace = "00-42424242424242424242424242424242-4242424242424242-01";
+        check(read(42, thirdTrace), 42, thirdTrace, true);
     }
 
     Y_UNIT_TEST_TWIN(CompilerPhasesAtProductionLevel, NewRbo) {
@@ -934,7 +1066,6 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         auto settings = ExternalTracingSettings();
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(true);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableAstCache(false);
         NKqp::TKikimrRunner kikimr(settings);
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         RegisterUploader(runtime);
@@ -1217,8 +1348,10 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         AssertStatus(*uploader, "Load statistics", NTraceProto::Status::STATUS_CODE_ERROR);
     }
 
-    Y_UNIT_TEST(CompileFailureAndCacheHit) {
-        auto [runtime, server, sender] = CreateServer();
+    Y_UNIT_TEST_TWIN(CompileFailureAndCacheHit, CompileCacheV2) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableCompileCacheV2(CompileCacheV2);
+        auto [runtime, server, sender] = CreateServer(1, config);
         auto* uploader = RegisterUploader(runtime);
         ExecSQL(runtime, sender, "SELECT * FROM `/Root/missing_table`;", 15, Ydb::StatusIds::SCHEME_ERROR);
         AssertStatus(*uploader, "Get query plan", NTraceProto::Status::STATUS_CODE_ERROR);
@@ -1824,6 +1957,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             UNIT_ASSERT(read);
             UNIT_ASSERT_VALUES_EQUAL(FindAttribute(*read, "ydb.read_retries")->value().int_value(), 1);
             AssertDescendant(*uploader, "Datashard.Read", "Read shard");
+            AssertDescendant(*uploader, "Datashard.Read", read->name());
             bool shardRetried = false;
             for (const auto& event : read->events()) {
                 shardRetried |= event.name() == "Shard read statistics"
@@ -1996,8 +2130,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             const auto* purpose = FindAttribute(span, "ydb.compile_dependency.purpose");
             return purpose && purpose->value().string_value() == "index_implementation";
         }));
-        const auto* lookup = FindSpan(*uploader, "Check rows");
-        UNIT_ASSERT(lookup);
+        AssertStatus(*uploader, "Check rows", NTraceProto::Status::STATUS_CODE_OK);
         UNIT_ASSERT(retriedLookup);
         UNIT_ASSERT_C(std::ranges::any_of(resolveParents, [&](const auto& parent) {
             return std::ranges::any_of(uploader->Spans, [&](const auto& span) {
@@ -2053,6 +2186,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             const auto lockResults = runtime.AddObserver<NEvents::TDataEvents::TEvLockRowsResult>(
                 [&](NEvents::TDataEvents::TEvLockRowsResult::TPtr& ev) {
                     if (!retriedLock && runtime.FindActorName(ev->GetRecipientRewrite()) == "KQP_BUFFER_LOCK_ACTOR") {
+                        UNIT_ASSERT(ev->TraceId.IsSameTrace(queryParent));
                         ev->Get()->Record.SetStatus(NKikimrDataEvents::TEvLockRowsResult::STATUS_WRONG_SHARD_STATE);
                         retriedLock = true;
                     }
@@ -2062,16 +2196,64 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             request->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_read_committed_read_write();
             ExecRequest(runtime, sender, std::move(request));
             UNIT_ASSERT_C(locks > 0, sql);
+            if (sql.StartsWith("UPDATE")) {
+                // UPDATE locks the selected keys in StreamLookup before writing through the buffer.
+                UNIT_ASSERT_C(std::ranges::any_of(uploader->Spans, [&](const auto& span) {
+                    if (span.name() != "Datashard.LockRows") {
+                        return false;
+                    }
+                    const auto* parent = FindParent(*uploader, span);
+                    return parent && parent->name() == "Lookup rows";
+                }), uploader->PrintTraces());
+            }
             if (sql.StartsWith("UPSERT")) {
                 UNIT_ASSERT(retriedLock);
                 const auto* lock = FindSpan(*uploader, "Lock rows");
                 UNIT_ASSERT_C(lock, uploader->PrintTraces());
+                AssertStatus(*uploader, "Lock rows", NTraceProto::Status::STATUS_CODE_OK);
+                AssertStatus(*uploader, "Datashard.LockRows", NTraceProto::Status::STATUS_CODE_OK);
+                const auto* shardLock = FindSpan(*uploader, "Datashard.LockRows");
+                UNIT_ASSERT_C(FindParent(*uploader, *shardLock) == lock, uploader->PrintTraces());
+                UNIT_ASSERT_C(std::ranges::any_of(uploader->Spans, [&](const auto& span) {
+                    return span.name() == "Tablet.Transaction" && span.trace_id() == shardLock->trace_id()
+                        && span.parent_span_id() == shardLock->span_id();
+                }), uploader->PrintTraces());
+                UNIT_ASSERT_VALUES_EQUAL(std::ranges::count_if(uploader->Spans, [](const auto& span) {
+                    return span.name() == "Lock rows";
+                }), 1);
                 UNIT_ASSERT(std::ranges::any_of(resolveParents, [&](const auto& parent) {
                     return TString(static_cast<const char*>(parent.GetTraceIdPtr()), parent.GetTraceIdSize()) == lock->trace_id()
                         && TString(static_cast<const char*>(parent.GetSpanIdPtr()), parent.GetSpanIdSize()) == lock->span_id();
                 }));
             }
         }
+    }
+
+    Y_UNIT_TEST(BufferLockAndLookupTraceIntervals) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableTableServiceConfig()->SetEnableReadCommittedIsolation(true);
+        config.MutableTableServiceConfig()->SetEnableIndexStreamWrite(true);
+        auto [runtime, server, sender] = CreateServer(1, config);
+        ExecSQL(runtime, sender, R"(
+            CREATE TABLE `/Root/T` (k Uint32, v Uint32, p Uint32, PRIMARY KEY (k));
+        )", 0, Ydb::StatusIds::SUCCESS, {}, 0, NKikimrKqp::QUERY_TYPE_SQL_DDL);
+        ExecSQL(runtime, sender, "UPSERT INTO `/Root/T` (k, v, p) VALUES (1u, 10u, 42u);", 0);
+        auto* uploader = RegisterUploader(runtime);
+
+        // Read Committed locks the key before looking up the omitted RETURNING column.
+        auto request = MakeSQLRequest("UPSERT INTO `/Root/T` (k, v) VALUES (1u, 20u) RETURNING p;");
+        request->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY);
+        request->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_read_committed_read_write();
+        ExecRequest(runtime, sender, std::move(request));
+
+        const auto* lock = FindSpan(*uploader, "Lock rows");
+        const auto* lookup = FindSpan(*uploader, "Check rows");
+        const auto* write = FindSpan(*uploader, "Datashard.WriteTransaction");
+        UNIT_ASSERT_C(lock && lookup && write, uploader->PrintTraces());
+        AssertDescendant(*uploader, "Lock rows", "Buffer lock actor");
+        AssertDescendant(*uploader, "Check rows", "Buffer lookup actor");
+        UNIT_ASSERT_C(lock->end_time_unix_nano() <= lookup->start_time_unix_nano(), uploader->PrintTraces());
+        UNIT_ASSERT_C(lookup->end_time_unix_nano() <= write->start_time_unix_nano(), uploader->PrintTraces());
     }
 
     Y_UNIT_TEST(SnapshotTraceEndsWithCancelledQuery) {
@@ -2105,6 +2287,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
                 if (ev->GetTypeRewrite() == NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot::EventType
                         && ev->Sender == snapshotManager) {
                     UNIT_ASSERT(ev->TraceId == snapshotParent);
+                    UNIT_ASSERT_VALUES_EQUAL(ev->Get<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>()->SessionId, sessionId);
                     snapshotForwarded = true;
                 }
                 if (!blockedSnapshot && ev->GetTypeRewrite() == NKqp::TEvKqpSnapshot::TEvCreateSnapshotResponse::EventType) {

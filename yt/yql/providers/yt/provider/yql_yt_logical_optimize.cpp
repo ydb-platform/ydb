@@ -479,10 +479,9 @@ protected:
                     mergeOut.RowSpec->SetConstraints(path.Ref().GetConstraintSet());
 
                     TSet<TStringBuf> columnSet(effectiveColumns.begin(), effectiveColumns.end());
-                    if (mergeOut.RowSpec->HasAuxColumns()) {
-                        for (auto item: mergeOut.RowSpec->GetAuxColumns()) {
-                            columnSet.insert(item.first);
-                        }
+                    const auto auxColumns = mergeOut.RowSpec->GetAuxColumns();
+                    for (const auto& item : auxColumns) {
+                        columnSet.insert(item.first);
                     }
                     TExprBase newColumns = Build<TCoVoid>(ctx, path.Pos()).Done();
                     if (keepColumns) {
@@ -527,10 +526,9 @@ protected:
                     mergeOut.RowSpec->SetConstraints(path.Ref().GetConstraintSet());
 
                     TSet<TStringBuf> columnSet(effectiveColumns.begin(), effectiveColumns.end());
-                    if (mergeOut.RowSpec->HasAuxColumns()) {
-                        for (auto item: mergeOut.RowSpec->GetAuxColumns()) {
-                            columnSet.insert(item.first);
-                        }
+                    const auto auxColumns = mergeOut.RowSpec->GetAuxColumns();
+                    for (const auto& item : auxColumns) {
+                        columnSet.insert(item.first);
                     }
 
                     hasNewPath = true;

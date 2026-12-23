@@ -15,27 +15,35 @@ namespace NHive {
 
 namespace {
 
-bool SameThroughputRecord(const NKikimrTabletBase::TThroughputRecord& lhs,
-                          const NKikimrTabletBase::TThroughputRecord& rhs) {
+bool SameThroughputRecord(
+        const NKikimrTabletBase::TThroughputRecord& lhs,
+        const NKikimrTabletBase::TThroughputRecord& rhs)
+{
     if (lhs.GetThroughput() != rhs.GetThroughput()
             || lhs.GetGroupID() != rhs.GetGroupID()
             || lhs.GetChannel() != rhs.GetChannel()
             || lhs.HasThroughput() != rhs.HasThroughput()
             || lhs.HasGroupID() != rhs.HasGroupID()
-            || lhs.HasChannel() != rhs.HasChannel()) {
+            || lhs.HasChannel() != rhs.HasChannel())
+    {
         return false;
     }
+
     static const auto* reflection = lhs.GetReflection();
     if (reflection->GetUnknownFields(lhs).field_count() == 0
-            && reflection->GetUnknownFields(rhs).field_count() == 0) {
+            && reflection->GetUnknownFields(rhs).field_count() == 0)
+    {
         return true;
     }
+
     return lhs.SerializeAsString() == rhs.SerializeAsString();
 }
 
-template <class TRecords>
-bool SameThroughputRecords(const TVector<NKikimrTabletBase::TThroughputRecord>& stored,
-                           const TRecords& incoming) {
+template <typename TRecords>
+bool SameThroughputRecords(
+        const TVector<NKikimrTabletBase::TThroughputRecord>& stored,
+        const TRecords& incoming)
+{
     return stored.size() == size_t(incoming.size())
         && std::equal(stored.begin(), stored.end(), incoming.begin(), SameThroughputRecord);
 }
@@ -43,7 +51,11 @@ bool SameThroughputRecords(const TVector<NKikimrTabletBase::TThroughputRecord>& 
 } // anonymous namespace
 
 void TTabletInfo::MarkProtoMetricsDirty() {
-    ProtoMetricsRevision = Hive.AllocateProtoMetricsRevision();
+    ProtoMetricsRevision = Hive.AllocateMetricsRevision();
+}
+
+void TTabletInfo::MarkAggregatesDirty() {
+    AggregatesRevision = Hive.AllocateMetricsRevision();
 }
 
 TTabletInfo::TTabletInfo(ETabletRole role, THive& hive)
@@ -57,6 +69,7 @@ TTabletInfo::TTabletInfo(ETabletRole role, THive& hive)
     , Node(nullptr)
     , LastNodeId(0)
     , ResourceValues()
+    , AggregatesRevision(Hive.AllocateMetricsRevision())
     , ResourceMetricsAggregates(Hive.GetDefaultResourceMetricsAggregates())
     , Weight(0)
     , BalancerPolicy(EBalancerPolicy::POLICY_BALANCE)
@@ -447,7 +460,7 @@ bool TTabletInfo::HasMetric(EResourceToBalance resource) const {
 void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics) {
     TInstant now = TActivationContext::Now();
     const TVector<i64>& allowedMetricIds(GetTabletAllowedMetricIds());
-    // Resource accounting only needs scalars, so keep group vectors empty.
+    // Resource accounting only needs scalars and named resources, so keep group vectors empty.
     const TMetrics before = {
         .CPU = ResourceValues.CPU,
         .Memory = ResourceValues.Memory,
@@ -462,9 +475,11 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
         .GroupWriteIops = {},
         .ReadIops = ResourceValues.ReadIops,
         .WriteIops = ResourceValues.WriteIops,
+        .NamedResources = ResourceValues.NamedResources,
     };
     auto maximum = GetResourceMaximumValues();
     bool groupsChanged = false;
+    bool aggregatesChanged = false;
     if (HasAllowedMetric(allowedMetricIds, EResourceToBalance::CPU)) {
         if (metrics.HasCPU()) {
             if (metrics.GetCPU() > static_cast<ui64>(std::get<NMetrics::EResource::CPU>(maximum))) {
@@ -474,10 +489,10 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
                     {"maxCpu", std::get<NMetrics::EResource::CPU>(maximum)},
                     {"tablet", ToString()});
             } else {
-                ResourceMetricsAggregates.MaximumCPU.SetValue(metrics.GetCPU(), now);
+                aggregatesChanged |= ResourceMetricsAggregates.MaximumCPU.SetValue(metrics.GetCPU(), now);
             }
         } else {
-            ResourceMetricsAggregates.MaximumCPU.AdvanceTime(now);
+            aggregatesChanged |= ResourceMetricsAggregates.MaximumCPU.AdvanceTime(now);
         }
         ResourceValues.CPU = ResourceMetricsAggregates.MaximumCPU.GetValue();
     }
@@ -490,10 +505,10 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
                     {"maxMemory", std::get<NMetrics::EResource::Memory>(maximum)},
                     {"tablet", ToString()});
             } else {
-                ResourceMetricsAggregates.MaximumMemory.SetValue(metrics.GetMemory(), now);
+                aggregatesChanged |= ResourceMetricsAggregates.MaximumMemory.SetValue(metrics.GetMemory(), now);
             }
         } else {
-            ResourceMetricsAggregates.MaximumMemory.AdvanceTime(now);
+            aggregatesChanged |= ResourceMetricsAggregates.MaximumMemory.AdvanceTime(now);
         }
         ResourceValues.Memory = ResourceMetricsAggregates.MaximumMemory.GetValue();
     }
@@ -506,12 +521,15 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
                     {"maxNetwork", std::get<NMetrics::EResource::Network>(maximum)},
                     {"tablet", ToString()});
             } else {
-                ResourceMetricsAggregates.MaximumNetwork.SetValue(metrics.GetNetwork(), now);
+                aggregatesChanged |= ResourceMetricsAggregates.MaximumNetwork.SetValue(metrics.GetNetwork(), now);
             }
         } else {
-            ResourceMetricsAggregates.MaximumNetwork.AdvanceTime(now);
+            aggregatesChanged |= ResourceMetricsAggregates.MaximumNetwork.AdvanceTime(now);
         }
         ResourceValues.Network = ResourceMetricsAggregates.MaximumNetwork.GetValue();
+    }
+    if (aggregatesChanged) {
+        MarkAggregatesDirty();
     }
     if (metrics.HasStorage()) {
         ResourceValues.Storage = metrics.GetStorage();
@@ -536,6 +554,23 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
             groupsChanged = true;
         }
     }
+    bool namedEstimatesLoaded = false;
+    for (const auto& resource : metrics.GetNamedResources()) {
+        // instantaneous values, no windowed maximum: e.g. queue usage must disappear as soon as the work is done.
+        // Estimate deadline is present only in metrics persisted by Hive itself.
+        ResourceValues.NamedResources.Set(resource.GetName(), resource.GetValue(), resource.GetTransferable(),
+            TInstant::MilliSeconds(resource.GetEstimateDeadline()));
+        namedEstimatesLoaded |= resource.HasEstimateDeadline();
+        if (resource.GetValue() != 0) {
+            Hive.RegisterNamedResource(resource.GetName());
+        }
+    }
+    ResourceValues.NamedResources.DropExpiredEstimates(now);
+    if (namedEstimatesLoaded) {
+        if (TInstant deadline = ResourceValues.NamedResources.GetEarliestEstimateDeadline()) {
+            Hive.ScheduleNamedResourceEstimatesCheck(GetFullTabletId(), deadline);
+        }
+    }
     i64 counterBefore = ResourceValues.Counter;
     ActualizeCounter();
     i64 counterAfter = ResourceValues.Counter;
@@ -544,7 +579,8 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
             || before.Network != after.Network || before.Storage != after.Storage
             || before.ReadThroughput != after.ReadThroughput
             || before.WriteThroughput != after.WriteThroughput
-            || before.ReadIops != after.ReadIops || before.WriteIops != after.WriteIops) {
+            || before.ReadIops != after.ReadIops || before.WriteIops != after.WriteIops
+            || before.NamedResources != after.NamedResources) {
         MarkProtoMetricsDirty();
     }
     if (Node != nullptr) {
@@ -558,6 +594,37 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
             }
         }
     }
+}
+
+void TTabletInfo::CarryOverNamedResources() {
+    if (ResourceValues.NamedResources.Empty()) {
+        return;
+    }
+    auto before = ResourceValues;
+    const TInstant deadline = TActivationContext::Now() + NAMED_RESOURCE_ESTIMATE_TIMEOUT;
+    if (!ResourceValues.NamedResources.CarryOverAsEstimate(deadline)) {
+        return;
+    }
+    MarkProtoMetricsDirty();
+    if (Node != nullptr && IsResourceDrainingState(VolatileState)) {
+        Node->UpdateResourceValues(this, before, ResourceValues);
+    }
+    Hive.EnqueueUpdateMetrics(this);
+    if (!ResourceValues.NamedResources.Empty()) {
+        Hive.ScheduleNamedResourceEstimatesCheck(GetFullTabletId(), deadline);
+    }
+}
+
+void TTabletInfo::DropExpiredNamedResourceEstimates() {
+    auto before = ResourceValues;
+    if (!ResourceValues.NamedResources.DropExpiredEstimates(TActivationContext::Now())) {
+        return;
+    }
+    MarkProtoMetricsDirty();
+    if (Node != nullptr && IsResourceDrainingState(VolatileState)) {
+        Node->UpdateResourceValues(this, before, ResourceValues);
+    }
+    Hive.EnqueueUpdateMetrics(this);
 }
 
 TResourceRawValues TTabletInfo::GetResourceCurrentValues() const {
@@ -637,6 +704,7 @@ const TNodeFilter& TTabletInfo::GetNodeFilter() const {
 
 bool TTabletInfo::InitiateStart(TNodeInfo* node) {
     if (BecomeStarting(node->Id, EHiveEventReason::BootQueue)) {
+        CarryOverNamedResources();
         PostponedStart = {};
         Hive.ExecuteStartTablet(GetFullTabletId(), node->Local);
         return true;
@@ -693,9 +761,9 @@ bool TTabletInfo::RestartsOften() const {
     return Statistics.RestartTimestampSize() >= Hive.GetTabletRestartsMaxCount();
 }
 
-void TTabletInfo::NotifyOnRestart(const TString& status, TSideEffects& sideEffects) {
+void TTabletInfo::NotifyOnRestart(const TString& status, TSideEffects& sideEffects, TNodeId confirmedNodeId) {
     for (auto actorId : ActorsToNotifyOnRestart) {
-        sideEffects.Send(actorId, new TEvPrivate::TEvRestartComplete(GetFullTabletId(), status));
+        sideEffects.Send(actorId, new TEvPrivate::TEvRestartComplete(GetFullTabletId(), status, confirmedNodeId));
     }
     ActorsToNotifyOnRestart.clear();
 }

@@ -18,8 +18,11 @@ SRCS(
     board_replica.cpp
     boot_type.cpp
     boot_type.h
+    bootstrapper_tablet_type.cpp
+    bootstrapper_tablet_type.h
     bridge.cpp
     bridge.h
+    bridge_failover_on_startup.h
     channel_profiles.h
     counters.cpp
     counters.h
@@ -36,6 +39,8 @@ SRCS(
     feature_flags_service.h
     fulltext.cpp
     fulltext.h
+    fulltext_regex.cpp
+    fulltext_regex.h
     group_stat.cpp
     group_stat.h
     hive.h
@@ -65,6 +70,7 @@ SRCS(
     row_version.h
     runtime_feature_flags.h
     services_assert.cpp
+    scan_admission.h
     shared_quota.h
     statestorage.cpp
     statestorage.h
@@ -87,6 +93,7 @@ SRCS(
     tablet.h
     tablet_history_cutter.h
     tablet_killer.cpp
+    tablet_move_data.h
     tablet_pipe.h
     tablet_pipecache.h
     tablet_resolver.h
@@ -103,6 +110,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/libs/re2
     contrib/libs/snowball
     library/cpp/deprecated/atomic
     library/cpp/deprecated/enum_codegen

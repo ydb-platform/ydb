@@ -173,7 +173,7 @@ void TNodeWardenMockActor::Handle(TEvBlobStorage::TEvControllerNodeServiceSetUpd
         if (vdisk.GetDoDestroy() || vdisk.GetDoWipe()) {
             if (vdiskp) {
                 UNIT_ASSERT(vdiskp->Actor);
-                TAutoPtr<IEventHandle> ev = new IEventHandle(TEvents::TSystem::Poison, 0, {}, {}, nullptr, 0);
+                TAutoPtr<IEventHandle> ev = IEventHandle::Create(TEvents::TSystem::Poison, 0, {}, {}, nullptr, 0);
                 InvokeOtherActor(*vdiskp->Actor, &IActor::Receive, ev);
                 UNIT_ASSERT(!vdiskp->Actor);
             }
@@ -241,7 +241,7 @@ void TNodeWardenMockActor::Handle(TEvBlobStorage::TEvControllerNodeServiceSetUpd
 }
 
 void TNodeWardenMockActor::Handle(TEvNodeWardenQueryStorageConfig::TPtr ev) {
-    Send(ev->Sender, new TEvNodeWardenStorageConfig(std::make_shared<NKikimrBlobStorage::TStorageConfig>(),
+    Send(ev->Sender, NActors::NewEvent<TEvNodeWardenStorageConfig>(std::make_shared<NKikimrBlobStorage::TStorageConfig>(),
         false, nullptr));
 }
 

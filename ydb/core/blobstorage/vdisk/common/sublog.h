@@ -72,7 +72,7 @@ namespace NKikimr {
         TSublogLineHolder(const TActorId &aid, const TActorContext &ctx)
             : Aid(aid)
             , Ctx(ctx)
-            , Ev(std::make_unique<TEvSublogLine>())
+            , Ev(NActors::MakeEventUnique<TEvSublogLine>())
         {}
 
         ~TSublogLineHolder() {

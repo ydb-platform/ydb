@@ -4,6 +4,7 @@
 #include "blobstorage_synclog_private_events.h"
 #include "blobstorage_synclog_public_events.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/blobstorage/vdisk/common/blobstorage_dblogcutter.h>
 #include <ydb/core/blobstorage/vdisk/common/sublog.h>
 #include <ydb/core/blobstorage/vdisk/common/circlebufstream.h>
@@ -71,7 +72,11 @@ namespace NKikimr {
                     std::make_shared<TActorNotify>(ctx.ActorSystem(), ctx.SelfID),
                     std::make_shared<TActorSystemLoggerCtx>(ctx.ActorSystem()),
                     ctx.SelfID);
-                PerformActions(ctx);
+                // The group checkpoint refers to the incarnation stored in the SyncLog
+                // entry point. A quiet disk may never trigger a trim or a log cut.
+                const bool persistIncarnation = !SlCtx->IsReadOnlyVDisk
+                    && AppData(ctx)->FeatureFlags.GetEnableVDiskGroupConfigPersistence();
+                PerformActions(ctx, persistIncarnation);
                 UpdateCounters();
                 Become(&TThis::StateFunc);
             }
@@ -105,7 +110,7 @@ namespace NKikimr {
             ////////////////////////////////////////////////////////////////////////
             // PERFORM ACTIONS
             ////////////////////////////////////////////////////////////////////////
-            void PerformActions(const TActorContext &ctx) {
+            void PerformActions(const TActorContext &ctx, bool checkInitialCommit = false) {
                 Y_DEFER { NotifyLogWatches(); };
                 KeepState.UpdateAtomics(TActivationContext::Now());
 
@@ -114,7 +119,7 @@ namespace NKikimr {
                         SlCtx->PDiskCtx->Dsk->OwnerRound, std::move(v)));
                 }
 
-                if (CommitterId || !KeepState.HasDelayedActions()) {
+                if (CommitterId || (!checkInitialCommit && !KeepState.HasDelayedActions())) {
                     // be fast: already committing or has no actions? Return.
                     return;
                 }

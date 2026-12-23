@@ -7,6 +7,7 @@ void QStorageTestEmptyImpl(const NYql::IQStoragePtr& storage);
 void QStorageTestNoCommitImpl(const NYql::IQStoragePtr& storage);
 void QStorageTestOneImpl(const NYql::IQStoragePtr& storage);
 void QStorageTestManyKeysImpl(const NYql::IQStoragePtr& storage);
+void QStorageTestDuplicateKeysImpl(const NYql::IQStoragePtr& storage);
 void QStorageTestInterleaveReadWriteImpl(const NYql::IQStoragePtr& storage, bool commit);
 void QStorageTestLimitWriterItemsImpl(const NYql::IQStoragePtr& storage);
 void QStorageTestLimitWriterBytesImpl(const NYql::IQStoragePtr& storage);
@@ -32,6 +33,7 @@ void QStorageTestLimitWriterBytesImpl(const NYql::IQStoragePtr& storage);
     GENERATE_ONE_TEST(NoCommit, FACTORY)                        \
     GENERATE_ONE_TEST(One, FACTORY)                             \
     GENERATE_ONE_TEST(ManyKeys, FACTORY)                        \
+    GENERATE_ONE_TEST(DuplicateKeys, FACTORY)                   \
     GENERATE_ONE_TEST_OPT(InterleaveReadWrite, FACTORY, commit) \
     GENERATE_ONE_TEST(LimitWriterItems, FACTORY)                \
     GENERATE_ONE_TEST(LimitWriterBytes, FACTORY)

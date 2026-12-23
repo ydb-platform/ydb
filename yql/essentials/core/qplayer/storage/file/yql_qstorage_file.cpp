@@ -119,13 +119,11 @@ public:
     NThreading::TFuture<void> Put(const TQItemKey& key, const TString& value) final {
         with_lock (Mutex_) {
             Y_ENSURE(!Committed_);
-            if (!Overflow_) {
-                if (Keys_.emplace(key).second) {
-                    SaveString(*DataFile_, key.Component, TotalBytes_, Checksum_);
-                    SaveString(*DataFile_, key.Label, TotalBytes_, Checksum_);
-                    SaveString(*DataFile_, value, TotalBytes_, Checksum_);
-                    ++TotalItems_;
-                }
+            if (!Overflow_ && Keys_.emplace(key).second) {
+                SaveString(*DataFile_, key.Component, TotalBytes_, Checksum_);
+                SaveString(*DataFile_, key.Label, TotalBytes_, Checksum_);
+                SaveString(*DataFile_, value, TotalBytes_, Checksum_);
+                ++TotalItems_;
 
                 if (Settings_.ItemsLimit && TotalItems_ > *Settings_.ItemsLimit) {
                     Overflow_ = true;

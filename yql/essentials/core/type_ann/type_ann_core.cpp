@@ -14533,51 +14533,26 @@ IGraphTransformer::TStatus FromYsonSimpleType(const TExprNode::TPtr& input, TExp
     return IGraphTransformer::TStatus::Ok;
 }
 
-IGraphTransformer::TStatus CurrentOperationIdWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
+template <TMaybe<TString> TYqlOperationOptions::*Option>
+IGraphTransformer::TStatus CurrentOperationOptionWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
     if (!EnsureArgsCount(*input, 0, ctx.Expr)) {
         return IGraphTransformer::TStatus::Error;
     }
 
-    // clang-format off
-    output = ctx.Expr.Builder(input->Pos())
-        .Callable("String")
-            .Atom(0, ctx.Types.OperationOptions.Id.GetOrElse(""))
-        .Seal()
-        .Build();
-    // clang-format on
-
-    return IGraphTransformer::TStatus::Repeat;
-}
-
-IGraphTransformer::TStatus CurrentOperationSharedIdWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
-    if (!EnsureArgsCount(*input, 0, ctx.Expr)) {
-        return IGraphTransformer::TStatus::Error;
+    TString value = (ctx.Types.OperationOptions.*Option).GetOrElse("");
+    const auto& qContext = ctx.Types.QContext;
+    if (qContext) {
+        const TQItemKey key{.Component = "TypeAnnotation", .Label = TString(input->Content())};
+        if (qContext.CanRead()) {
+            const auto loaded = qContext.GetReader()->Get(key).GetValueSync();
+            YQL_ENSURE(loaded, "Missing replay data for " << key.Label);
+            value = loaded->Value;
+        } else {
+            qContext.GetWriter()->Put(key, value).GetValueSync();
+        }
     }
 
-    // clang-format off
-    output = ctx.Expr.Builder(input->Pos())
-        .Callable("String")
-            .Atom(0, ctx.Types.OperationOptions.SharedId.GetOrElse(""))
-        .Seal()
-        .Build();
-    // clang-format on
-
-    return IGraphTransformer::TStatus::Repeat;
-}
-
-IGraphTransformer::TStatus CurrentAuthenticatedUserWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
-    if (!EnsureArgsCount(*input, 0, ctx.Expr)) {
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    // clang-format off
-    output = ctx.Expr.Builder(input->Pos())
-        .Callable("String")
-            .Atom(0, ctx.Types.OperationOptions.AuthenticatedUser.GetOrElse(""))
-        .Seal()
-        .Build();
-    // clang-format on
-
+    output = ctx.Expr.NewCallable(input->Pos(), "String", {ctx.Expr.NewAtom(input->Pos(), value)});
     return IGraphTransformer::TStatus::Repeat;
 }
 
@@ -16905,9 +16880,9 @@ TSyncFunctionsMap::TSyncFunctionsMap() {
     ExtFunctions["Udf"] = &UdfWrapper;
     ExtFunctions["ScriptUdf"] = &ScriptUdfWrapper;
     ExtFunctions["ParseType"] = &ParseTypeWrapper;
-    ExtFunctions["CurrentOperationId"] = &CurrentOperationIdWrapper;
-    ExtFunctions["CurrentOperationSharedId"] = &CurrentOperationSharedIdWrapper;
-    ExtFunctions["CurrentAuthenticatedUser"] = &CurrentAuthenticatedUserWrapper;
+    ExtFunctions["CurrentOperationId"] = &CurrentOperationOptionWrapper<&TYqlOperationOptions::Id>;
+    ExtFunctions["CurrentOperationSharedId"] = &CurrentOperationOptionWrapper<&TYqlOperationOptions::SharedId>;
+    ExtFunctions["CurrentAuthenticatedUser"] = &CurrentOperationOptionWrapper<&TYqlOperationOptions::AuthenticatedUser>;
     ExtFunctions["CurrentLanguageVersion"] = &CurrentLanguageVersionWrapper;
     ExtFunctions["SecureParam"] = &SecureParamWrapper;
     ExtFunctions["UnsafeTimestampCast"] = &UnsafeTimestampCastWrapper;

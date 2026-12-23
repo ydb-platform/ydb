@@ -76,6 +76,32 @@ void QStorageTestManyKeysImpl(const NYql::IQStoragePtr& storage) {
     }
 }
 
+void QStorageTestDuplicateKeysImpl(const NYql::IQStoragePtr& storage) {
+    const TVector<TQItem> items = {
+        {.Key = {}, .Value = ""},
+        {.Key = {.Component = "comp", .Label = "label"}, .Value = "value"},
+    };
+    ui64 totalBytes = 0;
+    for (const auto& item : items) {
+        totalBytes += item.Key.Component.size() + item.Key.Label.size() + item.Value.size();
+    }
+    const auto writer = storage->MakeWriter("duplicates", {.ItemsLimit = items.size(), .BytesLimit = totalBytes});
+    for (const auto& item : items) {
+        writer->Put(item.Key, item.Value).GetValueSync();
+        writer->Put(item.Key, item.Value).GetValueSync();
+        writer->Put(item.Key, "ignored-value").GetValueSync();
+    }
+    writer->Commit().GetValueSync();
+    const auto reader = storage->MakeReader("duplicates", {});
+    for (const auto& item : items) {
+        const auto value = reader->Get(item.Key).GetValueSync();
+        UNIT_ASSERT(value);
+        UNIT_ASSERT_VALUES_EQUAL(value->Value, item.Value);
+    }
+    const auto iterator = storage->MakeIterator("duplicates", {});
+    UNIT_ASSERT_VALUES_EQUAL(DrainIterator(*iterator).size(), items.size());
+}
+
 void QStorageTestInterleaveReadWriteImpl(const NYql::IQStoragePtr& storage, bool commit) {
     auto reader = storage->MakeReader("foo", {});
     auto value = reader->Get({.Component = "comp", .Label = "label"}).GetValueSync();

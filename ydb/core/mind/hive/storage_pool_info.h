@@ -3,6 +3,7 @@
 #include "hive.h"
 #include "storage_group_info.h"
 
+#include <algorithm>
 #include <unordered_set>
 
 namespace NKikimr {
@@ -77,7 +78,8 @@ struct TStoragePoolInfo {
     TVector<TStorageGroupId> GroupsToRemove; // inactive groups confirmed in this pool
     bool ResumeShrinkOnRefresh = false;
     ui64 ConsoleVersion = 0;
-    ui64 AppliedShrinkVersion = 0;
+    TSubDomainKey ShrinkDomain;
+    ui64 ConfirmationCookie = 0;
     // Execute removes history from the live tablet. Keep Done behind its commit,
     // including when a new shrink starts between Execute and Complete.
     THashMap<TStorageGroupId, size_t> PendingHistoryRemovals;
@@ -96,6 +98,13 @@ struct TStoragePoolInfo {
     std::optional<std::unordered_set<TStorageGroupId>> TenantGroupsToRemove;
     ui64 ShrinkRevision = 0;
     bool ShrinkHistoryInitialized = false;
+
+    bool IsShrinkHistoryCommitted() const {
+        return ShrinkHistoryInitialized && !ResumeShrinkOnRefresh && RemainingHistory.empty() &&
+            std::ranges::none_of(PendingHistoryRemovals, [&](const auto& item) {
+                return InactiveGroups.contains(item.first);
+            });
+    }
 
     ui64 BeginShrink() {
         RemainingHistory.clear();

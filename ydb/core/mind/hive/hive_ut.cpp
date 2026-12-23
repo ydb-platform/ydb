@@ -19697,17 +19697,29 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
         UNIT_ASSERT_GT(GetTabletTxCompleted(runtime, hiveTablet, "Hive/TxShrinkPoolReply"), 0);
 
-        // Deliver tenant Done after the root has executed the reply transaction but before its commit.
-        const auto rootActor = ResolveTablet(runtime, hiveTablet);
+        // A late Done from the first shrink must trigger a check of the second plan.
+        auto rootActor = ResolveTablet(runtime, hiveTablet);
         auto* root = dynamic_cast<NHive::THive*>(runtime.FindActor(rootActor));
         UNIT_ASSERT(root);
+        TVector<ui64> confirmations;
+        ui64 forwardedVersion = 0;
         TSet<ui32> reportedGroups;
         bool sentDone = false;
         TTestActorRuntimeBase::TEventFilter previousFilter;
         previousFilter = runtime.SetEventFilter([&](TTestActorRuntimeBase& rt, TAutoPtr<IEventHandle>& ev) {
+            if (ev->Sender == rootActor && ev->Type == TEvHive::EvShrinkStoragePool && ev->GetTypeRewrite() == TEvTabletPipe::EvSend) {
+                forwardedVersion = ev->Get<TEvHive::TEvShrinkStoragePool>()->Record.GetVersion();
+            }
+            if (ev->Type == TEvHive::EvRequestHiveStorageStats && ev->GetTypeRewrite() == TEvTabletPipe::EvSend &&
+                    dynamic_cast<NHive::THive*>(rt.FindActor(ev->Sender))) {
+                const auto& query = ev->Get<TEvHive::TEvRequestHiveStorageStats>()->Record;
+                UNIT_ASSERT_VALUES_EQUAL(query.GetConfirmShrinkPool(), "def1");
+                const auto& groups = query.GetGroupsToConfirm();
+                UNIT_ASSERT_VALUES_EQUAL(TSet<ui32>(groups.begin(), groups.end()), TSet<ui32>(groupsToRemove.begin(), groupsToRemove.end()));
+                confirmations.push_back(ev->Cookie);
+            }
             if (ev->Sender == rootActor && ev->Type == TEvHive::EvShrinkStoragePoolDone && ev->GetTypeRewrite() == TEvTabletPipe::EvSend) {
                 sentDone = true;
-                UNIT_ASSERT_VALUES_EQUAL(ev->Get<TEvHive::TEvShrinkStoragePoolDone>()->Record.GetVersion(), version);
                 const auto& groups = ev->Get<TEvHive::TEvShrinkStoragePoolDone>()->Record.GetGroupsToRemove();
                 reportedGroups.insert(groups.begin(), groups.end());
             }
@@ -19719,42 +19731,105 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         auto* domain = root->FindDomain(TSubDomainKey(TTestTxConfig::SchemeShard, 1));
         UNIT_ASSERT(domain);
         domain->HiveId = MakeTabletID(false, 12345);
-        sendRequest(3, ++version);
-        runtime.WaitFor("root awaiting tenant shrink", [&] {
-            return root->GetStoragePool("def1").NeedShrinkFromTenant;
-        }, TDuration::Seconds(30));
-        TBlockEvents<TEvTablet::TEvCommitResult> commits(runtime, [&](const auto& ev) { return ev->Get()->TabletID == hiveTablet; });
-        auto tenantReply = std::make_unique<TEvHive::TEvShrinkStoragePoolReply>();
-        tenantReply->Record.SetStatus(NKikimrProto::OK);
-        tenantReply->Record.SetStoragePool("def1");
-        tenantReply->Record.SetVersion(version);
-        tenantReply->Record.MutableSubDomain()->SetSchemeShard(TTestTxConfig::SchemeShard);
-        tenantReply->Record.MutableSubDomain()->SetPathId(1);
-        *tenantReply->Record.MutableGroupsToRemove() = groupsToRemove;
-        runtime.SendToPipe(hiveTablet, senderA, tenantReply.release(), 0, GetPipeConfigWithRetries());
-        runtime.WaitFor("root shrink reply awaiting commit", [&] {
-            return !commits.empty() && root->GetStoragePool("def1").AppliedShrinkVersion == version;
-        }, TDuration::Seconds(30));
-
+        auto updateDomain = std::make_unique<TEvHive::TEvUpdateDomain>();
+        updateDomain->Record.MutableDomainKey()->SetSchemeShard(TTestTxConfig::SchemeShard);
+        updateDomain->Record.MutableDomainKey()->SetPathId(1);
+        runtime.SendToPipe(hiveTablet, senderA, updateDomain.release(), 0, GetPipeConfigWithRetries());
+        UNIT_ASSERT(runtime.GrabEdgeEventRethrow<TEvHive::TEvUpdateDomainReply>(senderA, TDuration::Seconds(30)));
+        auto& pool = root->GetStoragePool("def1");
+        auto forwardShrink = [&] {
+            sendRequest(3, ++version);
+            runtime.WaitFor("root awaiting tenant shrink", [&] {
+                return pool.ConsoleVersion == version && pool.NeedShrinkFromTenant;
+            }, TDuration::Seconds(30));
+        };
+        auto sendTenantReply = [&] {
+            auto reply = std::make_unique<TEvHive::TEvShrinkStoragePoolReply>();
+            reply->Record.SetStatus(NKikimrProto::OK);
+            reply->Record.SetStoragePool("def1");
+            reply->Record.SetVersion(version);
+            reply->Record.MutableSubDomain()->SetSchemeShard(TTestTxConfig::SchemeShard);
+            reply->Record.MutableSubDomain()->SetPathId(1);
+            *reply->Record.MutableGroupsToRemove() = groupsToRemove;
+            runtime.SendToPipe(hiveTablet, senderA, reply.release(), 0, GetPipeConfigWithRetries());
+        };
+        auto sendDone = [&](ui32 group) {
+            auto done = std::make_unique<TEvHive::TEvShrinkStoragePoolDone>();
+            done->Record.SetStoragePool("def1");
+            done->Record.AddGroupsToRemove(group);
+            runtime.SendToPipe(hiveTablet, senderA, done.release(), 0, GetPipeConfigWithRetries());
+        };
+        auto confirm = [&](ui64 cookie, bool ready, ui32 group) {
+            auto reply = std::make_unique<TEvHive::TEvResponseHiveStorageStats>();
+            reply->Record.SetShrinkReady(ready);
+            if (ready) {
+                reply->Record.AddConfirmedGroups(group);
+            }
+            runtime.Send(new IEventHandle(rootActor, senderA, reply.release(), 0, cookie));
+        };
         UNIT_ASSERT_VALUES_EQUAL(groupsToRemove.size(), 2);
         const ui32 tenantGroup = groupsToRemove[0];
-        auto staleDone = std::make_unique<TEvHive::TEvShrinkStoragePoolDone>();
-        staleDone->Record.SetStoragePool("def1");
-        staleDone->Record.SetVersion(version - 1);
-        staleDone->Record.AddGroupsToRemove(groupsToRemove[1]);
-        runtime.SendToPipe(hiveTablet, senderA, staleDone.release(), 0, GetPipeConfigWithRetries());
-        auto tenantDone = std::make_unique<TEvHive::TEvShrinkStoragePoolDone>();
-        tenantDone->Record.SetStoragePool("def1");
-        tenantDone->Record.SetVersion(version);
-        tenantDone->Record.AddGroupsToRemove(tenantGroup);
-        runtime.SendToPipe(hiveTablet, senderA, tenantDone.release(), 0, GetPipeConfigWithRetries());
-        runtime.WaitFor("root received early tenant Done", [&] {
-            return root->GetStoragePool("def1").TenantGroupsToRemove.has_value();
+        forwardShrink();
+        sendTenantReply();
+        runtime.WaitFor("first confirmation requested", [&] { return confirmations.size() == 1; }, TDuration::Seconds(30));
+        forwardShrink();
+        const auto revision = pool.ShrinkRevision;
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(runtime, [&](const auto& ev) { return ev->Get()->TabletID == hiveTablet; });
+        sendTenantReply();
+        runtime.WaitFor("second reply awaiting commit", [&] {
+            return !commits.empty() && pool.ShrinkRevision > revision;
         }, TDuration::Seconds(30));
+        sendDone(groupsToRemove[1]);
+        runtime.WaitFor("late tenant Done received", [&] { return pool.TenantGroupsToRemove.has_value(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(confirmations.size(), 1);
         UNIT_ASSERT(!sentDone);
         commits.Stop().Unblock();
+        runtime.WaitFor("second confirmation requested", [&] { return confirmations.size() == 2; }, TDuration::Seconds(30));
+        confirm(confirmations[0], true, groupsToRemove[1]);
+        confirm(confirmations[1], false, 0);
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(!sentDone);
+        sendDone(groupsToRemove[1]);
+        runtime.WaitFor("rechecking the committed plan", [&] { return confirmations.size() == 3; }, TDuration::Seconds(30));
+        confirm(confirmations.back(), true, tenantGroup);
         runtime.WaitFor("root notified Console", [&] { return sentDone; }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(reportedGroups, TSet<ui32>{tenantGroup});
+
+        // The root can recover and verify its applied groups without replaying a shrink.
+        sentDone = false;
+        reportedGroups.clear();
+        const size_t beforeReboot = confirmations.size();
+        RebootTablet(runtime, hiveTablet, senderA);
+        rootActor = ResolveTablet(runtime, hiveTablet);
+        runtime.WaitFor("recovered root requested confirmation", [&] { return confirmations.size() > beforeReboot; }, TDuration::Minutes(2));
+        UNIT_ASSERT(!sentDone);
+        confirm(confirmations.back(), true, tenantGroup);
+        runtime.WaitFor("recovered root notified Console", [&] { return sentDone; }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(reportedGroups, TSet<ui32>{tenantGroup});
+
+        // Before the replacement reply commits, recovery must not resume the old plan.
+        sendRequest(3, ++version);
+        runtime.WaitFor("replacement shrink forwarded", [&] { return forwardedVersion == version; }, TDuration::Seconds(30));
+        sentDone = false;
+        const size_t beforePendingReboot = confirmations.size();
+        RebootTablet(runtime, hiveTablet, senderA);
+        rootActor = ResolveTablet(runtime, hiveTablet);
+        root = dynamic_cast<NHive::THive*>(runtime.FindActor(rootActor));
+        UNIT_ASSERT(root);
+        const auto* recoveredDomain = root->FindDomain(TSubDomainKey(TTestTxConfig::SchemeShard, 1));
+        UNIT_ASSERT(recoveredDomain);
+        UNIT_ASSERT(!IsIn(recoveredDomain->ShrinkingStoragePools, TString("def1")));
+        UNIT_ASSERT_VALUES_EQUAL(confirmations.size(), beforePendingReboot);
+        UNIT_ASSERT(!sentDone);
+
+        // Console retries its unanswered request when its pipe reconnects.
+        forwardedVersion = 0;
+        sendRequest(3, version);
+        runtime.WaitFor("replacement shrink forwarded again", [&] { return forwardedVersion == version; }, TDuration::Seconds(30));
+        sendTenantReply();
+        runtime.WaitFor("replacement plan committed", [&] { return confirmations.size() > beforePendingReboot; }, TDuration::Seconds(30));
+        confirm(confirmations.back(), true, tenantGroup);
+        runtime.WaitFor("replacement plan completed", [&] { return sentDone; }, TDuration::Seconds(30));
     }
 
     void TestShrinkStoragePool(TTestBasicRuntime& runtime, bool& activeZone) {
@@ -19849,7 +19924,6 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 auto* hive = dynamic_cast<NHive::THive*>(rt.FindActor(ev->Sender));
                 UNIT_ASSERT(hive);
                 const auto& record = ev->Get<TEvHive::TEvShrinkStoragePoolDone>()->Record;
-                UNIT_ASSERT_VALUES_EQUAL(record.GetVersion(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(record.GroupsToRemoveSize(), 1);
                 const ui32 group = record.GetGroupsToRemove(0);
                 for (const auto& [tabletId, channelId] : channelsByGroup[group]) {
@@ -19954,6 +20028,21 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 return remaining;
             }
         };
+        auto confirmGroup = [&](bool ready) {
+            auto query = std::make_unique<TEvHive::TEvRequestHiveStorageStats>();
+            query->Record.SetConfirmShrinkPool("def1");
+            query->Record.AddGroupsToConfirm(group);
+            const auto sender = runtime.AllocateEdgeActor();
+            runtime.SendToPipe(hiveTablet, sender, query.release(), 0, GetPipeConfigWithRetries());
+            auto reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveStorageStats>(sender, TDuration::Seconds(30));
+            UNIT_ASSERT(reply && reply->Get()->Record.HasShrinkReady());
+            const auto& result = reply->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(result.GetShrinkReady(), ready);
+            UNIT_ASSERT_VALUES_EQUAL(result.ConfirmedGroupsSize(), ready ? 1 : 0);
+            if (ready) {
+                UNIT_ASSERT_VALUES_EQUAL(result.GetConfirmedGroups(0), group);
+            }
+        };
         if (!affectedChannels.empty()) {
             for (int attempt = 0;; ++attempt) {
                 UNIT_ASSERT_C(attempt < 10, "Hive did not reach the last outstanding history cut");
@@ -19990,6 +20079,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             runtime.SimulateSleep(TDuration::MilliSeconds(100));
             UNIT_ASSERT_VALUES_EQUAL(GetSimpleCounter(runtime, hiveTablet, NHive::COUNTER_SHRINK_HISTORY_ENTRIES), 0);
             UNIT_ASSERT_C(sentDoneGroups.empty(), "Hive sent ShrinkStoragePoolDone before committing " << cut.ShortDebugString());
+            confirmGroup(false);
             commitResults.Stop().Unblock();
         }
         runtime.WaitFor("ShrinkStoragePoolDone after all history cuts", [&] { return done; }, TDuration::Minutes(2));
@@ -19998,6 +20088,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL_C(channelsReferencingGroup(), TSet<TTabletChannel>{},
             "Channel history still references removed group " << group);
         UNIT_ASSERT_VALUES_EQUAL(sentDoneGroups, TSet<ui32>{group});
+        confirmGroup(true);
 
         WaitForTabletIsUp(runtime, newTabletId, 0);
         const auto newTabletInfo = getTabletStorageInfo(newTabletId);
@@ -20053,7 +20144,6 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT(!pool.RemainingHistory.empty());
         test.Shrink(2, 2);
         test.Runtime.WaitFor("shrink that reactivated the group completed", [&] { return !done.empty(); }, TDuration::Seconds(30));
-        UNIT_ASSERT_VALUES_EQUAL(done.front()->Get()->Record.GetVersion(), 2);
         UNIT_ASSERT_VALUES_EQUAL(done.front()->Get()->Record.GroupsToRemoveSize(), 0);
         UNIT_ASSERT(pool.RemainingHistory.empty());
         reassign.Stop().Unblock();
@@ -20086,7 +20176,6 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT(done.empty());
         commits.Stop().Unblock();
         test.Runtime.WaitFor("shrink completed after tablet deletion committed", [&] { return !done.empty(); }, TDuration::Seconds(30));
-        UNIT_ASSERT_VALUES_EQUAL(done.front()->Get()->Record.GetVersion(), 1);
         UNIT_ASSERT_VALUES_EQUAL(done.front()->Get()->Record.GetGroupsToRemove(0), *pool.InactiveGroups.begin());
     }
 

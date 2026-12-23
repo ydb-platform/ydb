@@ -46,6 +46,7 @@ struct TEvPrivate {
         EvCheckNamedResourceEstimates,
         EvProcessPileDrains,
         EvApplyForcedReassign,
+        EvRetryShrinkConfirmation,
         EvEnd
     };
 
@@ -179,6 +180,11 @@ struct TEvPrivate {
         bool Success;
 
         TEvMoveDataComplete(const TString& poolName, ui64 revision, bool success) : PoolName(poolName), Revision(revision), Success(success) {}
+    };
+
+    struct TEvRetryShrinkConfirmation : TEventLocal<TEvRetryShrinkConfirmation, EvRetryShrinkConfirmation> {
+        ui64 Cookie;
+        explicit TEvRetryShrinkConfirmation(ui64 cookie) : Cookie(cookie) {}
     };
 
     struct TEvLogHangingRequests : TEventLocal<TEvLogHangingRequests, EvLogHangingRequests> {};

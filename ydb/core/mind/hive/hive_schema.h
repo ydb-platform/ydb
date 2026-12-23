@@ -357,15 +357,7 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<Id, StoragePool, Status>;
     };
 
-    struct ShrinkPoolVersion : Table<24> {
-        struct Pool : Column<1, NScheme::NTypeIds::Utf8> {};
-        struct Requested : Column<2, NScheme::NTypeIds::Uint64> {};
-        struct Applied : Column<3, NScheme::NTypeIds::Uint64> {};
-
-        using TKey = TableKey<Pool>;
-        using TColumns = TableColumns<Pool, Requested, Applied>;
-    };
-
+    // Table id 24 was used for shrink versions.
     using TTables = SchemaTables<
                                 State,
                                 Tablet,
@@ -384,8 +376,7 @@ struct Schema : NIceDb::Schema {
                                 TabletAvailabilityRestrictions,
                                 OperationsLog,
                                 BridgePile,
-                                Group,
-                                ShrinkPoolVersion
+                                Group
                                 >;
     using TSettings = SchemaSettings<
                                     ExecutorLogBatching<true>,

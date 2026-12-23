@@ -350,6 +350,8 @@ message TEvResponseHiveNodeStats {
 }
 
 message TEvRequestHiveStorageStats {
+    optional string ConfirmShrinkPool = 1;
+    repeated uint32 GroupsToConfirm = 2;
 }
 
 message THiveStorageGroupStats {
@@ -373,6 +375,9 @@ message THiveStoragePoolStats {
 
 message TEvResponseHiveStorageStats {
     repeated THiveStoragePoolStats Pools = 1;
+    // Absent on a peer that only supports the original stats request.
+    optional bool ShrinkReady = 2;
+    repeated uint32 ConfirmedGroups = 3;
 }
 
 message TTabletOwner {
@@ -698,5 +703,4 @@ message TEvShrinkStoragePoolReply {
 message TEvShrinkStoragePoolDone {
     optional string StoragePool = 1;
     repeated uint32 GroupsToRemove = 2;
-    optional uint64 Version = 3;
 }

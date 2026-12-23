@@ -430,6 +430,8 @@ protected:
     TNamedResourceRegistry NamedResourceRegistry; // configured from CurrentConfig
     size_t NextNamedResourceToCheck = 0; // round robin over named resources in balancer triggers
     std::unordered_map<TString, TStoragePoolInfo> StoragePools;
+    ui64 NextShrinkConfirmationCookie = 0;
+    THashMap<ui64, TString> ShrinkConfirmations;
     struct TStoragePoolRequest {
         TVector<TString> Pools;
         ui64 BackupPileRevision = 0;
@@ -731,6 +733,9 @@ protected:
     void Handle(TEvHive::TEvRequestHiveDomainStats::TPtr&);
     void Handle(TEvHive::TEvRequestHiveNodeStats::TPtr&);
     void Handle(TEvHive::TEvRequestHiveStorageStats::TPtr&);
+    void Handle(TEvHive::TEvResponseHiveStorageStats::TPtr& ev);
+    void Handle(TEvPrivate::TEvRetryShrinkConfirmation::TPtr& ev);
+    void RequestShrinkConfirmation(TStoragePoolInfo& pool);
     void Handle(TEvHive::TEvInvalidateStoragePools::TPtr&);
     void Handle(TEvHive::TEvReassignOnDecommitGroup::TPtr&);
     void Handle(TEvHive::TEvRequestTabletIdSequence::TPtr&);

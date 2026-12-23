@@ -2950,6 +2950,22 @@ void THive::Handle(TEvHive::TEvRequestHiveNodeStats::TPtr& ev) {
 void THive::Handle(TEvHive::TEvRequestHiveStorageStats::TPtr& ev) {
     THolder<TEvHive::TEvResponseHiveStorageStats> response = MakeHolder<TEvHive::TEvResponseHiveStorageStats>();
     auto& record = response->Record;
+    const auto& request = ev->Get()->Record;
+    if (request.HasConfirmShrinkPool()) {
+        auto* pool = FindStoragePool(request.GetConfirmShrinkPool());
+        record.SetShrinkReady(pool && pool->IsShrinkHistoryCommitted());
+        if (record.GetShrinkReady()) {
+            const auto& groups = request.GetGroupsToConfirm();
+            THashSet<ui32> requested(groups.begin(), groups.end());
+            for (auto group : pool->GroupsToRemove) {
+                if (requested.contains(group) && pool->InactiveGroups.contains(group)) {
+                    record.AddConfirmedGroups(group);
+                }
+            }
+        }
+        Send(ev->Sender, response.Release(), 0, ev->Cookie);
+        return;
+    }
     for (const auto& [name, pool] : StoragePools) {
         auto& pbPool = *record.AddPools();
         pbPool.SetName(name);
@@ -4450,6 +4466,8 @@ void THive::ProcessEvent(std::unique_ptr<IEventHandle> event) {
         hFunc(TEvHive::TEvRequestHiveDomainStats, Handle);
         hFunc(TEvHive::TEvRequestHiveNodeStats, Handle);
         hFunc(TEvHive::TEvRequestHiveStorageStats, Handle);
+        hFunc(TEvHive::TEvResponseHiveStorageStats, Handle);
+        hFunc(TEvPrivate::TEvRetryShrinkConfirmation, Handle);
         hFunc(TEvHive::TEvInvalidateStoragePools, Handle);
         hFunc(TEvHive::TEvReassignOnDecommitGroup, Handle);
         hFunc(TEvHive::TEvRequestTabletIdSequence, Handle);
@@ -4586,6 +4604,8 @@ STFUNC(THive::StateWork) {
         fFunc(TEvHive::TEvRequestHiveDomainStats::EventType, EnqueueIncomingEvent);
         fFunc(TEvHive::TEvRequestHiveNodeStats::EventType, EnqueueIncomingEvent);
         fFunc(TEvHive::TEvRequestHiveStorageStats::EventType, EnqueueIncomingEvent);
+        fFunc(TEvHive::TEvResponseHiveStorageStats::EventType, EnqueueIncomingEvent);
+        fFunc(TEvPrivate::TEvRetryShrinkConfirmation::EventType, EnqueueIncomingEvent);
         fFunc(TEvHive::TEvInvalidateStoragePools::EventType, EnqueueIncomingEvent);
         fFunc(TEvHive::TEvReassignOnDecommitGroup::EventType, EnqueueIncomingEvent);
         fFunc(TEvHive::TEvRequestTabletIdSequence::EventType, EnqueueIncomingEvent);
@@ -5109,13 +5129,16 @@ void THive::Handle(TEvHive::TEvShrinkStoragePool::TPtr& ev) {
             {"logPrefix", GetLogPrefix()});
         return;
     }
+    ShrinkConfirmations.erase(pool.ConfirmationCookie);
+    pool.ConfirmationCookie = 0;
+    pool.BeginShrink();
+    pool.ResumeShrinkOnRefresh = false;
+    pool.TenantGroupsToRemove.reset();
     if (AreWeRootHive()) {
         ShrinkPoolInitiator = ev->Sender;
         auto* domain = FindDomain(TSubDomainKey(record.GetSubDomain()));
         if (domain && domain->HiveId && domain->HiveId != TabletID()) {
-            pool.BeginShrink();
-            pool.ResumeShrinkOnRefresh = false;
-            pool.TenantGroupsToRemove.reset();
+            pool.ShrinkDomain = TSubDomainKey(record.GetSubDomain());
             pool.NeedShrinkFromTenant = true;
             Execute(CreateShrinkPool(std::move(ev), true));
             return;
@@ -5123,7 +5146,6 @@ void THive::Handle(TEvHive::TEvShrinkStoragePool::TPtr& ev) {
     }
 
     pool.NeedShrinkFromTenant = false;
-    pool.TenantGroupsToRemove.reset();
     if (pool.SetShrinkRequest(std::move(ev))) {
         THolder<NKikimrBlobStorage::TEvControllerSelectGroups::TGroupParameters> item = pool.BuildRefreshRequest();
         THolder<TEvBlobStorage::TEvControllerSelectGroups> request = MakeHolder<TEvBlobStorage::TEvControllerSelectGroups>();
@@ -5166,14 +5188,61 @@ void THive::Handle(TEvPrivate::TEvMoveDataComplete::TPtr& ev) {
 void THive::Handle(TEvHive::TEvShrinkStoragePoolDone::TPtr& ev) {
     const auto& record = ev->Get()->Record;
     auto& pool = GetStoragePool(record.GetStoragePool());
-    // Older tenant Hives omit Version from Done.
-    if (!pool.NeedShrinkFromTenant || (record.HasVersion() && record.GetVersion() != pool.ConsoleVersion)) {
+    if (!pool.NeedShrinkFromTenant) {
         return;
     }
     const auto& groups = record.GetGroupsToRemove();
+    // Keep the hint for old tenants. A supporting tenant confirms the committed plan.
     pool.TenantGroupsToRemove.emplace(groups.begin(), groups.end());
-    pool.NeedShrinkFromTenant = false;
-    CheckRemainingHistory(pool);
+    RequestShrinkConfirmation(pool);
+}
+
+void THive::RequestShrinkConfirmation(TStoragePoolInfo& pool) {
+    if (!pool.NeedShrinkFromTenant || !pool.ShrinkHistoryInitialized) {
+        return;
+    }
+    if (!pool.ConfirmationCookie) {
+        pool.ConfirmationCookie = ++NextShrinkConfirmationCookie;
+        ShrinkConfirmations.emplace(pool.ConfirmationCookie, pool.Name);
+        Schedule(TDuration::Seconds(30), new TEvPrivate::TEvRetryShrinkConfirmation(pool.ConfirmationCookie));
+    }
+    if (auto pipe = GetPipeToTenantHive(FindDomain(pool.ShrinkDomain))) {
+        auto request = std::make_unique<TEvHive::TEvRequestHiveStorageStats>();
+        request->Record.SetConfirmShrinkPool(pool.Name);
+        request->Record.MutableGroupsToConfirm()->Assign(pool.GroupsToRemove.begin(), pool.GroupsToRemove.end());
+        NTabletPipe::SendData(SelfId(), *pipe, request.release(), pool.ConfirmationCookie);
+    }
+}
+
+void THive::Handle(TEvPrivate::TEvRetryShrinkConfirmation::TPtr& ev) {
+    auto it = ShrinkConfirmations.find(ev->Get()->Cookie);
+    if (it != ShrinkConfirmations.end()) {
+        // Retry a lost notification or pipe response without invalidating a slow reply.
+        RequestShrinkConfirmation(GetStoragePool(it->second));
+        Schedule(TDuration::Seconds(30), new TEvPrivate::TEvRetryShrinkConfirmation(ev->Get()->Cookie));
+    }
+}
+
+void THive::Handle(TEvHive::TEvResponseHiveStorageStats::TPtr& ev) {
+    auto it = ShrinkConfirmations.find(ev->Cookie);
+    if (it == ShrinkConfirmations.end()) {
+        return;
+    }
+    auto& pool = GetStoragePool(it->second);
+    const auto& record = ev->Get()->Record;
+    if (record.HasShrinkReady()) {
+        if (!record.GetShrinkReady()) {
+            return; // A subsequent Done or the retry timer will check again.
+        }
+        const auto& groups = record.GetConfirmedGroups();
+        pool.TenantGroupsToRemove.emplace(groups.begin(), groups.end());
+    }
+    ShrinkConfirmations.erase(it);
+    pool.ConfirmationCookie = 0;
+    if (pool.TenantGroupsToRemove) {
+        pool.NeedShrinkFromTenant = false;
+        CheckRemainingHistory(pool);
+    }
 }
 
 void THive::Handle(TEvPrivate::TEvLogHangingRequests::TPtr&) {
@@ -5353,6 +5422,7 @@ void THive::StartShrinkPool(TStoragePoolInfo& pool) {
     pool.RemainingHistory.clear();
     const bool reassigning = ReassignInactiveGroups(pool);
     pool.ShrinkHistoryInitialized = true;
+    RequestShrinkConfirmation(pool);
     if (reassigning) {
         return;
     }
@@ -5482,11 +5552,7 @@ void THive::CheckRemainingHistory(TStoragePoolInfo& pool) {
 
 void THive::CheckRemainingHistory(TStoragePoolInfo& pool, TSideEffects& sideEffects) {
     UpdateCounterShrinkRemainingHistory();
-    if (pool.AppliedShrinkVersion != pool.ConsoleVersion || !pool.ShrinkHistoryInitialized ||
-            !pool.RemainingHistory.empty() || pool.NeedShrinkFromTenant || pool.ResumeShrinkOnRefresh ||
-            std::ranges::any_of(pool.PendingHistoryRemovals, [&](const auto& item) {
-                return pool.InactiveGroups.contains(item.first);
-            })) {
+    if (pool.NeedShrinkFromTenant || !pool.IsShrinkHistoryCommitted()) {
         YDB_LOG_DEBUG("ShrinkPool: history entries remaining",
             {"logPrefix", GetLogPrefix()},
             {"remainingHistoryCount", pool.RemainingHistory.size()});
@@ -5496,7 +5562,6 @@ void THive::CheckRemainingHistory(TStoragePoolInfo& pool, TSideEffects& sideEffe
         {"logPrefix", GetLogPrefix()});
     auto ev = std::make_unique<TEvHive::TEvShrinkStoragePoolDone>();
     ev->Record.SetStoragePool(pool.Name);
-    ev->Record.SetVersion(pool.AppliedShrinkVersion);
     for (auto group : pool.GroupsToRemove) {
         if (!pool.TenantGroupsToRemove || pool.TenantGroupsToRemove->contains(group)) {
             ev->Record.AddGroupsToRemove(group);

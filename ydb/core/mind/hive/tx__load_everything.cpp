@@ -94,8 +94,7 @@ public:
             auto operationsRowset = db.Table<Schema::OperationsLog>().Select();
             auto bridgePileRowset = db.Table<Schema::BridgePile>().Select();
             auto groupRowset = db.Table<Schema::Group>().Select();
-            auto shrinkVersions = db.Table<Schema::ShrinkPoolVersion>().Select();
-            if (!shrinkVersions.IsReady() || !tabletRowset.IsReady()
+            if (!tabletRowset.IsReady()
                     || !tabletChannelRowset.IsReady()
                     || !tabletChannelGenRowset.IsReady()
                     || !metrics.IsReady()
@@ -910,21 +909,6 @@ public:
         }
 
         {
-            auto versions = db.Table<Schema::ShrinkPoolVersion>().Select();
-            if (!versions.IsReady()) {
-                return false;
-            }
-            while (!versions.EndOfSet()) {
-                auto& pool = Self->GetStoragePool(versions.GetValue<Schema::ShrinkPoolVersion::Pool>());
-                pool.ConsoleVersion = versions.GetValueOrDefault<Schema::ShrinkPoolVersion::Requested>();
-                pool.AppliedShrinkVersion = versions.GetValueOrDefault<Schema::ShrinkPoolVersion::Applied>();
-                if (!versions.Next()) {
-                    return false;
-                }
-            }
-        }
-
-        {
             auto groupRowset = db.Table<Schema::Group>().Select();
             if (!groupRowset.IsReady()) {
                 return false;
@@ -1101,10 +1085,11 @@ public:
             Self->ScheduleUnlockTabletExecution(it->second, NKikimrHive::LOCK_LOST_REASON_HIVE_RESTART);
         }
 
-        for (const auto& [_, domainInfo] : Self->Domains) {
+        for (const auto& [domainKey, domainInfo] : Self->Domains) {
             for (const auto& pool : domainInfo.ShrinkingStoragePools) {
                 auto& poolInfo = Self->GetStoragePool(pool);
-                if (domainInfo.HiveId && Self->AreWeRootHive()) {
+                if (domainInfo.HiveId && domainInfo.HiveId != Self->TabletID() && Self->AreWeRootHive()) {
+                    poolInfo.ShrinkDomain = domainKey;
                     poolInfo.NeedShrinkFromTenant = true;
                 }
                 if (poolInfo.InactiveGroups.empty()) {

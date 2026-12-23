@@ -66,7 +66,16 @@ public:
             return true;
         }
         if (ForwardRequest) {
-            db.Table<Schema::ShrinkPoolVersion>().Key(StoragePool).Update<Schema::ShrinkPoolVersion::Requested>(Version);
+            // The previous plan must not resume after a reboot while a new reply is
+            // outstanding. The reply transaction marks the replacement resumable.
+            if (domainInfo) {
+                auto& pools = domainInfo->ShrinkingStoragePools;
+                auto it = std::ranges::find(pools, StoragePool);
+                if (it != pools.end()) {
+                    pools.erase(it);
+                    db.Table<Schema::SubDomain>().Key(SubDomain).Update<Schema::SubDomain::ShrinkingStoragePools>(domainInfo->ShrinkingPoolsString());
+                }
+            }
             return true;
         }
         if (storagePool == nullptr) {
@@ -137,10 +146,6 @@ public:
         reply->Record.SetVersion(Version);
         reply->Record.MutableSubDomain()->CopyFrom(SubDomain);
         SideEffects.Send(Source, reply.release(), 0, Cookie);
-        storagePool->AppliedShrinkVersion = Version;
-        db.Table<Schema::ShrinkPoolVersion>().Key(StoragePool).Update(
-            NIceDb::TUpdate<Schema::ShrinkPoolVersion::Requested>(Version),
-            NIceDb::TUpdate<Schema::ShrinkPoolVersion::Applied>(Version));
         ShrinkRevision = storagePool->BeginShrink();
         return true;
     }
@@ -212,10 +217,10 @@ public:
         if (domainInfo->AddShrinkingPool(poolName)) {
             db.Table<Schema::SubDomain>().Key(domainKey).Update<Schema::SubDomain::ShrinkingStoragePools>(domainInfo->ShrinkingPoolsString());
         }
-        storagePool.AppliedShrinkVersion = storagePool.ConsoleVersion;
-        db.Table<Schema::ShrinkPoolVersion>().Key(poolName).Update(
-            NIceDb::TUpdate<Schema::ShrinkPoolVersion::Requested>(storagePool.ConsoleVersion),
-            NIceDb::TUpdate<Schema::ShrinkPoolVersion::Applied>(storagePool.AppliedShrinkVersion));
+        Self->ShrinkConfirmations.erase(storagePool.ConfirmationCookie);
+        storagePool.ConfirmationCookie = 0;
+        storagePool.NeedShrinkFromTenant = true;
+        storagePool.ShrinkDomain = domainKey;
         ShrinkRevision = storagePool.BeginShrink();
         return true;
     }

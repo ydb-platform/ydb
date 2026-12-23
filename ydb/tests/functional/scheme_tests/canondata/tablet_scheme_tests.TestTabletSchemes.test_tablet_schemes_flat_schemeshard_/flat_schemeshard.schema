@@ -1625,6 +1625,11 @@
                 "ColumnId": 37,
                 "ColumnName": "SeparateStorageSpaceErrors",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 38,
+                "ColumnName": "DatabaseSettings",
+                "ColumnType": "String"
             }
         ],
         "ColumnsDropped": [],
@@ -1667,7 +1672,8 @@
                     34,
                     35,
                     36,
-                    37
+                    37,
+                    38
                 ],
                 "RoomID": 0,
                 "Codec": 0,

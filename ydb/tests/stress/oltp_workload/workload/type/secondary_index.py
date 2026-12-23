@@ -20,7 +20,7 @@ from typing import Optional
 import ydb
 from library.python import resource
 
-from ydb.tests.stress.common.common import _WORKER_SHUTDOWN_TIMEOUT, WorkloadBase
+from ydb.tests.stress.common.common import _WORKER_SHUTDOWN_TIMEOUT, WorkloadBase, drop_table_if_exists
 from ydb.tests.stress.oltp_workload.workload.type.secondary_index_schema import generate_table, schema_schedule
 
 logger = logging.getLogger(__name__)
@@ -145,7 +145,7 @@ class WorkloadSecondaryIndex(WorkloadBase):
             session = self.client.driver.table_client.session().create(settings=settings())
             try:
                 # Either CREATE or a previous DROP may have had an uncertain outcome.
-                session.execute_scheme(f"DROP TABLE IF EXISTS `{path}`", settings=settings())
+                drop_table_if_exists(path, lambda sql: session.execute_scheme(sql, settings=settings()))
             finally:
                 try:
                     session.delete(settings=settings())

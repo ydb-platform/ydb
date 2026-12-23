@@ -67,6 +67,12 @@ inline TString EncodeJavaSdkQueueTarget(TString path) {
     return path;
 }
 
+// Some SDKs collapse every "//" in the QueueUrl path.
+inline TString CollapseQueueUrlPath(TString path) {
+    SubstGlobal(path, "//", "/");
+    return path;
+}
+
 class THttpProxyTestMock : public NUnitTest::TBaseFixture {
 public:
     THttpProxyTestMock();

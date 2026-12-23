@@ -84,6 +84,20 @@ Authorization: AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/sqs/aw
         UNIT_ASSERT(plainSignature.GetCanonicalRequest().Contains("/documents/%252Fsecret\n"));
     }
 
+    // An SDK that collapses "//" before signing sends the path it has signed. The server restores
+    // the slash only to read the QueueUrl, the signature is checked for the path on the wire.
+    Y_UNIT_TEST(CollapsedQueueUrlSignature) {
+        const TString request = \
+R"__(POST /v1/5/Root/1/q/1/c HTTP/1.1
+Host:example.amazonaws.com
+X-Amz-Date:20150830T123600Z
+Authorization: AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/sqs/aws4_request, SignedHeaders=host;x-amz-date, Signature=5ccf318a93c5f15c4e72fbddfc74d363345e30e8d38698a4507363c91f8e128a)__";
+
+        TAwsRequestSignV4 signature(request);
+        UNIT_ASSERT(signature.GetCanonicalRequest().StartsWith("POST\n/v1/5/Root/1/q/1/c\n"));
+        UNIT_ASSERT_VALUES_EQUAL(signature.GetParsedSignature(), signature.CalcSignature(superSecretAmazonKey));
+    }
+
     Y_UNIT_TEST(TestParsesSqsServiceFromCredential) {
         const TString request = \
 R"__(POST / HTTP/1.1

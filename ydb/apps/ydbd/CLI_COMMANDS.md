@@ -21,7 +21,7 @@ Paths omit `ydbd`. An alias in parentheses replaces the last word; descendants i
 
 ## Top level
 
-The public root contains `server`, `client` and `tools`. Legacy commands still accept their original arguments and root connection options. Where a replacement exists, a warning on stderr points to it.
+The public root contains `server`, `client` and `tools`. Legacy commands still accept their original arguments and root connection options. A warning on stderr points to the replacement for each deprecated command or asks users to contact YDB support if there is no equivalent for their invocation. Hidden diagnostics that are not scheduled for removal do not warn.
 
 For `ydb` replacements below, use either `ydb [options] ...` or `ydbd client [options] ...`. The embedded client omits `version`, `update` and `config completion`. For `ydbd tools scheme execute`, specify the legacy connection options **after `execute`**.
 

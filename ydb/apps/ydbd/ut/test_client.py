@@ -140,17 +140,57 @@ def test_legacy_copy_hint_uses_parsed_sources(run_alias, sources, replacement):
     assert f"Use ./custom-ydb client {replacement} instead" in result.stderr
 
 
-def test_legacy_command_suggests_client_connection_help(run_alias):
+@pytest.fixture
+def run_legacy(run_alias):
     # Reserve the port without listening so no request can reach a database.
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         endpoint = f"grpc://127.0.0.1:{sock.getsockname()[1]}"
-        result = run_alias("-s", endpoint, "db", "schema", "ls", "/Root")
-    assert result.returncode != 0
-    assert result.stderr.startswith(
-        "Warning: Deprecated; will be removed. Use ./custom-ydb client scheme ls instead. "
-        "Connection options: ./custom-ydb client --help\n"
+
+        def run(*args):
+            result = run_alias("-s", endpoint, "-k", "private-token", *args)
+            assert result.returncode != 0
+            assert "private-token" not in result.stderr
+            assert result.stderr.count("Warning: Deprecated") == 1
+            return result.stderr.splitlines()[0]
+
+        yield run
+
+
+@pytest.mark.parametrize("args, replacement", [
+    (("db", "schema", "ls", "/Root"), "scheme ls"),
+    (("db", "schema", "acl", "add", "/Root/table", "+R:alice"), "scheme permissions grant"),
+    (("cms", "request", "restart", "service", "--user", "ops", "--host", "host-01", "--duration", "5", "storage"),
+     "admin cluster maintenance lock host --node-type storage"),
+])
+def test_legacy_command_suggests_client_connection_help(run_legacy, args, replacement):
+    hint = run_legacy(*args)
+    assert hint == (
+        f"Warning: Deprecated; will be removed. Use ./custom-ydb client {replacement} instead. "
+        "Connection options: ./custom-ydb client --help"
     )
+
+
+@pytest.mark.parametrize("args", [
+    ("cms", "request", "approve", "--user", "ops", "request-1"),
+    ("db", "schema", "desc", "72075186232623600/1225"),
+    ("db", "schema", "describe", "--tree", "/Root"),
+    ("db", "schema", "acl", "add", "--", "/Root/table", "-R:alice"),
+    ("db", "schema", "access", "remove", "/Root/table", "+R:alice:C"),
+    ("cms", "request", "replace", "device", "--user", "ops", "--host", "host-01", "--duration", "5",
+     "--evict-vdisks", "/dev/disk1"),
+    ("cms", "request", "restart", "host", "--user", "ops", "--duration", "5", "--tenant-policy", "none", "host-01"),
+])
+def test_legacy_command_without_equivalent_suggests_support(run_legacy, args):
+    assert run_legacy(*args) == (
+        "Warning: Deprecated; will be removed. If you still need this command, contact YDB support."
+    )
+
+
+def test_hidden_disk_diagnostics_are_not_deprecated(run_alias):
+    result = run_alias("admin", "bs", "disk", "metadata", "read", "missing-disk")
+    assert "missing-disk" in result.stderr + result.stdout
+    assert "Deprecated" not in result.stderr
 
 
 def test_client_help_uses_invoked_binary():

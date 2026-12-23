@@ -72,6 +72,7 @@ struct TLegacyReplacement {
 TLegacyReplacement FindLegacyReplacement(const TString& path, const TClientCommand::TConfig& config) {
     const auto& options = *config.ParseResult;
     static const THashMap<TStringBuf, TStringBuf> replacements{
+        {"run", "server"},
         {"config validate", "tools config validate"},
         {"whoami", "client discovery whoami"},
         {"discovery list", "client discovery list"},
@@ -94,6 +95,13 @@ TLegacyReplacement FindLegacyReplacement(const TString& path, const TClientComma
         {"admin tablet drain", "client admin node drain"},
     };
 
+    if (path == "db schema access add" || path == "db schema access remove") {
+        // Public permissions cannot express Deny or custom inheritance on a single ACE.
+        const auto args = options.GetFreeArgs();
+        if (args.size() != 2 || !args[1].StartsWith('+') || Count(args[1], ':') != 1) {
+            return {};
+        }
+    }
     if (path == "db schema describe") {
         const auto args = options.GetFreeArgs();
         if (args.empty() || !args.front().StartsWith('/') || options.Has("tree") || options.Has("protobuf") ||
@@ -145,7 +153,18 @@ TLegacyReplacement FindLegacyReplacement(const TString& path, const TClientComma
         return {TStringBuilder() << "tools " << path, {}};
     }
     // Old CMS request and permission identifiers are not MaintenanceService identifiers.
-    if (path == "cms request restart host" && !options.Has("evict-vdisks") && !options.Has("tenant-policy")) {
+    if (path == "cms request restart host" || path == "cms request restart service" || path == "cms request replace device") {
+        if (options.Has("evict-vdisks") || (options.Has("tenant-policy") && options.Get("tenant-policy") == "none")) {
+            return {};
+        }
+    }
+    if (path == "cms request restart service") {
+        const auto services = options.GetFreeArgs();
+        if (services.size() == 1 && services.front() == "storage") {
+            return {"client admin cluster maintenance lock host --node-type storage", {}};
+        }
+    }
+    if (path == "cms request restart host") {
         const auto targets = options.GetFreeArgs();
         const auto numeric = CountIf(targets, [](const TString& value) { return IsNumber(value); });
         if (numeric == 0) {
@@ -369,7 +388,7 @@ public:
         if (SelectedCommand && SelectedCommand->Hidden &&
             (SelectedCommand->Name == "admin" || SelectedCommand->Name == "db" ||
              SelectedCommand->Name == "cms" || SelectedCommand->Name == "discovery" ||
-             SelectedCommand->Name == "whoami" || SelectedCommand->Name == "config"))
+             SelectedCommand->Name == "whoami" || SelectedCommand->Name == "config" || SelectedCommand->Name == "run"))
         {
             // Canonical names fold aliases and replace IDs and paths with placeholders.
             TVector<TString> path;
@@ -378,7 +397,13 @@ public:
                 command = command->FindNextCommand(token);
                 path.push_back(command->Name);
             }
-            const auto replacement = FindLegacyReplacement(JoinSeq(" ", path), config);
+            const auto legacyPath = JoinSeq(" ", path);
+            // These internal diagnostics are intentionally hidden, not deprecated.
+            if (legacyPath.StartsWith("admin debug ") || legacyPath.StartsWith("admin blobstorage disk metadata ")) {
+                return;
+            }
+
+            const auto replacement = FindLegacyReplacement(legacyPath, config);
             if (replacement.Path) {
                 const auto* invocation = config.InitialArgV[0];
                 Cerr << "Warning: Deprecated; will be removed. Use " << invocation << " " << replacement.Path
@@ -387,6 +412,8 @@ public:
                     Cerr << " Connection options: " << invocation << " client --help";
                 }
                 Cerr << Endl;
+            } else {
+                Cerr << "Warning: Deprecated; will be removed. If you still need this command, contact YDB support." << Endl;
             }
         }
     }

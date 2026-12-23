@@ -226,6 +226,7 @@ void TController::Reset() {
     CompleteWorkerSets.clear();
     SchemaBarriers.clear();
     ChecksumStates.clear();
+    DeferredAlters.clear();
     DoneWaits.clear();
     WriteTxIdToCommitBackoff.clear();
     IndexBuilds.clear();
@@ -290,7 +291,7 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
     }
 
     const auto* wait = DoneWaits.FindPtr(replicationId);
-    if (!wait && replication->HasDeferredAlter()) {
+    if (!wait && DeferredAlters.contains(replicationId)) {
         return false;
     }
     if (CommittingTxId && !CommitRetryScheduled) {
@@ -306,7 +307,7 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
 
 bool TController::ShouldPauseTargetsUntilDone(const TReplication& replication) const {
     return replication.GetDesiredState() == TReplication::EState::Done
-        && replication.HasDeferredAlter()
+        && DeferredAlters.contains(replication.GetId())
         && !HasActiveSchemaBarrier(replication.GetId())
         && !IsSchemaSync(replication.GetConfig());
 }
@@ -325,7 +326,7 @@ void TController::PauseAlteringTargets(NIceDb::TNiceDb& db, const TReplication& 
 
 void TController::UpdateDoneWait(ui64 replicationId, NIceDb::TNiceDb& db, const TActorContext& ctx) {
     const auto replication = Find(replicationId);
-    if (!replication || !replication->HasDeferredAlter()
+    if (!replication || !DeferredAlters.contains(replicationId)
         || replication->GetDesiredState() != TReplication::EState::Done
         || !replication->GetConfig().GetConsistencySettings().HasGlobal()
         || HasWorkBeforeAlter(replicationId))
@@ -360,12 +361,11 @@ bool TController::CanProposeGlobalCommit(const TReplication& replication) const 
     }
 
     const auto* wait = DoneWaits.FindPtr(replication.GetId());
-    return replication.HasDeferredAlter() && (!wait || !wait->Expired);
+    return DeferredAlters.contains(replication.GetId()) && (!wait || !wait->Expired);
 }
 
 void TController::MaybeResumeDeferredAlter(ui64 replicationId, const TActorContext& ctx) {
-    const auto replication = Find(replicationId);
-    if (replication && replication->HasDeferredAlter() && !HasPendingAlter(replicationId)) {
+    if (DeferredAlters.contains(replicationId) && !HasPendingAlter(replicationId)) {
         ctx.Send(ctx.SelfID, new TEvPrivate::TEvResumeDeferredAlter(replicationId));
     }
 }

@@ -533,71 +533,6 @@ public:
         Issue = TruncatedIssue(issue);
     }
 
-    void SetDesiredState(EState state) {
-        if (state == EState::Done && DesiredState != state) {
-            // Even a deferred DONE retires source lookups immediately. A subsequent
-            // DROP may need fresh lookups before the deferred reset has run.
-            ++CredentialsRevision;
-        }
-        DesiredState = state;
-    }
-
-    std::optional<TString> ChangeStatus(EStatus status, std::initializer_list<EStatus> allowedFrom) {
-        if (Status == status) {
-            return std::nullopt;
-        }
-        if (std::find(allowedFrom.begin(), allowedFrom.end(), Status) == allowedFrom.end()) {
-            return TStringBuilder() << "Cannot change replication status from " << Status << " to " << status;
-        }
-        Status = status;
-        return std::nullopt;
-    }
-
-    EStatus DetermineStatus() const {
-        switch (State) {
-        case EState::Done:
-            return EStatus::Done;
-        case EState::Removing:
-            return EStatus::Removing;
-        case EState::Error:
-            return EStatus::Error;
-        case EState::Ready:
-        case EState::Paused:
-            break;
-        }
-
-        switch (DesiredState) {
-        case EState::Done:
-            return DeferredAlter ? EStatus::DoneInitiated : EStatus::Finishing;
-        case EState::Paused:
-            return State == EState::Paused ? EStatus::Paused : EStatus::PauseInitiated;
-        case EState::Ready:
-        case EState::Removing:
-        case EState::Error:
-            break;
-        }
-        return EStatus::Running;
-    }
-
-    std::optional<TString> RegisterFailure(const TString& issue) {
-        SetState(EState::Error, issue);
-        return ChangeStatus(EStatus::Error, {EStatus::Running, EStatus::PauseInitiated, EStatus::Paused,
-            EStatus::DoneInitiated, EStatus::Finishing});
-    }
-
-    bool CompleteAlter() {
-        if ((State != EState::Ready && State != EState::Paused) || !PendingAlterTargets.empty()) {
-            return false;
-        }
-        SetState(DesiredState);
-        if (Status == EStatus::PauseInitiated) {
-            Status = EStatus::Paused;
-        } else if (Status == EStatus::DoneInitiated || Status == EStatus::Finishing) {
-            Status = EStatus::Done;
-        }
-        return true;
-    }
-
     static void KeepResourceId(
             const NKikimrReplication::TReplicationConfig& oldConfig,
             NKikimrReplication::TReplicationConfig& newConfig)
@@ -674,7 +609,7 @@ public:
     }
 
     void ErrorState(TString issue) {
-        RegisterFailure(issue);
+        SetState(EState::Error, issue);
     }
 
     void MarkLateTarget(ui64 targetId) {
@@ -727,8 +662,6 @@ private:
     EState State = EState::Ready;
     TString Issue;
     EState DesiredState = EState::Ready;
-    bool DeferredAlter = false;
-    EStatus Status = EStatus::Running;
     ui64 NextTargetId = 1;
     THashMap<ui64, TTarget> Targets;
     THashMap<ui64, TVector<TTargetCdcTopic*>> CdcChildren;
@@ -770,9 +703,12 @@ private:
 
 }; // TImpl
 
-TReplication::TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config, const TString& database)
+TReplication::TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config, const TString& database, const TSavedState& state)
     : Impl(std::make_shared<TImpl>(id, pathId, config, database))
+    , Status(DetermineStatus(state))
 {
+    SetState(state.State, state.Issue);
+    SetDesiredState(state.DesiredState);
 }
 
 TReplication::TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config, TString&& database)
@@ -786,8 +722,8 @@ static auto ParseConfig(const TString& config) {
     return cfg;
 }
 
-TReplication::TReplication(ui64 id, const TPathId& pathId, const TString& config, const TString& database)
-    : Impl(std::make_shared<TImpl>(id, pathId, ParseConfig(config), database))
+TReplication::TReplication(ui64 id, const TPathId& pathId, const TString& config, const TString& database, const TSavedState& state)
+    : TReplication(id, pathId, ParseConfig(config), database, state)
 {
 }
 
@@ -841,6 +777,9 @@ bool IsTopicTarget(TReplication::ETargetKind kind) {
 
 void TReplication::Progress(const TActorContext& ctx) {
     Impl->Progress(ctx);
+    if (GetState() == EState::Error) {
+        RegisterError(GetIssue());
+    }
     if (Impl->ProgressCallback) {
         Impl->ProgressCallback();
     }
@@ -925,82 +864,8 @@ const TString& TReplication::GetDatabase() const {
     return Impl->Database;
 }
 
-void TReplication::Restore(EState state, EState desiredState, bool deferredAlter, const TString& issue) {
+void TReplication::SetState(EState state, TString issue) {
     Impl->SetState(state, issue);
-    Impl->SetDesiredState(desiredState);
-    Impl->DeferredAlter = deferredAlter;
-    Impl->Status = Impl->DetermineStatus();
-}
-
-std::optional<TString> TReplication::Pause() {
-    Impl->SetDesiredState(EState::Paused);
-    if (Impl->Status == EStatus::Paused) {
-        return std::nullopt;
-    }
-    return Impl->ChangeStatus(EStatus::PauseInitiated, {EStatus::Running});
-}
-
-std::optional<TString> TReplication::Resume() {
-    Impl->SetDesiredState(EState::Ready);
-    return Impl->ChangeStatus(EStatus::Running, {EStatus::PauseInitiated, EStatus::Paused});
-}
-
-std::optional<TString> TReplication::Finish() {
-    Impl->SetDesiredState(EState::Done);
-    if (Impl->Status == EStatus::DoneInitiated || Impl->Status == EStatus::Done) {
-        return std::nullopt;
-    }
-    return Impl->ChangeStatus(EStatus::Finishing, {EStatus::Running, EStatus::PauseInitiated, EStatus::Paused});
-}
-
-std::optional<TString> TReplication::RegisterFailure(const TString& issue) {
-    return Impl->RegisterFailure(issue);
-}
-
-std::optional<TString> TReplication::RecoverFromFailure() {
-    if (Impl->State == EState::Error) {
-        Impl->SetState(EState::Ready);
-    }
-    return Impl->ChangeStatus(EStatus::Running, {EStatus::Error});
-}
-
-std::optional<TString> TReplication::RecoverPausedFromFailure() {
-    if (Impl->State == EState::Error) {
-        Impl->SetState(EState::Paused);
-    }
-    return Impl->ChangeStatus(EStatus::Paused, {EStatus::Error});
-}
-
-void TReplication::Remove() {
-    Impl->DeferredAlter = false;
-    Impl->SetState(EState::Removing);
-    Impl->Status = EStatus::Removing;
-}
-
-void TReplication::DeferAlter() {
-    Impl->DeferredAlter = true;
-    if (Impl->Status == EStatus::Finishing) {
-        Impl->Status = EStatus::DoneInitiated;
-    }
-}
-
-void TReplication::ResumeDeferredAlter() {
-    Impl->DeferredAlter = false;
-    if (Impl->Status == EStatus::DoneInitiated) {
-        Impl->Status = EStatus::Finishing;
-    }
-}
-
-bool TReplication::CompleteAlter() {
-    return Impl->CompleteAlter();
-}
-
-TReplication::EStatus TReplication::GetStatus() const {
-    return Impl->Status;
-}
-
-bool TReplication::HasDeferredAlter() const {
-    return Impl->DeferredAlter;
 }
 
 TReplication::EState TReplication::GetState() const {
@@ -1013,6 +878,15 @@ const TString& TReplication::GetIssue() const {
 
 TReplication::EState TReplication::GetDesiredState() const {
     return Impl->DesiredState;
+}
+
+void TReplication::SetDesiredState(EState state) {
+    if (state == EState::Done && Impl->DesiredState != state) {
+        // Even a deferred DONE retires source lookups immediately. A subsequent
+        // DROP may need fresh lookups before the deferred reset has run.
+        ++Impl->CredentialsRevision;
+    }
+    Impl->DesiredState = state;
 }
 
 void TReplication::SetNextTargetId(ui64 value) {
@@ -1253,6 +1127,10 @@ void TReplication::AddPendingAlterTarget(ui64 id) {
 
 void TReplication::RemovePendingAlterTarget(ui64 id) {
     Impl->PendingAlterTargets.erase(id);
+}
+
+bool TReplication::CheckAlterDone() const {
+    return (Impl->State == EState::Ready || Impl->State == EState::Paused) && Impl->PendingAlterTargets.empty();
 }
 
 void TReplication::UpdateLag(ui64 targetId, std::optional<TDuration> lag) {

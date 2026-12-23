@@ -641,7 +641,7 @@ public:
             } else {
                 target->SetDstState(TReplication::EDstState::Error);
                 target->SetIssue(ResultEvent->Get()->Error);
-                Replication->RegisterFailure(ResultEvent->Get()->Error);
+                Replication->RegisterError(ResultEvent->Get()->Error);
                 db.Table<Schema::Targets>().Key(key.first, key.second).Update(
                     NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                     NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue())
@@ -665,7 +665,9 @@ public:
         if (Finished) {
             Self->IndexReadyActors.erase(std::make_pair(ResultEvent->Get()->ReplicationId, ResultEvent->Get()->TargetId));
             Replication->Progress(ctx);
-            Self->MaybeResumeDeferredAlter(Replication->GetId(), ctx);
+            if (Self->DeferredAlters.contains(Replication->GetId()) && !Self->HasPendingAlter(Replication->GetId())) {
+                ctx.Send(ctx.SelfID, new TEvPrivate::TEvResumeDeferredAlter(Replication->GetId()));
+            }
         }
     }
 };

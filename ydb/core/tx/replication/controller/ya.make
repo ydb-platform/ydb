@@ -53,6 +53,7 @@ SRCS(
     replica_checksum_table.cpp
     replica_checksum_table_proto.cpp
     replication.cpp
+    replication_status.cpp
     schema_sync.cpp
     schema_sync_reporter.cpp
     resource_id_resolver.cpp

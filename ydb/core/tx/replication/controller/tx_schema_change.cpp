@@ -384,8 +384,8 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         auto it = Self->SchemaBarriers.find(key);
         const bool canReplace = it != Self->SchemaBarriers.end() && CanReplaceBarrier(it->second, schema);
         const auto replication = Self->Find(key.first);
-        if ((canReplace || it == Self->SchemaBarriers.end())
-            && replication && replication->HasDeferredAlter() && replication->GetDesiredState() == TReplication::EState::Done
+        if ((canReplace || it == Self->SchemaBarriers.end()) && Self->DeferredAlters.contains(key.first)
+            && replication && replication->GetDesiredState() == TReplication::EState::Done
             && IsGlobalConsistency(*replication)
             && !Self->HasWorkBeforeAlter(key.first))
         {
@@ -1260,7 +1260,7 @@ public:
                 Failed = true;
                 target->SetDstState(TReplication::EDstState::Error);
                 target->SetIssue(TStringBuilder() << "Schema change error: " << Event->Get()->Error);
-                replication->RegisterFailure(
+                replication->RegisterError(
                     TStringBuilder() << "Error in target #" << target->GetId() << ": " << target->GetIssue());
                 db.Table<Schema::Replications>().Key(key.first).Update(
                     NIceDb::TUpdate<Schema::Replications::State>(replication->GetState()),

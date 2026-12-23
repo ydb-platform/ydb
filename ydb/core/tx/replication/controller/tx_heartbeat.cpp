@@ -289,8 +289,10 @@ public:
             Self->RunTxIndexBuild(ctx);
         }
 
-        for (const auto& [replicationId, _] : Self->Replications) {
-            Self->MaybeResumeDeferredAlter(replicationId, ctx);
+        for (const auto replicationId : Self->DeferredAlters) {
+            if (!Self->HasPendingAlter(replicationId)) {
+                ctx.Send(ctx.SelfID, new TEvPrivate::TEvResumeDeferredAlter(replicationId));
+            }
         }
 
         if (HadHeartbeats) {
@@ -420,8 +422,10 @@ public:
             Self->RunTxAssignTxId(ctx);
         }
 
-        for (const auto& [replicationId, _] : Self->Replications) {
-            Self->MaybeResumeDeferredAlter(replicationId, ctx);
+        for (const auto replicationId : Self->DeferredAlters) {
+            if (!Self->HasPendingAlter(replicationId)) {
+                ctx.Send(ctx.SelfID, new TEvPrivate::TEvResumeDeferredAlter(replicationId));
+            }
         }
     }
 

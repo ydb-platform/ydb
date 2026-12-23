@@ -420,8 +420,8 @@ private:
 
     // other
     template <typename T>
-    TReplication::TPtr Add(ui64 id, const TPathId& pathId, T&& config, const TString& database) {
-        auto replication = MakeIntrusive<TReplication>(id, pathId, std::forward<T>(config), database);
+    TReplication::TPtr Add(ui64 id, const TPathId& pathId, T&& config, const TString& database, const TReplication::TSavedState& state) {
+        auto replication = MakeIntrusive<TReplication>(id, pathId, std::forward<T>(config), database, state);
         {
             const auto res = Replications.emplace(id, replication);
             Y_VERIFY_S(res.second, "Duplication replication: " << id);
@@ -516,6 +516,7 @@ private:
     THashMap<TActorId, TChecksumQuery> ChecksumQueries;
     bool ChecksumTimerScheduled = false;
 
+    THashSet<ui64> DeferredAlters;
     THashMap<ui64, TDoneWait> DoneWaits;
     TControlWrapper DoneCommitTimeoutSeconds{30, 0, 86400};
     THashSet<TWorkerId> BootQueue;

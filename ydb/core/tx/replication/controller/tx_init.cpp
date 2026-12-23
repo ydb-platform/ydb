@@ -78,9 +78,8 @@ class TController::TTxInit: public TTxBase {
             const auto desiredState = rowset.GetValue<Schema::Replications::DesiredState>();
             const auto database = rowset.GetValue<Schema::Replications::Database>();
 
-            auto replication = Self->Add(rid, pathId, config, database);
-            replication->Restore(state, desiredState,
-                rowset.GetValueOrDefault<Schema::Replications::DeferredAlter>(false), issue);
+            auto replication = Self->Add(rid, pathId, config, database,
+                {.State = state, .DesiredState = desiredState, .Issue = issue});
             if (rowset.GetValueOrDefault<Schema::Replications::SourceOffsetMismatch>(false)) {
                 Self->ReplicationsWithSourceOffsetMismatch.insert(rid);
             }
@@ -90,6 +89,9 @@ class TController::TTxInit: public TTxBase {
                 rowset.GetValueOrDefault<Schema::Replications::CommittedTxId>(0));
             if (rowset.GetValueOrDefault<Schema::Replications::FirstCommitProposed>(true)) {
                 Self->ReplicationsWithProposedFirstCommit.insert(rid);
+            }
+            if (rowset.GetValueOrDefault<Schema::Replications::DeferredAlter>(false)) {
+                Self->DeferredAlters.insert(rid);
             }
 
             if (!rowset.Next()) {

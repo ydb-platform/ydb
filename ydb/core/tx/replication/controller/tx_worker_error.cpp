@@ -124,7 +124,7 @@ public:
                 return true;
             }
             NIceDb::TNiceDb db(txc.DB);
-            replication->RegisterFailure(TStringBuilder() << Error << " Worker " << WorkerId << ".");
+            replication->RegisterError(TStringBuilder() << Error << " Worker " << WorkerId << ".");
             Self->ReplicationsWithSourceOffsetMismatch.insert(WorkerId.ReplicationId());
             db.Table<Schema::Replications>().Key(WorkerId.ReplicationId()).Update(
                 NIceDb::TUpdate<Schema::Replications::State>(replication->GetState()),

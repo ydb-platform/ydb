@@ -399,7 +399,7 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
                 replication.GetDesiredState(), replication.IsCredentialsReady(), AvailabilityPeriod(replication.GetConfig()),
                 ReplicationsWithSourceOffsetMismatch.contains(id), Lag(replication.GetLag()), replication.GetTargets().size(),
                 replication.GetNextTargetId(), committed == CommittedVersions.end() ? "unknown" : ToString(committed->second),
-                replication.HasDeferredAlter(), replication.GetIssue());
+                DeferredAlters.contains(id), replication.GetIssue());
         }
     }
     {

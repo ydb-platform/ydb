@@ -81,12 +81,13 @@ public:
                 {"tid", tid});
 
             // A deferred schema-sync alter completes only through TTxResumeDeferredAlter.
-            const bool deferred = (IsSchemaSync(Replication->GetConfig()) && Replication->HasDeferredAlter())
+            const bool deferred = (IsSchemaSync(Replication->GetConfig()) && Self->DeferredAlters.contains(rid))
                 || Self->ShouldPauseTargetsUntilDone(*Replication);
-            if (!removing && !deferred && Replication->CompleteAlter()) {
+            if (!removing && !deferred && Replication->CheckAlterDone()) {
                 YDB_LOG_NOTICE_CTX(ctx, "Replication altered",
                     {"rid", rid},
                     {"state", Replication->GetDesiredState()});
+                Replication->RegisterTargetsAltered();
             }
         } else {
             target->SetDstState(TReplication::EDstState::Error);
@@ -107,9 +108,9 @@ public:
                 // Only this object fails: schema-sync rounds go on.
                 // This target may have been the last one a resume waited for.
                 if (Replication->GetState() != desired && desired == TReplication::EState::Ready
-                    && !Replication->HasDeferredAlter())
+                    && !Self->DeferredAlters.contains(rid) && Replication->CheckAlterDone())
                 {
-                    Replication->CompleteAlter();
+                    Replication->RegisterTargetsAltered();
                 }
             } else {
                 Self->SetReplicationError(*Replication, *target);

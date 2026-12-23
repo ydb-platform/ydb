@@ -70,7 +70,7 @@ public:
             }
         } else {
             const auto error = JoinSeq(", ", Ev->Get()->Failed);
-            Replication->RegisterFailure(TStringBuilder() << "Discovery error: " << error);
+            Replication->RegisterError(TStringBuilder() << "Discovery error: " << error);
 
             YDB_LOG_ERROR_CTX(ctx, "Discovery error",
                 {"rid", rid},

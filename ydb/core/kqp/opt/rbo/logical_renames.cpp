@@ -59,7 +59,7 @@ void TOpJoin::RenameUsedIUs(const TSubstitutions& substitutions) {
         filter = filter.ApplyRenames(substitutions);
     }
     // CBO's shuffle keys name join inputs too.
-    for (auto* shuffleBy : {&Props.LeftShuffleBy, &Props.RightShuffleBy}) {
+    for (auto* shuffleBy : {&LeftShuffleBy, &RightShuffleBy}) {
         if (*shuffleBy) {
             Substitute(**shuffleBy, substitutions);
         }

@@ -113,6 +113,10 @@ struct TRequestInfo {
     ui64 Order = 0;
     i32 Priority = 0;
     NKikimrCms::TPermissionRequest Request;
+    // The executor can defer a transaction. Do not refresh or approve before
+    // the task is registered, or re-store a request after its deletion.
+    enum class EState { Creating, Active, Removing };
+    EState State = EState::Active;
 };
 
 /**

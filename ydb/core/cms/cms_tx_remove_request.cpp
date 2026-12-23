@@ -15,6 +15,10 @@ public:
         , Response(resp)
         , Id(id)
     {
+        auto it = Self->State->ScheduledRequests.find(Id);
+        if (it != Self->State->ScheduledRequests.end()) {
+            it->second.State = TRequestInfo::EState::Removing;
+        }
     }
 
     TTxType GetTxType() const override { return TXTYPE_REMOVE_REQUEST; }

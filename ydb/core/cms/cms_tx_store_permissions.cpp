@@ -35,11 +35,15 @@ public:
             NIceDb::TUpdate<Schema::Param::NextRequestID>(NextRequestId)
         );
 
-        const auto &rec = Response->Get<TEvCms::TEvPermissionResponse>()->Record;
+        auto &rec = Response->Get<TEvCms::TEvPermissionResponse>()->Record;
 
         auto now = ctx.Now();
         if (MaintenanceTaskId) {
             Y_ABORT_UNLESS(Scheduled);
+            auto it = Self->State->ScheduledRequests.find(RequestId);
+            if (it != Self->State->ScheduledRequests.end() && it->second.State == TRequestInfo::EState::Creating) {
+                it->second.State = TRequestInfo::EState::Active;
+            }
 
             const ui32 maxInflightActions = Scheduled->Request.GetMaxPermissionCount();
 
@@ -70,6 +74,10 @@ public:
             db.Table<Schema::MaintenanceTasks>().Key(taskId).Update(
                 NIceDb::TUpdate<Schema::MaintenanceTasks::LastRefreshTime>(now.MicroSeconds())
             );
+        }
+
+        if (Scheduled && Scheduled->Request.GetEvictVDisks() && Self->State->MaintenanceRequests.contains(RequestId)) {
+            rec.SetMaintenanceLastRefreshTime(now.MicroSeconds());
         }
 
         for (const auto &permission : rec.GetPermissions()) {

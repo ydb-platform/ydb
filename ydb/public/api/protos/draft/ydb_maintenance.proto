@@ -141,6 +141,8 @@ message MaintenanceTaskOptions {
     // Evict VDisks from the selected host or node according to CMS policy before granting the lock.
     // Requires exactly one LockAction with a host or node_id scope and VDisk
     // eviction enabled in CMS Sentinel. The lock stays pending during eviction.
+    // Use only through upgraded gRPC endpoints. Older endpoints and CMS versions
+    // may ignore this option and grant an ordinary lock.
     bool evict_vdisks = 7;
 }
 

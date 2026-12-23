@@ -217,6 +217,11 @@ message TPermissionResponse {
   optional string      RequestId = 2;
   repeated TPermission Permissions = 3;
   optional uint64      Deadline = 4;
+  // Keep the predicted lock and its retry deadline from the same check,
+  // including dry runs where no request is stored.
+  optional TAction     PendingEviction = 5;
+  // Timestamp in microseconds persisted by this eviction create or refresh.
+  optional uint64      MaintenanceLastRefreshTime = 6;
 }
 
 message TManageRequestRequest {
@@ -575,6 +580,7 @@ message TVersionInfo {
     optional bool SupportWalleDrainData = 1;
     // Component health, configured slot inventory, and DDisk list filters/grouping.
     optional bool SupportDDiskDiagnostics = 2;
+    optional bool SupportMaintenanceEvictVDisks = 3;
 }
 
 message TGetConfigRequest {

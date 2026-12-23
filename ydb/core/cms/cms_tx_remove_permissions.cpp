@@ -22,6 +22,16 @@ public:
         , Ids(ids)
         , Expired(expired)
     {
+        for (const auto& id : Ids) {
+            auto permission = Self->State->Permissions.find(id);
+            if (permission == Self->State->Permissions.end()) {
+                continue;
+            }
+            auto it = Self->State->ScheduledRequests.find(permission->second.RequestId);
+            if (it != Self->State->ScheduledRequests.end() && it->second.Request.GetEvictVDisks()) {
+                it->second.State = TRequestInfo::EState::Removing;
+            }
+        }
     }
 
     TTxType GetTxType() const override { return TXTYPE_REMOVE_PERMISSIONS; }

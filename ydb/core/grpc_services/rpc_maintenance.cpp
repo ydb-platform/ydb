@@ -41,6 +41,13 @@ class TMaintenanceRPC: public TRpcRequestActor<TMaintenanceRPC<TEvRequest, TEvCm
         pipeConfig.RetryPolicy = {.RetryLimitCount = 10};
         CmsPipe = this->RegisterWithSameMailbox(NTabletPipe::CreateClient(this->SelfId(), MakeCmsID(), pipeConfig));
 
+        if constexpr (std::is_same_v<TEvCmsRequest, NCms::TEvCms::TEvCreateMaintenanceTaskRequest>) {
+            if (ev->Record.GetRequest().task_options().evict_vdisks()) {
+                // An older CMS would silently grant an ordinary lock.
+                PendingRequest = std::move(ev);
+                return;
+            }
+        }
         NTabletPipe::SendData(this->SelfId(), CmsPipe, ev.Release());
     }
 
@@ -63,7 +70,15 @@ class TMaintenanceRPC: public TRpcRequestActor<TMaintenanceRPC<TEvRequest, TEvCm
 
     void Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev) {
         if (ev->Get()->Status != NKikimrProto::OK) {
-            Unavailable();
+            return Unavailable();
+        }
+        if (PendingRequest) {
+            NKikimrCms::TVersionInfo version;
+            if (!version.ParseFromString(ev->Get()->VersionInfo) || !version.GetSupportMaintenanceEvictVDisks()) {
+                this->Reply(Ydb::StatusIds::UNSUPPORTED, "CMS does not support evict_vdisks");
+                return;
+            }
+            NTabletPipe::SendData(this->SelfId(), CmsPipe, PendingRequest.Release());
         }
     }
 
@@ -101,6 +116,7 @@ public:
 
 private:
     TActorId CmsPipe;
+    THolder<TEvCmsRequest> PendingRequest;
 };
 
 void DoListClusterNodes(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider& f) {

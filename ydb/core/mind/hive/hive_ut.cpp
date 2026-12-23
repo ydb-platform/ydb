@@ -11974,31 +11974,15 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                     return 0;
                 });
             }
-            for (TStringBuf sort : {
-                    "",
-                    "&sort=id",
-                    "&sort=weight",
-            }) {
-                for (TStringBuf filter : {
-                        "",
-                        "&wait=1",
-                        "&bad=1",
-                        "&wait=1&bad=1",
-                }) {
+            for (TStringBuf sort : {"", "&sort=id", "&sort=weight"}) {
+                for (TStringBuf filter : {"", "&wait=1", "&bad=1", "&wait=1&bad=1"}) {
                     const TString query = TStringBuilder() << sort << filter;
                     const auto all = rows(query);
                     UNIT_ASSERT_VALUES_EQUAL(all.size(), filter.Contains("wait") ? 10 : 9);
                     if (equalWeights) {
                         UNIT_ASSERT_VALUES_EQUAL(all, rows(TStringBuilder() << "&sort=id" << filter));
                     }
-                    for (ui64 limit : TVector<ui64>{
-                            0,
-                            1,
-                            3,
-                            9,
-                            100,
-                            Max<ui64>(),
-                    }) {
+                    for (ui64 limit : TVector<ui64>{0, 1, 3, 9, 100, Max<ui64>()}) {
                         auto expected = all;
                         if (limit != 0 && limit < expected.size()) {
                             expected.resize(limit);

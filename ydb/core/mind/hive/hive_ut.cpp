@@ -14679,6 +14679,472 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(moves.size(), 1);
     }
 
+    enum class EMoveDataResult {
+        Success,
+        GroupIdMismatch,
+        Dead,
+    };
+
+    void TestMonMoveDataResults(const std::vector<EMoveDataResult>& results, size_t maxInFlight = 1) {
+        class TMoveDataTestHive : public NHive::TTestHive {
+        public:
+            using TTestHive::TTestHive;
+
+            bool HasSubActors() const {
+                return !SubActors.empty();
+            }
+
+            void PostponeBalancer() {
+                ProcessTabletBalancerPostponed = true;
+            }
+
+            bool IsBalancerPostponed() const {
+                return ProcessTabletBalancerPostponed;
+            }
+
+            void AddPastGroup(ui64 tabletId) {
+                auto& history = Tablets.at(tabletId).TabletStorageInfo->Channels.front().History;
+                history.front().FromGeneration = std::max<ui32>(history.front().FromGeneration, 1);
+                history.insert(history.begin(), TTabletChannelInfo::THistoryEntry(0, 12345));
+            }
+        };
+
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 1);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        const TActorId sender = runtime.AllocateEdgeActor();
+        TMoveDataTestHive* hive = nullptr;
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [&](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                hive = new TMoveDataTestHive(info, tablet);
+                return hive;
+            });
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        for (size_t i = 0; i < results.size(); ++i) {
+            auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, i + 1, TTabletTypes::Dummy, BINDED_CHANNELS);
+            const ui64 tablet = SendCreateTestTablet(runtime, hiveTablet, owner, std::move(create), 0, true);
+            MakeSureTabletIsUp(runtime, tablet, 0);
+            hive->AddPastGroup(tablet);
+        }
+
+        // Hold each request and supply a deterministic result independently of tablet execution.
+        THashMap<TActorId, std::vector<std::pair<ui64, TActorId>>> connections;
+        auto connectionObserver = runtime.AddObserver<TEvTabletPipe::TEvClientConnected>([&](auto& ev) {
+            if (ev->Get()->Status == NKikimrProto::OK) {
+                connections[ev->GetRecipientRewrite()].emplace_back(ev->Get()->TabletId, ev->Get()->ClientId);
+            }
+        });
+        TBlockEvents<TEvTablet::TEvMoveData> moves(runtime);
+        runtime.SendToPipe(hiveTablet, sender,
+            new NMon::TEvRemoteHttpInfo(TStringBuilder() << "/app?page=MoveData&group=12345&wait=1&inflight=" << maxInFlight, HTTP_METHOD_POST),
+            0, GetPipeConfigWithRetries());
+        ui64 successes = 0;
+        THashSet<ui64> seen;
+        size_t responses = 0;
+        auto responseObserver = runtime.AddObserver<NMon::TEvRemoteJsonInfoRes>([&](auto&) { ++responses; });
+        for (size_t i = 0; i < results.size(); ++i) {
+            const auto result = results[i];
+            const size_t expectedRequests = std::min(i + maxInFlight, results.size());
+            runtime.WaitFor("next MoveData request", [&] { return moves.size() >= expectedRequests; });
+            UNIT_ASSERT_VALUES_EQUAL(moves.size(), expectedRequests);
+            UNIT_ASSERT_VALUES_EQUAL(responses, 0);
+            UNIT_ASSERT(hive->HasSubActors());
+            const TActorId actor = moves.front()->Sender;
+            const auto [tablet, client] = connections.at(actor).at(i);
+            UNIT_ASSERT(seen.insert(tablet).second);
+            if (i + 1 == results.size()) {
+                hive->PostponeBalancer();
+            }
+            if (result == EMoveDataResult::Dead) {
+                runtime.Send(new IEventHandle(actor, client, new TEvTabletPipe::TEvClientConnected(
+                    tablet, NKikimrProto::ERROR, client, TActorId(), true, true, 0)));
+            } else {
+                const bool success = result == EMoveDataResult::Success;
+                successes += success;
+                runtime.Send(new IEventHandle(actor, sender, new TEvTablet::TEvMoveDataResponse(tablet,
+                    success ? NKikimrTabletBase::TEvMoveDataResponse::Success
+                            : NKikimrTabletBase::TEvMoveDataResponse::ErrorGroupIdMismatch)));
+            }
+        }
+        const auto response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(sender);
+        const auto& json = response->Get()->Json;
+        NJson::TJsonValue reply;
+        UNIT_ASSERT_C(NJson::ReadJsonTree(json, &reply), json);
+        UNIT_ASSERT_VALUES_EQUAL(reply["success"].GetBoolean(), successes == results.size());
+        UNIT_ASSERT_VALUES_EQUAL(reply["total"].GetUInteger(), successes);
+        UNIT_ASSERT(!hive->HasSubActors());
+        UNIT_ASSERT(!hive->IsBalancerPostponed());
+    }
+
+    Y_UNIT_TEST(TestMonMoveDataAllFailed) {
+        TestMonMoveDataResults({EMoveDataResult::GroupIdMismatch, EMoveDataResult::GroupIdMismatch});
+    }
+
+    Y_UNIT_TEST(TestMonMoveDataFailureBeforeSuccess) {
+        TestMonMoveDataResults({EMoveDataResult::GroupIdMismatch, EMoveDataResult::Success});
+    }
+
+    Y_UNIT_TEST(TestMonMoveDataFailureAfterSuccess) {
+        TestMonMoveDataResults({EMoveDataResult::Success, EMoveDataResult::GroupIdMismatch});
+    }
+
+    Y_UNIT_TEST(TestMonMoveDataDeadBeforeSuccess) {
+        TestMonMoveDataResults({EMoveDataResult::Dead, EMoveDataResult::Success});
+    }
+
+    Y_UNIT_TEST(TestMonMoveDataAllSucceeded) {
+        TestMonMoveDataResults({EMoveDataResult::Success, EMoveDataResult::Success});
+    }
+
+    Y_UNIT_TEST(TestMonMoveDataFinalDeadClient) {
+        TestMonMoveDataResults({EMoveDataResult::Success, EMoveDataResult::Dead});
+    }
+
+    Y_UNIT_TEST(TestMonMoveDataOnlyDeadClient) {
+        TestMonMoveDataResults({EMoveDataResult::Dead});
+    }
+
+    Y_UNIT_TEST(TestMonMoveDataDeadClientWithOutstandingWork) {
+        TestMonMoveDataResults({EMoveDataResult::Dead, EMoveDataResult::Success, EMoveDataResult::Dead}, 2);
+    }
+
+    void TestMonOperationInterruption(bool moveData, bool cancel, ui64 completed, bool wait = true) {
+        class TOperationTestHive : public NHive::TTestHive {
+        public:
+            using TTestHive::TTestHive;
+
+            size_t SubactorCount() const { return SubActors.size(); }
+
+            void AddPastGroup(ui64 tabletId) {
+                auto& history = Tablets.at(tabletId).TabletStorageInfo->Channels.front().History;
+                history.front().FromGeneration = std::max<ui32>(history.front().FromGeneration, 1);
+                history.insert(history.begin(), TTabletChannelInfo::THistoryEntry(0, 12345));
+            }
+        };
+
+        class TReplySink : public TActor<TReplySink> {
+        public:
+            TReplySink() : TActor(&TReplySink::StateWork) {}
+
+            STFUNC(StateWork) {
+                Y_UNUSED(ev);
+            }
+        };
+
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 1);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        // A real actor ensures held replies always pass through runtime observers.
+        const TActorId sender = runtime.Register(new TReplySink());
+        const TActorId admin = runtime.AllocateEdgeActor();
+        TOperationTestHive* hive = nullptr;
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [&](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                hive = new TOperationTestHive(info, tablet);
+                return hive;
+            });
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        for (ui64 i = 1; i <= 2; ++i) {
+            auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, i, TTabletTypes::Dummy, BINDED_CHANNELS);
+            const ui64 tablet = SendCreateTestTablet(runtime, hiveTablet, owner, std::move(create), 0, true);
+            MakeSureTabletIsUp(runtime, tablet, 0);
+            hive->AddPastGroup(tablet);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(hive->SubactorCount(), 0);
+
+        TBlockEvents<TEvTablet::TEvMoveData> moves(runtime);
+        TBlockEvents<TEvHive::TEvReassignTablet> reassigns(runtime);
+        // Keep every reply for the exactly-once check, including nonwaiting HTTP replies.
+        TBlockEvents<NMon::TEvRemoteJsonInfoRes> responses(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == sender;
+        });
+        TBlockEvents<NMon::TEvRemoteBinaryInfoRes> httpResponses(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == sender;
+        });
+        const TString query = moveData ? TString("page=MoveData&group=12345") : TStringBuilder() << "page=ReassignTablet&tablet=all&type=" << ui32(TTabletTypes::Dummy);
+        THashMap<TActorId, std::vector<ui64>> connections;
+        auto connectionObserver = runtime.AddObserver<TEvTabletPipe::TEvClientConnected>([&](auto& ev) {
+            if (ev->Get()->Status == NKikimrProto::OK) {
+                connections[ev->GetRecipientRewrite()].push_back(ev->Get()->TabletId);
+            }
+        });
+        runtime.SendToPipe(hiveTablet, sender,
+            new NMon::TEvRemoteHttpInfo(TStringBuilder() << "/app?" << query << "&inflight=1&wait=" << wait, HTTP_METHOD_POST),
+            0, GetPipeConfigWithRetries());
+        TActorId actor;
+        ui64 tablet = 0;
+        auto waitForRequest = [&](size_t count) {
+            runtime.WaitFor("operation dispatch", [&] { return moveData ? moves.size() >= count : reassigns.size() >= count; });
+            if (moveData) {
+                actor = moves[count - 1]->Sender;
+                tablet = connections.at(actor).at(count - 1);
+            } else {
+                actor = reassigns[count - 1]->Sender;
+                tablet = reassigns[count - 1]->Get()->Record.GetTabletID();
+            }
+        };
+
+        auto complete = [&] {
+            if (moveData) {
+                runtime.Send(new IEventHandle(actor, sender, new TEvTablet::TEvMoveDataResponse(
+                    tablet, NKikimrTabletBase::TEvMoveDataResponse::Success)));
+            } else {
+                runtime.Send(new IEventHandle(actor, sender, new NHive::TEvPrivate::TEvRestartComplete({tablet, 0}, "OK")));
+            }
+        };
+        waitForRequest(1);
+        UNIT_ASSERT_VALUES_EQUAL(hive->SubactorCount(), 1);
+        if (!wait) {
+            runtime.WaitFor("nonwaiting reply", [&] { return responses.size() + httpResponses.size() == 1; });
+        }
+        for (ui64 i = 0; i < completed; ++i) {
+            complete();
+            waitForRequest(i + 2);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(responses.size() + httpResponses.size(), wait ? 0 : 1);
+        const auto subactorId = actor.LocalId();
+        if (cancel) {
+            runtime.SendToPipe(hiveTablet, admin, new NMon::TEvRemoteHttpInfo(
+                TStringBuilder() << "/app?page=Subactors&stop=" << subactorId, HTTP_METHOD_POST),
+                0, GetPipeConfigWithRetries());
+            runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(admin);
+        } else {
+            complete();
+        }
+        if (wait) {
+            runtime.WaitFor("terminal reply", [&] { return !responses.empty(); });
+            const auto& response = responses.front();
+            NJson::TJsonValue json;
+            UNIT_ASSERT_C(NJson::ReadJsonTree(response->Get()->Json, &json), response->Get()->Json);
+            UNIT_ASSERT_VALUES_EQUAL(json["total"].GetUInteger(), cancel ? completed : 2);
+            if (cancel) {
+                UNIT_ASSERT(json["cancelled"].GetBoolean());
+                UNIT_ASSERT(!json["success"].GetBoolean());
+                UNIT_ASSERT_VALUES_EQUAL(json["error"].GetString(), "Operation interrupted");
+            } else {
+                UNIT_ASSERT(!json.Has("cancelled"));
+                UNIT_ASSERT(!json.Has("error"));
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(hive->SubactorCount(), 0);
+        // A late completion and a repeated Stop must not send another reply.
+        complete();
+        runtime.SendToPipe(hiveTablet, admin, new NMon::TEvRemoteHttpInfo(
+            TStringBuilder() << "/app?page=Subactors&stop=" << subactorId, HTTP_METHOD_POST),
+            0, GetPipeConfigWithRetries());
+        runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(admin);
+        UNIT_ASSERT_VALUES_EQUAL(responses.size() + httpResponses.size(), 1);
+    }
+
+    Y_UNIT_TEST(TestMonMoveDataInterrupted) { TestMonOperationInterruption(true, true, 0); }
+    Y_UNIT_TEST(TestMonMoveDataInterruptedAfterProgress) { TestMonOperationInterruption(true, true, 1); }
+    Y_UNIT_TEST(TestMonReassignInterrupted) { TestMonOperationInterruption(false, true, 0); }
+    Y_UNIT_TEST(TestMonReassignInterruptedAfterProgress) { TestMonOperationInterruption(false, true, 1); }
+    Y_UNIT_TEST(TestMonMoveDataCompletedOnce) { TestMonOperationInterruption(true, false, 1); }
+    Y_UNIT_TEST(TestMonReassignCompletedOnce) { TestMonOperationInterruption(false, false, 1); }
+    Y_UNIT_TEST(TestMonMoveDataNoWaitInterrupted) { TestMonOperationInterruption(true, true, 0, false); }
+    Y_UNIT_TEST(TestMonReassignNoWaitInterrupted) { TestMonOperationInterruption(false, true, 0, false); }
+
+    Y_UNIT_TEST(TestMoveDataCountersAcrossActors) {
+        class TMoveDataCountersHive : public NHive::TTestHive {
+            std::function<void()> Action;
+
+            STATEFN(StateTestAction) {
+                if (ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType) {
+                    Action();
+                    Send(ev->Sender, new TEvents::TEvWakeup());
+                } else {
+                    NHive::THive::StateWork(ev);
+                }
+            }
+
+        public:
+            using TTestHive::TTestHive;
+
+            void Run(TTestActorRuntime& runtime, std::function<void()> action) {
+                Action = std::move(action);
+                Become(&TMoveDataCountersHive::StateTestAction);
+                const auto sender = runtime.AllocateEdgeActor();
+                runtime.Send(new IEventHandle(SelfId(), sender, new TEvents::TEvWakeup()));
+                runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(sender);
+                Action = {};
+            }
+
+            void Start(const std::vector<ui64>& tablets, ui32 maxInFlight, bool fastFail) {
+                StartMoveDataActor(tablets, {12345}, {}, maxInFlight, "counter test", nullptr, fastFail);
+            }
+
+            size_t ActorCount() const { return SubActors.size(); }
+
+            void CancelAll() {
+                auto actors = SubActors;
+                for (auto* actor : actors) {
+                    actor->Cleanup();
+                }
+            }
+
+            void Check(ui64 inFlight, ui64 queued, ui64 sent, ui64 answered, ui64 retried) {
+                UNIT_ASSERT_VALUES_EQUAL(TabletCounters->Simple()[NHive::COUNTER_SHRINK_MOVE_DATA_INFLIGHT].Get(), inFlight);
+                UNIT_ASSERT_VALUES_EQUAL(TabletCounters->Simple()[NHive::COUNTER_SHRINK_MOVE_DATA_QUEUED].Get(), queued);
+                UNIT_ASSERT_VALUES_EQUAL(TabletCounters->Cumulative()[NHive::COUNTER_SHRINK_MOVE_DATA_SENT].Get(), sent);
+                UNIT_ASSERT_VALUES_EQUAL(TabletCounters->Cumulative()[NHive::COUNTER_SHRINK_MOVE_DATA_ANSWERED].Get(), answered);
+                UNIT_ASSERT_VALUES_EQUAL(TabletCounters->Cumulative()[NHive::COUNTER_SHRINK_MOVE_DATA_RETRIED].Get(), retried);
+            }
+        };
+
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 1);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        const TActorId sender = runtime.AllocateEdgeActor();
+        TMoveDataCountersHive* hive = nullptr;
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [&](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                hive = new TMoveDataCountersHive(info, tablet);
+                return hive;
+            });
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        std::vector<ui64> tablets;
+        for (size_t i = 0; i < 3; ++i) {
+            auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, i + 1, TTabletTypes::Dummy, BINDED_CHANNELS);
+            const ui64 tablet = SendCreateTestTablet(runtime, hiveTablet, owner, std::move(create), 0, true);
+            MakeSureTabletIsUp(runtime, tablet, 0);
+            tablets.push_back(tablet);
+        }
+
+        THashMap<TActorId, size_t> closedClients;
+        auto closeObserver = runtime.AddObserver<TEvents::TEvPoisonPill>([&](auto& ev) {
+            ++closedClients[ev->GetRecipientRewrite()];
+        });
+        THashMap<TActorId, std::vector<std::pair<ui64, TActorId>>> connections;
+        auto connectionObserver = runtime.AddObserver<TEvTabletPipe::TEvClientConnected>([&](auto& ev) {
+            if (ev->Get()->Status == NKikimrProto::OK) {
+                connections[ev->GetRecipientRewrite()].emplace_back(ev->Get()->TabletId, ev->Get()->ClientId);
+            }
+        });
+        TBlockEvents<TEvTablet::TEvMoveData> moves(runtime);
+        const auto waitMoves = [&](size_t count) {
+            runtime.WaitFor("MoveData requests", [&] { return moves.size() >= count; });
+            UNIT_ASSERT_VALUES_EQUAL(moves.size(), count);
+        };
+        const auto answer = [&](TActorId actor, ui64 tablet) {
+            // Errors avoid unrelated tablet restarts while exercising the same reply accounting.
+            runtime.Send(new IEventHandle(actor, sender, new TEvTablet::TEvMoveDataResponse(tablet,
+                NKikimrTabletBase::TEvMoveDataResponse::ErrorGroupIdMismatch)));
+        };
+        const auto dead = [&](TActorId actor, std::pair<ui64, TActorId> connection) {
+            const auto [tablet, client] = connection;
+            runtime.Send(new IEventHandle(actor, client, new TEvTabletPipe::TEvClientConnected(
+                tablet, NKikimrProto::ERROR, client, TActorId(), true, true, 0)));
+        };
+        const auto flush = [&] {
+            // A round trip through Hive also dispatches the previously sent subactor events.
+            GetCounters(runtime, hiveTablet);
+        };
+
+        // Both normal/manual and fast-failing/shrink operations contribute their entire queue
+        // at creation, then remove each initial send before publishing the gauges.
+        hive->Run(runtime, [&] {
+            hive->Start(tablets, 1, false);
+            hive->Check(0, 3, 0, 0, 0);
+            hive->Start({tablets[0], tablets[1]}, 1, true);
+            hive->Check(0, 5, 0, 0, 0);
+        });
+        waitMoves(2);
+        hive->Check(2, 3, 2, 0, 0);
+        const auto manual = moves[0]->Sender;
+        const auto shrink = moves[1]->Sender;
+        const auto oldConnection = connections.at(manual).back();
+        runtime.Send(new IEventHandle(manual, oldConnection.second,
+            new TEvTabletPipe::TEvClientDestroyed(oldConnection.first, oldConnection.second, TActorId())));
+        waitMoves(3);
+        hive->Check(2, 3, 3, 0, 1);
+        dead(manual, oldConnection);
+        runtime.Send(new IEventHandle(manual, oldConnection.second,
+            new TEvTabletPipe::TEvClientDestroyed(oldConnection.first, oldConnection.second, TActorId())));
+        flush();
+        hive->Check(2, 3, 3, 0, 1);
+
+        answer(manual, tablets[0]);
+        waitMoves(4);
+        hive->Check(2, 2, 4, 1, 1);
+        dead(manual, connections.at(manual).back());
+        waitMoves(5);
+        hive->Check(2, 1, 5, 1, 1);
+        runtime.Send(new IEventHandle(shrink, sender, new TEvents::TEvPoisonPill()));
+        flush();
+        hive->Check(1, 0, 5, 1, 1);
+        UNIT_ASSERT_VALUES_EQUAL(closedClients.at(connections.at(shrink).back().second), 1);
+        answer(manual, tablets[2]);
+        flush();
+        hive->Check(0, 0, 5, 2, 1);
+
+        // Fast failure removes the failed actor's other requests and unsent queue only.
+        hive->Run(runtime, [&] {
+            hive->Start(tablets, 1, false);
+            hive->Start(tablets, 2, true);
+        });
+        waitMoves(8);
+        hive->Check(3, 3, 8, 2, 1);
+        const auto failing = moves[6]->Sender;
+        answer(failing, tablets[0]);
+        flush();
+        hive->Check(1, 2, 8, 3, 1);
+        for (const auto& [tablet, client] : connections.at(failing)) {
+            Y_UNUSED(tablet);
+            UNIT_ASSERT_VALUES_EQUAL(closedClients.at(client), 1);
+        }
+        hive->Run(runtime, [&] {
+            // Exercise the same synchronous cancellation used by the monitoring stop command.
+            hive->CancelAll();
+        });
+        hive->Check(0, 0, 8, 3, 1);
+
+        // Retrying shrink work must ignore a late dead event from the previous pipe.
+        hive->Run(runtime, [&] {
+            hive->Start(tablets, 1, true);
+            hive->Start({}, 1, false);
+        });
+        waitMoves(9);
+        const auto retrying = moves[8]->Sender;
+        const auto oldShrinkConnection = connections.at(retrying).back();
+        runtime.Send(new IEventHandle(retrying, oldShrinkConnection.second,
+            new TEvTabletPipe::TEvClientDestroyed(oldShrinkConnection.first, oldShrinkConnection.second, TActorId())));
+        waitMoves(10);
+        hive->Check(1, 2, 10, 3, 2);
+        dead(retrying, oldShrinkConnection);
+        flush();
+        hive->Check(1, 2, 10, 3, 2);
+        dead(retrying, connections.at(retrying).back());
+        flush();
+        hive->Check(0, 0, 10, 3, 2);
+
+        // A dead last tablet has no replacement send to refresh the gauges.
+        hive->Run(runtime, [&] { hive->Start({tablets[0]}, 1, false); });
+        waitMoves(11);
+        const auto lastDead = moves[10]->Sender;
+        hive->Check(1, 0, 11, 3, 2);
+        dead(lastDead, connections.at(lastDead).back());
+        flush();
+        hive->Check(0, 0, 11, 3, 2);
+        UNIT_ASSERT_VALUES_EQUAL(hive->ActorCount(), 0);
+        hive->Run(runtime, [&] { hive->CancelAll(); });
+        hive->Check(0, 0, 11, 3, 2);
+
+        // Cancellation in the creating event runs before the actor's Bootstrap event.
+        hive->Run(runtime, [&] {
+            hive->Start(tablets, 1, false);
+            hive->Check(0, 3, 11, 3, 2);
+            hive->CancelAll();
+            hive->Check(0, 0, 11, 3, 2);
+        });
+        flush();
+        UNIT_ASSERT_VALUES_EQUAL(moves.size(), 11);
+        hive->Check(0, 0, 11, 3, 2);
+    }
+
     Y_UNIT_TEST(TestMonResourcesIncludesFollowers) {
         class TResourcesHive : public NHive::TTestHive {
         public:

@@ -341,18 +341,19 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 };
                 // An excluded parent's type can still determine whether its
                 // children are independent objects or private index tables.
-                const bool possibleIndex = !excluded && marker.Table && replacedTables.contains(TString(grandparent))
-                    && NKikimr::NTableIndex::IsPersistentImplTable(name);
+                const bool possibleIndex = marker.Table && replacedTables.contains(TString(grandparent))
+                    && NKikimr::NTableIndex::IsPersistentImplTable(name) && (!excluded || hasSelectedChildren());
                 const bool classify = (!excluded && (!marker.Scheme || root || possibleIndex))
                     || (marker.Scheme && marker.Metadata && hasSelectedChildren());
                 const bool directory = marker.Metadata && classify && s3Client->IsDirectoryBackup(key + "/metadata.json");
                 if (directory && marker.Table) {
                     replacedTables.insert(key);
                 } else if (!directory && marker.Scheme) {
-                    leaves.insert(key);
                     if (possibleIndex && isStaleIndex(key, parent, grandparent)) {
                         continue;
                     }
+                    // A stale index cannot own descendants in a newer backup.
+                    leaves.insert(key);
                 }
                 if (excluded || (!directory && !marker.Scheme)) {
                     continue;

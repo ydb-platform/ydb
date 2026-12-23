@@ -570,9 +570,11 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         run();
 
         PutS3TableExport("archive/orders/new/indexImplTable");
+        PutS3TableExport("archive/orders/old/indexImplTable/data/live");
         PutS3Object(prefix + "SchemaMapping/mapping.json", R"({"exportedObjects":{
             "orders":{"exportPrefix":"orders"},
             "orders/old":{"exportPrefix":"orders/old"},
+            "live":{"exportPrefix":"orders/old/indexImplTable/data/live"},
             "orders/new/indexImplTable":{"exportPrefix":"orders//new/indexImplTable"}
         }})");
         Service<TImportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(endpoint)
@@ -581,7 +583,8 @@ Y_UNIT_TEST_SUITE(ImportTest) {
             .ExpectDisableVirtualAddressing(true)
             .ExpectItem("archive/orders", "/test_database/restored/orders")
             .ExpectItem("archive/orders/new/indexImplTable", "/test_database/restored/orders/new/indexImplTable")
-            .ExpectItem("archive/orders/old", "/test_database/restored/orders/old");
+            .ExpectItem("archive/orders/old", "/test_database/restored/orders/old")
+            .ExpectItem("archive/orders/old/indexImplTable/data/live", "/test_database/restored/orders/old/indexImplTable/data/live");
         run();
     }
 

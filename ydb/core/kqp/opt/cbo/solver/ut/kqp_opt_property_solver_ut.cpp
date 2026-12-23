@@ -31,8 +31,8 @@ struct TProvider : TBaseProviderContext {
             (algo == EJoinAlgoType::MapJoin ? MapSurcharge * right.Nrows : 0.);
     }
 
-    bool IsJoinApplicable(const TJoinPlan&, const TJoinPlan&, const TVector<TJoinColumn>&,
-                          const TVector<TJoinColumn>&, EJoinAlgoType algo, EJoinKind) override {
+    bool IsJoinApplicable(const TJoinPlan&, const TJoinPlan&, const TJoinKeyList&,
+                          const TJoinKeyList&, EJoinAlgoType algo, EJoinKind) override {
         return algo == EJoinAlgoType::GraceJoin || algo == EJoinAlgoType::MapJoin;
     }
 };
@@ -82,7 +82,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             size_t Remaining[32]{};
             bool Contains(TSet s) const { return Sets.contains(s.to_ullong()); }
             void CheckTimeout() {}
-            void Join(TSet l, TSet r, const TGraph::TEdge&) {
+            void Join(TSet l, TSet r) {
                 UNIT_ASSERT(Contains(l) && Contains(r));
                 const ui64 a = l.to_ullong(), b = r.to_ullong();
                 UNIT_ASSERT_VALUES_EQUAL(Remaining[a], 0);
@@ -121,7 +121,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             size_t Cuts = 0;
             bool Contains(const TWideSet& set) const { return Sets.contains(set); }
             void CheckTimeout() {}
-            void Join(const TWideSet& left, const TWideSet& right, const TWideGraph::TEdge&) {
+            void Join(const TWideSet& left, const TWideSet& right) {
                 UNIT_ASSERT(Contains(left) && Contains(right));
                 Sets.insert(left | right);
                 ++Cuts;
@@ -260,8 +260,8 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
 
     Y_UNIT_TEST(CostAllPredicatesAndReuseAnyCrossingKey) {
         struct TGraceProvider : TProvider {
-            bool IsJoinApplicable(const TJoinPlan& l, const TJoinPlan& r, const TVector<TJoinColumn>& lhs,
-                                  const TVector<TJoinColumn>& rhs, EJoinAlgoType algo, EJoinKind) override {
+            bool IsJoinApplicable(const TJoinPlan& l, const TJoinPlan& r, const TJoinKeyList& lhs,
+                                  const TJoinKeyList& rhs, EJoinAlgoType algo, EJoinKind) override {
                 const bool root = l->Kind == JoinNodeType || r->Kind == JoinNodeType;
                 UNIT_ASSERT_VALUES_EQUAL(lhs.size(), root ? 2 : 1);
                 UNIT_ASSERT_VALUES_EQUAL(rhs.size(), lhs.size());
@@ -316,11 +316,10 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         graph.AddEdge(composite);
         const TJoinCut cut(graph, ab, c);
         UNIT_ASSERT_VALUES_EQUAL(cut.Edges.size(), 4);
-        TJoinKeyBuffer buffer;
-        const auto conditions = buffer.Collect(cut);
+        const TJoinKeys conditions(cut);
         UNIT_ASSERT_VALUES_EQUAL(conditions.Left.size(), 3);
-        UNIT_ASSERT(!conditions.Left.front().EqualNulls && conditions.Left[1].EqualNulls);
-        UNIT_ASSERT_VALUES_EQUAL(conditions.Right.back().AttributeName, "y");
+        UNIT_ASSERT(!conditions.Left[0].EqualNulls && conditions.Left[1].EqualNulls);
+        UNIT_ASSERT_VALUES_EQUAL(conditions.Right[2].AttributeName, "y");
     }
 
     Y_UNIT_TEST(MandatoryOperatorWinsOverResidualEquality) {
@@ -393,6 +392,37 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             UNIT_ASSERT_VALUES_EQUAL(hinted->LeftArg->Stats.Nrows, 6);
             UNIT_ASSERT_VALUES_EQUAL(hinted->LeftArg->Stats.ByteSize, 240);
         }
+    }
+
+    Y_UNIT_TEST(ParallelPredicatesAcrossBitmapWords) {
+        TGraph graph;
+        const TSet a(1), b(2), c(4);
+        for (auto name : {"a", "b", "c"}) {
+            graph.AddNode(std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, 10)));
+        }
+        graph.AddEdge({a, b, InnerJoin, false, false, false, {{"a", "id"}}, {{"b", "id"}}});
+        for (size_t i = 0; i < 80; ++i) {
+            graph.AddEdge({c, a | b, InnerJoin, false, false, false, {{"c", ToString(i)}}, {{"a", ToString(i)}}});
+        }
+
+        struct TCheck : TProvider {
+            bool IsJoinApplicable(const TJoinPlan& l, const TJoinPlan&, const TJoinKeyList& left,
+                                  const TJoinKeyList& right, EJoinAlgoType algo, EJoinKind) override {
+                if (l->Labels().front() == "c") {
+                    UNIT_ASSERT_VALUES_EQUAL(left.size(), 80);
+                    UNIT_ASSERT_VALUES_EQUAL(right[79].AttributeName, "79");
+                    UNIT_ASSERT_VALUES_EQUAL(right[31].RelName, "a");
+                } else {
+                    UNIT_ASSERT_VALUES_EQUAL(left.size(), 1);
+                }
+                return algo == EJoinAlgoType::MapJoin;
+            }
+        } provider;
+        const auto plan = TPropertyJoinSolver(graph, provider, Timeout).Solve();
+        UNIT_ASSERT_VALUES_EQUAL(Order(plan), "(c,(a,b))");
+        auto tree = ConvertFromInternal(plan, false, nullptr);
+        AddMissingConditions(graph, tree);
+        UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.size(), 80);
     }
 
     Y_UNIT_TEST(RejectUnplaceableCutBeforeChoosingCheapestPlan) {

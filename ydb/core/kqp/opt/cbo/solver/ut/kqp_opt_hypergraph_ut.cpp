@@ -42,8 +42,8 @@ struct TTestContext : public TBaseProviderContext {
     bool IsJoinApplicable(
         const std::shared_ptr<IBaseOptimizerNode>& ,
         const std::shared_ptr<IBaseOptimizerNode>& ,
-        const TVector<TJoinColumn>& ,
-        const TVector<TJoinColumn>& ,
+        const TJoinKeyList& ,
+        const TJoinKeyList& ,
         EJoinAlgoType ,
         EJoinKind
     ) override {

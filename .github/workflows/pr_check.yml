@@ -518,13 +518,16 @@ jobs:
     if: >-
       github.event_name == 'push'
       && vars.CHECKS_SWITCH != ''
-      && fromJSON(vars.CHECKS_SWITCH).postcommit_relwithdebinfo == true
+      && (fromJSON(vars.CHECKS_SWITCH).postcommit_relwithdebinfo == true
+          || fromJSON(vars.CHECKS_SWITCH).postcommit_asan == true)
     strategy:
       fail-fast: false
       matrix:
         include:
           - build_preset: relwithdebinfo
             switch_key: postcommit_relwithdebinfo
+          - build_preset: release-asan
+            switch_key: postcommit_asan
     runs-on: [ self-hosted, auto-provisioned, "${{ format('build-preset-{0}', matrix.build_preset) }}", postcommit ]
     name: Postcommit · Build and test ${{ matrix.build_preset }}
     steps:

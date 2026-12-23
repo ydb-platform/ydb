@@ -18,10 +18,6 @@
 
 namespace NKikimr::NColumnShard {
 
-TMoveDataCoordinator& TMoveDataCoordinator::Get(TColumnShard& shard) {
-    return *shard.MoveDataCoordinator;
-}
-
 void TMoveDataCoordinator::OnChangesFinished(const NOlap::TColumnEngineChanges& changes, const TActorContext& ctx) {
     const auto* ttl = dynamic_cast<const NOlap::TTTLColumnEngineChanges*>(&changes);
     const auto* cleanup = dynamic_cast<const NOlap::TCleanupPortionsColumnEngineChanges*>(&changes);
@@ -29,25 +25,28 @@ void TMoveDataCoordinator::OnChangesFinished(const NOlap::TColumnEngineChanges& 
         return;
     }
 
-    YDB_LOG_VERIFY(State->Phase == EPhase::ProcessingPortions);
+    YDB_LOG_ENSURE(State->Phase == EPhase::ProcessingPortions);
     if (FinishIfYellowStop(ctx)) {
         return;
     }
     if (ttl) {
         const bool ownRewrite = State->InFlightRewrites.erase(ttl->GetTaskIdentifier());
-        if (!ttl->IsAborted()) {
+        if (ttl->IsAborted()) {
+            if (ownRewrite) {
+                for (const auto& portion : ttl->GetPortionsToAccess()) {
+                    State->Portions.OnRewriteAborted(portion->GetPortionId());
+                }
+            }
+        } else {
             for (const auto& [address, _] : ttl->GetPortionsToRemove().GetPortions()) {
                 State->Portions.OnPortionRetired(address.GetPortionId());
             }
-        } else if (ownRewrite) {
-            for (const auto& portion : ttl->GetPortionsToAccess()) {
-                State->Portions.OnRewriteAborted(portion->GetPortionId());
-            }
         }
-        if (ownRewrite) {
+
+        if (ownRewrite && State->InFlightRewrites.empty()) {
             TryStartPortionRewrites();
         }
-    } else if (!cleanup->IsAborted()) {
+    } else if (cleanup && !cleanup->IsAborted()) {
         for (const auto& portion : cleanup->GetPortionsToDrop()) {
             State->Portions.OnPortionErased(portion->GetPortionId());
         }
@@ -56,7 +55,8 @@ void TMoveDataCoordinator::OnChangesFinished(const NOlap::TColumnEngineChanges& 
 }
 
 void TMoveDataCoordinator::TryTransitFromProcessingPortions(const TActorContext& ctx) {
-    YDB_LOG_VERIFY(State->Phase == EPhase::ProcessingPortions);
+    YDB_LOG_ENSURE(State->Phase == EPhase::ProcessingPortions);
+    Self->Counters.GetCSCounters().SetMoveDataPortionsWaitingForCommit(State->Portions.GetWaitingForCommitCount());
     if (State->ScanActor || !State->InFlightRewrites.empty() || !State->Portions.Empty()) {
         ReportProgress();
         return;
@@ -69,8 +69,12 @@ void TMoveDataCoordinator::TransitToWaitingForGC(const TActorContext& ctx) {
     if (!State->Request.Groups.empty()) {
         CollectPendingBlobDeletes();
         // A running task has already extracted its deletes from the manager.
-        if (!State->PendingBlobDeletes.empty() || Self->GetStoragesManager()->GetDefaultOperator()->IsGCInProgress()) {
+        const auto storage = Self->GetStoragesManager()->GetDefaultOperator();
+        if (!State->PendingBlobDeletes.empty() || storage->IsGCInProgress()) {
             State->Phase = EPhase::WaitingForGC;
+            storage->SetOnGCTaskFinished([this] {
+                OnGCFinishedOnComplete(Self->ActorContext());
+            });
             ReportProgress();
             return;
         }
@@ -87,15 +91,14 @@ void TMoveDataCoordinator::CollectPendingBlobDeletes() {
     }
 }
 
-void TMoveDataCoordinator::OnGCTaskFinished(const TActorContext& ctx) {
-    if (!State || State->Phase != EPhase::WaitingForGC) {
-        return;
-    }
+void TMoveDataCoordinator::OnGCFinishedOnComplete(const TActorContext& ctx) {
+    YDB_LOG_ENSURE(State && State->Phase == EPhase::WaitingForGC);
     const auto storage = Self->GetStoragesManager()->GetDefaultOperator();
     EraseNodesIf(State->PendingBlobDeletes, [&](const auto& blob) {
         return !storage->HasPendingDelete(blob);
     });
     if (State->PendingBlobDeletes.empty()) {
+        storage->SetOnGCTaskFinished({});
         TransitToWaitingForLocalDbVacuum(ctx);
     }
 }
@@ -138,7 +141,14 @@ void TMoveDataCoordinator::UnsubscribeFromChanges() {
 }
 
 void TMoveDataCoordinator::Stop(const TActorContext& ctx) {
-    if (!State || State->Phase != EPhase::ProcessingPortions) {
+    if (!State) {
+        return;
+    }
+    if (State->Phase == EPhase::WaitingForGC) {
+        Self->GetStoragesManager()->GetDefaultOperator()->SetOnGCTaskFinished({});
+        return;
+    }
+    if (State->Phase != EPhase::ProcessingPortions) {
         return;
     }
     UnsubscribeFromChanges();
@@ -156,8 +166,12 @@ void TMoveDataCoordinator::StartScan(const TActorContext& ctx) {
 
     // A prepared write enters the main index on commit or abort.
     index.SetOnPortionAdded([this](ui64 portionId) {
-        if (!FinishIfYellowStop(Self->ActorContext())) {
-            State->Portions.OnPortionAdded(portionId);
+        if (FinishIfYellowStop(Self->ActorContext())) {
+            return;
+        }
+        auto& portions = State->Portions;
+        if (portions.OnPortionAdded(portionId)) {
+            Self->Counters.GetCSCounters().SetMoveDataPortionsWaitingForCommit(portions.GetWaitingForCommitCount());
         }
     });
     std::vector<TMoveDataScanPortion> portions;
@@ -193,11 +207,13 @@ void TMoveDataCoordinator::OnBatch(TEvMoveData::TEvBatch::TPtr& ev, const TActor
             State->Portions.Add(portion, granule->HasInsertedPortion(item.PortionId));
         }
     }
-    Self->Counters.GetCSCounters().OnMoveDataPortionsWithoutMatchingGroups(batch.NoMatchedGroups);
+    Self->Counters.GetCSCounters().OnMoveDataUnmatchedPortions(batch.NoMatchedGroups);
     if (batch.Finished) {
         State->ScanActor = {};
     }
-    TryStartPortionRewrites();
+    if (State->InFlightRewrites.empty()) {
+        TryStartPortionRewrites();
+    }
     TryTransitFromProcessingPortions(ctx);
 }
 
@@ -205,7 +221,10 @@ void TMoveDataCoordinator::OnShardWakeup() {
     if (!State || State->Phase != EPhase::ProcessingPortions) {
         return;
     }
-    if (!State->ScanActor && State->Portions.OnlyRewriteCandidatesRemain()) {
+    if (State->ScanActor || !State->InFlightRewrites.empty()) {
+        return;
+    }
+    if (State->Portions.OnlyRewriteCandidatesRemain()) {
         TryStartPortionRewrites();
     }
 }
@@ -223,13 +242,18 @@ void TMoveDataCoordinator::OnLocalDbVacuumCompleted(const TActorContext& ctx) {
 }
 
 void TMoveDataCoordinator::TransitToWaitingForLocalDbVacuum(const TActorContext& ctx) {
+    const bool finishingGC = State->Phase == EPhase::WaitingForGC;
     State->Phase = EPhase::WaitingForLocalDbVacuum;
-    if (State->LocalDbVacuumCompleted) {
-        // The GC action marks itself finished after this callback returns.
-        ctx.Send(Self->SelfId(), new TEvMoveData::TEvCheckLocalDbVacuumCompletion());
-    } else {
+    if (!State->LocalDbVacuumCompleted) {
         ReportProgress();
+        return;
     }
+    // A queued request must not observe the completing GC action as still in progress.
+    if (finishingGC && !Requests.empty()) {
+        ctx.Send(Self->SelfId(), new TEvMoveData::TEvCheckLocalDbVacuumCompletion());
+        return;
+    }
+    OnCheckLocalDbVacuumCompletion(ctx);
 }
 
 void TMoveDataCoordinator::OnCheckLocalDbVacuumCompletion(const TActorContext& ctx) {
@@ -237,26 +261,25 @@ void TMoveDataCoordinator::OnCheckLocalDbVacuumCompletion(const TActorContext& c
     YDB_LOG_ENSURE(State->Phase == EPhase::WaitingForLocalDbVacuum);
     Self->Counters.GetCSCounters().OnMoveDataCompletionChecked();
     YDB_LOG_INFO("MoveData gate passed", {"tabletId", Self->TabletID()});
+
     ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse::Success, ctx);
 }
 
 void TMoveDataCoordinator::ReportProgress() {
-    Self->Counters.GetCSCounters().OnMoveDataCompletionChecked();
+    const auto& counters = Self->Counters.GetCSCounters();
+    counters.OnMoveDataCompletionChecked();
     switch (State->Phase) {
         case EPhase::Started:
-            YDB_LOG_VERIFY(false);
+            YDB_LOG_ENSURE(false);
             break;
         case EPhase::WaitingForGC:
             YDB_LOG_DEBUG("MoveData gate waits for GC", {"tabletId", Self->TabletID()});
             break;
         case EPhase::WaitingForLocalDbVacuum:
-            Self->Counters.GetCSCounters().OnMoveDataGateBlockedByVacuum();
+            counters.OnMoveDataWaitingForLocalDbVacuum();
             break;
         case EPhase::ProcessingPortions:
-            Self->Counters.GetCSCounters().OnMoveDataGateBlockedByPortions();
-            if (const auto count = State->Portions.GetWaitingForCommitCount()) {
-                YDB_LOG_INFO("MoveData gate waits for write resolution", {"tabletId", Self->TabletID()}, {"writesAwaitingResolution", count});
-            }
+            counters.OnMoveDataProcessingPortions();
             break;
     }
 }
@@ -278,8 +301,7 @@ void TMoveDataCoordinator::ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse
 }
 
 void TMoveDataCoordinator::TryStartPortionRewrites() {
-    if (!State->InFlightRewrites.empty() ||
-        !NYDBTest::TControllers::GetColumnShardController()->IsBackgroundEnabled(NYDBTest::ICSController::EBackground::MoveData)) {
+    if (!NYDBTest::TControllers::GetColumnShardController()->IsBackgroundEnabled(NYDBTest::ICSController::EBackground::MoveData)) {
         return;
     }
     auto& index = Self->MutableIndexAs<NOlap::TColumnEngineForLogs>();
@@ -294,7 +316,7 @@ void TMoveDataCoordinator::TryStartPortionRewrites() {
         return;
     }
     for (const auto& task : rewrites) {
-        YDB_LOG_VERIFY(State->InFlightRewrites.insert(task->GetTaskIdentifier()).second);
+        YDB_LOG_ENSURE(State->InFlightRewrites.insert(task->GetTaskIdentifier()).second);
         for (const auto& portion : task->GetPortionsToAccess()) {
             State->Portions.OnRewriteStarted(portion->GetPortionId());
         }

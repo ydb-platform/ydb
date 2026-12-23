@@ -54,6 +54,7 @@ private:
 
     void TransitToWaitingForGC(const TActorContext& ctx);
     void CollectPendingBlobDeletes();
+    void OnGCFinishedOnComplete(const TActorContext& ctx);
     void ReportProgress();
     void ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse::EStatus status, const TActorContext& ctx);
     void UnsubscribeFromChanges();
@@ -69,12 +70,9 @@ public:
     {
     }
 
-    static TMoveDataCoordinator& Get(TColumnShard& shard);
-
     void AcceptRequest(const TActorId& sender, THashSet<ui32> requested, const TActorContext& ctx);
     void OnAllPortionsLoaded(const TActorContext& ctx);
     void Stop(const TActorContext& ctx);
-    void OnGCTaskFinished(const TActorContext& ctx);
     void OnShardWakeup();
     void OnLocalDbVacuumCompleted(const TActorContext& ctx);
     void OnCheckLocalDbVacuumCompletion(const TActorContext& ctx);

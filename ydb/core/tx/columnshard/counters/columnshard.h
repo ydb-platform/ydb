@@ -103,12 +103,13 @@ private:
 
     // Aggregation clients, not gauges: tablets share one module_id=CS subgroup, Set() would race.
     std::shared_ptr<TValueAggregationClient> MoveDataActive;
+    std::shared_ptr<TValueAggregationClient> MoveDataPortionsWaitingForCommit;
     NMonitoring::TDynamicCounters::TCounterPtr MoveDataFinishedCount;
-    // The denominator for every GateBlocked counter below.
-    NMonitoring::TDynamicCounters::TCounterPtr MoveDataCompletionCheckedCount;
-    NMonitoring::TDynamicCounters::TCounterPtr MoveDataGateBlockedByVacuumCount;
-    NMonitoring::TDynamicCounters::TCounterPtr MoveDataGateBlockedByPortionsCount;
-    NMonitoring::TDynamicCounters::TCounterPtr MoveDataPortionsWithoutMatchingGroupsCount;
+    // The phase counters below count completion checks, not requests.
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataCompletionChecks;
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataWaitingForLocalDbVacuumChecks;
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataProcessingPortionsChecks;
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataUnmatchedPortionsCount;
 
     NMonitoring::TDynamicCounters::TCounterPtr OverloadMetadataBytes;
     NMonitoring::TDynamicCounters::TCounterPtr OverloadMetadataCount;
@@ -190,23 +191,27 @@ public:
     }
 
     void OnMoveDataCompletionChecked() const {
-        MoveDataCompletionCheckedCount->Add(1);
+        MoveDataCompletionChecks->Add(1);
     }
 
-    void OnMoveDataGateBlockedByVacuum() const {
-        MoveDataGateBlockedByVacuumCount->Add(1);
+    void OnMoveDataWaitingForLocalDbVacuum() const {
+        MoveDataWaitingForLocalDbVacuumChecks->Add(1);
     }
 
-    // A portion left the queues because none of its blobs resolved into a target group.
-    void OnMoveDataPortionsWithoutMatchingGroups(const ui64 count) const {
-        MoveDataPortionsWithoutMatchingGroupsCount->Add(count);
+    void OnMoveDataUnmatchedPortions(const ui64 count) const {
+        MoveDataUnmatchedPortionsCount->Add(count);
     }
 
-    void OnMoveDataGateBlockedByPortions() const {
-        MoveDataGateBlockedByPortionsCount->Add(1);
+    void OnMoveDataProcessingPortions() const {
+        MoveDataProcessingPortionsChecks->Add(1);
+    }
+
+    void SetMoveDataPortionsWaitingForCommit(ui64 count) const {
+        MoveDataPortionsWaitingForCommit->SetValue(count);
     }
 
     void OnMoveDataFinished() const {
+        SetMoveDataPortionsWaitingForCommit(0);
         MoveDataFinishedCount->Add(1);
         MoveDataActive->SetValue(0);
     }

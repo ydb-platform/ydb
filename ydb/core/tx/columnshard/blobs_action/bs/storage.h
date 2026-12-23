@@ -43,6 +43,10 @@ public:
         return Manager->HasToDelete(blobId, tabletId);
     }
 
+    void SetOnGCTaskFinished(TGCTaskFinishedCallback callback) override {
+        Manager->SetOnGCTaskFinished(std::move(callback));
+    }
+
     virtual bool HasPendingDelete(const TUnifiedBlobId& blobId) const override {
         return Manager->HasPendingDelete(blobId);
     }

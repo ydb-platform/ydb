@@ -32,11 +32,12 @@ TCSCounters::TCSCounters()
     IndexMetadataLimitBytes = TBase::GetValue("IndexMetadata/Limit/Bytes");
 
     MoveDataActive = TBase::GetValueAutoAggregationsClient("MoveData/Active");
+    MoveDataPortionsWaitingForCommit = TBase::GetValueAutoAggregationsClient("MoveData/Portions/WaitingForCommit");
     MoveDataFinishedCount = TBase::GetDeriviative("MoveData/Finished/Count");
-    MoveDataCompletionCheckedCount = TBase::GetDeriviative("MoveData/Gate/Checked/Count");
-    MoveDataGateBlockedByVacuumCount = TBase::GetDeriviative("MoveData/GateBlocked/Vacuum/Count");
-    MoveDataGateBlockedByPortionsCount = TBase::GetDeriviative("MoveData/GateBlocked/Portions/Count");
-    MoveDataPortionsWithoutMatchingGroupsCount = TBase::GetDeriviative("MoveData/Portions/Rejected/Count");
+    MoveDataCompletionChecks = TBase::GetDeriviative("MoveData/Gate/Checked/Count");
+    MoveDataWaitingForLocalDbVacuumChecks = TBase::GetDeriviative("MoveData/GateBlocked/Vacuum/Count");
+    MoveDataProcessingPortionsChecks = TBase::GetDeriviative("MoveData/GateBlocked/Portions/Count");
+    MoveDataUnmatchedPortionsCount = TBase::GetDeriviative("MoveData/Portions/Rejected/Count");
 
     OverloadMetadataBytes = TBase::GetDeriviative("Overload/Metadata/Bytes");
     OverloadMetadataCount = TBase::GetDeriviative("Overload/Metadata/Count");

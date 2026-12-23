@@ -146,7 +146,7 @@ public:
     }
 
     void SendFill(THolder<TUpload> request) {
-        Runtime.SendToPipe(Shards.front(), Uploader, request.Release(), 0, GetPipeConfigWithRetries());
+        Runtime.SendToPipe(Shards.front(), FillReplyTo, request.Release(), 0, GetPipeConfigWithRetries());
     }
 
     void SendFill(std::initializer_list<ui32> keys, ui32 value) {
@@ -154,7 +154,7 @@ public:
     }
 
     void WaitFill(NKikimrTxDataShard::TError::EKind expected = NKikimrTxDataShard::TError::OK) {
-        const auto result = Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvUploadRowsResponse>(Uploader);
+        const auto result = Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvUploadRowsResponse>(FillReplyTo);
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), ui32(expected), result->Get()->Record.DebugString());
     }
 
@@ -210,10 +210,10 @@ public:
     }
 
 private:
-    const TActorId Uploader = Runtime.AllocateEdgeActor();
+    const TActorId FillReplyTo = Runtime.AllocateEdgeActor();
 };
 
-void CheckFillWaitsForVolatileWrite(bool commit) {
+void CheckFillWaitsForVolatileWrite(bool commit, const TFillIfUnsetTest::TRows& expectedRows) {
     TFillIfUnsetTest test(2);
     test.InsertKeys({1, 2, 3});
     const auto& shard = test.FirstShard();
@@ -251,12 +251,9 @@ void CheckFillWaitsForVolatileWrite(bool commit) {
 
     if (commit) {
         test.WaitVolatileWrite();
-        test.WaitFill();
-        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}});
-    } else {
-        test.WaitFill();
-        test.ExpectRows({{1, 100}, {2, 100}, {3, 100}});
     }
+    test.WaitFill();
+    test.ExpectRows(expectedRows);
 }
 
 } // namespace
@@ -319,11 +316,11 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
     }
 
     Y_UNIT_TEST(PreservesWritesAfterVolatileCommit) {
-        CheckFillWaitsForVolatileWrite(true);
+        CheckFillWaitsForVolatileWrite(/*commit=*/true, {{1, 11}, {2, std::nullopt}, {3, 100}});
     }
 
     Y_UNIT_TEST(FillsUnsetCellsAfterVolatileAbort) {
-        CheckFillWaitsForVolatileWrite(false);
+        CheckFillWaitsForVolatileWrite(/*commit=*/false, {{1, 100}, {2, 100}, {3, 100}});
     }
 
     Y_UNIT_TEST(PreservesSnapshotsBeforeAndAfterFill) {

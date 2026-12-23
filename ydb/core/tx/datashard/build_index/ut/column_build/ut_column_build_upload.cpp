@@ -26,12 +26,12 @@ public:
             rows->emplace_back(TSerializedCellVec({TCell::Make(key)}), cells);
         }
 
-        return Runtime.Register(NTxProxy::CreateUploadColumnBuild(Uploader, "/Root", "/Root/Table", std::move(types), std::move(rows),
+        return Runtime.Register(NTxProxy::CreateUploadColumnBuild(UploadReplyTo, "/Root", "/Root/Table", std::move(types), std::move(rows),
             NTxProxy::TColumnBuildTarget{BuildId, ValueColumn, sourceTabletId}));
     }
 
     TEvTxUserProxy::TEvUploadRowsResponse::TPtr WaitUploadActorResponse() {
-        return Runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvUploadRowsResponse>(Uploader);
+        return Runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvUploadRowsResponse>(UploadReplyTo);
     }
 
     void CheckUploadAfterSourceSplit() {
@@ -75,7 +75,7 @@ public:
         });
 
         StartFillWithUploadActor(keys, value);
-        const auto result = Runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvUploadRowsResponse>(Uploader);
+        const auto result = WaitUploadActorResponse();
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, Ydb::StatusIds::SUCCESS, result->Get()->Issues.ToString());
         UNIT_ASSERT(sentFill);
     }
@@ -97,7 +97,8 @@ public:
             const auto& record = upload->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.RowsSize(), 1);
             const TSerializedCellVec key(record.GetRows(0).GetKeyColumns());
-            const auto tablet = Shards.at(key.GetCells()[0].AsValue<ui32>() == secondKey ? 1 : 0);
+            const auto keyValue = key.GetCells()[0].AsValue<ui32>();
+            const auto tablet = Shards.at(keyValue == secondKey ? 1 : 0);
             const auto seqNo = record.GetOverloadSubscribe();
             UNIT_ASSERT_VALUES_EQUAL(seqNo, 1u);
             const auto shardActor = upload->GetRecipientRewrite();
@@ -115,7 +116,7 @@ public:
             UNIT_ASSERT_VALUES_EQUAL(upload->Get()->Record.GetOverloadSubscribe(), 2u);
         }
         uploads.Stop().Unblock();
-        const auto result = Runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvUploadRowsResponse>(Uploader);
+        const auto result = WaitUploadActorResponse();
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, Ydb::StatusIds::SUCCESS, result->Get()->Issues.ToString());
     }
 
@@ -149,7 +150,7 @@ public:
     }
 
 private:
-    const TActorId Uploader = Runtime.AllocateEdgeActor();
+    const TActorId UploadReplyTo = Runtime.AllocateEdgeActor();
 };
 
 } // namespace

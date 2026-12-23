@@ -72,12 +72,9 @@ public:
         Write(TWrite::TOperation::OPERATION_UPSERT, {KeyColumn, ValueColumn}, EncodeRows(rows));
     }
 
-    TActorId ResolveFirstShard() {
-        return ResolveTablet(Runtime, Shards.front());
-    }
-
     NDataShard::TDataShard& FirstShard() {
-        auto* shard = dynamic_cast<NDataShard::TDataShard*>(Runtime.FindActor(ResolveFirstShard()));
+        const auto actorId = ResolveTablet(Runtime, Shards.front());
+        auto* shard = dynamic_cast<NDataShard::TDataShard*>(Runtime.FindActor(actorId));
         UNIT_ASSERT(shard);
         return *shard;
     }
@@ -133,8 +130,9 @@ public:
 
         TRows actual;
         for (const auto& row : rows) {
-            UNIT_ASSERT(row.GetStruct(0).HasOptional());
-            const auto key = row.GetStruct(0).GetOptional().GetUint32();
+            const auto& keyCell = row.GetStruct(0);
+            UNIT_ASSERT(keyCell.HasOptional());
+            const auto key = keyCell.GetOptional().GetUint32();
             const auto& value = row.GetStruct(1);
             actual[key] = value.HasOptional() ? std::optional(value.GetOptional().GetUint32()) : std::nullopt;
         }

@@ -43,7 +43,7 @@ class YdbClient:
 
     def drop_table(self, path_to_table):
         if self.use_query_service:
-            self.query(f"DROP TABLE `{path_to_table}`", True)
+            self.query(f"DROP TABLE IF EXISTS `{path_to_table}`", True)
         else:
             self.session_pool.retry_operation_sync(lambda session: session.drop_table(path_to_table))
 

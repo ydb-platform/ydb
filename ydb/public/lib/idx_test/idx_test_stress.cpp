@@ -2,6 +2,7 @@
 #include "idx_test_common.h"
 
 #include <ydb/public/lib/yson_value/ydb_yson_value.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/query/client.h>
 
 #include <util/generic/algorithm.h>
@@ -47,17 +48,42 @@ TString DescribeTransaction(ui64 seed, const NStress::TTransaction& tx, size_t e
     return out;
 }
 
+enum class EIndexState {
+    Missing,
+    Building,
+    Ready,
+};
+
+EIndexState GetIndexState(const TString& table, const NTable::TTableDescription& description,
+        const NTable::TIndexDescription& expected) {
+    // The SDK description retains the definition but only the proto exposes the build state.
+    for (const auto& index : TProtoAccessor::GetProto(description).indexes()) {
+        if (index.name() != expected.GetIndexName()) {
+            continue;
+        }
+        if (index.status() == Ydb::Table::TableIndexDescription::STATUS_BUILDING) {
+            return EIndexState::Building;
+        }
+        Y_ENSURE(index.status() == Ydb::Table::TableIndexDescription::STATUS_READY,
+            "Unexpected status " << static_cast<int>(index.status()) << " for index " << index.name() << " on " << table);
+        const auto actual = TProtoAccessor::FromProto(index);
+        Y_ENSURE(actual == expected, "Index definition mismatch on " << table
+            << ": expected " << expected.ToString() << ", got " << actual.ToString());
+        return EIndexState::Ready;
+    }
+    return EIndexState::Missing;
+}
+
 std::shared_ptr<const NStress::TGenerator> MakeGenerator(const TString& table, NTable::TTableClient& tables,
-        const TStressSettings& settings, const std::string& builtIndex = {}) {
+        const TStressSettings& settings, const NTable::TIndexDescription* builtIndex = nullptr) {
     // Ordinary DescribeTable hides DEFAULT and GENERATED expressions. The
     // replication request type makes this read fail on either kind of expression
     // without imposing the dump request's restrictions on data tiering.
     auto description = DescribeTable(table, tables, NTable::TDescribeTableSettings().RequestType("replication"));
     Y_ENSURE(description, "No description for " << table);
-    if (!builtIndex.empty()) {
-        Y_ENSURE(AnyOf(description->GetIndexDescriptions(), [&](const auto& index) {
-            return index.GetIndexName() == builtIndex;
-        }), "Missing index after successful build: " << builtIndex);
+    if (builtIndex) {
+        Y_ENSURE(GetIndexState(table, *description, *builtIndex) == EIndexState::Ready,
+            "Index " << builtIndex->GetIndexName() << " on " << table << " missing or not ready after successful build");
     }
     return std::make_shared<NStress::TGenerator>(table, *description, settings);
 }
@@ -321,7 +347,27 @@ private:
             Cerr << "Building " << index.GetIndexName() << " on " << Table << Endl;
             bool rejected = false;
             ui64 attempts = 0;
-            auto status = RetryWithSession(Tables, [&](NTable::TSession session) {
+            auto status = RetryWithSession(Tables, [&](NTable::TSession session) -> TStatus {
+                if (attempts) {
+                    // ADD INDEX may have succeeded despite a lost response. Poll the same
+                    // build within the SDK retry budget and resubmit only if it is absent.
+                    auto description = session.DescribeTable(Table, NTable::TDescribeTableSettings()
+                        .ClientTimeout(TDuration::Seconds(5))).ExtractValueSync();
+                    if (!description.IsSuccess()) {
+                        return description;
+                    }
+                    switch (GetIndexState(Table, description.GetTableDescription(), index)) {
+                        case EIndexState::Ready:
+                            return TStatus(EStatus::SUCCESS, {});
+                        case EIndexState::Building:
+                            // Request SDK backoff before the next DescribeTable.
+                            Building.store(true);
+                            return TStatus(EStatus::UNAVAILABLE, {NIssue::TIssue(
+                                "Index " + index.GetIndexName() + " is still building")});
+                        case EIndexState::Missing:
+                            break;
+                    }
+                }
                 ++attempts;
                 Building.store(true);
                 auto result = session.AlterTable(Table, NTable::TAlterTableSettings().AppendAddIndexes(index)).ExtractValueSync();
@@ -334,13 +380,14 @@ private:
                     return TStatus(EStatus::SUCCESS, {});
                 }
                 return result;
-            });
+            }, NTable::TRetryOperationSettings().Idempotent(true));
+            Building.store(false);
             NStatusHelpers::ThrowOnError(status);
             if (rejected) {
                 lock.lock();
                 ++Stats["rejected_unique_builds"];
             } else {
-                auto refreshed = MakeGenerator(Table, Tables, Settings, index.GetIndexName());
+                auto refreshed = MakeGenerator(Table, Tables, Settings, &index);
                 lock.lock();
                 Generator = std::move(refreshed);
                 ++Stats["built_indexes"];

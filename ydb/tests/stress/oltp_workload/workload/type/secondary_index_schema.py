@@ -68,7 +68,7 @@ class TableInfo:
         # Split inside idx_test's 0..99 key pool, including for composite keys.
         partitions = " WITH (PARTITION_AT_KEYS = ((25), (50), (75)))" if self.partitioned else ""
         body = ",\n    ".join(definitions)
-        return f"CREATE TABLE `{path}` (\n    {body}\n){partitions};"
+        return f"CREATE TABLE IF NOT EXISTS `{path}` (\n    {body}\n){partitions};"
 
     def coverage(self):
         keys = Counter(i for index in self.indexes for i in index.columns if i >= self.primary_key_size)

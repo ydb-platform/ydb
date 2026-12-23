@@ -19,6 +19,7 @@
 #include <ydb/core/mind/tenant_pool.h>
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/utils.h>
+#include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
@@ -14386,6 +14387,59 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
         t.Finish();
         UNIT_ASSERT_VALUES_EQUAL(cookies.size(), 2);
         UNIT_ASSERT_LT(cookies[0], cookies[1]);
+        t.CheckMixedSchemaAndRows();
+    }
+
+    Y_UNIT_TEST_FLAG(ImportColumnExpressionsUsesConfiguredValidationTiming, CapInitialBackoff) {
+        TExpressionImportEnv<true> t;
+        constexpr auto totalTimeout = TDuration::Seconds(5);
+        constexpr auto attemptTimeout = TDuration::Seconds(4);
+        constexpr auto initialBackoff = TDuration::Seconds(CapInitialBackoff ? 5 : 2);
+        constexpr auto maxBackoff = TDuration::Seconds(CapInitialBackoff ? 3 : 5);
+        const auto expectedBackoff = Min(initialBackoff, maxBackoff);
+
+        NKikimrConfig::TImmediateControlsConfig config;
+        auto* options = config.MutableBackupControls()->MutableImportColumnExpressionValidation();
+        options->SetTotalTimeoutMs(totalTimeout.MilliSeconds());
+        options->SetAttemptTimeoutMs(attemptTimeout.MilliSeconds());
+        options->SetInitialBackoffMs(initialBackoff.MilliSeconds());
+        options->SetMaxBackoffMs(maxBackoff.MilliSeconds());
+        auto& controlBoard = *t.Runtime.GetAppData().Icb;
+        controlBoard.UpdateControls(config);
+
+        size_t requestsSeen = 0;
+        TMonotonic startedAt;
+        TMonotonic retryStartedAt;
+        auto requests = t.Runtime.AddObserver<TValidateExpressions>([&](const auto& ev) {
+            const auto now = t.Runtime.GetCurrentMonotonicTime();
+            if (++requestsSeen == 1) {
+                startedAt = now;
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(requestsSeen, 2);
+                UNIT_ASSERT_GE(now - retryStartedAt, expectedBackoff);
+                UNIT_ASSERT_LE(now - retryStartedAt, expectedBackoff + expectedBackoff / 4);
+            }
+            const auto timeout = Min(attemptTimeout, startedAt + totalTimeout - now);
+            const auto deadline = t.Runtime.GetCurrentTime() + timeout;
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetDeadlineMicros(), deadline.MicroSeconds());
+        });
+        TBlockEvents<TValidatedExpressions> responses(t.Runtime);
+        t.Start();
+        t.Runtime.WaitFor("first column expression validation result", [&] { return !responses.empty(); });
+
+        // Restore the controls to their defaults while this validation is in flight.
+        config.Clear();
+        controlBoard.UpdateControls(config);
+        auto& first = responses.front();
+        UNIT_ASSERT_VALUES_EQUAL(first->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        first->Get()->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
+        t.Runtime.SetFastSimulatedTime(true);
+        t.Runtime.EnableScheduleForActor(first->Recipient);
+        retryStartedAt = t.Runtime.GetCurrentMonotonicTime();
+        responses.Stop().Unblock();
+
+        t.Finish();
+        UNIT_ASSERT_VALUES_EQUAL(requestsSeen, 2);
         t.CheckMixedSchemaAndRows();
     }
 

@@ -344,14 +344,19 @@ protected:
 // Downloads scheme-related objects from external storage.
 class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
     using TValidationClient = NKqp::TColumnExpressionValidationClient;
-    static constexpr auto ValidationBudget = TDuration::Minutes(3);
-    static constexpr auto ValidationAttemptLimit = TDuration::Minutes(1);
 
     struct TValidation {
+        TValidation(TMonotonic deadline, TDuration attemptLimit, TDuration initialBackoff, TDuration maxBackoff)
+            : Backoff(initialBackoff, maxBackoff)
+            , Deadline(deadline)
+            , AttemptLimit(attemptLimit)
+        {}
+
         TValidationClient Client;
         NKikimrSchemeOp::TTableDescription Columns;
-        TBackoff Backoff{TDuration::Seconds(1), TDuration::Seconds(10)};
-        TMonotonic Deadline;
+        TBackoff Backoff;
+        const TMonotonic Deadline;
+        const TDuration AttemptLimit;
         TMonotonic AttemptDeadline;
         ui64 Cookie = 0;
         TValidationClient::ERouteMode RouteMode = TValidationClient::ERouteMode::PreferLocal;
@@ -1282,8 +1287,13 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return Finish(Ydb::StatusIds::BAD_REQUEST, "Import destination database no longer exists");
         }
 
-        Validation = MakeHolder<TValidation>();
-        Validation->Deadline = ctx.Monotonic() + ValidationBudget;
+        const auto& controls = AppData()->Icb->BackupControls.ImportColumnExpressionValidation;
+        const auto maxBackoff = TDuration::MilliSeconds(controls.MaxBackoffMs.AtomicLoad()->Get());
+        const auto initialBackoff = TDuration::MilliSeconds(controls.InitialBackoffMs.AtomicLoad()->Get());
+        Validation = MakeHolder<TValidation>(
+            ctx.Monotonic() + TDuration::MilliSeconds(controls.TotalTimeoutMs.AtomicLoad()->Get()),
+            TDuration::MilliSeconds(controls.AttemptTimeoutMs.AtomicLoad()->Get()),
+            Min(initialBackoff, maxBackoff), maxBackoff);
         Ydb::StatusIds::StatusCode status;
         TString error;
         if (!FillColumnsForExpressionValidation(Validation->Columns, table.columns(), status, error)) {
@@ -1300,7 +1310,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return Finish(Ydb::StatusIds::TIMEOUT, "KQP column expression validation timed out");
         }
 
-        const auto timeout = Min(ValidationAttemptLimit, Validation->Deadline - now);
+        const auto timeout = Min(Validation->AttemptLimit, Validation->Deadline - now);
         Validation->AttemptDeadline = now + timeout;
         const ui64 cookie = ++Validation->Cookie;
         Schedule(timeout, new TEvents::TEvWakeup(cookie));

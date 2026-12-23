@@ -12083,8 +12083,19 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
     Y_UNIT_TEST(TestMonEventsKindValidation) {
         TMonDiagnosticsTest test;
-        for (TStringBuf format : {"", "&format=html", "&format=json"}) {
-            for (TStringBuf kind : {"nodes", "tablets", "unknown", "Node", "%20", "node%2Ctablet"}) {
+        for (TStringBuf format : {
+                "",
+                "&format=html",
+                "&format=json",
+        }) {
+            for (TStringBuf kind : {
+                    "nodes",
+                    "tablets",
+                    "unknown",
+                    "Node",
+                    "%20",
+                    "node%2Ctablet",
+            }) {
                 test.Send(TStringBuilder() << "page=Events&kind=" << kind << format);
                 const auto response = test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(test.Sender);
                 const auto& http = response->Get()->Blob;
@@ -12107,7 +12118,12 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 NHive::EHiveEventReason::StatusOk, "tablet filter marker");
             return 0;
         });
-        for (TStringBuf filter : {"", "&kind=", "&kind=node", "&kind=tablet"}) {
+        for (TStringBuf filter : {
+                "",
+                "&kind=",
+                "&kind=node",
+                "&kind=tablet",
+        }) {
             const bool showNodes = filter != "&kind=tablet";
             const bool showTablets = filter != "&kind=node";
             const TString query = TStringBuilder() << "page=Events" << filter;

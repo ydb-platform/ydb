@@ -144,6 +144,7 @@ Y_UNIT_TEST(DropReplicationConsumerOnFrozenCdcStream) {
     auto* reset = request.add_add_consumers();
     reset->set_name("reset");
     reset->set_read_speed_bytes_per_second(0);
+    request.add_add_consumers()->set_name(NPQ::CLIENTID_WITHOUT_CONSUMER);
     request.set_set_partition_read_without_consumer_speed_bytes_per_second(3000);
     AssertStatus(DoAlter(runtime, request), Ydb::StatusIds::SUCCESS);
     const auto before = DescribeTabletConfig(runtime, path);
@@ -182,6 +183,14 @@ Y_UNIT_TEST(DropReplicationConsumerOnFrozenCdcStream) {
         UNIT_ASSERT(quota && original);
         UNIT_ASSERT_VALUES_EQUAL(quota->SerializeAsString(), original->SerializeAsString());
     }
+
+    app.FeatureFlags.SetEnableClientModifications(true);
+    AssertStatus(drop(NPQ::CLIENTID_WITHOUT_CONSUMER), Ydb::StatusIds::SUCCESS);
+    const auto config = DescribeTabletConfig(runtime, path);
+    UNIT_ASSERT(!NPQ::GetConsumer(config, NPQ::CLIENTID_WITHOUT_CONSUMER));
+    const auto* quota = NPQ::GetReadQuota(config, NPQ::CLIENTID_WITHOUT_CONSUMER);
+    UNIT_ASSERT(quota);
+    UNIT_ASSERT_VALUES_EQUAL(quota->GetSpeedInBytesPerSecond(), 3000u);
 }
 
 Y_UNIT_TEST(AlterCdcAllowsRetentionAndWriteLimits) {

@@ -39,7 +39,7 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
         auto& alter = *tx.MutableAlterTable();
         DstPathId.ToProto(alter.MutablePathId());
         alter.MutableReplicationConfig()->SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
-        ExecuteSchemeTx(std::move(tx));
+        ExecuteSchemeTx(tx);
     }
 
     void DescribeTopic(bool checkOwnership) {
@@ -181,7 +181,7 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
         condition.SetPathVersion(desc.GetSelf().GetPathVersion());
 
         IncreasingPartitionCount = alter.HasTotalGroupCount();
-        ExecuteSchemeTx(std::move(tx));
+        ExecuteSchemeTx(tx);
     }
 
     void OnSchemeTxResult(const NKikimrScheme::TEvModifySchemeTransactionResult& record) {
@@ -297,10 +297,6 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
             sFunc(TEvents::TEvWakeup, AllocateTxId);
             sFunc(TEvents::TEvPoison, PassAway);
         }
-    }
-
-    void Handle(TEvents::TEvWakeup::TPtr&) {
-        // Only StateRetry may start another proposal.
     }
 
     void PassAway() override {

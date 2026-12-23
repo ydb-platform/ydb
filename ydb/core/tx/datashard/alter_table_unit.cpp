@@ -297,7 +297,6 @@ EExecutionStatus TAlterTableUnit::Execute(TOperation::TPtr op,
 
             for (ui64 txId : txIds) {
                 txc.DB.RemoveTx(oldInfo->LocalTid, txId);
-                DataShard.AbortHnswIndexChanges(oldInfo->LocalTid, txId, txc.DB);
                 DataShard.GetConflictsCache().GetTableCache(oldInfo->LocalTid).RemoveUncommittedWrites(txId, txc.DB);
                 DataShard.ScheduleRemoveLockChanges(txId);
             }

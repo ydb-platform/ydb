@@ -1022,9 +1022,6 @@ message TEvSplitTransferSnapshot {
     optional uint64 MvccImmediateWriteEdgeTxId = 18;
     optional bool MvccPerformedUnprotectedReads = 19;
     repeated TSplitSrcLockInfo Locks = 20;
-<<<<<<< HEAD
-=======
-    optional TIndexBuildUploadFence IndexBuildUploadFence = 21;
     optional bool TransferLockChangeRecords = 22;
 }
 
@@ -1063,7 +1060,6 @@ message TEvLockChangeRecords {
 
     optional EStatus Status = 1;
     optional TLockChangeRecordsPage Page = 2;
->>>>>>> c0e98fb037b (fix datashard : defer async index changes until GLOBAL replication commit (2/3: split and merge) (#63698))
 }
 
 message TEvSplitTransferSnapshotAck {

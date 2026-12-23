@@ -114,7 +114,6 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_READ_LOCK_CHANGE_RECORDS_PAGE; }
-    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         const auto& request = Ev->Get()->Record;

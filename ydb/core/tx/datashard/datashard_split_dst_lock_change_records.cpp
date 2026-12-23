@@ -114,7 +114,6 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_SAVE_LOCK_CHANGE_RECORDS_PAGE; }
-    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         YDB_LOG_DEBUG_CTX(ctx, "Received lock change records from srcTablet",

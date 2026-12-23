@@ -2224,13 +2224,8 @@ public:
     bool LoadLockChangeRecords(NIceDb::TNiceDb& db);
     bool LoadChangeRecordCommits(NIceDb::TNiceDb& db, TVector<IDataShardChangeCollector::TChange>& records);
     void ScheduleRemoveLockChanges(ui64 lockId);
-<<<<<<< HEAD
-    void ScheduleRemoveAbandonedLockChanges();
-=======
-    void ScheduleAncestorGc(ILocksDb::TAncestorGcTask task);
     void ScheduleRemoveAbandonedLockChanges(const NTable::TDatabase& db);
     bool ShouldKeepStagedIndexChanges(const NTable::TDatabase& db, const TUserTable& table, ui64 writeTxId) const;
->>>>>>> 7831d513e91 (fix datashard : defer async index changes until GLOBAL replication commit (1/3: commit logic) (#63697))
     void ScheduleRemoveSchemaSnapshot(const TSchemaSnapshotKey& key);
     void ScheduleRemoveAbandonedSchemaSnapshots();
 

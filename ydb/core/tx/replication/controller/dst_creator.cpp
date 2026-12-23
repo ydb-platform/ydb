@@ -721,15 +721,16 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         return true;
     }
 
+    bool HasOwnMark(const NKikimrSchemeOp::TTableDescription& table) const {
+        const auto& config = table.GetReplicationConfig();
+        return config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) == PathId;
+    }
+
     bool IsOwnedByThisReplication(const NKikimrSchemeOp::TTableDescription& table) const {
         const auto& config = table.GetReplicationConfig();
-<<<<<<< HEAD
-=======
         if (RequireOwnMark && Kind == TReplication::ETargetKind::Table) {
-            // Schema sync and GLOBAL initial scans create and never adopt: only a table carrying this replication's mark is ours.
             return HasOwnMark(table);
         }
->>>>>>> 23762cf9921 (feat replication : reject tables left by dropped replications for GLOBAL initial scans (#64123))
         // Tables without an owner keep the legacy behavior.
         return !config.HasOwnerPathId() || TPathId::FromProto(config.GetOwnerPathId()) == PathId;
     }
@@ -1025,12 +1026,12 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return Error(NKikimrScheme::StatusPreconditionFailed, "Index table is not owned by this replication");
         }
         DstPathId = ev->Get()->PathId;
+        if (Kind == TReplication::ETargetKind::IndexTable && NeedsIndexParentCheck(desc.GetPathDescription().GetTable())) {
+            return DescribeIndexParent();
+        }
         return Success();
     }
 
-<<<<<<< HEAD
-=======
-    // An unmarked impl table (built by an index build) is ours only when its table is.
     bool NeedsIndexParentCheck(const NKikimrSchemeOp::TTableDescription& table) const {
         return RequireOwnMark && Kind == TReplication::ETargetKind::IndexTable
             && !table.GetReplicationConfig().HasOwnerPathId();
@@ -1077,7 +1078,6 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         }
     }
 
->>>>>>> 23762cf9921 (feat replication : reject tables left by dropped replications for GLOBAL initial scans (#64123))
     void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
         YDB_LOG_TRACE("Handle",
             {"ev", ev->Get()->ToString()});
@@ -1131,6 +1131,8 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             DescribeSrcPath();
         } else if (state == &TThis::StateDescribeDstPath) {
             DescribeDstPath();
+        } else if (state == &TThis::StateDescribeIndexParent) {
+            DescribeIndexParent();
         } else if (state == &TThis::StateExecuteSchemeTx) {
             if (SwitchoverTx.HasAlterTable()) {
                 // The demote may already have committed: its reply or completion notification can
@@ -1205,6 +1207,7 @@ public:
         , Mode(mode)
         , Consistency(consistency)
         , InitialScan(initialScan)
+        , RequireOwnMark(InitialScan && Consistency == EConsistencyLevel::Global)
         , Switchover(switchover)
         // A switchover destination already exists and holds its data: there is no placeholder to
         // create for it, paused or not.
@@ -1215,82 +1218,13 @@ public:
         , DesiredState(desiredState)
         , TopicMirror(std::move(topicMirror))
         , LogPrefix(CreateActorLogPrefix("DstCreator", ReplicationId, TargetId))
-<<<<<<< HEAD
         , Database(database)
-=======
-        , Database(settings.Database)
-        , StrictOwnership(settings.StrictOwnership)
-        , RequireOwnMark(StrictOwnership || (InitialScan && Consistency == EConsistencyLevel::Global))
-        , ProbeOnly(settings.ProbeOnly)
-        , IndexTargets(settings.IndexTargets)
->>>>>>> 23762cf9921 (feat replication : reject tables left by dropped replications for GLOBAL initial scans (#64123))
     {
     }
 
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
-<<<<<<< HEAD
-        AssignOwner = AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
-=======
-        if (!Database) {
-            return Error(NKikimrScheme::StatusSchemeError, "Database name must not be empty");
-        }
-        if (ProbeOnly) {
-            // Only whether a create committed before a restart left our destination; the source is not needed.
-            return Error(NKikimrScheme::StatusNotAvailable, "Destination create stopped by DONE");
-        }
-
         AssignOwner = RequireOwnMark || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
-        // An index implementation table inherits the base table's settings at the time its index is created.
-        RestoreBloomPrefixes = Kind == TReplication::ETargetKind::Table
-            && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
-        if (AppData()->FeatureFlags.GetEnableAsyncReplicationSnapshotProvenance()
-            && !InitialScan && !Switchover && StreamName && StreamPath
-            && (Kind == TReplication::ETargetKind::Table || Kind == TReplication::ETargetKind::IndexTable))
-        {
-            return DescribeStream();
-        }
-        Start();
-    }
-
-    void DescribeStream() {
-        Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(StreamPath, {}), 0, RetryGeneration);
-        Become(&TThis::StateDescribeStream);
-    }
-
-    STATEFN(StateDescribeStream) {
-        YDB_LOG_CREATE_CONTEXT(LogPrefix,
-            {"actorState", "StateDescribeStream"});
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvYdbProxy::TEvDescribePathResponse, Handle);
-            hFunc(TEvents::TEvWakeup, Handle);
-        default:
-            return StateBase(ev);
-        }
-    }
-
-    void Handle(TEvYdbProxy::TEvDescribePathResponse::TPtr& ev) {
-        if (ev->Cookie != RetryGeneration) {
-            return;
-        }
-
-        const auto& result = ev->Get()->Result;
-        if (result.IsSuccess()) {
-            const auto& createdAt = result.GetEntry().CreatedAt;
-            StreamCreated.emplace(createdAt.PlanStep, createdAt.TxId);
-        } else if (IsRetryableError(result)) {
-            return Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup(RetryGeneration));
-        } else {
-            // Left unset: the check refuses rather than guesses.
-            YDB_LOG_WARN("Cannot describe changefeed",
-                {"path", StreamPath},
-                {"issues", result.GetIssues().ToOneLineString()});
-        }
-        Start();
-    }
-
-    void Start() {
->>>>>>> 23762cf9921 (feat replication : reject tables left by dropped replications for GLOBAL initial scans (#64123))
         switch (Kind) {
         case TReplication::ETargetKind::Table:
         case TReplication::ETargetKind::Topic:
@@ -1331,6 +1265,7 @@ private:
     const EReplicationMode Mode;
     const EConsistencyLevel Consistency;
     const bool InitialScan;
+    const bool RequireOwnMark;
     const bool Switchover;
     const bool CreatePlaceholder;
     const TReplication::EState DesiredState;
@@ -1354,14 +1289,6 @@ private:
     std::optional<TRefusal> SwitchoverRefusal;
     bool NeedToCheck = false;
     bool AssignOwner = false;
-<<<<<<< HEAD
-=======
-    const bool StrictOwnership;
-    const bool RequireOwnMark;
-    const bool ProbeOnly;
-    const std::optional<THashSet<TString>> IndexTargets;
-    bool RestoreBloomPrefixes = false;
->>>>>>> 23762cf9921 (feat replication : reject tables left by dropped replications for GLOBAL initial scans (#64123))
     ui64 RetryGeneration = 0;
     TPathId DstPathId;
     TActorId Subscriber;

@@ -85,11 +85,7 @@ class TController::TTxAlterReplication: public TTxBase {
     bool ChecksumsAborted = false;
     TVector<std::pair<ui64, ui64>> AlterersToStop;
     THashSet<TWorkerId> BarrierWorkersToRestart;
-<<<<<<< HEAD
-=======
-    bool RetriedRemovals = false;
     bool RecheckCommits = false;
->>>>>>> e288c947a85 (fix datashard : defer async index changes until GLOBAL replication commit (3/3: stop replication) (#63931))
 
     static bool ShouldCancelBarrier(const TSchemaBarrier& barrier, bool targetUnavailable) {
         return barrier.Phase == ESchemaBarrierPhase::Error
@@ -367,17 +363,12 @@ public:
                 NIceDb::TUpdate<Schema::Replications::DeferredAlter>(true));
             YDB_LOG_NOTICE_CTX(ctx, "Defer replication alter until pending work and GLOBAL commits complete",
                 {"rid", Replication->GetId()});
-<<<<<<< HEAD
-            if (BarrierWorkersToRestart.empty()) {
-=======
             if (Self->ShouldPauseTargetsUntilDone(*Replication)) {
                 Self->PauseAlteringTargets(db, *Replication);
             }
             Self->UpdateDoneWait(Replication->GetId(), db, ctx);
             RecheckCommits = Self->DoneWaits.contains(Replication->GetId()) && !Self->Workers.empty();
-            // Restarted removals have nothing else to start their removers.
-            if (BarrierWorkersToRestart.empty() && !RetriedRemovals) {
->>>>>>> e288c947a85 (fix datashard : defer async index changes until GLOBAL replication commit (3/3: stop replication) (#63931))
+            if (BarrierWorkersToRestart.empty()) {
                 Replication.Reset();
             }
             return true;

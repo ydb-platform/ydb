@@ -8,8 +8,17 @@
 
 namespace NKikimr {
 
+class TBlobStorageGroupInfo;
+
+using TVDiskGroupConfig = NKikimrVDiskData::TMetadataEntryPoint::TGroupConfig;
+
+TVDiskGroupConfig MakeVDiskGroupConfig(const TBlobStorageGroupInfo& info, ui64 incarnationGuid,
+    std::optional<ui32> metadataGeneration);
+bool CanStartWithGroupConfig(const TVDiskGroupConfig& stored, const TVDiskGroupConfig& current);
+
 struct TEvCommitVDiskMetadata : public TEventLocal<TEvCommitVDiskMetadata, TEvBlobStorage::EvCommitVDiskMetadata> {
     std::optional<NKikimrVDiskData::TElectionState> ElectionState;
+    std::optional<TVDiskGroupConfig> GroupConfig;
 
     explicit TEvCommitVDiskMetadata(std::optional<NKikimrVDiskData::TElectionState> electionState = std::nullopt)
         : ElectionState(std::move(electionState))

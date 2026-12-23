@@ -93,6 +93,7 @@ Y_UNIT_TEST(LegacyAndElectionRoundTrip) {
     TMetadataEntryPoint decoded;
     UNIT_ASSERT(decoded.ParseFromString(legacy.SerializeAsString()));
     UNIT_ASSERT(!decoded.HasElection());
+    UNIT_ASSERT(!decoded.HasGroupConfig());
     UNIT_ASSERT_VALUES_EQUAL(decoded.GetHullCompLevel0MaxSstsAtOnce(), 7);
     UNIT_ASSERT_VALUES_EQUAL(decoded.GetHullCompSortedPartsNum(), 11);
 
@@ -116,6 +117,51 @@ Y_UNIT_TEST(LegacyAndElectionRoundTrip) {
     UNIT_ASSERT_VALUES_EQUAL(election.GetVotedFor().GetRing(), 1);
     UNIT_ASSERT_VALUES_EQUAL(election.GetVotedFor().GetDomain(), 2);
     UNIT_ASSERT_VALUES_EQUAL(election.GetVotedFor().GetVDisk(), 3);
+}
+
+Y_UNIT_TEST(GroupConfigRejectsRollbackAndSubstitution) {
+    const TBlobStorageGroupInfo info(TBlobStorageGroupType::ErasureMirror3dc, 1, 3, 3);
+    auto stored = MakeVDiskGroupConfig(info, 123, 6);
+    stored.MutableGroup()->SetGroupGeneration(7);
+    auto next = stored;
+    next.SetMetadataGeneration(7);
+    UNIT_ASSERT(CanStartWithGroupConfig(stored, next));
+    next.MutableGroup()->SetGroupGeneration(6);
+    UNIT_ASSERT(!CanStartWithGroupConfig(stored, next));
+    next = stored;
+    next.MutableGroup()->SetMirror3dcState(NKikimrBlobStorage::TGroupState::DC_FAILURE);
+    UNIT_ASSERT(!CanStartWithGroupConfig(stored, next));
+    next = stored;
+    next.MutableGroup()->MutableRings(0)->SetState(NKikimrBlobStorage::TDataCenterState::LEAVING);
+    UNIT_ASSERT(!CanStartWithGroupConfig(stored, next));
+    next = stored;
+    next.MutableGroup()->MutableRings(2)->MutableFailDomains(1)->MutableVDiskLocations(0)->SetVDiskSlotID(42);
+    UNIT_ASSERT(!CanStartWithGroupConfig(stored, next));
+    next.MutableGroup()->SetGroupGeneration(8);
+    UNIT_ASSERT(CanStartWithGroupConfig(stored, next));
+    next.MutableGroup()->SetGroupID(42);
+    UNIT_ASSERT(!CanStartWithGroupConfig(stored, next));
+}
+
+Y_UNIT_TEST(GroupConfigSurvivesElectionCommit) {
+    TMetadataActorFixture fixture(true);
+    const auto sender = fixture.Runtime.AllocateEdgeActor();
+    const TBlobStorageGroupInfo info(TBlobStorageGroupType::ErasureMirror3dc, 1, 3, 3);
+    auto* config = NActors::NewEvent<TEvCommitVDiskMetadata>();
+    config->GroupConfig = MakeVDiskGroupConfig(info, 123, std::nullopt);
+    fixture.Send(sender, config, 1);
+    auto first = fixture.GrabLog();
+    UNIT_ASSERT(!fixture.Decode(first).GetGroupConfig().HasMetadataGeneration());
+    fixture.Send(sender, NActors::NewEvent<TEvCommitVDiskMetadata>(MakeElectionState(5, 100)), 2);
+    fixture.Complete(first);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.GrabDone(sender)->Cookie, 1);
+    auto second = fixture.GrabLog();
+    const auto entry = fixture.Decode(second);
+    UNIT_ASSERT_VALUES_EQUAL(entry.GetElection().GetCurrentTerm(), 5);
+    UNIT_ASSERT_VALUES_EQUAL(entry.GetGroupConfig().GetIncarnationGuid(), 123);
+    UNIT_ASSERT_VALUES_EQUAL(entry.GetGroupConfig().GetGroup().RingsSize(), 3);
+    fixture.Complete(second);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.GrabDone(sender)->Cookie, 2);
 }
 
 Y_UNIT_TEST(UpdatesAreCommittedFifo) {

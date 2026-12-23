@@ -127,6 +127,7 @@ namespace NKikimr {
         // stripes are live, so it has to run after ResolveStripeSsts has marked the SSTs.
         void ForEachStripeExtent(const THashSet<TChunkIdx>& stripeChunks,
             const std::function<void(const TDiskPart&)>& callback) const;
+        void ResumeSoftBarriers();
         void BuildBarrierCache();
         void BuildBlocksCache();
         TSatisfactionRank GetSatisfactionRank(EHullDbType t, ESatisfactionRankType s) const;

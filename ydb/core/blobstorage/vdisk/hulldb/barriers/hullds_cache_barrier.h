@@ -50,8 +50,7 @@ namespace NKikimr {
 
     public:
         void Build(const THullDs *hullDs) {
-            // take a snapshot of all barriers; we don't care about LSN's here, because there should be no data in fresh
-            // segment at this point of time
+            // Include fresh entries when resuming after generation sync.
             TBarriersSnapshot snapshot(hullDs->Barriers->GetIndexSnapshot());
 
             // create iterator and start traversing the whole barrier database
@@ -60,6 +59,9 @@ namespace NKikimr {
             TIndexRecordMerger<TKeyBarrier, TMemRecBarrier> merger(hullDs->HullCtx->VCtx->Top->GType);
             auto callback = [&] (TKeyBarrier key, auto* merger) -> bool {
                 const TMemRecBarrier& memRec = merger->GetMemRec();
+                if (!key.Hard && hullDs->Barriers->AreSoftBarriersSuspended()) {
+                    return true;
+                }
                 if (!hullDs->HullCtx->GCOnlySynced || memRec.Ingress.IsQuorum(hullDs->HullCtx->IngressCache.Get()) ||
                         key.Hard) {
                     Update(key.TabletId, key.Channel, key.Hard, memRec.CollectGen, memRec.CollectStep);

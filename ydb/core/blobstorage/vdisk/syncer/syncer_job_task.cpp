@@ -107,6 +107,8 @@ namespace NKikimr {
                 Ctx->SyncerCtx->VCtx->VDiskLogPrefix << Sublog.Get());
             Phase = EStart;
             Type = EFullRecover;
+            Current.ReportedGeneration.reset();
+            Current.SnapshotGeneration.reset();
             Current.LastSyncStatus = TSyncStatusVal::FullRecover;
             Current.SyncState = syncState;
             // we send initial request with unordered data protocol
@@ -145,6 +147,10 @@ namespace NKikimr {
             Current.LastTry = now;
             if (NSyncer::TPeerSyncState::Good(status)) {
                 Current.LastGood = now;
+                if (IsFullRecoveryTask()) {
+                    Current.SnapshotGeneration = VDiskId.GroupGeneration;
+                    Current.SnapshotGuid = Current.SyncState.Guid;
+                }
             } else if (IsFullRecoveryTask() && status != TSyncStatusVal::FullRecover) {
                 Current.SyncState = OldSyncState;
             }
@@ -260,6 +266,8 @@ namespace NKikimr {
         }
 
         void TSyncerJobTask::ConfirmTailCheckpoint(const TSyncState& checkpoint) {
+            Current.SnapshotGeneration = VDiskId.GroupGeneration;
+            Current.SnapshotGuid = checkpoint.Guid;
             TailCheckpoint = checkpoint;
             SetSyncState(checkpoint);
         }

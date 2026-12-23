@@ -149,6 +149,9 @@ TString CheckReplicaImportColumnExpressions(const NKikimrSchemeOp::TTableDescrip
         if (generated && !stored && !flags.GetEnableGeneratedVirtual()) {
             return TStringBuilder() << "VIRTUAL GENERATED columns are disabled. Column: " << name;
         }
+        if (generated && !stored && name == NTableIndex::NFulltext::RowIdColumn) {
+            return TStringBuilder() << "Column '" << name << "' cannot be VIRTUAL GENERATED";
+        }
         if (!stored) {
             const auto& familyName = column.GetFamilyName();
             const bool defaultFamily = !familyName || familyName == "default"

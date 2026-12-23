@@ -5213,7 +5213,8 @@ Y_UNIT_TEST_SUITE(TImportTests) {
     }
 
     THashMap<TString, TString> ReplicaGeneratedColumnBackup(
-            TStringBuf key, TStringBuf sequence, TStringBuf mode, TStringBuf family = "") {
+            TStringBuf key, TStringBuf sequence, TStringBuf mode, TStringBuf family = "",
+            TStringBuf generatedColumnName = "generated") {
         return {
             {"/metadata.json", R"({"version": 0})"},
             {"/scheme.pb", TStringBuilder() << R"pb(
@@ -5223,7 +5224,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             )pb" << sequence << R"pb(
                 }
                 columns {
-                    name: "generated"
+                    name: ")pb" << generatedColumnName << R"pb("
                     type { optional_type { item { type_id: INT64 } } }
                     family: ")pb" << family << R"pb("
                     generated_from_expression {
@@ -5263,6 +5264,12 @@ Y_UNIT_TEST_SUITE(TImportTests) {
     Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForVirtualColumnInFamily) {
         CheckReplicaImportKeepsPlaceholder(ReplicaGeneratedColumnBackup("key", "", "MODE_VIRTUAL", "data"),
             "Cannot set column family for virtual generated column 'generated'");
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForVirtualFulltextRowId) {
+        CheckReplicaImportKeepsPlaceholder(
+            ReplicaGeneratedColumnBackup("key", "", "MODE_VIRTUAL", "", NTableIndex::NFulltext::RowIdColumn),
+            "Column '__ydb_row_id' cannot be VIRTUAL GENERATED");
     }
 
     Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForPostgreSQLDefaultExpression) {

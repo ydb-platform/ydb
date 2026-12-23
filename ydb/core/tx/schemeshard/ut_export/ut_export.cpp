@@ -724,7 +724,7 @@ namespace {
             TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::SUCCESS);
         }
 
-        void ExportMetadataCleanup(bool cancelManually) {
+        void ExportMetadataCleanup(bool cancelManually, bool foreignTable = false) {
             Env();
             Runtime().GetAppData().FeatureFlags.SetEnableExportFiltering(true);
             Runtime().GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
@@ -747,6 +747,14 @@ namespace {
                 }
             )", S3Port()));
             Runtime().WaitFor("export metadata upload", [&] { return !results.empty(); });
+            if (foreignTable) {
+                TestCreateTable(Runtime(), 105, "/MyRoot/export-101", R"(
+                    Name: "0"
+                    Columns { Name: "key" Type: "Uint32" }
+                    KeyColumnNames: ["key"]
+                )");
+                Env().TestWaitNotification(Runtime(), 105);
+            }
             if (cancelManually) {
                 TestCancelExport(Runtime(), 102, "/MyRoot", 101);
             } else {
@@ -768,6 +776,14 @@ namespace {
             const auto status = TestGetExport(Runtime(), 101, "/MyRoot", Ydb::StatusIds::CANCELLED);
             UNIT_ASSERT_STRING_CONTAINS(status.GetResponse().GetEntry().GetIssues(0).message(),
                 cancelManually ? "Cancelled manually" : "Injected metadata upload failure");
+            if (foreignTable) {
+                UNIT_ASSERT_VALUES_EQUAL(status.GetResponse().GetEntry().IssuesSize(), 2);
+                TestDescribeResult(DescribePath(Runtime(), "/MyRoot/export-101/0"), {NLs::PathExist});
+                TestDropTable(Runtime(), 106, "/MyRoot/export-101", "0");
+                Env().TestWaitNotification(Runtime(), 106);
+                TestForgetExport(Runtime(), 107, "/MyRoot", 101);
+                Env().TestWaitNotification(Runtime(), 101);
+            }
             TestDescribeResult(DescribePath(Runtime(), "/MyRoot/export-101"), {NLs::PathNotExist});
             TestDescribeResult(DescribePath(Runtime(), "/MyRoot/Table"), {NLs::PathExist});
         }
@@ -3068,7 +3084,28 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
         CheckCancelledExportCleanup(DropDirectory, true);
     }
     Y_UNIT_TEST(CancelledExportCleanupDuringMetadataUpload) { ExportMetadataCleanup(true); }
+    Y_UNIT_TEST(CancelledExportKeepsUserTableBeforeCopy) { ExportMetadataCleanup(true, true); }
     Y_UNIT_TEST(CancelledExportCleanupAfterMetadataUploadFailure) { ExportMetadataCleanup(false); }
+
+    Y_UNIT_TEST(SuccessfulExportCleanupAfterDirectoryWasRemoved) {
+        Env();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drops(Runtime(), [](auto& ev) {
+            const auto& tx = ev->Get()->Record.GetTransaction(0);
+            return tx.GetInternal() && tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpRmDir;
+        });
+        const ui64 exportId = StartCompletionMarkerExport();
+        Runtime().WaitFor("export directory cleanup", [&] { return !drops.empty(); });
+        UNIT_ASSERT(drops.front()->Get()->Record.GetTransaction(0).GetDrop().HasId());
+        drops.Stop().clear();
+        TestRmDir(Runtime(), 102, "/MyRoot", "export-101");
+        Env().TestWaitNotification(Runtime(), 102);
+        TestMkDir(Runtime(), 103, "/MyRoot", "export-101");
+        Env().TestWaitNotification(Runtime(), 103);
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        TestDescribeResult(DescribePath(Runtime(), "/MyRoot/export-101"), {NLs::PathExist});
+    }
 
     Y_UNIT_TEST_TWIN(ExportCleanupStopsOnNonEmptyDirectory, CancelManually) {
         using namespace NKikimr::NWrappers::NExternalStorage;
@@ -3114,14 +3151,14 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
         TestDescribeResult(DescribePath(Runtime(), exportPath), {NLs::PathNotExist});
     }
 
-    Y_UNIT_TEST(CancelledExportWithoutCreatedDirectory) {
+    Y_UNIT_TEST_TWIN(CancelledExportWithoutCreatedDirectory, RejectMkDir) {
         Env();
         TestMkDir(Runtime(), 99, "/MyRoot", "export-101");
         Env().TestWaitNotification(Runtime(), 99);
-        auto observer = Runtime().AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+        auto observer = Runtime().template AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
             const auto& record = ev->Get()->Record;
             const auto& tx = record.GetTransaction(0);
-            if (tx.GetOperationType() != NKikimrSchemeOp::ESchemeOpMkDir
+            if (!RejectMkDir || tx.GetOperationType() != NKikimrSchemeOp::ESchemeOpMkDir
                 || tx.GetMkDir().GetName() != "export-101") {
                 return;
             }
@@ -3135,12 +3172,38 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
         const ui64 exportId = StartCompletionMarkerExport();
         Env().TestWaitNotification(Runtime(), exportId);
         const auto result = TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
-        UNIT_ASSERT_STRING_CONTAINS(result.GetResponse().GetEntry().GetIssues(0).message(), "Injected directory creation failure");
+        if (RejectMkDir) {
+            UNIT_ASSERT_STRING_CONTAINS(result.GetResponse().GetEntry().GetIssues(0).message(), "Injected directory creation failure");
+        }
         TestDescribeResult(DescribePath(Runtime(), "/MyRoot/export-101"), {NLs::PathExist});
         TestDescribeResult(DescribePath(Runtime(), "/MyRoot/Table"), {NLs::PathExist});
         TestForgetExport(Runtime(), 102, "/MyRoot", exportId);
         Env().TestWaitNotification(Runtime(), exportId);
         TestDescribeResult(DescribePath(Runtime(), "/MyRoot/export-101"), {NLs::PathExist});
+    }
+
+    Y_UNIT_TEST(CancelYtTopicWithoutBackupProposal) {
+        Env();
+        const auto topic = NDescUT::TSimpleTopic(0);
+        TestCreatePQGroup(Runtime(), 100, "/MyRoot", topic.GetPrivateProto().DebugString());
+        Env().TestWaitNotification(Runtime(), 100);
+        TestExport(Runtime(), 101, "/MyRoot", R"(
+            ExportToYtSettings {
+                host: "localhost"
+                items { source_path: "/MyRoot/Topic_0" destination_path: "//topic" }
+            }
+        )");
+        Runtime().WaitFor("topic reached transfer", [&] {
+            const auto response = TestGetExport(Runtime(), 101, "/MyRoot");
+            return response.GetResponse().GetEntry().GetProgress() == Ydb::Export::ExportProgress::PROGRESS_TRANSFER_DATA;
+        });
+        TestCancelExport(Runtime(), 102, "/MyRoot", 101);
+        Env().TestWaitNotification(Runtime(), 101);
+        TestGetExport(Runtime(), 101, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        TestDescribeResult(DescribePath(Runtime(), "/MyRoot/export-101"), {NLs::PathNotExist});
+        TestForgetExport(Runtime(), 103, "/MyRoot", 101);
+        Env().TestWaitNotification(Runtime(), 101);
+        TestGetExport(Runtime(), 101, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
     }
 
     Y_UNIT_TEST(CancelledExportWithoutAutoDropping) {

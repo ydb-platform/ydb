@@ -4070,6 +4070,9 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
     TVector<TItem> Items;
 
     TPathId ExportPathId = InvalidPathId;
+    // Older exports have neither proposal id. An explicit zero means no proposal yet.
+    TMaybe<TTxId> MkDirTxId = InvalidTxId;
+    TTxId CopyTablesTxId = InvalidTxId;
     EState State = EState::Invalid;
     TTxId WaitTxId = InvalidTxId;
     THashSet<TTxId> DependencyTxIds; // volatile set of concurrent tx(s)
@@ -4078,7 +4081,9 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
     TDeque<ui32> PendingItems;
     TDeque<ui32> PendingDropItems;
     ui32 DropDirRetries = 0;
-    TString DropIssue; // Cleared when a new cleanup attempt starts.
+    bool DropDirProposed = false;
+    TString DropIssue;
+    EState StateBeforeForget = EState::Invalid;
 
     TSet<TActorId> Subscribers;
 

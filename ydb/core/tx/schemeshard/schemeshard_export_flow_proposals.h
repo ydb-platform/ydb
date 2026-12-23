@@ -10,6 +10,9 @@
 namespace NKikimr {
 namespace NSchemeShard {
 
+TString ExportDirName(ui64 exportId);
+TPathId FindExportCopy(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx);
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> MkDirPropose(
     TSchemeShard* ss,
     TTxId txId,

@@ -496,6 +496,33 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
 
     TTxType GetTxType() const override { return TXTYPE_PROPOSE; }
 
+    void PersistExportPreparation(TTxId txId, NTabletFlatExecutor::TTransactionContext& txc) {
+        const auto& record = Request->Get()->Record;
+        if (record.TransactionSize() != 1 || !record.GetTransaction(0).GetInternal()) {
+            return;
+        }
+        const auto type = record.GetTransaction(0).GetOperationType();
+        if (type != NKikimrSchemeOp::ESchemeOpMkDir && type != NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables) {
+            return;
+        }
+        const auto route = Self->TxIdToExport.find(txId);
+        if (route == Self->TxIdToExport.end() || route->second.second != Max<ui32>()) {
+            return;
+        }
+        const auto exportId = route->second.first;
+        if (!Self->Exports.contains(exportId)) {
+            return;
+        }
+        NIceDb::TNiceDb db(txc.DB);
+        if (type == NKikimrSchemeOp::ESchemeOpMkDir) {
+            db.Table<Schema::Exports>().Key(exportId).Update(NIceDb::TUpdate<Schema::Exports::MkDirTxId>(txId));
+        } else {
+            db.Table<Schema::Exports>().Key(exportId).Update(
+                NIceDb::TUpdate<Schema::Exports::CopyTablesTxId>(txId),
+                NIceDb::TUpdate<Schema::Exports::WaitTxId>(txId));
+        }
+    }
+
     bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) override {
         TTabletId selfId = Self->SelfTabletId();
         auto txId = TTxId(Request->Get()->Record.GetTxId());
@@ -550,6 +577,10 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
 
         if (Self->Operations.contains(txId)) {
             Y_ABORT_UNLESS(Response->IsDone() || Response->IsAccepted() || Response->IsConditionalAccepted());
+
+            // Commit ownership with the operation, before its reply can be lost.
+            // A rejected proposal or a rollback must leave no creator id behind.
+            PersistExportPreparation(txId, txc);
 
             // Check local tx commit redo size
             TString reason;

@@ -3393,9 +3393,24 @@
                 "ColumnType": "Bool"
             },
             {
+                "ColumnId": 24,
+                "ColumnName": "StateBeforeForget",
+                "ColumnType": "Byte"
+            },
+            {
                 "ColumnId": 25,
                 "ColumnName": "DropIssue",
                 "ColumnType": "Utf8"
+            },
+            {
+                "ColumnId": 26,
+                "ColumnName": "MkDirTxId",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 27,
+                "ColumnName": "CopyTablesTxId",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
@@ -3425,7 +3440,10 @@
                     21,
                     22,
                     23,
-                    25
+                    24,
+                    25,
+                    26,
+                    27
                 ],
                 "RoomID": 0,
                 "Codec": 0,

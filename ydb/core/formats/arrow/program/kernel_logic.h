@@ -386,7 +386,8 @@ private:
         }
     };
 
-    TConclusion<TDescription> BuildDescription(const std::vector<TColumnChainInfo>& input, const TAccessorsCollection& resources) const {
+    TConclusion<std::optional<TDescription>> BuildDescription(
+        const std::vector<TColumnChainInfo>& input, const TAccessorsCollection& resources) const {
         if (input.size() != 2) {
             return TConclusionStatus::Fail("incorrect parameters count (2 expected) for json path extraction");
         }
@@ -401,10 +402,10 @@ private:
         std::string_view svPath((const char*)buffer->data(), buffer->size());
         auto parsedPath = NAccessor::NSubColumns::ParseJsonPathAsSubcolumn(svPath);
         if (parsedPath.IsFail()) {
-            return TConclusionStatus::Fail(parsedPath.GetErrorMessage());
+            return std::nullopt;
         }
 
-        return TDescription(resources.GetAccessorOptional(input.front().GetColumnId()), parsedPath.DetachResult());
+        return std::optional<TDescription>(std::in_place, resources.GetAccessorOptional(input.front().GetColumnId()), parsedPath.DetachResult());
     }
 
     virtual TString GetClassName() const override {

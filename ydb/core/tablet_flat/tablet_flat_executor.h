@@ -313,6 +313,8 @@ public:
     }
     virtual void ReleaseTxData(TTxMemoryProvider &/*provider*/, const TActorContext &/*ctx*/) {}
     virtual TTxType GetTxType() const { return UnknownTxType; }
+    // Opt in only when the first Execute needs no pinned pages or transaction data.
+    virtual bool CanStartWithoutInitialMemory() const { return false; }
     // Include unclassified transaction CPU in split-by-load decisions.
     virtual bool IsKeyedOperation() const { return true; }
 

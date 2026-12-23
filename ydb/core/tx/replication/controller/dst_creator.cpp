@@ -307,7 +307,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
             return Error(ConvertDstCreateStatus(result.GetStatus()), TStringBuilder() << "Cannot describe table"
                 << ": status: " << result.GetStatus()
-                << ", issue: " << result.GetIssues().ToOneLineString());
+                << ", issue: " << result.GetIssues().ToOneLineString(), result.GetStatus());
         }
 
         Ydb::Table::CreateTableRequest scheme;
@@ -430,7 +430,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         if (IsRetryableError(result)) {
             Retry();
         } else {
-            Error(ConvertDstCreateStatus(result.GetStatus()), result.GetIssues().ToOneLineString());
+            Error(ConvertDstCreateStatus(result.GetStatus()), result.GetIssues().ToOneLineString(), result.GetStatus());
         }
         return false;
     }
@@ -1275,18 +1275,20 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         PassAway();
     }
 
-    void Error(NKikimrScheme::EStatus status, const TString& error) {
+    void Error(NKikimrScheme::EStatus status, const TString& error, std::optional<NYdb::EStatus> sourceStatus = {}) {
         YDB_LOG_ERROR("Error",
             {"status", status},
             {"reason", error});
 
         if (StrictOwnership && Kind == TReplication::ETargetKind::Table && !PendingError) {
             // A create committed before a controller restart may have left our destination at the path.
-            PendingError = TRefusal{.PathVersion = 0, .Status = status, .Reason = error};
+            PendingError = TRefusal{.PathVersion = 0, .Status = status, .Reason = error, .SourceStatus = sourceStatus};
             return ProbeOwnDst();
         }
 
-        Send(Parent, new TEvPrivate::TEvCreateDstResult(ReplicationId, TargetId, status, error));
+        auto result = MakeHolder<TEvPrivate::TEvCreateDstResult>(ReplicationId, TargetId, status, error);
+        result->SourceStatus = sourceStatus;
+        Send(Parent, result.Release());
         PassAway();
     }
 
@@ -1331,8 +1333,10 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
         YDB_LOG_INFO("Destination probed after error",
             {"ownDstPathId", own});
-        Send(Parent, new TEvPrivate::TEvCreateDstResult(ReplicationId, TargetId,
-            PendingError->Status, PendingError->Reason, own));
+        auto result = MakeHolder<TEvPrivate::TEvCreateDstResult>(ReplicationId, TargetId,
+            PendingError->Status, PendingError->Reason, own);
+        result->SourceStatus = PendingError->SourceStatus;
+        Send(Parent, result.Release());
         PassAway();
     }
 
@@ -1593,6 +1597,7 @@ private:
         ui64 PathVersion;
         NKikimrScheme::EStatus Status;
         TString Reason;
+        std::optional<NYdb::EStatus> SourceStatus = std::nullopt;
     };
     std::optional<TRefusal> AttachRefusal;
     std::optional<TRefusal> PendingError;

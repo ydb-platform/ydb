@@ -99,15 +99,21 @@ public:
             return true;
         }
 
+        NIceDb::TNiceDb db(txc.DB);
         if (Ev->Get()->IsSuccess()) {
             target->SetStreamState(TReplication::EStreamState::Ready);
             target->SetStreamSchemaChanges(Ev->Get()->SchemaChanges);
+            // Progress must probe the newly ready stream with its current schema capability.
+            Replication->CancelSecretRefresh();
 
             YDB_LOG_NOTICE_CTX(ctx, "Stream ready",
                 {"rid", rid},
                 {"tid", tid});
         } else {
             const auto& status = Ev->Get()->Status;
+            if (Self->TryRecoverSetupError(db, *Replication, *target, status.GetStatus())) {
+                return true;
+            }
 
             target->SetStreamState(TReplication::EStreamState::Error);
             target->SetIssue(TStringBuilder() << "Create stream error"
@@ -115,7 +121,6 @@ public:
                 << ", " << status.GetIssues().ToOneLineString());
 
             if (auto* object = Self->FindSchemaObject(*Replication, *target)) {
-                NIceDb::TNiceDb db(txc.DB);
                 db.Table<Schema::SrcStreams>().Key(rid, tid).Update<Schema::SrcStreams::State>(target->GetStreamState());
                 db.Table<Schema::Targets>().Key(rid, tid).Update<Schema::Targets::Issue>(target->GetIssue());
                 Self->BlockSchemaObject(db, *Replication, object->Id, target->GetIssue(), ctx.Now());
@@ -133,16 +138,12 @@ public:
                 {"issue", status.GetIssues().ToOneLineString()});
         }
 
-        NIceDb::TNiceDb db(txc.DB);
         db.Table<Schema::SrcStreams>().Key(rid, tid).Update(
             NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState()),
             NIceDb::TUpdate<Schema::SrcStreams::SchemaChanges>(target->GetStreamSchemaChanges().value_or(false))
         );
         db.Table<Schema::Targets>().Key(rid, tid).Update<Schema::Targets::Issue>(target->GetIssue());
-        db.Table<Schema::Replications>().Key(rid).Update(
-            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-            NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())
-        );
+        PersistReplicationState(db, *Replication);
         Self->ResumeSchemaObjectRemoval(db, *Replication, *target, ctx.Now());
 
         return true;

@@ -5,6 +5,7 @@
 #include <ydb/core/base/defs.h>
 
 #include <util/datetime/base.h>
+#include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/map.h>
 #include <util/generic/string.h>
@@ -38,6 +39,12 @@ struct TSchemaRoundRequest {
 
     TVector<std::pair<TString, TString>> Roots; // src, dst
     TVector<TKnown> Known;
+    struct TIndexCheck {
+        ui64 TargetId;
+        TString Name;
+        TString ImplTable;
+    };
+    THashMap<TString, TVector<TIndexCheck>> RecheckIndexes; // ROW indexes by base path, awaiting proof of DROP
     TVector<TString> Paths; // from ISchemaObserver::PathsToCheck(); empty = whole scope
     TString SourceDatabase;
     TString SourceDatabaseIdentity; // stored on the first round that saw it (".sys:" prefix: of <db>/.sys); empty: not checked
@@ -67,8 +74,9 @@ struct TSchemaRoundRequest {
         ui64 TargetId = 0;
         TString SrcPath;
         TString StreamName;
+        ui64 IndexFeedCreationStep = 0; // also check for replacement when the old ROW feed is missing
     };
-    TVector<TScanCheck> ScanChecks; // table and index targets whose initial scan is not confirmed yet
+    TVector<TScanCheck> ScanChecks; // unconfirmed initial scans and pending ROW index drops
     ui64 ScanCheckAfter = 0; // checks start after this target id and wrap around
 };
 

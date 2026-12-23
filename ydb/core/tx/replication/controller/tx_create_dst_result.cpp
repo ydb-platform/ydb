@@ -130,6 +130,10 @@ public:
                 {"tid", tid},
                 {"pathId", Ev->Get()->DstPathId});
         } else {
+            if (const auto status = Ev->Get()->SourceStatus; status && Self->TryRecoverSetupError(db, *Replication, *target, *status)) {
+                return true;
+            }
+
             target->SetDstState(TReplication::EDstState::Error);
             target->SetIssue(TStringBuilder() << "Create dst error"
                 << ": " << NKikimrScheme::EStatus_Name(Ev->Get()->Status)
@@ -157,8 +161,7 @@ public:
                     && !Self->DeferredAlters.contains(rid) && Replication->CheckAlterDone())
                 {
                     Replication->SetState(desired);
-                    db.Table<Schema::Replications>().Key(rid).Update(
-                        NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()));
+                    PersistReplicationState(db, *Replication);
                 }
                 return true;
             }
@@ -180,10 +183,7 @@ public:
             target->SetIssue({});
         }
 
-        db.Table<Schema::Replications>().Key(rid).Update(
-            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-            NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())
-        );
+        PersistReplicationState(db, *Replication);
         db.Table<Schema::Targets>().Key(rid, tid).Update(
             NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(target->GetDstPathId().OwnerId),
             NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(target->GetDstPathId().LocalPathId),

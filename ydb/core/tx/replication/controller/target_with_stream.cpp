@@ -63,7 +63,9 @@ class TWorkerRegistar: public TActorBootstrapped<TWorkerRegistar> {
             Send(Parent, std::move(ev));
         }
 
-        Send(Parent, NActors::NewEvent<TEvPrivate::TEvCompleteWorkerSet>(ReplicationId, TargetId));
+        auto complete = MakeHolder<TEvPrivate::TEvCompleteWorkerSet>(ReplicationId, TargetId);
+        complete->StreamCreationStep = result.GetTopicDescription().GetCreationTimestamp().PlanStep;
+        Send(Parent, std::move(complete));
 
         PassAway();
     }

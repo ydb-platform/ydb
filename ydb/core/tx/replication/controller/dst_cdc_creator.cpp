@@ -68,7 +68,7 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         if (IsRetryableError(result)) {
             Retry();
         } else {
-            Error(ConvertDstCreateStatus(result.GetStatus()), result.GetIssues().ToOneLineString());
+            Error(ConvertDstCreateStatus(result.GetStatus()), result.GetIssues().ToOneLineString(), result.GetStatus());
         }
         return false;
     }
@@ -319,12 +319,14 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         PassAway();
     }
 
-    void Error(NKikimrScheme::EStatus status, const TString& error) {
+    void Error(NKikimrScheme::EStatus status, const TString& error, std::optional<NYdb::EStatus> sourceStatus = {}) {
         YDB_LOG_ERROR("Error",
             {"status", status},
             {"reason", error});
 
-        Send(Parent, new TEvPrivate::TEvCreateDstResult(ReplicationId, TargetId, status, error));
+        auto result = MakeHolder<TEvPrivate::TEvCreateDstResult>(ReplicationId, TargetId, status, error);
+        result->SourceStatus = sourceStatus;
+        Send(Parent, result.Release());
         PassAway();
     }
 

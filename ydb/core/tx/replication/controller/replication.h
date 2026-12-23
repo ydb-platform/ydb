@@ -7,6 +7,7 @@
 
 #include <util/datetime/base.h>
 #include <util/generic/array_ref.h>
+#include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/ptr.h>
 
@@ -22,6 +23,9 @@ namespace NKikimrReplication {
 }
 
 namespace NKikimr::NReplication::NController {
+
+enum class EIndexRecovery { AwaitDrop, AwaitCdc };
+using TIndexRecoveries = THashMap<ui64, EIndexRecovery>;
 
 class TTargetCdcTopic;
 struct TSchemaSyncState;
@@ -130,6 +134,7 @@ public:
         virtual std::optional<bool> GetStreamSchemaChanges() const = 0;
         virtual void SetStreamSchemaChanges(bool value) = 0;
 
+        virtual bool HasCredentialRecoveryError() const = 0;
         virtual const TString& GetIssue() const = 0;
         virtual void SetIssue(const TString& value) = 0;
 
@@ -139,6 +144,7 @@ public:
         virtual void AddWorker(ui64 id) = 0;
         virtual void RemoveWorker(ui64 id) = 0;
         virtual TVector<ui64> GetWorkers() const = 0;
+        virtual bool HasWorkers() const = 0;
         virtual void UpdateLag(ui64 workerId, TDuration lag) = 0;
         virtual void InvalidateLag(ui64 workerId) = 0;
         virtual const std::optional<TDuration> GetLag() const = 0;
@@ -168,6 +174,7 @@ public:
     };
 
     friend class TTargetBase;
+    void ForgetMissingIndexStream(ui64 targetId);
     void AddPendingAlterTarget(ui64 id);
     void RemovePendingAlterTarget(ui64 id);
     void UpdateLag(ui64 targetId, std::optional<TDuration> lag);
@@ -190,6 +197,10 @@ public:
     void RemoveTarget(ui64 id);
     TVector<ITarget*> GetTargets() const;
     TConstArrayRef<TTargetCdcTopic*> GetCdcChildren(ui64 parentId) const;
+    void SetIndexStreamCreationStep(ui64 targetId, ui64 step);
+    void MarkMissingIndexStream(ui64 targetId);
+    bool AwaitsIndexDrop(const ITarget& target) const;
+    const THashSet<ui64>& GetMissingIndexStreams() const;
     bool HasIndexTableTargets() const;
     TVector<ITarget*> GetIndexTargets(const TString& tableSrcPath) const; // IndexTable targets of the table
     TVector<TString> GetTargetTablePaths() const;
@@ -216,8 +227,11 @@ public:
     void SetLocation(const NKikimrReplication::TReplicationLocationConfig& location);
     void ResetCredentials(const TActorContext& ctx);
     const NKikimrReplication::TReplicationConfig& GetConfig() const;
+    TString SerializeConfig() const;
     void SetState(EState state, TString issue = {});
     EState GetState() const;
+    EState GetOperationalState() const;
+    bool IsReconcilingIndexStreams() const;
     EState GetDesiredState() const;
     void SetDesiredState(EState state);
     const TString& GetIssue() const;
@@ -233,7 +247,15 @@ public:
     const TSchemaSyncState& GetSchemaSync() const;
 
     bool IsCredentialsReady() const;
-    void UpdateSecret(const TString& secretValue);
+    bool AreCredentialsSame(const TString& credentialInstanceId) const;
+    void UpdateSecret(const TString& secretValue, const TString& revision = {}, const TString& credentialInstanceId = {});
+    const TString& GetSecretRevision() const;
+    const TString& GetAuthenticationErrorRevision() const;
+    ui64 GetAuthenticationErrorTargetId() const;
+    void SetAuthenticationError(const TString& revision, ui64 targetId);
+    bool CanRecoverAuthenticationError() const;
+    void CancelSecretRefresh();
+    bool IsExpectedSecretRefresh(const TActorId& actorId) const;
     bool IsExpectedSecretResolver(const TActorId& actorId, ui64 cookie) const;
 
     void UpdateResourceId(const TString& value);

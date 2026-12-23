@@ -94,6 +94,13 @@ public:
      */
     TChangeCounter Head(ui32 table = Max<ui32>()) const;
 
+    /**
+     * Highest generation in the redo log or table snapshot edges recovered at boot.
+     * This includes memtable flushes but excludes log snapshots without data.
+     * Call during initialization, before dropping any recovered tables.
+     */
+    ui32 GetBootDataGeneration() const noexcept;
+
     /*_ Call Next() before accessing each row including the 1st row. */
 
     TAutoPtr<TTableIter> Iterate(ui32 table, TRawVals key, TTagsRef tags, ELookup) const;

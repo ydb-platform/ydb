@@ -55,10 +55,7 @@ public:
                 {"error", Ev->Get()->Error});
             Replication->SetState(TReplication::EState::Error, Ev->Get()->Error);
 
-            db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
-                NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-                NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())
-            );
+            PersistReplicationState(db, *Replication);
         }
 
         return true;

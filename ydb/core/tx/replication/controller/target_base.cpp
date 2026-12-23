@@ -116,7 +116,11 @@ EDstState TTargetBase::GetDstState() const {
 }
 
 void TTargetBase::SetDstState(const EDstState value) {
-    DstState = value;
+    // A verified base-table worker must see DROP INDEX before this index can leave the GLOBAL quorum.
+    DstState = value == EDstState::Ready && Replication->GetMissingIndexStreams().contains(Id) ? EDstState::Error : value;
+    if (value == EDstState::Removing) {
+        Replication->ForgetMissingIndexStream(Id);
+    }
     switch (DstState) {
     case EDstState::Alter:
         Replication->AddPendingAlterTarget(Id);
@@ -209,6 +213,11 @@ std::optional<bool> TTargetBase::GetStreamSchemaChanges() const {
 
 void TTargetBase::SetStreamSchemaChanges(bool value) {
     StreamSchemaChanges = value;
+}
+
+bool TTargetBase::HasCredentialRecoveryError() const {
+    return Replication->GetMissingIndexStreams().contains(Id)
+        || (Replication->GetAuthenticationErrorTargetId() == Id && StreamState == EStreamState::Ready);
 }
 
 const TString& TTargetBase::GetIssue() const {
@@ -332,7 +341,7 @@ void TTargetBase::Progress(const TActorContext& ctx) {
         }
         break;
     case EDstState::Ready:
-        if (!RunsWorkers()) {
+        if (!RunsWorkers() || Replication->AwaitsIndexDrop(*this)) {
             break;
         }
         if (WorkerRegistar && WorkerRegistarProxy != Replication->GetYdbProxy()) {
@@ -340,7 +349,7 @@ void TTargetBase::Progress(const TActorContext& ctx) {
             // Restart this read-only actor so both its proxy and settings refresh.
             Reset(WorkerRegistar);
         }
-        if (Replication->GetState() == TReplication::EState::Ready && !WorkerRegistar) {
+        if (Replication->GetOperationalState() == TReplication::EState::Ready && !WorkerRegistar) {
             WorkerRunRejected = false;
             WorkerRegistar = ctx.Register(CreateWorkerRegistar(ctx));
             WorkerRegistarProxy = Replication->GetYdbProxy();

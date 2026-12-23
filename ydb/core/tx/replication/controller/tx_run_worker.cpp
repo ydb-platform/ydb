@@ -238,6 +238,13 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
+        if (const auto step = Event->Get()->StreamCreationStep;
+            step && target->GetKind() == TReplication::ETargetKind::IndexTable
+            && !replication->GetConfig().GetConsistencySettings().HasGlobal())
+        {
+            replication->SetIndexStreamCreationStep(key.second, step);
+            db.Table<Schema::SrcStreams>().Key(key.first, key.second).Update<Schema::SrcStreams::CreationStep>(step);
+        }
         db.Table<Schema::Targets>().Key(key.first, key.second).Update(
             NIceDb::TUpdate<Schema::Targets::WorkerSetComplete>(true));
         Accepted = true;

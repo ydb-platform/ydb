@@ -63,6 +63,7 @@ struct TEvPrivate {
         EvRunSchemaSyncRound,
         EvJoinTargetDescriber,
         EvResolveSecretsResult,
+        EvRefreshCredentials,
 
         EvEnd,
     };
@@ -176,6 +177,7 @@ struct TEvPrivate {
     struct TEvCreateDstResult: public TGenericSchemeResult<TEvCreateDstResult, EvCreateDstResult> {
         const TPathId DstPathId;
         const bool WaitingImport = false;
+        std::optional<NYdb::EStatus> SourceStatus; // Scheme status alone cannot distinguish a source login failure.
         TVector<TNotReplicatedObject> NotReplicatedIndexes; // source indexes left out of the destination
 
         bool PreparingCdc = false;
@@ -259,7 +261,23 @@ struct TEvPrivate {
         , public TResolveValueResult
     {
         using TResolveValueResult::TResolveValueResult;
+        TEvResolveSecretResult(ui64 rid, const TString& value, TString revision);
+        const TString Revision;
         TString ToString() const override;
+    };
+
+    struct TEvRefreshCredentials: public TEventLocal<TEvRefreshCredentials, EvRefreshCredentials> {
+        const ui64 ReplicationId;
+        const TString Value;
+        const TString Revision;
+        const TIndexRecoveries MissingIndexStreams;
+
+        TEvRefreshCredentials(ui64 rid, TString value, TString revision, TIndexRecoveries missingIndexStreams)
+            : ReplicationId(rid)
+            , Value(std::move(value))
+            , Revision(std::move(revision))
+            , MissingIndexStreams(std::move(missingIndexStreams))
+        {}
     };
 
     // Values[i] belongs to the i-th requested secret name.
@@ -348,6 +366,7 @@ struct TEvPrivate {
     struct TEvCompleteWorkerSet: public TEventLocal<TEvCompleteWorkerSet, EvCompleteWorkerSet> {
         ui64 ReplicationId;
         ui64 TargetId;
+        ui64 StreamCreationStep = 0;
 
         TEvCompleteWorkerSet(ui64 rid, ui64 tid);
         TString ToString() const override;
@@ -452,6 +471,7 @@ struct TEvPrivate {
         bool VersionCoversScope = false;
         THashSet<ui64> LegacyReadyStreams; // unlinked targets whose stream was Ready before the round
         THashSet<TString> Indeterminate; // listed but left out undescribed: the walk says nothing about them
+        THashSet<ui64> ReplacedIndexes; // a newer implementation table no longer has the old feed
         TVector<ui64> ScanDone; // targets whose source changefeed finished its initial scan
         ui64 LastScanCheck = 0; // the last target checked: the next round starts after it
         TString SourceDatabaseIdentity; // empty: unknown

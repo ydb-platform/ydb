@@ -13,6 +13,8 @@
 namespace NKikimr::NReplication::NController {
 
 class TController::TTxSchemaSyncRoundResult: public TTxBase {
+    enum class ERound { Full, Recovery };
+
     TEvPrivate::TEvSchemaRoundResult::TPtr Ev;
     TReplication::TPtr Replication;
     TInstant Now;
@@ -42,6 +44,16 @@ public:
             return true;
         }
 
+        if (Replication->IsExpectedSecretRefresh(Ev->Sender) && IsSchemaSync(Replication->GetConfig())) {
+            // The refresh actor walked with the candidate password. Its result
+            // can retire a table, but cannot verify the installed credentials.
+            if (result.Success && result.Walked) {
+                NIceDb::TNiceDb db(txc.DB);
+                ApplyRound(db, result, Replication->GetSchemaSync(), ctx, ERound::Recovery);
+            }
+            return true;
+        }
+
         if (!Replication->IsExpectedSchemaPoller(Ev->Sender, result.RoundId)) {
             YDB_LOG_DEBUG_CTX(ctx, "Ignore obsolete schema poller", {"rid", rid}, {"round", result.RoundId});
             if (!Replication->DropStaleSchemaPoller(Ev->Sender, result.RoundId)) {
@@ -60,8 +72,8 @@ public:
             Replication->SetSourceCheckFailed();
         }
 
-        if (Replication->GetState() != TReplication::EState::Ready
-            && Replication->GetState() != TReplication::EState::Paused)
+        if (Replication->GetOperationalState() != TReplication::EState::Ready
+            && Replication->GetOperationalState() != TReplication::EState::Paused)
         {
             if (result.Success) {
                 Replication->SetSourceVerified();
@@ -82,7 +94,7 @@ public:
                 EraseSchemaSync(db, rid, state);
                 state = {};
                 db.Table<Schema::Replications>().Key(rid).Update(
-                    NIceDb::TUpdate<Schema::Replications::Config>(Replication->GetConfig().SerializeAsString()));
+                    NIceDb::TUpdate<Schema::Replications::Config>(Replication->SerializeConfig()));
                 YDB_LOG_NOTICE_CTX(ctx, "Schema sync disabled", {"rid", rid}, {"reason", result.Error});
                 return true;
             }
@@ -110,7 +122,7 @@ public:
             }
             state.SourceRootIdentities.insert(result.SourceRootIdentities.begin(), result.SourceRootIdentities.end());
             Replication->SetVersionCoversScope(result.VersionCoversScope);
-            ApplyRound(db, result, state, ctx);
+            ApplyRound(db, result, state, ctx, ERound::Full);
             if (SetNotReplicatedObjects(state, result.NotReplicatedObjects)) {
                 PersistNotReplicatedObjects(db, rid, state.NotReplicatedObjects);
             }
@@ -261,9 +273,7 @@ private:
             db.Table<Schema::Targets>().Key(rid, tid).Update(
                 NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                 NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
-            db.Table<Schema::Replications>().Key(rid).Update(
-                NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-                NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
+            PersistReplicationState(db, *Replication);
             YDB_LOG_ERROR_CTX(ctx, "Held worker error confirmed", {"rid", rid}, {"tid", tid}, {"error", *error});
         }
     }
@@ -287,9 +297,7 @@ private:
             db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
                 NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                 NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
-            db.Table<Schema::Replications>().Key(rid).Update(
-                NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-                NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
+            PersistReplicationState(db, *Replication);
             YDB_LOG_ERROR_CTX(ctx, "Held worker error failed by the fallback", {"rid", rid}, {"tid", target->GetId()},
                 {"error", *error});
         }
@@ -334,9 +342,7 @@ private:
         db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
             NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
-        db.Table<Schema::Replications>().Key(rid).Update(
-            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-            NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
+        PersistReplicationState(db, *Replication);
         YDB_LOG_ERROR_CTX(ctx, "Source topic cannot be followed: replication failed", {"rid", rid},
             {"tid", target->GetId()}, {"srcPath", object.SrcPath});
     }
@@ -352,7 +358,7 @@ private:
             return; // failed for good: nothing to wait for; the stored count keeps the increase for a later walk
         }
         if (!target || target->GetDstState() != TReplication::EDstState::Ready
-            || Replication->GetState() != TReplication::EState::Ready
+            || Replication->GetOperationalState() != TReplication::EState::Ready
             || Replication->GetDesiredState() != TReplication::EState::Ready)
         {
             WalkAgain = true;
@@ -522,7 +528,7 @@ private:
     }
 
     void ApplyRound(NIceDb::TNiceDb& db, const TEvPrivate::TEvSchemaRoundResult& result,
-            TSchemaSyncState& state, const TActorContext& ctx)
+            TSchemaSyncState& state, const TActorContext& ctx, ERound round)
     {
         const auto rid = Replication->GetId();
 
@@ -538,7 +544,8 @@ private:
         // Rows leaving: erase the finished ones, push the others on (a create may have finished meanwhile).
         TVector<ui64> leaving;
         for (const auto& [id, object] : state.Objects) {
-            if (object.State == ESchemaObjectState::Dropping || (object.State == ESchemaObjectState::Blocked && object.TargetId)) {
+            if (round == ERound::Full && (object.State == ESchemaObjectState::Dropping
+                || (object.State == ESchemaObjectState::Blocked && object.TargetId))) {
                 leaving.push_back(id);
             }
         }
@@ -560,18 +567,43 @@ private:
         TVector<ui64> retry;
         TVector<std::pair<ui64, TString>> toDrop;
         for (auto& [id, object] : state.Objects) {
+            if (round == ERound::Recovery && (object.State != ESchemaObjectState::Active || !object.TargetId
+                || object.Kind != TReplication::ETargetKind::Table || result.Indeterminate.contains(object.SrcPath)))
+            {
+                continue;
+            }
             if (object.State == ESchemaObjectState::Dropping || (object.State == ESchemaObjectState::Blocked && object.TargetId)) {
                 continue;
             }
 
             const auto* seen = seenByPath.Value(object.SrcPath, nullptr);
             if (seen && seen->Identity == object.SrcIdentity) {
-                FailHeldTargets(db, object, result.RoundId, ctx);
-                matched.insert(object.SrcPath);
                 if (object.MissingCount) {
                     object.MissingCount = 0;
                     PersistSchemaObject(db, rid, object);
                 }
+                if (round == ERound::Recovery) {
+                    continue;
+                }
+                if (seen->Kind == TReplication::ETargetKind::Table && seen->Targets
+                    && !Replication->GetMissingIndexStreams().empty())
+                {
+                    // Even when the name was reused between walks, a newer implementation
+                    // without our old feed allows the base to read DROP INDEX.
+                    for (auto* index : Replication->GetIndexTargets(object.SrcPath)) {
+                        if (Replication->GetMissingIndexStreams().contains(index->GetId())
+                            && index->GetStreamState() == TReplication::EStreamState::Ready
+                            && (!IsIn(seen->Indexes, ExtractBase(index->GetSrcIndexPath()))
+                                || result.ReplacedIndexes.contains(index->GetId())))
+                        {
+                            index->SetStreamState(TReplication::EStreamState::Removed);
+                            db.Table<Schema::SrcStreams>().Key(rid, index->GetId()).Update<Schema::SrcStreams::State>(
+                                index->GetStreamState());
+                        }
+                    }
+                }
+                FailHeldTargets(db, object, result.RoundId, ctx);
+                matched.insert(object.SrcPath);
                 if (!object.TargetId) {
                     retry.push_back(id);
                 } else if (object.Kind == TReplication::ETargetKind::Topic && seen->Finished && !seen->Undescribed) {
@@ -609,6 +641,14 @@ private:
 
         for (const auto& [id, reason] : toDrop) {
             StartDropPath(db, id, reason, ctx);
+        }
+
+        if (round == ERound::Recovery) {
+            if (!toDrop.empty()) {
+                // Progress will probe the surviving streams with a fresh actor.
+                Replication->ResetCredentials(ctx);
+            }
+            return;
         }
 
         for (const auto id : toErase) {
@@ -735,6 +775,7 @@ void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& r
             target->SetStreamState(hasStream ? TReplication::EStreamState::Removing : TReplication::EStreamState::Removed);
         } else if (hasStream) {
             // No destination of ours: never drop what is at the path, only the stream.
+            replication.ForgetMissingIndexStream(tid);
             target->SetStreamState(TReplication::EStreamState::Removing);
         } else {
             RemoveTarget(db, replication, tid);
@@ -746,7 +787,12 @@ void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& r
         db.Table<Schema::Targets>().Key(rid, tid).Update(
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
         db.Table<Schema::SrcStreams>().Key(rid, tid).Update(
-            NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState()));
+            NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState()),
+            NIceDb::TUpdate<Schema::SrcStreams::MissingIndexStream>(false));
+    }
+    if (replication.IsReconcilingIndexStreams() && replication.GetMissingIndexStreams().empty()) {
+        replication.SetState(TReplication::EState::Ready);
+        PersistReplicationState(db, replication);
     }
 
     // Retrying failed targets starts a new attempt: its first failure advances the delay again.
@@ -778,6 +824,8 @@ void TController::BlockSchemaObject(NIceDb::TNiceDb& db, TReplication& replicati
         object->RetryDelay = Min(Max(object->RetryDelay * 2, TDuration::Seconds(30)), TDuration::Hours(1));
         object->RetryAfter = now + object->RetryDelay;
     }
+    // The pending probe list can include a feed of this object. Complete rebuilds it in Progress.
+    replication.CancelSecretRefresh();
     object->Issue = issue;
     PersistSchemaObject(db, replication.GetId(), *object);
     RemoveSchemaObjectTargets(db, replication, objectId, IsRemovalRetryDue(*object, now));
@@ -811,7 +859,8 @@ bool TController::IsSchemaSyncRemoval(TReplication& replication, const TReplicat
     }
     if (target.GetDstState() == TReplication::EDstState::Removing
         || target.GetStreamState() == TReplication::EStreamState::Removing
-        || target.GetStreamState() == TReplication::EStreamState::Removed)
+        || (target.GetStreamState() == TReplication::EStreamState::Removed
+            && !replication.GetMissingIndexStreams().contains(target.GetId())))
     {
         return true;
     }

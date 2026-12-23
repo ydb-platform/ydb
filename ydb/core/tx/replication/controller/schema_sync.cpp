@@ -100,6 +100,9 @@ bool IsRemovalBackingOff(const TSchemaObject& object, TInstant now, const THashS
 }
 
 bool IsFailedTargetRemoval(const TReplication::ITarget& target) {
+    if (target.HasCredentialRecoveryError()) {
+        return false;
+    }
     const auto stream = target.GetStreamState();
     return target.GetDstState() == TReplication::EDstState::Error
         && (target.GetDstPathId() || stream == TReplication::EStreamState::Error)

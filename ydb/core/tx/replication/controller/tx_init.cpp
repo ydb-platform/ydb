@@ -1,4 +1,5 @@
 #include "controller_impl.h"
+#include "secret_resolver.h"
 #include "target_table.h"
 #include "target_topic.h"
 #include "target_cdc.h"
@@ -26,6 +27,8 @@ void DeleteCompletedSplitMergeWorkers(NIceDb::TNiceDb& db, const TVector<TWorker
 }
 
 class TController::TTxInit: public TTxBase {
+    bool CanRestoreAuthenticationRevision = false;
+
     template <typename TRowset>
     class TSysParamLoader: public ISysParamLoader {
     public:
@@ -59,6 +62,35 @@ class TController::TTxInit: public TTxBase {
         return true;
     }
 
+    bool LoadControllerBoots(NIceDb::TNiceDb& db) {
+        using TBoots = Schema::ControllerBoots;
+        auto rows = db.Table<TBoots>().Select();
+        if (!rows.IsReady()) {
+            return false;
+        }
+
+        // A write by an older controller breaks the chain. It could have
+        // replaced the error without clearing the recovery marker.
+        ui32 previous = 0;
+        bool continuous = true;
+        CanRestoreAuthenticationRevision = false;
+        while (!rows.EndOfSet()) {
+            const auto generation = rows.GetValue<TBoots::Generation>();
+            if (previous) {
+                continuous = continuous && rows.GetValue<TBoots::PreviousDataGeneration>() == previous;
+                db.Table<TBoots>().Key(previous).Delete();
+            }
+            if (generation == Self->Executor()->Generation()) {
+                CanRestoreAuthenticationRevision = previous && continuous;
+            }
+            previous = generation;
+            if (!rows.Next()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool LoadReplications(NIceDb::TNiceDb& db) {
         auto rowset = db.Table<Schema::Replications>().Select();
         if (!rowset.IsReady()) {
@@ -85,6 +117,22 @@ class TController::TTxInit: public TTxBase {
             }
             replication->SetNextTargetId(nextTid);
             replication->SetDesiredState(desiredState);
+            const auto storedRevision = rowset.GetValueOrDefault<Schema::Replications::AuthenticationRecoverySecretRevision>(TString());
+            const auto failedTarget = rowset.GetValueOrDefault<Schema::Replications::AuthenticationRecoveryTargetId>(0);
+            if (CanRestoreAuthenticationRevision
+                && state == TReplication::EState::Error && desiredState == TReplication::EState::Ready)
+            {
+                if (storedRevision == MissingIndexStreamRecoveryMarker) {
+                    replication->SetAuthenticationError(storedRevision, 0);
+                } else if (failedTarget && GetSecretRefreshDelay(storedRevision, storedRevision)) {
+                    replication->SetAuthenticationError(storedRevision, failedTarget);
+                }
+            }
+            if (replication->GetAuthenticationErrorRevision() != storedRevision
+                || replication->GetAuthenticationErrorTargetId() != failedTarget)
+            {
+                PersistReplicationState(db, *replication);
+            }
             Self->CommittedVersions[rid] = TRowVersion(
                 rowset.GetValueOrDefault<Schema::Replications::CommittedStep>(0),
                 rowset.GetValueOrDefault<Schema::Replications::CommittedTxId>(0));
@@ -318,7 +366,23 @@ class TController::TTxInit: public TTxBase {
                 << ", tid# " << tid);
 
             target->SetStreamName(name);
+            replication->SetIndexStreamCreationStep(tid, rowset.GetValueOrDefault<Schema::SrcStreams::CreationStep>(0));
             target->SetStreamState(state);
+            if ((state == TReplication::EStreamState::Removed || state == TReplication::EStreamState::Ready)
+                && target->GetDstState() != TReplication::EDstState::Removing
+                && rowset.GetValueOrDefault<Schema::SrcStreams::MissingIndexStream>(false))
+            {
+                replication->MarkMissingIndexStream(tid);
+                // An older controller can set this target Ready during a PAUSE/RESUME.
+                if (target->GetDstState() == TReplication::EDstState::Ready) {
+                    target->SetDstState(TReplication::EDstState::Error);
+                    db.Table<Schema::Targets>().Key(rid, tid).Update<Schema::Targets::DstState>(target->GetDstState());
+                    if (replication->GetOperationalState() == TReplication::EState::Ready) {
+                        replication->SetState(TReplication::EState::Ready);
+                        PersistReplicationState(db, *replication);
+                    }
+                }
+            }
             target->SetStreamConsumerName(consumerName);
             if (rowset.HaveValue<Schema::SrcStreams::SchemaChanges>()) {
                 target->SetStreamSchemaChanges(rowset.GetValue<Schema::SrcStreams::SchemaChanges>());
@@ -533,6 +597,7 @@ class TController::TTxInit: public TTxBase {
     inline bool Load(NIceDb::TNiceDb& db) {
         Self->Reset();
         return LoadSysParams(db)
+            && LoadControllerBoots(db)
             && LoadReplications(db)
             && LoadSchemaSync(db)
             && LoadSchemaObjects(db)

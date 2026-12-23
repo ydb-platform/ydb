@@ -243,6 +243,60 @@ Y_UNIT_TEST_SUITE(Replication) {
         UNIT_ASSERT(!IsSchemaSync(other->GetConfig()));
     }
 
+    Y_UNIT_TEST_TWIN(SchemaSyncFallbackRestart, Named) {
+        NKikimrReplication::TReplicationConfig config;
+        auto& source = *config.MutableSrcConnectionParams();
+        source.SetEndpoint("source:2135");
+        if (Named) {
+            source.MutableStaticCredentials()->SetPasswordSecretName("/Root/password");
+        } else {
+            source.MutableStaticCredentials()->SetPassword("literal");
+        }
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root");
+        if (Named) {
+            replication->UpdateSecret("resolved", "schema:1:2:3", "instance");
+        }
+        replication->DisableSchemaSync();
+
+        // Older controllers stored the live config while awaiting the fallback ALTER.
+        const auto stored = replication->SerializeConfig();
+        config.MutableSchemaSync()->SetEnabled(false);
+        UNIT_ASSERT(stored == config.SerializeAsString());
+        UNIT_ASSERT(replication->IsCredentialsReady());
+        for (const auto& row : {stored, replication->GetConfig().SerializeAsString()}) {
+            auto restored = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), row, "/Root");
+            UNIT_ASSERT_VALUES_EQUAL(restored->IsCredentialsReady(), !Named);
+            UNIT_ASSERT(!restored->GetConfig().GetSrcConnectionParams().HasCredentialInstanceId());
+        }
+    }
+
+    Y_UNIT_TEST(DelayedSchemaSyncFallbackPreservesAuthenticationRecovery) {
+        NKikimrReplication::TReplicationConfig config;
+        config.MutableSchemaSync()->SetEnabled(true);
+        auto& params = *config.MutableSrcConnectionParams();
+        params.SetEndpoint("source:2135");
+        params.MutableStaticCredentials()->SetPasswordSecretName("/Root/password");
+        const auto check = [&](auto change, ui64 expectedTarget) {
+            auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root");
+            replication->DisableSchemaSync();
+            replication->UpdateSecret("resolved", "schema:1:2:3", "instance");
+            replication->SetState(TReplication::EState::Error);
+            replication->SetAuthenticationError(replication->GetSecretRevision(), 7);
+
+            auto next = config;
+            next.MutableSchemaSync()->SetEnabled(false);
+            change(*next.MutableSrcConnectionParams());
+            replication->SetConfig(std::move(next));
+            UNIT_ASSERT_VALUES_EQUAL(replication->GetAuthenticationErrorTargetId(), expectedTarget);
+            UNIT_ASSERT_VALUES_EQUAL(replication->GetAuthenticationErrorRevision(), expectedTarget ? "schema:1:2:3" : "");
+            UNIT_ASSERT(!replication->IsCredentialsReady());
+        };
+        check([](auto&) {}, 7);
+        check([](auto& p) { p.SetEndpoint("other:2135"); }, 0);
+        check([](auto& p) { p.MutableStaticCredentials()->SetUser("other"); }, 0);
+        check([](auto& p) { p.MutableStaticCredentials()->SetPasswordSecretName("/Root/other"); }, 0);
+    }
+
     Y_UNIT_TEST(SchemaSyncDefaults) {
         const NKikimrReplication::TReplicationDefaults defaults;
         UNIT_ASSERT_VALUES_EQUAL(defaults.GetSchemaSyncPollIntervalSeconds(), 60);

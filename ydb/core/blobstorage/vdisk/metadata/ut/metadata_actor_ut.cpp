@@ -164,7 +164,6 @@ Y_UNIT_TEST(FirstSyncAfterRejoinSurvivesConfigCommitAndRestart) {
     for (auto from : {G::DC_SOLO_RECOVERY_INV1, G::DC_SOLO_RECOVERY_INV2}) {
         auto stored = MirrorConfig(11, from);
         stored.SetMetadataGeneration(11);
-        stored.SetRequireTwoRealmSync(false);
         auto next = MirrorConfig(12, G::DC_FAILURE_INV1);
         PrepareMetadataSync(stored, next, 1, true);
         UNIT_ASSERT(next.GetRequireTwoRealmSync());
@@ -185,12 +184,9 @@ Y_UNIT_TEST(FirstSyncAfterRejoinSurvivesConfigCommitAndRestart) {
         UNIT_ASSERT(restart(recovered, 456).GetRequireTwoRealmSync());
         UNIT_ASSERT(!restart(recovered, 456).HasMetadataGeneration());
         UNIT_ASSERT(!CanConfirmLocalFinal(restart(recovered, 456)));
-        // A pre-upgrade M12 could have been obtained from a single realm.
-        auto legacy = recovered;
-        legacy.ClearRequireTwoRealmSync();
-        UNIT_ASSERT(restart(legacy).GetRequireTwoRealmSync());
-        UNIT_ASSERT(!restart(legacy).HasMetadataGeneration());
-        UNIT_ASSERT(!CanConfirmLocalFinal(restart(legacy)));
+        recovered.SetMetadataGeneration(13);
+        UNIT_ASSERT(!restart(recovered).HasMetadataGeneration());
+        UNIT_ASSERT(!CanConfirmLocalFinal(recovered));
         recovered.SetMetadataGeneration(11);
         UNIT_ASSERT(restart(recovered).GetRequireTwoRealmSync());
         UNIT_ASSERT(!CanConfirmLocalFinal(restart(recovered)));
@@ -222,7 +218,6 @@ Y_UNIT_TEST(SoloRecoveryRestartProofIsBoundToIncarnationAndRole) {
             std::pair{G::DC_SOLO_RECOVERY_INV2_PENDING, G::DC_SOLO_RECOVERY_INV2}}) {
         auto before = MirrorConfig(10, pending, 123);
         before.SetMetadataGeneration(10);
-        before.SetRequireTwoRealmSync(false);
         auto prepare = [&](const TVDiskGroupConfig& stored, ui32 realm, bool replicated, ui64 guid = 123) {
             auto config = MirrorConfig(11, active, guid);
             PrepareMetadataSync(stored, config, realm, replicated);

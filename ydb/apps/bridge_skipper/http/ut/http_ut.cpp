@@ -300,12 +300,14 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
     }
 
     Y_UNIT_TEST(PendingSummaryOnlyUsesTheMatchingTypedAttempt) {
-        for (const TString mismatch : {"superset", "rejected_maintenance", "manual_prepare", "new_generation", "none"}) {
+        for (const TString mismatch : {"superset", "kind", "rejected_maintenance", "manual_prepare", "new_generation", "none"}) {
             auto snapshot = Full();
             snapshot.LastMutation->Status = "SUCCESS";
             snapshot.LastMutation->Outcome = EMutationOutcome::Success;
             if (mismatch == "superset") {
                 snapshot.PersistentState.PendingMutation->Update["c"] = EPileState::Disconnected;
+            } else if (mismatch == "kind") {
+                snapshot.LastMutation->Kind = EOperationKind::TakeOffline;
             } else if (mismatch == "rejected_maintenance") {
                 snapshot.LastMutation->Kind = EOperationKind::TakeOffline;
                 snapshot.LastMutation->Plan.Update = {{"b", EPileState::Suspended}};
